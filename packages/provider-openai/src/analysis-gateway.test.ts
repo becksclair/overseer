@@ -1609,6 +1609,34 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
     gateway.setAnalysisMode("sess-reg", false, { source: "ui" });
     await expect(inflightEnterSwap).rejects.toThrow(/Superseded|aborted/i);
 
+    // clearCameraAffect clears standing affect text so a subsequent Exit swap does not resurrect it.
+    gateway.setAnalysisMode("sess-reg", true, { source: "ui" });
+    gateway.clearCameraAffect("sess-reg");
+    gateway.setAnalysisMode("sess-reg", false, { source: "ui" });
+    await gateway.createCall({
+      voiceSessionId: "sess-reg",
+      sdp: "v=0\r\n",
+      supportsAnalysisSwap: true,
+      analysisSwap: "exit",
+      swapGeneration: 6,
+      persona,
+    });
+    const postClearExitPayload = postPayloads.at(-1) as { session: { instructions: string } };
+    expect(postClearExitPayload.session.instructions).not.toContain("STANDING_AFFECT_VIA_NOTE");
+
+    // closeCall() while a swap is in flight cleans up creatingSwaps cleanly.
+    gateway.setAnalysisMode("sess-reg", true, { source: "ui" });
+    holdNextFetch = Promise.withResolvers<void>();
+    const inflightBeforeClose = gateway.createCall({
+      voiceSessionId: "sess-reg",
+      sdp: "v=0\r\n",
+      supportsAnalysisSwap: true,
+      analysisSwap: "enter",
+      swapGeneration: 7,
+      persona,
+    });
+    await Bun.sleep(15);
     gateway.closeCall("sess-reg");
+    await expect(inflightBeforeClose).rejects.toThrow();
   });
 });

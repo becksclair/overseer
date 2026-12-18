@@ -528,17 +528,38 @@ let selectedCatalogRecord: SessionCatalogItem | undefined;
 let sessionCatalogRequestFence = createSessionCatalogRequestFence();
 let renderedContextBoundaryFor: string | undefined;
 const pendingDesktopOutcomeCommentary: string[] = [];
+function drainPendingDesktopOutcomeCommentary() {
+  if (
+    analysisMode.getState().active ||
+    analysisSwapQueue.isSwapping() ||
+    !eventChannel ||
+    eventChannel === swappingOutgoingEvents ||
+    !eventChannel.sessionStarted
+  )
+    return;
+  while (pendingDesktopOutcomeCommentary.length > 0) {
+    const next = pendingDesktopOutcomeCommentary[0]!;
+    if (!eventChannel.send(liveAppendEvent("commentary", next))) return;
+    pendingDesktopOutcomeCommentary.shift();
+  }
+}
+
 const lateOutcomeClient = createLateOutcomeClient({
   storage: localStorage,
   render: (information) => entry("assistant", information),
   reenter: (information) => {
     if (voiceProvider !== "openai" || !identity) return;
-    if (analysisMode.getState().active) {
+    if (
+      analysisMode.getState().active ||
+      analysisSwapQueue.isSwapping() ||
+      !eventChannel ||
+      eventChannel === swappingOutgoingEvents ||
+      !eventChannel.sessionStarted ||
+      !eventChannel.send(liveAppendEvent("commentary", information))
+    ) {
       pendingDesktopOutcomeCommentary.push(information);
       if (pendingDesktopOutcomeCommentary.length > 16) pendingDesktopOutcomeCommentary.shift();
-      return;
     }
-    eventChannel?.send(liveAppendEvent("commentary", information));
   },
 });
 const deliveryController = createOwningClientDeliveryController({
@@ -2232,6 +2253,8 @@ function handleControlEvent(event: EventEnvelope, replay = false) {
         event.payload.swapGeneration !== undefined
       ) {
         analysisSwapQueue.schedule(event.payload.swap, event.payload.swapGeneration);
+      } else if (!event.payload.active && !event.payload.swap) {
+        drainPendingDesktopOutcomeCommentary();
       }
       break;
     case "UserTurnFinal":
@@ -2541,11 +2564,7 @@ function handleRealtime(raw: string) {
     interruptButton.disabled = false;
     setVoiceStatus("Voice connected");
     setActivity("listening");
-    if (!analysisMode.getState().active && pendingDesktopOutcomeCommentary.length > 0) {
-      for (const information of pendingDesktopOutcomeCommentary.splice(0)) {
-        eventChannel?.send(liveAppendEvent("commentary", information));
-      }
-    }
+    drainPendingDesktopOutcomeCommentary();
   }
   if (typeof event.delta === "string" && !analysisMode.getState().active) {
     if (event.type === "session.input_transcript.delta")
@@ -3085,6 +3104,8 @@ const analysisSwapQueue = createAnalysisModeSwapQueue({
     }
 
     const closeOutgoingPeer = () => {
+      if (peer === oldPeer) peer = undefined;
+      if (eventChannel === oldEvents) eventChannel = undefined;
       if (swappingOutgoingEvents === oldEvents) swappingOutgoingEvents = undefined;
       oldEvents?.channel.close();
       oldPeer?.close();
@@ -3178,6 +3199,8 @@ const analysisSwapQueue = createAnalysisModeSwapQueue({
           sdp: call.answerSdp,
         });
         if (!running || !ctx.isCurrent()) {
+          if (peer === nextPeer) peer = undefined;
+          if (eventChannel === nextEvents) eventChannel = undefined;
           swappingOutgoingEvents = nextEvents;
           nextEvents.channel.close();
           nextPeer.close();

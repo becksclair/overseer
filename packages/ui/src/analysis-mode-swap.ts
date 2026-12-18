@@ -23,7 +23,7 @@ export type AnalysisModeSwapQueue = {
   schedule: (mode: AnalysisModeSwapDirection, generation: number) => void;
   /** Cancel any in-flight or queued swap and reset generation tracking for a new call. */
   reset: () => void;
-  /** True while a swap is actively executing. */
+  /** True while a swap is actively executing or queued to run. */
   isSwapping: () => boolean;
   /** Resolves once any currently running/pending swap finishes draining (for tests & teardown). */
   idle: () => Promise<void>;

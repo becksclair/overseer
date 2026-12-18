@@ -118,6 +118,9 @@ class FakeSocket {
   send(raw: string): void {
     this.sent.push(JSON.parse(raw) as Record<string, unknown>);
   }
+  emit(event: Record<string, unknown>): void {
+    this.onmessage?.({ data: JSON.stringify(event) });
+  }
   close(): void {
     this.readyState = 3;
     this.onclose?.();
@@ -628,17 +631,38 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
     });
     expect(enterSwap.status).toBe(200);
 
-    // Ask an analysis question so our ephemeral brain invokes inspect_session_state and captures callCost.
-    const answer = await runtime.handleAnalysisQuestion({
-      voiceSessionId: sessionId,
-      providerSessionId: "live_defer_2",
-      text: "How much did this call cost?",
+    // Emit realistic bare Dolores announcement + spoken Analysis Q&A turns on sockets[1]
+    // so session_events records real UserTurnFinal/AssistantTurnFinal (with analysis: true).
+    const analysisSocket = sockets[1]!;
+    analysisSocket.emit({
+      type: "session.output_transcript.delta",
+      event_id: "ev-dolores-active",
+      delta: "Analysis mode active.",
+      start_ms: 100,
+      end_ms: 400,
     });
-    expect(answer).toBe("Done.");
+    await Bun.sleep(35);
+    analysisSocket.emit({
+      type: "session.input_transcript.delta",
+      event_id: "ev-dolores-q",
+      delta: "How much did this call cost?",
+      start_ms: 600,
+      end_ms: 900,
+    });
+    await Bun.sleep(45);
     const callCost = (capturedSessionState as { callCost?: Record<string, unknown> } | undefined)
       ?.callCost;
     expect(callCost?.callCostFormatted).toBe("0 cents");
     expect(callCost?.callDurationFormatted).toBe("0 seconds");
+
+    analysisSocket.emit({
+      type: "session.output_transcript.delta",
+      event_id: "ev-dolores-a",
+      delta: "Done.",
+      start_ms: 1000,
+      end_ms: 1200,
+    });
+    await Bun.sleep(35);
 
     // Complete the pre-Analysis operator task while still in Analysis Mode!
     operator.emit({
@@ -658,7 +682,8 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
     // Must NOT deliver into bare Dolores while Analysis Mode is active!
     expect(deliveries).toEqual([]);
 
-    // Exit Analysis Mode and complete Exit swap -> hidden late outcome drains cleanly!
+    // Exit Analysis Mode and complete Exit swap -> Analysis turns (analysis: true) must NOT supersede
+    // the deferred pre-Analysis late outcome, which drains cleanly on Exit!
     const exitRes = await fetch(
       `http://127.0.0.1:${runtime.port}/v1/sessions/${encodeURIComponent(sessionId)}/analysis-mode`,
       {
@@ -683,5 +708,219 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
     expect(exitSwap.status).toBe(200);
     await Bun.sleep(40);
     expect(deliveries.length).toBeGreaterThanOrEqual(1);
+  });
+
+  test("defers pre-Enter-swap terminal callback until Enter swap materializes it and Exit swap delivers it", async () => {
+    const ledger = new Ledger(":memory:");
+    ledger.operatorDriver = "t3";
+    const operator = new FakeOperator();
+    const manager = new FakeOperatorManager(operator);
+    const sockets: FakeSocket[] = [];
+    let providerSeq = 0;
+    let runtimeRef: Awaited<ReturnType<typeof createOperatorRuntime>> | undefined;
+
+    const gateway = new OpenAiLiveGateway({
+      apiKey: "test-key",
+      onFunctionCall: () => {},
+      timing: {
+        userTurnGapMs: 15,
+        assistantTurnGapMs: 15,
+        reconnectMinMs: 10,
+        reconnectMaxMs: 20,
+      },
+      onAnalysisModeChanged: (change) => runtimeRef?.recordVoiceAnalysisMode(change),
+      onAnalysisQuestion: async (q) => await runtimeRef?.handleAnalysisQuestion(q),
+      onTurn: (turn) => runtimeRef?.recordVoiceTurn(turn),
+      fetch: async () => {
+        const id = `live_preswap_${++providerSeq}`;
+        return new Response(
+          JSON.stringify({ session: { id }, transport: { sdp: `v=0\r\ns=${id}\r\n` } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+      socketFactory: async () => {
+        const socket = new FakeSocket();
+        sockets.push(socket);
+        setTimeout(() => socket.onopen?.(), 0);
+        return socket;
+      },
+    });
+
+    const runtime = await createOperatorRuntime({
+      port: 0,
+      ledger,
+      operators: manager,
+      openAiRealtime: gateway,
+      authenticate: (request) =>
+        request.headers.get("authorization") === "Bearer local-token" ? { kind: "admin" } : false,
+      analysisMode: {
+        model: OPERATOR_MODEL,
+        brain: {
+          createEphemeral: async () => new FakeOperator("ephemeral-preswap"),
+          discard: async () => {},
+        },
+      },
+    });
+    runtimeRef = runtime;
+    closers.push(async () => {
+      gateway.closeAll();
+      await runtime.close();
+      ledger.close();
+    });
+
+    const ws = new WebSocket(`ws://127.0.0.1:${runtime.port}/v1/control`, {
+      headers: { Authorization: "Bearer local-token", "x-client-id": "desktop-3" },
+    } as never);
+    closers.push(async () => {
+      ws.close();
+    });
+    const sessionReady = Promise.withResolvers<{ sessionId: string; connectionEpoch: number }>();
+    const lateDeliveries: Array<Record<string, unknown>> = [];
+    ws.addEventListener("message", ({ data }) => {
+      const msg = JSON.parse(String(data)) as Record<string, unknown>;
+      if (msg.type === "session") {
+        sessionReady.resolve({
+          sessionId: String(msg.sessionId),
+          connectionEpoch: Number(msg.connectionEpoch),
+        });
+      } else if (msg.type === "client.delivery") {
+        const payload = (msg.delivery as { payload?: { kind?: string } } | undefined)?.payload;
+        if (payload?.kind === "late_outcome") lateDeliveries.push(msg);
+      } else if (msg.type === "client.delivery.batch") {
+        const items = (msg.deliveries as Array<{ payload?: { kind?: string } }> | undefined) ?? [];
+        for (const item of items) {
+          if (item.payload?.kind === "late_outcome")
+            lateDeliveries.push(item as unknown as Record<string, unknown>);
+        }
+      }
+    });
+    await new Promise((resolve) => ws.addEventListener("open", resolve, { once: true }));
+    ws.send(
+      JSON.stringify({
+        type: "start",
+        sessionId: "sess-preswap-rt",
+        provider: "openai",
+        owner: "desktop",
+      }),
+    );
+    const { sessionId, connectionEpoch } = await sessionReady.promise;
+    const authHeaders = {
+      Authorization: "Bearer local-token",
+      "Content-Type": "application/json",
+    };
+
+    expect(
+      (
+        await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            sessionId,
+            connectionEpoch,
+            sdp: "v=0\r\n",
+            supportsAnalysisSwap: true,
+          }),
+        })
+      ).status,
+    ).toBe(200);
+
+    await runtime.handleOpenAiFunctionCall({
+      voiceSessionId: sessionId,
+      providerSessionId: "live_preswap_1",
+      providerCallId: "call-pre-1",
+      name: "delegate_to_operator",
+      instruction: "Check staging logs",
+    });
+    await Bun.sleep(25);
+
+    // Enter Analysis Mode, then complete the task BEFORE the Enter swap POST runs!
+    expect(
+      (
+        await fetch(
+          `http://127.0.0.1:${runtime.port}/v1/sessions/${encodeURIComponent(sessionId)}/analysis-mode`,
+          {
+            method: "POST",
+            headers: authHeaders,
+            body: JSON.stringify({ connectionEpoch, active: true }),
+          },
+        )
+      ).status,
+    ).toBe(200);
+    const socket1SentBeforeDone = sockets[0]!.sent.length;
+    operator.emit({
+      kind: "assistant-text",
+      eventId: "ev-pre-text-1",
+      threadId: operator.target.threadId,
+      messageID: "msg-pre-1",
+      text: "Staging logs are clean.",
+      finalized: true,
+    });
+    operator.emit({
+      kind: "completed",
+      eventId: "ev-pre-done-1",
+      threadId: operator.target.threadId,
+    });
+    await Bun.sleep(40);
+    // Must NOT speak into the muted/outgoing pre-swap session!
+    expect(
+      sockets[0]!.sent
+        .slice(socket1SentBeforeDone)
+        .some(
+          (m) => m.type === "session.commentary.append" && String(m.content).includes("Staging"),
+        ),
+    ).toBe(false);
+    expect(lateDeliveries).toEqual([]);
+
+    // Enter swap materializes the held terminal delegation cleanly (still hidden while in Analysis Mode).
+    expect(
+      (
+        await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            sessionId,
+            connectionEpoch,
+            sdp: "v=0\r\n",
+            supportsAnalysisSwap: true,
+            analysisSwap: "enter",
+            swapGeneration: 1,
+          }),
+        })
+      ).status,
+    ).toBe(200);
+    await Bun.sleep(30);
+    expect(lateDeliveries).toEqual([]);
+
+    // Exit Analysis Mode & Exit swap -> now delivered cleanly!
+    expect(
+      (
+        await fetch(
+          `http://127.0.0.1:${runtime.port}/v1/sessions/${encodeURIComponent(sessionId)}/analysis-mode`,
+          {
+            method: "POST",
+            headers: authHeaders,
+            body: JSON.stringify({ connectionEpoch, active: false }),
+          },
+        )
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            sessionId,
+            connectionEpoch,
+            sdp: "v=0\r\n",
+            supportsAnalysisSwap: true,
+            analysisSwap: "exit",
+            swapGeneration: 2,
+          }),
+        })
+      ).status,
+    ).toBe(200);
+    await Bun.sleep(40);
+    expect(lateDeliveries.length).toBeGreaterThanOrEqual(1);
   });
 });

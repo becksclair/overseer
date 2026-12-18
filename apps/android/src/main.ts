@@ -1803,6 +1803,8 @@ function handleEvent(event: EventEnvelope, replay: boolean) {
           pendingReplayAnalysisSwap = undefined;
           analysisSwapQueue.schedule(event.payload.swap, event.payload.swapGeneration);
         }
+      } else if (!event.payload.active && !event.payload.swap) {
+        void speakPendingOpenAiResults().catch(showError);
       }
       return;
     case "UserTurnFinal":
@@ -2423,7 +2425,6 @@ const analysisSwapQueue = createAnalysisModeSwapQueue({
 // Keep the microphone service, mute state and T3 thread through a provider transport failure.
 // Control replay wakes a waiting repair. Only a confirmed close may precede the replacement POST.
 async function recoverOpenAiMedia() {
-  analysisSwapQueue.reset();
   const repair = mediaRecovery;
   const session = thread.identity;
   if (
@@ -2436,6 +2437,8 @@ async function recoverOpenAiMedia() {
   )
     return;
   repair.busy = true;
+  analysisSwapQueue.reset();
+  pendingReplayAnalysisSwap = undefined;
   clearTimeout(repair.retry);
   analysisModeControl.rejectPending("Voice call is reconnecting");
   analysisMode.setCallRunning(false);
@@ -3065,10 +3068,17 @@ async function releaseVoice(
   delete window.overseerAndroidOpenAiAcceptance;
   // Keep observing confirmed control epochs until the authenticated hangup is dispatched.
   openAiMedia = undefined;
+  const endingIdentity = endingMedia?.signalingStarted ? endingMedia.signalingIdentity : undefined;
   const hangup =
     repair && thread.identity?.sessionId === repair.sessionId
       ? thread.identity
-      : (endingMedia?.signalingIdentity ?? fallbackSignalingIdentity);
+      : endingIdentity &&
+          fallbackSignalingIdentity &&
+          endingIdentity.sessionId === fallbackSignalingIdentity.sessionId
+        ? endingIdentity.connectionEpoch >= fallbackSignalingIdentity.connectionEpoch
+          ? endingIdentity
+          : fallbackSignalingIdentity
+        : (endingIdentity ?? fallbackSignalingIdentity ?? endingMedia?.signalingIdentity);
   if (signal && hangup && (repair || hadSignaledCall || endingMedia?.signalingStarted))
     await Native.endOpenAiCall({
       sessionId: hangup.sessionId,

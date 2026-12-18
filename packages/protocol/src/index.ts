@@ -1540,11 +1540,16 @@ const eventPayloadSchemas = {
     swap: z.enum(["enter", "exit"]).optional(),
     swapGeneration: z.number().int().positive().optional(),
   }),
-  UserTurnFinal: z.object({ turnId: z.string().min(1), text: z.string() }),
+  UserTurnFinal: z.object({
+    turnId: z.string().min(1),
+    text: z.string(),
+    analysis: z.literal(true).optional(),
+  }),
   AssistantTurnFinal: z.object({
     turnId: z.string().min(1),
     text: z.string(),
     displayed: z.literal(true).optional(),
+    analysis: z.literal(true).optional(),
   }),
   TaskDisplay: z.strictObject({ text: z.string(), assets: z.array(displayAssetSchema) }),
   TaskAccepted: z.object({

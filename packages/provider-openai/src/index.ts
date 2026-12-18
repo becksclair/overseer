@@ -1525,6 +1525,12 @@ export class OpenAiLiveGateway {
           replacedProviderSessionId: swapFrom.providerSessionId,
         });
         if (swapMode === "exit") {
+          if (
+            call.capabilitiesTracked &&
+            this.capabilitiesNote(call) !== call.lastCapabilitiesNote
+          ) {
+            this.syncCapabilities(call);
+          }
           this.flushWatch(call);
           this.flushBackground(call);
           this.scheduleIdleNudge(call);
@@ -4840,6 +4846,9 @@ export class OpenAiLiveGateway {
       call.pendingAffectSoftInquire = undefined;
       call.pendingAffectDirectInquire = undefined;
       call.cameraAffectStandingSent = undefined;
+      call.cameraAffectStandingText = undefined;
+      if (call.preAnalysisSnapshot) call.preAnalysisSnapshot.affectStanding = undefined;
+      if (call.exitSwapSnapshot) call.exitSwapSnapshot.affectStanding = undefined;
       if (call.pendingAnalysisInstructions?.length) {
         call.pendingAnalysisInstructions = call.pendingAnalysisInstructions.filter(
           (entry) => !entry.markAffectStanding,
@@ -5073,10 +5082,10 @@ export class OpenAiLiveGateway {
           );
           openUser.delegationId = undefined;
           openUser.folded = undefined;
-          const dialogueLenBefore = call.dialogue.length;
+          const lastBefore = call.dialogue.at(-1);
           this.finishTurn(call, "user", false);
           const flushed = call.dialogue.at(-1);
-          if (call.dialogue.length > dialogueLenBefore && flushed?.role === "user") {
+          if (flushed && flushed !== lastBefore && flushed.role === "user") {
             call.claimed.add(flushed);
           }
           for (const id of pendingIds) {
@@ -5789,6 +5798,7 @@ export class OpenAiLiveGateway {
   closeCall(voiceSessionId: string): void {
     this.creating.get(voiceSessionId)?.abort(new Error("Live call creation was cancelled"));
     this.creating.delete(voiceSessionId);
+    this.creatingSwaps.delete(voiceSessionId);
     const call = this.calls.get(voiceSessionId);
     if (!call) return;
     this.calls.delete(voiceSessionId);

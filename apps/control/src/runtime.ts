@@ -1751,7 +1751,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       materializeExpiredTerminal(event);
       return;
     }
-    if (!realtime || openAi.standby) return;
+    if (
+      !realtime ||
+      openAi.standby ||
+      realtime.isAnalysisMode?.(event.sessionId) === true ||
+      analysisCoordinator?.isActive(event.sessionId) === true
+    )
+      return;
     const offerRevision = openAi.offerRevision;
     try {
       await realtime.waitUntilConnected(recipient);
@@ -1767,8 +1773,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       return;
     }
     // A missed native hand-off can leave only a local task. Live accepts commentary
-    // in standby but cannot speak it. Leave that callback eligible until speech wakes it.
-    if (openAi.standby) return;
+    // in standby/analysis but must not speak it. Leave that callback eligible until normal mode resumes.
+    if (
+      openAi.standby ||
+      realtime.isAnalysisMode?.(event.sessionId) === true ||
+      analysisCoordinator?.isActive(event.sessionId) === true
+    )
+      return;
     const claimed = ledger.claimDelegationCallback(
       delegation.delegationId,
       delegation.sessionId,
@@ -4652,6 +4663,18 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 // Commit the swapped connection immediately so a superseding swap sees the live providerSessionId.
                 connection = nextConnection;
                 openAiConnections.set(sessionId, connection);
+                // Materialize any terminal delegation on the retired call that completed during
+                // standby or the pre-Enter-swap window so Exit swap drains it cleanly.
+                const eligible = ledger.eligibleDelegation(
+                  sessionId,
+                  call.replacedProviderSessionId,
+                );
+                if (eligible?.terminalEventSequence) {
+                  const terminal = ledger
+                    .replay(sessionId, eligible.terminalEventSequence - 1)
+                    .events.find((event) => event.sequence === eligible.terminalEventSequence);
+                  if (terminal) void deliverTerminalCallback(terminal);
+                }
               }
               try {
                 if (creation.abort.signal.aborted)
@@ -6752,7 +6775,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         source: "openai",
         ingestionPolicy: mustExclude ? "exclude" : "eligible",
         type: turn.role === "user" ? "UserTurnFinal" : "AssistantTurnFinal",
-        payload: { turnId, text },
+        payload: { turnId, text, ...(turn.analysis ? { analysis: true } : {}) },
       },
       service.publish,
     );
@@ -6949,6 +6972,16 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           .catch((error: unknown) => options.onError?.(error));
         if (!change.swap) {
           drainHiddenLateOutcomesForActiveCall(change.voiceSessionId, connection.connectionEpoch);
+          const eligible = ledger.eligibleDelegation(
+            change.voiceSessionId,
+            connection.providerSessionId,
+          );
+          if (eligible?.terminalEventSequence) {
+            const terminal = ledger
+              .replay(change.voiceSessionId, eligible.terminalEventSequence - 1)
+              .events.find((event) => event.sequence === eligible.terminalEventSequence);
+            if (terminal) void deliverTerminalCallback(terminal);
+          }
         }
       }
       ledger.appendEvent(

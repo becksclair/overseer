@@ -5849,6 +5849,8 @@ export class Ledger {
           SELECT 1 AS found FROM session_events e
           WHERE e.session_id = ? AND e.sequence > ?
             AND e.event_type IN ('UserTurnFinal', 'AssistantTurnFinal')
+            -- Ephemeral Analysis Mode announcements and introspection never supersede normal work.
+            AND COALESCE(json_extract(e.envelope_json, '$.payload.analysis'), 0) != 1
             -- During same-call media recovery, the operator's reply belongs to the result.
             AND NOT (
               e.sequence < ? AND e.event_type = 'AssistantTurnFinal'
