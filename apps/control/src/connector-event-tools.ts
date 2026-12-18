@@ -564,13 +564,6 @@ export function bindConnectorEventTools(
             message: `Subscription "${parsed.data.id}" was not found.`,
           };
         }
-        if (existing.state === "pending") {
-          return {
-            kind: "error",
-            code: "conflict",
-            message: `Subscription "${parsed.data.id}" cannot be updated while pending.`,
-          };
-        }
 
         const denied = await authorizeMutation({
           toolName: UNSUBSCRIBE_CONNECTOR_EVENT_TOOL_NAME,
