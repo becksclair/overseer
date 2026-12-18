@@ -86,6 +86,8 @@ type WrapOptions = {
   coreTools?: ReadonlySet<string>;
   /** Tool names whose descriptions/schemas originate from untrusted remote sources (e.g. portable MCP). */
   untrustedToolNames?: ReadonlySet<string>;
+  /** Admission and liveness gate enforced before executing `tool_search` and mutating loaded state. */
+  authorize?: (call: Parameters<OperatorToolBinding["invoke"]>[2]) => Promise<boolean> | boolean;
   onToolsLoaded?: (toolNames: string[]) => void;
 };
 
@@ -216,11 +218,24 @@ export class DeferredToolRegistry {
     const alreadyLoaded = deferred.filter((tool) => loaded.has(tool.name));
     const activeTools: ToolDefinition[] = [...alwaysOn, toolSearchTool, ...alreadyLoaded];
 
+    const loadedByGeneration = this.loadedByGeneration;
     return {
       ...(binding.getSkillOverride && { getSkillOverride: binding.getSkillOverride }),
       tools: activeTools,
       async invoke(name, args, call) {
         if (name === TOOL_SEARCH_TOOL_NAME) {
+          if (call.signal?.aborted) {
+            return { kind: "denied", reason: "Tool binding is no longer active." };
+          }
+          if (options.authorize) {
+            const allowed = await options.authorize(call);
+            if (!allowed || call.signal?.aborted) {
+              return { kind: "denied", reason: "Tool binding is no longer active." };
+            }
+          }
+          if (loadedByGeneration.get(key) !== loaded) {
+            return { kind: "denied", reason: "Tool binding is no longer active." };
+          }
           const parsed = toolSearchArgsSchema.safeParse(args);
           if (!parsed.success) return { kind: "denied", reason: "Invalid tool_search arguments." };
           const matched = codeModeSearchCatalog(catalog, parsed.data.query, parsed.data.limit ?? 5);

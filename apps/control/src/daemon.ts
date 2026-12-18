@@ -470,30 +470,51 @@ async function startDaemon(
           waitingReason: record.lastError ?? undefined,
         })),
     listCodingThreads: (sessionId) => {
-      const rows = ledger.database
-        .query<
-          {
-            job_id: string;
-            namespace: string;
-            project_id: string;
-            model: string;
-            thread_id: string | null;
-            state: string;
-            created_at: number;
-          },
-          [string]
-        >(
-          `SELECT job_id, namespace, project_id, model, thread_id, state, created_at
-           FROM coding_worker_jobs
-           WHERE session_id = ? AND state IN ('launching', 'open', 'cancelling', 'manual')
-           ORDER BY created_at ASC`,
-        )
-        .all(sessionId);
+      const generation = ledger.operatorGeneration(sessionId)?.threadGeneration;
+      const rows =
+        generation === undefined
+          ? ledger.database
+              .query<
+                {
+                  job_id: string;
+                  namespace: string;
+                  project_id: string;
+                  model: string;
+                  thread_id: string | null;
+                  state: string;
+                  created_at: number;
+                },
+                [string]
+              >(
+                `SELECT job_id, namespace, project_id, model, thread_id, state, created_at
+                 FROM coding_worker_jobs
+                 WHERE session_id = ? AND state IN ('launching', 'open', 'cancelling')
+                 ORDER BY created_at ASC`,
+              )
+              .all(sessionId)
+          : ledger.database
+              .query<
+                {
+                  job_id: string;
+                  namespace: string;
+                  project_id: string;
+                  model: string;
+                  thread_id: string | null;
+                  state: string;
+                  created_at: number;
+                },
+                [string, number]
+              >(
+                `SELECT job_id, namespace, project_id, model, thread_id, state, created_at
+                 FROM coding_worker_jobs
+                 WHERE session_id = ? AND thread_generation = ? AND state IN ('launching', 'open', 'cancelling')
+                 ORDER BY created_at ASC`,
+              )
+              .all(sessionId, generation);
       return rows.map((row) => ({
         threadId: row.thread_id ?? row.job_id,
         label: `${row.namespace} (${row.model})`,
         status: codingJobStateToGraphStatus(row.state),
-        waitingReason: row.state === "manual" ? "Manual intervention required" : undefined,
         startedAt: new Date(row.created_at).toISOString(),
         updatedAt: new Date(row.created_at).toISOString(),
         metadata: { jobId: row.job_id, projectId: row.project_id },
@@ -530,6 +551,7 @@ async function startDaemon(
       }));
     },
     listPendingApprovals: (sessionId) => {
+      const nowMs = Date.now();
       const rows = ledger.database
         .query<
           {
@@ -538,27 +560,38 @@ async function startDaemon(
             rule_id: string;
             expires_at: number;
           },
-          [string]
+          [string, number]
         >(
           `SELECT approval_id, dispatch_id, rule_id, expires_at
            FROM daemon_tool_approvals
-           WHERE session_id = ? AND status = 'pending'
+           WHERE session_id = ? AND status = 'pending' AND expires_at > ?
            ORDER BY seq ASC`,
         )
-        .all(sessionId);
-      const nowIso = new Date().toISOString();
-      return rows.map((row) => ({
-        approvalId: row.approval_id,
-        title: `Approve action (${row.rule_id})`,
-        waitingReason: "Waiting for owner approval",
-        updatedAt: nowIso,
-        metadata: {
-          dispatchId: row.dispatch_id,
-          expiresAt: new Date(row.expires_at).toISOString(),
-        },
-      }));
+        .all(sessionId, nowMs);
+      const byId = new Map<
+        string,
+        ReturnType<NonNullable<typeof voice>["pendingApprovalNodes"]>[number]
+      >();
+      for (const row of rows) {
+        const expiresIso = new Date(row.expires_at).toISOString();
+        byId.set(row.approval_id, {
+          approvalId: row.approval_id,
+          title: `Approve action (${row.rule_id})`,
+          waitingReason: "Waiting for owner approval",
+          updatedAt: expiresIso,
+          metadata: {
+            dispatchId: row.dispatch_id,
+            expiresAt: expiresIso,
+          },
+        });
+      }
+      for (const liveCard of voice?.pendingApprovalNodes(sessionId) ?? []) {
+        if (!byId.has(liveCard.approvalId)) byId.set(liveCard.approvalId, liveCard);
+      }
+      return [...byId.values()];
     },
     listPendingDrafts: (sessionId) => {
+      const nowMs = Date.now();
       const rows = ledger.database
         .query<
           {
@@ -569,27 +602,29 @@ async function startDaemon(
             subject: string | null;
             expires_at: number;
           },
-          [string]
+          [string, number]
         >(
           `SELECT draft_id, dispatch_id, channel, recipient_name, subject, expires_at
            FROM daemon_drafts
-           WHERE session_id = ? AND status = 'pending'
+           WHERE session_id = ? AND status = 'pending' AND expires_at > ?
            ORDER BY seq ASC`,
         )
-        .all(sessionId);
-      const nowIso = new Date().toISOString();
-      return rows.map((row) => ({
-        draftId: row.draft_id,
-        title: row.subject ?? `Draft to ${row.recipient_name}`,
-        channel: row.channel,
-        recipientName: row.recipient_name,
-        waitingReason: "Waiting for owner approval to send draft",
-        updatedAt: nowIso,
-        metadata: {
-          dispatchId: row.dispatch_id,
-          expiresAt: new Date(row.expires_at).toISOString(),
-        },
-      }));
+        .all(sessionId, nowMs);
+      return rows.map((row) => {
+        const expiresIso = new Date(row.expires_at).toISOString();
+        return {
+          draftId: row.draft_id,
+          title: row.subject ?? `Draft to ${row.recipient_name}`,
+          channel: row.channel,
+          recipientName: row.recipient_name,
+          waitingReason: "Waiting for owner approval to send draft",
+          updatedAt: expiresIso,
+          metadata: {
+            dispatchId: row.dispatch_id,
+            expiresAt: expiresIso,
+          },
+        };
+      });
     },
     getNodeReplStatus: (sessionId) => {
       const status = nodeRepl?.getStatus(sessionId);
@@ -772,6 +807,7 @@ async function startDaemon(
         | "singleActiveOpenAiSessionId"
         | "broadcastCallCostUpdated"
         | "foregroundTaskSnapshot"
+        | "pendingApprovalNodes"
       >
     | undefined;
   const recordingsDirectory = process.env.OVERSEER_RECORD_CALLS_DIR;

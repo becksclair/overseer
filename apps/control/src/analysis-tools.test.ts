@@ -146,6 +146,17 @@ test("inspect tools return grounded JSON and reject extra or invalid arguments",
     outcome: "denied",
     code: "ANALYSIS_TOOL_BLOCKED",
   });
+  expect(
+    await binding.invoke(
+      "replay_tool",
+      { toolName: "js", reason: "attempt node_repl replay" },
+      call,
+    ),
+  ).toMatchObject({
+    ok: false,
+    outcome: "denied",
+    code: "ANALYSIS_TOOL_BLOCKED",
+  });
 
   expect(
     await binding.invoke(

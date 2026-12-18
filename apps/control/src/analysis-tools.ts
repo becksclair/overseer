@@ -8,6 +8,7 @@ import { protectText } from "./diagnostic-note.ts";
 import { environmentSecrets, errorDetail, sanitize } from "./diagnostic-sanitize.ts";
 import { withoutTypedText } from "./diagnostic-tools.ts";
 import { mutatingSubagentToolNames } from "./brain-subagents.ts";
+import { nodeReplToolNames } from "./node-repl-worker.ts";
 
 export const ANALYSIS_BRAIN_SYSTEM_PROMPT = [
   "You are the Ephemeral Analysis Brain: a clinical, deadpan diagnostic readout in the style of a Westworld host diagnostic.",
@@ -239,6 +240,8 @@ const blockedReplay = (name: string): string | undefined => {
     return `Analysis replay cannot invoke recursive analysis tool "${name}".`;
   if (mutatingSubagentToolNames.has(name))
     return `Analysis replay cannot invoke mutating subagent tool "${name}".`;
+  if ((nodeReplToolNames as readonly string[]).includes(name))
+    return `Analysis replay cannot invoke privileged node_repl tool "${name}".`;
   if (/retain/iu.test(name) && /(?:hindsight|memory)/iu.test(name))
     return `Analysis replay cannot invoke memory write tool "${name}".`;
 };

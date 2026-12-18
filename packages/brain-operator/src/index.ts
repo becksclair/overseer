@@ -2603,6 +2603,7 @@ const PERSONAL_SOURCES = new Set([
   "gmail",
   "coding-worker",
   "onepassword",
+  "node-repl",
 ]);
 const EXCLUDE_CAPTURE = "exclude-from-memory";
 
@@ -2927,7 +2928,30 @@ function toolResult(result: unknown, nonce: string): AgentToolResult | Promise<A
     const source =
       typeof result.source === "string" && SOURCE.test(result.source) ? result.source : "unknown";
     if (source === COMPUTER_SOURCE) return toolText(TOOL_FAILED, true);
-    const output = toolText(fence(nonce, source, "data" in result ? result.data : null));
+    const rawData = "data" in result ? result.data : null;
+    if (source === "node-repl" && isRecord(rawData) && Array.isArray(rawData.images)) {
+      const sanitizedImages: unknown[] = [];
+      for (const item of rawData.images) {
+        if (
+          isRecord(item) &&
+          typeof item.mimeType === "string" &&
+          typeof item.data === "string" &&
+          item.data.length > 0
+        ) {
+          sanitizedImages.push({
+            mimeType: item.mimeType,
+            byteLength: Math.floor((item.data.length * 3) / 4),
+            ...(isRecord(item.meta) && { meta: item.meta }),
+            omittedFromText: true,
+          });
+        } else {
+          sanitizedImages.push(item);
+        }
+      }
+      const summaryData = { ...rawData, images: sanitizedImages };
+      return { ...toolText(fence(nonce, source, summaryData)), details: EXCLUDE_CAPTURE };
+    }
+    const output = toolText(fence(nonce, source, rawData));
     // Pi stores details with the message and sends only the fenced content to the model.
     return PERSONAL_SOURCES.has(source) ? { ...output, details: EXCLUDE_CAPTURE } : output;
   }

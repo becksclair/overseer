@@ -12,6 +12,7 @@ import {
   nodeReplToolNames,
   NodeReplWorkerPool,
   resolveNodeReplBinary,
+  sanitizedNodeReplEnv,
   TWO_TIER_ROUTING_GUIDANCE,
   type NodeReplKernelStatus,
   type NodeReplUntrustedToolResult,
@@ -382,5 +383,58 @@ describe.skipIf(!realBinary)("node-repl-worker live integration with sky-cua nod
     expect(res.data.text).toContain("[redacted]");
     expect(res.data.text).toContain("[redacted key]");
     expect(res.data.text).toContain("Bearer [redacted]");
+  });
+
+  test("strips daemon secrets from child env, blocks batch chaining, reaps idle kernels, and prevents closeSession orphan respawn", async () => {
+    const clean = sanitizedNodeReplEnv({
+      PATH: "/usr/bin",
+      HOME: "/Users/test",
+      OPENAI_API_KEY: "sk-openai-secret",
+      FIREWORKS_API_KEY: "fw-secret",
+      OP_SERVICE_ACCOUNT_TOKEN: "ops_secret",
+      OVERSEER_CONTROL_TOKEN: "ctrl-secret",
+      MY_CUSTOM_SAFE_VAR: "ok",
+    });
+    expect(clean.PATH).toBe("/usr/bin");
+    expect(clean.HOME).toBe("/Users/test");
+    expect(clean.MY_CUSTOM_SAFE_VAR).toBe("ok");
+    expect(clean.OPENAI_API_KEY).toBeUndefined();
+    expect(clean.FIREWORKS_API_KEY).toBeUndefined();
+    expect(clean.OP_SERVICE_ACCOUNT_TOKEN).toBeUndefined();
+    expect(clean.OVERSEER_CONTROL_TOKEN).toBeUndefined();
+
+    // Parallel batch source must NOT bypass the untrusted chain gate.
+    const pool = trackPool(new NodeReplWorkerPool({ binaryPath: realBinary, idleTtlMs: 120 }));
+    const binding = pool.bind({ sessionId: "batch-gate", caller: { kind: "main-brain" } })!;
+    const batchDenied = await binding.invoke(
+      "js",
+      { code: 'nodeRepl.write("x");' },
+      { toolCallId: "b-1", untrustedSources: ["batch"] },
+    );
+    expect(batchDenied).toMatchObject({ kind: "denied" });
+
+    // Idle kernel is reaped after idleTtlMs without errors.
+    const ok = await pool.evalJs("idle-reap-sess", { code: 'nodeRepl.write("hi");' });
+    expect(ok.text.trim()).toBe("hi");
+    expect(pool.getStatus("idle-reap-sess").running).toBe(true);
+    await Bun.sleep(220);
+    expect(pool.getStatus("idle-reap-sess").running).toBe(false);
+
+    // Queued call rejects instead of spawning an orphan kernel when closeSession runs.
+    const p1 = pool
+      .evalJs("close-race", {
+        code: 'await new Promise((r) => setTimeout(r, 300)); nodeRepl.write("1");',
+      })
+      .catch((error: unknown) => error);
+    const p2 = pool
+      .evalJs("close-race", { code: 'nodeRepl.write("2");' })
+      .catch((error: unknown) => error);
+    await Bun.sleep(30);
+    await pool.closeSession("close-race");
+    expect(await p1).toBeInstanceOf(Error);
+    const err2 = await p2;
+    expect(err2).toBeInstanceOf(Error);
+    expect((err2 as Error).message).toMatch(/closed/iu);
+    expect(pool.getStatus("close-race").running).toBe(false);
   });
 });

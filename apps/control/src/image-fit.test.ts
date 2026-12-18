@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { DEFAULT_IMAGE_FIT_MAX_DIMENSION, fitImage, resolveSharpModulePath } from "./image-fit.ts";
+import { fitImageAttachments } from "./runtime.ts";
 
 const sharpModulePath = resolveSharpModulePath();
 
@@ -264,6 +266,38 @@ describe("image-fit", () => {
       expect(result.resized).toBe(false);
       expect(result.oriented).toBe(false);
       expect(result.fittedBytes).toBeLessThan(inputBytes.byteLength);
+    },
+  );
+
+  test.skipIf(!sharp)(
+    "fitImageAttachments keeps EXIF orientation and recomputes sha256/sizeBytes even when resized is false",
+    async () => {
+      const exifRotatedJpeg = await sharp!({
+        create: { width: 400, height: 200, channels: 3, background: { r: 20, g: 120, b: 220 } },
+      })
+        .jpeg({ quality: 90 })
+        .withMetadata({ orientation: 6 })
+        .toBuffer();
+
+      const originalSha = createHash("sha256").update(exifRotatedJpeg).digest("hex");
+      const [fitted] = await fitImageAttachments([
+        {
+          filename: "portrait.jpg",
+          mime: "image/jpeg",
+          dataBase64: exifRotatedJpeg.toString("base64"),
+          sha256: originalSha,
+          sizeBytes: exifRotatedJpeg.byteLength,
+        },
+      ]);
+
+      expect(fitted).toBeDefined();
+      const outBuf = Buffer.from(fitted!.dataBase64, "base64");
+      const meta = await sharp!(outBuf).metadata();
+      expect(meta.width).toBe(200);
+      expect(meta.height).toBe(400);
+      expect(fitted!.sizeBytes).toBe(outBuf.byteLength);
+      expect(fitted!.sha256).toBe(createHash("sha256").update(outBuf).digest("hex"));
+      expect(fitted!.sha256).not.toBe(originalSha);
     },
   );
 });

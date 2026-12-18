@@ -471,3 +471,52 @@ test("desktop and window granted bindings pass through unwrapped", () => {
   expect(registry.wrap(windowBinding, { sessionId: "s", threadGeneration: 1 })).toBe(windowBinding);
   expect(registry.wrap(coreOnly, { sessionId: "s", threadGeneration: 1 })).toBe(coreOnly);
 });
+
+test("tool_search respects authorize/abort gates and tags untrustedToolNames as portable-mcp", async () => {
+  const { binding } = makeRegistryBinding();
+  const registry = new DeferredToolRegistry();
+  let allow = false;
+  const wrapped = registry.wrap(binding, {
+    sessionId: "s-auth",
+    threadGeneration: 1,
+    untrustedToolNames: new Set(["get_call_weather"]),
+    authorize: () => allow,
+  });
+
+  // Denied when unauthorized — must not mutate loaded state or active tools.
+  const denied = await wrapped.invoke(
+    TOOL_SEARCH_TOOL_NAME,
+    { query: "weather" },
+    { toolCallId: "a-1" },
+  );
+  expect(denied).toMatchObject({ kind: "denied" });
+  expect(registry.loadedTools("s-auth", 1)).toEqual([]);
+
+  // Denied when aborted.
+  allow = true;
+  const aborted = new AbortController();
+  aborted.abort();
+  const abortRes = await wrapped.invoke(
+    TOOL_SEARCH_TOOL_NAME,
+    { query: "weather" },
+    { toolCallId: "a-2", signal: aborted.signal },
+  );
+  expect(abortRes).toMatchObject({ kind: "denied" });
+  expect(registry.loadedTools("s-auth", 1)).toEqual([]);
+
+  // Matching an untrusted tool returns source: "portable-mcp".
+  const untrustedRes = await wrapped.invoke(
+    TOOL_SEARCH_TOOL_NAME,
+    { query: "weather" },
+    { toolCallId: "a-3" },
+  );
+  expect(untrustedRes).toMatchObject({ kind: "untrusted", source: "portable-mcp" });
+
+  // Matching only built-in local tools returns kind: "result".
+  const localRes = await wrapped.invoke(
+    TOOL_SEARCH_TOOL_NAME,
+    { query: "watch rules" },
+    { toolCallId: "a-4" },
+  );
+  expect(localRes).toMatchObject({ kind: "result" });
+});

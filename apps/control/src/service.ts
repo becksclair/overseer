@@ -85,7 +85,7 @@ import { CodingApprovals, codingApprovalPrefix } from "./coding-approvals.ts";
 import { brainSubagentToolNames, type BrainSubagentCoordinator } from "./brain-subagents.ts";
 import { TOOL_SEARCH_TOOL_NAME, type DeferredToolRegistry } from "./brain-tool-search.ts";
 import { nodeReplToolNames, type NodeReplWorkerPool } from "./node-repl-worker.ts";
-import type { WorkGraphProjector } from "./work-graph.ts";
+import type { WorkGraphApprovalInput, WorkGraphProjector } from "./work-graph.ts";
 import { PluginManagerError, type PluginManager } from "./plugin-manager.ts";
 import { handleOnePasswordRoute } from "./onepassword-routes.ts";
 import {
@@ -1170,6 +1170,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         if (name === "remove_watch_rule") {
           const socket = targetFor(ledger.actionSession(sessionId), false)?.socket;
           if (socket) sendApprovalCards(socket);
+          options.workGraph?.markDirty(sessionId);
         }
         return result;
       },
@@ -3706,6 +3707,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               socket.send(JSON.stringify({ type: "command", commandId, ...result }));
             } finally {
               sendApprovalCards(socket);
+              options.workGraph?.markDirty(command.sessionId);
             }
             return;
           }
@@ -3737,6 +3739,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               socket.send(JSON.stringify({ type: "command", commandId, ...result }));
             } finally {
               sendApprovalCards(socket);
+              options.workGraph?.markDirty(command.sessionId);
             }
             return;
           }
@@ -3766,6 +3769,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               socket.send(JSON.stringify({ type: "command", commandId, ...result }));
             } finally {
               sendApprovalCards(socket);
+              options.workGraph?.markDirty(command.sessionId);
             }
             return;
           }
@@ -3786,6 +3790,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               daemonToolScope(command.sessionId, socket),
               lookup,
             );
+            options.workGraph?.markDirty(command.sessionId);
             socket.send(JSON.stringify({ type: "command", commandId, ...result }));
             return;
           }
@@ -3804,6 +3809,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               daemonToolScope(command.sessionId, socket),
               lookup,
             );
+            options.workGraph?.markDirty(command.sessionId);
             socket.send(JSON.stringify({ type: "command", commandId, ...result }));
             return;
           }
@@ -4453,6 +4459,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return denied;
           const result = binding.invoke(name, args);
           if (result.kind !== "approval-required") return result;
+          options.workGraph?.markDirty(sessionId);
           // The call stays open until the owner decides, so the model reports the actual outcome.
           try {
             return await daemonTools.awaitDecision(result.approval.approvalId, {
@@ -4473,6 +4480,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
         ? options.deferredTools.wrap(finalBinding, {
             sessionId,
             threadGeneration: expected.threadGeneration,
+            authorize: async (call) => {
+              if (call.signal?.aborted || !isCurrentRun() || !sameOwner()) return false;
+              if (!(await admissionAccepted)) return false;
+              return !call.signal?.aborted && isCurrentRun() && sameOwner();
+            },
             ...(portable && {
               untrustedToolNames: new Set(portable.tools.map((tool) => tool.name)),
             }),
@@ -4657,6 +4669,84 @@ export function createControlService(options: ControlServiceOptions = {}) {
           // A socket closing concurrently must not interrupt remaining broadcasts.
         }
       }
+    },
+    /** Snapshot of live in-memory and reminder pending approval cards for WorkGraph projection. */
+    pendingApprovalNodes(sessionId: string): WorkGraphApprovalInput[] {
+      const target = targetFor(ledger.actionSession(sessionId), false);
+      const socket = target?.socket;
+      const owner = socket ? daemonToolOwner(sessionId, socket) : undefined;
+      const scope = owner && socket ? daemonToolScope(sessionId, socket) : undefined;
+      const items: WorkGraphApprovalInput[] = [];
+      if (scope) {
+        const coding = codingApprovals.currentCard(scope);
+        if (coding) {
+          items.push({
+            approvalId: coding.approvalId,
+            title: `Approve ${coding.tool}`,
+            waitingReason: coding.reason,
+            taskId: coding.taskId,
+            updatedAt: new Date(coding.expiresAt).toISOString(),
+            metadata: { kind: "coding", expiresAt: new Date(coding.expiresAt).toISOString() },
+          });
+        }
+        const plugin = pluginApprovals.currentCard(scope);
+        if (plugin) {
+          items.push({
+            approvalId: plugin.approvalId,
+            title: `Approve ${plugin.args.plugin}/${plugin.args.mcpTool}`,
+            waitingReason: plugin.reason,
+            taskId: plugin.taskId,
+            updatedAt: new Date(plugin.expiresAt).toISOString(),
+            metadata: {
+              kind: "plugin",
+              plugin: plugin.args.plugin,
+              expiresAt: new Date(plugin.expiresAt).toISOString(),
+            },
+          });
+        }
+      }
+      if (owner) {
+        const pause = reminderPauses.currentCard(owner, scope);
+        if (pause && pause.state === "pending") {
+          items.push({
+            approvalId: pause.approvalId,
+            title: "Approve reminder pause",
+            waitingReason: "Waiting for owner approval",
+            taskId: pause.taskId,
+            updatedAt: new Date(pause.expiresAt).toISOString(),
+            metadata: {
+              kind: "reminder_pause",
+              expiresAt: new Date(pause.expiresAt).toISOString(),
+            },
+          });
+        }
+        const create = reminderCreates.currentCard(owner, scope);
+        if (create && create.state === "pending") {
+          items.push({
+            approvalId: create.approvalId,
+            title: "Approve reminder creation",
+            waitingReason: "Waiting for owner approval",
+            taskId: create.taskId,
+            updatedAt: new Date(create.expiresAt).toISOString(),
+            metadata: {
+              kind: "reminder_create",
+              expiresAt: new Date(create.expiresAt).toISOString(),
+            },
+          });
+        }
+        const move = reminderMoves.currentCard(owner, scope);
+        if (move && move.state === "pending") {
+          items.push({
+            approvalId: move.approvalId,
+            title: "Approve reminder reschedule",
+            waitingReason: "Waiting for owner approval",
+            taskId: move.taskId,
+            updatedAt: new Date(move.expiresAt).toISOString(),
+            metadata: { kind: "reminder_move", expiresAt: new Date(move.expiresAt).toISOString() },
+          });
+        }
+      }
+      return items;
     },
     broadcastWorkGraphChanged(sessionId: string, snapshot: WorkGraphSnapshot): void {
       const encoded = JSON.stringify({

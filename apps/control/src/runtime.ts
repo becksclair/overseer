@@ -685,7 +685,7 @@ function controlAction(command: CommandEnvelope): OperatorAction | undefined {
   }
 }
 
-async function fitImageAttachments(
+export async function fitImageAttachments(
   attachments: Array<{
     filename: string;
     mime: string;
@@ -700,7 +700,15 @@ async function fitImageAttachments(
       if (!item.mime.toLowerCase().startsWith("image/")) return item;
       const bytes = Buffer.from(item.dataBase64, "base64");
       const fitted = await fitImage({ bytes, mimeType: item.mime, purpose: "attachment" });
-      if (!fitted.resized) return item;
+      if (
+        fitted.skippedReason !== undefined ||
+        (!fitted.resized &&
+          !fitted.oriented &&
+          fitted.fittedBytes === fitted.originalBytes &&
+          fitted.mimeType === item.mime)
+      ) {
+        return item;
+      }
       return {
         ...item,
         mime: fitted.mimeType,
@@ -2277,12 +2285,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         if (!sendable) result = { ...NOT_SENT, commandId: claimed.commandId };
       }
       if (operator && !result) {
+        const preparedAttachments = await fitImageAttachments(attachments!).catch(
+          () => attachments!,
+        );
         if (!canStillSend(claimed, operator))
           result = { ...NOT_SENT, commandId: claimed.commandId };
         else {
           // From here on a Cancel waits for T3's answer, then interrupts the thread.
           answered = slot.beginSend(claimed);
-          const preparedAttachments = await fitImageAttachments(attachments!);
           const baseAction = promptAction(
             claimed,
             deviceContext(claimed.sessionId, operator),
@@ -2399,6 +2409,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (unreached && claimed.queuedAt) {
       // Keep this head's backoff even if its probe answered. The idle wake must respect it.
       ledger.requeueTaskDispatch(claimed.commandId);
+      options.workGraph?.markDirty(claimed.sessionId);
       slot.endTask(claimed);
       if (queueHead?.task.commandId === claimed.commandId) retryQueue();
       return;
@@ -4745,6 +4756,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           },
         });
         task.question = { requestId: event.requestId, questions: event.questions };
+        options.workGraph?.markDirty(task.sessionId);
         void tellVoice(task, {
           status: "question",
           prompt: event.prompt,
@@ -6492,6 +6504,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     handleOpenAiSidebandReconnected,
     broadcastCallCostUpdated: service.broadcastCallCostUpdated,
     broadcastWorkGraphChanged: service.broadcastWorkGraphChanged,
+    pendingApprovalNodes: service.pendingApprovalNodes,
     async close() {
       closing = true;
       unsubscribeWorkGraph?.();

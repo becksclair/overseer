@@ -32,6 +32,7 @@ const knownSources = new Set([
   "google-contacts",
   "google-drive",
   "hindsight",
+  "node-repl",
   "obsidian",
   "portable-mcp",
   "sky-cua",

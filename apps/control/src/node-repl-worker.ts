@@ -184,6 +184,8 @@ export type NodeReplWorkerPoolOptions = {
   defaultTimeoutMs?: number;
   initTimeoutMs?: number;
   endTurnTimeoutMs?: number;
+  /** Idle TTL in ms before an unused session kernel is reaped (0 disables idle reaping). */
+  idleTtlMs?: number;
   cwd?: string;
   env?: NodeJS.ProcessEnv;
   getSecrets?: () => Iterable<string>;
@@ -224,10 +226,31 @@ type PendingRequest = {
 const DEFAULT_TIMEOUT_MS = 30_000;
 const DEFAULT_INIT_TIMEOUT_MS = 10_000;
 const DEFAULT_END_TURN_TIMEOUT_MS = 5_000;
+const DEFAULT_IDLE_TTL_MS = 10 * 60_000;
 const HOST_TIMEOUT_GRACE_MS = 5_000;
 const SHUTDOWN_GRACE_MS = 1_000;
 const MAX_STDERR_CHARS = 2_048;
-const ALLOWED_CHAIN_SOURCES = new Set(["node-repl", "batch"]);
+const ALLOWED_CHAIN_SOURCES = new Set(["node-repl"]);
+
+const STRIPPED_CHILD_ENV_NAME =
+  /(?:^|_)(?:TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|PRIVATE_?KEY|CREDENTIAL|AUTH)(?:$|_)|^OP_SERVICE_ACCOUNT_TOKEN$|^OVERSEER_HINDSIGHT_|^OVERSEER_CONTROL_TOKEN$|^OPENAI_API_KEY$|^FIREWORKS_API_KEY$|^ANTHROPIC_API_KEY$|^GEMINI_API_KEY$/iu;
+
+/** Build a child-process environment stripped of daemon secrets and API credentials. */
+export function sanitizedNodeReplEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const clean: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(base)) {
+    if (value === undefined) continue;
+    if (STRIPPED_CHILD_ENV_NAME.test(key)) continue;
+    clean[key] = value;
+  }
+  return clean;
+}
+
+function createTimeoutError(message: string): Error {
+  const error = new Error(message);
+  error.name = "TimeoutError";
+  return error;
+}
 
 function createAbortError(message = "Node REPL call aborted"): Error {
   const error = new Error(message);
@@ -312,6 +335,10 @@ class SessionKernel {
 
     proc.on("error", (err) => {
       finalizeExit(`node_repl process error: ${err.message}`);
+    });
+
+    proc.stdin.on("error", (err) => {
+      finalizeExit(`node_repl stdin error: ${err.message}`);
     });
 
     proc.on("exit", (code, signal) => {
@@ -428,7 +455,11 @@ class SessionKernel {
             requestId: id,
             reason: "timeout",
           });
-          reject(new Error(`node_repl request "${method}" timed out after ${options.timeoutMs}ms`));
+          reject(
+            createTimeoutError(
+              `node_repl request "${method}" timed out after ${options.timeoutMs}ms`,
+            ),
+          );
         }, options.timeoutMs);
         entry.timer.unref?.();
       }
@@ -508,6 +539,7 @@ export class NodeReplWorkerPool {
   private readonly defaultTimeoutMs: number;
   private readonly initTimeoutMs: number;
   private readonly endTurnTimeoutMs: number;
+  private readonly idleTtlMs: number;
   private readonly cwd?: string;
   private readonly env?: NodeJS.ProcessEnv;
   private readonly getSecrets?: () => Iterable<string>;
@@ -518,6 +550,9 @@ export class NodeReplWorkerPool {
   private readonly kernels = new Map<string, SessionKernel>();
   private readonly statuses = new Map<string, NodeReplKernelStatus>();
   private readonly queues = new Map<string, Promise<void>>();
+  private readonly idleTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly inFlight = new Map<string, number>();
+  private readonly closeEpochs = new Map<string, number>();
   private closed = false;
 
   constructor(options: NodeReplWorkerPoolOptions = {}) {
@@ -529,6 +564,8 @@ export class NodeReplWorkerPool {
     this.defaultTimeoutMs = options.defaultTimeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.initTimeoutMs = options.initTimeoutMs ?? DEFAULT_INIT_TIMEOUT_MS;
     this.endTurnTimeoutMs = options.endTurnTimeoutMs ?? DEFAULT_END_TURN_TIMEOUT_MS;
+    this.idleTtlMs =
+      options.idleTtlMs === undefined ? DEFAULT_IDLE_TTL_MS : Math.max(0, options.idleTtlMs);
     this.cwd = options.cwd;
     this.env = options.env;
     this.getSecrets = options.getSecrets;
@@ -661,11 +698,72 @@ export class NodeReplWorkerPool {
     };
   }
 
+  private scrubText(text: string, extraSecrets?: () => Iterable<string>): string {
+    const secrets = this.collectSecrets(extraSecrets);
+    return sanitize({ text }, secrets).text as string;
+  }
+
+  private scrubError(error: unknown, extraSecrets?: () => Iterable<string>): Error {
+    const rawMessage = error instanceof Error ? error.message : String(error);
+    const cleaned = this.scrubText(rawMessage, extraSecrets);
+    const wrapped = new Error(cleaned);
+    if (error instanceof Error && error.name) wrapped.name = error.name;
+    return wrapped;
+  }
+
+  private clearIdleTimer(sessionId: string): void {
+    const timer = this.idleTimers.get(sessionId);
+    if (timer) {
+      clearTimeout(timer);
+      this.idleTimers.delete(sessionId);
+    }
+  }
+
+  private touchIdleTimer(sessionId: string): void {
+    this.clearIdleTimer(sessionId);
+    if (this.closed || this.idleTtlMs <= 0) return;
+    if ((this.inFlight.get(sessionId) ?? 0) > 0) return;
+    const kernel = this.kernels.get(sessionId);
+    if (!kernel || !kernel.isAlive) return;
+    const timer = setTimeout(() => {
+      this.idleTimers.delete(sessionId);
+      if ((this.inFlight.get(sessionId) ?? 0) > 0) return;
+      const live = this.kernels.get(sessionId);
+      if (live !== kernel) return;
+      this.kernels.delete(sessionId);
+      void live.close().finally(() => {
+        if (!this.kernels.has(sessionId) && this.statuses.has(sessionId)) {
+          this.updateStatus(sessionId, {
+            running: false,
+            pid: null,
+            activeCallTitle: null,
+          });
+        }
+      });
+    }, this.idleTtlMs);
+    timer.unref?.();
+    this.idleTimers.set(sessionId, timer);
+  }
+
+  private async evictWedgedKernel(sessionId: string, kernel: SessionKernel): Promise<void> {
+    this.clearIdleTimer(sessionId);
+    if (this.kernels.get(sessionId) === kernel) {
+      this.kernels.delete(sessionId);
+    }
+    await kernel.close().catch(() => undefined);
+    this.updateStatus(sessionId, {
+      running: false,
+      pid: null,
+      activeCallTitle: null,
+    });
+  }
+
   private async enqueue<T>(
     sessionId: string,
     signal: AbortSignal | undefined,
-    task: () => Promise<T>,
+    task: (epoch: number) => Promise<T>,
   ): Promise<T> {
+    const epoch = this.closeEpochs.get(sessionId) ?? 0;
     const previous = this.queues.get(sessionId) ?? Promise.resolve();
     let release!: () => void;
     const next = new Promise<void>((resolve) => {
@@ -675,6 +773,9 @@ export class NodeReplWorkerPool {
     this.queues.set(sessionId, tail);
 
     try {
+      if (this.closed || (this.closeEpochs.get(sessionId) ?? 0) !== epoch) {
+        throw createAbortError("Node REPL session was closed");
+      }
       if (signal?.aborted) {
         throw createAbortError();
       }
@@ -696,10 +797,24 @@ export class NodeReplWorkerPool {
       } else {
         await previous;
       }
+      if (this.closed || (this.closeEpochs.get(sessionId) ?? 0) !== epoch) {
+        throw createAbortError("Node REPL session was closed");
+      }
       if (signal?.aborted) {
         throw createAbortError();
       }
-      return await task();
+      this.inFlight.set(sessionId, (this.inFlight.get(sessionId) ?? 0) + 1);
+      this.clearIdleTimer(sessionId);
+      try {
+        return await task(epoch);
+      } finally {
+        const remaining = Math.max(0, (this.inFlight.get(sessionId) ?? 1) - 1);
+        if (remaining === 0) this.inFlight.delete(sessionId);
+        else this.inFlight.set(sessionId, remaining);
+        if (remaining === 0 && (this.closeEpochs.get(sessionId) ?? 0) === epoch) {
+          this.touchIdleTimer(sessionId);
+        }
+      }
     } finally {
       release();
       if (this.queues.get(sessionId) === tail) {
@@ -708,9 +823,9 @@ export class NodeReplWorkerPool {
     }
   }
 
-  private async ensureKernel(sessionId: string): Promise<SessionKernel> {
-    if (this.closed) {
-      throw new Error("NodeReplWorkerPool is closed");
+  private async ensureKernel(sessionId: string, expectedEpoch: number): Promise<SessionKernel> {
+    if (this.closed || (this.closeEpochs.get(sessionId) ?? 0) !== expectedEpoch) {
+      throw createAbortError("Node REPL session was closed");
     }
     if (!this.binaryPath) {
       throw new Error("node_repl binary is unavailable");
@@ -723,21 +838,26 @@ export class NodeReplWorkerPool {
     }
 
     const startedAt = this.now().toISOString();
+    const childEnv = this.env ?? sanitizedNodeReplEnv();
     const kernel = new SessionKernel(this.binaryPath, {
       cwd: this.cwd,
-      env: this.env,
+      env: childEnv,
       initTimeoutMs: this.initTimeoutMs,
       spawnProcess: this.spawnProcess,
       onExit: (reason) => {
+        this.clearIdleTimer(sessionId);
         if (this.kernels.get(sessionId) === kernel) {
           this.kernels.delete(sessionId);
         }
-        this.updateStatus(sessionId, {
-          running: false,
-          pid: null,
-          activeCallTitle: null,
-          lastError: reason,
-        });
+        const safeReason = reason === null ? null : this.scrubText(reason);
+        if (this.statuses.has(sessionId)) {
+          this.updateStatus(sessionId, {
+            running: false,
+            pid: null,
+            activeCallTitle: null,
+            lastError: safeReason,
+          });
+        }
       },
     });
 
@@ -753,19 +873,26 @@ export class NodeReplWorkerPool {
 
     try {
       await kernel.ready;
+      if (this.closed || (this.closeEpochs.get(sessionId) ?? 0) !== expectedEpoch) {
+        if (this.kernels.get(sessionId) === kernel) this.kernels.delete(sessionId);
+        await kernel.close().catch(() => undefined);
+        throw createAbortError("Node REPL session was closed");
+      }
     } catch (error) {
       if (this.kernels.get(sessionId) === kernel) {
         this.kernels.delete(sessionId);
       }
       await kernel.close();
-      const message = error instanceof Error ? error.message : String(error);
-      this.updateStatus(sessionId, {
-        running: false,
-        pid: null,
-        activeCallTitle: null,
-        lastError: message,
-      });
-      throw error;
+      const safeError = this.scrubError(error);
+      if (this.statuses.has(sessionId)) {
+        this.updateStatus(sessionId, {
+          running: false,
+          pid: null,
+          activeCallTitle: null,
+          lastError: safeError.message,
+        });
+      }
+      throw safeError;
     }
 
     return kernel;
@@ -780,8 +907,8 @@ export class NodeReplWorkerPool {
       getSecrets?: () => Iterable<string>;
     } = {},
   ): Promise<NodeReplCallData> {
-    return this.enqueue(sessionId, options.signal, async () => {
-      const kernel = await this.ensureKernel(sessionId);
+    return this.enqueue(sessionId, options.signal, async (epoch) => {
+      const kernel = await this.ensureKernel(sessionId, epoch);
       const timeoutMs = input.timeout_ms ?? this.defaultTimeoutMs;
       const callTitle = input.title ?? "js";
       const turnId = options.turnId ?? `turn-${(this.statuses.get(sessionId)?.turnCount ?? 0) + 1}`;
@@ -815,13 +942,18 @@ export class NodeReplWorkerPool {
         });
         return formatted;
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        this.updateStatus(sessionId, {
-          activeCallTitle: null,
-          lastUsedAt: this.now().toISOString(),
-          lastError: message,
-        });
-        throw error;
+        if (error instanceof Error && error.name === "TimeoutError") {
+          await this.evictWedgedKernel(sessionId, kernel);
+        }
+        const safeError = this.scrubError(error, options.getSecrets);
+        if (this.statuses.has(sessionId)) {
+          this.updateStatus(sessionId, {
+            activeCallTitle: null,
+            lastUsedAt: this.now().toISOString(),
+            lastError: safeError.message,
+          });
+        }
+        throw safeError;
       }
     });
   }
@@ -861,13 +993,18 @@ export class NodeReplWorkerPool {
         });
         return formatted;
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        this.updateStatus(sessionId, {
-          activeCallTitle: null,
-          lastUsedAt: this.now().toISOString(),
-          lastError: message,
-        });
-        throw error;
+        if (error instanceof Error && error.name === "TimeoutError") {
+          await this.evictWedgedKernel(sessionId, existing);
+        }
+        const safeError = this.scrubError(error, options.getSecrets);
+        if (this.statuses.has(sessionId)) {
+          this.updateStatus(sessionId, {
+            activeCallTitle: null,
+            lastUsedAt: this.now().toISOString(),
+            lastError: safeError.message,
+          });
+        }
+        throw safeError;
       }
     });
   }
@@ -877,8 +1014,8 @@ export class NodeReplWorkerPool {
     path: string,
     options: { signal?: AbortSignal; getSecrets?: () => Iterable<string> } = {},
   ): Promise<NodeReplCallData> {
-    return this.enqueue(sessionId, options.signal, async () => {
-      const kernel = await this.ensureKernel(sessionId);
+    return this.enqueue(sessionId, options.signal, async (epoch) => {
+      const kernel = await this.ensureKernel(sessionId, epoch);
       this.updateStatus(sessionId, {
         activeCallTitle: NODE_REPL_ADD_MODULE_DIR_TOOL_NAME,
         lastUsedAt: this.now().toISOString(),
@@ -898,13 +1035,18 @@ export class NodeReplWorkerPool {
         });
         return formatted;
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        this.updateStatus(sessionId, {
-          activeCallTitle: null,
-          lastUsedAt: this.now().toISOString(),
-          lastError: message,
-        });
-        throw error;
+        if (error instanceof Error && error.name === "TimeoutError") {
+          await this.evictWedgedKernel(sessionId, kernel);
+        }
+        const safeError = this.scrubError(error, options.getSecrets);
+        if (this.statuses.has(sessionId)) {
+          this.updateStatus(sessionId, {
+            activeCallTitle: null,
+            lastUsedAt: this.now().toISOString(),
+            lastError: safeError.message,
+          });
+        }
+        throw safeError;
       }
     });
   }
@@ -919,46 +1061,64 @@ export class NodeReplWorkerPool {
       if (!kernel || !kernel.isAlive) return false;
 
       await kernel.ready;
-      const raw = await kernel.sendRequest(
-        "tools/call",
-        {
-          name: "turn_ended",
-          arguments: {
-            hook_event_name: "turn_ended",
-            session_id: sessionId,
-            turn_id: turnId,
+      try {
+        const raw = await kernel.sendRequest(
+          "tools/call",
+          {
+            name: "turn_ended",
+            arguments: {
+              hook_event_name: "turn_ended",
+              session_id: sessionId,
+              turn_id: turnId,
+            },
           },
-        },
-        { timeoutMs: this.endTurnTimeoutMs },
-      );
+          { timeoutMs: this.endTurnTimeoutMs },
+        );
 
-      const formatted = await this.formatMcpResult(raw);
-      if (formatted.isError) {
-        const message = formatted.text || "turn_ended hook failed";
-        this.updateStatus(sessionId, { lastError: message });
-        throw new Error(message);
+        const formatted = await this.formatMcpResult(raw);
+        if (formatted.isError) {
+          const message = formatted.text || "turn_ended hook failed";
+          this.updateStatus(sessionId, { lastError: message });
+          throw new Error(message);
+        }
+        this.updateStatus(sessionId, { lastUsedAt: this.now().toISOString() });
+        return true;
+      } catch (error) {
+        if (error instanceof Error && error.name === "TimeoutError") {
+          await this.evictWedgedKernel(sessionId, kernel);
+        }
+        throw this.scrubError(error);
       }
-      this.updateStatus(sessionId, { lastUsedAt: this.now().toISOString() });
-      return true;
     });
   }
 
   async closeSession(sessionId: string): Promise<void> {
+    this.closeEpochs.set(sessionId, (this.closeEpochs.get(sessionId) ?? 0) + 1);
+    this.clearIdleTimer(sessionId);
     const kernel = this.kernels.get(sessionId);
-    if (!kernel) return;
-    this.kernels.delete(sessionId);
-    await kernel.close();
-    this.updateStatus(sessionId, {
-      running: false,
-      pid: null,
-      activeCallTitle: null,
-    });
+    if (kernel) {
+      this.kernels.delete(sessionId);
+      await kernel.close();
+    }
+    const existing = this.statuses.get(sessionId);
+    if (existing) {
+      const stopped: NodeReplKernelStatus = {
+        ...existing,
+        running: false,
+        pid: null,
+        activeCallTitle: null,
+      };
+      this.statuses.delete(sessionId);
+      this.onStatusChange?.(stopped);
+    }
   }
 
   async close(): Promise<void> {
     this.closed = true;
-    const sessionIds = [...this.kernels.keys()];
-    await Promise.all(sessionIds.map((id) => this.closeSession(id)));
+    for (const timer of this.idleTimers.values()) clearTimeout(timer);
+    this.idleTimers.clear();
+    const sessionIds = new Set([...this.kernels.keys(), ...this.statuses.keys()]);
+    await Promise.all([...sessionIds].map((id) => this.closeSession(id)));
   }
 
   bind(options: NodeReplBindOptions): OperatorToolBinding | undefined {
