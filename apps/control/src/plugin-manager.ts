@@ -19,6 +19,7 @@ import {
   type PluginsSnapshot,
   type PluginUninstallRequest,
 } from "@overseer/protocol";
+import type { ConnectorEventManager } from "./connector-event-manager.ts";
 import { ContainedDirectory } from "./contained-directory.ts";
 import {
   containsOnePasswordReference,
@@ -79,6 +80,14 @@ export type PluginManagerOptions = {
   pool: PortableMcpPool;
   stateDirectory: string;
   secretPlane?: OnePasswordSecretPlane;
+  connectorEvents?: Pick<
+    ConnectorEventManager,
+    | "getServerEventSummary"
+    | "stateFingerprint"
+    | "revokeForPlugin"
+    | "revokeForServer"
+    | "clearCachedEventsForPlugin"
+  >;
   pluginsRoot?: string;
   discoveryRoots?: readonly string[];
   onPluginInvalidated?: (pluginName: string) => Promise<void> | void;
@@ -337,6 +346,10 @@ export class PluginManager {
         const declaredSecretRefs = declaredSecretReferencesForServer(server.declaration);
         const allowedForServer = new Set(allowedRefsByServer[`${pkg.name}/${server.name}`] ?? []);
         const allowedSecretRefs = declaredSecretRefs.filter((ref) => allowedForServer.has(ref));
+        const eventSummary = this.options.connectorEvents?.getServerEventSummary(
+          pkg.name,
+          server.name,
+        );
         mcpServers.push({
           name: server.name.slice(0, 120),
           type: server.declaration.type,
@@ -347,6 +360,15 @@ export class PluginManager {
           cachedToolCount: cached?.tools.length ?? 0,
           ...(cachedToolNames && cachedToolNames.length > 0
             ? { cachedTools: cachedToolNames }
+            : {}),
+          ...(eventSummary
+            ? {
+                cachedEventCount: eventSummary.cachedEventCount,
+                ...(eventSummary.cachedEvents.length > 0
+                  ? { cachedEvents: eventSummary.cachedEvents }
+                  : {}),
+                activeSubscriptionCount: eventSummary.activeSubscriptionCount,
+              }
             : {}),
           ...(declaredSecretRefs.length > 0 ? { secretReferences: declaredSecretRefs } : {}),
           ...(allowedSecretRefs.length > 0 ? { allowedSecretReferences: allowedSecretRefs } : {}),
@@ -429,6 +451,9 @@ export class PluginManager {
 
     const hash = createHash("sha256");
     hash.update(this.options.stateStore.stateFingerprint());
+    if (this.options.connectorEvents) {
+      hash.update(this.options.connectorEvents.stateFingerprint());
+    }
     hash.update(
       JSON.stringify({
         plugins: plugins.map((p) => ({
@@ -439,6 +464,8 @@ export class PluginManager {
             s.name,
             s.oauthStatus,
             s.cachedToolCount,
+            s.cachedEventCount ?? null,
+            s.activeSubscriptionCount ?? null,
             s.lastError,
             s.allowedSecretReferences ?? [],
           ]),
@@ -543,6 +570,8 @@ export class PluginManager {
           stateStore: this.options.stateStore,
           grants: this.options.grants,
           onBeforeDelete: async (pluginName) => {
+            await this.options.connectorEvents?.revokeForPlugin(pluginName);
+            this.options.connectorEvents?.clearCachedEventsForPlugin(pluginName);
             await this.#invalidatePluginRuntime(pluginName);
           },
         });
@@ -581,6 +610,7 @@ export class PluginManager {
         }
       } else {
         this.#cancelPendingOAuthForPlugin(pkg.name);
+        await this.options.connectorEvents?.revokeForPlugin(pkg.name);
         await this.#invalidatePluginRuntime(pkg.name);
         this.options.grants.disablePlugin(pkg.name);
         this.options.stateStore.setEnabled(pkg.name, false);
@@ -829,6 +859,7 @@ export class PluginManager {
       const key = serverKey(request.plugin, request.server);
       this.#cancelPendingOAuthKey(key);
       this.#lastErrors.delete(key);
+      await this.options.connectorEvents?.revokeForServer(request.plugin, request.server);
       await this.#invalidatePluginRuntime(request.plugin);
       await disconnectPortableMcpOAuth(
         this.options.stateDirectory,

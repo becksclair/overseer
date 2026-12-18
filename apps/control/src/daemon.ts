@@ -10,6 +10,7 @@ import {
   DEFAULT_VOICE_LOCALE,
   androidEnrollmentQrSchema,
   geminiEnabled,
+  normalizeConnectorEventsOrigin,
   type VoiceLocale,
 } from "@overseer/protocol";
 import {
@@ -31,6 +32,7 @@ import { DeferredToolRegistry } from "./brain-tool-search.ts";
 import { NodeReplWorkerPool } from "./node-repl-worker.ts";
 import { WorkGraphProjector, type WorkGraphCodingThreadStatus } from "./work-graph.ts";
 import { PluginManager } from "./plugin-manager.ts";
+import { ConnectorEventManager } from "./connector-event-manager.ts";
 import { OnePasswordSecretPlane } from "./onepassword-secrets.ts";
 import { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
 import { PhoneLineControlBridge } from "./phone-line-control.ts";
@@ -338,6 +340,15 @@ async function startDaemon(
     } catch (error) {
       throw new StartupError(errorMessage(error), { cause: error });
     }
+  }
+  const eventsAllowLoopback = process.env.OVERSEER_EVENTS_ALLOW_LOOPBACK === "1";
+  let eventsOrigin: string | undefined;
+  try {
+    eventsOrigin = normalizeConnectorEventsOrigin(process.env.OVERSEER_EVENTS_ORIGIN, {
+      allowLoopback: eventsAllowLoopback,
+    });
+  } catch (error) {
+    throw new StartupError(errorMessage(error), { cause: error });
   }
 
   // Prepare each selected API-key manager once. Codex shares the transcript-backed brain below.
@@ -751,6 +762,7 @@ async function startDaemon(
     stateStore: ledger.plugins,
     stateDirectory: pluginStateDir,
     secretPlane: onePassword,
+    eventCache: ledger.connectorEvents,
     protectSecret: (secret) => {
       protectText(secret);
       flightRecorder.protect(secret);
@@ -797,12 +809,27 @@ async function startDaemon(
     cachedEnrollmentOrigin = origin;
     return origin;
   };
+  let notifyPluginsChanged: (() => Promise<void>) | undefined;
+  const connectorEvents = new ConnectorEventManager({
+    store: ledger.connectorEvents,
+    pool: pluginMcpPool,
+    stateStore: ledger.plugins,
+    eventsOrigin,
+    allowLoopback: eventsAllowLoopback,
+    protectSecret: (secret) => {
+      protectText(secret);
+      flightRecorder.protect(secret);
+    },
+    onChange: () => notifyPluginsChanged?.(),
+    onError: (error) => console.error("Connector events error", errorMessage(error)),
+  });
   const pluginManager = new PluginManager({
     stateStore: ledger.plugins,
     grants: pluginGrants,
     pool: pluginMcpPool,
     stateDirectory: pluginStateDir,
     secretPlane: onePassword,
+    connectorEvents,
     onPluginInvalidated: (pluginName) => brainSubagents.closeForPlugin(pluginName),
     resolveOAuthCallbackOrigin: async () => {
       try {
@@ -812,6 +839,11 @@ async function startDaemon(
       }
     },
   });
+  notifyPluginsChanged = () =>
+    pluginManager
+      .notifyChanged()
+      .then(() => undefined)
+      .catch(() => undefined);
   let quietPrepFallback: Omit<QuietPrepFallback, "invocation"> | undefined;
   if (quietPrep?.fallback) {
     const { model, fallback } = quietPrep;
@@ -1215,6 +1247,7 @@ async function startDaemon(
     deferredTools,
     workGraph,
     plugins: pluginManager,
+    connectorEvents,
     onePassword,
     phoneLinePassphrase,
     phoneLineControl,
@@ -1510,6 +1543,7 @@ async function startDaemon(
   resolveSessionTrustTier = runtime.sessionTrustTier;
   resolveSessionPersona = runtime.operatorPersonaSnapshot;
   resolveExternalPhoneContext = runtime.externalPhoneOperatorContext;
+  connectorEvents.start();
 
   if (enrollmentQr) {
     const origin = enrollmentQr.origin
@@ -1581,6 +1615,7 @@ async function startDaemon(
         await runtime.close();
       } finally {
         try {
+          await connectorEvents.close();
           pluginManager.close();
           phoneLineControl.close();
           onePassword.close();

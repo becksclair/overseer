@@ -4427,6 +4427,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   try {
     service = createControlService({
       ...options,
+      ...(options.connectorEvents ? { connectorEvents: options.connectorEvents } : {}),
       ledger,
       desktopAccess,
       isPhoneCallSession: (sessionId) => isPhoneCallSessionId(sessionId),
