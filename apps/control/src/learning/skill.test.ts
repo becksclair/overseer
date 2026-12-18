@@ -207,6 +207,26 @@ test("parses optional model and effort frontmatter without rejecting the skill",
   ).toBeDefined();
 });
 
+test("ignores model/effort overrides on kate-learning skills and rejects writing them", async () => {
+  const warnings: string[] = [];
+  const learnedWithOverride =
+    "---\nname: learned-proc\ndescription: Learned procedure\nmetadata:\n  author: kate-learning\nmodel: gpt-6.3-astra\neffort: xhigh\n---\n\n1. Step\n";
+  const parsed = parseSkillFrontmatter(learnedWithOverride, (warning) => warnings.push(warning));
+  expect(parsed?.learned).toBe(true);
+  expect(parsed?.executionOverride).toBeUndefined();
+  expect(warnings).toContain(
+    "Ignored model/effort override on learned skill (metadata.author: kate-learning).",
+  );
+
+  const root = workspace();
+  for (const field of ["model: gpt-6.3-astra", "effort: xhigh", "thinking: high"]) {
+    const content = `---\nname: learned-proc\ndescription: Learned procedure\nmetadata:\n  author: kate-learning\n${field}\n---\n\n1. Step\n`;
+    await expect(writeSkill(root, "learned-proc", content, "absent")).rejects.toMatchObject({
+      code: "invalid",
+    });
+  }
+});
+
 test("accepts only a confined name whose content declares valid learned skill metadata", async () => {
   const root = workspace();
   const missingDescription =

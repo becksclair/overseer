@@ -4158,6 +4158,20 @@ export function createControlService(options: ControlServiceOptions = {}) {
             })
           : undefined;
       const registry: OperatorToolBinding = {
+        getSkillOverride: () => {
+          if (!isCurrentRun() || !sameOwner()) return undefined;
+          for (const group of desktopBrainTools) {
+            if (
+              group &&
+              "getSkillOverride" in group &&
+              typeof group.getSkillOverride === "function"
+            ) {
+              const override = group.getSkillOverride();
+              if (override) return override;
+            }
+          }
+          return undefined;
+        },
         tools: [
           ...binding.tools,
           ...(draftTool ? [draftTool] : []),

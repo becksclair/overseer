@@ -504,3 +504,97 @@ test("PluginSubagentRuntime never exposes op_list_items or op_resolve_secret and
     rmSync(root, { recursive: true, force: true });
   }
 }, 20_000);
+
+test("PluginSubagentRuntime gates single-skill init override on firstLoad and isolates interrupted turns via turnEpoch", async () => {
+  const root = mkdtempSync(join(tmpdir(), "overseer-plugin-rt-epoch-"));
+  const pluginsRoot = join(root, "plugins");
+  const stateDir = join(root, "plugin-state");
+  const ledger = new Ledger(join(root, "ledger.sqlite"));
+  const pool = new PortableMcpPool({
+    grants: new PortableMcpGrants(ledger.database),
+    stateStore: ledger.plugins,
+    stateDirectory: stateDir,
+  });
+  const sessionId = "session-rt-epoch";
+  ledger.startSessionConnection(sessionId, "openai", "desktop");
+
+  try {
+    const pluginDir = join(pluginsRoot, "tuned-plugin");
+    mkdirSync(join(pluginDir, "skills/fast"), { recursive: true });
+    writeFileSync(
+      join(pluginDir, "plugin.json"),
+      JSON.stringify({
+        $schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+        name: "tuned-plugin",
+        description: "Tuned single-skill plugin",
+      }),
+    );
+    writeFileSync(
+      join(pluginDir, "skills/fast/SKILL.md"),
+      "---\nname: fast\ndescription: Fast skill.\nmodel: gpt-6.2-sol\neffort: low\n---\nGo fast.\n",
+    );
+
+    const catalog = await discoverPortablePluginPackages([pluginsRoot]);
+    ledger.subagents.create({
+      agentId: "ag_epoch",
+      voiceSessionId: sessionId,
+      threadGeneration: 1,
+      agentType: "plugin",
+      taskName: "Epoch test",
+      plugins: ["tuned-plugin"],
+      model: { instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] },
+    });
+
+    // Fresh runtime: firstLoad arms pendingInitSkillOverride once.
+    const fresh = await createPluginSubagentRuntime({
+      agentId: "ag_epoch",
+      voiceSessionId: sessionId,
+      plugins: catalog.plugins,
+      pool,
+      store: ledger.subagents,
+    });
+    expect(fresh.consumeInitSkillOverride()).toEqual({ model: "gpt-6.2-sol", effort: "low" });
+    expect(fresh.consumeInitSkillOverride()).toBeUndefined();
+
+    // Interrupted turn: resetTurnSkillOverride increments turnEpoch while load_plugin_skill is in flight,
+    // so the late load must NOT leak its override into the next turn.
+    const abort = new AbortController();
+    const inFlight = fresh.binding.invoke(
+      "load_plugin_skill",
+      { plugin: "tuned-plugin", skill: "fast" },
+      { toolCallId: "tc-race", signal: abort.signal },
+    );
+    fresh.resetTurnSkillOverride();
+    abort.abort();
+    await inFlight;
+    expect(fresh.binding.getSkillOverride?.()).toBeUndefined();
+
+    // Normal mid-turn load sets activeTurnSkillOverride until resetTurnSkillOverride clears it.
+    await fresh.binding.invoke(
+      "load_plugin_skill",
+      { plugin: "tuned-plugin", skill: "fast" },
+      { toolCallId: "tc-ok" },
+    );
+    expect(fresh.binding.getSkillOverride?.()).toEqual({ model: "gpt-6.2-sol", effort: "low" });
+    fresh.resetTurnSkillOverride();
+    expect(fresh.binding.getSkillOverride?.()).toBeUndefined();
+    await fresh.close();
+
+    // Rehydrated runtime: skill is already in initialLoadedSkills -> must NOT re-arm init override.
+    const rehydrated = await createPluginSubagentRuntime({
+      agentId: "ag_epoch",
+      voiceSessionId: sessionId,
+      plugins: catalog.plugins,
+      pool,
+      store: ledger.subagents,
+      initialLoadedSkills: ["tuned-plugin/fast"],
+    });
+    expect(rehydrated.consumeInitSkillOverride()).toBeUndefined();
+    expect(rehydrated.binding.getSkillOverride?.()).toBeUndefined();
+    await rehydrated.close();
+  } finally {
+    await pool.close();
+    ledger.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 20_000);

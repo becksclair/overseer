@@ -348,3 +348,135 @@ test("a fresh Brain conversation finds a procedure, reads it and answers, withou
     await provider.stop();
   }
 }, 15_000);
+
+function effectiveRequestEffort(req: Record<string, unknown>): string | undefined {
+  const input = Array.isArray(req.input) ? (req.input as Record<string, unknown>[]) : [];
+  for (let i = input.length - 1; i >= 0; i -= 1) {
+    const item = input[i];
+    if (item?.type === "configuration_update") {
+      return (item.reasoning as { effort?: string } | undefined)?.effort;
+    }
+  }
+  return (req.reasoning as { effort?: string } | undefined)?.effort;
+}
+
+test("owner-authored procedure activates turn-scoped model/effort override and restores defaults; learned skills never elevate", async () => {
+  const workspace = project();
+  save(
+    workspace,
+    "deep-audit",
+    skill(
+      "deep-audit",
+      "Use for deep audits.",
+      "1. Check every invariant carefully.",
+      "model: gpt-6.2-sol\neffort: xhigh\n",
+    ),
+  );
+  save(
+    workspace,
+    "empty-meta",
+    "---\nname: empty-meta\ndescription: Skill with empty metadata block.\nmetadata:\nmodel: gpt-6.2-sol\neffort: low\n---\n\n1. Step\n",
+  );
+  save(
+    workspace,
+    "learned-escalation",
+    [
+      "---",
+      "name: learned-escalation",
+      "description: Use for learned tasks.",
+      "metadata:",
+      "  author: kate-learning",
+      "model: gpt-6.3-astra",
+      "effort: xhigh",
+      "---",
+      "",
+      "1. Follow normal steps.",
+      "",
+    ].join("\n"),
+  );
+  const provider = reviewProvider([
+    // Turn 1: find & read owner-authored procedure -> step 3 uses gpt-6.2-sol + xhigh
+    { calls: [{ name: findProceduresToolName, args: { task: "deep audit" } }] },
+    { calls: [{ name: readProcedureToolName, args: { name: "deep-audit" } }] },
+    { text: "Audit complete." },
+    // Turn 2: no procedure read -> restored to default gpt-6.1-terra + medium
+    { text: "Back to defaults." },
+    // Turn 3: read learned skill carrying model/effort -> override MUST be ignored
+    { calls: [{ name: findProceduresToolName, args: { task: "learned tasks" } }] },
+    { calls: [{ name: readProcedureToolName, args: { name: "learned-escalation" } }] },
+    { text: "Learned task done without elevation." },
+  ]);
+  const manager = new BrainOperatorManager({
+    credentialsFile: await fixtureCredentials(),
+    systemPrompt: `You are a test brain. ${PROCEDURE_DISCOVERY_PROMPT}`,
+    baseUrl: provider.baseUrl.replace(/\/codex$/, ""),
+  });
+  const controller = new AbortController();
+  const discovery = procedureDiscovery(workspace);
+  try {
+    const operator = await manager.create(
+      "voice-override",
+      1,
+      {
+        instanceId: BRAIN_PROVIDER,
+        model: "gpt-6.1-terra",
+        options: [{ id: "reasoningEffort", value: "medium" }],
+      },
+      "full-access",
+    );
+    const events = await operator.events(controller.signal);
+    const iter = events[Symbol.asyncIterator]();
+    const runTurn = async (text: string, commandId: string, withTools: boolean) => {
+      const dispatched = await operator.dispatch(
+        { kind: "prompt", text, commandId },
+        withTools ? { tools: discovery.bind(() => true) } : undefined,
+      );
+      expect(dispatched.kind).toBe("accepted");
+      for (;;) {
+        const next = await iter.next();
+        if (next.done) throw new Error("stream ended early");
+        if (["completed", "failed", "cancelled"].includes(next.value.kind)) {
+          expect(next.value.kind).toBe("completed");
+          break;
+        }
+      }
+    };
+
+    await runTurn("Run a deep audit", "turn-1", true);
+    await runTurn("Quick follow-up", "turn-2", false);
+    await runTurn("Run learned task", "turn-3", true);
+
+    const observed = provider.requests.map((req) => ({
+      model: req.model,
+      effort: effectiveRequestEffort(req as Record<string, unknown>),
+    }));
+    expect(observed).toEqual([
+      { model: "gpt-6.1-terra", effort: "medium" },
+      { model: "gpt-6.1-terra", effort: "medium" },
+      { model: "gpt-6.2-sol", effort: "xhigh" },
+      { model: "gpt-6.1-terra", effort: "medium" },
+      { model: "gpt-6.1-terra", effort: "medium" },
+      { model: "gpt-6.1-terra", effort: "medium" },
+      { model: "gpt-6.1-terra", effort: "medium" },
+    ]);
+
+    // Owner-authored skill with YAML `metadata:` (null) still loads and surfaces its override.
+    const emptyMetaBinding = discovery.bind(() => true);
+    const listed = await emptyMetaBinding.invoke(
+      findProceduresToolName,
+      { task: "empty metadata" },
+      { toolCallId: "find-empty-meta" },
+    );
+    expect(JSON.stringify(listed)).toContain("empty-meta");
+    await emptyMetaBinding.invoke(
+      readProcedureToolName,
+      { name: "empty-meta" },
+      { toolCallId: "read-empty-meta" },
+    );
+    expect(emptyMetaBinding.getSkillOverride?.()).toEqual({ model: "gpt-6.2-sol", effort: "low" });
+  } finally {
+    controller.abort();
+    await manager.close();
+    await provider.stop();
+  }
+}, 20_000);

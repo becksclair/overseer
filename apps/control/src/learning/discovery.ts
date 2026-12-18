@@ -5,6 +5,7 @@ import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { z } from "zod";
 import { ContainedDirectory } from "../contained-directory.ts";
 import { parseSkillModelEffort, type SkillModelEffortOverride } from "../skill-model-effort.ts";
+import { LEARNED_AUTHOR } from "./skill.ts";
 
 export const findProceduresToolName = "find_procedures";
 export const readProcedureToolName = "read_procedure";
@@ -43,6 +44,7 @@ const metadata = z.object({
   name: z.string(),
   description: z.string().trim().min(1),
   "disable-model-invocation": z.unknown().optional(),
+  metadata: z.unknown().optional(),
   model: z.unknown().optional(),
   effort: z.unknown().optional(),
   thinking: z.unknown().optional(),
@@ -109,8 +111,17 @@ async function load(
 
     const parsedFrontmatter = Bun.YAML.parse(match[1]!);
     const fields = metadata.parse(parsedFrontmatter);
+    const rawMeta = fields.metadata;
+    const learned =
+      typeof rawMeta === "object" &&
+      rawMeta !== null &&
+      !Array.isArray(rawMeta) &&
+      (rawMeta as Record<string, unknown>).author === LEARNED_AUTHOR;
     const parsedOverride = parseSkillModelEffort(parsedFrontmatter);
     for (const warning of parsedOverride.warnings) onWarning?.(`Skill "${name}": ${warning}`);
+    if (learned && parsedOverride.override) {
+      onWarning?.(`Skill "${name}": Ignored model/effort override on learned skill.`);
+    }
     if (fields["disable-model-invocation"] === true) return "hidden";
     const description = fields.description.replace(/\s+/g, " ");
     // Frontmatter and comments are for whoever maintains the skill, not for the model.
@@ -123,7 +134,7 @@ async function load(
       name,
       description,
       body,
-      ...(parsedOverride.override && { executionOverride: parsedOverride.override }),
+      ...(!learned && parsedOverride.override && { executionOverride: parsedOverride.override }),
     };
   } catch {
     // Missing, linked, unreadable or malformed. The path and error stay local.
@@ -198,6 +209,7 @@ export function procedureDiscovery(
       const listed = new Set<string>();
       let finds = 0;
       let reading = false;
+      let activeOverride: SkillModelEffortOverride | undefined;
 
       async function find(task: string, current: () => boolean) {
         if (finds >= MAX_FINDS) return denied("Enough procedure searches for this request");
@@ -244,11 +256,15 @@ export function procedureDiscovery(
         if (!current()) return stale;
         if (typeof procedure !== "object")
           return unavailable("That procedure is no longer available");
+        if (procedure.executionOverride) {
+          activeOverride = procedure.executionOverride;
+        }
         return untrusted({ name, procedure: procedure.body });
       }
 
       return {
         tools,
+        getSkillOverride: () => (isCurrent() ? activeOverride : undefined),
         async invoke(name, args, { signal }) {
           const current = () => !signal?.aborted && isCurrent() === true;
           if (!current()) return stale;

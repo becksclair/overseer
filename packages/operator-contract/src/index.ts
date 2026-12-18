@@ -211,6 +211,14 @@ export const requestedModelSchema = z.strictObject({
   effort: z.enum(["none", "minimal", "low", "medium", "high", "xhigh", "max", "unspecified"]),
 });
 
+export type OperatorSkillEffort = "off" | "minimal" | "low" | "medium" | "high" | "xhigh";
+
+/** Turn-scoped execution override requested by an activated owner-authored skill. */
+export type OperatorSkillExecutionOverride = Readonly<{
+  model?: string;
+  effort?: OperatorSkillEffort;
+}>;
+
 export type OperatorToolBinding = {
   /** Live desktop grant for this dispatch only. The host can pause each inference for speech. */
   desktop?: {
@@ -285,6 +293,12 @@ export type OperatorToolBinding = {
       requestedModel?: z.infer<typeof requestedModelSchema>;
     },
   ): Promise<unknown>;
+  /**
+   * Optional turn-scoped skill execution override activated by a tool call (for example
+   * loading a plugin skill or owner-authored procedure). Read before each inference step and
+   * automatically discarded when the turn finishes.
+   */
+  getSkillOverride?: () => OperatorSkillExecutionOverride | undefined;
 };
 
 /** Live authority for this dispatch only. A reconciled action never carries it. */
@@ -296,6 +310,12 @@ export type OperatorDispatchContext = {
    * without per-run effort ignores it.
    */
   effort?: "low" | "medium" | "high";
+  /**
+   * Optional turn-scoped skill override active when this prompt starts (for example a single-skill
+   * plugin auto-loaded on subagent init). Always restored to the thread's default when the turn
+   * finishes, fails, or aborts.
+   */
+  skillOverride?: OperatorSkillExecutionOverride;
 };
 
 export interface OperatorContract {

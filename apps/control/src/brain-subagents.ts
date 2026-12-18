@@ -1150,6 +1150,7 @@ export class BrainSubagentCoordinator {
       try {
         const events = await live.operator.events(abort.signal);
         iterator = events[Symbol.asyncIterator]();
+        const initialSkillOverride = live.pluginRuntime?.consumeInitSkillOverride();
         const dispatch = await live.operator.dispatch(
           {
             kind: "prompt",
@@ -1157,7 +1158,12 @@ export class BrainSubagentCoordinator {
             commandId,
             ingestionPolicy: "exclude",
           },
-          live.pluginRuntime ? { tools: live.pluginRuntime.binding } : undefined,
+          live.pluginRuntime
+            ? {
+                tools: live.pluginRuntime.binding,
+                ...(initialSkillOverride && { skillOverride: initialSkillOverride }),
+              }
+            : undefined,
         );
         if (dispatch.kind !== "accepted") {
           settled = true;
@@ -1240,6 +1246,7 @@ export class BrainSubagentCoordinator {
           });
         }
       } finally {
+        live.pluginRuntime?.resetTurnSkillOverride();
         await iterator?.return?.(undefined).catch(() => undefined);
         if (live.activeRun === run) live.activeRun = undefined;
         if (live.activeAbort === abort) live.activeAbort = undefined;
