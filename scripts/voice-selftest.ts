@@ -1368,9 +1368,9 @@ export async function placeCall(
       seen = after.entries;
     }
 
-    // The same button starts a new call once the assistant has hung up.
+    // The same button starts a new call once the assistant has hung up or stopSession begins teardown.
     await page.evaluate(
-      `document.querySelector("#activity-label")?.textContent !== "Ready" && document.querySelector("#start-session").click()`,
+      `document.querySelector("#activity-label")?.textContent !== "Ready" && document.querySelector("#start-session")?.textContent?.trim() !== "Start voice" && document.querySelector("#start-session").click()`,
     );
     await until("the call to end", 20_000, async () =>
       (await snapshot()).activity === "Ready" ? true : undefined,
@@ -1385,7 +1385,7 @@ export async function placeCall(
     // Hang up anyway, so the daemon can settle the operator thread before it is stopped.
     await page
       ?.evaluate(
-        `document.querySelector("#activity-label")?.textContent !== "Ready" && document.querySelector("#start-session").click()`,
+        `document.querySelector("#activity-label")?.textContent !== "Ready" && document.querySelector("#start-session")?.textContent?.trim() !== "Start voice" && document.querySelector("#start-session").click()`,
       )
       .catch(() => undefined);
   }
