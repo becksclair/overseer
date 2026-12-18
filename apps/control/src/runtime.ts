@@ -4632,51 +4632,51 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   ? { priorDialogueAgeMs: Math.max(0, Date.now() - newestAt) }
                   : {}),
               });
-              const nextConnection: OpenAiConnection = existingConnection
-                ? {
-                    ...existingConnection,
-                    providerSessionId: call.providerSessionId,
-                    sessionChannel: resolvedSessionChannel,
-                    state: "ready",
-                    standby: false,
-                    surroundings,
-                  }
-                : {
-                    capture,
-                    callDevice,
-                    connectionEpoch: owner.connectionEpoch,
-                    providerSessionId: call.providerSessionId,
-                    sessionChannel: resolvedSessionChannel,
-                    toolContext,
-                    ownerEventId,
-                    voiceCallId,
-                    owner: ledger.sessionOwner(sessionId),
-                    state: "ready",
-                    surroundings,
-                  };
-              if (call.replacedProviderSessionId) {
-                closedOpenAiCalls.set(call.replacedProviderSessionId, {
-                  connectionEpoch: owner.connectionEpoch,
-                  originEventSequence: ledger.sessionEventSequence(sessionId),
-                  ...(intent?.voiceCallId === voiceCallId ? { recoveryIntent: intent } : {}),
-                });
-                // Commit the swapped connection immediately so a superseding swap sees the live providerSessionId.
-                connection = nextConnection;
-                openAiConnections.set(sessionId, connection);
-                // Materialize any terminal delegation on the retired call that completed during
-                // standby or the pre-Enter-swap window so Exit swap drains it cleanly.
-                const eligible = ledger.eligibleDelegation(
-                  sessionId,
-                  call.replacedProviderSessionId,
-                );
-                if (eligible?.terminalEventSequence) {
-                  const terminal = ledger
-                    .replay(sessionId, eligible.terminalEventSequence - 1)
-                    .events.find((event) => event.sequence === eligible.terminalEventSequence);
-                  if (terminal) void deliverTerminalCallback(terminal);
-                }
-              }
               try {
+                const nextConnection: OpenAiConnection = existingConnection
+                  ? {
+                      ...existingConnection,
+                      providerSessionId: call.providerSessionId,
+                      sessionChannel: resolvedSessionChannel,
+                      state: "ready",
+                      standby: false,
+                      surroundings,
+                    }
+                  : {
+                      capture,
+                      callDevice,
+                      connectionEpoch: owner.connectionEpoch,
+                      providerSessionId: call.providerSessionId,
+                      sessionChannel: resolvedSessionChannel,
+                      toolContext,
+                      ownerEventId,
+                      voiceCallId,
+                      owner: ledger.sessionOwner(sessionId),
+                      state: "ready",
+                      surroundings,
+                    };
+                if (call.replacedProviderSessionId) {
+                  closedOpenAiCalls.set(call.replacedProviderSessionId, {
+                    connectionEpoch: owner.connectionEpoch,
+                    originEventSequence: ledger.sessionEventSequence(sessionId),
+                    ...(intent?.voiceCallId === voiceCallId ? { recoveryIntent: intent } : {}),
+                  });
+                  // Commit the swapped connection immediately so a superseding swap sees the live providerSessionId.
+                  connection = nextConnection;
+                  openAiConnections.set(sessionId, connection);
+                  // Materialize any terminal delegation on the retired call that completed during
+                  // standby or the pre-Enter-swap window so Exit swap drains it cleanly.
+                  const eligible = ledger.eligibleDelegation(
+                    sessionId,
+                    call.replacedProviderSessionId,
+                  );
+                  if (eligible?.terminalEventSequence) {
+                    const terminal = ledger
+                      .replay(sessionId, eligible.terminalEventSequence - 1)
+                      .events.find((event) => event.sequence === eligible.terminalEventSequence);
+                    if (terminal) void deliverTerminalCallback(terminal);
+                  }
+                }
                 if (creation.abort.signal.aborted)
                   throw new Error("Voice call ended during signaling");
                 if (!analysisSwap)
