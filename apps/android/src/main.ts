@@ -23,6 +23,7 @@ import {
   problemReportResultSchema,
   settingsCapabilitiesSchema,
   withOperatorOption,
+  voiceCallEndedControlMessageSchema,
   voiceWorkStatusLabel,
   clearVoiceNativeState,
   consumeVoiceNativeConfirmation,
@@ -522,6 +523,7 @@ const acceptanceOpenAiOracle = {
 };
 let liveSpeaking: LiveSpeakingState | undefined;
 let spokenFarewell: SpokenFarewell | undefined;
+let pendingVoiceEndTimer: number | undefined;
 let activeTaskId: string | undefined;
 let acceptedTaskId: string | undefined;
 /** Requests held until T3 Code answers: they leave the composer free, and Stop can end each. */
@@ -2012,6 +2014,24 @@ async function onControlMessage(raw: string) {
     document.dispatchEvent(new CustomEvent("overseer-usage-updated", { detail: parsed }));
     return;
   }
+  if (message.type === "voice_call_ended") {
+    const parsed = voiceCallEndedControlMessageSchema.parse(message);
+    const activeSessionId = thread.identity?.sessionId ?? thread.target?.sessionId;
+    if (!activeSessionId || parsed.sessionId !== activeSessionId) return;
+    if (
+      parsed.connectionEpoch !== undefined &&
+      thread.identity &&
+      parsed.connectionEpoch !== thread.identity.connectionEpoch
+    )
+      return;
+    if (voiceCall.phase !== "active" && voiceCall.phase !== "connecting") return;
+    if (parsed.waitForPlayback && activeProvider === "gemini") {
+      scheduleGeminiVoiceEnd(voiceCall.generation);
+    } else {
+      void finishConversation().catch(showError);
+    }
+    return;
+  }
   if (message.type === "event") {
     const event = parseEventEnvelope(message.event);
     const replay = message.replay === true;
@@ -2143,6 +2163,51 @@ type OpenAiMediaStage = {
   localAudioDirection: string | null;
   remoteAudioDirection: string | null;
 };
+
+function clearPendingVoiceEnd() {
+  if (pendingVoiceEndTimer !== undefined) {
+    clearTimeout(pendingVoiceEndTimer);
+    pendingVoiceEndTimer = undefined;
+  }
+}
+
+function scheduleGeminiVoiceEnd(generation: number) {
+  clearPendingVoiceEnd();
+  const startedAt = Date.now();
+  let sawBusy = false;
+  let quietSince: number | undefined;
+  const check = () => {
+    pendingVoiceEndTimer = undefined;
+    if (!voiceCall.isCurrent(generation) || activeProvider !== "gemini") return;
+    const now = Date.now();
+    const busy = Boolean(geminiHost?.awaitingOutputCompletion) || geminiSources.size > 0;
+    if (now - startedAt >= 8_000) {
+      void finishConversation().catch(showError);
+      return;
+    }
+    if (busy) {
+      sawBusy = true;
+      quietSince = undefined;
+      pendingVoiceEndTimer = window.setTimeout(check, 100);
+      return;
+    }
+    if (!sawBusy) {
+      if (now - startedAt >= 2_500) {
+        void finishConversation().catch(showError);
+        return;
+      }
+      pendingVoiceEndTimer = window.setTimeout(check, 100);
+      return;
+    }
+    quietSince ??= now;
+    if (now - quietSince >= 600) {
+      void finishConversation().catch(showError);
+      return;
+    }
+    pendingVoiceEndTimer = window.setTimeout(check, 100);
+  };
+  pendingVoiceEndTimer = window.setTimeout(check, 100);
+}
 
 function startSpokenFarewell(generation: number, isPlaybackActive: () => boolean) {
   spokenFarewell?.close();
@@ -3034,6 +3099,7 @@ async function releaseVoice(
   analysisMode.setCallRunning(false);
   syncVoiceOrb(false);
   screenShare.clear();
+  clearPendingVoiceEnd();
   spokenFarewell?.close();
   spokenFarewell = undefined;
   callAudio.hideControls();

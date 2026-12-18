@@ -93,6 +93,11 @@ const coreSpecs: ToolSpec[] = [
       pauseMs: z.number().int().min(50).max(2000).optional(),
     }),
   },
+  {
+    name: "end_voice_call",
+    description: "End the active Overseer voice call cleanly after a brief goodbye.",
+    schema: z.strictObject({ reason: z.string().trim().min(1).max(240).optional() }),
+  },
 ];
 
 const deferredSpecs: ToolSpec[] = [
@@ -282,14 +287,15 @@ function toolNames(binding: OperatorToolBinding): string[] {
   return binding.tools.map((tool) => tool.name);
 }
 
-test("wrapping a 33-tool registry defers schemas and cuts upfront tokens by over 60%", () => {
+test("wrapping a 34-tool registry defers schemas and cuts upfront tokens by over 60%", () => {
   const { binding } = makeRegistryBinding();
   const registry = new DeferredToolRegistry();
-  expect(binding.tools).toHaveLength(33);
+  expect(binding.tools).toHaveLength(34);
   expect(DEFAULT_CORE_BRAIN_TOOLS.has("memory_recall")).toBe(true);
   expect(DEFAULT_CORE_BRAIN_TOOLS.has("js")).toBe(true);
   expect(DEFAULT_CORE_BRAIN_TOOLS.has("end_phone_call")).toBe(true);
   expect(DEFAULT_CORE_BRAIN_TOOLS.has("send_dtmf")).toBe(true);
+  expect(DEFAULT_CORE_BRAIN_TOOLS.has("end_voice_call")).toBe(true);
 
   const beforeTokens = estimateTokens(binding.tools);
   const wrapped = registry.wrap(binding, { sessionId: "session-1", threadGeneration: 1 });
@@ -300,6 +306,7 @@ test("wrapping a 33-tool registry defers schemas and cuts upfront tokens by over
   expect(toolNames(wrapped)).toContain(TOOL_SEARCH_TOOL_NAME);
   expect(toolNames(wrapped)).toContain("end_phone_call");
   expect(toolNames(wrapped)).toContain("send_dtmf");
+  expect(toolNames(wrapped)).toContain("end_voice_call");
   expect(toolNames(wrapped)).not.toContain("get_call_weather");
   expect(toolNames(wrapped)).not.toContain("draft_message");
   expect(afterTokens).toBeLessThan(beforeTokens);

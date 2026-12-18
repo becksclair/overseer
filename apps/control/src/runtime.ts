@@ -114,6 +114,11 @@ import {
   sendDtmfToolName,
   type PhoneCallToolEvent,
 } from "./phone-call-tools.ts";
+import {
+  endVoiceCallToolName,
+  type VoiceCallEndOutcome,
+  type VoiceCallEndRequest,
+} from "./voice-call-tools.ts";
 import { SnapshotStore } from "./snapshot-store.ts";
 import { T3ThreadWatcher, type T3ThreadWatcherOptions } from "./t3-thread-watcher.ts";
 import { WatchRulesBroker, type AmbiguousEventTriager } from "./watch-rules.ts";
@@ -389,6 +394,12 @@ type GeminiConnection = {
   state: "ready" | "reconnectable" | "closed";
   /** Immutable session-event cursor captured when the transport became terminally closed. */
   closedAtEventSequence?: number;
+  pendingEnd?: {
+    reason: string;
+    waitingForResult: boolean;
+    due?: boolean;
+    timer?: ReturnType<typeof setTimeout>;
+  };
   calls: Map<
     string,
     {
@@ -514,6 +525,14 @@ export type OperatorRuntimeOptions = Omit<
       responseInstructions?: string;
     }): Promise<void>;
     closeCall(voiceSessionId: string): void;
+    requestCallEnd?(
+      target: { voiceSessionId: string; providerSessionId?: string },
+      options?: {
+        reason?: string;
+        waitForResult?: boolean;
+        onEnd?: () => void;
+      },
+    ): boolean;
     closeAll(): void;
     /** Hot-update standing instructions on an active Live call (for owner unlock / lockout). */
     updateSessionInstructions?(
@@ -1370,6 +1389,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     ownerEventId: string | null;
     owner: "desktop" | "android";
     state: "ready" | "closed";
+    endingReason?: string;
     sessionChannel?: SessionChannel;
     /** Direct live/bridge phone-call tool binding, shared with runtime.invokePhoneCallTool. */
     phoneCallTools?: OperatorToolBinding;
@@ -1992,6 +2012,16 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           claimed.providerSessionId,
           claimed.providerCallId,
         );
+        if (gemini.pendingEnd?.waitingForResult) {
+          const { reason, timer } = gemini.pendingEnd;
+          if (timer) clearTimeout(timer);
+          gemini.pendingEnd = undefined;
+          service.broadcastVoiceCallEnded(event.sessionId, {
+            connectionEpoch: gemini.connectionEpoch,
+            reason,
+            waitForPlayback: true,
+          });
+        }
       } catch (error) {
         ledger.markDelegationCallbackIndeterminate(
           claimed.delegationId,
@@ -3591,6 +3621,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   };
 
   const closeGeminiCall = (sessionId: string, current: GeminiConnection) => {
+    if (current.pendingEnd?.timer) clearTimeout(current.pendingEnd.timer);
+    current.pendingEnd = undefined;
     current.state = "closed";
     // Capture the causal anchor exactly once at terminal close. Control reconnects
     // must not move this origin into a later session-event tail.
@@ -3649,6 +3681,16 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           .events.find((event) => event.sequence === eligible.terminalEventSequence);
         if (terminal) void deliverTerminalCallback(terminal);
       }
+      if (current?.state === "ready" && current.pendingEnd?.due) {
+        const { reason, timer } = current.pendingEnd;
+        if (timer) clearTimeout(timer);
+        current.pendingEnd = undefined;
+        service.broadcastVoiceCallEnded(input.sessionId, {
+          connectionEpoch: current.connectionEpoch,
+          reason,
+          waitForPlayback: true,
+        });
+      }
       return;
     }
     if (
@@ -3675,7 +3717,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       const instruction =
         message.name === "cancel_operator_task" || message.name === "submit_task_draft"
           ? undefined
-          : message.arguments.instruction;
+          : message.name === "end_voice_call"
+            ? message.arguments.reason
+            : message.arguments.instruction;
       if (
         seen.name !== message.name ||
         seen.instruction !== instruction ||
@@ -3694,8 +3738,24 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       name: message.name,
       ...(message.name === "cancel_operator_task" || message.name === "submit_task_draft"
         ? {}
-        : { instruction: message.arguments.instruction }),
+        : message.name === "end_voice_call"
+          ? message.arguments.reason !== undefined
+            ? { instruction: message.arguments.reason }
+            : {}
+          : { instruction: message.arguments.instruction }),
     });
+
+    if (message.name === "end_voice_call") {
+      const result = { status: "ending" } as const;
+      current.calls.get(message.providerCallId)!.result = result;
+      sendGeminiResult(input.sessionId, current, message.providerCallId, message.name, result);
+      requestVoiceCallEnd({
+        sessionId: input.sessionId,
+        reason: message.arguments.reason ?? "Assistant ended the voice call",
+        waitForResult: false,
+      });
+      return;
+    }
 
     if (message.name === "submit_task_draft") {
       // Drafts are deliberately acknowledged without entering the command ledger.
@@ -4502,6 +4562,97 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   const outboundErrandToolEnabled = Boolean(
     options.outboundErrands || options.phoneLineControl || options.outboundResearchSources,
   );
+  const isVoiceCallActive = (sessionId: string): boolean => {
+    if (isPhoneCallSessionId(sessionId)) return false;
+    const openAi = openAiConnections.get(sessionId);
+    if (
+      openAi?.state === "ready" &&
+      (options.openAiRealtime?.isCallActive?.({
+        voiceSessionId: sessionId,
+        providerSessionId: openAi.providerSessionId,
+      }) ??
+        true)
+    ) {
+      return true;
+    }
+    return geminiConnections.get(sessionId)?.state === "ready";
+  };
+  const requestVoiceCallEnd = (input: VoiceCallEndRequest): VoiceCallEndOutcome => {
+    const { sessionId } = input;
+    const reason = input.reason.trim().slice(0, 240) || "Assistant ended the voice call";
+    const hasPendingVoiceDelegation =
+      slot.task?.sessionId === sessionId &&
+      ledger.delegationForTask(sessionId, slot.task.taskId)?.callbackState === "waiting_terminal";
+    const waitForResult = input.waitForResult ?? hasPendingVoiceDelegation;
+    if (isPhoneCallSessionId(sessionId)) {
+      return { ok: false, reason: "Use end_phone_call for phone-line sessions." };
+    }
+    const openAi = openAiConnections.get(sessionId);
+    if (
+      openAi?.state === "ready" &&
+      (options.openAiRealtime?.isCallActive?.({
+        voiceSessionId: sessionId,
+        providerSessionId: openAi.providerSessionId,
+      }) ??
+        true)
+    ) {
+      const finalizeOpenAiEnd = () => {
+        if (openAiConnections.get(sessionId) !== openAi || openAi.state !== "ready") return;
+        const intent = androidCallIntents.get(sessionId);
+        if (intent && intent.voiceCallId === openAi.voiceCallId) intent.ended = true;
+        service.broadcastVoiceCallEnded(sessionId, {
+          connectionEpoch: openAi.connectionEpoch,
+          reason,
+        });
+        closeOpenAiConnection(sessionId, openAi, false);
+      };
+      if (options.openAiRealtime?.requestCallEnd) {
+        const scheduled = options.openAiRealtime.requestCallEnd(
+          { voiceSessionId: sessionId, providerSessionId: openAi.providerSessionId },
+          { reason, waitForResult, onEnd: finalizeOpenAiEnd },
+        );
+        if (!scheduled) return { ok: false, reason: "There is no active voice call to end." };
+        openAi.endingReason = reason;
+        const intent = androidCallIntents.get(sessionId);
+        if (intent && intent.voiceCallId === openAi.voiceCallId) intent.ended = true;
+      } else {
+        openAi.endingReason = reason;
+        finalizeOpenAiEnd();
+      }
+      return { ok: true, ending: true, reason };
+    }
+    const gemini = geminiConnections.get(sessionId);
+    if (gemini?.state === "ready") {
+      const finalizeGeminiEnd = () => {
+        if (geminiConnections.get(sessionId) !== gemini) return;
+        if (gemini.pendingEnd?.timer) clearTimeout(gemini.pendingEnd.timer);
+        if (gemini.state === "reconnectable") {
+          gemini.pendingEnd = { reason, waitingForResult: false, due: true };
+          return;
+        }
+        gemini.pendingEnd = undefined;
+        if (gemini.state !== "ready") return;
+        service.broadcastVoiceCallEnded(sessionId, {
+          connectionEpoch: gemini.connectionEpoch,
+          reason,
+          waitForPlayback: true,
+        });
+      };
+      if (waitForResult && !gemini.pendingEnd?.due) {
+        if (!gemini.pendingEnd) {
+          gemini.pendingEnd = {
+            reason,
+            waitingForResult: true,
+            timer: setTimeout(finalizeGeminiEnd, 8_000),
+          };
+        }
+      } else {
+        finalizeGeminiEnd();
+      }
+      return { ok: true, ending: true, reason };
+    }
+    return { ok: false, reason: "There is no active voice call to end." };
+  };
   try {
     service = createControlService({
       ...options,
@@ -4552,6 +4703,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         return connection ? phoneCallBindingForConnection(sessionId, connection) : undefined;
       },
       onPhoneCallToolEvent: emitPhoneCallToolEvent,
+      isVoiceCallActive,
+      requestVoiceCallEnd,
+      onVoiceCallToolEvent: (event) => note("voice_call.tool", event),
       onCallMotion(sessionId, connectionEpoch, motion) {
         if (sessionTrustTier(sessionId) !== "owner") return;
         const voice = openAiConnections.get(sessionId);
@@ -5281,7 +5435,16 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             const endingIntent = ownsIntent && !reason && !intent.ended;
             if (endingIntent) intent.ended = true;
             if (reason && ownsIntent) {
-              if (intent.ended) throw new Error("Android voice call has ended");
+              if (intent.ended) {
+                if (connection?.state === "ready" && connection.endingReason) {
+                  service.broadcastVoiceCallEnded(sessionId, {
+                    connectionEpoch: connection.connectionEpoch,
+                    reason: connection.endingReason,
+                  });
+                  closeOpenAiConnection(sessionId, connection, false);
+                }
+                throw new Error("Android voice call has ended");
+              }
               // After a daemon restart the phone can still identify a media replacement
               // even though there is no previous provider connection in memory.
               intent.recovering = true;
@@ -6990,6 +7153,18 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       void prepareContext(call, connection.connectionEpoch);
       return;
     }
+    if (call.name === endVoiceCallToolName) {
+      if (externalPhoneSession) {
+        throw new Error("end_voice_call is blocked in external_phone sessions");
+      }
+      const outcome = requestVoiceCallEnd({
+        sessionId: call.voiceSessionId,
+        reason: call.reason ?? call.instruction ?? "Assistant ended the voice call",
+        waitForResult: false,
+      });
+      if (!outcome.ok) throw new Error(outcome.reason);
+      return;
+    }
     if (call.name === endPhoneCallToolName || call.name === sendDtmfToolName) {
       const args =
         call.name === endPhoneCallToolName
@@ -8272,6 +8447,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       options.openAiRealtime?.closeAll();
       openAiConnections.clear();
       androidCallIntents.clear();
+      for (const gemini of geminiConnections.values()) {
+        if (gemini.pendingEnd?.timer) clearTimeout(gemini.pendingEnd.timer);
+        gemini.pendingEnd = undefined;
+      }
       geminiConnections.clear();
       phoneTrustSessions.clear();
       phoneCallMeta.clear();

@@ -729,7 +729,7 @@ export async function attach(debugPort: number) {
   };
 }
 
-const FAREWELL_ENDED = `!!window.overseerSyntheticMic?.trace.some(event => event.type === "overseer.farewell.ended" || event.type === "overseer.phone_call.ended")`;
+const FAREWELL_ENDED = `!!window.overseerSyntheticMic?.trace.some(event => event.type === "overseer.farewell.ended" || event.type === "overseer.phone_call.ended" || event.type === "overseer.voice_call.ended")`;
 const SNAPSHOT = `({
   farewellEnded: ${FAREWELL_ENDED},
   activity: document.querySelector("#activity-label")?.textContent ?? "",
