@@ -33,6 +33,7 @@ import { WorkGraphProjector, type WorkGraphCodingThreadStatus } from "./work-gra
 import { PluginManager } from "./plugin-manager.ts";
 import { OnePasswordSecretPlane } from "./onepassword-secrets.ts";
 import { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
+import { PhoneLineControlBridge } from "./phone-line-control.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import { PortableMcpPool } from "./portable-mcp-pool.ts";
 import { LEARNING_EXECUTOR } from "./learning-executor.ts";
@@ -683,6 +684,12 @@ async function startDaemon(
     console.error("1Password configuration", errorMessage(error));
   });
   const phoneLinePassphrase = new PhoneLinePassphraseStore(dirname(ledgerPath));
+  const phoneLineControl = new PhoneLineControlBridge({
+    ...(process.env.OVERSEER_PHONE_LINE_DEVICE_ID?.trim()
+      ? { authorizedDeviceId: process.env.OVERSEER_PHONE_LINE_DEVICE_ID.trim() }
+      : {}),
+    onError: (error) => console.error("Phone-line control", errorMessage(error)),
+  });
   const pluginStateDir = join(dirname(ledgerPath), "plugin-state");
   const pluginGrants = new PortableMcpGrants(ledger.database);
   const pluginMcpPool = new PortableMcpPool({
@@ -1144,6 +1151,8 @@ async function startDaemon(
     plugins: pluginManager,
     onePassword,
     phoneLinePassphrase,
+    phoneLineControl,
+    phoneCallControl: phoneLineControl.asPhoneCallControlAdapter(),
     onOnePasswordSettingsChanged: async () => {
       await brainSubagents.closeAllPluginSubagents();
       await pluginMcpPool.evictAll();
@@ -1286,6 +1295,7 @@ async function startDaemon(
       } finally {
         try {
           pluginManager.close();
+          phoneLineControl.close();
           onePassword.close();
           await pluginMcpPool.close();
           await nodeRepl.close();

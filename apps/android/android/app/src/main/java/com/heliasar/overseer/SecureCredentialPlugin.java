@@ -321,6 +321,10 @@ public class SecureCredentialPlugin extends Plugin {
         return config.origin().replaceAll("/$", "") + path;
     }
 
+    static String endpointFor(DeviceConfig config, String path) {
+        return endpoint(config, path);
+    }
+
     static String encodePathComponent(String value) {
         try {
             return URLEncoder.encode(value, "UTF-8").replace("+", "%20");

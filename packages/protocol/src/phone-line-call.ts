@@ -1,0 +1,223 @@
+import { z } from "zod";
+import { e164PhoneNumberSchema } from "./phone-line.ts";
+
+export const PHONE_LINE_CALL_STATES = ["idle", "ringing", "dialing", "active", "ended"] as const;
+export const PHONE_LINE_CALL_DIRECTIONS = ["inbound", "outbound"] as const;
+export const PHONE_LINE_AUDIO_ROUTES = [
+  "usb_headset",
+  "wired_headset",
+  "earpiece",
+  "speaker",
+  "bluetooth",
+  "streaming",
+  "unknown",
+] as const;
+export const PHONE_LINE_TARGET_AUDIO_ROUTES = [
+  "usb_headset",
+  "earpiece",
+  "speaker",
+  "bluetooth",
+] as const;
+
+export const PHONE_LINE_DTMF_PATTERN = /^[0-9*#,wW]{1,32}$/;
+export const PHONE_LINE_DEFAULT_DTMF_PAUSE_MS = 250 as const;
+export const PHONE_LINE_MIN_DTMF_PAUSE_MS = 50 as const;
+export const PHONE_LINE_MAX_DTMF_PAUSE_MS = 2_000 as const;
+/** Verified 2-ring timing on HyperOS 3.0 is ~7 s (3.5 s per ring). */
+export const PHONE_LINE_RING_DURATION_MS = 3_500 as const;
+
+export const phoneLineCallStateSchema = z.enum(PHONE_LINE_CALL_STATES);
+export type PhoneLineCallState = z.infer<typeof phoneLineCallStateSchema>;
+
+export const phoneLineCallDirectionSchema = z.enum(PHONE_LINE_CALL_DIRECTIONS);
+export type PhoneLineCallDirection = z.infer<typeof phoneLineCallDirectionSchema>;
+
+export const phoneLineAudioRouteSchema = z.enum(PHONE_LINE_AUDIO_ROUTES);
+export type PhoneLineAudioRoute = z.infer<typeof phoneLineAudioRouteSchema>;
+
+export const phoneLineTargetAudioRouteSchema = z.enum(PHONE_LINE_TARGET_AUDIO_ROUTES);
+export type PhoneLineTargetAudioRoute = z.infer<typeof phoneLineTargetAudioRouteSchema>;
+
+const hasControlChars = (value: string) => /[\r\n\0\p{Cc}]/u.test(value);
+
+const phoneLineIdSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(128)
+  .refine((value) => !hasControlChars(value), "Identifier must not contain control characters");
+
+const phoneLineAudioRouteFieldSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(128)
+  .refine((value) => !hasControlChars(value), "Audio route must not contain control characters");
+
+/**
+ * Authoritative cellular call state event emitted strictly from Android `InCallService` /
+ * `TelephonyCallback` cellular call lifecycle (never from USB audio endpoint activity).
+ */
+export const phoneLineCallStateEventSchema = z
+  .object({
+    callId: phoneLineIdSchema.nullable(),
+    state: phoneLineCallStateSchema,
+    direction: phoneLineCallDirectionSchema.nullable(),
+    callerNumber: e164PhoneNumberSchema.nullable(),
+    audioRoute: phoneLineAudioRouteFieldSchema.optional(),
+    hasDialerRole: z.boolean(),
+    usbHeadsetConnected: z.boolean(),
+    /** Optional monotonic per-device sequence number used to discard out-of-order uploads. */
+    sequence: z.number().int().nonnegative().optional(),
+    timestamp: z.iso.datetime({ offset: true }),
+  })
+  .strict();
+
+export type PhoneLineCallStateEvent = z.infer<typeof phoneLineCallStateEventSchema>;
+
+const phoneLineCommandBaseFields = {
+  commandId: phoneLineIdSchema,
+  issuedAt: z.iso.datetime({ offset: true }),
+};
+
+const phoneLineReasonSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(240)
+  .refine((value) => !hasControlChars(value), "Reason must not contain control characters");
+
+export const phoneLineAnswerCommandSchema = z
+  .object({
+    ...phoneLineCommandBaseFields,
+    type: z.literal("answer"),
+    callId: phoneLineIdSchema.optional(),
+  })
+  .strict();
+
+export const phoneLineEndCallCommandSchema = z
+  .object({
+    ...phoneLineCommandBaseFields,
+    type: z.literal("end_call"),
+    callId: phoneLineIdSchema.optional(),
+    reason: phoneLineReasonSchema.optional(),
+  })
+  .strict();
+
+export const phoneLinePlaceCallCommandSchema = z
+  .object({
+    ...phoneLineCommandBaseFields,
+    type: z.literal("place_call"),
+    phoneNumber: e164PhoneNumberSchema,
+  })
+  .strict();
+
+export const phoneLineSendDtmfCommandSchema = z
+  .object({
+    ...phoneLineCommandBaseFields,
+    type: z.literal("send_dtmf"),
+    callId: phoneLineIdSchema.optional(),
+    digits: z.string().regex(PHONE_LINE_DTMF_PATTERN),
+    pauseMs: z
+      .number()
+      .int()
+      .min(PHONE_LINE_MIN_DTMF_PAUSE_MS)
+      .max(PHONE_LINE_MAX_DTMF_PAUSE_MS)
+      .optional(),
+  })
+  .strict();
+
+export const phoneLineRouteAudioCommandSchema = z
+  .object({
+    ...phoneLineCommandBaseFields,
+    type: z.literal("route_audio"),
+    route: phoneLineTargetAudioRouteSchema.default("usb_headset"),
+  })
+  .strict();
+
+export const phoneLineCallCommandSchema = z.discriminatedUnion("type", [
+  phoneLineAnswerCommandSchema,
+  phoneLineEndCallCommandSchema,
+  phoneLinePlaceCallCommandSchema,
+  phoneLineSendDtmfCommandSchema,
+  phoneLineRouteAudioCommandSchema,
+]);
+
+export type PhoneLineCallCommand = z.infer<typeof phoneLineCallCommandSchema>;
+
+export const phoneLineCallCommandRequestSchema = z.discriminatedUnion("type", [
+  z
+    .object({
+      type: z.literal("answer"),
+      callId: phoneLineIdSchema.optional(),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("end_call"),
+      callId: phoneLineIdSchema.optional(),
+      reason: phoneLineReasonSchema.optional(),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("place_call"),
+      phoneNumber: e164PhoneNumberSchema,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("send_dtmf"),
+      callId: phoneLineIdSchema.optional(),
+      digits: z.string().regex(PHONE_LINE_DTMF_PATTERN),
+      pauseMs: z
+        .number()
+        .int()
+        .min(PHONE_LINE_MIN_DTMF_PAUSE_MS)
+        .max(PHONE_LINE_MAX_DTMF_PAUSE_MS)
+        .optional(),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("route_audio"),
+      route: phoneLineTargetAudioRouteSchema.default("usb_headset"),
+    })
+    .strict(),
+]);
+
+export type PhoneLineCallCommandRequest = z.infer<typeof phoneLineCallCommandRequestSchema>;
+
+export const phoneLineCallCommandAckSchema = z
+  .object({
+    commandId: phoneLineIdSchema,
+    ok: z.boolean(),
+    error: z
+      .string()
+      .trim()
+      .min(1)
+      .max(512)
+      .refine((value) => !hasControlChars(value), "Error must not contain control characters")
+      .optional(),
+    dtmfDigitsSent: z.string().regex(PHONE_LINE_DTMF_PATTERN).optional(),
+    timestamp: z.iso.datetime({ offset: true }),
+  })
+  .strict();
+
+export type PhoneLineCallCommandAck = z.infer<typeof phoneLineCallCommandAckSchema>;
+
+export const phoneLineControlSnapshotSchema = z
+  .object({
+    connected: z.boolean(),
+    deviceId: z.string().min(1).max(128).nullable(),
+    callState: phoneLineCallStateEventSchema.nullable(),
+    updatedAt: z.iso.datetime({ offset: true }).nullable(),
+  })
+  .strict();
+
+export type PhoneLineControlSnapshot = z.infer<typeof phoneLineControlSnapshotSchema>;
+
+export function phoneLineAutoAnswerDelayMs(answerRingDelay: number): number {
+  if (!Number.isFinite(answerRingDelay) || answerRingDelay <= 0) return 0;
+  return Math.min(Math.trunc(answerRingDelay), 10) * PHONE_LINE_RING_DURATION_MS;
+}

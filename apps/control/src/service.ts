@@ -12,6 +12,7 @@ import { latestSessionOwner } from "./ledger-projections.ts";
 import { Ledger, SessionAuthorizationError, type EventDraft } from "./ledger.ts";
 import type { CameraSettingsRecord } from "./camera-settings.ts";
 import { PhoneLinePassphraseStore, validatePhoneLinePassphrase } from "./phone-line-passphrase.ts";
+import { PhoneLineControlBridge, handlePhoneLineControlRoute } from "./phone-line-control.ts";
 import type { OperatorDriver } from "./operator-drivers.ts";
 import { hindsightToolNames, type HindsightIntegration } from "./hindsight-capture.ts";
 import { fastmailReadToolName, type FastmailReadBinding } from "./fastmail-read.ts";
@@ -386,6 +387,8 @@ export type ControlServiceOptions = {
   isPhoneCallActive?: (sessionId: string) => boolean;
   /** Adapter that forwards end_phone_call and send_dtmf to the phone bridge. */
   phoneCallControl?: PhoneCallControlAdapter;
+  /** Live Redmi cellular call-state and remote call-control bridge. */
+  phoneLineControl?: PhoneLineControlBridge;
   /**
    * Shared per-session phone-call binding owned by the runtime. When provided, operator turns and
    * direct live/bridge invocations share one idempotency state and event stream.
@@ -932,6 +935,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
     new PhoneLinePassphraseStore(
       options.stateDirectory ?? temporaryPhoneLineStateDir ?? dirname(databasePath),
     );
+  const ownsPhoneLineControl = !options.phoneLineControl;
+  const phoneLineControl =
+    options.phoneLineControl ?? new PhoneLineControlBridge({ onError: options.onError });
   const attachments = new AttachmentStore(attachmentRoot, ledger, options.displayAssetRoots);
   const snapshots = options.snapshots ?? new SnapshotStore({ maxPerSession: 3 });
   /** Per-session/epoch clear fence preventing delayed pre-Clear uploads from overwriting or deleting newer captures. */
@@ -1440,6 +1446,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     try {
       const revoked = options.revokeAndroidDevice(deviceId);
       deviceLastHttpAt.delete(deviceId);
+      phoneLineControl.disconnectDevice(deviceId);
       for (const [socket, data] of clients)
         if (data.principal.kind === "device" && data.principal.deviceId === deviceId)
           try {
@@ -2928,6 +2935,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
             );
           }
         }
+      }
+      if (url.pathname.startsWith("/v1/phone-line/")) {
+        const handled = await handlePhoneLineControlRoute(request, url, phoneLineControl, {
+          principal: authenticated,
+          disableRequestTimeout: () => bunServer.timeout(request, 0),
+        });
+        if (handled) return handled;
       }
       if (
         url.pathname === "/v1/settings/onepassword" ||
@@ -4599,16 +4613,18 @@ export function createControlService(options: ControlServiceOptions = {}) {
         !ephemeralReplay &&
         phoneCallSession &&
         (trigger === "user" || allowVoicePlugins);
+      const phoneCallAdapter =
+        options.phoneCallControl ?? options.phoneLineControl?.asPhoneCallControlAdapter();
       const phoneCallBinding = phoneCallAllowed
         ? options.phoneCallBinding
           ? options.phoneCallBinding(sessionId)
-          : options.phoneCallControl
+          : phoneCallAdapter
             ? bindPhoneCallTools({
                 sessionId,
                 isPhoneCallSession: () => options.isPhoneCallSession?.(sessionId) === true,
                 isCallActive: () =>
                   options.isPhoneCallActive ? options.isPhoneCallActive(sessionId) : true,
-                adapter: options.phoneCallControl,
+                adapter: phoneCallAdapter,
                 onEvent: options.onPhoneCallToolEvent,
               })
             : undefined
@@ -5182,9 +5198,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
       }
       return false;
     },
+    phoneLineControl,
     async close() {
       if (closed) return;
       closed = true;
+      if (ownsPhoneLineControl) phoneLineControl.close();
       stopSessionPlanBroadcast();
       options.desktopAccess?.close();
       options.camera?.closeAll();

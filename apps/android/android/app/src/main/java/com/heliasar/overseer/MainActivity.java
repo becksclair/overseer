@@ -72,6 +72,7 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(CallAudioPlugin.class);
         registerPlugin(LiveCameraPlugin.class);
         registerPlugin(NativeOpenAiMediaPlugin.class);
+        registerPlugin(PhoneLineControlPlugin.class);
         // BridgeActivity.load() dispatches getIntent() through onNewIntent() during super.onCreate().
         creatingFromSavedState = savedInstanceState != null;
         try {
@@ -123,6 +124,33 @@ public class MainActivity extends BridgeActivity {
                 assistantTicket = candidate;
                 action = AssistantLaunchState.ACTION_ASSIST;
             }
+        }
+        if (Intent.ACTION_DIAL.equals(action) && !fromHistory && !creatingFromSavedState) {
+            // Preserve the tel: dial target when holding ROLE_DIALER by routing to the native
+            // manual dial/in-call confirmation UI (never silently discarding the phone number).
+            PhoneLineCallController phoneLine = PhoneLineCallController.getInstance(getApplicationContext());
+            boolean roleHeld = PhoneLineCallController.isDialerRoleHeld(getApplicationContext());
+            String state = phoneLine.currentCallState().state();
+            boolean callLive = phoneLine.isInCallServiceBound()
+                && (PhoneLineCallState.STATE_RINGING.equals(state)
+                    || PhoneLineCallState.STATE_DIALING.equals(state)
+                    || PhoneLineCallState.STATE_ACTIVE.equals(state));
+            if (callLive || roleHeld) {
+                Intent dialUi = new Intent(this, PhoneLineInCallActivity.class)
+                    .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                if (!callLive && roleHeld) {
+                    android.net.Uri data = intent.getData();
+                    String telNumber = (data != null && "tel".equalsIgnoreCase(data.getScheme()))
+                        ? data.getSchemeSpecificPart()
+                        : "";
+                    dialUi.putExtra(PhoneLineInCallActivity.EXTRA_DIAL_NUMBER, telNumber != null ? telNumber.trim() : "");
+                }
+                startActivity(dialUi);
+            }
+            Intent launcher = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+            super.onNewIntent(launcher);
+            setIntent(launcher);
+            return;
         }
         assistantLaunch.recordIntent(action, fromHistory, creatingFromSavedState, now);
         if (handoff || AssistantLaunchState.isAssistantAction(action)) {
