@@ -1,18 +1,35 @@
-export const PRICING_VERSION = "2026-12-v1";
+export const PRICING_VERSION = "2026-12-v2";
+
+export const CONTEXT_TIER_272K = 272_000;
 
 export type BillingMode = "api" | "subscription";
 
 export type UsageSurface = "voice" | "brain" | "subagent" | "compaction" | "routine" | "ephemeral";
 
-export type TokenPriceEntry = {
-  version: string;
-  provider: string;
-  modelMatch: string;
-  billingMode: BillingMode;
+export type TokenPriceRates = {
   inputPerMillionUsd: number;
   cachedInputPerMillionUsd: number;
   cacheWritePerMillionUsd: number;
   outputPerMillionUsd: number;
+};
+
+export type TokenPriceTier = TokenPriceRates & {
+  /**
+   * Strictly-greater-than total prompt input token threshold
+   * (`inputTokens + cachedInputTokens + cacheWriteTokens > inputTokensAbove`).
+   * Matching `@earendil-works/pi-ai` `calculateCost`, crossing a tier steps up
+   * all token rates (uncached input, cached input, cache write, and output)
+   * for the entire request.
+   */
+  inputTokensAbove: number;
+};
+
+export type TokenPriceEntry = TokenPriceRates & {
+  version: string;
+  provider: string;
+  modelMatch: string;
+  billingMode: BillingMode;
+  tiers?: readonly TokenPriceTier[];
   effectiveFrom: string;
   notes?: string;
 };
@@ -32,6 +49,23 @@ function tokenEntry(entry: Omit<TokenPriceEntry, "version" | "effectiveFrom">): 
   return { version: PRICING_VERSION, effectiveFrom: EFFECTIVE_FROM, ...entry };
 }
 
+function tiered272k(
+  inputPerMillionUsd: number,
+  cachedInputPerMillionUsd: number,
+  cacheWritePerMillionUsd: number,
+  outputPerMillionUsd: number,
+): readonly TokenPriceTier[] {
+  return [
+    {
+      inputTokensAbove: CONTEXT_TIER_272K,
+      inputPerMillionUsd,
+      cachedInputPerMillionUsd,
+      cacheWritePerMillionUsd,
+      outputPerMillionUsd,
+    },
+  ];
+}
+
 function voiceEntry(entry: Omit<VoicePriceEntry, "version" | "effectiveFrom">): VoicePriceEntry {
   return { version: PRICING_VERSION, effectiveFrom: EFFECTIVE_FROM, ...entry };
 }
@@ -44,8 +78,11 @@ function voiceEntry(entry: Omit<VoicePriceEntry, "version" | "effectiveFrom">): 
  * - `cachedInputTokens` is cached prompt tokens read.
  * - `cacheWriteTokens` is prompt-cache write tokens.
  * - `outputTokens` includes reasoning tokens.
+ * - Context tiers compare `inputTokens + cachedInputTokens + cacheWriteTokens > inputTokensAbove`
+ *   (strictly greater; output tokens do not count toward the input context threshold). When
+ *   crossed, the highest matching tier applies to all four token buckets for the entire request.
  *
- * More specific entries appear before wildcard fallbacks.
+ * More specific entries appear before shorter prefixes and wildcard fallbacks.
  */
 export const TOKEN_PRICES: readonly TokenPriceEntry[] = [
   tokenEntry({
@@ -109,12 +146,271 @@ export const TOKEN_PRICES: readonly TokenPriceEntry[] = [
   }),
   tokenEntry({
     provider: "openai",
+    modelMatch: "gpt-6.3-astra",
+    billingMode: "api",
+    inputPerMillionUsd: 8,
+    cachedInputPerMillionUsd: 0.4,
+    cacheWritePerMillionUsd: 10,
+    outputPerMillionUsd: 40,
+    tiers: tiered272k(16, 0.8, 20, 60),
+  }),
+  tokenEntry({
+    provider: "openai",
+    modelMatch: "gpt-6.2-astra-healthcare",
+    billingMode: "api",
+    inputPerMillionUsd: 8,
+    cachedInputPerMillionUsd: 0.4,
+    cacheWritePerMillionUsd: 10,
+    outputPerMillionUsd: 40,
+    tiers: tiered272k(16, 0.8, 20, 60),
+  }),
+  tokenEntry({
+    provider: "openai",
+    modelMatch: "gpt-6.2-astra",
+    billingMode: "api",
+    inputPerMillionUsd: 8,
+    cachedInputPerMillionUsd: 0.4,
+    cacheWritePerMillionUsd: 10,
+    outputPerMillionUsd: 40,
+    tiers: tiered272k(16, 0.8, 20, 60),
+  }),
+  tokenEntry({
+    provider: "openai",
+    modelMatch: "gpt-6-astra-healthcare",
+    billingMode: "api",
+    inputPerMillionUsd: 10,
+    cachedInputPerMillionUsd: 1,
+    cacheWritePerMillionUsd: 0,
+    outputPerMillionUsd: 50,
+    tiers: tiered272k(20, 2, 0, 75),
+  }),
+  tokenEntry({
+    provider: "openai",
+    modelMatch: "gpt-6-astra",
+    billingMode: "api",
+    inputPerMillionUsd: 10,
+    cachedInputPerMillionUsd: 1,
+    cacheWritePerMillionUsd: 12.5,
+    outputPerMillionUsd: 50,
+    tiers: tiered272k(20, 2, 25, 75),
+  }),
+  tokenEntry({
+    provider: "openai",
+    modelMatch: "gpt-6.2-sol-healthcare",
+    billingMode: "api",
+    inputPerMillionUsd: 2,
+    cachedInputPerMillionUsd: 0.1,
+    cacheWritePerMillionUsd: 2.5,
+    outputPerMillionUsd: 10,
+    tiers: tiered272k(4, 0.2, 5, 15),
+  }),
+  tokenEntry({
+    provider: "openai",
+    modelMatch: "gpt-6.2-sol",
+    billingMode: "api",
+    inputPerMillionUsd: 2,
+    cachedInputPerMillionUsd: 0.1,
+    cacheWritePerMillionUsd: 2.5,
+    outputPerMillionUsd: 10,
+    tiers: tiered272k(4, 0.2, 5, 15),
+  }),
+  tokenEntry({
+    provider: "openai",
+    modelMatch: "gpt-6.1-sol-healthcare",
+    billingMode: "api",
+    inputPerMillionUsd: 2,
+    cachedInputPerMillionUsd: 0.1,
+    cacheWritePerMillionUsd: 0,
+    outputPerMillionUsd: 10,
+    tiers: tiered272k(4, 0.2, 0, 15),
+  }),
+  tokenEntry({
+    provider: "openai",
+    modelMatch: "gpt-6.1-sol",
+    billingMode: "api",
+    inputPerMillionUsd: 2,
+    cachedInputPerMillionUsd: 0.1,
+    cacheWritePerMillionUsd: 2.5,
+    outputPerMillionUsd: 10,
+    tiers: tiered272k(4, 0.2, 5, 15),
+  }),
+  tokenEntry({
+    provider: "openai",
+    modelMatch: "gpt-6-sol",
+    billingMode: "api",
+    inputPerMillionUsd: 2,
+    cachedInputPerMillionUsd: 0.2,
+    cacheWritePerMillionUsd: 2.5,
+    outputPerMillionUsd: 10,
+    tiers: tiered272k(4, 0.4, 5, 15),
+  }),
+  tokenEntry({
+    provider: "openai",
     modelMatch: "gpt-6.1-terra",
     billingMode: "api",
     inputPerMillionUsd: 1,
     cachedInputPerMillionUsd: 0.05,
     cacheWritePerMillionUsd: 1.25,
     outputPerMillionUsd: 5,
+    tiers: tiered272k(2, 0.1, 2.5, 7.5),
+  }),
+  tokenEntry({
+    provider: "openai",
+    modelMatch: "gpt-6-luna",
+    billingMode: "api",
+    inputPerMillionUsd: 0.1,
+    cachedInputPerMillionUsd: 0.01,
+    cacheWritePerMillionUsd: 0.125,
+    outputPerMillionUsd: 0.5,
+    tiers: tiered272k(0.2, 0.02, 0.25, 0.75),
+  }),
+  tokenEntry({
+    provider: "openai",
+    modelMatch: "gpt-6-cyber",
+    billingMode: "api",
+    inputPerMillionUsd: 20,
+    cachedInputPerMillionUsd: 2,
+    cacheWritePerMillionUsd: 25,
+    outputPerMillionUsd: 100,
+    tiers: tiered272k(40, 4, 50, 150),
+  }),
+  tokenEntry({
+    provider: "openai",
+    modelMatch: "gpt-5.6-terra",
+    billingMode: "api",
+    inputPerMillionUsd: 2,
+    cachedInputPerMillionUsd: 0.2,
+    cacheWritePerMillionUsd: 2.5,
+    outputPerMillionUsd: 12,
+    tiers: tiered272k(4, 0.4, 5, 18),
+  }),
+  tokenEntry({
+    provider: "openai",
+    modelMatch: "gpt-5.6-sol",
+    billingMode: "api",
+    inputPerMillionUsd: 4,
+    cachedInputPerMillionUsd: 0.4,
+    cacheWritePerMillionUsd: 5,
+    outputPerMillionUsd: 20,
+    tiers: tiered272k(8, 0.8, 10, 30),
+  }),
+  tokenEntry({
+    provider: "openai",
+    modelMatch: "gpt-5.6-luna",
+    billingMode: "api",
+    inputPerMillionUsd: 0.2,
+    cachedInputPerMillionUsd: 0.02,
+    cacheWritePerMillionUsd: 0.25,
+    outputPerMillionUsd: 1.2,
+    tiers: tiered272k(0.4, 0.04, 0.5, 1.8),
+  }),
+  tokenEntry({
+    provider: "openai",
+    modelMatch: "gpt-5.6-cyber",
+    billingMode: "api",
+    inputPerMillionUsd: 12.5,
+    cachedInputPerMillionUsd: 1.25,
+    cacheWritePerMillionUsd: 15.625,
+    outputPerMillionUsd: 75,
+  }),
+  tokenEntry({
+    provider: "openai",
+    modelMatch: "gpt-5.5-pro",
+    billingMode: "api",
+    inputPerMillionUsd: 30,
+    cachedInputPerMillionUsd: 0,
+    cacheWritePerMillionUsd: 0,
+    outputPerMillionUsd: 180,
+    tiers: tiered272k(60, 0, 0, 270),
+  }),
+  tokenEntry({
+    provider: "openai",
+    modelMatch: "gpt-5.5",
+    billingMode: "api",
+    inputPerMillionUsd: 5,
+    cachedInputPerMillionUsd: 0.5,
+    cacheWritePerMillionUsd: 0,
+    outputPerMillionUsd: 30,
+    tiers: tiered272k(10, 1, 0, 45),
+  }),
+  tokenEntry({
+    provider: "openai",
+    modelMatch: "gpt-5.4-pro",
+    billingMode: "api",
+    inputPerMillionUsd: 30,
+    cachedInputPerMillionUsd: 0,
+    cacheWritePerMillionUsd: 0,
+    outputPerMillionUsd: 180,
+    tiers: tiered272k(60, 0, 0, 270),
+  }),
+  tokenEntry({
+    provider: "openai",
+    modelMatch: "gpt-5.4-mini",
+    billingMode: "api",
+    inputPerMillionUsd: 0.75,
+    cachedInputPerMillionUsd: 0.075,
+    cacheWritePerMillionUsd: 0,
+    outputPerMillionUsd: 4.5,
+  }),
+  tokenEntry({
+    provider: "openai",
+    modelMatch: "gpt-5.4-nano",
+    billingMode: "api",
+    inputPerMillionUsd: 0.2,
+    cachedInputPerMillionUsd: 0.02,
+    cacheWritePerMillionUsd: 0,
+    outputPerMillionUsd: 1.25,
+  }),
+  tokenEntry({
+    provider: "openai",
+    modelMatch: "gpt-5.4",
+    billingMode: "api",
+    inputPerMillionUsd: 2.5,
+    cachedInputPerMillionUsd: 0.25,
+    cacheWritePerMillionUsd: 0,
+    outputPerMillionUsd: 15,
+    tiers: tiered272k(5, 0.5, 0, 22.5),
+  }),
+  tokenEntry({
+    provider: "openai",
+    modelMatch: "gpt-daybreak-blue-latest",
+    billingMode: "api",
+    inputPerMillionUsd: 5,
+    cachedInputPerMillionUsd: 0.5,
+    cacheWritePerMillionUsd: 6.25,
+    outputPerMillionUsd: 30,
+    tiers: tiered272k(10, 1, 12.5, 45),
+  }),
+  tokenEntry({
+    provider: "openai",
+    modelMatch: "gpt-daybreak-red-latest",
+    billingMode: "api",
+    inputPerMillionUsd: 12.5,
+    cachedInputPerMillionUsd: 1.25,
+    cacheWritePerMillionUsd: 15.625,
+    outputPerMillionUsd: 75,
+  }),
+  tokenEntry({
+    provider: "openai",
+    modelMatch: "gpt-6.*",
+    billingMode: "api",
+    inputPerMillionUsd: 1,
+    cachedInputPerMillionUsd: 0.05,
+    cacheWritePerMillionUsd: 1.25,
+    outputPerMillionUsd: 5,
+    tiers: tiered272k(2, 0.1, 2.5, 7.5),
+    notes: "OpenAI GPT-6.x API fallback rates with >272k context tier",
+  }),
+  tokenEntry({
+    provider: "openai",
+    modelMatch: "gpt-6",
+    billingMode: "api",
+    inputPerMillionUsd: 1,
+    cachedInputPerMillionUsd: 0.05,
+    cacheWritePerMillionUsd: 1.25,
+    outputPerMillionUsd: 5,
+    tiers: tiered272k(2, 0.1, 2.5, 7.5),
+    notes: "OpenAI GPT-6 API fallback rates with >272k context tier",
   }),
   tokenEntry({
     provider: "openai",
@@ -150,12 +446,39 @@ export const VOICE_PRICES: readonly VoicePriceEntry[] = [
   }),
 ];
 
+function isStartBoundary(model: string, index: number): boolean {
+  if (index === 0) return true;
+  const prev = model[index - 1];
+  return prev === "/" || prev === ":";
+}
+
+function isEndBoundary(model: string, endIndex: number): boolean {
+  if (endIndex === model.length) return true;
+  const next = model[endIndex];
+  return next === "-" || next === ":" || next === "@";
+}
+
 function matchesModel(model: string, pattern: string): boolean {
   if (pattern === "*") return true;
   if (pattern.endsWith("*")) {
-    return model.startsWith(pattern.slice(0, -1));
+    const prefix = pattern.slice(0, -1);
+    if (!prefix) return true;
+    let index = model.indexOf(prefix);
+    while (index !== -1) {
+      if (isStartBoundary(model, index)) return true;
+      index = model.indexOf(prefix, index + 1);
+    }
+    return false;
   }
-  return model.includes(pattern);
+
+  let index = model.indexOf(pattern);
+  while (index !== -1) {
+    if (isStartBoundary(model, index) && isEndBoundary(model, index + pattern.length)) {
+      return true;
+    }
+    index = model.indexOf(pattern, index + 1);
+  }
+  return false;
 }
 
 function cleanModel(model: string): string {
@@ -228,6 +551,28 @@ function roundUsd(value: number): number {
   return Math.round(value * 1e8) / 1e8;
 }
 
+export function resolveEffectiveTokenRates(
+  entry: TokenPriceEntry,
+  totalInputTokens: number,
+): { rates: TokenPriceRates; appliedTierAbove: number | null } {
+  const safeTotalInput = clampTokenCount(totalInputTokens);
+  let rates: TokenPriceRates = entry;
+  let appliedTierAbove: number | null = null;
+
+  for (const tier of entry.tiers ?? []) {
+    if (!Number.isFinite(tier.inputTokensAbove) || tier.inputTokensAbove < 0) continue;
+    if (
+      safeTotalInput > tier.inputTokensAbove &&
+      (appliedTierAbove === null || tier.inputTokensAbove > appliedTierAbove)
+    ) {
+      rates = tier;
+      appliedTierAbove = tier.inputTokensAbove;
+    }
+  }
+
+  return { rates, appliedTierAbove };
+}
+
 export function priceLlmUsage(input: {
   provider: string;
   model: string;
@@ -236,7 +581,13 @@ export function priceLlmUsage(input: {
   cachedInputTokens?: number;
   cacheWriteTokens?: number;
   outputTokens: number;
-}): { costUsd: number; billingMode: BillingMode; pricingVersion: string; unknownModel: boolean } {
+}): {
+  costUsd: number;
+  billingMode: BillingMode;
+  pricingVersion: string;
+  unknownModel: boolean;
+  appliedTierAbove: number | null;
+} {
   const entry = resolveTokenPrice(input.provider, input.model, input.billingMode);
   const billingMode = entry.billingMode ?? input.billingMode ?? "api";
   if (billingMode === "subscription") {
@@ -245,6 +596,7 @@ export function priceLlmUsage(input: {
       billingMode: "subscription",
       pricingVersion: entry.version,
       unknownModel: false,
+      appliedTierAbove: null,
     };
   }
 
@@ -252,12 +604,14 @@ export function priceLlmUsage(input: {
   const cachedInputTokens = clampTokenCount(input.cachedInputTokens);
   const cacheWriteTokens = clampTokenCount(input.cacheWriteTokens);
   const outputTokens = clampTokenCount(input.outputTokens);
+  const totalInputTokens = inputTokens + cachedInputTokens + cacheWriteTokens;
+  const { rates, appliedTierAbove } = resolveEffectiveTokenRates(entry, totalInputTokens);
 
   const costUsd = roundUsd(
-    (inputTokens * entry.inputPerMillionUsd +
-      cachedInputTokens * entry.cachedInputPerMillionUsd +
-      cacheWriteTokens * entry.cacheWritePerMillionUsd +
-      outputTokens * entry.outputPerMillionUsd) /
+    (inputTokens * rates.inputPerMillionUsd +
+      cachedInputTokens * rates.cachedInputPerMillionUsd +
+      cacheWriteTokens * rates.cacheWritePerMillionUsd +
+      outputTokens * rates.outputPerMillionUsd) /
       1_000_000,
   );
 
@@ -266,6 +620,7 @@ export function priceLlmUsage(input: {
     billingMode: "api",
     pricingVersion: entry.version,
     unknownModel: entry.notes?.startsWith("Unknown model") ?? false,
+    appliedTierAbove,
   };
 }
 
