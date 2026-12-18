@@ -770,6 +770,24 @@ test("analysis tools enrich timed telemetry with local clock formatting and huma
   expect(formatAnalysisDuration(328, "es-ES")).toBe("5 minutos y 28 segundos");
   expect(formatAnalysisDuration(60, "en")).toBe("1 minute");
   expect(formatAnalysisDuration(45, "es-ES")).toBe("45 segundos");
+  expect(formatAnalysisDuration(Number.NaN, "en")).toBe("0 seconds");
+  expect(formatAnalysisDuration(Number.POSITIVE_INFINITY, "es-ES")).toBe("0 segundos");
+
+  // DST transitions in Europe/Madrid: fall-back (25h day) and day after spring-forward (23h previous day).
+  const fallBackNow = Date.parse("2026-10-25T22:30:00.000Z"); // 2026-10-25 23:30 CET
+  const fallBackYesterday = Date.parse("2026-10-24T18:00:00.000Z"); // 2026-10-24 20:00 CEST
+  expect(formatAnalysisLocalTime(fallBackYesterday, fallBackNow, "Europe/Madrid", "en")).toBe(
+    "yesterday, 8:00 PM",
+  );
+  const afterSpringNow = Date.parse("2026-03-29T22:30:00.000Z"); // 2026-03-30 00:30 CEST
+  const springYesterday = Date.parse("2026-03-29T18:00:00.000Z"); // 2026-03-29 20:00 CEST
+  const springTwoDaysAgo = Date.parse("2026-03-28T18:00:00.000Z"); // 2026-03-28 19:00 CET
+  expect(formatAnalysisLocalTime(springYesterday, afterSpringNow, "Europe/Madrid", "en")).toBe(
+    "yesterday, 8:00 PM",
+  );
+  expect(formatAnalysisLocalTime(springTwoDaysAgo, afterSpringNow, "Europe/Madrid", "en")).toBe(
+    "Mar 28, 7:00 PM",
+  );
 
   const affectRing = new AffectTraceRing({ now: () => sameDayMs });
   affectRing.record("session-a", { triggerReason: "frame_tick", baselineReady: true });

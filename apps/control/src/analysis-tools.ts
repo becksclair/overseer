@@ -368,7 +368,8 @@ export function formatAnalysisLocalTime(
   const today = localDayKey(nowMs, timeZone);
   if (eventDay === today) return clock;
 
-  const yesterday = localDayKey(nowMs - 86_400_000, timeZone);
+  const [year, month, day] = today.split("-").map(Number) as [number, number, number];
+  const yesterday = new Date(Date.UTC(year, month - 1, day - 1)).toISOString().slice(0, 10);
   if (eventDay === yesterday) return `${isSpanish ? "ayer" : "yesterday"}, ${clock}`;
 
   const dateLabel = new Intl.DateTimeFormat(intlLocale, {
@@ -393,7 +394,7 @@ export function buildAnalysisLocalClock(
 }
 
 export function formatAnalysisDuration(seconds: number, locale?: VoiceLocale | null): string {
-  const total = Math.max(0, Math.round(seconds));
+  const total = Number.isFinite(seconds) ? Math.max(0, Math.round(seconds)) : 0;
   const hours = Math.floor(total / 3600);
   const minutes = Math.floor((total % 3600) / 60);
   const secs = total % 60;

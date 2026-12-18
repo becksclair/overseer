@@ -2151,10 +2151,16 @@ export class OpenAiLiveGateway {
 
   /** The conversation before a turn. With the camera on, also what she was still saying. */
   private contextOf(call: ActiveCall, turn: OpenTurn): Dialogue {
-    const before = call.dialogue.filter((entry) => !entry.visual);
+    const before = call.dialogue.filter((entry) => !entry.visual && !entry.analysis);
     const asked = turn.answering;
     const text = asked?.text.trim();
-    if (text && asked === call.open.assistant && !asked?.visualAnswer && this.cameraOn(call))
+    if (
+      text &&
+      asked === call.open.assistant &&
+      !asked?.visualAnswer &&
+      !asked?.analysis &&
+      this.cameraOn(call)
+    )
       before.push({ role: "assistant", text });
     return before.slice(-6);
   }
@@ -2404,7 +2410,7 @@ export class OpenAiLiveGateway {
         ? { glance: turn.glance }
         : {}),
     };
-    if (turn.visualAnswer !== "desktop" && !turn.analysisForgotten) {
+    if (turn.visualAnswer !== "desktop" && !isAnalysisTurn && !turn.analysisForgotten) {
       call.dialogue.push(finished);
       if (call.dialogue.length > MAX_DIALOGUE_TURNS) call.dialogue.shift();
     }
@@ -2463,7 +2469,7 @@ export class OpenAiLiveGateway {
       if (desktopSpeech) this.endDesktopSpeech(call, "cancel");
       call.claimed.add(finished);
       for (const id of [turn.delegationId, ...(turn.folded ?? [])])
-        if (id) this.tell(call, id, openAiPrompts(call.locale).folded);
+        if (id) this.tell(call, id, openAiPrompts(call.locale).folded, "conclude", true);
       return;
     }
     if (role === "user" && route && call.analysis) {
@@ -5282,7 +5288,7 @@ export class OpenAiLiveGateway {
     analysis = call.analysis === true,
   ): void {
     if (!this.append(call, kind, delegationId, note, false, analysis))
-      call.untold.push({ delegationId, note, kind, ...(analysis ? { analysis: true } : {}) });
+      call.untold.push({ delegationId, note, kind, analysis });
   }
 
   /** Report an operator outcome into the call. The name is the control runtime's contract. */

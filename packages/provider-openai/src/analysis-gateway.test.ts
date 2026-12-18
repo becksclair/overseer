@@ -1045,4 +1045,35 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
     expect(release).toBeDefined();
     ctx.gateway.closeCall("sess-analysis");
   });
+
+  test("long Analysis sessions and mid-utterance plain Exit never evict or pollute normal call dialogue", async () => {
+    const ctx = await setupAnalysisCall();
+    await ctx.speakUser("Pre-analysis user turn.");
+    await ctx.speakAssistant("Pre-analysis assistant reply.");
+
+    ctx.gateway.setAnalysisMode("sess-analysis", true, { source: "ui" });
+    for (let i = 1; i <= 14; i++) {
+      await ctx.speakUser(`Analysis diagnostic question ${i}`);
+      await ctx.speakAssistant(`Analysis diagnostic readout ${i}`);
+    }
+
+    // Start an open assistant readout and perform plain Exit (forget: false) mid-utterance.
+    ctx.emitAssistantDelta("Mid-readout diagnostic sentence.");
+    ctx.gateway.setAnalysisMode("sess-analysis", false, { forget: false, source: "ui" });
+    await Bun.sleep(45);
+
+    // Pre-analysis normal dialogue must survive intact, and the late-finishing readout must not leak into routing context.
+    expect(ctx.gateway.recentDialogue("sess-analysis", 12).map((t) => t.text)).toEqual([
+      "Pre-analysis user turn.",
+      "Pre-analysis assistant reply.",
+    ]);
+    const classifyBefore = ctx.classifyCalls.length;
+    await ctx.speakUser("Continue where we left off.");
+    const latestClassify = ctx.classifyCalls[classifyBefore] as
+      | { conversation?: Array<{ text: string }> }
+      | undefined;
+    expect(JSON.stringify(latestClassify ?? {})).not.toContain("Mid-readout diagnostic sentence.");
+    expect(JSON.stringify(latestClassify ?? {})).not.toContain("Analysis diagnostic");
+    ctx.gateway.closeCall("sess-analysis");
+  });
 });
