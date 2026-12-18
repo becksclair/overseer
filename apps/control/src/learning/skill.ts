@@ -112,15 +112,21 @@ export function parseSkillFrontmatter(
   if (!isPlainObject(parsed)) return null;
   const metadata = isPlainObject(parsed.metadata) ? parsed.metadata : null;
   const author = typeof metadata?.author === "string" ? metadata.author : null;
+  const learned = author === LEARNED_AUTHOR;
   const parsedOverride = parseSkillModelEffort(parsed);
   for (const warning of parsedOverride.warnings) onWarning?.(warning);
+  if (learned && parsedOverride.override) {
+    onWarning?.(
+      `Ignored model/effort override on learned skill (metadata.author: ${LEARNED_AUTHOR}).`,
+    );
+  }
   return {
     name: typeof parsed.name === "string" ? parsed.name : null,
     description: typeof parsed.description === "string" ? parsed.description.trim() : "",
     author,
-    learned: author === LEARNED_AUTHOR,
+    learned,
     ...(parsed["disable-model-invocation"] === true && { hidden: true }),
-    ...(parsedOverride.override && { executionOverride: parsedOverride.override }),
+    ...(!learned && parsedOverride.override && { executionOverride: parsedOverride.override }),
   };
 }
 
@@ -150,6 +156,19 @@ export function validateLearnedSkillContent(name: string, content: string): Skil
     );
   if (!fields.description || hasControlChars(fields.description))
     throw new SkillWriteError("Learned skills must include a valid description", "invalid");
+  const rawMatch = content.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
+  const rawParsed = rawMatch ? (Bun.YAML.parse(rawMatch[1]!) as Record<string, unknown>) : null;
+  if (
+    rawParsed &&
+    (rawParsed.model !== undefined ||
+      rawParsed.effort !== undefined ||
+      rawParsed.thinking !== undefined)
+  ) {
+    throw new SkillWriteError(
+      "Learned skills cannot set model, effort, or thinking overrides",
+      "invalid",
+    );
+  }
   return fields;
 }
 

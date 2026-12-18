@@ -1,4 +1,6 @@
 import { expect, test } from "bun:test";
+import { BRAIN_PROVIDER, BrainOperatorManager } from "@overseer/brain-operator";
+import { fixtureCredentials } from "@overseer/brain-operator/testing";
 import type {
   OperatorAction,
   OperatorContract,
@@ -18,6 +20,7 @@ import { PluginApprovals } from "./plugin-approvals.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import { PortableMcpPool } from "./portable-mcp-pool.ts";
 import { resolvePortableMcpTarget } from "./portable-mcp-target.ts";
+import { reviewProvider } from "./learning-executor-fixture.ts";
 import { createControlService } from "./service.ts";
 
 /** Lightweight deterministic fake Brain operator for subagent coordinator tests. */
@@ -886,3 +889,148 @@ test("idle, completed and interrupted subagents survive a daemon restart and res
     rmSync(dir, { recursive: true, force: true });
   }
 }, 20_000);
+
+function effectiveRequestEffort(req: Record<string, unknown>): string | undefined {
+  const input = Array.isArray(req.input) ? (req.input as Record<string, unknown>[]) : [];
+  for (let i = input.length - 1; i >= 0; i -= 1) {
+    const item = input[i];
+    if (item?.type === "configuration_update") {
+      return (item.reasoning as { effort?: string } | undefined)?.effort;
+    }
+  }
+  return (req.reasoning as { effort?: string } | undefined)?.effort;
+}
+
+test("plugin subagent applies single-skill and mid-turn load_plugin_skill model/effort overrides and restores defaults on turn end", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "overseer-subagent-skill-override-"));
+  const pluginsRoot = join(dir, "plugins");
+  const stateDir = join(dir, "state");
+  const ledger = new Ledger(join(dir, "ledger.sqlite"));
+  const singleDir = join(pluginsRoot, "fast-single");
+  const multiDir = join(pluginsRoot, "multi-skill");
+  mkdirSync(join(singleDir, "skills/quick"), { recursive: true });
+  mkdirSync(join(multiDir, "skills/light"), { recursive: true });
+  mkdirSync(join(multiDir, "skills/deep"), { recursive: true });
+  writeFileSync(
+    join(singleDir, "plugin.json"),
+    JSON.stringify({
+      $schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+      name: "fast-single",
+      description: "Single skill with model/effort override",
+    }),
+  );
+  writeFileSync(
+    join(singleDir, "skills/quick/SKILL.md"),
+    "---\nname: quick\ndescription: Quick lookup.\nmodel: gpt-6.2-sol\neffort: low\n---\nAnswer briskly.\n",
+  );
+  writeFileSync(
+    join(multiDir, "plugin.json"),
+    JSON.stringify({
+      $schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+      name: "multi-skill",
+      description: "Multi skill plugin",
+    }),
+  );
+  writeFileSync(
+    join(multiDir, "skills/light/SKILL.md"),
+    "---\nname: light\ndescription: Light triage.\nmodel: nonexistent-model-xyz\neffort: off\n---\nLight step.\n",
+  );
+  writeFileSync(
+    join(multiDir, "skills/deep/SKILL.md"),
+    "---\nname: deep\ndescription: Deep reasoning.\nmodel: gpt-6.3-astra\neffort: max\n---\nThink deeply.\n",
+  );
+
+  const provider = reviewProvider([
+    // Single-skill turn 1 (auto-loaded quick: gpt-6.2-sol + low)
+    { text: "Quick answer." },
+    // Single-skill turn 2 (restored to subagent default: gpt-6.1-terra + medium)
+    { text: "Default follow-up." },
+    // Multi-skill turn 1 step 1 (default) -> calls load_plugin_skill(multi-skill, deep)
+    { calls: [{ name: "load_plugin_skill", args: { plugin: "multi-skill", skill: "deep" } }] },
+    // Multi-skill turn 1 step 2 (active deep: gpt-6.3-astra + xhigh)
+    { text: "Deep answer." },
+    // Multi-skill turn 2 (restored to default: gpt-6.1-terra + medium)
+    { text: "Restored default." },
+    // Multi-skill turn 3 step 1 (default) -> calls load_plugin_skill(multi-skill, light) with unknown model + minimal effort
+    { calls: [{ name: "load_plugin_skill", args: { plugin: "multi-skill", skill: "light" } }] },
+    // Multi-skill turn 3 step 2 (unknown model ignored -> keeps gpt-6.1-terra, applies minimal effort)
+    { text: "Light answer." },
+  ]);
+
+  const manager = new BrainOperatorManager({
+    credentialsFile: await fixtureCredentials(),
+    systemPrompt: "Main test brain.",
+    baseUrl: provider.baseUrl.replace(/\/codex$/, ""),
+  });
+  const pool = new PortableMcpPool({
+    grants: new PortableMcpGrants(ledger.database),
+    stateStore: ledger.plugins,
+    stateDirectory: stateDir,
+  });
+  const coordinator = new BrainSubagentCoordinator({
+    brain: manager,
+    store: ledger.subagents,
+    stateStore: ledger.plugins,
+    pool,
+    stateDirectory: stateDir,
+    pluginsRoots: [pluginsRoot],
+    resolveModel: () => ({
+      instanceId: BRAIN_PROVIDER,
+      model: "gpt-6.1-terra",
+      options: [{ id: "reasoningEffort", value: "medium" }],
+    }),
+  });
+
+  const sessionId = "session-skill-override";
+  ledger.startSessionConnection(sessionId, "openai", "desktop");
+  ledger.plugins.upsertInstallation({ plugin: "fast-single", enabled: true });
+  ledger.plugins.upsertInstallation({ plugin: "multi-skill", enabled: true });
+  const tools = coordinator.bind({ sessionId, threadGeneration: 1, isCurrent: () => true });
+  const call = (name: string, args: unknown) =>
+    tools.invoke(name, args, { toolCallId: `${name}-${crypto.randomUUID()}` }) as Promise<{
+      kind: string;
+      data?: { agentId: string; status: string };
+    }>;
+
+  try {
+    const singleSpawn = await call("spawn_agent", {
+      task_name: "Quick worker",
+      plugins: ["fast-single"],
+      message: "Do quick check",
+    });
+    expect(singleSpawn.kind).toBe("untrusted");
+    const singleId = singleSpawn.data!.agentId;
+    await call("send_input", { target: singleId, message: "Follow up without skill reload" });
+
+    const multiSpawn = await call("spawn_agent", {
+      task_name: "Multi worker",
+      plugins: ["multi-skill"],
+      message: "Run deep analysis",
+    });
+    expect(multiSpawn.kind).toBe("untrusted");
+    const multiId = multiSpawn.data!.agentId;
+    await call("send_input", { target: multiId, message: "Normal follow-up" });
+    await call("send_input", { target: multiId, message: "Run light triage" });
+
+    const observed = provider.requests.map((req) => ({
+      model: req.model,
+      effort: effectiveRequestEffort(req as Record<string, unknown>),
+    }));
+    expect(observed).toEqual([
+      { model: "gpt-6.2-sol", effort: "low" },
+      { model: "gpt-6.1-terra", effort: "medium" },
+      { model: "gpt-6.1-terra", effort: "medium" },
+      { model: "gpt-6.3-astra", effort: "xhigh" },
+      { model: "gpt-6.1-terra", effort: "medium" },
+      { model: "gpt-6.1-terra", effort: "medium" },
+      { model: "gpt-6.1-terra", effort: "none" },
+    ]);
+  } finally {
+    await coordinator.close();
+    await pool.close();
+    await manager.close();
+    await provider.stop();
+    ledger.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 25_000);

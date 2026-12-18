@@ -27,6 +27,7 @@ import {
   readPortablePluginSkillContent,
   type DiscoveredPortablePluginPackage,
 } from "./portable-plugins.ts";
+import type { SkillModelEffortOverride } from "./skill-model-effort.ts";
 
 const CODEMODE_TOOL_NAME = "codemode";
 const LOAD_SKILL_TOOL_NAME = "load_plugin_skill";
@@ -170,6 +171,10 @@ export type PluginSubagentRuntime = {
   readonly binding: OperatorToolBinding;
   readonly namespaces: readonly string[];
   readonly loadedSkills: () => string[];
+  /** Returns and clears any skill override activated during single-skill init for turn 1. */
+  consumeInitSkillOverride(): SkillModelEffortOverride | undefined;
+  /** Restores default execution state when a subagent turn ends, fails, or aborts. */
+  resetTurnSkillOverride(): void;
   close(): Promise<void>;
 };
 
@@ -187,6 +192,8 @@ export async function createPluginSubagentRuntime(
   const bindingByNamespace = new Map(bindings.map((b) => [b.namespace, b]));
   const loadedSkillKeys = new Set<string>(options.initialLoadedSkills ?? []);
   let codeStore = plainScratchpad(options.initialScratchpad ?? store.getScratchpad(agentId));
+  let pendingInitSkillOverride: SkillModelEffortOverride | undefined;
+  let activeTurnSkillOverride: SkillModelEffortOverride | undefined;
   const autoLoadedSkillsOnInit: {
     plugin: string;
     skill: string;
@@ -206,6 +213,22 @@ export async function createPluginSubagentRuntime(
     const key = `${pkg.name}/${loaded.name}`;
     const firstLoad = !loadedSkillKeys.has(key);
     loadedSkillKeys.add(key);
+    if (loaded.executionOverride) {
+      if (trigger === "single_skill_init") {
+        pendingInitSkillOverride = loaded.executionOverride;
+      } else {
+        activeTurnSkillOverride = loaded.executionOverride;
+      }
+      note("plugin.skill_override_activated", {
+        session: voiceSessionId,
+        agentId,
+        plugin: pkg.name,
+        skill: loaded.name,
+        trigger,
+        ...(loaded.executionOverride.model && { model: loaded.executionOverride.model }),
+        ...(loaded.executionOverride.effort && { effort: loaded.executionOverride.effort }),
+      });
+    }
     if (firstLoad) {
       store.recordLoadedSkill(agentId, key);
       store.appendEvent(agentId, voiceSessionId, "skill_loaded", {
@@ -389,6 +412,7 @@ export async function createPluginSubagentRuntime(
   let closed = false;
 
   const binding: OperatorToolBinding = {
+    getSkillOverride: () => activeTurnSkillOverride,
     tools: [
       {
         name: CODEMODE_TOOL_NAME,
@@ -714,7 +738,17 @@ export async function createPluginSubagentRuntime(
     binding,
     namespaces: pendingNamespaces,
     loadedSkills: () => [...loadedSkillKeys],
+    consumeInitSkillOverride() {
+      const override = pendingInitSkillOverride;
+      pendingInitSkillOverride = undefined;
+      return override;
+    },
+    resetTurnSkillOverride() {
+      activeTurnSkillOverride = undefined;
+    },
     async close() {
+      activeTurnSkillOverride = undefined;
+      pendingInitSkillOverride = undefined;
       if (closed) return;
       closed = true;
       await sandbox.close();
