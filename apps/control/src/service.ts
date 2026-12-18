@@ -4826,6 +4826,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
         });
       }
       const initialTrustTier: TrustTier = initialPhoneContext?.trustTier ?? "owner";
+      const isOwnerCurrent = () =>
+        isCurrent() && (!readPhoneContext || !isSandboxedPhoneContext(readPhoneContext()));
       // Neither desktop lane has coding, memory or connector tools.
       if (lookup?.kind === "desktop") {
         if (!options.desktopAccess?.mode(expected) || !hasDesktopBrainOwner(sessionId, true))
@@ -4973,6 +4975,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                       () =>
                         targetFor(ledger.actionSession(sessionId), false)?.socket?.data
                           .codingApprovalCards === true &&
+                        !pluginApprovals.currentCard(expected) &&
                         daemonTools.currentCard(expected, expected)?.state !== "pending",
                       refreshCards,
                     ),
@@ -5058,7 +5061,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const authorizePluginCall = !ephemeralReplay
         ? pluginApprovals.bind(
             expected,
-            isCurrent,
+            isOwnerCurrent,
             () =>
               targetFor(ledger.actionSession(sessionId), false)?.socket?.data
                 .pluginApprovalCards === true &&
@@ -5098,7 +5101,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
               connectorEvents: options.connectorEvents,
               getPermissionTier: (plugin) =>
                 ledger.plugins.getInstallation(plugin)?.permissionTier ?? "ask",
-              isCurrent,
+              isPluginEnabled: (plugin) => ledger.plugins.getInstallation(plugin)?.enabled === true,
+              isCurrent: isOwnerCurrent,
               isTurnTainted: () => turnTainted,
               authorizePluginCall,
             })
@@ -5297,9 +5301,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return result;
           }
           if (connectorEventBinding?.tools.some((tool) => tool.name === name)) {
-            if (call.signal?.aborted || !isCurrent()) return denied;
+            if (call.signal?.aborted || !isOwnerCurrent()) return denied;
             const result = await connectorEventBinding.invoke(name, args, call);
-            return call.signal?.aborted || !isCurrent() ? denied : result;
+            if (call.signal?.aborted || !isOwnerCurrent()) return denied;
+            if (isUntrustedToolResult(result)) turnTainted = true;
+            return result;
           }
           if (phoneCallBinding?.tools.some((tool) => tool.name === name)) {
             if (!isCurrent()) return denied;
@@ -5385,11 +5391,26 @@ export function createControlService(options: ControlServiceOptions = {}) {
               }),
             })
           : finalBinding;
+      // Latch per-turn taint across outer wrappers too (such as `tool_search` matching untrusted
+      // portable MCP schemas outside `registry.invoke`).
+      const taintTrackingBinding: OperatorToolBinding = {
+        get tools() {
+          return wrappedBinding.tools;
+        },
+        ...(wrappedBinding.getSkillOverride
+          ? { getSkillOverride: () => wrappedBinding.getSkillOverride?.() }
+          : {}),
+        async invoke(name, args, call) {
+          const result = await wrappedBinding.invoke(name, args, call);
+          if (isUntrustedToolResult(result)) turnTainted = true;
+          return result;
+        },
+      };
       // Even when phoneTrust starts as owner, wrap with dynamic enforcement so a downgrade
       // to external_phone / owner_locked immediately denies all owner tools.
       return readPhoneContext
-        ? externalPhoneToolPolicy.wrapBinding(wrappedBinding, readPhoneContext)
-        : wrappedBinding;
+        ? externalPhoneToolPolicy.wrapBinding(taintTrackingBinding, readPhoneContext)
+        : taintTrackingBinding;
     },
     hasDesktopSnapshotCapability(sessionId: string): boolean {
       const current = ledger.currentSessionConnection(sessionId);

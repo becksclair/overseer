@@ -16,7 +16,15 @@ import {
 } from "./connector-event-manager.ts";
 import type { PluginPermissionTier } from "./plugin-state-store.ts";
 import { scrubEventErrorText } from "./portable-mcp-events.ts";
-import type { PortableMcpCallAuthorization } from "./portable-mcp-pool.ts";
+import {
+  evaluatePluginToolPermission,
+  type PortableMcpCallAuthorization,
+} from "./portable-mcp-pool.ts";
+
+const MAX_TOOL_ERROR_CODE_CHARS = 64;
+const MAX_TOOL_ERROR_MESSAGE_CHARS = 600;
+const MAX_SUBSCRIBE_ARGUMENTS_BYTES = 16_384;
+const MAX_APPROVAL_ARGUMENTS_SUMMARY_CHARS = 400;
 
 export const LIST_CONNECTOR_EVENTS_TOOL_NAME = "list_connector_events";
 export const LIST_CONNECTOR_EVENT_SUBSCRIPTIONS_TOOL_NAME = "list_connector_event_subscriptions";
@@ -50,7 +58,21 @@ const listConnectorEventSubscriptionsArgsSchema = z.strictObject({
   server: z.string().trim().min(1).max(120).optional(),
 });
 
-const subscribeConnectorEventArgsSchema = connectorEventSubscriptionCreateRequestSchema;
+const subscribeConnectorEventArgsSchema = connectorEventSubscriptionCreateRequestSchema.refine(
+  (value) => {
+    if (value.arguments === undefined) return true;
+    try {
+      const serialized = JSON.stringify(value.arguments);
+      return (
+        typeof serialized === "string" &&
+        Buffer.byteLength(serialized, "utf8") <= MAX_SUBSCRIBE_ARGUMENTS_BYTES
+      );
+    } catch {
+      return false;
+    }
+  },
+  `Event subscription arguments must be JSON-serializable and at most ${MAX_SUBSCRIBE_ARGUMENTS_BYTES} bytes.`,
+);
 
 const updateConnectorEventSubscriptionArgsSchema = z
   .strictObject({
@@ -75,6 +97,7 @@ const unsubscribeConnectorEventArgsSchema = z.strictObject({
 
 export type ConnectorEventToolsManager = Pick<
   ConnectorEventManager,
+  | "isConfigured"
   | "snapshot"
   | "refreshCatalogs"
   | "getSubscriptionSummary"
@@ -86,6 +109,7 @@ export type ConnectorEventToolsManager = Pick<
 export type BindConnectorEventToolsOptions = {
   connectorEvents: ConnectorEventToolsManager;
   getPermissionTier: (plugin: string) => PluginPermissionTier;
+  isPluginEnabled?: (plugin: string) => boolean;
   isCurrent: () => boolean;
   isTurnTainted: () => boolean;
   authorizePluginCall?: PortableMcpCallAuthorization;
@@ -113,18 +137,37 @@ function formatZodIssues(error: z.ZodError): string {
 
 function toToolError(error: unknown): ConnectorEventToolError {
   if (error instanceof ConnectorEventManagerError) {
+    const cleanCode =
+      scrubEventErrorText(error.code).trim().slice(0, MAX_TOOL_ERROR_CODE_CHARS) ||
+      "connector_event_error";
+    const cleanMessage =
+      scrubEventErrorText(error.message).trim().slice(0, MAX_TOOL_ERROR_MESSAGE_CHARS) ||
+      "Connector event operation failed.";
     return {
       kind: "error",
-      code: error.code,
-      message: scrubEventErrorText(error.message),
+      code: cleanCode,
+      message: cleanMessage,
     };
   }
   const message = error instanceof Error ? error.message : String(error);
   return {
     kind: "error",
     code: "connector_event_error",
-    message: scrubEventErrorText(message || "Connector event operation failed."),
+    message:
+      scrubEventErrorText(message || "Connector event operation failed.")
+        .trim()
+        .slice(0, MAX_TOOL_ERROR_MESSAGE_CHARS) || "Connector event operation failed.",
   };
+}
+
+function clampApprovalArgumentsSummary(args: Record<string, unknown>): string {
+  try {
+    const raw = JSON.stringify(args);
+    if (raw.length <= MAX_APPROVAL_ARGUMENTS_SUMMARY_CHARS) return raw;
+    return `${raw.slice(0, MAX_APPROVAL_ARGUMENTS_SUMMARY_CHARS - 3)}...`;
+  } catch {
+    return "(unserializable arguments)";
+  }
 }
 
 function parseSafeSummary(
@@ -198,8 +241,14 @@ function filterSubscriptions(
 export function bindConnectorEventTools(
   options: BindConnectorEventToolsOptions,
 ): OperatorToolBinding {
-  const { connectorEvents, getPermissionTier, isCurrent, isTurnTainted, authorizePluginCall } =
-    options;
+  const {
+    connectorEvents,
+    getPermissionTier,
+    isPluginEnabled,
+    isCurrent,
+    isTurnTainted,
+    authorizePluginCall,
+  } = options;
 
   async function authorizeMutation(params: {
     toolName:
@@ -215,8 +264,13 @@ export function bindConnectorEventTools(
     if (params.signal?.aborted || !isCurrent()) return INACTIVE_DENIED;
 
     const permissionTier = getPermissionTier(params.plugin);
+    const annotations = {
+      readOnlyHint: false,
+      destructiveHint: params.toolName === UNSUBSCRIBE_CONNECTOR_EVENT_TOOL_NAME,
+    };
+    const permissionDecision = evaluatePluginToolPermission(permissionTier, annotations);
     const tainted = isTurnTainted() || Boolean(params.untrustedSources?.length);
-    const requiresApproval = permissionTier === "ask" || tainted;
+    const requiresApproval = permissionDecision === "require_approval" || tainted;
     if (!requiresApproval) return undefined;
 
     if (!authorizePluginCall) {
@@ -224,7 +278,7 @@ export function bindConnectorEventTools(
         kind: "denied",
         reason: tainted
           ? "Owner approval is required to modify connector event subscriptions after untrusted content was read in this turn, and no approval channel is available."
-          : `Owner approval is required for plugin "${params.plugin}" (permission tier: ask), and no approval channel is available.`,
+          : `Owner approval is required for plugin "${params.plugin}" (permission tier: ${permissionTier}), and no approval channel is available.`,
       };
     }
 
@@ -236,14 +290,12 @@ export function bindConnectorEventTools(
         tool: {
           name: params.toolName,
           inputSchema: { type: "object" },
-          annotations: {
-            readOnlyHint: false,
-            destructiveHint: params.toolName === UNSUBSCRIBE_CONNECTOR_EVENT_TOOL_NAME,
-          },
+          annotations,
         },
         arguments: params.safeSummaryArgs,
         permissionTier,
         decision: "require_approval",
+        tainted,
         ...(params.signal && { signal: params.signal }),
       });
     } catch {
@@ -331,9 +383,13 @@ export function bindConnectorEventTools(
               : connectorEventsSnapshotSchema.parse(connectorEvents.snapshot());
           if (call.signal?.aborted || !isCurrent()) return INACTIVE_DENIED;
           return {
-            configured: snapshot.configured,
-            eventsOrigin: snapshot.eventsOrigin,
-            catalogs: filterCatalogs(snapshot, parsed.data),
+            kind: "untrusted" as const,
+            source: "portable-mcp",
+            data: {
+              configured: snapshot.configured,
+              eventsOrigin: snapshot.eventsOrigin,
+              catalogs: filterCatalogs(snapshot, parsed.data),
+            },
           };
         } catch (error) {
           if (call.signal?.aborted || !isCurrent()) return INACTIVE_DENIED;
@@ -356,9 +412,13 @@ export function bindConnectorEventTools(
           const snapshot = connectorEventsSnapshotSchema.parse(connectorEvents.snapshot());
           if (call.signal?.aborted || !isCurrent()) return INACTIVE_DENIED;
           return {
-            configured: snapshot.configured,
-            eventsOrigin: snapshot.eventsOrigin,
-            subscriptions: filterSubscriptions(snapshot, parsed.data),
+            kind: "untrusted" as const,
+            source: "connector-events",
+            data: {
+              configured: snapshot.configured,
+              eventsOrigin: snapshot.eventsOrigin,
+              subscriptions: filterSubscriptions(snapshot, parsed.data),
+            },
           };
         } catch (error) {
           if (call.signal?.aborted || !isCurrent()) return INACTIVE_DENIED;
@@ -375,23 +435,43 @@ export function bindConnectorEventTools(
           };
         }
 
+        if (!connectorEvents.isConfigured()) {
+          return {
+            kind: "error",
+            code: "unconfigured",
+            message:
+              "Connector event subscriptions require OVERSEER_EVENTS_ORIGIN to be configured with a dedicated webhook-only HTTPS origin (not Tailscale Serve).",
+          };
+        }
+        if (isPluginEnabled && !isPluginEnabled(parsed.data.plugin)) {
+          return {
+            kind: "error",
+            code: "invalid_request",
+            message: `Plugin "${parsed.data.plugin}" is not enabled.`,
+          };
+        }
+
         const denied = await authorizeMutation({
           toolName: SUBSCRIBE_CONNECTOR_EVENT_TOOL_NAME,
           plugin: parsed.data.plugin,
           server: parsed.data.server,
+          // Place security-critical controls before bounded arguments so card truncation can never
+          // hide deliveryAction, hydrationMode, or attacker-crafted instructions.
           safeSummaryArgs: {
             eventName: parsed.data.eventName,
-            ...(parsed.data.arguments !== undefined && { arguments: parsed.data.arguments }),
-            ...(parsed.data.hydrationMode !== undefined && {
-              hydrationMode: parsed.data.hydrationMode,
-            }),
             ...(parsed.data.deliveryAction !== undefined && {
               deliveryAction: parsed.data.deliveryAction,
+            }),
+            ...(parsed.data.hydrationMode !== undefined && {
+              hydrationMode: parsed.data.hydrationMode,
             }),
             ...(parsed.data.instructions !== undefined && {
               instructions: parsed.data.instructions,
             }),
             ...(parsed.data.ttlMs !== undefined && { ttlMs: parsed.data.ttlMs }),
+            ...(parsed.data.arguments !== undefined && {
+              arguments: clampApprovalArgumentsSummary(parsed.data.arguments),
+            }),
           },
           signal: call.signal,
           untrustedSources: call.untrustedSources,
@@ -423,6 +503,13 @@ export function bindConnectorEventTools(
             kind: "error",
             code: "not_found",
             message: `Subscription "${parsed.data.id}" was not found.`,
+          };
+        }
+        if (existing.state === "pending") {
+          return {
+            kind: "error",
+            code: "conflict",
+            message: `Subscription "${parsed.data.id}" cannot be updated while pending.`,
           };
         }
 
@@ -475,6 +562,13 @@ export function bindConnectorEventTools(
             kind: "error",
             code: "not_found",
             message: `Subscription "${parsed.data.id}" was not found.`,
+          };
+        }
+        if (existing.state === "pending") {
+          return {
+            kind: "error",
+            code: "conflict",
+            message: `Subscription "${parsed.data.id}" cannot be updated while pending.`,
           };
         }
 

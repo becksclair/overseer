@@ -93,6 +93,7 @@ export class PluginApprovals {
       arguments: toolArgs,
       permissionTier,
       decision,
+      tainted,
       signal: callSignal,
     }) => {
       const destructive =
@@ -155,9 +156,13 @@ export class PluginApprovals {
           summary: safeSummary,
           destructive,
         },
-        reason: destructive
-          ? `Plugin "${safePlugin}" wants to run destructive action "${safeTool}" (permission tier: ${permissionTier}).`
-          : `Plugin "${safePlugin}" wants to run "${safeTool}" (permission tier: ${permissionTier}).`,
+        reason: tainted
+          ? destructive
+            ? `Plugin "${safePlugin}" wants to run destructive action "${safeTool}" after untrusted content was read in this turn (permission tier: ${permissionTier}).`
+            : `Plugin "${safePlugin}" wants to run "${safeTool}" after untrusted content was read in this turn (permission tier: ${permissionTier}).`
+          : destructive
+            ? `Plugin "${safePlugin}" wants to run destructive action "${safeTool}" (permission tier: ${permissionTier}).`
+            : `Plugin "${safePlugin}" wants to run "${safeTool}" (permission tier: ${permissionTier}).`,
       };
       const parsedCard = pluginMcpApprovalSchema.safeParse(candidate);
       const card: PluginMcpApproval = parsedCard.success
