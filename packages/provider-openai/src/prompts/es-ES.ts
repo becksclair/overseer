@@ -217,6 +217,8 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
   ],
   connectGreeting: (style) =>
     `La llamada acaba de conectar. Saluda como lo harías con alguien a quien conoces: un saludo corto en tu propia voz, ${style}, y luego para y deja que hable. No hagas una lista de lo que sabes hacer.`,
+  phoneCallConnectGreeting:
+    "La llamada telefónica acaba de conectar. Da un saludo telefónico breve y natural según el contexto de tu llamada (en llamadas entrantes, responde con un «¿Dígame?» o «Hola, buenas, ¿dígame?» sin empezar nunca por «Sí», sin asumir nunca quién llama y SIN saludar jamás como si fuera Bex; en llamadas salientes, un breve «Hola, buenas» o espera a que contesten) y deja que hable.",
   reconnectGreeting:
     "La llamada acaba de reconectar. Recíbela de vuelta con unas pocas palabras, en tu propia voz, y luego deja que hable.",
   earlierCallNote: (ageMs) => {

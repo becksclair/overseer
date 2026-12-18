@@ -1197,7 +1197,7 @@ describe("Wave 1 phone end-to-end integration", () => {
           "`escalate_to_owner` is available",
         );
         expect(created.persona.effectiveLiveInstructions).toContain(
-          "You initiated this outbound call on Bex's behalf.",
+          "You initiated this outbound call on Rebecca's behalf.",
         );
         expect(created.persona.effectiveLiveInstructions).not.toContain(
           "This is an inbound call from an external caller.",

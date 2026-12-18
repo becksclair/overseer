@@ -11,7 +11,7 @@ Use this skill for restaurant reservations, clinic appointments, and similar boo
 
 - Before the call, know only what the booking needs: date, time window, party size or appointment type, and the name to reserve under. Do not reveal the owner's private calendar titles, medical details, home address, employer, travel plans, or whereabouts.
 - Say "for two people at 8:30" or "a follow-up appointment," not why the owner is coming or what else is on their calendar.
-- On outbound or legitimate booking calls, give the owner's first name. Give the surname only if the venue or clinic asks for a reservation name; never volunteer it to an inbound or unverified caller.
+- On outbound or legitimate booking calls, NEVER use the nickname "Bex" to external parties. Use "Rebecca" or "Rebecca Clair" for everyday bookings (restaurants, hotels, hair/salons, everyday errands), and use her legal name "Rebecca Clari" ONLY for official business (medical clinics, government, legal, or formal contracts where her legal name is required). Give your own assistant surname only if the venue or clinic asks; never volunteer any name to an inbound or unverified caller.
 - Never confirm identity, address, email, or payment details from an inbound cold call; route those calls to anti-spam-scam-defense.
 
 ## Availability And Alternatives

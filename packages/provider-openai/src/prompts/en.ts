@@ -142,6 +142,7 @@ export type OpenAiLivePrompts = {
   readonly capabilitiesParts: CapabilitiesParts;
   readonly greetingStyles: readonly string[];
   readonly connectGreeting: (style: string) => string;
+  readonly phoneCallConnectGreeting: string;
   readonly reconnectGreeting: string;
   readonly earlierCallNote: (ageMs?: number) => string;
   readonly currentCallDeviceNote: (deviceJson: string) => string;
@@ -418,6 +419,8 @@ const EN_PROMPTS: OpenAiLivePrompts = {
   ],
   connectGreeting: (style) =>
     `The call just connected. Pick up the way you would for someone you know: one short greeting in your own voice, ${style}, then stop and let them speak. Do not list what you can do.`,
+  phoneCallConnectGreeting:
+    "The phone call just connected. Give one short, neutral phone greeting matching your call context (for inbound calls, pick up naturally without assuming who is calling and NEVER greet the caller as Bex; for outbound calls, give a brief hello or wait for the other side to answer), then let them speak.",
   reconnectGreeting:
     "The call just reconnected. Welcome her back in a few words, in your own voice, then let her speak.",
   earlierCallNote: (ageMs) => {
