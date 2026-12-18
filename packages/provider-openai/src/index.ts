@@ -340,6 +340,8 @@ export type VisualQuestion = {
 export const DEFAULT_TIMING = {
   startupMs: 8_000,
   closeDrainMs: 5_000,
+  /** Grace window keeping a single-peer outgoing call parked after `session.closed` while awaiting its Analysis Mode swap POST. */
+  swapParkTimeoutMs: 15_000,
   /** A clarification may hold the existing run for at most one native frame lifetime. */
   desktopClarificationMs: 120_000,
   /** How long an ended/aborted Mac action stays available to ground a retry confirmation. */
@@ -695,6 +697,8 @@ type ActiveCall = {
   priorDialogueAgeMs?: number;
   supportsAnalysisSwap?: boolean;
   analysisSwapGeneration?: number;
+  pendingSwap?: { mode: "enter" | "exit"; generation: number; expiresAt: number };
+  pendingSwapTimer?: Timer;
   preAnalysisSnapshot?: PreAnalysisSnapshot;
   exitSwapSnapshot?: PreAnalysisSnapshot;
   desktopSpeech?: DesktopSpeech;
@@ -1268,14 +1272,11 @@ export class OpenAiLiveGateway {
     const exitCapabilitiesNote =
       swapMode === "exit" && swapFrom ? this.capabilitiesNote(swapFrom) : undefined;
     // The snapshot lists dialogue newest first; a Live session wants it oldest first.
-    const dialogue: Dialogue =
-      swapMode === "enter"
-        ? (preSnapshot?.dialogue ?? swapFrom!.dialogue.filter((entry) => !entry.analysis)).map(
-            cloneDialogueTurn,
-          )
-        : swapMode === "exit" && preSnapshot
-          ? preSnapshot.dialogue.map(cloneDialogueTurn)
-          : (snapshot?.dialogue ?? []).toReversed().map(({ role, text }) => ({ role, text }));
+    const dialogue: Dialogue = swapMode
+      ? (preSnapshot?.dialogue ?? swapFrom!.dialogue.filter((entry) => !entry.analysis)).map(
+          cloneDialogueTurn,
+        )
+      : (snapshot?.dialogue ?? []).toReversed().map(({ role, text }) => ({ role, text }));
     // Use elapsed time only for clients that cannot distinguish a new call from media recovery.
     const reconnected =
       !swapMode &&
@@ -1343,7 +1344,13 @@ export class OpenAiLiveGateway {
       : creation.signal;
     signal.throwIfAborted();
     this.creating.set(input.voiceSessionId, creation);
-    if (swapMode) this.creatingSwaps.add(input.voiceSessionId);
+    if (swapMode) {
+      this.creatingSwaps.add(input.voiceSessionId);
+      if (swapFrom?.pendingSwapTimer) {
+        clearTimeout(swapFrom.pendingSwapTimer);
+        swapFrom.pendingSwapTimer = undefined;
+      }
+    }
     const timeout = setTimeout(
       () => creation.abort(new Error("Live call startup timed out")),
       this.timing.startupMs,
@@ -1590,6 +1597,24 @@ export class OpenAiLiveGateway {
         this.creating.delete(input.voiceSessionId);
         this.creatingSwaps.delete(input.voiceSessionId);
       }
+      if (
+        swapMode &&
+        swapFrom &&
+        this.calls.get(input.voiceSessionId) === swapFrom &&
+        !swapFrom.closed
+      ) {
+        if (swapFrom.pendingSwap) {
+          swapFrom.pendingSwap = {
+            ...swapFrom.pendingSwap,
+            expiresAt: Date.now() + this.timing.swapParkTimeoutMs,
+          };
+        }
+        if (swapFrom.providerEnded) {
+          this.armPendingSwapTimer(swapFrom);
+        } else if (!swapFrom.connected && !swapFrom.pendingSwapTimer) {
+          this.armPendingSwapReconnect(swapFrom);
+        }
+      }
     }
   }
 
@@ -1686,8 +1711,14 @@ export class OpenAiLiveGateway {
             if (call.desktopSpeech || call.desktopWork || call.desktopRequest)
               this.clearDesktop(call, "disconnect");
           }
-          if (!call.closed && this.calls.get(call.voiceSessionId) === call)
-            this.scheduleReconnect(call);
+          if (!call.closed && !call.providerEnded && this.calls.get(call.voiceSessionId) === call) {
+            if (this.isPendingSwapActive(call)) {
+              // Defer sideband reconnect until the swap window expires; never abort/close a live peer.
+              this.armPendingSwapReconnect(call);
+            } else {
+              this.scheduleReconnect(call);
+            }
+          }
         },
       },
       signal,
@@ -1774,7 +1805,7 @@ export class OpenAiLiveGateway {
   }
 
   private scheduleReconnect(call: ActiveCall): void {
-    if (call.closed || call.reconnectTimer) return;
+    if (call.closed || call.providerEnded || call.reconnectTimer) return;
     const delay = Math.min(
       this.timing.reconnectMaxMs,
       this.timing.reconnectMinMs * 2 ** call.reconnectAttempt++,
@@ -1832,10 +1863,12 @@ export class OpenAiLiveGateway {
       if (typeof event.event_id === "string" && call.seen.has(event.event_id)) return;
       call.providerEnded = true;
       call.ordinary?.observe(event.error ? "error" : event.type, event.client_event_id);
+      const swapping = this.isPendingSwapActive(call);
       if (call.closed) this.finishCloseDrain(socket);
+      else if (swapping) this.parkSwappingOutgoingCall(call, socket);
       else this.closeCall(call.voiceSessionId);
       if (event.usage) this.usage(call, event);
-      if (!event.error) this.opts.onProviderClosed?.();
+      if (!event.error && !swapping) this.opts.onProviderClosed?.();
       return;
     }
     // Local authority is gone. Never route a late transcript, usage tick or
@@ -1921,10 +1954,11 @@ export class OpenAiLiveGateway {
     } else if (event.type === "session.paused" || event.type === "session.resumed")
       this.setStandby(call, event.type === "session.paused", event.event_id);
     else if (event.type === "session.usage.updated") this.usage(call, event);
-    else if (event.type === "error")
-      this.opts.onError?.(
-        new Error(`Live session error: ${event.error?.message ?? event.error?.code ?? "unknown"}`),
-      );
+    else if (event.type === "error") {
+      const message = String(event.error?.message ?? event.error?.code ?? "unknown");
+      if (this.isPendingSwapActive(call) && /session closed/iu.test(message)) return;
+      this.opts.onError?.(new Error(`Live session error: ${message}`));
+    }
   }
 
   private usage(call: ActiveCall, event: Record<string, any>): void {
@@ -5242,6 +5276,14 @@ export class OpenAiLiveGateway {
       const swapGeneration = shouldSwap
         ? (call.analysisSwapGeneration = (call.analysisSwapGeneration ?? 0) + 1)
         : undefined;
+      if (shouldSwap) {
+        call.pendingSwap = {
+          mode: "enter",
+          generation: swapGeneration!,
+          expiresAt: Date.now() + this.timing.swapParkTimeoutMs,
+        };
+        if (call.providerEnded) this.armPendingSwapTimer(call);
+      }
       if (shouldSwap && this.creatingSwaps.has(call.voiceSessionId)) {
         this.creating
           .get(call.voiceSessionId)
@@ -5267,23 +5309,28 @@ export class OpenAiLiveGateway {
         ).catch((error: unknown) => this.opts.onError?.(error));
       }
       const prompts = openAiPrompts(call.locale);
-      this.sendOrQueueAnalysisInstruction(call, prompts.analysisMode.enterInstruction, {
-        scene: true,
-        analysis: true,
-      });
       if (shouldSwap) {
-        // The replacement bare Dolores session speaks "Analysis mode active." on connect;
-        // keep the outgoing normal session silent while the client swaps peers.
-        if (options.delegationId) {
-          this.tell(
-            call,
-            options.delegationId,
-            prompts.analysisMode.pendingThinking,
-            "conclude",
-            true,
-          );
+        // Tier-2 clients tear down this outgoing peer for a fresh bare Dolores session, so skip
+        // injecting Tier-1 session instructions. Still conclude any open voice delegation silently
+        // when the outgoing session is live (e.g. Desktop, which keeps oldPeer open until swap).
+        if (!call.providerEnded) {
+          if (options.delegationId) {
+            this.tell(
+              call,
+              options.delegationId,
+              prompts.analysisMode.pendingThinking,
+              "conclude",
+              true,
+            );
+          }
+          closeExtra();
         }
       } else {
+        // Legacy Tier-1 clients stay on the same WebRTC session and need in-session prompt updates.
+        this.sendOrQueueAnalysisInstruction(call, prompts.analysisMode.enterInstruction, {
+          scene: true,
+          analysis: true,
+        });
         this.append(
           call,
           "commentary",
@@ -5292,8 +5339,8 @@ export class OpenAiLiveGateway {
           true,
           true,
         );
+        closeExtra();
       }
-      closeExtra();
       return true;
     }
 
@@ -5339,6 +5386,14 @@ export class OpenAiLiveGateway {
     const swapGeneration = shouldSwap
       ? (call.analysisSwapGeneration = (call.analysisSwapGeneration ?? 0) + 1)
       : undefined;
+    if (shouldSwap) {
+      call.pendingSwap = {
+        mode: "exit",
+        generation: swapGeneration!,
+        expiresAt: Date.now() + this.timing.swapParkTimeoutMs,
+      };
+      if (call.providerEnded) this.armPendingSwapTimer(call);
+    }
     if (shouldSwap && this.creatingSwaps.has(call.voiceSessionId)) {
       this.creating
         .get(call.voiceSessionId)
@@ -5363,45 +5418,49 @@ export class OpenAiLiveGateway {
     ).catch((error: unknown) => this.opts.onError?.(error));
 
     const prompts = openAiPrompts(call.locale);
-    this.sendOrQueueAnalysisInstruction(
-      call,
-      options.forget
-        ? prompts.analysisMode.forgetExitInstruction
-        : prompts.analysisMode.exitInstruction,
-      { scene: true, analysis: true },
-    );
-    this.sendOrQueueAnalysisInstruction(
-      call,
-      `${prompts.registerPrefix} ${prompts.registerLines[register]}`,
-      { analysis: false },
-    );
-    const affectStanding = this.resolveExitAffectStanding(
-      call.voiceSessionId,
-      call,
-      call.exitSwapSnapshot,
-    );
-    if (affectStanding) {
-      call.cameraAffectStandingSent = false;
-      this.sendOrQueueAnalysisInstruction(call, affectStanding, {
-        markAffectStanding: true,
-        analysis: false,
-      });
+    call.lastTranscriptAt = Date.now();
+    if (!shouldSwap) {
+      this.sendOrQueueAnalysisInstruction(
+        call,
+        options.forget
+          ? prompts.analysisMode.forgetExitInstruction
+          : prompts.analysisMode.exitInstruction,
+        { scene: true, analysis: true },
+      );
+      this.sendOrQueueAnalysisInstruction(
+        call,
+        `${prompts.registerPrefix} ${prompts.registerLines[register]}`,
+        { analysis: false },
+      );
+      const affectStanding = this.resolveExitAffectStanding(
+        call.voiceSessionId,
+        call,
+        call.exitSwapSnapshot,
+      );
+      if (affectStanding) {
+        call.cameraAffectStandingSent = false;
+        this.sendOrQueueAnalysisInstruction(call, affectStanding, {
+          markAffectStanding: true,
+          analysis: false,
+        });
+      }
     }
     // Never push an unsolicited spoken exit commentary ("I'm back!") on UI exit or silent voice exit.
-    // Only release a native voice delegation if one is open, telling Live to stay silent until the caller speaks.
-    if (options.delegationId) {
-      this.tell(
-        call,
-        options.delegationId,
-        options.forget
-          ? prompts.analysisMode.forgetExitCommentary
-          : prompts.analysisMode.exitCommentary,
-        "conclude",
-        true,
-      );
+    // Still conclude any open voice delegation silently when the outgoing session is live.
+    if (!shouldSwap || !call.providerEnded) {
+      if (options.delegationId) {
+        this.tell(
+          call,
+          options.delegationId,
+          options.forget
+            ? prompts.analysisMode.forgetExitCommentary
+            : prompts.analysisMode.exitCommentary,
+          "conclude",
+          true,
+        );
+      }
+      closeExtra();
     }
-    closeExtra();
-    call.lastTranscriptAt = Date.now();
     if (!shouldSwap) {
       if (call.capabilitiesTracked) this.syncCapabilities(call);
       this.flushWatch(call);
@@ -5855,6 +5914,92 @@ export class OpenAiLiveGateway {
     throw Object.assign(new Error("sideband unavailable"), { code: "unavailable-before-send" });
   }
 
+  private isPendingSwapActive(call: ActiveCall): boolean {
+    if (this.creatingSwaps.has(call.voiceSessionId)) return true;
+    if (!call.pendingSwap) return false;
+    if (Date.now() <= call.pendingSwap.expiresAt) return true;
+    call.pendingSwap = undefined;
+    return false;
+  }
+
+  private armPendingSwapReconnect(call: ActiveCall): void {
+    if (call.pendingSwapTimer) clearTimeout(call.pendingSwapTimer);
+    const remainingMs = Math.max(
+      10,
+      (call.pendingSwap?.expiresAt ?? Date.now() + this.timing.swapParkTimeoutMs) - Date.now(),
+    );
+    call.pendingSwapTimer = setTimeout(() => {
+      call.pendingSwapTimer = undefined;
+      if (
+        call.closed ||
+        call.providerEnded ||
+        this.calls.get(call.voiceSessionId) !== call ||
+        this.creatingSwaps.has(call.voiceSessionId)
+      )
+        return;
+      call.pendingSwap = undefined;
+      if (!call.connected) this.scheduleReconnect(call);
+    }, remainingMs);
+    call.pendingSwapTimer.unref?.();
+  }
+
+  private armPendingSwapTimer(call: ActiveCall): void {
+    if (call.pendingSwapTimer) clearTimeout(call.pendingSwapTimer);
+    call.pendingSwapTimer = setTimeout(() => {
+      call.pendingSwapTimer = undefined;
+      if (
+        !call.closed &&
+        this.calls.get(call.voiceSessionId) === call &&
+        !this.creatingSwaps.has(call.voiceSessionId)
+      ) {
+        this.closeCall(call.voiceSessionId);
+      }
+    }, this.timing.swapParkTimeoutMs);
+    call.pendingSwapTimer.unref?.();
+  }
+
+  /**
+   * Single-peer native clients (iPad/Android) must close the outgoing WebRTC peer before
+   * creating the replacement offer. Keep the outgoing logical call and its pre-Analysis
+   * snapshot parked for a bounded grace window so `session.closed` from the dying peer
+   * never aborts or invalidates the incoming `analysisSwap` call.
+   */
+  private parkSwappingOutgoingCall(call: ActiveCall, socket: Socket): void {
+    this.diagnose(call, "call.swap_parked", {
+      providerSessionId: call.providerSessionId,
+      mode: call.pendingSwap?.mode,
+      generation: call.pendingSwap?.generation,
+    });
+    if (call.desktopSpeech || call.desktopWork) this.endDesktopSpeech(call, "cancel");
+    call.desktopRequest = undefined;
+    call.farewell?.close();
+    call.ordinary = undefined;
+    call.reconnectAbort.abort();
+    for (const timer of [
+      call.reconnectTimer,
+      call.open.user?.timer,
+      call.open.user?.glanceTimer,
+      call.open.assistant?.timer,
+      call.open.assistant?.glanceTimer,
+      ...(call.unclaimed ?? []).map((waiting) => waiting.timer),
+      call.orphan?.timer,
+      call.work?.timer,
+      call.idleNudgeTimer,
+      call.watchTimer,
+    ])
+      if (timer) clearTimeout(timer);
+    call.reconnectTimer = undefined;
+    call.idleNudgeTimer = undefined;
+    call.watchTimer = undefined;
+    call.open = {};
+    call.orphan = undefined;
+    for (const waiting of call.unclaimed?.splice(0) ?? []) waiting.settle();
+    if (call.socket === socket) call.socket = undefined;
+    call.connected = false;
+    socket.close();
+    this.armPendingSwapTimer(call);
+  }
+
   /** Gracefully disconnect the outgoing provider session during an atomic Analysis Mode hot-swap. */
   private retireSwappedCall(call: ActiveCall): void {
     this.diagnose(call, "call.end", { providerEnded: !!call.providerEnded, analysisSwap: true });
@@ -5863,6 +6008,11 @@ export class OpenAiLiveGateway {
     call.farewell?.close();
     call.ordinary = undefined;
     call.closed = true;
+    call.pendingSwap = undefined;
+    if (call.pendingSwapTimer) {
+      clearTimeout(call.pendingSwapTimer);
+      call.pendingSwapTimer = undefined;
+    }
     call.reconnectAbort.abort();
     for (const timer of [
       call.reconnectTimer,
@@ -5980,6 +6130,11 @@ export class OpenAiLiveGateway {
     this.finishTurn(call, "user", false);
     this.finishTurn(call, "assistant", false);
     call.closed = true;
+    call.pendingSwap = undefined;
+    if (call.pendingSwapTimer) {
+      clearTimeout(call.pendingSwapTimer);
+      call.pendingSwapTimer = undefined;
+    }
     call.androidScreenOffer?.finish();
     for (const turn of call.dialogue) turn.androidScreen?.finish();
     call.reconnectAbort.abort();
