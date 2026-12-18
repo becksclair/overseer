@@ -132,6 +132,10 @@ export async function buildBundledDaemon(contents: string, desktopEval = false):
     await mkdir(dirname(target), { recursive: true });
     await copyFile(join(projectRoot, source), target);
   }
+  // Bundled portable plugins (for example skyphone) are discovered from Resources/overseerd/plugins.
+  const bundledPlugins = join(contents, "Resources/overseerd/plugins");
+  await rm(bundledPlugins, { recursive: true, force: true });
+  await cp(join(projectRoot, "apps/control/plugins"), bundledPlugins, { recursive: true });
   return executable;
 }
 

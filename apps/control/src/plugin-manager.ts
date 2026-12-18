@@ -52,6 +52,7 @@ import {
   discoverPortablePluginPackages,
   type DiscoveredPortablePluginPackage,
 } from "./portable-plugins.ts";
+import type { SessionChannelContext } from "./session-channel.ts";
 
 const MAX_ICON_BYTES = 64 * 1024;
 const ALLOWED_ICON_MIME: Record<string, string> = {
@@ -285,8 +286,9 @@ export class PluginManager {
     return undefined;
   }
 
-  async snapshot(): Promise<PluginsSnapshot> {
-    const catalog = await discoverPortablePluginPackages(this.#rootsForDiscovery());
+  async snapshot(options: { session?: SessionChannelContext } = {}): Promise<PluginsSnapshot> {
+    const session = options.session ?? {};
+    const catalog = await discoverPortablePluginPackages(this.#rootsForDiscovery(), { session });
     const installations = new Map(
       this.options.stateStore.listInstallations().map((rec) => [rec.plugin, rec]),
     );
@@ -299,6 +301,8 @@ export class PluginManager {
     for (const pkg of catalog.plugins.slice(0, 256)) {
       installedNames.add(pkg.name);
       const record = installations.get(pkg.name);
+      const enabled =
+        record?.enabled ?? (pkg.bundled === true && pkg.sessionScope === "phone-call-only");
       const pkgRealRoot = await realpath(pkg.root).catch(() => undefined);
       const managed = Boolean(managedRoot && pkgRealRoot && within(managedRoot, pkgRealRoot));
 
@@ -373,7 +377,7 @@ export class PluginManager {
         description: (pkg.interface?.shortDescription ?? pkg.description ?? "").slice(0, 600),
         ...(pkg.version ? { version: pkg.version.slice(0, 64) } : {}),
         ...(pkg.interface?.category ? { category: pkg.interface.category.slice(0, 80) } : {}),
-        enabled: record?.enabled ?? false,
+        enabled,
         permissionTier: record?.permissionTier ?? "allow_low_risk",
         skills: pkg.components.skills
           .slice(0, 128)
@@ -450,8 +454,10 @@ export class PluginManager {
     };
   }
 
-  async enabledVoiceBrief(): Promise<{ hasEnabled: boolean; brief: string }> {
-    const snap = await this.snapshot();
+  async enabledVoiceBrief(
+    options: { session?: SessionChannelContext } = {},
+  ): Promise<{ hasEnabled: boolean; brief: string }> {
+    const snap = await this.snapshot(options);
     return {
       hasEnabled: snap.plugins.some((p) => p.enabled),
       brief: formatEnabledPluginsVoiceBrief(snap),

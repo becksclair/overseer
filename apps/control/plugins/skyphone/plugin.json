@@ -1,0 +1,19 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "skyphone",
+  "version": "1.0.0",
+  "description": "Phone-call etiquette, verification, scam defense, and autonomous errand execution for SkyPhone sessions.",
+  "keywords": ["phone-calls", "skyphone", "etiquette", "scam-defense"],
+  "extensions": {
+    "overseer": {
+      "sessionScope": "phone-call-only"
+    },
+    "com.openai": {
+      "interface": {
+        "displayName": "SkyPhone",
+        "shortDescription": "Phone-call safety, booking, courier, and errand skills",
+        "category": "Phone"
+      }
+    }
+  }
+}

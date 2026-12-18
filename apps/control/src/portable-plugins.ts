@@ -1,7 +1,9 @@
+import { existsSync } from "node:fs";
 import { lstat, open, readdir, readFile, realpath, stat, type FileHandle } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { ContainedDirectory } from "./contained-directory.ts";
+import { isPhoneCallSession, type SessionChannelContext } from "./session-channel.ts";
 import { parseSkillModelEffort } from "./skill-model-effort.ts";
 import {
   agentManifest,
@@ -12,10 +14,12 @@ import {
   manifestPaths,
   openaiPluginInterfaceSchema,
   parseMcpServer,
+  portablePluginSessionScopeSchema,
   skillMetadata,
   type OpenAiPluginInterface,
   type PluginFormat,
   type PluginManifest,
+  type PortablePluginSessionScope,
 } from "./portable-plugins-schema.ts";
 
 type Diagnostic = { path: string; message: string };
@@ -386,6 +390,7 @@ export async function readPortablePluginManifest(
     for (const key of extras.toSorted())
       report(file, `Ignored unsupported manifest field "${key}".`);
     let uiInterface: OpenAiPluginInterface | undefined;
+    let sessionScope: PortablePluginSessionScope | undefined;
     const extensions = configObject.safeParse(manifest.extensions);
     if (extensions.success) {
       for (const name of Object.keys(extensions.data).toSorted()) {
@@ -405,6 +410,28 @@ export async function readPortablePluginManifest(
           }
           continue;
         }
+        if (name === "overseer") {
+          const overseer = configObject.safeParse(extensions.data[name]);
+          if (!overseer.success) {
+            report(file, 'Ignored invalid "overseer" extension.');
+            continue;
+          }
+          if (Object.hasOwn(overseer.data, "sessionScope")) {
+            const parsed = portablePluginSessionScopeSchema.safeParse(overseer.data.sessionScope);
+            if (!parsed.success) {
+              // Fail closed: a malformed scope must never widen a phone-call-only plugin to all sessions.
+              report(file, 'Ignored plugin with invalid "overseer.sessionScope" extension.');
+              return;
+            }
+            sessionScope = parsed.data;
+          }
+          for (const extra of Object.keys(overseer.data)
+            .filter((key) => key !== "sessionScope")
+            .toSorted()) {
+            report(file, `Ignored client extension "overseer.${extra}".`);
+          }
+          continue;
+        }
         report(file, `Ignored client extension "${name}".`);
       }
     } else if (manifest.extensions !== undefined) {
@@ -412,7 +439,7 @@ export async function readPortablePluginManifest(
     }
     if (await hasEntry(join(root, ".app.json"), report))
       report(join(root, ".app.json"), "Ignored vendor app configuration.");
-    return { format, manifest, file, uiInterface };
+    return { format, manifest, file, uiInterface, sessionScope };
   }
 }
 
@@ -437,13 +464,66 @@ async function listComponents(
   };
 }
 
-async function discoverPackages(configuredRoots?: readonly string[]) {
-  const roots = (
-    configuredRoots ?? [
-      join(homedir(), ".agents", "plugins"),
-      join(homedir(), ".overseer", "plugins"),
-    ]
-  ).map((root) => resolve(root));
+/** Plugin roots shipped inside the app bundle (dev source tree or packaged Resources). */
+export function bundledPortablePluginRoots(): string[] {
+  const executableDirectory = dirname(process.execPath);
+  const packaged = join(executableDirectory, "../Resources/overseerd/plugins");
+  if (existsSync(packaged)) return [packaged];
+  const flatPackaged = join(executableDirectory, "plugins");
+  if (existsSync(flatPackaged)) return [flatPackaged];
+  return [resolve(import.meta.dir, "../plugins")];
+}
+
+/** Default discovery roots: user plugin directories followed by bundled plugins. */
+export function defaultPortablePluginRoots(): string[] {
+  return [
+    join(homedir(), ".agents", "plugins"),
+    join(homedir(), ".overseer", "plugins"),
+    ...bundledPortablePluginRoots(),
+  ];
+}
+
+export type DiscoverPortablePluginOptions = SessionChannelContext & {
+  /** Explicit session context; supplying it filters phone-call-only plugins for normal sessions. */
+  session?: SessionChannelContext;
+  /** Include phone-call-only plugins regardless of session (raw/admin catalog use). */
+  includePhoneCallOnly?: boolean;
+};
+
+function includePhoneCallOnlyPlugins(options: DiscoverPortablePluginOptions | undefined): boolean {
+  if (!options) return true;
+  if (options.includePhoneCallOnly === true) return true;
+  const hasSessionContext =
+    options.session !== undefined ||
+    options.isPhoneCallSession !== undefined ||
+    options.sessionChannel !== undefined;
+  if (!hasSessionContext) return true;
+  return isPhoneCallSession(options.session ?? options);
+}
+
+export function portablePluginAvailableInSession(
+  plugin: { sessionScope?: PortablePluginSessionScope },
+  session?: SessionChannelContext,
+): boolean {
+  return plugin.sessionScope !== "phone-call-only" || isPhoneCallSession(session);
+}
+
+/** Filter a plugin catalog down to packages allowed in the given session context. */
+export function filterPortablePluginsForSession<
+  T extends { sessionScope?: PortablePluginSessionScope },
+>(plugins: readonly T[], session?: SessionChannelContext): T[] {
+  return plugins.filter((plugin) => portablePluginAvailableInSession(plugin, session));
+}
+
+async function discoverPackages(
+  configuredRoots?: readonly string[],
+  options?: DiscoverPortablePluginOptions,
+) {
+  const roots = (configuredRoots ?? defaultPortablePluginRoots()).map((root) => resolve(root));
+  const bundledRoots = await Promise.all(
+    bundledPortablePluginRoots().map((root) => realpath(resolve(root)).catch(() => resolve(root))),
+  );
+  const includePhoneCallOnly = includePhoneCallOnlyPlugins(options);
   const diagnostics: Diagnostic[] = [];
   const report: Report = (path, message) => diagnostics.push({ path, message });
   const plugins = [];
@@ -476,7 +556,8 @@ async function discoverPackages(configuredRoots?: readonly string[]) {
       directories.add(pluginRoot);
       const selected = await readPortablePluginManifest(pluginRoot, report);
       if (!selected) continue;
-      const { format, manifest, file, uiInterface } = selected;
+      const { format, manifest, file, uiInterface, sessionScope } = selected;
+      if (sessionScope === "phone-call-only" && !includePhoneCallOnly) continue;
       const { name, version, description } = manifest;
       const first = names.get(name);
       if (first) {
@@ -485,11 +566,20 @@ async function discoverPackages(configuredRoots?: readonly string[]) {
       }
       names.set(name, file);
       const components = await listComponents(pluginRoot, format, manifest, file, report);
+      const bundled = bundledRoots.some(
+        (bundledRoot) =>
+          pluginRoot === bundledRoot ||
+          (relative(bundledRoot, pluginRoot) !== ".." &&
+            !relative(bundledRoot, pluginRoot).startsWith(`..${sep}`) &&
+            !isAbsolute(relative(bundledRoot, pluginRoot))),
+      );
       plugins.push({
         name,
         version,
         description,
         ...(uiInterface && { interface: uiInterface }),
+        ...(sessionScope && { sessionScope }),
+        ...(bundled && { bundled: true as const }),
         format,
         root: pluginRoot,
         manifest: relative(pluginRoot, file),
@@ -505,12 +595,18 @@ export type DiscoveredPortablePluginPackage = Awaited<
 >["plugins"][number];
 
 /** Rich in-process plugin catalog including skill descriptions, UI interface, and full MCP declarations. */
-export async function discoverPortablePluginPackages(configuredRoots?: readonly string[]) {
-  return discoverPackages(configuredRoots);
+export async function discoverPortablePluginPackages(
+  configuredRoots?: readonly string[],
+  options?: DiscoverPortablePluginOptions,
+) {
+  return discoverPackages(configuredRoots, options);
 }
 
-export async function discoverPortablePlugins(configuredRoots?: readonly string[]) {
-  const { roots, plugins, diagnostics } = await discoverPackages(configuredRoots);
+export async function discoverPortablePlugins(
+  configuredRoots?: readonly string[],
+  options?: DiscoverPortablePluginOptions,
+) {
+  const { roots, plugins, diagnostics } = await discoverPackages(configuredRoots, options);
   return {
     roots,
     plugins: plugins.map(({ components, interface: _uiInterface, ...plugin }) =>

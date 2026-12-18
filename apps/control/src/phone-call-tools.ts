@@ -1,0 +1,254 @@
+import type { OperatorToolBinding } from "@overseer/operator-contract";
+import { z } from "zod";
+
+/**
+ * Built-in phone-call controls for SkyPhone sessions.
+ *
+ * OpenAI Live sessions in Overseer are tool-less by design: the voice model delegates work and the
+ * runtime bridges results back. These tools are therefore exposed to the Brain operator through
+ * `OperatorToolBinding` (see `service.bindOperatorTools`) AND available for direct live/bridge
+ * invocation through `invoke` / runtime `invokePhoneCallTool` so a hangup or IVR digit can happen
+ * immediately without waiting for an operator turn. The `FunctionCall` names reserved in
+ * `@overseer/provider-openai` let a direct Realtime tool-call emission reach the same bridge.
+ */
+
+export const endPhoneCallToolName = "end_phone_call";
+export const sendDtmfToolName = "send_dtmf";
+
+export const endPhoneCallArgsSchema = z.strictObject({
+  reason: z.string().trim().min(1).max(240),
+});
+
+export const sendDtmfArgsSchema = z.strictObject({
+  digits: z.string().regex(/^[0-9*#,wW]{1,32}$/),
+  pauseMs: z.number().int().min(50).max(2000).optional(),
+});
+
+export const DEFAULT_DTMF_PAUSE_MS = 250;
+
+export type PhoneCallPredicate = boolean | (() => boolean);
+
+export type PhoneCallEndInput = {
+  sessionId: string;
+  reason: string;
+};
+
+export type PhoneCallDtmfInput = {
+  sessionId: string;
+  digits: string;
+  pauseMs: number;
+};
+
+/**
+ * Bound by Wave 3's bridge to the Redmi `InCallService` (or by the voice self-test harness).
+ * Implementations should tolerate a repeated end call for the same session.
+ */
+export interface PhoneCallControlAdapter {
+  endCall(input: PhoneCallEndInput): void | Promise<void>;
+  sendDtmf(input: PhoneCallDtmfInput): void | Promise<void>;
+}
+
+export type PhoneCallToolEvent = {
+  name: typeof endPhoneCallToolName | typeof sendDtmfToolName;
+  sessionId: string;
+  at: string;
+  outcome: "completed" | "idempotent" | "denied";
+  /** Present for `end_phone_call` (the requested reason). */
+  reason?: string;
+  /** Present for a valid `send_dtmf` call. */
+  digits?: string;
+  pauseMs?: number;
+  /** Human-readable denial detail when `outcome === "denied"`. */
+  detail?: string;
+};
+
+export type BindPhoneCallToolsOptions = {
+  sessionId: string;
+  isPhoneCallSession: PhoneCallPredicate;
+  isCallActive: PhoneCallPredicate;
+  adapter: PhoneCallControlAdapter;
+  onEvent?: (event: PhoneCallToolEvent) => void;
+  now?: () => Date;
+};
+
+function readPredicate(value: PhoneCallPredicate | undefined): boolean {
+  return typeof value === "function" ? value() === true : value === true;
+}
+
+function denied(reason: string) {
+  return { kind: "denied" as const, reason };
+}
+
+/**
+ * Creates the strict phone-call tool binding for one session. Calls are refused unless the
+ * session is a phone-call session with an active call; `end_phone_call` is idempotent after its
+ * first successful end.
+ */
+export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): OperatorToolBinding {
+  const { sessionId, adapter, onEvent } = options;
+  const now = options.now ?? (() => new Date());
+  let ended = false;
+  let ending: Promise<unknown> | undefined;
+
+  const emit = (event: Omit<PhoneCallToolEvent, "sessionId" | "at">) => {
+    try {
+      onEvent?.({ ...event, sessionId, at: now().toISOString() });
+    } catch {
+      // Telemetry/listener failures must not break call control.
+    }
+  };
+
+  const tools = [
+    {
+      name: endPhoneCallToolName,
+      description:
+        "End the current phone call immediately. Use when the caller says goodbye, when the errand is complete, or when refusing spam/scam or hostile calls.",
+      inputSchema: endPhoneCallArgsSchema,
+      validateRawArguments: true as const,
+    },
+    {
+      name: sendDtmfToolName,
+      description:
+        "Send DTMF digits to the active phone call, for example to navigate a phone menu or IVR. Digits may include 0-9, *, # and w/W pauses.",
+      inputSchema: sendDtmfArgsSchema,
+      validateRawArguments: true as const,
+    },
+  ];
+
+  const invoke: OperatorToolBinding["invoke"] = async (name, rawArgs) => {
+    if (name === endPhoneCallToolName) {
+      const parsed = endPhoneCallArgsSchema.safeParse(rawArgs);
+      if (!parsed.success) {
+        emit({
+          name: endPhoneCallToolName,
+          outcome: "denied",
+          detail: "Invalid end_phone_call arguments.",
+        });
+        return denied("Invalid end_phone_call arguments.");
+      }
+      const { reason } = parsed.data;
+      if (ended) {
+        emit({ name: endPhoneCallToolName, outcome: "idempotent", reason });
+        return { ok: true as const, ended: true as const, reason };
+      }
+      if (!readPredicate(options.isPhoneCallSession)) {
+        emit({
+          name: endPhoneCallToolName,
+          outcome: "denied",
+          reason,
+          detail: "Phone-call controls are only available in phone-call sessions.",
+        });
+        return denied("Phone-call controls are only available in phone-call sessions.");
+      }
+      if (ending) {
+        const shared = (await ending) as
+          | { ok: true; ended: true; reason: string }
+          | { kind: "denied"; reason: string };
+        if ("ok" in shared && shared.ok) {
+          emit({ name: endPhoneCallToolName, outcome: "idempotent", reason });
+          return { ok: true as const, ended: true as const, reason };
+        }
+        return shared;
+      }
+      if (!readPredicate(options.isCallActive)) {
+        emit({
+          name: endPhoneCallToolName,
+          outcome: "denied",
+          reason,
+          detail: "There is no active phone call to end.",
+        });
+        return denied("There is no active phone call to end.");
+      }
+      const attempt = (async () => {
+        try {
+          await adapter.endCall({ sessionId, reason });
+        } catch {
+          emit({
+            name: endPhoneCallToolName,
+            outcome: "denied",
+            reason,
+            detail: "Could not end the phone call.",
+          });
+          return denied("Could not end the phone call.");
+        }
+        ended = true;
+        emit({ name: endPhoneCallToolName, outcome: "completed", reason });
+        return { ok: true as const, ended: true as const, reason };
+      })();
+      ending = attempt;
+      try {
+        return await attempt;
+      } finally {
+        if (ending === attempt) ending = undefined;
+      }
+    }
+
+    if (name === sendDtmfToolName) {
+      const parsed = sendDtmfArgsSchema.safeParse(rawArgs);
+      if (!parsed.success) {
+        emit({ name: sendDtmfToolName, outcome: "denied", detail: "Invalid send_dtmf arguments." });
+        return denied("Invalid send_dtmf arguments.");
+      }
+      const { digits } = parsed.data;
+      const pauseMs = parsed.data.pauseMs ?? DEFAULT_DTMF_PAUSE_MS;
+      if (ended) {
+        emit({
+          name: sendDtmfToolName,
+          outcome: "denied",
+          digits,
+          pauseMs,
+          detail: "The phone call has already ended.",
+        });
+        return denied("The phone call has already ended.");
+      }
+      if (!readPredicate(options.isPhoneCallSession)) {
+        emit({
+          name: sendDtmfToolName,
+          outcome: "denied",
+          digits,
+          pauseMs,
+          detail: "Phone-call controls are only available in phone-call sessions.",
+        });
+        return denied("Phone-call controls are only available in phone-call sessions.");
+      }
+      if (ending) {
+        emit({
+          name: sendDtmfToolName,
+          outcome: "denied",
+          digits,
+          pauseMs,
+          detail: "The phone call is ending.",
+        });
+        return denied("The phone call is ending.");
+      }
+      if (!readPredicate(options.isCallActive)) {
+        emit({
+          name: sendDtmfToolName,
+          outcome: "denied",
+          digits,
+          pauseMs,
+          detail: "There is no active phone call for DTMF.",
+        });
+        return denied("There is no active phone call for DTMF.");
+      }
+      try {
+        await adapter.sendDtmf({ sessionId, digits, pauseMs });
+      } catch {
+        emit({
+          name: sendDtmfToolName,
+          outcome: "denied",
+          digits,
+          pauseMs,
+          detail: "Could not send DTMF digits.",
+        });
+        return denied("Could not send DTMF digits.");
+      }
+      emit({ name: sendDtmfToolName, outcome: "completed", digits, pauseMs });
+      return { ok: true as const, sent: true as const, digits, pauseMs };
+    }
+
+    return denied(`Unknown phone-call tool "${name}".`);
+  };
+
+  return { tools, invoke };
+}
