@@ -188,6 +188,43 @@ export {
 } from "./phone-line.ts";
 export type { PhoneLineSettings, PhoneLineSettingsUpdate } from "./phone-line.ts";
 export {
+  PHONE_LINE_AUDIO_ROUTES,
+  PHONE_LINE_CALL_DIRECTIONS,
+  PHONE_LINE_CALL_STATES,
+  PHONE_LINE_DEFAULT_DTMF_PAUSE_MS,
+  PHONE_LINE_DTMF_PATTERN,
+  PHONE_LINE_MAX_DTMF_PAUSE_MS,
+  PHONE_LINE_MIN_DTMF_PAUSE_MS,
+  PHONE_LINE_RING_DURATION_MS,
+  PHONE_LINE_TARGET_AUDIO_ROUTES,
+  phoneLineAnswerCommandSchema,
+  phoneLineAudioRouteSchema,
+  phoneLineAutoAnswerDelayMs,
+  phoneLineCallCommandAckSchema,
+  phoneLineCallCommandRequestSchema,
+  phoneLineCallCommandSchema,
+  phoneLineCallDirectionSchema,
+  phoneLineCallStateEventSchema,
+  phoneLineCallStateSchema,
+  phoneLineControlSnapshotSchema,
+  phoneLineEndCallCommandSchema,
+  phoneLinePlaceCallCommandSchema,
+  phoneLineRouteAudioCommandSchema,
+  phoneLineSendDtmfCommandSchema,
+  phoneLineTargetAudioRouteSchema,
+} from "./phone-line-call.ts";
+export type {
+  PhoneLineAudioRoute,
+  PhoneLineCallCommand,
+  PhoneLineCallCommandAck,
+  PhoneLineCallCommandRequest,
+  PhoneLineCallDirection,
+  PhoneLineCallState,
+  PhoneLineCallStateEvent,
+  PhoneLineControlSnapshot,
+  PhoneLineTargetAudioRoute,
+} from "./phone-line-call.ts";
+export {
   onePasswordDesktopAccountSchema,
   onePasswordModeTestResultSchema,
   onePasswordPlatformSchema,

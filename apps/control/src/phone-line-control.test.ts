@@ -1,0 +1,818 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import type { PhoneLineCallStateEvent } from "@overseer/protocol";
+import {
+  PhoneLineControlBridge,
+  PhoneLineControlError,
+  handlePhoneLineControlRoute,
+  type PhoneLineControlBridgeOptions,
+  type PhoneLinePrincipal,
+} from "./phone-line-control.ts";
+import {
+  bindPhoneCallTools,
+  endPhoneCallToolName,
+  sendDtmfToolName,
+  type PhoneCallToolEvent,
+} from "./phone-call-tools.ts";
+
+const TIMESTAMP = "2026-12-18T10:00:00.000Z";
+const DEVICE_ID = "device-redmi-1";
+const OTHER_DEVICE_ID = "device-redmi-2";
+const PHONE_NUMBER = "+34669910242";
+const SESSION_ID = "session-1";
+
+let activeBridges: PhoneLineControlBridge[] = [];
+
+afterEach(() => {
+  for (const bridge of activeBridges) bridge.close();
+  activeBridges = [];
+});
+
+function makeBridge(options: PhoneLineControlBridgeOptions = {}) {
+  let now = new Date(TIMESTAMP);
+  const bridge = new PhoneLineControlBridge({
+    keepaliveIntervalMs: 0,
+    commandTimeoutMs: 500,
+    now: () => now,
+    ...options,
+  });
+  activeBridges.push(bridge);
+  return {
+    bridge,
+    setNow: (iso: string) => {
+      now = new Date(iso);
+    },
+  };
+}
+
+function callState(overrides: Partial<PhoneLineCallStateEvent> = {}): PhoneLineCallStateEvent {
+  return {
+    callId: "call-1",
+    state: "active",
+    direction: "inbound",
+    callerNumber: PHONE_NUMBER,
+    audioRoute: "usb_headset",
+    hasDialerRole: true,
+    usbHeadsetConnected: true,
+    timestamp: TIMESTAMP,
+    ...overrides,
+  };
+}
+
+function ackBody(commandId: string, overrides: Record<string, unknown> = {}) {
+  return { commandId, ok: true, timestamp: TIMESTAMP, ...overrides };
+}
+
+type RouteOptions = {
+  method?: string;
+  body?: unknown;
+  rawBody?: string;
+  headers?: Record<string, string>;
+  principal?: PhoneLinePrincipal;
+  signal?: AbortSignal;
+  disableRequestTimeout?: () => void;
+};
+
+async function callRoute(
+  bridge: PhoneLineControlBridge | undefined,
+  path: string,
+  options: RouteOptions = {},
+): Promise<Response> {
+  const url = new URL(path, "http://localhost");
+  const body =
+    options.rawBody ?? (options.body === undefined ? undefined : JSON.stringify(options.body));
+  const method = options.method ?? (body !== undefined ? "POST" : "GET");
+  const headers: Record<string, string> = {
+    ...(body !== undefined ? { "content-type": "application/json" } : {}),
+    ...options.headers,
+  };
+  const request = new Request(url, {
+    method,
+    ...(body !== undefined ? { body } : {}),
+    headers,
+    ...(options.signal ? { signal: options.signal } : {}),
+  });
+  const response = await handlePhoneLineControlRoute(request, url, bridge, {
+    principal: options.principal ?? { kind: "device", deviceId: DEVICE_ID },
+    ...(options.disableRequestTimeout
+      ? { disableRequestTimeout: options.disableRequestTimeout }
+      : {}),
+  });
+  if (!response) throw new Error(`Phone-line route did not handle ${path}`);
+  return response;
+}
+
+function readWithTimeout<T>(promise: Promise<T>, label: string, timeoutMs = 1_000): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    promise,
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`Timed out waiting for ${label}`)), timeoutMs);
+    }),
+  ]).finally(() => {
+    if (timer !== undefined) clearTimeout(timer);
+  });
+}
+
+type SseEvent = { event: string; data: unknown; id?: string };
+
+function sseReader(response: Response) {
+  if (!response.body) throw new Error("SSE response has no body");
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let done = false;
+
+  return {
+    async nextEvent(): Promise<SseEvent | null> {
+      for (;;) {
+        const separator = buffer.indexOf("\n\n");
+        if (separator !== -1) {
+          const raw = buffer.slice(0, separator);
+          buffer = buffer.slice(separator + 2);
+          const event: SseEvent = { event: "", data: undefined };
+          for (const line of raw.split("\n")) {
+            if (line.startsWith("event: ")) event.event = line.slice("event: ".length);
+            else if (line.startsWith("data: "))
+              event.data = JSON.parse(line.slice("data: ".length));
+            else if (line.startsWith("id: ")) event.id = line.slice("id: ".length);
+          }
+          return event;
+        }
+        if (done) return null;
+        const chunk = await readWithTimeout(reader.read(), "SSE event");
+        if (chunk.done) {
+          done = true;
+          if (buffer.trim().length > 0) {
+            throw new Error(`SSE stream ended with incomplete event: ${buffer}`);
+          }
+          return null;
+        }
+        if (chunk.value) buffer += decoder.decode(chunk.value, { stream: true });
+      }
+    },
+    async cancel() {
+      await reader.cancel().catch(() => undefined);
+    },
+  };
+}
+
+async function openStream(bridge: PhoneLineControlBridge, deviceId = DEVICE_ID) {
+  const url = new URL("/v1/phone-line/commands/stream", "http://localhost");
+  let timeoutDisabled = 0;
+  const response = await handlePhoneLineControlRoute(
+    new Request(url, { method: "GET" }),
+    url,
+    bridge,
+    {
+      principal: { kind: "device", deviceId },
+      disableRequestTimeout: () => {
+        timeoutDisabled += 1;
+      },
+    },
+  );
+  if (!response) throw new Error("Stream route did not handle the request");
+  return { response, sse: sseReader(response), timeoutDisabled };
+}
+
+async function readCommandEvent(sse: ReturnType<typeof sseReader>) {
+  const event = await sse.nextEvent();
+  expect(event?.event).toBe("command");
+  expect(event?.id).toBeString();
+  const data = event!.data as Record<string, unknown>;
+  expect(data.commandId).toBe(event!.id);
+  return data;
+}
+
+async function setupBoundTools(
+  options: {
+    state?: Record<string, unknown> | null;
+    createCommandId?: () => string;
+    commandTimeoutMs?: number;
+  } = {},
+) {
+  const { bridge } = makeBridge({
+    ...(options.createCommandId ? { createCommandId: options.createCommandId } : {}),
+    ...(options.commandTimeoutMs !== undefined
+      ? { commandTimeoutMs: options.commandTimeoutMs }
+      : {}),
+  });
+  if (options.state) bridge.recordCallState(options.state, DEVICE_ID);
+  const { response, sse } = await openStream(bridge);
+  const connected = await sse.nextEvent();
+  expect(connected).toEqual({
+    event: "connected",
+    data: { deviceId: DEVICE_ID, timestamp: TIMESTAMP },
+  });
+  const events: PhoneCallToolEvent[] = [];
+  const adapter = bridge.asPhoneCallControlAdapter();
+  const tools = bindPhoneCallTools({
+    sessionId: SESSION_ID,
+    isPhoneCallSession: true,
+    isCallActive: true,
+    adapter,
+    onEvent: (event) => events.push(event),
+    now: () => new Date(TIMESTAMP),
+  });
+  const invoke = (name: string, args: unknown) =>
+    tools.invoke(name, args, { toolCallId: `call-${name}` });
+  return { bridge, response, sse, events, adapter, tools, invoke };
+}
+
+describe("PhoneLineControlBridge call state", () => {
+  test("POST /v1/phone-line/call-state records state, updates GET snapshot, and fires listeners", async () => {
+    const { bridge, setNow } = makeBridge();
+    const updates: Array<{ next: unknown; previous: unknown }> = [];
+    bridge.onCallStateChange((next, previous) => {
+      updates.push({ next, previous });
+    });
+
+    const initialResponse = await callRoute(bridge, "/v1/phone-line/call-state");
+    expect(initialResponse.status).toBe(200);
+    expect(await initialResponse.json()).toEqual({
+      connected: false,
+      deviceId: null,
+      callState: null,
+      updatedAt: null,
+    });
+
+    const idle = callState({
+      state: "idle",
+      callId: null,
+      direction: null,
+      callerNumber: null,
+    });
+    const idleResponse = await callRoute(bridge, "/v1/phone-line/call-state", { body: idle });
+    expect(idleResponse.status).toBe(200);
+    expect(await idleResponse.json()).toEqual({
+      ok: true,
+      callState: idle,
+      snapshot: {
+        connected: false,
+        deviceId: DEVICE_ID,
+        callState: idle,
+        updatedAt: TIMESTAMP,
+      },
+    });
+    expect(updates).toEqual([{ next: idle, previous: null }]);
+
+    setNow("2026-12-18T10:00:05.000Z");
+    const active = callState({ state: "active", callId: "call-2" });
+    const activeResponse = await callRoute(bridge, "/v1/phone-line/call-state", { body: active });
+    expect(activeResponse.status).toBe(200);
+    expect(updates).toEqual([
+      { next: idle, previous: null },
+      { next: active, previous: idle },
+    ]);
+
+    const snapshotResponse = await callRoute(bridge, "/v1/phone-line/call-state");
+    expect(await snapshotResponse.json()).toEqual({
+      connected: false,
+      deviceId: DEVICE_ID,
+      callState: active,
+      updatedAt: "2026-12-18T10:00:05.000Z",
+    });
+    expect(bridge.currentCallState()).toEqual(active);
+    expect(bridge.isCellularCallActive()).toBe(true);
+    expect(bridge.isCellularCallInProgress()).toBe(true);
+  });
+
+  test("isolates a throwing call-state listener and supports unsubscribing", () => {
+    const errors: unknown[] = [];
+    const { bridge } = makeBridge({ onError: (error) => errors.push(error) });
+    const received: Array<[unknown, unknown]> = [];
+    const boom = new Error("listener failure");
+    bridge.onCallStateChange(() => {
+      throw boom;
+    });
+    const unsubscribe = bridge.onCallStateChange((next, previous) => {
+      received.push([next, previous]);
+    });
+
+    const first = callState({ state: "ringing" });
+    expect(() => bridge.recordCallState(first, DEVICE_ID)).not.toThrow();
+    expect(received).toEqual([[first, null]]);
+    expect(errors).toEqual([boom]);
+
+    unsubscribe();
+    bridge.recordCallState(callState({ state: "active" }), DEVICE_ID);
+    expect(received).toHaveLength(1);
+  });
+});
+
+describe("PhoneLineControlBridge command stream", () => {
+  test("opens an SSE stream with connected, streams commands, and resolves pending commands via ack", async () => {
+    const { bridge } = makeBridge({ createCommandId: () => "cmd-fixed-1" });
+    const { response, sse, timeoutDisabled } = await openStream(bridge);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe("text/event-stream; charset=utf-8");
+    expect(response.headers.get("cache-control")).toBe("no-cache, no-store");
+    expect(timeoutDisabled).toBe(1);
+
+    expect(await sse.nextEvent()).toEqual({
+      event: "connected",
+      data: { deviceId: DEVICE_ID, timestamp: TIMESTAMP },
+    });
+
+    const pending = bridge.dispatchCommand(
+      { type: "route_audio", route: "speaker" },
+      { timeoutMs: 1_000 },
+    );
+    const command = await readCommandEvent(sse);
+    expect(command).toEqual({
+      commandId: "cmd-fixed-1",
+      issuedAt: TIMESTAMP,
+      type: "route_audio",
+      route: "speaker",
+    });
+
+    const ack = ackBody("cmd-fixed-1");
+    const ackResponse = await callRoute(bridge, "/v1/phone-line/commands/ack", { body: ack });
+    expect(ackResponse.status).toBe(200);
+    expect(await ackResponse.json()).toEqual({ ok: true, ack });
+    expect(await pending).toEqual(ack);
+
+    expect(bridge.snapshot().connected).toBe(true);
+    expect(bridge.snapshot().deviceId).toBe(DEVICE_ID);
+  });
+
+  test("admin POST /v1/phone-line/commands dispatches commands and reflects ack status", async () => {
+    const { bridge } = makeBridge({ createCommandId: () => "cmd-admin-1" });
+    const { sse } = await openStream(bridge);
+    await sse.nextEvent();
+
+    const responsePromise = callRoute(bridge, "/v1/phone-line/commands", {
+      body: { type: "send_dtmf", digits: "123#", pauseMs: 120 },
+      principal: { kind: "admin" },
+    });
+    const command = await readCommandEvent(sse);
+    expect(command).toEqual({
+      commandId: "cmd-admin-1",
+      issuedAt: TIMESTAMP,
+      type: "send_dtmf",
+      digits: "123#",
+      pauseMs: 120,
+    });
+
+    const ack = ackBody("cmd-admin-1", { dtmfDigitsSent: "123#" });
+    const ackResponse = await callRoute(bridge, "/v1/phone-line/commands/ack", { body: ack });
+    expect(ackResponse.status).toBe(200);
+    const response = await responsePromise;
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual(ack);
+
+    const failedPromise = callRoute(bridge, "/v1/phone-line/commands", {
+      body: { type: "place_call", phoneNumber: PHONE_NUMBER },
+      principal: { kind: "admin" },
+    });
+    const second = await readCommandEvent(sse);
+    expect(second).toEqual({
+      commandId: "cmd-admin-1",
+      issuedAt: TIMESTAMP,
+      type: "place_call",
+      phoneNumber: PHONE_NUMBER,
+    });
+    const failedAck = ackBody("cmd-admin-1", { ok: false, error: "Call rejected" });
+    await callRoute(bridge, "/v1/phone-line/commands/ack", { body: failedAck });
+    const failedResponse = await failedPromise;
+    expect(failedResponse.status).toBe(409);
+    expect(await failedResponse.json()).toEqual(failedAck);
+  });
+
+  test("rejects non-admin command dispatch with 403", async () => {
+    const { bridge } = makeBridge();
+    const response = await callRoute(bridge, "/v1/phone-line/commands", {
+      body: { type: "answer" },
+      principal: { kind: "device", deviceId: DEVICE_ID },
+    });
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({
+      error: {
+        code: "forbidden",
+        message: "Dispatching phone-line call commands requires admin authorization.",
+      },
+    });
+  });
+
+  test("rejects an ack from a different device with 403 without resolving the command", async () => {
+    const { bridge } = makeBridge({ createCommandId: () => "cmd-sec-1" });
+    const { sse } = await openStream(bridge);
+    await sse.nextEvent();
+
+    const pending = bridge.endCallCommand({ reason: "cleanup", timeoutMs: 1_000 });
+    let resolved = false;
+    pending.then(
+      () => {
+        resolved = true;
+      },
+      () => {
+        resolved = true;
+      },
+    );
+    const command = await readCommandEvent(sse);
+    expect(command.commandId).toBe("cmd-sec-1");
+
+    const wrongDeviceAck = ackBody("cmd-sec-1");
+    const forbidden = await callRoute(bridge, "/v1/phone-line/commands/ack", {
+      body: wrongDeviceAck,
+      principal: { kind: "device", deviceId: OTHER_DEVICE_ID },
+    });
+    expect(forbidden.status).toBe(403);
+    expect(await forbidden.json()).toEqual({
+      error: {
+        code: "forbidden",
+        message: "Command acknowledgement does not match the target phone-line device.",
+      },
+    });
+    await Promise.resolve();
+    expect(resolved).toBe(false);
+
+    const allowed = await callRoute(bridge, "/v1/phone-line/commands/ack", {
+      body: wrongDeviceAck,
+      principal: { kind: "device", deviceId: DEVICE_ID },
+    });
+    expect(allowed.status).toBe(200);
+    expect(await pending).toEqual(wrongDeviceAck);
+  });
+
+  test("rejects an oversized request body with 413", async () => {
+    const { bridge } = makeBridge();
+    const huge = JSON.stringify({
+      ...callState(),
+      padding: "x".repeat(20_000),
+    });
+    expect(huge.length).toBeGreaterThan(16_384);
+    const response = await callRoute(bridge, "/v1/phone-line/call-state", {
+      rawBody: huge,
+    });
+    expect(response.status).toBe(413);
+    expect(await response.json()).toEqual({
+      error: { code: "payload_too_large", message: "Request body is too large." },
+    });
+    expect(bridge.currentCallState()).toBeNull();
+  });
+
+  test("rejects timed out command acknowledgements with command_timeout 504", async () => {
+    const { bridge } = makeBridge({ commandTimeoutMs: 20 });
+    const { sse } = await openStream(bridge);
+    await sse.nextEvent();
+
+    let caught: unknown;
+    try {
+      await bridge.dispatchCommand({ type: "answer" }, { timeoutMs: 25 });
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(PhoneLineControlError);
+    expect(caught).toMatchObject({
+      name: "PhoneLineControlError",
+      code: "command_timeout",
+      status: 504,
+    });
+    expect((caught as PhoneLineControlError).message).toContain("answer");
+  });
+
+  test("rejects commands immediately with device_offline 503 when no device is connected", async () => {
+    const { bridge } = makeBridge();
+    let caught: unknown;
+    try {
+      await bridge.routeAudio("speaker");
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(PhoneLineControlError);
+    expect(caught).toMatchObject({
+      name: "PhoneLineControlError",
+      code: "device_offline",
+      status: 503,
+    });
+  });
+
+  test("rejects invalid call-state payloads and malformed acks with 400", async () => {
+    const { bridge } = makeBridge();
+    const badState = await callRoute(bridge, "/v1/phone-line/call-state", {
+      body: callState({ callerNumber: "34669910242" }),
+    });
+    expect(badState.status).toBe(400);
+    expect((await badState.json()).error.code).toBe("invalid_request");
+
+    const badAck = await callRoute(bridge, "/v1/phone-line/commands/ack", {
+      body: { commandId: "cmd-1", ok: true, timestamp: TIMESTAMP, extra: true },
+    });
+    expect(badAck.status).toBe(400);
+    expect((await badAck.json()).error.code).toBe("invalid_request");
+  });
+
+  test("returns 503 when the bridge is unavailable and undefined for unknown routes", async () => {
+    const url = new URL("/v1/phone-line/call-state", "http://localhost");
+    const unavailable = await handlePhoneLineControlRoute(
+      new Request(url, { method: "GET" }),
+      url,
+      undefined,
+      { principal: { kind: "admin" } },
+    );
+    expect(unavailable?.status).toBe(503);
+    expect(await unavailable?.json()).toEqual({
+      error: { code: "unavailable", message: "Phone-line call control is unavailable." },
+    });
+
+    const { bridge } = makeBridge();
+    const unknownUrl = new URL("/v1/phone-line/unknown", "http://localhost");
+    expect(
+      await handlePhoneLineControlRoute(new Request(unknownUrl), unknownUrl, bridge, {
+        principal: { kind: "admin" },
+      }),
+    ).toBeUndefined();
+  });
+
+  test("close terminates SSE streams and rejects pending commands cleanly", async () => {
+    const { bridge } = makeBridge({ createCommandId: () => "cmd-close-1" });
+    const { sse } = await openStream(bridge);
+    await sse.nextEvent();
+
+    const pending = bridge.answerCall({ callId: "call-1", timeoutMs: 5_000 });
+    const pendingResult = pending.then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    await readCommandEvent(sse);
+
+    bridge.close();
+
+    const error = await pendingResult;
+    expect(error).toBeInstanceOf(PhoneLineControlError);
+    expect(error).toMatchObject({
+      name: "PhoneLineControlError",
+      code: "unavailable",
+      status: 503,
+    });
+    expect((error as PhoneLineControlError).message).toBe("Phone-line control bridge closed.");
+    expect(await sse.nextEvent()).toBeNull();
+
+    await expect(bridge.dispatchCommand({ type: "answer" })).rejects.toMatchObject({
+      code: "unavailable",
+      status: 503,
+    });
+    expect(() => bridge.openCommandStream(DEVICE_ID)).toThrow(PhoneLineControlError);
+  });
+});
+
+describe("PhoneLineControlBridge asPhoneCallControlAdapter", () => {
+  test("send_dtmf forwards digits and pauseMs over SSE and resolves after ack", async () => {
+    const { bridge, sse, events, invoke } = await setupBoundTools({
+      state: callState({ state: "active", callId: "call-active" }),
+      createCommandId: () => "cmd-dtmf-1",
+    });
+
+    let resolved = false;
+    const resultPromise = invoke(sendDtmfToolName, { digits: "123#", pauseMs: 400 }).then(
+      (result) => {
+        resolved = true;
+        return result;
+      },
+    );
+    const command = await readCommandEvent(sse);
+    expect(command).toEqual({
+      commandId: "cmd-dtmf-1",
+      issuedAt: TIMESTAMP,
+      type: "send_dtmf",
+      callId: "call-active",
+      digits: "123#",
+      pauseMs: 400,
+    });
+
+    await Promise.resolve();
+    expect(resolved).toBe(false);
+
+    const ackResponse = await callRoute(bridge, "/v1/phone-line/commands/ack", {
+      body: ackBody("cmd-dtmf-1", { dtmfDigitsSent: "123#" }),
+    });
+    expect(ackResponse.status).toBe(200);
+    expect(await resultPromise).toEqual({
+      ok: true,
+      sent: true,
+      digits: "123#",
+      pauseMs: 400,
+    });
+    expect(events).toEqual([
+      {
+        name: sendDtmfToolName,
+        sessionId: SESSION_ID,
+        at: TIMESTAMP,
+        outcome: "completed",
+        digits: "123#",
+        pauseMs: 400,
+      },
+    ]);
+  });
+
+  test("end_phone_call forwards end_call with reason and resolves after ack", async () => {
+    const { bridge, sse, events, invoke } = await setupBoundTools({
+      state: callState({ state: "active", callId: "call-active" }),
+      createCommandId: () => "cmd-end-1",
+    });
+
+    let resolved = false;
+    const resultPromise = invoke(endPhoneCallToolName, { reason: "Caller said goodbye" }).then(
+      (result) => {
+        resolved = true;
+        return result;
+      },
+    );
+    const command = await readCommandEvent(sse);
+    expect(command).toEqual({
+      commandId: "cmd-end-1",
+      issuedAt: TIMESTAMP,
+      type: "end_call",
+      callId: "call-active",
+      reason: "Caller said goodbye",
+    });
+
+    await Promise.resolve();
+    expect(resolved).toBe(false);
+
+    await callRoute(bridge, "/v1/phone-line/commands/ack", {
+      body: ackBody("cmd-end-1"),
+    });
+    expect(await resultPromise).toEqual({
+      ok: true,
+      ended: true,
+      reason: "Caller said goodbye",
+    });
+    expect(events).toEqual([
+      {
+        name: endPhoneCallToolName,
+        sessionId: SESSION_ID,
+        at: TIMESTAMP,
+        outcome: "completed",
+        reason: "Caller said goodbye",
+      },
+    ]);
+  });
+
+  test("failed ok:false acks deny send_dtmf and end_phone_call tool calls", async () => {
+    const dtmfSetup = await setupBoundTools({
+      state: callState({ state: "active", callId: "call-active" }),
+      createCommandId: () => "cmd-dtmf-fail",
+    });
+    const dtmfPromise = dtmfSetup.invoke(sendDtmfToolName, { digits: "1", pauseMs: 100 });
+    await readCommandEvent(dtmfSetup.sse);
+    await callRoute(dtmfSetup.bridge, "/v1/phone-line/commands/ack", {
+      body: ackBody("cmd-dtmf-fail", { ok: false, error: "DTMF rejected" }),
+    });
+    expect(await dtmfPromise).toEqual({
+      kind: "denied",
+      reason: "Could not send DTMF digits.",
+    });
+    expect(dtmfSetup.events.at(-1)).toMatchObject({
+      name: sendDtmfToolName,
+      outcome: "denied",
+      detail: "Could not send DTMF digits.",
+    });
+
+    const endSetup = await setupBoundTools({
+      state: callState({ state: "active", callId: "call-active" }),
+      createCommandId: () => "cmd-end-fail",
+    });
+    const endPromise = endSetup.invoke(endPhoneCallToolName, { reason: "Done" });
+    await readCommandEvent(endSetup.sse);
+    await callRoute(endSetup.bridge, "/v1/phone-line/commands/ack", {
+      body: ackBody("cmd-end-fail", { ok: false, error: "Cannot end call" }),
+    });
+    expect(await endPromise).toEqual({
+      kind: "denied",
+      reason: "Could not end the phone call.",
+    });
+    expect(endSetup.events.at(-1)).toMatchObject({
+      name: endPhoneCallToolName,
+      outcome: "denied",
+      detail: "Could not end the phone call.",
+    });
+  });
+
+  test("sendDtmf refuses while cellular call state is idle or ringing", async () => {
+    for (const state of ["idle", "ringing"] as const) {
+      const { bridge } = makeBridge();
+      bridge.recordCallState(callState({ state }), DEVICE_ID);
+      const adapter = bridge.asPhoneCallControlAdapter();
+      await expect(
+        adapter.sendDtmf({ sessionId: SESSION_ID, digits: "1", pauseMs: 250 }),
+      ).rejects.toThrow(`Cannot send DTMF while cellular call state is ${state}.`);
+
+      const tools = bindPhoneCallTools({
+        sessionId: SESSION_ID,
+        isPhoneCallSession: true,
+        isCallActive: true,
+        adapter,
+      });
+      expect(
+        await tools.invoke(sendDtmfToolName, { digits: "1", pauseMs: 250 }, { toolCallId: "dtmf" }),
+      ).toEqual({ kind: "denied", reason: "Could not send DTMF digits." });
+    }
+
+    const { bridge } = makeBridge();
+    const adapter = bridge.asPhoneCallControlAdapter();
+    await expect(
+      adapter.sendDtmf({ sessionId: SESSION_ID, digits: "abc", pauseMs: 250 }),
+    ).rejects.toThrow("Invalid DTMF digit sequence.");
+  });
+
+  test("endCall tolerates already idle or ended cellular call state idempotently", async () => {
+    for (const state of ["idle", "ended"] as const) {
+      const { bridge } = makeBridge();
+      bridge.recordCallState(callState({ state }), DEVICE_ID);
+      const adapter = bridge.asPhoneCallControlAdapter();
+      await expect(
+        adapter.endCall({ sessionId: SESSION_ID, reason: "cleanup" }),
+      ).resolves.toBeUndefined();
+
+      const tools = bindPhoneCallTools({
+        sessionId: SESSION_ID,
+        isPhoneCallSession: true,
+        isCallActive: true,
+        adapter,
+      });
+      expect(
+        await tools.invoke(endPhoneCallToolName, { reason: "cleanup" }, { toolCallId: "end" }),
+      ).toEqual({ ok: true, ended: true, reason: "cleanup" });
+    }
+  });
+});
+
+describe("PhoneLineControlBridge security & revocation hardening", () => {
+  test("pins phone-line routes to authorizedDeviceId and rejects other devices with 403", async () => {
+    const { bridge } = makeBridge({ authorizedDeviceId: DEVICE_ID });
+    const otherPrincipal: PhoneLinePrincipal = { kind: "device", deviceId: OTHER_DEVICE_ID };
+
+    const postRes = await callRoute(bridge, "/v1/phone-line/call-state", {
+      principal: otherPrincipal,
+      body: callState(),
+    });
+    expect(postRes.status).toBe(403);
+
+    const getRes = await callRoute(bridge, "/v1/phone-line/call-state", {
+      principal: otherPrincipal,
+    });
+    expect(getRes.status).toBe(403);
+
+    const streamRes = await callRoute(bridge, "/v1/phone-line/commands/stream", {
+      principal: otherPrincipal,
+    });
+    expect(streamRes.status).toBe(403);
+  });
+
+  test("device without ROLE_DIALER cannot hijack active ROLE_DIALER slot or read its caller ID", async () => {
+    const { bridge } = makeBridge();
+    const redmiPrincipal: PhoneLinePrincipal = { kind: "device", deviceId: DEVICE_ID };
+    const personalPrincipal: PhoneLinePrincipal = { kind: "device", deviceId: OTHER_DEVICE_ID };
+
+    await callRoute(bridge, "/v1/phone-line/call-state", {
+      principal: redmiPrincipal,
+      body: callState({ callId: "redmi-1", state: "active", hasDialerRole: true }),
+    });
+    await callRoute(bridge, "/v1/phone-line/call-state", {
+      principal: personalPrincipal,
+      body: callState({
+        callId: "personal-1",
+        state: "ringing",
+        callerNumber: "+15551234567",
+        hasDialerRole: false,
+      }),
+    });
+
+    expect(bridge.currentCallState()?.callId).toBe("redmi-1");
+    // Personal phone reading GET /call-state only sees its own state, never Redmi's callerNumber.
+    const personalSnap = await callRoute(bridge, "/v1/phone-line/call-state", {
+      principal: personalPrincipal,
+    });
+    expect((await personalSnap.json()).callState.callId).toBe("personal-1");
+  });
+
+  test("disconnectDevice closes SSE stream, clears state, and rejects pending commands", async () => {
+    const { bridge } = makeBridge({ createCommandId: () => "cmd-revoked" });
+    const { sse } = await openStream(bridge);
+    await sse.nextEvent();
+
+    bridge.recordCallState(callState({ state: "active" }), DEVICE_ID);
+    const pending = bridge.endCallCommand({ reason: "cleanup", timeoutMs: 2_000 });
+    await readCommandEvent(sse);
+
+    bridge.disconnectDevice(DEVICE_ID);
+    await expect(pending).rejects.toMatchObject({ code: "device_offline", status: 503 });
+    expect(bridge.currentCallState()).toBeNull();
+    expect(await sse.nextEvent()).toBeNull();
+  });
+
+  test("returns 400 invalid_request on malformed UTF-8 body instead of 500", async () => {
+    const { bridge } = makeBridge();
+    const invalidUtf8 = new Uint8Array([0xff, 0xfe, 0xfd]);
+    const request = new Request("https://overseer.test/v1/phone-line/call-state", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: invalidUtf8,
+    });
+    const response = await handlePhoneLineControlRoute(request, new URL(request.url), bridge, {
+      principal: { kind: "device", deviceId: DEVICE_ID },
+    });
+    expect(response?.status).toBe(400);
+  });
+});

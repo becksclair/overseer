@@ -1,0 +1,478 @@
+package com.heliasar.overseer;
+
+import android.content.Context;
+import android.util.Log;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import okhttp3.Call;
+import okhttp3.OkHttpClient;
+import okhttp3.Request;
+import okhttp3.Response;
+import okhttp3.ResponseBody;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+/**
+ * Process-level native HTTP+SSE daemon transport for the dedicated Redmi phone-line device.
+ *
+ * Runs completely independently of Capacitor WebView / {@link MainActivity} lifecycle so that
+ * locked-screen or backgrounded calls continue streaming authoritative cellular call states and
+ * receiving/acking remote call commands (`answer`, `end_call`, `place_call`, `send_dtmf`,
+ * `route_audio`) even if the WebView is frozen or destroyed.
+ */
+final class PhoneLineDaemonTransport {
+    private static final String TAG = "PhoneLineDaemonTransport";
+    private static final int MAX_DAEMON_RESPONSE_BYTES = 64 * 1024;
+    private static final int MAX_SSE_FRAME_BYTES = 64 * 1024;
+    private static final int MAX_ACK_ERROR_LENGTH = 512;
+    private static final int MAX_SEEN_COMMANDS = 256;
+    private static final long STREAM_READ_TIMEOUT_SECONDS = 45L;
+    private static final long INITIAL_RECONNECT_MS = 1_000L;
+    private static final long MAX_RECONNECT_MS = 15_000L;
+
+    interface StreamObserver {
+        void onStreamStatus(String state, String reason);
+    }
+
+    private static final class Clients {
+        static final OkHttpClient HTTP = new OkHttpClient.Builder()
+            .retryOnConnectionFailure(false)
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .build();
+        static final OkHttpClient STREAM = new OkHttpClient.Builder()
+            .retryOnConnectionFailure(false)
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(STREAM_READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .build();
+    }
+
+    private final Context appContext;
+    private final PhoneLineCallController controller;
+
+    // Separate executors so stalled call-state uploads never block urgent command acks.
+    private final ExecutorService stateHttpExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "overseer-phone-state-http");
+        t.setDaemon(true);
+        return t;
+    });
+    private final ExecutorService ackHttpExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "overseer-phone-ack-http");
+        t.setDaemon(true);
+        return t;
+    });
+    private final ExecutorService streamExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "overseer-phone-sse");
+        t.setDaemon(true);
+        return t;
+    });
+    private final ScheduledExecutorService reconnectExecutor = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "overseer-phone-reconnect");
+        t.setDaemon(true);
+        return t;
+    });
+
+    private final Object streamLock = new Object();
+    private long streamGeneration;
+    private boolean running;
+    private Call activeStreamCall;
+    private ScheduledFuture<?> reconnectFuture;
+    private int reconnectAttempt;
+    private volatile StreamObserver observer;
+
+    private final Object stateUploadLock = new Object();
+    private PhoneLineCallState.Snapshot pendingStateUpload;
+    private String lastUploadedContentKey;
+    private boolean stateUploadInFlight;
+
+    private final Object dedupLock = new Object();
+    private final Map<String, JSONObject> seenCommands = new LinkedHashMap<>(64, 0.75f, false) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, JSONObject> eldest) {
+            return size() > MAX_SEEN_COMMANDS;
+        }
+    };
+
+    PhoneLineDaemonTransport(Context appContext, PhoneLineCallController controller) {
+        this.appContext = appContext.getApplicationContext();
+        this.controller = controller;
+    }
+
+    void setObserver(StreamObserver observer) {
+        this.observer = observer;
+    }
+
+    boolean isRunning() {
+        synchronized (streamLock) {
+            return running;
+        }
+    }
+
+    void start() {
+        if (!SecureCredentialPlugin.hasStoredEnrollment(appContext)) return;
+        long generation;
+        synchronized (streamLock) {
+            if (running) return;
+            running = true;
+            reconnectAttempt = 0;
+            generation = ++streamGeneration;
+            cancelActiveStreamLocked();
+        }
+        queueCallStateUpload(controller.currentCallState(), true);
+        streamExecutor.execute(() -> runCommandStream(generation));
+    }
+
+    void stop() {
+        synchronized (streamLock) {
+            running = false;
+            streamGeneration++;
+            reconnectAttempt = 0;
+            cancelActiveStreamLocked();
+        }
+    }
+
+    void queueCallStateUpload(PhoneLineCallState.Snapshot snapshot, boolean force) {
+        if (snapshot == null) return;
+        if (!SecureCredentialPlugin.hasStoredEnrollment(appContext)) return;
+        String key = snapshot.protocolContentKey();
+        synchronized (stateUploadLock) {
+            if (!force && key.equals(lastUploadedContentKey) && pendingStateUpload == null) {
+                return;
+            }
+            pendingStateUpload = snapshot;
+            if (stateUploadInFlight) return;
+            stateUploadInFlight = true;
+        }
+        stateHttpExecutor.execute(this::drainStateUploads);
+    }
+
+    private void drainStateUploads() {
+        while (true) {
+            PhoneLineCallState.Snapshot next;
+            synchronized (stateUploadLock) {
+                next = pendingStateUpload;
+                pendingStateUpload = null;
+                if (next == null) {
+                    stateUploadInFlight = false;
+                    return;
+                }
+            }
+            try {
+                postCallStateSync(next.toProtocolJson());
+                synchronized (stateUploadLock) {
+                    lastUploadedContentKey = next.protocolContentKey();
+                }
+            } catch (Exception error) {
+                Log.w(TAG, "Failed uploading phone-line call state: " + error.getMessage());
+            }
+        }
+    }
+
+    JSONObject postCallStateSync(JSONObject body) throws Exception {
+        SecureCredentialPlugin.DeviceConfig config = SecureCredentialPlugin.config(appContext);
+        return SecureCredentialPlugin.executeRequest(
+            Clients.HTTP,
+            config,
+            "/v1/phone-line/call-state",
+            "POST",
+            body,
+            MAX_DAEMON_RESPONSE_BYTES
+        );
+    }
+
+    JSONObject postCommandAckSync(JSONObject body) throws Exception {
+        SecureCredentialPlugin.DeviceConfig config = SecureCredentialPlugin.config(appContext);
+        return SecureCredentialPlugin.executeRequest(
+            Clients.HTTP,
+            config,
+            "/v1/phone-line/commands/ack",
+            "POST",
+            body,
+            MAX_DAEMON_RESPONSE_BYTES
+        );
+    }
+
+    void postCommandAckAsync(JSONObject ack) {
+        ackHttpExecutor.execute(() -> {
+            try {
+                postCommandAckSync(ack);
+            } catch (Exception error) {
+                Log.w(TAG, "Failed posting phone-line command ack: " + error.getMessage());
+            }
+        });
+    }
+
+    private void cancelActiveStreamLocked() {
+        if (reconnectFuture != null) {
+            reconnectFuture.cancel(false);
+            reconnectFuture = null;
+        }
+        Call call = activeStreamCall;
+        activeStreamCall = null;
+        if (call != null) {
+            call.cancel();
+        }
+    }
+
+    private void runCommandStream(long generation) {
+        boolean shouldReconnect = true;
+        try {
+            SecureCredentialPlugin.DeviceConfig config = SecureCredentialPlugin.config(appContext);
+            String url = SecureCredentialPlugin.endpointFor(config, "/v1/phone-line/commands/stream");
+            Request request = new Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer " + config.credential())
+                .header("X-Client-Id", "android:" + config.deviceId())
+                .header("Accept", "text/event-stream")
+                .get()
+                .build();
+
+            Call httpCall = Clients.STREAM.newCall(request);
+            synchronized (streamLock) {
+                if (!running || streamGeneration != generation) {
+                    httpCall.cancel();
+                    return;
+                }
+                activeStreamCall = httpCall;
+            }
+
+            try (Response response = httpCall.execute()) {
+                if (!response.isSuccessful()) {
+                    int code = response.code();
+                    shouldReconnect = code != 401 && code != 403;
+                    notifyObserver("error", "HTTP_" + code);
+                    return;
+                }
+                synchronized (streamLock) {
+                    if (!running || streamGeneration != generation) return;
+                    reconnectAttempt = 0;
+                }
+                notifyObserver("connected", null);
+                queueCallStateUpload(controller.currentCallState(), true);
+
+                ResponseBody body = response.body();
+                if (body == null) {
+                    notifyObserver("closed", "empty_body");
+                    return;
+                }
+                readSseStreamBounded(body.byteStream(), generation);
+                if (isCurrentGeneration(generation)) {
+                    notifyObserver("closed", null);
+                }
+            }
+        } catch (IllegalStateException error) {
+            // Enrollment absent / key missing -> terminal until re-enrolled.
+            shouldReconnect = false;
+            if (isCurrentGeneration(generation)) {
+                notifyObserver("error", sanitizeError(error.getMessage()));
+            }
+        } catch (Exception error) {
+            if (isCurrentGeneration(generation)) {
+                notifyObserver("error", sanitizeError(error.getMessage()));
+            }
+        } finally {
+            if (shouldReconnect) {
+                scheduleReconnectIfCurrent(generation);
+            } else {
+                synchronized (streamLock) {
+                    if (streamGeneration == generation) {
+                        running = false;
+                        activeStreamCall = null;
+                    }
+                }
+            }
+        }
+    }
+
+    private boolean isCurrentGeneration(long generation) {
+        synchronized (streamLock) {
+            return running && streamGeneration == generation;
+        }
+    }
+
+    private void scheduleReconnectIfCurrent(long generation) {
+        synchronized (streamLock) {
+            if (!running || streamGeneration != generation) return;
+            activeStreamCall = null;
+            int attempt = reconnectAttempt++;
+            long delayMs = Math.min(INITIAL_RECONNECT_MS << Math.min(attempt, 4), MAX_RECONNECT_MS);
+            long nextGen = ++streamGeneration;
+            reconnectFuture = reconnectExecutor.schedule(
+                () -> streamExecutor.execute(() -> runCommandStream(nextGen)),
+                delayMs,
+                TimeUnit.MILLISECONDS
+            );
+        }
+    }
+
+    /** Reads SSE lines with a strict per-frame byte cap to prevent unbounded memory growth. */
+    private void readSseStreamBounded(InputStream input, long generation) throws IOException {
+        ByteArrayOutputStream lineBuf = new ByteArrayOutputStream(256);
+        String currentEvent = null;
+        StringBuilder dataBuf = new StringBuilder();
+        int frameBytes = 0;
+
+        int b;
+        while (isCurrentGeneration(generation) && (b = input.read()) != -1) {
+            if (b == '\r') continue;
+            if (b != '\n') {
+                if (lineBuf.size() >= MAX_SSE_FRAME_BYTES) {
+                    throw new IOException("SSE line exceeded 64 KiB cap");
+                }
+                lineBuf.write(b);
+                continue;
+            }
+
+            String line = lineBuf.toString(StandardCharsets.UTF_8);
+            lineBuf.reset();
+
+            if (line.isEmpty()) {
+                if ("command".equals(currentEvent) && dataBuf.length() > 0) {
+                    handleInboundCommandJson(dataBuf.toString());
+                }
+                currentEvent = null;
+                dataBuf.setLength(0);
+                frameBytes = 0;
+                continue;
+            }
+            if (line.startsWith(":")) continue;
+
+            frameBytes += line.length();
+            if (frameBytes > MAX_SSE_FRAME_BYTES) {
+                throw new IOException("SSE frame exceeded 64 KiB cap");
+            }
+
+            if (line.startsWith("event:")) {
+                currentEvent = line.substring(6).trim();
+            } else if (line.startsWith("data:")) {
+                if (dataBuf.length() > 0) dataBuf.append('\n');
+                dataBuf.append(line.substring(5).trim());
+            }
+        }
+    }
+
+    private void handleInboundCommandJson(String rawJson) {
+        JSONObject cmd;
+        try {
+            cmd = new JSONObject(rawJson);
+        } catch (JSONException ignored) {
+            return;
+        }
+        String commandId = cmd.optString("commandId", "").trim();
+        String type = cmd.optString("type", "").trim();
+        if (commandId.isEmpty() || type.isEmpty()) return;
+
+        synchronized (dedupLock) {
+            if (seenCommands.containsKey(commandId)) {
+                JSONObject cachedAck = seenCommands.get(commandId);
+                if (cachedAck != null) postCommandAckAsync(cachedAck);
+                return;
+            }
+            // Insert placeholder immediately to block concurrent duplicate dispatch.
+            seenCommands.put(commandId, null);
+        }
+
+        if ("send_dtmf".equals(type)) {
+            String callId = optNullableString(cmd, "callId");
+            String digits = cmd.optString("digits", "");
+            int pauseMs = cmd.optInt("pauseMs", PhoneLineDtmfPlayer.DEFAULT_PAUSE_MS);
+            controller.executeDtmfAsync(callId, digits, pauseMs, result -> {
+                JSONObject ack = buildAckJson(commandId, result.ok(), result.error(), result.digitsSent());
+                cacheAndSendAck(commandId, ack);
+            });
+            return;
+        }
+
+        controller.executeControlAsync(() -> {
+            PhoneLineCallController.CommandOutcome outcome = switch (type) {
+                case "answer" -> controller.answerCall(optNullableString(cmd, "callId"), false);
+                case "end_call" -> controller.endCall(
+                    optNullableString(cmd, "callId"),
+                    optNullableString(cmd, "reason"),
+                    false
+                );
+                case "place_call" -> controller.placeCall(cmd.optString("phoneNumber", ""), false);
+                case "route_audio" -> controller.routeAudio(
+                    cmd.optString("route", PhoneLineAudioRouteSelector.ROUTE_USB_HEADSET),
+                    false
+                );
+                default -> PhoneLineCallController.CommandOutcome.failure("Unsupported command type: " + type);
+            };
+            JSONObject ack = buildAckJson(commandId, outcome.ok(), outcome.error(), null);
+            cacheAndSendAck(commandId, ack);
+        });
+    }
+
+    private void cacheAndSendAck(String commandId, JSONObject ack) {
+        synchronized (dedupLock) {
+            seenCommands.put(commandId, ack);
+        }
+        postCommandAckAsync(ack);
+    }
+
+    private static String optNullableString(JSONObject obj, String key) {
+        if (!obj.has(key) || obj.isNull(key)) return null;
+        String value = obj.optString(key, "").trim();
+        return value.isEmpty() ? null : value;
+    }
+
+    static String sanitizeError(String raw) {
+        if (raw == null) return "Native phone-line command failed";
+        StringBuilder cleaned = new StringBuilder(Math.min(raw.length(), MAX_ACK_ERROR_LENGTH));
+        boolean lastWasSpace = false;
+        for (int i = 0; i < raw.length() && cleaned.length() < MAX_ACK_ERROR_LENGTH; i++) {
+            char ch = raw.charAt(i);
+            if (ch < 0x20 || ch == 0x7f) {
+                if (!lastWasSpace && cleaned.length() > 0) {
+                    cleaned.append(' ');
+                    lastWasSpace = true;
+                }
+            } else {
+                cleaned.append(ch);
+                lastWasSpace = (ch == ' ');
+            }
+        }
+        String result = cleaned.toString().trim();
+        return result.isEmpty() ? "Native phone-line command failed" : result;
+    }
+
+    private static JSONObject buildAckJson(
+        String commandId,
+        boolean ok,
+        String error,
+        String dtmfDigitsSent
+    ) {
+        JSONObject ack = new JSONObject();
+        try {
+            ack.put("commandId", commandId);
+            ack.put("ok", ok);
+            if (!ok || (error != null && !error.isBlank())) {
+                ack.put("error", sanitizeError(error));
+            }
+            if (dtmfDigitsSent != null && PhoneLineNumberNormalizer.isValidDtmfSequence(dtmfDigitsSent)) {
+                ack.put("dtmfDigitsSent", dtmfDigitsSent);
+            }
+            ack.put("timestamp", Instant.now().toString());
+        } catch (JSONException ignored) {
+            // All fields are validated primitives/strings.
+        }
+        return ack;
+    }
+
+    private void notifyObserver(String state, String reason) {
+        StreamObserver current = observer;
+        if (current != null) {
+            current.onStreamStatus(state, reason);
+        }
+    }
+}

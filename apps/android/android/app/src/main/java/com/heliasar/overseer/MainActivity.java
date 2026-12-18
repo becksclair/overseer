@@ -72,6 +72,7 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(CallAudioPlugin.class);
         registerPlugin(LiveCameraPlugin.class);
         registerPlugin(NativeOpenAiMediaPlugin.class);
+        registerPlugin(PhoneLineControlPlugin.class);
         // BridgeActivity.load() dispatches getIntent() through onNewIntent() during super.onCreate().
         creatingFromSavedState = savedInstanceState != null;
         try {
@@ -123,6 +124,22 @@ public class MainActivity extends BridgeActivity {
                 assistantTicket = candidate;
                 action = AssistantLaunchState.ACTION_ASSIST;
             }
+        }
+        if (Intent.ACTION_DIAL.equals(action) && !fromHistory && !creatingFromSavedState) {
+            // If an active call exists under ROLE_DIALER, surface the native in-call UI directly.
+            PhoneLineCallController phoneLine = PhoneLineCallController.getInstance(getApplicationContext());
+            String state = phoneLine.currentCallState().state();
+            if (phoneLine.isInCallServiceBound()
+                    && (PhoneLineCallState.STATE_RINGING.equals(state)
+                        || PhoneLineCallState.STATE_DIALING.equals(state)
+                        || PhoneLineCallState.STATE_ACTIVE.equals(state))) {
+                startActivity(new Intent(this, PhoneLineInCallActivity.class)
+                    .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP));
+            }
+            Intent launcher = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+            super.onNewIntent(launcher);
+            setIntent(launcher);
+            return;
         }
         assistantLaunch.recordIntent(action, fromHistory, creatingFromSavedState, now);
         if (handoff || AssistantLaunchState.isAssistantAction(action)) {

@@ -1,0 +1,735 @@
+package com.heliasar.overseer;
+
+import android.Manifest;
+import android.annotation.SuppressLint;
+import android.app.Activity;
+import android.app.role.RoleManager;
+import android.content.ActivityNotFoundException;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.media.AudioDeviceCallback;
+import android.media.AudioDeviceInfo;
+import android.media.AudioManager;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.Settings;
+import android.telecom.TelecomManager;
+import android.telephony.TelephonyCallback;
+import android.telephony.TelephonyManager;
+import android.util.Log;
+import androidx.annotation.RequiresApi;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
+
+/**
+ * Process-wide native coordinator for Redmi cellular call control.
+ *
+ * Operates completely independently of Capacitor WebView and network liveness so that
+ * {@link PhoneLineInCallService}, {@link PhoneLineInCallActivity}, and
+ * {@link PhoneLineDaemonTransport} never strand a live call.
+ */
+final class PhoneLineCallController {
+    private static final String TAG = "PhoneLineCallController";
+    private static final String PREFS_NAME = "overseer-phone-line-control";
+    private static final String PREF_AUTO_ANSWER_ENABLED = "auto_answer_enabled";
+    private static final String PREF_ANSWER_RING_DELAY = "answer_ring_delay";
+
+    interface StateListener {
+        void onStateUpdated(
+            PhoneLineCallState.Snapshot callState,
+            PhoneLineAutoAnswerScheduler.Snapshot autoAnswer,
+            boolean muted,
+            List<PhoneLineAudioRouteSelector.EndpointInfo> endpoints,
+            PhoneLineAudioRouteSelector.EndpointInfo activeEndpoint
+        );
+    }
+
+    record CommandOutcome(boolean ok, String callId, String error) {
+        static CommandOutcome success(String callId) {
+            return new CommandOutcome(true, callId, null);
+        }
+
+        static CommandOutcome failure(String error) {
+            return new CommandOutcome(false, null, error);
+        }
+    }
+
+    record DialerRoleStatus(
+        boolean available,
+        boolean held,
+        boolean inCallServiceBound,
+        String defaultDialerPackage
+    ) {}
+
+    private static volatile PhoneLineCallController instance;
+
+    static PhoneLineCallController getInstance(Context context) {
+        PhoneLineCallController current = instance;
+        if (current != null) return current;
+        synchronized (PhoneLineCallController.class) {
+            if (instance == null) {
+                instance = new PhoneLineCallController(context.getApplicationContext());
+            }
+            return instance;
+        }
+    }
+
+    private final Context appContext;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final ExecutorService controlExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "overseer-phone-line-cmd");
+        t.setDaemon(true);
+        return t;
+    });
+    // Dedicated DTMF executor so urgent end_call/answer/route commands never block behind DTMF sleeps.
+    private final ExecutorService dtmfExecutor = Executors.newCachedThreadPool(r -> {
+        Thread t = new Thread(r, "overseer-phone-line-dtmf");
+        t.setDaemon(true);
+        return t;
+    });
+    private final ConcurrentHashMap<String, Future<?>> activeDtmfFutures = new ConcurrentHashMap<>();
+    private final AtomicInteger fallbackCallSeq = new AtomicInteger(0);
+    private final CopyOnWriteArrayList<StateListener> listeners = new CopyOnWriteArrayList<>();
+
+    private final PhoneLineCallState.Tracker stateTracker =
+        new PhoneLineCallState.Tracker(System.currentTimeMillis());
+    private final PhoneLineAutoAnswerScheduler.SystemTimerScheduler timerScheduler =
+        new PhoneLineAutoAnswerScheduler.SystemTimerScheduler();
+    private final PhoneLineAutoAnswerScheduler autoAnswerScheduler;
+    private final PhoneLineDaemonTransport daemonTransport;
+
+    private volatile PhoneLineInCallService boundService;
+    private volatile boolean muted;
+    private volatile List<PhoneLineAudioRouteSelector.EndpointInfo> availableEndpoints = List.of();
+    private volatile PhoneLineAudioRouteSelector.EndpointInfo activeEndpoint;
+    private volatile String manuallyRoutedCallId;
+
+    private Object telephonyCallback;
+    private AudioDeviceCallback audioDeviceCallback;
+
+    private PhoneLineCallController(Context appContext) {
+        this.appContext = appContext;
+        this.autoAnswerScheduler = new PhoneLineAutoAnswerScheduler(
+            timerScheduler,
+            this::triggerAutoAnswer,
+            (snap, eventType, callId, detail) -> {
+                Log.i(TAG, "Auto-answer event=" + eventType + " callId=" + callId + " detail=" + detail);
+                notifyListeners(false);
+            }
+        );
+        this.daemonTransport = new PhoneLineDaemonTransport(appContext, this);
+
+        SharedPreferences prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        boolean roleHeld = isDialerRoleHeld(appContext);
+        boolean savedEnabled = roleHeld && prefs.getBoolean(PREF_AUTO_ANSWER_ENABLED, false);
+        int savedRings = prefs.getInt(
+            PREF_ANSWER_RING_DELAY,
+            PhoneLineAutoAnswerScheduler.DEFAULT_ANSWER_RING_DELAY
+        );
+        if (!roleHeld && prefs.getBoolean(PREF_AUTO_ANSWER_ENABLED, false)) {
+            prefs.edit().putBoolean(PREF_AUTO_ANSWER_ENABLED, false).apply();
+        }
+        autoAnswerScheduler.configure(savedEnabled, savedRings);
+
+        refreshAudioAndRoleMetadata();
+        registerAudioDeviceWatcher();
+        if (roleHeld) {
+            ensureTelephonyFallbackRegistered();
+        }
+    }
+
+    PhoneLineDaemonTransport daemonTransport() {
+        return daemonTransport;
+    }
+
+    void executeControlAsync(Runnable task) {
+        controlExecutor.execute(task);
+    }
+
+    void executeDtmfAsync(
+        String callId,
+        String digits,
+        int pauseMs,
+        Consumer<PhoneLineDtmfPlayer.Result> callback
+    ) {
+        String key = (callId != null && !callId.isBlank())
+            ? callId
+            : (stateTracker.snapshot().callId() != null ? stateTracker.snapshot().callId() : "_primary");
+        Future<?> future = dtmfExecutor.submit(() -> {
+            try {
+                PhoneLineDtmfPlayer.Result result = sendDtmf(callId, digits, pauseMs);
+                callback.accept(result);
+            } finally {
+                activeDtmfFutures.remove(key);
+            }
+        });
+        Future<?> previous = activeDtmfFutures.put(key, future);
+        if (previous != null && !previous.isDone()) {
+            // Do not cancel previous (per-call lock serializes); keep latest tracked.
+        }
+    }
+
+    private void cancelActiveDtmf(String callId) {
+        if (callId == null || callId.isBlank()) {
+            for (Future<?> future : activeDtmfFutures.values()) {
+                future.cancel(true);
+            }
+            activeDtmfFutures.clear();
+            return;
+        }
+        Future<?> specific = activeDtmfFutures.remove(callId);
+        if (specific != null) specific.cancel(true);
+        Future<?> primary = activeDtmfFutures.remove("_primary");
+        if (primary != null) primary.cancel(true);
+    }
+
+    void addListener(StateListener listener) {
+        if (listener == null) return;
+        listeners.addIfAbsent(listener);
+        listener.onStateUpdated(
+            stateTracker.snapshot(),
+            autoAnswerScheduler.snapshot(),
+            muted,
+            availableEndpoints,
+            activeEndpoint
+        );
+    }
+
+    void removeListener(StateListener listener) {
+        if (listener != null) listeners.remove(listener);
+    }
+
+    PhoneLineCallState.Snapshot currentCallState() {
+        refreshAudioAndRoleMetadata();
+        return stateTracker.snapshot();
+    }
+
+    PhoneLineAutoAnswerScheduler.Snapshot autoAnswerSnapshot() {
+        return autoAnswerScheduler.snapshot();
+    }
+
+    boolean isMuted() {
+        return muted;
+    }
+
+    List<PhoneLineAudioRouteSelector.EndpointInfo> availableEndpoints() {
+        return availableEndpoints;
+    }
+
+    PhoneLineAudioRouteSelector.EndpointInfo activeEndpoint() {
+        return activeEndpoint;
+    }
+
+    boolean isInCallServiceBound() {
+        return boundService != null;
+    }
+
+    PhoneLineAutoAnswerScheduler.Snapshot configureAutoAnswer(boolean enabled, int answerRingDelay) {
+        int clamped = PhoneLineAutoAnswerScheduler.clampRingDelay(answerRingDelay);
+        // Never arm auto-answer on a phone that does not hold ROLE_DIALER.
+        boolean effectiveEnabled = enabled && isDialerRoleHeld(appContext) && clamped > 0;
+        appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(PREF_AUTO_ANSWER_ENABLED, effectiveEnabled)
+            .putInt(PREF_ANSWER_RING_DELAY, clamped)
+            .apply();
+        return autoAnswerScheduler.configure(effectiveEnabled, clamped);
+    }
+
+    void cancelAutoAnswer(String callId, String reason) {
+        autoAnswerScheduler.cancelForCall(callId, reason);
+    }
+
+    void attachInCallService(PhoneLineInCallService service) {
+        this.boundService = service;
+        refreshAudioAndRoleMetadata();
+        if (isDialerRoleHeld(appContext)) {
+            daemonTransport.start();
+        }
+        notifyListeners(true);
+    }
+
+    void detachInCallService(PhoneLineInCallService service) {
+        if (this.boundService == service) {
+            this.boundService = null;
+            cancelActiveDtmf(null);
+            autoAnswerScheduler.cancelForCall(null, "incall_service_unbound");
+            if (!isDialerRoleHeld(appContext)) {
+                appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putBoolean(PREF_AUTO_ANSWER_ENABLED, false)
+                    .apply();
+                autoAnswerScheduler.configure(false, autoAnswerScheduler.snapshot().answerRingDelay());
+                daemonTransport.stop();
+            }
+            this.availableEndpoints = List.of();
+            this.activeEndpoint = null;
+            this.muted = false;
+            this.manuallyRoutedCallId = null;
+            stateTracker.clearToIdle(System.currentTimeMillis());
+            refreshAudioAndRoleMetadata();
+            notifyListeners(true);
+        }
+    }
+
+    /** Forwards per-call state transitions directly to the auto-answer scheduler (multi-call safe). */
+    void onPerCallStateChanged(String callId, int telecomState, long monotonicEnteredAtMs) {
+        String mapped = PhoneLineCallState.mapInCallState(telecomState);
+        autoAnswerScheduler.onCallStateChanged(callId, mapped, monotonicEnteredAtMs);
+    }
+
+    void onPrimaryCallUpdated(
+        String callId,
+        int telecomState,
+        String direction,
+        String rawHandle,
+        String callerDisplayName,
+        long connectTimeMillis,
+        String disconnectCauseLabel
+    ) {
+        PhoneLineCallState.Snapshot previous = stateTracker.snapshot();
+        PhoneLineCallState.Snapshot snap = stateTracker.updateFromInCall(
+            callId,
+            telecomState,
+            direction,
+            rawHandle,
+            callerDisplayName,
+            connectTimeMillis,
+            disconnectCauseLabel,
+            System.currentTimeMillis()
+        );
+        refreshAudioAndRoleMetadata();
+
+        if (PhoneLineCallState.STATE_ACTIVE.equals(snap.state())
+                && !PhoneLineCallState.STATE_ACTIVE.equals(previous.state())
+                && !callId.equals(manuallyRoutedCallId)) {
+            maybeAutoRouteUsbHeadsetAsync();
+        }
+        notifyListeners(true);
+    }
+
+    void onInCallRemoved(String callId, boolean hasRemainingCalls) {
+        cancelActiveDtmf(callId);
+        autoAnswerScheduler.onCallRemoved(callId);
+        if (callId != null && callId.equals(manuallyRoutedCallId)) {
+            manuallyRoutedCallId = null;
+        }
+        if (!hasRemainingCalls) {
+            stateTracker.clearToIdle(System.currentTimeMillis());
+        }
+        refreshAudioAndRoleMetadata();
+        notifyListeners(true);
+    }
+
+    void onActiveAudioEndpointChanged(PhoneLineAudioRouteSelector.EndpointInfo endpoint) {
+        this.activeEndpoint = endpoint;
+        // CRITICAL GATE: Audio route changes update metadata ONLY, never cellular call state.
+        if (refreshAudioAndRoleMetadata()) {
+            notifyListeners(true);
+        }
+    }
+
+    void onAvailableAudioEndpointsChanged(List<PhoneLineAudioRouteSelector.EndpointInfo> endpoints) {
+        this.availableEndpoints = endpoints == null
+            ? List.of()
+            : Collections.unmodifiableList(new ArrayList<>(endpoints));
+        // CRITICAL GATE: USB plug/unplug updates usbHeadsetConnected ONLY, never cellular call state.
+        if (refreshAudioAndRoleMetadata()) {
+            notifyListeners(true);
+        }
+    }
+
+    void onMuteStateChanged(boolean nextMuted) {
+        if (this.muted == nextMuted) return;
+        this.muted = nextMuted;
+        notifyListeners(false);
+    }
+
+    /** Refreshes fallback TelephonyCallback registration when ROLE_DIALER & READ_PHONE_STATE are held. */
+    void ensureTelephonyFallbackRegistered() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return;
+        if (!isDialerRoleHeld(appContext)) return;
+        if (appContext.checkSelfPermission(Manifest.permission.READ_PHONE_STATE)
+                != PackageManager.PERMISSION_GRANTED) {
+            return;
+        }
+        synchronized (this) {
+            if (telephonyCallback != null) return;
+            TelephonyManager telephony = appContext.getSystemService(TelephonyManager.class);
+            if (telephony == null) return;
+            registerTelephonyCallbackApi31(telephony);
+        }
+    }
+
+    @RequiresApi(api = Build.VERSION_CODES.S)
+    private void registerTelephonyCallbackApi31(TelephonyManager telephony) {
+        TelephonyCallback cb = new CallStateFallbackCallback();
+        try {
+            telephony.registerTelephonyCallback(controlExecutor, cb);
+            telephonyCallback = cb;
+        } catch (RuntimeException error) {
+            Log.w(TAG, "Unable to register TelephonyCallback fallback: " + error.getMessage());
+        }
+    }
+
+    @RequiresApi(api = Build.VERSION_CODES.S)
+    private final class CallStateFallbackCallback extends TelephonyCallback
+            implements TelephonyCallback.CallStateListener {
+        @Override
+        public void onCallStateChanged(int state) {
+            // InCallService is authoritative whenever ROLE_DIALER is bound; ignore on non-dialer phones.
+            if (boundService != null || !isDialerRoleHeld(appContext)) return;
+            long now = System.currentTimeMillis();
+            PhoneLineCallState.Snapshot current = stateTracker.snapshot();
+            boolean needsFreshId = current.callId() == null
+                || PhoneLineCallState.STATE_IDLE.equals(current.state())
+                || PhoneLineCallState.STATE_ENDED.equals(current.state());
+            String callId = needsFreshId
+                ? "telephony-" + fallbackCallSeq.incrementAndGet()
+                : current.callId();
+            PhoneLineCallState.Snapshot updated = stateTracker.updateFromTelephonyFallback(
+                state,
+                callId,
+                null,
+                now
+            );
+            refreshAudioAndRoleMetadata();
+            if (PhoneLineCallState.STATE_ENDED.equals(updated.state()) && updated.callId() != null) {
+                autoAnswerScheduler.onCallRemoved(updated.callId());
+            }
+            notifyListeners(true);
+            if (PhoneLineCallState.STATE_ENDED.equals(updated.state())) {
+                String endedId = updated.callId();
+                mainHandler.postDelayed(() -> {
+                    PhoneLineCallState.Snapshot latest = stateTracker.snapshot();
+                    if (boundService == null
+                            && endedId != null
+                            && endedId.equals(latest.callId())
+                            && PhoneLineCallState.STATE_ENDED.equals(latest.state())) {
+                        stateTracker.clearToIdle(System.currentTimeMillis());
+                        notifyListeners(true);
+                    }
+                }, 400L);
+            }
+        }
+    }
+
+    private void registerAudioDeviceWatcher() {
+        AudioManager audioManager = appContext.getSystemService(AudioManager.class);
+        if (audioManager == null) return;
+        audioDeviceCallback = new AudioDeviceCallback() {
+            @Override
+            public void onAudioDevicesAdded(AudioDeviceInfo[] addedDevices) {
+                if (refreshAudioAndRoleMetadata()) {
+                    notifyListeners(true);
+                }
+            }
+
+            @Override
+            public void onAudioDevicesRemoved(AudioDeviceInfo[] removedDevices) {
+                if (refreshAudioAndRoleMetadata()) {
+                    notifyListeners(true);
+                }
+            }
+        };
+        try {
+            audioManager.registerAudioDeviceCallback(audioDeviceCallback, mainHandler);
+        } catch (RuntimeException error) {
+            Log.w(TAG, "Unable to register AudioDeviceCallback: " + error.getMessage());
+        }
+    }
+
+    private boolean isAudioManagerUsbHeadsetPresent() {
+        AudioManager audioManager = appContext.getSystemService(AudioManager.class);
+        if (audioManager == null) return false;
+        AudioDeviceInfo[] devices = audioManager.getDevices(AudioManager.GET_DEVICES_ALL);
+        for (AudioDeviceInfo device : devices) {
+            int type = device.getType();
+            if (type == AudioDeviceInfo.TYPE_USB_DEVICE
+                    || type == AudioDeviceInfo.TYPE_WIRED_HEADSET
+                    || (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                        && type == AudioDeviceInfo.TYPE_USB_HEADSET)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean refreshAudioAndRoleMetadata() {
+        String route = PhoneLineAudioRouteSelector.canonicalRouteName(activeEndpoint);
+        boolean usbConnected = PhoneLineAudioRouteSelector.isUsbHeadsetConnected(
+            availableEndpoints,
+            isAudioManagerUsbHeadsetPresent()
+        );
+        boolean hasRole = isDialerRoleHeld(appContext);
+        return stateTracker.updateAudioAndRoleMetadata(
+            route,
+            usbConnected,
+            hasRole,
+            System.currentTimeMillis()
+        );
+    }
+
+    private boolean triggerAutoAnswer(String callId) {
+        // Strict gate: never auto-answer unless ROLE_DIALER is held and InCallService is bound.
+        if (!isDialerRoleHeld(appContext) || boundService == null) {
+            return false;
+        }
+        CommandOutcome outcome = answerCall(callId, false);
+        return outcome.ok();
+    }
+
+    private void maybeAutoRouteUsbHeadsetAsync() {
+        PhoneLineInCallService service = boundService;
+        if (service == null) return;
+        if (!PhoneLineAudioRouteSelector.isUsbHeadsetConnected(
+                availableEndpoints,
+                isAudioManagerUsbHeadsetPresent())) {
+            return;
+        }
+        controlExecutor.execute(() -> {
+            PhoneLineInCallService current = boundService;
+            if (current != null) {
+                current.requestAudioRoute(PhoneLineAudioRouteSelector.ROUTE_USB_HEADSET);
+            }
+        });
+    }
+
+    CommandOutcome answerCall(String callId, boolean manual) {
+        if (!manual && !isDialerRoleHeld(appContext)) {
+            return CommandOutcome.failure("ROLE_DIALER is required for remote call answer");
+        }
+        autoAnswerScheduler.cancelForCall(callId, manual ? "manual_answer" : "remote_answer");
+        PhoneLineInCallService service = boundService;
+        if (service != null) {
+            return service.answerCall(callId);
+        }
+        return answerViaTelecomFallback();
+    }
+
+    @SuppressLint("MissingPermission")
+    @SuppressWarnings("deprecation")
+    private CommandOutcome answerViaTelecomFallback() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            return CommandOutcome.failure("ROLE_DIALER is required to answer calls on this Android version");
+        }
+        if (appContext.checkSelfPermission(Manifest.permission.ANSWER_PHONE_CALLS)
+                != PackageManager.PERMISSION_GRANTED) {
+            return CommandOutcome.failure("ANSWER_PHONE_CALLS permission is required to answer without ROLE_DIALER");
+        }
+        TelecomManager telecom = appContext.getSystemService(TelecomManager.class);
+        if (telecom == null) {
+            return CommandOutcome.failure("TelecomManager unavailable");
+        }
+        try {
+            telecom.acceptRingingCall();
+            return CommandOutcome.success(stateTracker.snapshot().callId());
+        } catch (RuntimeException error) {
+            return CommandOutcome.failure("TelecomManager.acceptRingingCall failed: " + error.getMessage());
+        }
+    }
+
+    CommandOutcome endCall(String callId, String reason, boolean manual) {
+        if (!manual && !isDialerRoleHeld(appContext)) {
+            return CommandOutcome.failure("ROLE_DIALER is required for remote call hangup");
+        }
+        cancelActiveDtmf(callId);
+        autoAnswerScheduler.cancelForCall(callId, manual ? "manual_hangup" : "remote_hangup");
+        PhoneLineInCallService service = boundService;
+        if (service != null) {
+            return service.endCall(callId);
+        }
+        return endViaTelecomFallback();
+    }
+
+    @SuppressLint("MissingPermission")
+    @SuppressWarnings("deprecation")
+    private CommandOutcome endViaTelecomFallback() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
+            return CommandOutcome.failure("ROLE_DIALER is required to end calls on this Android version");
+        }
+        if (appContext.checkSelfPermission(Manifest.permission.ANSWER_PHONE_CALLS)
+                != PackageManager.PERMISSION_GRANTED) {
+            return CommandOutcome.failure("ANSWER_PHONE_CALLS permission is required to end calls without ROLE_DIALER");
+        }
+        TelecomManager telecom = appContext.getSystemService(TelecomManager.class);
+        if (telecom == null) {
+            return CommandOutcome.failure("TelecomManager unavailable");
+        }
+        try {
+            boolean ended = telecom.endCall();
+            if (!ended) {
+                return CommandOutcome.failure("No active or ringing cellular call to end");
+            }
+            return CommandOutcome.success(stateTracker.snapshot().callId());
+        } catch (RuntimeException error) {
+            return CommandOutcome.failure("TelecomManager.endCall failed: " + error.getMessage());
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    CommandOutcome placeCall(String rawPhoneNumber, boolean manual) {
+        if (!manual && !isDialerRoleHeld(appContext)) {
+            return CommandOutcome.failure("ROLE_DIALER is required to place remote outbound calls");
+        }
+        String normalized = PhoneLineNumberNormalizer.normalizeDialableTarget(rawPhoneNumber);
+        if (normalized == null) {
+            return CommandOutcome.failure("Invalid outbound phone number: strict E.164 is required");
+        }
+        if (appContext.checkSelfPermission(Manifest.permission.CALL_PHONE)
+                != PackageManager.PERMISSION_GRANTED) {
+            return CommandOutcome.failure("CALL_PHONE permission is required to place outbound calls");
+        }
+        TelecomManager telecom = appContext.getSystemService(TelecomManager.class);
+        if (telecom == null) {
+            return CommandOutcome.failure("TelecomManager unavailable");
+        }
+        try {
+            Uri uri = Uri.fromParts("tel", normalized, null);
+            Bundle extras = new Bundle();
+            telecom.placeCall(uri, extras);
+            return CommandOutcome.success(null);
+        } catch (RuntimeException error) {
+            return CommandOutcome.failure("TelecomManager.placeCall failed: " + error.getMessage());
+        }
+    }
+
+    PhoneLineDtmfPlayer.Result sendDtmf(String callId, String digits, int pauseMs) {
+        if (!PhoneLineNumberNormalizer.isValidDtmfSequence(digits)) {
+            return PhoneLineDtmfPlayer.Result.failure(
+                "",
+                "Invalid DTMF digits: expected 1..32 characters from 0-9*#,wW"
+            );
+        }
+        PhoneLineInCallService service = boundService;
+        if (service == null) {
+            return PhoneLineDtmfPlayer.Result.failure(
+                "",
+                "ROLE_DIALER (InCallService) is required for mid-call DTMF"
+            );
+        }
+        return service.playDtmf(callId, digits, PhoneLineDtmfPlayer.DEFAULT_TONE_DURATION_MS, pauseMs);
+    }
+
+    CommandOutcome routeAudio(String targetRoute, boolean manual) {
+        PhoneLineInCallService service = boundService;
+        if (service == null) {
+            return CommandOutcome.failure("ROLE_DIALER (InCallService) is required for call audio routing");
+        }
+        if (manual) {
+            manuallyRoutedCallId = stateTracker.snapshot().callId();
+        }
+        return service.requestAudioRoute(targetRoute);
+    }
+
+    CommandOutcome selectEndpointById(String endpointId, boolean manual) {
+        PhoneLineInCallService service = boundService;
+        if (service == null) {
+            return CommandOutcome.failure("ROLE_DIALER (InCallService) is required for audio endpoint selection");
+        }
+        if (manual) {
+            manuallyRoutedCallId = stateTracker.snapshot().callId();
+        }
+        return service.requestEndpointById(endpointId);
+    }
+
+    CommandOutcome setCallMuted(boolean nextMuted) {
+        PhoneLineInCallService service = boundService;
+        if (service == null) {
+            return CommandOutcome.failure("ROLE_DIALER (InCallService) is required to toggle call mute");
+        }
+        service.setCallMuted(nextMuted);
+        return CommandOutcome.success(stateTracker.snapshot().callId());
+    }
+
+    static boolean isDialerRoleAvailable(Context context) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            RoleManager roles = context.getSystemService(RoleManager.class);
+            return roles != null && roles.isRoleAvailable(RoleManager.ROLE_DIALER);
+        }
+        return context.getSystemService(TelecomManager.class) != null;
+    }
+
+    static boolean isDialerRoleHeld(Context context) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            RoleManager roles = context.getSystemService(RoleManager.class);
+            if (roles != null && roles.isRoleAvailable(RoleManager.ROLE_DIALER)) {
+                return roles.isRoleHeld(RoleManager.ROLE_DIALER);
+            }
+        }
+        TelecomManager telecom = context.getSystemService(TelecomManager.class);
+        return telecom != null && context.getPackageName().equals(telecom.getDefaultDialerPackage());
+    }
+
+    DialerRoleStatus dialerRoleStatus() {
+        TelecomManager telecom = appContext.getSystemService(TelecomManager.class);
+        String defaultPkg = telecom != null ? telecom.getDefaultDialerPackage() : null;
+        return new DialerRoleStatus(
+            isDialerRoleAvailable(appContext),
+            isDialerRoleHeld(appContext),
+            boundService != null,
+            defaultPkg
+        );
+    }
+
+    @SuppressWarnings("deprecation")
+    static Intent createRequestDialerRoleIntent(Context context) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            RoleManager roles = context.getSystemService(RoleManager.class);
+            if (roles != null && roles.isRoleAvailable(RoleManager.ROLE_DIALER)) {
+                return roles.createRequestRoleIntent(RoleManager.ROLE_DIALER);
+            }
+        }
+        return new Intent(TelecomManager.ACTION_CHANGE_DEFAULT_DIALER)
+            .putExtra(TelecomManager.EXTRA_CHANGE_DEFAULT_DIALER_PACKAGE_NAME, context.getPackageName());
+    }
+
+    static boolean openDefaultAppsSettings(Activity activity) {
+        String[] actions = {
+            Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS,
+            Settings.ACTION_SETTINGS,
+        };
+        for (String action : actions) {
+            try {
+                activity.startActivity(new Intent(action));
+                return true;
+            } catch (ActivityNotFoundException | SecurityException ignored) {
+                // Try fallback.
+            }
+        }
+        return false;
+    }
+
+    private void notifyListeners(boolean protocolStateMayHaveChanged) {
+        PhoneLineCallState.Snapshot callSnap = stateTracker.snapshot();
+        PhoneLineAutoAnswerScheduler.Snapshot autoSnap = autoAnswerScheduler.snapshot();
+        boolean currentMuted = muted;
+        List<PhoneLineAudioRouteSelector.EndpointInfo> endpoints = availableEndpoints;
+        PhoneLineAudioRouteSelector.EndpointInfo active = activeEndpoint;
+
+        if (protocolStateMayHaveChanged && daemonTransport.isRunning()) {
+            daemonTransport.queueCallStateUpload(callSnap, false);
+        }
+
+        for (StateListener listener : listeners) {
+            try {
+                listener.onStateUpdated(callSnap, autoSnap, currentMuted, endpoints, active);
+            } catch (RuntimeException error) {
+                Log.w(TAG, "StateListener threw: " + error.getMessage());
+            }
+        }
+    }
+}

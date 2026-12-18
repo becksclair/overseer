@@ -102,6 +102,7 @@ import {
   androidPrivatePersonasForPicker,
   renderAndroidPhoneLineSettings,
 } from "./phone-line-settings.ts";
+import { PhoneLineController } from "./phone-line-controller.ts";
 import { contextSnapshotToGeminiTurns } from "@overseer/provider-gemini";
 import { AndroidVoiceLifecycle } from "./voice-lifecycle.ts";
 import {
@@ -299,6 +300,10 @@ const Screen = registerPlugin<{
   addListener(event: "changed", listener: () => void): Promise<PluginListenerHandle>;
 }>("AssistantScreen");
 const initialEnrollment = Capacitor.isNativePlatform() ? Native.status() : undefined;
+const phoneLineController =
+  Capacitor.getPlatform() === "android"
+    ? new PhoneLineController({ onError: () => undefined })
+    : undefined;
 const $ = <T extends HTMLElement>(selector: string) => document.querySelector<T>(selector)!;
 const enrollment = $("#enrollment");
 const voice = $("#voice");
@@ -3367,8 +3372,16 @@ async function loadSettings() {
     root: phoneLineRoot,
     resultOutput: phoneLineResult,
     personas: capabilities.personas,
-    get: () => Native.getPhoneLineSettings(),
-    put: (body) => Native.putPhoneLineSettings(body),
+    get: async () => {
+      const settings = await Native.getPhoneLineSettings();
+      void phoneLineController?.syncSettings(settings).catch(() => undefined);
+      return settings;
+    },
+    put: async (body) => {
+      const settings = await Native.putPhoneLineSettings(body);
+      void phoneLineController?.syncSettings(settings).catch(() => undefined);
+      return settings;
+    },
   });
   if (!thread.identity && voiceCall.phase === "idle")
     setActiveAssistantName(personaName(defaults.settings.persona_id));
@@ -3556,6 +3569,15 @@ async function displayApp(status: EnrollmentStatus) {
   conversationPanel.hidden = !status.enrolled;
   settingsPanel.hidden = !status.enrolled;
   serviceOrigin = enrolled ? status.origin : undefined;
+  if (enrolled && phoneLineController) {
+    // Only connect the phone-line bridge on dedicated devices holding ROLE_DIALER.
+    void phoneLineController
+      .getDialerRoleStatus()
+      .then((role) => (role.held ? phoneLineController.start() : phoneLineController.stop()))
+      .catch(() => undefined);
+  } else {
+    void phoneLineController?.stop().catch(() => undefined);
+  }
   syncHealthPolling();
   finishInitialScreen();
   if (isIPad) {
