@@ -249,6 +249,19 @@ export type {
 } from "./work-graph.ts";
 
 export {
+  DEFAULT_TRUST_TIER,
+  PHONE_CALLER_UNTRUSTED_SOURCE,
+  PUBLIC_WEB_UNTRUSTED_SOURCE,
+  REDACTED_PASSPHRASE_MARKER,
+  phoneAuthStateSchema,
+  phoneCallCallerNumberSchema,
+  phoneCallDirectionSchema,
+  trustTierForPhoneAuthState,
+  trustTierSchema,
+} from "./trust-tier.ts";
+export type { PhoneAuthState, PhoneCallDirection, TrustTier } from "./trust-tier.ts";
+
+export {
   clearVoiceNativeState,
   consumeVoiceNativeConfirmation,
   emptyVoiceNativeState,

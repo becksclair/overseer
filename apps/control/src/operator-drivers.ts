@@ -32,6 +32,7 @@ import {
   type OperatorTarget,
   type OperatorThreadMode,
   type ProblemReportLaunch,
+  type TrustTier,
 } from "@overseer/operator-contract";
 import type { PersonaSnapshot } from "@overseer/personas";
 import { parseThreadId } from "./brain-transcript-store.ts";
@@ -197,6 +198,8 @@ export function brainFromEnvironment(
   onUsage?: (event: BrainUsageEvent) => void,
   /** Set when the privileged local `node_repl` worker is available for foreground Brain sessions. */
   offersNodeRepl = false,
+  /** Optional resolver returning the trust tier for a voice session thread (`owner` by default). */
+  resolveTrustTier?: (threadId: string) => TrustTier | undefined,
 ): BrainDriver {
   const fireworksKeyFile = fireworksKeyFromEnvironment(environment, allowFireworksPluginRoute);
   const foregroundFireworks = isForegroundModel(environment.OVERSEER_BRAIN_MODEL);
@@ -221,6 +224,7 @@ export function brainFromEnvironment(
     ...(routineTranscripts && { routineTranscripts }),
     ...(onDiagnostic && { onDiagnostic }),
     ...(onUsage && { onUsage }),
+    ...(resolveTrustTier && { resolveTrustTier }),
     ...(environment.OVERSEER_BRAIN_BASE_URL && { baseUrl: environment.OVERSEER_BRAIN_BASE_URL }),
   });
   return foregroundFireworks && fireworksKeyFile
@@ -355,9 +359,16 @@ export class OperatorDrivers implements OperatorManagerContract {
     threadGeneration: number,
     model: OperatorModelSelection,
     runtimeMode: OperatorThreadMode,
+    options?: { trustTier?: TrustTier },
   ): Promise<OperatorContract> {
-    if (this.#generationDriver(voiceSessionId, threadGeneration) !== "brain")
-      return this.#t3.create(voiceSessionId, threadGeneration, model, runtimeMode);
+    if (this.#generationDriver(voiceSessionId, threadGeneration) !== "brain") {
+      if (options?.trustTier === "external_phone") {
+        return Promise.reject(
+          new OperatorBackendError("external_phone sessions require the Brain operator"),
+        );
+      }
+      return this.#t3.create(voiceSessionId, threadGeneration, model, runtimeMode, options);
+    }
     const effort = this.#resolveBrainEffort(model.options);
     const brainModel: OperatorModelSelection = {
       instanceId: this.#brainProvider,
@@ -365,7 +376,7 @@ export class OperatorDrivers implements OperatorManagerContract {
       options: effort !== undefined ? [{ id: "reasoningEffort", value: effort }] : [],
     };
     // Without a credential the thread still opens; each prompt is then rejected as unavailable.
-    return this.#brain.create(voiceSessionId, threadGeneration, brainModel, runtimeMode);
+    return this.#brain.create(voiceSessionId, threadGeneration, brainModel, runtimeMode, options);
   }
 
   #resolveBrainEffort(options: OperatorModelSelection["options"]): string | undefined {

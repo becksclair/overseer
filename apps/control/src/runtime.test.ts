@@ -6690,10 +6690,10 @@ describe("sending work back to the operator", () => {
     }
   });
 
-  test("phone-call sessions expose skyphone, operator phone-call tools, and direct live control", async () => {
+  test("phone-call sessions sandbox external_public tools, expose skyphone after owner unlock, and support direct live control", async () => {
     const dir = mkdtempSync(join(tmpdir(), "overseer-phone-call-tools-"));
     const ledger = new Ledger(join(dir, "ledger.sqlite"));
-    ledger.operatorDriver = "t3";
+    ledger.operatorDriver = "brain";
     const pool = new PortableMcpPool({
       grants: new PortableMcpGrants(ledger.database),
       stateStore: ledger.plugins,
@@ -6714,13 +6714,14 @@ describe("sending work back to the operator", () => {
       pluginsRoots: bundledPortablePluginRoots(),
       resolveModel: () => ({ instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] }),
     });
-    let voiceTools: OperatorToolBinding | undefined;
+    const bindings: OperatorToolBinding[] = [];
     const operator = new (class extends FakeOperator {
       override async dispatch(action: OperatorAction, context?: OperatorDispatchContext) {
-        if (context?.tools && !voiceTools) voiceTools = context.tools;
+        if (context?.tools) bindings.push(context.tools);
         return super.dispatch(action);
       }
     })();
+    operator.target.projectId = BRAIN_PROJECT_ID;
     const ended: Array<{ sessionId: string; reason: string }> = [];
     const dtmf: Array<{ sessionId: string; digits: string; pauseMs: number }> = [];
     const events: Array<{ name: string; outcome: string }> = [];
@@ -6763,6 +6764,9 @@ describe("sending work back to the operator", () => {
         }),
       });
       expect(response.ok).toBeTrue();
+      // Unauthenticated phone-call sessions fail closed to external_phone / external_public.
+      expect(runtime.sessionTrustTier("voice-1")).toBe("external_phone");
+      expect(runtime.sessionAuthState("voice-1")).toBe("external_public");
       const voiceCall = {
         voiceSessionId: "voice-1",
         providerSessionId: "rtc_voice_1",
@@ -6794,29 +6798,25 @@ describe("sending work back to the operator", () => {
         name: "delegate_to_operator",
         instruction: "Call the restaurant and confirm the booking.",
       });
-      await until(() => voiceTools !== undefined);
-      const names = voiceTools!.tools.map(({ name }) => name);
-      expect(names).toEqual(
-        expect.arrayContaining(["list_plugins", "spawn_agent", "end_phone_call", "send_dtmf"]),
-      );
-      const listed = (await voiceTools!.invoke(
-        "list_plugins",
-        {},
-        { toolCallId: "list-skyphone" },
-      )) as { data: { plugins: Array<{ name: string; enabled: boolean }> } };
-      expect(listed.data.plugins).toContainEqual(
-        expect.objectContaining({ name: "skyphone", enabled: true }),
-      );
+      await until(() => bindings.length === 1);
+      const voiceTools = bindings[0]!;
+      const names = voiceTools.tools.map(({ name }) => name);
+      expect(names).toEqual(expect.arrayContaining(["end_phone_call", "send_dtmf"]));
+      expect(names).not.toContain("list_plugins");
+      expect(names).not.toContain("spawn_agent");
+      expect(
+        await voiceTools.invoke("list_plugins", {}, { toolCallId: "blocked-list-plugins" }),
+      ).toMatchObject({ kind: "denied" });
 
       expect(
-        await voiceTools!.invoke(
+        await voiceTools.invoke(
           "end_phone_call",
           { reason: "Booking confirmed" },
           { toolCallId: "operator-end" },
         ),
       ).toEqual({ ok: true, ended: true, reason: "Booking confirmed" });
       expect(
-        await voiceTools!.invoke(
+        await voiceTools.invoke(
           "end_phone_call",
           { reason: "Already hung up" },
           { toolCallId: "operator-end-again" },
@@ -6841,7 +6841,7 @@ describe("sending work back to the operator", () => {
         }),
       ).toMatchObject({ kind: "denied" });
       expect(
-        await voiceTools!.invoke(
+        await voiceTools.invoke(
           "send_dtmf",
           { digits: "4" },
           { toolCallId: "operator-dtmf-after-end" },
@@ -6858,6 +6858,58 @@ describe("sending work back to the operator", () => {
       expect(ended).toEqual([{ sessionId: "voice-1", reason: "Booking confirmed" }]);
       expect(events).toContainEqual(
         expect.objectContaining({ name: "end_phone_call", outcome: "completed" }),
+      );
+
+      // Once a phone call unlocks to owner_unlocked via spoken passphrase, skyphone plugin tools
+      // become available alongside phone-call controls.
+      operatorReply(operator, "external-reply", "Done.");
+      operatorFinish(operator, "external-finish");
+      await until(
+        () =>
+          runtime.ledger.taskDispatchForCommand(operator.actions[0]!.commandId)?.state ===
+          "completed",
+      );
+      await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionId: "voice-1", connectionEpoch: session.connectionEpoch }),
+      });
+      await runtime.phoneLinePassphrase.setPassphrase("solar copper falcon");
+      const lockedCallRes = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sessionId: "voice-1",
+          connectionEpoch: session.connectionEpoch,
+          sessionChannel: "phone_call",
+          callerNumber: "+34669910242",
+          sdp: "v=0\r\n",
+        }),
+      });
+      expect(lockedCallRes.ok).toBeTrue();
+      expect(runtime.sessionAuthState("voice-1")).toBe("owner_locked");
+      const gate = runtime.phoneTrustGate("voice-1");
+      expect(gate).toBeDefined();
+      expect((await gate!.handleCallerUtterance("solar copper falcon")).outcome).toBe("unlocked");
+      expect(runtime.sessionTrustTier("voice-1")).toBe("owner");
+      await runtime.handleOpenAiFunctionCall({
+        ...voiceCall,
+        providerCallId: "unlocked-phone-delegation",
+        name: "delegate_to_operator",
+        instruction: "Check skyphone tools.",
+      });
+      await until(() => bindings.length === 2);
+      const unlockedTools = bindings[1]!;
+      expect(unlockedTools.tools.map(({ name }) => name)).toEqual(
+        expect.arrayContaining(["list_plugins", "spawn_agent", "end_phone_call", "send_dtmf"]),
+      );
+      const listed = (await unlockedTools.invoke(
+        "list_plugins",
+        {},
+        { toolCallId: "list-skyphone" },
+      )) as { data: { plugins: Array<{ name: string; enabled: boolean }> } };
+      expect(listed.data.plugins).toContainEqual(
+        expect.objectContaining({ name: "skyphone", enabled: true }),
       );
     } finally {
       inbox.socket.close();
@@ -6998,7 +7050,7 @@ describe("sending work back to the operator", () => {
   test("after a phone call ends, a later ordinary call does not inherit phone-call mode", async () => {
     const dir = mkdtempSync(join(tmpdir(), "overseer-phone-call-after-end-"));
     const ledger = new Ledger(join(dir, "ledger.sqlite"));
-    ledger.operatorDriver = "t3";
+    ledger.operatorDriver = "brain";
     const pool = new PortableMcpPool({
       grants: new PortableMcpGrants(ledger.database),
       stateStore: ledger.plugins,
@@ -7026,6 +7078,7 @@ describe("sending work back to the operator", () => {
         return super.dispatch(action);
       }
     })();
+    operator.target.projectId = BRAIN_PROJECT_ID;
     const ended: unknown[] = [];
     const gateway = new FakeOpenAiRealtime();
     const runtime = await createOperatorRuntime({
@@ -7064,6 +7117,7 @@ describe("sending work back to the operator", () => {
           }),
         });
       expect((await postCall({ sessionChannel: "phone_call" })).ok).toBeTrue();
+      expect(runtime.sessionTrustTier("voice-1")).toBe("external_phone");
       const voiceCall = { voiceSessionId: "voice-1", providerSessionId: "rtc_voice_1" };
       await runtime.handleOpenAiFunctionCall({
         ...voiceCall,
@@ -7075,12 +7129,7 @@ describe("sending work back to the operator", () => {
       expect(bindings[0]!.tools.map(({ name }) => name)).toEqual(
         expect.arrayContaining(["end_phone_call", "send_dtmf"]),
       );
-      const phoneListed = (await bindings[0]!.invoke(
-        "list_plugins",
-        {},
-        { toolCallId: "phone-list" },
-      )) as { data: { plugins: Array<{ name: string }> } };
-      expect(phoneListed.data.plugins.map(({ name }) => name)).toContain("skyphone");
+      expect(bindings[0]!.tools.map(({ name }) => name)).not.toContain("list_plugins");
 
       expect(
         await runtime.invokePhoneCallTool({
@@ -7091,6 +7140,8 @@ describe("sending work back to the operator", () => {
         }),
       ).toEqual({ ok: true, ended: true, reason: "Call finished" });
       expect(ended).toHaveLength(1);
+      // Ending the call does not shed the PhoneTrustGate until the call actually disconnects.
+      expect(runtime.sessionTrustTier("voice-1")).toBe("external_phone");
 
       operatorReply(operator, "phone-reply", "Booking confirmed.");
       operatorFinish(operator, "phone-finish");
@@ -7103,8 +7154,9 @@ describe("sending work back to the operator", () => {
       });
       expect(closed.ok).toBeTrue();
 
-      // A new ordinary call omits sessionChannel and must be standard mode.
+      // A new ordinary call omits sessionChannel and must return cleanly to standard owner mode.
       expect((await postCall()).ok).toBeTrue();
+      expect(runtime.sessionTrustTier("voice-1")).toBe("owner");
       await runtime.handleOpenAiFunctionCall({
         ...voiceCall,
         providerCallId: "ordinary-delegation",

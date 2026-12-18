@@ -3,11 +3,13 @@ import { constants, copyFile, mkdir, realpath, writeFile } from "node:fs/promise
 import { homedir } from "node:os";
 import { isAbsolute, join, sep } from "node:path";
 import {
+  OperatorBackendError,
   type OperatorAction,
   type OperatorAttachment,
   type OperatorCatalog,
   type OperatorContract,
   type OperatorDeletionResult,
+  type OperatorDispatchContext,
   type OperatorDisplay,
   type OperatorEvent,
   type OperatorItemStatus,
@@ -19,6 +21,7 @@ import {
   type OperatorTarget,
   type OperatorThreadMode,
   type ProblemReportLaunch,
+  type TrustTier,
   idleAbortEventId,
   modelChoice,
   operatorUnavailableReason,
@@ -491,7 +494,17 @@ export class T3Operator implements OperatorContract {
     }
   }
 
-  async dispatch(action: OperatorAction): Promise<OperatorResult> {
+  async dispatch(
+    action: OperatorAction,
+    context?: OperatorDispatchContext,
+  ): Promise<OperatorResult> {
+    if (context?.trustTier === "external_phone") {
+      return {
+        kind: "rejected",
+        commandId: action.commandId,
+        reason: "external_phone dispatches cannot run on T3 operator threads",
+      };
+    }
     const prior = this.#commands.get(action.commandId);
     if (prior) return prior;
     const result = await this.#attempt(action);
@@ -1223,7 +1236,11 @@ export class T3OperatorManager implements OperatorManagerContract {
     threadGeneration: number,
     model: OperatorModelSelection,
     runtimeMode: OperatorThreadMode,
+    options?: { trustTier?: TrustTier },
   ): Promise<OperatorContract> {
+    if (options?.trustTier === "external_phone") {
+      throw new OperatorBackendError("external_phone sessions cannot create T3 operator threads");
+    }
     if (!voiceSessionId || !Number.isInteger(threadGeneration) || threadGeneration < 1)
       throw new Error("voiceSessionId and a positive threadGeneration are required");
     const stamp = new Date().toLocaleString("sv-SE").slice(0, 16);

@@ -116,6 +116,10 @@ export function withToolDiagnostics<T extends OperatorToolBinding | false | unde
   const { desktop } = binding;
   return {
     ...binding,
+    // Preserve dynamic `tools` getters (e.g., ExternalPhoneToolPolicy.wrapBinding / tool_search).
+    get tools() {
+      return binding.tools;
+    },
     ...(desktop && {
       desktop: {
         ...desktop,

@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import type { OperatorModelChoice } from "@overseer/protocol";
 import {
+  OperatorBackendError,
   OperatorUnavailableError,
   operatorUnavailableReason,
   type OperatorAvailability,
@@ -14,6 +15,7 @@ import {
   type OperatorTarget,
   type OperatorThreadMode,
   type ProblemReportLaunch,
+  type TrustTier,
 } from "@overseer/operator-contract";
 import {
   T3CredentialError,
@@ -220,8 +222,18 @@ export class LazyT3OperatorManager implements OperatorManagerContract {
     threadGeneration: number,
     model: OperatorModelSelection,
     runtimeMode: OperatorThreadMode,
+    options?: { trustTier?: TrustTier },
   ): Promise<OperatorContract> {
-    return (await this.connect()).create(voiceSessionId, threadGeneration, model, runtimeMode);
+    if (options?.trustTier === "external_phone") {
+      throw new OperatorBackendError("external_phone sessions cannot create T3 operator threads");
+    }
+    return (await this.connect()).create(
+      voiceSessionId,
+      threadGeneration,
+      model,
+      runtimeMode,
+      options,
+    );
   }
 
   async bind(target: OperatorTarget): Promise<OperatorContract> {

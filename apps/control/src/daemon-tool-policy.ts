@@ -7,7 +7,7 @@ import {
   type OperatorToolBinding,
 } from "@overseer/operator-contract";
 import { PERSONA_VOICE_PATTERNS, resolvePersonaVoice } from "@overseer/personas";
-import type { Provider } from "@overseer/protocol";
+import type { Provider, TrustTier } from "@overseer/protocol";
 import {
   DaemonToolApprovals,
   daemonToolScopeKey,
@@ -206,8 +206,18 @@ export class DaemonToolPolicy {
     trigger: DaemonToolTrigger,
     currentScope: () => DaemonToolScope | undefined,
     expectedScope = currentScope(),
+    trustTier: TrustTier = "owner",
   ) {
     if (!expectedScope) throw new Error("An active task and authenticated owner are required");
+    if (trustTier !== "owner") {
+      return {
+        tools: [],
+        invoke: (name: string): DaemonToolResult => ({
+          kind: "denied",
+          reason: `Daemon tool "${name}" is blocked in external_phone sessions`,
+        }),
+      };
+    }
     const key = daemonToolScopeKey(expectedScope);
     const offerOwnerReads = trigger === "user" && this.isLiveOwner(expectedScope);
     const tools = [

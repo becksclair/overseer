@@ -1,13 +1,16 @@
 import { z } from "zod";
 import {
   isOperatorReasoningOption,
+  REDACTED_PASSPHRASE_MARKER,
   type CommandEnvelope,
   type CoordinatorWorkerReport,
   type OperatorModelChoice,
   type OperatorSettings,
   type OperatorSubagent,
   type TaskSteerTranscriptTail,
+  type TrustTier,
 } from "@overseer/protocol";
+export { REDACTED_PASSPHRASE_MARKER, type TrustTier };
 
 /** Backends can omit options when a model uses its defaults. */
 export const operatorModelSelectionSchema = z.object({
@@ -305,6 +308,12 @@ export type OperatorToolBinding = {
 export type OperatorDispatchContext = {
   tools?: OperatorToolBinding;
   /**
+   * Trust tier of the calling session (`owner` by default). When set to `external_phone`,
+   * the operator fences remote caller speech with the generation's active nonce and excludes it
+   * from owner memory capture.
+   */
+  trustTier?: TrustTier;
+  /**
    * Set by the host, never by a command: the reasoning effort for the run this prompt starts, on
    * the thread's bound model. A steer that joins a live run keeps that run's effort. A backend
    * without per-run effort ignores it.
@@ -404,6 +413,7 @@ export interface OperatorManagerContract {
     threadGeneration: number,
     model: OperatorModelSelection,
     runtimeMode: OperatorThreadMode,
+    options?: { trustTier?: TrustTier },
   ): Promise<OperatorContract>;
   bind(target: OperatorTarget): Promise<OperatorContract>;
   deleteTarget(target: OperatorTarget): Promise<OperatorDeletionResult>;
