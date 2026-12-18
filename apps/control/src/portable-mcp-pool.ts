@@ -461,7 +461,11 @@ export class PortableMcpPool {
       signal: options.signal,
     });
 
-    if (conn.eventsLoaded && conn.eventsRevision !== undefined) {
+    if (
+      conn.eventsLoaded &&
+      conn.eventsRevision !== undefined &&
+      (!options.refresh || conn.supportsEvents)
+    ) {
       return {
         events: conn.events,
         eventsRevision: conn.eventsRevision,
@@ -1058,6 +1062,7 @@ export class PortableMcpPool {
 
     let transport: StdioClientTransport | StreamableHTTPClientTransport | undefined;
     let dirtyCatalog = false;
+    let sniffedInitialize = false;
     let sniffedSupportsEvents = false;
     client.setNotificationHandler(ToolListChangedNotificationSchema, () => {
       dirtyCatalog = true;
@@ -1092,6 +1097,7 @@ export class PortableMcpPool {
           maxBufferSize: 2 * 1024 * 1024,
         });
         attachStdioEventsCapabilitySniffer(transport, (supported) => {
+          sniffedInitialize = true;
           if (supported) sniffedSupportsEvents = true;
         });
       } else {
@@ -1124,7 +1130,9 @@ export class PortableMcpPool {
           fetch: createMcpEventsFetch({
             baseFetch,
             timeoutMs: this.#defaultCallTimeoutMs,
+            eventRpcMaxTimeoutMs: MAX_CALL_TIMEOUT_MS,
             onEventsCapability: (supported) => {
+              sniffedInitialize = true;
               if (supported) sniffedSupportsEvents = true;
             },
           }),
@@ -1177,6 +1185,11 @@ export class PortableMcpPool {
         } catch {
           // Non-fatal during connect so tool discovery still succeeds if events/list fails.
         }
+      } else if (sniffedInitialize && !this.#closed && this.#currentEpoch(id) === connectEpoch) {
+        const emptyRevision = computeEventsRevision([]);
+        initialEventsRevision = emptyRevision;
+        eventsLoaded = true;
+        this.#eventCache?.saveCachedEvents(id.plugin, id.server, emptyRevision, []);
       }
 
       const conn: PooledConnection = {

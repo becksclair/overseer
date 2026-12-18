@@ -399,6 +399,7 @@ async function createPoolFixture(
   options: {
     permissionTier?: "ask" | "allow_low_risk" | "full_access";
     idleTtlMs?: number;
+    defaultCallTimeoutMs?: number;
     eventCache?: PortableMcpEventCache;
     protectSecret?: (secret: string) => void;
   } = {},
@@ -448,6 +449,7 @@ async function createPoolFixture(
     stateDirectory: stateDir,
     roots: [pluginsRoot],
     idleTtlMs: options.idleTtlMs,
+    defaultCallTimeoutMs: options.defaultCallTimeoutMs,
     eventCache: options.eventCache,
     protectSecret: options.protectSecret,
   });
@@ -1072,16 +1074,53 @@ test("does not serve stale eventCache after grant re-enable or when server stops
     expect(fixture.pool.getCachedEvents(fixture.id)).toBeUndefined();
     expect(fixture.pool.supportsEvents(fixture.id)).toBe(false);
 
-    // Server now stops advertising events; reconnecting via listTools then calling listEvents must not return stale events.
+    // Server now stops advertising events; reconnecting via listTools must clear stale cache even after idle eviction without calling listEvents first.
     server.config.advertiseEventsCapability = false;
     server.config.eventsListMode = "method_not_found";
     await fixture.pool.listTools(fixture.id);
     expect(fixture.pool.supportsEvents(fixture.id)).toBe(false);
-    expect(fixture.pool.getCachedEvents(fixture.id)).toBeUndefined();
+    expect(fixture.pool.getCachedEvents(fixture.id)?.events).toEqual([]);
+
+    await fixture.pool.evict(fixture.id);
+    expect(fixture.pool.supportsEvents(fixture.id)).toBe(false);
+    expect(fixture.pool.getCachedEvents(fixture.id)?.events).toEqual([]);
 
     const afterReconnect = await fixture.pool.listEvents(fixture.id);
     expect(afterReconnect.supported).toBe(false);
     expect(afterReconnect.events).toEqual([]);
+  } finally {
+    await fixture.cleanup();
+  }
+}, 15_000);
+
+test("event RPCs with explicit timeoutMs above defaultCallTimeoutMs are not cut off by fetch deadline", async () => {
+  using server = startMockEventsHttpServer({
+    responseMode: "json",
+    subscribeHandler: async () => {
+      await Bun.sleep(1_300);
+      return {
+        resultType: "complete",
+        id: "sub_slow",
+        refreshBefore: "2026-12-20T09:15:00Z",
+        cursor: null,
+      };
+    },
+  });
+  const fixture = await createPoolFixture(server.url, { defaultCallTimeoutMs: 1_000 });
+  try {
+    const res = await fixture.pool.subscribeEvent(
+      fixture.id,
+      {
+        name: "whatsapp.send_failed",
+        delivery: {
+          mode: "webhook",
+          url: "https://overseer.example/hooks/wa",
+          secret: "whsec_slow_secret_12345",
+        },
+      },
+      { timeoutMs: 4_000 },
+    );
+    expect(res.id).toBe("sub_slow");
   } finally {
     await fixture.cleanup();
   }

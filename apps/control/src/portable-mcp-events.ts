@@ -214,32 +214,41 @@ function collectInitializeIdsFromValue(value: unknown, ids: Set<string | number>
 export type OutgoingMcpPostInfo = {
   initializeIds: Set<string | number>;
   mcpEventName?: string;
-  isSubscribe: boolean;
+  isEventRpc: boolean;
 };
 
 /** Inspect an outgoing Streamable HTTP POST body for `initialize` IDs and event mutation names. */
 export function inspectOutgoingMcpPostBody(body: BodyInit | null | undefined): OutgoingMcpPostInfo {
   const initializeIds = new Set<string | number>();
   const text = decodeBodyText(body);
-  if (!text) return { initializeIds, isSubscribe: false };
+  if (!text) return { initializeIds, isEventRpc: false };
 
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
   } catch {
-    return { initializeIds, isSubscribe: false };
+    return { initializeIds, isEventRpc: false };
   }
 
   collectInitializeIdsFromValue(parsed, initializeIds);
 
   const items = Array.isArray(parsed) ? parsed : [parsed];
   const eventNames = new Set<string>();
-  let isSubscribe = false;
+  let isEventRpc = false;
   for (const item of items) {
     if (!isRecord(item)) continue;
-    if (item.method === "events/subscribe" || item.method === "events/unsubscribe") {
-      if (item.method === "events/subscribe") isSubscribe = true;
-      if (isRecord(item.params) && typeof item.params.name === "string" && item.params.name) {
+    if (
+      item.method === "events/list" ||
+      item.method === "events/subscribe" ||
+      item.method === "events/unsubscribe"
+    ) {
+      isEventRpc = true;
+      if (
+        (item.method === "events/subscribe" || item.method === "events/unsubscribe") &&
+        isRecord(item.params) &&
+        typeof item.params.name === "string" &&
+        item.params.name
+      ) {
         eventNames.add(item.params.name);
       }
     }
@@ -248,7 +257,7 @@ export function inspectOutgoingMcpPostBody(body: BodyInit | null | undefined): O
   return {
     initializeIds,
     ...(eventNames.size === 1 && { mcpEventName: [...eventNames][0] }),
-    isSubscribe,
+    isEventRpc,
   };
 }
 
@@ -394,16 +403,20 @@ export async function sniffEventsCapabilityFromHttpResponse(
 export function createMcpEventsFetch(options: {
   baseFetch: typeof fetch;
   timeoutMs: number;
+  eventRpcMaxTimeoutMs?: number;
   onEventsCapability: (supported: boolean) => void;
 }): FetchLike {
   return async (resource, init) => {
     const isPost = (init?.method ?? "GET").toUpperCase() === "POST";
     const postInfo = isPost
       ? inspectOutgoingMcpPostBody(init?.body)
-      : { initializeIds: new Set<string | number>(), isSubscribe: false };
+      : { initializeIds: new Set<string | number>(), isEventRpc: false };
 
-    const effectiveTimeoutMs = postInfo.isSubscribe
-      ? Math.max(options.timeoutMs, DEFAULT_EVENT_SUBSCRIBE_TIMEOUT_MS)
+    const effectiveTimeoutMs = postInfo.isEventRpc
+      ? Math.max(
+          options.timeoutMs,
+          options.eventRpcMaxTimeoutMs ?? DEFAULT_EVENT_SUBSCRIBE_TIMEOUT_MS,
+        )
       : options.timeoutMs;
     const deadline = AbortSignal.timeout(effectiveTimeoutMs);
     const combined = init?.signal ? AbortSignal.any([init.signal, deadline]) : deadline;
