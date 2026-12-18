@@ -208,7 +208,6 @@ interface Window {
         body: import("@overseer/protocol").ConnectorEventSubscriptionUpdateRequest,
       ): Promise<SettingsResponse>;
       unsubscribeEvent(id: string): Promise<SettingsResponse>;
-      rotateEventSecret(id: string): Promise<SettingsResponse>;
     };
     onePassword: {
       get(): Promise<SettingsResponse>;

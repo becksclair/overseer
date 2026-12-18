@@ -611,10 +611,6 @@ const desktopPluginsApi: PluginsPanelApi = {
       }
       return { removed: (b as { removed: boolean }).removed };
     }),
-  rotateEventSecret: (id) =>
-    unwrapPluginResult(window.overseer.plugins.rotateEventSecret(id), (b) =>
-      connectorEventSubscriptionSummarySchema.parse(b),
-    ),
   allowLocalPaths: true,
   subscribeChanged: (listener) => {
     const handler = () => listener();

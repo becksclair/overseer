@@ -435,6 +435,72 @@ test("event subscription actions invoke API with expected arguments and refresh 
   expect(refreshes).toBe(5);
 });
 
+test("ConnectorEventsSection handles pending/revoking states, empty lastError, loading/error states, and invalid unsubscribe responses", async () => {
+  const pendingHtml = renderToStaticMarkup(
+    <ConnectorEventsSection
+      snapshot={eventsSnapshot({
+        subscriptions: [
+          {
+            ...baseSubscription,
+            id: "sub-pending",
+            eventName: "whatsapp.chat_activity",
+            state: "pending",
+            lastError: "",
+          },
+          {
+            ...baseSubscription,
+            id: "sub-revoking",
+            eventName: "whatsapp.send_failed",
+            state: "revoking",
+            lastError: null,
+          },
+        ],
+      })}
+      canRefresh={true}
+      anyBusy={false}
+      isBusy={() => false}
+      onRefresh={() => {}}
+      onUpdateSubscription={() => {}}
+      onUnsubscribe={() => {}}
+    />,
+  );
+  expect(pendingHtml).toContain("Pending");
+  expect(pendingHtml).toContain("Revoking");
+  expect(pendingHtml).not.toContain('aria-label="Pause whatsapp.chat_activity"');
+  expect(pendingHtml).not.toContain('aria-label="Resume whatsapp.chat_activity"');
+  expect(pendingHtml).not.toContain('role="alert"');
+
+  const loadingHtml = renderToStaticMarkup(
+    <ConnectorEventsSection
+      snapshot={undefined}
+      canRefresh={false}
+      anyBusy={false}
+      isBusy={() => false}
+      onRefresh={() => {}}
+    />,
+  );
+  expect(loadingHtml).toContain("Loading connector event subscriptions");
+
+  const errorHtml = renderToStaticMarkup(
+    <ConnectorEventsSection
+      snapshot={undefined}
+      error="Connector events endpoint unreachable"
+      canRefresh={false}
+      anyBusy={false}
+      isBusy={() => false}
+      onRefresh={() => {}}
+    />,
+  );
+  expect(errorHtml).toContain("Connector events endpoint unreachable");
+  expect(errorHtml).toContain('role="alert"');
+
+  const badApi: PluginsPanelApi = {
+    ...noopApi,
+    unsubscribeEvent: async () => ({ removed: "nope" }) as unknown as { removed: boolean },
+  };
+  await expect(revokeConnectorEventSubscription(badApi, "sub-active")).rejects.toThrow();
+});
+
 test("PluginServerSecretReferences renders desktop Allow/Revoke buttons and mobile read-only approval badges", () => {
   const desktopHtml = renderToStaticMarkup(
     <PluginServerSecretReferences

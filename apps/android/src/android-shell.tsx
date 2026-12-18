@@ -57,7 +57,6 @@ type PluginsNativeBridge = {
     options: { id: string } & ConnectorEventSubscriptionUpdateRequest,
   ): Promise<unknown>;
   unsubscribePluginEvent(options: { id: string }): Promise<unknown>;
-  rotatePluginEventSecret(options: { id: string }): Promise<unknown>;
   getUsage(options?: { month?: string }): Promise<unknown>;
 };
 
@@ -170,10 +169,6 @@ const androidPluginsApi: PluginsPanelApi = {
     }
     return { removed: (result as { removed: boolean }).removed };
   },
-  rotateEventSecret: async (id) =>
-    connectorEventSubscriptionSummarySchema.parse(
-      await NativePlugins.rotatePluginEventSecret({ id }),
-    ),
   allowLocalPaths: false,
   isRemoteHost: true,
   subscribeChanged: (listener) => {

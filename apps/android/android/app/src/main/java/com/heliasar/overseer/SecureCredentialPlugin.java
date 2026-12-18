@@ -1192,10 +1192,15 @@ public class SecureCredentialPlugin extends Plugin {
         return "/v1/plugins/marketplaces/" + encodePathComponent(id) + suffix;
     }
 
-    private static String subscriptionPath(PluginCall call, String suffix) {
-        String id = call.getString("id");
-        if (id == null || id.isEmpty() || id.length() > 128) return null;
+    static String subscriptionPath(String id, String suffix) {
+        if (id == null || ".".equals(id) || "..".equals(id) || !id.matches("^[A-Za-z0-9._-]{1,128}$")) {
+            return null;
+        }
         return "/v1/plugins/events/subscriptions/" + encodePathComponent(id) + suffix;
+    }
+
+    private static String subscriptionPath(PluginCall call, String suffix) {
+        return subscriptionPath(call.getString("id"), suffix);
     }
 
     @PluginMethod
@@ -1237,16 +1242,6 @@ public class SecureCredentialPlugin extends Plugin {
             return;
         }
         runPluginHttp(call, path, "DELETE", null);
-    }
-
-    @PluginMethod
-    public void rotatePluginEventSecret(PluginCall call) {
-        String path = subscriptionPath(call, "/rotate-secret");
-        if (path == null) {
-            call.reject("Invalid subscription ID", "INVALID_ARGUMENT");
-            return;
-        }
-        runPluginHttp(call, path, "POST", new JSONObject());
     }
 
     @PluginMethod public void listPlugins(PluginCall call) { runPluginHttp(call, "/v1/plugins", "GET", null); }

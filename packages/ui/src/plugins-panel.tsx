@@ -55,7 +55,6 @@ export type PluginsPanelApi = {
     request: ConnectorEventSubscriptionUpdateRequest,
   ) => Promise<ConnectorEventSubscriptionSummary>;
   unsubscribeEvent?: (id: string) => Promise<{ removed: boolean }>;
-  rotateEventSecret?: (id: string) => Promise<ConnectorEventSubscriptionSummary>;
   allowLocalPaths?: boolean;
   isRemoteHost?: boolean;
   subscribeChanged?: (listener: () => void) => () => void;
@@ -486,7 +485,7 @@ export function ConnectorEventsSection({
                       <p className="plugin-event-sub__instructions">{sub.instructions}</p>
                     ) : null}
 
-                    {sub.lastError !== null ? (
+                    {sub.lastError ? (
                       <p className="plugin-event-sub__error" role="alert">
                         {sub.lastError}
                       </p>
@@ -562,7 +561,7 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
     const seq = ++loadSequence.current;
     activeLoads.current += 1;
     setLoading(true);
-    if (api.listEvents) void refreshEventsSnapshot();
+    const eventsPromise = api.listEvents ? refreshEventsSnapshot() : undefined;
     try {
       const next = pluginsSnapshotSchema.parse(await api.list());
       if (!activeRef.current || seq !== loadSequence.current) return;
@@ -573,10 +572,19 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
       if (!activeRef.current || seq !== loadSequence.current) return;
       setLoadError(cause instanceof Error ? cause.message : "Could not load plugins.");
     } finally {
+      await eventsPromise;
       activeLoads.current = Math.max(0, activeLoads.current - 1);
       if (activeRef.current) setLoading(activeLoads.current > 0);
     }
   }, [api, refreshEventsSnapshot]);
+
+  useEffect(() => {
+    return () => {
+      activeRef.current = false;
+      loadSequence.current += 1;
+      eventsLoadSequence.current += 1;
+    };
+  }, []);
 
   useEffect(() => {
     if (!active) {
@@ -638,7 +646,10 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
         setPendingAuthUrls((prev) => prunePendingAuthUrls(prev, next));
         setLoadError(undefined);
       }
-      if (options.successText) setStatusMessage(options.successText);
+      if (api.listEvents) {
+        await refreshEventsSnapshot();
+      }
+      if (activeRef.current && options.successText) setStatusMessage(options.successText);
       return true;
     } catch (cause) {
       const message = cause instanceof Error ? cause.message : "Plugin update failed.";
@@ -875,7 +886,11 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
     void runEventAction(
       `events:${request.action ?? "update"}:${id}`,
       () => updateConnectorEventSubscription(api, id, request),
-      request.action === "pause" ? "Paused event subscription." : "Resumed event subscription.",
+      request.action === "pause"
+        ? "Paused event subscription."
+        : request.action === "resume"
+          ? "Resumed event subscription."
+          : "Updated event subscription.",
     );
   };
 

@@ -145,8 +145,9 @@ final class DevicePlugin: CAPPlugin, CAPBridgedPlugin {
     "getPhoneLineSettings", "putPhoneLineSettings", "getReminders",
     "ackReminderItem", "resumeReminder", "createOpenAiCall", "endOpenAiCall",
     "createGeminiEphemeralToken", "uploadChatAttachment",
-    "listPlugins", "installPlugin", "uninstallPlugin", "setPluginEnabled", "setPluginPermission",
-    "startPluginOAuth", "disconnectPluginOAuth", "upsertPluginMarketplace",
+    "listPlugins", "listPluginEvents", "refreshPluginEvents", "updatePluginEventSubscription",
+    "unsubscribePluginEvent", "installPlugin", "uninstallPlugin", "setPluginEnabled",
+    "setPluginPermission", "startPluginOAuth", "disconnectPluginOAuth", "upsertPluginMarketplace",
     "removePluginMarketplace", "refreshPluginMarketplace", "openExternalUrl", "getUsage",
   ])
   weak var audio: CallAudio?
@@ -346,7 +347,6 @@ final class DevicePlugin: CAPPlugin, CAPBridgedPlugin {
   @objc func refreshPluginEvents(_ call: CAPPluginCall) { execute(call) }
   @objc func updatePluginEventSubscription(_ call: CAPPluginCall) { execute(call) }
   @objc func unsubscribePluginEvent(_ call: CAPPluginCall) { execute(call) }
-  @objc func rotatePluginEventSecret(_ call: CAPPluginCall) { execute(call) }
   @objc func installPlugin(_ call: CAPPluginCall) { execute(call) }
   @objc func uninstallPlugin(_ call: CAPPluginCall) { execute(call) }
   @objc func setPluginEnabled(_ call: CAPPluginCall) { execute(call) }
