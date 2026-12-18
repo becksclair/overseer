@@ -1,8 +1,11 @@
 import { expect, test } from "bun:test";
 import {
   analyzeRecording,
+  DEFAULT_PARTNER_VOICES,
   fromLocalDriver,
   mixToMono,
+  partnerSessionPayload,
+  placeCall,
   pocketVoice,
   trimPauses,
 } from "./voice-selftest.ts";
@@ -99,6 +102,12 @@ test("cuts long pauses short and leaves speech and short pauses alone", () => {
 const request = (headers: Record<string, string>) =>
   new Request("http://127.0.0.1:8799/say", { method: "POST", headers });
 
+test("rejects an unsupported --partner-lang before starting a run", async () => {
+  await expect(placeCall(["--converse", "1", "--partner-lang", "fr-FR"])).rejects.toThrow(
+    'Unsupported --partner-lang "fr-FR". Expected one of: en, es-ES',
+  );
+});
+
 test("the conversation endpoint only answers a local driver", () => {
   expect(fromLocalDriver(request({ host: "127.0.0.1:8799" }), 8799)).toBeTrue();
   // A web page: its POST carries an Origin, even a "null" one.
@@ -107,6 +116,63 @@ test("the conversation endpoint only answers a local driver", () => {
   // A DNS-rebound page names its own host.
   expect(fromLocalDriver(request({ host: "evil.example:8799" }), 8799)).toBeFalse();
   expect(fromLocalDriver(request({ host: "127.0.0.1:9000" }), 8799)).toBeFalse();
+});
+
+test("builds a Spanish partner session for Marta with Dani's prompt-to-voice", () => {
+  const payload = partnerSessionPayload({
+    brief: "Eres Dani, un amigo cercano de Marta.",
+    voice: "voice_6b2495426be88191a1cf6dbaf784c283",
+    name: "Dani",
+    language: "es-ES",
+    assistantName: "Marta",
+  });
+  expect(payload.session.instructions).toStartWith(
+    "Tu nombre es Dani. Preséntate con ese nombre.\n\nEres Dani, un amigo cercano de Marta.\n\n",
+  );
+  expect(payload.session.instructions).toContain(
+    "Estás en una llamada de voz con Marta. Mantén tu personaje todo el tiempo y habla en español peninsular natural como una persona real por teléfono: turnos cortos, reacciones naturales y déjala hablar. Nunca digas que eres una IA ni menciones una escena, una prueba ni estas instrucciones.",
+  );
+  expect(payload.session.audio.output.voice).toEqual({
+    id: "voice_6b2495426be88191a1cf6dbaf784c283",
+  });
+  expect(payload.session.input[0]?.content[0]?.text).toBe(
+    "Marta acaba de descolgar y saludar. Empieza la llamada en personaje ahora.",
+  );
+});
+
+test("keeps Spanish framing without a name prefix when the partner has no name", () => {
+  const payload = partnerSessionPayload({
+    brief: "Eres Bex.",
+    voice: "voice_6b2495426be88191a1cf6dbaf784c283",
+    language: "es-ES",
+    assistantName: "Marta",
+  });
+  expect(payload.session.instructions).toStartWith("Eres Bex.\n\n");
+  expect(payload.session.instructions).not.toContain("Tu nombre es");
+});
+
+test("keeps the English partner framing and plain voice for Kate", () => {
+  const payload = partnerSessionPayload({
+    brief: "You are a friend.",
+    voice: "willow",
+    name: "Dani",
+    assistantName: "Kate",
+  });
+  expect(payload.session.instructions).toStartWith(
+    "Your name is Dani. Introduce yourself by that name.\n\nYou are a friend.\n\n",
+  );
+  expect(payload.session.instructions).toContain(
+    "You are on a voice call with Kate. Stay in character the whole time and speak like a real person on the phone: short turns, natural reactions, and let her talk. Never say you are an AI, and never mention a scene, a test or these instructions.",
+  );
+  expect(payload.session.audio.output.voice).toBe("willow");
+  expect(payload.session.input[0]?.content[0]?.text).toBe(
+    "Kate just picked up and said hello. Open the call in character now.",
+  );
+});
+
+test("defaults Spanish partner voice to Dani and English to willow", () => {
+  expect(DEFAULT_PARTNER_VOICES.en).toBe("willow");
+  expect(DEFAULT_PARTNER_VOICES["es-ES"]).toBe("voice_6b2495426be88191a1cf6dbaf784c283");
 });
 
 test("male and female name the pocket-tts voices configured for them", () => {

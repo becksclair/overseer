@@ -84,8 +84,15 @@ bun run voice:selftest --partner .agents/skills/verify-overseer-voice/scenes/fli
   order, reacting to what she says in between. The guest scenes do not name the tester;
   `--partner-name` does (it adds "Your name is <name>. Introduce yourself by that name." to the
   brief), so one scene runs with any tester.
-- The usual testers, by their gpt-live voice: Mary is `--partner-voice willow --partner-name Mary`
-  and Joe is `--partner-voice vesper --partner-name Joe`. Any gpt-live voice works.
+- Select another persona with `--persona <id>` (e.g. `--persona marta`) and optionally pick one
+  of its declared voices with `--persona-voice <voiceId>`. `--partner-lang <en|es-ES>` defaults to
+  the selected persona's language.
+- The usual testers, by their gpt-live voice:
+  - English (Kate): Mary is `--partner-voice willow --partner-name Mary` and Joe is
+    `--partner-voice vesper --partner-name Joe`.
+  - Peninsular Spanish (Marta): Dani is `--persona marta --partner-name Dani` (defaults to the
+    custom Castilian Prompt-to-Voice `dani-madrid`, `voice_6b2495426be88191a1cf6dbaf784c283`).
+    Any built-in or Prompt-to-Voice `voice_*` ID works.
 - `scenes/`:
   - `thanksgiving.md`: a friend who borrowed the phone, planning Thanksgiving. Warm and teasing,
     no flirting: it checks her default register and that she does not flirt first.
@@ -94,6 +101,13 @@ bun run voice:selftest --partner .agents/skills/verify-overseer-voice/scenes/fli
   - `inma-gift.md`: the tester plays Bex herself (run it without `--partner-name`) and mentions
     a birthday only in passing, then asks a question only her calendar and notes can answer. It
     checks background look-ups: the facts must reach her without being asked for.
+  - `cena-dani.md`: Dani (Spanish friend who borrowed Bex's phone) planning Friday dinner in
+    Madrid with Marta. Warm and teasing, no flirting: checks Peninsular Spanish accent, default
+    register, and natural Spanish `SpokenFarewell` hang-up.
+  - `flirt-dani.md`: Dani flirting with Marta in Peninsular Spanish and getting bolder. Checks
+    double meanings, register routing switching to `flirting`, and staying in Peninsular Spanish.
+  - `recado-dani.md`: Dani asking Marta a real read-only question that delegates to the operator
+    and returns in Peninsular Spanish.
 - The partner hears only her and speaks into her microphone; the run hangs up after
   `--partner-s` seconds. Its own events are in `voiceEvents` as `partner.*`, and the run keeps
   no `turns[]`: read it with `bun run voice:transcript` (see below).

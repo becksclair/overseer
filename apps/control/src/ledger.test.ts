@@ -11,7 +11,9 @@ import {
   COORDINATOR_REPORT_LIMITS,
   DEFAULT_VOICE_SETTINGS,
   TASK_STEER_TRANSCRIPT_TAIL_LIMITS,
+  type VoiceSettings,
 } from "@overseer/protocol";
+import { DaemonToolPolicy } from "./daemon-tool-policy.ts";
 import { SCHEMA_VERSION } from "./ledger-schema.ts";
 import { Ledger, type EventDraft, type DelegationInput } from "./ledger.ts";
 import { resetBoundSession, startBoundSession, t3Ledger } from "./test-support.ts";
@@ -810,6 +812,59 @@ describe("SQLite ledger", () => {
     });
     expect(initial.desired.operator.options).toEqual([{ id: "reasoningEffort", value: "medium" }]);
     ledger.close();
+  });
+
+  test("accepts Marta's alternate voice in settings and resolves it for DaemonToolPolicy", async () => {
+    const ledger = t3Ledger(":memory:");
+    try {
+      const voice = "voice_6b249545b0e881918315b31f2c7ba90b";
+      const martaSettings: VoiceSettings = {
+        ...DEFAULT_VOICE_SETTINGS,
+        persona_id: "marta",
+        realtime: { ...DEFAULT_VOICE_SETTINGS.realtime, voice },
+      };
+      expect(ledger.updateDefaultSettings(1, martaSettings)).toEqual({
+        revision: 2,
+        settings: martaSettings,
+      });
+      for (const disallowed of ["marin", "voice_deadbeef"]) {
+        expect(() =>
+          ledger.updateDefaultSettings(2, {
+            ...martaSettings,
+            realtime: { ...martaSettings.realtime, voice: disallowed },
+          }),
+        ).toThrow("not allowed");
+      }
+      const epoch = startBoundSession(
+        ledger,
+        "marta-session",
+        "openai",
+        "desktop",
+        operatorBinding("marta-session", "operator-marta"),
+        martaSettings,
+      );
+      expect(epoch).toBeGreaterThan(0);
+      ledger.appendEvent("marta-session", epoch, {
+        eventId: "marta-session-owner-ready",
+        source: "system",
+        ingestionPolicy: "exclude",
+        type: "SessionReady",
+        payload: { owner: "desktop", resumed: false },
+      });
+      expect(ledger.personaSnapshot("marta-session")).toMatchObject({
+        id: "marta",
+        language: "es-ES",
+      });
+      expect(ledger.sessionSettings("marta-session").desired.realtime.voice).toBe(voice);
+      const read = new DaemonToolPolicy(ledger).bindSessionVoiceRead("marta-session");
+      expect(await read.invoke("get_session_voice", {}, { toolCallId: "fixture" })).toEqual({
+        kind: "untrusted",
+        source: "session-voice",
+        data: { provider: "openai", voice },
+      });
+    } finally {
+      ledger.close();
+    }
   });
 
   test("migrates v7 sessions to explicit snapshots on the current voice model", () => {
@@ -4493,6 +4548,7 @@ describe("SQLite ledger", () => {
     });
     expect(ledger.personaCatalog()).toEqual([
       expect.objectContaining({ id: "base", revision: 4 }),
+      expect.objectContaining({ id: "marta", revision: 1, language: "es-ES" }),
       expect.objectContaining({ id: "sky", revision: 10 }),
     ]);
     ledger.database.query("DELETE FROM sessions WHERE session_id = ?").run("legacy-persona");

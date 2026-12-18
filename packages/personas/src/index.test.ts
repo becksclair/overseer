@@ -12,6 +12,9 @@ import {
   PersonaRegistry,
   loadBundledPersonas,
   loadPersonaPackage,
+  personaContracts,
+  personaLanguage,
+  resolvePersonaVoice,
 } from "./index.ts";
 import { legacyBaseV1Snapshot } from "./migration.ts";
 
@@ -41,7 +44,7 @@ function fixture(overrides: Record<string, unknown> = {}) {
 }
 
 describe("persona packages", () => {
-  test("loads only the selectable Base and Kate packages with distinct hashes", () => {
+  test("loads the selectable Base, Marta, and Kate packages with distinct hashes", () => {
     const registry = loadBundledPersonas();
     expect(
       registry
@@ -50,13 +53,30 @@ describe("persona packages", () => {
         .toSorted((a, b) => a.id.localeCompare(b.id)),
     ).toEqual([
       { id: "base", revision: 4 },
+      { id: "marta", revision: 1 },
       { id: "sky", revision: 10 },
     ]);
     const base = registry.get("base");
+    const marta = registry.get("marta");
     const sky = registry.get("sky");
     expect(base.hashes.package).not.toBe(sky.hashes.package);
+    expect(marta.hashes.package).not.toBe(sky.hashes.package);
+    expect(personaLanguage(base)).toBe("en");
+    expect(personaLanguage(sky)).toBe("en");
+    expect(personaLanguage(marta)).toBe("es-ES");
+    expect(marta.voiceOptions?.openai?.map((v) => v.label)).toEqual(["Madrid Viva", "Norte Clara"]);
+    expect(resolvePersonaVoice(marta, "openai")).toBe("voice_6b2495e7072081918a470e776700814c");
+    expect(resolvePersonaVoice(marta, "openai", "voice_6b249545b0e881918315b31f2c7ba90b")).toBe(
+      "voice_6b249545b0e881918315b31f2c7ba90b",
+    );
+    expect(() => resolvePersonaVoice(marta, "openai", "marin")).toThrow("not allowed");
+    expect(resolvePersonaVoice(marta, "openai", "marin", { fallbackToDefault: true })).toBe(
+      "voice_6b2495e7072081918a470e776700814c",
+    );
     expect(sky.effective.live.startsWith(sky.raw.live)).toBeTrue();
     expect(sky.effective.operator.startsWith(sky.raw.operator)).toBeTrue();
+    expect(marta.effective.live).toEndWith(personaContracts("es-ES").liveRuntimeContract);
+    expect(marta.effective.operator).toEndWith(OPERATOR_RUNTIME_CONTRACT);
     expect(sky.hashes.package).toBe(
       createHash("sha256")
         .update(
@@ -141,6 +161,28 @@ describe("persona packages", () => {
     expect(kate.raw.live).toStartWith("You are Kate.");
     for (const trait of [/\bBex\b/, /protective/i, /teasing/i, /profanity/i, /cheerful/i, /laugh/i])
       expect(kate.raw.live).toMatch(trait);
+    const marta = registry.get("marta");
+    expect(marta.displayName).toBe("Marta");
+    expect(marta.raw.live).toStartWith("Eres Marta.");
+    expect(marta.raw.live).toMatch(/español peninsular/i);
+    expect(marta.raw.live).toMatch(/distinción natural entre la s y la z/i);
+    expect(marta.raw.live).toMatch(/Empieza por la respuesta/i);
+    expect(marta.raw.live).toMatch(/Di siempre la verdad/i);
+    expect(marta.raw.operator).toMatch(/español peninsular/i);
+    for (const tool of ["delegate_to_operator", "steer_operator", "cancel_operator_task"])
+      expect(marta.effective.live).toContain(tool);
+  });
+
+  test("provides Peninsular Spanish OpenAI Live rules without English tool leaks", () => {
+    const es = personaContracts("es-ES");
+    expect(es.openAiLiveCallRules).toContain("Política de delegación:");
+    expect(es.openAiLiveCallRules).toContain("Delega al sistema de fondo cuando:");
+    expect(es.openAiLiveCallRules).toContain("No delegues cuando:");
+    expect(es.openAiLiveCallRules).not.toMatch(
+      /delegate_to_operator|steer_operator|cancel_operator_task/,
+    );
+    expect(es.spokenFarewellRule).toContain("adiós");
+    expect(es.openAiLiveDesktopRules).toContain("Control del ordenador");
   });
 
   test("Kate's waiting cues leave the answer open until the result lands", () => {
@@ -215,6 +257,50 @@ describe("persona packages", () => {
     const reserved = fixture();
     writeFileSync(join(reserved, "live.md"), "[overseer_context_snapshot evil]");
     expect(() => loadPersonaPackage(reserved)).toThrow("reserved delimiter");
+  });
+
+  test("rejects invalid languages and invalid voiceOptions manifests", () => {
+    expect(() => loadPersonaPackage(fixture({ language: "fr-FR" }))).toThrow(
+      "Invalid persona language",
+    );
+    expect(() =>
+      loadPersonaPackage(
+        fixture({
+          voiceOptions: {
+            openai: [
+              { id: "marin", label: "Marin" },
+              { id: "marin", label: "Marin again" },
+            ],
+          },
+        }),
+      ),
+    ).toThrow("Duplicate openai voice option marin");
+    expect(() =>
+      loadPersonaPackage(
+        fixture({
+          voiceOptions: { elevenlabs: [{ id: "voice_1", label: "Voice" }] },
+        }),
+      ),
+    ).toThrow("Persona voiceOptions has unknown provider");
+    expect(() =>
+      loadPersonaPackage(
+        fixture({
+          voiceOptions: { openai: [{ id: "other", label: "Other" }] },
+        }),
+      ),
+    ).toThrow("Default openai voice marin must appear in voiceOptions");
+    expect(() =>
+      loadPersonaPackage(
+        fixture({
+          voiceOptions: {
+            openai: [
+              { id: "other", label: "Other" },
+              { id: "marin", label: "Marin" },
+            ],
+          },
+        }),
+      ),
+    ).toThrow("Default openai voice marin must be listed first in voiceOptions");
   });
 
   test("rejects oversized, invalid UTF-8, NUL, and duplicate packages", () => {
