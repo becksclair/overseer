@@ -1,3 +1,5 @@
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
 import { expect, test } from "bun:test";
 import { PUBLIC_WEB_UNTRUSTED_SOURCE } from "@overseer/protocol";
 import {
@@ -7,12 +9,14 @@ import {
   PUBLIC_WEB_MAX_RESPONSE_BYTES,
   PUBLIC_WEB_MAX_URL_CHARS,
   checkExfiltrationRisk,
+  createBoundedResponseStream,
   createPinnedLookup,
   createPublicWebVerifyBinding,
   extractPlainTextFromHtml,
   isBlockedHostname,
   isBlockedIpAddress,
   validatePublicWebUrl,
+  type NodeResponseStreamLike,
   type PublicWebDnsLookup,
 } from "./public-web-verify.ts";
 
@@ -1263,4 +1267,146 @@ test("public_web_search permits legitimate queries containing a literal percent 
       results: [{ title: "Summer 50% Sale", url: "https://example.com/deals" }],
     },
   });
+});
+
+test("createBoundedResponseStream enforces pull-driven backpressure and destroys fast streams at maxBytes + 1", async () => {
+  const maxBytes = 1024;
+  const emitter = new EventEmitter();
+  let paused = false;
+  let pauseCount = 0;
+  let resumeCount = 0;
+  let destroyed = false;
+  const mockRes: NodeResponseStreamLike = {
+    pause() {
+      paused = true;
+      pauseCount += 1;
+    },
+    resume() {
+      paused = false;
+      resumeCount += 1;
+    },
+    destroy() {
+      destroyed = true;
+      paused = true;
+      emitter.emit("close");
+    },
+    on(event, listener) {
+      emitter.on(event, listener as (...args: unknown[]) => void);
+    },
+  };
+
+  const controller = new AbortController();
+  const stream = createBoundedResponseStream(mockRes, maxBytes, controller.signal);
+
+  // Stream must start paused before any consumer pull so fast sockets cannot buffer unbounded data.
+  expect(paused).toBe(true);
+  expect(pauseCount).toBe(1);
+  expect(destroyed).toBe(false);
+
+  // Emit 512 bytes: within cap, does not destroy yet.
+  emitter.emit("data", Buffer.alloc(512, 0x61));
+  expect(destroyed).toBe(false);
+
+  // Emit a huge 1 MB burst before the consumer even reads: hard cap must destroy immediately
+  // and enqueue at most maxBytes + 1 bytes total.
+  emitter.emit("data", Buffer.alloc(1024 * 1024, 0x62));
+  expect(destroyed).toBe(true);
+
+  // Subsequent spurious chunks after destroy must be ignored.
+  emitter.emit("data", Buffer.alloc(65_536, 0x63));
+
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+  }
+  const totalQueued = chunks.reduce((sum, c) => sum + c.byteLength, 0);
+  expect(totalQueued).toBe(maxBytes + 1);
+
+  // Also verify pull-driven pause/resume when desiredSize drops to <= 0 under a large cap.
+  const bpEmitter = new EventEmitter();
+  let bpPaused = false;
+  let bpPauses = 0;
+  let bpResumes = 0;
+  let bpDestroyed = false;
+  const bpRes: NodeResponseStreamLike = {
+    pause() {
+      bpPaused = true;
+      bpPauses += 1;
+    },
+    resume() {
+      bpPaused = false;
+      bpResumes += 1;
+    },
+    destroy() {
+      bpDestroyed = true;
+      bpPaused = true;
+    },
+    on(event, listener) {
+      bpEmitter.on(event, listener as (...args: unknown[]) => void);
+    },
+  };
+
+  const bpStream = createBoundedResponseStream(bpRes, 256 * 1024, controller.signal);
+  expect(bpPaused).toBe(true);
+  // Push 64 KB (reaches ByteLengthQueuingStrategy highWaterMark) -> must pause again.
+  bpEmitter.emit("data", Buffer.alloc(64 * 1024, 0x78));
+  expect(bpPaused).toBe(true);
+  expect(bpPauses).toBeGreaterThanOrEqual(2);
+  expect(bpDestroyed).toBe(false);
+
+  const bpReader = bpStream.getReader();
+  const firstRead = await bpReader.read();
+  expect(firstRead.done).toBe(false);
+  expect(firstRead.value?.byteLength).toBe(64 * 1024);
+  // Reading drains below highWaterMark, triggering pull() -> resume().
+  expect(bpResumes).toBeGreaterThanOrEqual(1);
+  await bpReader.cancel();
+  expect(bpDestroyed).toBe(true);
+});
+
+test("createBoundedResponseStream stays paused on real Node streams and destroys early on oversized bursts", async () => {
+  const pt = new PassThrough();
+  const controller = new AbortController();
+  const maxBytes = 2048;
+
+  const stream = createBoundedResponseStream(pt, maxBytes, controller.signal);
+  // Real Node stream must remain paused right after attaching the `data` listener.
+  expect(pt.isPaused()).toBe(true);
+
+  // Feed 512 KB into the PassThrough stream; createBoundedResponseStream must destroy it
+  // immediately once maxBytes + 1 bytes arrive instead of buffering the entire payload.
+  const chunk = Buffer.alloc(64 * 1024, 0x41);
+  for (let i = 0; i < 8; i += 1) {
+    if (pt.destroyed) break;
+    pt.write(chunk);
+  }
+
+  const reader = stream.getReader();
+  const out: Uint8Array[] = [];
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    out.push(value);
+  }
+  expect(pt.destroyed).toBe(true);
+  const totalBytes = out.reduce((sum, part) => sum + part.byteLength, 0);
+  expect(totalBytes).toBe(maxBytes + 1);
+
+  // Premature socket close (complete === false without end) must error the stream.
+  const prematureEmitter = new EventEmitter();
+  const prematureRes: NodeResponseStreamLike = {
+    complete: false,
+    pause() {},
+    resume() {},
+    destroy() {},
+    on(event, listener) {
+      prematureEmitter.on(event, listener as (...args: unknown[]) => void);
+    },
+  };
+  const prematureStream = createBoundedResponseStream(prematureRes, 1024, controller.signal);
+  prematureEmitter.emit("close");
+  await expect(prematureStream.getReader().read()).rejects.toThrow(/prematurely/i);
 });

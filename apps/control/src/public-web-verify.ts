@@ -712,6 +712,165 @@ export function createPinnedLookup(resolvedIps: readonly string[]) {
   };
 }
 
+export type NodeResponseStreamLike = {
+  complete?: boolean;
+  pause(): unknown;
+  resume(): unknown;
+  destroy(error?: Error): unknown;
+  on(event: "data", listener: (chunk: Buffer | Uint8Array) => void): unknown;
+  on(event: "end", listener: () => void): unknown;
+  on(event: "error", listener: (err: Error) => void): unknown;
+  on(event: "close", listener: () => void): unknown;
+};
+
+/**
+ * Wraps a Node `IncomingMessage`-like response stream in a pull-driven Web `ReadableStream`
+ * with explicit backpressure (`res.pause()` / `pull() { res.resume(); }`) and a hard raw-byte
+ * cap (`maxBytes + 1`, destroying the socket immediately once exceeded) so a fast server can
+ * never buffer unbounded memory.
+ */
+export function createBoundedResponseStream(
+  res: NodeResponseStreamLike,
+  maxBytes: number,
+  signal: AbortSignal,
+): ReadableStream<Uint8Array> {
+  // Allow +1 byte past `maxBytes` so downstream `readBoundedResponseBytes` can reliably detect
+  // truncation on exact-boundary payloads without buffering more than 1 extra byte.
+  const hardByteCap = Math.max(1, Math.floor(maxBytes) + 1);
+  let receivedBytes = 0;
+  let settled = false;
+  let truncatedByCap = false;
+
+  let onAbort: (() => void) | undefined;
+
+  return new ReadableStream<Uint8Array>(
+    {
+      start(controller) {
+        const abortHandler = () => {
+          if (settled) return;
+          settled = true;
+          res.destroy(new Error("Request aborted"));
+          try {
+            controller.error(new Error("Request aborted"));
+          } catch {
+            // Controller already closed/errored.
+          }
+        };
+        onAbort = abortHandler;
+        if (signal.aborted) {
+          abortHandler();
+          return;
+        }
+        signal.addEventListener("abort", abortHandler, { once: true });
+
+        res.on("data", (chunk: Buffer | Uint8Array) => {
+          if (settled) {
+            res.destroy();
+            return;
+          }
+          const bytes = chunk instanceof Uint8Array ? chunk : new Uint8Array(Buffer.from(chunk));
+          if (bytes.byteLength === 0) return;
+
+          const remaining = hardByteCap - receivedBytes;
+          if (remaining <= 0) {
+            truncatedByCap = true;
+            settled = true;
+            signal.removeEventListener("abort", abortHandler);
+            try {
+              controller.close();
+            } catch {
+              // Already closed.
+            }
+            res.destroy();
+            return;
+          }
+
+          const bounded = bytes.byteLength > remaining ? bytes.subarray(0, remaining) : bytes;
+          receivedBytes += bounded.byteLength;
+          try {
+            controller.enqueue(new Uint8Array(bounded));
+          } catch {
+            settled = true;
+            signal.removeEventListener("abort", abortHandler);
+            res.destroy();
+            return;
+          }
+
+          if (receivedBytes >= hardByteCap) {
+            truncatedByCap = true;
+            settled = true;
+            signal.removeEventListener("abort", abortHandler);
+            try {
+              controller.close();
+            } catch {
+              // Already closed.
+            }
+            res.destroy();
+            return;
+          }
+
+          if (controller.desiredSize !== null && controller.desiredSize <= 0) {
+            res.pause();
+          }
+        });
+
+        res.on("end", () => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener("abort", abortHandler);
+          try {
+            controller.close();
+          } catch {
+            // Already closed.
+          }
+        });
+
+        res.on("error", (err) => {
+          if (settled || truncatedByCap) return;
+          settled = true;
+          signal.removeEventListener("abort", abortHandler);
+          try {
+            controller.error(err);
+          } catch {
+            // Already errored/closed.
+          }
+        });
+
+        res.on("close", () => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener("abort", abortHandler);
+          try {
+            if (res.complete === false) {
+              controller.error(new Error("Response closed prematurely"));
+            } else {
+              controller.close();
+            }
+          } catch {
+            // Already closed/errored.
+          }
+        });
+
+        // Pause AFTER attaching the `data` listener: on real Node `IncomingMessage` streams,
+        // `res.on("data", ...)` switches the stream into flowing mode unless paused afterward.
+        res.pause();
+      },
+      pull() {
+        if (!settled) {
+          res.resume();
+        }
+      },
+      cancel() {
+        if (settled) return;
+        settled = true;
+        if (onAbort) signal.removeEventListener("abort", onAbort);
+        res.destroy();
+      },
+    },
+    new ByteLengthQueuingStrategy({ highWaterMark: Math.min(hardByteCap, 64 * 1024) }),
+  );
+}
+
 /**
  * Stateless, zero-cookie, pinned-IP HTTP/HTTPS request preserving TLS SNI and Host headers while
  * preventing DNS rebinding between DNS validation and socket connect.
@@ -721,6 +880,7 @@ function pinnedNodeFetch(
   resolvedIps: readonly string[],
   headers: Record<string, string>,
   signal: AbortSignal,
+  maxBytes: number,
 ): Promise<Response> {
   return new Promise<Response>((resolve, reject) => {
     if (signal.aborted) {
@@ -758,56 +918,15 @@ function pinnedNodeFetch(
           }
         }
         const status = res.statusCode ?? 500;
-        const body = new ReadableStream<Uint8Array>({
-          start(controller) {
-            const onAbort = () => {
-              res.destroy(new Error("Request aborted"));
-              try {
-                controller.error(new Error("Request aborted"));
-              } catch {
-                // Controller already closed/errored.
-              }
-            };
-            if (signal.aborted) {
-              onAbort();
-              return;
-            }
-            signal.addEventListener("abort", onAbort, { once: true });
-            res.on("data", (chunk: Buffer | Uint8Array) => {
-              try {
-                controller.enqueue(
-                  chunk instanceof Uint8Array
-                    ? new Uint8Array(chunk)
-                    : new Uint8Array(Buffer.from(chunk)),
-                );
-              } catch {
-                res.destroy();
-              }
-            });
-            res.on("end", () => {
-              signal.removeEventListener("abort", onAbort);
-              try {
-                controller.close();
-              } catch {
-                // Already closed.
-              }
-            });
-            res.on("error", (err) => {
-              signal.removeEventListener("abort", onAbort);
-              try {
-                controller.error(err);
-              } catch {
-                // Already errored/closed.
-              }
-            });
-          },
-          cancel() {
-            res.destroy();
-          },
-        });
         const nullBodyStatus = status === 204 || status === 205 || status === 304;
+        if (nullBodyStatus) {
+          res.destroy();
+          resolve(new Response(null, { status, headers: responseHeaders }));
+          return;
+        }
+        const body = createBoundedResponseStream(res, maxBytes, signal);
         resolve(
-          new Response(nullBodyStatus ? null : body, {
+          new Response(body, {
             status,
             headers: responseHeaders,
           }),
@@ -1254,7 +1373,7 @@ export function createPublicWebVerifyBinding(
         headers,
       });
     }
-    const response = await pinnedNodeFetch(url, resolvedIps, headers, signal);
+    const response = await pinnedNodeFetch(url, resolvedIps, headers, signal, maxResponseBytes);
     if (
       redirectMode === "error" &&
       (response.status === 301 ||
