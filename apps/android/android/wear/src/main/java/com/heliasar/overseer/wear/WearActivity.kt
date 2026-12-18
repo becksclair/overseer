@@ -1,11 +1,13 @@
 package com.heliasar.overseer.wear
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -13,10 +15,13 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.Lifecycle
 import androidx.wear.compose.foundation.pager.rememberPagerState
+import com.google.android.gms.tasks.Task
 import kotlinx.coroutines.launch
 
 class WearActivity : ComponentActivity() {
@@ -38,6 +43,11 @@ class WearActivity : ComponentActivity() {
     private var chatState by mutableStateOf(chat.ui)
     private var chatGeneration = 0
     private var viewingMessages = false
+
+    private val assistantLaunch = WearAssistantLaunchState()
+    private var returnToPrimaryPageToken by mutableIntStateOf(0)
+    private var returningToPrimaryPage = false
+    private var resumed = false
 
     private data class CallTarget(val nodeId: String, val id: String, val title: String)
     private var permissionTarget: CallTarget? = null
@@ -67,6 +77,7 @@ class WearActivity : ComponentActivity() {
                 }
             }
         } else {
+            assistantLaunch.clear()
             choosing = false
             notice = null
         }
@@ -80,6 +91,7 @@ class WearActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         choosing = savedInstanceState?.getBoolean("choosing") ?: false
+        handleLaunchIntent(intent, recreatedFromSavedState = savedInstanceState != null)
         setContent {
             val state = call
             val active = state != null && state.phase != WearCallService.Phase.IDLE
@@ -91,6 +103,18 @@ class WearActivity : ComponentActivity() {
             }
             val pagerState = rememberPagerState(pageCount = { 2 })
             val scope = rememberCoroutineScope()
+
+            LaunchedEffect(returnToPrimaryPageToken) {
+                if (returnToPrimaryPageToken > 0) {
+                    try {
+                        if (pagerState.currentPage != 0) {
+                            pagerState.scrollToPage(0)
+                        }
+                    } finally {
+                        returningToPrimaryPage = false
+                    }
+                }
+            }
 
             LaunchedEffect(pagerTarget?.id) {
                 if (pagerTarget == null && pagerState.currentPage != 0) {
@@ -110,6 +134,7 @@ class WearActivity : ComponentActivity() {
                     state != null && active -> WatchPager(
                         pagerState = pagerState,
                         onPageChanged = { page ->
+                            if (returningToPrimaryPage && page != 0) return@WatchPager
                             viewingMessages = page == 1
                             if (page == 1) ensureMessagesLoaded(state.nodeId, state.sessionId)
                         },
@@ -145,13 +170,15 @@ class WearActivity : ComponentActivity() {
                         WatchPager(
                             pagerState = pagerState,
                             onPageChanged = { page ->
+                                if (returningToPrimaryPage && page != 0) return@WatchPager
                                 viewingMessages = page == 1
+                                if (page != 0) assistantLaunch.clear()
                                 if (page == 1) ensureMessagesLoaded(node, thread.id)
                             },
                             primaryPage = { openMessages ->
                                 ReadyScreen(
                                     thread.title, notice, showPermissionSettings,
-                                    onChoose = { choosing = true; refresh() },
+                                    onChoose = { assistantLaunch.clear(); choosing = true; refresh() },
                                     onStart = ::requestCall,
                                     onSettings = {
                                         startActivity(
@@ -179,6 +206,11 @@ class WearActivity : ComponentActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleLaunchIntent(intent, recreatedFromSavedState = false)
+    }
+
     override fun onStart() {
         super.onStart()
         WearCallService.observe(callListener)
@@ -198,7 +230,25 @@ class WearActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        resumed = true
+        if (assistantLaunch.isPending() && call?.phase == WearCallService.Phase.IDLE &&
+            currentTarget() == null && !loading) {
+            refresh()
+        }
+        maybeStartAssistantCall(requireLifecycleResumed = false)
+    }
+
+    override fun onPause() {
+        resumed = false
+        assistantLaunch.clear()
+        super.onPause()
+    }
+
     override fun onStop() {
+        assistantLaunch.clear()
+        returningToPrimaryPage = false
         WearCallService.removeListener(callListener)
         WearCallService.removeMessageListener(messageListener)
         loading = false
@@ -222,8 +272,7 @@ class WearActivity : ComponentActivity() {
         catalogError = null
         pageError = null
         val generation = ++requestGeneration
-        val page = if (cursor.isEmpty()) WearPhone.threads(this)
-            else WearPhone.threads(this, checkNotNull(phoneNode), cursor)
+        val page = threadsLoader(this, phoneNode, cursor)
         page.addOnCompleteListener { task ->
             if (generation != requestGeneration) return@addOnCompleteListener
             loading = false
@@ -257,6 +306,7 @@ class WearActivity : ComponentActivity() {
                     pageError = message
                 }
             }
+            if (resumed) maybeStartAssistantCall(requireLifecycleResumed = true)
         }
     }
 
@@ -311,6 +361,7 @@ class WearActivity : ComponentActivity() {
     }
 
     private fun requestCall() {
+        assistantLaunch.clear()
         val target = currentTarget() ?: return
         if (call?.phase != WearCallService.Phase.IDLE) return
         val needed = mutableListOf<String>()
@@ -336,6 +387,80 @@ class WearActivity : ComponentActivity() {
         notice = null
         showPermissionSettings = false
         preferences.edit().putString(target.nodeId, target.id).apply()
-        WearCallService.start(this, target.nodeId, target.id, target.title)
+        callStarter(this, target.nodeId, target.id, target.title)
+    }
+
+    private fun handleLaunchIntent(intent: Intent?, recreatedFromSavedState: Boolean) {
+        val action = intent?.action
+        val fromHistory = intent != null && (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
+        val now = SystemClock.elapsedRealtime()
+        val isHandoff = action == WearAssistantHandoff.ACTION_HANDOFF
+        val unlockedAndInteractive = WearAssistantHandoff.isUnlockedAndInteractive(this)
+        val verifiedHandoff = isHandoff && !fromHistory && !recreatedFromSavedState && unlockedAndInteractive &&
+            WearAssistantHandoff.store.claim(intent.getStringExtra(WearAssistantHandoff.EXTRA_TOKEN), now)
+        val accepted = assistantLaunch.recordIntent(
+            action = action,
+            launchedFromHistory = fromHistory,
+            recreatedFromSavedState = recreatedFromSavedState,
+            verifiedSessionHandoff = verifiedHandoff,
+            unlockedAndInteractive = unlockedAndInteractive,
+            nowMs = now,
+        )
+        if (accepted && (verifiedHandoff || WearAssistantHandoff.isDirectActivityAssistAuthorized(this))) {
+            choosing = false
+            viewingMessages = false
+            returningToPrimaryPage = true
+            returnToPrimaryPageToken++
+        }
+        if (isHandoff || WearAssistantLaunchState.isAssistantAction(action)) {
+            setIntent(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER))
+        } else if (intent != null) {
+            setIntent(intent)
+        }
+    }
+
+    private fun maybeStartAssistantCall(requireLifecycleResumed: Boolean) {
+        if (!assistantLaunch.isPending()) return
+        val target = currentTarget()
+        val callActive = call?.phase != WearCallService.Phase.IDLE
+        val decision = assistantLaunch.evaluate(
+            hasTarget = target != null && !choosing,
+            loadingTarget = loading,
+            callActive = callActive,
+            preconditions = {
+                val unlockedAndInteractive = WearAssistantHandoff.isUnlockedAndInteractive(this)
+                WearAssistantLaunchState.Preconditions(
+                    resumed = resumed && (!requireLifecycleResumed || lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)),
+                    unlocked = unlockedAndInteractive,
+                    interactive = unlockedAndInteractive,
+                    microphoneGranted = hasPermission(Manifest.permission.RECORD_AUDIO),
+                    assistantAuthorized = WearAssistantHandoff.isDirectActivityAssistAuthorized(this),
+                )
+            },
+            nowMs = SystemClock.elapsedRealtime(),
+        )
+        when (decision) {
+            WearAssistantLaunchState.Decision.START_CALL -> if (target != null) start(target)
+            WearAssistantLaunchState.Decision.MISSING_MICROPHONE -> notice = getString(R.string.mic_required)
+            WearAssistantLaunchState.Decision.WAIT_FOR_TARGET,
+            WearAssistantLaunchState.Decision.NONE,
+            WearAssistantLaunchState.Decision.BLOCKED -> Unit
+        }
+    }
+
+    internal companion object {
+        private val defaultThreadsLoader: (Context, String?, String) -> Task<WearPhone.ThreadList> =
+            { context, nodeId, cursor ->
+                if (cursor.isEmpty()) WearPhone.threads(context)
+                else WearPhone.threads(context, checkNotNull(nodeId), cursor)
+            }
+
+        internal var threadsLoader: (Context, String?, String) -> Task<WearPhone.ThreadList> = defaultThreadsLoader
+        internal var callStarter: (Context, String, String, String) -> Unit = WearCallService::start
+
+        internal fun resetTestHooks() {
+            threadsLoader = defaultThreadsLoader
+            callStarter = WearCallService::start
+        }
     }
 }
