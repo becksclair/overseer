@@ -4735,6 +4735,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       ephemeralReplay = false,
       allowVoicePlugins = false,
       phoneTrust?: ExternalPhoneBindOptions,
+      bindOptions?: { skipDeferredWrap?: boolean },
     ): OperatorToolBinding | undefined {
       const { sessionId, dispatchId } = expected;
       const scopeKey = daemonToolScopeKey(expected);
@@ -5491,7 +5492,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ? bindBrainEvidence(ledger.database, expected, registry, localBrainCurrent)
           : registry;
       const wrappedBinding =
-        options.deferredTools && !ephemeralReplay && !lookup
+        options.deferredTools && !ephemeralReplay && !lookup && !bindOptions?.skipDeferredWrap
           ? options.deferredTools.wrap(finalBinding, {
               sessionId,
               threadGeneration: expected.threadGeneration,

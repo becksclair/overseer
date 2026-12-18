@@ -1,5 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { createToolIntentJudge, TOOL_INTENT_LIMITS, type ToolIntentJudge } from "./index.ts";
+import {
+  createDecisionsClassifier,
+  createToolIntentJudge,
+  TOOL_INTENT_LIMITS,
+  type ToolIntentJudge,
+} from "./index.ts";
 
 const answering = (answers: unknown[], status = 200) => {
   const bodies: unknown[] = [];
@@ -301,5 +306,63 @@ describe("createToolIntentJudge", () => {
     } finally {
       AbortSignal.timeout = originalTimeout;
     }
+  });
+});
+
+describe("createDecisionsClassifier hangup routing", () => {
+  test("offers hangup only when allowHangup is true and gates it on confidence", async () => {
+    const high = answering([{ choice: "hangup", confidence: 0.85 }]);
+    const classifyHigh = createDecisionsClassifier({ apiKey: "dummy-key", fetch: high.fetcher });
+    expect(
+      await classifyHigh({
+        dialogue: [{ role: "user", text: "eh, cuelga, pero cuelga mujer" }],
+        allowHangup: true,
+      }),
+    ).toBe("hangup");
+    const highBody = high.bodies[0] as {
+      questions: Array<{ choices: Array<{ value: string }> }>;
+    };
+    expect(highBody.questions[0]!.choices.map((c) => c.value)).toContain("hangup");
+
+    const low = answering([{ choice: "hangup", confidence: 0.52 }]);
+    const classifyLow = createDecisionsClassifier({ apiKey: "dummy-key", fetch: low.fetcher });
+    expect(
+      await classifyLow({
+        dialogue: [{ role: "user", text: "¿No tienes la herramienta para colgar la llamada?" }],
+        allowHangup: true,
+      }),
+    ).toBe("unsure");
+
+    const disabled = answering([{ choice: "none", confidence: 0.9 }]);
+    const classifyDisabled = createDecisionsClassifier({
+      apiKey: "dummy-key",
+      fetch: disabled.fetcher,
+    });
+    expect(
+      await classifyDisabled({
+        dialogue: [{ role: "user", text: "hang up" }],
+      }),
+    ).toBe("none");
+    const disabledBody = disabled.bodies[0] as {
+      questions: Array<{ choices: Array<{ value: string }> }>;
+    };
+    expect(disabledBody.questions[0]!.choices.map((c) => c.value)).not.toContain("hangup");
+
+    const desktop = answering([{ choice: "hangup", confidence: 0.91 }]);
+    const classifyDesktop = createDecisionsClassifier({
+      apiKey: "dummy-key",
+      fetch: desktop.fetcher,
+    });
+    expect(
+      await classifyDesktop({
+        dialogue: [{ role: "user", text: "Alright, hang up now please" }],
+        allowHangup: true,
+        desktopMode: "on",
+      }),
+    ).toBe("hangup");
+    const desktopBody = desktop.bodies[0] as {
+      questions: Array<{ choices: Array<{ value: string }> }>;
+    };
+    expect(desktopBody.questions[0]!.choices.map((c) => c.value)).toContain("hangup");
   });
 });

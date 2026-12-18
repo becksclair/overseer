@@ -59,6 +59,8 @@ test.each([
   ["tool", "tool"],
   ["tool.start", "tool"],
   ["tools.bound", "tool"],
+  ["voice_call.tool", "tool"],
+  ["phone_call.tool", "tool"],
   ["desktop.click", "desktop"],
   ["DESKTOP_EXPIRED", "desktop"],
   ["brain.run_start", "brain"],

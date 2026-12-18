@@ -77,6 +77,12 @@ export type AnalysisSessionStateSnapshot = {
     callDurationFormatted?: string;
   };
   availableReplayTools: string[];
+  boundSessionTools?: string[];
+  voiceCallControls?: {
+    endVoiceCallBoundOnOperator: boolean;
+    gatewayHangupRoutingEnabled: boolean;
+    spokenFarewellClientActive: boolean;
+  };
   voiceTriggers?: LiveAnalysisVoiceTriggersSnapshot;
 };
 
@@ -215,7 +221,7 @@ const inspectWorkGraphTool = {
 const inspectSessionStateTool = {
   name: "inspect_session_state",
   description:
-    "Read the current session state snapshot: analysis mode, voiceTriggers (configured assistant name, enter/exit phrases, split-address window, and recent hit/near-miss evaluations), desktop access, camera status, tasks, and available replay tools.",
+    "Read the current session state snapshot: analysis mode, voiceTriggers (configured assistant name, enter/exit phrases, split-address window, and recent hit/near-miss evaluations), desktop access, camera status, tasks, boundSessionTools (all tools bound for normal voice/operator turns, including mutating and call-control tools such as end_voice_call), voiceCallControls, and availableReplayTools (the read-only subset safe to run via replay_tool in Analysis Mode).",
   inputSchema: sessionStateArgs,
   validateRawArguments: true as const,
 };
