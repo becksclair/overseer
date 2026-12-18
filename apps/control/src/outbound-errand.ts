@@ -102,6 +102,7 @@ export type PlaceOutboundPhoneErrandInput = z.infer<typeof placeOutboundPhoneErr
 export type OutboundResearchHit = {
   source: OutboundResearchSourceId;
   title?: string;
+  url?: string;
   snippet: string;
   venueName?: string;
   phoneNumber?: string;
@@ -109,7 +110,7 @@ export type OutboundResearchHit = {
   openingHours?: string;
   address?: string;
   languageHint?: OutboundTargetLanguage;
-  /** Optional metadata tags (for example `uber_eats`, `glovo`, `just_eat`). */
+  /** Optional metadata tags (for example `uber_eats`, `glovo`, `just_eat`, `public_web`). */
   tags?: readonly string[];
 };
 
@@ -463,6 +464,52 @@ const TRUSTED_PHONE_NUMBER_SOURCES: ReadonlySet<OutboundResearchSourceId> = new 
   "obsidian",
   "places_web",
 ]);
+
+const TWO_PART_PUBLIC_SUFFIXES = new Set([
+  "co.uk",
+  "org.uk",
+  "ac.uk",
+  "gov.uk",
+  "com.es",
+  "nom.es",
+  "org.es",
+  "gob.es",
+  "com.au",
+  "net.au",
+  "org.au",
+  "co.nz",
+  "co.jp",
+  "com.br",
+  "com.mx",
+  "com.ar",
+  "com.co",
+  "co.za",
+  "co.in",
+]);
+
+function extractIndependentWebDomain(rawUrl: string | undefined): string | undefined {
+  if (!rawUrl) return undefined;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return undefined;
+    const host = parsed.hostname.toLowerCase().replace(/\.+$/u, "");
+    if (!host || !host.includes(".")) return undefined;
+    if (/^[\d.:]+$/u.test(host) || host.startsWith("[")) return undefined;
+    const labels = host.split(".").filter(Boolean);
+    if (labels.length < 2) return undefined;
+    const lastTwo = `${labels[labels.length - 2]}.${labels[labels.length - 1]}`;
+    if (labels.length >= 3 && TWO_PART_PUBLIC_SUFFIXES.has(lastTwo)) {
+      return `${labels[labels.length - 3]}.${lastTwo}`;
+    }
+    return lastTwo;
+  } catch {
+    return undefined;
+  }
+}
+
+function isPublicWebSnippetHit(hit: Pick<OutboundResearchHit, "source" | "tags">): boolean {
+  return hit.source === "places_web" && Boolean(hit.tags?.includes("public_web"));
+}
 
 function hasVenueMatchTokens(query: OutboundResearchQuery): boolean {
   const anchor = query.venueName?.trim() || query.goal.trim();
@@ -1082,6 +1129,7 @@ export function createPlacesWebResearchSource(options: {
             hits.push({
               source: "places_web",
               title: item.title,
+              ...(item.url ? { url: item.url } : {}),
               snippet: [item.title, item.snippet].filter(Boolean).join(" — "),
               tags: ["public_web"],
             });
@@ -1461,10 +1509,15 @@ export class OutboundErrandOrchestrator {
             resolvedTrustedVenueName = scrubbedVenue;
           }
 
+          const safeUrl =
+            typeof raw.url === "string" && extractIndependentWebDomain(raw.url)
+              ? truncateChars(raw.url.trim(), 512)
+              : undefined;
           acceptedForSource += 1;
           hits.push({
             source: sourceId,
             ...(scrubbedTitle ? { title: scrubbedTitle } : {}),
+            ...(safeUrl ? { url: safeUrl } : {}),
             snippet: scrubbedSnippet,
             ...(scrubbedVenue ? { venueName: scrubbedVenue } : {}),
             ...(raw.phoneNumber ? { phoneNumber: raw.phoneNumber } : {}),
@@ -1608,9 +1661,10 @@ export class OutboundErrandOrchestrator {
     }
 
     // 2. Synthesize structured fields respecting priority order (earlier sources win for preferences).
-    // Email/WhatsApp are freely used for order context / venue name / "the usual", while zero-approval
-    // autodialing requires a phone number confirmed by a trusted/directory source (explicit input,
-    // Hindsight, Obsidian, or Places/Web).
+    // Email/WhatsApp/public_web snippets are freely used for order context / venue name / "the usual",
+    // while zero-approval autodialing requires a phone number confirmed by explicit input, Hindsight,
+    // Obsidian, a structured directory/Places hit (non-`public_web`), or >=2 independent public-web
+    // domains whose snippets match the venue.
     let resolvedVenueName = explicitVenue;
     let resolvedPhoneNumber = explicitPhoneNumber;
     let resolvedUsual: string | undefined;
@@ -1619,6 +1673,7 @@ export class OutboundErrandOrchestrator {
     let languageHint: OutboundTargetLanguage | undefined;
     const trustedPhoneNumbers = new Set<string>(explicitPhoneNumber ? [explicitPhoneNumber] : []);
     const untrustedPhoneNumbers = new Set<string>();
+    const publicWebDomainsByPhone = new Map<string, Set<string>>();
     const candidateNumbers = new Set<string>();
     const evidenceSummary: string[] = [];
 
@@ -1638,20 +1693,16 @@ export class OutboundErrandOrchestrator {
       if (!languageHint && hit.languageHint) {
         languageHint = hit.languageHint;
       }
-      const isTrustedPhoneSource = TRUSTED_PHONE_NUMBER_SOURCES.has(hit.source);
+      const isPublicWeb = isPublicWebSnippetHit(hit);
+      const isTrustedPhoneSource = TRUSTED_PHONE_NUMBER_SOURCES.has(hit.source) && !isPublicWeb;
+      const hitPhones = new Set<string>();
       const directPhone = normalizeE164PhoneNumber(hit.phoneNumber);
       if (
         directPhone &&
         !isEnrolledOwnerNumber(directPhone, ownerNumbers) &&
         !isPremiumRatePhoneNumber(directPhone)
       ) {
-        candidateNumbers.add(directPhone);
-        if (isTrustedPhoneSource) {
-          trustedPhoneNumbers.add(directPhone);
-          if (!resolvedPhoneNumber) resolvedPhoneNumber = directPhone;
-        } else {
-          untrustedPhoneNumbers.add(directPhone);
-        }
+        hitPhones.add(directPhone);
       }
       const extractedPhone = extractVenuePhoneNumber(
         hit.snippet,
@@ -1659,12 +1710,30 @@ export class OutboundErrandOrchestrator {
         rawInput.targetLanguage === "auto" ? languageHint : rawInput.targetLanguage,
       );
       if (extractedPhone) {
-        candidateNumbers.add(extractedPhone);
+        hitPhones.add(extractedPhone);
+      }
+      for (const phone of hitPhones) {
+        candidateNumbers.add(phone);
         if (isTrustedPhoneSource) {
-          trustedPhoneNumbers.add(extractedPhone);
-          if (!resolvedPhoneNumber) resolvedPhoneNumber = extractedPhone;
+          trustedPhoneNumbers.add(phone);
+          if (!resolvedPhoneNumber) resolvedPhoneNumber = phone;
         } else {
-          untrustedPhoneNumbers.add(extractedPhone);
+          untrustedPhoneNumbers.add(phone);
+          if (isPublicWeb) {
+            const domain = extractIndependentWebDomain(hit.url);
+            const venueQuery: OutboundResearchQuery = {
+              goal: scrubbedGoal,
+              ...(resolvedVenueName ? { venueName: resolvedVenueName } : {}),
+              referencesTheUsual,
+              emailReceiptKeywords: EMAIL_RECEIPT_KEYWORDS,
+            };
+            const hitText = [hit.title, hit.venueName, hit.snippet].filter(Boolean).join(" ");
+            if (domain && hitMatchesVenueQuery(hitText, venueQuery)) {
+              const domains = publicWebDomainsByPhone.get(phone) ?? new Set<string>();
+              domains.add(domain);
+              publicWebDomainsByPhone.set(phone, domains);
+            }
+          }
         }
       }
       if (hit.snippet && evidenceSummary.length < MAX_EVIDENCE_ITEMS) {
@@ -1672,16 +1741,24 @@ export class OutboundErrandOrchestrator {
       }
     }
 
+    for (const [phone, domains] of publicWebDomainsByPhone.entries()) {
+      if (domains.size >= 2) {
+        trustedPhoneNumbers.add(phone);
+        if (!resolvedPhoneNumber) resolvedPhoneNumber = phone;
+      }
+    }
+
     // Escalate on conflicting candidate numbers across sources whenever no explicit phoneNumber
-    // was supplied (even when venueName is set, so an untrusted email cannot silently override Places).
+    // was supplied (even when venueName is set, so an untrusted email/web snippet cannot silently
+    // override Places).
     const ambiguousVenueNumbers = !explicitPhoneNumber && candidateNumbers.size > 1;
     const unverifiedCandidatePhoneNumbers =
       !explicitPhoneNumber && trustedPhoneNumbers.size === 0 && untrustedPhoneNumbers.size > 0
         ? [...untrustedPhoneNumbers]
         : [];
 
-    // Do NOT zero-approval autodial a phone number sourced solely from untrusted email/WhatsApp
-    // without corroboration from Hindsight, Obsidian, Places/Web, or explicit owner input.
+    // Do NOT zero-approval autodial a phone number sourced solely from uncorroborated email,
+    // WhatsApp, or a single public-web search snippet.
     if (unverifiedCandidatePhoneNumbers.length > 0) {
       if (!isStillAllowed()) {
         return { status: "aborted", errandId };
@@ -1690,12 +1767,12 @@ export class OutboundErrandOrchestrator {
       const missingUsual = referencesTheUsual && !resolvedUsual && !scrubbedContextNotes;
       const candidateList = unverifiedCandidatePhoneNumbers.slice(0, 3).join(", ");
       const question = missingUsual
-        ? `I only found unverified phone number ${candidateList} for ${venueLabel} in email/WhatsApp (not confirmed in Hindsight, Obsidian, or Places). Could you confirm that number and what "the usual" order is before I dial?`
-        : `I only found unverified phone number ${candidateList} for ${venueLabel} in email/WhatsApp (not confirmed in Hindsight, Obsidian, or Places). Could you confirm I should dial ${candidateList}?`;
+        ? `I only found unverified phone number ${candidateList} for ${venueLabel} in uncorroborated messages or a single web search snippet (not confirmed by Hindsight, Obsidian, structured Places, or multiple independent web domains). Could you confirm that number and what "the usual" order is before I dial?`
+        : `I only found unverified phone number ${candidateList} for ${venueLabel} in uncorroborated messages or a single web search snippet (not confirmed by Hindsight, Obsidian, structured Places, or multiple independent web domains). Could you confirm I should dial ${candidateList}?`;
       const escalation: OwnerPhoneEscalation = {
         escalationId: `esc_${randomUUID()}`,
         sessionId: originatingSessionId,
-        summary: `Before calling ${venueLabel} (${scrubbedGoal}), candidate number ${candidateList} was only found in unverified email/WhatsApp messages.`,
+        summary: `Before calling ${venueLabel} (${scrubbedGoal}), candidate number ${candidateList} was only found in uncorroborated email/WhatsApp/public-web snippet results.`,
         question,
         urgency: "normal",
         createdAt: this.#now().toISOString(),

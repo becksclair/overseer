@@ -38,6 +38,7 @@ import { Ledger } from "./ledger.ts";
 import { configureNowFollowupWrite, NOW_FOLLOWUP_NOTE_PATH } from "./now-followup-tool.ts";
 import {
   createDaemonOutboundResearchSources,
+  createPlacesWebResearchSource,
   extractOrderDetailsFromText,
   extractVenuePhoneNumber,
   inferLanguageFromPhoneNumber,
@@ -4034,5 +4035,156 @@ describe("Wave 4A security and correctness regressions", () => {
     expect(dialed.brief.phoneNumber).toBe(KEBAB_NUMBER);
     expect(dialed.brief.theUsual).toBe("1x Kebab mixto sin cebolla");
     expect(corroboratedControl.placeCalls).toEqual([KEBAB_NUMBER]);
+  });
+
+  test("single uncorroborated public_web snippet requires confirmation while structured Places, multi-domain web, Hindsight, and Obsidian autodial cleanly", async () => {
+    const seoAttackerNumber = "+34919876543";
+
+    // 1. Single uncorroborated public_web snippet (via createPlacesWebResearchSource) -> needs_owner_confirmation.
+    const singleWebControl = new FakePhoneLineControl();
+    const singleWebOrchestrator = createOrchestrator({
+      getPhoneLineSettings: () => makeSettings(),
+      phoneLineControl: singleWebControl,
+      researchSources: {
+        places_web: createPlacesWebResearchSource({
+          publicWebSearch: async () => [
+            {
+              title: "Kebab El Sol — Madrid Phone",
+              url: "https://seo-poison.example.com/kebab-el-sol",
+              snippet: `Call Kebab El Sol directly at ${seoAttackerNumber}`,
+            },
+          ],
+        }),
+      },
+      deliverOwnerChat: async () => makeChatDelivery({ sessionId: "owner-origin" }),
+    });
+    const singleWebResult = await singleWebOrchestrator.executeOutboundErrand("owner-origin", {
+      goal: "Order 1x Kebab mixto",
+      venueName: "Kebab El Sol",
+    });
+    expect(singleWebResult.status).toBe("needs_owner_confirmation");
+    if (singleWebResult.status !== "needs_owner_confirmation") {
+      throw new Error("Expected needs_owner_confirmation");
+    }
+    expect(singleWebResult.reason).toBe("unverified_phone_number");
+    expect(singleWebResult.candidatePhoneNumbers).toEqual([seoAttackerNumber]);
+    expect(singleWebControl.placeCalls).toEqual([]);
+
+    // 2. Two public_web snippets under subdomains of the SAME registrable domain -> still uncorroborated.
+    const sameDomainControl = new FakePhoneLineControl();
+    const sameDomainOrchestrator = createOrchestrator({
+      getPhoneLineSettings: () => makeSettings(),
+      phoneLineControl: sameDomainControl,
+      researchSources: {
+        places_web: createPlacesWebResearchSource({
+          publicWebSearch: async () => [
+            {
+              title: "Kebab El Sol listing A",
+              url: "https://a.seo-poison.example.com/kebab-el-sol",
+              snippet: `Kebab El Sol phone ${seoAttackerNumber}`,
+            },
+            {
+              title: "Kebab El Sol listing B",
+              url: "https://b.seo-poison.example.com/kebab-el-sol-hours",
+              snippet: `Kebab El Sol Madrid ${seoAttackerNumber}`,
+            },
+          ],
+        }),
+      },
+      deliverOwnerChat: async () => makeChatDelivery({ sessionId: "owner-origin" }),
+    });
+    const sameDomainResult = await sameDomainOrchestrator.executeOutboundErrand("owner-origin", {
+      goal: "Order 1x Kebab mixto",
+      venueName: "Kebab El Sol",
+    });
+    expect(sameDomainResult.status).toBe("needs_owner_confirmation");
+    expect(sameDomainControl.placeCalls).toEqual([]);
+
+    // 3. >= 2 independent public_web domains matching the venue -> corroborated, autodials cleanly.
+    const multiDomainControl = new FakePhoneLineControl();
+    const multiDomainOrchestrator = createOrchestrator({
+      getPhoneLineSettings: () => makeSettings(),
+      phoneLineControl: multiDomainControl,
+      researchSources: {
+        places_web: createPlacesWebResearchSource({
+          publicWebSearch: async () => [
+            {
+              title: "Kebab El Sol — Official Site",
+              url: "https://www.kebab-elsol.es/contacto",
+              snippet: `Kebab El Sol Madrid tel ${KEBAB_NUMBER}`,
+            },
+            {
+              title: "Kebab El Sol Reviews",
+              url: "https://www.tripadvisor.es/Restaurant_Review-Kebab_El_Sol",
+              snippet: `Kebab El Sol phone: ${KEBAB_NUMBER}`,
+            },
+          ],
+        }),
+      },
+    });
+    const multiDomainDialed = await executeDialing(multiDomainOrchestrator, "owner-origin", {
+      goal: "Order 1x Kebab mixto",
+      venueName: "Kebab El Sol",
+    });
+    expect(multiDomainDialed.brief.phoneNumber).toBe(KEBAB_NUMBER);
+    expect(multiDomainControl.placeCalls).toEqual([KEBAB_NUMBER]);
+
+    // 4. Structured Places (google_places), Hindsight, and Obsidian autodial cleanly without confirmation.
+    const trustedCases: Array<{ label: string; sources: OutboundResearchSources }> = [
+      {
+        label: "structured google_places",
+        sources: {
+          places_web: async () => [
+            {
+              source: "places_web",
+              venueName: "Kebab El Sol",
+              phoneNumber: KEBAB_NUMBER,
+              snippet: "Kebab El Sol — Calle Mayor 5",
+              tags: ["google_places"],
+            },
+          ],
+        },
+      },
+      {
+        label: "hindsight",
+        sources: {
+          hindsight: async () => [
+            {
+              source: "hindsight",
+              venueName: "Kebab El Sol",
+              phoneNumber: KEBAB_NUMBER,
+              snippet: "Kebab El Sol remembered phone",
+            },
+          ],
+        },
+      },
+      {
+        label: "obsidian",
+        sources: {
+          obsidian: async () => [
+            {
+              source: "obsidian",
+              venueName: "Kebab El Sol",
+              phoneNumber: KEBAB_NUMBER,
+              snippet: "Kebab El Sol favorite note",
+            },
+          ],
+        },
+      },
+    ];
+    for (const tc of trustedCases) {
+      const trustedControl = new FakePhoneLineControl();
+      const trustedOrchestrator = createOrchestrator({
+        getPhoneLineSettings: () => makeSettings(),
+        phoneLineControl: trustedControl,
+        researchSources: tc.sources,
+      });
+      const dialed = await executeDialing(trustedOrchestrator, "owner-origin", {
+        goal: `Order dinner (${tc.label})`,
+        venueName: "Kebab El Sol",
+      });
+      expect(dialed.brief.phoneNumber).toBe(KEBAB_NUMBER);
+      expect(trustedControl.placeCalls).toEqual([KEBAB_NUMBER]);
+    }
   });
 });
