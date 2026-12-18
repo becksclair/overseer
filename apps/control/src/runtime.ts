@@ -60,6 +60,8 @@ import {
   type DisplayAsset,
   type GeminiControlClientMessage,
   type GeminiControlServerMessage,
+  type PhoneAuthState,
+  type PhoneCallDirection,
   type TrustTier,
   type VoiceLocale,
   type VoiceSettings,
@@ -164,6 +166,7 @@ import {
 } from "./learning/native-review.ts";
 import type { ExternalPhoneBindOptions } from "./external-phone-policy.ts";
 import {
+  createPhoneTrustGate,
   redactLockedPhoneTranscriptSync,
   shouldExcludePhoneTurnFromHindsight,
   type PhoneTrustGate,
@@ -1334,6 +1337,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     args: unknown,
     toolCallId: string,
   ): Promise<unknown> => {
+    if (name === sendDtmfToolName && sessionAuthState(sessionId) === "owner_locked") {
+      return {
+        kind: "denied",
+        reason:
+          "DTMF tones are blocked while the phone session is locked awaiting owner verification.",
+      };
+    }
     // The shared binding owns session scope, idempotent end-after-hangup, and active-call checks.
     const binding = phoneCallBindingForConnection(sessionId, connection);
     if (!binding) {
@@ -1354,27 +1364,131 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     gate: PhoneTrustGate;
     phoneBindings?: readonly (OperatorToolBinding | undefined)[];
     allowOwnerEscalation?: boolean;
+    /** True when created automatically from a `phone_call` session rather than manually registered. */
+    autoAttached?: boolean;
+    /** True once an auto-attached gate has been initialized with explicit caller/direction metadata. */
+    hasExplicitCallerMeta?: boolean;
+  };
+  type PhoneCallBootstrapMeta = {
+    callerNumber?: string | null;
+    callDirection?: PhoneCallDirection;
   };
   const phoneTrustSessions = new Map<string, RegisteredPhoneTrustSession>();
   const phoneTurnQueues = new Map<string, Promise<unknown>>();
-  const sessionTrustTier = (sessionId: string): TrustTier =>
-    phoneTrustSessions.get(sessionId)?.gate.trustTier ?? DEFAULT_TRUST_TIER;
+  const hasExplicitCallerMeta = (meta?: PhoneCallBootstrapMeta): boolean =>
+    meta?.callerNumber !== undefined || meta?.callDirection !== undefined;
+  const sessionTrustTier = (sessionId: string): TrustTier => {
+    const registered = phoneTrustSessions.get(sessionId);
+    if (registered) return registered.gate.trustTier;
+    // Fail closed: any session marked as a SkyPhone phone_call without a registered gate MUST
+    // remain `external_phone` and NEVER default to `"owner"`.
+    if (isPhoneCallSessionId(sessionId)) return "external_phone";
+    return DEFAULT_TRUST_TIER;
+  };
+  const sessionAuthState = (sessionId: string): PhoneAuthState | undefined => {
+    const registered = phoneTrustSessions.get(sessionId);
+    if (registered) return registered.gate.authState;
+    if (isPhoneCallSessionId(sessionId)) return "external_public";
+    return undefined;
+  };
+  const buildAutoPhoneTrustGate = async (
+    sessionId: string,
+    meta?: PhoneCallBootstrapMeta,
+  ): Promise<PhoneTrustGate> => {
+    const phoneLine = ledger.phoneLineSettings();
+    const verifier = options.phoneLinePassphrase ?? service.phoneLinePassphrase;
+    // Outbound calls always reach third-party callees and never authenticate the remote party as owner.
+    const effectiveCallerId =
+      meta?.callDirection === "outbound" ? null : (meta?.callerNumber ?? null);
+    return await createPhoneTrustGate({
+      callId: `phone-call:${sessionId}:${crypto.randomUUID()}`,
+      callerId: effectiveCallerId,
+      ownerPhoneNumbers: phoneLine.ownerPhoneNumbers,
+      ownerNumberTestBypass: phoneLine.ownerNumberTestBypass,
+      verifier,
+      onAuthUpgrade: (event) => note("phone_trust.upgrade", event),
+      onLockout: (event) => note("phone_trust.lockout", event),
+    });
+  };
+  const installAutoPhoneTrustGate = (
+    sessionId: string,
+    gate: PhoneTrustGate,
+    meta?: PhoneCallBootstrapMeta,
+  ): void => {
+    const existing = phoneTrustSessions.get(sessionId);
+    if (existing && !existing.autoAttached) {
+      // Never overwrite a manually registered gate (e.g. caller/test injected gate with custom bindings).
+      return;
+    }
+    const nextHasMeta = hasExplicitCallerMeta(meta);
+    if (existing?.autoAttached) {
+      // Once initialized with caller metadata (or unlocked), never reset attempt/lockout state mid-call.
+      if (existing.gate.authState === "owner_unlocked") return;
+      if (existing.hasExplicitCallerMeta || !nextHasMeta) return;
+    }
+    phoneTrustSessions.set(sessionId, {
+      gate,
+      autoAttached: true,
+      hasExplicitCallerMeta: nextHasMeta,
+    });
+  };
+  const ensureAutoPhoneTrustGate = async (
+    sessionId: string,
+    meta?: PhoneCallBootstrapMeta,
+  ): Promise<void> => {
+    const existing = phoneTrustSessions.get(sessionId);
+    if (existing && !existing.autoAttached) return;
+    const nextHasMeta = hasExplicitCallerMeta(meta);
+    if (existing?.autoAttached) {
+      if (existing.gate.authState === "owner_unlocked") return;
+      if (existing.hasExplicitCallerMeta || !nextHasMeta) return;
+    }
+    const gate = await buildAutoPhoneTrustGate(sessionId, meta);
+    installAutoPhoneTrustGate(sessionId, gate, meta);
+  };
+  const clearAutoPhoneTrustGate = (sessionId: string): void => {
+    const existing = phoneTrustSessions.get(sessionId);
+    if (existing?.autoAttached) {
+      phoneTrustSessions.delete(sessionId);
+      phoneTurnQueues.delete(sessionId);
+    }
+  };
+  const readLiveExternalPhoneContext =
+    (sessionId: string): ExternalPhoneBindOptions["currentContext"] =>
+    () => {
+      const live = phoneTrustSessions.get(sessionId);
+      if (live) {
+        return live.gate.policyContext(
+          live.allowOwnerEscalation === true ? { allowOwnerEscalation: true } : undefined,
+        );
+      }
+      if (isPhoneCallSessionId(sessionId)) {
+        return { trustTier: "external_phone", authState: "external_public" };
+      }
+      return { trustTier: "owner" };
+    };
   const externalPhoneBindOptions = (sessionId: string): ExternalPhoneBindOptions | undefined => {
     const entry = phoneTrustSessions.get(sessionId);
-    if (!entry) return undefined;
-    const ctx = entry.gate.policyContext(
-      entry.allowOwnerEscalation === true ? { allowOwnerEscalation: true } : undefined,
-    );
-    return {
-      trustTier: ctx.trustTier,
-      authState: ctx.authState,
-      ...(entry.allowOwnerEscalation === true ? { allowOwnerEscalation: true } : {}),
-      currentContext: () =>
-        entry.gate.policyContext(
-          entry.allowOwnerEscalation === true ? { allowOwnerEscalation: true } : undefined,
-        ),
-      ...(entry.phoneBindings ? { phoneBindings: entry.phoneBindings } : {}),
-    };
+    if (entry) {
+      const ctx = entry.gate.policyContext(
+        entry.allowOwnerEscalation === true ? { allowOwnerEscalation: true } : undefined,
+      );
+      return {
+        trustTier: ctx.trustTier,
+        authState: ctx.authState,
+        ...(entry.allowOwnerEscalation === true ? { allowOwnerEscalation: true } : {}),
+        currentContext: readLiveExternalPhoneContext(sessionId),
+        ...(entry.phoneBindings ? { phoneBindings: entry.phoneBindings } : {}),
+      };
+    }
+    if (isPhoneCallSessionId(sessionId)) {
+      return {
+        trustTier: "external_phone",
+        authState: "external_public",
+        currentContext: readLiveExternalPhoneContext(sessionId),
+      };
+    }
+    return undefined;
   };
   const weatherByLocality = new Map<string, WeatherBrief>();
   const recentWeather = (fix: CallLocality) => {
@@ -1750,6 +1864,29 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       if (settings.desired.persona_id !== persona.id || settings.applied.persona_id !== persona.id)
         throw new Error(`Recorded settings and persona snapshot disagree for ${session.sessionId}`);
     }
+    if (session.sessionChannel === "phone_call") {
+      const meta: PhoneCallBootstrapMeta = {
+        ...(session.callerNumber !== undefined ? { callerNumber: session.callerNumber } : {}),
+        ...(session.callDirection ? { callDirection: session.callDirection } : {}),
+      };
+      const existing = phoneTrustSessions.get(session.sessionId);
+      const needsAutoGate =
+        !existing ||
+        (existing.autoAttached === true &&
+          existing.gate.authState !== "owner_unlocked" &&
+          !existing.hasExplicitCallerMeta &&
+          hasExplicitCallerMeta(meta));
+      const preparedGate = needsAutoGate
+        ? await buildAutoPhoneTrustGate(session.sessionId, meta)
+        : undefined;
+      return {
+        commit() {
+          phoneCallSessions.add(session.sessionId);
+          if (preparedGate) installAutoPhoneTrustGate(session.sessionId, preparedGate, meta);
+        },
+        rollback() {},
+      };
+    }
     return { commit() {}, rollback() {} };
   };
 
@@ -1858,6 +1995,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       await options.nodeRepl?.closeSession(sessionId).catch(() => undefined);
       options.deferredTools?.clearSession(sessionId);
       phoneCallSessions.delete(sessionId);
+      phoneTrustSessions.delete(sessionId);
+      phoneTurnQueues.delete(sessionId);
     }
 
     const finalized = ledger.finalizeDeletion(operation.deletionOperationId);
@@ -2152,7 +2291,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       return false;
     }
     connection.state = "closed";
-    if (!recovering) phoneCallSessions.delete(sessionId);
+    if (!recovering) {
+      phoneCallSessions.delete(sessionId);
+      clearAutoPhoneTrustGate(sessionId);
+    }
     desktopAccess?.endCall(sessionId, connection.connectionEpoch);
     connection.screen?.finish();
     delete connection.surroundings;
@@ -4147,6 +4289,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             dcid,
             voiceCallId,
             sessionChannel,
+            callerNumber,
+            callDirection,
             toolContext,
           }) => {
             const configuredPhoneCall = options.isPhoneCallSession?.(sessionId) === true;
@@ -4211,17 +4355,32 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               drained: drained.promise,
             };
             creatingOpenAiCalls.set(sessionId, creation);
-            const isOwnerSession = sessionTrustTier(sessionId) === "owner";
-            const prefetch = isOwnerSession ? intent?.localityRequest : undefined;
-            const lookup = isOwnerSession
-              ? prefetch?.epoch === connectionEpoch
-                ? prefetch
-                : requestLocality(sessionId, connectionEpoch)
-              : { ready: undefined, result: Promise.resolve(undefined) };
-            const surroundings: CallSurroundings = { location: lookup.ready };
-            if (isOwnerSession && lookup.ready && options.backgroundChecksEnabled !== false)
-              surroundings.weather = recentWeather(lookup.ready);
+            const hadPhoneCallBefore = phoneCallSessions.has(sessionId);
+            const previousGateEntry = phoneTrustSessions.get(sessionId);
+            const existingConn = openAiConnections.get(sessionId);
+            const hadActivePhoneConn =
+              existingConn?.state === "ready" && existingConn.sessionChannel === "phone_call";
             try {
+              if (resolvedSessionChannel === "phone_call") {
+                phoneCallSessions.add(sessionId);
+                await ensureAutoPhoneTrustGate(sessionId, {
+                  ...(callerNumber !== undefined ? { callerNumber } : {}),
+                  ...(callDirection ? { callDirection } : {}),
+                });
+              } else if (!hadActivePhoneConn) {
+                phoneCallSessions.delete(sessionId);
+                clearAutoPhoneTrustGate(sessionId);
+              }
+              const isOwnerSession = sessionTrustTier(sessionId) === "owner";
+              const prefetch = isOwnerSession ? intent?.localityRequest : undefined;
+              const lookup = isOwnerSession
+                ? prefetch?.epoch === connectionEpoch
+                  ? prefetch
+                  : requestLocality(sessionId, connectionEpoch)
+                : { ready: undefined, result: Promise.resolve(undefined) };
+              const surroundings: CallSurroundings = { location: lookup.ready };
+              if (isOwnerSession && lookup.ready && options.backgroundChecksEnabled !== false)
+                surroundings.weather = recentWeather(lookup.ready);
               // Freeze consent and the transcript boundary before the sideband can record speech.
               // Never start owner Hindsight live capture for an external_phone session.
               const capture =
@@ -4321,7 +4480,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               if (intent) intent.recovering = false;
               openAiConnections.set(sessionId, connection);
               if (resolvedSessionChannel === "phone_call") phoneCallSessions.add(sessionId);
-              else phoneCallSessions.delete(sessionId);
+              else {
+                phoneCallSessions.delete(sessionId);
+                clearAutoPhoneTrustGate(sessionId);
+              }
               if (sessionTrustTier(sessionId) === "owner") {
                 void enrichCall(sessionId, connection, surroundings, lookup.result).catch(
                   (error: unknown) => options.onError?.(error),
@@ -4329,6 +4491,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               }
               return { answerSdp: call.answerSdp };
             } catch (error) {
+              if (resolvedSessionChannel === "phone_call" && !hadActivePhoneConn) {
+                if (!hadPhoneCallBefore) phoneCallSessions.delete(sessionId);
+                if (!previousGateEntry) clearAutoPhoneTrustGate(sessionId);
+                else if (previousGateEntry.autoAttached) {
+                  phoneTrustSessions.set(sessionId, previousGateEntry);
+                }
+              }
               if (
                 error instanceof Error &&
                 "code" in error &&
@@ -4438,6 +4607,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         if (session.sessionChannel === "phone_call") phoneCallSessions.add(session.sessionId);
         else if (session.sessionChannel === "standard") {
           phoneCallSessions.delete(session.sessionId);
+          clearAutoPhoneTrustGate(session.sessionId);
           const connection = openAiConnections.get(session.sessionId);
           if (connection?.state === "ready" && connection.sessionChannel === "phone_call")
             connection.sessionChannel = "standard";
@@ -4451,7 +4621,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               callDevice: session.callDevice,
               connectionEpoch: session.connectionEpoch,
               ended: false,
-              localityRequest: requestLocality(session.sessionId, session.connectionEpoch),
+              ...(session.sessionChannel !== "phone_call" &&
+              sessionTrustTier(session.sessionId) === "owner"
+                ? { localityRequest: requestLocality(session.sessionId, session.connectionEpoch) }
+                : {}),
             });
           else {
             // A lost final hangup acknowledgement may be retried across a same-call resume.
@@ -6000,7 +6173,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const connection = assertOpenAiCall(call);
     const phoneEntry = phoneTrustSessions.get(call.voiceSessionId);
     const externalPhoneSession = sessionTrustTier(call.voiceSessionId) === "external_phone";
-    const ownerLockedPhone = phoneEntry?.gate.authState === "owner_locked";
+    const ownerLockedPhone = sessionAuthState(call.voiceSessionId) === "owner_locked";
     if (call.name === "prepare_context") {
       if (externalPhoneSession) return;
       void prepareContext(call, connection.connectionEpoch);
@@ -6242,7 +6415,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (!call.instruction) throw new Error("Delegation instruction is missing");
     const sanitizedDelegateInstruction = phoneEntry
       ? await phoneEntry.gate.sanitizeTranscript(call.instruction)
-      : call.instruction;
+      : externalPhoneSession
+        ? await (options.phoneLinePassphrase ?? service.phoneLinePassphrase).scrubPassphrase(
+            call.instruction,
+          )
+        : call.instruction;
     // A new request replaces whatever was offered to be held, or is still being offered.
     endOffer(connection);
     const voiceSessionId = call.voiceSessionId;
@@ -6329,6 +6506,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         : turn.text;
     const mustExclude =
       Boolean(turn.visual || turn.analysis || optionsOverride?.forceExclude) ||
+      sessionTrustTier(turn.voiceSessionId) !== "owner" ||
       text.includes(REDACTED_PASSPHRASE_MARKER) ||
       (phoneEntry !== undefined &&
         shouldExcludePhoneTurnFromHindsight(
@@ -6381,8 +6559,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     // Snapshot the gate and locked state synchronously at enqueue time so unregister or unlock
     // races before the async callback runs can NEVER leak raw passphrases or mark them eligible.
     const capturedEntry = phoneTrustSessions.get(turn.voiceSessionId);
-    const lockedAtEnqueue = capturedEntry?.gate.authState === "owner_locked";
-    const externalAtEnqueue = capturedEntry?.gate.trustTier !== "owner";
+    const lockedAtEnqueue = sessionAuthState(turn.voiceSessionId) === "owner_locked";
+    const externalAtEnqueue = sessionTrustTier(turn.voiceSessionId) !== "owner";
     const prior = phoneTurnQueues.get(turn.voiceSessionId) ?? Promise.resolve();
     const next = prior.then(async () => {
       let sanitizedText: string;
@@ -6750,6 +6928,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       phoneTurnQueues.delete(sessionId);
     },
     sessionTrustTier,
+    sessionAuthState,
+    phoneTrustGate(sessionId: string): PhoneTrustGate | undefined {
+      return phoneTrustSessions.get(sessionId)?.gate;
+    },
     /** Async phone-turn transcript recording that scrubs any passphrase material before persistence/publish. */
     async recordPhoneTurn(turn: {
       voiceSessionId: string;
@@ -6760,7 +6942,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       visual?: boolean;
       analysis?: boolean;
     }) {
-      if (phoneTrustSessions.has(turn.voiceSessionId)) {
+      if (
+        phoneTrustSessions.has(turn.voiceSessionId) ||
+        isPhoneCallSessionId(turn.voiceSessionId)
+      ) {
         await enqueueSanitizedPhoneTurn(turn);
         return;
       }
@@ -6776,8 +6961,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       visual?: boolean;
       analysis?: boolean;
     }) {
-      // Never write unscrubbed text for any registered phone session (both user & assistant turns).
-      if (phoneTrustSessions.has(turn.voiceSessionId)) {
+      // Never write unscrubbed text for any phone session (registered gate or phone_call channel).
+      if (
+        phoneTrustSessions.has(turn.voiceSessionId) ||
+        isPhoneCallSessionId(turn.voiceSessionId)
+      ) {
         void enqueueSanitizedPhoneTurn(turn);
         return;
       }

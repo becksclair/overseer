@@ -22,6 +22,18 @@ export const DEFAULT_TRUST_TIER: TrustTier = "owner";
 export const phoneAuthStateSchema = z.enum(["external_public", "owner_locked", "owner_unlocked"]);
 export type PhoneAuthState = z.infer<typeof phoneAuthStateSchema>;
 
+/** Direction of a SkyPhone telephony call. */
+export const phoneCallDirectionSchema = z.enum(["inbound", "outbound"]);
+export type PhoneCallDirection = z.infer<typeof phoneCallDirectionSchema>;
+
+/** Optional caller ID string supplied on phone-call session bootstrap / signaling. */
+export const phoneCallCallerNumberSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(64)
+  .refine((value) => !/[\r\n\0]/u.test(value), "Caller number cannot contain control characters");
+
 /** Canonical placeholder replacing any spoken or logged passphrase material. */
 export const REDACTED_PASSPHRASE_MARKER = "[REDACTED_PASSPHRASE]" as const;
 

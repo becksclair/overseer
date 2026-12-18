@@ -201,6 +201,7 @@ import {
   type ReminderCreateControlMessage,
   type ReminderMoveControlMessage,
   type OperatorModelChoice,
+  type PhoneCallDirection,
   type SessionPlanControlMessage,
   type SettingsCapabilities,
   type WorkGraphChangedControlMessage,
@@ -213,7 +214,12 @@ import {
   SessionPlanStore,
 } from "./session-plan-store.ts";
 import { handleSessionPlanRoute, matchSessionPlanRoute } from "./session-plan-routes.ts";
-import { parseSessionChannel, type SessionChannel } from "./session-channel.ts";
+import {
+  parseOptionalCallerNumber,
+  parsePhoneCallDirection,
+  parseSessionChannel,
+  type SessionChannel,
+} from "./session-channel.ts";
 import {
   bindPhoneCallTools,
   type PhoneCallControlAdapter,
@@ -262,6 +268,8 @@ export type SessionBootstrap = {
   owner: SessionOwner;
   afterSequence: number;
   sessionChannel?: SessionChannel;
+  callerNumber?: string | null;
+  callDirection?: PhoneCallDirection;
 };
 export type PreparedSession = {
   commit(): void | Promise<void>;
@@ -274,6 +282,10 @@ export type OpenAiCallRequest = {
   owner?: Extract<SessionOwner, "desktop" | "android">;
   /** Optional channel marking a SkyPhone call; omitted/standard for ordinary voice sessions. */
   sessionChannel?: SessionChannel;
+  /** Optional caller ID hint for SkyPhone calls (routing hint only — never standalone auth). */
+  callerNumber?: string | null;
+  /** Optional telephony direction (`inbound` or `outbound`) for SkyPhone calls. */
+  callDirection?: PhoneCallDirection;
   /** The authenticated control owner and generation at signaling. */
   toolContext?: Omit<DaemonToolScope, "taskId" | "dispatchId">;
   sdp: string;
@@ -452,6 +464,8 @@ export type ControlServiceOptions = {
     callDevice?: CallDevice;
     voiceCallId?: string | null;
     sessionChannel?: SessionChannel;
+    callerNumber?: string | null;
+    callDirection?: PhoneCallDirection;
     sessionId: string;
     provider: Provider;
     owner: SessionOwner;
@@ -818,6 +832,8 @@ function bootstrap(input: unknown): SessionBootstrap {
   if (typeof afterSequence !== "number" || !Number.isInteger(afterSequence) || afterSequence < 0)
     throw new Error("Invalid replay cursor");
   const sessionChannel = parseSessionChannel(value.sessionChannel ?? payload?.sessionChannel);
+  const callerNumber = parseOptionalCallerNumber(value.callerNumber ?? payload?.callerNumber);
+  const callDirection = parsePhoneCallDirection(value.callDirection ?? payload?.callDirection);
   return {
     mode,
     sessionId: value.sessionId,
@@ -825,6 +841,8 @@ function bootstrap(input: unknown): SessionBootstrap {
     owner,
     afterSequence: afterSequence as number,
     ...(sessionChannel && { sessionChannel }),
+    ...(callerNumber !== undefined && { callerNumber }),
+    ...(callDirection && { callDirection }),
   };
 }
 
@@ -1207,8 +1225,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
     trigger: DaemonToolTrigger,
     expectedScope?: DaemonToolScope,
     resolveCurrentScope?: () => DaemonToolScope | undefined,
-    trustTier: TrustTier = "owner",
+    trustTier?: TrustTier,
   ) {
+    const effectiveTrustTier: TrustTier =
+      trustTier ?? (options.isPhoneCallSession?.(sessionId) === true ? "external_phone" : "owner");
     const ownerShowsActions = () =>
       targetFor(ledger.actionSession(sessionId), false)?.socket?.data.actionApprovalCards === true;
     const binding = daemonTools.bind(
@@ -1219,7 +1239,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           return scope?.dispatchId === dispatchId ? scope : undefined;
         }),
       expectedScope,
-      trustTier,
+      effectiveTrustTier,
     );
     return {
       tools: ownerShowsActions()
@@ -3310,6 +3330,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
           }
           const toolContext = daemonToolContext(body.sessionId, undefined, authenticated);
           const sessionChannel = parseSessionChannel(body.sessionChannel);
+          const callerNumber = parseOptionalCallerNumber(body.callerNumber);
+          const callDirection = parsePhoneCallDirection(body.callDirection);
           return json(
             await options.createOpenAiCall({
               sessionId: body.sessionId,
@@ -3317,6 +3339,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
               sdp: body.sdp,
               ...(voiceCallId ? { voiceCallId } : {}),
               ...(sessionChannel ? { sessionChannel } : {}),
+              ...(callerNumber !== undefined ? { callerNumber } : {}),
+              ...(callDirection ? { callDirection } : {}),
               ...(body.dcid !== undefined ? { dcid: body.dcid } : {}),
               ...(owner ? { owner } : {}),
               ...(toolContext?.connectionEpoch === body.connectionEpoch ? { toolContext } : {}),
@@ -3652,6 +3676,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
               ...(data.callDevice && { callDevice: data.callDevice }),
               ...(voiceCallId !== undefined ? { voiceCallId } : {}),
               ...(init.sessionChannel && { sessionChannel: init.sessionChannel }),
+              ...(init.callerNumber !== undefined && { callerNumber: init.callerNumber }),
+              ...(init.callDirection && { callDirection: init.callDirection }),
               sessionId: init.sessionId,
               provider: init.provider,
               owner: init.owner,
@@ -4235,11 +4261,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
     snapshots,
     watchRules,
     bookmarks,
+    phoneLinePassphrase,
     bindDaemonTools(
       sessionId: string,
       dispatchId: string,
       trigger: DaemonToolTrigger,
-      trustTier: TrustTier = "owner",
+      trustTier?: TrustTier,
     ) {
       return bindDaemonTools(sessionId, dispatchId, trigger, undefined, undefined, trustTier);
     },
@@ -4268,17 +4295,33 @@ export function createControlService(options: ControlServiceOptions = {}) {
         const current = daemonToolScope(sessionId);
         return !!current && daemonToolScopeKey(current) === scopeKey;
       };
-      const readPhoneContext = phoneTrust
+      const effectivePhoneTrust: ExternalPhoneBindOptions | undefined =
+        phoneTrust ??
+        (options.isPhoneCallSession?.(sessionId) === true
+          ? {
+              trustTier: "external_phone",
+              authState: "external_public",
+              currentContext: () =>
+                options.isPhoneCallSession?.(sessionId) === true
+                  ? { trustTier: "external_phone", authState: "external_public" }
+                  : { trustTier: "owner" },
+            }
+          : undefined);
+      const readPhoneContext = effectivePhoneTrust
         ? (): ExternalPhonePolicyContext =>
-            phoneTrust.currentContext?.() ?? {
-              trustTier: phoneTrust.trustTier,
-              ...(phoneTrust.authState !== undefined ? { authState: phoneTrust.authState } : {}),
-              ...(phoneTrust.allowOwnerEscalation === true ? { allowOwnerEscalation: true } : {}),
+            effectivePhoneTrust.currentContext?.() ?? {
+              trustTier: effectivePhoneTrust.trustTier,
+              ...(effectivePhoneTrust.authState !== undefined
+                ? { authState: effectivePhoneTrust.authState }
+                : {}),
+              ...(effectivePhoneTrust.allowOwnerEscalation === true
+                ? { allowOwnerEscalation: true }
+                : {}),
             }
         : undefined;
       const initialPhoneContext = readPhoneContext?.();
       if (
-        phoneTrust &&
+        effectivePhoneTrust &&
         readPhoneContext &&
         initialPhoneContext &&
         isSandboxedPhoneContext(initialPhoneContext)
@@ -4290,7 +4333,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           typeof options.publicWebVerify === "function"
             ? options.publicWebVerify(sessionId)
             : options.publicWebVerify;
-        const explicitBindings = phoneTrust.phoneBindings ?? [];
+        const explicitBindings = effectivePhoneTrust.phoneBindings ?? [];
         const hasExplicitPublicWeb = explicitBindings.some((binding) =>
           binding?.tools.some(
             (tool) => tool.name === "public_web_search" || tool.name === "public_web_fetch",

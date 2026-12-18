@@ -254,10 +254,12 @@ export {
   PUBLIC_WEB_UNTRUSTED_SOURCE,
   REDACTED_PASSPHRASE_MARKER,
   phoneAuthStateSchema,
+  phoneCallCallerNumberSchema,
+  phoneCallDirectionSchema,
   trustTierForPhoneAuthState,
   trustTierSchema,
 } from "./trust-tier.ts";
-export type { PhoneAuthState, TrustTier } from "./trust-tier.ts";
+export type { PhoneAuthState, PhoneCallDirection, TrustTier } from "./trust-tier.ts";
 
 export {
   clearVoiceNativeState,

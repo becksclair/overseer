@@ -5,6 +5,8 @@ import {
   PUBLIC_WEB_UNTRUSTED_SOURCE,
   REDACTED_PASSPHRASE_MARKER,
   phoneAuthStateSchema,
+  phoneCallCallerNumberSchema,
+  phoneCallDirectionSchema,
   trustTierForPhoneAuthState,
   trustTierSchema,
 } from "./trust-tier.ts";
@@ -44,5 +46,17 @@ describe("trust tier protocol", () => {
     expect(trustTierForPhoneAuthState("owner_unlocked")).toBe("owner");
     expect(trustTierForPhoneAuthState("owner_locked")).toBe("external_phone");
     expect(trustTierForPhoneAuthState("external_public")).toBe("external_phone");
+  });
+
+  test("phoneCallDirectionSchema and phoneCallCallerNumberSchema validate call metadata", () => {
+    expect(phoneCallDirectionSchema.parse("inbound")).toBe("inbound");
+    expect(phoneCallDirectionSchema.parse("outbound")).toBe("outbound");
+    expect(phoneCallDirectionSchema.safeParse("internal").success).toBe(false);
+
+    expect(phoneCallCallerNumberSchema.parse(" +34 669 910 242 ")).toBe("+34 669 910 242");
+    expect(phoneCallCallerNumberSchema.safeParse("").success).toBe(false);
+    expect(phoneCallCallerNumberSchema.safeParse("   ").success).toBe(false);
+    expect(phoneCallCallerNumberSchema.safeParse("+34669\n910242").success).toBe(false);
+    expect(phoneCallCallerNumberSchema.safeParse("1".repeat(65)).success).toBe(false);
   });
 });

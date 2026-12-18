@@ -1,4 +1,9 @@
 import { z } from "zod";
+import {
+  phoneCallCallerNumberSchema,
+  phoneCallDirectionSchema,
+  type PhoneCallDirection,
+} from "@overseer/protocol";
 
 /**
  * What kind of conversation a session is running. Ordinary desktop/Android voice sessions use
@@ -17,6 +22,20 @@ export type SessionChannelContext = {
 export function parseSessionChannel(value: unknown): SessionChannel | undefined {
   if (value === undefined) return undefined;
   return sessionChannelSchema.parse(value);
+}
+
+/** Parses an optional telephony call direction from an untrusted wire payload. */
+export function parsePhoneCallDirection(value: unknown): PhoneCallDirection | undefined {
+  if (value === undefined) return undefined;
+  return phoneCallDirectionSchema.parse(value);
+}
+
+/** Parses an optional caller number hint from an untrusted wire payload (`null` clears/omits it). */
+export function parseOptionalCallerNumber(value: unknown): string | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  if (typeof value === "string" && value.trim().length === 0) return null;
+  return phoneCallCallerNumberSchema.parse(value);
 }
 
 /** True only when a session context explicitly marks a phone-call session. */

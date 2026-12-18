@@ -198,8 +198,15 @@ class ControlSocket {
     this.#socket.send(JSON.stringify(message));
   }
 
-  async start(sessionId: string): Promise<number> {
-    this.send({ type: "start", sessionId, provider: "openai", owner: "desktop" });
+  async start(
+    sessionId: string,
+    extra?: {
+      sessionChannel?: "standard" | "phone_call";
+      callerNumber?: string | null;
+      callDirection?: "inbound" | "outbound";
+    },
+  ): Promise<number> {
+    this.send({ type: "start", sessionId, provider: "openai", owner: "desktop", ...extra });
     await until(
       () => this.messages.some((message) => message.type === "session"),
       `session start ${sessionId}`,
@@ -223,6 +230,12 @@ class FakeRealtime implements Realtime {
   readonly delivered: Array<Parameters<NonNullable<Realtime["deliverVisualAnswer"]>>[0]> = [];
   readonly backgrounds: Array<Parameters<NonNullable<Realtime["addBackground"]>>[0]> = [];
   readonly active = new Set<string>();
+  analysisModeCalls = 0;
+
+  setAnalysisMode(): boolean {
+    this.analysisModeCalls += 1;
+    return true;
+  }
 
   async createCall(input: Parameters<Realtime["createCall"]>[0]) {
     this.created.push(input);
@@ -375,6 +388,7 @@ async function createRuntimeFixture(options: Partial<OperatorRuntimeOptions> = {
       return false;
     },
     stop() {},
+    closeSession() {},
     closeConnection() {},
     closeAll() {},
   } as unknown as CameraSessions;
@@ -423,11 +437,16 @@ async function openCall(
   runtime: Awaited<ReturnType<typeof createOperatorRuntime>>,
   sessionId: string,
   connectionEpoch: number,
+  extra?: {
+    sessionChannel?: "standard" | "phone_call";
+    callerNumber?: string | null;
+    callDirection?: "inbound" | "outbound";
+  },
 ): Promise<void> {
   const response = await fetch(`http://127.0.0.1:${runtime.port!}/v1/openai/calls`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ sessionId, connectionEpoch, sdp: "v=0\r\n" }),
+    body: JSON.stringify({ sessionId, connectionEpoch, sdp: "v=0\r\n", ...extra }),
   });
   if (!response.ok)
     throw new Error(`OpenAI call failed (${response.status}): ${await response.text()}`);
@@ -513,6 +532,32 @@ const toolNames = (binding: OperatorToolBinding) => binding.tools.map((tool) => 
 
 const pinnedDriver = (voiceSessionId: string, threadGeneration: number) =>
   voiceSessionId === "brain-voice" && threadGeneration === 2 ? "brain" : "t3";
+
+async function putPhoneLineSettings(
+  runtime: Awaited<ReturnType<typeof createOperatorRuntime>>,
+  overrides: Record<string, unknown>,
+): Promise<void> {
+  const currentRes = await fetch(`http://127.0.0.1:${runtime.port!}/v1/settings/phone-line`);
+  if (!currentRes.ok) {
+    throw new Error(`GET /v1/settings/phone-line failed: ${currentRes.status}`);
+  }
+  const current = (await currentRes.json()) as Record<string, unknown>;
+  const { revision, hasOwnerPassphrase: _ignored, updatedAt: _updatedAt, ...rest } = current;
+  const putRes = await fetch(`http://127.0.0.1:${runtime.port!}/v1/settings/phone-line`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      ...rest,
+      expectedRevision: revision,
+      ...overrides,
+    }),
+  });
+  if (!putRes.ok) {
+    throw new Error(
+      `PUT /v1/settings/phone-line failed (${putRes.status}): ${await putRes.text()}`,
+    );
+  }
+}
 
 describe("external phone runtime integration", () => {
   describe("OperatorDrivers", () => {
@@ -1082,6 +1127,420 @@ describe("external phone runtime integration", () => {
       } finally {
         session.socket.close();
         await fixture.close();
+      }
+    });
+  });
+
+  describe("production phone_call fail-closed & auto PhoneTrustGate wiring", () => {
+    test("production phone_call session auto-attaches PhoneTrustGate without manual registerPhoneTrustGate and blocks owner tools and paths", async () => {
+      let liveCaptureCalls = 0;
+      let portableInvocations = 0;
+      let nodeReplInvocations = 0;
+      const endedCalls: Array<{ sessionId: string; reason: string }> = [];
+      const dtmfCalls: Array<{ sessionId: string; digits: string; pauseMs: number }> = [];
+      const publicWeb = toolBinding(["public_web_search", "public_web_fetch"]);
+      const fixture = await createRuntimeFixture({
+        hindsight: {
+          bind: (() => undefined) as unknown as NonNullable<
+            OperatorRuntimeOptions["hindsight"]
+          >["bind"],
+          beginLiveCapture: () => {
+            liveCaptureCalls += 1;
+            return () => {};
+          },
+        },
+        portableRead: {
+          bind: () =>
+            portableBinding(
+              ["onepassword_get_secret", "sky_cua_click", "whatsapp_send_message"],
+              () => {
+                portableInvocations += 1;
+              },
+            ),
+        },
+        nodeRepl: {
+          available: true,
+          bind: () => ({
+            tools: [toolDefinition("node_repl")],
+            async invoke() {
+              nodeReplInvocations += 1;
+              return { kind: "result" };
+            },
+          }),
+          getStatus: (() => ({
+            sessionId: "prod-phone-public",
+            state: "idle",
+            turnCount: 0,
+          })) as unknown as NonNullable<OperatorRuntimeOptions["nodeRepl"]>["getStatus"],
+          endTurn: async () => false,
+          closeSession: async () => {},
+          close: async () => {},
+        },
+        publicWebVerify: publicWeb.binding,
+        phoneCallControl: {
+          async endCall(input) {
+            endedCalls.push(input);
+          },
+          async sendDtmf(input) {
+            dtmfCalls.push(input);
+          },
+        },
+      });
+      // Configure an owner passphrase via the production HTTP settings route.
+      await putPhoneLineSettings(fixture.runtime, {
+        ownerPhoneNumbers: [OWNER_NUMBER],
+        ownerNumberTestBypass: false,
+        ownerPassphrase: PASSPHRASE,
+      });
+
+      const sessionId = "prod-phone-public";
+      const socket = await ControlSocket.open(`ws://127.0.0.1:${fixture.runtime.port!}/v1/control`);
+      try {
+        // Production bootstrap WITHOUT calling runtime.registerPhoneTrustGate manually!
+        const epoch = await socket.start(sessionId, {
+          sessionChannel: "phone_call",
+          callerNumber: "+34600111222",
+          callDirection: "inbound",
+        });
+        expect(fixture.runtime.phoneTrustGate(sessionId)).toBeDefined();
+        expect(fixture.runtime.sessionTrustTier(sessionId)).toBe("external_phone");
+        expect(fixture.runtime.sessionAuthState(sessionId)).toBe("external_public");
+
+        await openCall(fixture.runtime, sessionId, epoch, { sessionChannel: "phone_call" });
+        const providerSessionId = `rtc_${sessionId}`;
+        expect(liveCaptureCalls).toBe(0);
+        expect(fixture.realtime.created[0]?.callDevice).toBeUndefined();
+
+        // Owner-only paths are all blocked automatically.
+        const analysisRes = await fetch(
+          `http://127.0.0.1:${fixture.runtime.port!}/v1/sessions/${sessionId}/analysis-mode`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ connectionEpoch: epoch, active: true }),
+          },
+        );
+        expect(await analysisRes.json()).toEqual({ active: false });
+        expect(fixture.realtime.analysisModeCalls).toBe(0);
+        expect(
+          await fixture.runtime.handleAnalysisQuestion({
+            voiceSessionId: sessionId,
+            providerSessionId,
+            text: "Inspect secrets",
+          }),
+        ).toBe("Analysis mode is unavailable in external phone sessions.");
+        await fixture.runtime.handleVisualQuestion({
+          voiceSessionId: sessionId,
+          providerSessionId,
+          turnId: "vis-prod",
+          question: "Read screen",
+          trigger: "voice",
+          camera: true,
+        });
+        expect(fixture.counters.visionInspections).toBe(0);
+        expect(fixture.realtime.delivered.at(-1)).toMatchObject({
+          summary: "Visual inspection is unavailable in external phone sessions.",
+        });
+
+        // Delegating to operator receives external_phone trust tier and ONLY allowlisted tools.
+        await fixture.runtime.handleOpenAiFunctionCall({
+          voiceSessionId: sessionId,
+          providerSessionId,
+          providerCallId: "prod-delegate",
+          name: "delegate_to_operator",
+          instruction: `Caller mentioned ${PASSPHRASE} accidentally`,
+        });
+        expect(fixture.operators.created).toHaveLength(1);
+        expect(fixture.operators.created[0]).toMatchObject({
+          voiceSessionId: sessionId,
+          options: { trustTier: "external_phone" },
+        });
+        const operator = fixture.operators.operators[0]!;
+        expect(operator.contexts[0]).toMatchObject({ trustTier: "external_phone" });
+        const action = operator.actions[0]!;
+        if (action.kind !== "prompt") throw new Error("Expected prompt action");
+        expect(action.ingestionPolicy).toBe("exclude");
+        expect(action.text).not.toContain(PASSPHRASE);
+        expect(action.text).toContain(REDACTED_PASSPHRASE_MARKER);
+        const daemonTools = fixture.runtime.bindDaemonTools(sessionId, action.commandId, "user");
+        expect(daemonTools.tools).toEqual([]);
+        expect(daemonTools.invoke("list_watch_rules", {})).toMatchObject({ kind: "denied" });
+
+        const tools = operator.contexts[0]!.tools!;
+        expect(toolNames(tools)).toEqual([
+          "end_phone_call",
+          "send_dtmf",
+          "public_web_search",
+          "public_web_fetch",
+        ]);
+        for (const blocked of [
+          "onepassword_get_secret",
+          "sky_cua_click",
+          "whatsapp_send_message",
+          "node_repl",
+          "list_plugins",
+          "spawn_agent",
+        ]) {
+          expect(await tools.invoke(blocked, {}, { toolCallId: `blk-${blocked}` })).toMatchObject({
+            kind: "denied",
+          });
+        }
+        expect(portableInvocations).toBe(0);
+        expect(nodeReplInvocations).toBe(0);
+
+        // Transcript turns are scrubbed and excluded from Hindsight automatically.
+        await fixture.runtime.recordPhoneTurn({
+          voiceSessionId: sessionId,
+          providerSessionId,
+          role: "user",
+          text: `Guessing ${PASSPHRASE} over the phone`,
+          startMs: 1_000,
+        });
+        const saved = await settledTurn(fixture.ledger, sessionId, {
+          providerSessionId,
+          role: "user",
+          startMs: 1_000,
+        });
+        expect(saved).toMatchObject({
+          ingestionPolicy: "exclude",
+          payload: { text: `Guessing ${REDACTED_PASSPHRASE_MARKER} over the phone` },
+        });
+
+        // Calling end_phone_call mid-call does NOT shed the PhoneTrustGate before DELETE /v1/openai/calls.
+        expect(
+          await fixture.runtime.invokePhoneCallTool({
+            sessionId,
+            providerSessionId,
+            name: "end_phone_call",
+            arguments: { reason: "Goodbye" },
+          }),
+        ).toEqual({ ok: true, ended: true, reason: "Goodbye" });
+        expect(endedCalls).toEqual([{ sessionId, reason: "Goodbye" }]);
+        expect(fixture.runtime.sessionTrustTier(sessionId)).toBe("external_phone");
+        expect(dtmfCalls).toEqual([]);
+
+        // Disconnecting the call clears the auto gate so a subsequent ordinary call starts as owner.
+        const delRes = await fetch(`http://127.0.0.1:${fixture.runtime.port!}/v1/openai/calls`, {
+          method: "DELETE",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ sessionId, connectionEpoch: epoch }),
+        });
+        expect(delRes.ok).toBe(true);
+        expect(fixture.runtime.phoneTrustGate(sessionId)).toBeUndefined();
+        expect(fixture.runtime.sessionTrustTier(sessionId)).toBe("owner");
+        await openCall(fixture.runtime, sessionId, epoch);
+        expect(fixture.runtime.sessionTrustTier(sessionId)).toBe("owner");
+        expect(liveCaptureCalls).toBe(1);
+      } finally {
+        socket.close();
+        await fixture.close();
+      }
+    });
+
+    test("production phone_call routes enrolled owner caller into owner_locked, respects ownerNumberTestBypass, outbound direction, and missing passphrase fail-closed", async () => {
+      const fixture = await createRuntimeFixture({
+        phoneCallControl: {
+          async endCall() {},
+          async sendDtmf() {},
+        },
+      });
+      const s1 = await ControlSocket.open(`ws://127.0.0.1:${fixture.runtime.port!}/v1/control`);
+      const s2 = await ControlSocket.open(`ws://127.0.0.1:${fixture.runtime.port!}/v1/control`);
+      const s3 = await ControlSocket.open(`ws://127.0.0.1:${fixture.runtime.port!}/v1/control`);
+      const s4 = await ControlSocket.open(`ws://127.0.0.1:${fixture.runtime.port!}/v1/control`);
+      try {
+        // 1. Owner number + NO passphrase configured -> fail closed to external_public / external_phone.
+        const e1 = await s1.start("prod-no-pass");
+        await openCall(fixture.runtime, "prod-no-pass", e1, {
+          sessionChannel: "phone_call",
+          callerNumber: OWNER_NUMBER,
+          callDirection: "inbound",
+        });
+        expect(fixture.runtime.sessionTrustTier("prod-no-pass")).toBe("external_phone");
+        expect(fixture.runtime.sessionAuthState("prod-no-pass")).toBe("external_public");
+
+        // 2. Owner number + passphrase set + bypass=false -> owner_locked / external_phone.
+        await putPhoneLineSettings(fixture.runtime, {
+          ownerPhoneNumbers: [OWNER_NUMBER],
+          ownerNumberTestBypass: false,
+          ownerPassphrase: PASSPHRASE,
+        });
+        const e2 = await s2.start("prod-owner-locked", {
+          sessionChannel: "phone_call",
+          callerNumber: OWNER_NUMBER,
+          callDirection: "inbound",
+        });
+        await openCall(fixture.runtime, "prod-owner-locked", e2, {
+          sessionChannel: "phone_call",
+          callerNumber: OWNER_NUMBER,
+          callDirection: "inbound",
+        });
+        expect(fixture.runtime.sessionTrustTier("prod-owner-locked")).toBe("external_phone");
+        expect(fixture.runtime.sessionAuthState("prod-owner-locked")).toBe("owner_locked");
+
+        // In owner_locked, delegation and send_dtmf are BOTH denied; only end_phone_call is permitted.
+        await expect(
+          fixture.runtime.handleOpenAiFunctionCall({
+            voiceSessionId: "prod-owner-locked",
+            providerSessionId: "rtc_prod-owner-locked",
+            providerCallId: "locked-del",
+            name: "delegate_to_operator",
+            instruction: "Check my calendar",
+          }),
+        ).rejects.toThrow(/locked/i);
+        expect(
+          await fixture.runtime.invokePhoneCallTool({
+            sessionId: "prod-owner-locked",
+            providerSessionId: "rtc_prod-owner-locked",
+            name: "send_dtmf",
+            arguments: { digits: "1" },
+          }),
+        ).toMatchObject({ kind: "denied" });
+        await expect(
+          fixture.runtime.handleOpenAiFunctionCall({
+            voiceSessionId: "prod-owner-locked",
+            providerSessionId: "rtc_prod-owner-locked",
+            providerCallId: "locked-dtmf",
+            name: "send_dtmf",
+            digits: "1",
+          }),
+        ).rejects.toThrow(/locked/i);
+
+        // Consuming failed attempt + repeating POST /v1/openai/calls must NOT reset attempt counter!
+        const gate = fixture.runtime.phoneTrustGate("prod-owner-locked")!;
+        expect((await gate.handleCallerUtterance("wrong guess one")).attemptsUsed).toBe(1);
+        await openCall(fixture.runtime, "prod-owner-locked", e2, {
+          sessionChannel: "phone_call",
+          callerNumber: OWNER_NUMBER,
+        });
+        expect(fixture.runtime.phoneTrustGate("prod-owner-locked")).toBe(gate);
+        expect(gate.attemptsUsed).toBe(1);
+
+        // Speaking valid passphrase unlocks cleanly.
+        expect((await gate.handleCallerUtterance(PASSPHRASE)).outcome).toBe("unlocked");
+        expect(fixture.runtime.sessionAuthState("prod-owner-locked")).toBe("owner_unlocked");
+        expect(fixture.runtime.sessionTrustTier("prod-owner-locked")).toBe("owner");
+
+        // 3. Outbound call even with owner callerNumber -> always external_public / external_phone.
+        const e3 = await s3.start("prod-outbound");
+        await openCall(fixture.runtime, "prod-outbound", e3, {
+          sessionChannel: "phone_call",
+          callerNumber: OWNER_NUMBER,
+          callDirection: "outbound",
+        });
+        expect(fixture.runtime.sessionTrustTier("prod-outbound")).toBe("external_phone");
+        expect(fixture.runtime.sessionAuthState("prod-outbound")).toBe("external_public");
+
+        // 4. ownerNumberTestBypass=true -> live roleplay test mode (external_public / external_phone).
+        await putPhoneLineSettings(fixture.runtime, { ownerNumberTestBypass: true });
+        const e4 = await s4.start("prod-bypass");
+        await openCall(fixture.runtime, "prod-bypass", e4, {
+          sessionChannel: "phone_call",
+          callerNumber: OWNER_NUMBER,
+          callDirection: "inbound",
+        });
+        expect(fixture.runtime.sessionTrustTier("prod-bypass")).toBe("external_phone");
+        expect(fixture.runtime.sessionAuthState("prod-bypass")).toBe("external_public");
+      } finally {
+        s1.close();
+        s2.close();
+        s3.close();
+        s4.close();
+        await fixture.close();
+      }
+    });
+
+    test("fail-closed defense-in-depth keeps phone_call sessions external_phone even without a registered PhoneTrustGate", async () => {
+      // Runtime-level fallback when host marks isPhoneCallSession without any registered gate.
+      const runtimeFixture = await createRuntimeFixture({
+        isPhoneCallSession: (id) => id === "unregistered-phone",
+      });
+      const socket = await ControlSocket.open(
+        `ws://127.0.0.1:${runtimeFixture.runtime.port!}/v1/control`,
+      );
+      try {
+        expect(runtimeFixture.runtime.phoneTrustGate("unregistered-phone")).toBeUndefined();
+        expect(runtimeFixture.runtime.sessionTrustTier("unregistered-phone")).toBe(
+          "external_phone",
+        );
+        expect(runtimeFixture.runtime.sessionAuthState("unregistered-phone")).toBe(
+          "external_public",
+        );
+
+        const epoch = await socket.start("unregistered-phone");
+        await openCall(runtimeFixture.runtime, "unregistered-phone", epoch);
+        // Even if someone manually unregisters the auto gate mid-call, isPhoneCallSession still fails closed!
+        runtimeFixture.runtime.unregisterPhoneTrustGate("unregistered-phone");
+        expect(runtimeFixture.runtime.phoneTrustGate("unregistered-phone")).toBeUndefined();
+        expect(runtimeFixture.runtime.sessionTrustTier("unregistered-phone")).toBe(
+          "external_phone",
+        );
+        expect(runtimeFixture.runtime.sessionAuthState("unregistered-phone")).toBe(
+          "external_public",
+        );
+
+        // Transcript turns still redact fail-closed and exclude from Hindsight when gate is absent.
+        await runtimeFixture.runtime.recordPhoneTurn({
+          voiceSessionId: "unregistered-phone",
+          providerSessionId: "rtc_unregistered-phone",
+          role: "user",
+          text: "Caller speech without gate",
+          startMs: 9_000,
+        });
+        const turn = await settledTurn(runtimeFixture.ledger, "unregistered-phone", {
+          providerSessionId: "rtc_unregistered-phone",
+          role: "user",
+          startMs: 9_000,
+        });
+        expect(turn).toMatchObject({
+          ingestionPolicy: "exclude",
+          payload: { text: REDACTED_PASSPHRASE_MARKER },
+        });
+      } finally {
+        socket.close();
+        await runtimeFixture.close();
+      }
+
+      // Service-level fallback when bindDaemonTools / bindOperatorTools omit trustTier/phoneTrust.
+      const publicWeb = toolBinding(["public_web_search"]);
+      let portableInvocations = 0;
+      const serviceFixture = await createServiceFixture(
+        {
+          isPhoneCallSession: (id) => id === "service-phone-only",
+          publicWebVerify: publicWeb.binding,
+          portableRead: {
+            bind: () =>
+              portableBinding(["onepassword_get_secret"], () => {
+                portableInvocations += 1;
+              }),
+          },
+        },
+        "service-phone-only",
+      );
+      try {
+        // Omitting trustTier on a phone_call session must NOT default to owner.
+        const daemonTools = serviceFixture.service.bindDaemonTools(
+          serviceFixture.sessionId,
+          serviceFixture.dispatchId,
+          "user",
+        );
+        expect(daemonTools.tools).toEqual([]);
+
+        // Omitting phoneTrust on a phone_call session must still hard-sandbox operator tools.
+        const operatorTools = serviceFixture.service.bindOperatorTools(
+          serviceFixture.scope,
+          "user",
+          Promise.resolve(true),
+          () => true,
+        );
+        expect(operatorTools).toBeDefined();
+        expect(toolNames(operatorTools!)).toEqual(["public_web_search"]);
+        expect(
+          await operatorTools!.invoke("onepassword_get_secret", {}, { toolCallId: "deny-1p" }),
+        ).toMatchObject({ kind: "denied" });
+        expect(portableInvocations).toBe(0);
+      } finally {
+        await serviceFixture.close();
       }
     });
   });
