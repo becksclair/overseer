@@ -15,8 +15,10 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
@@ -311,6 +313,44 @@ public final class WearPhoneService extends WearableListenerService {
             .put("hasMore", hasMore);
         if (nextBefore != null) out.put("nextBeforeSequence", nextBefore);
         return out;
+    }
+
+    static final class LiveChatTracker {
+        private String activeTaskId = "";
+        private final Set<String> observedTasks = new HashSet<>();
+        private final Map<String, List<String>> taskReplies = new HashMap<>();
+
+        static final class Result {
+            final JSONObject message;
+            final boolean verifyWithServer;
+
+            Result(JSONObject message, boolean verifyWithServer) {
+                this.message = message;
+                this.verifyWithServer = verifyWithServer;
+            }
+        }
+
+        Result apply(JSONObject event, boolean replay) throws JSONException {
+            String eventType = event.optString("type", "");
+            JSONObject payload = event.optJSONObject("payload");
+            String taskId = event.isNull("taskId") ? "" : event.optString("taskId", "");
+            boolean wasObserved = !taskId.isEmpty() && observedTasks.contains(taskId);
+            if ("TaskAccepted".equals(eventType)) {
+                if (!taskId.isEmpty()) observedTasks.add(taskId);
+                if (payload != null && !payload.optBoolean("queued", false)) activeTaskId = taskId;
+            } else if ("TaskProgress".equals(eventType) && payload != null && payload.optBoolean("started", false)) {
+                if (!taskId.isEmpty()) observedTasks.add(taskId);
+                activeTaskId = taskId;
+            } else if ("TaskCompleted".equals(eventType) || "TaskCancelled".equals(eventType)
+                || "TaskFailed".equals(eventType)) {
+                if (!taskId.isEmpty()) observedTasks.remove(taskId);
+                if (activeTaskId.equals(taskId)) activeTaskId = "";
+            }
+            JSONObject projected = liveChatMessage(event, activeTaskId, taskReplies);
+            if (replay || projected == null) return null;
+            boolean verify = "TaskCompleted".equals(eventType) && !taskId.isEmpty() && !wasObserved;
+            return new Result(projected, verify);
+        }
     }
 
     static JSONObject liveChatMessage(JSONObject event, String activeTaskId, Map<String, List<String>> taskReplies)
@@ -624,8 +664,7 @@ public final class WearPhoneService extends WearableListenerService {
         private WebSocket socket;
         private int epoch;
         private boolean ready;
-        private String activeTaskId = "";
-        private final Map<String, List<String>> taskReplies = new HashMap<>();
+        private final LiveChatTracker liveChat = new LiveChatTracker();
 
         Bootstrap(Context c, SecureCredentialPlugin.DeviceConfig d, WearCallBinding fence, int cursor, String watchName) {
             context = c;
@@ -668,24 +707,19 @@ public final class WearPhoneService extends WearableListenerService {
                             && epoch == event.optInt("connectionEpoch")) {
                             String eventType = event.optString("type");
                             JSONObject payload = event.optJSONObject("payload");
-                            if ("TaskAccepted".equals(eventType) && payload != null && !payload.optBoolean("queued", false)) {
-                                activeTaskId = event.optString("taskId", "");
-                            } else if ("TaskProgress".equals(eventType) && payload != null && payload.optBoolean("started", false)) {
-                                activeTaskId = event.optString("taskId", "");
-                            } else if (("TaskCompleted".equals(eventType) || "TaskCancelled".equals(eventType)
-                                || "TaskFailed".equals(eventType))
-                                && activeTaskId.equals(event.optString("taskId", ""))) {
-                                activeTaskId = "";
-                            }
                             if ("VoiceAnalysisModeChanged".equals(eventType)) {
                                 Object active = payload != null ? payload.opt("active") : null;
                                 if (active instanceof Boolean) {
                                     notifyAnalysisMode(context, node, session, call, (Boolean) active);
                                 }
                             } else {
-                                JSONObject chatMessage = liveChatMessage(event, activeTaskId, taskReplies);
-                                if (chatMessage != null) {
-                                    notifyMessageAppended(context, node, session, call, chatMessage);
+                                LiveChatTracker.Result tracked = liveChat.apply(event, false);
+                                if (tracked != null) {
+                                    if (tracked.verifyWithServer) {
+                                        forwardVerifiedCompletion(tracked.message.getInt("sequence"));
+                                    } else {
+                                        notifyMessageAppended(context, node, session, call, tracked.message);
+                                    }
                                 }
                             }
                         }
@@ -705,6 +739,11 @@ public final class WearPhoneService extends WearableListenerService {
                     epoch = frame.getInt("connectionEpoch");
                 } else if ("error".equals(frame.optString("type"))) {
                     gate.countDown();
+                } else if ("event".equals(frame.optString("type")) && frame.optBoolean("replay")) {
+                    JSONObject event = frame.optJSONObject("event");
+                    if (event != null && session.equals(event.optString("sessionId"))) {
+                        liveChat.apply(event, true);
+                    }
                 } else if ("event".equals(frame.optString("type")) && !frame.optBoolean("replay")) {
                     JSONObject event = frame.getJSONObject("event");
                     if (epoch > 0 && session.equals(event.getString("sessionId")) && epoch == event.getInt("connectionEpoch")
@@ -722,6 +761,25 @@ public final class WearPhoneService extends WearableListenerService {
         @Override public void onClosed(WebSocket ws, int code, String reason) { disconnected(code == 4003); }
         @Override public void onFailure(WebSocket ws, Throwable t, Response response) {
             disconnected(response != null && (response.code() == 401 || response.code() == 403));
+        }
+
+        private void forwardVerifiedCompletion(int expectedSequence) {
+            Network.IO.execute(() -> {
+                if (control != this) return;
+                try {
+                    String path = "/v1/sessions/" + SecureCredentialPlugin.encodePathComponent(session) + "/messages?limit=1";
+                    JSONObject page = SecureCredentialPlugin.executeRequest(
+                        Network.HTTP, device, path, "GET", null, MAX_MESSAGES_HTTP_BYTES);
+                    JSONArray items = page.optJSONArray("messages");
+                    if (items == null || items.length() == 0) return;
+                    JSONObject latest = items.getJSONObject(items.length() - 1);
+                    if (latest.optInt("sequence", 0) == expectedSequence) {
+                        notifyMessageAppended(context, node, session, call, latest);
+                    }
+                } catch (Exception ignored) {
+                    // Refresh on the watch will reconcile if the verification lookup fails.
+                }
+            });
         }
 
         private void disconnected(boolean revoked) {

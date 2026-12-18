@@ -107,7 +107,7 @@ internal data class ChatUiState(
     val error: String? = null,
     val scrollToLatestToken: Int = 0,
     val prependToken: Int = 0,
-    val prependedCount: Int = 0,
+    val prependAnchorId: String? = null,
 )
 
 @Composable
@@ -377,9 +377,14 @@ internal fun ChatMessagesScreen(
         }
     }
     LaunchedEffect(chat.prependToken) {
-        if (chat.prependToken != handledPrependToken && chat.prependedCount > 0) {
+        if (chat.prependToken != handledPrependToken) {
             handledPrependToken = chat.prependToken
-            state.scrollToItem(state.centerItemIndex + chat.prependedCount, state.centerItemScrollOffset)
+            val anchorIndex = chat.prependAnchorId?.let { id ->
+                chat.messages.indexOfFirst { it.id == id }
+            } ?: -1
+            if (anchorIndex >= 0) {
+                state.scrollToItem(prefixCount + anchorIndex)
+            }
         }
     }
 

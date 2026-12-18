@@ -53,6 +53,7 @@ internal class WearChatState {
 
     fun onPageLoaded(page: WearPhone.ChatPage, plan: LoadPlan) {
         if (plan.loadingOlder) {
+            val previousFirstId = ui.messages.firstOrNull()?.id
             val previousCount = ui.messages.size
             val merged = mergeMessages(page.messages, ui.messages)
             val added = (merged.size - previousCount).coerceAtLeast(0)
@@ -65,7 +66,7 @@ internal class WearChatState {
                 hasMore = page.hasMore,
                 error = null,
                 prependToken = if (added > 0) ui.prependToken + 1 else ui.prependToken,
-                prependedCount = added,
+                prependAnchorId = if (added > 0) previousFirstId else ui.prependAnchorId,
             )
             return
         }

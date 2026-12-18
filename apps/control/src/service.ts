@@ -2769,7 +2769,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
           );
         } catch (error) {
           if (busy(error)) return ledgerBusy();
-          if (error instanceof Error && error.message.startsWith("Unknown session "))
+          if (
+            error instanceof Error &&
+            (error.message.startsWith("Unknown session ") ||
+              error.message.startsWith("Deleted session "))
+          )
             return errorResponse("not_found", "Session not found", 404);
           return requestFailure(error, "invalid_request", 400);
         }

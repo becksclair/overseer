@@ -67,4 +67,17 @@ class WearChatStateTest {
         assertEquals(listOf("m1", "m2", "m-live"), state.ui.messages.map { it.id })
         assertFalse(state.shouldLoad("s1"))
     }
+
+    @Test
+    fun loadingOlderRecordsPreviousFirstMessageAsScrollAnchor() {
+        val state = WearChatState()
+        val initialPlan = state.beginLoad("s1", null)!!
+        state.onPageLoaded(page("s1", Triple("m2", 12, "Second"), Triple("m3", 14, "Third")), initialPlan)
+
+        val olderPlan = state.beginLoad("s1", 12)!!
+        state.onPageLoaded(page("s1", Triple("m1", 10, "First")), olderPlan)
+        assertEquals(listOf("m1", "m2", "m3"), state.ui.messages.map { it.id })
+        assertEquals("m2", state.ui.prependAnchorId)
+        assertEquals(1, state.ui.prependToken)
+    }
 }

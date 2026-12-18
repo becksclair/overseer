@@ -92,7 +92,7 @@ class WatchScreenUiTest {
                                     ) + chat.messages,
                                     hasMore = false,
                                     prependToken = chat.prependToken + 1,
-                                    prependedCount = 2,
+                                    prependAnchorId = chat.messages.firstOrNull()?.id,
                                 )
                             },
                             onRefresh = {},

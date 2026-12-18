@@ -119,4 +119,34 @@ public class WearPhoneServiceTest {
         assertEquals("user", projected.getString("role"));
         assertEquals("Hello Kate", projected.getString("text"));
     }
+
+    @Test public void liveChatTrackerWarmsFromReplayAndFlagsPreCallCompletionsForVerification() throws Exception {
+        WearPhoneService.LiveChatTracker tracker = new WearPhoneService.LiveChatTracker();
+        JSONObject replayedAccept = new JSONObject()
+            .put("eventId", "e1").put("sequence", 1).put("type", "TaskAccepted")
+            .put("source", "operator").put("taskId", "t-replay").put("createdAt", "2026-12-18T07:00:00Z")
+            .put("payload", new JSONObject().put("title", "Check").put("queued", false));
+        assertNull(tracker.apply(replayedAccept, true));
+
+        JSONObject replayedReply = new JSONObject()
+            .put("eventId", "e2").put("sequence", 2).put("type", "AssistantTurnFinal")
+            .put("source", "operator").put("createdAt", "2026-12-18T07:00:01Z")
+            .put("payload", new JSONObject().put("text", "Already spoken"));
+        assertNull(tracker.apply(replayedReply, true));
+
+        JSONObject liveDupComplete = new JSONObject()
+            .put("eventId", "e3").put("sequence", 3).put("type", "TaskCompleted")
+            .put("source", "operator").put("taskId", "t-replay").put("createdAt", "2026-12-18T07:00:02Z")
+            .put("payload", new JSONObject().put("summary", "Already spoken"));
+        assertNull(tracker.apply(liveDupComplete, false));
+
+        JSONObject preCallComplete = new JSONObject()
+            .put("eventId", "e4").put("sequence", 4).put("type", "TaskCompleted")
+            .put("source", "operator").put("taskId", "t-pre-call").put("createdAt", "2026-12-18T07:00:03Z")
+            .put("payload", new JSONObject().put("summary", "Finished pre-call task"));
+        WearPhoneService.LiveChatTracker.Result result = tracker.apply(preCallComplete, false);
+        assertNotNull(result);
+        assertTrue(result.verifyWithServer);
+        assertEquals("Finished pre-call task", result.message.getString("text"));
+    }
 }

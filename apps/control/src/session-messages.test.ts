@@ -153,6 +153,15 @@ test("GET /v1/sessions/:id/messages projects user and assistant turns with exact
       (await fetch(`${baseUrl}/v1/sessions/missing-sess/messages`, { headers: adminHeaders }))
         .status,
     ).toBe(404);
+    ledger.database
+      .query(
+        "INSERT INTO deletion_tombstones (tombstone_id, scope, target_session_id, history_generation, deleted_through_sequence, command_id, deleted_at) VALUES (?, 'session', ?, 1, 5, ?, ?)",
+      )
+      .run("tomb-1", "deleted-sess", "cmd-del-1", "2026-12-18T07:00:00.000Z");
+    expect(
+      (await fetch(`${baseUrl}/v1/sessions/deleted-sess/messages`, { headers: adminHeaders }))
+        .status,
+    ).toBe(404);
     expect(
       (
         await fetch(`${baseUrl}/v1/sessions/device-a-sess/messages?limit=0`, {
