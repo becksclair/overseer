@@ -3338,11 +3338,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return json(await options.plugins.install(body, { allowLocalPaths }), 201);
           }
           if (url.pathname === "/v1/plugins/uninstall" && request.method === "POST") {
+            bunServer.timeout(request, 0);
             const body = await readPluginJson(pluginUninstallRequestSchema, "plugin uninstall");
             if (body instanceof Response) return body;
             return json(await options.plugins.uninstall(body));
           }
           if (url.pathname === "/v1/plugins/enable" && request.method === "POST") {
+            bunServer.timeout(request, 0);
             const body = await readPluginJson(pluginEnableRequestSchema, "plugin enable");
             if (body instanceof Response) return body;
             return json(await options.plugins.setEnabled(body));
@@ -3374,6 +3376,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return json(await options.plugins.startOAuth(body));
           }
           if (url.pathname === "/v1/plugins/oauth/disconnect" && request.method === "POST") {
+            bunServer.timeout(request, 0);
             const body = await readPluginJson(
               pluginOAuthDisconnectRequestSchema,
               "OAuth disconnect",

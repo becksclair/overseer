@@ -1302,3 +1302,100 @@ test("admin REST routes require authentication while signed webhook ingress work
     await harness.close();
   }
 });
+
+test("review hardening: clamps oversized catalogs, caps short server leases without renewal loop, blocks concurrent rotateSecret, and ignores disabled plugins", async () => {
+  let fakeNowMs = 1_766_500_000_000;
+  const received: string[] = [];
+  const harness = await createTestHarness({
+    now: () => fakeNowMs,
+    renewalLeadMs: 3_600_000, // 1h default lead
+    onEventReceived: (receipt) => {
+      received.push(receipt.eventId);
+    },
+  });
+
+  try {
+    // S1: Oversized/empty-title cached catalog fields clamp cleanly instead of breaking snapshot().
+    harness.ledger.connectorEvents.saveCachedEvents("whatsapp", "connector", "rev-huge", [
+      {
+        name: "whatsapp.chat_activity",
+        title: "",
+        description: "x".repeat(2_500),
+        delivery: ["webhook", "y".repeat(90)],
+        inputSchema: { type: "object" },
+      },
+    ]);
+    const snap = harness.manager.snapshot();
+    expect(snap.catalogs).toHaveLength(1);
+    expect(snap.catalogs[0]!.events[0]!.title).toBeUndefined();
+    expect(snap.catalogs[0]!.events[0]!.description!.length).toBe(2000);
+
+    // S5: Server caps a default 24h subscribe to a 1h lease -> effective ttlMs is 1h, so dynamicLeadMs = 21m (NOT 1h!).
+    harness.mockServer.behavior.onSubscribe = () => ({
+      resultType: "complete",
+      id: "remote_short_lease",
+      refreshBefore: new Date(fakeNowMs + 3_600_000).toISOString(),
+      cursor: null,
+      truncated: false,
+    });
+    const sub = await harness.manager.subscribe({
+      plugin: "whatsapp",
+      server: "connector",
+      eventName: "whatsapp.chat_activity",
+    });
+    expect(sub.ttlMs).toBe(3_600_000);
+
+    // Immediate reconcile 60s later must NOT loop renewal!
+    harness.mockServer.calls.length = 0;
+    fakeNowMs += 60_000;
+    await harness.manager.reconcileOnce();
+    expect(harness.mockServer.calls.filter((c) => c.method === "events/subscribe")).toHaveLength(0);
+
+    // S3: Overlapping rotateSecret rejects with 409 conflict while first rotation is in flight.
+    let releaseFirstRotate!: () => void;
+    const firstRotateGate = new Promise<void>((resolve) => {
+      releaseFirstRotate = resolve;
+    });
+    harness.mockServer.behavior.onSubscribe = async () => {
+      await firstRotateGate;
+      return {
+        resultType: "complete",
+        id: "remote_rotated",
+        refreshBefore: new Date(fakeNowMs + 3_600_000).toISOString(),
+        cursor: null,
+        truncated: false,
+      };
+    };
+    const firstRotation = harness.manager.rotateSecret(sub.id);
+    await waitFor(() => harness.mockServer.calls.some((c) => c.method === "events/subscribe"));
+    await expect(harness.manager.rotateSecret(sub.id)).rejects.toThrow("in flight");
+    releaseFirstRotate();
+    await firstRotation;
+
+    // S6: Defense-in-depth — disabled plugin ignores incoming signed webhooks cleanly.
+    harness.ledger.plugins.setEnabled("whatsapp", false);
+    const rec = harness.ledger.connectorEvents.getSubscription(sub.id)!;
+    const body = JSON.stringify({
+      eventId: "evt_while_disabled",
+      name: "whatsapp.chat_activity",
+      timestamp: new Date(fakeNowMs).toISOString(),
+      data: { chat_id: "c1", kind: "message" },
+    });
+    const sigHeaders = signStandardWebhook({
+      id: "wh_while_disabled",
+      timestampSec: Math.floor(fakeNowMs / 1000),
+      body,
+      secrets: [rec.secret],
+    });
+    const res = await fetch(rec.callbackUrl, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...sigHeaders },
+      body,
+    });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true, ignored: "disabled" });
+    expect(received).toEqual([]);
+  } finally {
+    await harness.close();
+  }
+});

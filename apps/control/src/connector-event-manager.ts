@@ -159,18 +159,70 @@ async function readBoundedWebhookBytes(request: Request, maxBytes: number): Prom
   return combined;
 }
 
+function clampCatalogForSnapshot(
+  catalog: ReturnType<ConnectorEventStore["listCachedEvents"]>[number],
+): ConnectorEventsSnapshot["catalogs"][number] {
+  return {
+    plugin: catalog.plugin,
+    server: catalog.server.slice(0, 120) || "server",
+    eventsRevision: catalog.eventsRevision.slice(0, 128) || "unknown",
+    events: catalog.events.slice(0, 64).flatMap((event) => {
+      const name = event.name.slice(0, 160);
+      if (!name) return [];
+      const title = event.title ? event.title.slice(0, 200) : undefined;
+      const description =
+        event.description !== undefined ? event.description.slice(0, 2000) : undefined;
+      const delivery = event.delivery
+        .map((mode) => mode.slice(0, 64))
+        .filter((mode) => mode.length > 0)
+        .slice(0, 16);
+      return [
+        {
+          name,
+          ...(title ? { title } : {}),
+          ...(description !== undefined ? { description } : {}),
+          delivery: delivery.length > 0 ? delivery : ["webhook"],
+          inputSchema: event.inputSchema,
+          ...(event.payloadSchema !== undefined ? { payloadSchema: event.payloadSchema } : {}),
+        },
+      ];
+    }),
+    updatedAt: catalog.updatedAt,
+  };
+}
+
 function clampSummaryForSnapshot(
   summary: ConnectorEventSubscriptionSummary,
 ): ConnectorEventSubscriptionSummary {
-  if (summary.lastError === null || summary.lastError.length <= MAX_LAST_ERROR_LENGTH) {
-    return summary;
-  }
-  return { ...summary, lastError: summary.lastError.slice(0, MAX_LAST_ERROR_LENGTH) };
+  return {
+    ...summary,
+    server: summary.server.slice(0, 120) || "server",
+    eventName: summary.eventName.slice(0, 160) || "event",
+    remoteSubscriptionId:
+      summary.remoteSubscriptionId !== null && summary.remoteSubscriptionId.length > 0
+        ? summary.remoteSubscriptionId.slice(0, 256)
+        : null,
+    instructions: summary.instructions !== null ? summary.instructions.slice(0, 1000) : null,
+    lastError:
+      summary.lastError !== null ? summary.lastError.slice(0, MAX_LAST_ERROR_LENGTH) : null,
+  };
 }
 
 function resolveRefreshBeforeMs(refreshBefore: string, fallbackMs: number): number {
   const parsed = Date.parse(refreshBefore);
-  return Number.isFinite(parsed) ? parsed : fallbackMs;
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallbackMs;
+}
+
+function effectiveLeaseTtlMs(
+  requestedTtlMs: number,
+  refreshBeforeMs: number,
+  nowMs: number,
+): number {
+  const grantedMs = refreshBeforeMs - nowMs;
+  if (!Number.isFinite(grantedMs) || grantedMs < 60_000) {
+    return Math.max(60_000, requestedTtlMs);
+  }
+  return Math.max(60_000, Math.min(requestedTtlMs, Math.floor(grantedMs)));
 }
 
 /**
@@ -196,7 +248,6 @@ export class ConnectorEventManager {
   readonly #pendingCallbackAliases = new Map<string, PendingCallbackAlias>();
   readonly #inFlightReceipts = new Set<string>();
   readonly #activeDispatches = new Set<Promise<void>>();
-  readonly #activeBackgroundRenewals = new Set<Promise<void>>();
   readonly #nextRetryAtMs = new Map<string, number>();
   readonly #backgroundAbort = new AbortController();
 
@@ -229,7 +280,7 @@ export class ConnectorEventManager {
   setEventHandler(handler: ConnectorEventReceivedHandler | undefined): void {
     this.#onEventReceived = handler;
     if (this.#started && !this.#closed && handler) {
-      void this.#replayPendingReceipts();
+      void this.#replayPendingReceipts().catch((error) => this.#reportError(error));
     }
   }
 
@@ -246,7 +297,7 @@ export class ConnectorEventManager {
   }
 
   snapshot(): ConnectorEventsSnapshot {
-    const catalogs = this.#store.listCachedEvents().slice(0, 256);
+    const catalogs = this.#store.listCachedEvents().slice(0, 256).map(clampCatalogForSnapshot);
     const subscriptions = this.#store
       .listSafeSummaries()
       .slice(0, 256)
@@ -503,12 +554,15 @@ export class ConnectorEventManager {
         { signal: options?.signal },
       );
 
-      const refreshBeforeMs = resolveRefreshBeforeMs(result.refreshBefore, this.#now() + sub.ttlMs);
+      const nowMs = this.#now();
+      const refreshBeforeMs = resolveRefreshBeforeMs(result.refreshBefore, nowMs + sub.ttlMs);
+      const effectiveTtlMs = effectiveLeaseTtlMs(sub.ttlMs, refreshBeforeMs, nowMs);
 
       const activated = this.#store.activateSubscription(sub.id, {
         remoteSubscriptionId: result.id,
         refreshBeforeMs,
-        now: new Date(this.#now()).toISOString(),
+        ttlMs: effectiveTtlMs,
+        now: new Date(nowMs).toISOString(),
       });
       if (!activated) {
         void this.#pool
@@ -575,12 +629,17 @@ export class ConnectorEventManager {
       );
     }
 
-    if (
-      patch.action === "resume" &&
-      updated.state === "active" &&
-      (updated.refreshBeforeMs === null || updated.refreshBeforeMs <= this.#now())
-    ) {
-      this.#scheduleBackgroundRenewal(updated);
+    if (patch.action === "resume" && updated.state === "active") {
+      const originMismatch =
+        this.#eventsOrigin !== undefined &&
+        URL.parse(updated.callbackUrl)?.origin !== this.#eventsOrigin;
+      const expired = updated.refreshBeforeMs === null || updated.refreshBeforeMs <= this.#now();
+      if (originMismatch || expired) {
+        this.#nextRetryAtMs.delete(updated.id);
+        void this.reconcileOnce().catch((error) =>
+          this.#reportError(error, [updated.secret, updated.previousSecret, updated.callbackToken]),
+        );
+      }
     }
 
     await this.#emitChange();
@@ -635,25 +694,36 @@ export class ConnectorEventManager {
       );
     }
 
-    const newSecret = generateWebhookSecret();
-    this.#protect(newSecret);
-
-    const nowMs = this.#now();
-    const rotated = this.#store.beginSecretRotation(id, {
-      newSecret,
-      overlapUntilMs: nowMs + SECRET_ROTATION_OVERLAP_MS,
-      now: new Date(nowMs).toISOString(),
-    });
-    if (!rotated) {
+    if (this.#inFlightSubscribes.has(id)) {
       throw new ConnectorEventManagerError(
         "conflict",
-        `Cannot rotate secret for subscription "${id}".`,
+        `Subscription "${id}" already has an operation in flight.`,
         409,
       );
     }
 
+    const newSecret = generateWebhookSecret();
+    this.#protect(newSecret);
+
     this.#inFlightSubscribes.add(id);
+    let rotationStarted = false;
+    let remoteRotated = false;
     try {
+      const nowMs = this.#now();
+      const rotated = this.#store.beginSecretRotation(id, {
+        newSecret,
+        overlapUntilMs: nowMs + SECRET_ROTATION_OVERLAP_MS,
+        now: new Date(nowMs).toISOString(),
+      });
+      if (!rotated) {
+        throw new ConnectorEventManagerError(
+          "conflict",
+          `Cannot rotate secret for subscription "${id}".`,
+          409,
+        );
+      }
+      rotationStarted = true;
+
       const result = await this.#pool.subscribeEvent(
         { plugin: rotated.plugin, server: rotated.server },
         {
@@ -664,22 +734,53 @@ export class ConnectorEventManager {
         },
         { signal: options?.signal },
       );
+      remoteRotated = true;
 
+      const finishMs = this.#now();
       const refreshBeforeMs = resolveRefreshBeforeMs(
         result.refreshBefore,
-        this.#now() + rotated.ttlMs,
+        finishMs + rotated.ttlMs,
       );
+      const effectiveTtlMs = effectiveLeaseTtlMs(rotated.ttlMs, refreshBeforeMs, finishMs);
 
       const activated = this.#store.activateSubscription(id, {
         remoteSubscriptionId: result.id,
         refreshBeforeMs,
-        now: new Date(this.#now()).toISOString(),
+        ttlMs: effectiveTtlMs,
+        now: new Date(finishMs).toISOString(),
       });
+      if (!activated) {
+        const fresh = this.#store.getSubscription(id);
+        if (!fresh || fresh.state === "revoking") {
+          void this.#pool
+            .unsubscribeEvent(
+              { plugin: rotated.plugin, server: rotated.server },
+              {
+                name: rotated.eventName,
+                arguments: rotated.arguments,
+                delivery: { mode: "webhook", url: rotated.callbackUrl },
+              },
+            )
+            .catch((error) =>
+              this.#reportError(error, [newSecret, existing.secret, existing.callbackToken]),
+            );
+          throw new ConnectorEventManagerError(
+            "conflict",
+            `Subscription "${id}" was revoked during secret rotation.`,
+            409,
+          );
+        }
+        this.#nextRetryAtMs.delete(id);
+        await this.#emitChange();
+        return this.#store.toSafeSummary(fresh);
+      }
       this.#nextRetryAtMs.delete(id);
       await this.#emitChange();
-      return this.#store.toSafeSummary(activated ?? rotated);
+      return this.#store.toSafeSummary(activated);
     } catch (error) {
-      this.#store.rollbackSecretRotation(id, new Date(this.#now()).toISOString());
+      if (rotationStarted && !remoteRotated) {
+        this.#store.rollbackSecretRotation(id, new Date(this.#now()).toISOString());
+      }
       throw this.#wrapError(error, "rotate_secret_failed", 502, [
         newSecret,
         existing.secret,
@@ -732,9 +833,25 @@ export class ConnectorEventManager {
     }
 
     const alias = this.#pendingCallbackAliases.get(callbackToken);
-    const sub = alias
-      ? this.#store.getSubscription(alias.subscriptionId)
-      : this.#store.getSubscriptionByCallbackToken(callbackToken);
+    let sub: ConnectorEventSubscriptionRecord | undefined;
+    try {
+      sub = alias
+        ? this.#store.getSubscription(alias.subscriptionId)
+        : this.#store.getSubscriptionByCallbackToken(callbackToken);
+    } catch (error) {
+      if (isSqliteBusy(error)) {
+        return webhookJson(
+          { error: { code: "unavailable", message: "Ledger is busy; retry delivery." } },
+          503,
+          { "retry-after": "5" },
+        );
+      }
+      this.#reportError(error, [callbackToken]);
+      return webhookJson(
+        { error: { code: "internal_error", message: "Failed to resolve webhook subscription." } },
+        500,
+      );
+    }
 
     if (!sub) {
       return webhookJson({ error: { code: "not_found", message: "Unknown subscription." } }, 404);
@@ -792,14 +909,8 @@ export class ConnectorEventManager {
       parsed.challenge.length > 0 &&
       parsed.challenge.length <= 256
     ) {
-      const hasActiveRotation =
-        sub.previousSecret !== null &&
-        (sub.previousSecretUntilMs === null || nowMs <= sub.previousSecretUntilMs);
       const allowChallenge =
-        alias !== undefined ||
-        sub.state === "pending" ||
-        this.#inFlightSubscribes.has(sub.id) ||
-        hasActiveRotation;
+        alias !== undefined || sub.state === "pending" || this.#inFlightSubscribes.has(sub.id);
       if (!allowChallenge) {
         return webhookJson(
           { error: { code: "conflict", message: "Unexpected verification challenge." } },
@@ -819,6 +930,27 @@ export class ConnectorEventManager {
 
     if (sub.state === "paused") {
       return webhookJson({ ok: true, ignored: "paused" }, 200);
+    }
+
+    let pluginEnabled = false;
+    try {
+      pluginEnabled = Boolean(this.#stateStore.getInstallation(sub.plugin)?.enabled);
+    } catch (error) {
+      if (isSqliteBusy(error)) {
+        return webhookJson(
+          { error: { code: "unavailable", message: "Ledger is busy; retry delivery." } },
+          503,
+          { "retry-after": "5" },
+        );
+      }
+      this.#reportError(error, [sub.secret, sub.previousSecret, sub.callbackToken]);
+      return webhookJson(
+        { error: { code: "internal_error", message: "Failed to verify plugin state." } },
+        500,
+      );
+    }
+    if (!pluginEnabled) {
+      return webhookJson({ ok: true, ignored: "disabled" }, 200);
     }
 
     if (!("data" in parsed)) {
@@ -855,7 +987,23 @@ export class ConnectorEventManager {
       );
     }
 
-    const cachedCatalog = this.#store.getCachedEvents(sub.plugin, sub.server);
+    let cachedCatalog: ReturnType<ConnectorEventStore["getCachedEvents"]>;
+    try {
+      cachedCatalog = this.#store.getCachedEvents(sub.plugin, sub.server);
+    } catch (error) {
+      if (isSqliteBusy(error)) {
+        return webhookJson(
+          { error: { code: "unavailable", message: "Ledger is busy; retry delivery." } },
+          503,
+          { "retry-after": "5" },
+        );
+      }
+      this.#reportError(error, [sub.secret, sub.previousSecret, sub.callbackToken]);
+      return webhookJson(
+        { error: { code: "internal_error", message: "Failed to load event catalog." } },
+        500,
+      );
+    }
     const descriptor = cachedCatalog?.events.find((event) => event.name === sub.eventName);
     if (descriptor?.payloadSchema) {
       let validPayload = false;
@@ -930,7 +1078,7 @@ export class ConnectorEventManager {
     }
 
     if (this.#onEventReceived) {
-      void this.#replayPendingReceipts();
+      void this.#replayPendingReceipts().catch((error) => this.#reportError(error));
     }
 
     this.#reconcileTimer = setInterval(() => {
@@ -962,7 +1110,7 @@ export class ConnectorEventManager {
     }
     this.#backgroundAbort.abort();
     await this.#activeReconcile?.catch(() => undefined);
-    await Promise.allSettled([...this.#activeBackgroundRenewals, ...this.#activeDispatches]);
+    await Promise.allSettled(this.#activeDispatches);
   }
 
   async #runReconcile(): Promise<void> {
@@ -971,17 +1119,22 @@ export class ConnectorEventManager {
     this.#store.clearExpiredPreviousSecrets(this.#now());
 
     let changed = false;
-    const activeSubs = this.#store.listSubscriptions({ states: ["active", "degraded"] });
+    const candidateIds = this.#store
+      .listSubscriptions({ states: ["active", "degraded"] })
+      .map((sub) => sub.id);
 
-    for (const sub of activeSubs) {
+    for (const id of candidateIds) {
       if (this.#closed || this.#backgroundAbort.signal.aborted) break;
-      if (this.#inFlightSubscribes.has(sub.id)) continue;
+      if (this.#inFlightSubscribes.has(id)) continue;
+
+      const sub = this.#store.getSubscription(id);
+      if (!sub || (sub.state !== "active" && sub.state !== "degraded")) continue;
       if (!this.#stateStore.getInstallation(sub.plugin)?.enabled) continue;
 
       const currentOrigin = URL.parse(sub.callbackUrl)?.origin;
       if (this.#eventsOrigin && currentOrigin !== this.#eventsOrigin) {
         if (this.#isBackedOff(sub.id)) continue;
-        if (await this.#migrateOrigin(sub, this.#eventsOrigin)) changed = true;
+        if (await this.#migrateOrigin(sub.id, this.#eventsOrigin)) changed = true;
         continue;
       }
 
@@ -990,7 +1143,7 @@ export class ConnectorEventManager {
         sub.refreshBeforeMs === null || sub.refreshBeforeMs <= this.#now() + dynamicLeadMs;
       if (!due || this.#isBackedOff(sub.id)) continue;
 
-      if (await this.#renewSubscription(sub)) changed = true;
+      if (await this.#renewSubscription(sub.id)) changed = true;
     }
 
     if (changed && !this.#closed) {
@@ -998,11 +1151,10 @@ export class ConnectorEventManager {
     }
   }
 
-  async #migrateOrigin(
-    sub: ConnectorEventSubscriptionRecord,
-    targetOrigin: string,
-  ): Promise<boolean> {
-    if (this.#closed || this.#inFlightSubscribes.has(sub.id)) return false;
+  async #migrateOrigin(id: string, targetOrigin: string): Promise<boolean> {
+    if (this.#closed || this.#inFlightSubscribes.has(id)) return false;
+    const sub = this.#store.getSubscription(id);
+    if (!sub || (sub.state !== "active" && sub.state !== "degraded")) return false;
 
     const newToken = randomBytes(32).toString("base64url");
     this.#protect(newToken);
@@ -1023,8 +1175,10 @@ export class ConnectorEventManager {
         { signal: this.#backgroundAbort.signal },
       );
 
-      const refreshBeforeMs = resolveRefreshBeforeMs(result.refreshBefore, this.#now() + sub.ttlMs);
-      const nowIso = new Date(this.#now()).toISOString();
+      const nowMs = this.#now();
+      const refreshBeforeMs = resolveRefreshBeforeMs(result.refreshBefore, nowMs + sub.ttlMs);
+      const effectiveTtlMs = effectiveLeaseTtlMs(sub.ttlMs, refreshBeforeMs, nowMs);
+      const nowIso = new Date(nowMs).toISOString();
 
       const updatedTarget = this.#store.updateCallbackTarget(sub.id, {
         callbackToken: newToken,
@@ -1053,6 +1207,7 @@ export class ConnectorEventManager {
       this.#store.activateSubscription(sub.id, {
         remoteSubscriptionId: result.id,
         refreshBeforeMs,
+        ttlMs: effectiveTtlMs,
         now: nowIso,
       });
       this.#nextRetryAtMs.delete(sub.id);
@@ -1081,8 +1236,10 @@ export class ConnectorEventManager {
     }
   }
 
-  async #renewSubscription(sub: ConnectorEventSubscriptionRecord): Promise<boolean> {
-    if (this.#closed || this.#inFlightSubscribes.has(sub.id)) return false;
+  async #renewSubscription(id: string): Promise<boolean> {
+    if (this.#closed || this.#inFlightSubscribes.has(id)) return false;
+    const sub = this.#store.getSubscription(id);
+    if (!sub || (sub.state !== "active" && sub.state !== "degraded")) return false;
 
     this.#inFlightSubscribes.add(sub.id);
     try {
@@ -1097,13 +1254,35 @@ export class ConnectorEventManager {
         { signal: this.#backgroundAbort.signal },
       );
 
-      const refreshBeforeMs = resolveRefreshBeforeMs(result.refreshBefore, this.#now() + sub.ttlMs);
+      const nowMs = this.#now();
+      const refreshBeforeMs = resolveRefreshBeforeMs(result.refreshBefore, nowMs + sub.ttlMs);
+      const effectiveTtlMs = effectiveLeaseTtlMs(sub.ttlMs, refreshBeforeMs, nowMs);
 
-      this.#store.activateSubscription(sub.id, {
+      const activated = this.#store.activateSubscription(sub.id, {
         remoteSubscriptionId: result.id,
         refreshBeforeMs,
-        now: new Date(this.#now()).toISOString(),
+        ttlMs: effectiveTtlMs,
+        now: new Date(nowMs).toISOString(),
       });
+      if (!activated) {
+        const fresh = this.#store.getSubscription(sub.id);
+        if (!fresh || fresh.state === "revoking") {
+          try {
+            await this.#pool.unsubscribeEvent(
+              { plugin: sub.plugin, server: sub.server },
+              {
+                name: sub.eventName,
+                arguments: sub.arguments,
+                delivery: { mode: "webhook", url: sub.callbackUrl },
+              },
+              { signal: this.#backgroundAbort.signal },
+            );
+          } catch (error) {
+            this.#reportError(error, [sub.secret, sub.previousSecret, sub.callbackToken]);
+          }
+        }
+        return false;
+      }
       this.#nextRetryAtMs.delete(sub.id);
       return true;
     } catch (error) {
@@ -1114,28 +1293,15 @@ export class ConnectorEventManager {
     }
   }
 
-  #scheduleBackgroundRenewal(sub: ConnectorEventSubscriptionRecord): void {
-    if (this.#closed) return;
-    const run = this.#renewSubscription(sub)
-      .then(async (changed) => {
-        if (changed && !this.#closed) await this.#emitChange();
-      })
-      .catch((error) =>
-        this.#reportError(error, [sub.secret, sub.previousSecret, sub.callbackToken]),
-      )
-      .finally(() => {
-        this.#activeBackgroundRenewals.delete(run);
-      });
-    this.#activeBackgroundRenewals.add(run);
-  }
-
   #recordBackgroundFailure(
     sub: ConnectorEventSubscriptionRecord,
     error: unknown,
     extraSecrets: ReadonlyArray<string | null | undefined> = [],
   ): void {
     if (this.#closed || this.#backgroundAbort.signal.aborted) return;
-    const secrets = [sub.secret, sub.previousSecret, sub.callbackToken, ...extraSecrets];
+    const fresh = this.#store.getSubscription(sub.id);
+    if (!fresh || (fresh.state !== "active" && fresh.state !== "degraded")) return;
+    const secrets = [fresh.secret, fresh.previousSecret, fresh.callbackToken, ...extraSecrets];
     const rawMessage = error instanceof Error ? error.message : String(error);
     const scrubbed = scrubMessage(rawMessage, secrets).slice(0, MAX_LAST_ERROR_LENGTH);
     const nowMs = this.#now();
@@ -1143,7 +1309,7 @@ export class ConnectorEventManager {
       error: scrubbed,
       now: new Date(nowMs).toISOString(),
     });
-    const failures = updated?.consecutiveFailures ?? sub.consecutiveFailures + 1;
+    const failures = updated?.consecutiveFailures ?? fresh.consecutiveFailures + 1;
     const backoffMs = Math.min(
       MAX_RENEWAL_BACKOFF_MS,
       BASE_RENEWAL_BACKOFF_MS * 2 ** Math.max(0, failures - 1),
@@ -1163,6 +1329,8 @@ export class ConnectorEventManager {
     for (const sub of subs) {
       this.#store.markRevoking(sub.id, nowIso);
       this.#nextRetryAtMs.delete(sub.id);
+    }
+    for (const sub of subs) {
       try {
         await this.#pool.unsubscribeEvent(
           { plugin: sub.plugin, server: sub.server },
@@ -1262,6 +1430,13 @@ export class ConnectorEventManager {
       return scrubbed === error.message
         ? error
         : new ConnectorEventManagerError(error.code, scrubbed, error.status);
+    }
+    if (isSqliteBusy(error)) {
+      return new ConnectorEventManagerError(
+        "unavailable",
+        "Ledger is busy; retry the request.",
+        503,
+      );
     }
     if (error instanceof PortableMcpAuthRequiredError) {
       return new ConnectorEventManagerError(
