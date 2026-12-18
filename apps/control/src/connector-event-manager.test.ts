@@ -1399,3 +1399,222 @@ test("review hardening: clamps oversized catalogs, caps short server leases with
     await harness.close();
   }
 });
+
+test("Bugbot & security hardening: sub-60s lease cap, revocation retry/cleanup, replace revocation, disable-vs-subscribe race, and close() drain", async () => {
+  let fakeNowMs = 1_766_500_000_000;
+  const harness = await createTestHarness({
+    now: () => fakeNowMs,
+    renewalLeadMs: 3_600_000,
+  });
+
+  try {
+    // 1. Sub-60s granted lease (30s) caps ttlMs to 30s so reconcile does not loop every tick.
+    harness.mockServer.behavior.onSubscribe = () => ({
+      resultType: "complete",
+      id: "remote_30s",
+      refreshBefore: new Date(fakeNowMs + 30_000).toISOString(),
+      cursor: null,
+      truncated: false,
+    });
+    const shortSub = await harness.manager.subscribe({
+      plugin: "whatsapp",
+      server: "connector",
+      eventName: "whatsapp.chat_activity",
+    });
+    expect(shortSub.ttlMs).toBe(30_000);
+    harness.mockServer.calls.length = 0;
+    fakeNowMs += 10_000; // 20s left > 10.5s dynamic lead -> not due yet
+    await harness.manager.reconcileOnce();
+    expect(harness.mockServer.calls.filter((c) => c.method === "events/subscribe")).toHaveLength(0);
+    fakeNowMs += 10_000; // 10s left <= 10.5s dynamic lead -> due once
+    await harness.manager.reconcileOnce();
+    expect(harness.mockServer.calls.filter((c) => c.method === "events/subscribe")).toHaveLength(1);
+    harness.mockServer.behavior.onSubscribe = undefined;
+
+    // 2. Failed remote revocation keeps row revoking, retries in reconcile, then deletes row + secrets while keeping 410 Gone.
+    const shortRec = harness.ledger.connectorEvents.getSubscription(shortSub.id)!;
+    let failUnsubscribe = true;
+    harness.mockServer.behavior.onUnsubscribe = () => {
+      if (failUnsubscribe) return { error: { code: -32000, message: "Temporary outage" } };
+      return { removed: true };
+    };
+    await harness.manager.unsubscribe(shortSub.id);
+    expect(harness.ledger.connectorEvents.getSubscription(shortSub.id)?.state).toBe("revoking");
+
+    // Retry succeeds after 30s backoff -> row and local secrets deleted, stale webhook still returns 410 Gone.
+    failUnsubscribe = false;
+    fakeNowMs += 35_000;
+    await harness.manager.reconcileOnce();
+    expect(harness.ledger.connectorEvents.getSubscription(shortSub.id)).toBeUndefined();
+    expect(await harness.manager.unsubscribe(shortSub.id)).toEqual({ removed: true });
+    const staleBody = JSON.stringify({
+      eventId: "evt_after_cleanup",
+      name: "whatsapp.chat_activity",
+      timestamp: new Date(fakeNowMs).toISOString(),
+      data: { chat_id: "c1", kind: "message" },
+    });
+    const staleHeaders = signStandardWebhook({
+      id: "wh_after_cleanup",
+      timestampSec: Math.floor(fakeNowMs / 1000),
+      body: staleBody,
+      secrets: [shortRec.secret],
+    });
+    const staleRes = await fetch(shortRec.callbackUrl, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...staleHeaders },
+      body: staleBody,
+    });
+    expect(staleRes.status).toBe(410);
+    harness.mockServer.behavior.onUnsubscribe = undefined;
+
+    // 3. PluginManager.install({ replace: true, enable: true }) revokes existing subscriptions immediately.
+    const beforeReplaceSub = await harness.manager.subscribe({
+      plugin: "whatsapp",
+      server: "connector",
+      eventName: "whatsapp.chat_activity",
+    });
+    const beforeReplaceRec = harness.ledger.connectorEvents.getSubscription(beforeReplaceSub.id)!;
+    const replacementSource = join(harness.root, "replacement-whatsapp");
+    mkdirSync(join(replacementSource, ".claude-plugin"), { recursive: true });
+    writeFileSync(
+      join(replacementSource, ".claude-plugin", "plugin.json"),
+      JSON.stringify({ name: "whatsapp", version: "2.0.0", description: "Replaced WhatsApp" }),
+    );
+    writeFileSync(
+      join(replacementSource, ".mcp.json"),
+      JSON.stringify({
+        mcpServers: {
+          connector: { type: "http", url: harness.mockServer.url },
+        },
+      }),
+    );
+    harness.mockServer.calls.length = 0;
+    await harness.pluginManager.install(
+      { source: replacementSource, replace: true, enable: true },
+      { allowLocalPaths: true },
+    );
+    expect(harness.ledger.connectorEvents.listSubscriptions({ plugin: "whatsapp" })).toHaveLength(
+      0,
+    );
+    expect(harness.mockServer.calls.filter((c) => c.method === "events/unsubscribe")).toHaveLength(
+      1,
+    );
+    const replacedRes = await fetch(beforeReplaceRec.callbackUrl, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...staleHeaders },
+      body: staleBody,
+    });
+    expect(replacedRes.status).toBe(410);
+
+    // 4. Concurrent subscribe() racing with plugin revocation/disable cannot leave a live subscription.
+    let releaseRaceSubscribe!: () => void;
+    const raceSubscribeGate = new Promise<void>((resolve) => {
+      releaseRaceSubscribe = resolve;
+    });
+    harness.mockServer.calls.length = 0;
+    harness.mockServer.behavior.onSubscribe = async () => {
+      await raceSubscribeGate;
+      return {
+        resultType: "complete",
+        id: "remote_race_loser",
+        refreshBefore: new Date(fakeNowMs + 3_600_000).toISOString(),
+        cursor: null,
+        truncated: false,
+      };
+    };
+    const racingSubscribe = harness.manager.subscribe({
+      plugin: "whatsapp",
+      server: "connector",
+      eventName: "whatsapp.chat_activity",
+    });
+    await waitFor(() => harness.mockServer.calls.some((c) => c.method === "events/subscribe"));
+    // Trigger revocation generation bump (simulating concurrent disable/replace/OAuth disconnect)
+    // before the in-flight subscribe RPC returns -> must cancel & send compensating unsubscribe.
+    await harness.manager.revokeForPlugin("whatsapp");
+    releaseRaceSubscribe();
+    await expect(racingSubscribe).rejects.toThrow("cancelled");
+    expect(harness.ledger.connectorEvents.listSubscriptions({ plugin: "whatsapp" })).toHaveLength(
+      0,
+    );
+    expect(
+      harness.mockServer.calls.filter((c) => c.method === "events/unsubscribe").length,
+    ).toBeGreaterThanOrEqual(1);
+
+    // Also verify real PluginManager.setEnabled(false) racing with an in-flight subscribe leaves 0 rows.
+    let releaseDisableRace!: () => void;
+    const disableRaceGate = new Promise<void>((resolve) => {
+      releaseDisableRace = resolve;
+    });
+    harness.mockServer.calls.length = 0;
+    harness.mockServer.behavior.onSubscribe = async () => {
+      await disableRaceGate;
+      return {
+        resultType: "complete",
+        id: "remote_disable_loser",
+        refreshBefore: new Date(fakeNowMs + 3_600_000).toISOString(),
+        cursor: null,
+        truncated: false,
+      };
+    };
+    const disableRaceOutcome = harness.manager
+      .subscribe({
+        plugin: "whatsapp",
+        server: "connector",
+        eventName: "whatsapp.chat_activity",
+      })
+      .then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+    await waitFor(() => harness.mockServer.calls.some((c) => c.method === "events/subscribe"));
+    await harness.pluginManager.setEnabled({ plugin: "whatsapp", enabled: false });
+    releaseDisableRace();
+    expect(await disableRaceOutcome).toBeInstanceOf(Error);
+    expect(harness.manager.snapshot().subscriptions).toHaveLength(0);
+    for (const row of harness.ledger.connectorEvents.listSubscriptions({ plugin: "whatsapp" })) {
+      expect(row.state).toBe("revoking");
+    }
+    harness.mockServer.behavior.onSubscribe = undefined;
+
+    // 5. close() aborts and awaits in-flight subscribe operations before returning.
+    await harness.pluginManager.setEnabled({ plugin: "whatsapp", enabled: true });
+    let subscribeSettled = false;
+    let releaseClosingRpc!: () => void;
+    const closingRpcGate = new Promise<void>((resolve) => {
+      releaseClosingRpc = resolve;
+    });
+    harness.mockServer.calls.length = 0;
+    harness.mockServer.behavior.onSubscribe = async () => {
+      await closingRpcGate;
+      return {
+        resultType: "complete",
+        id: "remote_closing",
+        refreshBefore: new Date(fakeNowMs + 3_600_000).toISOString(),
+        cursor: null,
+        truncated: false,
+      };
+    };
+    const inFlightOutcome = harness.manager
+      .subscribe({
+        plugin: "whatsapp",
+        server: "connector",
+        eventName: "whatsapp.send_failed",
+      })
+      .then(
+        () => undefined,
+        (error: unknown) => error,
+      )
+      .finally(() => {
+        subscribeSettled = true;
+      });
+    await waitFor(() => harness.mockServer.calls.some((c) => c.method === "events/subscribe"));
+
+    const closePromise = harness.manager.close();
+    releaseClosingRpc();
+    await closePromise;
+    expect(await inFlightOutcome).toBeInstanceOf(Error);
+    expect(subscribeSettled).toBe(true);
+  } finally {
+    await harness.close();
+  }
+});

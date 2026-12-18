@@ -219,11 +219,13 @@ function effectiveLeaseTtlMs(
   nowMs: number,
 ): number {
   const grantedMs = refreshBeforeMs - nowMs;
-  if (!Number.isFinite(grantedMs) || grantedMs < 60_000) {
-    return Math.max(60_000, requestedTtlMs);
+  if (!Number.isFinite(grantedMs) || grantedMs <= 0) {
+    return Math.max(1_000, requestedTtlMs);
   }
-  return Math.max(60_000, Math.min(requestedTtlMs, Math.floor(grantedMs)));
+  return Math.max(1_000, Math.min(requestedTtlMs, Math.floor(grantedMs)));
 }
+
+const MAX_RECENTLY_REVOKED = 512;
 
 /**
  * Daemon-owned lifecycle coordinator for MCP connector event subscriptions, signed Standard
@@ -248,7 +250,12 @@ export class ConnectorEventManager {
   readonly #pendingCallbackAliases = new Map<string, PendingCallbackAlias>();
   readonly #inFlightReceipts = new Set<string>();
   readonly #activeDispatches = new Set<Promise<void>>();
+  readonly #activeOperations = new Set<Promise<unknown>>();
   readonly #nextRetryAtMs = new Map<string, number>();
+  readonly #pluginRevokeGeneration = new Map<string, number>();
+  readonly #revokingPlugins = new Map<string, number>();
+  readonly #recentlyRevokedTokens = new Map<string, number>();
+  readonly #recentlyRevokedIds = new Map<string, number>();
   readonly #backgroundAbort = new AbortController();
 
   #started = false;
@@ -371,6 +378,15 @@ export class ConnectorEventManager {
     options?: { signal?: AbortSignal },
   ): Promise<ConnectorEventsSnapshot> {
     this.#assertOpen();
+    return this.#trackOperation(this.#refreshCatalogsInternal(filter, options));
+  }
+
+  async #refreshCatalogsInternal(
+    filter?: { plugin?: string; server?: string },
+    options?: { signal?: AbortSignal },
+  ): Promise<ConnectorEventsSnapshot> {
+    this.#assertOpen();
+    const signal = this.#combineSignal(options?.signal);
     const discovered = await discoverPortablePluginPackages(this.#pluginsRoots);
     const installations = new Map(
       this.#stateStore.listInstallations().map((record) => [record.plugin, record]),
@@ -405,17 +421,18 @@ export class ConnectorEventManager {
         try {
           await this.#pool.listEvents(
             { plugin: pkg.name, server: server.name },
-            { refresh: true, signal: options?.signal },
+            { refresh: true, signal },
           );
         } catch (error) {
           throw this.#wrapError(error, "refresh_failed", 502);
         }
       } else {
         for (const server of pkg.components.mcpServers) {
+          if (this.#closed) break;
           try {
             await this.#pool.listEvents(
               { plugin: pkg.name, server: server.name },
-              { refresh: true, signal: options?.signal },
+              { refresh: true, signal },
             );
           } catch (error) {
             this.#reportError(error);
@@ -424,12 +441,14 @@ export class ConnectorEventManager {
       }
     } else {
       for (const pkg of discovered.plugins) {
+        if (this.#closed) break;
         if (!installations.get(pkg.name)?.enabled) continue;
         for (const server of pkg.components.mcpServers) {
+          if (this.#closed) break;
           try {
             await this.#pool.listEvents(
               { plugin: pkg.name, server: server.name },
-              { refresh: true, signal: options?.signal },
+              { refresh: true, signal },
             );
           } catch (error) {
             this.#reportError(error);
@@ -438,11 +457,21 @@ export class ConnectorEventManager {
       }
     }
 
-    await this.#emitChange();
+    if (!this.#closed) {
+      await this.#emitChange();
+    }
     return this.snapshot();
   }
 
   async subscribe(
+    input: ConnectorEventSubscriptionCreateRequest,
+    options?: { signal?: AbortSignal },
+  ): Promise<ConnectorEventSubscriptionSummary> {
+    this.#assertOpen();
+    return this.#trackOperation(this.#subscribeInternal(input, options));
+  }
+
+  async #subscribeInternal(
     input: ConnectorEventSubscriptionCreateRequest,
     options?: { signal?: AbortSignal },
   ): Promise<ConnectorEventSubscriptionSummary> {
@@ -456,6 +485,15 @@ export class ConnectorEventManager {
       );
     }
 
+    if ((this.#revokingPlugins.get(input.plugin) ?? 0) > 0) {
+      throw new ConnectorEventManagerError(
+        "conflict",
+        `Plugin "${input.plugin}" is currently revoking event subscriptions.`,
+        409,
+      );
+    }
+    const startGeneration = this.#pluginRevokeGeneration.get(input.plugin) ?? 0;
+
     const installation = this.#stateStore.getInstallation(input.plugin);
     if (!installation?.enabled) {
       throw new ConnectorEventManagerError(
@@ -465,11 +503,12 @@ export class ConnectorEventManager {
       );
     }
 
+    const signal = this.#combineSignal(options?.signal);
     let catalog;
     try {
       catalog = await this.#pool.listEvents(
         { plugin: input.plugin, server: input.server },
-        { signal: options?.signal },
+        { signal },
       );
     } catch (error) {
       throw this.#wrapError(error, "catalog_failed", 502);
@@ -507,6 +546,15 @@ export class ConnectorEventManager {
         "invalid_request",
         `Arguments for event "${input.eventName}" did not match the event schema.`,
         400,
+      );
+    }
+
+    this.#assertOpen();
+    if (!this.#isPluginStillSubscribable(input.plugin, startGeneration)) {
+      throw new ConnectorEventManagerError(
+        "conflict",
+        `Plugin "${input.plugin}" changed state before subscription started.`,
+        409,
       );
     }
 
@@ -551,8 +599,26 @@ export class ConnectorEventManager {
           ttlMs: sub.ttlMs,
           delivery: { mode: "webhook", url: callbackUrl, secret },
         },
-        { signal: options?.signal },
+        { signal },
       );
+
+      if (this.#closed || !this.#isPluginStillSubscribable(input.plugin, startGeneration)) {
+        if (!this.#closed) {
+          this.#store.markRevoking(sub.id, new Date(this.#now()).toISOString());
+          await this.#completeRevocation(
+            this.#store.getSubscription(sub.id) ?? sub,
+            this.#backgroundAbort.signal,
+            { alreadyInFlight: true },
+          );
+        } else {
+          this.#compensateUnsubscribe(sub, [secret, callbackToken]);
+        }
+        throw new ConnectorEventManagerError(
+          "conflict",
+          `Subscription "${sub.id}" was cancelled because plugin "${input.plugin}" was disabled, replaced, or closed.`,
+          409,
+        );
+      }
 
       const nowMs = this.#now();
       const refreshBeforeMs = resolveRefreshBeforeMs(result.refreshBefore, nowMs + sub.ttlMs);
@@ -565,16 +631,7 @@ export class ConnectorEventManager {
         now: new Date(nowMs).toISOString(),
       });
       if (!activated) {
-        void this.#pool
-          .unsubscribeEvent(
-            { plugin: input.plugin, server: input.server },
-            {
-              name: input.eventName,
-              arguments: args,
-              delivery: { mode: "webhook", url: callbackUrl },
-            },
-          )
-          .catch((error) => this.#reportError(error, [secret, callbackToken]));
+        this.#compensateUnsubscribe(sub, [secret, callbackToken]);
         throw new ConnectorEventManagerError(
           "conflict",
           `Subscription "${sub.id}" was cancelled before activation completed.`,
@@ -586,8 +643,18 @@ export class ConnectorEventManager {
       await this.#emitChange();
       return this.#store.toSafeSummary(activated);
     } catch (error) {
-      if (this.#store.getSubscription(sub.id)?.state === "pending") {
-        this.#store.deleteSubscription(sub.id);
+      if (!this.#closed) {
+        const current = this.#store.getSubscription(sub.id);
+        if (current?.state === "pending") {
+          this.#store.deleteSubscription(sub.id);
+        } else if (
+          current?.state === "revoking" &&
+          this.#stateStore.getInstallation(sub.plugin)?.enabled
+        ) {
+          await this.#completeRevocation(current, this.#backgroundAbort.signal, {
+            alreadyInFlight: true,
+          });
+        }
       }
       throw this.#wrapError(error, "subscribe_failed", 502, [secret, callbackToken]);
     } finally {
@@ -648,36 +715,50 @@ export class ConnectorEventManager {
 
   async unsubscribe(id: string, options?: { signal?: AbortSignal }): Promise<{ removed: boolean }> {
     this.#assertOpen();
+    return this.#trackOperation(this.#unsubscribeInternal(id, options));
+  }
+
+  async #unsubscribeInternal(
+    id: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<{ removed: boolean }> {
+    this.#assertOpen();
     const existing = this.#store.getSubscription(id);
     if (!existing) {
+      if (this.#recentlyRevokedIds.has(id)) {
+        return { removed: true };
+      }
       throw new ConnectorEventManagerError("not_found", `Subscription "${id}" was not found.`, 404);
     }
+
+    const signal = this.#combineSignal(options?.signal);
     if (existing.state === "revoking") {
+      if (!this.#inFlightSubscribes.has(id)) {
+        await this.#completeRevocation(existing, signal);
+      }
       return { removed: true };
     }
 
     this.#store.markRevoking(id, new Date(this.#now()).toISOString());
     this.#nextRetryAtMs.delete(id);
+    const revokingSub = this.#store.getSubscription(id) ?? existing;
+    await this.#completeRevocation(revokingSub, signal);
 
-    try {
-      await this.#pool.unsubscribeEvent(
-        { plugin: existing.plugin, server: existing.server },
-        {
-          name: existing.eventName,
-          arguments: existing.arguments,
-          delivery: { mode: "webhook", url: existing.callbackUrl },
-        },
-        { signal: options?.signal },
-      );
-    } catch (error) {
-      this.#reportError(error, [existing.secret, existing.previousSecret, existing.callbackToken]);
+    if (!this.#closed) {
+      await this.#emitChange();
     }
-
-    await this.#emitChange();
     return { removed: true };
   }
 
   async rotateSecret(
+    id: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<ConnectorEventSubscriptionSummary> {
+    this.#assertOpen();
+    return this.#trackOperation(this.#rotateSecretInternal(id, options));
+  }
+
+  async #rotateSecretInternal(
     id: string,
     options?: { signal?: AbortSignal },
   ): Promise<ConnectorEventSubscriptionSummary> {
@@ -704,6 +785,7 @@ export class ConnectorEventManager {
 
     const newSecret = generateWebhookSecret();
     this.#protect(newSecret);
+    const signal = this.#combineSignal(options?.signal);
 
     this.#inFlightSubscribes.add(id);
     let rotationStarted = false;
@@ -732,9 +814,13 @@ export class ConnectorEventManager {
           ttlMs: rotated.ttlMs,
           delivery: { mode: "webhook", url: rotated.callbackUrl, secret: newSecret },
         },
-        { signal: options?.signal },
+        { signal },
       );
       remoteRotated = true;
+
+      if (this.#closed) {
+        throw new ConnectorEventManagerError("closed", "Connector event manager is closing.", 503);
+      }
 
       const finishMs = this.#now();
       const refreshBeforeMs = resolveRefreshBeforeMs(
@@ -752,18 +838,11 @@ export class ConnectorEventManager {
       if (!activated) {
         const fresh = this.#store.getSubscription(id);
         if (!fresh || fresh.state === "revoking") {
-          void this.#pool
-            .unsubscribeEvent(
-              { plugin: rotated.plugin, server: rotated.server },
-              {
-                name: rotated.eventName,
-                arguments: rotated.arguments,
-                delivery: { mode: "webhook", url: rotated.callbackUrl },
-              },
-            )
-            .catch((error) =>
-              this.#reportError(error, [newSecret, existing.secret, existing.callbackToken]),
-            );
+          this.#compensateUnsubscribe(rotated, [
+            newSecret,
+            existing.secret,
+            existing.callbackToken,
+          ]);
           throw new ConnectorEventManagerError(
             "conflict",
             `Subscription "${id}" was revoked during secret rotation.`,
@@ -778,7 +857,7 @@ export class ConnectorEventManager {
       await this.#emitChange();
       return this.#store.toSafeSummary(activated);
     } catch (error) {
-      if (rotationStarted && !remoteRotated) {
+      if (!this.#closed && rotationStarted && !remoteRotated) {
         this.#store.rollbackSecretRotation(id, new Date(this.#now()).toISOString());
       }
       throw this.#wrapError(error, "rotate_secret_failed", 502, [
@@ -791,18 +870,49 @@ export class ConnectorEventManager {
     }
   }
 
+  /**
+   * Serializes plugin teardown (disable, uninstall, replace, OAuth disconnect) against concurrent
+   * `subscribe()` calls so a subscription cannot activate after a plugin stops being eligible.
+   */
+  async withPluginRevocation<T>(plugin: string, operation: () => Promise<T>): Promise<T> {
+    this.#pluginRevokeGeneration.set(plugin, (this.#pluginRevokeGeneration.get(plugin) ?? 0) + 1);
+    this.#revokingPlugins.set(plugin, (this.#revokingPlugins.get(plugin) ?? 0) + 1);
+    try {
+      return await operation();
+    } finally {
+      const remaining = (this.#revokingPlugins.get(plugin) ?? 1) - 1;
+      if (remaining <= 0) {
+        this.#revokingPlugins.delete(plugin);
+      } else {
+        this.#revokingPlugins.set(plugin, remaining);
+      }
+    }
+  }
+
   async revokeForPlugin(plugin: string): Promise<void> {
-    const subs = this.#store
-      .listSubscriptions({ plugin })
-      .filter((sub) => sub.state !== "revoking");
-    await this.#revokeList(subs);
+    if (this.#closed) return;
+    await this.#trackOperation(
+      this.withPluginRevocation(plugin, async () => {
+        if (this.#closed) return;
+        const subs = this.#store
+          .listSubscriptions({ plugin })
+          .filter((sub) => sub.state !== "revoking");
+        await this.#revokeList(subs);
+      }),
+    );
   }
 
   async revokeForServer(plugin: string, server: string): Promise<void> {
-    const subs = this.#store
-      .listSubscriptions({ plugin, server })
-      .filter((sub) => sub.state !== "revoking");
-    await this.#revokeList(subs);
+    if (this.#closed) return;
+    await this.#trackOperation(
+      this.withPluginRevocation(plugin, async () => {
+        if (this.#closed) return;
+        const subs = this.#store
+          .listSubscriptions({ plugin, server })
+          .filter((sub) => sub.state !== "revoking");
+        await this.#revokeList(subs);
+      }),
+    );
   }
 
   clearCachedEventsForPlugin(plugin: string): void {
@@ -810,6 +920,13 @@ export class ConnectorEventManager {
   }
 
   async handleWebhook(callbackToken: string, request: Request): Promise<Response> {
+    if (this.#closed) {
+      return webhookJson(
+        { error: { code: "unavailable", message: "Service is shutting down." } },
+        503,
+        { "retry-after": "5" },
+      );
+    }
     if (request.method !== "POST") {
       return webhookJson(
         { error: { code: "method_not_allowed", message: "Method Not Allowed" } },
@@ -854,6 +971,9 @@ export class ConnectorEventManager {
     }
 
     if (!sub) {
+      if (this.#recentlyRevokedTokens.has(callbackToken)) {
+        return webhookJson({ error: { code: "gone", message: "Subscription revoked." } }, 410);
+      }
       return webhookJson({ error: { code: "not_found", message: "Unknown subscription." } }, 404);
     }
     if (sub.state === "revoking") {
@@ -1109,8 +1229,20 @@ export class ConnectorEventManager {
       this.#reconcileTimer = undefined;
     }
     this.#backgroundAbort.abort();
-    await this.#activeReconcile?.catch(() => undefined);
-    await Promise.allSettled(this.#activeDispatches);
+
+    // Drain reconciliation, mutating RPCs, compensating unsubscribes, and receipt dispatches
+    // until no tracked background promises remain before the daemon closes the pool/ledger.
+    while (
+      this.#activeReconcile ||
+      this.#activeOperations.size > 0 ||
+      this.#activeDispatches.size > 0
+    ) {
+      const batch: Promise<unknown>[] = [];
+      if (this.#activeReconcile) batch.push(this.#activeReconcile);
+      batch.push(...this.#activeOperations);
+      batch.push(...this.#activeDispatches);
+      await Promise.allSettled(batch);
+    }
   }
 
   async #runReconcile(): Promise<void> {
@@ -1119,6 +1251,33 @@ export class ConnectorEventManager {
     this.#store.clearExpiredPreviousSecrets(this.#now());
 
     let changed = false;
+
+    const revokingIds = this.#store
+      .listSubscriptions({ states: ["revoking"] })
+      .map((sub) => sub.id);
+    for (const id of revokingIds) {
+      if (this.#closed || this.#backgroundAbort.signal.aborted) break;
+      if (this.#inFlightSubscribes.has(id) || this.#isBackedOff(id)) continue;
+
+      const sub = this.#store.getSubscription(id);
+      if (!sub || sub.state !== "revoking") continue;
+
+      const installation = this.#stateStore.getInstallation(sub.plugin);
+      const effectiveExpiryMs = sub.refreshBeforeMs ?? Date.parse(sub.createdAt) + sub.ttlMs;
+      const leaseExpired =
+        Number.isFinite(effectiveExpiryMs) && this.#now() > effectiveExpiryMs + 60_000;
+      if (!installation || leaseExpired) {
+        this.#finalizeRevokedRow(sub);
+        changed = true;
+        continue;
+      }
+      if (!installation.enabled) continue;
+
+      if (await this.#completeRevocation(sub, this.#backgroundAbort.signal)) {
+        changed = true;
+      }
+    }
+
     const candidateIds = this.#store
       .listSubscriptions({ states: ["active", "degraded"] })
       .map((sub) => sub.id);
@@ -1331,20 +1490,123 @@ export class ConnectorEventManager {
       this.#nextRetryAtMs.delete(sub.id);
     }
     for (const sub of subs) {
-      try {
-        await this.#pool.unsubscribeEvent(
-          { plugin: sub.plugin, server: sub.server },
-          {
-            name: sub.eventName,
-            arguments: sub.arguments,
-            delivery: { mode: "webhook", url: sub.callbackUrl },
-          },
-        );
-      } catch (error) {
-        this.#reportError(error, [sub.secret, sub.previousSecret, sub.callbackToken]);
-      }
+      if (this.#closed) break;
+      const latest = this.#store.getSubscription(sub.id) ?? sub;
+      await this.#completeRevocation(latest, this.#backgroundAbort.signal);
     }
-    await this.#emitChange();
+    if (!this.#closed) {
+      await this.#emitChange();
+    }
+  }
+
+  async #completeRevocation(
+    sub: ConnectorEventSubscriptionRecord,
+    signal?: AbortSignal,
+    options?: { alreadyInFlight?: boolean },
+  ): Promise<boolean> {
+    const alreadyInFlight = options?.alreadyInFlight === true;
+    if (this.#closed || (!alreadyInFlight && this.#inFlightSubscribes.has(sub.id))) return false;
+    if (!alreadyInFlight) this.#inFlightSubscribes.add(sub.id);
+    try {
+      await this.#pool.unsubscribeEvent(
+        { plugin: sub.plugin, server: sub.server },
+        {
+          name: sub.eventName,
+          arguments: sub.arguments,
+          delivery: { mode: "webhook", url: sub.callbackUrl },
+        },
+        { signal },
+      );
+      if (!this.#closed) {
+        this.#finalizeRevokedRow(sub);
+      }
+      return true;
+    } catch (error) {
+      if (this.#closed || this.#backgroundAbort.signal.aborted) return false;
+      const secrets = [sub.secret, sub.previousSecret, sub.callbackToken];
+      const rawMessage = error instanceof Error ? error.message : String(error);
+      const scrubbed = scrubMessage(rawMessage, secrets).slice(0, MAX_LAST_ERROR_LENGTH);
+      const nowMs = this.#now();
+      const updated = this.#store.recordSubscriptionFailure(sub.id, {
+        error: scrubbed,
+        now: new Date(nowMs).toISOString(),
+      });
+      const failures = updated?.consecutiveFailures ?? sub.consecutiveFailures + 1;
+      const backoffMs = Math.min(
+        MAX_RENEWAL_BACKOFF_MS,
+        BASE_RENEWAL_BACKOFF_MS * 2 ** Math.max(0, failures - 1),
+      );
+      this.#nextRetryAtMs.set(sub.id, nowMs + backoffMs);
+      this.#reportError(error, secrets);
+      return false;
+    } finally {
+      if (!alreadyInFlight) this.#inFlightSubscribes.delete(sub.id);
+    }
+  }
+
+  #finalizeRevokedRow(sub: ConnectorEventSubscriptionRecord): void {
+    this.#recordRecentlyRevoked(sub.id, sub.callbackToken);
+    this.#nextRetryAtMs.delete(sub.id);
+    this.#store.deleteSubscription(sub.id);
+  }
+
+  #recordRecentlyRevoked(id: string, callbackToken: string): void {
+    const nowMs = this.#now();
+    this.#recentlyRevokedTokens.delete(callbackToken);
+    this.#recentlyRevokedTokens.set(callbackToken, nowMs);
+    while (this.#recentlyRevokedTokens.size > MAX_RECENTLY_REVOKED) {
+      const oldest = this.#recentlyRevokedTokens.keys().next().value;
+      if (oldest === undefined) break;
+      this.#recentlyRevokedTokens.delete(oldest);
+    }
+    this.#recentlyRevokedIds.delete(id);
+    this.#recentlyRevokedIds.set(id, nowMs);
+    while (this.#recentlyRevokedIds.size > MAX_RECENTLY_REVOKED) {
+      const oldest = this.#recentlyRevokedIds.keys().next().value;
+      if (oldest === undefined) break;
+      this.#recentlyRevokedIds.delete(oldest);
+    }
+  }
+
+  #isPluginStillSubscribable(plugin: string, startGeneration: number): boolean {
+    if ((this.#revokingPlugins.get(plugin) ?? 0) > 0) return false;
+    if ((this.#pluginRevokeGeneration.get(plugin) ?? 0) !== startGeneration) return false;
+    return Boolean(this.#stateStore.getInstallation(plugin)?.enabled);
+  }
+
+  #combineSignal(signal?: AbortSignal): AbortSignal {
+    if (!signal) return this.#backgroundAbort.signal;
+    return AbortSignal.any([this.#backgroundAbort.signal, signal]);
+  }
+
+  #trackOperation<T>(promise: Promise<T>): Promise<T> {
+    this.#activeOperations.add(promise);
+    const cleanup = () => {
+      this.#activeOperations.delete(promise);
+    };
+    promise.then(cleanup, cleanup);
+    return promise;
+  }
+
+  #compensateUnsubscribe(
+    sub: Pick<
+      ConnectorEventSubscriptionRecord,
+      "plugin" | "server" | "eventName" | "arguments" | "callbackUrl"
+    >,
+    secrets: ReadonlyArray<string | null | undefined>,
+  ): void {
+    const promise = this.#pool
+      .unsubscribeEvent(
+        { plugin: sub.plugin, server: sub.server },
+        {
+          name: sub.eventName,
+          arguments: sub.arguments,
+          delivery: { mode: "webhook", url: sub.callbackUrl },
+        },
+        { signal: this.#backgroundAbort.signal },
+      )
+      .catch((error) => this.#reportError(error, secrets));
+    this.#trackOperation(promise);
   }
 
   #dispatchReceiptAsync(
