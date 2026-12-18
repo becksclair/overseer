@@ -436,6 +436,7 @@ export function createDecisionsAffectJudge(options: DecisionsAffectJudgeOptions)
         cueText: formatAffectCue(
           { effectiveAction, perceivedState, directInquireVerified },
           snapshot,
+          input.locale,
         ),
         latencyMs: reply.latencyMs,
         usage,
@@ -557,6 +558,7 @@ export function createLocalOnlyAffectJudge(options: LocalOnlyAffectJudgeOptions 
         cueText: formatAffectCue(
           { effectiveAction, perceivedState, directInquireVerified },
           snapshot,
+          input.locale,
         ),
         latencyMs: 0,
         usage: { ...NO_USAGE },

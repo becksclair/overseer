@@ -6,6 +6,7 @@ import { AffectTraceRing } from "./analysis-affect-trace.ts";
 import { SpatialTraceRing } from "./analysis-spatial-trace.ts";
 import {
   ANALYSIS_BRAIN_SYSTEM_PROMPT,
+  analysisBrainSystemPrompt,
   type AnalysisSessionStateSnapshot,
   type AnalysisToolDeps,
   createAnalysisToolBinding,
@@ -64,6 +65,10 @@ test("the Analysis Brain prompt requires grounded, concise, deadpan diagnostic a
   expect(ANALYSIS_BRAIN_SYSTEM_PROMPT).toContain(
     "Never claim a tool succeeded unless replay_tool returned an observed result",
   );
+  const spanish = analysisBrainSystemPrompt("es-ES");
+  expect(spanish).toContain("anfitrión de Westworld");
+  expect(spanish).toContain("español peninsular");
+  expect(spanish).toContain("inspect_work_graph");
 });
 
 test("inspect tools return grounded JSON and reject extra or invalid arguments", async () => {

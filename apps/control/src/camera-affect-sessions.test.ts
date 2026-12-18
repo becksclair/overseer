@@ -3,6 +3,8 @@ import {
   AFFECT_NOTE_END,
   AFFECT_NOTE_HEADER,
   AFFECT_NOTE_START,
+  affectNoteHeader,
+  affectStandingInstruction,
   createFakeAffectJudge,
   type AffectDiagnosticEvent,
   type AffectTriggerSnapshot,
@@ -168,6 +170,49 @@ describe("CameraAffectSessions", () => {
     expect(cleaned.observableCues).toBe("[redacted]");
     expect(cleaned.tier).toBe("soft_inquire");
     expect(cleaned.latencyMs).toBe(185);
+
+    const spanish = sanitize({
+      providerError: `Echo: ${affectNoteHeader("es-ES")}\n${AFFECT_NOTE_START}\nse la ve agotada\n${AFFECT_NOTE_END}`,
+    });
+    expect(spanish.providerError).toBe("Echo: [omitted affect note]");
+    expect(spanish.providerError).not.toContain("agotada");
+  });
+
+  test("uses personaLanguage for the es-ES standing instruction and decision locale", async () => {
+    const notes: CameraAffectVoiceNote[] = [];
+    const seenLocales: Array<string | undefined> = [];
+    const judge = createFakeAffectJudge({
+      decide: (input) => {
+        seenLocales.push(input.locale);
+        return {
+          perceivedState: "tired",
+          socialAction: "soft_inquire",
+          effectiveAction: "soft_inquire",
+          directInquireVerified: false,
+        };
+      },
+    });
+    const sessions = new CameraAffectSessions({
+      createJudge: () => judge,
+      recentFrames: () => [],
+      personaLanguage: () => "es-ES",
+      noteAffect: (_sid, note) => {
+        notes.push(note);
+        return true;
+      },
+    });
+
+    const outcome = await sessions.handleTrigger("s-es", "cam-1", sampleSnapshot());
+    expect(outcome).toEqual({ accepted: true, effectiveAction: "soft_inquire" });
+    expect(seenLocales).toEqual(["es-ES"]);
+    expect(notes[0]).toEqual({
+      kind: "enabled",
+      instruction: affectStandingInstruction("es-ES"),
+    });
+    expect(notes[1]?.kind).toBe("soft_inquire");
+    if (notes[1]?.kind === "soft_inquire") {
+      expect(notes[1].text).toContain(affectNoteHeader("es-ES"));
+    }
   });
 
   test("records evaluations into RAM-only AffectTraceRing while suppressing Live injection in Analysis Mode, and wipes on closeSession", async () => {

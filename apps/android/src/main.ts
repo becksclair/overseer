@@ -113,7 +113,7 @@ import { createLiveCameraControls } from "./live-camera.ts";
 import { mountCallOutputPicker } from "./call-output-picker.tsx";
 import { AndroidGeminiHost } from "./gemini-host.ts";
 import {
-  LIVE_INTERRUPT_INSTRUCTION,
+  liveInterruptInstruction,
   LiveSpeakingState,
   liveAppendEvent,
 } from "@overseer/provider-openai";
@@ -1126,6 +1126,16 @@ const chatTimeline = mountChatTimeline(conversation, {
   onSubmitEditableTable: submitEditedTable,
 });
 $("#jump-latest").addEventListener("click", () => chatTimeline.jumpToLatest());
+function assistantNameForPersona(personaId?: string, displayName?: string): string {
+  if (personaId === "base") return "Overseer";
+  return displayName?.trim() || "Kate";
+}
+function setActiveAssistantName(displayName?: string, personaId?: string) {
+  const name = assistantNameForPersona(personaId, displayName);
+  chatTimeline.setAssistantName(name);
+  taskInput.placeholder = `Message ${name}…`;
+  taskInput.setAttribute("aria-label", `Message ${name}`);
+}
 
 const androidPlanApi: PlanChecklistPanelApi = {
   async getPlan(sessionId) {
@@ -1857,6 +1867,7 @@ async function onControlMessage(raw: string) {
     if (acceptanceStartupEvents.length < 64) acceptanceStartupEvents.push("session");
     const next = owningClientSessionSchema.parse(message);
     if (!thread.acceptSession(next)) return;
+    setActiveAssistantName(next.persona.displayName, next.persona.id);
     planChecklist.setSession(next.sessionId, null, String(next.connectionEpoch));
     openAiMedia?.resumeControl(next);
     stagedGeminiSnapshot = undefined;
@@ -2037,10 +2048,20 @@ type OpenAiMediaStage = {
 
 function startSpokenFarewell(generation: number, isPlaybackActive: () => boolean) {
   spokenFarewell?.close();
-  const farewell = new SpokenFarewell(() => {
-    if (voiceCall.isCurrent(generation) && spokenFarewell === farewell)
-      void finishConversation().catch(showError);
-  }, isPlaybackActive);
+  const farewell = new SpokenFarewell(
+    () => {
+      if (voiceCall.isCurrent(generation) && spokenFarewell === farewell)
+        void finishConversation().catch(showError);
+    },
+    isPlaybackActive,
+    {
+      locale: thread.identity?.persona.language,
+      assistantName: assistantNameForPersona(
+        thread.identity?.persona.id,
+        thread.identity?.persona.displayName,
+      ),
+    },
+  );
   spokenFarewell = farewell;
   return farewell;
 }
@@ -3182,6 +3203,11 @@ async function loadSettings() {
   let defaults = defaultSettingsRecordSchema.parse(await Native.getDefaultSettings());
   const root = $("#settings");
   const settingsResult = $("#settings-result");
+  const personaName = (personaId: string) =>
+    assistantNameForPersona(
+      personaId,
+      capabilities.personas.find((item) => item.id === personaId)?.displayName,
+    );
   const render = () => {
     root.replaceChildren();
     const form = document.createElement("form");
@@ -3198,6 +3224,28 @@ async function loadSettings() {
         ),
       ),
     );
+    const voiceSelect = document.createElement("select");
+    const voiceField = labelled("Voice", voiceSelect);
+    const syncVoices = (preferredVoice?: string) => {
+      const selectedPersona = capabilities.personas.find((item) => item.id === persona.value);
+      const voices = selectedPersona?.voices;
+      voiceSelect.replaceChildren();
+      if (voices && voices.length > 1) {
+        for (const item of voices) voiceSelect.add(new Option(item.label, item.id));
+        voiceSelect.value =
+          preferredVoice && voices.some((item) => item.id === preferredVoice)
+            ? preferredVoice
+            : voices[0]!.id;
+        voiceField.hidden = false;
+      } else {
+        voiceField.hidden = true;
+      }
+    };
+    persona.addEventListener("change", () => {
+      syncVoices();
+      settingsResult.textContent = "";
+    });
+    syncVoices(defaults.settings.realtime.voice);
     capabilities.realtime.models
       .filter((item) => item.selectable)
       .forEach((item) =>
@@ -3229,6 +3277,7 @@ async function loadSettings() {
     effort.disabled = !reasoning;
     form.append(
       labelled("Persona", persona),
+      voiceField,
       labelled("Voice model", model),
       labelled("Operator effort", effort),
     );
@@ -3241,6 +3290,15 @@ async function loadSettings() {
     });
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
+      const previousPersonaId = defaults.settings.persona_id;
+      const previousVoice = defaults.settings.realtime.voice;
+      const selectedPersona = capabilities.personas.find((item) => item.id === persona.value);
+      const selectedVoices = selectedPersona?.voices;
+      const selectedVoice =
+        selectedVoices && selectedVoices.length > 1 && voiceSelect.value
+          ? voiceSelect.value
+          : undefined;
+      const { voice: _drop, ...restRealtime } = defaults.settings.realtime;
       defaults = defaultSettingsRecordSchema.parse(
         await Native.patchDefaultSettings({
           expectedRevision: defaults.revision,
@@ -3248,8 +3306,9 @@ async function loadSettings() {
             ...defaults.settings,
             persona_id: persona.value,
             realtime: {
-              ...defaults.settings.realtime,
+              ...restRealtime,
               model: model.value as VoiceSettings["realtime"]["model"],
+              ...(selectedVoice ? { voice: selectedVoice } : {}),
             },
             operator: reasoning
               ? withOperatorOption(defaults.settings.operator, reasoning.id, effort.value)
@@ -3257,12 +3316,44 @@ async function loadSettings() {
           },
         }),
       );
-      settingsResult.textContent = "Defaults saved";
+      const personaChanged = defaults.settings.persona_id !== previousPersonaId;
+      const voiceChanged = defaults.settings.realtime.voice !== previousVoice;
+      const activePersonaId = thread.identity?.persona.id ?? selectedCatalogRecord?.persona.id;
+      const usesDifferentPersona =
+        activePersonaId !== undefined && activePersonaId !== defaults.settings.persona_id;
+      const nextName = personaName(defaults.settings.persona_id) ?? "Kate";
+      if (
+        (personaChanged || voiceChanged || usesDifferentPersona) &&
+        voiceCall.phase === "idle" &&
+        activeTaskId === undefined &&
+        !lifecycleBusy
+      ) {
+        thread.forget();
+        await Native.disconnectControl().catch(() => ({ closed: false }));
+        selectedSessionId = undefined;
+        selectedCatalogRecord = undefined;
+        localStorage.removeItem("overseer:android:selected-session");
+        stagedGeminiSnapshot = undefined;
+        lastGeminiContextDelivery = undefined;
+        pendingGeminiSessionIdentity = undefined;
+        deliveryController.reset();
+        clearTask();
+        clearChat();
+        clearWorkStatus();
+        setSessionConnection();
+        setActiveAssistantName(nextName);
+        renderCatalog();
+        settingsResult.textContent = `Defaults saved — next call uses ${nextName}`;
+      } else {
+        settingsResult.textContent = "Defaults saved";
+      }
       render();
     });
     root.append(form);
   };
   render();
+  if (!thread.identity && voiceCall.phase === "idle")
+    setActiveAssistantName(personaName(defaults.settings.persona_id));
 }
 function operatorEffortLabel(value: string) {
   return value === "xhigh"
@@ -3562,7 +3653,10 @@ interruptButton.addEventListener("click", () => {
   if (activeProvider === "gemini") geminiHost?.interrupt();
   else {
     spokenFarewell?.reset();
-    void sendOpenAiAppend("instructions", LIVE_INTERRUPT_INSTRUCTION).catch(showError);
+    void sendOpenAiAppend(
+      "instructions",
+      liveInterruptInstruction(thread.identity?.persona.language),
+    ).catch(showError);
   }
 });
 cancelButton.addEventListener("click", () => {

@@ -4,6 +4,9 @@
  * and may put a few things into the call. Browser-safe.
  */
 
+import type { VoiceLocale } from "@overseer/protocol";
+import { openAiPrompts } from "./prompts/index.ts";
+
 type LiveActivity = "listening" | "speaking" | "standby";
 
 /** Live reports standby explicitly. Infer speaking from the assistant's transcript. */
@@ -84,8 +87,11 @@ export class LiveContextMeter {
  * appended instruction cuts the speech short. Instructions stay in the session for good, so it
  * says it applies only to that moment.
  */
-export const LIVE_INTERRUPT_INSTRUCTION =
-  "She just pressed interrupt. Stop the reply you are giving now and listen. This applies only to that reply, not to anything you say later.";
+export function liveInterruptInstruction(locale?: VoiceLocale | null): string {
+  return openAiPrompts(locale).liveInterruptInstruction;
+}
+
+export const LIVE_INTERRUPT_INSTRUCTION = liveInterruptInstruction("en");
 
 /**
  * An event that puts text into the call from the client side: `commentary` is spoken in the

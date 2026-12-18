@@ -1,15 +1,28 @@
 import { readFileSync } from "node:fs";
-import { expect, test } from "bun:test";
+import { expect, mock, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { AudioChip, formatAudioTime, middleTruncateAttachmentName } from "./audio-chip.tsx";
 import { ChatMarkdown } from "./markdown.tsx";
 import { groupRows } from "./model.ts";
-import {
+
+const renderedElements: unknown[] = [];
+mock.module("react-dom/client", () => ({
+  createRoot() {
+    return {
+      render(element: unknown) {
+        renderedElements.push(element);
+      },
+      unmount() {},
+    };
+  },
+}));
+const {
   CompactionDivider,
   formatMessageTimestamp,
   Message,
+  mountChatTimeline,
   splitCompactionText,
-} from "./timeline.tsx";
+} = await import("./timeline.tsx");
 
 test("a compaction row stands alone and renders as a labelled divider with split detail", () => {
   const row = { id: "c1", role: "compaction" as const, text: "Context compacted 91% → 34%" };
@@ -76,6 +89,51 @@ test("user message renders actions and timestamp below the bubble rather than in
     />,
   );
   expect(timestampOnlyHtml).toContain('tabindex="0"');
+});
+
+test("assistant messages use the configured assistant name", () => {
+  const html = renderToStaticMarkup(
+    <Message
+      row={{ id: "a1", role: "assistant", text: "Hola." }}
+      options={{ assistantName: "Marta" }}
+      copy
+      timestamps
+      entering={false}
+      actionsVisible={false}
+      onRevealActions={() => {}}
+      onDismissActions={() => {}}
+    />,
+  );
+  expect(html).toContain('aria-label="Marta"');
+});
+
+test("mountChatTimeline updates the assistant author label live without remounting", async () => {
+  const container = {
+    textContent: "",
+    classList: { add() {}, remove() {} },
+    addEventListener() {},
+    removeEventListener() {},
+    clientHeight: 0,
+    scrollHeight: 0,
+    scrollTop: 0,
+  } as unknown as HTMLElement;
+  renderedElements.length = 0;
+  const handle = mountChatTimeline(container);
+  expect(handle.setAssistantName).toBeTypeOf("function");
+  await Promise.resolve();
+  const renderedName = () =>
+    (renderedElements.at(-1) as { props?: { options?: { assistantName?: string } } })?.props
+      ?.options?.assistantName;
+  expect(renderedName()).toBeUndefined();
+
+  handle.setAssistantName("Marta");
+  await Promise.resolve();
+  expect(renderedName()).toBe("Marta");
+
+  handle.setAssistantName("Overseer");
+  await Promise.resolve();
+  expect(renderedName()).toBe("Overseer");
+  handle.destroy();
 });
 
 test("day-aware message timestamps format today, yesterday, and older dates", () => {

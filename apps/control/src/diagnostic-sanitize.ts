@@ -1,4 +1,8 @@
-import { AFFECT_NOTE_END, AFFECT_NOTE_HEADER, AFFECT_NOTE_START } from "@overseer/camera-affect";
+import {
+  AFFECT_NOTE_END,
+  AFFECT_NOTE_START,
+  ALL_AFFECT_NOTE_HEADERS,
+} from "@overseer/camera-affect";
 import { CAMERA_LOG_HEADER } from "./camera-sessions.ts";
 
 /** Longest text kept from one field. A longer one is cut and its full length recorded. */
@@ -63,11 +67,15 @@ function cameraSceneLog(): RegExp {
   }
   return cachedCameraSceneLog;
 }
-const escapedAffectHeader = AFFECT_NOTE_HEADER.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
-const escapedAffectStart = AFFECT_NOTE_START.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
-const escapedAffectEnd = AFFECT_NOTE_END.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+const escapedAffectHeaders = [...ALL_AFFECT_NOTE_HEADERS]
+  .toSorted((a, b) => b.length - a.length)
+  .map(escapeRegExp)
+  .join("|");
+const escapedAffectStart = escapeRegExp(AFFECT_NOTE_START);
+const escapedAffectEnd = escapeRegExp(AFFECT_NOTE_END);
 const affectNoteBlock = new RegExp(
-  `(?:${escapedAffectHeader}(?:\\r?\\n|\\\\n))?${escapedAffectStart}[\\s\\S]*?(?:${escapedAffectEnd}|$)`,
+  `(?:(?:${escapedAffectHeaders})(?:\\r?\\n|\\\\n))?${escapedAffectStart}[\\s\\S]*?(?:${escapedAffectEnd}|$)`,
   "gu",
 );
 

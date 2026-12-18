@@ -17,7 +17,17 @@
  *
  * Usage: bun run release:mac [--publishable] [--output dist/mac]
  */
-import { copyFile, cp, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
+import {
+  copyFile,
+  cp,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { buildDesktopArtifacts } from "./build-desktop.ts";
@@ -109,7 +119,12 @@ export async function buildBundledDaemon(contents: string, desktopEval = false):
     [".agents/skills/music-playback/SKILL.md", "skills/music-playback/SKILL.md"],
     ["packages/t3-operator/skills/kate-learn/SKILL.md", "skills/kate-learn/SKILL.md"],
   ];
-  for (const persona of ["base", "sky"])
+  const personasRoot = join(projectRoot, "packages/personas/personas");
+  const personas = (await readdir(personasRoot, { withFileTypes: true }))
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => entry.name)
+    .toSorted((left, right) => left.localeCompare(right));
+  for (const persona of personas)
     for (const name of ["persona.json", "live.md", "operator.md"])
       assets.push([`packages/personas/personas/${persona}/${name}`, `personas/${persona}/${name}`]);
   for (const [source, destination] of assets) {

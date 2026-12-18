@@ -6,8 +6,9 @@ import type {
 } from "@overseer/operator-contract";
 import type { AffectTraceRing } from "./analysis-affect-trace.ts";
 import type { SpatialTraceRing } from "./analysis-spatial-trace.ts";
+import type { VoiceLocale } from "@overseer/protocol";
 import {
-  ANALYSIS_BRAIN_SYSTEM_PROMPT,
+  analysisBrainSystemPrompt,
   createAnalysisToolBinding,
   type AnalysisSessionStateSnapshot,
   type FlightRecorderReader,
@@ -73,7 +74,7 @@ export class AnalysisModeCoordinator {
     return this.#sessions.has(sessionId);
   }
 
-  enter(sessionId: string, model: OperatorModelSelection): number {
+  enter(sessionId: string, model: OperatorModelSelection, locale?: VoiceLocale): number {
     if (this.#closed) throw new Error("AnalysisModeCoordinator is closed");
     const existing = this.#sessions.get(sessionId);
     if (existing) return existing.epoch;
@@ -83,7 +84,7 @@ export class AnalysisModeCoordinator {
     const operatorPromise = this.#brain.createEphemeral(
       childId,
       model,
-      ANALYSIS_BRAIN_SYSTEM_PROMPT,
+      analysisBrainSystemPrompt(locale),
       {
         allowTools: true,
         admit: () => !this.#closed && this.#sessions.get(sessionId)?.epoch === epoch,

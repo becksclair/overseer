@@ -5,6 +5,7 @@ import { chmodSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import {
   loadBundledPersonas,
+  resolvePersonaVoice,
   type PersonaRegistry,
   type PersonaSnapshot,
 } from "@overseer/personas";
@@ -98,6 +99,7 @@ import {
   type AndroidEnrollmentTicketRequest,
   type AttachmentMetadata,
   attachmentMimeSchema,
+  resolveVoiceLocale,
   type EnrolledAndroidDevice,
 } from "@overseer/protocol";
 import {
@@ -298,6 +300,7 @@ type SessionCatalogRow = {
   persona_id: string;
   persona_revision: number;
   persona_display_name: string;
+  persona_language: string | null;
 };
 
 type SessionAuthorizationRow = {
@@ -2513,7 +2516,10 @@ export class Ledger {
 
   updateDefaultSettings(expectedRevision: number, input: unknown): DefaultSettingsRecord {
     const settings = selectableVoiceSettingsSchema.parse(input);
-    this.#personas.get(settings.persona_id);
+    const persona = this.#personas.get(settings.persona_id);
+    if (settings.realtime.voice !== undefined) {
+      resolvePersonaVoice(persona, "openai", settings.realtime.voice);
+    }
     return this.transaction(() => {
       this.assertNoGlobalDeletionFreezeInside();
       const current = this.defaultSettings();
@@ -2805,7 +2811,8 @@ export class Ledger {
         SELECT s.session_id, s.provider, s.created_at, s.updated_at,
                s.last_event_sequence, b.thread_generation, b.context_epoch,
                b.context_start_sequence, p.persona_id, p.persona_revision,
-               json_extract(p.snapshot_json, '$.displayName') AS persona_display_name
+               json_extract(p.snapshot_json, '$.displayName') AS persona_display_name,
+               json_extract(p.snapshot_json, '$.language') AS persona_language
         FROM sessions s
         JOIN operator_thread_bindings b
           ON b.voice_session_id = s.session_id AND b.status = 'active'
@@ -2850,7 +2857,8 @@ export class Ledger {
         SELECT s.session_id, s.provider, s.created_at, s.updated_at,
                s.last_event_sequence, b.thread_generation, b.context_epoch,
                b.context_start_sequence, p.persona_id, p.persona_revision,
-               json_extract(p.snapshot_json, '$.displayName') AS persona_display_name
+               json_extract(p.snapshot_json, '$.displayName') AS persona_display_name,
+               json_extract(p.snapshot_json, '$.language') AS persona_language
         FROM sessions s
         JOIN operator_thread_bindings b
           ON b.voice_session_id = s.session_id AND b.status = 'active'
@@ -3094,6 +3102,7 @@ export class Ledger {
           id: row.persona_id,
           revision: row.persona_revision,
           displayName: row.persona_display_name,
+          ...(row.persona_language ? { language: resolveVoiceLocale(row.persona_language) } : {}),
         },
         ...(deletion
           ? {

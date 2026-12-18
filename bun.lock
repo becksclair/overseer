@@ -98,12 +98,14 @@
       "name": "@overseer/camera-affect",
       "dependencies": {
         "@overseer/camera-vision": "workspace:*",
+        "@overseer/protocol": "workspace:*",
         "zod": "4.6.7",
       },
     },
     "packages/camera-vision": {
       "name": "@overseer/camera-vision",
       "dependencies": {
+        "@overseer/protocol": "workspace:*",
         "zod": "4.6.7",
       },
     },
@@ -119,6 +121,9 @@
     },
     "packages/personas": {
       "name": "@overseer/personas",
+      "dependencies": {
+        "@overseer/protocol": "workspace:*",
+      },
     },
     "packages/protocol": {
       "name": "@overseer/protocol",

@@ -28,4 +28,53 @@ describe("Voice settings UI", () => {
     expect(source).toContain("capabilities.brain");
     expect(source).not.toContain("operatorDriverForm");
   });
+
+  test("offers persona voices in desktop and Android settings and only saves them when declared", () => {
+    const html = readFileSync(join(desktopRoot, "renderer.html"), "utf8");
+    const desktopSource = readFileSync(join(desktopRoot, "src/desktop-app.ts"), "utf8");
+    const androidMain = readFileSync(join(androidRoot, "src/main.ts"), "utf8");
+
+    const personaField = html.indexOf('id="settings-persona"');
+    const voiceField = html.indexOf('id="settings-voice-field"');
+    const voiceSelect = html.indexOf('id="settings-voice"');
+    const modelField = html.indexOf('id="settings-model"');
+    expect(personaField).toBeGreaterThan(-1);
+    expect(voiceField).toBeGreaterThan(personaField);
+    expect(voiceSelect).toBeGreaterThan(voiceField);
+    expect(modelField).toBeGreaterThan(voiceSelect);
+    expect(html).toMatch(/id="settings-voice-field"[^>]*hidden/);
+    expect(html).toContain("realtime.voice");
+
+    expect(desktopSource).toContain("settingsPersonas = capabilities.personas");
+    expect(desktopSource).toContain("function syncVoiceOptions(");
+    expect(desktopSource).toContain('personaSelect.addEventListener("change"');
+    expect(desktopSource).toContain("voiceField.hidden");
+    expect(desktopSource).toContain("const { voice: _drop, ...restRealtime }");
+    expect(desktopSource).toContain("setActiveAssistantName(");
+    expect(desktopSource).toContain("questionEyebrow.textContent = `${name} has a question`");
+    expect(desktopSource).toContain("liveInterruptInstruction(identity?.persona.language)");
+    expect(desktopSource).toContain("locale: identity?.persona.language");
+    expect(desktopSource).toContain(
+      "assistantNameForPersona(identity?.persona.id, identity?.persona.displayName)",
+    );
+
+    expect(androidMain).toContain('labelled("Voice", voiceSelect)');
+    expect(androidMain).toContain("voiceField.hidden");
+    expect(androidMain).toContain("const { voice: _drop, ...restRealtime }");
+    expect(androidMain).toContain(
+      "setActiveAssistantName(next.persona.displayName, next.persona.id)",
+    );
+    expect(androidMain).toContain("liveInterruptInstruction(thread.identity?.persona.language)");
+    expect(androidMain).toContain("locale: thread.identity?.persona.language");
+    expect(androidMain).toContain("thread.identity?.persona.displayName");
+  });
+
+  test("ChatTimeline exposes a live assistant-name setter", () => {
+    const source = readFileSync(
+      join(desktopRoot, "../../packages/ui/src/chat/timeline.tsx"),
+      "utf8",
+    );
+    expect(source).toContain("setAssistantName(name: string)");
+    expect(source).toContain("options={effectiveOptions}");
+  });
 });

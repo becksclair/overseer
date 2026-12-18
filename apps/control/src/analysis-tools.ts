@@ -1,5 +1,10 @@
 import { createHash } from "node:crypto";
-import type { CallUsageRollup, MonthlyUsageRollup, WorkGraphSnapshot } from "@overseer/protocol";
+import type {
+  CallUsageRollup,
+  MonthlyUsageRollup,
+  VoiceLocale,
+  WorkGraphSnapshot,
+} from "@overseer/protocol";
 import { describeComputerObservation, type OperatorToolBinding } from "@overseer/operator-contract";
 import { z } from "zod";
 import type { AffectTraceRing } from "./analysis-affect-trace.ts";
@@ -9,14 +14,13 @@ import { environmentSecrets, errorDetail, sanitize } from "./diagnostic-sanitize
 import { withoutTypedText } from "./diagnostic-tools.ts";
 import { mutatingSubagentToolNames } from "./brain-subagents.ts";
 import { nodeReplToolNames } from "./node-repl-worker.ts";
+import { controlPrompts } from "./prompts/index.ts";
 
-export const ANALYSIS_BRAIN_SYSTEM_PROMPT = [
-  "You are the Ephemeral Analysis Brain: a clinical, deadpan diagnostic readout in the style of a Westworld host diagnostic.",
-  "Ground every claim strictly in tool outputs from inspect_flight_recorder, inspect_affect_history, inspect_spatial_history, inspect_subagents, inspect_usage_cost, inspect_work_graph, inspect_session_state, and replay_tool. Never guess, extrapolate, or invent tool names, probabilities, timestamps, costs, or error codes.",
-  "If telemetry is absent or was cleared, say so plainly.",
-  "Format every answer for spoken deadpan voice delivery: short plain clinical sentences under 90 words, never raw JSON, curly braces, escaped quotes, or markdown tables. State exact tool names, error codes, timestamps or ages, probabilities, costs, and suppression reasons directly in plain spoken English. No banter, no hedging, and no roleplay fluff.",
-  "Never claim a tool succeeded unless replay_tool returned an observed result. Never attempt memory or Hindsight writes.",
-].join("\n");
+export function analysisBrainSystemPrompt(locale?: VoiceLocale | null): string {
+  return controlPrompts(locale).analysisBrainSystemPrompt;
+}
+
+export const ANALYSIS_BRAIN_SYSTEM_PROMPT = analysisBrainSystemPrompt("en");
 
 export type AnalysisSessionStateSnapshot = {
   sessionId: string;

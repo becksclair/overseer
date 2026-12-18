@@ -113,7 +113,7 @@ import {
 } from "./gemini-media.ts";
 import {
   createOpenAiEventChannel,
-  LIVE_INTERRUPT_INSTRUCTION,
+  liveInterruptInstruction,
   LiveContextMeter,
   LiveSpeakingState,
   liveAppendEvent,
@@ -194,6 +194,7 @@ const conversationContainer = element<HTMLElement>(".conversation");
 const settingsPanel = element<HTMLElement>(".settings-panel");
 document.body.append(settingsPanel);
 const questionForm = element<HTMLFormElement>("#question");
+const questionEyebrow = element<HTMLElement>("#question .eyebrow");
 const questionFields = element<HTMLElement>("#question-fields");
 const questionSubmit = element<HTMLButtonElement>("#question-submit");
 const approval = element<HTMLElement>("#approval");
@@ -350,6 +351,8 @@ orbHost.addEventListener("click", (event) => {
 const defaultsForm = element<HTMLFormElement>("#defaults-settings-form");
 const settingsStatus = element<HTMLElement>("#settings-status");
 const personaSelect = element<HTMLSelectElement>("#settings-persona");
+const voiceField = element<HTMLElement>("#settings-voice-field");
+const voiceSelect = element<HTMLSelectElement>("#settings-voice");
 const modelSelect = element<HTMLSelectElement>("#settings-model");
 const effortSelect = element<HTMLSelectElement>("#settings-effort");
 const cameraSettingsFieldset = element<HTMLFieldSetElement>("#camera-settings-form");
@@ -461,6 +464,11 @@ let voiceNativeState = emptyVoiceNativeState();
 let voiceNativeSpeechEpoch = 0;
 let defaultsRevision = 0;
 let defaultsSettings: VoiceSettings | undefined;
+let settingsPersonas: Array<{
+  id: string;
+  displayName: string;
+  voices?: Array<{ id: string; label: string }>;
+}> = [];
 /** The selected operator model's reasoning option id, when T3 describes one. */
 let reasoningOptionId: string | undefined;
 const desktopClientId = localStorage.getItem("overseer.desktop.clientId") ?? crypto.randomUUID();
@@ -667,6 +675,39 @@ function setSettingsStatus(text: string) {
   settingsStatus.textContent = text;
   settingsStatus.hidden = text.length === 0;
 }
+function syncVoiceOptions(personaId: string, preferredVoice?: string) {
+  const persona = settingsPersonas.find((item) => item.id === personaId);
+  const voices = persona?.voices;
+  voiceSelect.replaceChildren();
+  if (voices && voices.length > 1) {
+    for (const voice of voices) option(voiceSelect, voice.id, voice.label);
+    voiceSelect.value =
+      preferredVoice && voices.some((voice) => voice.id === preferredVoice)
+        ? preferredVoice
+        : voices[0]!.id;
+    voiceField.hidden = false;
+    voiceField.style.display = "";
+    refreshEnhancedSelect(voiceSelect);
+  } else {
+    voiceField.hidden = true;
+    voiceField.style.display = "none";
+  }
+}
+function assistantNameForPersona(personaId?: string, displayName?: string): string {
+  if (personaId === "base") return "Overseer";
+  return displayName?.trim() || "Kate";
+}
+function defaultPersonaName() {
+  const persona = settingsPersonas.find((item) => item.id === defaultsSettings?.persona_id);
+  return assistantNameForPersona(persona?.id, persona?.displayName);
+}
+function setActiveAssistantName(displayName?: string, personaId?: string) {
+  const name = assistantNameForPersona(personaId, displayName);
+  chatTimeline.setAssistantName(name);
+  taskInput.placeholder = `Message ${name}…`;
+  taskInput.setAttribute("aria-label", `Message ${name}`);
+  questionEyebrow.textContent = `${name} has a question`;
+}
 const cameraSettings = cameraSettingsForm({
   get: () => window.overseer.settings.camera(),
   put: (body) => window.overseer.settings.updateCamera(body),
@@ -701,6 +742,7 @@ async function loadSettings() {
   const defaults = defaultSettingsRecordSchema.parse(defaultsResult.body);
   defaultsRevision = defaults.revision;
   defaultsSettings = defaults.settings;
+  settingsPersonas = capabilities.personas;
   personaSelect.replaceChildren();
   for (const persona of capabilities.personas)
     option(personaSelect, persona.id, `${persona.displayName} · r${persona.revision}`);
@@ -718,11 +760,14 @@ async function loadSettings() {
   effortSelect.disabled = !reasoning;
   modelSelect.value = defaults.settings.realtime.model;
   personaSelect.value = defaults.settings.persona_id;
+  syncVoiceOptions(defaults.settings.persona_id, defaults.settings.realtime.voice);
   if (reasoning) effortSelect.value = reasoning.value;
   for (const select of [personaSelect, modelSelect, effortSelect]) refreshEnhancedSelect(select);
+  if (!identity && sessionSelection.mode === "new") setActiveAssistantName(defaultPersonaName());
   defaultsForm.hidden = false;
   setSettingsStatus("");
 }
+personaSelect.addEventListener("change", () => syncVoiceOptions(personaSelect.value));
 function setServiceStatus(online: boolean) {
   // Reconcile reminders acknowledged elsewhere while this client could not reach the daemon.
   if (online && statusLabel.dataset.online !== "true") reminderStrip.refresh();
@@ -1429,6 +1474,7 @@ function renderSessionCatalog(
     button.append(title, meta, state);
     button.addEventListener("click", () => {
       setSessionSelection(resumeSessionSelection(item.sessionId));
+      setActiveAssistantName(item.persona.displayName, item.persona.id);
       clearTimeline("Press Start voice to resume this session and replay its history.");
       renderSessionCatalog(item.sessionId);
       if (!item.deletion)
@@ -1999,6 +2045,7 @@ window.overseer.control.onMessage((raw) => {
     if (btwClient.handleMessage(message)) return;
     if (message.type === "session") {
       identity = owningClientSessionSchema.parse(message);
+      setActiveAssistantName(identity.persona.displayName, identity.persona.id);
       controlLost = false;
       computerUse.bindConnection(identity);
       syncCamera();
@@ -2232,7 +2279,9 @@ function interruptSpeech() {
     return;
   }
   if (!eventChannel || eventChannel.channel.readyState !== "open" || activity === "standby") return;
-  eventChannel.send(liveAppendEvent("instructions", LIVE_INTERRUPT_INSTRUCTION));
+  eventChannel.send(
+    liveAppendEvent("instructions", liveInterruptInstruction(identity?.persona.language)),
+  );
   setActivity("listening");
 }
 
@@ -2762,6 +2811,10 @@ function watchForFarewell(isPlaybackActive: () => boolean) {
   const detector: SpokenFarewell = new SpokenFarewell(
     () => void queueSessionStop(call, detector),
     isPlaybackActive,
+    {
+      locale: identity?.persona.language,
+      assistantName: assistantNameForPersona(identity?.persona.id, identity?.persona.displayName),
+    },
   );
   farewell = detector;
 }
@@ -2853,13 +2906,15 @@ window.overseer.bubble.onEndRequest(() => {
 
 newSessionButton.addEventListener("click", () => {
   if (running) return;
+  const name = defaultPersonaName();
   setSessionSelection(createNewSessionSelection());
   clearWorkStatus();
   if (identity) {
     identity = undefined;
     void window.overseer.control.disconnect();
   }
-  clearTimeline("Message Kate or start a voice call.");
+  setActiveAssistantName(name);
+  clearTimeline(`Message ${name} or start a voice call.`);
   renderSessionCatalog();
   startButton.focus();
 });
@@ -3313,12 +3368,17 @@ questionForm.addEventListener("submit", (event) => {
 defaultsForm.addEventListener("submit", (event) => {
   event.preventDefault();
   if (!defaultsSettings) return;
+  const previousPersonaId = defaultsSettings.persona_id;
+  const previousVoice = defaultsSettings.realtime.voice;
+  const { voice: _drop, ...restRealtime } = defaultsSettings.realtime;
+  const selectedVoice = !voiceField.hidden && voiceSelect.value ? voiceSelect.value : undefined;
   const settings: VoiceSettings = {
     ...defaultsSettings,
     persona_id: personaSelect.value,
     realtime: {
-      ...defaultsSettings.realtime,
+      ...restRealtime,
       model: modelSelect.value as VoiceSettings["realtime"]["model"],
+      ...(selectedVoice ? { voice: selectedVoice } : {}),
     },
     operator: reasoningOptionId
       ? withOperatorOption(defaultsSettings.operator, reasoningOptionId, effortSelect.value)
@@ -3337,7 +3397,30 @@ defaultsForm.addEventListener("submit", (event) => {
       const body = defaultSettingsRecordSchema.parse(result.body);
       defaultsRevision = body.revision;
       defaultsSettings = body.settings;
-      setSettingsStatus("Saved");
+      const personaChanged = body.settings.persona_id !== previousPersonaId;
+      const voiceChanged = body.settings.realtime.voice !== previousVoice;
+      const activePersonaId = identity?.persona.id ?? selectedCatalogItem()?.persona.id;
+      const usesDifferentPersona =
+        activePersonaId !== undefined && activePersonaId !== body.settings.persona_id;
+      if (
+        (personaChanged || voiceChanged || usesDifferentPersona) &&
+        !running &&
+        activeTaskId === undefined
+      ) {
+        const name = defaultPersonaName();
+        setSessionSelection(createNewSessionSelection());
+        if (identity) {
+          identity = undefined;
+          void window.overseer.control.disconnect();
+        }
+        clearWorkStatus();
+        setActiveAssistantName(name);
+        clearTimeline(`Message ${name} or start a voice call.`);
+        renderSessionCatalog();
+        setSettingsStatus(`Saved — next call uses ${name}`);
+      } else {
+        setSettingsStatus("Saved");
+      }
     })
     .catch((error) => {
       setSettingsStatus(

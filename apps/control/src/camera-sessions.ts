@@ -14,6 +14,7 @@ import {
   type VisionRequest,
   type WatcherOptions,
 } from "@overseer/camera-vision";
+import { defineLocaleCatalog, forLocale, type VoiceLocale } from "@overseer/protocol";
 import {
   summarizeFramePose,
   summarizeLookRayResult,
@@ -65,7 +66,7 @@ export interface CameraUpload {
 
 export type CameraWatcherHooks = Pick<
   WatcherOptions,
-  "onBlurDrop" | "onTurn" | "resolveSpatialContext"
+  "locale" | "onBlurDrop" | "onTurn" | "resolveSpatialContext"
 >;
 
 export type CameraNote = { kind: "on" } | { kind: "off" } | { kind: "scene"; text: string };
@@ -89,6 +90,8 @@ export interface CameraSessionsOptions {
     LookRayPlacesResolver,
     "resolve" | "peekCached" | "clearSession" | "clearAll"
   >;
+  /** Optional persona language lookup so spoken camera answers match the active persona. */
+  personaLanguage?: (sessionId: string) => VoiceLocale;
   now?: () => number;
   log?: (message: string) => void;
 }
@@ -346,10 +349,13 @@ export class CameraSessions {
 
   /** Looks for the answer to a spoken question. Returns what to tell the user. */
   async ask(sessionId: string, question: string): Promise<string> {
+    const fallbacks = forLocale(
+      CAMERA_SPOKEN_FALLBACKS,
+      this.#options.personaLanguage?.(sessionId),
+    );
     const camera = this.#cameras.get(sessionId);
-    if (!camera) return "The camera is off, so I can't see anything.";
-    if (this.#now() - camera.lastArrivedAt > FROZEN_AFTER_MS)
-      return "The camera picture has frozen, so I can't tell what's there now.";
+    if (!camera) return fallbacks.off;
+    if (this.#now() - camera.lastArrivedAt > FROZEN_AFTER_MS) return fallbacks.frozen;
 
     const { early } = camera;
     camera.early = undefined;
@@ -357,8 +363,7 @@ export class CameraSessions {
       early?.question === question && this.#now() - early.startedAt <= EARLY_LOOK_KEPT_MS;
     if (!reuse) early?.abort.abort();
     const text = await (reuse ? early.answer : this.#look(camera, question));
-    if (this.#cameras.get(sessionId) !== camera)
-      return "The camera went off before I could finish looking.";
+    if (this.#cameras.get(sessionId) !== camera) return fallbacks.wentOff;
     return text;
   }
 
@@ -388,7 +393,7 @@ export class CameraSessions {
     this.#options.log?.(
       `Camera look ${number}: ${outcome} in ${Math.round(this.#now() - startedAt)} ms, ${answer.frameIds.length} frames cited, ${dollars(answer.usage.costUsd)}`,
     );
-    return spoken(answer);
+    return spoken(answer, this.#options.personaLanguage?.(camera.sessionId));
   }
 
   /** The user switched this camera off. Works before its first frame has arrived, too. */
@@ -423,7 +428,9 @@ export class CameraSessions {
       if (this.#cameras.get(upload.sessionId) === camera) this.#end(camera);
     }, LOST_AFTER_MS);
     lost.unref?.();
+    const locale = this.#options.personaLanguage?.(upload.sessionId);
     const hooks: CameraWatcherHooks = {
+      ...(locale ? { locale } : {}),
       onBlurDrop: (frame) => {
         const poseSummary = summarizeFramePose(frame.pose, false);
         this.#options.spatialTrace?.record(upload.sessionId, {
@@ -527,8 +534,24 @@ export class CameraSessions {
   }
 }
 
-function spoken(answer: Answer): string {
-  return answer.outcome === "failed" ? "I couldn't get a proper look just then." : answer.text;
+const CAMERA_SPOKEN_FALLBACKS = defineLocaleCatalog({
+  en: {
+    off: "The camera is off, so I can't see anything.",
+    frozen: "The camera picture has frozen, so I can't tell what's there now.",
+    wentOff: "The camera went off before I could finish looking.",
+    failed: "I couldn't get a proper look just then.",
+  },
+  "es-ES": {
+    off: "La cámara está apagada, así que no puedo ver nada.",
+    frozen: "La imagen de la cámara se ha quedado congelada, así que no puedo ver qué hay ahora.",
+    wentOff: "La cámara se ha apagado antes de que pudiera terminar de mirar.",
+    failed: "No he podido verlo bien justo ahora.",
+  },
+});
+
+function spoken(answer: Answer, locale?: VoiceLocale): string {
+  if (answer.outcome !== "failed") return answer.text;
+  return forLocale(CAMERA_SPOKEN_FALLBACKS, locale).failed;
 }
 
 function dollars(costUsd: number | null): string {

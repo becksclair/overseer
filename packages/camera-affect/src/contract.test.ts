@@ -3,6 +3,9 @@ import {
   AFFECT_DEFAULTS,
   AFFECT_NOTE_END,
   AFFECT_NOTE_START,
+  ALL_AFFECT_NOTE_HEADERS,
+  affectNoteHeader,
+  affectStandingInstruction,
   BLENDSHAPE_NAMES,
   PERCEIVED_STATES,
   SOCIAL_ACTIONS,
@@ -125,6 +128,88 @@ describe("@overseer/camera-affect contract", () => {
     );
     expect(direct).toContain("tearing up with head in hands");
     expect(direct).toContain("without mentioning cameras");
+  });
+
+  test("formats es-ES cues with locale catalogs while keeping note markers invariant", () => {
+    const snap = sampleSnapshot({ observableCues: ["se le ven los ojos pesados"] });
+    expect(ALL_AFFECT_NOTE_HEADERS).toContain(affectNoteHeader("es-ES"));
+    expect(ALL_AFFECT_NOTE_HEADERS).toContain(affectNoteHeader("en"));
+    expect(affectStandingInstruction("es-ES")).toContain("cámara");
+
+    const attune = formatAffectCue(
+      { effectiveAction: "attune", perceivedState: "tired", directInquireVerified: false },
+      snap,
+      "es-ES",
+    );
+    expect(attune).toContain("agotada");
+    expect(attune).not.toContain(AFFECT_NOTE_START);
+
+    const soft = formatAffectCue(
+      {
+        effectiveAction: "soft_inquire",
+        perceivedState: "tired",
+        directInquireVerified: false,
+      },
+      sampleSnapshot({
+        observableCues: ["ojos pesados y diagnóstico clínico con depresión y ansiedad"],
+        contradictions: ["verbal_fine_visual_slump"],
+      }),
+      "es-ES",
+    );
+    expect(soft).toContain(affectNoteHeader("es-ES"));
+    expect(soft).toContain(AFFECT_NOTE_START);
+    expect(soft).toContain(AFFECT_NOTE_END);
+    expect(soft).toContain("Ha dicho que está bien");
+    expect(soft).not.toMatch(/diagnóstico|clínico|depresión|ansiedad/iu);
+
+    const direct = formatAffectCue(
+      {
+        effectiveAction: "direct_inquire",
+        perceivedState: "distressed",
+        directInquireVerified: true,
+      },
+      sampleSnapshot({ observableCues: ["está llorando con puntuación 87% y probabilidad alta"] }),
+      "es-ES",
+    );
+    expect(direct).toContain("Oye… ¿qué pasa?");
+    expect(direct).toContain(AFFECT_NOTE_START);
+    expect(direct).not.toMatch(/puntuación|probabilidad|87%/iu);
+
+    const scrubbed = sanitizeObservableCue(
+      "depresión, deprimida, ansiedad, bipolar, ataque de pánico, clínica, diagnóstico, puntuación, probabilidad, confianza",
+    );
+    expect(scrubbed).not.toMatch(
+      /depresi[oó]n|deprimid[ao]|ansiedad|bipolar|p[aá]nico|cl[ií]nic[ao]|diagn[oó]stic[ao]|puntuaci[oó]n|probabilidad|confianza/iu,
+    );
+    expect(scrubbed).not.toContain("deprimida");
+    const pluralScrubbed = sanitizeObservableCue(
+      "diagnósticos, puntuaciones, probabilidades, clínicas, deprimidas, depresivos",
+    );
+    expect(pluralScrubbed).not.toMatch(
+      /diagn[oó]stic|puntuaci|probabilidad|cl[ií]nic|deprimid|depresiv/iu,
+    );
+  });
+
+  test("es-ES localizes observable cues emitted by temporal affect signals", () => {
+    const localized = formatAffectCue(
+      {
+        effectiveAction: "soft_inquire",
+        perceivedState: "frustrated",
+        directInquireVerified: false,
+      },
+      sampleSnapshot({
+        observableCues: [
+          "brow has stayed furrowed for several seconds",
+          "eyes look heavy and blinking slowly",
+        ],
+        contradictions: [],
+      }),
+      "es-ES",
+    );
+    expect(localized).toContain("lleva varios segundos con el ceño fruncido");
+    expect(localized).toContain("los ojos se ven pesados y parpadea despacio");
+    expect(localized).not.toContain("brow has stayed furrowed for several seconds");
+    expect(localized).not.toContain("eyes look heavy and blinking slowly");
   });
 
   test("fake visual/acoustic helpers and fake judge enforce standby and two-stage lock", async () => {
