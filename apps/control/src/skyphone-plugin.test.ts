@@ -364,20 +364,42 @@ test("list_plugins and spawn_agent hide skyphone on normal sessions and load all
     expect(new Set(phoneSpawn.data?.loadedSkills)).toEqual(
       new Set(SKILLS.map((skill) => `skyphone/${skill}`)),
     );
-    // A warm skyphone subagent must not accept follow-ups from the same session once its channel
-    // is not a phone-call channel.
+    // A warm skyphone subagent must not be visible, waitable, readable, closable, or accept
+    // follow-ups from the same session once its channel is not a phone-call channel.
+    const phoneCallAgents = (await phoneCallBinding.invoke(
+      "list_agents",
+      {},
+      { toolCallId: "call-agents" },
+    )) as { data: { agents: Array<{ agentId: string }> } };
+    expect(phoneCallAgents.data.agents.map(({ agentId }) => agentId)).toContain(
+      phoneSpawn.data!.agentId,
+    );
+
     const normalSameSessionBinding = coordinator.bind({
       sessionId: "session-phone-call",
       threadGeneration: 1,
       isCurrent: () => true,
     });
-    const crossSessionSend = (await normalSameSessionBinding.invoke(
-      "send_input",
-      { target: phoneSpawn.data!.agentId, message: "Continue in a normal session" },
-      { toolCallId: "normal-send-to-skyphone" },
-    )) as { kind: string; reason?: string };
-    expect(crossSessionSend).toMatchObject({ kind: "denied" });
-    expect(crossSessionSend.reason).toContain("phone-call sessions");
+    const normalAgents = (await normalSameSessionBinding.invoke(
+      "list_agents",
+      {},
+      { toolCallId: "normal-agents" },
+    )) as { data: { agents: Array<{ agentId: string }> } };
+    expect(normalAgents.data.agents.map(({ agentId }) => agentId)).not.toContain(
+      phoneSpawn.data!.agentId,
+    );
+    for (const [name, args] of [
+      ["read_agent", { target: phoneSpawn.data!.agentId }],
+      ["wait_agent", { targets: [phoneSpawn.data!.agentId] }],
+      ["close_agent", { target: phoneSpawn.data!.agentId }],
+      ["send_input", { target: phoneSpawn.data!.agentId, message: "Continue in a normal session" }],
+    ] as const) {
+      const denied = (await normalSameSessionBinding.invoke(name, args, {
+        toolCallId: `normal-${name}`,
+      })) as { kind: string; reason?: string };
+      expect(denied).toMatchObject({ kind: "denied" });
+      expect(denied.reason).toContain("phone-call sessions");
+    }
   } finally {
     await coordinator.close();
     await pool.close();

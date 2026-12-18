@@ -6995,6 +6995,293 @@ describe("sending work back to the operator", () => {
     }
   });
 
+  test("after a phone call ends, a later ordinary call does not inherit phone-call mode", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "overseer-phone-call-after-end-"));
+    const ledger = new Ledger(join(dir, "ledger.sqlite"));
+    ledger.operatorDriver = "t3";
+    const pool = new PortableMcpPool({
+      grants: new PortableMcpGrants(ledger.database),
+      stateStore: ledger.plugins,
+      stateDirectory: join(dir, "plugin-state"),
+      roots: bundledPortablePluginRoots(),
+    });
+    const brainSubagents = new BrainSubagentCoordinator({
+      brain: {
+        createSubagent: async () => {
+          throw new Error("should not spawn");
+        },
+        discard: async () => {},
+      },
+      store: ledger.subagents,
+      stateStore: ledger.plugins,
+      pool,
+      stateDirectory: join(dir, "plugin-state"),
+      pluginsRoots: bundledPortablePluginRoots(),
+      resolveModel: () => ({ instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] }),
+    });
+    const bindings: OperatorToolBinding[] = [];
+    const operator = new (class extends FakeOperator {
+      override async dispatch(action: OperatorAction, context?: OperatorDispatchContext) {
+        if (context?.tools) bindings.push(context.tools);
+        return super.dispatch(action);
+      }
+    })();
+    const ended: unknown[] = [];
+    const gateway = new FakeOpenAiRealtime();
+    const runtime = await createOperatorRuntime({
+      ledger,
+      operators: managerFor(operator),
+      openAiRealtime: gateway,
+      authenticate: () => ({ kind: "admin" }),
+      brainSubagents,
+      phoneCallControl: {
+        async endCall(input) {
+          ended.push(input);
+        },
+        async sendDtmf() {},
+      },
+    });
+    const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+    try {
+      inbox.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "voice-1",
+          provider: "openai",
+          owner: "desktop",
+        }),
+      );
+      const session = await inbox.type("session");
+      const postCall = (extra: Record<string, unknown> = {}) =>
+        fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            sessionId: "voice-1",
+            connectionEpoch: session.connectionEpoch,
+            sdp: "v=0\r\n",
+            ...extra,
+          }),
+        });
+      expect((await postCall({ sessionChannel: "phone_call" })).ok).toBeTrue();
+      const voiceCall = { voiceSessionId: "voice-1", providerSessionId: "rtc_voice_1" };
+      await runtime.handleOpenAiFunctionCall({
+        ...voiceCall,
+        providerCallId: "phone-delegation",
+        name: "delegate_to_operator",
+        instruction: "Confirm the booking.",
+      });
+      await until(() => bindings.length === 1);
+      expect(bindings[0]!.tools.map(({ name }) => name)).toEqual(
+        expect.arrayContaining(["end_phone_call", "send_dtmf"]),
+      );
+      const phoneListed = (await bindings[0]!.invoke(
+        "list_plugins",
+        {},
+        { toolCallId: "phone-list" },
+      )) as { data: { plugins: Array<{ name: string }> } };
+      expect(phoneListed.data.plugins.map(({ name }) => name)).toContain("skyphone");
+
+      expect(
+        await runtime.invokePhoneCallTool({
+          sessionId: "voice-1",
+          providerSessionId: "rtc_voice_1",
+          name: "end_phone_call",
+          arguments: { reason: "Call finished" },
+        }),
+      ).toEqual({ ok: true, ended: true, reason: "Call finished" });
+      expect(ended).toHaveLength(1);
+
+      operatorReply(operator, "phone-reply", "Booking confirmed.");
+      operatorFinish(operator, "phone-finish");
+      const commandId = operator.actions[0]!.commandId;
+      await until(() => runtime.ledger.taskDispatchForCommand(commandId)?.state === "completed");
+      const closed = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionId: "voice-1", connectionEpoch: session.connectionEpoch }),
+      });
+      expect(closed.ok).toBeTrue();
+
+      // A new ordinary call omits sessionChannel and must be standard mode.
+      expect((await postCall()).ok).toBeTrue();
+      await runtime.handleOpenAiFunctionCall({
+        ...voiceCall,
+        providerCallId: "ordinary-delegation",
+        name: "delegate_to_operator",
+        instruction: "What is on my calendar?",
+      });
+      await until(() => bindings.length === 2);
+      const ordinaryNames = bindings[1]!.tools.map(({ name }) => name);
+      expect(ordinaryNames).not.toContain("end_phone_call");
+      expect(ordinaryNames).not.toContain("send_dtmf");
+      const ordinaryListed = (await bindings[1]!.invoke(
+        "list_plugins",
+        {},
+        { toolCallId: "ordinary-list" },
+      )) as { data: { plugins: Array<{ name: string }> } };
+      expect(ordinaryListed.data.plugins.map(({ name }) => name)).not.toContain("skyphone");
+      expect(
+        await runtime.invokePhoneCallTool({
+          sessionId: "voice-1",
+          providerSessionId: "rtc_voice_1",
+          name: "send_dtmf",
+          arguments: { digits: "1" },
+        }),
+      ).toMatchObject({ kind: "denied" });
+    } finally {
+      inbox.socket.close();
+      await runtime.close();
+      await brainSubagents.close();
+      await pool.close();
+      ledger.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("explicit standard resume clears phone-call mode for a subsequent ordinary call", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "overseer-phone-call-resume-"));
+    const ledger = new Ledger(join(dir, "ledger.sqlite"));
+    ledger.operatorDriver = "t3";
+    const pool = new PortableMcpPool({
+      grants: new PortableMcpGrants(ledger.database),
+      stateStore: ledger.plugins,
+      stateDirectory: join(dir, "plugin-state"),
+      roots: bundledPortablePluginRoots(),
+    });
+    const brainSubagents = new BrainSubagentCoordinator({
+      brain: {
+        createSubagent: async () => {
+          throw new Error("should not spawn");
+        },
+        discard: async () => {},
+      },
+      store: ledger.subagents,
+      stateStore: ledger.plugins,
+      pool,
+      stateDirectory: join(dir, "plugin-state"),
+      pluginsRoots: bundledPortablePluginRoots(),
+      resolveModel: () => ({ instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] }),
+    });
+    const bindings: OperatorToolBinding[] = [];
+    const operator = new (class extends FakeOperator {
+      override async dispatch(action: OperatorAction, context?: OperatorDispatchContext) {
+        if (context?.tools) bindings.push(context.tools);
+        return super.dispatch(action);
+      }
+    })();
+    const gateway = new FakeOpenAiRealtime();
+    const runtime = await createOperatorRuntime({
+      ledger,
+      operators: managerFor(operator),
+      openAiRealtime: gateway,
+      authenticate: () => ({ kind: "admin" }),
+      brainSubagents,
+      phoneCallControl: {
+        async endCall() {},
+        async sendDtmf() {},
+      },
+    });
+    const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+    let resumed: Inbox | undefined;
+    try {
+      inbox.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "voice-1",
+          provider: "openai",
+          owner: "desktop",
+        }),
+      );
+      const session = await inbox.type("session");
+      const opened = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sessionId: "voice-1",
+          connectionEpoch: session.connectionEpoch,
+          sessionChannel: "phone_call",
+          sdp: "v=0\r\n",
+        }),
+      });
+      expect(opened.ok).toBeTrue();
+
+      resumed = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+      resumed.socket.send(
+        JSON.stringify({
+          type: "resume",
+          sessionId: "voice-1",
+          provider: "openai",
+          owner: "desktop",
+          sessionChannel: "standard",
+        }),
+      );
+      const resumedSession = await resumed.type("session");
+      expect(resumedSession.connectionEpoch).toBeGreaterThan(session.connectionEpoch);
+      expect(
+        await runtime.invokePhoneCallTool({
+          sessionId: "voice-1",
+          providerSessionId: "rtc_voice_1",
+          name: "send_dtmf",
+          arguments: { digits: "1" },
+        }),
+      ).toMatchObject({ kind: "denied" });
+
+      const closed = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sessionId: "voice-1",
+          connectionEpoch: resumedSession.connectionEpoch,
+        }),
+      });
+      expect(closed.ok).toBeTrue();
+      const ordinary = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sessionId: "voice-1",
+          connectionEpoch: resumedSession.connectionEpoch,
+          sdp: "v=0\r\n",
+        }),
+      });
+      expect(ordinary.ok).toBeTrue();
+      await runtime.handleOpenAiFunctionCall({
+        voiceSessionId: "voice-1",
+        providerSessionId: "rtc_voice_1",
+        providerCallId: "ordinary-after-resume",
+        name: "delegate_to_operator",
+        instruction: "What is on my calendar?",
+      });
+      await until(() => bindings.length === 1);
+      const names = bindings[0]!.tools.map(({ name }) => name);
+      expect(names).not.toContain("end_phone_call");
+      expect(names).not.toContain("send_dtmf");
+      const listed = (await bindings[0]!.invoke(
+        "list_plugins",
+        {},
+        { toolCallId: "ordinary-resume-list" },
+      )) as { data: { plugins: Array<{ name: string }> } };
+      expect(listed.data.plugins.map(({ name }) => name)).not.toContain("skyphone");
+      expect(
+        await runtime.invokePhoneCallTool({
+          sessionId: "voice-1",
+          providerSessionId: "rtc_voice_1",
+          name: "send_dtmf",
+          arguments: { digits: "1" },
+        }),
+      ).toMatchObject({ kind: "denied" });
+    } finally {
+      resumed?.socket.close();
+      inbox.socket.close();
+      await runtime.close();
+      await brainSubagents.close();
+      await pool.close();
+      ledger.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("retries a failed attempt once on the same thread, without repeating the request", async () => {
     const operator = new FakeOperator();
     const { openAiRealtime, types, close } = await voiceTask(operator);

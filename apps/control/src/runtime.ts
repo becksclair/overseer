@@ -1274,6 +1274,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     );
   };
   const emitPhoneCallToolEvent = (event: PhoneCallToolEvent) => {
+    if (event.name === endPhoneCallToolName && event.outcome === "completed") {
+      // Ending the phone call immediately retires phone-call mode for this session. The existing
+      // per-connection binding still answers a repeated end_phone_call idempotently.
+      phoneCallSessions.delete(event.sessionId);
+      const connection = openAiConnections.get(event.sessionId);
+      if (connection?.sessionChannel === "phone_call") connection.sessionChannel = "standard";
+    }
     try {
       options.onPhoneCallToolEvent?.(event);
     } catch (error) {
@@ -1287,9 +1294,16 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   ): OperatorToolBinding | undefined => {
     if (!options.phoneCallControl) return undefined;
     if (!connection.phoneCallTools) {
+      const phoneCallConnection =
+        connection.sessionChannel === "phone_call" ||
+        phoneCallSessions.has(sessionId) ||
+        options.isPhoneCallSession?.(sessionId) === true;
       connection.phoneCallTools = bindPhoneCallTools({
         sessionId,
-        isPhoneCallSession: () => isPhoneCallSessionId(sessionId),
+        isPhoneCallSession: () =>
+          connection.sessionChannel === "phone_call" ||
+          (connection.state === "closed" && phoneCallConnection) ||
+          options.isPhoneCallSession?.(sessionId) === true,
         isCallActive: () =>
           openAiConnections.get(sessionId) === connection &&
           connection.state === "ready" &&
@@ -2094,6 +2108,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       return false;
     }
     connection.state = "closed";
+    if (!recovering) phoneCallSessions.delete(sessionId);
     desktopAccess?.endCall(sessionId, connection.connectionEpoch);
     connection.screen?.finish();
     delete connection.surroundings;
@@ -4018,16 +4033,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             toolContext,
           }) => {
             const configuredPhoneCall = options.isPhoneCallSession?.(sessionId) === true;
-            const existing = openAiConnections.get(sessionId);
+            // Never inherit a stale phone-call mark onto a subsequent call: each new provider call
+            // is phone-call mode only when explicitly requested for that call (or configured by
+            // the host callback).
             const resolvedSessionChannel: SessionChannel =
-              sessionChannel === "phone_call" || configuredPhoneCall
-                ? "phone_call"
-                : sessionChannel === "standard"
-                  ? "standard"
-                  : phoneCallSessions.has(sessionId) ||
-                      (existing?.state === "ready" && existing.sessionChannel === "phone_call")
-                    ? "phone_call"
-                    : "standard";
+              sessionChannel === "phone_call" || configuredPhoneCall ? "phone_call" : "standard";
             const ownerEventId = latestSessionOwnerEventId(ledger.database, sessionId);
             const assertOwner = () => {
               ledger.assertCurrentConnection(sessionId, "openai", connectionEpoch);
@@ -4187,7 +4197,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               if (intent) intent.recovering = false;
               openAiConnections.set(sessionId, connection);
               if (resolvedSessionChannel === "phone_call") phoneCallSessions.add(sessionId);
-              else if (sessionChannel === "standard") phoneCallSessions.delete(sessionId);
+              else phoneCallSessions.delete(sessionId);
               void enrichCall(sessionId, connection, surroundings, lookup.result).catch(
                 (error: unknown) => options.onError?.(error),
               );
@@ -4297,6 +4307,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       decide,
       onSession: (session) => {
         if (session.sessionChannel === "phone_call") phoneCallSessions.add(session.sessionId);
+        else if (session.sessionChannel === "standard") {
+          phoneCallSessions.delete(session.sessionId);
+          const connection = openAiConnections.get(session.sessionId);
+          if (connection?.state === "ready" && connection.sessionChannel === "phone_call")
+            connection.sessionChannel = "standard";
+        }
         if (session.provider === "openai") {
           const intent = androidCallIntents.get(session.sessionId);
           if (!session.voiceCallId) androidCallIntents.delete(session.sessionId);
@@ -6328,7 +6344,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 oauthStatus: p.oauthStatus,
               })),
               activeSubagents: options.brainSubagents
-                .listSubagents(sessionId, { includeClosed: false })
+                .listSubagents(sessionId, {
+                  includeClosed: false,
+                  isPhoneCallSession: isPhoneCallSessionId(sessionId),
+                })
                 .map((a) => ({
                   agentId: a.agentId,
                   taskName: a.taskName,
@@ -6401,8 +6420,16 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         spatialTrace: cfg.spatialTrace,
         subagents: options.brainSubagents
           ? {
-              list: (sid, opts) => options.brainSubagents!.listSubagents(sid, opts),
-              inspect: (sid, aid, opts) => options.brainSubagents!.inspectSubagent(sid, aid, opts),
+              list: (sid, opts) =>
+                options.brainSubagents!.listSubagents(sid, {
+                  ...opts,
+                  isPhoneCallSession: isPhoneCallSessionId(sid),
+                }),
+              inspect: (sid, aid, opts) =>
+                options.brainSubagents!.inspectSubagent(sid, aid, {
+                  ...opts,
+                  isPhoneCallSession: isPhoneCallSessionId(sid),
+                }),
             }
           : undefined,
         usage: {

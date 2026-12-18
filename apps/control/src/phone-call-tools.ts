@@ -127,6 +127,10 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
         return denied("Invalid end_phone_call arguments.");
       }
       const { reason } = parsed.data;
+      if (ended) {
+        emit({ name: endPhoneCallToolName, outcome: "idempotent", reason });
+        return { ok: true as const, ended: true as const, reason };
+      }
       if (!readPredicate(options.isPhoneCallSession)) {
         emit({
           name: endPhoneCallToolName,
@@ -135,10 +139,6 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
           detail: "Phone-call controls are only available in phone-call sessions.",
         });
         return denied("Phone-call controls are only available in phone-call sessions.");
-      }
-      if (ended) {
-        emit({ name: endPhoneCallToolName, outcome: "idempotent", reason });
-        return { ok: true as const, ended: true as const, reason };
       }
       if (ending) {
         const shared = (await ending) as
@@ -191,16 +191,6 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
       }
       const { digits } = parsed.data;
       const pauseMs = parsed.data.pauseMs ?? DEFAULT_DTMF_PAUSE_MS;
-      if (!readPredicate(options.isPhoneCallSession)) {
-        emit({
-          name: sendDtmfToolName,
-          outcome: "denied",
-          digits,
-          pauseMs,
-          detail: "Phone-call controls are only available in phone-call sessions.",
-        });
-        return denied("Phone-call controls are only available in phone-call sessions.");
-      }
       if (ended) {
         emit({
           name: sendDtmfToolName,
@@ -210,6 +200,16 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
           detail: "The phone call has already ended.",
         });
         return denied("The phone call has already ended.");
+      }
+      if (!readPredicate(options.isPhoneCallSession)) {
+        emit({
+          name: sendDtmfToolName,
+          outcome: "denied",
+          digits,
+          pauseMs,
+          detail: "Phone-call controls are only available in phone-call sessions.",
+        });
+        return denied("Phone-call controls are only available in phone-call sessions.");
       }
       if (ending) {
         emit({
