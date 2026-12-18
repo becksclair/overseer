@@ -205,16 +205,99 @@ select {
   padding: 1rem 0 7rem;
 }
 
-/* Keep the live call card anchored cleanly below the header buttons instead of centering
-   upward behind the titlebar when the card and orb exceed the viewport height. */
+/* Keep the live call card anchored cleanly below the header buttons and compact the stage so the
+   card, orb, and voice controls fit within one viewport without outer scrolling. */
 .voice-stage:has(#phone-call-panel-root:not(:empty)) {
   align-content: start;
+  gap: 0.4rem;
   overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
+  scrollbar-width: none;
   width: auto;
   margin-inline: calc(50% - 50vw);
-  padding: 1rem max(0.75rem, calc(50vw - 50%)) 7.25rem;
+  padding: 0.4rem max(0.75rem, calc(50vw - 50%)) 5.25rem;
+}
+
+.voice-stage:has(#phone-call-panel-root:not(:empty))::-webkit-scrollbar {
+  display: none;
+}
+
+.voice-stage:has(#phone-call-panel-root:not(:empty)) .phone-call-panel {
+  gap: 0.48rem;
+  padding: 0.7rem 0.9rem;
+}
+
+.voice-stage:has(#phone-call-panel-root:not(:empty)) .phone-call-panel__transcript {
+  max-height: clamp(5.5rem, 16vh, 10rem);
+}
+
+.voice-stage:has(#phone-call-panel-root:not(:empty)) #orb-host,
+.voice-stage:has(#phone-call-panel-root:not(:empty)) #orb-host .voice-orb {
+  width: 144px !important;
+  height: 144px !important;
+  min-height: 0;
+}
+
+.voice-stage:has(#phone-call-panel-root:not(:empty)) #orb-host .voice-orb {
+  --voice-orb-size: 144px !important;
+}
+
+.voice-stage:has(#phone-call-panel-root:not(:empty)) .activity-label {
+  margin-top: -0.1rem;
+  font-size: 0.96rem;
+}
+
+.voice-stage:has(#phone-call-panel-root:not(:empty)) button.voice-toggle[data-glass-host] {
+  margin-top: 0.15rem;
+  min-height: 2.55rem;
+  padding: 0.45rem 1.15rem;
+}
+
+.voice-stage:has(#phone-call-panel-root:not(:empty)) #report-problem {
+  margin-top: 0;
+  min-height: 2rem;
+  padding: 0.3rem 0.85rem;
+  font-size: 0.78rem;
+}
+
+@media (min-height: 820px) {
+  .voice-stage:has(#phone-call-panel-root:not(:empty)) #orb-host,
+  .voice-stage:has(#phone-call-panel-root:not(:empty)) #orb-host .voice-orb {
+    width: 176px !important;
+    height: 176px !important;
+  }
+
+  .voice-stage:has(#phone-call-panel-root:not(:empty)) #orb-host .voice-orb {
+    --voice-orb-size: 176px !important;
+  }
+}
+
+@media (max-height: 660px) {
+  .voice-stage:has(#phone-call-panel-root:not(:empty)) {
+    gap: 0.3rem;
+    padding-top: 0.25rem;
+    padding-bottom: 5.05rem;
+  }
+
+  .voice-stage:has(#phone-call-panel-root:not(:empty)) .phone-call-panel {
+    gap: 0.38rem;
+    padding: 0.55rem 0.75rem;
+  }
+
+  .voice-stage:has(#phone-call-panel-root:not(:empty)) .phone-call-panel__transcript {
+    max-height: 4.5rem;
+  }
+
+  .voice-stage:has(#phone-call-panel-root:not(:empty)) #orb-host,
+  .voice-stage:has(#phone-call-panel-root:not(:empty)) #orb-host .voice-orb {
+    width: 96px !important;
+    height: 96px !important;
+  }
+
+  .voice-stage:has(#phone-call-panel-root:not(:empty)) #orb-host .voice-orb {
+    --voice-orb-size: 96px !important;
+  }
 }
 
 .voice-stage::before,
