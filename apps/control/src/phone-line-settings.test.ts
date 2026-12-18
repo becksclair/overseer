@@ -94,7 +94,7 @@ describe("phone line settings migration and storage", () => {
     expect(upgraded.database.query("PRAGMA user_version").get()).toEqual({
       user_version: SCHEMA_VERSION,
     });
-    expect(SCHEMA_VERSION).toBe(62);
+    expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(62);
     expect(upgraded.phoneLineSettings()).toEqual({
       revision: 1,
       inboundPersonaId: "marta-public",

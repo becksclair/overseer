@@ -135,6 +135,7 @@ import { migratePortableMcpGrants } from "./portable-mcp-grants.ts";
 import { BrainSubagentStore, migrateBrainSubagents } from "./brain-subagent-store.ts";
 import { migrateUsageLedger, UsageStore } from "./usage-store.ts";
 import { migratePluginStateStore, PluginStateStore } from "./plugin-state-store.ts";
+import { ConnectorEventStore, migrateConnectorEventStore } from "./connector-event-store.ts";
 import {
   isDaemonApprovalId,
   migrateDaemonToolApprovals,
@@ -886,6 +887,7 @@ export class Ledger {
   readonly brainTranscripts: BrainTranscriptStore;
   readonly routineTranscripts: RoutineTranscriptStore;
   readonly plugins: PluginStateStore;
+  readonly connectorEvents: ConnectorEventStore;
   readonly subagents: BrainSubagentStore;
   readonly usage: UsageStore;
   /** The driver new generations are created on (always "brain" in production). */
@@ -912,6 +914,7 @@ export class Ledger {
       this.transaction(operation),
     );
     this.plugins = new PluginStateStore(this.database);
+    this.connectorEvents = new ConnectorEventStore(this.database);
     this.subagents = new BrainSubagentStore(this.database);
     this.usage = new UsageStore(this.database);
     this.configure();
@@ -1234,6 +1237,11 @@ export class Ledger {
       this.transaction(() => {
         migratePhoneLineSettings(this.database);
         this.database.exec("PRAGMA user_version = 62");
+      });
+    if (version < 63)
+      this.transaction(() => {
+        migrateConnectorEventStore(this.database);
+        this.database.exec("PRAGMA user_version = 63");
       });
   }
 
