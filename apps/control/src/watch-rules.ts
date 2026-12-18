@@ -33,6 +33,8 @@ export interface WatchEventInput {
   title: string;
   summary: string;
   observedAt?: string;
+  /** Explicit delivery override that bypasses deterministic rules and LLM triage while preserving broker guarantees. */
+  preferredDelivery?: WatchDeliveryAction;
 }
 
 export interface WatchEventRecord {
@@ -173,6 +175,12 @@ export class WatchRulesBroker {
         "Connector watch events require a verified read-only background instance (fail closed)",
       );
     }
+    if (
+      input.preferredDelivery !== undefined &&
+      !["nudge", "silent", "badge"].includes(input.preferredDelivery)
+    ) {
+      throw new Error(`Invalid watch delivery action: ${input.preferredDelivery}`);
+    }
     const kind = cleanText(input.kind, 80).toLowerCase();
     const title = cleanText(input.title, 160);
     const summary = cleanText(input.summary, 400);
@@ -192,7 +200,15 @@ export class WatchRulesBroker {
       observedAt,
     };
     // Hash only normalized caller fields. The server may supply a new timestamp on retry.
-    const fields = [event.source, subjectId, kind, title, summary, input.observedAt ?? null];
+    const fields = [
+      event.source,
+      subjectId,
+      kind,
+      title,
+      summary,
+      input.observedAt ?? null,
+      input.preferredDelivery ?? null,
+    ];
     const digest = stableId
       ? new Bun.CryptoHasher("sha256").update(JSON.stringify(fields)).digest("hex")
       : undefined;
@@ -206,7 +222,9 @@ export class WatchRulesBroker {
     if (this.store.hasSeen(eventId)) return undefined;
     const attempt: PendingCommit = {
       digest,
-      commit: Promise.resolve().then(() => this.classifyAndRecord(event, attempt)),
+      commit: Promise.resolve().then(() =>
+        this.classifyAndRecord(event, attempt, input.preferredDelivery),
+      ),
     };
     this.pendingCommits.set(eventId, attempt);
     let record: WatchEventRecord | undefined;
@@ -230,6 +248,7 @@ export class WatchRulesBroker {
   private async classifyAndRecord(
     event: Omit<WatchEventRecord, "delivery">,
     pending: PendingCommit,
+    preferredDelivery?: WatchDeliveryAction,
   ): Promise<WatchEventRecord | undefined> {
     const { digest } = pending;
     const claim = digest ? this.store.triageClaim(event.eventId) : null;
@@ -243,6 +262,10 @@ export class WatchRulesBroker {
         throw new WatchTriageBusyError();
       // The provider may already have charged. Never re-send or speak an uncertain result.
       return this.commitEvent({ ...event, delivery: "badge" }, claim.token);
+    }
+
+    if (preferredDelivery !== undefined) {
+      return this.commitEvent({ ...event, delivery: preferredDelivery });
     }
 
     const matched = this.matchDeterministic(
