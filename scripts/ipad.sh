@@ -6,6 +6,7 @@ mode=${1:-build}
 device=${2:-${OVERSEER_IPAD_DEVICE:-Skadi}}
 build="$PWD/dist/ipad/build"
 version=$(bun -e 'console.log(require("./package.json").version)')
+build_number=$(bun -e 'const [M,m,p]=require("./package.json").version.split(".").map(Number); console.log(1+M*1000000+m*1000+p)')
 bundle=$(bun -e 'console.log(require("./apps/android/capacitor.config.json").appId)')
 
 case "$mode" in
@@ -30,7 +31,7 @@ if [[ "$mode" == install ]]; then destination="platform=iOS,name=$device"; fi
 xcodebuild -quiet -project apps/android/ios/App/App.xcodeproj -scheme App \
   -configuration Debug -destination "$destination" -derivedDataPath "$build" \
   -allowProvisioningUpdates -allowProvisioningDeviceRegistration \
-  "DEVELOPMENT_TEAM=$team" "MARKETING_VERSION=$version" build
+  "DEVELOPMENT_TEAM=$team" "MARKETING_VERSION=$version" "CURRENT_PROJECT_VERSION=$build_number" build
 app="$build/Build/Products/Debug-iphoneos/App.app"
 codesign --verify --deep --strict "$app"
 if [[ "$mode" == install ]]; then

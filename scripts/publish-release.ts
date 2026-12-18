@@ -8,6 +8,7 @@ import {
   inspectAndroidReleaseIdentity,
   type AndroidReleaseIdentity,
 } from "./android-release-version";
+import { defaultConfigPath } from "./ipad-updater";
 import { readOptionalReleaseConfig, readReleaseConfig } from "./release-config";
 
 const root = resolve(import.meta.dir, "..");
@@ -200,6 +201,17 @@ async function publish(tag: string) {
   }
   await channel(config, "activate", identity);
   console.log(`Published ${tag} at ${baseUrl}/stable/`);
+  if (process.env.OVERSEER_SKIP_IPAD_UPDATE !== "1" && existsSync(defaultConfigPath())) {
+    const sync = await $`bun run scripts/ipad-updater.ts --target-tag ${tag}`
+      .cwd(root)
+      .env({ ...process.env, OVERSEER_UPDATES_ORIGIN: baseUrl })
+      .nothrow();
+    if (sync.exitCode !== 0) {
+      console.log(
+        `iPad update for ${tag} deferred; the Svartal LaunchAgent will retry automatically.`,
+      );
+    }
+  }
 }
 
 if (import.meta.main) {

@@ -35,6 +35,8 @@
     "ios:sync": "bun run --cwd apps/android sync:ios",
     "ios:build": "bash scripts/ipad.sh build",
     "ios:install": "bash scripts/ipad.sh install",
+    "ios:updater": "bun run scripts/ipad-updater.ts",
+    "ios:updater:install": "bun run scripts/ipad-updater.ts --install-agent",
     "android:sync": "bun run --cwd apps/android sync",
     "android:build": "bun run --cwd apps/android build:android",
     "android:install": "bun run --cwd apps/android install:android",

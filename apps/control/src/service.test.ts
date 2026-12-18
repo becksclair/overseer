@@ -3168,4 +3168,100 @@ describe("control service", () => {
       ledger.close();
     }
   });
+
+  test("reports live mobile device WebSocket and HTTP activity to admins only", async () => {
+    const ledger = new Ledger(":memory:");
+    const issued = ledger.createAndroidEnrollmentTicket({
+      origin: "https://overseer.example.ts/",
+      displayName: "Skadi",
+    });
+    const qr = JSON.parse(issued.payload) as { ticket: string; displayName: string };
+    const deviceId = "11111111-1111-4111-8111-111111111111";
+    const credential = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    ledger.enrollAndroidDevice({
+      ticket: qr.ticket,
+      deviceId,
+      displayName: qr.displayName,
+      credential,
+    });
+    const service = createControlService({
+      ledger,
+      authenticate: (request) => {
+        const supplied = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "");
+        if (supplied === "admin") return { kind: "admin" };
+        const device = supplied ? ledger.authenticateAndroidDevice(supplied) : undefined;
+        return device ? { kind: "device", deviceId: device.deviceId } : false;
+      },
+      listAndroidDevices: () => ledger.androidDevices(),
+      revokeAndroidDevice: (id) => ledger.revokeAndroidDevice(id),
+    });
+    try {
+      const base = `http://127.0.0.1:${service.port}`;
+      expect((await fetch(`${base}/v1/android/devices/activity`)).status).toBe(401);
+      expect(
+        (
+          await fetch(`${base}/v1/android/devices/activity`, {
+            headers: { authorization: `Bearer ${credential}` },
+          })
+        ).status,
+      ).toBe(403);
+
+      const initialRes = await fetch(`${base}/v1/android/devices/activity`, {
+        headers: { authorization: "Bearer admin" },
+      });
+      expect(initialRes.status).toBe(200);
+      const initial = (await initialRes.json()) as {
+        nowMs: number;
+        devices: Array<{
+          deviceId: string;
+          displayName: string | null;
+          connected: boolean;
+          lastHttpAtMs: number | null;
+        }>;
+      };
+      expect(initial.devices).toEqual([
+        expect.objectContaining({
+          deviceId,
+          displayName: "Skadi",
+          connected: false,
+          lastHttpAtMs: expect.any(Number),
+        }),
+      ]);
+
+      const ws = new WebSocket(`ws://127.0.0.1:${service.port}/v1/control`, {
+        headers: { authorization: `Bearer ${credential}` },
+      } as never);
+      await new Promise<void>((resolve, reject) => {
+        ws.addEventListener("open", () => resolve(), { once: true });
+        ws.addEventListener("error", () => reject(new Error("ws error")), { once: true });
+      });
+
+      const liveRes = await fetch(`${base}/v1/android/devices/activity`, {
+        headers: { authorization: "Bearer admin" },
+      });
+      const live = (await liveRes.json()) as typeof initial;
+      expect(live.devices[0]?.connected).toBe(true);
+
+      await new Promise<void>((resolve) => {
+        ws.addEventListener("close", () => resolve(), { once: true });
+        ws.close();
+      });
+
+      const afterCloseRes = await fetch(`${base}/v1/android/devices/activity`, {
+        headers: { authorization: "Bearer admin" },
+      });
+      const afterClose = (await afterCloseRes.json()) as typeof initial;
+      expect(afterClose.devices[0]?.connected).toBe(false);
+
+      ledger.revokeAndroidDevice(deviceId);
+      const afterRevokeRes = await fetch(`${base}/v1/android/devices/activity`, {
+        headers: { authorization: "Bearer admin" },
+      });
+      const afterRevoke = (await afterRevokeRes.json()) as typeof initial;
+      expect(afterRevoke.devices).toEqual([]);
+    } finally {
+      await service.close();
+      ledger.close();
+    }
+  });
 });

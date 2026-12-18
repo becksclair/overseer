@@ -871,6 +871,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
   const authenticate = options.authenticate ?? (() => true);
   const decide = options.decide ?? (() => []);
   const clients = new Map<ServerWebSocket<SocketData>, SocketData>();
+  const deviceLastHttpAt = new Map<string, number>();
   const sessionPlans = options.sessionPlans ?? new SessionPlanStore(ledger.database);
   const stopSessionPlanBroadcast = sessionPlans.onChanged((plan) => {
     const encoded = JSON.stringify({
@@ -1333,6 +1334,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       return errorResponse("unavailable", "Android revocation is unavailable", 503);
     try {
       const revoked = options.revokeAndroidDevice(deviceId);
+      deviceLastHttpAt.delete(deviceId);
       for (const [socket, data] of clients)
         if (data.principal.kind === "device" && data.principal.deviceId === deviceId)
           try {
@@ -1431,6 +1433,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       }
       const authenticated = principal(await authenticate(request));
       if (!authenticated) return errorResponse("unauthorized", "Unauthorized", 401);
+      if (authenticated.kind === "device") deviceLastHttpAt.set(authenticated.deviceId, Date.now());
       const sessionPlanRoute = matchSessionPlanRoute(url.pathname);
       if (sessionPlanRoute) {
         return handleSessionPlanRoute({
@@ -2429,6 +2432,46 @@ export function createControlService(options: ControlServiceOptions = {}) {
           androidDeviceListResponseSchema.parse({ devices: options.listAndroidDevices?.() ?? [] }),
         );
       }
+      if (url.pathname === "/v1/android/devices/activity" && request.method === "GET") {
+        if (authenticated.kind !== "admin")
+          return errorResponse("forbidden", "Administrator authorization required", 403);
+        const enrolled = androidDeviceListResponseSchema.parse({
+          devices: options.listAndroidDevices?.() ?? [],
+        }).devices;
+        const connectedIds = new Set<string>();
+        for (const data of clients.values()) {
+          if (data.principal.kind === "device") connectedIds.add(data.principal.deviceId);
+        }
+        const byId = new Map<
+          string,
+          {
+            deviceId: string;
+            displayName: string | null;
+            connected: boolean;
+            lastHttpAtMs: number | null;
+          }
+        >();
+        for (const device of enrolled) {
+          if (device.status !== "active") continue;
+          byId.set(device.deviceId, {
+            deviceId: device.deviceId,
+            displayName: device.displayName,
+            connected: connectedIds.has(device.deviceId),
+            lastHttpAtMs: deviceLastHttpAt.get(device.deviceId) ?? null,
+          });
+        }
+        for (const deviceId of connectedIds) {
+          if (!byId.has(deviceId)) {
+            byId.set(deviceId, {
+              deviceId,
+              displayName: null,
+              connected: true,
+              lastHttpAtMs: deviceLastHttpAt.get(deviceId) ?? null,
+            });
+          }
+        }
+        return json({ nowMs: Date.now(), devices: [...byId.values()] });
+      }
       const handoffMatch =
         /^\/v1\/android\/devices\/self\/handoffs(?:\/([a-f0-9-]{36})(\/ack)?)?$/.exec(url.pathname);
       if (handoffMatch || url.pathname === "/v1/android/devices/self/handoff-token") {
@@ -3147,9 +3190,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
       open(socket) {
         clients.set(socket, socket.data);
       },
-      close(socket) {
+      close(socket, code) {
         const closedData = socket.data;
         clients.delete(socket);
+        if (closedData.principal.kind === "device" && code !== 4003) {
+          deviceLastHttpAt.set(closedData.principal.deviceId, Date.now());
+        }
         if (closedData.sessionId && closedData.epoch) {
           options.desktopAccess?.close(closedData.sessionId, closedData.epoch);
           options.camera?.closeConnection(closedData.sessionId, closedData.epoch);
