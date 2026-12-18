@@ -23,12 +23,19 @@ export function analysisBrainSystemPrompt(locale?: VoiceLocale | null): string {
 
 export const ANALYSIS_BRAIN_SYSTEM_PROMPT = analysisBrainSystemPrompt("en");
 
+export type AnalysisLocalClock = {
+  timeZone: string;
+  localNow: string;
+  localDate: string;
+};
+
 export type AnalysisSessionStateSnapshot = {
   sessionId: string;
   analysisMode: boolean;
   standby: boolean;
   register?: string | null;
   liveContextUsageRatio?: number | null;
+  clock?: AnalysisLocalClock;
   desktopAccess: {
     mode: string; // e.g. "off" | "read" | "on"
     expired: boolean;
@@ -66,6 +73,8 @@ export type AnalysisSessionStateSnapshot = {
     totalTokens: number;
     cachedInputTokens: number;
     subscriptionTokens: number;
+    callCostFormatted?: string;
+    callDurationFormatted?: string;
   };
   availableReplayTools: string[];
   voiceTriggers?: LiveAnalysisVoiceTriggersSnapshot;
@@ -101,6 +110,8 @@ export type WorkGraphInspector = {
 
 export type AnalysisToolDeps = {
   sessionId: string;
+  locale?: VoiceLocale;
+  timeZone?: string;
   flightRecorder?: FlightRecorderReader;
   affectTrace?: Pick<AffectTraceRing, "query">;
   spatialTrace?: Pick<SpatialTraceRing, "query">;
@@ -318,6 +329,161 @@ const collectTypedText = (name: string, args: unknown, protect: (text: string) =
   return collected;
 };
 
+function resolvedTimeZone(explicit?: string): string {
+  if (explicit) {
+    try {
+      return new Intl.DateTimeFormat("en-US", { timeZone: explicit }).resolvedOptions().timeZone;
+    } catch {
+      // Fall through to system time zone.
+    }
+  }
+  return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+}
+
+function localDayKey(ms: number, timeZone: string): string {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(new Date(ms));
+  const get = (type: string) => parts.find((part) => part.type === type)?.value ?? "00";
+  return `${get("year")}-${get("month")}-${get("day")}`;
+}
+
+export function formatAnalysisLocalTime(
+  ms: number,
+  nowMs: number,
+  timeZone: string,
+  locale?: VoiceLocale | null,
+): string {
+  const isSpanish = locale === "es-ES";
+  const intlLocale = isSpanish ? "es-ES" : "en-US";
+  const clock = new Intl.DateTimeFormat(intlLocale, {
+    timeZone,
+    hour: isSpanish ? "2-digit" : "numeric",
+    minute: "2-digit",
+    hour12: !isSpanish,
+  }).format(new Date(ms));
+
+  const eventDay = localDayKey(ms, timeZone);
+  const today = localDayKey(nowMs, timeZone);
+  if (eventDay === today) return clock;
+
+  const [year, month, day] = today.split("-").map(Number) as [number, number, number];
+  const yesterday = new Date(Date.UTC(year, month - 1, day - 1)).toISOString().slice(0, 10);
+  if (eventDay === yesterday) return `${isSpanish ? "ayer" : "yesterday"}, ${clock}`;
+
+  const dateLabel = new Intl.DateTimeFormat(intlLocale, {
+    timeZone,
+    month: "short",
+    day: "numeric",
+  }).format(new Date(ms));
+  return `${dateLabel}, ${clock}`;
+}
+
+export function buildAnalysisLocalClock(
+  nowMs: number,
+  timeZone?: string,
+  locale?: VoiceLocale | null,
+): AnalysisLocalClock {
+  const tz = resolvedTimeZone(timeZone);
+  return {
+    timeZone: tz,
+    localNow: formatAnalysisLocalTime(nowMs, nowMs, tz, locale),
+    localDate: localDayKey(nowMs, tz),
+  };
+}
+
+export function formatAnalysisDuration(seconds: number, locale?: VoiceLocale | null): string {
+  const total = Number.isFinite(seconds) ? Math.max(0, Math.round(seconds)) : 0;
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  const isSpanish = locale === "es-ES";
+  const unit = (count: number, enOne: string, enMany: string, esOne: string, esMany: string) =>
+    `${count} ${isSpanish ? (count === 1 ? esOne : esMany) : count === 1 ? enOne : enMany}`;
+  const parts: string[] = [];
+  if (hours > 0) parts.push(unit(hours, "hour", "hours", "hora", "horas"));
+  if (minutes > 0) parts.push(unit(minutes, "minute", "minutes", "minuto", "minutos"));
+  if (secs > 0 || parts.length === 0)
+    parts.push(unit(secs, "second", "seconds", "segundo", "segundos"));
+  const joiner = isSpanish ? " y " : " and ";
+  if (parts.length <= 1) return parts[0]!;
+  return `${parts.slice(0, -1).join(", ")}${joiner}${parts.at(-1)}`;
+}
+
+export function formatAnalysisCost(usd: number, locale?: VoiceLocale | null): string {
+  const isSpanish = locale === "es-ES";
+  if (!Number.isFinite(usd) || usd <= 0) return isSpanish ? "0 céntimos" : "0 cents";
+  if (usd < 0.005) return isSpanish ? "menos de 1 céntimo" : "under 1 cent";
+  const cents = Math.round(usd * 100);
+  if (cents < 100) {
+    return isSpanish
+      ? `${cents} ${cents === 1 ? "céntimo" : "céntimos"}`
+      : `${cents} ${cents === 1 ? "cent" : "cents"}`;
+  }
+  const dollars = cents / 100;
+  const isWhole = cents % 100 === 0;
+  if (isSpanish) {
+    const formatted = isWhole ? String(dollars) : dollars.toFixed(2).replace(".", ",");
+    return `${formatted} ${cents === 100 ? "dólar" : "dólares"}`;
+  }
+  return isWhole ? `$${dollars}` : `$${dollars.toFixed(2)}`;
+}
+
+function recordTimestampMs(entry: Record<string, unknown>): number | undefined {
+  if (typeof entry.timestampMs === "number" && Number.isFinite(entry.timestampMs)) {
+    return entry.timestampMs;
+  }
+  if (typeof entry.at === "string") {
+    const parsed = Date.parse(entry.at);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return undefined;
+}
+
+function enrichRecordsWithLocalTime(
+  records: unknown[],
+  nowMs: number,
+  timeZone: string,
+  locale?: VoiceLocale | null,
+): { enriched: unknown[]; anyTimed: boolean } {
+  let anyTimed = false;
+  const enriched = records.map((item) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return item;
+    const record = item as Record<string, unknown>;
+    const ms = recordTimestampMs(record);
+    if (ms === undefined) return item;
+    anyTimed = true;
+    return Object.assign({}, record, {
+      localTime: formatAnalysisLocalTime(ms, nowMs, timeZone, locale),
+    });
+  });
+  return { enriched, anyTimed };
+}
+
+function enrichQueryWithLocalTime(
+  value: unknown,
+  listKey: "events" | "entries",
+  nowMs: number,
+  timeZone: string,
+  locale?: VoiceLocale | null,
+): unknown {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+  const record = value as Record<string, unknown>;
+  const list = record[listKey];
+  if (!Array.isArray(list)) return value;
+  const { enriched, anyTimed } = enrichRecordsWithLocalTime(list, nowMs, timeZone, locale);
+  if (!anyTimed && list.length > 0) return value;
+  const clock = buildAnalysisLocalClock(nowMs, timeZone, locale);
+  return Object.assign({}, record, {
+    timeZone: clock.timeZone,
+    localNow: clock.localNow,
+    [listKey]: enriched,
+  });
+}
+
 export function createAnalysisToolBinding(deps: AnalysisToolDeps): OperatorToolBinding {
   let replayCounter = 0;
 
@@ -440,7 +606,15 @@ export function createAnalysisToolBinding(deps: AnalysisToolDeps): OperatorToolB
             available: false,
             reason: "Flight recorder is not available for this session.",
           };
-        return deps.flightRecorder.query(deps.sessionId, parsed.data);
+        const result = await deps.flightRecorder.query(deps.sessionId, parsed.data);
+        const nowMs = deps.now?.() ?? Date.now();
+        return enrichQueryWithLocalTime(
+          result,
+          "events",
+          nowMs,
+          resolvedTimeZone(deps.timeZone),
+          deps.locale,
+        );
       }
 
       if (name === inspectAffectHistoryTool.name) {
@@ -457,7 +631,14 @@ export function createAnalysisToolBinding(deps: AnalysisToolDeps): OperatorToolB
             entries: [],
             reason: "Affect trace is not available for this session.",
           };
-        return deps.affectTrace.query(deps.sessionId, parsed.data);
+        const nowMs = deps.now?.() ?? Date.now();
+        return enrichQueryWithLocalTime(
+          deps.affectTrace.query(deps.sessionId, parsed.data),
+          "entries",
+          nowMs,
+          resolvedTimeZone(deps.timeZone),
+          deps.locale,
+        );
       }
 
       if (name === inspectSpatialHistoryTool.name) {
@@ -474,7 +655,14 @@ export function createAnalysisToolBinding(deps: AnalysisToolDeps): OperatorToolB
             entries: [],
             reason: "Spatial trace is not available for this session.",
           };
-        return deps.spatialTrace.query(deps.sessionId, parsed.data);
+        const nowMs = deps.now?.() ?? Date.now();
+        return enrichQueryWithLocalTime(
+          deps.spatialTrace.query(deps.sessionId, parsed.data),
+          "entries",
+          nowMs,
+          resolvedTimeZone(deps.timeZone),
+          deps.locale,
+        );
       }
 
       if (name === inspectSubagentsTool.name) {
@@ -534,11 +722,19 @@ export function createAnalysisToolBinding(deps: AnalysisToolDeps): OperatorToolB
         }
         const month =
           parsed.data.month ?? new Date(deps.now?.() ?? Date.now()).toISOString().slice(0, 7);
+        const callRollup = deps.usage.callRollup(deps.sessionId);
+        const monthlyRollup = deps.usage.monthlyRollup(month);
         return {
           sessionId: deps.sessionId,
           available: true,
-          call: deps.usage.callRollup(deps.sessionId),
-          monthly: deps.usage.monthlyRollup(month),
+          callDurationFormatted: formatAnalysisDuration(
+            callRollup.voice.activeSeconds,
+            deps.locale,
+          ),
+          callCostFormatted: formatAnalysisCost(callRollup.totalCostUsd, deps.locale),
+          monthlyCostFormatted: formatAnalysisCost(monthlyRollup.totalCostUsd, deps.locale),
+          call: callRollup,
+          monthly: monthlyRollup,
         };
       }
 
@@ -567,7 +763,24 @@ export function createAnalysisToolBinding(deps: AnalysisToolDeps): OperatorToolB
         const parsed = sessionStateArgs.safeParse(rawArgs);
         if (!parsed.success)
           return denied("INVALID_ARGUMENTS", invalidArguments(name, parsed.error));
-        return sanitize(await deps.getSessionState(), secrets());
+        const state = await deps.getSessionState();
+        const nowMs = deps.now?.() ?? Date.now();
+        const tz = resolvedTimeZone(deps.timeZone);
+        const enrichedState = state.voiceTriggers?.recentEvaluations?.length
+          ? {
+              ...state,
+              voiceTriggers: {
+                ...state.voiceTriggers,
+                recentEvaluations: enrichRecordsWithLocalTime(
+                  state.voiceTriggers.recentEvaluations,
+                  nowMs,
+                  tz,
+                  deps.locale,
+                ).enriched,
+              },
+            }
+          : state;
+        return sanitize(enrichedState, secrets());
       }
 
       if (name === replayTool.name) {

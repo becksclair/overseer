@@ -135,6 +135,7 @@ import {
 } from "./session-library.ts";
 import { commandChooser } from "./command-chooser.ts";
 import { createAnalysisModeController } from "./analysis-mode-ui.ts";
+import { createAnalysisModeSwapQueue } from "@overseer/ui/analysis-mode-swap";
 import { bindCamera } from "./camera-ui.ts";
 import {
   bindComputerUseButton,
@@ -480,8 +481,11 @@ let bubbleRestoreFailure: Error | undefined;
 let activity: VoiceOrbActivity = "idle";
 let peer: RTCPeerConnection | undefined;
 let eventChannel: ReturnType<typeof createOpenAiEventChannel> | undefined;
+let swappingOutgoingEvents: ReturnType<typeof createOpenAiEventChannel> | undefined;
 let microphone: MediaStream | undefined;
 let remoteAudio: HTMLAudioElement | undefined;
+let remoteAudioSource: MediaElementAudioSourceNode | undefined;
+let playbackIsAudible: (() => boolean) | undefined;
 let audioContext: AudioContext | undefined;
 let micAnalyser: AnalyserNode | undefined;
 let desktopSpeech: DesktopSpeechMonitor | undefined;
@@ -523,12 +527,39 @@ let sessionCatalogLoadingMore = false;
 let selectedCatalogRecord: SessionCatalogItem | undefined;
 let sessionCatalogRequestFence = createSessionCatalogRequestFence();
 let renderedContextBoundaryFor: string | undefined;
+const pendingDesktopOutcomeCommentary: string[] = [];
+function drainPendingDesktopOutcomeCommentary() {
+  if (
+    analysisMode.getState().active ||
+    analysisSwapQueue.isSwapping() ||
+    !eventChannel ||
+    eventChannel === swappingOutgoingEvents ||
+    !eventChannel.sessionStarted
+  )
+    return;
+  while (pendingDesktopOutcomeCommentary.length > 0) {
+    const next = pendingDesktopOutcomeCommentary[0]!;
+    if (!eventChannel.send(liveAppendEvent("commentary", next))) return;
+    pendingDesktopOutcomeCommentary.shift();
+  }
+}
+
 const lateOutcomeClient = createLateOutcomeClient({
   storage: localStorage,
   render: (information) => entry("assistant", information),
   reenter: (information) => {
-    if (voiceProvider === "openai" && identity)
-      eventChannel?.send(liveAppendEvent("commentary", information));
+    if (voiceProvider !== "openai" || !identity) return;
+    if (
+      analysisMode.getState().active ||
+      analysisSwapQueue.isSwapping() ||
+      !eventChannel ||
+      eventChannel === swappingOutgoingEvents ||
+      !eventChannel.sessionStarted ||
+      !eventChannel.send(liveAppendEvent("commentary", information))
+    ) {
+      pendingDesktopOutcomeCommentary.push(information);
+      if (pendingDesktopOutcomeCommentary.length > 16) pendingDesktopOutcomeCommentary.shift();
+    }
   },
 });
 const deliveryController = createOwningClientDeliveryController({
@@ -2179,7 +2210,7 @@ function clearTaskState(taskId: string | undefined) {
   updateComposerAvailability();
 }
 
-function handleControlEvent(event: EventEnvelope) {
+function handleControlEvent(event: EventEnvelope, replay = false) {
   if (identity && event.sessionId !== identity.sessionId) return;
   if (event.type === "SessionOwnerChanged" && commandDialog.open) chooser.cancel();
   if (event.type === "SessionOwnerChanged" && lookDialog.open) lookPicker.cancel();
@@ -2215,6 +2246,16 @@ function handleControlEvent(event: EventEnvelope) {
       analysisMode.setActive(event.payload.active);
       syncDesktopOrb(event.payload.active);
       void bubbleClient.setAnalysisMode(event.payload.active).catch(reportBubblePresentationError);
+      if (
+        !replay &&
+        voiceProvider === "openai" &&
+        event.payload.swap &&
+        event.payload.swapGeneration !== undefined
+      ) {
+        analysisSwapQueue.schedule(event.payload.swap, event.payload.swapGeneration);
+      } else if (!event.payload.active && !event.payload.swap) {
+        drainPendingDesktopOutcomeCommentary();
+      }
       break;
     case "UserTurnFinal":
       if (event.source === "openai" && !analysisMode.getState().active)
@@ -2387,7 +2428,8 @@ window.overseer.control.onMessage((raw) => {
     } else if (message.type === "CallCostUpdated") {
       const parsed = callCostUpdatedControlMessageSchema.parse(message);
       document.dispatchEvent(new CustomEvent("overseer-usage-updated", { detail: parsed }));
-    } else if (message.type === "event") handleControlEvent(message.event as EventEnvelope);
+    } else if (message.type === "event")
+      handleControlEvent(message.event as EventEnvelope, message.replay === true);
     else if (message.type === "error") {
       const error = message.error as { message?: string } | undefined;
       const messageText = error?.message ?? "Control request failed";
@@ -2522,8 +2564,9 @@ function handleRealtime(raw: string) {
     interruptButton.disabled = false;
     setVoiceStatus("Voice connected");
     setActivity("listening");
+    drainPendingDesktopOutcomeCommentary();
   }
-  if (typeof event.delta === "string") {
+  if (typeof event.delta === "string" && !analysisMode.getState().active) {
     if (event.type === "session.input_transcript.delta")
       farewell?.hear("user", event.delta, event.start_ms);
     if (event.type === "session.output_transcript.delta")
@@ -2938,8 +2981,260 @@ function watchDesktopSpeech(source: AudioNode, sink: AudioNode, sessionId: strin
   desktopSpeech.ready.catch(() => entry("error", "Computer Use can't hear when you start talking"));
 }
 
+function disposeRemoteAudio(
+  audio: HTMLAudioElement | undefined,
+  source: MediaElementAudioSourceNode | undefined,
+  analyser: AnalyserNode | undefined,
+) {
+  try {
+    source?.disconnect();
+  } catch {
+    // Already disconnected.
+  }
+  try {
+    analyser?.disconnect();
+  } catch {
+    // Already disconnected.
+  }
+  if (audio) {
+    audio.pause();
+    audio.srcObject = null;
+    audio.removeAttribute("src");
+    audio.load();
+  }
+}
+
+function handleDesktopPeerDisconnected() {
+  void camera.stop("call-failed");
+  closeFarewell();
+  interruptButton.disabled = true;
+  setActivity("idle");
+  setVoiceStatus("Voice disconnected");
+  if (bubbleClient.active()) void exitVoiceBubble().catch(showError);
+}
+
+function bindOpenAiPeerHandlers(
+  currentPeer: RTCPeerConnection,
+  currentEvents: ReturnType<typeof createOpenAiEventChannel>,
+) {
+  const currentChannel = currentEvents.channel;
+  let trackBound = false;
+  currentChannel.addEventListener("message", (event) => {
+    if (running && eventChannel === currentEvents && currentEvents !== swappingOutgoingEvents)
+      handleRealtime(String(event.data));
+  });
+  currentChannel.addEventListener("close", () => {
+    if (running && eventChannel === currentEvents && currentEvents !== swappingOutgoingEvents) {
+      handleDesktopPeerDisconnected();
+    }
+  });
+  currentPeer.addEventListener("track", (event) => {
+    if (!running || peer !== currentPeer || !audioContext || trackBound) return;
+    trackBound = true;
+    const prevAudio = remoteAudio;
+    const prevSource = remoteAudioSource;
+    const prevAnalyser = outputAnalyser;
+    const stream = event.streams[0] ?? new MediaStream([event.track]);
+    const nextAudio = document.createElement("audio");
+    nextAudio.autoplay = true;
+    nextAudio.srcObject = stream;
+    syntheticMicrophone?.hear(stream);
+    const nextAnalyser = audioContext.createAnalyser();
+    nextAnalyser.fftSize = 512;
+    const nextSource = audioContext.createMediaElementSource(nextAudio);
+    nextSource.connect(nextAnalyser);
+    nextAnalyser.connect(audioContext.destination);
+    remoteAudio = nextAudio;
+    remoteAudioSource = nextSource;
+    outputAnalyser = nextAnalyser;
+    playbackIsAudible = createSpeechPlaybackProbe(nextAnalyser);
+    disposeRemoteAudio(prevAudio, prevSource, prevAnalyser);
+    void nextAudio.play().catch(showError);
+  });
+}
+
+function installLiveSpeaking(currentChannel: RTCDataChannel) {
+  liveSpeaking?.close();
+  liveSpeaking = new LiveSpeakingState((next) => {
+    if (currentChannel.readyState !== "open") return;
+    interruptButton.disabled = next === "standby";
+    setActivity(next);
+  });
+}
+
+const waitAbortable = (ms: number, signal: AbortSignal) =>
+  new Promise<void>((resolve) => {
+    if (signal.aborted) {
+      resolve();
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      window.clearTimeout(timer);
+      resolve();
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+
+const analysisSwapQueue = createAnalysisModeSwapQueue({
+  async perform(ctx) {
+    if (!running || voiceProvider !== "openai" || !identity || !microphone || !audioContext) return;
+    const dcid = identity.openaiDataChannelId;
+    const oldPeer = peer;
+    const oldEvents = eventChannel;
+    const oldAudio = remoteAudio;
+    const oldSource = remoteAudioSource;
+    const oldAnalyser = outputAnalyser;
+    const micTracks = microphone.getAudioTracks();
+    const detachedSenders: Array<{ sender: RTCRtpSender; track: MediaStreamTrack }> = [];
+
+    // Silence the outgoing session immediately and fence its close/message events while swapping.
+    swappingOutgoingEvents = oldEvents;
+    if (oldAudio) oldAudio.muted = true;
+    if (oldPeer) {
+      for (const sender of oldPeer.getSenders()) {
+        if (sender.track && sender.track.kind === "audio") {
+          detachedSenders.push({ sender, track: sender.track });
+          await sender.replaceTrack(null).catch(() => {});
+        }
+      }
+    }
+
+    const closeOutgoingPeer = () => {
+      if (peer === oldPeer) peer = undefined;
+      if (eventChannel === oldEvents) eventChannel = undefined;
+      if (swappingOutgoingEvents === oldEvents) swappingOutgoingEvents = undefined;
+      oldEvents?.channel.close();
+      oldPeer?.close();
+      if (remoteAudio === oldAudio) {
+        remoteAudio = undefined;
+        remoteAudioSource = undefined;
+        outputAnalyser = undefined;
+        playbackIsAudible = undefined;
+        disposeRemoteAudio(oldAudio, oldSource, oldAnalyser);
+      }
+    };
+
+    const restoreOutgoing = async () => {
+      if (!running) return;
+      if (swappingOutgoingEvents === oldEvents) swappingOutgoingEvents = undefined;
+      // Never silently restore a bare Dolores peer on Exit failure or a peer whose channel already died.
+      if (ctx.mode === "exit" || !oldEvents || oldEvents.channel.readyState !== "open") {
+        closeOutgoingPeer();
+        handleDesktopPeerDisconnected();
+        return;
+      }
+      peer = oldPeer;
+      eventChannel = oldEvents;
+      const primaryMic = micTracks.find((track) => track.readyState === "live");
+      if (oldPeer && primaryMic) {
+        for (const transceiver of oldPeer.getTransceivers()) {
+          if (transceiver.receiver.track.kind === "audio" && !transceiver.sender.track) {
+            await transceiver.sender.replaceTrack(primaryMic).catch(() => {});
+          }
+        }
+      }
+      for (const { sender, track } of detachedSenders) {
+        if (track.readyState === "live" && !sender.track) {
+          await sender.replaceTrack(track).catch(() => {});
+        }
+      }
+      if (oldAudio && remoteAudio === oldAudio) oldAudio.muted = false;
+      installLiveSpeaking(oldEvents.channel);
+    };
+
+    const maxAttempts = ctx.mode === "exit" ? 3 : 1;
+    let lastError: Error | undefined;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      if (attempt > 0) {
+        await waitAbortable(attempt === 1 ? 400 : 1_000, ctx.signal);
+        if (!running || !ctx.isCurrent()) return;
+      }
+      const nextPeer = new RTCPeerConnection();
+      const nextEvents = createOpenAiEventChannel(nextPeer, dcid);
+      bindOpenAiPeerHandlers(nextPeer, nextEvents);
+      for (const track of micTracks) nextPeer.addTrack(track, microphone);
+      let serverSwapped = false;
+
+      try {
+        await nextPeer.setLocalDescription(await nextPeer.createOffer());
+        if (!running || !ctx.isCurrent()) {
+          nextEvents.channel.close();
+          nextPeer.close();
+          return;
+        }
+        const call = await window.overseer.createCall(nextPeer.localDescription?.sdp ?? "", dcid, {
+          supportsAnalysisSwap: true,
+          analysisSwap: ctx.mode,
+          swapGeneration: ctx.generation,
+        });
+        if (!call.available) {
+          nextEvents.channel.close();
+          nextPeer.close();
+          lastError = new Error(call.reason);
+          if (!running || !ctx.isCurrent()) return;
+          continue;
+        }
+        serverSwapped = true;
+        // Once the server accepts the swap, it has already retired oldPeer — close oldPeer unconditionally.
+        closeOutgoingPeer();
+        if (!running || !ctx.isCurrent()) {
+          swappingOutgoingEvents = nextEvents;
+          nextEvents.channel.close();
+          nextPeer.close();
+          if (swappingOutgoingEvents === nextEvents) swappingOutgoingEvents = undefined;
+          return;
+        }
+        peer = nextPeer;
+        eventChannel = nextEvents;
+        liveContext = new LiveContextMeter();
+        installLiveSpeaking(nextEvents.channel);
+        if (ctx.mode === "enter") closeFarewell();
+        else watchForFarewell(() => playbackIsAudible?.() ?? true);
+        await nextPeer.setRemoteDescription({
+          type: "answer",
+          sdp: call.answerSdp,
+        });
+        if (!running || !ctx.isCurrent()) {
+          if (peer === nextPeer) peer = undefined;
+          if (eventChannel === nextEvents) eventChannel = undefined;
+          swappingOutgoingEvents = nextEvents;
+          nextEvents.channel.close();
+          nextPeer.close();
+          if (swappingOutgoingEvents === nextEvents) swappingOutgoingEvents = undefined;
+        }
+        return;
+      } catch (error) {
+        swappingOutgoingEvents = nextEvents;
+        nextEvents.channel.close();
+        nextPeer.close();
+        if (swappingOutgoingEvents === nextEvents) swappingOutgoingEvents = undefined;
+        if (peer === nextPeer) peer = undefined;
+        if (eventChannel === nextEvents) eventChannel = undefined;
+        if (serverSwapped) {
+          if (running && ctx.isCurrent()) handleDesktopPeerDisconnected();
+          throw error;
+        }
+        lastError = error instanceof Error ? error : new Error("Analysis mode swap failed");
+        if (!running || !ctx.isCurrent()) return;
+      }
+    }
+    if (running && ctx.isCurrent()) await restoreOutgoing();
+    throw lastError ?? new Error("Analysis mode swap failed");
+  },
+  onError(error) {
+    if (running)
+      entry("error", error instanceof Error ? error.message : "Analysis mode swap failed");
+  },
+});
+
 async function startMedia(dcid: OwningClientSession["openaiDataChannelId"]) {
   if (!identity) throw new Error("Control session is not ready");
+  analysisSwapQueue.reset();
+  swappingOutgoingEvents = undefined;
   microphone = await openMicrophone();
   audioContext = new AudioContext();
   await audioContext.resume();
@@ -2957,48 +3252,18 @@ async function startMedia(dcid: OwningClientSession["openaiDataChannelId"]) {
 
   const currentPeer = new RTCPeerConnection();
   const currentEvents = createOpenAiEventChannel(currentPeer, dcid);
-  const currentChannel = currentEvents.channel;
   peer = currentPeer;
   eventChannel = currentEvents;
-  let playbackIsAudible: (() => boolean) | undefined;
+  playbackIsAudible = undefined;
   watchForFarewell(() => playbackIsAudible?.() ?? true);
   liveContext = new LiveContextMeter();
-  liveSpeaking = new LiveSpeakingState((next) => {
-    if (currentChannel.readyState !== "open") return;
-    interruptButton.disabled = next === "standby";
-    setActivity(next);
-  });
-  currentChannel.addEventListener("message", (event) => {
-    if (running && eventChannel === currentEvents) handleRealtime(String(event.data));
-  });
-  currentChannel.addEventListener("close", () => {
-    if (running && eventChannel === currentEvents) {
-      void camera.stop("call-failed");
-      closeFarewell();
-      interruptButton.disabled = true;
-      setActivity("idle");
-      setVoiceStatus("Voice disconnected");
-      if (bubbleClient.active()) void exitVoiceBubble().catch(showError);
-    }
-  });
+  installLiveSpeaking(currentEvents.channel);
+  bindOpenAiPeerHandlers(currentPeer, currentEvents);
   for (const track of microphone.getAudioTracks()) currentPeer.addTrack(track, microphone);
-  currentPeer.addEventListener("track", (event) => {
-    if (!running || peer !== currentPeer || !audioContext || outputAnalyser) return;
-    const stream = event.streams[0] ?? new MediaStream([event.track]);
-    remoteAudio = document.createElement("audio");
-    remoteAudio.autoplay = true;
-    remoteAudio.srcObject = stream;
-    syntheticMicrophone?.hear(stream);
-    outputAnalyser = audioContext.createAnalyser();
-    outputAnalyser.fftSize = 512;
-    playbackIsAudible = createSpeechPlaybackProbe(outputAnalyser);
-    const source = audioContext.createMediaElementSource(remoteAudio);
-    source.connect(outputAnalyser);
-    outputAnalyser.connect(audioContext.destination);
-    void remoteAudio.play().catch(showError);
-  });
   await currentPeer.setLocalDescription(await currentPeer.createOffer());
-  const call = await window.overseer.createCall(currentPeer.localDescription?.sdp ?? "", dcid);
+  const call = await window.overseer.createCall(currentPeer.localDescription?.sdp ?? "", dcid, {
+    supportsAnalysisSwap: true,
+  });
   if (!call.available) throw new Error(call.reason);
   await currentPeer.setRemoteDescription({
     type: "answer",
@@ -3012,6 +3277,9 @@ async function stopSession() {
   let bubbleExitError = bubbleRestoreFailure;
   bubbleRestoreFailure = undefined;
   running = false;
+  analysisSwapQueue.reset();
+  swappingOutgoingEvents = undefined;
+  pendingDesktopOutcomeCommentary.length = 0;
   analysisMode.setCallRunning(false);
   syncDesktopOrb(false);
   void bubbleClient.setAnalysisMode(false).catch(() => {});
@@ -3037,14 +3305,14 @@ async function stopSession() {
   geminiCapture = undefined;
   geminiAudioGate.rotate();
   microphone?.getTracks().forEach((track) => track.stop());
-  remoteAudio?.pause();
-  remoteAudio?.removeAttribute("src");
-  remoteAudio?.load();
+  disposeRemoteAudio(remoteAudio, remoteAudioSource, outputAnalyser);
   await audioContext?.close();
   peer = undefined;
   eventChannel = undefined;
   microphone = undefined;
   remoteAudio = undefined;
+  remoteAudioSource = undefined;
+  playbackIsAudible = undefined;
   audioContext = undefined;
   micAnalyser = undefined;
   outputAnalyser = undefined;

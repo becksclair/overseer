@@ -150,6 +150,7 @@ import {
 import { createAndroidVoiceOrb } from "./voice-orb.ts";
 import { createAndroidPhoneCallLiveClient } from "./phone-call-live-client.ts";
 import { createAnalysisModeController } from "@overseer/ui/analysis-mode-ui";
+import { createAnalysisModeSwapQueue } from "@overseer/ui/analysis-mode-swap";
 import { createAnalysisModeControl } from "./analysis-mode-control.ts";
 import { enhanceNativeSelects } from "@overseer/ui/select-enhancer";
 import "@overseer/ui/voice-orb.css";
@@ -240,6 +241,9 @@ type NativeBridge = {
     sdp: string;
     dcid?: OwningClientSession["openaiDataChannelId"];
     voiceCallId?: string;
+    supportsAnalysisSwap?: boolean;
+    analysisSwap?: "enter" | "exit";
+    swapGeneration?: number;
   }): Promise<{ answerSdp: string }>;
   getAudioDiagnostics(): Promise<{
     mode: number;
@@ -453,6 +457,11 @@ function setSessionConnection(label?: string) {
 }
 
 let openAiMedia: AndroidOpenAiMedia | undefined;
+let activeOpenAiGeneration = 0;
+let activeOpenAiCallId: string | undefined;
+let openAiCallSignaled = false;
+let openAiSignalingIdentity: { sessionId: string; connectionEpoch: number } | undefined;
+let pendingReplayAnalysisSwap: { mode: "enter" | "exit"; generation: number } | undefined;
 type MediaRecovery = {
   sessionId: string;
   generation: number;
@@ -674,12 +683,19 @@ const callAudio = createCallAudioControls({
   ),
   microphone: () => microphone,
   async setNativeInputEnabled(enabled) {
+    if (analysisSwapQueue.isSwapping()) return;
     const media = openAiMedia;
     if (!media || voiceCall.phase === "ending") return;
     try {
       await media.setInputEnabled(enabled);
     } catch (error) {
-      if (media !== openAiMedia || voiceCall.ending || mediaRecovery) return;
+      if (
+        media !== openAiMedia ||
+        voiceCall.ending ||
+        mediaRecovery ||
+        analysisSwapQueue.isSwapping()
+      )
+        return;
       await stopVoice();
       throw error;
     }
@@ -852,7 +868,7 @@ async function sendOpenAiAppend(kind: "commentary" | "instructions", content: st
 function speakPendingOpenAiResults() {
   const drain = outcomeSpeechDrain.then(async () => {
     for (const [id, information] of pendingOutcomeSpeech) {
-      if (!thread.ready || !openAiMedia?.sessionStarted) return;
+      if (!thread.ready || !openAiMedia?.sessionStarted || analysisMode.getState().active) return;
       if (!spokenLateOutcomeDeliveries.has(id)) {
         if (!(await openAiMedia.send(liveAppendEvent("commentary", information)))) return;
         spokenLateOutcomeDeliveries.add(id);
@@ -1772,6 +1788,24 @@ function handleEvent(event: EventEnvelope, replay: boolean) {
         return;
       analysisMode.setActive(event.payload.active);
       syncVoiceOrb(event.payload.active);
+      if (event.payload.swap && event.payload.swapGeneration !== undefined) {
+        if (replay) {
+          if (
+            !pendingReplayAnalysisSwap ||
+            event.payload.swapGeneration > pendingReplayAnalysisSwap.generation
+          ) {
+            pendingReplayAnalysisSwap = {
+              mode: event.payload.swap,
+              generation: event.payload.swapGeneration,
+            };
+          }
+        } else {
+          pendingReplayAnalysisSwap = undefined;
+          analysisSwapQueue.schedule(event.payload.swap, event.payload.swapGeneration);
+        }
+      } else if (!event.payload.active && !event.payload.swap) {
+        void speakPendingOpenAiResults().catch(showError);
+      }
       return;
     case "UserTurnFinal":
       if (
@@ -1914,6 +1948,17 @@ async function onControlMessage(raw: string) {
     setActiveAssistantName(next.persona.displayName, next.persona.id);
     planChecklist.setSession(next.sessionId, null, String(next.connectionEpoch));
     openAiMedia?.resumeControl(next);
+    if (
+      openAiSignalingIdentity &&
+      next.provider === "openai" &&
+      next.sessionId === openAiSignalingIdentity.sessionId &&
+      next.connectionEpoch > openAiSignalingIdentity.connectionEpoch
+    ) {
+      openAiSignalingIdentity = {
+        sessionId: next.sessionId,
+        connectionEpoch: next.connectionEpoch,
+      };
+    }
     stagedGeminiSnapshot = undefined;
     lastGeminiContextDelivery = undefined;
     pendingGeminiSessionIdentity = undefined;
@@ -2017,13 +2062,13 @@ function syncGeminiMeter() {
   }
 }
 
-function startOpenAiMeter(media: AndroidOpenAiMedia, farewell: SpokenFarewell) {
+function startOpenAiMeter(media: AndroidOpenAiMedia, farewell?: SpokenFarewell) {
   let reading = false;
   openAiMeterTimer = window.setInterval(async () => {
     if (
       reading ||
       !media.sessionStarted ||
-      (!voiceOrb.visible && !farewell.pending && !mobileAffect.active())
+      (!voiceOrb.visible && !farewell?.pending && !mobileAffect.active())
     )
       return;
     reading = true;
@@ -2031,7 +2076,9 @@ function startOpenAiMeter(media: AndroidOpenAiMedia, farewell: SpokenFarewell) {
       const stats = await media.stats();
       if (!media.sessionStarted) return;
       const assistantSpeaking = document.documentElement.dataset.activity === "speaking";
-      mobileAffect.noteAudioLevel(stats.inputLevel, assistantSpeaking, !callAudio.inputEnabled);
+      if (!analysisMode.getState().active) {
+        mobileAffect.noteAudioLevel(stats.inputLevel, assistantSpeaking, !callAudio.inputEnabled);
+      }
       if (!voiceOrb.visible) return;
       const level = assistantSpeaking ? stats.outputLevel : stats.inputLevel;
       voiceOrb.setAudioBands({ low: level, mid: level, high: level, overall: level });
@@ -2116,13 +2163,21 @@ async function startOpenAiMedia(
   generation: number,
   callId: string,
   replacing = false,
+  swap?: { mode: "enter" | "exit"; generation: number; signal?: AbortSignal },
 ) {
+  if (!replacing) {
+    analysisSwapQueue.reset();
+    pendingReplayAnalysisSwap = undefined;
+  }
+  activeOpenAiGeneration = generation;
+  activeOpenAiCallId = callId;
   const acceptance = import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO === "1";
   const stages: OpenAiMediaStage[] = [];
   const isCurrent = () =>
     voiceCall.isCurrent(generation) &&
     thread.target?.sessionId === current.sessionId &&
-    thread.target.provider === "openai";
+    thread.target.provider === "openai" &&
+    !swap?.signal?.aborted;
   let wasStandby = false;
   const speaking = new LiveSpeakingState((next) => {
     if (!isCurrent() || liveSpeaking !== speaking) return;
@@ -2153,14 +2208,26 @@ async function startOpenAiMedia(
     {
       current: isCurrent,
       controlSession: () => thread.identity,
-      signal: (options) => Native.createOpenAiCall({ ...options, voiceCallId: callId }),
+      signal: (options) => {
+        openAiCallSignaled = true;
+        openAiSignalingIdentity = {
+          sessionId: options.sessionId,
+          connectionEpoch: options.connectionEpoch,
+        };
+        return Native.createOpenAiCall({
+          ...options,
+          voiceCallId: callId,
+          supportsAnalysisSwap: true,
+          ...(swap ? { analysisSwap: swap.mode, swapGeneration: swap.generation } : {}),
+        });
+      },
       event(value) {
         if (acceptance && typeof value.type === "string" && acceptanceProviderEvents.length < 256)
           acceptanceProviderEvents.push(value.type);
         if (value.type === "session.started") {
           interruptButton.disabled = false;
           setSessionConnection("Connected");
-          void speakPendingOpenAiResults().catch(showError);
+          if (!analysisMode.getState().active) void speakPendingOpenAiResults().catch(showError);
           setActivity("listening");
         } else if (value.type === "error") {
           const failure = value.error as { message?: unknown } | undefined;
@@ -2176,16 +2243,18 @@ async function startOpenAiMedia(
             screenShare.clear();
             void liveCamera.onDisconnected();
           }
-          farewell.close();
+          farewell?.close();
         }
         if (media.sessionStarted) {
           speaking.handle(value);
-          mobileAffect.noteRealtimeEvent(value);
-          if (typeof value.delta === "string") {
-            if (value.type === "session.input_transcript.delta")
-              farewell.hear("user", value.delta, value.start_ms);
-            if (value.type === "session.output_transcript.delta")
-              farewell.hear("assistant", value.delta, value.end_ms);
+          if (!analysisMode.getState().active) {
+            mobileAffect.noteRealtimeEvent(value);
+            if (typeof value.delta === "string") {
+              if (value.type === "session.input_transcript.delta")
+                farewell?.hear("user", value.delta, value.start_ms);
+              if (value.type === "session.output_transcript.delta")
+                farewell?.hear("assistant", value.delta, value.end_ms);
+            }
           }
         }
       },
@@ -2194,7 +2263,7 @@ async function startOpenAiMedia(
           screenShare.clear();
           void liveCamera.onDisconnected();
         }
-        farewell.close();
+        farewell?.close();
         interruptButton.disabled = true;
         if (media.negotiated && openAiMedia === media && voiceCall.phase === "active") {
           setSessionConnection("Reconnecting voice");
@@ -2209,7 +2278,7 @@ async function startOpenAiMedia(
             attempts: 0,
           };
           void recoverOpenAiMedia().catch(showError);
-        } else if (!mediaRecovery) {
+        } else if (!mediaRecovery && !analysisSwapQueue.isSwapping()) {
           void stopVoice()
             .then(() => showError(new Error("OpenAI voice disconnected")))
             .catch(showError);
@@ -2230,12 +2299,19 @@ async function startOpenAiMedia(
     undefined,
     callId,
   );
-  const farewell = startSpokenFarewell(generation, () => media.playbackActive);
+  const farewell =
+    swap?.mode === "enter"
+      ? undefined
+      : startSpokenFarewell(generation, () => media.playbackActive);
   openAiMedia = media;
   const cleanup = () => {
-    farewell.close();
+    farewell?.close();
     return media.close();
   };
+  const onSwapAbort = () => {
+    void cleanup().catch(() => {});
+  };
+  swap?.signal?.addEventListener("abort", onSwapAbort, { once: true });
   pendingMedia.install(cleanup);
   try {
     const enabled = callAudio.inputEnabled;
@@ -2270,9 +2346,81 @@ async function startOpenAiMedia(
     await cleanup();
     throw error;
   } finally {
+    swap?.signal?.removeEventListener("abort", onSwapAbort);
     pendingMedia.clear(cleanup);
   }
 }
+
+function armMediaRecoveryAfterSwap(generation: number, callId: string): boolean {
+  const sessionId =
+    thread.identity?.sessionId ?? thread.target?.sessionId ?? openAiSignalingIdentity?.sessionId;
+  if (
+    !sessionId ||
+    voiceCall.phase !== "active" ||
+    activeProvider !== "openai" ||
+    mediaRecovery !== undefined ||
+    !voiceCall.isCurrent(generation)
+  )
+    return false;
+  mediaRecovery = {
+    sessionId,
+    generation,
+    callId,
+    busy: false,
+    attempts: 0,
+  };
+  void recoverOpenAiMedia().catch(showError);
+  return true;
+}
+
+const analysisSwapQueue = createAnalysisModeSwapQueue({
+  async perform(ctx) {
+    const session = thread.identity;
+    const callId = activeOpenAiCallId;
+    const generation = activeOpenAiGeneration;
+    if (
+      voiceCall.phase !== "active" ||
+      activeProvider !== "openai" ||
+      mediaRecovery !== undefined ||
+      !thread.ready ||
+      !session ||
+      !callId ||
+      !voiceCall.isCurrent(generation)
+    )
+      return;
+    // Close farewell and outgoing native WebRTC peer cleanly without touching CallAudio, camera, or UI status.
+    spokenFarewell?.close();
+    spokenFarewell = undefined;
+    liveSpeaking?.close();
+    clearInterval(openAiMeterTimer);
+    openAiMeterTimer = undefined;
+    await openAiMedia?.close();
+    if (!ctx.isCurrent() || voiceCall.phase !== "active" || !voiceCall.isCurrent(generation))
+      return;
+    if (mediaRecovery !== undefined) return;
+    if (!thread.identity) {
+      // Control WS dropped after closing the outgoing peer; arm recovery using persistent thread.target.
+      armMediaRecoveryAfterSwap(generation, callId);
+      return;
+    }
+    const replacement = await startOpenAiMedia(thread.identity, generation, callId, true, {
+      mode: ctx.mode,
+      generation: ctx.generation,
+      signal: ctx.signal,
+    });
+    if (!ctx.isCurrent() || voiceCall.phase !== "active" || !voiceCall.isCurrent(generation)) {
+      await replacement.close().catch(() => {});
+      return;
+    }
+    if (!replacement.sessionStarted) throw new Error("Swapped voice peer disconnected");
+  },
+  onError(error) {
+    const callId = activeOpenAiCallId;
+    const generation = activeOpenAiGeneration;
+    if (callId && armMediaRecoveryAfterSwap(generation, callId)) return;
+    showError(error);
+  },
+});
 
 // Keep the microphone service, mute state and T3 thread through a provider transport failure.
 // Control replay wakes a waiting repair. Only a confirmed close may precede the replacement POST.
@@ -2289,6 +2437,8 @@ async function recoverOpenAiMedia() {
   )
     return;
   repair.busy = true;
+  analysisSwapQueue.reset();
+  pendingReplayAnalysisSwap = undefined;
   clearTimeout(repair.retry);
   analysisModeControl.rejectPending("Voice call is reconnecting");
   analysisMode.setCallRunning(false);
@@ -2820,8 +2970,17 @@ async function releaseVoice(
   nativeBackgroundFence: boolean,
   playAfterCall = false,
 ) {
+  const hadSignaledCall = openAiCallSignaled;
+  const fallbackSignalingIdentity = openAiSignalingIdentity;
+  const fallbackCallId = activeOpenAiCallId;
   voiceCallMinEpoch = undefined;
   voiceCallMinSequence = 0;
+  activeOpenAiGeneration = 0;
+  activeOpenAiCallId = undefined;
+  openAiCallSignaled = false;
+  openAiSignalingIdentity = undefined;
+  pendingReplayAnalysisSwap = undefined;
+  analysisSwapQueue.reset();
   analysisModeControl.rejectPending("Voice call ended");
   analysisMode.setCallRunning(false);
   syncVoiceOrb(false);
@@ -2909,15 +3068,22 @@ async function releaseVoice(
   delete window.overseerAndroidOpenAiAcceptance;
   // Keep observing confirmed control epochs until the authenticated hangup is dispatched.
   openAiMedia = undefined;
+  const endingIdentity = endingMedia?.signalingStarted ? endingMedia.signalingIdentity : undefined;
   const hangup =
     repair && thread.identity?.sessionId === repair.sessionId
       ? thread.identity
-      : endingMedia?.signalingIdentity;
-  if (signal && hangup && (repair || endingMedia?.signalingStarted))
+      : endingIdentity &&
+          fallbackSignalingIdentity &&
+          endingIdentity.sessionId === fallbackSignalingIdentity.sessionId
+        ? endingIdentity.connectionEpoch >= fallbackSignalingIdentity.connectionEpoch
+          ? endingIdentity
+          : fallbackSignalingIdentity
+        : (endingIdentity ?? fallbackSignalingIdentity ?? endingMedia?.signalingIdentity);
+  if (signal && hangup && (repair || hadSignaledCall || endingMedia?.signalingStarted))
     await Native.endOpenAiCall({
       sessionId: hangup.sessionId,
       connectionEpoch: hangup.connectionEpoch,
-      voiceCallId: repair?.callId ?? endingMedia?.callId,
+      voiceCallId: repair?.callId ?? endingMedia?.callId ?? fallbackCallId,
     }).catch((error) => {
       endError ??= error;
     });
@@ -3948,6 +4114,16 @@ void Native.addListener("controlStatus", (event) => {
         void reconcileCommandReceipts(session).catch(showError);
         void speakPendingOpenAiResults().catch(showError);
         void recoverOpenAiMedia().catch(showError);
+        if (
+          !mediaRecovery &&
+          pendingReplayAnalysisSwap &&
+          voiceCall.phase === "active" &&
+          activeProvider === "openai"
+        ) {
+          const replaySwap = pendingReplayAnalysisSwap;
+          pendingReplayAnalysisSwap = undefined;
+          analysisSwapQueue.schedule(replaySwap.mode, replaySwap.generation);
+        }
         if (voiceCall.phase === "active" && !mediaRecovery) void liveCamera.syncAvailability();
       })
       .catch(() => {
@@ -3988,6 +4164,7 @@ void Native.addListener("controlStatus", (event) => {
   if (
     openAiMedia &&
     !mediaRecovery &&
+    !analysisSwapQueue.isSwapping() &&
     voiceCall.phase !== "ending" &&
     !openAiMedia.survivesControlDisconnect
   ) {

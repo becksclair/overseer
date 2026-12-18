@@ -50,6 +50,11 @@ interface Window {
     createCall(
       sdp: string,
       dcid?: import("@overseer/protocol").OwningClientSession["openaiDataChannelId"],
+      options?: {
+        supportsAnalysisSwap?: boolean;
+        analysisSwap?: "enter" | "exit";
+        swapGeneration?: number;
+      },
     ): Promise<{ available: true; answerSdp: string } | { available: false; reason: string }>;
     endCall(identity: { sessionId: string; connectionEpoch: number }): Promise<SettingsResponse>;
     setAnalysisMode(request: {

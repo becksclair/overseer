@@ -422,6 +422,18 @@ test("evaluateAnalysisModePhrase reports structured near-miss reasons and stays 
     via: "direct",
     strippedTags: ["[sigh ]"],
   });
+  expect(evaluateAnalysisModePhrase("Marta, activa modo análisis", "Marta")).toMatchObject({
+    matched: true,
+    phrase: enter,
+    via: "direct",
+  });
+  expect(
+    evaluateAnalysisModePhrase("Marta, desactiva modo análisis y olvida esto", "Marta"),
+  ).toMatchObject({
+    matched: true,
+    phrase: exitAndForget,
+    via: "direct",
+  });
   expect(
     evaluateAnalysisModePhrase("Entra en modo análisis", "Marta", { priorAddress: true }),
   ).toMatchObject({

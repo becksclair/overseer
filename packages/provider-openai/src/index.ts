@@ -232,6 +232,8 @@ export type LiveAnalysisModeChange = {
   active: boolean;
   forget: boolean;
   source: "voice" | "ui";
+  swap?: "enter" | "exit";
+  swapGeneration?: number;
 };
 
 export type LiveAnalysisQuestion = {
@@ -656,6 +658,17 @@ type Glance = {
 /** A finished user turn with the conversation that led up to it. */
 type Request = { turn: DialogueTurn; context: Dialogue };
 
+type PreAnalysisSnapshot = {
+  dialogue: Dialogue;
+  tasks?: ContextSnapshot["tasks"];
+  register: Register;
+  asked?: string;
+  results: string[];
+  affectStanding?: string;
+  priorDialogueAgeMs?: number;
+  callDevice?: { kind: "desktop" | "phone" | "watch" | "ipad"; name?: string };
+};
+
 type ActiveCall = {
   voiceSessionId: string;
   providerSessionId: string;
@@ -666,6 +679,13 @@ type ActiveCall = {
   recordCall: boolean;
   locale: VoiceLocale;
   assistantName?: string;
+  callDevice?: { kind: "desktop" | "phone" | "watch" | "ipad"; name?: string };
+  initialTasks?: ContextSnapshot["tasks"];
+  priorDialogueAgeMs?: number;
+  supportsAnalysisSwap?: boolean;
+  analysisSwapGeneration?: number;
+  preAnalysisSnapshot?: PreAnalysisSnapshot;
+  exitSwapSnapshot?: PreAnalysisSnapshot;
   desktopSpeech?: DesktopSpeech;
   /** After mid-speech revocation only a fresh onset from that owner can bind words. */
   awaitDesktopOnset?: "local" | "provider";
@@ -696,6 +716,7 @@ type ActiveCall = {
     content: string;
     scene?: boolean;
     markAffectStanding?: boolean;
+    analysis?: boolean;
   }>;
   closed: boolean;
   providerEnded?: boolean;
@@ -716,7 +737,7 @@ type ActiveCall = {
   /** Finished user turns that no delegation has claimed yet, oldest first. `settle` ends their routing. */
   unclaimed?: Array<{ request: Request; timer: Timer; settle(): void; recover(): void }>;
   /** A delegation whose words have not arrived yet. */
-  orphan?: { delegationId: string; timer: Timer };
+  orphan?: { delegationId: string; timer: Timer; analysis?: boolean };
   /** Delegation ids the Live session issued; only these may be named in an append. */
   delegations: Map<string, "open" | "released">;
   /** User turns already acted on, so a late delegation does not act on them again. */
@@ -724,7 +745,12 @@ type ActiveCall = {
   /** Claimed user turns that were held back, with what their delegation was told. */
   heldBack: WeakMap<DialogueTurn, string>;
   /** What held-back delegations must still be told, once the sideband is back. */
-  untold: Array<{ delegationId: string; note: string; kind: "conclude" | "commentary" }>;
+  untold: Array<{
+    delegationId: string;
+    note: string;
+    kind: "conclude" | "commentary";
+    analysis?: boolean;
+  }>;
   /** Capture-armed window for exclusive visual routing (Phase 1a). */
   visualArm?: VisualArm;
   androidScreenOffer?: AndroidScreenOffer;
@@ -782,6 +808,8 @@ type ActiveCall = {
   lastContextRatio?: number;
   /** Whether the opt-in camera affect standing instruction has been appended on this call. */
   cameraAffectStandingSent?: boolean;
+  /** Standing camera affect instruction text retained for Exit hot-swap restoration. */
+  cameraAffectStandingText?: string;
   /** Affect cues waiting for her to finish speaking (all sent with `scene: true` privacy). */
   pendingAffectStanding?: string;
   pendingAffectAttune?: string;
@@ -801,6 +829,21 @@ const DESKTOP_LISTENING =
   /^(?:yeah|ok(?:ay)?|uh[- ]?huh|m+[- ]?hm+|mh+|hm+|m+|s[ií]|vale|aj[aá]|claro|ya)[.!…]*$/iu;
 /** A new call this soon after the last turn is the same call coming back after a drop. */
 const RECONNECT_WINDOW_MS = 120_000;
+const cloneDialogueTurn = (entry: DialogueTurn): DialogueTurn => {
+  const copy: DialogueTurn = { role: entry.role, text: entry.text };
+  if (entry.startMs !== undefined) copy.startMs = entry.startMs;
+  if (entry.endMs !== undefined) copy.endMs = entry.endMs;
+  if (entry.visual) copy.visual = true;
+  return copy;
+};
+
+const snapshotTaskSummary = (task: ContextSnapshot["tasks"][number]) => {
+  const out: { status: string; title?: string; summary?: string } = { status: task.status };
+  if (task.title !== undefined) out.title = task.title;
+  if (task.summary !== undefined) out.summary = task.summary;
+  return out;
+};
+
 const developerMessage = (text: string) => ({
   type: "message",
   role: "developer",
@@ -1070,6 +1113,7 @@ export class OpenAiLiveGateway {
   private readonly classify: TurnClassifier;
   private readonly calls = new Map<string, ActiveCall>();
   private readonly creating = new Map<string, AbortController>();
+  private readonly creatingSwaps = new Set<string>();
 
   private shutdownGeneration = 0;
   private readonly closeDrains = new Map<Socket, Timer>();
@@ -1101,6 +1145,12 @@ export class OpenAiLiveGateway {
     recordCalls?: boolean;
     /** Android identifies the logical call even when it calls right back on the same thread. */
     isMediaReconnect?: boolean;
+    /** Client supports seamless WebRTC hot-swaps on Analysis Mode enter/exit. */
+    supportsAnalysisSwap?: boolean;
+    /** Hot-swap an active call into a bare Dolores session or back to a clean pre-Analysis normal session. */
+    analysisSwap?: "enter" | "exit";
+    /** Monotonic generation matching the triggering VoiceAnalysisModeChanged event. */
+    swapGeneration?: number;
     callDevice?: { kind: "desktop" | "phone" | "watch" | "ipad"; name?: string };
     settings?: VoiceSettings;
     persona: {
@@ -1115,7 +1165,11 @@ export class OpenAiLiveGateway {
     /** How long ago the snapshot's newest turn was spoken, when known. */
     priorDialogueAgeMs?: number;
     signal?: AbortSignal;
-  }): Promise<{ answerSdp: string; providerSessionId: string }> {
+  }): Promise<{
+    answerSdp: string;
+    providerSessionId: string;
+    replacedProviderSessionId?: string;
+  }> {
     if (!input.voiceSessionId || typeof input.voiceSessionId !== "string")
       throw new Error("Invalid voice session ID");
     if (
@@ -1124,12 +1178,29 @@ export class OpenAiLiveGateway {
       input.sdp.length > MAX_OPENAI_SDP_CHARS
     )
       throw new Error("Invalid SDP offer");
-    if (this.calls.has(input.voiceSessionId) || this.creating.has(input.voiceSessionId))
+    const swapMode = input.analysisSwap;
+    const swapFrom = swapMode ? this.calls.get(input.voiceSessionId) : undefined;
+    if (swapMode) {
+      if (!swapFrom || swapFrom.closed) throw new Error("No active voice call to swap");
+      if (this.creating.has(input.voiceSessionId))
+        throw new Error("voice session already has a call creation in progress");
+      if (
+        input.swapGeneration !== undefined &&
+        input.swapGeneration < (swapFrom.analysisSwapGeneration ?? 0)
+      )
+        throw new Error("Stale analysis mode swap");
+      if (swapMode === "enter" && !swapFrom.analysis)
+        throw new Error("Analysis mode is no longer active");
+      if (swapMode === "exit" && swapFrom.analysis)
+        throw new Error("Analysis mode is still active");
+    } else if (this.calls.has(input.voiceSessionId) || this.creating.has(input.voiceSessionId)) {
       throw new Error("voice session already has an active call");
+    }
     this.diagnose(input, "call.start", {
       device: input.callDevice?.kind,
       voice: input.persona.voice,
       reconnect: !!input.isMediaReconnect,
+      ...(swapMode ? { analysisSwap: swapMode } : {}),
     });
     let snapshot: ContextSnapshot | undefined;
     if (input.contextSnapshot !== undefined) {
@@ -1143,29 +1214,93 @@ export class OpenAiLiveGateway {
       throw new Error("Invalid OpenAI persona voice");
     const locale = resolveVoiceLocale(input.persona.language);
     const prompts = openAiPrompts(locale);
-    const instructions = snapshot?.tasks.length
-      ? `${input.persona.effectiveLiveInstructions}\n\n${prompts.contextSnapshotHeader}\n${JSON.stringify(
-          snapshot.tasks.map(({ status, title, summary }) => ({
-            status,
-            ...(title !== undefined ? { title } : {}),
-            ...(summary !== undefined ? { summary } : {}),
-          })),
-        )}`
-      : input.persona.effectiveLiveInstructions;
+    const preSnapshot = swapFrom
+      ? (swapFrom.exitSwapSnapshot ?? swapFrom.preAnalysisSnapshot)
+      : undefined;
+    const effectiveCallDevice = input.callDevice ?? preSnapshot?.callDevice ?? swapFrom?.callDevice;
+    const effectiveTasks =
+      swapMode === "exit"
+        ? (snapshot?.tasks ?? preSnapshot?.tasks ?? swapFrom?.initialTasks)
+        : snapshot?.tasks;
+    const restoredRegister: Register =
+      swapMode === "exit"
+        ? (preSnapshot?.register ?? swapFrom?.register.current ?? "friendly")
+        : (swapFrom?.register.current ?? "friendly");
+    const exitAffectStanding =
+      swapMode === "exit"
+        ? this.resolveExitAffectStanding(input.voiceSessionId, swapFrom, preSnapshot)
+        : undefined;
+    const exitCapabilitiesNote =
+      swapMode === "exit" && swapFrom ? this.capabilitiesNote(swapFrom) : undefined;
     // The snapshot lists dialogue newest first; a Live session wants it oldest first.
-    const dialogue: Dialogue = (snapshot?.dialogue ?? [])
-      .toReversed()
-      .map(({ role, text }) => ({ role, text }));
+    const dialogue: Dialogue =
+      swapMode === "enter"
+        ? (preSnapshot?.dialogue ?? swapFrom!.dialogue.filter((entry) => !entry.analysis)).map(
+            cloneDialogueTurn,
+          )
+        : swapMode === "exit" && preSnapshot
+          ? preSnapshot.dialogue.map(cloneDialogueTurn)
+          : (snapshot?.dialogue ?? []).toReversed().map(({ role, text }) => ({ role, text }));
     // Use elapsed time only for clients that cannot distinguish a new call from media recovery.
     const reconnected =
+      !swapMode &&
       dialogue.length > 0 &&
       (input.isMediaReconnect ??
         (input.priorDialogueAgeMs !== undefined && input.priorDialogueAgeMs < RECONNECT_WINDOW_MS));
     // Replayed speech may confidently name an earlier device. Put the current fact after it.
     const deviceNote =
-      dialogue.length && input.callDevice
-        ? prompts.currentCallDeviceNote(JSON.stringify(input.callDevice))
+      dialogue.length && effectiveCallDevice
+        ? prompts.currentCallDeviceNote(JSON.stringify(effectiveCallDevice))
         : "";
+    let instructions: string;
+    let sessionInput: Array<Record<string, unknown>>;
+    if (swapMode === "enter") {
+      // Pure Westworld host diagnostic partition: zero persona instructions, zero prior dialogue.
+      instructions = prompts.analysisMode.bareSessionInstructions(input.persona.assistantName);
+      sessionInput = [developerMessage(prompts.analysisMode.bareSessionEnterGreeting)];
+    } else if (swapMode === "exit") {
+      // Clean pre-Analysis normal session: restored persona + tasks + register + capabilities + affect, zero Analysis turns.
+      const exitSections = [input.persona.effectiveLiveInstructions];
+      if (effectiveTasks?.length) {
+        exitSections.push(
+          `${prompts.contextSnapshotHeader}\n${JSON.stringify(effectiveTasks.map(snapshotTaskSummary))}`,
+        );
+      }
+      exitSections.push(`${prompts.registerPrefix} ${prompts.registerLines[restoredRegister]}`);
+      if (exitCapabilitiesNote) exitSections.push(exitCapabilitiesNote);
+      if (exitAffectStanding) exitSections.push(exitAffectStanding);
+      instructions = exitSections.join("\n\n");
+      sessionInput = [
+        ...dialogue.map(({ role, text }) => ({
+          type: "message",
+          role,
+          content: [{ type: role === "user" ? "input_text" : "output_text", text }],
+        })),
+        developerMessage(deviceNote + prompts.analysisMode.silentResumeNote),
+      ];
+    } else {
+      instructions = snapshot?.tasks.length
+        ? `${input.persona.effectiveLiveInstructions}\n\n${prompts.contextSnapshotHeader}\n${JSON.stringify(
+            snapshot.tasks.map(snapshotTaskSummary),
+          )}`
+        : input.persona.effectiveLiveInstructions;
+      sessionInput = [
+        ...(dialogue.length > 0 && !reconnected
+          ? [developerMessage(prompts.earlierCallNote(input.priorDialogueAgeMs))]
+          : []),
+        ...dialogue.map(({ role, text }) => ({
+          type: "message",
+          role,
+          content: [{ type: role === "user" ? "input_text" : "output_text", text }],
+        })),
+        developerMessage(
+          deviceNote +
+            (reconnected
+              ? prompts.reconnectGreeting
+              : prompts.connectGreeting(pickGreeting(prompts.greetingStyles))),
+        ),
+      ];
+    }
     const generation = this.shutdownGeneration;
     const creation = new AbortController();
     const signal = input.signal
@@ -1173,6 +1308,7 @@ export class OpenAiLiveGateway {
       : creation.signal;
     signal.throwIfAborted();
     this.creating.set(input.voiceSessionId, creation);
+    if (swapMode) this.creatingSwaps.add(input.voiceSessionId);
     const timeout = setTimeout(
       () => creation.abort(new Error("Live call startup timed out")),
       this.timing.startupMs,
@@ -1200,10 +1336,14 @@ export class OpenAiLiveGateway {
         });
       }
     };
+    const effectiveSessionChannel =
+      (input.sessionChannel ?? swapFrom?.sessionChannel) === "phone_call"
+        ? "phone_call"
+        : "standard";
     const allowRecording =
       this.opts.recordCalls === true &&
       input.recordCalls !== false &&
-      input.sessionChannel !== "phone_call";
+      effectiveSessionChannel !== "phone_call";
     const requestAnswer = async () => {
       const created = await postLiveOffer(
         this.opts.fetch ?? fetch,
@@ -1216,22 +1356,7 @@ export class OpenAiLiveGateway {
             instructions,
             audio: { output: { voice: formatOpenAiLiveVoice(input.persona.voice) } },
             delegation: { type: "client" },
-            input: [
-              ...(dialogue.length > 0 && !reconnected
-                ? [developerMessage(prompts.earlierCallNote(input.priorDialogueAgeMs))]
-                : []),
-              ...dialogue.map(({ role, text }) => ({
-                type: "message",
-                role,
-                content: [{ type: role === "user" ? "input_text" : "output_text", text }],
-              })),
-              developerMessage(
-                deviceNote +
-                  (reconnected
-                    ? prompts.reconnectGreeting
-                    : prompts.connectGreeting(pickGreeting(prompts.greetingStyles))),
-              ),
-            ],
+            input: sessionInput,
             ...(allowRecording ? { store: true } : {}),
           },
           transport: {
@@ -1272,11 +1397,17 @@ export class OpenAiLiveGateway {
         providerSessionId,
         locale,
         assistantName: input.persona.assistantName,
+        callDevice: effectiveCallDevice,
+        initialTasks: effectiveTasks,
+        priorDialogueAgeMs: swapFrom ? swapFrom.priorDialogueAgeMs : input.priorDialogueAgeMs,
+        supportsAnalysisSwap: Boolean(
+          input.supportsAnalysisSwap || swapMode || swapFrom?.supportsAnalysisSwap,
+        ),
         mobile:
-          input.callDevice?.kind === "phone" ||
-          input.callDevice?.kind === "watch" ||
-          input.callDevice?.kind === "ipad",
-        sessionChannel: input.sessionChannel === "phone_call" ? "phone_call" : "standard",
+          effectiveCallDevice?.kind === "phone" ||
+          effectiveCallDevice?.kind === "watch" ||
+          effectiveCallDevice?.kind === "ipad",
+        sessionChannel: effectiveSessionChannel,
         recordCall: allowRecording,
         connected: false,
         closed: false,
@@ -1292,7 +1423,7 @@ export class OpenAiLiveGateway {
         visualTurns: new WeakMap(),
         visualTurnsById: new Map(),
         appends: 0,
-        register: { current: "friendly", userTurns: 0, applied: 0 },
+        register: { current: restoredRegister, userTurns: 0, applied: 0 },
         background: [],
         meter: new LiveContextMeter(),
         unmeteredTokens: 0,
@@ -1300,11 +1431,23 @@ export class OpenAiLiveGateway {
         watchFacts: new Map(),
         watchPending: new Set(),
         lastTranscriptAt: Date.now(),
-        idleNudges: [],
-        analysisTriggerTrace: [],
+        idleNudges: swapFrom ? [...swapFrom.idleNudges] : [],
+        analysisTriggerTrace: swapFrom ? [...swapFrom.analysisTriggerTrace] : [],
       };
+      if (swapMode && swapFrom) {
+        // Seed critical mode/capability/claim state BEFORE attach() so any early sideband
+        // events (e.g., "Analysis mode active." deltas) observe the right analysis state.
+        call.analysis = swapMode === "enter";
+        call.analysisSwapGeneration = swapFrom.analysisSwapGeneration;
+        call.camera = swapFrom.camera;
+        call.capabilitiesTracked = swapFrom.capabilitiesTracked;
+        if (exitCapabilitiesNote) call.lastCapabilitiesNote = exitCapabilitiesNote;
+        for (const entry of dialogue) {
+          if (entry.role === "user") call.claimed.add(entry);
+        }
+      }
       const publish = input.onOrdinaryDialogue;
-      if (publish && this.opts.onTurn && !input.isMediaReconnect) {
+      if (publish && this.opts.onTurn && !input.isMediaReconnect && swapMode !== "enter") {
         call.ordinary = new OrdinaryDialogueTracker(providerSessionId, (exchange) => {
           try {
             publish(exchange);
@@ -1312,10 +1455,10 @@ export class OpenAiLiveGateway {
             this.opts.onError?.(error);
           }
         });
-        if (dialogue.length || snapshot?.tasks.length) call.ordinary.privateContext();
+        if (dialogue.length || effectiveTasks?.length) call.ordinary.privateContext();
       }
       // Only the native wrist client needs the gateway to detect goodbyes.
-      if (input.callDevice?.kind === "watch") {
+      if (effectiveCallDevice?.kind === "watch" && swapMode !== "enter") {
         const wrist = call;
         wrist.farewell = new SpokenFarewell(
           () => {
@@ -1329,6 +1472,75 @@ export class OpenAiLiveGateway {
       await this.attach(call, signal);
       signal.throwIfAborted();
       if (!call.connected) throw new Error("Live call closed during startup");
+      if (swapMode && swapFrom) {
+        if (this.calls.get(input.voiceSessionId) !== swapFrom || swapFrom.closed)
+          throw new Error("Voice call changed during analysis mode swap");
+        if (
+          input.swapGeneration !== undefined &&
+          input.swapGeneration < (swapFrom.analysisSwapGeneration ?? 0)
+        )
+          throw new Error("Stale analysis mode swap");
+        if ((swapMode === "enter") !== Boolean(swapFrom.analysis))
+          throw new Error("Analysis mode state changed during swap");
+        call.analysis = swapFrom.analysis;
+        call.analysisSwapGeneration = swapFrom.analysisSwapGeneration;
+        call.analysisQuerySeq = (swapFrom.analysisQuerySeq ?? 0) + 1;
+        call.analysisTriggerTrace = [...swapFrom.analysisTriggerTrace];
+        call.preAnalysisSnapshot = swapFrom.analysis ? swapFrom.preAnalysisSnapshot : undefined;
+        call.preAnalysisRegister = swapFrom.analysis ? swapFrom.preAnalysisRegister : undefined;
+        call.preAnalysisAsked = swapFrom.analysis ? swapFrom.preAnalysisAsked : undefined;
+        call.preAnalysisResults =
+          swapFrom.analysis && swapFrom.preAnalysisResults
+            ? [...swapFrom.preAnalysisResults]
+            : undefined;
+        call.exitSwapSnapshot = undefined;
+        call.camera = swapFrom.camera;
+        call.capabilitiesTracked = swapFrom.capabilitiesTracked;
+        call.asked = swapFrom.analysis
+          ? swapFrom.asked
+          : preSnapshot
+            ? preSnapshot.asked
+            : swapFrom.asked;
+        call.results = swapFrom.analysis
+          ? [...swapFrom.results]
+          : [...(preSnapshot?.results ?? swapFrom.results)];
+        call.cameraAffectStandingSent = !swapFrom.analysis && Boolean(exitAffectStanding);
+        call.cameraAffectStandingText = swapFrom.analysis
+          ? swapFrom.cameraAffectStandingText
+          : exitAffectStanding;
+        call.pendingAffectStanding = swapFrom.analysis ? swapFrom.pendingAffectStanding : undefined;
+        call.background = [...swapFrom.background];
+        call.watchFacts = new Map(swapFrom.watchFacts);
+        call.watchPending = new Set(swapFrom.watchPending);
+        call.idleNudges = [...swapFrom.idleNudges];
+        call.recentDesktopAction = swapFrom.recentDesktopAction;
+        call.visualArm = swapFrom.visualArm;
+        call.androidScreenOffer = swapFrom.androidScreenOffer;
+        call.lastTranscriptAt = Date.now();
+        this.calls.set(input.voiceSessionId, call);
+        this.retireSwappedCall(swapFrom);
+        this.diagnose(call, "call.ready", {
+          providerSessionId,
+          analysisSwap: swapMode,
+          replacedProviderSessionId: swapFrom.providerSessionId,
+        });
+        if (swapMode === "exit") {
+          if (
+            call.capabilitiesTracked &&
+            this.capabilitiesNote(call) !== call.lastCapabilitiesNote
+          ) {
+            this.syncCapabilities(call);
+          }
+          this.flushWatch(call);
+          this.flushBackground(call);
+          this.scheduleIdleNudge(call);
+        }
+        return {
+          answerSdp,
+          providerSessionId,
+          replacedProviderSessionId: swapFrom.providerSessionId,
+        };
+      }
       this.calls.set(input.voiceSessionId, call);
       this.diagnose(call, "call.ready", { providerSessionId });
       return { answerSdp, providerSessionId };
@@ -1339,8 +1551,10 @@ export class OpenAiLiveGateway {
       throw error;
     } finally {
       clearTimeout(timeout);
-      if (this.creating.get(input.voiceSessionId) === creation)
+      if (this.creating.get(input.voiceSessionId) === creation) {
         this.creating.delete(input.voiceSessionId);
+        this.creatingSwaps.delete(input.voiceSessionId);
+      }
     }
   }
 
@@ -1410,8 +1624,8 @@ export class OpenAiLiveGateway {
           this.flushCapabilities(call);
           this.flushPendingAnalysisInstructions(call);
           this.flushPendingVisualAnswers(call);
-          for (const { delegationId, note, kind } of call.untold.splice(0))
-            this.tell(call, delegationId, note, kind);
+          for (const { delegationId, note, kind, analysis } of call.untold.splice(0))
+            this.tell(call, delegationId, note, kind, analysis);
         },
         message: (event, socket) => {
           // A detached socket cannot supply new desktop speech or settle an exchange.
@@ -2117,12 +2331,15 @@ export class OpenAiLiveGateway {
     turn.endMs = Number(event.end_ms) || turn.endMs;
     if (role === "user" && call.userSpeechStopped) turn.speechStopped = true;
     if (role === "user" && call.orphan) {
-      clearTimeout(call.orphan.timer);
-      if (turn.desktopSpeech)
-        this.tell(call, call.orphan.delegationId, openAiPrompts(call.locale).desktopRetired);
-      else if (turn.delegationId) (turn.folded ??= []).push(call.orphan.delegationId);
-      else turn.delegationId = call.orphan.delegationId;
+      const orphan = call.orphan;
+      clearTimeout(orphan.timer);
       call.orphan = undefined;
+      if (Boolean(orphan.analysis) !== Boolean(call.analysis))
+        this.tell(call, orphan.delegationId, openAiPrompts(call.locale).folded, "conclude", true);
+      else if (turn.desktopSpeech)
+        this.tell(call, orphan.delegationId, openAiPrompts(call.locale).desktopRetired);
+      else if (turn.delegationId) (turn.folded ??= []).push(orphan.delegationId);
+      else turn.delegationId = orphan.delegationId;
     }
     this.armTurn(call, role, turn);
   }
@@ -2145,10 +2362,16 @@ export class OpenAiLiveGateway {
 
   /** The conversation before a turn. With the camera on, also what she was still saying. */
   private contextOf(call: ActiveCall, turn: OpenTurn): Dialogue {
-    const before = call.dialogue.filter((entry) => !entry.visual);
+    const before = call.dialogue.filter((entry) => !entry.visual && !entry.analysis);
     const asked = turn.answering;
     const text = asked?.text.trim();
-    if (text && asked === call.open.assistant && !asked?.visualAnswer && this.cameraOn(call))
+    if (
+      text &&
+      asked === call.open.assistant &&
+      !asked?.visualAnswer &&
+      !asked?.analysis &&
+      this.cameraOn(call)
+    )
       before.push({ role: "assistant", text });
     return before.slice(-6);
   }
@@ -2398,7 +2621,7 @@ export class OpenAiLiveGateway {
         ? { glance: turn.glance }
         : {}),
     };
-    if (turn.visualAnswer !== "desktop" && !turn.analysisForgotten) {
+    if (turn.visualAnswer !== "desktop" && !isAnalysisTurn && !turn.analysisForgotten) {
       call.dialogue.push(finished);
       if (call.dialogue.length > MAX_DIALOGUE_TURNS) call.dialogue.shift();
     }
@@ -2457,7 +2680,7 @@ export class OpenAiLiveGateway {
       if (desktopSpeech) this.endDesktopSpeech(call, "cancel");
       call.claimed.add(finished);
       for (const id of [turn.delegationId, ...(turn.folded ?? [])])
-        if (id) this.tell(call, id, openAiPrompts(call.locale).folded);
+        if (id) this.tell(call, id, openAiPrompts(call.locale).folded, "conclude", true);
       return;
     }
     if (role === "user" && route && call.analysis) {
@@ -2678,16 +2901,15 @@ export class OpenAiLiveGateway {
     if (this.desktopMode(call) === "on" && this.opts.onDesktopRequest)
       return this.tell(call, delegationId, openAiPrompts(call.locale).desktopRetired);
     // Its words have not been transcribed yet, or were already used by an earlier delegation.
-    if (call.orphan) {
-      clearTimeout(call.orphan.timer);
-      this.fold(call, call.orphan.delegationId);
-    }
+    if (call.orphan) this.clearOrphan(call);
     const orphan = {
       delegationId,
+      analysis: call.analysis === true,
       timer: setTimeout(() => {
         if (call.orphan !== orphan) return;
         call.orphan = undefined;
-        if (call.analysis) return this.tell(call, delegationId, openAiPrompts(call.locale).folded);
+        if (call.analysis || orphan.analysis)
+          return this.tell(call, delegationId, openAiPrompts(call.locale).folded, "conclude", true);
         const index = call.dialogue.findLastIndex((turn) => turn.role === "user");
         const turn = call.dialogue[index];
         if (!turn)
@@ -4462,6 +4684,12 @@ export class OpenAiLiveGateway {
       return sent;
     }
     if (note.kind === "on") {
+      if (call.analysis) {
+        call.camera = "on";
+        call.capabilitiesTracked = true;
+        call.pendingCapabilities = { force: true };
+        return true;
+      }
       if (
         !call.camera &&
         !this.append(call, "thinking", undefined, openAiPrompts(call.locale).cameraOnNote)
@@ -4520,7 +4748,14 @@ export class OpenAiLiveGateway {
 
   private flushCapabilities(call: ActiveCall): boolean {
     const pending = call.pendingCapabilities;
-    if (!pending || call.closed || call.standby || call.open.assistant || !call.connected)
+    if (
+      !pending ||
+      call.closed ||
+      call.standby ||
+      call.analysis ||
+      call.open.assistant ||
+      !call.connected
+    )
       return false;
     const content = this.capabilitiesNote(call);
     if (!pending.force && content === call.lastCapabilitiesNote) {
@@ -4548,6 +4783,7 @@ export class OpenAiLiveGateway {
       if (call.cameraAffectStandingSent) return true;
       const instruction = trimmed(note.instruction);
       if (!instruction) return false;
+      call.cameraAffectStandingText = instruction;
       if (call.analysis || call.open.assistant) {
         call.pendingAffectStanding = instruction;
         return true;
@@ -4610,6 +4846,9 @@ export class OpenAiLiveGateway {
       call.pendingAffectSoftInquire = undefined;
       call.pendingAffectDirectInquire = undefined;
       call.cameraAffectStandingSent = undefined;
+      call.cameraAffectStandingText = undefined;
+      if (call.preAnalysisSnapshot) call.preAnalysisSnapshot.affectStanding = undefined;
+      if (call.exitSwapSnapshot) call.exitSwapSnapshot.affectStanding = undefined;
       if (call.pendingAnalysisInstructions?.length) {
         call.pendingAnalysisInstructions = call.pendingAnalysisInstructions.filter(
           (entry) => !entry.markAffectStanding,
@@ -4732,11 +4971,18 @@ export class OpenAiLiveGateway {
   private sendOrQueueAnalysisInstruction(
     call: ActiveCall,
     content: string,
-    opts: { scene?: boolean; markAffectStanding?: boolean } = {},
+    opts: { scene?: boolean; markAffectStanding?: boolean; analysis?: boolean } = {},
   ): boolean {
     if (
       !call.pendingAnalysisInstructions?.length &&
-      this.append(call, "instructions", undefined, content, opts.scene ?? false)
+      this.append(
+        call,
+        "instructions",
+        undefined,
+        content,
+        opts.scene ?? false,
+        opts.analysis ?? call.analysis === true,
+      )
     ) {
       if (opts.markAffectStanding) {
         call.cameraAffectStandingSent = true;
@@ -4757,7 +5003,17 @@ export class OpenAiLiveGateway {
         pending.shift();
         continue;
       }
-      if (!this.append(call, "instructions", undefined, next.content, next.scene ?? false)) break;
+      if (
+        !this.append(
+          call,
+          "instructions",
+          undefined,
+          next.content,
+          next.scene ?? false,
+          next.analysis ?? call.analysis === true,
+        )
+      )
+        break;
       if (next.markAffectStanding) {
         call.cameraAffectStandingSent = true;
         call.pendingAffectStanding = undefined;
@@ -4765,6 +5021,36 @@ export class OpenAiLiveGateway {
       pending.shift();
     }
     if (pending.length === 0) call.pendingAnalysisInstructions = undefined;
+  }
+
+  private resolveExitAffectStanding(
+    voiceSessionId: string,
+    call?: ActiveCall,
+    preSnapshot?: PreAnalysisSnapshot,
+  ): string | undefined {
+    if (this.opts.cameraAffectStandingInstruction) {
+      return trimmed(this.opts.cameraAffectStandingInstruction(voiceSessionId)) || undefined;
+    }
+    const cameraOn = this.opts.cameraOn
+      ? this.opts.cameraOn(voiceSessionId)
+      : call?.camera === "on";
+    if (!cameraOn) return undefined;
+    return (
+      trimmed(call?.pendingAffectStanding) ||
+      trimmed(call?.cameraAffectStandingText) ||
+      trimmed(preSnapshot?.affectStanding) ||
+      undefined
+    );
+  }
+
+  private clearOrphan(call: ActiveCall, forceAnalysis = false): void {
+    const orphan = call.orphan;
+    if (!orphan) return;
+    clearTimeout(orphan.timer);
+    call.orphan = undefined;
+    if (forceAnalysis || orphan.analysis || call.analysis)
+      this.tell(call, orphan.delegationId, openAiPrompts(call.locale).folded, "conclude", true);
+    else this.fold(call, orphan.delegationId);
   }
 
   private applyAnalysisMode(
@@ -4780,16 +5066,51 @@ export class OpenAiLiveGateway {
   ): boolean {
     const eventId = options.eventId ?? crypto.randomUUID();
     const closeExtra = () => {
-      for (const id of options.folded ?? []) this.tell(call, id, openAiPrompts(call.locale).folded);
+      for (const id of options.folded ?? [])
+        this.tell(call, id, openAiPrompts(call.locale).folded, "conclude", true);
     };
     if (active) {
       const already = call.analysis === true;
+      // Flush pre-Analysis open turns BEFORE entering Analysis Mode so a normal assistant reply
+      // started prior to entry commits cleanly to dialogue and enters the pre-Analysis snapshot.
+      if (!already) {
+        if (call.open.assistant) this.finishTurn(call, "assistant", false);
+        if (options.source === "ui" && call.open.user) {
+          const openUser = call.open.user;
+          const pendingIds = [openUser.delegationId, ...(openUser.folded ?? [])].filter(
+            (id): id is string => Boolean(id),
+          );
+          openUser.delegationId = undefined;
+          openUser.folded = undefined;
+          const lastBefore = call.dialogue.at(-1);
+          this.finishTurn(call, "user", false);
+          const flushed = call.dialogue.at(-1);
+          if (flushed && flushed !== lastBefore && flushed.role === "user") {
+            call.claimed.add(flushed);
+          }
+          for (const id of pendingIds) {
+            this.tell(call, id, openAiPrompts(call.locale).folded, "conclude", true);
+          }
+        }
+      }
+      this.clearOrphan(call, true);
       call.analysis = true;
       if (!already) {
         call.preAnalysisRegister = call.register.current;
         call.preAnalysisAsked = call.asked;
         call.preAnalysisResults = [...call.results];
+        call.preAnalysisSnapshot = {
+          dialogue: call.dialogue.filter((entry) => !entry.analysis).map(cloneDialogueTurn),
+          tasks: call.initialTasks,
+          register: call.register.current,
+          asked: call.asked,
+          results: [...call.results],
+          affectStanding: this.resolveExitAffectStanding(call.voiceSessionId, call),
+          priorDialogueAgeMs: call.priorDialogueAgeMs,
+          callDevice: call.callDevice,
+        };
       }
+      call.exitSwapSnapshot = undefined;
       if (call.desktopSpeech) this.endDesktopSpeech(call, "cancel");
       call.lastAddressOnly = undefined;
       call.pendingAnalysisInstructions = undefined;
@@ -4812,8 +5133,22 @@ export class OpenAiLiveGateway {
         waiting.settle();
       }
       call.analysisQuerySeq = (call.analysisQuerySeq ?? 0) + 1;
-      this.diagnose(call, "call.analysis", { active: true, forget: false, source: options.source });
-      if (!already) {
+      const shouldSwap = Boolean(call.supportsAnalysisSwap);
+      const swapGeneration = shouldSwap
+        ? (call.analysisSwapGeneration = (call.analysisSwapGeneration ?? 0) + 1)
+        : undefined;
+      if (shouldSwap && this.creatingSwaps.has(call.voiceSessionId)) {
+        this.creating
+          .get(call.voiceSessionId)
+          ?.abort(new Error("Superseded by newer analysis mode transition"));
+      }
+      this.diagnose(call, "call.analysis", {
+        active: true,
+        forget: false,
+        source: options.source,
+        ...(shouldSwap ? { swap: "enter", swapGeneration } : {}),
+      });
+      if (!already || shouldSwap) {
         void Promise.resolve(
           this.opts.onAnalysisModeChanged?.({
             voiceSessionId: call.voiceSessionId,
@@ -4822,20 +5157,37 @@ export class OpenAiLiveGateway {
             active: true,
             forget: false,
             source: options.source,
+            ...(shouldSwap ? { swap: "enter", swapGeneration } : {}),
           }),
         ).catch((error: unknown) => this.opts.onError?.(error));
       }
       const prompts = openAiPrompts(call.locale);
       this.sendOrQueueAnalysisInstruction(call, prompts.analysisMode.enterInstruction, {
         scene: true,
+        analysis: true,
       });
-      this.append(
-        call,
-        "commentary",
-        options.delegationId,
-        prompts.analysisMode.enterCommentary,
-        true,
-      );
+      if (shouldSwap) {
+        // The replacement bare Dolores session speaks "Analysis mode active." on connect;
+        // keep the outgoing normal session silent while the client swaps peers.
+        if (options.delegationId) {
+          this.tell(
+            call,
+            options.delegationId,
+            prompts.analysisMode.pendingThinking,
+            "conclude",
+            true,
+          );
+        }
+      } else {
+        this.append(
+          call,
+          "commentary",
+          options.delegationId,
+          prompts.analysisMode.enterCommentary,
+          true,
+          true,
+        );
+      }
       closeExtra();
       return true;
     }
@@ -4847,6 +5199,8 @@ export class OpenAiLiveGateway {
       return false;
     }
 
+    // Release any pending Analysis-era orphan delegation so it can never recover an earlier normal turn.
+    this.clearOrphan(call, true);
     // Tag any still-open turns so finishing after exit never leaks into dialogue, Hindsight, or normal routing.
     for (const openTurn of [call.open.user, call.open.assistant]) {
       if (!openTurn) continue;
@@ -4857,8 +5211,8 @@ export class OpenAiLiveGateway {
     call.lastAddressOnly = undefined;
     call.analysisQuerySeq = (call.analysisQuerySeq ?? 0) + 1;
     call.pendingAnalysisInstructions = undefined;
+    call.dialogue = call.dialogue.filter((entry) => !entry.analysis);
     if (options.forget) {
-      call.dialogue = call.dialogue.filter((entry) => !entry.analysis);
       call.analysisTriggerTrace.length = 0;
       call.asked = call.preAnalysisAsked;
       if (call.preAnalysisResults) call.results = [...call.preAnalysisResults];
@@ -4866,6 +5220,8 @@ export class OpenAiLiveGateway {
     const register = call.preAnalysisRegister ?? call.register.current;
     call.register.current = register;
     call.register.pending = undefined;
+    call.exitSwapSnapshot = call.preAnalysisSnapshot;
+    call.preAnalysisSnapshot = undefined;
     call.preAnalysisRegister = undefined;
     call.preAnalysisAsked = undefined;
     call.preAnalysisResults = undefined;
@@ -4874,10 +5230,20 @@ export class OpenAiLiveGateway {
     call.pendingAffectDirectInquire = undefined;
     call.ordinary?.privateContext();
     call.ordinary?.discard();
+    const shouldSwap = Boolean(call.supportsAnalysisSwap);
+    const swapGeneration = shouldSwap
+      ? (call.analysisSwapGeneration = (call.analysisSwapGeneration ?? 0) + 1)
+      : undefined;
+    if (shouldSwap && this.creatingSwaps.has(call.voiceSessionId)) {
+      this.creating
+        .get(call.voiceSessionId)
+        ?.abort(new Error("Superseded by newer analysis mode transition"));
+    }
     this.diagnose(call, "call.analysis", {
       active: false,
       forget: options.forget,
       source: options.source,
+      ...(shouldSwap ? { swap: "exit", swapGeneration } : {}),
     });
     void Promise.resolve(
       this.opts.onAnalysisModeChanged?.({
@@ -4887,6 +5253,7 @@ export class OpenAiLiveGateway {
         active: false,
         forget: options.forget,
         source: options.source,
+        ...(shouldSwap ? { swap: "exit", swapGeneration } : {}),
       }),
     ).catch((error: unknown) => this.opts.onError?.(error));
 
@@ -4896,33 +5263,46 @@ export class OpenAiLiveGateway {
       options.forget
         ? prompts.analysisMode.forgetExitInstruction
         : prompts.analysisMode.exitInstruction,
-      { scene: true },
+      { scene: true, analysis: true },
     );
     this.sendOrQueueAnalysisInstruction(
       call,
       `${prompts.registerPrefix} ${prompts.registerLines[register]}`,
+      { analysis: false },
     );
-    const affectStanding =
-      trimmed(this.opts.cameraAffectStandingInstruction?.(call.voiceSessionId)) ??
-      call.pendingAffectStanding;
+    const affectStanding = this.resolveExitAffectStanding(
+      call.voiceSessionId,
+      call,
+      call.exitSwapSnapshot,
+    );
     if (affectStanding) {
       call.cameraAffectStandingSent = false;
-      this.sendOrQueueAnalysisInstruction(call, affectStanding, { markAffectStanding: true });
+      this.sendOrQueueAnalysisInstruction(call, affectStanding, {
+        markAffectStanding: true,
+        analysis: false,
+      });
     }
-    this.append(
-      call,
-      "commentary",
-      options.delegationId,
-      options.forget
-        ? prompts.analysisMode.forgetExitCommentary
-        : prompts.analysisMode.exitCommentary,
-      true,
-    );
+    // Never push an unsolicited spoken exit commentary ("I'm back!") on UI exit or silent voice exit.
+    // Only release a native voice delegation if one is open, telling Live to stay silent until the caller speaks.
+    if (options.delegationId) {
+      this.tell(
+        call,
+        options.delegationId,
+        options.forget
+          ? prompts.analysisMode.forgetExitCommentary
+          : prompts.analysisMode.exitCommentary,
+        "conclude",
+        true,
+      );
+    }
     closeExtra();
     call.lastTranscriptAt = Date.now();
-    this.flushWatch(call);
-    this.flushBackground(call);
-    this.scheduleIdleNudge(call);
+    if (!shouldSwap) {
+      if (call.capabilitiesTracked) this.syncCapabilities(call);
+      this.flushWatch(call);
+      this.flushBackground(call);
+      this.scheduleIdleNudge(call);
+    }
     return true;
   }
 
@@ -4934,6 +5314,7 @@ export class OpenAiLiveGateway {
   ): Promise<void> {
     const startedAt = Date.now();
     this.diagnose(call, "analysis.query", {
+      analysis: true,
       stage: "started",
       querySeq,
       delegated: delegationId !== undefined,
@@ -4947,17 +5328,20 @@ export class OpenAiLiveGateway {
       });
       if (call.closed || !call.analysis || call.analysisQuerySeq !== querySeq) {
         this.diagnose(call, "analysis.query", {
+          analysis: true,
           stage: "superseded",
           querySeq,
           delegated: delegationId !== undefined,
           durationMs: Date.now() - startedAt,
         });
-        if (delegationId) this.tell(call, delegationId, openAiPrompts(call.locale).folded);
+        if (delegationId)
+          this.tell(call, delegationId, openAiPrompts(call.locale).folded, "conclude", true);
         return;
       }
       const prompts = openAiPrompts(call.locale);
       const grounded = trimmed(readout) || prompts.analysisMode.noReadout;
       this.diagnose(call, "analysis.query", {
+        analysis: true,
         stage: "completed",
         querySeq,
         delegated: delegationId !== undefined,
@@ -4970,17 +5354,20 @@ export class OpenAiLiveGateway {
         delegationId,
         prompts.analysisMode.formatReadoutCommentary(grounded),
         true,
+        true,
       );
     } catch (error) {
       this.opts.onError?.(error);
       if (call.closed || !call.analysis || call.analysisQuerySeq !== querySeq) {
         this.diagnose(call, "analysis.query", {
+          analysis: true,
           stage: "superseded",
           querySeq,
           delegated: delegationId !== undefined,
           durationMs: Date.now() - startedAt,
         });
-        if (delegationId) this.tell(call, delegationId, openAiPrompts(call.locale).folded);
+        if (delegationId)
+          this.tell(call, delegationId, openAiPrompts(call.locale).folded, "conclude", true);
         return;
       }
       const prompts = openAiPrompts(call.locale);
@@ -4991,6 +5378,7 @@ export class OpenAiLiveGateway {
             ? "error desconocido"
             : "unknown error";
       this.diagnose(call, "analysis.query", {
+        analysis: true,
         stage: "failed",
         querySeq,
         delegated: delegationId !== undefined,
@@ -5003,11 +5391,14 @@ export class OpenAiLiveGateway {
         delegationId,
         prompts.analysisMode.formatReadoutCommentary(prompts.analysisMode.inspectorError(message)),
         true,
+        true,
       );
     }
   }
 
   private endCamera(call: ActiveCall): boolean {
+    call.cameraAffectStandingSent = false;
+    call.cameraAffectStandingText = undefined;
     call.pendingAffectStanding = undefined;
     call.pendingAffectAttune = undefined;
     call.pendingAffectSoftInquire = undefined;
@@ -5020,6 +5411,10 @@ export class OpenAiLiveGateway {
         call.pendingAnalysisInstructions = undefined;
     }
     if (!call.camera) return true;
+    if (call.analysis) {
+      call.camera = undefined;
+      return true;
+    }
     const told = this.append(call, "thinking", undefined, openAiPrompts(call.locale).cameraOffNote);
     call.camera = told ? undefined : "ending";
     return told;
@@ -5171,10 +5566,12 @@ export class OpenAiLiveGateway {
     content: string,
     /** Describes the room, so the log keeps only its length. */
     scene = false,
+    analysis = call.analysis === true,
   ): boolean {
     const told = (sent: boolean, error?: unknown) =>
       this.diagnose(call, "told", {
         kind,
+        ...(analysis ? { analysis: true } : {}),
         ...(scene ? { scene, length: content.length } : { content }),
         delegationId,
         sent,
@@ -5234,9 +5631,10 @@ export class OpenAiLiveGateway {
     delegationId: string,
     note: string,
     kind: "conclude" | "commentary" = "conclude",
+    analysis = call.analysis === true,
   ): void {
-    if (!this.append(call, kind, delegationId, note))
-      call.untold.push({ delegationId, note, kind });
+    if (!this.append(call, kind, delegationId, note, false, analysis))
+      call.untold.push({ delegationId, note, kind, analysis });
   }
 
   /** Report an operator outcome into the call. The name is the control runtime's contract. */
@@ -5352,9 +5750,55 @@ export class OpenAiLiveGateway {
     throw Object.assign(new Error("sideband unavailable"), { code: "unavailable-before-send" });
   }
 
+  /** Gracefully disconnect the outgoing provider session during an atomic Analysis Mode hot-swap. */
+  private retireSwappedCall(call: ActiveCall): void {
+    this.diagnose(call, "call.end", { providerEnded: !!call.providerEnded, analysisSwap: true });
+    if (call.desktopSpeech || call.desktopWork) this.endDesktopSpeech(call, "cancel");
+    call.desktopRequest = undefined;
+    call.farewell?.close();
+    call.ordinary = undefined;
+    call.closed = true;
+    call.reconnectAbort.abort();
+    for (const timer of [
+      call.reconnectTimer,
+      call.open.user?.timer,
+      call.open.user?.glanceTimer,
+      call.open.assistant?.timer,
+      call.open.assistant?.glanceTimer,
+      ...(call.unclaimed ?? []).map((waiting) => waiting.timer),
+      call.orphan?.timer,
+      call.work?.timer,
+      call.idleNudgeTimer,
+      call.watchTimer,
+    ])
+      if (timer) clearTimeout(timer);
+    call.open = {};
+    call.orphan = undefined;
+    for (const waiting of call.unclaimed?.splice(0) ?? []) waiting.settle();
+    const socket = call.socket;
+    call.socket = undefined;
+    call.connected = false;
+    if (call.providerEnded) socket?.close();
+    else {
+      try {
+        if (socket) {
+          const timer = setTimeout(() => this.finishCloseDrain(socket), this.timing.closeDrainMs);
+          timer.unref?.();
+          this.closeDrains.set(socket, timer);
+        }
+        sendProviderHangup(socket);
+      } catch {
+        if (socket) this.finishCloseDrain(socket);
+        this.queueProviderHangup(call.voiceSessionId, call.providerSessionId);
+      }
+    }
+    if (this.opts.recordCalls) void this.fetchRecording(call);
+  }
+
   closeCall(voiceSessionId: string): void {
     this.creating.get(voiceSessionId)?.abort(new Error("Live call creation was cancelled"));
     this.creating.delete(voiceSessionId);
+    this.creatingSwaps.delete(voiceSessionId);
     const call = this.calls.get(voiceSessionId);
     if (!call) return;
     this.calls.delete(voiceSessionId);

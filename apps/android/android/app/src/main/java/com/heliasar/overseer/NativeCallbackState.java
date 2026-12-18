@@ -52,6 +52,13 @@ final class NativeCallbackState<T> {
         return candidate;
     }
 
+    synchronized Owner claimAnalysisSwap(String sessionId, int epoch, String serviceId) {
+        Owner candidate = ownedCall(sessionId, epoch, serviceId);
+        if (candidate == null || serviceId == null || candidate.fence.connectionEpoch() != epoch)
+            return null;
+        return candidate;
+    }
+
     synchronized void releaseActiveCall(Owner candidate) {
         if (owner == candidate) owner = null;
     }

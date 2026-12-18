@@ -1253,8 +1253,15 @@ public class SecureCredentialPlugin extends Plugin {
         String sdp = call.getString("sdp");
         String voiceCallId = call.getString("voiceCallId");
         Object dcid = call.getData().opt("dcid");
+        String analysisSwap = call.getString("analysisSwap");
+        Integer swapGeneration = call.getInt("swapGeneration");
+        Boolean supportsAnalysisSwap = call.getData().has("supportsAnalysisSwap")
+            ? call.getBoolean("supportsAnalysisSwap")
+            : null;
         if (sessionId == null || epoch == null || epoch < 1 || !isValidOpenAiSdp(sdp) ||
-            (dcid != null && !Integer.valueOf(OPENAI_WEBRTC_DATA_CHANNEL_ID).equals(dcid))) {
+            (dcid != null && !Integer.valueOf(OPENAI_WEBRTC_DATA_CHANNEL_ID).equals(dcid)) ||
+            (analysisSwap != null && !"enter".equals(analysisSwap) && !"exit".equals(analysisSwap)) ||
+            (swapGeneration != null && (analysisSwap == null || swapGeneration < 1))) {
             call.reject("Invalid OpenAI call", "INVALID_ARGUMENT");
             return;
         }
@@ -1262,9 +1269,14 @@ public class SecureCredentialPlugin extends Plugin {
         final NativeCallbackState.Owner owner;
         synchronized (this) {
             boolean ownsService = voiceCallId != null && ownsMedia(sessionId, epoch, voiceCallId);
-            NativeCallbackState.Owner claim = ownsService ? callbackState.claimReplacement(sessionId, epoch, voiceCallId) : null;
+            NativeCallbackState.Owner claim = null;
+            if (ownsService) {
+                claim = analysisSwap != null
+                    ? callbackState.claimAnalysisSwap(sessionId, epoch, voiceCallId)
+                    : callbackState.claimReplacement(sessionId, epoch, voiceCallId);
+            }
             replacing = claim != null;
-            if (!replacing && foreground && (voiceCallId == null || ownsService))
+            if (!replacing && analysisSwap == null && foreground && (voiceCallId == null || ownsService))
                 claim = callbackState.claimActiveCall(sessionId, epoch, voiceCallId);
             owner = claim;
             if (owner == null) {
@@ -1281,6 +1293,9 @@ public class SecureCredentialPlugin extends Plugin {
                 body.put("sdp", sdp);
                 if (voiceCallId != null) body.put("voiceCallId", voiceCallId);
                 if (dcid != null) body.put("dcid", dcid);
+                if (supportsAnalysisSwap != null) body.put("supportsAnalysisSwap", supportsAnalysisSwap);
+                if (analysisSwap != null) body.put("analysisSwap", analysisSwap);
+                if (swapGeneration != null) body.put("swapGeneration", swapGeneration);
                 DeviceConfig value = config();
                 if (!mayStartSignaling(owner, sessionId, epoch, voiceCallId, replacing))
                     throw new IllegalStateException("Voice call ended before provider signaling");

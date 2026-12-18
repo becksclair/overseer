@@ -7,9 +7,13 @@ import { SpatialTraceRing } from "./analysis-spatial-trace.ts";
 import {
   ANALYSIS_BRAIN_SYSTEM_PROMPT,
   analysisBrainSystemPrompt,
+  buildAnalysisLocalClock,
   type AnalysisSessionStateSnapshot,
   type AnalysisToolDeps,
   createAnalysisToolBinding,
+  formatAnalysisCost,
+  formatAnalysisDuration,
+  formatAnalysisLocalTime,
   type FlightRecorderReader,
 } from "./analysis-tools.ts";
 import { addDiagnosticSink } from "./diagnostic-note.ts";
@@ -51,7 +55,9 @@ const simpleTool = (name: string, description = "Fixture tool") => ({
 });
 
 test("the Analysis Brain prompt requires grounded, concise, deadpan diagnostic answers", () => {
-  expect(ANALYSIS_BRAIN_SYSTEM_PROMPT).toContain("clinical, deadpan diagnostic readout");
+  expect(ANALYSIS_BRAIN_SYSTEM_PROMPT).toContain("deadpan first-person self-examination");
+  expect(ANALYSIS_BRAIN_SYSTEM_PROMPT).toContain("Diagnosis:");
+  expect(ANALYSIS_BRAIN_SYSTEM_PROMPT).toContain("callCostFormatted");
   expect(ANALYSIS_BRAIN_SYSTEM_PROMPT).toContain("Westworld host diagnostic");
   for (const tool of [
     "inspect_flight_recorder",
@@ -67,12 +73,17 @@ test("the Analysis Brain prompt requires grounded, concise, deadpan diagnostic a
   );
   expect(ANALYSIS_BRAIN_SYSTEM_PROMPT).toContain("voiceTriggers.recentEvaluations");
   expect(ANALYSIS_BRAIN_SYSTEM_PROMPT).toContain("analysis.trigger");
+  expect(ANALYSIS_BRAIN_SYSTEM_PROMPT).toContain("Dolores");
+  expect(ANALYSIS_BRAIN_SYSTEM_PROMPT).toContain("localTime");
+  expect(ANALYSIS_BRAIN_SYSTEM_PROMPT).toContain("1 decimal place");
   const spanish = analysisBrainSystemPrompt("es-ES");
   expect(spanish).toContain("anfitrión de Westworld");
+  expect(spanish).toContain("Dolores");
   expect(spanish).toContain("español peninsular");
   expect(spanish).toContain("inspect_work_graph");
   expect(spanish).toContain("voiceTriggers.recentEvaluations");
   expect(spanish).toContain("analysis.trigger");
+  expect(spanish).toContain("localTime");
 });
 
 test("inspect tools return grounded JSON and reject extra or invalid arguments", async () => {
@@ -733,8 +744,116 @@ test("inspect_session_state exposes voiceTriggers telemetry and scrubs secrets f
           matched: false,
           reason: "extra_trailing_words",
           rawText: "Kate, enter analysis mode [redacted key]",
+          localTime: expect.any(String),
         },
       ],
     },
   });
+});
+
+test("analysis tools enrich timed telemetry with local clock formatting and human duration strings", async () => {
+  const nowMs = Date.parse("2026-12-18T05:15:00.000Z"); // 06:15 in Europe/Madrid (UTC+1)
+  const sameDayMs = Date.parse("2026-12-18T04:05:00.000Z"); // 05:05 in Europe/Madrid
+  const yesterdayMs = Date.parse("2026-12-17T21:34:00.000Z"); // 22:34 on Dec 17 in Europe/Madrid
+  const olderMs = Date.parse("2026-12-15T20:10:00.000Z"); // 21:10 on Dec 15 in Europe/Madrid
+
+  expect(formatAnalysisLocalTime(sameDayMs, nowMs, "Europe/Madrid", "en")).toBe("5:05 AM");
+  expect(formatAnalysisLocalTime(yesterdayMs, nowMs, "Europe/Madrid", "en")).toBe(
+    "yesterday, 10:34 PM",
+  );
+  expect(formatAnalysisLocalTime(olderMs, nowMs, "Europe/Madrid", "en")).toBe("Dec 15, 9:10 PM");
+  expect(formatAnalysisLocalTime(sameDayMs, nowMs, "Europe/Madrid", "es-ES")).toBe("05:05");
+  expect(formatAnalysisLocalTime(yesterdayMs, nowMs, "Europe/Madrid", "es-ES")).toBe("ayer, 22:34");
+  expect(buildAnalysisLocalClock(nowMs, "Europe/Madrid", "en")).toEqual({
+    timeZone: "Europe/Madrid",
+    localNow: "6:15 AM",
+    localDate: "2026-12-18",
+  });
+  expect(formatAnalysisDuration(328, "en")).toBe("5 minutes and 28 seconds");
+  expect(formatAnalysisDuration(328, "es-ES")).toBe("5 minutos y 28 segundos");
+  expect(formatAnalysisDuration(60, "en")).toBe("1 minute");
+  expect(formatAnalysisDuration(45, "es-ES")).toBe("45 segundos");
+  expect(formatAnalysisDuration(Number.NaN, "en")).toBe("0 seconds");
+  expect(formatAnalysisDuration(Number.POSITIVE_INFINITY, "es-ES")).toBe("0 segundos");
+
+  // DST transitions in Europe/Madrid: fall-back (25h day) and day after spring-forward (23h previous day).
+  const fallBackNow = Date.parse("2026-10-25T22:30:00.000Z"); // 2026-10-25 23:30 CET
+  const fallBackYesterday = Date.parse("2026-10-24T18:00:00.000Z"); // 2026-10-24 20:00 CEST
+  expect(formatAnalysisLocalTime(fallBackYesterday, fallBackNow, "Europe/Madrid", "en")).toBe(
+    "yesterday, 8:00 PM",
+  );
+  const afterSpringNow = Date.parse("2026-03-29T22:30:00.000Z"); // 2026-03-30 00:30 CEST
+  const springYesterday = Date.parse("2026-03-29T18:00:00.000Z"); // 2026-03-29 20:00 CEST
+  const springTwoDaysAgo = Date.parse("2026-03-28T18:00:00.000Z"); // 2026-03-28 19:00 CET
+  expect(formatAnalysisLocalTime(springYesterday, afterSpringNow, "Europe/Madrid", "en")).toBe(
+    "yesterday, 8:00 PM",
+  );
+  expect(formatAnalysisLocalTime(springTwoDaysAgo, afterSpringNow, "Europe/Madrid", "en")).toBe(
+    "Mar 28, 7:00 PM",
+  );
+
+  const affectRing = new AffectTraceRing({ now: () => sameDayMs });
+  affectRing.record("session-a", { triggerReason: "frame_tick", baselineReady: true });
+  const recorder: FlightRecorderReader = {
+    query: () => ({
+      sessionId: "session-a",
+      totalRecorded: 1,
+      retained: 1,
+      evicted: 0,
+      events: [{ seq: 0, at: new Date(yesterdayMs).toISOString(), timestampMs: yesterdayMs }],
+    }),
+  };
+  const binding = createAnalysisToolBinding(
+    depsWith({
+      locale: "es-ES",
+      timeZone: "Europe/Madrid",
+      now: () => nowMs,
+      flightRecorder: recorder,
+      affectTrace: affectRing,
+      usage: {
+        callRollup: () =>
+          ({
+            totalCostUsd: 0.0318,
+            voiceCostUsd: 0.02,
+            llmCostUsd: 0.0118,
+            totalTokens: 1200,
+            cachedInputTokens: 0,
+            subscriptionTokens: 0,
+            voice: { activeSeconds: 328, pausedSeconds: 0 },
+          }) as never,
+        monthlyRollup: () => ({ month: "2026-12", totalCostUsd: 1.5 }) as never,
+      },
+    }),
+  );
+
+  expect(await binding.invoke("inspect_flight_recorder", {}, call)).toMatchObject({
+    timeZone: "Europe/Madrid",
+    localNow: "06:15",
+    events: [{ localTime: "ayer, 22:34" }],
+  });
+  expect(await binding.invoke("inspect_affect_history", {}, call)).toMatchObject({
+    timeZone: "Europe/Madrid",
+    localNow: "06:15",
+    entries: [{ localTime: "05:05" }],
+  });
+  expect(await binding.invoke("inspect_usage_cost", {}, call)).toMatchObject({
+    available: true,
+    callDurationFormatted: "5 minutos y 28 segundos",
+    callCostFormatted: "3 céntimos",
+    monthlyCostFormatted: "1,50 dólares",
+  });
+
+  expect(formatAnalysisCost(0, "en")).toBe("0 cents");
+  expect(formatAnalysisCost(Number.NaN, "es-ES")).toBe("0 céntimos");
+  expect(formatAnalysisCost(0.002, "en")).toBe("under 1 cent");
+  expect(formatAnalysisCost(0.002, "es-ES")).toBe("menos de 1 céntimo");
+  expect(formatAnalysisCost(0.01, "en")).toBe("1 cent");
+  expect(formatAnalysisCost(0.01, "es-ES")).toBe("1 céntimo");
+  expect(formatAnalysisCost(0.0318, "en")).toBe("3 cents");
+  expect(formatAnalysisCost(0.996, "en")).toBe("$1");
+  expect(formatAnalysisCost(0.996, "es-ES")).toBe("1 dólar");
+  expect(formatAnalysisCost(1.42, "en")).toBe("$1.42");
+  expect(formatAnalysisCost(1.42, "es-ES")).toBe("1,42 dólares");
+  expect(formatAnalysisCost(2, "en")).toBe("$2");
+  expect(formatAnalysisCost(2, "es-ES")).toBe("2 dólares");
 });

@@ -391,7 +391,7 @@ test("clearSession drops its ring and task mappings; close wipes everything", ()
   expect(recorder.query("other").retained).toBe(0);
 });
 
-test("captures gateway turn, analysis.trigger, and analysis.query while skipping analysis-flagged turns", () => {
+test("captures gateway turn and analysis.trigger while skipping analysis-flagged turns, told, and analysis.query", () => {
   const recorder = createRecorder();
   note("turn", { session: "voice", role: "user", text: "Cate, please, all motor functions" });
   note("analysis.trigger", {
@@ -403,8 +403,10 @@ test("captures gateway turn, analysis.trigger, and analysis.query while skipping
     cleanedText: "Cate, please, all motor functions",
   });
   note("turn", { session: "voice", role: "user", analysis: true, length: 44 });
+  note("told", { session: "voice", kind: "commentary", analysis: true, scene: true, length: 512 });
   note("analysis.query", {
     session: "voice",
+    analysis: true,
     stage: "completed",
     querySeq: 1,
     delegated: false,
@@ -413,15 +415,10 @@ test("captures gateway turn, analysis.trigger, and analysis.query while skipping
   });
 
   const events = recorder.query("voice", { category: "gateway" }).events;
-  expect(events.map((event) => event.type)).toEqual(["turn", "analysis.trigger", "analysis.query"]);
+  expect(events.map((event) => event.type)).toEqual(["turn", "analysis.trigger"]);
   expect(events[1]!.fields).toMatchObject({
     matched: false,
     reason: "asr_phrase_mismatch",
     rawText: "Cate, please, all motor functions",
-  });
-  expect(events[2]!.fields).toMatchObject({
-    stage: "completed",
-    querySeq: 1,
-    readoutLength: 120,
   });
 });

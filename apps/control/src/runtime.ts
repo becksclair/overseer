@@ -24,7 +24,12 @@ import {
   type BtwBrainFactory,
   type BtwContextSnapshot,
 } from "./btw-mode.ts";
-import type { AnalysisSessionStateSnapshot } from "./analysis-tools.ts";
+import {
+  buildAnalysisLocalClock,
+  formatAnalysisCost,
+  formatAnalysisDuration,
+  type AnalysisSessionStateSnapshot,
+} from "./analysis-tools.ts";
 import {
   createRuntimePhoneLineLiveEndpoint,
   type ActivePhoneCallRuntimeRecord,
@@ -399,6 +404,9 @@ export type OperatorRuntimeOptions = Omit<
     createCall(input: {
       voiceSessionId: string;
       isMediaReconnect?: boolean;
+      supportsAnalysisSwap?: boolean;
+      analysisSwap?: "enter" | "exit";
+      swapGeneration?: number;
       callDevice?: CallDevice;
       /** Present for SkyPhone sessions; ordinary desktop/Android calls omit it. */
       sessionChannel?: SessionChannel;
@@ -417,7 +425,11 @@ export type OperatorRuntimeOptions = Omit<
       contextSnapshot: ContextSnapshot;
       priorDialogueAgeMs?: number;
       onOrdinaryDialogue?: (exchange: OrdinaryDialogue) => void;
-    }): Promise<{ answerSdp: string; providerSessionId: string }>;
+    }): Promise<{
+      answerSdp: string;
+      providerSessionId: string;
+      replacedProviderSessionId?: string;
+    }>;
     waitUntilConnected(
       input: { voiceSessionId: string; providerSessionId: string },
       timeoutMs?: number,
@@ -1239,6 +1251,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   type OpenAiCreation = {
     owner: { connectionEpoch: number; voiceCallId?: string };
     ended: boolean;
+    analysisSwap?: "enter" | "exit";
     abort: AbortController;
     drained: Promise<void>;
     retryHangup?: () => Promise<void>;
@@ -1581,10 +1594,29 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   };
 
   const tryReentry = (input: Parameters<typeof service.tryAutomaticLateOutcomeReentry>[0]) => {
+    // Never inject background task outcomes into an active Analysis Mode / bare Dolores session.
+    if (
+      options.openAiRealtime?.isAnalysisMode?.(input.voiceSessionId) === true ||
+      analysisCoordinator?.isActive(input.voiceSessionId) === true
+    )
+      return;
     try {
       service.tryAutomaticLateOutcomeReentry(input);
     } catch (error) {
       options.onError?.(error);
+    }
+  };
+
+  const drainHiddenLateOutcomesForActiveCall = (sessionId: string, connectionEpoch: number) => {
+    for (const candidate of ledger.hiddenLateOutcomeReentries(sessionId)) {
+      const closedCall = closedOpenAiCalls.get(candidate.providerSessionId);
+      if (!closedCall) continue;
+      const { providerSessionId: _providerSessionId, ...rest } = candidate;
+      tryReentry({
+        ...rest,
+        voiceSessionId: sessionId,
+        connectionEpoch,
+      });
     }
   };
 
@@ -1719,7 +1751,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       materializeExpiredTerminal(event);
       return;
     }
-    if (!realtime || openAi.standby) return;
+    if (
+      !realtime ||
+      openAi.standby ||
+      realtime.isAnalysisMode?.(event.sessionId) === true ||
+      analysisCoordinator?.isActive(event.sessionId) === true
+    )
+      return;
     const offerRevision = openAi.offerRevision;
     try {
       await realtime.waitUntilConnected(recipient);
@@ -1735,8 +1773,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       return;
     }
     // A missed native hand-off can leave only a local task. Live accepts commentary
-    // in standby but cannot speak it. Leave that callback eligible until speech wakes it.
-    if (openAi.standby) return;
+    // in standby/analysis but must not speak it. Leave that callback eligible until normal mode resumes.
+    if (
+      openAi.standby ||
+      realtime.isAnalysisMode?.(event.sessionId) === true ||
+      analysisCoordinator?.isActive(event.sessionId) === true
+    )
+      return;
     const claimed = ledger.claimDelegationCallback(
       delegation.delegationId,
       delegation.sessionId,
@@ -4385,13 +4428,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             callDirection,
             recordCalls,
             toolContext,
+            supportsAnalysisSwap,
+            analysisSwap,
+            swapGeneration,
           }) => {
-            const configuredPhoneCall = options.isPhoneCallSession?.(sessionId) === true;
-            // Never inherit a stale phone-call mark onto a subsequent call: each new provider call
-            // is phone-call mode only when explicitly requested for that call (or configured by
-            // the host callback).
-            const resolvedSessionChannel: SessionChannel =
-              sessionChannel === "phone_call" || configuredPhoneCall ? "phone_call" : "standard";
+            if (analysisSwap && sessionTrustTier(sessionId) !== "owner")
+              throw new Error("Analysis mode is unavailable in external phone sessions.");
             const ownerEventId = latestSessionOwnerEventId(ledger.database, sessionId);
             const assertOwner = () => {
               ledger.assertCurrentConnection(sessionId, "openai", connectionEpoch);
@@ -4403,9 +4445,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             };
             const previous = creatingOpenAiCalls.get(sessionId);
             if (
-              previous?.owner.voiceCallId &&
-              voiceCallId &&
-              previous.owner.voiceCallId !== voiceCallId
+              (previous?.owner.voiceCallId &&
+                voiceCallId &&
+                previous.owner.voiceCallId !== voiceCallId) ||
+              (analysisSwap !== undefined && previous?.analysisSwap !== undefined)
             ) {
               assertOwner();
               previous.abort.abort();
@@ -4417,9 +4460,33 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             }
             const owner = assertOwner();
             const intent = androidCallIntents.get(sessionId);
-            const callDevice = voiceCallId
-              ? intent?.callDevice
-              : service.connectedCallDevice(sessionId, connectionEpoch);
+            const existingConnection = analysisSwap ? openAiConnections.get(sessionId) : undefined;
+            if (analysisSwap) {
+              if (sessionTrustTier(sessionId) !== "owner")
+                throw new Error("Analysis mode is unavailable in external phone sessions.");
+              if (!existingConnection || existingConnection.state !== "ready")
+                throw new Error("No active OpenAI voice call to swap");
+              if (
+                existingConnection.connectionEpoch !== owner.connectionEpoch ||
+                existingConnection.voiceCallId !== voiceCallId
+              )
+                throw new Error("OpenAI call does not match the current control connection");
+            }
+            const configuredPhoneCall = options.isPhoneCallSession?.(sessionId) === true;
+            // Never inherit a stale phone-call mark onto a subsequent call: each new provider call
+            // is phone-call mode only when explicitly requested for that call (or configured by
+            // the host callback). An analysisSwap keeps the active call's channel intact.
+            const resolvedSessionChannel: SessionChannel = existingConnection
+              ? (existingConnection.sessionChannel ??
+                (configuredPhoneCall ? "phone_call" : "standard"))
+              : sessionChannel === "phone_call" || configuredPhoneCall
+                ? "phone_call"
+                : "standard";
+            const callDevice = existingConnection
+              ? existingConnection.callDevice
+              : voiceCallId
+                ? intent?.callDevice
+                : service.connectedCallDevice(sessionId, connectionEpoch);
             if (creatingOpenAiCalls.has(sessionId))
               throw new Error("Voice call creation is already in progress");
             const binding = ledger.operatorGeneration(sessionId);
@@ -4444,6 +4511,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             const creation: OpenAiCreation = {
               owner,
               ended: false,
+              ...(analysisSwap ? { analysisSwap } : {}),
               abort: new AbortController(),
               drained: drained.promise,
             };
@@ -4454,33 +4522,43 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             const hadActivePhoneConn =
               existingConn?.state === "ready" && existingConn.sessionChannel === "phone_call";
             try {
-              if (resolvedSessionChannel === "phone_call") {
-                phoneCallSessions.add(sessionId);
-                await ensureAutoPhoneTrustGate(sessionId, {
-                  ...(callerNumber !== undefined ? { callerNumber } : {}),
-                  ...(callDirection ? { callDirection } : {}),
-                });
-              } else if (!hadActivePhoneConn) {
-                phoneCallSessions.delete(sessionId);
-                clearAutoPhoneTrustGate(sessionId);
+              if (!analysisSwap) {
+                if (resolvedSessionChannel === "phone_call") {
+                  phoneCallSessions.add(sessionId);
+                  await ensureAutoPhoneTrustGate(sessionId, {
+                    ...(callerNumber !== undefined ? { callerNumber } : {}),
+                    ...(callDirection ? { callDirection } : {}),
+                  });
+                } else if (!hadActivePhoneConn) {
+                  phoneCallSessions.delete(sessionId);
+                  clearAutoPhoneTrustGate(sessionId);
+                }
               }
               const isOwnerSession = sessionTrustTier(sessionId) === "owner";
-              const prefetch = isOwnerSession ? intent?.localityRequest : undefined;
-              const lookup = isOwnerSession
-                ? prefetch?.epoch === connectionEpoch
-                  ? prefetch
-                  : requestLocality(sessionId, connectionEpoch)
-                : { ready: undefined, result: Promise.resolve(undefined) };
-              const surroundings: CallSurroundings = { location: lookup.ready };
-              if (isOwnerSession && lookup.ready && options.backgroundChecksEnabled !== false)
-                surroundings.weather = recentWeather(lookup.ready);
+              const prefetch =
+                !existingConnection && isOwnerSession ? intent?.localityRequest : undefined;
+              const lookup =
+                !existingConnection && isOwnerSession
+                  ? prefetch?.epoch === connectionEpoch
+                    ? prefetch
+                    : requestLocality(sessionId, connectionEpoch)
+                  : undefined;
+              const surroundings: CallSurroundings = existingConnection?.surroundings
+                ? { ...existingConnection.surroundings }
+                : {
+                    location: lookup?.ready,
+                    ...(isOwnerSession && lookup?.ready && options.backgroundChecksEnabled !== false
+                      ? { weather: recentWeather(lookup.ready) }
+                      : {}),
+                  };
               // Freeze consent and the transcript boundary before the sideband can record speech.
               // Never start owner Hindsight live capture for an external_phone session.
-              const capture =
-                toolContext &&
-                isOwnerSession &&
-                !intent?.recovering &&
-                !openAiConnections.get(sessionId)?.pendingMediaReplacement
+              const capture = existingConnection
+                ? existingConnection.capture
+                : toolContext &&
+                    isOwnerSession &&
+                    !intent?.recovering &&
+                    !openAiConnections.get(sessionId)?.pendingMediaReplacement
                   ? options.hindsight?.beginLiveCapture(sessionId)
                   : undefined;
               // These facts are embedded directly in the initial instructions.
@@ -4489,10 +4567,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 callDevice?.name ||
                 callDevice?.timeZone
               );
+              const effectiveToolContext = existingConnection?.toolContext ?? toolContext;
+              const effectiveOwnerEventId = existingConnection?.ownerEventId ?? ownerEventId;
               let connection: OpenAiConnection;
               const call = await options.openAiRealtime!.createCall({
                 ...(capture &&
-                  toolContext && {
+                  effectiveToolContext && {
                     onOrdinaryDialogue({ providerSessionId, userStartMs, assistantStartMs }) {
                       if (
                         closing ||
@@ -4500,9 +4580,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                         !connection?.capture ||
                         openAiConnections.get(sessionId) !== connection ||
                         connection.providerSessionId !== providerSessionId ||
-                        !ownerEventId ||
-                        latestSessionOwnerEventId(ledger.database, sessionId) !== ownerEventId ||
-                        !service.ownsOpenAiCall(toolContext)
+                        !effectiveOwnerEventId ||
+                        latestSessionOwnerEventId(ledger.database, sessionId) !==
+                          effectiveOwnerEventId ||
+                        !service.ownsOpenAiCall(effectiveToolContext)
                       )
                         return;
                       const ids = [voiceTurnId(providerSessionId, "user", userStartMs)];
@@ -4517,7 +4598,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 recordCalls: resolvedSessionChannel === "phone_call" ? false : recordCalls,
                 sdp,
                 ...(isOwnerSession && callDevice && { callDevice }),
-                ...(intent || openAiConnections.get(sessionId)?.voiceCallId
+                ...(supportsAnalysisSwap || analysisSwap ? { supportsAnalysisSwap: true } : {}),
+                ...(analysisSwap ? { analysisSwap } : {}),
+                ...(swapGeneration !== undefined ? { swapGeneration } : {}),
+                ...(!analysisSwap && (intent || openAiConnections.get(sessionId)?.voiceCallId)
                   ? { isMediaReconnect: intent?.recovering === true }
                   : {}),
                 ...(dcid !== undefined ? { dcid } : {}),
@@ -4536,7 +4620,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   );
                   return {
                     effectiveLiveInstructions: isOwnerSession
-                      ? `${persona.raw.live}\n\n${contracts.openAiLiveCallRules}${desktopAccess?.mode(toolContext) ? `\n\n${contracts.openAiLiveDesktopRules}` : ""}\n\n${contracts.spokenFarewellRule}\n\n${localDeviceContext(service.conversationDeviceContext(sessionId, undefined, callDevice), surroundings, locale)}`
+                      ? `${persona.raw.live}\n\n${contracts.openAiLiveCallRules}${desktopAccess?.mode(effectiveToolContext) ? `\n\n${contracts.openAiLiveDesktopRules}` : ""}\n\n${contracts.spokenFarewellRule}\n\n${localDeviceContext(service.conversationDeviceContext(sessionId, undefined, callDevice), surroundings, locale)}`
                       : `${persona.raw.live}\n\n${contracts.openAiLiveCallRules}\n\n${contracts.spokenFarewellRule}`,
                     assistantName: persona.id === "base" ? "Overseer" : persona.displayName,
                     voice,
@@ -4549,54 +4633,94 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   : {}),
               });
               try {
+                const nextConnection: OpenAiConnection = existingConnection
+                  ? {
+                      ...existingConnection,
+                      providerSessionId: call.providerSessionId,
+                      sessionChannel: resolvedSessionChannel,
+                      state: "ready",
+                      standby: false,
+                      surroundings,
+                    }
+                  : {
+                      capture,
+                      callDevice,
+                      connectionEpoch: owner.connectionEpoch,
+                      providerSessionId: call.providerSessionId,
+                      sessionChannel: resolvedSessionChannel,
+                      toolContext,
+                      ownerEventId,
+                      voiceCallId,
+                      owner: ledger.sessionOwner(sessionId),
+                      state: "ready",
+                      surroundings,
+                    };
+                if (call.replacedProviderSessionId) {
+                  closedOpenAiCalls.set(call.replacedProviderSessionId, {
+                    connectionEpoch: owner.connectionEpoch,
+                    originEventSequence: ledger.sessionEventSequence(sessionId),
+                    ...(intent?.voiceCallId === voiceCallId ? { recoveryIntent: intent } : {}),
+                  });
+                  // Commit the swapped connection immediately so a superseding swap sees the live providerSessionId.
+                  connection = nextConnection;
+                  openAiConnections.set(sessionId, connection);
+                  // Materialize any terminal delegation on the retired call that completed during
+                  // standby or the pre-Enter-swap window so Exit swap drains it cleanly.
+                  const eligible = ledger.eligibleDelegation(
+                    sessionId,
+                    call.replacedProviderSessionId,
+                  );
+                  if (eligible?.terminalEventSequence) {
+                    const terminal = ledger
+                      .replay(sessionId, eligible.terminalEventSequence - 1)
+                      .events.find((event) => event.sequence === eligible.terminalEventSequence);
+                    if (terminal) void deliverTerminalCallback(terminal);
+                  }
+                }
                 if (creation.abort.signal.aborted)
                   throw new Error("Voice call ended during signaling");
-                ledger.restoreContextSnapshot(snapshotRequest, owner.connectionEpoch);
-                connection = {
-                  capture,
-                  callDevice,
-                  connectionEpoch: owner.connectionEpoch,
-                  providerSessionId: call.providerSessionId,
-                  sessionChannel: resolvedSessionChannel,
-                  toolContext,
-                  ownerEventId,
-                  voiceCallId,
-                  owner: ledger.sessionOwner(sessionId),
-                  state: "ready",
-                  surroundings,
-                };
-                if (settings.state !== "applied")
+                if (!analysisSwap)
+                  ledger.restoreContextSnapshot(snapshotRequest, owner.connectionEpoch);
+                connection = nextConnection;
+                if (!analysisSwap && settings.state !== "applied")
                   ledger.completeSessionSettingsApply(sessionId, settings.desiredRevision);
               } catch (error) {
-                options.openAiRealtime!.closeCall(sessionId);
+                // On a superseded swap (not a hangup), keep the live swapped call for the incoming swap.
+                if (!call.replacedProviderSessionId || creation.ended)
+                  options.openAiRealtime!.closeCall(sessionId);
                 throw error;
               }
-              if (intent) intent.recovering = false;
+              if (intent && !analysisSwap) intent.recovering = false;
               openAiConnections.set(sessionId, connection);
-              if (resolvedSessionChannel === "phone_call") {
-                phoneCallSessions.add(sessionId);
-                const existingRecord = activePhoneCalls.get(sessionId);
-                activePhoneCalls.set(sessionId, {
-                  sessionId,
-                  phase: "active",
-                  callerNumber: callerNumber ?? existingRecord?.callerNumber ?? null,
-                  callDirection: callDirection ?? existingRecord?.callDirection ?? "inbound",
-                  startedAt: existingRecord?.startedAt ?? new Date().toISOString(),
-                  whispers: existingRecord?.whispers ?? [],
-                });
-              } else {
-                phoneCallSessions.delete(sessionId);
-                activePhoneCalls.delete(sessionId);
-                clearAutoPhoneTrustGate(sessionId);
+              if (!analysisSwap) {
+                if (resolvedSessionChannel === "phone_call") {
+                  phoneCallSessions.add(sessionId);
+                  const existingRecord = activePhoneCalls.get(sessionId);
+                  activePhoneCalls.set(sessionId, {
+                    sessionId,
+                    phase: "active",
+                    callerNumber: callerNumber ?? existingRecord?.callerNumber ?? null,
+                    callDirection: callDirection ?? existingRecord?.callDirection ?? "inbound",
+                    startedAt: existingRecord?.startedAt ?? new Date().toISOString(),
+                    whispers: existingRecord?.whispers ?? [],
+                  });
+                } else {
+                  phoneCallSessions.delete(sessionId);
+                  activePhoneCalls.delete(sessionId);
+                  clearAutoPhoneTrustGate(sessionId);
+                }
               }
-              if (sessionTrustTier(sessionId) === "owner") {
+              if (analysisSwap === "exit") {
+                drainHiddenLateOutcomesForActiveCall(sessionId, owner.connectionEpoch);
+              }
+              if (sessionTrustTier(sessionId) === "owner" && lookup) {
                 void enrichCall(sessionId, connection, surroundings, lookup.result).catch(
                   (error: unknown) => options.onError?.(error),
                 );
               }
               return { answerSdp: call.answerSdp };
             } catch (error) {
-              if (resolvedSessionChannel === "phone_call" && !hadActivePhoneConn) {
+              if (!analysisSwap && resolvedSessionChannel === "phone_call" && !hadActivePhoneConn) {
                 if (!hadPhoneCallBefore) phoneCallSessions.delete(sessionId);
                 if (!previousGateEntry) clearAutoPhoneTrustGate(sessionId);
                 else if (previousGateEntry.autoAttached) {
@@ -4659,34 +4783,47 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               // even though there is no previous provider connection in memory.
               intent.recovering = true;
             }
+            let swapHangupError: unknown;
             if (ownsTarget && creation) {
+              const wasSwap = creation.analysisSwap !== undefined;
               if (!reason && !creation.ended) {
                 creation.ended = true;
                 if (connection) connection.pendingMediaReplacement = false;
-                settleOnHangup(sessionId);
+                if (!wasSwap) settleOnHangup(sessionId);
               }
-              if (creation.retryHangup) await creation.retryHangup();
-              else {
-                creation.abort.abort();
-                if (reason) {
-                  await creation.drained;
-                  if (creatingOpenAiCalls.get(sessionId)?.retryHangup)
-                    throw new Error("Provider hangup is unconfirmed");
+              try {
+                if (creation.retryHangup) await creation.retryHangup();
+                else {
+                  creation.abort.abort();
+                  if (reason || wasSwap) {
+                    await creation.drained;
+                    if (creatingOpenAiCalls.get(sessionId)?.retryHangup)
+                      throw new Error("Provider hangup is unconfirmed");
+                  }
                 }
+              } catch (error) {
+                if (wasSwap && !reason) swapHangupError = error;
+                else throw error;
               }
               if (reason && creation.ended)
                 throw new Error("Voice call ended during media recovery");
+              if (!wasSwap) return { closed: false };
+            }
+            const activeConnection = openAiConnections.get(sessionId);
+            if (!ownsTarget || !activeConnection) {
+              if (endingIntent || (!reason && creation?.analysisSwap)) settleOnHangup(sessionId);
+              if (swapHangupError) throw swapHangupError;
               return { closed: false };
             }
-            if (!ownsTarget || !connection) {
-              if (endingIntent) settleOnHangup(sessionId);
-              return { closed: false };
-            }
-            if (connection.connectionEpoch !== epoch)
+            if (activeConnection.connectionEpoch !== epoch)
               throw new Error("OpenAI call does not match the current control connection");
-            return {
-              closed: closeOpenAiConnection(sessionId, connection, reason === "media-recovery"),
-            };
+            const closed = closeOpenAiConnection(
+              sessionId,
+              activeConnection,
+              reason === "media-recovery",
+            );
+            if (swapHangupError) throw swapHangupError;
+            return { closed };
           }
         : undefined,
       setAnalysisMode: options.openAiRealtime?.setAnalysisMode
@@ -6638,7 +6775,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         source: "openai",
         ingestionPolicy: mustExclude ? "exclude" : "eligible",
         type: turn.role === "user" ? "UserTurnFinal" : "AssistantTurnFinal",
-        payload: { turnId, text },
+        payload: { turnId, text, ...(turn.analysis ? { analysis: true } : {}) },
       },
       service.publish,
     );
@@ -6827,11 +6964,25 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             change.voiceSessionId,
             options.analysisMode.model,
             sessionLocale(change.voiceSessionId),
+            { reset: true },
           );
       } else {
         void analysisCoordinator
           ?.exit(change.voiceSessionId)
           .catch((error: unknown) => options.onError?.(error));
+        if (!change.swap) {
+          drainHiddenLateOutcomesForActiveCall(change.voiceSessionId, connection.connectionEpoch);
+          const eligible = ledger.eligibleDelegation(
+            change.voiceSessionId,
+            connection.providerSessionId,
+          );
+          if (eligible?.terminalEventSequence) {
+            const terminal = ledger
+              .replay(change.voiceSessionId, eligible.terminalEventSequence - 1)
+              .events.find((event) => event.sequence === eligible.terminalEventSequence);
+            if (terminal) void deliverTerminalCallback(terminal);
+          }
+        }
       }
       ledger.appendEvent(
         change.voiceSessionId,
@@ -6844,6 +6995,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           payload: {
             active: change.active,
             ...(change.forget ? { forget: true } : {}),
+            ...(change.swap ? { swap: change.swap } : {}),
+            ...(change.swapGeneration !== undefined
+              ? { swapGeneration: change.swapGeneration }
+              : {}),
           },
         },
         service.publish,
@@ -6928,12 +7083,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             }
           : undefined;
         const callRollup = ledger.usage.callRollup(sessionId);
+        const locale = sessionLocale(sessionId);
         return {
           sessionId,
           analysisMode: live?.analysisMode ?? analysisCoordinator.isActive(sessionId),
           standby: live?.standby ?? connection.standby === true,
           register: live?.register ?? null,
           liveContextUsageRatio: live?.liveContextUsageRatio ?? null,
+          clock: buildAnalysisLocalClock(Date.now(), undefined, locale),
           desktopAccess: {
             mode: mode ?? "off",
             expired: false,
@@ -6977,6 +7134,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             totalTokens: callRollup.totalTokens,
             cachedInputTokens: callRollup.cachedInputTokens,
             subscriptionTokens: callRollup.subscriptionTokens,
+            callCostFormatted: formatAnalysisCost(
+              callRollup.totalCostUsd,
+              sessionLocale(sessionId),
+            ),
+            callDurationFormatted: formatAnalysisDuration(
+              callRollup.voice.activeSeconds,
+              sessionLocale(sessionId),
+            ),
           },
           availableReplayTools,
           ...(live?.voiceTriggers ? { voiceTriggers: live.voiceTriggers } : {}),
@@ -6985,6 +7150,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
 
       const answer = await analysisCoordinator.ask(sessionId, question.text, {
         model: cfg.model,
+        locale: sessionLocale(sessionId),
         flightRecorder: cfg.flightRecorder,
         affectTrace: cfg.affectTrace,
         spatialTrace: cfg.spatialTrace,
