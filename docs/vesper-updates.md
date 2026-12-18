@@ -51,6 +51,22 @@ On Xiaomi phones, Overseer downloads and verifies the signed APK, then offers **
 
 The stable feeds are `stable/mac-arm64.json` on Apple silicon and `stable/android.json` on Android. Each download URL contains its immutable version under `releases/vX.Y.Z/`. Vesper remains a read-only HTTPS origin for clients.
 
+## iPad Wi-Fi auto-updater (Svartal)
+
+Personal Team iPad builds expire after 7 days and cannot use `itms-services://` OTA manifests. Instead, Svartal runs a background LaunchAgent (`com.heliasar.overseer.ipad-updater`) every 15 minutes that keeps the paired iPad (Skadi) updated to Vesper's `stable/release.json` and renews the 7-day signature whenever two days or fewer remain.
+
+Install or refresh the LaunchAgent on Svartal from the main checkout:
+
+```sh
+bun run ios:updater:install
+```
+
+The installer discovers the paired iPad UDID and local Apple Development team, writes `~/Library/Application Support/Overseer iPad Updater/config.json`, migrates any existing receipt from the legacy `com.heliasar.overseer.skadi-renew` agent, removes the legacy plist, and loads `com.heliasar.overseer.ipad-updater` (logging to `~/Library/Logs/Overseer/ipad-updater.log`).
+
+- When `bun run release:publish vX.Y.Z` activates a new stable release on Svartal and the updater is configured, it triggers an immediate best-effort push (`bun run ios:updater -- --target-tag vX.Y.Z`). If the iPad is away from home Wi-Fi or actively in use, publishing still succeeds and the LaunchAgent catches the iPad up automatically.
+- Before installing, the updater checks `devicectl` running processes and local `overseerd` (`GET /v1/android/devices/activity`). Background-suspended apps with no active control session or recent HTTP activity update automatically; active calls or foreground sessions defer cleanly without interruption.
+- Useful diagnostics: `bun run ios:updater -- --check` (read-only status) and `bun run ios:updater -- --prepare` (build and verify `candidate.app` without installing).
+
 ## Switch an existing Mac to the bundled daemon
 
 Use this once when moving from a checkout-backed LaunchAgent to a release containing
