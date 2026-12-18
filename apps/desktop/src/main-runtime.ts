@@ -1103,6 +1103,26 @@ function createWindow() {
         })
       : { available: false, reason: notFromDesktopCamera },
   );
+  window.webContents.ipc.handle("settings-phone-line-get", (event) =>
+    fromDesktopPage(event)
+      ? controlHttpRequest("/v1/settings/phone-line")
+      : {
+          available: false,
+          reason: "Phone line settings are only available from the desktop window.",
+        },
+  );
+  window.webContents.ipc.handle("settings-phone-line-put", (event, body) =>
+    fromDesktopPage(event)
+      ? controlHttpRequest("/v1/settings/phone-line", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        })
+      : {
+          available: false,
+          reason: "Phone line settings are only available from the desktop window.",
+        },
+  );
   // A reload or navigation leaves the old page's camera behind unless it is ended here.
   window.webContents.on("did-start-navigation", (navigation) => {
     if (navigation.isMainFrame && !navigation.isSameDocument) void cameraHost.stop("window-closed");

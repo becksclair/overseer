@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "id": "marta-public",
+  "revision": 1,
+  "displayName": "Marta (Public)",
+  "description": "Asistente telefónica externa de Bex en español peninsular: cálida, ágil, resolutiva y discreta.",
+  "language": "es-ES",
+  "audience": "public",
+  "memoryNamespace": "marta-public",
+  "voices": {
+    "openai": "voice_6b2495e7072081918a470e776700814c",
+    "gemini": "Kore"
+  },
+  "voiceOptions": {
+    "openai": [
+      {
+        "id": "voice_6b2495e7072081918a470e776700814c",
+        "label": "Madrid Viva"
+      },
+      {
+        "id": "voice_6b249545b0e881918315b31f2c7ba90b",
+        "label": "Norte Clara"
+      }
+    ]
+  },
+  "prompts": {
+    "live": "live.md",
+    "operator": "operator.md"
+  }
+}

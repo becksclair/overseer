@@ -128,6 +128,9 @@ enum DeviceAPI {
     case "getDefaultSettings", "patchDefaultSettings":
       path = "/v1/settings/defaults"
       if call.methodName == "patchDefaultSettings" { method = "PATCH" }
+    case "getPhoneLineSettings", "putPhoneLineSettings":
+      path = "/v1/settings/phone-line"
+      if call.methodName == "putPhoneLineSettings" { method = "PUT" }
     case "listPlugins": path = "/v1/plugins"
     case "getUsage":
       if let month = call.getString("month"), !month.isEmpty {

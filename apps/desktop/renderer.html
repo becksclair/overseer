@@ -289,6 +289,141 @@
                 </button>
               </div>
             </section>
+            <section
+              id="phone-line-settings-section"
+              class="phone-line-section"
+              aria-labelledby="phone-line-settings-title"
+              hidden
+            >
+              <div class="phone-line-section__header">
+                <h3 id="phone-line-settings-title">Phone Line</h3>
+              </div>
+              <form id="phone-line-settings-form" class="settings-form phone-line-form">
+                <label
+                  >Inbound public persona
+                  <select id="settings-phone-inbound-persona"></select
+                ></label>
+                <label id="settings-phone-inbound-voice-field" hidden
+                  >Inbound voice
+                  <select id="settings-phone-inbound-voice"></select
+                ></label>
+                <label
+                  >Outbound persona
+                  <select id="settings-phone-outbound-persona"></select
+                ></label>
+                <label id="settings-phone-outbound-voice-field" hidden
+                  >Outbound voice
+                  <select id="settings-phone-outbound-voice"></select
+                ></label>
+                <div class="phone-line-surnames">
+                  <label
+                    >Marta surname
+                    <input
+                      id="settings-phone-marta-surname"
+                      type="text"
+                      maxlength="64"
+                      autocomplete="off"
+                      required
+                  /></label>
+                  <label
+                    >Kate surname
+                    <input
+                      id="settings-phone-kate-surname"
+                      type="text"
+                      maxlength="64"
+                      autocomplete="off"
+                      required
+                  /></label>
+                </div>
+                <div class="phone-line-field-group">
+                  <span class="phone-line-field-label">Owner phone numbers (E.164)</span>
+                  <ul
+                    id="settings-phone-owner-numbers"
+                    class="phone-number-list"
+                    aria-label="Owner phone numbers"
+                  ></ul>
+                  <div class="phone-number-add">
+                    <input
+                      id="settings-phone-owner-number-input"
+                      type="tel"
+                      inputmode="tel"
+                      placeholder="+34669910242"
+                      autocomplete="off"
+                      aria-label="Add owner E.164 phone number"
+                    />
+                    <button id="settings-phone-owner-number-add" class="button" type="button">
+                      Add
+                    </button>
+                  </div>
+                </div>
+                <div class="phone-line-field-group">
+                  <label for="settings-phone-passphrase">Owner spoken passphrase</label>
+                  <div class="phone-passphrase-row">
+                    <input
+                      id="settings-phone-passphrase"
+                      type="password"
+                      maxlength="128"
+                      autocomplete="new-password"
+                      placeholder="Set spoken passphrase"
+                    />
+                    <button
+                      id="settings-phone-passphrase-clear"
+                      class="button button--danger"
+                      type="button"
+                      hidden
+                    >
+                      Clear
+                    </button>
+                  </div>
+                </div>
+                <label class="phone-line-toggle">
+                  <span>Treat owner number as external caller (test mode)</span>
+                  <input
+                    id="settings-phone-test-bypass"
+                    type="checkbox"
+                    role="switch"
+                    aria-describedby="settings-phone-test-bypass-note"
+                  />
+                </label>
+                <div class="settings-note" id="settings-phone-test-bypass-note">
+                  When enabled, calls from your own numbers run through the external caller flow for
+                  live testing.
+                </div>
+                <label
+                  >PA Calendar name
+                  <input
+                    id="settings-phone-pa-calendar-name"
+                    type="text"
+                    maxlength="128"
+                    autocomplete="off"
+                    required
+                /></label>
+                <label
+                  >Answer ring delay (rings)
+                  <input
+                    id="settings-phone-ring-delay"
+                    type="number"
+                    min="0"
+                    max="10"
+                    step="1"
+                    required
+                /></label>
+                <div
+                  class="settings-note phone-line-section__note"
+                  id="settings-phone-line-note"
+                  role="status"
+                  aria-live="polite"
+                ></div>
+                <button
+                  class="button button--primary"
+                  id="save-phone-line-settings"
+                  data-glass-host="rose"
+                  type="submit"
+                >
+                  Save phone line
+                </button>
+              </form>
+            </section>
             <div id="chat-preferences"></div>
             <button class="settings-link" data-open-plugins type="button">
               <span>

@@ -139,6 +139,15 @@ import {
 import { windowKey, windowPicker } from "./window-picker.ts";
 import type { MacEligibleWindow } from "./mac-snapshot.ts";
 import { cameraSettingsForm } from "./camera-settings-form.ts";
+import {
+  phoneLinePersonasForPicker,
+  phoneLineSettingsForm,
+  privatePersonasForPicker,
+  resolvePhoneLinePickerSelection,
+  validateNewOwnerPhoneNumber,
+  type PhoneLineDraft,
+  type PhoneLinePersonaOption,
+} from "./phone-line-settings-form.ts";
 import { bindOwnerFaceEnrollment } from "./owner-enrollment.ts";
 import { learningStatusRefresher } from "./learning-status.ts";
 import {
@@ -359,6 +368,26 @@ const cameraSettingsFieldset = element<HTMLFieldSetElement>("#camera-settings-fo
 const cameraEnabledInput = element<HTMLInputElement>("#settings-camera-enabled");
 const cameraAffectEnabledInput = element<HTMLInputElement>("#settings-camera-affect-enabled");
 const cameraSettingsNote = element<HTMLElement>("#settings-camera-note");
+const phoneLineSection = element<HTMLElement>("#phone-line-settings-section");
+const phoneLineForm = element<HTMLFormElement>("#phone-line-settings-form");
+const phoneInboundPersonaSelect = element<HTMLSelectElement>("#settings-phone-inbound-persona");
+const phoneInboundVoiceField = element<HTMLElement>("#settings-phone-inbound-voice-field");
+const phoneInboundVoiceSelect = element<HTMLSelectElement>("#settings-phone-inbound-voice");
+const phoneOutboundPersonaSelect = element<HTMLSelectElement>("#settings-phone-outbound-persona");
+const phoneOutboundVoiceField = element<HTMLElement>("#settings-phone-outbound-voice-field");
+const phoneOutboundVoiceSelect = element<HTMLSelectElement>("#settings-phone-outbound-voice");
+const phoneMartaSurnameInput = element<HTMLInputElement>("#settings-phone-marta-surname");
+const phoneKateSurnameInput = element<HTMLInputElement>("#settings-phone-kate-surname");
+const phoneOwnerNumbersList = element<HTMLUListElement>("#settings-phone-owner-numbers");
+const phoneOwnerNumberInput = element<HTMLInputElement>("#settings-phone-owner-number-input");
+const phoneOwnerNumberAddButton = element<HTMLButtonElement>("#settings-phone-owner-number-add");
+const phonePassphraseInput = element<HTMLInputElement>("#settings-phone-passphrase");
+const phonePassphraseClearButton = element<HTMLButtonElement>("#settings-phone-passphrase-clear");
+const phoneTestBypassInput = element<HTMLInputElement>("#settings-phone-test-bypass");
+const phonePaCalendarNameInput = element<HTMLInputElement>("#settings-phone-pa-calendar-name");
+const phoneRingDelayInput = element<HTMLInputElement>("#settings-phone-ring-delay");
+const phoneLineNote = element<HTMLElement>("#settings-phone-line-note");
+const phoneLineSaveButton = element<HTMLButtonElement>("#save-phone-line-settings");
 const learningStatus = element<HTMLUListElement>("#learning-status");
 enhanceNativeSelects(document);
 const sessionList = element<HTMLElement>("#session-list");
@@ -464,11 +493,9 @@ let voiceNativeState = emptyVoiceNativeState();
 let voiceNativeSpeechEpoch = 0;
 let defaultsRevision = 0;
 let defaultsSettings: VoiceSettings | undefined;
-let settingsPersonas: Array<{
-  id: string;
-  displayName: string;
-  voices?: Array<{ id: string; label: string }>;
-}> = [];
+let settingsPersonas: PhoneLinePersonaOption[] = [];
+let phoneLineOwnerNumbers: string[] = [];
+let phoneLinePaCalendarId: string | null = null;
 /** The selected operator model's reasoning option id, when T3 describes one. */
 let reasoningOptionId: string | undefined;
 const desktopClientId = localStorage.getItem("overseer.desktop.clientId") ?? crypto.randomUUID();
@@ -708,6 +735,161 @@ function setActiveAssistantName(displayName?: string, personaId?: string) {
   taskInput.setAttribute("aria-label", `Message ${name}`);
   questionEyebrow.textContent = `${name} has a question`;
 }
+function syncPhoneLineVoiceSelect(
+  personaId: string,
+  voiceFieldElement: HTMLElement,
+  voiceSelectElement: HTMLSelectElement,
+  preferredVoice?: string | null,
+) {
+  const persona = settingsPersonas.find((item) => item.id === personaId);
+  const voices = persona?.voices;
+  voiceSelectElement.replaceChildren();
+  if (voices && voices.length > 1) {
+    for (const voice of voices) option(voiceSelectElement, voice.id, voice.label);
+    voiceSelectElement.value =
+      preferredVoice && voices.some((voice) => voice.id === preferredVoice)
+        ? preferredVoice
+        : voices[0]!.id;
+    voiceFieldElement.hidden = false;
+    voiceFieldElement.style.display = "";
+    refreshEnhancedSelect(voiceSelectElement);
+  } else {
+    voiceFieldElement.hidden = true;
+    voiceFieldElement.style.display = "none";
+  }
+}
+
+function populatePhoneLinePersonaSelect(selectElement: HTMLSelectElement, selectedId: string) {
+  const choices = phoneLinePersonasForPicker(settingsPersonas, selectedId);
+  selectElement.replaceChildren();
+  for (const persona of choices) {
+    option(selectElement, persona.id, `${persona.displayName} · r${persona.revision}`);
+  }
+  if (choices.length === 0) {
+    option(selectElement, selectedId, selectedId);
+  }
+  selectElement.value = selectedId;
+  refreshEnhancedSelect(selectElement);
+}
+
+function renderPhoneLineOwnerNumbers(disabled = false) {
+  phoneOwnerNumbersList.replaceChildren();
+  if (phoneLineOwnerNumbers.length === 0) {
+    const empty = document.createElement("li");
+    empty.className = "phone-number-item phone-number-item--empty";
+    empty.textContent = "No owner numbers configured.";
+    phoneOwnerNumbersList.append(empty);
+    return;
+  }
+  for (const number of phoneLineOwnerNumbers) {
+    const item = document.createElement("li");
+    item.className = "phone-number-item";
+    const code = document.createElement("code");
+    code.textContent = number;
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "button phone-number-remove";
+    remove.textContent = "Remove";
+    remove.disabled = disabled;
+    remove.setAttribute("aria-label", `Remove ${number}`);
+    remove.addEventListener("click", () => {
+      phoneLineOwnerNumbers = phoneLineOwnerNumbers.filter((phoneNumber) => phoneNumber !== number);
+      renderPhoneLineOwnerNumbers(false);
+    });
+    item.append(code, remove);
+    phoneOwnerNumbersList.append(item);
+  }
+}
+
+function readPhoneLineDraft(): PhoneLineDraft {
+  const parsedDelay = Number.parseInt(phoneRingDelayInput.value, 10);
+  return {
+    inboundPersonaId: phoneInboundPersonaSelect.value,
+    inboundVoice:
+      !phoneInboundVoiceField.hidden && phoneInboundVoiceSelect.value
+        ? phoneInboundVoiceSelect.value
+        : null,
+    outboundPersonaId: phoneOutboundPersonaSelect.value,
+    outboundVoice:
+      !phoneOutboundVoiceField.hidden && phoneOutboundVoiceSelect.value
+        ? phoneOutboundVoiceSelect.value
+        : null,
+    martaSurname: phoneMartaSurnameInput.value,
+    kateSurname: phoneKateSurnameInput.value,
+    ownerPhoneNumbers: [...phoneLineOwnerNumbers],
+    ownerNumberTestBypass: phoneTestBypassInput.checked,
+    paCalendarName: phonePaCalendarNameInput.value,
+    paCalendarId: phoneLinePaCalendarId,
+    answerRingDelay: Number.isNaN(parsedDelay) ? -1 : parsedDelay,
+    passphraseInput: phonePassphraseInput.value,
+  };
+}
+
+function setPhoneLineNote(text: string, isError = false) {
+  phoneLineNote.textContent = text;
+  phoneLineNote.dataset.error = isError ? "true" : "false";
+}
+
+function setPhoneLineBusy(busy: boolean) {
+  renderPhoneLineOwnerNumbers(busy);
+  for (const control of [
+    phoneInboundPersonaSelect,
+    phoneInboundVoiceSelect,
+    phoneOutboundPersonaSelect,
+    phoneOutboundVoiceSelect,
+    phoneMartaSurnameInput,
+    phoneKateSurnameInput,
+    phoneOwnerNumberInput,
+    phoneOwnerNumberAddButton,
+    phonePassphraseInput,
+    phonePassphraseClearButton,
+    phoneTestBypassInput,
+    phonePaCalendarNameInput,
+    phoneRingDelayInput,
+    phoneLineSaveButton,
+  ]) {
+    control.disabled = busy;
+  }
+}
+
+const phoneLineSettings = phoneLineSettingsForm({
+  get: () => window.overseer.settings.phoneLine(),
+  put: (body) => window.overseer.settings.updatePhoneLine(body),
+  render: (view) => {
+    const { setting, busy } = view;
+    phoneLineOwnerNumbers = [...setting.ownerPhoneNumbers];
+    phoneLinePaCalendarId = setting.paCalendarId;
+    populatePhoneLinePersonaSelect(phoneInboundPersonaSelect, setting.inboundPersonaId);
+    syncPhoneLineVoiceSelect(
+      setting.inboundPersonaId,
+      phoneInboundVoiceField,
+      phoneInboundVoiceSelect,
+      setting.inboundVoice,
+    );
+    populatePhoneLinePersonaSelect(phoneOutboundPersonaSelect, setting.outboundPersonaId);
+    syncPhoneLineVoiceSelect(
+      setting.outboundPersonaId,
+      phoneOutboundVoiceField,
+      phoneOutboundVoiceSelect,
+      setting.outboundVoice,
+    );
+    phoneMartaSurnameInput.value = setting.martaSurname;
+    phoneKateSurnameInput.value = setting.kateSurname;
+    phoneTestBypassInput.checked = setting.ownerNumberTestBypass;
+    phonePaCalendarNameInput.value = setting.paCalendarName;
+    phoneRingDelayInput.value = String(setting.answerRingDelay);
+    phonePassphraseInput.placeholder = view.passphrasePlaceholder;
+    phonePassphraseClearButton.hidden = !view.showClearPassphrase;
+    setPhoneLineBusy(busy);
+    phoneLineSection.hidden = false;
+  },
+  setBusy: setPhoneLineBusy,
+  note: setPhoneLineNote,
+  clearPassphraseInput: () => {
+    phonePassphraseInput.value = "";
+  },
+});
+
 const cameraSettings = cameraSettingsForm({
   get: () => window.overseer.settings.camera(),
   put: (body) => window.overseer.settings.updateCamera(body),
@@ -744,8 +926,42 @@ async function loadSettings() {
   defaultsSettings = defaults.settings;
   settingsPersonas = capabilities.personas;
   personaSelect.replaceChildren();
-  for (const persona of capabilities.personas)
+  for (const persona of privatePersonasForPicker(
+    capabilities.personas,
+    defaults.settings.persona_id,
+  ))
     option(personaSelect, persona.id, `${persona.displayName} · r${persona.revision}`);
+  const loadedPhoneLine = phoneLineSettings.current();
+  if (loadedPhoneLine) {
+    const inboundSelection = resolvePhoneLinePickerSelection(
+      phoneInboundPersonaSelect.value,
+      phoneInboundVoiceSelect.value,
+      Boolean(phoneInboundVoiceField.hidden),
+      loadedPhoneLine.inboundPersonaId,
+      loadedPhoneLine.inboundVoice,
+    );
+    populatePhoneLinePersonaSelect(phoneInboundPersonaSelect, inboundSelection.personaId);
+    syncPhoneLineVoiceSelect(
+      inboundSelection.personaId,
+      phoneInboundVoiceField,
+      phoneInboundVoiceSelect,
+      inboundSelection.voice,
+    );
+    const outboundSelection = resolvePhoneLinePickerSelection(
+      phoneOutboundPersonaSelect.value,
+      phoneOutboundVoiceSelect.value,
+      Boolean(phoneOutboundVoiceField.hidden),
+      loadedPhoneLine.outboundPersonaId,
+      loadedPhoneLine.outboundVoice,
+    );
+    populatePhoneLinePersonaSelect(phoneOutboundPersonaSelect, outboundSelection.personaId);
+    syncPhoneLineVoiceSelect(
+      outboundSelection.personaId,
+      phoneOutboundVoiceField,
+      phoneOutboundVoiceSelect,
+      outboundSelection.voice,
+    );
+  }
   modelSelect.replaceChildren();
   for (const model of capabilities.realtime.models.filter((modelEntry) => modelEntry.selectable))
     option(modelSelect, model.id, `${model.label} (${model.id})`);
@@ -768,6 +984,55 @@ async function loadSettings() {
   setSettingsStatus("");
 }
 personaSelect.addEventListener("change", () => syncVoiceOptions(personaSelect.value));
+phoneInboundPersonaSelect.addEventListener("change", () =>
+  syncPhoneLineVoiceSelect(
+    phoneInboundPersonaSelect.value,
+    phoneInboundVoiceField,
+    phoneInboundVoiceSelect,
+  ),
+);
+phoneOutboundPersonaSelect.addEventListener("change", () =>
+  syncPhoneLineVoiceSelect(
+    phoneOutboundPersonaSelect.value,
+    phoneOutboundVoiceField,
+    phoneOutboundVoiceSelect,
+  ),
+);
+phoneOwnerNumberAddButton.addEventListener("click", () => {
+  const checked = validateNewOwnerPhoneNumber(phoneOwnerNumberInput.value, phoneLineOwnerNumbers);
+  if (!checked.ok) {
+    setPhoneLineNote(checked.reason, true);
+    return;
+  }
+  phoneLineOwnerNumbers = checked.next;
+  phoneOwnerNumberInput.value = "";
+  renderPhoneLineOwnerNumbers(false);
+  setPhoneLineNote("", false);
+});
+phoneOwnerNumberInput.addEventListener("keydown", (event) => {
+  if (event.key !== "Enter") return;
+  event.preventDefault();
+  phoneOwnerNumberAddButton.click();
+});
+phonePassphraseClearButton.addEventListener("click", () => {
+  void phoneLineSettings.clearPassphrase(readPhoneLineDraft()).catch((error) => {
+    setPhoneLineNote(
+      `Error: ${error instanceof Error ? error.message : "failed to clear passphrase"}`,
+      true,
+    );
+    showError(error);
+  });
+});
+phoneLineForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  void phoneLineSettings.save(readPhoneLineDraft()).catch((error) => {
+    setPhoneLineNote(
+      `Error: ${error instanceof Error ? error.message : "phone line settings update failed"}`,
+      true,
+    );
+    showError(error);
+  });
+});
 function setServiceStatus(online: boolean) {
   // Reconcile reminders acknowledged elsewhere while this client could not reach the daemon.
   if (online && statusLabel.dataset.online !== "true") reminderStrip.refresh();
@@ -3445,6 +3710,15 @@ const refreshCameraSettings = () =>
   cameraSettings.load().catch((error) => {
     cameraSettingsNote.textContent = `Unavailable: ${error instanceof Error ? error.message : "camera settings request failed"}`;
   });
+const refreshPhoneLineSettings = () =>
+  phoneLineSettings.load().catch((error) => {
+    setPhoneLineNote(
+      `Unavailable: ${error instanceof Error ? error.message : "phone line settings request failed"}`,
+      true,
+    );
+    if (!phoneLineSettings.current()) setPhoneLineBusy(true);
+    phoneLineSection.hidden = false;
+  });
 const refreshDefaultsSettings = () =>
   loadSettings().catch((error) => {
     setSettingsStatus(
@@ -3452,6 +3726,7 @@ const refreshDefaultsSettings = () =>
     );
   });
 void refreshCameraSettings();
+void refreshPhoneLineSettings();
 void ownerFace.load();
 const refreshLearningStatus = learningStatusRefresher({
   load: () => window.overseer.settings.learningStatus(),
@@ -3467,6 +3742,7 @@ document.addEventListener("overseer-panel-change", (event) => {
   if ((event as CustomEvent<string>).detail !== "settings") return;
   void refreshDefaultsSettings();
   void refreshCameraSettings();
+  void refreshPhoneLineSettings();
   void ownerFace.load();
   void refreshLearningStatus();
 });

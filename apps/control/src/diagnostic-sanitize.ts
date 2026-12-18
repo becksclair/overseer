@@ -13,7 +13,7 @@ const EVENT_VALUES = 50_000;
 const MAX_DEPTH = 24;
 
 const sensitiveKey =
-  /^(?:(?:proxy[-_]?)?authorization|(?:set[-_]?)?cookies?|ticket|pairing[-_]?code|blendshapes|owner[-_]?embedding|observable[-_]?cues|facial[-_]?cues|cue[-_]?text|perceived[-_]?state|[\w-]*(?:(?:api|access|private)[-_]?key|password|passwd|secret|credentials?|capability|sdp|token))$/iu;
+  /^(?:(?:proxy[-_]?)?authorization|(?:set[-_]?)?cookies?|ticket|pairing[-_]?code|blendshapes|owner[-_]?embedding|observable[-_]?cues|facial[-_]?cues|cue[-_]?text|perceived[-_]?state|[\w-]*(?:(?:api|access|private)[-_]?key|password|passwd|passphrase|secret|credentials?|capability|sdp|token))$/iu;
 
 const credentialShapes: [RegExp, string][] = [
   [/\bBearer\s+[\w.~+/=-]{8,}/giu, "Bearer [redacted]"],
@@ -30,7 +30,7 @@ const credentialShapes: [RegExp, string][] = [
   // What a browser or a terminal shows: addresses, headers and assignments that name a secret.
   [/(\b[a-z][\w+.-]{0,30}:\/\/)[^\s/@"'`]{1,512}@/giu, "$1[redacted]@"],
   [
-    /([?&#](?:[\w-]{0,64}(?:token|secret|password|passwd|signature|credential|key|auth)|code|sig)=)[^&#\s"'`<>]+/giu,
+    /([?&#](?:[\w-]{0,64}(?:token|secret|password|passwd|passphrase|signature|credential|key|auth)|code|sig)=)[^&#\s"'`<>]+/giu,
     "$1[redacted]",
   ],
   [
@@ -38,7 +38,7 @@ const credentialShapes: [RegExp, string][] = [
     "$1$2[redacted]",
   ],
   [
-    /\b([\w-]{0,64}(?:password|passwd|secret|token|(?:api|access|private)[-_]?key|credentials?)["']?[ \t]*[=:][ \t]*)(?:"[^"\r\n]+"|'[^'\r\n]+'|[^\s"',;&]+)/giu,
+    /\b([\w-]{0,64}(?:password|passwd|passphrase|secret|token|(?:api|access|private)[-_]?key|credentials?)["']?[ \t]*[=:][ \t]*)(?:"[^"\r\n]+"|'[^'\r\n]+'|[^\s"',;&]+)/giu,
     "$1[redacted]",
   ],
   [/\bop:\/\/[^\s"'`]+/gu, "[redacted op reference]"],

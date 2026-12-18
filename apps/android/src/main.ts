@@ -94,8 +94,14 @@ import {
   type ClientDelivery,
   type ClientDeliveryControlClientMessage,
   type GeminiControlServerMessage,
+  type PhoneLineSettings,
+  type PhoneLineSettingsUpdate,
   type Provider,
 } from "@overseer/protocol";
+import {
+  androidPrivatePersonasForPicker,
+  renderAndroidPhoneLineSettings,
+} from "./phone-line-settings.ts";
 import { contextSnapshotToGeminiTurns } from "@overseer/provider-gemini";
 import { AndroidVoiceLifecycle } from "./voice-lifecycle.ts";
 import {
@@ -200,6 +206,8 @@ type NativeBridge = {
     expectedRevision: number;
     settings: VoiceSettings;
   }): Promise<DefaultSettingsRecord>;
+  getPhoneLineSettings(): Promise<PhoneLineSettings>;
+  putPhoneLineSettings(options: PhoneLineSettingsUpdate): Promise<PhoneLineSettings>;
   connectControl(options: {
     mode: "start" | "resume";
     sessionId: string;
@@ -3214,15 +3222,16 @@ async function loadSettings() {
     form.className = "settings-form";
     const model = document.createElement("select");
     const persona = document.createElement("select");
-    capabilities.personas.forEach((item) =>
-      persona.add(
-        new Option(
-          `${item.displayName} · r${item.revision}`,
-          item.id,
-          item.id === defaults.settings.persona_id,
-          item.id === defaults.settings.persona_id,
+    androidPrivatePersonasForPicker(capabilities.personas, defaults.settings.persona_id).forEach(
+      (item) =>
+        persona.add(
+          new Option(
+            `${item.displayName} · r${item.revision}`,
+            item.id,
+            item.id === defaults.settings.persona_id,
+            item.id === defaults.settings.persona_id,
+          ),
         ),
-      ),
     );
     const voiceSelect = document.createElement("select");
     const voiceField = labelled("Voice", voiceSelect);
@@ -3352,6 +3361,15 @@ async function loadSettings() {
     root.append(form);
   };
   render();
+  const phoneLineRoot = $("#phone-line-settings");
+  const phoneLineResult = $("#phone-line-settings-result");
+  await renderAndroidPhoneLineSettings({
+    root: phoneLineRoot,
+    resultOutput: phoneLineResult,
+    personas: capabilities.personas,
+    get: () => Native.getPhoneLineSettings(),
+    put: (body) => Native.putPhoneLineSettings(body),
+  });
   if (!thread.identity && voiceCall.phase === "idle")
     setActiveAssistantName(personaName(defaults.settings.persona_id));
 }

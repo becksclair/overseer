@@ -11,6 +11,7 @@ import { createHash } from "node:crypto";
 import { latestSessionOwner } from "./ledger-projections.ts";
 import { Ledger, SessionAuthorizationError, type EventDraft } from "./ledger.ts";
 import type { CameraSettingsRecord } from "./camera-settings.ts";
+import { PhoneLinePassphraseStore, validatePhoneLinePassphrase } from "./phone-line-passphrase.ts";
 import type { OperatorDriver } from "./operator-drivers.ts";
 import { hindsightToolNames, type HindsightIntegration } from "./hindsight-capture.ts";
 import { fastmailReadToolName, type FastmailReadBinding } from "./fastmail-read.ts";
@@ -36,6 +37,8 @@ import type {
   BrainCapabilities,
   CameraSettings,
   CameraSettingsUpdate,
+  PhoneLineSettings,
+  PhoneLineSettingsUpdate,
   CommandEnvelope,
   ClientDeliveryEnqueue,
   EventEnvelope,
@@ -141,7 +144,7 @@ import {
 import { PlaceBookmarkStore, formatPlaceRecall } from "./place-bookmarks.ts";
 import type { DisplayAssetRoots } from "./display-assets.ts";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { rm } from "node:fs/promises";
 import {
   androidEnrollmentExchangeSchema,
@@ -164,6 +167,8 @@ import {
   settingsCapabilitiesSchema,
   operatorModelChoiceSchema,
   cameraSettingsUpdateSchema,
+  phoneLineSettingsSchema,
+  phoneLineSettingsUpdateSchema,
   problemReportRequestSchema,
   MAX_ATTACHMENT_TOTAL_BYTES,
   draftMessageSchema,
@@ -348,6 +353,10 @@ export type ControlServiceOptions = {
   plugins?: PluginManager;
   /** Dual-auth 1Password secret plane (`@1password/sdk@0.6.0`). */
   onePassword?: OnePasswordSecretPlane;
+  /** Encrypted-at-rest Phone Line spoken owner passphrase store. */
+  phoneLinePassphrase?: PhoneLinePassphraseStore;
+  /** Optional state directory for daemon-owned encrypted files when using an in-memory ledger. */
+  stateDirectory?: string;
   /** Called when 1Password settings or credentials change so active secret-backed transports can reset. */
   onOnePasswordSettingsChanged?: () => void | Promise<void>;
   /** Mark a voice session + generation excluded from Hindsight capture after secret resolution. */
@@ -859,6 +868,17 @@ export function createControlService(options: ControlServiceOptions = {}) {
     (temporaryAttachmentRoot
       ? join(tmpdir(), `overseer-attachments-${process.pid}-${crypto.randomUUID()}`)
       : `${databasePath}.attachments`);
+  const temporaryPhoneLineStateDir =
+    !options.phoneLinePassphrase &&
+    !options.stateDirectory &&
+    (!databasePath || databasePath === ":memory:")
+      ? join(tmpdir(), `overseer-phone-line-${process.pid}-${crypto.randomUUID()}`)
+      : undefined;
+  const phoneLinePassphrase =
+    options.phoneLinePassphrase ??
+    new PhoneLinePassphraseStore(
+      options.stateDirectory ?? temporaryPhoneLineStateDir ?? dirname(databasePath),
+    );
   const attachments = new AttachmentStore(attachmentRoot, ledger, options.displayAssetRoots);
   const snapshots = options.snapshots ?? new SnapshotStore({ maxPerSession: 3 });
   /** Per-session/epoch clear fence preventing delayed pre-Clear uploads from overwriting or deleting newer captures. */
@@ -2781,6 +2801,73 @@ export function createControlService(options: ControlServiceOptions = {}) {
               safeMessage(error),
               code === "revision_conflict" ? 409 : 400,
               code === "revision_conflict" ? setting(ledger.cameraSettings()) : undefined,
+            );
+          }
+        }
+      }
+      if (url.pathname === "/v1/settings/phone-line") {
+        const snapshot = async (record = ledger.phoneLineSettings()): Promise<PhoneLineSettings> =>
+          phoneLineSettingsSchema.parse({
+            ...record,
+            hasOwnerPassphrase: await phoneLinePassphrase.hasPassphrase(),
+          });
+        if (request.method === "GET") {
+          try {
+            return json(await snapshot());
+          } catch (error) {
+            return requestFailure(error, "unavailable", 503);
+          }
+        }
+        if (request.method === "PUT") {
+          let update: PhoneLineSettingsUpdate;
+          try {
+            update = phoneLineSettingsUpdateSchema.parse(
+              JSON.parse(await readBoundedRequestBody(request, 8_192)),
+            );
+            if (typeof update.ownerPassphrase === "string") {
+              validatePhoneLinePassphrase(update.ownerPassphrase);
+            }
+          } catch {
+            return settingsErrorResponse("invalid_request", "Invalid phone line setting", 400);
+          }
+          const { expectedRevision, ownerPassphrase, ...settingsWrite } = update;
+          let previous;
+          let saved;
+          try {
+            previous = ledger.phoneLineSettings();
+            saved = ledger.setPhoneLineSettings(expectedRevision, settingsWrite);
+          } catch (error) {
+            if (busy(error)) return ledgerBusy();
+            const code = errorCode(error);
+            if (code === "revision_conflict") {
+              let currentSnapshot: PhoneLineSettings | undefined;
+              try {
+                currentSnapshot = await snapshot();
+              } catch (snapshotError) {
+                options.onError?.(snapshotError);
+              }
+              return settingsErrorResponse(code, safeMessage(error), 409, currentSnapshot);
+            }
+            return settingsErrorResponse("invalid_request", safeMessage(error), 400);
+          }
+          try {
+            if (ownerPassphrase === null) {
+              await phoneLinePassphrase.clearPassphrase();
+            } else if (typeof ownerPassphrase === "string") {
+              await phoneLinePassphrase.setPassphrase(ownerPassphrase);
+            }
+            return json(await snapshot(saved));
+          } catch (error) {
+            try {
+              ledger.restorePhoneLineSettings(saved.revision, previous);
+            } catch (rollbackError) {
+              options.onError?.(rollbackError);
+            }
+            options.onError?.(error);
+            return settingsErrorResponse(
+              "unavailable",
+              "Unable to persist phone line passphrase",
+              503,
             );
           }
         }
@@ -4901,6 +4988,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
       await attachments.close();
       if (ownsLedger) ledger.close();
       if (temporaryAttachmentRoot) await rm(attachmentRoot, { recursive: true, force: true });
+      if (temporaryPhoneLineStateDir)
+        await rm(temporaryPhoneLineStateDir, { recursive: true, force: true });
     },
   };
 }

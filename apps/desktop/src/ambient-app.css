@@ -1637,6 +1637,130 @@ select {
   color: var(--t3-danger-foreground);
 }
 
+/* Phone Line settings card in Voice settings. */
+.phone-line-section {
+  display: grid;
+  gap: 0.55rem;
+  border: 1px solid var(--t3-border);
+  border-radius: var(--ui-radius);
+  padding: 0.75rem 0.85rem;
+  background: var(--t3-grouped-card);
+}
+
+.phone-line-section__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.phone-line-section__header h3 {
+  margin: 0;
+  color: var(--t3-foreground);
+  font-size: 0.84rem;
+  font-weight: 600;
+}
+
+.phone-line-form {
+  margin-top: 0.2rem;
+  gap: 0.7rem;
+}
+
+.phone-line-surnames {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.6rem;
+}
+
+.phone-line-field-group {
+  display: grid;
+  gap: 0.35rem;
+}
+
+.phone-line-field-label {
+  color: var(--t3-foreground);
+  font-size: 0.8rem;
+  font-weight: 500;
+}
+
+.phone-number-list {
+  display: grid;
+  gap: 0.35rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.phone-number-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  border: 1px solid var(--t3-border);
+  border-radius: 0.55rem;
+  padding: 0.35rem 0.55rem;
+  background: var(--t3-card);
+  color: var(--t3-foreground);
+  font-size: 0.78rem;
+}
+
+.phone-number-item--empty {
+  color: var(--t3-foreground-secondary);
+}
+
+.phone-number-item code {
+  font-family: var(--t3-font-mono, ui-monospace, SFMono-Regular, monospace);
+  font-size: 0.78rem;
+}
+
+.phone-number-remove {
+  min-height: 1.7rem;
+  padding: 0.15rem 0.55rem;
+  font-size: 0.74rem;
+}
+
+.phone-number-add,
+.phone-passphrase-row {
+  display: flex;
+  align-items: stretch;
+  gap: 0.45rem;
+}
+
+.phone-number-add input,
+.phone-passphrase-row input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.phone-line-toggle {
+  display: flex !important;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem;
+  border: 1px solid color-mix(in srgb, var(--t3-primary) 34%, var(--t3-border));
+  border-radius: 0.65rem;
+  padding: 0.55rem 0.7rem;
+  background: color-mix(in srgb, var(--t3-primary) 10%, var(--t3-card));
+  color: var(--t3-foreground);
+}
+
+.phone-line-toggle input[type="checkbox"] {
+  flex: 0 0 auto;
+  width: auto;
+  min-height: auto;
+  accent-color: var(--t3-primary);
+}
+
+.phone-line-section__note[data-error="true"] {
+  color: var(--t3-danger-foreground);
+}
+
+.phone-line-section .button:focus-visible,
+.phone-line-section input:focus-visible {
+  outline: 3px solid var(--t3-focus);
+  outline-offset: 2px;
+}
+
 .owner-face-section__actions {
   display: flex;
   flex-wrap: wrap;
@@ -1774,6 +1898,7 @@ select {
 
 @media (prefers-contrast: more) {
   .owner-face-section,
+  .phone-line-section,
   .owner-face-dialog__stage {
     border: 2px solid var(--t3-foreground);
   }
@@ -1784,6 +1909,9 @@ select {
 
 @media (forced-colors: active) {
   .owner-face-section,
+  .phone-line-section,
+  .phone-line-toggle,
+  .phone-number-item,
   .owner-face-badge,
   .owner-face-dialog__stage {
     border: 1px solid CanvasText;

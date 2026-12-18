@@ -151,6 +151,8 @@ interface Window {
       learningStatus(): Promise<import("./learning-status.ts").LearningStatusResult>;
       camera(): Promise<SettingsResponse>;
       updateCamera(body: unknown): Promise<SettingsResponse>;
+      phoneLine(): Promise<SettingsResponse>;
+      updatePhoneLine(body: unknown): Promise<SettingsResponse>;
     };
     devices: {
       issueEnrollment(): Promise<SettingsResponse>;

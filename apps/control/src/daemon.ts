@@ -32,6 +32,7 @@ import { NodeReplWorkerPool } from "./node-repl-worker.ts";
 import { WorkGraphProjector, type WorkGraphCodingThreadStatus } from "./work-graph.ts";
 import { PluginManager } from "./plugin-manager.ts";
 import { OnePasswordSecretPlane } from "./onepassword-secrets.ts";
+import { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import { PortableMcpPool } from "./portable-mcp-pool.ts";
 import { LEARNING_EXECUTOR } from "./learning-executor.ts";
@@ -675,6 +676,7 @@ async function startDaemon(
   await onePassword.loadConfig().catch((error: unknown) => {
     console.error("1Password configuration", errorMessage(error));
   });
+  const phoneLinePassphrase = new PhoneLinePassphraseStore(dirname(ledgerPath));
   const pluginStateDir = join(dirname(ledgerPath), "plugin-state");
   const pluginGrants = new PortableMcpGrants(ledger.database);
   const pluginMcpPool = new PortableMcpPool({
@@ -1135,6 +1137,7 @@ async function startDaemon(
     workGraph,
     plugins: pluginManager,
     onePassword,
+    phoneLinePassphrase,
     onOnePasswordSettingsChanged: async () => {
       await brainSubagents.closeAllPluginSubagents();
       await pluginMcpPool.evictAll();
