@@ -128,6 +128,16 @@ enum DeviceAPI {
       path = "/v1/settings/defaults"
       if call.methodName == "patchDefaultSettings" { method = "PATCH" }
     case "listPlugins": path = "/v1/plugins"
+    case "getUsage":
+      if let month = call.getString("month"), !month.isEmpty {
+        guard month.range(of: "\\A\\d{4}-(0[1-9]|1[0-2])\\z", options: .regularExpression) != nil
+        else {
+          throw DeviceError("Invalid usage month")
+        }
+        path = "/v1/usage?month=" + (try component(month))
+      } else {
+        path = "/v1/usage"
+      }
     case "installPlugin":
       path = "/v1/plugins/install"
       method = "POST"

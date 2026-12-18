@@ -146,7 +146,7 @@ final class DevicePlugin: CAPPlugin, CAPBridgedPlugin {
     "createGeminiEphemeralToken", "uploadChatAttachment",
     "listPlugins", "installPlugin", "uninstallPlugin", "setPluginEnabled", "setPluginPermission",
     "startPluginOAuth", "disconnectPluginOAuth", "upsertPluginMarketplace",
-    "removePluginMarketplace", "refreshPluginMarketplace", "openExternalUrl",
+    "removePluginMarketplace", "refreshPluginMarketplace", "openExternalUrl", "getUsage",
   ])
   weak var audio: CallAudio?
   @MainActor var foreground = true
@@ -348,6 +348,7 @@ final class DevicePlugin: CAPPlugin, CAPBridgedPlugin {
   @objc func upsertPluginMarketplace(_ call: CAPPluginCall) { execute(call) }
   @objc func removePluginMarketplace(_ call: CAPPluginCall) { execute(call) }
   @objc func refreshPluginMarketplace(_ call: CAPPluginCall) { execute(call) }
+  @objc func getUsage(_ call: CAPPluginCall) { execute(call) }
 
   @objc func openExternalUrl(_ call: CAPPluginCall) {
     Task { @MainActor in

@@ -16,6 +16,7 @@ import type {
 } from "@overseer/protocol";
 import {
   actionApprovalControlMessageSchema,
+  callCostUpdatedControlMessageSchema,
   draftCardControlMessageSchema,
   reminderPauseControlMessageSchema,
   reminderCreateControlMessageSchema,
@@ -2074,6 +2075,9 @@ window.overseer.control.onMessage((raw) => {
     } else if (message.type === "session.plan") {
       const parsed = sessionPlanControlMessageSchema.parse(message);
       planChecklist.updatePlan(parsed.sessionId, parsed.plan);
+    } else if (message.type === "CallCostUpdated") {
+      const parsed = callCostUpdatedControlMessageSchema.parse(message);
+      document.dispatchEvent(new CustomEvent("overseer-usage-updated", { detail: parsed }));
     } else if (message.type === "event") handleControlEvent(message.event as EventEnvelope);
     else if (message.type === "error") {
       const error = message.error as { message?: string } | undefined;

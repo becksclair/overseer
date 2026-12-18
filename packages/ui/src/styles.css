@@ -4,6 +4,7 @@
 @import "./btw-drawer.css";
 @import "./editable-table-card.css";
 @import "./plan-checklist-panel.css";
+@import "./usage-panel.css";
 
 .action-approval-card {
   display: grid;

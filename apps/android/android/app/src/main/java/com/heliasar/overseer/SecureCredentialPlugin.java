@@ -1209,6 +1209,20 @@ public class SecureCredentialPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void getUsage(PluginCall call) {
+        String month = call.getString("month");
+        if (month != null && !month.isEmpty()) {
+            if (!month.matches("^\\d{4}-(0[1-9]|1[0-2])$")) {
+                call.reject("Invalid usage month", "INVALID_ARGUMENT");
+                return;
+            }
+            runPluginHttp(call, "/v1/usage?month=" + encodePathComponent(month), "GET", null);
+            return;
+        }
+        runPluginHttp(call, "/v1/usage", "GET", null);
+    }
+
+    @PluginMethod
     public void createOpenAiCall(PluginCall call) {
         String sessionId = call.getString("sessionId");
         Integer epoch = call.getInt("connectionEpoch");

@@ -105,6 +105,7 @@ test("inspect tools return grounded JSON and reject extra or invalid arguments",
     "inspect_affect_history",
     "inspect_spatial_history",
     "inspect_subagents",
+    "inspect_usage_cost",
     "inspect_session_state",
     "replay_tool",
   ]);
