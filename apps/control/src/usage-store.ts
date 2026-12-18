@@ -367,10 +367,8 @@ export class UsageStore {
     const cacheWriteTokens = clampCount(input.cacheWriteTokens);
     const outputTokens = clampCount(input.outputTokens);
     const reasoningTokens = clampCount(input.reasoningTokens);
-    const totalTokens =
-      input.totalTokens !== undefined && Number.isFinite(input.totalTokens)
-        ? clampCount(input.totalTokens)
-        : inputTokens + cachedInputTokens + cacheWriteTokens + outputTokens;
+    const componentTokens = inputTokens + cachedInputTokens + cacheWriteTokens + outputTokens;
+    const totalTokens = Math.max(clampCount(input.totalTokens), componentTokens);
 
     const priced = priceLlmUsage({
       provider: input.provider,

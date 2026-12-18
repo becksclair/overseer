@@ -277,7 +277,12 @@ function resolveVoicePrice(provider: string, model: string): VoicePriceEntry {
       entry.provider === normalizedProvider && matchesModel(normalizedModel, entry.modelMatch),
   );
   if (match) return match;
-  return VOICE_PRICES[0]!;
+  return voiceEntry({
+    provider: normalizedProvider,
+    modelMatch: normalizedModel || "*",
+    activePerMinuteUsd: 0,
+    standbyPerMinuteUsd: 0,
+  });
 }
 
 export function priceVoiceUsage(input: {

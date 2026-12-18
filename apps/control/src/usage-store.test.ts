@@ -536,6 +536,37 @@ test("clamps negative and NaN token counts to zero", () => {
     outputTokens: Number.NaN,
   });
   expect(priced.costUsd).toBe(0);
+
+  // Unknown voice provider/model prices at $0 instead of inheriting gpt-live-1.1 rates.
+  const unknownVoice = priceVoiceUsage({
+    provider: "gemini",
+    model: "gemini-live-future",
+    activeSeconds: 120,
+    pausedSeconds: 60,
+  });
+  expect(unknownVoice.costUsd).toBe(0);
+  expect(unknownVoice.activeCostUsd).toBe(0);
+  expect(unknownVoice.standbyCostUsd).toBe(0);
+});
+
+test("recordLlmUsage never undercounts totalTokens when caller passes 0 alongside component tokens", () => {
+  using ctx = withStore();
+  const recorded = ctx.store.recordLlmUsage({
+    voiceSessionId: "vs-partial",
+    surface: "brain",
+    provider: "openai-codex",
+    model: "gpt-6.1-terra",
+    inputTokens: 1_200,
+    cachedInputTokens: 800,
+    outputTokens: 300,
+    totalTokens: 0,
+    aborted: true,
+    createdAt: "2026-12-17T10:00:00.000Z",
+  });
+  expect(recorded.totalTokens).toBe(2_300);
+  const rollup = ctx.store.callRollup("vs-partial");
+  expect(rollup.totalTokens).toBe(2_300);
+  expect(rollup.subscriptionTokens).toBe(2_300);
 });
 
 test("prices seconds-only voice ticks as active seconds and resolves Brain thread session IDs", () => {

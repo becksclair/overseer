@@ -197,3 +197,73 @@ test("Analysis Mode inspect_usage_cost reports call and monthly rollups and reje
     ledger.close();
   }
 });
+
+test("/v1/sessions/:id/usage enforces device session authorization while keeping /v1/usage readable", async () => {
+  const ledger = new Ledger(":memory:");
+  const deviceA = "11111111-1111-4111-8111-111111111111";
+  const deviceB = "22222222-2222-4222-8222-222222222222";
+  const tokenA = "device-a-token";
+  const service = createControlService({
+    ledger,
+    port: 0,
+    authenticate: (request) => {
+      const auth = request.headers.get("authorization");
+      if (auth === `Bearer ${ADMIN_TOKEN}`) return { kind: "admin" };
+      if (auth === `Bearer ${tokenA}`) return { kind: "device", deviceId: deviceA };
+      return false;
+    },
+  });
+  const baseUrl = `http://127.0.0.1:${service.port}`;
+  const adminHeaders = { Authorization: `Bearer ${ADMIN_TOKEN}` };
+  const deviceAHeaders = { Authorization: `Bearer ${tokenA}` };
+
+  try {
+    ledger.startSessionConnection("desktop-sess", "openai", "desktop");
+    ledger.startSessionConnection("device-a-sess", "openai", "android", undefined, deviceA);
+    ledger.startSessionConnection("device-b-sess", "openai", "android", undefined, deviceB);
+    ledger.usage.recordLlmUsage({
+      voiceSessionId: "device-a-sess",
+      surface: "brain",
+      provider: "fireworks",
+      model: "deepseek-v4p1-flash-1214",
+      inputTokens: 100_000,
+      outputTokens: 10_000,
+      createdAt: "2026-12-17T10:00:00.000Z",
+    });
+
+    // Enrolled device can read monthly summary and its own session usage.
+    expect(
+      (await fetch(`${baseUrl}/v1/usage?month=2026-12`, { headers: deviceAHeaders })).status,
+    ).toBe(200);
+    const ownRes = await fetch(`${baseUrl}/v1/sessions/device-a-sess/usage`, {
+      headers: deviceAHeaders,
+    });
+    expect(ownRes.status).toBe(200);
+    expect(callUsageRollupSchema.parse(await ownRes.json()).voiceSessionId).toBe("device-a-sess");
+
+    // Enrolled device is forbidden from desktop, other-device, and unknown/deleted sessions.
+    expect(
+      (await fetch(`${baseUrl}/v1/sessions/desktop-sess/usage`, { headers: deviceAHeaders }))
+        .status,
+    ).toBe(403);
+    expect(
+      (await fetch(`${baseUrl}/v1/sessions/device-b-sess/usage`, { headers: deviceAHeaders }))
+        .status,
+    ).toBe(403);
+    expect(
+      (await fetch(`${baseUrl}/v1/sessions/unknown-sess/usage`, { headers: deviceAHeaders }))
+        .status,
+    ).toBe(403);
+
+    // Admin retains access to all sessions.
+    expect(
+      (await fetch(`${baseUrl}/v1/sessions/desktop-sess/usage`, { headers: adminHeaders })).status,
+    ).toBe(200);
+    expect(
+      (await fetch(`${baseUrl}/v1/sessions/device-b-sess/usage`, { headers: adminHeaders })).status,
+    ).toBe(200);
+  } finally {
+    await service.close();
+    ledger.close();
+  }
+});

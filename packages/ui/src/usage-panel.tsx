@@ -61,9 +61,9 @@ export function UsagePanel({ active, onBack, api, initialSnapshot, className }: 
   activeRef.current = active;
 
   const refreshUsage = useCallback(
-    async (month?: string) => {
+    async (month?: string, options?: { background?: boolean }) => {
       const seq = ++loadSequence.current;
-      setLoading(true);
+      if (!options?.background) setLoading(true);
       try {
         const next = await api.getMonthly(month);
         if (!activeRef.current || seq !== loadSequence.current) return;
@@ -74,7 +74,8 @@ export function UsagePanel({ active, onBack, api, initialSnapshot, className }: 
         if (!activeRef.current || seq !== loadSequence.current) return;
         setLoadError(cause instanceof Error ? cause.message : "Could not load usage and cost.");
       } finally {
-        if (activeRef.current && seq === loadSequence.current) setLoading(false);
+        if (!options?.background && activeRef.current && seq === loadSequence.current)
+          setLoading(false);
       }
     },
     [api],
@@ -87,14 +88,27 @@ export function UsagePanel({ active, onBack, api, initialSnapshot, className }: 
       setLoadError(undefined);
       return;
     }
-    void refreshUsage();
+    const month = currentMonth();
+    setSelectedMonth(month);
+    void refreshUsage(month);
   }, [active, refreshUsage]);
 
   useEffect(() => {
     if (!active || !api.subscribeUpdated) return;
-    return api.subscribeUpdated(() => {
-      void refreshUsage(selectedMonth || undefined);
+    if (selectedMonth !== currentMonth()) return;
+    let debounceTimer: ReturnType<typeof setTimeout> | undefined;
+    const unsubscribe = api.subscribeUpdated(() => {
+      if (selectedMonth !== currentMonth()) return;
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => {
+        debounceTimer = undefined;
+        void refreshUsage(selectedMonth, { background: true });
+      }, 300);
     });
+    return () => {
+      if (debounceTimer) clearTimeout(debounceTimer);
+      unsubscribe();
+    };
   }, [active, api, refreshUsage, selectedMonth]);
 
   const availableMonths = snapshot?.availableMonths ?? [];
@@ -281,11 +295,21 @@ export function UsagePanel({ active, onBack, api, initialSnapshot, className }: 
                         </strong>
                       </div>
                       <div className="usage-surface__meta">
-                        {row.summary.calls} {row.summary.calls === 1 ? "call" : "calls"} ·{" "}
-                        {formatTokens(row.summary.totalTokens)}
-                        {row.summary.subscriptionTokens > 0
-                          ? ` · ${formatTokens(row.summary.subscriptionTokens)} subscription`
-                          : ""}
+                        {row.id === "voice" ? (
+                          <>
+                            {snapshot.callCount} {snapshot.callCount === 1 ? "call" : "calls"} ·{" "}
+                            {formatMinutes(snapshot.voiceActiveSeconds)} active ·{" "}
+                            {formatMinutes(snapshot.voicePausedSeconds)} standby
+                          </>
+                        ) : (
+                          <>
+                            {row.summary.calls} {row.summary.calls === 1 ? "call" : "calls"} ·{" "}
+                            {formatTokens(row.summary.totalTokens)}
+                            {row.summary.subscriptionTokens > 0
+                              ? ` · ${formatTokens(row.summary.subscriptionTokens)} subscription`
+                              : ""}
+                          </>
+                        )}
                       </div>
                       <div
                         className="usage-meter"
@@ -321,11 +345,21 @@ export function UsagePanel({ active, onBack, api, initialSnapshot, className }: 
                         <th scope="col">Provider</th>
                         <th scope="col">Model</th>
                         <th scope="col">Billing</th>
-                        <th scope="col">Calls</th>
-                        <th scope="col">Input</th>
-                        <th scope="col">Cached</th>
-                        <th scope="col">Output</th>
-                        <th scope="col">Cost</th>
+                        <th scope="col" className="usage-table__num">
+                          Calls
+                        </th>
+                        <th scope="col" className="usage-table__num">
+                          Input
+                        </th>
+                        <th scope="col" className="usage-table__num">
+                          Cached
+                        </th>
+                        <th scope="col" className="usage-table__num">
+                          Output
+                        </th>
+                        <th scope="col" className="usage-table__num">
+                          Cost
+                        </th>
                       </tr>
                     </thead>
                     <tbody>

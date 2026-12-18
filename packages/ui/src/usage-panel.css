@@ -242,7 +242,7 @@
   border-top: 1px solid var(--t3-border-subtle);
 }
 
-.usage-table__num {
+.usage-table .usage-table__num {
   font-variant-numeric: tabular-nums;
   text-align: right;
 }

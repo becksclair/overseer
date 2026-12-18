@@ -2765,6 +2765,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
           return errorResponse("invalid_request", "Invalid session ID", 400);
         }
         if (!sessionId) return errorResponse("invalid_request", "Invalid session ID", 400);
+        if (authenticated.kind === "device") {
+          try {
+            ledger.assertSessionAuthorized(sessionId, authenticated.deviceId);
+          } catch (error) {
+            return requestFailure(error, "forbidden", 403);
+          }
+        }
         try {
           return json(callUsageRollupSchema.parse(ledger.usage.callRollup(sessionId)));
         } catch (error) {

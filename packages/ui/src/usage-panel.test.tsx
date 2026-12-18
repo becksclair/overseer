@@ -183,6 +183,8 @@ test("UsagePanel renders populated monthly snapshot with surfaces and provider b
   expect(html).toContain("78,000 tokens");
   expect(html).toContain("$0.00 cash");
   expect(html).toContain("Surface Breakdown");
+  expect(html).toContain("3 calls · 12 min active · 3 min standby");
+  expect(html).not.toContain("4 calls · 0 tokens");
   expect(html).toContain("Brain");
   expect(html).toContain("Includes $2.10 compaction");
   expect(html).toContain("Subagents");
@@ -206,6 +208,7 @@ test("usage-panel.css uses theme tokens with zero hardcoded colors across light 
   expect(css).toContain("var(--t3-input)");
   expect(css).toContain("var(--t3-border)");
   expect(css).toContain("white-space: normal");
+  expect(css).toContain(".usage-table .usage-table__num");
   expect(css).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
   expect(css).not.toMatch(/\brgba?\(/);
   expect(css).not.toMatch(/var\(--(?!t3-)/);
