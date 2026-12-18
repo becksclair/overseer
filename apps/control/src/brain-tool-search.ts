@@ -6,6 +6,7 @@ import {
 } from "@overseer/brain-operator/codemode";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { z } from "zod";
+import { endPhoneCallToolName, sendDtmfToolName } from "./phone-call-tools.ts";
 
 export const TOOL_SEARCH_TOOL_NAME = "tool_search";
 
@@ -20,6 +21,8 @@ export const DEFAULT_CORE_BRAIN_TOOLS: ReadonlySet<string> = new Set([
   "read_agent",
   "close_agent",
   "js",
+  endPhoneCallToolName,
+  sendDtmfToolName,
 ]);
 
 const CATEGORY_NAMESPACES: readonly CodeModeDiscoveryNamespace[] = [
@@ -73,8 +76,8 @@ const toolSearchTool = {
     "Find and load deferred Overseer tools by capability. Categories: reminders and routines, " +
     "watch rules, email and calendar (drafts, Fastmail, Gmail, Google Calendar), notes and memory " +
     "(Obsidian, procedures), coding workers and T3 threads, daemon health/voice/model status, " +
-    "weather, and node REPL helpers. Returns matching tools with parameter schemas; loaded tools " +
-    "can be called directly.",
+    "phone-call controls when in a phone-call session, weather, and node REPL helpers. Returns " +
+    "matching tools with parameter schemas; loaded tools can be called directly.",
   inputSchema: toolSearchArgsSchema,
   validateRawArguments: true as const,
 };
@@ -143,6 +146,7 @@ function categoryForTool(name: string): string {
     n.includes("diagnostic")
   )
     return "daemon";
+  if (n.includes("phone") || n === "send_dtmf") return "daemon";
   return "general";
 }
 

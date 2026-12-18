@@ -87,7 +87,8 @@ function denied(reason: string) {
 export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): OperatorToolBinding {
   const { sessionId, adapter, onEvent } = options;
   const now = options.now ?? (() => new Date());
-  let ended: { reason: string } | undefined;
+  let ended = false;
+  let ending: Promise<unknown> | undefined;
 
   const emit = (event: Omit<PhoneCallToolEvent, "sessionId" | "at">) => {
     try {
@@ -139,6 +140,16 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
         emit({ name: endPhoneCallToolName, outcome: "idempotent", reason });
         return { ok: true as const, ended: true as const, reason };
       }
+      if (ending) {
+        const shared = (await ending) as
+          | { ok: true; ended: true; reason: string }
+          | { kind: "denied"; reason: string };
+        if ("ok" in shared && shared.ok) {
+          emit({ name: endPhoneCallToolName, outcome: "idempotent", reason });
+          return { ok: true as const, ended: true as const, reason };
+        }
+        return shared;
+      }
       if (!readPredicate(options.isCallActive)) {
         emit({
           name: endPhoneCallToolName,
@@ -148,20 +159,28 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
         });
         return denied("There is no active phone call to end.");
       }
+      const attempt = (async () => {
+        try {
+          await adapter.endCall({ sessionId, reason });
+        } catch {
+          emit({
+            name: endPhoneCallToolName,
+            outcome: "denied",
+            reason,
+            detail: "Could not end the phone call.",
+          });
+          return denied("Could not end the phone call.");
+        }
+        ended = true;
+        emit({ name: endPhoneCallToolName, outcome: "completed", reason });
+        return { ok: true as const, ended: true as const, reason };
+      })();
+      ending = attempt;
       try {
-        await adapter.endCall({ sessionId, reason });
-      } catch {
-        emit({
-          name: endPhoneCallToolName,
-          outcome: "denied",
-          reason,
-          detail: "Could not end the phone call.",
-        });
-        return denied("Could not end the phone call.");
+        return await attempt;
+      } finally {
+        if (ending === attempt) ending = undefined;
       }
-      ended = { reason };
-      emit({ name: endPhoneCallToolName, outcome: "completed", reason });
-      return { ok: true as const, ended: true as const, reason };
     }
 
     if (name === sendDtmfToolName) {
@@ -191,6 +210,16 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
           detail: "The phone call has already ended.",
         });
         return denied("The phone call has already ended.");
+      }
+      if (ending) {
+        emit({
+          name: sendDtmfToolName,
+          outcome: "denied",
+          digits,
+          pauseMs,
+          detail: "The phone call is ending.",
+        });
+        return denied("The phone call is ending.");
       }
       if (!readPredicate(options.isCallActive)) {
         emit({

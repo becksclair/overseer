@@ -219,3 +219,44 @@ test("send_dtmf and end_phone_call stop after end and report adapter failures", 
   ).toMatchObject({ kind: "denied" });
   expect(failingDtmf.calls).toEqual([]);
 });
+
+test("concurrent end_phone_call coalesces and send_dtmf is refused while hangup is in flight", async () => {
+  const pending = Promise.withResolvers<void>();
+  const calls: Array<
+    | { kind: "endCall"; sessionId: string; reason: string }
+    | { kind: "sendDtmf"; sessionId: string; digits: string; pauseMs: number }
+  > = [];
+  const events: PhoneCallToolEvent[] = [];
+  const binding = bindPhoneCallTools({
+    sessionId: "call-1",
+    isPhoneCallSession: true,
+    isCallActive: true,
+    adapter: {
+      async endCall(input) {
+        calls.push({ kind: "endCall", ...input });
+        await pending.promise;
+      },
+      async sendDtmf(input) {
+        calls.push({ kind: "sendDtmf", ...input });
+      },
+    },
+    onEvent: (event) => events.push(event),
+    now: () => new Date("2026-12-18T10:00:00.000Z"),
+  });
+
+  const first = binding.invoke(endPhoneCallToolName, { reason: "first" }, { toolCallId: "end-1" });
+  const second = binding.invoke(
+    endPhoneCallToolName,
+    { reason: "second" },
+    { toolCallId: "end-2" },
+  );
+  const dtmf = binding.invoke(sendDtmfToolName, { digits: "1" }, { toolCallId: "dtmf" });
+  await Bun.sleep(0);
+  expect(calls).toEqual([{ kind: "endCall", sessionId: "call-1", reason: "first" }]);
+  expect(await dtmf).toMatchObject({ kind: "denied" });
+  pending.resolve();
+  expect(await first).toEqual({ ok: true, ended: true, reason: "first" });
+  expect(await second).toEqual({ ok: true, ended: true, reason: "second" });
+  expect(calls).toHaveLength(1);
+  expect(events.map(({ outcome }) => outcome)).toEqual(["denied", "completed", "idempotent"]);
+});

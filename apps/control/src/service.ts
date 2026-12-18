@@ -366,6 +366,11 @@ export type ControlServiceOptions = {
   isPhoneCallActive?: (sessionId: string) => boolean;
   /** Adapter that forwards end_phone_call and send_dtmf to the phone bridge. */
   phoneCallControl?: PhoneCallControlAdapter;
+  /**
+   * Shared per-session phone-call binding owned by the runtime. When provided, operator turns and
+   * direct live/bridge invocations share one idempotency state and event stream.
+   */
+  phoneCallBinding?: (sessionId: string) => OperatorToolBinding | undefined;
   /** Receives structured phone-call control events for logging/telemetry. */
   onPhoneCallToolEvent?: (event: PhoneCallToolEvent) => void;
   /** Dual-auth 1Password secret plane (`@1password/sdk@0.6.0`). */
@@ -4440,20 +4445,30 @@ export function createControlService(options: ControlServiceOptions = {}) {
               turnId: () => dispatchId,
             })
           : undefined;
-      // Phone-call controls bind only on explicitly marked SkyPhone sessions. They are also
-      // reachable directly by the live voice bridge through the runtime's phone-call tool method.
+      // Phone-call controls bind only on explicitly marked SkyPhone sessions and only for typed
+      // owner turns or live voice delegations (never read-only wakes or attachment-downgraded
+      // turns). The runtime supplies one shared binding so operator and live/bridge paths share
+      // idempotency and telemetry; standalone service tests can fall back to the adapter.
       const phoneCallSession = options.isPhoneCallSession?.(sessionId) === true;
-      const phoneCallBinding =
-        !lookup && !ephemeralReplay && phoneCallSession && options.phoneCallControl
-          ? bindPhoneCallTools({
-              sessionId,
-              isPhoneCallSession: () => options.isPhoneCallSession?.(sessionId) === true,
-              isCallActive: () =>
-                options.isPhoneCallActive ? options.isPhoneCallActive(sessionId) : true,
-              adapter: options.phoneCallControl,
-              onEvent: options.onPhoneCallToolEvent,
-            })
-          : undefined;
+      const phoneCallAllowed =
+        !lookup &&
+        !ephemeralReplay &&
+        phoneCallSession &&
+        (trigger === "user" || allowVoicePlugins);
+      const phoneCallBinding = phoneCallAllowed
+        ? options.phoneCallBinding
+          ? options.phoneCallBinding(sessionId)
+          : options.phoneCallControl
+            ? bindPhoneCallTools({
+                sessionId,
+                isPhoneCallSession: () => options.isPhoneCallSession?.(sessionId) === true,
+                isCallActive: () =>
+                  options.isPhoneCallActive ? options.isPhoneCallActive(sessionId) : true,
+                adapter: options.phoneCallControl,
+                onEvent: options.onPhoneCallToolEvent,
+              })
+            : undefined
+        : undefined;
       // Plugin subagents bind on typed user turns, live voice calls (explicitly opted in via
       // allowVoicePlugins, never attachment-downgraded turns or generic read-only wakes), and
       // Analysis Mode read-only replay.

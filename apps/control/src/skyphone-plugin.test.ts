@@ -7,7 +7,7 @@ import type {
   OperatorModelSelection,
   OperatorResult,
 } from "@overseer/operator-contract";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BrainSubagentCoordinator, type SubagentBrainFactory } from "./brain-subagents.ts";
@@ -64,6 +64,46 @@ test("bundled skyphone plugin validates its manifest and all five phone-call ski
     session: { sessionChannel: "standard" },
   });
   expect(normal.plugins.map(({ name }) => name)).not.toContain("skyphone");
+});
+
+test("overseer extension unknowns do not widen scope and invalid scopes fail closed", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "overseer-extension-scope-"));
+  try {
+    const put = (name: string, extensions: Record<string, unknown>) => {
+      const plugin = join(directory, name);
+      mkdirSync(plugin, { recursive: true });
+      writeFileSync(
+        join(plugin, "plugin.json"),
+        JSON.stringify({
+          $schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+          name,
+          extensions,
+        }),
+      );
+    };
+    put("scoped", {
+      overseer: { sessionScope: "phone-call-only", futureTrack: "ignored" },
+    });
+    put("bad-scope", { overseer: { sessionScope: "sometimes" } });
+
+    const normal = await discoverPortablePluginPackages([directory], {
+      session: { sessionChannel: "standard" },
+    });
+    expect(normal.plugins.map(({ name }) => name)).not.toContain("scoped");
+    expect(normal.plugins.map(({ name }) => name)).not.toContain("bad-scope");
+
+    const phoneCall = await discoverPortablePluginPackages([directory], {
+      session: { sessionChannel: "phone_call" },
+    });
+    expect(phoneCall.plugins).toEqual([
+      expect.objectContaining({ name: "scoped", sessionScope: "phone-call-only" }),
+    ]);
+    expect(phoneCall.diagnostics.map(({ message }) => message)).toContain(
+      'Ignored plugin with invalid "overseer.sessionScope" extension.',
+    );
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 test("plugin subagent runtime hides skyphone in normal sessions and loads all five skills in phone-call sessions", async () => {
@@ -315,7 +355,7 @@ test("list_plugins and spawn_agent hide skyphone on normal sessions and load all
       { toolCallId: "call-spawn" },
     )) as {
       kind: string;
-      data?: { status: string; summary: string; loadedSkills: string[] };
+      data?: { agentId: string; status: string; summary: string; loadedSkills: string[] };
     };
     expect(phoneSpawn.kind).toBe("untrusted");
     expect(phoneSpawn.data?.status).toBe("completed");
@@ -324,6 +364,20 @@ test("list_plugins and spawn_agent hide skyphone on normal sessions and load all
     expect(new Set(phoneSpawn.data?.loadedSkills)).toEqual(
       new Set(SKILLS.map((skill) => `skyphone/${skill}`)),
     );
+    // A warm skyphone subagent must not accept follow-ups from the same session once its channel
+    // is not a phone-call channel.
+    const normalSameSessionBinding = coordinator.bind({
+      sessionId: "session-phone-call",
+      threadGeneration: 1,
+      isCurrent: () => true,
+    });
+    const crossSessionSend = (await normalSameSessionBinding.invoke(
+      "send_input",
+      { target: phoneSpawn.data!.agentId, message: "Continue in a normal session" },
+      { toolCallId: "normal-send-to-skyphone" },
+    )) as { kind: string; reason?: string };
+    expect(crossSessionSend).toMatchObject({ kind: "denied" });
+    expect(crossSessionSend.reason).toContain("phone-call sessions");
   } finally {
     await coordinator.close();
     await pool.close();

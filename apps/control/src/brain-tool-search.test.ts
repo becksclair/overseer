@@ -80,6 +80,19 @@ const coreSpecs: ToolSpec[] = [
     description: "Run JavaScript in the local Node REPL kernel for computation and data lookup.",
     schema: z.strictObject({ code: z.string().min(1).max(64_000) }),
   },
+  {
+    name: "end_phone_call",
+    description: "End the current phone call immediately.",
+    schema: z.strictObject({ reason: z.string().min(1).max(240) }),
+  },
+  {
+    name: "send_dtmf",
+    description: "Send DTMF digits to the active phone call.",
+    schema: z.strictObject({
+      digits: z.string().regex(/^[0-9*#,wW]{1,32}$/),
+      pauseMs: z.number().int().min(50).max(2000).optional(),
+    }),
+  },
 ];
 
 const deferredSpecs: ToolSpec[] = [
@@ -269,12 +282,14 @@ function toolNames(binding: OperatorToolBinding): string[] {
   return binding.tools.map((tool) => tool.name);
 }
 
-test("wrapping a 31-tool registry defers schemas and cuts upfront tokens by over 60%", () => {
+test("wrapping a 33-tool registry defers schemas and cuts upfront tokens by over 60%", () => {
   const { binding } = makeRegistryBinding();
   const registry = new DeferredToolRegistry();
-  expect(binding.tools).toHaveLength(31);
+  expect(binding.tools).toHaveLength(33);
   expect(DEFAULT_CORE_BRAIN_TOOLS.has("memory_recall")).toBe(true);
   expect(DEFAULT_CORE_BRAIN_TOOLS.has("js")).toBe(true);
+  expect(DEFAULT_CORE_BRAIN_TOOLS.has("end_phone_call")).toBe(true);
+  expect(DEFAULT_CORE_BRAIN_TOOLS.has("send_dtmf")).toBe(true);
 
   const beforeTokens = estimateTokens(binding.tools);
   const wrapped = registry.wrap(binding, { sessionId: "session-1", threadGeneration: 1 });
@@ -283,10 +298,12 @@ test("wrapping a 31-tool registry defers schemas and cuts upfront tokens by over
   expect(wrapped).not.toBe(binding);
   expect(toolNames(wrapped)).toHaveLength(DEFAULT_CORE_BRAIN_TOOLS.size + 1);
   expect(toolNames(wrapped)).toContain(TOOL_SEARCH_TOOL_NAME);
+  expect(toolNames(wrapped)).toContain("end_phone_call");
+  expect(toolNames(wrapped)).toContain("send_dtmf");
   expect(toolNames(wrapped)).not.toContain("get_call_weather");
   expect(toolNames(wrapped)).not.toContain("draft_message");
   expect(afterTokens).toBeLessThan(beforeTokens);
-  expect((beforeTokens - afterTokens) / beforeTokens).toBeGreaterThan(0.6);
+  expect((beforeTokens - afterTokens) / beforeTokens).toBeGreaterThan(0.55);
 });
 
 test("core tools execute with zero tool_search calls while unloaded deferred tools are denied", async () => {

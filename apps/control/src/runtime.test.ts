@@ -6822,6 +6822,39 @@ describe("sending work back to the operator", () => {
           { toolCallId: "operator-end-again" },
         ),
       ).toEqual({ ok: true, ended: true, reason: "Already hung up" });
+      // Cross-path shared binding: direct/bridge end is idempotent after operator end, and DTMF
+      // through either path is refused once the call has ended.
+      expect(
+        await runtime.invokePhoneCallTool({
+          sessionId: "voice-1",
+          providerSessionId: "rtc_voice_1",
+          name: "end_phone_call",
+          arguments: { reason: "Direct bridge repeat" },
+        }),
+      ).toEqual({ ok: true, ended: true, reason: "Direct bridge repeat" });
+      expect(
+        await runtime.invokePhoneCallTool({
+          sessionId: "voice-1",
+          providerSessionId: "rtc_voice_1",
+          name: "send_dtmf",
+          arguments: { digits: "3" },
+        }),
+      ).toMatchObject({ kind: "denied" });
+      expect(
+        await voiceTools!.invoke(
+          "send_dtmf",
+          { digits: "4" },
+          { toolCallId: "operator-dtmf-after-end" },
+        ),
+      ).toMatchObject({ kind: "denied" });
+      await expect(
+        runtime.handleOpenAiFunctionCall({
+          ...voiceCall,
+          providerCallId: "direct-end-after-end",
+          name: "end_phone_call",
+          reason: "Realtime repeat",
+        }),
+      ).resolves.toBeUndefined();
       expect(ended).toEqual([{ sessionId: "voice-1", reason: "Booking confirmed" }]);
       expect(events).toContainEqual(
         expect.objectContaining({ name: "end_phone_call", outcome: "completed" }),
@@ -6833,6 +6866,132 @@ describe("sending work back to the operator", () => {
       await pool.close();
       ledger.close();
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("normal sessions deny phone-call controls and failed phone-call signaling does not taint them", async () => {
+    let voiceTools: OperatorToolBinding | undefined;
+    const operator = new (class extends FakeOperator {
+      override async dispatch(action: OperatorAction, context?: OperatorDispatchContext) {
+        if (context?.tools && !voiceTools) voiceTools = context.tools;
+        return super.dispatch(action);
+      }
+    })();
+    const ledger = new Ledger(":memory:");
+    ledger.operatorDriver = "brain";
+    operator.target.projectId = BRAIN_PROJECT_ID;
+    const ended: unknown[] = [];
+    const dtmf: unknown[] = [];
+    const gateway = new FakeOpenAiRealtime();
+    const runtime = await createOperatorRuntime({
+      ledger,
+      operators: managerFor(operator),
+      openAiRealtime: gateway,
+      authenticate: () => ({ kind: "admin" }),
+      phoneCallControl: {
+        async endCall(input) {
+          ended.push(input);
+        },
+        async sendDtmf(input) {
+          dtmf.push(input);
+        },
+      },
+    });
+    const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+    try {
+      inbox.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "voice-normal",
+          provider: "openai",
+          owner: "desktop",
+        }),
+      );
+      const session = await inbox.type("session");
+      // A stale/wrong-epoch signaling request carrying sessionChannel must not poison the session.
+      const failed = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sessionId: "voice-normal",
+          connectionEpoch: session.connectionEpoch + 99,
+          sessionChannel: "phone_call",
+          sdp: "v=0\r\n",
+        }),
+      });
+      expect(failed.ok).toBeFalse();
+      // FakeOpenAiRealtime only accepts the fixed fixture session id, so exercise normal denial
+      // directly through the unopened normal session before any call.
+      expect(
+        await runtime.invokePhoneCallTool({
+          sessionId: "voice-normal",
+          name: "send_dtmf",
+          arguments: { digits: "1" },
+        }),
+      ).toMatchObject({ kind: "denied" });
+      expect(ended).toEqual([]);
+      expect(dtmf).toEqual([]);
+
+      // Now open a normal call on the standard fixture session and inspect operator tools.
+      inbox.socket.close();
+      const normalInbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+      try {
+        normalInbox.socket.send(
+          JSON.stringify({
+            type: "start",
+            sessionId: "voice-1",
+            provider: "openai",
+            owner: "desktop",
+          }),
+        );
+        const standard = await normalInbox.type("session");
+        const response = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            sessionId: "voice-1",
+            connectionEpoch: standard.connectionEpoch,
+            sdp: "v=0\r\n",
+          }),
+        });
+        expect(response.ok).toBeTrue();
+        await runtime.handleOpenAiFunctionCall({
+          voiceSessionId: "voice-1",
+          providerSessionId: "rtc_voice_1",
+          providerCallId: "normal-delegation",
+          name: "delegate_to_operator",
+          instruction: "Just a normal question",
+        });
+        await until(() => voiceTools !== undefined);
+        const names = voiceTools!.tools.map(({ name }) => name);
+        expect(names).not.toContain("end_phone_call");
+        expect(names).not.toContain("send_dtmf");
+        expect(
+          await runtime.invokePhoneCallTool({
+            sessionId: "voice-1",
+            providerSessionId: "rtc_voice_1",
+            name: "end_phone_call",
+            arguments: { reason: "not a phone call" },
+          }),
+        ).toMatchObject({ kind: "denied" });
+        await expect(
+          runtime.handleOpenAiFunctionCall({
+            voiceSessionId: "voice-1",
+            providerSessionId: "rtc_voice_1",
+            providerCallId: "normal-direct-end",
+            name: "end_phone_call",
+            reason: "not a phone call",
+          }),
+        ).rejects.toThrow("phone-call sessions");
+        expect(ended).toEqual([]);
+        expect(dtmf).toEqual([]);
+      } finally {
+        normalInbox.socket.close();
+      }
+    } finally {
+      inbox.socket.close();
+      await runtime.close();
+      ledger.close();
     }
   });
 

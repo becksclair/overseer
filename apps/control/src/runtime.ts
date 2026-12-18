@@ -1265,10 +1265,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   const openAiConnections = new Map<string, OpenAiConnection>();
   /** Sessions explicitly marked as SkyPhone phone-call sessions (by call request or options). */
   const phoneCallSessions = new Set<string>();
-  const isPhoneCallSessionId = (sessionId: string): boolean =>
-    phoneCallSessions.has(sessionId) ||
-    openAiConnections.get(sessionId)?.sessionChannel === "phone_call" ||
-    options.isPhoneCallSession?.(sessionId) === true;
+  const isPhoneCallSessionId = (sessionId: string): boolean => {
+    const connection = openAiConnections.get(sessionId);
+    return (
+      phoneCallSessions.has(sessionId) ||
+      (connection?.state === "ready" && connection.sessionChannel === "phone_call") ||
+      options.isPhoneCallSession?.(sessionId) === true
+    );
+  };
   const emitPhoneCallToolEvent = (event: PhoneCallToolEvent) => {
     try {
       options.onPhoneCallToolEvent?.(event);
@@ -1307,15 +1311,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     args: unknown,
     toolCallId: string,
   ): Promise<unknown> => {
-    if (connection.state !== "ready") {
-      return { kind: "denied", reason: "There is no active phone call." };
-    }
-    if (!isPhoneCallSessionId(sessionId)) {
-      return {
-        kind: "denied",
-        reason: "Phone-call controls are only available in phone-call sessions.",
-      };
-    }
+    // The shared binding owns session scope, idempotent end-after-hangup, and active-call checks.
     const binding = phoneCallBindingForConnection(sessionId, connection);
     if (!binding) {
       return { kind: "denied", reason: "Phone-call controls are unavailable." };
@@ -1698,7 +1694,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   };
 
   const prepareSession = async (session: SessionBootstrap): Promise<PreparedSession> => {
-    if (session.sessionChannel === "phone_call") phoneCallSessions.add(session.sessionId);
     // A session starts and resumes without T3; its thread is created on first use.
     if (session.mode === "resume") {
       const settings = ledger.sessionSettings(session.sessionId);
@@ -1813,6 +1808,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       await options.brainSubagents?.closeForSession(sessionId).catch(() => undefined);
       await options.nodeRepl?.closeSession(sessionId).catch(() => undefined);
       options.deferredTools?.clearSession(sessionId);
+      phoneCallSessions.delete(sessionId);
     }
 
     const finalized = ledger.finalizeDeletion(operation.deletionOperationId);
@@ -3869,6 +3865,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             true)
         );
       },
+      phoneCallBinding: (sessionId) => {
+        const connection = openAiConnections.get(sessionId);
+        return connection ? phoneCallBindingForConnection(sessionId, connection) : undefined;
+      },
+      onPhoneCallToolEvent: emitPhoneCallToolEvent,
       onDesktopEdge(owner, phase) {
         const c = openAiConnections.get(owner.sessionId);
         if (
@@ -4017,17 +4018,16 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             toolContext,
           }) => {
             const configuredPhoneCall = options.isPhoneCallSession?.(sessionId) === true;
+            const existing = openAiConnections.get(sessionId);
             const resolvedSessionChannel: SessionChannel =
               sessionChannel === "phone_call" || configuredPhoneCall
                 ? "phone_call"
                 : sessionChannel === "standard"
                   ? "standard"
                   : phoneCallSessions.has(sessionId) ||
-                      openAiConnections.get(sessionId)?.sessionChannel === "phone_call"
+                      (existing?.state === "ready" && existing.sessionChannel === "phone_call")
                     ? "phone_call"
                     : "standard";
-            if (resolvedSessionChannel === "phone_call") phoneCallSessions.add(sessionId);
-            else if (sessionChannel === "standard") phoneCallSessions.delete(sessionId);
             const ownerEventId = latestSessionOwnerEventId(ledger.database, sessionId);
             const assertOwner = () => {
               ledger.assertCurrentConnection(sessionId, "openai", connectionEpoch);
@@ -4186,6 +4186,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               }
               if (intent) intent.recovering = false;
               openAiConnections.set(sessionId, connection);
+              if (resolvedSessionChannel === "phone_call") phoneCallSessions.add(sessionId);
+              else if (sessionChannel === "standard") phoneCallSessions.delete(sessionId);
               void enrichCall(sessionId, connection, surroundings, lookup.result).catch(
                 (error: unknown) => options.onError?.(error),
               );
@@ -6696,9 +6698,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       arguments: unknown;
     }): Promise<unknown> {
       const connection = openAiConnections.get(input.sessionId);
-      if (!connection || connection.state !== "ready") {
-        return { kind: "denied", reason: "There is no active phone call." };
-      }
+      if (!connection) return { kind: "denied", reason: "There is no active phone call." };
       if (input.providerSessionId && connection.providerSessionId !== input.providerSessionId) {
         return { kind: "denied", reason: "The phone call identity is stale." };
       }

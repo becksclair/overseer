@@ -13,8 +13,8 @@ import {
   hookEvents,
   manifestPaths,
   openaiPluginInterfaceSchema,
-  overseerPluginExtensionSchema,
   parseMcpServer,
+  portablePluginSessionScopeSchema,
   skillMetadata,
   type OpenAiPluginInterface,
   type PluginFormat,
@@ -411,11 +411,24 @@ export async function readPortablePluginManifest(
           continue;
         }
         if (name === "overseer") {
-          const parsed = overseerPluginExtensionSchema.safeParse(extensions.data[name]);
-          if (parsed.success) {
-            if (parsed.data.sessionScope) sessionScope = parsed.data.sessionScope;
-          } else {
+          const overseer = configObject.safeParse(extensions.data[name]);
+          if (!overseer.success) {
             report(file, 'Ignored invalid "overseer" extension.');
+            continue;
+          }
+          if (Object.hasOwn(overseer.data, "sessionScope")) {
+            const parsed = portablePluginSessionScopeSchema.safeParse(overseer.data.sessionScope);
+            if (!parsed.success) {
+              // Fail closed: a malformed scope must never widen a phone-call-only plugin to all sessions.
+              report(file, 'Ignored plugin with invalid "overseer.sessionScope" extension.');
+              return;
+            }
+            sessionScope = parsed.data;
+          }
+          for (const extra of Object.keys(overseer.data)
+            .filter((key) => key !== "sessionScope")
+            .toSorted()) {
+            report(file, `Ignored client extension "overseer.${extra}".`);
           }
           continue;
         }
@@ -453,8 +466,11 @@ async function listComponents(
 
 /** Plugin roots shipped inside the app bundle (dev source tree or packaged Resources). */
 export function bundledPortablePluginRoots(): string[] {
-  const packaged = join(dirname(process.execPath), "../Resources/overseerd/plugins");
+  const executableDirectory = dirname(process.execPath);
+  const packaged = join(executableDirectory, "../Resources/overseerd/plugins");
   if (existsSync(packaged)) return [packaged];
+  const flatPackaged = join(executableDirectory, "plugins");
+  if (existsSync(flatPackaged)) return [flatPackaged];
   return [resolve(import.meta.dir, "../plugins")];
 }
 
