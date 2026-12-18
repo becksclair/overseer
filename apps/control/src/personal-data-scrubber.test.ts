@@ -46,9 +46,9 @@ test("strips forbidden Markdown sections including nested subsections, fences an
   const result = stripForbiddenMarkdownSections(markdown);
   expect(result.strippedSections).toEqual([
     "Banking",
-    "key accounts",
+    "Key Accounts",
     "Documents",
-    "additional info in vaultwarden",
+    "Additional Info in Vaultwarden",
   ]);
   expect(result.text).toContain("# Personal Reference");
   expect(result.text).toContain("### Current Address");
@@ -533,4 +533,35 @@ test("blocks Setext breakout inside forbidden sections, colon-inside-bold secret
   scrubPersonalData(`IBAN AA00${"a".repeat(41)} `.repeat(1_250));
   scrubPersonalData(`AA00${"a".repeat(41)} `.repeat(1_390));
   expect(performance.now() - started).toBeLessThan(250);
+});
+
+test("records canonical section names only, redacts NBSP/Unicode-space IBANs and cards, and safely defines __proto__ without prototype mutation", () => {
+  // Finding 1: strippedSections must never leak raw heading text containing secrets
+  const headingWithSecret =
+    "## Banking (ES91 2100 0418 4502 0005 1332)\nSecret bank info\n## Preferences\nCoffee\n";
+  const stripped = stripForbiddenMarkdownSections(headingWithSecret);
+  expect(stripped.strippedSections).toEqual(["Banking"]);
+  expect(JSON.stringify(stripped)).not.toContain("ES91");
+
+  // Finding 6: NBSP (\u00A0), narrow NBSP (\u202F), thin space (\u2009), and Unicode dashes (\u2013/\u2212)
+  expect(
+    scrubPersonalData("IBAN ES91\u00A02100\u00A00418\u00A04502\u00A00005\u00A01332 paid"),
+  ).toBe("IBAN: [REDACTED] paid");
+  expect(
+    scrubPersonalData("Transfer DE89\u202F3704\u20090044\u20130532\u22120130\u00A000 now"),
+  ).toBe("Transfer [REDACTED] now");
+  expect(scrubPersonalData("Pay 4532\u00A01234\u202F5678\u20139010 ok")).toBe("Pay [REDACTED] ok");
+
+  // Finding 8: __proto__ own property must not mutate prototype
+  const parsed = JSON.parse(
+    '{"__proto__":{"polluted":true},"note":"ES91 2100 0418 4502 0005 1332"}',
+  );
+  const scrubbed = scrubPersonalDataValue(parsed) as Record<string, unknown>;
+  expect(Object.getPrototypeOf(scrubbed)).toBe(Object.prototype);
+  expect((scrubbed as { polluted?: unknown }).polluted).toBeUndefined();
+  expect(Object.prototype.hasOwnProperty.call(scrubbed, "__proto__")).toBe(true);
+  expect(Object.getOwnPropertyDescriptor(scrubbed, "__proto__")?.value).toEqual({
+    polluted: true,
+  });
+  expect(scrubbed.note).toBe("[REDACTED]");
 });

@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import type {
   OperatorContract,
   OperatorEvent,
@@ -7,15 +10,18 @@ import type {
   OperatorToolBinding,
 } from "@overseer/operator-contract";
 import { z } from "zod";
+import { configureObsidianRead } from "./obsidian-read.ts";
 import {
   ALLOWED_LOOKUP_TOOLS_BY_SOURCE,
   type BrainLookupFactory,
   buildPersonalLookupSystemPrompt,
   createBrainPersonalLookupRunner,
   createPersonalLookupSubagent,
+  createPhoneSafeObsidianBinding,
   filterPhoneSafeObsidianDiscoveryPaths,
   isAllowedReadOnlyLookupTool,
   lookupPersonalContextToolName,
+  markPhoneSafeObsidianFindBinding,
   PersonalLookupPolicyError,
   PERSONAL_LOOKUP_SOURCES,
   type PersonalLookupRunner,
@@ -61,7 +67,10 @@ function readSourceBindings(
         return results[name] ?? { source, name, ok: true };
       });
   return {
-    obsidian: bindingFor("obsidian", ["obsidian_read_note", "obsidian_find_notes"]),
+    obsidian: () =>
+      markPhoneSafeObsidianFindBinding(
+        bindingFor("obsidian", ["obsidian_read_note", "obsidian_find_notes"])(),
+      ),
     email: bindingFor("email", ["gmail_search_messages", "gmail_read_message"]),
     whatsapp: bindingFor("whatsapp", ["whatsapp_search_messages"]),
     hindsight: bindingFor("hindsight", ["hindsight_recall"]),
@@ -927,26 +936,28 @@ describe("Obsidian Agents - Personal Reference.md guard", () => {
     const subagent = createPersonalLookupSubagent({
       sources: {
         obsidian: () =>
-          sourceBinding(["obsidian_read_note", "obsidian_find_notes"], async (name) => {
-            if (name === "obsidian_find_notes") {
+          markPhoneSafeObsidianFindBinding(
+            sourceBinding(["obsidian_read_note", "obsidian_find_notes"], async (name) => {
+              if (name === "obsidian_find_notes") {
+                return {
+                  kind: "untrusted",
+                  source: "obsidian",
+                  data: {
+                    coverage: "configured-paths",
+                    paths: [
+                      "30 Areas/Personal/Agents - Personal Reference.md",
+                      "30 Areas/Personal/Delivery Notes.md",
+                    ],
+                    incomplete: false,
+                  },
+                };
+              }
               return {
-                kind: "untrusted",
-                source: "obsidian",
-                data: {
-                  coverage: "configured-paths",
-                  paths: [
-                    "30 Areas/Personal/Agents - Personal Reference.md",
-                    "30 Areas/Personal/Delivery Notes.md",
-                  ],
-                  incomplete: false,
-                },
+                content:
+                  "## Banking\nSecret bank info\n## Trip Notes\nIBAN: ES9121000418450200057698\nSafe note text",
               };
-            }
-            return {
-              content:
-                "## Banking\nSecret bank info\n## Trip Notes\nIBAN: ES9121000418450200057698\nSafe note text",
-            };
-          }),
+            }),
+          ),
       },
       runner: async ({ tools }) => {
         seenFind = (await tools.invoke("obsidian_find_notes", { query: "Secret" }, call)) as {
@@ -979,6 +990,96 @@ describe("Obsidian Agents - Personal Reference.md guard", () => {
     expect(seenNote?.content).toContain("Safe note text");
     expect(seenNote?.content).not.toContain("ES9121000418450200057698");
     expect(seenNote?.content).toContain("[REDACTED]");
+  });
+
+  test("rejects raw unguarded obsidian_find_notes and eliminates secret oracle via createPhoneSafeObsidianBinding", async () => {
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "overseerd-lookup-oracle-")));
+    const root = join(home, "vault");
+    mkdirSync(root);
+    const put = (rel: string, content: string) => {
+      const full = join(root, rel);
+      mkdirSync(dirname(full), { recursive: true });
+      writeFileSync(full, content);
+    };
+
+    try {
+      const refPath = "30 Areas/Personal/Agents - Personal Reference.md";
+      const safePaths = ["Note1.md", "Note2.md", "Note3.md", "Note4.md", "Note5.md"];
+      put(refPath, "## Banking\nSUPER_SECRET_BANK_TOKEN\nshared-phrase\n");
+      for (const path of safePaths) {
+        put(path, `## Notes\nshared-phrase\n## Banking\nOTHER_SECRET_PHRASE\n`);
+      }
+
+      const candidatesJson = JSON.stringify([refPath, ...safePaths]);
+      using obsidian = await configureObsidianRead(root, () => {}, {
+        pathsJson: candidatesJson,
+        onInvalid: () => {
+          throw new Error("Unexpected invalid candidates");
+        },
+      });
+
+      // 1. Passing raw ObsidianRead.bind (unguarded obsidian_find_notes) must throw immediately
+      const unguarded = createPersonalLookupSubagent({
+        sources: { obsidian: (isCurrent) => obsidian!.bind(isCurrent) },
+        runner: async () => ({ answer: "unreachable" }),
+      });
+      expect(() => unguarded.bind(() => true)).toThrow(PersonalLookupPolicyError);
+
+      // 2. Wrapping via createPhoneSafeObsidianBinding excludes Personal Reference AND scrubs
+      // forbidden sections BEFORE discovery matches, leaving zero oracle via paths/count/incomplete.
+      let secretProbeResult: unknown;
+      let bankingProbeResult: unknown;
+      let sharedProbeResult: unknown;
+
+      const subagent = createPersonalLookupSubagent({
+        sources: {
+          obsidian: (isCurrent) => createPhoneSafeObsidianBinding(obsidian!, isCurrent),
+        },
+        runner: async ({ question, tools }) => {
+          const res = await tools.invoke("obsidian_find_notes", { query: question }, call);
+          if (question === "SUPER_SECRET_BANK_TOKEN") secretProbeResult = res;
+          else if (question === "OTHER_SECRET_PHRASE") bankingProbeResult = res;
+          else sharedProbeResult = res;
+          return { answer: "checked" };
+        },
+      });
+
+      const binding = subagent.bind(() => true);
+      await binding.invoke(
+        lookupPersonalContextToolName,
+        { question: "SUPER_SECRET_BANK_TOKEN", sources: ["obsidian"] },
+        call,
+      );
+      await binding.invoke(
+        lookupPersonalContextToolName,
+        { question: "OTHER_SECRET_PHRASE", sources: ["obsidian"] },
+        call,
+      );
+      await binding.invoke(
+        lookupPersonalContextToolName,
+        { question: "shared-phrase", sources: ["obsidian"] },
+        call,
+      );
+
+      expect(secretProbeResult).toEqual({
+        kind: "untrusted",
+        source: "obsidian",
+        data: { coverage: "configured-paths", paths: [], incomplete: false },
+      });
+      expect(bankingProbeResult).toEqual({
+        kind: "untrusted",
+        source: "obsidian",
+        data: { coverage: "configured-paths", paths: [], incomplete: false },
+      });
+      // Exact 5 safe notes matched with incomplete=false — Personal Reference never consumed a slot!
+      expect(sharedProbeResult).toEqual({
+        kind: "untrusted",
+        source: "obsidian",
+        data: { coverage: "configured-paths", paths: safePaths, incomplete: false },
+      });
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 });
 

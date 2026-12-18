@@ -5,11 +5,11 @@ import { getSystemErrorName } from "node:util";
 
 // Directory handles need search permission. Bun does not expose O_SEARCH (macOS), O_PATH, or O_CLOEXEC.
 const searchOnly = process.platform === "darwin" ? 0x40000000 : 0x200000;
-const linuxCloexec = 0x80000;
+const cloexec = process.platform === "darwin" ? 0x01000000 : 0x80000;
 const directoryFlags = searchOnly | constants.O_DIRECTORY | constants.O_NOFOLLOW;
 const fileFlags = constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW;
 const createExclusiveFlags =
-  constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW | linuxCloexec;
+  constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW | cloexec;
 const cString = (value: string) => Buffer.from(`${value}\0`);
 
 export class ContainedFileError extends Error {}
@@ -19,10 +19,12 @@ function unixFileOperations() {
   if (!mac && process.platform !== "linux")
     throw new ContainedFileError("Contained file access requires macOS or Linux.");
 
+  const libPath = mac ? "/usr/lib/libSystem.B.dylib" : "libc.so.6";
   const rename = mac ? "renameatx_np" : "renameat2";
   const errno = mac ? "__error" : "__errno_location";
-  const { symbols } = dlopen(mac ? "/usr/lib/libSystem.B.dylib" : "libc.so.6", {
+  const { symbols } = dlopen(libPath, {
     openat: { args: ["i32", "ptr", "i32"], returns: "i32" },
+    fchmod: { args: ["i32", "u32"], returns: "i32" },
     renameat: { args: ["i32", "ptr", "i32", "ptr"], returns: "i32" },
     unlinkat: { args: ["i32", "ptr", "i32"], returns: "i32" },
     [rename]: { args: ["i32", "ptr", "i32", "ptr", "u32"], returns: "i32" },
@@ -38,14 +40,28 @@ function unixFileOperations() {
     return err > 0 ? Object.assign(error, { code: getSystemErrorName(-err) }) : error;
   };
 
-  let linuxOpenAtCreate:
-    | ((dir: number, path: Buffer, flags: number, mode: number) => number)
-    | undefined;
-  if (!mac) {
-    const linuxCreateLib = dlopen("libc.so.6", {
+  // Prefer the non-variadic `__openat` kernel stub on macOS (passes all 4 args in registers on arm64/x64),
+  // falling back to `openat` + immediate `fchmod` before any write if `__openat` is absent.
+  let openAtCreate: (dir: number, path: Buffer, flags: number, mode: number) => number;
+  if (mac) {
+    const macOpenAt = "__openat";
+    try {
+      const macStub = dlopen(libPath, {
+        [macOpenAt]: { args: ["i32", "ptr", "i32", "u32"], returns: "i32" },
+      });
+      const stub = macStub.symbols[macOpenAt]!;
+      openAtCreate = (dir, path, flags, mode) => stub(dir, path, flags, mode);
+    } catch {
+      const macFallback = dlopen(libPath, {
+        openat: { args: ["i32", "ptr", "i32", "u32"], returns: "i32" },
+      });
+      openAtCreate = (dir, path, flags, mode) => macFallback.symbols.openat(dir, path, flags, mode);
+    }
+  } else {
+    const linuxCreateLib = dlopen(libPath, {
       openat: { args: ["i32", "ptr", "i32", "u32"], returns: "i32" },
     });
-    linuxOpenAtCreate = (dir, path, flags, mode) =>
+    openAtCreate = (dir, path, flags, mode) =>
       linuxCreateLib.symbols.openat(dir, path, flags, mode);
   }
 
@@ -56,13 +72,15 @@ function unixFileOperations() {
       return fd;
     },
     createExclusiveAt(directory: number, name: string, mode: number) {
-      if (!linuxOpenAtCreate) {
-        throw new ContainedFileError(
-          "Directory-fd exclusive creation is only bound via FFI on Linux.",
-        );
-      }
-      const fd = linuxOpenAtCreate(directory, cString(name), createExclusiveFlags, mode & 0o777);
+      const safeMode = mode & 0o777;
+      const fd = openAtCreate(directory, cString(name), createExclusiveFlags, safeMode);
       if (fd < 0) throw failure("Could not create a staging file inside the selected directory.");
+      if (symbols.fchmod(fd, safeMode) !== 0) {
+        const err = failure("Could not set permissions on the staging file.");
+        closeSync(fd);
+        symbols.unlinkat(directory, cString(name), 0);
+        throw err;
+      }
       return fd;
     },
     publish(directory: number, staging: string, name: string) {
@@ -153,47 +171,31 @@ export class ContainedDirectory {
   }
 
   /**
-   * Create a new exclusive regular file directly inside this pinned directory.
-   * On Linux uses `openat(dirfd, name, O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC, mode)`.
-   * On macOS passes `O_NOFOLLOW_ANY` (`0x20000000`) to `open()` on the verified canonical path
-   * so the kernel rejects symlinks in any path component without calling variadic FFI `openat`.
+   * Create a new exclusive regular file directly inside this pinned directory via `openat`
+   * (`O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC`) on both Linux and macOS, setting
+   * permissions via `fchmod` before returning a descriptor-backed handle (never a pathname open).
    */
-  async createExclusiveFile(name: string, mode: number, verifiedDirPath: string) {
+  async createExclusiveFile(name: string, mode: number) {
     this.#assertDirectName(name);
-    if (process.platform === "linux") {
-      const fd = this.#operations.createExclusiveAt(this.#fd, name, mode);
-      let handle: Awaited<ReturnType<typeof open>> | undefined;
+    const fd = this.#operations.createExclusiveAt(this.#fd, name, mode);
+    try {
+      const info = fstatSync(fd);
+      if (!info.isFile() || info.nlink !== 1)
+        throw new ContainedFileError("Created staging file is not a unique regular file.");
+      return await open(
+        `${process.platform === "darwin" ? "/dev/fd" : "/proc/self/fd"}/${fd}`,
+        constants.O_WRONLY,
+      );
+    } catch (error) {
       try {
-        const info = fstatSync(fd);
-        if (!info.isFile() || info.nlink !== 1)
-          throw new ContainedFileError("Created staging file is not a unique regular file.");
-        handle = await open(`/proc/self/fd/${fd}`, constants.O_WRONLY);
-        return handle;
-      } catch (error) {
-        try {
-          this.#operations.unlink(this.#fd, name);
-        } catch {
-          // Best-effort cleanup of newly created staging entry.
-        }
-        throw error;
-      } finally {
-        closeSync(fd);
+        this.#operations.unlink(this.#fd, name);
+      } catch {
+        // Best-effort cleanup of newly created staging entry.
       }
+      throw error;
+    } finally {
+      closeSync(fd);
     }
-    // macOS: O_NOFOLLOW_ANY rejects symlinks at any component of the path.
-    const oNoFollowAny = 0x20000000;
-    const targetPath = verifiedDirPath.endsWith("/")
-      ? `${verifiedDirPath}${name}`
-      : `${verifiedDirPath}/${name}`;
-    return await open(
-      targetPath,
-      constants.O_WRONLY |
-        constants.O_CREAT |
-        constants.O_EXCL |
-        constants.O_NOFOLLOW |
-        oNoFollowAny,
-      mode & 0o777,
-    );
   }
 
   publish(staging: string, name: string) {

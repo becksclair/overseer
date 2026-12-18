@@ -115,7 +115,7 @@ const IBAN_LENGTH_BY_COUNTRY: Readonly<Record<string, number>> = {
 
 // Strictly linear O(n) CommonMark heading and fence patterns (only up to 3 ASCII spaces, never tabs).
 const ATX_HEADING_RE = /^ {0,3}(#{1,6})[ \t\u00A0]+(.+)$/;
-const SETEXT_UNDERLINE_RE = /^ {0,3}(={2,}|-{2,})[ \t]*$/;
+export const SETEXT_UNDERLINE_RE = /^ {0,3}(={2,}|-{2,})[ \t]*$/;
 const NON_SETEXT_CANDIDATE_RE = /^(?: {4}|\t| {0,3}(?:>|[-*+][ \t]|\d{1,9}[.)][ \t]))/;
 
 function isThematicBreakLine(line: string): boolean {
@@ -153,19 +153,31 @@ const TOKEN_PATTERNS: readonly RegExp[] = [
 
 const BEARER_TOKEN_RE = /\b(Bearer)[ \t]+[A-Za-z0-9._~+/-]{8,}=*/gi;
 
+// Unicode horizontal whitespace (\t + all \p{Zs} spaces like NBSP \u00A0, narrow NBSP \u202F, thin space) and dashes.
+const HSPACE_OR_DASH =
+  "[ \\t\\u00A0\\u1680\\u2000-\\u200A\\u202F\\u205F\\u3000\\u2010-\\u2015\\u2212-]";
+const HSPACE_OR_DASH_CHAR_RE =
+  /[ \t\u00A0\u1680\u2000-\u200A\u202F\u205F\u3000\u2010-\u2015\u2212-]/;
+const HSPACE_OR_DASH_GLOBAL_RE =
+  /[ \t\u00A0\u1680\u2000-\u200A\u202F\u205F\u3000\u2010-\u2015\u2212-]+/g;
+
 // Disjoint compact vs separator-delimited IBAN branches (linear time, zero exponential backtracking).
-const IBAN_BODY_PATTERN =
-  "[A-Za-z]{2}\\d{2}(?:[A-Za-z0-9]{11,30}|[ \\t-][A-Za-z0-9]{11,30}|[A-Za-z0-9]{0,8}(?:[ \\t-][A-Za-z0-9]{1,8}){2,10})";
+const IBAN_BODY_PATTERN = `[A-Za-z]{2}\\d{2}(?:[A-Za-z0-9]{11,30}|${HSPACE_OR_DASH}[A-Za-z0-9]{11,30}|[A-Za-z0-9]{0,8}(?:${HSPACE_OR_DASH}[A-Za-z0-9]{1,8}){2,10})`;
 const LABELED_IBAN_RE = new RegExp(
-  `\\b(IBAN)[*_\`"']{0,3}[ \\t]*[:=#-]?[ \\t]*[*_\`"']{0,3}[ \\t]*${IBAN_BODY_PATTERN}\\b`,
+  `\\b(IBAN)[*_\`"']{0,3}[ \\t\\u00A0]*[:=#-]?[ \\t\\u00A0]*[*_\`"']{0,3}[ \\t\\u00A0]*${IBAN_BODY_PATTERN}\\b`,
   "gi",
 );
-const SPANISH_IBAN_RE = /\bES\d{2}(?:[ \t-]?\d{4}){5}\b/gi;
+const SPANISH_IBAN_RE = new RegExp(`\\bES\\d{2}(?:${HSPACE_OR_DASH}?\\d{4}){5}\\b`, "gi");
 const GENERAL_IBAN_CANDIDATE_RE = new RegExp(`\\b(${IBAN_BODY_PATTERN})\\b`, "g");
 
-const CARD_CANDIDATE_RE = /(?<![+\w])(\d(?:[ \t-]?\d){12,18})(?!\w)/g;
-const LABELED_CARD_RE =
-  /\b((?:credit|debit|payment|bank)?[ \t]*card(?:[ \t]+(?:no\.?|num(?:ber)?|#))?|tarjeta(?:[ \t]+(?:de[ \t]+(?:cr[eé]dito|d[eé]bito))?)?)([*_`"']{0,3}[ \t]*[:=#-]?[ \t]*[*_`"']{0,3}[ \t]*)\d(?:[ \t-]?\d){12,18}\b/gi;
+const CARD_CANDIDATE_RE = new RegExp(
+  `(?<![+\\w])(\\d(?:${HSPACE_OR_DASH}?\\d){12,18})(?!\\w)`,
+  "g",
+);
+const LABELED_CARD_RE = new RegExp(
+  `\\b((?:credit|debit|payment|bank)?[ \\t]*card(?:[ \\t]+(?:no\\.?|num(?:ber)?|#))?|tarjeta(?:[ \\t]+(?:de[ \\t]+(?:cr[eé]dito|d[eé]bito))?)?)([*_\`"']{0,3}[ \\t\\u00A0]*[:=#-]?[ \\t\\u00A0]*[*_\`"']{0,3}[ \\t\\u00A0]*)\\d(?:${HSPACE_OR_DASH}?\\d){12,18}\\b`,
+  "gi",
+);
 
 const LABELED_CVV_RE =
   /\b(cvv2?|cvc2?|cid|security[ \t]+code|card[ \t]+code|c[oó]digo[ \t]+de[ \t]+seguridad)[*_`"']{0,3}[ \t]*[:=#-]?[ \t]*[*_`"']{0,3}[ \t]*\d{3,4}\b/gi;
@@ -177,10 +189,15 @@ const LABELED_PIN_CONTEXT_RE =
   /((?:^|[\r\n([,;|])[ \t]*(?:[-*][ \t]+)?|\b(?:card|atm|sim|bank|debit|credit|phone|account|login)[ \t]+)[*_`"']{0,3}(pin(?:[ \t]+code)?|c[oó]digo[ \t]+pin|clave[ \t]+pin)[*_`"']{0,3}[ \t]*[:=#-]?[ \t]*[*_`"']{0,3}[ \t]*\d{4,8}\b/gi;
 
 // Spanish DNI: 8 digits (optional dots `12.345.678`) + check letter from TRWAGMYFPDXBNJZSQVHLCKE.
-const SPANISH_DNI_RE =
-  /\b(?:\d{8}|\d{2}\.\d{3}\.\d{3})(?:-?[A-HJ-NP-TV-Za-hj-np-tv-z]|[ \t]+[A-HJ-NP-TV-Z])\b/g;
+const SPANISH_DNI_RE = new RegExp(
+  `\\b(?:\\d{8}|\\d{2}\\.\\d{3}\\.\\d{3})(?:${HSPACE_OR_DASH}?[A-HJ-NP-TV-Za-hj-np-tv-z]|[ \\t\\u00A0]+[A-HJ-NP-TV-Z])\\b`,
+  "g",
+);
 // Spanish NIE: X/Y/Z + 7 digits + check letter.
-const SPANISH_NIE_RE = /\b[XYZxyz][ \t-]?\d{7}[ \t-]?[A-HJ-NP-TV-Za-hj-np-tv-z]\b/g;
+const SPANISH_NIE_RE = new RegExp(
+  `\\b[XYZxyz]${HSPACE_OR_DASH}?\\d{7}${HSPACE_OR_DASH}?[A-HJ-NP-TV-Za-hj-np-tv-z]\\b`,
+  "g",
+);
 
 // Labeled government IDs; replacer requires at least one digit inside the matched ID token so prose is untouched.
 const LABELED_GOV_ID_RE =
@@ -264,7 +281,7 @@ function stripTrailingColonsLinear(value: string): string {
   return value.slice(0, end);
 }
 
-function normalizeHeadingTitle(raw: string): string {
+export function normalizeMarkdownHeadingTitle(raw: string): string {
   const cleaned = raw
     // Strip zero-width characters and normalize non-breaking spaces.
     .replace(/[\u200B-\u200D\uFEFF]/g, "")
@@ -288,19 +305,33 @@ function normalizeHeadingTitle(raw: string): string {
   );
 }
 
-function matchesForbiddenHeading(normalized: string, forbidden: ReadonlySet<string>): boolean {
-  if (forbidden.has(normalized)) return true;
-  for (const name of forbidden) {
+export function isPlainSetextHeadingCandidate(line: string): boolean {
+  return (
+    line.trim().length > 0 &&
+    !ATX_HEADING_RE.test(line) &&
+    !NON_SETEXT_CANDIDATE_RE.test(line) &&
+    !isThematicBreakLine(line) &&
+    !matchOpeningFence(line)
+  );
+}
+
+function matchForbiddenHeading(
+  normalized: string,
+  forbidden: ReadonlyMap<string, string>,
+): string | undefined {
+  const exact = forbidden.get(normalized);
+  if (exact !== undefined) return exact;
+  for (const [name, canonical] of forbidden) {
     if (
       normalized.startsWith(`${name} (`) ||
       normalized.startsWith(`${name} -`) ||
       normalized.startsWith(`${name} /`) ||
       normalized.startsWith(`${name}:`)
     ) {
-      return true;
+      return canonical;
     }
   }
-  return false;
+  return undefined;
 }
 
 function passesLuhn(digits: string): boolean {
@@ -333,14 +364,16 @@ function matchesKnownCardPrefix(digits: string): boolean {
 }
 
 /** Standard grouped 4-4-4-4 / 4-6-5 Visa, Mastercard, or Amex formatting (even for synthetic test cards). */
+const FORMATTED_VISA_RE = new RegExp(
+  `^4\\d{3}${HSPACE_OR_DASH}\\d{4}${HSPACE_OR_DASH}\\d{4}${HSPACE_OR_DASH}\\d{4}$`,
+);
+const FORMATTED_MC_RE = new RegExp(
+  `^(?:5[1-5]\\d{2}|2(?:22[1-9]|2[3-9]\\d|[3-6]\\d{2}|7[01]\\d|720))${HSPACE_OR_DASH}\\d{4}${HSPACE_OR_DASH}\\d{4}${HSPACE_OR_DASH}\\d{4}$`,
+);
+const FORMATTED_AMEX_RE = new RegExp(`^3[47]\\d{2}${HSPACE_OR_DASH}\\d{6}${HSPACE_OR_DASH}\\d{5}$`);
+
 function isFormattedMajorCard(raw: string): boolean {
-  return (
-    /^4\d{3}[ \t-]\d{4}[ \t-]\d{4}[ \t-]\d{4}$/.test(raw) ||
-    /^(?:5[1-5]\d{2}|2(?:22[1-9]|2[3-9]\d|[3-6]\d{2}|7[01]\d|720))[ \t-]\d{4}[ \t-]\d{4}[ \t-]\d{4}$/.test(
-      raw,
-    ) ||
-    /^3[47]\d{2}[ \t-]\d{6}[ \t-]\d{5}$/.test(raw)
-  );
+  return FORMATTED_VISA_RE.test(raw) || FORMATTED_MC_RE.test(raw) || FORMATTED_AMEX_RE.test(raw);
 }
 
 function findValidIsoIbanPrefixEnd(candidate: string): number {
@@ -353,7 +386,7 @@ function findValidIsoIbanPrefixEnd(candidate: string): number {
   let endIndex = -1;
   for (let i = 0; i < candidate.length; i++) {
     const ch = candidate[i]!;
-    if (ch === " " || ch === "\t" || ch === "-") continue;
+    if (HSPACE_OR_DASH_CHAR_RE.test(ch)) continue;
     alnumCount++;
     if (ch >= "0" && ch <= "9") digitCount++;
     if (alnumCount === expectedLength) {
@@ -365,7 +398,7 @@ function findValidIsoIbanPrefixEnd(candidate: string): number {
   // Require a clean token boundary immediately after the IBAN's exact ISO length.
   if (endIndex < candidate.length) {
     const next = candidate[endIndex]!;
-    if (next !== " " && next !== "\t" && next !== "-") return -1;
+    if (!HSPACE_OR_DASH_CHAR_RE.test(next)) return -1;
   }
   return endIndex;
 }
@@ -452,7 +485,13 @@ export function stripForbiddenMarkdownSections(
   forbiddenSections: readonly string[] = DEFAULT_FORBIDDEN_MARKDOWN_SECTIONS,
 ): { text: string; strippedSections: string[] } {
   const cleaned = markdown.startsWith("\uFEFF") ? markdown.slice(1) : markdown;
-  const forbidden = new Set(forbiddenSections.map(normalizeHeadingTitle));
+  const forbidden = new Map<string, string>();
+  for (const name of forbiddenSections) {
+    const normalized = normalizeMarkdownHeadingTitle(name);
+    if (normalized && !forbidden.has(normalized)) {
+      forbidden.set(normalized, name.trim());
+    }
+  }
   if (forbidden.size === 0) return { text: cleaned, strippedSections: [] };
 
   const lineEnding = cleaned.includes("\r\n") ? "\r\n" : "\n";
@@ -471,27 +510,25 @@ export function stripForbiddenMarkdownSections(
       // Check Setext heading: plain non-structural text line followed by `==+` or `--+`.
       // Never treat lists, blockquotes, indented code, fences, or thematic breaks followed by `---` as headings.
       const nextLine = i + 1 < lines.length && !closedFences.has(i + 1) ? lines[i + 1] : undefined;
-      const isPlainSetextCandidate =
-        nextLine !== undefined &&
-        line.trim().length > 0 &&
-        !ATX_HEADING_RE.test(line) &&
-        !NON_SETEXT_CANDIDATE_RE.test(line) &&
-        !isThematicBreakLine(line) &&
-        !matchOpeningFence(line);
-      const setext = isPlainSetextCandidate ? SETEXT_UNDERLINE_RE.exec(nextLine) : null;
+      const setext =
+        nextLine !== undefined && isPlainSetextHeadingCandidate(line)
+          ? SETEXT_UNDERLINE_RE.exec(nextLine)
+          : null;
 
       if (setext && nextLine !== undefined) {
         const level = setext[1]![0] === "=" ? 1 : 2;
-        const rawTitle = line.trim();
-        const normalized = normalizeHeadingTitle(rawTitle);
+        const normalized = normalizeMarkdownHeadingTitle(line.trim());
 
         if (strippedLevel !== undefined && level <= strippedLevel) {
           strippedLevel = undefined;
         }
 
-        if (strippedLevel === undefined && matchesForbiddenHeading(normalized, forbidden)) {
+        const matchedCanonical =
+          strippedLevel === undefined ? matchForbiddenHeading(normalized, forbidden) : undefined;
+        if (matchedCanonical !== undefined) {
           strippedLevel = level;
-          strippedSections.push(rawTitle);
+          // Record ONLY the canonical configured section name, never untrusted raw heading text.
+          strippedSections.push(matchedCanonical);
           i++; // Skip the underline line too.
           continue;
         }
@@ -507,15 +544,18 @@ export function stripForbiddenMarkdownSections(
       if (heading) {
         const level = heading[1]!.length;
         const rawTitle = stripClosingAtxHashes(heading[2]!);
-        const normalized = normalizeHeadingTitle(rawTitle);
+        const normalized = normalizeMarkdownHeadingTitle(rawTitle);
 
         if (strippedLevel !== undefined && level <= strippedLevel) {
           strippedLevel = undefined;
         }
 
-        if (strippedLevel === undefined && matchesForbiddenHeading(normalized, forbidden)) {
+        const matchedCanonical =
+          strippedLevel === undefined ? matchForbiddenHeading(normalized, forbidden) : undefined;
+        if (matchedCanonical !== undefined) {
           strippedLevel = level;
-          strippedSections.push(rawTitle);
+          // Record ONLY the canonical configured section name, never untrusted raw heading text.
+          strippedSections.push(matchedCanonical);
           continue;
         }
       }
@@ -663,7 +703,7 @@ export function scrubPersonalDataDetailed(
   // 6. Payment card numbers + labeled CVV/CVC/expiry/PINs
   replace(LABELED_CARD_RE, `$1$2${REDACTED_PLACEHOLDER}`);
   text = text.replace(CARD_CANDIDATE_RE, (match) => {
-    const digits = match.replace(/[\s-]+/g, "");
+    const digits = match.replace(HSPACE_OR_DASH_GLOBAL_RE, "");
     if (digits.length < 13 || digits.length > 19) return match;
     // Skip `00`-prefixed international dialing sequences (e.g. `0034 912 345 674`).
     if (digits.startsWith("00")) return match;
@@ -714,6 +754,15 @@ export function scrubPersonalData(input: string, options: PersonalDataScrubOptio
   return scrubPersonalDataDetailed(input, options).text;
 }
 
+function defineSafeOwnProperty(target: Record<string, unknown>, key: string, value: unknown) {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
 /** Recursively scrubs all string values and sensitive-key fields within a JSON-compatible value. */
 export function scrubPersonalDataValue<T>(value: T, options: PersonalDataScrubOptions = {}): T {
   if (typeof value === "string") {
@@ -727,19 +776,23 @@ export function scrubPersonalDataValue<T>(value: T, options: PersonalDataScrubOp
     for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
       if (isSensitiveObjectKey(key)) {
         if (typeof entry === "string" || typeof entry === "number") {
-          out[key] = REDACTED_PLACEHOLDER;
+          defineSafeOwnProperty(out, key, REDACTED_PLACEHOLDER);
           continue;
         }
         if (Array.isArray(entry)) {
-          out[key] = entry.map((item) =>
-            typeof item === "string" || typeof item === "number"
-              ? REDACTED_PLACEHOLDER
-              : scrubPersonalDataValue(item, options),
+          defineSafeOwnProperty(
+            out,
+            key,
+            entry.map((item) =>
+              typeof item === "string" || typeof item === "number"
+                ? REDACTED_PLACEHOLDER
+                : scrubPersonalDataValue(item, options),
+            ),
           );
           continue;
         }
       }
-      out[key] = scrubPersonalDataValue(entry, options);
+      defineSafeOwnProperty(out, key, scrubPersonalDataValue(entry, options));
     }
     return out as T;
   }

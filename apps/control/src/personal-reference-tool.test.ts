@@ -376,7 +376,7 @@ test("strips UTF-8 BOM headings and keeps default forbidden sections even when c
   using local = fixture();
   local.put(
     PERSONAL_REFERENCE_NOTE_PATH,
-    "\uFEFF## Banking\nSecret bank\n## Medical\nPrivate clinic\n## Contact\n### Current Address\nCalle Mayor 42\n",
+    "\uFEFF## Banking (ES91 2100 0418 4502 0005 1332)\nSecret bank\n## Medical\nPrivate clinic\n## Contact\n### Current Address\nCalle Mayor 42\n",
   );
   using reader = await configurePersonalReferenceRead(local.root, () => {}, {
     forbiddenSections: ["Medical"],
@@ -386,8 +386,10 @@ test("strips UTF-8 BOM headings and keeps default forbidden sections even when c
     kind: "untrusted",
     source: "personal_reference",
   });
-  const text = (result as { data: { text: string } }).data.text;
-  expect(text).not.toContain("Secret bank");
-  expect(text).not.toContain("Private clinic");
-  expect(text).toContain("Calle Mayor 42");
+  const data = (result as { data: { text: string; strippedSections: string[] } }).data;
+  expect(data.strippedSections).toEqual(["Banking", "Medical"]);
+  expect(JSON.stringify(result)).not.toContain("ES91");
+  expect(data.text).not.toContain("Secret bank");
+  expect(data.text).not.toContain("Private clinic");
+  expect(data.text).toContain("Calle Mayor 42");
 });

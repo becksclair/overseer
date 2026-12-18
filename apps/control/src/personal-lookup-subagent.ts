@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { BrainOperatorManager } from "@overseer/brain-operator";
 import type { OperatorModelSelection, OperatorToolBinding } from "@overseer/operator-contract";
 import { z } from "zod";
+import type { ObsidianBindOptions } from "./obsidian-read.ts";
 import {
   scrubPersonalData,
   scrubPersonalDataValue,
@@ -138,10 +139,52 @@ export function isAllowedReadOnlyLookupTool(
   return ALLOWED_LOOKUP_TOOLS_BY_SOURCE[source].has(toolName);
 }
 
+const verifiedPhoneSafeObsidianFindBindings = new WeakSet<OperatorToolBinding>();
+
+export type PhoneSafeObsidianSource = {
+  bind(isCurrent: () => boolean, options?: ObsidianBindOptions): OperatorToolBinding | undefined;
+};
+
+/**
+ * Wraps an `ObsidianRead` capability for `external_phone` lookup so `Agents - Personal Reference.md`
+ * is excluded BEFORE `obsidian_find_notes` opens or scans candidates, and all remaining notes have
+ * forbidden Markdown sections stripped and secrets scrubbed BEFORE substring matching — eliminating
+ * any oracle via match count, byte cap, or `incomplete`.
+ */
+export function createPhoneSafeObsidianBinding(
+  obsidian: PhoneSafeObsidianSource,
+  isCurrent: () => boolean,
+  options: Pick<PersonalDataScrubOptions, "extraSecrets" | "extraScrubber"> = {},
+): OperatorToolBinding | undefined {
+  const binding = obsidian.bind(isCurrent, {
+    excludeDiscoveryPath: isPersonalReferenceNotePath,
+    sanitizeDiscoveryText: (_path, text) =>
+      scrubPersonalData(text, {
+        stripForbiddenSections: true,
+        extraSecrets: options.extraSecrets,
+        extraScrubber: options.extraScrubber,
+      }),
+  });
+  if (!binding) return undefined;
+  verifiedPhoneSafeObsidianFindBindings.add(binding);
+  return binding;
+}
+
+/**
+ * Marks a custom/tested `obsidian_find_notes` binding whose implementation already excludes
+ * Personal Reference and scrubs forbidden sections BEFORE substring search.
+ */
+export function markPhoneSafeObsidianFindBinding(
+  binding: OperatorToolBinding,
+): OperatorToolBinding {
+  verifiedPhoneSafeObsidianFindBindings.add(binding);
+  return binding;
+}
+
 /**
  * Validates that an existing `OperatorToolBinding` contains ONLY strictly read-only tools allowed
- * for `source`. Throws `PersonalLookupPolicyError` immediately if any mutating or forbidden tool
- * is present.
+ * for `source`. Throws `PersonalLookupPolicyError` immediately if any mutating, forbidden, or
+ * unguarded `obsidian_find_notes` tool is present.
  */
 export function assertReadOnlyLookupBinding(
   source: PersonalLookupSource,
@@ -156,6 +199,15 @@ export function assertReadOnlyLookupBinding(
     if (!isAllowedReadOnlyLookupTool(source, tool.name)) {
       throw new PersonalLookupPolicyError(
         `Tool "${tool.name}" is not permitted in read-only personal lookup source "${source}"`,
+      );
+    }
+    if (
+      source === "obsidian" &&
+      tool.name === "obsidian_find_notes" &&
+      !verifiedPhoneSafeObsidianFindBindings.has(binding)
+    ) {
+      throw new PersonalLookupPolicyError(
+        'Tool "obsidian_find_notes" must be bound via createPhoneSafeObsidianBinding so Personal Reference and forbidden sections are excluded before discovery search',
       );
     }
   }

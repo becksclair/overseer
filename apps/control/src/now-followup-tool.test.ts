@@ -496,16 +496,83 @@ test("handles UTF-8 BOM without duplicating headings, rejects entries that sanit
     {
       section: "Needs review",
       entry:
-        "See ![[Private.md]], !<>[[Private2.md]], !<>[img](https://evil.example/track.png), `<`` and ![img](https://evil.example) <script>alert(1)</script>",
+        "See ![[Private.md]], !<>[[Private2.md]], !<>[img](https://evil.example/track.png), ![paren](https://evil.example/a(b)), ![ref][id], ![ang](<https://evil.example/c>), !![double](https://evil.example/d), `<`` and ![img](https://evil.example) <script>alert(1)</script>",
     },
     call,
   );
   expect(appended).toMatchObject({ kind: "untrusted", source: "now_followup" });
   const text = local.read(NOW_FOLLOWUP_NOTE_PATH);
   expect(text.match(/^## Needs review$/gm)?.length).toBe(1);
-  expect(text).not.toContain("![[");
-  expect(text).not.toContain("![img]");
+  expect(text).not.toContain("![");
   expect(text).not.toContain("```");
   expect(text).not.toContain("<script>");
   expect(text).toContain("[[Private.md]]");
+  expect(text).toContain("paren");
+  expect(text).toContain("ref");
+});
+
+test("appends under decorated ATX and Setext headings without duplicating sections", () => {
+  const decorated = "# Now\n\n## **Waiting**\n- old item\n\n## Next\n- other\n";
+  const afterDecorated = insertBulletUnderSection(decorated, "Waiting", "- [2026] new item");
+  expect(afterDecorated).toBe(
+    "# Now\n\n## **Waiting**\n- old item\n- [2026] new item\n\n## Next\n- other\n",
+  );
+  expect(afterDecorated.match(/Waiting/g)?.length).toBe(1);
+
+  const setext = "Waiting\n-------\n- old setext item\n\nOther\n-----\n- keep\n";
+  const afterSetext = insertBulletUnderSection(setext, "Waiting", "- [2026] new setext item");
+  expect(afterSetext).toBe(
+    "Waiting\n-------\n- old setext item\n- [2026] new setext item\n\nOther\n-----\n- keep\n",
+  );
+  expect(afterSetext.match(/Waiting/g)?.length).toBe(1);
+});
+
+test("retries cleanly when Now.md is modified externally mid-append so concurrent edits are preserved", async () => {
+  using local = fixture();
+  local.system();
+  const targetFile = local.put(NOW_FOLLOWUP_NOTE_PATH, "# Now\n\n## Waiting\n- initial\n");
+  using writer = await configureNowFollowupWrite(local.root, () => {}, {
+    now: fixedNow,
+    timeZone: "UTC",
+  });
+  const binding = writer!.bind(() => true)!;
+
+  let injectedExternalEdit = false;
+  const openFile = ContainedDirectory.prototype.openFile;
+  const opened = spyOn(ContainedDirectory.prototype, "openFile").mockImplementation(async function (
+    this: ContainedDirectory,
+    path,
+  ) {
+    return await openFile.call(this, path);
+  });
+  const createExclusive = ContainedDirectory.prototype.createExclusiveFile;
+  const created = spyOn(ContainedDirectory.prototype, "createExclusiveFile").mockImplementation(
+    async function (this: ContainedDirectory, name, mode) {
+      const handle = await createExclusive.call(this, name, mode);
+      if (!injectedExternalEdit && name.endsWith(".tmp")) {
+        injectedExternalEdit = true;
+        // Simulate an external Obsidian edit landing between initial read and atomic rename.
+        writeFileSync(targetFile, "# Now\n\n## Waiting\n- initial\n- external concurrent edit\n");
+      }
+      return handle;
+    },
+  );
+
+  try {
+    const result = await binding.invoke(
+      appendNowFollowupToolName,
+      { section: "Waiting", entry: "Follow-up after concurrent edit" },
+      call,
+    );
+    expect(result).toMatchObject({ kind: "untrusted", source: "now_followup" });
+    expect(opened).toHaveBeenCalledTimes(2);
+    const finalContent = local.read(NOW_FOLLOWUP_NOTE_PATH);
+    expect(finalContent).toContain("- initial");
+    expect(finalContent).toContain("- external concurrent edit");
+    expect(finalContent).toContain("Follow-up after concurrent edit");
+    expect(readdirSync(join(local.root, NOW_FOLLOWUP_DIRECTORY))).toEqual(["Now.md"]);
+  } finally {
+    opened.mockRestore();
+    created.mockRestore();
+  }
 });
