@@ -875,9 +875,9 @@ describe("direct phone-call function events", () => {
       expect(ctx.functionCalls[0]).toMatchObject({
         voiceSessionId: "sess-phone",
         providerCallId: "del-lockout-hangup",
-        name: "delegate_to_operator",
+        name: "end_phone_call",
       });
-      expect(ctx.functionCalls[0]?.instruction).toContain("end_phone_call");
+      expect(ctx.functionCalls[0]?.instruction).toContain("permanently locked out");
       expect(ctx.functionCalls[0]?.instruction).not.toContain("secreto falso");
       expect(ctx.errors).toEqual([]);
     } finally {

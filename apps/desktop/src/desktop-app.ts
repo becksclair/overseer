@@ -3002,7 +3002,10 @@ function activeOutputGainDb(): number {
   const personaId = identity?.persona.id ?? defaultsSettings?.persona_id;
   if (!personaId) return 0;
   const persona = settingsPersonas.find((item) => item.id === personaId);
-  return resolveVoiceOptionOutputGainDb(persona?.voices, defaultsSettings?.realtime.voice);
+  return resolveVoiceOptionOutputGainDb(
+    persona?.voices,
+    identity?.livePersona.voice ?? defaultsSettings?.realtime.voice,
+  );
 }
 
 function disposeRemoteAudio(

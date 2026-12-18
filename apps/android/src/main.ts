@@ -469,11 +469,13 @@ let cachedSettingsPersonas: SettingsCapabilities["personas"] = [];
 let cachedDefaultPersonaId: string | undefined;
 let cachedDefaultVoiceId: string | undefined;
 
-function activeAndroidOutputGain(): number {
-  const personaId = thread.identity?.persona.id ?? cachedDefaultPersonaId;
+function activeAndroidOutputGain(session?: OwningClientSession): number {
+  const personaId = session?.persona.id ?? thread.identity?.persona.id ?? cachedDefaultPersonaId;
   if (!personaId) return 1;
   const persona = cachedSettingsPersonas.find((item) => item.id === personaId);
-  const gainDb = resolveVoiceOptionOutputGainDb(persona?.voices, cachedDefaultVoiceId);
+  const voiceId =
+    session?.livePersona.voice ?? thread.identity?.livePersona.voice ?? cachedDefaultVoiceId;
+  const gainDb = resolveVoiceOptionOutputGainDb(persona?.voices, voiceId);
   return dbToLinearGain(gainDb);
 }
 let activeOpenAiGeneration = 0;
@@ -2343,7 +2345,7 @@ async function startOpenAiMedia(
       import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_OPENAI_SENDONLY === "1",
       enabled,
       acceptance,
-      activeAndroidOutputGain(),
+      activeAndroidOutputGain(current),
     );
     if (enabled !== callAudio.inputEnabled) await media.setInputEnabled(callAudio.inputEnabled);
     voiceCall.assertCurrent(generation);

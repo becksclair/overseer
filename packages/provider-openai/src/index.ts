@@ -4759,8 +4759,9 @@ export class OpenAiLiveGateway {
   }
 
   /**
-   * Dispatches a fixed, dialogue-free `end_phone_call` hangup request once an `owner_locked`
-   * call has permanently locked out, ensuring zero locked caller utterances reach the operator.
+   * Dispatches a fixed, dialogue-free `end_phone_call` directly once an `owner_locked` call has
+   * permanently locked out, ensuring zero locked caller utterances reach the operator and bypassing
+   * `owner_locked` operator-delegation blocks.
    */
   private async dispatchLockedOutPhoneHangup(
     call: ActiveCall,
@@ -4778,15 +4779,12 @@ export class OpenAiLiveGateway {
       }
       return;
     }
-    const hangupInstruction =
-      "Phone call owner verification is permanently locked out. End the call cleanly using end_phone_call.";
-    if (this.opts.activeTask?.(call.voiceSessionId) !== undefined) {
-      for (const id of folded) this.fold(call, id);
-      call.work?.folded.push(delegationId);
-      await this.emit(call, "steer_operator", delegationId, hangupInstruction);
-      return;
+    for (const id of folded) this.fold(call, id);
+    const hangupReason = "Owner phone verification is permanently locked out.";
+    await this.emit(call, "end_phone_call", delegationId, hangupReason);
+    if (!call.closed) {
+      this.tell(call, delegationId, hangupReason, "conclude");
     }
-    await this.emit(call, "delegate_to_operator", delegationId, hangupInstruction, folded);
   }
 
   /** Builds a concise phone-call handoff prompt with recent call turns for the sandboxed Brain operator. */
