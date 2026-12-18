@@ -16,6 +16,7 @@ OVERSEER_UPDATES_REMOTE_ROOT=/srv/<path>/overseer-updates
 - `OVERSEER_UPDATES_SSH_HOST` is the SSH host or `~/.ssh/config` alias for Vesper.
 - `OVERSEER_UPDATES_REMOTE_ROOT` is the absolute release directory on Vesper.
 - `OVERSEER_ARCORE_API_KEY` (optional) is an Android-restricted ARCore Geospatial API key embedded into the Android APK (`com.google.android.ar.API_KEY`) to enable outdoor sub-meter VPS bursts; omitting it leaves Android on fused GPS+IMU fallback.
+- `OVERSEER_ARCORE_IOS_API_KEY` (optional) is an iOS bundle-ID-restricted ARCore Geospatial API key embedded into the iPad app (`OverseerARCoreAPIKey` via `scripts/ipad.sh`) to enable outdoor sub-meter VPS bursts; omitting it leaves iPadOS on CoreLocation+CoreMotion fallback.
 
 A non-empty environment variable with the same name overrides the file. The publisher fails before it does any work if a value is missing. A publishable Mac build (`bun run release:mac --publishable`) and an Android release build fail without `OVERSEER_UPDATES_ORIGIN`, so a release never ships without its update channel. Builds that are not releases leave the updater off.
 

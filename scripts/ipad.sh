@@ -26,10 +26,17 @@ fi
 [[ "$team" =~ ^[A-Z0-9]{10}$ ]] || { echo 'Set OVERSEER_APPLE_TEAM to the Xcode team ID.' >&2; exit 1; }
 
 bun run ios:sync
+arcore_ios_key=$(bun --no-env-file run scripts/release-config.ts --optional OVERSEER_ARCORE_IOS_API_KEY)
+xcconfig_file=$(mktemp "${TMPDIR:-/tmp}/overseer-ipad-arcore.XXXXXX.xcconfig")
+trap 'rm -f "$xcconfig_file"' EXIT
+chmod 600 "$xcconfig_file"
+printf 'OVERSEER_ARCORE_IOS_API_KEY = %s\n' "$arcore_ios_key" > "$xcconfig_file"
+
 destination='generic/platform=iOS'
 if [[ "$mode" == install ]]; then destination="platform=iOS,name=$device"; fi
 xcodebuild -quiet -project apps/android/ios/App/App.xcodeproj -scheme App \
   -configuration Debug -destination "$destination" -derivedDataPath "$build" \
+  -xcconfig "$xcconfig_file" \
   -allowProvisioningUpdates -allowProvisioningDeviceRegistration \
   "DEVELOPMENT_TEAM=$team" "MARKETING_VERSION=$version" "CURRENT_PROJECT_VERSION=$build_number" build
 app="$build/Build/Products/Debug-iphoneos/App.app"

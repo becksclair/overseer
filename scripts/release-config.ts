@@ -19,6 +19,7 @@ const RULES = {
 
 const OPTIONAL_RULES = {
   OVERSEER_ARCORE_API_KEY: /^[A-Za-z0-9_-]{16,128}$/,
+  OVERSEER_ARCORE_IOS_API_KEY: /^[A-Za-z0-9_-]{16,128}$/,
 } as const;
 
 export type ReleaseKey = keyof typeof RULES;

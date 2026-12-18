@@ -156,10 +156,16 @@ test("CLI --optional exits 0 with empty stdout when unset, prints valid values, 
   expect(empty.exitCode).toBe(0);
   expect(empty.stdout.toString().trim()).toBe("");
 
-  await writeReleaseEnv('OVERSEER_ARCORE_API_KEY="AIzaSyCliKey_1234567890abcd"\n');
+  await writeReleaseEnv(
+    'OVERSEER_ARCORE_API_KEY="AIzaSyCliKey_1234567890abcd"\nOVERSEER_ARCORE_IOS_API_KEY="AIzaSyIosKey_1234567890abcd"\n',
+  );
   const present = runCli(["--optional", "OVERSEER_ARCORE_API_KEY"]);
   expect(present.exitCode).toBe(0);
   expect(present.stdout.toString().trim()).toBe("AIzaSyCliKey_1234567890abcd");
+
+  const iosPresent = runCli(["--optional", "OVERSEER_ARCORE_IOS_API_KEY"]);
+  expect(iosPresent.exitCode).toBe(0);
+  expect(iosPresent.stdout.toString().trim()).toBe("AIzaSyIosKey_1234567890abcd");
 
   const invalidSecret = "not_valid_secret!";
   const invalid = runCli(["--optional", "OVERSEER_ARCORE_API_KEY"], {

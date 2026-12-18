@@ -281,11 +281,175 @@ private func testFrameFilter() {
   check(f2Emitted?.payload == "scene-A-return", "scene-A return emits cleanly with non-empty payload")
 }
 
+func testGeospatialPoseMath() {
+  // 1. EUS identity quaternion: camera -Z points North (+N = -S), heading=0, pitch=0, roll=0.
+  let north = GeospatialPoseMath.fromEastUpSouthQuaternion(qx: 0, qy: 0, qz: 0, qw: 1)
+  check(north != nil, "identity EUS quaternion valid")
+  if let north {
+    checkClose(north.headingDeg ?? -1, 0.0, eps: 0.01, "EUS identity heading is North (0)")
+    checkClose(north.pitchDeg, 0.0, eps: 0.01, "EUS identity pitch is 0")
+    checkClose(north.rollDeg, 0.0, eps: 0.01, "EUS identity roll is 0")
+  }
+
+  // Rotate -90 deg about +Y (Up) in EUS: camera -Z points East (+X), heading=90.
+  let s45 = sin(-.pi / 4.0)
+  let c45 = cos(-.pi / 4.0)
+  let east = GeospatialPoseMath.fromEastUpSouthQuaternion(qx: 0, qy: s45, qz: 0, qw: c45)
+  checkClose(east?.headingDeg ?? -1, 90.0, eps: 0.01, "EUS -90° yaw heading is East (90)")
+
+  // Rotate 180 deg about +Y: camera -Z points South, heading=180.
+  let south = GeospatialPoseMath.fromEastUpSouthQuaternion(qx: 0, qy: 1, qz: 0, qw: 0)
+  checkClose(south?.headingDeg ?? -1, 180.0, eps: 0.01, "EUS 180° yaw heading is South (180)")
+
+  // Rotate +90 deg about +Y: camera -Z points West, heading=270.
+  let west = GeospatialPoseMath.fromEastUpSouthQuaternion(qx: 0, qy: sin(.pi / 4.0), qz: 0, qw: cos(.pi / 4.0))
+  checkClose(west?.headingDeg ?? -1, 270.0, eps: 0.01, "EUS +90° yaw heading is West (270)")
+
+  // Pitch +30° upward (rotate +30° around +X East): optical -Z tilts upward (+30°).
+  let pitchUp = GeospatialPoseMath.fromEastUpSouthQuaternion(
+    qx: sin(.pi / 12.0), qy: 0, qz: 0, qw: cos(.pi / 12.0)
+  )
+  checkClose(pitchUp?.pitchDeg ?? -99, 30.0, eps: 0.05, "EUS +30° X rotation gives +30° pitch")
+
+  // Invalid quaternions return nil.
+  check(GeospatialPoseMath.fromEastUpSouthQuaternion(qx: 0, qy: 0, qz: 0, qw: 0) == nil, "zero quat rejected")
+  check(GeospatialPoseMath.fromEastUpSouthQuaternion(qx: .nan, qy: 0, qz: 0, qw: 1) == nil, "NaN quat rejected")
+
+  // 2. Lock acceptance thresholds.
+  check(GeospatialPoseMath.isLockAcceptable(horizontalAccuracyM: 5.0, orientationYawAccuracyDeg: 15.0), "boundary lock accepted")
+  check(!GeospatialPoseMath.isLockAcceptable(horizontalAccuracyM: 5.1, orientationYawAccuracyDeg: 10.0), "coarse horizontal rejected")
+  check(!GeospatialPoseMath.isLockAcceptable(horizontalAccuracyM: 2.0, orientationYawAccuracyDeg: 15.1), "coarse yaw rejected")
+  check(!GeospatialPoseMath.isLockAcceptable(horizontalAccuracyM: -1.0, orientationYawAccuracyDeg: 5.0), "negative accuracy rejected")
+
+  // 3. IMU bias fusion + wrap-around + urban-canyon GPS baseline drift.
+  let lock = GeospatialPoseMath.VpsLock(
+    latitude: 39.5750,
+    longitude: -0.3260,
+    altitudeM: 12.4,
+    horizontalAccuracyM: 1.2,
+    headingDeg: 10.0,
+    headingAccuracyDeg: 3.5,
+    imuHeadingAtLockDeg: 350.0, // +20° compass bias
+    gpsLatAtLock: 39.5754,      // ~44m static urban-canyon GPS multipath offset from VPS
+    gpsLonAtLock: -0.3260,
+    lockedAtMs: 1_000
+  )
+
+  // Static GPS still at 39.5754 must NOT expire the lock even though it is 44m from VPS lat.
+  let fused = GeospatialPoseMath.fuseWithImu(
+    lock: lock,
+    liveImuHeadingDeg: 355.0,
+    liveGpsLat: 39.5754,
+    liveGpsLon: -0.3260,
+    nowMs: 11_000
+  )
+  check(fused != nil, "urban-canyon static GPS baseline preserves VPS lock")
+  if let fused {
+    checkClose(fused.headingDeg, 15.0, eps: 0.01, "IMU bias (+20°) fused across 360° wrap (355 -> 15)")
+    check(fused.location.source == "vps", "fused source is vps")
+    check(fused.location.ageMs == 10_000, "fused ageMs computed cleanly")
+    checkClose(fused.location.accuracyM ?? -1, 1.2, eps: 0.01, "fused preserves VPS accuracy")
+    checkClose(fused.location.headingAccuracyDeg ?? -1, 3.5, eps: 0.01, "fused preserves yaw accuracy")
+  }
+
+  // Walking ~33m north from lock GPS baseline (39.5754 -> 39.5757) expires the lock.
+  let drifted = GeospatialPoseMath.fuseWithImu(
+    lock: lock,
+    liveImuHeadingDeg: 355.0,
+    liveGpsLat: 39.5757,
+    liveGpsLon: -0.3260,
+    nowMs: 12_000
+  )
+  check(drifted == nil, "walking >25m from lock GPS baseline expires VPS lock")
+
+  // Age > 60s expires the lock.
+  let expired = GeospatialPoseMath.fuseWithImu(
+    lock: lock,
+    liveImuHeadingDeg: 355.0,
+    liveGpsLat: 39.5754,
+    liveGpsLon: -0.3260,
+    nowMs: 62_000
+  )
+  check(expired == nil, "lock older than 60s expires")
+
+  // 4. BurstPolicy gates, cooldowns, drift re-burst, and permanent disable.
+  let policy = GeospatialPoseMath.BurstPolicy()
+  check(
+    !policy.shouldStartBurst(
+      facing: "user", arCoreConfigured: true, fineLocationGranted: true,
+      gpsLat: 39.575, gpsLon: -0.326, gpsAccuracyM: 12, gpsAgeMs: 500, nowMs: 1_000
+    ),
+    "front camera never triggers VPS burst"
+  )
+  check(
+    !policy.shouldStartBurst(
+      facing: "environment", arCoreConfigured: true, fineLocationGranted: false,
+      gpsLat: 39.575, gpsLon: -0.326, gpsAccuracyM: 12, gpsAgeMs: 500, nowMs: 1_000
+    ),
+    "reduced location accuracy never triggers VPS burst"
+  )
+  check(
+    policy.shouldStartBurst(
+      facing: "environment", arCoreConfigured: true, fineLocationGranted: true,
+      gpsLat: 39.575, gpsLon: -0.326, gpsAccuracyM: 12, gpsAgeMs: 500, nowMs: 1_000
+    ),
+    "rear camera with full accuracy outdoor GPS triggers initial VPS burst"
+  )
+  check(policy.tryBeginBurst(), "tryBeginBurst succeeds once")
+  check(!policy.tryBeginBurst(), "tryBeginBurst blocks concurrent burst")
+  policy.recordBurstSucceeded(lock)
+
+  // Within 12s success cooldown, even 35m drift does not immediately re-burst.
+  check(
+    !policy.shouldStartBurst(
+      facing: "environment", arCoreConfigured: true, fineLocationGranted: true,
+      gpsLat: 39.5758, gpsLon: -0.3260, gpsAccuracyM: 10, gpsAgeMs: 500, nowMs: 10_000
+    ),
+    "12s success re-burst cooldown prevents multipath thrashing"
+  )
+  // After 12s cooldown with >25m drift from lock GPS baseline, re-burst triggers.
+  check(
+    policy.shouldStartBurst(
+      facing: "environment", arCoreConfigured: true, fineLocationGranted: true,
+      gpsLat: 39.5758, gpsLon: -0.3260, gpsAccuracyM: 10, gpsAgeMs: 500, nowMs: 15_000
+    ),
+    "drift >25m after 12s cooldown triggers re-burst"
+  )
+
+  // Transient failure sets 30s cooldown; permanent failure disables permanently.
+  check(policy.tryBeginBurst(), "begin second burst")
+  policy.recordBurstFailed(permanent: false, nowMs: 15_000)
+  check(
+    !policy.shouldStartBurst(
+      facing: "environment", arCoreConfigured: true, fineLocationGranted: true,
+      gpsLat: 39.5758, gpsLon: -0.3260, gpsAccuracyM: 10, gpsAgeMs: 500, nowMs: 40_000
+    ),
+    "transient failure enforces 30s cooldown"
+  )
+  check(
+    policy.shouldStartBurst(
+      facing: "environment", arCoreConfigured: true, fineLocationGranted: true,
+      gpsLat: 39.5758, gpsLon: -0.3260, gpsAccuracyM: 10, gpsAgeMs: 500, nowMs: 46_000
+    ),
+    "retry allowed after 30s failure cooldown"
+  )
+  check(policy.tryBeginBurst(), "begin third burst")
+  policy.recordBurstFailed(permanent: true, nowMs: 46_000)
+  check(
+    !policy.shouldStartBurst(
+      facing: "environment", arCoreConfigured: true, fineLocationGranted: true,
+      gpsLat: 39.5758, gpsLon: -0.3260, gpsAccuracyM: 10, gpsAgeMs: 500, nowMs: 200_000
+    ),
+    "permanent failure disables future VPS bursts"
+  )
+}
+
 @main
 enum CameraSpatialTestsMain {
   static func main() {
     testPoseMath()
     testFrameFilter()
+    testGeospatialPoseMath()
 
     if failures > 0 {
       fputs("CameraSpatialTests: \(passed) passed, \(failures) failed\n", stderr)

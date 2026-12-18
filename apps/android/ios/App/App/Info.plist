@@ -6,6 +6,13 @@
 	<string>Share your approximate town and local weather with Kate and the operator during calls.</string>
 	<key>NSLocationDefaultAccuracyReduced</key>
 	<true/>
+	<key>NSLocationTemporaryUsageDescriptionDictionary</key>
+	<dict>
+		<key>OverseerGeospatialVPS</key>
+		<string>Temporarily use precise location while your rear live camera is active so Kate can pinpoint nearby places outdoors.</string>
+	</dict>
+	<key>OverseerARCoreAPIKey</key>
+	<string>$(OVERSEER_ARCORE_IOS_API_KEY)</string>
 	<key>NSCameraUsageDescription</key>
 	<string>Scan an Overseer pairing code, attach a photo, or share live camera frames with Kate when you turn on the camera during a voice call.</string>
 	<key>NSMotionUsageDescription</key>
