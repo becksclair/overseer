@@ -1,55 +1,198 @@
-// Match direct signoffs, including greetings exchanged after a short thank-you.
-const signoff =
-  /^(?:good\s?bye|bye(?: bye)?(?: for now)?|(?:i ll )?(?:(?:speak to|talk to|see|catch) (?:you|ya) (?:soon|later)|see (?:ya|you))|that (?:s|is) (?:it|all) for now|that will be all for now|i (?:have|need) to go|i ve got to go|gotta go)\b/u;
-const courtesy =
-  /^(?:okay|ok|all right|alright|well|yeah|yes|uh|um|oh|kate|babe|please|(?:thanks|thank you)(?: again| so much| a lot| for (?:the|your) help)?|take care|have a (?:good|great|nice) (?:day|night))\b/u;
-const decline = /^(?:nope|nah|no|i m good)\b/u;
-const completion =
-  /^(?:nothing else|that (?:s|is) (?:all|it)|i (?:don t|do not) need anything else)\b/u;
-const goodbyeInReply =
-  /\b(?:good[ -]?bye|bye|talk (?:to )?you (?:soon|later)|(?:see|catch) (?:you|ya)(?: later| soon)?|take care|have a (?:good|great|nice) (?:day|night|walk))\b/iu;
-const quotedSpeech =
-  /["“”:\n]|\b(?:say|saying|said|tell|quote|text|write|send|translate|dictate|dictating|message)\b/iu;
-const sentenceEnded = /[.!?]\s*$/u;
-const hangupRequest =
-  /^(?:(?:okay|ok|kate|please)[\s,!.]+)*(?:(?:can|could|would) you (?:please )?)?(?:hang up(?: (?:this|the) call)?|end (?:this|the) call)(?:[, ]+(?:please|thanks|thank you|kate))*[.!?\s]*$/iu;
+import { defineLocaleCatalog, forLocale, type VoiceLocale } from "./locale.ts";
+
+export type SpokenFarewellOptions = {
+  locale?: VoiceLocale;
+  assistantName?: string;
+};
+
+type CompiledFarewellPatterns = {
+  signoff: RegExp;
+  courtesy: RegExp;
+  decline: RegExp;
+  completion: RegExp;
+  hangupRequest: RegExp;
+};
+
+type FarewellLocalePack = {
+  normalize: (text: string) => string;
+  cleanForPhrases: (text: string) => string;
+  hangupText: (text: string) => string;
+  leadingDecline: RegExp;
+  hasQuestion: (text: string) => boolean;
+  rejectQuotedSpeech: boolean;
+  quotedSpeech: (text: string) => boolean;
+  goodbyeInReply: (text: string) => boolean;
+  wrapUp: (reply: string) => boolean;
+  trailingThanks: RegExp;
+  compile: (escapedAssistant: string) => CompiledFarewellPatterns;
+};
+
+type FarewellRules = {
+  pack: FarewellLocalePack;
+  patterns: CompiledFarewellPatterns;
+};
+
+const DEFAULT_ASSISTANT_NAME = "Kate";
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function normalizeSpanish(text: string): string {
+  return text
+    .normalize("NFD")
+    .replace(/\p{M}+/gu, "")
+    .toLowerCase();
+}
+
+function stripSoundCues(text: string): string {
+  return text.replace(
+    /\[(?:risas?|suspiros?|bostezos?|carcajadas?|chuckles?|laughs?|laughter|sighs?)\s*(?:\]|$)/gu,
+    " ",
+  );
+}
+
+const farewellLocalePacks = defineLocaleCatalog<FarewellLocalePack>({
+  en: {
+    normalize: (text) => text.toLowerCase(),
+    cleanForPhrases: (text) =>
+      stripSoundCues(text.toLowerCase())
+        .replace(/\b[a-z][-–]\s+/gu, " ")
+        .replace(/[^\p{L}\p{N}]+/gu, " ")
+        .trim()
+        .replace(/\b(that s|that is) \1\b/gu, "$1"),
+    hangupText: (text) => text.trim(),
+    leadingDecline: /^(?:nope|nah|no)\b\s*/u,
+    hasQuestion: (text) => text.includes("?"),
+    rejectQuotedSpeech: false,
+    quotedSpeech: (text) =>
+      /["“”:\n]|\b(?:say|saying|said|tell|quote|text|write|send|translate|dictate|dictating|message)\b/iu.test(
+        text,
+      ),
+    goodbyeInReply: (text) =>
+      /\b(?:good[ -]?bye|bye|talk (?:to )?you (?:soon|later)|(?:see|catch) (?:you|ya)(?: later| soon)?|take care|have a (?:good|great|nice) (?:day|night|walk))\b/iu.test(
+        text,
+      ),
+    wrapUp: (reply) => /\banything else\b[^?.!]{0,75}\?\s*$/iu.test(reply),
+    trailingThanks: /[.!]\s+(?=(?:(?:uh|um)[, ]+)?thank(?:s| you)\b)/iu,
+    compile: (assistant) => ({
+      signoff:
+        /^(?:good\s?bye|bye(?: bye)?(?: for now)?|(?:i ll )?(?:(?:speak to|talk to|see|catch) (?:you|ya) (?:soon|later)|see (?:ya|you))|that (?:s|is) (?:it|all) for now|that will be all for now|i (?:have|need) to go|i ve got to go|gotta go)\b/u,
+      courtesy: new RegExp(
+        `^(?:okay|ok|all right|alright|well|yeah|yes|uh|um|oh|${assistant}|babe|please|(?:thanks|thank you)(?: again| so much| a lot| for (?:the|your) help)?|take care|have a (?:good|great|nice) (?:day|night))\\b`,
+        "u",
+      ),
+      decline: /^(?:nope|nah|no|i m good)\b/u,
+      completion:
+        /^(?:nothing else|that (?:s|is) (?:all|it)|i (?:don t|do not) need anything else)\b/u,
+      hangupRequest: new RegExp(
+        `^(?:(?:okay|ok|${assistant}|please)[\\s,!.]+)*(?:(?:can|could|would) you (?:please )?)?(?:hang up(?: (?:this|the) call)?|end (?:this|the) call)(?:[, ]+(?:please|thanks|thank you|${assistant}))*[.!?\\s]*$`,
+        "iu",
+      ),
+    }),
+  },
+  "es-ES": {
+    normalize: normalizeSpanish,
+    cleanForPhrases: (text) =>
+      stripSoundCues(normalizeSpanish(text))
+        .replace(/\b[a-z][-–]\s+/gu, " ")
+        .replace(/[^\p{L}\p{N}]+/gu, " ")
+        .trim(),
+    hangupText: (text) =>
+      stripSoundCues(normalizeSpanish(text))
+        .replace(/[^\p{L}\p{N}]+/gu, " ")
+        .trim(),
+    leadingDecline: /^(?:no|que va)\b\s*/u,
+    hasQuestion: (text) => /[?¿]/u.test(text),
+    rejectQuotedSpeech: true,
+    quotedSpeech: (text) =>
+      /["“”«»:\n]/u.test(text) ||
+      /\b(?:di|dile|decir|diciendo|dijo|cita|escribe|manda|envia|traduce|dicta|dictando|mensaje)\b/u.test(
+        normalizeSpanish(text),
+      ),
+    goodbyeInReply: (text) =>
+      /\b(?:adios|hasta (?:luego|pronto|manana)|nos vemos(?: pronto| luego)?|hablamos(?: pronto| luego)?|chao|chau|cuidate|que tengas (?:un buen dia|una buena noche|buen paseo)|que descanses|un beso)\b/u.test(
+        normalizeSpanish(text),
+      ),
+    wrapUp: (reply) =>
+      /\b(?:algo mas|necesitas algo mas|alguna cosa mas)\b[^?.!]{0,75}\?\s*$/u.test(
+        normalizeSpanish(reply),
+      ),
+    trailingThanks:
+      /[.!]\s+¡?(?=(?:(?:eh|um)[, ]+)?(?:(?:muchas|much[ií]simas|mil)\s+)?gracias\b)/iu,
+    compile: (assistant) => ({
+      signoff:
+        /^(?:adios|hasta (?:luego|pronto|manana)|nos vemos(?: pronto| luego)?|hablamos(?: pronto| luego)?|chao|chau|me tengo que ir|me voy ya|eso (?:es|seria) todo por ahora|ya esta por ahora|(?:venga|bueno|vale) (?:adios|hasta luego|chao|buenas noches))\b/u,
+      courtesy: new RegExp(
+        `^(?:vale|bueno|venga|buenas noches|eso es|genial|perfecto|estupendo|fenomenal|de acuerdo|okay|ok|si|oye|eh|uh|um|ah|oh|por favor|(?:muchas |muchisimas |mil )?gracias(?: otra vez| de nuevo| por todo| por la ayuda| por tu ayuda)?|cuidate|que tengas (?:un buen dia|una buena noche|buen dia|buena noche)|que descanses|un beso|besos|un abrazo|carino|guapa|tia|${assistant})\\b`,
+        "u",
+      ),
+      decline: /^(?:no hace falta|que va|estoy bien|asi esta bien|no|nada)\b/u,
+      completion:
+        /^(?:nada mas|eso es todo|ya esta|no necesito nada mas|con eso me vale|con eso vale|ya estaria)\b/u,
+      hangupRequest: new RegExp(
+        `^(?:(?:vale|okay|ok|oye|por favor|${assistant}) +)*(?:(?:puedes|podrias) +)?(?:(?:colgar|cuelga)(?: +(?:la llamada|esta llamada))?|(?:terminar|termina|corta|cortar) +(?:la llamada|esta llamada))(?: +(?:por favor|gracias|${assistant}))*$`,
+        "u",
+      ),
+    }),
+  },
+});
+
+function createFarewellRules(options?: SpokenFarewellOptions): FarewellRules {
+  const pack = forLocale(farewellLocalePacks, options?.locale);
+  const assistantName = options?.assistantName ?? DEFAULT_ASSISTANT_NAME;
+  const normalizedName =
+    pack.normalize(assistantName).trim() || pack.normalize(DEFAULT_ASSISTANT_NAME);
+  return { pack, patterns: pack.compile(escapeRegExp(normalizedName)) };
+}
+
+function matchesHangupRequest(text: string, rules: FarewellRules): boolean {
+  return rules.patterns.hangupRequest.test(rules.pack.hangupText(text));
+}
 
 /** A standalone request to end this call is handled by the media client. */
-export function isSpokenHangupRequest(text: string): boolean {
-  return hangupRequest.test(text.trim());
+export function isSpokenHangupRequest(text: string, options?: SpokenFarewellOptions): boolean {
+  return matchesHangupRequest(text, createFarewellRules(options));
 }
 
 type ClosingKind = "hangup" | "signoff" | "completion" | "courtesy";
 
-function closingKind(text: string, afterWrapUp = false): ClosingKind | undefined {
-  if (isSpokenHangupRequest(text)) return "hangup";
-  if (text.includes("?")) return;
-  const whole = closingPhrases(text, afterWrapUp);
+const sentenceEnded = /[.!?]\s*$/u;
+
+function closingKind(
+  text: string,
+  afterWrapUp: boolean,
+  rules: FarewellRules,
+): ClosingKind | undefined {
+  if (matchesHangupRequest(text, rules)) return "hangup";
+  if (rules.pack.hasQuestion(text)) return;
+  if (rules.pack.rejectQuotedSpeech && rules.pack.quotedSpeech(text)) return;
+  const whole = closingPhrases(text, afterWrapUp, rules);
   if (whole) return whole;
   // Live transcripts can include a remark before the trailing “Thanks. Bye.”
   // Keep quoted or dictated speech together, even when it spans several sentences.
-  const thanks = /[.!]\s+(?=(?:(?:uh|um)[, ]+)?thank(?:s| you)\b)/iu.exec(text);
-  if (thanks && !quotedSpeech.test(text))
-    return closingPhrases(text.slice(thanks.index + thanks[0].length), false);
+  const thanks = rules.pack.trailingThanks.exec(text);
+  if (thanks && !rules.pack.quotedSpeech(text))
+    return closingPhrases(text.slice(thanks.index + thanks[0].length), false, rules);
 }
 
-function closingPhrases(text: string, afterWrapUp: boolean): ClosingKind | undefined {
-  let rest = text
-    .toLowerCase()
-    .replace(/\[(?:chuckles?|laughs?|laughter|sighs?)\s*(?:\]|$)/gu, " ")
-    .replace(/\b[a-z][-–]\s+/gu, " ")
-    .replace(/[^\p{L}\p{N}]+/gu, " ")
-    .trim()
-    .replace(/\b(that s|that is) \1\b/gu, "$1");
-  if (!afterWrapUp) rest = rest.replace(/^(?:nope|nah|no)\b\s*/u, "");
+function closingPhrases(
+  text: string,
+  afterWrapUp: boolean,
+  rules: FarewellRules,
+): ClosingKind | undefined {
+  const { pack, patterns } = rules;
+  let rest = pack.cleanForPhrases(text);
+  if (!afterWrapUp) rest = rest.replace(pack.leadingDecline, "");
   if (!rest) return;
   let kind: ClosingKind = "courtesy";
   while (rest) {
-    const closing = signoff.exec(rest) ?? (afterWrapUp ? decline.exec(rest) : null);
-    const done = completion.exec(rest);
-    const phrase = closing ?? done ?? courtesy.exec(rest);
+    const closing = patterns.signoff.exec(rest);
+    const done = patterns.completion.exec(rest);
+    const declined = afterWrapUp ? patterns.decline.exec(rest) : null;
+    const phrase = closing ?? done ?? declined ?? patterns.courtesy.exec(rest);
     if (!phrase) return;
-    if (closing || (done && afterWrapUp)) kind = "signoff";
+    if (closing || ((done || declined) && afterWrapUp)) kind = "signoff";
     else if (done && kind === "courtesy") kind = "completion";
     rest = rest.slice(phrase[0].length).trimStart();
   }
@@ -71,17 +214,23 @@ export class SpokenFarewell {
   #answeredWrapUp = false;
   #returningGoodbye = false;
   #timer?: ReturnType<typeof setTimeout>;
+  #rules: FarewellRules;
 
   constructor(
     private readonly endCall: () => void,
     private readonly isPlaybackActive: () => boolean = () => false,
-  ) {}
+    options?: SpokenFarewellOptions,
+  ) {
+    this.#rules = createFarewellRules(options);
+  }
 
   get pending() {
     return (
       this.#closing === "hangup" ||
       this.#closing === "signoff" ||
-      (this.#closing === "completion" && this.#hasGoodbyeReply() && !quotedSpeech.test(this.#reply))
+      (this.#closing === "completion" &&
+        this.#hasGoodbyeReply() &&
+        !this.#rules.pack.quotedSpeech(this.#reply))
     );
   }
 
@@ -139,7 +288,9 @@ export class SpokenFarewell {
       // Keep the beginning rather than the tail: a long quotation is still a quotation.
       this.#caller = (this.#caller + delta).slice(0, 513);
       this.#closing =
-        this.#caller.length <= 512 ? closingKind(this.#caller, this.#answeredWrapUp) : undefined;
+        this.#caller.length <= 512
+          ? closingKind(this.#caller, this.#answeredWrapUp, this.#rules)
+          : undefined;
     } else {
       // Transcripts can lead their audio. Keep these fragments provisional until
       // new model audio arrives; releasing the old turn alone discards them.
@@ -160,7 +311,9 @@ export class SpokenFarewell {
 
   #hasGoodbyeReply() {
     if (!this.#reply.trim()) return this.#returningGoodbye && this.#closing === "signoff";
-    return goodbyeInReply.test(this.#reply) && !this.#reply.includes("?");
+    return (
+      this.#rules.pack.goodbyeInReply(this.#reply) && !this.#rules.pack.hasQuestion(this.#reply)
+    );
   }
 
   #canStartDuringSettle() {
@@ -169,13 +322,16 @@ export class SpokenFarewell {
       !this.pending &&
       sentenceEnded.test(this.#caller) &&
       sentenceEnded.test(this.#reply) &&
-      !quotedSpeech.test(this.#caller) &&
-      !(closingKind(this.#caller) === "courtesy" && this.#hasGoodbyeReply())
+      !this.#rules.pack.quotedSpeech(this.#caller) &&
+      !(
+        closingKind(this.#caller, this.#answeredWrapUp, this.#rules) === "courtesy" &&
+        this.#hasGoodbyeReply()
+      )
     );
   }
 
   #startTurn(awaitingRelease = false) {
-    const wrapUp = /\banything else\b[^?.!]{0,75}\?\s*$/iu.test(this.#reply);
+    const wrapUp = this.#rules.pack.wrapUp(this.#reply);
     const reply = this.#unconfirmedReply;
     // A caller may answer our goodbye with one more "Bye" before playback drains.
     // Only another complete signoff may use the previous turn's reply.

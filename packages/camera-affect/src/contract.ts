@@ -7,6 +7,7 @@
  * or diagnostics.
  */
 import type { CameraFrame, SceneMs, VisionUsage } from "@overseer/camera-vision";
+import type { VoiceLocale } from "@overseer/protocol";
 
 export type { CameraFrame, SceneClock, SceneMs, VisionUsage } from "@overseer/camera-vision";
 export { addUsage, NO_USAGE } from "@overseer/camera-vision";
@@ -317,6 +318,8 @@ export interface AffectDecisionInput {
   frames?: readonly CameraFrame[];
   /** True when the voice call is in standby; suppresses proactive actions. */
   standby?: boolean;
+  /** Voice locale for spoken cue text and instructions (defaults to English). */
+  locale?: VoiceLocale;
   signal?: AbortSignal;
 }
 

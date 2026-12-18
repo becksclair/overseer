@@ -95,7 +95,35 @@ export { reminderCreateControlMessageSchema } from "./reminder-create.ts";
 export type { ReminderCreateCard, ReminderCreateControlMessage } from "./reminder-create.ts";
 export { reminderMoveControlMessageSchema } from "./reminder-move.ts";
 export type { ReminderMoveCard, ReminderMoveControlMessage } from "./reminder-move.ts";
-export { isSpokenHangupRequest, SpokenFarewell } from "./spoken-farewell.ts";
+import { voiceLocaleSchema } from "./locale.ts";
+export {
+  DEFAULT_VOICE_LOCALE,
+  SUPPORTED_VOICE_LOCALES,
+  defineLocaleCatalog,
+  forLocale,
+  resolveVoiceLocale,
+  voiceLocaleSchema,
+  type LocaleCatalog,
+  type VoiceLocale,
+} from "./locale.ts";
+export {
+  isSpokenHangupRequest,
+  SpokenFarewell,
+  type SpokenFarewellOptions,
+} from "./spoken-farewell.ts";
+
+/** OpenAI Prompt-to-Voice IDs (`voice_...`) must be sent as `{ id }` in GPT-Live session payloads. */
+export function formatOpenAiLiveVoice(voice: string): string | { id: string } {
+  return voice.startsWith("voice_") ? { id: voice } : voice;
+}
+
+export const personaVoiceOptionSchema = z
+  .object({
+    id: z.string().regex(/^[a-z][a-z0-9_-]{0,63}$/),
+    label: z.string().min(1).max(128),
+  })
+  .strict();
+export type PersonaVoiceOption = z.infer<typeof personaVoiceOptionSchema>;
 export { reminderAckPath, reminderListResponseSchema, reminderResumeRequest } from "./reminders.ts";
 export type { PausedReminder, ReminderItem, ScheduledReminder } from "./reminders.ts";
 export {
@@ -660,6 +688,10 @@ export const voiceSettingsSchema = z
       .object({
         provider: z.literal("openai"),
         model: openAiRealtimeModelSchema,
+        voice: z
+          .string()
+          .regex(/^[a-z][a-z0-9_-]{0,63}$/)
+          .optional(),
       })
       .strict(),
     operator: operatorSettingsSchema,
@@ -713,6 +745,7 @@ export const SETTINGS_CAPABILITIES_BASE = {
       "persona_id",
       "realtime.provider",
       "realtime.model",
+      "realtime.voice",
       "operator.provider_instance_id",
       "operator.model",
       "operator.options",
@@ -751,6 +784,8 @@ export const settingsCapabilitiesSchema = z
             displayName: z.string().min(1).max(128),
             revision: z.number().int().positive(),
             description: z.string().min(1).max(512),
+            language: voiceLocaleSchema.optional(),
+            voices: z.array(personaVoiceOptionSchema).min(1).max(16).optional(),
           })
           .strict(),
       )
@@ -920,6 +955,7 @@ export const personaSummarySchema = z
     id: z.string().regex(/^[a-z][a-z0-9-]{0,63}$/),
     revision: z.number().int().positive(),
     displayName: z.string().min(1).max(128),
+    language: voiceLocaleSchema.optional(),
   })
   .strict();
 export type PersonaSummary = z.infer<typeof personaSummarySchema>;

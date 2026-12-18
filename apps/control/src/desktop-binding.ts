@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { desktopObservation, type OperatorToolBinding } from "@overseer/operator-contract";
+import { defineLocaleCatalog, forLocale, type VoiceLocale } from "@overseer/protocol";
 import type { DesktopRun } from "./desktop-access.ts";
 import {
   isDesktopFileRead,
@@ -18,19 +19,146 @@ import type {
   SkyDesktopWindow,
 } from "./sky-desktop.ts";
 
+type DesktopFileNoticeMap = Record<
+  Extract<DesktopFilesResult, { kind: "refused" }>["code"],
+  string
+>;
+
+interface DesktopBindingCopy {
+  readonly fileNotice: DesktopFileNoticeMap;
+  readonly dialog: string;
+  readonly unconfirmedInput: string;
+  readonly repeatingScreen: string;
+  readonly unconfirmedFileChange: string;
+  readonly verifiedFileMoved: string;
+  readonly verifiedFileRenamed: string;
+  readonly verifiedFilePrefix: string;
+  readonly invalidStep: string;
+  readonly stoppedRepeating: string;
+  readonly refusalNotices: Readonly<Record<string, string>>;
+  readonly announced: ReadonlySet<string>;
+  readonly milestones: ReadonlyMap<string, string>;
+}
+
 // These are spoken only when no scoped answer could be delivered. Keep the
 // operator's recovery instructions and untrusted names out of the call.
-const fileNotice = {
-  InvalidArguments: "I couldn't identify the requested file or folder.",
-  StaleEntry: "That file or folder changed or is no longer available.",
-  DestinationExists: "An entry already exists there. Nothing was replaced.",
-  DuplicateAction: "I already tried that file change and didn't repeat it.",
-  SpeechChanged: "I paused the file change when you spoke.",
-  FileUnavailable: "I couldn't complete that file operation on your Mac.",
-  DownloadUnavailable: "I couldn't verify the selected download.",
-  FileLimit: "I couldn't check the whole folder.",
-  UncertainChange: "I couldn't verify the previous file change and didn't try it again.",
-} satisfies Record<Extract<DesktopFilesResult, { kind: "refused" }>["code"], string>;
+const DESKTOP_BINDING_COPY = defineLocaleCatalog<DesktopBindingCopy>({
+  en: {
+    fileNotice: {
+      InvalidArguments: "I couldn't identify the requested file or folder.",
+      StaleEntry: "That file or folder changed or is no longer available.",
+      DestinationExists: "An entry already exists there. Nothing was replaced.",
+      DuplicateAction: "I already tried that file change and didn't repeat it.",
+      SpeechChanged: "I paused the file change when you spoke.",
+      FileUnavailable: "I couldn't complete that file operation on your Mac.",
+      DownloadUnavailable: "I couldn't verify the selected download.",
+      FileLimit: "I couldn't check the whole folder.",
+      UncertainChange: "I couldn't verify the previous file change and didn't try it again.",
+    },
+    dialog: "A dialog is open.",
+    unconfirmedInput: "One input could not be confirmed.",
+    repeatingScreen: "The same steps led back to the same screen.",
+    unconfirmedFileChange: "I couldn't verify the file change. I stopped without trying it again.",
+    verifiedFileMoved:
+      "I verified that the file reached its destination and left the original folder.",
+    verifiedFileRenamed: "I verified the new filename and that the old name is gone.",
+    verifiedFilePrefix: "I verified a file change. ",
+    invalidStep: "I couldn't prepare a valid Mac step, so I stopped before sending it.",
+    stoppedRepeating:
+      "I stopped repeating the same steps on your Mac. I couldn't confirm the result.",
+    refusalNotices: {
+      ActionUnsupportedForEnvironment:
+        "The Mac refused that input in this context. I couldn't make that change.",
+      WindowNotFound: "I couldn't find that window on your Mac.",
+      MacosAppLaunchDisabled: "Opening apps is disabled in the Mac desktop service.",
+      PermissionRequired: "The Mac desktop service doesn't have the permission it needs.",
+      AmbiguousApp: "Several windows match. Which one should I use?",
+      StaleObservation: "The window changed before I could confirm the action.",
+      SnapshotStale: "The window changed before I could confirm the action.",
+      ElementNotVisible: "The control is out of view.",
+      ButtonDeliveryUncertain:
+        "I couldn't confirm whether that press went through, so I didn't repeat it.",
+      ButtonAlreadyPressed:
+        "I already pressed that button. I skipped another press while the result was unclear.",
+      ActionRequiresPhysicalInput: "The Mac refused that input. I couldn't confirm the change.",
+      ServiceUnavailable: "I couldn't reach the Mac desktop service.",
+      DesktopBusy: "The Mac desktop service is busy.",
+    },
+    announced: new Set([
+      "The app has a window open.",
+      "One input could not be confirmed.",
+      "The same steps led back to the same screen.",
+    ]),
+    milestones: new Map([
+      ["app_window", "The app has a window open."],
+      ["window_closed", "A window closed."],
+      ["text", "Text that was typed is in its field."],
+      ["value", "A control now has the value it was set to."],
+      ["state:toggle_on", "An option was switched."],
+      ["state:toggle_off", "An option was switched."],
+      ["state:selected", "An item is selected."],
+    ]),
+  },
+  "es-ES": {
+    fileNotice: {
+      InvalidArguments: "No he podido identificar el archivo o la carpeta que pedías.",
+      StaleEntry: "Ese archivo o carpeta ha cambiado o ya no está disponible.",
+      DestinationExists: "Ya existe un elemento ahí. No se ha sustituido nada.",
+      DuplicateAction: "Ya había intentado ese cambio de archivo y no lo he repetido.",
+      SpeechChanged: "He pausado el cambio de archivo cuando has hablado.",
+      FileUnavailable: "No he podido completar esa operación de archivos en tu Mac.",
+      DownloadUnavailable: "No he podido verificar la descarga seleccionada.",
+      FileLimit: "No he podido revisar toda la carpeta.",
+      UncertainChange: "No he podido verificar el cambio de archivo anterior y no lo he repetido.",
+    },
+    dialog: "Hay un cuadro de diálogo abierto.",
+    unconfirmedInput: "No se ha podido confirmar una acción.",
+    repeatingScreen: "Los mismos pasos han vuelto a la misma pantalla.",
+    unconfirmedFileChange:
+      "No he podido verificar el cambio de archivo. He parado sin volver a intentarlo.",
+    verifiedFileMoved:
+      "He comprobado que el archivo llegó a su destino y salió de la carpeta original.",
+    verifiedFileRenamed: "He comprobado el nombre nuevo del archivo y que el anterior ya no está.",
+    verifiedFilePrefix: "He verificado un cambio de archivo. ",
+    invalidStep:
+      "No he podido preparar un paso válido para el Mac, así que he parado antes de enviarlo.",
+    stoppedRepeating:
+      "He dejado de repetir los mismos pasos en tu Mac. No he podido confirmar el resultado.",
+    refusalNotices: {
+      ActionUnsupportedForEnvironment:
+        "El Mac rechazó esa acción en este contexto. No he podido hacer el cambio.",
+      WindowNotFound: "No he encontrado esa ventana en tu Mac.",
+      MacosAppLaunchDisabled:
+        "Abrir aplicaciones está desactivado en el servicio de escritorio del Mac.",
+      PermissionRequired: "El servicio de escritorio del Mac no tiene el permiso que necesita.",
+      AmbiguousApp: "Coinciden varias ventanas. ¿Cuál quieres que use?",
+      StaleObservation: "La ventana cambió antes de que pudiera confirmar la acción.",
+      SnapshotStale: "La ventana cambió antes de que pudiera confirmar la acción.",
+      ElementNotVisible: "Ese control no está a la vista.",
+      ButtonDeliveryUncertain:
+        "No he podido confirmar si esa pulsación llegó, así que no la he repetido.",
+      ButtonAlreadyPressed:
+        "Ya había pulsado ese botón. He evitado pulsarlo otra vez mientras el resultado no estaba claro.",
+      ActionRequiresPhysicalInput: "El Mac rechazó esa acción. No he podido confirmar el cambio.",
+      ServiceUnavailable: "No he podido conectar con el servicio de escritorio del Mac.",
+      DesktopBusy: "El servicio de escritorio del Mac está ocupado.",
+    },
+    announced: new Set([
+      "La aplicación tiene una ventana abierta.",
+      "No se ha podido confirmar una acción.",
+      "Los mismos pasos han vuelto a la misma pantalla.",
+    ]),
+    milestones: new Map([
+      ["app_window", "La aplicación tiene una ventana abierta."],
+      ["window_closed", "Se ha cerrado una ventana."],
+      ["text", "El texto escrito está en su campo."],
+      ["value", "Un control tiene ahora el valor configurado."],
+      ["state:toggle_on", "Se ha cambiado una opción."],
+      ["state:toggle_off", "Se ha cambiado una opción."],
+      ["state:selected", "Hay un elemento seleccionado."],
+    ]),
+  },
+});
 
 const LIST = "desktop_list_windows";
 const LOOK = "desktop_look";
@@ -38,48 +166,31 @@ const OBSERVE = "desktop_observe";
 const INSPECT = "desktop_inspect_elements";
 /** Lookups after which a question is probably about something that is not there. */
 const MANY_LOOKS = 5;
-const DIALOG = "A dialog is open.";
 const isRead = (name: string) =>
   name === LIST || name === LOOK || name === OBSERVE || name === INSPECT || isDesktopFileRead(name);
-
-/**
- * Worth saying unasked. Dialogs, fields and switches are how the work gets done, so those facts
- * only answer a question about it.
- */
-const announced = new Set([
-  "The app has a window open.",
-  "One input could not be confirmed.",
-  "The same steps led back to the same screen.",
-]);
-
-/** By proof kind, or by the driver's own state name. Anything else, such as focus, is only a step. */
-const milestones = new Map([
-  ["app_window", "The app has a window open."],
-  ["window_closed", "A window closed."],
-  ["text", "Text that was typed is in its field."],
-  ["value", "A control now has the value it was set to."],
-  ["state:toggle_on", "An option was switched."],
-  ["state:toggle_off", "An option was switched."],
-  ["state:selected", "An item is selected."],
-]);
 
 /**
  * What this readback proves about the task so far, if anything. The caller hears it, so it is
  * fixed text that never repeats the screen or the input. A changed window alone proves nothing.
  */
-function milestonesIn(result: SkyDesktopResult, repeating: boolean, dialog: boolean): string[] {
-  if (result.kind === "observation") return dialog ? [DIALOG] : [];
+function milestonesIn(
+  result: SkyDesktopResult,
+  repeating: boolean,
+  dialog: boolean,
+  copy: DesktopBindingCopy,
+): string[] {
+  if (result.kind === "observation") return dialog ? [copy.dialog] : [];
   // A refused operation can be followed by a successful one in the same window.
   if (result.kind !== "action") return [];
-  if (!result.completed) return ["One input could not be confirmed."];
+  if (!result.completed) return [copy.unconfirmedInput];
 
   const { effect, proof } = result;
   const holds = effect === "verified" || proof?.kind === "window_closed";
   const fact = proof?.kind === "state" ? `state:${proof.observed}` : proof?.kind;
   return [
-    repeating && "The same steps led back to the same screen.",
-    holds && fact && milestones.get(fact),
-    dialog && DIALOG,
+    repeating && copy.repeatingScreen,
+    holds && fact && copy.milestones.get(fact),
+    dialog && copy.dialog,
   ].filter((text) => typeof text === "string");
 }
 
@@ -528,7 +639,11 @@ type Unsettled = {
  * Whether current evidence exists to answer from, never whether the goal was reached. The model
  * judges that from the same evidence, and may find the goal already met, partly met or blocked.
  */
-function desktopEvidence(reading: boolean, isLatest: SkyDesktop["isLatest"]) {
+function desktopEvidence(
+  reading: boolean,
+  isLatest: SkyDesktop["isLatest"],
+  copy: DesktopBindingCopy,
+) {
   type Seen = Pick<SkyDesktopObservation, "id" | "window">;
   /** The last image. It is evidence only while the service still holds its snapshot. */
   let seen: Seen | undefined;
@@ -636,7 +751,7 @@ function desktopEvidence(reading: boolean, isLatest: SkyDesktop["isLatest"]) {
         )
           return false;
         const denied = code === "PermissionRequired";
-        const step: Unsettled = { notice: refusalNotice(code), fact: wanted };
+        const step: Unsettled = { notice: refusalNotice(code, copy), fact: wanted };
         // The windows that come with a missed name are as good as a list of them.
         if (reading && windows?.length) listed = true;
         if (name === LIST || name === LOOK || name === OBSERVE) {
@@ -682,7 +797,7 @@ function desktopEvidence(reading: boolean, isLatest: SkyDesktop["isLatest"]) {
       const stopped = result.plan?.stopped;
       if (stopped)
         unsettled.push({
-          notice: refusalNotice(stopped.code),
+          notice: refusalNotice(stopped.code, copy),
           ...(stopped.code !== "PermissionRequired" && { view: target ?? "any" }),
         });
       return effective;
@@ -738,6 +853,7 @@ export function bindDesktop(
   run: DesktopRun,
   options: {
     readOnly: boolean;
+    locale?: VoiceLocale;
     files?: DesktopFiles;
     admitted: Promise<boolean>;
     current: () => boolean;
@@ -760,6 +876,7 @@ export function bindDesktop(
     stopped?: (message: string) => void;
   },
 ): OperatorToolBinding {
+  const copy = forLocale(DESKTOP_BINDING_COPY, options.locale);
   const oneLook = run.mode === "read";
   const reading = options.readOnly || oneLook;
   const files = reading ? undefined : options.files;
@@ -773,7 +890,7 @@ export function bindDesktop(
         : native.tools;
   const repetition = watchRepetition((id) => native.isLatest(id));
   let reportingAfterRepeat = false;
-  const evidence = desktopEvidence(reading, (id) => native.isLatest(id));
+  const evidence = desktopEvidence(reading, (id) => native.isLatest(id), copy);
   const reported = new Set<string>();
   let observed = false;
   let proposal: Proposal | undefined;
@@ -897,7 +1014,7 @@ export function bindDesktop(
       if (!verified) {
         uncertainFile = true;
         if (group) group.blocked = true;
-        options.stopped?.("I couldn't verify the file change. I stopped without trying it again.");
+        options.stopped?.(copy.unconfirmedFileChange);
         throw new Error("Unconfirmed file change");
       }
       fileReport = "effect";
@@ -907,13 +1024,11 @@ export function bindDesktop(
       repetition.reset();
       if (source) refusedChanges.delete(source);
       const text =
-        result.proof.kind === "file_moved"
-          ? "I verified that the file reached its destination and left the original folder."
-          : "I verified the new filename and that the old name is gone.";
+        result.proof.kind === "file_moved" ? copy.verifiedFileMoved : copy.verifiedFileRenamed;
       if (status && status !== text && options.progress("", true) !== false) status = undefined;
       progress = { text, file: true, silent: reported.has(text), isCurrent };
     } else if (result.kind === "refused") {
-      const notice = fileNotice[result.code];
+      const notice = copy.fileNotice[result.code];
       if (source) refusedChanges.set(source, notice);
       else if (!opening) refusedRead = { notice, group };
       if (group && !opening) {
@@ -1005,7 +1120,7 @@ export function bindDesktop(
         throw new Error("Desktop work is no longer current");
       if (!reading && view?.window?.app) options.workingIn?.({ app: view.window.app });
       const guess = !!opening && result.kind === "refused";
-      if (guess) openingRefusal ??= refusalNotice(result.code);
+      if (guess) openingRefusal ??= refusalNotice(result.code, copy);
       else if (result.kind !== "refused") openingRefusal = "";
       // A refused step can itself carry a fresh image. A list made alongside
       // an action is independent of its proof, and cannot prove the action by itself.
@@ -1019,7 +1134,7 @@ export function bindDesktop(
       )
         group.blocked = true;
       if (group && !guess && result.kind === "refused")
-        group.refusal ??= refusalNotice(result.code);
+        group.refusal ??= refusalNotice(result.code, copy);
       const effective = !guess && evidence.record(`desktop_${operation}`, args, result);
       if (effective) options.blockedInput?.();
       else if (
@@ -1073,7 +1188,7 @@ export function bindDesktop(
         !signal.aborted && isCurrent() && (!group || !view || native.isLatest(view.id));
       if (!reading && (view || result.kind === "action") && currentProgress()) {
         const dialog = !!view?.elements.some(({ role }) => role === "dialog");
-        const facts = milestonesIn(result, exact, dialog);
+        const facts = milestonesIn(result, exact, dialog, copy);
         const text = facts.find((fact) => !reported.has(fact)) ?? facts[0];
         // A status question can itself hold the next send. Withdraw obsolete evidence
         // now, but keep new claims behind the normal send checks.
@@ -1082,7 +1197,7 @@ export function bindDesktop(
           text && text !== status
             ? {
                 text,
-                silent: result.kind !== "action" || !announced.has(text) || reported.has(text),
+                silent: result.kind !== "action" || !copy.announced.has(text) || reported.has(text),
                 isCurrent: currentProgress,
               }
             : undefined;
@@ -1193,7 +1308,7 @@ export function bindDesktop(
           const refusal =
             proposal?.refusal ?? fileRefusal() ?? evidence.refusal() ?? openingRefusal;
           if (refusal && current())
-            options.stopped?.(verifiedFile ? "I verified a file change. " + refusal : refusal);
+            options.stopped?.(verifiedFile ? copy.verifiedFilePrefix + refusal : refusal);
         }
         if (!scope || !current()) return false;
         options.reportScope?.(scope);
@@ -1215,7 +1330,7 @@ export function bindDesktop(
             "duplicate_id",
           ].includes(stage)
         )
-          options.stopped?.("I couldn't prepare a valid Mac step, so I stopped before sending it.");
+          options.stopped?.(copy.invalidStep);
       },
       onModel: ({ phase, turn }) =>
         desktopTelemetry({
@@ -1255,9 +1370,7 @@ export function bindDesktop(
   function stoppedRepeating(stepId?: string) {
     progress = undefined;
     desktopTelemetry({ kind: "failure", id, stepId, operation: "replan", status: "blocked" });
-    options.stopped?.(
-      "I stopped repeating the same steps on your Mac. I couldn't confirm the result.",
-    );
+    options.stopped?.(copy.stoppedRepeating);
   }
 
   async function perform(name: string, args: unknown, call: HostStep, group?: Proposal) {
@@ -1287,7 +1400,7 @@ export function bindDesktop(
       // The one look it did get still answers the question.
       if (group && code !== "ReadLimit") {
         group.blocked = true;
-        group.refusal ??= refusalNotice(code);
+        group.refusal ??= refusalNotice(code, copy);
       }
       if (sourceKey && !refusedChanges.has(sourceKey))
         refusedChanges.set(sourceKey, "Another file change didn't run.");
@@ -1494,36 +1607,8 @@ function canSave(name: string, args: unknown) {
 
 // A service refusal can explain an incomplete task, never prove the model's answer.
 // Only these local messages may leave the tool boundary.
-function refusalNotice(code: string): string | undefined {
-  switch (code) {
-    case "ActionUnsupportedForEnvironment":
-      return "The Mac refused that input in this context. I couldn't make that change.";
-    case "WindowNotFound":
-      return "I couldn't find that window on your Mac.";
-    case "MacosAppLaunchDisabled":
-      return "Opening apps is disabled in the Mac desktop service.";
-    case "PermissionRequired":
-      return "The Mac desktop service doesn't have the permission it needs.";
-    case "AmbiguousApp":
-      return "Several windows match. Which one should I use?";
-    case "StaleObservation":
-    case "SnapshotStale":
-      return "The window changed before I could confirm the action.";
-    case "ElementNotVisible":
-      return "The control is out of view.";
-    case "ButtonDeliveryUncertain":
-      return "I couldn't confirm whether that press went through, so I didn't repeat it.";
-    case "ButtonAlreadyPressed":
-      return "I already pressed that button. I skipped another press while the result was unclear.";
-    case "ActionRequiresPhysicalInput":
-      return "The Mac refused that input. I couldn't confirm the change.";
-    case "ServiceUnavailable":
-      return "I couldn't reach the Mac desktop service.";
-    case "DesktopBusy":
-      return "The Mac desktop service is busy.";
-    default:
-      return undefined;
-  }
+function refusalNotice(code: string, copy: DesktopBindingCopy): string | undefined {
+  return copy.refusalNotices[code];
 }
 
 const desktopScope =

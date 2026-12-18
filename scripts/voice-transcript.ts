@@ -25,14 +25,12 @@ export interface Line {
   text: string;
 }
 
-/**
- * Her side, and the other side as she heard it (her own transcription of the tester or the
- * scripted voice, which can mishear a name; the tester's words are `partner.*` events).
- */
-const SPEAKERS: Record<string, string> = {
-  "session.output_transcript.delta": "Kate",
-  "session.input_transcript.delta": "Caller",
-};
+export interface Speakers {
+  assistant: string;
+  caller: string;
+}
+
+export const DEFAULT_SPEAKERS: Speakers = { assistant: "Kate", caller: "Caller" };
 
 const MARKERS: Record<string, string> = {
   // The request can still be held back as not work; `TaskAccepted` in `events[]` confirms it.
@@ -55,11 +53,21 @@ export const PAUSE_MS = 2_500;
  * Joins transcript pieces into lines per speaker, in the order they started. A control event
  * closes every open line, so words said after it are printed after it.
  */
-export function conversation(events: readonly VoiceEvent[]): Line[] {
+export function conversation(
+  events: readonly VoiceEvent[],
+  speakers: Partial<Speakers> = {},
+): Line[] {
+  const labels = { ...DEFAULT_SPEAKERS, ...speakers };
+  // Her side, and the other side as she heard it (her own transcription of the tester or the
+  // scripted voice, which can mishear a name; the tester's words are `partner.*` events).
+  const eventSpeakers: Record<string, string> = {
+    "session.output_transcript.delta": labels.assistant,
+    "session.input_transcript.delta": labels.caller,
+  };
   const lines: Line[] = [];
   const open = new Map<string, { line: Line; last: number }>();
   for (const event of events) {
-    const who = SPEAKERS[event.type];
+    const who = eventSpeakers[event.type];
     if (who && event.transcript !== undefined) {
       const current = open.get(who);
       if (current && event.at - current.last <= PAUSE_MS) {
@@ -83,9 +91,11 @@ export function conversation(events: readonly VoiceEvent[]): Line[] {
 }
 
 export function format(lines: readonly Line[]): string {
+  const width = Math.max(6, ...lines.map((line) => line.who.length));
   return lines
     .map(
-      (line) => `${(line.at / 1_000).toFixed(1).padStart(6)}s  ${line.who.padEnd(6)}  ${line.text}`,
+      (line) =>
+        `${(line.at / 1_000).toFixed(1).padStart(6)}s  ${line.who.padEnd(width)}  ${line.text}`,
     )
     .join("\n");
 }
@@ -111,6 +121,8 @@ if (import.meta.main) {
   if (!existsSync(path)) fail(`No report.json in ${dir}`);
   const report = JSON.parse(readFileSync(path, "utf8")) as {
     voiceEvents?: VoiceEvent[];
+    persona?: { displayName?: string };
+    partner?: { name?: string };
     recording?: string;
     recordingTight?: string;
     recordingError?: string;
@@ -120,9 +132,11 @@ if (import.meta.main) {
     ledgerError?: string;
     error?: string;
   };
+  const assistant = report.persona?.displayName?.trim() || DEFAULT_SPEAKERS.assistant;
+  const caller = report.partner?.name?.trim() || DEFAULT_SPEAKERS.caller;
   console.log(`Run: ${dir}`);
-  console.log("Caller lines are what she heard; times are when the words arrived.\n");
-  console.log(format(conversation(report.voiceEvents ?? [])));
+  console.log(`${caller} lines are what she heard; times are when the words arrived.\n`);
+  console.log(format(conversation(report.voiceEvents ?? [], { assistant, caller })));
   const delays = report.recordingAnalysis?.responseDelaysMs ?? [];
   if (delays.length)
     console.log(

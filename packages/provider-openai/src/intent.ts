@@ -252,7 +252,7 @@ async function decide(
 
 /** A listening sound on its own neither answers an offline offer nor moves on from it. */
 export function isOfferBackchannel(text: string): boolean {
-  return /^(?:oh+|m+|hm+|m+[-\s]?hm+)[.!?,…]*$/iu.test(text.trim());
+  return /^[¡¿]?(?:oh+|m+|hm+|m+[-\s]?hm+|aj[áa]+)[.!?,…]*$/iu.test(text.trim());
 }
 
 /** A classifier backed by the Decisions API. Any failure resolves to "unsure". */

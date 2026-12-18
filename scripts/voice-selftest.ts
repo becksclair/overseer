@@ -23,8 +23,11 @@
  *   --partner <scene.md>   instead of scripted lines, a second GPT-Live session plays the other
  *                          side of the call, briefed by the scene file, and talks with her at
  *                          natural speed until --partner-s seconds have passed (default 180)
- *   --partner-voice <v>    the partner's gpt-live voice (default willow)
+ *   --partner-voice <v>    the partner's gpt-live voice (default willow, or Dani for es-ES)
  *   --partner-name <name>  the partner's name in the scene (default: none given)
+ *   --partner-lang <locale> partner framing language: en or es-ES (default: the persona's)
+ *   --persona <id>         persona to select on the disposable daemon before calling (e.g. marta)
+ *   --persona-voice <voice> optional OpenAI voice override for the selected persona
  *   --voice <name|id>      voice for the user's lines: a `say -v` name; a voice identifier for
  *                          voices `say` cannot select, such as Siri voices
  *                          (`com.apple.siri.natural.en-US-G`; list them in Swift with
@@ -46,8 +49,21 @@ import { cp, mkdir, mkdtemp, open, readFile, rm, writeFile } from "node:fs/promi
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import {
+  SUPPORTED_VOICE_LOCALES,
+  defineLocaleCatalog,
+  formatOpenAiLiveVoice,
+  forLocale,
+  resolveVoiceLocale,
+  type VoiceLocale,
+} from "../packages/protocol/src/index.ts";
 
 const projectRoot = resolve(import.meta.dir, "..");
+
+export const DEFAULT_PARTNER_VOICES: Readonly<Record<VoiceLocale, string>> = defineLocaleCatalog({
+  en: "willow",
+  "es-ES": "voice_6b2495426be88191a1cf6dbaf784c283",
+});
 
 type TimelineEntry = { label: string; text: string; kind: string };
 type Snapshot = {
@@ -73,6 +89,7 @@ function options(argv: string[]) {
   }
   const converse = values.has("--converse");
   const partner = values.get("--partner");
+  const partnerLang = values.get("--partner-lang");
   if (
     [converse, partner !== undefined, says.length > 0].filter(Boolean).length !== 1 ||
     says.some((line) => !line.trim())
@@ -91,10 +108,22 @@ function options(argv: string[]) {
     quietMs: numeric("--quiet-ms", 4_000),
     conversePort: converse ? numeric("--converse", 0) : undefined,
     replyQuietMs: numeric("--reply-quiet-ms", 1_400),
+    persona: values.get("--persona"),
+    personaVoice: values.get("--persona-voice"),
+    partnerLang:
+      partnerLang === undefined
+        ? undefined
+        : (() => {
+            if (!(SUPPORTED_VOICE_LOCALES as readonly string[]).includes(partnerLang))
+              throw new Error(
+                `Unsupported --partner-lang "${partnerLang}". Expected one of: ${SUPPORTED_VOICE_LOCALES.join(", ")}`,
+              );
+            return partnerLang as VoiceLocale;
+          })(),
     partner: partner
       ? {
           scene: partner,
-          voice: values.get("--partner-voice") ?? "willow",
+          voice: values.get("--partner-voice"),
           name: values.get("--partner-name"),
           seconds: numeric("--partner-s", 180),
         }
@@ -313,6 +342,29 @@ export function trimPauses(wav: Uint8Array, keepMs: number): Uint8Array {
   return out;
 }
 
+/** Convert a WAV to AAC in an M4A container with `afconvert` on macOS or `ffmpeg` elsewhere. */
+export function convertWavToM4a(wavPath: string, m4aPath: string): boolean {
+  if (process.platform === "darwin") {
+    try {
+      if (
+        Bun.spawnSync(["afconvert", "-f", "m4af", "-d", "aac", wavPath, m4aPath], {
+          stderr: "pipe",
+        }).success
+      )
+        return true;
+    } catch {}
+  }
+  const ffmpeg = Bun.which("ffmpeg");
+  if (!ffmpeg) return false;
+  try {
+    return Bun.spawnSync([ffmpeg, "-y", "-i", wavPath, "-c:a", "aac", "-b:a", "128k", m4aPath], {
+      stderr: "pipe",
+    }).success;
+  } catch {
+    return false;
+  }
+}
+
 /** A Chrome DevTools session on the desktop app's main page. */
 export async function attach(debugPort: number) {
   const target = await until("the desktop window", 30_000, async () => {
@@ -434,16 +486,64 @@ const PARTNER_OFFER = `(async () => {
   return peer.localDescription.sdp;
 })()`;
 
+export type PartnerSessionInput = {
+  brief: string;
+  voice: string;
+  name?: string;
+  language?: VoiceLocale;
+  assistantName?: string;
+};
+
+const PARTNER_FRAMING = defineLocaleCatalog({
+  en: {
+    named: (name: string, brief: string) =>
+      `Your name is ${name}. Introduce yourself by that name.\n\n${brief}`,
+    instructions: (scene: string, assistantName: string) =>
+      `${scene.trim()}\n\nYou are on a voice call with ${assistantName}. Stay in character the whole time and speak like a real person on the phone: short turns, natural reactions, and let her talk. Never say you are an AI, and never mention a scene, a test or these instructions.`,
+    opening: (assistantName: string) =>
+      `${assistantName} just picked up and said hello. Open the call in character now.`,
+  },
+  "es-ES": {
+    named: (name: string, brief: string) =>
+      `Tu nombre es ${name}. Preséntate con ese nombre.\n\n${brief}`,
+    instructions: (scene: string, assistantName: string) =>
+      `${scene.trim()}\n\nEstás en una llamada de voz con ${assistantName}. Mantén tu personaje todo el tiempo y habla en español peninsular natural como una persona real por teléfono: turnos cortos, reacciones naturales y déjala hablar. Nunca digas que eres una IA ni menciones una escena, una prueba ni estas instrucciones.`,
+    opening: (assistantName: string) =>
+      `${assistantName} acaba de descolgar y saludar. Empieza la llamada en personaje ahora.`,
+  },
+});
+
+/** The GPT-Live session payload for a partner playing the other side of the call. */
+export function partnerSessionPayload(partner: PartnerSessionInput) {
+  const framing = forLocale(PARTNER_FRAMING, resolveVoiceLocale(partner.language));
+  const brief = partner.brief.trim();
+  const scene = partner.name ? framing.named(partner.name, brief) : brief;
+  const assistantName = partner.assistantName?.trim() || "Kate";
+  return {
+    session: {
+      model: "gpt-live-1.1",
+      // Only the main call is recorded. It already has both voices.
+      store: false,
+      instructions: framing.instructions(scene, assistantName),
+      audio: { output: { voice: formatOpenAiLiveVoice(partner.voice) } },
+      input: [
+        {
+          type: "message",
+          role: "developer",
+          content: [{ type: "input_text", text: framing.opening(assistantName) }],
+        },
+      ],
+    },
+  };
+}
+
 /** Start a GPT-Live session that plays the other side of the call, briefed by a scene. */
 export async function startPartner(
   page: { evaluate<T>(expression: string): Promise<T> },
-  partner: { brief: string; voice: string; name?: string },
+  partner: PartnerSessionInput,
   apiKey = process.env.OPENAI_API_KEY ?? "",
 ) {
-  const brief = partner.brief.trim();
-  const scene = partner.name
-    ? `Your name is ${partner.name}. Introduce yourself by that name.\n\n${brief}`
-    : brief;
+  const payload = partnerSessionPayload(partner);
   const sdp = await page.evaluate<string>(PARTNER_OFFER);
   const response = await fetch("https://api.openai.com/v1/live/sessions", {
     method: "POST",
@@ -452,25 +552,7 @@ export async function startPartner(
       "content-type": "application/json",
     },
     body: JSON.stringify({
-      session: {
-        model: "gpt-live-1.1",
-        // Only Kate's call is recorded. It already has both voices.
-        store: false,
-        instructions: `${scene.trim()}\n\nYou are on a voice call with Kate. Stay in character the whole time and speak like a real person on the phone: short turns, natural reactions, and let her talk. Never say you are an AI, and never mention a scene, a test or these instructions.`,
-        audio: { output: { voice: partner.voice } },
-        input: [
-          {
-            type: "message",
-            role: "developer",
-            content: [
-              {
-                type: "input_text",
-                text: "Kate just picked up and said hello. Open the call in character now.",
-              },
-            ],
-          },
-        ],
-      },
+      ...payload,
       transport: { type: "webrtc", sdp },
     }),
     signal: AbortSignal.timeout(30_000),
@@ -590,11 +672,85 @@ export async function placeCall(
         : undefined;
     });
 
-    if (selected.seedPluginsFrom) {
-      const headers = {
-        authorization: `Bearer ${token}`,
-        "content-type": "application/json",
+    const controlHeaders = {
+      authorization: `Bearer ${token}`,
+      "content-type": "application/json",
+    };
+    const capabilitiesRes = await fetch(
+      `http://127.0.0.1:${controlPort}/v1/settings/capabilities`,
+      { headers: controlHeaders },
+    );
+    if (!capabilitiesRes.ok)
+      throw new Error(`GET /v1/settings/capabilities failed: HTTP ${capabilitiesRes.status}`);
+    const capabilities = (await capabilitiesRes.json()) as {
+      personas: Array<{ id: string; displayName: string; language?: VoiceLocale }>;
+    };
+    const defaultsRes = await fetch(`http://127.0.0.1:${controlPort}/v1/settings/defaults`, {
+      headers: controlHeaders,
+    });
+    if (!defaultsRes.ok)
+      throw new Error(`GET /v1/settings/defaults failed: HTTP ${defaultsRes.status}`);
+    const defaults = (await defaultsRes.json()) as {
+      revision: number;
+      settings: {
+        persona_id: string;
+        realtime: Record<string, unknown>;
+        [key: string]: unknown;
       };
+    };
+    const targetPersonaId = selected.persona ?? defaults.settings.persona_id;
+    const personaMeta = capabilities.personas.find((persona) => persona.id === targetPersonaId);
+    if (!personaMeta) throw new Error(`Unknown persona "${targetPersonaId}"`);
+    const personaLocale = resolveVoiceLocale(personaMeta.language);
+    if (selected.persona !== undefined || selected.personaVoice !== undefined) {
+      const { voice: _drop, ...restRealtime } = defaults.settings.realtime;
+      const patchRes = await fetch(`http://127.0.0.1:${controlPort}/v1/settings/defaults`, {
+        method: "PATCH",
+        headers: controlHeaders,
+        body: JSON.stringify({
+          expectedRevision: defaults.revision,
+          settings: {
+            ...defaults.settings,
+            persona_id: targetPersonaId,
+            realtime: {
+              ...restRealtime,
+              ...(selected.personaVoice ? { voice: selected.personaVoice } : {}),
+            },
+          },
+        }),
+      });
+      if (!patchRes.ok)
+        throw new Error(
+          `PATCH /v1/settings/defaults failed: HTTP ${patchRes.status} ${await patchRes.text()}`,
+        );
+    }
+    report.persona = {
+      id: targetPersonaId,
+      displayName: personaMeta.displayName,
+      language: personaLocale,
+      ...(selected.personaVoice ? { voice: selected.personaVoice } : {}),
+    };
+    const assistantName = personaMeta.displayName.trim() || "Kate";
+    const partnerLocale = selected.partnerLang ?? personaLocale;
+    const partnerConfig = selected.partner
+      ? {
+          ...selected.partner,
+          voice: selected.partner.voice ?? DEFAULT_PARTNER_VOICES[partnerLocale],
+          language: partnerLocale,
+          assistantName,
+        }
+      : undefined;
+    if (partnerConfig) {
+      report.partner = {
+        scene: partnerConfig.scene,
+        voice: partnerConfig.voice,
+        ...(partnerConfig.name ? { name: partnerConfig.name } : {}),
+        language: partnerLocale,
+      };
+    }
+
+    if (selected.seedPluginsFrom) {
+      const headers = controlHeaders;
       const listRes = await fetch(`http://127.0.0.1:${controlPort}/v1/plugins`, { headers });
       if (!listRes.ok) throw new Error(`GET /v1/plugins failed: HTTP ${listRes.status}`);
       const snap = (await listRes.json()) as {
@@ -639,6 +795,7 @@ export async function placeCall(
         [
           electron,
           resolve(projectRoot, "apps/desktop"),
+          ...(process.platform === "linux" ? ["--no-sandbox"] : []),
           `--user-data-dir=${join(scratch, "electron")}`,
           `--remote-debugging-port=${debugPort}`,
           "--synthetic-mic",
@@ -691,17 +848,20 @@ export async function placeCall(
       (await snapshot()).activity === "listening" ? true : undefined,
     );
     // A partner joins straight away: it takes seconds to connect, and her greeting is for it.
-    if (selected.partner) {
+    if (partnerConfig) {
       await until("her voice to arrive", 30_000, async () =>
         (await page!.evaluate<boolean>("Boolean(window.overseerSyntheticMic?.heard)"))
           ? true
           : undefined,
       );
       await startPartner(page, {
-        ...selected.partner,
-        brief: await readFile(selected.partner.scene, "utf8"),
+        brief: await readFile(partnerConfig.scene, "utf8"),
+        voice: partnerConfig.voice,
+        name: partnerConfig.name,
+        language: partnerConfig.language,
+        assistantName: partnerConfig.assistantName,
       });
-      console.log(`The partner (${selected.partner.voice}) joined the call`);
+      console.log(`The partner (${partnerConfig.voice}) joined the call`);
     }
     let seen = selected.partner ? [] : (await settle(0, 30_000)).entries;
     report.opening = seen;
@@ -859,13 +1019,12 @@ export async function placeCall(
       const mono = join(scratch, "recording-mono.wav");
       await writeFile(mono, mixToMono(stereo));
       const recording = join(evidence, "recording.m4a");
-      const converted = Bun.spawnSync(["afconvert", "-f", "m4af", "-d", "aac", mono, recording]);
-      report.recording = converted.success ? recording : join(evidence, wav);
+      const converted = convertWavToM4a(mono, recording);
+      report.recording = converted ? recording : join(evidence, wav);
       if (selected.conversePort !== undefined) {
         const tight = join(evidence, "recording-tight.m4a");
         await writeFile(mono, trimPauses(mixToMono(stereo), 700));
-        if (Bun.spawnSync(["afconvert", "-f", "m4af", "-d", "aac", mono, tight]).success)
-          report.recordingTight = tight;
+        if (convertWavToM4a(mono, tight)) report.recordingTight = tight;
       }
       report.recordingAnalysis = analyzeRecording(stereo);
     } else report.recordingError = "No recording arrived within 90 seconds";

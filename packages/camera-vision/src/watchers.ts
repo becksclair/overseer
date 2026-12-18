@@ -1,3 +1,4 @@
+import type { VoiceLocale } from "@overseer/protocol";
 import type { ChangeFilter, KeptFrame } from "./change-filter.ts";
 import type {
   Answer,
@@ -32,6 +33,7 @@ import {
   LATEST_INSTRUCTIONS,
   TIMELINE_INSTRUCTIONS,
   deniesSighting,
+  localizedVisionInstructions,
   parseAnswer,
   questionContext,
   timeline,
@@ -67,6 +69,8 @@ export interface WatcherOptions {
   motionStableDegPerSec?: number;
   /** Heading delta cutoff in degrees for emitting a turn note into the scene log. */
   turnThresholdDeg?: number;
+  /** Spoken-answer locale for descriptions and question answers (line 1 format stays invariant). */
+  locale?: VoiceLocale;
   /** Called whenever a frame is dropped by the IMU motion-blur gate. */
   onBlurDrop?: (frame: CameraFrame) => void;
   /** Called whenever the camera turns significantly relative to the previous stable pose. */
@@ -121,6 +125,7 @@ export function createSceneWatcher(options: WatcherOptions): SceneWatcher & {
 
     const frames = spread(batch, describeFrames);
     const history = buffer.observations({ knownAtMs: requestedAtMs }).slice(-describeHistory);
+    const locale = options.locale;
     const latestPoseTag = formatPoseTag(frames.at(-1)?.pose);
     const turnNote = pendingTurnNote;
     pendingTurnNote = undefined;
@@ -133,7 +138,7 @@ export function createSceneWatcher(options: WatcherOptions): SceneWatcher & {
     try {
       reply = await describer.look({
         purpose: "describe",
-        instructions: DESCRIBE_INSTRUCTIONS,
+        instructions: localizedVisionInstructions(DESCRIBE_INSTRUCTIONS, locale),
         context: contextParts.join("\n\n"),
         frames,
         maxOutputTokens: MAX_OUTPUT_TOKENS,
@@ -201,7 +206,7 @@ export function createSceneWatcher(options: WatcherOptions): SceneWatcher & {
     const { observations, frames } = request;
     const reply = await examiner.look({
       purpose: "examine",
-      instructions: request.instructions,
+      instructions: localizedVisionInstructions(request.instructions, options.locale),
       context: questionContext(
         question.text,
         question.askedAtMs,

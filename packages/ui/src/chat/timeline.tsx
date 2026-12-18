@@ -130,7 +130,11 @@ export const Message = memo(function Message({
   onDismissActions: () => void;
 }) {
   const author =
-    row.role === "user" ? "You" : row.role === "error" ? "Error" : options.assistantName || "Kate";
+    row.role === "user"
+      ? "You"
+      : row.role === "error"
+        ? "Error"
+        : options.assistantName?.trim() || "Kate";
   const date = row.createdAt && timestamps ? new Date(row.createdAt) : undefined;
   const validDate = date && !Number.isNaN(date.getTime()) ? date : undefined;
   const copyMessage = copy && Boolean(row.text);
@@ -564,6 +568,8 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
     lastUpdatePhase.clear();
   }
   let empty: string | undefined = container.textContent.trim();
+  let assistantName = options.assistantName?.trim() || "Kate";
+  let effectiveOptions: ChatTimelineOptions = options;
   let serial = 0;
   let pinned = true;
   let thinking = false;
@@ -620,7 +626,7 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
           enteringIds={enteringSnapshot}
           updatingIds={updatingSnapshot}
           empty={empty}
-          options={options}
+          options={effectiveOptions}
           follow={follow}
           jump={jump}
           pinned={pinned}
@@ -663,6 +669,16 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
     setThinking(active: boolean) {
       if (thinking === active) return;
       thinking = active;
+      render();
+    },
+    setAssistantName(name: string) {
+      const next = name.trim() || "Kate";
+      if (next === assistantName) return;
+      assistantName = next;
+      effectiveOptions =
+        next === (options.assistantName?.trim() || "Kate")
+          ? options
+          : { ...options, assistantName: next };
       render();
     },
     clear(message?: string) {

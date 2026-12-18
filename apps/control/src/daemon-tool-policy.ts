@@ -6,7 +6,7 @@ import {
   type OperatorAvailability,
   type OperatorToolBinding,
 } from "@overseer/operator-contract";
-import { PERSONA_VOICE_PATTERNS } from "@overseer/personas";
+import { PERSONA_VOICE_PATTERNS, resolvePersonaVoice } from "@overseer/personas";
 import type { Provider } from "@overseer/protocol";
 import {
   DaemonToolApprovals,
@@ -166,7 +166,18 @@ export class DaemonToolPolicy {
     if (provider !== "openai" && provider !== "gemini") return;
     let voice: unknown;
     try {
-      voice = this.ledger.personaSnapshot(sessionId).voices?.[provider];
+      const persona = this.ledger.personaSnapshot(sessionId);
+      const requested =
+        provider === "openai"
+          ? (() => {
+              try {
+                return this.ledger.sessionSettings(sessionId).desired.realtime.voice;
+              } catch {
+                return undefined;
+              }
+            })()
+          : undefined;
+      voice = resolvePersonaVoice(persona, provider, requested, { fallbackToDefault: true });
     } catch {
       return;
     }

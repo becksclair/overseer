@@ -10,6 +10,7 @@
     "typecheck": "tsc -b"
   },
   "dependencies": {
+    "@overseer/protocol": "workspace:*",
     "zod": "4.6.7"
   }
 }

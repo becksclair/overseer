@@ -23,6 +23,7 @@ import { T3McpError } from "@overseer/t3-operator";
 import {
   loadBundledPersonas,
   OPENAI_LIVE_CALL_RULES,
+  personaContracts,
   SPOKEN_FAREWELL_RULE,
 } from "@overseer/personas";
 import {
@@ -32,6 +33,7 @@ import {
   geminiEnabled,
   type ContextSnapshot,
   type OperatorModelChoice,
+  type VoiceLocale,
   type VoiceSettings,
 } from "@overseer/protocol";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
@@ -539,7 +541,12 @@ class FakeOpenAiRealtime {
     voiceSessionId: string;
     sdp: string;
     settings?: VoiceSettings;
-    persona: { effectiveLiveInstructions: string; voice: string; assistantName?: string };
+    persona: {
+      effectiveLiveInstructions: string;
+      voice: string;
+      assistantName?: string;
+      language?: VoiceLocale;
+    };
     contextSnapshot: ContextSnapshot;
   }> = [];
   readonly outputs: Array<{
@@ -560,7 +567,12 @@ class FakeOpenAiRealtime {
     voiceSessionId: string;
     sdp: string;
     settings?: VoiceSettings;
-    persona: { effectiveLiveInstructions: string; voice: string; assistantName?: string };
+    persona: {
+      effectiveLiveInstructions: string;
+      voice: string;
+      assistantName?: string;
+      language?: VoiceLocale;
+    };
     contextSnapshot: ContextSnapshot;
   }) {
     if (this.activeSessions.has(input.voiceSessionId)) throw new Error("call already active");
@@ -638,7 +650,12 @@ class DeferredCreateOpenAiRealtime extends FakeOpenAiRealtime {
     voiceSessionId: string;
     sdp: string;
     settings?: VoiceSettings;
-    persona: { effectiveLiveInstructions: string; voice: string; assistantName?: string };
+    persona: {
+      effectiveLiveInstructions: string;
+      voice: string;
+      assistantName?: string;
+      language?: VoiceLocale;
+    };
     contextSnapshot: ContextSnapshot;
   }) {
     this.enteredCreate = true;
@@ -2068,6 +2085,7 @@ describe("operator runtime", () => {
           );
         expect(openAiRealtime.created[0]!.persona).toEqual({
           assistantName: "Kate",
+          language: "en",
           // An OpenAI call gets the persona's own text with the Live call rules, not its tool contract.
           effectiveLiveInstructions: expect.stringContaining(
             `${sky.raw.live}\n\n${OPENAI_LIVE_CALL_RULES}\n\n${SPOKEN_FAREWELL_RULE}\n\nOverseer conversation device: ${isMac ? "Mac (macOS)" : "desktop computer"}.`,
@@ -2090,6 +2108,69 @@ describe("operator runtime", () => {
       }
     },
   );
+
+  test("creates a Marta OpenAI call and session frame with her selected Spanish voice", async () => {
+    const voice = "voice_6b249545b0e881918315b31f2c7ba90b";
+    const settings: VoiceSettings = {
+      ...DEFAULT_VOICE_SETTINGS,
+      persona_id: "marta",
+      realtime: { ...DEFAULT_VOICE_SETTINGS.realtime, voice },
+    };
+    const ledger = t3Ledger(":memory:", settings);
+    const openAiRealtime = new FakeOpenAiRealtime();
+    const runtime = await createT3OperatorRuntime({
+      ledger,
+      operators: managerFor(new FakeOperator()),
+      openAiRealtime,
+    });
+    try {
+      const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+      inbox.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "voice-1",
+          provider: "openai",
+          owner: "desktop",
+        }),
+      );
+      const session = await inbox.type("session");
+      expect(session.persona).toMatchObject({
+        id: "marta",
+        displayName: "Marta",
+        language: "es-ES",
+      });
+      expect(session.livePersona).toEqual({ provider: "openai", voice });
+      const response = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sessionId: "voice-1",
+          connectionEpoch: session.connectionEpoch,
+          sdp: "v=0\r\n",
+        }),
+      });
+      expect(response.status).toBe(200);
+      expect(openAiRealtime.created).toHaveLength(1);
+      const created = openAiRealtime.created[0]!;
+      expect(created.persona).toMatchObject({
+        assistantName: "Marta",
+        language: "es-ES",
+        voice,
+      });
+      const spanish = personaContracts("es-ES");
+      const marta = loadBundledPersonas().get("marta");
+      expect(created.persona.effectiveLiveInstructions).toContain(
+        `${marta.raw.live}\n\n${spanish.openAiLiveCallRules}\n\n${spanish.spokenFarewellRule}`,
+      );
+      expect(created.persona.effectiveLiveInstructions).toContain("Política de delegación:");
+      expect(created.persona.effectiveLiveInstructions).not.toContain(OPENAI_LIVE_CALL_RULES);
+      expect(created.persona.effectiveLiveInstructions).not.toContain(SPOKEN_FAREWELL_RULE);
+      inbox.socket.close();
+    } finally {
+      await runtime.close();
+      ledger.close();
+    }
+  });
 
   test("closes a provider call if its control epoch becomes stale during creation", async () => {
     const openAiRealtime = new DeferredCreateOpenAiRealtime();

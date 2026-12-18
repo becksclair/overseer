@@ -466,6 +466,15 @@ describe("control service", () => {
       const personaCapabilities = await fetch(`${base}/settings/capabilities`, { headers });
       expect((await personaCapabilities.json()).personas).toEqual([
         expect.objectContaining({ id: "base", revision: 4 }),
+        expect.objectContaining({
+          id: "marta",
+          revision: 1,
+          language: "es-ES",
+          voices: [
+            { id: "voice_6b2495e7072081918a470e776700814c", label: "Madrid Viva" },
+            { id: "voice_6b249545b0e881918315b31f2c7ba90b", label: "Norte Clara" },
+          ],
+        }),
         expect.objectContaining({ id: "sky", revision: 10 }),
       ]);
       const defaults = await fetch(`${base}/settings/defaults`, { headers });
@@ -485,6 +494,49 @@ describe("control service", () => {
         state: "applied",
         desired: DEFAULT_VOICE_SETTINGS,
       });
+    } finally {
+      await service.close();
+      ledger.close();
+    }
+  });
+
+  test("validates Marta's persona voices on PATCH /v1/settings/defaults", async () => {
+    const ledger = t3Ledger();
+    const service = createControlService({
+      ledger,
+      authenticate: (request) => request.headers.get("authorization") === "Bearer test",
+    });
+    const headers = { Authorization: "Bearer test", "Content-Type": "application/json" };
+    try {
+      const url = `http://127.0.0.1:${service.port}/v1/settings/defaults`;
+      const voice = "voice_6b249545b0e881918315b31f2c7ba90b";
+      const marta = {
+        ...DEFAULT_VOICE_SETTINGS,
+        persona_id: "marta",
+        realtime: { ...DEFAULT_VOICE_SETTINGS.realtime, voice },
+      };
+      const accepted = await fetch(url, {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({ expectedRevision: 1, settings: marta }),
+      });
+      expect(accepted.status).toBe(200);
+      expect(await accepted.json()).toEqual({ revision: 2, settings: marta });
+      for (const disallowed of ["marin", "voice_deadbeef"]) {
+        const rejected = await fetch(url, {
+          method: "PATCH",
+          headers,
+          body: JSON.stringify({
+            expectedRevision: 2,
+            settings: {
+              ...marta,
+              realtime: { ...marta.realtime, voice: disallowed },
+            },
+          }),
+        });
+        expect(rejected.status).toBe(400);
+      }
+      expect(ledger.defaultSettings()).toEqual({ revision: 2, settings: marta });
     } finally {
       await service.close();
       ledger.close();

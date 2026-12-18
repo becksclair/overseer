@@ -207,6 +207,7 @@ export function createFakeAffectJudge(config: FakeAffectJudgeConfig = {}): Affec
         cueText: formatAffectCue(
           { effectiveAction, perceivedState, directInquireVerified },
           input.snapshot,
+          input.locale,
         ),
         latencyMs,
         usage: { ...NO_USAGE, inputTokens: 320, costUsd },

@@ -4,8 +4,14 @@ import { parseEnv } from "node:util";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { timingSafeEqual } from "node:crypto";
-import { AFFECT_STANDING_INSTRUCTION } from "@overseer/camera-affect";
-import { androidEnrollmentQrSchema, geminiEnabled } from "@overseer/protocol";
+import { affectStandingInstruction } from "@overseer/camera-affect";
+import { personaLanguage } from "@overseer/personas";
+import {
+  DEFAULT_VOICE_LOCALE,
+  androidEnrollmentQrSchema,
+  geminiEnabled,
+  type VoiceLocale,
+} from "@overseer/protocol";
 import {
   createAnswerPicker,
   createTandemPicker,
@@ -836,6 +842,13 @@ async function startDaemon(
         onError: (message) => console.log(message),
       })
     : undefined;
+  const sessionLocale = (sessionId: string): VoiceLocale => {
+    try {
+      return personaLanguage(ledger.personaSnapshot(sessionId));
+    } catch {
+      return DEFAULT_VOICE_LOCALE;
+    }
+  };
   const camera = cameraKeyFile
     ? new CameraSessions({
         createWatcher: createCameraWatcher(
@@ -846,6 +859,7 @@ async function startDaemon(
         ),
         note: (sessionId, text) => openAiRealtime.noteCamera(sessionId, text),
         onEnded: (sessionId) => cameraAffect?.closeSession(sessionId),
+        personaLanguage: sessionLocale,
         spatialTrace,
         lookRayPlaces,
         log: (message) => console.log(message),
@@ -858,6 +872,7 @@ async function startDaemon(
       recentDialogue: (sessionId) => openAiRealtime.recentDialogue(sessionId, 6),
       isStandby: (sessionId) => openAiRealtime.isCallInStandby(sessionId),
       isAnalysisMode: (sessionId) => openAiRealtime.isAnalysisMode(sessionId),
+      personaLanguage: sessionLocale,
       affectTrace,
       spatialTrace,
       latestPose: (sessionId) => camera.latestPose(sessionId),
@@ -1003,7 +1018,7 @@ async function startDaemon(
         settings.affectEnabled &&
         camera?.isOn(voiceSessionId) &&
         cameraAffect.sessionStatus(voiceSessionId).active
-        ? AFFECT_STANDING_INSTRUCTION
+        ? affectStandingInstruction(sessionLocale(voiceSessionId))
         : undefined;
     },
     onTurn(turn) {

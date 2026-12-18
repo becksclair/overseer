@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, jest, test } from "bun:test";
-import { SpokenFarewell } from "./spoken-farewell.ts";
+import { isSpokenHangupRequest, SpokenFarewell } from "./spoken-farewell.ts";
 
 beforeEach(() => {
   jest.useFakeTimers();
@@ -315,5 +315,282 @@ test("an explicit hangup works in silence and can still be interrupted", () => {
     if (continued) call.hear("user", " the picture in the hallway.");
     jest.advanceTimersByTime(2000);
     expect(ended).toBe(continued ? 0 : 1);
+  }
+});
+
+test.each([
+  "Adiós.",
+  "adiós",
+  "Hasta luego.",
+  "Hasta pronto!",
+  "Hasta mañana.",
+  "hasta manana",
+  "Nos vemos.",
+  "Nos vemos pronto.",
+  "Hablamos luego.",
+  "Chao",
+  "Chau!",
+  "Me tengo que ir.",
+  "Me voy ya.",
+  "Eso es todo por ahora.",
+  "Eso sería todo por ahora.",
+  "Ya está por ahora.",
+  "Venga, adiós.",
+  "Venga hasta luego.",
+  "Venga, chao.",
+  "Venga, buenas noches.",
+  "Vale, gracias Marta. Adiós.",
+  "Muchas gracias por tu ayuda. Hasta luego.",
+  "Ok, cariño, hasta pronto.",
+  "[risa] Venga, gracias. Chao.",
+  "Sí, vale, adiós.",
+  "Adiós, Marta.",
+])("es-ES keeps the call up through goodbye playout after %s", (closing) => {
+  let ended = 0;
+  let playing = true;
+  const call = new SpokenFarewell(
+    () => ended++,
+    () => playing,
+    { locale: "es-ES", assistantName: "Marta" },
+  );
+  for (const ch of closing) call.hear("user", ch);
+  expect(call.pending).toBe(true);
+  jest.advanceTimersByTime(6000);
+  expect(ended).toBe(0);
+  call.hear("assistant", "Adiós,");
+  call.hear("user", ".");
+  jest.advanceTimersByTime(1250);
+  call.hear("assistant", " Bex!");
+  jest.advanceTimersByTime(2000);
+  expect(ended).toBe(0);
+  playing = false;
+  jest.advanceTimersByTime(500);
+  expect(ended).toBe(1);
+  call.hear("user", "Adiós");
+  call.hear("assistant", "¡Adiós!");
+  jest.advanceTimersByTime(6000);
+  expect(ended).toBe(1);
+});
+
+test("es-ES bare buenas noches is an evening greeting, not a signoff", () => {
+  let ended = 0;
+  const call = new SpokenFarewell(
+    () => ended++,
+    () => false,
+    { locale: "es-ES", assistantName: "Marta" },
+  );
+  call.hear("user", "Buenas noches, Marta.");
+  expect(call.pending).toBe(false);
+  call.hear("assistant", "¡Buenas noches, Bex! Qué alegría oírte.");
+  jest.advanceTimersByTime(6000);
+  expect(call.pending).toBe(false);
+  expect(ended).toBe(0);
+});
+
+test.each([
+  ["Venga, buenas noches.", "Que descanses."],
+  ["Buenas noches, hasta mañana.", "Hasta mañana."],
+])("es-ES ends after a real buenas noches signoff: %s", (closing, reply) => {
+  let ended = 0;
+  const call = new SpokenFarewell(
+    () => ended++,
+    () => false,
+    { locale: "es-ES", assistantName: "Marta" },
+  );
+  call.hear("user", closing);
+  expect(call.pending).toBe(true);
+  call.hear("assistant", reply);
+  jest.advanceTimersByTime(6000);
+  expect(ended).toBe(1);
+});
+
+test.each([
+  "¿Cómo se dice adiós?",
+  "¿Cómo se dice adios?",
+  "Mándale un mensaje a Dani diciendo hasta luego.",
+  "No cuelgues cuando diga adiós.",
+  "Cuelga el cuadro en el salón.",
+  "Nos vemos en el café.",
+  "Hasta luego es una canción.",
+  "Eso es todo por ahora?",
+  "Hablas con Marta del proyecto.",
+  "Gracias.",
+  "No, espera un momento.",
+  "¿Puedes colgar el cuadro?",
+  "Escribe esto. Gracias. Adiós.",
+  "Dile a Marta adiós. Gracias. Hasta luego.",
+  "«Hasta luego». Gracias. Adiós.",
+])("es-ES keeps an ordinary conversation open: %s", (text) => {
+  const call = new SpokenFarewell(
+    () => {
+      throw new Error("unexpected hangup");
+    },
+    undefined,
+    { locale: "es-ES", assistantName: "Marta" },
+  );
+  call.hear("user", text);
+  call.hear("assistant", "Puedes decir adiós.");
+  jest.advanceTimersByTime(6000);
+  expect(call.pending).toBe(false);
+});
+
+test.each([
+  "Vale, cuelga.",
+  "Cuelga la llamada",
+  "¿Puedes colgar?",
+  "Puedes colgar la llamada, por favor.",
+  "Por favor, termina la llamada.",
+  "Marta, corta la llamada.",
+  "Podrías terminar esta llamada, Marta.",
+  "Oye, puedes colgar la llamada por favor.",
+  "Ok, cuelga gracias.",
+  "Marta, cuelga.",
+])("es-ES recognizes a standalone hangup request: %s", (text) => {
+  expect(isSpokenHangupRequest(text, { locale: "es-ES", assistantName: "Marta" })).toBe(true);
+});
+
+test.each([
+  "Cuelga el cuadro.",
+  "No cuelgues cuando diga adiós.",
+  "¿Me cuelgas?",
+  "Cuelga a Dani.",
+  "Puedes colgar el cuadro.",
+  "Cuelga la llamada de Dani.",
+])("es-ES does not treat conversation as a hangup request: %s", (text) => {
+  expect(isSpokenHangupRequest(text, { locale: "es-ES", assistantName: "Marta" })).toBe(false);
+});
+
+test("es-ES termina and corta need la llamada or esta llamada to be a hangup request", () => {
+  for (const text of [
+    "Vale, termina.",
+    "Termina, por favor.",
+    "¿Puedes terminar?",
+    "Marta, corta.",
+    "Corta.",
+  ])
+    expect(isSpokenHangupRequest(text, { locale: "es-ES", assistantName: "Marta" })).toBe(false);
+  for (const text of ["Termina esta llamada.", "Corta la llamada, por favor."])
+    expect(isSpokenHangupRequest(text, { locale: "es-ES", assistantName: "Marta" })).toBe(true);
+});
+
+test("es-ES trailing thanks after an inverted exclamation keeps the signoff", () => {
+  let ended = 0;
+  const call = new SpokenFarewell(
+    () => ended++,
+    () => false,
+    { locale: "es-ES", assistantName: "Marta" },
+  );
+  call.hear("user", "Nos vemos mañana. ¡Muchas gracias, Marta! Hasta luego.");
+  expect(call.pending).toBe(true);
+  call.hear("assistant", "Hasta luego.");
+  jest.advanceTimersByTime(6000);
+  expect(ended).toBe(1);
+});
+
+test("assistant names localize hangup requests without hardcoding Kate", () => {
+  expect(isSpokenHangupRequest("Marta, hang up", { assistantName: "Marta" })).toBe(true);
+  expect(isSpokenHangupRequest("Kate, hang up", { assistantName: "Marta" })).toBe(false);
+  expect(isSpokenHangupRequest("Kate, could you please end this call?")).toBe(true);
+});
+
+test("es-ES explicit hangup works in silence and can still be interrupted", () => {
+  for (const continued of [false, true]) {
+    let ended = 0;
+    const call = new SpokenFarewell(() => ended++, undefined, {
+      locale: "es-ES",
+      assistantName: "Marta",
+    });
+    call.hear("user", "Vale, cuelga");
+    jest.advanceTimersByTime(700);
+    if (continued) call.hear("user", " el cuadro que está en el salón.");
+    jest.advanceTimersByTime(2000);
+    expect(ended).toBe(continued ? 0 : 1);
+  }
+});
+
+test.each([
+  ["¿Algo más?", "No, gracias.", 1],
+  ["¿Necesitas algo más?", "Nada más.", 1],
+  ["¿Alguna cosa más?", "Eso es todo.", 1],
+  ["¿Algo más?", "Con eso me vale.", 1],
+  ["¿Algo más?", "No, espera un momento.", 0],
+] as const)("es-ES distinguishes a closing reply after %s: %s", (offer, reply, count) => {
+  let ended = 0;
+  const call = new SpokenFarewell(() => ended++, undefined, {
+    locale: "es-ES",
+    assistantName: "Marta",
+  });
+  call.hear("user", "Pon mi lista.");
+  call.hear("assistant", offer);
+  jest.advanceTimersByTime(2000);
+  call.hear("user", reply);
+  call.hear("assistant", "Adiós, Bex.");
+  jest.advanceTimersByTime(2000);
+  expect(ended).toBe(count);
+});
+
+test("es-ES new speech, interruption or teardown disarms a pending goodbye", () => {
+  for (const cancel of ["speech", "no", "reset", "close"]) {
+    const call = new SpokenFarewell(
+      () => {
+        throw new Error("unexpected hangup");
+      },
+      undefined,
+      { locale: "es-ES", assistantName: "Marta" },
+    );
+    call.hear("user", "Adiós");
+    call.hear("assistant", "¡Hasta luego!");
+    if (cancel === "speech") call.hear("user", "Espera, una cosa más");
+    else if (cancel === "no") call.hear("user", " No!");
+    else if (cancel === "reset") call.reset();
+    else call.close();
+    jest.advanceTimersByTime(6000);
+    expect(call.pending).toBe(false);
+  }
+});
+
+test("es-ES strips Spanish and English live sound cues", () => {
+  for (const text of [
+    "[risa] Adiós.",
+    "[risas] Hasta luego.",
+    "[suspiro] Chao.",
+    "[chuckle] Vale, adiós.",
+    "Vale, adiós. [risa",
+  ]) {
+    let ended = 0;
+    const call = new SpokenFarewell(() => ended++, undefined, {
+      locale: "es-ES",
+      assistantName: "Marta",
+    });
+    call.hear("user", text);
+    expect(call.pending).toBe(true);
+    call.hear("assistant", "Adiós.");
+    jest.advanceTimersByTime(6000);
+    expect(ended).toBe(1);
+  }
+});
+
+test("es-ES closes after multi-clause goodbyes with muchísimas gracias and wrap-up courtesies", () => {
+  for (const [caller, reply] of [
+    [
+      "Eso es, eso es. Venga, genial. Muchísimas gracias, Marta Hasta luego. Adiós Chao",
+      "Nada. Hasta luego. Chao. Adiós.",
+    ],
+    ["Nos vemos mañana entonces. Muchísimas gracias, Marta. Hasta luego.", "Un beso, hasta luego."],
+  ] as const) {
+    let ended = 0;
+    const call = new SpokenFarewell(
+      () => ended++,
+      () => false,
+      {
+        locale: "es-ES",
+        assistantName: "Marta",
+      },
+    );
+    call.hear("user", caller);
+    expect(call.pending).toBe(true);
+    call.hear("assistant", reply);
+    jest.advanceTimersByTime(6000);
+    expect(ended).toBe(1);
   }
 });

@@ -15,8 +15,8 @@
  *   latencyMs, costUsd — never cues, state labels, blendshapes, or images).
  */
 import {
-  AFFECT_STANDING_INSTRUCTION,
   PERCEIVED_STATES,
+  affectStandingInstruction,
   createAffectPolicyController,
   createDecisionsAffectJudge,
   gateAffectTriggerForDevicePose,
@@ -29,6 +29,7 @@ import {
   type OwnerGateStatus,
 } from "@overseer/camera-affect";
 import type { FramePose } from "@overseer/camera-vision";
+import type { VoiceLocale } from "@overseer/protocol";
 import type { CameraAffectVoiceNote } from "@overseer/provider-openai";
 import { z } from "zod";
 import type { AffectTraceRing } from "./analysis-affect-trace.ts";
@@ -170,6 +171,8 @@ export interface CameraAffectSessionsOptions {
   isStandby?: (sessionId: string) => boolean;
   /** Returns true when Analysis Mode is active (keeps evaluating into RAM trace, suppresses Live cues). */
   isAnalysisMode?: (sessionId: string) => boolean;
+  /** Returns the voice locale for this session's standing instruction and affect cues. */
+  personaLanguage?: (sessionId: string) => VoiceLocale;
   /** Strictly RAM-only trace ring for Analysis Mode `inspect_affect_history`. Never persisted. */
   affectTrace?: Pick<AffectTraceRing, "record" | "clearSession" | "clearAll">;
   /** Strictly RAM-only spatial trace ring for Analysis Mode `inspect_spatial_history`. */
@@ -316,10 +319,11 @@ export class CameraAffectSessions {
         };
       }
 
+      const locale = this.#options.personaLanguage?.(sessionId);
       if (!analysisMode) {
         this.#options.noteAffect(sessionId, {
           kind: "enabled",
-          instruction: AFFECT_STANDING_INSTRUCTION,
+          instruction: affectStandingInstruction(locale),
         });
       }
 
@@ -342,6 +346,7 @@ export class CameraAffectSessions {
         snapshot: enriched,
         ...(frames.length > 0 ? { frames } : {}),
         standby,
+        ...(locale ? { locale } : {}),
       });
 
       // Camera or session may have closed while the Decisions API request was in flight.

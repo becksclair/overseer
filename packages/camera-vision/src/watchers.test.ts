@@ -3,7 +3,15 @@ import type { FrameCandidate, Observation, VisionClient } from "./contract.ts";
 import { createFakeVision } from "./fake-vision.ts";
 import { FrameBuffer } from "./frame-buffer.ts";
 import { pickByWords } from "./frame-picker.ts";
-import { CONFIRM_INSTRUCTIONS, parseAnswer } from "./prompts.ts";
+import {
+  CONFIRM_INSTRUCTIONS,
+  DESCRIBE_INSTRUCTIONS,
+  LATEST_INSTRUCTIONS,
+  SPANISH_SCENE_DESCRIPTION_INSTRUCTION,
+  SPANISH_SPOKEN_ANSWER_INSTRUCTION,
+  localizedVisionInstructions,
+  parseAnswer,
+} from "./prompts.ts";
 import { createSceneWatcher, groupEpisodes, spread } from "./watchers.ts";
 
 /** Each value fills the plane with a different pattern, so every candidate counts as a change. */
@@ -465,6 +473,53 @@ describe("spatial pose integration", () => {
     flipped.frame.pose = { facing: "user", headingDeg: 220, angularVelDegPerSec: 5 };
     await watcher.offer(flipped);
     expect(turns).toEqual(["turned right ~40° (N -> NE)"]);
+    watcher.close();
+  });
+});
+
+describe("camera vision localized spoken answers", () => {
+  test("es-ES localizes line 2 while keeping line-1 machine format invariant", () => {
+    const english = localizedVisionInstructions(LATEST_INSTRUCTIONS, "en");
+    expect(english).toBe(LATEST_INSTRUCTIONS);
+
+    const spanish = localizedVisionInstructions(LATEST_INSTRUCTIONS, "es-ES");
+    expect(spanish).toContain(SPANISH_SPOKEN_ANSWER_INSTRUCTION);
+    expect(spanish).toContain(
+      "line 1: SEEN, NOT_SEEN or UNSURE, then a space and the ids or log entries that support the answer, separated by commas",
+    );
+    expect(parseAnswer("SEEN f-1\nLo vi junto al fregadero.")).toEqual({
+      outcome: "answered",
+      text: "Lo vi junto al fregadero.",
+      cited: ["f-1"],
+    });
+    expect(parseAnswer("NOT_SEEN\nNo lo he visto.")?.outcome).toBe("not-seen");
+    expect(parseAnswer("UNSURE\nNo se distingue bien.")?.outcome).toBe("unsure");
+  });
+
+  test("es-ES localizes scene descriptions without asking for line 2", () => {
+    const spanish = localizedVisionInstructions(DESCRIBE_INSTRUCTIONS, "es-ES");
+    expect(spanish).toContain(SPANISH_SCENE_DESCRIPTION_INSTRUCTION);
+    expect(spanish).not.toContain("línea 2");
+  });
+
+  test("watcher passes es-ES guidance to examiner and describer", async () => {
+    let now = 0;
+    const describer = createFakeVision(() => "Una taza.", { latencyMs: 10 });
+    const examiner = createFakeVision(() => "SEEN f-0\nEs una taza.", { latencyMs: 10 });
+    const watcher = createSceneWatcher({
+      approach: "latest-frame",
+      clock: { now: () => now },
+      describer,
+      examiner,
+      locale: "es-ES",
+    });
+    now = 0;
+    await watcher.offer(candidate(0));
+    const answer = await watcher.ask({ id: "q", text: "¿Qué es esto?", askedAtMs: 0 });
+    expect(answer.outcome).toBe("answered");
+    expect(answer.text).toBe("Es una taza.");
+    expect(examiner.requests[0]!.instructions).toContain(SPANISH_SPOKEN_ANSWER_INSTRUCTION);
+    expect(examiner.requests[0]!.instructions).toContain("line 1: SEEN, NOT_SEEN or UNSURE");
     watcher.close();
   });
 });

@@ -2,16 +2,37 @@
  * Deterministic Analysis Mode voice phrases. The whole utterance has to be an address to the
  * configured assistant followed by one exact trigger, so conversation about the phrases and
  * untrusted text quoting them never toggle the mode.
+ *
+ * Both English and Peninsular Spanish triggers are matched after folding accents and case.
  */
 export type AnalysisModePhrase = { kind: "enter" } | { kind: "exit"; forget: boolean };
 
-const enters = new Set(["enter analysis mode", "freeze all motor functions"]);
+const enters = new Set([
+  "enter analysis mode",
+  "freeze all motor functions",
+  "entra en modo analisis",
+  "entrar en modo analisis",
+  "activa el modo analisis",
+  "activar el modo analisis",
+  "modo analisis",
+  "congela todas las funciones motoras",
+  "congela todas tus funciones motoras",
+]);
 
 const exits: [string, boolean][] = [
   ["exit analysis mode", false],
   ["exit analysis mode and forget this", true],
   // Natural pause between the two commands.
   ["exit analysis mode forget this", true],
+  ["sal del modo analisis", false],
+  ["salir del modo analisis", false],
+  ["desactiva el modo analisis", false],
+  ["salir del modo analisis y olvida esto", true],
+  ["salir del modo analisis olvida esto", true],
+  ["sal del modo analisis y olvida esto", true],
+  ["sal del modo analisis olvida esto", true],
+  ["desactiva el modo analisis y olvida esto", true],
+  ["desactiva el modo analisis olvida esto", true],
 ];
 
 /**
@@ -19,7 +40,7 @@ const exits: [string, boolean][] = [
  * "Yes. Kate, freeze all motor functions" in the same turn window). Never matches
  * negations or comma-prefixed discourse markers like "Okay, Kate, ...".
  */
-const LEADING_AFFIRMATIVE_SENTENCE_RE = /^(?:yes|yeah|yup)[.!]\s+/iu;
+const LEADING_AFFIRMATIVE_SENTENCE_RE = /^[¡¿]?(?:yes|yeah|yup|s[ií]|vale)[.!]\s+/iu;
 
 /**
  * Matches exact and common Realtime ASR co-articulations of "freeze all motor functions"
@@ -39,9 +60,17 @@ const FREEZE_ALL_MOTOR_ASR_RE =
 
 const KATE_HOMOPHONES = new Set(["kate", "cate", "kait"]);
 
-const EXIT_TOKEN_LISTS = exits.map(([phrase]) => phrase.split(" "));
+const fold = (text: string): string =>
+  text
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/gu, "");
 
-const words = (text: string): string[] => text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+const words = (text: string): string[] => fold(text).match(/[\p{L}\p{N}]+/gu) ?? [];
+
+const LEADING_ADDRESS_WORDS = new Set(["hey", "oye", "eh"]);
+
+const EXIT_TOKEN_LISTS = exits.map(([phrase]) => words(phrase));
 
 function isFreezeAllMotorFunctionsTrigger(rest: readonly string[]): boolean {
   if (rest.length < 2 || rest.length > 6) return false;
@@ -54,7 +83,8 @@ function isFreezeAllMotorFunctionsTrigger(rest: readonly string[]): boolean {
 /**
  * True when the utterance is an in-progress exit phrase addressed to the assistant
  * (e.g. "Kate, exit", "Kate, exit analysis", "Kate, exit analysis mode and",
- * "Kate, exit analysis mode and forget"), so turn dispatch keeps the full pause window.
+ * "Kate, exit analysis mode and forget", "Marta, sal", "Marta, sal del modo análisis y"),
+ * so turn dispatch keeps the full pause window.
  */
 export function isAnalysisExitPrefix(text: string, assistantName = "Kate"): boolean {
   const cleaned = text.trim().replace(LEADING_AFFIRMATIVE_SENTENCE_RE, "");
@@ -63,7 +93,7 @@ export function isAnalysisExitPrefix(text: string, assistantName = "Kate"): bool
   const name = configured.length ? configured : ["kate"];
   const isDefaultKate = name.length === 1 && name[0] === "kate";
 
-  const starts = spoken[0] === "hey" ? [0, 1] : [0];
+  const starts = LEADING_ADDRESS_WORDS.has(spoken[0] ?? "") ? [0, 1] : [0];
   for (const start of starts) {
     const firstWord = spoken[start];
     if (!firstWord) continue;
@@ -93,8 +123,8 @@ export function analysisModePhrase(
   const name = configured.length ? configured : ["kate"];
   const isDefaultKate = name.length === 1 && name[0] === "kate";
 
-  // "Hey" is only dropped once, and only directly before the name at the very start.
-  const starts = spoken[0] === "hey" ? [0, 1] : [0];
+  // "Hey" (and Spanish "oye"/"eh") is only dropped once, and only directly before the name.
+  const starts = LEADING_ADDRESS_WORDS.has(spoken[0] ?? "") ? [0, 1] : [0];
   for (const start of starts) {
     const firstWord = spoken[start];
     if (!firstWord) continue;
@@ -108,12 +138,14 @@ export function analysisModePhrase(
 
     const rest = spoken.slice(start + name.length);
     if (rest.at(-1) === "please") rest.pop();
+    if (rest.length >= 2 && rest.at(-2) === "por" && rest.at(-1) === "favor") rest.splice(-2, 2);
     const trigger = rest.join(" ");
 
     if (isFreezeAllMotorFunctionsTrigger(rest)) return { kind: "enter" };
     if (kateClippedMatch) continue;
     if (enters.has(trigger)) return { kind: "enter" };
-    for (const [phrase, forget] of exits) if (phrase === trigger) return { kind: "exit", forget };
+    for (const [phrase, forget] of exits)
+      if (fold(phrase) === trigger) return { kind: "exit", forget };
   }
 
   return undefined;
