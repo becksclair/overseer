@@ -152,6 +152,13 @@ contextBridge.exposeInMainWorld("overseer", {
     removeMarketplace: (id: string) => ipcRenderer.invoke("plugins-marketplace-remove", id),
     refreshMarketplace: (id: string) => ipcRenderer.invoke("plugins-marketplace-refresh", id),
     openAuthorizationUrl: (url: string) => ipcRenderer.invoke("plugins-open-auth-url", url),
+    listEvents: () => ipcRenderer.invoke("plugins-events-list"),
+    refreshEvents: (body?: unknown) => ipcRenderer.invoke("plugins-events-refresh", body),
+    updateEventSubscription: (id: string, body: unknown) =>
+      ipcRenderer.invoke("plugins-events-subscription-update", id, body),
+    unsubscribeEvent: (id: string) => ipcRenderer.invoke("plugins-events-subscription-delete", id),
+    rotateEventSecret: (id: string) =>
+      ipcRenderer.invoke("plugins-events-subscription-rotate-secret", id),
   },
   onePassword: {
     get: () => ipcRenderer.invoke("onepassword-get"),

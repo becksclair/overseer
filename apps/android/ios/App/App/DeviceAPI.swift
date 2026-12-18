@@ -132,6 +132,29 @@ enum DeviceAPI {
       path = "/v1/settings/phone-line"
       if call.methodName == "putPhoneLineSettings" { method = "PUT" }
     case "listPlugins": path = "/v1/plugins"
+    case "listPluginEvents": path = "/v1/plugins/events"
+    case "refreshPluginEvents":
+      path = "/v1/plugins/events/refresh"
+      method = "POST"
+      body = call.options as? [String: Any] ?? [:]
+    case "updatePluginEventSubscription":
+      let id = try call.required("id")
+      guard id.count <= 128 else { throw DeviceError("Invalid subscription ID") }
+      path = "/v1/plugins/events/subscriptions/" + (try component(id))
+      method = "PATCH"
+      body.removeValue(forKey: "id")
+    case "unsubscribePluginEvent":
+      let id = try call.required("id")
+      guard id.count <= 128 else { throw DeviceError("Invalid subscription ID") }
+      path = "/v1/plugins/events/subscriptions/" + (try component(id))
+      method = "DELETE"
+      body = [:]
+    case "rotatePluginEventSecret":
+      let id = try call.required("id")
+      guard id.count <= 128 else { throw DeviceError("Invalid subscription ID") }
+      path = "/v1/plugins/events/subscriptions/" + (try component(id)) + "/rotate-secret"
+      method = "POST"
+      body = [:]
     case "getUsage":
       if let month = call.getString("month"), !month.isEmpty {
         guard month.range(of: "\\A\\d{4}-(0[1-9]|1[0-2])\\z", options: .regularExpression) != nil

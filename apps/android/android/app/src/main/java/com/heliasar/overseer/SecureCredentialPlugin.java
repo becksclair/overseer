@@ -1192,6 +1192,63 @@ public class SecureCredentialPlugin extends Plugin {
         return "/v1/plugins/marketplaces/" + encodePathComponent(id) + suffix;
     }
 
+    private static String subscriptionPath(PluginCall call, String suffix) {
+        String id = call.getString("id");
+        if (id == null || id.isEmpty() || id.length() > 128) return null;
+        return "/v1/plugins/events/subscriptions/" + encodePathComponent(id) + suffix;
+    }
+
+    @PluginMethod
+    public void listPluginEvents(PluginCall call) {
+        runPluginHttp(call, "/v1/plugins/events", "GET", null);
+    }
+
+    @PluginMethod
+    public void refreshPluginEvents(PluginCall call) {
+        try {
+            JSONObject body = new JSONObject(call.getData().toString());
+            runPluginHttp(call, "/v1/plugins/events/refresh", "POST", body);
+        } catch (Exception error) {
+            call.reject("Plugin request failed", "INVALID_ARGUMENT", error);
+        }
+    }
+
+    @PluginMethod
+    public void updatePluginEventSubscription(PluginCall call) {
+        String path = subscriptionPath(call, "");
+        if (path == null) {
+            call.reject("Invalid subscription ID", "INVALID_ARGUMENT");
+            return;
+        }
+        try {
+            JSONObject body = new JSONObject(call.getData().toString());
+            body.remove("id");
+            runPluginHttp(call, path, "PATCH", body);
+        } catch (Exception error) {
+            call.reject("Plugin request failed", "INVALID_ARGUMENT", error);
+        }
+    }
+
+    @PluginMethod
+    public void unsubscribePluginEvent(PluginCall call) {
+        String path = subscriptionPath(call, "");
+        if (path == null) {
+            call.reject("Invalid subscription ID", "INVALID_ARGUMENT");
+            return;
+        }
+        runPluginHttp(call, path, "DELETE", null);
+    }
+
+    @PluginMethod
+    public void rotatePluginEventSecret(PluginCall call) {
+        String path = subscriptionPath(call, "/rotate-secret");
+        if (path == null) {
+            call.reject("Invalid subscription ID", "INVALID_ARGUMENT");
+            return;
+        }
+        runPluginHttp(call, path, "POST", new JSONObject());
+    }
+
     @PluginMethod public void listPlugins(PluginCall call) { runPluginHttp(call, "/v1/plugins", "GET", null); }
     @PluginMethod public void installPlugin(PluginCall call) { runPluginPost(call, "/v1/plugins/install"); }
     @PluginMethod public void uninstallPlugin(PluginCall call) { runPluginPost(call, "/v1/plugins/uninstall"); }

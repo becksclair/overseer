@@ -1,5 +1,12 @@
 import {
+  connectorEventSubscriptionSummarySchema,
+  connectorEventsSnapshotSchema,
   pluginsSnapshotSchema,
+  type ConnectorEventSubscriptionState,
+  type ConnectorEventSubscriptionSummary,
+  type ConnectorEventSubscriptionUpdateRequest,
+  type ConnectorEventsRefreshRequest,
+  type ConnectorEventsSnapshot,
   type InstalledPluginSummary,
   type MarketplaceSummary,
   type PluginEnableRequest,
@@ -41,6 +48,14 @@ export type PluginsPanelApi = {
   removeMarketplace(id: string): Promise<PluginsSnapshot>;
   refreshMarketplace(id: string): Promise<PluginsSnapshot>;
   openAuthorizationUrl?: (url: string) => Promise<void>;
+  listEvents?: () => Promise<ConnectorEventsSnapshot>;
+  refreshEvents?: (request?: ConnectorEventsRefreshRequest) => Promise<ConnectorEventsSnapshot>;
+  updateEventSubscription?: (
+    id: string,
+    request: ConnectorEventSubscriptionUpdateRequest,
+  ) => Promise<ConnectorEventSubscriptionSummary>;
+  unsubscribeEvent?: (id: string) => Promise<{ removed: boolean }>;
+  rotateEventSecret?: (id: string) => Promise<ConnectorEventSubscriptionSummary>;
   allowLocalPaths?: boolean;
   isRemoteHost?: boolean;
   subscribeChanged?: (listener: () => void) => () => void;
@@ -69,6 +84,94 @@ function formatRefreshed(value: string | null): string {
   } catch {
     return "Updated";
   }
+}
+
+function formatEventTime(value: string | number | null | undefined): string | undefined {
+  if (value === null || value === undefined || value === "") return undefined;
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return undefined;
+  try {
+    return new Intl.DateTimeFormat([], {
+      dateStyle: "short",
+      timeStyle: "short",
+    }).format(date);
+  } catch {
+    return undefined;
+  }
+}
+
+export function formatConnectorEventArguments(argumentsRecord: Record<string, unknown>): string {
+  const entries = Object.entries(argumentsRecord);
+  if (entries.length === 0) return "";
+  const parts = entries.map(([key, value]) => {
+    let formatted: string;
+    try {
+      formatted = JSON.stringify(value) ?? String(value);
+    } catch {
+      formatted = String(value);
+    }
+    return `${key}: ${formatted}`;
+  });
+  const summary = parts.join(", ");
+  return summary.length > 140 ? `${summary.slice(0, 137)}…` : summary;
+}
+
+const CONNECTOR_EVENT_STATE_LABELS: Record<ConnectorEventSubscriptionState, string> = {
+  pending: "Pending",
+  active: "Active",
+  degraded: "Degraded",
+  paused: "Paused",
+  revoking: "Revoking",
+};
+
+function connectorEventStatePillClass(state: ConnectorEventSubscriptionState): string {
+  if (state === "active") return "plugin-pill plugin-pill--ok";
+  if (state === "degraded" || state === "pending") return "plugin-pill plugin-pill--warn";
+  return "plugin-pill";
+}
+
+export async function refreshConnectorEvents(
+  api: Pick<PluginsPanelApi, "refreshEvents">,
+  request?: ConnectorEventsRefreshRequest,
+): Promise<ConnectorEventsSnapshot> {
+  if (!api.refreshEvents) throw new Error("Refreshing connector events is not available.");
+  return connectorEventsSnapshotSchema.parse(await api.refreshEvents(request));
+}
+
+export async function updateConnectorEventSubscription(
+  api: Pick<PluginsPanelApi, "updateEventSubscription">,
+  id: string,
+  request: ConnectorEventSubscriptionUpdateRequest,
+): Promise<ConnectorEventSubscriptionSummary> {
+  if (!api.updateEventSubscription) {
+    throw new Error("Updating connector event subscriptions is not available.");
+  }
+  return connectorEventSubscriptionSummarySchema.parse(
+    await api.updateEventSubscription(id, request),
+  );
+}
+
+export async function revokeConnectorEventSubscription(
+  api: Pick<PluginsPanelApi, "unsubscribeEvent">,
+  id: string,
+): Promise<{ removed: boolean }> {
+  if (!api.unsubscribeEvent) {
+    throw new Error("Revoking connector event subscriptions is not available.");
+  }
+  const result = await api.unsubscribeEvent(id);
+  if (typeof result?.removed !== "boolean") {
+    throw new Error("Invalid connector event unsubscribe response.");
+  }
+  return { removed: result.removed };
+}
+
+export async function performConnectorEventMutation<T>(options: {
+  action: () => Promise<T>;
+  refresh: () => Promise<void>;
+}): Promise<T> {
+  const result = await options.action();
+  await options.refresh();
+  return result;
 }
 
 function isLoopbackHost(host: string | undefined): boolean {
@@ -168,6 +271,237 @@ export function PluginServerSecretReferences({
   );
 }
 
+export function PluginServerEventBadges({
+  serverName,
+  cachedEventCount,
+  activeSubscriptionCount,
+  canRefresh,
+  anyBusy,
+  refreshing,
+  onRefresh,
+}: {
+  serverName: string;
+  cachedEventCount: number;
+  activeSubscriptionCount: number;
+  canRefresh: boolean;
+  anyBusy: boolean;
+  refreshing: boolean;
+  onRefresh: () => void;
+}) {
+  if (cachedEventCount <= 0 && activeSubscriptionCount <= 0) return null;
+  return (
+    <span className="plugin-server-row__events">
+      {cachedEventCount > 0 ? (
+        <span className="plugin-pill" data-event-count={cachedEventCount}>
+          {cachedEventCount} {cachedEventCount === 1 ? "event" : "events"}
+        </span>
+      ) : null}
+      {activeSubscriptionCount > 0 ? (
+        <span
+          className="plugin-pill plugin-pill--ok"
+          data-active-subscriptions={activeSubscriptionCount}
+        >
+          {activeSubscriptionCount} active{" "}
+          {activeSubscriptionCount === 1 ? "subscription" : "subscriptions"}
+        </span>
+      ) : null}
+      {canRefresh ? (
+        <Button
+          variant="ghost"
+          size="sm"
+          disabled={anyBusy}
+          aria-label={`Refresh events for ${serverName}`}
+          onClick={onRefresh}
+        >
+          <RefreshCw aria-hidden="true" />
+          {refreshing ? "Refreshing…" : "Refresh events"}
+        </Button>
+      ) : null}
+    </span>
+  );
+}
+
+export type ConnectorEventsSectionProps = {
+  snapshot?: ConnectorEventsSnapshot;
+  error?: string;
+  canRefresh: boolean;
+  anyBusy: boolean;
+  isBusy: (key: string) => boolean;
+  onRefresh: () => void;
+  onUpdateSubscription?: (id: string, request: ConnectorEventSubscriptionUpdateRequest) => void;
+  onUnsubscribe?: (id: string) => void;
+};
+
+export function ConnectorEventsSection({
+  snapshot,
+  error,
+  canRefresh,
+  anyBusy,
+  isBusy,
+  onRefresh,
+  onUpdateSubscription,
+  onUnsubscribe,
+}: ConnectorEventsSectionProps) {
+  const subscriptions = snapshot?.subscriptions ?? [];
+  return (
+    <section className="plugins-section" aria-labelledby="plugins-events-heading">
+      <div className="plugins-section__header">
+        <div>
+          <h3 id="plugins-events-heading">Event subscriptions</h3>
+          <p className="plugins-section__sub">Webhook callbacks from subscribed connector events</p>
+        </div>
+        {canRefresh ? (
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={anyBusy}
+            aria-label="Refresh events"
+            onClick={onRefresh}
+          >
+            <RefreshCw aria-hidden="true" />
+            {isBusy("events:refresh") ? "Refreshing…" : "Refresh events"}
+          </Button>
+        ) : null}
+      </div>
+
+      {error ? (
+        <p className="plugins-panel__error" role="alert">
+          {error}
+        </p>
+      ) : null}
+
+      {!snapshot ? (
+        error ? null : (
+          <p className="plugins-empty">Loading connector event subscriptions…</p>
+        )
+      ) : (
+        <>
+          {snapshot.configured ? (
+            <div className="plugins-events-origin" data-events-configured="true">
+              <span className="plugin-pill plugin-pill--ok">Webhook origin ready</span>
+              <code className="plugins-events-origin__url">
+                {snapshot.eventsOrigin ?? "Configured"}
+              </code>
+              {snapshot.allowLoopback ? <span className="plugin-pill">loopback dev</span> : null}
+            </div>
+          ) : (
+            <div className="plugins-events-callout" role="status" data-events-configured="false">
+              <strong>Webhook origin not configured</strong>
+              <p>
+                Set <code>OVERSEER_EVENTS_ORIGIN</code> to a dedicated, public webhook-only HTTPS
+                origin so connectors can deliver events. Do not use Tailscale Serve (
+                <code>*.ts.net</code>) as this origin.
+              </p>
+            </div>
+          )}
+
+          {subscriptions.length === 0 ? (
+            <p className="plugins-empty">No connector event subscriptions yet.</p>
+          ) : (
+            <div className="plugin-event-list">
+              {subscriptions.map((sub) => {
+                const argumentsSummary = formatConnectorEventArguments(sub.arguments);
+                const lastEvent = formatEventTime(sub.lastEventAt);
+                const nextRenewal = formatEventTime(sub.refreshBeforeMs);
+                const canUpdate = Boolean(onUpdateSubscription);
+                const canRevoke = Boolean(onUnsubscribe);
+                return (
+                  <article
+                    className="plugin-event-sub"
+                    key={sub.id}
+                    data-subscription-id={sub.id}
+                    data-subscription-state={sub.state}
+                  >
+                    <div className="plugin-event-sub__header">
+                      <div className="plugin-event-sub__title">
+                        <strong>
+                          {sub.plugin} / {sub.server}
+                        </strong>
+                        <code>{sub.eventName}</code>
+                        <span className={connectorEventStatePillClass(sub.state)}>
+                          {CONNECTOR_EVENT_STATE_LABELS[sub.state]}
+                        </span>
+                      </div>
+                      <div className="plugin-event-sub__actions">
+                        {canUpdate && (sub.state === "active" || sub.state === "degraded") ? (
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            disabled={anyBusy}
+                            aria-label={`Pause ${sub.eventName}`}
+                            onClick={() => onUpdateSubscription?.(sub.id, { action: "pause" })}
+                          >
+                            {isBusy(`events:pause:${sub.id}`) ? "Pausing…" : "Pause"}
+                          </Button>
+                        ) : null}
+                        {canUpdate && sub.state === "paused" ? (
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            disabled={anyBusy}
+                            aria-label={`Resume ${sub.eventName}`}
+                            onClick={() => onUpdateSubscription?.(sub.id, { action: "resume" })}
+                          >
+                            {isBusy(`events:resume:${sub.id}`) ? "Resuming…" : "Resume"}
+                          </Button>
+                        ) : null}
+                        {canRevoke ? (
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            disabled={anyBusy}
+                            aria-label={`Revoke ${sub.eventName}`}
+                            onClick={() => onUnsubscribe?.(sub.id)}
+                          >
+                            {isBusy(`events:revoke:${sub.id}`) ? "Revoking…" : "Revoke"}
+                          </Button>
+                        ) : null}
+                      </div>
+                    </div>
+
+                    {argumentsSummary ? (
+                      <div className="plugin-event-sub__filter">
+                        <span>Filter:</span> <code>{argumentsSummary}</code>
+                      </div>
+                    ) : null}
+
+                    <div className="plugin-event-sub__meta">
+                      <span>
+                        Hydration: <code>{sub.hydrationMode}</code>
+                      </span>
+                      <span>
+                        Delivery: <code>{sub.deliveryAction}</code>
+                      </span>
+                      <span>Last event: {lastEvent ?? "None yet"}</span>
+                      <span>Next renewal: {nextRenewal ?? "Not scheduled"}</span>
+                      {sub.consecutiveFailures > 0 ? (
+                        <span className="plugin-event-sub__failures">
+                          {sub.consecutiveFailures} consecutive{" "}
+                          {sub.consecutiveFailures === 1 ? "failure" : "failures"}
+                        </span>
+                      ) : null}
+                    </div>
+
+                    {sub.instructions ? (
+                      <p className="plugin-event-sub__instructions">{sub.instructions}</p>
+                    ) : null}
+
+                    {sub.lastError !== null ? (
+                      <p className="plugin-event-sub__error" role="alert">
+                        {sub.lastError}
+                      </p>
+                    ) : null}
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </>
+      )}
+    </section>
+  );
+}
+
 export function PluginsPanel({ active, onBack, api, className }: PluginsPanelProps) {
   const [snapshot, setSnapshot] = useState<PluginsSnapshot>();
   const [loading, setLoading] = useState(false);
@@ -182,7 +516,10 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
   const [marketplaceName, setMarketplaceName] = useState("");
   const [marketplaceUrl, setMarketplaceUrl] = useState("");
   const [pendingAuthUrls, setPendingAuthUrls] = useState<Record<string, string>>({});
+  const [eventsSnapshot, setEventsSnapshot] = useState<ConnectorEventsSnapshot>();
+  const [eventsError, setEventsError] = useState<string>();
   const loadSequence = useRef(0);
+  const eventsLoadSequence = useRef(0);
   const activeLoads = useRef(0);
   const activeRef = useRef(active);
   activeRef.current = active;
@@ -207,10 +544,25 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
     });
   };
 
+  const refreshEventsSnapshot = useCallback(async () => {
+    if (!api.listEvents) return;
+    const seq = ++eventsLoadSequence.current;
+    try {
+      const next = connectorEventsSnapshotSchema.parse(await api.listEvents());
+      if (!activeRef.current || seq !== eventsLoadSequence.current) return;
+      setEventsSnapshot(next);
+      setEventsError(undefined);
+    } catch (cause) {
+      if (!activeRef.current || seq !== eventsLoadSequence.current) return;
+      setEventsError(cause instanceof Error ? cause.message : "Could not load connector events.");
+    }
+  }, [api]);
+
   const refreshList = useCallback(async () => {
     const seq = ++loadSequence.current;
     activeLoads.current += 1;
     setLoading(true);
+    if (api.listEvents) void refreshEventsSnapshot();
     try {
       const next = pluginsSnapshotSchema.parse(await api.list());
       if (!activeRef.current || seq !== loadSequence.current) return;
@@ -224,11 +576,12 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
       activeLoads.current = Math.max(0, activeLoads.current - 1);
       if (activeRef.current) setLoading(activeLoads.current > 0);
     }
-  }, [api]);
+  }, [api, refreshEventsSnapshot]);
 
   useEffect(() => {
     if (!active) {
       loadSequence.current += 1;
+      eventsLoadSequence.current += 1;
       activeLoads.current = 0;
       setLoading(false);
       setLoadError(undefined);
@@ -237,6 +590,8 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
       setPendingUninstall(undefined);
       setUninstallError(undefined);
       setPendingAuthUrls({});
+      setEventsSnapshot(undefined);
+      setEventsError(undefined);
       return;
     }
     void refreshList();
@@ -475,6 +830,64 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
     }
   };
 
+  const runEventAction = async (
+    key: string,
+    action: () => Promise<unknown>,
+    successText: string,
+    errorTarget: "action" | "events" = "action",
+  ) => {
+    addBusy(key);
+    setActionError(undefined);
+    setStatusMessage(undefined);
+    if (errorTarget === "events") setEventsError(undefined);
+    try {
+      await performConnectorEventMutation({ action, refresh: refreshList });
+      if (activeRef.current) setStatusMessage(successText);
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : "Connector event request failed.";
+      if (activeRef.current) {
+        if (errorTarget === "events") setEventsError(message);
+        else setActionError(message);
+      }
+    } finally {
+      removeBusy(key);
+    }
+  };
+
+  const handleRefreshEvents = (request?: ConnectorEventsRefreshRequest) => {
+    if (!api.refreshEvents) return;
+    const key = request?.plugin
+      ? `events:refresh:${request.plugin}:${request.server ?? ""}`
+      : "events:refresh";
+    void runEventAction(
+      key,
+      () => refreshConnectorEvents(api, request),
+      request?.server ? `Refreshed events for ${request.server}.` : "Refreshed connector events.",
+      "events",
+    );
+  };
+
+  const handleUpdateSubscription = (
+    id: string,
+    request: ConnectorEventSubscriptionUpdateRequest,
+  ) => {
+    if (!api.updateEventSubscription) return;
+    void runEventAction(
+      `events:${request.action ?? "update"}:${id}`,
+      () => updateConnectorEventSubscription(api, id, request),
+      request.action === "pause" ? "Paused event subscription." : "Resumed event subscription.",
+    );
+  };
+
+  const handleUnsubscribeEvent = (id: string) => {
+    if (!api.unsubscribeEvent) return;
+    void runEventAction(
+      `events:revoke:${id}`,
+      () => revokeConnectorEventSubscription(api, id),
+      "Revoked event subscription.",
+    );
+  };
+
   const displayError = actionError ?? loadError;
   const plugins = snapshot?.plugins ?? [];
   const marketplaces: MarketplaceSummary[] = snapshot?.marketplaces ?? [];
@@ -640,6 +1053,17 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
                               {server.cachedToolCount} tools
                             </span>
                           ) : null}
+                          <PluginServerEventBadges
+                            serverName={server.name}
+                            cachedEventCount={server.cachedEventCount ?? 0}
+                            activeSubscriptionCount={server.activeSubscriptionCount ?? 0}
+                            canRefresh={Boolean(api.refreshEvents)}
+                            anyBusy={anyBusy}
+                            refreshing={isBusy(`events:refresh:${plugin.name}:${server.name}`)}
+                            onRefresh={() =>
+                              handleRefreshEvents({ plugin: plugin.name, server: server.name })
+                            }
+                          />
                         </div>
 
                         {server.type === "streamable-http" ? (
@@ -725,6 +1149,21 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
             </article>
           ))}
         </section>
+
+        {api.listEvents ? (
+          <ConnectorEventsSection
+            snapshot={eventsSnapshot}
+            error={eventsError}
+            canRefresh={Boolean(api.refreshEvents)}
+            anyBusy={anyBusy}
+            isBusy={isBusy}
+            onRefresh={() => handleRefreshEvents()}
+            onUpdateSubscription={
+              api.updateEventSubscription ? handleUpdateSubscription : undefined
+            }
+            onUnsubscribe={api.unsubscribeEvent ? handleUnsubscribeEvent : undefined}
+          />
+        ) : null}
 
         <section className="plugins-section" aria-labelledby="plugins-marketplaces-heading">
           <div className="plugins-section__header">

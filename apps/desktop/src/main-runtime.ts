@@ -2134,6 +2134,39 @@ const postPluginJson = (endpoint: string, body: unknown, timeoutMs = 15_000) =>
   });
 
 ipcMain.handle("plugins-list", () => controlHttpRequest("/v1/plugins"));
+const connectorEventSubscriptionPath = (id: unknown, suffix = "") => {
+  if (typeof id !== "string" || id.trim().length === 0) return undefined;
+  return `/v1/plugins/events/subscriptions/${encodeURIComponent(id)}${suffix}`;
+};
+ipcMain.handle("plugins-events-list", () => controlHttpRequest("/v1/plugins/events"));
+ipcMain.handle("plugins-events-refresh", (_event, body) =>
+  postPluginJson("/v1/plugins/events/refresh", body ?? {}, PLUGIN_NETWORK_TIMEOUT_MS),
+);
+ipcMain.handle("plugins-events-subscription-update", (_event, id, body) => {
+  const endpoint = connectorEventSubscriptionPath(id);
+  if (!endpoint) return { available: false, reason: "Invalid subscription ID." };
+  return controlHttpRequest(endpoint, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+});
+ipcMain.handle("plugins-events-subscription-delete", (_event, id) => {
+  const endpoint = connectorEventSubscriptionPath(id);
+  if (!endpoint) return { available: false, reason: "Invalid subscription ID." };
+  return controlHttpRequest(endpoint, {
+    method: "DELETE",
+    signal: AbortSignal.timeout(PLUGIN_NETWORK_TIMEOUT_MS),
+  });
+});
+ipcMain.handle("plugins-events-subscription-rotate-secret", (_event, id) => {
+  const endpoint = connectorEventSubscriptionPath(id, "/rotate-secret");
+  if (!endpoint) return { available: false, reason: "Invalid subscription ID." };
+  return controlHttpRequest(endpoint, {
+    method: "POST",
+    signal: AbortSignal.timeout(PLUGIN_NETWORK_TIMEOUT_MS),
+  });
+});
 ipcMain.handle("plugins-install", (_event, body) =>
   postPluginJson("/v1/plugins/install", body, PLUGIN_NETWORK_TIMEOUT_MS),
 );

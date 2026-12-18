@@ -1,8 +1,12 @@
 import { registerPlugin } from "@capacitor/core";
 import {
+  connectorEventSubscriptionSummarySchema,
+  connectorEventsSnapshotSchema,
   monthlyUsageRollupSchema,
   pluginOAuthStartResponseSchema,
   pluginsSnapshotSchema,
+  type ConnectorEventSubscriptionUpdateRequest,
+  type ConnectorEventsRefreshRequest,
   type PluginEnableRequest,
   type PluginInstallRequest,
   type PluginMarketplaceUpsertRequest,
@@ -47,6 +51,13 @@ type PluginsNativeBridge = {
   removePluginMarketplace(options: { id: string }): Promise<unknown>;
   refreshPluginMarketplace(options: { id: string }): Promise<unknown>;
   openExternalUrl(options: { url: string }): Promise<void>;
+  listPluginEvents(): Promise<unknown>;
+  refreshPluginEvents(options?: ConnectorEventsRefreshRequest): Promise<unknown>;
+  updatePluginEventSubscription(
+    options: { id: string } & ConnectorEventSubscriptionUpdateRequest,
+  ): Promise<unknown>;
+  unsubscribePluginEvent(options: { id: string }): Promise<unknown>;
+  rotatePluginEventSecret(options: { id: string }): Promise<unknown>;
   getUsage(options?: { month?: string }): Promise<unknown>;
 };
 
@@ -140,6 +151,29 @@ const androidPluginsApi: PluginsPanelApi = {
   openAuthorizationUrl: async (url) => {
     await NativePlugins.openExternalUrl({ url });
   },
+  listEvents: async () =>
+    connectorEventsSnapshotSchema.parse(await NativePlugins.listPluginEvents()),
+  refreshEvents: async (request) =>
+    connectorEventsSnapshotSchema.parse(await NativePlugins.refreshPluginEvents(request ?? {})),
+  updateEventSubscription: async (id, request) =>
+    connectorEventSubscriptionSummarySchema.parse(
+      await NativePlugins.updatePluginEventSubscription({ id, ...request }),
+    ),
+  unsubscribeEvent: async (id) => {
+    const result = await NativePlugins.unsubscribePluginEvent({ id });
+    if (
+      typeof result !== "object" ||
+      result === null ||
+      typeof (result as { removed?: unknown }).removed !== "boolean"
+    ) {
+      throw new Error("Invalid connector event unsubscribe response.");
+    }
+    return { removed: (result as { removed: boolean }).removed };
+  },
+  rotateEventSecret: async (id) =>
+    connectorEventSubscriptionSummarySchema.parse(
+      await NativePlugins.rotatePluginEventSecret({ id }),
+    ),
   allowLocalPaths: false,
   isRemoteHost: true,
   subscribeChanged: (listener) => {
