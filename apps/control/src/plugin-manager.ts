@@ -19,6 +19,7 @@ import {
   type PluginsSnapshot,
   type PluginUninstallRequest,
 } from "@overseer/protocol";
+import type { ConnectorEventManager } from "./connector-event-manager.ts";
 import { ContainedDirectory } from "./contained-directory.ts";
 import {
   containsOnePasswordReference,
@@ -79,6 +80,15 @@ export type PluginManagerOptions = {
   pool: PortableMcpPool;
   stateDirectory: string;
   secretPlane?: OnePasswordSecretPlane;
+  connectorEvents?: Pick<
+    ConnectorEventManager,
+    | "getServerEventSummary"
+    | "stateFingerprint"
+    | "withPluginRevocation"
+    | "revokeForPlugin"
+    | "revokeForServer"
+    | "clearCachedEventsForPlugin"
+  >;
   pluginsRoot?: string;
   discoveryRoots?: readonly string[];
   onPluginInvalidated?: (pluginName: string) => Promise<void> | void;
@@ -337,6 +347,10 @@ export class PluginManager {
         const declaredSecretRefs = declaredSecretReferencesForServer(server.declaration);
         const allowedForServer = new Set(allowedRefsByServer[`${pkg.name}/${server.name}`] ?? []);
         const allowedSecretRefs = declaredSecretRefs.filter((ref) => allowedForServer.has(ref));
+        const eventSummary = this.options.connectorEvents?.getServerEventSummary(
+          pkg.name,
+          server.name,
+        );
         mcpServers.push({
           name: server.name.slice(0, 120),
           type: server.declaration.type,
@@ -347,6 +361,15 @@ export class PluginManager {
           cachedToolCount: cached?.tools.length ?? 0,
           ...(cachedToolNames && cachedToolNames.length > 0
             ? { cachedTools: cachedToolNames }
+            : {}),
+          ...(eventSummary
+            ? {
+                cachedEventCount: eventSummary.cachedEventCount,
+                ...(eventSummary.cachedEvents.length > 0
+                  ? { cachedEvents: eventSummary.cachedEvents }
+                  : {}),
+                activeSubscriptionCount: eventSummary.activeSubscriptionCount,
+              }
             : {}),
           ...(declaredSecretRefs.length > 0 ? { secretReferences: declaredSecretRefs } : {}),
           ...(allowedSecretRefs.length > 0 ? { allowedSecretReferences: allowedSecretRefs } : {}),
@@ -429,6 +452,9 @@ export class PluginManager {
 
     const hash = createHash("sha256");
     hash.update(this.options.stateStore.stateFingerprint());
+    if (this.options.connectorEvents) {
+      hash.update(this.options.connectorEvents.stateFingerprint());
+    }
     hash.update(
       JSON.stringify({
         plugins: plugins.map((p) => ({
@@ -439,6 +465,8 @@ export class PluginManager {
             s.name,
             s.oauthStatus,
             s.cachedToolCount,
+            s.cachedEventCount ?? null,
+            s.activeSubscriptionCount ?? null,
             s.lastError,
             s.allowedSecretReferences ?? [],
           ]),
@@ -480,6 +508,13 @@ export class PluginManager {
         replace: request.replace ?? false,
         fetchFn: this.options.fetchFn,
         githubToken: this.options.githubToken,
+        onBeforeReplace: async (pluginName: string) => {
+          await this.#withConnectorRevocation(pluginName, async () => {
+            await this.options.connectorEvents?.revokeForPlugin(pluginName);
+            this.options.connectorEvents?.clearCachedEventsForPlugin(pluginName);
+            await this.#invalidatePluginRuntime(pluginName);
+          });
+        },
       };
 
       let installedPlugin: string;
@@ -521,10 +556,24 @@ export class PluginManager {
 
       this.#cancelPendingOAuthForPlugin(installedPlugin);
       this.#clearErrorsForPlugin(installedPlugin);
-      // Any replaced or newly installed package must explicitly re-obtain desktop admin approval
-      // for 1Password op:// secret bindings so replacement packages cannot inherit old secrets.
-      await this.options.secretPlane?.revokePluginSecrets(installedPlugin).catch(() => undefined);
-      await this.#invalidatePluginRuntime(installedPlugin);
+      if (request.replace || request.enable === false) {
+        await this.#withConnectorRevocation(installedPlugin, async () => {
+          await this.options.connectorEvents?.revokeForPlugin(installedPlugin);
+          if (request.replace) {
+            this.options.connectorEvents?.clearCachedEventsForPlugin(installedPlugin);
+          }
+          // Any replaced or newly installed package must explicitly re-obtain desktop admin
+          // approval for 1Password op:// secret bindings so replacement packages cannot inherit old
+          // secrets.
+          await this.options.secretPlane
+            ?.revokePluginSecrets(installedPlugin)
+            .catch(() => undefined);
+          await this.#invalidatePluginRuntime(installedPlugin);
+        });
+      } else {
+        await this.options.secretPlane?.revokePluginSecrets(installedPlugin).catch(() => undefined);
+        await this.#invalidatePluginRuntime(installedPlugin);
+      }
       return this.#emitChange();
     });
   }
@@ -537,14 +586,18 @@ export class PluginManager {
       this.#cancelPendingOAuthForPlugin(request.plugin);
       this.#clearErrorsForPlugin(request.plugin);
       try {
-        await uninstallFullPluginPackage(request.plugin, {
-          pluginsRoot: this.#pluginsRoot,
-          stateDirectory: this.options.stateDirectory,
-          stateStore: this.options.stateStore,
-          grants: this.options.grants,
-          onBeforeDelete: async (pluginName) => {
-            await this.#invalidatePluginRuntime(pluginName);
-          },
+        await this.#withConnectorRevocation(request.plugin, async () => {
+          await uninstallFullPluginPackage(request.plugin, {
+            pluginsRoot: this.#pluginsRoot,
+            stateDirectory: this.options.stateDirectory,
+            stateStore: this.options.stateStore,
+            grants: this.options.grants,
+            onBeforeDelete: async (pluginName) => {
+              await this.options.connectorEvents?.revokeForPlugin(pluginName);
+              this.options.connectorEvents?.clearCachedEventsForPlugin(pluginName);
+              await this.#invalidatePluginRuntime(pluginName);
+            },
+          });
         });
       } catch (error) {
         throw this.#wrapError(error);
@@ -581,9 +634,12 @@ export class PluginManager {
         }
       } else {
         this.#cancelPendingOAuthForPlugin(pkg.name);
-        await this.#invalidatePluginRuntime(pkg.name);
-        this.options.grants.disablePlugin(pkg.name);
-        this.options.stateStore.setEnabled(pkg.name, false);
+        await this.#withConnectorRevocation(pkg.name, async () => {
+          await this.options.connectorEvents?.revokeForPlugin(pkg.name);
+          await this.#invalidatePluginRuntime(pkg.name);
+          this.options.grants.disablePlugin(pkg.name);
+          this.options.stateStore.setEnabled(pkg.name, false);
+        });
       }
       return this.#emitChange();
     });
@@ -826,16 +882,20 @@ export class PluginManager {
           400,
         );
       }
+      const serverUrl = resolved.target.url;
       const key = serverKey(request.plugin, request.server);
       this.#cancelPendingOAuthKey(key);
       this.#lastErrors.delete(key);
-      await this.#invalidatePluginRuntime(request.plugin);
-      await disconnectPortableMcpOAuth(
-        this.options.stateDirectory,
-        { plugin: request.plugin, server: request.server },
-        resolved.target.url,
-      );
-      this.options.stateStore.clearCachedTools(request.plugin, request.server);
+      await this.#withConnectorRevocation(request.plugin, async () => {
+        await this.options.connectorEvents?.revokeForServer(request.plugin, request.server);
+        await this.#invalidatePluginRuntime(request.plugin);
+        await disconnectPortableMcpOAuth(
+          this.options.stateDirectory,
+          { plugin: request.plugin, server: request.server },
+          serverUrl,
+        );
+        this.options.stateStore.clearCachedTools(request.plugin, request.server);
+      });
       return this.#emitChange();
     });
   }
@@ -1042,6 +1102,13 @@ export class PluginManager {
     for (const key of this.#lastErrors.keys()) {
       if (key.startsWith(`${plugin}\0`)) this.#lastErrors.delete(key);
     }
+  }
+
+  async #withConnectorRevocation<T>(plugin: string, operation: () => Promise<T>): Promise<T> {
+    if (this.options.connectorEvents) {
+      return this.options.connectorEvents.withPluginRevocation(plugin, operation);
+    }
+    return operation();
   }
 
   async #emitChange(): Promise<PluginsSnapshot> {

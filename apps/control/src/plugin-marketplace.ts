@@ -591,6 +591,7 @@ export type FullPluginInstallOptions = {
   treatAsArchive?: boolean;
   fetchFn?: typeof fetch;
   signal?: AbortSignal;
+  onBeforeReplace?: (pluginName: string) => Promise<void> | void;
 };
 
 export type FullPluginInstallResult = {
@@ -717,6 +718,7 @@ export async function installFullPluginPackage(
         throw new PluginMarketplaceError(`Staged plugin "${pluginName}" failed validation.`);
       }
       if (exists) {
+        await options.onBeforeReplace?.(pluginName);
         backupDir = await mkdtemp(join(realRoot, ".overseer-backup-"));
         await rename(destination, join(backupDir, pluginName));
         backedUpDestination = destination;

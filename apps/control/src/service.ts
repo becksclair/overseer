@@ -113,6 +113,10 @@ import { TOOL_SEARCH_TOOL_NAME, type DeferredToolRegistry } from "./brain-tool-s
 import { nodeReplToolNames, type NodeReplWorkerPool } from "./node-repl-worker.ts";
 import type { WorkGraphApprovalInput, WorkGraphProjector } from "./work-graph.ts";
 import { PluginManagerError, type PluginManager } from "./plugin-manager.ts";
+import {
+  ConnectorEventManagerError,
+  type ConnectorEventManager,
+} from "./connector-event-manager.ts";
 import { handleOnePasswordRoute } from "./onepassword-routes.ts";
 import {
   createOnePasswordToolBinding,
@@ -196,6 +200,9 @@ import {
   problemReportRequestSchema,
   MAX_ATTACHMENT_TOTAL_BYTES,
   draftMessageSchema,
+  connectorEventsRefreshRequestSchema,
+  connectorEventSubscriptionCreateRequestSchema,
+  connectorEventSubscriptionUpdateRequestSchema,
   marketplaceIdSchema,
   pluginEnableRequestSchema,
   pluginInstallRequestSchema,
@@ -424,6 +431,8 @@ export type ControlServiceOptions = {
   workGraph?: WorkGraphProjector;
   /** Daemon-owned plugin installation, enablement, permission tier, OAuth, and marketplace API. */
   plugins?: PluginManager;
+  /** Daemon-owned MCP connector event subscriptions and signed webhook ingress. */
+  connectorEvents?: ConnectorEventManager;
   /** Marks a session as a SkyPhone phone-call session for conditional plugins and controls. */
   isPhoneCallSession?: (sessionId: string) => boolean;
   /** Returns the effective trust tier for a session (used to guard owner chat delivery). */
@@ -1609,6 +1618,26 @@ export function createControlService(options: ControlServiceOptions = {}) {
         }
         bunServer.timeout(request, 30);
         return await options.plugins.handleOAuthCallback(url);
+      }
+      const connectorWebhookMatch = url.pathname.match(/^\/v1\/plugins\/events\/webhook\/([^/]+)$/);
+      if (connectorWebhookMatch) {
+        let token: string;
+        try {
+          token = decodeURIComponent(connectorWebhookMatch[1] ?? "");
+        } catch {
+          return Response.json(
+            { error: { code: "invalid_request", message: "Invalid webhook token." } },
+            { status: 400, headers: { "cache-control": "no-store" } },
+          );
+        }
+        if (!options.connectorEvents) {
+          return Response.json(
+            { error: { code: "unavailable", message: "Connector events are unavailable." } },
+            { status: 503, headers: { "cache-control": "no-store" } },
+          );
+        }
+        bunServer.timeout(request, 30);
+        return await options.connectorEvents.handleWebhook(token, request);
       }
       if (url.pathname === "/v1/phone/mcp") {
         const threadId = options.phoneMcpKey && phoneOperatorThread(request, options.phoneMcpKey);
@@ -3189,6 +3218,99 @@ export function createControlService(options: ControlServiceOptions = {}) {
           return requestFailure(error, "unavailable", 503);
         }
       }
+      if (url.pathname === "/v1/plugins/events" || url.pathname.startsWith("/v1/plugins/events/")) {
+        if (!options.connectorEvents)
+          return errorResponse("unavailable", "Connector events are unavailable", 503);
+        const connectorEventsError = (error: unknown) => {
+          if (error instanceof RequestBodyTooLarge)
+            return errorResponse("invalid_request", error.message, 413);
+          if (error instanceof ConnectorEventManagerError)
+            return errorResponse(error.code, error.message, error.status);
+          if (busy(error)) return ledgerBusy();
+          return requestFailure(error, "invalid_request", 400);
+        };
+        const readConnectorEventJson = async <T>(
+          schema: { safeParse(input: unknown): { success: true; data: T } | { success: false } },
+          label: string,
+          allowEmpty = false,
+        ): Promise<T | Response> => {
+          let raw: unknown;
+          try {
+            const text = await readBoundedRequestBody(request, 16_384);
+            raw = allowEmpty && text.trim() === "" ? {} : JSON.parse(text);
+          } catch (error) {
+            if (error instanceof RequestBodyTooLarge)
+              return errorResponse("invalid_request", error.message, 413);
+            return errorResponse("invalid_request", `Invalid ${label} request.`, 400);
+          }
+          const parsed = schema.safeParse(raw);
+          if (!parsed.success)
+            return errorResponse("invalid_request", `Invalid ${label} request.`, 400);
+          return parsed.data;
+        };
+
+        try {
+          if (url.pathname === "/v1/plugins/events") {
+            if (request.method !== "GET") {
+              return errorResponse("method_not_allowed", "Method Not Allowed", 405);
+            }
+            return json(options.connectorEvents.snapshot());
+          }
+          if (url.pathname === "/v1/plugins/events/refresh") {
+            if (request.method !== "POST") {
+              return errorResponse("method_not_allowed", "Method Not Allowed", 405);
+            }
+            bunServer.timeout(request, 0);
+            const body = await readConnectorEventJson(
+              connectorEventsRefreshRequestSchema,
+              "connector events refresh",
+              true,
+            );
+            if (body instanceof Response) return body;
+            return json(await options.connectorEvents.refreshCatalogs(body));
+          }
+          if (url.pathname === "/v1/plugins/events/subscriptions") {
+            if (request.method !== "POST") {
+              return errorResponse("method_not_allowed", "Method Not Allowed", 405);
+            }
+            bunServer.timeout(request, 0);
+            const body = await readConnectorEventJson(
+              connectorEventSubscriptionCreateRequestSchema,
+              "connector event subscription",
+            );
+            if (body instanceof Response) return body;
+            return json(await options.connectorEvents.subscribe(body), 201);
+          }
+          const subMatch = url.pathname.match(/^\/v1\/plugins\/events\/subscriptions\/([^/]+)$/);
+          if (subMatch) {
+            let subscriptionId: string;
+            try {
+              subscriptionId = decodeURIComponent(subMatch[1] ?? "");
+            } catch {
+              return errorResponse("invalid_request", "Invalid subscription ID.", 400);
+            }
+            if (!subscriptionId) {
+              return errorResponse("invalid_request", "Invalid subscription ID.", 400);
+            }
+            if (request.method === "PATCH") {
+              const body = await readConnectorEventJson(
+                connectorEventSubscriptionUpdateRequestSchema,
+                "connector event subscription update",
+              );
+              if (body instanceof Response) return body;
+              return json(await options.connectorEvents.updateSubscription(subscriptionId, body));
+            }
+            if (request.method === "DELETE") {
+              bunServer.timeout(request, 0);
+              return json(await options.connectorEvents.unsubscribe(subscriptionId));
+            }
+            return errorResponse("method_not_allowed", "Method Not Allowed", 405);
+          }
+          return errorResponse("not_found", "Unknown connector events endpoint.", 404);
+        } catch (error) {
+          return connectorEventsError(error);
+        }
+      }
       if (url.pathname.startsWith("/v1/plugins/")) {
         if (!options.plugins) return errorResponse("unavailable", "Plugins are unavailable", 503);
         const allowLocalPaths = authenticated.kind === "admin";
@@ -3226,11 +3348,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return json(await options.plugins.install(body, { allowLocalPaths }), 201);
           }
           if (url.pathname === "/v1/plugins/uninstall" && request.method === "POST") {
+            bunServer.timeout(request, 0);
             const body = await readPluginJson(pluginUninstallRequestSchema, "plugin uninstall");
             if (body instanceof Response) return body;
             return json(await options.plugins.uninstall(body));
           }
           if (url.pathname === "/v1/plugins/enable" && request.method === "POST") {
+            bunServer.timeout(request, 0);
             const body = await readPluginJson(pluginEnableRequestSchema, "plugin enable");
             if (body instanceof Response) return body;
             return json(await options.plugins.setEnabled(body));
@@ -3262,6 +3386,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return json(await options.plugins.startOAuth(body));
           }
           if (url.pathname === "/v1/plugins/oauth/disconnect" && request.method === "POST") {
+            bunServer.timeout(request, 0);
             const body = await readPluginJson(
               pluginOAuthDisconnectRequestSchema,
               "OAuth disconnect",
