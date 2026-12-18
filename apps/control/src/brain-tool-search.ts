@@ -76,7 +76,7 @@ const toolSearchTool = {
   name: TOOL_SEARCH_TOOL_NAME,
   description:
     "Find and load deferred Overseer tools by capability. Categories: reminders and routines, " +
-    "watch rules, email and calendar (drafts, Fastmail, Gmail, Google Calendar), notes and memory " +
+    "watch rules and connector event subscriptions, email and calendar (drafts, Fastmail, Gmail, Google Calendar), notes and memory " +
     "(Obsidian, procedures), coding workers and T3 threads, daemon health/voice/model status, " +
     "phone-call controls when in a phone-call session, weather, and node REPL helpers. Returns " +
     "matching tools with parameter schemas; loaded tools can be called directly.",
@@ -99,7 +99,7 @@ type WrapOptions = {
 function categoryForTool(name: string): string {
   const n = name.toLowerCase();
   if (n.includes("weather")) return "weather";
-  if (n.includes("watch")) return "watch_rules";
+  if (n.includes("watch") || n.includes("connector_event")) return "watch_rules";
   if (
     n === "js_reset" ||
     n.includes("node_module") ||

@@ -253,6 +253,7 @@ export type PortableMcpCallAuthorization = (invocation: {
   arguments: Record<string, unknown>;
   permissionTier: PluginPermissionTier;
   decision: PluginToolPermissionDecision;
+  tainted?: boolean;
   signal?: AbortSignal;
 }) => Promise<boolean> | boolean;
 

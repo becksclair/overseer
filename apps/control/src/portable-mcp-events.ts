@@ -180,6 +180,12 @@ export function scrubEventErrorText(message: string, secret?: string): string {
   for (const variant of variants) {
     scrubbed = scrubbed.replaceAll(variant, "[redacted]");
   }
+  scrubbed = scrubbed
+    .replace(/\bwhsec_[A-Za-z0-9+/=_-]{16,}/gu, "whsec_[redacted]")
+    .replace(
+      /\/v1\/plugins\/events\/webhook\/[A-Za-z0-9._~%-]+/gu,
+      "/v1/plugins/events/webhook/[redacted]",
+    );
   const sanitized = sanitize({ message: scrubbed }, variants);
   return typeof sanitized.message === "string" ? sanitized.message : scrubbed;
 }
