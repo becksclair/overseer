@@ -2245,7 +2245,7 @@ async function startOpenAiMedia(
                 : "The voice call reported an error",
           });
         } else if (value.type === "session.closed") {
-          if (openAiMedia === media) {
+          if (openAiMedia === media && !analysisSwapQueue.isSwapping()) {
             screenShare.clear();
             void liveCamera.onDisconnected();
           }
@@ -2265,13 +2265,18 @@ async function startOpenAiMedia(
         }
       },
       disconnected() {
-        if (openAiMedia === media) {
+        if (openAiMedia === media && !analysisSwapQueue.isSwapping()) {
           screenShare.clear();
           void liveCamera.onDisconnected();
         }
         farewell?.close();
         interruptButton.disabled = true;
-        if (media.negotiated && openAiMedia === media && voiceCall.phase === "active") {
+        if (
+          media.negotiated &&
+          openAiMedia === media &&
+          voiceCall.phase === "active" &&
+          !analysisSwapQueue.isSwapping()
+        ) {
           setSessionConnection("Reconnecting voice");
           analysisModeControl.rejectPending("Voice call is reconnecting");
           analysisMode.setCallRunning(false);
@@ -2379,6 +2384,19 @@ function armMediaRecoveryAfterSwap(generation: number, callId: string): boolean 
   return true;
 }
 
+function waitAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal.addEventListener("abort", done, { once: true });
+  });
+}
+
 const analysisSwapQueue = createAnalysisModeSwapQueue({
   async perform(ctx) {
     const session = thread.identity;
@@ -2409,16 +2427,41 @@ const analysisSwapQueue = createAnalysisModeSwapQueue({
       armMediaRecoveryAfterSwap(generation, callId);
       return;
     }
-    const replacement = await startOpenAiMedia(thread.identity, generation, callId, true, {
-      mode: ctx.mode,
-      generation: ctx.generation,
-      signal: ctx.signal,
-    });
-    if (!ctx.isCurrent() || voiceCall.phase !== "active" || !voiceCall.isCurrent(generation)) {
-      await replacement.close().catch(() => {});
-      return;
+    const maxAttempts = ctx.mode === "exit" ? 3 : 2;
+    let lastError: unknown;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      if (attempt > 0) {
+        await waitAbortable(attempt === 1 ? 400 : 1_000, ctx.signal);
+        if (!ctx.isCurrent() || voiceCall.phase !== "active" || !voiceCall.isCurrent(generation))
+          return;
+        if (mediaRecovery !== undefined) return;
+        if (!thread.identity) {
+          armMediaRecoveryAfterSwap(generation, callId);
+          return;
+        }
+      }
+      try {
+        const replacement = await startOpenAiMedia(thread.identity, generation, callId, true, {
+          mode: ctx.mode,
+          generation: ctx.generation,
+          signal: ctx.signal,
+        });
+        if (!ctx.isCurrent() || voiceCall.phase !== "active" || !voiceCall.isCurrent(generation)) {
+          await replacement.close().catch(() => {});
+          return;
+        }
+        if (!replacement.sessionStarted) {
+          await replacement.close().catch(() => {});
+          throw new Error("Swapped voice peer disconnected");
+        }
+        return;
+      } catch (error) {
+        lastError = error;
+        if (!ctx.isCurrent() || voiceCall.phase !== "active" || !voiceCall.isCurrent(generation))
+          return;
+      }
     }
-    if (!replacement.sessionStarted) throw new Error("Swapped voice peer disconnected");
+    throw lastError ?? new Error("Analysis mode swap failed");
   },
   onError(error) {
     const callId = activeOpenAiCallId;
