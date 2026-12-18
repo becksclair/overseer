@@ -106,6 +106,7 @@ test("inspect tools return grounded JSON and reject extra or invalid arguments",
     "inspect_spatial_history",
     "inspect_subagents",
     "inspect_usage_cost",
+    "inspect_work_graph",
     "inspect_session_state",
     "replay_tool",
   ]);
@@ -138,6 +139,17 @@ test("inspect tools return grounded JSON and reject extra or invalid arguments",
     await binding.invoke(
       "replay_tool",
       { toolName: "inspect_spatial_history", reason: "recursive check" },
+      call,
+    ),
+  ).toMatchObject({
+    ok: false,
+    outcome: "denied",
+    code: "ANALYSIS_TOOL_BLOCKED",
+  });
+  expect(
+    await binding.invoke(
+      "replay_tool",
+      { toolName: "js", reason: "attempt node_repl replay" },
       call,
     ),
   ).toMatchObject({

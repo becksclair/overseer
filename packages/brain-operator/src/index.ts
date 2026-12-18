@@ -1139,6 +1139,8 @@ class BrainOperator implements OperatorContract {
   #runSkillOverride: OperatorSkillExecutionOverride | undefined;
   /** Dynamic turn-scoped skill override callback from the active tool binding. */
   #readToolSkillOverride: (() => OperatorSkillExecutionOverride | undefined) | undefined;
+  /** Re-adapts dynamic tools added mid-run (e.g., via tool_search) before the next turn. */
+  #syncRunTools: (() => AgentTool[] | undefined) | undefined;
   /** Deduplicates ignored-override diagnostics within one turn. */
   readonly #loggedIgnoredOverrides = new Set<string>();
   #observation?: ObservationRun;
@@ -1218,6 +1220,12 @@ class BrainOperator implements OperatorContract {
       },
       sessionId: this.#sessionId,
       identity: { attribution: null },
+      prepareNextTurnWithContext: (turn) => {
+        const nextTools = this.#syncRunTools?.();
+        if (!nextTools) return undefined;
+        this.#agent.state.tools = nextTools;
+        return { context: { ...turn.context, tools: nextTools } };
+      },
       prepareRequest: async ({ context }, signal) => {
         const override = this.#applyTurnSkillOverride();
         if (this.#observation) {
@@ -1637,6 +1645,7 @@ class BrainOperator implements OperatorContract {
     this.#internalThrowInMessageEnd = false;
     this.#pendingCompactedMessages = undefined;
     this.#agent.state.tools = tools?.definitions ?? [];
+    this.#syncRunTools = tools?.syncTools;
     this.#observation = tools?.observation;
     this.#observationStarted = false;
     this.#desktopBatchSize = messages.length;
@@ -1763,6 +1772,7 @@ class BrainOperator implements OperatorContract {
     this.#runEffort = undefined;
     this.#runSkillOverride = undefined;
     this.#readToolSkillOverride = undefined;
+    this.#syncRunTools = undefined;
     this.#loggedIgnoredOverrides.clear();
     if (!this.#storageLost) {
       const transcript = new Set(this.#agent.state.messages);
@@ -2593,6 +2603,7 @@ const PERSONAL_SOURCES = new Set([
   "gmail",
   "coding-worker",
   "onepassword",
+  "node-repl",
 ]);
 const EXCLUDE_CAPTURE = "exclude-from-memory";
 
@@ -2672,6 +2683,21 @@ function localReceipt(data: unknown) {
     case "result":
       if (onlyFields(data, "kind", "jobId", "status"))
         return receiptCode(data.status) && (data.jobId === undefined || receiptCode(data.jobId));
+      if (
+        onlyFields(data, "kind", "loaded", "totalDeferredRemaining") &&
+        Array.isArray(data.loaded) &&
+        data.loaded.every(
+          (item) =>
+            isRecord(item) &&
+            onlyFields(item, "name", "description", "parameters") &&
+            typeof item.name === "string" &&
+            /^[a-z][a-z0-9_]*$/u.test(item.name) &&
+            typeof item.description === "string" &&
+            isRecord(item.parameters),
+        ) &&
+        Number.isSafeInteger(data.totalDeferredRemaining)
+      )
+        return true;
       return (
         onlyFields(data, "kind", "ok", "operator") &&
         data.ok === true &&
@@ -2788,12 +2814,13 @@ function agentTools(
   // A queued batch gets its own closure. Pi snapshots onPayload with the tools when the run starts.
   let observed: ReturnType<typeof requestedModel>;
   const onPayload: Agent["onPayload"] =
-    foreground && binding.tools.some((t) => t.name === currentModelToolName)
+    foreground &&
+    binding.tools.some((t) => t.name === currentModelToolName || t.name === "tool_search")
       ? (body, model) => {
           observed = requestedModel(body, model.id);
         }
       : undefined;
-  const definitions = binding.tools.map((tool) => {
+  const buildDefinition = (tool: OperatorToolBinding["tools"][number]): AgentTool => {
     const { name, description, inputSchema, validateRawArguments } = tool;
     // What the model sends is parsed as input, so defaulted fields stay optional.
     const parameters: Record<string, unknown> = inputSchema.toJSONSchema({ io: "input" });
@@ -2847,8 +2874,42 @@ function agentTools(
         }
       },
     } satisfies AgentTool;
-  });
-  return { definitions, onPayload, observation, getSkillOverride: binding.getSkillOverride };
+  };
+  const definitions = binding.tools.map(buildDefinition);
+  const adaptedByName = new Map<string, AgentTool>(definitions.map((tool) => [tool.name, tool]));
+  let syncedNames = definitions.map((tool) => tool.name);
+  const syncTools = observation
+    ? undefined
+    : (): AgentTool[] | undefined => {
+        const currentTools = binding.tools;
+        if (
+          currentTools.length === syncedNames.length &&
+          currentTools.every((tool, index) => tool.name === syncedNames[index])
+        ) {
+          return undefined;
+        }
+        const next: AgentTool[] = [];
+        for (const tool of currentTools) {
+          let existing = adaptedByName.get(tool.name);
+          if (!existing) {
+            if (tool.name.startsWith("desktop_") || tool.name === OBSERVE) {
+              continue;
+            }
+            existing = buildDefinition(tool);
+            adaptedByName.set(tool.name, existing);
+          }
+          next.push(existing);
+        }
+        syncedNames = next.map((tool) => tool.name);
+        return next;
+      };
+  return {
+    definitions,
+    syncTools,
+    onPayload,
+    observation,
+    getSkillOverride: binding.getSkillOverride,
+  };
 }
 
 /**
@@ -2867,7 +2928,30 @@ function toolResult(result: unknown, nonce: string): AgentToolResult | Promise<A
     const source =
       typeof result.source === "string" && SOURCE.test(result.source) ? result.source : "unknown";
     if (source === COMPUTER_SOURCE) return toolText(TOOL_FAILED, true);
-    const output = toolText(fence(nonce, source, "data" in result ? result.data : null));
+    const rawData = "data" in result ? result.data : null;
+    if (source === "node-repl" && isRecord(rawData) && Array.isArray(rawData.images)) {
+      const sanitizedImages: unknown[] = [];
+      for (const item of rawData.images) {
+        if (
+          isRecord(item) &&
+          typeof item.mimeType === "string" &&
+          typeof item.data === "string" &&
+          item.data.length > 0
+        ) {
+          sanitizedImages.push({
+            mimeType: item.mimeType,
+            byteLength: Math.floor((item.data.length * 3) / 4),
+            ...(isRecord(item.meta) && { meta: item.meta }),
+            omittedFromText: true,
+          });
+        } else {
+          sanitizedImages.push(item);
+        }
+      }
+      const summaryData = { ...rawData, images: sanitizedImages };
+      return { ...toolText(fence(nonce, source, summaryData)), details: EXCLUDE_CAPTURE };
+    }
+    const output = toolText(fence(nonce, source, rawData));
     // Pi stores details with the message and sends only the fenced content to the model.
     return PERSONAL_SOURCES.has(source) ? { ...output, details: EXCLUDE_CAPTURE } : output;
   }

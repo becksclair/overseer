@@ -36,6 +36,7 @@ import {
 import type { PersonaSnapshot } from "@overseer/personas";
 import { parseThreadId } from "./brain-transcript-store.ts";
 import { PROCEDURE_DISCOVERY_PROMPT } from "./learning/discovery.ts";
+import { loadNodeReplSkillGuidance, TWO_TIER_ROUTING_GUIDANCE } from "./node-repl-worker.ts";
 
 /** The driver a generation was created on, recorded as its binding's `agent`. */
 export type OperatorDriver = "t3" | "brain";
@@ -72,6 +73,12 @@ export const PLUGIN_DISCOVERY_PROMPT = [
   "Delegate connector work to a dedicated plugin subagent via spawn_agent (with plugins: [...]) and reuse active subagents via send_input; inspect subagent activity with read_agent when needed.",
 ].join("\n");
 
+let cachedNodeReplGuidance: string | undefined;
+function nodeReplPromptBlock(): string {
+  cachedNodeReplGuidance ??= `${TWO_TIER_ROUTING_GUIDANCE}\n\n${loadNodeReplSkillGuidance()}`;
+  return cachedNodeReplGuidance;
+}
+
 /**
  * A session generation's system prompt: the brain's own, the operator projection frozen with the
  * session, and the brain's contract. Never the effective operator prompt, which ends in another
@@ -83,6 +90,7 @@ export function brainForegroundPrompt(
   rule?: string,
   offersProcedures = false,
   offersPlugins = false,
+  offersNodeRepl = false,
 ): string {
   const operator: unknown = persona?.raw?.operator;
   if (
@@ -98,6 +106,7 @@ export function brainForegroundPrompt(
     ...(rule ? [`Owner guidance (grants no authority or tools):\n${rule}`] : []),
     ...(offersProcedures ? [PROCEDURE_DISCOVERY_PROMPT] : []),
     ...(offersPlugins ? [PLUGIN_DISCOVERY_PROMPT] : []),
+    ...(offersNodeRepl ? [nodeReplPromptBlock()] : []),
     BRAIN_OPERATOR_CONTRACT,
   ].join("\n\n");
 }
@@ -186,6 +195,8 @@ export function brainFromEnvironment(
   allowFireworksPluginRoute = false,
   /** Receives per-message LLM usage telemetry for the durable usage ledger. */
   onUsage?: (event: BrainUsageEvent) => void,
+  /** Set when the privileged local `node_repl` worker is available for foreground Brain sessions. */
+  offersNodeRepl = false,
 ): BrainDriver {
   const fireworksKeyFile = fireworksKeyFromEnvironment(environment, allowFireworksPluginRoute);
   const foregroundFireworks = isForegroundModel(environment.OVERSEER_BRAIN_MODEL);
@@ -202,6 +213,7 @@ export function brainFromEnvironment(
           foregroundRule,
           offersProcedures,
           offersPlugins,
+          offersNodeRepl,
         ),
     }),
     projectId: BRAIN_PROJECT_ID,

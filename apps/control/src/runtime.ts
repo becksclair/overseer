@@ -154,6 +154,8 @@ import {
   reviewBrainTask,
   type NativeReviewPaths,
 } from "./learning/native-review.ts";
+import { fitImage } from "./image-fit.ts";
+import type { WorkGraphForegroundTaskInput } from "./work-graph.ts";
 
 type ActiveTask = TaskDispatch & {
   /** Only a locally owned, fresh typed request can teach a procedure. */
@@ -681,6 +683,41 @@ function controlAction(command: CommandEnvelope): OperatorAction | undefined {
     default:
       return undefined;
   }
+}
+
+export async function fitImageAttachments(
+  attachments: Array<{
+    filename: string;
+    mime: string;
+    dataBase64: string;
+    sha256: string;
+    sizeBytes: number;
+  }>,
+) {
+  if (attachments.length === 0) return attachments;
+  return Promise.all(
+    attachments.map(async (item) => {
+      if (!item.mime.toLowerCase().startsWith("image/")) return item;
+      const bytes = Buffer.from(item.dataBase64, "base64");
+      const fitted = await fitImage({ bytes, mimeType: item.mime, purpose: "attachment" });
+      if (
+        fitted.skippedReason !== undefined ||
+        (!fitted.resized &&
+          !fitted.oriented &&
+          fitted.fittedBytes === fitted.originalBytes &&
+          fitted.mimeType === item.mime)
+      ) {
+        return item;
+      }
+      return {
+        ...item,
+        mime: fitted.mimeType,
+        dataBase64: Buffer.from(fitted.bytes).toString("base64"),
+        sizeBytes: fitted.bytes.byteLength,
+        sha256: createHash("sha256").update(fitted.bytes).digest("hex"),
+      };
+    }),
+  );
 }
 
 function promptAction(
@@ -1561,6 +1598,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         }
       }
       void deliverTerminalCallback(committed);
+      void options.nodeRepl?.endTurn(task.sessionId, task.commandId).catch(() => undefined);
+      options.workGraph?.markDirty(task.sessionId);
       // The operator is free once the caller has let go of the task.
       drainSoon();
     }
@@ -1573,6 +1612,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
    */
   const cancelActive = (task: ActiveTask, commandId: string, settle = false) => {
     effortChoicesInFlight.get(task.commandId)?.abort();
+    void options.brainSubagents?.abortActiveForSession(task.sessionId).catch(() => undefined);
     append(
       task,
       {
@@ -1697,9 +1737,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (operation.state !== "backend-verified")
       return ledger.deletionResult(operation.deletionOperationId, duplicate);
 
-    // Close live subagents before cascade-deleting session rows so in-flight writes never fail FK constraints.
+    // Close live subagents and node_repl kernels before cascade-deleting session rows so in-flight writes never fail FK constraints.
     for (const sessionId of sessionIds) {
       await options.brainSubagents?.closeForSession(sessionId).catch(() => undefined);
+      await options.nodeRepl?.closeSession(sessionId).catch(() => undefined);
+      options.deferredTools?.clearSession(sessionId);
     }
 
     const finalized = ledger.finalizeDeletion(operation.deletionOperationId);
@@ -1715,6 +1757,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       snapshots.clear(sessionId);
       bookmarks.clear(sessionId);
       closeQuietLane(sessionId);
+      options.workGraph?.forgetSession(sessionId);
     }
     return committed;
   };
@@ -2129,6 +2172,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       pending.state === "queued" ? queueLedgerAccess(claim) : claim();
     if (!claimed) return;
     slot.claim(claimed);
+    options.workGraph?.markDirty(claimed.sessionId);
     const callWeather =
       foregroundTools?.trigger === "user" ? weatherForDispatch(foregroundTools.scope) : undefined;
     let result: OperatorResult | undefined;
@@ -2241,6 +2285,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         if (!sendable) result = { ...NOT_SENT, commandId: claimed.commandId };
       }
       if (operator && !result) {
+        const preparedAttachments = await fitImageAttachments(attachments!).catch(
+          () => attachments!,
+        );
         if (!canStillSend(claimed, operator))
           result = { ...NOT_SENT, commandId: claimed.commandId };
         else {
@@ -2249,7 +2296,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           const baseAction = promptAction(
             claimed,
             deviceContext(claimed.sessionId, operator),
-            attachments!,
+            preparedAttachments,
             background,
             driverOf(operator.target) === "brain",
           );
@@ -2362,6 +2409,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (unreached && claimed.queuedAt) {
       // Keep this head's backoff even if its probe answered. The idle wake must respect it.
       ledger.requeueTaskDispatch(claimed.commandId);
+      options.workGraph?.markDirty(claimed.sessionId);
       slot.endTask(claimed);
       if (queueHead?.task.commandId === claimed.commandId) retryQueue();
       return;
@@ -2528,7 +2576,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     // A task that ended meanwhile completed its actions with it.
     if (!isActive(task)) return;
     const abort = claimed.kind === "abort";
-    if (abort) holdCancelledReport(task);
+    if (abort) {
+      holdCancelledReport(task);
+      void options.brainSubagents?.abortActiveForSession(task.sessionId).catch(() => undefined);
+    }
     const operator = await resolveOperator(task);
     // Nothing overtakes a send on the thread. Check the durable outcome after the last wait,
     // including on a fresh process where the original send's answer is no longer cached.
@@ -4235,6 +4286,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     throw error;
   }
   t3Watcher?.start();
+  const unsubscribeWorkGraph = options.workGraph?.subscribe((snapshot) => {
+    service.broadcastWorkGraphChanged(snapshot.sessionId, snapshot);
+  });
   const unsubscribePlugins = options.plugins?.onChange((snapshot, brief) => {
     service.broadcastPluginsChanged(snapshot.fingerprint);
     for (const [voiceSessionId, connection] of openAiConnections) {
@@ -4702,6 +4756,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           },
         });
         task.question = { requestId: event.requestId, questions: event.questions };
+        options.workGraph?.markDirty(task.sessionId);
         void tellVoice(task, {
           status: "question",
           prompt: event.prompt,
@@ -4813,6 +4868,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         break;
       }
       case "cancelled":
+        void options.brainSubagents?.abortActiveForSession(task.sessionId).catch(() => undefined);
         append(task, { ...base, type: "TaskCancelled", payload: {} }, "cancelled");
         slot.endTask(task);
         deferredCoordinatorCompletion = undefined;
@@ -5915,6 +5971,43 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             .join(" ")})`
         : task.instruction;
     },
+    foregroundTaskSnapshot(sessionId: string): WorkGraphForegroundTaskInput | null {
+      const task = slot.task;
+      if (task && task.sessionId === sessionId) {
+        const waiting = openQuestion(task);
+        const state = waiting
+          ? "waiting"
+          : task.state === "active"
+            ? "running"
+            : task.state === "indeterminate"
+              ? "waiting"
+              : "pending";
+        return {
+          taskId: task.taskId,
+          instruction: task.instruction,
+          state,
+          ...(waiting && {
+            waitingReason: waiting.questions.map((question) => question.question).join(" "),
+          }),
+          startedAt: task.createdAt,
+          updatedAt: task.updatedAt,
+          metadata: { commandId: task.commandId, dispatchState: task.state },
+        };
+      }
+      const held = queuedTask(sessionId);
+      if (held) {
+        return {
+          taskId: held.taskId,
+          instruction: held.instruction,
+          state: "pending",
+          waitingReason: "Queued behind active task",
+          startedAt: held.createdAt,
+          updatedAt: held.updatedAt,
+          metadata: { commandId: held.commandId, dispatchState: held.state },
+        };
+      }
+      return null;
+    },
     /** The request offered to be held until T3 answers, or held already, for a voice session. */
     waitingTask(sessionId: string): WaitingTask | undefined {
       const connection = openAiConnections.get(sessionId);
@@ -6139,6 +6232,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           callRollup: (sid) => ledger.usage.callRollup(sid),
           monthlyRollup: (month) => ledger.usage.monthlyRollup(month),
         },
+        workGraph: options.workGraph
+          ? { snapshot: (sid) => options.workGraph!.snapshot(sid) }
+          : undefined,
         getSessionState,
         getSessionToolBinding: buildSessionBinding,
       });
@@ -6407,8 +6503,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     handleOpenAiFunctionCall,
     handleOpenAiSidebandReconnected,
     broadcastCallCostUpdated: service.broadcastCallCostUpdated,
+    broadcastWorkGraphChanged: service.broadcastWorkGraphChanged,
+    pendingApprovalNodes: service.pendingApprovalNodes,
     async close() {
       closing = true;
+      unsubscribeWorkGraph?.();
       unsubscribePlugins?.();
       await analysisCoordinator?.close().catch((error: unknown) => options.onError?.(error));
       await btwCoordinator?.close().catch((error: unknown) => options.onError?.(error));

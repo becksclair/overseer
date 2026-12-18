@@ -91,23 +91,37 @@ const secrets = [
   prefix,
 ];
 
-type ModelRequest = { tools?: { name: string }[]; input: { tools?: { name: string }[] }[] };
+type ModelRequest = {
+  tools?: { name: string }[];
+  input: { type?: string; name?: string; tools?: { name: string }[] }[];
+};
 
 function toolNames({ tools, input }: ModelRequest) {
   return [...(tools ?? []), ...input.flatMap((item) => item.tools ?? [])].map(({ name }) => name);
 }
 
-function modelReply(text: string) {
-  const id = "fixture-reply";
-  const item = { type: "message", id, role: "assistant", content: [] };
+function modelReply(text: string, call?: { name: string; args: object }) {
+  const id = call ? `fixture-call-${call.name}` : "fixture-reply";
+  const item = call
+    ? { type: "function_call", id, call_id: id, name: call.name }
+    : { type: "message", id, role: "assistant", content: [] };
+  const result = call
+    ? { ...item, arguments: JSON.stringify(call.args) }
+    : { ...item, content: [{ type: "output_text", text }] };
   const events = [
     { type: "response.created", response: { id } },
-    { type: "response.output_item.added", output_index: 0, item },
-    { type: "response.output_text.delta", output_index: 0, delta: text },
+    { type: "response.output_item.added", output_index: 0, item: { ...item, arguments: "" } },
+    call
+      ? {
+          type: "response.function_call_arguments.delta",
+          output_index: 0,
+          delta: JSON.stringify(call.args),
+        }
+      : { type: "response.output_text.delta", output_index: 0, delta: text },
     {
       type: "response.output_item.done",
       output_index: 0,
-      item: { ...item, content: [{ type: "output_text", text }] },
+      item: result,
     },
     {
       type: "response.completed",
@@ -182,7 +196,17 @@ test.each([
             ? Bun.zstdDecompressSync(bytes)
             : bytes,
         );
-        requests.push(JSON.parse(body));
+        const parsed = JSON.parse(body) as ModelRequest;
+        requests.push(parsed);
+        const searchedAlready = parsed.input.some(
+          (item) => item.type === "function_call" && item.name === "tool_search",
+        );
+        if (toolNames(parsed).includes("tool_search") && !searchedAlready) {
+          return modelReply("Searching tools.", {
+            name: "tool_search",
+            args: { query: "fastmail gmail google calendar contacts drive email", limit: 10 },
+          });
+        }
         return modelReply("Synthetic answer.");
       },
     });
@@ -285,15 +309,16 @@ test.each([
         }),
       ]);
       expect(requests.length).toBeGreaterThan(0);
+      const finalRequest = requests.at(-1)!;
+      for (const { tool } of sources)
+        expect(toolNames(finalRequest).includes(tool)).toBe(
+          tool === googleContactsReadToolName
+            ? contactSelected
+            : tool === googleDriveReadToolName
+              ? docSelected
+              : configuration !== "unset",
+        );
       for (const request of requests) {
-        for (const { tool } of sources)
-          expect(toolNames(request).includes(tool)).toBe(
-            tool === googleContactsReadToolName
-              ? contactSelected
-              : tool === googleDriveReadToolName
-                ? docSelected
-                : configuration !== "unset",
-          );
         for (const secret of secrets) expect(JSON.stringify(request)).not.toContain(secret);
       }
       daemon.kill();

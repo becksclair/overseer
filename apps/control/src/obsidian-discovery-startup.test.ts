@@ -11,12 +11,15 @@ const noteText = "The orchard visit is on October 12. <private-fixture-marker>";
 const token = "fixture-control-token";
 const readerLoading = "The fixture reader is loading.";
 
-type Item = { type: string; output?: unknown; tools?: { name: string }[] };
+type Item = { type: string; name?: string; output?: unknown; tools?: { name: string }[] };
 type ModelRequest = { tools?: { name: string }[]; input: Item[] };
 
-function obsidianTools({ tools, input }: ModelRequest) {
-  return [...(tools ?? []), ...input.flatMap((item) => item.tools ?? [])]
-    .map(({ name }) => name)
+function allToolNames({ tools, input }: ModelRequest) {
+  return [...(tools ?? []), ...input.flatMap((item) => item.tools ?? [])].map(({ name }) => name);
+}
+
+function obsidianTools(request: ModelRequest) {
+  return allToolNames(request)
     .filter((name) => name.startsWith("obsidian_"))
     .toSorted();
 }
@@ -115,9 +118,19 @@ test.each(["exact-only", "invalid-discovery", "discovery"] as const)(
               : bytes,
           ),
         ) as ModelRequest;
-        // The socket and listening log can precede the optional root check. Wait for the
-        // descriptor on a real dispatch before asking the synthetic model to use it.
+        // The socket and listening log can precede the optional root check, and Obsidian tools
+        // are deferred behind tool_search until discovered. Search once per dispatch before
+        // checking whether the vault finished loading.
         if (requests.length === 0 && !obsidianTools(body).includes(obsidianReadNoteToolName)) {
+          const searchedThisDispatch = body.input.some(
+            (item) => item.type === "function_call" && item.name === "tool_search",
+          );
+          if (allToolNames(body).includes("tool_search") && !searchedThisDispatch) {
+            return modelReply(`search-${++warmupRequests}`, {
+              name: "tool_search",
+              args: { query: "obsidian notes", limit: 5 },
+            });
+          }
           return modelReply(`warmup-${++warmupRequests}`, undefined, readerLoading);
         }
         const index = requests.push(body) - 1;

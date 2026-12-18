@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { CallUsageRollup, MonthlyUsageRollup } from "@overseer/protocol";
+import type { CallUsageRollup, MonthlyUsageRollup, WorkGraphSnapshot } from "@overseer/protocol";
 import { describeComputerObservation, type OperatorToolBinding } from "@overseer/operator-contract";
 import { z } from "zod";
 import type { AffectTraceRing } from "./analysis-affect-trace.ts";
@@ -8,10 +8,11 @@ import { protectText } from "./diagnostic-note.ts";
 import { environmentSecrets, errorDetail, sanitize } from "./diagnostic-sanitize.ts";
 import { withoutTypedText } from "./diagnostic-tools.ts";
 import { mutatingSubagentToolNames } from "./brain-subagents.ts";
+import { nodeReplToolNames } from "./node-repl-worker.ts";
 
 export const ANALYSIS_BRAIN_SYSTEM_PROMPT = [
   "You are the Ephemeral Analysis Brain: a clinical, deadpan diagnostic readout in the style of a Westworld host diagnostic.",
-  "Ground every claim strictly in tool outputs from inspect_flight_recorder, inspect_affect_history, inspect_spatial_history, inspect_subagents, inspect_usage_cost, inspect_session_state, and replay_tool. Never guess, extrapolate, or invent tool names, probabilities, timestamps, costs, or error codes.",
+  "Ground every claim strictly in tool outputs from inspect_flight_recorder, inspect_affect_history, inspect_spatial_history, inspect_subagents, inspect_usage_cost, inspect_work_graph, inspect_session_state, and replay_tool. Never guess, extrapolate, or invent tool names, probabilities, timestamps, costs, or error codes.",
   "If telemetry is absent or was cleared, say so plainly.",
   "Format every answer for spoken deadpan voice delivery: short plain clinical sentences under 90 words, never raw JSON, curly braces, escaped quotes, or markdown tables. State exact tool names, error codes, timestamps or ages, probabilities, costs, and suppression reasons directly in plain spoken English. No banter, no hedging, and no roleplay fluff.",
   "Never claim a tool succeeded unless replay_tool returned an observed result. Never attempt memory or Hindsight writes.",
@@ -88,6 +89,10 @@ export type UsageCostInspector = {
   monthlyRollup(month: string): MonthlyUsageRollup;
 };
 
+export type WorkGraphInspector = {
+  snapshot(sessionId: string): WorkGraphSnapshot;
+};
+
 export type AnalysisToolDeps = {
   sessionId: string;
   flightRecorder?: FlightRecorderReader;
@@ -95,6 +100,7 @@ export type AnalysisToolDeps = {
   spatialTrace?: Pick<SpatialTraceRing, "query">;
   subagents?: SubagentsInspector;
   usage?: UsageCostInspector;
+  workGraph?: WorkGraphInspector;
   getSessionState: () => AnalysisSessionStateSnapshot | Promise<AnalysisSessionStateSnapshot>;
   /** Returns the active session's real bound toolset (which enforces desktop-access, daemon-tool-policy, approvals, ownership). */
   getSessionToolBinding?: () =>
@@ -134,6 +140,7 @@ const spatialHistoryArgs = z.strictObject({
   limit: z.number().int().min(1).max(60).optional(),
 });
 const sessionStateArgs = z.strictObject({});
+const workGraphArgs = z.strictObject({});
 const usageCostArgs = z.strictObject({
   month: z
     .string()
@@ -181,6 +188,13 @@ const inspectUsageCostTool = {
   inputSchema: usageCostArgs,
   validateRawArguments: true as const,
 };
+const inspectWorkGraphTool = {
+  name: "inspect_work_graph",
+  description:
+    "Read the live session WorkGraph tree showing active foreground work, background subagents, pending approvals and drafts, coding threads, scheduled routine runs, and any running node_repl kernel.",
+  inputSchema: workGraphArgs,
+  validateRawArguments: true as const,
+};
 const inspectSessionStateTool = {
   name: "inspect_session_state",
   description:
@@ -202,6 +216,7 @@ const analysisToolNames = new Set([
   inspectSpatialHistoryTool.name,
   inspectSubagentsTool.name,
   inspectUsageCostTool.name,
+  inspectWorkGraphTool.name,
   inspectSessionStateTool.name,
   replayTool.name,
 ]);
@@ -225,6 +240,8 @@ const blockedReplay = (name: string): string | undefined => {
     return `Analysis replay cannot invoke recursive analysis tool "${name}".`;
   if (mutatingSubagentToolNames.has(name))
     return `Analysis replay cannot invoke mutating subagent tool "${name}".`;
+  if ((nodeReplToolNames as readonly string[]).includes(name))
+    return `Analysis replay cannot invoke privileged node_repl tool "${name}".`;
   if (/retain/iu.test(name) && /(?:hindsight|memory)/iu.test(name))
     return `Analysis replay cannot invoke memory write tool "${name}".`;
 };
@@ -402,6 +419,7 @@ export function createAnalysisToolBinding(deps: AnalysisToolDeps): OperatorToolB
       inspectSpatialHistoryTool,
       inspectSubagentsTool,
       inspectUsageCostTool,
+      inspectWorkGraphTool,
       inspectSessionStateTool,
       replayTool,
     ],
@@ -516,6 +534,27 @@ export function createAnalysisToolBinding(deps: AnalysisToolDeps): OperatorToolB
           call: deps.usage.callRollup(deps.sessionId),
           monthly: deps.usage.monthlyRollup(month),
         };
+      }
+
+      if (name === inspectWorkGraphTool.name) {
+        const parsed = workGraphArgs.safeParse(rawArgs);
+        if (!parsed.success)
+          return denied("INVALID_ARGUMENTS", invalidArguments(name, parsed.error));
+        if (!deps.workGraph) {
+          return {
+            sessionId: deps.sessionId,
+            available: false,
+            reason: "WorkGraph telemetry is not configured for this daemon.",
+          };
+        }
+        return sanitize(
+          {
+            sessionId: deps.sessionId,
+            available: true,
+            graph: deps.workGraph.snapshot(deps.sessionId),
+          },
+          secrets(),
+        );
       }
 
       if (name === inspectSessionStateTool.name) {
