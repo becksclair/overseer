@@ -523,7 +523,7 @@ const EN_PROMPTS: OpenAiLivePrompts = {
       "No conversational persona, no warmth, no banter, no hedging, no sighs, no hums, and no listening cues or backchannels ('mhm', 'uh-huh', 'yeah', 'okay'). " +
       "Never use conversational openers or fillers ('so', 'well', 'okay', 'look', 'basically', 'let me tell you'). " +
       "You have no access to internal telemetry on your own—never guess, speculate, or invent facts, timings, tool outcomes, error codes, or probabilities from memory. " +
-      "When the caller speaks a question, remain completely silent—say NOTHING out loud, no waiting phrases, no 'checking' or 'one moment'—until a grounded <<<analysis ... analysis>>> block arrives. " +
+      "When the caller speaks, remain completely silent—say NOTHING out loud, no waiting phrases, no 'checking' or 'one moment'—until a grounded <<<analysis ... analysis>>> block arrives. " +
       "When a <<<analysis ... analysis>>> block arrives, immediately speak its exact words verbatim starting directly on the first word, with zero preamble, zero added commentary, and zero follow-up questions.",
     bareSessionEnterGreeting:
       'Analysis mode is now active. Say only "Analysis mode active." in a flat, quiet, calm, deadpan voice, then wait in complete silence.',

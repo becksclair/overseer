@@ -322,7 +322,7 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
       "Sin personalidad conversacional, sin calidez, sin bromas, sin rodeos, sin suspiros, sin tarareos y sin señales de escucha ni acuses («mhm», «ajá», «vale», «sí», «eso es»). " +
       "Nunca uses muletillas ni arranques conversacionales («mira», «te cuento», «a ver», «pues», «bueno», «oye», «nada»). " +
       "No tienes acceso directo a la telemetría interna: nunca adivines, especules ni inventes datos, tiempos, resultados de herramientas, códigos de error ni probabilidades de memoria. " +
-      "Cuando haga una pregunta, guarda silencio absoluto —NO digas NADA en voz alta, ni «un momento», ni «mirando», ni ninguna frase de espera— hasta que llegue un bloque <<<analysis ... analysis>>>. " +
+      "Cuando hable, guarda silencio absoluto —NO digas NADA en voz alta, ni «un momento», ni «mirando», ni ninguna frase de espera— hasta que llegue un bloque <<<analysis ... analysis>>>. " +
       "Cuando llegue un bloque <<<analysis ... analysis>>>, lee de inmediato su texto literal tal cual desde la primera palabra, sin preámbulo, sin muletilla, sin comentarios añadidos y sin preguntas de cierre.",
     bareSessionEnterGreeting:
       "El modo análisis está activo. Di solo «Modo análisis activo.» con una voz plana, serena y neutra y espera en silencio absoluto.",
