@@ -515,6 +515,9 @@ export class PluginManager {
 
       this.#cancelPendingOAuthForPlugin(installedPlugin);
       this.#clearErrorsForPlugin(installedPlugin);
+      // Any replaced or newly installed package must explicitly re-obtain desktop admin approval
+      // for 1Password op:// secret bindings so replacement packages cannot inherit old secrets.
+      await this.options.secretPlane?.revokePluginSecrets(installedPlugin).catch(() => undefined);
       await this.#invalidatePluginRuntime(installedPlugin);
       return this.#emitChange();
     });

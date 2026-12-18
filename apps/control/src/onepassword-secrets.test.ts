@@ -490,6 +490,44 @@ test("setPluginSecretAllowed serializes concurrent grants and revokePluginSecret
     expect(await plane.listAllowedPluginSecretRefs()).toEqual({
       "beta/api": ["op://Agents/Other/key"],
     });
+
+    // Interleaved updateSettings + setPluginSecretAllowed + atomic revokePluginSecret preserve
+    // concurrent grants and never resurrect removed bindings.
+    await Promise.all([
+      plane.updateSettings({ enabled: true, allowedServiceAccountVaults: ["Agents"] }),
+      plane.setPluginSecretAllowed("gamma", "api", "op://Agents/Gamma/k1", true),
+      plane.setPluginSecretAllowed("gamma", "api", "op://Agents/Gamma/k2", true),
+      plane.updateSettings({
+        revokePluginSecret: { serverKey: "beta/api", reference: "op://Agents/Other/key" },
+      }),
+    ]);
+
+    expect(await plane.listAllowedPluginSecretRefs()).toEqual({
+      "gamma/api": ["op://Agents/Gamma/k1", "op://Agents/Gamma/k2"],
+    });
+
+    // Atomic revoke removes only the single referenced binding and leaves sibling refs intact.
+    await plane.updateSettings({
+      revokePluginSecret: { serverKey: "gamma/api", reference: "op://Agents/Gamma/k1" },
+    });
+    expect(await plane.listAllowedPluginSecretRefs()).toEqual({
+      "gamma/api": ["op://Agents/Gamma/k2"],
+    });
+
+    // Cold-start loadConfig() racing with setPluginSecretAllowed() never clobbers the new binding.
+    const coldPlane = new OnePasswordSecretPlane({
+      configPath: join(root, "onepassword.json"),
+      defaultTokenPath: join(root, "1password-sa.token"),
+      platform: "darwin",
+    });
+    await Promise.all([
+      coldPlane.loadConfig(),
+      coldPlane.setPluginSecretAllowed("delta", "api", "op://Agents/Delta/k1", true),
+    ]);
+    expect(await coldPlane.listAllowedPluginSecretRefs()).toEqual({
+      "gamma/api": ["op://Agents/Gamma/k2"],
+      "delta/api": ["op://Agents/Delta/k1"],
+    });
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

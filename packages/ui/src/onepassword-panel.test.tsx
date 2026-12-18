@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
+  AuthorizedPluginSecretsList,
   listAuthorizedPluginSecretBindings,
   OnePasswordPanel,
   type OnePasswordPanelApi,
@@ -87,6 +88,24 @@ test("OnePasswordPanel renders accessible structure, password-masked token field
     { serverKey: "a-plugin/api", reference: "op://Agents/A/secret" },
     { serverKey: "z-plugin/api", reference: "op://Agents/Z/token" },
   ]);
+
+  expect(
+    renderToStaticMarkup(
+      <AuthorizedPluginSecretsList bindings={[]} busy={false} onRevoke={() => {}} />,
+    ),
+  ).toBe("");
+
+  const bindingsHtml = renderToStaticMarkup(
+    <AuthorizedPluginSecretsList
+      bindings={[{ serverKey: "my-plugin/api", reference: "op://Agents/MyService/api_key" }]}
+      busy={false}
+      onRevoke={() => {}}
+    />,
+  );
+  expect(bindingsHtml).toContain("Authorized plugin secrets");
+  expect(bindingsHtml).toContain("my-plugin/api");
+  expect(bindingsHtml).toContain("op://Agents/MyService/api_key");
+  expect(bindingsHtml).toContain("Revoke");
 
   const css = await Bun.file(new URL("./onepassword-panel.css", import.meta.url)).text();
   expect(css).toContain("color-scheme: light dark");

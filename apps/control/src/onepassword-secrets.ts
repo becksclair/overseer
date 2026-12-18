@@ -673,6 +673,7 @@ export class OnePasswordSecretPlane {
       if (!parsed.success) {
         throw new OnePasswordError("config_invalid", "1Password config file has invalid settings.");
       }
+      if (this.#cachedConfig) return structuredClone(this.#cachedConfig);
       this.#cachedConfig = {
         ...parsed.data,
         allowedServiceAccountVaults: dedupeVaults(parsed.data.allowedServiceAccountVaults),
@@ -682,6 +683,7 @@ export class OnePasswordSecretPlane {
       return structuredClone(this.#cachedConfig);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        if (this.#cachedConfig) return structuredClone(this.#cachedConfig);
         const defaults = this.#defaultConfig();
         this.#cachedConfig = defaults;
         return structuredClone(defaults);
@@ -855,10 +857,15 @@ export class OnePasswordSecretPlane {
         else nextRefs[key] = refs;
       }
       if (!removed) return false;
-      await this.#saveConfig({
-        ...current,
-        allowedPluginSecretRefs: nextRefs,
-      });
+      try {
+        await this.#saveConfig({
+          ...current,
+          allowedPluginSecretRefs: nextRefs,
+        });
+      } catch (error) {
+        this.#cachedConfig = undefined;
+        throw error;
+      }
       return true;
     });
   }
@@ -885,6 +892,21 @@ export class OnePasswordSecretPlane {
         await this.clearServiceAccountToken(nextTokenPath);
       }
 
+      let nextAllowedPluginSecretRefs = current.allowedPluginSecretRefs;
+      if (update.allowedPluginSecretRefs !== undefined) {
+        nextAllowedPluginSecretRefs = dedupePluginSecretRefs(update.allowedPluginSecretRefs);
+      } else if (update.revokePluginSecret !== undefined) {
+        const { serverKey, reference } = update.revokePluginSecret;
+        const nextRefs: Record<string, string[]> = { ...current.allowedPluginSecretRefs };
+        const existing = nextRefs[serverKey];
+        if (existing) {
+          const remaining = existing.filter((item) => item !== reference);
+          if (remaining.length > 0) nextRefs[serverKey] = remaining;
+          else delete nextRefs[serverKey];
+        }
+        nextAllowedPluginSecretRefs = nextRefs;
+      }
+
       const nextConfig: PersistedOnePasswordConfig = {
         enabled: update.enabled ?? current.enabled,
         serviceAccountTokenPath: nextTokenPath,
@@ -900,10 +922,7 @@ export class OnePasswordSecretPlane {
           update.allowedDesktopVaults !== undefined
             ? dedupeVaults(update.allowedDesktopVaults)
             : current.allowedDesktopVaults,
-        allowedPluginSecretRefs:
-          update.allowedPluginSecretRefs !== undefined
-            ? dedupePluginSecretRefs(update.allowedPluginSecretRefs)
-            : current.allowedPluginSecretRefs,
+        allowedPluginSecretRefs: nextAllowedPluginSecretRefs,
       };
 
       if (nextConfig.serviceAccountTokenPath !== current.serviceAccountTokenPath) {

@@ -907,6 +907,7 @@ async function startDaemon(
     plugins: pluginManager,
     onePassword,
     onOnePasswordSettingsChanged: async () => {
+      await brainSubagents.closeAllPluginSubagents();
       await pluginMcpPool.evictAll();
       await pluginManager.notifyChanged().catch(() => undefined);
     },

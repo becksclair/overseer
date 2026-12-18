@@ -817,6 +817,8 @@ test("POST /v1/plugins/secret-access authorizes and revokes declared op:// refs 
     roots: [pluginsRoot],
   });
   const invalidated: string[] = [];
+  let settingsChangedCount = 0;
+  let changeBroadcasts = 0;
 
   // Create a plugin whose MCP server declares an op:// header reference.
   const secretRef = "op://Agents/Fastmail/api_key";
@@ -857,12 +859,20 @@ test("POST /v1/plugins/secret-access authorizes and revokes declared op:// refs 
     onPluginInvalidated: (name) => {
       invalidated.push(name);
     },
+    onChange: () => {
+      changeBroadcasts += 1;
+    },
   });
 
   const service = createControlService({
     ledger,
     plugins: manager,
     onePassword,
+    onOnePasswordSettingsChanged: async () => {
+      settingsChangedCount += 1;
+      await pool.evictAll();
+      await manager.notifyChanged();
+    },
     authenticate: (request) => {
       const auth = request.headers.get("authorization");
       if (auth === "Bearer admin-token") return { kind: "admin" };
@@ -895,6 +905,22 @@ test("POST /v1/plugins/secret-access authorizes and revokes declared op:// refs 
       }),
     });
     expect(deviceRes.status).toBe(403);
+
+    // Missing server returns 404.
+    const missingServerRes = await fetch(`${base}/v1/plugins/secret-access`, {
+      method: "POST",
+      headers: {
+        authorization: "Bearer admin-token",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        plugin: "secret-plug",
+        server: "nonexistent",
+        reference: secretRef,
+        allowed: true,
+      }),
+    });
+    expect(missingServerRes.status).toBe(404);
 
     // Admin cannot authorize an undeclared op:// reference (400).
     const undeclaredRes = await fetch(`${base}/v1/plugins/secret-access`, {
@@ -934,7 +960,30 @@ test("POST /v1/plugins/secret-access authorizes and revokes declared op:// refs 
       "secret-plug/api": [secretRef],
     });
 
-    // Admin revokes the reference; plugin runtime is invalidated and state updates cleanly.
+    // Atomic revocation via PUT /v1/settings/onepassword triggers onOnePasswordSettingsChanged + PluginsChanged.
+    const broadcastsBefore = changeBroadcasts;
+    const opRevokeRes = await fetch(`${base}/v1/settings/onepassword`, {
+      method: "PUT",
+      headers: {
+        authorization: "Bearer admin-token",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        revokePluginSecret: { serverKey: "secret-plug/api", reference: secretRef },
+      }),
+    });
+    expect(opRevokeRes.status).toBe(200);
+    expect(settingsChangedCount).toBe(1);
+    expect(changeBroadcasts).toBeGreaterThan(broadcastsBefore);
+    expect(await onePassword.listAllowedPluginSecretRefs()).toEqual({});
+
+    // Re-allow via POST /v1/plugins/secret-access, then revoke via POST /v1/plugins/secret-access.
+    await manager.setSecretAccess({
+      plugin: "secret-plug",
+      server: "api",
+      reference: secretRef,
+      allowed: true,
+    });
     const revokeRes = await fetch(`${base}/v1/plugins/secret-access`, {
       method: "POST",
       headers: {
@@ -954,7 +1003,8 @@ test("POST /v1/plugins/secret-access authorizes and revokes declared op:// refs 
     expect(invalidated).toContain("secret-plug");
     expect(await onePassword.listAllowedPluginSecretRefs()).toEqual({});
 
-    // Re-allow, then uninstall the plugin -> authorized secret binding is automatically purged.
+    // Replacing a plugin (install replace: true) MUST purge prior secret approvals so a replaced
+    // package cannot silently inherit previously approved op:// references.
     await manager.setSecretAccess({
       plugin: "secret-plug",
       server: "api",
@@ -964,8 +1014,43 @@ test("POST /v1/plugins/secret-access authorizes and revokes declared op:// refs 
     expect(await onePassword.listAllowedPluginSecretRefs()).toEqual({
       "secret-plug/api": [secretRef],
     });
+    const replacedSnap = await manager.install(
+      { source: plugDir, replace: true, enable: false },
+      { allowLocalPaths: true },
+    );
+    expect(replacedSnap.plugins[0]?.mcpServers[0]?.allowedSecretReferences).toBeUndefined();
+    expect(await onePassword.listAllowedPluginSecretRefs()).toEqual({});
+
+    // Re-allow, then uninstall the plugin -> authorized secret binding is automatically purged.
+    await manager.setSecretAccess({
+      plugin: "secret-plug",
+      server: "api",
+      reference: secretRef,
+      allowed: true,
+    });
     await manager.uninstall({ plugin: "secret-plug" });
     expect(await onePassword.listAllowedPluginSecretRefs()).toEqual({});
+
+    // Without secretPlane wired, setSecretAccess fails closed with 503.
+    const noSecretManager = new PluginManager({
+      stateStore: ledger.plugins,
+      grants,
+      pool,
+      stateDirectory,
+      pluginsRoot,
+    });
+    try {
+      await expect(
+        noSecretManager.setSecretAccess({
+          plugin: "secret-plug",
+          server: "api",
+          reference: secretRef,
+          allowed: true,
+        }),
+      ).rejects.toMatchObject({ status: 503 });
+    } finally {
+      noSecretManager.close();
+    }
   } finally {
     service.close();
     manager.close();

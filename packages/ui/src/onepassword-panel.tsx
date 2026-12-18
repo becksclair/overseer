@@ -121,6 +121,40 @@ function ModeTestStatusRow({
   );
 }
 
+export function AuthorizedPluginSecretsList({
+  bindings,
+  busy,
+  onRevoke,
+}: {
+  bindings: ReadonlyArray<{ serverKey: string; reference: string }>;
+  busy: boolean;
+  onRevoke: (serverKey: string, reference: string) => void;
+}) {
+  if (bindings.length === 0) return null;
+  return (
+    <div className="onepassword-bindings">
+      <span className="onepassword-bindings__label">Authorized plugin secrets</span>
+      {bindings.map(({ serverKey, reference }) => (
+        <div className="onepassword-binding-row" key={`${serverKey}:${reference}`}>
+          <div className="onepassword-binding-row__copy">
+            <strong>{serverKey}</strong>
+            <code>{reference}</code>
+          </div>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            disabled={busy}
+            onClick={() => onRevoke(serverKey, reference)}
+          >
+            Revoke
+          </Button>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 export function OnePasswordPanel({ active, onBack, api, className }: OnePasswordPanelProps) {
   const [snapshot, setSnapshot] = useState<OnePasswordSettingsSnapshot>();
   const [enabled, setEnabled] = useState(false);
@@ -129,14 +163,17 @@ export function OnePasswordPanel({ active, onBack, api, className }: OnePassword
   const [saVaultsText, setSaVaultsText] = useState("");
   const [desktopVaultsText, setDesktopVaultsText] = useState("");
   const [loading, setLoading] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [testing, setTesting] = useState(false);
+  const [savingCount, setSavingCount] = useState(0);
+  const [testingCount, setTestingCount] = useState(0);
   const [error, setError] = useState<string>();
   const [statusMessage, setStatusMessage] = useState<string>();
   const [testResult, setTestResult] = useState<OnePasswordTestResponse>();
   const activeRef = useRef(active);
   const loadSeq = useRef(0);
   activeRef.current = active;
+
+  const saving = savingCount > 0;
+  const testing = testingCount > 0;
 
   const applySnapshot = (next: OnePasswordSettingsSnapshot) => {
     setSnapshot(next);
@@ -181,7 +218,8 @@ export function OnePasswordPanel({ active, onBack, api, className }: OnePassword
   const handleSave = async (event: FormEvent) => {
     event.preventDefault();
     if (busy || !snapshot) return;
-    setSaving(true);
+    const seq = ++loadSeq.current;
+    setSavingCount((count) => count + 1);
     setError(undefined);
     setStatusMessage(undefined);
     try {
@@ -195,7 +233,7 @@ export function OnePasswordPanel({ active, onBack, api, className }: OnePassword
         allowedDesktopVaults: parseVaultList(desktopVaultsText),
       };
       const next = onePasswordSettingsSnapshotSchema.parse(await api.update(payload));
-      if (!activeRef.current) return;
+      if (!activeRef.current || seq !== loadSeq.current) return;
       applySnapshot(next);
       setTestResult(undefined);
       setStatusMessage(
@@ -204,17 +242,18 @@ export function OnePasswordPanel({ active, onBack, api, className }: OnePassword
           : "Saved 1Password settings.",
       );
     } catch (cause) {
-      if (activeRef.current) {
+      if (activeRef.current && seq === loadSeq.current) {
         setError(cause instanceof Error ? cause.message : "Could not save 1Password settings.");
       }
     } finally {
-      if (activeRef.current) setSaving(false);
+      setSavingCount((count) => Math.max(0, count - 1));
     }
   };
 
   const handleClearToken = async () => {
     if (busy) return;
-    setSaving(true);
+    const seq = ++loadSeq.current;
+    setSavingCount((count) => count + 1);
     setError(undefined);
     setStatusMessage(undefined);
     try {
@@ -223,53 +262,50 @@ export function OnePasswordPanel({ active, onBack, api, className }: OnePassword
           clearServiceAccountToken: true,
         }),
       );
-      if (!activeRef.current) return;
+      if (!activeRef.current || seq !== loadSeq.current) return;
       applySnapshot(next);
       setTestResult(undefined);
       setStatusMessage("Cleared the Service Account token.");
     } catch (cause) {
-      if (activeRef.current) {
+      if (activeRef.current && seq === loadSeq.current) {
         setError(cause instanceof Error ? cause.message : "Could not clear Service Account token.");
       }
     } finally {
-      if (activeRef.current) setSaving(false);
+      setSavingCount((count) => Math.max(0, count - 1));
     }
   };
 
   const handleRevokePluginSecret = async (serverKey: string, reference: string) => {
     if (busy || !snapshot) return;
-    setSaving(true);
+    const seq = ++loadSeq.current;
+    setSavingCount((count) => count + 1);
     setError(undefined);
     setStatusMessage(undefined);
     try {
-      const nextRefs: Record<string, string[]> = {};
-      for (const [key, refs] of Object.entries(snapshot.allowedPluginSecretRefs)) {
-        const remaining = key === serverKey ? refs.filter((item) => item !== reference) : refs;
-        if (remaining.length > 0) nextRefs[key] = remaining;
-      }
       const next = onePasswordSettingsSnapshotSchema.parse(
-        await api.update({ allowedPluginSecretRefs: nextRefs }),
+        await api.update({ revokePluginSecret: { serverKey, reference } }),
       );
-      if (!activeRef.current) return;
+      if (!activeRef.current || seq !== loadSeq.current) return;
       setSnapshot(next);
       setStatusMessage(`Revoked ${reference} for ${serverKey}.`);
     } catch (cause) {
-      if (activeRef.current) {
+      if (activeRef.current && seq === loadSeq.current) {
         setError(cause instanceof Error ? cause.message : "Could not revoke plugin secret.");
       }
     } finally {
-      if (activeRef.current) setSaving(false);
+      setSavingCount((count) => Math.max(0, count - 1));
     }
   };
 
   const handleTestConnection = async () => {
     if (busy) return;
-    setTesting(true);
+    const seq = ++loadSeq.current;
+    setTestingCount((count) => count + 1);
     setError(undefined);
     setStatusMessage(undefined);
     try {
       const result = onePasswordTestResponseSchema.parse(await api.testConnection());
-      if (!activeRef.current) return;
+      if (!activeRef.current || seq !== loadSeq.current) return;
       setTestResult(result);
       setStatusMessage(
         result.ok
@@ -277,11 +313,11 @@ export function OnePasswordPanel({ active, onBack, api, className }: OnePassword
           : "1Password connection check reported issues below.",
       );
     } catch (cause) {
-      if (activeRef.current) {
+      if (activeRef.current && seq === loadSeq.current) {
         setError(cause instanceof Error ? cause.message : "Connection test failed.");
       }
     } finally {
-      if (activeRef.current) setTesting(false);
+      setTestingCount((count) => Math.max(0, count - 1));
     }
   };
 
@@ -417,28 +453,11 @@ export function OnePasswordPanel({ active, onBack, api, className }: OnePassword
             </span>
           </label>
 
-          {authorizedPluginBindings.length > 0 ? (
-            <div className="onepassword-bindings">
-              <span className="onepassword-bindings__label">Authorized plugin secrets</span>
-              {authorizedPluginBindings.map(({ serverKey, reference }) => (
-                <div className="onepassword-binding-row" key={`${serverKey}:${reference}`}>
-                  <div className="onepassword-binding-row__copy">
-                    <strong>{serverKey}</strong>
-                    <code>{reference}</code>
-                  </div>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    disabled={busy}
-                    onClick={() => void handleRevokePluginSecret(serverKey, reference)}
-                  >
-                    Revoke
-                  </Button>
-                </div>
-              ))}
-            </div>
-          ) : null}
+          <AuthorizedPluginSecretsList
+            bindings={authorizedPluginBindings}
+            busy={busy}
+            onRevoke={(serverKey, reference) => void handleRevokePluginSecret(serverKey, reference)}
+          />
 
           {snapshot?.tokenConfigured ? (
             <div className="onepassword-actions">
