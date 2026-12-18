@@ -394,9 +394,9 @@ export const DEFAULT_TIMING = {
   /** The recording is polled for at this interval after hang-up. */
   recordingPollMs: 3_000,
   /** Quiet pause after assistant speech before a tool-requested hangup closes the call. */
-  callEndQuietMs: 1_200,
+  callEndQuietMs: 1_600,
   /** Extra drain margin after estimated assistant playout end before hanging up. */
-  callEndPlayoutBufferMs: 500,
+  callEndPlayoutBufferMs: 700,
   /** Maximum wait for assistant speech to begin after a tool-requested hangup becomes ready. */
   callEndNoSpeechMs: 2_500,
   /** Maximum wait for a pending operator result before draining a tool-requested hangup anyway. */
