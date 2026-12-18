@@ -7,6 +7,7 @@ import {
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { ConnectorEventDispatcher } from "./connector-event-dispatcher.ts";
 import { ConnectorEventManager, ConnectorEventManagerError } from "./connector-event-manager.ts";
 import type {
   ConnectorEventReceiptRecord,
@@ -21,6 +22,8 @@ import { PortableMcpPool } from "./portable-mcp-pool.ts";
 import { resolvePortableMcpTarget } from "./portable-mcp-target.ts";
 import { createControlService } from "./service.ts";
 import { generateWebhookSecret, signStandardWebhook } from "./standard-webhooks.ts";
+import { WatchRuleStore } from "./watch-rule-store.ts";
+import { WatchRulesBroker, type WatchEventRecord } from "./watch-rules.ts";
 
 const WHATSAPP_EVENTS: PortableMcpEventDescriptor[] = [
   {
@@ -1616,5 +1619,71 @@ test("Bugbot & security hardening: sub-60s lease cap, revocation retry/cleanup, 
     expect(subscribeSettled).toBe(true);
   } finally {
     await harness.close();
+  }
+});
+
+test("end-to-end signed webhook flows through ConnectorEventManager -> ConnectorEventDispatcher -> WatchRulesBroker and settles dispatched", async () => {
+  const delivered: WatchEventRecord[] = [];
+  const harness = await createTestHarness();
+  const watchRules = new WatchRulesBroker({
+    store: new WatchRuleStore(harness.ledger.database),
+    readOnlyConnectorLaneAvailable: true,
+    onDeliver: (event) => delivered.push(event),
+  });
+  const dispatcher = new ConnectorEventDispatcher({
+    store: harness.ledger.connectorEvents,
+    pool: harness.pool,
+    watchRules,
+    pluginsRoots: [harness.pluginsRoot],
+  });
+
+  try {
+    harness.manager.setEventHandler((receipt, subscription) =>
+      dispatcher.dispatchReceipt(receipt, subscription),
+    );
+    harness.manager.start();
+
+    const sub = await harness.manager.subscribe({
+      plugin: "whatsapp",
+      server: "connector",
+      eventName: "whatsapp.chat_activity",
+      hydrationMode: "pointer_only",
+      deliveryAction: "badge",
+    });
+    const record = harness.ledger.connectorEvents.getSubscription(sub.id)!;
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const body = JSON.stringify({
+      eventId: "evt_e2e_wire_1",
+      name: "whatsapp.chat_activity",
+      timestamp: new Date(nowSec * 1000).toISOString(),
+      data: { chat_id: "alice@s.whatsapp.net", kind: "message" },
+    });
+    const headers = signStandardWebhook({
+      id: "wh_e2e_wire_1",
+      timestampSec: nowSec,
+      body,
+      secrets: [record.secret],
+    });
+    const res = await fetch(record.callbackUrl, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...headers },
+      body,
+    });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true });
+
+    await waitFor(
+      () =>
+        harness.ledger.connectorEvents.listReceiptsForSubscription(sub.id)[0]?.dispatchState ===
+        "dispatched",
+    );
+    expect(harness.ledger.connectorEvents.listPendingReceipts()).toHaveLength(0);
+    expect(delivered).toHaveLength(1);
+    expect(delivered[0]!.source).toBe("connector");
+    expect(delivered[0]!.delivery).toBe("badge");
+    expect(delivered[0]!.summary).toContain("alice@s.whatsapp.net");
+  } finally {
+    await Promise.all([dispatcher.close(), harness.close()]);
   }
 });

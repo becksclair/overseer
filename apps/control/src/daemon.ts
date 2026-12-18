@@ -32,6 +32,7 @@ import { DeferredToolRegistry } from "./brain-tool-search.ts";
 import { NodeReplWorkerPool } from "./node-repl-worker.ts";
 import { WorkGraphProjector, type WorkGraphCodingThreadStatus } from "./work-graph.ts";
 import { PluginManager } from "./plugin-manager.ts";
+import { ConnectorEventDispatcher } from "./connector-event-dispatcher.ts";
 import { ConnectorEventManager } from "./connector-event-manager.ts";
 import { OnePasswordSecretPlane } from "./onepassword-secrets.ts";
 import { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
@@ -1543,6 +1544,17 @@ async function startDaemon(
   resolveSessionTrustTier = runtime.sessionTrustTier;
   resolveSessionPersona = runtime.operatorPersonaSnapshot;
   resolveExternalPhoneContext = runtime.externalPhoneOperatorContext;
+  const connectorEventDispatcher = new ConnectorEventDispatcher({
+    store: ledger.connectorEvents,
+    pool: pluginMcpPool,
+    watchRules: runtime.watchRules,
+    brain: brain.manager,
+    resolveModel: () => defaultPluginModel,
+    onError: (error) => console.error("Connector event dispatch error", errorMessage(error)),
+  });
+  connectorEvents.setEventHandler((receipt, subscription) =>
+    connectorEventDispatcher.dispatchReceipt(receipt, subscription),
+  );
   connectorEvents.start();
 
   if (enrollmentQr) {
@@ -1612,25 +1624,28 @@ async function startDaemon(
       await stopHindsight();
     } finally {
       try {
-        await runtime.close();
+        await Promise.all([connectorEventDispatcher.close(), connectorEvents.close()]);
       } finally {
         try {
-          await connectorEvents.close();
-          pluginManager.close();
-          phoneLineControl.close();
-          onePassword.close();
-          await pluginMcpPool.close();
-          await nodeRepl.close();
-          workGraph.close();
-          // The quiet lane only starts discarding its child; wait for it to settle.
-          await closeQuietPrepRoutes();
+          await runtime.close();
         } finally {
-          flightRecorder.close();
-          affectTrace.clearAll();
-          spatialTrace.clearAll();
-          lookRayPlaces?.clearAll();
-          ledger.close();
-          await diagnostics?.close();
+          try {
+            pluginManager.close();
+            phoneLineControl.close();
+            onePassword.close();
+            await pluginMcpPool.close();
+            await nodeRepl.close();
+            workGraph.close();
+            // The quiet lane only starts discarding its child; wait for it to settle.
+            await closeQuietPrepRoutes();
+          } finally {
+            flightRecorder.close();
+            affectTrace.clearAll();
+            spatialTrace.clearAll();
+            lookRayPlaces?.clearAll();
+            ledger.close();
+            await diagnostics?.close();
+          }
         }
       }
     }
