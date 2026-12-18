@@ -116,6 +116,14 @@ import {
   readCameraSettings,
   writeCameraSettings,
 } from "./camera-settings.ts";
+import {
+  type PhoneLineSettingsRecord,
+  type PhoneLineSettingsWrite,
+  migratePhoneLineSettings,
+  readPhoneLineSettings,
+  restorePhoneLineSettings,
+  writePhoneLineSettings,
+} from "./phone-line-settings.ts";
 import { migrateWatchRules } from "./watch-rule-store.ts";
 import { migrateCodingWorkerJobs, migrateStockCodingJobs } from "./worker-jobs.ts";
 import { migratePortableMcpGrants } from "./portable-mcp-grants.ts";
@@ -1216,6 +1224,11 @@ export class Ledger {
       this.transaction(() => {
         migrateUsageLedger(this.database);
         this.database.exec("PRAGMA user_version = 61");
+      });
+    if (version < 62)
+      this.transaction(() => {
+        migratePhoneLineSettings(this.database);
+        this.database.exec("PRAGMA user_version = 62");
       });
   }
 
@@ -2512,6 +2525,35 @@ export class Ledger {
       this.assertNoGlobalDeletionFreezeInside();
       return writeCameraSettings(this.database, expectedRevision, next);
     });
+  }
+
+  /** Non-secret Phone Line settings persisted in SQLite. */
+  phoneLineSettings(): PhoneLineSettingsRecord {
+    return readPhoneLineSettings(this.database);
+  }
+
+  setPhoneLineSettings(
+    expectedRevision: number,
+    next: PhoneLineSettingsWrite,
+  ): PhoneLineSettingsRecord {
+    const inboundPersona = this.#personas.get(next.inboundPersonaId);
+    if (next.inboundVoice !== null) {
+      resolvePersonaVoice(inboundPersona, "openai", next.inboundVoice);
+    }
+    const outboundPersona = this.#personas.get(next.outboundPersonaId);
+    if (next.outboundVoice !== null) {
+      resolvePersonaVoice(outboundPersona, "openai", next.outboundVoice);
+    }
+    return this.transaction(() => {
+      this.assertNoGlobalDeletionFreezeInside();
+      return writePhoneLineSettings(this.database, expectedRevision, next);
+    });
+  }
+
+  restorePhoneLineSettings(committedRevision: number, previous: PhoneLineSettingsRecord): boolean {
+    return this.transaction(() =>
+      restorePhoneLineSettings(this.database, committedRevision, previous),
+    );
   }
 
   updateDefaultSettings(expectedRevision: number, input: unknown): DefaultSettingsRecord {

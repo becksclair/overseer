@@ -1,0 +1,297 @@
+import {
+  createCipheriv,
+  createDecipheriv,
+  createHmac,
+  randomBytes,
+  randomUUID,
+  timingSafeEqual,
+} from "node:crypto";
+import { chmod, lstat, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import {
+  PHONE_LINE_PASSPHRASE_MAX_LENGTH,
+  PHONE_LINE_PASSPHRASE_MIN_LENGTH,
+} from "@overseer/protocol";
+
+export const PHONE_LINE_PASSPHRASE_KEY_FILE = "phone-line-passphrase.key" as const;
+export const PHONE_LINE_PASSPHRASE_ENC_FILE = "phone-line-passphrase.enc" as const;
+export const REDACTED_PASSPHRASE_TOKEN = "[REDACTED_PASSPHRASE]" as const;
+
+const ENVELOPE_VERSION = 1 as const;
+const ENVELOPE_ALG = "aes-256-gcm" as const;
+const KEY_BYTES = 32;
+const IV_BYTES = 12;
+const AUTH_TAG_BYTES = 16;
+const MAX_SPOKEN_UTTERANCE_CHARS = 8_192;
+const ENVELOPE_AAD = Buffer.from("overseer:phone-line-passphrase:v1", "utf8");
+
+type EncryptedPassphraseEnvelope = {
+  v: 1;
+  alg: "aes-256-gcm";
+  iv: string;
+  tag: string;
+  ct: string;
+};
+
+/** Normalizes spoken or transcribed text into lowercase diacritic-free alphanumeric tokens. */
+export function normalizeSpokenTokens(input: string): string[] {
+  const normalized = input
+    .normalize("NFD")
+    .replace(/\p{M}+/gu, "")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim();
+  return normalized ? normalized.split(" ") : [];
+}
+
+/** Validates and returns a trimmed passphrase suitable for spoken verification and scrubbing. */
+export function validatePhoneLinePassphrase(passphrase: string): string {
+  if (typeof passphrase !== "string") throw new Error("Passphrase must be a string");
+  const trimmed = passphrase.trim();
+  if (
+    trimmed.length < PHONE_LINE_PASSPHRASE_MIN_LENGTH ||
+    trimmed.length > PHONE_LINE_PASSPHRASE_MAX_LENGTH
+  ) {
+    throw new Error(
+      `Passphrase must be between ${PHONE_LINE_PASSPHRASE_MIN_LENGTH} and ${PHONE_LINE_PASSPHRASE_MAX_LENGTH} characters`,
+    );
+  }
+  if (trimmed.includes("\0")) throw new Error("Passphrase must not contain NUL bytes");
+  const normalizedLength = normalizeSpokenTokens(trimmed).join("").length;
+  if (normalizedLength < PHONE_LINE_PASSPHRASE_MIN_LENGTH) {
+    throw new Error(
+      `Passphrase must contain at least ${PHONE_LINE_PASSPHRASE_MIN_LENGTH} letters or numbers`,
+    );
+  }
+  return trimmed;
+}
+
+async function atomicWriteFile0600(targetPath: string, data: Uint8Array | string): Promise<void> {
+  await mkdir(dirname(targetPath), { recursive: true, mode: 0o700 });
+  const tempPath = `${targetPath}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(tempPath, data, { mode: 0o600, flag: "wx" });
+    await chmod(tempPath, 0o600);
+    await rename(tempPath, targetPath);
+  } catch (error) {
+    await rm(tempPath, { force: true }).catch(() => undefined);
+    throw error;
+  }
+}
+
+async function ensureMode0600(path: string): Promise<void> {
+  const info = await lstat(path);
+  if (!info.isFile()) {
+    throw new Error("Phone line passphrase store path must be a regular file");
+  }
+  if ((info.mode & 0o077) !== 0) await chmod(path, 0o600);
+}
+
+/**
+ * Encrypted-at-rest storage for the Phone Line spoken owner passphrase.
+ *
+ * The passphrase is NEVER stored in SQLite, settings snapshots, logs, or transcripts. It is
+ * encrypted with AES-256-GCM into a 0600 file (`phone-line-passphrase.enc`) using a dedicated
+ * 32-byte 0600 daemon key file (`phone-line-passphrase.key`) in `stateDirectory`.
+ */
+export class PhoneLinePassphraseStore {
+  readonly keyPath: string;
+  readonly encryptedPath: string;
+  #chain: Promise<unknown> = Promise.resolve();
+
+  constructor(readonly stateDirectory: string) {
+    this.keyPath = join(stateDirectory, PHONE_LINE_PASSPHRASE_KEY_FILE);
+    this.encryptedPath = join(stateDirectory, PHONE_LINE_PASSPHRASE_ENC_FILE);
+  }
+
+  setPassphrase(passphrase: string): Promise<void> {
+    const trimmed = validatePhoneLinePassphrase(passphrase);
+    return this.#serial(async () => {
+      const key = await this.#loadOrCreateKey();
+      const plaintext = Buffer.from(JSON.stringify({ passphrase: trimmed }), "utf8");
+      try {
+        const iv = randomBytes(IV_BYTES);
+        const cipher = createCipheriv(ENVELOPE_ALG, key, iv);
+        cipher.setAAD(ENVELOPE_AAD);
+        const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+        const tag = cipher.getAuthTag();
+        const envelope: EncryptedPassphraseEnvelope = {
+          v: ENVELOPE_VERSION,
+          alg: ENVELOPE_ALG,
+          iv: iv.toString("base64"),
+          tag: tag.toString("base64"),
+          ct: ciphertext.toString("base64"),
+        };
+        await atomicWriteFile0600(this.encryptedPath, `${JSON.stringify(envelope)}\n`);
+      } finally {
+        plaintext.fill(0);
+        key.fill(0);
+      }
+    });
+  }
+
+  clearPassphrase(): Promise<void> {
+    return this.#serial(async () => {
+      await rm(this.encryptedPath, { force: true });
+    });
+  }
+
+  hasPassphrase(): Promise<boolean> {
+    return this.#serial(async () => (await this.#readDecrypted()) !== null);
+  }
+
+  verifySpokenUtterance(utterance: string): Promise<boolean> {
+    return this.#serial(async () => {
+      if (typeof utterance !== "string" || utterance.length > MAX_SPOKEN_UTTERANCE_CHARS) {
+        return false;
+      }
+      const stored = await this.#readDecrypted();
+      if (stored === null) return false;
+      const targetTokens = normalizeSpokenTokens(stored);
+      if (targetTokens.length === 0) return false;
+      const utteranceTokens = normalizeSpokenTokens(utterance);
+      const hmacKey = randomBytes(32);
+      const digest = (phrase: string) =>
+        createHmac("sha256", hmacKey).update(phrase, "utf8").digest();
+      const targetDigest = digest(targetTokens.join(" "));
+      let matched = timingSafeEqual(digest(utteranceTokens.join(" ")), targetDigest) ? 1 : 0;
+      const windowLength = targetTokens.length;
+      if (utteranceTokens.length >= windowLength) {
+        for (let index = 0; index <= utteranceTokens.length - windowLength; index += 1) {
+          const candidate = utteranceTokens.slice(index, index + windowLength).join(" ");
+          if (timingSafeEqual(digest(candidate), targetDigest)) matched |= 1;
+        }
+      }
+      return matched === 1;
+    });
+  }
+
+  scrubPassphrase(text: string): Promise<string> {
+    return this.#serial(async () => {
+      if (!text) return text;
+      const stored = await this.#readDecrypted();
+      if (stored === null) return text;
+      const targetTokens = normalizeSpokenTokens(stored);
+      if (targetTokens.length === 0) return text;
+
+      const wordTokens: Array<{ start: number; end: number; norm: string }> = [];
+      for (const match of text.matchAll(/[\p{L}\p{M}\p{N}]+/gu)) {
+        const norm = match[0]
+          .normalize("NFD")
+          .replace(/\p{M}+/gu, "")
+          .toLowerCase();
+        if (!norm) continue;
+        wordTokens.push({
+          start: match.index,
+          end: match.index + match[0].length,
+          norm,
+        });
+      }
+      if (wordTokens.length < targetTokens.length) return text;
+
+      const spans: Array<{ start: number; end: number }> = [];
+      const windowLength = targetTokens.length;
+      for (let index = 0; index <= wordTokens.length - windowLength;) {
+        let equal = true;
+        for (let offset = 0; offset < windowLength; offset += 1) {
+          if (wordTokens[index + offset]!.norm !== targetTokens[offset]) {
+            equal = false;
+            break;
+          }
+        }
+        if (equal) {
+          spans.push({
+            start: wordTokens[index]!.start,
+            end: wordTokens[index + windowLength - 1]!.end,
+          });
+          index += windowLength;
+        } else {
+          index += 1;
+        }
+      }
+      if (spans.length === 0) return text;
+
+      let out = "";
+      let cursor = 0;
+      for (const span of spans) {
+        out += text.slice(cursor, span.start);
+        out += REDACTED_PASSPHRASE_TOKEN;
+        cursor = span.end;
+      }
+      out += text.slice(cursor);
+      return out;
+    });
+  }
+
+  async #loadOrCreateKey(): Promise<Buffer> {
+    try {
+      await ensureMode0600(this.keyPath);
+      const existing = await readFile(this.keyPath);
+      if (existing.byteLength !== KEY_BYTES) {
+        throw new Error("Phone line passphrase key file has invalid length");
+      }
+      return existing;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    const key = randomBytes(KEY_BYTES);
+    await atomicWriteFile0600(this.keyPath, key);
+    return key;
+  }
+
+  async #readDecrypted(): Promise<string | null> {
+    let raw: string;
+    try {
+      await ensureMode0600(this.encryptedPath);
+      raw = await readFile(this.encryptedPath, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw error;
+    }
+    const parsed = JSON.parse(raw) as Partial<EncryptedPassphraseEnvelope>;
+    if (
+      !parsed ||
+      typeof parsed !== "object" ||
+      parsed.v !== ENVELOPE_VERSION ||
+      parsed.alg !== ENVELOPE_ALG ||
+      typeof parsed.iv !== "string" ||
+      typeof parsed.tag !== "string" ||
+      typeof parsed.ct !== "string"
+    ) {
+      throw new Error("Invalid encrypted phone line passphrase envelope");
+    }
+    const iv = Buffer.from(parsed.iv, "base64");
+    const tag = Buffer.from(parsed.tag, "base64");
+    const ct = Buffer.from(parsed.ct, "base64");
+    if (iv.byteLength !== IV_BYTES || tag.byteLength !== AUTH_TAG_BYTES) {
+      throw new Error("Invalid encrypted phone line passphrase parameters");
+    }
+    await ensureMode0600(this.keyPath);
+    const key = await readFile(this.keyPath);
+    if (key.byteLength !== KEY_BYTES) {
+      key.fill(0);
+      throw new Error("Phone line passphrase key file has invalid length");
+    }
+    let decryptedBuffer: Buffer | undefined;
+    try {
+      const decipher = createDecipheriv(ENVELOPE_ALG, key, iv);
+      decipher.setAAD(ENVELOPE_AAD);
+      decipher.setAuthTag(tag);
+      decryptedBuffer = Buffer.concat([decipher.update(ct), decipher.final()]);
+      const payload = JSON.parse(decryptedBuffer.toString("utf8")) as { passphrase?: unknown };
+      if (typeof payload?.passphrase !== "string" || !payload.passphrase.trim()) {
+        throw new Error("Invalid decrypted phone line passphrase payload");
+      }
+      return payload.passphrase;
+    } finally {
+      decryptedBuffer?.fill(0);
+      key.fill(0);
+    }
+  }
+
+  #serial<T>(task: () => Promise<T>): Promise<T> {
+    const next = this.#chain.then(task, task);
+    this.#chain = next.catch(() => undefined);
+    return next;
+  }
+}

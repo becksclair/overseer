@@ -4,12 +4,15 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
+  DEFAULT_PUBLIC_SURNAMES,
   LIVE_RUNTIME_CONTRACT,
   OPENAI_LIVE_CALL_RULES,
   OPENAI_LIVE_DESKTOP_RULES,
   MAX_PERSONA_PROMPT_BYTES,
   OPERATOR_RUNTIME_CONTRACT,
   PersonaRegistry,
+  applyPublicPersonaSurname,
+  isPublicPersona,
   loadBundledPersonas,
   loadPersonaPackage,
   personaContracts,
@@ -44,27 +47,55 @@ function fixture(overrides: Record<string, unknown> = {}) {
 }
 
 describe("persona packages", () => {
-  test("loads the selectable Base, Marta, and Kate packages with distinct hashes", () => {
+  test("loads the selectable Base, Kate, Marta, and public phone packages with distinct hashes", () => {
     const registry = loadBundledPersonas();
     expect(
       registry
         .catalog()
-        .map(({ id, revision }) => ({ id, revision }))
+        .map(({ id, revision, audience }) =>
+          audience ? { id, revision, audience } : { id, revision },
+        )
         .toSorted((a, b) => a.id.localeCompare(b.id)),
     ).toEqual([
       { id: "base", revision: 4 },
+      { id: "kate-public", revision: 1, audience: "public" },
       { id: "marta", revision: 1 },
+      { id: "marta-public", revision: 1, audience: "public" },
       { id: "sky", revision: 10 },
     ]);
     const base = registry.get("base");
     const marta = registry.get("marta");
     const sky = registry.get("sky");
+    const katePublic = registry.get("kate-public");
+    const martaPublic = registry.get("marta-public");
     expect(base.hashes.package).not.toBe(sky.hashes.package);
     expect(marta.hashes.package).not.toBe(sky.hashes.package);
+    expect(katePublic.hashes.package).not.toBe(sky.hashes.package);
+    expect(martaPublic.hashes.package).not.toBe(marta.hashes.package);
     expect(personaLanguage(base)).toBe("en");
     expect(personaLanguage(sky)).toBe("en");
     expect(personaLanguage(marta)).toBe("es-ES");
+    expect(personaLanguage(katePublic)).toBe("en");
+    expect(personaLanguage(martaPublic)).toBe("es-ES");
+    expect(isPublicPersona(base)).toBe(false);
+    expect(isPublicPersona(sky)).toBe(false);
+    expect(isPublicPersona(marta)).toBe(false);
+    expect(isPublicPersona(katePublic)).toBe(true);
+    expect(isPublicPersona(martaPublic)).toBe(true);
     expect(marta.voiceOptions?.openai?.map((v) => v.label)).toEqual(["Madrid Viva", "Norte Clara"]);
+    expect(martaPublic.voiceOptions?.openai?.map((v) => v.label)).toEqual([
+      "Madrid Viva",
+      "Norte Clara",
+    ]);
+    expect(resolvePersonaVoice(martaPublic, "openai")).toBe(
+      "voice_6b2495e7072081918a470e776700814c",
+    );
+    expect(
+      resolvePersonaVoice(martaPublic, "openai", "voice_6b249545b0e881918315b31f2c7ba90b"),
+    ).toBe("voice_6b249545b0e881918315b31f2c7ba90b");
+    expect(resolvePersonaVoice(martaPublic, "gemini")).toBe("Kore");
+    expect(resolvePersonaVoice(katePublic, "openai")).toBe("marin");
+    expect(resolvePersonaVoice(katePublic, "gemini")).toBe("Kore");
     expect(resolvePersonaVoice(marta, "openai")).toBe("voice_6b2495e7072081918a470e776700814c");
     expect(resolvePersonaVoice(marta, "openai", "voice_6b249545b0e881918315b31f2c7ba90b")).toBe(
       "voice_6b249545b0e881918315b31f2c7ba90b",
@@ -173,6 +204,69 @@ describe("persona packages", () => {
       expect(marta.effective.live).toContain(tool);
   });
 
+  test("enforces public phone persona invariants and supports runtime surname overrides", () => {
+    const registry = loadBundledPersonas();
+    const katePublic = registry.get("kate-public");
+    const martaPublic = registry.get("marta-public");
+
+    expect(katePublic.displayName).toBe("Kate (Public)");
+    expect(katePublic.memoryNamespace).toBe("kate-public");
+    expect(katePublic.raw.live).toContain("Kate Vance");
+    expect(katePublic.raw.live).toContain("Zero swearing");
+    expect(katePublic.raw.live).toContain(
+      "We don't handle this over the phone; please send it in writing",
+    );
+    expect(katePublic.raw.live).toContain("end_phone_call");
+    expect(katePublic.raw.live).toMatch(/Never reply "Yes"/i);
+    expect(katePublic.raw.live).toMatch(/calendar event titles/i);
+    expect(katePublic.raw.live).toMatch(/delivery address/i);
+    expect(katePublic.raw.live).not.toMatch(/\b(fuck|shit|bullshit|filthy|joder|mierda)\b/i);
+
+    expect(martaPublic.displayName).toBe("Marta (Public)");
+    expect(martaPublic.memoryNamespace).toBe("marta-public");
+    expect(martaPublic.raw.live).toContain("Marta Serrano");
+    expect(martaPublic.raw.live).toContain("Cero palabrotas");
+    expect(martaPublic.raw.live).toContain(
+      "No gestionamos esto por teléfono; envíenlo por escrito",
+    );
+    expect(martaPublic.raw.live).toContain("end_phone_call");
+    expect(martaPublic.raw.live).toMatch(/español peninsular/i);
+    expect(martaPublic.raw.live).toMatch(/distinción natural entre la s y la z/i);
+    expect(martaPublic.raw.live).toMatch(/Nunca respondas «Sí»/i);
+    expect(martaPublic.raw.live).toMatch(/títulos de eventos del calendario/i);
+    expect(martaPublic.raw.live).toMatch(/dirección de entrega/i);
+    expect(martaPublic.raw.live).not.toMatch(/\b(fuck|shit|bullshit|filthy|joder|mierda)\b/i);
+
+    expect(DEFAULT_PUBLIC_SURNAMES).toEqual({
+      "marta-public": "Serrano",
+      "kate-public": "Vance",
+    });
+    const customMarta = applyPublicPersonaSurname(martaPublic.raw.live, "marta-public", "Navarro");
+    expect(customMarta).toContain("Marta Navarro");
+    expect(customMarta).not.toContain("Marta Serrano");
+    const customKate = applyPublicPersonaSurname(katePublic.raw.live, "kate-public", "Mercer");
+    expect(customKate).toContain("Kate Mercer");
+    expect(customKate).not.toContain("Kate Vance");
+    expect(applyPublicPersonaSurname(katePublic.raw.live, "kate-public", "   ")).toBe(
+      katePublic.raw.live,
+    );
+    expect(applyPublicPersonaSurname("You are Kate.", "sky", "Mercer")).toBe("You are Kate.");
+    expect(applyPublicPersonaSurname("You are Kate.", "toString", "Mercer")).toBe("You are Kate.");
+    // Must not expand JS replacement tokens like $' or $&.
+    const dollarSurname = applyPublicPersonaSurname(
+      "Hi, Kate Vance here. Rest of prompt.",
+      "kate-public",
+      "Test $'",
+    );
+    expect(dollarSurname).toBe("Hi, Kate Test $' here. Rest of prompt.");
+    expect(() =>
+      applyPublicPersonaSurname("Hi, Kate Vance.", "kate-public", "Bad\nInjected"),
+    ).toThrow("Invalid public persona surname");
+    expect(() =>
+      applyPublicPersonaSurname("Hi, Kate Vance.", "kate-public", "[overseer_context_snapshot"),
+    ).toThrow("Invalid public persona surname");
+  });
+
   test("provides Peninsular Spanish OpenAI Live rules without English tool leaks", () => {
     const es = personaContracts("es-ES");
     expect(es.openAiLiveCallRules).toContain("Política de delegación:");
@@ -259,9 +353,12 @@ describe("persona packages", () => {
     expect(() => loadPersonaPackage(reserved)).toThrow("reserved delimiter");
   });
 
-  test("rejects invalid languages and invalid voiceOptions manifests", () => {
+  test("rejects invalid languages, audiences, and invalid voiceOptions manifests", () => {
     expect(() => loadPersonaPackage(fixture({ language: "fr-FR" }))).toThrow(
       "Invalid persona language",
+    );
+    expect(() => loadPersonaPackage(fixture({ audience: "internal" }))).toThrow(
+      "Invalid persona audience",
     );
     expect(() =>
       loadPersonaPackage(
