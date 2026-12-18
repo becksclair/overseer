@@ -234,19 +234,16 @@ test("es-ES Analysis Mode commentary, readout and exit prompts follow the call l
     );
     expect(asked).toContain("¿Cuántas tareas hay?");
 
+    const commentaryCountBeforeExit = h.appends("commentary").length;
     h.say("Marta, sal del modo análisis y olvida esto.");
     await waitFor(() =>
       h
-        .appends("commentary")
+        .appends("instructions")
         .some((frame) =>
-          String(frame.content).includes(
-            "El modo análisis ha terminado y el intercambio de depuración se ha borrado.",
-          ),
+          String(frame.content).includes("EL MODO ANÁLISIS HA TERMINADO CON BORRADO DE CONTEXTO."),
         ),
     );
-    expect(h.appends("instructions").map((frame) => frame.content)).toContainEqual(
-      expect.stringContaining("EL MODO ANÁLISIS HA TERMINADO CON BORRADO DE CONTEXTO."),
-    );
+    expect(h.appends("commentary").length).toBe(commentaryCountBeforeExit);
     expect(h.appends("instructions").map((frame) => frame.content)).toContainEqual(
       expect.stringContaining("Guía de tono, sustituyendo cualquier guía de tono anterior:"),
     );

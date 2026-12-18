@@ -696,6 +696,7 @@ type ActiveCall = {
     content: string;
     scene?: boolean;
     markAffectStanding?: boolean;
+    analysis?: boolean;
   }>;
   closed: boolean;
   providerEnded?: boolean;
@@ -724,7 +725,12 @@ type ActiveCall = {
   /** Claimed user turns that were held back, with what their delegation was told. */
   heldBack: WeakMap<DialogueTurn, string>;
   /** What held-back delegations must still be told, once the sideband is back. */
-  untold: Array<{ delegationId: string; note: string; kind: "conclude" | "commentary" }>;
+  untold: Array<{
+    delegationId: string;
+    note: string;
+    kind: "conclude" | "commentary";
+    analysis?: boolean;
+  }>;
   /** Capture-armed window for exclusive visual routing (Phase 1a). */
   visualArm?: VisualArm;
   androidScreenOffer?: AndroidScreenOffer;
@@ -1410,8 +1416,8 @@ export class OpenAiLiveGateway {
           this.flushCapabilities(call);
           this.flushPendingAnalysisInstructions(call);
           this.flushPendingVisualAnswers(call);
-          for (const { delegationId, note, kind } of call.untold.splice(0))
-            this.tell(call, delegationId, note, kind);
+          for (const { delegationId, note, kind, analysis } of call.untold.splice(0))
+            this.tell(call, delegationId, note, kind, analysis);
         },
         message: (event, socket) => {
           // A detached socket cannot supply new desktop speech or settle an exchange.
@@ -4732,11 +4738,18 @@ export class OpenAiLiveGateway {
   private sendOrQueueAnalysisInstruction(
     call: ActiveCall,
     content: string,
-    opts: { scene?: boolean; markAffectStanding?: boolean } = {},
+    opts: { scene?: boolean; markAffectStanding?: boolean; analysis?: boolean } = {},
   ): boolean {
     if (
       !call.pendingAnalysisInstructions?.length &&
-      this.append(call, "instructions", undefined, content, opts.scene ?? false)
+      this.append(
+        call,
+        "instructions",
+        undefined,
+        content,
+        opts.scene ?? false,
+        opts.analysis ?? call.analysis === true,
+      )
     ) {
       if (opts.markAffectStanding) {
         call.cameraAffectStandingSent = true;
@@ -4757,7 +4770,17 @@ export class OpenAiLiveGateway {
         pending.shift();
         continue;
       }
-      if (!this.append(call, "instructions", undefined, next.content, next.scene ?? false)) break;
+      if (
+        !this.append(
+          call,
+          "instructions",
+          undefined,
+          next.content,
+          next.scene ?? false,
+          next.analysis ?? call.analysis === true,
+        )
+      )
+        break;
       if (next.markAffectStanding) {
         call.cameraAffectStandingSent = true;
         call.pendingAffectStanding = undefined;
@@ -4780,7 +4803,8 @@ export class OpenAiLiveGateway {
   ): boolean {
     const eventId = options.eventId ?? crypto.randomUUID();
     const closeExtra = () => {
-      for (const id of options.folded ?? []) this.tell(call, id, openAiPrompts(call.locale).folded);
+      for (const id of options.folded ?? [])
+        this.tell(call, id, openAiPrompts(call.locale).folded, "conclude", true);
     };
     if (active) {
       const already = call.analysis === true;
@@ -4828,12 +4852,14 @@ export class OpenAiLiveGateway {
       const prompts = openAiPrompts(call.locale);
       this.sendOrQueueAnalysisInstruction(call, prompts.analysisMode.enterInstruction, {
         scene: true,
+        analysis: true,
       });
       this.append(
         call,
         "commentary",
         options.delegationId,
         prompts.analysisMode.enterCommentary,
+        true,
         true,
       );
       closeExtra();
@@ -4857,8 +4883,8 @@ export class OpenAiLiveGateway {
     call.lastAddressOnly = undefined;
     call.analysisQuerySeq = (call.analysisQuerySeq ?? 0) + 1;
     call.pendingAnalysisInstructions = undefined;
+    call.dialogue = call.dialogue.filter((entry) => !entry.analysis);
     if (options.forget) {
-      call.dialogue = call.dialogue.filter((entry) => !entry.analysis);
       call.analysisTriggerTrace.length = 0;
       call.asked = call.preAnalysisAsked;
       if (call.preAnalysisResults) call.results = [...call.preAnalysisResults];
@@ -4896,28 +4922,36 @@ export class OpenAiLiveGateway {
       options.forget
         ? prompts.analysisMode.forgetExitInstruction
         : prompts.analysisMode.exitInstruction,
-      { scene: true },
+      { scene: true, analysis: true },
     );
     this.sendOrQueueAnalysisInstruction(
       call,
       `${prompts.registerPrefix} ${prompts.registerLines[register]}`,
+      { analysis: false },
     );
     const affectStanding =
       trimmed(this.opts.cameraAffectStandingInstruction?.(call.voiceSessionId)) ??
       call.pendingAffectStanding;
     if (affectStanding) {
       call.cameraAffectStandingSent = false;
-      this.sendOrQueueAnalysisInstruction(call, affectStanding, { markAffectStanding: true });
+      this.sendOrQueueAnalysisInstruction(call, affectStanding, {
+        markAffectStanding: true,
+        analysis: false,
+      });
     }
-    this.append(
-      call,
-      "commentary",
-      options.delegationId,
-      options.forget
-        ? prompts.analysisMode.forgetExitCommentary
-        : prompts.analysisMode.exitCommentary,
-      true,
-    );
+    // Never push an unsolicited spoken exit commentary ("I'm back!") on UI exit or silent voice exit.
+    // Only release a native voice delegation if one is open, telling Live to stay silent until the caller speaks.
+    if (options.delegationId) {
+      this.tell(
+        call,
+        options.delegationId,
+        options.forget
+          ? prompts.analysisMode.forgetExitCommentary
+          : prompts.analysisMode.exitCommentary,
+        "conclude",
+        true,
+      );
+    }
     closeExtra();
     call.lastTranscriptAt = Date.now();
     this.flushWatch(call);
@@ -4934,6 +4968,7 @@ export class OpenAiLiveGateway {
   ): Promise<void> {
     const startedAt = Date.now();
     this.diagnose(call, "analysis.query", {
+      analysis: true,
       stage: "started",
       querySeq,
       delegated: delegationId !== undefined,
@@ -4947,17 +4982,20 @@ export class OpenAiLiveGateway {
       });
       if (call.closed || !call.analysis || call.analysisQuerySeq !== querySeq) {
         this.diagnose(call, "analysis.query", {
+          analysis: true,
           stage: "superseded",
           querySeq,
           delegated: delegationId !== undefined,
           durationMs: Date.now() - startedAt,
         });
-        if (delegationId) this.tell(call, delegationId, openAiPrompts(call.locale).folded);
+        if (delegationId)
+          this.tell(call, delegationId, openAiPrompts(call.locale).folded, "conclude", true);
         return;
       }
       const prompts = openAiPrompts(call.locale);
       const grounded = trimmed(readout) || prompts.analysisMode.noReadout;
       this.diagnose(call, "analysis.query", {
+        analysis: true,
         stage: "completed",
         querySeq,
         delegated: delegationId !== undefined,
@@ -4970,17 +5008,20 @@ export class OpenAiLiveGateway {
         delegationId,
         prompts.analysisMode.formatReadoutCommentary(grounded),
         true,
+        true,
       );
     } catch (error) {
       this.opts.onError?.(error);
       if (call.closed || !call.analysis || call.analysisQuerySeq !== querySeq) {
         this.diagnose(call, "analysis.query", {
+          analysis: true,
           stage: "superseded",
           querySeq,
           delegated: delegationId !== undefined,
           durationMs: Date.now() - startedAt,
         });
-        if (delegationId) this.tell(call, delegationId, openAiPrompts(call.locale).folded);
+        if (delegationId)
+          this.tell(call, delegationId, openAiPrompts(call.locale).folded, "conclude", true);
         return;
       }
       const prompts = openAiPrompts(call.locale);
@@ -4991,6 +5032,7 @@ export class OpenAiLiveGateway {
             ? "error desconocido"
             : "unknown error";
       this.diagnose(call, "analysis.query", {
+        analysis: true,
         stage: "failed",
         querySeq,
         delegated: delegationId !== undefined,
@@ -5002,6 +5044,7 @@ export class OpenAiLiveGateway {
         "commentary",
         delegationId,
         prompts.analysisMode.formatReadoutCommentary(prompts.analysisMode.inspectorError(message)),
+        true,
         true,
       );
     }
@@ -5171,10 +5214,12 @@ export class OpenAiLiveGateway {
     content: string,
     /** Describes the room, so the log keeps only its length. */
     scene = false,
+    analysis = call.analysis === true,
   ): boolean {
     const told = (sent: boolean, error?: unknown) =>
       this.diagnose(call, "told", {
         kind,
+        ...(analysis ? { analysis: true } : {}),
         ...(scene ? { scene, length: content.length } : { content }),
         delegationId,
         sent,
@@ -5234,9 +5279,10 @@ export class OpenAiLiveGateway {
     delegationId: string,
     note: string,
     kind: "conclude" | "commentary" = "conclude",
+    analysis = call.analysis === true,
   ): void {
-    if (!this.append(call, kind, delegationId, note))
-      call.untold.push({ delegationId, note, kind });
+    if (!this.append(call, kind, delegationId, note, false, analysis))
+      call.untold.push({ delegationId, note, kind, ...(analysis ? { analysis: true } : {}) });
   }
 
   /** Report an operator outcome into the call. The name is the control runtime's contract. */

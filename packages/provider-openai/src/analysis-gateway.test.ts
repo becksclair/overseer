@@ -331,6 +331,8 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
     });
 
     const exitMessages = ctx.socket.sent.slice(sentBeforeExit);
+    // Exiting without an open native voice delegation never emits an unsolicited spoken exit commentary.
+    expect(exitMessages.some((m) => m.type === "session.commentary.append")).toBe(false);
     expect(
       exitMessages.some(
         (m) =>
@@ -356,7 +358,12 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
     expect(exitMessages.some((m) => String(m.content ?? "").includes("CI failed on main"))).toBe(
       true,
     );
-    // Camera affect is unfrozen after exit.
+    // Camera affect is unfrozen after exit, and plain exit also excludes Analysis Mode turns from recentDialogue.
+    expect(ctx.gateway.recentDialogue("sess-analysis", 12).map((t) => t.text)).toEqual([
+      "Hey, rough morning over here.",
+      "Tell me what happened.",
+      "We should build an analysis mode someday.",
+    ]);
     expect(
       ctx.gateway.noteCameraAffect("sess-analysis", {
         kind: "attune",
@@ -411,10 +418,14 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
       standby: false,
     });
 
+    const sentBeforeUiExit = ctx.socket.sent.length;
     expect(
       ctx.gateway.setAnalysisMode("sess-analysis", false, { forget: true, source: "ui" }),
     ).toBe(true);
     expect(ctx.gateway.isAnalysisMode("sess-analysis")).toBe(false);
+    expect(
+      ctx.socket.sent.slice(sentBeforeUiExit).some((m) => m.type === "session.commentary.append"),
+    ).toBe(false);
     expect(
       ctx.modeChanges.map((m) => ({ active: m.active, forget: m.forget, source: m.source })),
     ).toEqual([
@@ -981,15 +992,55 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
     await Bun.sleep(40);
     expect(
       ctx.diagnostics.some(
-        (d) => d.type === "analysis.query" && d.stage === "superseded" && d.querySeq === 2,
+        (d) =>
+          d.type === "analysis.query" &&
+          d.analysis === true &&
+          d.stage === "superseded" &&
+          d.querySeq === 2,
       ),
     ).toBe(true);
     expect(
       ctx.diagnostics.some(
         (d) =>
-          d.type === "analysis.query" && d.stage === "failed" && d.error === "inspector timeout",
+          d.type === "analysis.query" &&
+          d.analysis === true &&
+          d.stage === "failed" &&
+          d.error === "inspector timeout",
       ),
     ).toBe(true);
+    expect(
+      ctx.diagnostics.some(
+        (d) => d.type === "told" && d.kind === "commentary" && d.analysis === true,
+      ),
+    ).toBe(true);
+    ctx.gateway.closeCall("sess-analysis");
+  });
+
+  test("voice exit with an open native delegation releases it cleanly while UI exit stays completely silent", async () => {
+    const ctx = await setupAnalysisCall({
+      timing: {
+        userTurnGapMs: 30,
+        analysisPhraseGapMs: 25,
+        analysisQuestionGapMs: 25,
+      },
+    });
+
+    ctx.gateway.setAnalysisMode("sess-analysis", true, { source: "ui" });
+    const sentBeforeExit = ctx.socket.sent.length;
+    ctx.emitUserDelta("Kate, exit analysis mode and forget this");
+    ctx.socket.emit({
+      type: "session.delegation.created",
+      event_id: "ev-del-exit",
+      delegation: { id: "del-exit-1", type: "delegation", target: "client" },
+    });
+    await Bun.sleep(60);
+
+    expect(ctx.gateway.isAnalysisMode("sess-analysis")).toBe(false);
+    const frames = ctx.socket.sent.slice(sentBeforeExit);
+    const release = frames.find(
+      (m) => m.type === "session.commentary.append" && m.delegation_id === "del-exit-1",
+    );
+    expect(release).toBeDefined();
     ctx.gateway.closeCall("sess-analysis");
   });
 });

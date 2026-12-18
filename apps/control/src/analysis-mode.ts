@@ -21,6 +21,8 @@ export type AnalysisBrainFactory = Pick<BrainOperatorManager, "createEphemeral" 
 
 export type AnalysisModeTurnDeps = {
   model: OperatorModelSelection;
+  locale?: VoiceLocale;
+  timeZone?: string;
   flightRecorder?: FlightRecorderReader;
   affectTrace?: Pick<AffectTraceRing, "query">;
   spatialTrace?: Pick<SpatialTraceRing, "query">;
@@ -74,10 +76,22 @@ export class AnalysisModeCoordinator {
     return this.#sessions.has(sessionId);
   }
 
-  enter(sessionId: string, model: OperatorModelSelection, locale?: VoiceLocale): number {
+  enter(
+    sessionId: string,
+    model: OperatorModelSelection,
+    locale?: VoiceLocale,
+    options: { reset?: boolean } = {},
+  ): number {
     if (this.#closed) throw new Error("AnalysisModeCoordinator is closed");
     const existing = this.#sessions.get(sessionId);
-    if (existing) return existing.epoch;
+    if (existing) {
+      if (!options.reset) return existing.epoch;
+      this.#sessions.delete(sessionId);
+      existing.activeAbort?.abort();
+      void existing.operatorPromise
+        .then((operator) => this.#brain.discard(operator))
+        .catch(() => undefined);
+    }
 
     const epoch = ++this.#nextEpoch;
     const childId = `analysis-${safeChildSegment(sessionId)}-${epoch}`;
@@ -197,6 +211,8 @@ export class AnalysisModeCoordinator {
         const commandId = `analysis-${epoch}-${++this.#commandSeq}`;
         const tools = createAnalysisToolBinding({
           sessionId,
+          locale: deps.locale,
+          timeZone: deps.timeZone,
           flightRecorder: deps.flightRecorder,
           affectTrace: deps.affectTrace,
           spatialTrace: deps.spatialTrace,

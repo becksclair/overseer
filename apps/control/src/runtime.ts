@@ -24,7 +24,7 @@ import {
   type BtwBrainFactory,
   type BtwContextSnapshot,
 } from "./btw-mode.ts";
-import type { AnalysisSessionStateSnapshot } from "./analysis-tools.ts";
+import { buildAnalysisLocalClock, type AnalysisSessionStateSnapshot } from "./analysis-tools.ts";
 import {
   createRuntimePhoneLineLiveEndpoint,
   type ActivePhoneCallRuntimeRecord,
@@ -6827,6 +6827,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             change.voiceSessionId,
             options.analysisMode.model,
             sessionLocale(change.voiceSessionId),
+            { reset: true },
           );
       } else {
         void analysisCoordinator
@@ -6928,12 +6929,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             }
           : undefined;
         const callRollup = ledger.usage.callRollup(sessionId);
+        const locale = sessionLocale(sessionId);
         return {
           sessionId,
           analysisMode: live?.analysisMode ?? analysisCoordinator.isActive(sessionId),
           standby: live?.standby ?? connection.standby === true,
           register: live?.register ?? null,
           liveContextUsageRatio: live?.liveContextUsageRatio ?? null,
+          clock: buildAnalysisLocalClock(Date.now(), undefined, locale),
           desktopAccess: {
             mode: mode ?? "off",
             expired: false,
@@ -6985,6 +6988,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
 
       const answer = await analysisCoordinator.ask(sessionId, question.text, {
         model: cfg.model,
+        locale: sessionLocale(sessionId),
         flightRecorder: cfg.flightRecorder,
         affectTrace: cfg.affectTrace,
         spatialTrace: cfg.spatialTrace,

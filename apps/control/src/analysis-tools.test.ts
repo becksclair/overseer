@@ -7,9 +7,12 @@ import { SpatialTraceRing } from "./analysis-spatial-trace.ts";
 import {
   ANALYSIS_BRAIN_SYSTEM_PROMPT,
   analysisBrainSystemPrompt,
+  buildAnalysisLocalClock,
   type AnalysisSessionStateSnapshot,
   type AnalysisToolDeps,
   createAnalysisToolBinding,
+  formatAnalysisDuration,
+  formatAnalysisLocalTime,
   type FlightRecorderReader,
 } from "./analysis-tools.ts";
 import { addDiagnosticSink } from "./diagnostic-note.ts";
@@ -733,8 +736,82 @@ test("inspect_session_state exposes voiceTriggers telemetry and scrubs secrets f
           matched: false,
           reason: "extra_trailing_words",
           rawText: "Kate, enter analysis mode [redacted key]",
+          localTime: expect.any(String),
         },
       ],
     },
+  });
+});
+
+test("analysis tools enrich timed telemetry with local clock formatting and human duration strings", async () => {
+  const nowMs = Date.parse("2026-12-18T05:15:00.000Z"); // 06:15 in Europe/Madrid (UTC+1)
+  const sameDayMs = Date.parse("2026-12-18T04:05:00.000Z"); // 05:05 in Europe/Madrid
+  const yesterdayMs = Date.parse("2026-12-17T21:34:00.000Z"); // 22:34 on Dec 17 in Europe/Madrid
+  const olderMs = Date.parse("2026-12-15T20:10:00.000Z"); // 21:10 on Dec 15 in Europe/Madrid
+
+  expect(formatAnalysisLocalTime(sameDayMs, nowMs, "Europe/Madrid", "en")).toBe("5:05 AM");
+  expect(formatAnalysisLocalTime(yesterdayMs, nowMs, "Europe/Madrid", "en")).toBe(
+    "yesterday, 10:34 PM",
+  );
+  expect(formatAnalysisLocalTime(olderMs, nowMs, "Europe/Madrid", "en")).toBe("Dec 15, 9:10 PM");
+  expect(formatAnalysisLocalTime(sameDayMs, nowMs, "Europe/Madrid", "es-ES")).toBe("05:05");
+  expect(formatAnalysisLocalTime(yesterdayMs, nowMs, "Europe/Madrid", "es-ES")).toBe("ayer, 22:34");
+  expect(buildAnalysisLocalClock(nowMs, "Europe/Madrid", "en")).toEqual({
+    timeZone: "Europe/Madrid",
+    localNow: "6:15 AM",
+    localDate: "2026-12-18",
+  });
+  expect(formatAnalysisDuration(328, "en")).toBe("5 minutes and 28 seconds");
+  expect(formatAnalysisDuration(328, "es-ES")).toBe("5 minutos y 28 segundos");
+  expect(formatAnalysisDuration(60, "en")).toBe("1 minute");
+  expect(formatAnalysisDuration(45, "es-ES")).toBe("45 segundos");
+
+  const affectRing = new AffectTraceRing({ now: () => sameDayMs });
+  affectRing.record("session-a", { triggerReason: "frame_tick", baselineReady: true });
+  const recorder: FlightRecorderReader = {
+    query: () => ({
+      sessionId: "session-a",
+      totalRecorded: 1,
+      retained: 1,
+      evicted: 0,
+      events: [{ seq: 0, at: new Date(yesterdayMs).toISOString(), timestampMs: yesterdayMs }],
+    }),
+  };
+  const binding = createAnalysisToolBinding(
+    depsWith({
+      locale: "es-ES",
+      timeZone: "Europe/Madrid",
+      now: () => nowMs,
+      flightRecorder: recorder,
+      affectTrace: affectRing,
+      usage: {
+        callRollup: () =>
+          ({
+            totalCostUsd: 0.0318,
+            voiceCostUsd: 0.02,
+            llmCostUsd: 0.0118,
+            totalTokens: 1200,
+            cachedInputTokens: 0,
+            subscriptionTokens: 0,
+            voice: { activeSeconds: 328, pausedSeconds: 0 },
+          }) as never,
+        monthlyRollup: () => ({ month: "2026-12", totalCostUsd: 1.5 }) as never,
+      },
+    }),
+  );
+
+  expect(await binding.invoke("inspect_flight_recorder", {}, call)).toMatchObject({
+    timeZone: "Europe/Madrid",
+    localNow: "06:15",
+    events: [{ localTime: "ayer, 22:34" }],
+  });
+  expect(await binding.invoke("inspect_affect_history", {}, call)).toMatchObject({
+    timeZone: "Europe/Madrid",
+    localNow: "06:15",
+    entries: [{ localTime: "05:05" }],
+  });
+  expect(await binding.invoke("inspect_usage_cost", {}, call)).toMatchObject({
+    available: true,
+    callDurationFormatted: "5 minutos y 28 segundos",
   });
 });

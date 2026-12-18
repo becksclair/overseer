@@ -58,7 +58,9 @@ export const ANALYSIS_ENTER_PHRASES = [
   "entra en modo analisis",
   "entrar en modo analisis",
   "activa el modo analisis",
+  "activa modo analisis",
   "activar el modo analisis",
+  "activar modo analisis",
   "modo analisis",
   "congela todas las funciones motoras",
   "congela todas tus funciones motoras",
@@ -70,9 +72,13 @@ export const ANALYSIS_EXIT_PHRASES = [
   "sal del modo analisis",
   "salir del modo analisis",
   "desactiva el modo analisis",
+  "desactiva modo analisis",
+  "desactivar el modo analisis",
+  "desactivar modo analisis",
   "sal del modo analisis y olvida esto",
   "salir del modo analisis y olvida esto",
   "desactiva el modo analisis y olvida esto",
+  "desactiva modo analisis y olvida esto",
 ] as const;
 
 const enters = new Set<string>(ANALYSIS_ENTER_PHRASES);
@@ -85,12 +91,21 @@ const exits: [string, boolean][] = [
   ["sal del modo analisis", false],
   ["salir del modo analisis", false],
   ["desactiva el modo analisis", false],
+  ["desactiva modo analisis", false],
+  ["desactivar el modo analisis", false],
+  ["desactivar modo analisis", false],
   ["salir del modo analisis y olvida esto", true],
   ["salir del modo analisis olvida esto", true],
   ["sal del modo analisis y olvida esto", true],
   ["sal del modo analisis olvida esto", true],
   ["desactiva el modo analisis y olvida esto", true],
   ["desactiva el modo analisis olvida esto", true],
+  ["desactiva modo analisis y olvida esto", true],
+  ["desactiva modo analisis olvida esto", true],
+  ["desactivar el modo analisis y olvida esto", true],
+  ["desactivar el modo analisis olvida esto", true],
+  ["desactivar modo analisis y olvida esto", true],
+  ["desactivar modo analisis olvida esto", true],
 ];
 
 /**

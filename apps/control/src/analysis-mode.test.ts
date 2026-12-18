@@ -165,6 +165,16 @@ describe("AnalysisModeCoordinator", () => {
     expect(r3.ok).toBe(true);
     expect(fixture.requests[reqCountBefore]!.userTexts).toEqual(["fresh diagnostic question"]);
 
+    // 4b. Explicit reset on enter() discards an active epoch and starts a clean new thread.
+    const epoch3 = coordinator.enter(sessionId, MODEL, undefined, { reset: true });
+    expect(epoch3).toBe(3);
+    const reqCountBeforeReset = fixture.requests.length;
+    const r4 = await coordinator.ask(sessionId, "unrelated second session question", deps);
+    expect(r4.ok).toBe(true);
+    expect(fixture.requests[reqCountBeforeReset]!.userTexts).toEqual([
+      "unrelated second session question",
+    ]);
+
     // 5. Post-exit ask() returns cancelled without resurrecting the ephemeral session.
     await coordinator.exit(sessionId);
     expect(coordinator.isActive(sessionId)).toBe(false);
