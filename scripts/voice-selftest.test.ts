@@ -452,7 +452,7 @@ test("parseVoiceSelftestOptions parses phone_call options and validates them", (
     "--session-channel",
     "phone_call",
     "--caller-number",
-    "+34669910242",
+    "+34600000101",
     "--call-direction",
     "outbound",
     "--owner-passphrase",
@@ -466,7 +466,7 @@ test("parseVoiceSelftestOptions parses phone_call options and validates them", (
     "/tmp/fixture-phone-tools.json",
   ]);
   expect(parsed.sessionChannel).toBe("phone_call");
-  expect(parsed.callerNumber).toBe("+34669910242");
+  expect(parsed.callerNumber).toBe("+34600000101");
   expect(parsed.callDirection).toBe("outbound");
   expect(parsed.ownerPassphrase).toBe("amber falcon");
   expect(parsed.ownerBypass).toBe(true);
@@ -478,8 +478,8 @@ test("parseVoiceSelftestOptions parses phone_call options and validates them", (
     'Unsupported --session-channel "sms"',
   );
   expect(() =>
-    parseVoiceSelftestOptions(["--say", "Hello", "--caller-number", "34669910242"]),
-  ).toThrow('Invalid --caller-number "34669910242"');
+    parseVoiceSelftestOptions(["--say", "Hello", "--caller-number", "34600000101"]),
+  ).toThrow('Invalid --caller-number "34600000101"');
   expect(() =>
     parseVoiceSelftestOptions(["--say", "Hello", "--caller-number", "+34 669 910 242"]),
   ).toThrow("Invalid --caller-number");
@@ -910,7 +910,7 @@ test("createFixturePublicWebVerifyBinding serves deterministic search results an
   const dir = await mkdtemp(join(tmpdir(), "overseer-selftest-web-"));
   try {
     const { fixture } = await loadFixtureFromDisk(dir);
-    const binding = createFixturePublicWebVerifyBinding(fixture, ["+34669910242"]);
+    const binding = createFixturePublicWebVerifyBinding(fixture, ["+34600000101"]);
     const call = { toolCallId: "web-1" };
 
     const search = await binding.invoke("public_web_search", { query: "dentist hours" }, call);
@@ -1009,7 +1009,7 @@ test("phone tools telemetry records every event kind and scrubs passphrases befo
         section: "Needs review",
         entry: "Follow up about Amber Falcon",
         caller: "Marta",
-        phoneNumber: "+34669910242",
+        phoneNumber: "+34600000101",
       },
       call,
     );

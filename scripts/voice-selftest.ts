@@ -48,7 +48,7 @@
  *   --no-record            do not record the call (by default OpenAI stores the call for 30
  *                          days and its audio is saved next to the report as recording.m4a)
  *   --session-channel <c>  optional session channel: standard (default) or phone_call
- *   --caller-number <e164> optional E.164 caller ID hint for phone_call evals (e.g. +34669910242)
+ *   --caller-number <e164> optional E.164 caller ID hint for phone_call evals (e.g. +34600000101)
  *   --call-direction <dir> optional phone_call direction: inbound (default) or outbound
  *   --owner-passphrase <s> optional spoken passphrase seeded into the disposable daemon's encrypted
  *                          PhoneLinePassphraseStore (never logged to daemon.log, report.json, or stdout)
@@ -245,7 +245,7 @@ export function parseVoiceSelftestOptions(argv: string[]): VoiceSelftestOptions 
     const parsed = e164PhoneNumberSchema.safeParse(rawCaller);
     if (!parsed.success) {
       throw new Error(
-        `Invalid --caller-number "${rawCaller}". Expected strict E.164 (e.g. +34669910242)`,
+        `Invalid --caller-number "${rawCaller}". Expected strict E.164 (e.g. +34600000101)`,
       );
     }
     callerNumber = parsed.data;
@@ -1851,7 +1851,8 @@ export async function placeCall(
       };
     }
 
-    if (selected.ownerBypass) {
+    const enrollCallerAsOwner = Boolean(selected.ownerPassphrase && selected.callerNumber);
+    if (selected.ownerBypass || enrollCallerAsOwner) {
       const phoneRes = await fetch(`http://127.0.0.1:${controlPort}/v1/settings/phone-line`, {
         headers: controlHeaders,
       });
@@ -1860,13 +1861,18 @@ export async function placeCall(
       }
       const currentPhone = (await phoneRes.json()) as PhoneLineSettings;
       const { revision: phoneRevision, hasOwnerPassphrase: _ignored, ...restPhone } = currentPhone;
+      const ownerPhoneNumbers =
+        enrollCallerAsOwner && selected.callerNumber
+          ? [...new Set([...restPhone.ownerPhoneNumbers, selected.callerNumber])]
+          : restPhone.ownerPhoneNumbers;
       const putPhoneRes = await fetch(`http://127.0.0.1:${controlPort}/v1/settings/phone-line`, {
         method: "PUT",
         headers: controlHeaders,
         body: JSON.stringify({
           expectedRevision: phoneRevision,
           ...restPhone,
-          ownerNumberTestBypass: true,
+          ownerPhoneNumbers,
+          ...(selected.ownerBypass ? { ownerNumberTestBypass: true } : {}),
         }),
       });
       if (!putPhoneRes.ok) {
