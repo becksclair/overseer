@@ -22,16 +22,20 @@ import {
 } from "../apps/control/src/phone-selftest-fixture.ts";
 import {
   analyzeRecording,
+  buildPartnerOfferExpression,
   DEFAULT_PARTNER_VOICES,
   fromLocalDriver,
   mixToMono,
+  PARTNER_AUDIO_PROFILES,
   parseVoiceSelftestOptions,
   partnerSessionPayload,
   placeCall,
   pocketVoice,
   redactSecretFromReport,
   resolveOutboundBrief,
+  resolvePartnerAudioConfig,
   trimPauses,
+  type PartnerAudioProfile,
 } from "./voice-selftest.ts";
 
 /** A stereo 24 kHz WAV with a tone on each channel during the given spans. */
@@ -92,13 +96,26 @@ test("measures when each side spoke and how soon the assistant answered", () => 
   expect(analysis.responseDelaysMs).toEqual([700]);
 });
 
-test("mixes both voices into one channel", () => {
-  const mono = mixToMono(recording(2_000, [[0, 400]], [[1_200, 2_000]]));
+test("mixes both voices into one channel and applies optional assistant output gain", () => {
+  const stereo = recording(2_000, [[0, 400]], [[1_200, 2_000]]);
+  const mono = mixToMono(stereo);
   // One channel now carries both spans, so the analysis hears speech in each.
   expect(analyzeRecording(mono).user).toEqual([
     { startMs: 0, endMs: 400 },
     { startMs: 1_200, endMs: 2_000 },
   ]);
+  const boosted = mixToMono(stereo, { rightGainDb: 5.5 });
+  const viewPlain = new DataView(mono.buffer, mono.byteOffset, mono.byteLength);
+  const viewBoosted = new DataView(boosted.buffer, boosted.byteOffset, boosted.byteLength);
+  // Channel 0 (user) at 100 ms stays unchanged; channel 1 (assistant) at 1500 ms is boosted ~+5.5 dB.
+  const userIdx = 44 + 2_401 * 2;
+  const assistantIdx = 44 + 36_001 * 2;
+  expect(Math.abs(viewBoosted.getInt16(userIdx, true))).toBe(
+    Math.abs(viewPlain.getInt16(userIdx, true)),
+  );
+  expect(Math.abs(viewBoosted.getInt16(assistantIdx, true))).toBeGreaterThan(
+    Math.abs(viewPlain.getInt16(assistantIdx, true)) * 1.7,
+  );
 });
 
 const speechMs = (wav: Uint8Array) =>
@@ -274,8 +291,158 @@ test("parseVoiceSelftestOptions preserves backward compatibility for --say, --co
     voice: "willow",
     name: "Dani",
     seconds: 45,
+    audio: { profile: "clean", noiseLevel: 0, glitchRate: 0, seed: 1337 },
   });
   expect(partner.partnerLang).toBe("es-ES");
+});
+
+test("parseVoiceSelftestOptions parses partner audio impairment flags", () => {
+  const defaults = parseVoiceSelftestOptions(["--partner", "scene.md"]);
+  expect(defaults.partner?.audio).toEqual({
+    profile: "clean",
+    noiseLevel: 0,
+    glitchRate: 0,
+    seed: 1337,
+  });
+
+  const configured = parseVoiceSelftestOptions([
+    "--partner",
+    "scene.md",
+    "--partner-audio-profile",
+    "restaurant",
+    "--partner-noise-level",
+    "0.7",
+    "--partner-glitch-rate",
+    "0.25",
+    "--partner-audio-seed",
+    "4242",
+  ]);
+  expect(configured.partner?.audio).toEqual({
+    profile: "restaurant",
+    noiseLevel: 0.7,
+    glitchRate: 0.25,
+    seed: 4242,
+  });
+
+  const profileDefault = parseVoiceSelftestOptions([
+    "--partner",
+    "scene.md",
+    "--partner-audio-profile",
+    "street",
+  ]);
+  expect(profileDefault.partner?.audio.profile).toBe("street");
+  expect(profileDefault.partner?.audio.noiseLevel).toBe(
+    resolvePartnerAudioConfig({ profile: "street" }).noiseLevel,
+  );
+  expect(profileDefault.partner?.audio.glitchRate).toBe(
+    resolvePartnerAudioConfig({ profile: "street" }).glitchRate,
+  );
+  expect(profileDefault.partner?.audio.seed).toBe(1337);
+
+  expect(() =>
+    parseVoiceSelftestOptions(["--partner", "scene.md", "--partner-audio-profile", "karaoke"]),
+  ).toThrow('Unsupported --partner-audio-profile "karaoke"');
+  for (const bad of ["-0.1", "1.1", "abc", "NaN", ""]) {
+    expect(() =>
+      parseVoiceSelftestOptions(["--partner", "scene.md", "--partner-glitch-rate", bad]),
+    ).toThrow("--partner-glitch-rate needs a number between 0 and 1");
+    expect(() =>
+      parseVoiceSelftestOptions(["--partner", "scene.md", "--partner-noise-level", bad]),
+    ).toThrow("--partner-noise-level needs a number between 0 and 1");
+  }
+  for (const bad of ["-1", "1.5", "abc", "NaN", ""]) {
+    expect(() =>
+      parseVoiceSelftestOptions(["--partner", "scene.md", "--partner-audio-seed", bad]),
+    ).toThrow("--partner-audio-seed needs a non-negative integer");
+  }
+});
+
+test("resolvePartnerAudioConfig returns tuned defaults for every profile and merges overrides", () => {
+  expect(PARTNER_AUDIO_PROFILES).toEqual([
+    "clean",
+    "restaurant",
+    "workshop",
+    "street",
+    "callcenter",
+    "kitchen",
+    "commute",
+  ]);
+  expect(resolvePartnerAudioConfig()).toEqual({
+    profile: "clean",
+    noiseLevel: 0,
+    glitchRate: 0,
+    seed: 1337,
+  });
+  expect(resolvePartnerAudioConfig({ profile: "clean" }).noiseLevel).toBe(0);
+  expect(resolvePartnerAudioConfig({ profile: "clean" }).glitchRate).toBe(0);
+  for (const profile of PARTNER_AUDIO_PROFILES.filter(
+    (name): name is Exclude<PartnerAudioProfile, "clean"> => name !== "clean",
+  )) {
+    const resolved = resolvePartnerAudioConfig({ profile });
+    expect(resolved.profile).toBe(profile);
+    expect(resolved.noiseLevel).toBeGreaterThanOrEqual(0.7);
+    expect(resolved.noiseLevel).toBeLessThanOrEqual(0.95);
+    expect(resolved.glitchRate).toBeGreaterThanOrEqual(0.4);
+    expect(resolved.glitchRate).toBeLessThanOrEqual(0.7);
+    expect(resolved.seed).toBe(1337);
+  }
+  expect(
+    resolvePartnerAudioConfig({
+      profile: "kitchen",
+      noiseLevel: 0.3,
+      glitchRate: 0.8,
+      seed: 99,
+    }),
+  ).toEqual({ profile: "kitchen", noiseLevel: 0.3, glitchRate: 0.8, seed: 99 });
+  const kitchen = resolvePartnerAudioConfig({ profile: "kitchen" });
+  expect(resolvePartnerAudioConfig({ profile: "kitchen", noiseLevel: 0.3, seed: 99 })).toEqual({
+    profile: "kitchen",
+    noiseLevel: 0.3,
+    glitchRate: kitchen.glitchRate,
+    seed: 99,
+  });
+});
+
+test("buildPartnerOfferExpression keeps clean passthrough and embeds the DSP graph for noisy profiles", () => {
+  const clean = buildPartnerOfferExpression();
+  const explicitClean = buildPartnerOfferExpression(
+    resolvePartnerAudioConfig({ profile: "clean" }),
+  );
+  expect(clean).toBe(explicitClean);
+  expect(clean).toContain(
+    'peer.addEventListener("track", (event) => mic.join(event.streams[0] ?? new MediaStream([event.track])));',
+  );
+  expect(clean).not.toContain("AudioContext");
+  expect(clean).not.toContain("__partnerAudioCleanup");
+  expect(() => new Function(clean)).not.toThrow();
+
+  for (const profile of PARTNER_AUDIO_PROFILES.filter((name) => name !== "clean")) {
+    const config = resolvePartnerAudioConfig({ profile, seed: 4242 });
+    const expression = buildPartnerOfferExpression(config);
+    expect(() => new Function(expression)).not.toThrow();
+    expect(expression).toContain('"profile":"' + profile + '"');
+    expect(expression).toContain('"seed":4242');
+    expect(expression).toContain('"noiseLevel":' + config.noiseLevel);
+    expect(expression).toContain('"glitchRate":' + config.glitchRate);
+    expect(expression).toContain("window.__partnerAudioCleanup");
+    expect(expression).toContain("new AudioContext()");
+    expect(expression).toContain("rawEl.srcObject = incomingStream");
+    expect(expression).toContain("createMediaStreamDestination");
+    expect(expression).toContain("createDynamicsCompressor");
+    expect(expression).toContain("createBiquadFilter");
+    expect(expression).toContain("createWaveShaper");
+    expect(expression).toContain("createScriptProcessor");
+    expect(expression).toContain("createAnalyser");
+    expect(expression).toContain("mulberry32");
+    expect(expression).toContain("mic.join(dest.stream)");
+    expect(expression).toContain("mixBus.connect(micShaper)");
+    expect(expression).toContain("micShaper.connect(agcCompressor)");
+    expect(expression).toContain("log1pMu");
+    expect(expression).toContain("freezeBuf");
+    expect(expression).toContain("codec.onaudioprocess = null");
+    expect(expression).toContain("ambientSource.loop = true");
+    expect(expression).toContain("window.__partnerAudioCleanup?.();");
+  }
 });
 
 test("parseVoiceSelftestOptions parses phone_call options and validates them", () => {
