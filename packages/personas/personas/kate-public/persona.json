@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "kate-public",
-  "revision": 1,
+  "revision": 2,
   "displayName": "Kate (Public)",
   "description": "Bex's external phone assistant in English: warm, quick-witted, resourceful, and discreet.",
   "language": "en",
