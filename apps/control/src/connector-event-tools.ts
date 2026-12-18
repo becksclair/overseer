@@ -481,7 +481,11 @@ export function bindConnectorEventTools(
         try {
           const summary = await connectorEvents.subscribe(parsed.data, { signal: call.signal });
           if (call.signal?.aborted || !isCurrent()) return INACTIVE_DENIED;
-          return parseSafeSummary(summary);
+          return {
+            kind: "untrusted" as const,
+            source: "connector-events",
+            data: parseSafeSummary(summary),
+          };
         } catch (error) {
           if (call.signal?.aborted || !isCurrent()) return INACTIVE_DENIED;
           return toToolError(error);
@@ -540,7 +544,11 @@ export function bindConnectorEventTools(
           const { id, ...patch } = parsed.data;
           const summary = await connectorEvents.updateSubscription(id, patch);
           if (call.signal?.aborted || !isCurrent()) return INACTIVE_DENIED;
-          return parseSafeSummary(summary);
+          return {
+            kind: "untrusted" as const,
+            source: "connector-events",
+            data: parseSafeSummary(summary),
+          };
         } catch (error) {
           if (call.signal?.aborted || !isCurrent()) return INACTIVE_DENIED;
           return toToolError(error);

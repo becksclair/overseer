@@ -551,14 +551,15 @@ test("all 5 tools happy paths, filtering, strict Zod validation, JSON Schema con
     expect(filteredList.data.catalogs[0]!.plugin).toBe("slack");
     expect(filteredList.data.catalogs[0]!.server).toBe("events");
 
-    // 3. subscribe_connector_event on a fresh clean allow_low_risk turn succeeds without approval card.
-    const cleanMutationBinding = h.service.bindOperatorTools(
+    // 3. subscribe_connector_event on a fresh clean allow_low_risk turn succeeds without approval card
+    // and returns an untrusted summary envelope (because remoteSubscriptionId / lastError are remote-controlled).
+    const cleanSubscribeBinding = h.service.bindOperatorTools(
       h.scope,
       "user",
       Promise.resolve(true),
       () => true,
     )!;
-    const created = (await cleanMutationBinding.invoke(
+    const createdResult = (await cleanSubscribeBinding.invoke(
       SUBSCRIBE_CONNECTOR_EVENT_TOOL_NAME,
       {
         plugin: "whatsapp",
@@ -571,7 +572,10 @@ test("all 5 tools happy paths, filtering, strict Zod validation, JSON Schema con
         ttlMs: 3_600_000,
       },
       { toolCallId: "t4" },
-    )) as ConnectorEventSubscriptionSummary;
+    )) as { kind: "untrusted"; source: string; data: ConnectorEventSubscriptionSummary };
+    expect(createdResult.kind).toBe("untrusted");
+    expect(createdResult.source).toBe("connector-events");
+    const created = createdResult.data;
     expect(created.plugin).toBe("whatsapp");
     expect(created.server).toBe("connector");
     expect(created.eventName).toBe("whatsapp.chat_activity");
@@ -585,7 +589,7 @@ test("all 5 tools happy paths, filtering, strict Zod validation, JSON Schema con
     expect(stored.secret).toMatch(/^whsec_/);
     expect(stored.callbackToken.length).toBeGreaterThan(10);
     expect(stored.callbackUrl).toContain(stored.callbackToken);
-    assertNoSecretLeakage(created, stored);
+    assertNoSecretLeakage(createdResult, stored);
 
     // 4. list_connector_event_subscriptions returns safe summaries only (tagged untrusted) and supports filtering.
     const subsAll = (await binding.invoke(
@@ -616,8 +620,14 @@ test("all 5 tools happy paths, filtering, strict Zod validation, JSON Schema con
     )) as { kind: "untrusted"; data: { subscriptions: ConnectorEventSubscriptionSummary[] } };
     expect(subsSlack.data.subscriptions).toEqual([]);
 
-    // 5. update_connector_event_subscription pauses, updates preferences, clears instructions, and resumes on clean turn.
-    const paused = (await cleanMutationBinding.invoke(
+    // 5. update_connector_event_subscription pauses, updates preferences, clears instructions, and resumes on clean turns.
+    const cleanPauseBinding = h.service.bindOperatorTools(
+      h.scope,
+      "user",
+      Promise.resolve(true),
+      () => true,
+    )!;
+    const pausedResult = (await cleanPauseBinding.invoke(
       UPDATE_CONNECTOR_EVENT_SUBSCRIPTION_TOOL_NAME,
       {
         id: created.id,
@@ -627,23 +637,40 @@ test("all 5 tools happy paths, filtering, strict Zod validation, JSON Schema con
         instructions: null,
       },
       { toolCallId: "t7" },
-    )) as ConnectorEventSubscriptionSummary;
+    )) as { kind: "untrusted"; source: string; data: ConnectorEventSubscriptionSummary };
+    expect(pausedResult.kind).toBe("untrusted");
+    expect(pausedResult.source).toBe("connector-events");
+    const paused = pausedResult.data;
     expect(paused.state).toBe("paused");
     expect(paused.hydrationMode).toBe("pointer_only");
     expect(paused.deliveryAction).toBe("badge");
     expect(paused.instructions).toBeNull();
-    assertNoSecretLeakage(paused, stored);
+    assertNoSecretLeakage(pausedResult, stored);
 
-    const resumed = (await cleanMutationBinding.invoke(
+    const cleanResumeBinding = h.service.bindOperatorTools(
+      h.scope,
+      "user",
+      Promise.resolve(true),
+      () => true,
+    )!;
+    const resumedResult = (await cleanResumeBinding.invoke(
       UPDATE_CONNECTOR_EVENT_SUBSCRIPTION_TOOL_NAME,
       { id: created.id, action: "resume" },
       { toolCallId: "t8" },
-    )) as ConnectorEventSubscriptionSummary;
-    expect(resumed.state).toBe("active");
-    assertNoSecretLeakage(resumed, stored);
+    )) as { kind: "untrusted"; source: string; data: ConnectorEventSubscriptionSummary };
+    expect(resumedResult.kind).toBe("untrusted");
+    expect(resumedResult.source).toBe("connector-events");
+    expect(resumedResult.data.state).toBe("active");
+    assertNoSecretLeakage(resumedResult, stored);
 
     // 6. Destructive unsubscribe_connector_event on allow_low_risk requires owner approval (matches evaluatePluginToolPermission).
-    const unsubPromise = cleanMutationBinding.invoke(
+    const cleanUnsubBinding = h.service.bindOperatorTools(
+      h.scope,
+      "user",
+      Promise.resolve(true),
+      () => true,
+    )!;
+    const unsubPromise = cleanUnsubBinding.invoke(
       UNSUBSCRIBE_CONNECTOR_EVENT_TOOL_NAME,
       { id: created.id },
       { toolCallId: "t9" },
@@ -887,7 +914,14 @@ test("ask tier requires native plugin_mcp_call owner approval; denial blocks mut
     const subCard2 = await h.waitForApprovalCard();
     expect(subCard2.args.destructive).toBe(false);
     await h.respondApproval(subCard2.approvalId, "approve", "cmd-approve-sub");
-    const created = (await approvedSubPromise) as ConnectorEventSubscriptionSummary;
+    const createdResult = (await approvedSubPromise) as {
+      kind: "untrusted";
+      source: string;
+      data: ConnectorEventSubscriptionSummary;
+    };
+    expect(createdResult.kind).toBe("untrusted");
+    expect(createdResult.source).toBe("connector-events");
+    const created = createdResult.data;
     expect(created.state).toBe("active");
     expect(h.ledger.connectorEvents.listSubscriptions()).toHaveLength(1);
 
@@ -901,8 +935,14 @@ test("ask tier requires native plugin_mcp_call owner approval; denial blocks mut
     expect(updateCard.args.mcpTool).toBe(UPDATE_CONNECTOR_EVENT_SUBSCRIPTION_TOOL_NAME);
     expect(updateCard.args.destructive).toBe(false);
     await h.respondApproval(updateCard.approvalId, "approve", "cmd-approve-update");
-    const updated = (await updatePromise) as ConnectorEventSubscriptionSummary;
-    expect(updated.state).toBe("paused");
+    const updatedResult = (await updatePromise) as {
+      kind: "untrusted";
+      source: string;
+      data: ConnectorEventSubscriptionSummary;
+    };
+    expect(updatedResult.kind).toBe("untrusted");
+    expect(updatedResult.source).toBe("connector-events");
+    expect(updatedResult.data.state).toBe("paused");
 
     // 5. Unsubscribe requires destructive approval under ask tier.
     const unsubDenyPromise = binding.invoke(
@@ -1021,14 +1061,15 @@ test("full_access clean turn allows list -> subscribe without approval, while ta
   });
 
   try {
-    // Turn 1: CLEAN full_access turn: direct subscribe_connector_event succeeds without approval!
+    // Turn 1: CLEAN full_access turn: direct subscribe_connector_event succeeds without approval,
+    // and its untrusted summary latches turnTainted so a follow-up mutation in the same turn requires approval!
     const cleanTurn = h.service.bindOperatorTools(
       h.scope,
       "user",
       Promise.resolve(true),
       () => true,
     )!;
-    const cleanSub = (await cleanTurn.invoke(
+    const cleanSubResult = (await cleanTurn.invoke(
       SUBSCRIBE_CONNECTOR_EVENT_TOOL_NAME,
       {
         plugin: "whatsapp",
@@ -1037,9 +1078,55 @@ test("full_access clean turn allows list -> subscribe without approval, while ta
         arguments: { chat_id: "clean-chat" },
       },
       { toolCallId: "c1" },
-    )) as ConnectorEventSubscriptionSummary;
+    )) as { kind: "untrusted"; source: string; data: ConnectorEventSubscriptionSummary };
+    expect(cleanSubResult.kind).toBe("untrusted");
+    expect(cleanSubResult.source).toBe("connector-events");
+    const cleanSub = cleanSubResult.data;
     expect(cleanSub.state).toBe("active");
     expect(h.frames.filter((f) => f.type === "action.approval" && f.approval)).toHaveLength(0);
+
+    const postSubUpdatePromise = cleanTurn.invoke(
+      UPDATE_CONNECTOR_EVENT_SUBSCRIPTION_TOOL_NAME,
+      { id: cleanSub.id, deliveryAction: "badge" },
+      { toolCallId: "c1b" },
+    );
+    const postSubCard = await h.waitForApprovalCard();
+    expect(postSubCard.reason).toContain("untrusted content");
+    expect(postSubCard.args.mcpTool).toBe(UPDATE_CONNECTOR_EVENT_SUBSCRIPTION_TOOL_NAME);
+    await h.respondApproval(postSubCard.approvalId, "deny", "cmd-post-sub-taint-deny");
+    expect(await postSubUpdatePromise).toMatchObject({ kind: "denied" });
+
+    // Turn 1A: CLEAN full_access update_connector_event_subscription also returns untrusted summary
+    // and latches turnTainted for any subsequent mutation in the same turn.
+    const cleanUpdateTurn = h.service.bindOperatorTools(
+      h.scope,
+      "user",
+      Promise.resolve(true),
+      () => true,
+    )!;
+    const cleanUpdateResult = (await cleanUpdateTurn.invoke(
+      UPDATE_CONNECTOR_EVENT_SUBSCRIPTION_TOOL_NAME,
+      { id: cleanSub.id, deliveryAction: "badge" },
+      { toolCallId: "c1c" },
+    )) as { kind: "untrusted"; source: string; data: ConnectorEventSubscriptionSummary };
+    expect(cleanUpdateResult.kind).toBe("untrusted");
+    expect(cleanUpdateResult.source).toBe("connector-events");
+    expect(cleanUpdateResult.data.deliveryAction).toBe("badge");
+
+    const postUpdateSubPromise = cleanUpdateTurn.invoke(
+      SUBSCRIBE_CONNECTOR_EVENT_TOOL_NAME,
+      {
+        plugin: "whatsapp",
+        server: "connector",
+        eventName: "whatsapp.send_failed",
+      },
+      { toolCallId: "c1d" },
+    );
+    const postUpdateCard = await h.waitForApprovalCard();
+    expect(postUpdateCard.reason).toContain("untrusted content");
+    expect(postUpdateCard.args.mcpTool).toBe(SUBSCRIBE_CONNECTOR_EVENT_TOOL_NAME);
+    await h.respondApproval(postUpdateCard.approvalId, "deny", "cmd-post-update-taint-deny");
+    expect(await postUpdateSubPromise).toMatchObject({ kind: "denied" });
 
     // Turn 1B: list_connector_events returns untrusted remote MCP metadata and taints the turn.
     const listTaintedTurn = h.service.bindOperatorTools(
@@ -1108,9 +1195,14 @@ test("full_access clean turn allows list -> subscribe without approval, while ta
     const pUpdateCard = await h.waitForApprovalCard();
     expect(pUpdateCard.args.mcpTool).toBe(UPDATE_CONNECTOR_EVENT_SUBSCRIPTION_TOOL_NAME);
     await h.respondApproval(pUpdateCard.approvalId, "approve", "cmd-taint-portable-approve");
-    expect(((await taintedUpdatePromise) as ConnectorEventSubscriptionSummary).state).toBe(
-      "paused",
-    );
+    const taintedUpdateResult = (await taintedUpdatePromise) as {
+      kind: "untrusted";
+      source: string;
+      data: ConnectorEventSubscriptionSummary;
+    };
+    expect(taintedUpdateResult.kind).toBe("untrusted");
+    expect(taintedUpdateResult.source).toBe("connector-events");
+    expect(taintedUpdateResult.data.state).toBe("paused");
 
     // Turn 3: TAINTED by hindsight memory_recall -> forces owner approval on full_access.
     const memoryTaintedTurn = h.service.bindOperatorTools(
@@ -1593,7 +1685,14 @@ test("R1 security hardening: DeferredToolRegistry tool_search taint, mid-approva
     await h.respondApproval(card.approvalId, "approve", "cmd-deferred-tainted-approve");
 
     // S4: Oversized remoteSubscriptionId (> 256 chars) is clamped cleanly without throwing ZodError.
-    const sub = (await taintedSubPromise) as ConnectorEventSubscriptionSummary;
+    const subResult = (await taintedSubPromise) as {
+      kind: "untrusted";
+      source: string;
+      data: ConnectorEventSubscriptionSummary;
+    };
+    expect(subResult.kind).toBe("untrusted");
+    expect(subResult.source).toBe("connector-events");
+    const sub = subResult.data;
     expect(sub.state).toBe("active");
     expect(sub.remoteSubscriptionId).toBe(oversizedRemoteId.slice(0, 256));
 
