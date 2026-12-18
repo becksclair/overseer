@@ -106,12 +106,21 @@ describe("Desktop live phone-call UI wiring", () => {
     expect(app).toContain("mountPhoneCallPanel");
   });
 
-  it("anchors the live phone-call card below the topbar with top clearance and bounded vertical scrolling", () => {
+  it("anchors the live phone-call card below the topbar and compacts the stage to prevent outer scrolling", () => {
     const css = readFileSync(resolve(desktopRoot, "src/ambient-app.css"), "utf8");
 
     expect(css).toContain("#phone-call-panel-root:empty");
     expect(css).toMatch(
-      /\.voice-stage:has\(#phone-call-panel-root:not\(:empty\)\)\s*\{[^}]*align-content:\s*start;[^}]*overflow-y:\s*auto;[^}]*padding:\s*1rem\s+max\(/s,
+      /\.voice-stage:has\(#phone-call-panel-root:not\(:empty\)\)\s*\{[^}]*align-content:\s*start;[^}]*overflow-y:\s*auto;[^}]*scrollbar-width:\s*none;[^}]*padding:\s*0\.4rem\s+max\(/s,
+    );
+    expect(css).toContain(
+      ".voice-stage:has(#phone-call-panel-root:not(:empty))::-webkit-scrollbar",
+    );
+    expect(css).toContain(
+      ".voice-stage:has(#phone-call-panel-root:not(:empty)) .phone-call-panel__transcript",
+    );
+    expect(css).toMatch(
+      /\.voice-stage:has\(#phone-call-panel-root:not\(:empty\)\)\s+#orb-host\s+\.voice-orb\s*\{[^}]*--voice-orb-size:\s*144px\s*!important;/s,
     );
     expect(css).toMatch(/\.voice-stage\s*\{[^}]*align-content:\s*safe center;/s);
   });
