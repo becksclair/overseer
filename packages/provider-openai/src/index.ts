@@ -521,6 +521,8 @@ export type LiveGatewayOptions = {
   onRecording?: (recording: {
     voiceSessionId: string;
     providerSessionId: string;
+    /** Monotonic session start epoch ms (strictly ordered across hot-swap segments). */
+    startedAt: number;
     wav: Uint8Array;
   }) => void;
   onError?: (error: unknown) => void;
@@ -670,6 +672,8 @@ type OpenTurn = {
   analysis?: true;
   /** True when Analysis Mode exited with `forget: true` while this turn was still open. */
   analysisForgotten?: true;
+  /** True once a silent Analysis Mode restraint note was sent for this open user turn. */
+  analysisSilentThinkingSent?: true;
 };
 /** What was judged of a turn before it ended. It counts only if nothing was said since. */
 type Glance = {
@@ -696,6 +700,7 @@ type PreAnalysisSnapshot = {
 type ActiveCall = {
   voiceSessionId: string;
   providerSessionId: string;
+  startedAt: number;
   mobile: boolean;
   /** Session channel (`phone_call` for SkyPhone calls, `standard` otherwise). */
   sessionChannel: "standard" | "phone_call";
@@ -1458,6 +1463,7 @@ export class OpenAiLiveGateway {
       call = {
         voiceSessionId: input.voiceSessionId,
         providerSessionId,
+        startedAt: Math.max(Date.now(), (swapFrom?.startedAt ?? 0) + 1),
         sessionChannel: effectiveSessionChannel,
         recordCall,
         locale,
@@ -2474,6 +2480,17 @@ export class OpenAiLiveGateway {
       else if (turn.delegationId) (turn.folded ??= []).push(orphan.delegationId);
       else turn.delegationId = orphan.delegationId;
     }
+    if (role === "user" && call.analysis && !turn.analysisSilentThinkingSent) {
+      const priorAddress = this.hasFreshAddress(call, turn.startedAt);
+      const pendingExit = analysisModePhrase(turn.text, call.assistantName, { priorAddress });
+      if (
+        turn.delegationId !== undefined ||
+        (pendingExit?.kind === "exit" && !pendingExit.forget) ||
+        isAnalysisExitPrefix(turn.text, call.assistantName, { priorAddress })
+      ) {
+        this.noteAnalysisSilentPending(call, turn, turn.delegationId);
+      }
+    }
     this.armTurn(call, role, turn);
   }
 
@@ -2865,14 +2882,7 @@ export class OpenAiLiveGateway {
       call.ordinary?.privateContext();
       call.ordinary?.discard();
       for (const id of turn.folded ?? []) this.tell(call, id, openAiPrompts(call.locale).folded);
-      if (!turn.delegationId) {
-        this.append(
-          call,
-          "thinking",
-          undefined,
-          openAiPrompts(call.locale).analysisMode.pendingThinking,
-        );
-      }
+      this.noteAnalysisSilentPending(call, turn, turn.delegationId);
       const querySeq = (call.analysisQuerySeq = (call.analysisQuerySeq ?? 0) + 1);
       void this.routeAnalysisQuestion(call, text, querySeq, turn.delegationId);
       return;
@@ -3015,14 +3025,18 @@ export class OpenAiLiveGateway {
     if (this.awaitingDesktopOnset(call))
       return this.tell(call, delegationId, openAiPrompts(call.locale).desktopRetired);
     if (call.standby) this.setStandby(call, false, eventId);
-    call.ackDueUntil = Date.now() + this.timing.ackWindowMs;
+    if (!call.analysis) call.ackDueUntil = Date.now() + this.timing.ackWindowMs;
     const speaking = call.open.user;
     const speech = call.desktopSpeech;
     if (speech && !speech.finished && (!speech.resumedAt || speech.endedAt !== undefined))
       speech.handedOff = true;
     if (speaking) {
+      const firstDelegation = !speaking.delegationId;
       if (speaking.delegationId) (speaking.folded ??= []).push(delegationId);
       else speaking.delegationId = delegationId;
+      if (call.analysis && firstDelegation) {
+        this.noteAnalysisSilentPending(call, speaking, delegationId);
+      }
       // An ID supplies no words. It can only bring the end of an enabled desktop turn closer,
       // and only once the microphone has closed.
       const sooner = Date.now() + this.userQuietMs(call, speaking);
@@ -5559,6 +5573,27 @@ export class OpenAiLiveGateway {
     return true;
   }
 
+  /** Remind Live silently once per open Analysis Mode turn to stay quiet while waiting or pausing on exit. */
+  private noteAnalysisSilentPending(
+    call: ActiveCall,
+    turn: OpenTurn,
+    delegationId: string | undefined,
+  ): void {
+    if (turn.analysisSilentThinkingSent) return;
+    if (
+      this.append(
+        call,
+        "thinking",
+        delegationId,
+        openAiPrompts(call.locale).analysisMode.pendingThinking,
+        false,
+        true,
+      )
+    ) {
+      turn.analysisSilentThinkingSent = true;
+    }
+  }
+
   private async routeAnalysisQuestion(
     call: ActiveCall,
     text: string,
@@ -6375,6 +6410,7 @@ export class OpenAiLiveGateway {
         this.opts.onRecording?.({
           voiceSessionId: call.voiceSessionId,
           providerSessionId: call.providerSessionId,
+          startedAt: call.startedAt,
           wav: new Uint8Array(await response.arrayBuffer()),
         });
         return;

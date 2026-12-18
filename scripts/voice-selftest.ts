@@ -585,6 +585,98 @@ export function analyzeRecording(wav: Uint8Array) {
   return { durationMs: frames * 20, user, assistant, responseDelaysMs };
 }
 
+const recordingSegmentEpoch = (name: string): number => {
+  const match = /-(\d+)\.wav$/u.exec(name);
+  return match ? Number(match[1]) : Number.POSITIVE_INFINITY;
+};
+
+/** Order call recording segments chronologically by trailing `-<epochMs>.wav` timestamp. */
+export function sortRecordingSegmentPaths(paths: readonly string[]): string[] {
+  return paths.toSorted((a, b) => {
+    const ea = recordingSegmentEpoch(a);
+    const eb = recordingSegmentEpoch(b);
+    return ea !== eb ? ea - eb : a.localeCompare(b);
+  });
+}
+
+/** Count how many OpenAI Live sessions started during the call (hot-swaps emit one each). */
+export function countExpectedRecordingSegments(voiceEvents: unknown): number {
+  if (!Array.isArray(voiceEvents)) return 1;
+  const started = voiceEvents.filter(
+    (event) =>
+      typeof event === "object" &&
+      event !== null &&
+      (event as { type?: unknown }).type === "session.started",
+  ).length;
+  return Math.max(1, started);
+}
+
+/** Concatenate 16-bit PCM WAV segments into one WAV with a short silence gap between swaps. */
+export function concatStereoWavs(segments: readonly Uint8Array[], gapMs = 240): Uint8Array {
+  if (segments.length === 0) throw new Error("concatStereoWavs requires at least one WAV segment");
+  if (segments.length === 1) return segments[0]!;
+  type Parsed = { wav: Uint8Array; channels: number; rate: number; pcm: Uint8Array };
+  const parsed: Parsed[] = [];
+  for (const wav of segments) {
+    if (wav.byteLength < 44) continue;
+    const view = new DataView(wav.buffer, wav.byteOffset, wav.byteLength);
+    let offset = 12;
+    let channels = 2;
+    let rate = 24_000;
+    let dataStart = -1;
+    let dataBytes = 0;
+    while (offset + 8 <= wav.byteLength) {
+      const id = String.fromCharCode(...wav.subarray(offset, offset + 4));
+      const size = view.getUint32(offset + 4, true);
+      if (id === "fmt " && offset + 16 <= wav.byteLength) {
+        channels = view.getUint16(offset + 10, true);
+        rate = view.getUint32(offset + 12, true);
+      } else if (id === "data") {
+        dataStart = offset + 8;
+        dataBytes = Math.min(size, wav.byteLength - dataStart);
+        break;
+      }
+      offset += 8 + size + (size % 2);
+    }
+    if (dataStart < 0 || channels < 1 || rate < 1) continue;
+    const frameBytes = channels * 2;
+    const aligned = Math.floor(dataBytes / frameBytes) * frameBytes;
+    if (aligned <= 0) continue;
+    parsed.push({ wav, channels, rate, pcm: wav.subarray(dataStart, dataStart + aligned) });
+  }
+  if (parsed.length === 0) return segments[0]!;
+  const { channels, rate } = parsed[0]!;
+  const compatible = parsed.filter((item) => item.channels === channels && item.rate === rate);
+  if (compatible.length === 1) return compatible[0]!.wav;
+  const frameBytes = channels * 2;
+  const gapBytes = Math.max(0, Math.round((rate * gapMs) / 1_000)) * frameBytes;
+  const totalPcmBytes =
+    compatible.reduce((sum, item) => sum + item.pcm.byteLength, 0) +
+    gapBytes * (compatible.length - 1);
+  const out = new Uint8Array(44 + totalPcmBytes);
+  const view = new DataView(out.buffer);
+  out.set(new TextEncoder().encode("RIFF"), 0);
+  view.setUint32(4, 36 + totalPcmBytes, true);
+  out.set(new TextEncoder().encode("WAVEfmt "), 8);
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, channels, true);
+  view.setUint32(24, rate, true);
+  view.setUint32(28, rate * frameBytes, true);
+  view.setUint16(32, frameBytes, true);
+  view.setUint16(34, 16, true);
+  out.set(new TextEncoder().encode("data"), 36);
+  view.setUint32(40, totalPcmBytes, true);
+  let cursor = 44;
+  for (let index = 0; index < compatible.length; index += 1) {
+    const { pcm } = compatible[index]!;
+    out.set(pcm, cursor);
+    cursor += pcm.byteLength;
+    if (index + 1 < compatible.length) cursor += gapBytes;
+  }
+  return out;
+}
+
 /** Mix a stereo 16-bit WAV down to one channel, so both voices play in both ears. */
 export function mixToMono(wav: Uint8Array): Uint8Array {
   const view = new DataView(wav.buffer, wav.byteOffset, wav.byteLength);
@@ -1393,20 +1485,35 @@ export async function placeCall(
   // failed turn the operator may still be working, so give it longer to finish.
   await Bun.sleep(failure ? 25_000 : 8_000);
   if (selected.record && page) {
-    // The daemon saves the stereo recording (her on the left, the assistant on the right) a few
-    // seconds after hang-up; keep a small copy with both voices mixed that is easy to share.
-    const wav = await until(
-      "the call recording",
-      90_000,
-      async () => [...new Bun.Glob("*.wav").scanSync(evidence)][0],
-    ).catch(() => undefined);
-    if (wav) {
-      const stereo = await readFile(join(evidence, wav));
+    // The daemon saves one stereo WAV per OpenAI Live session (her on the left, the assistant on
+    // the right) a few seconds after each session closes; hot-swapped Analysis Mode calls produce
+    // multiple segments, so wait for all expected segments, order them chronologically, and stitch
+    // them into one continuous recording.
+    const expectedSegments = countExpectedRecordingSegments(report.voiceEvents);
+    const listWavs = () => sortRecordingSegmentPaths([...new Bun.Glob("*.wav").scanSync(evidence)]);
+    const wavs =
+      (await until("the call recording", 90_000, async () => {
+        const found = listWavs();
+        return found.length >= expectedSegments ? found : undefined;
+      }).catch(() => listWavs())) ?? [];
+    if (wavs.length > 0) {
+      const segmentPaths = wavs.map((file) => join(evidence, file));
+      const stereoSegments = await Promise.all(segmentPaths.map((file) => readFile(file)));
+      const stereo = concatStereoWavs(stereoSegments);
       const mono = join(scratch, "recording-mono.wav");
       await writeFile(mono, mixToMono(stereo));
       const recording = join(evidence, "recording.m4a");
       const converted = convertWavToM4a(mono, recording);
-      report.recording = converted ? recording : join(evidence, wav);
+      if (converted) {
+        report.recording = recording;
+      } else if (segmentPaths.length > 1) {
+        const stitchedWav = join(evidence, "recording.wav");
+        await writeFile(stitchedWav, stereo);
+        report.recording = stitchedWav;
+      } else {
+        report.recording = segmentPaths[0];
+      }
+      if (segmentPaths.length > 1) report.recordingSegments = segmentPaths;
       if (selected.conversePort !== undefined) {
         const tight = join(evidence, "recording-tight.m4a");
         await writeFile(mono, trimPauses(mixToMono(stereo), 700));
