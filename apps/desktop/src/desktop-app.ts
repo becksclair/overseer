@@ -3204,7 +3204,7 @@ const analysisSwapQueue = createAnalysisModeSwapQueue({
       installLiveSpeaking(oldEvents.channel);
     };
 
-    const maxAttempts = ctx.mode === "exit" ? 3 : 1;
+    const maxAttempts = ctx.mode === "exit" ? 3 : 2;
     let lastError: Error | undefined;
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
       if (attempt > 0) {

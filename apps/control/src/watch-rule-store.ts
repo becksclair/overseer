@@ -146,6 +146,7 @@ export class WatchRuleStore {
     unread: boolean,
     maxUnread: number,
     token?: string,
+    onCommit?: () => void,
   ): boolean {
     return this.database
       .transaction(() => {
@@ -190,6 +191,7 @@ export class WatchRuleStore {
             retainedAlert ? JSON.stringify(event) : null,
           );
         this.trimEvents(retainedAlert, maxUnread);
+        onCommit?.();
         return !coalesced;
       })
       .immediate();

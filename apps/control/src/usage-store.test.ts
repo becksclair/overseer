@@ -594,11 +594,11 @@ test("prices seconds-only voice ticks as active seconds and resolves Brain threa
 test("Ledger migrates to Schema v62 and exposes usage store", () => {
   const ledger = new Ledger(":memory:");
   try {
-    expect(SCHEMA_VERSION).toBe(62);
+    expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(62);
     const version = ledger.database
       .query<{ user_version: number }, []>("PRAGMA user_version")
       .get()?.user_version;
-    expect(version).toBe(62);
+    expect(version).toBe(SCHEMA_VERSION);
     const event = ledger.usage.recordLlmUsage({
       voiceSessionId: "sess-1",
       surface: "brain",

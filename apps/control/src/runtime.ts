@@ -4235,7 +4235,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     options.watchRules ??
     new WatchRulesBroker({
       store: new WatchRuleStore(ledger.database),
-      readOnlyConnectorLaneAvailable: Boolean(options.backgroundInstance),
+      readOnlyConnectorLaneAvailable: Boolean(
+        options.backgroundInstance || options.connectorEvents,
+      ),
       triageAmbiguous: options.triageWatchEvent,
       onError: (error) => options.onError?.(error),
       deliverNudge: (event) => {
@@ -8040,6 +8042,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     broadcastCallCostUpdated: service.broadcastCallCostUpdated,
     broadcastWorkGraphChanged: service.broadcastWorkGraphChanged,
     pendingApprovalNodes: service.pendingApprovalNodes,
+    watchRules,
     async close() {
       closing = true;
       unsubscribeWorkGraph?.();

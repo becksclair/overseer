@@ -2,7 +2,12 @@ import { UnauthorizedError } from "@modelcontextprotocol/sdk/client/auth.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { ToolListChangedNotificationSchema, type Tool } from "@modelcontextprotocol/sdk/types.js";
+import {
+  ErrorCode,
+  McpError,
+  ToolListChangedNotificationSchema,
+  type Tool,
+} from "@modelcontextprotocol/sdk/types.js";
 import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/cfworker";
 import { validateHeaderValue } from "node:http";
 import { z } from "zod";
@@ -19,6 +24,27 @@ import type {
   PluginStateStore,
 } from "./plugin-state-store.ts";
 import type { PortableMcpGrants } from "./portable-mcp-grants.ts";
+import {
+  attachStdioEventsCapabilitySniffer,
+  computeEventsRevision,
+  createMcpEventsFetch,
+  DEFAULT_EVENT_LIST_TIMEOUT_MS,
+  DEFAULT_EVENT_SUBSCRIBE_TIMEOUT_MS,
+  DEFAULT_EVENT_UNSUBSCRIBE_TIMEOUT_MS,
+  eventsSubscribeWireResultSchema,
+  eventsUnsubscribeResultSchema,
+  extractRpcReason,
+  fetchEventsCatalog,
+  normalizeSubscribeResult,
+  PortableMcpEventError,
+  scrubEventErrorText,
+  type PortableMcpEventCache,
+  type PortableMcpEventDescriptor,
+  type PortableMcpListEventsResult,
+  type PortableMcpSubscribeEventParams,
+  type PortableMcpSubscribeEventResult,
+  type PortableMcpUnsubscribeEventParams,
+} from "./portable-mcp-events.ts";
 import { createRuntimeOAuthProvider, PortableMcpAuthRequiredError } from "./portable-mcp-oauth.ts";
 import {
   fingerprint,
@@ -179,6 +205,16 @@ function awaitWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T
   });
 }
 
+export type {
+  PortableMcpEventCache,
+  PortableMcpEventDescriptor,
+  PortableMcpListEventsResult,
+  PortableMcpSubscribeEventParams,
+  PortableMcpSubscribeEventResult,
+  PortableMcpUnsubscribeEventParams,
+};
+export { PortableMcpEventError };
+
 type PooledConnection = {
   key: string;
   id: PortableMcpServerId;
@@ -187,6 +223,10 @@ type PooledConnection = {
   toolsRevision: string;
   tools: CachedMcpTool[];
   rawTools: Map<string, Tool>;
+  supportsEvents: boolean;
+  eventsLoaded: boolean;
+  eventsRevision?: string;
+  events: PortableMcpEventDescriptor[];
   client: Client;
   transport: StdioClientTransport | StreamableHTTPClientTransport;
   stagedCleanup?: () => Promise<void>;
@@ -236,6 +276,8 @@ export type PortableMcpPoolOptions = {
   secretPlane?: Pick<OnePasswordSecretPlane, "resolvePluginString">;
   /** Optional additional scrubber callback registered whenever a plugin secret is resolved. */
   protectSecret?: (secret: string) => void;
+  /** Optional cache hook for discovered MCP event catalogs (decoupled from SQLite storage). */
+  eventCache?: PortableMcpEventCache;
 };
 
 function extractToolText(result: { content?: unknown[]; structuredContent?: unknown }): string {
@@ -273,6 +315,7 @@ export class PortableMcpPool {
   readonly #fetchFn?: typeof fetch;
   readonly #secretPlane?: Pick<OnePasswordSecretPlane, "resolvePluginString">;
   readonly #protectSecret?: (secret: string) => void;
+  readonly #eventCache?: PortableMcpEventCache;
   readonly #connections = new Map<string, PooledConnection>();
   readonly #connecting = new Map<string, InFlightConnect>();
   readonly #allConnecting = new Set<Promise<PooledConnection>>();
@@ -293,6 +336,7 @@ export class PortableMcpPool {
     this.#fetchFn = options.fetchFn;
     this.#secretPlane = options.secretPlane;
     this.#protectSecret = options.protectSecret;
+    this.#eventCache = options.eventCache;
   }
 
   /** Read the cached model-visible tool catalog without opening a network or stdio connection. */
@@ -323,6 +367,411 @@ export class PortableMcpPool {
     return conn.tools;
   }
 
+  /** Read cached event descriptors for an enabled server without opening a connection. */
+  getCachedEvents(
+    id: PortableMcpServerId,
+  ): { eventsRevision: string; events: PortableMcpEventDescriptor[] } | undefined {
+    const grant = this.#grants.get(id);
+    if (!grant || grant.invalidated || !grant.toolsRevision) return undefined;
+    const existing = this.#connections.get(serverKey(id));
+    if (
+      existing &&
+      !existing.closed &&
+      existing.grantId === grant.id &&
+      existing.transportRevision === grant.transportRevision
+    ) {
+      if (existing.dirtyCatalog) return undefined;
+      if (existing.eventsLoaded && existing.eventsRevision !== undefined) {
+        return { eventsRevision: existing.eventsRevision, events: existing.events };
+      }
+      return undefined;
+    }
+    return this.#eventCache?.getCachedEvents(id.plugin, id.server);
+  }
+
+  /** Whether the server is known to support MCP events (from active connection or event cache). */
+  supportsEvents(id: PortableMcpServerId): boolean {
+    const grant = this.#grants.get(id);
+    if (!grant || grant.invalidated) return false;
+    const existing = this.#connections.get(serverKey(id));
+    if (
+      existing &&
+      !existing.closed &&
+      existing.grantId === grant.id &&
+      existing.transportRevision === grant.transportRevision
+    ) {
+      return existing.supportsEvents;
+    }
+    if (!grant.toolsRevision) return false;
+    const cached = this.#eventCache?.getCachedEvents(id.plugin, id.server);
+    return Boolean(cached && cached.events.length > 0);
+  }
+
+  /**
+   * Discover available MCP events on an enabled server, returning from cache when valid or
+   * connecting lazily. Treats JSON-RPC `-32601` (Method not found) as unsupported without throwing.
+   */
+  async listEvents(
+    id: PortableMcpServerId,
+    options: { refresh?: boolean; signal?: AbortSignal; timeoutMs?: number } = {},
+  ): Promise<PortableMcpListEventsResult> {
+    if (this.#closed) throw new PortableMcpError("The MCP pool is closed.");
+    if (options.signal?.aborted) {
+      throw new PortableMcpError("MCP events/list was aborted.");
+    }
+
+    if (!options.refresh) {
+      const grant = this.#grants.get(id);
+      if (grant && !grant.invalidated) {
+        const existing = this.#connections.get(serverKey(id));
+        const hasMatchingConnection = Boolean(
+          existing &&
+          !existing.closed &&
+          existing.grantId === grant.id &&
+          existing.transportRevision === grant.transportRevision,
+        );
+        if (hasMatchingConnection && existing) {
+          if (
+            !existing.dirtyCatalog &&
+            existing.eventsLoaded &&
+            existing.eventsRevision !== undefined
+          ) {
+            this.#touchIdleTimer(existing);
+            return {
+              events: existing.events,
+              eventsRevision: existing.eventsRevision,
+              supported: existing.supportsEvents,
+            };
+          }
+        } else if (grant.toolsRevision) {
+          const cached = this.#eventCache?.getCachedEvents(id.plugin, id.server);
+          if (cached) {
+            return {
+              events: cached.events,
+              eventsRevision: cached.eventsRevision,
+              supported: cached.events.length > 0,
+            };
+          }
+        }
+      }
+    }
+
+    const conn = await this.#ensureConnected(id, {
+      forceRefreshCatalog: options.refresh === true,
+      signal: options.signal,
+    });
+
+    if (
+      conn.eventsLoaded &&
+      conn.eventsRevision !== undefined &&
+      (!options.refresh || conn.supportsEvents)
+    ) {
+      return {
+        events: conn.events,
+        eventsRevision: conn.eventsRevision,
+        supported: conn.supportsEvents,
+      };
+    }
+
+    if (!conn.supportsEvents && !options.refresh) {
+      const emptyRevision = computeEventsRevision([]);
+      conn.events = [];
+      conn.eventsRevision = emptyRevision;
+      conn.eventsLoaded = true;
+      this.#eventCache?.saveCachedEvents(id.plugin, id.server, emptyRevision, []);
+      return { events: [], eventsRevision: emptyRevision, supported: false };
+    }
+
+    return this.#loadEventsOnConnection(id, conn, options);
+  }
+
+  /**
+   * Subscribe to an MCP event via `events/subscribe` with webhook delivery.
+   * Immediately registers `delivery.secret` for diagnostic scrubbing and guarantees the secret
+   * never appears in thrown errors.
+   */
+  async subscribeEvent(
+    id: PortableMcpServerId,
+    params: PortableMcpSubscribeEventParams,
+    options: {
+      signal?: AbortSignal;
+      timeoutMs?: number;
+    } = {},
+  ): Promise<PortableMcpSubscribeEventResult> {
+    const secret = typeof params?.delivery?.secret === "string" ? params.delivery.secret : "";
+    if (secret) {
+      protectText(secret);
+      this.#protectSecret?.(secret);
+    }
+
+    const scrubAndRethrow = (error: unknown): never => {
+      if (error instanceof PortableMcpAuthRequiredError) throw error;
+      if (error instanceof PortableMcpEventError) {
+        const message = scrubEventErrorText(error.message, secret);
+        const rpcReason = error.rpcReason
+          ? scrubEventErrorText(error.rpcReason, secret)
+          : undefined;
+        throw new PortableMcpEventError(message, { rpcCode: error.rpcCode, rpcReason });
+      }
+      if (error instanceof PortableMcpError) {
+        const message = scrubEventErrorText(error.message, secret);
+        if (message !== error.message) throw new PortableMcpError(message);
+        throw error;
+      }
+      throw new PortableMcpError(
+        scrubEventErrorText(
+          `Plugin MCP events/subscribe failed: ${error instanceof Error ? error.message : String(error)}`,
+          secret,
+        ),
+      );
+    };
+
+    try {
+      if (typeof params?.name !== "string" || params.name.trim().length === 0) {
+        throw new PortableMcpError("MCP event name must be a non-empty string.");
+      }
+      try {
+        validateHeaderValue("Mcp-Name", params.name);
+      } catch {
+        throw new PortableMcpError("MCP event name contains invalid HTTP header characters.");
+      }
+      if (
+        !params.delivery ||
+        params.delivery.mode !== "webhook" ||
+        typeof params.delivery.url !== "string" ||
+        params.delivery.url.trim().length === 0 ||
+        secret.length === 0
+      ) {
+        throw new PortableMcpError(
+          "MCP event subscription requires webhook delivery with non-empty url and secret.",
+        );
+      }
+      if (
+        params.cursor !== undefined &&
+        params.cursor !== null &&
+        typeof params.cursor !== "string"
+      ) {
+        throw new PortableMcpError("MCP event subscription cursor must be a string or null.");
+      }
+      if (
+        params.ttlMs !== undefined &&
+        params.ttlMs !== null &&
+        (typeof params.ttlMs !== "number" || !Number.isFinite(params.ttlMs) || params.ttlMs <= 0)
+      ) {
+        throw new PortableMcpError(
+          "MCP event subscription ttlMs must be a positive finite number or null.",
+        );
+      }
+
+      const parsedArgs = argsSchema.safeParse(params.arguments ?? {});
+      if (!parsedArgs.success) {
+        throw new PortableMcpError("MCP event arguments must be a JSON object.");
+      }
+
+      if (options.signal?.aborted) {
+        throw new PortableMcpError(`MCP events/subscribe "${params.name}" was aborted.`);
+      }
+
+      const installation = this.#stateStore.getInstallation(id.plugin);
+      if (!installation?.enabled) {
+        throw new PortableMcpError(`Plugin "${id.plugin}" is not enabled.`);
+      }
+
+      const conn = await this.#ensureConnected(id, { signal: options.signal });
+      if (!conn.eventsLoaded) {
+        const hasCachedEvents = Boolean(
+          this.#eventCache?.getCachedEvents(id.plugin, id.server)?.events.length,
+        );
+        if (!conn.supportsEvents && !hasCachedEvents) {
+          throw new PortableMcpError(
+            `MCP server "${id.plugin}/${id.server}" does not support events.`,
+          );
+        }
+        await this.#loadEventsOnConnection(id, conn, { signal: options.signal });
+      }
+
+      const event = conn.events.find((candidate) => candidate.name === params.name);
+      if (!event) {
+        throw new PortableMcpError(
+          `MCP event "${params.name}" is not available on "${id.plugin}/${id.server}".`,
+        );
+      }
+      if (!event.delivery.includes("webhook")) {
+        throw new PortableMcpError(`MCP event "${params.name}" does not support webhook delivery.`);
+      }
+
+      let validArgs = false;
+      try {
+        validArgs = validator.getValidator(event.inputSchema)(parsedArgs.data).valid;
+      } catch {
+        throw new PortableMcpError("The MCP event input schema is unsupported.");
+      }
+      if (!validArgs) {
+        throw new PortableMcpError(
+          `Arguments for event "${params.name}" did not match the event schema.`,
+        );
+      }
+
+      if (options.signal?.aborted) {
+        throw new PortableMcpError(`MCP events/subscribe "${params.name}" was aborted.`);
+      }
+
+      // Re-check connection state, grant, and plugin enablement immediately before wire execution (TOCTOU guard).
+      const latestGrant = this.#grants.get(id);
+      const latestInstallation = this.#stateStore.getInstallation(id.plugin);
+      if (
+        conn.closed ||
+        conn.dirtyCatalog ||
+        !latestGrant ||
+        latestGrant.invalidated ||
+        latestGrant.id !== conn.grantId ||
+        !latestInstallation?.enabled
+      ) {
+        await this.evict(id);
+        throw new PortableMcpError("The MCP server grant or plugin enablement changed.");
+      }
+
+      const wireParams: Record<string, unknown> = {
+        name: params.name,
+        ...(params.arguments !== undefined && { arguments: parsedArgs.data }),
+        ...(params.cursor !== undefined && { cursor: params.cursor }),
+        ...(params.ttlMs !== undefined && { ttlMs: params.ttlMs }),
+        delivery: {
+          mode: "webhook",
+          url: params.delivery.url,
+          secret: params.delivery.secret,
+        },
+      };
+
+      const timeoutMs = Math.min(
+        MAX_CALL_TIMEOUT_MS,
+        Math.max(1_000, options.timeoutMs ?? DEFAULT_EVENT_SUBSCRIBE_TIMEOUT_MS),
+      );
+
+      return await this.#runEventRpc(
+        id,
+        conn,
+        `events/subscribe "${params.name}"`,
+        async () => {
+          const raw = await conn.client.request(
+            { method: "events/subscribe", params: wireParams },
+            eventsSubscribeWireResultSchema,
+            { timeout: timeoutMs, ...(options.signal && { signal: options.signal }) },
+          );
+          return normalizeSubscribeResult(raw);
+        },
+        { signal: options.signal, secret },
+      );
+    } catch (error) {
+      return scrubAndRethrow(error);
+    }
+  }
+
+  /**
+   * Unsubscribe from an MCP event via `events/unsubscribe`.
+   *
+   * Does not require the event to still appear in the discovered event catalog so stale
+   * subscriptions can be revoked idempotently after catalog changes. Requires an active,
+   * non-invalidated transport grant: callers disabling or uninstalling a plugin (for example
+   * `PluginManager`) must revoke subscriptions before invalidating the grant or disabling the
+   * plugin.
+   */
+  async unsubscribeEvent(
+    id: PortableMcpServerId,
+    params: PortableMcpUnsubscribeEventParams,
+    options: {
+      signal?: AbortSignal;
+      timeoutMs?: number;
+    } = {},
+  ): Promise<void> {
+    if (typeof params?.name !== "string" || params.name.trim().length === 0) {
+      throw new PortableMcpError("MCP event name must be a non-empty string.");
+    }
+    try {
+      validateHeaderValue("Mcp-Name", params.name);
+    } catch {
+      throw new PortableMcpError("MCP event name contains invalid HTTP header characters.");
+    }
+    if (
+      !params.delivery ||
+      params.delivery.mode !== "webhook" ||
+      typeof params.delivery.url !== "string" ||
+      params.delivery.url.trim().length === 0
+    ) {
+      throw new PortableMcpError("MCP event unsubscribe requires webhook delivery with a url.");
+    }
+
+    let parsedArgsData: Record<string, unknown> | undefined;
+    if (params.arguments !== undefined) {
+      const parsedArgs = argsSchema.safeParse(params.arguments);
+      if (!parsedArgs.success) {
+        throw new PortableMcpError("MCP event arguments must be a JSON object.");
+      }
+      parsedArgsData = parsedArgs.data;
+    }
+
+    if (options.signal?.aborted) {
+      throw new PortableMcpError(`MCP events/unsubscribe "${params.name}" was aborted.`);
+    }
+
+    const conn = await this.#ensureConnected(id, { signal: options.signal });
+
+    if (options.signal?.aborted) {
+      throw new PortableMcpError(`MCP events/unsubscribe "${params.name}" was aborted.`);
+    }
+
+    const latestGrant = this.#grants.get(id);
+    if (conn.closed || !latestGrant || latestGrant.invalidated || latestGrant.id !== conn.grantId) {
+      await this.evict(id);
+      throw new PortableMcpError("The MCP server grant changed.");
+    }
+
+    const wireParams: Record<string, unknown> = {
+      name: params.name,
+      ...(parsedArgsData !== undefined && { arguments: parsedArgsData }),
+      delivery: {
+        mode: "webhook",
+        url: params.delivery.url,
+      },
+    };
+
+    const timeoutMs = Math.min(
+      MAX_CALL_TIMEOUT_MS,
+      Math.max(1_000, options.timeoutMs ?? DEFAULT_EVENT_UNSUBSCRIBE_TIMEOUT_MS),
+    );
+
+    await this.#runEventRpc(
+      id,
+      conn,
+      `events/unsubscribe "${params.name}"`,
+      async () => {
+        await conn.client.request(
+          { method: "events/unsubscribe", params: wireParams },
+          eventsUnsubscribeResultSchema,
+          { timeout: timeoutMs, ...(options.signal && { signal: options.signal }) },
+        );
+      },
+      { signal: options.signal },
+    );
+  }
+
+  /**
+   * Invoke a tool on a pooled MCP server strictly in read-only mode (for background event hydration).
+   * Refuses any tool whose `annotations.readOnlyHint !== true`, even under `"full_access"`.
+   */
+  async callReadOnlyTool(
+    id: PortableMcpServerId,
+    toolName: string,
+    input: unknown,
+    options: {
+      signal?: AbortSignal;
+      timeoutMs?: number;
+      authorize?: PortableMcpCallAuthorization;
+    } = {},
+  ): Promise<PortableMcpCallOutcome> {
+    return this.callTool(id, toolName, input, { ...options, readOnlyOnly: true });
+  }
+
   /** Invoke one tool on a pooled MCP server with schema validation and permission tier checks. */
   async callTool(
     id: PortableMcpServerId,
@@ -332,6 +781,8 @@ export class PortableMcpPool {
       signal?: AbortSignal;
       timeoutMs?: number;
       authorize?: PortableMcpCallAuthorization;
+      /** Structurally require `annotations.readOnlyHint === true`, even under `"full_access"`. */
+      readOnlyOnly?: boolean;
     } = {},
   ): Promise<PortableMcpCallOutcome> {
     const parsedArgs = argsSchema.safeParse(input ?? {});
@@ -348,6 +799,14 @@ export class PortableMcpPool {
     if (!rawTool || !cachedTool) {
       throw new PortableMcpError(
         `MCP tool "${toolName}" is not available on "${id.plugin}/${id.server}".`,
+      );
+    }
+    if (
+      options.readOnlyOnly === true &&
+      (rawTool.annotations?.readOnlyHint !== true || cachedTool.annotations?.readOnlyHint !== true)
+    ) {
+      throw new PortableMcpError(
+        `MCP tool "${toolName}" is not marked readOnlyHint and cannot run in read-only mode.`,
       );
     }
     if (rawTool.execution?.taskSupport === "required") {
@@ -411,6 +870,14 @@ export class PortableMcpPool {
     if (latestDecision === "require_approval" && decision !== "require_approval") {
       throw new PortableMcpError(
         `MCP tool "${toolName}" permission policy tightened during call; retry required.`,
+      );
+    }
+    if (
+      options.readOnlyOnly === true &&
+      (rawTool.annotations?.readOnlyHint !== true || cachedTool.annotations?.readOnlyHint !== true)
+    ) {
+      throw new PortableMcpError(
+        `MCP tool "${toolName}" is not marked readOnlyHint and cannot run in read-only mode.`,
       );
     }
 
@@ -595,6 +1062,8 @@ export class PortableMcpPool {
 
     let transport: StdioClientTransport | StreamableHTTPClientTransport | undefined;
     let dirtyCatalog = false;
+    let sniffedInitialize = false;
+    let sniffedSupportsEvents = false;
     client.setNotificationHandler(ToolListChangedNotificationSchema, () => {
       dirtyCatalog = true;
       const existing = this.#connections.get(serverKey(id));
@@ -627,6 +1096,10 @@ export class PortableMcpPool {
           stderr: "ignore",
           maxBufferSize: 2 * 1024 * 1024,
         });
+        attachStdioEventsCapabilitySniffer(transport, (supported) => {
+          sniffedInitialize = true;
+          if (supported) sniffedSupportsEvents = true;
+        });
       } else {
         const headersHaveOpRefs = Object.values(target.headers).some(containsOnePasswordReference);
         if (target.oauth && headersHaveOpRefs) {
@@ -654,11 +1127,15 @@ export class PortableMcpPool {
         transport = new StreamableHTTPClientTransport(new URL(target.url), {
           requestInit: { headers: resolvedHeaders },
           ...(authProvider && { authProvider }),
-          fetch: (resource, init) => {
-            const deadline = AbortSignal.timeout(this.#defaultCallTimeoutMs);
-            const combined = init?.signal ? AbortSignal.any([init.signal, deadline]) : deadline;
-            return baseFetch(resource, { ...init, signal: combined, redirect: "error" });
-          },
+          fetch: createMcpEventsFetch({
+            baseFetch,
+            timeoutMs: this.#defaultCallTimeoutMs,
+            eventRpcMaxTimeoutMs: MAX_CALL_TIMEOUT_MS,
+            onEventsCapability: (supported) => {
+              sniffedInitialize = true;
+              if (supported) sniffedSupportsEvents = true;
+            },
+          }),
         });
       }
 
@@ -684,6 +1161,37 @@ export class PortableMcpPool {
       );
       this.#stateStore.saveCachedTools(id.plugin, id.server, toolsRev, visibleTools);
 
+      let supportsEvents = sniffedSupportsEvents;
+      let initialEvents: PortableMcpEventDescriptor[] = [];
+      let initialEventsRevision: string | undefined;
+      let eventsLoaded = false;
+      if (supportsEvents) {
+        try {
+          const discovered = await fetchEventsCatalog(client, {
+            timeoutMs: DEFAULT_EVENT_LIST_TIMEOUT_MS,
+          });
+          supportsEvents = discovered.supported;
+          initialEvents = discovered.events;
+          initialEventsRevision = discovered.eventsRevision;
+          eventsLoaded = true;
+          if (!this.#closed && this.#currentEpoch(id) === connectEpoch) {
+            this.#eventCache?.saveCachedEvents(
+              id.plugin,
+              id.server,
+              discovered.eventsRevision,
+              discovered.events,
+            );
+          }
+        } catch {
+          // Non-fatal during connect so tool discovery still succeeds if events/list fails.
+        }
+      } else if (sniffedInitialize && !this.#closed && this.#currentEpoch(id) === connectEpoch) {
+        const emptyRevision = computeEventsRevision([]);
+        initialEventsRevision = emptyRevision;
+        eventsLoaded = true;
+        this.#eventCache?.saveCachedEvents(id.plugin, id.server, emptyRevision, []);
+      }
+
       const conn: PooledConnection = {
         key: serverKey(id),
         id,
@@ -692,6 +1200,10 @@ export class PortableMcpPool {
         toolsRevision: toolsRev,
         tools: visibleTools,
         rawTools,
+        supportsEvents,
+        eventsLoaded,
+        ...(initialEventsRevision !== undefined && { eventsRevision: initialEventsRevision }),
+        events: initialEvents,
         client,
         transport,
         stagedCleanup: staged?.cleanup,
@@ -724,6 +1236,97 @@ export class PortableMcpPool {
       throw new PortableMcpError(
         `Could not connect to plugin MCP "${id.plugin}/${id.server}": ${error instanceof Error ? error.message : String(error)}`,
       );
+    }
+  }
+
+  async #loadEventsOnConnection(
+    id: PortableMcpServerId,
+    conn: PooledConnection,
+    options: { signal?: AbortSignal; timeoutMs?: number } = {},
+  ): Promise<PortableMcpListEventsResult> {
+    const timeoutMs = Math.min(
+      MAX_CALL_TIMEOUT_MS,
+      Math.max(1_000, options.timeoutMs ?? DEFAULT_EVENT_LIST_TIMEOUT_MS),
+    );
+    return this.#runEventRpc(
+      id,
+      conn,
+      "events/list",
+      async () => {
+        const result = await fetchEventsCatalog(conn.client, {
+          timeoutMs,
+          signal: options.signal,
+        });
+        conn.supportsEvents = result.supported;
+        conn.events = result.events;
+        conn.eventsRevision = result.eventsRevision;
+        conn.eventsLoaded = true;
+        const latestGrant = this.#grants.get(id);
+        if (
+          !conn.closed &&
+          latestGrant &&
+          !latestGrant.invalidated &&
+          latestGrant.id === conn.grantId
+        ) {
+          this.#eventCache?.saveCachedEvents(
+            id.plugin,
+            id.server,
+            result.eventsRevision,
+            result.events,
+          );
+        }
+        return result;
+      },
+      { signal: options.signal },
+    );
+  }
+
+  async #runEventRpc<T>(
+    id: PortableMcpServerId,
+    conn: PooledConnection,
+    label: string,
+    work: () => Promise<T>,
+    options: { signal?: AbortSignal; secret?: string } = {},
+  ): Promise<T> {
+    conn.inFlightCalls += 1;
+    this.#clearIdleTimer(conn);
+    try {
+      return await work();
+    } catch (error) {
+      if (options.signal?.aborted) {
+        throw new PortableMcpError(`MCP ${label} was aborted.`);
+      }
+      if (error instanceof PortableMcpAuthRequiredError) {
+        await this.evict(id);
+        throw error;
+      }
+      if (error instanceof UnauthorizedError) {
+        await this.evict(id);
+        throw new PortableMcpAuthRequiredError(id);
+      }
+      if (error instanceof PortableMcpError) throw error;
+      if (error instanceof McpError) {
+        if (error.code === ErrorCode.ConnectionClosed) {
+          await this.evict(id);
+        }
+        throw new PortableMcpEventError(
+          scrubEventErrorText(`Plugin MCP ${label} failed: ${error.message}`, options.secret),
+          {
+            rpcCode: error.code,
+            rpcReason: extractRpcReason(error.data, options.secret),
+          },
+        );
+      }
+      await this.evict(id);
+      throw new PortableMcpError(
+        scrubEventErrorText(
+          `Plugin MCP ${label} failed: ${error instanceof Error ? error.message : String(error)}`,
+          options.secret,
+        ),
+      );
+    } finally {
+      conn.inFlightCalls = Math.max(0, conn.inFlightCalls - 1);
+      this.#touchIdleTimer(conn);
     }
   }
 

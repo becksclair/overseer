@@ -33,6 +33,8 @@ export interface WatchEventInput {
   title: string;
   summary: string;
   observedAt?: string;
+  /** Explicit delivery override that bypasses deterministic rules and LLM triage while preserving broker guarantees. */
+  preferredDelivery?: WatchDeliveryAction;
 }
 
 export interface WatchEventRecord {
@@ -167,11 +169,24 @@ export class WatchRulesBroker {
     this.store.clearUnread();
   }
 
-  async ingest(input: WatchEventInput): Promise<WatchEventRecord | undefined> {
+  hasSeen(eventId: string): boolean {
+    return this.store.hasSeen(eventId);
+  }
+
+  async ingest(
+    input: WatchEventInput,
+    options?: { onCommit?: () => void },
+  ): Promise<WatchEventRecord | undefined> {
     if (input.source === "connector" && !this.readOnlyConnectorLaneAvailable) {
       throw new Error(
         "Connector watch events require a verified read-only background instance (fail closed)",
       );
+    }
+    if (
+      input.preferredDelivery !== undefined &&
+      !["nudge", "silent", "badge"].includes(input.preferredDelivery)
+    ) {
+      throw new Error(`Invalid watch delivery action: ${input.preferredDelivery}`);
     }
     const kind = cleanText(input.kind, 80).toLowerCase();
     const title = cleanText(input.title, 160);
@@ -192,7 +207,15 @@ export class WatchRulesBroker {
       observedAt,
     };
     // Hash only normalized caller fields. The server may supply a new timestamp on retry.
-    const fields = [event.source, subjectId, kind, title, summary, input.observedAt ?? null];
+    const fields = [
+      event.source,
+      subjectId,
+      kind,
+      title,
+      summary,
+      input.observedAt ?? null,
+      ...(input.preferredDelivery !== undefined ? [input.preferredDelivery] : []),
+    ];
     const digest = stableId
       ? new Bun.CryptoHasher("sha256").update(JSON.stringify(fields)).digest("hex")
       : undefined;
@@ -206,7 +229,9 @@ export class WatchRulesBroker {
     if (this.store.hasSeen(eventId)) return undefined;
     const attempt: PendingCommit = {
       digest,
-      commit: Promise.resolve().then(() => this.classifyAndRecord(event, attempt)),
+      commit: Promise.resolve().then(() =>
+        this.classifyAndRecord(event, attempt, input.preferredDelivery, options?.onCommit),
+      ),
     };
     this.pendingCommits.set(eventId, attempt);
     let record: WatchEventRecord | undefined;
@@ -230,6 +255,8 @@ export class WatchRulesBroker {
   private async classifyAndRecord(
     event: Omit<WatchEventRecord, "delivery">,
     pending: PendingCommit,
+    preferredDelivery?: WatchDeliveryAction,
+    onCommit?: () => void,
   ): Promise<WatchEventRecord | undefined> {
     const { digest } = pending;
     const claim = digest ? this.store.triageClaim(event.eventId) : null;
@@ -242,7 +269,11 @@ export class WatchRulesBroker {
       )
         throw new WatchTriageBusyError();
       // The provider may already have charged. Never re-send or speak an uncertain result.
-      return this.commitEvent({ ...event, delivery: "badge" }, claim.token);
+      return this.commitEvent({ ...event, delivery: "badge" }, claim.token, onCommit);
+    }
+
+    if (preferredDelivery !== undefined) {
+      return this.commitEvent({ ...event, delivery: preferredDelivery }, undefined, onCommit);
     }
 
     const matched = this.matchDeterministic(
@@ -277,10 +308,15 @@ export class WatchRulesBroker {
     return this.commitEvent(
       { ...event, ...(matched ? { matchedRuleId: matched.id } : {}), delivery },
       token,
+      onCommit,
     );
   }
 
-  private commitEvent(record: WatchEventRecord, token?: string): WatchEventRecord | undefined {
+  private commitEvent(
+    record: WatchEventRecord,
+    token?: string,
+    onCommit?: () => void,
+  ): WatchEventRecord | undefined {
     const unread =
       record.delivery === "badge" || (record.delivery === "nudge" && !!this.deliverNudge);
     if (
@@ -291,6 +327,7 @@ export class WatchRulesBroker {
         unread,
         this.maxUnread,
         token,
+        onCommit,
       )
     )
       return record;

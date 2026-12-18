@@ -88,7 +88,7 @@ button {
   grid-area: voice;
   display: grid;
   justify-items: center;
-  align-content: center;
+  align-content: safe center;
   gap: 4px;
   padding: 2px 0;
 }
