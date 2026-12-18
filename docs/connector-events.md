@@ -9,7 +9,7 @@ Overseer can subscribe to events advertised by a portable plugin's MCP server (f
 Portable plugins may declare an MCP server over Streamable HTTP or stdio. When the MCP server advertises `capabilities.events` during `initialize`, Overseer's MCP client extension:
 
 - Sniffs the events capability from JSON, SSE, or stdio initialize replies before the MCP SDK strips unknown capability fields.
-- Discovers event descriptors with `events/list`, caching the sorted, deduplicated catalog (up to 64 events) and its revision in `portable_mcp_event_cache`.
+- Discovers event descriptors with `events/list`, caching the sorted, unique catalog (up to 64 events; duplicate event names are rejected) and its revision in `portable_mcp_event_cache`.
 - Subscribes with `events/subscribe` using `delivery: { mode: "webhook", url, secret }`, requesting a TTL within the 1 minute to 7 day bound.
 - Attaches the `Mcp-Name` header on `events/subscribe` and `events/unsubscribe` and validates the event's JSON input schema before sending.
 - Unsubscribes idempotently with `events/unsubscribe`.
@@ -46,7 +46,7 @@ Webhook callbacks use Standard Webhooks headers:
 - `Webhook-Signature` (`v1,<base64 HMAC-SHA256>`, space-separated for rotation overlap)
 - Secret format: `whsec_` followed by canonical padded standard base64 encoding 24 to 64 decoded bytes.
 
-The signed content is `<webhook-id>.<webhook-timestamp>.<raw-body>`. Verification requires the timestamp to be within 300 seconds of the daemon clock, compares digests in constant time, accepts either the current or unexpired previous secret during rotation, caps bodies at 64 KiB, and requires an `X-MCP-Subscription-Id` match when the remote sends that header. Failures return `401`; revoked callback tokens return `410 Gone`; paused subscriptions return `200 { "ok": true, "ignored": "paused" }` without writing a receipt.
+The signed content is `<webhook-id>.<webhook-timestamp>.<raw-body>`. Verification requires the timestamp to be within 300 seconds of the daemon clock, compares digests in constant time, accepts either the current or unexpired previous secret during rotation, caps bodies at 64 KiB, and requires an `X-MCP-Subscription-Id` match when the remote sends that header. Signature, timestamp, and `X-MCP-Subscription-Id` failures return `401`; oversized bodies return `413`; malformed JSON, envelopes, or payload-schema mismatches return `400`; revoked callback tokens return `410 Gone`; and paused subscriptions return `200 { "ok": true, "ignored": "paused" }` without writing a receipt.
 
 ### Read-only hydration and Watch rules delivery
 
@@ -58,7 +58,7 @@ The signed content is `<webhook-id>.<webhook-timestamp>.<raw-body>`. Verificatio
 - **ADR 0003 Layer 2 (structural read-only gate):** the hydration binding exposes only MCP tools annotated `readOnlyHint: true` plus `load_plugin_skill` and `read_plugin_reference` scoped to the subscription's plugin. Mutating tools such as sends or drafts are absent and denied if requested; calls run through `PortableMcpPool.callReadOnlyTool` against the live server.
 - **Settlement:** the hydrated `WatchEventRecord` is ingested by `WatchRulesBroker` with `readOnlyConnectorLaneAvailable: true`; the broker's commit callback atomically marks receipts `dispatched` before alert delivery. Transient ledger-busy errors retry with backoff. Connector events fail closed if no verified read-only lane is available.
 
-Brain tools and the Plugins UI sit on the same daemon contract: Brain's connector-event operations go through the daemon's event manager (listing catalogs, subscribing, updating/pausing/resuming, rotating secrets, and unsubscribing), while the Plugins panel reads server `cachedEventCount`, `cachedEvents`, and `activeSubscriptionCount` from the plugin snapshot and presents subscription controls without ever receiving callback tokens or webhook secrets.
+The daemon exposes this contract via `ConnectorEventManager`, `/v1/plugins/events*`, and the plugin snapshot's per-server `cachedEventCount`, `cachedEvents`, and `activeSubscriptionCount` fields without ever returning callback tokens or webhook secrets. `ConnectorEventManager.rotateSecret()` is currently daemon-internal (no HTTP route). Higher-level Brain tools and Plugins UI subscription controls consume this same safe daemon contract.
 
 ## Webhook origin (`OVERSEER_EVENTS_ORIGIN`)
 
@@ -119,7 +119,7 @@ The connector daemon used for development must also be a dev-profile replay fixt
 
 ### Real `waconnectd` end-to-end verification
 
-The verification script builds `waconnectd` and `waconnectctl` from the checkout under `WHATSAPP_CONNECTOR_REPO` (default `/Users/rclair/projects/whatsapp-connector`), starts the isolated `t3` replay fixture on loopback, and wires the real Overseer control service, ledger, MCP pool, event manager, dispatcher, `WatchRulesBroker`, and a deterministic fake hydration Brain that calls live `read_messages` through `PortableMcpPool.callReadOnlyTool`.
+The verification script builds `waconnectd` and `waconnectctl` from the checkout under `WHATSAPP_CONNECTOR_REPO` (default `~/projects/whatsapp-connector`), starts the isolated `t3` replay fixture on loopback, and wires the real Overseer control service, ledger, MCP pool, event manager, dispatcher, `WatchRulesBroker`, and a deterministic fake hydration Brain that calls live `read_messages` through `PortableMcpPool.callReadOnlyTool`.
 
 ```sh
 bun run scripts/verify-connector-events-waconnectd.ts
@@ -152,8 +152,8 @@ A `410 Gone` webhook response means the callback token belonged to a revoked or 
 
 ### Webhook `401` and secret rotation
 
-`401 unauthorized` means the Standard Webhooks headers were missing/malformed, the timestamp was more than 300 seconds from the daemon clock, or no current/previous secret matched the HMAC. Ensure the tunnel forwards `Webhook-Id`, `Webhook-Timestamp`, `Webhook-Signature`, and the exact body bytes, and that clocks are synced. During rotation, the manager registers the new secret with the remote on the same callback URL while keeping the previous secret valid for an overlap window of up to one hour (capped by the remaining lease), so deliveries signed with either secret verify. Failed rotation before the remote switch rolls back the stored secret; concurrent rotations for the same subscription return a conflict. Rotating again after an in-flight rotation settles is safe, and errors never echo secret material.
+`401 unauthorized` means the Standard Webhooks headers were missing/malformed, the timestamp was more than 300 seconds from the daemon clock, or no current/previous secret matched the HMAC. Ensure the tunnel forwards `Webhook-Id`, `Webhook-Timestamp`, `Webhook-Signature`, and the exact body bytes, and that clocks are synced. During rotation, the manager registers the new secret with the remote on the same callback URL while keeping the previous secret valid for a fixed one-hour overlap window (`SECRET_ROTATION_OVERLAP_MS`), so deliveries signed with either secret verify. Failed rotation before the remote switch rolls back the stored secret; concurrent rotations for the same subscription return a conflict. Rotating again after an in-flight rotation settles is safe, and errors never echo secret material.
 
 ### Pause and resume
 
-`PATCH /v1/plugins/events/subscriptions/:id` with `{ "action": "pause" }` moves an `active` or `degraded` subscription to `paused`; incoming webhooks are acknowledged `200 { "ok": true, "ignored": "paused" }` and are not persisted or dispatched. `{ "action": "resume" }` restores `active`. If the origin changed or the stored lease expired while paused, resume triggers reconciliation immediately so the remote subscription is refreshed or migrated. Pausing a `pending` or `revoking` row and resuming a non-`paused` row return `409 conflict`.
+`PATCH /v1/plugins/events/subscriptions/:id` with `{ "action": "pause" }` moves an `active` or `degraded` subscription to `paused`; incoming webhooks are acknowledged `200 { "ok": true, "ignored": "paused" }` and are not persisted or dispatched. `{ "action": "resume" }` restores `active`. If the origin changed or the stored lease expired while paused, resume triggers reconciliation immediately so the remote subscription is refreshed or migrated. Updating a `revoking` row returns `404 not_found`; updating a `pending` row or resuming a `degraded` row returns `409 conflict`; and pausing an already-`paused` row or resuming an already-`active` row is idempotent (`200`).

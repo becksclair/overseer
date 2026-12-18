@@ -32,12 +32,13 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { ConnectorEventDispatcher } from "../apps/control/src/connector-event-dispatcher.ts";
 import { ConnectorEventManager } from "../apps/control/src/connector-event-manager.ts";
 import type { ConnectorEventSubscriptionRecord } from "../apps/control/src/connector-event-store.ts";
 import { Ledger } from "../apps/control/src/ledger.ts";
+import { scrubEventErrorText } from "../apps/control/src/portable-mcp-events.ts";
 import { PortableMcpGrants } from "../apps/control/src/portable-mcp-grants.ts";
 import { PortableMcpPool } from "../apps/control/src/portable-mcp-pool.ts";
 import { resolvePortableMcpTarget } from "../apps/control/src/portable-mcp-target.ts";
@@ -50,7 +51,7 @@ import { WatchRuleStore } from "../apps/control/src/watch-rule-store.ts";
 import { WatchRulesBroker, type WatchEventRecord } from "../apps/control/src/watch-rules.ts";
 
 const ROOT = resolve(import.meta.dir, "..");
-const DEFAULT_REPO = "/Users/rclair/projects/whatsapp-connector";
+const DEFAULT_REPO = join(homedir(), "projects", "whatsapp-connector");
 const PYTHON = "python3";
 const PLUGIN = "whatsapp";
 const SERVER = "waconnectd";
@@ -79,9 +80,9 @@ function registerSecret(value: string | null | undefined): void {
 
 function scrub(text: string): string {
   let out = text;
-  for (const secret of knownSecrets) out = out.split(secret).join("[redacted]");
-  return out
-    .replace(/whsec_[A-Za-z0-9+/=]+/g, "whsec_[redacted]")
+  for (const secret of knownSecrets) out = scrubEventErrorText(out, secret);
+  return scrubEventErrorText(out)
+    .replace(/whsec_[A-Za-z0-9+/=_-]+/g, "whsec_[redacted]")
     .replace(/Bearer\s+[^\s"']+/gi, "Bearer [redacted]");
 }
 
@@ -95,6 +96,8 @@ function invariant(condition: unknown, message: string): asserts condition {
 
 type CommandResult = { exitCode: number; stdout: string; stderr: string };
 
+const activeCommands = new Set<ReturnType<typeof Bun.spawn>>();
+
 async function runCommand(
   args: string[],
   options: { cwd?: string; timeoutMs?: number } = {},
@@ -106,7 +109,9 @@ async function runCommand(
     stderr: "pipe",
     env: process.env,
   });
+  activeCommands.add(proc);
   let timedOut = false;
+  let killTimer: ReturnType<typeof setTimeout> | undefined;
   const timer = options.timeoutMs
     ? setTimeout(() => {
         timedOut = true;
@@ -115,6 +120,14 @@ async function runCommand(
         } catch {
           // Process already exited.
         }
+        killTimer = setTimeout(() => {
+          try {
+            proc.kill("SIGKILL");
+          } catch {
+            // Process already exited.
+          }
+        }, 3_000);
+        killTimer.unref?.();
       }, options.timeoutMs)
     : undefined;
   try {
@@ -129,6 +142,8 @@ async function runCommand(
     return { exitCode, stdout, stderr };
   } finally {
     if (timer) clearTimeout(timer);
+    if (killTimer) clearTimeout(killTimer);
+    activeCommands.delete(proc);
   }
 }
 
@@ -384,6 +399,15 @@ function createDeterministicHydrationBrain(params: { chatId: string; expectedTex
                 !toolNames.includes("send_message") && !toolNames.includes("prepare_draft"),
                 "Hydration tool binding exposed a mutating tool.",
               );
+              const deniedMutate: unknown = await binding.invoke(
+                "send_message",
+                { chat_id: params.chatId, text: "blocked" },
+                { toolCallId: `tc-deny-${agentId}` },
+              );
+              invariant(
+                isRecord(deniedMutate) && deniedMutate.kind === "denied",
+                "Hydration tool binding failed to deny a mutating tool invocation.",
+              );
               const toolResult: unknown = await binding.invoke(
                 "read_messages",
                 { chat_id: params.chatId, limit: 10 },
@@ -552,11 +576,13 @@ function parseDaemonReceipt(raw: string): DaemonReceiptSummary {
 }
 
 type ResourceState = {
+  repo?: string;
   fixtureProc?: ReturnType<typeof Bun.spawn>;
   fixtureStderr?: Promise<string>;
   runDir?: string;
   daemonPids: Set<number>;
   waconnectdBinary?: string;
+  listener?: ReturnType<typeof reserveControlListener>;
   service?: ReturnType<typeof createControlService>;
   dispatcher?: ConnectorEventDispatcher;
   manager?: ConnectorEventManager;
@@ -573,80 +599,107 @@ type CleanupReport = {
   issues: string[];
 };
 
+async function closeStep(
+  label: string,
+  fn: () => Promise<void> | void,
+  issues: string[],
+): Promise<void> {
+  try {
+    await fn();
+  } catch (error) {
+    issues.push(
+      `${label} failed: ${scrub(error instanceof Error ? error.message : String(error))}`,
+    );
+  }
+}
+
+function signalProcessGroupOrPid(pid: number, signal: NodeJS.Signals): void {
+  // draft-replay.py calls os.setpgid(0, 0), placing itself and waconnectd in a dedicated PGID.
+  try {
+    process.kill(-pid, signal);
+    return;
+  } catch {
+    // Fall back to signaling the PID directly if it never created its own process group.
+  }
+  try {
+    process.kill(pid, signal);
+  } catch {
+    // Already exited.
+  }
+}
+
 async function cleanupResources(state: ResourceState, tempDir: string): Promise<CleanupReport> {
   const issues: string[] = [];
 
-  if (state.service) {
+  for (const proc of activeCommands) {
     try {
-      await state.service.close();
-    } catch (error) {
-      issues.push(
-        `service close failed: ${error instanceof Error ? error.message : String(error)}`,
-      );
+      proc.kill("SIGTERM");
+    } catch {
+      // Already exited.
     }
   }
+
   if (state.dispatcher) {
-    try {
-      await state.dispatcher.close();
-    } catch (error) {
-      issues.push(
-        `dispatcher close failed: ${error instanceof Error ? error.message : String(error)}`,
-      );
-    }
+    await closeStep("dispatcher close", () => state.dispatcher!.close(), issues);
   }
   if (state.manager) {
-    try {
-      await state.manager.close();
-    } catch (error) {
-      issues.push(
-        `manager close failed: ${error instanceof Error ? error.message : String(error)}`,
-      );
-    }
+    await closeStep("manager close", () => state.manager!.close(), issues);
+  }
+  if (state.service) {
+    await closeStep("service close", () => state.service!.close(), issues);
+  } else if (state.listener) {
+    await closeStep("listener stop", () => state.listener!.stop(true), issues);
   }
   if (state.pool) {
-    try {
-      await state.pool.close();
-    } catch (error) {
-      issues.push(`pool close failed: ${error instanceof Error ? error.message : String(error)}`);
-    }
+    await closeStep("pool close", () => state.pool!.close(), issues);
   }
   if (state.ledger) {
-    try {
-      state.ledger.close();
-    } catch (error) {
-      issues.push(`ledger close failed: ${error instanceof Error ? error.message : String(error)}`);
-    }
+    await closeStep("ledger close", () => state.ledger!.close(), issues);
   }
 
   const daemonPids = new Set(state.daemonPids);
   if (state.runDir) {
-    const pid = readDaemonPid(state.runDir);
-    if (pid !== undefined) daemonPids.add(pid);
+    try {
+      const pid = readDaemonPid(state.runDir);
+      if (pid !== undefined) daemonPids.add(pid);
+    } catch {
+      // Best-effort PID lookup during teardown.
+    }
+  }
+
+  if (state.repo && state.runDir && existsSync(state.runDir)) {
+    await runCommand(
+      [PYTHON, join(state.repo, "scripts", "draft-replay.py"), "stop", state.runDir],
+      { cwd: state.repo, timeoutMs: 15_000 },
+    ).catch(() => undefined);
   }
 
   let supervisorExited = true;
   if (state.fixtureProc && state.fixtureProc.exitCode === null) {
-    try {
-      state.fixtureProc.kill("SIGTERM");
-    } catch {
-      // Already exiting.
-    }
+    signalProcessGroupOrPid(state.fixtureProc.pid, "SIGTERM");
     const exited = await waitForProcessExit(state.fixtureProc, 15_000);
     if (!exited) {
-      try {
-        state.fixtureProc.kill("SIGKILL");
-      } catch {
-        // Already exiting.
-      }
+      signalProcessGroupOrPid(state.fixtureProc.pid, "SIGKILL");
       supervisorExited = await waitForProcessExit(state.fixtureProc, 5_000);
       if (!supervisorExited) issues.push("fixture supervisor did not exit after SIGKILL");
     }
   }
-  if (state.fixtureStderr) await state.fixtureStderr.catch(() => undefined);
+  if (state.fixtureStderr) {
+    await Promise.race([
+      state.fixtureStderr.catch(() => undefined),
+      Bun.sleep(2_000).then(() => undefined),
+    ]);
+  }
 
   let daemonExited = true;
   for (const pid of daemonPids) {
-    if (!pidAlive(pid)) continue;
+    let alive = false;
+    try {
+      alive = pidAlive(pid);
+    } catch {
+      alive = false;
+    }
+    if (!alive) continue;
     try {
       process.kill(pid, "SIGTERM");
     } catch {
@@ -667,32 +720,53 @@ async function cleanupResources(state: ResourceState, tempDir: string): Promise<
 
   let fixtureRunDirRemoved = true;
   if (state.runDir) {
-    if (existsSync(state.runDir) && basename(state.runDir).startsWith("wa-draft-replay-")) {
-      rmSync(state.runDir, { recursive: true, force: true });
+    try {
+      if (existsSync(state.runDir) && basename(state.runDir).startsWith("wa-draft-replay-")) {
+        rmSync(state.runDir, { recursive: true, force: true });
+      }
+      fixtureRunDirRemoved = !existsSync(state.runDir);
+    } catch (error) {
+      fixtureRunDirRemoved = false;
+      issues.push(
+        `fixture run dir cleanup failed: ${scrub(error instanceof Error ? error.message : String(error))}`,
+      );
     }
-    fixtureRunDirRemoved = !existsSync(state.runDir);
   }
 
   let strayProcesses = 0;
   if (state.waconnectdBinary) {
-    const binaryPath = existsSync(state.waconnectdBinary)
-      ? realpathSync(state.waconnectdBinary)
-      : state.waconnectdBinary;
-    const pgrep = await runCommand(["pgrep", "-f", binaryPath], { cwd: ROOT }).catch(
-      () => undefined,
-    );
-    if (pgrep && pgrep.exitCode === 0) {
-      strayProcesses = pgrep.stdout
-        .split(/\s+/)
-        .map((entry) => Number(entry))
-        .filter((entry) => Number.isSafeInteger(entry) && entry > 0).length;
-      if (strayProcesses > 0) issues.push(`found ${strayProcesses} stray waconnectd process(es)`);
+    try {
+      const binaryPath = existsSync(state.waconnectdBinary)
+        ? realpathSync(state.waconnectdBinary)
+        : state.waconnectdBinary;
+      const pgrep = await runCommand(["pgrep", "-f", binaryPath], {
+        cwd: ROOT,
+        timeoutMs: 5_000,
+      }).catch(() => undefined);
+      if (pgrep && pgrep.exitCode === 0) {
+        strayProcesses = pgrep.stdout
+          .split(/\s+/)
+          .map((entry) => Number(entry))
+          .filter((entry) => Number.isSafeInteger(entry) && entry > 0).length;
+        if (strayProcesses > 0) issues.push(`found ${strayProcesses} stray waconnectd process(es)`);
+      }
+    } catch (error) {
+      issues.push(
+        `stray process check failed: ${scrub(error instanceof Error ? error.message : String(error))}`,
+      );
     }
   }
 
-  rmSync(tempDir, { recursive: true, force: true });
-  const tempDirRemoved = !existsSync(tempDir);
-  if (!tempDirRemoved) issues.push("temporary directory was not removed");
+  let tempDirRemoved = false;
+  try {
+    rmSync(tempDir, { recursive: true, force: true });
+    tempDirRemoved = !existsSync(tempDir);
+    if (!tempDirRemoved) issues.push("temporary directory was not removed");
+  } catch (error) {
+    issues.push(
+      `tempDir cleanup failed: ${scrub(error instanceof Error ? error.message : String(error))}`,
+    );
+  }
 
   return {
     supervisorExited,
@@ -702,6 +776,36 @@ async function cleanupResources(state: ResourceState, tempDir: string): Promise<
     strayProcesses,
     issues,
   };
+}
+
+async function feedFixture(params: {
+  repo: string;
+  runDir: string;
+  tempDir: string;
+  fileName: string;
+  messageId: string;
+  text: string;
+  label: string;
+  daemonPids: Set<number>;
+}): Promise<void> {
+  const feedPath = join(params.tempDir, params.fileName);
+  writeFileSync(feedPath, feedRecords(params.messageId, params.text), { mode: 0o600 });
+  const result = await runCommand(
+    [PYTHON, join(params.repo, "scripts", "draft-replay.py"), "feed", params.runDir, feedPath],
+    { cwd: params.repo, timeoutMs: 180_000 },
+  );
+  invariant(
+    result.exitCode === 0,
+    `${params.label} fixture feed failed: ${scrub(result.stderr || result.stdout).slice(0, 500)}`,
+  );
+  try {
+    const feedInfo: unknown = JSON.parse(result.stdout);
+    if (isRecord(feedInfo) && typeof feedInfo.daemon_pid === "number") {
+      params.daemonPids.add(feedInfo.daemon_pid);
+    }
+  } catch {
+    // Feed success already carries the exit status; daemon pid is also in control.json.
+  }
 }
 
 function feedRecords(id: string, text: string): string {
@@ -720,10 +824,28 @@ function feedRecords(id: string, text: string): string {
 async function main(): Promise<void> {
   const repo = resolve(process.env.WHATSAPP_CONNECTOR_REPO?.trim() || DEFAULT_REPO);
   const tempDir = mkdtempSync(join(tmpdir(), "overseer-waconnectd-e2e-"));
-  const state: ResourceState = { daemonPids: new Set() };
+  const state: ResourceState = { repo, daemonPids: new Set() };
   let summary: Record<string, unknown> | undefined;
   let failure: unknown;
   let cleanup: CleanupReport | undefined;
+  let cleanupPromise: Promise<CleanupReport> | undefined;
+  const cleanupOnce = (): Promise<CleanupReport> => {
+    cleanupPromise ??= cleanupResources(state, tempDir);
+    return cleanupPromise;
+  };
+  let signalHandled = false;
+  const handleSignal = (signal: "SIGINT" | "SIGTERM") => {
+    if (signalHandled) return;
+    signalHandled = true;
+    const code = signal === "SIGINT" ? 130 : 143;
+    void cleanupOnce().finally(() => {
+      process.exit(code);
+    });
+  };
+  const onSigInt = () => handleSignal("SIGINT");
+  const onSigTerm = () => handleSignal("SIGTERM");
+  process.once("SIGINT", onSigInt);
+  process.once("SIGTERM", onSigTerm);
 
   try {
     chmodSync(tempDir, 0o700);
@@ -825,6 +947,7 @@ async function main(): Promise<void> {
     state.pool = pool;
 
     const listener = reserveControlListener({ hostname: "127.0.0.1", port: 0 });
+    state.listener = listener;
     const origin = `http://127.0.0.1:${listener.port}`;
 
     const delivered: WatchEventRecord[] = [];
@@ -961,26 +1084,16 @@ async function main(): Promise<void> {
       "Snapshot leaked webhook secret, callback token, or callback URL.",
     );
 
-    const feedOnePath = join(tempDir, "feed-1.json");
-    writeFileSync(feedOnePath, feedRecords(SYNTHETIC_ID_1, SYNTHETIC_TEXT_1), {
-      mode: 0o600,
+    await feedFixture({
+      repo,
+      runDir: fixture.runDir,
+      tempDir,
+      fileName: "feed-1.json",
+      messageId: SYNTHETIC_ID_1,
+      text: SYNTHETIC_TEXT_1,
+      label: "First",
+      daemonPids: state.daemonPids,
     });
-    const feedOne = await runCommand(
-      [PYTHON, join(repo, "scripts", "draft-replay.py"), "feed", fixture.runDir, feedOnePath],
-      { cwd: repo, timeoutMs: 180_000 },
-    );
-    invariant(
-      feedOne.exitCode === 0,
-      `First fixture feed failed: ${scrub(feedOne.stderr || feedOne.stdout).slice(0, 500)}`,
-    );
-    try {
-      const feedInfo: unknown = JSON.parse(feedOne.stdout);
-      if (isRecord(feedInfo) && typeof feedInfo.daemon_pid === "number") {
-        state.daemonPids.add(feedInfo.daemon_pid);
-      }
-    } catch {
-      // Feed success already carries the exit status; daemon pid is also in control.json.
-    }
 
     await waitForCondition(
       "waconnectd webhook delivery, read-only hydration, and WatchRulesBroker dispatch",
@@ -1006,11 +1119,26 @@ async function main(): Promise<void> {
     );
     invariant(
       managerErrors.length === 0,
-      `ConnectorEventManager reported ${managerErrors.length} error(s).`,
+      `ConnectorEventManager reported ${managerErrors.length} error(s): ${scrub(
+        managerErrors[0] instanceof Error
+          ? managerErrors[0].message
+          : String(managerErrors[0] ?? ""),
+      )}`,
     );
     invariant(
       dispatcherErrors.length === 0,
-      `ConnectorEventDispatcher reported ${dispatcherErrors.length} error(s).`,
+      `ConnectorEventDispatcher reported ${dispatcherErrors.length} error(s): ${scrub(
+        dispatcherErrors[0] instanceof Error
+          ? dispatcherErrors[0].message
+          : String(dispatcherErrors[0] ?? ""),
+      )}`,
+    );
+
+    const invocation = fakeBrain.invocations[0];
+    invariant(invocation, "Hydration subagent recorded no prompt invocation.");
+    invariant(
+      /<untrusted_data_[a-f0-9]+\s+source="connector-webhook">/.test(invocation.prompt),
+      "Hydration prompt did not wrap webhook payload in ADR 0003 Layer 1 nonce fence.",
     );
 
     const deliveredEvent = delivered[0];
@@ -1088,7 +1216,7 @@ async function main(): Promise<void> {
       isRecord(replay.body) && replay.body.ok === true && replay.body.duplicate === true,
       "Duplicate Webhook-Id replay did not return { ok: true, duplicate: true }.",
     );
-    await Bun.sleep(250);
+    await dispatcher.drainPending();
     invariant(
       delivered.length === 1,
       "Duplicate replay produced a second WatchRulesBroker delivery.",
@@ -1122,38 +1250,25 @@ async function main(): Promise<void> {
       "Snapshot still lists a subscription after unsubscribe.",
     );
 
-    const feedTwoPath = join(tempDir, "feed-2.json");
-    writeFileSync(feedTwoPath, feedRecords(SYNTHETIC_ID_2, SYNTHETIC_TEXT_2), {
-      mode: 0o600,
+    await feedFixture({
+      repo,
+      runDir: fixture.runDir,
+      tempDir,
+      fileName: "feed-2.json",
+      messageId: SYNTHETIC_ID_2,
+      text: SYNTHETIC_TEXT_2,
+      label: "Second",
+      daemonPids: state.daemonPids,
     });
-    const feedTwo = await runCommand(
-      [PYTHON, join(repo, "scripts", "draft-replay.py"), "feed", fixture.runDir, feedTwoPath],
-      { cwd: repo, timeoutMs: 180_000 },
-    );
-    invariant(
-      feedTwo.exitCode === 0,
-      `Second fixture feed failed: ${scrub(feedTwo.stderr || feedTwo.stdout).slice(0, 500)}`,
-    );
-    try {
-      const feedInfo: unknown = JSON.parse(feedTwo.stdout);
-      if (isRecord(feedInfo) && typeof feedInfo.daemon_pid === "number") {
-        state.daemonPids.add(feedInfo.daemon_pid);
-      }
-    } catch {
-      // Feed success already carries the exit status; daemon pid is also in control.json.
-    }
 
+    // Negative assertion: wait past waconnectd's 5s chat_activity debounce + 1s delivery poll.
     await Bun.sleep(FEED_DEBOUNCE_WAIT_MS);
     invariant(delivered.length === 1, "Post-unsubscribe message produced a new watch delivery.");
     invariant(fakeBrain.invocations.length === 1, "Post-unsubscribe message re-ran hydration.");
     invariant(eventNotifications === 1, "Post-unsubscribe message reached Overseer dispatch.");
 
-    const revokedBody = chatActivityEnvelope(
-      "evt_after_revoke",
-      fixture.chatId,
-      Math.floor(Date.now() / 1000),
-    );
     const revokedNowSec = Math.floor(Date.now() / 1000);
+    const revokedBody = chatActivityEnvelope("evt_after_revoke", fixture.chatId, revokedNowSec);
     const revokedHeaders = signStandardWebhook({
       id: "evt_after_revoke",
       timestampSec: revokedNowSec,
@@ -1214,8 +1329,9 @@ async function main(): Promise<void> {
       "Daemon receipt read_messages row is not marked named_chat.",
     );
     invariant(
-      daemonReceipt.agentActiveSubscriptions.every((count) => count === 0),
-      "Daemon receipt still reports an active subscription after unsubscribe.",
+      daemonReceipt.agentActiveSubscriptions.length >= 1 &&
+        daemonReceipt.agentActiveSubscriptions.every((count) => count === 0),
+      "Daemon receipt did not confirm agent has zero active subscriptions after unsubscribe.",
     );
 
     summary = {
@@ -1261,7 +1377,9 @@ async function main(): Promise<void> {
   } catch (error) {
     failure = error;
   } finally {
-    cleanup = await cleanupResources(state, tempDir);
+    process.off("SIGINT", onSigInt);
+    process.off("SIGTERM", onSigTerm);
+    cleanup = await cleanupOnce();
   }
 
   invariant(cleanup, "Verification cleanup did not run.");
@@ -1300,4 +1418,9 @@ async function main(): Promise<void> {
   );
 }
 
-await main();
+await main().catch((error) => {
+  console.error(
+    `waconnectd connector-events E2E crashed: ${scrub(error instanceof Error ? error.message : String(error))}`,
+  );
+  process.exitCode = 1;
+});
