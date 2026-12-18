@@ -21,7 +21,12 @@ import type { AffectTraceRing } from "./analysis-affect-trace.ts";
 import { summarizeFramePose, type SpatialTraceRing } from "./analysis-spatial-trace.ts";
 import type { SessionFlightRecorder } from "./analysis-flight-recorder.ts";
 import { AnalysisModeCoordinator, type AnalysisBrainFactory } from "./analysis-mode.ts";
-import { BtwCoordinator, type BtwBrainFactory, type BtwContextSnapshot } from "./btw-mode.ts";
+import {
+  BtwCoordinator,
+  readBtwContextSnapshot,
+  type BtwBrainFactory,
+  type BtwContextSnapshot,
+} from "./btw-mode.ts";
 import type { AnalysisSessionStateSnapshot } from "./analysis-tools.ts";
 import { desktopTelemetry } from "./desktop-telemetry.ts";
 import { note } from "./diagnostic-note.ts";
@@ -1190,20 +1195,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     : undefined;
   const btwContextSnapshot = (sessionId: string): BtwContextSnapshot => {
     try {
-      return ledger
-        .replay(sessionId, 0)
-        .events.filter(
-          (
-            event,
-          ): event is Extract<EventEnvelope, { type: "UserTurnFinal" | "AssistantTurnFinal" }> =>
-            (event.type === "UserTurnFinal" || event.type === "AssistantTurnFinal") &&
-            event.ingestionPolicy !== "exclude",
-        )
-        .slice(-12)
-        .map((event) => ({
-          role: event.type === "UserTurnFinal" ? ("user" as const) : ("assistant" as const),
-          text: event.payload.text,
-        }));
+      return readBtwContextSnapshot(ledger.database, sessionId, 12);
     } catch {
       return [];
     }

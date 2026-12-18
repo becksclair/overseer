@@ -297,4 +297,86 @@ describe("Control WebSocket btw.ask / btw.cancel", () => {
     });
     expect(events.length).toBeGreaterThan(0);
   });
+
+  test("clamps overlong and whitespace-only WS error reasons without throwing", async () => {
+    const btw: BtwEndpoint = {
+      ask(request) {
+        if (request.question === "long") return Promise.reject(new Error("E".repeat(2500)));
+        if (request.question === "blank") return Promise.reject(new Error("   "));
+        return Promise.resolve({
+          ok: false,
+          requestId: request.requestId,
+          reason: "   \n\t  ",
+        });
+      },
+      cancel: () => ({ cancelled: false }),
+    };
+    const service = createControlService({
+      port: 0,
+      authenticate: () => ({ kind: "admin" }),
+      btw,
+    });
+    closers.push(() => service.close());
+
+    const socket = new WebSocket(`ws://127.0.0.1:${service.port}/v1/control`, {
+      headers: { Authorization: "Bearer admin", "x-client-id": "btw-err-client" },
+    } as never);
+    closers.push(async () => {
+      socket.close();
+    });
+    const ready = deferred<void>();
+    const waiters = new Map<
+      string,
+      ReturnType<typeof Promise.withResolvers<Record<string, unknown>>>
+    >();
+    socket.addEventListener("message", ({ data }) => {
+      const message = JSON.parse(String(data)) as Record<string, unknown>;
+      if (message.type === "session") ready.resolve();
+      else if (message.type === "btw.error") {
+        const waiter = waiters.get(String(message.requestId ?? ""));
+        if (waiter) {
+          waiters.delete(String(message.requestId ?? ""));
+          waiter.resolve(message);
+        }
+      }
+    });
+    await new Promise((resolve) => socket.addEventListener("open", resolve, { once: true }));
+    socket.send(
+      JSON.stringify({
+        type: "start",
+        sessionId: "sess-err",
+        provider: "openai",
+        owner: "desktop",
+      }),
+    );
+    await ready.promise;
+
+    const sendAndWait = (requestId: string, question: string) => {
+      const waiter = Promise.withResolvers<Record<string, unknown>>();
+      waiters.set(requestId, waiter);
+      socket.send(JSON.stringify({ type: "btw.ask", sessionId: "sess-err", requestId, question }));
+      return waiter.promise;
+    };
+
+    const longReply = await sendAndWait("req-long", "long");
+    expect(longReply.type).toBe("btw.error");
+    expect((longReply.reason as string).length).toBe(2000);
+    expect(longReply.reason).toBe("E".repeat(2000));
+
+    const blankReply = await sendAndWait("req-blank", "blank");
+    expect(blankReply).toEqual({
+      type: "btw.error",
+      sessionId: "sess-err",
+      requestId: "req-blank",
+      reason: "Side question failed.",
+    });
+
+    const returnedBlank = await sendAndWait("req-ret-blank", "ret-blank");
+    expect(returnedBlank).toEqual({
+      type: "btw.error",
+      sessionId: "sess-err",
+      requestId: "req-ret-blank",
+      reason: "Side question failed.",
+    });
+  });
 });

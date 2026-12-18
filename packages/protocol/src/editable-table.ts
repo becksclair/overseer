@@ -132,7 +132,7 @@ export function parseEditableMarkdownTable(source: string): EditableMarkdownTabl
   if (!headerLine.includes("|") || !delimiterLine.includes("|")) return null;
 
   const headers = splitTableRow(headerLine);
-  if (headers.length === 0 || headers.some((cell) => cell.length === 0)) return null;
+  if (headers.length === 0) return null;
   const delimiterCells = splitTableRow(delimiterLine);
   if (delimiterCells.length !== headers.length) return null;
   const alignments: EditableTableAlignment[] = [];
@@ -149,8 +149,13 @@ export function parseEditableMarkdownTable(source: string): EditableMarkdownTabl
     if (line.trim() === "") break;
     if (!line.includes("|")) return null;
     const cells = splitTableRow(line);
-    if (cells.length !== headers.length) return null;
-    rows.push(cells);
+    const normalizedRow =
+      cells.length === headers.length
+        ? cells
+        : cells.length < headers.length
+          ? [...cells, ...Array<string>(headers.length - cells.length).fill("")]
+          : cells.slice(0, headers.length);
+    rows.push(normalizedRow);
     rowIndex += 1;
   }
   while (rowIndex < lines.length) {

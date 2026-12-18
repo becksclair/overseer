@@ -271,6 +271,86 @@ describe("SessionPlanStore", () => {
     expect(store.getPlan("session-1", 1)).toEqual(result.plan);
     database.close();
   });
+
+  test("HistoryDeleteSession and HistoryDeleteAll purge session_plans rows", () => {
+    const ledger = new Ledger(":memory:");
+    try {
+      const store = new SessionPlanStore(ledger.database);
+      ledger.beginConnection("session-1", "openai", "desktop");
+      ledger.beginConnection("session-2", "openai", "desktop");
+      store.replacePlan({
+        voiceSessionId: "session-1",
+        threadGeneration: 1,
+        expectedRevision: 0,
+        title: "Secret checklist",
+        items: [item("a", "Private step")],
+        updatedBy: "user",
+      });
+      store.replacePlan({
+        voiceSessionId: "session-2",
+        threadGeneration: 1,
+        expectedRevision: 0,
+        title: "Keep me",
+        items: [item("b", "Other session step")],
+        updatedBy: "user",
+      });
+
+      const previewOne = ledger.createDeletionPreview("desktop", {
+        scope: { kind: "session", sessionId: "session-1" },
+      });
+      const preparedOne = ledger.prepareDeletion(
+        {
+          protocolVersion: 1,
+          commandId: "del-session-1",
+          eventId: "evt-del-session-1",
+          sessionId: "session-1",
+          provider: "openai",
+          connectionEpoch: 1,
+          source: "desktop",
+          ingestionPolicy: "eligible",
+          createdAt: "2026-01-01T00:00:00.000Z",
+          type: "HistoryDeleteSession",
+          payload: {
+            targetSessionId: "session-1",
+            confirmationToken: previewOne.confirmationToken,
+          },
+        },
+        "desktop",
+      );
+      ledger.finalizeDeletion(preparedOne.operation.deletionOperationId);
+
+      expect(store.getPlan("session-1", 1).revision).toBe(0);
+      expect(store.getPlan("session-1", 1).items).toEqual([]);
+      expect(store.getPlan("session-2", 1).items).toHaveLength(1);
+
+      const previewAll = ledger.createDeletionPreview("desktop", { scope: { kind: "all" } });
+      const preparedAll = ledger.prepareDeletion(
+        {
+          protocolVersion: 1,
+          commandId: "del-all",
+          eventId: "evt-del-all",
+          sessionId: "session-2",
+          provider: "openai",
+          connectionEpoch: 1,
+          source: "desktop",
+          ingestionPolicy: "eligible",
+          createdAt: "2026-01-01T00:00:01.000Z",
+          type: "HistoryDeleteAll",
+          payload: { confirmationToken: previewAll.confirmationToken },
+        },
+        "desktop",
+      );
+      ledger.finalizeDeletion(preparedAll.operation.deletionOperationId);
+
+      expect(
+        ledger.database
+          .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM session_plans")
+          .get(),
+      ).toEqual({ count: 0 });
+    } finally {
+      ledger.close();
+    }
+  });
 });
 
 describe("createSessionPlanToolBinding", () => {
@@ -499,6 +579,30 @@ describe("session plan HTTP and WebSocket wiring", () => {
         await Bun.sleep(10);
       }
       expect(plans.map((plan) => plan.revision)).toEqual([1, 2]);
+
+      const missingItem = await fetch(`${baseUrl}/v1/sessions/session-1/plan/items/missing-id`, {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({ expectedRevision: 2, status: "done" }),
+      });
+      expect(missingItem.status).toBe(404);
+      expect(await missingItem.json()).toMatchObject({
+        ok: false,
+        conflict: false,
+        notFound: true,
+        current: { revision: 2 },
+      });
+
+      const unsupportedMethod = await fetch(`${baseUrl}/v1/sessions/session-1/plan`, {
+        method: "DELETE",
+        headers,
+      });
+      expect(unsupportedMethod.status).toBe(405);
+
+      const unknownSession = await fetch(`${baseUrl}/v1/sessions/unknown-session/plan`, {
+        headers,
+      });
+      expect(unknownSession.status).toBe(403);
     } finally {
       ws.close();
       await service.close();

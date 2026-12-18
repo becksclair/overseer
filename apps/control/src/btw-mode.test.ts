@@ -1,7 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { BRAIN_PROVIDER, BrainOperatorManager } from "@overseer/brain-operator";
 import { fixtureCredentials, startCodexSseFixture } from "@overseer/brain-operator/testing";
-import { BtwCoordinator, buildBtwSystemPrompt, type BtwBrainFactory } from "./btw-mode.ts";
+import {
+  BtwCoordinator,
+  buildBtwSystemPrompt,
+  readBtwContextSnapshot,
+  type BtwBrainFactory,
+} from "./btw-mode.ts";
 import { Ledger } from "./ledger.ts";
 
 const MODEL = { instanceId: BRAIN_PROVIDER, model: "gpt-6.1-terra", options: [] };
@@ -320,6 +325,185 @@ describe("BtwCoordinator", () => {
     expect(withContext).toContain("Read-only context from the ongoing conversation");
     expect(withContext).toContain("User: What did we decide?");
     expect(withContext).toContain("Assistant: Use the patch release.");
+  });
+
+  test("readBtwContextSnapshot includes typed TaskAccepted submissions, respects Reset boundary, and excludes private turns", () => {
+    const ledger = new Ledger(":memory:");
+    cleanups.push(() => ledger.close());
+    const sessionId = "btw-context-session";
+    ledger.startSessionConnection(sessionId, "openai", "desktop");
+
+    // Pre-reset voice and typed turns.
+    ledger.appendEvent(sessionId, 1, {
+      eventId: "evt-pre-voice",
+      source: "openai",
+      ingestionPolicy: "eligible",
+      createdAt: "2026-01-01T00:00:01.000Z",
+      type: "UserTurnFinal",
+      payload: { turnId: "turn-pre-voice", text: "Old spoken turn before reset" },
+    });
+    ledger.commitCommand(
+      {
+        protocolVersion: 1,
+        commandId: "cmd-pre-typed",
+        eventId: "evt-pre-typed",
+        sessionId,
+        provider: "openai",
+        connectionEpoch: 1,
+        source: "desktop",
+        ingestionPolicy: "eligible",
+        taskId: "task-pre",
+        createdAt: "2026-01-01T00:00:02.000Z",
+        type: "TaskSteer",
+        payload: { instruction: "Old typed prompt before reset" },
+      },
+      (command) => [
+        {
+          eventId: "evt-pre-typed-accepted",
+          source: "operator",
+          ingestionPolicy: "eligible",
+          taskId: command.taskId,
+          createdAt: "2026-01-01T00:00:02.000Z",
+          type: "TaskAccepted",
+          payload: {},
+        },
+      ],
+    );
+    ledger.appendEvent(sessionId, 1, {
+      eventId: "evt-pre-assistant",
+      source: "operator",
+      ingestionPolicy: "eligible",
+      createdAt: "2026-01-01T00:00:03.000Z",
+      type: "AssistantTurnFinal",
+      payload: { turnId: "turn-pre-assistant", text: "Old assistant answer before reset" },
+    });
+    ledger.appendTaskEvent("cmd-pre-typed", {
+      eventId: "evt-pre-completed",
+      source: "operator",
+      ingestionPolicy: "eligible",
+      taskId: "task-pre",
+      createdAt: "2026-01-01T00:00:03.500Z",
+      type: "TaskCompleted",
+      payload: { summary: "Done" },
+    });
+    expect(readBtwContextSnapshot(ledger.database, sessionId, 12)).toEqual([
+      { role: "user", text: "Old spoken turn before reset" },
+      { role: "user", text: "Old typed prompt before reset" },
+      { role: "assistant", text: "Old assistant answer before reset" },
+    ]);
+
+    // Reset clears context boundary so pre-reset turns never leak into /btw.
+    ledger.commitSessionReset({
+      protocolVersion: 1,
+      commandId: "cmd-reset",
+      eventId: "evt-reset",
+      sessionId,
+      provider: "openai",
+      connectionEpoch: 1,
+      source: "desktop",
+      ingestionPolicy: "eligible",
+      createdAt: "2026-01-01T00:00:04.000Z",
+      type: "SessionReset",
+      payload: { expectedThreadGeneration: 1, expectedContextEpoch: 1 },
+    });
+    expect(readBtwContextSnapshot(ledger.database, sessionId, 12)).toEqual([]);
+
+    // Post-reset: typed desktop message, excluded turn, and assistant reply.
+    ledger.commitCommand(
+      {
+        protocolVersion: 1,
+        commandId: "cmd-post-typed",
+        eventId: "evt-post-typed",
+        sessionId,
+        provider: "openai",
+        connectionEpoch: 1,
+        source: "desktop",
+        ingestionPolicy: "eligible",
+        taskId: "task-post",
+        createdAt: "2026-01-01T00:00:05.000Z",
+        type: "TaskSteer",
+        payload: { instruction: "Refactor the retry logic" },
+      },
+      (command) => [
+        {
+          eventId: "evt-post-typed-accepted",
+          source: "operator",
+          ingestionPolicy: "eligible",
+          taskId: command.taskId,
+          createdAt: "2026-01-01T00:00:05.000Z",
+          type: "TaskAccepted",
+          payload: {},
+        },
+      ],
+    );
+    ledger.appendEvent(sessionId, 1, {
+      eventId: "evt-post-excluded",
+      source: "openai",
+      ingestionPolicy: "exclude",
+      createdAt: "2026-01-01T00:00:06.000Z",
+      type: "UserTurnFinal",
+      payload: { turnId: "turn-post-excluded", text: "Secret excluded turn" },
+    });
+    ledger.appendEvent(sessionId, 1, {
+      eventId: "evt-post-assistant",
+      source: "operator",
+      ingestionPolicy: "eligible",
+      createdAt: "2026-01-01T00:00:07.000Z",
+      type: "AssistantTurnFinal",
+      payload: { turnId: "turn-post-assistant", text: "Working on the retry logic now." },
+    });
+    // Mid-run: /btw already sees the in-flight typed instruction before TaskCompleted.
+    expect(readBtwContextSnapshot(ledger.database, sessionId, 12)).toEqual([
+      { role: "user", text: "Refactor the retry logic" },
+      { role: "assistant", text: "Working on the retry logic now." },
+    ]);
+
+    ledger.appendTaskEvent("cmd-post-typed", {
+      eventId: "evt-post-completed",
+      source: "operator",
+      ingestionPolicy: "eligible",
+      taskId: "task-post",
+      createdAt: "2026-01-01T00:00:07.500Z",
+      type: "TaskCompleted",
+      payload: { summary: "Refactored" },
+    });
+
+    // Voice-originated TaskSteer has no submission field (voice turn is already UserTurnFinal).
+    ledger.commitCommand(
+      {
+        protocolVersion: 1,
+        commandId: "cmd-post-voice-task",
+        eventId: "evt-post-voice-task",
+        sessionId,
+        provider: "openai",
+        connectionEpoch: 1,
+        source: "openai",
+        ingestionPolicy: "eligible",
+        taskId: "task-voice",
+        createdAt: "2026-01-01T00:00:08.000Z",
+        type: "TaskSteer",
+        payload: { instruction: "Duplicate spoken delegation" },
+      },
+      (command) => [
+        {
+          eventId: "evt-post-voice-accepted",
+          source: "operator",
+          ingestionPolicy: "eligible",
+          taskId: command.taskId,
+          createdAt: "2026-01-01T00:00:08.000Z",
+          type: "TaskAccepted",
+          payload: {},
+        },
+      ],
+    );
+
+    expect(readBtwContextSnapshot(ledger.database, sessionId, 12)).toEqual([
+      { role: "user", text: "Refactor the retry logic" },
+      { role: "assistant", text: "Working on the retry logic now." },
+    ]);
+    expect(readBtwContextSnapshot(ledger.database, sessionId, 1)).toEqual([
+      { role: "assistant", text: "Working on the retry logic now." },
+    ]);
   });
 });
 

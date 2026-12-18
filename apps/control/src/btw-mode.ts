@@ -1,6 +1,7 @@
+import type { Database } from "bun:sqlite";
 import type { BrainOperatorManager } from "@overseer/brain-operator";
 import type { OperatorContract, OperatorModelSelection } from "@overseer/operator-contract";
-import type { BtwAskResponse } from "@overseer/protocol";
+import { parseEventEnvelope, type BtwAskResponse, type EventEnvelope } from "@overseer/protocol";
 
 export type BtwBrainFactory = Pick<BrainOperatorManager, "createEphemeral" | "discard">;
 
@@ -89,6 +90,81 @@ export function buildBtwSystemPrompt(context?: BtwContextSnapshot | null): strin
     "Read-only context from the ongoing conversation (most recent last; it may be incomplete):",
     formatted,
   ].join("\n");
+}
+
+/**
+ * Reads a bounded, read-only tail of the active conversation generation for `/btw` context.
+ * Respects the active binding's Reset boundary (`context_start_sequence`), excludes
+ * `ingestionPolicy: "exclude"` events, and includes typed `TaskAccepted` submissions alongside
+ * voice `UserTurnFinal` / `AssistantTurnFinal` turns.
+ */
+export function readBtwContextSnapshot(
+  database: Database,
+  sessionId: string,
+  maxItems = 12,
+): BtwContextMessage[] {
+  const limit = Math.max(1, Math.floor(maxItems));
+  const binding = database
+    .query<{ context_start_sequence: number | null }, [string]>(`
+      SELECT context_start_sequence
+      FROM operator_thread_bindings
+      WHERE voice_session_id = ? AND status = 'active'
+    `)
+    .get(sessionId);
+  let contextStartSequence: number;
+  if (binding) {
+    if (binding.context_start_sequence === null) return [];
+    contextStartSequence = binding.context_start_sequence;
+  } else {
+    const anyBinding = database
+      .query<{ count: number }, [string]>(
+        "SELECT COUNT(*) AS count FROM operator_thread_bindings WHERE voice_session_id = ?",
+      )
+      .get(sessionId);
+    if ((anyBinding?.count ?? 0) > 0) return [];
+    contextStartSequence = 0;
+  }
+
+  const rows = database
+    .query<{ envelope_json: string }, [string, number, number]>(`
+      SELECT envelope_json
+      FROM session_events
+      WHERE session_id = ?
+        AND sequence > ?
+        AND (
+          event_type IN ('UserTurnFinal', 'AssistantTurnFinal')
+          OR (
+            event_type = 'TaskAccepted'
+            AND length(trim(COALESCE(json_extract(envelope_json, '$.payload.submission.text'), ''))) > 0
+          )
+        )
+        AND COALESCE(json_extract(envelope_json, '$.ingestionPolicy'), 'eligible') != 'exclude'
+      ORDER BY sequence DESC
+      LIMIT ?
+    `)
+    .all(sessionId, contextStartSequence, limit);
+
+  const newestFirst: BtwContextMessage[] = [];
+  for (const row of rows) {
+    let parsed: EventEnvelope;
+    try {
+      parsed = parseEventEnvelope(JSON.parse(row.envelope_json));
+    } catch {
+      continue;
+    }
+    if (parsed.ingestionPolicy === "exclude") continue;
+    if (parsed.type === "UserTurnFinal") {
+      const text = parsed.payload.text.trim();
+      if (text) newestFirst.push({ role: "user", text });
+    } else if (parsed.type === "AssistantTurnFinal") {
+      const text = parsed.payload.text.trim();
+      if (text) newestFirst.push({ role: "assistant", text });
+    } else if (parsed.type === "TaskAccepted") {
+      const text = parsed.payload.submission?.text.trim();
+      if (text) newestFirst.push({ role: "user", text });
+    }
+  }
+  return newestFirst.toReversed();
 }
 
 type ActiveBtwRequest = {

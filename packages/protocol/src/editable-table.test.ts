@@ -81,15 +81,33 @@ describe("editable Markdown table codec", () => {
     });
   });
 
+  test("accepts GFM empty header cells and normalizes ragged body row widths", () => {
+    expect(
+      parseEditableMarkdownTable(
+        [
+          "|  | Item | Notes |",
+          "| --- | --- | --- |",
+          "| 1 | Apples |",
+          "| 2 | Pears | Fresh | Extra |",
+        ].join("\n"),
+      ),
+    ).toEqual({
+      headers: ["", "Item", "Notes"],
+      alignments: ["none", "none", "none"],
+      rows: [
+        ["1", "Apples", ""],
+        ["2", "Pears", "Fresh"],
+      ],
+    });
+  });
+
   test("rejects malformed or non-table documents strictly", () => {
     const invalid = [
       "",
       "just prose",
       "| A | B |",
       "| A | B |\n| --- |",
-      "| A | B |\n| --- | --- |\n| only one |",
       "| A | B |\n| --- | x |\n| 1 | 2 |",
-      "|  | B |\n| --- | --- |\n| 1 | 2 |",
       "| A | B |\n| --- | --- |\n| 1 | 2 |\n\ntrailing prose",
       "---\nno closing fence\n| A |\n| --- |",
       "Intro line\nSecond prose line\n| A |\n| --- |\n| 1 |",

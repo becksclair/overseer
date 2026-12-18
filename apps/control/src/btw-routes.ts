@@ -23,6 +23,16 @@ export type BtwEndpoint = {
 
 export const BTW_HTTP_BODY_MAX_BYTES = 16 * 1024;
 export const BTW_WS_MESSAGE_TYPES = ["btw.ask", "btw.cancel"] as const;
+const BTW_ERROR_REASON_MAX_CHARS = 2000;
+const DEFAULT_BTW_ERROR_REASON = "Side question failed.";
+
+function normalizeBtwErrorReason(reason: string): string {
+  const trimmed = reason.trim();
+  if (!trimmed) return DEFAULT_BTW_ERROR_REASON;
+  return trimmed.length > BTW_ERROR_REASON_MAX_CHARS
+    ? trimmed.slice(0, BTW_ERROR_REASON_MAX_CHARS)
+    : trimmed;
+}
 
 const json = (value: unknown, status = 200) => Response.json(value, { status });
 const errorResponse = (code: string, message: string, status = 400) =>
@@ -67,7 +77,7 @@ export async function handleBtwHttpRequest(input: {
       {
         ok: false,
         requestId,
-        reason: error instanceof Error && error.message ? error.message : "Side question failed.",
+        reason: normalizeBtwErrorReason(error instanceof Error ? error.message : ""),
       } satisfies BtwAskResponse,
       200,
     );
@@ -104,7 +114,7 @@ export async function handleBtwWsMessage(input: {
         type: "btw.error",
         sessionId: rawSessionId,
         requestId,
-        reason,
+        reason: normalizeBtwErrorReason(reason),
         ...(cancelled !== undefined ? { cancelled } : {}),
       }),
     );

@@ -89,4 +89,34 @@ describe("createBtwControlClient", () => {
     expect(await failing.ask("q")).toEqual({ ok: false, reason: "offline" });
     expect((await client.ask("   ")).ok).toBe(false);
   });
+
+  test("does not settle or hang a pending ask when a mismatched-session event shares its requestId", async () => {
+    const { client } = harness();
+    const outcome = client.ask("real question");
+    expect(client.pendingCount()).toBe(1);
+    expect(
+      client.handleMessage({
+        type: "btw.result",
+        sessionId: "other-session",
+        requestId: "req-1",
+        question: "real question",
+        answer: "wrong session",
+        durationMs: 2,
+      }),
+    ).toBe(true);
+    expect(client.pendingCount()).toBe(1);
+
+    expect(
+      client.handleMessage({
+        type: "btw.result",
+        sessionId: "sess-1",
+        requestId: "req-1",
+        question: "real question",
+        answer: "right session",
+        durationMs: 4,
+      }),
+    ).toBe(true);
+    expect(await outcome).toEqual({ ok: true, answer: "right session", durationMs: 4 });
+    expect(client.pendingCount()).toBe(0);
+  });
 });

@@ -45,6 +45,20 @@ export function planProgress(plan: Pick<SessionPlan, "items">) {
   return { done, total: plan.items.length };
 }
 
+/**
+ * Prevents late HTTP responses or broadcasts from moving a displayed plan backward within the
+ * same `(sessionId, threadGeneration)`. Switching sessions or advancing `threadGeneration`
+ * (for example after Reset) always accepts the incoming plan.
+ */
+export function shouldApplyPlanUpdate(current: SessionPlan | null, incoming: SessionPlan): boolean {
+  if (!current) return true;
+  if (current.sessionId !== incoming.sessionId) return true;
+  if (current.threadGeneration !== incoming.threadGeneration) {
+    return incoming.threadGeneration > current.threadGeneration;
+  }
+  return incoming.revision >= current.revision;
+}
+
 function newPlanItemId(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
     return `item_${crypto.randomUUID().slice(0, 8)}`;
@@ -79,20 +93,35 @@ export function PlanChecklistPanel({
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [newItemText, setNewItemText] = useState("");
   const requestGeneration = useRef(0);
+  const inFlightRef = useRef(false);
+  const planRef = useRef<SessionPlan | null>(plan);
+  planRef.current = plan;
+
+  function applyPlan(incoming: SessionPlan, notifyParent = false): boolean {
+    if (!shouldApplyPlanUpdate(planRef.current, incoming)) return false;
+    planRef.current = incoming;
+    setPlan(incoming);
+    if (notifyParent) onPlanChange?.(incoming);
+    return true;
+  }
 
   useEffect(() => {
     requestGeneration.current += 1;
     const generation = requestGeneration.current;
+    inFlightRef.current = false;
+    setBusy(false);
     setDrafts({});
     setError("");
     setNotice("");
     setNewItemText("");
     if (!sessionId) {
+      planRef.current = null;
       setPlan(null);
       setLoading(false);
       return;
     }
     if (initialPlan && initialPlan.sessionId === sessionId) {
+      planRef.current = initialPlan;
       setPlan(initialPlan);
       setLoading(false);
       return;
@@ -102,8 +131,7 @@ export function PlanChecklistPanel({
       .getPlan(sessionId)
       .then((loaded) => {
         if (generation !== requestGeneration.current) return;
-        setPlan(loaded);
-        onPlanChange?.(loaded);
+        applyPlan(loaded, true);
       })
       .catch((failure: unknown) => {
         if (generation !== requestGeneration.current) return;
@@ -117,45 +145,46 @@ export function PlanChecklistPanel({
 
   useEffect(() => {
     if (!externalPlan || !sessionId || externalPlan.sessionId !== sessionId) return;
-    setPlan(externalPlan);
-    setDrafts({});
+    if (applyPlan(externalPlan)) setDrafts({});
     setLoading(false);
   }, [externalPlan, sessionId]);
 
   async function mutate(action: () => Promise<SessionPlanMutationResult>): Promise<boolean> {
-    if (busy) return false;
+    if (inFlightRef.current) return false;
+    const generation = requestGeneration.current;
+    inFlightRef.current = true;
     setBusy(true);
     setError("");
     try {
       const result = await action();
+      if (generation !== requestGeneration.current) return false;
       if (result.ok) {
-        setPlan(result.plan);
+        if (applyPlan(result.plan, true)) setDrafts({});
         setNotice("");
-        setDrafts({});
-        onPlanChange?.(result.plan);
         return true;
       }
       if ("conflict" in result && result.conflict) {
-        setPlan(result.current);
-        setDrafts({});
+        if (applyPlan(result.current, true)) setDrafts({});
         setNotice(formatPlanConflictNotice(result.current.revision));
-        onPlanChange?.(result.current);
         return false;
       }
       if ("notFound" in result && result.notFound) {
-        setPlan(result.current);
-        setDrafts({});
+        if (applyPlan(result.current, true)) setDrafts({});
         setNotice("");
         setError("That plan item is no longer present; refreshed the current plan.");
-        onPlanChange?.(result.current);
         return false;
       }
       return false;
     } catch (failure) {
-      setError(failure instanceof Error ? failure.message : "Unable to update the plan.");
+      if (generation === requestGeneration.current) {
+        setError(failure instanceof Error ? failure.message : "Unable to update the plan.");
+      }
       return false;
     } finally {
-      setBusy(false);
+      if (generation === requestGeneration.current) {
+        inFlightRef.current = false;
+        setBusy(false);
+      }
     }
   }
 

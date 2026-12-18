@@ -2080,7 +2080,6 @@ window.overseer.control.onMessage((raw) => {
       const messageText = error?.message ?? "Control request failed";
       lateOutcomeClient.rejectAll(new Error(messageText));
       deliveryController.rejectPending(new Error(messageText));
-      btwClient.rejectPending(messageText);
       if (!identity) {
         rejectControlReady?.(new Error(messageText));
         return;

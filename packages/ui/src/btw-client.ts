@@ -147,8 +147,10 @@ export function createBtwControlClient(transport: BtwControlTransport): BtwContr
           : btwErrorEventSchema.safeParse(message);
       if (!parsed.success) return true;
       const event = parsed.data;
+      const existing = pending.get(event.requestId);
+      if (!existing || existing.sessionId !== event.sessionId) return true;
       const entry = settle(event.requestId);
-      if (!entry || entry.sessionId !== event.sessionId) return true;
+      if (!entry) return true;
       if (event.type === "btw.result") {
         entry.resolve({
           ok: true,

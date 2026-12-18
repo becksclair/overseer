@@ -72,6 +72,17 @@ export function migrateSessionPlanStore(database: Database): void {
   `);
 }
 
+/** Removes all persisted plan revisions for a deleted voice session. Safe before migration. */
+export function purgeSessionPlans(database: Database, sessionId: string): void {
+  const exists = database
+    .query<{ name: string }, []>(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'session_plans'",
+    )
+    .get();
+  if (!exists) return;
+  database.query("DELETE FROM session_plans WHERE voice_session_id = ?").run(sessionId);
+}
+
 function cloneItems(items: readonly SessionPlanItem[]): SessionPlanItem[] {
   return items.map((item) => ({ ...item }));
 }

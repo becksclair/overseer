@@ -6,6 +6,7 @@ import {
   nextStatusForToggle,
   PlanChecklistPanel,
   planProgress,
+  shouldApplyPlanUpdate,
   type PlanChecklistPanelApi,
 } from "./plan-checklist-panel.tsx";
 
@@ -66,6 +67,13 @@ test("supports default collapsed state and renders conflict refresh notice forma
   expect(nextStatusForToggle("done")).toBe("pending");
   expect(nextStatusForToggle("blocked")).toBe("done");
   expect(planProgress(plan)).toEqual({ done: 1, total: 2 });
+  expect(shouldApplyPlanUpdate(null, plan)).toBe(true);
+  expect(shouldApplyPlanUpdate(plan, { ...plan, revision: 3 })).toBe(false);
+  expect(shouldApplyPlanUpdate(plan, { ...plan, revision: 4 })).toBe(true);
+  expect(shouldApplyPlanUpdate(plan, { ...plan, revision: 5 })).toBe(true);
+  expect(shouldApplyPlanUpdate(plan, { ...plan, threadGeneration: 2, revision: 0 })).toBe(true);
+  expect(shouldApplyPlanUpdate({ ...plan, threadGeneration: 2, revision: 1 }, plan)).toBe(false);
+  expect(shouldApplyPlanUpdate(plan, { ...plan, sessionId: "session-2", revision: 0 })).toBe(true);
 });
 
 test("does not render when no session is active and handles empty plans", () => {
