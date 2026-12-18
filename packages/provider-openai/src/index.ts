@@ -34,14 +34,37 @@ import {
   type WaitingTask,
 } from "./intent.ts";
 
-import { analysisModePhrase, isAnalysisExitPrefix } from "./analysis-phrases.ts";
+import {
+  ANALYSIS_ENTER_PHRASES,
+  ANALYSIS_EXIT_PHRASES,
+  analysisModePhrase,
+  evaluateAnalysisModePhrase,
+  isAnalysisExitPrefix,
+  isAssistantAddressOnly,
+  resolveAnalysisAssistantName,
+  type AnalysisTriggerMatchVia,
+  type AnalysisTriggerRejectReason,
+} from "./analysis-phrases.ts";
 import {
   openAiPrompts,
   type DesktopHostLabelInput,
   type OpenAiLivePrompts,
 } from "./prompts/index.ts";
 import { desktopPhrase, type DesktopPhrase } from "./desktop-phrases.ts";
-export { analysisModePhrase, type AnalysisModePhrase } from "./analysis-phrases.ts";
+export {
+  ANALYSIS_ENTER_PHRASES,
+  ANALYSIS_EXIT_PHRASES,
+  analysisModePhrase,
+  evaluateAnalysisModePhrase,
+  isAnalysisExitPrefix,
+  isAssistantAddressOnly,
+  resolveAnalysisAssistantName,
+  type AnalysisModePhrase,
+  type AnalysisPhraseEvaluation,
+  type AnalysisPhraseOptions,
+  type AnalysisTriggerMatchVia,
+  type AnalysisTriggerRejectReason,
+} from "./analysis-phrases.ts";
 export type { DesktopPhrase } from "./desktop-phrases.ts";
 export { createOpenAiEventChannel } from "./openai-event-channel.ts";
 export {
@@ -204,11 +227,38 @@ export type LiveAnalysisQuestion = {
   text: string;
 };
 
+export type AnalysisTriggerTraceEntry = {
+  at: string;
+  startMs: number;
+  endMs: number;
+  inAnalysisMode: boolean;
+  matched: boolean;
+  kind?: "enter" | "exit";
+  forget?: boolean;
+  via?: AnalysisTriggerMatchVia;
+  reason?: AnalysisTriggerRejectReason;
+  detail?: string;
+  rawText: string;
+  cleanedText: string;
+  strippedTags?: string[];
+  priorAddressAgeMs?: number;
+};
+
+export type LiveAnalysisVoiceTriggersSnapshot = {
+  assistantName: string;
+  enterPhrases: readonly string[];
+  exitPhrases: readonly string[];
+  splitAddressWindowMs: number;
+  priorAddressActive: boolean;
+  recentEvaluations: AnalysisTriggerTraceEntry[];
+};
+
 export type LiveCallStateSnapshot = {
   standby: boolean;
   analysisMode: boolean;
   register: Register;
   liveContextUsageRatio: number | null;
+  voiceTriggers: LiveAnalysisVoiceTriggersSnapshot;
 };
 
 export type AndroidScreenOffer = {
@@ -288,6 +338,8 @@ export const DEFAULT_TIMING = {
   userTurnGapMs: 1_600,
   /** Fast settle window for complete, non-prefix Analysis Mode triggers (enter / freeze / exit+forget). */
   analysisPhraseGapMs: 250,
+  /** How long a bare assistant address turn ("Kate") stays open for a split-turn Analysis Mode trigger. */
+  analysisAddressWindowMs: 8_000,
   /** Fast settle window for diagnostic questions during Analysis Mode once speech stops or delegates. */
   analysisQuestionGapMs: 350,
   /** The same, once the voice model has already raised a delegation for the turn. */
@@ -552,6 +604,8 @@ type OpenTurn = {
   text: string;
   startMs: number;
   endMs: number;
+  /** Wall-clock timestamp when this open turn first received a delta. */
+  startedAt: number;
   timer?: Timer;
   /** When the last transcribed words arrived. */
   heardAt?: number;
@@ -615,6 +669,10 @@ type ActiveCall = {
   preAnalysisAsked?: string;
   preAnalysisResults?: string[];
   analysisQuerySeq?: number;
+  /** Last bare assistant-address user turn ("Kate" / "Cate") for split-turn trigger matching. */
+  lastAddressOnly?: { wallAt: number };
+  /** RAM-only bounded ring of recent Analysis Mode voice trigger evaluations (hits & near-misses). */
+  analysisTriggerTrace: AnalysisTriggerTraceEntry[];
   /** Tracks whether provider VAD most recently reported user speech_stopped for the active utterance. */
   userSpeechStopped?: boolean;
   pendingAnalysisInstructions?: Array<{
@@ -1216,6 +1274,7 @@ export class OpenAiLiveGateway {
         watchPending: new Set(),
         lastTranscriptAt: Date.now(),
         idleNudges: [],
+        analysisTriggerTrace: [],
       };
       const publish = input.onOrdinaryDialogue;
       if (publish && this.opts.onTurn && !input.isMediaReconnect) {
@@ -1520,7 +1579,9 @@ export class OpenAiLiveGateway {
         call.open.user.speechStopped = undefined;
         // If a fast Analysis Mode trigger or question timer was armed while the user paused
         // mid-sentence, push it back out to userTurnGapMs so continuing speech cannot commit early.
-        const phrase = analysisModePhrase(call.open.user.text, call.assistantName);
+        const phrase = analysisModePhrase(call.open.user.text, call.assistantName, {
+          priorAddress: this.hasFreshAddress(call, call.open.user.startedAt),
+        });
         if (call.analysis || phrase?.kind === "enter") {
           const extendedAt = Date.now() + this.timing.userTurnGapMs;
           if ((call.open.user.endsAt ?? 0) < extendedAt) {
@@ -1627,6 +1688,7 @@ export class OpenAiLiveGateway {
   private setStandby(call: ActiveCall, standby: boolean, eventId: unknown): void {
     if (call.standby === standby) return;
     call.standby = standby;
+    if (standby) call.lastAddressOnly = undefined;
     this.diagnose(call, "call.standby", { standby });
     if (!standby) call.lastTranscriptAt = Date.now();
     this.scheduleIdleNudge(call);
@@ -1952,13 +2014,17 @@ export class OpenAiLiveGateway {
     if (role === "assistant") call.ackDueUntil = undefined;
     if (call.idleNudges.length > 0) this.scheduleIdleNudge(call);
     // If the assistant starts replying while an open user turn already matches an Analysis Mode
-    // trigger phrase, flush the user turn immediately so call.analysis flips before she keeps riffing.
+    // trigger phrase (or is a bare assistant address like "Cate" before she says "Mhm."), flush
+    // the user turn immediately so mode flips or split-address state commits before the next turn.
     if (role === "assistant" && !call.open.assistant && call.open.user) {
-      const pendingPhrase = analysisModePhrase(call.open.user.text, call.assistantName);
+      const pendingPhrase = analysisModePhrase(call.open.user.text, call.assistantName, {
+        priorAddress: this.hasFreshAddress(call, call.open.user.startedAt),
+      });
       if (
-        pendingPhrase &&
-        (pendingPhrase.kind === "enter" ||
-          (call.analysis && pendingPhrase.kind === "exit" && pendingPhrase.forget))
+        (pendingPhrase &&
+          (pendingPhrase.kind === "enter" ||
+            (call.analysis && pendingPhrase.kind === "exit" && pendingPhrase.forget))) ||
+        (!call.analysis && isAssistantAddressOnly(call.open.user.text, call.assistantName))
       ) {
         this.finishTurn(call, "user");
       }
@@ -1976,7 +2042,7 @@ export class OpenAiLiveGateway {
       call.lastTranscriptAt,
     );
     if (!turn) {
-      turn = { text: "", startMs: Number(event.start_ms) || 0, endMs: 0 };
+      turn = { text: "", startMs: Number(event.start_ms) || 0, endMs: 0, startedAt: Date.now() };
       if (role === "user" && call.visualArm && Date.now() <= call.visualArm.armedUntil) {
         turn.armedCapture = call.visualArm;
       }
@@ -2109,7 +2175,8 @@ export class OpenAiLiveGateway {
       handoffWordsMs,
       handoffSettleMs,
     } = this.timing;
-    const phrase = analysisModePhrase(turn.text, call.assistantName);
+    const priorAddress = this.hasFreshAddress(call, turn.startedAt);
+    const phrase = analysisModePhrase(turn.text, call.assistantName, { priorAddress });
     if (
       phrase &&
       (phrase.kind === "enter" || (call.analysis && phrase.kind === "exit" && phrase.forget))
@@ -2117,12 +2184,14 @@ export class OpenAiLiveGateway {
       const fastMs = turn.speechStopped ? Math.min(analysisPhraseGapMs, 100) : analysisPhraseGapMs;
       return Math.min(userTurnGapMs, fastMs);
     }
-    // Preserve full userTurnGapMs on plain "exit analysis mode" and in-progress exit prefixes
-    // ("Kate, exit", "Kate, exit analysis mode and...") so chunked/paused exit+forget is never cut off.
+    // Preserve full userTurnGapMs on plain "exit analysis mode", in-progress exit prefixes
+    // ("Kate, exit", "Kate, exit analysis mode and..."), and bare assistant address ("Kate")
+    // so chunked/paused exit commands are never prematurely dispatched as diagnostic questions.
     if (
       call.analysis &&
       ((phrase?.kind === "exit" && !phrase.forget) ||
-        isAnalysisExitPrefix(turn.text, call.assistantName))
+        isAnalysisExitPrefix(turn.text, call.assistantName, { priorAddress }) ||
+        isAssistantAddressOnly(turn.text, call.assistantName))
     ) {
       return userTurnGapMs;
     }
@@ -2170,8 +2239,92 @@ export class OpenAiLiveGateway {
       this.giveToCamera(call, turn);
     }
     const desktopSpeech = !armedCapture && !turn.androidScreen ? turn.desktopSpeech : undefined;
-    const analysisPhrase =
-      role === "user" && route ? analysisModePhrase(text, call.assistantName) : undefined;
+    const priorAddressAgeMs =
+      role === "user" && route ? this.priorAddressAgeMs(call, turn.startedAt) : undefined;
+    const priorAddress =
+      priorAddressAgeMs !== undefined && priorAddressAgeMs <= this.timing.analysisAddressWindowMs;
+    const triggerEval =
+      role === "user" && route
+        ? evaluateAnalysisModePhrase(text, call.assistantName, { priorAddress })
+        : undefined;
+    const analysisPhrase = triggerEval?.matched ? triggerEval.phrase : undefined;
+    const privateTurn = Boolean(turn.analysis || call.analysis);
+    if (role === "user" && route && triggerEval && !turn.analysisForgotten) {
+      const wasInAnalysis = call.analysis === true;
+      if (triggerEval.matched) {
+        if (triggerEval.phrase.kind === "exit" && !wasInAnalysis) {
+          this.recordAnalysisTrigger(
+            call,
+            {
+              at: new Date().toISOString(),
+              startMs: turn.startMs,
+              endMs: turn.endMs,
+              inAnalysisMode: privateTurn,
+              matched: false,
+              kind: "exit",
+              forget: triggerEval.phrase.forget,
+              via: triggerEval.via,
+              reason: "not_in_analysis_mode",
+              detail: "Exit trigger matched while Analysis Mode was inactive.",
+              rawText: triggerEval.rawText,
+              cleanedText: triggerEval.cleanedText,
+              ...(triggerEval.strippedTags.length
+                ? { strippedTags: triggerEval.strippedTags }
+                : {}),
+              ...(priorAddressAgeMs !== undefined ? { priorAddressAgeMs } : {}),
+            },
+            privateTurn,
+          );
+        } else {
+          this.recordAnalysisTrigger(
+            call,
+            {
+              at: new Date().toISOString(),
+              startMs: turn.startMs,
+              endMs: turn.endMs,
+              inAnalysisMode: privateTurn,
+              matched: true,
+              kind: triggerEval.phrase.kind,
+              ...(triggerEval.phrase.kind === "exit" ? { forget: triggerEval.phrase.forget } : {}),
+              via: triggerEval.via,
+              rawText: triggerEval.rawText,
+              cleanedText: triggerEval.cleanedText,
+              ...(triggerEval.strippedTags.length
+                ? { strippedTags: triggerEval.strippedTags }
+                : {}),
+              ...(priorAddressAgeMs !== undefined ? { priorAddressAgeMs } : {}),
+            },
+            privateTurn,
+          );
+        }
+      } else if (
+        triggerEval.nearMiss &&
+        !(privateTurn && triggerEval.reason === "negation_or_question")
+      ) {
+        this.recordAnalysisTrigger(
+          call,
+          {
+            at: new Date().toISOString(),
+            startMs: turn.startMs,
+            endMs: turn.endMs,
+            inAnalysisMode: privateTurn,
+            matched: false,
+            reason: triggerEval.reason,
+            detail: triggerEval.detail,
+            rawText: triggerEval.rawText,
+            cleanedText: triggerEval.cleanedText,
+            ...(triggerEval.strippedTags.length ? { strippedTags: triggerEval.strippedTags } : {}),
+            ...(priorAddressAgeMs !== undefined ? { priorAddressAgeMs } : {}),
+          },
+          privateTurn,
+        );
+      }
+      if (!triggerEval.matched && isAssistantAddressOnly(text, call.assistantName)) {
+        call.lastAddressOnly = { wallAt: Date.now() };
+      } else {
+        call.lastAddressOnly = undefined;
+      }
+    }
     const isAnalysisTurn = Boolean(
       turn.analysis || call.analysis || analysisPhrase?.kind === "enter",
     );
@@ -4429,6 +4582,46 @@ export class OpenAiLiveGateway {
     return this.calls.get(voiceSessionId)?.analysis === true;
   }
 
+  private priorAddressAgeMs(call: ActiveCall, atMs = Date.now()): number | undefined {
+    if (!call.lastAddressOnly) return undefined;
+    return Math.max(0, atMs - call.lastAddressOnly.wallAt);
+  }
+
+  private hasFreshAddress(call: ActiveCall, atMs = Date.now()): boolean {
+    const age = this.priorAddressAgeMs(call, atMs);
+    return age !== undefined && age <= this.timing.analysisAddressWindowMs;
+  }
+
+  private recordAnalysisTrigger(
+    call: ActiveCall,
+    entry: AnalysisTriggerTraceEntry,
+    redactContent: boolean,
+  ): void {
+    call.analysisTriggerTrace.push(entry);
+    if (call.analysisTriggerTrace.length > 16) call.analysisTriggerTrace.shift();
+    this.diagnose(call, "analysis.trigger", {
+      inAnalysisMode: entry.inAnalysisMode,
+      matched: entry.matched,
+      ...(entry.kind ? { kind: entry.kind } : {}),
+      ...(entry.forget !== undefined ? { forget: entry.forget } : {}),
+      ...(entry.via ? { via: entry.via } : {}),
+      ...(entry.reason ? { reason: entry.reason } : {}),
+      ...(entry.priorAddressAgeMs !== undefined
+        ? { priorAddressAgeMs: entry.priorAddressAgeMs }
+        : {}),
+      ...(redactContent
+        ? { rawLength: entry.rawText.length }
+        : {
+            ...(entry.detail ? { detail: entry.detail } : {}),
+            ...(entry.strippedTags?.length ? { strippedTags: entry.strippedTags } : {}),
+            rawText: entry.rawText,
+            cleanedText: entry.cleanedText,
+          }),
+      startMs: entry.startMs,
+      endMs: entry.endMs,
+    });
+  }
+
   /** Snapshot of live gateway state for Analysis Mode's `inspect_session_state`. */
   callStateSnapshot(voiceSessionId: string): LiveCallStateSnapshot | undefined {
     const call = this.calls.get(voiceSessionId);
@@ -4438,6 +4631,20 @@ export class OpenAiLiveGateway {
       analysisMode: call.analysis === true,
       register: call.register.current,
       liveContextUsageRatio: call.lastContextRatio ?? null,
+      voiceTriggers: {
+        assistantName: resolveAnalysisAssistantName(call.assistantName),
+        enterPhrases: [...ANALYSIS_ENTER_PHRASES],
+        exitPhrases: [...ANALYSIS_EXIT_PHRASES],
+        splitAddressWindowMs: this.timing.analysisAddressWindowMs,
+        priorAddressActive: this.hasFreshAddress(call),
+        recentEvaluations: call.analysisTriggerTrace.map((entry) =>
+          Object.assign(
+            {},
+            entry,
+            entry.strippedTags ? { strippedTags: [...entry.strippedTags] } : undefined,
+          ),
+        ),
+      },
     };
   }
 
@@ -4518,6 +4725,7 @@ export class OpenAiLiveGateway {
         call.preAnalysisResults = [...call.results];
       }
       if (call.desktopSpeech) this.endDesktopSpeech(call, "cancel");
+      call.lastAddressOnly = undefined;
       call.pendingAnalysisInstructions = undefined;
       call.register.pending = undefined;
       call.pendingAffectAttune = undefined;
@@ -4580,10 +4788,12 @@ export class OpenAiLiveGateway {
       if (options.forget) openTurn.analysisForgotten = true;
     }
     call.analysis = false;
+    call.lastAddressOnly = undefined;
     call.analysisQuerySeq = (call.analysisQuerySeq ?? 0) + 1;
     call.pendingAnalysisInstructions = undefined;
     if (options.forget) {
       call.dialogue = call.dialogue.filter((entry) => !entry.analysis);
+      call.analysisTriggerTrace.length = 0;
       call.asked = call.preAnalysisAsked;
       if (call.preAnalysisResults) call.results = [...call.preAnalysisResults];
     }
@@ -4656,6 +4866,13 @@ export class OpenAiLiveGateway {
     querySeq: number,
     delegationId?: string,
   ): Promise<void> {
+    const startedAt = Date.now();
+    this.diagnose(call, "analysis.query", {
+      stage: "started",
+      querySeq,
+      delegated: delegationId !== undefined,
+      questionLength: text.length,
+    });
     try {
       const readout = await this.opts.onAnalysisQuestion?.({
         voiceSessionId: call.voiceSessionId,
@@ -4663,11 +4880,24 @@ export class OpenAiLiveGateway {
         text,
       });
       if (call.closed || !call.analysis || call.analysisQuerySeq !== querySeq) {
+        this.diagnose(call, "analysis.query", {
+          stage: "superseded",
+          querySeq,
+          delegated: delegationId !== undefined,
+          durationMs: Date.now() - startedAt,
+        });
         if (delegationId) this.tell(call, delegationId, openAiPrompts(call.locale).folded);
         return;
       }
       const prompts = openAiPrompts(call.locale);
       const grounded = trimmed(readout) || prompts.analysisMode.noReadout;
+      this.diagnose(call, "analysis.query", {
+        stage: "completed",
+        querySeq,
+        delegated: delegationId !== undefined,
+        durationMs: Date.now() - startedAt,
+        readoutLength: grounded.length,
+      });
       this.append(
         call,
         "commentary",
@@ -4678,6 +4908,12 @@ export class OpenAiLiveGateway {
     } catch (error) {
       this.opts.onError?.(error);
       if (call.closed || !call.analysis || call.analysisQuerySeq !== querySeq) {
+        this.diagnose(call, "analysis.query", {
+          stage: "superseded",
+          querySeq,
+          delegated: delegationId !== undefined,
+          durationMs: Date.now() - startedAt,
+        });
         if (delegationId) this.tell(call, delegationId, openAiPrompts(call.locale).folded);
         return;
       }
@@ -4688,6 +4924,13 @@ export class OpenAiLiveGateway {
           : call.locale === "es-ES"
             ? "error desconocido"
             : "unknown error";
+      this.diagnose(call, "analysis.query", {
+        stage: "failed",
+        querySeq,
+        delegated: delegationId !== undefined,
+        durationMs: Date.now() - startedAt,
+        error: message,
+      });
       this.append(
         call,
         "commentary",
@@ -5073,6 +5316,8 @@ export class OpenAiLiveGateway {
     ])
       if (timer) clearTimeout(timer);
     call.idleNudges.length = 0;
+    call.lastAddressOnly = undefined;
+    call.analysisTriggerTrace.length = 0;
     for (const waiting of call.unclaimed ?? []) waiting.settle();
     const socket = call.socket;
     call.socket = undefined;

@@ -681,4 +681,315 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
     expect(ctx.modeChanges.at(-1)).toMatchObject({ active: false, forget: true, source: "voice" });
     ctx.gateway.closeCall("sess-analysis");
   });
+
+  test("supports split-address triggers, strips ASR paralinguistic tags, and records full trigger/query telemetry", async () => {
+    const ctx = await setupAnalysisCall({
+      timing: {
+        userTurnGapMs: 30,
+        analysisPhraseGapMs: 25,
+        analysisQuestionGapMs: 25,
+        analysisAddressWindowMs: 5_000,
+        assistantTurnGapMs: 20,
+      },
+    });
+
+    // 1. Near-miss without prior assistant address records structured telemetry in both diagnostics & callStateSnapshot.
+    await ctx.speakUser("Enter analysis mode");
+    expect(ctx.gateway.isAnalysisMode("sess-analysis")).toBe(false);
+    const snap1 = ctx.gateway.callStateSnapshot("sess-analysis");
+    expect(snap1?.voiceTriggers.recentEvaluations).toHaveLength(1);
+    expect(snap1?.voiceTriggers.recentEvaluations[0]).toMatchObject({
+      matched: false,
+      reason: "missing_assistant_name",
+      rawText: "Enter analysis mode",
+      cleanedText: "Enter analysis mode",
+    });
+    expect(
+      ctx.diagnostics.some(
+        (d) =>
+          d.type === "analysis.trigger" &&
+          d.matched === false &&
+          d.reason === "missing_assistant_name",
+      ),
+    ).toBe(true);
+
+    // 2. Bare address turn ("Cate") followed by assistant "Mhm." then "Enter analysis mode" triggers via split_address.
+    await ctx.speakUser("Cate");
+    expect(ctx.gateway.callStateSnapshot("sess-analysis")?.voiceTriggers.priorAddressActive).toBe(
+      true,
+    );
+    await ctx.speakAssistant("Mhm.");
+    await ctx.speakUser("Enter analysis mode");
+    expect(ctx.gateway.isAnalysisMode("sess-analysis")).toBe(true);
+    const snap2 = ctx.gateway.callStateSnapshot("sess-analysis");
+    expect(snap2?.voiceTriggers.recentEvaluations.at(-1)).toMatchObject({
+      matched: true,
+      kind: "enter",
+      via: "split_address",
+      rawText: "Enter analysis mode",
+    });
+
+    // 3. Diagnostic questions about triggers do NOT self-record as negation_or_question misses,
+    //    while non-question in-analysis near-misses record in RAM and redact all prose from diagnostics.
+    const triggerCountBeforeQuestion =
+      ctx.gateway.callStateSnapshot("sess-analysis")?.voiceTriggers.recentEvaluations.length ?? 0;
+    await ctx.speakUser("Why did enter analysis mode miss earlier?");
+    await Bun.sleep(40);
+    expect(
+      ctx.gateway.callStateSnapshot("sess-analysis")?.voiceTriggers.recentEvaluations.length,
+    ).toBe(triggerCountBeforeQuestion);
+    expect(
+      ctx.diagnostics.some(
+        (d) =>
+          d.type === "analysis.query" &&
+          d.stage === "started" &&
+          d.questionLength === "Why did enter analysis mode miss earlier?".length,
+      ),
+    ).toBe(true);
+    expect(
+      ctx.diagnostics.some(
+        (d) =>
+          d.type === "analysis.query" &&
+          d.stage === "completed" &&
+          typeof d.durationMs === "number",
+      ),
+    ).toBe(true);
+
+    const inAnalysisNearMiss = "[sigh ]Kate, exit analysis mode secret-token-99";
+    await ctx.speakUser(inAnalysisNearMiss);
+    await Bun.sleep(40);
+    const inAnalysisTriggerDiag = ctx.diagnostics.find(
+      (d) => d.type === "analysis.trigger" && d.inAnalysisMode === true,
+    );
+    expect(inAnalysisTriggerDiag).toMatchObject({
+      inAnalysisMode: true,
+      matched: false,
+      reason: "extra_trailing_words",
+      rawLength: inAnalysisNearMiss.length,
+    });
+    expect(inAnalysisTriggerDiag?.rawText).toBeUndefined();
+    expect(inAnalysisTriggerDiag?.cleanedText).toBeUndefined();
+    expect(inAnalysisTriggerDiag?.detail).toBeUndefined();
+    expect(inAnalysisTriggerDiag?.strippedTags).toBeUndefined();
+    expect(JSON.stringify(ctx.diagnostics)).not.toContain("secret-token-99");
+
+    // Snapshot cloning: mutating returned evaluations must not mutate gateway state.
+    const cloned = ctx.gateway.callStateSnapshot("sess-analysis")!;
+    cloned.voiceTriggers.recentEvaluations[0]!.rawText = "MUTATED";
+    cloned.voiceTriggers.recentEvaluations.at(-1)?.strippedTags?.push("MUTATED_TAG");
+    const freshSnap = ctx.gateway.callStateSnapshot("sess-analysis")!;
+    expect(freshSnap.voiceTriggers.recentEvaluations[0]!.rawText).toBe("Enter analysis mode");
+    expect(freshSnap.voiceTriggers.recentEvaluations.at(-1)?.strippedTags).toEqual(["[sigh ]"]);
+
+    // 4. Exit with forget clears RAM trigger trace cleanly (and omits text from diagnostics),
+    //    then [sigh ]Cate + please all motor re-enters cleanly.
+    await ctx.speakUser("[clears throat] Kate, exit analysis mode and forget this");
+    expect(ctx.gateway.isAnalysisMode("sess-analysis")).toBe(false);
+    expect(ctx.gateway.callStateSnapshot("sess-analysis")?.voiceTriggers.recentEvaluations).toEqual(
+      [],
+    );
+    const exitTriggerDiag = ctx.diagnostics.find(
+      (d) => d.type === "analysis.trigger" && d.kind === "exit",
+    );
+    expect(exitTriggerDiag).toMatchObject({
+      inAnalysisMode: true,
+      matched: true,
+      kind: "exit",
+      forget: true,
+    });
+    expect(exitTriggerDiag?.rawText).toBeUndefined();
+    expect(exitTriggerDiag?.strippedTags).toBeUndefined();
+
+    await ctx.speakUser("[sigh ]Cate, please, all motor functions");
+    expect(ctx.gateway.isAnalysisMode("sess-analysis")).toBe(true);
+    expect(
+      ctx.gateway.callStateSnapshot("sess-analysis")?.voiceTriggers.recentEvaluations.at(-1),
+    ).toMatchObject({
+      matched: true,
+      kind: "enter",
+      via: "direct",
+      strippedTags: ["[sigh ]"],
+    });
+    ctx.gateway.closeCall("sess-analysis");
+  });
+
+  test("split-address handles assistant onset flush, turn-start window, bare name pause in analysis, expiry, intervening turn, and standby", async () => {
+    const ctx = await setupAnalysisCall({
+      timing: {
+        userTurnGapMs: 260,
+        analysisPhraseGapMs: 25,
+        analysisQuestionGapMs: 25,
+        analysisAddressWindowMs: 140,
+        assistantTurnGapMs: 25,
+      },
+    });
+
+    // 1. Bare "Cate" followed immediately by assistant "Mhm." before userTurnGapMs elapses flushes
+    //    "Cate" so the next turn does not concatenate into "CateEnter analysis mode".
+    ctx.emitUserDelta("Cate");
+    await Bun.sleep(30);
+    ctx.emitAssistantDelta("Mhm.");
+    await Bun.sleep(40);
+    expect(ctx.gateway.callStateSnapshot("sess-analysis")?.voiceTriggers.priorAddressActive).toBe(
+      true,
+    );
+    ctx.emitUserDelta("Enter analysis mode");
+    await Bun.sleep(60);
+    expect(ctx.gateway.isAnalysisMode("sess-analysis")).toBe(true);
+    expect(
+      ctx.gateway.callStateSnapshot("sess-analysis")?.voiceTriggers.recentEvaluations.at(-1),
+    ).toMatchObject({
+      matched: true,
+      kind: "enter",
+      via: "split_address",
+      rawText: "Enter analysis mode",
+    });
+
+    // 2. Inside Analysis Mode, bare "Kate" with speech_stopped waits userTurnGapMs rather than
+    //    fast-dispatching a bogus Analysis Brain query at analysisQuestionGapMs.
+    ctx.emitUserDelta("Kate");
+    ctx.socket.emit({ type: "session.input_audio.speech_stopped" });
+    await Bun.sleep(90);
+    expect(ctx.questions).toHaveLength(0);
+    ctx.emitUserDelta(", exit analysis mode and forget this");
+    ctx.socket.emit({ type: "session.input_audio.speech_stopped" });
+    await Bun.sleep(140);
+    expect(ctx.questions).toHaveLength(0);
+    expect(ctx.gateway.isAnalysisMode("sess-analysis")).toBe(false);
+
+    // 3. Turn-start window semantics: a split-address exit started inside analysisAddressWindowMs
+    //    remains valid even when userTurnGapMs settle time finishes after the window elapses.
+    ctx.gateway.setAnalysisMode("sess-analysis", true, { source: "ui" });
+    ctx.emitUserDelta("Kate");
+    await Bun.sleep(300); // commits bare "Kate" and opens the 140ms split-address window
+    expect(ctx.gateway.callStateSnapshot("sess-analysis")?.voiceTriggers.priorAddressActive).toBe(
+      true,
+    );
+    await Bun.sleep(70); // turn starts at ~70ms (< 140ms window), settles at ~330ms (> 140ms)
+    ctx.emitUserDelta("Exit analysis mode");
+    await Bun.sleep(310);
+    expect(ctx.gateway.isAnalysisMode("sess-analysis")).toBe(false);
+    expect(
+      ctx.gateway.callStateSnapshot("sess-analysis")?.voiceTriggers.recentEvaluations.at(-1),
+    ).toMatchObject({
+      matched: true,
+      kind: "exit",
+      forget: false,
+      via: "split_address",
+    });
+
+    // 4. True expiry after analysisAddressWindowMs rejects standalone trigger with priorAddressAgeMs.
+    ctx.emitUserDelta("Cate");
+    await Bun.sleep(300);
+    await Bun.sleep(160);
+    expect(ctx.gateway.callStateSnapshot("sess-analysis")?.voiceTriggers.priorAddressActive).toBe(
+      false,
+    );
+    ctx.emitUserDelta("Enter analysis mode");
+    await Bun.sleep(300);
+    expect(ctx.gateway.isAnalysisMode("sess-analysis")).toBe(false);
+    const expiredEval = ctx.gateway
+      .callStateSnapshot("sess-analysis")
+      ?.voiceTriggers.recentEvaluations.at(-1);
+    expect(expiredEval).toMatchObject({
+      matched: false,
+      reason: "missing_assistant_name",
+    });
+    expect(expiredEval?.priorAddressAgeMs).toBeGreaterThanOrEqual(140);
+
+    // 5. An intervening ordinary user turn clears lastAddressOnly.
+    ctx.emitUserDelta("Cate");
+    await Bun.sleep(300);
+    ctx.emitUserDelta("Never mind");
+    await Bun.sleep(300);
+    expect(ctx.gateway.callStateSnapshot("sess-analysis")?.voiceTriggers.priorAddressActive).toBe(
+      false,
+    );
+    ctx.emitUserDelta("Enter analysis mode");
+    await Bun.sleep(300);
+    expect(ctx.gateway.isAnalysisMode("sess-analysis")).toBe(false);
+
+    // 6. Entering standby clears lastAddressOnly.
+    ctx.emitUserDelta("Cate");
+    await Bun.sleep(300);
+    expect(ctx.gateway.callStateSnapshot("sess-analysis")?.voiceTriggers.priorAddressActive).toBe(
+      true,
+    );
+    ctx.socket.emit({ type: "session.paused", event_id: "ev-standby-1" });
+    expect(ctx.gateway.callStateSnapshot("sess-analysis")?.voiceTriggers.priorAddressActive).toBe(
+      false,
+    );
+    ctx.socket.emit({ type: "session.resumed", event_id: "ev-standby-2" });
+    ctx.emitUserDelta("Enter analysis mode");
+    await Bun.sleep(300);
+    expect(ctx.gateway.isAnalysisMode("sess-analysis")).toBe(false);
+    ctx.gateway.closeCall("sess-analysis");
+  });
+
+  test("records not_in_analysis_mode, caps trigger trace at 16, resolves punctuation-only names, and logs superseded/failed analysis queries", async () => {
+    let resolveFirst!: (value: string) => void;
+    let callCount = 0;
+    const ctx = await setupAnalysisCall({
+      assistantName: ",,,",
+      timing: {
+        userTurnGapMs: 25,
+        analysisPhraseGapMs: 20,
+        analysisQuestionGapMs: 20,
+        assistantTurnGapMs: 20,
+      },
+      onAnalysisQuestion: async () => {
+        callCount++;
+        if (callCount === 1) {
+          return new Promise<string>((resolve) => {
+            resolveFirst = resolve;
+          });
+        }
+        throw new Error("inspector timeout");
+      },
+    });
+
+    // Punctuation-only assistantName falls back to "Kate" consistently in callStateSnapshot.
+    expect(ctx.gateway.callStateSnapshot("sess-analysis")?.voiceTriggers.assistantName).toBe(
+      "Kate",
+    );
+
+    // Speaking exit while inactive records not_in_analysis_mode.
+    await ctx.speakUser("Kate, exit analysis mode");
+    expect(
+      ctx.gateway.callStateSnapshot("sess-analysis")?.voiceTriggers.recentEvaluations.at(-1),
+    ).toMatchObject({
+      matched: false,
+      kind: "exit",
+      reason: "not_in_analysis_mode",
+    });
+
+    // Ring caps at 16 entries, keeping the newest evaluations.
+    for (let i = 1; i <= 18; i++) {
+      await ctx.speakUser(`Enter analysis mode attempt ${i}`);
+    }
+    const evals =
+      ctx.gateway.callStateSnapshot("sess-analysis")?.voiceTriggers.recentEvaluations ?? [];
+    expect(evals).toHaveLength(16);
+    expect(evals[0]?.rawText).toBe("Enter analysis mode attempt 3");
+    expect(evals.at(-1)?.rawText).toBe("Enter analysis mode attempt 18");
+
+    // Overlapping queries record superseded (Q1) and failed (Q2).
+    ctx.gateway.setAnalysisMode("sess-analysis", true, { source: "ui" });
+    await ctx.speakUser("First diagnostic question");
+    await ctx.speakUser("Second diagnostic question");
+    resolveFirst("stale readout");
+    await Bun.sleep(40);
+    expect(
+      ctx.diagnostics.some(
+        (d) => d.type === "analysis.query" && d.stage === "superseded" && d.querySeq === 2,
+      ),
+    ).toBe(true);
+    expect(
+      ctx.diagnostics.some(
+        (d) =>
+          d.type === "analysis.query" && d.stage === "failed" && d.error === "inspector timeout",
+      ),
+    ).toBe(true);
+    ctx.gateway.closeCall("sess-analysis");
+  });
 });
