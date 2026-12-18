@@ -2428,6 +2428,20 @@ window.overseer.control.onMessage((raw) => {
     } else if (message.type === "CallCostUpdated") {
       const parsed = callCostUpdatedControlMessageSchema.parse(message);
       document.dispatchEvent(new CustomEvent("overseer-usage-updated", { detail: parsed }));
+    } else if (message.type === "phone_auth_unlocked" || message.type === "phone_auth_locked_out") {
+      syntheticMicrophone?.record({
+        type: `overseer.${message.type}`,
+        authState: message.authState,
+        trustTier: message.trustTier,
+        ...(typeof message.personaId === "string" ? { personaId: message.personaId } : {}),
+        ...(typeof message.reason === "string" ? { reason: message.reason } : {}),
+      });
+    } else if (message.type === "phone_call_ended") {
+      syntheticMicrophone?.record({
+        type: "overseer.phone_call.ended",
+        ...(typeof message.reason === "string" ? { reason: message.reason } : {}),
+      });
+      void queueSessionStop();
     } else if (message.type === "event")
       handleControlEvent(message.event as EventEnvelope, message.replay === true);
     else if (message.type === "error") {

@@ -4,8 +4,10 @@ import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { z } from "zod";
 import { ContainedDirectory } from "./contained-directory.ts";
 import {
+  applyAsyncScrubber,
   DEFAULT_FORBIDDEN_MARKDOWN_SECTIONS,
   scrubPersonalDataDetailed,
+  type AsyncPersonalDataScrubber,
   type PersonalDataScrubOptions,
 } from "./personal-data-scrubber.ts";
 
@@ -28,7 +30,9 @@ const invalid = { kind: "denied", reason: "Invalid Personal Reference read reque
 export type PersonalReferenceReadOptions = Pick<
   PersonalDataScrubOptions,
   "forbiddenSections" | "extraSecrets" | "extraScrubber"
->;
+> & {
+  asyncScrubber?: AsyncPersonalDataScrubber;
+};
 
 class PersonalReferenceRead {
   #directory: ContainedDirectory | undefined;
@@ -113,12 +117,19 @@ class PersonalReferenceRead {
       if (!(await this.#rootIsCurrent()) || !current()) return;
 
       const rawText = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes);
-      return scrubPersonalDataDetailed(rawText, {
+      const detailed = scrubPersonalDataDetailed(rawText, {
         extraSecrets: this.options.extraSecrets,
         extraScrubber: this.options.extraScrubber,
         forbiddenSections: this.#forbiddenSections,
         stripForbiddenSections: true,
       });
+      if (!this.options.asyncScrubber) return detailed;
+      const scrubbedText = await applyAsyncScrubber(detailed.text, this.options.asyncScrubber);
+      if (!current()) return;
+      return {
+        ...detailed,
+        text: scrubbedText,
+      };
     } catch {
       // Missing, changed, symlinked, unreadable, or invalid UTF-8. Path details stay local.
     }

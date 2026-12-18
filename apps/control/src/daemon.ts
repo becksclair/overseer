@@ -34,6 +34,25 @@ import { PluginManager } from "./plugin-manager.ts";
 import { OnePasswordSecretPlane } from "./onepassword-secrets.ts";
 import { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
 import { PhoneLineControlBridge } from "./phone-line-control.ts";
+import { configurePersonalReferenceRead } from "./personal-reference-tool.ts";
+import { configureNowFollowupWrite } from "./now-followup-tool.ts";
+import {
+  createBrainPersonalLookupRunner,
+  createPersonalLookupSubagent,
+  createPhoneSafeObsidianBinding,
+  type PersonalLookupSourceBindings,
+} from "./personal-lookup-subagent.ts";
+import { createPublicWebVerifyBinding } from "./public-web-verify.ts";
+import {
+  createFixtureLookupRunner,
+  createFixtureLookupSources,
+  createFixturePhoneCalendarBinding,
+  createFixturePublicWebVerifyBinding,
+  createPhoneToolsTelemetryWriter,
+  loadPhoneToolsFixture,
+  observePhoneToolBinding,
+  type PhoneToolsFixture,
+} from "./phone-selftest-fixture.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import { PortableMcpPool } from "./portable-mcp-pool.ts";
 import { LEARNING_EXECUTOR } from "./learning-executor.ts";
@@ -48,6 +67,7 @@ import {
   configureGoogleCalendarRead,
   configureGoogleContactsRead,
   configureGoogleDriveRead,
+  configurePhoneCalendarTools,
 } from "./personal-read-startup.ts";
 import { reserveControlListener, type AuthPrincipal } from "./service.ts";
 import { createOperatorRuntime } from "./runtime.ts";
@@ -99,6 +119,7 @@ import {
   ollamaCloudCatalog,
   fireworksKeyReader,
 } from "@overseer/brain-operator";
+import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { OperatorUnavailableError } from "@overseer/operator-contract";
 import {
   canonicalEnrollmentOrigin,
@@ -256,12 +277,14 @@ async function startDaemon(
   let googleContactsRead: ReturnType<typeof configureGoogleContactsRead>;
   let googleDriveRead: ReturnType<typeof configureGoogleDriveRead>;
   let gmailLabelRead: ReturnType<typeof configureGmailLabelRead>;
+  let phoneCalendarStartup: ReturnType<typeof configurePhoneCalendarTools>;
   try {
     fastmailRead = configureFastmailRead(process.env);
     googleCalendarRead = configureGoogleCalendarRead(process.env);
     googleContactsRead = configureGoogleContactsRead(process.env);
     googleDriveRead = configureGoogleDriveRead(process.env);
     gmailLabelRead = configureGmailLabelRead(process.env);
+    phoneCalendarStartup = configurePhoneCalendarTools(process.env);
   } catch (error) {
     throw new StartupError(errorMessage(error), { cause: error });
   }
@@ -276,6 +299,22 @@ async function startDaemon(
   if (gmailLabelRead)
     console.log("The desktop Brain can count messages with the selected Gmail label");
   let obsidian: Awaited<ReturnType<typeof configureObsidianRead>>;
+  let personalReference: Awaited<ReturnType<typeof configurePersonalReferenceRead>>;
+  let nowFollowup: Awaited<ReturnType<typeof configureNowFollowupWrite>>;
+  const phoneToolsFixturePath = process.env.OVERSEER_SELFTEST_PHONE_TOOLS_FIXTURE;
+  let phoneToolsFixture: PhoneToolsFixture | undefined;
+  if (phoneToolsFixturePath) {
+    try {
+      phoneToolsFixture = await loadPhoneToolsFixture(phoneToolsFixturePath);
+    } catch (error) {
+      throw new StartupError(
+        `Invalid OVERSEER_SELFTEST_PHONE_TOOLS_FIXTURE: ${errorMessage(error)}`,
+        {
+          cause: error,
+        },
+      );
+    }
+  }
   // Check all routes before T3 or any ledger migration that would prevent a rollback.
   const subagents = await subagentsConfigFromEnvironment(process.env, async () => ({
     providers: [
@@ -650,11 +689,19 @@ async function startDaemon(
     onStatusChange: (status) => workGraph.markDirty(status.sessionId),
   });
   let resolveSessionTrustTier: ((sessionId: string) => "owner" | "external_phone") | undefined;
+  let resolveSessionPersona:
+    | ((sessionId: string) => ReturnType<Ledger["personaSnapshot"]>)
+    | undefined;
+  let resolveExternalPhoneContext:
+    | ((
+        sessionId: string,
+      ) => { operatorPromptOverride?: string; extraGuidance?: string } | undefined)
+    | undefined;
   const brain = brainFromEnvironment(
     process.env,
     ledger.brainTranscripts.transcripts,
     ledger.routineTranscripts.transcripts,
-    (sessionId) => ledger.personaSnapshot(sessionId),
+    (sessionId) => resolveSessionPersona?.(sessionId) ?? ledger.personaSnapshot(sessionId),
     brainRule,
     daemonLearning.offersProcedures,
     noteBrain,
@@ -667,6 +714,7 @@ async function startDaemon(
       const sessionId = slash > 0 ? threadId.slice(0, slash) : threadId;
       return resolveSessionTrustTier?.(sessionId);
     },
+    (sessionId) => resolveExternalPhoneContext?.(sessionId),
   );
   // Any subagent left running from a prior crashed/restarted daemon is marked interrupted;
   // idle/completed subagents survive restart and rehydrate lazily on send_input.
@@ -690,6 +738,12 @@ async function startDaemon(
       : {}),
     onError: (error) => console.error("Phone-line control", errorMessage(error)),
   });
+  const phoneLineAdapter = phoneLineControl.asPhoneCallControlAdapter();
+  const phoneDataScrubber = (text: string) => phoneLinePassphrase.scrubPassphrase(text);
+  const phoneToolsTelemetry = createPhoneToolsTelemetryWriter(
+    process.env.OVERSEER_SELFTEST_PHONE_TOOLS_LOG,
+    phoneDataScrubber,
+  );
   const pluginStateDir = join(dirname(ledgerPath), "plugin-state");
   const pluginGrants = new PortableMcpGrants(ledger.database);
   const pluginMcpPool = new PortableMcpPool({
@@ -829,6 +883,11 @@ async function startDaemon(
         | "broadcastCallCostUpdated"
         | "foregroundTaskSnapshot"
         | "pendingApprovalNodes"
+        | "operatorPersonaSnapshot"
+        | "externalPhoneOperatorContext"
+        | "sessionTrustTier"
+        | "sessionAuthState"
+        | "phoneTrustGate"
       >
     | undefined;
   const recordingsDirectory = process.env.OVERSEER_RECORD_CALLS_DIR;
@@ -946,7 +1005,10 @@ async function startDaemon(
     snapshotConnectionEpoch: (voiceSessionId) =>
       ledger.currentSessionConnection(voiceSessionId)?.connectionEpoch,
     canInspectScreen: (voiceSessionId) =>
-      voice?.hasDesktopSnapshotCapability(voiceSessionId) ?? false,
+      voice?.sessionTrustTier(voiceSessionId) === "owner" &&
+      (voice?.hasDesktopSnapshotCapability(voiceSessionId) ?? false),
+    isPhoneAuthLocked: (voiceSessionId) =>
+      voice?.sessionAuthState(voiceSessionId) === "owner_locked",
     cameraOn: (voiceSessionId) => camera?.isOn(voiceSessionId) ?? false,
     onCameraGlance: async ({ voiceSessionId, question }) =>
       camera?.glance(voiceSessionId, question),
@@ -1044,7 +1106,10 @@ async function startDaemon(
       }
     },
     // Opt-in, for tests and demos: OpenAI stores a recorded call for 30 days.
+    // Hard retention policy (#20): production `phone_call` sessions NEVER record audio; only
+    // isolated voice-selftest evals opt in explicitly via OVERSEER_VOICE_SELFTEST_ALLOW_PHONE_RECORDING=1.
     recordCalls: recordingsDirectory !== undefined,
+    allowPhoneCallRecording: process.env.OVERSEER_VOICE_SELFTEST_ALLOW_PHONE_RECORDING === "1",
     onRecording({ voiceSessionId, wav }) {
       const path = join(recordingsDirectory!, `${voiceSessionId}-${Date.now()}.wav`);
       void mkdir(recordingsDirectory!, { recursive: true, mode: 0o700 })
@@ -1089,6 +1154,7 @@ async function startDaemon(
     void sweepSkyCuaObservations().catch(() => {
       console.error("Could not clean up expired window observations");
     });
+  const publicWebBySession = new Map<string, { callKey: string; binding: OperatorToolBinding }>();
   const runtime = await createOperatorRuntime({
     // A packaged Mac never falls back to the separate snapshot model, even when
     // this configuration or an existing generation cannot use the foreground route.
@@ -1152,7 +1218,202 @@ async function startDaemon(
     onePassword,
     phoneLinePassphrase,
     phoneLineControl,
-    phoneCallControl: phoneLineControl.asPhoneCallControlAdapter(),
+    phoneDataScrubber,
+    personalReference: (sessionId) =>
+      personalReference
+        ? {
+            bind: (isCurrent) => {
+              const bound = personalReference?.bind(isCurrent);
+              return bound && process.env.OVERSEER_SELFTEST_PHONE_TOOLS_LOG
+                ? observePhoneToolBinding(bound, sessionId ?? "phone-call", phoneToolsTelemetry)
+                : bound;
+            },
+          }
+        : undefined,
+    nowFollowup: (sessionId) =>
+      nowFollowup
+        ? {
+            bind: (isCurrent) => {
+              const bound = nowFollowup?.bind(isCurrent);
+              return bound && process.env.OVERSEER_SELFTEST_PHONE_TOOLS_LOG
+                ? observePhoneToolBinding(bound, sessionId ?? "phone-call", phoneToolsTelemetry)
+                : bound;
+            },
+          }
+        : undefined,
+    phoneCalendar: (sessionId, phoneLine, isCurrent) => {
+      const bound = phoneToolsFixture
+        ? createFixturePhoneCalendarBinding(phoneToolsFixture, phoneLine, phoneDataScrubber).bind(
+            isCurrent,
+          )
+        : phoneCalendarStartup?.bind(phoneLine, isCurrent, phoneDataScrubber);
+      if (!bound) return undefined;
+      return process.env.OVERSEER_SELFTEST_PHONE_TOOLS_LOG
+        ? observePhoneToolBinding(bound, sessionId, phoneToolsTelemetry)
+        : bound;
+    },
+    personalLookup: (sessionId) => {
+      const fixtureSources = phoneToolsFixture ? createFixtureLookupSources(phoneToolsFixture) : {};
+      const sources: PersonalLookupSourceBindings = {
+        ...(obsidian
+          ? {
+              obsidian: (isCurrent) =>
+                obsidian ? createPhoneSafeObsidianBinding(obsidian, isCurrent) : undefined,
+            }
+          : {}),
+        ...(fixtureSources.email
+          ? { email: fixtureSources.email }
+          : fastmailRead
+            ? { email: (isCurrent) => fastmailRead.bind(isCurrent) }
+            : {}),
+        ...(fixtureSources.whatsapp ? { whatsapp: fixtureSources.whatsapp } : {}),
+        ...(fixtureSources.hindsight
+          ? { hindsight: fixtureSources.hindsight }
+          : hindsight
+            ? {
+                hindsight: (isCurrent) => {
+                  const generation = ledger.operatorGeneration(sessionId)?.threadGeneration ?? 1;
+                  const bound = hindsight.bind({
+                    scope: { sessionId, threadGeneration: generation },
+                    trigger: "read-only",
+                    isCurrent,
+                    claimRetain: () => false,
+                  });
+                  return {
+                    tools: bound.tools,
+                    async invoke(name, args, call) {
+                      const res = await bound.invoke(name, args, call.toolCallId, call.signal);
+                      if (res.kind === "recall") {
+                        return {
+                          kind: "untrusted",
+                          source: "hindsight",
+                          data: { results: res.value.results, ...res.value.page },
+                        };
+                      }
+                      return res.kind === "retain"
+                        ? { kind: "denied", reason: "Retain is blocked in read-only lookup" }
+                        : res;
+                    },
+                  };
+                },
+              }
+            : {}),
+      };
+      if (Object.keys(sources).length === 0) return undefined;
+      const brainRunner = createBrainPersonalLookupRunner({
+        brain: brain.manager,
+        model: defaultGeneralSubagentModel,
+      });
+      const subagent = createPersonalLookupSubagent({
+        sources,
+        runner: phoneToolsFixture
+          ? createFixtureLookupRunner(phoneToolsFixture, brainRunner)
+          : brainRunner,
+        asyncScrubber: phoneDataScrubber,
+      });
+      return {
+        bind: (isCurrent) => {
+          const bound = subagent.bind(isCurrent);
+          return process.env.OVERSEER_SELFTEST_PHONE_TOOLS_LOG
+            ? observePhoneToolBinding(bound, sessionId, phoneToolsTelemetry)
+            : bound;
+        },
+      };
+    },
+    // Security invariant (PR #264): NEVER pass PhoneLinePassphraseStore into public-web-verify!
+    // Cached per active phone call (`callId`) so the 8-lookup-per-call cap holds across turns.
+    publicWebVerify: (sessionId) => {
+      const callKey = voice?.phoneTrustGate(sessionId)?.callId ?? sessionId;
+      const cached = publicWebBySession.get(sessionId);
+      if (cached && cached.callKey === callKey) return cached.binding;
+      const ownerPhoneNumbers = ledger.phoneLineSettings().ownerPhoneNumbers;
+      const raw = phoneToolsFixture
+        ? createFixturePublicWebVerifyBinding(phoneToolsFixture, ownerPhoneNumbers)
+        : createPublicWebVerifyBinding({
+            braveSearchApiKey: process.env.BRAVE_SEARCH_API_KEY,
+            ownerPhoneNumbers,
+          });
+      const binding = process.env.OVERSEER_SELFTEST_PHONE_TOOLS_LOG
+        ? observePhoneToolBinding(raw, sessionId, phoneToolsTelemetry)
+        : raw;
+      publicWebBySession.set(sessionId, { callKey, binding });
+      return binding;
+    },
+    phoneCallControl:
+      phoneToolsFixture || process.env.OVERSEER_SELFTEST_PHONE_TOOLS_LOG
+        ? {
+            endCall({ sessionId, reason }) {
+              phoneToolsTelemetry.record({
+                kind: "end_phone_call",
+                sessionId,
+                toolName: "end_phone_call",
+                args: { reason },
+                outcome: "completed",
+              });
+              publicWebBySession.delete(sessionId);
+              openAiRealtime.closeCall(sessionId);
+            },
+            sendDtmf({ sessionId, digits, pauseMs }) {
+              phoneToolsTelemetry.record({
+                kind: "dtmf_sent",
+                sessionId,
+                toolName: "send_dtmf",
+                args: { digits, pauseMs },
+                outcome: "completed",
+              });
+              // Never log raw IVR digits (PINs/account numbers/voicemail codes) to diagnostics.
+              note("phone_call.dtmf", { sessionId, digitCount: digits.length, pauseMs });
+            },
+          }
+        : {
+            async endCall(input) {
+              await phoneLineAdapter.endCall(input);
+              publicWebBySession.delete(input.sessionId);
+              openAiRealtime.closeCall(input.sessionId);
+            },
+            async sendDtmf(input) {
+              await phoneLineAdapter.sendDtmf(input);
+              // Never log raw IVR digits (PINs/account numbers/voicemail codes) to diagnostics.
+              note("phone_call.dtmf", {
+                sessionId: input.sessionId,
+                digitCount: input.digits.length,
+                pauseMs: input.pauseMs,
+              });
+            },
+          },
+    onOwnerEscalation: async (escalation) => {
+      note("phone_call.escalation", {
+        escalationId: escalation.escalationId,
+        sessionId: escalation.sessionId,
+        urgency: escalation.urgency,
+      });
+      if (phoneToolsFixture || process.env.OVERSEER_SELFTEST_PHONE_TOOLS_LOG) {
+        phoneToolsTelemetry.record({
+          kind: "owner_escalation",
+          sessionId: escalation.sessionId,
+          toolName: "escalate_to_owner",
+          data: escalation,
+          outcome: "recorded",
+        });
+        return { delivered: true, status: "delivered", channel: "selftest_fixture" };
+      }
+      // Production owner chat / callback delivery lands in Wave 4; report truthfully that no live
+      // owner channel delivered this escalation yet so the model never tells a caller Bex replied.
+      return {
+        delivered: false,
+        status: "queued",
+        channel: "pending_owner_channel",
+        note: "Escalation was logged for follow-up, but no live owner chat or callback channel is connected yet; do not tell the caller that Bex has been notified.",
+      };
+    },
+    onPhoneAuthEvent: (event) => {
+      phoneToolsTelemetry.record({
+        kind: "phone_auth",
+        sessionId: event.sessionId,
+        data: event,
+        outcome: event.type,
+      });
+    },
     onOnePasswordSettingsChanged: async () => {
       await brainSubagents.closeAllPluginSubagents();
       await pluginMcpPool.evictAll();
@@ -1247,6 +1508,8 @@ async function startDaemon(
   });
   voice = runtime;
   resolveSessionTrustTier = runtime.sessionTrustTier;
+  resolveSessionPersona = runtime.operatorPersonaSnapshot;
+  resolveExternalPhoneContext = runtime.externalPhoneOperatorContext;
 
   if (enrollmentQr) {
     const origin = enrollmentQr.origin
@@ -1261,17 +1524,38 @@ async function startDaemon(
   await publishControlToken();
   await phoneAccess.publish();
   let closing = false;
-  void configureObsidianRead(
-    process.env.OVERSEER_OBSIDIAN_VAULT_ROOT,
-    () => console.error("Obsidian note reading is unavailable"),
-    {
+  const vaultRoot = process.env.OVERSEER_OBSIDIAN_VAULT_ROOT;
+  await Promise.all([
+    configureObsidianRead(vaultRoot, () => console.error("Obsidian note reading is unavailable"), {
       pathsJson: process.env.OVERSEER_OBSIDIAN_DISCOVERY_PATHS,
       onInvalid: () => console.error("Obsidian note discovery has invalid configuration"),
-    },
-  ).then((read) => {
-    if (closing) read?.[Symbol.dispose]();
-    else obsidian = read;
-  });
+    })
+      .then((read) => {
+        if (closing) read?.[Symbol.dispose]();
+        else obsidian = read;
+      })
+      .catch(() => undefined),
+    configurePersonalReferenceRead(
+      vaultRoot,
+      () => console.error("Personal Reference note reading is unavailable"),
+      { asyncScrubber: phoneDataScrubber },
+    )
+      .then((read) => {
+        if (closing) read?.[Symbol.dispose]();
+        else personalReference = read;
+      })
+      .catch(() => undefined),
+    configureNowFollowupWrite(
+      vaultRoot,
+      () => console.error("Now.md follow-up writing is unavailable"),
+      { asyncScrubber: phoneDataScrubber },
+    )
+      .then((writer) => {
+        if (closing) writer?.[Symbol.dispose]();
+        else nowFollowup = writer;
+      })
+      .catch(() => undefined),
+  ]);
   const stopHindsight = hindsight?.captureEnabled
     ? startLedgerCapture(
         ledger,
@@ -1286,7 +1570,10 @@ async function startDaemon(
     closing = true;
     shutdown.abort();
     obsidian?.[Symbol.dispose]();
+    personalReference?.[Symbol.dispose]();
+    nowFollowup?.[Symbol.dispose]();
     codingWorkers?.[Symbol.dispose]();
+    await phoneToolsTelemetry.flush().catch(() => undefined);
     try {
       await stopHindsight();
     } finally {

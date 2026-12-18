@@ -763,6 +763,57 @@ function defineSafeOwnProperty(target: Record<string, unknown>, key: string, val
   });
 }
 
+export type AsyncPersonalDataScrubber = (text: string) => Promise<string>;
+
+const ASYNC_SCRUB_MAX_DEPTH = 24;
+
+/** Applies an async scrubber (for example `PhoneLinePassphraseStore.scrubPassphrase`), failing closed. */
+export async function applyAsyncScrubber(
+  text: string,
+  asyncScrubber?: AsyncPersonalDataScrubber,
+): Promise<string> {
+  if (!asyncScrubber || text.length === 0) return text;
+  try {
+    const scrubbed = await asyncScrubber(text);
+    return typeof scrubbed === "string" ? scrubbed : REDACTED_PLACEHOLDER;
+  } catch {
+    return REDACTED_PLACEHOLDER;
+  }
+}
+
+/** Recursively applies an async scrubber to every string in a JSON-compatible value, failing closed. */
+export async function scrubPersonalDataValueAsync<T>(
+  value: T,
+  asyncScrubber?: AsyncPersonalDataScrubber,
+  depth = 0,
+): Promise<T> {
+  if (!asyncScrubber) return value;
+  if (depth > ASYNC_SCRUB_MAX_DEPTH) return REDACTED_PLACEHOLDER as T;
+  if (typeof value === "string") {
+    return (await applyAsyncScrubber(value, asyncScrubber)) as T;
+  }
+  if (Array.isArray(value)) {
+    const out: unknown[] = [];
+    for (const item of value) {
+      out.push(await scrubPersonalDataValueAsync(item, asyncScrubber, depth + 1));
+    }
+    return out as T;
+  }
+  if (value !== null && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+      const scrubbedKey = await applyAsyncScrubber(key, asyncScrubber);
+      defineSafeOwnProperty(
+        out,
+        scrubbedKey,
+        await scrubPersonalDataValueAsync(entry, asyncScrubber, depth + 1),
+      );
+    }
+    return out as T;
+  }
+  return value;
+}
+
 /** Recursively scrubs all string values and sensitive-key fields within a JSON-compatible value. */
 export function scrubPersonalDataValue<T>(value: T, options: PersonalDataScrubOptions = {}): T {
   if (typeof value === "string") {

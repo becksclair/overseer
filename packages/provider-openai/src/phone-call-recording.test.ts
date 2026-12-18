@@ -1,0 +1,710 @@
+import { describe, expect, test } from "bun:test";
+import {
+  openAiPrompts,
+  OpenAiLiveGateway,
+  type FunctionCall,
+  type LiveDiagnostic,
+} from "./index.ts";
+
+class FakeSocket {
+  readonly sent: Array<Record<string, unknown>> = [];
+  onmessage: ((event: { data: string }) => void) | null = null;
+  onopen: (() => void) | null = null;
+  onerror: (() => void) | null = null;
+  onclose: (() => void) | null = null;
+  readyState = 1;
+
+  send(raw: string): void {
+    this.sent.push(JSON.parse(raw) as Record<string, unknown>);
+  }
+
+  close(): void {
+    if (this.readyState === 3) return;
+    this.readyState = 3;
+    this.onclose?.();
+  }
+
+  emit(event: Record<string, unknown>): void {
+    this.onmessage?.({ data: JSON.stringify(event) });
+  }
+
+  disconnect(): void {
+    this.readyState = 3;
+    this.onclose?.();
+  }
+}
+
+type GatewayOptions = ConstructorParameters<typeof OpenAiLiveGateway>[0];
+
+type TestCallOptions = {
+  recordCalls?: boolean;
+  allowPhoneCallRecording?: boolean;
+  sessionChannel?: "standard" | "phone_call";
+  timing?: Partial<NonNullable<GatewayOptions["timing"]>>;
+  recordingBytes?: Uint8Array;
+  isPhoneAuthLocked?: GatewayOptions["isPhoneAuthLocked"];
+  classify?: GatewayOptions["classify"];
+  judgeRegister?: GatewayOptions["judgeRegister"];
+  judgeBackground?: GatewayOptions["judgeBackground"];
+};
+
+async function setupCall(options: TestCallOptions = {}) {
+  const requests: Array<{ url: string; method: string; body?: Record<string, unknown> }> = [];
+  const sockets: FakeSocket[] = [];
+  const functionCalls: FunctionCall[] = [];
+  const recordings: Array<{
+    voiceSessionId: string;
+    providerSessionId: string;
+    wav: Uint8Array;
+  }> = [];
+  const diagnostics: LiveDiagnostic[] = [];
+  const errors: unknown[] = [];
+  const recordingBytes = options.recordingBytes ?? new Uint8Array([82, 73, 70, 70]);
+
+  const gateway = new OpenAiLiveGateway({
+    apiKey: "test-key",
+    recordCalls: options.recordCalls,
+    allowPhoneCallRecording: options.allowPhoneCallRecording,
+    timing: {
+      recordingPollMs: 2,
+      reconnectMinMs: 5,
+      reconnectMaxMs: 5,
+      userTurnGapMs: 5,
+      assistantTurnGapMs: 5,
+      ...options.timing,
+    },
+    ...(options.isPhoneAuthLocked ? { isPhoneAuthLocked: options.isPhoneAuthLocked } : {}),
+    ...(options.classify ? { classify: options.classify } : {}),
+    ...(options.judgeRegister ? { judgeRegister: options.judgeRegister } : {}),
+    ...(options.judgeBackground ? { judgeBackground: options.judgeBackground } : {}),
+    onDiagnostic: (event) => {
+      diagnostics.push(event);
+    },
+    onFunctionCall: (call) => {
+      functionCalls.push(call);
+    },
+    onRecording: (recording) => {
+      recordings.push(recording);
+    },
+    onError: (error) => {
+      errors.push(error);
+    },
+    fetch: async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.endsWith("/content")) {
+        requests.push({ url, method });
+        return new Response(recordingBytes.slice().buffer as ArrayBuffer, {
+          status: 200,
+          headers: { "content-type": "audio/wav" },
+        });
+      }
+      const body =
+        typeof init?.body === "string"
+          ? (JSON.parse(init.body) as Record<string, unknown>)
+          : undefined;
+      requests.push({ url, method, ...(body ? { body } : {}) });
+      return Response.json({
+        session: { id: "live_phone_1" },
+        transport: { sdp: "v=0\r\nanswer" },
+      });
+    },
+    socketFactory: async () => {
+      const socket = new FakeSocket();
+      sockets.push(socket);
+      setTimeout(() => socket.onopen?.(), 0);
+      return socket;
+    },
+  });
+
+  await gateway.createCall({
+    voiceSessionId: "sess-phone",
+    sdp: "v=0\r\n",
+    ...(options.sessionChannel ? { sessionChannel: options.sessionChannel } : {}),
+    persona: {
+      effectiveLiveInstructions: "Be concise.",
+      voice: "marin",
+      assistantName: "Kate",
+    },
+  });
+  await Bun.sleep(5);
+
+  return {
+    gateway,
+    requests,
+    sockets,
+    socket: sockets[0]!,
+    functionCalls,
+    recordings,
+    diagnostics,
+    errors,
+  };
+}
+
+describe("phone call recording policy", () => {
+  test("recordCalls: true on a standard session stores the call and fetches /content on closeCall", async () => {
+    const ctx = await setupCall({ recordCalls: true });
+    try {
+      const sessionPost = ctx.requests.find((request) => request.url.endsWith("/v1/live/sessions"));
+      expect(sessionPost?.method).toBe("POST");
+      const session = sessionPost?.body?.session as Record<string, unknown>;
+      expect(session.store).toBe(true);
+      expect(ctx.requests.some((request) => request.url.endsWith("/content"))).toBe(false);
+
+      ctx.gateway.closeCall("sess-phone");
+      const deadline = Date.now() + 1_000;
+      while (ctx.recordings.length === 0 && Date.now() < deadline) await Bun.sleep(5);
+
+      expect(ctx.recordings).toHaveLength(1);
+      expect(ctx.recordings[0]).toMatchObject({
+        voiceSessionId: "sess-phone",
+        providerSessionId: "live_phone_1",
+      });
+      expect([...ctx.recordings[0]!.wav]).toEqual([82, 73, 70, 70]);
+      const contentRequest = ctx.requests.find((request) => request.url.endsWith("/content"));
+      expect(contentRequest?.url).toBe(
+        "https://api.openai.com/v1/live/sessions/live_phone_1/content",
+      );
+    } finally {
+      ctx.gateway.closeAll();
+    }
+  });
+
+  test("recordCalls: true on phone_call without allowPhoneCallRecording omits store and never polls /content", async () => {
+    const ctx = await setupCall({ recordCalls: true, sessionChannel: "phone_call" });
+    try {
+      const sessionPost = ctx.requests.find((request) => request.url.endsWith("/v1/live/sessions"));
+      const session = sessionPost?.body?.session as Record<string, unknown>;
+      expect(Object.hasOwn(session, "store")).toBe(false);
+      expect(session.store).not.toBe(true);
+
+      ctx.gateway.closeCall("sess-phone");
+      await Bun.sleep(40);
+
+      expect(ctx.requests.some((request) => request.url.endsWith("/content"))).toBe(false);
+      expect(ctx.recordings).toHaveLength(0);
+    } finally {
+      ctx.gateway.closeAll();
+    }
+  });
+
+  test("recordCalls: true on phone_call with allowPhoneCallRecording stores and fetches the recording", async () => {
+    const ctx = await setupCall({
+      recordCalls: true,
+      sessionChannel: "phone_call",
+      allowPhoneCallRecording: true,
+    });
+    try {
+      const sessionPost = ctx.requests.find((request) => request.url.endsWith("/v1/live/sessions"));
+      const session = sessionPost?.body?.session as Record<string, unknown>;
+      expect(session.store).toBe(true);
+
+      ctx.gateway.closeCall("sess-phone");
+      const deadline = Date.now() + 1_000;
+      while (ctx.recordings.length === 0 && Date.now() < deadline) await Bun.sleep(5);
+
+      expect(ctx.recordings).toHaveLength(1);
+      expect(ctx.recordings[0]?.providerSessionId).toBe("live_phone_1");
+      expect(ctx.requests.some((request) => request.url.endsWith("/content"))).toBe(true);
+    } finally {
+      ctx.gateway.closeAll();
+    }
+  });
+
+  test("recordCalls: false does not store or fetch even with allowPhoneCallRecording", async () => {
+    const ctx = await setupCall({
+      recordCalls: false,
+      allowPhoneCallRecording: true,
+      sessionChannel: "phone_call",
+    });
+    try {
+      const sessionPost = ctx.requests.find((request) => request.url.endsWith("/v1/live/sessions"));
+      const session = sessionPost?.body?.session as Record<string, unknown>;
+      expect(Object.hasOwn(session, "store")).toBe(false);
+
+      ctx.gateway.closeCall("sess-phone");
+      await Bun.sleep(30);
+      expect(ctx.recordings).toHaveLength(0);
+      expect(ctx.requests.some((request) => request.url.endsWith("/content"))).toBe(false);
+    } finally {
+      ctx.gateway.closeAll();
+    }
+  });
+});
+
+describe("phone_call owner_locked privacy", () => {
+  test("redacts locked user diagnostics/dialogue, suppresses judges, and scrubs assistant echoes", async () => {
+    const rawUser = "My passphrase is amber falcon.";
+    const rawAssistantEcho = "I heard amber falcon.";
+    let classifyCalls = 0;
+    let registerCalls = 0;
+    let backgroundCalls = 0;
+    const ctx = await setupCall({
+      sessionChannel: "phone_call",
+      isPhoneAuthLocked: () => true,
+      classify: async () => {
+        classifyCalls += 1;
+        return "delegate";
+      },
+      judgeRegister: async () => {
+        registerCalls += 1;
+        return { register: "task", confidence: 1 };
+      },
+      judgeBackground: async () => {
+        backgroundCalls += 1;
+        return true;
+      },
+    });
+    try {
+      ctx.socket.emit({
+        type: "session.input_transcript.delta",
+        event_id: "ev-locked-user",
+        delta: rawUser,
+        start_ms: 1_000,
+        end_ms: 1_400,
+      });
+      const userDeadline = Date.now() + 1_000;
+      while (
+        !ctx.gateway.recentDialogue("sess-phone").some((turn) => turn.role === "user") &&
+        Date.now() < userDeadline
+      )
+        await Bun.sleep(5);
+
+      expect(
+        ctx.gateway.recentDialogue("sess-phone").map(({ role, text }) => ({ role, text })),
+      ).toEqual([{ role: "user", text: "[REDACTED_PASSPHRASE]" }]);
+      const userTurnDiagnostic = ctx.diagnostics.find(
+        (event) => event.type === "turn" && event.role === "user" && event.startMs === 1_000,
+      );
+      expect(userTurnDiagnostic).toMatchObject({
+        phoneLocked: true,
+        length: rawUser.length,
+      });
+      expect(userTurnDiagnostic).not.toHaveProperty("text");
+      expect(JSON.stringify(ctx.diagnostics)).not.toContain(rawUser);
+      await Bun.sleep(20);
+      expect(classifyCalls).toBe(0);
+      expect(registerCalls).toBe(0);
+      expect(backgroundCalls).toBe(0);
+
+      ctx.socket.emit({
+        type: "session.output_transcript.delta",
+        event_id: "ev-assistant-echo",
+        delta: rawAssistantEcho,
+        start_ms: 1_000,
+        end_ms: 1_400,
+      });
+      const assistantDeadline = Date.now() + 1_000;
+      while (
+        !ctx.gateway.recentDialogue("sess-phone").some((turn) => turn.role === "assistant") &&
+        Date.now() < assistantDeadline
+      )
+        await Bun.sleep(5);
+
+      expect(
+        ctx.gateway.recentDialogue("sess-phone").find((turn) => turn.role === "assistant")?.text,
+      ).toBe(rawAssistantEcho);
+      expect(
+        ctx.gateway.scrubDialogueTurn("sess-phone", 1_000, "[REDACTED_PASSPHRASE]", "assistant"),
+      ).toBe(true);
+      const scrubbed = ctx.gateway.recentDialogue("sess-phone");
+      expect(scrubbed.find((turn) => turn.role === "assistant")?.text).toBe(
+        "[REDACTED_PASSPHRASE]",
+      );
+      expect(scrubbed.find((turn) => turn.role === "user")?.text).toBe("[REDACTED_PASSPHRASE]");
+    } finally {
+      ctx.gateway.closeAll();
+    }
+  });
+
+  test("blocks late orphan session.delegation.created after a locked user turn from reaching classify or delegation", async () => {
+    let locked = true;
+    let classifyCalls = 0;
+    let registerCalls = 0;
+    let backgroundCalls = 0;
+    const ctx = await setupCall({
+      sessionChannel: "phone_call",
+      timing: { orphanDelegationMs: 10 },
+      isPhoneAuthLocked: () => locked,
+      classify: async () => {
+        classifyCalls += 1;
+        return "delegate";
+      },
+      judgeRegister: async () => {
+        registerCalls += 1;
+        return { register: "task", confidence: 1 };
+      },
+      judgeBackground: async () => {
+        backgroundCalls += 1;
+        return true;
+      },
+    });
+    try {
+      ctx.socket.emit({
+        type: "session.input_transcript.delta",
+        event_id: "ev-locked-orphan-user",
+        delta: "amber falcon",
+        start_ms: 2_000,
+        end_ms: 2_300,
+      });
+      const userDeadline = Date.now() + 1_000;
+      while (
+        !ctx.gateway.recentDialogue("sess-phone").some((turn) => turn.role === "user") &&
+        Date.now() < userDeadline
+      )
+        await Bun.sleep(5);
+
+      // Emit a late delegation while still locked.
+      ctx.socket.emit({
+        type: "session.delegation.created",
+        event_id: "ev-del-locked-1",
+        delegation: { id: "del-locked-1" },
+      });
+      const firstDone = Date.now() + 1_000;
+      while (
+        !ctx.socket.sent.some(
+          (msg) => msg.type === "session.commentary.append" && msg.delegation_id === "del-locked-1",
+        ) &&
+        Date.now() < firstDone
+      )
+        await Bun.sleep(5);
+
+      expect(ctx.socket.sent).toContainEqual(
+        expect.objectContaining({
+          type: "session.commentary.append",
+          delegation_id: "del-locked-1",
+          content: openAiPrompts("en").notWork,
+        }),
+      );
+      expect(classifyCalls).toBe(0);
+      expect(registerCalls).toBe(0);
+      expect(backgroundCalls).toBe(0);
+      expect(ctx.functionCalls).toHaveLength(0);
+
+      // Even if the session unlocks before another orphan delegation fires, the locked turn
+      // stays held back and is never routed as "[REDACTED_PASSPHRASE]".
+      locked = false;
+      ctx.socket.emit({
+        type: "session.delegation.created",
+        event_id: "ev-del-locked-2",
+        delegation: { id: "del-locked-2" },
+      });
+      const secondDone = Date.now() + 1_000;
+      while (
+        !ctx.socket.sent.some(
+          (msg) => msg.type === "session.commentary.append" && msg.delegation_id === "del-locked-2",
+        ) &&
+        Date.now() < secondDone
+      )
+        await Bun.sleep(5);
+
+      expect(ctx.socket.sent).toContainEqual(
+        expect.objectContaining({
+          type: "session.commentary.append",
+          delegation_id: "del-locked-2",
+          content: openAiPrompts("en").notWork,
+        }),
+      );
+      expect(classifyCalls).toBe(0);
+      expect(registerCalls).toBe(0);
+      expect(backgroundCalls).toBe(0);
+      expect(ctx.functionCalls).toHaveLength(0);
+    } finally {
+      ctx.gateway.closeAll();
+    }
+  });
+});
+
+describe("updateSessionInstructions and scrubDialogueTurn", () => {
+  test("sends session.instructions.append immediately and updates assistantName and locale", async () => {
+    const ctx = await setupCall();
+    try {
+      const updated = ctx.gateway.updateSessionInstructions(
+        "sess-phone",
+        "Owner unlocked: use the full persona.",
+        { assistantName: "Marta", language: "es-ES" },
+      );
+      expect(updated).toBe(true);
+      expect(ctx.socket.sent).toContainEqual(
+        expect.objectContaining({
+          type: "session.instructions.append",
+          content: "Owner unlocked: use the full persona.",
+        }),
+      );
+      expect(ctx.gateway.callStateSnapshot("sess-phone")?.voiceTriggers.assistantName).toBe(
+        "Marta",
+      );
+
+      ctx.gateway.setAnalysisMode("sess-phone", true, { source: "ui" });
+      expect(ctx.socket.sent).toContainEqual(
+        expect.objectContaining({
+          type: "session.commentary.append",
+          content: openAiPrompts("es-ES").analysisMode.enterCommentary,
+        }),
+      );
+    } finally {
+      ctx.gateway.closeAll();
+    }
+  });
+
+  test("queues instructions while disconnected and delivers them after reconnect", async () => {
+    const ctx = await setupCall();
+    try {
+      ctx.socket.disconnect();
+      await Bun.sleep(2);
+      const queued = ctx.gateway.updateSessionInstructions(
+        "sess-phone",
+        "Queued guidance after owner unlock.",
+        { assistantName: "Marta" },
+      );
+      expect(queued).toBe(false);
+      expect(
+        ctx.socket.sent.some(
+          (message) =>
+            message.type === "session.instructions.append" &&
+            message.content === "Queued guidance after owner unlock.",
+        ),
+      ).toBe(false);
+
+      const deadline = Date.now() + 1_000;
+      while (ctx.sockets.length < 2 && Date.now() < deadline) await Bun.sleep(5);
+      expect(ctx.sockets.length).toBeGreaterThanOrEqual(2);
+      await Bun.sleep(10);
+      const reconnected = ctx.sockets.at(-1)!;
+
+      // A normal assistant turn end provides the background flush opportunity after reconnect.
+      reconnected.emit({
+        type: "session.output_transcript.delta",
+        event_id: "ev-assistant",
+        delta: "Understood.",
+        start_ms: 1_000,
+        end_ms: 1_500,
+      });
+      const flushDeadline = Date.now() + 1_000;
+      while (
+        !reconnected.sent.some(
+          (message) =>
+            message.type === "session.instructions.append" &&
+            message.content === "Queued guidance after owner unlock.",
+        ) &&
+        Date.now() < flushDeadline
+      )
+        await Bun.sleep(5);
+
+      expect(
+        reconnected.sent.filter(
+          (message) =>
+            message.type === "session.instructions.append" &&
+            message.content === "Queued guidance after owner unlock.",
+        ),
+      ).toHaveLength(1);
+      expect(ctx.gateway.callStateSnapshot("sess-phone")?.voiceTriggers.assistantName).toBe(
+        "Marta",
+      );
+    } finally {
+      ctx.gateway.closeAll();
+    }
+  });
+
+  test("splits large owner instructions without truncation and flushes queued chunks immediately on attach", async () => {
+    const ctx = await setupCall();
+    try {
+      ctx.socket.disconnect();
+      await Bun.sleep(2);
+      const payload = [
+        "Owner unlocked: use the full persona.",
+        ...Array.from(
+          { length: 150 },
+          (_, index) =>
+            `Rule ${String(index).padStart(3, "0")}: keep this owner guidance verbatim.`,
+        ),
+        "END_OF_OWNER_PERSONA_MARKER",
+      ].join("\n");
+      expect(payload.length).toBeGreaterThan(4_000);
+      expect(
+        ctx.gateway.updateSessionInstructions("sess-phone", payload, {
+          assistantName: "Marta",
+          language: "es-ES",
+        }),
+      ).toBe(false);
+      expect(
+        ctx.socket.sent.some((message) => message.type === "session.instructions.append"),
+      ).toBe(false);
+
+      const reconnectDeadline = Date.now() + 1_000;
+      while (ctx.sockets.length < 2 && Date.now() < reconnectDeadline) await Bun.sleep(5);
+      expect(ctx.sockets.length).toBeGreaterThanOrEqual(2);
+      const reconnected = ctx.sockets.at(-1)!;
+      const flushDeadline = Date.now() + 1_000;
+      while (
+        !reconnected.sent.some((message) => message.type === "session.instructions.append") &&
+        Date.now() < flushDeadline
+      )
+        await Bun.sleep(5);
+
+      // Flushed directly by attach, with no assistant turn-event flush opportunity.
+      const chunks = reconnected.sent
+        .filter((message) => message.type === "session.instructions.append")
+        .map((message) => message.content as string);
+      expect(chunks.length).toBeGreaterThan(1);
+      for (const chunk of chunks) {
+        expect(chunk.length).toBeGreaterThan(0);
+        expect(chunk.length).toBeLessThanOrEqual(1_600);
+      }
+      expect(chunks.join("")).toBe(payload);
+      expect(chunks.at(-1)).toContain("END_OF_OWNER_PERSONA_MARKER");
+      expect(ctx.gateway.callStateSnapshot("sess-phone")?.voiceTriggers.assistantName).toBe(
+        "Marta",
+      );
+    } finally {
+      ctx.gateway.closeAll();
+    }
+  });
+
+  test("chunked instruction appends never split UTF-16 surrogate pairs on the 1600-char boundary", async () => {
+    const ctx = await setupCall();
+    try {
+      // Place an emoji (2 UTF-16 code units: 0xD83D 0xDE80) straddling index 1599..1600
+      // with no newline in the second half of the window.
+      const emoji = "🚀";
+      expect(emoji.length).toBe(2);
+      const payload = `${"a".repeat(1_599)}${emoji}${"b".repeat(1_599)}${emoji}TAIL`;
+      expect(
+        ctx.gateway.updateSessionInstructions("sess-phone", payload, {
+          assistantName: "Kate",
+          language: "en",
+        }),
+      ).toBe(true);
+
+      const chunks = ctx.socket.sent
+        .filter((message) => message.type === "session.instructions.append")
+        .map((message) => message.content as string);
+      expect(chunks.length).toBeGreaterThan(2);
+      const loneSurrogate = /\p{Surrogate}/u;
+      for (const chunk of chunks) {
+        expect(chunk.length).toBeGreaterThan(0);
+        expect(chunk.length).toBeLessThanOrEqual(1_600);
+        expect(loneSurrogate.test(chunk)).toBe(false);
+      }
+      expect(chunks[0]!.length).toBe(1_599);
+      expect(chunks[1]!.startsWith(emoji)).toBe(true);
+      expect(chunks.join("")).toBe(payload);
+    } finally {
+      ctx.gateway.closeAll();
+    }
+  });
+
+  test("scrubDialogueTurn replaces matching buffered user turns without touching others", async () => {
+    const ctx = await setupCall();
+    try {
+      ctx.socket.emit({
+        type: "session.input_transcript.delta",
+        event_id: "ev-user-1",
+        delta: "My passphrase is amber falcon.",
+        start_ms: 1_000,
+        end_ms: 1_400,
+      });
+      await Bun.sleep(20);
+      ctx.socket.emit({
+        type: "session.input_transcript.delta",
+        event_id: "ev-user-2",
+        delta: "What time is my dentist appointment?",
+        start_ms: 2_000,
+        end_ms: 2_400,
+      });
+      await Bun.sleep(20);
+
+      expect(ctx.gateway.recentDialogue("sess-phone").map((turn) => turn.text)).toEqual([
+        "My passphrase is amber falcon.",
+        "What time is my dentist appointment?",
+      ]);
+
+      expect(
+        ctx.gateway.scrubDialogueTurn(
+          "sess-phone",
+          1_000,
+          "My passphrase is [REDACTED_PASSPHRASE].",
+        ),
+      ).toBe(true);
+      expect(ctx.gateway.recentDialogue("sess-phone").map((turn) => turn.text)).toEqual([
+        "My passphrase is [REDACTED_PASSPHRASE].",
+        "What time is my dentist appointment?",
+      ]);
+      expect(ctx.gateway.scrubDialogueTurn("sess-phone", 999, "nope")).toBe(false);
+      expect(ctx.gateway.scrubDialogueTurn("unknown-session", 1_000, "nope")).toBe(false);
+    } finally {
+      ctx.gateway.closeAll();
+    }
+  });
+});
+
+describe("direct phone-call function events", () => {
+  test("routes session.function_call end_phone_call and send_dtmf to onFunctionCall", async () => {
+    const ctx = await setupCall({ sessionChannel: "phone_call" });
+    try {
+      ctx.socket.emit({
+        type: "session.function_call",
+        event_id: "ev-fn-1",
+        call_id: "call-end-1",
+        name: "end_phone_call",
+        arguments: JSON.stringify({ reason: "caller asked to hang up" }),
+      });
+      ctx.socket.emit({
+        type: "session.function_call",
+        event_id: "ev-fn-2",
+        call_id: "call-dtmf-1",
+        name: "send_dtmf",
+        arguments: { digits: "1234", pauseMs: 250 },
+      });
+      await Bun.sleep(5);
+
+      expect(ctx.functionCalls).toEqual([
+        {
+          voiceSessionId: "sess-phone",
+          providerSessionId: "live_phone_1",
+          providerCallId: "call-end-1",
+          name: "end_phone_call",
+          reason: "caller asked to hang up",
+        },
+        {
+          voiceSessionId: "sess-phone",
+          providerSessionId: "live_phone_1",
+          providerCallId: "call-dtmf-1",
+          name: "send_dtmf",
+          digits: "1234",
+          pauseMs: 250,
+        },
+      ]);
+      expect(ctx.errors).toEqual([]);
+    } finally {
+      ctx.gateway.closeAll();
+    }
+  });
+
+  test("ignores malformed function arguments and generates a provider call id when absent", async () => {
+    const ctx = await setupCall({ sessionChannel: "phone_call" });
+    try {
+      ctx.socket.emit({
+        type: "session.function_call",
+        event_id: "ev-fn-3",
+        name: "send_dtmf",
+        arguments: "{not valid json",
+      });
+      await Bun.sleep(5);
+
+      expect(ctx.functionCalls).toHaveLength(1);
+      expect(ctx.functionCalls[0]).toMatchObject({
+        voiceSessionId: "sess-phone",
+        providerSessionId: "live_phone_1",
+        name: "send_dtmf",
+      });
+      expect(ctx.functionCalls[0]?.providerCallId).toMatch(/^overseer_/);
+      expect(ctx.functionCalls[0]?.digits).toBeUndefined();
+      expect(ctx.functionCalls[0]?.pauseMs).toBeUndefined();
+      expect(ctx.errors).toEqual([]);
+    } finally {
+      ctx.gateway.closeAll();
+    }
+  });
+});

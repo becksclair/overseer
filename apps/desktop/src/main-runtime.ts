@@ -529,6 +529,25 @@ function readControlTokenFile(
   }
 }
 
+function selftestPhoneCallMetadata(): Record<string, string> {
+  if (!process.argv.includes("--synthetic-mic")) return {};
+  if (process.env.OVERSEER_SELFTEST_SESSION_CHANNEL !== "phone_call") return {};
+  const meta: Record<string, string> = { sessionChannel: "phone_call" };
+  if (process.env.OVERSEER_SELFTEST_CALLER_NUMBER) {
+    meta.callerNumber = process.env.OVERSEER_SELFTEST_CALLER_NUMBER;
+  }
+  if (
+    process.env.OVERSEER_SELFTEST_CALL_DIRECTION === "inbound" ||
+    process.env.OVERSEER_SELFTEST_CALL_DIRECTION === "outbound"
+  ) {
+    meta.callDirection = process.env.OVERSEER_SELFTEST_CALL_DIRECTION;
+  }
+  if (process.env.OVERSEER_SELFTEST_OUTBOUND_BRIEF) {
+    meta.outboundBrief = process.env.OVERSEER_SELFTEST_OUTBOUND_BRIEF;
+  }
+  return meta;
+}
+
 function controlUrl() {
   return controlRoute().url;
 }
@@ -1620,6 +1639,7 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
           provider: bootstrap.provider,
           owner: "desktop",
           callDevice: device,
+          ...selftestPhoneCallMetadata(),
           actionApprovalCards: 1,
           codingApprovalCards: 1,
           pluginApprovalCards: 1,
@@ -2358,7 +2378,13 @@ ipcMain.handle("openai-create-call", async (event, sdp, dcid, options) => {
         Authorization: `Bearer ${token}`,
         "Content-Type": "application/json",
       },
-      body: JSON.stringify({ ...record.identity, sdp, dcid, ...swapBody }),
+      body: JSON.stringify({
+        ...record.identity,
+        ...selftestPhoneCallMetadata(),
+        sdp,
+        dcid,
+        ...swapBody,
+      }),
       redirect: "error",
       signal: AbortSignal.timeout(20_000),
     });
