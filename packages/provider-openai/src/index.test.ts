@@ -48,6 +48,8 @@ const budget = (maxItems: number, maxUtf8Bytes: number, includedItems: number, b
 function harness(
   options: {
     recordCalls?: boolean;
+    sessionChannel?: "standard" | "phone_call";
+    onDiagnostic?: (event: Record<string, unknown>) => void;
     isMediaReconnect?: boolean;
     callDevice?: { kind: "phone" | "watch" | "desktop"; name?: string };
     intent?: TurnIntent;
@@ -128,6 +130,7 @@ function harness(
     onStandby: (change) => standby.push(change),
     onUsage: (sample) => usage.push(sample),
     onProviderClosed: providerClosed,
+    ...(options.onDiagnostic ? { onDiagnostic: options.onDiagnostic } : {}),
     onError: (error) => errors.push(error),
     onRecording: (recording) => recordings.push(recording),
     activeTask: () => state.activeTask,
@@ -177,6 +180,7 @@ function harness(
       gateway.createCall({
         voiceSessionId: "voice-1",
         sdp: SDP,
+        ...(options.sessionChannel ? { sessionChannel: options.sessionChannel } : {}),
         persona: { effectiveLiveInstructions: "Be Kate.", voice: "marin" },
         ...(options.callDevice && { callDevice: options.callDevice }),
         ...(options.onOrdinaryDialogue && { onOrdinaryDialogue: options.onOrdinaryDialogue }),
@@ -2823,5 +2827,54 @@ describe("Decisions judges", () => {
     expect(errors).toHaveLength(0);
     expect(await pick({ excerpt: "x", candidates, signal: lane.signal })).toBeUndefined();
     expect(requests).toBe(1);
+  });
+
+  test("redacts deferred phone whispers queued while assistant is speaking in diagnostic told events", async () => {
+    const diagnostics: Array<Record<string, unknown>> = [];
+    const live = harness({
+      sessionChannel: "phone_call",
+      recordCalls: true,
+      onDiagnostic: (event) => diagnostics.push(event),
+    });
+    const created = await live.start();
+    await live.gateway.waitUntilConnected({
+      voiceSessionId: "voice-1",
+      providerSessionId: created.providerSessionId,
+    });
+
+    // Open an assistant turn so deliverPhoneWhisper defers the whisper onto call.background.
+    live.reply("Hi, Marta speaking.");
+    const secretWhisper = "PRIVATE_STEERING_DO_NOT_LOG_99123";
+    expect(
+      live.gateway.deliverPhoneWhisper({
+        voiceSessionId: "voice-1",
+        providerSessionId: created.providerSessionId,
+        instruction: secretWhisper,
+      }),
+    ).toBe(true);
+
+    // Still deferred while assistant is mid-utterance.
+    expect(live.appends("instructions")).toHaveLength(0);
+
+    // Let the assistant turn settle so flushBackground delivers the deferred whisper.
+    await Bun.sleep(TIMING.assistantTurnGapMs + 40);
+
+    const instructions = live.appends("instructions");
+    expect(instructions).toHaveLength(1);
+    expect(String(instructions[0].content)).toContain(secretWhisper);
+
+    const toldEvents = diagnostics.filter((entry) => entry.type === "told");
+    expect(toldEvents).toHaveLength(1);
+    expect(toldEvents[0]).toMatchObject({
+      type: "told",
+      kind: "instructions",
+      sent: true,
+      scene: true,
+    });
+    expect("content" in toldEvents[0]!).toBe(false);
+    expect(JSON.stringify(diagnostics)).not.toContain(secretWhisper);
+    // Phone-call session must also never request OpenAI call audio storage.
+    expect(live.requests[0]?.body?.session?.store).toBeUndefined();
+    live.gateway.closeCall("voice-1");
   });
 });

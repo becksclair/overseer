@@ -752,7 +752,7 @@ type ActiveCall = {
    * Background found while she was speaking, waiting for her to finish. A function is built when
    * it is sent, so state restated after a compaction is current when she hears it.
    */
-  background: Array<string | (() => string)>;
+  background: Array<string | (() => string) | { content: string; redactDiagnostic?: boolean }>;
   /** Watches context use, to notice when Live compacts the conversation. */
   meter: LiveContextMeter;
   /** Estimated tokens appended since Live last reported its context use. */
@@ -4312,14 +4312,9 @@ export class OpenAiLiveGateway {
     const footer = "\n>>>";
     const room = MAX_APPEND_CHARS - byteLength(header + footer);
     for (const part of splitText(instruction, room)) {
-      const payload = header + part + footer;
-      // Redact private whisper text from diagnostic logs by passing scene=true when appending directly.
-      if (!call.open.assistant && this.append(call, "instructions", undefined, payload, true)) {
-        continue;
-      }
-      call.background.push(payload);
+      call.background.push({ content: header + part + footer, redactDiagnostic: true });
     }
-    if (call.background.length > 0) this.flushBackground(call);
+    this.flushBackground(call);
     return true;
   }
 
@@ -4331,8 +4326,11 @@ export class OpenAiLiveGateway {
     if (call.open.assistant || call.analysis) return;
     while (call.background.length > 0) {
       const next = call.background[0]!;
-      if (!this.append(call, "instructions", undefined, typeof next === "function" ? next() : next))
-        return;
+      const content =
+        typeof next === "function" ? next() : typeof next === "string" ? next : next.content;
+      const redactDiagnostic =
+        typeof next === "object" && next !== null && next.redactDiagnostic === true;
+      if (!this.append(call, "instructions", undefined, content, redactDiagnostic)) return;
       call.background.shift();
     }
   }
