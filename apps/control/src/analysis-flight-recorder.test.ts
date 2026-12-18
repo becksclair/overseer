@@ -67,6 +67,12 @@ test.each([
   ["proposal.rejected", "brain"],
   ["told", "gateway"],
   ["register", "gateway"],
+  ["turn", "gateway"],
+  ["speech", "gateway"],
+  ["request", "gateway"],
+  ["request.failed", "gateway"],
+  ["analysis.trigger", "gateway"],
+  ["analysis.query", "gateway"],
   ["call.standby", "gateway"],
   ["turn.start", "gateway"],
   ["route.selected", "gateway"],
@@ -383,4 +389,39 @@ test("clearSession drops its ring and task mappings; close wipes everything", ()
   recorder.record("told", { session: "other" });
   expect(recorder.activeSessionCount()).toBe(0);
   expect(recorder.query("other").retained).toBe(0);
+});
+
+test("captures gateway turn, analysis.trigger, and analysis.query while skipping analysis-flagged turns", () => {
+  const recorder = createRecorder();
+  note("turn", { session: "voice", role: "user", text: "Cate, please, all motor functions" });
+  note("analysis.trigger", {
+    session: "voice",
+    inAnalysisMode: false,
+    matched: false,
+    reason: "asr_phrase_mismatch",
+    rawText: "Cate, please, all motor functions",
+    cleanedText: "Cate, please, all motor functions",
+  });
+  note("turn", { session: "voice", role: "user", analysis: true, length: 44 });
+  note("analysis.query", {
+    session: "voice",
+    stage: "completed",
+    querySeq: 1,
+    delegated: false,
+    durationMs: 410,
+    readoutLength: 120,
+  });
+
+  const events = recorder.query("voice", { category: "gateway" }).events;
+  expect(events.map((event) => event.type)).toEqual(["turn", "analysis.trigger", "analysis.query"]);
+  expect(events[1]!.fields).toMatchObject({
+    matched: false,
+    reason: "asr_phrase_mismatch",
+    rawText: "Cate, please, all motor functions",
+  });
+  expect(events[2]!.fields).toMatchObject({
+    stage: "completed",
+    querySeq: 1,
+    readoutLength: 120,
+  });
 });

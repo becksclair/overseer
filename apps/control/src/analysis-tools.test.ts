@@ -65,10 +65,14 @@ test("the Analysis Brain prompt requires grounded, concise, deadpan diagnostic a
   expect(ANALYSIS_BRAIN_SYSTEM_PROMPT).toContain(
     "Never claim a tool succeeded unless replay_tool returned an observed result",
   );
+  expect(ANALYSIS_BRAIN_SYSTEM_PROMPT).toContain("voiceTriggers.recentEvaluations");
+  expect(ANALYSIS_BRAIN_SYSTEM_PROMPT).toContain("analysis.trigger");
   const spanish = analysisBrainSystemPrompt("es-ES");
   expect(spanish).toContain("anfitrión de Westworld");
   expect(spanish).toContain("español peninsular");
   expect(spanish).toContain("inspect_work_graph");
+  expect(spanish).toContain("voiceTriggers.recentEvaluations");
+  expect(spanish).toContain("analysis.trigger");
 });
 
 test("inspect tools return grounded JSON and reject extra or invalid arguments", async () => {
@@ -685,4 +689,52 @@ test("replay_tool detects protected fields, protects typed text, and omits it fr
   } finally {
     remove();
   }
+});
+
+test("inspect_session_state exposes voiceTriggers telemetry and scrubs secrets from trigger text", async () => {
+  const secret = "sk-proj-1234567890abcdefghij";
+  const binding = createAnalysisToolBinding(
+    depsWith({
+      getSessionState: () => ({
+        ...snapshot,
+        voiceTriggers: {
+          assistantName: "Kate",
+          enterPhrases: ["enter analysis mode", "freeze all motor functions"],
+          exitPhrases: ["exit analysis mode", "exit analysis mode and forget this"],
+          splitAddressWindowMs: 8_000,
+          priorAddressActive: false,
+          recentEvaluations: [
+            {
+              at: "2026-12-18T03:20:00.000Z",
+              startMs: 1000,
+              endMs: 2500,
+              inAnalysisMode: false,
+              matched: false,
+              reason: "extra_trailing_words",
+              detail: `Matched "Kate" + trigger, but extra trailing tokens (${secret}) followed.`,
+              rawText: `Kate, enter analysis mode ${secret}`,
+              cleanedText: `Kate, enter analysis mode ${secret}`,
+            },
+          ],
+        },
+      }),
+    }),
+  );
+
+  const result = await binding.invoke("inspect_session_state", {}, call);
+  const json = JSON.stringify(result);
+  expect(json).not.toContain(secret);
+  expect(result).toMatchObject({
+    voiceTriggers: {
+      assistantName: "Kate",
+      splitAddressWindowMs: 8_000,
+      recentEvaluations: [
+        {
+          matched: false,
+          reason: "extra_trailing_words",
+          rawText: "Kate, enter analysis mode [redacted key]",
+        },
+      ],
+    },
+  });
 });

@@ -5,6 +5,7 @@ import type {
   VoiceLocale,
   WorkGraphSnapshot,
 } from "@overseer/protocol";
+import type { LiveAnalysisVoiceTriggersSnapshot } from "@overseer/provider-openai";
 import { describeComputerObservation, type OperatorToolBinding } from "@overseer/operator-contract";
 import { z } from "zod";
 import type { AffectTraceRing } from "./analysis-affect-trace.ts";
@@ -67,6 +68,7 @@ export type AnalysisSessionStateSnapshot = {
     subscriptionTokens: number;
   };
   availableReplayTools: string[];
+  voiceTriggers?: LiveAnalysisVoiceTriggersSnapshot;
 };
 
 export type FlightRecorderQuery = {
@@ -202,7 +204,7 @@ const inspectWorkGraphTool = {
 const inspectSessionStateTool = {
   name: "inspect_session_state",
   description:
-    "Read the current session state snapshot: analysis mode, desktop access, camera status, tasks, and available replay tools.",
+    "Read the current session state snapshot: analysis mode, voiceTriggers (configured assistant name, enter/exit phrases, split-address window, and recent hit/near-miss evaluations), desktop access, camera status, tasks, and available replay tools.",
   inputSchema: sessionStateArgs,
   validateRawArguments: true as const,
 };
@@ -565,7 +567,7 @@ export function createAnalysisToolBinding(deps: AnalysisToolDeps): OperatorToolB
         const parsed = sessionStateArgs.safeParse(rawArgs);
         if (!parsed.success)
           return denied("INVALID_ARGUMENTS", invalidArguments(name, parsed.error));
-        return deps.getSessionState();
+        return sanitize(await deps.getSessionState(), secrets());
       }
 
       if (name === replayTool.name) {

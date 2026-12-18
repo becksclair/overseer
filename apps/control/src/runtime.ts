@@ -6238,6 +6238,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             subscriptionTokens: callRollup.subscriptionTokens,
           },
           availableReplayTools,
+          ...(live?.voiceTriggers ? { voiceTriggers: live.voiceTriggers } : {}),
         };
       };
 

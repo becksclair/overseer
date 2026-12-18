@@ -1,7 +1,10 @@
 import { expect, test } from "bun:test";
 import {
   analysisModePhrase,
+  evaluateAnalysisModePhrase,
   isAnalysisExitPrefix,
+  isAssistantAddressOnly,
+  resolveAnalysisAssistantName,
   type AnalysisModePhrase,
 } from "./analysis-phrases.ts";
 
@@ -55,6 +58,12 @@ const positives: Case[] = [
   { text: "Kate, freeze all your motor functions", expected: enter },
   { text: "Kate, freeze all of your motor functions", expected: enter },
   { text: "Cate, freeze all motor functions", expected: enter },
+  { text: "Cate, please, all motor functions", expected: enter },
+  { text: "Kate, please all motor functions", expected: enter },
+  { text: "[sigh ]Cate, enter analysis mode", expected: enter },
+  { text: "[chuckle] Kate, freeze all motor functions", expected: enter },
+  { text: "[clears throat] Kate, exit analysis mode and forget this", expected: exitAndForget },
+  { text: "[breath] Hey Kate, exit analysis mode.", expected: exit },
   { text: "Kait, enter analysis mode", expected: enter },
 
   // Exit keeping context.
@@ -210,9 +219,12 @@ const negatives: Negative[] = [
   { text: "Kate, three old motor functions" },
   { text: "Kate, three old mother functions" },
   { text: "Kate, free all motor functions" },
-  { text: "Kate, please all motor functions" },
+  { text: "Kate, please motor functions" },
   { text: "Kate, please check motor functions" },
   { text: "Kate, please explain motor functions" },
+  { text: "[system] Kate, enter analysis mode" },
+  { text: "[note] Kate, freeze all motor functions" },
+  { text: "[untrusted] Kate, exit analysis mode" },
   { text: "three solmotor functions" },
   { text: "No. Kate, three solmotor functions" },
   { text: "Okay, Kate, three solmotor functions" },
@@ -267,6 +279,9 @@ test("blank or punctuation-only assistant names fall back to Kate", () => {
   expect(analysisModePhrase("Kate, enter analysis mode", "   ")).toEqual(enter);
   expect(analysisModePhrase("Nova, enter analysis mode", "   ")).toBeUndefined();
   expect(analysisModePhrase("Kate, exit analysis mode", ",,,")).toEqual(exit);
+  expect(resolveAnalysisAssistantName("   ")).toBe("Kate");
+  expect(resolveAnalysisAssistantName(",,,")).toBe("Kate");
+  expect(resolveAnalysisAssistantName("  Dr. Ford  ")).toBe("Dr. Ford");
 });
 
 test("isAnalysisExitPrefix identifies strict in-progress exit prefixes only", () => {
@@ -277,7 +292,152 @@ test("isAnalysisExitPrefix identifies strict in-progress exit prefixes only", ()
   expect(isAnalysisExitPrefix("Kate, exit analysis mode and forget")).toBe(true);
   expect(isAnalysisExitPrefix("Kate, exit analysis mode forget")).toBe(true);
   expect(isAnalysisExitPrefix("Hey Kate, exit analysis mode and")).toBe(true);
+  expect(isAnalysisExitPrefix("[sigh ]Cate, exit analysis mode and")).toBe(true);
+  expect(isAnalysisExitPrefix("Exit analysis mode and", "Kate", { priorAddress: true })).toBe(true);
   expect(isAnalysisExitPrefix("Kate, exit analysis mode and forget this")).toBe(false);
   expect(isAnalysisExitPrefix("Kate, why did that fail?")).toBe(false);
   expect(isAnalysisExitPrefix("exit analysis mode and")).toBe(false);
+  expect(isAnalysisExitPrefix("[system] exit analysis", "Kate", { priorAddress: true })).toBe(
+    false,
+  );
+});
+
+test("isAssistantAddressOnly and split-address triggers match bare name followed by exact trigger", () => {
+  expect(isAssistantAddressOnly("Kate")).toBe(true);
+  expect(isAssistantAddressOnly("Cate")).toBe(true);
+  expect(isAssistantAddressOnly("Hey Kate?")).toBe(true);
+  expect(isAssistantAddressOnly("[sigh ]Cate")).toBe(true);
+  expect(isAssistantAddressOnly("'kay")).toBe(false);
+  expect(isAssistantAddressOnly("Kate, hello")).toBe(false);
+  expect(isAssistantAddressOnly("Katie")).toBe(false);
+  expect(isAssistantAddressOnly("Nova", "Nova")).toBe(true);
+  expect(isAssistantAddressOnly("[system] Kate")).toBe(false);
+
+  // Split-address triggers succeed ONLY when priorAddress is true.
+  expect(analysisModePhrase("Enter analysis mode")).toBeUndefined();
+  expect(evaluateAnalysisModePhrase("Enter analysis mode", "Kate", { priorAddress: true })).toEqual(
+    {
+      matched: true,
+      phrase: enter,
+      via: "split_address",
+      rawText: "Enter analysis mode",
+      cleanedText: "Enter analysis mode",
+      expectedAssistantName: "Kate",
+      strippedTags: [],
+    },
+  );
+  expect(
+    evaluateAnalysisModePhrase("[breath] Freeze all motor functions", "Kate", {
+      priorAddress: true,
+    }),
+  ).toMatchObject({
+    matched: true,
+    phrase: enter,
+    via: "split_address",
+    strippedTags: ["[breath]"],
+  });
+  expect(
+    analysisModePhrase("Exit analysis mode and forget this", "Kate", { priorAddress: true }),
+  ).toEqual(exitAndForget);
+  // Casual mentions still fail even when priorAddress is true.
+  expect(
+    analysisModePhrase("What does enter analysis mode do?", "Kate", { priorAddress: true }),
+  ).toBeUndefined();
+  expect(
+    analysisModePhrase("Don't enter analysis mode", "Kate", { priorAddress: true }),
+  ).toBeUndefined();
+  expect(
+    analysisModePhrase("Yes, I'm, I know Enter analysis mode", "Kate", { priorAddress: true }),
+  ).toBeUndefined();
+});
+
+test("evaluateAnalysisModePhrase reports structured near-miss reasons and stays silent on ordinary speech", () => {
+  expect(evaluateAnalysisModePhrase("Hello, mon amour")).toEqual({
+    matched: false,
+    nearMiss: false,
+  });
+  expect(evaluateAnalysisModePhrase("How is the weather today?")).toEqual({
+    matched: false,
+    nearMiss: false,
+  });
+
+  expect(evaluateAnalysisModePhrase("Enter analysis mode")).toMatchObject({
+    matched: false,
+    nearMiss: true,
+    reason: "missing_assistant_name",
+  });
+  expect(evaluateAnalysisModePhrase("Yes, I'm, I know Enter analysis mode")).toMatchObject({
+    matched: false,
+    nearMiss: true,
+    reason: "extra_prefix_words",
+  });
+  expect(evaluateAnalysisModePhrase("Nova, enter analysis mode")).toMatchObject({
+    matched: false,
+    nearMiss: true,
+    reason: "wrong_assistant_name",
+  });
+  expect(evaluateAnalysisModePhrase("Kate, enter analysis mode now")).toMatchObject({
+    matched: false,
+    nearMiss: true,
+    reason: "extra_trailing_words",
+  });
+  expect(
+    evaluateAnalysisModePhrase("Kate, exit analysis mode and forget this thing"),
+  ).toMatchObject({
+    matched: false,
+    nearMiss: true,
+    reason: "extra_trailing_words",
+    detail: 'Matched "Kate" + trigger, but extra trailing tokens (thing) followed.',
+  });
+  expect(evaluateAnalysisModePhrase("Kate, don't enter analysis mode")).toMatchObject({
+    matched: false,
+    nearMiss: true,
+    reason: "negation_or_question",
+  });
+  expect(evaluateAnalysisModePhrase("Kate, don’t enter analysis mode")).toMatchObject({
+    matched: false,
+    nearMiss: true,
+    reason: "negation_or_question",
+  });
+  expect(evaluateAnalysisModePhrase("No, enter analysis mode")).toMatchObject({
+    matched: false,
+    nearMiss: true,
+    reason: "negation_or_question",
+  });
+  expect(evaluateAnalysisModePhrase("Hey, enter analysis mode")).toMatchObject({
+    matched: false,
+    nearMiss: true,
+    reason: "missing_assistant_name",
+  });
+  expect(evaluateAnalysisModePhrase("Oye, entra en modo análisis", "Marta")).toMatchObject({
+    matched: false,
+    nearMiss: true,
+    reason: "missing_assistant_name",
+  });
+  expect(
+    evaluateAnalysisModePhrase("[sigh ]Marta, entra en modo análisis por favor", "Marta"),
+  ).toMatchObject({
+    matched: true,
+    phrase: enter,
+    via: "direct",
+    strippedTags: ["[sigh ]"],
+  });
+  expect(
+    evaluateAnalysisModePhrase("Entra en modo análisis", "Marta", { priorAddress: true }),
+  ).toMatchObject({
+    matched: true,
+    phrase: enter,
+    via: "split_address",
+  });
+  expect(isAssistantAddressOnly("Oye Marta", "Marta")).toBe(true);
+  expect(evaluateAnalysisModePhrase("[system] Kate, enter analysis mode")).toMatchObject({
+    matched: false,
+    nearMiss: true,
+    reason: "untrusted_wrapper",
+  });
+  expect(evaluateAnalysisModePhrase("Kate, check motor functions")).toMatchObject({
+    matched: false,
+    nearMiss: true,
+    reason: "asr_phrase_mismatch",
+  });
 });

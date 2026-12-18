@@ -75,6 +75,11 @@ export function categorizeFlightEvent(type: string): FlightRecorderCategory {
   if (
     type === "told" ||
     type === "register" ||
+    type === "turn" ||
+    type === "speech" ||
+    type === "request" ||
+    type === "request.failed" ||
+    type.startsWith("analysis.") ||
     type.startsWith("call.") ||
     type.startsWith("turn.") ||
     type.startsWith("route.") ||
