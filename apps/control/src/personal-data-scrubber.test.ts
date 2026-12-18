@@ -1,0 +1,567 @@
+import { expect, test } from "bun:test";
+import {
+  DEFAULT_FORBIDDEN_MARKDOWN_SECTIONS,
+  REDACTED_PLACEHOLDER,
+  scrubPersonalData,
+  scrubPersonalDataDetailed,
+  scrubPersonalDataValue,
+  stripForbiddenMarkdownSections,
+} from "./personal-data-scrubber.ts";
+
+test("strips forbidden Markdown sections including nested subsections, fences and EOF", () => {
+  const markdown = [
+    "# Personal Reference",
+    "",
+    "### Current Address",
+    "Calle de Alcalá 123, 28009 Madrid",
+    "",
+    "## Banking",
+    "Banco Fantasma account 999",
+    "### Cards",
+    "Visa details",
+    "#### Nested card notes",
+    "more nested banking text",
+    "````markdown",
+    "# not a heading inside a fence",
+    "## Still Banking",
+    "````",
+    "### Still Banking After Fence",
+    "still stripped",
+    "",
+    "## key accounts",
+    "Key account secret text",
+    "## Documents",
+    "Passport scan text",
+    "### Subsection of documents",
+    "More document text",
+    "## Notes",
+    "Keep this note verbatim.",
+    "",
+    "### additional info in vaultwarden",
+    "Vaultwarden secret text until EOF",
+    "#### Nested vaultwarden text",
+    "Still vaultwarden until EOF",
+  ].join("\n");
+
+  const result = stripForbiddenMarkdownSections(markdown);
+  expect(result.strippedSections).toEqual([
+    "Banking",
+    "Key Accounts",
+    "Documents",
+    "Additional Info in Vaultwarden",
+  ]);
+  expect(result.text).toContain("# Personal Reference");
+  expect(result.text).toContain("### Current Address");
+  expect(result.text).toContain("Calle de Alcalá 123, 28009 Madrid");
+  expect(result.text).toContain("## Notes");
+  expect(result.text).toContain("Keep this note verbatim.");
+  for (const forbidden of [
+    "Banco Fantasma",
+    "Visa details",
+    "Nested card notes",
+    "not a heading inside a fence",
+    "Still Banking",
+    "Key account secret text",
+    "Passport scan text",
+    "Subsection of documents",
+    "Vaultwarden secret text until EOF",
+    "Still vaultwarden until EOF",
+  ]) {
+    expect(result.text).not.toContain(forbidden);
+  }
+});
+
+test("strips forbidden headings at # and ### levels and consecutive forbidden sections", () => {
+  const variants = [
+    "# Banking",
+    "## Banking",
+    "### Banking",
+    "## **Key Accounts**",
+    "### key accounts:",
+    "## Additional Info in Vaultwarden",
+    "### Documents",
+  ];
+  for (const heading of variants) {
+    const markdown = `Before\n${heading}\nsecret material\n#### Nested\nnested secret\n# After\nAfter\n`;
+    const result = stripForbiddenMarkdownSections(markdown);
+    expect(result.strippedSections.length).toBe(1);
+    expect(result.text).toContain("Before");
+    expect(result.text).toContain("After");
+    expect(result.text).not.toContain("secret material");
+    expect(result.text).not.toContain("nested secret");
+  }
+
+  const consecutive = [
+    "## Banking",
+    "bank secret",
+    "## Key Accounts",
+    "key secret",
+    "## Additional Info in Vaultwarden",
+    "vault secret",
+    "## Documents",
+    "documents secret",
+    "## Keep",
+    "visible",
+  ].join("\n");
+  const stripped = stripForbiddenMarkdownSections(consecutive);
+  expect(stripped.strippedSections).toEqual([
+    "Banking",
+    "Key Accounts",
+    "Additional Info in Vaultwarden",
+    "Documents",
+  ]);
+  expect(stripped.text).toContain("## Keep");
+  expect(stripped.text).toContain("visible");
+  for (const secret of ["bank secret", "key secret", "vault secret", "documents secret"]) {
+    expect(stripped.text).not.toContain(secret);
+  }
+});
+
+test("default forbidden sections cover the four personal reference headings", () => {
+  expect([...DEFAULT_FORBIDDEN_MARKDOWN_SECTIONS]).toEqual([
+    "Banking",
+    "Key Accounts",
+    "Additional Info in Vaultwarden",
+    "Documents",
+  ]);
+});
+
+test("preserves address, phone numbers, names, preferences, order IDs and scheduling verbatim", () => {
+  const benign = [
+    "### Current Address",
+    "Calle de Alcalá 123, 28009 Madrid",
+    "",
+    "Venue: +34 912 345 678",
+    "Mobile: 91 555 12 34",
+    "US phone: +1 (415) 555-0199",
+    "Contact: Marta",
+    "Food preferences: no cilantro, extra spicy, vegetarian option",
+    "Allergies: shellfish",
+    "Order ID: ORD-2026-0042",
+    "Scheduling note: Tuesday at 19:30, table for two by the window",
+  ].join("\n");
+
+  const result = scrubPersonalDataDetailed(benign, { stripForbiddenSections: true });
+  expect(result.text).toBe(benign);
+  expect(result.redactionCount).toBe(0);
+  expect(result.strippedSections).toEqual([]);
+  expect(scrubPersonalData(benign)).toBe(benign);
+});
+
+test("redacts Spanish and general ISO 13616 IBANs in spaced, compact, hyphenated and labeled forms", () => {
+  const cases: [string, string][] = [
+    ["ES91 2100 0418 4502 0005 1332", REDACTED_PLACEHOLDER],
+    ["ES9121000418450200051332", REDACTED_PLACEHOLDER],
+    ["ES91-2100-0418-4502-0005-1332", REDACTED_PLACEHOLDER],
+    ["DE89 3704 0044 0532 0130 00", REDACTED_PLACEHOLDER],
+    ["GB29 NWBK 6016 1331 9268 19", REDACTED_PLACEHOLDER],
+    ["FR76 3000 6000 0112 3456 7890 189", REDACTED_PLACEHOLDER],
+    ["IBAN: ES91 2100 0418 4502 0005 1332", `IBAN: ${REDACTED_PLACEHOLDER}`],
+    ["IBAN: DE89370400440532013000", `IBAN: ${REDACTED_PLACEHOLDER}`],
+  ];
+  for (const [input, expected] of cases) {
+    expect(scrubPersonalData(input)).toBe(expected);
+  }
+  for (const [input] of cases) {
+    expect(scrubPersonalData(`Count ${input} paid`)).not.toMatch(/ES\d{2}|DE\d{2}|GB\d{2}|FR\d{2}/);
+  }
+});
+
+test("redacts Visa, Mastercard and Amex card numbers with spaces or hyphens but keeps non-card numbers", () => {
+  for (const card of [
+    "4111 1111 1111 1111",
+    "4111-1111-1111-1111",
+    "4111111111111111",
+    "4222 2222 2222 2",
+    "4111111111111111111",
+    "4111 1111 1111 1111 111",
+    "4222 2222 2222 2222",
+    "5555 5555 5555 4444",
+    "5555555555554444",
+    "3782 822463 10005",
+    "378282246310005",
+  ]) {
+    expect(scrubPersonalData(`Card ${card} used`)).toBe(`Card ${REDACTED_PLACEHOLDER} used`);
+  }
+  expect(scrubPersonalData("Order reference 12345678901234")).toBe(
+    "Order reference 12345678901234",
+  );
+});
+
+test("redacts labeled CVV, expiry and PIN values", () => {
+  for (const [input, expected] of [
+    ["CVV: 123", "CVV: [REDACTED]"],
+    ["CVC 456", "CVC: [REDACTED]"],
+    ["Security code: 789", "Security code: [REDACTED]"],
+    ["código de seguridad: 321", "código de seguridad: [REDACTED]"],
+    ["Expiry: 12/28", "Expiry: [REDACTED]"],
+    ["Exp: 05/27", "Exp: [REDACTED]"],
+    ["Valid thru 11/2029", "Valid thru: [REDACTED]"],
+    ["Caducidad: 03-30", "Caducidad: [REDACTED]"],
+    ["PIN: 1234", "PIN: [REDACTED]"],
+    ["pin: 98765", "pin: [REDACTED]"],
+    ["Card PIN 4321", "Card PIN: [REDACTED]"],
+    ["ATM pin code: 1111", "ATM pin code: [REDACTED]"],
+  ] as const) {
+    expect(scrubPersonalData(input)).toBe(expected);
+  }
+});
+
+test("redacts Spanish DNI, NIE and labeled passport, NIF, NSS and SSN numbers", () => {
+  expect(scrubPersonalData("identifier 12345678Z here")).toBe(
+    `identifier ${REDACTED_PLACEHOLDER} here`,
+  );
+  expect(scrubPersonalData("identifier 12345678-Z here")).toBe(
+    `identifier ${REDACTED_PLACEHOLDER} here`,
+  );
+  expect(scrubPersonalData("identifier X1234567L here")).toBe(
+    `identifier ${REDACTED_PLACEHOLDER} here`,
+  );
+  expect(scrubPersonalData("identifier Y-7654321-A here")).toBe(
+    `identifier ${REDACTED_PLACEHOLDER} here`,
+  );
+  for (const [input, expected] of [
+    ["DNI: 12345678Z", "DNI: [REDACTED]"],
+    ["Passport: AB1234567", "Passport: [REDACTED]"],
+    ["Pasaporte: X12345678", "Pasaporte: [REDACTED]"],
+    ["NIF: B12345678", "NIF: [REDACTED]"],
+    ["NSS: 123456789012", "NSS: [REDACTED]"],
+    ["SSN: 123-45-6789", "SSN: [REDACTED]"],
+  ] as const) {
+    expect(scrubPersonalData(input)).toBe(expected);
+  }
+});
+
+test("redacts labeled passwords, passphrases, pass/pin lines and API keys", () => {
+  for (const [input, expected] of [
+    ["password: hunter2", "password: [REDACTED]"],
+    ["contraseña: secreto", "contraseña: [REDACTED]"],
+    ["Passphrase = blue horse", "Passphrase: [REDACTED]"],
+    ["api_key: abc123", "api_key: [REDACTED]"],
+    ["API key: xyz789", "API key: [REDACTED]"],
+    ["pass: open sesame", "pass: [REDACTED]"],
+    ["wifi pass: home123", "wifi pass: [REDACTED]"],
+    ["pin: 1234", "pin: [REDACTED]"],
+  ] as const) {
+    expect(scrubPersonalData(input)).toBe(expected);
+  }
+});
+
+test("redacts inline and multi-line recovery, MFA, OTP and backup codes", () => {
+  expect(scrubPersonalData("Recovery codes: ABCD-1234 EFGH-5678")).toBe(
+    "Recovery codes: [REDACTED]",
+  );
+  expect(scrubPersonalData("MFA backup codes: 1111-2222 3333-4444")).toBe(
+    "MFA backup codes: [REDACTED]",
+  );
+
+  const input = [
+    "Backup codes:",
+    "- ABCD-1234",
+    "- EFGH-5678",
+    "",
+    "OTP backup codes:",
+    "  * IJKL-9012",
+    "MFA backup codes:",
+    "  - MNOP-3456",
+  ].join("\n");
+  const scrubbed = scrubPersonalData(input);
+  expect(scrubbed).toContain("Backup codes:");
+  expect(scrubbed).toContain("OTP backup codes:");
+  expect(scrubbed).toContain("MFA backup codes:");
+  expect(scrubbed).not.toMatch(/ABCD|EFGH|IJKL|MNOP|1234|5678|9012|3456/);
+  expect(scrubbed.match(/\[REDACTED\]/g)?.length).toBe(4);
+  expect(scrubbed).toContain("- [REDACTED]");
+  expect(scrubbed).toContain("  * [REDACTED]");
+  expect(scrubbed).toContain("  - [REDACTED]");
+});
+
+test("redacts PEM private keys, prefixed API tokens, 1Password references and Bearer tokens", () => {
+  const pem = [
+    "before",
+    "-----BEGIN RSA PRIVATE KEY-----",
+    "MIIEowIBAAKCAQEA",
+    "secretline",
+    "-----END RSA PRIVATE KEY-----",
+    "after",
+  ].join("\n");
+  expect(scrubPersonalData(pem)).toBe("before\n[REDACTED]\nafter");
+
+  for (const token of [
+    "sk-proj-1234567890abcdefghij",
+    "sk-abcdefghijklmnop1234",
+    "ghp_1234567890abcdefghij1234567890",
+    "op://Personal/Vault/Item",
+  ]) {
+    const scrubbed = scrubPersonalData(`token ${token} end`);
+    expect(scrubbed).toBe(`token ${REDACTED_PLACEHOLDER} end`);
+  }
+  expect(scrubPersonalData("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig")).toBe(
+    `Authorization: Bearer ${REDACTED_PLACEHOLDER}`,
+  );
+});
+
+test("supports extraSecrets, extraScrubber and recursive value scrubbing", () => {
+  const literal = scrubPersonalDataDetailed("Bluebird said BLUEBIRD and bluebird.", {
+    extraSecrets: ["bluebird"],
+  });
+  expect(literal.text).toBe("[REDACTED] said [REDACTED] and [REDACTED].");
+  expect(literal.redactionCount).toBe(3);
+
+  expect(scrubPersonalData("ab ab", { extraSecrets: ["ab"] })).toBe("ab ab");
+  expect(scrubPersonalData("token a+b.c done", { extraSecrets: ["a+b.c"] })).toBe(
+    "token [REDACTED] done",
+  );
+
+  let seen = "";
+  const custom = scrubPersonalDataDetailed("codename ORCHID and ES91 2100 0418 4502 0005 1332", {
+    extraScrubber: (text) => {
+      seen = text;
+      return text.replace(/orchid/gi, "[X]");
+    },
+  });
+  expect(seen).not.toContain("ES91");
+  expect(custom.text).toBe("codename [X] and [REDACTED]");
+  expect(custom.redactionCount).toBe(2);
+
+  expect(
+    scrubPersonalDataDetailed("safe text", { extraScrubber: (text) => text }).redactionCount,
+  ).toBe(0);
+
+  expect(
+    scrubPersonalDataDetailed("## Banking\nsecret", { stripForbiddenSections: true }).text,
+  ).toBe("");
+  expect(scrubPersonalData("## Banking\nsecret")).toBe("## Banking\nsecret");
+
+  const input = {
+    contact: "ES91 2100 0418 4502 0005 1332",
+    nested: {
+      secret: "password: hunter2",
+      list: ["12345678Z", 42, null, true],
+      deep: [{ note: "op://Personal/Vault/Item" }],
+    },
+    count: 3,
+    nothing: null,
+  };
+  const scrubbedValue = scrubPersonalDataValue(input);
+  expect(scrubbedValue).toEqual({
+    contact: "[REDACTED]",
+    nested: {
+      secret: "[REDACTED]",
+      list: ["[REDACTED]", 42, null, true],
+      deep: [{ note: "[REDACTED]" }],
+    },
+    count: 3,
+    nothing: null,
+  });
+  expect(input.contact).toBe("ES91 2100 0418 4502 0005 1332");
+  expect(scrubPersonalDataValue(undefined)).toBeUndefined();
+});
+
+test("hardens section stripping against BOM, unclosed/inline fences, fake closers, tabs, Setext and Obsidian heading decorations", () => {
+  // 1. UTF-8 BOM + Setext heading
+  expect(
+    stripForbiddenMarkdownSections("\uFEFF## Banking\nSecret\n## Preferences\nCoffee").text,
+  ).toBe("## Preferences\nCoffee");
+  expect(
+    stripForbiddenMarkdownSections("Banking\n-------\nSecret IBAN\n\nPreferences\n===========\nTea")
+      .text,
+  ).toBe("Preferences\n===========\nTea");
+
+  // 2. Inline triple backticks & unclosed fence cannot bypass subsequent forbidden headings
+  const unclosed = [
+    "```code``` inline note",
+    "```",
+    "unclosed snippet",
+    "## Banking",
+    "Secret bank details",
+    "## Preferences",
+    "Oat milk",
+  ].join("\n");
+  const unclosedStripped = stripForbiddenMarkdownSections(unclosed).text;
+  expect(unclosedStripped).not.toContain("Secret bank details");
+  expect(unclosedStripped).toContain("Oat milk");
+
+  // 3. Fake closing fence and tab-indented heading inside Banking cannot leak remainder
+  const insideBanking = [
+    "## Banking",
+    "```txt",
+    "```notclose",
+    "## FakeExit",
+    "leaked inside fence",
+    "```",
+    "\t## IndentedCodeBlock",
+    "still inside banking",
+    "## Delivery Notes",
+    "Ring bell twice",
+  ].join("\n");
+  const bankingStripped = stripForbiddenMarkdownSections(insideBanking).text;
+  expect(bankingStripped).not.toContain("leaked inside fence");
+  expect(bankingStripped).not.toContain("still inside banking");
+  expect(bankingStripped).toContain("Ring bell twice");
+
+  // 4. Obsidian/Markdown heading decorations
+  const decorated = [
+    "## [Banking](https://example.com)",
+    "hidden 1",
+    "## [[Key Accounts]]",
+    "hidden 2",
+    "## 🏦 Banking (Spain)",
+    "hidden 3",
+    "## ==Documents== ^doc1",
+    "hidden 4",
+    "##\u00A0<b>Additional Info in Vaultwarden</b>",
+    "hidden 5",
+    "## Logistics",
+    "### Current Address",
+    "Calle Mayor 10",
+  ].join("\n");
+  const decStripped = stripForbiddenMarkdownSections(decorated).text;
+  expect(decStripped).not.toMatch(/hidden [1-5]/);
+  expect(decStripped).toContain("Calle Mayor 10");
+
+  // 5. Linear performance (no cubic ReDoS on long headings with trailing spaces)
+  const longHeading = `## x${" ".repeat(3000)}!\n## Banking\nsecret`;
+  const started = performance.now();
+  const res = stripForbiddenMarkdownSections(longHeading);
+  expect(performance.now() - started).toBeLessThan(100);
+  expect(res.text).not.toContain("secret");
+});
+
+test("catches 1-char trailing IBAN groups, lowercase IBANs, Markdown/table/JSON secrets, sensitive object keys, OTP/2FA, slash NSS and dotted DNI without corrupting benign prose", () => {
+  // 1-char trailing IBAN groups (CH=21, PT=25) & lowercase IBANs
+  expect(scrubPersonalData("Transfer CH93 0076 2011 6238 5295 7 today")).toBe(
+    "Transfer [REDACTED] today",
+  );
+  expect(scrubPersonalData("PT50 0002 0123 1234 5678 9015 4")).toBe("[REDACTED]");
+  expect(scrubPersonalData("de89 3704 0044 0532 0130 00")).toBe("[REDACTED]");
+  expect(scrubPersonalData("gb29 nwbk 6016 1331 9268 19")).toBe("[REDACTED]");
+
+  // Markdown bold/table/JSON secrets, OTP/2FA, lowercase bearer, PGP private key block
+  expect(scrubPersonalData("**Password**: hunter2")).not.toContain("hunter2");
+  expect(scrubPersonalData("**CVV**: 123 and **PIN**: 4321")).not.toMatch(/123|4321/);
+  expect(scrubPersonalData("| Password | hunter2 |")).toBe("| Password | [REDACTED] |");
+  expect(scrubPersonalData('{"password": "hunter2", "pin": 4321}')).not.toMatch(/hunter2|4321/);
+  expect(scrubPersonalData("OTP: 847291 / 2FA: 192837 / bearer tok_abcdef123456")).not.toMatch(
+    /847291|192837|tok_abcdef123456/,
+  );
+  expect(
+    scrubPersonalData("Passport: ABC 123456, NSS: 28/12345678/90, DNI 12.345.678-Z"),
+  ).not.toMatch(/ABC 123456|28\/12345678\/90|12\.345\.678-Z/);
+  expect(
+    scrubPersonalData(
+      "-----BEGIN PGP PRIVATE KEY BLOCK-----\nabc123\n-----END PGP PRIVATE KEY BLOCK-----",
+    ),
+  ).toBe("[REDACTED]");
+
+  // Sensitive object keys
+  expect(
+    scrubPersonalDataValue({
+      password: "plain-value",
+      cvv: "987",
+      pin: 4321,
+      recovery_codes: ["ABCD-EFGH", "IJKL-MNOP"],
+      address: "Calle Mayor 12, Madrid",
+    }) as unknown,
+  ).toEqual({
+    password: "[REDACTED]",
+    cvv: "[REDACTED]",
+    pin: "[REDACTED]",
+    recovery_codes: ["[REDACTED]", "[REDACTED]"],
+    address: "Calle Mayor 12, Madrid",
+  });
+
+  // Zero false positives on prose, tracking/order numbers, and 00-prefixed international phone numbers
+  const benign =
+    "Bring your passport tomorrow. Renew DNI appointment. Visit Seguridad Social office. FedEx tracking 6129999999999, Order 4000000000000, call 0034 912 345 674.";
+  expect(scrubPersonalData(benign)).toBe(benign);
+});
+
+test("blocks Setext breakout inside forbidden sections, colon-inside-bold secrets, adjacent table cells, camelCase keys, and 64KB ReDoS inputs", () => {
+  // Setext horizontal rules and single dash inside ## Banking must NOT break out of stripping
+  for (const snippet of [
+    "## Banking\n- Santander\n---\nSecret sort code 20-30-40\n## Safe\nok",
+    "## Banking\n> Santander\n---\nSecret sort code 20-30-40\n## Safe\nok",
+    "## Banking\n    Santander\n---\nSecret sort code 20-30-40\n## Safe\nok",
+    "## Banking\nSantander\n-\nSecret sort code 20-30-40\n## Safe\nok",
+  ]) {
+    const stripped = stripForbiddenMarkdownSections(snippet).text;
+    expect(stripped).not.toContain("Secret sort code");
+    expect(stripped).not.toContain("Santander");
+    expect(stripped).toContain("## Safe\nok");
+  }
+
+  // Colon-inside-bold Obsidian formatting, adjacent table cells, and camelCase object keys
+  expect(scrubPersonalData("**PIN:** 4321")).not.toContain("4321");
+  expect(scrubPersonalData("**CVV:** 123")).not.toContain("123");
+  expect(scrubPersonalData("**Expiry:** 12/28")).not.toContain("12/28");
+  expect(scrubPersonalData("**Passport:** AB123456")).not.toContain("AB123456");
+  expect(scrubPersonalData("**Password:** hunter2")).not.toContain("hunter2");
+  expect(scrubPersonalData("| PIN | 4321 | CVV | 123 |")).toBe(
+    "| PIN | [REDACTED] | CVV | [REDACTED] |",
+  );
+  expect(
+    scrubPersonalDataValue({
+      userPassword: "pw",
+      accessToken: "tok",
+      refreshToken: "ref",
+      recoveryCodes: ["A1B2-C3D4"],
+      otpCode: "884422",
+      totpSecret: "JBSWY3DPEHPK3PXP",
+      cardCvv: "777",
+      nextPageToken: "page-2",
+    }) as unknown,
+  ).toEqual({
+    userPassword: "[REDACTED]",
+    accessToken: "[REDACTED]",
+    refreshToken: "[REDACTED]",
+    recoveryCodes: ["[REDACTED]"],
+    otpCode: "[REDACTED]",
+    totpSecret: "[REDACTED]",
+    cardCvv: "[REDACTED]",
+    nextPageToken: "page-2",
+  });
+
+  // 64KB adversarial inputs must complete in linear time (<200ms total across all bombs)
+  const started = performance.now();
+  stripForbiddenMarkdownSections(`## ${"[".repeat(64_000)}`);
+  stripForbiddenMarkdownSections(`## ${"[[".repeat(32_000)}`);
+  stripForbiddenMarkdownSections(`## x${" ".repeat(64_000)}!`);
+  stripForbiddenMarkdownSections(`## ${":".repeat(64_000)}!`);
+  stripForbiddenMarkdownSections(`## ${"<".repeat(64_000)}`);
+  stripForbiddenMarkdownSections("```a\n".repeat(12_800));
+  scrubPersonalData(`IBAN AA00${"a".repeat(41)} `.repeat(1_250));
+  scrubPersonalData(`AA00${"a".repeat(41)} `.repeat(1_390));
+  expect(performance.now() - started).toBeLessThan(250);
+});
+
+test("records canonical section names only, redacts NBSP/Unicode-space IBANs and cards, and safely defines __proto__ without prototype mutation", () => {
+  // Finding 1: strippedSections must never leak raw heading text containing secrets
+  const headingWithSecret =
+    "## Banking (ES91 2100 0418 4502 0005 1332)\nSecret bank info\n## Preferences\nCoffee\n";
+  const stripped = stripForbiddenMarkdownSections(headingWithSecret);
+  expect(stripped.strippedSections).toEqual(["Banking"]);
+  expect(JSON.stringify(stripped)).not.toContain("ES91");
+
+  // Finding 6: NBSP (\u00A0), narrow NBSP (\u202F), thin space (\u2009), and Unicode dashes (\u2013/\u2212)
+  expect(
+    scrubPersonalData("IBAN ES91\u00A02100\u00A00418\u00A04502\u00A00005\u00A01332 paid"),
+  ).toBe("IBAN: [REDACTED] paid");
+  expect(
+    scrubPersonalData("Transfer DE89\u202F3704\u20090044\u20130532\u22120130\u00A000 now"),
+  ).toBe("Transfer [REDACTED] now");
+  expect(scrubPersonalData("Pay 4532\u00A01234\u202F5678\u20139010 ok")).toBe("Pay [REDACTED] ok");
+
+  // Finding 8: __proto__ own property must not mutate prototype
+  const parsed = JSON.parse(
+    '{"__proto__":{"polluted":true},"note":"ES91 2100 0418 4502 0005 1332"}',
+  );
+  const scrubbed = scrubPersonalDataValue(parsed) as Record<string, unknown>;
+  expect(Object.getPrototypeOf(scrubbed)).toBe(Object.prototype);
+  expect((scrubbed as { polluted?: unknown }).polluted).toBeUndefined();
+  expect(Object.prototype.hasOwnProperty.call(scrubbed, "__proto__")).toBe(true);
+  expect(Object.getOwnPropertyDescriptor(scrubbed, "__proto__")?.value).toEqual({
+    polluted: true,
+  });
+  expect(scrubbed.note).toBe("[REDACTED]");
+});

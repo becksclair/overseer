@@ -45,6 +45,13 @@ const invalid = { kind: "denied", reason: "Invalid Obsidian read request" } as c
 
 type DiscoveryConfig = { pathsJson: string | undefined; onInvalid: () => void };
 
+export type ObsidianBindOptions = {
+  /** Exclude matching candidate paths BEFORE discovery opens or searches them. */
+  excludeDiscoveryPath?: (path: string) => boolean;
+  /** Transform/scrub note text BEFORE discovery checks `text.includes(query)`. */
+  sanitizeDiscoveryText?: (path: string, text: string) => string;
+};
+
 function parseCandidates(raw: string) {
   if (Buffer.byteLength(raw) > MAX_DISCOVERY_CONFIG_BYTES) return;
   try {
@@ -128,20 +135,31 @@ class ObsidianRead {
     }
   }
 
-  async #findNotes(candidates: readonly string[], query: string, current: () => boolean) {
+  async #findNotes(
+    candidates: readonly string[],
+    query: string,
+    current: () => boolean,
+    bindOptions?: ObsidianBindOptions,
+  ) {
+    const scopedCandidates = bindOptions?.excludeDiscoveryPath
+      ? candidates.filter((path) => !bindOptions.excludeDiscoveryPath!(path))
+      : candidates;
     const data = {
       coverage: "configured-paths" as const,
       paths: [] as string[],
       incomplete: false,
     };
-    for (const [index, path] of candidates.entries()) {
-      const text = await this.#readNote(path, current);
+    for (const [index, path] of scopedCandidates.entries()) {
+      const rawText = await this.#readNote(path, current);
       if (!current()) return stale;
       if (!this.#directory) return unavailable;
-      if (text === undefined) {
+      if (rawText === undefined) {
         data.incomplete = true;
         continue;
       }
+      const text = bindOptions?.sanitizeDiscoveryText
+        ? bindOptions.sanitizeDiscoveryText(path, rawText)
+        : rawText;
       if (!text.includes(query)) continue;
 
       data.paths.push(path);
@@ -152,7 +170,7 @@ class ObsidianRead {
         data.incomplete = true;
         break;
       }
-      if (data.paths.length === MAX_MATCHES && index + 1 < candidates.length) {
+      if (data.paths.length === MAX_MATCHES && index + 1 < scopedCandidates.length) {
         data.incomplete = true;
         break;
       }
@@ -163,7 +181,10 @@ class ObsidianRead {
     return { kind: "untrusted", source: "obsidian", data } as const;
   }
 
-  bind(isCurrent: () => boolean): OperatorToolBinding | undefined {
+  bind(
+    isCurrent: () => boolean,
+    bindOptions?: ObsidianBindOptions,
+  ): OperatorToolBinding | undefined {
     if (!this.#directory) return;
     const candidates = this.candidates;
     let discoveryStarted = false;
@@ -197,7 +218,7 @@ class ObsidianRead {
           if (discoveryStarted)
             return { kind: "denied", reason: "Obsidian discovery already attempted" };
           discoveryStarted = true;
-          return await this.#findNotes(candidates, input.data.query, current);
+          return await this.#findNotes(candidates, input.data.query, current, bindOptions);
         }
         if (name !== obsidianReadNoteToolName) return invalid;
         const input = noteInput.safeParse(args);
