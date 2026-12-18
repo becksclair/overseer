@@ -544,6 +544,13 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
                           </div>
                         ) : null}
 
+                        {server.secretReferences && server.secretReferences.length > 0 ? (
+                          <div className="plugin-card__meta">
+                            1Password refs (must be allowed in Settings → 1Password):{" "}
+                            <code>{server.secretReferences.join(", ")}</code>
+                          </div>
+                        ) : null}
+
                         {server.lastError ? (
                           <p className="plugin-server-row__error" role="alert">
                             {server.lastError}

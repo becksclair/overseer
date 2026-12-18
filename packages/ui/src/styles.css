@@ -1,5 +1,6 @@
 @import "./theme.css";
 @import "./plugins-panel.css";
+@import "./onepassword-panel.css";
 
 .action-approval-card {
   display: grid;

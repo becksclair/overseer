@@ -4,6 +4,10 @@ import { access, chmod, copyFile, mkdir, mkdtemp, realpath, rm, stat } from "nod
 import { validateHeaderName, validateHeaderValue } from "node:http";
 import { isIP } from "node:net";
 import { basename, isAbsolute, join, relative, sep } from "node:path";
+import {
+  containsOnePasswordReference,
+  extractOnePasswordReferences,
+} from "./onepassword-secrets.ts";
 import type { OpenAiMcpAuth } from "./portable-plugins-schema.ts";
 import { findPortableMcpServer } from "./portable-plugins.ts";
 
@@ -112,6 +116,18 @@ function remoteTarget(
     validateHeaderValue(name, value);
     if (managedHeaders.has(lower) || Object.hasOwn(headers, lower))
       throw new PortableMcpError("An MCP header is duplicated or reserved by the transport.");
+    if (containsOnePasswordReference(value)) {
+      if (oauth) {
+        throw new PortableMcpError(
+          "op:// secret references are only supported in non-OAuth plugin MCP headers.",
+        );
+      }
+      try {
+        extractOnePasswordReferences(value);
+      } catch {
+        throw new PortableMcpError("An MCP header contains a malformed op:// secret reference.");
+      }
+    }
     headers[lower] = value;
   }
   return { type: "streamable-http", url: url.href, headers, ...(oauth && { oauth }) };
@@ -160,6 +176,21 @@ export async function resolvePortableMcpTarget(
       throw new PortableMcpError("The plugin working directory is invalid.");
 
     const { getDefaultEnvironment } = await import("@modelcontextprotocol/sdk/client/stdio.js");
+    const declaredEnv = Object.fromEntries(
+      Object.entries(declaration.env ?? {}).map(([name, value]) => {
+        const expanded = expand(value);
+        if (containsOnePasswordReference(expanded)) {
+          try {
+            extractOnePasswordReferences(expanded);
+          } catch {
+            throw new PortableMcpError(
+              "A plugin MCP environment variable contains a malformed op:// secret reference.",
+            );
+          }
+        }
+        return [name, expanded];
+      }),
+    );
     const target: PortableMcpTarget = {
       type: "stdio",
       command,
@@ -168,9 +199,7 @@ export async function resolvePortableMcpTarget(
       cwd,
       env: {
         ...getDefaultEnvironment(),
-        ...Object.fromEntries(
-          Object.entries(declaration.env ?? {}).map(([name, value]) => [name, expand(value)]),
-        ),
+        ...declaredEnv,
         PLUGIN_ROOT: root,
         PLUGIN_DATA: data,
       },

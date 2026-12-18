@@ -4,7 +4,14 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { ToolListChangedNotificationSchema, type Tool } from "@modelcontextprotocol/sdk/types.js";
 import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/cfworker";
+import { validateHeaderValue } from "node:http";
 import { z } from "zod";
+import { protectText } from "./diagnostic-note.ts";
+import {
+  containsOnePasswordReference,
+  OnePasswordError,
+  type OnePasswordSecretPlane,
+} from "./onepassword-secrets.ts";
 import type {
   CachedMcpTool,
   CachedMcpToolAnnotations,
@@ -225,6 +232,10 @@ export type PortableMcpPoolOptions = {
   idleTtlMs?: number;
   defaultCallTimeoutMs?: number;
   fetchFn?: typeof fetch;
+  /** Optional Service-Account-only 1Password secret resolver for non-OAuth `op://` headers/env. */
+  secretPlane?: Pick<OnePasswordSecretPlane, "resolvePluginString">;
+  /** Optional additional scrubber callback registered whenever a plugin secret is resolved. */
+  protectSecret?: (secret: string) => void;
 };
 
 function extractToolText(result: { content?: unknown[]; structuredContent?: unknown }): string {
@@ -260,6 +271,8 @@ export class PortableMcpPool {
   readonly #idleTtlMs: number;
   readonly #defaultCallTimeoutMs: number;
   readonly #fetchFn?: typeof fetch;
+  readonly #secretPlane?: Pick<OnePasswordSecretPlane, "resolvePluginString">;
+  readonly #protectSecret?: (secret: string) => void;
   readonly #connections = new Map<string, PooledConnection>();
   readonly #connecting = new Map<string, InFlightConnect>();
   readonly #allConnecting = new Set<Promise<PooledConnection>>();
@@ -278,6 +291,8 @@ export class PortableMcpPool {
       Math.max(1_000, options.defaultCallTimeoutMs ?? DEFAULT_CALL_TIMEOUT_MS),
     );
     this.#fetchFn = options.fetchFn;
+    this.#secretPlane = options.secretPlane;
+    this.#protectSecret = options.protectSecret;
   }
 
   /** Read the cached model-visible tool catalog without opening a network or stdio connection. */
@@ -472,6 +487,19 @@ export class PortableMcpPool {
     await Promise.all(targets.map((conn) => this.#closeConnection(conn)));
   }
 
+  /** Close and evict all currently active connections without closing the pool itself. */
+  async evictAll(): Promise<void> {
+    const targets = [...this.#connections.values()];
+    for (const key of this.#connecting.keys()) {
+      this.#evictEpoch.set(key, (this.#evictEpoch.get(key) ?? 0) + 1);
+    }
+    for (const conn of targets) {
+      this.#evictEpoch.set(conn.key, (this.#evictEpoch.get(conn.key) ?? 0) + 1);
+    }
+    this.#connecting.clear();
+    await Promise.all(targets.map((conn) => this.#closeConnection(conn)));
+  }
+
   /** Tear down every active MCP connection, await in-flight connects, and clear all idle timers. */
   async close(): Promise<void> {
     this.#closed = true;
@@ -590,16 +618,27 @@ export class PortableMcpPool {
           this.#grants.invalidate(id, initialGrant);
           throw new PortableMcpError("The MCP transport changed. Enable the server again.");
         }
+        const resolvedEnv = await this.#resolveSecretsInRecord(id, target.env, "env");
         transport = new StdioClientTransport({
           command: staged.command,
           args: target.args,
           cwd: target.cwd,
-          env: target.env,
+          env: resolvedEnv,
           stderr: "ignore",
           maxBufferSize: 2 * 1024 * 1024,
         });
       } else {
-        const useOAuth = Boolean(target.oauth) || !hasAuthorizationHeader(target.headers);
+        const headersHaveOpRefs = Object.values(target.headers).some(containsOnePasswordReference);
+        if (target.oauth && headersHaveOpRefs) {
+          throw new PortableMcpError(
+            "op:// secret references are only supported in non-OAuth plugin MCP headers.",
+          );
+        }
+        const resolvedHeaders = headersHaveOpRefs
+          ? await this.#resolveSecretsInRecord(id, target.headers, "headers")
+          : target.headers;
+        const useOAuth =
+          Boolean(target.oauth) || (!hasAuthorizationHeader(target.headers) && !headersHaveOpRefs);
         const authProvider = useOAuth
           ? createRuntimeOAuthProvider({
               stateDirectory: this.#stateDirectory,
@@ -613,7 +652,7 @@ export class PortableMcpPool {
         }
         const baseFetch = this.#fetchFn ?? fetch;
         transport = new StreamableHTTPClientTransport(new URL(target.url), {
-          requestInit: { headers: target.headers },
+          requestInit: { headers: resolvedHeaders },
           ...(authProvider && { authProvider }),
           fetch: (resource, init) => {
             const deadline = AbortSignal.timeout(this.#defaultCallTimeoutMs);
@@ -679,10 +718,53 @@ export class PortableMcpPool {
         throw new PortableMcpAuthRequiredError(id);
       }
       if (error instanceof PortableMcpError) throw error;
+      if (error instanceof OnePasswordError) {
+        throw new PortableMcpError(error.message);
+      }
       throw new PortableMcpError(
         `Could not connect to plugin MCP "${id.plugin}/${id.server}": ${error instanceof Error ? error.message : String(error)}`,
       );
     }
+  }
+
+  async #resolveSecretsInRecord(
+    id: PortableMcpServerId,
+    record: Record<string, string>,
+    kind: "headers" | "env",
+  ): Promise<Record<string, string>> {
+    const hasAny = Object.values(record).some(containsOnePasswordReference);
+    if (!hasAny) return record;
+    if (!this.#secretPlane) {
+      throw new PortableMcpError(
+        `Plugin MCP ${kind} contains an op:// secret reference, but 1Password secret resolution is not configured.`,
+      );
+    }
+    const resolved: Record<string, string> = Object.create(null);
+    for (const [key, rawValue] of Object.entries(record)) {
+      if (!containsOnePasswordReference(rawValue)) {
+        resolved[key] = rawValue;
+        continue;
+      }
+      const { value: substituted } = await this.#secretPlane.resolvePluginString(
+        rawValue,
+        id,
+        (secret) => {
+          protectText(secret);
+          this.#protectSecret?.(secret);
+        },
+      );
+      if (kind === "headers") {
+        try {
+          validateHeaderValue(key, substituted);
+        } catch {
+          throw new PortableMcpError(
+            `Resolved secret for header "${key}" contains invalid HTTP header characters.`,
+          );
+        }
+      }
+      resolved[key] = substituted;
+    }
+    return resolved;
   }
 
   #clearIdleTimer(conn: PooledConnection): void {

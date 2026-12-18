@@ -67,3 +67,8 @@ export { mountReminderCreateCard } from "./reminder-create-card";
 export { mountReminderMoveCard } from "./reminder-move-card";
 export { mountPausedReminders } from "./paused-reminders";
 export { PluginsPanel, type PluginsPanelApi, type PluginsPanelProps } from "./plugins-panel.tsx";
+export {
+  OnePasswordPanel,
+  type OnePasswordPanelApi,
+  type OnePasswordPanelProps,
+} from "./onepassword-panel.tsx";

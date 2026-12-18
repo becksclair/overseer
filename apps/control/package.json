@@ -12,6 +12,8 @@
     "typecheck": "tsc -b"
   },
   "dependencies": {
+    "@1password/sdk": "0.6.0",
+    "@1password/sdk-core": "0.6.0",
     "@cfworker/json-schema": "4.1.8",
     "@modelcontextprotocol/sdk": "1.32.2",
     "@overseer/brain-operator": "workspace:*",

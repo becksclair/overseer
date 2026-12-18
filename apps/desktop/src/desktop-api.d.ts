@@ -169,6 +169,13 @@ interface Window {
       refreshMarketplace(id: string): Promise<SettingsResponse>;
       openAuthorizationUrl(url: string): Promise<void>;
     };
+    onePassword: {
+      get(): Promise<SettingsResponse>;
+      update(
+        body: import("@overseer/protocol").OnePasswordSettingsUpdate,
+      ): Promise<SettingsResponse>;
+      testConnection(): Promise<SettingsResponse>;
+    };
     history: {
       page(options?: { limit?: number; cursor?: string }): Promise<SettingsResponse>;
       status(): Promise<SettingsResponse>;

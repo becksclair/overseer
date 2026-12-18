@@ -18,6 +18,7 @@ import { z } from "zod";
 import type { BrainSubagentStore } from "./brain-subagent-store.ts";
 import { note } from "./diagnostic-note.ts";
 import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
+import { onePasswordToolNames } from "./onepassword-secrets.ts";
 import type { CachedMcpTool } from "./plugin-state-store.ts";
 import { PortableMcpAuthRequiredError } from "./portable-mcp-oauth.ts";
 import type { PortableMcpCallAuthorization, PortableMcpPool } from "./portable-mcp-pool.ts";
@@ -30,6 +31,8 @@ import {
 const CODEMODE_TOOL_NAME = "codemode";
 const LOAD_SKILL_TOOL_NAME = "load_plugin_skill";
 const READ_REFERENCE_TOOL_NAME = "read_plugin_reference";
+/** Foreground-only secret retrieval tools that must NEVER be exposed to plugin subagents. */
+const FORBIDDEN_SUBAGENT_TOOLS = new Set<string>(onePasswordToolNames);
 
 const codemodeInputSchema = z.strictObject({
   code: z.string().min(1).max(64_000),
@@ -412,6 +415,12 @@ export async function createPluginSubagentRuntime(
       },
     ],
     async invoke(name, rawArgs, call) {
+      if (FORBIDDEN_SUBAGENT_TOOLS.has(name)) {
+        return {
+          kind: "denied",
+          reason: `1Password tool "${name}" is forbidden inside untrusted plugin subagents.`,
+        };
+      }
       if (closed || call.signal?.aborted) {
         return { kind: "denied", reason: "Plugin subagent runtime is closed or aborted." };
       }

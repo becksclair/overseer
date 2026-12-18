@@ -71,6 +71,25 @@ export type {
   PluginServerSummary,
   PluginUninstallRequest,
 } from "./plugins.ts";
+export {
+  onePasswordDesktopAccountSchema,
+  onePasswordModeTestResultSchema,
+  onePasswordPlatformSchema,
+  onePasswordSettingsSnapshotSchema,
+  onePasswordSettingsUpdateSchema,
+  onePasswordTestResponseSchema,
+  onePasswordTokenPathSchema,
+  onePasswordTokenStatusSchema,
+  onePasswordVaultNameSchema,
+} from "./onepassword.ts";
+export type {
+  OnePasswordModeTestResult,
+  OnePasswordPlatform,
+  OnePasswordSettingsSnapshot,
+  OnePasswordSettingsUpdate,
+  OnePasswordTestResponse,
+  OnePasswordTokenStatus,
+} from "./onepassword.ts";
 
 export {
   clearVoiceNativeState,

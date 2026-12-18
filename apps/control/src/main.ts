@@ -14,6 +14,12 @@ export async function main(): Promise<void> {
     await skyCuaCleanupCommand(args.slice(1));
     return;
   }
+  if (args[0] === "onepassword" && args[1] === "check-wasm") {
+    const { verifyOnePasswordWasmCore } = await import("./onepassword-sdk-loader.ts");
+    const result = await verifyOnePasswordWasmCore();
+    console.log(JSON.stringify(result));
+    return;
+  }
   if (args[0] === "memory") {
     const { hindsightMemoryCommand } = await import("./hindsight-memory-cli.ts");
     await hindsightMemoryCommand(args.slice(1));

@@ -20,15 +20,19 @@ import {
   DropdownMenuTrigger,
   History,
   Menu,
+  OnePasswordPanel,
   PluginsPanel,
   RefreshCw,
   Settings,
   Smartphone,
   Trash2,
+  type OnePasswordPanelApi,
   type PluginsPanelApi,
 } from "@overseer/ui";
 import {
   androidEnrollmentQrResponseSchema,
+  onePasswordSettingsSnapshotSchema,
+  onePasswordTestResponseSchema,
   pluginOAuthStartResponseSchema,
   pluginsSnapshotSchema,
   type AndroidEnrollmentQr,
@@ -45,7 +49,7 @@ import {
   shouldApplyDeviceListResponse,
 } from "./device-management.ts";
 
-type Panel = "sessions" | "settings" | "devices" | "connection" | "plugins";
+type Panel = "sessions" | "settings" | "devices" | "connection" | "plugins" | "onepassword";
 
 function setPanel(panel?: Panel) {
   if (panel) document.documentElement.dataset.panel = panel;
@@ -238,7 +242,7 @@ function DeviceManagementPanel() {
 
   const expired = !!qr && secondsLeft <= 0;
   return (
-    <aside className="devices-panel" aria-labelledby="devices-panel-title">
+    <aside className="devices-panel devices-panel--main" aria-labelledby="devices-panel-title">
       <div className="devices-panel__heading">
         <Button
           variant="ghost"
@@ -588,12 +592,40 @@ function DesktopPluginsPanel() {
   );
 }
 
+const desktopOnePasswordApi: OnePasswordPanelApi = {
+  get: () =>
+    unwrapPluginResult(window.overseer.onePassword.get(), (b) =>
+      onePasswordSettingsSnapshotSchema.parse(b),
+    ),
+  update: (request) =>
+    unwrapPluginResult(window.overseer.onePassword.update(request), (b) =>
+      onePasswordSettingsSnapshotSchema.parse(b),
+    ),
+  testConnection: () =>
+    unwrapPluginResult(window.overseer.onePassword.testConnection(), (b) =>
+      onePasswordTestResponseSchema.parse(b),
+    ),
+};
+
+function DesktopOnePasswordPanel() {
+  const active = usePanelActive("onepassword");
+  return (
+    <OnePasswordPanel
+      active={active}
+      onBack={() => setPanel("settings")}
+      api={desktopOnePasswordApi}
+      className="devices-panel"
+    />
+  );
+}
+
 function DesktopShell() {
   return (
     <>
       <DeviceManagementPanel />
       <ConnectionPanel />
       <DesktopPluginsPanel />
+      <DesktopOnePasswordPanel />
       <nav className="app-chrome" aria-label="Application navigation">
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
@@ -650,4 +682,5 @@ document.addEventListener("click", (event) => {
   else if (target.closest("[data-open-devices]")) setPanel("devices");
   else if (target.closest("[data-open-connection]")) setPanel("connection");
   else if (target.closest("[data-open-plugins]")) setPanel("plugins");
+  else if (target.closest("[data-open-onepassword]")) setPanel("onepassword");
 });
