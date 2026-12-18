@@ -6,6 +6,7 @@ import {
   DEFAULT_VOICE_LOCALE,
   SUPPORTED_VOICE_LOCALES,
   resolveVoiceLocale,
+  type PersonaAudience,
   type PersonaVoiceOption,
   type VoiceLocale,
 } from "@overseer/protocol";
@@ -53,6 +54,7 @@ type PersonaManifest = {
   displayName: string;
   description: string;
   language?: VoiceLocale;
+  audience?: PersonaAudience;
   memoryNamespace: string;
   voices: { openai: string; gemini: string };
   voiceOptions?: PersonaVoiceOptions;
@@ -66,6 +68,7 @@ export type PersonaSnapshot = {
   displayName: string;
   description: string;
   language?: VoiceLocale;
+  audience?: PersonaAudience;
   memoryNamespace: string;
   voices: { openai: string; gemini: string };
   voiceOptions?: PersonaVoiceOptions;
@@ -84,10 +87,54 @@ export type PersonaSnapshot = {
 
 export type PersonaCatalogItem = Pick<
   PersonaSnapshot,
-  "id" | "revision" | "displayName" | "description" | "language"
+  "id" | "revision" | "displayName" | "description" | "language" | "audience"
 > & {
   voices?: readonly PersonaVoiceOption[];
 };
+
+export const DEFAULT_PUBLIC_SURNAMES = Object.freeze({
+  "marta-public": "Serrano",
+  "kate-public": "Vance",
+} as const);
+
+const PUBLIC_FIRST_NAMES = Object.freeze({
+  "marta-public": "Marta",
+  "kate-public": "Kate",
+} as const);
+
+export function isPublicPersona(persona?: Pick<PersonaSnapshot, "audience">): boolean {
+  return persona?.audience === "public";
+}
+
+/**
+ * Replaces the default surname for a public phone persona (`Marta Serrano` / `Kate Vance`) with a
+ * runtime-configured surname from Phone Line Settings. Leaves prompts untouched when no override
+ * applies.
+ */
+export function applyPublicPersonaSurname(
+  prompt: string,
+  personaId: string,
+  surname?: string | null,
+): string {
+  if (
+    !Object.hasOwn(DEFAULT_PUBLIC_SURNAMES, personaId) ||
+    !Object.hasOwn(PUBLIC_FIRST_NAMES, personaId)
+  ) {
+    return prompt;
+  }
+  const defaultSurname = DEFAULT_PUBLIC_SURNAMES[personaId as keyof typeof DEFAULT_PUBLIC_SURNAMES];
+  const firstName = PUBLIC_FIRST_NAMES[personaId as keyof typeof PUBLIC_FIRST_NAMES];
+  const trimmed = surname?.trim();
+  if (!trimmed || trimmed === defaultSurname) return prompt;
+  if (
+    trimmed.length > 64 ||
+    /[\r\n\0\p{Cc}]/u.test(trimmed) ||
+    RESERVED_PERSONA_DELIMITERS.some((delimiter) => trimmed.toLowerCase().includes(delimiter))
+  ) {
+    throw new Error("Invalid public persona surname");
+  }
+  return prompt.replaceAll(`${firstName} ${defaultSurname}`, () => `${firstName} ${trimmed}`);
+}
 
 export function personaLanguage(persona?: Pick<PersonaSnapshot, "language">): VoiceLocale {
   return resolveVoiceLocale(persona?.language);
@@ -141,7 +188,7 @@ const REQUIRED_MANIFEST_KEYS = [
   "schemaVersion",
   "voices",
 ] as const;
-const OPTIONAL_MANIFEST_KEYS = new Set(["language", "voiceOptions"]);
+const OPTIONAL_MANIFEST_KEYS = new Set(["language", "audience", "voiceOptions"]);
 
 function parseVoiceOptionList(
   value: unknown,
@@ -196,6 +243,12 @@ const parseManifest = (value: unknown): PersonaManifest => {
       throw new Error("Invalid persona language");
     language = root.language as VoiceLocale;
   }
+  let audience: PersonaAudience | undefined;
+  if (root.audience !== undefined) {
+    if (root.audience !== "private" && root.audience !== "public")
+      throw new Error("Invalid persona audience");
+    audience = root.audience;
+  }
   const parsedVoices = {
     openai: text(voices.openai, "OpenAI voice", PERSONA_VOICE_PATTERNS.openai),
     gemini: text(voices.gemini, "Gemini voice", PERSONA_VOICE_PATTERNS.gemini),
@@ -221,6 +274,7 @@ const parseManifest = (value: unknown): PersonaManifest => {
     displayName: text(root.displayName, "display name", undefined, 128),
     description: text(root.description, "description"),
     ...(language !== undefined ? { language } : {}),
+    ...(audience !== undefined ? { audience } : {}),
     memoryNamespace: text(
       root.memoryNamespace,
       "memory namespace",
@@ -272,6 +326,7 @@ const stableManifest = (manifest: PersonaManifest) =>
     displayName: manifest.displayName,
     description: manifest.description,
     ...(manifest.language !== undefined ? { language: manifest.language } : {}),
+    ...(manifest.audience !== undefined ? { audience: manifest.audience } : {}),
     memoryNamespace: manifest.memoryNamespace,
     voices: manifest.voices,
     ...(manifest.voiceOptions !== undefined ? { voiceOptions: manifest.voiceOptions } : {}),
@@ -336,9 +391,10 @@ export class PersonaRegistry {
   }
   catalog(): PersonaCatalogItem[] {
     return [...this.#byId.values()].map(
-      ({ id, revision, displayName, description, language, voiceOptions }) => {
+      ({ id, revision, displayName, description, language, audience, voiceOptions }) => {
         const item: PersonaCatalogItem = { id, revision, displayName, description };
         if (language !== undefined) item.language = language;
+        if (audience !== undefined) item.audience = audience;
         if (voiceOptions?.openai) item.voices = voiceOptions.openai;
         return item;
       },

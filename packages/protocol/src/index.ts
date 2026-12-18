@@ -124,6 +124,9 @@ export const personaVoiceOptionSchema = z
   })
   .strict();
 export type PersonaVoiceOption = z.infer<typeof personaVoiceOptionSchema>;
+
+export const personaAudienceSchema = z.enum(["private", "public"]);
+export type PersonaAudience = z.infer<typeof personaAudienceSchema>;
 export { reminderAckPath, reminderListResponseSchema, reminderResumeRequest } from "./reminders.ts";
 export type { PausedReminder, ReminderItem, ScheduledReminder } from "./reminders.ts";
 export {
@@ -169,6 +172,21 @@ export type {
   PluginServerSummary,
   PluginUninstallRequest,
 } from "./plugins.ts";
+export {
+  DEFAULT_OWNER_PHONE_NUMBER,
+  DEFAULT_PHONE_LINE_SETTINGS,
+  E164_PHONE_NUMBER_PATTERN,
+  PHONE_LINE_MAX_ANSWER_RING_DELAY,
+  PHONE_LINE_MAX_OWNER_NUMBERS,
+  PHONE_LINE_MIN_ANSWER_RING_DELAY,
+  PHONE_LINE_PASSPHRASE_MAX_LENGTH,
+  PHONE_LINE_PASSPHRASE_MIN_LENGTH,
+  e164PhoneNumberSchema,
+  phoneLinePassphraseInputSchema,
+  phoneLineSettingsSchema,
+  phoneLineSettingsUpdateSchema,
+} from "./phone-line.ts";
+export type { PhoneLineSettings, PhoneLineSettingsUpdate } from "./phone-line.ts";
 export {
   onePasswordDesktopAccountSchema,
   onePasswordModeTestResultSchema,
@@ -785,6 +803,7 @@ export const settingsCapabilitiesSchema = z
             revision: z.number().int().positive(),
             description: z.string().min(1).max(512),
             language: voiceLocaleSchema.optional(),
+            audience: personaAudienceSchema.optional(),
             voices: z.array(personaVoiceOptionSchema).min(1).max(16).optional(),
           })
           .strict(),
