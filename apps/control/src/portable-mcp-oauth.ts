@@ -356,7 +356,9 @@ function callbackHtmlResponse(status: 200 | 400, body: string, closeConnection =
     "cache-control": "no-store",
     "referrer-policy": "no-referrer",
     "x-content-type-options": "nosniff",
-    "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'",
+    "x-frame-options": "DENY",
+    "content-security-policy":
+      "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
   };
   if (closeConnection) headers.connection = "close";
   return new Response(body, { status, headers });
@@ -584,6 +586,7 @@ export async function startPortableMcpOAuthConnect(options: {
     server = Bun.serve({
       hostname: "127.0.0.1",
       port: 0,
+      idleTimeout: 30,
       fetch(req) {
         const url = new URL(req.url);
         if (url.pathname !== "/oauth/callback") return new Response("Not found", { status: 404 });

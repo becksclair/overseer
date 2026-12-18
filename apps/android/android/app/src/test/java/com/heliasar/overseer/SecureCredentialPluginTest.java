@@ -139,6 +139,11 @@ public class SecureCredentialPluginTest {
         assertTrue(SecureCredentialPlugin.isSafeExternalHttpsUrl(
             "https://auth.heliasar.com/authorize?client_id=abc&redirect_uri=https%3A%2F%2Fsvartal.example.ts.net%2Fv1%2Fplugins%2Foauth%2Fcallback&state=xyz"
         ));
+        assertEquals(
+            "https://auth.heliasar.com/authorize?a=1",
+            SecureCredentialPlugin.parseSafeExternalHttpsUrl("HTTPS://AUTH.HELIASAR.COM/authorize?a=1")
+        );
+        assertNull(SecureCredentialPlugin.parseSafeExternalHttpsUrl("http://auth.heliasar.com/authorize"));
         assertFalse(SecureCredentialPlugin.isSafeExternalHttpsUrl(null));
         assertFalse(SecureCredentialPlugin.isSafeExternalHttpsUrl(""));
         assertFalse(SecureCredentialPlugin.isSafeExternalHttpsUrl("http://auth.heliasar.com/authorize"));

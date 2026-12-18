@@ -680,3 +680,119 @@ test("service routes unauthenticated GET /v1/plugins/oauth/callback to PluginMan
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("PluginManager handles failing/invalid callback origin fallback, superseded origin resolution, and close() callback clearing", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "overseer-plugin-origin-edge-"));
+  const pluginsRoot = join(dir, "plugins");
+  const stateDirectory = join(dir, "plugin-state");
+  const ledger = new Ledger(join(dir, "ledger.sqlite"));
+  const grants = new PortableMcpGrants(ledger.database);
+  const pool = new PortableMcpPool({
+    grants,
+    stateStore: ledger.plugins,
+    stateDirectory,
+    roots: [pluginsRoot],
+  });
+  const plugDir = createSamplePluginDir(dir, "edge-plug");
+
+  const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input));
+    if (url.pathname === "/.well-known/oauth-protected-resource/mcp") {
+      return Response.json({
+        resource: "https://edge-plug.example.test/mcp",
+        authorization_servers: ["https://auth.example.test"],
+      });
+    }
+    if (url.pathname === "/.well-known/oauth-authorization-server") {
+      return Response.json({
+        issuer: "https://auth.example.test",
+        authorization_endpoint: "https://auth.example.test/authorize",
+        token_endpoint: "https://auth.example.test/token",
+        registration_endpoint: "https://auth.example.test/register",
+        response_types_supported: ["code"],
+        code_challenge_methods_supported: ["S256"],
+      });
+    }
+    if (url.pathname === "/register") {
+      const reqBody = init?.body ? JSON.parse(String(init.body)) : {};
+      return Response.json(
+        {
+          client_id: "dcr-edge-client",
+          redirect_uris: reqBody.redirect_uris ?? ["http://127.0.0.1/oauth/callback"],
+          token_endpoint_auth_method: "none",
+        },
+        { status: 201 },
+      );
+    }
+    return new Response("Not found", { status: 404 });
+  }) as typeof fetch;
+
+  let originBehavior: "throw" | "http" | "slow" | "https" = "throw";
+  let releaseSlowOrigin!: () => void;
+  let slowOriginEntered!: () => void;
+  const waitSlowOriginEntered = new Promise<void>((r) => {
+    slowOriginEntered = r;
+  });
+  const waitSlowOriginRelease = new Promise<void>((r) => {
+    releaseSlowOrigin = r;
+  });
+
+  const manager = new PluginManager({
+    stateStore: ledger.plugins,
+    grants,
+    pool,
+    stateDirectory,
+    pluginsRoot,
+    fetchFn: mockFetch,
+    oauthTimeoutMs: 10_000,
+    resolveOAuthCallbackOrigin: async () => {
+      if (originBehavior === "throw") throw new Error("tailscale missing");
+      if (originBehavior === "http") return "http://insecure.example.test";
+      if (originBehavior === "slow") {
+        slowOriginEntered();
+        await waitSlowOriginRelease;
+        return "https://svartal.example.ts.net";
+      }
+      return "https://svartal.example.ts.net";
+    },
+  });
+
+  try {
+    await manager.install({ source: plugDir, enable: false }, { allowLocalPaths: true });
+
+    // 1. Throwing resolver falls back cleanly to 127.0.0.1 loopback.
+    const fromThrow = await manager.startOAuth({ plugin: "edge-plug", server: "api" });
+    expect(fromThrow.callbackHost).toBe("127.0.0.1");
+
+    // 2. Non-HTTPS origin falls back cleanly to 127.0.0.1 loopback.
+    originBehavior = "http";
+    const fromHttp = await manager.startOAuth({ plugin: "edge-plug", server: "api" });
+    expect(fromHttp.callbackHost).toBe("127.0.0.1");
+
+    // 3. Concurrent startOAuth superseding a slow resolver rejects the superseded attempt with 409.
+    originBehavior = "slow";
+    const slowAttempt = manager.startOAuth({ plugin: "edge-plug", server: "api" });
+    await waitSlowOriginEntered;
+    originBehavior = "https";
+    const winner = await manager.startOAuth({ plugin: "edge-plug", server: "api" });
+    expect(winner.callbackHost).toBe("svartal.example.ts.net");
+    releaseSlowOrigin();
+    await expect(slowAttempt).rejects.toThrow("superseded or cancelled");
+
+    // 4. manager.close() clears the callback registry so a subsequent callback returns 400.
+    const winnerState = new URL(winner.authorizationUrl!).searchParams.get("state")!;
+    manager.close();
+    const afterClose = await manager.handleOAuthCallback(
+      new URL(
+        `https://svartal.example.ts.net/v1/plugins/oauth/callback?code=late&state=${encodeURIComponent(winnerState)}`,
+      ),
+    );
+    expect(afterClose.status).toBe(400);
+  } finally {
+    releaseSlowOrigin();
+    manager.close();
+    await pool.close();
+    ledger.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  detectEnrollmentOrigin,
   enrollmentOriginFromTailscaleStatus,
   enrollmentTicketRequest,
   enrollmentQrUtf8,
@@ -87,4 +88,34 @@ test("enrollment QR renderer writes a bundled PNG and rejects invalid input", as
   await expect(renderEnrollmentQr(payload, join(root, "missing", "qr.png"))).rejects.toThrow();
   const source = await Bun.file(new URL("./enrollment-qr.ts", import.meta.url)).text();
   expect(source).not.toContain(["qr", "encode"].join(""));
+});
+
+test("detectEnrollmentOrigin honors quiet timeout and cleans up sibling processes on partial failure", async () => {
+  // Hung sibling process is killed promptly on timeoutMs.
+  const t0 = Date.now();
+  await expect(
+    detectEnrollmentOrigin("127.0.0.1", 8787, {
+      quiet: true,
+      timeoutMs: 120,
+      commands: [
+        [process.execPath, "-e", "setInterval(() => {}, 1000)"],
+        [process.execPath, "-e", "setInterval(() => {}, 1000)"],
+      ],
+    }),
+  ).rejects.toThrow("Timed out");
+  expect(Date.now() - t0).toBeLessThan(2000);
+
+  // Immediate invalid JSON in one child kills the still-running sibling instead of stalling.
+  const t1 = Date.now();
+  await expect(
+    detectEnrollmentOrigin("127.0.0.1", 8787, {
+      quiet: true,
+      timeoutMs: 5000,
+      commands: [
+        [process.execPath, "-e", 'console.log("not-json")'],
+        [process.execPath, "-e", "setInterval(() => {}, 1000)"],
+      ],
+    }),
+  ).rejects.toThrow("Cannot read Tailscale Serve status");
+  expect(Date.now() - t1).toBeLessThan(2000);
 });

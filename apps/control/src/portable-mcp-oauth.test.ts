@@ -329,7 +329,12 @@ test("external HTTPS callback registry handles constant-time state, coalesced re
     expect(badRes.headers.get("cache-control")).toBe("no-store");
     expect(badRes.headers.get("referrer-policy")).toBe("no-referrer");
     expect(badRes.headers.get("x-content-type-options")).toBe("nosniff");
-    expect(badRes.headers.get("content-security-policy")).toContain("default-src 'none'");
+    expect(badRes.headers.get("x-frame-options")).toBe("DENY");
+    const csp = badRes.headers.get("content-security-policy") ?? "";
+    expect(csp).toContain("default-src 'none'");
+    expect(csp).toContain("frame-ancestors 'none'");
+    expect(csp).toContain("base-uri 'none'");
+    expect(csp).toContain("form-action 'none'");
 
     const oversizedRes = await registry.handleCallback(
       new URL(

@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
   PluginsPanel,
+  prunePendingAuthUrls,
   shouldOpenPluginAuthUrlInBrowser,
   type PluginsPanelApi,
 } from "./plugins-panel.tsx";
@@ -98,6 +99,24 @@ test("shouldOpenPluginAuthUrlInBrowser opens remote HTTPS callbacks everywhere a
     ),
   ).toBe(false);
   expect(
+    shouldOpenPluginAuthUrlInBrowser(
+      { openAuthorizationUrl: noopOpen, isRemoteHost: true },
+      "LOCALHOST",
+    ),
+  ).toBe(false);
+  expect(
+    shouldOpenPluginAuthUrlInBrowser(
+      { openAuthorizationUrl: noopOpen, isRemoteHost: true },
+      "127.0.1.1",
+    ),
+  ).toBe(false);
+  expect(
+    shouldOpenPluginAuthUrlInBrowser(
+      { openAuthorizationUrl: noopOpen, isRemoteHost: true },
+      undefined,
+    ),
+  ).toBe(false);
+  expect(
     shouldOpenPluginAuthUrlInBrowser({ openAuthorizationUrl: noopOpen, isRemoteHost: true }, "::1"),
   ).toBe(false);
   expect(
@@ -106,4 +125,66 @@ test("shouldOpenPluginAuthUrlInBrowser opens remote HTTPS callbacks everywhere a
       "svartal.stegosaurus-aeolian.ts.net",
     ),
   ).toBe(false);
+});
+
+test("prunePendingAuthUrls drops completed, disconnected, and removed servers while retaining active connecting URLs", () => {
+  const pending = {
+    "oauth:bifrost:api": "https://auth.example.test/authorize?state=1",
+    "oauth:media:api": "https://auth.example.test/authorize?state=2",
+    "oauth:removed:api": "https://auth.example.test/authorize?state=3",
+  };
+  const next = prunePendingAuthUrls(pending, {
+    fingerprint: "fp1",
+    marketplaces: [],
+    plugins: [
+      {
+        name: "bifrost",
+        displayName: "Bifrost",
+        description: "",
+        enabled: true,
+        permissionTier: "allow_low_risk",
+        skills: [],
+        managed: true,
+        mcpServers: [
+          { name: "api", type: "streamable-http", oauthStatus: "connecting", cachedToolCount: 0 },
+        ],
+      },
+      {
+        name: "media",
+        displayName: "Media",
+        description: "",
+        enabled: true,
+        permissionTier: "allow_low_risk",
+        skills: [],
+        managed: true,
+        mcpServers: [
+          { name: "api", type: "streamable-http", oauthStatus: "connected", cachedToolCount: 3 },
+        ],
+      },
+    ],
+  });
+  expect(next).toEqual({
+    "oauth:bifrost:api": "https://auth.example.test/authorize?state=1",
+  });
+  // When nothing needs pruning, returns the same object reference.
+  expect(
+    prunePendingAuthUrls(next, {
+      fingerprint: "fp2",
+      marketplaces: [],
+      plugins: [
+        {
+          name: "bifrost",
+          displayName: "Bifrost",
+          description: "",
+          enabled: true,
+          permissionTier: "allow_low_risk",
+          skills: [],
+          managed: true,
+          mcpServers: [
+            { name: "api", type: "streamable-http", oauthStatus: "connecting", cachedToolCount: 0 },
+          ],
+        },
+      ],
+    }),
+  ).toBe(next);
 });

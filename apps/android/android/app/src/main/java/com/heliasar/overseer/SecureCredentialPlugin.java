@@ -1064,45 +1064,50 @@ public class SecureCredentialPlugin extends Plugin {
         runPluginHttp(call, path, "DELETE", null);
     }
 
-    static boolean isSafeExternalHttpsUrl(String rawUrl) {
-        if (rawUrl == null || rawUrl.isEmpty() || rawUrl.length() > 4096) return false;
+    static String parseSafeExternalHttpsUrl(String rawUrl) {
+        if (rawUrl == null || rawUrl.isEmpty() || rawUrl.length() > 4096) return null;
         for (int i = 0; i < rawUrl.length(); i++) {
             char c = rawUrl.charAt(i);
-            if (c <= 0x20 || c == 0x7f) return false;
+            if (c <= 0x20 || c == 0x7f) return null;
         }
-        if (!rawUrl.regionMatches(true, 0, "https://", 0, "https://".length())) return false;
+        if (!rawUrl.regionMatches(true, 0, "https://", 0, "https://".length())) return null;
         int authorityStart = "https://".length();
         int authorityEnd = rawUrl.length();
         for (int i = authorityStart; i < rawUrl.length(); i++) {
             char c = rawUrl.charAt(i);
-            if (c == '\\') return false;
+            if (c == '\\') return null;
             if (c == '/' || c == '?' || c == '#') {
                 authorityEnd = i;
                 break;
             }
         }
         int atIndex = rawUrl.indexOf('@', authorityStart);
-        if (atIndex >= 0 && atIndex < authorityEnd) return false;
+        if (atIndex >= 0 && atIndex < authorityEnd) return null;
         HttpUrl parsed = HttpUrl.parse(rawUrl);
-        if (parsed == null || !"https".equals(parsed.scheme()) || parsed.host().isEmpty()) return false;
-        return parsed.encodedUsername().isEmpty() && parsed.encodedPassword().isEmpty();
+        if (parsed == null || !"https".equals(parsed.scheme()) || parsed.host().isEmpty()) return null;
+        if (!parsed.encodedUsername().isEmpty() || !parsed.encodedPassword().isEmpty()) return null;
+        return parsed.toString();
+    }
+
+    static boolean isSafeExternalHttpsUrl(String rawUrl) {
+        return parseSafeExternalHttpsUrl(rawUrl) != null;
     }
 
     @PluginMethod
     public void openExternalUrl(PluginCall call) {
-        String rawUrl = call.getString("url");
-        if (!isSafeExternalHttpsUrl(rawUrl)) {
+        String canonicalUrl = parseSafeExternalHttpsUrl(call.getString("url"));
+        if (canonicalUrl == null) {
             call.reject("Refused unsafe OAuth authorization URL.", "INVALID_ARGUMENT");
             return;
         }
         controlTimer.post(() -> {
             Activity activity = getActivity();
-            if (activity == null || activity.isDestroyed()) {
+            if (activity == null || activity.isFinishing() || activity.isDestroyed()) {
                 call.reject("Open Overseer to complete sign-in.", "UNAVAILABLE");
                 return;
             }
             try {
-                Intent view = new Intent(Intent.ACTION_VIEW, Uri.parse(rawUrl))
+                Intent view = new Intent(Intent.ACTION_VIEW, Uri.parse(canonicalUrl))
                     .addCategory(Intent.CATEGORY_BROWSABLE);
                 activity.startActivity(view);
                 call.resolve();
