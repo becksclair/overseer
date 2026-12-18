@@ -10,6 +10,7 @@ import {
   LiveSpeakingState,
   OpenAiLiveGateway,
   type FunctionCall,
+  type LiveGatewayOptions,
   type LiveTurn,
   type OrdinaryDialogue,
   type Register,
@@ -60,7 +61,7 @@ function harness(
     inspection?: boolean;
     /** Whether each user turn is worth a background check. */
     background?: boolean;
-    timing?: Partial<typeof TIMING>;
+    timing?: LiveGatewayOptions["timing"];
   } = {},
 ) {
   const registers = [...(options.registers ?? [])];
@@ -2875,6 +2876,96 @@ describe("Decisions judges", () => {
     expect(JSON.stringify(diagnostics)).not.toContain(secretWhisper);
     // Phone-call session must also never request OpenAI call audio storage.
     expect(live.requests[0]?.body?.session?.store).toBeUndefined();
+    live.gateway.closeCall("voice-1");
+  });
+
+  test("requestCallEnd waits for terminal operator result and goodbye playout before ending", async () => {
+    const ended: string[] = [];
+    const live = harness({
+      timing: {
+        callEndQuietMs: 40,
+        callEndPlayoutBufferMs: 20,
+        callEndNoSpeechMs: 120,
+        callEndResultWaitMs: 500,
+        callEndMaxWaitMs: 800,
+      },
+    });
+    const created = await live.start();
+    await live.gateway.waitUntilConnected({
+      voiceSessionId: "voice-1",
+      providerSessionId: created.providerSessionId,
+    });
+
+    expect(
+      live.gateway.requestCallEnd(
+        { voiceSessionId: "voice-1", providerSessionId: created.providerSessionId },
+        {
+          reason: "User asked to hang up",
+          waitForResult: true,
+          onEnd: () => {
+            ended.push("done");
+            live.gateway.closeCall("voice-1");
+          },
+        },
+      ),
+    ).toBe(true);
+    expect(
+      live.gateway.requestCallEnd(
+        { voiceSessionId: "voice-1", providerSessionId: created.providerSessionId },
+        { reason: "duplicate", waitForResult: true },
+      ),
+    ).toBe(true);
+
+    await Bun.sleep(60);
+    expect(ended).toEqual([]);
+
+    await live.gateway.sendFunctionOutput({
+      voiceSessionId: "voice-1",
+      providerSessionId: created.providerSessionId,
+      providerCallId: "delegation-1",
+      output: { status: "completed", summary: "Hanging up now." },
+    });
+
+    live.reply("Alright, talk later, bye!");
+    expect(ended).toEqual([]);
+
+    await Bun.sleep(160);
+    expect(ended).toEqual(["done"]);
+    expect(
+      live.gateway.isCallActive({
+        voiceSessionId: "voice-1",
+        providerSessionId: created.providerSessionId,
+      }),
+    ).toBe(false);
+  });
+
+  test("forwards direct session.function_call end_voice_call to onFunctionCall", async () => {
+    const live = harness();
+    const created = await live.start();
+    await live.gateway.waitUntilConnected({
+      voiceSessionId: "voice-1",
+      providerSessionId: created.providerSessionId,
+    });
+
+    live.socket().onmessage({
+      data: JSON.stringify({
+        type: "session.function_call",
+        call_id: "fc-end-1",
+        name: "end_voice_call",
+        arguments: JSON.stringify({ reason: "User said hang up" }),
+      }),
+    });
+    await Bun.sleep(10);
+
+    expect(live.calls).toContainEqual(
+      expect.objectContaining({
+        voiceSessionId: "voice-1",
+        providerSessionId: created.providerSessionId,
+        providerCallId: "fc-end-1",
+        name: "end_voice_call",
+        reason: "User said hang up",
+      }),
+    );
     live.gateway.closeCall("voice-1");
   });
 });

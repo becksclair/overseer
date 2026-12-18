@@ -172,6 +172,47 @@ describe.skipIf(!geminiEnabled(process.env))("GeminiLiveRuntime", () => {
       }),
     ).toThrow("not pending or is mismatched");
     expect(socket.sent).toHaveLength(sentAfterResult);
+
+    socket.message({
+      toolCall: {
+        functionCalls: [
+          {
+            id: "provider-end",
+            name: "end_voice_call",
+            args: { reason: "User asked to hang up" },
+          },
+        ],
+      },
+    });
+    expect(testHarness.control.at(-1)).toEqual({
+      schemaVersion: 1,
+      type: "gemini.tool.call",
+      logicalCallId: "live-1",
+      generation: 1,
+      providerCallId: "provider-end",
+      name: "end_voice_call",
+      arguments: { reason: "User asked to hang up" },
+    });
+    testHarness.runtime.acceptControlMessage({
+      schemaVersion: 1,
+      type: "gemini.tool.result",
+      logicalCallId: "live-1",
+      generation: 1,
+      providerCallId: "provider-end",
+      name: "end_voice_call",
+      result: { status: "ending" },
+    });
+    expect(JSON.parse(socket.sent.at(-1)!)).toEqual({
+      toolResponse: {
+        functionResponses: [
+          {
+            id: "provider-end",
+            name: "end_voice_call",
+            response: { status: "ending" },
+          },
+        ],
+      },
+    });
   });
 
   test("increments generation only across a safe provider resumption", async () => {
