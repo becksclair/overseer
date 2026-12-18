@@ -3499,7 +3499,7 @@ export class OpenAiLiveGateway {
         const work = call.desktopWork;
         if (previous === "hangup") {
           speech.judgment?.verdict.resolve("hangup");
-          if (speech === call.desktopSpeech) this.endDesktopSpeech(call, "cancel");
+          this.routeHangup(call, request.turn, delegationId, folded, prior);
           return;
         }
         if (
@@ -3638,11 +3638,11 @@ export class OpenAiLiveGateway {
         );
         if (call.closed) return;
         this.passOffer(call, intent, waiting);
-        if (this.routeScreenIntent(call, request.turn, intent, delegationId, folded)) return;
         if (intent === "hangup") {
           this.routeHangup(call, request.turn, delegationId, folded);
           return;
         }
+        if (this.routeScreenIntent(call, request.turn, intent, delegationId, folded)) return;
         if (await this.routeWaiting(call, request.turn, intent, waiting, delegationId, folded))
           return;
         // Held back only if the hand-off can be closed now; otherwise the voice model would wait
@@ -3751,7 +3751,12 @@ export class OpenAiLiveGateway {
   }
 
   /** Emit `end_voice_call` for standard sessions so the daemon schedules a graceful hangup. */
-  private emitHangupCall(call: ActiveCall, turn: DialogueTurn, delegationId?: string): void {
+  private emitHangupCall(
+    call: ActiveCall,
+    turn: DialogueTurn,
+    delegationId?: string,
+    reasonOverride?: string,
+  ): void {
     if (call.closed || call.sessionChannel === "phone_call") return;
     call.claimed.add(turn);
     const providerCallId =
@@ -3762,7 +3767,7 @@ export class OpenAiLiveGateway {
         providerSessionId: call.providerSessionId,
         providerCallId,
         name: "end_voice_call",
-        reason: turn.text.trim() || "Caller asked to end the voice call",
+        reason: reasonOverride?.trim() || turn.text.trim() || "Caller asked to end the voice call",
       }),
     ).catch((error) => this.opts.onError?.(error));
   }
@@ -3772,6 +3777,7 @@ export class OpenAiLiveGateway {
     turn: DialogueTurn,
     delegationId: string | undefined,
     folded: string[],
+    reasonOverride?: string,
   ): void {
     if (call.closed || call.sessionChannel === "phone_call") return;
     if (turn.desktopSpeech && call.desktopSpeech === turn.desktopSpeech) {
@@ -3783,7 +3789,7 @@ export class OpenAiLiveGateway {
     for (const id of [delegationId, ...folded]) {
       if (id) this.append(call, "thinking", id, note);
     }
-    this.emitHangupCall(call, turn, delegationId);
+    this.emitHangupCall(call, turn, delegationId, reasonOverride);
   }
 
   /** Start work (or tool-free visual inspection) for a turn the voice model did not delegate. */
@@ -3804,11 +3810,11 @@ export class OpenAiLiveGateway {
       // A late delegation may have acted on her words meanwhile.
       if (call.closed || call.claimed.has(request.turn)) return;
       this.passOffer(call, intent, waiting);
-      if (this.routeScreenIntent(call, request.turn, intent, delegationId, folded)) return;
       if (intent === "hangup") {
         this.routeHangup(call, request.turn, delegationId, folded);
         return;
       }
+      if (this.routeScreenIntent(call, request.turn, intent, delegationId, folded)) return;
       if (await this.routeWaiting(call, request.turn, intent, waiting, delegationId, folded))
         return;
       if (

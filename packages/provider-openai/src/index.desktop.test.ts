@@ -4401,3 +4401,57 @@ test("live capabilities state is grounded on camera/CU transitions, standby wake
     expect(Buffer.byteLength(content)).toBeLessThanOrEqual(1600);
   }
 });
+
+test.each([true, false])(
+  "desktop grant change during judgment never swallows a hangup verdict (delegated: %s)",
+  async (delegated) => {
+    const f = await fixture("on");
+    const verdict = Promise.withResolvers<TurnIntent>();
+    f.state.intent = verdict.promise;
+    f.speak(
+      "Alright, I'm heading to bed now, go ahead and drop the call for me",
+      delegated ? "drop-1" : undefined,
+    );
+    await Bun.sleep(20);
+    // Revoke Computer Use grant while judgment is in flight so routeScreenIntent would return true.
+    f.state.mode = "read";
+    f.gateway.noteDesktopMode(session.voiceSessionId);
+    verdict.resolve("hangup");
+    await Bun.sleep(40);
+    expect(f.work).toContainEqual(
+      expect.objectContaining({
+        voiceSessionId: session.voiceSessionId,
+        name: "end_voice_call",
+        reason: "Alright, I'm heading to bed now, go ahead and drop the call for me",
+      }),
+    );
+  },
+);
+
+test("superseded desktop predecessor hangup still emits end_voice_call via the successor turn", async () => {
+  const f = await fixture("on");
+  f.state.intent = "desktop";
+  f.speak(DRAWING, "draw");
+  await Bun.sleep(35);
+  f.actions[0]!.onDesktopStep!("action");
+  const predecessorVerdict = Promise.withResolvers<TurnIntent>();
+  f.state.intent = predecessorVerdict.promise;
+  f.speak("Actually I'm going to bed, go ahead and drop the call", "hang-1");
+  await Bun.sleep(20);
+  // A second turn arrives before the first judgment resolves, superseding the first route.
+  f.state.intent = "none";
+  f.speak("Night!", "hang-2");
+  await Bun.sleep(20);
+  predecessorVerdict.resolve("hangup");
+  await Bun.sleep(50);
+  expect(f.work).toContainEqual(
+    expect.objectContaining({
+      voiceSessionId: session.voiceSessionId,
+      name: "end_voice_call",
+      reason: "Actually I'm going to bed, go ahead and drop the call",
+    }),
+  );
+  expect(
+    f.sent.some((msg) => msg.type === "session.thinking.append" && msg.delegation_id === "hang-2"),
+  ).toBe(true);
+});
