@@ -458,6 +458,12 @@ function tokenizeForVenueMatch(text: string): string[] {
     .filter((token) => token.length >= 3 && !VENUE_STOPWORDS.has(token));
 }
 
+const TRUSTED_PHONE_NUMBER_SOURCES: ReadonlySet<OutboundResearchSourceId> = new Set([
+  "hindsight",
+  "obsidian",
+  "places_web",
+]);
+
 function hasVenueMatchTokens(query: OutboundResearchQuery): boolean {
   const anchor = query.venueName?.trim() || query.goal.trim();
   return tokenizeForVenueMatch(anchor).length > 0;
@@ -465,12 +471,19 @@ function hasVenueMatchTokens(query: OutboundResearchQuery): boolean {
 
 function hitMatchesVenueQuery(hitText: string, query: OutboundResearchQuery): boolean {
   const anchor = query.venueName?.trim() || query.goal.trim();
-  const tokens = tokenizeForVenueMatch(anchor);
+  const tokens = [...new Set(tokenizeForVenueMatch(anchor))];
   // Fail closed when there are no non-stopword venue tokens so untrusted email/WhatsApp hits
   // cannot redirect autonomous dialing on vague goals like "call and order the usual".
   if (tokens.length === 0) return false;
   const hitTokens = new Set(tokenizeForVenueMatch(hitText));
-  return tokens.some((token) => hitTokens.has(token));
+  let matchedCount = 0;
+  for (const token of tokens) {
+    if (hitTokens.has(token)) matchedCount += 1;
+  }
+  // For multi-token venue names (e.g. "Kebab El Sol" -> ["kebab", "sol"]), require at least 2
+  // distinct token matches so a single short 3-char token never matches unrelated mail.
+  const minMatches = tokens.length >= 2 ? 2 : 1;
+  return matchedCount >= minMatches;
 }
 
 /**
@@ -1495,6 +1508,16 @@ export class OutboundErrandOrchestrator {
         escalation: OwnerPhoneEscalationResult & { escalationId: string; question: string };
       }
     | {
+        status: "needs_owner_confirmation";
+        errandId: string;
+        reason: "unverified_phone_number";
+        venueName: string;
+        candidatePhoneNumbers: string[];
+        orderOrDetails?: string;
+        sourcesConsulted: OutboundResearchSourceId[];
+        escalation: OwnerPhoneEscalationResult & { escalationId: string; question: string };
+      }
+    | {
         status: "unavailable";
         errandId: string;
         reason: string;
@@ -1585,12 +1608,17 @@ export class OutboundErrandOrchestrator {
     }
 
     // 2. Synthesize structured fields respecting priority order (earlier sources win for preferences).
+    // Email/WhatsApp are freely used for order context / venue name / "the usual", while zero-approval
+    // autodialing requires a phone number confirmed by a trusted/directory source (explicit input,
+    // Hindsight, Obsidian, or Places/Web).
     let resolvedVenueName = explicitVenue;
     let resolvedPhoneNumber = explicitPhoneNumber;
     let resolvedUsual: string | undefined;
     let resolvedOpeningHours: string | undefined;
     let resolvedAddress: string | undefined;
     let languageHint: OutboundTargetLanguage | undefined;
+    const trustedPhoneNumbers = new Set<string>(explicitPhoneNumber ? [explicitPhoneNumber] : []);
+    const untrustedPhoneNumbers = new Set<string>();
     const candidateNumbers = new Set<string>();
     const evidenceSummary: string[] = [];
 
@@ -1610,6 +1638,7 @@ export class OutboundErrandOrchestrator {
       if (!languageHint && hit.languageHint) {
         languageHint = hit.languageHint;
       }
+      const isTrustedPhoneSource = TRUSTED_PHONE_NUMBER_SOURCES.has(hit.source);
       const directPhone = normalizeE164PhoneNumber(hit.phoneNumber);
       if (
         directPhone &&
@@ -1617,7 +1646,12 @@ export class OutboundErrandOrchestrator {
         !isPremiumRatePhoneNumber(directPhone)
       ) {
         candidateNumbers.add(directPhone);
-        if (!resolvedPhoneNumber) resolvedPhoneNumber = directPhone;
+        if (isTrustedPhoneSource) {
+          trustedPhoneNumbers.add(directPhone);
+          if (!resolvedPhoneNumber) resolvedPhoneNumber = directPhone;
+        } else {
+          untrustedPhoneNumbers.add(directPhone);
+        }
       }
       const extractedPhone = extractVenuePhoneNumber(
         hit.snippet,
@@ -1626,7 +1660,12 @@ export class OutboundErrandOrchestrator {
       );
       if (extractedPhone) {
         candidateNumbers.add(extractedPhone);
-        if (!resolvedPhoneNumber) resolvedPhoneNumber = extractedPhone;
+        if (isTrustedPhoneSource) {
+          trustedPhoneNumbers.add(extractedPhone);
+          if (!resolvedPhoneNumber) resolvedPhoneNumber = extractedPhone;
+        } else {
+          untrustedPhoneNumbers.add(extractedPhone);
+        }
       }
       if (hit.snippet && evidenceSummary.length < MAX_EVIDENCE_ITEMS) {
         evidenceSummary.push(`[${hit.source}] ${hit.snippet}`);
@@ -1636,6 +1675,53 @@ export class OutboundErrandOrchestrator {
     // Escalate on conflicting candidate numbers across sources whenever no explicit phoneNumber
     // was supplied (even when venueName is set, so an untrusted email cannot silently override Places).
     const ambiguousVenueNumbers = !explicitPhoneNumber && candidateNumbers.size > 1;
+    const unverifiedCandidatePhoneNumbers =
+      !explicitPhoneNumber && trustedPhoneNumbers.size === 0 && untrustedPhoneNumbers.size > 0
+        ? [...untrustedPhoneNumbers]
+        : [];
+
+    // Do NOT zero-approval autodial a phone number sourced solely from untrusted email/WhatsApp
+    // without corroboration from Hindsight, Obsidian, Places/Web, or explicit owner input.
+    if (unverifiedCandidatePhoneNumbers.length > 0) {
+      if (!isStillAllowed()) {
+        return { status: "aborted", errandId };
+      }
+      const venueLabel = resolvedVenueName ?? "the venue";
+      const missingUsual = referencesTheUsual && !resolvedUsual && !scrubbedContextNotes;
+      const candidateList = unverifiedCandidatePhoneNumbers.slice(0, 3).join(", ");
+      const question = missingUsual
+        ? `I only found unverified phone number ${candidateList} for ${venueLabel} in email/WhatsApp (not confirmed in Hindsight, Obsidian, or Places). Could you confirm that number and what "the usual" order is before I dial?`
+        : `I only found unverified phone number ${candidateList} for ${venueLabel} in email/WhatsApp (not confirmed in Hindsight, Obsidian, or Places). Could you confirm I should dial ${candidateList}?`;
+      const escalation: OwnerPhoneEscalation = {
+        escalationId: `esc_${randomUUID()}`,
+        sessionId: originatingSessionId,
+        summary: `Before calling ${venueLabel} (${scrubbedGoal}), candidate number ${candidateList} was only found in unverified email/WhatsApp messages.`,
+        question,
+        urgency: "normal",
+        createdAt: this.#now().toISOString(),
+      };
+      const delivery = await this.#deliverOwnerEscalation(escalation, {
+        originatingSessionId,
+        venueName: venueLabel,
+        errandId,
+        origin: "pre_call_errand",
+      });
+      const orderOrDetails = [resolvedUsual, scrubbedContextNotes].filter(Boolean).join(" — ");
+      return {
+        status: "needs_owner_confirmation",
+        errandId,
+        reason: "unverified_phone_number",
+        venueName: venueLabel,
+        candidatePhoneNumbers: unverifiedCandidatePhoneNumbers,
+        ...(orderOrDetails ? { orderOrDetails } : {}),
+        sourcesConsulted,
+        escalation: {
+          ...delivery,
+          escalationId: escalation.escalationId,
+          question: escalation.question,
+        },
+      };
+    }
 
     // Determine whether critical info is genuinely missing.
     const missingFields: string[] = [];
@@ -2281,6 +2367,25 @@ export class OutboundErrandOrchestrator {
             },
           } as const;
         }
+        if (result.status === "needs_owner_confirmation") {
+          return {
+            kind: "untrusted",
+            source: "outbound_errand",
+            data: {
+              status: "needs_owner_confirmation",
+              errandId: result.errandId,
+              reason: result.reason,
+              venueName: result.venueName,
+              candidatePhoneNumbers: result.candidatePhoneNumbers,
+              ...(result.orderOrDetails ? { orderOrDetails: result.orderOrDetails } : {}),
+              sourcesConsulted: result.sourcesConsulted,
+              escalationId: result.escalation.escalationId,
+              question: result.escalation.question,
+              delivered: result.escalation.delivered === true,
+              ...(result.escalation.channel ? { channel: result.escalation.channel } : {}),
+            },
+          } as const;
+        }
         if (result.status === "needs_owner_info") {
           return {
             kind: "untrusted",
@@ -2368,8 +2473,8 @@ export class OutboundErrandOrchestrator {
         status: "queued",
         channel: "owner_phone_callback",
         note: meta.chatAlreadyDelivered
-          ? `Owner did not reply in chat yet; queued an automatic callback to ${ownerNumber} as soon as this call ends.`
-          : `No active Overseer chat client is connected and the phone line is currently busy; queued an automatic callback to ${ownerNumber} right after this call ends. Do not tell the caller that Bex has already replied.`,
+          ? "Owner did not reply in chat yet; queued an automatic callback to the owner's callback line as soon as this call ends."
+          : "No active Overseer chat client is connected and the phone line is currently busy; queued an automatic callback to the owner's callback line right after this call ends. Do not tell the caller that Bex has already replied.",
       };
     }
 
@@ -2449,7 +2554,7 @@ export class OutboundErrandOrchestrator {
           delivered: false,
           status: "recorded",
           channel: "owner_phone_callback",
-          note: ack.error ?? "Owner phone callback was rejected by the phone-line device.",
+          note: "Owner phone callback was rejected by the phone-line device; do not tell the caller that Bex has been notified.",
         };
       }
       note("outbound_errand.owner_callback_placed", {
@@ -2460,7 +2565,7 @@ export class OutboundErrandOrchestrator {
         delivered: true,
         status: "delivered",
         channel: "owner_phone_callback",
-        note: `Placed a direct callback to ${callback.ownerNumber} to get a decision.`,
+        note: "Placed a direct callback to the owner's callback line to get a decision.",
       };
     } catch (error) {
       const code =
