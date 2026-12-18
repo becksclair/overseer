@@ -25,8 +25,10 @@ import { getPortableMcpOAuthStatus, type PortableMcpOAuthStatus } from "./portab
 import type { PortableMcpCallAuthorization, PortableMcpPool } from "./portable-mcp-pool.ts";
 import {
   discoverPortablePluginPackages,
+  portablePluginAvailableInSession,
   type DiscoveredPortablePluginPackage,
 } from "./portable-plugins.ts";
+import type { SessionChannel, SessionChannelContext } from "./session-channel.ts";
 
 export const LIST_PLUGINS_TOOL_NAME = "list_plugins";
 export const SPAWN_AGENT_TOOL_NAME = "spawn_agent";
@@ -52,6 +54,28 @@ export const mutatingSubagentToolNames = new Set<string>([
   WAIT_AGENT_TOOL_NAME,
   CLOSE_AGENT_TOOL_NAME,
 ]);
+
+function sessionContextOf(input: {
+  session?: SessionChannelContext;
+  sessionChannel?: SessionChannel;
+  isPhoneCallSession?: boolean;
+}): SessionChannelContext {
+  if (input.session) return input.session;
+  return {
+    ...(input.sessionChannel !== undefined && { sessionChannel: input.sessionChannel }),
+    ...(input.isPhoneCallSession !== undefined && {
+      isPhoneCallSession: input.isPhoneCallSession,
+    }),
+  };
+}
+
+function pluginEnabled(
+  pkg: DiscoveredPortablePluginPackage,
+  install: { enabled: boolean } | undefined,
+): boolean {
+  if (install) return install.enabled;
+  return pkg.bundled === true && pkg.sessionScope === "phone-call-only";
+}
 
 const MAX_ACTIVE_AGENTS_PER_SESSION = 6;
 const DEFAULT_WAIT_TIMEOUT_MS = 90_000;
@@ -239,9 +263,12 @@ export class BrainSubagentCoordinator {
   async listPlugins(
     voiceSessionId?: string,
     threadGeneration?: number,
-    options: { includeDisabled?: boolean } = {},
+    options: { includeDisabled?: boolean } & SessionChannelContext = {},
   ): Promise<PluginCatalogSummary[]> {
-    const discovered = await discoverPortablePluginPackages(this.#options.pluginsRoots);
+    const sessionContext = sessionContextOf(options);
+    const discovered = await discoverPortablePluginPackages(this.#options.pluginsRoots, {
+      session: sessionContext,
+    });
     const activeAgents = voiceSessionId
       ? this.#options.store.listForSession(voiceSessionId, {
           threadGeneration,
@@ -251,8 +278,9 @@ export class BrainSubagentCoordinator {
 
     const results: PluginCatalogSummary[] = [];
     for (const pkg of discovered.plugins) {
+      if (!portablePluginAvailableInSession(pkg, sessionContext)) continue;
       const install = this.#options.stateStore.getInstallation(pkg.name);
-      const enabled = install?.enabled === true;
+      const enabled = pluginEnabled(pkg, install);
       if (options.includeDisabled === false && !enabled) continue;
       const permissionTier = install?.permissionTier ?? "allow_low_risk";
 
@@ -397,14 +425,17 @@ export class BrainSubagentCoordinator {
   }
 
   /** Bind the Codex-style subagent tools + `list_plugins` to one Brain dispatch turn. */
-  bind(params: {
-    sessionId: string;
-    threadGeneration: number;
-    isCurrent: () => boolean;
-    ephemeralReplay?: boolean;
-    authorizePluginCall?: PortableMcpCallAuthorization;
-  }): OperatorToolBinding {
+  bind(
+    params: {
+      sessionId: string;
+      threadGeneration: number;
+      isCurrent: () => boolean;
+      ephemeralReplay?: boolean;
+      authorizePluginCall?: PortableMcpCallAuthorization;
+    } & SessionChannelContext & { session?: SessionChannelContext },
+  ): OperatorToolBinding {
     const { sessionId, threadGeneration, isCurrent, ephemeralReplay } = params;
+    const sessionContext = sessionContextOf(params);
     const allTools = [
       {
         name: LIST_PLUGINS_TOOL_NAME,
@@ -479,6 +510,7 @@ export class BrainSubagentCoordinator {
           if (!parsed.success) return { kind: "denied", reason: "Invalid list_plugins arguments." };
           const plugins = await this.listPlugins(sessionId, threadGeneration, {
             includeDisabled: parsed.data.include_disabled ?? true,
+            ...sessionContext,
           });
           return {
             kind: "untrusted",
@@ -561,6 +593,7 @@ export class BrainSubagentCoordinator {
             parsed.data,
             params.authorizePluginCall,
             call.signal,
+            sessionContext,
           );
         }
 
@@ -573,6 +606,7 @@ export class BrainSubagentCoordinator {
             parsed.data,
             params.authorizePluginCall,
             call.signal,
+            sessionContext,
           );
         }
 
@@ -593,6 +627,7 @@ export class BrainSubagentCoordinator {
     input: z.infer<typeof spawnAgentArgsSchema>,
     authorizePluginCall: PortableMcpCallAuthorization | undefined,
     parentSignal: AbortSignal | undefined,
+    sessionContext: SessionChannelContext,
   ) {
     const activeCount = [...this.#live.values()].filter(
       (entry) => entry.voiceSessionId === sessionId && !entry.closing,
@@ -648,7 +683,9 @@ export class BrainSubagentCoordinator {
     try {
       const scopedPackages: DiscoveredPortablePluginPackage[] = [];
       if (agentType === "plugin") {
-        const discovered = await discoverPortablePluginPackages(this.#options.pluginsRoots);
+        const discovered = await discoverPortablePluginPackages(this.#options.pluginsRoots, {
+          includePhoneCallOnly: true,
+        });
         if (isSpawnInvalidated()) {
           return { kind: "denied" as const, reason: "Subagent spawn was cancelled." };
         }
@@ -661,8 +698,13 @@ export class BrainSubagentCoordinator {
               reason: `Plugin "${name}" is not installed. Install it in Settings -> Plugins or call list_plugins.`,
             };
           }
-          const install = this.#options.stateStore.getInstallation(name);
-          if (!install?.enabled) {
+          if (!portablePluginAvailableInSession(pkg, sessionContext)) {
+            return {
+              kind: "denied" as const,
+              reason: `Plugin "${name}" is only available in phone-call sessions.`,
+            };
+          }
+          if (!pluginEnabled(pkg, this.#options.stateStore.getInstallation(name))) {
             return {
               kind: "denied" as const,
               reason: `Plugin "${name}" is installed but currently disabled. Enable it in Settings -> Plugins first.`,
@@ -691,6 +733,7 @@ export class BrainSubagentCoordinator {
           agentId,
           voiceSessionId: sessionId,
           plugins: scopedPackages,
+          session: sessionContext,
           pool: this.#options.pool,
           store: this.#options.store,
           authorize: async (invocation) => {
@@ -810,6 +853,7 @@ export class BrainSubagentCoordinator {
     input: z.infer<typeof sendInputArgsSchema>,
     authorizePluginCall: PortableMcpCallAuthorization | undefined,
     parentSignal: AbortSignal | undefined,
+    sessionContext: SessionChannelContext,
   ) {
     let live = this.#live.get(input.target);
     if (!live) {
@@ -819,6 +863,7 @@ export class BrainSubagentCoordinator {
         input.target,
         authorizePluginCall,
         parentSignal,
+        sessionContext,
       );
       if ("denied" in resumed) return { kind: "denied" as const, reason: resumed.denied };
       live = resumed;
@@ -930,6 +975,7 @@ export class BrainSubagentCoordinator {
     agentId: string,
     authorizePluginCall: PortableMcpCallAuthorization | undefined,
     parentSignal: AbortSignal | undefined,
+    sessionContext: SessionChannelContext,
   ): Promise<LiveSubagent | { denied: string }> {
     const pending = this.#rehydrating.get(agentId);
     if (pending) {
@@ -943,6 +989,7 @@ export class BrainSubagentCoordinator {
       agentId,
       authorizePluginCall,
       parentSignal,
+      sessionContext,
     );
     this.#rehydrating.set(agentId, attempt);
     try {
@@ -958,6 +1005,7 @@ export class BrainSubagentCoordinator {
     agentId: string,
     authorizePluginCall: PortableMcpCallAuthorization | undefined,
     parentSignal: AbortSignal | undefined,
+    sessionContext: SessionChannelContext,
   ): Promise<LiveSubagent | { denied: string }> {
     const existing = this.#live.get(agentId);
     if (existing) return existing;
@@ -1022,7 +1070,9 @@ export class BrainSubagentCoordinator {
     try {
       let systemPrompt = GENERAL_SUBAGENT_SYSTEM_PROMPT;
       if (record.agentType === "plugin") {
-        const discovered = await discoverPortablePluginPackages(this.#options.pluginsRoots);
+        const discovered = await discoverPortablePluginPackages(this.#options.pluginsRoots, {
+          includePhoneCallOnly: true,
+        });
         if (invalidated()) return cancelled;
         const byName = new Map(discovered.plugins.map((pkg) => [pkg.name, pkg]));
         const scopedPackages: DiscoveredPortablePluginPackage[] = [];
@@ -1033,7 +1083,12 @@ export class BrainSubagentCoordinator {
               denied: `Subagent "${agentId}" cannot be resumed: plugin "${name}" is no longer installed. Spawn a new subagent after reinstalling it.`,
             };
           }
-          if (!this.#options.stateStore.getInstallation(name)?.enabled) {
+          if (!portablePluginAvailableInSession(pkg, sessionContext)) {
+            return {
+              denied: `Subagent "${agentId}" cannot be resumed: plugin "${name}" is only available in phone-call sessions.`,
+            };
+          }
+          if (!pluginEnabled(pkg, this.#options.stateStore.getInstallation(name))) {
             return {
               denied: `Subagent "${agentId}" cannot be resumed: plugin "${name}" is disabled. Enable it in Settings -> Plugins first.`,
             };
@@ -1044,6 +1099,7 @@ export class BrainSubagentCoordinator {
           agentId,
           voiceSessionId: sessionId,
           plugins: scopedPackages,
+          session: sessionContext,
           pool: this.#options.pool,
           store: this.#options.store,
           authorize: async (invocation) => {

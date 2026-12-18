@@ -173,8 +173,21 @@ export type FunctionCall = {
     | "cancel_operator_task"
     | "steer_operator"
     | "submit_task_draft"
-    | "prepare_context";
+    | "prepare_context"
+    /**
+     * Direct phone-call controls reserved for phone-call sessions. The Live gateway currently
+     * emits only the semantic names above; these names let a direct Realtime/bridge emission
+     * dispatch through the runtime's phone-call tool binding without changing the live tool-less
+     * architecture. Wave 3 may also invoke the runtime bridge method directly.
+     */
+    | "end_phone_call"
+    | "send_dtmf";
   instruction?: string;
+  /** For `end_phone_call`. */
+  reason?: string;
+  /** For `send_dtmf`; validated by the runtime tool schema. */
+  digits?: string;
+  pauseMs?: number;
   /**
    * For `queue_operator_task`, and a `cancel_operator_task` that answers an offer: the offer her
    * answer was judged against. A newer offer is not answered by it.

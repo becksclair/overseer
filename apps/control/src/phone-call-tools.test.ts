@@ -1,0 +1,221 @@
+import { expect, test } from "bun:test";
+import {
+  bindPhoneCallTools,
+  endPhoneCallToolName,
+  sendDtmfToolName,
+  type PhoneCallControlAdapter,
+  type PhoneCallToolEvent,
+} from "./phone-call-tools.ts";
+
+function fixture(
+  options: {
+    isPhoneCallSession?: boolean;
+    isCallActive?: boolean;
+    fail?: "endCall" | "sendDtmf";
+  } = {},
+) {
+  const calls: Array<
+    | { kind: "endCall"; sessionId: string; reason: string }
+    | { kind: "sendDtmf"; sessionId: string; digits: string; pauseMs: number }
+  > = [];
+  const events: PhoneCallToolEvent[] = [];
+  let phoneCall = options.isPhoneCallSession ?? true;
+  let active = options.isCallActive ?? true;
+  const adapter: PhoneCallControlAdapter = {
+    async endCall(input) {
+      if (options.fail === "endCall") throw new Error("device unavailable");
+      calls.push({ kind: "endCall", ...input });
+      active = false;
+    },
+    async sendDtmf(input) {
+      if (options.fail === "sendDtmf") throw new Error("device unavailable");
+      calls.push({ kind: "sendDtmf", ...input });
+    },
+  };
+  const binding = bindPhoneCallTools({
+    sessionId: "call-1",
+    isPhoneCallSession: () => phoneCall,
+    isCallActive: () => active,
+    adapter,
+    onEvent: (event) => events.push(event),
+    now: () => new Date("2026-12-18T10:00:00.000Z"),
+  });
+  return {
+    binding,
+    calls,
+    events,
+    setPhoneCall(value: boolean) {
+      phoneCall = value;
+    },
+    setActive(value: boolean) {
+      active = value;
+    },
+  };
+}
+
+test("end_phone_call ends an active phone-call session once and is idempotent afterward", async () => {
+  const { binding, calls, events } = fixture();
+  expect(binding.tools.map(({ name }) => name)).toEqual([endPhoneCallToolName, sendDtmfToolName]);
+
+  const first = await binding.invoke(
+    endPhoneCallToolName,
+    { reason: "  Caller said goodbye and the booking was confirmed.  " },
+    { toolCallId: "end-1" },
+  );
+  expect(first).toEqual({
+    ok: true,
+    ended: true,
+    reason: "Caller said goodbye and the booking was confirmed.",
+  });
+  expect(calls).toEqual([
+    {
+      kind: "endCall",
+      sessionId: "call-1",
+      reason: "Caller said goodbye and the booking was confirmed.",
+    },
+  ]);
+  expect(events).toEqual([
+    {
+      name: "end_phone_call",
+      sessionId: "call-1",
+      at: "2026-12-18T10:00:00.000Z",
+      outcome: "completed",
+      reason: "Caller said goodbye and the booking was confirmed.",
+    },
+  ]);
+
+  // Even after the call is no longer active, the same binding treats a repeat end as idempotent.
+  const second = await binding.invoke(
+    endPhoneCallToolName,
+    { reason: "Already hung up." },
+    { toolCallId: "end-2" },
+  );
+  expect(second).toEqual({ ok: true, ended: true, reason: "Already hung up." });
+  expect(calls).toHaveLength(1);
+  expect(events.at(-1)).toMatchObject({
+    name: "end_phone_call",
+    outcome: "idempotent",
+    reason: "Already hung up.",
+  });
+});
+
+test("send_dtmf validates digits and default/custom pause, then forwards to the adapter", async () => {
+  const { binding, calls, events } = fixture();
+  expect(await binding.invoke(sendDtmfToolName, { digits: "1" }, { toolCallId: "dtmf-1" })).toEqual(
+    { ok: true, sent: true, digits: "1", pauseMs: 250 },
+  );
+  expect(
+    await binding.invoke(
+      sendDtmfToolName,
+      { digits: "2*3#9wW", pauseMs: 700 },
+      { toolCallId: "dtmf-2" },
+    ),
+  ).toEqual({ ok: true, sent: true, digits: "2*3#9wW", pauseMs: 700 });
+  expect(calls).toEqual([
+    { kind: "sendDtmf", sessionId: "call-1", digits: "1", pauseMs: 250 },
+    { kind: "sendDtmf", sessionId: "call-1", digits: "2*3#9wW", pauseMs: 700 },
+  ]);
+  expect(events.map(({ outcome, digits, pauseMs }) => ({ outcome, digits, pauseMs }))).toEqual([
+    { outcome: "completed", digits: "1", pauseMs: 250 },
+    { outcome: "completed", digits: "2*3#9wW", pauseMs: 700 },
+  ]);
+});
+
+test.each([
+  [{ digits: "" }],
+  [{ digits: "12a" }],
+  [{ digits: " 12" }],
+  [{ digits: "1".repeat(33) }],
+  [{ digits: "1", pauseMs: 49 }],
+  [{ digits: "1", pauseMs: 2001 }],
+  [{ digits: "1", pauseMs: 250.5 }],
+  [{ digits: "1", extra: true }],
+  [{}],
+])("send_dtmf rejects invalid arguments %j", async (args) => {
+  const { binding, calls } = fixture();
+  const result = (await binding.invoke(sendDtmfToolName, args, { toolCallId: "dtmf" })) as {
+    kind: string;
+  };
+  expect(result.kind).toBe("denied");
+  expect(calls).toEqual([]);
+});
+
+test.each([
+  [{ reason: "" }],
+  [{ reason: "   " }],
+  [{ reason: "x".repeat(241) }],
+  [{ reason: "ok", extra: true }],
+  [{}],
+])("end_phone_call rejects invalid arguments %j", async (args) => {
+  const { binding, calls } = fixture();
+  const result = (await binding.invoke(endPhoneCallToolName, args, { toolCallId: "end" })) as {
+    kind: string;
+  };
+  expect(result.kind).toBe("denied");
+  expect(calls).toEqual([]);
+});
+
+test("phone-call controls refuse non-phone sessions and inactive calls", async () => {
+  const nonPhone = fixture({ isPhoneCallSession: false });
+  for (const [name, args] of [
+    [endPhoneCallToolName, { reason: "done" }],
+    [sendDtmfToolName, { digits: "1" }],
+  ] as const) {
+    const result = (await nonPhone.binding.invoke(name, args, { toolCallId: "non-phone" })) as {
+      kind: string;
+      reason: string;
+    };
+    expect(result.kind).toBe("denied");
+    expect(result.reason).toContain("phone-call sessions");
+  }
+  expect(nonPhone.calls).toEqual([]);
+  expect(nonPhone.events.every((event) => event.outcome === "denied")).toBe(true);
+
+  const inactive = fixture({ isCallActive: false });
+  for (const [name, args] of [
+    [endPhoneCallToolName, { reason: "done" }],
+    [sendDtmfToolName, { digits: "1" }],
+  ] as const) {
+    const result = (await inactive.binding.invoke(name, args, { toolCallId: "inactive" })) as {
+      kind: string;
+      reason: string;
+    };
+    expect(result.kind).toBe("denied");
+    expect(result.reason).toContain("active phone call");
+  }
+  expect(inactive.calls).toEqual([]);
+
+  // A session that loses its phone-call flag after binding is refused at invocation time.
+  const changed = fixture();
+  changed.setPhoneCall(false);
+  expect(
+    await changed.binding.invoke(endPhoneCallToolName, { reason: "done" }, { toolCallId: "x" }),
+  ).toMatchObject({ kind: "denied" });
+  expect(changed.calls).toEqual([]);
+});
+
+test("send_dtmf and end_phone_call stop after end and report adapter failures", async () => {
+  const { binding, calls, events } = fixture();
+  await binding.invoke(endPhoneCallToolName, { reason: "done" }, { toolCallId: "end" });
+  const afterEnd = (await binding.invoke(
+    sendDtmfToolName,
+    { digits: "1" },
+    { toolCallId: "dtmf-after-end" },
+  )) as { kind: string };
+  expect(afterEnd.kind).toBe("denied");
+  expect(calls).toHaveLength(1);
+  expect(events.at(-1)).toMatchObject({ name: "send_dtmf", outcome: "denied" });
+
+  const failingEnd = fixture({ fail: "endCall" });
+  expect(
+    await failingEnd.binding.invoke(endPhoneCallToolName, { reason: "done" }, { toolCallId: "e" }),
+  ).toMatchObject({ kind: "denied" });
+  // A failed end does not mark the call ended, so a later attempt can retry.
+  expect(failingEnd.events[0]).toMatchObject({ outcome: "denied" });
+
+  const failingDtmf = fixture({ fail: "sendDtmf" });
+  expect(
+    await failingDtmf.binding.invoke(sendDtmfToolName, { digits: "1" }, { toolCallId: "d" }),
+  ).toMatchObject({ kind: "denied" });
+  expect(failingDtmf.calls).toEqual([]);
+});

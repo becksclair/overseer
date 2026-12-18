@@ -10,7 +10,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import type { discoverPortablePlugins } from "./portable-plugins.ts";
+import { bundledPortablePluginRoots, type discoverPortablePlugins } from "./portable-plugins.ts";
 
 const schema = "https://agent-plugins.org/schemas/1.0.0/";
 const entrypoint = join(import.meta.dir, "main.ts");
@@ -128,11 +128,13 @@ test("lists all three portable formats from the default roots without activating
   expect(catalog.roots).toEqual([
     join(local.home, ".agents/plugins"),
     join(local.home, ".overseer/plugins"),
+    ...bundledPortablePluginRoots(),
   ]);
   expect(catalog.plugins.map(({ name, format }) => [name, format])).toEqual([
     ["agent", "agent"],
     ["cursor", "cursor"],
     ["codex", "codex"],
+    ["skyphone", "agent"],
   ]);
   expect(catalog.plugins[0]?.components).toEqual({
     skills: [{ name: "catalog", path: "skills/catalog/SKILL.md" }],

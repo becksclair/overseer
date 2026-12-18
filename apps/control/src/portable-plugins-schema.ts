@@ -13,6 +13,12 @@ export type PluginFormat = keyof typeof manifestPaths;
 const schemaBase = "https://agent-plugins.org/schemas/1.0.0/";
 const text = z.string().trim().min(1);
 export const configObject = z.record(z.string(), z.unknown());
+export const portablePluginSessionScopeSchema = z.enum(["all", "phone-call-only"]);
+export type PortablePluginSessionScope = z.infer<typeof portablePluginSessionScopeSchema>;
+/** Overseer-specific portable plugin metadata under the manifest's `extensions.overseer` key. */
+export const overseerPluginExtensionSchema = z.strictObject({
+  sessionScope: portablePluginSessionScopeSchema.optional(),
+});
 const source = z.union([text, configObject]);
 const sources = z.union([source, z.array(source)]);
 const paths = z.union([text, z.array(text)]);

@@ -205,6 +205,12 @@ import {
   SessionPlanStore,
 } from "./session-plan-store.ts";
 import { handleSessionPlanRoute, matchSessionPlanRoute } from "./session-plan-routes.ts";
+import { parseSessionChannel, type SessionChannel } from "./session-channel.ts";
+import {
+  bindPhoneCallTools,
+  type PhoneCallControlAdapter,
+  type PhoneCallToolEvent,
+} from "./phone-call-tools.ts";
 export { Ledger } from "./ledger.ts";
 
 export type CallDevice = {
@@ -247,6 +253,7 @@ export type SessionBootstrap = {
   provider: Provider;
   owner: SessionOwner;
   afterSequence: number;
+  sessionChannel?: SessionChannel;
 };
 export type PreparedSession = {
   commit(): void | Promise<void>;
@@ -257,6 +264,8 @@ export type OpenAiCallRequest = {
   sessionId: string;
   connectionEpoch: number;
   owner?: Extract<SessionOwner, "desktop" | "android">;
+  /** Optional channel marking a SkyPhone call; omitted/standard for ordinary voice sessions. */
+  sessionChannel?: SessionChannel;
   /** The authenticated control owner and generation at signaling. */
   toolContext?: Omit<DaemonToolScope, "taskId" | "dispatchId">;
   sdp: string;
@@ -351,6 +360,14 @@ export type ControlServiceOptions = {
   workGraph?: WorkGraphProjector;
   /** Daemon-owned plugin installation, enablement, permission tier, OAuth, and marketplace API. */
   plugins?: PluginManager;
+  /** Marks a session as a SkyPhone phone-call session for conditional plugins and controls. */
+  isPhoneCallSession?: (sessionId: string) => boolean;
+  /** Whether a phone-call session's call is still active. */
+  isPhoneCallActive?: (sessionId: string) => boolean;
+  /** Adapter that forwards end_phone_call and send_dtmf to the phone bridge. */
+  phoneCallControl?: PhoneCallControlAdapter;
+  /** Receives structured phone-call control events for logging/telemetry. */
+  onPhoneCallToolEvent?: (event: PhoneCallToolEvent) => void;
   /** Dual-auth 1Password secret plane (`@1password/sdk@0.6.0`). */
   onePassword?: OnePasswordSecretPlane;
   /** Encrypted-at-rest Phone Line spoken owner passphrase store. */
@@ -419,6 +436,7 @@ export type ControlServiceOptions = {
   onSession?: (session: {
     callDevice?: CallDevice;
     voiceCallId?: string | null;
+    sessionChannel?: SessionChannel;
     sessionId: string;
     provider: Provider;
     owner: SessionOwner;
@@ -784,12 +802,14 @@ function bootstrap(input: unknown): SessionBootstrap {
   const afterSequence: unknown = value.afterSequence ?? payload?.afterSequence ?? 0;
   if (typeof afterSequence !== "number" || !Number.isInteger(afterSequence) || afterSequence < 0)
     throw new Error("Invalid replay cursor");
+  const sessionChannel = parseSessionChannel(value.sessionChannel ?? payload?.sessionChannel);
   return {
     mode,
     sessionId: value.sessionId,
     provider: value.provider,
     owner,
     afterSequence: afterSequence as number,
+    ...(sessionChannel && { sessionChannel }),
   };
 }
 
@@ -3272,12 +3292,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
             // any call that cannot resolve an authenticated client owner.
           }
           const toolContext = daemonToolContext(body.sessionId, undefined, authenticated);
+          const sessionChannel = parseSessionChannel(body.sessionChannel);
           return json(
             await options.createOpenAiCall({
               sessionId: body.sessionId,
               connectionEpoch: body.connectionEpoch,
               sdp: body.sdp,
               ...(voiceCallId ? { voiceCallId } : {}),
+              ...(sessionChannel ? { sessionChannel } : {}),
               ...(body.dcid !== undefined ? { dcid: body.dcid } : {}),
               ...(owner ? { owner } : {}),
               ...(toolContext?.connectionEpoch === body.connectionEpoch ? { toolContext } : {}),
@@ -3612,6 +3634,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             options.onSession?.({
               ...(data.callDevice && { callDevice: data.callDevice }),
               ...(voiceCallId !== undefined ? { voiceCallId } : {}),
+              ...(init.sessionChannel && { sessionChannel: init.sessionChannel }),
               sessionId: init.sessionId,
               provider: init.provider,
               owner: init.owner,
@@ -4395,7 +4418,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
           name === findProceduresToolName ||
           name === readProcedureToolName ||
           name === SESSION_PLAN_READ_TOOL_NAME ||
-          name === SESSION_PLAN_UPDATE_TOOL_NAME,
+          name === SESSION_PLAN_UPDATE_TOOL_NAME ||
+          name === "end_phone_call" ||
+          name === "send_dtmf",
       )
         ? undefined
         : offered;
@@ -4415,6 +4440,20 @@ export function createControlService(options: ControlServiceOptions = {}) {
               turnId: () => dispatchId,
             })
           : undefined;
+      // Phone-call controls bind only on explicitly marked SkyPhone sessions. They are also
+      // reachable directly by the live voice bridge through the runtime's phone-call tool method.
+      const phoneCallSession = options.isPhoneCallSession?.(sessionId) === true;
+      const phoneCallBinding =
+        !lookup && !ephemeralReplay && phoneCallSession && options.phoneCallControl
+          ? bindPhoneCallTools({
+              sessionId,
+              isPhoneCallSession: () => options.isPhoneCallSession?.(sessionId) === true,
+              isCallActive: () =>
+                options.isPhoneCallActive ? options.isPhoneCallActive(sessionId) : true,
+              adapter: options.phoneCallControl,
+              onEvent: options.onPhoneCallToolEvent,
+            })
+          : undefined;
       // Plugin subagents bind on typed user turns, live voice calls (explicitly opted in via
       // allowVoicePlugins, never attachment-downgraded turns or generic read-only wakes), and
       // Analysis Mode read-only replay.
@@ -4427,6 +4466,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
               threadGeneration: expected.threadGeneration,
               isCurrent,
               ephemeralReplay,
+              isPhoneCallSession: phoneCallSession,
+              ...(phoneCallSession && { sessionChannel: "phone_call" as const }),
               authorizePluginCall: !ephemeralReplay
                 ? pluginApprovals.bind(
                     expected,
@@ -4476,6 +4517,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...(memory?.tools ?? []),
           ...desktopBrainTools.flatMap((group) => group?.tools ?? []),
           ...(subagentBinding?.tools ?? []),
+          ...(phoneCallBinding?.tools ?? []),
           ...(nodeReplBinding?.tools ?? []),
           ...(sessionPlanBinding?.tools ?? []),
           ...(portable?.tools ?? []),
@@ -4622,6 +4664,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
           if (subagentBinding?.tools.some((tool) => tool.name === name)) {
             if (!isCurrent()) return denied;
             const result = await subagentBinding.invoke(name, args, call);
+            return call.signal?.aborted || !isCurrent() ? denied : result;
+          }
+          if (phoneCallBinding?.tools.some((tool) => tool.name === name)) {
+            if (!isCurrent()) return denied;
+            const result = await phoneCallBinding.invoke(name, args, call);
             return call.signal?.aborted || !isCurrent() ? denied : result;
           }
           if (nodeReplBinding?.tools.some((tool) => tool.name === name)) {

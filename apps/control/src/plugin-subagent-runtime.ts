@@ -23,10 +23,12 @@ import type { CachedMcpTool } from "./plugin-state-store.ts";
 import { PortableMcpAuthRequiredError } from "./portable-mcp-oauth.ts";
 import type { PortableMcpCallAuthorization, PortableMcpPool } from "./portable-mcp-pool.ts";
 import {
+  portablePluginAvailableInSession,
   readPortablePluginReferenceContent,
   readPortablePluginSkillContent,
   type DiscoveredPortablePluginPackage,
 } from "./portable-plugins.ts";
+import type { SessionChannelContext } from "./session-channel.ts";
 import type { SkillModelEffortOverride } from "./skill-model-effort.ts";
 
 const CODEMODE_TOOL_NAME = "codemode";
@@ -151,7 +153,7 @@ function plainScratchpad(source: Record<string, unknown>): Record<string, unknow
   return copy;
 }
 
-export type PluginSubagentRuntimeOptions = {
+export type PluginSubagentRuntimeOptions = SessionChannelContext & {
   agentId: string;
   voiceSessionId: string;
   plugins: readonly DiscoveredPortablePluginPackage[];
@@ -160,6 +162,8 @@ export type PluginSubagentRuntimeOptions = {
   authorize?: PortableMcpCallAuthorization;
   timeoutMs?: number;
   maxConcurrentWorkers?: number;
+  /** Session context; phone-call-only plugins are filtered out unless marked phone-call. */
+  session?: SessionChannelContext;
   /** Skills a resumed subagent already loaded; they are not loaded or logged again. */
   initialLoadedSkills?: readonly string[];
   /** The resumed subagent's `store()` values; read from the store when omitted. */
@@ -186,7 +190,13 @@ export type PluginSubagentRuntime = {
 export async function createPluginSubagentRuntime(
   options: PluginSubagentRuntimeOptions,
 ): Promise<PluginSubagentRuntime> {
-  const { agentId, voiceSessionId, plugins, pool, store } = options;
+  const { agentId, voiceSessionId, pool, store } = options;
+  const sessionContext = options.session ?? options;
+  // Defense in depth: even if a caller hands over an unfiltered catalog, phone-call-only
+  // plugins stay invisible outside phone-call sessions.
+  const plugins = options.plugins.filter((pkg) =>
+    portablePluginAvailableInSession(pkg, sessionContext),
+  );
   const pluginByName = new Map(plugins.map((pkg) => [pkg.name, pkg]));
   const bindings = buildNamespaceBindings(plugins, pool);
   const bindingByNamespace = new Map(bindings.map((b) => [b.namespace, b]));

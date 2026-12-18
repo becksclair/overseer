@@ -91,6 +91,13 @@ import { selectWindow, skyCuaObserveToolName } from "./sky-cua-observation.ts";
 import { googleContactsReadToolName } from "./google-contacts-read.ts";
 import { googleDriveReadToolName } from "./google-drive-read.ts";
 import { latestSessionOwner, latestSessionOwnerEventId } from "./ledger-projections.ts";
+import type { SessionChannel } from "./session-channel.ts";
+import {
+  bindPhoneCallTools,
+  endPhoneCallToolName,
+  sendDtmfToolName,
+  type PhoneCallToolEvent,
+} from "./phone-call-tools.ts";
 import { SnapshotStore } from "./snapshot-store.ts";
 import { T3ThreadWatcher, type T3ThreadWatcherOptions } from "./t3-thread-watcher.ts";
 import { WatchRulesBroker, type AmbiguousEventTriager } from "./watch-rules.ts";
@@ -377,6 +384,8 @@ export type OperatorRuntimeOptions = Omit<
       voiceSessionId: string;
       isMediaReconnect?: boolean;
       callDevice?: CallDevice;
+      /** Present for SkyPhone sessions; ordinary desktop/Android calls omit it. */
+      sessionChannel?: SessionChannel;
       signal?: AbortSignal;
       sdp: string;
       dcid?: typeof OPENAI_WEBRTC_DATA_CHANNEL_ID;
@@ -1236,6 +1245,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     ownerEventId: string | null;
     owner: "desktop" | "android";
     state: "ready" | "closed";
+    sessionChannel?: SessionChannel;
+    /** Direct live/bridge phone-call tool binding, shared with runtime.invokePhoneCallTool. */
+    phoneCallTools?: OperatorToolBinding;
     pendingMediaReplacement?: boolean;
     capture?: (eventIds: readonly string[]) => void;
     standby?: boolean;
@@ -1251,6 +1263,65 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     offerRevision?: number;
   };
   const openAiConnections = new Map<string, OpenAiConnection>();
+  /** Sessions explicitly marked as SkyPhone phone-call sessions (by call request or options). */
+  const phoneCallSessions = new Set<string>();
+  const isPhoneCallSessionId = (sessionId: string): boolean =>
+    phoneCallSessions.has(sessionId) ||
+    openAiConnections.get(sessionId)?.sessionChannel === "phone_call" ||
+    options.isPhoneCallSession?.(sessionId) === true;
+  const emitPhoneCallToolEvent = (event: PhoneCallToolEvent) => {
+    try {
+      options.onPhoneCallToolEvent?.(event);
+    } catch (error) {
+      options.onError?.(error);
+    }
+    note("phone_call.tool", event);
+  };
+  const phoneCallBindingForConnection = (
+    sessionId: string,
+    connection: OpenAiConnection,
+  ): OperatorToolBinding | undefined => {
+    if (!options.phoneCallControl) return undefined;
+    if (!connection.phoneCallTools) {
+      connection.phoneCallTools = bindPhoneCallTools({
+        sessionId,
+        isPhoneCallSession: () => isPhoneCallSessionId(sessionId),
+        isCallActive: () =>
+          openAiConnections.get(sessionId) === connection &&
+          connection.state === "ready" &&
+          (options.openAiRealtime?.isCallActive?.({
+            voiceSessionId: sessionId,
+            providerSessionId: connection.providerSessionId,
+          }) ??
+            true),
+        adapter: options.phoneCallControl,
+        onEvent: emitPhoneCallToolEvent,
+      });
+    }
+    return connection.phoneCallTools;
+  };
+  const invokePhoneCallToolFor = async (
+    sessionId: string,
+    connection: OpenAiConnection,
+    name: typeof endPhoneCallToolName | typeof sendDtmfToolName,
+    args: unknown,
+    toolCallId: string,
+  ): Promise<unknown> => {
+    if (connection.state !== "ready") {
+      return { kind: "denied", reason: "There is no active phone call." };
+    }
+    if (!isPhoneCallSessionId(sessionId)) {
+      return {
+        kind: "denied",
+        reason: "Phone-call controls are only available in phone-call sessions.",
+      };
+    }
+    const binding = phoneCallBindingForConnection(sessionId, connection);
+    if (!binding) {
+      return { kind: "denied", reason: "Phone-call controls are unavailable." };
+    }
+    return await binding.invoke(name, args, { toolCallId });
+  };
   const endOffer = (connection: OpenAiConnection) => {
     connection.offer = undefined;
     connection.offerRevision = (connection.offerRevision ?? 0) + 1;
@@ -1627,6 +1698,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   };
 
   const prepareSession = async (session: SessionBootstrap): Promise<PreparedSession> => {
+    if (session.sessionChannel === "phone_call") phoneCallSessions.add(session.sessionId);
     // A session starts and resumes without T3; its thread is created on first use.
     if (session.mode === "resume") {
       const settings = ledger.sessionSettings(session.sessionId);
@@ -3785,6 +3857,18 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       ...options,
       ledger,
       desktopAccess,
+      isPhoneCallSession: (sessionId) => isPhoneCallSessionId(sessionId),
+      isPhoneCallActive: (sessionId) => {
+        const connection = openAiConnections.get(sessionId);
+        return (
+          connection?.state === "ready" &&
+          (options.openAiRealtime?.isCallActive?.({
+            voiceSessionId: sessionId,
+            providerSessionId: connection.providerSessionId,
+          }) ??
+            true)
+        );
+      },
       onDesktopEdge(owner, phase) {
         const c = openAiConnections.get(owner.sessionId);
         if (
@@ -3923,7 +4007,27 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       createGeminiEphemeralToken: options.createGeminiEphemeralToken,
       geminiEnabled: options.geminiEnabled,
       createOpenAiCall: options.openAiRealtime
-        ? async ({ sessionId, connectionEpoch, sdp, dcid, voiceCallId, toolContext }) => {
+        ? async ({
+            sessionId,
+            connectionEpoch,
+            sdp,
+            dcid,
+            voiceCallId,
+            sessionChannel,
+            toolContext,
+          }) => {
+            const configuredPhoneCall = options.isPhoneCallSession?.(sessionId) === true;
+            const resolvedSessionChannel: SessionChannel =
+              sessionChannel === "phone_call" || configuredPhoneCall
+                ? "phone_call"
+                : sessionChannel === "standard"
+                  ? "standard"
+                  : phoneCallSessions.has(sessionId) ||
+                      openAiConnections.get(sessionId)?.sessionChannel === "phone_call"
+                    ? "phone_call"
+                    : "standard";
+            if (resolvedSessionChannel === "phone_call") phoneCallSessions.add(sessionId);
+            else if (sessionChannel === "standard") phoneCallSessions.delete(sessionId);
             const ownerEventId = latestSessionOwnerEventId(ledger.database, sessionId);
             const assertOwner = () => {
               ledger.assertCurrentConnection(sessionId, "openai", connectionEpoch);
@@ -4025,6 +4129,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   }),
                 signal: creation.abort.signal,
                 voiceSessionId: sessionId,
+                sessionChannel: resolvedSessionChannel,
                 sdp,
                 ...(callDevice && { callDevice }),
                 ...(intent || openAiConnections.get(sessionId)?.voiceCallId
@@ -4065,6 +4170,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   callDevice,
                   connectionEpoch: owner.connectionEpoch,
                   providerSessionId: call.providerSessionId,
+                  sessionChannel: resolvedSessionChannel,
                   toolContext,
                   ownerEventId,
                   voiceCallId,
@@ -4188,6 +4294,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         : undefined,
       decide,
       onSession: (session) => {
+        if (session.sessionChannel === "phone_call") phoneCallSessions.add(session.sessionId);
         if (session.provider === "openai") {
           const intent = androidCallIntents.get(session.sessionId);
           if (!session.voiceCallId) androidCallIntents.delete(session.sessionId);
@@ -4308,12 +4415,28 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     service.broadcastPluginsChanged(snapshot.fingerprint);
     for (const [voiceSessionId, connection] of openAiConnections) {
       if (connection.state !== "ready") continue;
-      options.openAiRealtime?.noteWatch?.({
-        voiceSessionId,
-        providerSessionId: connection.providerSessionId,
-        key: "plugins",
-        brief,
-      });
+      if (!isPhoneCallSessionId(voiceSessionId)) {
+        options.openAiRealtime?.noteWatch?.({
+          voiceSessionId,
+          providerSessionId: connection.providerSessionId,
+          key: "plugins",
+          brief,
+        });
+        continue;
+      }
+      void options
+        .plugins!.enabledVoiceBrief({ session: { isPhoneCallSession: true } })
+        .then(({ brief: phoneCallBrief }) => {
+          if (openAiConnections.get(voiceSessionId) !== connection || connection.state !== "ready")
+            return;
+          options.openAiRealtime?.noteWatch?.({
+            voiceSessionId,
+            providerSessionId: connection.providerSessionId,
+            key: "plugins",
+            brief: phoneCallBrief,
+          });
+        })
+        .catch((error: unknown) => options.onError?.(error));
     }
   });
 
@@ -5596,7 +5719,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
 
   async function enrichEnabledPlugins(sessionId: string, connection: OpenAiConnection) {
     if (!options.plugins || !options.openAiRealtime?.noteWatch) return;
-    const { hasEnabled, brief } = await options.plugins.enabledVoiceBrief();
+    const { hasEnabled, brief } = await options.plugins.enabledVoiceBrief({
+      session: { isPhoneCallSession: isPhoneCallSessionId(sessionId) },
+    });
     if (!hasEnabled) return;
     if (closing || openAiConnections.get(sessionId) !== connection || connection.state !== "ready")
       return;
@@ -5721,6 +5846,30 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const connection = assertOpenAiCall(call);
     if (call.name === "prepare_context") {
       void prepareContext(call, connection.connectionEpoch);
+      return;
+    }
+    if (call.name === endPhoneCallToolName || call.name === sendDtmfToolName) {
+      const args =
+        call.name === endPhoneCallToolName
+          ? { reason: call.reason ?? call.instruction }
+          : {
+              digits: call.digits,
+              ...(call.pauseMs !== undefined && { pauseMs: call.pauseMs }),
+            };
+      const result = await invokePhoneCallToolFor(
+        call.voiceSessionId,
+        connection,
+        call.name,
+        args,
+        call.providerCallId,
+      );
+      if (result && typeof result === "object" && "kind" in result && result.kind === "denied") {
+        const deniedReason =
+          "reason" in result && typeof result.reason === "string"
+            ? result.reason
+            : "Phone-call control was denied.";
+        throw new Error(deniedReason);
+      }
       return;
     }
     if (call.name === "submit_task_draft") {
@@ -6168,6 +6317,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               enabled: (
                 await options.brainSubagents.listPlugins(sessionId, undefined, {
                   includeDisabled: false,
+                  isPhoneCallSession: isPhoneCallSessionId(sessionId),
                 })
               ).map((p) => ({
                 name: p.name,
@@ -6532,6 +6682,34 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         .find((report) => report.reportId === committed.report.reportId)!;
     },
     handleOpenAiFunctionCall,
+    /**
+     * Direct live/bridge phone-call control invocation. The OpenAI Live model has no native tool
+     * channel in this gateway, so Wave 3's bridge (and the voice self-test harness) can call this
+     * for an immediate hangup or DTMF press while the Brain operator gets the same controls through
+     * `bindOperatorTools`. Realtime function-call events named end_phone_call/send_dtmf also route
+     * through `handleOpenAiFunctionCall` to the same per-connection binding.
+     */
+    async invokePhoneCallTool(input: {
+      sessionId: string;
+      providerSessionId?: string;
+      name: typeof endPhoneCallToolName | typeof sendDtmfToolName;
+      arguments: unknown;
+    }): Promise<unknown> {
+      const connection = openAiConnections.get(input.sessionId);
+      if (!connection || connection.state !== "ready") {
+        return { kind: "denied", reason: "There is no active phone call." };
+      }
+      if (input.providerSessionId && connection.providerSessionId !== input.providerSessionId) {
+        return { kind: "denied", reason: "The phone call identity is stale." };
+      }
+      return await invokePhoneCallToolFor(
+        input.sessionId,
+        connection,
+        input.name,
+        input.arguments,
+        `phone-call:${crypto.randomUUID()}`,
+      );
+    },
     handleOpenAiSidebandReconnected,
     broadcastCallCostUpdated: service.broadcastCallCostUpdated,
     broadcastWorkGraphChanged: service.broadcastWorkGraphChanged,

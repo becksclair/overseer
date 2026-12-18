@@ -100,6 +100,7 @@ import { holdCredentialRead } from "@overseer/brain-operator/testing/credential-
 import { encodeCoordinatorWorkerReport } from "./coordinator-worker-report.ts";
 import { WatchRulesBroker } from "./watch-rules.ts";
 import { WatchRuleStore } from "./watch-rule-store.ts";
+import { bundledPortablePluginRoots } from "./portable-plugins.ts";
 
 const GEMINI = geminiEnabled(process.env);
 const runtimeTemporaryDirectories: string[] = [];
@@ -6679,6 +6680,152 @@ describe("sending work back to the operator", () => {
           { toolCallId: "injected-call" },
         ),
       ).toMatchObject({ kind: "denied" });
+    } finally {
+      inbox.socket.close();
+      await runtime.close();
+      await brainSubagents.close();
+      await pool.close();
+      ledger.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("phone-call sessions expose skyphone, operator phone-call tools, and direct live control", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "overseer-phone-call-tools-"));
+    const ledger = new Ledger(join(dir, "ledger.sqlite"));
+    ledger.operatorDriver = "t3";
+    const pool = new PortableMcpPool({
+      grants: new PortableMcpGrants(ledger.database),
+      stateStore: ledger.plugins,
+      stateDirectory: join(dir, "plugin-state"),
+      roots: bundledPortablePluginRoots(),
+    });
+    const brainSubagents = new BrainSubagentCoordinator({
+      brain: {
+        createSubagent: async () => {
+          throw new Error("should not spawn");
+        },
+        discard: async () => {},
+      },
+      store: ledger.subagents,
+      stateStore: ledger.plugins,
+      pool,
+      stateDirectory: join(dir, "plugin-state"),
+      pluginsRoots: bundledPortablePluginRoots(),
+      resolveModel: () => ({ instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] }),
+    });
+    let voiceTools: OperatorToolBinding | undefined;
+    const operator = new (class extends FakeOperator {
+      override async dispatch(action: OperatorAction, context?: OperatorDispatchContext) {
+        if (context?.tools && !voiceTools) voiceTools = context.tools;
+        return super.dispatch(action);
+      }
+    })();
+    const ended: Array<{ sessionId: string; reason: string }> = [];
+    const dtmf: Array<{ sessionId: string; digits: string; pauseMs: number }> = [];
+    const events: Array<{ name: string; outcome: string }> = [];
+    const gateway = new FakeOpenAiRealtime();
+    const runtime = await createOperatorRuntime({
+      ledger,
+      operators: managerFor(operator),
+      openAiRealtime: gateway,
+      authenticate: () => ({ kind: "admin" }),
+      brainSubagents,
+      phoneCallControl: {
+        async endCall(input) {
+          ended.push(input);
+        },
+        async sendDtmf(input) {
+          dtmf.push(input);
+        },
+      },
+      onPhoneCallToolEvent: (event) => events.push(event),
+    });
+    const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+    try {
+      inbox.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "voice-1",
+          provider: "openai",
+          owner: "desktop",
+        }),
+      );
+      const session = await inbox.type("session");
+      const response = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sessionId: "voice-1",
+          connectionEpoch: session.connectionEpoch,
+          sessionChannel: "phone_call",
+          sdp: "v=0\r\n",
+        }),
+      });
+      expect(response.ok).toBeTrue();
+      const voiceCall = {
+        voiceSessionId: "voice-1",
+        providerSessionId: "rtc_voice_1",
+      };
+
+      // Direct live/bridge DTMF dispatch works immediately without an operator turn.
+      expect(
+        await runtime.invokePhoneCallTool({
+          sessionId: "voice-1",
+          providerSessionId: "rtc_voice_1",
+          name: "send_dtmf",
+          arguments: { digits: "1", pauseMs: 400 },
+        }),
+      ).toEqual({ ok: true, sent: true, digits: "1", pauseMs: 400 });
+      await runtime.handleOpenAiFunctionCall({
+        ...voiceCall,
+        providerCallId: "direct-dtmf",
+        name: "send_dtmf",
+        digits: "2",
+      });
+      expect(dtmf).toEqual([
+        { sessionId: "voice-1", digits: "1", pauseMs: 400 },
+        { sessionId: "voice-1", digits: "2", pauseMs: 250 },
+      ]);
+
+      await runtime.handleOpenAiFunctionCall({
+        ...voiceCall,
+        providerCallId: "phone-delegation",
+        name: "delegate_to_operator",
+        instruction: "Call the restaurant and confirm the booking.",
+      });
+      await until(() => voiceTools !== undefined);
+      const names = voiceTools!.tools.map(({ name }) => name);
+      expect(names).toEqual(
+        expect.arrayContaining(["list_plugins", "spawn_agent", "end_phone_call", "send_dtmf"]),
+      );
+      const listed = (await voiceTools!.invoke(
+        "list_plugins",
+        {},
+        { toolCallId: "list-skyphone" },
+      )) as { data: { plugins: Array<{ name: string; enabled: boolean }> } };
+      expect(listed.data.plugins).toContainEqual(
+        expect.objectContaining({ name: "skyphone", enabled: true }),
+      );
+
+      expect(
+        await voiceTools!.invoke(
+          "end_phone_call",
+          { reason: "Booking confirmed" },
+          { toolCallId: "operator-end" },
+        ),
+      ).toEqual({ ok: true, ended: true, reason: "Booking confirmed" });
+      expect(
+        await voiceTools!.invoke(
+          "end_phone_call",
+          { reason: "Already hung up" },
+          { toolCallId: "operator-end-again" },
+        ),
+      ).toEqual({ ok: true, ended: true, reason: "Already hung up" });
+      expect(ended).toEqual([{ sessionId: "voice-1", reason: "Booking confirmed" }]);
+      expect(events).toContainEqual(
+        expect.objectContaining({ name: "end_phone_call", outcome: "completed" }),
+      );
     } finally {
       inbox.socket.close();
       await runtime.close();

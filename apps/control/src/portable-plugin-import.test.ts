@@ -262,6 +262,7 @@ test.skipIf(process.getuid?.() === 0)(
       const listed = await local.cli("list");
       expect(JSON.parse(listed.stdout).plugins.map(({ name }: { name: string }) => name)).toEqual([
         "fixture",
+        "skyphone",
       ]);
     } finally {
       chmodSync(ancestor, 0o700);
