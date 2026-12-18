@@ -8,6 +8,10 @@
 
 /* Begin PBXBuildFile section */
 		7D1A0000ABC0000000000A10 /* WebRTC in Frameworks */ = {isa = PBXBuildFile; productRef = 7D1A0000ABC0000000000A20 /* WebRTC */; };
+		7D1A0000ABC0000000001010 /* ARCoreGeospatial in Frameworks */ = {isa = PBXBuildFile; productRef = 7D1A0000ABC0000000001020 /* ARCoreGeospatial */; };
+		7D1A0000ABC0000000001110 /* ARCoreGARSession in Frameworks */ = {isa = PBXBuildFile; productRef = 7D1A0000ABC0000000001120 /* ARCoreGARSession */; };
+		7D1A0000ABC0000000001210 /* GeospatialPoseMath.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7D1A0000ABC0000000001220 /* GeospatialPoseMath.swift */; };
+		7D1A0000ABC0000000001310 /* GeospatialBurstLocalizer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7D1A0000ABC0000000001320 /* GeospatialBurstLocalizer.swift */; };
 		7D1A0000ABC0000000000510 /* VoicePeer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7D1A0000ABC0000000000520 /* VoicePeer.swift */; };
 		7D1A0000ABC0000000000410 /* CallAudio.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7D1A0000ABC0000000000420 /* CallAudio.swift */; };
 		7D1A0000ABC0000000000610 /* CallLocality.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7D1A0000ABC0000000000620 /* CallLocality.swift */; };
@@ -44,6 +48,8 @@
 		7D1A0000ABC0000000000B20 /* CameraTraceRecorder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraTraceRecorder.swift; sourceTree = "<group>"; };
 		7D1A0000ABC0000000000C20 /* LiveCameraSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveCameraSession.swift; sourceTree = "<group>"; };
 		7D1A0000ABC0000000000D20 /* LiveCameraPlugin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveCameraPlugin.swift; sourceTree = "<group>"; };
+		7D1A0000ABC0000000001220 /* GeospatialPoseMath.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GeospatialPoseMath.swift; sourceTree = "<group>"; };
+		7D1A0000ABC0000000001320 /* GeospatialBurstLocalizer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GeospatialBurstLocalizer.swift; sourceTree = "<group>"; };
 		7D1A0000ABC0000000000E20 /* CameraAffectVisual.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraAffectVisual.swift; sourceTree = "<group>"; };
 		7D1A0000ABC0000000000320 /* Control.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Control.swift; sourceTree = "<group>"; };
 		7D1A0000ABC0000000000220 /* DeviceAPI.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceAPI.swift; sourceTree = "<group>"; };
@@ -68,6 +74,8 @@
 			files = (
 				4D22ABE92AF431CB00220026 /* CapApp-SPM in Frameworks */,
 				7D1A0000ABC0000000000A10 /* WebRTC in Frameworks */,
+				7D1A0000ABC0000000001010 /* ARCoreGeospatial in Frameworks */,
+				7D1A0000ABC0000000001110 /* ARCoreGARSession in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -107,6 +115,8 @@
 				7D1A0000ABC0000000000B20 /* CameraTraceRecorder.swift */,
 				7D1A0000ABC0000000000C20 /* LiveCameraSession.swift */,
 				7D1A0000ABC0000000000D20 /* LiveCameraPlugin.swift */,
+				7D1A0000ABC0000000001220 /* GeospatialPoseMath.swift */,
+				7D1A0000ABC0000000001320 /* GeospatialBurstLocalizer.swift */,
 				7D1A0000ABC0000000000E20 /* CameraAffectVisual.swift */,
 				7D1A0000ABC0000000000320 /* Control.swift */,
 				7D1A0000ABC0000000000220 /* DeviceAPI.swift */,
@@ -139,6 +149,8 @@
 			name = App;
 			packageProductDependencies = (
 				7D1A0000ABC0000000000A20 /* WebRTC */,
+				7D1A0000ABC0000000001020 /* ARCoreGeospatial */,
+				7D1A0000ABC0000000001120 /* ARCoreGARSession */,
 				4D22ABE82AF431CB00220026 /* CapApp-SPM */,
 			);
 			productName = App;
@@ -172,6 +184,7 @@
 			mainGroup = 504EC2FB1FED79650016851F;
 			packageReferences = (
 				7D1A0000ABC0000000000A30 /* WebRTC */,
+				7D1A0000ABC0000000001030 /* ARCore */,
 				D4C12C0A2AAA248700AAC8A2 /* XCLocalSwiftPackageReference "CapApp-SPM" */,
 			);
 			productRefGroup = 504EC3051FED79650016851F /* Products */;
@@ -214,6 +227,8 @@
 				7D1A0000ABC0000000000B10 /* CameraTraceRecorder.swift in Sources */,
 				7D1A0000ABC0000000000C10 /* LiveCameraSession.swift in Sources */,
 				7D1A0000ABC0000000000D10 /* LiveCameraPlugin.swift in Sources */,
+				7D1A0000ABC0000000001210 /* GeospatialPoseMath.swift in Sources */,
+				7D1A0000ABC0000000001310 /* GeospatialBurstLocalizer.swift in Sources */,
 				7D1A0000ABC0000000000E10 /* CameraAffectVisual.swift in Sources */,
 				7D1A0000ABC0000000000310 /* Control.swift in Sources */,
 				7D1A0000ABC0000000000210 /* DeviceAPI.swift in Sources */,
@@ -360,7 +375,9 @@
 					"@executable_path/Frameworks",
 				);
 				MARKETING_VERSION = 1.0;
+				OTHER_LDFLAGS = "$(inherited) -ObjC";
 				OTHER_SWIFT_FLAGS = "$(inherited) \"-D\" \"COCOAPODS\" \"-DDEBUG\"";
+				OVERSEER_ARCORE_IOS_API_KEY = "";
 				PRODUCT_BUNDLE_IDENTIFIER = com.heliasar.overseer;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
@@ -382,6 +399,8 @@
 					"@executable_path/Frameworks",
 				);
 				MARKETING_VERSION = 1.0;
+				OTHER_LDFLAGS = "$(inherited) -ObjC";
+				OVERSEER_ARCORE_IOS_API_KEY = "";
 				PRODUCT_BUNDLE_IDENTIFIER = com.heliasar.overseer;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "";
@@ -426,6 +445,11 @@
 			repositoryURL = "https://github.com/stasel/WebRTC.git";
 			requirement = { kind = exactVersion; version = 159.0.0; };
 		};
+		7D1A0000ABC0000000001030 /* ARCore */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/google-ar/arcore-ios-sdk.git";
+			requirement = { kind = exactVersion; version = 1.58.0; };
+		};
 /* End XCRemoteSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
@@ -433,6 +457,16 @@
 			isa = XCSwiftPackageProductDependency;
 			package = 7D1A0000ABC0000000000A30 /* WebRTC */;
 			productName = WebRTC;
+		};
+		7D1A0000ABC0000000001020 /* ARCoreGeospatial */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 7D1A0000ABC0000000001030 /* ARCore */;
+			productName = ARCoreGeospatial;
+		};
+		7D1A0000ABC0000000001120 /* ARCoreGARSession */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 7D1A0000ABC0000000001030 /* ARCore */;
+			productName = ARCoreGARSession;
 		};
 		4D22ABE82AF431CB00220026 /* CapApp-SPM */ = {
 			isa = XCSwiftPackageProductDependency;
