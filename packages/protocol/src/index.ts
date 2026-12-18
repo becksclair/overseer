@@ -173,6 +173,33 @@ export type {
   PluginUninstallRequest,
 } from "./plugins.ts";
 export {
+  cachedMcpEventSchema,
+  connectorEventCatalogSummarySchema,
+  connectorEventDeliveryActionSchema,
+  connectorEventHydrationModeSchema,
+  connectorEventReceiptDispatchStateSchema,
+  connectorEventSubscriptionCreateRequestSchema,
+  connectorEventSubscriptionStateSchema,
+  connectorEventSubscriptionSummarySchema,
+  connectorEventSubscriptionUpdateRequestSchema,
+  connectorEventsRefreshRequestSchema,
+  connectorEventsSnapshotSchema,
+  normalizeConnectorEventsOrigin,
+} from "./connector-events.ts";
+export type {
+  CachedMcpEvent,
+  ConnectorEventCatalogSummary,
+  ConnectorEventDeliveryAction,
+  ConnectorEventHydrationMode,
+  ConnectorEventReceiptDispatchState,
+  ConnectorEventSubscriptionCreateRequest,
+  ConnectorEventSubscriptionState,
+  ConnectorEventSubscriptionSummary,
+  ConnectorEventSubscriptionUpdateRequest,
+  ConnectorEventsRefreshRequest,
+  ConnectorEventsSnapshot,
+} from "./connector-events.ts";
+export {
   DEFAULT_OWNER_PHONE_NUMBER,
   DEFAULT_PHONE_LINE_SETTINGS,
   E164_PHONE_NUMBER_PATTERN,
