@@ -183,6 +183,24 @@ export type {
   SurfaceUsageSummary,
   UsageSurface,
 } from "./usage.ts";
+export {
+  workGraphChangedControlMessageSchema,
+  workGraphNodeSchema,
+  workGraphSnapshotSchema,
+  workGraphSummarySchema,
+  workNodeKindSchema,
+  workNodeOwnershipSchema,
+  workNodeStateSchema,
+} from "./work-graph.ts";
+export type {
+  WorkGraphChangedControlMessage,
+  WorkGraphNode,
+  WorkGraphSnapshot,
+  WorkGraphSummary,
+  WorkNodeKind,
+  WorkNodeOwnership,
+  WorkNodeState,
+} from "./work-graph.ts";
 
 export {
   clearVoiceNativeState,

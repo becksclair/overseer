@@ -21,6 +21,9 @@ import projectPackage from "../../../package.json";
 import { Ledger } from "./ledger.ts";
 import { resolveUsageVoiceSessionId } from "./usage-store.ts";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
+import { DeferredToolRegistry } from "./brain-tool-search.ts";
+import { NodeReplWorkerPool } from "./node-repl-worker.ts";
+import { WorkGraphProjector, type WorkGraphCodingThreadStatus } from "./work-graph.ts";
 import { PluginManager } from "./plugin-manager.ts";
 import { OnePasswordSecretPlane } from "./onepassword-secrets.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
@@ -106,6 +109,21 @@ function required(name: string): string {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function codingJobStateToGraphStatus(state: string): WorkGraphCodingThreadStatus {
+  switch (state) {
+    case "launching":
+      return "pending";
+    case "open":
+      return "running";
+    case "cancelling":
+      return "cancelled";
+    case "manual":
+      return "blocked";
+    default:
+      return "completed";
+  }
 }
 
 function bearerMatches(request: Request, expected: string): boolean {
@@ -431,6 +449,163 @@ async function startDaemon(
   });
   // New generations and Reset always use Brain; the brain runs only when given a credential.
   ledger.operatorDriver = "brain";
+  const deferredTools = new DeferredToolRegistry();
+  let nodeRepl: NodeReplWorkerPool | undefined;
+  const workGraph = new WorkGraphProjector({
+    getThreadGeneration: (sessionId) =>
+      ledger.operatorGeneration(sessionId)?.threadGeneration ?? null,
+    getForegroundTask: (sessionId) => voice?.foregroundTaskSnapshot(sessionId) ?? null,
+    listSubagents: (sessionId, threadGeneration) =>
+      ledger.subagents
+        .listForSession(sessionId, { threadGeneration, includeClosed: false })
+        .map((record) => ({
+          agentId: record.agentId,
+          taskName: record.taskName,
+          status: record.status,
+          threadGeneration: record.threadGeneration,
+          summary: record.summary ?? undefined,
+          plugins: record.plugins,
+          startedAt: record.createdAt,
+          updatedAt: record.updatedAt,
+          waitingReason: record.lastError ?? undefined,
+        })),
+    listCodingThreads: (sessionId) => {
+      const rows = ledger.database
+        .query<
+          {
+            job_id: string;
+            namespace: string;
+            project_id: string;
+            model: string;
+            thread_id: string | null;
+            state: string;
+            created_at: number;
+          },
+          [string]
+        >(
+          `SELECT job_id, namespace, project_id, model, thread_id, state, created_at
+           FROM coding_worker_jobs
+           WHERE session_id = ? AND state IN ('launching', 'open', 'cancelling', 'manual')
+           ORDER BY created_at ASC`,
+        )
+        .all(sessionId);
+      return rows.map((row) => ({
+        threadId: row.thread_id ?? row.job_id,
+        label: `${row.namespace} (${row.model})`,
+        status: codingJobStateToGraphStatus(row.state),
+        waitingReason: row.state === "manual" ? "Manual intervention required" : undefined,
+        startedAt: new Date(row.created_at).toISOString(),
+        updatedAt: new Date(row.created_at).toISOString(),
+        metadata: { jobId: row.job_id, projectId: row.project_id },
+      }));
+    },
+    listRoutineRuns: () => {
+      const rows = ledger.database
+        .query<
+          {
+            run_id: string;
+            routine_id: string;
+            title: string;
+            state: "claimed" | "starting" | "running" | "indeterminate";
+            due_at: number;
+            claimed_at: number;
+            started_at: number | null;
+          },
+          []
+        >(
+          `SELECT run_id, routine_id, title, state, due_at, claimed_at, started_at
+           FROM routine_executions
+           WHERE state IN ('claimed', 'starting', 'running', 'indeterminate')
+           ORDER BY claimed_at ASC`,
+        )
+        .all();
+      return rows.map((row) => ({
+        runId: row.run_id,
+        routineId: row.routine_id,
+        title: row.title,
+        state: row.state,
+        dueAt: new Date(row.due_at).toISOString(),
+        startedAt: new Date(row.started_at ?? row.claimed_at).toISOString(),
+        updatedAt: new Date(row.started_at ?? row.claimed_at).toISOString(),
+      }));
+    },
+    listPendingApprovals: (sessionId) => {
+      const rows = ledger.database
+        .query<
+          {
+            approval_id: string;
+            dispatch_id: string;
+            rule_id: string;
+            expires_at: number;
+          },
+          [string]
+        >(
+          `SELECT approval_id, dispatch_id, rule_id, expires_at
+           FROM daemon_tool_approvals
+           WHERE session_id = ? AND status = 'pending'
+           ORDER BY seq ASC`,
+        )
+        .all(sessionId);
+      const nowIso = new Date().toISOString();
+      return rows.map((row) => ({
+        approvalId: row.approval_id,
+        title: `Approve action (${row.rule_id})`,
+        waitingReason: "Waiting for owner approval",
+        updatedAt: nowIso,
+        metadata: {
+          dispatchId: row.dispatch_id,
+          expiresAt: new Date(row.expires_at).toISOString(),
+        },
+      }));
+    },
+    listPendingDrafts: (sessionId) => {
+      const rows = ledger.database
+        .query<
+          {
+            draft_id: string;
+            dispatch_id: string;
+            channel: string;
+            recipient_name: string;
+            subject: string | null;
+            expires_at: number;
+          },
+          [string]
+        >(
+          `SELECT draft_id, dispatch_id, channel, recipient_name, subject, expires_at
+           FROM daemon_drafts
+           WHERE session_id = ? AND status = 'pending'
+           ORDER BY seq ASC`,
+        )
+        .all(sessionId);
+      const nowIso = new Date().toISOString();
+      return rows.map((row) => ({
+        draftId: row.draft_id,
+        title: row.subject ?? `Draft to ${row.recipient_name}`,
+        channel: row.channel,
+        recipientName: row.recipient_name,
+        waitingReason: "Waiting for owner approval to send draft",
+        updatedAt: nowIso,
+        metadata: {
+          dispatchId: row.dispatch_id,
+          expiresAt: new Date(row.expires_at).toISOString(),
+        },
+      }));
+    },
+    getNodeReplStatus: (sessionId) => {
+      const status = nodeRepl?.getStatus(sessionId);
+      if (!status?.running) return null;
+      return {
+        running: true,
+        ...(status.activeCallTitle ? { activeCallTitle: status.activeCallTitle } : {}),
+        ...(status.startedAt ? { startedAt: status.startedAt } : {}),
+        updatedAt: status.lastUsedAt ?? status.startedAt ?? new Date().toISOString(),
+        metadata: { pid: status.pid, turnCount: status.turnCount },
+      };
+    },
+  });
+  nodeRepl = new NodeReplWorkerPool({
+    onStatusChange: (status) => workGraph.markDirty(status.sessionId),
+  });
   const brain = brainFromEnvironment(
     process.env,
     ledger.brainTranscripts.transcripts,
@@ -442,6 +617,7 @@ async function startDaemon(
     true,
     allowFireworksPluginRoute,
     onBrainUsage,
+    nodeRepl.available,
   );
   // Any subagent left running from a prior crashed/restarted daemon is marked interrupted;
   // idle/completed subagents survive restart and rehydrate lazily on send_input.
@@ -494,6 +670,7 @@ async function startDaemon(
     stateDirectory: pluginStateDir,
     resolveModel: (agentType) =>
       agentType === "plugin" ? defaultPluginModel : defaultGeneralSubagentModel,
+    onChanged: (voiceSessionId) => workGraph.markDirty(voiceSessionId),
   });
   const hostname = listener.hostname!;
   const port = listener.port!;
@@ -594,6 +771,7 @@ async function startDaemon(
         | "handleAnalysisQuestion"
         | "singleActiveOpenAiSessionId"
         | "broadcastCallCostUpdated"
+        | "foregroundTaskSnapshot"
       >
     | undefined;
   const recordingsDirectory = process.env.OVERSEER_RECORD_CALLS_DIR;
@@ -900,6 +1078,9 @@ async function startDaemon(
     gmailLabelRead,
     codingWorkers,
     brainSubagents,
+    nodeRepl,
+    deferredTools,
+    workGraph,
     plugins: pluginManager,
     onePassword,
     onOnePasswordSettingsChanged: async () => {
@@ -1045,6 +1226,8 @@ async function startDaemon(
           pluginManager.close();
           onePassword.close();
           await pluginMcpPool.close();
+          await nodeRepl.close();
+          workGraph.close();
           // The quiet lane only starts discarding its child; wait for it to settle.
           await closeQuietPrepRoutes();
         } finally {

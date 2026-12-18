@@ -83,6 +83,9 @@ import { WatchRulesBroker } from "./watch-rules.ts";
 import type { ToolIntentJudge } from "@overseer/provider-openai";
 import { CodingApprovals, codingApprovalPrefix } from "./coding-approvals.ts";
 import { brainSubagentToolNames, type BrainSubagentCoordinator } from "./brain-subagents.ts";
+import { TOOL_SEARCH_TOOL_NAME, type DeferredToolRegistry } from "./brain-tool-search.ts";
+import { nodeReplToolNames, type NodeReplWorkerPool } from "./node-repl-worker.ts";
+import type { WorkGraphProjector } from "./work-graph.ts";
 import { PluginManagerError, type PluginManager } from "./plugin-manager.ts";
 import { handleOnePasswordRoute } from "./onepassword-routes.ts";
 import {
@@ -166,6 +169,7 @@ import {
   pluginUninstallRequestSchema,
   callUsageRollupSchema,
   monthlyUsageRollupSchema,
+  workGraphSnapshotSchema,
   type ActionApprovalControlMessage,
   type CallCostUpdatedControlMessage,
   type CallUsageRollup,
@@ -177,6 +181,8 @@ import {
   type OperatorModelChoice,
   type SessionPlanControlMessage,
   type SettingsCapabilities,
+  type WorkGraphChangedControlMessage,
+  type WorkGraphSnapshot,
 } from "@overseer/protocol";
 import {
   createSessionPlanToolBinding,
@@ -318,6 +324,15 @@ export type ControlServiceOptions = {
   codingWorkers?: Pick<ReturnType<typeof createCodingWorkerLane>, "bind" | "afterReset">;
   /** General-purpose Brain subagents + live `list_plugins` connector runtime. */
   brainSubagents?: BrainSubagentCoordinator;
+  /** Privileged local `node_repl` worker pool, bound only to direct owner desktop Brain turns. */
+  nodeRepl?: Pick<
+    NodeReplWorkerPool,
+    "available" | "bind" | "getStatus" | "endTurn" | "closeSession" | "close"
+  >;
+  /** Session-scoped deferred tool loader (`tool_search`). */
+  deferredTools?: DeferredToolRegistry;
+  /** Coalesced live Work Graph projector for `/v1/work-graph`, WS broadcasts, and Analysis Mode. */
+  workGraph?: WorkGraphProjector;
   /** Daemon-owned plugin installation, enablement, permission tier, OAuth, and marketplace API. */
   plugins?: PluginManager;
   /** Dual-auth 1Password secret plane (`@1password/sdk@0.6.0`). */
@@ -2732,6 +2747,51 @@ export function createControlService(options: ControlServiceOptions = {}) {
           return requestFailure(error, "invalid_request", 400);
         }
       }
+      if (url.pathname === "/v1/work-graph" && request.method === "GET") {
+        if (!options.workGraph)
+          return errorResponse("unavailable", "Work graph is unavailable", 503);
+        const sessionId = url.searchParams.get("sessionId")?.trim() ?? "";
+        if (!sessionId)
+          return errorResponse("invalid_request", "Missing sessionId query parameter", 400);
+        if (authenticated.kind === "device") {
+          try {
+            ledger.assertSessionAuthorized(sessionId, authenticated.deviceId);
+          } catch (error) {
+            return requestFailure(error, "forbidden", 403);
+          }
+        }
+        try {
+          return json(workGraphSnapshotSchema.parse(options.workGraph.snapshot(sessionId)));
+        } catch (error) {
+          if (busy(error)) return ledgerBusy();
+          return requestFailure(error, "invalid_request", 400);
+        }
+      }
+      const sessionWorkGraphMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/work-graph$/);
+      if (sessionWorkGraphMatch && request.method === "GET") {
+        if (!options.workGraph)
+          return errorResponse("unavailable", "Work graph is unavailable", 503);
+        let sessionId: string;
+        try {
+          sessionId = decodeURIComponent(sessionWorkGraphMatch[1] ?? "");
+        } catch {
+          return errorResponse("invalid_request", "Invalid session ID", 400);
+        }
+        if (!sessionId) return errorResponse("invalid_request", "Invalid session ID", 400);
+        if (authenticated.kind === "device") {
+          try {
+            ledger.assertSessionAuthorized(sessionId, authenticated.deviceId);
+          } catch (error) {
+            return requestFailure(error, "forbidden", 403);
+          }
+        }
+        try {
+          return json(workGraphSnapshotSchema.parse(options.workGraph.snapshot(sessionId)));
+        } catch (error) {
+          if (busy(error)) return ledgerBusy();
+          return requestFailure(error, "invalid_request", 400);
+        }
+      }
       if (url.pathname === "/v1/plugins" && request.method === "GET") {
         if (!options.plugins) return errorResponse("unavailable", "Plugins are unavailable", 503);
         try {
@@ -3617,6 +3677,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               const current = targetFor(ledger.actionSession(command.sessionId), false)?.socket;
               sendApprovalCards(socket);
               if (current && current !== socket) sendApprovalCards(current);
+              options.workGraph?.markDirty(command.sessionId);
             }
             return;
           }
@@ -3763,6 +3824,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               socket.send(JSON.stringify({ type: "command", commandId, ...result }));
             } finally {
               sendApprovalCards(socket);
+              options.workGraph?.markDirty(command.sessionId);
             }
             return;
           }
@@ -3797,10 +3859,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
               try {
                 void options.codingWorkers?.afterReset(command.sessionId);
                 void options.brainSubagents?.closeForSession(command.sessionId);
+                void options.nodeRepl?.closeSession(command.sessionId);
+                options.deferredTools?.clearSession(command.sessionId);
                 options.desktopAccess?.close(command.sessionId);
                 notifyDecisionWaiters();
                 attachDesktop(socket);
                 options.afterReset?.(command.sessionId);
+                options.workGraph?.markDirty(command.sessionId);
               } catch (error) {
                 try {
                   options.onError?.(error);
@@ -4117,6 +4182,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
           workerLaneToolNames.includes(name) ||
           (brainSubagentToolNames as readonly string[]).includes(name) ||
           (onePasswordToolNames as readonly string[]).includes(name) ||
+          (nodeReplToolNames as readonly string[]).includes(name) ||
+          name === TOOL_SEARCH_TOOL_NAME ||
           name === draftMessageToolName ||
           name === pauseReminderTool.name ||
           name === createReminderTool.name ||
@@ -4139,7 +4206,19 @@ export function createControlService(options: ControlServiceOptions = {}) {
       function refreshCards() {
         const socket = targetFor(ledger.actionSession(sessionId), false)?.socket;
         if (socket) sendApprovalCards(socket);
+        options.workGraph?.markDirty(sessionId);
       }
+      // Privileged local Node REPL worker binds ONLY to direct owner desktop Brain turns,
+      // never to ephemeral Analysis Mode replays, read-only wakes, lookups, or plugin subagents.
+      const nodeReplBinding =
+        !ephemeralReplay && !lookup && desktopBrain && options.nodeRepl?.available
+          ? options.nodeRepl.bind({
+              sessionId,
+              isCurrent: desktopBrainCurrent,
+              caller: { kind: "main-brain" },
+              turnId: () => dispatchId,
+            })
+          : undefined;
       // Plugin subagents bind on typed user turns, live voice calls (explicitly opted in via
       // allowVoicePlugins, never attachment-downgraded turns or generic read-only wakes), and
       // Analysis Mode read-only replay.
@@ -4201,6 +4280,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...(memory?.tools ?? []),
           ...desktopBrainTools.flatMap((group) => group?.tools ?? []),
           ...(subagentBinding?.tools ?? []),
+          ...(nodeReplBinding?.tools ?? []),
           ...(sessionPlanBinding?.tools ?? []),
           ...(portable?.tools ?? []),
         ],
@@ -4348,6 +4428,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
             const result = await subagentBinding.invoke(name, args, call);
             return call.signal?.aborted || !isCurrent() ? denied : result;
           }
+          if (nodeReplBinding?.tools.some((tool) => tool.name === name)) {
+            if (!desktopBrainCurrent()) return denied;
+            const result = await nodeReplBinding.invoke(name, args, call);
+            return call.signal?.aborted || !desktopBrainCurrent() ? denied : result;
+          }
           if (sessionPlanBinding?.tools.some((tool) => tool.name === name)) {
             if (!isCurrent()) return denied;
             const result = await sessionPlanBinding.invoke(name, args, call);
@@ -4380,9 +4465,19 @@ export function createControlService(options: ControlServiceOptions = {}) {
         },
       };
       // A selected lookup is personal, so nothing from its turn is evidence for a procedure.
-      return procedures && !lookup
-        ? bindBrainEvidence(ledger.database, expected, registry, localBrainCurrent)
-        : registry;
+      const finalBinding =
+        procedures && !lookup
+          ? bindBrainEvidence(ledger.database, expected, registry, localBrainCurrent)
+          : registry;
+      return options.deferredTools && !ephemeralReplay && !lookup
+        ? options.deferredTools.wrap(finalBinding, {
+            sessionId,
+            threadGeneration: expected.threadGeneration,
+            ...(portable && {
+              untrustedToolNames: new Set(portable.tools.map((tool) => tool.name)),
+            }),
+          })
+        : finalBinding;
     },
     hasDesktopSnapshotCapability(sessionId: string): boolean {
       const current = ledger.currentSessionConnection(sessionId);
@@ -4556,6 +4651,22 @@ export function createControlService(options: ControlServiceOptions = {}) {
       for (const [socket, data] of clients) {
         if ((socket as any).readyState !== 1) continue;
         if (data.sessionId !== voiceSessionId) continue;
+        try {
+          (socket as any).send(encoded);
+        } catch {
+          // A socket closing concurrently must not interrupt remaining broadcasts.
+        }
+      }
+    },
+    broadcastWorkGraphChanged(sessionId: string, snapshot: WorkGraphSnapshot): void {
+      const encoded = JSON.stringify({
+        type: "WorkGraphChanged",
+        sessionId,
+        snapshot,
+      } satisfies WorkGraphChangedControlMessage);
+      for (const [socket, data] of clients) {
+        if ((socket as any).readyState !== 1) continue;
+        if (data.sessionId !== sessionId) continue;
         try {
           (socket as any).send(encoded);
         } catch {

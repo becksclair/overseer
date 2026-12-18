@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { z } from "zod";
 import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
+import { fitImage } from "./image-fit.ts";
 
 export const NODE_REPL_JS_TOOL_NAME = "js";
 export const NODE_REPL_RESET_TOOL_NAME = "js_reset";
@@ -592,7 +593,10 @@ export class NodeReplWorkerPool {
     ];
   }
 
-  private formatMcpResult(raw: unknown, extraSecrets?: () => Iterable<string>): NodeReplCallData {
+  private async formatMcpResult(
+    raw: unknown,
+    extraSecrets?: () => Iterable<string>,
+  ): Promise<NodeReplCallData> {
     const result = (isPlainRecord(raw) ? raw : {}) as McpToolCallResult;
     const content = Array.isArray(result.content) ? result.content : [];
     const secrets = this.collectSecrets(extraSecrets);
@@ -613,9 +617,27 @@ export class NodeReplWorkerPool {
         const imageMeta = isPlainRecord(rawImageMeta)
           ? (sanitize(rawImageMeta, secrets) as Record<string, unknown>)
           : undefined;
+        let mimeType = item.mimeType;
+        let data = item.data;
+        try {
+          const decoded = Buffer.from(item.data, "base64");
+          if (decoded.byteLength > 0) {
+            const fitted = await fitImage({
+              bytes: decoded,
+              mimeType: item.mimeType,
+              purpose: "mcp_image",
+            });
+            mimeType = fitted.mimeType;
+            if (fitted.resized || fitted.oriented || fitted.fittedBytes !== fitted.originalBytes) {
+              data = Buffer.from(fitted.bytes).toString("base64");
+            }
+          }
+        } catch {
+          // Keep the original emitted image if fitting fails.
+        }
         images.push({
-          mimeType: item.mimeType,
-          data: item.data,
+          mimeType,
+          data,
           ...(imageMeta && { meta: imageMeta }),
         });
       }
@@ -783,7 +805,7 @@ export class NodeReplWorkerPool {
           },
           { timeoutMs: timeoutMs + HOST_TIMEOUT_GRACE_MS, signal: options.signal },
         );
-        const formatted = this.formatMcpResult(raw, options.getSecrets);
+        const formatted = await this.formatMcpResult(raw, options.getSecrets);
         const prevTurns = this.statuses.get(sessionId)?.turnCount ?? 0;
         this.updateStatus(sessionId, {
           activeCallTitle: null,
@@ -831,7 +853,7 @@ export class NodeReplWorkerPool {
           { name: NODE_REPL_RESET_TOOL_NAME, arguments: {} },
           { timeoutMs: this.defaultTimeoutMs, signal: options.signal },
         );
-        const formatted = this.formatMcpResult(raw, options.getSecrets);
+        const formatted = await this.formatMcpResult(raw, options.getSecrets);
         this.updateStatus(sessionId, {
           activeCallTitle: null,
           lastUsedAt: this.now().toISOString(),
@@ -868,7 +890,7 @@ export class NodeReplWorkerPool {
           { name: NODE_REPL_ADD_MODULE_DIR_TOOL_NAME, arguments: { path } },
           { timeoutMs: this.defaultTimeoutMs, signal: options.signal },
         );
-        const formatted = this.formatMcpResult(raw, options.getSecrets);
+        const formatted = await this.formatMcpResult(raw, options.getSecrets);
         this.updateStatus(sessionId, {
           activeCallTitle: null,
           lastUsedAt: this.now().toISOString(),
@@ -910,7 +932,7 @@ export class NodeReplWorkerPool {
         { timeoutMs: this.endTurnTimeoutMs },
       );
 
-      const formatted = this.formatMcpResult(raw);
+      const formatted = await this.formatMcpResult(raw);
       if (formatted.isError) {
         const message = formatted.text || "turn_ended hook failed";
         this.updateStatus(sessionId, { lastError: message });

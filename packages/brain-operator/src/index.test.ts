@@ -13512,4 +13512,162 @@ describe("onUsage, persisted providerSessionId, maxTurns, and 400k compaction", 
     expect(events.at(-1)?.kind).toBe("completed");
     expect(calls).toHaveLength(1);
   });
+
+  test("dynamically activates tools added mid-run via tool_search without tainting untrustedSources", async () => {
+    const keyFile = join(await freshTestDirectory("fw-dyn-tools-"), "key");
+    await writeFile(keyFile, "fw_synthetic\n", { mode: 0o600 });
+    let requestIndex = 0;
+    const seenToolNamesPerTurn: string[][] = [];
+    const pingUntrustedSources: (readonly string[] | undefined)[] = [];
+
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(request) {
+        const body = (await request.json()) as {
+          tools?: Array<{ name?: string; function?: { name?: string } }>;
+        };
+        seenToolNamesPerTurn.push((body.tools ?? []).map((t) => t.name ?? t.function?.name ?? ""));
+        requestIndex += 1;
+        if (requestIndex === 1) {
+          const chunk = {
+            model: "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+            choices: [
+              {
+                index: 0,
+                delta: {
+                  tool_calls: [
+                    {
+                      index: 0,
+                      id: "call_search_1",
+                      type: "function",
+                      function: {
+                        name: "tool_search",
+                        arguments: JSON.stringify({ query: "ping" }),
+                      },
+                    },
+                  ],
+                },
+                finish_reason: "tool_calls",
+              },
+            ],
+          };
+          return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, {
+            headers: { "content-type": "text/event-stream" },
+          });
+        }
+        if (requestIndex === 2) {
+          const chunk = {
+            model: "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+            choices: [
+              {
+                index: 0,
+                delta: {
+                  tool_calls: [
+                    {
+                      index: 0,
+                      id: "call_ping_1",
+                      type: "function",
+                      function: { name: "deferred_ping", arguments: "{}" },
+                    },
+                  ],
+                },
+                finish_reason: "tool_calls",
+              },
+            ],
+          };
+          return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, {
+            headers: { "content-type": "text/event-stream" },
+          });
+        }
+        const chunk = {
+          model: "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+          choices: [{ index: 0, delta: { content: "dynamic-tool-ok" }, finish_reason: "stop" }],
+        };
+        return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, {
+          headers: { "content-type": "text/event-stream" },
+        });
+      },
+    });
+    cleanup.push(() => server.stop(true));
+
+    const manager = new BrainOperatorManager({
+      systemPrompt: "You are a test brain.",
+      fireworksKeyFile: keyFile,
+      fireworksTestBaseUrl: `http://127.0.0.1:${server.port}/v1`,
+      transcripts: memoryTranscripts().store,
+    });
+    cleanup.push(() => void manager.close());
+
+    const operator = await manager.create(
+      "dyn-tool-sess",
+      1,
+      {
+        instanceId: "fireworks",
+        model: "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast",
+        options: [{ id: "reasoningEffort", value: "high" }],
+      },
+      "full-access",
+    );
+    const querySchema = {
+      toJSONSchema: () => ({
+        type: "object",
+        properties: { query: { type: "string" } },
+        required: ["query"],
+        additionalProperties: false,
+      }),
+      safeParse: (v: unknown) => ({ success: true as const, data: v }),
+    } as unknown as OperatorToolBinding["tools"][number]["inputSchema"];
+    const deferredPing = {
+      name: "deferred_ping",
+      description: "Ping deferred tool",
+      inputSchema: emptySchema,
+      validateRawArguments: true as const,
+    };
+    const activeTools: Array<OperatorToolBinding["tools"][number]> = [
+      {
+        name: "tool_search",
+        description: "Find deferred tools",
+        inputSchema: querySchema,
+        validateRawArguments: true as const,
+      },
+    ];
+    const binding: OperatorToolBinding = {
+      tools: activeTools,
+      async invoke(name, _args, call) {
+        if (name === "tool_search") {
+          activeTools.push(deferredPing);
+          return {
+            kind: "result",
+            loaded: [
+              {
+                name: deferredPing.name,
+                description: deferredPing.description,
+                parameters: { type: "object", properties: {}, additionalProperties: false },
+              },
+            ],
+            totalDeferredRemaining: 0,
+          };
+        }
+        if (name === "deferred_ping") {
+          pingUntrustedSources.push(call.untrustedSources);
+          return { kind: "result", ok: true };
+        }
+        return { kind: "denied", reason: "unexpected tool" };
+      },
+    };
+
+    const sub = await subscribe(operator);
+    const admitted = await operator.dispatch(
+      { kind: "prompt", text: "load and run ping", commandId: "dyn-1" },
+      { tools: binding },
+    );
+    expect(admitted.kind).toBe("accepted");
+    const events = await untilTerminal(sub);
+
+    expect(events.at(-1)?.kind).toBe("completed");
+    expect(seenToolNamesPerTurn[0]).toEqual(["tool_search"]);
+    expect(seenToolNamesPerTurn[1]).toEqual(["tool_search", "deferred_ping"]);
+    expect(pingUntrustedSources).toEqual([undefined]);
+  });
 });

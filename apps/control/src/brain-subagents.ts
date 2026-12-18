@@ -139,6 +139,7 @@ export type BrainSubagentCoordinatorOptions = {
   pluginsRoots?: readonly string[];
   resolveModel: (agentType: BrainSubagentType) => OperatorModelSelection;
   onPluginsStateChanged?: () => void;
+  onChanged?: (voiceSessionId: string) => void;
 };
 
 type LiveSubagent = {
@@ -212,6 +213,14 @@ export class BrainSubagentCoordinator {
 
   constructor(options: BrainSubagentCoordinatorOptions) {
     this.#options = options;
+  }
+
+  #notifyChanged(voiceSessionId: string): void {
+    try {
+      this.#options.onChanged?.(voiceSessionId);
+    } catch {
+      // Work graph / observer notifications must never disrupt subagent execution.
+    }
   }
 
   /**
@@ -328,6 +337,27 @@ export class BrainSubagentCoordinator {
     options: { threadGeneration?: number; includeClosed?: boolean; limit?: number } = {},
   ): BrainSubagentRecord[] {
     return this.#options.store.listForSession(voiceSessionId, options);
+  }
+
+  /** Abort any currently running subagent turns for one session without closing the subagents. */
+  async abortActiveForSession(voiceSessionId: string): Promise<number> {
+    const active = [...this.#live.values()].filter(
+      (entry) => entry.voiceSessionId === voiceSessionId && !entry.closing && entry.activeRun,
+    );
+    if (active.length === 0) return 0;
+    await Promise.allSettled(
+      active.map(async (entry) => {
+        await entry.operator
+          .dispatch({
+            kind: "abort",
+            commandId: `subagent-abort-${entry.agentId}-${this.#instanceId}-${++entry.commandSeq}`,
+          })
+          .catch(() => undefined);
+        await entry.activeRun?.catch(() => undefined);
+      }),
+    );
+    this.#notifyChanged(voiceSessionId);
+    return active.length;
   }
 
   /** Close any live subagents belonging to a session (e.g. session reset/delete) or one plugin (disable/uninstall). */
@@ -513,6 +543,7 @@ export class BrainSubagentCoordinator {
           } else if (record.status !== "closed") {
             this.#options.store.updateStatus(record.agentId, "closed");
             this.#options.store.appendEvent(record.agentId, sessionId, "closed", {});
+            this.#notifyChanged(sessionId);
           }
           return {
             kind: "untrusted",
@@ -652,6 +683,7 @@ export class BrainSubagentCoordinator {
         plugins: requestedPlugins,
         model,
       });
+      this.#notifyChanged(sessionId);
 
       let systemPrompt = GENERAL_SUBAGENT_SYSTEM_PROMPT;
       if (agentType === "plugin") {
@@ -670,6 +702,7 @@ export class BrainSubagentCoordinator {
         if (isSpawnInvalidated()) {
           await pluginRuntime.close().catch(() => undefined);
           this.#options.store.updateStatus(agentId, "cancelled");
+          this.#notifyChanged(sessionId);
           return { kind: "denied" as const, reason: "Subagent spawn was cancelled." };
         }
         systemPrompt = pluginRuntime.systemPrompt;
@@ -687,6 +720,7 @@ export class BrainSubagentCoordinator {
         await pluginRuntime?.close().catch(() => undefined);
         await this.#options.brain.discard(operator).catch(() => undefined);
         this.#options.store.updateStatus(agentId, "cancelled");
+        this.#notifyChanged(sessionId);
         return { kind: "denied" as const, reason: "Subagent spawn was cancelled." };
       }
 
@@ -753,6 +787,7 @@ export class BrainSubagentCoordinator {
         if (this.#options.store.get(agentId)) {
           this.#options.store.updateStatus(agentId, "failed", { lastError: safeErr });
           this.#options.store.appendEvent(agentId, sessionId, "failed", { error: safeErr });
+          this.#notifyChanged(sessionId);
         }
         return {
           kind: "denied" as const,
@@ -1067,6 +1102,7 @@ export class BrainSubagentCoordinator {
       };
       this.#options.store.appendEvent(agentId, sessionId, "rehydrated", detail);
       note("subagent.rehydrated", { session: sessionId, agentId, ...detail });
+      this.#notifyChanged(sessionId);
       return live;
     } catch (error) {
       await discard();
@@ -1152,6 +1188,7 @@ export class BrainSubagentCoordinator {
     const abort = new AbortController();
     live.activeAbort = abort;
     this.#options.store.updateStatus(live.agentId, "running", { lastError: null });
+    this.#notifyChanged(live.voiceSessionId);
 
     const commandId = `subagent-${live.agentId}-${this.#instanceId}-${++live.commandSeq}`;
     let run!: Promise<void>;
@@ -1261,6 +1298,7 @@ export class BrainSubagentCoordinator {
         await iterator?.return?.(undefined).catch(() => undefined);
         if (live.activeRun === run) live.activeRun = undefined;
         if (live.activeAbort === abort) live.activeAbort = undefined;
+        this.#notifyChanged(live.voiceSessionId);
       }
     })();
 
@@ -1318,6 +1356,7 @@ export class BrainSubagentCoordinator {
         if (this.#options.store.get(live.agentId)) {
           this.#options.store.updateStatus(live.agentId, "closed");
           this.#options.store.appendEvent(live.agentId, live.voiceSessionId, "closed", {});
+          this.#notifyChanged(live.voiceSessionId);
         }
       } finally {
         if (this.#live.get(live.agentId) === live) {

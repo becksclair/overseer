@@ -84,6 +84,8 @@ type WrapOptions = {
   sessionId: string;
   threadGeneration: number;
   coreTools?: ReadonlySet<string>;
+  /** Tool names whose descriptions/schemas originate from untrusted remote sources (e.g. portable MCP). */
+  untrustedToolNames?: ReadonlySet<string>;
   onToolsLoaded?: (toolNames: string[]) => void;
 };
 
@@ -212,9 +214,10 @@ export class DeferredToolRegistry {
     }
     const loaded = loadedSet;
     const alreadyLoaded = deferred.filter((tool) => loaded.has(tool.name));
-    const activeTools: ToolDefinition[] = [...alwaysOn, ...alreadyLoaded, toolSearchTool];
+    const activeTools: ToolDefinition[] = [...alwaysOn, toolSearchTool, ...alreadyLoaded];
 
     return {
+      ...(binding.getSkillOverride && { getSkillOverride: binding.getSkillOverride }),
       tools: activeTools,
       async invoke(name, args, call) {
         if (name === TOOL_SEARCH_TOOL_NAME) {
@@ -229,19 +232,32 @@ export class DeferredToolRegistry {
             if (definition) newlyLoaded.push(definition);
           }
           if (newlyLoaded.length > 0) {
-            const index = activeTools.indexOf(toolSearchTool);
-            if (index >= 0) activeTools.splice(index, 0, ...newlyLoaded);
-            else activeTools.push(...newlyLoaded);
+            activeTools.push(...newlyLoaded);
             options.onToolsLoaded?.(newlyLoaded.map((tool) => tool.name));
+          }
+          const loadedEntries = matched.map((match) => ({
+            name: match.name,
+            description: match.description,
+            parameters: schemas.get(match.name) ?? {},
+          }));
+          const totalDeferredRemaining = deferred.filter((tool) => !loaded.has(tool.name)).length;
+          if (
+            options.untrustedToolNames &&
+            matched.some((match) => options.untrustedToolNames!.has(match.name))
+          ) {
+            return {
+              kind: "untrusted",
+              source: "portable-mcp",
+              data: {
+                loaded: loadedEntries,
+                totalDeferredRemaining,
+              },
+            };
           }
           return {
             kind: "result",
-            loaded: matched.map((match) => ({
-              name: match.name,
-              description: match.description,
-              parameters: schemas.get(match.name) ?? {},
-            })),
-            totalDeferredRemaining: deferred.filter((tool) => !loaded.has(tool.name)).length,
+            loaded: loadedEntries,
+            totalDeferredRemaining,
           };
         }
         if (coreTools.has(name) || (loaded.has(name) && deferredByName.has(name))) {
