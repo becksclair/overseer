@@ -155,4 +155,22 @@ public class SecureCredentialPluginTest {
         assertFalse(SecureCredentialPlugin.isSafeExternalHttpsUrl("https://auth.heliasar.com/authorize?a=1 b=2"));
         assertFalse(SecureCredentialPlugin.isSafeExternalHttpsUrl("https://auth.heliasar.com/" + "a".repeat(4096)));
     }
+
+    @Test
+    public void validatesConnectorEventSubscriptionPaths() {
+        assertEquals(
+            "/v1/plugins/events/subscriptions/sub_123e4567-e89b.01",
+            SecureCredentialPlugin.subscriptionPath("sub_123e4567-e89b.01", "")
+        );
+        assertNull(SecureCredentialPlugin.subscriptionPath((String) null, ""));
+        assertNull(SecureCredentialPlugin.subscriptionPath("", ""));
+        assertNull(SecureCredentialPlugin.subscriptionPath(" ", ""));
+        assertNull(SecureCredentialPlugin.subscriptionPath(".", ""));
+        assertNull(SecureCredentialPlugin.subscriptionPath("..", ""));
+        assertNull(SecureCredentialPlugin.subscriptionPath("sub/other", ""));
+        assertNull(SecureCredentialPlugin.subscriptionPath("sub?x=1", ""));
+        assertNull(SecureCredentialPlugin.subscriptionPath("sub#frag", ""));
+        assertNull(SecureCredentialPlugin.subscriptionPath("sub with space", ""));
+        assertNull(SecureCredentialPlugin.subscriptionPath("a".repeat(129), ""));
+    }
 }
