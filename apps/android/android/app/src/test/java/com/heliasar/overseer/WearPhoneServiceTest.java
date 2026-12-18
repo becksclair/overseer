@@ -1,5 +1,9 @@
 package com.heliasar.overseer;
 
+import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import org.junit.Test;
@@ -46,5 +50,73 @@ public class WearPhoneServiceTest {
         assertEquals(7, saved.daemonFence().getInt("connectionEpoch"));
         assertFalse(saved.identity().has("connectionEpoch"));
         assertFalse(saved.identity().has("node"));
+    }
+
+    @Test public void packMessagesReplyPaginatesInsteadOfDroppingWhenByteBudgetIsExceeded() throws Exception {
+        JSONArray rows = new JSONArray()
+            .put(new JSONObject().put("id", "m1").put("sequence", 10).put("role", "user")
+                .put("text", "First message with enough text to matter").put("createdAt", "2026-12-18T07:00:00Z"))
+            .put(new JSONObject().put("id", "m2").put("sequence", 15).put("role", "assistant")
+                .put("text", "Second message right in the middle").put("createdAt", "2026-12-18T07:01:00Z"))
+            .put(new JSONObject().put("id", "m3").put("sequence", 22).put("role", "user")
+                .put("text", "Newest message").put("createdAt", "2026-12-18T07:02:00Z"));
+        JSONObject page = new JSONObject()
+            .put("sessionId", "s1")
+            .put("assistantName", "Kate")
+            .put("messages", rows)
+            .put("hasMore", false)
+            .put("nextBeforeSequence", JSONObject.NULL);
+
+        JSONObject packed = WearPhoneService.packMessagesReply(page, 400);
+        assertTrue(packed.toString().getBytes(StandardCharsets.UTF_8).length <= 400);
+        JSONArray kept = packed.getJSONArray("messages");
+        assertEquals(2, kept.length());
+        assertEquals("m2", kept.getJSONObject(0).getString("id"));
+        assertEquals("m3", kept.getJSONObject(1).getString("id"));
+        assertTrue(packed.getBoolean("hasMore"));
+        assertEquals(15, packed.getInt("nextBeforeSequence"));
+    }
+
+    @Test public void packMessagesReplyMarksOversizedSingleMessageExplicitly() throws Exception {
+        String huge = "A".repeat(2000);
+        JSONArray rows = new JSONArray()
+            .put(new JSONObject().put("id", "m1").put("sequence", 9).put("role", "assistant")
+                .put("text", huge).put("createdAt", "2026-12-18T07:00:00Z"));
+        JSONObject page = new JSONObject()
+            .put("sessionId", "s1")
+            .put("assistantName", "Kate")
+            .put("messages", rows)
+            .put("hasMore", false)
+            .put("nextBeforeSequence", JSONObject.NULL);
+
+        JSONObject packed = WearPhoneService.packMessagesReply(page, 320);
+        assertTrue(packed.toString().getBytes(StandardCharsets.UTF_8).length <= 320);
+        JSONObject item = packed.getJSONArray("messages").getJSONObject(0);
+        assertTrue(item.getBoolean("truncated"));
+        assertTrue(item.getString("text").endsWith("… (continued on phone)"));
+    }
+
+    @Test public void liveChatMessageDeduplicatesDisplayedAndCompletedSummaries() throws Exception {
+        Map<String, List<String>> replies = new HashMap<>();
+        JSONObject displayed = new JSONObject()
+            .put("eventId", "e1").put("sequence", 1).put("type", "AssistantTurnFinal")
+            .put("source", "operator").put("taskId", "t1").put("createdAt", "2026-12-18T07:00:00Z")
+            .put("payload", new JSONObject().put("text", "Done").put("displayed", true));
+        assertNull(WearPhoneService.liveChatMessage(displayed, "t1", replies));
+
+        JSONObject dupComplete = new JSONObject()
+            .put("eventId", "e2").put("sequence", 2).put("type", "TaskCompleted")
+            .put("source", "operator").put("taskId", "t1").put("createdAt", "2026-12-18T07:00:01Z")
+            .put("payload", new JSONObject().put("summary", "Done"));
+        assertNull(WearPhoneService.liveChatMessage(dupComplete, "t1", replies));
+
+        JSONObject spoken = new JSONObject()
+            .put("eventId", "e3").put("sequence", 3).put("type", "UserTurnFinal")
+            .put("source", "openai").put("createdAt", "2026-12-18T07:00:02Z")
+            .put("payload", new JSONObject().put("text", "Hello Kate"));
+        JSONObject projected = WearPhoneService.liveChatMessage(spoken, "", replies);
+        assertNotNull(projected);
+        assertEquals("user", projected.getString("role"));
+        assertEquals("Hello Kate", projected.getString("text"));
     }
 }

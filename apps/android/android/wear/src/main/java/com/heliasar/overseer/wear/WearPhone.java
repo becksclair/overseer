@@ -43,6 +43,68 @@ public final class WearPhone {
         }
     }
 
+    public static final class ChatMessage {
+        public final String id;
+        public final int sequence;
+        public final String role;
+        public final String text;
+        public final String createdAt;
+        public final boolean truncated;
+
+        public ChatMessage(String id, int sequence, String role, String text, String createdAt, boolean truncated) {
+            this.id = id;
+            this.sequence = sequence;
+            this.role = role;
+            this.text = text;
+            this.createdAt = createdAt;
+            this.truncated = truncated;
+        }
+
+        public static ChatMessage fromJson(JSONObject json) throws JSONException {
+            String role = json.getString("role");
+            if (!"user".equals(role) && !"assistant".equals(role)) {
+                throw new JSONException("Unsupported chat role: " + role);
+            }
+            return new ChatMessage(
+                json.getString("id"),
+                json.getInt("sequence"),
+                role,
+                json.getString("text"),
+                json.optString("createdAt", ""),
+                json.optBoolean("truncated", false)
+            );
+        }
+
+        public boolean isUser() {
+            return "user".equals(role);
+        }
+    }
+
+    public static final class ChatPage {
+        public final String sessionId;
+        public final String assistantName;
+        public final List<ChatMessage> messages;
+        public final boolean hasMore;
+        public final Integer nextBeforeSequence;
+
+        ChatPage(JSONObject json) throws JSONException {
+            sessionId = json.getString("sessionId");
+            String name = json.optString("assistantName", "Overseer").trim();
+            assistantName = name.isEmpty() ? "Overseer" : name;
+            List<ChatMessage> items = new ArrayList<>();
+            JSONArray entries = json.optJSONArray("messages");
+            if (entries != null) {
+                for (int i = 0; i < entries.length(); i++) {
+                    items.add(ChatMessage.fromJson(entries.getJSONObject(i)));
+                }
+            }
+            messages = Collections.unmodifiableList(items);
+            hasMore = json.optBoolean("hasMore", false);
+            int next = json.isNull("nextBeforeSequence") ? 0 : json.optInt("nextBeforeSequence", 0);
+            nextBeforeSequence = hasMore && next > 0 ? next : null;
+        }
+    }
+
     static class PhoneError extends Exception {
         PhoneError(String reason) { super(reason); }
     }
@@ -68,6 +130,16 @@ public final class WearPhone {
         } catch (JSONException impossible) { throw new IllegalArgumentException(impossible); }
         return request(context.getApplicationContext(), nodeId, WearProtocol.THREADS, body, 20)
             .onSuccessTask(reply -> Tasks.forResult(new ThreadList(nodeId, reply)));
+    }
+
+    public static Task<ChatPage> messages(Context context, String nodeId, String sessionId, Integer beforeSequence) {
+        JSONObject body = new JSONObject();
+        try {
+            body.put("sessionId", sessionId);
+            if (beforeSequence != null && beforeSequence > 0) body.put("beforeSequence", beforeSequence);
+        } catch (JSONException impossible) { throw new IllegalArgumentException(impossible); }
+        return request(context.getApplicationContext(), nodeId, WearProtocol.MESSAGES, body, 20)
+            .onSuccessTask(reply -> Tasks.forResult(new ChatPage(reply)));
     }
 
     static JSONObject identity(String session, String call) {

@@ -21,4 +21,14 @@
     <string name="unmute">Unmute</string>
     <string name="mic_required">Allow microphone access to speak on your watch.</string>
     <string name="app_settings">Open settings</string>
+    <string name="messages">Messages</string>
+    <string name="loading_messages">Loading messages…</string>
+    <string name="no_messages">No messages yet</string>
+    <string name="no_messages_detail">Messages from this conversation will appear here.</string>
+    <string name="load_older_messages">Load older</string>
+    <string name="refresh_messages">Refresh</string>
+    <string name="messages_unavailable">Could not load messages.</string>
+    <string name="you">You</string>
+    <string name="overseer_avatar">Overseer</string>
+    <string name="user_avatar">You</string>
 </resources>

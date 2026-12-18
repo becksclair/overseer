@@ -43,9 +43,12 @@ import {
   deletionOperationSchema,
   SESSION_CATALOG_DEFAULT_LIMIT,
   SESSION_CATALOG_MAX_LIMIT,
+  SESSION_CHAT_MESSAGES_DEFAULT_LIMIT,
+  SESSION_CHAT_MESSAGES_MAX_LIMIT,
   sessionCatalogCursorSchema,
   sessionCatalogPageSchema,
   sessionCatalogStatusSchema,
+  sessionChatMessagesPageSchema,
   lateOutcomeCandidateCreateSchema,
   lateOutcomeCandidateSchema,
   lateOutcomeExplicitRetrievalRequestSchema,
@@ -94,6 +97,7 @@ import {
   type SessionCatalogItem,
   type SessionCatalogPage,
   type SessionCatalogStatus,
+  type SessionChatMessagesPage,
   type WorkerReportSubmission,
   type AndroidEnrollmentExchange,
   type AndroidEnrollmentTicketRequest,
@@ -105,6 +109,7 @@ import {
 import {
   latestSessionOwner,
   pendingTaskRequest as projectPendingTaskRequest,
+  projectSessionChatMessages,
 } from "./ledger-projections.ts";
 import { AndroidEnrollmentLedger } from "./ledger-android-enrollment.ts";
 import { ReminderStore } from "./reminders.ts";
@@ -6877,6 +6882,41 @@ export class Ledger {
       resetThrough: null,
       events: rows.map((row) => parseEventEnvelope(JSON.parse(row.envelope_json))),
     };
+  }
+
+  sessionChatMessages(
+    sessionId: string,
+    options?: { limit?: number; beforeSequence?: number | null },
+  ): SessionChatMessagesPage {
+    const limit = options?.limit ?? SESSION_CHAT_MESSAGES_DEFAULT_LIMIT;
+    if (!Number.isInteger(limit) || limit < 1 || limit > SESSION_CHAT_MESSAGES_MAX_LIMIT)
+      throw new Error(`limit must be between 1 and ${SESSION_CHAT_MESSAGES_MAX_LIMIT}`);
+    const beforeSequence = options?.beforeSequence ?? null;
+    if (beforeSequence !== null && (!Number.isInteger(beforeSequence) || beforeSequence < 1))
+      throw new Error("beforeSequence must be a positive integer");
+
+    this.session(sessionId);
+    const personaRow = this.database
+      .query<{ display_name: string | null }, [string]>(`
+        SELECT json_extract(snapshot_json, '$.displayName') AS display_name
+        FROM session_persona_snapshots
+        WHERE session_id = ?
+        LIMIT 1
+      `)
+      .get(sessionId);
+    const assistantName = personaRow?.display_name?.trim() || "Overseer";
+    const projected = projectSessionChatMessages(this.database, sessionId, beforeSequence);
+    const start = Math.max(0, projected.length - limit);
+    const messages = projected.slice(start);
+    const hasMore = start > 0;
+    const nextBeforeSequence = hasMore ? (messages[0]?.sequence ?? null) : null;
+    return sessionChatMessagesPageSchema.parse({
+      sessionId,
+      assistantName,
+      messages,
+      hasMore,
+      nextBeforeSequence,
+    });
   }
 
   private buildTaskSteerTranscriptTailInside(

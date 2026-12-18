@@ -40,4 +40,29 @@ public class WristCallStateTest {
         assertFalse(analyzing.update(WearCallService.Phase.IDLE, false, false).analysisMode);
         assertFalse(WearCallService.State.idle("").withAnalysisMode(true).analysisMode);
     }
+
+    @Test public void chatPageParsesMessagesAndPaginationMetadata() throws Exception {
+        org.json.JSONArray messages = new org.json.JSONArray()
+            .put(new org.json.JSONObject()
+                .put("id", "m1").put("sequence", 4).put("role", "user")
+                .put("text", "Any updates?").put("createdAt", "2026-12-18T07:00:00Z"))
+            .put(new org.json.JSONObject()
+                .put("id", "m2").put("sequence", 5).put("role", "assistant")
+                .put("text", "All green.").put("createdAt", "2026-12-18T07:00:05Z"));
+        org.json.JSONObject payload = new org.json.JSONObject()
+            .put("sessionId", "thread-1")
+            .put("assistantName", "Kate")
+            .put("messages", messages)
+            .put("hasMore", true)
+            .put("nextBeforeSequence", 4);
+
+        WearPhone.ChatPage page = new WearPhone.ChatPage(payload);
+        assertEquals("thread-1", page.sessionId);
+        assertEquals("Kate", page.assistantName);
+        assertEquals(2, page.messages.size());
+        assertTrue(page.messages.get(0).isUser());
+        assertFalse(page.messages.get(1).isUser());
+        assertTrue(page.hasMore);
+        assertEquals(Integer.valueOf(4), page.nextBeforeSequence);
+    }
 }

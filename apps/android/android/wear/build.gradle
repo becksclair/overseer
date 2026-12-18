@@ -15,6 +15,7 @@ android {
         targetSdk rootProject.ext.targetSdkVersion
         versionCode 1
         versionName "1.0"
+        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
     }
     buildTypes.debug.applicationIdSuffix = ".dev"
     buildFeatures {
@@ -41,4 +42,9 @@ dependencies {
     implementation rootProject.ext.wearDataLayer
     testImplementation "junit:junit:$junitVersion"
     testImplementation 'org.json:json:20260814'
+    androidTestImplementation platform('androidx.compose:compose-bom:2026.06.01')
+    androidTestImplementation 'androidx.compose.ui:ui-test-junit4'
+    androidTestImplementation "androidx.test.ext:junit:$androidxJunitVersion"
+    androidTestImplementation "androidx.test.espresso:espresso-core:$androidxEspressoCoreVersion"
+    debugImplementation 'androidx.compose.ui:ui-test-manifest'
 }

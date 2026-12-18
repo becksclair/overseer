@@ -1352,6 +1352,49 @@ export type SessionCatalogPage = z.infer<typeof sessionCatalogPageSchema>;
 export type SessionCatalogStatus = z.infer<typeof sessionCatalogStatusSchema>;
 export type SessionDeletionStatus = z.infer<typeof sessionDeletionStatusSchema>;
 
+export const SESSION_CHAT_MESSAGES_DEFAULT_LIMIT = 40;
+export const SESSION_CHAT_MESSAGES_MAX_LIMIT = 100;
+
+export const sessionChatMessageRoleSchema = z.enum(["user", "assistant"]);
+
+export const sessionChatMessageSchema = z
+  .object({
+    id: z.string().min(1),
+    sequence: z.number().int().positive(),
+    role: sessionChatMessageRoleSchema,
+    text: z.string().min(1),
+    createdAt: z.string().datetime(),
+  })
+  .strict();
+
+export const sessionChatMessagesPageSchema = z
+  .object({
+    sessionId: z.string().min(1),
+    assistantName: z.string().min(1),
+    messages: z.array(sessionChatMessageSchema),
+    hasMore: z.boolean(),
+    nextBeforeSequence: z.number().int().positive().nullable(),
+  })
+  .strict()
+  .superRefine((value, context) => {
+    if (value.hasMore !== (value.nextBeforeSequence !== null))
+      context.addIssue({
+        code: "custom",
+        message: "hasMore must match nextBeforeSequence presence",
+        path: ["hasMore"],
+      });
+    if (value.hasMore && value.messages.length === 0)
+      context.addIssue({
+        code: "custom",
+        message: "hasMore requires at least one message",
+        path: ["hasMore"],
+      });
+  });
+
+export type SessionChatMessageRole = z.infer<typeof sessionChatMessageRoleSchema>;
+export type SessionChatMessage = z.infer<typeof sessionChatMessageSchema>;
+export type SessionChatMessagesPage = z.infer<typeof sessionChatMessagesPageSchema>;
+
 export const MAX_ATTACHMENT_FILES = 5;
 export const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 export const MAX_ATTACHMENT_TOTAL_BYTES = 20 * 1024 * 1024;
