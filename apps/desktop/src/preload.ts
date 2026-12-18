@@ -112,6 +112,8 @@ contextBridge.exposeInMainWorld("overseer", {
     learningStatus: () => ipcRenderer.invoke("learning-status"),
     camera: () => ipcRenderer.invoke("settings-camera-get"),
     updateCamera: (body: unknown) => ipcRenderer.invoke("settings-camera-put", body),
+    phoneLine: () => ipcRenderer.invoke("settings-phone-line-get"),
+    updatePhoneLine: (body: unknown) => ipcRenderer.invoke("settings-phone-line-put", body),
   },
   devices: {
     issueEnrollment: () => ipcRenderer.invoke("devices-enrollment-qr"),

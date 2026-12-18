@@ -288,6 +288,100 @@ summary {
   font-size: 0.75rem;
   font-weight: 500;
 }
+.phone-line-card {
+  display: grid;
+  gap: 0.5rem;
+  margin-top: 1rem;
+  padding: 0.85rem;
+  border: 1px solid var(--t3-border);
+  border-radius: 0.9rem;
+  background: var(--t3-grouped-card, var(--t3-card));
+}
+.phone-line-card h3 {
+  margin: 0;
+  color: var(--t3-foreground);
+  font-size: 0.9rem;
+  font-weight: 600;
+}
+.phone-line-field-group {
+  display: grid;
+  gap: 0.35rem;
+}
+.phone-line-field-label {
+  font-size: 0.75rem;
+  font-weight: 500;
+  color: var(--t3-foreground);
+}
+.phone-number-list {
+  display: grid;
+  gap: 0.35rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.phone-number-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.35rem 0.55rem;
+  border: 1px solid var(--t3-border);
+  border-radius: var(--radius-control);
+  background: var(--t3-card);
+  color: var(--t3-foreground);
+  font-size: 0.78rem;
+}
+.phone-number-item--empty {
+  color: var(--t3-foreground-secondary);
+}
+.phone-number-item button {
+  width: auto;
+  min-height: 1.85rem;
+  padding: 0.2rem 0.6rem;
+}
+.phone-number-add,
+.phone-passphrase-row {
+  display: flex;
+  gap: 0.45rem;
+  align-items: stretch;
+}
+.phone-number-add input,
+.phone-passphrase-row input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.phone-number-add button,
+.phone-passphrase-row button {
+  width: auto;
+  flex: 0 0 auto;
+}
+.phone-line-toggle {
+  display: flex !important;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem;
+  padding: 0.55rem 0.7rem;
+  border: 1px solid color-mix(in srgb, var(--t3-primary) 34%, var(--t3-border));
+  border-radius: var(--radius-control);
+  background: color-mix(in srgb, var(--t3-primary) 10%, var(--t3-card));
+  color: var(--t3-foreground);
+}
+.phone-line-toggle input[type="checkbox"] {
+  width: auto;
+  min-height: auto;
+  flex: 0 0 auto;
+  accent-color: var(--t3-primary);
+}
+#phone-line-settings-result {
+  display: block;
+  min-height: 1.1rem;
+  margin: 0.35rem 0 0.75rem;
+  font-size: 0.75rem;
+  color: var(--t3-foreground-secondary);
+}
+#phone-line-settings-result[data-error="true"] {
+  color: var(--t3-danger-foreground);
+}
 [hidden] {
   display: none !important;
 }

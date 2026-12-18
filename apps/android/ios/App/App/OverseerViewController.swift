@@ -141,7 +141,8 @@ final class DevicePlugin: CAPPlugin, CAPBridgedPlugin {
     "getSessionCatalogStatus", "getSessionCatalogPage", "getSessionCatalogItem",
     "previewHistoryDeletion", "retryHistoryDeletion", "getOperatorModel", "setOperatorModel",
     "getSessionPlan", "replaceSessionPlan", "patchSessionPlanItem",
-    "getSettingsCapabilities", "getDefaultSettings", "patchDefaultSettings", "getReminders",
+    "getSettingsCapabilities", "getDefaultSettings", "patchDefaultSettings",
+    "getPhoneLineSettings", "putPhoneLineSettings", "getReminders",
     "ackReminderItem", "resumeReminder", "createOpenAiCall", "endOpenAiCall",
     "createGeminiEphemeralToken", "uploadChatAttachment",
     "listPlugins", "installPlugin", "uninstallPlugin", "setPluginEnabled", "setPluginPermission",
@@ -331,6 +332,8 @@ final class DevicePlugin: CAPPlugin, CAPBridgedPlugin {
   @objc func getSettingsCapabilities(_ call: CAPPluginCall) { execute(call) }
   @objc func getDefaultSettings(_ call: CAPPluginCall) { execute(call) }
   @objc func patchDefaultSettings(_ call: CAPPluginCall) { execute(call) }
+  @objc func getPhoneLineSettings(_ call: CAPPluginCall) { execute(call) }
+  @objc func putPhoneLineSettings(_ call: CAPPluginCall) { execute(call) }
   @objc func getReminders(_ call: CAPPluginCall) { execute(call) }
   @objc func ackReminderItem(_ call: CAPPluginCall) { execute(call) }
   @objc func resumeReminder(_ call: CAPPluginCall) { execute(call) }
