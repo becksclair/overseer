@@ -1990,4 +1990,61 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
 
     gateway.closeCall("sess-bb");
   });
+
+  test("sends immediate silent thinking cues on Analysis Mode delegations and pending exit phrases without releasing them or cutting off forget", async () => {
+    const ctx = await setupAnalysisCall({
+      timing: {
+        userTurnGapMs: 400,
+        analysisPhraseGapMs: 80,
+        analysisQuestionGapMs: 120,
+        assistantTurnGapMs: 30,
+      },
+    });
+    ctx.gateway.setAnalysisMode("sess-analysis", true, { source: "ui" });
+    ctx.socket.sent.length = 0;
+
+    ctx.emitUserDelta("Why did you say that earlier?");
+    ctx.socket.emit({
+      type: "session.delegation.created",
+      event_id: "ev-del-silent-1",
+      delegation: { id: "del-silent-1", type: "delegation", target: "client" },
+    });
+    const immediateThinking = ctx.socket.sent.filter(
+      (msg) => msg.type === "session.thinking.append",
+    );
+    expect(immediateThinking).toHaveLength(1);
+    expect(immediateThinking[0]?.delegation_id).toBe("del-silent-1");
+
+    await Bun.sleep(200);
+    const readoutCommentary = ctx.socket.sent.filter(
+      (msg) => msg.type === "session.commentary.append" && msg.delegation_id === "del-silent-1",
+    );
+    expect(readoutCommentary).toHaveLength(1);
+    expect(String(readoutCommentary[0]?.content)).toContain("<<<analysis");
+
+    ctx.socket.sent.length = 0;
+    ctx.emitUserDelta("Kate, exit analysis mode");
+    const exitThinking = ctx.socket.sent.filter((msg) => msg.type === "session.thinking.append");
+    expect(exitThinking).toHaveLength(1);
+    expect(ctx.gateway.isAnalysisMode("sess-analysis")).toBe(true);
+
+    ctx.emitUserDelta(" and forget this");
+    ctx.emitSpeechStopped();
+    await Bun.sleep(150);
+    expect(ctx.gateway.isAnalysisMode("sess-analysis")).toBe(false);
+    expect(ctx.modeChanges.at(-1)).toMatchObject({ active: false, forget: true, source: "voice" });
+
+    ctx.gateway.setAnalysisMode("sess-analysis", true, { source: "ui" });
+    ctx.socket.sent.length = 0;
+    ctx.socket.emit({
+      type: "session.delegation.created",
+      event_id: "ev-del-orphan-silent",
+      delegation: { id: "del-orphan-silent", type: "delegation", target: "client" },
+    });
+    ctx.emitUserDelta("What tools do you have?");
+    const orphanThinking = ctx.socket.sent.filter((msg) => msg.type === "session.thinking.append");
+    expect(orphanThinking).toHaveLength(1);
+    expect(orphanThinking[0]?.delegation_id).toBe("del-orphan-silent");
+    ctx.gateway.closeCall("sess-analysis");
+  });
 });

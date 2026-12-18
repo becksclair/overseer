@@ -22,6 +22,8 @@ import {
 } from "../apps/control/src/phone-selftest-fixture.ts";
 import {
   analyzeRecording,
+  concatStereoWavs,
+  countExpectedRecordingSegments,
   DEFAULT_PARTNER_VOICES,
   fromLocalDriver,
   mixToMono,
@@ -31,6 +33,7 @@ import {
   pocketVoice,
   redactSecretFromReport,
   resolveOutboundBrief,
+  sortRecordingSegmentPaths,
   trimPauses,
 } from "./voice-selftest.ts";
 
@@ -121,6 +124,47 @@ test("cuts long pauses short and leaves speech and short pauses alone", () => {
   expect((tight.byteLength - 44) / 48).toBe(6_000 - 3_000 + 700);
   expect(speechMs(tight)).toBe(speechMs(mono));
   expect(new DataView(tight.buffer).getUint32(40, true)).toBe(tight.byteLength - 44);
+});
+
+test("sorts and concatenates multi-segment hot-swapped stereo WAV recordings chronologically", () => {
+  expect(
+    sortRecordingSegmentPaths([
+      "desktop-abc-1797581887336.wav",
+      "b-unnumbered.wav",
+      "desktop-abc-1797581827066.wav",
+      "a-unnumbered.wav",
+      "desktop-abc-1797581865644.wav",
+    ]),
+  ).toEqual([
+    "desktop-abc-1797581827066.wav",
+    "desktop-abc-1797581865644.wav",
+    "desktop-abc-1797581887336.wav",
+    "a-unnumbered.wav",
+    "b-unnumbered.wav",
+  ]);
+  expect(
+    countExpectedRecordingSegments([
+      { type: "session.started" },
+      { type: "session.output_transcript.delta" },
+      { type: "session.started" },
+      { type: "session.started" },
+    ]),
+  ).toBe(3);
+  expect(countExpectedRecordingSegments([])).toBe(1);
+
+  const seg1 = recording(1_000, [[100, 400]], [[500, 800]]);
+  const seg2 = recording(1_500, [[200, 600]], [[900, 1_300]]);
+  const stitched = concatStereoWavs([seg1, seg2], 240);
+  const analysis = analyzeRecording(stitched);
+  expect(analysis.durationMs).toBe(2_740);
+  expect(analysis.user).toEqual([
+    { startMs: 100, endMs: 400 },
+    { startMs: 1_440, endMs: 1_840 },
+  ]);
+  expect(analysis.assistant).toEqual([
+    { startMs: 500, endMs: 800 },
+    { startMs: 2_140, endMs: 2_540 },
+  ]);
 });
 
 const request = (headers: Record<string, string>) =>
