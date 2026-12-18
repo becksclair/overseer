@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
+import { Ledger, SCHEMA_VERSION } from "./ledger.ts";
 import { priceLlmUsage, priceVoiceUsage, PRICING_VERSION } from "./usage-pricing.ts";
-import { migrateUsageLedger, UsageStore } from "./usage-store.ts";
+import { migrateUsageLedger, resolveUsageVoiceSessionId, UsageStore } from "./usage-store.ts";
 
 function withStore() {
   const database = new Database(":memory:");
@@ -535,4 +536,51 @@ test("clamps negative and NaN token counts to zero", () => {
     outputTokens: Number.NaN,
   });
   expect(priced.costUsd).toBe(0);
+});
+
+test("prices seconds-only voice ticks as active seconds and resolves Brain thread session IDs", () => {
+  using ctx = withStore();
+  const row = ctx.store.upsertVoiceUsage({
+    voiceSessionId: "vs-seconds-only",
+    providerSessionId: "eng-1",
+    seconds: 60,
+    firstSeenAt: "2026-12-15T10:00:00.000Z",
+    updatedAt: "2026-12-15T10:01:00.000Z",
+  });
+  expect(row.activeSeconds).toBe(60);
+  expect(row.pausedSeconds).toBe(0);
+  expect(row.costUsd).toBe(0.05);
+
+  expect(resolveUsageVoiceSessionId("sess-123/2")).toBe("sess-123");
+  expect(
+    resolveUsageVoiceSessionId("subagent:ag_42", (id) => (id === "ag_42" ? "sess-sub" : null)),
+  ).toBe("sess-sub");
+  expect(resolveUsageVoiceSessionId("ephemeral:analysis-sess-abc-3")).toBe("sess-abc");
+  expect(resolveUsageVoiceSessionId("ephemeral:quiet-prep-uuid")).toBeNull();
+  expect(resolveUsageVoiceSessionId("routine:learning/1")).toBeNull();
+});
+
+test("Ledger migrates to Schema v61 and exposes usage store", () => {
+  const ledger = new Ledger(":memory:");
+  try {
+    expect(SCHEMA_VERSION).toBe(61);
+    const version = ledger.database
+      .query<{ user_version: number }, []>("PRAGMA user_version")
+      .get()?.user_version;
+    expect(version).toBe(61);
+    const event = ledger.usage.recordLlmUsage({
+      voiceSessionId: "sess-1",
+      surface: "brain",
+      provider: "fireworks",
+      model: "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast",
+      inputTokens: 100_000,
+      cachedInputTokens: 50_000,
+      outputTokens: 10_000,
+      createdAt: "2026-12-16T12:00:00.000Z",
+    });
+    expect(event.costUsd).toBe(0.0763);
+    expect(ledger.usage.callRollup("sess-1").llmCostUsd).toBe(0.0763);
+  } finally {
+    ledger.close();
+  }
 });

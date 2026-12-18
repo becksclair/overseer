@@ -1,59 +1,7 @@
+import type { MonthlyUsageRollup } from "@overseer/protocol";
 import { ChevronLeft, RefreshCw } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Button } from "./button.tsx";
-
-type BillingMode = "api" | "subscription";
-
-type SurfaceUsageSummary = {
-  costUsd: number;
-  calls: number;
-  inputTokens: number;
-  cachedInputTokens: number;
-  outputTokens: number;
-  reasoningTokens: number;
-  totalTokens: number;
-  subscriptionTokens: number;
-};
-
-type MonthlyBrainSurfaceSummary = SurfaceUsageSummary & {
-  compactionCostUsd: number;
-};
-
-type ProviderModelUsageSummary = {
-  provider: string;
-  model: string;
-  billingMode: BillingMode;
-  calls: number;
-  inputTokens: number;
-  cachedInputTokens: number;
-  outputTokens: number;
-  totalTokens: number;
-  costUsd: number;
-};
-
-type MonthlyUsageRollup = {
-  month: string;
-  pricingVersion: string;
-  totalCostUsd: number;
-  apiCostUsd: number;
-  voiceCostUsd: number;
-  llmCostUsd: number;
-  totalTokens: number;
-  cachedInputTokens: number;
-  subscriptionTokens: number;
-  voiceActiveSeconds: number;
-  voicePausedSeconds: number;
-  callCount: number;
-  surfaces: {
-    voice: SurfaceUsageSummary;
-    brain: MonthlyBrainSurfaceSummary;
-    subagents: SurfaceUsageSummary;
-    routines: SurfaceUsageSummary;
-  };
-  detailedSurfaces: Record<string, SurfaceUsageSummary>;
-  byProviderModel: ProviderModelUsageSummary[];
-  availableMonths: string[];
-};
 
 export type UsagePanelApi = {
   getMonthly(month?: string): Promise<MonthlyUsageRollup>;
@@ -91,10 +39,14 @@ function currentMonth(): string {
   return new Date().toISOString().slice(0, 7);
 }
 
-function cacheHitRate(summary: SurfaceUsageSummary): string {
-  if (summary.inputTokens <= 0) return "0% cache";
-  const rate = Math.min(1, Math.max(0, summary.cachedInputTokens / summary.inputTokens));
-  return `${Math.round(rate * 100)}% cache`;
+function cacheHitRate(uncachedInputTokens: number, cachedInputTokens: number): string {
+  const uncached =
+    Number.isFinite(uncachedInputTokens) && uncachedInputTokens > 0 ? uncachedInputTokens : 0;
+  const cached =
+    Number.isFinite(cachedInputTokens) && cachedInputTokens > 0 ? cachedInputTokens : 0;
+  const totalPromptTokens = uncached + cached;
+  if (totalPromptTokens <= 0) return "0% cache";
+  return `${Math.round((cached / totalPromptTokens) * 100)}% cache`;
 }
 
 export function UsagePanel({ active, onBack, api, initialSnapshot, className }: UsagePanelProps) {
@@ -259,8 +211,13 @@ export function UsagePanel({ active, onBack, api, initialSnapshot, className }: 
                     {formatUsd(snapshot.llmCostUsd)}
                   </strong>
                   <span className="usage-summary-card__sub">
-                    {formatTokens(snapshot.surfaces.brain.totalTokens)} ·{" "}
-                    {cacheHitRate(snapshot.surfaces.brain)}
+                    {formatTokens(snapshot.totalTokens)} ·{" "}
+                    {cacheHitRate(
+                      snapshot.surfaces.brain.inputTokens +
+                        snapshot.surfaces.subagents.inputTokens +
+                        snapshot.surfaces.routines.inputTokens,
+                      snapshot.cachedInputTokens,
+                    )}
                   </span>
                 </article>
 

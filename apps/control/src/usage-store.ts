@@ -343,6 +343,21 @@ function normalizeMonth(month: string): { start: string; end: string } {
   return { start: startDate.toISOString(), end: endDate.toISOString() };
 }
 
+/** Resolve the owning voice session ID from a Brain thread ID, or null for non-call work. */
+export function resolveUsageVoiceSessionId(
+  threadId: string,
+  lookupSubagentSession?: (agentId: string) => string | null | undefined,
+): string | null {
+  if (threadId.startsWith("subagent:")) {
+    const agentId = threadId.slice("subagent:".length);
+    return agentId ? (lookupSubagentSession?.(agentId) ?? null) : null;
+  }
+  const analysis = /^ephemeral:analysis-(.+)-\d+$/u.exec(threadId);
+  if (analysis?.[1]) return analysis[1];
+  const foreground = /^(?!routine:|ephemeral:|subagent:)(.+)\/\d+$/u.exec(threadId);
+  return foreground?.[1] ?? null;
+}
+
 export class UsageStore {
   constructor(private readonly database: Database) {}
 
@@ -408,8 +423,13 @@ export class UsageStore {
 
   upsertVoiceUsage(input: UpsertVoiceUsageInput): VoiceCallUsageRecord {
     const now = new Date().toISOString();
-    const suppliedActive = clampSeconds(input.activeSeconds);
     const suppliedPaused = clampSeconds(input.pausedSeconds);
+    const suppliedActive =
+      input.activeSeconds !== undefined
+        ? clampSeconds(input.activeSeconds)
+        : input.pausedSeconds === undefined && input.seconds !== undefined
+          ? clampSeconds(input.seconds)
+          : 0;
     const suppliedSeconds = clampSeconds(
       input.seconds !== undefined && Number.isFinite(input.seconds)
         ? input.seconds

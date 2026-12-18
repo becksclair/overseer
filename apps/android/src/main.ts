@@ -1,6 +1,7 @@
 import { Capacitor, registerPlugin, type PluginListenerHandle } from "@capacitor/core";
 import {
   actionApprovalControlMessageSchema,
+  callCostUpdatedControlMessageSchema,
   draftCardControlMessageSchema,
   isDaemonApprovalId,
   SpokenFarewell,
@@ -1867,6 +1868,11 @@ async function onControlMessage(raw: string) {
   if (message.type === "session.plan") {
     const parsed = sessionPlanControlMessageSchema.parse(message);
     planChecklist.updatePlan(parsed.sessionId, parsed.plan);
+    return;
+  }
+  if (message.type === "CallCostUpdated") {
+    const parsed = callCostUpdatedControlMessageSchema.parse(message);
+    document.dispatchEvent(new CustomEvent("overseer-usage-updated", { detail: parsed }));
     return;
   }
   if (message.type === "event") {

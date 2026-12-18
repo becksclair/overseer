@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { CallUsageRollup, MonthlyUsageRollup } from "@overseer/protocol";
 import { describeComputerObservation, type OperatorToolBinding } from "@overseer/operator-contract";
 import { z } from "zod";
 import type { AffectTraceRing } from "./analysis-affect-trace.ts";
@@ -10,9 +11,9 @@ import { mutatingSubagentToolNames } from "./brain-subagents.ts";
 
 export const ANALYSIS_BRAIN_SYSTEM_PROMPT = [
   "You are the Ephemeral Analysis Brain: a clinical, deadpan diagnostic readout in the style of a Westworld host diagnostic.",
-  "Ground every claim strictly in tool outputs from inspect_flight_recorder, inspect_affect_history, inspect_spatial_history, inspect_subagents, inspect_session_state, and replay_tool. Never guess, extrapolate, or invent tool names, probabilities, timestamps, or error codes.",
+  "Ground every claim strictly in tool outputs from inspect_flight_recorder, inspect_affect_history, inspect_spatial_history, inspect_subagents, inspect_usage_cost, inspect_session_state, and replay_tool. Never guess, extrapolate, or invent tool names, probabilities, timestamps, costs, or error codes.",
   "If telemetry is absent or was cleared, say so plainly.",
-  "Format every answer for spoken deadpan voice delivery: short plain clinical sentences under 90 words, never raw JSON, curly braces, escaped quotes, or markdown tables. State exact tool names, error codes, timestamps or ages, probabilities, and suppression reasons directly in plain spoken English. No banter, no hedging, and no roleplay fluff.",
+  "Format every answer for spoken deadpan voice delivery: short plain clinical sentences under 90 words, never raw JSON, curly braces, escaped quotes, or markdown tables. State exact tool names, error codes, timestamps or ages, probabilities, costs, and suppression reasons directly in plain spoken English. No banter, no hedging, and no roleplay fluff.",
   "Never claim a tool succeeded unless replay_tool returned an observed result. Never attempt memory or Hindsight writes.",
 ].join("\n");
 
@@ -50,6 +51,16 @@ export type AnalysisSessionStateSnapshot = {
       status: string;
     }[];
   };
+  callCost?: {
+    totalCostUsd: number;
+    voiceCostUsd: number;
+    llmCostUsd: number;
+    voiceActiveSeconds: number;
+    voicePausedSeconds: number;
+    totalTokens: number;
+    cachedInputTokens: number;
+    subscriptionTokens: number;
+  };
   availableReplayTools: string[];
 };
 
@@ -72,12 +83,18 @@ export type SubagentsInspector = {
   ): unknown;
 };
 
+export type UsageCostInspector = {
+  callRollup(sessionId: string): CallUsageRollup;
+  monthlyRollup(month: string): MonthlyUsageRollup;
+};
+
 export type AnalysisToolDeps = {
   sessionId: string;
   flightRecorder?: FlightRecorderReader;
   affectTrace?: Pick<AffectTraceRing, "query">;
   spatialTrace?: Pick<SpatialTraceRing, "query">;
   subagents?: SubagentsInspector;
+  usage?: UsageCostInspector;
   getSessionState: () => AnalysisSessionStateSnapshot | Promise<AnalysisSessionStateSnapshot>;
   /** Returns the active session's real bound toolset (which enforces desktop-access, daemon-tool-policy, approvals, ownership). */
   getSessionToolBinding?: () =>
@@ -117,6 +134,12 @@ const spatialHistoryArgs = z.strictObject({
   limit: z.number().int().min(1).max(60).optional(),
 });
 const sessionStateArgs = z.strictObject({});
+const usageCostArgs = z.strictObject({
+  month: z
+    .string()
+    .regex(/^\d{4}-(0[1-9]|1[0-2])$/)
+    .optional(),
+});
 const replayArgs = z.strictObject({
   toolName: z.string().min(1).max(128),
   arguments: z.record(z.string(), z.unknown()).optional(),
@@ -151,6 +174,13 @@ const inspectSubagentsTool = {
   inputSchema: inspectSubagentsArgs,
   validateRawArguments: true as const,
 };
+const inspectUsageCostTool = {
+  name: "inspect_usage_cost",
+  description:
+    "Read the exact current-call and monthly usage and cost ledger breakdown (voice active/standby seconds, API LLM spend, cached/subscription tokens, compaction cost, and per-model totals).",
+  inputSchema: usageCostArgs,
+  validateRawArguments: true as const,
+};
 const inspectSessionStateTool = {
   name: "inspect_session_state",
   description:
@@ -171,6 +201,7 @@ const analysisToolNames = new Set([
   inspectAffectHistoryTool.name,
   inspectSpatialHistoryTool.name,
   inspectSubagentsTool.name,
+  inspectUsageCostTool.name,
   inspectSessionStateTool.name,
   replayTool.name,
 ]);
@@ -370,6 +401,7 @@ export function createAnalysisToolBinding(deps: AnalysisToolDeps): OperatorToolB
       inspectAffectHistoryTool,
       inspectSpatialHistoryTool,
       inspectSubagentsTool,
+      inspectUsageCostTool,
       inspectSessionStateTool,
       replayTool,
     ],
@@ -463,6 +495,27 @@ export function createAnalysisToolBinding(deps: AnalysisToolDeps): OperatorToolB
           },
           secrets(),
         );
+      }
+
+      if (name === inspectUsageCostTool.name) {
+        const parsed = usageCostArgs.safeParse(rawArgs);
+        if (!parsed.success)
+          return denied("INVALID_ARGUMENTS", invalidArguments(name, parsed.error));
+        if (!deps.usage) {
+          return {
+            sessionId: deps.sessionId,
+            available: false,
+            reason: "Usage and cost telemetry is not configured for this daemon.",
+          };
+        }
+        const month =
+          parsed.data.month ?? new Date(deps.now?.() ?? Date.now()).toISOString().slice(0, 7);
+        return {
+          sessionId: deps.sessionId,
+          available: true,
+          call: deps.usage.callRollup(deps.sessionId),
+          monthly: deps.usage.monthlyRollup(month),
+        };
       }
 
       if (name === inspectSessionStateTool.name) {

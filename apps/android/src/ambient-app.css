@@ -700,12 +700,14 @@ button:active:not(:disabled) {
 
 #sessions-panel:not([hidden]),
 #settings-panel:not([hidden]),
-.plugins-panel {
+.plugins-panel,
+.usage-panel {
   display: none;
 }
 :root[data-panel="sessions"] #sessions-panel:not([hidden]),
 :root[data-panel="settings"] #settings-panel:not([hidden]),
-:root[data-panel="plugins"] .plugins-panel {
+:root[data-panel="plugins"] .plugins-panel,
+:root[data-panel="usage"] .usage-panel {
   position: fixed;
   inset: calc(var(--titlebar-height) + 0.75rem) 1rem
     calc(min(6rem, 17dvh) + env(safe-area-inset-bottom));

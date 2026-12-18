@@ -124,6 +124,7 @@ import { migrateWatchRules } from "./watch-rule-store.ts";
 import { migrateCodingWorkerJobs, migrateStockCodingJobs } from "./worker-jobs.ts";
 import { migratePortableMcpGrants } from "./portable-mcp-grants.ts";
 import { BrainSubagentStore, migrateBrainSubagents } from "./brain-subagent-store.ts";
+import { migrateUsageLedger, UsageStore } from "./usage-store.ts";
 import { migratePluginStateStore, PluginStateStore } from "./plugin-state-store.ts";
 import {
   isDaemonApprovalId,
@@ -876,6 +877,7 @@ export class Ledger {
   readonly routineTranscripts: RoutineTranscriptStore;
   readonly plugins: PluginStateStore;
   readonly subagents: BrainSubagentStore;
+  readonly usage: UsageStore;
   /** The driver new generations are created on (OVERSEER_OPERATOR_DRIVER). */
   operatorDriver: OperatorDriverName = "brain";
 
@@ -901,6 +903,7 @@ export class Ledger {
     );
     this.plugins = new PluginStateStore(this.database);
     this.subagents = new BrainSubagentStore(this.database);
+    this.usage = new UsageStore(this.database);
     this.configure();
     this.migrate();
     this.assertPersonaRevisions();
@@ -1211,6 +1214,11 @@ export class Ledger {
       this.transaction(() => {
         migrateBrainSubagents(this.database);
         this.database.exec("PRAGMA user_version = 60");
+      });
+    if (version < 61)
+      this.transaction(() => {
+        migrateUsageLedger(this.database);
+        this.database.exec("PRAGMA user_version = 61");
       });
   }
 

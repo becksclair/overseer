@@ -145,6 +145,9 @@ contextBridge.exposeInMainWorld("overseer", {
     update: (body: unknown) => ipcRenderer.invoke("onepassword-put", body),
     testConnection: () => ipcRenderer.invoke("onepassword-test"),
   },
+  usage: {
+    monthly: (month?: string) => ipcRenderer.invoke("usage-monthly", month),
+  },
   history: {
     page: (options?: { limit?: number; cursor?: string }) =>
       ipcRenderer.invoke("history-catalog-page", options),

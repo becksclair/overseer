@@ -26,11 +26,14 @@ import {
   Settings,
   Smartphone,
   Trash2,
+  UsagePanel,
   type OnePasswordPanelApi,
   type PluginsPanelApi,
+  type UsagePanelApi,
 } from "@overseer/ui";
 import {
   androidEnrollmentQrResponseSchema,
+  monthlyUsageRollupSchema,
   onePasswordSettingsSnapshotSchema,
   onePasswordTestResponseSchema,
   pluginOAuthStartResponseSchema,
@@ -49,7 +52,14 @@ import {
   shouldApplyDeviceListResponse,
 } from "./device-management.ts";
 
-type Panel = "sessions" | "settings" | "devices" | "connection" | "plugins" | "onepassword";
+type Panel =
+  | "sessions"
+  | "settings"
+  | "devices"
+  | "connection"
+  | "plugins"
+  | "onepassword"
+  | "usage";
 
 function setPanel(panel?: Panel) {
   if (panel) document.documentElement.dataset.panel = panel;
@@ -646,6 +656,30 @@ function DesktopOnePasswordPanel() {
   );
 }
 
+const desktopUsageApi: UsagePanelApi = {
+  getMonthly: (month) =>
+    unwrapPluginResult(window.overseer.usage.monthly(month), (body) =>
+      monthlyUsageRollupSchema.parse(body),
+    ),
+  subscribeUpdated: (listener) => {
+    const handler = () => listener();
+    document.addEventListener("overseer-usage-updated", handler);
+    return () => document.removeEventListener("overseer-usage-updated", handler);
+  },
+};
+
+function DesktopUsagePanel() {
+  const active = usePanelActive("usage");
+  return (
+    <UsagePanel
+      active={active}
+      onBack={() => setPanel("settings")}
+      api={desktopUsageApi}
+      className="devices-panel"
+    />
+  );
+}
+
 function DesktopShell() {
   return (
     <>
@@ -653,6 +687,7 @@ function DesktopShell() {
       <ConnectionPanel />
       <DesktopPluginsPanel />
       <DesktopOnePasswordPanel />
+      <DesktopUsagePanel />
       <nav className="app-chrome" aria-label="Application navigation">
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
@@ -710,4 +745,5 @@ document.addEventListener("click", (event) => {
   else if (target.closest("[data-open-connection]")) setPanel("connection");
   else if (target.closest("[data-open-plugins]")) setPanel("plugins");
   else if (target.closest("[data-open-onepassword]")) setPanel("onepassword");
+  else if (target.closest("[data-open-usage]")) setPanel("usage");
 });

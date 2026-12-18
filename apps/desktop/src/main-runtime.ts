@@ -2106,6 +2106,14 @@ ipcMain.handle("plugins-open-auth-url", (event, value) => {
   }
   return shell.openExternal(value);
 });
+ipcMain.handle("usage-monthly", (_event, month) => {
+  if (month !== undefined) {
+    if (typeof month !== "string" || !/^\d{4}-(0[1-9]|1[0-2])$/u.test(month))
+      return { available: false, reason: "Invalid usage month." };
+    return controlHttpRequest(`/v1/usage?month=${encodeURIComponent(month)}`);
+  }
+  return controlHttpRequest("/v1/usage");
+});
 
 const ONEPASSWORD_TEST_TIMEOUT_MS = 90_000;
 ipcMain.handle("onepassword-get", () => controlHttpRequest("/v1/settings/onepassword"));

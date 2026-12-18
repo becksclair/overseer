@@ -1,8 +1,12 @@
 import { expect, test } from "bun:test";
+import {
+  callCostUpdatedControlMessageSchema,
+  monthlyUsageRollupSchema,
+  type MonthlyUsageRollup,
+} from "@overseer/protocol";
 import { renderToStaticMarkup } from "react-dom/server";
 import { UsagePanel, type UsagePanelApi } from "./usage-panel.tsx";
 
-type MonthlyUsageRollup = Awaited<ReturnType<UsagePanelApi["getMonthly"]>>;
 type SurfaceSummary = MonthlyUsageRollup["surfaces"]["voice"];
 
 function surface(overrides: Partial<SurfaceSummary> = {}): SurfaceSummary {
@@ -206,23 +210,88 @@ test("usage-panel.css uses theme tokens with zero hardcoded colors across light 
   expect(css).not.toMatch(/\brgba?\(/);
   expect(css).not.toMatch(/var\(--(?!t3-)/);
   expect(css).not.toContain("oklch(");
+
+  const stylesCss = await Bun.file(new URL("./styles.css", import.meta.url)).text();
+  const glassCss = await Bun.file(new URL("./glass.css", import.meta.url)).text();
+  const desktopHtml = await Bun.file(
+    new URL("../../../apps/desktop/renderer.html", import.meta.url),
+  ).text();
+  const androidHtml = await Bun.file(
+    new URL("../../../apps/android/index.html", import.meta.url),
+  ).text();
+  expect(stylesCss).toContain('@import "./usage-panel.css";');
+  expect(glassCss).toContain(".usage-panel");
+  expect(glassCss).toContain('[data-panel="usage"]');
+  expect(desktopHtml).toContain("data-open-usage");
+  expect(androidHtml).toContain("data-open-usage");
 });
 
-test("protocol usage schemas parse valid and reject invalid monthly and call cost payloads", async () => {
-  const usageModule = await import(new URL("../../protocol/src/usage.ts", import.meta.url).href);
-  const monthlyParsed = usageModule.monthlyUsageRollupSchema.parse(populatedSnapshot);
+test("UsagePanel computes Pi prompt cache hit rate from cached / (uncached + cached)", () => {
+  const highCacheSnapshot: MonthlyUsageRollup = {
+    ...emptySnapshot,
+    totalTokens: 1_200,
+    cachedInputTokens: 900,
+    surfaces: {
+      ...emptySnapshot.surfaces,
+      brain: {
+        ...surface({
+          inputTokens: 100,
+          cachedInputTokens: 900,
+          outputTokens: 200,
+          totalTokens: 1200,
+        }),
+        compactionCostUsd: 0,
+      },
+    },
+  };
+  const html = renderToStaticMarkup(
+    <UsagePanel
+      active={true}
+      onBack={() => {}}
+      api={noopApi}
+      initialSnapshot={highCacheSnapshot}
+    />,
+  );
+  expect(html).toContain("1,200 tokens");
+  expect(html).toContain("90% cache");
+
+  const fullCacheSnapshot: MonthlyUsageRollup = {
+    ...emptySnapshot,
+    totalTokens: 500,
+    cachedInputTokens: 500,
+    surfaces: {
+      ...emptySnapshot.surfaces,
+      brain: {
+        ...surface({ inputTokens: 0, cachedInputTokens: 500, totalTokens: 500 }),
+        compactionCostUsd: 0,
+      },
+    },
+  };
+  const fullHtml = renderToStaticMarkup(
+    <UsagePanel
+      active={true}
+      onBack={() => {}}
+      api={noopApi}
+      initialSnapshot={fullCacheSnapshot}
+    />,
+  );
+  expect(fullHtml).toContain("100% cache");
+});
+
+test("protocol usage schemas parse valid and reject invalid monthly and call cost payloads", () => {
+  const monthlyParsed = monthlyUsageRollupSchema.parse(populatedSnapshot);
   expect(monthlyParsed.month).toBe("2026-12");
   expect(monthlyParsed.surfaces.brain.compactionCostUsd).toBe(2.1);
   expect(monthlyParsed.byProviderModel).toHaveLength(2);
 
   expect(() =>
-    usageModule.monthlyUsageRollupSchema.parse({ ...populatedSnapshot, month: "2026-13" }),
+    monthlyUsageRollupSchema.parse({ ...populatedSnapshot, month: "2026-13" }),
   ).toThrow();
   expect(() =>
-    usageModule.monthlyUsageRollupSchema.parse({ ...populatedSnapshot, totalCostUsd: "free" }),
+    monthlyUsageRollupSchema.parse({ ...populatedSnapshot, totalCostUsd: "free" }),
   ).toThrow();
   expect(() =>
-    usageModule.monthlyUsageRollupSchema.parse({
+    monthlyUsageRollupSchema.parse({
       ...populatedSnapshot,
       byProviderModel: [
         {
@@ -273,15 +342,13 @@ test("protocol usage schemas parse valid and reject invalid monthly and call cos
     rollup: callRollup,
   };
 
-  const parsedMessage = usageModule.callCostUpdatedControlMessageSchema.parse(message);
+  const parsedMessage = callCostUpdatedControlMessageSchema.parse(message);
   expect(parsedMessage.type).toBe("CallCostUpdated");
   expect(parsedMessage.rollup.voice.totalSeconds).toBe(120);
 
+  expect(() => callCostUpdatedControlMessageSchema.parse({ ...message, type: "Other" })).toThrow();
   expect(() =>
-    usageModule.callCostUpdatedControlMessageSchema.parse({ ...message, type: "Other" }),
-  ).toThrow();
-  expect(() =>
-    usageModule.callCostUpdatedControlMessageSchema.parse({
+    callCostUpdatedControlMessageSchema.parse({
       ...message,
       rollup: { ...callRollup, llmCostUsd: null },
     }),

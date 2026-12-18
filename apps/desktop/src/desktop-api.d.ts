@@ -181,6 +181,9 @@ interface Window {
       ): Promise<SettingsResponse>;
       testConnection(): Promise<SettingsResponse>;
     };
+    usage: {
+      monthly(month?: string): Promise<SettingsResponse>;
+    };
     history: {
       page(options?: { limit?: number; cursor?: string }): Promise<SettingsResponse>;
       status(): Promise<SettingsResponse>;

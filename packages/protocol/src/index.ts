@@ -158,6 +158,26 @@ export type {
   OnePasswordTestResponse,
   OnePasswordTokenStatus,
 } from "./onepassword.ts";
+export {
+  billingModeSchema,
+  callCostUpdatedControlMessageSchema,
+  callUsageRollupSchema,
+  monthlyBrainSurfaceSummarySchema,
+  monthlyUsageRollupSchema,
+  providerModelUsageSummarySchema,
+  surfaceUsageSummarySchema,
+  usageSurfaceSchema,
+} from "./usage.ts";
+export type {
+  BillingMode,
+  CallCostUpdatedControlMessage,
+  CallUsageRollup,
+  MonthlyBrainSurfaceSummary,
+  MonthlyUsageRollup,
+  ProviderModelUsageSummary,
+  SurfaceUsageSummary,
+  UsageSurface,
+} from "./usage.ts";
 
 export {
   clearVoiceNativeState,

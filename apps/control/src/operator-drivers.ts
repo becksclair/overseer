@@ -10,6 +10,7 @@ import {
   BrainOperatorManager,
   type BrainDiagnostic,
   type BrainTranscripts,
+  type BrainUsageEvent,
   OllamaCloudChildManager,
   ollamaCloudAmbientSettings,
 } from "@overseer/brain-operator";
@@ -163,6 +164,8 @@ export function brainFromEnvironment(
   offersPlugins = false,
   /** Set when `subagents.plugin` explicitly uses Fireworks while foreground Brain runs on Codex. */
   allowFireworksPluginRoute = false,
+  /** Receives per-message LLM usage telemetry for the durable usage ledger. */
+  onUsage?: (event: BrainUsageEvent) => void,
 ): BrainDriver {
   const fireworksKeyFile = fireworksKeyFromEnvironment(environment, allowFireworksPluginRoute);
   const foregroundFireworks = isForegroundModel(environment.OVERSEER_BRAIN_MODEL);
@@ -185,6 +188,7 @@ export function brainFromEnvironment(
     transcripts,
     ...(routineTranscripts && { routineTranscripts }),
     ...(onDiagnostic && { onDiagnostic }),
+    ...(onUsage && { onUsage }),
     ...(environment.OVERSEER_BRAIN_BASE_URL && { baseUrl: environment.OVERSEER_BRAIN_BASE_URL }),
   });
   return foregroundFireworks && fireworksKeyFile
@@ -204,6 +208,7 @@ export function brainFromEnvironment(
  */
 export function ollamaCloudFromEnvironment(
   environment: NodeJS.ProcessEnv,
+  onUsage?: (event: BrainUsageEvent) => void,
 ): OllamaCloudChildManager {
   const ambient = ollamaCloudAmbientSettings(environment);
   if (ambient.length > 0) {
@@ -216,11 +221,13 @@ export function ollamaCloudFromEnvironment(
   if (credentialsFile && brainFile && sameFile(credentialsFile, brainFile)) {
     throw new Error("OVERSEER_OLLAMA_CREDENTIALS must not be the brain's credential file");
   }
-  return new OllamaCloudChildManager(
-    credentialsFile
-      ? { credentialsFile, ...(brainFile && { excludedCredentialFiles: [brainFile] }) }
-      : {},
-  );
+  return new OllamaCloudChildManager({
+    ...(credentialsFile && {
+      credentialsFile,
+      ...(brainFile && { excludedCredentialFiles: [brainFile] }),
+    }),
+    ...(onUsage && { onUsage }),
+  });
 }
 
 /**
@@ -231,7 +238,10 @@ export function ollamaCloudFromEnvironment(
  * (`anthropicAmbientSettings`, checked again before every child and send). It has
  * no endpoint override.
  */
-export function anthropicFromEnvironment(environment: NodeJS.ProcessEnv): AnthropicChildManager {
+export function anthropicFromEnvironment(
+  environment: NodeJS.ProcessEnv,
+  onUsage?: (event: BrainUsageEvent) => void,
+): AnthropicChildManager {
   const ambient = anthropicAmbientSettings(environment);
   if (ambient.length > 0) {
     throw new Error(
@@ -253,6 +263,7 @@ export function anthropicFromEnvironment(environment: NodeJS.ProcessEnv): Anthro
   return new AnthropicChildManager({
     credentialsFile,
     excludedCredentialFiles: others.map(([, file]) => file),
+    ...(onUsage && { onUsage }),
   });
 }
 

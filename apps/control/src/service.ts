@@ -166,7 +166,11 @@ import {
   pluginOAuthStartRequestSchema,
   pluginPermissionRequestSchema,
   pluginUninstallRequestSchema,
+  callUsageRollupSchema,
+  monthlyUsageRollupSchema,
   type ActionApprovalControlMessage,
+  type CallCostUpdatedControlMessage,
+  type CallUsageRollup,
   type DraftCardControlMessage,
   type PluginsChangedControlMessage,
   type ReminderPauseControlMessage,
@@ -2741,6 +2745,33 @@ export function createControlService(options: ControlServiceOptions = {}) {
         });
         if (handled) return handled;
       }
+      if (url.pathname === "/v1/usage" && request.method === "GET") {
+        const month = url.searchParams.get("month") ?? new Date().toISOString().slice(0, 7);
+        if (!/^\d{4}-(0[1-9]|1[0-2])$/u.test(month))
+          return errorResponse("invalid_request", "Invalid month: expected YYYY-MM", 400);
+        try {
+          return json(monthlyUsageRollupSchema.parse(ledger.usage.monthlyRollup(month)));
+        } catch (error) {
+          if (busy(error)) return ledgerBusy();
+          return requestFailure(error, "invalid_request", 400);
+        }
+      }
+      const sessionUsageMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/usage$/);
+      if (sessionUsageMatch && request.method === "GET") {
+        let sessionId: string;
+        try {
+          sessionId = decodeURIComponent(sessionUsageMatch[1] ?? "");
+        } catch {
+          return errorResponse("invalid_request", "Invalid session ID", 400);
+        }
+        if (!sessionId) return errorResponse("invalid_request", "Invalid session ID", 400);
+        try {
+          return json(callUsageRollupSchema.parse(ledger.usage.callRollup(sessionId)));
+        } catch (error) {
+          if (busy(error)) return ledgerBusy();
+          return requestFailure(error, "invalid_request", 400);
+        }
+      }
       if (url.pathname === "/v1/plugins" && request.method === "GET") {
         if (!options.plugins) return errorResponse("unavailable", "Plugins are unavailable", 503);
         try {
@@ -4534,6 +4565,22 @@ export function createControlService(options: ControlServiceOptions = {}) {
       } satisfies PluginsChangedControlMessage);
       for (const socket of clients.keys()) {
         if ((socket as any).readyState !== 1) continue;
+        try {
+          (socket as any).send(encoded);
+        } catch {
+          // A socket closing concurrently must not interrupt remaining broadcasts.
+        }
+      }
+    },
+    broadcastCallCostUpdated(voiceSessionId: string, rollup: CallUsageRollup): void {
+      const encoded = JSON.stringify({
+        type: "CallCostUpdated",
+        voiceSessionId,
+        rollup,
+      } satisfies CallCostUpdatedControlMessage);
+      for (const [socket, data] of clients) {
+        if ((socket as any).readyState !== 1) continue;
+        if (data.sessionId !== voiceSessionId) continue;
         try {
           (socket as any).send(encoded);
         } catch {

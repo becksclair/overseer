@@ -6070,6 +6070,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 })),
             }
           : undefined;
+        const callRollup = ledger.usage.callRollup(sessionId);
         return {
           sessionId,
           analysisMode: live?.analysisMode ?? analysisCoordinator.isActive(sessionId),
@@ -6107,6 +6108,16 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             waiting,
           },
           ...(pluginSnapshot && { plugins: pluginSnapshot }),
+          callCost: {
+            totalCostUsd: callRollup.totalCostUsd,
+            voiceCostUsd: callRollup.voiceCostUsd,
+            llmCostUsd: callRollup.llmCostUsd,
+            voiceActiveSeconds: callRollup.voice.activeSeconds,
+            voicePausedSeconds: callRollup.voice.pausedSeconds,
+            totalTokens: callRollup.totalTokens,
+            cachedInputTokens: callRollup.cachedInputTokens,
+            subscriptionTokens: callRollup.subscriptionTokens,
+          },
           availableReplayTools,
         };
       };
@@ -6122,6 +6133,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               inspect: (sid, aid, opts) => options.brainSubagents!.inspectSubagent(sid, aid, opts),
             }
           : undefined,
+        usage: {
+          callRollup: (sid) => ledger.usage.callRollup(sid),
+          monthlyRollup: (month) => ledger.usage.monthlyRollup(month),
+        },
         getSessionState,
         getSessionToolBinding: buildSessionBinding,
       });
@@ -6389,6 +6404,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     },
     handleOpenAiFunctionCall,
     handleOpenAiSidebandReconnected,
+    broadcastCallCostUpdated: service.broadcastCallCostUpdated,
     async close() {
       closing = true;
       unsubscribePlugins?.();

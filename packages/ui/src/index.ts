@@ -97,3 +97,4 @@ export {
   type PlanChecklistPanelApi,
   type PlanChecklistPanelProps,
 } from "./plan-checklist-panel.tsx";
+export { UsagePanel, type UsagePanelApi, type UsagePanelProps } from "./usage-panel.tsx";

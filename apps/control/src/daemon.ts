@@ -19,6 +19,7 @@ import {
 } from "@overseer/provider-openai";
 import projectPackage from "../../../package.json";
 import { Ledger } from "./ledger.ts";
+import { resolveUsageVoiceSessionId } from "./usage-store.ts";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
 import { PluginManager } from "./plugin-manager.ts";
 import { OnePasswordSecretPlane } from "./onepassword-secrets.ts";
@@ -82,6 +83,7 @@ import {
   assertLoopback,
   BRAIN_PROVIDER,
   brainCatalog,
+  type BrainUsageEvent,
   OLLAMA_CLOUD_PROVIDER,
   ollamaCloudAmbientSettings,
   ollamaCloudCatalog,
@@ -277,17 +279,25 @@ async function startDaemon(
   }
 
   // Prepare each selected API-key manager once. Codex shares the transcript-backed brain below.
+  let recordBrainUsage: ((event: BrainUsageEvent) => void) | undefined;
+  const onBrainUsage = (event: BrainUsageEvent) => {
+    try {
+      recordBrainUsage?.(event);
+    } catch (error) {
+      console.error("Usage event could not be recorded", errorMessage(error));
+    }
+  };
   const quietPrepRoutes: Array<{ close(): Promise<void> }> = [];
   const prepareQuietPrep = async (provider: string, lead: string) => {
     if (provider === OLLAMA_CLOUD_PROVIDER) {
-      const ollama = ollamaCloudFromEnvironment(process.env);
+      const ollama = ollamaCloudFromEnvironment(process.env, onBrainUsage);
       quietPrepRoutes.push(ollama);
       console.log(`${lead} conversation excerpts to Ollama Cloud (ollama.com)`);
       return ollama;
     }
     if (provider === ANTHROPIC_PROVIDER) {
       // Selected deliberately, so its key file is required and checked now, and again at each send.
-      const anthropic = anthropicFromEnvironment(process.env);
+      const anthropic = anthropicFromEnvironment(process.env, onBrainUsage);
       quietPrepRoutes.push(anthropic);
       await anthropic.probe().catch((error: unknown) => {
         throw error instanceof OperatorUnavailableError
@@ -352,6 +362,34 @@ async function startDaemon(
     );
   await mkdir(dirname(ledgerPath), { recursive: true, mode: 0o700 });
   const ledger = new Ledger(ledgerPath);
+  recordBrainUsage = (event) => {
+    const voiceSessionId = resolveUsageVoiceSessionId(
+      event.threadId,
+      (agentId) => ledger.subagents.get(agentId)?.voiceSessionId,
+    );
+    ledger.usage.recordLlmUsage({
+      voiceSessionId,
+      threadId: event.threadId,
+      surface: event.surface,
+      provider: event.provider,
+      model: event.model,
+      servedModel: event.servedModel,
+      providerSessionId: event.providerSessionId,
+      inputTokens: event.inputTokens,
+      cachedInputTokens: event.cachedInputTokens,
+      cacheWriteTokens: event.cacheWriteTokens,
+      outputTokens: event.outputTokens,
+      reasoningTokens: event.reasoningTokens,
+      totalTokens: event.totalTokens,
+      stopReason: event.stopReason,
+      aborted: event.aborted,
+      failed: event.failed,
+      createdAt: event.timestamp,
+    });
+    if (voiceSessionId) {
+      voice?.broadcastCallCostUpdated(voiceSessionId, ledger.usage.callRollup(voiceSessionId));
+    }
+  };
   const localDesktop = macAppOwned && desktopInstance && listener.hostname === "127.0.0.1";
   const diagnostics = openDiagnostics({
     ledgerPath,
@@ -407,6 +445,7 @@ async function startDaemon(
     noteBrain,
     true,
     allowFireworksPluginRoute,
+    onBrainUsage,
   );
   // Any subagent left running from a prior crashed/restarted daemon is marked interrupted;
   // idle/completed subagents survive restart and rehydrate lazily on send_input.
@@ -557,6 +596,7 @@ async function startDaemon(
         | "recordVoiceAnalysisMode"
         | "handleAnalysisQuestion"
         | "singleActiveOpenAiSessionId"
+        | "broadcastCallCostUpdated"
       >
     | undefined;
   const recordingsDirectory = process.env.OVERSEER_RECORD_CALLS_DIR;
@@ -690,11 +730,36 @@ async function startDaemon(
       ? { workingNudges: process.env.OVERSEER_WORKING_NUDGES }
       : {}),
     onProviderClosed: () => console.log("Live session closed by provider"),
-    onUsage({ voiceSessionId: session, seconds, activeSeconds, pausedSeconds, contextRatio }) {
+    onUsage({
+      voiceSessionId: session,
+      providerSessionId,
+      seconds,
+      activeSeconds,
+      pausedSeconds,
+      contextRatio,
+    }) {
       note("call.usage", { session, seconds, activeSeconds, pausedSeconds, contextRatio });
       console.log(
         `Live usage: ${seconds ?? "?"} billable s (active ${activeSeconds ?? "?"}, standby ${pausedSeconds ?? "?"}), context ${contextRatio === undefined ? "unknown" : `${(contextRatio * 100).toFixed(1)}%`}`,
       );
+      if (
+        typeof seconds === "number" ||
+        typeof activeSeconds === "number" ||
+        typeof pausedSeconds === "number"
+      ) {
+        try {
+          ledger.usage.upsertVoiceUsage({
+            voiceSessionId: session,
+            providerSessionId,
+            seconds,
+            activeSeconds,
+            pausedSeconds,
+          });
+          voice?.broadcastCallCostUpdated(session, ledger.usage.callRollup(session));
+        } catch (error) {
+          console.error("Voice usage could not be recorded", errorMessage(error));
+        }
+      }
     },
     onContextCompacted({ voiceSessionId: session, before, after }) {
       note("call.compacted", { session, before, after });

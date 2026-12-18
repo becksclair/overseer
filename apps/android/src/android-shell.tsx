@@ -1,5 +1,6 @@
 import { registerPlugin } from "@capacitor/core";
 import {
+  monthlyUsageRollupSchema,
   pluginOAuthStartResponseSchema,
   pluginsSnapshotSchema,
   type PluginEnableRequest,
@@ -24,13 +25,15 @@ import {
   Menu,
   PluginsPanel,
   Settings,
+  UsagePanel,
   type PluginsPanelApi,
+  type UsagePanelApi,
 } from "@overseer/ui";
 import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { createRoot } from "react-dom/client";
 
-type Panel = "sessions" | "settings" | "plugins";
+type Panel = "sessions" | "settings" | "plugins" | "usage";
 
 type PluginsNativeBridge = {
   listPlugins(): Promise<unknown>;
@@ -44,6 +47,7 @@ type PluginsNativeBridge = {
   removePluginMarketplace(options: { id: string }): Promise<unknown>;
   refreshPluginMarketplace(options: { id: string }): Promise<unknown>;
   openExternalUrl(options: { url: string }): Promise<void>;
+  getUsage(options?: { month?: string }): Promise<unknown>;
 };
 
 const NativePlugins = registerPlugin<PluginsNativeBridge>("SecureCredential");
@@ -119,10 +123,35 @@ function AndroidPluginsPanel() {
   );
 }
 
+const androidUsageApi: UsagePanelApi = {
+  getMonthly: async (month) =>
+    monthlyUsageRollupSchema.parse(await NativePlugins.getUsage(month ? { month } : {})),
+  subscribeUpdated: (listener) => {
+    const handler = () => listener();
+    document.addEventListener("overseer-usage-updated", handler);
+    return () => document.removeEventListener("overseer-usage-updated", handler);
+  },
+};
+
+function AndroidUsagePanel() {
+  const active = usePanelActive("usage");
+  const host = document.querySelector("#app") ?? document.body;
+  return createPortal(
+    <UsagePanel
+      active={active}
+      onBack={() => setPanel("settings")}
+      api={androidUsageApi}
+      className="panel"
+    />,
+    host,
+  );
+}
+
 function AndroidShell() {
   return (
     <>
       <AndroidPluginsPanel />
+      <AndroidUsagePanel />
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
           <Button variant="ghost" size="icon" aria-label="Open Overseer menu">
@@ -158,4 +187,5 @@ document.addEventListener("click", (event) => {
   if (!(target instanceof HTMLElement)) return;
   if (target.closest("[data-close-panel]")) setPanel();
   else if (target.closest("[data-open-plugins]")) setPanel("plugins");
+  else if (target.closest("[data-open-usage]")) setPanel("usage");
 });
