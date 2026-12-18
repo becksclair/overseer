@@ -1345,7 +1345,10 @@ export class OpenAiLiveGateway {
         voiceSessionId: input.voiceSessionId,
         providerSessionId,
         assistantName: input.persona.assistantName,
-        mobile: input.callDevice?.kind === "phone" || input.callDevice?.kind === "watch",
+        mobile:
+          input.callDevice?.kind === "phone" ||
+          input.callDevice?.kind === "watch" ||
+          input.callDevice?.kind === "ipad",
         connected: false,
         closed: false,
         reconnectAbort: new AbortController(),

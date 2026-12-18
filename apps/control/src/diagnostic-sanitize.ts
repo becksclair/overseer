@@ -47,15 +47,21 @@ const credentialShapes: [RegExp, string][] = [
 const dataUri = /\bdata:[\w.+-]+\/[\w.+-]+(?:;[\w=.-]+)*;base64,[A-Za-z0-9+/=_-]*/gu;
 // Pictures and sound reach JSON as one unbroken run. Prose, paths and identifiers never do.
 const encodedBytes = /[A-Za-z0-9+/_-]{2048,}={0,2}/gu;
-const escapedCameraLogHeader = CAMERA_LOG_HEADER.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
 // Matches both raw newlines/quotes and JSON-escaped request bodies echoed inside provider errors,
 // including a final line cut short by a provider error length limit.
 const rawSceneEntry = String.raw`"(?:\\.|[^"\\\r\n])*"?`;
 const jsonSceneEntry = String.raw`\\"(?:\\\\\\\\|\\\\\\"|\\\\[^"\\\r\n]|[^"\\\r\n])*(?:\\")?`;
-const cameraSceneLog = new RegExp(
-  `${escapedCameraLogHeader}(?:(?:\\r?\\n|\\\\n)(?:\\(\\d+ earlier entries are left out\\.\\)|\\d+ s ago: (?:${rawSceneEntry}|${jsonSceneEntry})))*`,
-  "gu",
-);
+let cachedCameraSceneLog: RegExp | undefined;
+function cameraSceneLog(): RegExp {
+  if (!cachedCameraSceneLog) {
+    const escapedCameraLogHeader = CAMERA_LOG_HEADER.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+    cachedCameraSceneLog = new RegExp(
+      `${escapedCameraLogHeader}(?:(?:\\r?\\n|\\\\n)(?:\\(\\d+ earlier entries are left out\\.\\)|\\d+ s ago: (?:${rawSceneEntry}|${jsonSceneEntry})))*`,
+      "gu",
+    );
+  }
+  return cachedCameraSceneLog;
+}
 const escapedAffectHeader = AFFECT_NOTE_HEADER.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
 const escapedAffectStart = AFFECT_NOTE_START.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
 const escapedAffectEnd = AFFECT_NOTE_END.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
@@ -107,7 +113,7 @@ export function sanitize(fields: Record<string, unknown>, secrets: Iterable<stri
     safe = safe
       .replace(dataUri, (found) => `[omitted data, ${found.length} characters]`)
       .replace(encodedBytes, (found) => `[omitted data, ${found.length} characters]`)
-      .replace(cameraSceneLog, "[omitted camera log]")
+      .replace(cameraSceneLog(), "[omitted camera log]")
       .replace(affectNoteBlock, "[omitted affect note]");
     for (const [shape, label] of credentialShapes) safe = safe.replace(shape, label);
     const kept = Math.min(safe.length, FIELD_CHARS, chars);

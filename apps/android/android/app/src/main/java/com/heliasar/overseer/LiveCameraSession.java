@@ -72,6 +72,7 @@ final class LiveCameraSession {
     private static final int LUMA_TARGET_WIDTH = 160;
     private static final int JPEG_MAX_WIDTH = 640;
     private static final int JPEG_QUALITY = 78;
+    private static final int MAX_CONSECUTIVE_UPLOAD_REJECTIONS = 3;
     private static final MediaType OCTET_STREAM = MediaType.get("application/octet-stream");
     private static final OkHttpClient UPLOAD_CLIENT = new OkHttpClient.Builder()
         .connectTimeout(5, TimeUnit.SECONDS)
@@ -111,6 +112,7 @@ final class LiveCameraSession {
     private final CameraFrameFilter<YuvSnapshot> frameFilter = new CameraFrameFilter<>();
     private final GeospatialPoseMath.BurstPolicy geospatialPolicy = new GeospatialPoseMath.BurstPolicy();
     private final AtomicBoolean closed = new AtomicBoolean(false);
+    private final AtomicBoolean terminalCallbackSent = new AtomicBoolean(false);
     private final AtomicBoolean uploaderRunning = new AtomicBoolean(false);
     private final AtomicReference<PendingUpload> pendingUpload = new AtomicReference<>();
 
@@ -120,6 +122,7 @@ final class LiveCameraSession {
     private volatile long firstFrameElapsedMs = -1L;
     private volatile long lastSampleElapsedMs = 0L;
     private volatile long lastUploadEnqueuedMs = -1L;
+    private int consecutiveUploadRejections = 0;
     private volatile GeospatialBurstLocalizer activeBurst;
     private boolean cameraPausedForBurst = false;
     private ProcessCameraProvider cameraProvider;
@@ -609,22 +612,25 @@ final class LiveCameraSession {
     }
 
     private void scheduleUploadDrain() {
-        if (closed.get() || !uploaderRunning.compareAndSet(false, true)) return;
+        if (closed.get() || terminalCallbackSent.get() || !uploaderRunning.compareAndSet(false, true)) return;
         try {
             uploadExecutor.execute(() -> {
                 try {
-                    while (!closed.get()) {
+                    while (!closed.get() && !terminalCallbackSent.get()) {
                         PendingUpload next = pendingUpload.getAndSet(null);
                         if (next == null) break;
                         EncodedJpeg encoded = next.snapshot.preEncoded() != null
                             ? next.snapshot.preEncoded()
                             : encodeJpeg(next.snapshot);
-                        if (encoded == null || closed.get()) continue;
-                        uploadFrame(next.atMs, encoded, next.luma, next.pose);
+                        if (encoded == null || closed.get() || terminalCallbackSent.get()) continue;
+                        if (!uploadFrame(next.atMs, encoded, next.luma, next.pose)) {
+                            pendingUpload.set(null);
+                            break;
+                        }
                     }
                 } finally {
                     uploaderRunning.set(false);
-                    if (!closed.get() && pendingUpload.get() != null) {
+                    if (!closed.get() && !terminalCallbackSent.get() && pendingUpload.get() != null) {
                         scheduleUploadDrain();
                     }
                 }
@@ -801,12 +807,13 @@ final class LiveCameraSession {
         return nv21;
     }
 
-    private void uploadFrame(
+    private boolean uploadFrame(
         long atMs,
         EncodedJpeg jpeg,
         CameraFrameFilter.LumaPlane luma,
         CameraPoseMath.FramePoseSnapshot pose
     ) {
+        if (closed.get() || terminalCallbackSent.get()) return false;
         byte[] payload = new byte[luma.data().length + jpeg.bytes.length];
         System.arraycopy(luma.data(), 0, payload, 0, luma.data().length);
         System.arraycopy(jpeg.bytes, 0, payload, luma.data().length, jpeg.bytes.length);
@@ -829,12 +836,28 @@ final class LiveCameraSession {
             }
         }
         try (Response response = UPLOAD_CLIENT.newCall(req.build()).execute()) {
+            if (closed.get() || terminalCallbackSent.get()) return false;
             int code = response.code();
-            if (code == 409 || code == 403 || code == 401) {
-                callbacks.onStoppedByServer("server_stopped");
+            if (code >= 200 && code < 300) {
+                consecutiveUploadRejections = 0;
+                return true;
             }
+            if (code == 409 || code == 404 || code == 403 || code == 401) {
+                if (terminalCallbackSent.compareAndSet(false, true)) {
+                    callbacks.onStoppedByServer("server_stopped");
+                }
+                return false;
+            }
+            if (++consecutiveUploadRejections >= MAX_CONSECUTIVE_UPLOAD_REJECTIONS) {
+                if (terminalCallbackSent.compareAndSet(false, true)) {
+                    callbacks.onError("Camera upload rejected (HTTP " + code + ")");
+                }
+                return false;
+            }
+            return true;
         } catch (IOException ignored) {
             // Transient tailnet blips drop one frame; next sharp frame uploads cleanly.
+            return !closed.get() && !terminalCallbackSent.get();
         }
     }
 
