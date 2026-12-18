@@ -45,7 +45,12 @@ export const READ_PLUGIN_REFERENCE_TOOL_NAME = "read_plugin_reference";
 const RESERVED_TOOL_NAMES = new Set<string>([
   LOAD_PLUGIN_SKILL_TOOL_NAME,
   READ_PLUGIN_REFERENCE_TOOL_NAME,
+  "sky_cua_observe",
+  "get_current_model",
+  "tool_search",
 ]);
+
+const RESERVED_TOOL_PREFIX = /^desktop_/i;
 
 const VALID_TOOL_NAME = /^[a-zA-Z0-9_-]{1,64}$/;
 
@@ -348,7 +353,7 @@ export function formatPointerWatchEvent(
   const envelopes = receipts.map((receipt) => extractEventEnvelope(receipt, subscription));
   const latestReceipt = receipts[receipts.length - 1]!;
   const latestEnvelope = envelopes[envelopes.length - 1]!;
-  const eventName = latestEnvelope.name || subscription.eventName;
+  const eventName = cleanInlineText(subscription.eventName, 80) || "connector.event";
 
   let rawTitle: string;
   let rawSummary: string;
@@ -461,7 +466,10 @@ export function formatPointerWatchEvent(
 function toZodInputSchema(inputSchema: Record<string, unknown>): z.ZodType {
   try {
     const converted = z.fromJSONSchema(inputSchema as Parameters<typeof z.fromJSONSchema>[0]);
-    converted.toJSONSchema({ io: "input" });
+    const jsonSchema = converted.toJSONSchema({ io: "input" });
+    if (!isRecord(jsonSchema) || jsonSchema.type !== "object") {
+      return z.looseObject({});
+    }
     return converted;
   } catch {
     return z.looseObject({});
@@ -472,6 +480,7 @@ function selectBoundToolName(rawName: string, usedNames: Set<string>): string {
   if (
     VALID_TOOL_NAME.test(rawName) &&
     !RESERVED_TOOL_NAMES.has(rawName) &&
+    !RESERVED_TOOL_PREFIX.test(rawName) &&
     !usedNames.has(rawName)
   ) {
     usedNames.add(rawName);
@@ -551,13 +560,8 @@ function tryParseJsonSummary(raw: string): {
   summary?: string;
 } {
   const candidates: string[] = [raw];
-  const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)\s*```/iu);
+  const fenced = raw.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/iu);
   if (fenced?.[1]) candidates.push(fenced[1].trim());
-  const firstBrace = raw.indexOf("{");
-  const lastBrace = raw.lastIndexOf("}");
-  if (firstBrace !== -1 && lastBrace > firstBrace) {
-    candidates.push(raw.slice(firstBrace, lastBrace + 1));
-  }
 
   let sawJsonObject = false;
   for (const candidate of candidates) {
@@ -837,12 +841,16 @@ export class ConnectorEventDispatcher {
 
   async #runBatch(queue: SubscriptionQueue, batchItems: QueuedReceiptItem[]): Promise<void> {
     const receipts = batchItems.map((item) => item.receipt);
-    const subscription = batchItems[batchItems.length - 1]!.subscription;
     const shutdownAbort = new AbortController();
     this.#activeAborts.add(shutdownAbort);
 
     try {
       if (this.#closed || shutdownAbort.signal.aborted) return;
+
+      const subscription = this.#store.getSubscription(queue.subscriptionId);
+      if (!subscription || subscription.state === "revoking" || subscription.state === "paused") {
+        return;
+      }
 
       let eventToDeliver: WatchEventInput;
       if (subscription.hydrationMode === "read_only_summary") {
@@ -858,6 +866,10 @@ export class ConnectorEventDispatcher {
       }
 
       if (this.#closed || shutdownAbort.signal.aborted) return;
+      const latestSub = this.#store.getSubscription(queue.subscriptionId);
+      if (!latestSub || latestSub.state === "revoking" || latestSub.state === "paused") {
+        return;
+      }
 
       try {
         await this.#watchRules.ingest(eventToDeliver);

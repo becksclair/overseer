@@ -207,7 +207,7 @@ export class WatchRulesBroker {
       title,
       summary,
       input.observedAt ?? null,
-      input.preferredDelivery ?? null,
+      ...(input.preferredDelivery !== undefined ? [input.preferredDelivery] : []),
     ];
     const digest = stableId
       ? new Bun.CryptoHasher("sha256").update(JSON.stringify(fields)).digest("hex")
