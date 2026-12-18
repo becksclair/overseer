@@ -698,6 +698,15 @@ button:active:not(:disabled) {
   height: var(--composer-row-height, 2.5rem);
 }
 
+.panel-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 69;
+  background: transparent;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
 #sessions-panel:not([hidden]),
 #settings-panel:not([hidden]),
 .plugins-panel,
@@ -709,8 +718,14 @@ button:active:not(:disabled) {
 :root[data-panel="plugins"] .plugins-panel,
 :root[data-panel="usage"] .usage-panel {
   position: fixed;
-  inset: calc(var(--titlebar-height) + 0.75rem) 1rem
-    calc(min(6rem, 17dvh) + env(safe-area-inset-bottom));
+  top: calc(var(--titlebar-height) + 0.75rem);
+  inset-inline: max(1rem, env(safe-area-inset-left)) max(1rem, env(safe-area-inset-right));
+  width: calc(100% - max(1rem, env(safe-area-inset-left)) - max(1rem, env(safe-area-inset-right)));
+  max-width: 34rem;
+  max-height: calc(
+    100dvh - var(--titlebar-height) - 0.75rem - min(6rem, 17dvh) - env(safe-area-inset-bottom)
+  );
+  margin-inline: auto;
   z-index: 70;
   display: block;
   overflow: auto;

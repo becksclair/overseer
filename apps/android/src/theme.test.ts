@@ -167,3 +167,16 @@ test("scanner retries update only the label inside the glass button", async () =
   expect(source).toContain('$("#scan-label").textContent = "Scan again"');
   expect(source).not.toContain("scanButton.textContent");
 });
+
+test("bounds Settings and sibling panels with a centered max-width and outside-tap backdrop", async () => {
+  const ambientCss = await Bun.file(new URL("./ambient-app.css", import.meta.url)).text();
+  const shell = await Bun.file(new URL("./android-shell.tsx", import.meta.url)).text();
+
+  expect(ambientCss).toMatch(/\.panel-backdrop\s*\{[^}]*position:\s*fixed;[^}]*z-index:\s*69;/s);
+  expect(ambientCss).toMatch(
+    /:root\[data-panel="settings"\]\s+#settings-panel:not\(\[hidden\]\)[\s\S]*?max-width:\s*34rem;[\s\S]*?margin-inline:\s*auto;[\s\S]*?z-index:\s*70;/,
+  );
+  expect(shell).toContain('<div className="panel-backdrop"');
+  expect(shell).toContain("onClick={() => setPanel()}");
+  expect(shell).toContain('event.key !== "Escape"');
+});
