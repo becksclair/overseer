@@ -2148,6 +2148,7 @@ async function createRuntimeFixture(
       authenticate: () => ({ kind: "admin", ownedDesktop: true }),
       phoneLinePassphrase: passphraseStore,
       phoneDataScrubber: (text) => passphraseStore.scrubPassphrase(text),
+      outboundResearchSources: {},
       ...(options.outboundErrands ? { outboundErrands: options.outboundErrands } : {}),
       ...options.extraRuntime,
     });

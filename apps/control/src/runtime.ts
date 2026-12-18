@@ -4497,21 +4497,28 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   };
   let outboundErrands: OutboundErrandOrchestrator | undefined;
   const ownsOutboundErrands = !options.outboundErrands;
+  const outboundErrandToolEnabled = Boolean(
+    options.outboundErrands || options.phoneLineControl || options.outboundResearchSources,
+  );
   try {
     service = createControlService({
       ...options,
       ledger,
       desktopAccess,
-      outboundErrandTool: (input) =>
-        outboundErrands
-          ? outboundErrands.bindOwnerTool(input)
-          : {
-              tools: [],
-              invoke: async () => ({
-                kind: "denied",
-                reason: "Outbound errand orchestrator is not initialized.",
-              }),
-            },
+      ...(outboundErrandToolEnabled
+        ? {
+            outboundErrandTool: (input) =>
+              outboundErrands
+                ? outboundErrands.bindOwnerTool(input)
+                : {
+                    tools: [],
+                    invoke: async () => ({
+                      kind: "denied",
+                      reason: "Outbound errand orchestrator is not initialized.",
+                    }),
+                  },
+          }
+        : {}),
       onOwnerEscalation:
         options.onOwnerEscalation ??
         (async (escalation) => {
