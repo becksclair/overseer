@@ -3795,6 +3795,7 @@ void Native.addListener("foregroundReady", (event) => {
   const signal = foregroundEpoch.signal;
   suspended = false;
   reminderStrip.refresh();
+  if (enrolled) document.dispatchEvent(new CustomEvent("overseer-plugins-changed"));
   if (enrolled || !isIPad) void Native.callLocation({}).then(renderCallLocation).catch(showError);
   if (enrolled && !isIPad) {
     void refreshMusicPlaybackAccess().catch(showError);

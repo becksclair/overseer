@@ -40,6 +40,7 @@ export type PluginsPanelApi = {
   refreshMarketplace(id: string): Promise<PluginsSnapshot>;
   openAuthorizationUrl?: (url: string) => Promise<void>;
   allowLocalPaths?: boolean;
+  isRemoteHost?: boolean;
   subscribeChanged?: (listener: () => void) => () => void;
 };
 
@@ -66,6 +67,49 @@ function formatRefreshed(value: string | null): string {
   } catch {
     return "Updated";
   }
+}
+
+function isLoopbackHost(host: string | undefined): boolean {
+  if (!host) return false;
+  const normalized = host.trim().toLowerCase();
+  return (
+    normalized === "localhost" ||
+    normalized === "::1" ||
+    normalized === "[::1]" ||
+    /^127\.(?:[0-9]{1,3}\.){2}[0-9]{1,3}$/.test(normalized)
+  );
+}
+
+export function shouldOpenPluginAuthUrlInBrowser(
+  api: Pick<PluginsPanelApi, "openAuthorizationUrl" | "isRemoteHost">,
+  callbackHost: string | undefined,
+): boolean {
+  if (!api.openAuthorizationUrl) return false;
+  if (api.isRemoteHost && (!callbackHost || isLoopbackHost(callbackHost))) return false;
+  return true;
+}
+
+export function prunePendingAuthUrls(
+  pending: Record<string, string>,
+  snapshot: PluginsSnapshot,
+): Record<string, string> {
+  const keys = Object.keys(pending);
+  if (keys.length === 0) return pending;
+  const connectingKeys = new Set<string>();
+  for (const plugin of snapshot.plugins) {
+    for (const server of plugin.mcpServers) {
+      if (server.oauthStatus === "connecting") {
+        connectingKeys.add(`oauth:${plugin.name}:${server.name}`);
+      }
+    }
+  }
+  let changed = false;
+  const next: Record<string, string> = {};
+  for (const key of keys) {
+    if (connectingKeys.has(key)) next[key] = pending[key]!;
+    else changed = true;
+  }
+  return changed ? next : pending;
 }
 
 export function PluginsPanel({ active, onBack, api, className }: PluginsPanelProps) {
@@ -115,6 +159,7 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
       const next = pluginsSnapshotSchema.parse(await api.list());
       if (!activeRef.current || seq !== loadSequence.current) return;
       setSnapshot(next);
+      setPendingAuthUrls((prev) => prunePendingAuthUrls(prev, next));
       setLoadError(undefined);
     } catch (cause) {
       if (!activeRef.current || seq !== loadSequence.current) return;
@@ -135,6 +180,7 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
       setStatusMessage(undefined);
       setPendingUninstall(undefined);
       setUninstallError(undefined);
+      setPendingAuthUrls({});
       return;
     }
     void refreshList();
@@ -146,6 +192,19 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
       void refreshList();
     });
   }, [active, api, refreshList]);
+
+  useEffect(() => {
+    if (!active || typeof document === "undefined" || typeof window === "undefined") return;
+    const refreshOnResume = () => {
+      if (document.visibilityState === "visible") void refreshList();
+    };
+    document.addEventListener("visibilitychange", refreshOnResume);
+    window.addEventListener("focus", refreshOnResume);
+    return () => {
+      document.removeEventListener("visibilitychange", refreshOnResume);
+      window.removeEventListener("focus", refreshOnResume);
+    };
+  }, [active, refreshList]);
 
   const runMutation = async (
     key: string,
@@ -165,6 +224,7 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
       if (seq >= loadSequence.current) {
         loadSequence.current = seq;
         setSnapshot(next);
+        setPendingAuthUrls((prev) => prunePendingAuthUrls(prev, next));
         setLoadError(undefined);
       }
       if (options.successText) setStatusMessage(options.successText);
@@ -223,14 +283,21 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
       const result = await api.startOAuth({ plugin: plugin.name, server: serverName, force });
       if (!activeRef.current) return;
       if (result.alreadyAuthorized) {
+        setPendingAuthUrls((prev) => {
+          if (!(key in prev)) return prev;
+          const copy = { ...prev };
+          delete copy[key];
+          return copy;
+        });
         setStatusMessage(`${plugin.displayName} (${serverName}) is already connected.`);
         await refreshList();
         return;
       }
       if (result.authorizationUrl) {
         const authUrl = result.authorizationUrl;
-        setPendingAuthUrls((prev) => ({ ...prev, [key]: authUrl }));
-        if (api.openAuthorizationUrl) {
+        const canOpenHere = shouldOpenPluginAuthUrlInBrowser(api, result.callbackHost);
+        if (canOpenHere) {
+          setPendingAuthUrls((prev) => ({ ...prev, [key]: authUrl }));
           const opened = await openAuthUrlSafely(authUrl);
           if (opened && activeRef.current) {
             setStatusMessage(
@@ -238,8 +305,19 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
             );
           }
         } else {
+          setPendingAuthUrls((prev) => {
+            if (!(key in prev)) return prev;
+            const copy = { ...prev };
+            delete copy[key];
+            return copy;
+          });
+          const remoteUnreachable = Boolean(
+            api.isRemoteHost && (!result.callbackHost || isLoopbackHost(result.callbackHost)),
+          );
           setStatusMessage(
-            `Sign-in started on the daemon host for ${plugin.displayName} (${serverName}). Complete it on your computer or via overseerd plugins mcp connect.`,
+            remoteUnreachable
+              ? `Sign-in started on the daemon host (${result.callbackHost ?? "loopback"}) for ${plugin.displayName} (${serverName}). Set OVERSEER_PUBLIC_ORIGIN on the daemon host to sign in from remote devices, or complete it on that computer.`
+              : `Sign-in started on the daemon host for ${plugin.displayName} (${serverName}). Complete it on your computer or via overseerd plugins mcp connect.`,
           );
         }
       }

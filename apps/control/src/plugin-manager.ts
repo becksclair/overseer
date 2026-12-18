@@ -38,7 +38,9 @@ import type { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import {
   disconnectPortableMcpOAuth,
   getPortableMcpOAuthStatus,
+  PluginOAuthCallbackRegistry,
   startPortableMcpOAuthConnect,
+  type ExternalOAuthCallback,
   type OAuthConnectSession,
 } from "./portable-mcp-oauth.ts";
 import type { PortableMcpPool } from "./portable-mcp-pool.ts";
@@ -79,7 +81,26 @@ export type PluginManagerOptions = {
   fetchFn?: typeof fetch;
   githubToken?: string;
   oauthTimeoutMs?: number;
+  oauthCallbackOrigin?: string;
+  resolveOAuthCallbackOrigin?: () => Promise<string | undefined> | string | undefined;
 };
+
+function normalizeOAuthCallbackUrl(origin: string | undefined): string | undefined {
+  if (!origin) return undefined;
+  const parsed = URL.parse(origin.trim());
+  if (
+    !parsed ||
+    parsed.protocol !== "https:" ||
+    parsed.username ||
+    parsed.password ||
+    (parsed.pathname !== "/" && parsed.pathname !== "") ||
+    parsed.search ||
+    parsed.hash
+  ) {
+    return undefined;
+  }
+  return new URL("/v1/plugins/oauth/callback", parsed.origin).href;
+}
 
 type PendingOAuthEntry = {
   connectId: string;
@@ -210,6 +231,7 @@ export class PluginManager {
   readonly #discoveryRoots: readonly string[] | undefined;
   readonly #pendingOAuth = new Map<string, PendingOAuthEntry>();
   readonly #pendingOAuthAborts = new Map<string, AbortController>();
+  readonly #oauthCallbacks = new PluginOAuthCallbackRegistry();
   readonly #oauthGeneration = new Map<string, number>();
   readonly #pluginOAuthGeneration = new Map<string, number>();
   readonly #lastErrors = new Map<string, string>();
@@ -597,6 +619,25 @@ export class PluginManager {
       );
     }
 
+    let externalCallback: ExternalOAuthCallback | undefined;
+    const rawCallbackOrigin =
+      this.options.oauthCallbackOrigin ??
+      (await Promise.resolve()
+        .then(() => this.options.resolveOAuthCallbackOrigin?.())
+        .catch(() => undefined));
+    if (!isCurrent()) {
+      releaseAttemptAbort();
+      throw new PluginManagerError(
+        "conflict",
+        "OAuth sign-in was superseded or cancelled before starting.",
+        409,
+      );
+    }
+    const callbackUrl = normalizeOAuthCallbackUrl(rawCallbackOrigin);
+    if (callbackUrl) {
+      externalCallback = this.#oauthCallbacks.forRedirectUrl(callbackUrl);
+    }
+
     let session: OAuthConnectSession;
     try {
       session = await startPortableMcpOAuthConnect({
@@ -609,6 +650,7 @@ export class PluginManager {
         timeoutMs: this.options.oauthTimeoutMs,
         signal: attemptAbort.signal,
         fetchFn: this.options.fetchFn,
+        externalCallback,
       });
     } catch (error) {
       releaseAttemptAbort();
@@ -676,8 +718,12 @@ export class PluginManager {
       alreadyAuthorized: false,
       ...(session.authorizationUrl ? { authorizationUrl: session.authorizationUrl } : {}),
       connectId,
-      callbackHost: "127.0.0.1",
+      callbackHost: session.callbackHost ?? "127.0.0.1",
     };
+  }
+
+  handleOAuthCallback(url: URL): Promise<Response> {
+    return this.#oauthCallbacks.handleCallback(url);
   }
 
   async disconnectOAuth(request: PluginOAuthDisconnectRequest): Promise<PluginsSnapshot> {
@@ -828,6 +874,7 @@ export class PluginManager {
       entry.session.cancel();
     }
     this.#pendingOAuth.clear();
+    this.#oauthCallbacks.clear();
   }
 
   #runSerialized<T>(fn: () => Promise<T>): Promise<T> {

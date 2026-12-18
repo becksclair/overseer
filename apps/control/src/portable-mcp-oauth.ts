@@ -9,7 +9,7 @@ import type {
   OAuthTokens,
 } from "@modelcontextprotocol/sdk/shared/auth.js";
 import { isSafePluginAuthorizationUrl } from "@overseer/protocol";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { chmod, lstat, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
@@ -327,18 +327,165 @@ export function createRuntimeOAuthProvider(options: {
 export type OAuthConnectSession = {
   authorizationUrl?: string;
   alreadyAuthorized: boolean;
+  callbackHost?: string;
   waitForCompletion: () => Promise<void>;
   cancel: () => void;
 };
 
-const CALLBACK_SUCCESS_HTML =
-  '<!doctype html><html><body style="font-family:system-ui,sans-serif;padding:2rem"><h2>Connected to Overseer</h2><p>You can close this tab and return to Overseer.</p></body></html>';
-const CALLBACK_ERROR_HTML =
-  '<!doctype html><html><body style="font-family:system-ui,sans-serif;padding:2rem"><h2>Authorization did not complete</h2><p>Return to Overseer and try connecting again.</p></body></html>';
+export type ExternalOAuthCallback = {
+  redirectUrl: string;
+  register: (entry: {
+    expectedState: () => string | undefined;
+    deliver: (url: URL) => Promise<Response>;
+  }) => () => void;
+};
+
+const CALLBACK_STYLE =
+  ":root{color-scheme:light dark}body{font-family:system-ui,-apple-system,sans-serif;padding:2rem;line-height:1.5;max-width:34rem;margin:0 auto}";
+const CALLBACK_SUCCESS_HTML = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Connected to Overseer</title><style>${CALLBACK_STYLE}</style></head><body><h2>Connected to Overseer</h2><p>You can close this tab and return to Overseer.</p></body></html>`;
+const CALLBACK_ERROR_HTML = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Authorization did not complete</title><style>${CALLBACK_STYLE}</style></head><body><h2>Authorization did not complete</h2><p>Return to Overseer and try connecting again.</p></body></html>`;
+
+const MAX_OAUTH_STATE_LENGTH = 512;
+const COMPLETED_STATE_TTL_MS = 120_000;
+const MAX_COMPLETED_STATES = 32;
+const TOKEN_EXCHANGE_TIMEOUT_MS = 20_000;
+
+function callbackHtmlResponse(status: 200 | 400, body: string, closeConnection = false): Response {
+  const headers: Record<string, string> = {
+    "content-type": "text/html; charset=utf-8",
+    "cache-control": "no-store",
+    "referrer-policy": "no-referrer",
+    "x-content-type-options": "nosniff",
+    "x-frame-options": "DENY",
+    "content-security-policy":
+      "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+  };
+  if (closeConnection) headers.connection = "close";
+  return new Response(body, { status, headers });
+}
+
+function constantTimeStateEquals(supplied: string, expected: string): boolean {
+  const suppliedBytes = Buffer.from(supplied, "utf8");
+  const expectedBytes = Buffer.from(expected, "utf8");
+  if (suppliedBytes.length !== expectedBytes.length) return false;
+  return timingSafeEqual(suppliedBytes, expectedBytes);
+}
+
+type PendingCallbackEntry = {
+  expectedState: () => string | undefined;
+  deliver: (url: URL) => Promise<Response>;
+};
 
 /**
- * Starts an interactive OAuth 2.1 DCR + PKCE flow on an ephemeral loopback callback port.
- * Works identically for CLI (`overseerd plugins mcp connect`) and Settings UI (`POST /plugins/oauth/start`).
+ * Coordinates daemon-hosted HTTPS OAuth callbacks (`/v1/plugins/oauth/callback`) across
+ * concurrent pending sessions using constant-time state lookup, single-use delivery,
+ * in-flight coalescing, and a short completed-state cache for browser tab reloads.
+ */
+export class PluginOAuthCallbackRegistry {
+  readonly #entries = new Set<PendingCallbackEntry>();
+  readonly #inFlight = new Map<string, Promise<boolean>>();
+  readonly #completed = new Map<string, number>();
+  #generation = 0;
+
+  forRedirectUrl(redirectUrl: string): ExternalOAuthCallback {
+    const parsed = URL.parse(redirectUrl);
+    if (!parsed || parsed.protocol !== "https:" || parsed.username || parsed.password) {
+      throw new PortableMcpError("OAuth callback URL must be an HTTPS URL without credentials.");
+    }
+    return {
+      redirectUrl: parsed.href,
+      register: (entry) => {
+        this.#entries.add(entry);
+        return () => {
+          this.#entries.delete(entry);
+        };
+      },
+    };
+  }
+
+  async handleCallback(url: URL): Promise<Response> {
+    const state = url.searchParams.get("state");
+    if (!state || state.length > MAX_OAUTH_STATE_LENGTH) {
+      return callbackHtmlResponse(400, CALLBACK_ERROR_HTML);
+    }
+    // Scan every pending entry with constant-time comparison to avoid short-circuit timing leaks.
+    let matched: PendingCallbackEntry | undefined;
+    for (const entry of this.#entries) {
+      const expected = entry.expectedState();
+      if (expected && constantTimeStateEquals(state, expected)) {
+        matched = entry;
+      }
+    }
+    const digest = createHash("sha256").update(state).digest("hex");
+    if (matched) {
+      // Remove atomically so a single authorization callback cannot be delivered twice.
+      this.#entries.delete(matched);
+      const generation = this.#generation;
+      const outcomePromise = matched
+        .deliver(url)
+        .then((res) => {
+          const ok = res.status === 200;
+          if (ok && generation === this.#generation) this.#markCompleted(digest);
+          return ok;
+        })
+        .catch(() => false);
+      this.#inFlight.set(digest, outcomePromise);
+      try {
+        const ok = await outcomePromise;
+        return callbackHtmlResponse(
+          ok ? 200 : 400,
+          ok ? CALLBACK_SUCCESS_HTML : CALLBACK_ERROR_HTML,
+        );
+      } finally {
+        if (this.#inFlight.get(digest) === outcomePromise) {
+          this.#inFlight.delete(digest);
+        }
+      }
+    }
+    const inFlight = this.#inFlight.get(digest);
+    if (inFlight) {
+      const ok = await inFlight;
+      return callbackHtmlResponse(ok ? 200 : 400, ok ? CALLBACK_SUCCESS_HTML : CALLBACK_ERROR_HTML);
+    }
+    const now = Date.now();
+    this.#pruneCompleted(now);
+    const expiresAt = this.#completed.get(digest);
+    if (expiresAt !== undefined && expiresAt > now) {
+      return callbackHtmlResponse(200, CALLBACK_SUCCESS_HTML);
+    }
+    return callbackHtmlResponse(400, CALLBACK_ERROR_HTML);
+  }
+
+  clear(): void {
+    this.#generation += 1;
+    this.#entries.clear();
+    this.#inFlight.clear();
+    this.#completed.clear();
+  }
+
+  #markCompleted(digest: string): void {
+    const now = Date.now();
+    this.#pruneCompleted(now);
+    this.#completed.delete(digest);
+    this.#completed.set(digest, now + COMPLETED_STATE_TTL_MS);
+    while (this.#completed.size > MAX_COMPLETED_STATES) {
+      const oldest = this.#completed.keys().next().value;
+      if (oldest === undefined) break;
+      this.#completed.delete(oldest);
+    }
+  }
+
+  #pruneCompleted(now: number): void {
+    for (const [key, expiresAt] of this.#completed) {
+      if (expiresAt <= now) this.#completed.delete(key);
+    }
+  }
+}
+
+/**
+ * Starts an interactive OAuth 2.1 DCR + PKCE flow using either a daemon-hosted HTTPS callback
+ * (`externalCallback`) or an ephemeral `127.0.0.1` loopback callback server.
+ * Works identically for CLI (`overseerd plugins mcp connect`) and Settings UI (`POST /v1/plugins/oauth/start`).
  */
 export async function startPortableMcpOAuthConnect(options: {
   stateDirectory: string;
@@ -350,67 +497,112 @@ export async function startPortableMcpOAuthConnect(options: {
   timeoutMs?: number;
   signal?: AbortSignal;
   fetchFn?: typeof fetch;
+  externalCallback?: ExternalOAuthCallback;
 }): Promise<OAuthConnectSession> {
   const scope = requestedScopesForAuth(options.oauth, options.readOnly);
   const timeoutMs = options.timeoutMs ?? 5 * 60_000;
   let capturedAuthUrl: URL | undefined;
   let provider!: OverseerMcpOAuthProvider;
+  let onCancel: (() => void) | undefined;
   const cancelAbort = new AbortController();
-  const onExternalAbort = () => cancelAbort.abort();
+  const onExternalAbort = () => {
+    cancelAbort.abort();
+    onCancel?.();
+  };
   if (options.signal?.aborted) {
     throw new PortableMcpError("OAuth connection was cancelled.");
   }
   options.signal?.addEventListener("abort", onExternalAbort, { once: true });
   const baseFetch = options.fetchFn ?? fetch;
-  const cancellableFetch = ((input: RequestInfo | URL, init?: RequestInit) => {
-    if (cancelAbort.signal.aborted) {
-      return Promise.reject(new PortableMcpError("OAuth connection was cancelled."));
-    }
-    const signal = init?.signal
-      ? AbortSignal.any([init.signal, cancelAbort.signal])
-      : cancelAbort.signal;
-    return baseFetch(input, { ...init, signal });
-  }) as typeof fetch;
   const callbackPromise = Promise.withResolvers<{ code: string; state: string | null }>();
   callbackPromise.promise.catch(() => undefined);
+  const exchangeOutcome = Promise.withResolvers<boolean>();
+  exchangeOutcome.promise.catch(() => undefined);
+  let callbackSettled = false;
 
-  const server = Bun.serve({
-    hostname: "127.0.0.1",
-    port: 0,
-    fetch(req) {
-      const url = new URL(req.url);
-      if (url.pathname !== "/oauth/callback") return new Response("Not found", { status: 404 });
-      const error = url.searchParams.get("error");
-      const code = url.searchParams.get("code");
-      const state = url.searchParams.get("state");
-      const expected = provider.expectedState();
-      // Fail closed on uninitialized or mismatched CSRF state without aborting an active session.
-      if (!expected || state !== expected) {
-        return new Response(CALLBACK_ERROR_HTML, {
-          status: 400,
-          headers: { "content-type": "text/html; charset=utf-8", connection: "close" },
-        });
-      }
-      if (error || !code) {
-        callbackPromise.reject(
-          new PortableMcpError(
-            error ? `OAuth authorization denied (${error}).` : "Invalid OAuth callback parameters.",
-          ),
-        );
-        return new Response(CALLBACK_ERROR_HTML, {
-          status: 400,
-          headers: { "content-type": "text/html; charset=utf-8", connection: "close" },
-        });
-      }
-      callbackPromise.resolve({ code, state });
-      return new Response(CALLBACK_SUCCESS_HTML, {
-        status: 200,
-        headers: { "content-type": "text/html; charset=utf-8", connection: "close" },
-      });
-    },
-  });
+  const waitForExchangeOutcome = async (): Promise<boolean> => {
+    const waitLimitMs = Math.min(timeoutMs, TOKEN_EXCHANGE_TIMEOUT_MS) + 1_000;
+    let waitTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        exchangeOutcome.promise,
+        new Promise<boolean>((resolve) => {
+          waitTimer = setTimeout(() => resolve(false), waitLimitMs);
+          waitTimer.unref?.();
+        }),
+      ]);
+    } finally {
+      clearTimeout(waitTimer);
+    }
+  };
 
-  const redirectUrl = `http://127.0.0.1:${server.port}/oauth/callback`;
+  const deliverCallback = async (url: URL, closeConnection: boolean): Promise<Response> => {
+    const error = url.searchParams.get("error");
+    const code = url.searchParams.get("code");
+    const state = url.searchParams.get("state");
+    const expected = provider.expectedState();
+    // Fail closed on uninitialized, missing, oversized, or mismatched CSRF state without aborting an active session.
+    if (
+      !expected ||
+      !state ||
+      state.length > MAX_OAUTH_STATE_LENGTH ||
+      !constantTimeStateEquals(state, expected)
+    ) {
+      return callbackHtmlResponse(400, CALLBACK_ERROR_HTML, closeConnection);
+    }
+    if (callbackSettled) {
+      const ok = await waitForExchangeOutcome();
+      return callbackHtmlResponse(
+        ok ? 200 : 400,
+        ok ? CALLBACK_SUCCESS_HTML : CALLBACK_ERROR_HTML,
+        closeConnection,
+      );
+    }
+    callbackSettled = true;
+    if (error || !code) {
+      callbackPromise.reject(
+        new PortableMcpError(
+          error ? `OAuth authorization denied (${error}).` : "Invalid OAuth callback parameters.",
+        ),
+      );
+      exchangeOutcome.resolve(false);
+      return callbackHtmlResponse(400, CALLBACK_ERROR_HTML, closeConnection);
+    }
+    callbackPromise.resolve({ code, state });
+    const ok = await waitForExchangeOutcome();
+    return callbackHtmlResponse(
+      ok ? 200 : 400,
+      ok ? CALLBACK_SUCCESS_HTML : CALLBACK_ERROR_HTML,
+      closeConnection,
+    );
+  };
+
+  let server: ReturnType<typeof Bun.serve> | undefined;
+  let unregisterExternal: (() => void) | undefined;
+  let redirectUrl: string;
+  if (options.externalCallback) {
+    redirectUrl = options.externalCallback.redirectUrl;
+  } else {
+    server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      idleTimeout: 30,
+      fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname !== "/oauth/callback") return new Response("Not found", { status: 404 });
+        if (req.method !== "GET") {
+          return new Response("Method Not Allowed", {
+            status: 405,
+            headers: { allow: "GET", "cache-control": "no-store", connection: "close" },
+          });
+        }
+        return deliverCallback(url, true);
+      },
+    });
+    redirectUrl = `http://127.0.0.1:${server.port}/oauth/callback`;
+  }
+
+  const callbackHost = new URL(redirectUrl).hostname;
   provider = new OverseerMcpOAuthProvider({
     stateDirectory: options.stateDirectory,
     id: options.id,
@@ -431,11 +623,26 @@ export async function startPortableMcpOAuthConnect(options: {
   });
 
   let closed = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let stopTimer: ReturnType<typeof setTimeout> | undefined;
   const cleanup = (force = false) => {
     if (closed) return;
     closed = true;
+    clearTimeout(timer);
+    clearTimeout(stopTimer);
+    stopTimer = undefined;
     options.signal?.removeEventListener("abort", onExternalAbort);
-    server.stop(force);
+    unregisterExternal?.();
+    unregisterExternal = undefined;
+    if (server) {
+      server.stop(force);
+      if (!force) {
+        stopTimer = setTimeout(() => {
+          server?.stop(true);
+        }, 250);
+        stopTimer.unref?.();
+      }
+    }
   };
 
   try {
@@ -487,34 +694,70 @@ export async function startPortableMcpOAuthConnect(options: {
         );
   }
 
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const cancel = () => {
+  if (options.externalCallback) {
+    unregisterExternal = options.externalCallback.register({
+      expectedState: () => provider.expectedState(),
+      deliver: (url) => deliverCallback(url, false),
+    });
+  }
+
+  const scheduleGracefulCleanup = () => {
+    if (closed || stopTimer) return;
     clearTimeout(timer);
-    cancelAbort.abort();
-    callbackPromise.reject(new PortableMcpError("OAuth connection was cancelled."));
-    cleanup(true);
+    options.signal?.removeEventListener("abort", onExternalAbort);
+    unregisterExternal?.();
+    unregisterExternal = undefined;
+    stopTimer = setTimeout(() => cleanup(false), 50);
+    stopTimer.unref?.();
   };
 
-  const waitForCompletion = async () => {
-    let timedOut = false;
-    const deadline = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => {
-        timedOut = true;
-        cancelAbort.abort();
-        reject(new PortableMcpError("OAuth connection timed out waiting for browser approval."));
-      }, timeoutMs);
-      timer.unref?.();
-    });
+  let timedOut = false;
+  const cancel = () => {
+    cancelAbort.abort();
+    callbackPromise.reject(new PortableMcpError("OAuth connection was cancelled."));
+    exchangeOutcome.resolve(false);
+    if (server && callbackSettled) {
+      scheduleGracefulCleanup();
+    } else {
+      cleanup(true);
+    }
+  };
+  onCancel = cancel;
+
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      cancelAbort.abort();
+      reject(new PortableMcpError("OAuth connection timed out waiting for browser approval."));
+    }, timeoutMs);
+    timer.unref?.();
+  });
+  deadline.catch(() => undefined);
+
+  // Start awaiting callback + token exchange immediately so browser callbacks can observe the real outcome
+  // even before the caller awaits `waitForCompletion()`.
+  const completionPromise = (async () => {
     try {
       const { code } = await Promise.race([callbackPromise.promise, deadline]);
+      clearTimeout(timer);
       if (cancelAbort.signal.aborted) {
         throw new PortableMcpError("OAuth connection was cancelled.");
       }
+      const exchangeTimeout = AbortSignal.timeout(Math.min(timeoutMs, TOKEN_EXCHANGE_TIMEOUT_MS));
+      const exchangeFetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+        if (cancelAbort.signal.aborted) {
+          return Promise.reject(new PortableMcpError("OAuth connection was cancelled."));
+        }
+        const signals = init?.signal
+          ? [init.signal, cancelAbort.signal, exchangeTimeout]
+          : [cancelAbort.signal, exchangeTimeout];
+        return baseFetch(input, { ...init, signal: AbortSignal.any(signals) });
+      }) as typeof fetch;
       const finalResult = await auth(provider, {
         serverUrl: options.serverUrl,
         authorizationCode: code,
         scope,
-        fetchFn: cancellableFetch,
+        fetchFn: exchangeFetch,
       });
       if (cancelAbort.signal.aborted) {
         throw new PortableMcpError("OAuth connection was cancelled.");
@@ -522,16 +765,27 @@ export async function startPortableMcpOAuthConnect(options: {
       if (finalResult !== "AUTHORIZED") {
         throw new PortableMcpError("OAuth token exchange did not complete.");
       }
+      exchangeOutcome.resolve(true);
+    } catch (error) {
+      exchangeOutcome.resolve(false);
+      throw error;
     } finally {
       clearTimeout(timer);
-      cleanup(timedOut);
+      if (server && callbackSettled && !timedOut) {
+        // Give the loopback HTTP handler a moment to flush its 200/400 response before stopping the listener.
+        scheduleGracefulCleanup();
+      } else {
+        cleanup(timedOut || cancelAbort.signal.aborted);
+      }
     }
-  };
+  })();
+  completionPromise.catch(() => undefined);
 
   return {
     authorizationUrl: capturedAuthUrl.href,
     alreadyAuthorized: false,
-    waitForCompletion,
+    callbackHost,
+    waitForCompletion: () => completionPromise,
     cancel,
   };
 }

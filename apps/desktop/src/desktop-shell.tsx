@@ -40,7 +40,7 @@ import {
 } from "@overseer/protocol";
 import { installPanelScrollbar } from "./panel-scrollbar.ts";
 import QRCode from "qrcode";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
   activeDevices,
@@ -580,13 +580,40 @@ const desktopPluginsApi: PluginsPanelApi = {
   },
 };
 
+function isRemoteControlUrl(url: string): boolean {
+  const host = URL.parse(url)?.hostname;
+  return Boolean(host && host !== "127.0.0.1" && host !== "localhost" && host !== "[::1]");
+}
+
 function DesktopPluginsPanel() {
   const active = usePanelActive("plugins");
+  const [isRemoteHost, setIsRemoteHost] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    void window.overseer.connection
+      .get()
+      .then(({ active: route }) => {
+        if (!cancelled) {
+          setIsRemoteHost(route.mode === "remote" && isRemoteControlUrl(route.url));
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const api = useMemo<PluginsPanelApi>(
+    () => ({ ...desktopPluginsApi, isRemoteHost }),
+    [isRemoteHost],
+  );
+
   return (
     <PluginsPanel
       active={active}
       onBack={() => setPanel("settings")}
-      api={desktopPluginsApi}
+      api={api}
       className="devices-panel"
     />
   );

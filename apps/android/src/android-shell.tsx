@@ -43,6 +43,7 @@ type PluginsNativeBridge = {
   upsertPluginMarketplace(options: PluginMarketplaceUpsertRequest): Promise<unknown>;
   removePluginMarketplace(options: { id: string }): Promise<unknown>;
   refreshPluginMarketplace(options: { id: string }): Promise<unknown>;
+  openExternalUrl(options: { url: string }): Promise<void>;
 };
 
 const NativePlugins = registerPlugin<PluginsNativeBridge>("SecureCredential");
@@ -92,7 +93,11 @@ const androidPluginsApi: PluginsPanelApi = {
     pluginsSnapshotSchema.parse(await NativePlugins.removePluginMarketplace({ id })),
   refreshMarketplace: async (id) =>
     pluginsSnapshotSchema.parse(await NativePlugins.refreshPluginMarketplace({ id })),
+  openAuthorizationUrl: async (url) => {
+    await NativePlugins.openExternalUrl({ url });
+  },
   allowLocalPaths: false,
+  isRemoteHost: true,
   subscribeChanged: (listener) => {
     const handler = () => listener();
     document.addEventListener("overseer-plugins-changed", handler);

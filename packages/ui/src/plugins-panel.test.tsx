@@ -1,6 +1,11 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { PluginsPanel, type PluginsPanelApi } from "./plugins-panel.tsx";
+import {
+  PluginsPanel,
+  prunePendingAuthUrls,
+  shouldOpenPluginAuthUrlInBrowser,
+  type PluginsPanelApi,
+} from "./plugins-panel.tsx";
 
 const noopApi: PluginsPanelApi = {
   list: async () => ({ fingerprint: "abc", plugins: [], marketplaces: [] }),
@@ -58,4 +63,128 @@ test("PluginsPanel renders accessible structure and theme-aware CSS across light
   ).text();
   expect(androidHtml).toContain('class="plugins-setting" id="plugins-setting"');
   expect(androidHtml).toContain("data-open-plugins");
+});
+
+const noopOpen = async () => {};
+
+test("shouldOpenPluginAuthUrlInBrowser opens remote HTTPS callbacks everywhere and gates loopback on remote clients", () => {
+  expect(
+    shouldOpenPluginAuthUrlInBrowser(
+      { openAuthorizationUrl: noopOpen, isRemoteHost: false },
+      "127.0.0.1",
+    ),
+  ).toBe(true);
+  expect(
+    shouldOpenPluginAuthUrlInBrowser(
+      { openAuthorizationUrl: noopOpen, isRemoteHost: false },
+      "svartal.stegosaurus-aeolian.ts.net",
+    ),
+  ).toBe(true);
+  expect(
+    shouldOpenPluginAuthUrlInBrowser(
+      { openAuthorizationUrl: noopOpen, isRemoteHost: true },
+      "svartal.stegosaurus-aeolian.ts.net",
+    ),
+  ).toBe(true);
+  expect(
+    shouldOpenPluginAuthUrlInBrowser(
+      { openAuthorizationUrl: noopOpen, isRemoteHost: true },
+      "127.0.0.1",
+    ),
+  ).toBe(false);
+  expect(
+    shouldOpenPluginAuthUrlInBrowser(
+      { openAuthorizationUrl: noopOpen, isRemoteHost: true },
+      "localhost",
+    ),
+  ).toBe(false);
+  expect(
+    shouldOpenPluginAuthUrlInBrowser(
+      { openAuthorizationUrl: noopOpen, isRemoteHost: true },
+      "LOCALHOST",
+    ),
+  ).toBe(false);
+  expect(
+    shouldOpenPluginAuthUrlInBrowser(
+      { openAuthorizationUrl: noopOpen, isRemoteHost: true },
+      "127.0.1.1",
+    ),
+  ).toBe(false);
+  expect(
+    shouldOpenPluginAuthUrlInBrowser(
+      { openAuthorizationUrl: noopOpen, isRemoteHost: true },
+      undefined,
+    ),
+  ).toBe(false);
+  expect(
+    shouldOpenPluginAuthUrlInBrowser({ openAuthorizationUrl: noopOpen, isRemoteHost: true }, "::1"),
+  ).toBe(false);
+  expect(
+    shouldOpenPluginAuthUrlInBrowser(
+      { openAuthorizationUrl: undefined, isRemoteHost: false },
+      "svartal.stegosaurus-aeolian.ts.net",
+    ),
+  ).toBe(false);
+});
+
+test("prunePendingAuthUrls drops completed, disconnected, and removed servers while retaining active connecting URLs", () => {
+  const pending = {
+    "oauth:bifrost:api": "https://auth.example.test/authorize?state=1",
+    "oauth:media:api": "https://auth.example.test/authorize?state=2",
+    "oauth:removed:api": "https://auth.example.test/authorize?state=3",
+  };
+  const next = prunePendingAuthUrls(pending, {
+    fingerprint: "fp1",
+    marketplaces: [],
+    plugins: [
+      {
+        name: "bifrost",
+        displayName: "Bifrost",
+        description: "",
+        enabled: true,
+        permissionTier: "allow_low_risk",
+        skills: [],
+        managed: true,
+        mcpServers: [
+          { name: "api", type: "streamable-http", oauthStatus: "connecting", cachedToolCount: 0 },
+        ],
+      },
+      {
+        name: "media",
+        displayName: "Media",
+        description: "",
+        enabled: true,
+        permissionTier: "allow_low_risk",
+        skills: [],
+        managed: true,
+        mcpServers: [
+          { name: "api", type: "streamable-http", oauthStatus: "connected", cachedToolCount: 3 },
+        ],
+      },
+    ],
+  });
+  expect(next).toEqual({
+    "oauth:bifrost:api": "https://auth.example.test/authorize?state=1",
+  });
+  // When nothing needs pruning, returns the same object reference.
+  expect(
+    prunePendingAuthUrls(next, {
+      fingerprint: "fp2",
+      marketplaces: [],
+      plugins: [
+        {
+          name: "bifrost",
+          displayName: "Bifrost",
+          description: "",
+          enabled: true,
+          permissionTier: "allow_low_risk",
+          skills: [],
+          managed: true,
+          mcpServers: [
+            { name: "api", type: "streamable-http", oauthStatus: "connecting", cachedToolCount: 0 },
+          ],
+        },
+      ],
+    }),
+  ).toBe(next);
 });

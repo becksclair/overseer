@@ -92,39 +92,74 @@ export function enrollmentOriginFromTailscaleStatus(
   return matches.length === 1 && match ? canonicalEnrollmentOrigin(match) : undefined;
 }
 
+function killSubprocesses(procs: ReadonlyArray<ReturnType<typeof Bun.spawn>>): void {
+  for (const proc of procs) {
+    if (proc.exitCode !== null) continue;
+    try {
+      proc.kill("SIGKILL");
+    } catch {
+      // Process already exited.
+    }
+  }
+}
+
 export async function detectEnrollmentOrigin(
   daemonHost: string,
   daemonPort: number,
+  options: {
+    quiet?: boolean;
+    timeoutMs?: number;
+    commands?: readonly [readonly string[], readonly string[]];
+  } = {},
 ): Promise<string> {
-  const processes = (() => {
-    try {
-      return [
-        Bun.spawn(["tailscale", "status", "--json"], { stdout: "pipe", stderr: "inherit" }),
-        Bun.spawn(["tailscale", "serve", "status", "--json"], {
-          stdout: "pipe",
-          stderr: "inherit",
-        }),
-      ] as const;
-    } catch {
-      throw new Error(
-        "Cannot run Tailscale Serve status; pass an origin to --qr or set OVERSEER_PUBLIC_ORIGIN",
-      );
-    }
-  })();
+  const stderr = options.quiet ? "ignore" : "inherit";
+  const [statusCmd, serveCmd] = options.commands ?? [
+    ["tailscale", "status", "--json"],
+    ["tailscale", "serve", "status", "--json"],
+  ];
+  let statusProc: ReturnType<typeof Bun.spawn> | undefined;
+  let serveProc: ReturnType<typeof Bun.spawn> | undefined;
+  try {
+    statusProc = Bun.spawn([...statusCmd], { stdout: "pipe", stderr });
+    serveProc = Bun.spawn([...serveCmd], { stdout: "pipe", stderr });
+  } catch {
+    if (statusProc) killSubprocesses([statusProc]);
+    if (serveProc) killSubprocesses([serveProc]);
+    throw new Error(
+      "Cannot run Tailscale Serve status; pass an origin to --qr or set OVERSEER_PUBLIC_ORIGIN",
+    );
+  }
+  const processes = [statusProc, serveProc] as const;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
+  if (options.timeoutMs && options.timeoutMs > 0) {
+    timer = setTimeout(() => {
+      timedOut = true;
+      killSubprocesses(processes);
+    }, options.timeoutMs);
+    timer.unref?.();
+  }
   let tailscaleStatus: unknown;
   let serveStatus: unknown;
   try {
     [tailscaleStatus, serveStatus] = await Promise.all(
-      processes.map(async (process) => JSON.parse(await new Response(process.stdout).text())),
+      processes.map(async (process) =>
+        JSON.parse(await new Response(process.stdout as ReadableStream<Uint8Array>).text()),
+      ),
     );
   } catch {
+    killSubprocesses(processes);
     await Promise.all(processes.map((process) => process.exited));
+    clearTimeout(timer);
     throw new Error(
-      "Cannot read Tailscale Serve status; pass an origin to --qr or set OVERSEER_PUBLIC_ORIGIN",
+      timedOut
+        ? "Timed out reading Tailscale Serve status; pass an origin to --qr or set OVERSEER_PUBLIC_ORIGIN"
+        : "Cannot read Tailscale Serve status; pass an origin to --qr or set OVERSEER_PUBLIC_ORIGIN",
     );
   }
   const exits = await Promise.all(processes.map((process) => process.exited));
-  if (exits.some((exit) => exit !== 0))
+  clearTimeout(timer);
+  if (timedOut || exits.some((exit) => exit !== 0))
     throw new Error(
       "Cannot read Tailscale Serve status; pass an origin to --qr or set OVERSEER_PUBLIC_ORIGIN",
     );

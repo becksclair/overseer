@@ -1377,6 +1377,19 @@ export function createControlService(options: ControlServiceOptions = {}) {
           return requestFailure(error, "invalid_enrollment", 400);
         }
       }
+      if (url.pathname === "/v1/plugins/oauth/callback") {
+        if (request.method !== "GET") {
+          return new Response("Method Not Allowed", {
+            status: 405,
+            headers: { allow: "GET", "cache-control": "no-store" },
+          });
+        }
+        if (!options.plugins) {
+          return errorResponse("unavailable", "Plugins are unavailable", 503);
+        }
+        bunServer.timeout(request, 30);
+        return await options.plugins.handleOAuthCallback(url);
+      }
       if (url.pathname === "/v1/phone/mcp") {
         const threadId = options.phoneMcpKey && phoneOperatorThread(request, options.phoneMcpKey);
         if (!threadId)
