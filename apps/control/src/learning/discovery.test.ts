@@ -349,6 +349,17 @@ test("a fresh Brain conversation finds a procedure, reads it and answers, withou
   }
 }, 15_000);
 
+function effectiveRequestEffort(req: Record<string, unknown>): string | undefined {
+  const input = Array.isArray(req.input) ? (req.input as Record<string, unknown>[]) : [];
+  for (let i = input.length - 1; i >= 0; i -= 1) {
+    const item = input[i];
+    if (item?.type === "configuration_update") {
+      return (item.reasoning as { effort?: string } | undefined)?.effort;
+    }
+  }
+  return (req.reasoning as { effort?: string } | undefined)?.effort;
+}
+
 test("owner-authored procedure activates turn-scoped model/effort override and restores defaults; learned skills never elevate", async () => {
   const workspace = project();
   save(
@@ -360,6 +371,11 @@ test("owner-authored procedure activates turn-scoped model/effort override and r
       "1. Check every invariant carefully.",
       "model: gpt-6.2-sol\neffort: xhigh\n",
     ),
+  );
+  save(
+    workspace,
+    "empty-meta",
+    "---\nname: empty-meta\ndescription: Skill with empty metadata block.\nmetadata:\nmodel: gpt-6.2-sol\neffort: low\n---\n\n1. Step\n",
   );
   save(
     workspace,
@@ -432,7 +448,7 @@ test("owner-authored procedure activates turn-scoped model/effort override and r
 
     const observed = provider.requests.map((req) => ({
       model: req.model,
-      effort: (req as { reasoning?: { effort?: string } }).reasoning?.effort,
+      effort: effectiveRequestEffort(req as Record<string, unknown>),
     }));
     expect(observed).toEqual([
       { model: "gpt-6.1-terra", effort: "medium" },
@@ -443,6 +459,21 @@ test("owner-authored procedure activates turn-scoped model/effort override and r
       { model: "gpt-6.1-terra", effort: "medium" },
       { model: "gpt-6.1-terra", effort: "medium" },
     ]);
+
+    // Owner-authored skill with YAML `metadata:` (null) still loads and surfaces its override.
+    const emptyMetaBinding = discovery.bind(() => true);
+    const listed = await emptyMetaBinding.invoke(
+      findProceduresToolName,
+      { task: "empty metadata" },
+      { toolCallId: "find-empty-meta" },
+    );
+    expect(JSON.stringify(listed)).toContain("empty-meta");
+    await emptyMetaBinding.invoke(
+      readProcedureToolName,
+      { name: "empty-meta" },
+      { toolCallId: "read-empty-meta" },
+    );
+    expect(emptyMetaBinding.getSkillOverride?.()).toEqual({ model: "gpt-6.2-sol", effort: "low" });
   } finally {
     controller.abort();
     await manager.close();

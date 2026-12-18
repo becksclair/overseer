@@ -17,6 +17,7 @@ import {
   createAssistantMessageEventStream,
   createModels,
   getCurrentSystemMessage,
+  getSupportedThinkingLevels,
   normalizeContext,
   type AssistantMessage,
   type Model,
@@ -1119,6 +1120,8 @@ class BrainOperator implements OperatorContract {
   #runSkillOverride: OperatorSkillExecutionOverride | undefined;
   /** Dynamic turn-scoped skill override callback from the active tool binding. */
   #readToolSkillOverride: (() => OperatorSkillExecutionOverride | undefined) | undefined;
+  /** Deduplicates ignored-override diagnostics within one turn. */
+  readonly #loggedIgnoredOverrides = new Set<string>();
   #observation?: ObservationRun;
   // A stopped Pi turn is still journaled. It is not an outstanding instruction for
   // a successor. Only the gateway can supply relevant earlier caller words again.
@@ -1200,7 +1203,7 @@ class BrainOperator implements OperatorContract {
           if (this.#observationStarted) return override;
           this.#observationStarted = true;
           if (!this.#compactionEnabled()) return override;
-          const thresholds = this.#compactionThresholds();
+          const thresholds = this.#compactionThresholds(override.model);
           if (estimateMessagesTokens(context.messages) < thresholds.backgroundTriggerTokens) {
             return override;
           }
@@ -1208,6 +1211,7 @@ class BrainOperator implements OperatorContract {
             force: false,
             signal,
             reason: "threshold",
+            model: override.model,
           });
           if (!compacted) return override;
           this.#agent.state.messages = compacted;
@@ -1225,7 +1229,7 @@ class BrainOperator implements OperatorContract {
           }
         }
         if (!this.#compactionEnabled()) return override;
-        const thresholds = this.#compactionThresholds();
+        const thresholds = this.#compactionThresholds(override.model);
         if (estimateMessagesTokens(context.messages) < thresholds.compactAtTokens) {
           return override;
         }
@@ -1233,6 +1237,7 @@ class BrainOperator implements OperatorContract {
           force: false,
           signal,
           reason: "threshold",
+          model: override.model,
         });
         if (!compacted) return override;
         this.#agent.state.messages = compacted;
@@ -1306,7 +1311,8 @@ class BrainOperator implements OperatorContract {
       // One action at a time, so two prompts cannot both find the agent idle.
       const epoch = this.#aborts;
       // Read now: a caller that reuses or changes the context later cannot change this dispatch.
-      const { tools, effort, skillOverride } = context ?? {};
+      const { tools, effort } = context ?? {};
+      const skillOverride = context?.skillOverride ? { ...context.skillOverride } : undefined;
       result = this.#dispatching.then(() =>
         this.#attempt(action, epoch, tools, effort, skillOverride),
       );
@@ -1620,6 +1626,7 @@ class BrainOperator implements OperatorContract {
     this.#runEffort = effort;
     this.#runSkillOverride = skillOverride;
     this.#readToolSkillOverride = tools?.getSkillOverride;
+    this.#loggedIgnoredOverrides.clear();
     this.#applyTurnSkillOverride();
     this.#running = true;
     this.#piRun = true;
@@ -1647,6 +1654,12 @@ class BrainOperator implements OperatorContract {
     );
   }
 
+  #logIgnoredOverride(key: string, detail: Record<string, unknown>): void {
+    if (this.#loggedIgnoredOverrides.has(key)) return;
+    this.#loggedIgnoredOverrides.add(key);
+    this.#deps.tap?.note("brain.skill_override_ignored", detail);
+  }
+
   /**
    * Resolves the active turn-scoped skill override (dynamic tool activation takes precedence over
    * an initial dispatch override) and updates Pi's state without altering the generation's defaults.
@@ -1659,29 +1672,45 @@ class BrainOperator implements OperatorContract {
       if (candidate) {
         model = candidate;
       } else {
-        this.#deps.tap?.note("brain.skill_override_ignored", {
+        this.#logIgnoredOverride(`model:${active.model}`, {
           reason: "unknown_or_unsupported_model",
           model: active.model,
         });
       }
     }
+    const modelSupported = new Set<string>(getSupportedThinkingLevels(model));
+    const isSupportedEffort = (candidate: ThinkingLevel): boolean =>
+      THINKING_LEVELS.includes(candidate) &&
+      modelSupported.has(candidate) &&
+      (this.#deps.efforts?.has(candidate) ?? true);
+
     let level: ThinkingLevel = this.#runEffort ?? this.#defaultEffort;
     if (active?.effort !== undefined) {
       const candidate = active.effort as ThinkingLevel;
-      const supported =
-        candidate === "off"
-          ? (this.#deps.efforts?.has("off") ?? true)
-          : model.reasoning &&
-            THINKING_LEVELS.includes(candidate) &&
-            (this.#deps.efforts?.has(candidate) ?? true);
-      if (supported) {
+      if (isSupportedEffort(candidate)) {
         level = candidate;
       } else {
-        this.#deps.tap?.note("brain.skill_override_ignored", {
+        this.#logIgnoredOverride(`effort:${model.id}:${active.effort}`, {
           reason: "unsupported_effort",
           effort: active.effort,
           model: model.id,
         });
+      }
+    }
+    // Switching to another model (for example terra with default "off" -> sol where off is null)
+    // must clamp an unsupported inherited effort rather than omitting body.reasoning.
+    if (model !== this.#defaultModel && !isSupportedEffort(level)) {
+      const fallback = (["medium", "low", "high", "minimal", "xhigh", "off"] as const).find(
+        (candidate) => isSupportedEffort(candidate),
+      );
+      if (fallback) {
+        this.#logIgnoredOverride(`clamped:${model.id}:${level}`, {
+          reason: "clamped_inherited_effort",
+          from: level,
+          to: fallback,
+          model: model.id,
+        });
+        level = fallback;
       }
     }
     this.#agent.state.model = model;
@@ -1713,6 +1742,7 @@ class BrainOperator implements OperatorContract {
     this.#runEffort = undefined;
     this.#runSkillOverride = undefined;
     this.#readToolSkillOverride = undefined;
+    this.#loggedIgnoredOverrides.clear();
     if (!this.#storageLost) {
       const transcript = new Set(this.#agent.state.messages);
       const missed = this.#steered.filter((m) => !transcript.has(m));
@@ -1973,12 +2003,8 @@ class BrainOperator implements OperatorContract {
     return !this.#deps.budget && this.#deps.compaction?.enabled !== false;
   }
 
-  #compactionThresholds(): CompactionThresholds {
-    return effectiveCompactionThresholds(
-      this.#deps.model.id,
-      this.#deps.model.contextWindow,
-      this.#deps.compaction,
-    );
+  #compactionThresholds(model: Model<any> = this.#deps.model): CompactionThresholds {
+    return effectiveCompactionThresholds(model.id, model.contextWindow, this.#deps.compaction);
   }
 
   #firstKeptSequenceFor(toKeep: readonly AgentMessage[]): number {
@@ -2123,9 +2149,14 @@ class BrainOperator implements OperatorContract {
 
   async #compactMessages(
     messages: readonly AgentMessage[],
-    options: { force: boolean; signal?: AbortSignal; reason: "threshold" | "overflow" },
+    options: {
+      force: boolean;
+      signal?: AbortSignal;
+      reason: "threshold" | "overflow";
+      model?: Model<any>;
+    },
   ): Promise<AgentMessage[] | undefined> {
-    const thresholds = this.#compactionThresholds();
+    const thresholds = this.#compactionThresholds(options.model);
     const tokensBefore = estimateMessagesTokens(messages);
 
     let cutIndex: number | undefined;
@@ -2281,6 +2312,7 @@ class BrainOperator implements OperatorContract {
           force: true,
           signal: streamOptions?.signal,
           reason: "overflow",
+          model,
         });
         if (!compacted) {
           wrapper.push({ type: "error", reason: "error", error: overflowError });

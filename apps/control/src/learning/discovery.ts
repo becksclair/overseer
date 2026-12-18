@@ -44,7 +44,7 @@ const metadata = z.object({
   name: z.string(),
   description: z.string().trim().min(1),
   "disable-model-invocation": z.unknown().optional(),
-  metadata: z.record(z.string(), z.unknown()).optional(),
+  metadata: z.unknown().optional(),
   model: z.unknown().optional(),
   effort: z.unknown().optional(),
   thinking: z.unknown().optional(),
@@ -111,7 +111,12 @@ async function load(
 
     const parsedFrontmatter = Bun.YAML.parse(match[1]!);
     const fields = metadata.parse(parsedFrontmatter);
-    const learned = fields.metadata?.author === LEARNED_AUTHOR;
+    const rawMeta = fields.metadata;
+    const learned =
+      typeof rawMeta === "object" &&
+      rawMeta !== null &&
+      !Array.isArray(rawMeta) &&
+      (rawMeta as Record<string, unknown>).author === LEARNED_AUTHOR;
     const parsedOverride = parseSkillModelEffort(parsedFrontmatter);
     for (const warning of parsedOverride.warnings) onWarning?.(`Skill "${name}": ${warning}`);
     if (learned && parsedOverride.override) {

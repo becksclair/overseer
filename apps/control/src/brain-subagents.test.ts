@@ -951,9 +951,9 @@ test("plugin subagent applies single-skill and mid-turn load_plugin_skill model/
     { text: "Deep answer." },
     // Multi-skill turn 2 (restored to default: gpt-6.1-terra + medium)
     { text: "Restored default." },
-    // Multi-skill turn 3 step 1 (default) -> calls load_plugin_skill(multi-skill, light) with unknown model + minimal effort
+    // Multi-skill turn 3 step 1 (default) -> calls load_plugin_skill(multi-skill, light) with unknown model + off effort
     { calls: [{ name: "load_plugin_skill", args: { plugin: "multi-skill", skill: "light" } }] },
-    // Multi-skill turn 3 step 2 (unknown model ignored -> keeps gpt-6.1-terra, applies minimal effort)
+    // Multi-skill turn 3 step 2 (unknown model ignored -> keeps gpt-6.1-terra, applies off -> none effort)
     { text: "Light answer." },
   ]);
 
@@ -1032,5 +1032,177 @@ test("plugin subagent applies single-skill and mid-turn load_plugin_skill model/
     await provider.stop();
     ledger.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+}, 25_000);
+
+test("skill override respects model thinkingLevelMap when effort: off is unsupported on target model", async () => {
+  const provider = reviewProvider([
+    // Turn 1: gpt-6.2-sol does not support effort: off (thinkingLevelMap.off === null), so keep thread's medium
+    { text: "Sol turn 1." },
+    // Turn 2: thread default is off on gpt-6.1-terra, skill overrides model only to gpt-6.2-sol -> clamp inherited off to supported effort
+    { text: "Sol turn 2." },
+  ]);
+  const manager = new BrainOperatorManager({
+    credentialsFile: await fixtureCredentials(),
+    systemPrompt: "Test brain.",
+    baseUrl: provider.baseUrl.replace(/\/codex$/, ""),
+  });
+  const controller = new AbortController();
+  try {
+    const mediumOp = await manager.create(
+      "voice-sol-off",
+      1,
+      {
+        instanceId: BRAIN_PROVIDER,
+        model: "gpt-6.1-terra",
+        options: [{ id: "reasoningEffort", value: "medium" }],
+      },
+      "full-access",
+    );
+    const mediumEvents = (await mediumOp.events(controller.signal))[Symbol.asyncIterator]();
+    await mediumOp.dispatch(
+      { kind: "prompt", text: "Check sol with off", commandId: "sol-1" },
+      { skillOverride: { model: "gpt-6.2-sol", effort: "off" } },
+    );
+    for (;;) {
+      const next = await mediumEvents.next();
+      if (next.done || ["completed", "failed", "cancelled"].includes(next.value.kind)) break;
+    }
+
+    const offOp = await manager.create(
+      "voice-terra-off",
+      1,
+      {
+        instanceId: BRAIN_PROVIDER,
+        model: "gpt-6.1-terra",
+        options: [{ id: "reasoningEffort", value: "off" }],
+      },
+      "full-access",
+    );
+    const offEvents = (await offOp.events(controller.signal))[Symbol.asyncIterator]();
+    await offOp.dispatch(
+      { kind: "prompt", text: "Check sol from off default", commandId: "sol-2" },
+      { skillOverride: { model: "gpt-6.2-sol" } },
+    );
+    for (;;) {
+      const next = await offEvents.next();
+      if (next.done || ["completed", "failed", "cancelled"].includes(next.value.kind)) break;
+    }
+
+    const observed = provider.requests.map((req) => ({
+      model: req.model,
+      effort: effectiveRequestEffort(req as Record<string, unknown>),
+    }));
+    expect(observed).toEqual([
+      { model: "gpt-6.2-sol", effort: "medium" },
+      { model: "gpt-6.2-sol", effort: "medium" },
+    ]);
+  } finally {
+    controller.abort();
+    await manager.close();
+    await provider.stop();
+  }
+}, 20_000);
+
+test("skill override restores defaults after failed turn and evaluates compaction against the overridden model window", async () => {
+  let turnIndex = 0;
+  const provider = reviewProvider(() => {
+    turnIndex += 1;
+    // Turn 1: HTTP 400 failure on overridden gpt-6.3-astra
+    if (turnIndex === 1) return undefined;
+    // Turn 2: next turn must be back on default gpt-6.1-terra + medium (reports 260k usage — below terra's 400k threshold)
+    if (turnIndex === 2) {
+      return {
+        text: "Recovered at default.",
+        usage: { input_tokens: 260_000, output_tokens: 500, total_tokens: 260_500 },
+      };
+    }
+    // Turn 3: still on terra (400k threshold), so 260k usage must NOT trigger compaction
+    if (turnIndex === 3) {
+      return {
+        text: "Still under terra threshold.",
+        usage: { input_tokens: 265_000, output_tokens: 500, total_tokens: 265_500 },
+      };
+    }
+    // Turn 4: overridden to astra (272k window -> ~217k threshold) -> triggers compaction before sending
+    return { text: "Compacted for astra." };
+  });
+  const compactions: number[] = [];
+  const manager = new BrainOperatorManager({
+    credentialsFile: await fixtureCredentials(),
+    systemPrompt: "Test brain.",
+    baseUrl: provider.baseUrl.replace(/\/codex$/, ""),
+    compaction: {
+      enabled: true,
+      keepRecentTokens: 20,
+      summarize: async ({ messages }) => {
+        compactions.push(messages.length);
+        return "Summary of earlier turns.";
+      },
+    },
+  });
+  const controller = new AbortController();
+  try {
+    const op = await manager.create(
+      "voice-recover-compact",
+      1,
+      {
+        instanceId: BRAIN_PROVIDER,
+        model: "gpt-6.1-terra",
+        options: [{ id: "reasoningEffort", value: "medium" }],
+      },
+      "full-access",
+    );
+    const iter = (await op.events(controller.signal))[Symbol.asyncIterator]();
+    const run = async (
+      text: string,
+      commandId: string,
+      context?: OperatorDispatchContext,
+    ): Promise<string> => {
+      const res = await op.dispatch({ kind: "prompt", text, commandId }, context);
+      expect(res.kind).toBe("accepted");
+      for (;;) {
+        const next = await iter.next();
+        if (next.done) throw new Error("stream ended early");
+        if (["completed", "failed", "cancelled"].includes(next.value.kind)) {
+          return next.value.kind;
+        }
+      }
+    };
+
+    const failedOutcome = await run("Fail on astra", "c-fail", {
+      skillOverride: { model: "gpt-6.3-astra", effort: "xhigh" },
+    });
+    expect(failedOutcome).toBe("failed");
+
+    // Turns 2 & 3 on default gpt-6.1-terra (500k window / 400k threshold): 260k-265k usage stays
+    // below terra's threshold, so neither turn compacts.
+    expect(await run("First large turn on terra", "c-default-1")).toBe("completed");
+    expect(await run("Second turn on terra", "c-default-2")).toBe("completed");
+    expect(compactions).toHaveLength(0);
+
+    // Turn 4 overrides model to gpt-6.3-astra (272k contextWindow -> compactAtTokens ~217k):
+    // prepareRequest must evaluate thresholds against astra and compact BEFORE sending.
+    expect(
+      await run("Now audit on astra", "c-compact", {
+        skillOverride: { model: "gpt-6.3-astra", effort: "high" },
+      }),
+    ).toBe("completed");
+    expect(compactions.length).toBeGreaterThanOrEqual(1);
+
+    const observed = provider.requests.map((req) => ({
+      model: req.model,
+      effort: effectiveRequestEffort(req as Record<string, unknown>),
+    }));
+    expect(observed).toEqual([
+      { model: "gpt-6.3-astra", effort: "xhigh" },
+      { model: "gpt-6.1-terra", effort: "medium" },
+      { model: "gpt-6.1-terra", effort: "medium" },
+      { model: "gpt-6.3-astra", effort: "high" },
+    ]);
+  } finally {
+    controller.abort();
+    await manager.close();
+    await provider.stop();
   }
 }, 25_000);

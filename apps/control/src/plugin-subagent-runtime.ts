@@ -192,7 +192,10 @@ export async function createPluginSubagentRuntime(
   const bindingByNamespace = new Map(bindings.map((b) => [b.namespace, b]));
   const loadedSkillKeys = new Set<string>(options.initialLoadedSkills ?? []);
   let codeStore = plainScratchpad(options.initialScratchpad ?? store.getScratchpad(agentId));
+  let closed = false;
+  let turnEpoch = 0;
   let pendingInitSkillOverride: SkillModelEffortOverride | undefined;
+  let pendingInitSkillOverrideSource: string | undefined;
   let activeTurnSkillOverride: SkillModelEffortOverride | undefined;
   const autoLoadedSkillsOnInit: {
     plugin: string;
@@ -206,28 +209,51 @@ export async function createPluginSubagentRuntime(
     skillName: string,
     auto: boolean,
     trigger: string,
+    signal?: AbortSignal,
   ) => {
     const skillMeta = pkg.components.skills.find((s) => s.name === skillName);
     if (!skillMeta) return;
+    const epoch = turnEpoch;
     const loaded = await readPortablePluginSkillContent(pkg.root, skillMeta.path);
     const key = `${pkg.name}/${loaded.name}`;
     const firstLoad = !loadedSkillKeys.has(key);
     loadedSkillKeys.add(key);
     if (loaded.executionOverride) {
       if (trigger === "single_skill_init") {
-        pendingInitSkillOverride = loaded.executionOverride;
-      } else {
+        // Rehydrated subagents already executed turn 1 with the init override; do not re-arm it.
+        if (firstLoad) {
+          if (pendingInitSkillOverride && pendingInitSkillOverrideSource) {
+            note("plugin.skill_override_conflict", {
+              session: voiceSessionId,
+              agentId,
+              previousSkill: pendingInitSkillOverrideSource,
+              nextSkill: key,
+            });
+          }
+          pendingInitSkillOverride = loaded.executionOverride;
+          pendingInitSkillOverrideSource = key;
+          note("plugin.skill_override_activated", {
+            session: voiceSessionId,
+            agentId,
+            plugin: pkg.name,
+            skill: loaded.name,
+            trigger,
+            ...(loaded.executionOverride.model && { model: loaded.executionOverride.model }),
+            ...(loaded.executionOverride.effort && { effort: loaded.executionOverride.effort }),
+          });
+        }
+      } else if (!closed && !signal?.aborted && epoch === turnEpoch) {
         activeTurnSkillOverride = loaded.executionOverride;
+        note("plugin.skill_override_activated", {
+          session: voiceSessionId,
+          agentId,
+          plugin: pkg.name,
+          skill: loaded.name,
+          trigger,
+          ...(loaded.executionOverride.model && { model: loaded.executionOverride.model }),
+          ...(loaded.executionOverride.effort && { effort: loaded.executionOverride.effort }),
+        });
       }
-      note("plugin.skill_override_activated", {
-        session: voiceSessionId,
-        agentId,
-        plugin: pkg.name,
-        skill: loaded.name,
-        trigger,
-        ...(loaded.executionOverride.model && { model: loaded.executionOverride.model }),
-        ...(loaded.executionOverride.effort && { effort: loaded.executionOverride.effort }),
-      });
     }
     if (firstLoad) {
       store.recordLoadedSkill(agentId, key);
@@ -335,14 +361,20 @@ export async function createPluginSubagentRuntime(
     description: "Load a scoped plugin skill by 'plugin/skill' or unique skill name.",
     signature:
       "(name: string): Promise<{ plugin: string; skill: string; body: string; references: string[] }>",
-    async execute(rawArg) {
+    async execute(rawArg, context) {
       const query = typeof rawArg === "string" ? rawArg.trim() : "";
       if (!query) throw new Error("Provide a skill name or 'plugin/skill'.");
       if (query.includes("/")) {
         const [pluginName, skillName] = query.split("/", 2);
         const pkg = pluginName ? pluginByName.get(pluginName) : undefined;
         if (!pkg || !skillName) throw new Error(`Unknown plugin skill "${query}".`);
-        const loaded = await recordSkillLoad(pkg, skillName, false, "codemode_skill_global");
+        const loaded = await recordSkillLoad(
+          pkg,
+          skillName,
+          false,
+          "codemode_skill_global",
+          context?.signal,
+        );
         if (!loaded) throw new Error(`Skill "${skillName}" not found in plugin "${pkg.name}".`);
         return loaded;
       }
@@ -359,7 +391,13 @@ export async function createPluginSubagentRuntime(
         );
       }
       const match = matches[0]!;
-      return (await recordSkillLoad(match.pkg, match.skillName, false, "codemode_skill_global"))!;
+      return (await recordSkillLoad(
+        match.pkg,
+        match.skillName,
+        false,
+        "codemode_skill_global",
+        context?.signal,
+      ))!;
     },
   };
 
@@ -408,8 +446,6 @@ export async function createPluginSubagentRuntime(
       : []),
     ...(codemodeOverview ? ["## Code-Mode Tool Namespaces\n" + codemodeOverview] : []),
   ].join("\n\n");
-
-  let closed = false;
 
   const binding: OperatorToolBinding = {
     getSkillOverride: () => activeTurnSkillOverride,
@@ -462,7 +498,13 @@ export async function createPluginSubagentRuntime(
           };
         }
         try {
-          const loaded = await recordSkillLoad(pkg, parsed.data.skill, false, "tool_call");
+          const loaded = await recordSkillLoad(
+            pkg,
+            parsed.data.skill,
+            false,
+            "tool_call",
+            call.signal,
+          );
           if (!loaded) {
             return {
               kind: "denied",
@@ -582,6 +624,7 @@ export async function createPluginSubagentRuntime(
                 primary.name,
                 true,
                 "first_tool_call_safety_net",
+                toolCtx.signal,
               ).catch(() => undefined);
               if (loaded) {
                 autoLoadedThisRun.push({
@@ -741,14 +784,18 @@ export async function createPluginSubagentRuntime(
     consumeInitSkillOverride() {
       const override = pendingInitSkillOverride;
       pendingInitSkillOverride = undefined;
+      pendingInitSkillOverrideSource = undefined;
       return override;
     },
     resetTurnSkillOverride() {
+      turnEpoch += 1;
       activeTurnSkillOverride = undefined;
     },
     async close() {
+      turnEpoch += 1;
       activeTurnSkillOverride = undefined;
       pendingInitSkillOverride = undefined;
+      pendingInitSkillOverrideSource = undefined;
       if (closed) return;
       closed = true;
       await sandbox.close();
