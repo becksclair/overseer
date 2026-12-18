@@ -156,6 +156,16 @@ export const TOKEN_PRICES: readonly TokenPriceEntry[] = [
   }),
   tokenEntry({
     provider: "openai",
+    modelMatch: "gpt-6.2-astra-healthcare",
+    billingMode: "api",
+    inputPerMillionUsd: 8,
+    cachedInputPerMillionUsd: 0.4,
+    cacheWritePerMillionUsd: 10,
+    outputPerMillionUsd: 40,
+    tiers: tiered272k(16, 0.8, 20, 60),
+  }),
+  tokenEntry({
+    provider: "openai",
     modelMatch: "gpt-6.2-astra",
     billingMode: "api",
     inputPerMillionUsd: 8,
@@ -183,6 +193,16 @@ export const TOKEN_PRICES: readonly TokenPriceEntry[] = [
     cacheWritePerMillionUsd: 12.5,
     outputPerMillionUsd: 50,
     tiers: tiered272k(20, 2, 25, 75),
+  }),
+  tokenEntry({
+    provider: "openai",
+    modelMatch: "gpt-6.2-sol-healthcare",
+    billingMode: "api",
+    inputPerMillionUsd: 2,
+    cachedInputPerMillionUsd: 0.1,
+    cacheWritePerMillionUsd: 2.5,
+    outputPerMillionUsd: 10,
+    tiers: tiered272k(4, 0.2, 5, 15),
   }),
   tokenEntry({
     provider: "openai",
@@ -353,7 +373,37 @@ export const TOKEN_PRICES: readonly TokenPriceEntry[] = [
   }),
   tokenEntry({
     provider: "openai",
-    modelMatch: "gpt-6*",
+    modelMatch: "gpt-daybreak-blue-latest",
+    billingMode: "api",
+    inputPerMillionUsd: 5,
+    cachedInputPerMillionUsd: 0.5,
+    cacheWritePerMillionUsd: 6.25,
+    outputPerMillionUsd: 30,
+    tiers: tiered272k(10, 1, 12.5, 45),
+  }),
+  tokenEntry({
+    provider: "openai",
+    modelMatch: "gpt-daybreak-red-latest",
+    billingMode: "api",
+    inputPerMillionUsd: 12.5,
+    cachedInputPerMillionUsd: 1.25,
+    cacheWritePerMillionUsd: 15.625,
+    outputPerMillionUsd: 75,
+  }),
+  tokenEntry({
+    provider: "openai",
+    modelMatch: "gpt-6.*",
+    billingMode: "api",
+    inputPerMillionUsd: 1,
+    cachedInputPerMillionUsd: 0.05,
+    cacheWritePerMillionUsd: 1.25,
+    outputPerMillionUsd: 5,
+    tiers: tiered272k(2, 0.1, 2.5, 7.5),
+    notes: "OpenAI GPT-6.x API fallback rates with >272k context tier",
+  }),
+  tokenEntry({
+    provider: "openai",
+    modelMatch: "gpt-6",
     billingMode: "api",
     inputPerMillionUsd: 1,
     cachedInputPerMillionUsd: 0.05,
@@ -396,12 +446,39 @@ export const VOICE_PRICES: readonly VoicePriceEntry[] = [
   }),
 ];
 
+function isStartBoundary(model: string, index: number): boolean {
+  if (index === 0) return true;
+  const prev = model[index - 1];
+  return prev === "/" || prev === ":";
+}
+
+function isEndBoundary(model: string, endIndex: number): boolean {
+  if (endIndex === model.length) return true;
+  const next = model[endIndex];
+  return next === "-" || next === ":" || next === "@";
+}
+
 function matchesModel(model: string, pattern: string): boolean {
   if (pattern === "*") return true;
   if (pattern.endsWith("*")) {
-    return model.startsWith(pattern.slice(0, -1));
+    const prefix = pattern.slice(0, -1);
+    if (!prefix) return true;
+    let index = model.indexOf(prefix);
+    while (index !== -1) {
+      if (isStartBoundary(model, index)) return true;
+      index = model.indexOf(prefix, index + 1);
+    }
+    return false;
   }
-  return model.includes(pattern);
+
+  let index = model.indexOf(pattern);
+  while (index !== -1) {
+    if (isStartBoundary(model, index) && isEndBoundary(model, index + pattern.length)) {
+      return true;
+    }
+    index = model.indexOf(pattern, index + 1);
+  }
+  return false;
 }
 
 function cleanModel(model: string): string {

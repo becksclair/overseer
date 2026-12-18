@@ -106,13 +106,34 @@ test("matches specific OpenAI models before shorter prefixes and preserves flat 
   expect(resolveTokenPrice("openai", "gpt-6.1-sol-healthcare").modelMatch).toBe(
     "gpt-6.1-sol-healthcare",
   );
+  expect(resolveTokenPrice("openai", "gpt-6.2-astra-healthcare").modelMatch).toBe(
+    "gpt-6.2-astra-healthcare",
+  );
+  expect(resolveTokenPrice("openai", "gpt-6.2-sol-healthcare").modelMatch).toBe(
+    "gpt-6.2-sol-healthcare",
+  );
+  expect(resolveTokenPrice("openai", "gpt-daybreak-blue-latest").modelMatch).toBe(
+    "gpt-daybreak-blue-latest",
+  );
+  expect(resolveTokenPrice("openai", "gpt-daybreak-red-latest").modelMatch).toBe(
+    "gpt-daybreak-red-latest",
+  );
+
+  // Dated snapshots still match, while distinct version numbers do not accidentally substring-match.
+  expect(resolveTokenPrice("openai", "gpt-5.4-2026-03-01").modelMatch).toBe("gpt-5.4");
+  expect(resolveTokenPrice("openai", "gpt-5.40").modelMatch).toBe("gpt-*");
+  expect(resolveTokenPrice("openai", "gpt-5.50").modelMatch).toBe("gpt-*");
+  expect(resolveTokenPrice("openai", "gpt-60").modelMatch).toBe("gpt-*");
 
   // Non-tiered OpenAI models stay flat above 272k.
   for (const [model, expectedInRate] of [
     ["gpt-5.4-mini", 0.75],
     ["gpt-5.4-nano", 0.2],
     ["gpt-5.6-cyber", 12.5],
+    ["gpt-daybreak-red-latest", 12.5],
     ["gpt-5.2", 1], // hits flat gpt-* fallback
+    ["openai/gpt-5.2", 1],
+    ["chat:gpt-5.2", 1],
   ] as const) {
     const priced = priceLlmUsage({
       provider: "openai",
@@ -120,20 +141,66 @@ test("matches specific OpenAI models before shorter prefixes and preserves flat 
       inputTokens: 400_000,
       outputTokens: 0,
     });
+    expect(priced.unknownModel).toBe(false);
     expect(priced.appliedTierAbove).toBeNull();
     expect(priced.costUsd).toBe(Math.round(((400_000 * expectedInRate) / 1_000_000) * 1e8) / 1e8);
   }
 
-  // Future gpt-6.* API model hits tiered gpt-6* fallback.
-  const futureGpt6 = priceLlmUsage({
+  // gpt-daybreak-blue-latest applies the >272k context tier ($5/$0.5/$6.25/$30 -> $10/$1/$12.5/$45).
+  const daybreakBlueBase = priceLlmUsage({
     provider: "openai",
-    model: "gpt-6.9-preview",
-    inputTokens: 300_000,
-    outputTokens: 100_000,
+    model: "gpt-daybreak-blue-latest",
+    inputTokens: 200_000,
+    cachedInputTokens: 50_000,
+    cacheWriteTokens: 22_000,
+    outputTokens: 10_000,
   });
-  // >272k gpt-6* fallback: 300k * 2 + 100k * 7.5 = 0.60 + 0.75 = $1.35
-  expect(futureGpt6.appliedTierAbove).toBe(CONTEXT_TIER_272K);
-  expect(futureGpt6.costUsd).toBe(1.35);
+  // 200k * 5 + 50k * 0.5 + 22k * 6.25 + 10k * 30 = 1.00 + 0.025 + 0.1375 + 0.30 = $1.4625
+  expect(daybreakBlueBase.appliedTierAbove).toBeNull();
+  expect(daybreakBlueBase.costUsd).toBe(1.4625);
+
+  const daybreakBlueAbove = priceLlmUsage({
+    provider: "openai",
+    model: "gpt-daybreak-blue-latest",
+    inputTokens: 200_000,
+    cachedInputTokens: 50_000,
+    cacheWriteTokens: 22_001,
+    outputTokens: 10_000,
+  });
+  // 200k * 10 + 50k * 1 + 22,001 * 12.5 + 10k * 45 = 2.00 + 0.05 + 0.2750125 + 0.45 = $2.7750125
+  expect(daybreakBlueAbove.appliedTierAbove).toBe(CONTEXT_TIER_272K);
+  expect(daybreakBlueAbove.costUsd).toBe(2.7750125);
+
+  // Future gpt-6.* / gpt-6-* API models (plain or namespace-prefixed) hit tiered gpt-6 fallbacks.
+  for (const model of [
+    "gpt-6.9-preview",
+    "openai/gpt-6.9-preview",
+    "chat:gpt-6.9-preview",
+    "gpt-6-future",
+    "openai/gpt-6-future",
+    "chat:gpt-6-future",
+  ]) {
+    const priced = priceLlmUsage({
+      provider: "openai",
+      model,
+      inputTokens: 300_000,
+      outputTokens: 100_000,
+    });
+    // >272k gpt-6 fallback: 300k * 2 + 100k * 7.5 = 0.60 + 0.75 = $1.35
+    expect(priced.unknownModel).toBe(false);
+    expect(priced.appliedTierAbove).toBe(CONTEXT_TIER_272K);
+    expect(priced.costUsd).toBe(1.35);
+  }
+
+  // Non-namespace prefix must not falsely match gpt-* wildcard.
+  const nonNamespace = priceLlmUsage({
+    provider: "openai",
+    model: "not-gpt-5.2",
+    inputTokens: 100_000,
+    outputTokens: 0,
+  });
+  expect(nonNamespace.unknownModel).toBe(true);
+  expect(nonNamespace.costUsd).toBe(0);
 });
 
 test("keeps subscription billing at $0 above 272k and applies tiers on explicit API billing", () => {
