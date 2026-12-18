@@ -2045,6 +2045,120 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
     const orphanThinking = ctx.socket.sent.filter((msg) => msg.type === "session.thinking.append");
     expect(orphanThinking).toHaveLength(1);
     expect(orphanThinking[0]?.delegation_id).toBe("del-orphan-silent");
+
     ctx.gateway.closeCall("sess-analysis");
+  });
+
+  test("retries failed silent restraint note after sideband reconnect and stamps recordings with monotonic session startedAt", async () => {
+    const sockets: FakeSocket[] = [];
+    const recordings: Array<{
+      voiceSessionId: string;
+      providerSessionId: string;
+      startedAt: number;
+      wav: Uint8Array;
+    }> = [];
+    let sessionSeq = 0;
+    let seg2Downloaded = false;
+    const gateway = new OpenAiLiveGateway({
+      apiKey: "test-key",
+      onFunctionCall: () => {},
+      classify: async () => "none",
+      recordCalls: true,
+      timing: {
+        userTurnGapMs: 80,
+        analysisPhraseGapMs: 30,
+        analysisQuestionGapMs: 30,
+        assistantTurnGapMs: 20,
+        recordingPollMs: 15,
+      },
+      fetch: (async (url: string, init?: RequestInit) => {
+        if (url.endsWith("/v1/live/sessions") && init?.method === "POST") {
+          const id = `live_rec_${++sessionSeq}`;
+          return new Response(JSON.stringify({ session: { id }, transport: { sdp: "v=0\r\n" } }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (url.endsWith("/live_rec_1/content")) {
+          if (!seg2Downloaded) return new Response("", { status: 404 });
+          return new Response(new Uint8Array([82, 73, 70, 70]), { status: 200 });
+        }
+        if (url.endsWith("/live_rec_2/content")) {
+          seg2Downloaded = true;
+          return new Response(new Uint8Array([82, 73, 70, 70]), { status: 200 });
+        }
+        return new Response("{}", { status: 200 });
+      }) as typeof fetch,
+      socketFactory: async () => {
+        const socket = new FakeSocket();
+        sockets.push(socket);
+        setTimeout(() => socket.onopen?.(), 0);
+        return socket;
+      },
+      onRecording: (recording) => recordings.push(recording),
+      onAnalysisQuestion: async () => "Grounded readout.",
+    });
+
+    const persona = {
+      assistantName: "Kate",
+      effectiveLiveInstructions: "You are Kate.",
+      voice: "alloy",
+      language: "en" as const,
+    };
+    await gateway.createCall({
+      voiceSessionId: "sess-bugbot-290",
+      sdp: "v=0\r\n",
+      supportsAnalysisSwap: true,
+      persona,
+    });
+    await Bun.sleep(10);
+    gateway.setAnalysisMode("sess-bugbot-290", true, { source: "ui" });
+    await gateway.createCall({
+      voiceSessionId: "sess-bugbot-290",
+      sdp: "v=0\r\n",
+      supportsAnalysisSwap: true,
+      analysisSwap: "enter",
+      swapGeneration: 1,
+      persona,
+    });
+    await Bun.sleep(10);
+    const activeSocket = sockets.at(-1)!;
+    activeSocket.sent.length = 0;
+
+    const originalSend = activeSocket.send.bind(activeSocket);
+    let failSend = true;
+    activeSocket.send = (data: string) => {
+      if (failSend) throw new Error("transient socket failure");
+      originalSend(data);
+    };
+    activeSocket.emit({
+      type: "session.input_transcript.delta",
+      event_id: "bb-u1",
+      start_ms: 100,
+      end_ms: 200,
+      delta: "Why did you say that?",
+    });
+    activeSocket.emit({
+      type: "session.delegation.created",
+      event_id: "bb-del1",
+      delegation: { id: "del-bb-retry", type: "delegation", target: "client" },
+    });
+    expect(activeSocket.sent.filter((m) => m.type === "session.thinking.append")).toHaveLength(0);
+
+    failSend = false;
+    await Bun.sleep(120);
+    const retriedThinking = activeSocket.sent.filter((m) => m.type === "session.thinking.append");
+    expect(retriedThinking).toHaveLength(1);
+    expect(retriedThinking[0]?.delegation_id).toBe("del-bb-retry");
+
+    gateway.closeCall("sess-bugbot-290");
+    await Bun.sleep(150);
+    expect(recordings).toHaveLength(2);
+    // Even though live_rec_2 finished downloading before live_rec_1, startedAt preserves session order.
+    expect(recordings[0]?.providerSessionId).toBe("live_rec_2");
+    expect(recordings[1]?.providerSessionId).toBe("live_rec_1");
+    const rec1 = recordings.find((r) => r.providerSessionId === "live_rec_1")!;
+    const rec2 = recordings.find((r) => r.providerSessionId === "live_rec_2")!;
+    expect(rec1.startedAt).toBeLessThan(rec2.startedAt);
   });
 });

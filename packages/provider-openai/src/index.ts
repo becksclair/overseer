@@ -521,6 +521,8 @@ export type LiveGatewayOptions = {
   onRecording?: (recording: {
     voiceSessionId: string;
     providerSessionId: string;
+    /** Monotonic session start epoch ms (strictly ordered across hot-swap segments). */
+    startedAt: number;
     wav: Uint8Array;
   }) => void;
   onError?: (error: unknown) => void;
@@ -698,6 +700,7 @@ type PreAnalysisSnapshot = {
 type ActiveCall = {
   voiceSessionId: string;
   providerSessionId: string;
+  startedAt: number;
   mobile: boolean;
   /** Session channel (`phone_call` for SkyPhone calls, `standard` otherwise). */
   sessionChannel: "standard" | "phone_call";
@@ -1460,6 +1463,7 @@ export class OpenAiLiveGateway {
       call = {
         voiceSessionId: input.voiceSessionId,
         providerSessionId,
+        startedAt: Math.max(Date.now(), (swapFrom?.startedAt ?? 0) + 1),
         sessionChannel: effectiveSessionChannel,
         recordCall,
         locale,
@@ -5576,15 +5580,18 @@ export class OpenAiLiveGateway {
     delegationId: string | undefined,
   ): void {
     if (turn.analysisSilentThinkingSent) return;
-    turn.analysisSilentThinkingSent = true;
-    this.append(
-      call,
-      "thinking",
-      delegationId,
-      openAiPrompts(call.locale).analysisMode.pendingThinking,
-      false,
-      true,
-    );
+    if (
+      this.append(
+        call,
+        "thinking",
+        delegationId,
+        openAiPrompts(call.locale).analysisMode.pendingThinking,
+        false,
+        true,
+      )
+    ) {
+      turn.analysisSilentThinkingSent = true;
+    }
   }
 
   private async routeAnalysisQuestion(
@@ -6403,6 +6410,7 @@ export class OpenAiLiveGateway {
         this.opts.onRecording?.({
           voiceSessionId: call.voiceSessionId,
           providerSessionId: call.providerSessionId,
+          startedAt: call.startedAt,
           wav: new Uint8Array(await response.arrayBuffer()),
         });
         return;
