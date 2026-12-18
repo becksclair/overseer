@@ -1,5 +1,10 @@
 import { requestedModelSchema } from "@overseer/operator-contract";
-import { FIREWORKS_PROVIDER, FOREGROUND_PROVIDER, isForegroundModel } from "./fireworks.ts";
+import {
+  FIREWORKS_PROVIDER,
+  FOREGROUND_PROVIDER,
+  foregroundEfforts,
+  isForegroundModel,
+} from "./fireworks.ts";
 
 /** Project only provider request fields. Never retain the body, which includes conversation text. */
 export function requestedModel(body: unknown, modelId: string) {
@@ -13,10 +18,11 @@ export function requestedModel(body: unknown, modelId: string) {
       !Array.isArray(body.messages) ||
       !body.messages.length ||
       !("reasoning_effort" in body) ||
-      body.reasoning_effort !== "high"
+      typeof body.reasoning_effort !== "string" ||
+      !foregroundEfforts(modelId).includes(body.reasoning_effort)
     )
       return;
-    return { model: modelId, effort: "high" } as const;
+    return requestedModelSchema.safeParse({ model: modelId, effort: body.reasoning_effort }).data;
   }
   if (!("input" in body) || !Array.isArray(body.input)) return;
   const last: unknown = body.input.at(-1);

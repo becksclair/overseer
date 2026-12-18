@@ -53,8 +53,13 @@ describe("overseerd --brain-sign-in", () => {
     expect(stdout).toContain(join(dir, ".overseer", "brain-credentials.json"));
     // The opt-in steps are shown before the question, not only after a sign-in.
     const asked = stdout.indexOf("Sign in now?");
-    expect(stdout.indexOf("click Save driver")).toBeGreaterThan(0);
-    expect(stdout.indexOf("click Save driver")).toBeLessThan(asked);
+    expect(stdout.indexOf("New conversations and Reset use Brain automatically.")).toBeGreaterThan(
+      0,
+    );
+    expect(stdout.indexOf("New conversations and Reset use Brain automatically.")).toBeLessThan(
+      asked,
+    );
+    expect(stdout).not.toContain("Save driver");
     expect(stdout).toContain("Not signed in. Nothing was sent or stored.");
     // Not even the destination's directory is created.
     expect(await readdir(dir)).not.toContain(".overseer");

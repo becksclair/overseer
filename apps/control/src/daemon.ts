@@ -70,7 +70,6 @@ import {
   brainFromEnvironment,
   fireworksKeyFromEnvironment,
   OperatorDrivers,
-  operatorDriverFromEnvironment,
   ollamaCloudFromEnvironment,
 } from "./operator-drivers.ts";
 import { phoneOperatorAccess } from "./phone-access.ts";
@@ -251,8 +250,6 @@ async function startDaemon(
   if (gmailLabelRead)
     console.log("The desktop Brain can count messages with the selected Gmail label");
   let obsidian: Awaited<ReturnType<typeof configureObsidianRead>>;
-  // A malformed selector stops startup before anything is created on the wrong driver.
-  const operatorDriver = operatorDriverFromEnvironment(process.env);
   // Check all routes before T3 or any ledger migration that would prevent a rollback.
   const subagents = await subagentsConfigFromEnvironment(process.env, async () => ({
     providers: [
@@ -432,9 +429,8 @@ async function startDaemon(
     signal: shutdown.signal,
     onError: (message) => console.error("Learning configuration", message),
   });
-  // Brain is the default. New generations are pinned to the selected driver; the brain runs only
-  // when the daemon also has its credential.
-  ledger.operatorDriver = operatorDriver;
+  // New generations and Reset always use Brain; the brain runs only when given a credential.
+  ledger.operatorDriver = "brain";
   const brain = brainFromEnvironment(
     process.env,
     ledger.brainTranscripts.transcripts,
@@ -957,8 +953,6 @@ async function startDaemon(
     revokeAndroidDevice: (deviceId) => ledger.revokeAndroidDevice(deviceId),
     createGeminiEphemeralToken,
     geminiEnabled: gemini,
-    brainCredentialsConfigured: Boolean(brain.foreground || process.env.OVERSEER_BRAIN_CREDENTIALS),
-    brainProvider: brain.foreground?.provider === "fireworks" ? "fireworks" : undefined,
     backgroundChecksEnabled: process.env.OVERSEER_BACKGROUND_CHECKS !== "0",
     taskEffort: subagents?.foreground && {
       selection: subagents.foreground,
@@ -982,7 +976,7 @@ async function startDaemon(
             ...(quietPrepFallback && { fallback: quietPrepFallback }),
           },
         }
-      : operatorDriver === "brain" && !process.env.OVERSEER_BACKGROUND_INSTANCE && brain.foreground
+      : !process.env.OVERSEER_BACKGROUND_INSTANCE && brain.foreground
         ? {
             quietPrep: {
               brain: brain.manager,

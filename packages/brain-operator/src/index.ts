@@ -105,9 +105,12 @@ export {
   fireworksKeyReader,
   FOREGROUND_MODEL,
   FOREGROUND_PROVIDER,
+  foregroundCatalog,
+  foregroundEfforts,
   isForegroundModel,
   isForegroundSelection,
 } from "./fireworks.ts";
+import { providerModelEfforts } from "./model-efforts.ts";
 export type { BrainDiagnostic } from "./diagnostics.ts";
 export { FIREWORKS_BRAIN_MODEL } from "@overseer/operator-contract";
 import { requestedModel } from "./requested-model.ts";
@@ -303,13 +306,22 @@ function projectBrainCatalog(available: readonly Model<any>[], search?: string):
         instanceId: BRAIN_PROVIDER,
         displayName: "ChatGPT (Overseer brain)",
         driverKind: "brain",
-        models: models.map((m) => ({
-          id: m.id,
-          label: m.name,
-          options: m.reasoning
-            ? [{ id: "reasoningEffort", values: [...RUN_EFFORTS], default: "medium" }]
-            : [],
-        })),
+        models: models.map((m) => {
+          const efforts = providerModelEfforts(m);
+          return {
+            id: m.id,
+            label: m.name,
+            options: efforts.length
+              ? [
+                  {
+                    id: "reasoningEffort",
+                    values: efforts,
+                    default: efforts.includes("medium") ? "medium" : efforts[0],
+                  },
+                ]
+              : [],
+          };
+        }),
       },
     ],
   };
@@ -495,7 +507,7 @@ export class BrainOperatorManager implements OperatorManagerContract {
     const foreground = model.instanceId === FOREGROUND_PROVIDER;
     if (foreground && (policy.budget || !isForegroundSelection(model)))
       throw new OperatorBackendError(
-        "Fireworks requires the foreground Brain router with high effort",
+        "Fireworks requires the foreground Brain router with a supported effort",
       );
     const fireworks = foreground ? this.#fireworksRoute(model.model) : undefined;
     const piModel = fireworks?.model ?? this.#model(model);
@@ -632,7 +644,9 @@ export class BrainOperatorManager implements OperatorManagerContract {
       throw new OperatorBackendError("Brain thread provider changed");
     if (
       selection.instanceId === FOREGROUND_PROVIDER &&
-      (live.target.model.model !== selection.model || !isForegroundSelection(selection))
+      (live.target.model.model !== selection.model ||
+        !isForegroundSelection(selection) ||
+        live.target.model.options[0]?.value !== selection.options[0]?.value)
     )
       throw new OperatorBackendError("Brain thread model changed");
   }
@@ -957,6 +971,7 @@ export class AnthropicChildManager extends ApiKeyChildManager {
 
 function thinkingLevel(selection: OperatorModelSelection): ThinkingLevel | undefined {
   const value = selection.options.find((o) => o.id === "reasoningEffort")?.value;
+  if (value === "none") return "off";
   return THINKING_LEVELS.find((level) => level === value);
 }
 

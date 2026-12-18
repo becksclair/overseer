@@ -703,6 +703,25 @@ export const SETTINGS_CAPABILITIES_BASE = {
     ],
   },
 } as const;
+/** Active Brain provider/model and its catalog-derived reasoning effort options. */
+export const brainCapabilitiesSchema = z
+  .object({
+    provider: z.string().min(1).max(128),
+    provider_label: z.string().min(1).max(128),
+    model: z.string().min(1).max(256),
+    model_label: z.string().min(1).max(256),
+    effort: z
+      .object({
+        id: z.string().min(1).max(128),
+        values: z.array(operatorOptionValueSchema).min(1).max(32),
+        default: operatorOptionValueSchema.optional(),
+      })
+      .strict()
+      .nullable(),
+  })
+  .strict();
+export type BrainCapabilities = z.infer<typeof brainCapabilitiesSchema>;
+
 export const settingsCapabilitiesSchema = z
   .object({
     schema_version: z.literal(SETTINGS_SCHEMA_VERSION),
@@ -779,6 +798,8 @@ export const settingsCapabilitiesSchema = z
           .max(32),
       })
       .strict(),
+    /** Active Brain provider/model catalog entry for Operator effort settings. */
+    brain: brainCapabilitiesSchema.optional(),
     application: z
       .object({
         live: z.array(z.string().min(1)),
@@ -810,11 +831,44 @@ export function isOperatorReasoningOption(id: string) {
   return OPERATOR_REASONING_OPTION_IDS.has(id);
 }
 
-/** The selected operator model's reasoning-effort option, as the settings screens offer it. */
+/**
+ * Resolves a stored operator option list against a Brain model's catalog effort definition.
+ * Returns the matched effort (or catalog fallback) and whether an explicit effort option was present.
+ */
+export function resolveBrainEffort(
+  options: ReadonlyArray<{ id: string; value: string | number | boolean }>,
+  effort: NonNullable<BrainCapabilities["effort"]>,
+): { id: string; values: string[]; value: string | undefined; hasOption: boolean } {
+  const { id } = effort;
+  const values = effort.values.map(String);
+  const raw =
+    options.find((option) => option.id === id)?.value ??
+    options.find((option) => OPERATOR_REASONING_OPTION_IDS.has(option.id))?.value;
+  let requested = raw === undefined ? undefined : String(raw);
+  if (requested === "off" && values.includes("none") && !values.includes("off")) requested = "none";
+  const fallback =
+    effort.default !== undefined && values.includes(String(effort.default))
+      ? String(effort.default)
+      : values[0];
+  const value = requested !== undefined && values.includes(requested) ? requested : fallback;
+  return { id, values, value, hasOption: raw !== undefined };
+}
+
+/**
+ * The selected operator model's reasoning-effort option, as the settings screens offer it.
+ * When `brain` capabilities are present, choices come strictly from the active Brain provider's
+ * model catalog (falling back to that model's default if the stored effort is unsupported).
+ */
 export function operatorReasoningChoice(
   operator: OperatorSettings,
   catalog: SettingsCapabilities["operator"],
+  brain?: BrainCapabilities,
 ): { id: string; values: string[]; value: string } | undefined {
+  if (brain !== undefined) {
+    if (!brain.effort) return undefined;
+    const { id, values, value } = resolveBrainEffort(operator.options, brain.effort);
+    return value === undefined ? undefined : { id, values, value };
+  }
   const model = catalog.providers
     .find((provider) => provider.instance_id === operator.provider_instance_id)
     ?.models.find((entry) => entry.id === operator.model);
@@ -871,34 +925,6 @@ export const defaultSettingsRecordSchema = z
     settings: voiceSettingsSchema,
   })
   .strict();
-/** The driver new operator generations are created on: T3 Code, or Overseer's own brain. */
-export const operatorDriverSchema = z.enum(["t3", "brain"]);
-export type OperatorDriver = z.infer<typeof operatorDriverSchema>;
-/**
- * The driver setting, kept apart from the voice settings so their wire shapes stay as released
- * clients parse them. `override` is null while the daemon's environment selector applies.
- */
-export const operatorDriverSettingSchema = z
-  .object({
-    revision: z.number().int().positive(),
-    override: operatorDriverSchema.nullable(),
-    environment: operatorDriverSchema,
-    effective: operatorDriverSchema,
-    /** Whether a brain credential file is configured; it is not read or checked. */
-    brain_credentials_configured: z.boolean(),
-    /** Present when the foreground Brain uses the metered Fireworks route. */
-    brain_provider: z.literal("fireworks").optional(),
-  })
-  .strict();
-export type OperatorDriverSetting = z.infer<typeof operatorDriverSettingSchema>;
-/** Sets the override, or clears it back to the environment with `driver: null`. */
-export const operatorDriverUpdateSchema = z
-  .object({
-    expectedRevision: z.number().int().positive(),
-    driver: operatorDriverSchema.nullable(),
-  })
-  .strict();
-export type OperatorDriverUpdate = z.infer<typeof operatorDriverUpdateSchema>;
 /** Daemon-persisted live camera and camera affect-awareness toggles (both default to on). */
 export const cameraSettingsSchema = z
   .object({

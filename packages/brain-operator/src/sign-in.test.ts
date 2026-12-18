@@ -101,7 +101,8 @@ describe("brain sign-in", () => {
     // The daemon.env line it shows reads back as this destination, quoted or not.
     const line = shown[0]!.split("\n").find((l) => l.trimStart().startsWith("OVERSEER_BRAIN_"));
     expect(parseEnv(line!.trim()).OVERSEER_BRAIN_CREDENTIALS).toBe(destination);
-    expect(shown[0]).toContain("click Save driver");
+    expect(shown[0]).toContain("New conversations and Reset use Brain automatically.");
+    expect(shown[0]).not.toContain("Save driver");
     expect(JSON.parse(await readFile(destination, "utf8"))).toEqual({ "openai-codex": CREDENTIAL });
     expect((await stat(destination)).mode & 0o777).toBe(0o600);
     expect((await stat(join(home, ".overseer"))).mode & 0o777).toBe(0o700);

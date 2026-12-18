@@ -2,7 +2,12 @@ import { expect, test } from "bun:test";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { BrainOperatorManager } from "./index.ts";
-import { FIREWORKS_CONTEXT_WINDOW, fireworksRoute } from "./fireworks.ts";
+import {
+  FIREWORKS_CONTEXT_WINDOW,
+  fireworksRoute,
+  foregroundCatalog,
+  foregroundEfforts,
+} from "./fireworks.ts";
 import { requestedModel } from "./requested-model.ts";
 import { startCompletionsFixture } from "./testing/completions-fixture.ts";
 import { freshTestDirectory } from "./testing/test-directory.ts";
@@ -59,9 +64,15 @@ for (const [id, other, checkpoint] of [
   [latest, previous, "1214"],
   [previous, latest, "1017"],
 ] as const) {
-  test(`Fireworks ${checkpoint} reports only its own High request and refuses a different router`, async () => {
+  test(`Fireworks ${checkpoint} exposes Pi catalog efforts, reports supported requests, and refuses other routers or unsupported efforts`, async () => {
     const route = fireworksRoute(undefined, [], "http://127.0.0.1:1/v1", id);
     expect(FIREWORKS_CONTEXT_WINDOW).toBe(1_048_576);
+    expect(foregroundEfforts(id)).toEqual(["none", "low", "high", "max"]);
+    expect(foregroundCatalog(id).providers[0]?.models[0]).toMatchObject({
+      id,
+      label: `DeepSeek V4.1 Flash ${checkpoint} Ultrafast`,
+      options: [{ id: "reasoningEffort", values: ["none", "low", "high", "max"], default: "high" }],
+    });
     expect(route.model).toMatchObject({
       id,
       provider: "fireworks",
@@ -78,13 +89,25 @@ for (const [id, other, checkpoint] of [
       max_tokens: 8192,
       stream: true,
     };
-    expect(requestedModel(body, id)).toEqual({ model: id, effort: "high" });
+    for (const effort of ["none", "low", "high", "max"] as const) {
+      expect(requestedModel({ ...body, reasoning_effort: effort }, id)).toEqual({
+        model: id,
+        effort,
+      });
+    }
     expect(requestedModel(body, other)).toBeUndefined();
-    expect(requestedModel({ ...body, reasoning_effort: "low" }, id)).toBeUndefined();
+    expect(requestedModel({ ...body, reasoning_effort: "medium" }, id)).toBeUndefined();
+    expect(requestedModel({ ...body, reasoning_effort: "xhigh" }, id)).toBeUndefined();
     await expect(
       route.fetch(route.model.baseUrl + "/chat/completions", {
         method: "POST",
         body: JSON.stringify({ ...body, model: other }),
+      }),
+    ).rejects.toThrow("Unexpected Fireworks Brain request");
+    await expect(
+      route.fetch(route.model.baseUrl + "/chat/completions", {
+        method: "POST",
+        body: JSON.stringify({ ...body, reasoning_effort: "medium" }),
       }),
     ).rejects.toThrow("Unexpected Fireworks Brain request");
   });
@@ -186,5 +209,67 @@ test("production Fireworks requests always set stream_options.include_usage and 
   } finally {
     await manager.close();
     server.stop(true);
+  }
+});
+
+test("Fireworks sends each catalog-supported effort on the wire and rejects unsupported efforts", async () => {
+  const key = join(await freshTestDirectory("fireworks-efforts-"), "key");
+  await writeFile(key, "fw_synthetic\n", { mode: 0o600 });
+  const fixture = startCompletionsFixture();
+  const manager = new BrainOperatorManager({
+    systemPrompt: "Synthetic effort test",
+    fireworksKeyFile: key,
+    fireworksTestBaseUrl: fixture.baseUrl,
+  });
+  try {
+    for (const [index, effort] of (["none", "low", "high", "max"] as const).entries()) {
+      const operator = await manager.create(`effort-${effort}`, index + 1, {
+        instanceId: "fireworks",
+        model: latest,
+        options: [{ id: "reasoningEffort", value: effort }],
+      });
+      const events = await operator.events();
+      await operator.dispatch({
+        kind: "prompt",
+        text: `Ask at ${effort}`,
+        commandId: `c-${effort}`,
+      });
+      for await (const event of events) {
+        if (["completed", "failed", "cancelled"].includes(event.kind)) {
+          expect(event.kind).toBe("completed");
+          break;
+        }
+      }
+    }
+    expect(fixture.requests.map((request) => request.reasoningEffort)).toEqual([
+      "none",
+      "low",
+      "high",
+      "max",
+    ]);
+    await expect(
+      manager.create("effort-medium", 1, {
+        instanceId: "fireworks",
+        model: latest,
+        options: [{ id: "reasoningEffort", value: "medium" }],
+      }),
+    ).rejects.toThrow("supported effort");
+    await expect(
+      manager.create("effort-xhigh", 1, {
+        instanceId: "fireworks",
+        model: latest,
+        options: [{ id: "reasoningEffort", value: "xhigh" }],
+      }),
+    ).rejects.toThrow("supported effort");
+    await expect(
+      manager.create("effort-none", 1, {
+        instanceId: "fireworks",
+        model: latest,
+        options: [{ id: "reasoningEffort", value: "high" }],
+      }),
+    ).rejects.toThrow("model changed");
+  } finally {
+    await manager.close();
+    fixture.stop();
   }
 });

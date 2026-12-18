@@ -24,6 +24,7 @@ import {
   DRIVE_LOOKUP_INSTRUCTION,
   WINDOW_LOOKUP_INSTRUCTION,
   DEFAULT_VOICE_SETTINGS,
+  settingsCapabilitiesSchema,
   type VoiceSettings,
 } from "@overseer/protocol";
 import { OpenAiLiveGateway, type ReplyJudge } from "@overseer/provider-openai";
@@ -192,7 +193,6 @@ async function daemonParts(
         ledger.operatorGenerationDriver(voiceSessionId, threadGeneration),
       ),
       ledger,
-      brainCredentialsConfigured: brainEnabled,
       authenticate,
       fastmailRead: fastmail,
       ...(judgeReply && { judgeReply }),
@@ -1343,7 +1343,7 @@ describe("brain driver", () => {
           expect(outcome?.type).toBe("TaskCompleted");
           expect(captures).toEqual([target]);
           expect(fixture.requests.map((r) => [r.model, r.reasoningEffort, r.tools])).toEqual(
-            [1, 1].map((n) => [model, "high", n]),
+            [1, 1].map((n) => [model, "low", n]),
           );
           expect(wire).toHaveLength(2);
           expect(wire[0]).not.toContain(encoded);
@@ -3667,70 +3667,20 @@ describe("brain driver", () => {
     }
   });
 
-  test("the driver setting pins new generations; a later change waits for Reset", async () => {
-    const { fixture, openLedger, start } = await daemonParts();
-    // The environment selects T3, so only the setting moves work onto the brain.
-    let ledger = openLedger("t3");
-    let { runtime, t3 } = await start(ledger);
-    const setDriver = async (expectedRevision: number, driver: string | null) =>
-      (
-        await fetch(`http://127.0.0.1:${runtime.port}/v1/settings/operator-driver`, {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ expectedRevision, driver }),
-        })
-      ).json();
-    let control: Awaited<ReturnType<typeof connect>> | undefined;
-    try {
-      expect(await setDriver(1, "brain")).toMatchObject({ effective: "brain" });
-      ledger.startSessionConnection("voice-1", "openai", "desktop", SETTINGS);
-      expect(ledger.operatorGeneration("voice-1")?.driver).toBe("brain");
-      control = await connect(runtime.port!, "voice-1");
-      control.send(task("voice-1", control.epoch, "c1", "On the brain"));
-      await until(() => outcomes(ledger, "voice-1").length === 1);
-      expect(fixture.requests).toHaveLength(1);
-
-      // Cleared back to the environment: the session's generation keeps the brain.
-      expect(await setDriver(2, null)).toMatchObject({ override: null, effective: "t3" });
-      control.send(task("voice-1", control.epoch, "c2", "Still the brain"));
-      await until(() => outcomes(ledger, "voice-1").length === 2);
-      expect(fixture.requests).toHaveLength(2);
-      expect(t3.created).toEqual([]);
-    } finally {
-      control?.close();
-      await runtime.close();
-      ledger.close();
-    }
-
-    // A restart resumes the generation on the driver it was pinned to.
-    ledger = openLedger("t3");
-    ({ runtime, t3 } = await start(ledger));
-    control = await connect(runtime.port!, "voice-1");
-    try {
-      control.send(task("voice-1", control.epoch, "c3", "Brain after restart"));
-      await until(() => outcomes(ledger, "voice-1").length === 3);
-      expect(fixture.requests).toHaveLength(3);
-
-      // Reset pins the next generation to what is in force now: the environment's T3.
-      control.send(reset("voice-1", control.epoch, "r1", 1));
-      await until(() => ledger.operatorGeneration("voice-1")?.threadGeneration === 2);
-      expect(ledger.operatorGeneration("voice-1")?.driver).toBe("t3");
-      control.send(task("voice-1", control.epoch, "c4", "Now T3"));
-      await until(() => outcomes(ledger, "voice-1").length === 4);
-      expect(t3.created).toEqual(["voice-1"]);
-      expect(fixture.requests).toHaveLength(3);
-    } finally {
-      control.close();
-      await runtime.close();
-      ledger.close();
-    }
-  });
-
-  test("with no override, new sessions and Reset default to Brain while pinned T3 generations stay on T3", async () => {
+  test("new sessions and Reset always use Brain while ignoring any legacy operator_driver_override row", async () => {
     const { directory, fixture, openLedger, start } = await daemonParts();
     const path = join(directory, "ledger.sqlite");
-    // Seed an existing bound T3 session from before the default switch.
+    // Seed an existing bound T3 session and a legacy DB override row pointing at T3.
     let ledger = openLedger("t3");
+    ledger.database.exec(`
+      CREATE TABLE IF NOT EXISTS operator_driver_override (
+        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+        driver TEXT,
+        revision INTEGER NOT NULL,
+        updated_at TEXT NOT NULL
+      ) STRICT;
+      INSERT OR REPLACE INTO operator_driver_override VALUES (1, 't3', 3, '2026-12-17T00:00:00.000Z');
+    `);
     const epoch = startBoundSession(
       ledger,
       "voice-legacy",
@@ -3760,14 +3710,16 @@ describe("brain driver", () => {
       ledger.close();
     }
 
-    // Reopen with default Ledger settings (no OVERSEER_OPERATOR_DRIVER override).
+    // Reopen with default Ledger settings: new sessions and Reset use Brain despite the legacy row.
     ledger = new Ledger(path, SETTINGS);
     ({ runtime, t3 } = await start(ledger));
     let legacyControl: Awaited<ReturnType<typeof connect>> | undefined;
     let freshControl: Awaited<ReturnType<typeof connect>> | undefined;
     try {
       expect(ledger.operatorDriver).toBe("brain");
-      expect(ledger.operatorDriverOverride()).toEqual({ revision: 1, driver: null });
+      expect(
+        (await fetch(`http://127.0.0.1:${runtime.port}/v1/settings/operator-driver`)).status,
+      ).toBe(404);
 
       // Existing pinned T3 generation keeps running on T3 and preserves stored history.
       legacyControl = await connect(runtime.port!, "voice-legacy");
@@ -3809,7 +3761,7 @@ describe("brain driver", () => {
     }
   });
 
-  test("default launch without Codex sign-in or overrides fails closed on Brain while preserving T3 and explicit T3 override", async () => {
+  test("default launch without Codex sign-in fails closed on Brain while preserving pinned T3 generations", async () => {
     const { directory, fixture, openLedger, start } = await daemonParts();
     const path = join(directory, "ledger.sqlite");
     // Seed a bound T3 generation from before the default switch.
@@ -3834,21 +3786,12 @@ describe("brain driver", () => {
     );
     ledger.close();
 
-    // Reopen with default Ledger settings, no Codex sign-in (brainEnabled = false), and no override.
+    // Reopen with default Ledger settings and no Codex sign-in (brainEnabled = false).
     ledger = new Ledger(path, SETTINGS);
     const { runtime, t3 } = await start(ledger, new RecordingT3(), false);
-    const driverUrl = `http://127.0.0.1:${runtime.port}/v1/settings/operator-driver`;
     let legacyControl: Awaited<ReturnType<typeof connect>> | undefined;
     let freshControl: Awaited<ReturnType<typeof connect>> | undefined;
     try {
-      expect(await (await fetch(driverUrl)).json()).toEqual({
-        revision: 1,
-        override: null,
-        environment: "brain",
-        effective: "brain",
-        brain_credentials_configured: false,
-      });
-
       // New session defaults to Brain and fails closed unsent when no Brain credential is configured.
       ledger.startSessionConnection("voice-fresh", "openai", "desktop", SETTINGS);
       expect(ledger.operatorGeneration("voice-fresh")?.driver).toBe("brain");
@@ -3868,42 +3811,155 @@ describe("brain driver", () => {
       await until(() => outcomes(ledger, "voice-legacy").length === 1);
       expect(outcomes(ledger, "voice-legacy")[0]).toMatchObject({ type: "TaskCompleted" });
       expect(t3.actions.filter((action) => action.kind === "prompt")).toHaveLength(1);
-
-      // Explicit Brain override stays rejected without credentials; explicit T3 override works and applies on Reset.
-      const refusedBrain = await fetch(driverUrl, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ expectedRevision: 1, driver: "brain" }),
-      });
-      expect(refusedBrain.status).toBe(400);
-      expect(await refusedBrain.json()).toMatchObject({
-        error: { code: "brain_credentials_missing" },
-      });
-      const switchedToT3 = await fetch(driverUrl, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ expectedRevision: 1, driver: "t3" }),
-      });
-      expect(switchedToT3.status).toBe(200);
-      expect(await switchedToT3.json()).toMatchObject({
-        revision: 2,
-        override: "t3",
-        environment: "brain",
-        effective: "t3",
-        brain_credentials_configured: false,
-      });
-      freshControl.send(reset("voice-fresh", freshControl.epoch, "r-to-t3", 1));
-      await until(() => ledger.operatorGeneration("voice-fresh")?.threadGeneration === 2);
-      expect(ledger.operatorGenerationDriver("voice-fresh", 1)).toBe("brain");
-      expect(ledger.operatorGeneration("voice-fresh")).toMatchObject({
-        threadGeneration: 2,
-        driver: "t3",
-      });
     } finally {
       freshControl?.close();
       legacyControl?.close();
       await runtime.close();
       ledger.close();
+    }
+  });
+
+  test("saving Operator effort in default settings changes the wire reasoning effort for new Fireworks and Codex Brain sessions", async () => {
+    const { directory, fixture: codex, openLedger, start } = await daemonParts();
+    const keyFile = join(directory, "fireworks.key");
+    writeFileSync(keyFile, "fw_synthetic\n", { mode: 0o600 });
+    const fireworks = startCompletionsFixture();
+    cleanups.push(() => fireworks.stop());
+
+    const fwLedger = openLedger("brain");
+    const fwManager = new BrainOperatorManager({
+      projectId: BRAIN_PROJECT_ID,
+      systemPrompt: "Fixture prompt",
+      transcripts: fwLedger.brainTranscripts.transcripts,
+      fireworksKeyFile: keyFile,
+      fireworksTestBaseUrl: fireworks.baseUrl,
+    });
+    const fwDrivers = new OperatorDrivers(
+      new RecordingT3(),
+      {
+        manager: fwManager,
+        model: DEFAULT_BRAIN_MODEL,
+        foreground: { provider: FIREWORKS_PROVIDER, model: FIREWORKS_BRAIN_MODEL },
+      },
+      (id, generation) => fwLedger.operatorGenerationDriver(id, generation),
+    );
+    const { runtime: fwRuntime } = await start(
+      fwLedger,
+      new RecordingT3(),
+      true,
+      undefined,
+      undefined,
+      {
+        operators: fwDrivers,
+      },
+    );
+    const fwSockets: Array<Awaited<ReturnType<typeof connect>>> = [];
+    try {
+      const base = `http://127.0.0.1:${fwRuntime.port}/v1`;
+      const caps = settingsCapabilitiesSchema.parse(
+        await (await fetch(`${base}/settings/capabilities?includeBrain=1`)).json(),
+      );
+      expect(caps.brain?.effort).toEqual({
+        id: "reasoningEffort",
+        values: ["none", "low", "high", "max"],
+        default: "high",
+      });
+
+      let defaults = (await (await fetch(`${base}/settings/defaults`)).json()) as {
+        revision: number;
+        settings: typeof DEFAULT_VOICE_SETTINGS;
+      };
+      for (const effort of ["none", "low", "high", "max", "medium"] as const) {
+        const saved = (await (
+          await fetch(`${base}/settings/defaults`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              expectedRevision: defaults.revision,
+              settings: {
+                ...defaults.settings,
+                operator: {
+                  ...defaults.settings.operator,
+                  options: [{ id: "reasoningEffort", value: effort }],
+                },
+              },
+            }),
+          })
+        ).json()) as typeof defaults;
+        defaults = saved;
+        const sessionId = `fw-effort-${effort}`;
+        fwLedger.startSessionConnection(sessionId, "openai", "desktop");
+        const socket = await connect(fwRuntime.port!, sessionId);
+        fwSockets.push(socket);
+        socket.send(task(sessionId, socket.epoch, `fw-${effort}`, `Hello at ${effort}`));
+        await until(() => outcomes(fwLedger, sessionId).length === 1);
+      }
+      // Supported efforts reach Fireworks verbatim; unsupported "medium" falls back to "high".
+      expect(fireworks.requests.map((r) => r.reasoningEffort)).toEqual([
+        "none",
+        "low",
+        "high",
+        "max",
+        "high",
+      ]);
+    } finally {
+      for (const socket of fwSockets) socket.close();
+      await fwRuntime.close();
+      fwLedger.close();
+    }
+
+    const codexLedger = openLedger("brain", join(directory, "codex.sqlite"));
+    const { runtime: codexRuntime } = await start(codexLedger);
+    const codexSockets: Array<Awaited<ReturnType<typeof connect>>> = [];
+    try {
+      const base = `http://127.0.0.1:${codexRuntime.port}/v1`;
+      const caps = settingsCapabilitiesSchema.parse(
+        await (await fetch(`${base}/settings/capabilities?includeBrain=1`)).json(),
+      );
+      expect(caps.brain?.effort).toEqual({
+        id: "reasoningEffort",
+        values: ["none", "low", "medium", "high", "xhigh", "max"],
+        default: "medium",
+      });
+      let defaults = (await (await fetch(`${base}/settings/defaults`)).json()) as {
+        revision: number;
+        settings: typeof DEFAULT_VOICE_SETTINGS;
+      };
+      for (const effort of ["none", "medium", "xhigh", "max"] as const) {
+        const saved = (await (
+          await fetch(`${base}/settings/defaults`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              expectedRevision: defaults.revision,
+              settings: {
+                ...defaults.settings,
+                operator: {
+                  ...defaults.settings.operator,
+                  options: [{ id: "reasoningEffort", value: effort }],
+                },
+              },
+            }),
+          })
+        ).json()) as typeof defaults;
+        defaults = saved;
+        const sessionId = `codex-effort-${effort}`;
+        codexLedger.startSessionConnection(sessionId, "openai", "desktop");
+        const socket = await connect(codexRuntime.port!, sessionId);
+        codexSockets.push(socket);
+        socket.send(task(sessionId, socket.epoch, `codex-${effort}`, `Hello at ${effort}`));
+        await until(() => outcomes(codexLedger, sessionId).length === 1);
+      }
+      expect(codex.requests.map((r) => r.reasoningEffort)).toEqual([
+        "none",
+        "medium",
+        "xhigh",
+        "max",
+      ]);
+    } finally {
+      for (const socket of codexSockets) socket.close();
+      await codexRuntime.close();
+      codexLedger.close();
     }
   });
 
@@ -4055,7 +4111,7 @@ describe("brain driver", () => {
       expect(t3.actions.filter((action) => action.kind === "prompt")).toHaveLength(1);
       expect(t3.created).toEqual([]);
 
-      // The sessions' low T3 effort never reaches Fireworks, and only the resume carries history.
+      // The sessions' supported effort ("low") reaches Fireworks, and only the resume carries history.
       expect(
         fixture.requests.map((request, index) => [
           request.model,
@@ -4063,10 +4119,10 @@ describe("brain driver", () => {
           wire[index]!.includes("Remember blue"),
         ]),
       ).toEqual([
-        [FIREWORKS_1017_MODEL, "high", true],
-        [FIREWORKS_1017_MODEL, "high", true],
-        [FIREWORKS_BRAIN_MODEL, "high", false],
-        [FIREWORKS_BRAIN_MODEL, "high", false],
+        [FIREWORKS_1017_MODEL, "low", true],
+        [FIREWORKS_1017_MODEL, "low", true],
+        [FIREWORKS_BRAIN_MODEL, "low", false],
+        [FIREWORKS_BRAIN_MODEL, "low", false],
       ]);
       expect(codex.requests).toHaveLength(0);
     } finally {

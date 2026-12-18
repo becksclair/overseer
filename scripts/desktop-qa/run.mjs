@@ -514,6 +514,32 @@ try {
         () => getComputedStyle(document.querySelector(".panel-scrollbar")).opacity === "0",
       );
       await page.screenshot({ path: `test-results/settings-${colorScheme}.png` });
+      assert.equal(
+        await panel.locator("#operator-driver-form").count(),
+        0,
+        "Operator driver form must be removed",
+      );
+      assert.equal(
+        await panel.locator("#settings-status").textContent(),
+        "",
+        "Settings header must not expose internal revision status when idle",
+      );
+      const effortInfo = await panel.evaluate(() => {
+        const select = document.querySelector("#settings-effort");
+        const label = select?.closest("label")?.firstChild?.textContent?.trim();
+        const options = [...(select?.querySelectorAll("option") ?? [])].map((item) => ({
+          value: item.value,
+          label: item.textContent,
+        }));
+        return { label, options, value: select?.value };
+      });
+      assert.equal(effortInfo.label, "Operator effort");
+      assert.deepEqual(effortInfo.options, [
+        { value: "none", label: "None" },
+        { value: "low", label: "Low" },
+        { value: "high", label: "High" },
+        { value: "max", label: "Max" },
+      ]);
       const dimensions = await panel.evaluate((node) => ({
         gutter: node.offsetWidth - node.clientWidth,
         scrollable: node.scrollHeight > node.clientHeight,

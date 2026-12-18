@@ -132,12 +132,14 @@ interface Window {
         sessionId: string,
         choice?: import("@overseer/protocol").OperatorModelChoice,
       ): Promise<SettingsResponse>;
-      capabilities(search?: string, includeFavorites?: boolean): Promise<SettingsResponse>;
+      capabilities(
+        search?: string,
+        includeFavorites?: boolean,
+        includeBrain?: boolean,
+      ): Promise<SettingsResponse>;
       defaults(): Promise<SettingsResponse>;
       updateDefaults(body: unknown): Promise<SettingsResponse>;
-      operatorDriver(): Promise<SettingsResponse>;
       learningStatus(): Promise<import("./learning-status.ts").LearningStatusResult>;
-      updateOperatorDriver(body: unknown): Promise<SettingsResponse>;
       camera(): Promise<SettingsResponse>;
       updateCamera(body: unknown): Promise<SettingsResponse>;
     };

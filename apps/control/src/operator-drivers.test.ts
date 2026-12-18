@@ -24,6 +24,7 @@ import { Ledger } from "./ledger.ts";
 import {
   anthropicFromEnvironment,
   BRAIN_PROJECT_ID,
+  brainCapabilitiesFor,
   brainForegroundPrompt,
   brainFromEnvironment,
   DEFAULT_BRAIN_MODEL,
@@ -32,7 +33,6 @@ import {
   type GenerationDriver,
   ollamaCloudFromEnvironment,
   OperatorDrivers,
-  operatorDriverFromEnvironment,
 } from "./operator-drivers.ts";
 
 const T3_MODEL = {
@@ -191,7 +191,7 @@ describe("operator drivers", () => {
       await rm(directory, { force: true, recursive: true });
     }
   });
-  test("Fireworks is a fixed high foreground route, independent of stored T3 options and Codex", async () => {
+  test("Fireworks uses supported session efforts and falls back to high for unsupported ones", async () => {
     const directory = await mkdtemp(join(tmpdir(), "fireworks-driver-"));
     const key = join(directory, "api.key");
     const model = previous;
@@ -207,11 +207,34 @@ describe("operator drivers", () => {
     );
     const drivers = new OperatorDrivers(t3.manager, configured, pinned);
     try {
+      expect(drivers.brainCapabilities()).toEqual({
+        provider: FIREWORKS_PROVIDER,
+        provider_label: "Fireworks",
+        model,
+        model_label: "DeepSeek V4.1 Flash 1017 Ultrafast",
+        effort: {
+          id: "reasoningEffort",
+          values: ["none", "low", "high", "max"],
+          default: "high",
+        },
+      });
       expect((await drivers.create("voice-1", 1, T3_MODEL, "full-access")).target).toEqual(
         T3_TARGET,
       );
       const thread = await drivers.create("voice-1", 2, T3_MODEL, "full-access");
       expect(thread.target.model).toEqual({
+        instanceId: "fireworks",
+        model,
+        options: [{ id: "reasoningEffort", value: "low" }],
+      });
+      const fallbackDrivers = new OperatorDrivers(t3.manager, configured, () => "brain");
+      const fallbackThread = await fallbackDrivers.create(
+        "voice-fallback",
+        1,
+        { ...T3_MODEL, options: [{ id: "reasoningEffort", value: "medium" }] },
+        "full-access",
+      );
+      expect(fallbackThread.target.model).toEqual({
         instanceId: "fireworks",
         model,
         options: [{ id: "reasoningEffort", value: "high" }],
@@ -230,6 +253,7 @@ describe("operator drivers", () => {
       });
       expect(refused.kind).toBe("rejected");
       expect(t3.calls).toEqual(["create"]);
+      await fallbackDrivers.close();
     } finally {
       await drivers.close();
       await rm(directory, { force: true, recursive: true });
@@ -353,25 +377,49 @@ describe("operator drivers", () => {
     ).toThrow("loopback");
   });
 
-  test("the selector is brain by default, t3 on request, and nothing else", () => {
-    expect(operatorDriverFromEnvironment({})).toBe("brain");
-    expect(operatorDriverFromEnvironment({ OVERSEER_OPERATOR_DRIVER: "" })).toBe("brain");
-    expect(operatorDriverFromEnvironment({ OVERSEER_OPERATOR_DRIVER: "brain" })).toBe("brain");
-    expect(operatorDriverFromEnvironment({ OVERSEER_OPERATOR_DRIVER: "t3" })).toBe("t3");
-    for (const value of ["Brain", "pi", " t3"])
-      expect(() => operatorDriverFromEnvironment({ OVERSEER_OPERATOR_DRIVER: value })).toThrow(
-        "OVERSEER_OPERATOR_DRIVER must be t3 or brain",
-      );
+  test("brainCapabilitiesFor reflects distinct provider-catalog efforts for Fireworks vs OpenAI GPT models", () => {
+    expect(brainCapabilitiesFor(FIREWORKS_PROVIDER, latest)).toEqual({
+      provider: FIREWORKS_PROVIDER,
+      provider_label: "Fireworks",
+      model: latest,
+      model_label: "DeepSeek V4.1 Flash 1214 Ultrafast",
+      effort: {
+        id: "reasoningEffort",
+        values: ["none", "low", "high", "max"],
+        default: "high",
+      },
+    });
+    expect(brainCapabilitiesFor("openai-codex", "gpt-6.1-terra")).toEqual({
+      provider: "openai-codex",
+      provider_label: "ChatGPT (Overseer brain)",
+      model: "gpt-6.1-terra",
+      model_label: "GPT-6.1 Terra",
+      effort: {
+        id: "reasoningEffort",
+        values: ["none", "low", "medium", "high", "xhigh", "max"],
+        default: "medium",
+      },
+    });
+    expect(brainCapabilitiesFor("openai-codex", "gpt-6.3-astra")).toEqual({
+      provider: "openai-codex",
+      provider_label: "ChatGPT (Overseer brain)",
+      model: "gpt-6.3-astra",
+      model_label: "GPT-6.3 Astra",
+      effort: {
+        id: "reasoningEffort",
+        values: ["low", "medium", "high", "xhigh", "max"],
+        default: "medium",
+      },
+    });
   });
 
-  test("Fireworks High stays selected when OVERSEER_OPERATOR_DRIVER is unset", async () => {
+  test("new sessions default to Brain and Fireworks defaults to high when no effort option is set", async () => {
     const directory = await mkdtemp(join(tmpdir(), "fireworks-default-"));
     const key = join(directory, "api.key");
     const model = latest;
     await writeFile(key, "fw_test-only\n", { mode: 0o600 });
     const env = { OVERSEER_BRAIN_MODEL: model, OVERSEER_FIREWORKS_KEY_FILE: key };
     const ledger = new Ledger(":memory:");
-    ledger.operatorDriver = operatorDriverFromEnvironment(env);
     const t3 = fakeT3();
     const configured = brainFromEnvironment(env, ledger.brainTranscripts.transcripts);
     const drivers = new OperatorDrivers(t3.manager, configured, (session, generation) =>
@@ -381,13 +429,32 @@ describe("operator drivers", () => {
       expect(ledger.operatorDriver).toBe("brain");
       ledger.startSessionConnection("voice-fw", "openai", "desktop");
       expect(ledger.operatorGeneration("voice-fw")?.driver).toBe("brain");
-      const thread = await drivers.create("voice-fw", 1, T3_MODEL, "full-access");
+      const thread = await drivers.create(
+        "voice-fw",
+        1,
+        { ...T3_MODEL, options: [] },
+        "full-access",
+      );
       expect(thread.target.model).toEqual({
         instanceId: FIREWORKS_PROVIDER,
         model,
         options: [{ id: "reasoningEffort", value: "high" }],
       });
-      expect(t3.calls).toEqual([]);
+      const lowThread = await drivers.create("voice-fw-low", 1, T3_MODEL, "full-access");
+      expect(lowThread.target).toEqual(T3_TARGET);
+      ledger.startSessionConnection("voice-fw-max", "openai", "desktop");
+      const maxThread = await drivers.create(
+        "voice-fw-max",
+        1,
+        { ...T3_MODEL, options: [{ id: "reasoningEffort", value: "max" }] },
+        "full-access",
+      );
+      expect(maxThread.target.model).toEqual({
+        instanceId: FIREWORKS_PROVIDER,
+        model,
+        options: [{ id: "reasoningEffort", value: "max" }],
+      });
+      expect(t3.calls).toEqual(["create"]);
     } finally {
       await drivers.close();
       ledger.close();

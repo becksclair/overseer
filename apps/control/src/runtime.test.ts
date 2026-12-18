@@ -9218,7 +9218,6 @@ test("an authenticated Brain task reads aggregate daemon health with T3 offline"
     operators: new OperatorDrivers(t3, brain, (id, generation) =>
       ledger.operatorGenerationDriver(id, generation),
     ),
-    brainCredentialsConfigured: true,
     authenticate: (request) => request.headers.get("authorization") === authorization,
   });
   const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`, { authorization });
@@ -9277,7 +9276,6 @@ async function desktopWeatherCall(
     operators,
     openAiRealtime: gateway,
     backgroundInstance,
-    brainCredentialsConfigured: true,
     authenticate: () => ({ kind: "admin" }),
     fetchLocalWeather: async () => {
       lookups++;
@@ -9553,7 +9551,6 @@ test("a typed desktop Brain task receives only fenced anonymous routine schedule
     operators: new OperatorDrivers(new SwitchableManager(t3), brain, (id, generation) =>
       ledger.operatorGenerationDriver(id, generation),
     ),
-    brainCredentialsConfigured: true,
     authenticate: (request) => request.headers.get("authorization") === authorization,
   });
   const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`, { authorization });
@@ -15347,7 +15344,6 @@ describe("a typed task's effort choice", () => {
       operators: new OperatorDrivers(t3, brain, (id, generation) =>
         ledger.operatorGenerationDriver(id, generation),
       ),
-      brainCredentialsConfigured: true,
       authenticate: () =>
         options.principal === "device" ? { kind: "device", deviceId: "phone" } : { kind: "admin" },
       ...(selection && {

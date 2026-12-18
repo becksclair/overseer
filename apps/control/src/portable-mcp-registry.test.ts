@@ -509,7 +509,6 @@ test.each(["{}", '{"key":"override"}'])(
         operators: new OperatorDrivers(t3, brain, (id, generation) =>
           ledger.operatorGenerationDriver(id, generation),
         ),
-        brainCredentialsConfigured: true,
         authenticate: () => ({ kind: "admin" }),
         portableRead: configuredPortableMcpRead(
           await readPortableMcpSelection(path),

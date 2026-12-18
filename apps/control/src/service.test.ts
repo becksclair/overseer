@@ -10,9 +10,7 @@ import { Ledger } from "./ledger.ts";
 import { resetBoundSession, startBoundSession, t3Ledger } from "./test-support.ts";
 import {
   DEFAULT_VOICE_SETTINGS,
-  defaultSettingsRecordSchema,
   geminiEnabled,
-  sessionSettingsRecordSchema,
   settingsCapabilitiesSchema,
 } from "@overseer/protocol";
 
@@ -493,119 +491,58 @@ describe("control service", () => {
     }
   });
 
-  test.each([true, false])(
-    "serves the operator driver apart from the settings contract (brain credential: %p)",
-    async (brainCredentialsConfigured) => {
-      const ledger = new Ledger(":memory:");
-      startBoundSession(ledger, "driver-session", "openai", "desktop", {
-        voiceSessionId: "driver-session",
-        threadGeneration: 1,
-        contextEpoch: 1,
-        opencodeSessionId: "driver-session/1",
-        directory: "overseer:brain",
-        agent: "brain",
-        providerId: "openai-codex",
-        modelId: "gpt-6.1-terra",
-        variant: "[]",
-      });
-      const service = createControlService({
-        ledger,
-        brainCredentialsConfigured,
-        authenticate: (request) => {
-          const value = request.headers.get("authorization");
-          if (value === "Bearer device") return { kind: "device", deviceId: "android-driver" };
-          return value === "Bearer test";
+  test("serves active Brain capabilities from the provider catalog even with T3 offline and removes /v1/settings/operator-driver", async () => {
+    const ledger = new Ledger(":memory:");
+    const service = createControlService({
+      ledger,
+      brainCapabilities: () => ({
+        provider: "fireworks",
+        provider_label: "Fireworks",
+        model: "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast",
+        model_label: "DeepSeek V4.1 Flash 1214 Ultrafast",
+        effort: {
+          id: "reasoningEffort",
+          values: ["none", "low", "high", "max"],
+          default: "high",
+        },
+      }),
+      authenticate: (request) => {
+        const value = request.headers.get("authorization");
+        if (value === "Bearer device") return { kind: "device", deviceId: "android-driver" };
+        return value === "Bearer test";
+      },
+    });
+    const headers = { Authorization: "Bearer test", "Content-Type": "application/json" };
+    const base = `http://127.0.0.1:${service.port}/v1`;
+    try {
+      expect((await fetch(`${base}/settings/operator-driver`, { headers })).status).toBe(404);
+      const legacyCapabilities = (await (
+        await fetch(`${base}/settings/capabilities`, { headers })
+      ).json()) as Record<string, unknown>;
+      expect("brain" in legacyCapabilities).toBe(false);
+      expect(settingsCapabilitiesSchema.parse(legacyCapabilities).operator.available).toBe(false);
+      const capabilities = settingsCapabilitiesSchema.parse(
+        await (await fetch(`${base}/settings/capabilities?includeBrain=1`, { headers })).json(),
+      );
+      expect(capabilities.operator.available).toBe(false);
+      expect(capabilities.brain).toEqual({
+        provider: "fireworks",
+        provider_label: "Fireworks",
+        model: "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast",
+        model_label: "DeepSeek V4.1 Flash 1214 Ultrafast",
+        effort: {
+          id: "reasoningEffort",
+          values: ["none", "low", "high", "max"],
+          default: "high",
         },
       });
-      const headers = { Authorization: "Bearer test", "Content-Type": "application/json" };
-      const base = `http://127.0.0.1:${service.port}/v1`;
-      const put = (body: unknown) =>
-        fetch(`${base}/settings/operator-driver`, {
-          method: "PUT",
-          headers,
-          body: JSON.stringify(body),
-        });
-      try {
-        const unauthorized = await fetch(`${base}/settings/operator-driver`);
-        expect(unauthorized.status).toBe(401);
-        // A paired Android device reads it as it reads the defaults.
-        const device = { Authorization: "Bearer device" };
-        for (const path of ["operator-driver", "defaults"])
-          expect((await fetch(`${base}/settings/${path}`, { headers: device })).status).toBe(200);
-        const initial = await fetch(`${base}/settings/operator-driver`, { headers });
-        expect(await initial.json()).toEqual({
-          revision: 1,
-          override: null,
-          environment: "brain",
-          effective: "brain",
-          brain_credentials_configured: brainCredentialsConfigured,
-        });
-
-        // Brain needs a configured credential; nothing is saved without one.
-        const brain = await put({ expectedRevision: 1, driver: "brain" });
-        if (brainCredentialsConfigured) {
-          expect(await brain.json()).toMatchObject({ revision: 2, override: "brain" });
-        } else {
-          expect(brain.status).toBe(400);
-          expect(await brain.json()).toMatchObject({
-            error: { code: "brain_credentials_missing" },
-            current: { revision: 1, override: null },
-          });
-          expect(await (await put({ expectedRevision: 1, driver: "t3" })).json()).toMatchObject({
-            revision: 2,
-            override: "t3",
-            effective: "t3",
-          });
-        }
-        // A stale revision is refused with the current setting, and is not saved.
-        // The revision is checked first, so a stale brain choice is a conflict even without a
-        // credential.
-        const stale = await put({ expectedRevision: 1, driver: "brain" });
-        expect(stale.status).toBe(409);
-        expect(await stale.json()).toMatchObject({
-          error: { code: "revision_conflict" },
-          current: { revision: 2 },
-        });
-        expect((await put({ expectedRevision: 2, driver: "auto" })).status).toBe(400);
-        expect(ledger.operatorDriverOverride().revision).toBe(2);
-
-        // A released client still parses each settings response, and a full defaults save
-        // leaves the override and its revision alone.
-        settingsCapabilitiesSchema.parse(
-          await (await fetch(`${base}/settings/capabilities`, { headers })).json(),
-        );
-        const defaults = defaultSettingsRecordSchema.parse(
-          await (await fetch(`${base}/settings/defaults`, { headers })).json(),
-        );
-        sessionSettingsRecordSchema.parse(
-          await (await fetch(`${base}/sessions/driver-session/settings`, { headers })).json(),
-        );
-        const saved = await fetch(`${base}/settings/defaults`, {
-          method: "PATCH",
-          headers,
-          body: JSON.stringify({
-            expectedRevision: defaults.revision,
-            settings: defaults.settings,
-          }),
-        });
-        expect(defaultSettingsRecordSchema.parse(await saved.json()).revision).toBe(2);
-        expect(ledger.operatorDriverOverride()).toEqual({
-          revision: 2,
-          driver: brainCredentialsConfigured ? "brain" : "t3",
-        });
-
-        // Clearing returns new generations to the environment's selector.
-        expect(await (await put({ expectedRevision: 2, driver: null })).json()).toMatchObject({
-          revision: 3,
-          override: null,
-          effective: "brain",
-        });
-      } finally {
-        await service.close();
-        ledger.close();
-      }
-    },
-  );
+      const device = { Authorization: "Bearer device" };
+      expect((await fetch(`${base}/settings/defaults`, { headers: device })).status).toBe(200);
+    } finally {
+      await service.close();
+      ledger.close();
+    }
+  });
 
   test.each([
     ["openai", undefined, undefined],
