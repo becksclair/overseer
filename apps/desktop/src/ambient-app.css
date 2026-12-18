@@ -229,7 +229,7 @@ select {
 }
 
 .voice-stage:has(#phone-call-panel-root:not(:empty)) .phone-call-panel__transcript {
-  max-height: clamp(5.5rem, 16vh, 10rem);
+  max-height: clamp(4.25rem, calc(100vh - 40.75rem), 10.5rem);
 }
 
 .voice-stage:has(#phone-call-panel-root:not(:empty)) #orb-host,
@@ -262,6 +262,10 @@ select {
 }
 
 @media (min-height: 820px) {
+  .voice-stage:has(#phone-call-panel-root:not(:empty)) .phone-call-panel__transcript {
+    max-height: clamp(5.5rem, calc(100vh - 43rem), 12rem);
+  }
+
   .voice-stage:has(#phone-call-panel-root:not(:empty)) #orb-host,
   .voice-stage:has(#phone-call-panel-root:not(:empty)) #orb-host .voice-orb {
     width: 176px !important;
@@ -273,7 +277,7 @@ select {
   }
 }
 
-@media (max-height: 660px) {
+@media (max-height: 710px) {
   .voice-stage:has(#phone-call-panel-root:not(:empty)) {
     gap: 0.3rem;
     padding-top: 0.25rem;
@@ -286,7 +290,7 @@ select {
   }
 
   .voice-stage:has(#phone-call-panel-root:not(:empty)) .phone-call-panel__transcript {
-    max-height: 4.5rem;
+    max-height: clamp(3.75rem, calc(100vh - 36rem), 9rem);
   }
 
   .voice-stage:has(#phone-call-panel-root:not(:empty)) #orb-host,
