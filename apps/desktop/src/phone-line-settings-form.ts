@@ -65,6 +65,29 @@ export function privatePersonasForPicker(
   return privateOnes.length > 0 ? privateOnes : [...personas];
 }
 
+/**
+ * Preserves an already-selected Phone Line persona/voice draft when the persona catalog reloads
+ * after the form is interactive, falling back to the server snapshot when the control has not
+ * been initialized or when the voice picker was hidden before voice options arrived.
+ */
+export function resolvePhoneLinePickerSelection(
+  currentPersonaValue: string,
+  currentVoiceValue: string,
+  voiceFieldHidden: boolean,
+  fallbackPersonaId: string,
+  fallbackVoice: string | null,
+): { personaId: string; voice: string | null } {
+  const personaId = currentPersonaValue || fallbackPersonaId;
+  const personaChangedFromSnapshot = personaId !== fallbackPersonaId;
+  const voice =
+    !voiceFieldHidden && currentVoiceValue
+      ? currentVoiceValue
+      : personaChangedFromSnapshot
+        ? null
+        : fallbackVoice;
+  return { personaId, voice };
+}
+
 export function validateNewOwnerPhoneNumber(
   raw: string,
   existing: readonly string[],

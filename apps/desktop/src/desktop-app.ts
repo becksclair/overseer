@@ -143,6 +143,7 @@ import {
   phoneLinePersonasForPicker,
   phoneLineSettingsForm,
   privatePersonasForPicker,
+  resolvePhoneLinePickerSelection,
   validateNewOwnerPhoneNumber,
   type PhoneLineDraft,
   type PhoneLinePersonaOption,
@@ -932,19 +933,33 @@ async function loadSettings() {
     option(personaSelect, persona.id, `${persona.displayName} · r${persona.revision}`);
   const loadedPhoneLine = phoneLineSettings.current();
   if (loadedPhoneLine) {
-    populatePhoneLinePersonaSelect(phoneInboundPersonaSelect, loadedPhoneLine.inboundPersonaId);
-    syncPhoneLineVoiceSelect(
+    const inboundSelection = resolvePhoneLinePickerSelection(
+      phoneInboundPersonaSelect.value,
+      phoneInboundVoiceSelect.value,
+      Boolean(phoneInboundVoiceField.hidden),
       loadedPhoneLine.inboundPersonaId,
-      phoneInboundVoiceField,
-      phoneInboundVoiceSelect,
       loadedPhoneLine.inboundVoice,
     );
-    populatePhoneLinePersonaSelect(phoneOutboundPersonaSelect, loadedPhoneLine.outboundPersonaId);
+    populatePhoneLinePersonaSelect(phoneInboundPersonaSelect, inboundSelection.personaId);
     syncPhoneLineVoiceSelect(
+      inboundSelection.personaId,
+      phoneInboundVoiceField,
+      phoneInboundVoiceSelect,
+      inboundSelection.voice,
+    );
+    const outboundSelection = resolvePhoneLinePickerSelection(
+      phoneOutboundPersonaSelect.value,
+      phoneOutboundVoiceSelect.value,
+      Boolean(phoneOutboundVoiceField.hidden),
       loadedPhoneLine.outboundPersonaId,
+      loadedPhoneLine.outboundVoice,
+    );
+    populatePhoneLinePersonaSelect(phoneOutboundPersonaSelect, outboundSelection.personaId);
+    syncPhoneLineVoiceSelect(
+      outboundSelection.personaId,
       phoneOutboundVoiceField,
       phoneOutboundVoiceSelect,
-      loadedPhoneLine.outboundVoice,
+      outboundSelection.voice,
     );
   }
   modelSelect.replaceChildren();
@@ -3701,6 +3716,8 @@ const refreshPhoneLineSettings = () =>
       `Unavailable: ${error instanceof Error ? error.message : "phone line settings request failed"}`,
       true,
     );
+    if (!phoneLineSettings.current()) setPhoneLineBusy(true);
+    phoneLineSection.hidden = false;
   });
 const refreshDefaultsSettings = () =>
   loadSettings().catch((error) => {

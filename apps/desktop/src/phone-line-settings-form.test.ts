@@ -6,6 +6,7 @@ import {
   phoneLineSettingsForm,
   phoneLineSettingsView,
   privatePersonasForPicker,
+  resolvePhoneLinePickerSelection,
   validateNewOwnerPhoneNumber,
   type PhoneLineDraft,
   type PhoneLinePersonaOption,
@@ -408,11 +409,50 @@ describe("phone line desktop wiring", () => {
     expect(ringDelay).toContain('step="1"');
   });
 
+  test("resolvePhoneLinePickerSelection preserves unsaved persona and voice drafts across catalog reloads", () => {
+    // Unsaved persona switch from marta-public -> kate-public must not revert to marta-public.
+    expect(
+      resolvePhoneLinePickerSelection("kate-public", "", true, "marta-public", "voice_default"),
+    ).toEqual({
+      personaId: "kate-public",
+      voice: null,
+    });
+
+    // Unsaved voice change on marta-public must not revert to the server snapshot's voice.
+    expect(
+      resolvePhoneLinePickerSelection(
+        "marta-public",
+        "voice_alt",
+        false,
+        "marta-public",
+        "voice_default",
+      ),
+    ).toEqual({
+      personaId: "marta-public",
+      voice: "voice_alt",
+    });
+
+    // When capabilities arrive after Phone Line loaded (voice picker was still hidden), adopt saved voice.
+    expect(
+      resolvePhoneLinePickerSelection("marta-public", "", true, "marta-public", "voice_alt"),
+    ).toEqual({
+      personaId: "marta-public",
+      voice: "voice_alt",
+    });
+
+    // Uninitialized select falls back to the loaded snapshot.
+    expect(resolvePhoneLinePickerSelection("", "", true, "marta-public", "voice_alt")).toEqual({
+      personaId: "marta-public",
+      voice: "voice_alt",
+    });
+  });
+
   test("desktop-app.ts wires the form, pickers, number validation, clear, and refresh", async () => {
     const source = await read("./desktop-app.ts");
     expect(source).toContain("phoneLineSettingsForm");
     expect(source).toContain("phoneLinePersonasForPicker");
     expect(source).toContain("privatePersonasForPicker");
+    expect(source).toContain("resolvePhoneLinePickerSelection");
     expect(source).toContain("validateNewOwnerPhoneNumber");
     expect(source).toContain("window.overseer.settings.phoneLine()");
     expect(source).toContain("window.overseer.settings.updatePhoneLine(body)");
@@ -422,6 +462,7 @@ describe("phone line desktop wiring", () => {
     expect(source).toContain("void refreshPhoneLineSettings();");
     expect(source).toContain("phone-line-settings-section");
     expect(source).toContain("phoneLineSection.hidden = false");
+    expect(source).toContain("if (!phoneLineSettings.current()) setPhoneLineBusy(true);");
     expect(source).toContain("phonePassphraseInput.placeholder = view.passphrasePlaceholder");
     expect(source).toContain("phonePassphraseClearButton.hidden = !view.showClearPassphrase");
   });

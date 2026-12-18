@@ -349,7 +349,7 @@ describe("phone line settings HTTP routes", () => {
     expect(await store.verifySpokenUtterance("should not save")).toBe(false);
   });
 
-  test("rolls back SQLite and returns 503 without leaking paths when passphrase persistence fails", async () => {
+  test("rolls back SQLite with a strictly monotonic revision and returns 503 without leaking paths when passphrase persistence fails", async () => {
     const { store, get, put } = makeService();
     const originalSet = store.setPassphrase.bind(store);
     store.setPassphrase = async () => {
@@ -372,11 +372,42 @@ describe("phone line settings HTTP routes", () => {
     expect(JSON.parse(bodyText)).toMatchObject({
       error: { code: "unavailable" },
     });
+    // Compensating rollback restores previous fields while keeping revision strictly monotonic
+    // (1 -> 2 -> 3), so neither revision 1 nor transient revision 2 can ever be reused.
     expect(await (await get()).json()).toMatchObject({
-      revision: 1,
+      revision: 3,
       martaSurname: "Serrano",
       hasOwnerPassphrase: false,
     });
+
+    for (const staleRevision of [1, 2]) {
+      const conflict = await put(
+        updateBody({
+          expectedRevision: staleRevision,
+          martaSurname: "StaleRetry",
+        }),
+      );
+      expect(conflict.status, `stale revision ${staleRevision}`).toBe(409);
+      expect(await conflict.json()).toMatchObject({
+        error: { code: "revision_conflict" },
+        current: { revision: 3, martaSurname: "Serrano", hasOwnerPassphrase: false },
+      });
+    }
+
+    const retry = await put(
+      updateBody({
+        expectedRevision: 3,
+        martaSurname: "Recovered",
+        ownerPassphrase: "saffron velvet",
+      }),
+    );
+    expect(retry.status).toBe(200);
+    expect(await retry.json()).toMatchObject({
+      revision: 4,
+      martaSurname: "Recovered",
+      hasOwnerPassphrase: true,
+    });
+    expect(await store.verifySpokenUtterance("saffron velvet")).toBe(true);
   });
 });
 

@@ -185,7 +185,8 @@ export function writePhoneLineSettings(
 
 /**
  * Compensating rollback used if persisting the encrypted passphrase fails after SQLite was updated.
- * Only rolls back if the singleton row is still at `committedRevision`.
+ * Only rolls back if the singleton row is still at `committedRevision`, and keeps `revision`
+ * strictly monotonic (`revision + 1`) so an observed transient revision is never recycled.
  */
 export function restorePhoneLineSettings(
   database: Database,
@@ -206,7 +207,7 @@ export function restorePhoneLineSettings(
            pa_calendar_name = ?,
            pa_calendar_id = ?,
            answer_ring_delay = ?,
-           revision = ?,
+           revision = revision + 1,
            updated_at = ?
        WHERE singleton = 1 AND revision = ?`,
     )
@@ -222,7 +223,6 @@ export function restorePhoneLineSettings(
       previous.paCalendarName,
       previous.paCalendarId,
       previous.answerRingDelay,
-      previous.revision,
       new Date().toISOString(),
       committedRevision,
     );
