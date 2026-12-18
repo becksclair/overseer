@@ -983,10 +983,14 @@ function usageSurfaceForThread(threadId: string): BrainUsageSurface {
   return "brain";
 }
 
-function maxMessageTimestamp(messages: readonly AgentMessage[]): number {
+function maxAssistantTimestamp(messages: readonly AgentMessage[]): number {
   let max = 0;
   for (const message of messages) {
-    if (typeof message.timestamp === "number" && Number.isFinite(message.timestamp)) {
+    if (
+      message.role === "assistant" &&
+      typeof message.timestamp === "number" &&
+      Number.isFinite(message.timestamp)
+    ) {
       if (message.timestamp > max) max = message.timestamp;
     }
   }
@@ -1141,6 +1145,7 @@ class BrainOperator implements OperatorContract {
   #backgroundCompaction: Promise<void> | undefined;
   #backgroundCompactionAbort: AbortController | undefined;
   #pendingCompactedMessages: AgentMessage[] | undefined;
+  #lastCompactedMs = 0;
   /** Commands whose receipt allows memory capture; any other policy keeps them out of it. */
   readonly #eligible = new Set<string>();
   /** Commands whose prompt carried host background, which memory keeps out with later answers. */
@@ -1182,6 +1187,7 @@ class BrainOperator implements OperatorContract {
     this.#runs = restored?.runs ?? 0;
     this.#run = restored?.run ?? [];
     this.#excluded = restored?.excluded ?? false;
+    this.#lastCompactedMs = restored?.lastCompactedMs ?? 0;
     this.#indexRestoredSequences(restored?.allMessages ?? []);
     const fresh = Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString("hex");
     this.#agent = new Agent({
@@ -1835,6 +1841,13 @@ class BrainOperator implements OperatorContract {
           Object.assign(message, toolText(TOOL_FAILED, true));
         }
         if (message.role === "assistant" && !syntheticFailure) {
+          if (
+            this.#lastCompactedMs > 0 &&
+            typeof message.timestamp === "number" &&
+            message.timestamp < this.#lastCompactedMs
+          ) {
+            message.timestamp = this.#lastCompactedMs;
+          }
           this.#emitUsage(message, usageSurfaceForThread(this.target.threadId));
         }
         // Every message is kept, aborted ones included; only finalized text is offered for capture.
@@ -2040,7 +2053,7 @@ class BrainOperator implements OperatorContract {
       if (existingIdx > 0 && existingIdx < messages.length) {
         const candidateKeep = messages.slice(existingIdx);
         const prefixSystem = getCurrentSystemMessage(messages.slice(0, existingIdx));
-        const candidateTs = Math.max(Date.now(), maxMessageTimestamp(candidateKeep) + 1);
+        const candidateTs = Math.max(Date.now(), maxAssistantTimestamp(candidateKeep) + 1);
         const candidate: AgentMessage[] = [
           ...(prefixSystem ? [prefixSystem] : []),
           syntheticCompactionMessage(existingPrepared.summary, this.#nonce, candidateTs),
@@ -2172,7 +2185,7 @@ class BrainOperator implements OperatorContract {
       if (idx > 0 && idx < messages.length) {
         const candidateKeep = messages.slice(idx);
         const prefixSystem = getCurrentSystemMessage(messages.slice(0, idx));
-        const candidateTs = Math.max(Date.now(), maxMessageTimestamp(candidateKeep) + 1);
+        const candidateTs = Math.max(Date.now(), maxAssistantTimestamp(candidateKeep) + 1);
         const candidate: AgentMessage[] = [
           ...(prefixSystem ? [prefixSystem] : []),
           syntheticCompactionMessage(prepared.summary, this.#nonce, candidateTs),
@@ -2211,7 +2224,7 @@ class BrainOperator implements OperatorContract {
     }
 
     const prefixSystem = getCurrentSystemMessage(messages.slice(0, cutIndex));
-    const compactedMs = Math.max(Date.now(), maxMessageTimestamp(toKeep) + 1);
+    const compactedMs = Math.max(Date.now(), maxAssistantTimestamp(toKeep) + 1);
     const compactedAt = new Date(compactedMs).toISOString();
     const summaryMessage = syntheticCompactionMessage(summary, this.#nonce, compactedMs);
     const compacted: AgentMessage[] = [
@@ -2234,6 +2247,7 @@ class BrainOperator implements OperatorContract {
       this.#lose();
       throw error;
     }
+    this.#lastCompactedMs = Math.max(this.#lastCompactedMs, compactedMs);
     this.#preparedCompaction = undefined;
     this.#deps.tap?.note("brain.compaction", {
       reason: options.reason,
@@ -2437,6 +2451,7 @@ class BrainOperator implements OperatorContract {
     this.#runs = restored.runs;
     this.#run = restored.run;
     this.#excluded = restored.excluded;
+    this.#lastCompactedMs = restored.lastCompactedMs;
     this.#preparedCompaction = undefined;
     this.#pendingCompactedMessages = undefined;
     this.#indexRestoredSequences(restored.allMessages);
@@ -3060,6 +3075,7 @@ function restore(records: BrainTranscriptRecord[]) {
   // Reconstruct the effective Pi message list from the latest non-destructive compaction record
   // while keeping every security invariant derived from the full raw history above.
   let messages: AgentMessage[] = allMessages;
+  let lastCompactedMs = 0;
   if (latestCompaction && allMessages.length > 0) {
     const firstKeptIndex = Math.min(
       allMessages.length,
@@ -3068,6 +3084,7 @@ function restore(records: BrainTranscriptRecord[]) {
     const prefixSystem = getCurrentSystemMessage(allMessages.slice(0, firstKeptIndex));
     const parsedTs = Date.parse(latestCompaction.compactedAt);
     const summaryTs = Number.isFinite(parsedTs) ? parsedTs : Date.now();
+    lastCompactedMs = summaryTs;
     const restoreNonce = recordedNonce(allMessages[0]);
     messages = [
       ...(prefixSystem ? [prefixSystem] : []),
@@ -3082,6 +3099,7 @@ function restore(records: BrainTranscriptRecord[]) {
   return {
     messages,
     allMessages,
+    lastCompactedMs,
     providerSessionId,
     admitted: [...admitted.keys(), ...aborts],
     desktop,
