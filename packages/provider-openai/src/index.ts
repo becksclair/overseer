@@ -697,7 +697,7 @@ type ActiveCall = {
   priorDialogueAgeMs?: number;
   supportsAnalysisSwap?: boolean;
   analysisSwapGeneration?: number;
-  pendingSwap?: { mode: "enter" | "exit"; generation: number };
+  pendingSwap?: { mode: "enter" | "exit"; generation: number; expiresAt: number };
   pendingSwapTimer?: Timer;
   preAnalysisSnapshot?: PreAnalysisSnapshot;
   exitSwapSnapshot?: PreAnalysisSnapshot;
@@ -1344,7 +1344,13 @@ export class OpenAiLiveGateway {
       : creation.signal;
     signal.throwIfAborted();
     this.creating.set(input.voiceSessionId, creation);
-    if (swapMode) this.creatingSwaps.add(input.voiceSessionId);
+    if (swapMode) {
+      this.creatingSwaps.add(input.voiceSessionId);
+      if (swapFrom?.pendingSwapTimer) {
+        clearTimeout(swapFrom.pendingSwapTimer);
+        swapFrom.pendingSwapTimer = undefined;
+      }
+    }
     const timeout = setTimeout(
       () => creation.abort(new Error("Live call startup timed out")),
       this.timing.startupMs,
@@ -1595,11 +1601,19 @@ export class OpenAiLiveGateway {
         swapMode &&
         swapFrom &&
         this.calls.get(input.voiceSessionId) === swapFrom &&
-        swapFrom.providerEnded &&
-        !swapFrom.closed &&
-        !swapFrom.pendingSwapTimer
+        !swapFrom.closed
       ) {
-        this.armPendingSwapTimer(swapFrom);
+        if (swapFrom.pendingSwap) {
+          swapFrom.pendingSwap = {
+            ...swapFrom.pendingSwap,
+            expiresAt: Date.now() + this.timing.swapParkTimeoutMs,
+          };
+        }
+        if (swapFrom.providerEnded) {
+          this.armPendingSwapTimer(swapFrom);
+        } else if (!swapFrom.connected && !swapFrom.pendingSwapTimer) {
+          this.armPendingSwapReconnect(swapFrom);
+        }
       }
     }
   }
@@ -1698,13 +1712,9 @@ export class OpenAiLiveGateway {
               this.clearDesktop(call, "disconnect");
           }
           if (!call.closed && !call.providerEnded && this.calls.get(call.voiceSessionId) === call) {
-            if (call.pendingSwap || this.creatingSwaps.has(call.voiceSessionId)) {
-              call.reconnectAbort.abort();
-              if (call.reconnectTimer) {
-                clearTimeout(call.reconnectTimer);
-                call.reconnectTimer = undefined;
-              }
-              this.armPendingSwapTimer(call);
+            if (this.isPendingSwapActive(call)) {
+              // Defer sideband reconnect until the swap window expires; never abort/close a live peer.
+              this.armPendingSwapReconnect(call);
             } else {
               this.scheduleReconnect(call);
             }
@@ -1853,7 +1863,7 @@ export class OpenAiLiveGateway {
       if (typeof event.event_id === "string" && call.seen.has(event.event_id)) return;
       call.providerEnded = true;
       call.ordinary?.observe(event.error ? "error" : event.type, event.client_event_id);
-      const swapping = Boolean(call.pendingSwap || this.creatingSwaps.has(call.voiceSessionId));
+      const swapping = this.isPendingSwapActive(call);
       if (call.closed) this.finishCloseDrain(socket);
       else if (swapping) this.parkSwappingOutgoingCall(call, socket);
       else this.closeCall(call.voiceSessionId);
@@ -1946,11 +1956,7 @@ export class OpenAiLiveGateway {
     else if (event.type === "session.usage.updated") this.usage(call, event);
     else if (event.type === "error") {
       const message = String(event.error?.message ?? event.error?.code ?? "unknown");
-      if (
-        (call.pendingSwap || this.creatingSwaps.has(call.voiceSessionId)) &&
-        /session closed/iu.test(message)
-      )
-        return;
+      if (this.isPendingSwapActive(call) && /session closed/iu.test(message)) return;
       this.opts.onError?.(new Error(`Live session error: ${message}`));
     }
   }
@@ -5271,7 +5277,11 @@ export class OpenAiLiveGateway {
         ? (call.analysisSwapGeneration = (call.analysisSwapGeneration ?? 0) + 1)
         : undefined;
       if (shouldSwap) {
-        call.pendingSwap = { mode: "enter", generation: swapGeneration! };
+        call.pendingSwap = {
+          mode: "enter",
+          generation: swapGeneration!,
+          expiresAt: Date.now() + this.timing.swapParkTimeoutMs,
+        };
         if (call.providerEnded) this.armPendingSwapTimer(call);
       }
       if (shouldSwap && this.creatingSwaps.has(call.voiceSessionId)) {
@@ -5299,10 +5309,24 @@ export class OpenAiLiveGateway {
         ).catch((error: unknown) => this.opts.onError?.(error));
       }
       const prompts = openAiPrompts(call.locale);
-      if (!shouldSwap) {
+      if (shouldSwap) {
+        // Tier-2 clients tear down this outgoing peer for a fresh bare Dolores session, so skip
+        // injecting Tier-1 session instructions. Still conclude any open voice delegation silently
+        // when the outgoing session is live (e.g. Desktop, which keeps oldPeer open until swap).
+        if (!call.providerEnded) {
+          if (options.delegationId) {
+            this.tell(
+              call,
+              options.delegationId,
+              prompts.analysisMode.pendingThinking,
+              "conclude",
+              true,
+            );
+          }
+          closeExtra();
+        }
+      } else {
         // Legacy Tier-1 clients stay on the same WebRTC session and need in-session prompt updates.
-        // Tier-2 clients tear down this outgoing peer immediately for a fresh bare Dolores session,
-        // so injecting instructions here only races teardown and can emit stray speech.
         this.sendOrQueueAnalysisInstruction(call, prompts.analysisMode.enterInstruction, {
           scene: true,
           analysis: true,
@@ -5363,7 +5387,11 @@ export class OpenAiLiveGateway {
       ? (call.analysisSwapGeneration = (call.analysisSwapGeneration ?? 0) + 1)
       : undefined;
     if (shouldSwap) {
-      call.pendingSwap = { mode: "exit", generation: swapGeneration! };
+      call.pendingSwap = {
+        mode: "exit",
+        generation: swapGeneration!,
+        expiresAt: Date.now() + this.timing.swapParkTimeoutMs,
+      };
       if (call.providerEnded) this.armPendingSwapTimer(call);
     }
     if (shouldSwap && this.creatingSwaps.has(call.voiceSessionId)) {
@@ -5416,8 +5444,10 @@ export class OpenAiLiveGateway {
           analysis: false,
         });
       }
-      // Never push an unsolicited spoken exit commentary ("I'm back!") on UI exit or silent voice exit.
-      // Only release a native voice delegation if one is open, telling Live to stay silent until the caller speaks.
+    }
+    // Never push an unsolicited spoken exit commentary ("I'm back!") on UI exit or silent voice exit.
+    // Still conclude any open voice delegation silently when the outgoing session is live.
+    if (!shouldSwap || !call.providerEnded) {
       if (options.delegationId) {
         this.tell(
           call,
@@ -5430,6 +5460,8 @@ export class OpenAiLiveGateway {
         );
       }
       closeExtra();
+    }
+    if (!shouldSwap) {
       if (call.capabilitiesTracked) this.syncCapabilities(call);
       this.flushWatch(call);
       this.flushBackground(call);
@@ -5880,6 +5912,35 @@ export class OpenAiLiveGateway {
       await new Promise((resolve) => setTimeout(resolve, 5));
     }
     throw Object.assign(new Error("sideband unavailable"), { code: "unavailable-before-send" });
+  }
+
+  private isPendingSwapActive(call: ActiveCall): boolean {
+    if (this.creatingSwaps.has(call.voiceSessionId)) return true;
+    if (!call.pendingSwap) return false;
+    if (Date.now() <= call.pendingSwap.expiresAt) return true;
+    call.pendingSwap = undefined;
+    return false;
+  }
+
+  private armPendingSwapReconnect(call: ActiveCall): void {
+    if (call.pendingSwapTimer) clearTimeout(call.pendingSwapTimer);
+    const remainingMs = Math.max(
+      10,
+      (call.pendingSwap?.expiresAt ?? Date.now() + this.timing.swapParkTimeoutMs) - Date.now(),
+    );
+    call.pendingSwapTimer = setTimeout(() => {
+      call.pendingSwapTimer = undefined;
+      if (
+        call.closed ||
+        call.providerEnded ||
+        this.calls.get(call.voiceSessionId) !== call ||
+        this.creatingSwaps.has(call.voiceSessionId)
+      )
+        return;
+      call.pendingSwap = undefined;
+      if (!call.connected) this.scheduleReconnect(call);
+    }, remainingMs);
+    call.pendingSwapTimer.unref?.();
   }
 
   private armPendingSwapTimer(call: ActiveCall): void {
