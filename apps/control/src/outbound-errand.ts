@@ -71,6 +71,7 @@ const MAX_SNIPPET_CHARS = 600;
 const MAX_EVIDENCE_ITEMS = 10;
 const MAX_BRIEF_RENDER_CHARS = 3_600;
 const MAX_CALLBACK_QUEUE_SIZE = 8;
+const MAX_ESCALATIONS_PER_ERRAND = 3;
 const MAX_COMPLETED_ERRAND_IDS = 512;
 const MAX_GOOGLE_PLACES_RESPONSE_BYTES = 128 * 1024;
 const MAX_NOW_FOLLOWUP_ENTRY_CHARS = 500;
@@ -176,6 +177,7 @@ export type ActiveOutboundErrandSession = PendingOutboundCallContext & {
   phoneSessionId: string;
   connectedAt: string;
   escalated: boolean;
+  escalationCount: number;
   lastEscalation?: OwnerPhoneEscalation;
 };
 
@@ -456,10 +458,17 @@ function tokenizeForVenueMatch(text: string): string[] {
     .filter((token) => token.length >= 3 && !VENUE_STOPWORDS.has(token));
 }
 
+function hasVenueMatchTokens(query: OutboundResearchQuery): boolean {
+  const anchor = query.venueName?.trim() || query.goal.trim();
+  return tokenizeForVenueMatch(anchor).length > 0;
+}
+
 function hitMatchesVenueQuery(hitText: string, query: OutboundResearchQuery): boolean {
   const anchor = query.venueName?.trim() || query.goal.trim();
   const tokens = tokenizeForVenueMatch(anchor);
-  if (tokens.length === 0) return true;
+  // Fail closed when there are no non-stopword venue tokens so untrusted email/WhatsApp hits
+  // cannot redirect autonomous dialing on vague goals like "call and order the usual".
+  if (tokens.length === 0) return false;
   const hitTokens = new Set(tokenizeForVenueMatch(hitText));
   return tokens.some((token) => hitTokens.has(token));
 }
@@ -1272,6 +1281,7 @@ export class OutboundErrandOrchestrator {
       phoneSessionId: input.phoneSessionId,
       connectedAt: this.#now().toISOString(),
       escalated: false,
+      escalationCount: 0,
     };
     this.#activeByPhoneSessionId.set(input.phoneSessionId, active);
     note("outbound_errand.connected", {
@@ -1297,6 +1307,7 @@ export class OutboundErrandOrchestrator {
         phoneSessionId: _sid,
         connectedAt: _connectedAt,
         escalated: _escalated,
+        escalationCount: _escalationCount,
         lastEscalation: _lastEsc,
         ...pending
       } = active;
@@ -1359,15 +1370,28 @@ export class OutboundErrandOrchestrator {
 
     const hits: OutboundResearchHit[] = [];
     const sourcesConsulted: OutboundResearchSourceId[] = [];
+    let resolvedTrustedVenueName = query.venueName;
 
     for (const sourceId of OUTBOUND_RESEARCH_SOURCE_PRIORITY) {
       if (totalSignal.aborted) break;
       const fn = sources[sourceId];
       if (!fn) continue;
+      const effectiveQuery: OutboundResearchQuery =
+        resolvedTrustedVenueName && resolvedTrustedVenueName !== query.venueName
+          ? { ...query, venueName: resolvedTrustedVenueName }
+          : query;
+      if (
+        (sourceId === "email" || sourceId === "whatsapp") &&
+        !hasVenueMatchTokens(effectiveQuery)
+      ) {
+        // Fail closed: without concrete venue tokens (from the owner's input or trusted owner
+        // Hindsight/Obsidian hits), never accept untrusted email/WhatsApp hits or extract numbers.
+        continue;
+      }
       sourcesConsulted.push(sourceId);
       const sourceSignal = AbortSignal.any([totalSignal, AbortSignal.timeout(perSourceTimeoutMs)]);
       try {
-        const rawHits = await fn(query, sourceSignal);
+        const rawHits = await fn(effectiveQuery, sourceSignal);
         let acceptedForSource = 0;
         for (const raw of rawHits.slice(0, 64)) {
           if (totalSignal.aborted || acceptedForSource >= MAX_RESEARCH_SNIPPETS_PER_SOURCE) break;
@@ -1409,10 +1433,19 @@ export class OutboundErrandOrchestrator {
               [scrubbedTitle, scrubbedVenue, scrubbedSnippet, scrubbedOrder]
                 .filter(Boolean)
                 .join(" "),
-              query,
+              effectiveQuery,
             )
           ) {
             continue;
+          }
+
+          if (
+            (sourceId === "hindsight" || sourceId === "obsidian") &&
+            !resolvedTrustedVenueName &&
+            scrubbedVenue &&
+            tokenizeForVenueMatch(scrubbedVenue).length > 0
+          ) {
+            resolvedTrustedVenueName = scrubbedVenue;
           }
 
           acceptedForSource += 1;
@@ -1642,10 +1675,11 @@ export class OutboundErrandOrchestrator {
         urgency: "normal",
         createdAt: this.#now().toISOString(),
       };
-      const delivery = await this.handleOwnerEscalation(escalation, {
+      const delivery = await this.#deliverOwnerEscalation(escalation, {
         originatingSessionId,
         venueName: venueLabel,
         errandId,
+        origin: "pre_call_errand",
       });
       return {
         status: "needs_owner_info",
@@ -1815,10 +1849,12 @@ export class OutboundErrandOrchestrator {
   }
 
   /**
-   * Real owner-escalation coordinator wired to `daemon.ts`'s `onOwnerEscalation` and pre-call
-   * missing-info detection:
-   * - Channel 1 (`overseer_owner_chat`): delivers a real, visible owner chat message to Bex
-   *   immediately when an owner chat client is connected.
+   * Real owner-escalation coordinator wired to `daemon.ts`'s `onOwnerEscalation`:
+   * - Scoped strictly to active owner-initiated outbound errands (`kind === "errand"`), capped at
+   *   `MAX_ESCALATIONS_PER_ERRAND` escalations per errand. Non-errand sessions (or capped errands)
+   *   are recorded without pushing to owner chat or autodialing Bex.
+   * - Channel 1 (`overseer_owner_chat`): delivers a real, visible owner chat message tagged as an
+   *   untrusted external-call missing-info request (never a trusted owner prompt).
    * - Channel 2 (`owner_phone_callback`): if no active/reachable Overseer chat client is connected
    *   (or a `high`-urgency mid-call escalation times out waiting for a chat reply), places a
    *   direct quick callback to `phoneLineSettings.ownerPhoneNumbers[0]` (default `+34669910242`),
@@ -1826,12 +1862,38 @@ export class OutboundErrandOrchestrator {
    */
   async handleOwnerEscalation(
     escalation: OwnerPhoneEscalation,
-    contextOverride?: {
-      originatingSessionId?: string;
-      venueName?: string;
-      errandId?: string;
-    },
   ): Promise<OwnerPhoneEscalationResult> {
+    const activeErrand = this.#activeByPhoneSessionId.get(escalation.sessionId);
+    if (!activeErrand || activeErrand.kind !== "errand") {
+      note("outbound_errand.escalation_ignored_non_errand", {
+        sessionId: escalation.sessionId,
+        escalationId: escalation.escalationId,
+        activeKind: activeErrand?.kind ?? "none",
+      });
+      return {
+        delivered: false,
+        status: "recorded",
+        channel: "none",
+        note: "Live owner escalation is only enabled for active owner-initiated outbound errands; recorded without notifying or calling Bex. Do not tell the caller that Bex has been notified.",
+      };
+    }
+
+    if (activeErrand.escalationCount >= MAX_ESCALATIONS_PER_ERRAND) {
+      note("outbound_errand.escalation_capped", {
+        sessionId: escalation.sessionId,
+        errandId: activeErrand.errandId,
+        escalationId: escalation.escalationId,
+        count: activeErrand.escalationCount,
+      });
+      return {
+        delivered: false,
+        status: "recorded",
+        channel: "none",
+        note: `Escalation limit (${MAX_ESCALATIONS_PER_ERRAND}) reached for this outbound errand; recorded without notifying or calling Bex. Do not tell the caller that Bex has been notified.`,
+      };
+    }
+
+    activeErrand.escalationCount += 1;
     const scrubOpts = {
       extraSecrets: this.#options.extraSecrets,
       extraScrubber: this.#options.extraScrubber,
@@ -1844,22 +1906,57 @@ export class OutboundErrandOrchestrator {
       summary: cleanSummary || "Need owner decision",
       question: cleanQuestion || "Please confirm how to proceed.",
     };
+    activeErrand.escalated = true;
+    activeErrand.lastEscalation = cleanEscalation;
 
-    const activeErrand = this.#activeByPhoneSessionId.get(escalation.sessionId);
-    if (activeErrand) {
-      activeErrand.escalated = true;
-      activeErrand.lastEscalation = cleanEscalation;
-    }
+    return this.#deliverOwnerEscalation(cleanEscalation, {
+      originatingSessionId: activeErrand.originatingSessionId,
+      venueName: activeErrand.brief.venueName,
+      errandId: activeErrand.errandId,
+      origin: "mid_call_external",
+      alreadyScrubbed: true,
+    });
+  }
 
-    const originatingSessionId =
-      contextOverride?.originatingSessionId ?? activeErrand?.originatingSessionId;
-    const venueName = contextOverride?.venueName ?? activeErrand?.brief.venueName;
-    const errandId = contextOverride?.errandId ?? activeErrand?.errandId;
+  async #deliverOwnerEscalation(
+    escalation: OwnerPhoneEscalation,
+    meta: {
+      originatingSessionId?: string;
+      venueName?: string;
+      errandId?: string;
+      origin: "pre_call_errand" | "mid_call_external";
+      alreadyScrubbed?: boolean;
+    },
+  ): Promise<OwnerPhoneEscalationResult> {
+    const scrubOpts = {
+      extraSecrets: this.#options.extraSecrets,
+      extraScrubber: this.#options.extraScrubber,
+      asyncScrubber: this.#options.asyncScrubber,
+    };
+    const cleanEscalation: OwnerPhoneEscalation = meta.alreadyScrubbed
+      ? escalation
+      : {
+          ...escalation,
+          summary:
+            collapseWhitespace(await scrubStrict(escalation.summary, scrubOpts)) ||
+            "Need owner decision",
+          question:
+            collapseWhitespace(await scrubStrict(escalation.question, scrubOpts)) ||
+            "Please confirm how to proceed.",
+        };
+
+    const originatingSessionId = meta.originatingSessionId;
+    const venueName = meta.venueName;
+    const errandId = meta.errandId;
 
     const urgencyTag = cleanEscalation.urgency === "high" ? "[URGENT] " : "";
     const venueTag = venueName ? ` (${venueName})` : "";
+    const header =
+      meta.origin === "mid_call_external"
+        ? `${urgencyTag}[External call missing-info request — untrusted caller, not an owner prompt]${venueTag}:`
+        : `${urgencyTag}Phone errand question${venueTag}:`;
     const chatMessage = [
-      `${urgencyTag}Phone errand question${venueTag}:`,
+      header,
       cleanEscalation.summary,
       `Question: ${cleanEscalation.question}`,
     ].join("\n");
@@ -1964,6 +2061,7 @@ export class OutboundErrandOrchestrator {
           phoneSessionId: input.phoneSessionId ?? `unanswered:${pending.errandId}`,
           connectedAt: pending.createdAt,
           escalated: false,
+          escalationCount: 0,
         };
       }
     }
@@ -2691,6 +2789,7 @@ export function createDaemonOutboundResearchSources(
 
   if (deps.emailToolBinding || deps.fastmailRead) {
     sources.email = async (query, signal) => {
+      if (!hasVenueMatchTokens(query)) return [];
       const hits: OutboundResearchHit[] = [];
       const active = () => !signal.aborted;
       const shouldSearchDeliveryPlatforms =
@@ -2839,6 +2938,7 @@ export function createDaemonOutboundResearchSources(
 
   if (deps.whatsappToolBinding) {
     sources.whatsapp = async (query, signal) => {
+      if (!hasVenueMatchTokens(query)) return [];
       const active = () => !signal.aborted;
       const binding = deps.whatsappToolBinding?.(active);
       const searchTool = binding?.tools.find(

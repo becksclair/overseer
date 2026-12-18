@@ -1434,7 +1434,7 @@ async function startDaemon(
         return {
           delivered: false,
           status: "recorded",
-          channel: "unreached",
+          channel: "none",
           note: "Owner escalation coordinator is not ready yet; do not tell the caller that Bex has been notified.",
         };
       }

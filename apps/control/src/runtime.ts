@@ -4526,7 +4526,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             return {
               delivered: false,
               status: "recorded",
-              channel: "unreached",
+              channel: "none",
               note: "Owner escalation coordinator is not initialized.",
             };
           }
