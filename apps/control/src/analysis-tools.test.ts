@@ -11,6 +11,7 @@ import {
   type AnalysisSessionStateSnapshot,
   type AnalysisToolDeps,
   createAnalysisToolBinding,
+  formatAnalysisCost,
   formatAnalysisDuration,
   formatAnalysisLocalTime,
   type FlightRecorderReader,
@@ -838,5 +839,21 @@ test("analysis tools enrich timed telemetry with local clock formatting and huma
   expect(await binding.invoke("inspect_usage_cost", {}, call)).toMatchObject({
     available: true,
     callDurationFormatted: "5 minutos y 28 segundos",
+    callCostFormatted: "3 céntimos",
+    monthlyCostFormatted: "1,50 dólares",
   });
+
+  expect(formatAnalysisCost(0, "en")).toBe("0 cents");
+  expect(formatAnalysisCost(Number.NaN, "es-ES")).toBe("0 céntimos");
+  expect(formatAnalysisCost(0.002, "en")).toBe("under 1 cent");
+  expect(formatAnalysisCost(0.002, "es-ES")).toBe("menos de 1 céntimo");
+  expect(formatAnalysisCost(0.01, "en")).toBe("1 cent");
+  expect(formatAnalysisCost(0.01, "es-ES")).toBe("1 céntimo");
+  expect(formatAnalysisCost(0.0318, "en")).toBe("3 cents");
+  expect(formatAnalysisCost(0.996, "en")).toBe("$1");
+  expect(formatAnalysisCost(0.996, "es-ES")).toBe("1 dólar");
+  expect(formatAnalysisCost(1.42, "en")).toBe("$1.42");
+  expect(formatAnalysisCost(1.42, "es-ES")).toBe("1,42 dólares");
+  expect(formatAnalysisCost(2, "en")).toBe("$2");
+  expect(formatAnalysisCost(2, "es-ES")).toBe("2 dólares");
 });

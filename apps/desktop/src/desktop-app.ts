@@ -135,6 +135,7 @@ import {
 } from "./session-library.ts";
 import { commandChooser } from "./command-chooser.ts";
 import { createAnalysisModeController } from "./analysis-mode-ui.ts";
+import { createAnalysisModeSwapQueue } from "@overseer/ui/analysis-mode-swap";
 import { bindCamera } from "./camera-ui.ts";
 import {
   bindComputerUseButton,
@@ -480,8 +481,11 @@ let bubbleRestoreFailure: Error | undefined;
 let activity: VoiceOrbActivity = "idle";
 let peer: RTCPeerConnection | undefined;
 let eventChannel: ReturnType<typeof createOpenAiEventChannel> | undefined;
+let swappingOutgoingEvents: ReturnType<typeof createOpenAiEventChannel> | undefined;
 let microphone: MediaStream | undefined;
 let remoteAudio: HTMLAudioElement | undefined;
+let remoteAudioSource: MediaElementAudioSourceNode | undefined;
+let playbackIsAudible: (() => boolean) | undefined;
 let audioContext: AudioContext | undefined;
 let micAnalyser: AnalyserNode | undefined;
 let desktopSpeech: DesktopSpeechMonitor | undefined;
@@ -2215,6 +2219,13 @@ function handleControlEvent(event: EventEnvelope) {
       analysisMode.setActive(event.payload.active);
       syncDesktopOrb(event.payload.active);
       void bubbleClient.setAnalysisMode(event.payload.active).catch(reportBubblePresentationError);
+      if (
+        voiceProvider === "openai" &&
+        event.payload.swap &&
+        event.payload.swapGeneration !== undefined
+      ) {
+        analysisSwapQueue.schedule(event.payload.swap, event.payload.swapGeneration);
+      }
       break;
     case "UserTurnFinal":
       if (event.source === "openai" && !analysisMode.getState().active)
@@ -2523,7 +2534,7 @@ function handleRealtime(raw: string) {
     setVoiceStatus("Voice connected");
     setActivity("listening");
   }
-  if (typeof event.delta === "string") {
+  if (typeof event.delta === "string" && !analysisMode.getState().active) {
     if (event.type === "session.input_transcript.delta")
       farewell?.hear("user", event.delta, event.start_ms);
     if (event.type === "session.output_transcript.delta")
@@ -2938,8 +2949,196 @@ function watchDesktopSpeech(source: AudioNode, sink: AudioNode, sessionId: strin
   desktopSpeech.ready.catch(() => entry("error", "Computer Use can't hear when you start talking"));
 }
 
+function disposeRemoteAudio(
+  audio: HTMLAudioElement | undefined,
+  source: MediaElementAudioSourceNode | undefined,
+  analyser: AnalyserNode | undefined,
+) {
+  try {
+    source?.disconnect();
+  } catch {
+    // Already disconnected.
+  }
+  try {
+    analyser?.disconnect();
+  } catch {
+    // Already disconnected.
+  }
+  if (audio) {
+    audio.pause();
+    audio.srcObject = null;
+    audio.removeAttribute("src");
+    audio.load();
+  }
+}
+
+function bindOpenAiPeerHandlers(
+  currentPeer: RTCPeerConnection,
+  currentEvents: ReturnType<typeof createOpenAiEventChannel>,
+) {
+  const currentChannel = currentEvents.channel;
+  let trackBound = false;
+  currentChannel.addEventListener("message", (event) => {
+    if (running && eventChannel === currentEvents && currentEvents !== swappingOutgoingEvents)
+      handleRealtime(String(event.data));
+  });
+  currentChannel.addEventListener("close", () => {
+    if (running && eventChannel === currentEvents && currentEvents !== swappingOutgoingEvents) {
+      void camera.stop("call-failed");
+      closeFarewell();
+      interruptButton.disabled = true;
+      setActivity("idle");
+      setVoiceStatus("Voice disconnected");
+      if (bubbleClient.active()) void exitVoiceBubble().catch(showError);
+    }
+  });
+  currentPeer.addEventListener("track", (event) => {
+    if (!running || peer !== currentPeer || !audioContext || trackBound) return;
+    trackBound = true;
+    const prevAudio = remoteAudio;
+    const prevSource = remoteAudioSource;
+    const prevAnalyser = outputAnalyser;
+    const stream = event.streams[0] ?? new MediaStream([event.track]);
+    const nextAudio = document.createElement("audio");
+    nextAudio.autoplay = true;
+    nextAudio.srcObject = stream;
+    syntheticMicrophone?.hear(stream);
+    const nextAnalyser = audioContext.createAnalyser();
+    nextAnalyser.fftSize = 512;
+    const nextSource = audioContext.createMediaElementSource(nextAudio);
+    nextSource.connect(nextAnalyser);
+    nextAnalyser.connect(audioContext.destination);
+    remoteAudio = nextAudio;
+    remoteAudioSource = nextSource;
+    outputAnalyser = nextAnalyser;
+    playbackIsAudible = createSpeechPlaybackProbe(nextAnalyser);
+    disposeRemoteAudio(prevAudio, prevSource, prevAnalyser);
+    void nextAudio.play().catch(showError);
+  });
+}
+
+function installLiveSpeaking(currentChannel: RTCDataChannel) {
+  liveSpeaking?.close();
+  liveSpeaking = new LiveSpeakingState((next) => {
+    if (currentChannel.readyState !== "open") return;
+    interruptButton.disabled = next === "standby";
+    setActivity(next);
+  });
+}
+
+const analysisSwapQueue = createAnalysisModeSwapQueue({
+  async perform(ctx) {
+    if (!running || voiceProvider !== "openai" || !identity || !microphone || !audioContext) return;
+    const dcid = identity.openaiDataChannelId;
+    const oldPeer = peer;
+    const oldEvents = eventChannel;
+    const oldAudio = remoteAudio;
+    const oldSource = remoteAudioSource;
+    const oldAnalyser = outputAnalyser;
+    const micTracks = microphone.getAudioTracks();
+    const detachedSenders: Array<{ sender: RTCRtpSender; track: MediaStreamTrack }> = [];
+
+    // Silence the outgoing session immediately and fence its close/message events while swapping.
+    swappingOutgoingEvents = oldEvents;
+    if (oldAudio) oldAudio.muted = true;
+    if (oldPeer) {
+      for (const sender of oldPeer.getSenders()) {
+        if (sender.track && sender.track.kind === "audio") {
+          detachedSenders.push({ sender, track: sender.track });
+          await sender.replaceTrack(null).catch(() => {});
+        }
+      }
+    }
+
+    const restoreOutgoing = async () => {
+      if (!running) return;
+      peer = oldPeer;
+      eventChannel = oldEvents;
+      if (swappingOutgoingEvents === oldEvents) swappingOutgoingEvents = undefined;
+      const primaryMic = micTracks.find((track) => track.readyState === "live");
+      if (oldPeer && primaryMic) {
+        for (const transceiver of oldPeer.getTransceivers()) {
+          if (transceiver.receiver.track.kind === "audio" && !transceiver.sender.track) {
+            await transceiver.sender.replaceTrack(primaryMic).catch(() => {});
+          }
+        }
+      }
+      for (const { sender, track } of detachedSenders) {
+        if (track.readyState === "live" && !sender.track) {
+          await sender.replaceTrack(track).catch(() => {});
+        }
+      }
+      if (oldAudio && remoteAudio === oldAudio) oldAudio.muted = false;
+      if (oldEvents) installLiveSpeaking(oldEvents.channel);
+    };
+
+    const nextPeer = new RTCPeerConnection();
+    const nextEvents = createOpenAiEventChannel(nextPeer, dcid);
+    bindOpenAiPeerHandlers(nextPeer, nextEvents);
+    for (const track of micTracks) nextPeer.addTrack(track, microphone);
+
+    try {
+      await nextPeer.setLocalDescription(await nextPeer.createOffer());
+      if (!running || !ctx.isCurrent()) {
+        nextEvents.channel.close();
+        nextPeer.close();
+        return;
+      }
+      const call = await window.overseer.createCall(nextPeer.localDescription?.sdp ?? "", dcid, {
+        supportsAnalysisSwap: true,
+        analysisSwap: ctx.mode,
+        swapGeneration: ctx.generation,
+      });
+      if (!running || !ctx.isCurrent()) {
+        nextEvents.channel.close();
+        nextPeer.close();
+        return;
+      }
+      if (!call.available) {
+        nextEvents.channel.close();
+        nextPeer.close();
+        await restoreOutgoing();
+        return;
+      }
+      // Switch active peer pointers BEFORE setting answer & closing old peer so the old
+      // channel's close listener is a clean no-op with zero UI disconnect flicker.
+      peer = nextPeer;
+      eventChannel = nextEvents;
+      if (swappingOutgoingEvents === oldEvents) swappingOutgoingEvents = undefined;
+      liveContext = new LiveContextMeter();
+      installLiveSpeaking(nextEvents.channel);
+      if (ctx.mode === "enter") closeFarewell();
+      else watchForFarewell(() => playbackIsAudible?.() ?? true);
+      await nextPeer.setRemoteDescription({
+        type: "answer",
+        sdp: call.answerSdp,
+      });
+      oldEvents?.channel.close();
+      oldPeer?.close();
+      if (remoteAudio === oldAudio) {
+        remoteAudio = undefined;
+        remoteAudioSource = undefined;
+        outputAnalyser = undefined;
+        playbackIsAudible = undefined;
+        disposeRemoteAudio(oldAudio, oldSource, oldAnalyser);
+      }
+    } catch (error) {
+      nextEvents.channel.close();
+      nextPeer.close();
+      if (ctx.isCurrent()) await restoreOutgoing();
+      throw error;
+    }
+  },
+  onError(error) {
+    if (running)
+      entry("error", error instanceof Error ? error.message : "Analysis mode swap failed");
+  },
+});
+
 async function startMedia(dcid: OwningClientSession["openaiDataChannelId"]) {
   if (!identity) throw new Error("Control session is not ready");
+  analysisSwapQueue.reset();
+  swappingOutgoingEvents = undefined;
   microphone = await openMicrophone();
   audioContext = new AudioContext();
   await audioContext.resume();
@@ -2957,48 +3156,18 @@ async function startMedia(dcid: OwningClientSession["openaiDataChannelId"]) {
 
   const currentPeer = new RTCPeerConnection();
   const currentEvents = createOpenAiEventChannel(currentPeer, dcid);
-  const currentChannel = currentEvents.channel;
   peer = currentPeer;
   eventChannel = currentEvents;
-  let playbackIsAudible: (() => boolean) | undefined;
+  playbackIsAudible = undefined;
   watchForFarewell(() => playbackIsAudible?.() ?? true);
   liveContext = new LiveContextMeter();
-  liveSpeaking = new LiveSpeakingState((next) => {
-    if (currentChannel.readyState !== "open") return;
-    interruptButton.disabled = next === "standby";
-    setActivity(next);
-  });
-  currentChannel.addEventListener("message", (event) => {
-    if (running && eventChannel === currentEvents) handleRealtime(String(event.data));
-  });
-  currentChannel.addEventListener("close", () => {
-    if (running && eventChannel === currentEvents) {
-      void camera.stop("call-failed");
-      closeFarewell();
-      interruptButton.disabled = true;
-      setActivity("idle");
-      setVoiceStatus("Voice disconnected");
-      if (bubbleClient.active()) void exitVoiceBubble().catch(showError);
-    }
-  });
+  installLiveSpeaking(currentEvents.channel);
+  bindOpenAiPeerHandlers(currentPeer, currentEvents);
   for (const track of microphone.getAudioTracks()) currentPeer.addTrack(track, microphone);
-  currentPeer.addEventListener("track", (event) => {
-    if (!running || peer !== currentPeer || !audioContext || outputAnalyser) return;
-    const stream = event.streams[0] ?? new MediaStream([event.track]);
-    remoteAudio = document.createElement("audio");
-    remoteAudio.autoplay = true;
-    remoteAudio.srcObject = stream;
-    syntheticMicrophone?.hear(stream);
-    outputAnalyser = audioContext.createAnalyser();
-    outputAnalyser.fftSize = 512;
-    playbackIsAudible = createSpeechPlaybackProbe(outputAnalyser);
-    const source = audioContext.createMediaElementSource(remoteAudio);
-    source.connect(outputAnalyser);
-    outputAnalyser.connect(audioContext.destination);
-    void remoteAudio.play().catch(showError);
-  });
   await currentPeer.setLocalDescription(await currentPeer.createOffer());
-  const call = await window.overseer.createCall(currentPeer.localDescription?.sdp ?? "", dcid);
+  const call = await window.overseer.createCall(currentPeer.localDescription?.sdp ?? "", dcid, {
+    supportsAnalysisSwap: true,
+  });
   if (!call.available) throw new Error(call.reason);
   await currentPeer.setRemoteDescription({
     type: "answer",
@@ -3012,6 +3181,8 @@ async function stopSession() {
   let bubbleExitError = bubbleRestoreFailure;
   bubbleRestoreFailure = undefined;
   running = false;
+  analysisSwapQueue.reset();
+  swappingOutgoingEvents = undefined;
   analysisMode.setCallRunning(false);
   syncDesktopOrb(false);
   void bubbleClient.setAnalysisMode(false).catch(() => {});
@@ -3037,14 +3208,14 @@ async function stopSession() {
   geminiCapture = undefined;
   geminiAudioGate.rotate();
   microphone?.getTracks().forEach((track) => track.stop());
-  remoteAudio?.pause();
-  remoteAudio?.removeAttribute("src");
-  remoteAudio?.load();
+  disposeRemoteAudio(remoteAudio, remoteAudioSource, outputAnalyser);
   await audioContext?.close();
   peer = undefined;
   eventChannel = undefined;
   microphone = undefined;
   remoteAudio = undefined;
+  remoteAudioSource = undefined;
+  playbackIsAudible = undefined;
   audioContext = undefined;
   micAnalyser = undefined;
   outputAnalyser = undefined;

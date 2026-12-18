@@ -40,8 +40,15 @@ contextBridge.exposeInMainWorld("overseer", {
       problemReportReply(ipcRenderer.invoke("problem-report-send", report)),
   },
   githubPreview: (href: string) => ipcRenderer.invoke("github-preview", href),
-  createCall: (sdp: string, dcid?: OwningClientSession["openaiDataChannelId"]) =>
-    ipcRenderer.invoke("openai-create-call", sdp, dcid),
+  createCall: (
+    sdp: string,
+    dcid?: OwningClientSession["openaiDataChannelId"],
+    options?: {
+      supportsAnalysisSwap?: boolean;
+      analysisSwap?: "enter" | "exit";
+      swapGeneration?: number;
+    },
+  ) => ipcRenderer.invoke("openai-create-call", sdp, dcid, options),
   endCall: (identity: Identity) => ipcRenderer.invoke("openai-end-call", identity),
   setAnalysisMode: (request: {
     sessionId: string;

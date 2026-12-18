@@ -300,6 +300,9 @@ export type OpenAiCallRequest = {
   toolContext?: Omit<DaemonToolScope, "taskId" | "dispatchId">;
   sdp: string;
   dcid?: typeof OPENAI_WEBRTC_DATA_CHANNEL_ID;
+  supportsAnalysisSwap?: boolean;
+  analysisSwap?: "enter" | "exit";
+  swapGeneration?: number;
 };
 export type OpenAiCallEndRequest = {
   voiceCallId?: string;
@@ -3360,7 +3363,17 @@ export function createControlService(options: ControlServiceOptions = {}) {
             typeof body.sdp !== "string" ||
             !body.sdp.startsWith("v=0") ||
             body.sdp.length > 1_000_000 ||
-            (body.dcid !== undefined && body.dcid !== OPENAI_WEBRTC_DATA_CHANNEL_ID)
+            (body.dcid !== undefined && body.dcid !== OPENAI_WEBRTC_DATA_CHANNEL_ID) ||
+            (body.supportsAnalysisSwap !== undefined &&
+              typeof body.supportsAnalysisSwap !== "boolean") ||
+            (body.analysisSwap !== undefined &&
+              body.analysisSwap !== "enter" &&
+              body.analysisSwap !== "exit") ||
+            (body.swapGeneration !== undefined &&
+              (body.analysisSwap === undefined ||
+                typeof body.swapGeneration !== "number" ||
+                !Number.isInteger(body.swapGeneration) ||
+                body.swapGeneration < 1))
           )
             throw new Error("Invalid OpenAI call request");
           if (authenticated.kind === "device")
@@ -3394,6 +3407,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
               ...(callDirection ? { callDirection } : {}),
               ...(recordCalls !== undefined ? { recordCalls } : {}),
               ...(body.dcid !== undefined ? { dcid: body.dcid } : {}),
+              ...(body.supportsAnalysisSwap !== undefined
+                ? { supportsAnalysisSwap: body.supportsAnalysisSwap }
+                : {}),
+              ...(body.analysisSwap !== undefined ? { analysisSwap: body.analysisSwap } : {}),
+              ...(body.swapGeneration !== undefined ? { swapGeneration: body.swapGeneration } : {}),
               ...(owner ? { owner } : {}),
               ...(toolContext?.connectionEpoch === body.connectionEpoch ? { toolContext } : {}),
             }),

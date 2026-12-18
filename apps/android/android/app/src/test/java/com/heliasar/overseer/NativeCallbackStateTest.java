@@ -91,4 +91,23 @@ public class NativeCallbackStateTest {
         assertNull(state.detachActiveCall());
         assertNotNull(state.claimActiveCall("session-b", 1, null));
     }
+
+    @Test
+    public void analysisSwapAuthorizesActiveOwnedCallOnCurrentEpochOnly() {
+        NativeCallbackState<String> state = new NativeCallbackState<>();
+        NativeCallbackState.Owner owner = state.claimActiveCall("thread", 3, "service-1");
+        assertNotNull(owner);
+        // Analysis hot-swap succeeds directly on the active owned call without a prior DELETE.
+        assertSame(owner, state.claimAnalysisSwap("thread", 3, "service-1"));
+        assertSame(owner, state.claimAnalysisSwap("thread", 3, "service-1"));
+        // Rejects wrong epoch, wrong service id, null service id, or released call.
+        assertNull(state.claimAnalysisSwap("thread", 2, "service-1"));
+        assertNull(state.claimAnalysisSwap("thread", 3, "other-service"));
+        assertNull(state.claimAnalysisSwap("thread", 3, null));
+        state.advanceActiveCallEpoch("thread", 4);
+        assertNull(state.claimAnalysisSwap("thread", 3, "service-1"));
+        assertSame(owner, state.claimAnalysisSwap("thread", 4, "service-1"));
+        state.releaseActiveCall(owner);
+        assertNull(state.claimAnalysisSwap("thread", 4, "service-1"));
+    }
 }

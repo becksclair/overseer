@@ -411,6 +411,25 @@ export function formatAnalysisDuration(seconds: number, locale?: VoiceLocale | n
   return `${parts.slice(0, -1).join(", ")}${joiner}${parts.at(-1)}`;
 }
 
+export function formatAnalysisCost(usd: number, locale?: VoiceLocale | null): string {
+  const isSpanish = locale === "es-ES";
+  if (!Number.isFinite(usd) || usd <= 0) return isSpanish ? "0 céntimos" : "0 cents";
+  if (usd < 0.005) return isSpanish ? "menos de 1 céntimo" : "under 1 cent";
+  const cents = Math.round(usd * 100);
+  if (cents < 100) {
+    return isSpanish
+      ? `${cents} ${cents === 1 ? "céntimo" : "céntimos"}`
+      : `${cents} ${cents === 1 ? "cent" : "cents"}`;
+  }
+  const dollars = cents / 100;
+  const isWhole = cents % 100 === 0;
+  if (isSpanish) {
+    const formatted = isWhole ? String(dollars) : dollars.toFixed(2).replace(".", ",");
+    return `${formatted} ${cents === 100 ? "dólar" : "dólares"}`;
+  }
+  return isWhole ? `$${dollars}` : `$${dollars.toFixed(2)}`;
+}
+
 function recordTimestampMs(entry: Record<string, unknown>): number | undefined {
   if (typeof entry.timestampMs === "number" && Number.isFinite(entry.timestampMs)) {
     return entry.timestampMs;
@@ -702,6 +721,7 @@ export function createAnalysisToolBinding(deps: AnalysisToolDeps): OperatorToolB
         const month =
           parsed.data.month ?? new Date(deps.now?.() ?? Date.now()).toISOString().slice(0, 7);
         const callRollup = deps.usage.callRollup(deps.sessionId);
+        const monthlyRollup = deps.usage.monthlyRollup(month);
         return {
           sessionId: deps.sessionId,
           available: true,
@@ -709,8 +729,10 @@ export function createAnalysisToolBinding(deps: AnalysisToolDeps): OperatorToolB
             callRollup.voice.activeSeconds,
             deps.locale,
           ),
+          callCostFormatted: formatAnalysisCost(callRollup.totalCostUsd, deps.locale),
+          monthlyCostFormatted: formatAnalysisCost(monthlyRollup.totalCostUsd, deps.locale),
           call: callRollup,
-          monthly: deps.usage.monthlyRollup(month),
+          monthly: monthlyRollup,
         };
       }
 

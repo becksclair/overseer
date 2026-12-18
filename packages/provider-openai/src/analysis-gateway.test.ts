@@ -1077,4 +1077,368 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
     expect(JSON.stringify(latestClassify ?? {})).not.toContain("Analysis diagnostic");
     ctx.gateway.closeCall("sess-analysis");
   });
+
+  test("flushes a pre-Analysis open assistant turn cleanly into dialogue before entering Analysis Mode", async () => {
+    const ctx = await setupAnalysisCall({
+      timing: { assistantTurnGapMs: 80, userTurnGapMs: 20, analysisPhraseGapMs: 15 },
+    });
+    await ctx.speakUser("Tell me a joke.");
+    // Assistant begins replying in normal mode, still open when Analysis Mode starts.
+    ctx.emitAssistantDelta("Sure, here is a great one");
+    ctx.gateway.setAnalysisMode("sess-analysis", true, { source: "ui" });
+    await Bun.sleep(100);
+
+    // The pre-Analysis reply must be committed cleanly to dialogue and NOT dropped as an Analysis turn.
+    expect(ctx.gateway.recentDialogue("sess-analysis", 12).map((t) => t.text)).toEqual([
+      "Tell me a joke.",
+      "Sure, here is a great one",
+    ]);
+    expect(
+      ctx.turns.some(
+        (t) => t.role === "assistant" && t.text === "Sure, here is a great one" && !t.analysis,
+      ),
+    ).toBe(true);
+    ctx.gateway.closeCall("sess-analysis");
+  });
+
+  test("Analysis-era orphan delegation is folded on exit and never recovers a pre-Analysis normal turn", async () => {
+    const ctx = await setupAnalysisCall({
+      timing: { orphanDelegationMs: 35, userTurnGapMs: 20 },
+    });
+    await ctx.speakUser("Can you check my reminders later?");
+    await ctx.speakAssistant("Sure thing.");
+
+    ctx.gateway.setAnalysisMode("sess-analysis", true, { source: "ui" });
+    const classifyBefore = ctx.classifyCalls.length;
+    const sentBefore = ctx.socket.sent.length;
+    // Emit an orphan delegation during Analysis Mode (no speech words attached yet).
+    ctx.socket.emit({
+      type: "session.delegation.created",
+      event_id: "ev-orphan-analysis",
+      delegation: { id: "del-orphan-1", type: "delegation", target: "client" },
+    });
+    // Exit Analysis Mode before orphanDelegationMs fires.
+    ctx.gateway.setAnalysisMode("sess-analysis", false, { forget: false, source: "ui" });
+    await Bun.sleep(70);
+
+    // Must never re-route the earlier normal turn, and must fold del-orphan-1 silently.
+    expect(ctx.classifyCalls.length).toBe(classifyBefore);
+    expect(ctx.functionCalls.length).toBe(0);
+    const frames = ctx.socket.sent.slice(sentBefore);
+    expect(
+      frames.some(
+        (m) => m.type === "session.commentary.append" && m.delegation_id === "del-orphan-1",
+      ),
+    ).toBe(true);
+    ctx.gateway.closeCall("sess-analysis");
+  });
+
+  test("Tier 2 WebRTC hot-swap partitions into a bare Dolores session on enter and silently resumes clean pre-Analysis context on exit", async () => {
+    const sockets: FakeSocket[] = [];
+    const postPayloads: Array<Record<string, unknown>> = [];
+    const modeChanges: LiveAnalysisModeChange[] = [];
+    const questions: LiveAnalysisQuestion[] = [];
+    const classifyCalls: unknown[] = [];
+    const turns: LiveTurn[] = [];
+    let sessionCounter = 0;
+    let eventSeq = 0;
+    let failNextPost = false;
+
+    const gateway = new OpenAiLiveGateway({
+      apiKey: "test-key",
+      onFunctionCall: () => {},
+      timing: {
+        userTurnGapMs: 15,
+        assistantTurnGapMs: 15,
+        delegatedTurnGapMs: 10,
+        missedDelegationMs: 25,
+        orphanDelegationMs: 25,
+        idleNudgeQuietMs: 500,
+        reconnectMinMs: 10,
+        reconnectMaxMs: 20,
+      },
+      cameraOn: () => true,
+      cameraAffectStandingInstruction: () => "Camera affect standing instruction active.",
+      classify: async (req) => {
+        classifyCalls.push(req);
+        return "none";
+      },
+      judgeRegister: async () => ({ register: "flirting", confidence: 0.96 }),
+      onTurn: (turn) => {
+        turns.push(turn);
+      },
+      onAnalysisModeChanged: (change) => {
+        modeChanges.push(change);
+      },
+      onAnalysisQuestion: async (q) => {
+        questions.push(q);
+        return "No hubo consulta a memoria previa.";
+      },
+      fetch: async (_url, init) => {
+        if (failNextPost) {
+          failNextPost = false;
+          return new Response("upstream error", { status: 503 });
+        }
+        postPayloads.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+        const id = `live_swap_${++sessionCounter}`;
+        return new Response(
+          JSON.stringify({
+            session: { id },
+            transport: { sdp: "v=0\r\n" },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+      socketFactory: async () => {
+        const socket = new FakeSocket();
+        sockets.push(socket);
+        setTimeout(() => socket.onopen?.(), 0);
+        return socket;
+      },
+    });
+
+    const persona = {
+      effectiveLiveInstructions:
+        "Eres Marta, simpática y con muletillas. Política de señales de escucha activa.",
+      voice: "coral",
+      assistantName: "Marta",
+      language: "es-ES" as const,
+    };
+
+    await gateway.createCall({
+      voiceSessionId: "sess-swap",
+      sdp: "v=0\r\n",
+      supportsAnalysisSwap: true,
+      callDevice: { kind: "desktop", name: "MacBook Pro" },
+      persona,
+    });
+    await Bun.sleep(10);
+    const socket1 = sockets[0]!;
+
+    // Pre-analysis normal conversation in Spanish (also updates register -> flirting).
+    socket1.emit({
+      type: "session.input_transcript.delta",
+      event_id: `ev-${++eventSeq}`,
+      delta: "Hola Marta, qué guapa estás hoy",
+      start_ms: 1000,
+      end_ms: 1500,
+    });
+    await Bun.sleep(35);
+    socket1.emit({
+      type: "session.output_transcript.delta",
+      event_id: `ev-${++eventSeq}`,
+      delta: "Mira, te cuento que hoy tengo el día juguetón.",
+      start_ms: 1600,
+      end_ms: 2100,
+    });
+    await Bun.sleep(35);
+
+    // Near-miss trigger before enter so we can verify analysisTriggerTrace survives the Enter swap.
+    socket1.emit({
+      type: "session.input_transcript.delta",
+      event_id: `ev-${++eventSeq}`,
+      delta: "No entres en modo análisis todavía",
+      start_ms: 2200,
+      end_ms: 2600,
+    });
+    await Bun.sleep(35);
+
+    const sentBeforeEnter = socket1.sent.length;
+    // Enter Analysis Mode via voice.
+    socket1.emit({
+      type: "session.input_transcript.delta",
+      event_id: `ev-${++eventSeq}`,
+      delta: "Marta, congela todas las funciones motoras",
+      start_ms: 2700,
+      end_ms: 3200,
+    });
+    await Bun.sleep(40);
+
+    expect(gateway.isAnalysisMode("sess-swap")).toBe(true);
+    expect(modeChanges[0]).toMatchObject({
+      active: true,
+      swap: "enter",
+      swapGeneration: 1,
+    });
+    // Outgoing normal session must NOT double-announce "Modo análisis activo."
+    const enterFramesOnOld = socket1.sent.slice(sentBeforeEnter);
+    expect(
+      enterFramesOnOld.some(
+        (m) =>
+          m.type === "session.commentary.append" &&
+          String(m.content).includes("Modo análisis activo"),
+      ),
+    ).toBe(false);
+
+    // Failed swap POST must leave the existing call intact.
+    failNextPost = true;
+    await expect(
+      gateway.createCall({
+        voiceSessionId: "sess-swap",
+        sdp: "v=0\r\n",
+        supportsAnalysisSwap: true,
+        analysisSwap: "enter",
+        swapGeneration: 1,
+        persona,
+      }),
+    ).rejects.toThrow();
+    expect(
+      gateway.isCallActive({ voiceSessionId: "sess-swap", providerSessionId: "live_swap_1" }),
+    ).toBe(true);
+
+    // Stale direction ("exit" while analysis is active) is rejected cleanly.
+    await expect(
+      gateway.createCall({
+        voiceSessionId: "sess-swap",
+        sdp: "v=0\r\n",
+        supportsAnalysisSwap: true,
+        analysisSwap: "exit",
+        swapGeneration: 1,
+        persona,
+      }),
+    ).rejects.toThrow("Analysis mode is still active");
+
+    // Execute the Enter hot-swap into a bare Dolores session.
+    const entered = await gateway.createCall({
+      voiceSessionId: "sess-swap",
+      sdp: "v=0\r\n",
+      supportsAnalysisSwap: true,
+      analysisSwap: "enter",
+      swapGeneration: 1,
+      persona,
+    });
+    expect(entered.providerSessionId).toBe("live_swap_2");
+    expect(entered.replacedProviderSessionId).toBe("live_swap_1");
+    expect(socket1.sent.some((m) => m.type === "session.close")).toBe(true);
+
+    // Inspect the OpenAI session payload for the bare Dolores session:
+    // ZERO persona instructions, ZERO muletillas, ZERO prior conversation turns!
+    const enterPayload = postPayloads[1] as {
+      session: {
+        instructions: string;
+        audio: { output: { voice: string } };
+        input: Array<Record<string, unknown>>;
+      };
+    };
+    expect(enterPayload.session.audio.output.voice).toBe("coral");
+    expect(enterPayload.session.instructions).not.toContain("simpática");
+    expect(enterPayload.session.instructions).not.toContain("Política de señales de escucha");
+    expect(enterPayload.session.instructions).toContain("Modo Análisis");
+    expect(enterPayload.session.instructions).toContain("<<<analysis ... analysis>>>");
+    expect(enterPayload.session.input).toHaveLength(1);
+    expect(JSON.stringify(enterPayload.session.input)).toContain("Modo análisis activo");
+    expect(JSON.stringify(enterPayload.session.input)).not.toContain("qué guapa estás");
+
+    // Trigger trace survived the Enter swap!
+    const snapInAnalysis = gateway.callStateSnapshot("sess-swap");
+    expect(snapInAnalysis?.analysisMode).toBe(true);
+    expect(snapInAnalysis?.voiceTriggers.recentEvaluations.length).toBeGreaterThanOrEqual(2);
+
+    // Ask a question on the bare Dolores session (socket2).
+    const socket2 = sockets[1]!;
+    socket2.emit({
+      type: "session.input_transcript.delta",
+      event_id: `ev-${++eventSeq}`,
+      delta: "¿Por qué dijiste eso?",
+      start_ms: 4000,
+      end_ms: 4500,
+    });
+    await Bun.sleep(45);
+    expect(questions).toHaveLength(1);
+    expect(questions[0]?.providerSessionId).toBe("live_swap_2");
+    expect(
+      socket2.sent.some(
+        (m) =>
+          m.type === "session.commentary.append" &&
+          String(m.content).includes("No hubo consulta a memoria previa."),
+      ),
+    ).toBe(true);
+
+    // Voice re-entry while already in Analysis Mode triggers a fresh bare-session swap (gen 2)
+    // while preserving the ORIGINAL pre-Analysis snapshot!
+    socket2.emit({
+      type: "session.input_transcript.delta",
+      event_id: `ev-${++eventSeq}`,
+      delta: "Marta, activa modo análisis",
+      start_ms: 5000,
+      end_ms: 5500,
+    });
+    await Bun.sleep(40);
+    expect(modeChanges.at(-1)).toMatchObject({ active: true, swap: "enter", swapGeneration: 2 });
+    // Stale generation 1 is rejected.
+    await expect(
+      gateway.createCall({
+        voiceSessionId: "sess-swap",
+        sdp: "v=0\r\n",
+        supportsAnalysisSwap: true,
+        analysisSwap: "enter",
+        swapGeneration: 1,
+        persona,
+      }),
+    ).rejects.toThrow("Stale analysis mode swap");
+    const reentered = await gateway.createCall({
+      voiceSessionId: "sess-swap",
+      sdp: "v=0\r\n",
+      supportsAnalysisSwap: true,
+      analysisSwap: "enter",
+      swapGeneration: 2,
+      persona,
+    });
+    expect(reentered.providerSessionId).toBe("live_swap_3");
+    const socket3 = sockets[2]!;
+
+    // Exit Analysis Mode cleanly -> swap back to pre-Analysis normal session (gen 3).
+    gateway.setAnalysisMode("sess-swap", false, { forget: false, source: "ui" });
+    expect(modeChanges.at(-1)).toMatchObject({ active: false, swap: "exit", swapGeneration: 3 });
+
+    const exited = await gateway.createCall({
+      voiceSessionId: "sess-swap",
+      sdp: "v=0\r\n",
+      supportsAnalysisSwap: true,
+      analysisSwap: "exit",
+      swapGeneration: 3,
+      persona,
+    });
+    expect(exited.providerSessionId).toBe("live_swap_4");
+    expect(exited.replacedProviderSessionId).toBe("live_swap_3");
+    expect(socket3.sent.some((m) => m.type === "session.close")).toBe(true);
+
+    // Inspect the OpenAI session payload for the resumed normal session:
+    // Full persona + restored flirting register + camera capabilities + affect standing,
+    // ONLY pre-Analysis dialogue, ZERO Analysis turns, ZERO reconnectGreeting ("recíbela de vuelta")!
+    const exitPayload = postPayloads[3] as {
+      session: {
+        instructions: string;
+        input: Array<{ role: string; content: Array<{ text: string }> }>;
+      };
+    };
+    expect(exitPayload.session.instructions).toContain("Eres Marta");
+    expect(exitPayload.session.instructions).toContain("flirteando contigo");
+    expect(exitPayload.session.instructions).toContain("La cámara está ENCENDIDA");
+    expect(exitPayload.session.instructions).toContain(
+      "Camera affect standing instruction active.",
+    );
+    const exitInputJson = JSON.stringify(exitPayload.session.input);
+    expect(exitInputJson).toContain("Hola Marta, qué guapa estás hoy");
+    expect(exitInputJson).toContain("Mira, te cuento que hoy tengo el día juguetón.");
+    expect(exitInputJson).not.toContain("¿Por qué dijiste eso?");
+    expect(exitInputJson).not.toContain("No hubo consulta a memoria previa.");
+    expect(exitInputJson).not.toContain("Modo análisis activo");
+    expect(exitInputJson).not.toContain("Recíbela de vuelta");
+    expect(exitInputJson).toContain("continuación ininterrumpida");
+    expect(exitInputJson).toContain("NO emitas audio ni hables ahora mismo");
+
+    // Seeded pre-Analysis user turn is already claimed so a spurious orphan delegation on socket4 cannot re-route it.
+    const socket4 = sockets[3]!;
+    const classifyBeforeOrphan = classifyCalls.length;
+    socket4.emit({
+      type: "session.delegation.created",
+      event_id: `ev-${++eventSeq}`,
+      delegation: { id: "del-post-exit-orphan", type: "delegation", target: "client" },
+    });
+    await Bun.sleep(45);
+    expect(classifyCalls.length).toBe(classifyBeforeOrphan);
+
+    gateway.closeCall("sess-swap");
+  });
 });

@@ -1537,6 +1537,8 @@ const eventPayloadSchemas = {
   VoiceAnalysisModeChanged: z.strictObject({
     active: z.boolean(),
     forget: z.boolean().optional(),
+    swap: z.enum(["enter", "exit"]).optional(),
+    swapGeneration: z.number().int().positive().optional(),
   }),
   UserTurnFinal: z.object({ turnId: z.string().min(1), text: z.string() }),
   AssistantTurnFinal: z.object({

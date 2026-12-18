@@ -2309,7 +2309,7 @@ ipcMain.handle("openai-set-analysis-mode", (_event, request) => {
   });
 });
 
-ipcMain.handle("openai-create-call", async (event, sdp, dcid) => {
+ipcMain.handle("openai-create-call", async (event, sdp, dcid, options) => {
   const token = controlToken();
   const record = controlSockets.get(event.sender.id);
   if (!token || !record?.identity || record.socket.readyState !== WebSocketClient.OPEN)
@@ -2321,6 +2321,35 @@ ipcMain.handle("openai-create-call", async (event, sdp, dcid) => {
     (dcid !== undefined && dcid !== OPENAI_WEBRTC_DATA_CHANNEL_ID)
   )
     return { available: false, reason: "unexpected OpenAI data channel ID" };
+  const swapBody: Record<string, unknown> = {};
+  if (options !== undefined) {
+    if (!options || typeof options !== "object")
+      return { available: false, reason: "invalid OpenAI call options" };
+    const candidate = options as Record<string, unknown>;
+    if (
+      candidate.supportsAnalysisSwap !== undefined &&
+      typeof candidate.supportsAnalysisSwap !== "boolean"
+    )
+      return { available: false, reason: "invalid supportsAnalysisSwap option" };
+    if (
+      candidate.analysisSwap !== undefined &&
+      candidate.analysisSwap !== "enter" &&
+      candidate.analysisSwap !== "exit"
+    )
+      return { available: false, reason: "invalid analysisSwap option" };
+    if (
+      candidate.swapGeneration !== undefined &&
+      (candidate.analysisSwap === undefined ||
+        typeof candidate.swapGeneration !== "number" ||
+        !Number.isInteger(candidate.swapGeneration) ||
+        candidate.swapGeneration < 1)
+    )
+      return { available: false, reason: "invalid swapGeneration option" };
+    if (candidate.supportsAnalysisSwap !== undefined)
+      swapBody.supportsAnalysisSwap = candidate.supportsAnalysisSwap;
+    if (candidate.analysisSwap !== undefined) swapBody.analysisSwap = candidate.analysisSwap;
+    if (candidate.swapGeneration !== undefined) swapBody.swapGeneration = candidate.swapGeneration;
+  }
   let response;
   try {
     response = await fetch(controlHttpUrl(), {
@@ -2329,7 +2358,7 @@ ipcMain.handle("openai-create-call", async (event, sdp, dcid) => {
         Authorization: `Bearer ${token}`,
         "Content-Type": "application/json",
       },
-      body: JSON.stringify({ ...record.identity, sdp, dcid }),
+      body: JSON.stringify({ ...record.identity, sdp, dcid, ...swapBody }),
       redirect: "error",
       signal: AbortSignal.timeout(20_000),
     });
