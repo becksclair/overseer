@@ -141,7 +141,7 @@ export const pluginOAuthStartResponseSchema = z.strictObject({
   alreadyAuthorized: z.boolean(),
   authorizationUrl: z.string().min(1).max(4096).optional(),
   connectId: z.string().min(1).max(128).optional(),
-  callbackHost: z.literal("127.0.0.1").optional(),
+  callbackHost: z.string().min(1).max(255).optional(),
 });
 export type PluginOAuthStartResponse = z.infer<typeof pluginOAuthStartResponseSchema>;
 

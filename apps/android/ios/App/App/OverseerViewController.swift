@@ -1,5 +1,6 @@
 import AVFoundation
 import Capacitor
+import UIKit
 import WebKit
 
 final class OverseerViewController: CAPBridgeViewController {
@@ -144,7 +145,7 @@ final class DevicePlugin: CAPPlugin, CAPBridgedPlugin {
     "createGeminiEphemeralToken", "uploadChatAttachment",
     "listPlugins", "installPlugin", "uninstallPlugin", "setPluginEnabled", "setPluginPermission",
     "startPluginOAuth", "disconnectPluginOAuth", "upsertPluginMarketplace",
-    "removePluginMarketplace", "refreshPluginMarketplace",
+    "removePluginMarketplace", "refreshPluginMarketplace", "openExternalUrl",
   ])
   weak var audio: CallAudio?
   @MainActor var foreground = true
@@ -343,4 +344,27 @@ final class DevicePlugin: CAPPlugin, CAPBridgedPlugin {
   @objc func upsertPluginMarketplace(_ call: CAPPluginCall) { execute(call) }
   @objc func removePluginMarketplace(_ call: CAPPluginCall) { execute(call) }
   @objc func refreshPluginMarketplace(_ call: CAPPluginCall) { execute(call) }
+
+  @objc func openExternalUrl(_ call: CAPPluginCall) {
+    Task { @MainActor in
+      do {
+        let rawUrl = try call.required("url")
+        guard rawUrl.count <= 4096,
+          rawUrl.unicodeScalars.allSatisfy({ $0.value > 0x20 && $0.value != 0x7f }),
+          let components = URLComponents(string: rawUrl),
+          components.scheme?.lowercased() == "https",
+          let host = components.host, !host.isEmpty,
+          components.percentEncodedUser == nil, components.percentEncodedPassword == nil,
+          let url = components.url
+        else {
+          throw DeviceError("Refused unsafe OAuth authorization URL.", "INVALID_ARGUMENT")
+        }
+        let opened = await UIApplication.shared.open(url)
+        guard opened else {
+          throw DeviceError("Could not open sign-in URL in browser.", "UNAVAILABLE")
+        }
+        call.resolve()
+      } catch { call.fail(error) }
+    }
+  }
 }

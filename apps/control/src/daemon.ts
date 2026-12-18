@@ -460,12 +460,34 @@ async function startDaemon(
     resolveModel: (agentType) =>
       agentType === "plugin" ? defaultPluginModel : defaultGeneralSubagentModel,
   });
+  const hostname = listener.hostname!;
+  const port = listener.port!;
+  let cachedEnrollmentOrigin: string | undefined;
+  const resolveEnrollmentOrigin = async (quiet = false) => {
+    if (cachedEnrollmentOrigin) return cachedEnrollmentOrigin;
+    const origin = process.env.OVERSEER_PUBLIC_ORIGIN
+      ? canonicalEnrollmentOrigin(process.env.OVERSEER_PUBLIC_ORIGIN)
+      : await detectEnrollmentOrigin(
+          hostname,
+          port,
+          quiet ? { quiet: true, timeoutMs: 3_000 } : {},
+        );
+    cachedEnrollmentOrigin = origin;
+    return origin;
+  };
   const pluginManager = new PluginManager({
     stateStore: ledger.plugins,
     grants: pluginGrants,
     pool: pluginMcpPool,
     stateDirectory: pluginStateDir,
     onPluginInvalidated: (pluginName) => brainSubagents.closeForPlugin(pluginName),
+    resolveOAuthCallbackOrigin: async () => {
+      try {
+        return await resolveEnrollmentOrigin(true);
+      } catch {
+        return undefined;
+      }
+    },
   });
   let quietPrepFallback: Omit<QuietPrepFallback, "invocation"> | undefined;
   if (quietPrep?.fallback) {
@@ -737,22 +759,11 @@ async function startDaemon(
     gemini && process.env.GEMINI_API_KEY
       ? createGeminiEphemeralTokenIssuer({ apiKey: process.env.GEMINI_API_KEY })
       : undefined;
-  const hostname = listener.hostname!;
-  const port = listener.port!;
   const { token, publish: publishControlToken } = await resolveControlToken({
     environmentToken: process.env.OVERSEER_CONTROL_TOKEN,
     port,
   });
   const phoneAccess = await phoneOperatorAccess(port);
-  let cachedEnrollmentOrigin: string | undefined;
-  const resolveEnrollmentOrigin = async () => {
-    if (cachedEnrollmentOrigin) return cachedEnrollmentOrigin;
-    const origin = process.env.OVERSEER_PUBLIC_ORIGIN
-      ? canonicalEnrollmentOrigin(process.env.OVERSEER_PUBLIC_ORIGIN)
-      : await detectEnrollmentOrigin(hostname, port);
-    cachedEnrollmentOrigin = origin;
-    return origin;
-  };
   const issueEnrollmentQr = async (displayName = generatedEnrollmentLabel()) => {
     const issued = ledger.createAndroidEnrollmentTicket(
       enrollmentTicketRequest(await resolveEnrollmentOrigin(), displayName),

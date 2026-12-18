@@ -1,6 +1,10 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { PluginsPanel, type PluginsPanelApi } from "./plugins-panel.tsx";
+import {
+  PluginsPanel,
+  shouldOpenPluginAuthUrlInBrowser,
+  type PluginsPanelApi,
+} from "./plugins-panel.tsx";
 
 const noopApi: PluginsPanelApi = {
   list: async () => ({ fingerprint: "abc", plugins: [], marketplaces: [] }),
@@ -58,4 +62,48 @@ test("PluginsPanel renders accessible structure and theme-aware CSS across light
   ).text();
   expect(androidHtml).toContain('class="plugins-setting" id="plugins-setting"');
   expect(androidHtml).toContain("data-open-plugins");
+});
+
+const noopOpen = async () => {};
+
+test("shouldOpenPluginAuthUrlInBrowser opens remote HTTPS callbacks everywhere and gates loopback on remote clients", () => {
+  expect(
+    shouldOpenPluginAuthUrlInBrowser(
+      { openAuthorizationUrl: noopOpen, isRemoteHost: false },
+      "127.0.0.1",
+    ),
+  ).toBe(true);
+  expect(
+    shouldOpenPluginAuthUrlInBrowser(
+      { openAuthorizationUrl: noopOpen, isRemoteHost: false },
+      "svartal.stegosaurus-aeolian.ts.net",
+    ),
+  ).toBe(true);
+  expect(
+    shouldOpenPluginAuthUrlInBrowser(
+      { openAuthorizationUrl: noopOpen, isRemoteHost: true },
+      "svartal.stegosaurus-aeolian.ts.net",
+    ),
+  ).toBe(true);
+  expect(
+    shouldOpenPluginAuthUrlInBrowser(
+      { openAuthorizationUrl: noopOpen, isRemoteHost: true },
+      "127.0.0.1",
+    ),
+  ).toBe(false);
+  expect(
+    shouldOpenPluginAuthUrlInBrowser(
+      { openAuthorizationUrl: noopOpen, isRemoteHost: true },
+      "localhost",
+    ),
+  ).toBe(false);
+  expect(
+    shouldOpenPluginAuthUrlInBrowser({ openAuthorizationUrl: noopOpen, isRemoteHost: true }, "::1"),
+  ).toBe(false);
+  expect(
+    shouldOpenPluginAuthUrlInBrowser(
+      { openAuthorizationUrl: undefined, isRemoteHost: false },
+      "svartal.stegosaurus-aeolian.ts.net",
+    ),
+  ).toBe(false);
 });

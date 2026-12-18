@@ -95,14 +95,16 @@ export function enrollmentOriginFromTailscaleStatus(
 export async function detectEnrollmentOrigin(
   daemonHost: string,
   daemonPort: number,
+  options: { quiet?: boolean; timeoutMs?: number } = {},
 ): Promise<string> {
+  const stderr = options.quiet ? "ignore" : "inherit";
   const processes = (() => {
     try {
       return [
-        Bun.spawn(["tailscale", "status", "--json"], { stdout: "pipe", stderr: "inherit" }),
+        Bun.spawn(["tailscale", "status", "--json"], { stdout: "pipe", stderr }),
         Bun.spawn(["tailscale", "serve", "status", "--json"], {
           stdout: "pipe",
-          stderr: "inherit",
+          stderr,
         }),
       ] as const;
     } catch {
@@ -111,6 +113,21 @@ export async function detectEnrollmentOrigin(
       );
     }
   })();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
+  if (options.timeoutMs && options.timeoutMs > 0) {
+    timer = setTimeout(() => {
+      timedOut = true;
+      for (const proc of processes) {
+        try {
+          proc.kill();
+        } catch {
+          // Process already exited.
+        }
+      }
+    }, options.timeoutMs);
+    timer.unref?.();
+  }
   let tailscaleStatus: unknown;
   let serveStatus: unknown;
   try {
@@ -119,12 +136,16 @@ export async function detectEnrollmentOrigin(
     );
   } catch {
     await Promise.all(processes.map((process) => process.exited));
+    clearTimeout(timer);
     throw new Error(
-      "Cannot read Tailscale Serve status; pass an origin to --qr or set OVERSEER_PUBLIC_ORIGIN",
+      timedOut
+        ? "Timed out reading Tailscale Serve status; pass an origin to --qr or set OVERSEER_PUBLIC_ORIGIN"
+        : "Cannot read Tailscale Serve status; pass an origin to --qr or set OVERSEER_PUBLIC_ORIGIN",
     );
   }
   const exits = await Promise.all(processes.map((process) => process.exited));
-  if (exits.some((exit) => exit !== 0))
+  clearTimeout(timer);
+  if (timedOut || exits.some((exit) => exit !== 0))
     throw new Error(
       "Cannot read Tailscale Serve status; pass an origin to --qr or set OVERSEER_PUBLIC_ORIGIN",
     );

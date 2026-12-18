@@ -40,6 +40,7 @@ export type PluginsPanelApi = {
   refreshMarketplace(id: string): Promise<PluginsSnapshot>;
   openAuthorizationUrl?: (url: string) => Promise<void>;
   allowLocalPaths?: boolean;
+  isRemoteHost?: boolean;
   subscribeChanged?: (listener: () => void) => () => void;
 };
 
@@ -66,6 +67,19 @@ function formatRefreshed(value: string | null): string {
   } catch {
     return "Updated";
   }
+}
+
+function isLoopbackHost(host: string | undefined): boolean {
+  return host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
+}
+
+export function shouldOpenPluginAuthUrlInBrowser(
+  api: Pick<PluginsPanelApi, "openAuthorizationUrl" | "isRemoteHost">,
+  callbackHost: string | undefined,
+): boolean {
+  if (!api.openAuthorizationUrl) return false;
+  if (api.isRemoteHost && isLoopbackHost(callbackHost)) return false;
+  return true;
 }
 
 export function PluginsPanel({ active, onBack, api, className }: PluginsPanelProps) {
@@ -229,8 +243,9 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
       }
       if (result.authorizationUrl) {
         const authUrl = result.authorizationUrl;
-        setPendingAuthUrls((prev) => ({ ...prev, [key]: authUrl }));
-        if (api.openAuthorizationUrl) {
+        const canOpenHere = shouldOpenPluginAuthUrlInBrowser(api, result.callbackHost);
+        if (canOpenHere) {
+          setPendingAuthUrls((prev) => ({ ...prev, [key]: authUrl }));
           const opened = await openAuthUrlSafely(authUrl);
           if (opened && activeRef.current) {
             setStatusMessage(
@@ -238,8 +253,16 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
             );
           }
         } else {
+          setPendingAuthUrls((prev) => {
+            if (!(key in prev)) return prev;
+            const copy = { ...prev };
+            delete copy[key];
+            return copy;
+          });
           setStatusMessage(
-            `Sign-in started on the daemon host for ${plugin.displayName} (${serverName}). Complete it on your computer or via overseerd plugins mcp connect.`,
+            api.isRemoteHost && isLoopbackHost(result.callbackHost)
+              ? `Sign-in started on the daemon host (${result.callbackHost}) for ${plugin.displayName} (${serverName}). Set OVERSEER_PUBLIC_ORIGIN on the daemon host to sign in from remote devices, or complete it on that computer.`
+              : `Sign-in started on the daemon host for ${plugin.displayName} (${serverName}). Complete it on your computer or via overseerd plugins mcp connect.`,
           );
         }
       }

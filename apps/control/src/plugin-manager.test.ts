@@ -510,23 +510,170 @@ test("rejects spoofed PNG icons, clamps oversized fields, and cancels in-flight 
     expect(snap.plugins[0]?.iconDataUrl).toBeUndefined();
     expect(snap.plugins[0]?.mcpServers[0]?.cachedTools?.[0]?.length).toBe(160);
 
-    // Start OAuth, complete callback so /token POST begins, then disconnect mid-exchange.
+    // Start OAuth, deliver callback so /token POST begins, then disconnect mid-exchange.
     const started = await manager.startOAuth({ plugin: "spoof-plug", server: "api" });
     const authUrl = new URL(started.authorizationUrl!);
     const redirectUri = authUrl.searchParams.get("redirect_uri")!;
     const state = authUrl.searchParams.get("state")!;
-    const cbRes = await fetch(`${redirectUri}?code=code-abc&state=${encodeURIComponent(state)}`);
-    expect(cbRes.status).toBe(200);
+    const cbPromise = fetch(`${redirectUri}?code=code-abc&state=${encodeURIComponent(state)}`);
 
     await waitTokenEntered;
     await manager.disconnectOAuth({ plugin: "spoof-plug", server: "api" });
     releaseToken();
+    const cbRes = await cbPromise;
+    expect(cbRes.status).toBe(400);
     await Bun.sleep(50);
 
     const afterRace = pluginsSnapshotSchema.parse(await manager.snapshot());
     expect(afterRace.plugins[0]?.mcpServers[0]?.oauthStatus).toBe("needs_auth");
   } finally {
     releaseToken();
+    manager.close();
+    await pool.close();
+    ledger.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("service routes unauthenticated GET /v1/plugins/oauth/callback to PluginManager and broadcasts completion", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "overseer-plugin-remote-oauth-"));
+  const pluginsRoot = join(dir, "plugins");
+  const stateDirectory = join(dir, "plugin-state");
+  const ledger = new Ledger(join(dir, "ledger.sqlite"));
+  const grants = new PortableMcpGrants(ledger.database);
+  const pool = new PortableMcpPool({
+    grants,
+    stateStore: ledger.plugins,
+    stateDirectory,
+    roots: [pluginsRoot],
+  });
+  const plugDir = createSamplePluginDir(dir, "remote-plug");
+  let registeredRedirectUris: string[] = [];
+
+  const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input));
+    if (url.pathname === "/.well-known/oauth-protected-resource/mcp") {
+      return Response.json({
+        resource: "https://remote-plug.example.test/mcp",
+        authorization_servers: ["https://auth.example.test"],
+        scopes_supported: ["read", "write"],
+      });
+    }
+    if (url.pathname === "/.well-known/oauth-authorization-server") {
+      return Response.json({
+        issuer: "https://auth.example.test",
+        authorization_endpoint: "https://auth.example.test/authorize",
+        token_endpoint: "https://auth.example.test/token",
+        registration_endpoint: "https://auth.example.test/register",
+        response_types_supported: ["code"],
+        code_challenge_methods_supported: ["S256"],
+      });
+    }
+    if (url.pathname === "/register") {
+      const reqBody = init?.body ? JSON.parse(String(init.body)) : {};
+      registeredRedirectUris = reqBody.redirect_uris ?? [];
+      return Response.json(
+        {
+          client_id: "dcr-remote-client",
+          redirect_uris: registeredRedirectUris,
+          token_endpoint_auth_method: "none",
+        },
+        { status: 201 },
+      );
+    }
+    if (url.pathname === "/token") {
+      return Response.json({
+        access_token: "remote_access_token",
+        refresh_token: "remote_refresh_token",
+        token_type: "Bearer",
+        expires_in: 3600,
+      });
+    }
+    return new Response("Not found", { status: 404 });
+  }) as typeof fetch;
+
+  const manager = new PluginManager({
+    stateStore: ledger.plugins,
+    grants,
+    pool,
+    stateDirectory,
+    pluginsRoot,
+    fetchFn: mockFetch,
+    oauthTimeoutMs: 10_000,
+    oauthCallbackOrigin: "https://svartal.example.ts.net/",
+  });
+
+  const service = createControlService({
+    ledger,
+    plugins: manager,
+    authenticate: (request) => {
+      const auth = request.headers.get("authorization");
+      if (auth === "Bearer admin-token") return { kind: "admin" };
+      if (auth === "Bearer device-token") return { kind: "device", deviceId: "dev-1" };
+      return false;
+    },
+  });
+
+  const base = `http://127.0.0.1:${service.port}`;
+  try {
+    await manager.install({ source: plugDir, enable: false }, { allowLocalPaths: true });
+
+    // Even a remote device (Android/iPad) can start OAuth and receives the daemon's HTTPS callback host.
+    const startRes = await fetch(`${base}/v1/plugins/oauth/start`, {
+      method: "POST",
+      headers: {
+        authorization: "Bearer device-token",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ plugin: "remote-plug", server: "api" }),
+    });
+    expect(startRes.status).toBe(200);
+    const started = (await startRes.json()) as {
+      alreadyAuthorized: boolean;
+      authorizationUrl?: string;
+      callbackHost?: string;
+    };
+    expect(started.alreadyAuthorized).toBe(false);
+    expect(started.callbackHost).toBe("svartal.example.ts.net");
+    expect(registeredRedirectUris).toEqual([
+      "https://svartal.example.ts.net/v1/plugins/oauth/callback",
+    ]);
+
+    const authUrl = new URL(started.authorizationUrl!);
+    expect(authUrl.searchParams.get("redirect_uri")).toBe(
+      "https://svartal.example.ts.net/v1/plugins/oauth/callback",
+    );
+    const state = authUrl.searchParams.get("state")!;
+
+    // Non-GET methods on the callback endpoint must be rejected with 405 without auth.
+    const postCb = await fetch(`${base}/v1/plugins/oauth/callback`, { method: "POST" });
+    expect(postCb.status).toBe(405);
+    expect(postCb.headers.get("allow")).toBe("GET");
+
+    // Unauthenticated forged state returns 400 and leaves pending OAuth intact.
+    const badCb = await fetch(`${base}/v1/plugins/oauth/callback?code=evil&state=forged`);
+    expect(badCb.status).toBe(400);
+
+    // Unauthenticated browser callback with the real CSRF state completes token exchange.
+    const okCb = await fetch(
+      `${base}/v1/plugins/oauth/callback?code=good-code&state=${encodeURIComponent(state)}`,
+    );
+    expect(okCb.status).toBe(200);
+    expect(okCb.headers.get("cache-control")).toBe("no-store");
+    expect(okCb.headers.get("referrer-policy")).toBe("no-referrer");
+    expect(await okCb.text()).toContain("Connected to Overseer");
+
+    // Wait briefly for PluginManager's post-auth snapshot update.
+    let status: string | undefined;
+    for (let i = 0; i < 40; i++) {
+      const snap = pluginsSnapshotSchema.parse(await manager.snapshot());
+      status = snap.plugins[0]?.mcpServers[0]?.oauthStatus;
+      if (status === "connected") break;
+      await Bun.sleep(25);
+    }
+    expect(status).toBe("connected");
+  } finally {
+    service.close();
     manager.close();
     await pool.close();
     ledger.close();

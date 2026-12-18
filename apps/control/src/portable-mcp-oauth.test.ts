@@ -7,6 +7,7 @@ import {
   createRuntimeOAuthProvider,
   disconnectPortableMcpOAuth,
   getPortableMcpOAuthStatus,
+  PluginOAuthCallbackRegistry,
   PortableMcpAuthRequiredError,
   requestedScopesForAuth,
   startPortableMcpOAuthConnect,
@@ -15,6 +16,8 @@ import {
 type MockOAuthOptions = {
   issueRefreshToken?: boolean;
   expiresIn?: number;
+  failTokenExchange?: boolean;
+  onTokenRequest?: () => Promise<void> | void;
 };
 
 /** Minimal local RFC 9728 + RFC 8414 + RFC 7591 + PKCE S256 mock authorization server. */
@@ -95,6 +98,13 @@ function startMockOAuthServer(options: MockOAuthOptions = {}) {
         const grantType = form.get("grant_type");
         if (grantType === "authorization_code") {
           tokenCount += 1;
+          await options.onTokenRequest?.();
+          if (options.failTokenExchange) {
+            return Response.json(
+              { error: "invalid_grant", error_description: "forced_failure" },
+              { status: 400 },
+            );
+          }
           const code = form.get("code") ?? "";
           const verifier = form.get("code_verifier") ?? "";
           const entry = codes.get(code);
@@ -188,11 +198,22 @@ test("OAuth 2.1 DCR + PKCE loopback connect saves 0600 credentials and supports 
     const redirectUri = authUrl.searchParams.get("redirect_uri")!;
     const badStateResp = await fetch(`${redirectUri}?code=forged&state=wrong-state`);
     expect(badStateResp.status).toBe(400);
+    expect(badStateResp.headers.get("cache-control")).toBe("no-store");
+    expect(badStateResp.headers.get("referrer-policy")).toBe("no-referrer");
+    expect(badStateResp.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(badStateResp.headers.get("content-security-policy")).toContain("default-src 'none'");
+
+    const methodResp = await fetch(redirectUri, { method: "POST" });
+    expect(methodResp.status).toBe(405);
+    expect(methodResp.headers.get("allow")).toBe("GET");
 
     // Simulate user approving in browser (follows redirect to loopback callback).
     const response = await fetch(session.authorizationUrl!);
     expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(response.headers.get("referrer-policy")).toBe("no-referrer");
     expect(await response.text()).toContain("Connected to Overseer");
+    expect(session.callbackHost).toBe("127.0.0.1");
     await session.waitForCompletion();
 
     expect(mockAs.counts()).toEqual({ registerCount: 1, tokenCount: 1, refreshCount: 0 });
@@ -246,6 +267,181 @@ test("runtime non-interactive OAuth provider throws PortableMcpAuthRequiredError
     await expect(
       provider.redirectToAuthorization(new URL("https://auth.example.test/authorize")),
     ).rejects.toBeInstanceOf(PortableMcpAuthRequiredError);
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("external HTTPS callback registry handles constant-time state, coalesced retries, reloads, and failures", async () => {
+  let tokenStarted!: () => void;
+  let releaseToken!: () => void;
+  const waitTokenStarted = new Promise<void>((r) => {
+    tokenStarted = r;
+  });
+  const waitTokenRelease = new Promise<void>((r) => {
+    releaseToken = r;
+  });
+
+  using mockAs = startMockOAuthServer({
+    onTokenRequest: async () => {
+      tokenStarted();
+      await waitTokenRelease;
+    },
+  });
+  const stateDir = mkdtempSync(join(tmpdir(), "overseer-oauth-ext-"));
+  const registry = new PluginOAuthCallbackRegistry();
+  const externalCallback = registry.forRedirectUrl(
+    "https://svartal.example.ts.net/v1/plugins/oauth/callback",
+  );
+  const id = { plugin: "sky-bifrost-mcp", server: "sky-bifrost" };
+  const oauth = {
+    type: "oauth" as const,
+    client: { mode: "dcr" as const },
+    baseScopes: ["bifrost.read"],
+    defaultScopes: ["bifrost.read", "bifrost.control"],
+  };
+
+  try {
+    expect(() => registry.forRedirectUrl("http://insecure.example/callback")).toThrow("HTTPS");
+    expect(() => registry.forRedirectUrl("https://user:pw@svartal.example.ts.net/cb")).toThrow(
+      "HTTPS",
+    );
+
+    const session = await startPortableMcpOAuthConnect({
+      stateDirectory: stateDir,
+      id,
+      serverUrl: mockAs.mcpUrl,
+      oauth,
+      externalCallback,
+    });
+    expect(session.alreadyAuthorized).toBe(false);
+    expect(session.callbackHost).toBe("svartal.example.ts.net");
+    const authUrl = new URL(session.authorizationUrl!);
+    expect(authUrl.searchParams.get("redirect_uri")).toBe(
+      "https://svartal.example.ts.net/v1/plugins/oauth/callback",
+    );
+
+    // Invalid, missing, or oversized states fail closed without disturbing the active session.
+    const badRes = await registry.handleCallback(
+      new URL("https://svartal.example.ts.net/v1/plugins/oauth/callback?code=fake&state=wrong"),
+    );
+    expect(badRes.status).toBe(400);
+    expect(badRes.headers.get("cache-control")).toBe("no-store");
+    expect(badRes.headers.get("referrer-policy")).toBe("no-referrer");
+    expect(badRes.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(badRes.headers.get("content-security-policy")).toContain("default-src 'none'");
+
+    const oversizedRes = await registry.handleCallback(
+      new URL(
+        `https://svartal.example.ts.net/v1/plugins/oauth/callback?code=fake&state=${"a".repeat(600)}`,
+      ),
+    );
+    expect(oversizedRes.status).toBe(400);
+
+    // Ask mock AS for the authorization redirect (without auto-following to the fake remote host).
+    const authorizeRes = await fetch(session.authorizationUrl!, { redirect: "manual" });
+    expect(authorizeRes.status).toBe(302);
+    const callbackLocation = new URL(authorizeRes.headers.get("location")!);
+    expect(callbackLocation.origin).toBe("https://svartal.example.ts.net");
+    expect(callbackLocation.pathname).toBe("/v1/plugins/oauth/callback");
+
+    // Fire the real callback AND a concurrent duplicate hit while /oauth/token is still in flight.
+    const firstCallback = registry.handleCallback(callbackLocation);
+    await waitTokenStarted;
+    const duplicateInFlight = registry.handleCallback(callbackLocation);
+    releaseToken();
+
+    const [res1, res2] = await Promise.all([firstCallback, duplicateInFlight]);
+    expect(res1.status).toBe(200);
+    expect(res2.status).toBe(200);
+    expect(await res1.text()).toContain("Connected to Overseer");
+    expect(await res2.text()).toContain("Connected to Overseer");
+    await session.waitForCompletion();
+
+    // Browser reload of the callback URL returns 200 without re-running token exchange.
+    const reloadRes = await registry.handleCallback(callbackLocation);
+    expect(reloadRes.status).toBe(200);
+    expect(await reloadRes.text()).toContain("Connected to Overseer");
+    expect(mockAs.counts()).toEqual({ registerCount: 1, tokenCount: 1, refreshCount: 0 });
+    expect(await getPortableMcpOAuthStatus(stateDir, id, mockAs.mcpUrl, true)).toBe("connected");
+  } finally {
+    releaseToken();
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("external HTTPS callback surfaces token exchange failure and authorization denial as 400", async () => {
+  using failingAs = startMockOAuthServer({ failTokenExchange: true });
+  const stateDir = mkdtempSync(join(tmpdir(), "overseer-oauth-fail-"));
+  const registry = new PluginOAuthCallbackRegistry();
+  const externalCallback = registry.forRedirectUrl(
+    "https://svartal.example.ts.net/v1/plugins/oauth/callback",
+  );
+  const id = { plugin: "media-mcp", server: "media" };
+  const oauth = { type: "oauth" as const, client: { mode: "dcr" as const } };
+
+  try {
+    // 1. Token exchange failure must return 400 (never a false 200) and must not cache state.
+    const failingSession = await startPortableMcpOAuthConnect({
+      stateDirectory: stateDir,
+      id,
+      serverUrl: failingAs.mcpUrl,
+      oauth,
+      externalCallback,
+    });
+    const authRes = await fetch(failingSession.authorizationUrl!, { redirect: "manual" });
+    const cbUrl = new URL(authRes.headers.get("location")!);
+    const cbResp = await registry.handleCallback(cbUrl);
+    expect(cbResp.status).toBe(400);
+    expect(await cbResp.text()).toContain("Authorization did not complete");
+    await expect(failingSession.waitForCompletion()).rejects.toThrow();
+
+    const retryAfterFail = await registry.handleCallback(cbUrl);
+    expect(retryAfterFail.status).toBe(400);
+
+    // 2. Authorization denial (?error=access_denied) consumes state and rejects subsequent replay.
+    const deniedSession = await startPortableMcpOAuthConnect({
+      stateDirectory: stateDir,
+      id,
+      serverUrl: failingAs.mcpUrl,
+      oauth,
+      externalCallback,
+    });
+    const deniedState = new URL(deniedSession.authorizationUrl!).searchParams.get("state")!;
+    const denyResp = await registry.handleCallback(
+      new URL(
+        `https://svartal.example.ts.net/v1/plugins/oauth/callback?error=access_denied&state=${encodeURIComponent(deniedState)}`,
+      ),
+    );
+    expect(denyResp.status).toBe(400);
+    await expect(deniedSession.waitForCompletion()).rejects.toThrow("access_denied");
+
+    const replayAfterDeny = await registry.handleCallback(
+      new URL(
+        `https://svartal.example.ts.net/v1/plugins/oauth/callback?code=late&state=${encodeURIComponent(deniedState)}`,
+      ),
+    );
+    expect(replayAfterDeny.status).toBe(400);
+
+    // 3. Aborting the external AbortSignal cancels an active session and unregisters its state.
+    const ac = new AbortController();
+    const abortedSession = await startPortableMcpOAuthConnect({
+      stateDirectory: stateDir,
+      id,
+      serverUrl: failingAs.mcpUrl,
+      oauth,
+      externalCallback,
+      signal: ac.signal,
+    });
+    const abortedState = new URL(abortedSession.authorizationUrl!).searchParams.get("state")!;
+    ac.abort();
+    await expect(abortedSession.waitForCompletion()).rejects.toThrow("cancelled");
+    const afterAbort = await registry.handleCallback(
+      new URL(
+        `https://svartal.example.ts.net/v1/plugins/oauth/callback?code=late&state=${encodeURIComponent(abortedState)}`,
+      ),
+    );
+    expect(afterAbort.status).toBe(400);
   } finally {
     rmSync(stateDir, { recursive: true, force: true });
   }
