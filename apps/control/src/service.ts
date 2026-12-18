@@ -46,6 +46,7 @@ import type {
   GeminiControlServerMessage,
   Provider,
   SessionOwner,
+  TrustTier,
 } from "@overseer/protocol";
 import type { ServerWebSocket } from "bun";
 import { SQLiteError } from "bun:sqlite";
@@ -128,6 +129,13 @@ import {
   createReminderTool,
   isReminderCreateId,
 } from "./daemon-reminder-creates.ts";
+import {
+  combineOperatorToolBindings,
+  externalPhoneToolPolicy,
+  isSandboxedPhoneContext,
+  type ExternalPhoneBindOptions,
+  type ExternalPhonePolicyContext,
+} from "./external-phone-policy.ts";
 import {
   DaemonToolPolicy,
   daemonPolicyToolNames,
@@ -381,6 +389,8 @@ export type ControlServiceOptions = {
   stateDirectory?: string;
   /** Called when 1Password settings or credentials change so active secret-backed transports can reset. */
   onOnePasswordSettingsChanged?: () => void | Promise<void>;
+  /** Optional unprivileged public-web verification tools for `external_phone` calls. */
+  publicWebVerify?: OperatorToolBinding | ((sessionId: string) => OperatorToolBinding | undefined);
   /** Mark a voice session + generation excluded from Hindsight capture after secret resolution. */
   excludeSessionFromHindsight?: (sessionId: string, threadGeneration: number) => boolean;
   /** Revision-checked shared plan checklist; defaults to a store on the ledger database. */
@@ -1197,6 +1207,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     trigger: DaemonToolTrigger,
     expectedScope?: DaemonToolScope,
     resolveCurrentScope?: () => DaemonToolScope | undefined,
+    trustTier: TrustTier = "owner",
   ) {
     const ownerShowsActions = () =>
       targetFor(ledger.actionSession(sessionId), false)?.socket?.data.actionApprovalCards === true;
@@ -1208,6 +1219,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           return scope?.dispatchId === dispatchId ? scope : undefined;
         }),
       expectedScope,
+      trustTier,
     );
     return {
       tools: ownerShowsActions()
@@ -4223,8 +4235,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
     snapshots,
     watchRules,
     bookmarks,
-    bindDaemonTools(sessionId: string, dispatchId: string, trigger: DaemonToolTrigger) {
-      return bindDaemonTools(sessionId, dispatchId, trigger);
+    bindDaemonTools(
+      sessionId: string,
+      dispatchId: string,
+      trigger: DaemonToolTrigger,
+      trustTier: TrustTier = "owner",
+    ) {
+      return bindDaemonTools(sessionId, dispatchId, trigger, undefined, undefined, trustTier);
     },
     /** The admin desktop owner on a brain generation still owns this dispatch. */
     ownsDesktopBrain(expected: DaemonToolScope, localOnly = false): boolean {
@@ -4239,6 +4256,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       lookup?: DesktopLookup,
       ephemeralReplay = false,
       allowVoicePlugins = false,
+      phoneTrust?: ExternalPhoneBindOptions,
     ): OperatorToolBinding | undefined {
       const { sessionId, dispatchId } = expected;
       const scopeKey = daemonToolScopeKey(expected);
@@ -4250,26 +4268,108 @@ export function createControlService(options: ControlServiceOptions = {}) {
         const current = daemonToolScope(sessionId);
         return !!current && daemonToolScopeKey(current) === scopeKey;
       };
+      const readPhoneContext = phoneTrust
+        ? (): ExternalPhonePolicyContext =>
+            phoneTrust.currentContext?.() ?? {
+              trustTier: phoneTrust.trustTier,
+              ...(phoneTrust.authState !== undefined ? { authState: phoneTrust.authState } : {}),
+              ...(phoneTrust.allowOwnerEscalation === true ? { allowOwnerEscalation: true } : {}),
+            }
+        : undefined;
+      const initialPhoneContext = readPhoneContext?.();
+      if (
+        phoneTrust &&
+        readPhoneContext &&
+        initialPhoneContext &&
+        isSandboxedPhoneContext(initialPhoneContext)
+      ) {
+        // Hard external-phone tool sandbox: never construct or advertise desktop, daemon,
+        // 1Password, coding, memory, node-repl, subagent, or portable MCP tools.
+        const denied = { kind: "denied", reason: "Tool binding is no longer active" } as const;
+        const configuredPublicWeb =
+          typeof options.publicWebVerify === "function"
+            ? options.publicWebVerify(sessionId)
+            : options.publicWebVerify;
+        const explicitBindings = phoneTrust.phoneBindings ?? [];
+        const hasExplicitPublicWeb = explicitBindings.some((binding) =>
+          binding?.tools.some(
+            (tool) => tool.name === "public_web_search" || tool.name === "public_web_fetch",
+          ),
+        );
+        const hasExplicitPhoneCall = explicitBindings.some((binding) =>
+          binding?.tools.some(
+            (tool) => tool.name === "end_phone_call" || tool.name === "send_dtmf",
+          ),
+        );
+        const configuredPhoneCall =
+          !hasExplicitPhoneCall &&
+          !lookup &&
+          !ephemeralReplay &&
+          options.isPhoneCallSession?.(sessionId) === true
+            ? options.phoneCallBinding
+              ? options.phoneCallBinding(sessionId)
+              : options.phoneCallControl
+                ? bindPhoneCallTools({
+                    sessionId,
+                    isPhoneCallSession: () => options.isPhoneCallSession?.(sessionId) === true,
+                    isCallActive: () =>
+                      options.isPhoneCallActive ? options.isPhoneCallActive(sessionId) : true,
+                    adapter: options.phoneCallControl,
+                    onEvent: options.onPhoneCallToolEvent,
+                  })
+                : undefined
+            : undefined;
+        const combined = combineOperatorToolBindings([
+          ...explicitBindings,
+          ...(configuredPhoneCall ? [configuredPhoneCall] : []),
+          ...(!hasExplicitPublicWeb && configuredPublicWeb ? [configuredPublicWeb] : []),
+        ]);
+        const gated: OperatorToolBinding = {
+          get tools() {
+            return combined.tools;
+          },
+          async invoke(name, args, call) {
+            if (call.signal?.aborted || !isCurrentRun() || !sameOwner()) return denied;
+            if (!(await admissionAccepted) || call.signal?.aborted || !isCurrentRun()) {
+              return denied;
+            }
+            if (!isCurrent()) return denied;
+            const result = await combined.invoke(name, args, call);
+            return call.signal?.aborted || !isCurrent() ? denied : result;
+          },
+        };
+        // Latch restricted ceiling so an in-flight pre-auth turn cannot widen mid-run on unlock.
+        return externalPhoneToolPolicy.wrapBinding(gated, readPhoneContext, {
+          latchRestricted: true,
+        });
+      }
+      const initialTrustTier: TrustTier = initialPhoneContext?.trustTier ?? "owner";
       // Neither desktop lane has coding, memory or connector tools.
       if (lookup?.kind === "desktop") {
         if (!options.desktopAccess?.mode(expected) || !hasDesktopBrainOwner(sessionId, true))
           return;
-        return lookup.bind(
+        const desktopBinding = lookup.bind(
           admissionAccepted,
           () => isCurrent() && hasDesktopBrainOwner(sessionId, true),
         );
+        return desktopBinding && readPhoneContext
+          ? externalPhoneToolPolicy.wrapBinding(desktopBinding, readPhoneContext)
+          : desktopBinding;
       }
       // The window cannot be combined with any other capability, including memory and coding.
       if (lookup?.kind === "window") {
         if (trigger !== "user" || !hasDesktopBrainOwner(sessionId, true)) return;
         const capture = options.resolveWindowCapture?.();
         if (!capture) return;
-        return lookup.bind(
+        const windowBinding = lookup.bind(
           expected,
           capture,
           admissionAccepted,
           () => isCurrent() && hasDesktopBrainOwner(sessionId, true),
         );
+        return windowBinding && readPhoneContext
+          ? externalPhoneToolPolicy.wrapBinding(windowBinding, readPhoneContext)
+          : windowBinding;
       }
       const rawBinding = bindDaemonTools(
         sessionId,
@@ -4277,6 +4377,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         trigger,
         expected,
         ephemeralReplay ? () => (isCurrent() ? expected : undefined) : undefined,
+        initialTrustTier,
       );
       const binding = ephemeralReplay
         ? {
@@ -4483,6 +4584,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               ephemeralReplay,
               isPhoneCallSession: phoneCallSession,
               ...(phoneCallSession && { sessionChannel: "phone_call" as const }),
+              trustTier: initialTrustTier,
               authorizePluginCall: !ephemeralReplay
                 ? pluginApprovals.bind(
                     expected,
@@ -4728,20 +4830,28 @@ export function createControlService(options: ControlServiceOptions = {}) {
         procedures && !lookup
           ? bindBrainEvidence(ledger.database, expected, registry, localBrainCurrent)
           : registry;
-      return options.deferredTools && !ephemeralReplay && !lookup
-        ? options.deferredTools.wrap(finalBinding, {
-            sessionId,
-            threadGeneration: expected.threadGeneration,
-            authorize: async (call) => {
-              if (call.signal?.aborted || !isCurrentRun() || !sameOwner()) return false;
-              if (!(await admissionAccepted)) return false;
-              return !call.signal?.aborted && isCurrentRun() && sameOwner();
-            },
-            ...(portable && {
-              untrustedToolNames: new Set(portable.tools.map((tool) => tool.name)),
-            }),
-          })
-        : finalBinding;
+      const wrappedBinding =
+        options.deferredTools && !ephemeralReplay && !lookup
+          ? options.deferredTools.wrap(finalBinding, {
+              sessionId,
+              threadGeneration: expected.threadGeneration,
+              authorize: async (call) => {
+                if (readPhoneContext && isSandboxedPhoneContext(readPhoneContext())) return false;
+                if (call.signal?.aborted || !isCurrentRun() || !sameOwner()) return false;
+                if (!(await admissionAccepted)) return false;
+                if (readPhoneContext && isSandboxedPhoneContext(readPhoneContext())) return false;
+                return !call.signal?.aborted && isCurrentRun() && sameOwner();
+              },
+              ...(portable && {
+                untrustedToolNames: new Set(portable.tools.map((tool) => tool.name)),
+              }),
+            })
+          : finalBinding;
+      // Even when phoneTrust starts as owner, wrap with dynamic enforcement so a downgrade
+      // to external_phone / owner_locked immediately denies all owner tools.
+      return readPhoneContext
+        ? externalPhoneToolPolicy.wrapBinding(wrappedBinding, readPhoneContext)
+        : wrappedBinding;
     },
     hasDesktopSnapshotCapability(sessionId: string): boolean {
       const current = ledger.currentSessionConnection(sessionId);

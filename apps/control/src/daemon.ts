@@ -648,6 +648,7 @@ async function startDaemon(
   nodeRepl = new NodeReplWorkerPool({
     onStatusChange: (status) => workGraph.markDirty(status.sessionId),
   });
+  let resolveSessionTrustTier: ((sessionId: string) => "owner" | "external_phone") | undefined;
   const brain = brainFromEnvironment(
     process.env,
     ledger.brainTranscripts.transcripts,
@@ -660,6 +661,11 @@ async function startDaemon(
     allowFireworksPluginRoute,
     onBrainUsage,
     nodeRepl.available,
+    (threadId) => {
+      const slash = threadId.lastIndexOf("/");
+      const sessionId = slash > 0 ? threadId.slice(0, slash) : threadId;
+      return resolveSessionTrustTier?.(sessionId);
+    },
   );
   // Any subagent left running from a prior crashed/restarted daemon is marked interrupted;
   // idle/completed subagents survive restart and rehydrate lazily on send_input.
@@ -1231,6 +1237,7 @@ async function startDaemon(
     onError: () => console.error("overseerd background operation failed"),
   });
   voice = runtime;
+  resolveSessionTrustTier = runtime.sessionTrustTier;
 
   if (enrollmentQr) {
     const origin = enrollmentQr.origin

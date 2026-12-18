@@ -3,6 +3,7 @@ import type {
   OperatorContract,
   OperatorModelSelection,
   OperatorToolBinding,
+  TrustTier,
 } from "@overseer/operator-contract";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
@@ -488,9 +489,19 @@ export class BrainSubagentCoordinator {
       threadGeneration: number;
       isCurrent: () => boolean;
       ephemeralReplay?: boolean;
+      trustTier?: TrustTier;
       authorizePluginCall?: PortableMcpCallAuthorization;
     } & SessionChannelContext & { session?: SessionChannelContext },
   ): OperatorToolBinding {
+    if (params.trustTier !== undefined && params.trustTier !== "owner") {
+      return {
+        tools: [],
+        invoke: async (name) => ({
+          kind: "denied",
+          reason: `Subagent tool "${name}" is blocked in external_phone sessions.`,
+        }),
+      };
+    }
     const { sessionId, threadGeneration, isCurrent, ephemeralReplay } = params;
     const sessionContext = sessionContextOf(params);
     const allTools = [

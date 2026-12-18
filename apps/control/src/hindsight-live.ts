@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { firstPrivateRead, legacyBackground } from "@overseer/brain-operator";
-import { eventEnvelopeSchema } from "@overseer/protocol";
+import { eventEnvelopeSchema, REDACTED_PASSPHRASE_MARKER } from "@overseer/protocol";
 import {
   hindsightRequestId,
   type HindsightReceipts,
@@ -142,7 +142,8 @@ export class HindsightLiveQueue {
             (event.type === "AssistantTurnFinal" && event.payload.displayed) ||
             event.payload.turnId !== id ||
             !event.payload.text.trim() ||
-            legacyBackground(event.payload.text)
+            legacyBackground(event.payload.text) ||
+            event.payload.text.includes(REDACTED_PASSPHRASE_MARKER)
           )
             return false;
           const match = /^voice:(.+):(user|assistant):\d+(?:\.\d+)?$/u.exec(id);
@@ -231,6 +232,13 @@ export class HindsightLiveQueue {
         rows.every((row) => row.envelope && digest(row.envelope) === row.digest)
       ) {
         const event = eventEnvelopeSchema.parse(JSON.parse(next.envelope));
+        if (
+          (event.type === "UserTurnFinal" || event.type === "AssistantTurnFinal") &&
+          event.payload.text.includes(REDACTED_PASSPHRASE_MARKER)
+        ) {
+          this.discard(sessionId, threadGeneration, group.exchange);
+          continue;
+        }
         // Prior private context can influence the answer. The caller's own fresh
         // words remain eligible, subject to the same whole-exchange integrity check.
         if (

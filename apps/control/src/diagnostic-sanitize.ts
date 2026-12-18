@@ -81,6 +81,9 @@ const affectNoteBlock = new RegExp(
 
 /** Process-wide registry of resolved runtime secrets (e.g. 1Password secrets) to always scrub. */
 const runtimeSecrets = new Set<string>();
+/** Bounded, case-insensitive patterns for spoken passphrases so casing variants are also scrubbed. */
+const runtimePassphrases = new Map<string, RegExp>();
+const MAX_RUNTIME_PASSPHRASES = 32;
 
 /** Register a resolved runtime secret so every subsequent `sanitize(...)` call scrubs it. */
 export function registerRuntimeSecret(secret: string): void {
@@ -90,15 +93,29 @@ export function registerRuntimeSecret(secret: string): void {
   if (trimmed !== secret) runtimeSecrets.add(trimmed);
 }
 
+/** Register a canonical spoken passphrase fragment for bounded case-insensitive diagnostic scrubbing. */
+export function registerRuntimePassphrase(secret: string): void {
+  const trimmed = secret.trim();
+  if (trimmed.length < 4 || trimmed.length > 256) return;
+  const key = trimmed.toLowerCase();
+  if (runtimePassphrases.has(key)) return;
+  if (runtimePassphrases.size >= MAX_RUNTIME_PASSPHRASES) {
+    const oldest = runtimePassphrases.keys().next().value;
+    if (oldest !== undefined) runtimePassphrases.delete(oldest);
+  }
+  runtimePassphrases.set(key, new RegExp(escapeRegExp(trimmed), "giu"));
+}
+
 /** Clear registered runtime secrets (for tests and daemon shutdown). */
 export function clearRuntimeSecrets(): void {
   runtimeSecrets.clear();
+  runtimePassphrases.clear();
 }
 
 /** The values of environment variables that hold a credential, which no shape can recognize. */
 export function environmentSecrets(environment: NodeJS.ProcessEnv): string[] {
   return Object.entries(environment).flatMap(([name, value]) =>
-    /(?:KEY|TOKEN|SECRET|PASSWORD|CREDENTIALS?)$/u.test(name) &&
+    /(?:KEY|TOKEN|SECRET|PASSWORD|PASSPHRASE|CREDENTIALS?)$/u.test(name) &&
     value &&
     value.length >= 12 &&
     !value.startsWith("/")
@@ -136,6 +153,7 @@ export function sanitize(fields: Record<string, unknown>, secrets: Iterable<stri
     let safe = value;
     for (const secret of secrets) safe = safe.replaceAll(secret, "[redacted]");
     for (const secret of runtimeSecrets) safe = safe.replaceAll(secret, "[redacted]");
+    for (const pattern of runtimePassphrases.values()) safe = safe.replace(pattern, "[redacted]");
     safe = safe
       .replace(dataUri, (found) => `[omitted data, ${found.length} characters]`)
       .replace(encodedBytes, (found) => `[omitted data, ${found.length} characters]`)

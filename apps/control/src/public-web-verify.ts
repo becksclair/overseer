@@ -1,0 +1,1607 @@
+import { lookup as nodeDnsLookup } from "node:dns/promises";
+import { request as nodeHttpRequest } from "node:http";
+import { request as nodeHttpsRequest } from "node:https";
+import { isIP } from "node:net";
+import { z } from "zod";
+import type { OperatorToolBinding } from "@overseer/operator-contract";
+import { PUBLIC_WEB_UNTRUSTED_SOURCE } from "@overseer/protocol";
+import { protectText } from "./diagnostic-note.ts";
+import { normalizeE164PhoneNumber, type PassphraseVerifier } from "./phone-trust-gate.ts";
+
+export const PUBLIC_WEB_SEARCH_TOOL_NAME = "public_web_search" as const;
+export const PUBLIC_WEB_FETCH_TOOL_NAME = "public_web_fetch" as const;
+export const PUBLIC_WEB_TOOL_NAMES = [
+  PUBLIC_WEB_SEARCH_TOOL_NAME,
+  PUBLIC_WEB_FETCH_TOOL_NAME,
+] as const;
+
+export const PUBLIC_WEB_MAX_QUERY_CHARS = 160;
+export const PUBLIC_WEB_MAX_URL_CHARS = 512;
+export const PUBLIC_WEB_DEFAULT_MAX_LOOKUPS_PER_CALL = 8;
+export const PUBLIC_WEB_DEFAULT_TIMEOUT_MS = 6_000;
+export const PUBLIC_WEB_MAX_REDIRECTS = 3;
+export const PUBLIC_WEB_MAX_RESPONSE_BYTES = 256 * 1024;
+export const PUBLIC_WEB_MAX_EXTRACTED_TEXT_BYTES = 8 * 1024;
+export const PUBLIC_WEB_MAX_SEARCH_RESULTS = 5;
+
+const BRAVE_SEARCH_ENDPOINT = "https://api.search.brave.com/res/v1/web/search";
+const DUCKDUCKGO_HTML_ENDPOINT = "https://html.duckduckgo.com/html/";
+const NEUTRAL_USER_AGENT = "OverseerPublicVerify/1.0";
+
+const ALLOWED_CONTENT_TYPES = new Set([
+  "text/html",
+  "text/plain",
+  "text/markdown",
+  "text/xml",
+  "application/xhtml+xml",
+  "application/json",
+  "application/xml",
+]);
+
+const HIDDEN_HTML_TAGS = new Set(["script", "style", "noscript", "svg", "template"]);
+const BLOCK_HTML_TAGS = new Set([
+  "p",
+  "div",
+  "br",
+  "li",
+  "tr",
+  "h1",
+  "h2",
+  "h3",
+  "h4",
+  "h5",
+  "h6",
+  "section",
+  "article",
+  "header",
+  "footer",
+  "main",
+  "nav",
+  "dd",
+  "dt",
+]);
+
+export type PublicWebDnsLookup = (
+  hostname: string,
+) => Promise<readonly { address: string; family?: number }[]>;
+
+export type PublicWebSearchResultItem = {
+  title: string;
+  url: string;
+  snippet: string;
+};
+
+export type PublicWebSearchBackend = (
+  query: string,
+  maxResults: number,
+  signal: AbortSignal,
+) => Promise<{ backend: string; results: PublicWebSearchResultItem[] }>;
+
+export type PublicWebVerifyOptions = {
+  /** Injectable HTTP fetch for deterministic tests (defaults to pinned-IP stateless transport). */
+  fetch?: typeof globalThis.fetch;
+  /** Injectable DNS resolver for deterministic SSRF/rebinding tests. */
+  dnsLookup?: PublicWebDnsLookup;
+  /** Optional Brave Search API key (sent ONLY to pinned `api.search.brave.com` with no redirects). */
+  braveSearchApiKey?: string;
+  /** Optional custom search backend override. */
+  searchBackend?: PublicWebSearchBackend;
+  /** Optional active passphrase verifier so exfiltration guard blocks the owner's passphrase. */
+  verifier?: PassphraseVerifier;
+  /** Optional enrolled owner phone numbers to block from leaving in queries/URLs. */
+  ownerPhoneNumbers?: readonly string[];
+  /** Maximum combined search + fetch calls per call session (defaults to 8). */
+  maxLookupsPerCall?: number;
+  /** Per-request timeout in ms (defaults to 6_000ms). */
+  timeoutMs?: number;
+  /** Maximum redirect hops (defaults to 3). */
+  maxRedirects?: number;
+  /** Maximum raw response bytes read from the socket (defaults to 256 KB). */
+  maxResponseBytes?: number;
+  /** Maximum extracted plain text bytes returned to the model (defaults to 8 KB). */
+  maxExtractedTextBytes?: number;
+  /** Test-only flag to permit `http:` scheme (defaults to `false`; production is `https:` only). */
+  allowHttpForTests?: boolean;
+};
+
+const publicWebSearchInputSchema = z.strictObject({
+  query: z.string().trim().min(1).max(PUBLIC_WEB_MAX_QUERY_CHARS),
+  maxResults: z.number().int().min(1).max(PUBLIC_WEB_MAX_SEARCH_RESULTS).optional(),
+});
+
+const publicWebFetchInputSchema = z.strictObject({
+  url: z.string().trim().min(1).max(PUBLIC_WEB_MAX_URL_CHARS),
+});
+
+const defaultDnsLookup: PublicWebDnsLookup = async (hostname) => {
+  const records = await nodeDnsLookup(hostname, { all: true, verbatim: true });
+  return records.map((record) => ({ address: record.address, family: record.family }));
+};
+
+function parseCanonicalIpv4(ip: string): [number, number, number, number] | undefined {
+  const parts = ip.split(".");
+  if (parts.length !== 4) return undefined;
+  const nums: number[] = [];
+  for (const part of parts) {
+    if (!/^(?:0|[1-9]\d{0,2})$/u.test(part)) return undefined;
+    const value = Number(part);
+    if (value < 0 || value > 255) return undefined;
+    nums.push(value);
+  }
+  return [nums[0]!, nums[1]!, nums[2]!, nums[3]!];
+}
+
+function isBlockedIpv4Octets(a: number, b: number, c: number, _d: number): boolean {
+  if (a === 0) return true; // 0.0.0.0/8 unspecified
+  if (a === 10) return true; // 10.0.0.0/8 RFC 1918
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT / Tailscale
+  if (a === 127) return true; // 127.0.0.0/8 loopback
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local / cloud metadata
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 RFC 1918
+  if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24 IETF protocol
+  if (a === 192 && b === 0 && c === 2) return true; // 192.0.2.0/24 TEST-NET-1
+  if (a === 192 && b === 88 && c === 99) return true; // 192.88.99.0/24 deprecated 6to4 relay
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16 RFC 1918
+  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 benchmarking
+  if (a === 198 && b === 51 && c === 100) return true; // 198.51.100.0/24 TEST-NET-2
+  if (a === 203 && b === 0 && c === 113) return true; // 203.0.113.0/24 TEST-NET-3
+  if (a >= 224) return true; // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved/broadcast
+  return false;
+}
+
+function parseIpv6Group(group: string): number[] | undefined {
+  if (group === "") return [];
+  const tokens = group.split(":");
+  const out: number[] = [];
+  for (const token of tokens) {
+    if (!/^[0-9a-f]{1,4}$/u.test(token)) return undefined;
+    out.push(Number.parseInt(token, 16));
+  }
+  return out;
+}
+
+function expandIpv6Hextets(raw: string): number[] | undefined {
+  let addr = raw.toLowerCase();
+  if (addr.includes("%")) return undefined; // Zone IDs are always local/link-scoped.
+
+  // Convert trailing embedded dotted-quad IPv4 (e.g. ::ffff:127.0.0.1) to two 16-bit hextets.
+  const lastColon = addr.lastIndexOf(":");
+  if (lastColon !== -1 && addr.slice(lastColon + 1).includes(".")) {
+    const ipv4Part = addr.slice(lastColon + 1);
+    const octets = parseCanonicalIpv4(ipv4Part);
+    if (!octets) return undefined;
+    const hi = ((octets[0] << 8) | octets[1]).toString(16);
+    const lo = ((octets[2] << 8) | octets[3]).toString(16);
+    addr = `${addr.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+
+  const doubleColonParts = addr.split("::");
+  if (doubleColonParts.length > 2) return undefined;
+
+  if (doubleColonParts.length === 1) {
+    const groups = parseIpv6Group(doubleColonParts[0]!);
+    return groups && groups.length === 8 ? groups : undefined;
+  }
+
+  const left = parseIpv6Group(doubleColonParts[0]!);
+  const right = parseIpv6Group(doubleColonParts[1]!);
+  if (!left || !right) return undefined;
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return undefined;
+  return [...left, ...Array.from({ length: missing }, () => 0), ...right];
+}
+
+/**
+ * Returns true if `ip` is not a globally routable public IPv4 or IPv6 address (or is unparseable).
+ *
+ * IPv6 uses an allowlist-first policy: only Global Unicast `2000::/3` minus IANA special-purpose
+ * allocations inside `2000::/3` is permitted; all other IPv6 ranges (loopback, ULA, link-local,
+ * multicast, IPv4-mapped/SIIT/NAT64, reserved/unallocated) are blocked.
+ */
+export function isBlockedIpAddress(ip: string): boolean {
+  const cleaned = ip.trim().replace(/^\[|\]$/gu, "");
+  if (!cleaned) return true;
+  if (cleaned.includes("%")) return true;
+
+  const ipv4 = parseCanonicalIpv4(cleaned);
+  if (ipv4) {
+    return isBlockedIpv4Octets(ipv4[0], ipv4[1], ipv4[2], ipv4[3]);
+  }
+
+  // Reject non-canonical IPv4 literals (decimal, hex, octal, shorthand like 127.1).
+  if (/^(?:0x[0-9a-f]+|\d+)(?:\.(?:0x[0-9a-f]+|\d+)){0,3}$/iu.test(cleaned)) {
+    return true;
+  }
+
+  const hextets = expandIpv6Hextets(cleaned);
+  if (!hextets) return true; // Fail closed on unrecognized IP syntax.
+
+  const [h0, h1, h2] = hextets as [number, number, number];
+  // Allowlist-first: ONLY Global Unicast (2000::/3) may be public.
+  if ((h0 & 0xe000) !== 0x2000) return true;
+  // Special-purpose allocations inside 2000::/3:
+  // 2001::/32 (IETF protocol assignments / Teredo)
+  if (h0 === 0x2001 && h1 === 0x0000) return true;
+  // 2001:2::/48 (benchmarking)
+  if (h0 === 0x2001 && h1 === 0x0002 && h2 === 0x0000) return true;
+  // 2001:3::/32 (AMT)
+  if (h0 === 0x2001 && h1 === 0x0003) return true;
+  // 2001:4:112::/48 (AS112-v6)
+  if (h0 === 0x2001 && h1 === 0x0004 && h2 === 0x0112) return true;
+  // 2001:10::/28 (ORCHID), 2001:20::/28 (ORCHIDv2), 2001:30::/28 (drone/special)
+  if (
+    h0 === 0x2001 &&
+    ((h1 & 0xfff0) === 0x0010 || (h1 & 0xfff0) === 0x0020 || (h1 & 0xfff0) === 0x0030)
+  ) {
+    return true;
+  }
+  // 2001:db8::/32 (documentation)
+  if (h0 === 0x2001 && h1 === 0x0db8) return true;
+  // 2002::/16 (6to4)
+  if (h0 === 0x2002) return true;
+  // 3fff::/20 (RFC 9637 documentation)
+  if (h0 === 0x3fff && (h1 & 0xf000) === 0x0000) return true;
+  return false;
+}
+
+const BLOCKED_EXACT_HOSTNAMES = new Set([
+  "localhost",
+  "localhost.localdomain",
+  "ip6-localhost",
+  "ip6-loopback",
+  "metadata",
+  "metadata.google.internal",
+  "instance-data",
+]);
+
+const BLOCKED_HOSTNAME_SUFFIXES = [
+  ".localhost",
+  ".local",
+  ".internal",
+  ".localdomain",
+  ".home.arpa",
+  ".lan",
+  ".intranet",
+  ".corp",
+];
+
+/** Returns true if a hostname points to localhost, internal/local domains, or a single-label host. */
+export function isBlockedHostname(rawHostname: string): boolean {
+  const host = rawHostname.trim().toLowerCase().replace(/\.+$/u, "");
+  if (!host) return true;
+  if (BLOCKED_EXACT_HOSTNAMES.has(host)) return true;
+  for (const suffix of BLOCKED_HOSTNAME_SUFFIXES) {
+    if (host.endsWith(suffix)) return true;
+  }
+  const stripped = host.replace(/^\[|\]$/gu, "");
+  if (isIP(stripped) !== 0) {
+    return isBlockedIpAddress(stripped);
+  }
+  if (/^(?:0x[0-9a-f]+|\d+)(?:\.(?:0x[0-9a-f]+|\d+)){0,3}$/iu.test(stripped)) {
+    return true;
+  }
+  if (!host.includes(".")) return true;
+  return false;
+}
+
+function passesLuhn(digits: string): boolean {
+  let sum = 0;
+  let shouldDouble = false;
+  for (let i = digits.length - 1; i >= 0; i -= 1) {
+    let digit = digits.charCodeAt(i) - 48;
+    if (digit < 0 || digit > 9) return false;
+    if (shouldDouble) {
+      digit *= 2;
+      if (digit > 9) digit -= 9;
+    }
+    sum += digit;
+    shouldDouble = !shouldDouble;
+  }
+  return sum % 10 === 0;
+}
+
+function isHexDigit(code: number): boolean {
+  return (
+    (code >= 48 && code <= 57) || // 0-9
+    (code >= 65 && code <= 70) || // A-F
+    (code >= 97 && code <= 102) // a-f
+  );
+}
+
+/**
+ * Decodes valid `%XX` UTF-8 byte runs incrementally without letting an invalid `%` (e.g., `%ZZ` or
+ * `100%`) abort decoding of the rest of the string.
+ */
+function decodeValidPercentEscapes(input: string): {
+  decoded: string;
+  hasMalformedPercent: boolean;
+  decodedAny: boolean;
+} {
+  let out = "";
+  let hasMalformedPercent = false;
+  let decodedAny = false;
+  const decoder = new TextDecoder("utf-8", { fatal: false });
+  let i = 0;
+  while (i < input.length) {
+    if (input[i] !== "%") {
+      out += input[i]!;
+      i += 1;
+      continue;
+    }
+    if (
+      i + 2 < input.length &&
+      isHexDigit(input.charCodeAt(i + 1)) &&
+      isHexDigit(input.charCodeAt(i + 2))
+    ) {
+      const bytes: number[] = [];
+      while (
+        i + 2 < input.length &&
+        input[i] === "%" &&
+        isHexDigit(input.charCodeAt(i + 1)) &&
+        isHexDigit(input.charCodeAt(i + 2))
+      ) {
+        bytes.push(Number.parseInt(input.slice(i + 1, i + 3), 16));
+        i += 3;
+      }
+      decodedAny = true;
+      out += decoder.decode(Uint8Array.from(bytes));
+    } else {
+      hasMalformedPercent = true;
+      out += "%";
+      i += 1;
+    }
+  }
+  return { decoded: out, hasMalformedPercent, decodedAny };
+}
+
+function decodeCandidateVariants(input: string): {
+  variants: string[];
+  hasMalformedPercent: boolean;
+  excessiveNesting: boolean;
+} {
+  const variants = new Set<string>([input]);
+  let current = input;
+  let hasMalformedPercent = false;
+  for (let pass = 0; pass < 3; pass += 1) {
+    variants.add(current.replaceAll("+", " "));
+    const step = decodeValidPercentEscapes(current);
+    // Only flag malformed `%` on the raw input (pass 0); e.g. `"50% discount"` encodes to
+    // `?q=50%25+discount`, which validly decodes `%25` -> `%` on pass 0 before pass 1 sees `%+`.
+    if (pass === 0 && step.hasMalformedPercent) hasMalformedPercent = true;
+    if (!step.decodedAny) break;
+    current = step.decoded;
+    variants.add(current);
+    variants.add(current.replaceAll("+", " "));
+  }
+  const excessiveNesting = /%[0-9a-f]{2}/iu.test(current);
+  // Also include a delimiter-normalized variant for passphrase/PII matching across URL paths/slugs.
+  const delimiterNormalized: string[] = [];
+  for (const variant of variants) {
+    const normalized = variant.replace(/[-_./+]+/gu, " ");
+    if (normalized !== variant) delimiterNormalized.push(normalized);
+  }
+  for (const item of delimiterNormalized) variants.add(item);
+  return { variants: [...variants], hasMalformedPercent, excessiveNesting };
+}
+
+const IBAN_CANDIDATE = /(?<![A-Z0-9])[A-Z]{2}\d{2}(?:[\s._-]?[A-Z0-9]){11,30}(?![A-Z0-9])/giu;
+const CARD_CANDIDATE = /(?<!\d)(?:\d[\s._-]?){13,19}(?!\d)/gu;
+const SPANISH_DNI = /(?<!\d)\d{2}\.?\d{3}\.?\d{3}[\s._-]?[A-HJ-NP-TV-Z](?![A-Z0-9])/iu;
+const SPANISH_NIE = /(?<![A-Z0-9])[XYZ][\s._-]?\d{7}[\s._-]?[A-HJ-NP-TV-Z](?![A-Z0-9])/iu;
+const US_SSN = /(?<!\d)\d{3}[\s._-]\d{2}[\s._-]\d{4}(?!\d)/u;
+const EMAIL_ADDRESS = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/iu;
+const INTERNATIONAL_PHONE = /(?<!\d)\+[1-9](?:[\s().-]?\d){6,14}(?!\d)/u;
+const SECRET_TOKEN_SHAPE =
+  /\b(?:op:\/\/[^\s]+|Bearer\s+[\w.~+/=-]{8,}|Basic\s+[A-Za-z0-9+/]{16,}={0,2}|eyJ[\w-]{8,}\.[\w-]{8,}|(?:sk|fw|ek|rk|pk)[-_][\w-]{16,}|gh[opsur]_[A-Za-z0-9]{16,}|github_pat_\w{16,}|(?:AKIA|ASIA)[A-Z0-9]{16}|AIza[\w-]{30,}|xox[abeoprs]-[\w-]{10,}|ops_[A-Za-z0-9+/=_-]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)/iu;
+const SENSITIVE_QUERY_PARAM =
+  /[?&#](?:[\w-]*(?:token|secret|password|passwd|passphrase|api[_-]?key|auth|credential|cookie|session|iban|dni|nie|ssn|card)[\w-]*)=/iu;
+// Unbroken base64/hex-style payload runs (avoids false positives on natural hyphenated English slugs).
+const ENCODED_BLOB_NO_DASH = /[A-Za-z0-9+/_]{40,}={0,2}/u;
+const ENCODED_BLOB_QUERY = /[A-Za-z0-9+/_-]{48,}={0,2}/u;
+const LONG_HEX_RUN = /\b[0-9a-f]{32,}\b/iu;
+
+function hasIban(text: string): boolean {
+  IBAN_CANDIDATE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = IBAN_CANDIDATE.exec(text)) !== null) {
+    const compact = match[0].replace(/[\s._-]+/gu, "");
+    if (compact.length < 15 || compact.length > 34) continue;
+    const digitCount = compact.replace(/[^0-9]/gu, "").length;
+    if (digitCount >= 8) return true;
+  }
+  return false;
+}
+
+function hasPaymentCard(text: string): boolean {
+  CARD_CANDIDATE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = CARD_CANDIDATE.exec(text)) !== null) {
+    const digits = match[0].replace(/\D+/gu, "");
+    if (digits.length >= 13 && digits.length <= 19 && passesLuhn(digits)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function matchesOwnerPhoneNumber(
+  text: string,
+  ownerPhoneNumbers: readonly string[] | undefined,
+): boolean {
+  if (!ownerPhoneNumbers?.length) return false;
+  const digitsOnly = text.replace(/\D+/gu, "");
+  if (digitsOnly.length < 7) return false;
+  for (const raw of ownerPhoneNumbers) {
+    const normalized = normalizeE164PhoneNumber(raw);
+    if (!normalized) continue;
+    const fullDigits = normalized.slice(1);
+    if (digitsOnly.includes(fullDigits)) return true;
+    if (fullDigits.length >= 10 && digitsOnly.includes(fullDigits.slice(-9))) return true;
+  }
+  return false;
+}
+
+function hasEncodedPayloadInSection(section: string, allowDashes: boolean): boolean {
+  if (!section) return false;
+  const { variants } = decodeCandidateVariants(section);
+  for (const value of variants) {
+    if (allowDashes ? ENCODED_BLOB_QUERY.test(value) : ENCODED_BLOB_NO_DASH.test(value)) {
+      return true;
+    }
+    if (LONG_HEX_RUN.test(value)) return true;
+  }
+  return false;
+}
+
+function hasSuspiciousUrlEncodedPayload(trimmedUrl: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmedUrl);
+  } catch {
+    return false;
+  }
+  if (hasEncodedPayloadInSection(parsed.search, true)) return true;
+  if (hasEncodedPayloadInSection(parsed.hash, true)) return true;
+  // Inspect each URL path segment for base64/hex smuggling while preserving normal hyphenated slugs.
+  for (const segment of parsed.pathname.split("/")) {
+    if (!segment) continue;
+    if (hasEncodedPayloadInSection(segment, false)) return true;
+  }
+  // Inspect subdomain labels (everything before the last two labels) for DNS tunneling/exfiltration.
+  const labels = parsed.hostname.toLowerCase().replace(/\.+$/u, "").split(".");
+  if (labels.length > 2) {
+    for (const label of labels.slice(0, -2)) {
+      if (label.length >= 32 && (/^[0-9a-f]+$/iu.test(label) || !label.includes("-"))) {
+        return true;
+      }
+      if (label.length >= 48) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Checks a search query or URL for sensitive personal/secret material to prevent blind exfiltration.
+ */
+export async function checkExfiltrationRisk(
+  input: string,
+  options: {
+    mode: "query" | "url";
+    verifier?: PassphraseVerifier;
+    ownerPhoneNumbers?: readonly string[];
+  },
+): Promise<{ safe: true } | { safe: false; reason: string }> {
+  const maxLen = options.mode === "query" ? PUBLIC_WEB_MAX_QUERY_CHARS : PUBLIC_WEB_MAX_URL_CHARS;
+  const trimmed = input.trim();
+  if (!trimmed || trimmed.length > maxLen) {
+    return {
+      safe: false,
+      reason:
+        options.mode === "query"
+          ? `Search query must be between 1 and ${PUBLIC_WEB_MAX_QUERY_CHARS} characters.`
+          : `URL must be between 1 and ${PUBLIC_WEB_MAX_URL_CHARS} characters.`,
+    };
+  }
+
+  const { variants, hasMalformedPercent, excessiveNesting } = decodeCandidateVariants(trimmed);
+  if (options.mode === "url" && hasMalformedPercent) {
+    return { safe: false, reason: "Blocked: URL contains malformed percent-encoding." };
+  }
+  if (excessiveNesting) {
+    return { safe: false, reason: "Blocked: input contains excessive nested percent-encoding." };
+  }
+
+  for (const variant of variants) {
+    if (options.verifier) {
+      try {
+        if ((await options.verifier.verifySpokenUtterance(variant)) === true) {
+          return { safe: false, reason: "Blocked: input contains protected secret material." };
+        }
+        const scrubbed = await options.verifier.scrubPassphrase(variant);
+        if (scrubbed !== variant) {
+          return { safe: false, reason: "Blocked: input contains protected secret material." };
+        }
+      } catch {
+        return { safe: false, reason: "Blocked: unable to verify input against secret guard." };
+      }
+    }
+
+    if (hasIban(variant)) {
+      return { safe: false, reason: "Blocked: input contains a sensitive financial identifier." };
+    }
+    if (hasPaymentCard(variant)) {
+      return { safe: false, reason: "Blocked: input contains a payment card number." };
+    }
+    if (SPANISH_DNI.test(variant) || SPANISH_NIE.test(variant) || US_SSN.test(variant)) {
+      return { safe: false, reason: "Blocked: input contains a personal government ID." };
+    }
+    if (EMAIL_ADDRESS.test(variant)) {
+      return { safe: false, reason: "Blocked: input contains an email address." };
+    }
+    if (
+      INTERNATIONAL_PHONE.test(variant) ||
+      matchesOwnerPhoneNumber(variant, options.ownerPhoneNumbers)
+    ) {
+      return { safe: false, reason: "Blocked: input contains a phone number." };
+    }
+    if (SECRET_TOKEN_SHAPE.test(variant)) {
+      return { safe: false, reason: "Blocked: input contains credential or secret material." };
+    }
+    if (options.mode === "url" && SENSITIVE_QUERY_PARAM.test(variant)) {
+      return { safe: false, reason: "Blocked: URL contains a sensitive query parameter." };
+    }
+    if (
+      options.mode === "query" &&
+      (ENCODED_BLOB_QUERY.test(variant) || LONG_HEX_RUN.test(variant))
+    ) {
+      return { safe: false, reason: "Blocked: query contains an encoded data payload." };
+    }
+  }
+
+  if (options.mode === "url" && hasSuspiciousUrlEncodedPayload(trimmed)) {
+    return { safe: false, reason: "Blocked: URL contains an encoded data payload." };
+  }
+
+  return { safe: true };
+}
+
+/**
+ * Validates a URL for SSRF safety: scheme (`https:` only by default), no credentials,
+ * standard port only, non-internal hostname, and DNS resolution where EVERY resolved A/AAAA
+ * record must be a public IP address.
+ */
+export async function validatePublicWebUrl(
+  rawUrl: string,
+  options: {
+    dnsLookup?: PublicWebDnsLookup;
+    allowHttpForTests?: boolean;
+    verifier?: PassphraseVerifier;
+    ownerPhoneNumbers?: readonly string[];
+  } = {},
+): Promise<{ ok: true; url: URL; resolvedIps: string[] } | { ok: false; reason: string }> {
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > PUBLIC_WEB_MAX_URL_CHARS) {
+    return {
+      ok: false,
+      reason: `URL must be between 1 and ${PUBLIC_WEB_MAX_URL_CHARS} characters.`,
+    };
+  }
+
+  let url: URL;
+  try {
+    url = new URL(trimmed);
+  } catch {
+    return { ok: false, reason: "Invalid URL." };
+  }
+
+  const allowedProtocols = options.allowHttpForTests
+    ? new Set(["https:", "http:"])
+    : new Set(["https:"]);
+  if (!allowedProtocols.has(url.protocol)) {
+    return {
+      ok: false,
+      reason: `Disallowed URL scheme "${url.protocol}" (only https: is permitted).`,
+    };
+  }
+
+  if (url.username || url.password) {
+    return { ok: false, reason: "URLs containing embedded credentials are not permitted." };
+  }
+
+  const allowedPorts = options.allowHttpForTests
+    ? new Set(["", "443", "80"])
+    : new Set(["", "443"]);
+  if (!allowedPorts.has(url.port)) {
+    return {
+      ok: false,
+      reason: `Disallowed port "${url.port}" (only standard HTTPS port 443 is permitted).`,
+    };
+  }
+
+  const exfil = await checkExfiltrationRisk(trimmed, {
+    mode: "url",
+    verifier: options.verifier,
+    ownerPhoneNumbers: options.ownerPhoneNumbers,
+  });
+  if (!exfil.safe) {
+    return { ok: false, reason: exfil.reason };
+  }
+
+  // Strip fragment after exfiltration inspection so fragments never leave the host.
+  url.hash = "";
+
+  const hostname = url.hostname.toLowerCase();
+  const strippedHost = hostname.replace(/^\[|\]$/gu, "");
+  if (isBlockedHostname(hostname)) {
+    return { ok: false, reason: "Blocked URL host (private, local, or internal destination)." };
+  }
+
+  if (isIP(strippedHost) !== 0) {
+    if (isBlockedIpAddress(strippedHost)) {
+      return { ok: false, reason: "Blocked IP address (non-public range)." };
+    }
+    return { ok: true, url, resolvedIps: [strippedHost] };
+  }
+
+  const resolve = options.dnsLookup ?? defaultDnsLookup;
+  let records: readonly { address: string }[];
+  try {
+    records = await resolve(strippedHost);
+  } catch {
+    return { ok: false, reason: "DNS lookup failed for URL host." };
+  }
+  if (!records.length) {
+    return { ok: false, reason: "DNS lookup returned no addresses for URL host." };
+  }
+
+  const resolvedIps: string[] = [];
+  for (const record of records) {
+    if (isBlockedIpAddress(record.address)) {
+      return {
+        ok: false,
+        reason: "Blocked destination: hostname resolved to a private or non-public IP address.",
+      };
+    }
+    resolvedIps.push(record.address);
+  }
+
+  return { ok: true, url, resolvedIps };
+}
+
+/**
+ * Builds a Node `net.connect` custom DNS lookup callback pinned strictly to pre-validated public IPs,
+ * eliminating DNS rebinding TOCTOU between validation and TCP/TLS connect.
+ */
+export function createPinnedLookup(resolvedIps: readonly string[]) {
+  if (!resolvedIps.length) {
+    throw new Error("Pinned lookup requires at least one validated IP");
+  }
+  const validated = resolvedIps.map((ip) => {
+    const family = isIP(ip);
+    if ((family !== 4 && family !== 6) || isBlockedIpAddress(ip)) {
+      throw new Error("Pinned lookup received a non-public IP address");
+    }
+    return { address: ip, family: family as 4 | 6 };
+  });
+  return (
+    _hostname: string,
+    lookupOptions:
+      | { all?: boolean }
+      | ((err: NodeJS.ErrnoException | null, address: string, family: number) => void),
+    maybeCallback?: (
+      err: NodeJS.ErrnoException | null,
+      address: string | Array<{ address: string; family: number }>,
+      family?: number,
+    ) => void,
+  ) => {
+    if (typeof lookupOptions === "function") {
+      const first = validated[0]!;
+      lookupOptions(null, first.address, first.family);
+      return;
+    }
+    if (!maybeCallback) return;
+    if (lookupOptions?.all === true) {
+      maybeCallback(
+        null,
+        validated.map((item) => ({ address: item.address, family: item.family })),
+      );
+      return;
+    }
+    const first = validated[0]!;
+    maybeCallback(null, first.address, first.family);
+  };
+}
+
+/**
+ * Stateless, zero-cookie, pinned-IP HTTP/HTTPS request preserving TLS SNI and Host headers while
+ * preventing DNS rebinding between DNS validation and socket connect.
+ */
+function pinnedNodeFetch(
+  url: URL,
+  resolvedIps: readonly string[],
+  headers: Record<string, string>,
+  signal: AbortSignal,
+): Promise<Response> {
+  return new Promise<Response>((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new Error("Request aborted"));
+      return;
+    }
+    const isHttps = url.protocol === "https:";
+    const hostname = url.hostname.replace(/^\[|\]$/gu, "");
+    const lookup = createPinnedLookup(resolvedIps);
+    const requestFn = isHttps ? nodeHttpsRequest : nodeHttpRequest;
+    const req = requestFn(
+      {
+        protocol: url.protocol,
+        hostname,
+        port: url.port ? Number(url.port) : isHttps ? 443 : 80,
+        path: `${url.pathname}${url.search}`,
+        method: "GET",
+        headers: {
+          ...headers,
+          Host: url.host,
+        },
+        agent: false,
+        lookup: lookup as never,
+        ...(isHttps && isIP(hostname) === 0 ? { servername: hostname } : {}),
+        ...(isHttps ? { rejectUnauthorized: true } : {}),
+      },
+      (res) => {
+        const responseHeaders = new Headers();
+        for (const [key, value] of Object.entries(res.headers)) {
+          if (value === undefined) continue;
+          if (Array.isArray(value)) {
+            for (const item of value) responseHeaders.append(key, item);
+          } else {
+            responseHeaders.set(key, value);
+          }
+        }
+        const status = res.statusCode ?? 500;
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            const onAbort = () => {
+              res.destroy(new Error("Request aborted"));
+              try {
+                controller.error(new Error("Request aborted"));
+              } catch {
+                // Controller already closed/errored.
+              }
+            };
+            if (signal.aborted) {
+              onAbort();
+              return;
+            }
+            signal.addEventListener("abort", onAbort, { once: true });
+            res.on("data", (chunk: Buffer | Uint8Array) => {
+              try {
+                controller.enqueue(
+                  chunk instanceof Uint8Array
+                    ? new Uint8Array(chunk)
+                    : new Uint8Array(Buffer.from(chunk)),
+                );
+              } catch {
+                res.destroy();
+              }
+            });
+            res.on("end", () => {
+              signal.removeEventListener("abort", onAbort);
+              try {
+                controller.close();
+              } catch {
+                // Already closed.
+              }
+            });
+            res.on("error", (err) => {
+              signal.removeEventListener("abort", onAbort);
+              try {
+                controller.error(err);
+              } catch {
+                // Already errored/closed.
+              }
+            });
+          },
+          cancel() {
+            res.destroy();
+          },
+        });
+        const nullBodyStatus = status === 204 || status === 205 || status === 304;
+        resolve(
+          new Response(nullBodyStatus ? null : body, {
+            status,
+            headers: responseHeaders,
+          }),
+        );
+      },
+    );
+
+    const onAbort = () => {
+      req.destroy(new Error("Request aborted"));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    req.on("error", (err) => {
+      signal.removeEventListener("abort", onAbort);
+      reject(err);
+    });
+    req.on("close", () => {
+      signal.removeEventListener("abort", onAbort);
+    });
+    req.end();
+  });
+}
+
+function decodeHtmlEntities(text: string): string {
+  return text
+    .replace(/&#x([0-9a-f]{1,6});/giu, (_, hex: string) => {
+      const code = Number.parseInt(hex, 16);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : "";
+    })
+    .replace(/&#(\d{1,7});/gu, (_, dec: string) => {
+      const code = Number.parseInt(dec, 10);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : "";
+    })
+    .replaceAll("&nbsp;", " ")
+    .replaceAll("&amp;", "&")
+    .replaceAll("&lt;", "<")
+    .replaceAll("&gt;", ">")
+    .replaceAll("&quot;", '"')
+    .replaceAll("&#39;", "'")
+    .replaceAll("&apos;", "'");
+}
+
+function findTagEnd(html: string, start: number): number {
+  let quote: string | null = null;
+  for (let i = start; i < html.length; i += 1) {
+    const ch = html[i]!;
+    if (quote) {
+      if (ch === quote) quote = null;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === ">") {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function extractTagName(tagInner: string): { closing: boolean; name: string } | undefined {
+  let i = 0;
+  while (i < tagInner.length && /\s/u.test(tagInner[i]!)) i += 1;
+  const closing = tagInner[i] === "/";
+  if (closing) i += 1;
+  while (i < tagInner.length && /\s/u.test(tagInner[i]!)) i += 1;
+  const start = i;
+  while (i < tagInner.length && /[a-z0-9-]/iu.test(tagInner[i]!)) i += 1;
+  if (i === start) return undefined;
+  return { closing, name: tagInner.slice(start, i).toLowerCase() };
+}
+
+/**
+ * Linear-time (`O(N)`) HTML-to-plain-text extractor.
+ *
+ * Strips comments and active/hidden tags (`script`, `style`, `noscript`, `svg`, `template`) —
+ * including unclosed blocks caused by 256 KB truncation at EOF so raw script/comment bodies never
+ * leak into extracted text.
+ */
+export function extractPlainTextFromHtml(html: string): { title?: string; text: string } {
+  const lower = html.toLowerCase();
+  const out: string[] = [];
+  let title: string | undefined;
+  let i = 0;
+
+  while (i < html.length) {
+    const lt = html.indexOf("<", i);
+    if (lt === -1) {
+      out.push(html.slice(i));
+      break;
+    }
+    if (lt > i) {
+      out.push(html.slice(i, lt));
+    }
+
+    // HTML comment: drop through `-->`, or drop to EOF if truncated/unclosed.
+    if (html.startsWith("<!--", lt)) {
+      const endComment = html.indexOf("-->", lt + 4);
+      if (endComment === -1) break;
+      out.push(" ");
+      i = endComment + 3;
+      continue;
+    }
+
+    const gt = findTagEnd(html, lt + 1);
+    if (gt === -1) {
+      // Unclosed tag tail at EOF: drop safely.
+      break;
+    }
+
+    const tagInfo = extractTagName(html.slice(lt + 1, gt));
+    i = gt + 1;
+    if (!tagInfo) {
+      out.push(" ");
+      continue;
+    }
+
+    if (!tagInfo.closing && HIDDEN_HTML_TAGS.has(tagInfo.name)) {
+      // Skip everything until matching `</tagName>` (case-insensitive); if unclosed, drop to EOF.
+      const closeNeedle = `</${tagInfo.name}`;
+      let searchFrom = i;
+      let closed = false;
+      while (searchFrom < lower.length) {
+        const closePos = lower.indexOf(closeNeedle, searchFrom);
+        if (closePos === -1) break;
+        const afterName = closePos + closeNeedle.length;
+        const boundaryChar = lower[afterName];
+        if (
+          boundaryChar === ">" ||
+          boundaryChar === undefined ||
+          /\s/u.test(boundaryChar) ||
+          boundaryChar === "/"
+        ) {
+          const closeGt = html.indexOf(">", afterName);
+          i = closeGt === -1 ? html.length : closeGt + 1;
+          closed = true;
+          break;
+        }
+        searchFrom = afterName;
+      }
+      if (!closed) break;
+      out.push(" ");
+      continue;
+    }
+
+    if (!tagInfo.closing && tagInfo.name === "title" && title === undefined) {
+      const closePos = lower.indexOf("</title", i);
+      if (closePos !== -1) {
+        const closeGt = html.indexOf(">", closePos + 7);
+        const rawTitle = html.slice(i, closePos);
+        const parsedTitle = decodeHtmlEntities(rawTitle).replace(/\s+/gu, " ").trim();
+        if (parsedTitle) {
+          title = parsedTitle;
+          out.push(parsedTitle, " ");
+        }
+        i = closeGt === -1 ? html.length : closeGt + 1;
+        continue;
+      }
+    }
+
+    if (BLOCK_HTML_TAGS.has(tagInfo.name)) {
+      out.push("\n");
+    } else {
+      out.push(" ");
+    }
+  }
+
+  const decoded = decodeHtmlEntities(out.join(""))
+    .replace(/[ \t\r\f\v]+/gu, " ")
+    .replace(/ *\n */gu, "\n")
+    .replace(/\n{3,}/gu, "\n\n")
+    .trim();
+
+  return { ...(title ? { title } : {}), text: decoded };
+}
+
+function truncateUtf8(text: string, maxBytes: number): { text: string; truncated: boolean } {
+  const encoder = new TextEncoder();
+  const encoded = encoder.encode(text);
+  if (encoded.byteLength <= maxBytes) {
+    return { text, truncated: false };
+  }
+  let end = maxBytes;
+  while (end > 0 && (encoded[end]! & 0xc0) === 0x80) {
+    end -= 1;
+  }
+  const decoder = new TextDecoder("utf-8", { fatal: false });
+  return { text: decoder.decode(encoded.subarray(0, end)).trimEnd(), truncated: true };
+}
+
+async function readBoundedResponseBytes(
+  response: Response,
+  maxBytes: number,
+  signal: AbortSignal,
+): Promise<{ bytes: Uint8Array; truncated: boolean }> {
+  if (signal.aborted) {
+    throw new Error("Public web response read aborted");
+  }
+  if (!response.body) {
+    const buffer = new Uint8Array(await response.arrayBuffer());
+    if (buffer.byteLength <= maxBytes) return { bytes: buffer, truncated: false };
+    return { bytes: buffer.subarray(0, maxBytes), truncated: true };
+  }
+
+  const reader = response.body.getReader();
+  const onAbort = () => {
+    void reader.cancel().catch(() => undefined);
+  };
+  signal.addEventListener("abort", onAbort, { once: true });
+
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let truncated = false;
+  try {
+    while (true) {
+      if (signal.aborted) {
+        throw new Error("Public web response read aborted");
+      }
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      const remaining = maxBytes - total;
+      if (value.byteLength >= remaining) {
+        chunks.push(value.subarray(0, remaining));
+        total += remaining;
+        if (value.byteLength > remaining) truncated = true;
+        if (!truncated) {
+          const extra = await reader.read();
+          if (!extra.done && extra.value && extra.value.byteLength > 0) {
+            truncated = true;
+          }
+        }
+        await reader.cancel().catch(() => undefined);
+        break;
+      }
+      chunks.push(value);
+      total += value.byteLength;
+    }
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+    reader.releaseLock();
+  }
+
+  if (signal.aborted) {
+    throw new Error("Public web response read aborted");
+  }
+
+  const combined = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { bytes: combined, truncated };
+}
+
+function createCombinedAbortSignal(
+  timeoutMs: number,
+  parentSignal?: AbortSignal,
+): { signal: AbortSignal; cleanup: () => void } {
+  const controller = new AbortController();
+  const timer = setTimeout(
+    () => controller.abort(new Error("Public web request timed out")),
+    timeoutMs,
+  );
+  const onParentAbort = () => controller.abort(parentSignal?.reason ?? new Error("Aborted"));
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      onParentAbort();
+    } else {
+      parentSignal.addEventListener("abort", onParentAbort, { once: true });
+    }
+  }
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      parentSignal?.removeEventListener("abort", onParentAbort);
+    },
+  };
+}
+
+function parseTagAttributes(tagSource: string): Record<string, string> {
+  const attrs: Record<string, string> = {};
+  let i = 0;
+  // Skip tag name.
+  while (i < tagSource.length && !/\s/u.test(tagSource[i]!)) i += 1;
+  while (i < tagSource.length) {
+    while (i < tagSource.length && /[\s/]/u.test(tagSource[i]!)) i += 1;
+    if (i >= tagSource.length) break;
+    const nameStart = i;
+    while (i < tagSource.length && /[a-z0-9_:-]/iu.test(tagSource[i]!)) i += 1;
+    const name = tagSource.slice(nameStart, i).toLowerCase();
+    if (!name) {
+      i += 1;
+      continue;
+    }
+    while (i < tagSource.length && /\s/u.test(tagSource[i]!)) i += 1;
+    if (tagSource[i] !== "=") {
+      attrs[name] = "";
+      continue;
+    }
+    i += 1;
+    while (i < tagSource.length && /\s/u.test(tagSource[i]!)) i += 1;
+    if (i >= tagSource.length) break;
+    const quote = tagSource[i];
+    if (quote === '"' || quote === "'") {
+      i += 1;
+      const valStart = i;
+      const valEnd = tagSource.indexOf(quote, valStart);
+      if (valEnd === -1) {
+        attrs[name] = tagSource.slice(valStart);
+        break;
+      }
+      attrs[name] = tagSource.slice(valStart, valEnd);
+      i = valEnd + 1;
+    } else {
+      const valStart = i;
+      while (i < tagSource.length && !/[\s>]/u.test(tagSource[i]!)) i += 1;
+      attrs[name] = tagSource.slice(valStart, i);
+    }
+  }
+  return attrs;
+}
+
+function hasCssClass(classValue: string | undefined, target: string): boolean {
+  if (!classValue) return false;
+  return classValue.split(/\s+/u).includes(target);
+}
+
+/** Linear-time DuckDuckGo HTML result parser handling attributes in any order. */
+function parseDuckDuckGoHtmlResults(html: string, maxResults: number): PublicWebSearchResultItem[] {
+  const lower = html.toLowerCase();
+  const anchors: Array<{ href: string; title: string }> = [];
+  const snippets: string[] = [];
+  let i = 0;
+
+  while (i < html.length) {
+    const lt = html.indexOf("<", i);
+    if (lt === -1) break;
+    if (html.startsWith("<!--", lt)) {
+      const end = html.indexOf("-->", lt + 4);
+      if (end === -1) break;
+      i = end + 3;
+      continue;
+    }
+    const gt = findTagEnd(html, lt + 1);
+    if (gt === -1) break;
+    const rawTag = html.slice(lt + 1, gt);
+    const info = extractTagName(rawTag);
+    i = gt + 1;
+    if (!info || info.closing) continue;
+
+    if (info.name === "a" || info.name === "div" || info.name === "span") {
+      const attrs = parseTagAttributes(rawTag);
+      const isResultAnchor =
+        info.name === "a" && hasCssClass(attrs.class, "result__a") && attrs.href;
+      const isSnippet = hasCssClass(attrs.class, "result__snippet");
+      if (!isResultAnchor && !isSnippet) continue;
+
+      const closeNeedle = `</${info.name}`;
+      const closePos = lower.indexOf(closeNeedle, i);
+      if (closePos === -1) break;
+      const closeGt = html.indexOf(">", closePos + closeNeedle.length);
+      const innerHtml = html.slice(i, closePos);
+      const plain = extractPlainTextFromHtml(innerHtml).text.replace(/\s+/gu, " ").trim();
+      i = closeGt === -1 ? html.length : closeGt + 1;
+
+      if (isResultAnchor) {
+        anchors.push({ href: decodeHtmlEntities(attrs.href!), title: plain });
+      } else if (isSnippet) {
+        snippets.push(plain);
+      }
+    }
+  }
+
+  const results: PublicWebSearchResultItem[] = [];
+  for (let idx = 0; idx < anchors.length && results.length < maxResults; idx += 1) {
+    const { href, title } = anchors[idx]!;
+    const snippet = snippets[idx] ?? "";
+    if (!title) continue;
+    let url = href;
+    try {
+      const parsed = new URL(href, DUCKDUCKGO_HTML_ENDPOINT);
+      if (parsed.hostname.endsWith("duckduckgo.com") && parsed.searchParams.has("uddg")) {
+        url = parsed.searchParams.get("uddg") ?? href;
+      } else {
+        url = parsed.toString();
+      }
+      const checked = new URL(url);
+      if (checked.protocol !== "https:" && checked.protocol !== "http:") continue;
+      url = checked.toString();
+    } catch {
+      continue;
+    }
+    results.push({
+      title: truncateUtf8(title, 200).text,
+      url: truncateUtf8(url, PUBLIC_WEB_MAX_URL_CHARS).text,
+      snippet: truncateUtf8(snippet, 400).text,
+    });
+  }
+  return results;
+}
+
+/**
+ * Creates a stateless, unprivileged, SSRF-hardened `OperatorToolBinding` providing
+ * `public_web_search` and `public_web_fetch` for `external_phone` sessions.
+ *
+ * Results are always returned as `{ kind: "untrusted", source: "public_web", data }` so
+ * `BrainOperator` fences them inside `<untrusted_data_<nonce> source="public_web">`.
+ */
+export function createPublicWebVerifyBinding(
+  options: PublicWebVerifyOptions = {},
+): OperatorToolBinding {
+  if (options.braveSearchApiKey) {
+    protectText(options.braveSearchApiKey);
+  }
+  const customFetch = options.fetch;
+  const dnsLookup = options.dnsLookup ?? defaultDnsLookup;
+  const maxLookups = options.maxLookupsPerCall ?? PUBLIC_WEB_DEFAULT_MAX_LOOKUPS_PER_CALL;
+  const timeoutMs = options.timeoutMs ?? PUBLIC_WEB_DEFAULT_TIMEOUT_MS;
+  const maxRedirects = options.maxRedirects ?? PUBLIC_WEB_MAX_REDIRECTS;
+  const maxResponseBytes = options.maxResponseBytes ?? PUBLIC_WEB_MAX_RESPONSE_BYTES;
+  const maxExtractedTextBytes =
+    options.maxExtractedTextBytes ?? PUBLIC_WEB_MAX_EXTRACTED_TEXT_BYTES;
+  const allowHttpForTests = options.allowHttpForTests === true;
+
+  let lookupsUsed = 0;
+
+  async function executeIsolatedRequest(
+    url: URL,
+    resolvedIps: readonly string[],
+    headers: Record<string, string>,
+    redirectMode: "manual" | "error",
+    signal: AbortSignal,
+  ): Promise<Response> {
+    if (customFetch) {
+      return customFetch(url.toString(), {
+        method: "GET",
+        credentials: "omit",
+        redirect: redirectMode,
+        cache: "no-store",
+        signal,
+        headers,
+      });
+    }
+    const response = await pinnedNodeFetch(url, resolvedIps, headers, signal);
+    if (
+      redirectMode === "error" &&
+      (response.status === 301 ||
+        response.status === 302 ||
+        response.status === 303 ||
+        response.status === 307 ||
+        response.status === 308)
+    ) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new Error("Unexpected redirect on pinned API request");
+    }
+    return response;
+  }
+
+  async function safeStatelessFetch(
+    initialUrl: string,
+    signal: AbortSignal,
+    fetchOpts: { maxHops?: number; allowedRedirectHostSuffix?: string } = {},
+  ): Promise<
+    | {
+        ok: true;
+        finalUrl: string;
+        status: number;
+        contentType: string;
+        bytes: Uint8Array;
+        truncated: boolean;
+      }
+    | { ok: false; reason: string }
+  > {
+    const hopLimit = fetchOpts.maxHops ?? maxRedirects;
+    let currentUrl = initialUrl;
+    for (let hop = 0; hop <= hopLimit; hop += 1) {
+      const checked = await validatePublicWebUrl(currentUrl, {
+        dnsLookup,
+        allowHttpForTests,
+        verifier: options.verifier,
+        ownerPhoneNumbers: options.ownerPhoneNumbers,
+      });
+      if (!checked.ok) {
+        return { ok: false, reason: checked.reason };
+      }
+      if (hop > 0 && fetchOpts.allowedRedirectHostSuffix) {
+        const host = checked.url.hostname.toLowerCase();
+        const suffix = fetchOpts.allowedRedirectHostSuffix;
+        if (host !== suffix && !host.endsWith(`.${suffix}`)) {
+          return { ok: false, reason: "Blocked off-origin redirect on pinned search endpoint." };
+        }
+      }
+
+      let response: Response;
+      try {
+        response = await executeIsolatedRequest(
+          checked.url,
+          checked.resolvedIps,
+          {
+            Accept: "text/html, text/plain, application/json;q=0.8",
+            "User-Agent": NEUTRAL_USER_AGENT,
+          },
+          "manual",
+          signal,
+        );
+      } catch {
+        return { ok: false, reason: "Public web fetch failed or timed out." };
+      }
+
+      if (
+        response.status === 301 ||
+        response.status === 302 ||
+        response.status === 303 ||
+        response.status === 307 ||
+        response.status === 308
+      ) {
+        await response.body?.cancel().catch(() => undefined);
+        if (hop >= hopLimit) {
+          return { ok: false, reason: `Too many redirects (max ${hopLimit}).` };
+        }
+        const location = response.headers.get("location");
+        if (!location) {
+          return { ok: false, reason: "Redirect response missing Location header." };
+        }
+        try {
+          currentUrl = new URL(location, checked.url).toString();
+        } catch {
+          return { ok: false, reason: "Redirect Location header is not a valid URL." };
+        }
+        continue;
+      }
+
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => undefined);
+        return { ok: false, reason: `Public web request returned HTTP ${response.status}.` };
+      }
+
+      const rawContentType = (response.headers.get("content-type") ?? "text/plain")
+        .split(";")[0]!
+        .trim()
+        .toLowerCase();
+      if (!ALLOWED_CONTENT_TYPES.has(rawContentType)) {
+        await response.body?.cancel().catch(() => undefined);
+        return {
+          ok: false,
+          reason: `Unsupported content type "${rawContentType}" for public web verification.`,
+        };
+      }
+
+      try {
+        const { bytes, truncated } = await readBoundedResponseBytes(
+          response,
+          maxResponseBytes,
+          signal,
+        );
+        return {
+          ok: true,
+          finalUrl: checked.url.toString(),
+          status: response.status,
+          contentType: rawContentType,
+          bytes,
+          truncated,
+        };
+      } catch {
+        return { ok: false, reason: "Public web fetch failed or timed out." };
+      }
+    }
+
+    return { ok: false, reason: `Too many redirects (max ${hopLimit}).` };
+  }
+
+  async function runBraveSearch(
+    query: string,
+    maxResults: number,
+    apiKey: string,
+    signal: AbortSignal,
+  ): Promise<{ backend: "brave"; results: PublicWebSearchResultItem[] } | { denied: string }> {
+    const searchUrl = new URL(BRAVE_SEARCH_ENDPOINT);
+    searchUrl.searchParams.set("q", query);
+    searchUrl.searchParams.set("count", String(maxResults));
+    const checked = await validatePublicWebUrl(searchUrl.toString(), {
+      dnsLookup,
+      allowHttpForTests: false,
+      verifier: options.verifier,
+      ownerPhoneNumbers: options.ownerPhoneNumbers,
+    });
+    if (!checked.ok) return { denied: checked.reason };
+
+    let response: Response;
+    try {
+      response = await executeIsolatedRequest(
+        checked.url,
+        checked.resolvedIps,
+        {
+          Accept: "application/json",
+          "User-Agent": NEUTRAL_USER_AGENT,
+          "X-Subscription-Token": apiKey,
+        },
+        // Never follow redirects when sending a search API subscription key.
+        "error",
+        signal,
+      );
+    } catch {
+      return { denied: "Public web search request failed or timed out." };
+    }
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
+      return { denied: `Public web search returned HTTP ${response.status}.` };
+    }
+
+    let bytes: Uint8Array;
+    try {
+      ({ bytes } = await readBoundedResponseBytes(response, maxResponseBytes, signal));
+    } catch {
+      return { denied: "Public web search request failed or timed out." };
+    }
+
+    try {
+      const parsed = JSON.parse(new TextDecoder("utf-8", { fatal: false }).decode(bytes)) as {
+        web?: { results?: Array<{ title?: unknown; url?: unknown; description?: unknown }> };
+      };
+      const rawItems = Array.isArray(parsed.web?.results) ? parsed.web.results : [];
+      const results: PublicWebSearchResultItem[] = [];
+      for (const item of rawItems) {
+        if (results.length >= maxResults) break;
+        if (typeof item.title !== "string" || typeof item.url !== "string") continue;
+        try {
+          const parsedUrl = new URL(item.url);
+          if (parsedUrl.protocol !== "https:" && parsedUrl.protocol !== "http:") continue;
+        } catch {
+          continue;
+        }
+        results.push({
+          title: truncateUtf8(item.title.trim(), 200).text,
+          url: truncateUtf8(item.url.trim(), PUBLIC_WEB_MAX_URL_CHARS).text,
+          snippet:
+            typeof item.description === "string"
+              ? truncateUtf8(
+                  extractPlainTextFromHtml(item.description).text.replace(/\s+/gu, " ").trim(),
+                  400,
+                ).text
+              : "",
+        });
+      }
+      return { backend: "brave", results };
+    } catch {
+      return { denied: "Public web search returned unreadable JSON." };
+    }
+  }
+
+  async function runDuckDuckGoSearch(
+    query: string,
+    maxResults: number,
+    signal: AbortSignal,
+  ): Promise<{ backend: "duckduckgo"; results: PublicWebSearchResultItem[] } | { denied: string }> {
+    const searchUrl = new URL(DUCKDUCKGO_HTML_ENDPOINT);
+    searchUrl.searchParams.set("q", query);
+    const fetched = await safeStatelessFetch(searchUrl.toString(), signal, {
+      maxHops: 1,
+      allowedRedirectHostSuffix: "duckduckgo.com",
+    });
+    if (!fetched.ok) return { denied: fetched.reason };
+    const html = new TextDecoder("utf-8", { fatal: false }).decode(fetched.bytes);
+    return {
+      backend: "duckduckgo",
+      results: parseDuckDuckGoHtmlResults(html, maxResults),
+    };
+  }
+
+  return {
+    tools: [
+      {
+        name: PUBLIC_WEB_SEARCH_TOOL_NAME,
+        description:
+          "Run a stateless, unprivileged public web search to verify public business info (opening hours, addresses, specs). Never pass personal data, phone numbers, emails, IDs, or passphrases.",
+        inputSchema: publicWebSearchInputSchema,
+        validateRawArguments: true as const,
+      },
+      {
+        name: PUBLIC_WEB_FETCH_TOOL_NAME,
+        description:
+          "Fetch a public HTTPS webpage with zero cookies or authentication and return bounded plain text to verify public facts mid-call. Private networks, local hosts, and personal data in URLs are blocked.",
+        inputSchema: publicWebFetchInputSchema,
+        validateRawArguments: true as const,
+      },
+    ],
+    async invoke(name, rawArgs, call) {
+      if (call.signal?.aborted) {
+        return { kind: "denied", reason: "Public web lookup was aborted." };
+      }
+      if (name !== PUBLIC_WEB_SEARCH_TOOL_NAME && name !== PUBLIC_WEB_FETCH_TOOL_NAME) {
+        return { kind: "denied", reason: `Unknown public web tool "${name}".` };
+      }
+
+      if (lookupsUsed >= maxLookups) {
+        return {
+          kind: "denied",
+          reason: `Public web lookup limit (${maxLookups} per call) reached.`,
+        };
+      }
+      // Consume budget before any network I/O to prevent blind probing/exfiltration retries.
+      lookupsUsed += 1;
+
+      const { signal, cleanup } = createCombinedAbortSignal(timeoutMs, call.signal);
+      try {
+        if (name === PUBLIC_WEB_SEARCH_TOOL_NAME) {
+          const parsed = publicWebSearchInputSchema.safeParse(rawArgs);
+          if (!parsed.success) {
+            return { kind: "denied", reason: "Invalid public_web_search arguments." };
+          }
+          const { query, maxResults = PUBLIC_WEB_MAX_SEARCH_RESULTS } = parsed.data;
+          const exfil = await checkExfiltrationRisk(query, {
+            mode: "query",
+            verifier: options.verifier,
+            ownerPhoneNumbers: options.ownerPhoneNumbers,
+          });
+          if (!exfil.safe) {
+            return { kind: "denied", reason: exfil.reason };
+          }
+
+          if (options.searchBackend) {
+            try {
+              const out = await options.searchBackend(query, maxResults, signal);
+              return {
+                kind: "untrusted",
+                source: PUBLIC_WEB_UNTRUSTED_SOURCE,
+                data: {
+                  query,
+                  backend: out.backend,
+                  results: out.results.slice(0, maxResults).map((item) => ({
+                    title: truncateUtf8(item.title, 200).text,
+                    url: truncateUtf8(item.url, PUBLIC_WEB_MAX_URL_CHARS).text,
+                    snippet: truncateUtf8(item.snippet, 400).text,
+                  })),
+                },
+              };
+            } catch {
+              return { kind: "denied", reason: "Public web search failed." };
+            }
+          }
+
+          const searchResult = options.braveSearchApiKey
+            ? await runBraveSearch(query, maxResults, options.braveSearchApiKey, signal)
+            : await runDuckDuckGoSearch(query, maxResults, signal);
+          if ("denied" in searchResult) {
+            return { kind: "denied", reason: searchResult.denied };
+          }
+          return {
+            kind: "untrusted",
+            source: PUBLIC_WEB_UNTRUSTED_SOURCE,
+            data: {
+              query,
+              backend: searchResult.backend,
+              results: searchResult.results,
+            },
+          };
+        }
+
+        const parsed = publicWebFetchInputSchema.safeParse(rawArgs);
+        if (!parsed.success) {
+          return { kind: "denied", reason: "Invalid public_web_fetch arguments." };
+        }
+        const fetched = await safeStatelessFetch(parsed.data.url, signal);
+        if (!fetched.ok) {
+          return { kind: "denied", reason: fetched.reason };
+        }
+
+        const decodedBody = new TextDecoder("utf-8", { fatal: false }).decode(fetched.bytes);
+        const isHtml =
+          fetched.contentType === "text/html" || fetched.contentType === "application/xhtml+xml";
+        const extracted = isHtml
+          ? extractPlainTextFromHtml(decodedBody)
+          : { text: decodedBody.trim() };
+        const boundedText = truncateUtf8(extracted.text, maxExtractedTextBytes);
+        const boundedTitle = extracted.title ? truncateUtf8(extracted.title, 200).text : undefined;
+
+        return {
+          kind: "untrusted",
+          source: PUBLIC_WEB_UNTRUSTED_SOURCE,
+          data: {
+            url: fetched.finalUrl,
+            status: fetched.status,
+            contentType: fetched.contentType,
+            ...(boundedTitle ? { title: boundedTitle } : {}),
+            text: boundedText.text,
+            truncated: fetched.truncated || boundedText.truncated,
+          },
+        };
+      } finally {
+        cleanup();
+      }
+    },
+  };
+}

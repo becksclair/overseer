@@ -49,7 +49,9 @@ import type {
   WaitingTask,
 } from "@overseer/provider-openai";
 import {
+  DEFAULT_TRUST_TIER,
   GEMINI_CONTROL_LIMITS,
+  REDACTED_PASSPHRASE_MARKER,
   type OPENAI_WEBRTC_DATA_CHANNEL_ID,
   type CommandEnvelope,
   type CoordinatorWorkerReport,
@@ -58,6 +60,7 @@ import {
   type DisplayAsset,
   type GeminiControlClientMessage,
   type GeminiControlServerMessage,
+  type TrustTier,
   type VoiceLocale,
   type VoiceSettings,
 } from "@overseer/protocol";
@@ -159,6 +162,12 @@ import {
   reviewBrainTask,
   type NativeReviewPaths,
 } from "./learning/native-review.ts";
+import type { ExternalPhoneBindOptions } from "./external-phone-policy.ts";
+import {
+  redactLockedPhoneTranscriptSync,
+  shouldExcludePhoneTurnFromHindsight,
+  type PhoneTrustGate,
+} from "./phone-trust-gate.ts";
 import { fitImage } from "./image-fit.ts";
 import type { WorkGraphForegroundTaskInput } from "./work-graph.ts";
 
@@ -719,7 +728,7 @@ export async function fitImageAttachments(
 
 function promptAction(
   dispatch: TaskDispatch,
-  deviceContext: string,
+  deviceContext: string | undefined,
   attachments: Array<{
     filename: string;
     mime: string;
@@ -739,7 +748,7 @@ function promptAction(
         ? dispatch.instruction
         : `${dispatch.instruction}\n\n${background}`,
     ...(background !== undefined && brain && { background }),
-    deviceContext,
+    ...(deviceContext ? { deviceContext } : {}),
     commandId: dispatch.commandId,
     ingestionPolicy: dispatch.ingestionPolicy,
     ...(dispatch.transcriptTail ? { transcriptTail: dispatch.transcriptTail } : {}),
@@ -1341,6 +1350,32 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     { connectionEpoch: number; originEventSequence: number; recoveryIntent?: AndroidCallIntent }
   >();
   const geminiConnections = new Map<string, GeminiConnection>();
+  type RegisteredPhoneTrustSession = {
+    gate: PhoneTrustGate;
+    phoneBindings?: readonly (OperatorToolBinding | undefined)[];
+    allowOwnerEscalation?: boolean;
+  };
+  const phoneTrustSessions = new Map<string, RegisteredPhoneTrustSession>();
+  const phoneTurnQueues = new Map<string, Promise<unknown>>();
+  const sessionTrustTier = (sessionId: string): TrustTier =>
+    phoneTrustSessions.get(sessionId)?.gate.trustTier ?? DEFAULT_TRUST_TIER;
+  const externalPhoneBindOptions = (sessionId: string): ExternalPhoneBindOptions | undefined => {
+    const entry = phoneTrustSessions.get(sessionId);
+    if (!entry) return undefined;
+    const ctx = entry.gate.policyContext(
+      entry.allowOwnerEscalation === true ? { allowOwnerEscalation: true } : undefined,
+    );
+    return {
+      trustTier: ctx.trustTier,
+      authState: ctx.authState,
+      ...(entry.allowOwnerEscalation === true ? { allowOwnerEscalation: true } : {}),
+      currentContext: () =>
+        entry.gate.policyContext(
+          entry.allowOwnerEscalation === true ? { allowOwnerEscalation: true } : undefined,
+        ),
+      ...(entry.phoneBindings ? { phoneBindings: entry.phoneBindings } : {}),
+    };
+  };
   const weatherByLocality = new Map<string, WeatherBrief>();
   const recentWeather = (fix: CallLocality) => {
     const key = weatherKey(fix);
@@ -1877,11 +1912,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (pending) return pending;
     const creation = (async () => {
       const settings = ledger.sessionSettings(sessionId).desired;
+      const trustTier = sessionTrustTier(sessionId);
       const operator = await options.operators.create(
         sessionId,
         generation.threadGeneration,
         operatorModel(settings),
         settings.operator.runtime_mode,
+        trustTier !== "owner" ? { trustTier } : undefined,
       );
       const discard = () =>
         options.operators.discard(operator).catch((error) => options.onError?.(error));
@@ -1915,9 +1952,16 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   const sessionThread = async (sessionId: string): Promise<OperatorContract> => {
     const binding = ledger.operatorBinding(sessionId);
     if (!binding) return createThread(sessionId);
+    if (sessionTrustTier(sessionId) === "external_phone" && binding.agent !== "brain") {
+      throw new Error("external_phone sessions require a Brain operator thread");
+    }
     const cached = sessionOperators.get(sessionId);
     if (cached?.target.threadId === binding.opencodeSessionId) return cached;
-    const operator = await options.operators.bind(targetFromBinding(binding));
+    const target = targetFromBinding(binding);
+    if (sessionTrustTier(sessionId) === "external_phone" && driverOf(target) !== "brain") {
+      throw new Error("external_phone sessions require a Brain operator thread");
+    }
+    const operator = await options.operators.bind(target);
     sessionOperators.set(sessionId, operator);
     return operator;
   };
@@ -2282,10 +2326,19 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         commandId: claimed.commandId,
         reason: desktopLookups[lookup].error,
       };
+    const initialTrustTier = sessionTrustTier(claimed.sessionId);
+    if (!result && initialTrustTier !== "owner" && (lookup || foregroundTools?.lookup)) {
+      result = {
+        kind: "rejected",
+        commandId: claimed.commandId,
+        reason: "Desktop and private owner lookups are blocked in external_phone sessions.",
+      };
+    }
     const native = options.nativeLearning;
     const owner = foregroundTools?.trigger === "user" ? foregroundTools.scope : undefined;
     if (
       !result &&
+      initialTrustTier === "owner" &&
       native &&
       options.procedureDiscovery &&
       owner &&
@@ -2304,7 +2357,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       }
       claimed.learningOwner = owner;
     }
-    if (!result && foregroundTools?.local && foregroundTools.lookup?.kind === "desktop") {
+    if (
+      !result &&
+      initialTrustTier === "owner" &&
+      foregroundTools?.local &&
+      foregroundTools.lookup?.kind === "desktop"
+    ) {
       const { scope, local, isCurrent, lookup: desktop } = foregroundTools;
       // The operator's own checks for this lookup, without its acceptance of the prompt.
       const current = () =>
@@ -2333,7 +2391,19 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     let accepted = false;
     const admission = foregroundTools && Promise.withResolvers<boolean>();
     try {
-      if (operator && lookup && isVisualTask(claimed) && !allowsWindowObservation(operator.target))
+      const effectiveTrustTier = sessionTrustTier(claimed.sessionId);
+      if (operator && lookup && effectiveTrustTier === "external_phone") {
+        result = {
+          kind: "rejected",
+          commandId: claimed.commandId,
+          reason: "Desktop and private owner lookups are blocked in external_phone sessions.",
+        };
+      } else if (
+        operator &&
+        lookup &&
+        isVisualTask(claimed) &&
+        !allowsWindowObservation(operator.target)
+      )
         result = {
           kind: "rejected",
           commandId: claimed.commandId,
@@ -2343,6 +2413,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       // one carrying attachments, a transcript tail or text other than what she submitted.
       if (
         operator &&
+        !result &&
+        effectiveTrustTier === "owner" &&
         foregroundTools?.trigger === "user" &&
         background === undefined &&
         !attachments!.length &&
@@ -2373,17 +2445,20 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         if (!canStillSend(claimed, operator))
           result = { ...NOT_SENT, commandId: claimed.commandId };
         else {
+          // Re-sample trust tier after async prep (effort choice / attachment fit) to eliminate TOCTOU.
+          const currentTrustTier = sessionTrustTier(claimed.sessionId);
+          const currentPhoneTrust = externalPhoneBindOptions(claimed.sessionId);
           // From here on a Cancel waits for T3's answer, then interrupts the thread.
           answered = slot.beginSend(claimed);
           const baseAction = promptAction(
             claimed,
-            deviceContext(claimed.sessionId, operator),
+            currentTrustTier === "owner" ? deviceContext(claimed.sessionId, operator) : undefined,
             preparedAttachments,
-            background,
+            currentTrustTier === "owner" ? background : undefined,
             driverOf(operator.target) === "brain",
           );
           const pluginDeltaCue =
-            driverOf(operator.target) === "brain" && foregroundTools
+            driverOf(operator.target) === "brain" && foregroundTools && currentTrustTier === "owner"
               ? options.brainSubagents?.consumePluginDeltaCue(
                   `${claimed.sessionId}/${foregroundTools.scope.threadGeneration}`,
                 )
@@ -2399,7 +2474,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 : foregroundTools.trigger
               : undefined;
             const allowVoicePlugins = Boolean(
-              foregroundTools?.allowVoicePlugins && !attachments!.length,
+              currentTrustTier === "owner" &&
+              foregroundTools?.allowVoicePlugins &&
+              !attachments!.length,
             );
             claimed.foregroundToolsVoiceOnly =
               allowVoicePlugins && effectiveTrigger === "read-only";
@@ -2417,10 +2494,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   !claimed.cancelledBy &&
                   !claimed.foregroundToolsClosed &&
                   (foregroundTools.isCurrent?.() ?? true),
-                callWeather,
-                foregroundTools.lookup,
+                currentTrustTier === "owner" ? callWeather : undefined,
+                currentTrustTier === "owner" ? foregroundTools.lookup : undefined,
                 false,
                 allowVoicePlugins,
+                currentPhoneTrust,
               );
             // A correction of a completed file change has only file tools.
             // Its independent Finder check replaces the window observation.
@@ -2430,7 +2508,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               spokenDesktop.run.fileScope?.correcting
                 ? "desktop_list_folder"
                 : lookup && desktopLookups[lookup].name;
-            if (lookup && !tools?.tools.some((tool) => tool.name === requiredTool)) {
+            if (currentTrustTier === "external_phone" && driverOf(operator.target) !== "brain") {
+              result = {
+                kind: "rejected",
+                commandId: claimed.commandId,
+                reason: "external_phone dispatches cannot run on non-Brain operators",
+              };
+            } else if (lookup && !tools?.tools.some((tool) => tool.name === requiredTool)) {
               result = {
                 kind: "rejected",
                 commandId: claimed.commandId,
@@ -2439,10 +2523,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             } else {
               const effort = taskEffort(claimed, operator);
               result =
-                tools || effort
+                tools || effort || currentTrustTier === "external_phone"
                   ? await operator.dispatch(action, {
                       ...(tools ? { tools: withToolDiagnostics(tools, claimed) } : {}),
                       ...(effort ? { effort } : {}),
+                      ...(currentTrustTier === "external_phone"
+                        ? { trustTier: "external_phone" as const }
+                        : {}),
                     })
                   : await operator.dispatch(action);
             }
@@ -2799,9 +2886,28 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       let result: OperatorResult;
       try {
         const effort = taskEffort(task, operator);
-        result = effort
-          ? await operator.dispatch(action, { effort })
-          : await operator.dispatch(action);
+        const followupTrustTier = sessionTrustTier(task.sessionId);
+        if (followupTrustTier === "external_phone" && driverOf(operator.target) !== "brain") {
+          result = {
+            kind: "rejected",
+            commandId: action.commandId,
+            reason: "external_phone dispatches cannot run on non-Brain operators",
+          };
+        } else {
+          const safeAction: Extract<OperatorAction, { kind: "prompt" }> =
+            followupTrustTier === "external_phone"
+              ? { ...action, deviceContext: undefined, background: undefined }
+              : action;
+          result =
+            effort || followupTrustTier === "external_phone"
+              ? await operator.dispatch(safeAction, {
+                  ...(effort ? { effort } : {}),
+                  ...(followupTrustTier === "external_phone"
+                    ? { trustTier: "external_phone" as const }
+                    : {}),
+                })
+              : await operator.dispatch(safeAction);
+        }
       } catch {
         result = {
           kind: "indeterminate",
@@ -2914,10 +3020,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           result = { ...NOT_SENT, commandId: claimed.steerId };
         } else {
           // A steer can start a turn too, so nothing interrupts the thread before T3 answers it.
+          const steerOwner = sessionTrustTier(claimed.sessionId) === "owner";
           result = await dispatchFollowup(operator, currentTask, {
             kind: "prompt",
             text: claimed.instruction,
-            deviceContext: deviceContext(claimed.sessionId, operator),
+            ...(steerOwner ? { deviceContext: deviceContext(claimed.sessionId, operator) } : {}),
             commandId: claimed.steerId,
             ingestionPolicy: currentTask.ingestionPolicy,
             delivery: "steer",
@@ -3348,6 +3455,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     : undefined;
 
   function desktopOwner(sessionId: string, providerSessionId: string) {
+    if (sessionTrustTier(sessionId) !== "owner") return;
     const c = openAiConnections.get(sessionId);
     if (
       !c ||
@@ -3715,7 +3823,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         const key = `${event.source}:${event.subjectId || event.title || event.kind}`;
         let queuedOnCall = false;
         for (const [voiceSessionId, conn] of openAiConnections) {
-          if (conn.state !== "ready") continue;
+          if (conn.state !== "ready" || sessionTrustTier(voiceSessionId) !== "owner") continue;
           if (
             options.openAiRealtime?.enqueueIdleNudge?.({
               voiceSessionId,
@@ -3734,7 +3842,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         // What the event is about, so a newer update replaces one not yet heard.
         const key = `${event.source}:${event.subjectId || event.title || event.kind}`;
         for (const [voiceSessionId, conn] of openAiConnections) {
-          if (conn.state !== "ready") continue;
+          if (conn.state !== "ready" || sessionTrustTier(voiceSessionId) !== "owner") continue;
           options.openAiRealtime?.noteWatch?.({
             voiceSessionId,
             providerSessionId: conn.providerSessionId,
@@ -3966,6 +4074,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       camera: options.camera,
       cameraAffect: options.cameraAffect,
       canStartCamera: (sessionId, owner) => {
+        if (sessionTrustTier(sessionId) !== "owner") return false;
         const voice = openAiConnections.get(sessionId);
         return voice?.state === "ready" && voice.owner === owner;
       },
@@ -3974,12 +4083,20 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       ...(btwCoordinator && btwConfig
         ? {
             btw: {
-              ask: (request: { sessionId: string; question: string; requestId: string }) =>
-                btwCoordinator.ask({
+              ask: (request: { sessionId: string; question: string; requestId: string }) => {
+                if (sessionTrustTier(request.sessionId) !== "owner") {
+                  return {
+                    ok: false as const,
+                    requestId: request.requestId,
+                    reason: "Side questions are unavailable in external phone sessions.",
+                  };
+                }
+                return btwCoordinator.ask({
                   ...request,
                   model: btwConfig.model,
                   getContextSnapshot: () => btwContextSnapshot(request.sessionId),
-                }),
+                });
+              },
               cancel: (request: { sessionId: string; requestId?: string }) => ({
                 cancelled: btwCoordinator.cancel(request.sessionId, request.requestId),
               }),
@@ -4094,18 +4211,22 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               drained: drained.promise,
             };
             creatingOpenAiCalls.set(sessionId, creation);
-            const prefetch = intent?.localityRequest;
-            const lookup =
-              prefetch?.epoch === connectionEpoch
+            const isOwnerSession = sessionTrustTier(sessionId) === "owner";
+            const prefetch = isOwnerSession ? intent?.localityRequest : undefined;
+            const lookup = isOwnerSession
+              ? prefetch?.epoch === connectionEpoch
                 ? prefetch
-                : requestLocality(sessionId, connectionEpoch);
+                : requestLocality(sessionId, connectionEpoch)
+              : { ready: undefined, result: Promise.resolve(undefined) };
             const surroundings: CallSurroundings = { location: lookup.ready };
-            if (lookup.ready && options.backgroundChecksEnabled !== false)
+            if (isOwnerSession && lookup.ready && options.backgroundChecksEnabled !== false)
               surroundings.weather = recentWeather(lookup.ready);
             try {
               // Freeze consent and the transcript boundary before the sideband can record speech.
+              // Never start owner Hindsight live capture for an external_phone session.
               const capture =
                 toolContext &&
+                isOwnerSession &&
                 !intent?.recovering &&
                 !openAiConnections.get(sessionId)?.pendingMediaReplacement
                   ? options.hindsight?.beginLiveCapture(sessionId)
@@ -4123,6 +4244,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                     onOrdinaryDialogue({ providerSessionId, userStartMs, assistantStartMs }) {
                       if (
                         closing ||
+                        sessionTrustTier(sessionId) !== "owner" ||
                         !connection?.capture ||
                         openAiConnections.get(sessionId) !== connection ||
                         connection.providerSessionId !== providerSessionId ||
@@ -4141,7 +4263,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 voiceSessionId: sessionId,
                 sessionChannel: resolvedSessionChannel,
                 sdp,
-                ...(callDevice && { callDevice }),
+                ...(isOwnerSession && callDevice && { callDevice }),
                 ...(intent || openAiConnections.get(sessionId)?.voiceCallId
                   ? { isMediaReconnect: intent?.recovering === true }
                   : {}),
@@ -4160,7 +4282,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                     { fallbackToDefault: true },
                   );
                   return {
-                    effectiveLiveInstructions: `${persona.raw.live}\n\n${contracts.openAiLiveCallRules}${desktopAccess?.mode(toolContext) ? `\n\n${contracts.openAiLiveDesktopRules}` : ""}\n\n${contracts.spokenFarewellRule}\n\n${localDeviceContext(service.conversationDeviceContext(sessionId, undefined, callDevice), surroundings, locale)}`,
+                    effectiveLiveInstructions: isOwnerSession
+                      ? `${persona.raw.live}\n\n${contracts.openAiLiveCallRules}${desktopAccess?.mode(toolContext) ? `\n\n${contracts.openAiLiveDesktopRules}` : ""}\n\n${contracts.spokenFarewellRule}\n\n${localDeviceContext(service.conversationDeviceContext(sessionId, undefined, callDevice), surroundings, locale)}`
+                      : `${persona.raw.live}\n\n${contracts.openAiLiveCallRules}\n\n${contracts.spokenFarewellRule}`,
                     assistantName: persona.id === "base" ? "Overseer" : persona.displayName,
                     voice,
                     language: locale,
@@ -4198,9 +4322,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               openAiConnections.set(sessionId, connection);
               if (resolvedSessionChannel === "phone_call") phoneCallSessions.add(sessionId);
               else phoneCallSessions.delete(sessionId);
-              void enrichCall(sessionId, connection, surroundings, lookup.result).catch(
-                (error: unknown) => options.onError?.(error),
-              );
+              if (sessionTrustTier(sessionId) === "owner") {
+                void enrichCall(sessionId, connection, surroundings, lookup.result).catch(
+                  (error: unknown) => options.onError?.(error),
+                );
+              }
               return { answerSdp: call.answerSdp };
             } catch (error) {
               if (
@@ -4291,6 +4417,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         : undefined,
       setAnalysisMode: options.openAiRealtime?.setAnalysisMode
         ? ({ sessionId, connectionEpoch, active, forget }) => {
+            if (sessionTrustTier(sessionId) !== "owner") {
+              return { active: false };
+            }
             ledger.assertCurrentConnection(sessionId, "openai", connectionEpoch);
             const connection = openAiConnections.get(sessionId);
             if (!connection || connection.state !== "ready")
@@ -4432,7 +4561,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   const unsubscribePlugins = options.plugins?.onChange((snapshot, brief) => {
     service.broadcastPluginsChanged(snapshot.fingerprint);
     for (const [voiceSessionId, connection] of openAiConnections) {
-      if (connection.state !== "ready") continue;
+      if (connection.state !== "ready" || sessionTrustTier(voiceSessionId) !== "owner") continue;
       if (!isPhoneCallSessionId(voiceSessionId)) {
         options.openAiRealtime?.noteWatch?.({
           voiceSessionId,
@@ -4445,7 +4574,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       void options
         .plugins!.enabledVoiceBrief({ session: { isPhoneCallSession: true } })
         .then(({ brief: phoneCallBrief }) => {
-          if (openAiConnections.get(voiceSessionId) !== connection || connection.state !== "ready")
+          if (
+            openAiConnections.get(voiceSessionId) !== connection ||
+            connection.state !== "ready" ||
+            sessionTrustTier(voiceSessionId) !== "owner"
+          )
             return;
           options.openAiRealtime?.noteWatch?.({
             voiceSessionId,
@@ -4697,11 +4830,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       if (!isActive(task) || task.state === "indeterminate") return true;
       if (task.cancelledBy || !canStillSend(task, operator)) return otherWorkRemains();
       // This starts a turn too, so a Cancel waits for its answer, then interrupts the thread.
+      const sendBackOwner = sessionTrustTier(task.sessionId) === "owner";
       result = await dispatchFollowup(operator, task, {
         kind: "prompt",
         commandId,
         text: SEND_BACK[kind].prompt,
-        deviceContext: deviceContext(task.sessionId, operator),
+        ...(sendBackOwner ? { deviceContext: deviceContext(task.sessionId, operator) } : {}),
         ingestionPolicy: task.ingestionPolicy,
         delivery: "queue",
       });
@@ -5543,6 +5677,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   };
 
   const prepareContext = async (call: FunctionCall, connectionEpoch: number) => {
+    if (sessionTrustTier(call.voiceSessionId) !== "owner") return;
     const initialConversation = call.instruction?.trim();
     if (!initialConversation) return;
     if (
@@ -5757,6 +5892,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     surroundings: CallSurroundings,
     lookup: Promise<CallLocality | undefined>,
   ) {
+    if (sessionTrustTier(sessionId) !== "owner") return;
     await Promise.all([
       enrichLocalityAndWeather(sessionId, connection, surroundings, lookup).catch(
         (error: unknown) => options.onError?.(error),
@@ -5862,7 +5998,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
 
   const handleOpenAiFunctionCall = async (call: FunctionCall): Promise<void> => {
     const connection = assertOpenAiCall(call);
+    const phoneEntry = phoneTrustSessions.get(call.voiceSessionId);
+    const externalPhoneSession = sessionTrustTier(call.voiceSessionId) === "external_phone";
+    const ownerLockedPhone = phoneEntry?.gate.authState === "owner_locked";
     if (call.name === "prepare_context") {
+      if (externalPhoneSession) return;
       void prepareContext(call, connection.connectionEpoch);
       return;
     }
@@ -5891,6 +6031,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       return;
     }
     if (call.name === "submit_task_draft") {
+      if (externalPhoneSession) {
+        throw new Error("Task drafts are blocked in external_phone sessions");
+      }
       if (!call.draft || call.draft.requestId.length === 0)
         throw new Error("Task draft is missing");
       const task = slot.task;
@@ -5935,7 +6078,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       return;
     }
     if (call.name === "steer_operator") {
+      if (ownerLockedPhone) {
+        throw new Error("Operator steering is blocked while owner phone authentication is locked");
+      }
       if (!call.instruction) throw new Error("Steering instruction is missing");
+      const sanitizedInstruction = phoneEntry
+        ? await phoneEntry.gate.sanitizeTranscript(call.instruction)
+        : call.instruction;
       const duplicate = ledger.delegationSteerForProviderCall(
         call.voiceSessionId,
         call.providerSessionId,
@@ -5946,9 +6095,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       if (!task || task.state !== "active" || task.sessionId !== call.voiceSessionId)
         throw new Error("No matching active task to steer");
       // What she says while the operator waits on a question is her answer to it.
-      const waiting = openQuestion(task);
+      const waiting = externalPhoneSession ? undefined : openQuestion(task);
       if (waiting) {
-        const said = call.instruction;
+        const said = sanitizedInstruction;
         const picks = options.pickAnswers
           ? await options.pickAnswers({
               questions: waiting.questions.map((asked) => ({
@@ -6017,13 +6166,24 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         providerSessionId: call.providerSessionId,
         providerCallId: call.providerCallId,
         connectionEpoch: connection.connectionEpoch,
-        instruction: call.instruction,
+        instruction: sanitizedInstruction,
       });
       if (committed.duplicate) return;
       await dispatchSteer(committed.steer, true);
       return;
     }
     if (call.name === "queue_operator_task") {
+      if (externalPhoneSession) {
+        await delivered("not_queued", () =>
+          options.openAiRealtime!.sendFunctionOutput({
+            voiceSessionId: call.voiceSessionId,
+            providerSessionId: call.providerSessionId,
+            providerCallId: call.providerCallId,
+            output: { status: "not_queued" },
+          }),
+        );
+        return;
+      }
       // Her yes holds the request it was judged against, only while that offer is open.
       const offer = call.offerId === connection.offer?.id ? connection.offer : undefined;
       if (offer) {
@@ -6076,7 +6236,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       );
       return;
     }
+    if (ownerLockedPhone) {
+      throw new Error("Operator delegation is blocked while owner phone authentication is locked");
+    }
     if (!call.instruction) throw new Error("Delegation instruction is missing");
+    const sanitizedDelegateInstruction = phoneEntry
+      ? await phoneEntry.gate.sanitizeTranscript(call.instruction)
+      : call.instruction;
     // A new request replaces whatever was offered to be held, or is still being offered.
     endOffer(connection);
     const voiceSessionId = call.voiceSessionId;
@@ -6099,11 +6265,17 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       commandId,
       taskId: delegatedTaskId,
       source: "openai",
-      ingestionPolicy: "eligible",
+      ingestionPolicy:
+        externalPhoneSession || sanitizedDelegateInstruction.includes(REDACTED_PASSPHRASE_MARKER)
+          ? "exclude"
+          : "eligible",
       createdAt: new Date().toISOString(),
       type: "TaskSteer",
-      // The operator gets her words plus the recent conversation they refer to.
-      payload: { instruction: call.instruction, includeTranscriptTail: true },
+      // The operator gets her words plus the recent conversation they refer to (never in external_phone).
+      payload: {
+        instruction: sanitizedDelegateInstruction,
+        includeTranscriptTail: !externalPhoneSession,
+      },
     };
     ledger.commitCommand(command, decide, service.publish, {
       delegationId,
@@ -6118,17 +6290,123 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     // The background goes only to the operator: the task stays her words, which the turn and
     // reply judges and the task title read.
     await dispatchPending(pending, {
-      background: backgroundFor(call.voiceSessionId),
+      background: externalPhoneSession ? undefined : backgroundFor(call.voiceSessionId),
       foregroundTools:
         toolContext && isCurrentCall()
           ? {
               scope: { ...toolContext, taskId: delegatedTaskId, dispatchId: commandId },
               trigger: "read-only",
-              allowVoicePlugins: true,
+              allowVoicePlugins: !externalPhoneSession,
               isCurrent: isCurrentCall,
             }
           : undefined,
     });
+  };
+
+  const commitVoiceTurn = (
+    turn: {
+      voiceSessionId: string;
+      providerSessionId: string;
+      role: "user" | "assistant";
+      text: string;
+      startMs: number;
+      visual?: boolean;
+      analysis?: boolean;
+    },
+    optionsOverride?: {
+      preSanitized?: boolean;
+      capturedEntry?: RegisteredPhoneTrustSession;
+      forceExclude?: boolean;
+    },
+  ) => {
+    const preSanitized = optionsOverride?.preSanitized === true;
+    const turnId = voiceTurnId(turn.providerSessionId, turn.role, turn.startMs);
+    const phoneEntry =
+      optionsOverride?.capturedEntry ?? phoneTrustSessions.get(turn.voiceSessionId);
+    const text =
+      !preSanitized && phoneEntry
+        ? redactLockedPhoneTranscriptSync(turn.text, phoneEntry.gate.authState)
+        : turn.text;
+    const mustExclude =
+      Boolean(turn.visual || turn.analysis || optionsOverride?.forceExclude) ||
+      text.includes(REDACTED_PASSPHRASE_MARKER) ||
+      (phoneEntry !== undefined &&
+        shouldExcludePhoneTurnFromHindsight(
+          phoneEntry.gate.trustTier,
+          phoneEntry.gate.authState,
+          text,
+        ));
+    if (ledger.hasEvent(turnId)) {
+      if (mustExclude) {
+        ledger.setEventIngestionPolicy(turnId, "exclude");
+      } else if (typeof turn.visual === "boolean") {
+        ledger.setEventIngestionPolicy(turnId, turn.visual ? "exclude" : "eligible");
+      }
+      return;
+    }
+    const connection = openAiConnections.get(turn.voiceSessionId);
+    if (!connection || connection.providerSessionId !== turn.providerSessionId) return;
+    ledger.appendEvent(
+      turn.voiceSessionId,
+      connection.connectionEpoch,
+      {
+        eventId: turnId,
+        source: "openai",
+        ingestionPolicy: mustExclude ? "exclude" : "eligible",
+        type: turn.role === "user" ? "UserTurnFinal" : "AssistantTurnFinal",
+        payload: { turnId, text },
+      },
+      service.publish,
+    );
+    // The offer to hold a request is answered in her next turns, or not at all.
+    if (
+      turn.role === "user" &&
+      connection.offer &&
+      !isOfferBackchannel(text) &&
+      ++connection.offer.userTurns > 2
+    )
+      endOffer(connection);
+  };
+
+  /** Serializes phone transcript scrubbing across sync `recordVoiceTurn` and async `recordPhoneTurn`. */
+  const enqueueSanitizedPhoneTurn = (turn: {
+    voiceSessionId: string;
+    providerSessionId: string;
+    role: "user" | "assistant";
+    text: string;
+    startMs: number;
+    visual?: boolean;
+    analysis?: boolean;
+  }): Promise<void> => {
+    // Snapshot the gate and locked state synchronously at enqueue time so unregister or unlock
+    // races before the async callback runs can NEVER leak raw passphrases or mark them eligible.
+    const capturedEntry = phoneTrustSessions.get(turn.voiceSessionId);
+    const lockedAtEnqueue = capturedEntry?.gate.authState === "owner_locked";
+    const externalAtEnqueue = capturedEntry?.gate.trustTier !== "owner";
+    const prior = phoneTurnQueues.get(turn.voiceSessionId) ?? Promise.resolve();
+    const next = prior.then(async () => {
+      let sanitizedText: string;
+      if (turn.text.trim().length === 0) {
+        sanitizedText = "";
+      } else if (lockedAtEnqueue || !capturedEntry) {
+        sanitizedText = REDACTED_PASSPHRASE_MARKER;
+      } else {
+        sanitizedText = await capturedEntry.gate.sanitizeTranscript(turn.text);
+      }
+      commitVoiceTurn(
+        { ...turn, text: sanitizedText },
+        {
+          preSanitized: true,
+          capturedEntry,
+          forceExclude: lockedAtEnqueue || externalAtEnqueue || !capturedEntry,
+        },
+      );
+    });
+    const tracked = next.catch((error: unknown) => {
+      options.onError?.(error);
+    });
+    phoneTurnQueues.set(turn.voiceSessionId, tracked);
+    return next;
   };
 
   return {
@@ -6143,7 +6421,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       return ledger.voiceUpdateProjection(input);
     },
     /** The instruction of the task running for a voice session, if one is. */
-    bindDaemonTools: service.bindDaemonTools,
+    bindDaemonTools(sessionId: string, dispatchId: string, trigger: DaemonToolTrigger) {
+      return service.bindDaemonTools(sessionId, dispatchId, trigger, sessionTrustTier(sessionId));
+    },
     activeTaskInstruction(sessionId: string): string | undefined {
       const task = slot.task;
       if (task?.state !== "active" || task.sessionId !== sessionId) return undefined;
@@ -6252,6 +6532,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     },
     /** Lifecycle sync when Analysis Mode enters or exits via voice phrase or UI toggle. */
     recordVoiceAnalysisMode(change: LiveAnalysisModeChange) {
+      if (sessionTrustTier(change.voiceSessionId) !== "owner") return;
       const connection = openAiConnections.get(change.voiceSessionId);
       if (!connection || connection.providerSessionId !== change.providerSessionId) return;
       const eventId = `analysis:${change.providerSessionId}:${change.eventId}`;
@@ -6286,9 +6567,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     },
     /** Route a spoken Analysis Mode question to the session's ephemeral Analysis Brain. */
     async handleAnalysisQuestion(question: LiveAnalysisQuestion): Promise<string | undefined> {
+      const sessionId = question.voiceSessionId;
+      if (sessionTrustTier(sessionId) !== "owner") {
+        return "Analysis mode is unavailable in external phone sessions.";
+      }
       const cfg = options.analysisMode;
       if (!cfg || !analysisCoordinator) return "Analysis brain is not configured on this daemon.";
-      const sessionId = question.voiceSessionId;
       const connection = openAiConnections.get(sessionId);
       if (!connection || connection.providerSessionId !== question.providerSessionId)
         return "No active call found for this session.";
@@ -6309,6 +6593,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           undefined,
           undefined,
           true,
+          false,
+          externalPhoneBindOptions(sessionId),
         );
       };
 
@@ -6444,6 +6730,42 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       });
       return answer.ok ? answer.text : answer.reason;
     },
+    /** Attach a per-call PhoneTrustGate to a voice session so routing, scrubbing, and sandboxing enforce its state. */
+    registerPhoneTrustGate(
+      sessionId: string,
+      gate: PhoneTrustGate,
+      config?: {
+        phoneBindings?: readonly (OperatorToolBinding | undefined)[];
+        allowOwnerEscalation?: boolean;
+      },
+    ) {
+      phoneTrustSessions.set(sessionId, {
+        gate,
+        ...(config?.phoneBindings ? { phoneBindings: config.phoneBindings } : {}),
+        ...(config?.allowOwnerEscalation === true ? { allowOwnerEscalation: true } : {}),
+      });
+    },
+    unregisterPhoneTrustGate(sessionId: string) {
+      phoneTrustSessions.delete(sessionId);
+      phoneTurnQueues.delete(sessionId);
+    },
+    sessionTrustTier,
+    /** Async phone-turn transcript recording that scrubs any passphrase material before persistence/publish. */
+    async recordPhoneTurn(turn: {
+      voiceSessionId: string;
+      providerSessionId: string;
+      role: "user" | "assistant";
+      text: string;
+      startMs: number;
+      visual?: boolean;
+      analysis?: boolean;
+    }) {
+      if (phoneTrustSessions.has(turn.voiceSessionId)) {
+        await enqueueSanitizedPhoneTurn(turn);
+        return;
+      }
+      commitVoiceTurn(turn);
+    },
     /** Record a finished spoken turn of an OpenAI call; this is the session's transcript. */
     recordVoiceTurn(turn: {
       voiceSessionId: string;
@@ -6454,37 +6776,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       visual?: boolean;
       analysis?: boolean;
     }) {
-      const turnId = voiceTurnId(turn.providerSessionId, turn.role, turn.startMs);
-      if (ledger.hasEvent(turnId)) {
-        if (turn.analysis) {
-          ledger.setEventIngestionPolicy(turnId, "exclude");
-        } else if (typeof turn.visual === "boolean") {
-          ledger.setEventIngestionPolicy(turnId, turn.visual ? "exclude" : "eligible");
-        }
+      // Never write unscrubbed text for any registered phone session (both user & assistant turns).
+      if (phoneTrustSessions.has(turn.voiceSessionId)) {
+        void enqueueSanitizedPhoneTurn(turn);
         return;
       }
-      const connection = openAiConnections.get(turn.voiceSessionId);
-      if (!connection || connection.providerSessionId !== turn.providerSessionId) return;
-      ledger.appendEvent(
-        turn.voiceSessionId,
-        connection.connectionEpoch,
-        {
-          eventId: turnId,
-          source: "openai",
-          ingestionPolicy: turn.visual || turn.analysis ? "exclude" : "eligible",
-          type: turn.role === "user" ? "UserTurnFinal" : "AssistantTurnFinal",
-          payload: { turnId, text: turn.text },
-        },
-        service.publish,
-      );
-      // The offer to hold a request is answered in her next turns, or not at all.
-      if (
-        turn.role === "user" &&
-        connection.offer &&
-        !isOfferBackchannel(turn.text) &&
-        ++connection.offer.userTurns > 2
-      )
-        endOffer(connection);
+      commitVoiceTurn(turn);
     },
     desktopMode,
     /** What the running Mac request is waiting for the caller to decide. */
@@ -6499,6 +6796,15 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     handleDesktopRequest: (question: VisualQuestion) => spokenDesktopRequest(question, false),
     /** A local Mac request stays with the foreground operator. Phone snapshots stay phone-scoped. */
     async handleVisualQuestion(question: VisualQuestion): Promise<void> {
+      if (sessionTrustTier(question.voiceSessionId) !== "owner") {
+        options.openAiRealtime?.deliverVisualAnswer?.({
+          voiceSessionId: question.voiceSessionId,
+          providerSessionId: question.providerSessionId,
+          turnId: question.turnId,
+          summary: "Visual inspection is unavailable in external phone sessions.",
+        });
+        return;
+      }
       if (question.desktopMode && !question.androidScreen)
         return spokenDesktopRequest(question, true);
       const deliver = (summary: string) => {
@@ -6766,6 +7072,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       openAiConnections.clear();
       androidCallIntents.clear();
       geminiConnections.clear();
+      phoneTrustSessions.clear();
+      phoneTurnQueues.clear();
       await service.close();
       if (ownsLedger) ledger.close();
     },
