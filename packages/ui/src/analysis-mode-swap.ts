@@ -104,7 +104,7 @@ export function createAnalysisModeSwapQueue(
       activeController = undefined;
     },
     isSwapping() {
-      return activeController !== undefined;
+      return activeController !== undefined || pending !== undefined;
     },
     async idle() {
       for (;;) {

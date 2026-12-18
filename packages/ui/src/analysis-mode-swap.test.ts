@@ -82,8 +82,10 @@ test("reset cancels active swap, suppresses its error, and still drains a fresh 
   queue.reset();
   // Schedule gen 1 for the new call BEFORE the old aborted swap finishes unwinding.
   queue.schedule("enter", 1);
+  expect(queue.isSwapping()).toBe(true);
   releaseOld();
   await queue.idle();
+  expect(queue.isSwapping()).toBe(false);
 
   expect(errors).toEqual([]);
   expect(completed).toEqual([{ mode: "enter", generation: 1 }]);

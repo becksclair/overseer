@@ -24,7 +24,12 @@ import {
   type BtwBrainFactory,
   type BtwContextSnapshot,
 } from "./btw-mode.ts";
-import { buildAnalysisLocalClock, type AnalysisSessionStateSnapshot } from "./analysis-tools.ts";
+import {
+  buildAnalysisLocalClock,
+  formatAnalysisCost,
+  formatAnalysisDuration,
+  type AnalysisSessionStateSnapshot,
+} from "./analysis-tools.ts";
 import {
   createRuntimePhoneLineLiveEndpoint,
   type ActivePhoneCallRuntimeRecord,
@@ -1589,10 +1594,29 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   };
 
   const tryReentry = (input: Parameters<typeof service.tryAutomaticLateOutcomeReentry>[0]) => {
+    // Never inject background task outcomes into an active Analysis Mode / bare Dolores session.
+    if (
+      options.openAiRealtime?.isAnalysisMode?.(input.voiceSessionId) === true ||
+      analysisCoordinator?.isActive(input.voiceSessionId) === true
+    )
+      return;
     try {
       service.tryAutomaticLateOutcomeReentry(input);
     } catch (error) {
       options.onError?.(error);
+    }
+  };
+
+  const drainHiddenLateOutcomesForActiveCall = (sessionId: string, connectionEpoch: number) => {
+    for (const candidate of ledger.hiddenLateOutcomeReentries(sessionId)) {
+      const closedCall = closedOpenAiCalls.get(candidate.providerSessionId);
+      if (!closedCall) continue;
+      const { providerSessionId: _providerSessionId, ...rest } = candidate;
+      tryReentry({
+        ...rest,
+        voiceSessionId: sessionId,
+        connectionEpoch,
+      });
     }
   };
 
@@ -4663,6 +4687,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   clearAutoPhoneTrustGate(sessionId);
                 }
               }
+              if (analysisSwap === "exit") {
+                drainHiddenLateOutcomesForActiveCall(sessionId, owner.connectionEpoch);
+              }
               if (sessionTrustTier(sessionId) === "owner" && lookup) {
                 void enrichCall(sessionId, connection, surroundings, lookup.result).catch(
                   (error: unknown) => options.onError?.(error),
@@ -4733,6 +4760,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               // even though there is no previous provider connection in memory.
               intent.recovering = true;
             }
+            let swapHangupError: unknown;
             if (ownsTarget && creation) {
               const wasSwap = creation.analysisSwap !== undefined;
               if (!reason && !creation.ended) {
@@ -4740,14 +4768,19 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 if (connection) connection.pendingMediaReplacement = false;
                 if (!wasSwap) settleOnHangup(sessionId);
               }
-              if (creation.retryHangup) await creation.retryHangup();
-              else {
-                creation.abort.abort();
-                if (reason || wasSwap) {
-                  await creation.drained;
-                  if (creatingOpenAiCalls.get(sessionId)?.retryHangup)
-                    throw new Error("Provider hangup is unconfirmed");
+              try {
+                if (creation.retryHangup) await creation.retryHangup();
+                else {
+                  creation.abort.abort();
+                  if (reason || wasSwap) {
+                    await creation.drained;
+                    if (creatingOpenAiCalls.get(sessionId)?.retryHangup)
+                      throw new Error("Provider hangup is unconfirmed");
+                  }
                 }
+              } catch (error) {
+                if (wasSwap && !reason) swapHangupError = error;
+                else throw error;
               }
               if (reason && creation.ended)
                 throw new Error("Voice call ended during media recovery");
@@ -4756,17 +4789,18 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             const activeConnection = openAiConnections.get(sessionId);
             if (!ownsTarget || !activeConnection) {
               if (endingIntent || (!reason && creation?.analysisSwap)) settleOnHangup(sessionId);
+              if (swapHangupError) throw swapHangupError;
               return { closed: false };
             }
             if (activeConnection.connectionEpoch !== epoch)
               throw new Error("OpenAI call does not match the current control connection");
-            return {
-              closed: closeOpenAiConnection(
-                sessionId,
-                activeConnection,
-                reason === "media-recovery",
-              ),
-            };
+            const closed = closeOpenAiConnection(
+              sessionId,
+              activeConnection,
+              reason === "media-recovery",
+            );
+            if (swapHangupError) throw swapHangupError;
+            return { closed };
           }
         : undefined,
       setAnalysisMode: options.openAiRealtime?.setAnalysisMode
@@ -6913,6 +6947,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         void analysisCoordinator
           ?.exit(change.voiceSessionId)
           .catch((error: unknown) => options.onError?.(error));
+        if (!change.swap) {
+          drainHiddenLateOutcomesForActiveCall(change.voiceSessionId, connection.connectionEpoch);
+        }
       }
       ledger.appendEvent(
         change.voiceSessionId,
@@ -7064,6 +7101,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             totalTokens: callRollup.totalTokens,
             cachedInputTokens: callRollup.cachedInputTokens,
             subscriptionTokens: callRollup.subscriptionTokens,
+            callCostFormatted: formatAnalysisCost(
+              callRollup.totalCostUsd,
+              sessionLocale(sessionId),
+            ),
+            callDurationFormatted: formatAnalysisDuration(
+              callRollup.voice.activeSeconds,
+              sessionLocale(sessionId),
+            ),
           },
           availableReplayTools,
           ...(live?.voiceTriggers ? { voiceTriggers: live.voiceTriggers } : {}),

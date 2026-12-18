@@ -1439,6 +1439,176 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
     await Bun.sleep(45);
     expect(classifyCalls.length).toBe(classifyBeforeOrphan);
 
+    // Pre-analysis turns keep their original startMs/endMs timestamps across Enter/Exit swaps.
+    const restoredRecent = gateway.recentDialogue("sess-swap", 10);
+    expect(restoredRecent[0]?.atMs).toBeGreaterThan(0);
+
     gateway.closeCall("sess-swap");
+  });
+
+  test("Round 1 regressions: pendingAffectStanding fallback, UI Enter open-user delegation fold, early attach analysis state, capability suppression, and superseding swap abort", async () => {
+    const sockets: FakeSocket[] = [];
+    const postPayloads: Array<Record<string, unknown>> = [];
+    const diagnostics: Array<Record<string, unknown>> = [];
+    let sessionCounter = 0;
+    let emitEarlyDeltaOnNextSocket = false;
+    let holdNextFetch: ReturnType<typeof Promise.withResolvers<void>> | undefined;
+
+    const gateway = new OpenAiLiveGateway({
+      apiKey: "test-key",
+      onFunctionCall: () => {},
+      timing: {
+        userTurnGapMs: 80,
+        assistantTurnGapMs: 80,
+        orphanDelegationMs: 25,
+        idleNudgeQuietMs: 500,
+        reconnectMinMs: 10,
+        reconnectMaxMs: 20,
+      },
+      onDiagnostic: (ev) => {
+        diagnostics.push(ev as unknown as Record<string, unknown>);
+      },
+      classify: async () => "none",
+      fetch: async (_url, init) => {
+        if (holdNextFetch) {
+          const gate = holdNextFetch;
+          holdNextFetch = undefined;
+          await Promise.race([
+            gate.promise,
+            new Promise<void>((_resolve, reject) => {
+              init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), {
+                once: true,
+              });
+            }),
+          ]);
+        }
+        postPayloads.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+        const id = `live_reg_${++sessionCounter}`;
+        return new Response(JSON.stringify({ session: { id }, transport: { sdp: "v=0\r\n" } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+      socketFactory: async () => {
+        const socket = new FakeSocket();
+        sockets.push(socket);
+        const emitEarly = emitEarlyDeltaOnNextSocket;
+        emitEarlyDeltaOnNextSocket = false;
+        setTimeout(() => {
+          socket.onopen?.();
+          if (emitEarly) {
+            socket.emit({
+              type: "session.output_transcript.delta",
+              event_id: "ev-early-analysis-active",
+              delta: "Analysis mode active.",
+              start_ms: 10,
+              end_ms: 50,
+            });
+          }
+        }, 0);
+        return socket;
+      },
+    });
+
+    const persona = {
+      effectiveLiveInstructions: "Be Kate.",
+      voice: "marin",
+      assistantName: "Kate",
+    };
+
+    await gateway.createCall({
+      voiceSessionId: "sess-reg",
+      sdp: "v=0\r\n",
+      supportsAnalysisSwap: true,
+      persona,
+    });
+    await Bun.sleep(10);
+    const socket1 = sockets[0]!;
+
+    // Turn camera on and queue a pendingAffectStanding via noteCameraAffect (without cameraAffectStandingInstruction option).
+    gateway.noteCamera("sess-reg", { kind: "on" });
+    gateway.noteCameraAffect("sess-reg", {
+      kind: "enabled",
+      instruction: "STANDING_AFFECT_VIA_NOTE",
+    });
+
+    // Partial user speech with an open native delegation when UI clicks Enter Analysis Mode.
+    socket1.emit({
+      type: "session.input_transcript.delta",
+      event_id: "ev-open-u",
+      delta: "Hey can you check",
+      start_ms: 500,
+      end_ms: 800,
+    });
+    socket1.emit({
+      type: "session.delegation.created",
+      event_id: "ev-open-del",
+      delegation: { id: "del-ui-open-user", type: "delegation", target: "client" },
+    });
+    const sentBeforeUiEnter = socket1.sent.length;
+    gateway.setAnalysisMode("sess-reg", true, { source: "ui" });
+
+    // Attached delegation on flushed open user turn must be folded immediately.
+    expect(
+      socket1.sent
+        .slice(sentBeforeUiEnter)
+        .some(
+          (m) => m.type === "session.commentary.append" && m.delegation_id === "del-ui-open-user",
+        ),
+    ).toBe(true);
+
+    // Early delta during Enter swap attach() must still be tagged analysis: true.
+    emitEarlyDeltaOnNextSocket = true;
+    await gateway.createCall({
+      voiceSessionId: "sess-reg",
+      sdp: "v=0\r\n",
+      supportsAnalysisSwap: true,
+      analysisSwap: "enter",
+      swapGeneration: 1,
+      persona,
+    });
+    const socket2 = sockets[1]!;
+    expect(
+      diagnostics.some(
+        (d) => d.type === "turn.start" && d.role === "assistant" && d.analysis === true,
+      ),
+    ).toBe(true);
+
+    // Toggling camera/desktop during Analysis Mode must NOT append camera/capability notes into bare Dolores peer.
+    const sentBeforeCapToggle = socket2.sent.length;
+    gateway.noteCamera("sess-reg", { kind: "off" });
+    gateway.noteCamera("sess-reg", { kind: "on" });
+    gateway.noteDesktopMode("sess-reg");
+    expect(socket2.sent.slice(sentBeforeCapToggle)).toEqual([]);
+
+    // Exit Analysis Mode -> Exit swap must recover STANDING_AFFECT_VIA_NOTE from preSnapshot when camera is on.
+    gateway.setAnalysisMode("sess-reg", false, { forget: false, source: "ui" });
+    await gateway.createCall({
+      voiceSessionId: "sess-reg",
+      sdp: "v=0\r\n",
+      supportsAnalysisSwap: true,
+      analysisSwap: "exit",
+      swapGeneration: 2,
+      persona,
+    });
+    const exitPayload = postPayloads[2] as { session: { instructions: string } };
+    expect(exitPayload.session.instructions).toContain("STANDING_AFFECT_VIA_NOTE");
+
+    // Superseding applyAnalysisMode aborts an in-flight swap immediately.
+    gateway.setAnalysisMode("sess-reg", true, { source: "ui" });
+    holdNextFetch = Promise.withResolvers<void>();
+    const inflightEnterSwap = gateway.createCall({
+      voiceSessionId: "sess-reg",
+      sdp: "v=0\r\n",
+      supportsAnalysisSwap: true,
+      analysisSwap: "enter",
+      swapGeneration: 3,
+      persona,
+    });
+    await Bun.sleep(15);
+    gateway.setAnalysisMode("sess-reg", false, { source: "ui" });
+    await expect(inflightEnterSwap).rejects.toThrow(/Superseded|aborted/i);
+
+    gateway.closeCall("sess-reg");
   });
 });

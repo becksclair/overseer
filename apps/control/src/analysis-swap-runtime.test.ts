@@ -25,24 +25,40 @@ const OPERATOR_MODEL: OperatorModelSelection = {
 
 class FakeOperator implements OperatorContract {
   readonly target: OperatorTarget;
+  readonly actions: OperatorAction[] = [];
+  readonly #events: OperatorEvent[] = [];
+  #wake: (() => void) | undefined;
   constructor(threadId = "operator-session") {
     this.target = { projectId: "/project", threadId, model: OPERATOR_MODEL };
   }
   async dispatch(action: OperatorAction): Promise<OperatorResult> {
+    this.actions.push(action);
     return { kind: "accepted", commandId: action.commandId };
   }
   async reconcile(): Promise<OperatorResult | undefined> {
     return undefined;
   }
+  emit(event: OperatorEvent): void {
+    this.#events.push(event);
+    this.#wake?.();
+    this.#wake = undefined;
+  }
   async events(signal?: AbortSignal): Promise<AsyncIterable<OperatorEvent>> {
+    const queue = this.#events;
+    const wait = () =>
+      new Promise<void>((resolve) => {
+        this.#wake = resolve;
+        signal?.addEventListener("abort", () => resolve(), { once: true });
+      });
     return {
       [Symbol.asyncIterator]: () => ({
         async next() {
-          await new Promise<void>((resolve) => {
-            if (signal?.aborted) resolve();
-            else signal?.addEventListener("abort", () => resolve(), { once: true });
-          });
-          return { done: true as const, value: undefined };
+          for (;;) {
+            if (signal?.aborted) return { done: true as const, value: undefined };
+            const ev = queue.shift();
+            if (ev) return { done: false as const, value: ev };
+            await wait();
+          }
         },
       }),
     };
@@ -52,6 +68,7 @@ class FakeOperator implements OperatorContract {
 class FakeOperatorManager implements OperatorManagerContract {
   readonly projectId = "/project";
   readonly operators = new Map<string, FakeOperator>();
+  #primaryUsed = false;
   constructor(private readonly primary: FakeOperator) {}
   async create(
     voiceSessionId: string,
@@ -59,7 +76,10 @@ class FakeOperatorManager implements OperatorManagerContract {
     _model: OperatorModelSelection,
     _runtimeMode: OperatorThreadMode,
   ): Promise<OperatorContract> {
-    const op = new FakeOperator(`operator-${voiceSessionId}-g${threadGeneration}`);
+    const op =
+      !this.#primaryUsed && !voiceSessionId.endsWith(":background")
+        ? ((this.#primaryUsed = true), this.primary)
+        : new FakeOperator(`operator-${voiceSessionId}-g${threadGeneration}`);
     this.operators.set(op.target.threadId, op);
     return op;
   }
@@ -404,5 +424,264 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
     expect(
       gateway.isCallActive({ voiceSessionId: sessionId, providerSessionId: "live_rt_3" }),
     ).toBe(false);
+  });
+
+  test("defers late-outcome delivery during Analysis Mode until Exit swap completes and exposes formatted callCost in inspect_session_state", async () => {
+    const ledger = new Ledger(":memory:");
+    ledger.operatorDriver = "t3";
+    const operator = new FakeOperator();
+    const manager = new FakeOperatorManager(operator);
+    const sockets: FakeSocket[] = [];
+    let providerSeq = 0;
+    let runtimeRef: Awaited<ReturnType<typeof createOperatorRuntime>> | undefined;
+    let capturedSessionState: Record<string, unknown> | undefined;
+
+    const gateway = new OpenAiLiveGateway({
+      apiKey: "test-key",
+      onFunctionCall: () => {},
+      timing: {
+        userTurnGapMs: 15,
+        assistantTurnGapMs: 15,
+        reconnectMinMs: 10,
+        reconnectMaxMs: 20,
+      },
+      onAnalysisModeChanged: (change) => runtimeRef?.recordVoiceAnalysisMode(change),
+      onAnalysisQuestion: async (q) => await runtimeRef?.handleAnalysisQuestion(q),
+      onTurn: (turn) => runtimeRef?.recordVoiceTurn(turn),
+      fetch: async () => {
+        const id = `live_defer_${++providerSeq}`;
+        return new Response(
+          JSON.stringify({ session: { id }, transport: { sdp: `v=0\r\ns=${id}\r\n` } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+      socketFactory: async () => {
+        const socket = new FakeSocket();
+        sockets.push(socket);
+        setTimeout(() => socket.onopen?.(), 0);
+        return socket;
+      },
+    });
+
+    const runtime = await createOperatorRuntime({
+      port: 0,
+      ledger,
+      operators: manager,
+      openAiRealtime: gateway,
+      authenticate: (request) =>
+        request.headers.get("authorization") === "Bearer local-token" ? { kind: "admin" } : false,
+      analysisMode: {
+        model: OPERATOR_MODEL,
+        brain: {
+          createEphemeral: async () => {
+            return {
+              target: { projectId: "/project", threadId: "ephemeral-1", model: OPERATOR_MODEL },
+              async dispatch(action, context) {
+                if (action.kind === "prompt" && context?.tools) {
+                  capturedSessionState = (await context.tools.invoke(
+                    "inspect_session_state",
+                    {},
+                    { toolCallId: "tc-1" },
+                  )) as Record<string, unknown>;
+                }
+                return { kind: "accepted", commandId: action.commandId };
+              },
+              async reconcile() {
+                return undefined;
+              },
+              async events() {
+                return {
+                  [Symbol.asyncIterator]: () => {
+                    let step = 0;
+                    return {
+                      async next() {
+                        if (step === 0) {
+                          step = 1;
+                          return {
+                            done: false as const,
+                            value: {
+                              kind: "assistant-text" as const,
+                              eventId: "ev-analysis-text-1",
+                              threadId: "ephemeral-1",
+                              messageID: "msg-analysis-1",
+                              text: "Done.",
+                              finalized: true as const,
+                            },
+                          };
+                        }
+                        if (step === 1) {
+                          step = 2;
+                          return {
+                            done: false as const,
+                            value: {
+                              kind: "completed" as const,
+                              eventId: "ev-analysis-done-1",
+                              threadId: "ephemeral-1",
+                              summary: "Done.",
+                            },
+                          };
+                        }
+                        return { done: true as const, value: undefined };
+                      },
+                    };
+                  },
+                };
+              },
+            };
+          },
+          discard: async () => {},
+        },
+      },
+    });
+    runtimeRef = runtime;
+    closers.push(async () => {
+      gateway.closeAll();
+      await runtime.close();
+      ledger.close();
+    });
+
+    const ws = new WebSocket(`ws://127.0.0.1:${runtime.port}/v1/control`, {
+      headers: { Authorization: "Bearer local-token", "x-client-id": "desktop-2" },
+    } as never);
+    closers.push(async () => {
+      ws.close();
+    });
+    const sessionReady = Promise.withResolvers<{ sessionId: string; connectionEpoch: number }>();
+    const deliveries: Array<Record<string, unknown>> = [];
+    ws.addEventListener("message", ({ data }) => {
+      const msg = JSON.parse(String(data)) as Record<string, unknown>;
+      if (msg.type === "session") {
+        sessionReady.resolve({
+          sessionId: String(msg.sessionId),
+          connectionEpoch: Number(msg.connectionEpoch),
+        });
+      } else if (msg.type === "client.delivery") {
+        const payload = (msg.delivery as { payload?: { kind?: string } } | undefined)?.payload;
+        if (payload?.kind === "late_outcome") deliveries.push(msg);
+      } else if (msg.type === "client.delivery.batch") {
+        const items = (msg.deliveries as Array<{ payload?: { kind?: string } }> | undefined) ?? [];
+        for (const item of items) {
+          if (item.payload?.kind === "late_outcome")
+            deliveries.push(item as unknown as Record<string, unknown>);
+        }
+      }
+    });
+    await new Promise((resolve) => ws.addEventListener("open", resolve, { once: true }));
+    ws.send(
+      JSON.stringify({
+        type: "start",
+        sessionId: "sess-defer-rt",
+        provider: "openai",
+        owner: "desktop",
+      }),
+    );
+    const { sessionId, connectionEpoch } = await sessionReady.promise;
+    const authHeaders = {
+      Authorization: "Bearer local-token",
+      "Content-Type": "application/json",
+    };
+
+    const startRes = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        sessionId,
+        connectionEpoch,
+        sdp: "v=0\r\n",
+        supportsAnalysisSwap: true,
+      }),
+    });
+    expect(startRes.status).toBe(200);
+
+    // Start a real operator task from pre-Analysis call live_defer_1.
+    await runtime.handleOpenAiFunctionCall({
+      voiceSessionId: sessionId,
+      providerSessionId: "live_defer_1",
+      providerCallId: "call-bg-1",
+      name: "delegate_to_operator",
+      instruction: "Run background check",
+    });
+    await Bun.sleep(25);
+    expect(operator.actions.some((action) => action.kind === "prompt")).toBe(true);
+
+    // Enter Analysis Mode & swap to bare Dolores session (live_defer_2).
+    const enterRes = await fetch(
+      `http://127.0.0.1:${runtime.port}/v1/sessions/${encodeURIComponent(sessionId)}/analysis-mode`,
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ connectionEpoch, active: true }),
+      },
+    );
+    expect(enterRes.status).toBe(200);
+    const enterSwap = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        sessionId,
+        connectionEpoch,
+        sdp: "v=0\r\n",
+        supportsAnalysisSwap: true,
+        analysisSwap: "enter",
+        swapGeneration: 1,
+      }),
+    });
+    expect(enterSwap.status).toBe(200);
+
+    // Ask an analysis question so our ephemeral brain invokes inspect_session_state and captures callCost.
+    const answer = await runtime.handleAnalysisQuestion({
+      voiceSessionId: sessionId,
+      providerSessionId: "live_defer_2",
+      text: "How much did this call cost?",
+    });
+    expect(answer).toBe("Done.");
+    const callCost = (capturedSessionState as { callCost?: Record<string, unknown> } | undefined)
+      ?.callCost;
+    expect(callCost?.callCostFormatted).toBe("0 cents");
+    expect(callCost?.callDurationFormatted).toBe("0 seconds");
+
+    // Complete the pre-Analysis operator task while still in Analysis Mode!
+    operator.emit({
+      kind: "assistant-text",
+      eventId: "ev-op-text-1",
+      threadId: operator.target.threadId,
+      messageID: "msg-op-1",
+      text: "Background build finished.",
+      finalized: true,
+    });
+    operator.emit({
+      kind: "completed",
+      eventId: "ev-op-done-1",
+      threadId: operator.target.threadId,
+    });
+    await Bun.sleep(40);
+    // Must NOT deliver into bare Dolores while Analysis Mode is active!
+    expect(deliveries).toEqual([]);
+
+    // Exit Analysis Mode and complete Exit swap -> hidden late outcome drains cleanly!
+    const exitRes = await fetch(
+      `http://127.0.0.1:${runtime.port}/v1/sessions/${encodeURIComponent(sessionId)}/analysis-mode`,
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ connectionEpoch, active: false }),
+      },
+    );
+    expect(exitRes.status).toBe(200);
+    const exitSwap = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        sessionId,
+        connectionEpoch,
+        sdp: "v=0\r\n",
+        supportsAnalysisSwap: true,
+        analysisSwap: "exit",
+        swapGeneration: 2,
+      }),
+    });
+    expect(exitSwap.status).toBe(200);
+    await Bun.sleep(40);
+    expect(deliveries.length).toBeGreaterThanOrEqual(1);
   });
 });

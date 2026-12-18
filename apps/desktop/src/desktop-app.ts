@@ -527,12 +527,18 @@ let sessionCatalogLoadingMore = false;
 let selectedCatalogRecord: SessionCatalogItem | undefined;
 let sessionCatalogRequestFence = createSessionCatalogRequestFence();
 let renderedContextBoundaryFor: string | undefined;
+const pendingDesktopOutcomeCommentary: string[] = [];
 const lateOutcomeClient = createLateOutcomeClient({
   storage: localStorage,
   render: (information) => entry("assistant", information),
   reenter: (information) => {
-    if (voiceProvider === "openai" && identity)
-      eventChannel?.send(liveAppendEvent("commentary", information));
+    if (voiceProvider !== "openai" || !identity) return;
+    if (analysisMode.getState().active) {
+      pendingDesktopOutcomeCommentary.push(information);
+      if (pendingDesktopOutcomeCommentary.length > 16) pendingDesktopOutcomeCommentary.shift();
+      return;
+    }
+    eventChannel?.send(liveAppendEvent("commentary", information));
   },
 });
 const deliveryController = createOwningClientDeliveryController({
@@ -2183,7 +2189,7 @@ function clearTaskState(taskId: string | undefined) {
   updateComposerAvailability();
 }
 
-function handleControlEvent(event: EventEnvelope) {
+function handleControlEvent(event: EventEnvelope, replay = false) {
   if (identity && event.sessionId !== identity.sessionId) return;
   if (event.type === "SessionOwnerChanged" && commandDialog.open) chooser.cancel();
   if (event.type === "SessionOwnerChanged" && lookDialog.open) lookPicker.cancel();
@@ -2220,6 +2226,7 @@ function handleControlEvent(event: EventEnvelope) {
       syncDesktopOrb(event.payload.active);
       void bubbleClient.setAnalysisMode(event.payload.active).catch(reportBubblePresentationError);
       if (
+        !replay &&
         voiceProvider === "openai" &&
         event.payload.swap &&
         event.payload.swapGeneration !== undefined
@@ -2398,7 +2405,8 @@ window.overseer.control.onMessage((raw) => {
     } else if (message.type === "CallCostUpdated") {
       const parsed = callCostUpdatedControlMessageSchema.parse(message);
       document.dispatchEvent(new CustomEvent("overseer-usage-updated", { detail: parsed }));
-    } else if (message.type === "event") handleControlEvent(message.event as EventEnvelope);
+    } else if (message.type === "event")
+      handleControlEvent(message.event as EventEnvelope, message.replay === true);
     else if (message.type === "error") {
       const error = message.error as { message?: string } | undefined;
       const messageText = error?.message ?? "Control request failed";
@@ -2533,6 +2541,11 @@ function handleRealtime(raw: string) {
     interruptButton.disabled = false;
     setVoiceStatus("Voice connected");
     setActivity("listening");
+    if (!analysisMode.getState().active && pendingDesktopOutcomeCommentary.length > 0) {
+      for (const information of pendingDesktopOutcomeCommentary.splice(0)) {
+        eventChannel?.send(liveAppendEvent("commentary", information));
+      }
+    }
   }
   if (typeof event.delta === "string" && !analysisMode.getState().active) {
     if (event.type === "session.input_transcript.delta")
@@ -2972,6 +2985,15 @@ function disposeRemoteAudio(
   }
 }
 
+function handleDesktopPeerDisconnected() {
+  void camera.stop("call-failed");
+  closeFarewell();
+  interruptButton.disabled = true;
+  setActivity("idle");
+  setVoiceStatus("Voice disconnected");
+  if (bubbleClient.active()) void exitVoiceBubble().catch(showError);
+}
+
 function bindOpenAiPeerHandlers(
   currentPeer: RTCPeerConnection,
   currentEvents: ReturnType<typeof createOpenAiEventChannel>,
@@ -2984,12 +3006,7 @@ function bindOpenAiPeerHandlers(
   });
   currentChannel.addEventListener("close", () => {
     if (running && eventChannel === currentEvents && currentEvents !== swappingOutgoingEvents) {
-      void camera.stop("call-failed");
-      closeFarewell();
-      interruptButton.disabled = true;
-      setActivity("idle");
-      setVoiceStatus("Voice disconnected");
-      if (bubbleClient.active()) void exitVoiceBubble().catch(showError);
+      handleDesktopPeerDisconnected();
     }
   });
   currentPeer.addEventListener("track", (event) => {
@@ -3026,6 +3043,23 @@ function installLiveSpeaking(currentChannel: RTCDataChannel) {
   });
 }
 
+const waitAbortable = (ms: number, signal: AbortSignal) =>
+  new Promise<void>((resolve) => {
+    if (signal.aborted) {
+      resolve();
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      window.clearTimeout(timer);
+      resolve();
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+
 const analysisSwapQueue = createAnalysisModeSwapQueue({
   async perform(ctx) {
     if (!running || voiceProvider !== "openai" || !identity || !microphone || !audioContext) return;
@@ -3050,11 +3084,30 @@ const analysisSwapQueue = createAnalysisModeSwapQueue({
       }
     }
 
+    const closeOutgoingPeer = () => {
+      if (swappingOutgoingEvents === oldEvents) swappingOutgoingEvents = undefined;
+      oldEvents?.channel.close();
+      oldPeer?.close();
+      if (remoteAudio === oldAudio) {
+        remoteAudio = undefined;
+        remoteAudioSource = undefined;
+        outputAnalyser = undefined;
+        playbackIsAudible = undefined;
+        disposeRemoteAudio(oldAudio, oldSource, oldAnalyser);
+      }
+    };
+
     const restoreOutgoing = async () => {
       if (!running) return;
+      if (swappingOutgoingEvents === oldEvents) swappingOutgoingEvents = undefined;
+      // Never silently restore a bare Dolores peer on Exit failure or a peer whose channel already died.
+      if (ctx.mode === "exit" || !oldEvents || oldEvents.channel.readyState !== "open") {
+        closeOutgoingPeer();
+        handleDesktopPeerDisconnected();
+        return;
+      }
       peer = oldPeer;
       eventChannel = oldEvents;
-      if (swappingOutgoingEvents === oldEvents) swappingOutgoingEvents = undefined;
       const primaryMic = micTracks.find((track) => track.readyState === "live");
       if (oldPeer && primaryMic) {
         for (const transceiver of oldPeer.getTransceivers()) {
@@ -3069,65 +3122,85 @@ const analysisSwapQueue = createAnalysisModeSwapQueue({
         }
       }
       if (oldAudio && remoteAudio === oldAudio) oldAudio.muted = false;
-      if (oldEvents) installLiveSpeaking(oldEvents.channel);
+      installLiveSpeaking(oldEvents.channel);
     };
 
-    const nextPeer = new RTCPeerConnection();
-    const nextEvents = createOpenAiEventChannel(nextPeer, dcid);
-    bindOpenAiPeerHandlers(nextPeer, nextEvents);
-    for (const track of micTracks) nextPeer.addTrack(track, microphone);
+    const maxAttempts = ctx.mode === "exit" ? 3 : 1;
+    let lastError: Error | undefined;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      if (attempt > 0) {
+        await waitAbortable(attempt === 1 ? 400 : 1_000, ctx.signal);
+        if (!running || !ctx.isCurrent()) return;
+      }
+      const nextPeer = new RTCPeerConnection();
+      const nextEvents = createOpenAiEventChannel(nextPeer, dcid);
+      bindOpenAiPeerHandlers(nextPeer, nextEvents);
+      for (const track of micTracks) nextPeer.addTrack(track, microphone);
+      let serverSwapped = false;
 
-    try {
-      await nextPeer.setLocalDescription(await nextPeer.createOffer());
-      if (!running || !ctx.isCurrent()) {
+      try {
+        await nextPeer.setLocalDescription(await nextPeer.createOffer());
+        if (!running || !ctx.isCurrent()) {
+          nextEvents.channel.close();
+          nextPeer.close();
+          return;
+        }
+        const call = await window.overseer.createCall(nextPeer.localDescription?.sdp ?? "", dcid, {
+          supportsAnalysisSwap: true,
+          analysisSwap: ctx.mode,
+          swapGeneration: ctx.generation,
+        });
+        if (!call.available) {
+          nextEvents.channel.close();
+          nextPeer.close();
+          lastError = new Error(call.reason);
+          if (!running || !ctx.isCurrent()) return;
+          continue;
+        }
+        serverSwapped = true;
+        // Once the server accepts the swap, it has already retired oldPeer — close oldPeer unconditionally.
+        closeOutgoingPeer();
+        if (!running || !ctx.isCurrent()) {
+          swappingOutgoingEvents = nextEvents;
+          nextEvents.channel.close();
+          nextPeer.close();
+          if (swappingOutgoingEvents === nextEvents) swappingOutgoingEvents = undefined;
+          return;
+        }
+        peer = nextPeer;
+        eventChannel = nextEvents;
+        liveContext = new LiveContextMeter();
+        installLiveSpeaking(nextEvents.channel);
+        if (ctx.mode === "enter") closeFarewell();
+        else watchForFarewell(() => playbackIsAudible?.() ?? true);
+        await nextPeer.setRemoteDescription({
+          type: "answer",
+          sdp: call.answerSdp,
+        });
+        if (!running || !ctx.isCurrent()) {
+          swappingOutgoingEvents = nextEvents;
+          nextEvents.channel.close();
+          nextPeer.close();
+          if (swappingOutgoingEvents === nextEvents) swappingOutgoingEvents = undefined;
+        }
+        return;
+      } catch (error) {
+        swappingOutgoingEvents = nextEvents;
         nextEvents.channel.close();
         nextPeer.close();
-        return;
+        if (swappingOutgoingEvents === nextEvents) swappingOutgoingEvents = undefined;
+        if (peer === nextPeer) peer = undefined;
+        if (eventChannel === nextEvents) eventChannel = undefined;
+        if (serverSwapped) {
+          if (running && ctx.isCurrent()) handleDesktopPeerDisconnected();
+          throw error;
+        }
+        lastError = error instanceof Error ? error : new Error("Analysis mode swap failed");
+        if (!running || !ctx.isCurrent()) return;
       }
-      const call = await window.overseer.createCall(nextPeer.localDescription?.sdp ?? "", dcid, {
-        supportsAnalysisSwap: true,
-        analysisSwap: ctx.mode,
-        swapGeneration: ctx.generation,
-      });
-      if (!running || !ctx.isCurrent()) {
-        nextEvents.channel.close();
-        nextPeer.close();
-        return;
-      }
-      if (!call.available) {
-        nextEvents.channel.close();
-        nextPeer.close();
-        await restoreOutgoing();
-        return;
-      }
-      // Switch active peer pointers BEFORE setting answer & closing old peer so the old
-      // channel's close listener is a clean no-op with zero UI disconnect flicker.
-      peer = nextPeer;
-      eventChannel = nextEvents;
-      if (swappingOutgoingEvents === oldEvents) swappingOutgoingEvents = undefined;
-      liveContext = new LiveContextMeter();
-      installLiveSpeaking(nextEvents.channel);
-      if (ctx.mode === "enter") closeFarewell();
-      else watchForFarewell(() => playbackIsAudible?.() ?? true);
-      await nextPeer.setRemoteDescription({
-        type: "answer",
-        sdp: call.answerSdp,
-      });
-      oldEvents?.channel.close();
-      oldPeer?.close();
-      if (remoteAudio === oldAudio) {
-        remoteAudio = undefined;
-        remoteAudioSource = undefined;
-        outputAnalyser = undefined;
-        playbackIsAudible = undefined;
-        disposeRemoteAudio(oldAudio, oldSource, oldAnalyser);
-      }
-    } catch (error) {
-      nextEvents.channel.close();
-      nextPeer.close();
-      if (ctx.isCurrent()) await restoreOutgoing();
-      throw error;
     }
+    if (running && ctx.isCurrent()) await restoreOutgoing();
+    throw lastError ?? new Error("Analysis mode swap failed");
   },
   onError(error) {
     if (running)
@@ -3183,6 +3256,7 @@ async function stopSession() {
   running = false;
   analysisSwapQueue.reset();
   swappingOutgoingEvents = undefined;
+  pendingDesktopOutcomeCommentary.length = 0;
   analysisMode.setCallRunning(false);
   syncDesktopOrb(false);
   void bubbleClient.setAnalysisMode(false).catch(() => {});

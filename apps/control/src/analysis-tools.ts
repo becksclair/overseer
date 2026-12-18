@@ -73,6 +73,8 @@ export type AnalysisSessionStateSnapshot = {
     totalTokens: number;
     cachedInputTokens: number;
     subscriptionTokens: number;
+    callCostFormatted?: string;
+    callDurationFormatted?: string;
   };
   availableReplayTools: string[];
   voiceTriggers?: LiveAnalysisVoiceTriggersSnapshot;
