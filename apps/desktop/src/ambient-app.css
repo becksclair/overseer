@@ -167,7 +167,8 @@ select {
   overflow: visible;
 }
 
-.reminder-stack > :empty {
+.reminder-stack > :empty,
+.voice-stage .reminder-stack:not(:has(> :not([hidden]):not(:empty))) {
   display: none;
 }
 
@@ -180,12 +181,22 @@ select {
   background: var(--t3-card);
 }
 
+#phone-call-panel-root {
+  display: flex;
+  justify-content: center;
+  width: min(100%, 34rem);
+}
+
+#phone-call-panel-root:empty {
+  display: none;
+}
+
 .voice-stage {
   position: relative;
   isolation: isolate;
   grid-area: voice;
   display: grid;
-  align-content: center;
+  align-content: safe center;
   justify-items: center;
   width: 100%;
   min-width: 0;
@@ -193,10 +204,23 @@ select {
   min-height: 0;
   padding: 1rem 0 7rem;
 }
+
+/* Keep the live call card anchored cleanly below the header buttons instead of centering
+   upward behind the titlebar when the card and orb exceed the viewport height. */
+.voice-stage:has(#phone-call-panel-root:not(:empty)) {
+  align-content: start;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  width: auto;
+  margin-inline: calc(50% - 50vw);
+  padding: 1rem max(0.75rem, calc(50vw - 50%)) 7.25rem;
+}
+
 .voice-stage::before,
 .voice-stage::after {
   content: "";
-  position: absolute;
+  position: fixed;
   left: 50%;
   z-index: -1;
   border-radius: 50%;
