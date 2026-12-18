@@ -82,6 +82,15 @@ interface Window {
         cameraId: string;
         snapshot: import("@overseer/camera-affect").AffectTriggerSnapshot;
       }): Promise<{ accepted: boolean }>;
+      affectStatus(input: {
+        cameraId: string;
+        status: {
+          active: boolean;
+          baselineReady: boolean;
+          baselineSampleCount?: number;
+          ownerGateStatus?: import("@overseer/camera-affect").OwnerGateStatus;
+        };
+      }): Promise<{ accepted: boolean }>;
       affectModels(): Promise<{
         landmarkerBytes?: Uint8Array;
         embedderBytes?: Uint8Array;

@@ -26,6 +26,7 @@ import {
   type AffectTriggerSnapshot,
   type CameraFrame,
   type DialogueTurn,
+  type OwnerGateStatus,
 } from "@overseer/camera-affect";
 import type { FramePose } from "@overseer/camera-vision";
 import type { CameraAffectVoiceNote } from "@overseer/provider-openai";
@@ -132,6 +133,32 @@ export function parseAffectTriggerSnapshot(
   return { ok: true, snapshot: parsed.data };
 }
 
+const OwnerGateStatusSchema = z.enum([
+  "disabled",
+  "unenrolled",
+  "matched",
+  "non_owner",
+  "no_face",
+  "occluded",
+]);
+
+export const AffectSessionStatusSchema = z.object({
+  active: z.boolean(),
+  baselineReady: z.boolean(),
+  baselineSampleCount: z.number().int().min(0).optional(),
+  ownerGateStatus: OwnerGateStatusSchema.optional(),
+});
+
+export type AffectSessionStatusInput = z.infer<typeof AffectSessionStatusSchema>;
+
+export function parseAffectSessionStatus(
+  input: unknown,
+): { ok: true; status: AffectSessionStatusInput } | { ok: false; reason: string } {
+  const parsed = AffectSessionStatusSchema.safeParse(input);
+  if (!parsed.success) return { ok: false, reason: "Invalid affect status payload" };
+  return { ok: true, status: parsed.data };
+}
+
 export interface CameraAffectSessionsOptions {
   /** Factory for the Layer 4 judge (defaults to `createDecisionsAffectJudge` in image mode). */
   createJudge: () => AffectJudge;
@@ -163,7 +190,9 @@ interface SessionPolicy {
   cameraId: string;
   policy: AffectPolicyController;
   inFlight: boolean;
+  active: boolean;
   baselineReady: boolean;
+  ownerGateStatus?: OwnerGateStatus;
 }
 
 export interface CameraAffectHandleOutcome {
@@ -184,11 +213,7 @@ export class CameraAffectSessions {
     this.#options = options;
   }
 
-  async handleTrigger(
-    sessionId: string,
-    cameraId: string,
-    snapshot: AffectTriggerSnapshot,
-  ): Promise<CameraAffectHandleOutcome> {
+  #getOrCreateEntry(sessionId: string, cameraId: string): SessionPolicy {
     let entry = this.#sessions.get(sessionId);
     if (entry && entry.cameraId !== cameraId) {
       entry.policy.reset();
@@ -200,17 +225,44 @@ export class CameraAffectSessions {
         judge,
         onDiagnostic: (event) => this.#options.onDiagnostic?.(sessionId, event),
       });
-      entry = { cameraId, policy, inFlight: false, baselineReady: false };
+      entry = { cameraId, policy, inFlight: false, active: false, baselineReady: false };
       this.#sessions.set(sessionId, entry);
     }
+    return entry;
+  }
+
+  noteStatus(
+    sessionId: string,
+    cameraId: string,
+    status: AffectSessionStatusInput,
+  ): { accepted: boolean } {
+    const entry = this.#getOrCreateEntry(sessionId, cameraId);
+    entry.active = status.active;
+    entry.baselineReady = status.active && status.baselineReady;
+    if (status.ownerGateStatus !== undefined) entry.ownerGateStatus = status.ownerGateStatus;
+    return { accepted: true };
+  }
+
+  async handleTrigger(
+    sessionId: string,
+    cameraId: string,
+    snapshot: AffectTriggerSnapshot,
+  ): Promise<CameraAffectHandleOutcome> {
+    const entry = this.#getOrCreateEntry(sessionId, cameraId);
 
     if (entry.inFlight) return { accepted: false };
     entry.inFlight = true;
-    entry.baselineReady = snapshot.baselineReady;
     try {
       const analysisMode = this.#options.isAnalysisMode?.(sessionId) ?? false;
       const devicePose = this.#options.latestPose?.(sessionId);
       const gated = gateAffectTriggerForDevicePose(snapshot, devicePose);
+      if (gated.gate.allowInference) {
+        entry.active = true;
+        entry.baselineReady = snapshot.baselineReady;
+      } else if (gated.suppressedReason === "rear_camera") {
+        entry.active = false;
+        entry.baselineReady = false;
+      }
       if (devicePose) {
         const poseSummary = summarizeFramePose(devicePose, !gated.gate.shakeHold);
         this.#options.spatialTrace?.record(sessionId, {
@@ -230,7 +282,7 @@ export class CameraAffectSessions {
         const ownerGateStatus =
           gated.suppressedReason === "rear_camera"
             ? "disabled"
-            : (this.#options.ownerGateStatus?.(sessionId) ?? "owner");
+            : (this.#options.ownerGateStatus?.(sessionId) ?? entry.ownerGateStatus ?? "owner");
         this.#options.affectTrace?.record(sessionId, {
           triggerReason: snapshot.reason,
           baselineReady: snapshot.baselineReady,
@@ -295,7 +347,8 @@ export class CameraAffectSessions {
       // Camera or session may have closed while the Decisions API request was in flight.
       if (this.#sessions.get(sessionId) !== entry) return { accepted: false };
       const analysisNow = analysisMode || (this.#options.isAnalysisMode?.(sessionId) ?? false);
-      const ownerGateStatus = this.#options.ownerGateStatus?.(sessionId) ?? "owner";
+      const ownerGateStatus =
+        this.#options.ownerGateStatus?.(sessionId) ?? entry.ownerGateStatus ?? "owner";
       const baseTrace = {
         triggerReason: enriched.reason,
         baselineReady: enriched.baselineReady,
@@ -362,9 +415,17 @@ export class CameraAffectSessions {
     }
   }
 
-  sessionStatus(sessionId: string): { active: boolean; baselineReady: boolean } {
+  sessionStatus(sessionId: string): {
+    active: boolean;
+    baselineReady: boolean;
+    ownerGateStatus?: OwnerGateStatus;
+  } {
     const entry = this.#sessions.get(sessionId);
-    return { active: entry !== undefined, baselineReady: entry?.baselineReady ?? false };
+    return {
+      active: entry?.active ?? false,
+      baselineReady: entry?.baselineReady ?? false,
+      ...(entry?.ownerGateStatus ? { ownerGateStatus: entry.ownerGateStatus } : {}),
+    };
   }
 
   closeSession(sessionId: string): void {

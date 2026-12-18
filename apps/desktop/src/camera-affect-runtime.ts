@@ -10,6 +10,7 @@ import {
   type AcousticSample,
   type AffectTriggerSnapshot,
   type OwnerEmbedding,
+  type OwnerGateStatus,
   type VisualSample,
 } from "@overseer/camera-affect";
 import {
@@ -49,11 +50,20 @@ export interface AffectModelAssets {
   embedderUrl?: string;
 }
 
+export interface AffectStatusReport {
+  active: boolean;
+  baselineReady: boolean;
+  baselineSampleCount?: number;
+  ownerGateStatus?: OwnerGateStatus;
+}
+
 export interface CameraAffectRuntimePorts {
   checkAvailable(): Promise<boolean>;
   loadOwnerProfile(): Promise<OwnerEmbedding | null>;
   loadModels?(): Promise<AffectModelAssets>;
   sendTrigger(cameraId: string, snapshot: AffectTriggerSnapshot): Promise<{ accepted: boolean }>;
+  sendStatus?(cameraId: string, status: AffectStatusReport): Promise<{ accepted: boolean }>;
+  nowMs?: () => number;
   createBackend?: (models: AffectModelAssets) => Promise<FaceLandmarkerBackend | null>;
   createEmbedder?: (
     models: AffectModelAssets,
@@ -149,6 +159,37 @@ export function createCameraAffectRuntime(ports: CameraAffectRuntimePorts): Came
         running = true;
 
         const engine = createTemporalAffectEngine();
+        const wallNow = ports.nowMs ?? (() => Date.now());
+        const STATUS_RETRY_BACKOFF_MS = 1_500;
+        let confirmedStatusKey = "";
+        let inFlightStatusKey = "";
+        let lastAttemptedStatusKey = "";
+        let lastStatusAttemptWallMs = -Infinity;
+        const reportStatus = (status: AffectStatusReport) => {
+          if (token !== runToken || !ports.sendStatus) return;
+          const key = `${status.active ? 1 : 0}:${status.baselineReady ? 1 : 0}:${status.ownerGateStatus ?? ""}`;
+          if (key === confirmedStatusKey || key === inFlightStatusKey) return;
+          const nowWall = wallNow();
+          if (
+            key === lastAttemptedStatusKey &&
+            nowWall - lastStatusAttemptWallMs < STATUS_RETRY_BACKOFF_MS
+          )
+            return;
+          inFlightStatusKey = key;
+          lastAttemptedStatusKey = key;
+          lastStatusAttemptWallMs = nowWall;
+          void ports
+            .sendStatus(cameraId, status)
+            .then((res) => {
+              if (token === runToken && res?.accepted === true && lastAttemptedStatusKey === key) {
+                confirmedStatusKey = key;
+              }
+            })
+            .catch(() => {})
+            .finally(() => {
+              if (token === runToken && inFlightStatusKey === key) inFlightStatusKey = "";
+            });
+        };
         const forward = (snapshot: AffectTriggerSnapshot | undefined) => {
           if (!snapshot || token !== runToken || sending) return;
           sending = true;
@@ -159,12 +200,24 @@ export function createCameraAffectRuntime(ports: CameraAffectRuntimePorts): Came
               if (token === runToken) sending = false;
             });
         };
+        const handleVisual = (sample: VisualSample) => {
+          const trigger = engine.pushVisual(sample);
+          const debug = engine.state();
+          reportStatus({
+            active: true,
+            baselineReady: debug.baselineReady,
+            baselineSampleCount: debug.baselineSampleCount,
+            ownerGateStatus: sample.ownerGate.status,
+          });
+          forward(trigger);
+        };
 
         if (synthetic) {
           const source = ports.syntheticSource?.();
           if (source) {
+            reportStatus({ active: true, baselineReady: false, ownerGateStatus: "disabled" });
             stopSynthetic = source.start({
-              onVisual: (sample) => forward(engine.pushVisual(sample)),
+              onVisual: handleVisual,
               onAcoustic: (sample) => engine.pushAcoustic(sample),
             });
             return;
@@ -226,12 +279,17 @@ export function createCameraAffectRuntime(ports: CameraAffectRuntimePorts): Came
           ownerGate,
           video,
           audioStream: audioStream ?? null,
-          onVisualSample: (sample) => forward(engine.pushVisual(sample)),
+          onVisualSample: handleVisual,
           onAcousticSample: (sample) => engine.pushAcoustic(sample),
         });
         pipeline = localPipeline;
         try {
           localPipeline.start();
+          reportStatus({
+            active: true,
+            baselineReady: false,
+            ownerGateStatus: ownerEmbedding ? "no_face" : "disabled",
+          });
         } catch {
           stop();
         }
@@ -249,6 +307,7 @@ export function createBrowserCameraAffectRuntime(): CameraAffectRuntime {
     loadOwnerProfile: () => window.overseer.camera.ownerProfile(),
     loadModels: () => window.overseer.camera.affectModels(),
     sendTrigger: (cameraId, snapshot) => window.overseer.camera.affect({ cameraId, snapshot }),
+    sendStatus: (cameraId, status) => window.overseer.camera.affectStatus({ cameraId, status }),
     syntheticSource: () => {
       const supply = (window as SyntheticAffectWindow).overseerSyntheticAffect;
       return typeof supply === "function" ? supply() : undefined;

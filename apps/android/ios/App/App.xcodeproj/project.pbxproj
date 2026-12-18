@@ -17,6 +17,7 @@
 		7D1A0000ABC0000000000B10 /* CameraTraceRecorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7D1A0000ABC0000000000B20 /* CameraTraceRecorder.swift */; };
 		7D1A0000ABC0000000000C10 /* LiveCameraSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7D1A0000ABC0000000000C20 /* LiveCameraSession.swift */; };
 		7D1A0000ABC0000000000D10 /* LiveCameraPlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7D1A0000ABC0000000000D20 /* LiveCameraPlugin.swift */; };
+		7D1A0000ABC0000000000E10 /* CameraAffectVisual.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7D1A0000ABC0000000000E20 /* CameraAffectVisual.swift */; };
 		7D1A0000ABC0000000000310 /* Control.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7D1A0000ABC0000000000320 /* Control.swift */; };
 		7D1A0000ABC0000000000210 /* DeviceAPI.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7D1A0000ABC0000000000220 /* DeviceAPI.swift */; };
 		7D1A0000ABC0000000000110 /* Enrollment.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7D1A0000ABC0000000000120 /* Enrollment.swift */; };
@@ -41,6 +42,7 @@
 		7D1A0000ABC0000000000B20 /* CameraTraceRecorder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraTraceRecorder.swift; sourceTree = "<group>"; };
 		7D1A0000ABC0000000000C20 /* LiveCameraSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveCameraSession.swift; sourceTree = "<group>"; };
 		7D1A0000ABC0000000000D20 /* LiveCameraPlugin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveCameraPlugin.swift; sourceTree = "<group>"; };
+		7D1A0000ABC0000000000E20 /* CameraAffectVisual.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraAffectVisual.swift; sourceTree = "<group>"; };
 		7D1A0000ABC0000000000320 /* Control.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Control.swift; sourceTree = "<group>"; };
 		7D1A0000ABC0000000000220 /* DeviceAPI.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceAPI.swift; sourceTree = "<group>"; };
 		7D1A0000ABC0000000000120 /* Enrollment.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Enrollment.swift; sourceTree = "<group>"; };
@@ -102,6 +104,7 @@
 				7D1A0000ABC0000000000B20 /* CameraTraceRecorder.swift */,
 				7D1A0000ABC0000000000C20 /* LiveCameraSession.swift */,
 				7D1A0000ABC0000000000D20 /* LiveCameraPlugin.swift */,
+				7D1A0000ABC0000000000E20 /* CameraAffectVisual.swift */,
 				7D1A0000ABC0000000000320 /* Control.swift */,
 				7D1A0000ABC0000000000220 /* DeviceAPI.swift */,
 				7D1A0000ABC0000000000120 /* Enrollment.swift */,
@@ -207,6 +210,7 @@
 				7D1A0000ABC0000000000B10 /* CameraTraceRecorder.swift in Sources */,
 				7D1A0000ABC0000000000C10 /* LiveCameraSession.swift in Sources */,
 				7D1A0000ABC0000000000D10 /* LiveCameraPlugin.swift in Sources */,
+				7D1A0000ABC0000000000E10 /* CameraAffectVisual.swift in Sources */,
 				7D1A0000ABC0000000000310 /* Control.swift in Sources */,
 				7D1A0000ABC0000000000210 /* DeviceAPI.swift in Sources */,
 				7D1A0000ABC0000000000110 /* Enrollment.swift in Sources */,

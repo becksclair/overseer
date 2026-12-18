@@ -70,7 +70,11 @@ import { ProblemReports, ReportRequestError, type LaunchReport } from "./problem
 import { AttachmentStore } from "./attachments.ts";
 import { AndroidScreenCapture } from "./android-screen.ts";
 import { parseFramePose, type FramePose } from "@overseer/camera-vision";
-import { parseAffectTriggerSnapshot, type CameraAffectSessions } from "./camera-affect-sessions.ts";
+import {
+  parseAffectSessionStatus,
+  parseAffectTriggerSnapshot,
+  type CameraAffectSessions,
+} from "./camera-affect-sessions.ts";
 import type { CameraSessions } from "./camera-sessions.ts";
 import { SnapshotStore, type SnapshotMetadata } from "./snapshot-store.ts";
 import type { T3ThreadWatcher } from "./t3-thread-watcher.ts";
@@ -294,7 +298,9 @@ export type ControlServiceOptions = {
   /** Holds live camera frames in memory. Left out, the camera cannot be switched on. */
   camera?: Pick<CameraSessions, "frame" | "isOn" | "stop" | "closeConnection" | "closeAll">;
   /** Camera affect coordinator, gated dynamically by `/v1/settings/camera`. */
-  cameraAffect?: Pick<CameraAffectSessions, "handleTrigger" | "closeSession" | "closeAll">;
+  cameraAffect?: Pick<CameraAffectSessions, "handleTrigger" | "closeSession" | "closeAll"> & {
+    noteStatus?: CameraAffectSessions["noteStatus"];
+  };
   /** Whether a voice call is up on this session for a camera owned by `owner` to join. */
   canStartCamera?: (sessionId: string, owner: "desktop" | "android") => boolean;
   onDesktopEdge?: (owner: DesktopOwner, phase: "start" | "end") => void;
@@ -1578,17 +1584,30 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...(affectAvailable ? { affectAvailable: true } : {}),
         });
       }
-      const cameraAffectMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/camera\/affect$/);
-      if (cameraAffectMatch && request.method === "POST") {
+      const cameraAffectStatusMatch = url.pathname.match(
+        /^\/v1\/sessions\/([^/]+)\/camera\/affect\/status$/,
+      );
+      const cameraAffectMatch = cameraAffectStatusMatch
+        ? null
+        : url.pathname.match(/^\/v1\/sessions\/([^/]+)\/camera\/affect$/);
+      if ((cameraAffectStatusMatch || cameraAffectMatch) && request.method === "POST") {
+        const isStatus = cameraAffectStatusMatch !== null;
+        const rawSessionId = (cameraAffectStatusMatch ?? cameraAffectMatch)![1]!;
         if (authenticated.kind !== "admin" && authenticated.kind !== "device")
           return errorResponse("forbidden", "Authorized camera connection required", 403);
         const { camera, cameraAffect } = options;
         const saved = ledger.cameraSettings();
-        if (!camera || !cameraAffect || !saved.cameraEnabled || !saved.affectEnabled)
+        if (
+          !camera ||
+          !cameraAffect ||
+          (isStatus && !cameraAffect.noteStatus) ||
+          !saved.cameraEnabled ||
+          !saved.affectEnabled
+        )
           return errorResponse("unavailable", "Camera affect awareness is not enabled", 404);
         let sessionId: string;
         try {
-          sessionId = decodeURIComponent(cameraAffectMatch[1]!);
+          sessionId = decodeURIComponent(rawSessionId);
         } catch {
           return errorResponse("invalid_request", "Invalid session ID", 400);
         }
@@ -1612,17 +1631,21 @@ export function createControlService(options: ControlServiceOptions = {}) {
           return errorResponse("conflict", "The camera is not active for this session", 409);
         let payload: unknown;
         try {
-          const rawBytes = await readBoundedRequestBytes(request, 64 * 1024);
+          const rawBytes = await readBoundedRequestBytes(request, isStatus ? 4 * 1024 : 64 * 1024);
           payload = JSON.parse(new TextDecoder().decode(rawBytes));
         } catch (error) {
           return errorResponse(
             "invalid_request",
-            "Invalid affect trigger JSON",
+            isStatus ? "Invalid affect status JSON" : "Invalid affect trigger JSON",
             error instanceof RequestBodyTooLarge ? 413 : 400,
           );
         }
-        const checked = parseAffectTriggerSnapshot(payload);
-        if (!checked.ok) return errorResponse("invalid_request", checked.reason, 400);
+        const checkedStatus = isStatus ? parseAffectSessionStatus(payload) : undefined;
+        const checkedTrigger = isStatus ? undefined : parseAffectTriggerSnapshot(payload);
+        if (checkedStatus && !checkedStatus.ok)
+          return errorResponse("invalid_request", checkedStatus.reason, 400);
+        if (checkedTrigger && !checkedTrigger.ok)
+          return errorResponse("invalid_request", checkedTrigger.reason, 400);
         // Settings or the camera can turn off while the JSON body is arriving.
         const currentSettings = ledger.cameraSettings();
         if (!currentSettings.cameraEnabled || !currentSettings.affectEnabled)
@@ -1631,8 +1654,18 @@ export function createControlService(options: ControlServiceOptions = {}) {
           return errorResponse("forbidden", "This is not an active camera connection", 403);
         if (!camera.isOn(sessionId))
           return errorResponse("conflict", "The camera is not active for this session", 409);
-        const outcome = await cameraAffect.handleTrigger(sessionId, cameraId, checked.snapshot);
-        return json(outcome, 200);
+        if (checkedStatus && checkedStatus.ok) {
+          return json(cameraAffect.noteStatus!(sessionId, cameraId, checkedStatus.status), 200);
+        }
+        if (checkedTrigger && checkedTrigger.ok) {
+          const outcome = await cameraAffect.handleTrigger(
+            sessionId,
+            cameraId,
+            checkedTrigger.snapshot,
+          );
+          return json(outcome, 200);
+        }
+        return errorResponse("invalid_request", "Invalid affect payload", 400);
       }
       const cameraMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/camera$/);
       if (cameraMatch && (request.method === "POST" || request.method === "DELETE")) {
