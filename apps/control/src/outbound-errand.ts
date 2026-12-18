@@ -93,6 +93,7 @@ export const placeOutboundPhoneErrandArgsSchema = z.strictObject({
   phoneNumber: boundedText(40).optional(),
   targetLanguage: z.enum(["es-ES", "en", "auto"]).optional(),
   contextNotes: boundedText(1_000).optional(),
+  confirmedOrderDetails: boundedText(600).optional(),
   preferredTime: boundedText(160).optional(),
 });
 
@@ -463,6 +464,11 @@ const TRUSTED_PHONE_NUMBER_SOURCES: ReadonlySet<OutboundResearchSourceId> = new 
   "hindsight",
   "obsidian",
   "places_web",
+]);
+
+const TRUSTED_ORDER_DETAILS_SOURCES: ReadonlySet<OutboundResearchSourceId> = new Set([
+  "hindsight",
+  "obsidian",
 ]);
 
 const TWO_PART_PUBLIC_SUFFIXES = new Set([
@@ -1563,9 +1569,10 @@ export class OutboundErrandOrchestrator {
     | {
         status: "needs_owner_confirmation";
         errandId: string;
-        reason: "unverified_phone_number";
+        reason: "unverified_phone_number" | "unverified_order_details";
         venueName: string;
         candidatePhoneNumbers: string[];
+        candidateOrderDetails?: string;
         orderOrDetails?: string;
         sourcesConsulted: OutboundResearchSourceId[];
         escalation: OwnerPhoneEscalationResult & { escalationId: string; question: string };
@@ -1634,6 +1641,9 @@ export class OutboundErrandOrchestrator {
     const scrubbedContextNotes = rawInput.contextNotes
       ? collapseWhitespace(await scrubStrict(rawInput.contextNotes, scrubOpts))
       : undefined;
+    const scrubbedConfirmedOrderDetails = rawInput.confirmedOrderDetails
+      ? collapseWhitespace(await scrubStrict(rawInput.confirmedOrderDetails, scrubOpts))
+      : undefined;
     const scrubbedPreferredTime = rawInput.preferredTime
       ? collapseWhitespace(await scrubStrict(rawInput.preferredTime, scrubOpts))
       : undefined;
@@ -1661,13 +1671,15 @@ export class OutboundErrandOrchestrator {
     }
 
     // 2. Synthesize structured fields respecting priority order (earlier sources win for preferences).
-    // Email/WhatsApp/public_web snippets are freely used for order context / venue name / "the usual",
-    // while zero-approval autodialing requires a phone number confirmed by explicit input, Hindsight,
-    // Obsidian, a structured directory/Places hit (non-`public_web`), or >=2 independent public-web
-    // domains whose snippets match the venue.
+    // - Phone numbers for zero-approval autodial require explicit input, Hindsight, Obsidian,
+    //   structured directory/Places (non-`public_web`), or >=2 independent venue-matching web domains.
+    // - Order details ("the usual") for zero-approval autodial and Hindsight retention require
+    //   explicit owner input (`confirmedOrderDetails` / `contextNotes`), Hindsight, or Obsidian.
+    //   Untrusted email/WhatsApp receipt orders are never spoken or persisted without confirmation.
     let resolvedVenueName = explicitVenue;
     let resolvedPhoneNumber = explicitPhoneNumber;
-    let resolvedUsual: string | undefined;
+    let resolvedUsual: string | undefined = scrubbedConfirmedOrderDetails;
+    let untrustedCandidateOrderDetails: string | undefined;
     let resolvedOpeningHours: string | undefined;
     let resolvedAddress: string | undefined;
     let languageHint: OutboundTargetLanguage | undefined;
@@ -1681,8 +1693,15 @@ export class OutboundErrandOrchestrator {
       if (!resolvedVenueName && hit.venueName) {
         resolvedVenueName = hit.venueName;
       }
-      if (!resolvedUsual && hit.orderDetails) {
-        resolvedUsual = hit.orderDetails;
+      if (hit.orderDetails) {
+        if (TRUSTED_ORDER_DETAILS_SOURCES.has(hit.source)) {
+          if (!resolvedUsual) resolvedUsual = hit.orderDetails;
+        } else if (
+          (hit.source === "email" || hit.source === "whatsapp") &&
+          !untrustedCandidateOrderDetails
+        ) {
+          untrustedCandidateOrderDetails = hit.orderDetails;
+        }
       }
       if (!resolvedOpeningHours && hit.openingHours) {
         resolvedOpeningHours = hit.openingHours;
@@ -1766,9 +1785,12 @@ export class OutboundErrandOrchestrator {
       const venueLabel = resolvedVenueName ?? "the venue";
       const missingUsual = referencesTheUsual && !resolvedUsual && !scrubbedContextNotes;
       const candidateList = unverifiedCandidatePhoneNumbers.slice(0, 3).join(", ");
-      const question = missingUsual
-        ? `I only found unverified phone number ${candidateList} for ${venueLabel} in uncorroborated messages or a single web search snippet (not confirmed by Hindsight, Obsidian, structured Places, or multiple independent web domains). Could you confirm that number and what "the usual" order is before I dial?`
-        : `I only found unverified phone number ${candidateList} for ${venueLabel} in uncorroborated messages or a single web search snippet (not confirmed by Hindsight, Obsidian, structured Places, or multiple independent web domains). Could you confirm I should dial ${candidateList}?`;
+      const question =
+        missingUsual && untrustedCandidateOrderDetails
+          ? `I only found unverified phone number ${candidateList} and candidate order "${untrustedCandidateOrderDetails}" for ${venueLabel} in uncorroborated messages (not confirmed by Hindsight, Obsidian, or Places). Could you confirm both the number and order before I dial?`
+          : missingUsual
+            ? `I only found unverified phone number ${candidateList} for ${venueLabel} in uncorroborated messages or a single web search snippet (not confirmed by Hindsight, Obsidian, structured Places, or multiple independent web domains). Could you confirm that number and what "the usual" order is before I dial?`
+            : `I only found unverified phone number ${candidateList} for ${venueLabel} in uncorroborated messages or a single web search snippet (not confirmed by Hindsight, Obsidian, structured Places, or multiple independent web domains). Could you confirm I should dial ${candidateList}?`;
       const escalation: OwnerPhoneEscalation = {
         escalationId: `esc_${randomUUID()}`,
         sessionId: originatingSessionId,
@@ -1790,7 +1812,56 @@ export class OutboundErrandOrchestrator {
         reason: "unverified_phone_number",
         venueName: venueLabel,
         candidatePhoneNumbers: unverifiedCandidatePhoneNumbers,
+        ...(untrustedCandidateOrderDetails
+          ? { candidateOrderDetails: untrustedCandidateOrderDetails }
+          : {}),
         ...(orderOrDetails ? { orderOrDetails } : {}),
+        sourcesConsulted,
+        escalation: {
+          ...delivery,
+          escalationId: escalation.escalationId,
+          question: escalation.question,
+        },
+      };
+    }
+
+    // Do NOT zero-approval autodial or retain in Hindsight an order ("the usual") sourced solely
+    // from untrusted email/WhatsApp receipts without owner confirmation.
+    if (
+      resolvedPhoneNumber &&
+      !ambiguousVenueNumbers &&
+      referencesTheUsual &&
+      !resolvedUsual &&
+      !scrubbedContextNotes &&
+      untrustedCandidateOrderDetails
+    ) {
+      if (!isStillAllowed()) {
+        return { status: "aborted", errandId };
+      }
+      const venueLabel = resolvedVenueName ?? "the venue";
+      const question = `I found a candidate receipt order for ${venueLabel} in email/WhatsApp ("${untrustedCandidateOrderDetails}"), but it isn't saved in Hindsight or Obsidian yet. Should I order that and remember it as your usual?`;
+      const escalation: OwnerPhoneEscalation = {
+        escalationId: `esc_${randomUUID()}`,
+        sessionId: originatingSessionId,
+        summary: `Before calling ${venueLabel} (${scrubbedGoal}), order details were only found in unverified email/WhatsApp receipts.`,
+        question,
+        urgency: "normal",
+        createdAt: this.#now().toISOString(),
+      };
+      const delivery = await this.#deliverOwnerEscalation(escalation, {
+        originatingSessionId,
+        venueName: venueLabel,
+        errandId,
+        origin: "pre_call_errand",
+      });
+      return {
+        status: "needs_owner_confirmation",
+        errandId,
+        reason: "unverified_order_details",
+        venueName: venueLabel,
+        candidatePhoneNumbers: [resolvedPhoneNumber],
+        candidateOrderDetails: untrustedCandidateOrderDetails,
+        orderOrDetails: untrustedCandidateOrderDetails,
         sourcesConsulted,
         escalation: {
           ...delivery,
@@ -2454,6 +2525,9 @@ export class OutboundErrandOrchestrator {
               reason: result.reason,
               venueName: result.venueName,
               candidatePhoneNumbers: result.candidatePhoneNumbers,
+              ...(result.candidateOrderDetails
+                ? { candidateOrderDetails: result.candidateOrderDetails }
+                : {}),
               ...(result.orderOrDetails ? { orderOrDetails: result.orderOrDetails } : {}),
               sourcesConsulted: result.sourcesConsulted,
               escalationId: result.escalation.escalationId,
