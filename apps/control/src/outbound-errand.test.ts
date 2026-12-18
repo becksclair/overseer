@@ -3366,4 +3366,111 @@ describe("Wave 4A security and correctness regressions", () => {
     expect(dialed.brief.officialBusiness).toBe(false);
     expect(dialed.brief.clientNameForExternalParty).toBe("Rebecca Clair");
   });
+
+  test("full owner callback queue returns honest recorded/not-delivered status instead of claiming queued", async () => {
+    const control = new FakePhoneLineControl();
+    control.emitState("active", KEBAB_NUMBER, "outbound");
+    const orchestrator = createOrchestrator({
+      getPhoneLineSettings: () => makeSettings({ ownerPhoneNumbers: [OWNER_NUMBER] }),
+      phoneLineControl: control,
+      researchSources: {},
+      deliverOwnerChat: async () =>
+        makeChatDelivery({ delivered: false, persisted: true, liveClients: 0, pushSent: false }),
+    });
+
+    for (let i = 0; i < 8; i += 1) {
+      const queued = await orchestrator.handleOwnerEscalation(
+        makeEscalation({
+          escalationId: `esc_fill_${i}`,
+          sessionId: "phone-busy",
+          summary: `Question ${i}`,
+          question: `Confirm item ${i}?`,
+        }),
+        { originatingSessionId: "owner-origin", venueName: "Kebab El Sol" },
+      );
+      expect(queued.status).toBe("queued");
+      expect(queued.delivered).toBe(false);
+    }
+    expect(orchestrator.queuedOwnerCallbacks()).toHaveLength(8);
+
+    const overflow = await orchestrator.handleOwnerEscalation(
+      makeEscalation({
+        escalationId: "esc_overflow",
+        sessionId: "phone-busy",
+        summary: "Overflow question",
+        question: "Confirm overflow?",
+      }),
+      { originatingSessionId: "owner-origin", venueName: "Kebab El Sol" },
+    );
+    expect(overflow).toMatchObject({
+      delivered: false,
+      status: "recorded",
+      channel: "owner_phone_callback",
+    });
+    expect(overflow.note).toContain("queue is full");
+    expect(orchestrator.queuedOwnerCallbacks()).toHaveLength(8);
+  });
+
+  test("failed callback placement during drain advances to the next queued callback while line remains idle", async () => {
+    const control = new FakePhoneLineControl();
+    control.emitState("active", KEBAB_NUMBER, "outbound");
+    let attempt = 0;
+    control.placeCall = async (phoneNumber: string) => {
+      control.placeCalls.push(phoneNumber);
+      attempt += 1;
+      if (attempt === 1) {
+        return {
+          commandId: "cmd-fail-1",
+          ok: false,
+          error: "Transient dialer failure",
+          timestamp: new Date().toISOString(),
+        };
+      }
+      return {
+        commandId: "cmd-ok-2",
+        ok: true,
+        timestamp: new Date().toISOString(),
+      };
+    };
+
+    const orchestrator = createOrchestrator({
+      getPhoneLineSettings: () => makeSettings({ ownerPhoneNumbers: [OWNER_NUMBER] }),
+      phoneLineControl: control,
+      researchSources: {},
+      deliverOwnerChat: async () =>
+        makeChatDelivery({ delivered: false, persisted: true, liveClients: 0, pushSent: false }),
+    });
+
+    const first = await orchestrator.handleOwnerEscalation(
+      makeEscalation({
+        escalationId: "esc_drain_1",
+        sessionId: "phone-busy",
+        summary: "First question",
+        question: "First?",
+      }),
+      { originatingSessionId: "owner-origin", venueName: "Kebab El Sol" },
+    );
+    const second = await orchestrator.handleOwnerEscalation(
+      makeEscalation({
+        escalationId: "esc_drain_2",
+        sessionId: "phone-busy",
+        summary: "Second question",
+        question: "Second?",
+      }),
+      { originatingSessionId: "owner-origin", venueName: "Kebab El Sol" },
+    );
+    expect(first.status).toBe("queued");
+    expect(second.status).toBe("queued");
+    expect(orchestrator.queuedOwnerCallbacks()).toHaveLength(2);
+
+    // Line becomes idle: first queued callback fails placement, drain immediately advances to second.
+    control.emitState("ended", KEBAB_NUMBER, "outbound");
+
+    await until(() => control.placeCalls.length === 2, "drain advances past failed callback");
+    expect(control.placeCalls).toEqual([OWNER_NUMBER, OWNER_NUMBER]);
+    expect(orchestrator.queuedOwnerCallbacks()).toHaveLength(0);
+    const pending = orchestrator.pendingCalls();
+    expect(pending).toHaveLength(1);
+    expect(pending[0]!.escalationId).toBe("esc_drain_2");
+  });
 });

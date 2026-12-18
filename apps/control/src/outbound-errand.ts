@@ -2247,16 +2247,24 @@ export class OutboundErrandOrchestrator {
       control.isCellularCallInProgress() ||
       this.#pendingByErrandId.size > 0
     ) {
-      if (this.#queuedOwnerCallbacks.length < MAX_CALLBACK_QUEUE_SIZE) {
-        this.#queuedOwnerCallbacks.push({
-          escalation,
-          ownerNumber,
-          originatingSessionId: meta.originatingSessionId,
-          ...(meta.parentErrandId ? { parentErrandId: meta.parentErrandId } : {}),
-          ...(meta.venueName ? { venueName: meta.venueName } : {}),
-          queuedAt: this.#now().toISOString(),
-        });
+      if (this.#queuedOwnerCallbacks.length >= MAX_CALLBACK_QUEUE_SIZE) {
+        return {
+          delivered: false,
+          status: "recorded",
+          channel: "owner_phone_callback",
+          note: meta.chatAlreadyDelivered
+            ? "Owner did not reply in chat yet and the owner phone callback queue is full; this callback was dropped and not queued."
+            : "No active Overseer chat client is connected and the owner phone callback queue is full; this callback could not be queued. Do not tell the caller that Bex has been notified.",
+        };
       }
+      this.#queuedOwnerCallbacks.push({
+        escalation,
+        ownerNumber,
+        originatingSessionId: meta.originatingSessionId,
+        ...(meta.parentErrandId ? { parentErrandId: meta.parentErrandId } : {}),
+        ...(meta.venueName ? { venueName: meta.venueName } : {}),
+        queuedAt: this.#now().toISOString(),
+      });
       return {
         delivered: meta.chatAlreadyDelivered,
         status: "queued",
@@ -2468,14 +2476,38 @@ export class OutboundErrandOrchestrator {
     ) {
       return;
     }
-    const next = this.#queuedOwnerCallbacks.shift();
-    if (!next) return;
     this.#drainingCallback = true;
-    void this.#placeOwnerCallbackNow(next)
-      .catch((error: unknown) => this.#options.onError?.(error))
-      .finally(() => {
-        this.#drainingCallback = false;
-      });
+    void this.#drainQueuedOwnerCallbacks().finally(() => {
+      this.#drainingCallback = false;
+    });
+  }
+
+  async #drainQueuedOwnerCallbacks(): Promise<void> {
+    const control = this.#options.phoneLineControl;
+    if (!control) return;
+    let attempts = 0;
+    while (
+      !this.#closed &&
+      attempts < MAX_CALLBACK_QUEUE_SIZE &&
+      !this.#dialInFlight &&
+      !control.isCellularCallInProgress() &&
+      this.#pendingByErrandId.size === 0 &&
+      this.#queuedOwnerCallbacks.length > 0
+    ) {
+      if (!control.snapshot().connected) break;
+      const next = this.#queuedOwnerCallbacks.shift();
+      if (!next) break;
+      attempts += 1;
+      try {
+        const outcome = await this.#placeOwnerCallbackNow(next);
+        if (outcome.delivered) {
+          break;
+        }
+      } catch (error) {
+        this.#options.onError?.(error);
+      }
+      await Promise.resolve();
+    }
   }
 
   #pruneExpiredPending(): void {
