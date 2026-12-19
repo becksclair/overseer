@@ -9,7 +9,6 @@ import {
   readlink,
   rm,
   stat,
-  symlink,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -202,43 +201,30 @@ describe("buildLinuxDebPackage", () => {
   test("maps arm64 and uses the pure tar/ar fallback when dpkg-deb is unavailable", async () => {
     const root = await makeTempDir("overseer-deb-fallback-");
     const appDir = await makeAppDir(root);
-    const binDir = join(root, "bin");
-    await mkdir(binDir);
-    for (const command of ["tar", "ar", "gzip"]) {
-      const source = Bun.which(command);
-      expect(source).toBeTruthy();
-      await symlink(source!, join(binDir, command));
-    }
-    const originalPath = process.env.PATH;
-    process.env.PATH = binDir;
-    try {
-      expect(run("dpkg-deb", ["--version"]).error).toBeDefined();
-      const outputPath = join(root, "overseer_10.23.0_arm64.deb");
-      await buildLinuxDebPackage({
-        appDir,
-        version: "10.23.0",
-        arch: "arm64",
-        outputPath,
-        maintainer: "Builder <builder@example.invalid>",
-      });
-      const extractDir = join(root, "extracted");
-      await extractDeb(outputPath, extractDir);
-      for (const archive of ["control.tar.gz", "data.tar.gz"]) {
-        const listing = run("tar", ["-tvzf", join(extractDir, "ar", archive), "--numeric-owner"]);
-        expect(listing.status).toBe(0);
-        for (const line of listing.stdout.trim().split("\n")) {
-          expect(line).toMatch(/\s0\/0\s/u);
-        }
+    const outputPath = join(root, "overseer_10.23.0_arm64.deb");
+    await buildLinuxDebPackage({
+      appDir,
+      version: "10.23.0",
+      arch: "arm64",
+      outputPath,
+      maintainer: "Builder <builder@example.invalid>",
+      allowDpkgDeb: false,
+    });
+    const extractDir = join(root, "extracted");
+    await extractDeb(outputPath, extractDir);
+    for (const archive of ["control.tar.gz", "data.tar.gz"]) {
+      const listing = run("tar", ["-tvzf", join(extractDir, "ar", archive), "--numeric-owner"]);
+      expect(listing.status).toBe(0);
+      for (const line of listing.stdout.trim().split("\n")) {
+        expect(line).toMatch(/\s0\/0\s/u);
       }
-      const control = await readFile(join(extractDir, "control/control"), "utf8");
-      expect(control).toContain("Architecture: arm64\n");
-      expect(control).toContain("Maintainer: Builder <builder@example.invalid>\n");
-      expect(await readFile(join(extractDir, "data/opt/overseer/overseer"), "utf8")).toBe(
-        "#!/bin/sh\necho overseer\n",
-      );
-    } finally {
-      process.env.PATH = originalPath;
     }
+    const control = await readFile(join(extractDir, "control/control"), "utf8");
+    expect(control).toContain("Architecture: arm64\n");
+    expect(control).toContain("Maintainer: Builder <builder@example.invalid>\n");
+    expect(await readFile(join(extractDir, "data/opt/overseer/overseer"), "utf8")).toBe(
+      "#!/bin/sh\necho overseer\n",
+    );
   });
 
   test("rejects malformed version, arch, maintainer, and incomplete app directories", async () => {

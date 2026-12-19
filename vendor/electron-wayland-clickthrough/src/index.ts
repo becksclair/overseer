@@ -1,5 +1,30 @@
 import crypto from "node:crypto";
-import { runtime, type NativeBridge, type RuntimeState } from "./runtime.ts";
+import {
+  evaluateRuntimeCompatibility,
+  loadCompatibility,
+  type CompatibilityFile,
+  type RuntimeCompatibilityCheck,
+  type RuntimeEnvironment,
+} from "./compatibility.ts";
+import {
+  runtime,
+  type Backend,
+  type BootstrapStatus,
+  type CompatibilityTier,
+  type NativeBridge,
+  type RuntimeState,
+} from "./runtime.ts";
+
+export {
+  evaluateRuntimeCompatibility,
+  type Backend,
+  type BootstrapStatus,
+  type CompatibilityFile,
+  type CompatibilityTier,
+  type RuntimeCompatibilityCheck,
+  type RuntimeEnvironment,
+  type RuntimeState,
+};
 
 export interface InputRectangle {
   x: number;
@@ -30,6 +55,7 @@ export interface InputRegionResult {
 export interface InputRegionDiagnostics {
   backend: string;
   bootstrapStatus: string;
+  compatibilityTier?: CompatibilityTier | null;
   capabilities: { maxRectangles: number; emptyRegion: true; restore: true; observedRouting: false };
   disposed: boolean;
   generation: number;
@@ -60,11 +86,15 @@ export interface BrowserWindowLike {
   };
 }
 
+export interface Compatibility extends CompatibilityFile {
+  compatibilityTier: CompatibilityTier | null;
+}
+
 export interface InputRegionOptions {
   maxRects?: number;
   retriesMs?: readonly number[];
   backendState?: Pick<RuntimeState, "backend" | "status" | "reason"> &
-    Partial<Pick<RuntimeState, "native">>;
+    Partial<Pick<RuntimeState, "native" | "compatibilityTier">>;
   native?: NativeBridge | null;
 }
 
@@ -140,6 +170,7 @@ export function createInputRegionController(
   const diagnostics = (): InputRegionDiagnostics => ({
     backend: backendState.backend || "none",
     bootstrapStatus: backendState.status,
+    compatibilityTier: backendState.compatibilityTier ?? null,
     capabilities: {
       maxRectangles: maxRects,
       emptyRegion: true,
@@ -176,6 +207,7 @@ export function createInputRegionController(
       identified = true;
     } catch (error) {
       lastError = error instanceof Error ? error.message : String(error);
+      identified = false;
     }
     return identified;
   }
@@ -185,7 +217,12 @@ export function createInputRegionController(
     current: number,
     restoring = false,
   ): Promise<InputRegionResult> {
-    if (backendState.status !== "ready" || !native?.setInputRegion) return unavailable(current);
+    if (backendState.status !== "ready" || !native || typeof native.setInputRegion !== "function")
+      return unavailable(current);
+    const wireRects =
+      rectangles === null
+        ? null
+        : rectangles.map(({ x, y, width, height }) => ({ x, y, width, height }));
     for (const waitMs of retriesMs) {
       if (waitMs) await delay(waitMs);
       if (disposed || browserWindow.isDestroyed())
@@ -200,7 +237,7 @@ export function createInputRegionController(
         });
       if (!identifySurface()) continue;
       try {
-        if (native.setInputRegion(surfaceToken, rectangles)) {
+        if (native.setInputRegion(surfaceToken, wireRects)) {
           if (browserWindow.webContents && !browserWindow.webContents.isDestroyed())
             browserWindow.webContents.invalidate();
           lastError = null;
@@ -313,15 +350,18 @@ export function createInputRegionController(
   return controller;
 }
 
-export function getCompatibility() {
-  return {
-    schemaVersion: 1 as const,
-    platform: "linux" as const,
-    arch: "x64" as const,
-    session: "wayland" as const,
-    electronVersions: ["45.4.1"],
-    minimumGlibc: null,
-  };
+export function getBootstrapStatus(): RuntimeState {
+  const state = runtime();
+  return { ...state, attemptedPaths: [...state.attemptedPaths] };
+}
+
+export function getCompatibility(): Compatibility {
+  const file = loadCompatibility();
+  const state = runtime();
+  const compatibilityTier = state.attempted
+    ? state.compatibilityTier
+    : evaluateRuntimeCompatibility(file).compatibilityTier;
+  return { ...file, compatibilityTier };
 }
 
 export { installEarlyBootstrap } from "./early.ts";

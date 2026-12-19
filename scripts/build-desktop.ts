@@ -1,26 +1,85 @@
-import { copyFile, mkdir } from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { lstatSync, readFileSync, statSync } from "node:fs";
+import { chmod, copyFile, lstat, mkdir, mkdtemp, readFile, rename, rm } from "node:fs/promises";
 import { homedir } from "node:os";
-import { isAbsolute, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 
 const projectRoot = resolve(import.meta.dir, "..");
-const EWC_NATIVE_NAME = "electron-wayland-clickthrough.linux-x64-gnu.node";
+export const EWC_NATIVE_NAME = "electron-wayland-clickthrough.linux-x64-gnu.node";
+export const EWC_PREBUILT_REPO = "becksclair/electron-wayland-clickthrough";
+export const EWC_PREBUILT_TAG = "v0.2.0";
+export const EWC_PREBUILT_SHA256 =
+  "68a91274cc37e017d52cfac60c2ed1aa6f1b76a9125e1050541dbb4cb4dcbec3";
+const EWC_DOWNLOAD_TIMEOUT_MS = 60_000;
 
-function resolveLinuxClickthroughArtifact(): string | undefined {
-  if (process.platform !== "linux" || process.arch !== "x64") return undefined;
-  const candidates = [
-    process.env.EWC_NATIVE_PATH,
+export interface ResolveLinuxClickthroughOptions {
+  platform?: NodeJS.Platform;
+  arch?: string;
+  env?: NodeJS.ProcessEnv;
+  homeDir?: string;
+  projectRootDir?: string;
+  expectedSha256?: string;
+}
+
+export interface EnsureLinuxClickthroughOptions extends ResolveLinuxClickthroughOptions {
+  findGh?: () => string | null;
+  runGhDownload?: (command: string[]) => Promise<boolean>;
+}
+
+function isExistingFileSync(filePath: string): boolean {
+  try {
+    return statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function isVerifiedCachedFileSync(filePath: string, expectedSha256: string): boolean {
+  try {
+    if (!lstatSync(filePath).isFile()) return false;
+    const digest = createHash("sha256").update(readFileSync(filePath)).digest("hex");
+    return digest === expectedSha256;
+  } catch {
+    return false;
+  }
+}
+
+export function pinnedLinuxClickthroughCachePath(homeDir = homedir()): string {
+  return resolve(
+    homeDir,
+    ".local",
+    "lib",
+    "electron-wayland-clickthrough",
+    EWC_PREBUILT_TAG,
+    EWC_NATIVE_NAME,
+  );
+}
+
+export function resolveLinuxClickthroughArtifact(
+  options: ResolveLinuxClickthroughOptions = {},
+): string | undefined {
+  const platform = options.platform ?? process.platform;
+  const arch = options.arch ?? process.arch;
+  if (platform !== "linux" || arch !== "x64") return undefined;
+
+  const env = options.env ?? process.env;
+  const homeDir = options.homeDir ?? homedir();
+  const rootDir = options.projectRootDir ?? projectRoot;
+  const expectedSha256 = options.expectedSha256 ?? EWC_PREBUILT_SHA256;
+
+  const localCandidates = [
+    env.EWC_NATIVE_PATH,
     resolve(
-      projectRoot,
+      rootDir,
       "..",
       "electron-wayland-clickthrough",
       "packages",
       "linux-x64-gnu",
       EWC_NATIVE_NAME,
     ),
-    resolve(homedir(), ".local", "lib", "electron-wayland-clickthrough", EWC_NATIVE_NAME),
+    resolve(homeDir, ".local", "lib", "electron-wayland-clickthrough", EWC_NATIVE_NAME),
     resolve(
-      homedir(),
+      homeDir,
       "projects",
       "electron-wayland-clickthrough",
       "packages",
@@ -28,7 +87,107 @@ function resolveLinuxClickthroughArtifact(): string | undefined {
       EWC_NATIVE_NAME,
     ),
   ].filter((candidate): candidate is string => Boolean(candidate));
-  return candidates.find((candidate) => existsSync(candidate));
+
+  const localMatch = localCandidates.find((candidate) => isExistingFileSync(candidate));
+  if (localMatch) return localMatch;
+
+  const cachePath = pinnedLinuxClickthroughCachePath(homeDir);
+  if (isVerifiedCachedFileSync(cachePath, expectedSha256)) return cachePath;
+  return undefined;
+}
+
+async function defaultRunGhDownload(command: string[]): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const child = Bun.spawn(command, {
+      cwd: projectRoot,
+      env: { ...process.env, GH_PROMPT_DISABLED: "1" },
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    const timedOut = new Promise<"timeout">((resolveTimeout) => {
+      timer = setTimeout(() => {
+        child.kill("SIGKILL");
+        resolveTimeout("timeout");
+      }, EWC_DOWNLOAD_TIMEOUT_MS);
+      timer.unref?.();
+    });
+    const outcome = await Promise.race([child.exited, timedOut]);
+    if (outcome === "timeout") {
+      await child.exited.catch(() => undefined);
+      return false;
+    }
+    return outcome === 0;
+  } catch {
+    return false;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export async function ensureLinuxClickthroughArtifact(
+  options: EnsureLinuxClickthroughOptions = {},
+): Promise<string | undefined> {
+  const platform = options.platform ?? process.platform;
+  const arch = options.arch ?? process.arch;
+  if (platform !== "linux" || arch !== "x64") return undefined;
+
+  const resolved = resolveLinuxClickthroughArtifact(options);
+  if (resolved) return resolved;
+
+  const env = options.env ?? process.env;
+  if (env.EWC_PREBUILT_DOWNLOAD === "0") return undefined;
+
+  const ghExecutable = (options.findGh ?? (() => Bun.which("gh")))();
+  if (!ghExecutable) return undefined;
+
+  const homeDir = options.homeDir ?? homedir();
+  const expectedSha256 = options.expectedSha256 ?? EWC_PREBUILT_SHA256;
+  const cachePath = pinnedLinuxClickthroughCachePath(homeDir);
+  const cacheDir = resolve(cachePath, "..");
+  const runDownload = options.runGhDownload ?? defaultRunGhDownload;
+
+  try {
+    await mkdir(cacheDir, { recursive: true });
+    const tempDir = await mkdtemp(join(cacheDir, ".ewc-download-"));
+    try {
+      const downloaded = await runDownload([
+        ghExecutable,
+        "release",
+        "download",
+        EWC_PREBUILT_TAG,
+        "--repo",
+        EWC_PREBUILT_REPO,
+        "--pattern",
+        EWC_NATIVE_NAME,
+        "--dir",
+        tempDir,
+      ]);
+      if (!downloaded) return undefined;
+
+      const downloadedPath = join(tempDir, EWC_NATIVE_NAME);
+      const info = await lstat(downloadedPath).catch(() => undefined);
+      if (!info?.isFile()) return undefined;
+
+      const digest = createHash("sha256")
+        .update(await readFile(downloadedPath))
+        .digest("hex");
+      if (digest !== expectedSha256) {
+        console.warn(
+          `Discarded downloaded ${EWC_NATIVE_NAME}: SHA-256 ${digest} does not match pinned ${expectedSha256}`,
+        );
+        return undefined;
+      }
+
+      await chmod(downloadedPath, 0o755);
+      await rename(downloadedPath, cachePath);
+      return cachePath;
+    } finally {
+      await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  } catch {
+    return undefined;
+  }
 }
 
 export interface DesktopBuildOutputs {
@@ -98,7 +257,7 @@ export async function buildDesktopMainArtifacts(
     ]);
   }
   if (process.platform === "linux" && process.arch === "x64") {
-    const clickthroughArtifact = resolveLinuxClickthroughArtifact();
+    const clickthroughArtifact = await ensureLinuxClickthroughArtifact();
     if (clickthroughArtifact) {
       await copyFile(clickthroughArtifact, resolve(outputRoot, EWC_NATIVE_NAME));
     }

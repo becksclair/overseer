@@ -20,14 +20,18 @@ function fakeWindow(nativeCalls: Array<unknown>) {
 }
 
 describe("private input-regions dependency gates", () => {
-  test("keeps the exact runtime allowlist and unresolved support floor", () => {
+  test("keeps the verified Electron list and ABI compatibility contract", () => {
     expect(getCompatibility()).toEqual({
       schemaVersion: 1,
       platform: "linux",
       arch: "x64",
       session: "wayland",
-      electronVersions: ["45.4.1"],
+      electronVersions: ["42.1.0", "45.4.1"],
+      verifiedElectronVersions: ["42.1.0", "45.4.1"],
+      minimumElectronMajor: 35,
+      minimumNapiVersion: 9,
       minimumGlibc: null,
+      compatibilityTier: null,
     });
   });
 

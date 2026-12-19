@@ -1,6 +1,13 @@
 import { createRequire } from "node:module";
 import path from "node:path";
-import { replaceRuntime, runtime, type NativeBridge } from "./runtime.ts";
+import { evaluateRuntimeCompatibility, loadCompatibility } from "./compatibility.ts";
+import {
+  replaceRuntime,
+  runtime,
+  type CompatibilityTier,
+  type NativeBridge,
+  type RuntimeState,
+} from "./runtime.ts";
 
 // Every native candidate is absolute. Anchor createRequire in the installed
 // resources directory so bundling cannot bake a source-checkout URL into the
@@ -11,11 +18,11 @@ const require = createRequire(
     "__electron_wayland_clickthrough_bootstrap.cjs",
   ),
 );
-const ELECTRON_VERSIONS = new Set(["45.4.1"]);
+const compatibility = loadCompatibility();
 const NATIVE_NAME = "electron-wayland-clickthrough.linux-x64-gnu.node";
 
-function unsupported(reason: string) {
-  return replaceRuntime({ attempted: true, status: "unsupported", reason });
+function unsupported(reason: string, extra: Partial<RuntimeState> = {}): RuntimeState {
+  return replaceRuntime({ attempted: true, status: "unsupported", reason, ...extra });
 }
 
 function candidates(): string[] {
@@ -28,54 +35,119 @@ function candidates(): string[] {
   return [...new Set(paths)];
 }
 
-export function installEarlyBootstrap() {
+function probeNativeExports(loaded: unknown): NativeBridge | null {
+  if (!loaded || typeof loaded !== "object") return null;
+  const candidate = loaded as NativeBridge;
+  if (
+    typeof candidate.bootstrapStatus !== "function" ||
+    typeof candidate.setInputRegion !== "function"
+  ) {
+    return null;
+  }
+  return candidate;
+}
+
+function isValidBootstrapStatus(
+  value: unknown,
+): value is { intercepted: boolean; reason?: string; activeConnections?: number } {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const candidate = value as {
+    intercepted?: unknown;
+    reason?: unknown;
+    activeConnections?: unknown;
+  };
+  if (typeof candidate.intercepted !== "boolean") return false;
+  if (candidate.reason !== undefined && typeof candidate.reason !== "string") return false;
+  if (
+    candidate.activeConnections !== undefined &&
+    (typeof candidate.activeConnections !== "number" ||
+      !Number.isFinite(candidate.activeConnections))
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function installEarlyBootstrap(): RuntimeState {
   const existing = runtime();
   if (existing.attempted) return existing;
-  if (process.platform !== "linux")
-    return unsupported(`platform ${process.platform} is not allowlisted`);
-  if (process.arch !== "x64") return unsupported(`architecture ${process.arch} is not allowlisted`);
-  if (!process.env.WAYLAND_DISPLAY || process.env.XDG_SESSION_TYPE === "x11")
-    return unsupported("native Wayland session is required");
-  const electronVersion = process.versions.electron ?? "";
-  if (!ELECTRON_VERSIONS.has(electronVersion))
-    return unsupported(`Electron ${electronVersion || "unknown"} is not allowlisted`);
 
+  const check = evaluateRuntimeCompatibility(compatibility);
+  if (!check.supported) return unsupported(check.reason);
+
+  const compatibilityTier: CompatibilityTier = check.compatibilityTier;
   const attemptedPaths: string[] = [];
   const errors: string[] = [];
+
   for (const candidate of candidates()) {
     attemptedPaths.push(candidate);
+    let loaded: unknown;
     try {
-      const native = require(candidate) as NativeBridge;
-      const status = native.bootstrapStatus?.() ?? null;
-      if (!status || status.intercepted !== true)
-        return replaceRuntime({
-          attempted: true,
-          attemptedPaths,
-          backend: "wayland-proxy",
-          native,
-          loadedFrom: candidate,
-          status: "not-intercepted",
-          reason: status?.reason || "native bridge loaded without confirmed early interception",
-        });
+      loaded = require(candidate);
+    } catch (error) {
+      errors.push(`${candidate}: ${error instanceof Error ? error.message : String(error)}`);
+      continue;
+    }
+
+    const native = probeNativeExports(loaded);
+    if (!native) {
+      return unsupported(
+        `native bridge at ${candidate} is missing required exports (bootstrapStatus, setInputRegion)`,
+        { attemptedPaths },
+      );
+    }
+
+    let status: unknown;
+    try {
+      status = native.bootstrapStatus!();
+    } catch (error) {
+      return unsupported(
+        `native bridge bootstrapStatus() failed at ${candidate}: ${error instanceof Error ? error.message : String(error)}`,
+        { attemptedPaths },
+      );
+    }
+
+    if (!isValidBootstrapStatus(status)) {
+      return unsupported(
+        `native bridge bootstrapStatus() at ${candidate} returned an invalid status object`,
+        { attemptedPaths },
+      );
+    }
+
+    if (status.intercepted !== true) {
       return replaceRuntime({
         attempted: true,
         attemptedPaths,
         backend: "wayland-proxy",
+        compatibilityTier,
         native,
         loadedFrom: candidate,
-        status: "ready",
-        reason: "allowlisted proxy intercepted before Electron startup",
+        status: "not-intercepted",
+        reason: status.reason || "native bridge loaded without confirmed early interception",
       });
-    } catch (error) {
-      errors.push(`${candidate}: ${error instanceof Error ? error.message : String(error)}`);
     }
+
+    return replaceRuntime({
+      attempted: true,
+      attemptedPaths,
+      backend: "wayland-proxy",
+      compatibilityTier,
+      native,
+      loadedFrom: candidate,
+      status: "ready",
+      reason:
+        compatibilityTier === "verified"
+          ? "verified proxy intercepted before Electron startup"
+          : "ABI-probed proxy intercepted before Electron startup",
+    });
   }
-  return replaceRuntime({
-    attempted: true,
-    attemptedPaths,
-    status: "unavailable",
-    reason: errors.join("; ").slice(0, 2048) || "native artifact path is unavailable",
-  });
+
+  return unsupported(
+    errors.length > 0
+      ? `failed to load native bridge: ${errors.join("; ")}`.slice(0, 2048)
+      : "native artifact path is unavailable",
+    { attemptedPaths },
+  );
 }
 
 export default installEarlyBootstrap();

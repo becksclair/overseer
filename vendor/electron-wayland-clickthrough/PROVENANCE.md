@@ -1,12 +1,14 @@
 # Private dependency snapshot
 
 This directory is the TypeScript consumer surface derived from private repository
-`electron-wayland-clickthrough` at commit `b3f34aa29b0cb2323c135792ccd2117b7405b86f`,
-with its Electron compatibility target updated for Electron 45.4.1.
+`becksclair/electron-wayland-clickthrough` at tag `v0.2.0` (`e91fd11`).
 
-It remains private and supports only Linux x64 glibc, native Wayland, Electron
-45.4.1, with KWin and headless wlroots (`labwc`) as verified environments. No minimum glibc,
-publication readiness, other Electron release, or other compositor is claimed.
-The native artifact is deliberately not vendored here: release staging requires
-an explicit inspected artifact and places it outside ASAR at Electron's
-`resourcesPath` (or beside the bundled main script for unpackaged development/QA runs).
+It supports Linux x64 glibc on native Wayland with ABI compatibility probing
+(`minimumElectronMajor: 35`, `minimumNapiVersion: 9`) and verified evidence for
+Electron `42.1.0` and `45.4.1` (KWin and headless wlroots/`labwc`).
+
+The native `.node` binary is deliberately not vendored here: `scripts/build-desktop.ts`
+resolves a local build or downloads and SHA-256-verifies the pinned `v0.2.0` release
+asset into `~/.local/lib/electron-wayland-clickthrough/v0.2.0/`, and release staging
+places it outside ASAR at Electron's `resourcesPath` (or beside the bundled main script
+for unpackaged development/QA runs).
