@@ -133,6 +133,7 @@ import {
 } from "@overseer/provider-openai";
 import {
   activateDesktopWarmPeer,
+  waitForMicrophoneAccess,
   untilCallEnds,
   DesktopInstantConnectPrewarmer,
   hasInboundAudioStarted,
@@ -2181,7 +2182,9 @@ type ActiveDesktopCallLatency = {
 
 let activeCallLatency: ActiveDesktopCallLatency | undefined;
 let callLifetime = new AbortController();
-let hasOpenAiLeg = false;
+// Only a committed call owns session-wide hangup (including analysis swaps).
+// Between recovery and replacement we own just the retired warm provider ID.
+let openAiHangup: { providerSessionId?: string } | undefined;
 
 function clearDesktopCallLatencyTimers(tracker: ActiveDesktopCallLatency | undefined) {
   if (!tracker) return;
@@ -3763,8 +3766,11 @@ function playGeminiAudio(mimeType: string, data: string) {
 let syntheticMicrophone: SyntheticMicrophone | undefined;
 
 /** Capture the microphone, asking the OS for access first where it gates it (macOS). */
-async function openMicrophone(signal?: AbortSignal): Promise<MediaStream> {
-  const access = await window.overseer.voice.microphoneAccess();
+async function openMicrophone(
+  signal?: AbortSignal,
+  nativeAccess = window.overseer.voice.microphoneAccess(),
+): Promise<MediaStream> {
+  const access = await nativeAccess;
   signal?.throwIfAborted();
   if (!access.granted) throw new Error(access.reason);
   if (access.synthetic) {
@@ -4229,7 +4235,16 @@ const analysisSwapQueue = createAnalysisModeSwapQueue({
   },
 });
 
-async function prepareOpenAiMicrophone(signal: AbortSignal) {
+function prepareOpenAiMicrophone(signal: AbortSignal) {
+  const nativeAccess = window.overseer.voice.microphoneAccess();
+  const capture = captureOpenAiMicrophone(signal, nativeAccess);
+  return { nativeAccess, capture };
+}
+
+async function captureOpenAiMicrophone(
+  signal: AbortSignal,
+  nativeAccess: ReturnType<typeof window.overseer.voice.microphoneAccess>,
+) {
   const context = new AudioContext();
   audioContext = context;
   const workletUrl =
@@ -4237,7 +4252,7 @@ async function prepareOpenAiMicrophone(signal: AbortSignal) {
       ? "/src/opening-audio-worklet.ts"
       : "./dist/opening-audio-worklet.js";
   const [stream] = await Promise.all([
-    openMicrophone(signal).then((mic) => {
+    openMicrophone(signal, nativeAccess).then((mic) => {
       const stop = () => mic.getTracks().forEach((track) => track.stop());
       if (signal.aborted) stop();
       else signal.addEventListener("abort", stop, { once: true });
@@ -4300,7 +4315,7 @@ async function prepareOpenAiMicrophone(signal: AbortSignal) {
 
 async function startMedia(
   dcid: OwningClientSession["openaiDataChannelId"],
-  capture: ReturnType<typeof prepareOpenAiMicrophone>,
+  { nativeAccess, capture }: ReturnType<typeof prepareOpenAiMicrophone>,
   tapAtMs: number,
 ) {
   if (!identity) throw new Error("Control session is not ready");
@@ -4311,13 +4326,13 @@ async function startMedia(
   activeCallLatency = undefined;
   const signal = callLifetime.signal;
   signal.throwIfAborted();
-  // An unresolved system prompt can outlast the greeting. Only overlap answer
-  // application with capture when the browser already reports permission.
-  const permission = await untilCallEnds(
+  await waitForMicrophoneAccess(
+    nativeAccess,
     navigator.permissions.query({ name: "microphone" as PermissionName }).catch(() => undefined),
+    capture,
     signal,
   );
-  if (permission?.state !== "granted") await untilCallEnds(capture, signal);
+  signal.throwIfAborted();
   const warmCheck = desktopPrewarmer.takeReady(currentSessionId, dcid);
   let fallbackReason: string | undefined = warmCheck.ready
     ? undefined
@@ -4346,8 +4361,12 @@ async function startMedia(
         identity?.sessionId === currentSessionId &&
         identity.connectionEpoch === activationIdentity.connectionEpoch,
       activateConnection: (request) => window.overseer.activateConnection(request),
-      endCall: (providerSessionId) =>
-        window.overseer.endCall({ ...activationIdentity, providerSessionId }),
+      endCall: async (providerSessionId) => {
+        const result = await window.overseer.endCall({ ...activationIdentity, providerSessionId });
+        return (
+          result.available && (result.body as { closed?: boolean } | undefined)?.closed === true
+        );
+      },
       recoverCall: async (providerSessionId) => {
         const result = await window.overseer.endCall({
           ...activationIdentity,
@@ -4355,12 +4374,14 @@ async function startMedia(
           reason: "media-recovery",
         });
         if (!result.available) throw new Error(result.reason);
+        if ((result.body as { closed?: boolean } | undefined)?.closed !== true)
+          throw new Error("Warm call recovery was not confirmed");
       },
     }).finally(() => signal.removeEventListener("abort", cancelPeer));
     if (activation.outcome === "cancelled")
       throw new Error("Voice session changed during activation");
     if (activation.outcome === "activated") {
-      hasOpenAiLeg = true;
+      openAiHangup = {};
       (await capture).open(currentSessionId);
       const warmTracker: ActiveDesktopCallLatency = {
         voiceSessionId: currentSessionId,
@@ -4401,6 +4422,8 @@ async function startMedia(
       analyserFrame = requestAnimationFrame(updateOrbAudio);
       return;
     }
+    if (activation.replacingProviderSessionId)
+      openAiHangup = { providerSessionId: activation.replacingProviderSessionId };
     // Fallback path: ensure no stale peer/audio references exist before transparent direct call.
     clearDesktopCallLatencyTimers(activeCallLatency);
     activeCallLatency = undefined;
@@ -4452,12 +4475,12 @@ async function startMedia(
   await currentPeer.setLocalDescription(await currentPeer.createOffer());
   signal.throwIfAborted();
   directTracker.marks.offerReadyAtMs = performance.now();
-  hasOpenAiLeg = true;
   const call = await window.overseer.createCall(currentPeer.localDescription?.sdp ?? "", dcid, {
     supportsAnalysisSwap: true,
   });
-  signal.throwIfAborted();
   if (!call.available) throw new Error(call.reason);
+  openAiHangup = {};
+  signal.throwIfAborted();
   await currentPeer.setRemoteDescription({
     type: "answer",
     sdp: call.answerSdp,
@@ -4527,9 +4550,10 @@ async function stopSession() {
   await discardComposerAttachments();
   if (voiceProvider === "gemini") {
     await window.overseer.gemini.close();
-  } else if (identity && hasOpenAiLeg) {
-    hasOpenAiLeg = false;
-    const result = await window.overseer.endCall(identity);
+  } else if (identity && openAiHangup) {
+    const target = { ...identity, ...openAiHangup };
+    openAiHangup = undefined;
+    const result = await window.overseer.endCall(target);
     if (!result.available) endCallError = new Error(result.reason);
   }
   await window.overseer.control.disconnect();
@@ -4674,7 +4698,7 @@ async function startSession() {
     const capture =
       voiceProvider === "openai" ? prepareOpenAiMicrophone(callLifetime.signal) : undefined;
     // Control may fail before startMedia consumes the microphone result.
-    void capture?.catch(() => {});
+    void capture?.capture.catch(() => {});
     syncCamera();
     const connected = identity?.sessionId === sessionSelection.sessionId ? identity : undefined;
     if (resumeExisting && !connected) clearTimeline("Replaying session history…");

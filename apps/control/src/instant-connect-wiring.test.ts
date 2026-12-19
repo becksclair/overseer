@@ -1939,6 +1939,23 @@ describe("Control daemon Instant Connect wiring", () => {
       post("calls", { providerSessionId, connectionEpoch: desktopA.epoch }, "DELETE");
     expect((await end("sess_different")).ok).toBe(false);
     expect(socketA.closed).toBe(false);
+    const recover = await post(
+      "calls",
+      {
+        providerSessionId: "sess_canary_wire_a",
+        connectionEpoch: desktopA.epoch,
+        reason: "media-recovery",
+      },
+      "DELETE",
+    );
+    expect(await recover.json()).toEqual({ closed: true });
+    const occupied = await post("connections", {
+      sdp: "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n",
+      dcid: 4,
+      surface: "desktop",
+    });
+    expect(occupied.status).toBe(409);
+    // End during recovery must retire the retained logical call even without a replacement POST.
     expect((await end("sess_canary_wire_a")).ok).toBe(true);
     const repeat = await post("connections", {
       sdp: "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n",
