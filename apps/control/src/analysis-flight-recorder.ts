@@ -71,7 +71,8 @@ export function categorizeFlightEvent(type: string): FlightRecorderCategory {
     type === "phone_call.tool"
   )
     return "tool";
-  if (type.startsWith("desktop.") || type === "DESKTOP_EXPIRED") return "desktop";
+  if (type.startsWith("desktop.") || type.startsWith("computer_use.") || type === "DESKTOP_EXPIRED")
+    return "desktop";
   if (
     type.startsWith("brain.") ||
     type === "report.withheld" ||

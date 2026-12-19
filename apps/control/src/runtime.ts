@@ -20,6 +20,7 @@ import type { DesktopFiles } from "./desktop-files.ts";
 import { createDesktopPhrases } from "./desktop-phrases.ts";
 import type { CameraSessions } from "./camera-sessions.ts";
 import { summarizeFramePose, type SpatialTraceRing } from "./analysis-spatial-trace.ts";
+import { AnalysisTurnLedger } from "./analysis-turn-ledger.ts";
 import type { SessionFlightRecorder } from "./analysis-flight-recorder.ts";
 import { AnalysisModeCoordinator, type AnalysisBrainFactory } from "./analysis-mode.ts";
 import {
@@ -88,6 +89,7 @@ import {
 import type {
   AndroidScreenOffer,
   AnswerPicker,
+  CausalObserver,
   FunctionCall,
   LiveAnalysisModeChange,
   LiveAnalysisQuestion,
@@ -586,6 +588,7 @@ export type OperatorRuntimeOptions = Omit<
       providerSessionId: string,
       expectedBindingToken: string,
     ): Promise<boolean>;
+    setCausalObserver?: (observer?: CausalObserver) => void;
     createCall(input: {
       voiceSessionId: string;
       isMediaReconnect?: boolean;
@@ -1512,6 +1515,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   const analysisCoordinator = options.analysisMode
     ? new AnalysisModeCoordinator(options.analysisMode.brain)
     : undefined;
+  const turnLedger = analysisCoordinator ? new AnalysisTurnLedger() : undefined;
   const btwConfig = options.btwMode;
   const btwCoordinator = btwConfig
     ? new BtwCoordinator(btwConfig.brain, {
@@ -3004,6 +3008,16 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       .queuedTaskDispatches()
       .findLast((task) => task.sessionId === sessionId && (id === undefined || task.taskId === id));
 
+  if (turnLedger)
+    options.openAiRealtime?.setCausalObserver?.((start) => {
+      const { sessionId } = start;
+      const concurrent = ledger
+        .queuedTaskDispatches()
+        .filter((task) => task.sessionId === sessionId)
+        .map((task) => task.taskId);
+      if (slot.task?.sessionId === sessionId) concurrent.push(slot.task.taskId);
+      return turnLedger.observe(start, concurrent);
+    });
   const decide = (command: CommandEnvelope) =>
     decision(
       command,
@@ -3171,6 +3185,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       options.camera?.closeSession(sessionId);
       options.analysisMode?.spatialTrace?.clearSession(sessionId);
       options.analysisMode?.flightRecorder?.clearSession(sessionId);
+      turnLedger?.clearSession(sessionId);
       void analysisCoordinator?.exit(sessionId).catch((error: unknown) => options.onError?.(error));
     } else {
       options.camera?.pauseProviderLeg?.(sessionId);
@@ -3933,6 +3948,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       // Its interrupted turn holds the thread until it ends.
       cancelActive(task, claimed.commandId, true);
     } else {
+      if (claimed.kind === "permission_once" || claimed.kind === "permission_reject")
+        turnLedger?.record("tool", {
+          session: task.sessionId,
+          task: task.commandId,
+          name: "operator_permission",
+          outcome: claimed.kind === "permission_once" ? "allowed" : "denied",
+        });
       ledger.transitionOperatorAction(claimed.commandId, "dispatching", "completed");
     }
     return result.kind;
@@ -4853,6 +4875,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       ledger.commitCommand(command, decide, service.publish, undefined, undefined, {
         desktop: true,
       });
+      turnLedger?.linkRequest(q, desktopTaskId, id);
       const pending = ledger.taskDispatchForCommand(id);
       if (!pending) throw new Error("Missing desktop dispatch");
       spokenDesktop = {
@@ -7231,6 +7254,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     });
   } catch (error) {
     eventAbort?.abort();
+    if (turnLedger) options.openAiRealtime?.setCausalObserver?.(undefined);
+    turnLedger?.close();
     if (ownsLedger) ledger.close();
     throw error;
   }
@@ -7738,6 +7763,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       case "display":
         return publishDisplay(task, event, eventId);
       case "progress":
+        if (event.approval)
+          turnLedger?.record("tool", {
+            session: task.sessionId,
+            task: task.commandId,
+            name: "operator_permission",
+            outcome: "approval_required",
+          });
         append(task, {
           ...base,
           type: "TaskProgress",
@@ -8855,6 +8887,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         ...(offered.transcriptTail ? { transcriptTail: offered.transcriptTail } : {}),
       },
     );
+    turnLedger?.linkRequest(call, delegatedTaskId, commandId);
     // Once the operator answers, send it even if the call never heard it was held.
     drainSoon();
   };
@@ -9174,6 +9207,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       providerSessionId: call.providerSessionId,
       providerCallId: call.providerCallId,
     });
+    turnLedger?.linkRequest(call, delegatedTaskId, commandId);
     const pending = ledger.taskDispatchForCommand(commandId);
     if (!pending) throw new Error(`Missing task dispatch ${commandId}`);
     // The background goes only to the operator: the task stays her words, which the turn and
@@ -9729,6 +9763,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       const answer = await analysisCoordinator.ask(sessionId, question.text, {
         model: cfg.model,
         locale: sessionLocale(sessionId),
+        turnLedger,
         flightRecorder: cfg.flightRecorder,
         spatialTrace: cfg.spatialTrace,
         liveVideoInspector: { inspect: (sid) => service.inspectLiveVideo(sid) },
@@ -10214,6 +10249,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       if (ownsOutboundErrands) outboundErrands?.close();
       unsubscribeWorkGraph?.();
       unsubscribePlugins?.();
+      if (turnLedger) options.openAiRealtime?.setCausalObserver?.(undefined);
+      turnLedger?.close();
       await analysisCoordinator?.close().catch((error: unknown) => options.onError?.(error));
       await btwCoordinator?.close().catch((error: unknown) => options.onError?.(error));
       await options.brainSubagents?.close().catch((error: unknown) => options.onError?.(error));
