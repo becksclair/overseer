@@ -1,12 +1,79 @@
 import {
+  DEFAULT_PHONE_LINE_SETTINGS,
   E164_PHONE_NUMBER_PATTERN,
   PHONE_LINE_MAX_OWNER_NUMBERS,
   phoneLinePassphraseInputSchema,
   phoneLineSettingsSchema,
   phoneLineSettingsUpdateSchema,
+  type PhoneLineAudioBackend,
   type PhoneLineSettings,
   type PhoneLineSettingsUpdate,
 } from "@overseer/protocol";
+import type { NativeAudioStatus } from "./phone-line-controller.ts";
+
+export const PHONE_LINE_AUDIO_BACKEND_OPTIONS: ReadonlyArray<{
+  value: PhoneLineAudioBackend;
+  label: string;
+}> = [
+  { value: "auto", label: "Auto (Native if available, else Vocalis)" },
+  { value: "native", label: "Native On-Device (Shizuku / Root)" },
+  { value: "vocalis", label: "SkyPhone via Vocalis" },
+];
+
+export type AndroidNativeAudioPresentation = {
+  title: string;
+  detail: string;
+  tone: "ready" | "action" | "fallback";
+  showGrantShizuku: boolean;
+};
+
+export function describeAndroidNativeAudioStatus(
+  status: NativeAudioStatus | null,
+): AndroidNativeAudioPresentation {
+  if (status?.available && status.mode === "priv_app") {
+    return {
+      title: "Native Audio Ready (Root / priv-app)",
+      detail:
+        "On-device cellular duplex audio is ready directly via priv-app permissions — no USB or Bluetooth bridge required.",
+      tone: "ready",
+      showGrantShizuku: false,
+    };
+  }
+  if (status?.available && status.mode === "shizuku") {
+    return {
+      title: "Native Audio Ready (Shizuku)",
+      detail:
+        "On-device cellular duplex audio is ready via Shizuku — no USB or Bluetooth bridge required.",
+      tone: "ready",
+      showGrantShizuku: false,
+    };
+  }
+  if (status?.reason === "shizuku_permission_required") {
+    return {
+      title: "Shizuku Permission Required",
+      detail:
+        "Shizuku is running on this phone. Grant permission for native on-device call audio, or use SkyPhone via Vocalis (USB/Bluetooth).",
+      tone: "action",
+      showGrantShizuku: true,
+    };
+  }
+  if (status?.reason === "unsupported_device") {
+    return {
+      title: "Native audio unavailable — recommend SkyPhone via Vocalis",
+      detail:
+        "This device does not expose cellular telephony audio routing for native duplex. Use SkyPhone via Vocalis (USB-C / Bluetooth bridge) for call audio.",
+      tone: "fallback",
+      showGrantShizuku: false,
+    };
+  }
+  return {
+    title: "Native audio unavailable — recommend SkyPhone via Vocalis",
+    detail:
+      "Start Shizuku (or install Overseer as a rooted priv-app) for native on-device call audio, or connect SkyPhone via Vocalis (USB-C / Bluetooth bridge).",
+    tone: "fallback",
+    showGrantShizuku: false,
+  };
+}
 
 export type AndroidPhoneLinePersonaOption = {
   id: string;
@@ -28,6 +95,7 @@ export type AndroidPhoneLineDraft = {
   paCalendarName: string;
   paCalendarId: string | null;
   answerRingDelay: number;
+  audioBackend?: PhoneLineAudioBackend;
   passphraseInput: string;
 };
 
@@ -101,6 +169,7 @@ export function buildAndroidPhoneLineUpdate(
     paCalendarName: draft.paCalendarName,
     paCalendarId: draft.paCalendarId,
     answerRingDelay: draft.answerRingDelay,
+    audioBackend: draft.audioBackend ?? DEFAULT_PHONE_LINE_SETTINGS.audioBackend,
     ...(ownerPassphrase !== undefined ? { ownerPassphrase } : {}),
   });
 }
@@ -132,9 +201,12 @@ export async function renderAndroidPhoneLineSettings(options: {
   personas: readonly AndroidPhoneLinePersonaOption[];
   get(): Promise<unknown>;
   put(body: PhoneLineSettingsUpdate): Promise<unknown>;
+  getNativeAudioStatus?: () => Promise<NativeAudioStatus | null>;
+  requestShizukuPermission?: () => Promise<NativeAudioStatus | null>;
 }): Promise<void> {
   const { root, resultOutput, personas } = options;
   let current: PhoneLineSettings;
+  let nativeAudioStatus: NativeAudioStatus | null = null;
   try {
     current = phoneLineSettingsSchema.parse(await options.get());
   } catch (error) {
@@ -144,6 +216,9 @@ export async function renderAndroidPhoneLineSettings(options: {
         ? `Phone line settings unavailable: ${error.message}`
         : "Phone line settings unavailable.";
     return;
+  }
+  if (options.getNativeAudioStatus) {
+    nativeAudioStatus = await options.getNativeAudioStatus().catch(() => null);
   }
 
   let ownerNumbers = [...current.ownerPhoneNumbers];
@@ -346,6 +421,54 @@ export async function renderAndroidPhoneLineSettings(options: {
     ringDelay.required = true;
     ringDelay.value = String(current.answerRingDelay);
 
+    const audioStatusBox = document.createElement("div");
+    audioStatusBox.className = "phone-audio-status";
+    const presentation = describeAndroidNativeAudioStatus(nativeAudioStatus);
+    audioStatusBox.dataset.tone = presentation.tone;
+    const audioStatusHeading = document.createElement("span");
+    audioStatusHeading.className = "phone-line-field-label";
+    audioStatusHeading.textContent = "Call Audio";
+    const audioStatusTitle = document.createElement("strong");
+    audioStatusTitle.className = "phone-audio-status__title";
+    audioStatusTitle.textContent = presentation.title;
+    const audioStatusDetail = document.createElement("p");
+    audioStatusDetail.className = "phone-audio-status__detail";
+    audioStatusDetail.textContent = presentation.detail;
+    audioStatusBox.append(audioStatusHeading, audioStatusTitle, audioStatusDetail);
+
+    const grantShizukuButton = document.createElement("button");
+    grantShizukuButton.type = "button";
+    grantShizukuButton.className = "phone-audio-status__action";
+    grantShizukuButton.textContent = "Grant Shizuku Permission";
+    grantShizukuButton.hidden = !presentation.showGrantShizuku || !options.requestShizukuPermission;
+    grantShizukuButton.addEventListener("click", () => {
+      if (!options.requestShizukuPermission || busy) return;
+      grantShizukuButton.disabled = true;
+      void options
+        .requestShizukuPermission()
+        .then((nextStatus) => {
+          nativeAudioStatus = nextStatus;
+          render();
+        })
+        .catch(() => {
+          grantShizukuButton.disabled = false;
+        });
+    });
+    audioStatusBox.append(grantShizukuButton);
+
+    const audioBackendSelect = document.createElement("select");
+    audioBackendSelect.id = "android-phone-audio-backend";
+    for (const choice of PHONE_LINE_AUDIO_BACKEND_OPTIONS) {
+      audioBackendSelect.add(
+        new Option(
+          choice.label,
+          choice.value,
+          choice.value === current.audioBackend,
+          choice.value === current.audioBackend,
+        ),
+      );
+    }
+
     const saveButton = document.createElement("button");
     saveButton.type = "submit";
     saveButton.textContent = "Save phone line";
@@ -370,6 +493,7 @@ export async function renderAndroidPhoneLineSettings(options: {
         paCalendarName: paCalendarName.value,
         paCalendarId: current.paCalendarId,
         answerRingDelay: Number.isNaN(parsedDelay) ? -1 : parsedDelay,
+        audioBackend: audioBackendSelect.value as PhoneLineAudioBackend,
         passphraseInput: passphraseInput.value,
       };
     };
@@ -389,6 +513,8 @@ export async function renderAndroidPhoneLineSettings(options: {
         bypassInput,
         paCalendarName,
         ringDelay,
+        audioBackendSelect,
+        grantShizukuButton,
         saveButton,
       ]) {
         control.disabled = disabled;
@@ -458,6 +584,8 @@ export async function renderAndroidPhoneLineSettings(options: {
     });
 
     form.append(
+      audioStatusBox,
+      labelledControl("Call audio backend", audioBackendSelect),
       inbound.personaField,
       inbound.voiceField,
       outbound.personaField,

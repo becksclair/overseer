@@ -857,4 +857,42 @@ describe("PhoneLineController.stop", () => {
     expect(controller.status().connectionState).toBe("local_failsafe");
     await controller.stop();
   });
+
+  test("syncs audioBackend and delegates native audio status and Shizuku permission methods", async () => {
+    const mock = createMockPlugin();
+    const configuredBackends: string[] = [];
+    const nativeStatus = {
+      mode: "shizuku" as const,
+      available: true,
+      active: false,
+      reason: null,
+      txStrategy: null,
+      shizukuRunning: true,
+      shizukuPermissionGranted: true,
+      hasTelephonyDevices: true,
+      audioBackend: "native" as const,
+    };
+    mock.plugin.getNativeAudioStatus = async () => nativeStatus;
+    mock.plugin.requestShizukuPermission = async () => nativeStatus;
+    mock.plugin.configureAudioBackend = async ({ backend }) => {
+      configuredBackends.push(backend);
+      return { ...nativeStatus, audioBackend: backend };
+    };
+
+    const controller = new PhoneLineController({
+      plugin: mock.plugin,
+      now: () => new Date(TIMESTAMP),
+    });
+
+    await controller.syncSettings({ answerRingDelay: 2, audioBackend: "native" });
+    expect(configuredBackends).toEqual(["native"]);
+    expect(await controller.getNativeAudioStatus()).toEqual(nativeStatus);
+    expect(await controller.requestShizukuPermission()).toEqual(nativeStatus);
+    expect(await controller.configureAudioBackend("vocalis")).toEqual({
+      ...nativeStatus,
+      audioBackend: "vocalis",
+    });
+    expect(configuredBackends).toEqual(["native", "vocalis"]);
+    await controller.stop();
+  });
 });

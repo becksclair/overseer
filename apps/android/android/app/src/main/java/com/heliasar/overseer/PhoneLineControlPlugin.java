@@ -208,6 +208,38 @@ public final class PhoneLineControlPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void getNativeAudioStatus(PluginCall call) {
+        try {
+            PhoneLineNativeAudioCapability.Status status = controller.getNativeAudioStatus();
+            call.resolve(JSObject.fromJSONObject(status.toPluginJson()));
+        } catch (JSONException error) {
+            call.reject("Failed to serialize native audio status", "INTERNAL", error);
+        }
+    }
+
+    @PluginMethod
+    public void requestShizukuPermission(PluginCall call) {
+        main.post(() -> controller.requestShizukuPermission(status -> {
+            try {
+                call.resolve(JSObject.fromJSONObject(status.toPluginJson()));
+            } catch (JSONException error) {
+                call.reject("Failed to serialize native audio status", "INTERNAL", error);
+            }
+        }));
+    }
+
+    @PluginMethod
+    public void configureAudioBackend(PluginCall call) {
+        String backend = call.getString("backend", PhoneLineNativeAudioCapability.BACKEND_AUTO);
+        try {
+            PhoneLineNativeAudioCapability.Status status = controller.configureAudioBackend(backend);
+            call.resolve(JSObject.fromJSONObject(status.toPluginJson()));
+        } catch (JSONException error) {
+            call.reject("Failed to serialize native audio status", "INTERNAL", error);
+        }
+    }
+
+    @PluginMethod
     public void answer(PluginCall call) {
         String callId = call.getString("callId");
         controller.executeControlAsync(() -> {

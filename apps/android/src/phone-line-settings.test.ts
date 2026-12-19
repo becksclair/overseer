@@ -3,6 +3,7 @@ import {
   androidPhoneLinePersonasForPicker,
   androidPrivatePersonasForPicker,
   buildAndroidPhoneLineUpdate,
+  describeAndroidNativeAudioStatus,
   isPhoneLineConflictError,
   phoneLinePassphrasePlaceholder,
   validateAndroidOwnerPhoneNumber,
@@ -123,8 +124,15 @@ describe("buildAndroidPhoneLineUpdate", () => {
       paCalendarName: "PA Calendar",
       paCalendarId: null,
       answerRingDelay: 2,
+      audioBackend: "auto",
     });
     expect("ownerPassphrase" in omitted).toBe(false);
+
+    const nativeUpdate = buildAndroidPhoneLineUpdate(
+      2,
+      baseDraft({ audioBackend: "native", passphraseInput: "" }),
+    );
+    expect(nativeUpdate.audioBackend).toBe("native");
 
     const entered = buildAndroidPhoneLineUpdate(
       3,
@@ -162,6 +170,79 @@ describe("phoneLinePassphrasePlaceholder", () => {
       isPhoneLineConflictError(Object.assign(new Error("Conflict"), { code: "revision_conflict" })),
     ).toBe(true);
     expect(isPhoneLineConflictError(new Error("Network offline"))).toBe(false);
+  });
+});
+
+describe("describeAndroidNativeAudioStatus", () => {
+  test("describes priv_app, shizuku, permission-required, and SkyPhone via Vocalis fallback", () => {
+    expect(
+      describeAndroidNativeAudioStatus({
+        mode: "priv_app",
+        available: true,
+        active: false,
+        reason: null,
+        txStrategy: null,
+        shizukuRunning: false,
+        shizukuPermissionGranted: false,
+        hasTelephonyDevices: true,
+        audioBackend: "auto",
+      }),
+    ).toMatchObject({
+      title: "Native Audio Ready (Root / priv-app)",
+      tone: "ready",
+      showGrantShizuku: false,
+    });
+
+    expect(
+      describeAndroidNativeAudioStatus({
+        mode: "shizuku",
+        available: true,
+        active: false,
+        reason: null,
+        txStrategy: null,
+        shizukuRunning: true,
+        shizukuPermissionGranted: true,
+        hasTelephonyDevices: true,
+        audioBackend: "auto",
+      }),
+    ).toMatchObject({
+      title: "Native Audio Ready (Shizuku)",
+      tone: "ready",
+      showGrantShizuku: false,
+    });
+
+    expect(
+      describeAndroidNativeAudioStatus({
+        mode: "unavailable",
+        available: false,
+        active: false,
+        reason: "shizuku_permission_required",
+        txStrategy: null,
+        shizukuRunning: true,
+        shizukuPermissionGranted: false,
+        hasTelephonyDevices: true,
+        audioBackend: "auto",
+      }),
+    ).toMatchObject({
+      title: "Shizuku Permission Required",
+      tone: "action",
+      showGrantShizuku: true,
+    });
+
+    const fallback = describeAndroidNativeAudioStatus({
+      mode: "unavailable",
+      available: false,
+      active: false,
+      reason: "shizuku_not_running",
+      txStrategy: null,
+      shizukuRunning: false,
+      shizukuPermissionGranted: false,
+      hasTelephonyDevices: true,
+      audioBackend: "auto",
+    });
+    expect(fallback.title).toContain("SkyPhone via Vocalis");
+    expect(fallback.tone).toBe("fallback");
+    expect(fallback.showGrantShizuku).toBe(false);
   });
 });
 

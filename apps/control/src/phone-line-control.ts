@@ -29,6 +29,12 @@ export type PhoneLineCallStateListener = (
   previous: PhoneLineCallStateEvent | null,
 ) => void;
 
+export type PhoneLineLiveSettingsPayload = {
+  revision: number;
+  answerRingDelay: number;
+  audioBackend: "auto" | "native" | "vocalis";
+};
+
 export type PhoneLineControlBridgeOptions = {
   commandTimeoutMs?: number;
   keepaliveIntervalMs?: number;
@@ -44,6 +50,7 @@ export type PhoneLineControlBridgeOptions = {
    * - Remote commands are only routed to the explicitly pinned `authorizedDeviceId` (or `admin`).
    */
   authorizedDeviceId?: string;
+  getLiveSettings?: () => PhoneLineLiveSettingsPayload | null;
   now?: () => Date;
   createCommandId?: () => string;
   onError?: (error: unknown) => void;
@@ -171,6 +178,7 @@ export class PhoneLineControlBridge {
   readonly #listeners = new Set<PhoneLineCallStateListener>();
 
   #authorizedDeviceId: string | null;
+  #liveSettingsProvider: (() => PhoneLineLiveSettingsPayload | null) | null;
   #activeDeviceId: string | null = null;
   #closed = false;
 
@@ -178,9 +186,29 @@ export class PhoneLineControlBridge {
     this.#commandTimeoutMs = options.commandTimeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS;
     this.#keepaliveIntervalMs = options.keepaliveIntervalMs ?? DEFAULT_KEEPALIVE_INTERVAL_MS;
     this.#authorizedDeviceId = options.authorizedDeviceId?.trim() || null;
+    this.#liveSettingsProvider = options.getLiveSettings ?? null;
     this.#now = options.now ?? (() => new Date());
     this.#createCommandId = options.createCommandId ?? (() => crypto.randomUUID());
     this.#onError = options.onError;
+  }
+
+  /** Registers a provider for live phone-line settings pushed on SSE connect. */
+  setLiveSettingsProvider(provider: (() => PhoneLineLiveSettingsPayload | null) | null): void {
+    this.#liveSettingsProvider = provider;
+  }
+
+  /** Broadcasts updated phone-line settings to all connected command-stream subscribers. */
+  notifySettingsUpdated(settings: PhoneLineLiveSettingsPayload): void {
+    if (this.#closed) return;
+    const chunk = formatSseEvent("settings_updated", {
+      revision: settings.revision,
+      answerRingDelay: settings.answerRingDelay,
+      audioBackend: settings.audioBackend,
+      timestamp: this.#now().toISOString(),
+    });
+    for (const subscriber of Array.from(this.#subscribers.values())) {
+      subscriber.send(chunk);
+    }
   }
 
   /** Restricts device-scoped phone-line control routes to a single designated Android device ID. */
@@ -401,6 +429,23 @@ export class PhoneLineControlBridge {
             timestamp: this.#now().toISOString(),
           }),
         );
+        if (this.#liveSettingsProvider) {
+          try {
+            const liveSettings = this.#liveSettingsProvider();
+            if (liveSettings) {
+              subscriber.send(
+                formatSseEvent("settings_updated", {
+                  revision: liveSettings.revision,
+                  answerRingDelay: liveSettings.answerRingDelay,
+                  audioBackend: liveSettings.audioBackend,
+                  timestamp: this.#now().toISOString(),
+                }),
+              );
+            }
+          } catch (error) {
+            this.#onError?.(error);
+          }
+        }
 
         if (this.#keepaliveIntervalMs > 0) {
           keepalive = setInterval(() => {

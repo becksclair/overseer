@@ -27,6 +27,7 @@ import androidx.annotation.RequiresApi;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -36,6 +37,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
+import rikka.shizuku.Shizuku;
 
 /**
  * Process-wide native coordinator for Redmi cellular call control.
@@ -49,6 +51,8 @@ final class PhoneLineCallController {
     private static final String PREFS_NAME = "overseer-phone-line-control";
     private static final String PREF_AUTO_ANSWER_DESIRED = "auto_answer_desired";
     private static final String PREF_ANSWER_RING_DELAY = "answer_ring_delay";
+    private static final String PREF_AUDIO_BACKEND = "audio_backend";
+    private static final int SHIZUKU_PERMISSION_REQUEST_CODE = 4817;
 
     interface StateListener {
         void onStateUpdated(
@@ -76,6 +80,84 @@ final class PhoneLineCallController {
         boolean inCallServiceBound,
         String defaultDialerPackage
     ) {}
+
+    /**
+     * Pure-Java decision plan for native cellular audio lifecycle transitions on primary-call
+     * updates (including multi-call / call-waiting swaps and failure hot-loop prevention).
+     */
+    record NativeCallAction(
+        boolean stopExisting,
+        String stopReason,
+        boolean startNative,
+        boolean autoRouteUsb,
+        boolean forceUsbFallback,
+        boolean clearFailedCallId
+    ) {}
+
+    static NativeCallAction planPrimaryCallTransition(
+        String previousState,
+        String previousCallId,
+        String nextState,
+        String nextCallId,
+        String activeNativeCallId,
+        String failedNativeCallId,
+        String manuallyRoutedCallId
+    ) {
+        if (PhoneLineCallState.STATE_ACTIVE.equals(nextState)) {
+            boolean clearFailed = failedNativeCallId != null
+                && !Objects.equals(failedNativeCallId, nextCallId);
+            boolean stopExisting = activeNativeCallId != null
+                && !Objects.equals(activeNativeCallId, nextCallId);
+            String effectiveActive = stopExisting ? null : activeNativeCallId;
+            String effectiveFailed = clearFailed ? null : failedNativeCallId;
+            boolean alreadyFailed = nextCallId != null
+                && Objects.equals(effectiveFailed, nextCallId);
+            boolean startNative = nextCallId != null
+                && effectiveActive == null
+                && !alreadyFailed;
+            boolean enteredActiveOrSwapped =
+                !PhoneLineCallState.STATE_ACTIVE.equals(previousState)
+                    || !Objects.equals(previousCallId, nextCallId);
+            boolean allowUsb = nextCallId != null
+                && !Objects.equals(nextCallId, manuallyRoutedCallId)
+                && enteredActiveOrSwapped;
+            return new NativeCallAction(
+                stopExisting,
+                stopExisting ? "replaced_by_new_call" : null,
+                startNative,
+                allowUsb,
+                alreadyFailed,
+                clearFailed
+            );
+        }
+        boolean stopExisting = activeNativeCallId != null;
+        boolean clearFailed = PhoneLineCallState.STATE_ENDED.equals(nextState)
+            || PhoneLineCallState.STATE_IDLE.equals(nextState);
+        return new NativeCallAction(
+            stopExisting,
+            stopExisting ? ("cellular_" + nextState) : null,
+            false,
+            false,
+            false,
+            clearFailed
+        );
+    }
+
+    static boolean shouldRetryUsbFallbackOnNativeFailure(
+        String failedCallId,
+        String latestState,
+        String latestCallId,
+        String audioBackendPreference,
+        String manuallyRoutedCallId
+    ) {
+        return PhoneLineCallState.STATE_ACTIVE.equals(latestState)
+            && failedCallId != null
+            && Objects.equals(failedCallId, latestCallId)
+            && PhoneLineNativeAudioCapability.BACKEND_AUTO.equals(
+                PhoneLineNativeAudioCapability.normalizeBackend(audioBackendPreference)
+            )
+            && !Objects.equals(failedCallId, manuallyRoutedCallId);
+    }
 
     /**
      * Tracks a single queued or running DTMF task so overlapping DTMF requests on the same call
@@ -169,6 +251,26 @@ final class PhoneLineCallController {
     private volatile PhoneLineAudioRouteSelector.EndpointInfo activeEndpoint;
     private volatile String manuallyRoutedCallId;
 
+    private final Object nativeAudioLock = new Object();
+    private volatile String audioBackendPreference = PhoneLineNativeAudioCapability.BACKEND_AUTO;
+    private volatile PhoneLineNativeWebRtcSession activeNativeSession;
+    private volatile String activeNativeCallId;
+    private volatile String failedNativeCallId;
+    private volatile String activeNativeTxStrategy;
+    private volatile boolean activeNativeDuplex;
+
+    private final Shizuku.OnBinderReceivedListener shizukuBinderReceivedListener = () -> {
+        Log.i(TAG, "Shizuku binder received; refreshing native audio status");
+        refreshAudioAndRoleMetadata();
+        notifyListeners(true);
+    };
+
+    private final Shizuku.OnBinderDeadListener shizukuBinderDeadListener = () -> {
+        Log.i(TAG, "Shizuku binder dead; refreshing native audio status");
+        refreshAudioAndRoleMetadata();
+        notifyListeners(true);
+    };
+
     private Object telephonyCallback;
     private AudioDeviceCallback audioDeviceCallback;
 
@@ -185,10 +287,21 @@ final class PhoneLineCallController {
         this.daemonTransport = new PhoneLineDaemonTransport(appContext, this);
 
         syncAutoAnswerFromPreferences();
+        syncAudioBackendFromPreferences();
         refreshAudioAndRoleMetadata();
         registerAudioDeviceWatcher();
+        registerShizukuBinderListeners();
         if (isDialerRoleHeld(appContext)) {
             ensureTelephonyFallbackRegistered();
+        }
+    }
+
+    private void registerShizukuBinderListeners() {
+        try {
+            Shizuku.addBinderReceivedListener(shizukuBinderReceivedListener);
+            Shizuku.addBinderDeadListener(shizukuBinderDeadListener);
+        } catch (Throwable err) {
+            Log.w(TAG, "Unable to register Shizuku binder listeners: " + err.getMessage());
         }
     }
 
@@ -324,11 +437,212 @@ final class PhoneLineCallController {
             ensureTelephonyFallbackRegistered();
             daemonTransport.start();
         } else {
+            stopNativeAudioSession("dialer_role_revoked");
             autoAnswerScheduler.cancelForCall(null, "dialer_role_revoked");
             daemonTransport.stop();
         }
         refreshAudioAndRoleMetadata();
         notifyListeners(true);
+    }
+
+    PhoneLineNativeAudioCapability.Status configureAudioBackend(String rawBackend) {
+        String normalized = PhoneLineNativeAudioCapability.normalizeBackend(rawBackend);
+        boolean changed = !normalized.equals(audioBackendPreference);
+        audioBackendPreference = normalized;
+        appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(PREF_AUDIO_BACKEND, normalized)
+            .apply();
+        if (changed) {
+            synchronized (nativeAudioLock) {
+                failedNativeCallId = null;
+            }
+        }
+        if (PhoneLineNativeAudioCapability.BACKEND_VOCALIS.equals(normalized)) {
+            stopNativeAudioSession("backend_switched_to_vocalis");
+        }
+        refreshAudioAndRoleMetadata();
+        notifyListeners(true);
+        return getNativeAudioStatus();
+    }
+
+    PhoneLineNativeAudioCapability.Status getNativeAudioStatus() {
+        return PhoneLineNativeAudioCapability.detect(
+            appContext,
+            audioBackendPreference,
+            activeNativeDuplex,
+            activeNativeTxStrategy
+        );
+    }
+
+    void requestShizukuPermission(Consumer<PhoneLineNativeAudioCapability.Status> callback) {
+        final Shizuku.OnRequestPermissionResultListener[] listenerRef =
+            new Shizuku.OnRequestPermissionResultListener[1];
+        boolean listenerAdded = false;
+        try {
+            if (!Shizuku.pingBinder()) {
+                refreshAudioAndRoleMetadata();
+                callback.accept(getNativeAudioStatus());
+                return;
+            }
+            if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
+                refreshAudioAndRoleMetadata();
+                notifyListeners(true);
+                callback.accept(getNativeAudioStatus());
+                return;
+            }
+            listenerRef[0] = (requestCode, grantResult) -> {
+                if (requestCode != SHIZUKU_PERMISSION_REQUEST_CODE) return;
+                try {
+                    Shizuku.removeRequestPermissionResultListener(listenerRef[0]);
+                } catch (Throwable ignored) {
+                    // Listener already removed.
+                }
+                refreshAudioAndRoleMetadata();
+                notifyListeners(true);
+                callback.accept(getNativeAudioStatus());
+            };
+            Shizuku.addRequestPermissionResultListener(listenerRef[0]);
+            listenerAdded = true;
+            Shizuku.requestPermission(SHIZUKU_PERMISSION_REQUEST_CODE);
+        } catch (Throwable err) {
+            if (listenerAdded && listenerRef[0] != null) {
+                try {
+                    Shizuku.removeRequestPermissionResultListener(listenerRef[0]);
+                } catch (Throwable ignored) {
+                    // Listener already removed.
+                }
+            }
+            Log.w(TAG, "Shizuku permission request failed: " + err.getMessage());
+            refreshAudioAndRoleMetadata();
+            callback.accept(getNativeAudioStatus());
+        }
+    }
+
+    private void syncAudioBackendFromPreferences() {
+        SharedPreferences prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        audioBackendPreference = PhoneLineNativeAudioCapability.normalizeBackend(
+            prefs.getString(PREF_AUDIO_BACKEND, PhoneLineNativeAudioCapability.BACKEND_AUTO)
+        );
+    }
+
+    private boolean maybeStartNativeAudioForActiveCall(PhoneLineCallState.Snapshot snap) {
+        if (snap == null || snap.callId() == null) return false;
+        boolean roleHeld = isDialerRoleHeld(appContext);
+        PhoneLineNativeAudioCapability.Status capability = PhoneLineNativeAudioCapability.detect(
+            appContext,
+            audioBackendPreference,
+            false,
+            null
+        );
+        if (!PhoneLineNativeAudioCapability.shouldActivateNative(
+                audioBackendPreference,
+                capability,
+                roleHeld,
+                snap.state()
+            )) {
+            return false;
+        }
+        if (!SecureCredentialPlugin.hasStoredEnrollment(appContext)) {
+            return false;
+        }
+        PhoneLineNativeWebRtcSession replaced = null;
+        PhoneLineNativeWebRtcSession created;
+        synchronized (nativeAudioLock) {
+            if (activeNativeSession != null && Objects.equals(activeNativeCallId, snap.callId())) {
+                return true;
+            }
+            replaced = detachNativeAudioSessionLocked();
+            final PhoneLineNativeWebRtcSession[] holder = new PhoneLineNativeWebRtcSession[1];
+            created = new PhoneLineNativeWebRtcSession(
+                appContext,
+                snap.callId(),
+                capability.mode(),
+                snap.callerNumber(),
+                snap.direction(),
+                new PhoneLineNativeWebRtcSession.Listener() {
+                    @Override
+                    public void onDuplexActive(String activeCallId, String mode, String txStrategy) {
+                        synchronized (nativeAudioLock) {
+                            if (activeNativeSession != holder[0]
+                                    || !Objects.equals(activeNativeCallId, activeCallId)) {
+                                return;
+                            }
+                            activeNativeDuplex = true;
+                            activeNativeTxStrategy = txStrategy;
+                        }
+                        refreshAudioAndRoleMetadata();
+                        notifyListeners(true);
+                    }
+
+                    @Override
+                    public void onSessionEnded(String endedCallId, String reason) {
+                        boolean failedUnexpectedly = false;
+                        synchronized (nativeAudioLock) {
+                            if (activeNativeSession == holder[0]) {
+                                activeNativeSession = null;
+                                activeNativeCallId = null;
+                                activeNativeDuplex = false;
+                                activeNativeTxStrategy = null;
+                                if (!"daemon_phone_call_ended".equals(reason)) {
+                                    failedNativeCallId = endedCallId;
+                                    failedUnexpectedly = true;
+                                }
+                            }
+                        }
+                        refreshAudioAndRoleMetadata();
+                        notifyListeners(true);
+                        if (failedUnexpectedly) {
+                            PhoneLineCallState.Snapshot latest = stateTracker.snapshot();
+                            if (shouldRetryUsbFallbackOnNativeFailure(
+                                    endedCallId,
+                                    latest.state(),
+                                    latest.callId(),
+                                    audioBackendPreference,
+                                    manuallyRoutedCallId
+                                )) {
+                                maybeAutoRouteUsbHeadsetAsync(true);
+                            }
+                        }
+                    }
+                }
+            );
+            holder[0] = created;
+            activeNativeSession = created;
+            activeNativeCallId = snap.callId();
+            activeNativeDuplex = true;
+            activeNativeTxStrategy = null;
+        }
+        if (replaced != null) {
+            replaced.stop("replaced_by_new_call");
+        }
+        created.start();
+        refreshAudioAndRoleMetadata();
+        return true;
+    }
+
+    private void stopNativeAudioSession(String reason) {
+        PhoneLineNativeWebRtcSession stopped;
+        boolean changed;
+        synchronized (nativeAudioLock) {
+            changed = activeNativeDuplex || activeNativeSession != null || activeNativeCallId != null;
+            stopped = detachNativeAudioSessionLocked();
+        }
+        if (stopped != null) {
+            stopped.stop(reason);
+        }
+        if (changed) {
+            refreshAudioAndRoleMetadata();
+        }
+    }
+
+    private PhoneLineNativeWebRtcSession detachNativeAudioSessionLocked() {
+        PhoneLineNativeWebRtcSession current = activeNativeSession;
+        activeNativeSession = null;
+        activeNativeCallId = null;
+        activeNativeDuplex = false;
+        activeNativeTxStrategy = null;
+        return current;
     }
 
     private void syncAutoAnswerFromPreferences() {
@@ -359,6 +673,7 @@ final class PhoneLineCallController {
     void detachInCallService(PhoneLineInCallService service) {
         if (this.boundService == service) {
             this.boundService = null;
+            stopNativeAudioSession("incall_service_unbound");
             cancelActiveDtmf(null);
             autoAnswerScheduler.cancelForCall(null, "incall_service_unbound");
             if (!isDialerRoleHeld(appContext)) {
@@ -406,10 +721,37 @@ final class PhoneLineCallController {
         );
         refreshAudioAndRoleMetadata();
 
-        if (PhoneLineCallState.STATE_ACTIVE.equals(snap.state())
-                && !PhoneLineCallState.STATE_ACTIVE.equals(previous.state())
-                && !callId.equals(manuallyRoutedCallId)) {
-            maybeAutoRouteUsbHeadsetAsync();
+        NativeCallAction action;
+        PhoneLineNativeWebRtcSession toStop = null;
+        boolean nativeActiveForCall;
+        synchronized (nativeAudioLock) {
+            action = planPrimaryCallTransition(
+                previous.state(),
+                previous.callId(),
+                snap.state(),
+                snap.callId(),
+                activeNativeCallId,
+                failedNativeCallId,
+                manuallyRoutedCallId
+            );
+            if (action.clearFailedCallId()) {
+                failedNativeCallId = null;
+            }
+            if (action.stopExisting()) {
+                toStop = detachNativeAudioSessionLocked();
+            }
+            nativeActiveForCall = activeNativeSession != null
+                && Objects.equals(activeNativeCallId, snap.callId());
+        }
+        if (toStop != null) {
+            toStop.stop(action.stopReason());
+            refreshAudioAndRoleMetadata();
+        }
+        if (action.startNative()) {
+            nativeActiveForCall = maybeStartNativeAudioForActiveCall(snap);
+        }
+        if (!nativeActiveForCall && action.autoRouteUsb()) {
+            maybeAutoRouteUsbHeadsetAsync(action.forceUsbFallback());
         }
         notifyListeners(true);
         return snap;
@@ -475,6 +817,21 @@ final class PhoneLineCallController {
     }
 
     void onInCallRemoved(String callId, boolean hasRemainingCalls) {
+        PhoneLineNativeWebRtcSession toStop = null;
+        synchronized (nativeAudioLock) {
+            if (!hasRemainingCalls
+                    || (activeNativeSession != null
+                        && callId != null
+                        && Objects.equals(callId, activeNativeCallId))) {
+                toStop = detachNativeAudioSessionLocked();
+            }
+            if (!hasRemainingCalls || (callId != null && Objects.equals(callId, failedNativeCallId))) {
+                failedNativeCallId = null;
+            }
+        }
+        if (toStop != null) {
+            toStop.stop("call_removed");
+        }
         cancelActiveDtmf(callId);
         autoAnswerScheduler.onCallRemoved(callId);
         if (callId != null && callId.equals(manuallyRoutedCallId)) {
@@ -646,12 +1003,16 @@ final class PhoneLineCallController {
             isAudioManagerUsbHeadsetPresent()
         );
         boolean hasRole = isDialerRoleHeld(appContext);
-        return stateTracker.updateAudioAndRoleMetadata(
+        long now = System.currentTimeMillis();
+        boolean routeChanged = stateTracker.updateAudioAndRoleMetadata(
             route,
             usbConnected,
             hasRole,
-            System.currentTimeMillis()
+            now
         );
+        PhoneLineNativeAudioCapability.Status nativeStatus = getNativeAudioStatus();
+        boolean nativeChanged = stateTracker.updateNativeAudioMetadata(nativeStatus, now);
+        return routeChanged || nativeChanged;
     }
 
     private boolean triggerAutoAnswer(String callId) {
@@ -663,9 +1024,19 @@ final class PhoneLineCallController {
         return outcome.ok();
     }
 
-    private void maybeAutoRouteUsbHeadsetAsync() {
+    private void maybeAutoRouteUsbHeadsetAsync(boolean forceFallback) {
         PhoneLineInCallService service = boundService;
         if (service == null) return;
+        if (PhoneLineNativeAudioCapability.BACKEND_NATIVE.equals(audioBackendPreference)) {
+            return;
+        }
+        if (!forceFallback
+                && PhoneLineNativeAudioCapability.shouldSkipUsbAutoRoute(
+                    audioBackendPreference,
+                    getNativeAudioStatus()
+                )) {
+            return;
+        }
         if (!PhoneLineAudioRouteSelector.isUsbHeadsetConnected(
                 availableEndpoints,
                 isAudioManagerUsbHeadsetPresent())) {

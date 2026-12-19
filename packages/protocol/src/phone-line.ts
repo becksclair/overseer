@@ -7,6 +7,33 @@ export const PHONE_LINE_PASSPHRASE_MIN_LENGTH = 4 as const;
 export const PHONE_LINE_PASSPHRASE_MAX_LENGTH = 128 as const;
 export const PHONE_LINE_MIN_ANSWER_RING_DELAY = 0 as const;
 export const PHONE_LINE_MAX_ANSWER_RING_DELAY = 10 as const;
+export const PHONE_LINE_AUDIO_BACKENDS = ["auto", "native", "vocalis"] as const;
+export const PHONE_LINE_NATIVE_AUDIO_MODES = ["priv_app", "shizuku", "unavailable"] as const;
+export const PHONE_LINE_NATIVE_AUDIO_TX_STRATEGIES = [
+  "usage_media_incall_music",
+  "usage_call_assistant",
+] as const;
+
+export const phoneLineAudioBackendSchema = z.enum(PHONE_LINE_AUDIO_BACKENDS);
+export type PhoneLineAudioBackend = z.infer<typeof phoneLineAudioBackendSchema>;
+
+export const phoneLineNativeAudioModeSchema = z.enum(PHONE_LINE_NATIVE_AUDIO_MODES);
+export type PhoneLineNativeAudioMode = z.infer<typeof phoneLineNativeAudioModeSchema>;
+
+export const phoneLineNativeAudioTxStrategySchema = z.enum(PHONE_LINE_NATIVE_AUDIO_TX_STRATEGIES);
+export type PhoneLineNativeAudioTxStrategy = z.infer<typeof phoneLineNativeAudioTxStrategySchema>;
+
+export const phoneLineNativeAudioStatusSchema = z
+  .object({
+    mode: phoneLineNativeAudioModeSchema,
+    available: z.boolean(),
+    active: z.boolean(),
+    audioBackend: phoneLineAudioBackendSchema.optional(),
+    reason: z.string().trim().max(240).nullable().optional(),
+    txStrategy: phoneLineNativeAudioTxStrategySchema.nullable().optional(),
+  })
+  .strict();
+export type PhoneLineNativeAudioStatus = z.infer<typeof phoneLineNativeAudioStatusSchema>;
 
 const phoneLinePersonaIdSchema = z.string().regex(/^[a-z][a-z0-9-]{0,63}$/);
 const phoneLineVoiceIdSchema = z.string().regex(/^[a-z][a-z0-9_-]{0,63}$/);
@@ -74,6 +101,7 @@ export const DEFAULT_PHONE_LINE_SETTINGS = {
   paCalendarName: "PA Calendar",
   paCalendarId: null,
   answerRingDelay: 2,
+  audioBackend: "auto",
 } as const;
 
 /**
@@ -113,6 +141,7 @@ export const phoneLineSettingsSchema = z
       .min(PHONE_LINE_MIN_ANSWER_RING_DELAY)
       .max(PHONE_LINE_MAX_ANSWER_RING_DELAY)
       .default(DEFAULT_PHONE_LINE_SETTINGS.answerRingDelay),
+    audioBackend: phoneLineAudioBackendSchema.default(DEFAULT_PHONE_LINE_SETTINGS.audioBackend),
     hasOwnerPassphrase: z.boolean(),
   })
   .strict();
@@ -142,6 +171,7 @@ export const phoneLineSettingsUpdateSchema = z
       .int()
       .min(PHONE_LINE_MIN_ANSWER_RING_DELAY)
       .max(PHONE_LINE_MAX_ANSWER_RING_DELAY),
+    audioBackend: phoneLineAudioBackendSchema.optional(),
     ownerPassphrase: z.union([phoneLinePassphraseInputSchema, z.null()]).optional(),
   })
   .strict();
@@ -203,6 +233,8 @@ export const activePhoneCallSnapshotSchema = z
     startedAt: z.string().max(64).nullable(),
     transcript: z.array(phoneLineTranscriptEntrySchema).max(200),
     vocalis: vocalisHealthSummarySchema,
+    nativeAudio: phoneLineNativeAudioStatusSchema.nullable().optional(),
+    audioBackend: phoneLineAudioBackendSchema.optional(),
     recordCalls: z.literal(false),
   })
   .strict();

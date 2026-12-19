@@ -93,8 +93,18 @@ public abstract class OpenAiRtcPeer implements PeerConnection.Observer, DataChan
         applyRemoteOutputGain();
     }
 
+    /**
+     * Subclasses that tap decoded remote PCM via {@code AudioTrack.addSink} and apply gain in Java
+     * must return {@code false} so {@link #applyRemoteOutputGain()} never calls
+     * {@code peer.getReceivers()} (which disposes previously returned Java {@code AudioTrack}
+     * wrappers and removes registered {@code AudioTrackSink}s in libwebrtc 150.x).
+     */
+    protected boolean useNativeRemoteTrackVolume() {
+        return true;
+    }
+
     private void applyRemoteOutputGain() {
-        if (closed || peer == null) return;
+        if (closed || peer == null || !useNativeRemoteTrackVolume()) return;
         for (RtpReceiver receiver : peer.getReceivers()) {
             MediaStreamTrack track = receiver.track();
             if (track instanceof AudioTrack) ((AudioTrack) track).setVolume(outputGain);
@@ -137,11 +147,14 @@ public abstract class OpenAiRtcPeer implements PeerConnection.Observer, DataChan
     }
 
     protected final void acceptAnswer(String sdp, Consumer<String> applied) {
+        if (closed || peer == null) return;
         mark("answerReceived");
         peer.setRemoteDescription(new DescriptionObserver(() -> {
+            if (closed || peer == null) return;
             mark("answerApplied");
             applyRemoteOutputGain();
-            applied.accept(peer.getRemoteDescription().description);
+            SessionDescription remote = peer.getRemoteDescription();
+            applied.accept(remote != null ? remote.description : sdp);
         }, "Unable to apply native OpenAI answer"), new SessionDescription(SessionDescription.Type.ANSWER, sdp));
     }
 

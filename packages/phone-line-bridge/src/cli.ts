@@ -181,7 +181,10 @@ export function createOverseerCallStateSubscriber(
         return;
       }
 
-      const key = `${stateEvent.state}|${stateEvent.callId ?? ""}|${stateEvent.sequence ?? ""}|${stateEvent.timestamp}`;
+      const nativeKey = stateEvent.nativeAudio
+        ? `${stateEvent.nativeAudio.mode}:${stateEvent.nativeAudio.active}:${stateEvent.nativeAudio.audioBackend ?? ""}:${stateEvent.nativeAudio.txStrategy ?? ""}`
+        : "";
+      const key = `${stateEvent.state}|${stateEvent.callId ?? ""}|${stateEvent.sequence ?? ""}|${nativeKey}|${stateEvent.timestamp}`;
       if (key === lastEventKey) return;
       lastEventKey = key;
       lastObservedState = stateEvent.state;
@@ -191,6 +194,7 @@ export function createOverseerCallStateSubscriber(
         ...(stateEvent.callId ? { callId: stateEvent.callId } : {}),
         ...(stateEvent.callerNumber !== undefined ? { callerNumber: stateEvent.callerNumber } : {}),
         ...(stateEvent.direction ? { direction: stateEvent.direction } : {}),
+        ...(stateEvent.nativeAudio !== undefined ? { nativeAudio: stateEvent.nativeAudio } : {}),
         timestamp: stateEvent.timestamp,
       };
       await options.onCallState(normalized);

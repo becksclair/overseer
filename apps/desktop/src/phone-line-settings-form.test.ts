@@ -44,6 +44,7 @@ const baseSetting = (overrides: Partial<PhoneLineSettings> = {}): PhoneLineSetti
   paCalendarName: "PA Calendar",
   paCalendarId: null,
   answerRingDelay: 2,
+  audioBackend: "auto",
   hasOwnerPassphrase: false,
   ...overrides,
 });
@@ -161,8 +162,15 @@ describe("buildPhoneLineUpdatePayload", () => {
       paCalendarName: "PA Calendar",
       paCalendarId: null,
       answerRingDelay: 2,
+      audioBackend: "auto",
     });
     expect("ownerPassphrase" in payload).toBe(false);
+
+    const vocalisPayload = buildPhoneLineUpdatePayload(
+      3,
+      baseDraft({ audioBackend: "vocalis", passphraseInput: "" }),
+    );
+    expect(vocalisPayload.audioBackend).toBe("vocalis");
   });
 
   test("sends a trimmed passphrase string when entered", () => {
@@ -224,6 +232,7 @@ describe("phoneLineSettingsForm", () => {
           paCalendarName: body.paCalendarName,
           paCalendarId: body.paCalendarId,
           answerRingDelay: body.answerRingDelay,
+          audioBackend: body.audioBackend ?? current.audioBackend,
           hasOwnerPassphrase,
         };
         return { available: true, body: current };
@@ -382,6 +391,8 @@ describe("phone line desktop wiring", () => {
       "settings-phone-test-bypass-note",
       "settings-phone-pa-calendar-name",
       "settings-phone-ring-delay",
+      "settings-phone-audio-backend",
+      "settings-phone-audio-backend-note",
       "settings-phone-line-note",
       "save-phone-line-settings",
     ]) {

@@ -3,9 +3,12 @@ import {
   phoneLineCallCommandAckSchema,
   phoneLineCallCommandSchema,
   phoneLineCallStateEventSchema,
+  type PhoneLineAudioBackend,
   type PhoneLineCallCommand,
   type PhoneLineCallCommandAck,
   type PhoneLineCallStateEvent,
+  type PhoneLineNativeAudioMode,
+  type PhoneLineNativeAudioTxStrategy,
   type PhoneLineSettings,
   type PhoneLineTargetAudioRoute,
 } from "@overseer/protocol";
@@ -29,6 +32,18 @@ export type AutoAnswerStatus = {
   answerRingDelay: number;
   delayMs: number;
   pendingCallId?: string | null;
+};
+
+export type NativeAudioStatus = {
+  mode: PhoneLineNativeAudioMode;
+  available: boolean;
+  active: boolean;
+  reason: string | null;
+  txStrategy: PhoneLineNativeAudioTxStrategy | null;
+  shizukuRunning: boolean;
+  shizukuPermissionGranted: boolean;
+  hasTelephonyDevices: boolean;
+  audioBackend: PhoneLineAudioBackend;
 };
 
 export type NativePhoneLineCommandOutcome = {
@@ -55,6 +70,9 @@ export type NativePhoneLineControlPlugin = {
     enabled: boolean;
     answerRingDelay: number;
   }): Promise<AutoAnswerStatus>;
+  getNativeAudioStatus?(): Promise<NativeAudioStatus>;
+  requestShizukuPermission?(): Promise<NativeAudioStatus>;
+  configureAudioBackend?(options: { backend: PhoneLineAudioBackend }): Promise<NativeAudioStatus>;
   answer(options?: { callId?: string }): Promise<NativePhoneLineCommandOutcome>;
   endCall(options?: { callId?: string; reason?: string }): Promise<NativePhoneLineCommandOutcome>;
   placeCall(options: { phoneNumber: string }): Promise<NativePhoneLineCommandOutcome>;
@@ -167,7 +185,10 @@ export class PhoneLineController {
   #connectionState: PhoneLineBridgeConnectionState = "stopped";
   #lastError: string | null = null;
   #lastCallState: PhoneLineCallStateEvent | null = null;
-  #lastSyncedSettings: Pick<PhoneLineSettings, "answerRingDelay"> | null = null;
+  #lastSyncedSettings:
+    | (Pick<PhoneLineSettings, "answerRingDelay"> &
+        Partial<Pick<PhoneLineSettings, "audioBackend">>)
+    | null = null;
   #reconnectAttempt = 0;
   #reconnectTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -217,16 +238,40 @@ export class PhoneLineController {
     return this.#plugin.requestPhonePermissions();
   }
 
+  getNativeAudioStatus(): Promise<NativeAudioStatus | null> {
+    if (!this.#plugin.getNativeAudioStatus) return Promise.resolve(null);
+    return this.#plugin.getNativeAudioStatus();
+  }
+
+  requestShizukuPermission(): Promise<NativeAudioStatus | null> {
+    if (!this.#plugin.requestShizukuPermission) return Promise.resolve(null);
+    return this.#plugin.requestShizukuPermission();
+  }
+
+  configureAudioBackend(backend: PhoneLineAudioBackend): Promise<NativeAudioStatus | null> {
+    if (!this.#plugin.configureAudioBackend) return Promise.resolve(null);
+    return this.#plugin.configureAudioBackend({ backend });
+  }
+
   /**
    * Re-checks `ROLE_DIALER` status (e.g. after returning from Android Default Apps settings or
    * role prompt), starts/stops the bridge accordingly, and immediately re-syncs auto-answer
    * settings so granting `ROLE_DIALER` activates auto-answer without another manual save.
    */
   async refreshRoleAndSync(
-    settings?: Pick<PhoneLineSettings, "answerRingDelay">,
+    settings?: Pick<PhoneLineSettings, "answerRingDelay"> &
+      Partial<Pick<PhoneLineSettings, "audioBackend">>,
   ): Promise<DialerRoleStatus> {
     if (settings) {
-      this.#lastSyncedSettings = { answerRingDelay: settings.answerRingDelay };
+      this.#lastSyncedSettings = {
+        answerRingDelay: settings.answerRingDelay,
+        ...(settings.audioBackend ? { audioBackend: settings.audioBackend } : {}),
+      };
+      if (settings.audioBackend && this.#plugin.configureAudioBackend) {
+        await this.#plugin
+          .configureAudioBackend({ backend: settings.audioBackend })
+          .catch((error) => this.#onError?.(error));
+      }
     }
     const role = await this.#plugin.getDialerRoleStatus();
     await this.#applyDialerRoleChange(role);
@@ -234,10 +279,19 @@ export class PhoneLineController {
   }
 
   async syncSettings(
-    settings: Pick<PhoneLineSettings, "answerRingDelay">,
+    settings: Pick<PhoneLineSettings, "answerRingDelay"> &
+      Partial<Pick<PhoneLineSettings, "audioBackend">>,
     options: { enabled?: boolean } = {},
   ): Promise<AutoAnswerStatus> {
-    this.#lastSyncedSettings = { answerRingDelay: settings.answerRingDelay };
+    this.#lastSyncedSettings = {
+      answerRingDelay: settings.answerRingDelay,
+      ...(settings.audioBackend ? { audioBackend: settings.audioBackend } : {}),
+    };
+    if (settings.audioBackend && this.#plugin.configureAudioBackend) {
+      await this.#plugin
+        .configureAudioBackend({ backend: settings.audioBackend })
+        .catch((error) => this.#onError?.(error));
+    }
     const role = await this.#plugin.getDialerRoleStatus().catch(() => ({
       available: false,
       held: false,

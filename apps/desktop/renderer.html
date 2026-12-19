@@ -409,6 +409,22 @@
                     step="1"
                     required
                 /></label>
+                <label
+                  >Call audio backend
+                  <select
+                    id="settings-phone-audio-backend"
+                    aria-describedby="settings-phone-audio-backend-note"
+                  >
+                    <option value="auto">Auto (Native if available, else Vocalis)</option>
+                    <option value="native">Native On-Device (Shizuku / Root)</option>
+                    <option value="vocalis">SkyPhone via Vocalis</option>
+                  </select>
+                </label>
+                <div class="settings-note" id="settings-phone-audio-backend-note">
+                  Auto uses native on-device cellular duplex audio (Shizuku or rooted priv-app) when
+                  ready on the paired phone. When native audio is unavailable on the paired phone,
+                  SkyPhone via Vocalis (USB-C / Bluetooth bridge) is recommended.
+                </div>
                 <div
                   class="settings-note phone-line-section__note"
                   id="settings-phone-line-note"

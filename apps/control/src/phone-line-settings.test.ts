@@ -1,10 +1,13 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Ledger, SCHEMA_VERSION } from "./ledger.ts";
 import { sanitize } from "./diagnostic-sanitize.ts";
+import { PhoneLineControlBridge } from "./phone-line-control.ts";
 import { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
+import { migratePhoneLineSettings, readPhoneLineSettings } from "./phone-line-settings.ts";
 import { createControlService } from "./service.ts";
 
 const closers: Array<() => Promise<void> | void> = [];
@@ -108,6 +111,7 @@ describe("phone line settings migration and storage", () => {
       paCalendarName: "PA Calendar",
       paCalendarId: null,
       answerRingDelay: 2,
+      audioBackend: "auto",
     });
 
     const columns = upgraded.database
@@ -166,8 +170,100 @@ describe("phone line settings HTTP routes", () => {
       paCalendarName: "PA Calendar",
       paCalendarId: null,
       answerRingDelay: 2,
+      audioBackend: "auto",
       hasOwnerPassphrase: false,
     });
+  });
+
+  test("persists audioBackend updates and migrates legacy phone_line_settings tables", async () => {
+    const { get, put } = makeService();
+    const updated = await put(
+      updateBody({
+        expectedRevision: 1,
+        audioBackend: "native",
+      }),
+    );
+    expect(updated.status).toBe(200);
+    expect(await updated.json()).toMatchObject({ revision: 2, audioBackend: "native" });
+
+    const switched = await put(
+      updateBody({
+        expectedRevision: 2,
+        audioBackend: "vocalis",
+      }),
+    );
+    expect(switched.status).toBe(200);
+    expect(await switched.json()).toMatchObject({ revision: 3, audioBackend: "vocalis" });
+    expect(await (await get()).json()).toMatchObject({ revision: 3, audioBackend: "vocalis" });
+
+    // Omitting audioBackend in a subsequent PUT must preserve stored "vocalis" (never reset to "auto").
+    const preservedVocalis = await put(
+      updateBody({
+        expectedRevision: 3,
+        martaSurname: "Preserved",
+      }),
+    );
+    expect(preservedVocalis.status).toBe(200);
+    expect(await preservedVocalis.json()).toMatchObject({
+      revision: 4,
+      martaSurname: "Preserved",
+      audioBackend: "vocalis",
+    });
+    expect(await (await get()).json()).toMatchObject({ revision: 4, audioBackend: "vocalis" });
+
+    const switchedNative = await put(
+      updateBody({
+        expectedRevision: 4,
+        audioBackend: "native",
+      }),
+    );
+    expect(switchedNative.status).toBe(200);
+    const preservedNative = await put(
+      updateBody({
+        expectedRevision: 5,
+        kateSurname: "Kept",
+      }),
+    );
+    expect(preservedNative.status).toBe(200);
+    expect(await preservedNative.json()).toMatchObject({
+      revision: 6,
+      kateSurname: "Kept",
+      audioBackend: "native",
+    });
+
+    // Simulate an existing Vesper database created before audio_backend existed.
+    const dir = mkdtempSync(join(tmpdir(), "overseer-phone-line-legacy-col-"));
+    const legacyPath = join(dir, "ledger.sqlite");
+    const raw = new Database(legacyPath);
+    raw.exec(`
+      CREATE TABLE phone_line_settings (
+        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+        inbound_persona_id TEXT NOT NULL,
+        inbound_voice TEXT,
+        outbound_persona_id TEXT NOT NULL,
+        outbound_voice TEXT,
+        marta_surname TEXT NOT NULL,
+        kate_surname TEXT NOT NULL,
+        owner_phone_numbers_json TEXT NOT NULL CHECK (json_valid(owner_phone_numbers_json)),
+        owner_number_test_bypass INTEGER NOT NULL CHECK (owner_number_test_bypass IN (0, 1)),
+        pa_calendar_name TEXT NOT NULL,
+        pa_calendar_id TEXT,
+        answer_ring_delay INTEGER NOT NULL CHECK (answer_ring_delay BETWEEN 0 AND 10),
+        revision INTEGER NOT NULL CHECK (revision >= 1),
+        updated_at TEXT NOT NULL
+      ) STRICT;
+      INSERT INTO phone_line_settings VALUES (
+        1, 'marta-public', NULL, 'marta-public', NULL, 'Serrano', 'Vance',
+        '["+34669910242"]', 0, 'PA Calendar', NULL, 2, 4, '2026-12-19T00:00:00.000Z'
+      );
+    `);
+    migratePhoneLineSettings(raw);
+    expect(readPhoneLineSettings(raw)).toMatchObject({
+      revision: 4,
+      audioBackend: "auto",
+    });
+    raw.close();
+    rmSync(dir, { recursive: true, force: true });
   });
 
   test("PUT stores settings and encrypted passphrase without leaking plaintext", async () => {
@@ -416,5 +512,284 @@ describe("diagnostic sanitization", () => {
     expect(sanitize({ ownerPassphrase: "saffron velvet" })).toEqual({
       ownerPassphrase: "[redacted]",
     });
+  });
+});
+
+function readNextSseEvent(reader: ReadableStreamDefaultReader<Uint8Array>) {
+  const decoder = new TextDecoder();
+  let buffer = "";
+  return async (): Promise<{ event: string; data: Record<string, unknown> } | null> => {
+    for (;;) {
+      const sep = buffer.indexOf("\n\n");
+      if (sep !== -1) {
+        const frame = buffer.slice(0, sep);
+        buffer = buffer.slice(sep + 2);
+        let event = "";
+        let data: Record<string, unknown> = {};
+        for (const line of frame.split("\n")) {
+          if (line.startsWith("event: ")) event = line.slice("event: ".length);
+          else if (line.startsWith("data: ")) data = JSON.parse(line.slice("data: ".length));
+        }
+        return { event, data };
+      }
+      const chunk = await reader.read();
+      if (chunk.done) return null;
+      if (chunk.value) buffer += decoder.decode(chunk.value, { stream: true });
+    }
+  };
+}
+
+async function openControlWsAndSendStart(
+  port: number | undefined,
+  token: string,
+  startMessage: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  if (!port) throw new Error("Control service port unavailable");
+  return await new Promise((resolve, reject) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/v1/control`, {
+      headers: { Authorization: `Bearer ${token}` },
+    } as unknown as string[]);
+    const timer = setTimeout(() => {
+      ws.close();
+      reject(new Error("Timed out waiting for control WS response"));
+    }, 3_000);
+    ws.addEventListener("open", () => {
+      ws.send(JSON.stringify(startMessage));
+    });
+    ws.addEventListener("message", (event) => {
+      clearTimeout(timer);
+      const parsed = JSON.parse(String(event.data)) as Record<string, unknown>;
+      ws.close();
+      resolve(parsed);
+    });
+    ws.addEventListener("error", (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+  });
+}
+
+function makePinnedPhoneLineAuthService(authorizedDeviceId?: string) {
+  const { dir, ledgerPath } = makeTempState();
+  const store = new PhoneLinePassphraseStore(dir);
+  const bridge = new PhoneLineControlBridge({
+    keepaliveIntervalMs: 0,
+    ...(authorizedDeviceId ? { authorizedDeviceId } : {}),
+  });
+  let createdCalls = 0;
+  const service = createControlService({
+    port: 0,
+    ledgerPath,
+    phoneLinePassphrase: store,
+    phoneLineControl: bridge,
+    authenticate: (request) => {
+      const auth = request.headers.get("authorization");
+      if (auth === "Bearer admin") return { kind: "admin" };
+      if (auth === "Bearer redmi") return { kind: "device", deviceId: "redmi-1" };
+      if (auth === "Bearer other") return { kind: "device", deviceId: "pixel-2" };
+      return false;
+    },
+    prepareSession: async () => ({
+      commit: async () => undefined,
+      rollback: () => undefined,
+    }),
+    createOpenAiCall: async () => {
+      createdCalls += 1;
+      return { answerSdp: "v=0\r\n" };
+    },
+  });
+  closers.push(() => {
+    bridge.close();
+    return service.close();
+  });
+  return { service, getCreatedCalls: () => createdCalls };
+}
+
+describe("phone-line fail-closed device authorization and live settings SSE", () => {
+  test("fails closed on /v1/control and POST /v1/openai/calls for devices unless authorizedDeviceId is explicitly pinned", async () => {
+    // 1. Unpinned daemon (OVERSEER_PHONE_LINE_DEVICE_ID unset): enrolled device MUST be rejected.
+    const unpinned = makePinnedPhoneLineAuthService(undefined);
+    const unpinnedWsSessionChannel = await openControlWsAndSendStart(
+      unpinned.service.port,
+      "redmi",
+      {
+        type: "start",
+        sessionId: "sess-unpinned-1",
+        provider: "openai",
+        owner: "android",
+        sessionChannel: "phone_call",
+      },
+    );
+    expect(unpinnedWsSessionChannel.type).toBe("error");
+
+    const unpinnedWsCallerField = await openControlWsAndSendStart(unpinned.service.port, "redmi", {
+      type: "start",
+      sessionId: "sess-unpinned-2",
+      provider: "openai",
+      owner: "android",
+      callerNumber: "+34669910242",
+    });
+    expect(unpinnedWsCallerField.type).toBe("error");
+
+    // Start a normal (non-phone-call) session so ledger authorizes the sessionId, then try phone-call fields on POST /v1/openai/calls.
+    const standardWs = await openControlWsAndSendStart(unpinned.service.port, "redmi", {
+      type: "start",
+      sessionId: "sess-std-unpinned",
+      provider: "openai",
+      owner: "android",
+    });
+    expect(standardWs.type).toBe("session");
+
+    for (const extra of [
+      { sessionChannel: "phone_call" },
+      { callerNumber: "+34669910242" },
+      { callDirection: "inbound" },
+      { outboundBrief: "Ask about hours" },
+    ]) {
+      const res = await fetch(`http://127.0.0.1:${unpinned.service.port}/v1/openai/calls`, {
+        method: "POST",
+        headers: { Authorization: "Bearer redmi", "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sessionId: "sess-std-unpinned",
+          connectionEpoch: 1,
+          sdp: "v=0\r\n",
+          ...extra,
+        }),
+      });
+      expect(res.status, JSON.stringify(extra)).toBe(403);
+    }
+    expect(unpinned.getCreatedCalls()).toBe(0);
+
+    // 2. Pinned daemon (OVERSEER_PHONE_LINE_DEVICE_ID=redmi-1): other device rejected, pinned device accepted.
+    const pinned = makePinnedPhoneLineAuthService("redmi-1");
+    const wrongDeviceWs = await openControlWsAndSendStart(pinned.service.port, "other", {
+      type: "start",
+      sessionId: "sess-wrong-dev",
+      provider: "openai",
+      owner: "android",
+      sessionChannel: "phone_call",
+    });
+    expect(wrongDeviceWs.type).toBe("error");
+
+    const pinnedDeviceWs = await openControlWsAndSendStart(pinned.service.port, "redmi", {
+      type: "start",
+      sessionId: "sess-pinned-ok",
+      provider: "openai",
+      owner: "android",
+      sessionChannel: "phone_call",
+      callerNumber: "+34669910242",
+      callDirection: "inbound",
+    });
+    expect(pinnedDeviceWs.type).toBe("session");
+
+    const otherStandardWs = await openControlWsAndSendStart(pinned.service.port, "other", {
+      type: "start",
+      sessionId: "sess-other-std",
+      provider: "openai",
+      owner: "android",
+    });
+    expect(otherStandardWs.type).toBe("session");
+
+    const wrongDeviceCall = await fetch(`http://127.0.0.1:${pinned.service.port}/v1/openai/calls`, {
+      method: "POST",
+      headers: { Authorization: "Bearer other", "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sessionId: "sess-other-std",
+        connectionEpoch: 1,
+        sdp: "v=0\r\n",
+        sessionChannel: "phone_call",
+      }),
+    });
+    expect(wrongDeviceCall.status).toBe(403);
+
+    const pinnedDeviceCall = await fetch(
+      `http://127.0.0.1:${pinned.service.port}/v1/openai/calls`,
+      {
+        method: "POST",
+        headers: { Authorization: "Bearer redmi", "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sessionId: "sess-pinned-ok",
+          connectionEpoch: 1,
+          sdp: "v=0\r\n",
+          sessionChannel: "phone_call",
+          callerNumber: "+34669910242",
+          callDirection: "inbound",
+        }),
+      },
+    );
+    expect(pinnedDeviceCall.status).toBe(200);
+    expect(pinned.getCreatedCalls()).toBe(1);
+  });
+
+  test("pushes settings_updated SSE event on connect and on PUT /v1/settings/phone-line", async () => {
+    const { dir, ledgerPath } = makeTempState();
+    const store = new PhoneLinePassphraseStore(dir);
+    const bridge = new PhoneLineControlBridge({
+      keepaliveIntervalMs: 0,
+      authorizedDeviceId: "redmi-1",
+    });
+    const service = createControlService({
+      port: 0,
+      ledgerPath,
+      phoneLinePassphrase: store,
+      phoneLineControl: bridge,
+      authenticate: (request) => {
+        const auth = request.headers.get("authorization");
+        if (auth === "Bearer admin") return { kind: "admin" };
+        if (auth === "Bearer redmi") return { kind: "device", deviceId: "redmi-1" };
+        return false;
+      },
+    });
+    closers.push(() => {
+      bridge.close();
+      return service.close();
+    });
+
+    const abort = new AbortController();
+    const streamRes = await fetch(
+      `http://127.0.0.1:${service.port}/v1/phone-line/commands/stream`,
+      {
+        headers: { Authorization: "Bearer redmi" },
+        signal: abort.signal,
+      },
+    );
+    expect(streamRes.status).toBe(200);
+    const reader = streamRes.body!.getReader();
+    const nextEvent = readNextSseEvent(reader);
+
+    const first = await nextEvent();
+    expect(first?.event).toBe("connected");
+
+    const initialSettings = await nextEvent();
+    expect(initialSettings?.event).toBe("settings_updated");
+    expect(initialSettings?.data).toMatchObject({
+      revision: 1,
+      answerRingDelay: 2,
+      audioBackend: "auto",
+    });
+
+    const putRes = await fetch(`http://127.0.0.1:${service.port}/v1/settings/phone-line`, {
+      method: "PUT",
+      headers: { Authorization: "Bearer admin", "Content-Type": "application/json" },
+      body: JSON.stringify(
+        updateBody({
+          expectedRevision: 1,
+          answerRingDelay: 4,
+          audioBackend: "native",
+        }),
+      ),
+    });
+    expect(putRes.status).toBe(200);
+
+    const pushed = await nextEvent();
+    expect(pushed?.event).toBe("settings_updated");
+    expect(pushed?.data).toMatchObject({
+      revision: 2,
+      answerRingDelay: 4,
+      audioBackend: "native",
+    });
+
+    abort.abort();
+    await reader.cancel().catch(() => undefined);
   });
 });

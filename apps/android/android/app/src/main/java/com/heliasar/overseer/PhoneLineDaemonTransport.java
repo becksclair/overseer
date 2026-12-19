@@ -389,6 +389,8 @@ final class PhoneLineDaemonTransport {
             if (line.isEmpty()) {
                 if ("command".equals(currentEvent) && dataBuf.length() > 0) {
                     handleInboundCommandJson(dataBuf.toString());
+                } else if ("settings_updated".equals(currentEvent) && dataBuf.length() > 0) {
+                    handleSettingsUpdatedJson(dataBuf.toString());
                 }
                 currentEvent = null;
                 dataBuf.setLength(0);
@@ -407,6 +409,37 @@ final class PhoneLineDaemonTransport {
             } else if (line.startsWith("data:")) {
                 if (dataBuf.length() > 0) dataBuf.append('\n');
                 dataBuf.append(line.substring(5).trim());
+            }
+        }
+    }
+
+    private void handleSettingsUpdatedJson(String rawJson) {
+        try {
+            JSONObject settings = new JSONObject(rawJson);
+            applyRemoteSettings(settings);
+        } catch (JSONException ignored) {
+            // Ignore malformed settings payloads.
+        }
+    }
+
+    /**
+     * Applies live phone-line settings pushed over the command SSE stream so {@code audioBackend}
+     * and {@code answerRingDelay} take effect immediately even when Capacitor WebView is asleep
+     * or after device reboot.
+     */
+    void applyRemoteSettings(JSONObject settings) {
+        if (settings == null) return;
+        if (settings.has("answerRingDelay") && !settings.isNull("answerRingDelay")) {
+            int ringDelay = settings.optInt(
+                "answerRingDelay",
+                PhoneLineAutoAnswerScheduler.DEFAULT_ANSWER_RING_DELAY
+            );
+            controller.configureAutoAnswer(ringDelay > 0, ringDelay);
+        }
+        if (settings.has("audioBackend") && !settings.isNull("audioBackend")) {
+            String backend = settings.optString("audioBackend", "").trim();
+            if (!backend.isEmpty()) {
+                controller.configureAudioBackend(backend);
             }
         }
     }

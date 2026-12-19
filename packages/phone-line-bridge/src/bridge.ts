@@ -381,6 +381,22 @@ export class PhoneLineBridge {
       return;
     }
 
+    // Native on-device duplex audio (Shizuku / Root priv-app) owns this cellular call, OR the user
+    // explicitly selected Native-only (`audioBackend === "native"`): yield cleanly so Vocalis never
+    // opens a duplicate or unwanted OpenAI session.
+    const nativeOnlySelected =
+      event.audioBackend === "native" || event.nativeAudio?.audioBackend === "native";
+    if (event.nativeAudio?.active === true || nativeOnlySelected) {
+      if (this.activeCall) {
+        await this.teardownActiveCall(
+          event.nativeAudio?.active === true
+            ? "yielded_to_native_audio"
+            : "yielded_to_native_only_backend",
+        );
+      }
+      return;
+    }
+
     // event.state === "active"
     if (this.activeCall) {
       // Already bridging this active cellular call.

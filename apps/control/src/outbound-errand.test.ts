@@ -116,6 +116,7 @@ function makeSettings(overrides: Partial<PhoneLineSettingsRecord> = {}): PhoneLi
     paCalendarName: "PA Calendar",
     paCalendarId: null,
     answerRingDelay: 2,
+    audioBackend: "auto",
     ...overrides,
   };
 }

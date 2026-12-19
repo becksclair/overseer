@@ -16,6 +16,7 @@ android {
         coreLibraryDesugaringEnabled true
     }
     buildFeatures {
+        aidl = true
         buildConfig = true
         resValues = true
     }
@@ -119,6 +120,8 @@ dependencies {
     implementation 'com.google.firebase:firebase-messaging:26.0.2'
     implementation 'androidx.work:work-runtime:2.12.0'
     implementation 'com.squareup.okhttp3:okhttp:5.5.1'
+    implementation 'dev.rikka.shizuku:api:13.1.5'
+    implementation 'dev.rikka.shizuku:provider:13.1.5'
     implementation rootProject.ext.openAiWebRtc
     implementation rootProject.ext.wearDataLayer
     testImplementation "junit:junit:$junitVersion"

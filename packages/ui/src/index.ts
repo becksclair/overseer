@@ -100,6 +100,7 @@ export {
 export { UsagePanel, type UsagePanelApi, type UsagePanelProps } from "./usage-panel.tsx";
 export {
   describePhoneCallStatus,
+  describePhoneLineAudioTransport,
   describeVocalisHealth,
   mountPhoneCallPanel,
   PhoneCallPanel,
