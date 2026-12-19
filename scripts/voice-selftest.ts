@@ -79,6 +79,7 @@
  * The operator runs with full access: keep prompts read-only.
  */
 import { Database } from "bun:sqlite";
+import { seedCallback, callbackEvidence } from "./phone-callback-fixture.ts";
 import { cp, mkdir, mkdtemp, open, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
@@ -2213,6 +2214,13 @@ export async function placeCall(
   const evidence = join(projectRoot, ".overseer/voice-selftest", stamp);
   const scratch = await mkdtemp(join(tmpdir(), "overseer-voice-selftest-"));
   const database = join(scratch, "ledger.sqlite");
+  const callbackPhone =
+    resolvedFixturePhoneTools &&
+    resolvedFixtureVault &&
+    selected.callDirection === "inbound" &&
+    process.env.OVERSEER_SELFTEST_PENDING_CALLBACK === "1"
+      ? selected.callerNumber
+      : undefined;
   const phoneToolsLogPath =
     selected.sessionChannel === "phone_call" || resolvedFixturePhoneTools
       ? join(scratch, "phone-tools-telemetry.jsonl")
@@ -2241,6 +2249,7 @@ export async function placeCall(
   for (const signal of ["SIGINT", "SIGTERM"] as const) process.once(signal, onSignal);
   try {
     await mkdir(evidence, { recursive: true });
+    if (callbackPhone) seedCallback(database, callbackPhone);
     // Seed the isolated encrypted passphrase store directly on disk (0600 AES-256-GCM) so the
     // plaintext passphrase NEVER passes through env vars, HTTP logs, daemon.log, report.json, or stdout.
     if (selected.ownerPassphrase) {
@@ -3004,9 +3013,10 @@ export async function placeCall(
   }
   try {
     const ledger = new Database(database, { readonly: true });
+    if (callbackPhone) report.callbackOutcome = callbackEvidence(ledger);
     report.events = ledger
       .query<{ sequence: number; event_type: string; payload: string | null }, []>(
-        "SELECT sequence, event_type, json_extract(envelope_json, '$.payload') AS payload FROM session_events ORDER BY created_at, sequence",
+        "SELECT sequence, event_type, json_extract(envelope_json, '$.payload') AS payload FROM session_events WHERE session_id <> 'fixture-owner' ORDER BY created_at, sequence",
       )
       .all()
       .map((row) => ({

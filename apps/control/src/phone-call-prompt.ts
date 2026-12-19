@@ -168,7 +168,12 @@ export function buildPhoneCallContextBlock(input: {
   }
   const trimmedCallbackHint = input.inboundCallbackHint?.trim();
   if (input.callDirection === "inbound" && trimmedCallbackHint) {
-    lines.push("", "### Pending Callback Handling (Non-Disclosing)", trimmedCallbackHint);
+    lines.push(
+      "",
+      "### Pending Callback Handling (Non-Disclosing)",
+      trimmedCallbackHint,
+      "- For a return call, delegate match_pending_callback using only what the caller supplied. Do not substitute a memory search. Once matched, collect every missing answer. Ask for an exact date including month, time and any requested code separately if unclear. Read the final details and job reference back naturally for correction before saying goodbye. The host updates the existing follow-up after hangup; do not create another note or booking just to record an update.",
+    );
   }
   const trimmedBrief = input.outboundBrief?.trim();
   if (trimmedBrief) {
