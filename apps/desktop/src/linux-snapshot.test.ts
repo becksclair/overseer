@@ -1251,7 +1251,8 @@ describe("mapLogicalRectToPhysicalCrop and defaultCropPng", () => {
       }),
     ).toEqual({ x: 200, y: 100, width: 800, height: 600 });
 
-    // 1.5x fractional scaling with <= 2px rounding tolerance (1707 * 1.5 = 2560.5 -> 2561 vs 2560)
+    // 1.5x fractional scaling with <= 2px rounding tolerance (1707 * 1.5 = 2560.5 -> 2561 vs 2560),
+    // including a valid logical selection reaching the exact right/bottom display edge.
     expect(
       mapLogicalRectToPhysicalCrop({
         rect: { x: 100, y: 60, width: 200, height: 120 },
@@ -1259,6 +1260,13 @@ describe("mapLogicalRectToPhysicalCrop and defaultCropPng", () => {
         displays: [{ bounds: { x: 0, y: 0, width: 1707, height: 960 }, scaleFactor: 1.5 }],
       }),
     ).toEqual({ x: 150, y: 90, width: 300, height: 180 });
+    expect(
+      mapLogicalRectToPhysicalCrop({
+        rect: { x: 1, y: 1, width: 1706, height: 959 },
+        imageSize: { width: 2560, height: 1440 },
+        displays: [{ bounds: { x: 0, y: 0, width: 1707, height: 960 }, scaleFactor: 1.5 }],
+      }),
+    ).toEqual({ x: 2, y: 2, width: 2558, height: 1438 });
 
     // Negative multi-monitor offset at 2x DPI (left monitor x=-1920, primary x=0)
     const dual2x: LinuxDisplayLayout = [

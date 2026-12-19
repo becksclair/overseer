@@ -333,18 +333,25 @@ export function mapLogicalRectToPhysicalCrop(input: {
     return null;
   }
 
+  if (rect.x < minX || rect.y < minY || rect.x + rect.width > maxX || rect.y + rect.height > maxY) {
+    return null;
+  }
+
   const x = normalizeZero(Math.round((rect.x - minX) * uniformScale));
   const y = normalizeZero(Math.round((rect.y - minY) * uniformScale));
-  const width = Math.round(rect.width * uniformScale);
-  const height = Math.round(rect.height * uniformScale);
+  const rawRight = Math.round((rect.x + rect.width - minX) * uniformScale);
+  const rawBottom = Math.round((rect.y + rect.height - minY) * uniformScale);
   if (
-    width < 1 ||
-    height < 1 ||
     x < 0 ||
     y < 0 ||
-    x + width > imageSize.width ||
-    y + height > imageSize.height
+    rawRight > imageSize.width + CROP_DIMENSION_TOLERANCE_PX ||
+    rawBottom > imageSize.height + CROP_DIMENSION_TOLERANCE_PX
   ) {
+    return null;
+  }
+  const width = Math.min(rawRight, imageSize.width) - x;
+  const height = Math.min(rawBottom, imageSize.height) - y;
+  if (width < 1 || height < 1) {
     return null;
   }
 
