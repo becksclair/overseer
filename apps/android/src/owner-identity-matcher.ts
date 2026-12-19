@@ -79,7 +79,7 @@ export interface MobileOwnerIdentityMatcherPorts {
   sendIdentityHint(input: {
     cameraId: string;
     hint: NativeIdentityHintPost;
-  }): Promise<{ accepted: boolean }>;
+  }): Promise<{ accepted: boolean; denied?: boolean }>;
   threshold?: number;
   margin?: number;
   reverifyIntervalMs?: number;
@@ -475,10 +475,16 @@ export function createMobileOwnerIdentityMatcher(
           return null;
         }
 
-        const result = await ports
-          .sendIdentityHint({ cameraId, hint })
-          .catch(() => ({ accepted: false }));
-        if (disposed || token !== generation || !result.accepted) return null;
+        const result = await ports.sendIdentityHint({ cameraId, hint }).catch(() => null);
+        if (disposed || token !== generation || !result) return null;
+        if (result.denied) {
+          freshness.clear();
+          cachedProfile = null;
+          resetTrackingAndCooldown();
+          await releaseCurrentEmbedder();
+          return null;
+        }
+        if (!result.accepted) return null;
         lastSentKey = key;
         lastSentAtMs = currentNow;
         return hint;

@@ -21,13 +21,22 @@ test("only a paired device in a live owner camera call gets the opted-in profile
     owner = true,
     revoked = false,
     voice = true;
+  let standalone = false;
+  let beforeReauth: (() => Promise<void>) | undefined;
+  let delivered = 0;
   const service = createControlService({
     port: 0,
-    pairedOwnerFiles: { desktopDirectory, modelPaths: [model] },
+    get pairedOwnerFiles() {
+      return standalone ? undefined : { desktopDirectory, modelPaths: [model] };
+    },
     authenticate: (request) => {
       const auth = request.headers.get("authorization");
       if (auth === "Bearer admin") return { kind: "admin", ownedDesktop: true };
-      if (auth === "Bearer phone" && !revoked) return { kind: "device", deviceId: "phone" };
+      if (auth === "Bearer phone" && !revoked) {
+        const device = { kind: "device", deviceId: "phone" } as const;
+        if (beforeReauth && request.bodyUsed) return beforeReauth().then(() => device);
+        return device;
+      }
       if (auth === "Bearer other") return { kind: "device", deviceId: "other" };
       return false;
     },
@@ -39,6 +48,10 @@ test("only a paired device in a live owner camera call gets the opted-in profile
       isActiveCamera: (sessionId, cameraId, epoch) =>
         cameraOn && sessionId === "mobile-owner" && cameraId === "mobile-camera" && epoch === 1,
       frame: () => true,
+      noteIdentityHint: () => {
+        delivered++;
+        return true;
+      },
       stop() {},
       closeConnection() {},
       closeAll() {},
@@ -118,6 +131,35 @@ test("only a paired device in a live owner camera call gets the opted-in profile
     expect((await get("profile/changed", "admin")).ok).toBeTrue();
     expect(await changed.promise).toEqual({ type: "camera.owner_profile.changed" });
     expect(await (await get()).json()).toMatchObject({ revision: "rev-2" });
+    // Revoke between the file read and reauthorization of the matched hint.
+    beforeReauth = async () => {
+      await enroll();
+      expect((await get("profile/changed", "admin")).ok).toBeTrue();
+    };
+    const hint = (matched: boolean) =>
+      fetch(`http://127.0.0.1:${service.port}/v1/sessions/mobile-owner/camera/identity-hint`, {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer phone",
+          "x-connection-epoch": "1",
+          "x-camera-id": "mobile-camera",
+          "x-owner-revision": "rev-2",
+        },
+        body: JSON.stringify({ faceCount: 2, atMs: 300, ...(matched && { ownerFaceIndex: 0 }) }),
+      });
+    expect((await hint(true)).status).toBe(403);
+    expect(delivered).toBe(0);
+    beforeReauth = undefined;
+    standalone = true;
+    const absent = await get();
+    expect(absent.status).toBe(200);
+    expect(absent.headers.get("Cache-Control")).toBe("no-store");
+    expect(await absent.json()).toEqual(empty);
+    expect((await get("profile", "other")).status).toBe(403);
+    expect((await hint(true)).status).toBe(403);
+    expect(await (await hint(false)).json()).toEqual({ delivered: true });
+    expect(delivered).toBe(1);
+    standalone = false;
     await unlink(path);
     expect(await (await get()).json()).toEqual(empty);
     expect((await get("model", "phone", etag)).status).toBe(403);

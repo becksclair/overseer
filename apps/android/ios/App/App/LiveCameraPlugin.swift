@@ -344,8 +344,8 @@ final class LiveCameraPlugin: CAPPlugin, CAPBridgedPlugin {
         call.resolve(["accepted": false])
         return
       }
-      let accepted = await session.postIdentityHint(hintData: body, revision: call.getString("revision"))
-      call.resolve(["accepted": accepted])
+      let receipt = await session.postIdentityHint(hintData: body, revision: call.getString("revision"))
+      call.resolve(["accepted": receipt.accepted, "denied": receipt.denied])
     }
   }
 

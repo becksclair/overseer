@@ -161,6 +161,28 @@ describe("createMobileOwnerIdentityMatcher", () => {
     await matcher.dispose();
   });
 
+  test("denial drops the grant and embedder before the next frame even without a sharing event", async () => {
+    let loads = 0;
+    const fake = makeFakeSfaceEmbedder({ 200: [1, 0, 0, 0] });
+    const matcher = createMobileOwnerIdentityMatcher({
+      loadOwnerProfile: () => (++loads === 1 ? makeOwnerEmbedding([1, 0, 0, 0]) : null),
+      createEmbedder: () => fake.embedder,
+      sendIdentityHint: async () => ({ accepted: false, denied: true }),
+    });
+    const frame = {
+      cameraId: "cam",
+      faceCount: 1,
+      boxes: [CENTER_BOX],
+      cropsRgb112: [encodeSolidCrop112(200, 0, 0)],
+    };
+    expect(await matcher.handleEvent({ ...frame, atMs: 0 })).toBeNull();
+    expect(matcher.isEmbedderLoaded()).toBeFalse();
+    expect(await matcher.handleEvent({ ...frame, atMs: 500 })).toBeNull();
+    expect(loads).toBe(2);
+    expect(fake.embedCalls()).toBe(1);
+    await matcher.dispose();
+  });
+
   test("retries undelivered hints and stops using a cleared enrollment during a call", async () => {
     let now = 0;
     let enrolled = true;

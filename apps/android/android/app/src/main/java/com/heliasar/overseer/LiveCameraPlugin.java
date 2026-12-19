@@ -332,9 +332,10 @@ public final class LiveCameraPlugin extends Plugin {
             String revision = call.getString("revision");
             byte[] body = wire.toString().getBytes(StandardCharsets.UTF_8);
             io.execute(() -> {
-                boolean accepted = session.postIdentityHint(body, revision);
+                LiveCameraSession.HintResult result = session.postIdentityHint(body, revision);
                 JSObject out = new JSObject();
-                out.put("accepted", accepted);
+                out.put("accepted", result == LiveCameraSession.HintResult.ACCEPTED);
+                out.put("denied", result == LiveCameraSession.HintResult.DENIED);
                 call.resolve(out);
             });
         });

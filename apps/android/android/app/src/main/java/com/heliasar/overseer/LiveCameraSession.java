@@ -1181,35 +1181,39 @@ final class LiveCameraSession {
         }
     }
 
-    boolean postIdentityHint(byte[] hintJsonBytes, String revision) {
+    enum HintResult { ACCEPTED, DENIED, UNDELIVERED }
+
+    HintResult postIdentityHint(byte[] hintJsonBytes, String revision) {
         return postIdentityHint(UPLOAD_CLIENT, hintJsonBytes, revision);
     }
 
-    boolean postIdentityHint(OkHttpClient client, byte[] hintJsonBytes, String revision) {
+    HintResult postIdentityHint(OkHttpClient client, byte[] hintJsonBytes, String revision) {
         if (closed.get() || terminalCallbackSent.get()
                 || hintJsonBytes == null || hintJsonBytes.length == 0
                 || hintJsonBytes.length > MAX_IDENTITY_HINT_BYTES) {
-            return false;
+            return HintResult.UNDELIVERED;
         }
         if (!identityHintPostInFlight.compareAndSet(false, true)) {
-            return false;
+            return HintResult.UNDELIVERED;
         }
         try {
             Request.Builder builder = identityRequest("identity-hint");
             if (revision != null) {
-                if (!revision.matches("[A-Za-z0-9-]+")) return false;
+                if (!revision.matches("[A-Za-z0-9-]+")) return HintResult.UNDELIVERED;
                 builder.header("X-Owner-Revision", revision);
             }
             Request req = builder
                 .post(RequestBody.create(hintJsonBytes, APPLICATION_JSON))
                 .build();
             try (Response response = client.newCall(req).execute()) {
-                return response.isSuccessful() && response.body() != null
+                if (response.code() == 401 || response.code() == 403) return HintResult.DENIED;
+                boolean delivered = response.isSuccessful() && response.body() != null
                     && Boolean.TRUE.equals(new JSONObject(response.body().string()).opt("delivered"))
                     && !closed.get() && !terminalCallbackSent.get();
+                return delivered ? HintResult.ACCEPTED : HintResult.UNDELIVERED;
             }
         } catch (IOException | JSONException ignored) {
-            return false;
+            return HintResult.UNDELIVERED;
         } finally {
             identityHintPostInFlight.set(false);
         }

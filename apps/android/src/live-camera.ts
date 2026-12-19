@@ -48,7 +48,7 @@ export type NativeLiveCamera = {
     cameraId: string;
     hint: NativeIdentityHintPost;
     revision?: string;
-  }): Promise<{ accepted: boolean }>;
+  }): Promise<{ accepted: boolean; denied?: boolean }>;
   addListener(
     event: "state",
     listener: (state: LiveCameraState) => void,

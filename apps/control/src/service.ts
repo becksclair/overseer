@@ -1509,7 +1509,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
   const authenticate = options.authenticate ?? (() => true);
   const decide = options.decide ?? (() => []);
   const clients = new Map<ServerWebSocket<SocketData>, SocketData>();
+  let pairedProfileGeneration = 0;
   function invalidatePairedProfiles() {
+    pairedProfileGeneration++;
     for (const [socket, client] of clients) {
       if (client.principal.kind !== "device" || client.sessionChannel === "phone_call") continue;
       try {
@@ -2355,15 +2357,19 @@ export function createControlService(options: ControlServiceOptions = {}) {
           options.canStartCamera?.(sessionId, "android") === true;
         const forbidden = () =>
           errorResponse("forbidden", "Active mobile owner camera call required", 403);
+        // An opt-out can race file I/O or the final device authentication.
+        const generation = pairedProfileGeneration;
+        const grantCurrent = () =>
+          generation === pairedProfileGeneration && authorizedMobileOwner();
         const loadOwnerAsset = async (model: boolean) => {
-          if (!authorizedMobileOwner()) return forbidden();
+          if (!grantCurrent()) return forbidden();
           if (!options.pairedOwnerFiles)
-            return errorResponse("unavailable", "No local enrollment source", 404);
+            return model ? forbidden() : { enrolled: false, profile: null, revision: null };
           const response = await pairedOwnerResponse(
             options.pairedOwnerFiles,
             model,
             request.headers.get("if-none-match"),
-            authorizedMobileOwner,
+            grantCurrent,
           );
           const shared = !model && response.ok ? await response.json() : null;
           // Authentication and the camera grant can both change during file I/O.
@@ -2372,7 +2378,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             current?.kind !== "device" ||
             authenticated.kind !== "device" ||
             current.deviceId !== authenticated.deviceId ||
-            !authorizedMobileOwner()
+            !grantCurrent()
           )
             return forbidden();
           if (!shared) return response;
@@ -2389,6 +2395,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         };
         if (wantsOwnerAsset) {
           const result = await loadOwnerAsset(cameraIdentityMatch[2] === "owner-model");
+          if (generation !== pairedProfileGeneration) return forbidden();
           if (result instanceof Response) return result;
           return Response.json(result, { headers: { "Cache-Control": "no-store" } });
         }
@@ -2418,7 +2425,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           const revision = request.headers.get("x-owner-revision");
           if (!revision) return forbidden();
           const grant = await loadOwnerAsset(false);
-          if (grant instanceof Response || grant.revision !== revision || !authorizedMobileOwner())
+          if (grant instanceof Response || grant.revision !== revision || !grantCurrent())
             return forbidden();
         }
         if (!mobile && parsedHint.hint.faceCount === 1)
