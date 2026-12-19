@@ -6885,6 +6885,74 @@ describe("sending work back to the operator", () => {
     }
   });
 
+  test("owner voice dispatch offers pointer tools before admission and reads a linked child after it", async () => {
+    let voiceBinding: OperatorToolBinding | undefined;
+    class CapturingOperator extends FakeOperator {
+      override async dispatch(action: OperatorAction, context?: OperatorDispatchContext) {
+        voiceBinding = context?.tools;
+        return super.dispatch(action);
+      }
+    }
+    const operator = new CapturingOperator();
+    operator.target.projectId = BRAIN_PROJECT_ID;
+    const ledger = new Ledger(":memory:");
+    ledger.operatorDriver = "brain";
+    let excluded = false;
+    const { close, session } = await voiceTask(operator, {
+      ledger,
+      isSessionExcludedFromHindsight: () => excluded,
+    });
+    try {
+      expect(voiceBinding?.tools.map(({ name }) => name)).toEqual(
+        expect.arrayContaining(["peek_context", "search_pointers"]),
+      );
+      const parent = ledger.contextPointers.upsertPointer({
+        kind: "episode",
+        parentSessionId: "voice-1",
+        refId: "parent",
+        title: "Exhibit",
+        summary: "Safety inspection is pending.",
+        state: "completed",
+      });
+      const child = ledger.contextPointers.upsertPointer({
+        kind: "live_fork",
+        parentSessionId: "voice-1",
+        parentPointerId: parent.pointerId,
+        refId: "child",
+        providerSessionId: "child-leg",
+        title: "Exhibit design",
+        summary: "Brass telescope.",
+        state: "completed",
+      });
+      for (const [turnId, text, ingestionPolicy] of [
+        ["detail", "Warehouse bay violet.", "eligible"],
+        ["private", "Warehouse bay red.", "exclude"],
+      ] as const) {
+        ledger.appendEvent("voice-1", session.connectionEpoch, {
+          eventId: `voice:child-leg:user:${turnId}`,
+          source: "openai",
+          ingestionPolicy,
+          type: "UserTurnFinal",
+          payload: { turnId, text },
+        });
+      }
+      const peek = () =>
+        voiceBinding!.invoke(
+          "peek_context",
+          { pointerId: child.pointerId, focus: "warehouse bay" },
+          { toolCallId: crypto.randomUUID() },
+        );
+      const result = await peek();
+      expect(result).toMatchObject({ kind: "ok", excerpt: expect.stringContaining("bay violet") });
+      expect(JSON.stringify(result)).not.toContain("bay red");
+      excluded = true;
+      expect(await peek()).toMatchObject({ kind: "denied" });
+    } finally {
+      await close();
+      ledger.close();
+    }
+  });
+
   test("voice steer keeps read-only voice foreground tools open until the turn finishes", async () => {
     let initialBinding: OperatorToolBinding | undefined;
     class CapturingOperator extends FakeOperator {
@@ -10269,6 +10337,8 @@ test.each(["connected", "count-only", "standby", "sideband-timeout", "ambiguous-
       expect(foreground.tools.map(({ name }) => name)).toEqual([
         "list_watch_rules",
         "end_voice_call",
+        "peek_context",
+        "search_pointers",
       ]);
       expect(
         await foreground.invoke(
@@ -10285,6 +10355,9 @@ test.each(["connected", "count-only", "standby", "sideband-timeout", "ambiguous-
       await closed;
       expect(
         await foreground.invoke("list_watch_rules", {}, { toolCallId: "after-disconnect" }),
+      ).toMatchObject({ kind: "denied" });
+      expect(
+        await foreground.invoke("search_pointers", { query: "watch" }, { toolCallId: "stale" }),
       ).toMatchObject({ kind: "denied" });
       replacement.socket.send(JSON.stringify({ type: "resume", ...session }));
       const resumed = await replacement.type("session");

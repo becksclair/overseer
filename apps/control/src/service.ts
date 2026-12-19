@@ -6726,16 +6726,17 @@ export function createControlService(options: ControlServiceOptions = {}) {
               authorizePluginCall,
             })
           : undefined;
-      const pointerAccess = () =>
-        isOwnerCurrent() &&
-        !options.isPhoneCallSession?.(sessionId) &&
-        options.canPeekContext?.(sessionId) === true;
+      // Binding precedes dispatch admission. The run and owner were checked above,
+      // but activeToolDispatch cannot resolve this task until the operator accepts it.
+      const pointerEligible = () =>
+        !options.isPhoneCallSession?.(sessionId) && options.canPeekContext?.(sessionId) === true;
+      const pointerAccess = () => isOwnerCurrent() && pointerEligible();
       const pointers =
         !lookup &&
         !ephemeralReplay &&
         !effectivePhoneTrust &&
         (trigger === "user" || allowVoicePlugins) &&
-        pointerAccess()
+        pointerEligible()
           ? createContextPointerToolBinding({
               store: ledger.contextPointers,
               currentSessionId: sessionId,
