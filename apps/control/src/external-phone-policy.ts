@@ -15,6 +15,8 @@ export const EXTERNAL_PUBLIC_BASE_ALLOWED_TOOL_NAMES = [
   "pa_calendar_create_event",
   "append_now_followup",
   "lookup_personal_context",
+  // Narrow read-only courier verification
+  "verify_expected_delivery",
   // Unprivileged public web verification (Track 1C)
   "public_web_search",
   "public_web_fetch",

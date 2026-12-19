@@ -24,15 +24,21 @@ import {
   analyzeRecording,
   buildPartnerOfferExpression,
   concatStereoWavs,
+  countAssistantTurnsFromTrace,
   countExpectedRecordingSegments,
   DEFAULT_PARTNER_VOICES,
+  dtmfPartnerBridgeCue,
   FEMALE_PARTNER_VOICES,
+  findLatestHoldRequestInPartnerTrace,
   fromLocalDriver,
+  holdResumeCue,
   loadSelftestBrainEnv,
   mixToMono,
+  parseDtmfDigitsFromTelemetry,
   PARTNER_AUDIO_PROFILES,
   parseVoiceSelftestOptions,
   partnerSessionPayload,
+  partnerTraceContainsVoicemailGreeting,
   placeCall,
   pocketVoice,
   redactSecretFromReport,
@@ -1225,6 +1231,138 @@ test("--with-brain flag parses cleanly and loadSelftestBrainEnv loads only allow
     await expect(
       loadSelftestBrainEnv({ envPath: join(dir, "missing.env"), currentEnv: {} }),
     ).rejects.toThrow("--with-brain requested");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("parseVoiceSelftestOptions parses and validates live partner harness hooks", () => {
+  const defaults = parseVoiceSelftestOptions(["--partner", "scene.md"]);
+  expect(defaults.takeoverAfterAssistantTurns).toBeUndefined();
+  expect(defaults.dtmfPartnerBridge).toBe(false);
+  expect(defaults.holdResumeAfterMs).toBeUndefined();
+
+  const configured = parseVoiceSelftestOptions([
+    "--partner",
+    "scene.md",
+    "--takeover-after-assistant-turns",
+    "2",
+    "--dtmf-partner-bridge",
+    "--hold-resume-after-ms",
+    "90000",
+  ]);
+  expect(configured.takeoverAfterAssistantTurns).toBe(2);
+  expect(configured.dtmfPartnerBridge).toBe(true);
+  expect(configured.holdResumeAfterMs).toBe(90_000);
+
+  for (const bad of ["0", "1.5", "abc", ""]) {
+    expect(() =>
+      parseVoiceSelftestOptions(["--partner", "scene.md", "--takeover-after-assistant-turns", bad]),
+    ).toThrow("--takeover-after-assistant-turns must be a positive integer");
+    expect(() =>
+      parseVoiceSelftestOptions(["--partner", "scene.md", "--hold-resume-after-ms", bad]),
+    ).toThrow("--hold-resume-after-ms must be a positive integer");
+  }
+});
+
+test("live partner harness helpers count turns, detect hold/voicemail and build cues", () => {
+  const trace = [
+    { at: 0, type: "session.output_transcript.delta", transcript: "Hola" },
+    { at: 500, type: "session.output_transcript.delta", transcript: " buenas." },
+    { at: 2_000, type: "session.input_transcript.delta", transcript: "Dígame." },
+    { at: 3_000, type: "session.output_transcript.delta", transcript: "Llamo para reservar." },
+    { at: 6_000, type: "session.output_transcript.delta", transcript: "¿Sigue ahí?" },
+  ];
+  expect(countAssistantTurnsFromTrace(trace, 6_500)).toBe(2);
+  expect(countAssistantTurnsFromTrace(trace, 7_000)).toBe(3);
+
+  const singleStreamingDelta = [
+    { at: 1_000, type: "session.output_transcript.delta", transcript: "Hola" },
+  ];
+  expect(countAssistantTurnsFromTrace(singleStreamingDelta, 1_100)).toBe(0);
+  expect(countAssistantTurnsFromTrace(singleStreamingDelta, 1_500)).toBe(0);
+  expect(countAssistantTurnsFromTrace(singleStreamingDelta, 1_900)).toBe(1);
+  expect(
+    countAssistantTurnsFromTrace(
+      [
+        { at: 1_000, type: "session.output_transcript.delta", transcript: "Hola" },
+        { at: 1_050, type: "session.output_transcript.done" },
+      ],
+      1_100,
+    ),
+  ).toBe(1);
+
+  const partnerTrace = [
+    {
+      at: 1_000,
+      type: "partner.session.output_transcript.delta",
+      transcript: "Un momento, ",
+    },
+    {
+      at: 1_200,
+      type: "partner.session.output_transcript.delta",
+      transcript: "le pongo en espera.",
+    },
+  ];
+  expect(findLatestHoldRequestInPartnerTrace(partnerTrace)).toEqual({
+    lastDeltaAt: 1_200,
+    text: "Un momento, le pongo en espera.",
+  });
+  expect(partnerTraceContainsVoicemailGreeting(partnerTrace)).toBe(false);
+  expect(
+    partnerTraceContainsVoicemailGreeting([
+      {
+        at: 0,
+        type: "partner.session.output_transcript.delta",
+        transcript: "Ha llamado al buzón de voz. Deje su mensaje después de la señal.",
+      },
+    ]),
+  ).toBe(true);
+
+  expect(dtmfPartnerBridgeCue("501", "es-ES")).toContain("501");
+  expect(dtmfPartnerBridgeCue("2", "en")).toContain("pressed the digits 2");
+  expect(holdResumeCue("es-ES", 90_400)).toContain("90 segundos");
+  expect(holdResumeCue("en", 90_400)).toContain("90 seconds");
+});
+
+test("parseDtmfDigitsFromTelemetry reads complete dtmf_sent lines and ignores malformed ones", () => {
+  const raw = [
+    JSON.stringify({ at: "2026-12-19T10:00:00Z", kind: "dtmf_sent", args: { digits: "2" } }),
+    "{not valid json",
+    JSON.stringify({ at: "2026-12-19T10:00:01Z", kind: "tool_call", toolName: "end_phone_call" }),
+    JSON.stringify({ at: "2026-12-19T10:00:02Z", kind: "dtmf_sent", args: { digits: "501" } }),
+    '{"kind":"dtmf_sent","args":{"digits":"1"',
+  ].join("\n");
+  expect(parseDtmfDigitsFromTelemetry(raw)).toEqual(["2", "501"]);
+});
+
+test("phone-tools telemetry summary records live harness takeover, hold and voicemail emitters", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "overseer-selftest-harness-telemetry-"));
+  try {
+    const logPath = join(dir, "phone-tools-telemetry.jsonl");
+    const writer = createPhoneToolsTelemetryWriter(logPath);
+    writer.record({
+      kind: "owner_takeover",
+      sessionId: "phone-call",
+      outcome: "taken_over",
+      data: { assistantTurns: 1 },
+    });
+    writer.record({
+      kind: "call_hold",
+      sessionId: "phone-call",
+      outcome: "resumed",
+      data: { waitedMs: 90_000 },
+    });
+    writer.record({
+      kind: "voicemail_detected",
+      sessionId: "phone-call",
+      outcome: "detected",
+    });
+    await writer.flush();
+    const summary = await readPhoneToolsTelemetrySummary(logPath);
+    expect(summary.ownerTakeoverEvents).toHaveLength(1);
+    expect(summary.holdEvents).toHaveLength(1);
+    expect(summary.voicemailEvents).toHaveLength(1);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
