@@ -1260,6 +1260,8 @@ describe("Speed 2: createContextPointerToolBinding (peek_context & search_pointe
       // 3. Brain transcript fallback: null capture_role/capture_text rows MUST NEVER be reconstructed from raw payload!
       const brainOnlySession = "voice-brain-fallback-priv";
       ledger.startSessionConnection(brainOnlySession, "openai", "desktop");
+      // Transcript commits use the wall clock, so bracket them with the same clock.
+      const brainStartedAt = new Date().toISOString();
       ledger.brainTranscripts.transcripts.commit(`${brainOnlySession}/1`, {
         kind: "message",
         payload: JSON.stringify({
@@ -1273,6 +1275,7 @@ describe("Speed 2: createContextPointerToolBinding (peek_context & search_pointe
         }),
         capture: { role: "assistant", text: "Visible captured brain turn." },
       });
+      const brainEndedAt = new Date().toISOString();
       const brainPtr = ledger.contextPointers.upsertPointer({
         parentSessionId: brainOnlySession,
         kind: "episode",
@@ -1280,9 +1283,9 @@ describe("Speed 2: createContextPointerToolBinding (peek_context & search_pointe
         title: "Brain fallback episode",
         summary: "Fallback test.",
         state: "completed",
-        createdAt: isoOffset(-4 * HOUR_MS),
-        completedAt: isoOffset(4 * HOUR_MS),
-        now: isoOffset(-5 * 60_000),
+        createdAt: brainStartedAt,
+        completedAt: brainEndedAt,
+        now: brainEndedAt,
       });
       const brainSlice = await resolvers.readEpisode!(brainPtr, { maxChars: 2400 });
       expect(brainSlice?.turns?.map((t) => t.text)).toEqual(["Visible captured brain turn."]);
