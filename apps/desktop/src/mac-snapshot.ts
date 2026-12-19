@@ -1,7 +1,15 @@
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import path from "node:path";
-import { matchesDesktopBundle, windowLookupSchema } from "@overseer/protocol";
+import {
+  DEFAULT_BROWSER_DESKTOP_BUNDLES,
+  DEFAULT_DENIED_DESKTOP_BUNDLES,
+  DEFAULT_MESSAGING_DESKTOP_BUNDLES,
+  DEFAULT_SYSTEM_CHROME_DESKTOP_BUNDLES,
+  matchesDesktopBundle,
+  OVERSEER_DESKTOP_BUNDLES,
+  windowLookupSchema,
+} from "@overseer/protocol";
 
 export interface MacSnapshotWindow {
   id: number;
@@ -52,116 +60,15 @@ export interface MacSnapshotEligibilityInput {
   policy?: MacSnapshotPolicy;
 }
 
-export const DEFAULT_DENIED_BUNDLES = new Set([
-  "com.1password.1password",
-  "com.onepassword",
-  "com.onepassword.onepassword",
-  "com.agilebits.onepassword7",
-  "com.agilebits.onepassword-osx",
-  "com.apple.keychainaccess",
-  "com.bitwarden",
-  "com.bitwarden.desktop",
-  "com.apple.securityagent",
-  "com.apple.usernotificationcenter",
-  "1password",
-  "1password-beta",
-  "onepassword",
-  "bitwarden",
-  "org.keepassxc.keepassxc",
-  "keepassxc",
-  "org.kde.kwalletmanager",
-  "kwalletmanager",
-  "org.gnome.seahorse.application",
-  "org.gnome.seahorse",
-  "seahorse",
-  "org.gnome.world.secrets",
-  "me.proton.pass",
-  "proton-pass",
-]);
+export const DEFAULT_DENIED_BUNDLES = DEFAULT_DENIED_DESKTOP_BUNDLES;
 
-export const MESSAGING_BUNDLES = new Set([
-  "com.apple.mobilesms",
-  "org.whispersystems.signal-desktop",
-  "signal",
-  "signal-desktop",
-  "org.signal.signal",
-]);
+export const MESSAGING_BUNDLES = DEFAULT_MESSAGING_DESKTOP_BUNDLES;
 
-export const BROWSER_BUNDLES = new Set([
-  "com.brave.browser",
-  "com.brave.browser.beta",
-  "com.brave.browser.nightly",
-  "com.google.chrome",
-  "com.google.chrome.beta",
-  "com.google.chrome.dev",
-  "com.google.chrome.canary",
-  "com.apple.safari",
-  "com.apple.safaritechnologypreview",
-  "company.thebrowser.browser",
-  "org.mozilla.firefox",
-  "org.mozilla.firefoxdeveloperedition",
-  "org.mozilla.nightly",
-  "com.microsoft.edgemac",
-  "com.microsoft.edge",
-  "com.vivaldi.vivaldi",
-  "brave",
-  "brave-browser",
-  "brave-browser-beta",
-  "brave-browser-nightly",
-  "brave_brave",
-  "google-chrome",
-  "google-chrome-stable",
-  "google-chrome-beta",
-  "google-chrome-unstable",
-  "chromium",
-  "chromium-browser",
-  "org.chromium.chromium",
-  "firefox",
-  "firefox-esr",
-  "firefox-developer-edition",
-  "firefox-nightly",
-  "vivaldi",
-  "vivaldi-stable",
-  "opera",
-  "librewolf",
-  "io.gitlab.librewolf-community",
-  "org.gnome.epiphany",
-  "epiphany",
-  "microsoft-edge",
-  "microsoft-edge-stable",
-  "microsoft-edge-beta",
-  "microsoft-edge-dev",
-  "zen",
-  "zen-browser",
-  "app.zen_browser.zen",
-]);
+export const BROWSER_BUNDLES = DEFAULT_BROWSER_DESKTOP_BUNDLES;
 
-export const OWN_APP_BUNDLES = new Set(["com.heliasar.overseer", "overseer-desktop", "overseer"]);
+export const OWN_APP_BUNDLES = OVERSEER_DESKTOP_BUNDLES;
 
-export const SYSTEM_CHROME_BUNDLES = new Set([
-  "com.apple.dock",
-  "com.apple.windowmanager",
-  "com.apple.systemuiserver",
-  "com.apple.controlcenter",
-  "com.apple.notificationcenterui",
-  "com.apple.loginwindow",
-  "com.apple.spotlight",
-  "com.apple.screencaptureui",
-  "org.kde.plasmashell",
-  "plasmashell",
-  "kwin",
-  "kwin_wayland",
-  "org.kde.krunner",
-  "krunner",
-  "xdg-desktop-portal",
-  "xdg-desktop-portal-kde",
-  "xdg-desktop-portal-gtk",
-  "xdg-desktop-portal-gnome",
-  "waybar",
-  "mako",
-  "swaybg",
-  "gnome-shell",
-]);
+export const SYSTEM_CHROME_BUNDLES = DEFAULT_SYSTEM_CHROME_DESKTOP_BUNDLES;
 
 export const SYSTEM_CHROME_OWNERS = new Set([
   "Dock",
@@ -252,7 +159,10 @@ export function evaluateWindowListEligibility(
   if (matchesBundleOrSubBundle(bundleLower, OWN_APP_BUNDLES)) {
     return { allowed: false, reason: "own_app", message: "Overseer windows cannot be observed." };
   }
-  if (SYSTEM_CHROME_OWNERS.has(ownerName) || SYSTEM_CHROME_BUNDLES.has(bundleLower)) {
+  if (
+    SYSTEM_CHROME_OWNERS.has(ownerName) ||
+    matchesBundleOrSubBundle(bundleLower, SYSTEM_CHROME_BUNDLES)
+  ) {
     return {
       allowed: false,
       reason: "system_chrome",

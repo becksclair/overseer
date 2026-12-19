@@ -27,9 +27,14 @@ export type {
   BtwServerEvent,
 } from "./btw.ts";
 export {
+  DEFAULT_BROWSER_DESKTOP_BUNDLES,
+  DEFAULT_DENIED_DESKTOP_BUNDLES,
+  DEFAULT_MESSAGING_DESKTOP_BUNDLES,
+  DEFAULT_SYSTEM_CHROME_DESKTOP_BUNDLES,
   linuxDesktopAppIdCandidates,
   matchesDesktopBundle,
   normalizeDesktopAppId,
+  OVERSEER_DESKTOP_BUNDLES,
   resolveLinuxDesktopAppId,
   stableDesktopWindowId,
 } from "./window-id.ts";

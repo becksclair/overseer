@@ -126,8 +126,17 @@ describe("resolveLinuxDesktopAppId", () => {
     ]);
   });
 
-  test("matchesDesktopBundle covers dotted, underscore, hyphenated, and sandboxed Linux prefixes", () => {
-    const secrets = new Set(["1password", "bitwarden", "com.onepassword.onepassword"]);
+  test("matchesDesktopBundle covers dotted, underscore, hyphenated, digit-versioned, and sandboxed Linux prefixes", () => {
+    const secrets = new Set([
+      "1password",
+      "bitwarden",
+      "com.onepassword.onepassword",
+      "org.kde.kwalletmanager",
+      "kwalletmanager",
+      "kwalletd",
+      "pinentry",
+      "polkit-kde-authentication-agent",
+    ]);
     for (const id of [
       "1password",
       "1password-beta",
@@ -137,10 +146,19 @@ describe("resolveLinuxDesktopAppId", () => {
       "snap.bitwarden.bitwarden",
       "flatpak.com.onepassword.OnePassword",
       "appimagekit_8f9a1b2c-bitwarden",
+      "appimagekit_Bitwarden",
+      "org.kde.kwalletmanager5",
+      "kwalletmanager5",
+      "kwalletd5",
+      "kwalletd6",
+      "pinentry-qt5",
+      "pinentry-gnome3",
+      "polkit-kde-authentication-agent-1",
     ]) {
       expect(matchesDesktopBundle(id, secrets)).toBe(true);
     }
     expect(matchesDesktopBundle("org.kde.kate", secrets)).toBe(false);
+    expect(matchesDesktopBundle("bitwardenly", secrets)).toBe(false);
 
     const browsers = new Set(["google-chrome", "microsoft-edge", "firefox", "brave"]);
     for (const id of [

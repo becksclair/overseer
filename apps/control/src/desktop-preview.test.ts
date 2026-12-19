@@ -7,6 +7,7 @@ import {
   createDesktopPreview,
   isOverseerApp,
   isSecretApp,
+  isSystemChromeApp,
   SECRET_APPS,
 } from "./desktop-preview.ts";
 
@@ -348,6 +349,16 @@ test("resolves Linux password manager wm_class even when app_id is generic elect
     ["1password_1password", "1password_1password", "1password_1password"],
     ["snap.1password.1password", "snap.1password.1password", "snap.1password.1password"],
     ["snap.bitwarden.bitwarden", "snap.bitwarden.bitwarden", "snap.bitwarden.bitwarden"],
+    ["appimagekit_Bitwarden", "appimagekit_Bitwarden", "appimagekit_Bitwarden"],
+    ["org.kde.kwalletmanager5", "kwalletmanager5", "org.kde.kwalletmanager5"],
+    ["kwalletd5", "kwalletd5", "kwalletd5"],
+    [
+      "polkit-kde-authentication-agent-1",
+      "polkit-kde-authentication-agent-1",
+      "polkit-kde-authentication-agent-1",
+    ],
+    ["gcr-prompter", "gcr-prompter", "gcr-prompter"],
+    ["pinentry-qt5", "pinentry-qt5", "pinentry-qt5"],
   ] as const) {
     preview = createDesktopPreview({
       query: async () => reply(linuxRow({ app_id: appId, wm_class: wmClass, title: "Vault" })),
@@ -358,4 +369,6 @@ test("resolves Linux password manager wm_class even when app_id is generic elect
     expect(isSecretApp(preview.latest()!.appId)).toBe(true);
     preview.stop();
   }
+  expect(isSystemChromeApp("org.gnome.Shell")).toBe(true);
+  expect(isSystemChromeApp("org.kde.plasmashell")).toBe(true);
 });

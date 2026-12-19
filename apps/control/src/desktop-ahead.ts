@@ -1,5 +1,10 @@
 import { aheadMs, type DesktopAhead } from "./desktop-access.ts";
-import { isOverseerApp, isSecretApp, type DesktopPreviewWindow } from "./desktop-preview.ts";
+import {
+  isOverseerApp,
+  isSecretApp,
+  isSystemChromeApp,
+  type DesktopPreviewWindow,
+} from "./desktop-preview.ts";
 import type { SkyDesktop, SkyDesktopResult } from "./sky-desktop.ts";
 
 type Read = { name: string; arguments: Record<string, unknown> };
@@ -13,6 +18,7 @@ export function openingReads(front: DesktopPreviewWindow | undefined, folder: bo
     !front ||
     isOverseerApp(front.appId) ||
     isSecretApp(front.appId) ||
+    isSystemChromeApp(front.appId) ||
     // With Finder in front, the listing below usually says more than a picture of it.
     (folder && front.appId === "com.apple.finder");
   if (!excluded)

@@ -5,9 +5,14 @@ import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
 import {
+  DEFAULT_BROWSER_DESKTOP_BUNDLES,
+  DEFAULT_DENIED_DESKTOP_BUNDLES,
+  DEFAULT_MESSAGING_DESKTOP_BUNDLES,
+  DEFAULT_SYSTEM_CHROME_DESKTOP_BUNDLES,
   linuxDesktopAppIdCandidates,
   matchesDesktopBundle,
   normalizeDesktopAppId,
+  OVERSEER_DESKTOP_BUNDLES,
   resolveLinuxDesktopAppId,
   stableDesktopWindowId,
   type WindowLookup,
@@ -103,105 +108,11 @@ export function macWindowObservation(
   };
 }
 
-const LINUX_OWN_APPS = new Set(["com.heliasar.overseer", "overseer-desktop", "overseer"]);
-const LINUX_DENIED_BUNDLES = new Set([
-  "com.1password.1password",
-  "com.onepassword",
-  "com.onepassword.onepassword",
-  "com.agilebits.onepassword7",
-  "com.agilebits.onepassword-osx",
-  "com.apple.keychainaccess",
-  "com.bitwarden",
-  "com.bitwarden.desktop",
-  "com.apple.securityagent",
-  "com.apple.usernotificationcenter",
-  "1password",
-  "1password-beta",
-  "onepassword",
-  "bitwarden",
-  "org.keepassxc.keepassxc",
-  "keepassxc",
-  "org.kde.kwalletmanager",
-  "kwalletmanager",
-  "org.gnome.seahorse.application",
-  "org.gnome.seahorse",
-  "seahorse",
-  "org.gnome.world.secrets",
-  "me.proton.pass",
-  "proton-pass",
-]);
-const LINUX_MESSAGING_BUNDLES = new Set([
-  "com.apple.mobilesms",
-  "org.whispersystems.signal-desktop",
-  "signal",
-  "signal-desktop",
-  "org.signal.signal",
-]);
-const LINUX_BROWSER_BUNDLES = new Set([
-  "com.brave.browser",
-  "com.brave.browser.beta",
-  "com.brave.browser.nightly",
-  "com.google.chrome",
-  "com.google.chrome.beta",
-  "com.google.chrome.dev",
-  "com.google.chrome.canary",
-  "com.apple.safari",
-  "com.apple.safaritechnologypreview",
-  "company.thebrowser.browser",
-  "org.mozilla.firefox",
-  "org.mozilla.firefoxdeveloperedition",
-  "org.mozilla.nightly",
-  "com.microsoft.edgemac",
-  "com.microsoft.edge",
-  "com.vivaldi.vivaldi",
-  "brave",
-  "brave-browser",
-  "brave-browser-beta",
-  "brave-browser-nightly",
-  "brave_brave",
-  "google-chrome",
-  "google-chrome-stable",
-  "google-chrome-beta",
-  "google-chrome-unstable",
-  "chromium",
-  "chromium-browser",
-  "org.chromium.chromium",
-  "firefox",
-  "firefox-esr",
-  "firefox-developer-edition",
-  "firefox-nightly",
-  "vivaldi",
-  "vivaldi-stable",
-  "opera",
-  "librewolf",
-  "io.gitlab.librewolf-community",
-  "org.gnome.epiphany",
-  "epiphany",
-  "microsoft-edge",
-  "microsoft-edge-stable",
-  "microsoft-edge-beta",
-  "microsoft-edge-dev",
-  "zen",
-  "zen-browser",
-  "app.zen_browser.zen",
-]);
-const LINUX_SYSTEM_CHROME_BUNDLES = new Set([
-  "org.kde.plasmashell",
-  "plasmashell",
-  "kwin",
-  "kwin_wayland",
-  "org.kde.krunner",
-  "krunner",
-  "xdg-desktop-portal",
-  "xdg-desktop-portal-kde",
-  "xdg-desktop-portal-gtk",
-  "xdg-desktop-portal-gnome",
-  "xdg-desktop-portal-wlr",
-  "waybar",
-  "mako",
-  "swaybg",
-  "gnome-shell",
-]);
+const LINUX_OWN_APPS = OVERSEER_DESKTOP_BUNDLES;
+const LINUX_DENIED_BUNDLES = DEFAULT_DENIED_DESKTOP_BUNDLES;
+const LINUX_MESSAGING_BUNDLES = DEFAULT_MESSAGING_DESKTOP_BUNDLES;
+const LINUX_BROWSER_BUNDLES = DEFAULT_BROWSER_DESKTOP_BUNDLES;
+const LINUX_SYSTEM_CHROME_BUNDLES = DEFAULT_SYSTEM_CHROME_DESKTOP_BUNDLES;
 const LINUX_SYSTEM_CHROME_OWNERS = new Set([
   "plasmashell",
   "kwin_wayland",
@@ -312,7 +223,7 @@ export function linuxWindowObservation(
         candidateLowers.some(
           (candidate) =>
             matchesBundle(candidate, LINUX_OWN_APPS) ||
-            LINUX_SYSTEM_CHROME_BUNDLES.has(candidate) ||
+            matchesBundle(candidate, LINUX_SYSTEM_CHROME_BUNDLES) ||
             matchesBundle(candidate, LINUX_DENIED_BUNDLES) ||
             matchesBundle(candidate, extraDeniedBundles) ||
             matchesBundle(candidate, LINUX_MESSAGING_BUNDLES),

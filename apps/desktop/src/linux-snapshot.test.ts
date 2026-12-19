@@ -1214,6 +1214,18 @@ describe("readLinuxSelectedText", () => {
       ["1password_1password", "1password_1password", undefined, true, "denied_app"],
       ["snap.1password.1password", "snap.1password.1password", undefined, true, "denied_app"],
       ["snap.bitwarden.bitwarden", "snap.bitwarden.bitwarden", undefined, true, "denied_app"],
+      ["appimagekit_Bitwarden", "appimagekit_Bitwarden", undefined, true, "denied_app"],
+      ["org.kde.kwalletmanager5", "kwalletmanager5", undefined, true, "denied_app"],
+      ["kwalletd5", "kwalletd5", undefined, true, "denied_app"],
+      [
+        "polkit-kde-authentication-agent-1",
+        "polkit-kde-authentication-agent-1",
+        undefined,
+        true,
+        "denied_app",
+      ],
+      ["gcr-prompter", "gcr-prompter", undefined, true, "denied_app"],
+      ["pinentry-qt5", "pinentry-qt5", undefined, true, "denied_app"],
       ["com.bitwarden.Bitwarden", "Bitwarden", undefined, true, "denied_app"],
       ["com.1password.1password.helper", "1PasswordHelper", undefined, true, "denied_app"],
       [
@@ -1307,6 +1319,32 @@ describe("readLinuxSelectedText", () => {
         readLinuxSelectedText({ excludePid: 999, policy, runtime }),
       ).resolves.toMatchObject({ status: "unavailable", reason: expectedReason });
     }
+
+    // GNOME Shell Wayland ID (`org.gnome.Shell`) is excluded as system chrome from listing, capture, and selection.
+    const gnomeDir = await makeTempDir("overseer-sky-gnome-shell-");
+    const gnomeRow = linuxWindow({
+      window_id: "0x603",
+      pid: 603,
+      app_id: "org.gnome.Shell",
+      wm_class: "org.gnome.Shell",
+      title: "Authentication Required",
+      focused: true,
+    });
+    const gnomeStub = await startSkyCuaStub(gnomeDir, (request) =>
+      request.type === "focused_window"
+        ? { type: "focused_window", window: gnomeRow }
+        : { type: "list_windows", windows: [gnomeRow] },
+    );
+    const gnomeRuntime = { resolveSocket: () => gnomeStub.socketPath };
+    await expect(
+      listEligibleLinuxWindows({ excludePid: 999, runtime: gnomeRuntime }),
+    ).resolves.toEqual({ status: "ok", windows: [] });
+    await expect(
+      captureLinuxWindowSnapshot({ excludePid: 999, allowMessaging: true, runtime: gnomeRuntime }),
+    ).resolves.toMatchObject({ status: "unavailable", reason: "no_window" });
+    await expect(
+      readLinuxSelectedText({ excludePid: 999, runtime: gnomeRuntime }),
+    ).resolves.toMatchObject({ status: "unavailable", reason: "no_selection" });
   });
 });
 

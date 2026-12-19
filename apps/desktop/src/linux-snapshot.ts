@@ -458,8 +458,9 @@ function isOwnOrChromeWindow(
     return true;
   }
   const looksLikeChrome =
-    win.candidateBundleIds.some((id) => SYSTEM_CHROME_BUNDLES.has(id.toLowerCase())) ||
-    SYSTEM_CHROME_OWNERS.has(win.ownerName);
+    win.candidateBundleIds.some((id) =>
+      matchesBundleOrSubBundle(id.toLowerCase(), SYSTEM_CHROME_BUNDLES),
+    ) || SYSTEM_CHROME_OWNERS.has(win.ownerName);
   if (!looksLikeChrome) return false;
   // Never let a denied/messaging/browser `wm_class` hide behind a system-chrome `app_id`.
   const restrictionCheck = evaluateLinuxSnapshotEligibility(win, {

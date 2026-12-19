@@ -4,8 +4,11 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
 import {
+  DEFAULT_DENIED_DESKTOP_BUNDLES,
+  DEFAULT_SYSTEM_CHROME_DESKTOP_BUNDLES,
   linuxDesktopAppIdCandidates,
   matchesDesktopBundle,
+  OVERSEER_DESKTOP_BUNDLES,
   resolveLinuxDesktopAppId,
   stableDesktopWindowId,
 } from "@overseer/protocol";
@@ -14,46 +17,25 @@ import { skyCuaClientEnv } from "./sky-cua-client.ts";
 const run = promisify(execFile);
 /** This app's own window is never the one a request is about. */
 export const OVERSEER_APP = "com.heliasar.overseer";
-export const OVERSEER_APPS: ReadonlySet<string> = new Set([
-  OVERSEER_APP,
-  "overseer-desktop",
-  "overseer",
-]);
+export const OVERSEER_APPS: ReadonlySet<string> = OVERSEER_DESKTOP_BUNDLES;
 
 export function isOverseerApp(appId: string): boolean {
   return matchesDesktopBundle(appId, OVERSEER_APPS);
 }
 
-/** Password managers. Their windows are only ever read when the request calls for it. */
+/** Password managers and OS credential prompts. Their windows are never pre-captured. */
 export const SECRET_APPS: ReadonlySet<string> = new Set([
-  "com.1password.1password",
-  "com.onepassword",
-  "com.onepassword.onepassword",
   "com.apple.Passwords",
-  "com.apple.keychainaccess",
-  "com.bitwarden",
-  "com.bitwarden.desktop",
-  "1password",
-  "1password-beta",
-  "onepassword",
-  "bitwarden",
-  "org.keepassxc.keepassxc",
-  "keepassxc",
-  "org.kde.kwalletmanager",
-  "kwalletmanager",
-  "org.gnome.seahorse.application",
-  "org.gnome.seahorse",
-  "seahorse",
-  "org.gnome.world.secrets",
-  "me.proton.pass",
-  "proton-pass",
+  ...DEFAULT_DENIED_DESKTOP_BUNDLES,
 ]);
-const SECRET_APPS_LOWER: ReadonlySet<string> = new Set(
-  [...SECRET_APPS].map((entry) => entry.toLowerCase()),
-);
+const SECRET_APPS_LOWER: ReadonlySet<string> = DEFAULT_DENIED_DESKTOP_BUNDLES;
 
 export function isSecretApp(appId: string): boolean {
   return matchesDesktopBundle(appId, SECRET_APPS_LOWER);
+}
+
+export function isSystemChromeApp(appId: string): boolean {
+  return matchesDesktopBundle(appId, DEFAULT_SYSTEM_CHROME_DESKTOP_BUNDLES);
 }
 const pollMs = 1000;
 const timeoutMs = 2000;
@@ -114,6 +96,7 @@ const linuxFocusedWindow = z
     const appId =
       candidates.find((candidate) => isSecretApp(candidate)) ??
       candidates.find((candidate) => isOverseerApp(candidate)) ??
+      candidates.find((candidate) => isSystemChromeApp(candidate)) ??
       resolveLinuxDesktopAppId(window.app_id, window.wm_class, window.window_id);
     if (!windowId || !appId) {
       ctx.addIssue({ code: "custom", message: "Invalid Linux window identity" });
