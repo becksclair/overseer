@@ -192,11 +192,207 @@ private func testSimilarityTransformAndWarp112() {
   }
 }
 
+private func testOddWidthNv12AndExtremeAffineSafety() {
+  // Odd-width NV12 (width = 101, height = 101): required uvBytesPerRow is (101 + 1) & ~1 = 102.
+  let oddWidth = 101
+  let oddHeight = 101
+  let yPlane = [UInt8](repeating: 180, count: oddWidth * oddHeight)
+  let shortUvPlane = [UInt8](repeating: 128, count: oddWidth * ((oddHeight + 1) / 2))
+  let paddedUvStride = (oddWidth + 1) & ~1
+  let paddedUvPlane = [UInt8](repeating: 128, count: paddedUvStride * ((oddHeight + 1) / 2))
+  let identity = OwnerFaceCounter.Affine2D(a: 1, b: 0, tx: 0, c: 0, d: 1, ty: 0)
+
+  // uvBytesPerRow == 101 must be rejected cleanly (avoids 1-byte OOB read on column 100).
+  let rejected = yPlane.withUnsafeBufferPointer { yPtr in
+    shortUvPlane.withUnsafeBufferPointer { uvPtr in
+      OwnerFaceCounter.warpNv12ToRgb112(
+        yBase: yPtr.baseAddress!,
+        yBytesPerRow: oddWidth,
+        uvBase: uvPtr.baseAddress!,
+        uvBytesPerRow: oddWidth,
+        width: oddWidth,
+        height: oddHeight,
+        videoRange: false,
+        matrix: identity
+      )
+    }
+  }
+  check(rejected == nil, "odd-width NV12 rejects uvBytesPerRow < ((width + 1) & ~1)")
+
+  // uvBytesPerRow == 102 succeeds and safely samples the final odd column (x = 100, y = 100).
+  let oddCrop = yPlane.withUnsafeBufferPointer { yPtr in
+    paddedUvPlane.withUnsafeBufferPointer { uvPtr in
+      OwnerFaceCounter.warpNv12ToRgb112(
+        yBase: yPtr.baseAddress!,
+        yBytesPerRow: oddWidth,
+        uvBase: uvPtr.baseAddress!,
+        uvBytesPerRow: paddedUvStride,
+        width: oddWidth,
+        height: oddHeight,
+        videoRange: false,
+        matrix: identity
+      )
+    }
+  }
+  check(oddCrop?.count == OwnerFaceCounter.faceCropRgbBytes, "odd-width NV12 with padded UV stride succeeds")
+  if let oddCrop {
+    let lastInBoundsOffset = (100 * OwnerFaceCounter.faceCropSize + 100) * 3
+    check(oddCrop[lastInBoundsOffset] == 180, "odd-width NV12 last pixel (100,100) sampled cleanly")
+    let outOfBoundsOffset = (105 * OwnerFaceCounter.faceCropSize + 105) * 3
+    check(oddCrop[outOfBoundsOffset] == 0, "odd-width NV12 out-of-bounds pixel zeroed")
+  }
+
+  // Extreme/near-degenerate affine coordinates must NOT trigger Swift Int(floor(sx)) overflow traps.
+  let extremeTransforms: [OwnerFaceCounter.Affine2D] = [
+    OwnerFaceCounter.Affine2D(a: 1, b: 0, tx: 1e30, c: 0, d: 1, ty: -1e30),
+    OwnerFaceCounter.Affine2D(a: 1e-6, b: 0, tx: 1e20, c: 0, d: 1e-6, ty: -1e20),
+    OwnerFaceCounter.Affine2D(a: 1, b: 0, tx: .infinity, c: 0, d: 1, ty: .nan),
+  ]
+  for (idx, extreme) in extremeTransforms.enumerated() {
+    let crop = yPlane.withUnsafeBufferPointer { yPtr in
+      paddedUvPlane.withUnsafeBufferPointer { uvPtr in
+        OwnerFaceCounter.warpNv12ToRgb112(
+          yBase: yPtr.baseAddress!,
+          yBytesPerRow: oddWidth,
+          uvBase: uvPtr.baseAddress!,
+          uvBytesPerRow: paddedUvStride,
+          width: oddWidth,
+          height: oddHeight,
+          videoRange: false,
+          matrix: extreme
+        )
+      }
+    }
+    check(crop?.count == OwnerFaceCounter.faceCropRgbBytes, "extreme affine[\(idx)] safely returns 112x112x3 crop")
+    if let crop {
+      check(crop.allSatisfy { $0 == 0 }, "extreme affine[\(idx)] out-of-range/non-finite pixels sample as (0,0,0)")
+    }
+  }
+}
+
+private func testPerFaceFaultIsolationAndStage2Preservation() {
+  // Stage 2 omitting a face must still preserve Stage 1's full faceCount and boxes.
+  let boxA = OwnerFaceCounter.NormalizedBox(xMin: 0.05, yMin: 0.1, xMax: 0.35, yMax: 0.5)
+  let boxB = OwnerFaceCounter.NormalizedBox(xMin: 0.40, yMin: 0.1, xMax: 0.65, yMax: 0.45)
+  let boxC = OwnerFaceCounter.NormalizedBox(xMin: 0.72, yMin: 0.15, xMax: 0.92, yMax: 0.45)
+
+  let stage1: [(box: OwnerFaceCounter.NormalizedBox, value: String)] = [
+    (box: boxA, value: "s1-A"),
+    (box: boxB, value: "s1-B"),
+    (box: boxC, value: "s1-C"),
+  ]
+  // Stage 2 only returned landmarks for A and C, omitting B.
+  let stage2: [(box: OwnerFaceCounter.NormalizedBox, value: String)] = [
+    (box: boxC, value: "s2-C-landmarks"),
+    (box: boxA, value: "s2-A-landmarks"),
+  ]
+  let merged = OwnerFaceCounter.mergeStage2Observations(stage1: stage1, stage2: stage2)
+  check(merged.count == 3, "Stage 1 faceCount (3) preserved even when Stage 2 omits a face")
+  check(merged[0].value == "s2-A-landmarks", "face A upgraded to Stage 2 landmarks")
+  check(merged[1].value == "s1-B", "omitted face B preserved from Stage 1")
+  check(merged[2].value == "s2-C-landmarks", "face C upgraded to Stage 2 landmarks")
+
+  // Per-face fault isolation: degenerate face emits "" placeholder without discarding valid faces' crops.
+  let collapsed = OwnerFaceCounter.Point2(x: 50, y: 50)
+  let degenerateKeypoints = [collapsed, collapsed, collapsed, collapsed, collapsed]
+  let validKeypoints = OwnerFaceCounter.arcFace112Template
+  let fakeCrop = Data(repeating: 42, count: OwnerFaceCounter.faceCropRgbBytes)
+
+  let hint = OwnerFaceCounter.buildAlignedIdentityHint(
+    faces: [
+      (box: boxA, keypoints: degenerateKeypoints), // largest area -> index 0 (fails alignment)
+      (box: boxC, keypoints: validKeypoints), // smaller area -> index 1 (succeeds)
+    ],
+    atMs: 750
+  ) { _ in fakeCrop }
+
+  check(hint != nil, "multi-face hint emitted when one face fails alignment")
+  check(hint?.faceCount == 2, "faceCount stays 2")
+  check(hint?.boxes.count == 2, "both boxes preserved")
+  check(hint?.cropsRgb112.count == 2, "crops array aligned 1:1 with boxes")
+  check(hint?.cropsRgb112[0] == "", "degenerate face emits empty placeholder crop")
+  check(hint?.cropsRgb112[1] == fakeCrop.base64EncodedString(), "valid face crop preserved")
+}
+
+private func testWireIdentityHintPrivacyAllowlist() {
+  // Rejects invalid faceCount (< 2, > 32, Bool) and negative atMs.
+  check(
+    OwnerFaceCounter.sanitizeIdentityHintWirePayload(["faceCount": 1, "atMs": 100]) == nil,
+    "rejects faceCount < 2"
+  )
+  check(
+    OwnerFaceCounter.sanitizeIdentityHintWirePayload(["faceCount": 33, "atMs": 100]) == nil,
+    "rejects faceCount > 32"
+  )
+  check(
+    OwnerFaceCounter.sanitizeIdentityHintWirePayload(["faceCount": true, "atMs": 100]) == nil,
+    "rejects boolean faceCount"
+  )
+  check(
+    OwnerFaceCounter.sanitizeIdentityHintWirePayload(["faceCount": 2, "atMs": -1]) == nil,
+    "rejects negative atMs"
+  )
+
+  // Strips cropsRgb112, boxes, embeddings, and extra keys while keeping validated coarse fields.
+  let raw: [String: Any] = [
+    "faceCount": 32,
+    "atMs": 1200,
+    "ownerFaceIndex": 31,
+    "ownerBox": [
+      "xMin": 0.1,
+      "yMin": 0.2,
+      "xMax": 0.45,
+      "yMax": 0.75,
+      "extra": "should-be-stripped",
+    ],
+    "cropsRgb112": ["secret-crop-data"],
+    "boxes": [["xMin": 0.1, "yMin": 0.2, "xMax": 0.45, "yMax": 0.75]],
+    "embedding": [0.1, 0.2, 0.3],
+    "cameraId": "cam-secret",
+  ]
+  let sanitized = OwnerFaceCounter.sanitizeIdentityHintWirePayload(raw)
+  check(sanitized != nil, "valid 32-face payload accepted")
+  check(sanitized?["faceCount"] as? Int == 32, "faceCount preserved")
+  check((sanitized?["atMs"] as? NSNumber)?.int64Value == 1200, "atMs preserved")
+  check(sanitized?["ownerFaceIndex"] as? Int == 31, "ownerFaceIndex preserved")
+  check(sanitized?["cropsRgb112"] == nil, "cropsRgb112 stripped")
+  check(sanitized?["boxes"] == nil, "boxes stripped")
+  check(sanitized?["embedding"] == nil, "embedding stripped")
+  check(sanitized?["cameraId"] == nil, "cameraId stripped")
+  let cleanBox = sanitized?["ownerBox"] as? [String: Double]
+  check(cleanBox?.count == 4, "ownerBox contains only 4 coordinate keys")
+  checkClose(cleanBox?["xMin"], 0.1, "ownerBox.xMin preserved")
+  checkClose(cleanBox?["xMax"], 0.45, "ownerBox.xMax preserved")
+
+  // Malformed ownerBox omits ONLY ownerBox rather than dropping the hint.
+  let badBoxes: [[String: Any]] = [
+    ["xMin": -0.1, "yMin": 0.2, "xMax": 0.5, "yMax": 0.6],
+    ["xMin": 0.1, "yMin": 0.2, "xMax": 1.1, "yMax": 0.6],
+    ["xMin": 0.6, "yMin": 0.2, "xMax": 0.2, "yMax": 0.6],
+    ["xMin": Double.nan, "yMin": 0.2, "xMax": 0.5, "yMax": 0.6],
+    ["xMin": 0.1, "yMin": 0.2, "xMax": 0.5],
+  ]
+  for (idx, badBox) in badBoxes.enumerated() {
+    let res = OwnerFaceCounter.sanitizeIdentityHintWirePayload([
+      "faceCount": 3,
+      "atMs": 500,
+      "ownerFaceIndex": 1,
+      "ownerBox": badBox,
+    ])
+    check(res != nil, "malformed ownerBox[\(idx)] does not drop valid hint")
+    check(res?["ownerFaceIndex"] as? Int == 1, "malformed ownerBox[\(idx)] preserves ownerFaceIndex")
+    check(res?["ownerBox"] == nil, "malformed ownerBox[\(idx)] omitted")
+  }
+}
+
 @main
 enum OwnerFaceCounterTestsMain {
   static func main() {
     testOwnerFaceCounterIdleAndCanonicalBoxes()
     testSimilarityTransformAndWarp112()
+    testOddWidthNv12AndExtremeAffineSafety()
+    testPerFaceFaultIsolationAndStage2Preservation()
+    testWireIdentityHintPrivacyAllowlist()
 
     if failures > 0 {
       fputs("OwnerFaceCounterTests: \(passed) passed, \(failures) failed\n", stderr)

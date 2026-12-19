@@ -330,8 +330,14 @@ final class LiveCameraSession {
         }
         analysisExecutor.shutdown();
         uploadExecutor.shutdown();
+        // Close ML Kit's JNI detector on the same single-threaded faceExecutor after any
+        // in-flight detectNv21() completes so native resources are never closed mid-inference.
+        try {
+            faceExecutor.execute(faceDetector::close);
+        } catch (RejectedExecutionException ignored) {
+            faceDetector.close();
+        }
         faceExecutor.shutdown();
-        faceDetector.close();
         return traceDir;
     }
 

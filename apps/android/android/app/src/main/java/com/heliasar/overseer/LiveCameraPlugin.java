@@ -39,6 +39,7 @@ import org.json.JSONObject;
     permissions = @Permission(alias = "camera", strings = Manifest.permission.CAMERA)
 )
 public final class LiveCameraPlugin extends Plugin {
+    static final int MAX_WIRE_FACE_COUNT = 32;
     private static volatile LiveCameraPlugin current;
     private static final OkHttpClient CHECK_CLIENT = new OkHttpClient.Builder()
         .connectTimeout(5, TimeUnit.SECONDS)
@@ -288,34 +289,8 @@ public final class LiveCameraPlugin extends Plugin {
                 call.resolve(out);
                 return;
             }
-            int faceCount = hint.optInt("faceCount", 0);
-            if (faceCount < 2) {
-                JSObject out = new JSObject();
-                out.put("accepted", false);
-                call.resolve(out);
-                return;
-            }
-            // Strip everything except the coarse daemon wire shape so crops or boxes never leave the device.
-            JSONObject wire = new JSONObject();
-            try {
-                wire.put("faceCount", faceCount);
-                wire.put("atMs", Math.max(0L, hint.optLong("atMs", 0L)));
-                if (hint.has("ownerFaceIndex") && !hint.isNull("ownerFaceIndex")) {
-                    int ownerFaceIndex = hint.optInt("ownerFaceIndex", -1);
-                    if (ownerFaceIndex >= 0 && ownerFaceIndex < faceCount) {
-                        wire.put("ownerFaceIndex", ownerFaceIndex);
-                        JSONObject ownerBox = hint.optJSONObject("ownerBox");
-                        if (ownerBox != null) {
-                            JSONObject cleanBox = new JSONObject();
-                            cleanBox.put("xMin", ownerBox.getDouble("xMin"));
-                            cleanBox.put("yMin", ownerBox.getDouble("yMin"));
-                            cleanBox.put("xMax", ownerBox.getDouble("xMax"));
-                            cleanBox.put("yMax", ownerBox.getDouble("yMax"));
-                            wire.put("ownerBox", cleanBox);
-                        }
-                    }
-                }
-            } catch (Exception ignored) {
+            JSONObject wire = sanitizeIdentityHintWirePayload(hint);
+            if (wire == null) {
                 JSObject out = new JSObject();
                 out.put("accepted", false);
                 call.resolve(out);
@@ -329,6 +304,86 @@ public final class LiveCameraPlugin extends Plugin {
                 call.resolve(out);
             });
         });
+    }
+
+    /**
+     * Allowlists and validates the coarse daemon identity-hint wire payload, stripping crops,
+     * boxes, embeddings, and any extra keys. Returns {@code null} when the base hint is invalid,
+     * and omits only a malformed {@code ownerBox} without dropping an otherwise valid hint.
+     */
+    static JSONObject sanitizeIdentityHintWirePayload(JSONObject hint) {
+        if (hint == null) return null;
+        Object rawFaceCount = hint.opt("faceCount");
+        if (!(rawFaceCount instanceof Number)) return null;
+        double faceCountD = ((Number) rawFaceCount).doubleValue();
+        if (!Double.isFinite(faceCountD) || Math.rint(faceCountD) != faceCountD) return null;
+        int faceCount = (int) faceCountD;
+        if (faceCount < 2 || faceCount > MAX_WIRE_FACE_COUNT) return null;
+
+        long atMs = 0L;
+        if (hint.has("atMs") && !hint.isNull("atMs")) {
+            Object rawAtMs = hint.opt("atMs");
+            if (!(rawAtMs instanceof Number)) return null;
+            double atMsD = ((Number) rawAtMs).doubleValue();
+            if (!Double.isFinite(atMsD) || atMsD < 0.0 || atMsD > (double) Long.MAX_VALUE) {
+                return null;
+            }
+            atMs = (long) atMsD;
+        }
+
+        JSONObject wire = new JSONObject();
+        try {
+            wire.put("faceCount", faceCount);
+            wire.put("atMs", atMs);
+            if (hint.has("ownerFaceIndex") && !hint.isNull("ownerFaceIndex")) {
+                Object rawIdx = hint.opt("ownerFaceIndex");
+                if (rawIdx instanceof Number) {
+                    double idxD = ((Number) rawIdx).doubleValue();
+                    if (Double.isFinite(idxD) && Math.rint(idxD) == idxD) {
+                        int ownerFaceIndex = (int) idxD;
+                        if (ownerFaceIndex >= 0 && ownerFaceIndex < faceCount) {
+                            wire.put("ownerFaceIndex", ownerFaceIndex);
+                            JSONObject cleanBox = sanitizeOwnerBox(hint.optJSONObject("ownerBox"));
+                            if (cleanBox != null) {
+                                wire.put("ownerBox", cleanBox);
+                            }
+                        }
+                    }
+                }
+            }
+            return wire;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private static JSONObject sanitizeOwnerBox(JSONObject ownerBox) {
+        if (ownerBox == null) return null;
+        Double xMin = readFiniteBoxCoord(ownerBox, "xMin");
+        Double yMin = readFiniteBoxCoord(ownerBox, "yMin");
+        Double xMax = readFiniteBoxCoord(ownerBox, "xMax");
+        Double yMax = readFiniteBoxCoord(ownerBox, "yMax");
+        if (xMin == null || yMin == null || xMax == null || yMax == null) return null;
+        if (xMin < 0.0 || yMin < 0.0 || xMax > 1.0 || yMax > 1.0) return null;
+        if (!(xMax > xMin) || !(yMax > yMin)) return null;
+        try {
+            JSONObject cleanBox = new JSONObject();
+            cleanBox.put("xMin", xMin);
+            cleanBox.put("yMin", yMin);
+            cleanBox.put("xMax", xMax);
+            cleanBox.put("yMax", yMax);
+            return cleanBox;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private static Double readFiniteBoxCoord(JSONObject obj, String key) {
+        if (!obj.has(key) || obj.isNull(key)) return null;
+        Object raw = obj.opt(key);
+        if (!(raw instanceof Number)) return null;
+        double value = ((Number) raw).doubleValue();
+        return Double.isFinite(value) ? value : null;
     }
 
     private void flipActive() {

@@ -13,6 +13,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Supplier;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -105,8 +106,29 @@ final class OwnerFaceIdentityDetector {
 
     private record ValidFace(NormalizedBox box, DetectedFaceInput input) {}
 
+    private final Object detectorLock = new Object();
     private final AtomicBoolean closed = new AtomicBoolean(false);
-    private volatile FaceDetector detector;
+    private final Supplier<FaceDetector> detectorFactory;
+    private FaceDetector detector;
+
+    OwnerFaceIdentityDetector() {
+        this(OwnerFaceIdentityDetector::createDefaultDetector);
+    }
+
+    OwnerFaceIdentityDetector(Supplier<FaceDetector> detectorFactory) {
+        this.detectorFactory = detectorFactory;
+    }
+
+    private static FaceDetector createDefaultDetector() {
+        FaceDetectorOptions options = new FaceDetectorOptions.Builder()
+            .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
+            .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
+            .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_NONE)
+            .setContourMode(FaceDetectorOptions.CONTOUR_MODE_NONE)
+            .setMinFaceSize(0.1f)
+            .build();
+        return FaceDetection.getClient(options);
+    }
 
     /**
      * Runs on-device ML Kit face detection on an NV21 frame. Must be called on a background thread
@@ -162,9 +184,12 @@ final class OwnerFaceIdentityDetector {
     }
 
     void close() {
-        if (!closed.compareAndSet(false, true)) return;
-        FaceDetector active = detector;
-        detector = null;
+        closed.set(true);
+        FaceDetector active;
+        synchronized (detectorLock) {
+            active = detector;
+            detector = null;
+        }
         if (active != null) {
             try {
                 active.close();
@@ -172,19 +197,23 @@ final class OwnerFaceIdentityDetector {
         }
     }
 
-    private synchronized FaceDetector ensureDetector() {
-        if (closed.get()) return null;
-        if (detector == null) {
-            FaceDetectorOptions options = new FaceDetectorOptions.Builder()
-                .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
-                .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
-                .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_NONE)
-                .setContourMode(FaceDetectorOptions.CONTOUR_MODE_NONE)
-                .setMinFaceSize(0.1f)
-                .build();
-            detector = FaceDetection.getClient(options);
+    FaceDetector ensureDetector() {
+        synchronized (detectorLock) {
+            if (closed.get()) return null;
+            if (detector == null) {
+                FaceDetector created = detectorFactory.get();
+                if (closed.get()) {
+                    if (created != null) {
+                        try {
+                            created.close();
+                        } catch (RuntimeException ignored) {}
+                    }
+                    return null;
+                }
+                detector = created;
+            }
+            return detector;
         }
-        return detector;
     }
 
     private static Point2 landmarkPoint(Face face, int type) {
@@ -240,14 +269,23 @@ final class OwnerFaceIdentityDetector {
             return Double.compare(lhs.box.yMin, rhs.box.yMin);
         });
 
+        int expectedMinLength = rawWidth * rawHeight + (rawWidth * rawHeight) / 2;
+        if (nv21.length < expectedMinLength) return null;
+
         List<NormalizedBox> sortedBoxes = new ArrayList<>(valid.size());
         List<String> crops = new ArrayList<>(valid.size());
         for (ValidFace entry : valid) {
-            Point2[] keypoints = resolveFiveKeypoints(entry.input);
-            Affine2D affine = computeSimilarityTransform112(keypoints);
-            byte[] rgb112 = warpNv21ToRgb112(nv21, rawWidth, rawHeight, normalizedRotation, affine);
             sortedBoxes.add(entry.box);
-            crops.add(encodeBase64(rgb112));
+            String encodedCrop = "";
+            try {
+                Point2[] keypoints = resolveFiveKeypoints(entry.input);
+                Affine2D affine = computeSimilarityTransform112(keypoints);
+                byte[] rgb112 = warpNv21ToRgb112(nv21, rawWidth, rawHeight, normalizedRotation, affine);
+                encodedCrop = encodeBase64(rgb112);
+            } catch (IllegalArgumentException ignored) {
+                // Isolate degenerate per-face alignment errors so remaining faces still match.
+            }
+            crops.add(encodedCrop);
         }
         return new IdentityHintResult(sortedBoxes.size(), sortedBoxes, crops, Math.max(0L, atMs));
     }
@@ -411,6 +449,12 @@ final class OwnerFaceIdentityDetector {
             for (int dx = 0; dx < FACE_CROP_SIZE; dx++) {
                 double sx = inverse.a * dx + inverse.b * dy + inverse.tx;
                 double sy = inverse.c * dx + inverse.d * dy + inverse.ty;
+                int dstOffset = (dy * FACE_CROP_SIZE + dx) * 3;
+                if (!Double.isFinite(sx) || !Double.isFinite(sy)
+                        || sx < -1.0 || sy < -1.0
+                        || sx > uprightWidth || sy > uprightHeight) {
+                    continue;
+                }
                 int x0 = (int) Math.floor(sx);
                 int y0 = (int) Math.floor(sy);
                 double fx = sx - x0;
@@ -425,7 +469,6 @@ final class OwnerFaceIdentityDetector {
                 sampleUprightNv21Rgb(nv21, rawWidth, rawHeight, uprightWidth, uprightHeight, normalizedRotation, x0, y0 + 1, c10);
                 sampleUprightNv21Rgb(nv21, rawWidth, rawHeight, uprightWidth, uprightHeight, normalizedRotation, x0 + 1, y0 + 1, c11);
 
-                int dstOffset = (dy * FACE_CROP_SIZE + dx) * 3;
                 for (int ch = 0; ch < 3; ch++) {
                     double blended =
                         w00 * c00[ch] + w01 * c01[ch] + w10 * c10[ch] + w11 * c11[ch];

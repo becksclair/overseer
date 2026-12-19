@@ -6,10 +6,18 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
+import com.google.mlkit.vision.face.FaceDetector;
+import java.lang.reflect.Proxy;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import org.junit.Test;
@@ -273,6 +281,216 @@ public final class OwnerFaceIdentityDetectorTest {
             }
             String encoded = OwnerFaceIdentityDetector.encodeBase64(data);
             assertEquals(Base64.getEncoder().encodeToString(data), encoded);
+        }
+    }
+
+    private static FaceDetector fakeFaceDetector(AtomicInteger closeCount) {
+        return (FaceDetector) Proxy.newProxyInstance(
+            FaceDetector.class.getClassLoader(),
+            new Class<?>[] { FaceDetector.class },
+            (proxy, method, args) -> {
+                if ("close".equals(method.getName())) {
+                    closeCount.incrementAndGet();
+                    return null;
+                }
+                if ("toString".equals(method.getName())) {
+                    return "FakeFaceDetector";
+                }
+                if ("hashCode".equals(method.getName())) {
+                    return System.identityHashCode(proxy);
+                }
+                if ("equals".equals(method.getName())) {
+                    return proxy == args[0];
+                }
+                return null;
+            }
+        );
+    }
+
+    @Test
+    public void concurrentCloseDuringEnsureDetectorClosesCreatedClientWithoutLeak() throws Exception {
+        CountDownLatch factoryEntered = new CountDownLatch(1);
+        CountDownLatch releaseFactory = new CountDownLatch(1);
+        AtomicInteger factoryCalls = new AtomicInteger(0);
+        AtomicInteger closeCount = new AtomicInteger(0);
+
+        OwnerFaceIdentityDetector detector = new OwnerFaceIdentityDetector(() -> {
+            factoryCalls.incrementAndGet();
+            factoryEntered.countDown();
+            try {
+                assertTrue(releaseFactory.await(5, TimeUnit.SECONDS));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            return fakeFaceDetector(closeCount);
+        });
+
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            Future<FaceDetector> ensureFuture = pool.submit(detector::ensureDetector);
+            assertTrue(factoryEntered.await(5, TimeUnit.SECONDS));
+
+            // Call close() concurrently while ensureDetector() is inside FaceDetection.getClient().
+            Future<?> closeFuture = pool.submit(detector::close);
+            // Wait briefly so close() sets the closed flag and contends on detectorLock.
+            Thread.sleep(40);
+            releaseFactory.countDown();
+
+            assertNull(ensureFuture.get(5, TimeUnit.SECONDS));
+            closeFuture.get(5, TimeUnit.SECONDS);
+
+            assertEquals(1, factoryCalls.get());
+            assertEquals(1, closeCount.get());
+
+            // Subsequent ensureDetector() / close() calls remain no-ops with zero extra closes.
+            assertNull(detector.ensureDetector());
+            detector.close();
+            assertEquals(1, factoryCalls.get());
+            assertEquals(1, closeCount.get());
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    public void closingDetectorOnSingleThreadExecutorRunsStrictlyAfterInFlightTask() throws Exception {
+        AtomicInteger closeCount = new AtomicInteger(0);
+        AtomicInteger closedDuringWork = new AtomicInteger(0);
+        OwnerFaceIdentityDetector detector = new OwnerFaceIdentityDetector(() -> fakeFaceDetector(closeCount));
+        assertNotNull(detector.ensureDetector());
+
+        CountDownLatch workStarted = new CountDownLatch(1);
+        CountDownLatch releaseWork = new CountDownLatch(1);
+        ExecutorService faceExecutor = Executors.newSingleThreadExecutor();
+        try {
+            faceExecutor.execute(() -> {
+                workStarted.countDown();
+                try {
+                    assertTrue(releaseWork.await(5, TimeUnit.SECONDS));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                closedDuringWork.set(closeCount.get());
+            });
+            assertTrue(workStarted.await(5, TimeUnit.SECONDS));
+
+            // Mirror LiveCameraSession.stop(): enqueue close() BEFORE shutdown().
+            faceExecutor.execute(detector::close);
+            faceExecutor.shutdown();
+
+            // Still 0 closes while the in-flight task is active.
+            assertEquals(0, closeCount.get());
+            releaseWork.countDown();
+
+            assertTrue(faceExecutor.awaitTermination(5, TimeUnit.SECONDS));
+            assertEquals(0, closedDuringWork.get());
+            assertEquals(1, closeCount.get());
+        } finally {
+            faceExecutor.shutdownNow();
+        }
+    }
+
+    @Test
+    public void degeneratePerFaceLandmarksEmitEmptyPlaceholderWithoutDroppingOtherFaces() {
+        int width = 320;
+        int height = 240;
+        byte[] nv21 = makeTwoRegionNv21(width, height, 200, 40);
+
+        // Larger face on right has all 5 landmarks collapsed to a single point (degenerate affine).
+        OwnerFaceIdentityDetector.Point2 collapsed = new OwnerFaceIdentityDetector.Point2(240, 100);
+        OwnerFaceIdentityDetector.DetectedFaceInput degenerateLarge =
+            new OwnerFaceIdentityDetector.DetectedFaceInput(
+                192, 48, 288, 168,
+                collapsed, collapsed, collapsed, collapsed, collapsed
+            );
+        OwnerFaceIdentityDetector.DetectedFaceInput validSmall =
+            new OwnerFaceIdentityDetector.DetectedFaceInput(
+                32, 60, 80, 120,
+                new OwnerFaceIdentityDetector.Point2(46, 82),
+                new OwnerFaceIdentityDetector.Point2(66, 82),
+                new OwnerFaceIdentityDetector.Point2(56, 94),
+                new OwnerFaceIdentityDetector.Point2(48, 106),
+                new OwnerFaceIdentityDetector.Point2(64, 106)
+            );
+
+        OwnerFaceIdentityDetector.IdentityHintResult result =
+            OwnerFaceIdentityDetector.evaluateAndAlignNv21(
+                List.of(degenerateLarge, validSmall),
+                nv21,
+                width,
+                height,
+                0,
+                900L
+            );
+
+        assertNotNull(result);
+        assertEquals(2, result.faceCount());
+        assertEquals(2, result.boxes().size());
+        assertEquals(2, result.cropsRgb112().size());
+        // Index 0 (largest, degenerate) gets empty placeholder; index 1 (valid) keeps its full crop.
+        assertEquals("", result.cropsRgb112().get(0));
+        byte[] validCrop = Base64.getDecoder().decode(result.cropsRgb112().get(1));
+        assertEquals(OwnerFaceIdentityDetector.FACE_CROP_RGB_BYTES, validCrop.length);
+        int centerOffset = (56 * 112 + 56) * 3;
+        assertEquals(200, validCrop[centerOffset] & 0xFF);
+    }
+
+    @Test
+    public void liveCameraPluginWireSanitizerCapsFaceCountStripsPrivateKeysAndIsolatesBadOwnerBox() throws Exception {
+        // Rejects faceCount < 2 or > 32 or negative atMs.
+        assertNull(LiveCameraPlugin.sanitizeIdentityHintWirePayload(
+            new JSONObject().put("faceCount", 1).put("atMs", 100)
+        ));
+        assertNull(LiveCameraPlugin.sanitizeIdentityHintWirePayload(
+            new JSONObject().put("faceCount", 33).put("atMs", 100)
+        ));
+        assertNull(LiveCameraPlugin.sanitizeIdentityHintWirePayload(
+            new JSONObject().put("faceCount", 2).put("atMs", -5)
+        ));
+
+        // Valid payload at max boundary (32): preserves coarse keys and strips cropsRgb112/boxes/extra.
+        JSONObject valid = new JSONObject()
+            .put("faceCount", 32)
+            .put("atMs", 1234)
+            .put("ownerFaceIndex", 31)
+            .put("ownerBox", new JSONObject()
+                .put("xMin", 0.1)
+                .put("yMin", 0.2)
+                .put("xMax", 0.4)
+                .put("yMax", 0.7)
+                .put("extraBoxField", "strip"))
+            .put("cropsRgb112", new JSONArray().put("secret-base64"))
+            .put("boxes", new JSONArray())
+            .put("embedding", new JSONArray().put(0.5));
+        JSONObject clean = LiveCameraPlugin.sanitizeIdentityHintWirePayload(valid);
+        assertNotNull(clean);
+        assertEquals(32, clean.getInt("faceCount"));
+        assertEquals(1234L, clean.getLong("atMs"));
+        assertEquals(31, clean.getInt("ownerFaceIndex"));
+        assertTrue(clean.has("ownerBox"));
+        assertFalse(clean.has("cropsRgb112"));
+        assertFalse(clean.has("boxes"));
+        assertFalse(clean.has("embedding"));
+        assertFalse(clean.getJSONObject("ownerBox").has("extraBoxField"));
+
+        // Malformed ownerBox (out-of-range, inverted, missing key) omits ONLY ownerBox, NOT the whole hint.
+        JSONObject[] badBoxes = new JSONObject[] {
+            new JSONObject().put("xMin", -0.1).put("yMin", 0.2).put("xMax", 0.5).put("yMax", 0.6),
+            new JSONObject().put("xMin", 0.1).put("yMin", 0.2).put("xMax", 1.2).put("yMax", 0.6),
+            new JSONObject().put("xMin", 0.6).put("yMin", 0.2).put("xMax", 0.3).put("yMax", 0.6),
+            new JSONObject().put("xMin", 0.1).put("yMin", 0.2).put("xMax", 0.5),
+        };
+        for (JSONObject badBox : badBoxes) {
+            JSONObject raw = new JSONObject()
+                .put("faceCount", 3)
+                .put("atMs", 500)
+                .put("ownerFaceIndex", 1)
+                .put("ownerBox", badBox);
+            JSONObject sanitized = LiveCameraPlugin.sanitizeIdentityHintWirePayload(raw);
+            assertNotNull(sanitized);
+            assertEquals(3, sanitized.getInt("faceCount"));
+            assertEquals(1, sanitized.getInt("ownerFaceIndex"));
+            assertFalse(sanitized.has("ownerBox"));
         }
     }
 }

@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { existsSync, statSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   DEFAULT_SFACE_MODEL_NAME,
   FACE_CROP_PIXELS,
@@ -13,6 +16,7 @@ import type { NativeIdentityHintPost } from "./live-camera.ts";
 import {
   createMobileOwnerIdentityMatcher,
   decodeBase64CropRgb112,
+  defaultMobileOnnxWasmPaths,
 } from "./owner-identity-matcher.ts";
 
 function makeOwnerEmbedding(vector: readonly number[]): OwnerEmbedding {
@@ -313,5 +317,378 @@ describe("createMobileOwnerIdentityMatcher", () => {
     expect(decoded?.[2]).toBe(33);
     expect(decodeBase64CropRgb112("")).toBeNull();
     expect(decodeBase64CropRgb112(Buffer.from([1, 2, 3]).toString("base64"))).toBeNull();
+  });
+
+  test("configures Capacitor-local ort-wasm paths instead of Electron's overseer-onnx://wasm/", async () => {
+    expect(defaultMobileOnnxWasmPaths("https://localhost/")).toBe("https://localhost/ort-wasm/");
+    expect(defaultMobileOnnxWasmPaths("capacitor://localhost/index.html")).toBe(
+      "capacitor://localhost/ort-wasm/",
+    );
+    expect(defaultMobileOnnxWasmPaths(undefined)).toBe("https://localhost/ort-wasm/");
+    expect(defaultMobileOnnxWasmPaths("about:blank")).toBe("./ort-wasm/");
+
+    const wasmEnv: { wasmPaths?: string | Record<string, string>; numThreads?: number } = {};
+    let sessionReleased = false;
+    const fakeRuntime = {
+      env: { wasm: wasmEnv },
+      Tensor: class FakeTensor {
+        constructor(
+          public readonly type: "float32",
+          public readonly data: Float32Array,
+          public readonly dims: readonly number[],
+        ) {}
+      },
+      InferenceSession: {
+        async create() {
+          return {
+            inputNames: ["input"],
+            outputNames: ["output"],
+            async run(feeds: Record<string, unknown>) {
+              const tensor = feeds.input as { data: Float32Array };
+              const r = Math.round(tensor.data[0] ?? 0);
+              return {
+                output: { data: r >= 150 ? [1, 0, 0, 0] : [0, 1, 0, 0] },
+              };
+            },
+            async release() {
+              sessionReleased = true;
+            },
+          };
+        },
+      },
+    };
+
+    const sent: Array<{ cameraId: string; hint: NativeIdentityHintPost }> = [];
+    const matcher = createMobileOwnerIdentityMatcher({
+      loadOwnerProfile: async () => makeOwnerEmbedding([1, 0, 0, 0]),
+      loadEmbedderModel: async () => ({
+        embedderBytes: new Uint8Array([1, 2, 3, 4]),
+      }),
+      onnxModuleLoader: async () => fakeRuntime,
+      sendIdentityHint: async (input) => {
+        sent.push(input);
+        return { accepted: true };
+      },
+    });
+
+    const result = await matcher.handleEvent({
+      cameraId: "cam-mobile-wasm",
+      faceCount: 2,
+      boxes: [LEFT_BOX, RIGHT_BOX],
+      cropsRgb112: [encodeSolidCrop112(200, 0, 0), encodeSolidCrop112(10, 0, 0)],
+      atMs: 500,
+    });
+
+    expect(wasmEnv.wasmPaths).toBe(defaultMobileOnnxWasmPaths());
+    expect(wasmEnv.wasmPaths).not.toBe("overseer-onnx://wasm/");
+    expect(String(wasmEnv.wasmPaths)).toContain("/ort-wasm/");
+    expect(result).toEqual({
+      faceCount: 2,
+      ownerFaceIndex: 0,
+      ownerBox: LEFT_BOX,
+      atMs: 500,
+    });
+    expect(sent).toHaveLength(1);
+
+    await matcher.dispose();
+    expect(sessionReleased).toBe(true);
+  });
+
+  test("bun run --cwd apps/android build emits dist/ort-wasm/ort-wasm-simd-threaded.{wasm,mjs}", () => {
+    const androidDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+    const build = Bun.spawnSync(["bun", "run", "build"], {
+      cwd: androidDir,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(build.exitCode).toBe(0);
+
+    const wasmPath = path.join(androidDir, "dist", "ort-wasm", "ort-wasm-simd-threaded.wasm");
+    const mjsPath = path.join(androidDir, "dist", "ort-wasm", "ort-wasm-simd-threaded.mjs");
+    expect(existsSync(wasmPath)).toBe(true);
+    expect(existsSync(mjsPath)).toBe(true);
+    expect(statSync(wasmPath).size).toBeGreaterThan(0);
+    expect(statSync(mjsPath).size).toBeGreaterThan(0);
+  });
+
+  test("dispose() mid-loadEmbedderModel() aborts cleanly without creating an embedder or sending a hint", async () => {
+    let resolveModel!: (value: { embedderBytes: Uint8Array }) => void;
+    let createCalls = 0;
+    const sent: Array<{ cameraId: string; hint: NativeIdentityHintPost }> = [];
+
+    const matcher = createMobileOwnerIdentityMatcher({
+      loadOwnerProfile: async () => makeOwnerEmbedding([1, 0, 0, 0]),
+      loadEmbedderModel: () =>
+        new Promise((resolve) => {
+          resolveModel = resolve;
+        }),
+      createEmbedder: async () => {
+        createCalls += 1;
+        return makeFakeSfaceEmbedder({ 200: [1, 0, 0, 0] }).embedder;
+      },
+      sendIdentityHint: async (input) => {
+        sent.push(input);
+        return { accepted: true };
+      },
+    });
+
+    const inFlightEvent = matcher.handleEvent({
+      cameraId: "cam-race-1",
+      faceCount: 2,
+      boxes: [LEFT_BOX, RIGHT_BOX],
+      cropsRgb112: [encodeSolidCrop112(200, 0, 0), encodeSolidCrop112(10, 0, 0)],
+      atMs: 500,
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    await matcher.dispose();
+    resolveModel({ embedderBytes: new Uint8Array([1, 2, 3]) });
+
+    expect(await inFlightEvent).toBeNull();
+    expect(createCalls).toBe(0);
+    expect(matcher.isEmbedderLoaded()).toBe(false);
+    expect(sent).toHaveLength(0);
+  });
+
+  test("dispose() mid-createEmbedder() closes the discarded embedder immediately without leaking", async () => {
+    let resolveEmbedder!: (value: FaceEmbedder & { close(): Promise<void> }) => void;
+    const fake = makeFakeSfaceEmbedder({ 200: [1, 0, 0, 0] });
+    const sent: Array<{ cameraId: string; hint: NativeIdentityHintPost }> = [];
+
+    const matcher = createMobileOwnerIdentityMatcher({
+      loadOwnerProfile: async () => makeOwnerEmbedding([1, 0, 0, 0]),
+      loadEmbedderModel: async () => ({ embedderBytes: new Uint8Array([1, 2, 3]) }),
+      createEmbedder: () =>
+        new Promise((resolve) => {
+          resolveEmbedder = resolve;
+        }),
+      sendIdentityHint: async (input) => {
+        sent.push(input);
+        return { accepted: true };
+      },
+    });
+
+    const inFlightEvent = matcher.handleEvent({
+      cameraId: "cam-race-2",
+      faceCount: 2,
+      boxes: [LEFT_BOX, RIGHT_BOX],
+      cropsRgb112: [encodeSolidCrop112(200, 0, 0), encodeSolidCrop112(10, 0, 0)],
+      atMs: 500,
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    await matcher.dispose();
+    resolveEmbedder(fake.embedder);
+
+    expect(await inFlightEvent).toBeNull();
+    expect(fake.closed()).toBe(true);
+    expect(matcher.isEmbedderLoaded()).toBe(false);
+    expect(sent).toHaveLength(0);
+  });
+
+  test("reset() mid-handleEvent() discards stale profiles and closes/deduplicates stale in-flight embedders", async () => {
+    let resolveFirstProfile!: (value: OwnerEmbedding | null) => void;
+    let profileCalls = 0;
+    let resolveFirstEmbedder!: (value: FaceEmbedder & { close(): Promise<void> }) => void;
+    let createCalls = 0;
+
+    const firstFake = makeFakeSfaceEmbedder({ 200: [1, 0, 0, 0] });
+    const secondFake = makeFakeSfaceEmbedder({ 10: [0, 1, 0, 0], 200: [1, 0, 0, 0] });
+    const sent: Array<{ cameraId: string; hint: NativeIdentityHintPost }> = [];
+
+    // Part A: reset() mid-loadOwnerProfile() prevents stale profile from polluting cache.
+    const profileMatcher = createMobileOwnerIdentityMatcher({
+      loadOwnerProfile: () => {
+        profileCalls += 1;
+        if (profileCalls === 1) {
+          return new Promise((resolve) => {
+            resolveFirstProfile = resolve;
+          });
+        }
+        return Promise.resolve(makeOwnerEmbedding([0, 1, 0, 0]));
+      },
+      loadEmbedderModel: async () => ({ embedderBytes: new Uint8Array([1, 2, 3]) }),
+      createEmbedder: async () => secondFake.embedder,
+      sendIdentityHint: async (input) => {
+        sent.push(input);
+        return { accepted: true };
+      },
+    });
+
+    const staleProfileEvent = profileMatcher.handleEvent({
+      cameraId: "cam-reset-profile",
+      faceCount: 2,
+      boxes: [LEFT_BOX, RIGHT_BOX],
+      cropsRgb112: [encodeSolidCrop112(200, 0, 0), encodeSolidCrop112(10, 0, 0)],
+      atMs: 100,
+    });
+    await Promise.resolve();
+    profileMatcher.reset();
+    // Stale profile [1, 0, 0, 0] resolves after reset; must NOT overwrite cache.
+    resolveFirstProfile(makeOwnerEmbedding([1, 0, 0, 0]));
+    expect(await staleProfileEvent).toBeNull();
+
+    // Post-reset event loads fresh profile [0, 1, 0, 0], matching face 1 (r=10, RIGHT_BOX).
+    const freshProfileResult = await profileMatcher.handleEvent({
+      cameraId: "cam-reset-profile",
+      faceCount: 2,
+      boxes: [LEFT_BOX, RIGHT_BOX],
+      cropsRgb112: [encodeSolidCrop112(200, 0, 0), encodeSolidCrop112(10, 0, 0)],
+      atMs: 200,
+    });
+    expect(profileCalls).toBe(2);
+    expect(freshProfileResult).toEqual({
+      faceCount: 2,
+      ownerFaceIndex: 1,
+      ownerBox: RIGHT_BOX,
+      atMs: 200,
+    });
+    await profileMatcher.dispose();
+
+    // Part B: reset() mid-createEmbedder() + concurrent post-reset handleEvent() deduplicates & closes stale embedder.
+    const embedderSent: Array<{ cameraId: string; hint: NativeIdentityHintPost }> = [];
+    const freshFake = makeFakeSfaceEmbedder({ 200: [1, 0, 0, 0], 10: [0, 1, 0, 0] });
+    const embedderMatcher = createMobileOwnerIdentityMatcher({
+      loadOwnerProfile: async () => makeOwnerEmbedding([1, 0, 0, 0]),
+      loadEmbedderModel: async () => ({ embedderBytes: new Uint8Array([1, 2, 3]) }),
+      createEmbedder: () => {
+        createCalls += 1;
+        if (createCalls === 1) {
+          return new Promise((resolve) => {
+            resolveFirstEmbedder = resolve;
+          });
+        }
+        return Promise.resolve(freshFake.embedder);
+      },
+      sendIdentityHint: async (input) => {
+        embedderSent.push(input);
+        return { accepted: true };
+      },
+    });
+
+    const firstEvent = embedderMatcher.handleEvent({
+      cameraId: "cam-reset-embedder",
+      faceCount: 2,
+      boxes: [LEFT_BOX, RIGHT_BOX],
+      cropsRgb112: [encodeSolidCrop112(200, 0, 0), encodeSolidCrop112(10, 0, 0)],
+      atMs: 300,
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    embedderMatcher.reset();
+    // Start a second event while the first createEmbedder() is still pending.
+    const secondEvent = embedderMatcher.handleEvent({
+      cameraId: "cam-reset-embedder",
+      faceCount: 2,
+      boxes: [LEFT_BOX, RIGHT_BOX],
+      cropsRgb112: [encodeSolidCrop112(200, 0, 0), encodeSolidCrop112(10, 0, 0)],
+      atMs: 400,
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    // Deduplicated: second createEmbedder has NOT started while first is still pending.
+    expect(createCalls).toBe(1);
+
+    resolveFirstEmbedder(firstFake.embedder);
+    expect(await firstEvent).toBeNull();
+    const secondResult = await secondEvent;
+    expect(firstFake.closed()).toBe(true);
+    expect(createCalls).toBe(2);
+    expect(secondResult).toEqual({
+      faceCount: 2,
+      ownerFaceIndex: 0,
+      ownerBox: LEFT_BOX,
+      atMs: 400,
+    });
+    expect(embedderSent).toHaveLength(1);
+    await embedderMatcher.dispose();
+    expect(freshFake.closed()).toBe(true);
+  });
+
+  test("preserves parallel (box, crop) index alignment when a box is malformed or a crop is empty", async () => {
+    let clockMs = 10_000;
+    const sent: Array<{ cameraId: string; hint: NativeIdentityHintPost }> = [];
+    const fake = makeFakeSfaceEmbedder({
+      10: [0, 1, 0, 0], // stranger
+      20: [0, 0, 1, 0], // stranger
+      200: [0.96, 0.28, 0, 0], // Bex
+    });
+
+    const matcher = createMobileOwnerIdentityMatcher({
+      loadOwnerProfile: async () => makeOwnerEmbedding([1, 0, 0, 0]),
+      loadEmbedderModel: async () => ({ embedderBytes: new Uint8Array([1, 2, 3]) }),
+      createEmbedder: async () => fake.embedder,
+      sendIdentityHint: async (input) => {
+        sent.push(input);
+        return { accepted: true };
+      },
+      now: () => clockMs,
+    });
+
+    const malformedBox: OwnerFaceBox = { xMin: Number.NaN, yMin: 0.2, xMax: 0.5, yMax: 0.6 };
+
+    // Index 0 has a malformed box; index 1 is Bex at RIGHT_BOX; index 2 is stranger at LEFT_BOX.
+    // Previously, dropping index 0 from boxes without dropping crops[0] shifted RIGHT_BOX to index 0
+    // and paired crops[1] (Bex) with LEFT_BOX!
+    const aligned = await matcher.handleEvent({
+      cameraId: "cam-align-1",
+      faceCount: 3,
+      boxes: [malformedBox, RIGHT_BOX, LEFT_BOX],
+      cropsRgb112: [
+        encodeSolidCrop112(10, 0, 0),
+        encodeSolidCrop112(200, 0, 0),
+        encodeSolidCrop112(20, 0, 0),
+      ],
+      atMs: 500,
+    });
+    expect(aligned).toEqual({
+      faceCount: 3,
+      ownerFaceIndex: 1,
+      ownerBox: RIGHT_BOX,
+      atMs: 500,
+    });
+    expect(ownerFaceLabelFromBox(aligned!.ownerBox)).toBe("right");
+
+    // If the malformed box itself belonged to Bex's crop, filtering the pair drops BOTH so Bex is
+    // never misattributed to RIGHT_BOX.
+    matcher.reset();
+    clockMs += 10_000;
+    const malformedOwner = await matcher.handleEvent({
+      cameraId: "cam-align-2",
+      faceCount: 3,
+      boxes: [malformedBox, RIGHT_BOX, LEFT_BOX],
+      cropsRgb112: [
+        encodeSolidCrop112(200, 0, 0),
+        encodeSolidCrop112(10, 0, 0),
+        encodeSolidCrop112(20, 0, 0),
+      ],
+      atMs: 1_500,
+    });
+    expect(malformedOwner).toEqual({ faceCount: 3, atMs: 1_500 });
+    expect(malformedOwner?.ownerFaceIndex).toBeUndefined();
+    expect(malformedOwner?.ownerBox).toBeUndefined();
+
+    // Per-face empty crop placeholder ("") preserves alignment for the remaining valid faces.
+    matcher.reset();
+    clockMs += 10_000;
+    const withPlaceholder = await matcher.handleEvent({
+      cameraId: "cam-align-3",
+      faceCount: 2,
+      boxes: [LEFT_BOX, RIGHT_BOX],
+      cropsRgb112: ["", encodeSolidCrop112(200, 0, 0)],
+      atMs: 2_500,
+    });
+    expect(withPlaceholder).toEqual({
+      faceCount: 2,
+      ownerFaceIndex: 1,
+      ownerBox: RIGHT_BOX,
+      atMs: 2_500,
+    });
+    await matcher.dispose();
   });
 });

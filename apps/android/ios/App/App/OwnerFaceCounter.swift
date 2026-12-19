@@ -24,6 +24,7 @@ public enum OwnerFaceCounter {
   public static let faceCropSize = 112
   public static let faceCropPixels = faceCropSize * faceCropSize
   public static let faceCropRgbBytes = faceCropPixels * 3
+  public static let maxWireFaceCount = 32
 
   public struct Point2: Equatable, Sendable {
     public let x: Double
@@ -142,6 +143,123 @@ public enum OwnerFaceCounter {
     let valid = clampAndSortBoxes(boxes)
     guard valid.count >= 2 else { return nil }
     return IdentityHint(faceCount: valid.count, boxes: valid, atMs: max(Int64(0), atMs))
+  }
+
+  /// Allowlists and validates the coarse daemon identity-hint wire payload, natively stripping
+  /// `cropsRgb112`, `boxes`, embeddings, or any extra keys before forwarding to `LiveCameraSession`.
+  /// Returns `nil` if the base hint is invalid, and omits only a malformed `ownerBox` without
+  /// dropping an otherwise valid hint.
+  public static func sanitizeIdentityHintWirePayload(_ hint: [String: Any]) -> [String: Any]? {
+    guard let faceCount = parseExactInt(hint["faceCount"]),
+      faceCount >= 2,
+      faceCount <= maxWireFaceCount
+    else {
+      return nil
+    }
+
+    var atMs: Int64 = 0
+    if let rawAtMs = hint["atMs"], !(rawAtMs is NSNull) {
+      guard let parsedAtMs = parseNonNegativeInt64(rawAtMs) else {
+        return nil
+      }
+      atMs = parsedAtMs
+    }
+
+    var wire: [String: Any] = [
+      "faceCount": faceCount,
+      "atMs": atMs,
+    ]
+
+    if let rawOwnerIndex = hint["ownerFaceIndex"], !(rawOwnerIndex is NSNull) {
+      if let ownerFaceIndex = parseExactInt(rawOwnerIndex),
+        ownerFaceIndex >= 0,
+        ownerFaceIndex < faceCount
+      {
+        wire["ownerFaceIndex"] = ownerFaceIndex
+        if let rawOwnerBox = hint["ownerBox"] as? [String: Any],
+          let cleanBox = sanitizeWireOwnerBox(rawOwnerBox)
+        {
+          wire["ownerBox"] = cleanBox
+        }
+      }
+    }
+
+    return wire
+  }
+
+  /// Reconciles Stage 1 face-rectangle observations with Stage 2 landmark observations so Stage 1's
+  /// `faceCount` and boxes are always preserved even when Stage 2 omits a face.
+  public static func mergeStage2Observations<T>(
+    stage1: [(box: NormalizedBox, value: T)],
+    stage2: [(box: NormalizedBox, value: T)]
+  ) -> [(box: NormalizedBox, value: T)] {
+    guard !stage2.isEmpty else { return stage1 }
+    var used = [Bool](repeating: false, count: stage2.count)
+    var merged: [(box: NormalizedBox, value: T)] = []
+    merged.reserveCapacity(stage1.count)
+
+    for entry in stage1 {
+      var bestIdx: Int?
+      var bestIou = 0.5
+      for idx in stage2.indices where !used[idx] {
+        let iou = boxIoU(entry.box, stage2[idx].box)
+        if iou >= bestIou {
+          bestIou = iou
+          bestIdx = idx
+        }
+      }
+      if let matchedIdx = bestIdx {
+        used[matchedIdx] = true
+        merged.append(stage2[matchedIdx])
+      } else {
+        merged.append(entry)
+      }
+    }
+    return merged
+  }
+
+  /// Sorts valid faces largest-area-first and aligns each face independently, emitting `""` as a
+  /// crop placeholder when a single face's alignment/warp fails so valid faces are never discarded.
+  public static func buildAlignedIdentityHint(
+    faces: [(box: NormalizedBox, keypoints: [Point2])],
+    atMs: Int64,
+    warp: (Affine2D) -> Data?
+  ) -> IdentityHint? {
+    let valid: [(box: NormalizedBox, keypoints: [Point2])] = faces.compactMap { entry in
+      guard let clamped = clampBox(entry.box) else { return nil }
+      return (box: clamped, keypoints: entry.keypoints)
+    }
+    guard valid.count >= 2 else { return nil }
+
+    let sorted = valid.sorted { lhs, rhs in
+      if lhs.box.area != rhs.box.area { return lhs.box.area > rhs.box.area }
+      if lhs.box.xMin != rhs.box.xMin { return lhs.box.xMin < rhs.box.xMin }
+      return lhs.box.yMin < rhs.box.yMin
+    }
+
+    var sortedBoxes: [NormalizedBox] = []
+    var crops: [String] = []
+    sortedBoxes.reserveCapacity(sorted.count)
+    crops.reserveCapacity(sorted.count)
+
+    for entry in sorted {
+      sortedBoxes.append(entry.box)
+      if let affine = computeSimilarityTransform112(keypoints: entry.keypoints),
+        let cropData = warp(affine)
+      {
+        crops.append(cropData.base64EncodedString())
+      } else {
+        crops.append("")
+      }
+    }
+
+    let hasAnyCrop = crops.contains { !$0.isEmpty }
+    return IdentityHint(
+      faceCount: sortedBoxes.count,
+      boxes: sortedBoxes,
+      cropsRgb112: hasAnyCrop ? crops : [],
+      atMs: max(Int64(0), atMs)
+    )
   }
 
   /// Resolves the 5 ArcFace alignment keypoints in top-left pixel coordinates (viewer-left eye
@@ -295,9 +413,12 @@ public enum OwnerFaceCounter {
     videoRange: Bool,
     matrix: Affine2D
   ) -> Data? {
-    guard width > 0, height > 0, yBytesPerRow >= width, uvBytesPerRow >= width else { return nil }
+    let requiredUvBytesPerRow = (width + 1) & ~1
+    guard width > 0, height > 0, yBytesPerRow >= width, uvBytesPerRow >= requiredUvBytesPerRow else {
+      return nil
+    }
     guard let inverse = invertAffine(matrix) else { return nil }
-    return warpWithSampler(inverse: inverse) { x, y in
+    return warpWithSampler(width: width, height: height, inverse: inverse) { x, y in
       guard x >= 0, y >= 0, x < width, y < height else { return (0.0, 0.0, 0.0) }
       let yVal = Double(yBase[y * yBytesPerRow + x])
       let uvOffset = (y >> 1) * uvBytesPerRow + ((x >> 1) << 1)
@@ -329,7 +450,7 @@ public enum OwnerFaceCounter {
   ) -> Data? {
     guard width > 0, height > 0, bytesPerRow >= width * 4 else { return nil }
     guard let inverse = invertAffine(matrix) else { return nil }
-    return warpWithSampler(inverse: inverse) { x, y in
+    return warpWithSampler(width: width, height: height, inverse: inverse) { x, y in
       guard x >= 0, y >= 0, x < width, y < height else { return (0.0, 0.0, 0.0) }
       let offset = y * bytesPerRow + x * 4
       return (
@@ -350,7 +471,7 @@ public enum OwnerFaceCounter {
   ) -> Data? {
     guard width > 0, height > 0, bytesPerRow >= width * 3 else { return nil }
     guard let inverse = invertAffine(matrix) else { return nil }
-    return warpWithSampler(inverse: inverse) { x, y in
+    return warpWithSampler(width: width, height: height, inverse: inverse) { x, y in
       guard x >= 0, y >= 0, x < width, y < height else { return (0.0, 0.0, 0.0) }
       let offset = y * bytesPerRow + x * 3
       return (
@@ -362,10 +483,14 @@ public enum OwnerFaceCounter {
   }
 
   private static func warpWithSampler(
+    width: Int,
+    height: Int,
     inverse: Affine2D,
     sample: (Int, Int) -> (Double, Double, Double)
   ) -> Data {
     var out = Data(count: faceCropRgbBytes)
+    let maxX = Double(width)
+    let maxY = Double(height)
     out.withUnsafeMutableBytes { rawBuffer in
       guard let dst = rawBuffer.bindMemory(to: UInt8.self).baseAddress else { return }
       for dy in 0..<faceCropSize {
@@ -374,6 +499,13 @@ public enum OwnerFaceCounter {
           let dxD = Double(dx)
           let sx = inverse.a * dxD + inverse.b * dyD + inverse.tx
           let sy = inverse.c * dxD + inverse.d * dyD + inverse.ty
+          let offset = (dy * faceCropSize + dx) * 3
+          guard sx.isFinite, sy.isFinite, sx >= -1.0, sy >= -1.0, sx <= maxX, sy <= maxY else {
+            dst[offset] = 0
+            dst[offset + 1] = 0
+            dst[offset + 2] = 0
+            continue
+          }
           let x0 = Int(floor(sx))
           let y0 = Int(floor(sy))
           let fx = sx - Double(x0)
@@ -392,7 +524,6 @@ public enum OwnerFaceCounter {
           let g = w00 * c00.1 + w01 * c01.1 + w10 * c10.1 + w11 * c11.1
           let b = w00 * c00.2 + w01 * c01.2 + w10 * c10.2 + w11 * c11.2
 
-          let offset = (dy * faceCropSize + dx) * 3
           dst[offset] = clampByte(r)
           dst[offset + 1] = clampByte(g)
           dst[offset + 2] = clampByte(b)
@@ -428,28 +559,8 @@ public enum OwnerFaceCounter {
       return nil
     }
 
-    // Stage 2: run landmarks ONLY on the detected faces from Stage 1.
-    let landmarksRequest = VNDetectFaceLandmarksRequest()
-    landmarksRequest.revision = VNDetectFaceLandmarksRequestRevision3
-    landmarksRequest.inputFaceObservations = rectResults
-    let observations: [VNFaceObservation]
-    do {
-      try handler.perform([landmarksRequest])
-      if let landmarkResults = landmarksRequest.results, landmarkResults.count >= 2 {
-        observations = landmarkResults
-      } else {
-        observations = rectResults
-      }
-    } catch {
-      observations = rectResults
-    }
-
-    struct Candidate {
-      let box: NormalizedBox
-      let observation: VNFaceObservation
-    }
-
-    let valid: [Candidate] = observations.compactMap { observation in
+    let stage1Candidates: [(box: NormalizedBox, value: VNFaceObservation)] = rectResults.compactMap {
+      observation in
       let rect = observation.boundingBox
       let raw = NormalizedBox(
         x: Double(rect.origin.x),
@@ -458,42 +569,59 @@ public enum OwnerFaceCounter {
         height: Double(rect.size.height)
       )
       guard let clamped = clampBox(raw) else { return nil }
-      return Candidate(box: clamped, observation: observation)
+      return (box: clamped, value: observation)
     }
-    guard valid.count >= 2 else { return nil }
+    guard stage1Candidates.count >= 2 else { return nil }
 
-    let sorted = valid.sorted { lhs, rhs in
-      if lhs.box.area != rhs.box.area { return lhs.box.area > rhs.box.area }
-      if lhs.box.xMin != rhs.box.xMin { return lhs.box.xMin < rhs.box.xMin }
-      return lhs.box.yMin < rhs.box.yMin
+    // Stage 2: run landmarks ONLY on the detected faces from Stage 1, preserving every Stage 1
+    // face even if Stage 2 omits one or fails.
+    let landmarksRequest = VNDetectFaceLandmarksRequest()
+    landmarksRequest.revision = VNDetectFaceLandmarksRequestRevision3
+    landmarksRequest.inputFaceObservations = rectResults
+    let mergedCandidates: [(box: NormalizedBox, value: VNFaceObservation)]
+    do {
+      try handler.perform([landmarksRequest])
+      if let landmarkResults = landmarksRequest.results, !landmarkResults.isEmpty {
+        let stage2Candidates: [(box: NormalizedBox, value: VNFaceObservation)] =
+          landmarkResults.compactMap { observation in
+            let rect = observation.boundingBox
+            let raw = NormalizedBox(
+              x: Double(rect.origin.x),
+              y: 1.0 - Double(rect.origin.y) - Double(rect.size.height),
+              width: Double(rect.size.width),
+              height: Double(rect.size.height)
+            )
+            guard let clamped = clampBox(raw) else { return nil }
+            return (box: clamped, value: observation)
+          }
+        mergedCandidates = mergeStage2Observations(
+          stage1: stage1Candidates,
+          stage2: stage2Candidates
+        )
+      } else {
+        mergedCandidates = stage1Candidates
+      }
+    } catch {
+      mergedCandidates = stage1Candidates
     }
 
     let lockStatus = CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
     guard lockStatus == kCVReturnSuccess else {
-      return IdentityHint(
-        faceCount: sorted.count,
-        boxes: sorted.map { $0.box },
-        atMs: max(Int64(0), atMs)
-      )
+      return evaluate(boxes: mergedCandidates.map { $0.box }, atMs: atMs)
     }
     defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
 
     let widthD = Double(width)
     let heightD = Double(height)
-    var sortedBoxes: [NormalizedBox] = []
-    var crops: [String] = []
-    sortedBoxes.reserveCapacity(sorted.count)
-    crops.reserveCapacity(sorted.count)
-
-    for entry in sorted {
-      let bbox = entry.observation.boundingBox
+    let facesToAlign: [(box: NormalizedBox, keypoints: [Point2])] = mergedCandidates.map { entry in
+      let bbox = entry.value.boundingBox
       let boxPx = (
         xMin: Double(bbox.origin.x) * widthD,
         yMin: (1.0 - Double(bbox.origin.y) - Double(bbox.size.height)) * heightD,
         xMax: Double(bbox.origin.x + bbox.size.width) * widthD,
         yMax: (1.0 - Double(bbox.origin.y)) * heightD
       )
-      let lm = entry.observation.landmarks
+      let lm = entry.value.landmarks
       let eyeA = visionRegionCentroid(
         lm?.leftPupil ?? lm?.leftEye,
         boundingBox: bbox,
@@ -525,20 +653,12 @@ public enum OwnerFaceCounter {
         noseTip: nose,
         outerLipsPoints: outerLips
       )
-      sortedBoxes.append(entry.box)
-      if let affine = computeSimilarityTransform112(keypoints: keypoints),
-        let cropData = warpPixelBufferToRgb112(pixelBuffer, width: width, height: height, matrix: affine)
-      {
-        crops.append(cropData.base64EncodedString())
-      }
+      return (box: entry.box, keypoints: keypoints)
     }
 
-    return IdentityHint(
-      faceCount: sortedBoxes.count,
-      boxes: sortedBoxes,
-      cropsRgb112: crops.count == sortedBoxes.count ? crops : [],
-      atMs: max(Int64(0), atMs)
-    )
+    return buildAlignedIdentityHint(faces: facesToAlign, atMs: atMs) { affine in
+      warpPixelBufferToRgb112(pixelBuffer, width: width, height: height, matrix: affine)
+    }
   }
 
   private static func visionRegionPoints(
@@ -590,6 +710,10 @@ public enum OwnerFaceCounter {
     {
       guard CVPixelBufferIsPlanar(pixelBuffer),
         CVPixelBufferGetPlaneCount(pixelBuffer) >= 2,
+        CVPixelBufferGetWidthOfPlane(pixelBuffer, 0) >= width,
+        CVPixelBufferGetHeightOfPlane(pixelBuffer, 0) >= height,
+        CVPixelBufferGetWidthOfPlane(pixelBuffer, 1) >= (width + 1) / 2,
+        CVPixelBufferGetHeightOfPlane(pixelBuffer, 1) >= (height + 1) / 2,
         let yRaw = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0),
         let uvRaw = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 1)
       else { return nil }
@@ -621,6 +745,84 @@ public enum OwnerFaceCounter {
     return nil
   }
   #endif
+
+  private static func sanitizeWireOwnerBox(_ raw: [String: Any]) -> [String: Double]? {
+    guard let xMin = parseFiniteDouble(raw["xMin"]),
+      let yMin = parseFiniteDouble(raw["yMin"]),
+      let xMax = parseFiniteDouble(raw["xMax"]),
+      let yMax = parseFiniteDouble(raw["yMax"]),
+      xMin >= 0.0,
+      yMin >= 0.0,
+      xMax <= 1.0,
+      yMax <= 1.0,
+      xMax > xMin,
+      yMax > yMin
+    else {
+      return nil
+    }
+    return [
+      "xMin": xMin,
+      "yMin": yMin,
+      "xMax": xMax,
+      "yMax": yMax,
+    ]
+  }
+
+  private static func isBooleanValue(_ value: Any) -> Bool {
+    if value is Bool { return true }
+    #if canImport(CoreFoundation) && (os(iOS) || os(macOS) || os(tvOS) || os(watchOS))
+    if let number = value as? NSNumber {
+      return CFGetTypeID(number) == CFBooleanGetTypeID()
+    }
+    #endif
+    return false
+  }
+
+  private static func parseFiniteDouble(_ value: Any?) -> Double? {
+    guard let value, !(value is NSNull), !isBooleanValue(value) else { return nil }
+    if let d = value as? Double { return d.isFinite ? d : nil }
+    if let f = value as? Float {
+      let d = Double(f)
+      return d.isFinite ? d : nil
+    }
+    if let i = value as? Int { return Double(i) }
+    if let i64 = value as? Int64 { return Double(i64) }
+    if let n = value as? NSNumber {
+      let d = n.doubleValue
+      return d.isFinite ? d : nil
+    }
+    return nil
+  }
+
+  private static func parseExactInt(_ value: Any?) -> Int? {
+    guard let value, !(value is NSNull), !isBooleanValue(value) else { return nil }
+    if let i = value as? Int { return i }
+    if let i64 = value as? Int64 { return Int(exactly: i64) }
+    if let d = parseFiniteDouble(value), d.rounded(.towardZero) == d {
+      return Int(exactly: d)
+    }
+    return nil
+  }
+
+  private static func parseNonNegativeInt64(_ value: Any?) -> Int64? {
+    guard let value, !(value is NSNull), !isBooleanValue(value) else { return nil }
+    if let i64 = value as? Int64 { return i64 >= 0 ? i64 : nil }
+    if let i = value as? Int { return i >= 0 ? Int64(i) : nil }
+    if let d = parseFiniteDouble(value), d >= 0.0, d <= Double(Int64.max) {
+      return Int64(d)
+    }
+    return nil
+  }
+
+  private static func boxIoU(_ a: NormalizedBox, _ b: NormalizedBox) -> Double {
+    let ixMin = Swift.max(a.xMin, b.xMin)
+    let iyMin = Swift.max(a.yMin, b.yMin)
+    let ixMax = Swift.min(a.xMax, b.xMax)
+    let iyMax = Swift.min(a.yMax, b.yMax)
+    let inter = Swift.max(0.0, ixMax - ixMin) * Swift.max(0.0, iyMax - iyMin)
+    let union = a.area + b.area - inter
+    return union > 0.0 ? inter / union : 0.0
+  }
 
   private static func clampBox(_ box: NormalizedBox) -> NormalizedBox? {
     guard box.xMin.isFinite, box.yMin.isFinite, box.xMax.isFinite, box.yMax.isFinite else {

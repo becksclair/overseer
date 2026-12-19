@@ -38,6 +38,26 @@ const DEFAULT_HINT_COOLDOWN_MS = 5_000;
 const DEFAULT_MIN_HINT_INTERVAL_MS = 2_000;
 const MAX_WIRE_FACE_COUNT = 32;
 
+type ClosableFaceEmbedder = FaceEmbedder & { close?(): Promise<void> | void };
+
+/**
+ * Resolves the Capacitor-local ONNX Runtime WASM directory (`./ort-wasm/`) against the WebView's
+ * `'self'` origin so mobile WebViews never fall back to Electron's `overseer-onnx://wasm/` scheme.
+ */
+export function defaultMobileOnnxWasmPaths(
+  locationHref: string | undefined = globalThis.location?.href,
+): string {
+  const base =
+    typeof locationHref === "string" && locationHref.length > 0
+      ? locationHref
+      : "https://localhost/";
+  try {
+    return new URL("./ort-wasm/", base).href;
+  } catch {
+    return "./ort-wasm/";
+  }
+}
+
 export interface MobileOwnerIdentityModelAssets {
   embedderBytes?: Uint8Array;
   embedderModelUrl?: string;
@@ -53,9 +73,8 @@ export interface MobileOwnerIdentityMatcherPorts {
     | null;
   createEmbedder?: (
     assets: MobileOwnerIdentityModelAssets,
-  ) =>
-    | Promise<FaceEmbedder & { close?(): Promise<void> | void }>
-    | (FaceEmbedder & { close?(): Promise<void> | void });
+  ) => Promise<ClosableFaceEmbedder> | ClosableFaceEmbedder;
+  onnxModuleLoader?: () => Promise<unknown>;
   sendIdentityHint(input: {
     cameraId: string;
     hint: NativeIdentityHintPost;
@@ -144,7 +163,7 @@ export function createMobileOwnerIdentityMatcher(
   const hintCooldownMs = Math.max(0, ports.hintCooldownMs ?? DEFAULT_HINT_COOLDOWN_MS);
   const minHintIntervalMs = Math.max(0, ports.minHintIntervalMs ?? DEFAULT_MIN_HINT_INTERVAL_MS);
 
-  const matchState = createAlignedOwnerMatchState();
+  let matchState = createAlignedOwnerMatchState();
   let generation = 0;
   let disposed = false;
   let inFlight = false;
@@ -154,19 +173,32 @@ export function createMobileOwnerIdentityMatcher(
 
   let profileLoaded = false;
   let cachedProfile: OwnerEmbedding | null = null;
-  let embedder: (FaceEmbedder & { close?(): Promise<void> | void }) | undefined;
+  let embedder: ClosableFaceEmbedder | undefined;
+  let embedderPromise: Promise<ClosableFaceEmbedder | undefined> | undefined;
   let embedderInitFailed = false;
+
+  const closeEmbedder = async (target: ClosableFaceEmbedder | undefined): Promise<void> => {
+    if (!target?.close) return;
+    try {
+      await target.close();
+    } catch {
+      // Best-effort cleanup.
+    }
+  };
 
   const resetTrackingAndCooldown = () => {
     resetAlignedOwnerMatchState(matchState);
+    matchState = createAlignedOwnerMatchState();
     lastSentKey = undefined;
     lastSentAtMs = Number.NEGATIVE_INFINITY;
   };
 
-  const ensureOwnerProfile = async (): Promise<OwnerEmbedding | null> => {
+  const ensureOwnerProfile = async (token: number): Promise<OwnerEmbedding | null> => {
+    if (disposed || token !== generation) return null;
     if (profileLoaded) return cachedProfile;
     try {
       const loaded = await ports.loadOwnerProfile();
+      if (disposed || token !== generation) return null;
       cachedProfile = validateOwnerEmbedding(loaded);
       profileLoaded = true;
       return cachedProfile;
@@ -177,41 +209,79 @@ export function createMobileOwnerIdentityMatcher(
 
   const ensureEmbedder = async (
     ownerProfile: OwnerEmbedding,
-  ): Promise<(FaceEmbedder & { close?(): Promise<void> | void }) | undefined> => {
-    if (embedder) return embedder;
-    if (embedderInitFailed) return undefined;
-    try {
-      const assets = (await ports.loadEmbedderModel?.()) ?? null;
-      if (!assets && !ports.createEmbedder) {
-        embedderInitFailed = true;
-        return undefined;
+    token: number,
+  ): Promise<ClosableFaceEmbedder | undefined> => {
+    while (true) {
+      if (disposed || token !== generation) return undefined;
+      if (embedder) return embedder;
+      if (embedderInitFailed) return undefined;
+      if (embedderPromise) {
+        await embedderPromise;
+        continue;
       }
-      const resolvedAssets: MobileOwnerIdentityModelAssets = assets ?? {};
-      if (ports.createEmbedder) {
-        const created = await ports.createEmbedder(resolvedAssets);
-        embedder = created;
-        return created;
-      }
-      if (
-        (!resolvedAssets.embedderBytes || resolvedAssets.embedderBytes.byteLength === 0) &&
-        !resolvedAssets.embedderModelUrl
-      ) {
-        embedderInitFailed = true;
-        return undefined;
-      }
-      const created = loadOnnxFaceEmbedder({
-        ...(resolvedAssets.embedderBytes ? { modelBytes: resolvedAssets.embedderBytes } : {}),
-        ...(resolvedAssets.embedderModelUrl ? { modelUrl: resolvedAssets.embedderModelUrl } : {}),
-        modelName:
-          resolvedAssets.embedderModelName ?? ownerProfile.model ?? DEFAULT_SFACE_MODEL_NAME,
-        ...(resolvedAssets.wasmPaths ? { wasmPaths: resolvedAssets.wasmPaths } : {}),
-        moduleLoader: () => import("onnxruntime-web/wasm"),
-      });
-      embedder = created;
+
+      let pending: Promise<ClosableFaceEmbedder | undefined> | undefined;
+      pending = (async (): Promise<ClosableFaceEmbedder | undefined> => {
+        try {
+          const assets = (await ports.loadEmbedderModel?.()) ?? null;
+          if (disposed || token !== generation) return undefined;
+          if (!assets && !ports.createEmbedder) {
+            if (!disposed && token === generation) embedderInitFailed = true;
+            return undefined;
+          }
+          const resolvedAssets: MobileOwnerIdentityModelAssets = assets ?? {};
+          let created: ClosableFaceEmbedder;
+          if (ports.createEmbedder) {
+            created = await ports.createEmbedder(resolvedAssets);
+            if (disposed || token !== generation) {
+              await closeEmbedder(created);
+              return undefined;
+            }
+          } else {
+            if (
+              (!resolvedAssets.embedderBytes || resolvedAssets.embedderBytes.byteLength === 0) &&
+              !resolvedAssets.embedderModelUrl
+            ) {
+              if (!disposed && token === generation) embedderInitFailed = true;
+              return undefined;
+            }
+            created = loadOnnxFaceEmbedder({
+              ...(resolvedAssets.embedderBytes ? { modelBytes: resolvedAssets.embedderBytes } : {}),
+              ...(resolvedAssets.embedderModelUrl
+                ? { modelUrl: resolvedAssets.embedderModelUrl }
+                : {}),
+              modelName:
+                resolvedAssets.embedderModelName ?? ownerProfile.model ?? DEFAULT_SFACE_MODEL_NAME,
+              wasmPaths: resolvedAssets.wasmPaths ?? defaultMobileOnnxWasmPaths(),
+              moduleLoader: ports.onnxModuleLoader ?? (() => import("onnxruntime-web/wasm")),
+            });
+            if (disposed || token !== generation) {
+              await closeEmbedder(created);
+              return undefined;
+            }
+          }
+          if (embedder) {
+            await closeEmbedder(created);
+            return embedder;
+          }
+          embedder = created;
+          return created;
+        } catch {
+          if (!disposed && token === generation) {
+            embedderInitFailed = true;
+          }
+          return undefined;
+        } finally {
+          if (embedderPromise === pending) {
+            embedderPromise = undefined;
+          }
+        }
+      })();
+      embedderPromise = pending;
+
+      const created = await pending;
+      if (disposed || token !== generation) return undefined;
       return created;
-    } catch {
-      embedderInitFailed = true;
-      return undefined;
     }
   };
 
@@ -239,6 +309,7 @@ export function createMobileOwnerIdentityMatcher(
       const faceCount = Math.min(MAX_WIRE_FACE_COUNT, Math.trunc(event.faceCount));
       const atMs = Number.isFinite(event.atMs) ? Math.max(0, Math.trunc(event.atMs)) : 0;
       const token = generation;
+      const state = matchState;
       inFlight = true;
 
       try {
@@ -246,34 +317,51 @@ export function createMobileOwnerIdentityMatcher(
         let ownerBox: OwnerFaceBox | undefined;
 
         const rawBoxes = event.boxes ?? [];
-        const canonicalBoxes: OwnerFaceBox[] = [];
-        for (let i = 0; i < rawBoxes.length; i += 1) {
-          const clean = sanitizeBox(rawBoxes[i]);
-          if (clean) canonicalBoxes.push(clean);
+        const rawCrops = Array.isArray(event.cropsRgb112) ? event.cropsRgb112 : undefined;
+        const alignedBoxes: OwnerFaceBox[] = [];
+        const alignedEncodedCrops: Array<string | undefined> = [];
+        const alignedOriginalIndices: number[] = [];
+
+        if (rawBoxes.length > 0) {
+          // Filter (box, crop) pairs together so a malformed box never shifts crop indices.
+          for (let i = 0; i < rawBoxes.length; i += 1) {
+            const clean = sanitizeBox(rawBoxes[i]);
+            if (!clean) continue;
+            alignedBoxes.push(clean);
+            alignedOriginalIndices.push(i);
+            if (rawCrops) alignedEncodedCrops.push(rawCrops[i]);
+          }
+        } else if (rawCrops) {
+          for (let i = 0; i < rawCrops.length; i += 1) {
+            alignedEncodedCrops.push(rawCrops[i]);
+            alignedOriginalIndices.push(i);
+          }
         }
 
-        const hasEncodedCrops = Array.isArray(event.cropsRgb112) && event.cropsRgb112.length > 0;
+        const hasEncodedCrops = alignedEncodedCrops.some(
+          (encoded) => typeof encoded === "string" && encoded.length > 0,
+        );
         if (hasEncodedCrops) {
-          const profile = await ensureOwnerProfile();
+          const profile = await ensureOwnerProfile(token);
           if (disposed || token !== generation) return null;
 
           if (profile) {
-            const activeEmbedder = await ensureEmbedder(profile);
+            const activeEmbedder = await ensureEmbedder(profile, token);
             if (disposed || token !== generation) return null;
 
             if (activeEmbedder) {
               const needsDecode =
-                matchState.lastVerifyAtMs === undefined ||
-                atMs < matchState.lastVerifyAtMs ||
-                atMs - matchState.lastVerifyAtMs >= reverifyIntervalMs;
+                state.lastVerifyAtMs === undefined ||
+                atMs < state.lastVerifyAtMs ||
+                atMs - state.lastVerifyAtMs >= reverifyIntervalMs;
               const decodedCrops = needsDecode
-                ? event.cropsRgb112!.map((encoded) => decodeBase64CropRgb112(encoded))
+                ? alignedEncodedCrops.map((encoded) => decodeBase64CropRgb112(encoded))
                 : undefined;
 
               const match = await matchAlignedFaceCropsToOwner({
                 atMs,
                 faceCount,
-                boxes: canonicalBoxes,
+                boxes: alignedBoxes,
                 ...(decodedCrops ? { cropsRgb112: decodedCrops } : {}),
                 embedding: profile,
                 embedder: activeEmbedder,
@@ -281,13 +369,17 @@ export function createMobileOwnerIdentityMatcher(
                 margin,
                 reverifyIntervalMs,
                 trackingIouThreshold,
-                state: matchState,
+                state,
               });
               if (disposed || token !== generation) return null;
 
               if (match.status === "matched" && match.ownerFaceIndex !== undefined) {
-                ownerFaceIndex = match.ownerFaceIndex;
-                ownerBox = sanitizeBox(match.ownerBox ?? canonicalBoxes[match.ownerFaceIndex]);
+                const mappedIndex =
+                  alignedOriginalIndices[match.ownerFaceIndex] ?? match.ownerFaceIndex;
+                if (mappedIndex >= 0 && mappedIndex < faceCount) {
+                  ownerFaceIndex = mappedIndex;
+                  ownerBox = sanitizeBox(match.ownerBox ?? alignedBoxes[match.ownerFaceIndex]);
+                }
               }
             }
           }
@@ -298,7 +390,7 @@ export function createMobileOwnerIdentityMatcher(
           event.ownerFaceIndex < faceCount
         ) {
           ownerFaceIndex = event.ownerFaceIndex;
-          ownerBox = sanitizeBox(event.ownerBox ?? canonicalBoxes[event.ownerFaceIndex]);
+          ownerBox = sanitizeBox(event.ownerBox ?? rawBoxes[event.ownerFaceIndex]);
         }
 
         const hint: NativeIdentityHintPost = {
@@ -321,6 +413,7 @@ export function createMobileOwnerIdentityMatcher(
         lastSentKey = key;
         lastSentAtMs = currentNow;
         await ports.sendIdentityHint({ cameraId, hint }).catch(() => ({ accepted: false }));
+        if (disposed || token !== generation) return null;
         return hint;
       } finally {
         if (token === generation) {
@@ -349,13 +442,7 @@ export function createMobileOwnerIdentityMatcher(
       resetTrackingAndCooldown();
       const oldEmbedder = embedder;
       embedder = undefined;
-      if (oldEmbedder?.close) {
-        try {
-          await oldEmbedder.close();
-        } catch {
-          // Best-effort cleanup.
-        }
-      }
+      await closeEmbedder(oldEmbedder);
     },
 
     isEmbedderLoaded() {
