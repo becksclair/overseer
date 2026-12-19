@@ -79,7 +79,6 @@ export interface OpenAiLiveForkClientOptions {
   organization?: string;
   project?: string;
   fetch?: InstantConnectFetcher;
-  now?: () => number;
 }
 
 export interface LiveForkRequestInput {
@@ -176,7 +175,7 @@ function normalizeBaseUrl(baseUrl?: string): string {
 }
 
 function isRetryableHttpStatus(status: number): boolean {
-  return status === 408 || status === 429 || status >= 500;
+  return status === 408 || status === 429 || (status >= 500 && status !== 501);
 }
 
 export function isValidLiveSessionId(value: unknown): value is string {
@@ -219,6 +218,14 @@ export function classifyLiveForkFailure(input: {
   const status = input.status;
   const text = `${input.errorCode ?? ""} ${input.errorMessage ?? ""}`.toLowerCase();
 
+  if (status !== undefined && isRetryableHttpStatus(status)) {
+    return "transient_http";
+  }
+
+  if (status === 401 || status === 405 || status === 501) {
+    return "unsupported";
+  }
+
   if (
     status === 410 ||
     /\b(?:expired|retention|ttl\s+expired|no longer retained|past retention)\b/.test(text)
@@ -243,17 +250,11 @@ export function classifyLiveForkFailure(input: {
   }
 
   if (
-    status === 405 ||
-    status === 501 ||
     /\b(?:unsupported|not\s+supported|not\s+stored|store\s*[:=]?\s*false|not\s+forkable|cannot\s+be\s+forked|fork(?:ing)?\s+(?:is\s+)?(?:disabled|disallowed|not\s+allowed))\b/.test(
       text,
     )
   ) {
     return "unsupported";
-  }
-
-  if (status !== undefined && isRetryableHttpStatus(status)) {
-    return "transient_http";
   }
 
   if (status === 400 || status === 403 || status === 422) {
@@ -293,12 +294,19 @@ export function evaluateDropRecoveryFork(
     return { allow: false, reason: "chain_depth_exceeded" };
   }
 
-  if (typeof input.closedAtMs !== "number" || !Number.isFinite(input.closedAtMs)) {
+  if (
+    typeof input.closedAtMs !== "number" ||
+    !Number.isFinite(input.closedAtMs) ||
+    input.closedAtMs <= 0
+  ) {
     return { allow: false, reason: "missing_closed_timestamp" };
   }
 
   const nowMs = input.nowMs ?? Date.now();
   const maxAgeMs = input.maxAgeMs ?? DEFAULT_DROP_RECOVERY_MAX_AGE_MS;
+  if (!Number.isFinite(nowMs) || nowMs <= 0 || !Number.isFinite(maxAgeMs) || maxAgeMs < 0) {
+    return { allow: false, reason: "window_expired" };
+  }
   // Allow tiny NTP skew up to 60s, but reject timestamps far in the future or older than maxAgeMs.
   if (input.closedAtMs > nowMs + 60_000) {
     return { allow: false, reason: "window_expired" };
@@ -565,10 +573,10 @@ export class OpenAiLiveForkClient {
     });
 
     if (response.status !== 201) {
-      throw await this.#httpError(response, endpoint);
+      throw await this.#httpError(response, endpoint, input.signal);
     }
 
-    const parsed = await this.#parseJson(response, endpoint);
+    const parsed = await this.#parseJson(response, endpoint, input.signal);
     return parseForkResponsePayload(parsed, {
       sourceProviderSessionId: rawSourceId,
       endpoint,
@@ -664,22 +672,70 @@ export class OpenAiLiveForkClient {
     }
   }
 
-  async #parseJson(response: Response, endpoint: string): Promise<unknown> {
+  async #parseJson(response: Response, endpoint: string, signal?: AbortSignal): Promise<unknown> {
     try {
-      return await response.json();
-    } catch {
+      const parsed = await response.json();
+      if (signal?.aborted) {
+        throw new LiveForkError("Live fork request aborted", {
+          code: "aborted",
+          fallbackReason: "transient_http",
+          retryable: false,
+          endpoint,
+        });
+      }
+      return parsed;
+    } catch (error) {
+      if (error instanceof LiveForkError) {
+        throw error;
+      }
+      if (signal?.aborted || (error instanceof DOMException && error.name === "AbortError")) {
+        throw new LiveForkError("Live fork request aborted", {
+          code: "aborted",
+          fallbackReason: "transient_http",
+          retryable: false,
+          endpoint,
+          cause: error,
+        });
+      }
       throw new LiveForkError(`Live fork returned invalid JSON on ${endpoint}`, {
         code: "invalid_response",
         fallbackReason: "invalid_response",
         status: response.status,
         retryable: false,
         endpoint,
+        cause: error,
       });
     }
   }
 
-  async #httpError(response: Response, endpoint: string): Promise<LiveForkError> {
-    const rawBody = await response.text().catch(() => "");
+  async #httpError(
+    response: Response,
+    endpoint: string,
+    signal?: AbortSignal,
+  ): Promise<LiveForkError> {
+    let rawBody = "";
+    try {
+      rawBody = await response.text();
+    } catch (error) {
+      if (signal?.aborted || (error instanceof DOMException && error.name === "AbortError")) {
+        return new LiveForkError("Live fork request aborted", {
+          code: "aborted",
+          fallbackReason: "transient_http",
+          retryable: false,
+          endpoint,
+          cause: error,
+        });
+      }
+      rawBody = "";
+    }
+    if (signal?.aborted) {
+      return new LiveForkError("Live fork request aborted", {
+        code: "aborted",
+        fallbackReason: "transient_http",
+        retryable: false,
+        endpoint,
+      });
+    }
     let extractedMessage = rawBody;
     let errorCode: string | undefined;
     try {

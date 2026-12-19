@@ -248,7 +248,7 @@ export type BrainOperatorOptions = {
   /** Context compaction configuration (enabled by default). */
   compaction?: CompactionConfig;
   /** Called immediately after a thread compacts so the host can re-inject fresh post-decay pointers. */
-  onCompacted?: (info: BrainCompactionEvent) => void;
+  onCompacted?: (info: BrainCompactionEvent) => void | Promise<void>;
 };
 
 /** A routine run's thread: no session thread has this shape, since those end in `/<generation>`. */
@@ -1110,7 +1110,7 @@ type OperatorDeps = {
   onUsage?: (event: BrainUsageEvent) => void;
   resolveProviderSessionId?: (threadId: string) => string | undefined;
   compaction?: CompactionConfig;
-  onCompacted?: (info: BrainCompactionEvent) => void;
+  onCompacted?: (info: BrainCompactionEvent) => void | Promise<void>;
   onClose: (operator: BrainOperator) => void;
 };
 
@@ -2439,7 +2439,7 @@ class BrainOperator implements OperatorContract {
         .length,
     );
     try {
-      this.#deps.onCompacted?.({
+      const res: unknown = this.#deps.onCompacted?.({
         threadId: this.target.threadId,
         compactedCount,
         summaryChars: summary.length,
@@ -2448,6 +2448,9 @@ class BrainOperator implements OperatorContract {
         tokensAfter,
         reason: options.reason,
       });
+      if (res && typeof (res as PromiseLike<unknown>).then === "function") {
+        void Promise.resolve(res).catch(() => {});
+      }
     } catch {
       // Compaction observers must never disrupt compaction or the active turn.
     }
@@ -3154,6 +3157,11 @@ function toolResult(result: unknown, nonce: string): AgentToolResult | Promise<A
   if (tagged && result.kind === "denied" && "reason" in result) {
     return toolText(fence(nonce, DAEMON_SOURCE, result.reason), true);
   }
+  const excludeCapture =
+    typeof result === "object" &&
+    result !== null &&
+    (("privateContext" in result && result.privateContext === true) ||
+      ("preserveCapture" in result && result.preserveCapture === false));
   if (tagged && result.kind === "untrusted" && "source" in result) {
     const source =
       typeof result.source === "string" && SOURCE.test(result.source) ? result.source : "unknown";
@@ -3182,13 +3190,13 @@ function toolResult(result: unknown, nonce: string): AgentToolResult | Promise<A
       return { ...toolText(fence(nonce, source, summaryData)), details: EXCLUDE_CAPTURE };
     }
     const output = toolText(fence(nonce, source, rawData));
-    const privateContext = "privateContext" in result && result.privateContext === true;
     // Pi stores details with the message and sends only the fenced content to the model.
-    return PERSONAL_SOURCES.has(source) || privateContext
+    return PERSONAL_SOURCES.has(source) || excludeCapture
       ? { ...output, details: EXCLUDE_CAPTURE }
       : output;
   }
-  return toolText(fence(nonce, DAEMON_SOURCE, result));
+  const output = toolText(fence(nonce, DAEMON_SOURCE, result));
+  return excludeCapture ? { ...output, details: EXCLUDE_CAPTURE } : output;
 }
 
 /** Serialized once; no "<" survives inside, so the data cannot close the wrapper early. */

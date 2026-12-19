@@ -3,13 +3,16 @@ import { randomBytes } from "node:crypto";
 import type { OperatorToolBinding, TrustTier } from "@overseer/operator-contract";
 import type { T3ReadOnlyInspector } from "@overseer/t3-operator";
 import { z } from "zod";
-import type { BrainSubagentStore } from "./brain-subagent-store.ts";
+import type { BrainSubagentRecord, BrainSubagentStore } from "./brain-subagent-store.ts";
 import {
   computePointerSalience,
+  containsWordBoundaryToken,
   contextPointerKindSchema,
   foldPointerSearchText,
   isUntrustedPointerTrust,
+  scrubOwnerPointerText,
   scrubPointerText,
+  sliceUtf16Safe,
   takeEntriesWithinBytes,
   tokenizePointerSearchText,
   type ContextPointer,
@@ -18,6 +21,7 @@ import {
   type PointerSalienceConfig,
   type PointerSalienceTier,
 } from "./context-pointers.ts";
+import { discoverPortablePluginPackages } from "./portable-plugins.ts";
 import type { RoutineTranscriptStore } from "./routine-transcripts.ts";
 
 export const PEEK_CONTEXT_TOOL_NAME = "peek_context" as const;
@@ -100,6 +104,9 @@ export type PeekSubagentSlice = {
   threadGeneration: number;
   taskName: string;
   status: string;
+  agentType?: "plugin" | "general";
+  plugins?: readonly string[];
+  isPhoneCallOnly?: boolean;
   summary?: string | null;
   lastError?: string | null;
   turns?: readonly { role: "user" | "assistant"; text: string; committedAt?: string }[];
@@ -145,12 +152,21 @@ export type ContextPointerPeekResolvers = {
   ) => Promise<PeekRoutineRunSlice | undefined> | PeekRoutineRunSlice | undefined;
 };
 
+export type PhoneCallOnlyPluginsSource =
+  | ReadonlySet<string>
+  | readonly string[]
+  | (() =>
+      | ReadonlySet<string>
+      | readonly string[]
+      | Promise<ReadonlySet<string> | readonly string[]>);
+
 export type ContextPointerToolBindingOptions = {
   store: ContextPointerStore;
   currentSessionId: string;
   trustTier?: TrustTier;
   isPhoneCallSession?: boolean;
   resolvers?: ContextPointerPeekResolvers;
+  phoneCallOnlyPlugins?: PhoneCallOnlyPluginsSource;
   extraSecrets?: readonly string[] | (() => readonly string[]);
   now?: () => number;
   salienceConfig?: PointerSalienceConfig;
@@ -302,7 +318,11 @@ function scoreUtteranceAgainstPointer(
       matchedFields.add("topics");
       matchedThisToken = true;
     }
-    if (loopsFolded.some((l) => l.includes(token))) {
+    if (
+      loopsFolded.some((l) =>
+        token.length >= 3 ? l.includes(token) : containsWordBoundaryToken(l, token),
+      )
+    ) {
       score += 2.5;
       matchedFields.add("openLoops");
       matchedThisToken = true;
@@ -410,11 +430,11 @@ export function fastPeekPointers(input: FastPeekInput): FastPeekResult {
   for (const item of selected) {
     const trust = effectiveTrustOf(item.pointer);
     const untrusted = isUntrustedPointerTrust(trust);
-    const touched = input.store.touchPointer(item.pointer.pointerId, nowMs) ?? item.pointer;
+    const pointer = item.pointer;
 
     const loops =
-      touched.openLoops.length > 0 ? ` Open loops: ${touched.openLoops.join("; ")}.` : "";
-    const rawExcerpt = `[${touched.pointerId} · ${touched.kind} · ${touched.state}] ${touched.title} — ${touched.summary}${loops}`;
+      pointer.openLoops.length > 0 ? ` Open loops: ${pointer.openLoops.join("; ")}.` : "";
+    const rawExcerpt = `[${pointer.pointerId} · ${pointer.kind} · ${pointer.state}] ${pointer.title} — ${pointer.summary}${loops}`;
 
     let excerpt: string;
     let fenceNonce: string | undefined;
@@ -427,14 +447,14 @@ export function fastPeekPointers(input: FastPeekInput): FastPeekResult {
       excerpt = fenced.fenced;
       fenceNonce = fenced.nonce;
     } else {
-      excerpt = scrubPointerText(rawExcerpt, {
+      excerpt = scrubOwnerPointerText(rawExcerpt, {
         extraSecrets: input.extraSecrets,
         maxChars: 360,
       });
     }
 
     const hit: FastPeekHit = {
-      pointer: touched,
+      pointer,
       previousTier: item.tier,
       score: item.score,
       matchedFields: item.matchedFields,
@@ -454,6 +474,9 @@ export function fastPeekPointers(input: FastPeekInput): FastPeekResult {
     packed.map((entry) => entry.hitIndex).filter((idx): idx is number => idx !== undefined),
   );
   const keptHits = hits.filter((_, index) => keptIndices.has(index));
+  for (const hit of keptHits) {
+    hit.pointer = input.store.touchPointer(hit.pointer.pointerId, nowMs) ?? hit.pointer;
+  }
   const keptHasUntrusted = keptHits.some((hit) => hit.privateContext);
   const thinkingAppendText =
     keptHits.length > 0 ? packed.map((entry) => entry.text).join("\n") : undefined;
@@ -492,7 +515,7 @@ function clipExcerpt(text: string, maxChars: number): { excerpt: string; truncat
   if (normalized.length <= maxChars) {
     return { excerpt: normalized, truncated: false };
   }
-  const slice = normalized.slice(0, Math.max(1, maxChars - 14)).trimEnd();
+  const slice = sliceUtf16Safe(normalized, Math.max(1, maxChars - 14)).trimEnd();
   return { excerpt: `${slice}\n…[truncated]`, truncated: true };
 }
 
@@ -682,19 +705,65 @@ function extractTextFromPiPayload(
   return undefined;
 }
 
+async function resolvePluginNameSet(
+  source: PhoneCallOnlyPluginsSource | undefined,
+): Promise<ReadonlySet<string>> {
+  if (!source) return new Set();
+  const resolved = typeof source === "function" ? await source() : source;
+  return resolved instanceof Set ? resolved : new Set(resolved);
+}
+
 /**
  * Builds read-only SQLite-backed resolvers for `createContextPointerToolBinding` across all
- * local ledger tables (`session_events`, `brain_transcript_entries`, `brain_subagents`,
- * `routine_transcript_entries`) plus an optional `T3ReadOnlyInspector`.
+ * local ledger tables (`session_events`, `call_episode_summaries`, `brain_transcript_entries`,
+ * `brain_subagents`, `routine_transcript_entries`) plus an optional `T3ReadOnlyInspector`.
  */
 export function createSqliteContextPointerResolvers(options: {
   database: Database;
   subagents?: Pick<BrainSubagentStore, "get" | "readTranscriptTurns" | "getScratchpad">;
   routineTranscripts?: Pick<RoutineTranscriptStore, "records">;
   t3Inspector?: ContextPointerPeekResolvers["t3Inspector"];
+  phoneCallOnlyPlugins?: PhoneCallOnlyPluginsSource;
+  isPhoneCallOnlySubagent?: (
+    record: Pick<
+      BrainSubagentRecord,
+      "agentId" | "voiceSessionId" | "threadGeneration" | "plugins"
+    >,
+  ) => boolean | Promise<boolean>;
+  pluginsRoots?: readonly string[];
 }): ContextPointerPeekResolvers {
+  let cachedDiscoveredPhoneCallOnlyPlugins: Promise<ReadonlySet<string>> | undefined;
+
+  const loadDiscoveredPhoneCallOnlyPlugins = (): Promise<ReadonlySet<string>> => {
+    if (!cachedDiscoveredPhoneCallOnlyPlugins) {
+      cachedDiscoveredPhoneCallOnlyPlugins = discoverPortablePluginPackages(options.pluginsRoots, {
+        includePhoneCallOnly: true,
+      })
+        .then(
+          (discovered) =>
+            new Set(
+              discovered.plugins
+                .filter((pkg) => pkg.sessionScope === "phone-call-only")
+                .map((pkg) => pkg.name),
+            ),
+        )
+        .catch(() => new Set<string>());
+    }
+    return cachedDiscoveredPhoneCallOnlyPlugins;
+  };
+
+  const tableExists = (tableName: string): boolean =>
+    Boolean(
+      options.database
+        .query<{ name: string }, [string]>(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+        )
+        .get(tableName),
+    );
+
   const readSessionTurnsAndTasks = (
     sessionId: string,
+    window?: { startedAt?: string | null; endedAt?: string | null },
   ): {
     turns: Array<{ role: "user" | "assistant"; text: string; createdAt?: string }>;
     taskOutcomes: Array<{ status: string; title?: string; summary?: string }>;
@@ -702,21 +771,26 @@ export function createSqliteContextPointerResolvers(options: {
     const turns: Array<{ role: "user" | "assistant"; text: string; createdAt?: string }> = [];
     const taskOutcomes: Array<{ status: string; title?: string; summary?: string }> = [];
 
-    const hasSessionEvents = options.database
-      .query<{ name: string }, []>(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'session_events'",
-      )
-      .get();
-    if (hasSessionEvents) {
+    if (tableExists("session_events")) {
+      const clauses = ["session_id = ?"];
+      const params: string[] = [sessionId];
+      if (window?.startedAt) {
+        clauses.push("created_at >= ?");
+        params.push(window.startedAt);
+      }
+      if (window?.endedAt) {
+        clauses.push("created_at <= ?");
+        params.push(window.endedAt);
+      }
       const rows = options.database
-        .query<{ event_type: string; envelope_json: string; created_at: string }, [string]>(
+        .query<{ event_type: string; envelope_json: string; created_at: string }, string[]>(
           `SELECT event_type, envelope_json, created_at
            FROM session_events
-           WHERE session_id = ?
+           WHERE ${clauses.join(" AND ")}
            ORDER BY sequence DESC
            LIMIT 40`,
         )
-        .all(sessionId)
+        .all(...params)
         .toReversed();
       for (const row of rows) {
         try {
@@ -727,13 +801,12 @@ export function createSqliteContextPointerResolvers(options: {
           const payload = envelope.payload;
           if (!payload || typeof payload !== "object") continue;
           if (
-            (row.event_type === "UserTranscriptFinal" ||
-              row.event_type === "AssistantTranscriptFinal") &&
+            (row.event_type === "UserTurnFinal" || row.event_type === "AssistantTurnFinal") &&
             typeof payload.text === "string" &&
             payload.text.trim()
           ) {
             turns.push({
-              role: row.event_type === "UserTranscriptFinal" ? "user" : "assistant",
+              role: row.event_type === "UserTurnFinal" ? "user" : "assistant",
               text: payload.text.trim(),
               createdAt: row.created_at,
             });
@@ -763,43 +836,46 @@ export function createSqliteContextPointerResolvers(options: {
       }
     }
 
-    if (turns.length === 0) {
-      const hasBrainTranscripts = options.database
-        .query<{ name: string }, []>(
-          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'brain_transcript_entries'",
+    if (turns.length === 0 && tableExists("brain_transcript_entries")) {
+      const clauses = ["voice_session_id = ?", "kind = 'message'"];
+      const params: string[] = [sessionId];
+      if (window?.startedAt) {
+        clauses.push("committed_at >= ?");
+        params.push(window.startedAt);
+      }
+      if (window?.endedAt) {
+        clauses.push("committed_at <= ?");
+        params.push(window.endedAt);
+      }
+      const rows = options.database
+        .query<
+          {
+            payload: string;
+            capture_role: "user" | "assistant" | null;
+            capture_text: string | null;
+            committed_at: string;
+          },
+          string[]
+        >(
+          `SELECT payload, capture_role, capture_text, committed_at
+           FROM brain_transcript_entries
+           WHERE ${clauses.join(" AND ")}
+           ORDER BY thread_generation DESC, sequence DESC
+           LIMIT 30`,
         )
-        .get();
-      if (hasBrainTranscripts) {
-        const rows = options.database
-          .query<
-            {
-              payload: string;
-              capture_role: "user" | "assistant" | null;
-              capture_text: string | null;
-              committed_at: string;
-            },
-            [string]
-          >(
-            `SELECT payload, capture_role, capture_text, committed_at
-             FROM brain_transcript_entries
-             WHERE voice_session_id = ? AND kind = 'message'
-             ORDER BY thread_generation DESC, sequence DESC
-             LIMIT 30`,
-          )
-          .all(sessionId)
-          .toReversed();
-        for (const row of rows) {
-          if (row.capture_role && row.capture_text) {
-            turns.push({
-              role: row.capture_role,
-              text: row.capture_text,
-              createdAt: row.committed_at,
-            });
-          } else {
-            const extracted = extractTextFromPiPayload(row.payload);
-            if (extracted) {
-              turns.push({ ...extracted, createdAt: row.committed_at });
-            }
+        .all(...params)
+        .toReversed();
+      for (const row of rows) {
+        if (row.capture_role && row.capture_text) {
+          turns.push({
+            role: row.capture_role,
+            text: row.capture_text,
+            createdAt: row.committed_at,
+          });
+        } else {
+          const extracted = extractTextFromPiPayload(row.payload);
+          if (extracted) {
+            turns.push({ ...extracted, createdAt: row.committed_at });
           }
         }
       }
@@ -808,12 +884,69 @@ export function createSqliteContextPointerResolvers(options: {
     return { turns, taskOutcomes };
   };
 
+  const resolveEpisodeWindow = (
+    pointer: ContextPointer,
+  ): { startedAt?: string | null; endedAt?: string | null } => {
+    if (tableExists("call_episode_summaries")) {
+      const byEpisodeId = options.database
+        .query<{ started_at: string; ended_at: string }, [string, string]>(
+          `SELECT started_at, ended_at
+           FROM call_episode_summaries
+           WHERE voice_session_id = ? AND episode_id = ?
+           LIMIT 1`,
+        )
+        .get(pointer.parentSessionId, pointer.refId);
+      if (byEpisodeId) {
+        return { startedAt: byEpisodeId.started_at, endedAt: byEpisodeId.ended_at };
+      }
+      if (pointer.providerSessionId) {
+        const byProviderSession = options.database
+          .query<{ started_at: string; ended_at: string }, [string, string]>(
+            `SELECT started_at, ended_at
+             FROM call_episode_summaries
+             WHERE voice_session_id = ? AND provider_session_id = ?
+             LIMIT 1`,
+          )
+          .get(pointer.parentSessionId, pointer.providerSessionId);
+        if (byProviderSession) {
+          return { startedAt: byProviderSession.started_at, endedAt: byProviderSession.ended_at };
+        }
+      }
+    }
+    return {
+      startedAt: pointer.createdAt,
+      endedAt: pointer.completedAt,
+    };
+  };
+
   return {
-    readEpisode: (pointer) => readSessionTurnsAndTasks(pointer.parentSessionId),
-    readSubagent: (pointer) => {
+    readEpisode: (pointer) => {
+      if (pointer.refId !== pointer.parentSessionId) {
+        const childSlice = readSessionTurnsAndTasks(pointer.refId);
+        if (childSlice.turns.length > 0 || childSlice.taskOutcomes.length > 0) {
+          return childSlice;
+        }
+      }
+      const window = resolveEpisodeWindow(pointer);
+      return readSessionTurnsAndTasks(pointer.parentSessionId, window);
+    },
+    readSubagent: async (pointer) => {
       if (!options.subagents) return undefined;
       const record = options.subagents.get(pointer.refId);
       if (!record) return undefined;
+      let isPhoneCallOnly = false;
+      if (options.isPhoneCallOnlySubagent) {
+        isPhoneCallOnly = Boolean(await options.isPhoneCallOnlySubagent(record));
+      }
+      if (!isPhoneCallOnly && record.plugins.length > 0) {
+        const configured = await resolvePluginNameSet(options.phoneCallOnlyPlugins);
+        if (record.plugins.some((name) => configured.has(name))) {
+          isPhoneCallOnly = true;
+        } else {
+          const discovered = await loadDiscoveredPhoneCallOnlyPlugins();
+          isPhoneCallOnly = record.plugins.some((name) => discovered.has(name));
+        }
+      }
       // Explicitly allow reading across threadGeneration boundaries, while still pinning voiceSessionId.
       return {
         agentId: record.agentId,
@@ -821,6 +954,9 @@ export function createSqliteContextPointerResolvers(options: {
         threadGeneration: record.threadGeneration,
         taskName: record.taskName,
         status: record.status,
+        agentType: record.agentType,
+        plugins: record.plugins,
+        isPhoneCallOnly,
         summary: record.summary,
         lastError: record.lastError,
         turns: options.subagents.readTranscriptTurns(record.agentId, 20),
@@ -933,7 +1069,7 @@ export function createContextPointerToolBinding(
           } satisfies ContextPointerDeniedResult;
         }
 
-        const effectiveTrust = effectiveTrustOf(pointer);
+        let effectiveTrust = effectiveTrustOf(pointer);
         const resolvers = options.resolvers;
         let formatted: { excerpt: string; truncated: boolean };
 
@@ -951,6 +1087,27 @@ export function createContextPointerToolBinding(
                 kind: "denied",
                 reason: "Context pointer not found or inaccessible in this session.",
               } satisfies ContextPointerDeniedResult;
+            }
+            if (slice) {
+              let sliceIsPhoneCallOnly = slice.isPhoneCallOnly === true;
+              if (!sliceIsPhoneCallOnly && slice.plugins && slice.plugins.length > 0) {
+                const phoneOnlyPlugins = await resolvePluginNameSet(options.phoneCallOnlyPlugins);
+                sliceIsPhoneCallOnly = slice.plugins.some((pluginName) =>
+                  phoneOnlyPlugins.has(pluginName),
+                );
+              }
+              if (!options.isPhoneCallSession && sliceIsPhoneCallOnly) {
+                return {
+                  kind: "denied",
+                  reason: `Subagent "${slice.agentId}" is only available in phone-call sessions.`,
+                } satisfies ContextPointerDeniedResult;
+              }
+              if (
+                ((slice.plugins && slice.plugins.length > 0) || slice.agentType === "plugin") &&
+                !isUntrustedPointerTrust(effectiveTrust)
+              ) {
+                effectiveTrust = "untrusted_external";
+              }
             }
             formatted = formatSubagentExcerpt(pointer, slice, focus, maxChars);
             break;
@@ -1040,14 +1197,11 @@ export function createContextPointerToolBinding(
           } satisfies PeekContextUntrustedResult;
         }
 
-        const ownerExcerpt =
-          extraSecrets.length > 0
-            ? scrubPointerText(formatted.excerpt, {
-                extraSecrets,
-                maxChars,
-                preserveNewlines: true,
-              })
-            : formatted.excerpt;
+        const ownerExcerpt = scrubOwnerPointerText(formatted.excerpt, {
+          extraSecrets,
+          maxChars,
+          preserveNewlines: true,
+        });
 
         return {
           kind: "ok",

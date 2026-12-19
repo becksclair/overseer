@@ -67,8 +67,11 @@ const TERMINAL_STATES: ReadonlySet<ContextPointerState> = new Set([
 
 const PINNED_STATES: ReadonlySet<ContextPointerState> = new Set(["active", "waiting"]);
 
-const OTP_OR_SECRET_PHRASE_RE =
-  /(\b(?:(?:otp|one[- ]time(?: pass)?|verification|security|2fa|two[- ]factor|pin)\s+code|otp|passcode|passphrase|pin|2fa|two[- ]factor|c[oó]digo(?: de verificaci[oó]n)?|clave|contrase[nñ]a)\b\s*(?:is|es|:|=|#|-|de|para)?\s*)(?:\d(?:[\s-]?\d){3,7}\b|[A-Za-z0-9_-]{6,32}\b)/giu;
+const OTP_OR_CODE_PHRASE_RE =
+  /(\b(?:(?:otp|one[- ]time(?: pass)?|verification|security|2fa|two[- ]factor|pin|passcode)\s+(?:code|number)|otp|passcode|pin|2fa|two[- ]factor|c[oó]digo(?:\s+(?:de\s+(?:verificaci[oó]n|seguridad)|pin))?)\b\s*(?:(?:is|es)\s*[:=#-]?|[:=#-])?\s*)(?:\d(?:[\s-]?\d){3,7}\b|(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{4,24}\b)/giu;
+
+const PASSPHRASE_OR_SECRET_PHRASE_RE =
+  /(\b(?:passphrase|password|contrase[nñ]a|clave(?:\s+de\s+seguridad)?)\b\s*(?:(?:is|es)\s*[:=#-]?|[:=#-])[ \t]*)(?:"[^"\r\n]{1,80}"|'[^'\r\n]{1,80}'|[^\r\n.,;!?<>()[\]{}]+?(?=(?:\s+(?:and|plus|with|for|but|or|y|con|para|pero)\b|[.,;!?<>()[\]{}\r\n]|$)))/giu;
 
 const TOKEN_SECRET_RE =
   /\b(?:Bearer\s+[A-Za-z0-9._~+/-]+=*|(?:sk-|ek_|ghp_|gho_|xox[baprs]-)[A-Za-z0-9_-]{8,})/gi;
@@ -77,6 +80,48 @@ const FENCE_TAG_RE =
   /<\/?(?:untrusted_data_[0-9a-f]{8,64}|untrusted_pointer_[0-9a-f]{8,64})[^>]*>/gi;
 
 const SEARCH_STOP_WORDS = new Set([
+  "am",
+  "an",
+  "as",
+  "at",
+  "be",
+  "by",
+  "do",
+  "go",
+  "he",
+  "if",
+  "in",
+  "is",
+  "it",
+  "me",
+  "my",
+  "no",
+  "of",
+  "ok",
+  "on",
+  "or",
+  "so",
+  "to",
+  "up",
+  "us",
+  "we",
+  "al",
+  "de",
+  "el",
+  "en",
+  "es",
+  "la",
+  "le",
+  "lo",
+  "mi",
+  "ni",
+  "se",
+  "si",
+  "su",
+  "te",
+  "tu",
+  "un",
+  "ya",
   "about",
   "after",
   "again",
@@ -392,6 +437,7 @@ export type PointerIndexDelta = {
   addedIds: string[];
   updatedIds: string[];
   demotedIds: string[];
+  truncated: boolean;
   byteLength: number;
 };
 
@@ -426,6 +472,15 @@ export function foldPointerSearchText(value: string): string {
     .toLowerCase();
 }
 
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+export function containsWordBoundaryToken(foldedText: string, token: string): boolean {
+  const escaped = escapeRegExp(token);
+  return new RegExp(`(?<![a-z0-9])${escaped}(?![a-z0-9])`, "i").test(foldedText);
+}
+
 export function tokenizePointerSearchText(value: string): string[] {
   const folded = foldPointerSearchText(value);
   const raw = folded.split(/[^a-z0-9_-]+/iu);
@@ -434,7 +489,6 @@ export function tokenizePointerSearchText(value: string): string[] {
   for (const part of raw) {
     const token = part.replace(/^[-_]+|[-_]+$/g, "");
     if (token.length < 2) continue;
-    if (token.length < 3 && !/^\d+$/.test(token)) continue;
     if (SEARCH_STOP_WORDS.has(token)) continue;
     if (seen.has(token)) continue;
     seen.add(token);
@@ -443,16 +497,40 @@ export function tokenizePointerSearchText(value: string): string[] {
   return tokens;
 }
 
+/** Slices a JS string without splitting a UTF-16 surrogate pair across the boundary. */
+export function sliceUtf16Safe(value: string, maxUnits: number): string {
+  if (maxUnits <= 0) return "";
+  if (value.length <= maxUnits) return value;
+  let end = maxUnits;
+  const last = value.charCodeAt(end - 1);
+  if (last >= 0xd800 && last <= 0xdbff) {
+    end -= 1;
+  }
+  return value.slice(0, end);
+}
+
 function clipAtWordBoundary(value: string, maxChars: number): string {
   if (value.length <= maxChars) return value;
-  const slice = value.slice(0, Math.max(1, maxChars - 1)).trimEnd();
+  const slice = sliceUtf16Safe(value, Math.max(1, maxChars - 1)).trimEnd();
   const wordEnd = slice.lastIndexOf(" ");
   return `${wordEnd > maxChars / 2 ? slice.slice(0, wordEnd) : slice}…`;
 }
 
+function scrubExtraSecretsOnly(text: string, extraSecrets?: readonly string[]): string {
+  if (!extraSecrets || extraSecrets.length === 0) return text;
+  let result = text;
+  for (const secret of extraSecrets) {
+    const trimmed = secret.trim();
+    if (trimmed.length < 3) continue;
+    const re = new RegExp(escapeRegExp(trimmed), "gi");
+    result = result.replaceAll(re, REDACTED_PLACEHOLDER);
+  }
+  return result;
+}
+
 /**
- * Normalizes and redacts pointer text (passphrases, OTPs, bearer/API tokens, personal banking data,
- * and fence-breaking delimiters) before storing or rendering in prompt indexes.
+ * Normalizes and redacts untrusted pointer text (passphrases, OTPs, bearer/API tokens, personal
+ * banking data, and fence-breaking delimiters) before storing or rendering in prompt indexes.
  */
 export function scrubPointerText(
   value: string,
@@ -467,7 +545,41 @@ export function scrubPointerText(
   text = scrubPersonalData(text, {
     extraSecrets: options.extraSecrets,
   });
-  text = text.replaceAll(OTP_OR_SECRET_PHRASE_RE, `$1${REDACTED_PLACEHOLDER}`);
+  text = text.replaceAll(PASSPHRASE_OR_SECRET_PHRASE_RE, `$1${REDACTED_PLACEHOLDER}`);
+  text = text.replaceAll(OTP_OR_CODE_PHRASE_RE, `$1${REDACTED_PLACEHOLDER}`);
+  text = text.replaceAll(TOKEN_SECRET_RE, REDACTED_PLACEHOLDER);
+  text = text.replaceAll(FENCE_TAG_RE, " ");
+  text = text.replaceAll(/>{3,}/gu, ">").replaceAll(/<{3,}/gu, "<");
+  if (options.preserveNewlines) {
+    text = text
+      .replaceAll(/\r\n?/g, "\n")
+      .replaceAll(/[^\S\n]+/gu, " ")
+      .replaceAll(/\n{3,}/g, "\n\n")
+      .trim();
+  } else {
+    text = text.replaceAll(/[\p{C}\s]+/gu, " ").trim();
+  }
+  if (options.maxChars !== undefined) {
+    return clipAtWordBoundary(text, options.maxChars);
+  }
+  return text;
+}
+
+/**
+ * Scrubs owner-memory pointer text using only literal `extraSecrets`, prefixed bearer/API tokens,
+ * and fence-breaking delimiters without applying untrusted OTP/PII heuristics.
+ */
+export function scrubOwnerPointerText(
+  value: string,
+  options: {
+    extraSecrets?: readonly string[];
+    maxChars?: number;
+    preserveNewlines?: boolean;
+  } = {},
+): string {
+  let text = value;
+  text = text.replaceAll(REDACTED_PASSPHRASE_MARKER, REDACTED_PLACEHOLDER);
+  text = scrubExtraSecretsOnly(text, options.extraSecrets);
   text = text.replaceAll(TOKEN_SECRET_RE, REDACTED_PLACEHOLDER);
   text = text.replaceAll(FENCE_TAG_RE, " ");
   text = text.replaceAll(/>{3,}/gu, ">").replaceAll(/<{3,}/gu, "<");
@@ -487,19 +599,7 @@ export function scrubPointerText(
 }
 
 function cleanOwnerLine(value: string, maxChars: number, extraSecrets?: readonly string[]): string {
-  let text = value;
-  if (extraSecrets && extraSecrets.length > 0) {
-    text = scrubPersonalData(text, { extraSecrets });
-  }
-  text = text
-    .replaceAll(REDACTED_PASSPHRASE_MARKER, REDACTED_PLACEHOLDER)
-    .replaceAll(TOKEN_SECRET_RE, REDACTED_PLACEHOLDER)
-    .replaceAll(FENCE_TAG_RE, " ")
-    .replaceAll(/[\p{C}\s]+/gu, " ")
-    .replaceAll(/>{3,}/gu, ">")
-    .replaceAll(/<{3,}/gu, "<")
-    .trim();
-  return clipAtWordBoundary(text, maxChars);
+  return scrubOwnerPointerText(value, { extraSecrets, maxChars });
 }
 
 function sanitizeStringList(
@@ -1058,11 +1158,14 @@ export function computePointerIndexDelta(
 ): PointerIndexDelta {
   const maxBytes = options.maxBytes ?? DEFAULT_POINTER_DELTA_BYTES;
   const surface = options.surface ?? "live";
-  const addedIds: string[] = [];
-  const updatedIds: string[] = [];
-  const demotedIds: string[] = [];
+  const pendingDemotedIds: string[] = [];
 
-  const changeLines: Array<{ text: string }> = [];
+  type DeltaLine =
+    | { text: string; kind: "header" }
+    | { text: string; kind: "added" | "updated"; pointerId: string }
+    | { text: string; kind: "demoted"; pointerIds: string[] };
+
+  const changeLines: Exclude<DeltaLine, { kind: "header" }>[] = [];
   const header =
     options.header ??
     (surface === "brain"
@@ -1074,45 +1177,70 @@ export function computePointerIndexDelta(
   for (const [id, entry] of current.entries) {
     const prev = prevEntries.get(id);
     if (!prev) {
-      addedIds.push(id);
-      changeLines.push({ text: `+ ${entry.line.replace(/^-\s*/, "")}` });
+      changeLines.push({
+        text: `+ ${entry.line.replace(/^-\s*/, "")}`,
+        kind: "added",
+        pointerId: id,
+      });
     } else if (prev.contentHash !== entry.contentHash) {
-      updatedIds.push(id);
-      changeLines.push({ text: `~ ${entry.line.replace(/^-\s*/, "")}` });
+      changeLines.push({
+        text: `~ ${entry.line.replace(/^-\s*/, "")}`,
+        kind: "updated",
+        pointerId: id,
+      });
     }
   }
 
   for (const id of prevEntries.keys()) {
     if (!current.entries.has(id)) {
-      demotedIds.push(id);
+      pendingDemotedIds.push(id);
     }
   }
 
-  if (demotedIds.length > 0) {
+  if (pendingDemotedIds.length > 0) {
     changeLines.push({
-      text: `- Faded/removed from active index: ${demotedIds.join(", ")} (still searchable in SQLite).`,
+      text: `- Faded/removed from active index: ${pendingDemotedIds.join(", ")} (still searchable in SQLite).`,
+      kind: "demoted",
+      pointerIds: pendingDemotedIds,
     });
   }
 
-  if (addedIds.length === 0 && updatedIds.length === 0 && demotedIds.length === 0) {
+  if (changeLines.length === 0) {
     return {
       hasDelta: false,
       text: "",
-      addedIds,
-      updatedIds,
-      demotedIds,
+      addedIds: [],
+      updatedIds: [],
+      demotedIds: [],
+      truncated: false,
       byteLength: 0,
     };
   }
 
-  const packed = takeEntriesWithinBytes([{ text: header }, ...changeLines], maxBytes);
-  const text = packed.length > 1 ? packed.map((entry) => entry.text).join("\n") : "";
+  const allLines: DeltaLine[] = [{ text: header, kind: "header" }, ...changeLines];
+  const packed = takeEntriesWithinBytes(allLines, maxBytes);
+  const truncated = packed.length < allLines.length;
+  const hasDelta = packed.length > 1;
+  const text = hasDelta ? packed.map((entry) => entry.text).join("\n") : "";
+
+  const addedIds: string[] = [];
+  const updatedIds: string[] = [];
+  const demotedIds: string[] = [];
+  if (hasDelta) {
+    for (const entry of packed) {
+      if (entry.kind === "added") addedIds.push(entry.pointerId);
+      else if (entry.kind === "updated") updatedIds.push(entry.pointerId);
+      else if (entry.kind === "demoted") demotedIds.push(...entry.pointerIds);
+    }
+  }
+
   return {
-    hasDelta: text.length > 0,
+    hasDelta,
     text,
     addedIds,
     updatedIds,
     demotedIds,
+    truncated,
     byteLength: Buffer.byteLength(text, "utf8"),
   };
 }
@@ -1146,10 +1274,9 @@ export class PointerDeltaTracker {
     const previous = this.#snapshots.get(sessionKey);
     const forceFull = previous === undefined || this.#needsFull.has(sessionKey);
 
-    this.#snapshots.set(sessionKey, rendered.snapshot);
-    this.#needsFull.delete(sessionKey);
-
     if (forceFull) {
+      this.#snapshots.set(sessionKey, rendered.snapshot);
+      this.#needsFull.delete(sessionKey);
       return rendered.text || undefined;
     }
 
@@ -1157,6 +1284,31 @@ export class PointerDeltaTracker {
       surface: "brain",
       maxBytes: options.deltaMaxBytes ?? DEFAULT_POINTER_DELTA_BYTES,
     });
+
+    if (!delta.truncated) {
+      this.#snapshots.set(sessionKey, rendered.snapshot);
+    } else if (delta.hasDelta) {
+      const nextEntries = new Map(previous.entries);
+      for (const id of delta.addedIds) {
+        const entry = rendered.snapshot.entries.get(id);
+        if (entry) nextEntries.set(id, entry);
+      }
+      for (const id of delta.updatedIds) {
+        const entry = rendered.snapshot.entries.get(id);
+        if (entry) nextEntries.set(id, entry);
+      }
+      for (const id of delta.demotedIds) {
+        nextEntries.delete(id);
+      }
+      this.#snapshots.set(sessionKey, {
+        generatedAtMs: rendered.snapshot.generatedAtMs,
+        entries: nextEntries,
+      });
+    } else {
+      // Budget was too tight to fit even one delta line; re-emit full table next turn.
+      this.#needsFull.add(sessionKey);
+    }
+
     return delta.hasDelta ? delta.text : undefined;
   }
 }
@@ -1341,7 +1493,10 @@ export class ContextPointerStore {
            AND forkable = 1
            AND provider_session_id IS NOT NULL
            AND kind IN ('episode', 'live_fork')
-         ORDER BY COALESCE(completed_at, last_touched_at, updated_at) DESC, updated_at DESC
+           AND state = 'completed'
+           AND completed_at IS NOT NULL
+           AND trust = 'owner_memory'
+         ORDER BY completed_at DESC, updated_at DESC
          LIMIT 1`,
       )
       .get(parentSessionId);
@@ -1373,7 +1528,9 @@ export class ContextPointerStore {
       .query<ContextPointerRow, (string | number)[]>(
         `SELECT * FROM context_pointers
          WHERE ${clauses.join(" AND ")}
-         ORDER BY last_touched_at DESC, updated_at DESC
+         ORDER BY CASE WHEN state IN ('active', 'waiting') THEN 0 ELSE 1 END,
+                  last_touched_at DESC,
+                  updated_at DESC
          LIMIT ?`,
       )
       .all(...params);
@@ -1389,14 +1546,15 @@ export class ContextPointerStore {
   touchPointer(pointerId: string, nowMs = Date.now()): ContextPointer | undefined {
     const trimmed = pointerId.trim();
     if (!trimmed) return undefined;
-    const nowIso = new Date(nowMs).toISOString();
+    const safeNowMs = Number.isFinite(nowMs) ? nowMs : Date.now();
+    const nowIso = new Date(safeNowMs).toISOString();
     const result = this.#database
       .query(
         `UPDATE context_pointers
-         SET last_touched_at = ?, updated_at = ?
+         SET last_touched_at = ?
          WHERE pointer_id = ?`,
       )
-      .run(nowIso, nowIso, trimmed);
+      .run(nowIso, trimmed);
     if (result.changes === 0) return undefined;
     return this.getPointer(trimmed);
   }
@@ -1414,9 +1572,34 @@ export class ContextPointerStore {
     return purgeContextPointers(this.#database, parentSessionId);
   }
 
+  #listAllPointersForSearch(
+    parentSessionId: string,
+    kinds?: readonly ContextPointerKind[],
+  ): ContextPointer[] {
+    const clauses = ["parent_session_id = ?"];
+    const params: string[] = [parentSessionId];
+    if (kinds && kinds.length > 0) {
+      clauses.push(`kind IN (${kinds.map(() => "?").join(", ")})`);
+      params.push(...kinds);
+    }
+    const rows = this.#database
+      .query<ContextPointerRow, string[]>(
+        `SELECT * FROM context_pointers
+         WHERE ${clauses.join(" AND ")}
+         ORDER BY last_touched_at DESC, updated_at DESC`,
+      )
+      .all(...params);
+    const results: ContextPointer[] = [];
+    for (const row of rows) {
+      const parsed = rowToContextPointer(row);
+      if (parsed) results.push(parsed);
+    }
+    return results;
+  }
+
   /**
    * Searches ALL pointers for `parentSessionId` in SQLite (including Faded ones by default)
-   * so historical context is never silently discarded.
+   * without row caps so historical context is never silently discarded.
    */
   searchPointers(
     parentSessionId: string,
@@ -1429,10 +1612,7 @@ export class ContextPointerStore {
     const limit = Math.max(1, Math.min(25, Math.floor(options.limit ?? 8)));
     const nowMs = options.nowMs ?? Date.now();
 
-    const candidates = this.listPointers(parentSessionId, {
-      kinds: options.kinds,
-      limit: 500,
-    });
+    const candidates = this.#listAllPointersForSearch(parentSessionId, options.kinds);
 
     const foldedQuery = foldPointerSearchText(trimmedQuery);
     const tokens = tokenizePointerSearchText(trimmedQuery);
@@ -1480,22 +1660,35 @@ export class ContextPointerStore {
           score += 3;
           matchedFields.add("summary");
         }
+      } else if (foldedQuery.length === 2 || foldedQuery.length === 3) {
+        if (topicsFolded.some((t) => t === foldedQuery)) {
+          score += 5;
+          matchedFields.add("topics");
+        }
       }
 
       for (const token of tokens) {
-        if (titleFolded.includes(token)) {
+        const matchesField = (field: string): boolean =>
+          token.length >= 3 ? field.includes(token) : containsWordBoundaryToken(field, token);
+        if (matchesField(titleFolded)) {
           score += 3;
           matchedFields.add("title");
         }
-        if (topicsFolded.some((t) => t === token || (token.length >= 4 && t.includes(token)))) {
+        if (
+          topicsFolded.some(
+            (t) =>
+              t === token ||
+              (token.length >= 4 ? t.includes(token) : containsWordBoundaryToken(t, token)),
+          )
+        ) {
           score += 3.5;
           matchedFields.add("topics");
         }
-        if (loopsFolded.some((l) => l.includes(token))) {
+        if (loopsFolded.some(matchesField)) {
           score += 2.5;
           matchedFields.add("openLoops");
         }
-        if (summaryFolded.includes(token)) {
+        if (matchesField(summaryFolded)) {
           score += 1.5;
           matchedFields.add("summary");
         }

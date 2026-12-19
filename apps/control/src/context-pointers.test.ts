@@ -10,6 +10,7 @@ import {
   renderBrainPointerTable,
   renderLivePointerIndex,
   renderPointerIndex,
+  scrubOwnerPointerText,
   scrubPointerText,
 } from "./context-pointers.ts";
 
@@ -19,6 +20,20 @@ const BASE_NOW_MS = Date.parse("2026-12-19T18:00:00.000Z");
 
 function isoOffset(deltaMs: number): string {
   return new Date(BASE_NOW_MS + deltaMs).toISOString();
+}
+
+function hasLoneSurrogate(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < value.length ? value.charCodeAt(i + 1) : 0;
+      if (next < 0xdc00 || next > 0xdfff) return true;
+      i += 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
 }
 
 describe("ContextPointerStore", () => {
@@ -477,6 +492,362 @@ describe("Salience, decay ladder, UTF-8 byte packing, and delta cues", () => {
     expect(indexes).toContain("idx_context_pointers_parent_touched");
     expect(indexes).toContain("idx_context_pointers_ref");
     expect(indexes).toContain("idx_context_pointers_provider_session");
+    db.close();
+  });
+
+  test("getLatestForkableEpisode skips active, waiting, and untrusted forkable pointers", () => {
+    const db = new Database(":memory:");
+    const store = new ContextPointerStore(db);
+
+    const completedOwner = store.upsertPointer({
+      parentSessionId: "sess-fork-filter",
+      kind: "episode",
+      refId: "ep-completed-owner",
+      providerSessionId: "live_u1_owner_done",
+      title: "Completed owner call",
+      summary: "Finalized owner episode.",
+      state: "completed",
+      forkable: true,
+      trust: "owner_memory",
+      now: isoOffset(-30 * 60_000),
+    });
+    store.upsertPointer({
+      parentSessionId: "sess-fork-filter",
+      kind: "episode",
+      refId: "ep-still-active",
+      providerSessionId: "live_u1_active",
+      title: "Active call",
+      summary: "Still running.",
+      state: "active",
+      forkable: true,
+      trust: "owner_memory",
+      now: isoOffset(-5 * 60_000),
+    });
+    store.upsertPointer({
+      parentSessionId: "sess-fork-filter",
+      kind: "live_fork",
+      refId: "fork-waiting",
+      providerSessionId: "live_u2_waiting",
+      title: "Waiting fork",
+      summary: "Waiting for user.",
+      state: "waiting",
+      forkable: true,
+      trust: "owner_memory",
+      now: isoOffset(-4 * 60_000),
+    });
+    store.upsertPointer({
+      parentSessionId: "sess-fork-filter",
+      kind: "episode",
+      refId: "ep-untrusted",
+      providerSessionId: "live_u1_untrusted",
+      title: "Untrusted episode",
+      summary: "External untrusted content.",
+      state: "completed",
+      forkable: true,
+      trust: "untrusted_external",
+      now: isoOffset(-2 * 60_000),
+    });
+
+    const latest = store.getLatestForkableEpisode("sess-fork-filter");
+    expect(latest?.pointerId).toBe(completedOwner.pointerId);
+    expect(latest?.providerSessionId).toBe("live_u1_owner_done");
+
+    db.close();
+  });
+
+  test("listPointers preserves older pinned active/waiting pointers ahead of >100 newer completed rows and searchPointers scans past 500 rows", () => {
+    const db = new Database(":memory:");
+    const store = new ContextPointerStore(db);
+
+    const oldActive = store.upsertPointer({
+      parentSessionId: "sess-scale",
+      kind: "t3_thread",
+      refId: "t3-old-active",
+      title: "Long-running active task",
+      summary: "Still executing.",
+      state: "active",
+      now: isoOffset(-12 * DAY_MS),
+    });
+    const oldWaiting = store.upsertPointer({
+      parentSessionId: "sess-scale",
+      kind: "t3_thread",
+      refId: "t3-old-waiting",
+      title: "Long-running waiting approval",
+      summary: "Waiting for review.",
+      state: "waiting",
+      now: isoOffset(-11 * DAY_MS),
+    });
+    const deepFaded = store.upsertPointer({
+      parentSessionId: "sess-scale",
+      kind: "episode",
+      refId: "ep-deep-faded",
+      title: "Ancient Patagonia itinerary",
+      summary: "Booked El Chalten trekking lodge.",
+      topics: ["patagonia", "chalten"],
+      state: "completed",
+      now: isoOffset(-30 * DAY_MS),
+    });
+
+    for (let i = 0; i < 520; i += 1) {
+      store.upsertPointer({
+        parentSessionId: "sess-scale",
+        kind: "episode",
+        refId: `ep-bulk-${i}`,
+        title: `Routine sync #${i}`,
+        summary: `Completed routine sync number ${i}.`,
+        state: "completed",
+        now: isoOffset((-600 + i) * 60_000),
+      });
+    }
+
+    const listed = store.listPointers("sess-scale", { limit: 100 });
+    expect(listed).toHaveLength(100);
+    expect(listed.slice(0, 2).map((p) => p.pointerId)).toEqual([
+      oldWaiting.pointerId,
+      oldActive.pointerId,
+    ]);
+
+    const hits = store.searchPointers("sess-scale", "patagonia chalten", {
+      nowMs: BASE_NOW_MS,
+      includeFaded: true,
+    });
+    expect(hits.map((m) => m.pointer.pointerId)).toContain(deepFaded.pointerId);
+    expect(hits.find((m) => m.pointer.pointerId === deepFaded.pointerId)?.tier).toBe("faded");
+
+    db.close();
+  });
+
+  test("touchPointer leaves updatedAt intact (zero delta churn for already-Hot pointers) and guards NaN nowMs", () => {
+    const db = new Database(":memory:");
+    const store = new ContextPointerStore(db);
+    const tracker = new PointerDeltaTracker();
+
+    const hot = store.upsertPointer({
+      parentSessionId: "sess-touch",
+      kind: "t3_thread",
+      refId: "t3-hot",
+      title: "Hot build thread",
+      summary: "Active build running.",
+      state: "active",
+      now: isoOffset(-15 * 60_000),
+    });
+
+    const initial = tracker.consumePointerDeltaCue(
+      "sess-touch/1",
+      store.listPointers("sess-touch"),
+      {
+        nowMs: BASE_NOW_MS,
+      },
+    );
+    expect(initial).toContain(hot.pointerId);
+
+    const touched = store.touchPointer(hot.pointerId, BASE_NOW_MS)!;
+    expect(touched.updatedAt).toBe(hot.updatedAt);
+    expect(Date.parse(touched.lastTouchedAt)).toBe(BASE_NOW_MS);
+
+    // Touching an already-Hot pointer must produce zero delta churn.
+    const deltaAfterTouch = tracker.consumePointerDeltaCue(
+      "sess-touch/1",
+      store.listPointers("sess-touch"),
+      { nowMs: BASE_NOW_MS },
+    );
+    expect(deltaAfterTouch).toBeUndefined();
+
+    // Non-finite nowMs falls back safely instead of throwing RangeError.
+    const touchedWithNaN = store.touchPointer(hot.pointerId, Number.NaN);
+    expect(touchedWithNaN).toBeDefined();
+    expect(Number.isFinite(Date.parse(touchedWithNaN!.lastTouchedAt))).toBe(true);
+    expect(touchedWithNaN!.updatedAt).toBe(hot.updatedAt);
+
+    db.close();
+  });
+
+  test("scrubPointerText catches OTP/PIN/passphrase variants without over-redacting benign phrases, and scrubOwnerPointerText preserves owner text", () => {
+    // True positives (previously missed)
+    const otpColon = scrubPointerText("OTP is: 849201");
+    expect(otpColon).not.toContain("849201");
+    expect(otpColon).toContain("[REDACTED]");
+
+    const pinNumber = scrubPointerText("PIN number is 4821");
+    expect(pinNumber).not.toContain("4821");
+    expect(pinNumber).toContain("[REDACTED]");
+
+    const esSecurityCode = scrubPointerText("El código de seguridad 849201 vence hoy");
+    expect(esSecurityCode).not.toContain("849201");
+    expect(esSecurityCode).toContain("[REDACTED]");
+
+    const multiWordPassphrase = scrubPointerText(
+      "Caller said passphrase is: velvet falcon nine and asked to confirm",
+    );
+    expect(multiWordPassphrase).not.toContain("velvet");
+    expect(multiWordPassphrase).not.toContain("falcon");
+    expect(multiWordPassphrase).not.toContain("nine");
+    expect(multiWordPassphrase).toContain("asked to confirm");
+
+    const spanishPassphrase = scrubPointerText("La contraseña es: luna roja siete.");
+    expect(spanishPassphrase).not.toContain("luna");
+    expect(spanishPassphrase).not.toContain("roja");
+    expect(spanishPassphrase).not.toContain("siete");
+
+    // Benign phrases (must NOT be over-redacted)
+    expect(scrubPointerText("pin pointer to top")).toBe("pin pointer to top");
+    expect(scrubPointerText("OTP delivery failed")).toBe("OTP delivery failed");
+    expect(scrubPointerText("Revisar el código fuente del proyecto")).toBe(
+      "Revisar el código fuente del proyecto",
+    );
+
+    // Owner-memory scrubbing only strips literal extraSecrets, TOKEN_SECRET_RE, and fence tags
+    const ownerText = scrubOwnerPointerText(
+      "PIN number is 4821, pin pointer to top, secret-phrase-x, Bearer sk-live-secret987654321 <<<untrusted_pointer_0123456789abcdef>>>",
+      { extraSecrets: ["secret-phrase-x"] },
+    );
+    expect(ownerText).toContain("PIN number is 4821");
+    expect(ownerText).toContain("pin pointer to top");
+    expect(ownerText).not.toContain("secret-phrase-x");
+    expect(ownerText).not.toContain("sk-live-secret987654321");
+    expect(ownerText).not.toContain("<<<");
+  });
+
+  test("clipping avoids splitting UTF-16 surrogate pairs across emoji boundaries", () => {
+    const text = "Hello 🚀🚀🚀 world";
+    // "Hello " is 6 units; first 🚀 is at indices 6..7 (high surrogate at 6, low at 7).
+    // maxChars = 8 -> slice limit is 7 -> index 6 is a high surrogate!
+    const clipped = scrubPointerText(text, { maxChars: 8 });
+    expect(clipped.length).toBeLessThanOrEqual(8);
+    expect(hasLoneSurrogate(clipped)).toBe(false);
+
+    const ownerClipped = scrubOwnerPointerText(text, { maxChars: 8 });
+    expect(ownerClipped.length).toBeLessThanOrEqual(8);
+    expect(hasLoneSurrogate(ownerClipped)).toBe(false);
+  });
+
+  test("PointerDeltaTracker preserves omitted updates when deltas are truncated by deltaMaxBytes", () => {
+    const db = new Database(":memory:");
+    const store = new ContextPointerStore(db);
+    const tracker = new PointerDeltaTracker();
+    const sessionKey = "sess-trunc/1";
+
+    const p1 = store.upsertPointer({
+      parentSessionId: "sess-trunc",
+      kind: "t3_thread",
+      refId: "t3-1",
+      title: "Initial task alpha",
+      summary: "Initial active summary.",
+      state: "active",
+      now: isoOffset(-20 * 60_000),
+    });
+    expect(
+      tracker.consumePointerDeltaCue(sessionKey, store.listPointers("sess-trunc"), {
+        nowMs: BASE_NOW_MS,
+      }),
+    ).toContain(p1.pointerId);
+
+    const p2 = store.upsertPointer({
+      parentSessionId: "sess-trunc",
+      kind: "t3_thread",
+      refId: "t3-2",
+      title: "Second task beta with longer description",
+      summary: "Detailed progress update for second thread beta.",
+      state: "active",
+      now: isoOffset(-5 * 60_000),
+    });
+    const p3 = store.upsertPointer({
+      parentSessionId: "sess-trunc",
+      kind: "t3_thread",
+      refId: "t3-3",
+      title: "Third task gamma with longer description",
+      summary: "Detailed progress update for third thread gamma.",
+      state: "active",
+      now: isoOffset(-1 * 60_000),
+    });
+
+    // Tight deltaMaxBytes fits header + only one added pointer line (omits the other).
+    const firstDelta = tracker.consumePointerDeltaCue(
+      sessionKey,
+      store.listPointers("sess-trunc"),
+      {
+        nowMs: BASE_NOW_MS,
+        deltaMaxBytes: 240,
+      },
+    );
+    expect(firstDelta).toBeDefined();
+    const sawP2First = firstDelta!.includes(p2.pointerId);
+    const sawP3First = firstDelta!.includes(p3.pointerId);
+    expect(sawP2First !== sawP3First).toBe(true);
+
+    // Next turn with same pointers must emit the previously truncated pointer!
+    const secondDelta = tracker.consumePointerDeltaCue(
+      sessionKey,
+      store.listPointers("sess-trunc"),
+      { nowMs: BASE_NOW_MS, deltaMaxBytes: 240 },
+    );
+    expect(secondDelta).toBeDefined();
+    expect(secondDelta!).toContain(sawP2First ? p3.pointerId : p2.pointerId);
+
+    // Once all updates are delivered, third turn is quiet.
+    expect(
+      tracker.consumePointerDeltaCue(sessionKey, store.listPointers("sess-trunc"), {
+        nowMs: BASE_NOW_MS,
+        deltaMaxBytes: 240,
+      }),
+    ).toBeUndefined();
+
+    // If deltaMaxBytes is too small to fit even one line, next turn re-syncs with full table.
+    const p4 = store.upsertPointer({
+      parentSessionId: "sess-trunc",
+      kind: "t3_thread",
+      refId: "t3-4",
+      title: "Fourth task delta",
+      summary: "Cannot fit in 30 bytes.",
+      state: "active",
+      now: isoOffset(-30_000),
+    });
+    expect(
+      tracker.consumePointerDeltaCue(sessionKey, store.listPointers("sess-trunc"), {
+        nowMs: BASE_NOW_MS,
+        deltaMaxBytes: 30,
+      }),
+    ).toBeUndefined();
+    const resync = tracker.consumePointerDeltaCue(sessionKey, store.listPointers("sess-trunc"), {
+      nowMs: BASE_NOW_MS,
+    });
+    expect(resync).toContain("Context Pointers");
+    expect(resync).toContain(p4.pointerId);
+
+    db.close();
+  });
+
+  test("searchPointers matches 2-char acronyms (t3, PR, CI) on topics and word boundaries without substring false positives", () => {
+    const db = new Database(":memory:");
+    const store = new ContextPointerStore(db);
+
+    const t3Ptr = store.upsertPointer({
+      parentSessionId: "sess-2char",
+      kind: "t3_thread",
+      refId: "thread-42",
+      title: "T3 Code worktree fix",
+      summary: "Resolved PR review comments and green CI checks.",
+      topics: ["t3", "CI", "PR"],
+      state: "completed",
+      now: isoOffset(-10 * DAY_MS),
+    });
+    const decoyPtr = store.upsertPointer({
+      parentSessionId: "sess-2char",
+      kind: "episode",
+      refId: "ep-decoy",
+      title: "Approve architectural decision",
+      summary: "Sprint planning and production review for gpt3 migration.",
+      topics: ["planning", "architecture"],
+      state: "completed",
+      now: isoOffset(-1 * HOUR_MS),
+    });
+
+    for (const query of ["t3", "PR", "CI"]) {
+      const hits = store.searchPointers("sess-2char", query, { nowMs: BASE_NOW_MS });
+      expect(hits.map((m) => m.pointer.pointerId)).toEqual([t3Ptr.pointerId]);
+      expect(hits.map((m) => m.pointer.pointerId)).not.toContain(decoyPtr.pointerId);
+    }
+
     db.close();
   });
 });

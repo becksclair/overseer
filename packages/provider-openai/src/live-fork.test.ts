@@ -241,6 +241,12 @@ describe("OpenAiLiveForkClient", () => {
         errorMessage: "Session was created with store=false and is not forkable",
       }),
     ).toBe("unsupported");
+    expect(classifyLiveForkFailure({ status: 401, errorMessage: "Invalid API key" })).toBe(
+      "unsupported",
+    );
+    expect(classifyLiveForkFailure({ status: 401, errorMessage: "Token expired" })).toBe(
+      "unsupported",
+    );
     expect(classifyLiveForkFailure({ status: 501, errorMessage: "Not implemented" })).toBe(
       "unsupported",
     );
@@ -250,6 +256,9 @@ describe("OpenAiLiveForkClient", () => {
     expect(classifyLiveForkFailure({ status: 503, errorMessage: "Upstream unavailable" })).toBe(
       "transient_http",
     );
+    expect(
+      classifyLiveForkFailure({ status: 503, errorMessage: "Upstream lease expired temporarily" }),
+    ).toBe("transient_http");
     expect(classifyLiveForkFailure({ kind: "invalid_response" })).toBe("invalid_response");
 
     const cases: Array<{ status: number; body: string; expected: LiveForkFallbackReason }> = [
@@ -301,6 +310,35 @@ describe("OpenAiLiveForkClient", () => {
       if (!res.ok) {
         expect(res.fallbackReason).toBe(c.expected);
       }
+    }
+  });
+
+  test("maps abort during response body parsing to code aborted and fallbackReason transient_http", async () => {
+    const controller = new AbortController();
+    const fakeResponse = {
+      status: 201,
+      json: async () => {
+        controller.abort();
+        throw new DOMException("The operation was aborted.", "AbortError");
+      },
+    } as unknown as Response;
+
+    const client = new OpenAiLiveForkClient({
+      apiKey: "sk-live-test-abort-body-123456",
+      fetch: async () => fakeResponse,
+    });
+
+    const result = await client.tryForkSession({
+      sourceProviderSessionId: "live_u1_source123",
+      sdp: SAMPLE_OFFER_SDP,
+      signal: controller.signal,
+    });
+
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.error.code).toBe("aborted");
+      expect(result.fallbackReason).toBe("transient_http");
+      expect(result.retryable).toBe(false);
     }
   });
 });
@@ -406,5 +444,51 @@ describe("shouldAllowDropRecoveryFork & evaluateDropRecoveryFork", () => {
         storeEnabled: true,
       }),
     ).toEqual({ allow: false, reason: "missing_closed_timestamp" });
+
+    for (const badClosedAt of [0, -1_000, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(
+        evaluateDropRecoveryFork({
+          sourceProviderSessionId: "live_u1_abc123",
+          closedAtMs: badClosedAt,
+          nowMs,
+          chainDepth: 0,
+          storeEnabled: true,
+        }),
+      ).toEqual({ allow: false, reason: "missing_closed_timestamp" });
+      expect(
+        shouldAllowDropRecoveryFork({
+          sourceProviderSessionId: "live_u1_abc123",
+          closedAtMs: badClosedAt,
+          nowMs,
+          chainDepth: 0,
+          storeEnabled: true,
+        }),
+      ).toBe(false);
+    }
+
+    for (const badNow of [Number.NaN, 0, -500, Number.POSITIVE_INFINITY]) {
+      expect(
+        evaluateDropRecoveryFork({
+          sourceProviderSessionId: "live_u1_abc123",
+          closedAtMs: nowMs - 60_000,
+          nowMs: badNow,
+          chainDepth: 0,
+          storeEnabled: true,
+        }),
+      ).toEqual({ allow: false, reason: "window_expired" });
+    }
+
+    for (const badMaxAge of [Number.NaN, -1, Number.POSITIVE_INFINITY]) {
+      expect(
+        evaluateDropRecoveryFork({
+          sourceProviderSessionId: "live_u1_abc123",
+          closedAtMs: nowMs - 60_000,
+          nowMs,
+          maxAgeMs: badMaxAge,
+          chainDepth: 0,
+          storeEnabled: true,
+        }),
+      ).toEqual({ allow: false, reason: "window_expired" });
+    }
   });
 });
