@@ -6386,7 +6386,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   ...(effectiveOwnerBriefingBlock
                     ? { ownerBriefingBlock: effectiveOwnerBriefingBlock }
                     : {}),
-                  ...(effectiveOwnerBriefingCovers?.length
+                  ...(!attached.briefingDeltaTruncated && effectiveOwnerBriefingCovers?.length
                     ? { ownerBriefingCovers: [...effectiveOwnerBriefingCovers] }
                     : {}),
                   privateStartup,

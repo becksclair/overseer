@@ -2319,7 +2319,6 @@ export class OpenAiLiveGateway {
         ? await untilAborted(input.finishBriefing(), signal)
         : undefined;
       signal.throwIfAborted();
-      if (briefing?.coveredAreas) call.ownerBriefingCovers = briefing.coveredAreas;
       if (!call.connected || call.closed) throw new Error("Live call closed during startup");
       if (this.calls.has(input.voiceSessionId)) {
         throw new Error("voice session already has an active call");
@@ -2410,6 +2409,19 @@ export class OpenAiLiveGateway {
         }
       }
 
+      const briefingDeltaTruncated = delta.truncated || briefingDeltaSent < delta.events.length;
+      if (briefingDeltaTruncated && delta.requiredPrefix) {
+        // Packing trims whitespace at chunk boundaries, including splits inside long words.
+        const sent = deliveredThinkingTexts.join("").replace(/\s/g, "");
+        if (!sent.startsWith(delta.requiredPrefix.replace(/\s/g, ""))) {
+          throw new Error("Instant Connect failed to deliver essential tasks or recent dialogue");
+        }
+      }
+      if (call.closed || !call.connected || this.calls.get(input.voiceSessionId) !== call) {
+        throw new Error("Live call closed during context delivery");
+      }
+      if (briefingDeltaTruncated) delete call.ownerBriefingCovers;
+      else if (briefing?.coveredAreas) call.ownerBriefingCovers = briefing.coveredAreas;
       releaseBufferedMessages?.();
 
       return {
@@ -2417,7 +2429,7 @@ export class OpenAiLiveGateway {
         sidebandUrl,
         personaInstructionsSent,
         briefingDeltaSent,
-        briefingDeltaTruncated: delta.truncated || briefingDeltaSent < delta.events.length,
+        briefingDeltaTruncated,
         deliveredThinkingTexts,
       };
     } catch (error) {

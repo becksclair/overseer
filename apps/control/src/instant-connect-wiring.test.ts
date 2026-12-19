@@ -1841,7 +1841,7 @@ describe("Control daemon Instant Connect wiring", () => {
       owner: "desktop",
       clientId: "desktop-main-b",
     });
-    for (let i = 0; i < 6; i += 1) {
+    for (let i = 0; i < 4; i += 1) {
       ledger.appendEvent("desktop-partial-fp", desktopB.epoch, {
         eventId: crypto.randomUUID(),
         source: "openai",
