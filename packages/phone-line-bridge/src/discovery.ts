@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { lookup as dnsLookup } from "node:dns/promises";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { VOCALIS_DEFAULT_PORT } from "./protocol.ts";
@@ -238,7 +239,8 @@ export function parseAvahiBrowseOutput(
     const port = Number(portStr);
     if (!Number.isInteger(port) || port < 1 || port > 65535) continue;
     const txt = parseTxtRecords(txtRaw);
-    if (txt.device_id !== deviceId) continue;
+    const advertisedDeviceId = txt.device_id ?? txt.id;
+    if (advertisedDeviceId !== deviceId) continue;
     return {
       deviceId,
       ipv4: address,
@@ -286,7 +288,7 @@ export function parseDnsSdLookupOutput(stdout: string): {
       }
       continue;
     }
-    if (line.includes("device_id=") || line.includes("fp=")) {
+    if (line.includes("device_id=") || /\bid=/.test(line) || line.includes("fp=")) {
       Object.assign(txt, parseTxtRecords(line));
     }
   }
@@ -369,6 +371,50 @@ function collectCommandOutput(
   });
 }
 
+export async function lookupIpv4WithBudget(
+  host: string,
+  timeoutMs: number,
+  signal?: AbortSignal,
+  lookupFn: (hostname: string, options: { family: 4 }) => Promise<{ address: string }> = dnsLookup,
+): Promise<string | undefined> {
+  if (signal?.aborted) {
+    throw new Error("Vocalis discovery aborted");
+  }
+  if (timeoutMs <= 0) return undefined;
+
+  return await new Promise<string | undefined>((resolve, reject) => {
+    let settled = false;
+    const finish = (err?: Error, value?: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      if (err) reject(err);
+      else resolve(value);
+    };
+    const onAbort = () => finish(new Error("Vocalis discovery aborted"));
+    signal?.addEventListener("abort", onAbort, { once: true });
+    const timer = setTimeout(() => finish(undefined, undefined), timeoutMs);
+    timer.unref?.();
+
+    lookupFn(host, { family: 4 })
+      .then((resolved) => {
+        if (
+          isValidIpv4(resolved.address) &&
+          resolved.address !== "0.0.0.0" &&
+          resolved.address !== "255.255.255.255"
+        ) {
+          finish(undefined, resolved.address);
+        } else {
+          finish(undefined, undefined);
+        }
+      })
+      .catch(() => {
+        finish(undefined, undefined);
+      });
+  });
+}
+
 export type SystemMdnsDiscoveryOptions = {
   platform?: NodeJS.Platform;
   timeoutMs?: number;
@@ -407,10 +453,13 @@ export function createSystemMdnsDiscoveryAdapter(
             ["-L", instance, "_skyphone._tcp", "local."],
             Math.min(remaining(), 1_500),
             signal,
-            (out) => out.includes("can be reached at") && out.includes("device_id="),
+            (out) =>
+              out.includes("can be reached at") &&
+              (out.includes("device_id=") || /\bid=/.test(out)),
           );
           const lookup = parseDnsSdLookupOutput(lookupOut);
-          if (!lookup || lookup.txt.device_id !== deviceId) continue;
+          const advertisedDeviceId = lookup?.txt.device_id ?? lookup?.txt.id;
+          if (!lookup || advertisedDeviceId !== deviceId) continue;
           const addrOut = await collectCommandOutput(
             "dns-sd",
             ["-G", "v4", lookup.host],
@@ -418,7 +467,13 @@ export function createSystemMdnsDiscoveryAdapter(
             signal,
             (out) => parseDnsSdAddressOutput(out) !== undefined,
           );
-          const ipv4 = parseDnsSdAddressOutput(addrOut);
+          let ipv4 = parseDnsSdAddressOutput(addrOut);
+          if (!ipv4) {
+            const fallbackBudgetMs = deadline - Date.now();
+            if (fallbackBudgetMs > 0) {
+              ipv4 = await lookupIpv4WithBudget(lookup.host, fallbackBudgetMs, signal);
+            }
+          }
           if (!ipv4) continue;
           return {
             deviceId,
