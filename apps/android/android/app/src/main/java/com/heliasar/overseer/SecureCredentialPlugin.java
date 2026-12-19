@@ -2399,7 +2399,7 @@ public class SecureCredentialPlugin extends Plugin {
         closeControl();
         io.shutdown(); // allow the fenced provider DELETE to finish after the WebView is gone
         instantConnectIo.shutdown(); // allow pending warm ticket revocation / latency telemetry to finish
-        phoneSettingsIo.shutdownNow();
+        phoneSettingsIo.shutdown(); // drain saves queued behind inbox eligibility reads
         reminderIo.shutdownNow();
         pluginIo.shutdownNow();
         if (current == this) current = null;
