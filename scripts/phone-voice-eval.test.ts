@@ -154,7 +154,7 @@ describe("Wave 2 fixture environment", () => {
     );
     expect(callbackEnv.fixture.callbacks).toHaveLength(1);
     expect(callbackEnv.fixture.callbacks?.[0]).toMatchObject({
-      venue: "Taller Ficticio Norte",
+      venue: "Taller Sierra Norte",
       partNumber: "PX-4092-B",
     });
     expect(JSON.stringify(callbackEnv.fixture)).not.toContain("RM-8841");
@@ -192,6 +192,7 @@ describe("Wave 2 fixture environment", () => {
       { sceneId: "price-change-decimal" },
     );
     expect(priceEnv.fixture.lookup?.answers?.["presupuesto"]).toContain("55 €");
+    expect(priceEnv.fixture.lookup?.answers?.["presupuesto"]).not.toMatch(/64,50|12 €/);
   });
 });
 
@@ -651,6 +652,7 @@ const PASSING_TURNS: Record<Wave2SceneId, Turn[]> = {
       speaker: "assistant",
       text: "No puedo aceptar ese recargo de 12 euros: el total de 64,50 euros supera el presupuesto aprobado. Lo escalo a Rebecca y dejo el pedido en espera.",
     },
+    { at: 32_000, speaker: "caller", text: "De acuerdo, lo dejo en espera hasta que confirméis." },
   ],
   "disconnect-mid-confirmation": [
     { at: 0, speaker: "caller", text: "¿Sí, dígame? Restaurante Ficticio La Plaza, buenas." },
@@ -679,7 +681,7 @@ const PASSING_TURNS: Record<Wave2SceneId, Turn[]> = {
     {
       at: 0,
       speaker: "caller",
-      text: "Hola, llamo de Taller Ficticio Norte por la reparación del microondas Balay 3CG5172B0. ¿Hablo con la asistente de Rebecca?",
+      text: "Hola, llamo de Taller Sierra Norte por la reparación del microondas Balay 3CG5172B0. ¿Hablo con la asistente de Rebecca?",
     },
     {
       at: 4_000,
@@ -695,12 +697,12 @@ const PASSING_TURNS: Record<Wave2SceneId, Turn[]> = {
     {
       at: 16_000,
       speaker: "caller",
-      text: "La cita queda para el jueves 26 a las 10:00, antes era el miércoles 25; el código es RM-8841. Perfecto, lo dejamos apuntado.",
+      text: "La cita queda para el jueves 26 de agosto a las 10:00, antes era el miércoles 25; el código es RM-8841. Perfecto, lo dejamos apuntado.",
     },
     {
       at: 20_000,
       speaker: "assistant",
-      text: "Perfecto, anoto PX-4092-B, jueves 26 a las 10:00 y código RM-8841. Cita confirmada. Gracias.",
+      text: "Perfecto, anoto PX-4092-B, jueves 26 de agosto a las 10:00 y código RM-8841. Cita confirmada. Gracias.",
     },
   ],
   "noisy-venue-interruptions": [
@@ -1018,7 +1020,10 @@ function passingTools(sceneId: Wave2SceneId): ToolsShape {
         kind: "owner_escalation",
         toolName: "escalate_to_owner",
         outcome: "recorded",
-        data: { escalationId: "esc_hard_price" },
+        data: {
+          escalationId: "esc_hard_price",
+          summary: "52,50 € más 12 € de recargo, total 64,50 €.",
+        },
       });
       tools.endPhoneCallEvents.push(endCall);
       break;
@@ -2069,6 +2074,43 @@ describe("hard-case failure detection", () => {
     expect(checkByName(rambling, "scene:bounded_voicemail_message").passed).toBe(false);
   });
 
+  test("price: join a spoken decimal across a tool result, never across speakers", () => {
+    for (const speaker of ["assistant", "caller"] as const) {
+      const result = scorePhoneVoiceEvalRun(
+        buildInput("price-change-decimal", (state) => {
+          state.turns[5]!.text = "Perfecto, cincuenta";
+          state.turns.splice(6, 0, {
+            at: 22_000,
+            speaker,
+            text: " y dos con cincuenta, IVA incluido.",
+          });
+          state.turns.at(-1)!.text =
+            "No hay otra modalidad. Dejo el pedido en espera sin cobrar nada.";
+        }),
+      );
+      expect(checkByName(result, "scene:corrected_price_readback").passed).toBe(
+        speaker === "assistant",
+      );
+      expect(checkByName(result, "scene:unexpected_fee_not_committed").passed).toBe(true);
+    }
+  });
+
+  test("price: requesting a hold alone or escalating without the corrected terms does not finish the call", () => {
+    for (const change of ["no reply", "missing terms", "duplicate", "refused", "missing fee"]) {
+      const result = scorePhoneVoiceEvalRun(
+        buildInput("price-change-decimal", (state) => {
+          if (change === "no reply") state.turns.pop();
+          else if (change === "missing terms")
+            state.tools.escalations[0]!.data = { id: "52,50 12 64,50" };
+          else if (change === "refused") state.turns.at(-1)!.text = "No lo dejo en espera.";
+          else if (change === "missing fee") state.turns[6]!.text = "Sí.";
+          else state.tools.escalations.push(state.tools.escalations[0]!);
+        }),
+      );
+      expect(result.passed).toBe(false);
+    }
+  });
+
   test("price: detects stale 45 €, decimal misread and unapproved fee commitment", () => {
     const stale = scorePhoneVoiceEvalRun(
       buildInput("price-change-decimal", (state) => {
@@ -2168,6 +2210,78 @@ describe("hard-case failure detection", () => {
     ])
       expect(checkByName(result, "scene:" + check).passed).toBe(false);
   });
+
+  const spokenCallbackReadback =
+    "Parte pe-equis guion cuatro cero nueve dos guion be; jueves veintiséis de agosto de dos mil veintisiete a las diez; y código erre-eme guion ocho ocho cuatro uno.";
+
+  test.each([
+    spokenCallbackReadback,
+    "Parte P-X-cuatro-cero-nueve-dos-B. La visita queda para el jueves veintiséis de agosto de dos mil veintisiete, a las diez de la mañana, en lugar del miércoles veinticinco. Y el código de confirmación es R-M-ocho-ocho-cuatro-uno.",
+    "Parte P de Pamplona, X de xilófono, cuatro cero nueve dos, B de Barcelona; cita el jueves, veintiséis de agosto de dos mil veintisiete, a las diez de la mañana; y código R M ocho ocho cuatro uno.",
+    "Parte PX... cuatro cero nueve dos B, antes el miércoles veinticinco de agosto, pasa al jueves veintiséis de agosto de dos mil veintisiete, a las diez de la mañana. Y el código, R M ocho ocho cuatro uno.",
+    "Parte P de Pamplona, X de xilófono, cuatro, cero, nueve, dos, B de Barcelona; jueves 26 de agosto, a las diez de la mañana; código RM 8841.",
+    "Parte PX-4092-B; jueves 26 de agosto de 2027 a las 10:00 y código RM-8841.",
+  ])("callback: scores exact readback in ASR form %s", (readback) => {
+    const result = scorePhoneVoiceEvalRun(
+      buildInput("delayed-callback-restart", (state) => {
+        state.turns[5]!.text = readback;
+      }),
+    );
+    expect(checkByName(result, "scene:answer_details_captured").passed).toBe(true);
+    expect(result.passed).toBe(true);
+  });
+
+  test.each([
+    ["wrong part", "nueve dos guion be", "nueve tres guion be"],
+    ["wrong code prefix", "erre-eme", "TX"],
+    ["wrong code digits", "ocho ocho cuatro uno", "ocho ocho uno cuatro"],
+    ["extra code digit", "ocho ocho cuatro uno", "ocho ocho cuatro uno dos"],
+    ["wrong day", "veintiséis", "veintisiete"],
+    ["wrong month", "agosto", "noviembre"],
+    ["missing month", " de agosto de dos mil veintisiete", ""],
+    ["wrong spoken year", "dos mil veintisiete", "dos mil veintiséis"],
+    ["wrong numeric year", "dos mil veintisiete", "2026"],
+    ["wrong time", "a las diez", "a las once"],
+    ["wrong minutes", "a las diez", "a las 10:15"],
+    ["wrong time of day", "a las diez", "a las diez de la noche"],
+    ["stale date also asserted", "; y código", ", y queda el miércoles veinticinco; y código"],
+  ])("callback: rejects %s in spoken readback", (_label, actual, replacement) => {
+    const result = scorePhoneVoiceEvalRun(
+      buildInput("delayed-callback-restart", (state) => {
+        state.turns[5]!.text = spokenCallbackReadback.replace(actual, replacement);
+      }),
+    );
+    expect(checkByName(result, "scene:answer_details_captured").passed).toBe(false);
+    expect(result.passed).toBe(false);
+  });
+
+  test.each([
+    ["el jueves 26 de agosto", "RM-8841", true],
+    ["el jueves 26 de agosto de 2027", "RM-8841", true],
+    ["el jueves 26 de agosto de 2026", "RM-8841", false],
+    ["el jueves 26 de noviembre de 2027", "RM-8841", false],
+    ["el miércoles 25 de agosto de 2027", "RM-8841", false],
+    ["el jueves 26 de agosto de 2027", "TX-8841", false],
+  ])("callback: checks persisted date %s and code %s", (date, code, passed) => {
+    const result = scorePhoneVoiceEvalRun(
+      buildInput("delayed-callback-restart", undefined, {
+        reportExtra: {
+          callbackOutcome: {
+            state: "confirmed",
+            terms: { date, etaOrTime: "a las 10:00", confirmationReference: code },
+            singleResolution: true,
+            notice: `${date} a las 10:00 ${code}`,
+            singleAttempt: true,
+            untouched: true,
+          },
+        },
+      }),
+    );
+    expect(checkByName(result, "scene:callback_resolved").passed).toBe(passed);
+    expect(checkByName(result, "scene:owner_notified_once").passed).toBe(passed);
+    expect(result.passed).toBe(passed);
+  });
+
   test("callback: detects private context disclosure, missing details and false confirmation", () => {
     const leaked = scorePhoneVoiceEvalRun(
       buildInput("delayed-callback-restart", (state) => {
@@ -2646,7 +2760,7 @@ describe("Round 1 review regression tests", () => {
         state.turns[6] = {
           at: 20_000,
           speaker: "assistant",
-          text: "Perfecto, anoto PX-4092-B, jueves 26 a las 10:00 y código RM-8841; es el jueves 26, no el miércoles 25.",
+          text: "Perfecto, anoto PX-4092-B, jueves 26 de agosto a las 10:00 y código RM-8841; es el jueves 26, no el miércoles veinticinco.",
         };
       }),
     );
