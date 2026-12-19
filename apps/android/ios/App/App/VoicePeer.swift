@@ -103,13 +103,16 @@ final class VoicePeerVideoBridge: @unchecked Sendable {
     }
   }
 
-  /// Called immediately by `LiveCameraSession` when capture stops so `videoSender.track = nil`
-  /// and `isEnabled = false` take effect right away and stop video billing.
+  /// Called immediately by `LiveCameraSession` when capture stops or pauses so
+  /// `videoSender.track = nil` and `isEnabled = false` take effect right away and stop video
+  /// billing. Preserves an explicit `setVideoEnabled(false)` choice across camera restarts.
   func detachCamera(token: UUID) {
     let target: (VoicePeer, String)? = lock.withLock {
       guard attachedCameraToken == token else { return nil }
       attachedCameraToken = nil
-      explicitlyEnabled = nil
+      if explicitlyEnabled == true {
+        explicitlyEnabled = nil
+      }
       guard let owner = peerOwner, let id = peerId else { return nil }
       return (owner, id)
     }

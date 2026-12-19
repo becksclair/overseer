@@ -221,6 +221,11 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
           if !self.isClosed() { onReady() }
         }
       } catch {
+        if !self.captureSession.isRunning {
+          self.stateLock.withLock {
+            VoicePeerVideoBridge.shared.detachCamera(token: self.videoSessionToken)
+          }
+        }
         let message = (error as? DeviceError)?.message ?? error.localizedDescription
         DispatchQueue.main.async {
           self.callbacks.onError("Unable to open camera: \(message)")
@@ -307,6 +312,11 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
           DispatchQueue.main.async { completion(.success(resolvedFacing)) }
         }
       } catch {
+        if !self.captureSession.isRunning {
+          self.stateLock.withLock {
+            VoicePeerVideoBridge.shared.detachCamera(token: self.videoSessionToken)
+          }
+        }
         let message = (error as? DeviceError)?.message ?? error.localizedDescription
         if let completion {
           DispatchQueue.main.async { completion(.failure(error)) }
@@ -860,6 +870,7 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
         self.desiredFacingDuringBurst = nil
         self.activeBurst = burst
         self.bindGeneration += 1
+        VoicePeerVideoBridge.shared.detachCamera(token: self.videoSessionToken)
         return true
       }
       guard shouldRun else {
@@ -969,7 +980,11 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
               self.desiredFacingDuringBurst = nil
               let completions = self.pendingSwitchCompletions
               self.pendingSwitchCompletions.removeAll()
-              return (self.closed || self.terminalCallbackSent, completions)
+              let isClosedNow = self.closed || self.terminalCallbackSent
+              if !isClosedNow {
+                VoicePeerVideoBridge.shared.attachCamera(token: self.videoSessionToken)
+              }
+              return (isClosedNow, completions)
             }
             releaseSuppressionOnMain()
             if closedDuringResume {
