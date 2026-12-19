@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import {
   DEFAULT_MOTION_STABLE_DEG_PER_SEC,
+  MAX_SPATIAL_ANCHORS,
+  MAX_SPATIAL_PLANES,
   angularTurnDeg,
   compassCardinal,
   describeTurnBetween,
@@ -131,5 +133,197 @@ describe("parseFramePose", () => {
     );
     expect(parseFramePose({ angularVelDegPerSec: -1 }).ok).toBe(false);
     expect(parseFramePose({ pitchDeg: 120 }).ok).toBe(false);
+  });
+
+  test("keeps legacy payloads backward-compatible with AR fields omitted", () => {
+    const result = parseFramePose({ facing: "user", headingDeg: 15 });
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.pose).toEqual({ facing: "user", headingDeg: 15 });
+      expect(result.pose.world).toBeUndefined();
+      expect(result.pose.planes).toBeUndefined();
+      expect(result.pose.anchors).toBeUndefined();
+      expect(result.pose.depth).toBeUndefined();
+    }
+  });
+
+  test("parses AR world pose with quaternion or normalized euler rotation", () => {
+    const quat = parseFramePose({
+      world: {
+        frame: "world",
+        positionM: { x: 1.5, y: 2.25, z: -3.5 },
+        rotation: { x: 0, y: 0, z: 0, w: 1 },
+        tracking: "normal",
+        source: "arkit-world",
+        timestampMs: 1200,
+        confidence: 0.92,
+      },
+    });
+    expect(quat.ok).toBe(true);
+    if (quat.ok) {
+      expect(quat.pose.world?.source).toBe("arkit-world");
+      expect(quat.pose.world?.rotation).toEqual({ x: 0, y: 0, z: 0, w: 1 });
+      expect(quat.pose.world?.confidence).toBe(0.92);
+    }
+
+    const euler = parseFramePose({
+      world: {
+        frame: "enu",
+        positionM: { x: 0, y: 1.6, z: 0 },
+        rotation: { headingDeg: -10, pitchDeg: 5, rollDeg: 270 },
+        tracking: "limited",
+        source: "arcore-geospatial",
+      },
+    });
+    expect(euler.ok).toBe(true);
+    if (euler.ok) {
+      const rotation = euler.pose.world?.rotation;
+      expect(rotation).toHaveProperty("headingDeg", 350);
+      expect(rotation).toHaveProperty("pitchDeg", 5);
+      expect(rotation).toHaveProperty("rollDeg", -90);
+    }
+  });
+
+  test("parses planes, anchors (with sanitized labels), and depth summaries", () => {
+    const result = parseFramePose({
+      world: {
+        frame: "anchor",
+        positionM: { x: 0, y: 0, z: 0 },
+        tracking: "normal",
+        source: "vps",
+      },
+      planes: [
+        {
+          id: " floor-1 ",
+          type: "horizontal",
+          positionM: { x: 0, y: -1.2, z: 0 },
+          rotation: { x: 0, y: 0, z: 0, w: 1 },
+          halfExtentsM: { x: 2.5, z: 3.0 },
+          tracking: "normal",
+          updatedAtMs: 1000,
+        },
+      ],
+      anchors: [
+        {
+          id: "desk",
+          label: "  Bex's\tdesk\u0007 ",
+          positionM: { x: 1, y: 0.75, z: -2 },
+          tracking: "limited",
+          updatedAtMs: 1001,
+        },
+      ],
+      depth: { available: true, nearM: 0.4, farM: 8.5, confidence: 0.8 },
+    });
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.pose.planes?.[0]?.id).toBe("floor-1");
+      expect(result.pose.planes?.[0]?.type).toBe("horizontal");
+      expect(result.pose.anchors?.[0]?.label).toBe("Bex's desk");
+      expect(result.pose.anchors?.[0]?.positionM).toEqual({ x: 1, y: 0.75, z: -2 });
+      expect(result.pose.depth).toEqual({
+        available: true,
+        nearM: 0.4,
+        farM: 8.5,
+        confidence: 0.8,
+      });
+    }
+  });
+
+  test("rejects non-finite AR numbers, invalid ranges, blank labels, and oversized arrays", () => {
+    expect(
+      parseFramePose({
+        world: {
+          frame: "world",
+          positionM: { x: Number.NaN, y: 0, z: 0 },
+          tracking: "normal",
+          source: "gps",
+        },
+      }).ok,
+    ).toBe(false);
+    expect(
+      parseFramePose({
+        world: {
+          frame: "world",
+          positionM: { x: 0, y: Number.POSITIVE_INFINITY, z: 0 },
+          tracking: "normal",
+          source: "gps",
+        },
+      }).ok,
+    ).toBe(false);
+    expect(
+      parseFramePose({
+        world: {
+          frame: "world",
+          positionM: { x: 0, y: 0, z: 0 },
+          rotation: { x: 0, y: 0, z: 0, w: Number.NaN },
+          tracking: "normal",
+          source: "gps",
+        },
+      }).ok,
+    ).toBe(false);
+    expect(
+      parseFramePose({
+        world: {
+          frame: "world",
+          positionM: { x: 0, y: 0, z: 0 },
+          tracking: "normal",
+          source: "gps",
+          confidence: 1.1,
+        },
+      }).ok,
+    ).toBe(false);
+    expect(
+      parseFramePose({
+        world: {
+          frame: "moon",
+          positionM: { x: 0, y: 0, z: 0 },
+          tracking: "normal",
+          source: "gps",
+        },
+      }).ok,
+    ).toBe(false);
+    expect(
+      parseFramePose({
+        anchors: [
+          { id: "a", label: " \u0007\t ", positionM: { x: 0, y: 0, z: 0 }, tracking: "normal" },
+        ],
+      }).ok,
+    ).toBe(false);
+    expect(parseFramePose({ depth: { available: true, nearM: -1 } }).ok).toBe(false);
+
+    const tooManyPlanes = Array.from({ length: MAX_SPATIAL_PLANES + 1 }, (_, index) => ({
+      id: `p${index}`,
+      type: "horizontal" as const,
+      positionM: { x: 0, y: 0, z: 0 },
+      tracking: "normal" as const,
+    }));
+    expect(parseFramePose({ planes: tooManyPlanes }).ok).toBe(false);
+
+    const tooManyAnchors = Array.from({ length: MAX_SPATIAL_ANCHORS + 1 }, (_, index) => ({
+      id: `a${index}`,
+      positionM: { x: 0, y: 0, z: 0 },
+      tracking: "normal" as const,
+    }));
+    expect(parseFramePose({ anchors: tooManyAnchors }).ok).toBe(false);
+  });
+
+  test("accepts arrays at the exact spatial bounds", () => {
+    const planes = Array.from({ length: MAX_SPATIAL_PLANES }, (_, index) => ({
+      id: `p${index}`,
+      type: "vertical" as const,
+      positionM: { x: 0, y: 0, z: 0 },
+      tracking: "normal" as const,
+    }));
+    const anchors = Array.from({ length: MAX_SPATIAL_ANCHORS }, (_, index) => ({
+      id: `a${index}`,
+      positionM: { x: 0, y: 0, z: 0 },
+      tracking: "normal" as const,
+    }));
+    const result = parseFramePose({ planes, anchors });
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.pose.planes).toHaveLength(MAX_SPATIAL_PLANES);
+      expect(result.pose.anchors).toHaveLength(MAX_SPATIAL_ANCHORS);
+    }
   });
 });

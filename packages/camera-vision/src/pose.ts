@@ -3,6 +3,65 @@ import { z } from "zod";
 export type CameraFacing = "user" | "environment";
 export type PoseLocationSource = "gps" | "vps";
 export type TrackingState = "normal" | "limited" | "none";
+export type SpatialPoseSource = "gps" | "vps" | "arcore-geospatial" | "arkit-world" | "imu";
+export type PoseCoordinateFrame = "enu" | "ecef" | "world" | "anchor";
+
+export interface Vec3 {
+  x: number;
+  y: number;
+  z: number;
+}
+
+export interface Quat {
+  x: number;
+  y: number;
+  z: number;
+  w: number;
+}
+
+export interface EulerRotation {
+  headingDeg: number;
+  pitchDeg: number;
+  rollDeg: number;
+}
+
+export interface FrameWorldPose {
+  frame: PoseCoordinateFrame;
+  positionM: Vec3;
+  rotation?: Quat | EulerRotation;
+  tracking: TrackingState;
+  source: SpatialPoseSource;
+  timestampMs?: number;
+  /** Confidence in `[0, 1]`, when reported by the spatial provider. */
+  confidence?: number;
+}
+
+export interface SpatialPlane {
+  id: string;
+  type: "horizontal" | "vertical" | "other";
+  positionM: Vec3;
+  rotation?: Quat;
+  halfExtentsM?: { x: number; z: number };
+  tracking: TrackingState;
+  updatedAtMs?: number;
+}
+
+export interface SpatialAnchor {
+  id: string;
+  /** Short sanitized scene label (never raw landmarks or personal guesses). */
+  label?: string;
+  positionM: Vec3;
+  rotation?: Quat;
+  tracking: TrackingState;
+  updatedAtMs?: number;
+}
+
+export interface FrameDepthSummary {
+  available: boolean;
+  nearM?: number;
+  farM?: number;
+  confidence?: number;
+}
 
 export interface FramePoseLocation {
   latitude: number;
@@ -37,8 +96,9 @@ export interface FrameRelativePosition {
  *   (`> 0` top of the captured image tilted clockwise relative to upright gravity).
  * - `angularVelDegPerSec`: non-negative rotational motion magnitude in degrees per second.
  *
- * Privacy: `location` and pose streams stay in memory only; never log raw coordinates or
- * persist them to diagnostics, transcripts, or memory stores.
+ * Privacy: `location`, spatial world poses, planes, anchors, depth summaries and pose streams
+ * stay in memory only; never log raw coordinates or persist them to diagnostics, transcripts,
+ * or memory stores.
  */
 export interface FramePose {
   facing?: CameraFacing;
@@ -48,6 +108,10 @@ export interface FramePose {
   angularVelDegPerSec?: number;
   location?: FramePoseLocation;
   relativePosition?: FrameRelativePosition;
+  world?: FrameWorldPose;
+  planes?: readonly SpatialPlane[];
+  anchors?: readonly SpatialAnchor[];
+  depth?: FrameDepthSummary;
 }
 
 /** Default IMU rotational-speed cutoff above which a frame is likely motion-blurred. */
@@ -79,6 +143,33 @@ export type CompassDirection = (typeof COMPASS_DIRECTIONS)[number];
 
 const finite = z.number().finite();
 
+export const MAX_SPATIAL_PLANES = 32;
+export const MAX_SPATIAL_ANCHORS = 32;
+const MAX_ANCHOR_LABEL_CHARS = 64;
+
+const SpatialPoseSourceSchema = z.enum(["gps", "vps", "arcore-geospatial", "arkit-world", "imu"]);
+const PoseCoordinateFrameSchema = z.enum(["enu", "ecef", "world", "anchor"]);
+const TrackingStateSchema = z.enum(["normal", "limited", "none"]);
+
+export const Vec3Schema = z.object({
+  x: finite,
+  y: finite,
+  z: finite,
+});
+
+export const QuatSchema = z.object({
+  x: finite,
+  y: finite,
+  z: finite,
+  w: finite,
+});
+
+export const EulerRotationSchema = z.object({
+  headingDeg: finite.min(-360).max(720),
+  pitchDeg: finite.min(-90).max(90),
+  rollDeg: finite.min(-360).max(720),
+});
+
 export const FramePoseLocationSchema = z.object({
   latitude: finite.min(-90).max(90),
   longitude: finite.min(-180).max(180),
@@ -93,7 +184,70 @@ export const FrameRelativePositionSchema = z.object({
   x: finite,
   y: finite,
   z: finite,
-  tracking: z.enum(["normal", "limited", "none"]),
+  tracking: TrackingStateSchema,
+});
+
+function sanitizeBoundedText(value: string): string {
+  let cleaned = "";
+  for (const char of value) {
+    const code = char.codePointAt(0) ?? 0;
+    const isControl = code <= 0x1f || code === 0x7f;
+    cleaned += isControl ? " " : char;
+  }
+  return cleaned.replace(/\s+/gu, " ").trim();
+}
+
+const boundedId = z
+  .string()
+  .max(256)
+  .transform(sanitizeBoundedText)
+  .pipe(z.string().min(1).max(64));
+
+const boundedLabel = z
+  .string()
+  .max(256)
+  .transform(sanitizeBoundedText)
+  .pipe(z.string().min(1).max(MAX_ANCHOR_LABEL_CHARS));
+
+export const FrameWorldPoseSchema = z.object({
+  frame: PoseCoordinateFrameSchema,
+  positionM: Vec3Schema,
+  rotation: z.union([QuatSchema, EulerRotationSchema]).optional(),
+  tracking: TrackingStateSchema,
+  source: SpatialPoseSourceSchema,
+  timestampMs: finite.min(0).optional(),
+  confidence: finite.min(0).max(1).optional(),
+});
+
+export const SpatialPlaneSchema = z.object({
+  id: boundedId,
+  type: z.enum(["horizontal", "vertical", "other"]),
+  positionM: Vec3Schema,
+  rotation: QuatSchema.optional(),
+  halfExtentsM: z
+    .object({
+      x: finite.min(0),
+      z: finite.min(0),
+    })
+    .optional(),
+  tracking: TrackingStateSchema,
+  updatedAtMs: finite.min(0).optional(),
+});
+
+export const SpatialAnchorSchema = z.object({
+  id: boundedId,
+  label: boundedLabel.optional(),
+  positionM: Vec3Schema,
+  rotation: QuatSchema.optional(),
+  tracking: TrackingStateSchema,
+  updatedAtMs: finite.min(0).optional(),
+});
+
+export const FrameDepthSummarySchema = z.object({
+  available: z.boolean(),
+  nearM: finite.min(0).max(10_000).optional(),
+  farM: finite.min(0).max(10_000).optional(),
+  confidence: finite.min(0).max(1).optional(),
 });
 
 export const FramePoseSchema = z.object({
@@ -104,7 +258,27 @@ export const FramePoseSchema = z.object({
   angularVelDegPerSec: finite.min(0).max(3_600).optional(),
   location: FramePoseLocationSchema.optional(),
   relativePosition: FrameRelativePositionSchema.optional(),
+  world: FrameWorldPoseSchema.optional(),
+  planes: z.array(SpatialPlaneSchema).max(MAX_SPATIAL_PLANES).optional(),
+  anchors: z.array(SpatialAnchorSchema).max(MAX_SPATIAL_ANCHORS).optional(),
+  depth: FrameDepthSummarySchema.optional(),
 });
+
+/** Wraps any finite angle in degrees into `(-180, 180]`. Returns `NaN` for non-finite input. */
+function normalizeRollDeg(deg: number): number {
+  if (!Number.isFinite(deg)) return Number.NaN;
+  const wrapped = ((((deg + 180) % 360) + 360) % 360) - 180;
+  const result = wrapped === -180 ? 180 : wrapped;
+  return Object.is(result, -0) ? 0 : result;
+}
+
+function normalizeEulerRotation(rotation: EulerRotation): EulerRotation {
+  return {
+    headingDeg: normalizeHeadingDeg(rotation.headingDeg),
+    pitchDeg: rotation.pitchDeg,
+    rollDeg: normalizeRollDeg(rotation.rollDeg),
+  };
+}
 
 /** Validates and normalizes an untrusted wire pose payload. */
 export function parseFramePose(
@@ -113,6 +287,10 @@ export function parseFramePose(
   const parsed = FramePoseSchema.safeParse(input);
   if (!parsed.success) return { ok: false, reason: "Invalid camera pose payload" };
   const data = parsed.data;
+  const world =
+    data.world && data.world.rotation && "headingDeg" in data.world.rotation
+      ? { ...data.world, rotation: normalizeEulerRotation(data.world.rotation) }
+      : data.world;
   return {
     ok: true,
     pose: {
@@ -120,6 +298,7 @@ export function parseFramePose(
       ...(data.headingDeg !== undefined
         ? { headingDeg: normalizeHeadingDeg(data.headingDeg) }
         : {}),
+      ...(world !== undefined ? { world } : {}),
     },
   };
 }
