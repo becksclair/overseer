@@ -1,0 +1,346 @@
+import { describe, expect, test } from "bun:test";
+import {
+  buildOpenAiLiveSessionConfig,
+  OpenAiLiveGateway,
+  type FunctionCall,
+  type LiveStandbyChange,
+  type LiveTurn,
+} from "./index.ts";
+
+class FakeSidebandSocket {
+  readonly sent: Record<string, unknown>[] = [];
+  closed = false;
+  readonly #handlers = new Map<string, Set<(...args: any[]) => void>>();
+  readonly #autoEvent?: "open" | "close";
+  #autoEmitted = false;
+
+  constructor(autoEvent: "open" | "close" = "open") {
+    this.#autoEvent = autoEvent;
+  }
+
+  on(event: string, callback: (...args: any[]) => void): void {
+    let set = this.#handlers.get(event);
+    if (!set) {
+      set = new Set();
+      this.#handlers.set(event, set);
+    }
+    set.add(callback);
+    if (!this.#autoEmitted && event === this.#autoEvent) {
+      this.#autoEmitted = true;
+      queueMicrotask(() => this.emit(event));
+    }
+  }
+
+  emit(event: string, ...args: any[]): void {
+    for (const handler of this.#handlers.get(event) ?? []) {
+      handler(...args);
+    }
+  }
+
+  send(data: string): void {
+    this.sent.push(JSON.parse(data) as Record<string, unknown>);
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.emit("close");
+  }
+}
+
+const basePersona = {
+  effectiveLiveInstructions: "Be concise and warm.",
+  voice: "marin",
+  assistantName: "Kate",
+};
+
+describe("OpenAiLiveGateway.attachInstantConnectCall", () => {
+  test("attaches sideband via buildInstantConnectSidebandUrl, emits briefing delta, and runs full event lifecycle", async () => {
+    const attachedUrls: string[] = [];
+    const attachedHeaders: Array<Record<string, string> | undefined> = [];
+    const sockets: FakeSidebandSocket[] = [];
+    const functionCalls: FunctionCall[] = [];
+    const standbyChanges: LiveStandbyChange[] = [];
+    const turns: LiveTurn[] = [];
+    const compactions: Array<{ before: number; after: number }> = [];
+
+    const gateway = new OpenAiLiveGateway({
+      apiKey: "sk-live-test-key",
+      baseUrl: "https://live.example.test",
+      timing: {
+        userTurnGapMs: 20,
+        delegatedTurnGapMs: 20,
+        assistantTurnGapMs: 20,
+        missedDelegationMs: 20,
+      },
+      audioControlFlags: { serverMuteEnabled: true, reflectedAudioEnabled: true },
+      classify: async () => "delegate",
+      onFunctionCall(call) {
+        functionCalls.push(call);
+      },
+      onStandby(change) {
+        standbyChanges.push(change);
+      },
+      onTurn(turn) {
+        turns.push(turn);
+      },
+      onContextCompacted(compaction) {
+        compactions.push({ before: compaction.before, after: compaction.after });
+      },
+      socketFactory: async (url, options) => {
+        attachedUrls.push(url);
+        attachedHeaders.push(options?.headers);
+        const socket = new FakeSidebandSocket("open");
+        sockets.push(socket);
+        return socket;
+      },
+    });
+
+    try {
+      const result = await gateway.attachInstantConnectCall({
+        voiceSessionId: "session-ic-1",
+        providerSessionId: "sess_ic_live_001",
+        speechEagerness: "medium",
+        supportsAnalysisSwap: true,
+        persona: basePersona,
+        warmedBriefing: "Calendar:\n- 10:00 Standup",
+        currentBriefing: "Calendar:\n- 10:00 Standup\n- 11:30 Architecture review",
+        briefingDeltaOptions: {
+          header: "Updates since connection was prepared:",
+          eventIdFactory: (index) => `delta_${index}`,
+        },
+      });
+
+      expect(result.providerSessionId).toBe("sess_ic_live_001");
+      expect(result.sidebandUrl).toBe(
+        "wss://live.example.test/v1/live/sessions/sess_ic_live_001/attach",
+      );
+      expect(result.briefingDeltaSent).toBe(1);
+      expect(result.briefingDeltaTruncated).toBe(false);
+      expect(attachedUrls).toEqual([
+        "wss://live.example.test/v1/live/sessions/sess_ic_live_001/attach",
+      ]);
+      expect(attachedHeaders[0]?.Authorization).toBe("Bearer sk-live-test-key");
+      expect(
+        gateway.isCallActive({
+          voiceSessionId: "session-ic-1",
+          providerSessionId: "sess_ic_live_001",
+        }),
+      ).toBe(true);
+
+      const socket = sockets[0]!;
+      expect(socket.sent).toEqual([
+        {
+          type: "session.thinking.append",
+          event_id: "delta_0",
+          delegation_id: null,
+          content: "Updates since connection was prepared:\n- 11:30 Architecture review",
+        },
+      ]);
+
+      // Verify server mute control works on attached call.
+      const muteSnap = gateway.setInputAudioMuted("session-ic-1", true);
+      expect(muteSnap?.desiredMuted).toBe(true);
+      const muteEvent = socket.sent.find((event) => event.type === "session.input_audio.mute");
+      expect(muteEvent).toBeDefined();
+      socket.emit("message", {
+        data: JSON.stringify({
+          type: "session.input_audio.muted",
+          client_event_id: muteEvent?.event_id,
+        }),
+      });
+      expect(gateway.inputAudioMuteState("session-ic-1")?.confirmedMuted).toBe(true);
+
+      // Verify standby lifecycle.
+      socket.emit("message", {
+        data: JSON.stringify({ type: "session.paused", event_id: "ev_pause" }),
+      });
+      expect(standbyChanges).toHaveLength(1);
+      expect(standbyChanges[0]?.standby).toBe(true);
+      socket.emit("message", {
+        data: JSON.stringify({ type: "session.resumed", event_id: "ev_resume" }),
+      });
+      expect(standbyChanges).toHaveLength(2);
+      expect(standbyChanges[1]?.standby).toBe(false);
+
+      // Verify compaction detection.
+      socket.emit("message", {
+        data: JSON.stringify({
+          type: "session.usage.updated",
+          event_id: "ev_u1",
+          context_window: { usage_ratio: 0.92 },
+        }),
+      });
+      socket.emit("message", {
+        data: JSON.stringify({
+          type: "session.usage.updated",
+          event_id: "ev_u2",
+          context_window: { usage_ratio: 0.15 },
+        }),
+      });
+      expect(compactions).toHaveLength(1);
+
+      // Verify reflected audio tap observes output PCM.
+      socket.emit("message", {
+        data: JSON.stringify({
+          type: "session.output_audio.delta",
+          delta: Buffer.alloc(64, 1).toString("base64"),
+        }),
+      });
+      expect(gateway.reflectedAudioStats("session-ic-1")?.outputChunks).toBe(1);
+
+      // Verify delegation lifecycle.
+      socket.emit("message", {
+        data: JSON.stringify({
+          type: "session.input_transcript.delta",
+          event_id: "ev_t1",
+          delta: "Check the build status",
+          start_ms: 100,
+          end_ms: 500,
+        }),
+      });
+      socket.emit("message", {
+        data: JSON.stringify({
+          type: "session.delegation.created",
+          event_id: "ev_d1",
+          delegation: { id: "del_1" },
+        }),
+      });
+      await Bun.sleep(60);
+      expect(turns.some((turn) => turn.role === "user")).toBe(true);
+      expect(functionCalls.some((call) => call.providerCallId === "del_1")).toBe(true);
+
+      gateway.closeCall("session-ic-1");
+      expect(
+        gateway.isCallActive({
+          voiceSessionId: "session-ic-1",
+          providerSessionId: "sess_ic_live_001",
+        }),
+      ).toBe(false);
+    } finally {
+      gateway.closeAll();
+    }
+  });
+
+  test("sends zero briefing delta events when warmed and current briefings match", async () => {
+    const sockets: FakeSidebandSocket[] = [];
+    const gateway = new OpenAiLiveGateway({
+      apiKey: "sk-live-test-key",
+      onFunctionCall() {},
+      socketFactory: async () => {
+        const socket = new FakeSidebandSocket("open");
+        sockets.push(socket);
+        return socket;
+      },
+    });
+    try {
+      const result = await gateway.attachInstantConnectCall({
+        voiceSessionId: "session-ic-2",
+        providerSessionId: "sess_ic_live_002",
+        persona: basePersona,
+        warmedBriefing: "Same briefing line",
+        currentBriefing: "Same briefing line",
+      });
+      expect(result.briefingDeltaSent).toBe(0);
+      expect(sockets[0]!.sent).toHaveLength(0);
+    } finally {
+      gateway.closeAll();
+    }
+  });
+
+  test("guards against invalid providerSessionId, duplicate voiceSessionId, and duplicate providerSessionId", async () => {
+    const gateway = new OpenAiLiveGateway({
+      apiKey: "sk-live-test-key",
+      onFunctionCall() {},
+      socketFactory: async () => new FakeSidebandSocket("open"),
+    });
+
+    try {
+      await expect(
+        gateway.attachInstantConnectCall({
+          voiceSessionId: "session-bad",
+          providerSessionId: "",
+          persona: basePersona,
+        }),
+      ).rejects.toThrow("Invalid provider session ID");
+
+      await expect(
+        gateway.attachInstantConnectCall({
+          voiceSessionId: "session-bad",
+          providerSessionId: "../etc/passwd",
+          persona: basePersona,
+        }),
+      ).rejects.toThrow("Invalid provider session ID");
+
+      await gateway.attachInstantConnectCall({
+        voiceSessionId: "session-a",
+        providerSessionId: "sess_shared_1",
+        persona: basePersona,
+      });
+
+      // Duplicate activation for same voiceSessionId.
+      await expect(
+        gateway.attachInstantConnectCall({
+          voiceSessionId: "session-a",
+          providerSessionId: "sess_other_2",
+          persona: basePersona,
+        }),
+      ).rejects.toThrow("voice session already has an active call");
+
+      // Duplicate activation for same providerSessionId on a different voiceSessionId.
+      await expect(
+        gateway.attachInstantConnectCall({
+          voiceSessionId: "session-b",
+          providerSessionId: "sess_shared_1",
+          persona: basePersona,
+        }),
+      ).rejects.toThrow("provider session is already attached");
+    } finally {
+      gateway.closeAll();
+    }
+  });
+
+  test("cleans up cleanly if sideband closes or aborts during attach", async () => {
+    const gateway = new OpenAiLiveGateway({
+      apiKey: "sk-live-test-key",
+      onFunctionCall() {},
+      socketFactory: async () => new FakeSidebandSocket("close"),
+    });
+    try {
+      await expect(
+        gateway.attachInstantConnectCall({
+          voiceSessionId: "session-fail",
+          providerSessionId: "sess_fail_1",
+          persona: basePersona,
+        }),
+      ).rejects.toThrow("sideband unavailable");
+      expect(
+        gateway.isCallActive({
+          voiceSessionId: "session-fail",
+          providerSessionId: "sess_fail_1",
+        }),
+      ).toBe(false);
+    } finally {
+      gateway.closeAll();
+    }
+  });
+
+  test("buildOpenAiLiveSessionConfig produces a valid gpt-live-1.2 session payload", () => {
+    const config = buildOpenAiLiveSessionConfig({
+      persona: basePersona,
+      speechEagerness: "high",
+      recordCall: true,
+      callDevice: { kind: "desktop", name: "MacBook" },
+      dialogue: [{ role: "user", text: "Hi Kate" }],
+      greetingHint: "Evening check-in.",
+    });
+    expect(config.model).toBe("gpt-live-1.2");
+    expect(config.speech_eagerness).toBe("high");
+    expect(config.store).toBe(true);
+    expect(config.delegation).toEqual({ type: "client" });
+    expect(config.wake_policy).toEqual({ type: "speech", vad_threshold: 0.5 });
+    expect(config.idle_timeout_s).toBe(12);
+    expect(config.instructions).toContain("Be concise and warm.");
+    expect(config.input?.length).toBeGreaterThanOrEqual(2);
+  });
+});

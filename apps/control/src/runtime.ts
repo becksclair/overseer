@@ -62,7 +62,14 @@ import { note } from "./diagnostic-note.ts";
 import { withToolDiagnostics } from "./diagnostic-tools.ts";
 import type { SkyDesktop } from "./sky-desktop.ts";
 import type { FinderScope } from "./finder-files.ts";
-import { AcknowledgementFailed, isOfferBackchannel } from "@overseer/provider-openai";
+import {
+  AcknowledgementFailed,
+  buildOpenAiLiveSessionConfig,
+  isOfferBackchannel,
+  type ComputeBriefingDeltaOptions,
+  type InstantConnectBriefingInput,
+} from "@overseer/provider-openai";
+import { CallConnectLatencyStore, type InstantConnectManager } from "./instant-connect-manager.ts";
 import type {
   AndroidScreenOffer,
   AnswerPicker,
@@ -86,6 +93,8 @@ import {
   GEMINI_CONTROL_LIMITS,
   REDACTED_PASSPHRASE_MARKER,
   type OPENAI_WEBRTC_DATA_CHANNEL_ID,
+  type CallConnectLatencySample,
+  type CallConnectSurface,
   type CommandEnvelope,
   type CoordinatorWorkerReport,
   type ContextSnapshot,
@@ -543,6 +552,8 @@ export type OperatorRuntimeOptions = Omit<
     reason?: string;
     timestamp: string;
   }) => void;
+  /** Optional OpenAI Instant Connect ticket manager for pre-warmed low-latency owner calls. */
+  instantConnect?: InstantConnectManager;
   openAiRealtime?: {
     createCall(input: {
       voiceSessionId: string;
@@ -577,6 +588,37 @@ export type OperatorRuntimeOptions = Omit<
       answerSdp: string;
       providerSessionId: string;
       replacedProviderSessionId?: string;
+    }>;
+    attachInstantConnectCall?(input: {
+      voiceSessionId: string;
+      providerSessionId: string;
+      sessionChannel?: SessionChannel;
+      speechEagerness?: OpenAiSpeechEagerness;
+      recordCalls?: boolean;
+      isMediaReconnect?: boolean;
+      supportsAnalysisSwap?: boolean;
+      callDevice?: CallDevice;
+      settings?: VoiceSettings;
+      persona: {
+        effectiveLiveInstructions: string;
+        voice: string;
+        assistantName?: string;
+        language?: VoiceLocale;
+      };
+      contextSnapshot?: ContextSnapshot;
+      ownerBriefingCovers?: readonly OwnerBriefingArea[];
+      allowCleanStartupCapture?: boolean;
+      onOrdinaryDialogue?: (exchange: OrdinaryDialogue) => void;
+      priorDialogueAgeMs?: number;
+      warmedBriefing?: InstantConnectBriefingInput;
+      currentBriefing?: InstantConnectBriefingInput;
+      briefingDeltaOptions?: ComputeBriefingDeltaOptions;
+      signal?: AbortSignal;
+    }): Promise<{
+      providerSessionId: string;
+      sidebandUrl: string;
+      briefingDeltaSent: number;
+      briefingDeltaTruncated: boolean;
     }>;
     waitUntilConnected(
       input: { voiceSessionId: string; providerSessionId: string },
@@ -1484,6 +1526,71 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     offerRevision?: number;
   };
   const openAiConnections = new Map<string, OpenAiConnection>();
+  const callConnectLatency = options.instantConnect?.latency ?? new CallConnectLatencyStore();
+  type WarmTicketMetadata = {
+    sessionId: string;
+    principalKey: string;
+    surface: CallConnectSurface;
+    dcid?: number;
+    voiceCallId?: string;
+    configFingerprint: string;
+    warmedBriefing?: string;
+    ownerBriefingCovers?: readonly OwnerBriefingArea[];
+    includedFingerprints: ReadonlySet<string>;
+    hasUntrustedExternal: boolean;
+    outputGainDb: number;
+    speechEagerness?: OpenAiSpeechEagerness;
+  };
+  const MAX_WARM_TICKET_METADATA = 256;
+  const warmTicketsById = new Map<string, WarmTicketMetadata>();
+  const clearWarmTicketsForSession = (sessionId: string) => {
+    for (const [ticketId, meta] of warmTicketsById) {
+      if (meta.sessionId === sessionId) warmTicketsById.delete(ticketId);
+    }
+  };
+  const recordWarmTicketMetadata = (ticketId: string, meta: WarmTicketMetadata) => {
+    clearWarmTicketsForSession(meta.sessionId);
+    warmTicketsById.delete(ticketId);
+    warmTicketsById.set(ticketId, meta);
+    while (warmTicketsById.size > MAX_WARM_TICKET_METADATA) {
+      const oldest = warmTicketsById.keys().next().value;
+      if (oldest === undefined) break;
+      warmTicketsById.delete(oldest);
+    }
+  };
+  const computeInstantConnectFingerprint = (input: {
+    sessionId: string;
+    persona: ReturnType<Ledger["personaSnapshot"]>;
+    settings: ReturnType<Ledger["sessionSettings"]>;
+    voice: string;
+    surface: CallConnectSurface;
+    dcid?: number;
+    desktopRules: boolean;
+  }): string => {
+    let cameraEnabled = false;
+    try {
+      cameraEnabled = ledger.cameraSettings().cameraEnabled;
+    } catch {
+      cameraEnabled = false;
+    }
+    return createHash("sha256")
+      .update(
+        JSON.stringify({
+          personaId: input.persona.id,
+          personaRevision: input.persona.revision,
+          personaRawLive: input.persona.raw.live,
+          desiredRevision: input.settings.desiredRevision,
+          voice: input.voice,
+          speechEagerness: input.settings.desired.realtime.speech_eagerness ?? "",
+          trustTier: sessionTrustTier(input.sessionId),
+          surface: input.surface,
+          dcid: input.dcid ?? null,
+          desktopRules: input.desktopRules,
+          cameraEnabled,
+        }),
+      )
+      .digest("hex");
+  };
   const callEpisodes = new CallEpisodeStore(ledger.database);
   const sharedSessionPlans = options.sessionPlans ?? new SessionPlanStore(ledger.database);
   const episodeRefinerAbort = new AbortController();
@@ -1863,6 +1970,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       attemptsUsed: upgradeEvent.attemptsUsed,
     });
     service.broadcastPhoneAuthStatus(sessionId, status);
+    clearWarmTicketsForSession(sessionId);
+    void options.instantConnect?.onPhoneAuthChanged([sessionId]).catch((error: unknown) => {
+      options.onError?.(error);
+    });
     try {
       options.onPhoneAuthEvent?.({ ...status, sessionId });
     } catch (error) {
@@ -1896,6 +2007,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       attemptsUsed: lockoutEvent.attemptsUsed,
     });
     service.broadcastPhoneAuthStatus(sessionId, status);
+    clearWarmTicketsForSession(sessionId);
+    void options.instantConnect?.onPhoneAuthChanged([sessionId]).catch((error: unknown) => {
+      options.onError?.(error);
+    });
     try {
       options.onPhoneAuthEvent?.({ ...status, sessionId });
     } catch (error) {
@@ -2507,6 +2622,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (connection) endOffer(connection);
     bookmarks.clear(sessionId);
     btwCoordinator?.cancelSession(sessionId);
+    clearWarmTicketsForSession(sessionId);
+    void options.instantConnect?.onSessionReset(sessionId).catch((error: unknown) => {
+      options.onError?.(error);
+    });
   };
 
   function startEventLoop(
@@ -2618,6 +2737,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       options.camera?.closeSession(sessionId);
       androidCallIntents.delete(sessionId);
       options.openAiRealtime?.closeCall(sessionId);
+      clearWarmTicketsForSession(sessionId);
+      void options.instantConnect?.onSessionReset(sessionId).catch((error: unknown) => {
+        options.onError?.(error);
+      });
       snapshots.clear(sessionId);
       bookmarks.clear(sessionId);
       closeQuietLane(sessionId);
@@ -5280,6 +5403,560 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       handleGeminiMessage: handleGeminiControl,
       createGeminiEphemeralToken: options.createGeminiEphemeralToken,
       geminiEnabled: options.geminiEnabled,
+      recordCallConnectLatency: (sample: CallConnectLatencySample) =>
+        callConnectLatency.record(sample),
+      getCallConnectLatency: (surface?: CallConnectSurface) => ({
+        sampleCount: callConnectLatency.size(surface),
+        bySurface: callConnectLatency.summarizeBySurface(),
+        comparison: callConnectLatency.compareBeforeAfter(surface),
+      }),
+      onSettingsChanged: async (affectedSessionIds?: readonly string[]) => {
+        if (!affectedSessionIds) {
+          warmTicketsById.clear();
+        } else {
+          for (const sessionId of affectedSessionIds) clearWarmTicketsForSession(sessionId);
+        }
+        await options.instantConnect?.onSettingsChanged(affectedSessionIds);
+      },
+      warmOpenAiConnection:
+        options.instantConnect && options.openAiRealtime
+          ? async ({
+              sessionId,
+              sdp,
+              dcid,
+              surface,
+              voiceCallId,
+              connectionEpoch,
+              principalKey,
+            }) => {
+              if (isPhoneCallSessionId(sessionId) || sessionTrustTier(sessionId) !== "owner") {
+                throw Object.assign(
+                  new Error("Instant Connect warmup is only available for owner sessions"),
+                  { status: 403, code: "forbidden" },
+                );
+              }
+              if (openAiConnections.has(sessionId) || creatingOpenAiCalls.has(sessionId)) {
+                throw Object.assign(new Error("Session already has an active OpenAI voice call"), {
+                  status: 409,
+                  code: "conflict",
+                });
+              }
+              if (connectionEpoch !== undefined) {
+                ledger.assertCurrentConnection(sessionId, "openai", connectionEpoch);
+              }
+              let settings: ReturnType<Ledger["sessionSettings"]>;
+              let persona: ReturnType<Ledger["personaSnapshot"]>;
+              try {
+                settings = ledger.sessionSettings(sessionId);
+                persona = ledger.personaSnapshot(sessionId);
+              } catch (error) {
+                throw Object.assign(
+                  new Error(error instanceof Error ? error.message : "Session not found"),
+                  { status: 404, code: "not_found" },
+                );
+              }
+              const dialogue: Array<{ role: "user" | "assistant"; text: string }> = [];
+              let newestSequence: number | undefined;
+              try {
+                const replay = ledger.replay(sessionId, 0);
+                for (const event of replay.events) {
+                  if (event.ingestionPolicy === "exclude") continue;
+                  if (event.type === "UserTurnFinal") {
+                    dialogue.push({ role: "user", text: event.payload.text });
+                    newestSequence = event.sequence;
+                  } else if (event.type === "AssistantTurnFinal") {
+                    dialogue.push({ role: "assistant", text: event.payload.text });
+                    newestSequence = event.sequence;
+                  }
+                }
+              } catch {
+                // Brand-new or unreadable replay stays empty; activate still captures full snapshot.
+              }
+              const recentDialogue = dialogue.slice(-12);
+              const newestAt =
+                newestSequence !== undefined
+                  ? Date.parse(ledger.eventCreatedAt(sessionId, newestSequence) ?? "")
+                  : Number.NaN;
+              const callDevice: CallDevice | undefined =
+                connectionEpoch !== undefined
+                  ? service.connectedCallDevice(sessionId, connectionEpoch)
+                  : surface === "watch"
+                    ? { kind: "watch" }
+                    : surface === "ios"
+                      ? { kind: "ipad" }
+                      : surface === "android"
+                        ? { kind: "phone" }
+                        : { kind: "desktop" };
+              const locale = personaLanguage(persona);
+              const contracts = personaContracts(locale);
+              const voice = resolvePersonaVoice(
+                persona,
+                "openai",
+                settings.desired.realtime.voice,
+                {
+                  fallbackToDefault: true,
+                },
+              );
+              const outputGainDb = resolvePersonaVoiceOutputGainDb(persona, "openai", voice);
+              const ownerBriefing =
+                options.liveContextEnabled !== false
+                  ? await ownerBriefingBuilder.prepareOwnerBriefing({
+                      sessionId,
+                      timeZone: callDevice?.timeZone,
+                      locale,
+                    })
+                  : undefined;
+              const desktopRules = false;
+              const ownerInstructionsBase = `${persona.raw.live}\n\n${contracts.openAiLiveCallRules}\n\n${contracts.spokenFarewellRule}\n\n${localDeviceContext(service.conversationDeviceContext(sessionId, undefined, callDevice), {}, locale)}`;
+              const effectiveLiveInstructions = ownerBriefing?.instructionsBlock
+                ? `${ownerInstructionsBase}\n\n${ownerBriefing.instructionsBlock}`
+                : ownerInstructionsBase;
+              const speechEagerness = settings.desired.realtime.speech_eagerness;
+              const sessionConfig = buildOpenAiLiveSessionConfig({
+                persona: {
+                  effectiveLiveInstructions,
+                  voice,
+                  assistantName: persona.id === "base" ? "Overseer" : persona.displayName,
+                  language: locale,
+                },
+                ...(speechEagerness ? { speechEagerness } : {}),
+                callDevice,
+                dialogue: recentDialogue,
+                ...(ownerBriefing?.greetingHint
+                  ? { greetingHint: ownerBriefing.greetingHint }
+                  : {}),
+                ...(Number.isFinite(newestAt)
+                  ? { priorDialogueAgeMs: Math.max(0, Date.now() - newestAt) }
+                  : {}),
+              });
+              const configFingerprint = computeInstantConnectFingerprint({
+                sessionId,
+                persona,
+                settings,
+                voice,
+                surface,
+                dcid,
+                desktopRules,
+              });
+              const ticket = await options.instantConnect!.warmSession({
+                sessionId,
+                surface,
+                sdp,
+                ...(dcid !== undefined ? { dcid } : {}),
+                session: sessionConfig as Record<string, unknown> & { model: string },
+                configFingerprint,
+                ...(ownerBriefing?.instructionsBlock
+                  ? { warmedBriefing: ownerBriefing.instructionsBlock }
+                  : {}),
+              });
+              recordWarmTicketMetadata(ticket.id, {
+                sessionId,
+                principalKey,
+                surface,
+                ...(ticket.dcid !== undefined ? { dcid: ticket.dcid } : {}),
+                ...(voiceCallId ? { voiceCallId } : {}),
+                configFingerprint,
+                ...(ownerBriefing?.instructionsBlock
+                  ? { warmedBriefing: ownerBriefing.instructionsBlock }
+                  : {}),
+                ...(ownerBriefing?.coveredAreas?.length
+                  ? { ownerBriefingCovers: [...ownerBriefing.coveredAreas] }
+                  : {}),
+                includedFingerprints: new Set(ownerBriefing?.includedFingerprints ?? []),
+                hasUntrustedExternal: Boolean(ownerBriefing?.hasUntrustedExternal),
+                outputGainDb,
+                ...(speechEagerness ? { speechEagerness } : {}),
+              });
+              return {
+                ticketId: ticket.id,
+                answerSdp: ticket.answerSdp,
+                expiresAtMs: ticket.expiresAtMs,
+                surface,
+                ...(ticket.dcid !== undefined ? { dcid: ticket.dcid } : {}),
+              };
+            }
+          : undefined,
+      revokeOpenAiConnection:
+        options.instantConnect && options.openAiRealtime
+          ? async ({ ticketId, principal }) => {
+              const meta = warmTicketsById.get(ticketId);
+              if (!meta) {
+                return { ticketId, revoked: false, alreadyGone: true };
+              }
+              if (principal.kind === "device") {
+                if (meta.principalKey !== `device:${principal.deviceId}`) {
+                  throw Object.assign(new Error("This ticket is unavailable"), {
+                    status: 403,
+                    code: "forbidden",
+                  });
+                }
+                ledger.assertSessionAuthorized(meta.sessionId, principal.deviceId);
+              }
+              warmTicketsById.delete(ticketId);
+              const current = options.instantConnect!.peek(meta.sessionId);
+              if (current?.ticketId === ticketId) {
+                await options.instantConnect!.invalidateSession(meta.sessionId, "manual");
+              }
+              return { ticketId, revoked: true };
+            }
+          : undefined,
+      activateOpenAiConnection:
+        options.instantConnect && options.openAiRealtime?.attachInstantConnectCall
+          ? async ({
+              sessionId,
+              connectionEpoch,
+              ticketId,
+              providerSessionId,
+              surface,
+              voiceCallId,
+              supportsAnalysisSwap,
+              toolContext,
+            }) => {
+              if (isPhoneCallSessionId(sessionId) || sessionTrustTier(sessionId) !== "owner") {
+                throw Object.assign(
+                  new Error("Instant Connect activation is only available for owner sessions"),
+                  { status: 403, code: "forbidden" },
+                );
+              }
+              const ownerEventId = latestSessionOwnerEventId(ledger.database, sessionId);
+              const assertOwner = () => {
+                ledger.assertCurrentConnection(sessionId, "openai", connectionEpoch);
+                const intent = androidCallIntents.get(sessionId);
+                if (!intent && !voiceCallId) return { connectionEpoch };
+                if (!intent || intent.voiceCallId !== voiceCallId || intent.ended)
+                  throw new Error("Android voice call is no longer current");
+                return intent;
+              };
+              const owner = assertOwner();
+              if (openAiConnections.has(sessionId) || creatingOpenAiCalls.has(sessionId)) {
+                throw Object.assign(
+                  new Error("Voice call is already active or starting for this session"),
+                  { status: 409, code: "conflict" },
+                );
+              }
+              const binding = ledger.operatorGeneration(sessionId);
+              if (!binding) {
+                throw new Error(`Voice session ${sessionId} has no active operator binding`);
+              }
+              const settings = ledger.sessionSettings(sessionId);
+              const persona = ledger.personaSnapshot(sessionId);
+              const locale = personaLanguage(persona);
+              const contracts = personaContracts(locale);
+              const voice = resolvePersonaVoice(
+                persona,
+                "openai",
+                settings.desired.realtime.voice,
+                {
+                  fallbackToDefault: true,
+                },
+              );
+              const resolvedOutputGainDb = resolvePersonaVoiceOutputGainDb(
+                persona,
+                "openai",
+                voice,
+              );
+
+              const peeked = options.instantConnect!.peek(sessionId);
+              const warmMeta = warmTicketsById.get(ticketId);
+              if (peeked && peeked.ticketId !== ticketId) {
+                warmTicketsById.delete(ticketId);
+                return {
+                  ok: false,
+                  connectMode: "instant_connect_fallback" as const,
+                  fallbackReason: "superseded",
+                  ticketId,
+                };
+              }
+              const expectedConfigFingerprint = computeInstantConnectFingerprint({
+                sessionId,
+                persona,
+                settings,
+                voice,
+                surface,
+                dcid: peeked?.dcid ?? warmMeta?.dcid,
+                desktopRules: false,
+              });
+              const consumed = options.instantConnect!.consumeTicket(sessionId, {
+                expectedSurface: surface,
+                expectedConfigFingerprint,
+              });
+              warmTicketsById.delete(ticketId);
+              if (!consumed.ok) {
+                return {
+                  ok: false,
+                  connectMode: "instant_connect_fallback" as const,
+                  fallbackReason: consumed.fallbackReason,
+                  ...(consumed.ticketId ? { ticketId: consumed.ticketId } : {}),
+                };
+              }
+
+              const snapshotRequest = {
+                snapshotId: `openai-instant:${crypto.randomUUID()}`,
+                voiceSessionId: sessionId,
+                connectionEpoch,
+                expectedThreadGeneration: binding.threadGeneration,
+                expectedContextEpoch: binding.contextEpoch,
+              };
+              const initialContext = ledger.captureContextSnapshot(snapshotRequest).snapshot;
+              const newestTurn = initialContext.dialogue[0];
+              const newestAt = newestTurn
+                ? Date.parse(ledger.eventCreatedAt(sessionId, newestTurn.sequence) ?? "")
+                : Number.NaN;
+              const intent = androidCallIntents.get(sessionId);
+              const callDevice = voiceCallId
+                ? intent?.callDevice
+                : service.connectedCallDevice(sessionId, connectionEpoch);
+              const drained = Promise.withResolvers<void>();
+              const creation: OpenAiCreation = {
+                owner,
+                ended: false,
+                abort: new AbortController(),
+                drained: drained.promise,
+              };
+              creatingOpenAiCalls.set(sessionId, creation);
+              try {
+                const prefetch = intent?.localityRequest;
+                const lookup =
+                  prefetch?.epoch === connectionEpoch
+                    ? prefetch
+                    : requestLocality(sessionId, connectionEpoch);
+                const surroundings: CallSurroundings = {};
+                const startupPendingMotion =
+                  intent?.connectionEpoch === connectionEpoch ? intent.pendingMotion : undefined;
+                if (lookup?.ready) {
+                  const location = localContextLocation(lookup.ready);
+                  if (location) {
+                    surroundings.location = location;
+                    if (options.backgroundChecksEnabled !== false)
+                      surroundings.weather = recentWeather(location);
+                  }
+                  if (lookup.ready.motion) surroundings.motion = lookup.ready.motion;
+                }
+                if (startupPendingMotion) {
+                  const existingObservedMs = surroundings.motion
+                    ? Date.parse(surroundings.motion.observedAt)
+                    : -Infinity;
+                  if (startupPendingMotion.observedAtMs >= existingObservedMs) {
+                    if (startupPendingMotion.motion) {
+                      surroundings.motion = startupPendingMotion.motion;
+                    } else {
+                      delete surroundings.motion;
+                      surroundings.motionClearedAtMs = startupPendingMotion.observedAtMs;
+                    }
+                  }
+                }
+                const capture =
+                  toolContext && !intent?.recovering
+                    ? options.hindsight?.beginLiveCapture(sessionId)
+                    : undefined;
+                const currentBriefing =
+                  options.liveContextEnabled !== false
+                    ? await ownerBriefingBuilder.prepareOwnerBriefing({
+                        sessionId,
+                        timeZone: callDevice?.timeZone,
+                        locale,
+                        signal: creation.abort.signal,
+                      })
+                    : undefined;
+                const effectiveOwnerBriefingBlock =
+                  currentBriefing?.instructionsBlock ?? consumed.warmedBriefing;
+                const effectiveOwnerBriefingCovers =
+                  currentBriefing?.coveredAreas ?? warmMeta?.ownerBriefingCovers;
+                const privateStartup = Boolean(
+                  surroundings.location ||
+                  currentBriefing?.hasUntrustedExternal ||
+                  warmMeta?.hasUntrustedExternal,
+                );
+                const ownerInstructionsBase = `${persona.raw.live}\n\n${contracts.openAiLiveCallRules}${desktopAccess?.mode(toolContext) ? `\n\n${contracts.openAiLiveDesktopRules}` : ""}\n\n${contracts.spokenFarewellRule}\n\n${localDeviceContext(service.conversationDeviceContext(sessionId, undefined, callDevice), surroundings, locale)}`;
+                const effectiveLiveInstructions = effectiveOwnerBriefingBlock
+                  ? `${ownerInstructionsBase}\n\n${effectiveOwnerBriefingBlock}`
+                  : ownerInstructionsBase;
+
+                let connection: OpenAiConnection;
+                let attached: {
+                  providerSessionId: string;
+                  sidebandUrl: string;
+                  briefingDeltaSent: number;
+                  briefingDeltaTruncated: boolean;
+                };
+                try {
+                  attached = await options.openAiRealtime!.attachInstantConnectCall!({
+                    ...(capture &&
+                      toolContext && {
+                        onOrdinaryDialogue({
+                          providerSessionId: sid,
+                          userStartMs,
+                          assistantStartMs,
+                        }) {
+                          if (
+                            closing ||
+                            sessionTrustTier(sessionId) !== "owner" ||
+                            !connection?.capture ||
+                            openAiConnections.get(sessionId) !== connection ||
+                            connection.providerSessionId !== sid ||
+                            !ownerEventId ||
+                            latestSessionOwnerEventId(ledger.database, sessionId) !==
+                              ownerEventId ||
+                            !service.ownsOpenAiCall(toolContext)
+                          )
+                            return;
+                          const ids = [voiceTurnId(sid, "user", userStartMs)];
+                          if (!privateStartup && assistantStartMs !== undefined)
+                            ids.push(voiceTurnId(sid, "assistant", assistantStartMs));
+                          connection.capture(ids);
+                        },
+                      }),
+                    signal: creation.abort.signal,
+                    voiceSessionId: sessionId,
+                    providerSessionId,
+                    sessionChannel: "standard",
+                    ...(settings.desired.realtime.speech_eagerness
+                      ? { speechEagerness: settings.desired.realtime.speech_eagerness }
+                      : {}),
+                    ...(callDevice ? { callDevice } : {}),
+                    ...(supportsAnalysisSwap ? { supportsAnalysisSwap: true } : {}),
+                    settings: settings.desired,
+                    persona: {
+                      effectiveLiveInstructions,
+                      assistantName: persona.id === "base" ? "Overseer" : persona.displayName,
+                      voice,
+                      language: locale,
+                    },
+                    contextSnapshot: initialContext,
+                    ...(effectiveOwnerBriefingCovers?.length
+                      ? { ownerBriefingCovers: effectiveOwnerBriefingCovers }
+                      : {}),
+                    ...(!privateStartup &&
+                    !initialContext.tasks.length &&
+                    !initialContext.dialogue.length
+                      ? { allowCleanStartupCapture: true }
+                      : {}),
+                    ...(Number.isFinite(newestAt)
+                      ? { priorDialogueAgeMs: Math.max(0, Date.now() - newestAt) }
+                      : {}),
+                    ...(consumed.warmedBriefing !== undefined
+                      ? { warmedBriefing: consumed.warmedBriefing }
+                      : {}),
+                    ...(currentBriefing?.instructionsBlock !== undefined
+                      ? { currentBriefing: currentBriefing.instructionsBlock }
+                      : {}),
+                    briefingDeltaOptions: {
+                      header: "Updates since connection was prepared:",
+                    },
+                  });
+                } catch (error) {
+                  if (creation.abort.signal.aborted || creation.ended) {
+                    throw error;
+                  }
+                  return {
+                    ok: false,
+                    connectMode: "instant_connect_fallback" as const,
+                    fallbackReason: "sideband_attach_failed",
+                    ticketId: consumed.ticket.id,
+                  };
+                }
+
+                const mergedBriefedFingerprints = new Set<string>(
+                  warmMeta?.includedFingerprints ?? [],
+                );
+                if (currentBriefing?.includedFingerprints) {
+                  for (const fp of currentBriefing.includedFingerprints) {
+                    mergedBriefedFingerprints.add(fp);
+                  }
+                }
+                const nextConnection: OpenAiConnection = {
+                  capture,
+                  callDevice,
+                  connectionEpoch: owner.connectionEpoch,
+                  providerSessionId: attached.providerSessionId,
+                  providerSessionIds: new Set([attached.providerSessionId]),
+                  sessionChannel: "standard",
+                  toolContext,
+                  ownerEventId,
+                  voiceCallId,
+                  owner: ledger.sessionOwner(sessionId),
+                  state: "ready",
+                  startedAtIso: new Date().toISOString(),
+                  briefedFingerprints: mergedBriefedFingerprints,
+                  ...(effectiveOwnerBriefingBlock
+                    ? { ownerBriefingBlock: effectiveOwnerBriefingBlock }
+                    : {}),
+                  ...(effectiveOwnerBriefingCovers?.length
+                    ? { ownerBriefingCovers: [...effectiveOwnerBriefingCovers] }
+                    : {}),
+                  privateStartup,
+                  surroundings,
+                };
+                try {
+                  if (creation.abort.signal.aborted) {
+                    throw new Error("Voice call ended during Instant Connect activation");
+                  }
+                  ledger.restoreContextSnapshot(snapshotRequest, owner.connectionEpoch);
+                  connection = nextConnection;
+                  if (settings.state !== "applied") {
+                    ledger.completeSessionSettingsApply(sessionId, settings.desiredRevision);
+                  }
+                } catch (error) {
+                  options.openAiRealtime!.closeCall(sessionId);
+                  throw error;
+                }
+                if (intent) intent.recovering = false;
+                openAiConnections.set(sessionId, connection);
+                options.camera?.activateProviderLeg?.(sessionId, connection.providerSessionId);
+                phoneCallSessions.delete(sessionId);
+                activePhoneCalls.delete(sessionId);
+                clearAutoPhoneTrustGate(sessionId);
+                if (
+                  intent?.connectionEpoch === connectionEpoch &&
+                  intent.pendingMotion &&
+                  intent.pendingMotion !== startupPendingMotion
+                ) {
+                  applyCallMotionUpdate(sessionId, connection, intent.pendingMotion.motion);
+                }
+                if (lookup) {
+                  void enrichCall(sessionId, connection, surroundings, lookup.result).catch(
+                    (error: unknown) => options.onError?.(error),
+                  );
+                }
+                if (currentBriefing) {
+                  void currentBriefing.lateBriefs
+                    .then((items) => {
+                      if (
+                        closing ||
+                        openAiConnections.get(sessionId) !== connection ||
+                        connection.state !== "ready" ||
+                        sessionTrustTier(sessionId) !== "owner"
+                      )
+                        return;
+                      for (const item of items) {
+                        const fp = normalizeBriefFingerprint(item.brief);
+                        if (!fp || connection.briefedFingerprints?.has(fp)) continue;
+                        connection.briefedFingerprints?.add(fp);
+                        options.openAiRealtime?.addBackground?.({
+                          voiceSessionId: sessionId,
+                          providerSessionId: connection.providerSessionId,
+                          brief: item.brief,
+                          trust: item.trust,
+                        });
+                      }
+                    })
+                    .catch((error: unknown) => options.onError?.(error));
+                }
+                return {
+                  ok: true as const,
+                  providerSessionId: attached.providerSessionId,
+                  connectMode: "instant_connect" as const,
+                  ticketAgeMs: consumed.ticketAgeMs,
+                  refreshedCount: consumed.refreshedCount,
+                  briefingDeltaSent: attached.briefingDeltaSent,
+                  ...(resolvedOutputGainDb !== 0 ? { outputGainDb: resolvedOutputGainDb } : {}),
+                };
+              } finally {
+                creatingOpenAiCalls.delete(sessionId);
+                drained.resolve();
+              }
+            }
+          : undefined,
       createOpenAiCall: options.openAiRealtime
         ? async ({
             sessionId,
@@ -5355,6 +6032,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 : service.connectedCallDevice(sessionId, connectionEpoch);
             if (creatingOpenAiCalls.has(sessionId))
               throw new Error("Voice call creation is already in progress");
+            if (!analysisSwap) {
+              clearWarmTicketsForSession(sessionId);
+              void options.instantConnect
+                ?.invalidateSession(sessionId, "superseded")
+                .catch((error: unknown) => options.onError?.(error));
+            }
             const binding = ledger.operatorGeneration(sessionId);
             if (!binding)
               throw new Error(`Voice session ${sessionId} has no active operator binding`);
@@ -9142,6 +9825,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       await options.operators.close?.().catch((error: unknown) => options.onError?.(error));
       for (const sessionId of quietLanes.keys()) closeQuietLane(sessionId);
       options.openAiRealtime?.closeAll();
+      warmTicketsById.clear();
+      await options.instantConnect?.dispose().catch((error: unknown) => options.onError?.(error));
       openAiConnections.clear();
       androidCallIntents.clear();
       for (const gemini of geminiConnections.values()) {

@@ -139,6 +139,51 @@ export {
   liveInterruptInstruction,
 } from "./client.ts";
 export { openAiPrompts, OPENAI_LIVE_PROMPTS, type OpenAiLivePrompts } from "./prompts/index.ts";
+import {
+  buildInstantConnectSessionConfig,
+  buildInstantConnectSidebandUrl,
+  computeBriefingDelta,
+  type ComputeBriefingDeltaOptions,
+  type InstantConnectBriefingInput,
+  type InstantConnectSessionConfig,
+} from "./instant-connect.ts";
+export {
+  buildInstantConnectSessionConfig,
+  buildInstantConnectSidebandUrl,
+  computeBriefingDelta,
+  createInstantConnectActivationHandoff,
+  extractInstantConnectStartedSession,
+  InstantConnectError,
+  isValidWebRtcSdp,
+  MAX_INSTANT_CONNECT_SDP_CHARS,
+  MAX_INSTANT_CONNECT_THINKING_APPEND_CHARS,
+  OPENAI_INSTANT_CONNECT_DEFAULT_BASE_URL,
+  OPENAI_INSTANT_CONNECT_DEFAULT_TTL_SECONDS,
+  OPENAI_INSTANT_CONNECT_MODEL,
+  OpenAiInstantConnectClient,
+  redactInstantConnectTicketForLog,
+  sanitizeInstantConnectDetail,
+  type BriefingDeltaResult,
+  type ComputeBriefingDeltaOptions,
+  type CreateInstantConnectTicketInput,
+  type InstantConnectActivationHandoff,
+  type InstantConnectActivationHandoffInput,
+  type InstantConnectBriefingInput,
+  type InstantConnectClientDelegation,
+  type InstantConnectErrorCode,
+  type InstantConnectFetcher,
+  type InstantConnectSessionConfig,
+  type InstantConnectSessionConfigInput,
+  type InstantConnectStartedSession,
+  type InstantConnectThinkingAppendEvent,
+  type InstantConnectTicket,
+  type InstantConnectWakePolicy,
+  type OpenAiInstantConnectClientOptions,
+  type RedactedInstantConnectTicket,
+  type RefreshInstantConnectTicketInput,
+  type RefreshInstantConnectTicketResult,
+  type RevokeInstantConnectTicketResult,
+} from "./instant-connect.ts";
 
 export const OPENAI_LIVE_MODEL = "gpt-live-1.2";
 export const MAX_OPENAI_SDP_CHARS = 1_000_000;
@@ -442,6 +487,7 @@ export type LiveDiagnostic = { type: string; voiceSessionId: string } & Record<s
 
 export type LiveGatewayOptions = {
   apiKey: string;
+  baseUrl?: string;
   onFunctionCall: (call: FunctionCall) => void | Promise<void>;
   onSidebandReconnected?: (call: {
     voiceSessionId: string;
@@ -1242,6 +1288,89 @@ function desktopAppends(
   });
 }
 
+export type OpenAiLiveStartupSessionInput = {
+  persona: {
+    effectiveLiveInstructions: string;
+    voice: string;
+    assistantName?: string;
+    language?: VoiceLocale;
+  };
+  speechEagerness?: OpenAiSpeechEagerness;
+  recordCall?: boolean;
+  sessionChannel?: "standard" | "phone_call";
+  callDevice?: { kind: "desktop" | "phone" | "watch" | "ipad"; name?: string };
+  dialogue?: ReadonlyArray<{ role: "user" | "assistant"; text: string }>;
+  tasks?: ContextSnapshot["tasks"];
+  isMediaReconnect?: boolean;
+  priorDialogueAgeMs?: number;
+  greetingHint?: string;
+};
+
+/**
+ * Builds the `gpt-live-1.2` session configuration payload shared by direct calls and
+ * Instant Connect warmup tickets (`POST /v1/live/connections`).
+ */
+export function buildOpenAiLiveSessionConfig(
+  input: OpenAiLiveStartupSessionInput,
+): InstantConnectSessionConfig {
+  if (!input.persona.effectiveLiveInstructions.trim())
+    throw new Error("Persona instructions are required");
+  if (!/^[a-z][a-z0-9_-]{0,63}$/.test(input.persona.voice))
+    throw new Error("Invalid OpenAI persona voice");
+  const locale = resolveVoiceLocale(input.persona.language);
+  const prompts = openAiPrompts(locale);
+  const dialogue = input.dialogue ?? [];
+  const effectiveCallDevice = input.callDevice
+    ? input.callDevice.name
+      ? { kind: input.callDevice.kind, name: input.callDevice.name }
+      : { kind: input.callDevice.kind }
+    : undefined;
+  const reconnected =
+    dialogue.length > 0 &&
+    (input.isMediaReconnect ??
+      (input.priorDialogueAgeMs !== undefined && input.priorDialogueAgeMs < RECONNECT_WINDOW_MS));
+  const deviceNote =
+    dialogue.length && effectiveCallDevice
+      ? prompts.currentCallDeviceNote(JSON.stringify(effectiveCallDevice))
+      : "";
+  const instructions = input.tasks?.length
+    ? `${input.persona.effectiveLiveInstructions}\n\n${prompts.contextSnapshotHeader}\n${JSON.stringify(
+        input.tasks.map(snapshotTaskSummary),
+      )}`
+    : input.persona.effectiveLiveInstructions;
+  const sessionInput: Array<Record<string, unknown>> = [
+    ...(dialogue.length > 0 && !reconnected
+      ? [developerMessage(prompts.earlierCallNote(input.priorDialogueAgeMs))]
+      : []),
+    ...dialogue.map(({ role, text }) => ({
+      type: "message",
+      role,
+      content: [{ type: role === "user" ? "input_text" : "output_text", text }],
+    })),
+    developerMessage(
+      deviceNote +
+        (reconnected
+          ? prompts.reconnectGreeting
+          : input.sessionChannel === "phone_call"
+            ? prompts.phoneCallConnectGreeting
+            : `${prompts.connectGreeting(pickGreeting(prompts.greetingStyles))}${
+                input.greetingHint?.trim() ? ` ${input.greetingHint.trim()}` : ""
+              }`),
+    ),
+  ];
+  return buildInstantConnectSessionConfig({
+    model: OPENAI_LIVE_MODEL,
+    ...(input.speechEagerness ? { speechEagerness: input.speechEagerness } : {}),
+    wakePolicy: { type: "speech", vad_threshold: 0.5 },
+    idleTimeoutSeconds: 12,
+    instructions,
+    voice: input.persona.voice,
+    delegation: { type: "client" },
+    input: sessionInput,
+    ...(input.recordCall ? { store: true } : {}),
+  });
+}
+
 export class OpenAiLiveGateway {
   private readonly opts: LiveGatewayOptions;
   private readonly timing: typeof DEFAULT_TIMING;
@@ -1764,6 +1893,261 @@ export class OpenAiLiveGateway {
     }
   }
 
+  /**
+   * Attaches the server-side sideband WebSocket to an OpenAI Live session activated via
+   * Instant Connect (`POST /v1/live/connections` -> client `session.started`).
+   *
+   * Connects the full existing event, delegation, standby, compaction, reflected-audio, and
+   * server-mute lifecycle, then optionally emits bounded `session.thinking.append` briefing
+   * delta events when the owner briefing drifted since warmup.
+   */
+  async attachInstantConnectCall(input: {
+    voiceSessionId: string;
+    providerSessionId: string;
+    sessionChannel?: "standard" | "phone_call";
+    speechEagerness?: OpenAiSpeechEagerness;
+    recordCalls?: boolean;
+    isMediaReconnect?: boolean;
+    supportsAnalysisSwap?: boolean;
+    callDevice?: { kind: "desktop" | "phone" | "watch" | "ipad"; name?: string };
+    settings?: VoiceSettings;
+    persona: {
+      effectiveLiveInstructions: string;
+      voice: string;
+      assistantName?: string;
+      language?: VoiceLocale;
+    };
+    contextSnapshot?: ContextSnapshot;
+    ownerBriefingCovers?: readonly OwnerBriefingArea[];
+    allowCleanStartupCapture?: boolean;
+    onOrdinaryDialogue?: (exchange: OrdinaryDialogue) => void;
+    priorDialogueAgeMs?: number;
+    warmedBriefing?: InstantConnectBriefingInput;
+    currentBriefing?: InstantConnectBriefingInput;
+    briefingDeltaOptions?: ComputeBriefingDeltaOptions;
+    signal?: AbortSignal;
+  }): Promise<{
+    providerSessionId: string;
+    sidebandUrl: string;
+    briefingDeltaSent: number;
+    briefingDeltaTruncated: boolean;
+  }> {
+    if (!input.voiceSessionId || typeof input.voiceSessionId !== "string")
+      throw new Error("Invalid voice session ID");
+    if (typeof input.providerSessionId !== "string") throw new Error("Invalid provider session ID");
+    const providerSessionId = input.providerSessionId.trim();
+    if (!providerSessionId || !idPattern.test(providerSessionId))
+      throw new Error("Invalid provider session ID");
+    const sidebandUrl = buildInstantConnectSidebandUrl(providerSessionId, this.opts.baseUrl);
+    if (this.calls.has(input.voiceSessionId) || this.creating.has(input.voiceSessionId)) {
+      throw new Error("voice session already has an active call");
+    }
+    for (const active of this.calls.values()) {
+      if (!active.closed && active.providerSessionId === providerSessionId) {
+        throw new Error("provider session is already attached");
+      }
+    }
+    let snapshot: ContextSnapshot | undefined;
+    if (input.contextSnapshot !== undefined) {
+      snapshot = contextSnapshotSchema.parse(input.contextSnapshot);
+      if (snapshot.voiceSessionId !== input.voiceSessionId)
+        throw new Error("context snapshot voice session mismatch");
+    }
+    if (!input.persona.effectiveLiveInstructions.trim())
+      throw new Error("Persona instructions are required");
+    if (!/^[a-z][a-z0-9_-]{0,63}$/.test(input.persona.voice))
+      throw new Error("Invalid OpenAI persona voice");
+
+    const effectiveSessionChannel =
+      input.sessionChannel === "phone_call" ? "phone_call" : "standard";
+    const effectiveSpeechEagerness =
+      input.speechEagerness ?? (effectiveSessionChannel === "phone_call" ? "low" : undefined);
+    const recordCall =
+      this.opts.recordCalls === true &&
+      input.recordCalls !== false &&
+      (effectiveSessionChannel !== "phone_call" || this.opts.allowPhoneCallRecording === true);
+    const locale = resolveVoiceLocale(input.persona.language);
+    const effectiveCallDevice = input.callDevice
+      ? input.callDevice.name
+        ? { kind: input.callDevice.kind, name: input.callDevice.name }
+        : { kind: input.callDevice.kind }
+      : undefined;
+    const dialogue: Dialogue = (snapshot?.dialogue ?? [])
+      .toReversed()
+      .map(({ role, text }) => ({ role, text }));
+
+    this.diagnose(input, "call.start", {
+      device: input.callDevice?.kind,
+      voice: input.persona.voice,
+      reconnect: !!input.isMediaReconnect,
+      connectMode: "instant_connect",
+      ...(effectiveSpeechEagerness ? { speech_eagerness: effectiveSpeechEagerness } : {}),
+    });
+
+    const creation = new AbortController();
+    const signal = input.signal
+      ? AbortSignal.any([creation.signal, input.signal])
+      : creation.signal;
+    signal.throwIfAborted();
+    this.creating.set(input.voiceSessionId, creation);
+    const timeout = setTimeout(
+      () => creation.abort(new Error("Live call sideband attach timed out")),
+      this.timing.startupMs,
+    );
+    let call: ActiveCall | undefined;
+    try {
+      for (const pending of this.pendingHangups.values()) {
+        if (pending.voiceSessionId === input.voiceSessionId)
+          await untilAborted(pending.retry(), signal);
+      }
+      signal.throwIfAborted();
+      call = {
+        voiceSessionId: input.voiceSessionId,
+        providerSessionId,
+        startedAt: Date.now(),
+        sessionChannel: effectiveSessionChannel,
+        ...(effectiveSpeechEagerness ? { speechEagerness: effectiveSpeechEagerness } : {}),
+        recordCall,
+        locale,
+        assistantName: input.persona.assistantName,
+        callDevice: effectiveCallDevice,
+        initialTasks: snapshot?.tasks,
+        ...(input.ownerBriefingCovers?.length
+          ? { ownerBriefingCovers: [...input.ownerBriefingCovers] }
+          : {}),
+        priorDialogueAgeMs: input.priorDialogueAgeMs,
+        supportsAnalysisSwap: Boolean(input.supportsAnalysisSwap),
+        mobile:
+          effectiveCallDevice?.kind === "phone" ||
+          effectiveCallDevice?.kind === "watch" ||
+          effectiveCallDevice?.kind === "ipad",
+        connected: false,
+        closed: false,
+        reconnectAbort: new AbortController(),
+        reconnectAttempt: 0,
+        seen: new Set(),
+        open: {},
+        dialogue,
+        delegations: new Map(),
+        claimed: new WeakSet(),
+        heldBack: new WeakMap(),
+        untold: [],
+        visualTurns: new WeakMap(),
+        visualTurnsById: new Map(),
+        appends: 0,
+        register: { current: "friendly", userTurns: 0, applied: 0 },
+        background: [],
+        meter: new LiveContextMeter(),
+        unmeteredTokens: 0,
+        results: [],
+        watchFacts: new Map(),
+        watchPending: new Set(),
+        lastTranscriptAt: Date.now(),
+        idleNudges: [],
+        analysisTriggerTrace: [],
+        muteController: new LiveServerMuteController({
+          enabled: this.opts.audioControlFlags?.serverMuteEnabled === true,
+        }),
+        reflectedAudio: new ReflectedAudioTap({
+          enabled: this.opts.audioControlFlags?.reflectedAudioEnabled === true,
+          ...this.opts.reflectedAudioOptions,
+        }),
+      };
+      const publish = input.onOrdinaryDialogue;
+      if (publish && this.opts.onTurn && !input.isMediaReconnect) {
+        call.ordinary = new OrdinaryDialogueTracker(providerSessionId, (exchange) => {
+          try {
+            publish(exchange);
+          } catch (error) {
+            this.opts.onError?.(error);
+          }
+        });
+        if (
+          snapshot?.tasks.length ||
+          (dialogue.length > 0 && input.allowCleanStartupCapture !== true)
+        )
+          call.ordinary.privateContext();
+      }
+      if (effectiveCallDevice?.kind === "watch") {
+        const wrist = call;
+        wrist.farewell = new SpokenFarewell(
+          () => {
+            if (this.calls.get(wrist.voiceSessionId) === wrist)
+              this.closeCall(wrist.voiceSessionId);
+          },
+          () => Date.now() < (wrist.outputPlayoutUntil ?? 0),
+          { locale: wrist.locale, assistantName: wrist.assistantName },
+        );
+      }
+
+      await this.attach(call, signal);
+      signal.throwIfAborted();
+      if (!call.connected || call.closed) throw new Error("Live call closed during startup");
+      if (this.calls.has(input.voiceSessionId)) {
+        throw new Error("voice session already has an active call");
+      }
+      this.calls.set(input.voiceSessionId, call);
+      this.diagnose(call, "call.ready", {
+        providerSessionId,
+        connectMode: "instant_connect",
+      });
+
+      const delta = computeBriefingDelta(
+        input.warmedBriefing,
+        input.currentBriefing,
+        input.briefingDeltaOptions,
+      );
+      let briefingDeltaSent = 0;
+      if (delta.hasDelta && !call.closed && call.connected && call.socket) {
+        for (const event of delta.events) {
+          if (call.closed || !call.connected || this.calls.get(input.voiceSessionId) !== call)
+            break;
+          if (this.sendRawSidebandEvent(call, event as unknown as Record<string, unknown>)) {
+            briefingDeltaSent += 1;
+            call.unmeteredTokens += (byteLength(event.content) / MAX_APPEND_CHARS) * APPEND_TOKENS;
+            call.ordinary?.sent("thinking", event.event_id);
+            this.diagnose(call, "told", {
+              kind: "thinking",
+              content: event.content,
+              sent: true,
+            });
+          }
+        }
+      }
+
+      return {
+        providerSessionId,
+        sidebandUrl,
+        briefingDeltaSent,
+        briefingDeltaTruncated: delta.truncated,
+      };
+    } catch (error) {
+      this.diagnose(input, "call.failed", { error, connectMode: "instant_connect" });
+      if (call) {
+        call.farewell?.close();
+        call.reflectedAudio.clear();
+        call.closed = true;
+        if (this.calls.get(input.voiceSessionId) === call) {
+          this.calls.delete(input.voiceSessionId);
+        }
+        if (call.socket && !call.providerEnded) {
+          try {
+            endProviderSession(call.socket);
+          } catch {
+            // Socket may already be closing.
+          }
+          call.socket.close();
+        }
+      }
+      throw error;
+    } finally {
+      clearTimeout(timeout);
+      if (this.creating.get(input.voiceSessionId) === creation) {
+        this.creating.delete(input.voiceSessionId);
+      }
+    }
+  }
+
   // Retain the exact provider ID across a sideband outage, even after local teardown.
   private queueProviderHangup(voiceSessionId: string, providerSessionId: string) {
     let timer: Timer | undefined;
@@ -1907,10 +2291,14 @@ export class OpenAiLiveGateway {
       };
       signal.addEventListener("abort", aborted, { once: true });
       const factory = this.opts.socketFactory ?? defaultSocketFactory;
-      factory(
-        `wss://api.openai.com/v1/live/sessions/${encodeURIComponent(providerSessionId)}/attach`,
-        { headers: { Authorization: `Bearer ${this.opts.apiKey}` } },
-      )
+      let sidebandUrl: string;
+      try {
+        sidebandUrl = buildInstantConnectSidebandUrl(providerSessionId, this.opts.baseUrl);
+      } catch (error) {
+        failed(error);
+        return;
+      }
+      factory(sidebandUrl, { headers: { Authorization: `Bearer ${this.opts.apiKey}` } })
         .then((created) => {
           socket = created;
           const open = () => {

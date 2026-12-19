@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import {
   formatOpenAiLiveVoice,
   type OPENAI_WEBRTC_DATA_CHANNEL_ID,
@@ -1007,7 +1006,8 @@ export function computeBriefingDelta(
     options.maxEvents >= 1;
   const cappedChunks = hasCap ? allChunks.slice(0, Math.floor(options.maxEvents!)) : allChunks;
   const truncated = cappedChunks.length < allChunks.length;
-  const eventIdFactory = options.eventIdFactory ?? (() => `instant_briefing_${randomUUID()}`);
+  const eventIdFactory =
+    options.eventIdFactory ?? (() => `instant_briefing_${crypto.randomUUID()}`);
 
   const events: InstantConnectThinkingAppendEvent[] = cappedChunks.map((content, index) => ({
     type: "session.thinking.append",

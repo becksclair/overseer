@@ -18,6 +18,7 @@ import {
   actionApprovalControlMessageSchema,
   analysisReadoutControlMessageSchema,
   callCostUpdatedControlMessageSchema,
+  computeCallConnectLatencyDeltas,
   draftCardControlMessageSchema,
   reminderPauseControlMessageSchema,
   reminderCreateControlMessageSchema,
@@ -54,6 +55,9 @@ import {
 } from "@overseer/protocol";
 import type {
   ActionApprovalControlMessage,
+  CallConnectLatencySample,
+  CallConnectMode,
+  CallConnectStageTimestamps,
   DraftCardControlMessage,
   ReminderPauseControlMessage,
   ReminderCreateControlMessage,
@@ -122,11 +126,13 @@ import {
 } from "./gemini-media.ts";
 import {
   createOpenAiEventChannel,
+  extractInstantConnectStartedSession,
   liveInterruptInstruction,
   LiveContextMeter,
   LiveSpeakingState,
   liveAppendEvent,
 } from "@overseer/provider-openai";
+import { DesktopInstantConnectPrewarmer } from "./instant-connect-prewarm.ts";
 import {
   clearSessionCursor,
   createNewSessionSelection,
@@ -1848,7 +1854,56 @@ screenShareToggle.addEventListener("click", () => {
 screenShareStop.addEventListener("click", () => {
   void liveVideo.stopScreenShare("user").catch(showError);
 });
+const desktopPrewarmer = new DesktopInstantConnectPrewarmer({
+  prepareVideo: (targetPeer) => liveVideo.preparePeer(targetPeer),
+  warmConnection: (input) => window.overseer.warmConnection(input),
+  revokeConnection: (ticketId) => window.overseer.revokeConnection(ticketId),
+});
+
+type ActiveDesktopCallLatency = {
+  voiceSessionId: string;
+  connectMode: CallConnectMode;
+  fallbackReason?: string;
+  ticketAgeMs?: number;
+  marks: CallConnectStageTimestamps;
+  reported: boolean;
+  fallbackTimer?: number;
+};
+
+let activeCallLatency: ActiveDesktopCallLatency | undefined;
+
+function flushDesktopCallLatency(tracker: ActiveDesktopCallLatency | undefined) {
+  if (!tracker || tracker.reported) return;
+  tracker.reported = true;
+  if (tracker.fallbackTimer !== undefined) {
+    window.clearTimeout(tracker.fallbackTimer);
+    tracker.fallbackTimer = undefined;
+  }
+  const deltas = computeCallConnectLatencyDeltas(tracker.marks);
+  const sample: CallConnectLatencySample = {
+    sampleId: crypto.randomUUID(),
+    voiceSessionId: tracker.voiceSessionId,
+    surface: "desktop",
+    connectMode: tracker.connectMode,
+    recordedAt: new Date().toISOString(),
+    ...(tracker.fallbackReason ? { fallbackReason: tracker.fallbackReason } : {}),
+    ...(tracker.ticketAgeMs !== undefined ? { ticketAgeMs: tracker.ticketAgeMs } : {}),
+    stageTimestampsMs: { ...tracker.marks },
+    ...deltas,
+  };
+  void window.overseer.reportCallLatency(sample).catch(() => {});
+}
+
+function maybePrewarmSelectedSession() {
+  if (running) return;
+  if (sessionSelection.mode !== "resume" || !sessionSelection.sessionId) return;
+  const selected = selectedCatalogItem();
+  if (!selected || selected.provider !== "openai" || selected.deletion) return;
+  void desktopPrewarmer.prewarm(selected.sessionId);
+}
+
 window.addEventListener("pagehide", () => {
+  desktopPrewarmer.invalidate();
   attachedCameraTrack = undefined;
   liveVideoStats.stop();
   void liveVideo.reset();
@@ -2116,10 +2171,14 @@ function selectedCatalogItem(): SessionCatalogItem | undefined {
 function setSessionSelection(selection: SessionSelection) {
   if (commandDialog.open) chooser.cancel();
   if (lookDialog.open) lookPicker.cancel();
-  if (selection.sessionId !== sessionSelection.sessionId) computerUse.reset(true);
+  if (selection.sessionId !== sessionSelection.sessionId) {
+    computerUse.reset(true);
+    desktopPrewarmer.invalidate();
+  }
   sessionSelection = selection;
   persistSessionSelection(localStorage, selection);
   sessionCatalogRequestFence = invalidateSessionCatalogLookup(sessionCatalogRequestFence);
+  if (selection.mode === "resume") maybePrewarmSelectedSession();
 }
 
 function retryableDeletion(session: SessionCatalogItem | undefined) {
@@ -2317,8 +2376,10 @@ async function refreshSessionCatalog() {
     sessionCatalogStatus = status;
     applyCatalogState(resetSessionCatalog(page));
     await resolveSelectedCatalogRecord();
-    if (canCommitSessionCatalogRefresh(sessionCatalogRequestFence, started.request))
+    if (canCommitSessionCatalogRefresh(sessionCatalogRequestFence, started.request)) {
       renderSessionCatalog();
+      maybePrewarmSelectedSession();
+    }
   } catch (error) {
     if (canCommitSessionCatalogRefresh(sessionCatalogRequestFence, started.request)) throw error;
   }
@@ -3005,6 +3066,16 @@ function handleRealtime(raw: string) {
   }
   syntheticMicrophone?.record(event);
   if (event.type === "session.started") {
+    if (activeCallLatency && activeCallLatency.marks.sessionStartedAtMs === undefined) {
+      activeCallLatency.marks.sessionStartedAtMs = performance.now();
+      if (activeCallLatency.fallbackTimer === undefined) {
+        const currentTracker = activeCallLatency;
+        currentTracker.fallbackTimer = window.setTimeout(
+          () => flushDesktopCallLatency(currentTracker),
+          5_000,
+        );
+      }
+    }
     eventChannel?.markSessionStarted();
     interruptButton.disabled = false;
     setVoiceStatus("Voice connected");
@@ -3488,6 +3559,17 @@ function bindOpenAiPeerHandlers(
 ) {
   const currentChannel = currentEvents.channel;
   let trackBound = false;
+  currentChannel.addEventListener("open", () => {
+    if (
+      running &&
+      eventChannel === currentEvents &&
+      currentEvents !== swappingOutgoingEvents &&
+      activeCallLatency &&
+      activeCallLatency.marks.channelOpenAtMs === undefined
+    ) {
+      activeCallLatency.marks.channelOpenAtMs = performance.now();
+    }
+  });
   currentChannel.addEventListener("message", (event) => {
     if (running && eventChannel === currentEvents && currentEvents !== swappingOutgoingEvents)
       handleRealtime(String(event.data));
@@ -3546,6 +3628,11 @@ function bindOpenAiPeerHandlers(
     outputAnalyser = nextAnalyser;
     playbackIsAudible = createSpeechPlaybackProbe(nextAnalyser);
     disposeRemoteAudio(prevAudio, prevSource, prevAnalyser, prevNodes);
+    const latencyTracker = activeCallLatency;
+    if (latencyTracker && latencyTracker.marks.firstAudioAtMs === undefined) {
+      latencyTracker.marks.firstAudioAtMs = performance.now();
+      flushDesktopCallLatency(latencyTracker);
+    }
     void nextAudio.play().catch(showError);
   });
 }
@@ -3765,10 +3852,15 @@ const analysisSwapQueue = createAnalysisModeSwapQueue({
   },
 });
 
-async function startMedia(dcid: OwningClientSession["openaiDataChannelId"]) {
+async function startMedia(
+  dcid: OwningClientSession["openaiDataChannelId"],
+  tapAtMs: number = performance.now(),
+) {
   if (!identity) throw new Error("Control session is not ready");
+  const currentSessionId = identity.sessionId;
   analysisSwapQueue.reset();
   swappingOutgoingEvents = undefined;
+  activeCallLatency = undefined;
   microphone = await openMicrophone();
   audioContext = new AudioContext();
   await audioContext.resume();
@@ -3782,8 +3874,133 @@ async function startMedia(dcid: OwningClientSession["openaiDataChannelId"]) {
   mutedMonitor.connect(audioContext.destination);
   // Computer Use needs the app's own daemon, so no other daemon is sent speech edges.
   if (window.overseer.localCommands)
-    watchDesktopSpeech(microphoneSource, mutedMonitor, identity.sessionId);
+    watchDesktopSpeech(microphoneSource, mutedMonitor, currentSessionId);
 
+  const micTracks = microphone.getAudioTracks();
+  const warmCheck = desktopPrewarmer.takeReady(currentSessionId);
+  let fallbackReason: string | undefined = warmCheck.ready
+    ? undefined
+    : warmCheck.fallbackReason === "not_warmed"
+      ? undefined
+      : warmCheck.fallbackReason;
+
+  if (warmCheck.ready) {
+    const warm = warmCheck.warm;
+    const warmTracker: ActiveDesktopCallLatency = {
+      voiceSessionId: currentSessionId,
+      connectMode: "instant_connect",
+      ticketAgeMs: Math.max(0, Date.now() - warm.warmedAtMs),
+      marks: {
+        tapAtMs,
+        offerReadyAtMs: warm.offerReadyAtMs,
+      },
+      reported: false,
+    };
+    activeCallLatency = warmTracker;
+    try {
+      const primaryMic = micTracks.find((track) => track.readyState === "live");
+      if (primaryMic) {
+        await warm.audioTransceiver.sender.replaceTrack(primaryMic);
+      }
+      peer = warm.peer;
+      eventChannel = warm.events;
+      playbackIsAudible = undefined;
+      watchForFarewell(() => playbackIsAudible?.() ?? true);
+      liveContext = new LiveContextMeter();
+      installLiveSpeaking(warm.events.channel);
+      bindOpenAiPeerHandlers(warm.peer, warm.events);
+
+      const startedProviderSessionId = new Promise<string>((resolve, reject) => {
+        let settled = false;
+        const finish = (fn: () => void) => {
+          if (settled) return;
+          settled = true;
+          window.clearTimeout(timer);
+          warm.events.channel.removeEventListener("message", onMessage);
+          warm.events.channel.removeEventListener("close", onClosed);
+          warm.peer.removeEventListener("connectionstatechange", onState);
+          fn();
+        };
+        const timer = window.setTimeout(
+          () => finish(() => reject(new Error("instant_connect_timeout"))),
+          10_000,
+        );
+        const onMessage = (event: MessageEvent) => {
+          try {
+            const parsed = JSON.parse(String(event.data));
+            const started = extractInstantConnectStartedSession(parsed);
+            if (started?.providerSessionId) {
+              finish(() => resolve(started.providerSessionId));
+            }
+          } catch {
+            // Ignore non-JSON frames.
+          }
+        };
+        const onClosed = () => finish(() => reject(new Error("instant_connect_channel_closed")));
+        const onState = () => {
+          if (warm.peer.connectionState === "failed" || warm.peer.connectionState === "closed") {
+            finish(() => reject(new Error("instant_connect_peer_failed")));
+          }
+        };
+        warm.events.channel.addEventListener("message", onMessage);
+        warm.events.channel.addEventListener("close", onClosed);
+        warm.peer.addEventListener("connectionstatechange", onState);
+      });
+
+      await warm.peer.setRemoteDescription({
+        type: "answer",
+        sdp: warm.answerSdp,
+      });
+      warmTracker.marks.answerAppliedAtMs = performance.now();
+      const providerSessionId = await startedProviderSessionId;
+      if (!running || peer !== warm.peer) {
+        warm.events.channel.close();
+        warm.peer.close();
+        return;
+      }
+      const activated = await window.overseer.activateConnection({
+        ticketId: warm.ticketId,
+        providerSessionId,
+        supportsAnalysisSwap: true,
+      });
+      if (activated.available && activated.ok) {
+        warmTracker.ticketAgeMs = activated.ticketAgeMs;
+        await liveVideo.bindPeer(warm.peer, warm.preparedVideo);
+        analyserFrame = requestAnimationFrame(updateOrbAudio);
+        return;
+      }
+      fallbackReason = activated.available ? activated.fallbackReason : "activate_unavailable";
+    } catch (error) {
+      fallbackReason = error instanceof Error ? error.message : "instant_connect_failed";
+    }
+    if (warmTracker.fallbackTimer !== undefined) {
+      window.clearTimeout(warmTracker.fallbackTimer);
+      warmTracker.fallbackTimer = undefined;
+    }
+    activeCallLatency = undefined;
+    try {
+      warm.events.channel.close();
+    } catch {
+      // Best-effort cleanup before transparent direct fallback.
+    }
+    try {
+      warm.peer.close();
+    } catch {
+      // Best-effort cleanup before transparent direct fallback.
+    }
+    if (peer === warm.peer) peer = undefined;
+    if (eventChannel === warm.events) eventChannel = undefined;
+    if (!running) return;
+  }
+
+  const directTracker: ActiveDesktopCallLatency = {
+    voiceSessionId: currentSessionId,
+    connectMode: fallbackReason ? "instant_connect_fallback" : "direct",
+    ...(fallbackReason ? { fallbackReason } : {}),
+    marks: { tapAtMs },
+    reported: false,
+  };
+  activeCallLatency = directTracker;
   const currentPeer = new RTCPeerConnection();
   const currentEvents = createOpenAiEventChannel(currentPeer, dcid);
   peer = currentPeer;
@@ -3793,9 +4010,10 @@ async function startMedia(dcid: OwningClientSession["openaiDataChannelId"]) {
   liveContext = new LiveContextMeter();
   installLiveSpeaking(currentEvents.channel);
   bindOpenAiPeerHandlers(currentPeer, currentEvents);
-  for (const track of microphone.getAudioTracks()) currentPeer.addTrack(track, microphone);
+  for (const track of micTracks) currentPeer.addTrack(track, microphone);
   const preparedVideo = liveVideo.preparePeer(currentPeer);
   await currentPeer.setLocalDescription(await currentPeer.createOffer());
+  directTracker.marks.offerReadyAtMs = performance.now();
   const call = await window.overseer.createCall(currentPeer.localDescription?.sdp ?? "", dcid, {
     supportsAnalysisSwap: true,
   });
@@ -3804,6 +4022,7 @@ async function startMedia(dcid: OwningClientSession["openaiDataChannelId"]) {
     type: "answer",
     sdp: call.answerSdp,
   });
+  directTracker.marks.answerAppliedAtMs = performance.now();
   await liveVideo.bindPeer(currentPeer, preparedVideo);
   analyserFrame = requestAnimationFrame(updateOrbAudio);
 }
@@ -3813,6 +4032,11 @@ async function stopSession() {
   let bubbleExitError = bubbleRestoreFailure;
   bubbleRestoreFailure = undefined;
   running = false;
+  desktopPrewarmer.invalidate();
+  if (activeCallLatency?.fallbackTimer !== undefined) {
+    window.clearTimeout(activeCallLatency.fallbackTimer);
+  }
+  activeCallLatency = undefined;
   analysisSwapQueue.reset();
   swappingOutgoingEvents = undefined;
   pendingDesktopOutcomeCommentary.length = 0;
@@ -3977,6 +4201,7 @@ function queueSessionStop(
 
 async function startSession() {
   if (running) return;
+  const tapAtMs = performance.now();
   running = true;
   callGeneration += 1;
   renderUpdateButton();
@@ -4007,7 +4232,7 @@ async function startSession() {
       interruptButton.disabled = false;
       await startGeminiMedia(currentIdentity);
     } else {
-      await startMedia(currentIdentity.openaiDataChannelId);
+      await startMedia(currentIdentity.openaiDataChannelId, tapAtMs);
       analysisMode.setCallRunning(true);
     }
     await refreshSessionCatalog();
@@ -4569,6 +4794,7 @@ defaultsForm.addEventListener("submit", (event) => {
       const body = defaultSettingsRecordSchema.parse(result.body);
       defaultsRevision = body.revision;
       defaultsSettings = body.settings;
+      desktopPrewarmer.invalidate();
       const personaChanged = body.settings.persona_id !== previousPersonaId;
       const voiceChanged = body.settings.realtime.voice !== previousVoice;
       const speechEagernessChanged =
@@ -4604,6 +4830,7 @@ defaultsForm.addEventListener("submit", (event) => {
     });
 });
 cameraEnabledInput.addEventListener("change", () => {
+  desktopPrewarmer.invalidate();
   void cameraSettings.update({ cameraEnabled: cameraEnabledInput.checked }).catch((error) => {
     cameraSettingsNote.textContent = `Error: ${error instanceof Error ? error.message : "camera setting update failed"}`;
     showError(error);

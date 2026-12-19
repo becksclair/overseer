@@ -36,6 +36,8 @@ import {
   receiveVoiceNativePending,
   voiceNativeCommand,
   voiceNativeDraftSchema,
+  type CallConnectLatencySample,
+  type CallConnectSurface,
   type DefaultSettingsRecord,
   type DeletionPreviewResponse,
   type EventEnvelope,
@@ -257,6 +259,46 @@ type NativeBridge = {
     analysisSwap?: "enter" | "exit";
     swapGeneration?: number;
   }): Promise<{ answerSdp: string }>;
+  warmOpenAiConnection?(options: {
+    sessionId: string;
+    sdp: string;
+    dcid?: OwningClientSession["openaiDataChannelId"];
+    surface: CallConnectSurface;
+    voiceCallId?: string;
+    audioOnly?: boolean;
+    videoEnabled?: boolean;
+  }): Promise<{
+    ticketId: string;
+    answerSdp: string;
+    expiresAtMs: number;
+    surface?: CallConnectSurface;
+    dcid?: number;
+  }>;
+  activateOpenAiConnection?(options: {
+    sessionId: string;
+    connectionEpoch: number;
+    ticketId: string;
+    providerSessionId: string;
+    surface: CallConnectSurface;
+    voiceCallId?: string;
+    supportsAnalysisSwap?: boolean;
+  }): Promise<
+    | {
+        ok: true;
+        providerSessionId: string;
+        connectMode: "instant_connect";
+        ticketAgeMs: number;
+        refreshedCount: number;
+      }
+    | {
+        ok: false;
+        connectMode: "instant_connect_fallback";
+        fallbackReason: string;
+        ticketId?: string;
+      }
+  >;
+  revokeOpenAiConnection?(options: { ticketId: string }): Promise<unknown>;
+  reportCallLatency?(sample: CallConnectLatencySample): Promise<unknown>;
   getAudioDiagnostics(): Promise<{
     mode: number;
     microphoneMuted: boolean;
@@ -484,6 +526,15 @@ function setSessionConnection(label?: string) {
 }
 
 let openAiMedia: AndroidOpenAiMedia | undefined;
+let prewarmedOpenAiMedia: { sessionId: string; media: AndroidOpenAiMedia } | undefined;
+
+function clearPrewarmedOpenAiMedia() {
+  const existing = prewarmedOpenAiMedia;
+  prewarmedOpenAiMedia = undefined;
+  if (existing) {
+    void existing.media.close().catch(() => {});
+  }
+}
 let cachedSettingsPersonas: SettingsCapabilities["personas"] = [];
 let cachedDefaultPersonaId: string | undefined;
 let cachedDefaultVoiceId: string | undefined;
@@ -2317,12 +2368,59 @@ async function startOpenAiMedia(
     acceptanceOpenAiOracle.internalArchitectureLeaked = false;
     acceptanceOpenAiOracle.terminalResultSpoken = false;
   }
+  const surface: CallConnectSurface = isIPad ? "ios" : "android";
+  const tapAtMs = performance.now();
+  let instantFallbackReason: string | undefined;
+  if (!replacing && !swap && prewarmedOpenAiMedia?.sessionId === current.sessionId) {
+    const candidate = prewarmedOpenAiMedia.media;
+    prewarmedOpenAiMedia = undefined;
+    try {
+      candidate.resumeControl(current);
+      const activated = await candidate.activate({
+        inputEnabled: callAudio.inputEnabled,
+        supportsAnalysisSwap: true,
+        tapAtMs,
+      });
+      if (activated.ok) {
+        openAiCallSignaled = true;
+        openAiSignalingIdentity = {
+          sessionId: current.sessionId,
+          connectionEpoch: current.connectionEpoch,
+        };
+        const farewell = startSpokenFarewell(generation, () => candidate.playbackActive);
+        openAiMedia = candidate;
+        outgoingSwapMedia = undefined;
+        voiceCall.assertCurrent(generation);
+        startOpenAiMeter(candidate, farewell);
+        return candidate;
+      }
+      instantFallbackReason = activated.fallbackReason;
+    } catch (error) {
+      instantFallbackReason = error instanceof Error ? error.message : "instant_connect_failed";
+    }
+    await candidate.close().catch(() => {});
+  } else if (!replacing && !swap && prewarmedOpenAiMedia) {
+    clearPrewarmedOpenAiMedia();
+  }
   const media = new AndroidOpenAiMedia(
     replacing ? crypto.randomUUID() : callId,
     current,
     {
       current: isCurrent,
       controlSession: () => thread.identity,
+      surface,
+      ...(typeof Native.warmOpenAiConnection === "function"
+        ? { warmConnection: (opts) => Native.warmOpenAiConnection!(opts) }
+        : {}),
+      ...(typeof Native.activateOpenAiConnection === "function"
+        ? { activateConnection: (opts) => Native.activateOpenAiConnection!(opts) }
+        : {}),
+      ...(typeof Native.revokeOpenAiConnection === "function"
+        ? { revokeConnection: (ticketId) => Native.revokeOpenAiConnection!({ ticketId }) }
+        : {}),
+      ...(typeof Native.reportCallLatency === "function"
+        ? { reportLatency: (sample) => Native.reportCallLatency!(sample) }
+        : {}),
       signal: (options) => {
         openAiCallSignaled = true;
         openAiSignalingIdentity = {
@@ -2444,6 +2542,12 @@ async function startOpenAiMedia(
       enabled,
       acceptance,
       activeAndroidOutputGain(current),
+      false,
+      {
+        tapAtMs,
+        connectMode: instantFallbackReason ? "instant_connect_fallback" : "direct",
+        ...(instantFallbackReason ? { fallbackReason: instantFallbackReason } : {}),
+      },
     );
     if (enabled !== callAudio.inputEnabled) await media.setInputEnabled(callAudio.inputEnabled);
     if (analysisAudioGate.isMuted()) await media.setOutputEnabled(false);

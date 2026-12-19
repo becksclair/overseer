@@ -22,9 +22,11 @@ import {
   createReplyJudge,
   createWatchTriage,
   OPENAI_LIVE_MODEL,
+  OpenAiInstantConnectClient,
   OpenAiLiveGateway,
   resolveLiveAudioControlFlags,
 } from "@overseer/provider-openai";
+import { InstantConnectManager } from "./instant-connect-manager.ts";
 import projectPackage from "../../../package.json";
 import { Ledger } from "./ledger.ts";
 import { resolveUsageVoiceSessionId } from "./usage-store.ts";
@@ -1183,6 +1185,24 @@ async function startDaemon(
     },
     onDiagnostic: noteLive,
   });
+  const instantConnect =
+    process.env.OVERSEER_INSTANT_CONNECT !== "0" && openAiApiKey
+      ? new InstantConnectManager({
+          client: new OpenAiInstantConnectClient({
+            apiKey: openAiApiKey,
+          }),
+          onBackgroundError(event) {
+            note("error", {
+              source: "instant_connect",
+              operation: event.operation,
+              sessionId: event.sessionId,
+              retryable: event.retryable,
+              attempt: event.attempt,
+              message: event.message,
+            });
+          },
+        })
+      : undefined;
   // Gemini is switched off unless OVERSEER_ENABLE_GEMINI=1; off, no token issuer is created.
   const gemini = geminiEnabled(process.env);
   const createGeminiEphemeralToken =
@@ -1230,6 +1250,7 @@ async function startDaemon(
     operators,
     t3Inspector: t3Operators.readOnlyInspector(),
     openAiRealtime,
+    ...(instantConnect ? { instantConnect } : {}),
     visionLane,
     camera,
     analysisMode: {

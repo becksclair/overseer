@@ -396,3 +396,185 @@ test("setVideoEnabled is a safe no-op when native bridge omits it", async () => 
   await expect(media.setVideoEnabled(true)).resolves.toBeUndefined();
   await media.close();
 });
+
+test("prewarm + activate runs Instant Connect flow, unmutes audio, and reports latency telemetry", async () => {
+  let state!: (event: { id: string; state: "open" | "closed" | "failed" }) => void;
+  let event!: (value: { id: string; message: string }) => void;
+  const answered = Promise.withResolvers<void>();
+  const native: NativeOpenAiBridge = {
+    addListener: async (kind: "event" | "state", callback: typeof event | typeof state) => {
+      if (kind === "event") event = callback as typeof event;
+      else state = callback as typeof state;
+      return { remove: async () => {} };
+    },
+    offer: mock(async () => ({ sdp: "offer" })),
+    answer: mock(async () => answered.resolve()),
+    send: mock(async () => {}),
+    close: mock(async () => {}),
+    setAudio: mock(async () => {}),
+    setVideoEnabled: mock(async () => {}),
+    stats: mock(async (): Promise<NativeMediaStats> => {
+      throw new Error("Unrequested stats");
+    }),
+  };
+  const session = {
+    sessionId: "thread",
+    connectionEpoch: 7,
+    openaiDataChannelId: 4 as const,
+    provider: "openai" as const,
+  };
+  const warmConnection = mock(async () => ({
+    ticketId: "tkt_android_1",
+    answerSdp: "v=0\r\nwarm-answer",
+    expiresAtMs: Date.now() + 600_000,
+    surface: "android" as const,
+    dcid: 4,
+  }));
+  const activateConnection = mock(async () => ({
+    ok: true as const,
+    providerSessionId: "sess_android_live_1",
+    connectMode: "instant_connect" as const,
+    ticketAgeMs: 1200,
+    refreshedCount: 0,
+  }));
+  const revokeConnection = mock(async () => {});
+  const reportedLatency: unknown[] = [];
+
+  const media = new AndroidOpenAiMedia(
+    "call",
+    session,
+    {
+      event: mock(() => {}),
+      signal: mock(async () => ({ answerSdp: "answer" })),
+      disconnected: mock(() => {}),
+      current: mock(() => true),
+      controlSession: () => session,
+      surface: "android",
+      warmConnection,
+      activateConnection,
+      revokeConnection,
+      reportLatency: (sample) => {
+        reportedLatency.push(sample);
+      },
+    },
+    native,
+    "ic-service-1",
+  );
+
+  const warmed = await media.prewarm({ sendOnly: true });
+  expect(warmed.ticketId).toBe("tkt_android_1");
+  expect(media.warmed).toBe(true);
+  expect(native.offer).toHaveBeenCalledWith({
+    id: "call",
+    callId: "ic-service-1",
+    dcid: 4,
+    sendOnly: true,
+    inputEnabled: false,
+  });
+  expect(warmConnection).toHaveBeenCalledWith({
+    sessionId: "thread",
+    sdp: "offer",
+    dcid: 4,
+    surface: "android",
+    voiceCallId: "ic-service-1",
+    audioOnly: true,
+  });
+  expect(native.answer).not.toHaveBeenCalled();
+
+  const activating = media.activate({ inputEnabled: true, supportsAnalysisSwap: true });
+  await answered.promise;
+  state({ id: "call", state: "open" });
+  event({
+    id: "call",
+    message: JSON.stringify({
+      type: "session.started",
+      session: { id: "sess_android_live_1" },
+    }),
+  });
+  const result = await activating;
+
+  expect(result.ok).toBe(true);
+  expect(native.answer).toHaveBeenCalledWith({ id: "call", sdp: "v=0\r\nwarm-answer" });
+  expect(native.setAudio).toHaveBeenCalledWith({
+    id: "call",
+    inputEnabled: true,
+    outputEnabled: true,
+  });
+  expect(activateConnection).toHaveBeenCalledWith({
+    sessionId: "thread",
+    connectionEpoch: 7,
+    ticketId: "tkt_android_1",
+    providerSessionId: "sess_android_live_1",
+    surface: "android",
+    voiceCallId: "ic-service-1",
+    supportsAnalysisSwap: true,
+  });
+  expect(reportedLatency).toHaveLength(1);
+  expect((reportedLatency[0] as { connectMode: string }).connectMode).toBe("instant_connect");
+  expect((reportedLatency[0] as { surface: string }).surface).toBe("android");
+  expect(revokeConnection).not.toHaveBeenCalled();
+  await media.close();
+});
+
+test("prewarm revokes unconsumed ticket on close and falls back cleanly on expired ticket", async () => {
+  const { native, hooks, session } = harness(4);
+  const revokeConnection = mock(async () => {});
+  const media = new AndroidOpenAiMedia(
+    "call",
+    session,
+    {
+      ...hooks,
+      surface: "ios",
+      warmConnection: async () => ({
+        ticketId: "tkt_ios_unconsumed",
+        answerSdp: "v=0\r\nwarm-answer",
+        expiresAtMs: Date.now() + 600_000,
+      }),
+      activateConnection: async () => ({
+        ok: false as const,
+        connectMode: "instant_connect_fallback" as const,
+        fallbackReason: "expired",
+      }),
+      revokeConnection,
+    },
+    native,
+  );
+  await media.prewarm();
+  await media.close();
+  expect(revokeConnection).toHaveBeenCalledWith("tkt_ios_unconsumed");
+
+  // Expired ticket check on activate.
+  const revokeExpired = mock(async () => {});
+  const expiring = new AndroidOpenAiMedia(
+    "call",
+    session,
+    {
+      ...hooks,
+      surface: "android",
+      warmConnection: async () => ({
+        ticketId: "tkt_expired",
+        answerSdp: "v=0\r\nwarm-answer",
+        expiresAtMs: Date.now() + 5_000, // inside 30s safety margin
+      }),
+      activateConnection: async () => ({
+        ok: true as const,
+        providerSessionId: "unused",
+        connectMode: "instant_connect" as const,
+        ticketAgeMs: 0,
+        refreshedCount: 0,
+      }),
+      revokeConnection: revokeExpired,
+    },
+    native,
+  );
+  await expiring.prewarm();
+  const fallback = await expiring.activate();
+  expect(fallback).toEqual({
+    ok: false,
+    connectMode: "instant_connect_fallback",
+    fallbackReason: "expired",
+    ticketId: "tkt_expired",
+  });
+  expect(revokeExpired).toHaveBeenCalledWith("tkt_expired");
+  await expiring.close();
+});
