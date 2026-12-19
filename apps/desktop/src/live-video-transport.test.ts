@@ -1465,7 +1465,8 @@ describe("swap error safety, async transceiver races, and stats publishing", () 
     expect(app).toContain("getPeerGeneration: () => liveVideo.getPeerGeneration()");
     expect(app).toContain("getSwapGeneration: () => activeSwapGeneration");
     expect(app).toContain("isSwapping: () => liveVideo.isSwapping()");
-    expect(app).toContain('type: "client.analysis_swap.cancelled"');
+    // An exhausted swap retires the old peer instead of claiming it was restored.
+    expect(app).not.toContain('type: "client.analysis_swap.cancelled"');
   });
 
   test("P1 #5 & P2 #7: stats publisher suppresses publishes while swapping and readStats fences sourceEpoch + resets lastStats across switchScreenShare", async () => {

@@ -1655,6 +1655,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   };
   const openAiConnections = new Map<string, OpenAiConnection>();
   const clearAnalysis = (sessionId: string) => {
+    analysisEpochBySession.delete(sessionId);
+    analysisFallbackQuerySeqBySession.delete(sessionId);
+    const companionTeardown = analysisCompanion.exit(sessionId);
+    if (companionTeardown) service?.broadcastAnalysisCompanion(sessionId, companionTeardown);
     void analysisCoordinator?.exit(sessionId).catch((error: unknown) => options.onError?.(error));
   };
   options.openAiRealtime?.setCallClosedObserver?.((sessionId, providerSessionId) => {
@@ -3344,11 +3348,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     } else {
       options.camera?.pauseProviderLeg?.(sessionId);
     }
-    analysisEpochBySession.delete(sessionId);
-    analysisFallbackQuerySeqBySession.delete(sessionId);
-    const companionTeardown = analysisCompanion.exit(sessionId);
-    if (companionTeardown) service?.broadcastAnalysisCompanion(sessionId, companionTeardown);
-    void analysisCoordinator?.exit(sessionId).catch((error: unknown) => options.onError?.(error));
     if (connection.state === "closed") {
       if (connection.pendingMediaReplacement && !recovering) {
         connection.pendingMediaReplacement = false;
@@ -10101,14 +10100,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             reason: "analysis_exit",
           });
         }
-        analysisEpochBySession.delete(change.voiceSessionId);
-        const companionTeardown = analysisCompanion.exit(change.voiceSessionId);
-        if (companionTeardown) {
-          service.broadcastAnalysisCompanion(change.voiceSessionId, companionTeardown);
-        }
-        void analysisCoordinator
-          ?.exit(change.voiceSessionId)
-          .catch((error: unknown) => options.onError?.(error));
+        clearAnalysis(change.voiceSessionId);
         if (!change.swap) {
           drainHiddenLateOutcomesForActiveCall(change.voiceSessionId, connection.connectionEpoch);
           const eligible = ledger.eligibleDelegation(

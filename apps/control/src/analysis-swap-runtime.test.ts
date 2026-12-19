@@ -1259,8 +1259,10 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
           summary: "private-query-41",
         });
       }
+      expect(runtime.analysisCompanion.isActive(sessionId)).toBeTrue();
       analysisSocket.emit({ type: "session.closed" });
       if (mode === "parked") await Bun.sleep(90);
+      expect(runtime.analysisCompanion.isActive(sessionId)).toBeFalse();
       expect(runtime.analysisScratchpad!.listPins(sessionId)).toEqual([]);
       expect(runtime.getAnalysisExitTakeaway(sessionId)).toBeUndefined();
       expect((await offer()).ok).toBe(true);
@@ -1608,7 +1610,7 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
     await Bun.sleep(25);
     expect(cameras.isVideoTransmitting(sessionId)).toBe(true);
 
-    // Exit analysis back to normal so we can test retry preservation and explicit restore next.
+    // Exit requires a clean peer even if an older client asks to resume the private one.
     expect(
       (
         await fetch(
@@ -1622,7 +1624,7 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
       ).status,
     ).toBe(200);
     await Bun.sleep(20);
-    // P0 #1 (c): Desktop fails all retries and sends client.analysis_swap.cancelled before restoring oldPeer!
+    // A stale restore must not reopen a sealed source or its video metering.
     conn1.socket.send(
       JSON.stringify({
         type: "client.analysis_swap.cancelled",
@@ -1631,12 +1633,27 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
         swapGeneration: 2,
       }),
     );
-    await Bun.sleep(25);
+    await Bun.sleep(10);
+    expect(cameras.isAnalysisSwapInProgress(sessionId)).toBe(true);
+    expect(cameras.getVideoSenderState(sessionId)?.paused).toBe(true);
+    expect(gateway.hasPendingAnalysisSwap(sessionId)).toBe(true);
+    const cleanExit = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        sessionId,
+        connectionEpoch,
+        sdp: "v=0\r\n",
+        supportsAnalysisSwap: true,
+        analysisSwap: "exit",
+        swapGeneration: 2,
+      }),
+    });
+    expect(cleanExit.status).toBe(200);
     expect(cameras.isAnalysisSwapInProgress(sessionId)).toBe(false);
-    expect(cameras.getVideoSenderState(sessionId)?.paused).toBe(false);
 
     clock = 9_000;
-    sendStats(conn1.socket, connectionEpoch, 0, "screen", 80_000, 50);
+    sendStats(conn1.socket, connectionEpoch, 2, "screen", 80_000, 50);
     await Bun.sleep(25);
     expect(cameras.isVideoTransmitting(sessionId)).toBe(true);
 

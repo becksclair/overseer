@@ -7053,6 +7053,8 @@ export class OpenAiLiveGateway {
     if (swapGeneration !== undefined && call.pendingSwap.generation !== swapGeneration) {
       return false;
     }
+    // A client cannot restore a peer that has already handled private speech.
+    if (call.privateExit || call.providerEnded) return false;
     const cancelled = call.pendingSwap;
     call.pendingSwap = undefined;
     if (call.pendingSwapTimer) {
