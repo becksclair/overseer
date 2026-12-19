@@ -967,9 +967,17 @@ async function startDaemon(
       >
     | undefined;
   const recordingsDirectory = process.env.OVERSEER_RECORD_CALLS_DIR;
-  const selftestForkFrom=process.env.OVERSEER_SELFTEST_FORK_FROM;
-  const zdr=process.env.OVERSEER_OPENAI_ZDR==="1";
-  if(selftestForkFrom!==undefined && (memoryProfile==="production" || !recordingsDirectory || zdr || !/^[A-Za-z0-9_-]{1,256}$/.test(selftestForkFrom) || phoneToolsFixture))throw new StartupError("A fork checkpoint requires an isolated recorded owner selftest.");
+  const selftestForkFrom = process.env.OVERSEER_SELFTEST_FORK_FROM;
+  const zdr = process.env.OVERSEER_OPENAI_ZDR === "1";
+  if (
+    selftestForkFrom !== undefined &&
+    (memoryProfile === "production" ||
+      !recordingsDirectory ||
+      zdr ||
+      !/^[A-Za-z0-9_-]{1,256}$/.test(selftestForkFrom) ||
+      phoneToolsFixture)
+  )
+    throw new StartupError("A fork checkpoint requires an isolated recorded owner selftest.");
   const decisions = {
     apiKey: openAiApiKey,
     fetch: notedJudgeFetch(),
@@ -1328,8 +1336,9 @@ async function startDaemon(
     brainRule,
     listLearnedProcedures,
     liveContextEnabled: process.env.OVERSEER_LIVE_CONTEXT_BRIEFING !== "0",
-    liveForksEnabled: process.env.OVERSEER_LIVE_FORKS==="1" && Boolean(recordingsDirectory) && !zdr,
-    ...(selftestForkFrom && {selftestForkFrom}),
+    liveForksEnabled:
+      process.env.OVERSEER_LIVE_FORKS === "1" && Boolean(recordingsDirectory) && !zdr,
+    ...(selftestForkFrom && { selftestForkFrom }),
     ...(liveContextFixture ? { liveContextFixture } : {}),
     episodeRefiner: {
       brain: brain.manager,

@@ -353,7 +353,7 @@ export type PreparedSession = {
   rollback(): void | Promise<void>;
 };
 export type OpenAiCallRequest = {
-  forkPointerId?:string;
+  forkPointerId?: string;
   voiceCallId?: string;
   sessionId: string;
   connectionEpoch: number;
@@ -4433,8 +4433,17 @@ export function createControlService(options: ControlServiceOptions = {}) {
           }
           const allowPhoneCallRecording =
             process.env.OVERSEER_VOICE_SELFTEST_ALLOW_PHONE_RECORDING === "1";
-          const forkPointerId=body.forkPointerId;
-          if(forkPointerId!==undefined && (typeof forkPointerId!=="string" || !/^[A-Za-z0-9_-]{1,128}$/.test(forkPointerId) || authenticated.kind!=="admin" || !authenticated.ownedDesktop || requestsPhoneCall || body.analysisSwap!==undefined))throw new Error("Invalid owner topic fork request");
+          const forkPointerId = body.forkPointerId;
+          if (
+            forkPointerId !== undefined &&
+            (typeof forkPointerId !== "string" ||
+              !/^[A-Za-z0-9_-]{1,128}$/.test(forkPointerId) ||
+              authenticated.kind !== "admin" ||
+              !authenticated.ownedDesktop ||
+              requestsPhoneCall ||
+              body.analysisSwap !== undefined)
+          )
+            throw new Error("Invalid owner topic fork request");
           const recordCalls =
             sessionChannel === "phone_call"
               ? allowPhoneCallRecording
@@ -4447,7 +4456,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 : undefined;
           return json(
             await options.createOpenAiCall({
-              ...(typeof forkPointerId==="string" && {forkPointerId}),
+              ...(typeof forkPointerId === "string" && { forkPointerId }),
               sessionId: body.sessionId,
               connectionEpoch: body.connectionEpoch,
               sdp: body.sdp,
