@@ -506,9 +506,204 @@ public final class PhoneLineReadinessTest {
         assertTrue(copy.text().contains("native_audio_attach_failed"));
         assertFalse(copy.title().toLowerCase().contains("dialing"));
 
-        // When user hangs up, guard resets to IDLE cleanly.
-        guard.onPreciseCallState(0, PhoneLineCompanionGuard.PRECISE_DISCONNECTED, 0, 9_000L);
+        // When user hangs up in MANUAL_FALLBACK, guard MUST emit STOP_AND_END so notification,
+        // wake lock, and call state clean up (S3 + Bugbot #1)!
+        var endedTransition = guard.onPreciseCallState(0, PhoneLineCompanionGuard.PRECISE_DISCONNECTED, 0, 9_000L);
+        assertEquals(PhoneLineCompanionGuard.ActionType.STOP_AND_END, endedTransition.action());
+        assertEquals("companion-44", endedTransition.callId());
+        assertEquals("+34912345678", endedTransition.phoneNumber());
+        assertEquals(PhoneLineCallState.STATE_ENDED, endedTransition.mappedCallState());
         assertEquals(PhoneLineCompanionGuard.Phase.IDLE, guard.phase());
         assertTrue(guard.armOutboundCall("companion-46", "+34919999999", 10_000L));
+    }
+
+    @Test
+    public void companionGuardManualFallbackIsIdempotentAndPreservesDetachAcrossTakeOver() {
+        PhoneLineCompanionGuard guard = new PhoneLineCompanionGuard();
+        assertTrue(guard.armOutboundCall("companion-50", "+34912345678", 1_000L));
+        guard.onPreciseCallState(0, PhoneLineCompanionGuard.PRECISE_DIALING, 0, 1_500L);
+        guard.onPreciseCallState(0, PhoneLineCompanionGuard.PRECISE_ACTIVE, 0, 3_000L);
+
+        // First markManualFallback transitions ACTIVE -> MANUAL_FALLBACK.
+        var first = guard.markManualFallback(PhoneLineDuplexMonitor.REASON_DUPLEX_RX_STALLED);
+        assertTrue(first.hadOwnedCall());
+        assertEquals(PhoneLineCompanionGuard.Phase.MANUAL_FALLBACK, first.phase());
+
+        // Second markManualFallback MUST be idempotent and MUST NOT resetLocked() mid-call!
+        var second = guard.markManualFallback(PhoneLineDuplexMonitor.REASON_NATIVE_AUDIO_ATTACH_FAILED);
+        assertFalse(second.hadOwnedCall());
+        assertEquals(PhoneLineCompanionGuard.Phase.MANUAL_FALLBACK, second.phase());
+        assertEquals(PhoneLineCompanionGuard.Phase.MANUAL_FALLBACK, guard.phase());
+        assertTrue(guard.hasActiveOrTakenOverCall());
+
+        // Tapping Take Over from MANUAL_FALLBACK transitions cleanly to TAKEN_OVER without resetting!
+        var takenOver = guard.markTakenOver();
+        assertTrue(takenOver.hadOwnedCall());
+        assertEquals(PhoneLineCompanionGuard.Phase.TAKEN_OVER, takenOver.phase());
+        assertEquals(PhoneLineCompanionGuard.Phase.TAKEN_OVER, guard.phase());
+        assertTrue(guard.hasActiveOrTakenOverCall());
+
+        // Late markManualFallback after TAKEN_OVER preserves TAKEN_OVER without resetting!
+        var lateFallback = guard.markManualFallback(PhoneLineDuplexMonitor.REASON_SHIZUKU_DIED);
+        assertFalse(lateFallback.hadOwnedCall());
+        assertEquals(PhoneLineCompanionGuard.Phase.TAKEN_OVER, lateFallback.phase());
+        assertEquals(PhoneLineCompanionGuard.Phase.TAKEN_OVER, guard.phase());
+        assertFalse(guard.armOutboundCall("companion-blocked", "+34910000000", 5_000L));
+    }
+
+    @Test
+    public void idleUnboundInCallServiceIsHealthyWhileRingingAutoAnswerStillRequiresBoundService() {
+        var idleInputs = new PhoneLineReadinessGate.Inputs(
+            "redmi-15c",
+            PhoneLineCallController.DEVICE_ROLE_FULL_LINE,
+            false,
+            true,
+            false, // S5: Idle InCallService is normally unbound when no call is live!
+            true,
+            true,
+            NOW_MS - 3_000L,
+            NOW_MS,
+            PhoneLineReadinessGate.DEFAULT_DAEMON_STALE_THRESHOLD_MS,
+            PhoneLineNativeAudioCapability.BACKEND_NATIVE,
+            shizukuReady(),
+            false,
+            false,
+            false,
+            false,
+            null
+        );
+
+        // Idle device health MUST report ready=true with zero errors!
+        var idleHealth = PhoneLineReadinessGate.evaluate(idleInputs);
+        assertTrue("Idle full_line device should be ready without bound InCallService", idleHealth.ready());
+        assertTrue(idleHealth.outboundDialReady());
+        assertFalse(idleHealth.failureReasons().contains(PhoneLineReadinessGate.REASON_INCALL_SERVICE_UNBOUND));
+        assertTrue(idleHealth.actionableAlerts().isEmpty());
+
+        // Actual ringing auto-answer gate MUST still require inCallServiceBound=true!
+        var autoAnswerDecision = PhoneLineCallController.evaluateAutoAnswerGate(idleInputs);
+        assertFalse(autoAnswerDecision.allowAnswer());
+        assertTrue(autoAnswerDecision.failureReasons().contains(PhoneLineReadinessGate.REASON_INCALL_SERVICE_UNBOUND));
+    }
+
+    @Test
+    public void fullLineWithStaleCompanionFlagDoesNotTriggerFalseRoleConflict() {
+        // Bugbot #3: explicit full_line + ROLE_DIALER held + companionModeEnabled=true -> NOT a role conflict!
+        assertFalse(
+            PhoneLineReadinessGate.detectRoleConflict(
+                PhoneLineCallController.DEVICE_ROLE_FULL_LINE,
+                true,
+                true
+            )
+        );
+        assertEquals(
+            PhoneLineCallController.DEVICE_ROLE_FULL_LINE,
+            PhoneLineReadinessGate.resolveAuthoritativeRole(
+                PhoneLineCallController.DEVICE_ROLE_FULL_LINE,
+                true,
+                true
+            )
+        );
+        var fullLineInputs = new PhoneLineReadinessGate.Inputs(
+            "redmi-15c",
+            PhoneLineCallController.DEVICE_ROLE_FULL_LINE,
+            true,
+            true,
+            true,
+            true,
+            true,
+            NOW_MS - 2_000L,
+            NOW_MS,
+            PhoneLineReadinessGate.DEFAULT_DAEMON_STALE_THRESHOLD_MS,
+            PhoneLineNativeAudioCapability.BACKEND_AUTO,
+            shizukuReady(),
+            false,
+            false,
+            false,
+            false,
+            null
+        );
+        var snap = PhoneLineReadinessGate.evaluate(fullLineInputs);
+        assertFalse(snap.roleConflict());
+        assertEquals(PhoneLineCallController.DEVICE_ROLE_FULL_LINE, snap.role());
+        assertTrue(snap.ready());
+
+        // Contrast: configuredRole == null + companionModeEnabled == true + ROLE_DIALER == true -> IS a conflict!
+        assertTrue(PhoneLineReadinessGate.detectRoleConflict(null, true, true));
+    }
+
+    @Test
+    public void ringingPrewarmRoleConflictCommandGuardOutboundDialGateAndAttachFailureRouting() {
+        var readyRingingInputs = new PhoneLineReadinessGate.Inputs(
+            "redmi-15c",
+            PhoneLineCallController.DEVICE_ROLE_FULL_LINE,
+            false,
+            true,
+            true,
+            true,
+            true,
+            NOW_MS - 1_000L,
+            NOW_MS,
+            PhoneLineReadinessGate.DEFAULT_DAEMON_STALE_THRESHOLD_MS,
+            PhoneLineNativeAudioCapability.BACKEND_NATIVE,
+            shizukuReady(),
+            false,
+            false,
+            false,
+            false,
+            null
+        );
+        var unreadyInputs = new PhoneLineReadinessGate.Inputs(
+            "redmi-15c",
+            PhoneLineCallController.DEVICE_ROLE_FULL_LINE,
+            false,
+            true,
+            true,
+            true,
+            false, // daemon disconnected
+            NOW_MS - 1_000L,
+            NOW_MS,
+            PhoneLineReadinessGate.DEFAULT_DAEMON_STALE_THRESHOLD_MS,
+            PhoneLineNativeAudioCapability.BACKEND_NATIVE,
+            shizukuReady(),
+            false,
+            false,
+            false,
+            false,
+            null
+        );
+
+        // S1: Redmi ringing prewarm requires autoAnswerEnabled AND passing readiness gate!
+        assertTrue(PhoneLineCallController.shouldPrewarmOnRinging(true, readyRingingInputs));
+        assertFalse(PhoneLineCallController.shouldPrewarmOnRinging(false, readyRingingInputs));
+        assertFalse(PhoneLineCallController.shouldPrewarmOnRinging(true, unreadyInputs));
+
+        // S8: Role conflict rejects non-manual commands while allowing manual user actions.
+        var remoteBlocked = PhoneLineCallController.checkRoleConflictCommandGuard(false, true, "Role conflict");
+        assertNotNull(remoteBlocked);
+        assertFalse(remoteBlocked.ok());
+        assertTrue(remoteBlocked.error().contains("Role conflict"));
+        assertTrue(PhoneLineCallController.checkRoleConflictCommandGuard(true, true, "Role conflict") == null);
+
+        // S9: Remote full_line placeCall blocked when outboundDialReady() is false; manual stays unblocked.
+        var remoteDialBlocked = PhoneLineCallController.evaluateFullLineOutboundDialGate(unreadyInputs, false);
+        assertNotNull(remoteDialBlocked);
+        assertFalse(remoteDialBlocked.ok());
+        assertTrue(PhoneLineCallController.evaluateFullLineOutboundDialGate(unreadyInputs, true) == null);
+        assertTrue(PhoneLineCallController.evaluateFullLineOutboundDialGate(readyRingingInputs, false) == null);
+
+        // S10: Redmi attach failure chooses EITHER Vocalis USB fallback OR manual handset fallback — never both!
+        assertEquals(
+            PhoneLineCallController.FullLineAttachFailureAction.FALLBACK_TO_VOCALIS_USB,
+            PhoneLineCallController.planFullLineAttachFailureAction(true, true)
+        );
+        assertEquals(
+            PhoneLineCallController.FullLineAttachFailureAction.TRIGGER_MANUAL_FALLBACK,
+            PhoneLineCallController.planFullLineAttachFailureAction(true, false)
+        );
+        assertEquals(
+            PhoneLineCallController.FullLineAttachFailureAction.TRIGGER_MANUAL_FALLBACK,
+            PhoneLineCallController.planFullLineAttachFailureAction(false, true)
+        );
     }
 }

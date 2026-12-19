@@ -478,13 +478,14 @@ describe.skipIf(!CAN_RUN_FAKE_GATEWAY_E2E)(
         expect(createCallLog.length).toBe(0);
         expect(callerAudioChunks.length).toBe(0);
 
-        // 2. Cellular "ringing" may prewarm signaling, while strictly gating ZERO audio until "active".
+        // 2. Cellular "ringing" prewarms local peer only; MUST NOT call POST /v1/openai/calls or send audio until "active".
         await bridge.handleCellularCallState({
           state: "ringing",
           callId: "call-e2e-1",
           callerNumber: "+34600111222",
           direction: "inbound",
         });
+        expect(createCallLog.length).toBe(0);
         expect(bridge.currentCall).toBeNull();
         expect(bridge.mediaGate.mediaGateOpen).toBe(false);
         expect(callerAudioChunks.length).toBe(0);

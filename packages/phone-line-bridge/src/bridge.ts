@@ -53,6 +53,7 @@ export const DEFAULT_BRIDGE_HEALTH_TIMEOUT_MS = 2_000 as const;
 export const DEFAULT_SPEECH_RMS_THRESHOLD = 250 as const;
 export const DEFAULT_SILENCE_HOLD_MS = 450 as const;
 export const DEFAULT_DUPLEX_STALL_THRESHOLD_MS = 4_000 as const;
+export const DEFAULT_DUPLEX_CHECK_INTERVAL_MS = 500 as const;
 
 export type HttpOverseerSignalingOptions = {
   baseUrl: string;
@@ -231,19 +232,25 @@ export type MediaGateSnapshot = {
   droppedPreActivePlaybackFrames: number;
 };
 
-type PreparedPeerSession = {
+/**
+ * Local-only prewarmed WebRTC peer prepared during cellular `ringing`/`dialing`.
+ * NEVER calls `POST /v1/openai/calls` before cellular `active` — only allocates the local session,
+ * constructs the local peer, gathers local SDP offer/ICE, and builds resamplers.
+ */
+type PrewarmedLocalPeer = {
   callId: string;
   sessionId: string;
   connectionEpoch: number;
   callerNumber: string | null;
   callDirection: CellularCallDirection;
   peer: WebRtcAudioPeer;
+  offerSdp: string;
   release: (() => void) | null;
   unsubscribeModelAudio: () => void;
   captureToModelResampler: Pcm16Resampler;
   modelToPlaybackResampler: Pcm16Resampler;
-  prewarmStartedAtMs: number | null;
-  prewarmReadyAtMs: number | null;
+  prewarmStartedAtMs: number;
+  prewarmReadyAtMs: number;
 };
 
 type CallTelemetryState = {
@@ -298,8 +305,9 @@ export type PhoneLineBridgeOptions = {
         release?: () => void;
       };
   /**
-   * Enables signaling-only WebRTC prewarm during cellular `ringing` / `dialing` while keeping the
-   * strict `cellularState === "active"` media gate closed (defaults to `true`).
+   * Enables local-only WebRTC peer + SDP/ICE prewarm during cellular `ringing` / `dialing` while
+   * deferring `POST /v1/openai/calls` and keeping the strict `cellularState === "active"` media
+   * gate closed until cellular `active` (defaults to `true`).
    */
   prewarmOnRinging?: boolean;
   /** Optional monotonic/wall clock override for deterministic latency & stall testing. */
@@ -310,6 +318,8 @@ export type PhoneLineBridgeOptions = {
   silenceHoldMs?: number;
   /** Duplex stall threshold in ms before reporting duplex fallback (default 4000 ms). */
   duplexStallThresholdMs?: number;
+  /** Periodic duplex health check interval in ms during ACTIVE calls (default 500 ms; 0 disables timer). */
+  duplexCheckIntervalMs?: number;
   /** Max milliseconds `stop()` waits for queued bridge-health flushes before completing (default 2000 ms). */
   healthFlushTimeoutMs?: number;
   onCallStarted?: (call: ActiveBridgedCall) => void;
@@ -336,9 +346,10 @@ function computePcm16Rms(bytes: Uint8Array): number {
  * Standalone Overseer Phone-Line Bridge (runs outside `overseerd`'s core event loop).
  *
  * Critical invariants:
- * 1. STRICT ACTIVE MEDIA GATE: Signaling may prewarm during cellular `ringing`/`dialing`,
- *    but ZERO caller capture frames reach the model (`txMuted = true`) and ZERO model playback
- *    frames reach telephony (`rxMuted = true`) until Android cellular state is strictly `"active"`.
+ * 1. STRICT ACTIVE MEDIA GATE & NO PREMATURE OPENAI CALLS: Local peer + SDP/ICE offer gathering
+ *    may prewarm during cellular `ringing`/`dialing`, but `POST /v1/openai/calls` is invoked ONLY
+ *    on Android cellular `state === "active"`, and ZERO caller capture frames (`txMuted = true`)
+ *    or model playback frames (`rxMuted = true`) flow until cellular state is strictly `"active"`.
  *    Vocalis USB `state: "active"` NEVER starts or opens a call.
  * 2. STRICT zero-audio retention: `recordCalls: false` is hard-coded on every `createCall` and
  *    telemetry payload, and zero PCM/WAV/M4A files are ever persisted to disk.
@@ -356,6 +367,7 @@ export class PhoneLineBridge {
   private readonly speechRmsThreshold: number;
   private readonly silenceHoldMs: number;
   private readonly duplexStallThresholdMs: number;
+  private readonly duplexCheckIntervalMs: number;
   private readonly onCallStarted?: (call: ActiveBridgedCall) => void;
   private readonly onCallEnded?: (call: ActiveBridgedCall, reason: string) => void;
   private readonly onLatencyMetrics?: (metrics: PhoneLineCallLatencyMetrics) => void;
@@ -371,7 +383,7 @@ export class PhoneLineBridge {
   private droppedPreActiveCaptureFrames = 0;
   private droppedPreActivePlaybackFrames = 0;
 
-  private prewarmedSession: PreparedPeerSession | null = null;
+  private prewarmedSession: PrewarmedLocalPeer | null = null;
   private activeCall: ActiveBridgedCall | null = null;
   private activePeer: WebRtcAudioPeer | null = null;
   private activeSessionRelease: (() => void) | null = null;
@@ -380,6 +392,7 @@ export class PhoneLineBridge {
   private modelToPlaybackResampler: Pcm16Resampler | null = null;
   private callTelemetry: CallTelemetryState | null = null;
   private lastLatencyMetrics: PhoneLineCallLatencyMetrics | null = null;
+  private duplexWatchdogTimer: ReturnType<typeof setInterval> | null = null;
   private vocalisSampleRate: number = VOCALIS_SAMPLE_RATE;
   private playbackChunker = new PcmFrameChunker(VOCALIS_FRAME_BYTES);
   private transitionChain: Promise<void> = Promise.resolve();
@@ -396,6 +409,7 @@ export class PhoneLineBridge {
     this.silenceHoldMs = options.silenceHoldMs ?? DEFAULT_SILENCE_HOLD_MS;
     this.duplexStallThresholdMs =
       options.duplexStallThresholdMs ?? DEFAULT_DUPLEX_STALL_THRESHOLD_MS;
+    this.duplexCheckIntervalMs = options.duplexCheckIntervalMs ?? DEFAULT_DUPLEX_CHECK_INTERVAL_MS;
     this.onCallStarted = options.onCallStarted;
     this.onCallEnded = options.onCallEnded;
     this.onLatencyMetrics = options.onLatencyMetrics;
@@ -529,6 +543,7 @@ export class PhoneLineBridge {
   }
 
   async stop(): Promise<void> {
+    this.stopDuplexWatchdog();
     await this.handleCellularCallState({ state: "idle" });
     this.gateway.close();
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -566,7 +581,7 @@ export class PhoneLineBridge {
 
     // Native on-device duplex audio (Shizuku / Root priv-app) owns this cellular call, OR the user
     // explicitly selected Native-only (`audioBackend === "native"`): yield cleanly so Vocalis never
-    // opens a duplicate or unwanted OpenAI session (including prewarmed signaling).
+    // opens a duplicate or unwanted OpenAI session (including prewarmed local peers).
     const nativeOnlySelected =
       event.audioBackend === "native" || event.nativeAudio?.audioBackend === "native";
     if (event.nativeAudio?.active === true || nativeOnlySelected) {
@@ -574,7 +589,7 @@ export class PhoneLineBridge {
         event.nativeAudio?.active === true
           ? "yielded_to_native_audio"
           : "yielded_to_native_only_backend";
-      await this.abortPrewarmedSession(reason);
+      await this.abortPrewarmedSession();
       if (this.activeCall) {
         await this.teardownActiveCall(reason);
       }
@@ -582,7 +597,7 @@ export class PhoneLineBridge {
     }
 
     if (event.state === "idle" || event.state === "ended") {
-      await this.abortPrewarmedSession(`cellular_${event.state}_before_active`);
+      await this.abortPrewarmedSession();
       await this.teardownActiveCall(`cellular_${event.state}`);
       return;
     }
@@ -593,23 +608,31 @@ export class PhoneLineBridge {
       if (!this.prewarmOnRinging || this.activeCall) {
         return;
       }
-      const targetCallId = event.callId ?? `cellular-${crypto.randomUUID()}`;
-      if (this.prewarmedSession && this.prewarmedSession.callId === targetCallId) {
+      // S7: Do not prewarm Vocalis bridge when Android native audio is available in auto/native mode.
+      const effectiveBackend = event.audioBackend ?? event.nativeAudio?.audioBackend ?? "auto";
+      if (effectiveBackend !== "vocalis" && event.nativeAudio?.available === true) {
+        await this.abortPrewarmedSession();
+        return;
+      }
+      // S7: Reuse existing prewarmed peer on repeated ringing updates when callId is omitted or matches.
+      if (
+        this.prewarmedSession &&
+        (!event.callId || this.prewarmedSession.callId === event.callId)
+      ) {
         return;
       }
       if (this.prewarmedSession) {
-        await this.abortPrewarmedSession("replaced_by_new_prewarm");
+        await this.abortPrewarmedSession();
       }
+      const targetCallId = event.callId ?? `cellular-${crypto.randomUUID()}`;
       this.droppedPreActiveCaptureFrames = 0;
       this.droppedPreActivePlaybackFrames = 0;
       const prewarmStartedAt = this.nowMs();
-      const prepared = await this.createPreparedPeerSession(event, targetCallId, prewarmStartedAt);
-      // Confirm cellular state has not already transitioned away while signaling ran.
-      if (this.cellularState !== "ringing" && this.cellularState !== "dialing") {
-        await this.disposePreparedSession(prepared);
-        return;
-      }
-      this.prewarmedSession = prepared;
+      this.prewarmedSession = await this.createLocalPrewarmedPeer(
+        event,
+        targetCallId,
+        prewarmStartedAt,
+      );
       return;
     }
 
@@ -625,10 +648,7 @@ export class PhoneLineBridge {
       await this.teardownActiveCall("replaced_by_new_cellular_call");
     }
 
-    const callId =
-      event.callId ?? this.prewarmedSession?.callId ?? `cellular-${crypto.randomUUID()}`;
-
-    let prepared: PreparedPeerSession;
+    let prepared: PrewarmedLocalPeer;
     let wasPrewarmed = false;
     if (this.prewarmedSession && (!event.callId || this.prewarmedSession.callId === event.callId)) {
       prepared = this.prewarmedSession;
@@ -636,79 +656,112 @@ export class PhoneLineBridge {
       wasPrewarmed = true;
     } else {
       if (this.prewarmedSession) {
-        await this.abortPrewarmedSession("replaced_by_new_active_call");
+        await this.abortPrewarmedSession();
       }
+      const callId = event.callId ?? `cellular-${crypto.randomUUID()}`;
       this.droppedPreActiveCaptureFrames = 0;
       this.droppedPreActivePlaybackFrames = 0;
-      prepared = await this.createPreparedPeerSession(event, callId, null);
+      prepared = await this.createLocalPrewarmedPeer(event, callId, activeEnteredAtMs);
     }
 
-    this.captureToModelResampler = prepared.captureToModelResampler;
-    this.modelToPlaybackResampler = prepared.modelToPlaybackResampler;
-    this.playbackChunker = new PcmFrameChunker(this.gateway.expectedFrameBytes);
+    let callCreated = false;
+    try {
+      // S1: Submit the already-gathered SDP offer to POST /v1/openai/calls ONLY on cellular ACTIVE!
+      const { answerSdp, outputGainDb } = await this.signaling.createCall({
+        sessionId: prepared.sessionId,
+        connectionEpoch: prepared.connectionEpoch,
+        sdp: prepared.offerSdp,
+        sessionChannel: "phone_call",
+        callerNumber: prepared.callerNumber,
+        callDirection: prepared.callDirection,
+        recordCalls: false,
+      });
+      callCreated = true;
+      if (outputGainDb !== undefined) {
+        prepared.peer.setOutputGainDb?.(outputGainDb);
+      }
+      await prepared.peer.applyAnswer(answerSdp);
 
-    const mediaGateOpenedAtMs = this.nowMs();
-    this.mediaGateOpen = true;
+      this.captureToModelResampler = prepared.captureToModelResampler;
+      this.modelToPlaybackResampler = prepared.modelToPlaybackResampler;
+      this.playbackChunker = new PcmFrameChunker(this.gateway.expectedFrameBytes);
 
-    const callRecord: ActiveBridgedCall = {
-      callId: prepared.callId,
-      sessionId: prepared.sessionId,
-      connectionEpoch: prepared.connectionEpoch,
-      callerNumber: prepared.callerNumber,
-      callDirection: prepared.callDirection,
-      startedAt: new Date(activeEnteredAtMs).toISOString(),
-      callerFramesForwarded: 0,
-      modelFramesForwarded: 0,
-      prewarmed: wasPrewarmed,
-      mediaGateOpen: true,
-      droppedPreActiveCaptureFrames: this.droppedPreActiveCaptureFrames,
-      droppedPreActivePlaybackFrames: this.droppedPreActivePlaybackFrames,
-    };
+      const mediaGateOpenedAtMs = this.nowMs();
+      this.mediaGateOpen = true;
 
-    const ringToPrewarmReadyMs =
-      wasPrewarmed && prepared.prewarmStartedAtMs !== null && prepared.prewarmReadyAtMs !== null
+      const callRecord: ActiveBridgedCall = {
+        callId: prepared.callId,
+        sessionId: prepared.sessionId,
+        connectionEpoch: prepared.connectionEpoch,
+        callerNumber: prepared.callerNumber,
+        callDirection: prepared.callDirection,
+        startedAt: new Date(activeEnteredAtMs).toISOString(),
+        callerFramesForwarded: 0,
+        modelFramesForwarded: 0,
+        prewarmed: wasPrewarmed,
+        mediaGateOpen: true,
+        droppedPreActiveCaptureFrames: this.droppedPreActiveCaptureFrames,
+        droppedPreActivePlaybackFrames: this.droppedPreActivePlaybackFrames,
+      };
+
+      const ringToPrewarmReadyMs = wasPrewarmed
         ? Math.max(0, prepared.prewarmReadyAtMs - prepared.prewarmStartedAtMs)
         : null;
 
-    this.callTelemetry = {
-      callId: prepared.callId,
-      sessionId: prepared.sessionId,
-      ringToPrewarmReadyMs,
-      activeAtMs: activeEnteredAtMs,
-      activeToMediaGateOpenMs: Math.max(0, mediaGateOpenedAtMs - activeEnteredAtMs),
-      activeToFirstGreetingMs: null,
-      turnLatencyMs: [],
-      bargeInLatencyMs: [],
-      duplexFallbackTriggered: false,
-      lastCaptureAtMs: mediaGateOpenedAtMs,
-      lastPlaybackAtMs: mediaGateOpenedAtMs,
-      playbackDemandAtMs: null,
-      callerSpeaking: false,
-      callerLastSpeechAtMs: null,
-      callerSpeechEndedAtMs: null,
-      assistantSpeaking: false,
-      assistantLastSpeechAtMs: null,
-      bargeInStartedAtMs: null,
-    };
+      this.callTelemetry = {
+        callId: prepared.callId,
+        sessionId: prepared.sessionId,
+        ringToPrewarmReadyMs,
+        activeAtMs: activeEnteredAtMs,
+        activeToMediaGateOpenMs: Math.max(0, mediaGateOpenedAtMs - activeEnteredAtMs),
+        activeToFirstGreetingMs: null,
+        turnLatencyMs: [],
+        bargeInLatencyMs: [],
+        duplexFallbackTriggered: false,
+        lastCaptureAtMs: mediaGateOpenedAtMs,
+        lastPlaybackAtMs: mediaGateOpenedAtMs,
+        playbackDemandAtMs: null,
+        callerSpeaking: false,
+        callerLastSpeechAtMs: null,
+        callerSpeechEndedAtMs: null,
+        assistantSpeaking: false,
+        assistantLastSpeechAtMs: null,
+        bargeInStartedAtMs: null,
+      };
 
-    this.activePeer = prepared.peer;
-    this.activeCall = callRecord;
-    this.activeSessionRelease = prepared.release;
-    this.unsubscribeModelAudio = prepared.unsubscribeModelAudio;
-    this.onCallStarted?.({ ...callRecord });
+      this.activePeer = prepared.peer;
+      this.activeCall = callRecord;
+      this.activeSessionRelease = prepared.release;
+      this.unsubscribeModelAudio = prepared.unsubscribeModelAudio;
+      this.startDuplexWatchdog();
+      this.onCallStarted?.({ ...callRecord });
+    } catch (error) {
+      await this.disposeLocalPeer(prepared);
+      if (callCreated) {
+        await this.signaling
+          .endCall({
+            sessionId: prepared.sessionId,
+            connectionEpoch: prepared.connectionEpoch,
+          })
+          .catch(() => undefined);
+      }
+      throw error;
+    }
   }
 
-  private async createPreparedPeerSession(
+  /**
+   * Local-only peer + SDP offer prewarm (never calls `POST /v1/openai/calls`).
+   */
+  private async createLocalPrewarmedPeer(
     event: CellularCallStateEvent,
     callId: string,
-    prewarmStartedAtMs: number | null,
-  ): Promise<PreparedPeerSession> {
+    prewarmStartedAtMs: number,
+  ): Promise<PrewarmedLocalPeer> {
     const callDirection: CellularCallDirection = event.direction ?? "inbound";
     const callerNumber = event.callerNumber ?? null;
     const allocated = await this.allocateSession(event);
 
     let peer: WebRtcAudioPeer | null = null;
-    let callCreated = false;
     let unsubscribeModelAudio: (() => void) | null = null;
     try {
       peer = await this.peerFactory.createPeer({
@@ -719,25 +772,10 @@ export class PhoneLineBridge {
         ...(allocated.outputGainDb !== undefined ? { outputGainDb: allocated.outputGainDb } : {}),
       });
       const offerSdp = await peer.createOffer();
-      const { answerSdp, outputGainDb } = await this.signaling.createCall({
-        sessionId: allocated.sessionId,
-        connectionEpoch: allocated.connectionEpoch,
-        sdp: offerSdp,
-        sessionChannel: "phone_call",
-        callerNumber,
-        callDirection,
-        recordCalls: false,
-      });
-      callCreated = true;
-      if (outputGainDb !== undefined) {
-        peer.setOutputGainDb?.(outputGainDb);
-      }
-      await peer.applyAnswer(answerSdp);
-
       const vocalisRate = this.vocalisSampleRate;
       const captureToModelResampler = new Pcm16Resampler(vocalisRate, peer.sampleRate);
       const modelToPlaybackResampler = new Pcm16Resampler(peer.sampleRate, vocalisRate);
-      // Subscribe immediately so any premature model audio arriving before cellular `active`
+      // Subscribe immediately so any premature model audio emitted before cellular `active`
       // is explicitly observed and dropped at the strict ACTIVE media gate.
       unsubscribeModelAudio = peer.onModelAudio((modelPcm16) => {
         this.handleModelAudio(modelPcm16);
@@ -750,12 +788,13 @@ export class PhoneLineBridge {
         callerNumber,
         callDirection,
         peer,
+        offerSdp,
         release: allocated.release ?? null,
         unsubscribeModelAudio,
         captureToModelResampler,
         modelToPlaybackResampler,
         prewarmStartedAtMs,
-        prewarmReadyAtMs: prewarmStartedAtMs !== null ? this.nowMs() : null,
+        prewarmReadyAtMs: this.nowMs(),
       };
     } catch (error) {
       try {
@@ -766,14 +805,6 @@ export class PhoneLineBridge {
       if (peer) {
         await Promise.resolve(peer.close()).catch(() => undefined);
       }
-      if (callCreated) {
-        await this.signaling
-          .endCall({
-            sessionId: allocated.sessionId,
-            connectionEpoch: allocated.connectionEpoch,
-          })
-          .catch(() => undefined);
-      }
       try {
         allocated.release?.();
       } catch {
@@ -783,14 +814,14 @@ export class PhoneLineBridge {
     }
   }
 
-  private async abortPrewarmedSession(_reason: string): Promise<void> {
+  private async abortPrewarmedSession(): Promise<void> {
     const prewarmed = this.prewarmedSession;
     this.prewarmedSession = null;
     if (!prewarmed) return;
-    await this.disposePreparedSession(prewarmed);
+    await this.disposeLocalPeer(prewarmed);
   }
 
-  private async disposePreparedSession(prepared: PreparedPeerSession): Promise<void> {
+  private async disposeLocalPeer(prepared: PrewarmedLocalPeer): Promise<void> {
     try {
       prepared.unsubscribeModelAudio();
     } catch {
@@ -802,17 +833,25 @@ export class PhoneLineBridge {
       this.onError?.(error instanceof Error ? error : new Error(String(error)));
     }
     try {
-      await this.signaling.endCall({
-        sessionId: prepared.sessionId,
-        connectionEpoch: prepared.connectionEpoch,
-      });
-    } catch (error) {
-      this.onError?.(error instanceof Error ? error : new Error(String(error)));
-    }
-    try {
       prepared.release?.();
     } catch {
       // Ignore control socket release errors during teardown.
+    }
+  }
+
+  private startDuplexWatchdog(): void {
+    this.stopDuplexWatchdog();
+    if (this.duplexCheckIntervalMs <= 0) return;
+    this.duplexWatchdogTimer = setInterval(() => {
+      this.checkDuplexHealth();
+    }, this.duplexCheckIntervalMs);
+    this.duplexWatchdogTimer.unref?.();
+  }
+
+  private stopDuplexWatchdog(): void {
+    if (this.duplexWatchdogTimer !== null) {
+      clearInterval(this.duplexWatchdogTimer);
+      this.duplexWatchdogTimer = null;
     }
   }
 
@@ -864,17 +903,19 @@ export class PhoneLineBridge {
       return;
     }
     try {
-      const now = this.nowMs();
-      if (this.callTelemetry && this.callTelemetry.playbackDemandAtMs === null) {
-        this.callTelemetry.playbackDemandAtMs = now;
-      }
       const resampled48k = this.modelToPlaybackResampler.processBytes(modelPcm16);
       if (resampled48k.byteLength === 0) return;
       const frames = this.playbackChunker.push(resampled48k);
       for (const frame of frames) {
         if (this.gateway.sendPlaybackFrame(frame)) {
           this.activeCall.modelFramesForwarded += 1;
+          if (this.callTelemetry) {
+            // S6: Clear pending playback demand on successful write so quiet listening never trips TX stall.
+            this.callTelemetry.playbackDemandAtMs = null;
+          }
           this.updatePlaybackTelemetry(frame);
+        } else if (this.callTelemetry && this.callTelemetry.playbackDemandAtMs === null) {
+          this.callTelemetry.playbackDemandAtMs = this.nowMs();
         }
       }
     } catch (error) {
@@ -975,6 +1016,7 @@ export class PhoneLineBridge {
   }
 
   private async teardownActiveCall(reason: string): Promise<void> {
+    this.stopDuplexWatchdog();
     const call = this.activeCall;
     const peer = this.activePeer;
     const unsub = this.unsubscribeModelAudio;

@@ -66,6 +66,7 @@ final class PhoneLineReadinessGate {
     // Structured readiness event types matching phoneLineReadinessEventTypeSchema.
     static final String EVENT_AUTO_ANSWER_SKIPPED_NOT_READY = "auto_answer_skipped_not_ready";
     static final String EVENT_COMPANION_DIAL_BLOCKED_NOT_READY = "companion_dial_blocked_not_ready";
+    static final String EVENT_OUTBOUND_DIAL_BLOCKED_NOT_READY = "outbound_dial_blocked_not_ready";
     static final String EVENT_COMPANION_NATIVE_AUDIO_ATTACH_FAILED =
         "companion_native_audio_attach_failed";
     static final String EVENT_DUPLEX_MANUAL_FALLBACK = "duplex_manual_fallback";
@@ -167,16 +168,20 @@ final class PhoneLineReadinessGate {
     /**
      * Detects fail-closed role conflict: an {@code outbound_companion} device (e.g. Galaxy S26
      * Ultra) MUST NEVER hold {@code ROLE_DIALER} or silently collapse into {@code full_line}.
+     * Never flags a device explicitly configured as {@code full_line}.
      */
     static boolean detectRoleConflict(
         String configuredRole,
         boolean companionModeEnabled,
         boolean dialerRoleHeld
     ) {
-        String normalized = PhoneLineCallController.normalizeDeviceRole(configuredRole);
+        String raw = configuredRole != null ? configuredRole.trim().toLowerCase(java.util.Locale.ROOT) : "";
+        if (PhoneLineCallController.DEVICE_ROLE_FULL_LINE.equals(raw)) {
+            return false;
+        }
         boolean configuredAsCompanion =
-            PhoneLineCallController.DEVICE_ROLE_OUTBOUND_COMPANION.equals(normalized)
-                || companionModeEnabled;
+            PhoneLineCallController.DEVICE_ROLE_OUTBOUND_COMPANION.equals(raw)
+                || (raw.isEmpty() && companionModeEnabled);
         return configuredAsCompanion && dialerRoleHeld;
     }
 
@@ -189,18 +194,38 @@ final class PhoneLineReadinessGate {
         boolean companionModeEnabled,
         boolean dialerRoleHeld
     ) {
-        String normalized = PhoneLineCallController.normalizeDeviceRole(configuredRole);
-        if (PhoneLineCallController.DEVICE_ROLE_OUTBOUND_COMPANION.equals(normalized)
-                || companionModeEnabled) {
+        String raw = configuredRole != null ? configuredRole.trim().toLowerCase(java.util.Locale.ROOT) : "";
+        if (PhoneLineCallController.DEVICE_ROLE_FULL_LINE.equals(raw)) {
+            return PhoneLineCallController.DEVICE_ROLE_FULL_LINE;
+        }
+        if (PhoneLineCallController.DEVICE_ROLE_OUTBOUND_COMPANION.equals(raw)
+                || (raw.isEmpty() && companionModeEnabled)) {
             return PhoneLineCallController.DEVICE_ROLE_OUTBOUND_COMPANION;
         }
-        if (PhoneLineCallController.DEVICE_ROLE_FULL_LINE.equals(normalized) || dialerRoleHeld) {
+        if (dialerRoleHeld) {
             return PhoneLineCallController.DEVICE_ROLE_FULL_LINE;
         }
         return PhoneLineCallController.DEVICE_ROLE_DISABLED;
     }
 
+    /**
+     * Evaluates idle / live per-device readiness health. On Android, {@code InCallService} is only
+     * bound by Telecom during a live call, so unbound idle {@code InCallService} is NOT treated as
+     * an error here; call {@link #evaluateForAutoAnswer(Inputs)} when gating a ringing call.
+     */
     static ReadinessSnapshot evaluate(Inputs inputs) {
+        return evaluateInternal(inputs, false);
+    }
+
+    /**
+     * Evaluates strict pre-auto-answer readiness for an active ringing inbound call, additionally
+     * requiring {@code PhoneLineInCallService} to be bound.
+     */
+    static ReadinessSnapshot evaluateForAutoAnswer(Inputs inputs) {
+        return evaluateInternal(inputs, true);
+    }
+
+    private static ReadinessSnapshot evaluateInternal(Inputs inputs, boolean requireInCallServiceBound) {
         String normalizedBackend = PhoneLineNativeAudioCapability.normalizeBackend(inputs.audioBackend());
         boolean roleConflict = detectRoleConflict(
             inputs.configuredRole(),
@@ -319,7 +344,7 @@ final class PhoneLineReadinessGate {
                     "Set Overseer as the default Phone app on this dedicated full_line device."
                 ));
             }
-            if (!inputs.inCallServiceBound()) {
+            if (requireInCallServiceBound && !inputs.inCallServiceBound()) {
                 reasons.add(REASON_INCALL_SERVICE_UNBOUND);
                 alerts.add(new ActionableAlert(
                     REASON_INCALL_SERVICE_UNBOUND,
@@ -411,7 +436,7 @@ final class PhoneLineReadinessGate {
         }
 
         boolean overallReady = PhoneLineCallController.DEVICE_ROLE_FULL_LINE.equals(role)
-            ? autoAnswerReady
+            ? (requireInCallServiceBound ? autoAnswerReady : outboundDialReady)
             : outboundDialReady;
 
         return new ReadinessSnapshot(

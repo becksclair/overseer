@@ -515,7 +515,7 @@ final class PhoneLineDuplexMonitor {
             watchdogExecutor = null;
         }
         if (future != null) future.cancel(false);
-        if (exec != null) exec.shutdownNow();
+        if (exec != null) exec.shutdown();
         if (failureListener != null) {
             failureListener.onDuplexFailure(
                 callId,

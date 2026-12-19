@@ -164,6 +164,7 @@ export type PhoneLineCallLatencyMetrics = z.infer<typeof phoneLineCallLatencyMet
 export const PHONE_LINE_READINESS_EVENT_TYPES = [
   "auto_answer_skipped_not_ready",
   "companion_dial_blocked_not_ready",
+  "outbound_dial_blocked_not_ready",
   "companion_native_audio_attach_failed",
   "duplex_manual_fallback",
   "role_conflict_detected",

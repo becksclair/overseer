@@ -137,14 +137,6 @@ final class PhoneLineDaemonTransport {
         return lastDaemonActivityMs;
     }
 
-    boolean isDaemonFresh(long maxStaleMs) {
-        if (!isDaemonConnected()) return false;
-        long last = lastDaemonActivityMs;
-        if (last <= 0L) return false;
-        long now = System.currentTimeMillis();
-        return now >= last && (now - last) <= Math.max(1_000L, maxStaleMs);
-    }
-
     void start() {
         if (!SecureCredentialPlugin.hasStoredEnrollment(appContext)) return;
         long generation;

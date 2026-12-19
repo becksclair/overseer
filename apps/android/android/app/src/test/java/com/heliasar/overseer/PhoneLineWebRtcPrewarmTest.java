@@ -23,12 +23,15 @@ public final class PhoneLineWebRtcPrewarmTest {
         assertFalse(gate.allowCaptureToModel());
         assertFalse(gate.allowPlaybackToTelephony());
 
-        // RINGING -> begin signaling-only prewarm.
+        // RINGING -> begin local-only prewarm (MUST NOT permit POST /v1/openai/calls yet!).
         assertTrue(gate.beginPrewarm(10_000L));
         assertEquals(PhoneLineNativeWebRtcSession.MediaGate.Phase.PREWARMING_SIGNALING, gate.phase());
         assertTrue(gate.isTxMuted());
         assertTrue(gate.isRxMuted());
         assertFalse(gate.isMediaGateOpen());
+        assertFalse("POST /v1/openai/calls must NOT be permitted during RINGING prewarm", gate.canSubmitOpenAiCall());
+        assertFalse(gate.markOpenAiCallSubmitted());
+        assertFalse(gate.openAiCallSubmitted());
         assertFalse("Telephony audio must NOT open before ACTIVE", gate.markTelephonyAudioOpened());
 
         // 100% of TX (capture -> model) and RX (model -> telephony) frames dropped while prewarming.
@@ -41,13 +44,16 @@ public final class PhoneLineWebRtcPrewarmTest {
         assertEquals(0L, gate.forwardedCaptureFrames());
         assertEquals(0L, gate.forwardedPlaybackFrames());
 
-        // SDP/ICE ready during RINGING -> still strictly muted until ACTIVE!
+        // Local SDP offer & ICE ready during RINGING -> STILL strictly barred from POST /v1/openai/calls & muted!
         assertTrue(gate.markSignalingReady(10_240L));
         assertEquals(
             PhoneLineNativeWebRtcSession.MediaGate.Phase.PREWARMED_WAITING_ACTIVE,
             gate.phase()
         );
         assertEquals(Long.valueOf(240L), gate.ringToPrewarmReadyMs());
+        assertFalse("POST /v1/openai/calls must remain blocked until cellular ACTIVE", gate.canSubmitOpenAiCall());
+        assertFalse(gate.markOpenAiCallSubmitted());
+        assertFalse(gate.openAiCallSubmitted());
         assertTrue(gate.isTxMuted());
         assertTrue(gate.isRxMuted());
         assertFalse(gate.allowCaptureToModel());
@@ -56,7 +62,17 @@ public final class PhoneLineWebRtcPrewarmTest {
         assertEquals(6L, gate.droppedPreActivePlaybackFrames());
         assertFalse(gate.telephonyAudioOpened());
 
-        // Cellular call transitions strictly to ACTIVE -> opens gate immediately!
+        // Cellular call transitions strictly to ACTIVE -> NOW permits POST /v1/openai/calls once!
+        assertTrue(gate.onCellularActiveRequested(12_000L));
+        assertEquals(PhoneLineNativeWebRtcSession.MediaGate.Phase.ACTIVE_SIGNALING, gate.phase());
+        assertTrue(gate.canSubmitOpenAiCall());
+        assertTrue(gate.markOpenAiCallSubmitted());
+        assertTrue(gate.openAiCallSubmitted());
+        assertFalse("Duplicate POST /v1/openai/calls must be prevented", gate.markOpenAiCallSubmitted());
+        // Media remains muted until duplex pipes & remote answer complete openMediaOnActive.
+        assertFalse(gate.allowCaptureToModel());
+        assertFalse(gate.allowPlaybackToTelephony());
+
         assertTrue(gate.openMediaOnActive(12_000L, 12_009L));
         assertEquals(PhoneLineNativeWebRtcSession.MediaGate.Phase.ACTIVE_MEDIA_OPEN, gate.phase());
         assertTrue(gate.isMediaGateOpen());
@@ -95,7 +111,10 @@ public final class PhoneLineWebRtcPrewarmTest {
         assertEquals(0L, gate.forwardedCaptureFrames());
         assertEquals(0L, gate.forwardedPlaybackFrames());
 
-        // Late ACTIVE attempt on an aborted gate MUST fail closed and never open media!
+        // Late ACTIVE attempt on an aborted gate MUST fail closed and never submit OpenAI call or open media!
+        assertFalse(gate.openAiCallSubmitted());
+        assertFalse(gate.onCellularActiveRequested(21_000L));
+        assertFalse(gate.canSubmitOpenAiCall());
         assertFalse(gate.openMediaOnActive(21_000L));
         assertFalse(gate.markTelephonyAudioOpened());
         assertFalse(gate.allowCaptureToModel());

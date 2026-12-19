@@ -173,4 +173,35 @@ public final class PhoneLineDuplexHealthTest {
         assertEquals(115L, bargeIns.getLong(0));
         assertNotNull(json.getString("recordedAt"));
     }
+
+    @Test
+    public void watchdogFailureCallbackRunsWithoutInterruptingWatchdogThread() throws Exception {
+        AtomicLong clock = new AtomicLong(10_000L);
+        java.util.concurrent.CountDownLatch fired = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicBoolean wasInterruptedInCallback =
+            new java.util.concurrent.atomic.AtomicBoolean(true);
+
+        var monitor = new PhoneLineDuplexMonitor(
+            "call-watchdog-clean",
+            "redmi-15c",
+            new PhoneLineDuplexMonitor.Config(200L, 200L, 3, 250.0, 300L, 64),
+            clock::get,
+            (callId, reason, alert, metrics) -> {
+                wasInterruptedInCallback.set(Thread.currentThread().isInterrupted());
+                fired.countDown();
+            }
+        );
+
+        monitor.markCellularActive(10_000L);
+        monitor.markMediaGateOpened(10_000L);
+        monitor.startWatchdog(100L);
+        clock.set(10_500L);
+
+        assertTrue("Watchdog should detect RX stall", fired.await(2, java.util.concurrent.TimeUnit.SECONDS));
+        assertFalse(
+            "S11: triggerFailure must use exec.shutdown() so callback thread is never interrupted",
+            wasInterruptedInCallback.get()
+        );
+        monitor.stop();
+    }
 }

@@ -14,6 +14,7 @@ import {
   type PhoneLineDeviceRole,
   type PhoneLineOutboundDeviceRole,
   type PhoneLineTargetAudioRoute,
+  type VocalisHealthSummary,
 } from "@overseer/protocol";
 import type { PhoneCallControlAdapter } from "./phone-call-tools.ts";
 
@@ -37,6 +38,7 @@ export type PhoneLineLiveSettingsPayload = {
   answerRingDelay: number;
   audioBackend: "auto" | "native" | "vocalis";
   allowBluetoothListenIn?: boolean;
+  vocalisGatewayHealthy?: boolean;
   fullLineDeviceId?: string | null;
   outboundCompanionDeviceId?: string | null;
   defaultOutboundDeviceRole?: PhoneLineOutboundDeviceRole;
@@ -73,6 +75,7 @@ export type PhoneLineControlBridgeOptions = {
   defaultOutboundDeviceRole?: PhoneLineOutboundDeviceRole;
   wakeDevice?: PhoneLineWakeDeviceFn;
   getLiveSettings?: () => PhoneLineLiveSettingsPayload | null;
+  getVocalisHealth?: () => VocalisHealthSummary | null;
   now?: () => Date;
   createCommandId?: () => string;
   onError?: (error: unknown) => void;
@@ -221,6 +224,9 @@ export class PhoneLineControlBridge {
   #defaultOutboundDeviceRole: PhoneLineOutboundDeviceRole;
   #wakeDevice: PhoneLineWakeDeviceFn | null;
   #liveSettingsProvider: (() => PhoneLineLiveSettingsPayload | null) | null;
+  #vocalisHealthProvider: (() => VocalisHealthSummary | null) | null;
+  #vocalisHealth: VocalisHealthSummary | null = null;
+  #vocalisGatewayHealthy = false;
   #activeDeviceId: string | null = null;
   #closed = false;
 
@@ -234,6 +240,7 @@ export class PhoneLineControlBridge {
     this.#defaultOutboundDeviceRole = options.defaultOutboundDeviceRole ?? "auto";
     this.#wakeDevice = options.wakeDevice ?? null;
     this.#liveSettingsProvider = options.getLiveSettings ?? null;
+    this.#vocalisHealthProvider = options.getVocalisHealth ?? null;
     this.#now = options.now ?? (() => new Date());
     this.#createCommandId = options.createCommandId ?? (() => crypto.randomUUID());
     this.#onError = options.onError;
@@ -242,6 +249,44 @@ export class PhoneLineControlBridge {
   /** Registers a provider for live phone-line settings pushed on SSE connect. */
   setLiveSettingsProvider(provider: (() => PhoneLineLiveSettingsPayload | null) | null): void {
     this.#liveSettingsProvider = provider;
+  }
+
+  /** Registers an optional Vocalis bridge health provider queried for initial SSE snapshots. */
+  setVocalisHealthProvider(provider: (() => VocalisHealthSummary | null) | null): void {
+    this.#vocalisHealthProvider = provider;
+  }
+
+  /** Returns whether the Vocalis audio bridge gateway is currently reported connected/healthy. */
+  isVocalisGatewayHealthy(): boolean {
+    const provided = this.#vocalisHealthProvider?.();
+    if (provided) return provided.status === "connected";
+    return this.#vocalisGatewayHealthy;
+  }
+
+  /**
+   * Updates cached Vocalis bridge health and emits a `vocalis_health` SSE event to connected
+   * Android phone-line subscribers whenever healthy/unhealthy status transitions.
+   */
+  updateVocalisHealth(health: VocalisHealthSummary): void {
+    if (this.#closed) return;
+    const prevHealthy = this.#vocalisGatewayHealthy;
+    const hadPrior = this.#vocalisHealth !== null;
+    const nextHealthy = health.status === "connected";
+    this.#vocalisHealth = { ...health };
+    this.#vocalisGatewayHealthy = nextHealthy;
+
+    if (!hadPrior || prevHealthy !== nextHealthy) {
+      const timestamp = this.#now().toISOString();
+      for (const subscriber of Array.from(this.#subscribers.values())) {
+        subscriber.send(
+          formatSseEvent("vocalis_health", {
+            status: health.status,
+            healthy: nextHealthy,
+            timestamp,
+          }),
+        );
+      }
+    }
   }
 
   /** Registers the FCM Doze wake helper used before timing out offline `place_call` commands. */
@@ -290,6 +335,7 @@ export class PhoneLineControlBridge {
       });
     }
     const timestamp = this.#now().toISOString();
+    const vocalisGatewayHealthy = settings.vocalisGatewayHealthy ?? this.isVocalisGatewayHealthy();
     const toDisconnect: string[] = [];
     for (const subscriber of Array.from(this.#subscribers.values())) {
       const role: PhoneLineDeviceRole =
@@ -300,6 +346,7 @@ export class PhoneLineControlBridge {
           answerRingDelay: settings.answerRingDelay,
           audioBackend: settings.audioBackend,
           allowBluetoothListenIn: settings.allowBluetoothListenIn ?? false,
+          vocalisGatewayHealthy,
           deviceRole: role,
           timestamp,
         }),
@@ -621,6 +668,8 @@ export class PhoneLineControlBridge {
                   answerRingDelay: liveSettings.answerRingDelay,
                   audioBackend: liveSettings.audioBackend,
                   allowBluetoothListenIn: liveSettings.allowBluetoothListenIn ?? false,
+                  vocalisGatewayHealthy:
+                    liveSettings.vocalisGatewayHealthy ?? this.isVocalisGatewayHealthy(),
                   deviceRole: role,
                   timestamp: this.#now().toISOString(),
                 }),
@@ -629,6 +678,16 @@ export class PhoneLineControlBridge {
           } catch (error) {
             this.#onError?.(error);
           }
+        }
+        const currentVocalisHealth = this.#vocalisHealthProvider?.() ?? this.#vocalisHealth;
+        if (currentVocalisHealth) {
+          subscriber.send(
+            formatSseEvent("vocalis_health", {
+              status: currentVocalisHealth.status,
+              healthy: currentVocalisHealth.status === "connected",
+              timestamp: this.#now().toISOString(),
+            }),
+          );
         }
         this.#notifyWakeWaiters(subscriber);
 
