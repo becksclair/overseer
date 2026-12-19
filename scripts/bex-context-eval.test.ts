@@ -208,5 +208,6 @@ describe("bex-context-eval", () => {
       responseDelaysMs: [420, 580],
     });
     expect(esGood.passedCount).toBe(esGood.totalChecks);
+    expect(esGood.medianResponseDelayMs).toBe(500);
   });
 });

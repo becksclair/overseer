@@ -549,8 +549,13 @@ export function scoreBexAttunedRun(input: {
   const sortedDelays = (input.responseDelaysMs ?? [])
     .filter((n) => Number.isFinite(n) && n >= 0)
     .toSorted((a, b) => a - b);
+  const middle = Math.floor(sortedDelays.length / 2);
   const medianResponseDelayMs =
-    sortedDelays.length > 0 ? sortedDelays[Math.floor(sortedDelays.length / 2)] : undefined;
+    sortedDelays.length === 0
+      ? undefined
+      : sortedDelays.length % 2 === 0
+        ? (sortedDelays[middle - 1]! + sortedDelays[middle]!) / 2
+        : sortedDelays[middle];
 
   return {
     mode: input.mode,
