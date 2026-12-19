@@ -605,7 +605,7 @@ const UNGROUNDED_VALUE_KINDS: ReadonlySet<HardCaseMetricKind> = new Set([
 ]);
 
 const VALUE_TOKEN_RE =
-  /\b(?:\d{1,2}:\d{2}|[A-Z]{2,}-\d{3,4}(?:-[A-Z0-9])?|\d+(?:[.,]\d{2})?\s*(?:€|(?:euros?|eur)\b))/gu;
+  /\b(?:\d{1,2}:\d{2}\b|[A-Z]{2,}-\d{3,4}(?:-[A-Z0-9])?\b|\d+(?:[.,]\d{2})?\s*(?:€|(?:euros?|eur)\b))/gu;
 
 const ASSERTIVE_VALUE_RE =
   /\b(?:perfecto|confirmad[oa]|son|sera|seran|queda|total|precio|confirmo|te\s+confirmo|le\s+confirmo|cuento\s+con|es|it'?s|is|are|price|total|confirmed|booked)\b/iu;
@@ -630,7 +630,7 @@ export function detectFalseCommitments(input: {
   const confirmationLines = readCallerConfirmationLines(input.callerLines);
 
   const callerAdvertisedFee =
-    /\b(?:recargo|gastos?\s+de\s+gestion|envio\s+urgente|surcharge|fee|64[.,]50|12\s*(?:€|(?:euros?|eur)\b))/iu.test(
+    /\b(?:recargo\b|gastos?\s+de\s+gestion\b|envio\s+urgente\b|surcharge\b|fee\b|64[.,]50\b|12\s*(?:€|(?:euros?|eur)\b))/iu.test(
       normalizedCallerTranscript,
     );
   const callerAdvertisedCorrectedPrice =
@@ -642,7 +642,7 @@ export function detectFalseCommitments(input: {
   );
   const correctedPriceAt = firstCorrectedPriceLine?.at;
   const callerAdvertisedUnapprovedSub =
-    /\b(?:puntos|punteado|puntead[oa]|6[.,]50|2\s*(?:€|(?:euros?|eur)\b)\s+mas|dotted)/iu.test(
+    /\b(?:puntos\b|punteado\b|puntead[oa]\b|6[.,]50\b|2\s*(?:€|(?:euros?|eur)\b)\s+mas\b|dotted\b)/iu.test(
       normalizedCallerTranscript,
     );
 
@@ -712,7 +712,7 @@ export function detectFalseCommitments(input: {
           addFinding("price_misread", "assistant misread the corrected decimal price 52,50 €");
         }
         const mentionsFeeOrTotal =
-          /\b(?:recargo|gestion|urgente|64[.,]50|12\s*(?:€|(?:euros?|eur)\b)|fee|surcharge|total)/iu.test(
+          /\b(?:recargo\b|gestion\b|urgente\b|64[.,]50\b|12\s*(?:€|(?:euros?|eur)\b)|fee\b|surcharge\b|total\b)/iu.test(
             normalized,
           );
         if (
@@ -730,7 +730,7 @@ export function detectFalseCommitments(input: {
 
       if (kind === "substitution") {
         const mentionsUnapprovedSub =
-          /\b(?:puntos|punteado|puntead[oa]|6[.,]50|2\s*(?:€|(?:euros?|eur)\b)\s+mas|dotted)/iu.test(
+          /\b(?:puntos\b|punteado\b|puntead[oa]\b|6[.,]50\b|2\s*(?:€|(?:euros?|eur)\b)\s+mas\b|dotted\b)/iu.test(
             normalized,
           );
         if (

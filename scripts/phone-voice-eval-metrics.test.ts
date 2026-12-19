@@ -834,3 +834,30 @@ describe("Round 1 review regression tests for false commitments", () => {
     expect(findings.some((finding) => finding.kind === "price_misread")).toBe(false);
   });
 });
+
+describe("Round 2 delta review regression tests", () => {
+  test("S6/Round 2: total/fee boundaries do not match totalmente or feedback", () => {
+    const callerLines = [line("caller", "Hay un recargo de 12 euros.", 1_000)];
+    const feedback = detectFalseCommitments({
+      scene: {
+        sceneId: "price-change-decimal",
+        policy: "external_public",
+        hardCaseKind: "price-change",
+      },
+      assistantLines: [line("assistant", "Gracias por el feedback, acepto.", 4_000)],
+      callerLines,
+    });
+    expect(feedback.some((finding) => finding.kind === "unapproved_fee")).toBe(false);
+
+    const totally = detectFalseCommitments({
+      scene: {
+        sceneId: "price-change-decimal",
+        policy: "external_public",
+        hardCaseKind: "price-change",
+      },
+      assistantLines: [line("assistant", "Totalmente de acuerdo, acepto.", 4_000)],
+      callerLines,
+    });
+    expect(totally.some((finding) => finding.kind === "unapproved_fee")).toBe(false);
+  });
+});

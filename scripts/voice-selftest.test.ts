@@ -1273,7 +1273,24 @@ test("live partner harness helpers count turns, detect hold/voicemail and build 
     { at: 3_000, type: "session.output_transcript.delta", transcript: "Llamo para reservar." },
     { at: 6_000, type: "session.output_transcript.delta", transcript: "¿Sigue ahí?" },
   ];
-  expect(countAssistantTurnsFromTrace(trace)).toBe(3);
+  expect(countAssistantTurnsFromTrace(trace, 6_500)).toBe(2);
+  expect(countAssistantTurnsFromTrace(trace, 7_000)).toBe(3);
+
+  const singleStreamingDelta = [
+    { at: 1_000, type: "session.output_transcript.delta", transcript: "Hola" },
+  ];
+  expect(countAssistantTurnsFromTrace(singleStreamingDelta, 1_100)).toBe(0);
+  expect(countAssistantTurnsFromTrace(singleStreamingDelta, 1_500)).toBe(0);
+  expect(countAssistantTurnsFromTrace(singleStreamingDelta, 1_900)).toBe(1);
+  expect(
+    countAssistantTurnsFromTrace(
+      [
+        { at: 1_000, type: "session.output_transcript.delta", transcript: "Hola" },
+        { at: 1_050, type: "session.output_transcript.done" },
+      ],
+      1_100,
+    ),
+  ).toBe(1);
 
   const partnerTrace = [
     {

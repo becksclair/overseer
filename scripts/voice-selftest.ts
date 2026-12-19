@@ -461,24 +461,54 @@ function normalizeTraceText(text: string): string {
     .toLowerCase();
 }
 
-/** Count the assistant's spoken turns in a synthetic-mic trace (a caller delta splits a turn). */
-export function countAssistantTurnsFromTrace(trace: readonly PartnerTraceEvent[]): number {
-  let turns = 0;
-  let lastAssistantAt: number | undefined;
-  let callerSpokeSince = false;
+export const ASSISTANT_TURN_COMPLETE_GAP_MS = 900;
+const ASSISTANT_TURN_DONE_EVENT_TYPES = new Set([
+  "session.output_transcript.done",
+  "session.response.done",
+  "response.done",
+  "session.output_item.done",
+  "AssistantTurnFinal",
+]);
+
+/**
+ * Count *completed* assistant spoken turns in a synthetic-mic trace. A streaming delta token never
+ * completes a turn by itself: a turn completes on an explicit completion event, when the caller
+ * starts the next turn, or after a short trailing gap of silence.
+ */
+export function countAssistantTurnsFromTrace(
+  trace: readonly PartnerTraceEvent[],
+  nowMs: number = Date.now(),
+): number {
+  let completedTurns = 0;
+  let openTurnLastDeltaAt: number | undefined;
+  const finishOpenTurn = () => {
+    if (openTurnLastDeltaAt === undefined) return;
+    completedTurns += 1;
+    openTurnLastDeltaAt = undefined;
+  };
   for (const event of trace) {
     if (event.type === "session.input_transcript.delta" && event.transcript?.trim()) {
-      callerSpokeSince = true;
+      finishOpenTurn();
       continue;
     }
-    if (event.type !== "session.output_transcript.delta" || !event.transcript?.trim()) continue;
-    if (lastAssistantAt === undefined || callerSpokeSince || event.at - lastAssistantAt > 1_200) {
-      turns += 1;
+    if (event.type === "session.output_transcript.delta" && event.transcript?.trim()) {
+      if (openTurnLastDeltaAt !== undefined && event.at - openTurnLastDeltaAt > 1_200) {
+        finishOpenTurn();
+      }
+      openTurnLastDeltaAt = event.at;
+      continue;
     }
-    lastAssistantAt = event.at;
-    callerSpokeSince = false;
+    if (ASSISTANT_TURN_DONE_EVENT_TYPES.has(event.type)) {
+      finishOpenTurn();
+    }
   }
-  return turns;
+  if (
+    openTurnLastDeltaAt !== undefined &&
+    nowMs - openTurnLastDeltaAt >= ASSISTANT_TURN_COMPLETE_GAP_MS
+  ) {
+    finishOpenTurn();
+  }
+  return completedTurns;
 }
 
 function partnerOutputDeltas(trace: readonly PartnerTraceEvent[]): PartnerTraceEvent[] {
@@ -2625,9 +2655,16 @@ export async function placeCall(
             }
           }
           if (selected.takeoverAfterAssistantTurns !== undefined && !takeoverTriggered) {
-            const assistantTurns = countAssistantTurnsFromTrace(trace);
+            const assistantTurns = countAssistantTurnsFromTrace(trace, Date.now());
             if (assistantTurns >= selected.takeoverAfterAssistantTurns) {
               takeoverTriggered = true;
+              // Stamp the takeover marker at initiation, before the live endpoint/interrupt calls,
+              // so any assistant speech emitted after takeover begins is genuinely caught.
+              await page!
+                .evaluate(
+                  `window.overseerSyntheticMic?.record?.({ type: "phone_line.active_call.take_over" })`,
+                )
+                .catch(() => undefined);
               let endpointOk = false;
               let endpointTakenOver = false;
               let endpointStatus: number | undefined;
@@ -2683,11 +2720,9 @@ export async function placeCall(
                   (await snapshot()).activity === "Ready" ? true : undefined,
                 ).catch(() => undefined);
               }
-              await page!
-                .evaluate(
-                  `window.overseerSyntheticMic?.record?.({ type: "phone_line.active_call.take_over" })`,
-                )
-                .catch(() => undefined);
+              // Brief post-yield observation window: stray post-takeover assistant speech must be
+              // captured by the trace (and flagged by `spoke_after_takeover`) before we stop.
+              await Bun.sleep(800);
               break;
             }
           }
