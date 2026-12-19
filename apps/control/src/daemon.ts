@@ -1348,6 +1348,7 @@ async function startDaemon(
     onePassword,
     phoneLinePassphrase,
     phoneLineControl,
+    courierReceiptMail: phoneToolsFixture ? undefined : fastmailRead,
     phoneDataScrubber,
     outboundResearchSources: createDaemonOutboundResearchSources({
       hindsight,

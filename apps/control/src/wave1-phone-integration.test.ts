@@ -924,6 +924,7 @@ describe("Wave 1 phone end-to-end integration", () => {
         const created = fixture.realtime.created[0]!;
         expect(created.persona.language).toBe("en");
         expect(created.persona.assistantName).toBe("Kate Mercer");
+        expect(created.persona.effectiveLiveInstructions).not.toContain("verify_expected_delivery");
         expect(created.persona.effectiveLiveInstructions).toContain(
           "This is an inbound call from an external caller.",
         );
@@ -1371,6 +1372,82 @@ describe("Wave 1 phone end-to-end integration", () => {
         }
       } finally {
         kate.socket.close();
+      }
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  test("inbound couriers get a scoped delivery check, never mailbox access", async () => {
+    const searches: unknown[] = [];
+    const fixture = await createWave1Fixture({
+      personaId: "kate-public",
+      extraRuntime: {
+        courierReceiptMail: {
+          bind: () => ({
+            tools: [],
+            async invoke(name, args) {
+              searches.push({ name, args });
+              return {
+                kind: "untrusted",
+                source: "fastmail",
+                data: {
+                  matches: [
+                    {
+                      subject: "DHL Express: Envío en reparto hoy ref 991244",
+                      receivedAt: new Date().toISOString(),
+                    },
+                  ],
+                  incomplete: false,
+                },
+              };
+            },
+          }),
+        },
+      },
+    });
+    const sessionId = "wave1-inbound-courier";
+    try {
+      const session = await openPhoneSession(fixture, sessionId, {
+        sessionChannel: "phone_call",
+        callerNumber: PUBLIC_CALLER_NUMBER,
+        callDirection: "inbound",
+      });
+      try {
+        const operator = await delegateToOperator(
+          fixture,
+          session,
+          sessionId,
+          "courier-check",
+          "Check this delivery.",
+        );
+        const tools = operator.contexts[0]!.tools!;
+        expect(fixture.realtime.created[0]!.persona.effectiveLiveInstructions).toContain(
+          "verify_expected_delivery",
+        );
+        expect(toolNames(tools)).not.toContain("fastmail_search_subjects");
+        expect(toolNames(tools)).toContain("verify_expected_delivery");
+        const result = await tools.invoke(
+          "verify_expected_delivery",
+          { carrier: "DHL", orderRefHint: "1244" },
+          { toolCallId: "delivery" },
+        );
+        expect(result).toMatchObject({
+          kind: "untrusted",
+          data: { matchStatus: "matched_expected" },
+        });
+        expect(JSON.stringify(result)).not.toContain("991244");
+        fixture.realtime.closeCall(sessionId);
+        expect(
+          await tools.invoke(
+            "verify_expected_delivery",
+            { carrier: "UPS" },
+            { toolCallId: "ended" },
+          ),
+        ).toMatchObject({ kind: "denied" });
+        expect(searches).toEqual([{ name: "fastmail_search_subjects", args: { subject: "DHL" } }]);
+      } finally {
+        session.socket.close();
       }
     } finally {
       await fixture.close();

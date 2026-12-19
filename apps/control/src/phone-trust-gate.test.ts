@@ -1300,6 +1300,7 @@ describe("phone trust gate", () => {
     expect(lockedPromptEs).toContain("NUNCA pronuncies la señal de verificación");
 
     const publicContextEn = buildPhoneCallContextBlock({
+      courierCheckAvailable: true,
       callDirection: "inbound",
       locale: "en",
       allowOwnerEscalation: false,

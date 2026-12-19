@@ -242,6 +242,11 @@ import {
 import type { ExternalPhoneBindOptions } from "./external-phone-policy.ts";
 import { PhoneAuthThrottle, SqlitePhoneAuthThrottleStore } from "./phone-auth-throttle.ts";
 import {
+  createCourierDeliveryMatcher,
+  createFastmailCourierEmailSource,
+  VERIFY_EXPECTED_DELIVERY_TOOL_NAME,
+} from "./courier-delivery-matcher.ts";
+import {
   createPhoneTrustGate,
   redactLockedPhoneTranscriptSync,
   shouldExcludePhoneTurnFromHindsight,
@@ -511,6 +516,7 @@ export type OperatorRuntimeOptions = Omit<
   | "canStartCamera"
   | "setAnalysisMode"
 > & {
+  courierReceiptMail?: ControlServiceOptions["fastmailRead"];
   camera?: CameraSessions;
   analysisMode?: {
     brain: AnalysisBrainFactory;
@@ -2420,8 +2426,31 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       mergedMeta.allowOwnerEscalation !== undefined
         ? mergedMeta.allowOwnerEscalation
         : mergedMeta.callDirection === "outbound";
+    // One matcher per incoming call: all operator turns share its budget and cache.
+    const mail = options.courierReceiptMail;
+    let courier: OperatorToolBinding | undefined;
+    if (mail && mergedMeta.callDirection === "inbound" && gate.authState === "external_public") {
+      const isAuthorized = () => {
+        const voice = currentVoice(sessionId);
+        return (
+          phoneTrustSessions.get(sessionId)?.gate === gate &&
+          !gate.ended &&
+          gate.authState === "external_public" &&
+          !!voice &&
+          options.openAiRealtime?.isCallActive?.({
+            voiceSessionId: sessionId,
+            providerSessionId: voice.providerSessionId,
+          }) === true
+        );
+      };
+      courier = createCourierDeliveryMatcher({
+        sources: { searchEmailReceipts: createFastmailCourierEmailSource(mail, isAuthorized) },
+        asyncScrubber: options.phoneDataScrubber,
+      }).bind({ callId: gate.callId, isAuthorized });
+    }
     phoneTrustSessions.set(sessionId, {
       gate,
+      ...(courier ? { phoneBindings: [courier] } : {}),
       ...(allowOwnerEscalation ? { allowOwnerEscalation: true } : {}),
       autoAttached: true,
       hasExplicitCallerMeta: nextHasMeta,
@@ -7063,6 +7092,15 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                       persona: effectivePersona,
                       phoneLine: ledger.phoneLineSettings(),
                       callDirection: effectiveCallDirection,
+                      courierCheckAvailable:
+                        effectiveCallDirection === "inbound" &&
+                        phoneTrustSessions
+                          .get(sessionId)
+                          ?.phoneBindings?.some((phoneBinding) =>
+                            phoneBinding?.tools.some(
+                              (tool) => tool.name === VERIFY_EXPECTED_DELIVERY_TOOL_NAME,
+                            ),
+                          ),
                       outboundBrief: effectiveOutboundBrief,
                       ...(currentPhoneMeta?.inboundCallbackHint
                         ? { inboundCallbackHint: currentPhoneMeta.inboundCallbackHint }
