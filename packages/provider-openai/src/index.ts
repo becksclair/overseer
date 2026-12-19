@@ -329,6 +329,14 @@ export type LiveAnalysisModeChange = {
   swapGeneration?: number;
 };
 
+export type LiveAnalysisSwapCancelled = {
+  voiceSessionId: string;
+  providerSessionId: string;
+  mode: "enter" | "exit";
+  generation: number;
+  reason: "timeout" | "client-restored";
+};
+
 export type LiveAnalysisQuestion = {
   voiceSessionId: string;
   providerSessionId: string;
@@ -556,6 +564,8 @@ export type LiveGatewayOptions = {
   onStandby?: (change: LiveStandbyChange) => void;
   /** Fires whenever Analysis Mode enters or exits via voice phrase or UI toggle. */
   onAnalysisModeChanged?: (change: LiveAnalysisModeChange) => void | Promise<void>;
+  /** Fires when a parked Analysis Mode swap expires or is explicitly rolled back by the client. */
+  onAnalysisSwapCancelled?: (cancel: LiveAnalysisSwapCancelled) => void | Promise<void>;
   /** Routes every user turn while Analysis Mode is active to the ephemeral Analysis Brain. */
   onAnalysisQuestion?: (question: LiveAnalysisQuestion) => Promise<string | undefined>;
   /** Reads a bounded, RAM-only takeaway from the active Analysis epoch before plain Exit (`forget: false`). */
@@ -2037,7 +2047,7 @@ export class OpenAiLiveGateway {
         }
         if (swapFrom.providerEnded) {
           this.armPendingSwapTimer(swapFrom);
-        } else if (!swapFrom.connected && !swapFrom.pendingSwapTimer) {
+        } else if (swapFrom.pendingSwap) {
           this.armPendingSwapReconnect(swapFrom);
         }
       }
@@ -6237,7 +6247,9 @@ export class OpenAiLiveGateway {
     const call = this.calls.get(voiceSessionId);
     if (!call || call.closed) return false;
     if (note.kind === "off") {
-      call.videoActive = this.videoTransmitting(call) || call.screenVideo === "on";
+      call.videoActive = this.opts.videoTransmitting
+        ? this.videoTransmitting(call)
+        : call.screenVideo === "on";
       call.capabilitiesTracked = true;
       if (call.standby) {
         call.pendingCameraSync = "off";
@@ -6366,9 +6378,9 @@ export class OpenAiLiveGateway {
       : call.camera === "on" || (call.videoActive === true && call.screenVideo !== "on");
     const screenOnly =
       !cameraOn &&
-      (this.videoTransmitting(call) ||
-        call.screenVideo === "on" ||
-        call.pendingScreenVideoSync === "on");
+      (this.opts.videoTransmitting
+        ? this.videoTransmitting(call)
+        : call.screenVideo === "on" || call.pendingScreenVideoSync === "on");
     const desktopMode = this.grantedMode(call);
     const parts = [
       cameraOn
@@ -6443,6 +6455,36 @@ export class OpenAiLiveGateway {
   /** Whether the active call is currently in Analysis Mode. */
   isAnalysisMode(voiceSessionId: string): boolean {
     return this.calls.get(voiceSessionId)?.analysis === true;
+  }
+
+  /** Whether an uncommitted Analysis Mode WebRTC hot-swap is still parked for `voiceSessionId`. */
+  hasPendingAnalysisSwap(voiceSessionId: string): boolean {
+    const call = this.calls.get(voiceSessionId);
+    if (!call || call.closed) return false;
+    return this.isPendingSwapActive(call);
+  }
+
+  /**
+   * Explicitly cancels a parked Analysis Mode hot-swap after the client aborts/restores the
+   * outgoing peer, clearing `pendingSwap` and notifying `onAnalysisSwapCancelled`.
+   */
+  cancelPendingAnalysisSwap(voiceSessionId: string, swapGeneration?: number): boolean {
+    const call = this.calls.get(voiceSessionId);
+    if (!call || call.closed || !call.pendingSwap || this.creatingSwaps.has(voiceSessionId)) {
+      return false;
+    }
+    if (swapGeneration !== undefined && call.pendingSwap.generation !== swapGeneration) {
+      return false;
+    }
+    const cancelled = call.pendingSwap;
+    call.pendingSwap = undefined;
+    if (call.pendingSwapTimer) {
+      clearTimeout(call.pendingSwapTimer);
+      call.pendingSwapTimer = undefined;
+    }
+    if (!call.connected && !call.providerEnded) this.scheduleReconnect(call);
+    this.emitAnalysisSwapCancelled(call, cancelled, "client-restored");
+    return true;
   }
 
   private priorAddressAgeMs(call: ActiveCall, atMs = Date.now()): number | undefined {
@@ -6667,6 +6709,7 @@ export class OpenAiLiveGateway {
           expiresAt: Date.now() + this.timing.swapParkTimeoutMs,
         };
         if (call.providerEnded) this.armPendingSwapTimer(call);
+        else this.armPendingSwapReconnect(call);
       }
       if (shouldSwap && this.creatingSwaps.has(call.voiceSessionId)) {
         this.creating
@@ -6780,6 +6823,7 @@ export class OpenAiLiveGateway {
         expiresAt: Date.now() + this.timing.swapParkTimeoutMs,
       };
       if (call.providerEnded) this.armPendingSwapTimer(call);
+      else this.armPendingSwapReconnect(call);
     }
     if (shouldSwap && this.creatingSwaps.has(call.voiceSessionId)) {
       this.creating
@@ -7406,11 +7450,39 @@ export class OpenAiLiveGateway {
     throw Object.assign(new Error("sideband unavailable"), { code: "unavailable-before-send" });
   }
 
+  private emitAnalysisSwapCancelled(
+    call: ActiveCall,
+    swap: { mode: "enter" | "exit"; generation: number },
+    reason: "timeout" | "client-restored",
+  ): void {
+    this.diagnose(call, "call.swap_cancelled", {
+      providerSessionId: call.providerSessionId,
+      mode: swap.mode,
+      generation: swap.generation,
+      reason,
+    });
+    void Promise.resolve(
+      this.opts.onAnalysisSwapCancelled?.({
+        voiceSessionId: call.voiceSessionId,
+        providerSessionId: call.providerSessionId,
+        mode: swap.mode,
+        generation: swap.generation,
+        reason,
+      }),
+    ).catch((error: unknown) => this.opts.onError?.(error));
+  }
+
   private isPendingSwapActive(call: ActiveCall): boolean {
     if (this.creatingSwaps.has(call.voiceSessionId)) return true;
     if (!call.pendingSwap) return false;
     if (Date.now() <= call.pendingSwap.expiresAt) return true;
+    const expired = call.pendingSwap;
     call.pendingSwap = undefined;
+    if (call.pendingSwapTimer) {
+      clearTimeout(call.pendingSwapTimer);
+      call.pendingSwapTimer = undefined;
+    }
+    this.emitAnalysisSwapCancelled(call, expired, "timeout");
     return false;
   }
 
@@ -7429,8 +7501,10 @@ export class OpenAiLiveGateway {
         this.creatingSwaps.has(call.voiceSessionId)
       )
         return;
+      const expired = call.pendingSwap;
       call.pendingSwap = undefined;
       if (!call.connected) this.scheduleReconnect(call);
+      if (expired) this.emitAnalysisSwapCancelled(call, expired, "timeout");
     }, remainingMs);
     call.pendingSwapTimer.unref?.();
   }
@@ -7444,6 +7518,9 @@ export class OpenAiLiveGateway {
         this.calls.get(call.voiceSessionId) === call &&
         !this.creatingSwaps.has(call.voiceSessionId)
       ) {
+        const expired = call.pendingSwap;
+        call.pendingSwap = undefined;
+        if (expired) this.emitAnalysisSwapCancelled(call, expired, "timeout");
         this.closeCall(call.voiceSessionId);
       }
     }, this.timing.swapParkTimeoutMs);

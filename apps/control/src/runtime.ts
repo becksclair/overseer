@@ -92,6 +92,7 @@ import type {
   LiveAnalysisModeChange,
   LiveAnalysisQuestion,
   LiveAnalysisReadoutReady,
+  LiveAnalysisSwapCancelled,
   LiveCallStateSnapshot,
   LiveStandbyChange,
   NarrationJudge,
@@ -756,6 +757,8 @@ export type OperatorRuntimeOptions = Omit<
       key?: string;
     }): boolean;
     isAnalysisMode?(voiceSessionId: string): boolean;
+    hasPendingAnalysisSwap?(voiceSessionId: string): boolean;
+    cancelPendingAnalysisSwap?(voiceSessionId: string, swapGeneration?: number): boolean;
     setAnalysisMode?(
       voiceSessionId: string,
       active: boolean,
@@ -5396,16 +5399,34 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         });
         if (!leg) return;
         const nowTransmitting = leg.outboundProgressing;
-        if (
-          !options.camera.isOn(report.sessionId) &&
-          (nowTransmitting !== wasTransmitting ||
-            (nowTransmitting && leg.source === "screen" && prevSource !== "screen"))
-        ) {
-          options.openAiRealtime?.noteVideoTransmitting?.(report.sessionId, {
-            active: nowTransmitting,
-            source: leg.source,
+        if (!options.camera.isOn(report.sessionId)) {
+          if (nowTransmitting && leg.source === "screen") {
+            options.openAiRealtime?.noteVideoTransmitting?.(report.sessionId, {
+              active: true,
+              source: "screen",
+            });
+          } else if (
+            !nowTransmitting &&
+            (wasTransmitting || prevSource === "screen" || report.activeSource === "none")
+          ) {
+            options.openAiRealtime?.noteVideoTransmitting?.(report.sessionId, {
+              active: false,
+              source: leg.source,
+            });
+          }
+        }
+      },
+      onVideoSenderStopped: (sessionId) => {
+        if (!options.camera?.isOn(sessionId)) {
+          options.openAiRealtime?.noteVideoTransmitting?.(sessionId, {
+            active: false,
+            source: "none",
           });
         }
+      },
+      onAnalysisSwapCancelled: ({ sessionId, swapGeneration }) => {
+        options.openAiRealtime?.cancelPendingAnalysisSwap?.(sessionId, swapGeneration);
+        options.camera?.cancelAnalysisSwap?.(sessionId);
       },
       canStartCamera: (sessionId, owner) => {
         if (sessionTrustTier(sessionId) !== "owner") return false;
@@ -6347,6 +6368,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 if (intent) intent.recovering = false;
                 openAiConnections.set(sessionId, connection);
                 options.camera?.activateProviderLeg?.(sessionId, connection.providerSessionId);
+                service.resetLiveVideoSwapGeneration(sessionId);
                 phoneCallSessions.delete(sessionId);
                 activePhoneCalls.delete(sessionId);
                 clearAutoPhoneTrustGate(sessionId);
@@ -6895,6 +6917,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                     );
                   } else {
                     options.camera?.activateProviderLeg?.(sessionId, connection.providerSessionId);
+                    service.resetLiveVideoSwapGeneration(sessionId);
                   }
                   // Materialize any terminal delegation on the retired call that completed during
                   // standby or the pre-Enter-swap window so Exit swap drains it cleanly.
@@ -6934,6 +6957,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 }
               } else {
                 options.camera?.activateProviderLeg?.(sessionId, connection.providerSessionId);
+                service.resetLiveVideoSwapGeneration(sessionId);
               }
               if (!analysisSwap) {
                 if (resolvedSessionChannel === "phone_call") {
@@ -7004,7 +7028,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 analysisSwap &&
                 existingConnection &&
                 openAiConnections.get(sessionId) === existingConnection &&
-                existingConnection.state === "ready"
+                existingConnection.state === "ready" &&
+                !options.openAiRealtime?.hasPendingAnalysisSwap?.(sessionId)
               ) {
                 options.camera?.cancelAnalysisSwap?.(sessionId);
               }
@@ -9562,6 +9587,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         found = sessionId;
       }
       return found;
+    },
+    /** Rolls back paused/swapping video state when a parked Analysis Mode swap expires or cancels. */
+    handleAnalysisSwapCancelled(cancel: LiveAnalysisSwapCancelled) {
+      const connection = openAiConnections.get(cancel.voiceSessionId);
+      if (connection && connection.providerSessionId !== cancel.providerSessionId) return;
+      options.camera?.cancelAnalysisSwap?.(cancel.voiceSessionId);
     },
     /** Lifecycle sync when Analysis Mode enters or exits via voice phrase or UI toggle. */
     recordVoiceAnalysisMode(change: LiveAnalysisModeChange) {

@@ -112,6 +112,14 @@ export type WorkGraphInspector = {
 
 export type LiveVideoSourceKind = "none" | "camera" | "screen";
 
+export type LiveVideoDeliveryDiagnosisKind =
+  | "never_transmitted"
+  | "transmitted_unverified_perception"
+  | "shown_before_swap"
+  | "history_expired";
+
+export type LiveVideoHistoryStatusKind = "available" | "partial" | "expired" | "empty";
+
 export type LiveVideoOutboundWebRtcStats = {
   bytesSent: number;
   framesEncoded: number;
@@ -121,6 +129,40 @@ export type LiveVideoOutboundWebRtcStats = {
   currentDirection?: string | null;
   reportedAt?: string | null;
   reportedAtMs?: number | null;
+  lastProgressAtMs?: number | null;
+  outboundProgressing?: boolean;
+};
+
+export type LiveVideoLocalBufferSnapshot = {
+  framesBuffered: number;
+  denseFrames: number;
+  keyFrames: number;
+  oldestFrameAtMs: number | null;
+  newestFrameAtMs: number | null;
+  lastLocalFrameAtMs: number | null;
+  retentionMs: number;
+  forgot: boolean;
+};
+
+export type LiveVideoPreSwapSnapshot = {
+  capturedAtMs: number;
+  previousProviderSessionId?: string;
+  source: LiveVideoSourceKind;
+  cameraId?: string;
+  watchInstructions?: string;
+  recentVisualContext?: string;
+  outboundRtpProgressing: boolean;
+  bytesSent: number;
+  framesEncoded: number;
+  framesSent: number;
+  fps?: number;
+  codec?: string;
+  localFramesCount: number;
+  lastLocalFrameAtMs?: number;
+  swapSceneAtMs?: number;
+  oldestLocalFrameAtMs?: number;
+  preSwapEstimatedVideoActiveSeconds: number;
+  reason?: string;
 };
 
 export type LiveVideoFrameMetadata = {
@@ -144,11 +186,22 @@ export type LiveVideoInspectionSnapshot = {
   sessionId?: string;
   activeSource: LiveVideoSourceKind;
   cameraActive: boolean;
+  videoTransmitting?: boolean;
   standby?: boolean;
+  paused?: boolean;
+  perceptionVerified?: false;
+  diagnosis?: LiveVideoDeliveryDiagnosisKind;
   liveContextUsageRatio?: number | null;
   recentCompaction?: LiveVideoCompactionMarker | null;
   latestFrame?: LiveVideoFrameMetadata | null;
   outboundWebRtc?: LiveVideoOutboundWebRtcStats | null;
+  localBuffer?: LiveVideoLocalBufferSnapshot | null;
+  historyStatus?: LiveVideoHistoryStatusKind;
+  historicalLookbackAvailable?: boolean;
+  preSwapFramesAvailable?: boolean;
+  preSwapSnapshot?: LiveVideoPreSwapSnapshot | null;
+  estimatedVideoActiveSeconds?: number;
+  meteringLabel?: "local_estimated_outbound_video_seconds";
   note?: string | null;
 };
 
@@ -232,7 +285,7 @@ const inspectSpatialHistoryTool = {
 const inspectLiveVideoTool = {
   name: "inspect_live_video",
   description:
-    "Read grounded live video transport and camera pipeline evidence for this session: active video source (none, camera, or screen), camera active flag, standby and recent compaction markers (liveContextUsageRatio, standby), latest RAM frame metadata (timestamp, ageMs, dimensions, facing, pose summary — never raw coordinates or image bytes), and outbound WebRTC H.264 video stats (bytesSent, framesEncoded, framesSent, fps, codec, currentDirection) when reported by the owning client.",
+    "Read grounded live video transport and camera pipeline evidence for this session: active video source (none, camera, or screen), camera active and videoTransmitting flags, standby/paused state, perceptionVerified (always false from RTP alone), delivery diagnosis (never_transmitted, transmitted_unverified_perception, shown_before_swap, history_expired), local RAM buffer and historyStatus/preSwapSnapshot lookback diagnostics, local estimatedVideoActiveSeconds metering, latest RAM frame metadata (timestamp, ageMs, dimensions, facing, pose summary — never raw coordinates or image bytes), and outbound WebRTC video stats (bytesSent, framesEncoded, framesSent, fps, codec, currentDirection, lastProgressAtMs, outboundProgressing) when reported by the owning client.",
   inputSchema: liveVideoArgs,
   validateRawArguments: true as const,
 };
@@ -604,6 +657,42 @@ function clampedRatio(value: unknown): number | null {
     : null;
 }
 
+const LIVE_VIDEO_DIAGNOSES = new Set<LiveVideoDeliveryDiagnosisKind>([
+  "never_transmitted",
+  "transmitted_unverified_perception",
+  "shown_before_swap",
+  "history_expired",
+]);
+
+const LIVE_VIDEO_HISTORY_STATUSES = new Set<LiveVideoHistoryStatusKind>([
+  "available",
+  "partial",
+  "expired",
+  "empty",
+]);
+
+const LABELED_COORDINATE_PATTERN =
+  /\b(?:lat(?:itude)?|lon(?:g(?:itude)?)?|lng)\s*[:=]\s*[-+]?\d{1,3}\.\d{2,}\b/giu;
+const DECIMAL_COORDINATE_PAIR_PATTERN =
+  /(?<![\w.-])[-+]?(?:90(?:\.0{3,})?|[1-8]?\d\.\d{3,})\s*,\s*[-+]?(?:180(?:\.0{3,})?|(?:1[0-7]\d|[1-9]?\d)\.\d{3,})(?![\w.-])/gu;
+const LIVE_VIDEO_DATA_URI_PATTERN =
+  /\bdata:[\w.+-]+\/[\w.+-]+(?:;[\w=.-]+)*;base64,[A-Za-z0-9+/=_-]*/gu;
+
+function scrubLiveVideoText(value: string): string {
+  return value
+    .replace(LIVE_VIDEO_DATA_URI_PATTERN, (found) => `[omitted data, ${found.length} characters]`)
+    .replace(LABELED_COORDINATE_PATTERN, "[redacted coordinate]")
+    .replace(DECIMAL_COORDINATE_PAIR_PATTERN, "[redacted coordinates]");
+}
+
+function optionalFiniteInt(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? Math.round(value) : undefined;
+}
+
+function nullableFiniteInt(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? Math.round(value) : null;
+}
+
 function sanitizeOutboundWebRtcStats(
   stats: LiveVideoOutboundWebRtcStats | null | undefined,
   nowMs: number,
@@ -621,6 +710,8 @@ function sanitizeOutboundWebRtcStats(
       : typeof stats.reportedAt === "string" && Number.isFinite(Date.parse(stats.reportedAt))
         ? Date.parse(stats.reportedAt)
         : null;
+  const lastProgressAtMs =
+    stats.lastProgressAtMs !== undefined ? nullableFiniteInt(stats.lastProgressAtMs) : undefined;
   return {
     bytesSent: nonNegativeStatInt(stats.bytesSent),
     framesEncoded: nonNegativeStatInt(stats.framesEncoded),
@@ -638,6 +729,97 @@ function sanitizeOutboundWebRtcStats(
           localTime: formatAnalysisLocalTime(reportedAtMs, nowMs, timeZone, locale),
         }
       : {}),
+    ...(lastProgressAtMs !== undefined ? { lastProgressAtMs } : {}),
+    ...(typeof stats.outboundProgressing === "boolean"
+      ? { outboundProgressing: stats.outboundProgressing }
+      : {}),
+  };
+}
+
+function sanitizeLocalBuffer(
+  buffer: LiveVideoLocalBufferSnapshot | null | undefined,
+): LiveVideoLocalBufferSnapshot | null {
+  if (!buffer || typeof buffer !== "object") return null;
+  return {
+    framesBuffered: nonNegativeStatInt(buffer.framesBuffered),
+    denseFrames: nonNegativeStatInt(buffer.denseFrames),
+    keyFrames: nonNegativeStatInt(buffer.keyFrames),
+    oldestFrameAtMs: nullableFiniteInt(buffer.oldestFrameAtMs),
+    newestFrameAtMs: nullableFiniteInt(buffer.newestFrameAtMs),
+    lastLocalFrameAtMs: nullableFiniteInt(buffer.lastLocalFrameAtMs),
+    retentionMs: nonNegativeStatInt(buffer.retentionMs),
+    forgot: buffer.forgot === true,
+  };
+}
+
+function sanitizePreSwapSnapshot(
+  preSwap: LiveVideoPreSwapSnapshot | null | undefined,
+  nowMs: number,
+  timeZone: string,
+  locale?: VoiceLocale | null,
+) {
+  if (!preSwap || typeof preSwap !== "object") return null;
+  const capturedAtMs = optionalFiniteInt(preSwap.capturedAtMs);
+  if (capturedAtMs === undefined) return null;
+  const source: LiveVideoSourceKind =
+    preSwap.source === "camera" || preSwap.source === "screen" ? preSwap.source : "none";
+  const fps =
+    typeof preSwap.fps === "number" && Number.isFinite(preSwap.fps) && preSwap.fps >= 0
+      ? Math.round(preSwap.fps * 10) / 10
+      : undefined;
+  const preSwapEstimatedVideoActiveSeconds =
+    typeof preSwap.preSwapEstimatedVideoActiveSeconds === "number" &&
+    Number.isFinite(preSwap.preSwapEstimatedVideoActiveSeconds) &&
+    preSwap.preSwapEstimatedVideoActiveSeconds >= 0
+      ? Math.round(preSwap.preSwapEstimatedVideoActiveSeconds * 1000) / 1000
+      : 0;
+  const lastLocalFrameAtMs = optionalFiniteInt(preSwap.lastLocalFrameAtMs);
+  const swapSceneAtMs = optionalFiniteInt(preSwap.swapSceneAtMs);
+  const oldestLocalFrameAtMs = optionalFiniteInt(preSwap.oldestLocalFrameAtMs);
+  const watchInstructions =
+    typeof preSwap.watchInstructions === "string" && preSwap.watchInstructions.trim()
+      ? scrubLiveVideoText(preSwap.watchInstructions.trim())
+      : undefined;
+  const recentVisualContext =
+    typeof preSwap.recentVisualContext === "string" && preSwap.recentVisualContext.trim()
+      ? scrubLiveVideoText(preSwap.recentVisualContext.trim())
+      : undefined;
+  const reason =
+    typeof preSwap.reason === "string" && preSwap.reason.trim()
+      ? scrubLiveVideoText(preSwap.reason.trim())
+      : undefined;
+  return {
+    capturedAtMs,
+    ...(capturedAtMs >= 1_000_000_000_000
+      ? {
+          capturedAt: new Date(capturedAtMs).toISOString(),
+          localTime: formatAnalysisLocalTime(capturedAtMs, nowMs, timeZone, locale),
+        }
+      : {}),
+    ...(typeof preSwap.previousProviderSessionId === "string" &&
+    preSwap.previousProviderSessionId.trim()
+      ? { previousProviderSessionId: preSwap.previousProviderSessionId.trim() }
+      : {}),
+    source,
+    ...(typeof preSwap.cameraId === "string" && preSwap.cameraId.trim()
+      ? { cameraId: preSwap.cameraId.trim() }
+      : {}),
+    ...(watchInstructions !== undefined ? { watchInstructions } : {}),
+    ...(recentVisualContext !== undefined ? { recentVisualContext } : {}),
+    outboundRtpProgressing: preSwap.outboundRtpProgressing === true,
+    bytesSent: nonNegativeStatInt(preSwap.bytesSent),
+    framesEncoded: nonNegativeStatInt(preSwap.framesEncoded),
+    framesSent: nonNegativeStatInt(preSwap.framesSent),
+    ...(fps !== undefined ? { fps } : {}),
+    ...(typeof preSwap.codec === "string" && preSwap.codec.trim()
+      ? { codec: preSwap.codec.trim() }
+      : {}),
+    localFramesCount: nonNegativeStatInt(preSwap.localFramesCount),
+    ...(lastLocalFrameAtMs !== undefined ? { lastLocalFrameAtMs } : {}),
+    ...(swapSceneAtMs !== undefined ? { swapSceneAtMs } : {}),
+    ...(oldestLocalFrameAtMs !== undefined ? { oldestLocalFrameAtMs } : {}),
+    preSwapEstimatedVideoActiveSeconds,
+    ...(reason !== undefined ? { reason } : {}),
   };
 }
 
@@ -1566,13 +1748,33 @@ export function createAnalysisToolBinding(deps: AnalysisToolDeps): OperatorToolB
           typeof rawUsageRatio === "number" && Number.isFinite(rawUsageRatio)
             ? Math.round(Math.max(0, Math.min(1, rawUsageRatio)) * 1000) / 1000
             : null;
+        const diagnosis =
+          inspected.diagnosis && LIVE_VIDEO_DIAGNOSES.has(inspected.diagnosis)
+            ? inspected.diagnosis
+            : undefined;
+        const historyStatus =
+          inspected.historyStatus && LIVE_VIDEO_HISTORY_STATUSES.has(inspected.historyStatus)
+            ? inspected.historyStatus
+            : undefined;
+        const estimatedVideoActiveSeconds =
+          typeof inspected.estimatedVideoActiveSeconds === "number" &&
+          Number.isFinite(inspected.estimatedVideoActiveSeconds) &&
+          inspected.estimatedVideoActiveSeconds >= 0
+            ? Math.round(inspected.estimatedVideoActiveSeconds * 1000) / 1000
+            : undefined;
         const payload = {
           sessionId: deps.sessionId,
           available: true,
           clock: buildAnalysisLocalClock(nowMs, tz, deps.locale),
           activeSource,
           cameraActive: inspected.cameraActive === true,
+          ...(typeof inspected.videoTransmitting === "boolean"
+            ? { videoTransmitting: inspected.videoTransmitting }
+            : {}),
           standby,
+          ...(typeof inspected.paused === "boolean" ? { paused: inspected.paused } : {}),
+          ...(inspected.perceptionVerified === false ? { perceptionVerified: false as const } : {}),
+          ...(diagnosis !== undefined ? { diagnosis } : {}),
           liveContextUsageRatio,
           recentCompaction: sanitizeCompactionMarker(
             inspected.recentCompaction,
@@ -1587,8 +1789,32 @@ export function createAnalysisToolBinding(deps: AnalysisToolDeps): OperatorToolB
             tz,
             deps.locale,
           ),
+          ...(inspected.localBuffer !== undefined
+            ? { localBuffer: sanitizeLocalBuffer(inspected.localBuffer) }
+            : {}),
+          ...(historyStatus !== undefined ? { historyStatus } : {}),
+          ...(typeof inspected.historicalLookbackAvailable === "boolean"
+            ? { historicalLookbackAvailable: inspected.historicalLookbackAvailable }
+            : {}),
+          ...(typeof inspected.preSwapFramesAvailable === "boolean"
+            ? { preSwapFramesAvailable: inspected.preSwapFramesAvailable }
+            : {}),
+          ...(inspected.preSwapSnapshot !== undefined
+            ? {
+                preSwapSnapshot: sanitizePreSwapSnapshot(
+                  inspected.preSwapSnapshot,
+                  nowMs,
+                  tz,
+                  deps.locale,
+                ),
+              }
+            : {}),
+          ...(estimatedVideoActiveSeconds !== undefined ? { estimatedVideoActiveSeconds } : {}),
+          ...(inspected.meteringLabel === "local_estimated_outbound_video_seconds"
+            ? { meteringLabel: inspected.meteringLabel }
+            : {}),
           ...(typeof inspected.note === "string" && inspected.note.trim()
-            ? { note: inspected.note.trim() }
+            ? { note: scrubLiveVideoText(inspected.note.trim()) }
             : {}),
         };
         return sanitize(payload, secrets());

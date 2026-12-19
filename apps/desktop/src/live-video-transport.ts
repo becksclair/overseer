@@ -535,7 +535,7 @@ export function createLiveVideoTransport(options: LiveVideoTransportOptions = {}
 
   const stopScreenShareInternal = async (
     reason: ScreenShareStopReason = "user",
-    optionsArg: { clearNotice?: boolean; emitState?: boolean } = {},
+    optionsArg: { clearNotice?: boolean; emitState?: boolean; bumpSourceEpoch?: boolean } = {},
   ): Promise<void> => {
     screenStartEpoch += 1;
     const hadScreen =
@@ -544,10 +544,12 @@ export function createLiveVideoTransport(options: LiveVideoTransportOptions = {}
     const track = source === "screen" ? activeTrack : undefined;
 
     if (source === "screen") {
+      if (optionsArg.bumpSourceEpoch !== false) sourceEpoch += 1;
       clearEndedListener();
       source = "none";
       activeTrack = undefined;
       trackAttached = false;
+      lastStats = null;
     }
     screenSharePhase = "off";
     screenShareSwitching = false;
@@ -584,6 +586,11 @@ export function createLiveVideoTransport(options: LiveVideoTransportOptions = {}
     /** Monotonic peer generation incremented on bindPeer, beginSwap, commit, restore, abandon, and reset. */
     getPeerGeneration(): number {
       return peerGeneration;
+    },
+
+    /** Whether an Analysis Mode WebRTC hot-swap is currently in flight. */
+    isSwapping(): boolean {
+      return swapping;
     },
 
     snapshot(): LiveVideoTransportSnapshot {
@@ -628,7 +635,11 @@ export function createLiveVideoTransport(options: LiveVideoTransportOptions = {}
     ): Promise<{ attached: boolean; reason?: string }> {
       const epoch = ++sourceEpoch;
       if (source === "screen" || screenSharePhase !== "off" || activeScreenStream) {
-        await stopScreenShareInternal("user", { clearNotice: true, emitState: false });
+        await stopScreenShareInternal("user", {
+          clearNotice: true,
+          emitState: false,
+          bumpSourceEpoch: false,
+        });
       }
       if (epoch !== sourceEpoch) {
         return { attached: false, reason: "cancelled" };
@@ -636,6 +647,7 @@ export function createLiveVideoTransport(options: LiveVideoTransportOptions = {}
       clearEndedListener();
       source = "camera";
       activeTrack = track;
+      lastStats = null;
       unsubscribeEnded = subscribeTrackEnded(track, () => {
         if (source === "camera" && activeTrack === track) {
           void detachCamera({ stopTrack: true });
@@ -776,6 +788,7 @@ export function createLiveVideoTransport(options: LiveVideoTransportOptions = {}
       screenSharePhase = "on";
       activeScreenStream = stream;
       activeTrack = displayTrack;
+      lastStats = null;
       screenShareSourceName = chosenSourceName ?? trackLabel;
       notice = undefined;
       announcement = screenShareSourceName
@@ -949,8 +962,10 @@ export function createLiveVideoTransport(options: LiveVideoTransportOptions = {}
             ? displayTrack.label.trim()
             : null;
 
+        sourceEpoch += 1;
         activeScreenStream = stream;
         activeTrack = displayTrack;
+        lastStats = null;
         screenShareSourceName = chosenSourceName ?? trackLabel;
         notice = undefined;
         announcement = screenShareSourceName
@@ -1124,11 +1139,17 @@ export function createLiveVideoTransport(options: LiveVideoTransportOptions = {}
       if (swapping) return null;
       const readPeerGeneration = peerGeneration;
       const readSource = source;
+      const readSourceEpoch = sourceEpoch;
       const stats = await readOutboundVideoStats(activePeer, activeTransceiver, {
         now,
         previous: lastStats,
       });
-      if (swapping || readPeerGeneration !== peerGeneration || readSource !== source) {
+      if (
+        swapping ||
+        readPeerGeneration !== peerGeneration ||
+        readSource !== source ||
+        readSourceEpoch !== sourceEpoch
+      ) {
         return null;
       }
       if (stats) lastStats = stats;
@@ -1180,6 +1201,7 @@ export function createLiveVideoTransport(options: LiveVideoTransportOptions = {}
     source = "none";
     activeTrack = undefined;
     trackAttached = false;
+    lastStats = null;
     await detachSenderTrack(activeTransceiver);
     if (optionsArg.stopTrack !== false) stopSingleTrack(track);
     emit();
@@ -1210,6 +1232,7 @@ export interface LiveVideoStatsPublisherOptions {
   getSource: () => LiveVideoSource;
   getPeerGeneration?: () => number;
   getSwapGeneration?: () => number | undefined;
+  isSwapping?: () => boolean;
   readStats: () => Promise<LiveVideoOutboundStats | null>;
   send: (payload: LiveVideoStatsPayload) => Promise<unknown> | unknown;
   intervalMs?: number;
@@ -1273,12 +1296,13 @@ export function createLiveVideoStatsPublisher(options: LiveVideoStatsPublisherOp
   const flushPendingPublish = () => {
     if (!pendingPublish) return;
     pendingPublish = false;
-    if (options.getSource() !== "none" && options.getIdentity()) {
+    if (!options.isSwapping?.() && options.getSource() !== "none" && options.getIdentity()) {
       void publish();
     }
   };
 
   const publish = async (forcedSource?: LiveVideoSource): Promise<void> => {
+    if (options.isSwapping?.()) return;
     const currentIdentity = options.getIdentity();
     if (!currentIdentity) {
       stopTimer();
@@ -1325,6 +1349,7 @@ export function createLiveVideoStatsPublisher(options: LiveVideoStatsPublisherOp
     const latestPeerGeneration = options.getPeerGeneration?.();
     const latestSwapGeneration = readSwapGeneration();
     if (
+      options.isSwapping?.() ||
       latestSource === "none" ||
       latestSource !== currentSource ||
       latestPeerGeneration !== startPeerGeneration ||
@@ -1356,6 +1381,15 @@ export function createLiveVideoStatsPublisher(options: LiveVideoStatsPublisherOp
 
   return {
     onStateChange(state: LiveVideoViewState): void {
+      if (options.isSwapping?.()) {
+        stopTimer();
+        generation += 1;
+        pendingPublish = false;
+        lastPublishedIdentityKey = undefined;
+        lastPublishedPeerGeneration = undefined;
+        lastPublishedSwapGeneration = undefined;
+        return;
+      }
       if (state.source === "none") {
         stopTimer();
         generation += 1;

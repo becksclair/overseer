@@ -2022,4 +2022,195 @@ describe("CameraSessions ($0-idle ring, unified sender state, metering, swap con
 
     cameras.closeSession("call-1");
   });
+
+  test("Neon review regressions (P0 #1, P0 #2, P1 #5, P2 #6): bounded swap timeout, activateProviderLeg swapGeneration reset, activeSource+null stats preservation, and untagged mid-swap fence", async () => {
+    let clock = 1_000;
+    const usageUpdates: Array<{ providerSessionId: string; videoActiveSeconds: number }> = [];
+    const stoppedEvents: Array<{ sessionId: string; previousSource: string }> = [];
+    const cameras = new CameraSessions({
+      note: () => true,
+      providerSessionId: () => "ps-1",
+      now: () => clock,
+      videoMeterFlushMs: 1_000,
+      analysisSwapTimeoutMs: 40,
+      onVideoSeconds: (update) => {
+        usageUpdates.push({
+          providerSessionId: update.providerSessionId,
+          videoActiveSeconds: update.videoActiveSeconds,
+        });
+      },
+      onVideoSenderStopped: (event) => {
+        stoppedEvents.push(event);
+      },
+    });
+
+    // 1) P0 #1: Standalone bounded analysisSwapTimeoutMs safety timer clears swapInProgress & paused
+    // if an uncommitted swap never completes or receives an explicit cancel.
+    cameras.activateProviderLeg("call-1", "ps-1");
+    cameras.recordLiveVideoStats({
+      sessionId: "call-1",
+      providerSessionId: "ps-1",
+      connectionEpoch: 1,
+      swapGeneration: 0,
+      activeSource: "screen",
+      stats: {
+        bytesSent: 20_000,
+        framesEncoded: 10,
+        framesSent: 10,
+        fps: 10,
+        codec: "video/H264",
+        currentDirection: "sendonly",
+        reportedAtMs: 1_000,
+      },
+    });
+    expect(cameras.isVideoTransmitting("call-1")).toBe(true);
+
+    clock = 4_000;
+    cameras.beginAnalysisSwap("call-1", { reason: "analysis-enter", swapGeneration: 1 });
+    expect(cameras.isAnalysisSwapInProgress("call-1")).toBe(true);
+    expect(cameras.getVideoSenderState("call-1")?.paused).toBe(true);
+
+    // 2) P2 #6: While swapInProgress === true, an untagged stats packet (swapGeneration: undefined)
+    // MUST be dropped without mutating leg.source or counters.
+    clock = 5_000;
+    const droppedUntagged = cameras.recordLiveVideoStats({
+      sessionId: "call-1",
+      connectionEpoch: 1,
+      activeSource: "camera",
+      cameraId: "cam-untagged",
+      stats: {
+        bytesSent: 999_000,
+        framesEncoded: 400,
+        framesSent: 400,
+        fps: 15,
+        codec: "video/H264",
+        currentDirection: "sendonly",
+        reportedAtMs: 5_000,
+      },
+    });
+    expect(droppedUntagged.source).toBe("screen");
+    expect(droppedUntagged.bytesSent).toBe(20_000);
+
+    // Wait for bounded safety timeout -> clears swapInProgress & paused so swapGeneration: 0 resumes cleanly!
+    await Bun.sleep(70);
+    expect(cameras.isAnalysisSwapInProgress("call-1")).toBe(false);
+    expect(cameras.getVideoSenderState("call-1")?.paused).toBe(false);
+
+    clock = 7_000;
+    const resumedAfterTimeout = cameras.recordLiveVideoStats({
+      sessionId: "call-1",
+      providerSessionId: "ps-1",
+      connectionEpoch: 1,
+      swapGeneration: 0,
+      activeSource: "screen",
+      stats: {
+        bytesSent: 45_000,
+        framesEncoded: 22,
+        framesSent: 22,
+        fps: 10,
+        codec: "video/H264",
+        currentDirection: "sendonly",
+        reportedAtMs: 7_000,
+      },
+    });
+    expect(resumedAfterTimeout.outboundProgressing).toBe(true);
+    expect(cameras.isVideoTransmitting("call-1")).toBe(true);
+
+    // 3) P1 #5: activeSource !== "none" && stats === null preserves declared leg.source while keeping billing at zero;
+    // activeSource === "none" clears leg.source to "none".
+    clock = 9_000;
+    const noStatsYet = cameras.recordLiveVideoStats({
+      sessionId: "call-1",
+      providerSessionId: "ps-1",
+      connectionEpoch: 1,
+      swapGeneration: 0,
+      activeSource: "screen",
+      stats: null,
+    });
+    expect(noStatsYet.source).toBe("screen");
+    expect(noStatsYet.bytesSent).toBe(0);
+    expect(noStatsYet.outboundProgressing).toBe(false);
+    expect(cameras.inspectLiveVideo("call-1").activeSource).toBe("screen");
+
+    // 4) P0 #2: Enter + Exit Analysis Mode (swapGeneration = 2), then same-epoch media-recovery
+    // (pauseProviderLeg -> activateProviderLeg("ps-recovered")) MUST reset swapGeneration to 0!
+    clock = 11_000;
+    cameras.beginAnalysisSwap("call-1", { reason: "analysis-enter", swapGeneration: 1 });
+    cameras.completeAnalysisSwap("call-1", "ps-analysis", { swapGeneration: 1 });
+    clock = 13_000;
+    cameras.beginAnalysisSwap("call-1", { reason: "analysis-exit", swapGeneration: 2 });
+    cameras.completeAnalysisSwap("call-1", "ps-post-exit", { swapGeneration: 2 });
+    expect(cameras.getVideoSenderState("call-1")?.swapGeneration).toBe(2);
+
+    // Same-epoch media-recovery teardown & fresh non-swap leg activation:
+    clock = 15_000;
+    cameras.pauseProviderLeg("call-1");
+    cameras.activateProviderLeg("call-1", "ps-recovered");
+    expect(cameras.getVideoSenderState("call-1")?.swapGeneration).toBe(0);
+
+    clock = 16_000;
+    const recoveredSample1 = cameras.recordLiveVideoStats({
+      sessionId: "call-1",
+      providerSessionId: "ps-recovered",
+      connectionEpoch: 1,
+      swapGeneration: 0,
+      activeSource: "screen",
+      stats: {
+        bytesSent: 12_000,
+        framesEncoded: 5,
+        framesSent: 5,
+        fps: 10,
+        codec: "video/H264",
+        currentDirection: "sendonly",
+        reportedAtMs: 16_000,
+      },
+    });
+    expect(recoveredSample1.outboundProgressing).toBe(true);
+    expect(cameras.isVideoTransmitting("call-1")).toBe(true);
+
+    clock = 20_000;
+    cameras.recordLiveVideoStats({
+      sessionId: "call-1",
+      providerSessionId: "ps-recovered",
+      connectionEpoch: 1,
+      swapGeneration: 0,
+      activeSource: "screen",
+      stats: {
+        bytesSent: 60_000,
+        framesEncoded: 30,
+        framesSent: 30,
+        fps: 10,
+        codec: "video/H264",
+        currentDirection: "sendonly",
+        reportedAtMs: 20_000,
+      },
+    });
+    expect(cameras.videoActiveSeconds("call-1", "ps-recovered")).toBeCloseTo(4, 3);
+    expect(usageUpdates.some((u) => u.providerSessionId === "ps-recovered")).toBe(true);
+
+    // Non-swap untagged mobile stats packet still works when swapInProgress === false.
+    clock = 22_000;
+    const untaggedNormal = cameras.recordLiveVideoStats({
+      sessionId: "call-1",
+      providerSessionId: "ps-recovered",
+      connectionEpoch: 1,
+      activeSource: "screen",
+      stats: {
+        bytesSent: 85_000,
+        framesEncoded: 42,
+        framesSent: 42,
+        fps: 10,
+        codec: "video/H264",
+        currentDirection: "sendonly",
+        reportedAtMs: 22_000,
+      },
+    });
+    expect(untaggedNormal.bytesSent).toBe(85_000);
+
+    // stopVideoSender fires onVideoSenderStopped for screen-only sender.
+    cameras.closeConnection("call-1", 1);
+    expect(stoppedEvents).toEqual([{ sessionId: "call-1", previousSource: "screen" }]);
+
+    cameras.closeSession("call-1");
+  });
 });

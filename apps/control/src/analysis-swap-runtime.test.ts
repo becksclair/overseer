@@ -13,6 +13,7 @@ import type {
 import { OpenAiLiveGateway } from "@overseer/provider-openai";
 import { SessionFlightRecorder } from "./analysis-flight-recorder.ts";
 import { SpatialTraceRing } from "./analysis-spatial-trace.ts";
+import { CameraSessions } from "./camera-sessions.ts";
 import { Ledger } from "./ledger.ts";
 import { createOperatorRuntime } from "./runtime.ts";
 
@@ -1149,5 +1150,454 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
     const exitPayload = JSON.stringify(createBodies.at(-1)?.session?.input ?? []);
     expect(exitPayload).toContain("<<<takeaway");
     expect(exitPayload).toContain("Camera was off, so I saw nothing.");
+  });
+
+  test("Neon review regressions (P0 #1, P0 #2, P1 #4): swap failure/retry/restore rollback, media-recovery swapGeneration reset, and screen-only disconnect/compaction/camera->screen sync", async () => {
+    const ledger = new Ledger(":memory:");
+    const manager = new FakeOperatorManager(new FakeOperator());
+    const sockets: FakeSocket[] = [];
+    let providerSeq = 0;
+    let failNextCallCreate = false;
+    let clock = 1_000;
+    let runtimeRef: Awaited<ReturnType<typeof createOperatorRuntime>> | undefined;
+    let gatewayRef: OpenAiLiveGateway | undefined;
+
+    const cameras = new CameraSessions({
+      note: (sessionId, note) => gatewayRef?.noteCamera(sessionId, note) ?? false,
+      providerSessionId: (sessionId) => runtimeRef?.activeOpenAiProviderSessionId(sessionId),
+      now: () => clock,
+      videoMeterFlushMs: 1_000,
+      onVideoSenderStopped: ({ sessionId, previousSource }) => {
+        if (previousSource === "screen" && !cameras.isOn(sessionId)) {
+          gatewayRef?.noteVideoTransmitting(sessionId, { active: false, source: "none" });
+        }
+      },
+    });
+
+    const gateway = new OpenAiLiveGateway({
+      apiKey: "test-key",
+      onFunctionCall: () => {},
+      cameraOn: (sessionId) => cameras.isOn(sessionId),
+      videoTransmitting: (sessionId) => cameras.isVideoTransmitting(sessionId),
+      timing: {
+        userTurnGapMs: 15,
+        assistantTurnGapMs: 15,
+        reconnectMinMs: 10,
+        reconnectMaxMs: 20,
+        swapParkTimeoutMs: 70,
+      },
+      onAnalysisModeChanged: (change) => runtimeRef?.recordVoiceAnalysisMode(change),
+      onAnalysisSwapCancelled: (cancel) => runtimeRef?.handleAnalysisSwapCancelled(cancel),
+      onAnalysisQuestion: async (q) => await runtimeRef?.handleAnalysisQuestion(q),
+      onTurn: (turn) => runtimeRef?.recordVoiceTurn(turn),
+      fetch: async () => {
+        if (failNextCallCreate) {
+          failNextCallCreate = false;
+          return new Response(JSON.stringify({ error: "transient" }), { status: 500 });
+        }
+        const id = `live_neon_${++providerSeq}`;
+        return new Response(
+          JSON.stringify({ session: { id }, transport: { sdp: `v=0\r\ns=${id}\r\n` } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+      socketFactory: async () => {
+        const socket = new FakeSocket();
+        sockets.push(socket);
+        setTimeout(() => socket.onopen?.(), 0);
+        return socket;
+      },
+    });
+    gatewayRef = gateway;
+
+    const runtime = await createOperatorRuntime({
+      port: 0,
+      ledger,
+      operators: manager,
+      openAiRealtime: gateway,
+      camera: cameras,
+      authenticate: (request) =>
+        request.headers.get("authorization") === "Bearer local-token" ? { kind: "admin" } : false,
+      analysisMode: {
+        model: OPERATOR_MODEL,
+        brain: {
+          createEphemeral: async () => new FakeOperator("analysis-brain-neon"),
+          discard: async () => {},
+        },
+      },
+    });
+    runtimeRef = runtime;
+    closers.push(async () => {
+      gateway.closeAll();
+      await runtime.close();
+      ledger.close();
+    });
+
+    const openDesktopWs = async (clientId: string, requestedSessionId: string) => {
+      const socket = new WebSocket(`ws://127.0.0.1:${runtime.port}/v1/control`, {
+        headers: { Authorization: "Bearer local-token", "x-client-id": clientId },
+      } as never);
+      closers.push(async () => {
+        if (socket.readyState <= 1) socket.close();
+      });
+      const ready = Promise.withResolvers<{ sessionId: string; connectionEpoch: number }>();
+      socket.addEventListener("message", ({ data }) => {
+        const msg = JSON.parse(String(data)) as Record<string, unknown>;
+        if (msg.type === "session") {
+          ready.resolve({
+            sessionId: String(msg.sessionId),
+            connectionEpoch: Number(msg.connectionEpoch),
+          });
+        }
+      });
+      await new Promise((resolve) => socket.addEventListener("open", resolve, { once: true }));
+      socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: requestedSessionId,
+          provider: "openai",
+          owner: "desktop",
+        }),
+      );
+      return { socket, ...(await ready.promise) };
+    };
+
+    const authHeaders = {
+      Authorization: "Bearer local-token",
+      "Content-Type": "application/json",
+    };
+
+    const conn1 = await openDesktopWs("desktop-neon-1", "sess-neon-swap");
+    const { sessionId, connectionEpoch } = conn1;
+
+    // Start initial call on provider leg live_neon_1.
+    expect(
+      (
+        await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            sessionId,
+            connectionEpoch,
+            sdp: "v=0\r\n",
+            supportsAnalysisSwap: true,
+          }),
+        })
+      ).status,
+    ).toBe(200);
+    await Bun.sleep(15);
+
+    const sendStats = (
+      socket: WebSocket,
+      epoch: number,
+      swapGeneration: number,
+      activeSource: "screen" | "camera" | null,
+      bytesSent?: number,
+      framesSent?: number,
+    ) => {
+      socket.send(
+        JSON.stringify({
+          type: "client.live_video.stats",
+          sessionId,
+          connectionEpoch: epoch,
+          swapGeneration,
+          activeSource,
+          stats:
+            activeSource && bytesSent !== undefined && framesSent !== undefined
+              ? {
+                  bytesSent,
+                  framesEncoded: framesSent,
+                  framesSent,
+                  fps: 10,
+                  codec: "video/H264",
+                  currentDirection: "sendonly",
+                }
+              : null,
+        }),
+      );
+    };
+
+    // Stream screen video on initial call (swapGeneration: 0).
+    sendStats(conn1.socket, connectionEpoch, 0, "screen", 15_000, 10);
+    await Bun.sleep(25);
+    expect(cameras.isVideoTransmitting(sessionId)).toBe(true);
+
+    // P0 #1 (a): Enter Analysis Mode triggers swap, but Desktop fails BEFORE calling /v1/openai/calls.
+    // Gateway swapParkTimeoutMs (70ms) expires -> fires onAnalysisSwapCancelled -> clears swapInProgress & paused!
+    expect(
+      (
+        await fetch(
+          `http://127.0.0.1:${runtime.port}/v1/sessions/${encodeURIComponent(sessionId)}/analysis-mode`,
+          {
+            method: "POST",
+            headers: authHeaders,
+            body: JSON.stringify({ connectionEpoch, active: true }),
+          },
+        )
+      ).status,
+    ).toBe(200);
+    await Bun.sleep(20);
+    expect(cameras.isAnalysisSwapInProgress(sessionId)).toBe(true);
+    expect(cameras.getVideoSenderState(sessionId)?.paused).toBe(true);
+
+    await Bun.sleep(90);
+    expect(cameras.isAnalysisSwapInProgress(sessionId)).toBe(false);
+    expect(cameras.getVideoSenderState(sessionId)?.paused).toBe(false);
+
+    // Resumed stats at swapGeneration: 0 MUST be accepted and meter cleanly!
+    clock = 5_000;
+    sendStats(conn1.socket, connectionEpoch, 0, "screen", 45_000, 30);
+    await Bun.sleep(25);
+    expect(cameras.isVideoTransmitting(sessionId)).toBe(true);
+
+    // Exit analysis back to normal so we can test retry preservation and explicit restore next.
+    expect(
+      (
+        await fetch(
+          `http://127.0.0.1:${runtime.port}/v1/sessions/${encodeURIComponent(sessionId)}/analysis-mode`,
+          {
+            method: "POST",
+            headers: authHeaders,
+            body: JSON.stringify({ connectionEpoch, active: false, forget: true }),
+          },
+        )
+      ).status,
+    ).toBe(200);
+    await Bun.sleep(20);
+    // P0 #1 (c): Desktop fails all retries and sends client.analysis_swap.cancelled before restoring oldPeer!
+    conn1.socket.send(
+      JSON.stringify({
+        type: "client.analysis_swap.cancelled",
+        sessionId,
+        connectionEpoch,
+        swapGeneration: 2,
+      }),
+    );
+    await Bun.sleep(25);
+    expect(cameras.isAnalysisSwapInProgress(sessionId)).toBe(false);
+    expect(cameras.getVideoSenderState(sessionId)?.paused).toBe(false);
+
+    clock = 9_000;
+    sendStats(conn1.socket, connectionEpoch, 0, "screen", 80_000, 50);
+    await Bun.sleep(25);
+    expect(cameras.isVideoTransmitting(sessionId)).toBe(true);
+
+    // P0 #1 (b): Attempt 1 of /v1/openai/calls fails (500) during swap -> pendingSwap stays active so
+    // preSwapSnapshot & swapInProgress are NOT clobbered during retry backoff -> attempt 2 succeeds!
+    expect(
+      (
+        await fetch(
+          `http://127.0.0.1:${runtime.port}/v1/sessions/${encodeURIComponent(sessionId)}/analysis-mode`,
+          {
+            method: "POST",
+            headers: authHeaders,
+            body: JSON.stringify({ connectionEpoch, active: true }),
+          },
+        )
+      ).status,
+    ).toBe(200);
+    await Bun.sleep(15);
+    failNextCallCreate = true;
+    const failedAttempt = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        sessionId,
+        connectionEpoch,
+        sdp: "v=0\r\n",
+        supportsAnalysisSwap: true,
+        analysisSwap: "enter",
+        swapGeneration: 3,
+      }),
+    });
+    expect(failedAttempt.ok).toBe(false);
+    // Still parked with preSwapSnapshot intact between retries!
+    expect(cameras.isAnalysisSwapInProgress(sessionId)).toBe(true);
+    expect(cameras.inspectLiveVideo(sessionId).preSwapSnapshot).not.toBeNull();
+
+    const retryAttempt = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        sessionId,
+        connectionEpoch,
+        sdp: "v=0\r\n",
+        supportsAnalysisSwap: true,
+        analysisSwap: "enter",
+        swapGeneration: 3,
+      }),
+    });
+    expect(retryAttempt.status).toBe(200);
+    expect(cameras.inspectLiveVideo(sessionId).preSwapSnapshot).not.toBeNull();
+    expect(cameras.getVideoSenderState(sessionId)?.swapGeneration).toBe(3);
+
+    // Exit Analysis Mode cleanly (swapGeneration = 4).
+    expect(
+      (
+        await fetch(
+          `http://127.0.0.1:${runtime.port}/v1/sessions/${encodeURIComponent(sessionId)}/analysis-mode`,
+          {
+            method: "POST",
+            headers: authHeaders,
+            body: JSON.stringify({ connectionEpoch, active: false, forget: false }),
+          },
+        )
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            sessionId,
+            connectionEpoch,
+            sdp: "v=0\r\n",
+            supportsAnalysisSwap: true,
+            analysisSwap: "exit",
+            swapGeneration: 4,
+          }),
+        })
+      ).status,
+    ).toBe(200);
+    expect(cameras.getVideoSenderState(sessionId)?.swapGeneration).toBe(4);
+
+    // P0 #2: Same-epoch media-recovery teardown + stray late swapGen 4 packet + fresh non-swap call
+    // MUST reset both CameraSessions.swapGeneration AND service.liveVideoTelemetry.swapGeneration to 0!
+    expect(
+      (
+        await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+          method: "DELETE",
+          headers: authHeaders,
+          body: JSON.stringify({ sessionId, connectionEpoch, reason: "media-recovery" }),
+        })
+      ).status,
+    ).toBe(200);
+    // Simulate a late pre-recovery packet repopulating liveVideoTelemetry with swapGeneration: 4.
+    sendStats(conn1.socket, connectionEpoch, 4, "screen", 120_000, 75);
+    await Bun.sleep(20);
+    expect(
+      (
+        await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            sessionId,
+            connectionEpoch,
+            sdp: "v=0\r\n",
+            supportsAnalysisSwap: true,
+          }),
+        })
+      ).status,
+    ).toBe(200);
+    await Bun.sleep(15);
+    const recoveredSocket = sockets.at(-1)!;
+    expect(cameras.getVideoSenderState(sessionId)?.swapGeneration).toBe(0);
+
+    clock = 15_000;
+    sendStats(conn1.socket, connectionEpoch, 0, "screen", 12_000, 6);
+    await Bun.sleep(25);
+    clock = 20_000;
+    sendStats(conn1.socket, connectionEpoch, 0, "screen", 52_000, 26);
+    await Bun.sleep(25);
+    expect(cameras.isVideoTransmitting(sessionId)).toBe(true);
+    expect(
+      cameras.videoActiveSeconds(sessionId, runtime.activeOpenAiProviderSessionId(sessionId)),
+    ).toBeCloseTo(5, 3);
+
+    // P1 #4: Context compaction on screen-only call -> next steady-state screen stats packet
+    // MUST re-send screenVideoOnNote, and control WS disconnect MUST send screenVideoOffNote!
+    const thinkingTexts = (sock: FakeSocket) =>
+      sock.sent
+        .filter((msg) => msg.type === "session.thinking.append")
+        .map((msg) => String(msg.content ?? ""));
+    const onBeforeCompaction = thinkingTexts(recoveredSocket).filter((t) =>
+      t.includes("live screen share is now on"),
+    ).length;
+    recoveredSocket.emit({
+      type: "session.usage.updated",
+      event_id: "ev-rt-compact-high",
+      context_window: { usage_ratio: 0.92 },
+    });
+    recoveredSocket.emit({
+      type: "session.usage.updated",
+      event_id: "ev-rt-compact-low",
+      context_window: { usage_ratio: 0.2 },
+    });
+    clock = 23_000;
+    sendStats(conn1.socket, connectionEpoch, 0, "screen", 90_000, 45);
+    await Bun.sleep(25);
+    expect(
+      thinkingTexts(recoveredSocket).filter((t) => t.includes("live screen share is now on"))
+        .length,
+    ).toBe(onBeforeCompaction + 1);
+
+    // Camera -> screen switch race: camera is ON when screen stats arrive, then DELETE /v1/sessions/:id/camera
+    // turns camera OFF, then next steady-state screen stats packet syncs screenVideoOnNote!
+    const jpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xd9]);
+    const luma = new Uint8Array(64).fill(128);
+    const frameBody = new Uint8Array(luma.length + jpeg.length);
+    frameBody.set(luma, 0);
+    frameBody.set(jpeg, luma.length);
+    const camId = "cam-race-1234";
+    const frameRes = await fetch(
+      `http://127.0.0.1:${runtime.port}/v1/sessions/${encodeURIComponent(sessionId)}/camera`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer local-token",
+          "x-client-id": "desktop-neon-1",
+          "x-connection-epoch": String(connectionEpoch),
+          "x-camera-id": camId,
+          "x-frame-at-ms": "100",
+          "x-frame-size": "640x480",
+          "x-luma-size": "8x8",
+        },
+        body: frameBody,
+      },
+    );
+    expect(frameRes.status).toBe(204);
+    expect(cameras.isOn(sessionId)).toBe(true);
+
+    // Screen stats arrive BEFORE DELETE camera -> camera is still ON so screenVideoOnNote is deferred.
+    clock = 25_000;
+    sendStats(conn1.socket, connectionEpoch, 0, "screen", 110_000, 55);
+    await Bun.sleep(25);
+    const onBeforeDelete = thinkingTexts(recoveredSocket).filter((t) =>
+      t.includes("live screen share is now on"),
+    ).length;
+
+    // DELETE camera -> camera turns OFF.
+    const delRes = await fetch(
+      `http://127.0.0.1:${runtime.port}/v1/sessions/${encodeURIComponent(sessionId)}/camera`,
+      {
+        method: "DELETE",
+        headers: {
+          Authorization: "Bearer local-token",
+          "x-client-id": "desktop-neon-1",
+          "x-connection-epoch": String(connectionEpoch),
+          "x-camera-id": camId,
+        },
+      },
+    );
+    expect(delRes.status).toBe(204);
+    expect(cameras.isOn(sessionId)).toBe(false);
+
+    // Next steady-state screen stats packet syncs screenVideoOnNote!
+    clock = 27_000;
+    sendStats(conn1.socket, connectionEpoch, 0, "screen", 130_000, 65);
+    await Bun.sleep(25);
+    expect(
+      thinkingTexts(recoveredSocket).filter((t) => t.includes("live screen share is now on"))
+        .length,
+    ).toBe(onBeforeDelete + 1);
+
+    // Disconnect control WS -> MUST stop video sender and send screenVideoOffNote!
+    conn1.socket.close();
+    await Bun.sleep(40);
+    expect(cameras.isVideoTransmitting(sessionId)).toBe(false);
+    expect(
+      thinkingTexts(recoveredSocket).some((t) => t.includes("live screen share is now off")),
+    ).toBe(true);
   });
 });

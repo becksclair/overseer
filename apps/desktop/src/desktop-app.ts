@@ -2122,6 +2122,7 @@ const liveVideoStats = createLiveVideoStatsPublisher({
   getSource: () => liveVideo.state().source,
   getPeerGeneration: () => liveVideo.getPeerGeneration(),
   getSwapGeneration: () => activeSwapGeneration,
+  isSwapping: () => liveVideo.isSwapping(),
   readStats: () => liveVideo.readStats(),
   send: (payload) => window.overseer.control.send(payload),
 });
@@ -4119,6 +4120,16 @@ const analysisSwapQueue = createAnalysisModeSwapQueue({
       if (oldAudio && remoteAudio === oldAudio) oldAudio.muted = false;
       analysisAudioGate.reset();
       installLiveSpeaking(oldEvents.channel);
+      if (identity) {
+        await window.overseer.control
+          .send({
+            type: "client.analysis_swap.cancelled",
+            sessionId: identity.sessionId,
+            connectionEpoch: identity.connectionEpoch,
+            swapGeneration: ctx.generation,
+          })
+          .catch(() => {});
+      }
       await videoSwap.restore();
     };
 

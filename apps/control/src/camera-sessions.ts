@@ -56,6 +56,8 @@ const POSE_TRACE_EVERY_MS = 1_000;
 const DEFAULT_VIDEO_METER_FLUSH_MS = 10_000;
 /** Staleness window after which outbound WebRTC RTP without counter progress is treated as stalled. */
 const DEFAULT_OUTBOUND_STALE_MS = 15_000;
+/** Bounded server-side backstop before an uncommitted Analysis swap automatically cancels. */
+const DEFAULT_ANALYSIS_SWAP_TIMEOUT_MS = 20_000;
 /** Minimum interval before repeating an identical multi-face owner identity hint. */
 const IDENTITY_HINT_COOLDOWN_MS = 15_000;
 /** Minimum interval between any two delivered multi-face owner identity hints per session. */
@@ -329,10 +331,14 @@ export interface CameraSessionsOptions {
   providerSessionId?: (sessionId: string) => string | undefined;
   /** Local usage callback invoked when estimated active outbound video seconds advance. */
   onVideoSeconds?: (update: CameraVideoUsageUpdate) => void;
+  /** Called whenever an active outbound video sender is stopped (disconnect, camera off, or hangup). */
+  onVideoSenderStopped?: (event: { sessionId: string; previousSource: VideoSenderSource }) => void;
   /** Flush cadence in ms while outbound video is actively accruing (default 10 s). */
   videoMeterFlushMs?: number;
   /** Staleness window in ms before un-advancing outbound RTP is marked stalled (default 15 s). */
   outboundStaleMs?: number;
+  /** Bounded safety timeout in ms before an uncommitted Analysis swap rolls back (default 20 s). */
+  analysisSwapTimeoutMs?: number;
   /** Inactivity timeout in ms before a silent/frozen camera closes (default 10 s). */
   lostAfterMs?: number;
   /** Optional RAM ring buffer sizing (defaults to 10-minute keyframe ring, 96 MiB cap). */
@@ -404,6 +410,7 @@ interface SessionVisualContext {
   connectionEpoch?: number;
   swapGeneration?: number;
   pendingSwapGeneration?: number;
+  swapTimeoutTimer?: Timer;
   watchInstructions?: string;
   recentVisualContext?: string;
   preSwapSnapshot?: AnalysisSwapVisualSnapshot;
@@ -530,6 +537,7 @@ export class CameraSessions {
   readonly #wallNow: () => number;
   readonly #flushMs: number;
   readonly #outboundStaleMs: number;
+  readonly #analysisSwapTimeoutMs: number;
   readonly #lostAfterMs: number;
   readonly #cameras = new Map<string, Camera>();
   /** Cameras that were stopped. A frame still on its way must not switch one back on. */
@@ -549,6 +557,10 @@ export class CameraSessions {
     this.#wallNow = options.wallNow ?? (() => Date.now());
     this.#flushMs = Math.max(100, options.videoMeterFlushMs ?? DEFAULT_VIDEO_METER_FLUSH_MS);
     this.#outboundStaleMs = Math.max(500, options.outboundStaleMs ?? DEFAULT_OUTBOUND_STALE_MS);
+    this.#analysisSwapTimeoutMs = Math.max(
+      25,
+      options.analysisSwapTimeoutMs ?? DEFAULT_ANALYSIS_SWAP_TIMEOUT_MS,
+    );
     this.#lostAfterMs = Math.max(10, options.lostAfterMs ?? LOST_AFTER_MS);
   }
 
@@ -772,10 +784,10 @@ export class CameraSessions {
       input.connectionEpoch > ctx.connectionEpoch;
 
     // Same-epoch Analysis swap fencing: drop delayed pre-swap packets arriving after a swap
-    // completed or while a swap is in flight without mutating counters, source, or metering.
-    if (!epochAdvanced && input.swapGeneration !== undefined) {
-      const currentSwapGen = ctx.swapGeneration ?? 0;
-      if (ctx.swapGeneration !== undefined && input.swapGeneration < ctx.swapGeneration) {
+    // completed or while a swap is in flight (including untagged mid-swap packets) without
+    // mutating counters, source, or metering.
+    if (!epochAdvanced) {
+      if (ctx.swapInProgress && input.swapGeneration === undefined) {
         const existing = this.#getActiveLeg(sessionId);
         return this.#snapshotLeg(
           sessionId,
@@ -783,18 +795,29 @@ export class CameraSessions {
           now,
         );
       }
-      if (
-        ctx.swapInProgress &&
-        (input.swapGeneration <= currentSwapGen ||
-          (ctx.pendingSwapGeneration !== undefined &&
-            input.swapGeneration < ctx.pendingSwapGeneration))
-      ) {
-        const existing = this.#getActiveLeg(sessionId);
-        return this.#snapshotLeg(
-          sessionId,
-          existing ?? createEmptyLeg(sessionId, undefined, now),
-          now,
-        );
+      if (input.swapGeneration !== undefined) {
+        const currentSwapGen = ctx.swapGeneration ?? 0;
+        if (ctx.swapGeneration !== undefined && input.swapGeneration < ctx.swapGeneration) {
+          const existing = this.#getActiveLeg(sessionId);
+          return this.#snapshotLeg(
+            sessionId,
+            existing ?? createEmptyLeg(sessionId, undefined, now),
+            now,
+          );
+        }
+        if (
+          ctx.swapInProgress &&
+          (input.swapGeneration <= currentSwapGen ||
+            (ctx.pendingSwapGeneration !== undefined &&
+              input.swapGeneration < ctx.pendingSwapGeneration))
+        ) {
+          const existing = this.#getActiveLeg(sessionId);
+          return this.#snapshotLeg(
+            sessionId,
+            existing ?? createEmptyLeg(sessionId, undefined, now),
+            now,
+          );
+        }
       }
     }
 
@@ -833,6 +856,7 @@ export class CameraSessions {
       ctx.connectionEpoch = input.connectionEpoch;
     }
     if (epochAdvanced) {
+      this.#clearSwapTimer(ctx);
       ctx.swapGeneration = input.swapGeneration ?? 0;
       ctx.pendingSwapGeneration = undefined;
       ctx.swapInProgress = false;
@@ -854,10 +878,25 @@ export class CameraSessions {
       }
     }
 
-    if (input.activeSource === "none" || !input.stats) {
+    if (input.activeSource === "none") {
       this.#accrueLeg(leg, ctx, now, true);
       leg.source = "none";
       leg.cameraId = undefined;
+      this.#resetLegRtpCounters(leg);
+      leg.lastStatsAtMs = now;
+      if (incomingReportedAt !== undefined) leg.lastReportedAtMs = incomingReportedAt;
+      return this.#snapshotLeg(sessionId, leg, now);
+    }
+
+    if (!input.stats) {
+      // Active video track attached without an outbound-rtp sample yet (e.g. immediately after
+      // swap commit): keep billing at zero while preserving the declared active source.
+      this.#accrueLeg(leg, ctx, now, true);
+      leg.source = input.activeSource;
+      leg.cameraId =
+        input.activeSource === "camera"
+          ? (input.cameraId ?? this.#cameras.get(sessionId)?.cameraId ?? leg.cameraId)
+          : undefined;
       this.#resetLegRtpCounters(leg);
       leg.lastStatsAtMs = now;
       if (incomingReportedAt !== undefined) leg.lastReportedAtMs = incomingReportedAt;
@@ -999,11 +1038,15 @@ export class CameraSessions {
 
     const now = this.#now();
     const ctx = this.#ensureContext(sessionId);
+    const previousSource = leg.source;
     this.#accrueLeg(leg, ctx, now, true);
     leg.source = "none";
     leg.cameraId = undefined;
     this.#resetLegRtpCounters(leg);
     leg.lastStatsAtMs = now;
+    if (previousSource !== "none") {
+      this.#options.onVideoSenderStopped?.({ sessionId, previousSource });
+    }
   }
 
   /** Stores or clears active watch/observation instructions preserved across Analysis swaps. */
@@ -1034,10 +1077,19 @@ export class CameraSessions {
     return this.#sessionContext.get(sessionId)?.swapInProgress === true;
   }
 
+  #clearSwapTimer(ctx: SessionVisualContext): void {
+    if (ctx.swapTimeoutTimer) {
+      clearTimeout(ctx.swapTimeoutTimer);
+      ctx.swapTimeoutTimer = undefined;
+    }
+  }
+
   /** Cancels an uncommitted Analysis swap (e.g. rollback to previous peer) and resumes metering. */
   cancelAnalysisSwap(sessionId: string): void {
     const ctx = this.#sessionContext.get(sessionId);
-    if (!ctx || !ctx.swapInProgress) return;
+    if (!ctx) return;
+    this.#clearSwapTimer(ctx);
+    if (!ctx.swapInProgress) return;
     ctx.paused = false;
     ctx.swapInProgress = false;
     ctx.pendingSwapGeneration = undefined;
@@ -1086,6 +1138,15 @@ export class CameraSessions {
     }
     ctx.paused = true;
     ctx.swapInProgress = true;
+    this.#clearSwapTimer(ctx);
+    const swapTimer = setTimeout(() => {
+      if (ctx.swapTimeoutTimer === swapTimer) ctx.swapTimeoutTimer = undefined;
+      if (this.#sessionContext.get(sessionId) === ctx && ctx.swapInProgress) {
+        this.cancelAnalysisSwap(sessionId);
+      }
+    }, this.#analysisSwapTimeoutMs);
+    swapTimer.unref?.();
+    ctx.swapTimeoutTimer = swapTimer;
 
     const camera = this.#cameras.get(sessionId);
     const bufferStats = camera?.buffer.stats();
@@ -1170,6 +1231,7 @@ export class CameraSessions {
         : ctx.pendingSwapGeneration !== undefined
           ? Math.max(ctx.swapGeneration ?? 0, ctx.pendingSwapGeneration)
           : (ctx.swapGeneration ?? previousLeg?.swapGeneration ?? 0) + 1;
+    this.#clearSwapTimer(ctx);
     ctx.standby = false;
     ctx.paused = false;
     ctx.swapInProgress = false;
@@ -1597,15 +1659,19 @@ export class CameraSessions {
     if (!normalized) return;
     const now = this.#now();
     const ctx = this.#ensureContext(sessionId);
+    this.#clearSwapTimer(ctx);
     ctx.standby = false;
     ctx.paused = false;
     ctx.swapInProgress = false;
+    ctx.swapGeneration = 0;
     ctx.pendingSwapGeneration = undefined;
     this.#retiredProviderIds.get(sessionId)?.delete(normalized);
 
     const activeKey = this.#activeLegKey.get(sessionId);
     if (activeKey === normalized) {
       ctx.preSwapSnapshot = undefined;
+      const activeLeg = this.#getActiveLeg(sessionId);
+      if (activeLeg) activeLeg.swapGeneration = 0;
       return;
     }
 
@@ -1617,6 +1683,7 @@ export class CameraSessions {
     }
 
     const nextLeg = this.#selectOrSwitchLeg(sessionId, normalized, now, !hadPendingOnly);
+    nextLeg.swapGeneration = 0;
     if (previous && !hadPendingOnly) {
       nextLeg.source = previous.source;
       nextLeg.cameraId = previous.source === "camera" ? previous.cameraId : undefined;
@@ -1927,6 +1994,7 @@ export class CameraSessions {
       this.#resetLegRtpCounters(activeLeg);
     }
 
+    if (ctx) this.#clearSwapTimer(ctx);
     this.#sessionContext.delete(sessionId);
     this.#activeLegKey.delete(sessionId);
     this.#retiredProviderIds.delete(sessionId);

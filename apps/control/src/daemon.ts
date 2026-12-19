@@ -944,6 +944,7 @@ async function startDaemon(
         | "recordVoiceTurn"
         | "recordVoiceStandby"
         | "recordVoiceAnalysisMode"
+        | "handleAnalysisSwapCancelled"
         | "handleAnalysisQuestion"
         | "getAnalysisExitTakeaway"
         | "notifyAnalysisReadoutReady"
@@ -995,41 +996,47 @@ async function startDaemon(
       return DEFAULT_VOICE_LOCALE;
     }
   };
-  const camera = cameraEnabledByEnv
-    ? new CameraSessions({
-        ...(cameraKeyFile
-          ? {
-              examiner: createCameraExaminer(
-                fireworksKeyReader(
-                  cameraKeyFile,
-                  process.env.OVERSEER_BRAIN_CREDENTIALS
-                    ? [process.env.OVERSEER_BRAIN_CREDENTIALS]
-                    : [],
-                ),
-              ),
-            }
-          : {}),
-        note: (sessionId, text) => openAiRealtime.noteCamera(sessionId, text),
-        personaLanguage: sessionLocale,
-        spatialTrace,
-        lookRayPlaces,
-        providerSessionId: (sessionId) => voice?.activeOpenAiProviderSessionId(sessionId),
-        onVideoSeconds({ sessionId, providerSessionId, videoActiveSeconds }) {
-          try {
-            ledger.usage.recordVoiceVideoSeconds({
-              voiceSessionId: sessionId,
-              providerSessionId,
-              model: OPENAI_LIVE_MODEL,
-              videoActiveSeconds,
-            });
-            voice?.broadcastCallCostUpdated(sessionId, ledger.usage.callRollup(sessionId));
-          } catch (error) {
-            console.error("Voice video usage could not be recorded", errorMessage(error));
-          }
-        },
-        log: (message) => console.log(message),
-      })
-    : undefined;
+  // Always instantiate the $0-idle CameraSessions tracker so screen-only outbound video metering,
+  // `videoTransmitting`, and Analysis swap continuity work even when `OVERSEER_CAMERA=0` disables
+  // camera frame ingestion and the Fireworks examiner.
+  const camera = new CameraSessions({
+    ...(cameraKeyFile
+      ? {
+          examiner: createCameraExaminer(
+            fireworksKeyReader(
+              cameraKeyFile,
+              process.env.OVERSEER_BRAIN_CREDENTIALS
+                ? [process.env.OVERSEER_BRAIN_CREDENTIALS]
+                : [],
+            ),
+          ),
+        }
+      : {}),
+    note: (sessionId, text) => openAiRealtime.noteCamera(sessionId, text),
+    personaLanguage: sessionLocale,
+    spatialTrace,
+    ...(lookRayPlaces ? { lookRayPlaces } : {}),
+    providerSessionId: (sessionId) => voice?.activeOpenAiProviderSessionId(sessionId),
+    onVideoSeconds({ sessionId, providerSessionId, videoActiveSeconds }) {
+      try {
+        ledger.usage.recordVoiceVideoSeconds({
+          voiceSessionId: sessionId,
+          providerSessionId,
+          model: OPENAI_LIVE_MODEL,
+          videoActiveSeconds,
+        });
+        voice?.broadcastCallCostUpdated(sessionId, ledger.usage.callRollup(sessionId));
+      } catch (error) {
+        console.error("Voice video usage could not be recorded", errorMessage(error));
+      }
+    },
+    onVideoSenderStopped({ sessionId, previousSource }) {
+      if (previousSource === "screen" && !camera.isOn(sessionId)) {
+        openAiRealtime.noteVideoTransmitting(sessionId, { active: false, source: "none" });
+      }
+    },
+    log: (message) => console.log(message),
+  });
   const openAiRealtime = new OpenAiLiveGateway({
     apiKey: openAiApiKey,
     audioControlFlags: resolveLiveAudioControlFlags(process.env),
@@ -1143,6 +1150,13 @@ async function startDaemon(
         voice?.recordVoiceAnalysisMode(change);
       } catch (error) {
         console.error("Analysis mode state could not be recorded", errorMessage(error));
+      }
+    },
+    onAnalysisSwapCancelled(cancel) {
+      try {
+        voice?.handleAnalysisSwapCancelled(cancel);
+      } catch (error) {
+        console.error("Analysis swap cancellation could not be handled", errorMessage(error));
       }
     },
     onAnalysisQuestion(question) {
@@ -1275,6 +1289,7 @@ async function startDaemon(
       : {}),
     visionLane,
     camera,
+    cameraCapable: cameraEnabledByEnv,
     analysisMode: {
       brain: brain.manager,
       model: brain.foreground
@@ -1735,7 +1750,7 @@ async function startDaemon(
       )
     : () => hindsight?.close();
   console.log(`overseerd listening on ${runtime.server.hostname}:${runtime.port}`);
-  if (camera)
+  if (cameraEnabledByEnv)
     console.log(
       ledger.cameraSettings().cameraEnabled
         ? "Live camera support is enabled ($0-idle local frame ring; on-demand lookback only)"
