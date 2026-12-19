@@ -169,7 +169,9 @@ final class WristPeer extends OpenAiRtcPeer {
     private final Context app;
     private final Handler mainHandler;
     private final WearCallService.State binding;
-    private final Listener listener;
+    private Listener listener;
+
+    void bindListener(Listener next) { listener = next; }
     private final LongSupplier elapsedClock;
     private final LongSupplier wallClock;
     private final PhoneTransport phoneTransport;
@@ -374,7 +376,7 @@ final class WristPeer extends OpenAiRtcPeer {
         fallbackReason = null;
         warmOfferInFlight = true;
         initialize(app);
-        open(JavaAudioDeviceModule.builder(app).createAudioDeviceModule(), false, false, false, this::sendWarmOffer);
+        open(JavaAudioDeviceModule.builder(app).createAudioDeviceModule(), false, false, false, false, true, this::sendWarmOffer);
     }
 
     /**
@@ -568,7 +570,8 @@ final class WristPeer extends OpenAiRtcPeer {
                     long age = reply.optLong("ticketAgeMs", -1L);
                     if (age >= 0L) ticketAgeMs = age;
                 }
-                setAudio(false, true);
+                // This is the first point where an idle peer is allowed to own a microphone track.
+                ensureAudioTrackAttached(false, false);
                 emitLatency();
                 listener.connected();
                 return;
@@ -581,6 +584,8 @@ final class WristPeer extends OpenAiRtcPeer {
             } else {
                 reason = "invalid_warm_activate_reply";
             }
+            // A timeout is ambiguous: the phone may already have activated the old binding.
+            if (error != null) endOnPhone(ticketId, false);
             handleWarmActivateFallback(reason);
         });
     }
@@ -721,11 +726,12 @@ final class WristPeer extends OpenAiRtcPeer {
     }
 
     @Override protected void onChannel(String state) {
+        if (ended) return;
         if ("closed".equals(state) || "failed".equals(state))
             listener.finished("The voice connection ended.");
     }
 
-    @Override protected void onError(String reason) { listener.finished(reason); }
+    @Override protected void onError(String reason) { if (!ended) listener.finished(reason); }
 
     /**
      * Disposes local WebRTC resources without sending {@link WearProtocol#END} to the phone

@@ -21,7 +21,7 @@ public class WristWarmOfferTest {
         assertEquals("/overseer/wear/v1/offer", WearProtocol.OFFER);
         assertEquals("/overseer/wear/v1/warm_offer", WearProtocol.WARM_OFFER);
         assertEquals("/overseer/wear/v1/warm_activate", WearProtocol.WARM_ACTIVATE);
-        assertEquals("/overseer/wear/v1/warm_activated", WearProtocol.WARM_ACTIVATED);
+
         assertNotEquals(WearProtocol.OFFER, WearProtocol.WARM_OFFER);
         assertNotEquals(WearProtocol.WARM_OFFER, WearProtocol.WARM_ACTIVATE);
     }
@@ -444,7 +444,7 @@ public class WristWarmOfferTest {
         assertFalse(WristPeer.buildEndRequest("sess-1", "call-1", "ticket_ok").optBoolean("warmTicketOnly", false));
     }
 
-    @Test public void warmActivateSucceedsUnmutesAndRecordsLatencyTelemetry() throws Exception {
+    @Test public void serviceAdoptsReadySlotOnceAndWaitsForWarmActivation() throws Exception {
         WearCallService.State binding = new WearCallService.State(
             WearCallService.Phase.CONNECTING, "phone-1", "sess-1", "Work", "call-1", false, false, "");
         AtomicLong elapsed = new AtomicLong(1_000L);
@@ -476,11 +476,20 @@ public class WristWarmOfferTest {
             }
         }, null);
 
+        WearCallService.WarmSlot slot = new WearCallService.WarmSlot();
+        slot.put(binding, peer, () -> {});
         peer.mark("offerReady");
         peer.sendWarmOffer(AUDIO_ONLY_SDP);
-        assertTrue(peer.hasUsableWarmTicket());
-
+        assertEquals("call-1", slot.readyId("phone-1", "sess-1"));
+        assertEquals(List.of(WearProtocol.WARM_OFFER), paths);
+        assertFalse(binding.microphoneEnabled());
+        WristPeer.Listener live = new WristPeer.Listener() {
+            @Override public void connected() { events.add("connected"); }
+            @Override public void finished(String error) { events.add("failed"); }
+        };
         elapsed.set(5_000L);
+        assertEquals(peer, slot.take(binding, live));
+        assertNull(slot.take(binding, live));
         assertTrue(peer.activateWarm());
         elapsed.set(5_020L);
         peer.mark("answerApplied");
@@ -727,6 +736,39 @@ public class WristWarmOfferTest {
         assertEquals(List.of(WearProtocol.WARM_OFFER, WearProtocol.WARM_ACTIVATE), paths);
     }
 
+    @Test public void serviceTimeoutFallbackRetiresAmbiguousBindingBeforeDirectRetry() {
+        WearCallService.State warm = new WearCallService.State(
+            WearCallService.Phase.CONNECTING, "phone", "thread", "Work", "old-call", false, true, "");
+        List<String> paths = new ArrayList<>();
+        AtomicReference<WearCallService.State> direct = new AtomicReference<>();
+        WristPeer peer = new WristPeer(null, null, warm, new WristPeer.Listener() {
+            @Override public void connected() { throw new AssertionError(); }
+            @Override public void finished(String error) { throw new AssertionError(error); }
+            @Override public boolean onWarmActivateFallback(String reason) {
+                assertEquals("warm_activate_failed", reason);
+                direct.set(WearCallService.fallbackBinding(warm));
+                return true;
+            }
+        }, () -> 100L, () -> 1000L, (path, body, timeout, cb) -> {
+            paths.add(path);
+            if (WearProtocol.WARM_ACTIVATE.equals(path)) {
+                assertEquals(20, timeout);
+                cb.accept(null, new java.util.concurrent.TimeoutException());
+            } else {
+                assertEquals("old-call", body.optString("callId"));
+                assertFalse(body.optBoolean("warmTicketOnly"));
+            }
+        }, null);
+        peer.cacheWarmTicketForTest(new WristPeer.WarmTicket(AUDIO_ONLY_SDP, "ticket_1", 100000L));
+        assertTrue(peer.activateWarm());
+        peer.onText("{\"type\":\"session.started\",\"session\":{\"id\":\"sess_old\"}}");
+        assertEquals(List.of(WearProtocol.WARM_ACTIVATE, WearProtocol.END), paths);
+        assertEquals(warm.sessionId, direct.get().sessionId);
+        assertEquals(warm.nodeId, direct.get().nodeId);
+        assertFalse(warm.callId.equals(direct.get().callId));
+        assertTrue(direct.get().interrupted);
+        assertFalse(direct.get().microphoneEnabled());
+    }
     @Test public void warmActivateValidatesProviderSessionIdAndRejectsMissingOrMalformedIds() throws Exception {
         assertEquals("sess_abc-123",
             WristPeer.extractProviderSessionId(new JSONObject("{\"type\":\"session.started\",\"session\":{\"id\":\"sess_abc-123\"}}")));
