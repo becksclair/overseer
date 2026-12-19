@@ -462,6 +462,7 @@ function disconnectedDecision(text: string, kind?: "yes" | "no" | "other") {
     )
   )
     return "cancel";
+  if (kind === "other" && /^call back to check status only[.!]?$/iu.test(text)) return "status";
   if (
     (kind === "yes" && !text) ||
     /^(?:yes(?:,? (?:proceed|go ahead))?|proceed|go ahead|call (?:them )?back|sí(?:,? adelante)?|adelante|please check whether the order went through)[.!]*$/iu.test(
@@ -2598,7 +2599,13 @@ export class OutboundErrandOrchestrator {
           status: "invalid",
           note: "Decision unavailable during call wrap-up. Retry when the call finishes.",
         };
-      if (!live && (!disposition || (disposition === "resume" && instruction.length > 380)))
+      if (live && disposition === "status")
+        return {
+          ok: false,
+          status: "invalid",
+          note: "The venue call is still active. Wait until it ends to request a status call.",
+        };
+      if (!live && (!disposition || (disposition !== "cancel" && instruction.length > 380)))
         return {
           ok: false,
           status: "invalid",
@@ -2639,6 +2646,7 @@ export class OutboundErrandOrchestrator {
       instruction,
       disposition === "cancel",
       card.cardId,
+      disposition === "status",
     );
     return {
       ...response,
@@ -2678,6 +2686,7 @@ export class OutboundErrandOrchestrator {
     cleanAnswer: string,
     cancel: boolean,
     decisionKey: string,
+    statusOnly = false,
   ): Promise<{
     resumed: boolean;
     action: "dialing" | "scheduled_retry" | "cancelled" | "updated" | "ignored";
@@ -2713,6 +2722,7 @@ export class OutboundErrandOrchestrator {
 
     // Persist owner answer onto the errand brief and enforce check-status-first when uncertain/locked.
     const mustCheckStatusFirst =
+      statusOnly ||
       errand.state === "awaiting_venue_callback" ||
       errand.state === "uncertain" ||
       errand.commitmentLocked ||
@@ -3910,9 +3920,9 @@ export class OutboundErrandOrchestrator {
       openItems: [truncateChars(cleanEscalation.question, 280)],
       decisionCardId: card.cardId,
       actions: [
-        { id: "yes", label: "Yes", kind: "yes" },
-        { id: "no", label: "No", kind: "no" },
-        { id: "other", label: "Reply", kind: "other" },
+        { id: "correct", label: "Correct live instructions", kind: "correct" },
+        { id: "callback", label: "Call back for status", kind: "callback" },
+        { id: "cancel", label: "Cancel errand", kind: "cancel" },
       ],
     });
 

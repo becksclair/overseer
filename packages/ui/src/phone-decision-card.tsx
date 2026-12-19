@@ -20,6 +20,7 @@ export type PhoneDecisionCardProps = {
   stale?: boolean;
   /** Set by the host to hold replies while another operation is pending. */
   disabled?: boolean;
+  draft?: { optionId: string; text: string };
   onReply: PhoneDecisionReplyHandler;
 };
 
@@ -145,6 +146,7 @@ export function PhoneDecisionCard({
   focused = false,
   stale = false,
   disabled = false,
+  draft,
   onReply,
 }: PhoneDecisionCardProps) {
   const fieldId = useId();
@@ -185,6 +187,14 @@ export function PhoneDecisionCard({
     submittingRef.current = false;
     requestIdRef.current = null;
   }, [card.cardId, card.revision, card.state]);
+
+  useEffect(() => {
+    if (!draft || submittingRef.current) return;
+    setSelectedOptionId(draft.optionId);
+    setFreeText(draft.text);
+    setError("");
+    requestIdRef.current = null;
+  }, [draft]);
 
   const urgent = describePhoneDecisionUrgency(card.urgency);
   const expiredNow = expired || card.state === "expired" || isPast(card.expiresAt);

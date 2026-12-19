@@ -1873,60 +1873,69 @@ describe("production escalation decision cards after call disconnect", () => {
     expect(orchestrator.pendingCalls()).toEqual([]);
   });
 
-  test("disconnected Yes, proceed carries the original escalation terms into the follow-up prompt", async () => {
-    const control = new FakePhoneLineControl();
-    const orchestrator = createOrchestrator({
-      getPhoneLineSettings: () => makeSettings(),
-      phoneLineControl: control,
-      researchSources: {},
-      now: () => new Date("2026-12-19T10:00:00.000Z"),
-      deliverOwnerChat: async () => makeChatDelivery({ sessionId: "owner-origin" }),
-    });
-    const dialed = await executeDialing(orchestrator, "owner-origin", {
-      goal: "Book a table for two",
-      venueName: "Restaurante Sol",
-      phoneNumber: KEBAB_NUMBER,
-    });
-    orchestrator.claimPendingOutboundCall({
-      phoneSessionId: "phone-yes-proceed",
-      dialedNumber: KEBAB_NUMBER,
-      callDirection: "outbound",
-    });
-    await orchestrator.handleOwnerEscalation(
-      makeEscalation({
-        sessionId: "phone-yes-proceed",
-        summary: "Venue only has 21:30 instead of 20:30 with a 15 € deposit.",
-        question: "Approve the change?",
-      }),
-    );
-    const card = orchestrator.store.getPendingDecisionCardForErrand(dialed.errandId);
-    expect(card).toBeDefined();
-    const wrapUp = await orchestrator.handlePhoneCallEnded({
-      phoneSessionId: "phone-yes-proceed",
-      events: [
-        transcriptEvent("UserTurnFinal", "Solo nos queda la mesa de las 21:30, ¿les encaja?"),
-      ],
-    });
-    expect(wrapUp?.outcome.status).toBe("escalated");
-    expect(orchestrator.getErrand(dialed.errandId)?.state).toBe("awaiting_owner_input");
+  test.each([false, true])(
+    "disconnected follow-up carries the proposal but enforces status-only callback: %s",
+    async (statusOnly) => {
+      const control = new FakePhoneLineControl();
+      const orchestrator = createOrchestrator({
+        getPhoneLineSettings: () => makeSettings(),
+        phoneLineControl: control,
+        researchSources: {},
+        now: () => new Date("2026-12-19T10:00:00.000Z"),
+        deliverOwnerChat: async () => makeChatDelivery({ sessionId: "owner-origin" }),
+      });
+      const dialed = await executeDialing(orchestrator, "owner-origin", {
+        goal: "Book a table for two",
+        venueName: "Restaurante Sol",
+        phoneNumber: KEBAB_NUMBER,
+      });
+      orchestrator.claimPendingOutboundCall({
+        phoneSessionId: "phone-yes-proceed",
+        dialedNumber: KEBAB_NUMBER,
+        callDirection: "outbound",
+      });
+      await orchestrator.handleOwnerEscalation(
+        makeEscalation({
+          sessionId: "phone-yes-proceed",
+          summary: "Venue only has 21:30 instead of 20:30 with a 15 € deposit.",
+          question: "Approve the change?",
+        }),
+      );
+      const card = orchestrator.store.getPendingDecisionCardForErrand(dialed.errandId);
+      expect(card).toBeDefined();
+      const wrapUp = await orchestrator.handlePhoneCallEnded({
+        phoneSessionId: "phone-yes-proceed",
+        events: [
+          transcriptEvent("UserTurnFinal", "Solo nos queda la mesa de las 21:30, ¿les encaja?"),
+        ],
+      });
+      expect(wrapUp?.outcome.status).toBe("escalated");
+      expect(orchestrator.getErrand(dialed.errandId)?.state).toBe("awaiting_owner_input");
 
-    const answer = await orchestrator.answerDecisionCard({
-      cardId: card!.cardId,
-      revision: card!.revision,
-      singleUseNonce: card!.singleUseNonce,
-      selectedOptionId: "yes",
-      clientRequestId: "yes-proceed",
-    });
-    expect(answer).toMatchObject({ ok: true, status: "accepted", resumed: true });
-    expect(control.placeCalls).toEqual([KEBAB_NUMBER, KEBAB_NUMBER]);
-    const followup = orchestrator
-      .pendingCalls()
-      .find((pending) => pending.errandId === dialed.errandId);
-    expect(followup).toBeDefined();
-    expect(followup!.brief.renderedPrompt).toContain("Approve the change?");
-    expect(followup!.brief.renderedPrompt).toContain("21:30 instead of 20:30 with a 15 € deposit");
-    expect(followup!.brief.renderedPrompt).toContain("Yes, proceed");
-  });
+      const answer = await orchestrator.answerDecisionCard({
+        cardId: card!.cardId,
+        revision: card!.revision,
+        singleUseNonce: card!.singleUseNonce,
+        selectedOptionId: statusOnly ? "other" : "yes",
+        ...(statusOnly ? { freeTextReply: "Call back to check status only." } : {}),
+        clientRequestId: "yes-proceed",
+      });
+      expect(answer).toMatchObject({ ok: true, status: "accepted", resumed: true });
+      expect(control.placeCalls).toEqual([KEBAB_NUMBER, KEBAB_NUMBER]);
+      const followup = orchestrator
+        .pendingCalls()
+        .find((pending) => pending.errandId === dialed.errandId);
+      expect(followup).toBeDefined();
+      expect(followup!.brief.renderedPrompt).toContain("Approve the change?");
+      expect(followup!.brief.renderedPrompt).toContain(
+        "21:30 instead of 20:30 with a 15 € deposit",
+      );
+      if (statusOnly) {
+        expect(followup!.checkStatusFirst).toBeTrue();
+        expect(followup!.brief.renderedPrompt).toContain("COMPRUEBA EL ESTADO PRIMERO");
+      } else expect(followup!.brief.renderedPrompt).toContain("Yes, proceed");
+    },
+  );
 });
 
 async function runUnconfirmedWrapUpCase(kind: "failed" | "escalated"): Promise<void> {

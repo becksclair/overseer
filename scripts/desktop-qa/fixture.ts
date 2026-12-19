@@ -45,7 +45,18 @@ if (process.argv.includes("--glass")) {
 ledger.startSessionConnection(marker, "openai", "desktop");
 if (process.argv.includes("--phone-inbox")) {
   const createdAt = new Date().toISOString();
-  ledger.phoneErrands.createDecisionCard({
+  const errandId = "qa-repair-errand";
+  ledger.phoneErrands.createErrand({
+    errandId,
+    originatingSessionId: marker,
+    venueName: "Repair shop",
+    normalizedPhone: "+34900111222",
+    goal: "Check pickup",
+    state: "awaiting_owner_input",
+    createdAt,
+  });
+  const card = ledger.phoneErrands.createDecisionCard({
+    errandId,
     sessionId: marker,
     title: "Repair shop",
     question: "Is pickup at 18:30 okay?",
@@ -54,6 +65,7 @@ if (process.argv.includes("--phone-inbox")) {
     options: [
       { id: "yes", label: "Yes, proceed", kind: "yes" },
       { id: "no", label: "No, cancel", kind: "no" },
+      { id: "other", label: "Other instructions", kind: "other" },
     ],
     allowFreeText: true,
   });
@@ -65,7 +77,15 @@ if (process.argv.includes("--phone-inbox")) {
     title: "Workshop update",
     summary: "The shop quoted 52 euros.",
     lockScreenSummary: "Update",
-    actions: [],
+    errandId,
+    decisionCardId: card.cardId,
+    linkedNowFollowupId: errandId,
+    linkedCalendarEventId: "fixture-calendar-event",
+    actions: [
+      { id: "correct", kind: "correct", label: "Correct live instructions" },
+      { id: "callback", kind: "callback", label: "Call back for status" },
+      { id: "cancel", kind: "cancel", label: "Cancel errand" },
+    ],
     deepLink: "overseer://phone-inbox/qa-repair",
     createdAt,
     updatedAt: createdAt,

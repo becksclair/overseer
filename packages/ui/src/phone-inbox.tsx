@@ -40,6 +40,7 @@ import { PhoneDecisionCard, type PhoneDecisionReplyHandler } from "./phone-decis
 
 export type PhoneInboxActionResult = {
   ok?: boolean;
+  message?: string;
   reason?: string;
 };
 
@@ -315,7 +316,7 @@ export function PhoneInboxItemCard({
         return;
       }
       if (operation.kind === "action") {
-        setStatus(actionSuccessMessage(operation.action.kind));
+        setStatus(result?.message ?? actionSuccessMessage(operation.action.kind));
       } else if (operation.kind === "review") {
         setStatus("Marked reviewed.");
       } else {
@@ -723,6 +724,12 @@ export function PhoneInboxDrawer({
   const historyId = useId();
   const triggerRef = useRef<HTMLButtonElement>(null);
   const panelRef = useRef<HTMLElement>(null);
+  const [draft, setDraft] = useState<{
+    cardId: string;
+    revision: number;
+    optionId: string;
+    text: string;
+  }>();
   const previouslyOpenRef = useRef(false);
   const focusedTokenRef = useRef(-1);
 
@@ -928,6 +935,11 @@ export function PhoneInboxDrawer({
                     {pendingCards.map((card) => (
                       <PhoneDecisionCard
                         key={`${card.cardId}:${card.revision}`}
+                        draft={
+                          draft?.cardId === card.cardId && draft.revision === card.revision
+                            ? draft
+                            : undefined
+                        }
                         card={card}
                         focused={focusedCardId === card.cardId}
                         stale={stale}
@@ -961,17 +973,81 @@ export function PhoneInboxDrawer({
                         No updates yet.
                       </p>
                     ) : (
-                      snapshot.items.map((item) => (
-                        <PhoneInboxItemCard
-                          key={item.itemId}
-                          item={item}
-                          focused={focusedItemId === item.itemId}
-                          stale={stale}
-                          onReview={onReview}
-                          onDelete={onDelete}
-                          onOpenDecisionCard={onOpenDecisionCard}
-                        />
-                      ))
+                      snapshot.items.map((item) => {
+                        const linked = pendingCards.find(
+                          (card) =>
+                            card.cardId === item.decisionCardId &&
+                            card.errandId === item.errandId &&
+                            !isPast(card.expiresAt),
+                        );
+                        const actions =
+                          linked && item.errandId
+                            ? item.actions.filter((action) =>
+                                ["correct", "callback", "cancel"].includes(action.kind),
+                              )
+                            : [];
+                        return (
+                          <div key={item.itemId}>
+                            <PhoneInboxItemCard
+                              item={{ ...item, actions }}
+                              focused={focusedItemId === item.itemId}
+                              stale={stale}
+                              onReview={onReview}
+                              onDelete={onDelete}
+                              onOpenDecisionCard={linked ? onOpenDecisionCard : undefined}
+                              onAction={async (_, action) => {
+                                const kind = action.kind === "cancel" ? "no" : "other";
+                                const option = linked?.options.find(
+                                  (candidate) => candidate.kind === kind,
+                                );
+                                if (
+                                  !linked ||
+                                  !option ||
+                                  (kind === "other" && !linked.allowFreeText)
+                                )
+                                  return {
+                                    ok: false,
+                                    reason: "This decision is no longer available.",
+                                  };
+                                setDraft({
+                                  cardId: linked.cardId,
+                                  revision: linked.revision,
+                                  optionId: option.id,
+                                  text:
+                                    action.kind === "callback"
+                                      ? "Call back to check status only."
+                                      : "",
+                                });
+                                onOpenDecisionCard(item, linked.cardId);
+                                const target = Array.from(
+                                  panelRef.current?.querySelectorAll<HTMLElement>(
+                                    "[data-card-id]",
+                                  ) ?? [],
+                                ).find((el) => el.dataset.cardId === linked.cardId);
+                                target?.focus();
+                                target?.scrollIntoView?.({ block: "nearest" });
+                                return { message: "Review the draft and send to confirm." };
+                              }}
+                            />
+                            {(item.linkedCalendarEventId || item.linkedNowFollowupId) && (
+                              <details className="phone-inbox__references">
+                                <summary>Linked records</summary>
+                                {item.linkedCalendarEventId && (
+                                  <p>
+                                    PA Calendar event: <code>{item.linkedCalendarEventId}</code>
+                                  </p>
+                                )}
+                                {item.linkedNowFollowupId && (
+                                  <p>
+                                    Now.md: <code>[id:{item.linkedNowFollowupId}]</code>
+                                  </p>
+                                )}
+                                <p>Reference only. Open Calendar or Obsidian separately.</p>
+                              </details>
+                            )}
+                          </div>
+                        );
+                      })
                     )}
                   </div>
                 )}

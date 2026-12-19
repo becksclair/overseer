@@ -728,7 +728,27 @@ try {
       );
       await page.screenshot({ path: `test-results/phone-inbox-${theme}.png` });
     }
-    await page.getByText("No, cancel", { exact: true }).click();
+    await page.getByText("Linked records", { exact: true }).click();
+    await page.getByText("[id:qa-repair-errand]", { exact: true }).waitFor({ timeout: 3000 });
+    await page.getByText("fixture-calendar-event", { exact: true }).waitFor({ timeout: 3000 });
+    const reply = page.locator(".phone-decision-card__free-text textarea");
+    await page.getByRole("button", { name: "Call back for status" }).click();
+    await page.waitForFunction(
+      () =>
+        document.querySelector(".phone-decision-card__free-text textarea")?.value ===
+        "Call back to check status only.",
+    );
+    await page.getByRole("button", { name: "Correct live instructions" }).click();
+    await page.waitForFunction(
+      () => document.querySelector(".phone-decision-card__free-text textarea")?.value === "",
+    );
+    assert(await page.locator(".phone-decision-card__submit").isDisabled());
+    await reply.fill("Ask about tomorrow.");
+    await page.getByRole("button", { name: "Cancel errand" }).click();
+    await page
+      .locator('.phone-decision-card__option[data-kind="no"][data-selected="true"]')
+      .waitFor({ timeout: 3000 });
+    assert.equal(await reply.inputValue(), "");
     await page.locator(".phone-decision-card__submit").click();
     await question.waitFor({ state: "hidden", timeout: 6000 });
     await page.locator(".phone-inbox__review").click();
