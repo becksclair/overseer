@@ -134,6 +134,41 @@ describe("extractSpeakerAttributedOutcome", () => {
     }
   });
 
+  test("only affirmative requested facts complete a callback; quotes do not place orders", () => {
+    const extract = (text: string, goal = baseContext.goal) =>
+      extractSpeakerAttributedOutcome([turn("UserTurnFinal", text)], true, {
+        ...baseContext,
+        goal,
+        isCallback: true,
+      });
+    for (const text of [
+      "It will not be ready at 18:00. The price is 52 euros.",
+      "It costs 52 euros. Our mechanic comes in at 11:00. The pickup time is still unknown.",
+      "The 40 euros was not the price and it will not be ready at 16:30",
+      "Your deposit was 10 euros. Our mechanic arrives at 09:00",
+    ]) {
+      expect(extract(text).classification).toBe("pending_callback");
+    }
+    expect(
+      extract(
+        "We could do that for 20 euros by 18:00. Do you want us to place the order?",
+        "Order a pizza",
+      ).classification,
+    ).not.toBe("confirmed");
+    expect(
+      extract(
+        "Your reservation is confirmed for Saturday at 18:00. We are closed on Sunday",
+        "Book dinner",
+      ).classification,
+    ).toBe("confirmed");
+    for (const text of [
+      "Pickup confirmed tomorrow from 18:00 to 18:30",
+      "Recogida confirmada mañana de 18:00 a 18:30",
+    ]) {
+      expect(extract(text).etaOrTime).toContain("18:00");
+    }
+  });
+
   test("Rule 1: assistant readback explicitly confirmed by subsequent venue turn IS accepted", () => {
     const events = [
       turn(

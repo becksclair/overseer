@@ -33,6 +33,7 @@ import {
   type SpeakerAttributedFact,
 } from "@overseer/protocol";
 import { z } from "zod";
+import type { OutboundCallOutcome } from "./outbound-errand.ts";
 import { migratePhoneAuthThrottle } from "./phone-auth-throttle.ts";
 import { normalizeE164PhoneNumber } from "./phone-trust-gate.ts";
 
@@ -365,6 +366,9 @@ export function migrateSkyPhoneErrands(database: Database): void {
   const attemptCols = database
     .query<{ name: string }, []>("PRAGMA table_info(phone_errand_attempts)")
     .all();
+  if (!attemptCols.some((col) => col.name === "pending_outcome_json")) {
+    database.exec("ALTER TABLE phone_errand_attempts ADD COLUMN pending_outcome_json TEXT");
+  }
   if (!attemptCols.some((col) => col.name === "wrapup_completed")) {
     database.exec(
       "ALTER TABLE phone_errand_attempts ADD COLUMN wrapup_completed INTEGER NOT NULL DEFAULT 0 CHECK (wrapup_completed IN (0, 1));",
@@ -1014,6 +1018,44 @@ export class PhoneErrandStore {
     };
   }
 
+  /** Store the scrubbed delivery payload with the state transition, not the raw call. */
+  commitAttempt(
+    input: Parameters<PhoneErrandStore["recordAttemptIfAbsent"]>[0],
+    outcome: OutboundCallOutcome,
+    patch: UpdatePhoneErrandPatch,
+  ) {
+    return this.#runTx(() => {
+      const attempt = this.recordAttemptIfAbsent(input);
+      const errand = attempt.created
+        ? this.updateErrand(input.errandId, patch)
+        : this.getErrand(input.errandId);
+      if (!errand) throw new Error("Missing errand during wrap-up");
+      if (attempt.created) {
+        this.#database
+          .query("UPDATE phone_errand_attempts SET pending_outcome_json = ? WHERE attempt_id = ?")
+          .run(JSON.stringify(outcome), attempt.attempt.attemptId);
+      }
+      return { created: attempt.created, errand };
+    });
+  }
+
+  pendingOutcome(phoneSessionId: string): OutboundCallOutcome | undefined {
+    const row = this.#database
+      .query<{ pending_outcome_json: string }, [string]>(
+        "SELECT pending_outcome_json FROM phone_errand_attempts WHERE phone_session_id=? AND wrapup_completed=0 AND pending_outcome_json IS NOT NULL",
+      )
+      .get(phoneSessionId);
+    return row ? (JSON.parse(row.pending_outcome_json) as OutboundCallOutcome) : undefined;
+  }
+
+  pendingWrapups() {
+    return this.#database
+      .query<{ sessionId: string; direction: string }, []>(
+        "SELECT phone_session_id AS sessionId, direction FROM phone_errand_attempts WHERE phone_session_id IS NOT NULL AND wrapup_completed=0 AND pending_outcome_json IS NOT NULL ORDER BY rowid",
+      )
+      .all();
+  }
+
   hasCompletedWrapupForPhoneSession(phoneSessionId: string): boolean {
     const row = this.#database
       .query<{ found: number }, [string]>(
@@ -1025,7 +1067,9 @@ export class PhoneErrandStore {
 
   markAttemptWrapupCompleted(phoneSessionId: string): void {
     this.#database
-      .query("UPDATE phone_errand_attempts SET wrapup_completed = 1 WHERE phone_session_id = ?")
+      .query(
+        "UPDATE phone_errand_attempts SET wrapup_completed = 1, pending_outcome_json = NULL WHERE phone_session_id = ?",
+      )
       .run(phoneSessionId);
   }
 

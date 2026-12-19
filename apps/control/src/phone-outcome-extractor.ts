@@ -37,6 +37,7 @@ export type PhoneOutcomeExtractionContext = Readonly<{
 
 export type PhoneOutcomeExtraction = Readonly<{
   classification: PhoneErrandOutcomeClassification;
+  commitmentEvidence: boolean;
   errandState: PhoneErrandState;
   facts: readonly SpeakerAttributedFact[];
   missingAnswers: readonly string[];
@@ -130,6 +131,13 @@ const PRICE_RE = new RegExp(
   `(?:[€£$]\\s*${PRICE_NUM_SRC}(?![.,]?\\d)|(?<![\\d.,])${PRICE_NUM_SRC}(?![.,]?\\d)\\s*(?:€|£|\\$|euros?|eur\\b|pounds?|gbp\\b|dollars?|usd\\b))`,
   "giu",
 );
+
+export function confirmedInterval(lastTurn: string) {
+  const sentence = lastTurn.replace(/^(?:sí|yes)(?:,\s*(?:exacto|correct))?[.!,]\s+/iu, "");
+  return /^(?:(?:cita|reserva|recogida)\s+confirmada|(?:appointment|booking|pickup)\s+(?:is\s+)?confirmed)\s+(?:el\s+|on\s+)?(hoy|today|mañana|tomorrow|\d{4}-\d{2}-\d{2})\s+(?:de|from)\s+(\d{1,2}:\d{2})\s+(?:a|to)\s+(\d{1,2}:\d{2})[.!]?$/iu.exec(
+    sentence,
+  );
+}
 
 const ETA_TIME_RE =
   /\b(?:(?:in|en)\s+(?:\d{1,3}|un\s+par\s+de|una|dos|tres|a\s+couple\s+of|an?)\s*(?:min(?:utes?|utos?)?|hours?|horas?)|(?:ready|listo|lista|llega|delivery|entrega|pickup|recogida|table|mesa|appointment|cita|check-?in|recogerlo|recogerla)\s+(?:by|at|a\s+las|around|sobre|para\s+las|before|antes\s+de\s+las|in|en)\s+(?:\d{1,2}[:.]\d{2}(?:\s*(?:am|pm))?|\d{1,2}\s*(?:am|pm|de\s+la\s+(?:ma[nñ]ana|tarde|noche))|\d{1,3}\s*(?:min(?:utes?|utos?)?|hours?|horas?))|(?:between|entre\s+las)\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?\s*(?:and|y\s+las)\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?|(?:at|by|a\s+las|para\s+las|sobre\s+las)\s+(?:\d{1,2}:\d{2}(?:\s*(?:am|pm))?|\d{1,2}\s*(?:am|pm|de\s+la\s+(?:ma[nñ]ana|tarde|noche))))\b/giu;
@@ -263,6 +271,7 @@ function extractMatches(regex: RegExp, text: string, captureGroup = 0): string[]
 function extractFactsFromTurn(
   turn: TranscriptTurn,
   sourceSessionId: string,
+  pickupRequired: boolean,
 ): Array<{ field: SpeakerAttributedFactField; value: string }> {
   const found: Array<{ field: SpeakerAttributedFactField; value: string }> = [];
   const pushAll = (field: SpeakerAttributedFactField, values: string[]) => {
@@ -273,10 +282,23 @@ function extractFactsFromTurn(
 
   pushAll("confirmation_ref", extractMatches(CONFIRMATION_REF_RE, turn.text, 1));
   pushAll("part_number", extractMatches(PART_NUMBER_RE, turn.text, 1));
-  pushAll("price", extractMatches(PRICE_RE, turn.text, 0));
+  const affirmativeClauses = turn.text
+    .split(/(?<=[.!?;])\s+|,\s+(?=(?:we|te|le|pero|but)\b)/iu)
+    .filter(
+      (text) =>
+        !/\b(?:not|never|isn['’]t|won['’]t|unknown|maybe|might|could|sin confirmar|no (?![,.])|quizás|pendiente)\b/iu.test(
+          text,
+        ),
+    );
+  const prices = affirmativeClauses.filter(
+    (text) =>
+      !/\b(?:deposit|depósito|anticipo|señal|fee|recargo|tip|propina|discount|descuento|paid|pagado|tax alone)\b/iu.test(
+        text,
+      ),
+  );
+  pushAll("price", extractMatches(PRICE_RE, prices.join(" "), 0));
   // "We'll call you back in two hours" is a watchdog deadline, not pickup.
-  const schedule = turn.text
-    .split(/(?<=[.!?;])\s+|,\s+(?=(?:we|te|le)\b)/iu)
+  const schedule = affirmativeClauses
     .filter(
       (sentence) =>
         !CALLBACK_PROMISE_RE.test(sentence) &&
@@ -285,7 +307,23 @@ function extractFactsFromTurn(
         ),
     )
     .join(" ");
-  pushAll("eta_or_time", extractMatches(ETA_TIME_RE, schedule, 0));
+  const interval = confirmedInterval(turn.text);
+  const pickupSchedule = affirmativeClauses
+    .filter(
+      (text) =>
+        /\b(?:ready|pickup|pick up|collect|recogida|recoger\w*|list[oa]s?|reservad[oa]|confirmed|confirmad[oa]|estar[ií]a|mejor el|entrega|delivery)\b/iu.test(
+          text,
+        ) &&
+        !/\b(?:mechanic|mecánico|opens?|closes?|abrimos|cerramos|horario)\b/iu.test(text) &&
+        !CALLBACK_PROMISE_RE.test(text),
+    )
+    .join(" ");
+  pushAll(
+    "eta_or_time",
+    interval
+      ? [interval[2] + " – " + interval[3]]
+      : extractMatches(ETA_TIME_RE, pickupRequired ? pickupSchedule : schedule, 0),
+  );
   pushAll("date", extractMatches(DATE_RE, schedule, 0));
   pushAll("terms", extractMatches(TERMS_RE, turn.text, 0));
   pushAll("address", extractMatches(ADDRESS_RE, turn.text, 0));
@@ -390,7 +428,7 @@ export function extractSpeakerAttributedOutcome(
   let latestPartialText: string | undefined;
 
   for (const turn of turns) {
-    const rawFacts = extractFactsFromTurn(turn, sessionTag);
+    const rawFacts = extractFactsFromTurn(turn, sessionTag, requested.includes("etaOrTime"));
 
     if (turn.speaker === "assistant") {
       // Assistant proposals start unconfirmed (`acceptedByVenue: false`); only a subsequent
@@ -462,10 +500,17 @@ export function extractSpeakerAttributedOutcome(
     const bareQuestion = isBareQuestion(turn.text);
     const hasCallbackPromise = CALLBACK_PROMISE_RE.test(turn.text);
     const hasPartialCaveat = PARTIAL_CAVEAT_RE.test(turn.text);
-    const hasDecline = DECLINE_RE.test(turn.text) && !hasPartialCaveat;
+    const hasDecline =
+      DECLINE_RE.test(
+        turn.text.replace(/\b(?:closed|cerrados?)\s+(?:on|los|el)\s+\p{L}+/giu, ""),
+      ) && !hasPartialCaveat;
     const hasHoldOrCheck = HOLD_OR_CHECK_RE.test(turn.text);
     const hasExplicitConfirmation =
-      !bareQuestion && !hasDecline && !hasHoldOrCheck && VENUE_CONFIRMATION_RE.test(turn.text);
+      !bareQuestion &&
+      !hasDecline &&
+      !hasHoldOrCheck &&
+      !/\b(?:not|never|isn['’]t|won['’]t|no está|no estará|sin confirmar)\b/iu.test(turn.text) &&
+      VENUE_CONFIRMATION_RE.test(turn.text);
 
     // Record venue-spoken facts. Even if the venue ends with "¿le parece bien?", a venue-stated
     // price/ETA/date/partNumber/ref is still a venue claim (not assistant-invented).
@@ -574,7 +619,8 @@ export function extractSpeakerAttributedOutcome(
       lastVenueCallbackTurn < confirmationRefFact.turnIndex) ||
     // A venue callback / update turn delivering concrete price + time/ready details without
     // declining or promising yet another callback counts as confirmed terms.
-    (priceFact !== undefined &&
+    (requested.length > 0 &&
+      priceFact !== undefined &&
       (etaFact !== undefined || dateFact !== undefined) &&
       lastVenueDeclineTurn < Math.max(priceFact.turnIndex, etaFact?.turnIndex ?? -1) &&
       lastVenueCallbackTurn < Math.max(priceFact.turnIndex, etaFact?.turnIndex ?? -1));
@@ -625,7 +671,10 @@ export function extractSpeakerAttributedOutcome(
         !/\b(?:order|book|reserve|purchase|buy|place|encarga|reserva|compra|pide)\b/iu.test(
           context.goal,
         );
-      if (hasVenueConfirmation || (suppliedAnswer && !missing.length && informationOnly)) {
+      if (
+        lastPositiveVenueTurn >= 0 ||
+        (informationOnly && (hasVenueConfirmation || (suppliedAnswer && !missing.length)))
+      ) {
         return "confirmed";
       }
       if (context.isCallback) return "pending_callback";
@@ -816,6 +865,7 @@ export function extractSpeakerAttributedOutcome(
 
   return {
     classification,
+    commitmentEvidence: lastPositiveVenueTurn >= 0,
     errandState,
     missingAnswers: missing,
     facts,
