@@ -32,6 +32,7 @@ async function setupCall(
     activeTask?: () => string | undefined;
     canInspectScreen?: LiveGatewayOptions["canInspectScreen"];
     cameraOn?: LiveGatewayOptions["cameraOn"];
+    videoTransmitting?: LiveGatewayOptions["videoTransmitting"];
     onSilentVisualDelegation?: LiveGatewayOptions["onSilentVisualDelegation"];
     desktopMode?: LiveGatewayOptions["desktopMode"];
     onDesktopRequest?: LiveGatewayOptions["onDesktopRequest"];
@@ -57,6 +58,7 @@ async function setupCall(
     activeTask: options.activeTask,
     canInspectScreen: options.canInspectScreen,
     cameraOn: options.cameraOn,
+    videoTransmitting: options.videoTransmitting,
     onSilentVisualDelegation: options.onSilentVisualDelegation,
     onDiagnostic: options.onDiagnostic,
     desktopMode: options.desktopMode,
@@ -2722,6 +2724,77 @@ describe("OpenAiLiveGateway with the camera on", () => {
       .filter((msg) => msg.type === "session.instructions.append")
       .map((msg) => String(msg.content));
     expect(caps.some((line) => line.includes("Camera is ON"))).toBe(true);
+    gateway.closeAll();
+  });
+
+  test("P1 #4: screen-only capabilitiesNote treats videoTransmitting as authoritative on stall/disconnect and compaction re-syncs screenVideoOnNote + off note", async () => {
+    let transmitting = true;
+    const { gateway, socket } = await setupCall({
+      cameraOn: () => false,
+      videoTransmitting: () => transmitting,
+    });
+
+    // 1) Screen share starts -> sends screenVideoOnNote and Live screen sharing is ON capability.
+    expect(gateway.noteVideoTransmitting("sess-vis", { active: true, source: "screen" })).toBe(
+      true,
+    );
+    expect(silentNotes(socket).some((note) => note.includes("live screen share is now on"))).toBe(
+      true,
+    );
+    const capsBeforeStall = socket.sent
+      .filter((msg) => msg.type === "session.instructions.append")
+      .map((msg) => String(msg.content));
+    expect(capsBeforeStall.at(-1)).toContain("Live screen sharing is ON");
+
+    // 2) RTP stalls or disconnects (videoTransmitting flips false) before any explicit off event ->
+    // capabilitiesNote MUST NOT falsely claim Live screen sharing is ON!
+    transmitting = false;
+    gateway.noteDesktopMode("sess-vis");
+    const capsAfterStall = socket.sent
+      .filter((msg) => msg.type === "session.instructions.append")
+      .map((msg) => String(msg.content));
+    expect(capsAfterStall.at(-1)).not.toContain("Live screen sharing is ON");
+    expect(capsAfterStall.at(-1)).toContain("Camera is OFF");
+
+    // 3) Resume screen share, trigger context compaction (which clears call.screenVideo), then send
+    // steady-state noteVideoTransmitting({ active: true, source: "screen" }) -> MUST re-send
+    // screenVideoOnNote, and subsequent stop MUST send screenVideoOffNote!
+    transmitting = true;
+    const onCountBeforeCompaction = silentNotes(socket).filter((note) =>
+      note.includes("live screen share is now on"),
+    ).length;
+    socket.emit({
+      type: "session.usage.updated",
+      event_id: "ev-compact-screen-high",
+      context_window: { usage_ratio: 0.92 },
+    });
+    socket.emit({
+      type: "session.usage.updated",
+      event_id: "ev-compact-screen-low",
+      context_window: { usage_ratio: 0.25 },
+    });
+    expect(gateway.noteVideoTransmitting("sess-vis", { active: true, source: "screen" })).toBe(
+      true,
+    );
+    const onCountAfterCompaction = silentNotes(socket).filter((note) =>
+      note.includes("live screen share is now on"),
+    ).length;
+    expect(onCountAfterCompaction).toBe(onCountBeforeCompaction + 1);
+
+    // Steady-state repeat is idempotent (no duplicate screenVideoOnNote).
+    expect(gateway.noteVideoTransmitting("sess-vis", { active: true, source: "screen" })).toBe(
+      true,
+    );
+    expect(
+      silentNotes(socket).filter((note) => note.includes("live screen share is now on")).length,
+    ).toBe(onCountAfterCompaction);
+
+    // Stopping screen share after compaction MUST send screenVideoOffNote!
+    transmitting = false;
+    expect(gateway.noteVideoTransmitting("sess-vis", { active: false, source: "none" })).toBe(true);
+    expect(silentNotes(socket).some((note) => note.includes("live screen share is now off"))).toBe(
+      true,
+    );
     gateway.closeAll();
   });
 });
