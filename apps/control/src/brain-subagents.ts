@@ -6,6 +6,8 @@ import type {
   TrustTier,
 } from "@overseer/operator-contract";
 import { randomUUID } from "node:crypto";
+import { lstat, readdir } from "node:fs/promises";
+import { join, resolve as resolvePath } from "node:path";
 import { z } from "zod";
 import type {
   BrainSubagentEventRecord,
@@ -26,6 +28,7 @@ import {
 import { getPortableMcpOAuthStatus, type PortableMcpOAuthStatus } from "./portable-mcp-oauth.ts";
 import type { PortableMcpCallAuthorization, PortableMcpPool } from "./portable-mcp-pool.ts";
 import {
+  defaultPortablePluginRoots,
   discoverPortablePluginPackages,
   portablePluginAvailableInSession,
   type DiscoveredPortablePluginPackage,
@@ -168,10 +171,66 @@ export type BrainSubagentCoordinatorOptions = {
   pool: PortableMcpPool;
   stateDirectory: string;
   pluginsRoots?: readonly string[];
+  /** Bounded safety TTL for the read-only `listPlugins()` inventory cache (default 5,000 ms). */
+  pluginInventoryCacheTtlMs?: number;
+  now?: () => number;
   resolveModel: (agentType: BrainSubagentType) => OperatorModelSelection;
   onPluginsStateChanged?: () => void;
   onChanged?: (voiceSessionId: string) => void;
 };
+
+type CachedPluginInventoryEntry = {
+  pkg: DiscoveredPortablePluginPackage;
+  enabled: boolean;
+  permissionTier: PluginPermissionTier;
+  oauthStatus: PortableMcpOAuthStatus;
+  skills: readonly { name: string; description?: string }[];
+  mcpServers: readonly {
+    name: string;
+    transport: string;
+    oauthStatus: PortableMcpOAuthStatus;
+  }[];
+};
+
+type CachedPluginInventory = {
+  stateFingerprint: string;
+  fsStamp: string;
+  cachedAtMs: number;
+  invalidationEpoch: number;
+  entries: readonly CachedPluginInventoryEntry[];
+};
+
+const DEFAULT_PLUGIN_INVENTORY_CACHE_TTL_MS = 5_000;
+
+async function statPathToken(path: string): Promise<string> {
+  try {
+    const info = await lstat(path, { bigint: true });
+    return `${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
+  } catch {
+    return "missing";
+  }
+}
+
+async function computePluginInventoryFsStamp(
+  roots: readonly string[],
+  stateDirectory: string,
+): Promise<string> {
+  const oauthDir = join(stateDirectory, "oauth");
+  const [rootTokens, oauthDirToken, oauthEntries] = await Promise.all([
+    Promise.all(roots.map((root) => statPathToken(root))),
+    statPathToken(oauthDir),
+    readdir(oauthDir)
+      .then((names) => names.filter((name) => name.endsWith(".json")).toSorted())
+      .catch(() => [] as string[]),
+  ]);
+  const oauthFileTokens =
+    oauthEntries.length > 0
+      ? await Promise.all(
+          oauthEntries.map(async (name) => `${name}=${await statPathToken(join(oauthDir, name))}`),
+        )
+      : [];
+  return `${rootTokens.join("|")}#${oauthDirToken}#${oauthFileTokens.join(",")}`;
+}
 
 type LiveSubagent = {
   agentId: string;
@@ -280,6 +339,9 @@ export class BrainSubagentCoordinator {
    * answers those without running them, so new command IDs must never repeat an earlier daemon's.
    */
   readonly #instanceId = randomUUID().replace(/-/g, "").slice(0, 12);
+  #pluginInventoryCache?: CachedPluginInventory;
+  #pluginInventoryInflight?: { epoch: number; promise: Promise<CachedPluginInventory> };
+  #pluginInventoryEpoch = 0;
   #closed = false;
 
   #rememberPhoneCallOnlyPlugins(plugins: readonly DiscoveredPortablePluginPackage[]) {
@@ -348,6 +410,129 @@ export class BrainSubagentCoordinator {
     return "[System update: installed/enabled plugins or OAuth states changed since your last turn — call list_plugins before acting on external connectors.]";
   }
 
+  /**
+   * Explicitly invalidate the read-only `listPlugins()` inventory cache (e.g. after plugin
+   * install/uninstall/enable/permission or OAuth state mutation). Never affects execution-time
+   * authorization, which always reads fresh state directly.
+   */
+  invalidatePluginInventory(): void {
+    this.#pluginInventoryEpoch += 1;
+    this.#pluginInventoryCache = undefined;
+    this.#pluginInventoryInflight = undefined;
+  }
+
+  async #resolvePluginInventory(): Promise<readonly CachedPluginInventoryEntry[]> {
+    const now = this.#options.now?.() ?? Date.now();
+    const ttlMs = Math.max(
+      0,
+      this.#options.pluginInventoryCacheTtlMs ?? DEFAULT_PLUGIN_INVENTORY_CACHE_TTL_MS,
+    );
+    const roots = (this.#options.pluginsRoots ?? defaultPortablePluginRoots()).map((root) =>
+      resolvePath(root),
+    );
+    const stateFingerprint = this.#options.stateStore.stateFingerprint();
+    const fsStamp = await computePluginInventoryFsStamp(roots, this.#options.stateDirectory);
+    const epoch = this.#pluginInventoryEpoch;
+
+    const cached = this.#pluginInventoryCache;
+    if (
+      ttlMs > 0 &&
+      cached &&
+      cached.invalidationEpoch === epoch &&
+      cached.stateFingerprint === stateFingerprint &&
+      cached.fsStamp === fsStamp &&
+      now - cached.cachedAtMs < ttlMs
+    ) {
+      return cached.entries;
+    }
+
+    if (this.#pluginInventoryInflight && this.#pluginInventoryInflight.epoch === epoch) {
+      const inflight = await this.#pluginInventoryInflight.promise;
+      if (
+        inflight.invalidationEpoch === this.#pluginInventoryEpoch &&
+        inflight.stateFingerprint === stateFingerprint &&
+        inflight.fsStamp === fsStamp
+      ) {
+        return inflight.entries;
+      }
+    }
+
+    const loadPromise = (async (): Promise<CachedPluginInventory> => {
+      const discovered = await discoverPortablePluginPackages(this.#options.pluginsRoots, {
+        includePhoneCallOnly: true,
+      });
+      this.#rememberPhoneCallOnlyPlugins(discovered.plugins);
+      const loadedAtMs = this.#options.now?.() ?? Date.now();
+      const loadedFingerprint = this.#options.stateStore.stateFingerprint();
+
+      const entries = await Promise.all(
+        discovered.plugins.map(async (pkg): Promise<CachedPluginInventoryEntry> => {
+          const install = this.#options.stateStore.getInstallation(pkg.name);
+          const enabled = pluginEnabled(pkg, install);
+          const permissionTier = install?.permissionTier ?? "allow_low_risk";
+
+          const servers = await Promise.all(
+            pkg.components.mcpServers.map(async (server) => {
+              let oauthStatus: PortableMcpOAuthStatus = "none";
+              if (server.declaration.type === "streamable-http") {
+                oauthStatus = await getPortableMcpOAuthStatus(
+                  this.#options.stateDirectory,
+                  { plugin: pkg.name, server: server.name },
+                  server.declaration.url,
+                  Boolean(server.declaration.auth),
+                  loadedAtMs,
+                );
+              }
+              return {
+                name: server.name,
+                transport: server.declaration.type,
+                oauthStatus,
+              };
+            }),
+          );
+
+          return {
+            pkg,
+            enabled,
+            permissionTier,
+            oauthStatus: summarizeOAuthStatus(servers.map((s) => s.oauthStatus)),
+            skills: pkg.components.skills.map((s) =>
+              s.description ? { name: s.name, description: s.description } : { name: s.name },
+            ),
+            mcpServers: servers,
+          };
+        }),
+      );
+
+      const loadedFsStamp = await computePluginInventoryFsStamp(
+        roots,
+        this.#options.stateDirectory,
+      );
+      const snapshot: CachedPluginInventory = {
+        stateFingerprint: loadedFingerprint,
+        fsStamp: loadedFsStamp,
+        cachedAtMs: loadedAtMs,
+        invalidationEpoch: epoch,
+        entries,
+      };
+      if (this.#pluginInventoryEpoch === epoch && ttlMs > 0) {
+        this.#pluginInventoryCache = snapshot;
+      }
+      return snapshot;
+    })();
+
+    const inflightEntry = { epoch, promise: loadPromise };
+    this.#pluginInventoryInflight = inflightEntry;
+    try {
+      const snapshot = await loadPromise;
+      return snapshot.entries;
+    } finally {
+      if (this.#pluginInventoryInflight === inflightEntry) {
+        this.#pluginInventoryInflight = undefined;
+      }
+    }
+  }
+
   /** Live catalog of discovered plugins merged with SQLite state, OAuth status, and active workers. */
   async listPlugins(
     voiceSessionId?: string,
@@ -355,10 +540,7 @@ export class BrainSubagentCoordinator {
     options: { includeDisabled?: boolean } & SessionChannelContext = {},
   ): Promise<PluginCatalogSummary[]> {
     const sessionContext = sessionContextOf(options);
-    const discovered = await discoverPortablePluginPackages(this.#options.pluginsRoots, {
-      includePhoneCallOnly: true,
-    });
-    this.#rememberPhoneCallOnlyPlugins(discovered.plugins);
+    const entries = await this.#resolvePluginInventory();
     const activeAgents = voiceSessionId
       ? this.#options.store.listForSession(voiceSessionId, {
           threadGeneration,
@@ -367,34 +549,12 @@ export class BrainSubagentCoordinator {
       : [];
 
     const results: PluginCatalogSummary[] = [];
-    for (const pkg of discovered.plugins) {
-      if (!portablePluginAvailableInSession(pkg, sessionContext)) continue;
-      const install = this.#options.stateStore.getInstallation(pkg.name);
-      const enabled = pluginEnabled(pkg, install);
-      if (options.includeDisabled === false && !enabled) continue;
-      const permissionTier = install?.permissionTier ?? "allow_low_risk";
-
-      const servers: { name: string; transport: string; oauthStatus: PortableMcpOAuthStatus }[] =
-        [];
-      for (const server of pkg.components.mcpServers) {
-        let oauthStatus: PortableMcpOAuthStatus = "none";
-        if (server.declaration.type === "streamable-http") {
-          oauthStatus = await getPortableMcpOAuthStatus(
-            this.#options.stateDirectory,
-            { plugin: pkg.name, server: server.name },
-            server.declaration.url,
-            Boolean(server.declaration.auth),
-          );
-        }
-        servers.push({
-          name: server.name,
-          transport: server.declaration.type,
-          oauthStatus,
-        });
-      }
+    for (const entry of entries) {
+      if (!portablePluginAvailableInSession(entry.pkg, sessionContext)) continue;
+      if (options.includeDisabled === false && !entry.enabled) continue;
 
       const matchingAgents = activeAgents
-        .filter((agent) => agent.plugins.includes(pkg.name))
+        .filter((agent) => agent.plugins.includes(entry.pkg.name))
         .map((agent) => ({
           agentId: agent.agentId,
           taskName: agent.taskName,
@@ -402,17 +562,21 @@ export class BrainSubagentCoordinator {
         }));
 
       results.push({
-        name: pkg.name,
-        displayName: pkg.interface?.displayName ?? pkg.name,
-        description: pkg.interface?.shortDescription ?? pkg.description,
-        ...(pkg.interface?.category && { category: pkg.interface.category }),
-        enabled,
-        permissionTier,
-        oauthStatus: summarizeOAuthStatus(servers.map((s) => s.oauthStatus)),
-        skills: pkg.components.skills.map((s) =>
+        name: entry.pkg.name,
+        displayName: entry.pkg.interface?.displayName ?? entry.pkg.name,
+        description: entry.pkg.interface?.shortDescription ?? entry.pkg.description,
+        ...(entry.pkg.interface?.category && { category: entry.pkg.interface.category }),
+        enabled: entry.enabled,
+        permissionTier: entry.permissionTier,
+        oauthStatus: entry.oauthStatus,
+        skills: entry.skills.map((s) =>
           s.description ? { name: s.name, description: s.description } : { name: s.name },
         ),
-        mcpServers: servers,
+        mcpServers: entry.mcpServers.map((s) => ({
+          name: s.name,
+          transport: s.transport,
+          oauthStatus: s.oauthStatus,
+        })),
         activeAgents: matchingAgents,
       });
     }
@@ -503,12 +667,14 @@ export class BrainSubagentCoordinator {
   }
 
   async closeForPlugin(pluginName: string): Promise<void> {
+    this.invalidatePluginInventory();
     this.#pluginCloseEpoch.set(pluginName, (this.#pluginCloseEpoch.get(pluginName) ?? 0) + 1);
     const matching = [...this.#live.values()].filter((entry) => entry.plugins.includes(pluginName));
     await Promise.all(matching.map((entry) => this.#closeLive(entry)));
   }
 
   async closeAllPluginSubagents(): Promise<void> {
+    this.invalidatePluginInventory();
     this.#allPluginsCloseEpoch += 1;
     const matching = [...this.#live.values()].filter((entry) => entry.plugins.length > 0);
     await Promise.all(matching.map((entry) => this.#closeLive(entry)));
@@ -517,6 +683,7 @@ export class BrainSubagentCoordinator {
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
+    this.invalidatePluginInventory();
     const all = [...this.#live.values()];
     await Promise.all(all.map((entry) => this.#closeLive(entry)));
   }

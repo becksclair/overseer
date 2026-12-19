@@ -36,7 +36,7 @@ describe("createAnalysisModeAudioGate", () => {
     expect(gate.isMuted()).toBe(true);
 
     // Daemon pre-opens via analysis-mode.readout BEFORE first TTS packet arrives.
-    gate.allowReadout();
+    expect(gate.allowReadout()).toBe(true);
     expect(gate.isMuted()).toBe(false);
     expect(gate.getPhase()).toBe("readout");
 
@@ -74,7 +74,7 @@ describe("createAnalysisModeAudioGate", () => {
     expect(gate.isMuted()).toBe(true);
 
     // Readout opens, speaks, and user interrupts -> gate mutes for the interrupting question.
-    gate.allowReadout();
+    gate.allowReadout({ analysisEpoch: 1, querySeq: 1, action: "open" });
     gate.handleRealtimeEvent({ type: "session.output_transcript.delta", delta: "It is noon." });
     expect(gate.isMuted()).toBe(false);
     gate.handleRealtimeEvent({ type: "session.input_audio.speech_started" });
@@ -84,6 +84,132 @@ describe("createAnalysisModeAudioGate", () => {
     gate.reset();
     expect(gate.isMuted()).toBe(false);
     expect(gate.isActive()).toBe(false);
+  });
+
+  test("rejects stale and duplicate querySeq authorizations within the same epoch", () => {
+    const gate = createAnalysisModeAudioGate();
+    gate.setActive(true);
+    gate.handleRealtimeEvent({ type: "session.input_transcript.delta", delta: "Question" });
+    expect(gate.isMuted()).toBe(true);
+
+    // Query 2 opens cleanly.
+    expect(gate.allowReadout({ analysisEpoch: 1, querySeq: 2, action: "open" })).toBe(true);
+    expect(gate.getPhase()).toBe("readout");
+
+    // Duplicate open for currently open query 2 is rejected without resetting speech state.
+    gate.handleRealtimeEvent({ type: "session.output_transcript.delta", delta: "Speaking..." });
+    expect(gate.allowReadout({ analysisEpoch: 1, querySeq: 2, action: "open" })).toBe(false);
+    expect(gate.getPhase()).toBe("readout");
+
+    // Stale open for query 1 is rejected.
+    expect(gate.allowReadout({ analysisEpoch: 1, querySeq: 1, action: "open" })).toBe(false);
+
+    // Query 2 completes -> returns to muted.
+    gate.handleSpeakingChanged("listening");
+    expect(gate.getPhase()).toBe("muted");
+
+    // Duplicate replay of completed query 2 is rejected!
+    expect(gate.allowReadout({ analysisEpoch: 1, querySeq: 2, action: "open" })).toBe(false);
+    expect(gate.getPhase()).toBe("muted");
+
+    // Stale query 1 after completion is also rejected.
+    expect(gate.allowReadout({ analysisEpoch: 1, querySeq: 1, action: "open" })).toBe(false);
+    expect(gate.getPhase()).toBe("muted");
+
+    // Next query 3 opens cleanly.
+    expect(gate.allowReadout({ analysisEpoch: 1, querySeq: 3, action: "open" })).toBe(true);
+    expect(gate.getPhase()).toBe("readout");
+  });
+
+  test("handles cancel action cleanly without clipping a newer querySeq", () => {
+    const gate = createAnalysisModeAudioGate();
+    gate.setActive(true);
+    gate.handleRealtimeEvent({ type: "session.input_transcript.delta", delta: "First" });
+    expect(gate.getPhase()).toBe("muted");
+
+    // Query 1 pre-opens idle readout, then is cancelled before first audio frame arrives.
+    expect(gate.allowReadout({ analysisEpoch: 1, querySeq: 1, action: "open" })).toBe(true);
+    expect(gate.getPhase()).toBe("readout");
+    expect(gate.allowReadout({ analysisEpoch: 1, querySeq: 1, action: "cancel" })).toBe(true);
+    expect(gate.getPhase()).toBe("muted");
+    expect(gate.isMuted()).toBe(true);
+
+    // Late duplicate open for cancelled query 1 is rejected.
+    expect(gate.allowReadout({ analysisEpoch: 1, querySeq: 1, action: "open" })).toBe(false);
+    expect(gate.getPhase()).toBe("muted");
+
+    // Query 2 is cancelled before open ever arrives -> late open for 2 is rejected.
+    expect(gate.allowReadout({ analysisEpoch: 1, querySeq: 2, action: "cancel" })).toBe(true);
+    expect(gate.allowReadout({ analysisEpoch: 1, querySeq: 2, action: "open" })).toBe(false);
+    expect(gate.getPhase()).toBe("muted");
+
+    // Query 3 opens, then a stale cancel for query 2 arrives -> MUST NOT clip query 3!
+    expect(gate.allowReadout({ analysisEpoch: 1, querySeq: 3, action: "open" })).toBe(true);
+    expect(gate.getPhase()).toBe("readout");
+    expect(gate.allowReadout({ analysisEpoch: 1, querySeq: 2, action: "cancel" })).toBe(false);
+    expect(gate.getPhase()).toBe("readout");
+    expect(gate.isMuted()).toBe(false);
+
+    // Once query 3 has started speaking, a late cancel for query 3 does not clip in-flight speech.
+    gate.handleRealtimeEvent({ type: "session.output_transcript.delta", delta: "Answer 3." });
+    gate.allowReadout({ analysisEpoch: 1, querySeq: 3, action: "cancel" });
+    expect(gate.getPhase()).toBe("readout");
+  });
+
+  test("handles analysisEpoch rollover, re-entry rejection of exited epoch, reconnects, and fail-open reset", () => {
+    const gate = createAnalysisModeAudioGate();
+    gate.setActive(true);
+    gate.handleRealtimeEvent({ type: "session.input_transcript.delta", delta: "Q1" });
+    expect(gate.allowReadout({ analysisEpoch: 1, querySeq: 5, action: "open" })).toBe(true);
+    gate.handleRealtimeEvent({ type: "session.output_transcript.delta", delta: "A1" });
+    gate.handleSpeakingChanged("listening");
+    expect(gate.getPhase()).toBe("muted");
+
+    // Exit and re-enter Analysis Mode: epoch 1 packets are now rejected; epoch 2 starts fresh at seq 1!
+    gate.setActive(false);
+    expect(gate.isMuted()).toBe(false);
+    expect(gate.getPhase()).toBe("open");
+
+    gate.setActive(true);
+    gate.handleRealtimeEvent({ type: "session.input_transcript.delta", delta: "Q2" });
+    expect(gate.getPhase()).toBe("muted");
+
+    expect(gate.allowReadout({ analysisEpoch: 1, querySeq: 6, action: "open" })).toBe(false);
+    expect(gate.getPhase()).toBe("muted");
+
+    expect(gate.allowReadout({ analysisEpoch: 2, querySeq: 1, action: "open" })).toBe(true);
+    expect(gate.getPhase()).toBe("readout");
+    gate.handleRealtimeEvent({ type: "session.output_transcript.delta", delta: "A2" });
+    gate.handleSpeakingChanged("listening");
+    expect(gate.getPhase()).toBe("muted");
+
+    // Reconnect (session.started) re-opens greeting without breaking epoch watermark.
+    gate.handleRealtimeEvent({ type: "session.started" });
+    expect(gate.getPhase()).toBe("greeting");
+    gate.handleRealtimeEvent({ type: "session.output_transcript.delta", delta: "Active." });
+    gate.handleSpeakingChanged("listening");
+    expect(gate.getPhase()).toBe("muted");
+
+    // Stale seq 1 from epoch 2 still rejected after reconnect, while seq 2 opens cleanly.
+    expect(gate.allowReadout({ analysisEpoch: 2, querySeq: 1, action: "open" })).toBe(false);
+    expect(gate.allowReadout({ analysisEpoch: 2, querySeq: 2, action: "open" })).toBe(true);
+    expect(gate.getPhase()).toBe("readout");
+
+    // Fallback commentary opens gate without clipping when pre-open was missed.
+    gate.handleRealtimeEvent({ type: "session.output_transcript.delta", delta: "Done." });
+    gate.handleSpeakingChanged("listening");
+    expect(gate.getPhase()).toBe("muted");
+    gate.handleRealtimeEvent({ type: "session.commentary.appended" });
+    expect(gate.getPhase()).toBe("readout");
+
+    // Reset clears all epoch state and fails open so a brand new call can start at epoch 1 again.
+    gate.reset();
+    expect(gate.isMuted()).toBe(false);
+    expect(gate.getPhase()).toBe("open");
+    gate.setActive(true);
+    gate.handleRealtimeEvent({ type: "session.input_transcript.delta", delta: "New call" });
+    expect(gate.allowReadout({ analysisEpoch: 1, querySeq: 1, action: "open" })).toBe(true);
+    expect(gate.getPhase()).toBe("readout");
   });
 
   test("closes greeting and readout idle windows automatically if no speech ever begins", async () => {
@@ -97,10 +223,13 @@ describe("createAnalysisModeAudioGate", () => {
     await Bun.sleep(45);
     expect(gate.isMuted()).toBe(true);
 
-    gate.allowReadout();
+    expect(gate.allowReadout({ analysisEpoch: 1, querySeq: 1, action: "open" })).toBe(true);
     expect(gate.isMuted()).toBe(false);
     await Bun.sleep(45);
     expect(gate.isMuted()).toBe(true);
+
+    // Timed-out querySeq 1 is marked closed so a duplicate replay cannot re-open it.
+    expect(gate.allowReadout({ analysisEpoch: 1, querySeq: 1, action: "open" })).toBe(false);
 
     gate.reset();
     expect(gate.isMuted()).toBe(false);

@@ -4,6 +4,7 @@ import type {
   OperatorModelSelection,
   OperatorToolBinding,
 } from "@overseer/operator-contract";
+import type { AnalysisSelfToolCallTiming } from "./analysis-self-diagnostics.ts";
 import type { SpatialTraceRing } from "./analysis-spatial-trace.ts";
 import type { VoiceLocale } from "@overseer/protocol";
 import {
@@ -11,6 +12,7 @@ import {
   buildAnalysisTurnSnapshot,
   collectAnalysisSecrets,
   createAnalysisToolBinding,
+  type AnalysisPerformanceInspector,
   type AnalysisSessionStateSnapshot,
   type FlightRecorderReader,
   type TurnCausalInspector,
@@ -24,6 +26,13 @@ import { sanitize } from "./diagnostic-sanitize.ts";
 
 export type AnalysisBrainFactory = Pick<BrainOperatorManager, "createEphemeral" | "discard">;
 
+export type AnalysisModeTurnTimingObserver = {
+  onSnapshotBuilt?: (durationMs: number) => void;
+  onBrainFirstToken?: (durationMs: number) => void;
+  onBrainFinished?: (durationMs: number, completedAtMs: number) => void;
+  onToolCall?: (timing: AnalysisSelfToolCallTiming) => void;
+};
+
 export type AnalysisModeTurnDeps = {
   model: OperatorModelSelection;
   locale?: VoiceLocale;
@@ -36,6 +45,8 @@ export type AnalysisModeTurnDeps = {
   subagents?: SubagentsInspector;
   usage?: UsageCostInspector;
   workGraph?: WorkGraphInspector;
+  selfDiagnostics?: AnalysisPerformanceInspector;
+  timing?: AnalysisModeTurnTimingObserver;
   getSessionState: () => AnalysisSessionStateSnapshot | Promise<AnalysisSessionStateSnapshot>;
   getSessionToolBinding?: () =>
     | OperatorToolBinding
@@ -123,6 +134,10 @@ export class AnalysisModeCoordinator {
     return this.#sessions.has(sessionId);
   }
 
+  epoch(sessionId: string): number | undefined {
+    return this.#sessions.get(sessionId)?.epoch;
+  }
+
   /**
    * Returns a bounded, secret-scrubbed RAM-only takeaway of recent Q&A from the active Analysis
    * Mode epoch so plain Exit (`forget: false`) can silently carry it into the restored call.
@@ -204,6 +219,8 @@ export class AnalysisModeCoordinator {
     active.activeAbort = abort;
 
     const run = async (): Promise<AnalysisModeAnswer> => {
+      let brainStartedPerf: number | undefined;
+      let brainFirstTokenRecorded = false;
       try {
         const current = this.#sessions.get(sessionId);
         if (this.#closed || !current || current.epoch !== epoch || abort.signal.aborted) {
@@ -280,13 +297,19 @@ export class AnalysisModeCoordinator {
           subagents: deps.subagents,
           usage: deps.usage,
           workGraph: deps.workGraph,
+          selfDiagnostics: deps.selfDiagnostics,
+          onToolTiming: deps.timing?.onToolCall,
           getSessionState: deps.getSessionState,
           getSessionToolBinding: deps.getSessionToolBinding,
           getSecrets: deps.getSecrets,
           onProtectText: deps.onProtectText,
         };
         const tools = createAnalysisToolBinding(toolDeps);
+        const snapshotStartedPerf = performance.now();
         const liveSnapshot = await buildAnalysisTurnSnapshot(toolDeps).catch(() => undefined);
+        deps.timing?.onSnapshotBuilt?.(
+          Math.max(0, Math.round(performance.now() - snapshotStartedPerf)),
+        );
         if (
           this.#closed ||
           this.#sessions.get(sessionId)?.epoch !== epoch ||
@@ -296,6 +319,7 @@ export class AnalysisModeCoordinator {
         }
 
         const stream = await operator.events(abort.signal);
+        brainStartedPerf = performance.now();
         const dispatch = await operator.dispatch(
           {
             kind: "prompt",
@@ -344,6 +368,12 @@ export class AnalysisModeCoordinator {
             return { ok: false, reason: "Analysis query was cancelled.", cancelled: true };
           }
           if (event.kind === "assistant-text") {
+            if (!brainFirstTokenRecorded && brainStartedPerf !== undefined && event.text.trim()) {
+              brainFirstTokenRecorded = true;
+              deps.timing?.onBrainFirstToken?.(
+                Math.max(0, Math.round(performance.now() - brainStartedPerf)),
+              );
+            }
             answerText = event.text.trim();
           } else if (event.kind === "completed") {
             if (!answerText)
@@ -364,6 +394,12 @@ export class AnalysisModeCoordinator {
           cancelled: abort.signal.aborted,
         };
       } finally {
+        if (brainStartedPerf !== undefined) {
+          deps.timing?.onBrainFinished?.(
+            Math.max(0, Math.round(performance.now() - brainStartedPerf)),
+            Date.now(),
+          );
+        }
         if (active.activeAbort === abort) active.activeAbort = undefined;
         abort.abort();
       }

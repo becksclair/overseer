@@ -2208,7 +2208,9 @@ export const analysisReadoutControlMessageSchema = z
     type: z.literal("analysis-mode.readout"),
     sessionId: z.string().min(1),
     connectionEpoch: z.number().int().positive().optional(),
+    analysisEpoch: z.number().int().positive().optional(),
     querySeq: z.number().int().nonnegative(),
+    action: z.enum(["open", "cancel"]).optional(),
   })
   .strict();
 

@@ -2117,7 +2117,11 @@ async function onControlMessage(raw: string) {
         !thread.identity ||
         parsed.connectionEpoch === thread.identity.connectionEpoch)
     ) {
-      analysisAudioGate.allowReadout();
+      analysisAudioGate.allowReadout({
+        ...(parsed.analysisEpoch !== undefined ? { analysisEpoch: parsed.analysisEpoch } : {}),
+        querySeq: parsed.querySeq,
+        ...(parsed.action !== undefined ? { action: parsed.action } : {}),
+      });
     }
     return;
   }

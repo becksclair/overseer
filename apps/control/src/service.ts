@@ -6891,16 +6891,23 @@ export function createControlService(options: ControlServiceOptions = {}) {
         }
       }
     },
-    /** Notify connected clients right before an authorized Analysis Mode readout is spoken so audio gates can unmute without clipping. */
+    /** Notify connected clients right before an authorized Analysis Mode readout is spoken (or cancelled) so audio gates stay turn-synchronized without clipping. */
     broadcastAnalysisReadoutReady(
       sessionId: string,
-      input: { connectionEpoch?: number; querySeq: number },
+      input: {
+        connectionEpoch?: number;
+        analysisEpoch?: number;
+        querySeq: number;
+        action?: "open" | "cancel";
+      },
     ): void {
       const message: AnalysisReadoutControlMessage = {
         type: "analysis-mode.readout",
         sessionId,
         ...(input.connectionEpoch !== undefined ? { connectionEpoch: input.connectionEpoch } : {}),
+        ...(input.analysisEpoch !== undefined ? { analysisEpoch: input.analysisEpoch } : {}),
         querySeq: input.querySeq,
+        ...(input.action !== undefined ? { action: input.action } : {}),
       };
       const encoded = JSON.stringify(message);
       for (const [socket, data] of clients) {

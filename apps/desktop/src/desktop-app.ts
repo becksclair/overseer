@@ -3275,7 +3275,11 @@ window.overseer.control.onMessage((raw) => {
         (parsed.connectionEpoch === undefined ||
           parsed.connectionEpoch === identity.connectionEpoch)
       ) {
-        analysisAudioGate.allowReadout();
+        analysisAudioGate.allowReadout({
+          ...(parsed.analysisEpoch !== undefined ? { analysisEpoch: parsed.analysisEpoch } : {}),
+          querySeq: parsed.querySeq,
+          ...(parsed.action !== undefined ? { action: parsed.action } : {}),
+        });
       }
     } else if (message.type === "voice_call_ended") {
       const parsed = voiceCallEndedControlMessageSchema.parse(message);

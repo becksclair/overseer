@@ -333,6 +333,7 @@ export type LiveAnalysisModeChange = {
   active: boolean;
   forget: boolean;
   source: "voice" | "ui";
+  analysisEpoch?: number;
   swap?: "enter" | "exit";
   swapGeneration?: number;
 };
@@ -344,18 +345,54 @@ export type LiveAnalysisSwapCancelled = {
   generation: number;
   reason: "timeout" | "client-restored";
 };
+export type LiveAnalysisSwapOutcome = "none" | "succeeded" | "failed" | "fallback";
 
 export type LiveAnalysisQuestion = {
   voiceSessionId: string;
   providerSessionId: string;
   text: string;
+  analysisEpoch?: number;
+  querySeq?: number;
+  recognitionCompletedAtMs?: number;
+  dispatchedAtMs?: number;
+  swapOutcome?: LiveAnalysisSwapOutcome;
 };
 
 export type LiveAnalysisReadoutReady = {
   voiceSessionId: string;
   providerSessionId: string;
+  analysisEpoch?: number;
   querySeq: number;
+  action?: "open" | "cancel";
 };
+
+export type LiveAnalysisTelemetryEvent =
+  | {
+      kind: "audio_onset";
+      voiceSessionId: string;
+      providerSessionId: string;
+      analysisEpoch?: number;
+      querySeq: number;
+      atMs: number;
+      source: "output_audio" | "output_transcript";
+    }
+  | {
+      kind: "swap_outcome";
+      voiceSessionId: string;
+      providerSessionId: string;
+      analysisEpoch?: number;
+      outcome: LiveAnalysisSwapOutcome;
+      atMs: number;
+    }
+  | {
+      kind: "query_superseded";
+      voiceSessionId: string;
+      providerSessionId: string;
+      analysisEpoch?: number;
+      querySeq: number;
+      reason: "superseded" | "interrupted" | "cancelled";
+      atMs: number;
+    };
 
 export type AnalysisTriggerTraceEntry = {
   at: string;
@@ -893,6 +930,14 @@ type ActiveCall = {
   connected: boolean;
   standby?: boolean;
   analysis?: boolean;
+  analysisEpoch?: number;
+  analysisSwapOutcome?: LiveAnalysisSwapOutcome;
+  activeAnalysisQuerySeq?: number;
+  pendingAnalysisAudioOnset?: {
+    analysisEpoch?: number;
+    querySeq: number;
+    authorizedAtMs: number;
+  };
   preAnalysisRegister?: Register;
   preAnalysisAsked?: string;
   preAnalysisResults?: string[];
@@ -1448,6 +1493,10 @@ export class OpenAiLiveGateway {
   private readonly creating = new Map<string, AbortController>();
   private readonly creatingProviderSessions = new Set<string>();
   private readonly creatingSwaps = new Set<string>();
+  private readonly analysisEpochs = new Map<string, number>();
+  private readonly analysisTelemetryListeners = new Set<
+    (event: LiveAnalysisTelemetryEvent) => void
+  >();
 
   private shutdownGeneration = 0;
   private readonly closeDrains = new Map<Socket, Timer>();
@@ -1932,6 +1981,8 @@ export class OpenAiLiveGateway {
         // Seed critical mode/capability/claim state BEFORE attach() so any early sideband
         // events (e.g., "Analysis mode active." deltas) observe the right analysis state.
         call.analysis = swapMode === "enter";
+        call.analysisEpoch = swapMode === "enter" ? swapFrom.analysisEpoch : undefined;
+        call.analysisSwapOutcome = swapMode === "enter" ? "succeeded" : undefined;
         call.analysisSwapGeneration = swapFrom.analysisSwapGeneration;
         call.camera = swapFrom.camera;
         call.capabilitiesTracked = swapFrom.capabilitiesTracked;
@@ -1984,6 +2035,8 @@ export class OpenAiLiveGateway {
         if ((swapMode === "enter") !== Boolean(swapFrom.analysis))
           throw new Error("Analysis mode state changed during swap");
         call.analysis = swapFrom.analysis;
+        call.analysisEpoch = swapFrom.analysis ? swapFrom.analysisEpoch : undefined;
+        call.analysisSwapOutcome = swapMode === "enter" ? "succeeded" : undefined;
         call.analysisSwapGeneration = swapFrom.analysisSwapGeneration;
         call.analysisQuerySeq = (swapFrom.analysisQuerySeq ?? 0) + 1;
         call.analysisTriggerTrace = [...swapFrom.analysisTriggerTrace];
@@ -2033,6 +2086,16 @@ export class OpenAiLiveGateway {
           analysisSwap: swapMode,
           replacedProviderSessionId: swapFrom.providerSessionId,
         });
+        if (swapMode === "enter") {
+          this.emitAnalysisTelemetry({
+            kind: "swap_outcome",
+            voiceSessionId: call.voiceSessionId,
+            providerSessionId: call.providerSessionId,
+            analysisEpoch: call.analysisEpoch,
+            outcome: "succeeded",
+            atMs: Date.now(),
+          });
+        }
         if (swapMode === "exit") {
           if (
             call.capabilitiesTracked &&
@@ -2054,6 +2117,17 @@ export class OpenAiLiveGateway {
       this.diagnose(call, "call.ready", { providerSessionId });
       return { answerSdp, providerSessionId };
     } catch (error) {
+      if (swapMode === "enter" && swapFrom) {
+        swapFrom.analysisSwapOutcome = "failed";
+        this.emitAnalysisTelemetry({
+          kind: "swap_outcome",
+          voiceSessionId: swapFrom.voiceSessionId,
+          providerSessionId: swapFrom.providerSessionId,
+          analysisEpoch: swapFrom.analysisEpoch,
+          outcome: "failed",
+          atMs: Date.now(),
+        });
+      }
       this.diagnose(input, "call.failed", { error });
       abandoned = true;
       await hangup();
@@ -2925,6 +2999,9 @@ export class OpenAiLiveGateway {
       event.type === "session.output_audio.delta"
     ) {
       if (socket !== call.socket) return;
+      if (event.type === "session.output_audio.delta") {
+        this.observeAnalysisAudioOnset(call, "output_audio");
+      }
       if (call.reflectedAudio.enabled) {
         if (this.opts.isPhoneAuthLocked?.(call.voiceSessionId) === true) {
           call.reflectedAudio.clear();
@@ -2977,8 +3054,12 @@ export class OpenAiLiveGateway {
           this.armTurn(call, "user", call.open.user);
       }
     } else if (event.type === "session.input_transcript.delta") this.heard(call, "user", event);
-    else if (event.type === "session.output_transcript.delta") this.heard(call, "assistant", event);
-    else if (event.type === "session.delegation.created")
+    else if (event.type === "session.output_transcript.delta") {
+      if (typeof event.delta === "string" && event.delta.trim().length > 0) {
+        this.observeAnalysisAudioOnset(call, "output_transcript");
+      }
+      this.heard(call, "assistant", event);
+    } else if (event.type === "session.delegation.created")
       this.delegated(call, event.delegation?.id, event.event_id);
     else if (
       event.type === "session.function_call" &&
@@ -4057,8 +4138,40 @@ export class OpenAiLiveGateway {
       call.ordinary?.discard();
       for (const id of turn.folded ?? []) this.tell(call, id, openAiPrompts(call.locale).folded);
       this.noteAnalysisSilentPending(call, turn, turn.delegationId);
+      const pendingAudio = call.pendingAnalysisAudioOnset;
+      if (pendingAudio) {
+        call.pendingAnalysisAudioOnset = undefined;
+        this.notifyAnalysisReadoutReady(call, pendingAudio.querySeq, "cancel");
+        this.emitAnalysisTelemetry({
+          kind: "query_superseded",
+          voiceSessionId: call.voiceSessionId,
+          providerSessionId: call.providerSessionId,
+          analysisEpoch: pendingAudio.analysisEpoch,
+          querySeq: pendingAudio.querySeq,
+          reason: "interrupted",
+          atMs: Date.now(),
+        });
+      }
+      const prevInFlight = call.activeAnalysisQuerySeq;
       const querySeq = (call.analysisQuerySeq = (call.analysisQuerySeq ?? 0) + 1);
-      void this.routeAnalysisQuestion(call, text, querySeq, turn.delegationId);
+      if (prevInFlight !== undefined && prevInFlight !== pendingAudio?.querySeq) {
+        this.emitAnalysisTelemetry({
+          kind: "query_superseded",
+          voiceSessionId: call.voiceSessionId,
+          providerSessionId: call.providerSessionId,
+          analysisEpoch: call.analysisEpoch,
+          querySeq: prevInFlight,
+          reason: "superseded",
+          atMs: Date.now(),
+        });
+      }
+      call.activeAnalysisQuerySeq = querySeq;
+      const recognitionCompletedAtMs = turn.heardAt ?? turn.startedAt;
+      const dispatchedAtMs = Date.now();
+      void this.routeAnalysisQuestion(call, text, querySeq, turn.delegationId, {
+        recognitionCompletedAtMs,
+        dispatchedAtMs,
+      });
       return;
     }
     if (armedCapture) {
@@ -6961,7 +7074,15 @@ export class OpenAiLiveGateway {
         waiting.settle();
       }
       call.analysisQuerySeq = (call.analysisQuerySeq ?? 0) + 1;
+      call.pendingAnalysisAudioOnset = undefined;
+      call.activeAnalysisQuerySeq = undefined;
       const shouldSwap = Boolean(call.supportsAnalysisSwap);
+      if (!already || shouldSwap) {
+        const nextEpoch = (this.analysisEpochs.get(call.voiceSessionId) ?? 0) + 1;
+        this.analysisEpochs.set(call.voiceSessionId, nextEpoch);
+        call.analysisEpoch = nextEpoch;
+      }
+      call.analysisSwapOutcome = shouldSwap ? undefined : "none";
       const swapGeneration = shouldSwap
         ? (call.analysisSwapGeneration = (call.analysisSwapGeneration ?? 0) + 1)
         : undefined;
@@ -6994,9 +7115,20 @@ export class OpenAiLiveGateway {
             active: true,
             forget: false,
             source: options.source,
+            analysisEpoch: call.analysisEpoch,
             ...(shouldSwap ? { swap: "enter", swapGeneration } : {}),
           }),
         ).catch((error: unknown) => this.opts.onError?.(error));
+        if (!shouldSwap) {
+          this.emitAnalysisTelemetry({
+            kind: "swap_outcome",
+            voiceSessionId: call.voiceSessionId,
+            providerSessionId: call.providerSessionId,
+            analysisEpoch: call.analysisEpoch,
+            outcome: "none",
+            atMs: Date.now(),
+          });
+        }
       }
       const prompts = openAiPrompts(call.locale);
       if (shouldSwap) {
@@ -7049,7 +7181,35 @@ export class OpenAiLiveGateway {
       openTurn.analysis = true;
       if (options.forget) openTurn.analysisForgotten = true;
     }
+    const exitingEpoch = call.analysisEpoch;
+    const exitingInFlightSeq = call.activeAnalysisQuerySeq;
+    const exitingPendingAudio = call.pendingAnalysisAudioOnset;
     call.analysis = false;
+    call.analysisEpoch = undefined;
+    call.analysisSwapOutcome = undefined;
+    call.activeAnalysisQuerySeq = undefined;
+    call.pendingAnalysisAudioOnset = undefined;
+    if (exitingInFlightSeq !== undefined) {
+      this.emitAnalysisTelemetry({
+        kind: "query_superseded",
+        voiceSessionId: call.voiceSessionId,
+        providerSessionId: call.providerSessionId,
+        analysisEpoch: exitingEpoch,
+        querySeq: exitingInFlightSeq,
+        reason: "cancelled",
+        atMs: Date.now(),
+      });
+    } else if (exitingPendingAudio) {
+      this.emitAnalysisTelemetry({
+        kind: "query_superseded",
+        voiceSessionId: call.voiceSessionId,
+        providerSessionId: call.providerSessionId,
+        analysisEpoch: exitingPendingAudio.analysisEpoch ?? exitingEpoch,
+        querySeq: exitingPendingAudio.querySeq,
+        reason: "cancelled",
+        atMs: Date.now(),
+      });
+    }
     call.lastAddressOnly = undefined;
     call.analysisQuerySeq = (call.analysisQuerySeq ?? 0) + 1;
     call.pendingAnalysisInstructions = undefined;
@@ -7107,6 +7267,7 @@ export class OpenAiLiveGateway {
         active: false,
         forget: options.forget,
         source: options.source,
+        ...(exitingEpoch !== undefined ? { analysisEpoch: exitingEpoch } : {}),
         ...(shouldSwap ? { swap: "exit", swapGeneration } : {}),
       }),
     ).catch((error: unknown) => this.opts.onError?.(error));
@@ -7173,13 +7334,51 @@ export class OpenAiLiveGateway {
     }
   }
 
+  /** Subscribe to strictly metadata-only Analysis Mode timing/lifecycle telemetry. */
+  subscribeAnalysisTelemetry(listener: (event: LiveAnalysisTelemetryEvent) => void): () => void {
+    this.analysisTelemetryListeners.add(listener);
+    return () => {
+      this.analysisTelemetryListeners.delete(listener);
+    };
+  }
+
+  private emitAnalysisTelemetry(event: LiveAnalysisTelemetryEvent): void {
+    for (const listener of this.analysisTelemetryListeners) {
+      try {
+        listener(event);
+      } catch {
+        // Metadata telemetry observers must never disrupt live voice calls.
+      }
+    }
+  }
+
+  private observeAnalysisAudioOnset(
+    call: ActiveCall,
+    source: "output_audio" | "output_transcript",
+  ): void {
+    if (!call.analysis || !call.pendingAnalysisAudioOnset) return;
+    const pending = call.pendingAnalysisAudioOnset;
+    call.pendingAnalysisAudioOnset = undefined;
+    this.emitAnalysisTelemetry({
+      kind: "audio_onset",
+      voiceSessionId: call.voiceSessionId,
+      providerSessionId: call.providerSessionId,
+      analysisEpoch: pending.analysisEpoch,
+      querySeq: pending.querySeq,
+      atMs: Date.now(),
+      source,
+    });
+  }
+
   private async routeAnalysisQuestion(
     call: ActiveCall,
     text: string,
     querySeq: number,
     delegationId?: string,
+    timing?: { recognitionCompletedAtMs?: number; dispatchedAtMs?: number },
   ): Promise<void> {
-    const startedAt = Date.now();
+    const startedAt = timing?.dispatchedAtMs ?? Date.now();
+    const analysisEpoch = call.analysisEpoch;
     this.diagnose(call, "analysis.query", {
       analysis: true,
       stage: "started",
@@ -7192,7 +7391,17 @@ export class OpenAiLiveGateway {
         voiceSessionId: call.voiceSessionId,
         providerSessionId: call.providerSessionId,
         text,
+        ...(analysisEpoch !== undefined ? { analysisEpoch } : {}),
+        querySeq,
+        ...(timing?.recognitionCompletedAtMs !== undefined
+          ? { recognitionCompletedAtMs: timing.recognitionCompletedAtMs }
+          : {}),
+        dispatchedAtMs: startedAt,
+        ...(call.analysisSwapOutcome !== undefined
+          ? { swapOutcome: call.analysisSwapOutcome }
+          : {}),
       });
+      if (call.activeAnalysisQuerySeq === querySeq) call.activeAnalysisQuerySeq = undefined;
       if (call.closed || !call.analysis || call.analysisQuerySeq !== querySeq) {
         this.diagnose(call, "analysis.query", {
           analysis: true,
@@ -7215,7 +7424,12 @@ export class OpenAiLiveGateway {
         durationMs: Date.now() - startedAt,
         readoutLength: grounded.length,
       });
-      this.notifyAnalysisReadoutReady(call, querySeq);
+      call.pendingAnalysisAudioOnset = {
+        analysisEpoch,
+        querySeq,
+        authorizedAtMs: Date.now(),
+      };
+      this.notifyAnalysisReadoutReady(call, querySeq, "open");
       this.append(
         call,
         "commentary",
@@ -7226,6 +7440,7 @@ export class OpenAiLiveGateway {
       );
     } catch (error) {
       this.opts.onError?.(error);
+      if (call.activeAnalysisQuerySeq === querySeq) call.activeAnalysisQuerySeq = undefined;
       if (call.closed || !call.analysis || call.analysisQuerySeq !== querySeq) {
         this.diagnose(call, "analysis.query", {
           analysis: true,
@@ -7253,7 +7468,12 @@ export class OpenAiLiveGateway {
         durationMs: Date.now() - startedAt,
         error: message,
       });
-      this.notifyAnalysisReadoutReady(call, querySeq);
+      call.pendingAnalysisAudioOnset = {
+        analysisEpoch,
+        querySeq,
+        authorizedAtMs: Date.now(),
+      };
+      this.notifyAnalysisReadoutReady(call, querySeq, "open");
       this.append(
         call,
         "commentary",
@@ -7265,12 +7485,18 @@ export class OpenAiLiveGateway {
     }
   }
 
-  private notifyAnalysisReadoutReady(call: ActiveCall, querySeq: number): void {
+  private notifyAnalysisReadoutReady(
+    call: ActiveCall,
+    querySeq: number,
+    action: "open" | "cancel" = "open",
+  ): void {
     void Promise.resolve(
       this.opts.onAnalysisReadoutReady?.({
         voiceSessionId: call.voiceSessionId,
         providerSessionId: call.providerSessionId,
+        ...(call.analysisEpoch !== undefined ? { analysisEpoch: call.analysisEpoch } : {}),
         querySeq,
+        action,
       }),
     ).catch((notifyError: unknown) => this.opts.onError?.(notifyError));
   }
@@ -8094,6 +8320,9 @@ export class OpenAiLiveGateway {
     call.idleNudges.length = 0;
     call.lastAddressOnly = undefined;
     call.analysisTriggerTrace.length = 0;
+    call.pendingAnalysisAudioOnset = undefined;
+    call.activeAnalysisQuerySeq = undefined;
+    this.analysisEpochs.delete(voiceSessionId);
     for (const waiting of call.unclaimed ?? []) waiting.settle();
     const socket = call.socket;
     call.socket = undefined;
@@ -8151,5 +8380,7 @@ export class OpenAiLiveGateway {
     for (const socket of this.closeDrains.keys()) this.finishCloseDrain(socket);
     for (const pending of queued) void pending.retry().catch((error) => this.opts.onError?.(error));
     this.pendingHangups.clear();
+    this.analysisEpochs.clear();
+    this.analysisTelemetryListeners.clear();
   }
 }

@@ -7,6 +7,12 @@
  *      `analysis-mode.readout` control message (with `session.commentary.appended` fallback)
  *      before OpenAI produces the first audio frame so initial syllables never clip.
  *
+ * Readout authorizations are turn-specific (`analysisEpoch` + `querySeq` + `action`):
+ *   - Stale (`querySeq < highestQuerySeq` in the same epoch or older `analysisEpoch`) and
+ *     duplicate (`querySeq` already completed/cancelled) authorizations are rejected.
+ *   - `action: "cancel"` closes an idle `"readout"` gate back to `"muted"` when a query is
+ *     superseded before speaking, without ever clipping a newer `querySeq`.
+ *
  * Between greeting and readout—while the caller speaks or the Analysis Brain is computing—remote
  * audio is gated silent so stray model breaths, fillers, or premature acknowledgements are never
  * heard. Leaving Analysis Mode or resetting the call always fails open (`muted = false`).
@@ -14,6 +20,12 @@
 
 export type AnalysisAudioGatePhase = "open" | "greeting" | "muted" | "readout";
 export type AnalysisAudioGateSpeaking = "listening" | "speaking" | "standby";
+
+export type AnalysisAudioGateReadoutInput = {
+  analysisEpoch?: number;
+  querySeq?: number;
+  action?: "open" | "cancel";
+};
 
 export type AnalysisAudioGateOptions = {
   onMutedChange?: (muted: boolean, phase: AnalysisAudioGatePhase) => void;
@@ -27,9 +39,13 @@ export interface AnalysisAudioGate {
   isActive(): boolean;
   isMuted(): boolean;
   getPhase(): AnalysisAudioGatePhase;
-  setActive(active: boolean): void;
-  /** Pre-open the gate for an authorized Analysis Brain readout. */
-  allowReadout(): void;
+  setActive(active: boolean, options?: { analysisEpoch?: number }): void;
+  /**
+   * Pre-open (or cancel an idle pre-open) for a turn-specific authorized Analysis Brain readout.
+   * Accepts an optional `{ analysisEpoch, querySeq, action }` payload; zero-arg calls remain
+   * supported for backwards compatibility and fallback paths.
+   */
+  allowReadout(input?: AnalysisAudioGateReadoutInput): boolean;
   /** Observe parsed OpenAI `oai-events` WebRTC data-channel frames. */
   handleRealtimeEvent(event: Record<string, unknown>): void;
   /** Observe `LiveSpeakingState` activity transitions (includes 1.2s tail hold). */
@@ -48,12 +64,23 @@ export function createAnalysisModeAudioGate(
   let phase: AnalysisAudioGatePhase = "open";
   let sawSpeech = false;
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
+  let activeAnalysisEpoch: number | undefined;
+  let minAcceptedAnalysisEpoch: number | undefined;
+  let highestQuerySeq: number | undefined;
+  let closedQuerySeq: number | undefined;
+  let activeReadoutQuerySeq: number | undefined;
 
   const clearIdleTimer = () => {
     if (idleTimer !== undefined) {
       clearTimeout(idleTimer);
       idleTimer = undefined;
     }
+  };
+
+  const resetEpochWatermarks = () => {
+    highestQuerySeq = undefined;
+    closedQuerySeq = undefined;
+    activeReadoutQuerySeq = undefined;
   };
 
   const isMuted = () => phase === "muted";
@@ -64,8 +91,22 @@ export function createAnalysisModeAudioGate(
     options.onMutedChange?.(isMuted(), phase);
   };
 
+  const closeToMuted = () => {
+    clearIdleTimer();
+    if (phase === "readout" && activeReadoutQuerySeq !== undefined) {
+      closedQuerySeq =
+        closedQuerySeq === undefined
+          ? activeReadoutQuerySeq
+          : Math.max(closedQuerySeq, activeReadoutQuerySeq);
+      activeReadoutQuerySeq = undefined;
+    }
+    sawSpeech = false;
+    if (active) transition("muted");
+  };
+
   const enterGreeting = () => {
     clearIdleTimer();
+    activeReadoutQuerySeq = undefined;
     sawSpeech = false;
     transition("greeting");
     idleTimer = setTimeout(() => {
@@ -76,23 +117,83 @@ export function createAnalysisModeAudioGate(
     }, greetingIdleTimeoutMs);
   };
 
-  const allowReadout = () => {
-    if (!active) return;
+  const allowReadout = (input?: AnalysisAudioGateReadoutInput): boolean => {
+    if (!active) return false;
+    const action = input?.action ?? "open";
+    const epoch =
+      typeof input?.analysisEpoch === "number" &&
+      Number.isInteger(input.analysisEpoch) &&
+      input.analysisEpoch > 0
+        ? input.analysisEpoch
+        : undefined;
+    const seq =
+      typeof input?.querySeq === "number" && Number.isInteger(input.querySeq) && input.querySeq >= 0
+        ? input.querySeq
+        : undefined;
+
+    if (epoch !== undefined) {
+      if (minAcceptedAnalysisEpoch !== undefined && epoch < minAcceptedAnalysisEpoch) {
+        return false;
+      }
+      if (activeAnalysisEpoch !== undefined && epoch < activeAnalysisEpoch) {
+        return false;
+      }
+      if (activeAnalysisEpoch === undefined || epoch > activeAnalysisEpoch) {
+        activeAnalysisEpoch = epoch;
+        minAcceptedAnalysisEpoch = epoch;
+        resetEpochWatermarks();
+      }
+    }
+
+    if (action === "cancel") {
+      if (seq !== undefined) {
+        if (highestQuerySeq !== undefined && seq < highestQuerySeq) {
+          return false;
+        }
+        highestQuerySeq = highestQuerySeq === undefined ? seq : Math.max(highestQuerySeq, seq);
+        closedQuerySeq = closedQuerySeq === undefined ? seq : Math.max(closedQuerySeq, seq);
+        if (
+          phase === "readout" &&
+          !sawSpeech &&
+          (activeReadoutQuerySeq === undefined || activeReadoutQuerySeq <= seq)
+        ) {
+          closeToMuted();
+        }
+        return true;
+      }
+      if (phase === "readout" && !sawSpeech) {
+        closeToMuted();
+        return true;
+      }
+      return false;
+    }
+
+    if (seq !== undefined) {
+      if (highestQuerySeq !== undefined && seq < highestQuerySeq) {
+        return false;
+      }
+      if (closedQuerySeq !== undefined && seq <= closedQuerySeq) {
+        return false;
+      }
+      if (phase === "readout" && activeReadoutQuerySeq === seq) {
+        return false;
+      }
+      highestQuerySeq = highestQuerySeq === undefined ? seq : Math.max(highestQuerySeq, seq);
+      activeReadoutQuerySeq = seq;
+    } else {
+      activeReadoutQuerySeq = undefined;
+    }
+
     clearIdleTimer();
     sawSpeech = false;
     transition("readout");
     idleTimer = setTimeout(() => {
       idleTimer = undefined;
       if (active && phase === "readout" && !sawSpeech) {
-        transition("muted");
+        closeToMuted();
       }
     }, readoutIdleTimeoutMs);
-  };
-
-  const closeToMuted = () => {
-    clearIdleTimer();
-    sawSpeech = false;
-    if (active) transition("muted");
+    return true;
   };
 
   return {
@@ -100,15 +201,33 @@ export function createAnalysisModeAudioGate(
     isMuted,
     getPhase: () => phase,
 
-    setActive(nextActive: boolean) {
+    setActive(nextActive: boolean, setOptions?: { analysisEpoch?: number }) {
       if (!nextActive) {
         active = false;
+        if (activeAnalysisEpoch !== undefined) {
+          minAcceptedAnalysisEpoch = activeAnalysisEpoch + 1;
+        }
+        activeReadoutQuerySeq = undefined;
         clearIdleTimer();
         sawSpeech = false;
         transition("open");
         return;
       }
+      const wasActive = active;
       active = true;
+      const nextEpoch = setOptions?.analysisEpoch;
+      if (
+        typeof nextEpoch === "number" &&
+        Number.isInteger(nextEpoch) &&
+        nextEpoch > 0 &&
+        (activeAnalysisEpoch === undefined || nextEpoch > activeAnalysisEpoch)
+      ) {
+        activeAnalysisEpoch = nextEpoch;
+        minAcceptedAnalysisEpoch = nextEpoch;
+        resetEpochWatermarks();
+      } else if (!wasActive) {
+        resetEpochWatermarks();
+      }
       enterGreeting();
     },
 
@@ -166,6 +285,9 @@ export function createAnalysisModeAudioGate(
       active = false;
       clearIdleTimer();
       sawSpeech = false;
+      activeAnalysisEpoch = undefined;
+      minAcceptedAnalysisEpoch = undefined;
+      resetEpochWatermarks();
       transition("open");
     },
   };

@@ -122,6 +122,7 @@ test("inspect tools return grounded JSON and reject extra or invalid arguments",
     "inspect_usage_cost",
     "inspect_work_graph",
     "inspect_session_state",
+    "inspect_analysis_performance",
     "replay_tool",
   ]);
   for (const tool of binding.tools) expect(tool.validateRawArguments).toBe(true);
