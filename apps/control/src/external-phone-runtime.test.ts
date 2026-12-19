@@ -390,6 +390,9 @@ async function createRuntimeFixture(options: Partial<OperatorRuntimeOptions> = {
     stop() {},
     closeSession() {},
     closeConnection() {},
+    pauseProviderLeg() {},
+    activateProviderLeg() {},
+    setStandby() {},
     closeAll() {},
   } as unknown as CameraSessions;
   const visionLane: NonNullable<OperatorRuntimeOptions["visionLane"]> = {

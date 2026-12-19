@@ -2892,7 +2892,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       options.analysisMode?.flightRecorder?.clearSession(sessionId);
       void analysisCoordinator?.exit(sessionId).catch((error: unknown) => options.onError?.(error));
     } else {
-      options.camera?.pauseProviderLeg(sessionId);
+      options.camera?.pauseProviderLeg?.(sessionId);
     }
     if (connection.state === "closed") {
       if (connection.pendingMediaReplacement && !recovering) {
@@ -5754,7 +5754,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   // Commit the swapped connection immediately so a superseding swap sees the live providerSessionId.
                   connection = nextConnection;
                   openAiConnections.set(sessionId, connection);
-                  options.camera?.activateProviderLeg(sessionId, connection.providerSessionId);
+                  options.camera?.activateProviderLeg?.(sessionId, connection.providerSessionId);
                   // Materialize any terminal delegation on the retired call that completed during
                   // standby or the pre-Enter-swap window so Exit swap drains it cleanly.
                   const eligible = ledger.eligibleDelegation(
@@ -5783,7 +5783,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               }
               if (intent && !analysisSwap) intent.recovering = false;
               openAiConnections.set(sessionId, connection);
-              options.camera?.activateProviderLeg(sessionId, connection.providerSessionId);
+              options.camera?.activateProviderLeg?.(sessionId, connection.providerSessionId);
               if (!analysisSwap) {
                 if (resolvedSessionChannel === "phone_call") {
                   phoneCallSessions.add(sessionId);
@@ -8378,7 +8378,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       const eventId = `standby:${change.providerSessionId}:${change.eventId}`;
       if (ledger.hasEvent(eventId)) return;
       connection.standby = change.standby;
-      options.camera?.setStandby(change.voiceSessionId, change.standby);
+      options.camera?.setStandby?.(change.voiceSessionId, change.standby);
       if (!change.standby)
         void handleOpenAiSidebandReconnected(change).catch((error) => options.onError?.(error));
       ledger.appendEvent(
@@ -9105,7 +9105,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       if (voice?.state !== "ready" || voice.providerSessionId !== delegation.providerSessionId)
         return undefined;
       if (!options.camera?.isOn(delegation.voiceSessionId)) return undefined;
-      return options.camera.inspectSilentVisual(delegation.voiceSessionId);
+      return options.camera.inspectSilentVisual?.(delegation.voiceSessionId);
     },
     activeOpenAiProviderSessionId(sessionId: string): string | undefined {
       const voice = openAiConnections.get(sessionId);
