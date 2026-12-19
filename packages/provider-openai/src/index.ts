@@ -1766,9 +1766,13 @@ export class OpenAiLiveGateway {
       input.sdp.length > MAX_OPENAI_SDP_CHARS
     )
       throw new Error("Invalid SDP offer");
+    let blockedByCooldown = false;
     const checkCooldown = () => {
       const remaining = this.liveRetryAt - performance.now();
-      if (remaining > 0) throw new LiveSessionRateLimit(String(Math.ceil(remaining / 1000)));
+      if (remaining > 0) {
+        blockedByCooldown = true;
+        throw new LiveSessionRateLimit(String(Math.ceil(remaining / 1000)));
+      }
     };
     checkCooldown();
     const swapMode = input.analysisSwap;
@@ -2325,7 +2329,12 @@ export class OpenAiLiveGateway {
       this.diagnose(call, "call.ready", { providerSessionId });
       return { answerSdp, providerSessionId, ...(forkedFrom && { forkedFrom }) };
     } catch (error) {
-      if (error instanceof LiveSessionRateLimit && error.retryAfterSeconds !== undefined) {
+      // Only a new provider response may extend the deadline.
+      if (
+        !blockedByCooldown &&
+        error instanceof LiveSessionRateLimit &&
+        error.retryAfterSeconds !== undefined
+      ) {
         this.liveRetryAt = Math.max(
           this.liveRetryAt,
           performance.now() + 1000 * error.retryAfterSeconds,

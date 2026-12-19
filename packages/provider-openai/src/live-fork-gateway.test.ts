@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { OpenAiLiveGateway, openAiPrompts, type LiveDiagnostic } from "./index.ts";
 
 function fixture(response?: (signal?: AbortSignal | null) => Response | Promise<Response>) {
@@ -135,6 +135,7 @@ test("a rejected fork cannot close its parent or another active session", async 
 });
 
 test("a concurrent rate limit blocks fallback after a delayed fork refusal", async () => {
+  const clock = spyOn(performance, "now").mockReturnValue(0);
   const started = Promise.withResolvers<void>();
   const refusal = Promise.withResolvers<Response>();
   let first = true;
@@ -150,11 +151,16 @@ test("a concurrent rate limit blocks fallback after a delayed fork refusal", asy
     await expect(
       f.gateway.createCall({ ...f.input, voiceSessionId: "another" }),
     ).rejects.toMatchObject({ retryAfterSeconds: 120 });
+    clock.mockReturnValue(119_900);
     refusal.resolve(new Response(null, { status: 404 }));
     await expect(pending).rejects.toThrow("rate limited");
     expect(f.offers).toHaveLength(2);
     expect(f.offers.every((url) => url.endsWith("/fork"))).toBe(true);
+    clock.mockReturnValue(120_000);
+    await f.gateway.createCall({ ...f.input, forkFrom: undefined });
+    expect(f.offers).toHaveLength(3);
   } finally {
+    clock.mockRestore();
     f.gateway.closeAll();
   }
 });
