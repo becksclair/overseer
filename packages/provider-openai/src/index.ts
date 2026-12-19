@@ -76,8 +76,12 @@ export {
   type AnalysisTriggerRejectReason,
 } from "./analysis-phrases.ts";
 export type { DesktopPhrase } from "./desktop-phrases.ts";
-import {OpenAiLiveForkClient,LiveForkError} from "./live-fork.ts";
-export {evaluateForkEligibility,DEFAULT_DROP_RECOVERY_MAX_AGE_MS,OPENAI_LIVE_FORK_RETENTION_MS} from "./live-fork.ts";
+import { OpenAiLiveForkClient, LiveForkError } from "./live-fork.ts";
+export {
+  evaluateForkEligibility,
+  DEFAULT_DROP_RECOVERY_MAX_AGE_MS,
+  OPENAI_LIVE_FORK_RETENTION_MS,
+} from "./live-fork.ts";
 export { createOpenAiEventChannel } from "./openai-event-channel.ts";
 export {
   isOfferBackchannel,
@@ -863,7 +867,7 @@ type ActiveCall = {
   speechEagerness?: OpenAiSpeechEagerness;
   /** Per-call audio recording flag; strictly false for production SkyPhone calls and explicit opt-outs. */
   recordCall: boolean;
-  onStored?: (providerSessionId:string)=>void;
+  onStored?: (providerSessionId: string) => void;
   locale: VoiceLocale;
   assistantName?: string;
   callDevice?: { kind: "desktop" | "phone" | "watch" | "ipad"; name?: string };
@@ -994,12 +998,14 @@ type ActiveCall = {
    * Background found while she was speaking, waiting for her to finish. A function is built when
    * it is sent, so state restated after a compaction is current when she hears it.
    */
+  backgroundTimer?: Timer;
   background: Array<
     | string
     | (() => string)
     | {
         content: string;
         redactDiagnostic?: boolean;
+        volatile?: boolean;
         preserveCapture?: boolean;
         onSent?: () => void;
       }
@@ -1593,13 +1599,22 @@ export class OpenAiLiveGateway {
   }
 
   /** Fork via the ordinary call lifecycle: same creation slot, abort, attach and cleanup fences. */
-  forkCall(input: Parameters<OpenAiLiveGateway["createCall"]>[0] & {forkFrom:{providerSessionId:string;required:boolean}}){
+  forkCall(
+    input: Parameters<OpenAiLiveGateway["createCall"]>[0] & {
+      forkFrom: { providerSessionId: string; required: boolean };
+    },
+  ) {
     return this.createCall(input);
   }
 
   async createCall(input: {
-    forkFrom?: {providerSessionId:string;required:boolean};
-    onStored?: (providerSessionId:string)=>void;
+    forkFrom?: {
+      providerSessionId: string;
+      required: boolean;
+      briefing?: string;
+      isCurrent?: () => boolean;
+    };
+    onStored?: (providerSessionId: string) => void;
     voiceSessionId: string;
     sdp: string;
     dcid?: typeof OPENAI_WEBRTC_DATA_CHANNEL_ID;
@@ -1644,9 +1659,17 @@ export class OpenAiLiveGateway {
     answerSdp: string;
     providerSessionId: string;
     replacedProviderSessionId?: string;
-    forkedFrom?:string;
+    forkedFrom?: string;
   }> {
-    if(input.forkFrom && (this.opts.recordCalls!==true || input.recordCalls===false || input.sessionChannel==="phone_call" || input.analysisSwap || this.opts.isExternalPhoneSession?.(input.voiceSessionId)))throw new Error("Live fork requires a recorded standard owner call");
+    if (
+      input.forkFrom &&
+      (this.opts.recordCalls !== true ||
+        input.recordCalls === false ||
+        input.sessionChannel === "phone_call" ||
+        input.analysisSwap ||
+        this.opts.isExternalPhoneSession?.(input.voiceSessionId))
+    )
+      throw new Error("Live fork requires a recorded standard owner call");
     if (!input.voiceSessionId || typeof input.voiceSessionId !== "string")
       throw new Error("Invalid voice session ID");
     if (
@@ -1837,54 +1860,74 @@ export class OpenAiLiveGateway {
       this.opts.recordCalls === true &&
       input.recordCalls !== false &&
       (effectiveSessionChannel !== "phone_call" || this.opts.allowPhoneCallRecording === true);
-    let forkedFrom:string|undefined;
-    const postFork=async()=>{
-      const source=input.forkFrom;
-      if(!source)return;
-      try{
-        const fork=await new OpenAiLiveForkClient({apiKey:this.opts.apiKey,fetch:this.opts.fetch}).forkSession({
-          sourceProviderSessionId:source.providerSessionId,sdp:input.sdp,dcid:input.dcid,
-          store:true,delegation:{type:"client"},signal,
+    let forkedFrom: string | undefined;
+    const postFork = async () => {
+      const source = input.forkFrom;
+      if (!source) return;
+      try {
+        const fork = await new OpenAiLiveForkClient({
+          apiKey: this.opts.apiKey,
+          fetch: this.opts.fetch,
+        }).forkSession({
+          sourceProviderSessionId: source.providerSessionId,
+          sdp: input.sdp,
+          dcid: input.dcid,
+          store: true,
+          delegation: { type: "client" },
+          signal,
         });
-        if(fork.id===source.providerSessionId)throw new Error("Live fork returned its parent");
-        forkedFrom=source.providerSessionId;
-        return {session:{id:fork.id},transport:fork.transport,invalidConfig:fork.store===false || (fork.model!==undefined && fork.model!==OPENAI_LIVE_MODEL)};
-      }catch(error){
+        if (fork.id === source.providerSessionId) throw new Error("Live fork returned its parent");
+        forkedFrom = source.providerSessionId;
+        return {
+          session: { id: fork.id },
+          transport: fork.transport,
+          invalidConfig:
+            fork.store === false || (fork.model !== undefined && fork.model !== OPENAI_LIVE_MODEL),
+        };
+      } catch (error) {
         signal.throwIfAborted();
         // Only a definitive provider refusal permits a second offer. A lost response
         // or malformed success might already have created a child.
-        if(source.required || !(error instanceof LiveForkError) || error.code!=="http_error" ||
-          ![400,404,409,410,422].includes(error.status??0))throw error;
-        this.diagnose(input,"call.fork_fallback",{reason:error.fallbackReason});
+        if (
+          source.required ||
+          !(error instanceof LiveForkError) ||
+          error.code !== "http_error" ||
+          ![400, 404, 409, 410, 422].includes(error.status ?? 0)
+        )
+          throw error;
+        this.diagnose(input, "call.fork_fallback", { reason: error.fallbackReason });
         return;
       }
     };
     const requestAnswer = async () => {
-      const fork=await postFork();
-      const created = fork??await postLiveOffer(
-        this.opts.fetch ?? fetch,
-        this.opts.apiKey,
-        JSON.stringify({
-          session: {
-            model: OPENAI_LIVE_MODEL,
-            ...(effectiveSpeechEagerness ? { speech_eagerness: effectiveSpeechEagerness } : {}),
-            wake_policy: { type: "speech", vad_threshold: 0.5 },
-            idle_timeout_s: 12,
-            instructions,
-            audio: { output: { voice: formatOpenAiLiveVoice(input.persona.voice) } },
-            delegation: { type: "client" },
-            input: sessionInput,
-            ...(recordCall ? { store: true } : {}),
-          },
-          transport: {
-            type: "webrtc",
-            sdp: input.sdp,
-            ...(input.dcid !== undefined ? { dcid: input.dcid } : {}),
-          },
-        }),
-        signal,
-        this.timing.answerDrainMs,
-      );
+      const fork = input.forkFrom ? await postFork() : undefined;
+      if (!fork) signal.throwIfAborted();
+      const created =
+        fork ??
+        (await postLiveOffer(
+          this.opts.fetch ?? fetch,
+          this.opts.apiKey,
+          JSON.stringify({
+            session: {
+              model: OPENAI_LIVE_MODEL,
+              ...(effectiveSpeechEagerness ? { speech_eagerness: effectiveSpeechEagerness } : {}),
+              wake_policy: { type: "speech", vad_threshold: 0.5 },
+              idle_timeout_s: 12,
+              instructions,
+              audio: { output: { voice: formatOpenAiLiveVoice(input.persona.voice) } },
+              delegation: { type: "client" },
+              input: sessionInput,
+              ...(recordCall ? { store: true } : {}),
+            },
+            transport: {
+              type: "webrtc",
+              sdp: input.sdp,
+              ...(input.dcid !== undefined ? { dcid: input.dcid } : {}),
+            },
+          }),
+          signal,
+          this.timing.answerDrainMs,
+        ));
       const id = created.session?.id;
       if (typeof id !== "string" || !idPattern.test(id))
         throw new Error("Live session creation returned no session or answer");
@@ -1896,7 +1939,7 @@ export class OpenAiLiveGateway {
         else void this.closeProviderSession(id).catch((error) => this.opts.onError?.(error));
       }
       signal.throwIfAborted();
-      if(fork?.invalidConfig)throw new Error("Unexpected fork model or storage settings");
+      if (fork?.invalidConfig) throw new Error("Unexpected fork model or storage settings");
       const answerSdp = created.transport?.sdp;
       if (typeof answerSdp !== "string" || !answerSdp.startsWith("v=0"))
         throw new Error("Live session creation returned no session or answer");
@@ -1914,7 +1957,10 @@ export class OpenAiLiveGateway {
         voiceSessionId: input.voiceSessionId,
         providerSessionId,
         startedAt: Math.max(Date.now(), (swapFrom?.startedAt ?? 0) + 1),
-        ...(recordCall && !swapMode && effectiveSessionChannel==="standard" && input.onStored && {onStored:input.onStored}),
+        ...(recordCall &&
+          !swapMode &&
+          effectiveSessionChannel === "standard" &&
+          input.onStored && { onStored: input.onStored }),
         sessionChannel: effectiveSessionChannel,
         ...(effectiveSpeechEagerness ? { speechEagerness: effectiveSpeechEagerness } : {}),
         recordCall,
@@ -2087,13 +2133,43 @@ export class OpenAiLiveGateway {
           replacedProviderSessionId: swapFrom.providerSessionId,
         };
       }
+      if (forkedFrom) {
+        // A fork inherits the old instructions and input; its POST does not accept
+        // a replacement briefing. Do not advertise fresh coverage until every part
+        // actually reached the child. Never replay the parent greeting on recovery.
+        const refresh = [
+          "Current call snapshot. This replaces previous time-sensitive context, including earlier reminders, calendar and tasks. Do not assume older items still apply.",
+          input.forkFrom?.briefing ?? instructions,
+          effectiveTasks?.length
+            ? JSON.stringify(effectiveTasks.map(snapshotTaskSummary))
+            : undefined,
+          deviceNote,
+          dialogue.length ? JSON.stringify({ recentDialogue: dialogue }) : undefined,
+          input.isMediaReconnect || reconnected ? prompts.reconnectGreeting : input.greetingHint,
+        ]
+          .filter(Boolean)
+          .join("\n\n");
+        for (const chunk of splitText(refresh, MAX_APPEND_CHARS)) {
+          signal.throwIfAborted();
+          if (
+            input.forkFrom?.isCurrent?.() === false ||
+            call.closed ||
+            call.providerEnded ||
+            (call.socket?.readyState !== undefined && call.socket.readyState !== 1) ||
+            !this.append(call, "thinking", undefined, chunk, true) ||
+            !call.connected ||
+            (call.socket?.readyState !== undefined && call.socket.readyState !== 1)
+          )
+            throw new Error("Live fork failed to refresh current context");
+        }
+      }
       this.calls.set(input.voiceSessionId, call);
-      if(forkedFrom){
+      if (forkedFrom) {
         call.ordinary?.privateContext();
-        this.diagnose(call,"call.forked",{providerSessionId});
+        this.diagnose(call, "call.forked", { providerSessionId });
       }
       this.diagnose(call, "call.ready", { providerSessionId });
-      return { answerSdp, providerSessionId,...(forkedFrom && {forkedFrom}) };
+      return { answerSdp, providerSessionId, ...(forkedFrom && { forkedFrom }) };
     } catch (error) {
       this.diagnose(input, "call.failed", { error });
       abandoned = true;
@@ -6202,6 +6278,8 @@ export class OpenAiLiveGateway {
    * something else. It is silent and is used only if the conversation goes there.
    */
   addBackground(input: {
+    /** Context pointers must decay with the conversation, not become standing instructions. */
+    volatile?: boolean;
     /** Fired after the final queued part actually reaches the socket. */
     onSent?: () => void;
     voiceSessionId: string;
@@ -6218,7 +6296,10 @@ export class OpenAiLiveGateway {
     if (!call || call.closed || call.providerSessionId !== input.providerSessionId) return;
     const brief = trimmed(input.brief);
     if (!brief) return;
-    if (input.trust !== "owner_memory") call.ordinary?.privateContext();
+    if (input.trust !== "owner_memory") {
+      delete call.onStored;
+      call.ordinary?.privateContext();
+    }
     // Bound each complete, independently fenced append. Queue every part for
     // this same call so a broken socket never drops the end of a finding.
     const prompts = openAiPrompts(call.locale);
@@ -6230,6 +6311,7 @@ export class OpenAiLiveGateway {
     for (const [index, part] of parts.entries()) {
       call.background.push({
         content: header + part + end,
+        ...(input.volatile && { volatile: true, redactDiagnostic: true }),
         preserveCapture,
         ...(index === parts.length - 1 && input.onSent && { onSent: input.onSent }),
       });
@@ -6278,7 +6360,9 @@ export class OpenAiLiveGateway {
    * it waits while she is speaking; what the sideband cannot take waits for the next chance.
    */
   private flushBackground(call: ActiveCall): void {
-    if (call.open.assistant || call.analysis) return;
+    clearTimeout(call.backgroundTimer);
+    call.backgroundTimer = undefined;
+    if (call.closed || call.open.assistant || call.analysis) return;
     while (call.background.length > 0) {
       const next = call.background[0]!;
       const content =
@@ -6287,10 +6371,19 @@ export class OpenAiLiveGateway {
         typeof next === "object" && next !== null && next.redactDiagnostic === true;
       const preserveCapture =
         typeof next === "object" && next !== null && next.preserveCapture === true;
+      const volatile = typeof next === "object" && next.volatile;
+      if (volatile && call.ackDueUntil && call.ackDueUntil > Date.now()) {
+        call.backgroundTimer = setTimeout(
+          () => this.flushBackground(call),
+          call.ackDueUntil - Date.now(),
+        );
+        call.backgroundTimer.unref?.();
+        return;
+      }
       if (
         !this.append(
           call,
-          "instructions",
+          volatile ? "thinking" : "instructions",
           undefined,
           content,
           redactDiagnostic,
@@ -7492,7 +7585,7 @@ export class OpenAiLiveGateway {
       return false;
     }
     if (
-      kind !== "instructions" ||
+      (kind !== "instructions" && !(kind === "thinking" && preserveCapture)) ||
       (!preserveCapture &&
         !content.startsWith(openAiPrompts(call.locale).registerPrefix) &&
         !content.startsWith(openAiPrompts(call.locale).capabilitiesPrefix))
@@ -7860,6 +7953,7 @@ export class OpenAiLiveGateway {
       call.orphan?.timer,
       call.work?.timer,
       call.idleNudgeTimer,
+      call.backgroundTimer,
       call.watchTimer,
     ])
       if (timer) clearTimeout(timer);
@@ -7900,6 +7994,7 @@ export class OpenAiLiveGateway {
       call.orphan?.timer,
       call.work?.timer,
       call.idleNudgeTimer,
+      call.backgroundTimer,
       call.watchTimer,
     ])
       if (timer) clearTimeout(timer);
@@ -8081,6 +8176,7 @@ export class OpenAiLiveGateway {
       call.orphan?.timer,
       call.work?.timer,
       call.idleNudgeTimer,
+      call.backgroundTimer,
       call.watchTimer,
     ]) {
       if (timer) clearTimeout(timer);
@@ -8130,6 +8226,7 @@ export class OpenAiLiveGateway {
       call.orphan?.timer,
       call.work?.timer,
       call.idleNudgeTimer,
+      call.backgroundTimer,
       call.watchTimer,
     ])
       if (timer) clearTimeout(timer);
@@ -8170,15 +8267,19 @@ export class OpenAiLiveGateway {
           await response.body?.cancel().catch(() => {});
           continue;
         }
-        const wav=new Uint8Array(await response.arrayBuffer());
+        const wav = new Uint8Array(await response.arrayBuffer());
         this.opts.onRecording?.({
           voiceSessionId: call.voiceSessionId,
           providerSessionId: call.providerSessionId,
           startedAt: call.startedAt,
           wav,
         });
-        if(wav.length && !call.analysis) {
-          try{call.onStored?.(call.providerSessionId)}catch(error){this.opts.onError?.(error)}
+        if (wav.length && !call.analysis) {
+          try {
+            call.onStored?.(call.providerSessionId);
+          } catch (error) {
+            this.opts.onError?.(error);
+          }
         }
         return;
       } catch (error) {

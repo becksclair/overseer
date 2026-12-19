@@ -554,8 +554,8 @@ export type OperatorRuntimeOptions = Omit<
   listLearnedProcedures?: () => readonly string[];
   /** Enable/disable the owner startup context briefing and episodic memory (defaults to true). */
   liveContextEnabled?: boolean;
-  liveForksEnabled?:boolean;
-  selftestForkFrom?:string;
+  liveForksEnabled?: boolean;
+  selftestForkFrom?: string;
   /** Optional synthetic dev/selftest fixture backing the owner startup briefing and mid-call recall. */
   liveContextFixture?: LiveContextFixture;
   /** Override pre-connect async source race budget in milliseconds (default 750ms). */
@@ -603,8 +603,13 @@ export type OperatorRuntimeOptions = Omit<
     ): Promise<boolean>;
     setCausalObserver?: (observer?: CausalObserver) => void;
     createCall(input: {
-      forkFrom?:{providerSessionId:string;required:boolean};
-      onStored?:(providerSessionId:string)=>void;
+      forkFrom?: {
+        providerSessionId: string;
+        required: boolean;
+        briefing?: string;
+        isCurrent?: () => boolean;
+      };
+      onStored?: (providerSessionId: string) => void;
       voiceSessionId: string;
       isMediaReconnect?: boolean;
       supportsAnalysisSwap?: boolean;
@@ -637,7 +642,7 @@ export type OperatorRuntimeOptions = Omit<
       answerSdp: string;
       providerSessionId: string;
       replacedProviderSessionId?: string;
-      forkedFrom?:string;
+      forkedFrom?: string;
     }>;
     attachInstantConnectCall?(input: {
       voiceSessionId: string;
@@ -712,6 +717,7 @@ export type OperatorRuntimeOptions = Omit<
     ): boolean;
     /** Silent background for the voice model; see `prepare_context`. */
     addBackground?(input: {
+      volatile?: boolean;
       onSent?: () => void;
       voiceSessionId: string;
       providerSessionId: string;
@@ -1554,8 +1560,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     }
   };
   type OpenAiConnection = {
-    forkParent?:string;
-    closedAtMs?:number;
+    forkParent?: string;
+    closedAtMs?: number;
     callDevice?: CallDevice;
     connectionEpoch: number;
     providerSessionId: string;
@@ -1827,7 +1833,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       }, Date.now)
     : undefined;
   const callEpisodes = new CallEpisodeStore(ledger.database);
-  const forkRegistry=options.liveForksEnabled && options.openAiRealtime?.recordCallsEnabled?new LiveForkRegistry(ledger):undefined;
+  const forkRegistry =
+    options.liveForksEnabled && options.openAiRealtime?.recordCallsEnabled
+      ? new LiveForkRegistry(ledger)
+      : undefined;
   const sharedSessionPlans = options.sessionPlans ?? new SessionPlanStore(ledger.database);
   const episodeRefinerAbort = new AbortController();
   const pendingEpisodeRefines = new Set<Promise<void>>();
@@ -1862,15 +1871,15 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       : {}),
   });
 
-  const saveIndexedEpisode = (episode: CallEpisodeSummary, connection:OpenAiConnection) => {
+  const saveIndexedEpisode = (episode: CallEpisodeSummary, connection: OpenAiConnection) => {
     callEpisodes.save(episode);
     // An indexing failure must not discard the episode or block hangup. Fork eligibility
     // needs separate provider storage/finalization evidence, not just a provider ID.
     try {
       ledger.contextPointers.upsertPointer({
         parentSessionId: episode.voiceSessionId,
-        kind: connection.forkParent?"live_fork":"episode",
-        ...(connection.forkParent && {parentPointerId:connection.forkParent}),
+        kind: connection.forkParent ? "live_fork" : "episode",
+        ...(connection.forkParent && { parentPointerId: connection.forkParent }),
         refId: episode.episodeId,
         providerSessionId: episode.providerSessionId,
         title: episode.topics.join(", ") || episode.endedAt,
@@ -3356,7 +3365,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       ? (currentRegister ?? connection.lastKnownRegister)
       : undefined;
     connection.state = "closed";
-    connection.closedAtMs=Date.now();
+    connection.closedAtMs = Date.now();
     desktopAccess?.endCall(sessionId, connection.connectionEpoch);
     connection.screen?.finish();
     delete connection.surroundings;
@@ -6589,7 +6598,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           : undefined,
       createOpenAiCall: options.openAiRealtime
         ? async ({
-            sessionId,forkPointerId,
+            sessionId,
+            forkPointerId,
             connectionEpoch,
             sdp,
             dcid,
@@ -6872,25 +6882,90 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   ...(swapGeneration !== undefined ? { swapGeneration } : {}),
                 });
               }
-              const gateway=options.openAiRealtime!;
-              const evalSource=options.selftestForkFrom;
-              const standardOwner=isOwnerSession && resolvedSessionChannel==="standard" && !analysisSwap && recordCalls!==false && gateway.recordCallsEnabled===true;
-              if(evalSource && !standardOwner)throw new Error("Fork evaluation requires a recorded standard owner call");
-              const canStore=standardOwner && !evalSource && !privateStartup && !initialContext.tasks.length && !!effectiveToolContext && canPeekContext(sessionId);
-              const forkRevision=canStore ?forkRegistry?.revision(sessionId,[
-                OPENAI_LIVE_MODEL,persona.id,persona.raw.live,personaContracts(personaLanguage(persona)),settings.desired,
-                effectiveToolContext.ownerId,desktopAccess?.mode(effectiveToolContext),callDevice,
-              ]):undefined;
-              const source=forkRevision?forkRegistry?.select(sessionId,forkRevision,{pointerId:forkPointerId,previousProviderId:existingConn?.providerSessionId}):undefined;
-              if(forkPointerId && !source)throw new Error("This topic checkpoint is unavailable or incompatible");
-              const forkFrom=evalSource?{providerSessionId:evalSource,required:true}:source?{providerSessionId:source.providerSessionId,required:!!forkPointerId}:undefined;
+              const gateway = options.openAiRealtime!;
+              const evalSource = options.selftestForkFrom;
+              const standardOwner =
+                isOwnerSession &&
+                resolvedSessionChannel === "standard" &&
+                !analysisSwap &&
+                recordCalls !== false &&
+                gateway.recordCallsEnabled === true;
+              if (evalSource && !standardOwner)
+                throw new Error("Fork evaluation requires a recorded standard owner call");
+              const canStore =
+                standardOwner &&
+                !evalSource &&
+                !privateStartup &&
+                !initialContext.tasks.length &&
+                !!effectiveToolContext &&
+                canPeekContext(sessionId);
+              const forkRevision = canStore
+                ? forkRegistry?.revision(sessionId, [
+                    OPENAI_LIVE_MODEL,
+                    persona.id,
+                    persona.raw.live,
+                    personaContracts(personaLanguage(persona)),
+                    settings.desired,
+                    effectiveToolContext.ownerId,
+                    desktopAccess?.mode(effectiveToolContext),
+                    callDevice,
+                  ])
+                : undefined;
+              const source = forkRevision
+                ? forkRegistry?.select(sessionId, forkRevision, {
+                    pointerId: forkPointerId,
+                    previousProviderId: existingConn?.providerSessionId,
+                  })
+                : undefined;
+              if (forkPointerId && !source)
+                throw new Error("This topic checkpoint is unavailable or incompatible");
+              const forkFrom = evalSource
+                ? { providerSessionId: evalSource, required: true }
+                : source
+                  ? { providerSessionId: source.providerSessionId, required: !!forkPointerId }
+                  : undefined;
               const call = await gateway.createCall({
-                ...(forkFrom && {forkFrom}),
-                ...(forkRevision && forkRegistry && {onStored:(providerId:string)=>{
-                  if(closing || !connection || connection.state!=="closed" || connection.privateStartup || !connection.closedAtMs ||
-                    connection.providerSessionId!==providerId || !canPeekContext(sessionId))return;
-                  forkRegistry.stored(sessionId,providerId,forkRevision,call.forkedFrom?(source?.depth??0)+1:0,connection.closedAtMs);
-                }}),
+                ...(forkFrom && {
+                  forkFrom: {
+                    ...forkFrom,
+                    briefing: effectiveOwnerBriefingBlock ?? "",
+                    isCurrent: () => {
+                      const active = ledger.operatorGeneration(sessionId);
+                      return (
+                        !closing &&
+                        !creation.ended &&
+                        sessionTrustTier(sessionId) === "owner" &&
+                        active?.threadGeneration === binding.threadGeneration &&
+                        active.contextEpoch === binding.contextEpoch &&
+                        latestSessionOwnerEventId(ledger.database, sessionId) ===
+                          effectiveOwnerEventId &&
+                        (!effectiveToolContext || service.ownsOpenAiCall(effectiveToolContext))
+                      );
+                    },
+                  },
+                }),
+                ...(forkRevision &&
+                  forkRegistry && {
+                    onStored: (providerId: string) => {
+                      if (
+                        closing ||
+                        !connection ||
+                        connection.state !== "closed" ||
+                        connection.privateStartup ||
+                        !connection.closedAtMs ||
+                        connection.providerSessionId !== providerId ||
+                        !canPeekContext(sessionId)
+                      )
+                        return;
+                      forkRegistry.stored(
+                        sessionId,
+                        providerId,
+                        forkRevision,
+                        call.forkedFrom ? (source?.depth ?? 0) + 1 : 0,
+                        connection.closedAtMs,
+                      );
+                    },
+                  }),
                 ...(capture &&
                   effectiveToolContext && {
                     onOrdinaryDialogue({ providerSessionId, userStartMs, assistantStartMs }) {
@@ -6929,8 +7004,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 ...(supportsAnalysisSwap || analysisSwap ? { supportsAnalysisSwap: true } : {}),
                 ...(analysisSwap ? { analysisSwap } : {}),
                 ...(swapGeneration !== undefined ? { swapGeneration } : {}),
-                ...(!analysisSwap && (intent || openAiConnections.get(sessionId)?.voiceCallId)
-                  ? { isMediaReconnect: intent?.recovering === true }
+                ...(!analysisSwap &&
+                (intent ||
+                  recoveringMediaConnection ||
+                  openAiConnections.get(sessionId)?.voiceCallId)
+                  ? { isMediaReconnect: intent?.recovering === true || !!recoveringMediaConnection }
                   : {}),
                 ...(dcid !== undefined ? { dcid } : {}),
                 settings: settings.desired,
@@ -7067,7 +7145,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                       voiceCallId,
                       owner: ledger.sessionOwner(sessionId),
                       state: "ready",
-                      ...(call.forkedFrom && source?.pointerId ?{forkParent:source.pointerId}:recoveringMediaConnection?.forkParent?{forkParent:recoveringMediaConnection.forkParent}:{}),
+                      ...(call.forkedFrom && source?.pointerId
+                        ? { forkParent: source.pointerId }
+                        : recoveringMediaConnection?.forkParent
+                          ? { forkParent: recoveringMediaConnection.forkParent }
+                          : {}),
                       startedAtIso:
                         recoveringMediaConnection?.startedAtIso ?? new Date().toISOString(),
                       briefedFingerprints: mergedBriefedFingerprints,
@@ -8882,6 +8964,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           voiceSessionId: call.voiceSessionId,
           providerSessionId: call.providerSessionId,
           brief,
+          volatile: true,
           trust: index.hasUntrusted ? "untrusted" : "owner_memory",
         });
       connection.pointerSnapshot = index.snapshot;
@@ -8924,6 +9007,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         voiceSessionId: call.voiceSessionId,
         providerSessionId: call.providerSessionId,
         brief: peek.thinkingAppendText,
+        volatile: true,
         trust: peek.preserveCapture ? "owner_memory" : "untrusted",
       });
       (connection.deliveredPeeks ??= new Set()).add(key);
