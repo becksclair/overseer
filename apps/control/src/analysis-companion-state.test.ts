@@ -82,6 +82,71 @@ const sampleContext: AnalysisContextAtTurnRecord = {
 };
 
 describe("AnalysisCompanionStateManager", () => {
+  test("only one action can claim an observed decision from the current owning snapshot", async () => {
+    let present = true;
+    const manager = new AnalysisCompanionStateManager({
+      providers: {
+        listTurns: () => [sampleSummary],
+        getTurn: () =>
+          present
+            ? { ...sampleTurn, decisions: [{ ...sampleTurn.decisions[0]!, decisionId: "d" }] }
+            : null,
+      },
+    });
+    const enter = () => manager.enter("s", { analysisEpoch: 1, connectionEpoch: 3 });
+    await enter();
+    const request = {
+      type: "analysis-mode.action" as const,
+      requestId: "req",
+      sessionId: "s",
+      connectionEpoch: 3,
+      analysisEpoch: 1,
+      turnId: sampleTurn.turnId,
+      revision: 1,
+      action: { kind: "simulate_policy" as const, decisionId: "d", threshold: 0.8 },
+    };
+    const seen: string[] = [];
+    const run = () => {
+      seen.push("accepted");
+      return { ok: true as const };
+    };
+    for (const patch of [
+      { sessionId: "other" },
+      { connectionEpoch: 4 },
+      { analysisEpoch: 2 },
+      { revision: 2 },
+      { turnId: "other" },
+      { action: { ...request.action, decisionId: "missing" } },
+    ]) {
+      expect((await manager.runAction({ ...request, ...patch }, run)).ok).toBeFalse();
+    }
+    present = false;
+    expect((await manager.runAction(request, run)).ok).toBeFalse();
+    present = true;
+    expect(seen).toEqual([]);
+    const results = await Promise.all([
+      manager.runAction(request, run),
+      manager.runAction(request, run),
+    ]);
+    expect(results.filter((r) => r.ok)).toHaveLength(1);
+    expect(seen).toEqual(["accepted"]);
+    expect((await manager.runAction(request, run)).ok).toBeFalse();
+    await manager.refresh("s");
+    const started = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    const pending = manager.runAction({ ...request, revision: 2 }, async (isCurrent) => {
+      started.resolve();
+      await finish.promise;
+      if (isCurrent()) return run();
+      return { ok: false, reason: "stale" };
+    });
+    await started.promise;
+    manager.exit("s");
+    await enter();
+    finish.resolve();
+    expect((await pending).ok).toBeFalse();
+    expect(seen).toEqual(["accepted"]);
+  });
   test("enters, auto-selects latest turn, synchronizes user and assistant selections, resets assistant source on refresh, and fences epochs/owners", async () => {
     const manager = new AnalysisCompanionStateManager({
       providers: {

@@ -1,6 +1,7 @@
 import {
   analysisCompanionControlMessageSchema,
   emptyAnalysisCompanionLiveSnapshot,
+  type AnalysisActionClientMessage,
   type AnalysisCompanionControlMessage,
   type AnalysisCompanionLiveSnapshot,
   type AnalysisCompanionView,
@@ -69,7 +70,11 @@ export type AnalysisCompanionSelectResult =
   | { ok: true; message: AnalysisCompanionControlMessage }
   | { ok: false; code: AnalysisCompanionRejectCode; reason: string };
 
+type ActionResult = { ok: true } | { ok: false; reason: string };
+
 type ActiveCompanionEntry = {
+  actionInFlight?: boolean;
+  completedActionRevision?: number;
   selectionExpired?: boolean;
   generation: number;
   sessionId: string;
@@ -190,6 +195,53 @@ export class AnalysisCompanionStateManager {
 
     entry.selectedTurnId = timeline.at(-1)?.turnId ?? null;
     return this.#buildMessage(entry, 1, timeline);
+  }
+
+  /** Owner authentication is performed on the socket. Bind its action to the evidence shown. */
+  async runAction(
+    request: AnalysisActionClientMessage,
+    perform: (isCurrent: () => boolean) => ActionResult | Promise<ActionResult>,
+  ): Promise<ActionResult> {
+    const { sessionId, analysisEpoch, connectionEpoch, revision, turnId, action } = request;
+    const entry = this.#sessions.get(sessionId);
+    const stale = {
+      ok: false as const,
+      reason: "This view has changed. Check the current turn and try again.",
+    };
+    if (
+      !entry ||
+      entry.analysisEpoch !== analysisEpoch ||
+      entry.connectionEpoch !== connectionEpoch ||
+      entry.selectedTurnId !== turnId ||
+      entry.revision !== revision ||
+      entry.completedActionRevision === revision ||
+      entry.actionInFlight
+    )
+      return stale;
+    const isCurrent = () => this.#isCurrentEntry(entry, revision);
+    entry.actionInFlight = true;
+    try {
+      if (action.kind !== "discard") {
+        if (!turnId || entry.selectionExpired) return stale;
+        const turn = await this.#providers.getTurn(sessionId, turnId);
+        if (!isCurrent() || turn?.turnId !== turnId) return stale;
+        if (
+          action.kind !== "pin" &&
+          !turn.decisions.some(
+            (decision) =>
+              decision.decisionId === action.decisionId &&
+              decision.provenance === "observed" &&
+              typeof decision.confidence === "number",
+          )
+        )
+          return { ok: false, reason: "No recorded score for this decision." };
+      }
+      const result = await perform(isCurrent);
+      if (result.ok) entry.completedActionRevision = revision;
+      return result;
+    } finally {
+      entry.actionInFlight = false;
+    }
   }
 
   async selectFromClient(
