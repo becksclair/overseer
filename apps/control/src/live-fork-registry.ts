@@ -60,6 +60,20 @@ export class LiveForkRegistry {
         DEFAULT_DROP_RECOVERY_MAX_CHAIN_DEPTH,
       );
   }
+  // Routing hint only. A fork still requires a matching revision and current owner at POST.
+  recent(sessionId: string, providerId: string, now = Date.now()) {
+    return !!this.ledger.database
+      .query(
+        "SELECT 1 FROM live_fork_checkpoints WHERE session_id=? AND provider_id=? AND closed_ms BETWEEN ? AND ? AND depth<?",
+      )
+      .get(
+        sessionId,
+        providerId,
+        now - DEFAULT_DROP_RECOVERY_MAX_AGE_MS,
+        now,
+        DEFAULT_DROP_RECOVERY_MAX_CHAIN_DEPTH,
+      );
+  }
   select(
     sessionId: string,
     revision: string,

@@ -4394,7 +4394,7 @@ async function startMedia(
   );
   signal.throwIfAborted();
   // An already-created idle offer cannot be converted into a stored-session fork.
-  if (forkPointerId) desktopPrewarmer.invalidate();
+  if (forkPointerId || identity.preferRecordedCallback) desktopPrewarmer.invalidate();
   const warmCheck = desktopPrewarmer.takeReady(currentSessionId, dcid);
   let fallbackReason: string | undefined = warmCheck.ready
     ? undefined

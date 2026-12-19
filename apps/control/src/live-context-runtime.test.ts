@@ -49,7 +49,14 @@ class IdleOperatorManager implements OperatorManagerContract {
 }
 
 async function openSocket(port: number, init: Record<string, unknown>) {
-  const ws = new WebSocket(`ws://127.0.0.1:${port}/v1/control`);
+  const Socket = WebSocket as unknown as new (
+    url: string,
+    options?: Bun.WebSocketOptions,
+  ) => WebSocket;
+  const ws = new Socket(
+    `ws://127.0.0.1:${port}/v1/control`,
+    typeof init.clientId === "string" ? { headers: { "X-Client-Id": init.clientId } } : undefined,
+  );
   const queue: Record<string, unknown>[] = [];
   const waiters: Array<(msg: Record<string, unknown>) => void> = [];
   ws.addEventListener("message", (event) => {
@@ -76,6 +83,7 @@ async function openSocket(port: number, init: Record<string, unknown>) {
     }
   }
   return {
+    preferRecordedCallback: session.preferRecordedCallback,
     epoch: session.connectionEpoch as number,
     close: () => ws.close(),
   };
@@ -1020,12 +1028,13 @@ test("only finalized recorded owner calls fork, with a child pointer back to the
     },
   });
   const sessionId = "sess-fork-wire";
-  const socket = await openSocket(runtime.port!, {
-    type: "start",
+  const desktop = {
     sessionId,
     provider: "openai",
     owner: "desktop",
-  });
+    clientId: "desktop-recorded-test",
+  };
+  let socket = await openSocket(runtime.port!, { type: "start", ...desktop });
   const call = async (method: string, extra: object = {}) => {
     const res = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
       method,
@@ -1069,6 +1078,9 @@ test("only finalized recorded owner calls fork, with a child pointer back to the
       await Bun.sleep(5);
     const parent = ledger.contextPointers.getByProviderSessionId("parent")!;
     expect(parent.forkable).toBe(true);
+    socket.close();
+    socket = await openSocket(runtime.port!, { ...desktop, type: "resume", afterSequence: 0 });
+    expect(socket.preferRecordedCallback).toBe(true);
     expect(JSON.stringify(requests[0])).toContain("PARENT_CITRUS");
     reminders[0]!.title = "CHILD_TANGERINE";
     sent.length = 0;

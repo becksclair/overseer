@@ -2679,6 +2679,7 @@ export const owningClientSessionSchema = z
     persona: personaSummarySchema,
     livePersona: livePersonaConfigurationSchema,
     openaiDataChannelId: z.literal(OPENAI_WEBRTC_DATA_CHANNEL_ID).optional(),
+    preferRecordedCallback: z.literal(true).optional(),
   })
   .strict();
 

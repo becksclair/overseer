@@ -2221,6 +2221,7 @@ export class OpenAiLiveGateway {
      * and the exact `[overseer-ticket-binding:<token>]` marker.
      */
     expectedBindingToken?: string;
+    onStored?: (providerSessionId: string) => void;
     /**
      * Private persona instructions withheld from idle pre-warmed tickets, pushed via
      * `session.instructions.append` FIRST immediately after binding verification succeeds.
@@ -2352,6 +2353,10 @@ export class OpenAiLiveGateway {
         sessionChannel: effectiveSessionChannel,
         ...(effectiveSpeechEagerness ? { speechEagerness: effectiveSpeechEagerness } : {}),
         recordCall,
+        ...(recordCall &&
+          effectiveSessionChannel === "standard" &&
+          input.expectedBindingToken &&
+          input.onStored && { onStored: input.onStored }),
         locale,
         assistantName: input.persona.assistantName,
         callDevice: effectiveCallDevice,

@@ -655,6 +655,7 @@ export type OperatorRuntimeOptions = Omit<
       voiceSessionId: string;
       providerSessionId: string;
       expectedBindingToken?: string;
+      onStored?: (providerSessionId: string) => void;
       deferredPersonaInstructions?: string;
       sessionChannel?: SessionChannel;
       speechEagerness?: OpenAiSpeechEagerness;
@@ -2515,6 +2516,43 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       generation &&
       !options.isSessionExcludedFromHindsight?.(sessionId, generation.threadGeneration),
     );
+  };
+  // Warm and direct sources share the same identity/configuration boundary.
+  const forkConfigRevision = (
+    sessionId: string,
+    persona: ReturnType<Ledger["personaSnapshot"]>,
+    settings: VoiceSettings,
+    owner: NonNullable<OpenAiCallRequest["toolContext"]>,
+    device?: CallDevice,
+  ) =>
+    forkRegistry?.revision(sessionId, [
+      OPENAI_LIVE_MODEL,
+      persona.id,
+      persona.raw.live,
+      personaContracts(personaLanguage(persona)),
+      settings,
+      owner.ownerId,
+      desktopAccess?.mode(owner),
+      device,
+    ]);
+  const recordCheckpoint = (
+    sessionId: string,
+    id: string,
+    connection: OpenAiConnection | undefined,
+    revision: string,
+    depth: number,
+  ) => {
+    if (
+      closing ||
+      !connection ||
+      connection.state !== "closed" ||
+      !connection.closedAtMs ||
+      connection.privateStartup ||
+      connection.providerSessionId !== id ||
+      !canPeekContext(sessionId)
+    )
+      return;
+    forkRegistry?.stored(sessionId, id, revision, depth, connection.closedAtMs);
   };
   const weatherByLocality = new Map<string, WeatherBrief>();
   const recentWeather = (fix: CallLocality) => {
@@ -5501,6 +5539,17 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         }),
       canPeekContext,
       recordedTopics: forkRegistry ? (id) => forkRegistry.topics(id) : undefined,
+      preferRecordedCallback: (id, clientId) => {
+        const previous = openAiConnections.get(id);
+        return !!(
+          forkRegistry &&
+          previous?.state === "closed" &&
+          previous.toolContext?.ownerId === clientId &&
+          !previous.privateStartup &&
+          canPeekContext(id) &&
+          forkRegistry.recent(id, previous.providerSessionId)
+        );
+      },
       ...(t3Inspector && { pointerInspector: t3Inspector }),
       isPhoneCallSession: (sessionId) => isPhoneCallSessionId(sessionId),
       sessionTrustTier: (sessionId) => sessionTrustTier(sessionId),
@@ -6413,6 +6462,19 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 let effectiveOwnerBriefingCovers: readonly OwnerBriefingArea[] | undefined;
                 let privateStartup = false;
                 let connection: OpenAiConnection;
+                const warmRevision =
+                  recordCall &&
+                  toolContext &&
+                  !initialContext.tasks.length &&
+                  canPeekContext(sessionId)
+                    ? forkConfigRevision(
+                        sessionId,
+                        persona,
+                        settings.desired,
+                        toolContext,
+                        callDevice,
+                      )
+                    : undefined;
                 let attached: {
                   providerSessionId: string;
                   sidebandUrl: string;
@@ -6531,6 +6593,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                     voiceSessionId: sessionId,
                     providerSessionId,
                     expectedBindingToken: warmMeta.bindingToken,
+                    ...(warmRevision &&
+                      forkRegistry && {
+                        onStored: (id: string) =>
+                          recordCheckpoint(sessionId, id, connection, warmRevision, 0),
+                      }),
                     deferredPersonaInstructions: persona.raw.live,
                     sessionChannel: "standard",
                     ...(settings.desired.realtime.speech_eagerness
@@ -7009,16 +7076,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 !!effectiveToolContext &&
                 canPeekContext(sessionId);
               const forkRevision = canStore
-                ? forkRegistry?.revision(sessionId, [
-                    OPENAI_LIVE_MODEL,
-                    persona.id,
-                    persona.raw.live,
-                    personaContracts(personaLanguage(persona)),
+                ? forkConfigRevision(
+                    sessionId,
+                    persona,
                     settings.desired,
-                    effectiveToolContext.ownerId,
-                    desktopAccess?.mode(effectiveToolContext),
+                    effectiveToolContext,
                     callDevice,
-                  ])
+                  )
                 : undefined;
               const source = forkRevision
                 ? forkRegistry?.select(sessionId, forkRevision, {
@@ -7055,25 +7119,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 }),
                 ...(forkRevision &&
                   forkRegistry && {
-                    onStored: (providerId: string) => {
-                      if (
-                        closing ||
-                        !connection ||
-                        connection.state !== "closed" ||
-                        connection.privateStartup ||
-                        !connection.closedAtMs ||
-                        connection.providerSessionId !== providerId ||
-                        !canPeekContext(sessionId)
-                      )
-                        return;
-                      forkRegistry.stored(
+                    onStored: (id: string) =>
+                      recordCheckpoint(
                         sessionId,
-                        providerId,
+                        id,
+                        connection,
                         forkRevision,
                         call.forkedFrom ? (source?.depth ?? 0) + 1 : 0,
-                        connection.closedAtMs,
-                      );
-                    },
+                      ),
                   }),
                 ...(capture &&
                   effectiveToolContext && {
