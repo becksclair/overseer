@@ -524,6 +524,14 @@ test.each([
   ["view-source scheme", "view-source:https://docs.example.com"],
   ["ftp scheme", "ftp://docs.example.com/file"],
   ["remote UNC file URL", "file://bank.example/share/doc.pdf"],
+  ["four-slash UNC file URL", "file:////bank.example/share/doc.pdf"],
+  ["backslash UNC file URL", "file:///\\bank.example\\share\\doc.pdf"],
+  ["localhost double-slash UNC file URL", "file://localhost//bank.example/share/doc.pdf"],
+  ["empty file URL", "file://"],
+  ["malformed http host with empty label", "https://bank..example/"],
+  ["malformed http host with punctuation", "https://bank.example!foo/"],
+  ["empty chrome URL", "chrome://"],
+  ["empty about URL", "about:"],
 ] as const)(
   "linux observation rejects browser window with %s fail-closed",
   async (_label, browserUrl) => {

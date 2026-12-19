@@ -224,6 +224,11 @@ function matchesDeniedDomain(host: string, deniedDomains: readonly string[]): bo
   return deniedDomains.some((domain) => lower === domain || lower.endsWith(`.${domain}`));
 }
 
+function isValidCanonicalDnsHost(host: string): boolean {
+  if (!host || host.length > 253) return false;
+  return host.split(".").every((label) => DENIED_DOMAIN_LABEL_PATTERN.test(label));
+}
+
 function verifyLinuxBrowserUrl(
   rawUrl: string | null | undefined,
   deniedDomainsPolicy: DeniedDomainsPolicy,
@@ -232,7 +237,7 @@ function verifyLinuxBrowserUrl(
     throw new Error("Selected window unavailable");
   }
   const trimmed = rawUrl?.trim();
-  if (!trimmed) throw new Error("Selected window unavailable");
+  if (!trimmed || /[\p{Cc}\s]/u.test(trimmed)) throw new Error("Selected window unavailable");
   let parsed: URL;
   try {
     parsed = new URL(trimmed);
@@ -241,20 +246,39 @@ function verifyLinuxBrowserUrl(
   }
   if (parsed.protocol === "http:" || parsed.protocol === "https:") {
     const host = parsed.hostname.trim().toLowerCase().replace(/\.+$/, "");
+    const isBracketedIpv6 = host.startsWith("[") && host.endsWith("]");
+    if (!host || (!isBracketedIpv6 && !isValidCanonicalDnsHost(host))) {
+      throw new Error("Selected window unavailable");
+    }
     const deniedDomains = deniedDomainsPolicy.active ? deniedDomainsPolicy.domains : [];
-    if (!host || matchesDeniedDomain(host, deniedDomains)) {
+    if (matchesDeniedDomain(host, deniedDomains)) {
       throw new Error("Selected window unavailable");
     }
     return parsed.href;
   }
   if (parsed.protocol === "file:") {
+    const lower = trimmed.toLowerCase();
     const host = parsed.hostname.toLowerCase();
-    if (host === "" || host === "localhost") {
+    const isLocalFile =
+      (host === "" || host === "localhost") &&
+      (lower.startsWith("file:///") || /^file:\/\/localhost\//i.test(trimmed)) &&
+      !trimmed.includes("\\") &&
+      !parsed.pathname.startsWith("//") &&
+      !/^file:\/\/\/\/+/i.test(trimmed) &&
+      !/^file:\/\/localhost\/\//i.test(trimmed);
+    if (isLocalFile) {
       return parsed.href;
     }
     throw new Error("Selected window unavailable");
   }
+  if (parsed.protocol === "about:") {
+    if (!parsed.pathname) throw new Error("Selected window unavailable");
+    return parsed.href;
+  }
   if (ALLOWED_INTERNAL_BROWSER_SCHEMES.has(parsed.protocol)) {
+    if (!trimmed.toLowerCase().startsWith(`${parsed.protocol}//`) || !parsed.hostname) {
+      throw new Error("Selected window unavailable");
+    }
     return parsed.href;
   }
   throw new Error("Selected window unavailable");
