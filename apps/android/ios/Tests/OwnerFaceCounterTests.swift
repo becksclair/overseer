@@ -36,17 +36,15 @@ private func testOwnerFaceCounterIdleAndCanonicalBoxes() {
   // 1. Zero faces -> completely idle (returns nil).
   check(OwnerFaceCounter.evaluate(boxes: [], atMs: 100) == nil, "0 faces emits nothing")
 
-  // 2. One face -> completely idle (returns nil).
   let oneFace = [OwnerFaceCounter.NormalizedBox(x: 0.2, y: 0.2, width: 0.3, height: 0.4)]
-  check(OwnerFaceCounter.evaluate(boxes: oneFace, atMs: 200) == nil, "1 face emits nothing")
+  check(OwnerFaceCounter.evaluate(boxes: oneFace, atMs: 200)?.boxes == oneFace, "1 face preserved")
 
-  // 3. One valid face + invalid/zero-area faces -> still idle (returns nil).
   let oneValidOneBad = [
     OwnerFaceCounter.NormalizedBox(x: 0.2, y: 0.2, width: 0.3, height: 0.4),
     OwnerFaceCounter.NormalizedBox(x: 0.5, y: 0.5, width: 0.0, height: 0.2),
     OwnerFaceCounter.NormalizedBox(x: .nan, y: 0.1, width: 0.2, height: 0.2),
   ]
-  check(OwnerFaceCounter.evaluate(boxes: oneValidOneBad, atMs: 250) == nil, "invalid boxes ignored")
+  check(OwnerFaceCounter.evaluate(boxes: oneValidOneBad, atMs: 250)?.boxes == oneFace, "invalid boxes ignored")
 
   // 4. Two faces -> emits IdentityHint sorted largest-area first with canonical {xMin,yMin,xMax,yMax}.
   let smallFace = OwnerFaceCounter.NormalizedBox(x: 0.7, y: 0.3, width: 0.15, height: 0.2)
@@ -312,14 +310,41 @@ private func testPerFaceFaultIsolationAndStage2Preservation() {
   check(hint?.cropsRgb112.count == 2, "crops array aligned 1:1 with boxes")
   check(hint?.cropsRgb112[0] == "", "degenerate face emits empty placeholder crop")
   check(hint?.cropsRgb112[1] == fakeCrop.base64EncodedString(), "valid face crop preserved")
+
+  let solo = OwnerFaceCounter.buildAlignedIdentityHint(
+    faces: [(box: boxA, keypoints: validKeypoints)],
+    atMs: 800
+  ) { _ in fakeCrop }
+  check(solo?.faceCount == 1 && solo?.boxes == [boxA], "solo face remains at index zero")
+  check(solo?.cropsRgb112 == [fakeCrop.base64EncodedString()], "solo crop reaches the matcher")
 }
 
 private func testWireIdentityHintPrivacyAllowlist() {
-  // Rejects invalid faceCount (< 2, > 32, Bool) and negative atMs.
+  check(
+    OwnerFaceCounter.sanitizeIdentityHintWirePayload(["faceCount": 0, "ownerFaceIndex": 0]) == nil,
+    "rejects empty frame"
+  )
   check(
     OwnerFaceCounter.sanitizeIdentityHintWirePayload(["faceCount": 1, "atMs": 100]) == nil,
-    "rejects faceCount < 2"
+    "rejects unknown solo face"
   )
+  for invalidIndex in [NSNull(), false, -1, 0.5, 1, "0"] as [Any] {
+    check(
+      OwnerFaceCounter.sanitizeIdentityHintWirePayload([
+        "faceCount": 1, "ownerFaceIndex": invalidIndex, "atMs": 100,
+      ]) == nil,
+      "rejects invalid solo owner index"
+    )
+  }
+  let soloPayload = try? JSONSerialization.jsonObject(with: Data(
+    #"{"faceCount":1,"ownerFaceIndex":0,"atMs":100,"cropsRgb112":["private"],"vector":[1]}"#.utf8
+  )) as? [String: Any]
+  let solo = OwnerFaceCounter.sanitizeIdentityHintWirePayload(soloPayload ?? [:])
+  check(solo?["ownerFaceIndex"] as? Int == 0, "accepts bridged solo owner at index zero")
+  check(Set(solo?.keys.map { $0 } ?? []) == ["faceCount", "ownerFaceIndex", "atMs"], "solo posts are coarse")
+  let group = OwnerFaceCounter.sanitizeIdentityHintWirePayload(["faceCount": 2, "atMs": 100])
+  check(group?["faceCount"] as? Int == 2 && group?["ownerFaceIndex"] == nil, "unknown group retained")
+
   check(
     OwnerFaceCounter.sanitizeIdentityHintWirePayload(["faceCount": 33, "atMs": 100]) == nil,
     "rejects faceCount > 32"

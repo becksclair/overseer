@@ -216,7 +216,7 @@ describe("matchAlignedFaceCropsToOwner", () => {
   const centerBox: OwnerFaceBox = { xMin: 0.4, yMin: 0.2, xMax: 0.6, yMax: 0.65 };
   const rightBox: OwnerFaceBox = { xMin: 0.7, yMin: 0.2, xMax: 0.92, yMax: 0.65 };
 
-  test("stays completely idle with zero embedder calls for 0 or 1 faces", async () => {
+  test("skips empty frames and verifies a solo face directly on every observation", async () => {
     const { embedder, calls } = channelKeyedEmbedder({ 200: [1, 0, 0, 0] });
     const state = createAlignedOwnerMatchState();
 
@@ -231,6 +231,7 @@ describe("matchAlignedFaceCropsToOwner", () => {
     });
     expect(zero).toEqual({ status: "no_face", faceCount: 0, didEmbed: false });
 
+    expect(calls()).toBe(0);
     const one = await matchAlignedFaceCropsToOwner({
       atMs: 200,
       faceCount: 1,
@@ -240,8 +241,24 @@ describe("matchAlignedFaceCropsToOwner", () => {
       embedder,
       state,
     });
-    expect(one).toEqual({ status: "non_owner", faceCount: 1, didEmbed: false });
-    expect(calls()).toBe(0);
+    expect(one).toMatchObject({
+      status: "matched",
+      faceCount: 1,
+      ownerFaceIndex: 0,
+      ownerBox: centerBox,
+      didEmbed: true,
+    });
+    const stranger = await matchAlignedFaceCropsToOwner({
+      atMs: 230,
+      boxes: [centerBox],
+      cropsRgb112: [makeSolidRgb112(10, 0, 0)],
+      embedding: owner,
+      embedder,
+      state,
+    });
+    expect(stranger.status).toBe("non_owner");
+    expect(stranger.ownerFaceIndex).toBeUndefined();
+    expect(calls()).toBe(2);
   });
 
   test("matches enrolled owner among 3 faces and tracks via box IoU between ~2 Hz reverifications", async () => {
@@ -307,6 +324,40 @@ describe("matchAlignedFaceCropsToOwner", () => {
     expect(reverified.ownerFaceIndex).toBe(1);
     expect(reverified.didEmbed).toBe(true);
     expect(calls()).toBe(5);
+  });
+
+  test("a fresh tie or inference failure clears a previous owner at the same position", async () => {
+    const { embedder } = channelKeyedEmbedder({ 200: [1, 0, 0, 0], 10: [0, 1, 0, 0] });
+    const input = {
+      boxes: [leftBox, rightBox],
+      embedding: owner,
+      embedder,
+      state: createAlignedOwnerMatchState(),
+    };
+    const known = makeSolidRgb112(200, 0, 0);
+    const group = [known, makeSolidRgb112(10, 0, 0)];
+    const first = await matchAlignedFaceCropsToOwner({ ...input, atMs: 0, cropsRgb112: group });
+    expect(first.ownerFaceIndex).toBe(0);
+    const tied = await matchAlignedFaceCropsToOwner({
+      ...input,
+      atMs: 500,
+      cropsRgb112: [known, known],
+    });
+    expect(tied.status).toBe("non_owner");
+    const retry = await matchAlignedFaceCropsToOwner({ ...input, atMs: 1000, cropsRgb112: group });
+    expect(retry.ownerFaceIndex).toBe(0);
+    const failed = await matchAlignedFaceCropsToOwner({
+      ...input,
+      atMs: 1500,
+      cropsRgb112: group,
+      embedder: {
+        embed() {
+          throw new Error("Model unavailable");
+        },
+      },
+    });
+    expect(failed.status).toBe("non_owner");
+    expect(failed.ownerFaceIndex).toBeUndefined();
   });
 
   test("never guesses on unknown group (all cosine < 0.42) or close ties within margin", async () => {

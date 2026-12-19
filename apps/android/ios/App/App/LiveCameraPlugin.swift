@@ -13,7 +13,7 @@ final class LiveCameraPlugin: CAPPlugin, CAPBridgedPlugin {
   let identifier = "LiveCameraPlugin"
   let jsName = "LiveCamera"
   let pluginMethods = methods([
-    "availability", "start", "switchFacing", "stop", "postIdentityHint",
+    "availability", "start", "switchFacing", "stop", "loadOwnerProfile", "postIdentityHint",
   ])
 
   weak var audio: CallAudio?
@@ -299,6 +299,30 @@ final class LiveCameraPlugin: CAPPlugin, CAPBridgedPlugin {
       var result: [String: Any] = ["stopped": true]
       if let traceDir { result["traceDir"] = traceDir }
       call.resolve(result)
+    }
+  }
+
+  @objc func loadOwnerProfile(_ call: CAPPluginCall) {
+    Task { @MainActor [weak self] in
+      guard let self, let session = self.activeSession,
+        session.cameraId == call.getString("cameraId")
+      else {
+        call.resolve(["profile": NSNull()])
+        return
+      }
+      let data = await session.loadOwnerProfile()
+      guard self.activeSession === session else {
+        call.resolve(["profile": NSNull()])
+        return
+      }
+      guard let data,
+        let response = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+        let profile = response["profile"], profile is NSNull || profile is [String: Any]
+      else {
+        call.reject("Owner profile unavailable", "UNAVAILABLE")
+        return
+      }
+      call.resolve(["profile": profile])
     }
   }
 

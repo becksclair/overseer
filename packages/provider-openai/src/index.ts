@@ -6931,7 +6931,6 @@ export class OpenAiLiveGateway {
       return true;
     }
     const text = trimmed(note.text);
-    // Multi-face owner-identity hint: silent, transient, never sent during standby or analysis.
     if (
       !text ||
       call.camera !== "on" ||

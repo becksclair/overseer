@@ -29,13 +29,20 @@ describe("ownerFaceLabelFromBox", () => {
 });
 
 describe("buildOwnerIdentityHint", () => {
-  test("stays completely idle for 0 or 1 faces and invalid counts", () => {
+  test("stays idle for no face, an unmatched solo face or invalid counts", () => {
     expect(buildOwnerIdentityHint({ faceCount: 0, atMs: 120 })).toBeNull();
-    expect(
-      buildOwnerIdentityHint({ faceCount: 1, ownerFaceIndex: 0, ownerBox: CENTER_BOX, atMs: 120 }),
-    ).toBeNull();
+    expect(buildOwnerIdentityHint({ faceCount: 1, atMs: 120 })).toBeNull();
+    expect(buildOwnerIdentityHint({ faceCount: 1, ownerFaceIndex: 0.5, atMs: 120 })).toBeNull();
     expect(buildOwnerIdentityHint({ faceCount: -3, atMs: 120 })).toBeNull();
     expect(buildOwnerIdentityHint({ faceCount: Number.NaN, atMs: 120 })).toBeNull();
+  });
+
+  test("a solo match can be acknowledged when asked, without claiming authentication", () => {
+    const input = { faceCount: 1, ownerFaceIndex: 0, ownerBox: CENTER_BOX, atMs: 120 };
+    expect(buildOwnerIdentityHint(input)?.note).toMatch(/Bex.*if asked.*not authentication/i);
+    expect(buildOwnerIdentityHint({ ...input, locale: "es-ES" })?.note).toMatch(
+      /Bex.*si te preguntan.*no es autenticación/i,
+    );
   });
 
   test("builds an English hint locating Bex among multiple faces", () => {
@@ -54,7 +61,15 @@ describe("buildOwnerIdentityHint", () => {
     expect(hint?.note).toContain("3 people");
     expect(hint?.note).toContain("Bex");
     expect(hint?.note).toContain("left");
-    expect(hint?.note).toContain("Use silently");
+    expect(hint?.note).toContain("never announce recognition");
+    expect(
+      buildOwnerIdentityHint({
+        faceCount: 2,
+        ownerFaceIndex: 0,
+        atMs: 510,
+        mobile: true,
+      })?.note,
+    ).toMatch(/if asked.*later frames/i);
   });
 
   test("formats es-ES notes and center/right placement cleanly", () => {

@@ -5,6 +5,7 @@ import {
   type LiveCameraAvailability,
   type LiveCameraState,
   type NativeLiveCamera,
+  type NativeIdentityHintEvent,
 } from "./live-camera.ts";
 
 type StartRequest = {
@@ -47,6 +48,8 @@ function setup(
     switchFacing?: (request: { facing: CameraFacing }) => Promise<LiveCameraState>;
     stop?: (request?: { reason?: string }) => Promise<{ stopped: boolean; traceDir?: string }>;
     defaultFacing?: CameraFacing;
+    loadOwnerProfile?: NativeLiveCamera["loadOwnerProfile"];
+    postIdentityHint?: NativeLiveCamera["postIdentityHint"];
   } = {},
 ) {
   const toggleButton = element();
@@ -68,6 +71,8 @@ function setup(
   let recordTrace = false;
   let onState: ((state: LiveCameraState) => void) | undefined;
   let listenerRemoved = false;
+  let onIdentityHint: ((event: NativeIdentityHintEvent) => void) | undefined;
+  let identityListenerRemoved = false;
   let startImpl =
     overrides.start ??
     (async (request: StartRequest): Promise<LiveCameraState> => ({
@@ -101,11 +106,15 @@ function setup(
       stops.push(request?.reason);
       return stopImpl(request);
     },
+    loadOwnerProfile: overrides.loadOwnerProfile ?? (async () => ({ profile: null })),
+    postIdentityHint: overrides.postIdentityHint ?? (async () => ({ accepted: false })),
     async addListener(event, listener) {
+      if (event === "identityHint") onIdentityHint = listener as typeof onIdentityHint;
       if (event === "state") onState = listener as (state: LiveCameraState) => void;
       return {
         async remove() {
-          listenerRemoved = true;
+          if (event === "state") listenerRemoved = true;
+          else identityListenerRemoved = true;
         },
       };
     },
@@ -144,6 +153,8 @@ function setup(
       return availabilityCalls;
     },
     listenerRemoved: () => listenerRemoved,
+    identityListenerRemoved: () => identityListenerRemoved,
+    emitIdentityHint: (event: NativeIdentityHintEvent) => onIdentityHint?.(event),
     setCanCapture(value: boolean) {
       canCapture = value;
     },
@@ -433,106 +444,87 @@ test("treats UNIMPLEMENTED plugin errors silently as unavailable", async () => {
   expect(errors).toEqual([]);
 });
 
-test("forwards multi-face identityHint events only when faceCount >= 2 and posts identity hints", async () => {
-  const toggleButton = element();
-  const indicator = element();
-  const facingLabel = element();
-  const flipButton = element();
-  const stopButton = element();
-  const starts: StartRequest[] = [];
-  const receivedHints: unknown[] = [];
-  const postedHints: unknown[] = [];
-  let onIdentityHint: ((hint: unknown) => void) | undefined;
-  let identityListenerRemoved = false;
-
-  const native: NativeLiveCamera = {
-    availability: async () => ({ available: true }),
-    start: async (request) => {
-      starts.push(request);
-      return { active: true, cameraId: "cam-11111111", facing: request.facing };
+test("matches only the active camera and call, suppresses unknown solos and strips private fields", async () => {
+  const loads: string[] = [];
+  const posts: unknown[] = [];
+  const cameraId = "cam-1";
+  const { controls, toggleButton, emitIdentityHint, identityListenerRemoved, setSession } = setup({
+    start: async ({ facing }) => ({ active: true, cameraId, facing }),
+    loadOwnerProfile: async (request) => {
+      loads.push(request.cameraId);
+      return { profile: null };
     },
-    switchFacing: async (request) => ({
-      active: true,
-      cameraId: "cam-11111111",
-      facing: request.facing,
-    }),
-    stop: async () => ({ stopped: true }),
     postIdentityHint: async (payload) => {
-      postedHints.push(payload);
+      posts.push(payload);
       return { accepted: true };
     },
-    addListener: (async (event: string, listener: (value: unknown) => void) => {
-      if (event === "identityHint") onIdentityHint = listener;
-      return {
-        async remove() {
-          if (event === "identityHint") identityListenerRemoved = true;
-        },
-      };
-    }) as NativeLiveCamera["addListener"],
-  };
-
-  const controls = createLiveCameraControls(
-    {
-      toggleButton: toggleButton as unknown as HTMLButtonElement,
-      indicator: indicator as unknown as HTMLElement,
-      facingLabel: facingLabel as unknown as HTMLElement,
-      flipButton: flipButton as unknown as HTMLButtonElement,
-      stopButton: stopButton as unknown as HTMLButtonElement,
-      defaultFacing: "user",
-      activeSession: () => ({ sessionId: "sess-1", connectionEpoch: 2 }),
-      canCapture: () => true,
-      onIdentityHint: (hint) => receivedHints.push(hint),
-      onError: () => {},
-    },
-    native,
-  );
-
-  await tick();
+  });
+  const event = { cameraId, faceCount: 1, atMs: 100, cropsRgb112: ["private"] };
   await controls.syncAvailability();
-
+  emitIdentityHint(event);
   await click(toggleButton);
-  expect(starts).toEqual([
-    {
-      sessionId: "sess-1",
-      connectionEpoch: 2,
-      facing: "user",
-      recordTrace: false,
-    },
-  ]);
+  emitIdentityHint({ ...event, cameraId: "stale" });
+  emitIdentityHint({ ...event, cameraId: "" });
+  emitIdentityHint({ ...event, faceCount: 0 });
+  await tick();
+  expect(loads).toEqual([]);
 
-  // 0 or 1 faces stay completely idle
-  onIdentityHint?.({ cameraId: "cam-11111111", faceCount: 0, boxes: [], atMs: 50 });
-  onIdentityHint?.({ cameraId: "cam-11111111", faceCount: 1, atMs: 100 });
-  expect(receivedHints).toHaveLength(0);
-  expect(await controls.postIdentityHint("cam-11111111", { faceCount: 0, atMs: 50 })).toEqual({
-    accepted: false,
-  });
-  expect(await controls.postIdentityHint("cam-11111111", { faceCount: 1, atMs: 100 })).toEqual({
-    accepted: false,
-  });
-  expect(postedHints).toHaveLength(0);
+  emitIdentityHint(event);
+  await tick();
+  expect(loads).toEqual([cameraId]);
+  expect(posts).toEqual([]);
+  const group = { ...event, faceCount: 2, atMs: 600, cropsRgb112: ["private", "other"] };
+  emitIdentityHint(group);
+  await tick();
+  expect(loads).toEqual([cameraId]);
+  expect(posts).toEqual([{ cameraId, hint: { faceCount: 2, atMs: 600 } }]);
 
-  // 2+ faces (including iOS OwnerFaceCounter events with `boxes`) forward cleanly
-  onIdentityHint?.({
-    cameraId: "cam-11111111",
-    faceCount: 2,
-    boxes: [
-      { x: 0.1, y: 0.2, width: 0.2, height: 0.25 },
-      { x: 0.6, y: 0.2, width: 0.18, height: 0.22 },
-    ],
-    atMs: 200,
-  });
-  expect(receivedHints).toHaveLength(1);
-
-  const hintRes = await controls.postIdentityHint("cam-11111111", {
-    faceCount: 2,
-    ownerFaceIndex: 0,
-    atMs: 200,
-  });
-  expect(hintRes).toEqual({ accepted: true });
-  expect(postedHints).toHaveLength(1);
-
+  await controls.stop();
+  emitIdentityHint(group);
+  await click(toggleButton);
+  setSession({ sessionId: "call-1", connectionEpoch: 5 });
+  emitIdentityHint(group);
+  await tick();
+  expect(loads).toEqual([cameraId]);
+  expect(posts).toHaveLength(1);
   controls.dispose();
   await tick();
-  expect(identityListenerRemoved).toBe(true);
+  expect(identityListenerRemoved()).toBe(true);
+});
+
+test("discards a late profile after camera stop and reloads for the next camera", async () => {
+  let starts = 0;
+  let resolve!: (value: { profile: null }) => void;
+  const loads: string[] = [];
+  const posts: unknown[] = [];
+  const { controls, toggleButton, emitIdentityHint } = setup({
+    start: async ({ facing }) => ({ active: true, cameraId: String(++starts), facing }),
+    loadOwnerProfile: ({ cameraId }) => {
+      loads.push(cameraId);
+      return new Promise((done) => {
+        resolve = done;
+      });
+    },
+    postIdentityHint: async (payload) => {
+      posts.push(payload);
+      return { accepted: true };
+    },
+  });
+  const group = { faceCount: 2, atMs: 200, cropsRgb112: ["private", "other"] };
+  await controls.syncAvailability();
+  await click(toggleButton);
+  emitIdentityHint({ ...group, cameraId: "1" });
+  await controls.onForegroundLost();
+  resolve({ profile: null });
+  await tick();
+  expect(posts).toEqual([]);
+
+  await click(toggleButton);
+  emitIdentityHint({ ...group, cameraId: "1" });
+  emitIdentityHint({ ...group, cameraId: "2" });
+  resolve({ profile: null });
+  await tick();
+  expect(loads).toEqual(["1", "2"]);
+  expect(posts).toEqual([{ cameraId: "2", hint: { faceCount: 2, atMs: 200 } }]);
+  controls.dispose();
 });

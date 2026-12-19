@@ -1,32 +1,42 @@
-import { copyFileSync, mkdirSync } from "node:fs";
-import { createRequire } from "node:module";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
 import path from "node:path";
 import { defineConfig, type Plugin } from "vite";
+import { DEFAULT_SFACE_MODEL_NAME } from "../../packages/camera-vision/src/owner-face-gate.ts";
 
-const require = createRequire(import.meta.url);
+const SFACE_SHA256 = "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79";
+const SFACE_SOURCE = `https://media.githubusercontent.com/media/opencv/opencv_zoo/48b10fa505aeb51fbd127fc60a5c660040e823b7/models/face_recognition_sface/${DEFAULT_SFACE_MODEL_NAME}`;
 
-const ORT_WASM_FILES = ["ort-wasm-simd-threaded.mjs", "ort-wasm-simd-threaded.wasm"] as const;
-
-function copyOnnxWasmAssets(): Plugin {
-  let outDir = "";
-
+function bundleSFace(): Plugin {
   return {
-    name: "overseer-copy-onnx-wasm-assets",
+    name: "overseer-bundle-sface",
     apply: "build",
-    configResolved(config) {
-      outDir = path.resolve(config.root, config.build.outDir);
-    },
-    writeBundle() {
-      const targetDir = path.join(outDir, "ort-wasm");
-      mkdirSync(targetDir, { recursive: true });
-      for (const file of ORT_WASM_FILES) {
-        const source = require.resolve(`onnxruntime-web/${file}`);
-        copyFileSync(source, path.join(targetDir, file));
+    async buildStart() {
+      const local = path.join(homedir(), ".overseer", "models", DEFAULT_SFACE_MODEL_NAME);
+      let source: Uint8Array;
+      if (existsSync(local)) {
+        source = readFileSync(local);
+      } else {
+        const response = await fetch(SFACE_SOURCE);
+        if (!response.ok) throw new Error(`Failed to download SFace (HTTP ${response.status})`);
+        source = new Uint8Array(await response.arrayBuffer());
       }
+      if (createHash("sha256").update(source).digest("hex") !== SFACE_SHA256) {
+        throw new Error(`Unexpected SFace model checksum for ${DEFAULT_SFACE_MODEL_NAME}`);
+      }
+
+      this.emitFile({ type: "asset", fileName: `models/${DEFAULT_SFACE_MODEL_NAME}`, source });
+      this.emitFile({
+        type: "asset",
+        fileName: "licenses/SFace-Apache-2.0.txt",
+        source: readFileSync(new URL("./src/SFace-Apache-2.0.txt", import.meta.url)),
+      });
     },
   };
 }
 
 export default defineConfig({
-  plugins: [copyOnnxWasmAssets()],
+  resolve: { dedupe: ["onnxruntime-web"] },
+  plugins: [bundleSFace()],
 });

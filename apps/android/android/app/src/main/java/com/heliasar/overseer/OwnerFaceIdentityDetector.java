@@ -19,12 +19,10 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 /**
- * On-device multi-face detector and 112x112 ArcFace/SFace similarity aligner for Android live
+ * On-device face detector and 112x112 ArcFace/SFace similarity aligner for Android live
  * camera frames.
  *
- * <p>Strict 0–1 face idle invariant: whenever fewer than 2 faces are detected, returns {@code null}
- * immediately with zero landmark alignment, zero pixel reads, zero crops, and zero JS events.
- * Classification/affect modes are explicitly disabled.
+ * <p>Aligns solo and group faces for local owner matching. Classification is disabled.
  */
 final class OwnerFaceIdentityDetector {
     static final int FACE_CROP_SIZE = 112;
@@ -122,7 +120,7 @@ final class OwnerFaceIdentityDetector {
 
     private static FaceDetector createDefaultDetector() {
         FaceDetectorOptions options = new FaceDetectorOptions.Builder()
-            .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
+            .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_ACCURATE)
             .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
             .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_NONE)
             .setContourMode(FaceDetectorOptions.CONTOUR_MODE_NONE)
@@ -133,8 +131,7 @@ final class OwnerFaceIdentityDetector {
 
     /**
      * Runs on-device ML Kit face detection on an NV21 frame. Must be called on a background thread
-     * off the WebRTC capture thread. Returns {@code null} immediately when fewer than 2 faces are
-     * present.
+     * off the WebRTC capture thread.
      */
     IdentityHintResult detectNv21(
         byte[] nv21,
@@ -161,8 +158,7 @@ final class OwnerFaceIdentityDetector {
         } catch (Exception ignored) {
             return null;
         }
-        // Strict 0–1 face idle invariant: zero landmark reads, zero pixel sampling, zero crops.
-        if (closed.get() || mlFaces == null || mlFaces.size() < 2) {
+        if (closed.get() || mlFaces == null || mlFaces.isEmpty()) {
             return null;
         }
 
@@ -227,7 +223,7 @@ final class OwnerFaceIdentityDetector {
 
     /**
      * Pure-Java evaluation, deterministic sorting, 5-keypoint similarity alignment, and bilinear
-     * NV21 -> 112x112 RGB cropping. Returns {@code null} whenever fewer than 2 valid faces exist.
+     * NV21 -> 112x112 RGB cropping. Returns {@code null} when no valid faces exist.
      */
     static IdentityHintResult evaluateAndAlignNv21(
         List<DetectedFaceInput> faces,
@@ -237,7 +233,7 @@ final class OwnerFaceIdentityDetector {
         int rotationDegrees,
         long atMs
     ) {
-        if (faces == null || faces.size() < 2 || nv21 == null || rawWidth <= 0 || rawHeight <= 0) {
+        if (faces == null || faces.isEmpty() || nv21 == null || rawWidth <= 0 || rawHeight <= 0) {
             return null;
         }
         int normalizedRotation = normalizeRotationDegrees(rotationDegrees);
@@ -259,7 +255,7 @@ final class OwnerFaceIdentityDetector {
             if (!(xMax > xMin) || !(yMax > yMin)) continue;
             valid.add(new ValidFace(new NormalizedBox(xMin, yMin, xMax, yMax), face));
         }
-        if (valid.size() < 2) return null;
+        if (valid.isEmpty()) return null;
 
         // Deterministic ordering: largest normalized box area first, then xMin asc, then yMin asc.
         valid.sort((lhs, rhs) -> {

@@ -54,6 +54,7 @@ import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.RequestBody;
 import okhttp3.Response;
+import org.json.JSONException;
 import org.json.JSONObject;
 
 /**
@@ -78,7 +79,7 @@ final class LiveCameraSession {
 
     private static final long MIN_FRAME_INTERVAL_MS = 230L; // ~4 fps target for HTTP frame ring
     static final long MIN_VIDEO_FRAME_INTERVAL_MS = 80L; // ~12.5 fps target for WebRTC H.264
-    private static final long MIN_IDENTITY_HINT_INTERVAL_MS = 500L; // ~2 Hz multi-face detection cadence
+    private static final long MIN_IDENTITY_HINT_INTERVAL_MS = 500L; // ~2 Hz face detection cadence
     private static final long KEEPALIVE_INTERVAL_MS = 2_000L; // Keep below server FROZEN_AFTER_MS (3s)
     private static final long MAX_CACHED_LOCATION_AGE_MS = 15L * 60_000L;
     private static final int LUMA_TARGET_WIDTH = 160;
@@ -518,7 +519,7 @@ final class LiveCameraSession {
                 CameraFrameFilter.DEFAULT_MAX_ANGULAR_VEL_DEG_PER_SEC
             );
             // Skip scene luma/upload work when a motion-blurred frame will be dropped anyway,
-            // while still allowing the ~2 Hz off-thread multi-face detector to run.
+            // while still allowing the ~2 Hz off-thread face detector to run.
             if (traceRecorder == null && !keepaliveDue && !motionStable) {
                 if (faceDetectDue) {
                     byte[] nv21Only = extractNv21(image);
@@ -1143,7 +1144,43 @@ final class LiveCameraSession {
         }
     }
 
+    boolean isActiveCamera(String requestedId) {
+        return cameraId.equals(requestedId) && !closed.get() && !terminalCallbackSent.get();
+    }
+
+    private Request.Builder identityRequest(String endpoint) {
+        String url = device.origin().replaceAll("/$", "")
+            + "/v1/sessions/" + SecureCredentialPlugin.encodePathComponent(sessionId)
+            + "/camera/" + endpoint;
+        return new Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer " + device.credential())
+            .header("X-Connection-Epoch", String.valueOf(connectionEpoch))
+            .header("X-Camera-Id", cameraId);
+    }
+
+    JSONObject loadOwnerProfile(OkHttpClient client, String requestedId) throws IOException, JSONException {
+        if (!isActiveCamera(requestedId)) return null;
+        Request request = identityRequest("owner-profile")
+            .header("Cache-Control", "no-store")
+            .get()
+            .build();
+        try (Response response = client.newCall(request).execute()) {
+            if (!response.isSuccessful() || response.body() == null) {
+                throw new IOException("Owner profile unavailable");
+            }
+            Object profile = new JSONObject(response.body().string()).get("profile");
+            if (profile == JSONObject.NULL || !isActiveCamera(requestedId)) return null;
+            if (!(profile instanceof JSONObject)) throw new IOException("Invalid owner profile");
+            return (JSONObject) profile;
+        }
+    }
+
     boolean postIdentityHint(byte[] hintJsonBytes) {
+        return postIdentityHint(UPLOAD_CLIENT, hintJsonBytes);
+    }
+
+    boolean postIdentityHint(OkHttpClient client, byte[] hintJsonBytes) {
         if (closed.get() || terminalCallbackSent.get()
                 || hintJsonBytes == null || hintJsonBytes.length == 0
                 || hintJsonBytes.length > MAX_IDENTITY_HINT_BYTES) {
@@ -1153,20 +1190,15 @@ final class LiveCameraSession {
             return false;
         }
         try {
-            String url = device.origin().replaceAll("/$", "")
-                + "/v1/sessions/" + SecureCredentialPlugin.encodePathComponent(sessionId)
-                + "/camera/identity-hint";
-            Request req = new Request.Builder()
-                .url(url)
-                .header("Authorization", "Bearer " + device.credential())
-                .header("X-Connection-Epoch", String.valueOf(connectionEpoch))
-                .header("X-Camera-Id", cameraId)
+            Request req = identityRequest("identity-hint")
                 .post(RequestBody.create(hintJsonBytes, APPLICATION_JSON))
                 .build();
-            try (Response response = UPLOAD_CLIENT.newCall(req).execute()) {
-                return response.isSuccessful() && !closed.get() && !terminalCallbackSent.get();
+            try (Response response = client.newCall(req).execute()) {
+                return response.isSuccessful() && response.body() != null
+                    && Boolean.TRUE.equals(new JSONObject(response.body().string()).opt("delivered"))
+                    && !closed.get() && !terminalCallbackSent.get();
             }
-        } catch (IOException ignored) {
+        } catch (IOException | JSONException ignored) {
             return false;
         } finally {
             identityHintPostInFlight.set(false);

@@ -1295,6 +1295,9 @@ async function startDaemon(
     visionLane,
     camera,
     cameraCapable: cameraEnabledByEnv,
+    ...(macAppOwned
+      ? { ownerProfilePath: join(dirname(ledgerPath), "camera-owner-embedding.json") }
+      : {}),
     analysisMode: {
       brain: brain.manager,
       classify: createDecisionsClassifier({ apiKey: openAiApiKey }),
