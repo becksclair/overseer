@@ -57,6 +57,8 @@ interface Window {
       dcid?: import("@overseer/protocol").OwningClientSession["openaiDataChannelId"],
       options?: {
         supportsAnalysisSwap?: boolean;
+        forkPointerId?: string;
+        desktopAttemptId?: string;
         analysisSwap?: "enter" | "exit";
         swapGeneration?: number;
       },
@@ -83,6 +85,7 @@ interface Window {
     revokeConnection(ticketId: string): Promise<SettingsResponse>;
     activateConnection(request: {
       ticketId: string;
+      desktopAttemptId?: string;
       providerSessionId: string;
       supportsAnalysisSwap?: boolean;
     }): Promise<
@@ -102,12 +105,18 @@ interface Window {
           fallbackReason: string;
           ticketId?: string;
         }
-      | { available: false; reason: string }
+      | { available: false; reason: string; status?: number }
     >;
     reportCallLatency(
       sample: import("@overseer/protocol").CallConnectLatencySample,
     ): Promise<SettingsResponse>;
-    endCall(identity: { sessionId: string; connectionEpoch: number }): Promise<SettingsResponse>;
+    endCall(identity: {
+      desktopAttemptId?: string;
+      sessionId: string;
+      connectionEpoch: number;
+      providerSessionId?: string;
+      reason?: "media-recovery";
+    }): Promise<SettingsResponse>;
     setAnalysisMode(request: {
       sessionId: string;
       connectionEpoch: number;
@@ -145,8 +154,12 @@ interface Window {
       ownerProfile(): Promise<import("@overseer/camera-vision").OwnerEmbedding | null>;
       saveOwnerProfile(
         embedding: import("@overseer/camera-vision").OwnerEmbedding,
-      ): Promise<{ ok: boolean }>;
-      clearOwnerProfile(): Promise<{ ok: boolean }>;
+      ): Promise<{ ok: boolean; notificationFailed?: boolean }>;
+      clearOwnerProfile(): Promise<{ ok: boolean; notificationFailed?: boolean }>;
+      shareOwnerProfile(
+        enrolledAt: string,
+        enabled: boolean,
+      ): Promise<{ ok: boolean; notificationFailed?: boolean }>;
       end(cameraId: string): Promise<void>;
       onStopped(listener: (stopped: { cameraId: string; reason: string }) => void): () => void;
     };
@@ -291,6 +304,7 @@ interface Window {
       monthly(month?: string): Promise<SettingsResponse>;
     };
     history: {
+      recordedTopics(sessionId: string): Promise<SettingsResponse>;
       page(options?: { limit?: number; cursor?: string }): Promise<SettingsResponse>;
       status(): Promise<SettingsResponse>;
       item(sessionId: string): Promise<SettingsResponse>;

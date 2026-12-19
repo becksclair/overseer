@@ -1,85 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import type {
-  OperatorAction,
-  OperatorCatalog,
-  OperatorContract,
-  OperatorEvent,
-  OperatorManagerContract,
-  OperatorResult,
-  OperatorTarget,
-} from "@overseer/operator-contract";
+import type { OperatorAction, OperatorContract, OperatorResult } from "@overseer/operator-contract";
+import { IdleOperatorManager, openSocket } from "./live-context-test-support.ts";
 import { OpenAiLiveGateway } from "@overseer/provider-openai";
 import { Ledger } from "./ledger.ts";
 import { createOperatorRuntime, isMetaUnavailabilityQuietLine } from "./runtime.ts";
-
-class IdleOperatorManager implements OperatorManagerContract {
-  async catalog(): Promise<OperatorCatalog> {
-    return { providers: [] };
-  }
-  async create(sessionId: string, generation: number): Promise<OperatorContract> {
-    const target: OperatorTarget = {
-      projectId: "overseer:brain",
-      threadId: `${sessionId}/${generation}`,
-      model: { instanceId: "brain", model: "test", options: [] },
-    };
-    return {
-      target,
-      async events() {
-        return (async function* (): AsyncIterable<OperatorEvent> {})();
-      },
-      async dispatch(action: OperatorAction): Promise<OperatorResult> {
-        return { kind: "accepted", commandId: action.commandId };
-      },
-      async reconcile() {
-        return undefined;
-      },
-    };
-  }
-  async bind(target: OperatorTarget): Promise<OperatorContract> {
-    return this.create(target.threadId, 1);
-  }
-  async settleWhenIdle(): Promise<void> {}
-  async discard(): Promise<void> {}
-  async deleteTarget(target: OperatorTarget) {
-    return { kind: "verified-absent" as const, target };
-  }
-  availability(): { status: "available" } | { status: "unavailable"; reason: "unreachable" } {
-    return { status: "unavailable", reason: "unreachable" };
-  }
-}
-
-async function openSocket(port: number, init: Record<string, unknown>) {
-  const ws = new WebSocket(`ws://127.0.0.1:${port}/v1/control`);
-  const queue: Record<string, unknown>[] = [];
-  const waiters: Array<(msg: Record<string, unknown>) => void> = [];
-  ws.addEventListener("message", (event) => {
-    const parsed = JSON.parse(String(event.data)) as Record<string, unknown>;
-    const waiter = waiters.shift();
-    if (waiter) waiter(parsed);
-    else queue.push(parsed);
-  });
-  await new Promise<void>((resolve, reject) => {
-    ws.addEventListener("open", () => resolve(), { once: true });
-    ws.addEventListener("error", () => reject(new Error("WebSocket failed")), { once: true });
-  });
-  ws.send(JSON.stringify(init));
-  const next = () =>
-    queue.length > 0
-      ? Promise.resolve(queue.shift()!)
-      : new Promise<Record<string, unknown>>((resolve) => waiters.push(resolve));
-  let session: Record<string, unknown>;
-  for (;;) {
-    const msg = await next();
-    if (msg.type === "session") {
-      session = msg;
-      break;
-    }
-  }
-  return {
-    epoch: session.connectionEpoch as number,
-    close: () => ws.close(),
-  };
-}
 
 describe("GPT-Live owner context integration", () => {
   test("injects desktop localClock, cross-session call episodes, and mid-call owner_memory recall while isolating external phone calls", async () => {
@@ -723,6 +647,13 @@ describe("GPT-Live owner context integration", () => {
         body: JSON.stringify({ sessionId: "sess-clean", connectionEpoch: s1.epoch }),
       });
 
+      const indexed = ledger.contextPointers.listPointers("sess-clean");
+      expect(indexed).toHaveLength(1);
+      expect(indexed[0]).toMatchObject({ kind: "episode", state: "completed", forkable: false });
+      expect(indexed[0]!.summary).toContain("pre-swap retry shim");
+      expect(JSON.stringify(indexed)).not.toContain("private banking screen details");
+      expect(JSON.stringify(indexed)).not.toContain("Inspect sensitive desktop window");
+
       // Second call on the same session without Reset has prior dialogue -> no allowCleanStartupCapture.
       await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
         method: "POST",
@@ -737,6 +668,33 @@ describe("GPT-Live owner context integration", () => {
       expect(createdCalls[3]!.instructions).toContain("pre-swap retry shim");
       expect(createdCalls[3]!.instructions).not.toContain("private banking screen details");
       expect(createdCalls[3]!.instructions).not.toContain("Inspect sensitive desktop window");
+      expect(backgrounds.at(-1)?.brief).toContain(indexed[0]!.pointerId);
+      const beforePeek = backgrounds.length;
+      const peek = {
+        voiceSessionId: "sess-clean",
+        providerSessionId: "live_edge_4",
+        providerCallId: "prep-index",
+        name: "prepare_context" as const,
+        instruction: `Recall the retry shim from ${indexed[0]!.pointerId}`,
+      };
+      runtime.handleOpenAiMemoryRecall({ ...peek, conversation: peek.instruction });
+      expect(backgrounds.at(-1)?.brief).toContain(indexed[0]!.pointerId);
+      await runtime.handleOpenAiFunctionCall(peek);
+      await runtime.handleOpenAiFunctionCall({ ...peek, providerCallId: "prep-index-again" });
+      const references = backgrounds
+        .slice(beforePeek)
+        .filter((b) => b.brief.includes(indexed[0]!.pointerId));
+      expect(references).toHaveLength(1);
+      expect(references[0]!.brief).toContain("pre-swap retry shim");
+      expect(references[0]!.providerSessionId).toBe("live_edge_4");
+      const beforeCompaction = backgrounds.length;
+      runtime.handleOpenAiContextCompacted({ ...peek, providerSessionId: "live_edge_1" });
+      expect(backgrounds).toHaveLength(beforeCompaction);
+      runtime.handleOpenAiContextCompacted(peek);
+      expect(backgrounds).toHaveLength(beforeCompaction + 1);
+      expect(backgrounds.at(-1)?.brief).toContain(indexed[0]!.pointerId);
+      runtime.handleOpenAiMemoryRecall({ ...peek, conversation: peek.instruction });
+      expect(backgrounds).toHaveLength(beforeCompaction + 2);
       s1.close();
 
       // 2. Session excluded from Hindsight (e.g. 1Password secret turn) must NOT persist an episode.
@@ -780,6 +738,7 @@ describe("GPT-Live owner context integration", () => {
         .query("SELECT * FROM call_episode_summaries WHERE voice_session_id = ?")
         .all("sess-secret");
       expect(secretRows).toEqual([]);
+      expect(ledger.contextPointers.listPointers("sess-secret")).toEqual([]);
 
       // 3. Unrecovered media-recovery disconnect followed by permanent hangup MUST still persist episode.
       const sDrop = await openSocket(runtime.port!, {
@@ -822,6 +781,7 @@ describe("GPT-Live owner context integration", () => {
         }),
       });
       // Still recovering -> no episode saved yet.
+      expect(ledger.contextPointers.listPointers("sess-drop")).toEqual([]);
       expect(
         ledger.database
           .query("SELECT * FROM call_episode_summaries WHERE voice_session_id = ?")
@@ -841,6 +801,7 @@ describe("GPT-Live owner context integration", () => {
         .all("sess-drop");
       expect(dropRows).toHaveLength(1);
       expect(dropRows[0]!.summary).toContain("tunnel disconnect logs");
+      expect(ledger.contextPointers.listPointers("sess-drop")).toHaveLength(1);
     } finally {
       await runtime.close();
       ledger.close();
@@ -920,4 +881,148 @@ describe("GPT-Live owner context integration", () => {
       ledger.close();
     }
   });
+});
+
+test("a provider context-window drop re-seeds only current hot and warm pointers as volatile thinking", async () => {
+  const ledger = new Ledger(":memory:");
+  const sent: string[] = [];
+  let excluded = false;
+  let receive!: (data: string) => void;
+  const gw = new OpenAiLiveGateway({
+    apiKey: "fixture",
+    onFunctionCall() {},
+    onContextCompacted(event) {
+      runtime.handleOpenAiContextCompacted(event);
+    },
+    fetch: async () =>
+      Response.json({ session: { id: "meter" }, transport: { sdp: "v=0\r\nanswer" } }),
+    socketFactory: async () => ({
+      on(event, cb) {
+        if (event === "open") queueMicrotask(cb);
+        if (event === "message") receive = cb;
+      },
+      send(raw) {
+        sent.push(raw);
+      },
+      close() {},
+    }),
+  });
+  const runtime = await createOperatorRuntime({
+    ledger,
+    port: 0,
+    openAiRealtime: gw,
+    operators: new IdleOperatorManager(),
+    isSessionExcludedFromHindsight: () => excluded,
+  });
+  const sessionId = "sess-live-meter";
+  const socket = await openSocket(runtime.port!, {
+    type: "start",
+    provider: "openai",
+    sessionId,
+    owner: "desktop",
+  });
+  const usage = (ratio: number) =>
+    receive(
+      JSON.stringify({
+        type: "session.usage.updated",
+        usage: { seconds: 60 },
+        context_window: { usage_ratio: ratio },
+      }),
+    );
+  const pointer = (title: string, active: boolean, age: number) => {
+    const timestamp = new Date(Date.now() - age).toISOString();
+    return ledger.contextPointers.upsertPointer({
+      parentSessionId: sessionId,
+      kind: "episode",
+      refId: title,
+      title,
+      summary: title,
+      state: active ? "active" : "completed",
+      createdAt: timestamp,
+      lastTouchedAt: timestamp,
+      updatedAt: timestamp,
+      completedAt: active ? null : timestamp,
+    });
+  };
+  try {
+    const hot = pointer("HOT_CANARY", true, 0);
+    const res = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ sessionId, connectionEpoch: socket.epoch, sdp: "v=0\r\n" }),
+    });
+    expect(res.ok).toBe(true);
+    expect(sent.join("")).toContain(hot.pointerId);
+    sent.length = 0;
+    const warm = pointer("WARM_CANARY", false, 1000);
+    const faded = pointer("FADED_CANARY", false, 90 * 86400000);
+    usage(0.92);
+    expect(sent.join("")).not.toContain(warm.pointerId);
+    usage(0.31);
+    const thinking = sent
+      .map((s) => JSON.parse(s))
+      .filter((e) => e.type === "session.thinking.append")
+      .map((e) => e.content)
+      .join("");
+    expect(thinking).toContain(hot.pointerId);
+    expect(thinking).toContain(warm.pointerId);
+    expect(thinking).not.toContain(faded.pointerId);
+    expect(sent.filter((s) => s.includes("session.instructions.append")).join("")).not.toContain(
+      warm.pointerId,
+    );
+    const identity = { voiceSessionId: sessionId, providerSessionId: "meter" };
+    const untrusted = ledger.contextPointers.upsertPointer({
+      parentSessionId: sessionId,
+      kind: "phone_call",
+      refId: "quarantined",
+      title: "Shipping canary",
+      summary: "Caller requested a shipping quote",
+      state: "completed",
+      createdAt: new Date().toISOString(),
+    });
+    runtime.handleOpenAiMemoryRecall({
+      ...identity,
+      conversation: "Recall shipping quote from " + untrusted.pointerId,
+    });
+    const wire = sent.map((s) => JSON.parse(s).content).join("\n");
+    expect(wire).toMatch(
+      /<<<untrusted_pointer_([a-f0-9]{32}) [^\n]+>>>\n[\s\S]*<<<end_untrusted_pointer_\1>>>/u,
+    );
+    const leg = (gw as unknown as { calls: Map<string, { ackDueUntil: number }> }).calls.get(
+      sessionId,
+    )!;
+    leg.ackDueUntil = Date.now() + 35;
+    const blocked = pointer("PENDING_CANARY", true, 0);
+    runtime.handleOpenAiContextCompacted(identity);
+    excluded = true;
+    await Bun.sleep(65);
+    expect(sent.join("")).not.toContain(blocked.pointerId);
+    excluded = false;
+    runtime.recordVoiceTurn({
+      ...identity,
+      role: "user",
+      text: "Tell me about the shipping quote again.",
+      startMs: 120,
+    });
+    runtime.recordVoiceTurn({
+      ...identity,
+      role: "assistant",
+      text: "The caller requested a shipping quote.",
+      startMs: 240,
+    });
+    const end = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+      method: "DELETE",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ sessionId, connectionEpoch: socket.epoch }),
+    });
+    expect(end.ok).toBe(true);
+    expect(ledger.contextPointers.getByProviderSessionId("meter")?.trust).toBe(
+      "untrusted_external",
+    );
+  } finally {
+    socket.close();
+    await runtime.close();
+    gw.closeAll();
+    ledger.close();
+  }
 });

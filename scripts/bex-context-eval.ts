@@ -10,6 +10,7 @@
  *   bun run eval:bex-context [options]
  *     --mode <enhanced|baseline|ab>   run enhanced context, baseline (--no-live-context), or both (default: enhanced)
  *     --lang <en|es-ES>               persona/scene language: en (Kate / sky) or es-ES (Marta / marta) (default: en)
+ *     --fork-from <providerSessionId> start each arm from the same stored synthetic session
  *     --partner-s <n>                 call duration in seconds (default: 180)
  *     --out-dir <dir>                 output folder (default: .overseer/bex-context-evals/<timestamp>)
  *     --no-build                      skip the single apps/desktop build before running
@@ -22,7 +23,7 @@ import { join, resolve } from "node:path";
 import { parseEnv } from "node:util";
 import type { VoiceLocale } from "../packages/protocol/src/index.ts";
 import type { LiveContextFixture } from "../apps/control/src/live-context-briefing.ts";
-import { FEMALE_PARTNER_VOICES } from "./voice-selftest.ts";
+import { FEMALE_PARTNER_VOICES, parseForkFrom, selftestEnvironment } from "./voice-selftest.ts";
 import { conversation, format, type VoiceEvent } from "./voice-transcript.ts";
 
 const projectRoot = resolve(import.meta.dir, "..");
@@ -52,6 +53,7 @@ export type BexEvalOptions = {
   outDir: string;
   build: boolean;
   envFile?: string;
+  forkFrom?: string;
 };
 
 export function parseBexEvalOptions(argv: string[]): BexEvalOptions {
@@ -61,11 +63,16 @@ export function parseBexEvalOptions(argv: string[]): BexEvalOptions {
   let outDir: string | undefined;
   let build = true;
   let envFile: string | undefined;
+  let forkFrom: string | undefined;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!;
     if (arg === "--no-build") {
       build = false;
+    } else if (arg === "--fork-from") {
+      forkFrom = parseForkFrom(argv[++i], forkFrom);
+    } else if (arg.startsWith("--fork-from=")) {
+      throw new Error("Use --fork-from <providerSessionId>");
     } else if (arg === "--mode") {
       const value = argv[++i] ?? "";
       if (!(BEX_EVAL_MODES as readonly string[]).includes(value)) {
@@ -109,6 +116,7 @@ export function parseBexEvalOptions(argv: string[]): BexEvalOptions {
     outDir: outDir ?? resolve(projectRoot, ".overseer/bex-context-evals", stamp),
     build,
     ...(envFile ? { envFile } : {}),
+    ...(forkFrom ? { forkFrom } : {}),
   };
 }
 
@@ -541,8 +549,13 @@ export function scoreBexAttunedRun(input: {
   const sortedDelays = (input.responseDelaysMs ?? [])
     .filter((n) => Number.isFinite(n) && n >= 0)
     .toSorted((a, b) => a - b);
+  const middle = Math.floor(sortedDelays.length / 2);
   const medianResponseDelayMs =
-    sortedDelays.length > 0 ? sortedDelays[Math.floor(sortedDelays.length / 2)] : undefined;
+    sortedDelays.length === 0
+      ? undefined
+      : sortedDelays.length % 2 === 0
+        ? (sortedDelays[middle - 1]! + sortedDelays[middle]!) / 2
+        : sortedDelays[middle];
 
   return {
     mode: input.mode,
@@ -588,31 +601,18 @@ async function resolveEvalEnv(explicitEnvFile?: string): Promise<Record<string, 
   return merged;
 }
 
-async function runSingleArm(input: {
+type BexArm = Pick<BexEvalOptions, "lang" | "partnerSeconds" | "forkFrom"> & {
   mode: "enhanced" | "baseline";
-  lang: VoiceLocale;
   fixturePath: string;
-  outDir: string;
-  partnerSeconds: number;
-  build: boolean;
-  env: Record<string, string>;
-}): Promise<{
-  mode: "enhanced" | "baseline";
-  armDir: string;
-  recordingPath?: string;
-  transcriptPath: string;
-  score: BexEvalScore;
-}> {
-  const armDir = join(input.outDir, input.mode);
-  await mkdir(armDir, { recursive: true });
-  const logPath = join(armDir, "selftest.log");
+};
+
+export function bexArmArgs(input: BexArm) {
   const isEs = input.lang === "es-ES";
   const scenePath = isEs ? BEX_ATTUNED_ES_SCENE_PATH : BEX_ATTUNED_SCENE_PATH;
   const personaId = isEs ? MARTA_PERSONA_ID : KATE_PERSONA_ID;
-  const assistantLabel = isEs ? "Marta" : "Kate";
-
-  const args = [
+  return [
     "bun",
+    "--no-env-file",
     "run",
     "scripts/voice-selftest.ts",
     "--partner",
@@ -624,15 +624,29 @@ async function runSingleArm(input: {
     String(input.partnerSeconds),
     "--persona",
     personaId,
-    ...(input.build ? [] : ["--no-build"]),
-    ...(input.mode === "enhanced"
-      ? ["--fixture-live-context", input.fixturePath]
-      : ["--no-live-context"]),
+    "--no-build",
+    ...(input.forkFrom ? ["--fork-from", input.forkFrom] : []),
+    // Keep both arms inside the fixture. Without one the baseline can run a
+    // real background lookup, which also makes the child ineligible for reuse.
+    "--fixture-live-context",
+    input.fixturePath,
+    ...(input.mode === "baseline" ? ["--no-live-context"] : []),
   ];
+}
 
-  const proc = Bun.spawn(args, {
+async function runSingleArm(
+  input: BexArm & {
+    outDir: string;
+    env: Record<string, string>;
+  },
+) {
+  const armDir = join(input.outDir, input.mode);
+  await mkdir(armDir, { recursive: true });
+  const logPath = join(armDir, "selftest.log");
+  const assistantLabel = input.lang === "es-ES" ? "Marta" : "Kate";
+  const proc = Bun.spawn(bexArmArgs(input), {
     cwd: projectRoot,
-    env: input.env,
+    env: selftestEnvironment(input.env),
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -656,6 +670,7 @@ async function runSingleArm(input: {
   const reportPath = join(armDir, "evidence", "report.json");
   const report = JSON.parse(await readFile(reportPath, "utf8")) as {
     error?: string;
+    providerSessionId?: string;
     voiceEvents?: VoiceEvent[];
     events?: Array<{ type?: string }>;
     callEpisodes?: Array<{ summary?: string; turnCount?: number }>;
@@ -688,7 +703,14 @@ async function runSingleArm(input: {
   const copiedRecording = join(armDir, "evidence", "recording.m4a");
   const recordingPath = existsSync(copiedRecording) ? copiedRecording : undefined;
 
-  return { mode: input.mode, armDir, recordingPath, transcriptPath, score };
+  return {
+    mode: input.mode,
+    armDir,
+    recordingPath,
+    transcriptPath,
+    score,
+    providerSessionId: report.providerSessionId,
+  };
 }
 
 async function main() {
@@ -708,6 +730,9 @@ async function main() {
     "utf8",
   );
 
+  const emptyFixturePath = join(opts.outDir, "empty-context.json");
+  if (opts.mode !== "enhanced") await writeFile(emptyFixturePath, "{}\n");
+
   if (opts.build) {
     const build = Bun.spawnSync(["bun", "run", "--cwd", "apps/desktop", "build"], {
       cwd: projectRoot,
@@ -725,10 +750,10 @@ async function main() {
     const result = await runSingleArm({
       mode,
       lang: opts.lang,
-      fixturePath,
+      fixturePath: mode === "baseline" ? emptyFixturePath : fixturePath,
       outDir: opts.outDir,
       partnerSeconds: opts.partnerSeconds,
-      build: false,
+      forkFrom: opts.forkFrom,
       env,
     });
     results.push(result);
@@ -751,6 +776,10 @@ async function main() {
     summaryLines.push(
       `## ${result.mode} (${result.score.passedCount}/${result.score.totalChecks})`,
     );
+    if (result.providerSessionId)
+      summaryLines.push(
+        `- Provider session (${opts.forkFrom ? "fork" : "fresh"}): \`${result.providerSessionId}\``,
+      );
     if (result.recordingPath) summaryLines.push(`- Recording: \`${result.recordingPath}\``);
     summaryLines.push(`- Transcript: \`${result.transcriptPath}\``);
     if (result.score.medianResponseDelayMs !== undefined) {

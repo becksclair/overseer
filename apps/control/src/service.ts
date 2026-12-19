@@ -203,7 +203,7 @@ import { PlaceBookmarkStore, formatPlaceRecall } from "./place-bookmarks.ts";
 import type { DisplayAssetRoots } from "./display-assets.ts";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { readFile, rm } from "node:fs/promises";
+import { rm } from "node:fs/promises";
 import {
   androidEnrollmentExchangeSchema,
   androidEnrollmentQrResponseSchema,
@@ -278,6 +278,12 @@ import {
   SESSION_PLAN_UPDATE_TOOL_NAME,
   SessionPlanStore,
 } from "./session-plan-store.ts";
+import {
+  createContextPointerToolBinding,
+  createSqliteContextPointerResolvers,
+  type ContextPointerPeekResolvers,
+} from "./context-pointer-peek.ts";
+import { refreshScopedPointers } from "./context-pointer-sources.ts";
 import { handleSessionPlanRoute, matchSessionPlanRoute } from "./session-plan-routes.ts";
 import {
   parseOptionalCallerNumber,
@@ -307,6 +313,7 @@ import {
   escalateToOwnerToolName,
   type OwnerPhoneEscalationHandler,
 } from "./phone-escalation-tool.ts";
+import { pairedOwnerResponse, type PairedOwnerFiles } from "./paired-owner-profile.ts";
 import type { AsyncPersonalDataScrubber } from "./personal-data-scrubber.ts";
 export { Ledger } from "./ledger.ts";
 
@@ -374,6 +381,8 @@ export type PreparedSession = {
   rollback(): void | Promise<void>;
 };
 export type OpenAiCallRequest = {
+  desktopAttemptId?: string;
+  forkPointerId?: string;
   voiceCallId?: string;
   sessionId: string;
   connectionEpoch: number;
@@ -399,6 +408,8 @@ export type OpenAiCallRequest = {
   swapGeneration?: number;
 };
 export type OpenAiCallEndRequest = {
+  desktopAttemptId?: string;
+  providerSessionId?: string;
   voiceCallId?: string;
   sessionId: string;
   connectionEpoch: number;
@@ -491,6 +502,7 @@ export type OpenAiRevokeConnectionResponse = {
 };
 
 export type OpenAiActivateConnectionRequest = {
+  desktopAttemptId?: string;
   sessionId: string;
   connectionEpoch: number;
   ticketId: string;
@@ -554,8 +566,7 @@ export type ControlServiceOptions = {
    * stay unavailable while `options.camera` can still meter and track screen-only live video.
    */
   cameraCapable?: boolean;
-  /** Desktop enrollment, readable only by the paired device holding the active camera. */
-  ownerProfilePath?: string;
+  pairedOwnerFiles?: PairedOwnerFiles;
   /** Receives every validated `client.live_video.stats` report (including `activeSource: "none"` stops). */
   onLiveVideoStats?: (report: LiveVideoStatsReport) => void;
   /** Fired when a screen-only outbound video sender stops via disconnect or call teardown. */
@@ -677,6 +688,12 @@ export type ControlServiceOptions = {
   excludeSessionFromHindsight?: (sessionId: string, threadGeneration: number) => boolean;
   /** Revision-checked shared plan checklist; defaults to a store on the ledger database. */
   sessionPlans?: SessionPlanStore;
+  canPeekContext?: (sessionId: string) => boolean;
+  preferRecordedCallback?: (id: string, clientId: string) => boolean;
+  recordedTopics?: (
+    sessionId: string,
+  ) => readonly { pointerId: string; title: string; closedMs: number }[];
+  pointerInspector?: ContextPointerPeekResolvers["t3Inspector"];
   /**
    * The enabled learning library's saved procedures, for the local desktop owner's typed tasks.
    * Without it no procedure is offered, and no task is recorded as evidence to learn from.
@@ -940,15 +957,6 @@ const ownerFaceBoxSchema = z
     message: "ownerBox bounds must satisfy xMin <= xMax and yMin <= yMax",
   });
 
-async function readOwnerProfile(path: string) {
-  try {
-    const profile = validateOwnerEmbedding(JSON.parse(await readFile(path, "utf8")));
-    return profile?.model === DEFAULT_SFACE_MODEL_NAME && profile.dims === 128 ? profile : null;
-  } catch {
-    return null;
-  }
-}
-
 const cameraIdentityHintSchema = z
   .strictObject({
     faceCount: z.number().int().min(1).max(32),
@@ -1201,6 +1209,17 @@ function describeConversationDevice(
 }
 
 // Only device-authenticated calls can bind a logical call to an Android call service.
+function desktopAttemptId(value: unknown, authenticated: AuthPrincipal) {
+  if (value === undefined) return;
+  if (
+    authenticated.kind !== "admin" ||
+    typeof value !== "string" ||
+    !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(value)
+  )
+    throw new Error("Invalid desktop attempt ID");
+  return value;
+}
+
 function androidVoiceCallId(value: unknown, authenticated: AuthPrincipal): string | undefined {
   if (value === undefined) return undefined;
   if (
@@ -1490,6 +1509,18 @@ export function createControlService(options: ControlServiceOptions = {}) {
   const authenticate = options.authenticate ?? (() => true);
   const decide = options.decide ?? (() => []);
   const clients = new Map<ServerWebSocket<SocketData>, SocketData>();
+  let pairedProfileGeneration = 0;
+  function invalidatePairedProfiles() {
+    pairedProfileGeneration++;
+    for (const [socket, client] of clients) {
+      if (client.principal.kind !== "device" || client.sessionChannel === "phone_call") continue;
+      try {
+        socket.send(JSON.stringify({ type: "camera.owner_profile.changed" }));
+      } catch {
+        // Disconnected clients discard their matcher on teardown.
+      }
+    }
+  }
   const deviceLastHttpAt = new Map<string, number>();
   const sessionPlans = options.sessionPlans ?? new SessionPlanStore(ledger.database);
   const stopSessionPlanBroadcast = sessionPlans.onChanged((plan) => {
@@ -2246,6 +2277,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         clientId: string,
         epoch: number,
         caller: typeof authenticated,
+        requireMobileOwner = false,
       ) => {
         const expectedOwner = caller.kind === "device" ? "android" : "desktop";
         const current = ledger.currentSessionConnection(sessionId);
@@ -2255,6 +2287,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
             data.clientId === clientId &&
             data.sessionId === sessionId &&
             data.epoch === epoch &&
+            (!requireMobileOwner ||
+              (data.sessionChannel !== "phone_call" && data.callDevice?.kind !== "watch")) &&
             (caller.kind === "device"
               ? data.owner === "android" &&
                 data.principal.kind === "device" &&
@@ -2262,6 +2296,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
               : data.owner === "desktop" && data.principal.kind === "admin"),
         );
       };
+      if (url.pathname === "/v1/camera/owner-profile/changed" && request.method === "POST") {
+        if (authenticated.kind !== "admin" || !authenticated.ownedDesktop)
+          return errorResponse("forbidden", "Desktop only", 403);
+        invalidatePairedProfiles();
+        return json({ ok: true });
+      }
       if (url.pathname === "/v1/camera" && request.method === "GET") {
         const saved = ledger.cameraSettings();
         const available =
@@ -2271,10 +2311,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
         return json({ available });
       }
       const cameraIdentityMatch = url.pathname.match(
-        /^\/v1\/sessions\/([^/]+)\/camera\/(identity-hint|owner-profile)$/,
+        /^\/v1\/sessions\/([^/]+)\/camera\/(identity-hint|owner-profile|owner-model)$/,
       );
-      const wantsProfile = cameraIdentityMatch?.[2] === "owner-profile";
-      if (cameraIdentityMatch && request.method === (wantsProfile ? "GET" : "POST")) {
+      const wantsOwnerAsset = cameraIdentityMatch?.[2] !== "identity-hint";
+      if (cameraIdentityMatch && request.method === (wantsOwnerAsset ? "GET" : "POST")) {
         if (authenticated.kind !== "admin" && authenticated.kind !== "device")
           return errorResponse("forbidden", "Authorized camera connection required", 403);
         const { camera } = options;
@@ -2307,27 +2347,57 @@ export function createControlService(options: ControlServiceOptions = {}) {
           (!camera.isActiveCamera || camera.isActiveCamera(sessionId, cameraId, epoch));
         if (!matchesCameraFence())
           return errorResponse("conflict", "The camera is not active for this session", 409);
-        if (wantsProfile) {
-          if (
-            authenticated.kind !== "device" ||
-            !camera.isActiveCamera ||
-            !options.canStartCamera?.(sessionId, "android")
-          )
-            return errorResponse("forbidden", "Active mobile camera call required", 403);
-          const profile = options.ownerProfilePath
-            ? await readOwnerProfile(options.ownerProfilePath)
-            : null;
+        const authorizedMobileOwner = () =>
+          authenticated.kind === "device" &&
+          ledger.cameraSettings().cameraEnabled &&
+          !options.isPhoneCallSession?.(sessionId) &&
+          options.sessionTrustTier?.(sessionId) === "owner" &&
+          isActiveCameraConnection(sessionId, clientId, epoch, authenticated, true) &&
+          camera.isActiveCamera?.(sessionId, cameraId, epoch) === true &&
+          options.canStartCamera?.(sessionId, "android") === true;
+        const forbidden = () =>
+          errorResponse("forbidden", "Active mobile owner camera call required", 403);
+        // An opt-out can race file I/O or the final device authentication.
+        const generation = pairedProfileGeneration;
+        const grantCurrent = () =>
+          generation === pairedProfileGeneration && authorizedMobileOwner();
+        const loadOwnerAsset = async (model: boolean) => {
+          if (!grantCurrent()) return forbidden();
+          if (!options.pairedOwnerFiles)
+            return model ? forbidden() : { enrolled: false, profile: null, revision: null };
+          const response = await pairedOwnerResponse(
+            options.pairedOwnerFiles,
+            model,
+            request.headers.get("if-none-match"),
+            grantCurrent,
+          );
+          const shared = !model && response.ok ? await response.json() : null;
+          // Authentication and the camera grant can both change during file I/O.
           const current = principal(await authenticate(request));
           if (
             current?.kind !== "device" ||
+            authenticated.kind !== "device" ||
             current.deviceId !== authenticated.deviceId ||
-            !ledger.cameraSettings().cameraEnabled ||
-            !isActiveCameraConnection(sessionId, clientId, epoch, current) ||
-            !matchesCameraFence() ||
-            !options.canStartCamera(sessionId, "android")
+            !grantCurrent()
           )
-            return errorResponse("forbidden", "Active mobile camera call required", 403);
-          return Response.json({ profile }, { headers: { "Cache-Control": "private, no-store" } });
+            return forbidden();
+          if (!shared) return response;
+          const profile = validateOwnerEmbedding(shared.profile);
+          const revision = shared.revision;
+          if (
+            profile?.model !== DEFAULT_SFACE_MODEL_NAME ||
+            profile.dims !== 128 ||
+            typeof revision !== "string" ||
+            !/^[A-Za-z0-9-]+$/u.test(revision)
+          )
+            return { enrolled: false, profile: null, revision: null };
+          return { enrolled: true, profile, revision };
+        };
+        if (wantsOwnerAsset) {
+          const result = await loadOwnerAsset(cameraIdentityMatch[2] === "owner-model");
+          if (generation !== pairedProfileGeneration) return forbidden();
+          if (result instanceof Response) return result;
+          return Response.json(result, { headers: { "Cache-Control": "no-store" } });
         }
         let payload: unknown;
         try {
@@ -2349,6 +2419,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
         if (!matchesCameraFence())
           return errorResponse("conflict", "The camera is not active for this session", 409);
         const mobile = authenticated.kind === "device";
+        if (mobile && !authorizedMobileOwner()) return forbidden();
+        if (mobile && parsedHint.hint.ownerFaceIndex !== undefined) {
+          // A missed change notification must not let an old match reach the current call.
+          const revision = request.headers.get("x-owner-revision");
+          if (!revision) return forbidden();
+          const grant = await loadOwnerAsset(false);
+          if (grant instanceof Response || grant.revision !== revision || !grantCurrent())
+            return forbidden();
+        }
         if (!mobile && parsedHint.hint.faceCount === 1)
           return errorResponse(
             "invalid_request",
@@ -3309,8 +3388,29 @@ export function createControlService(options: ControlServiceOptions = {}) {
       }
       const catalogDeviceId = authenticated.kind === "device" ? authenticated.deviceId : undefined;
       const library = authenticated.kind === "device" && url.searchParams.get("view") === "library";
-      if (url.pathname === "/v1/sessions/status" && request.method === "GET")
-        return json(sessionCatalogStatusSchema.parse(ledger.sessionCatalogStatus(catalogDeviceId)));
+      const canListTopics =
+        authenticated.kind === "admin" &&
+        authenticated.ownedDesktop === true &&
+        !!options.recordedTopics;
+      if (url.pathname === "/v1/openai/recorded-topics" && request.method === "GET") {
+        if (!canListTopics) return errorResponse("forbidden", "Recorded topics unavailable", 403);
+        const id = url.searchParams.get("sessionId");
+        if (!id || !options.canPeekContext?.(id))
+          return errorResponse("forbidden", "Recorded topics unavailable", 403);
+        return Response.json(options.recordedTopics!(id), {
+          headers: { "Cache-Control": "no-store" },
+        });
+      }
+      if (url.pathname === "/v1/sessions/status" && request.method === "GET") {
+        const status = sessionCatalogStatusSchema.parse(
+          ledger.sessionCatalogStatus(catalogDeviceId),
+        );
+        return json(
+          canListTopics && url.searchParams.get("topics") === "1"
+            ? { ...status, recordedTopics: true }
+            : status,
+        );
+      }
       if (url.pathname === "/v1/sessions" && request.method === "GET") {
         try {
           const limit = sessionCatalogLimit(url);
@@ -3540,6 +3640,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               cameraEnabled: update.camera_enabled,
             });
             if (!saved.cameraEnabled) {
+              invalidatePairedProfiles();
               options.camera?.closeAll();
               for (const [sessionId, entry] of liveVideoTelemetry) {
                 if (entry.activeSource === "camera") {
@@ -4399,6 +4500,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           }
           const toolContext = daemonToolContext(sessionId, undefined, authenticated);
           const activated = await options.activateOpenAiConnection({
+            desktopAttemptId: desktopAttemptId(body.desktopAttemptId, authenticated),
             sessionId,
             connectionEpoch: body.connectionEpoch,
             ticketId: body.ticketId.trim(),
@@ -4621,6 +4723,17 @@ export function createControlService(options: ControlServiceOptions = {}) {
           }
           const allowPhoneCallRecording =
             process.env.OVERSEER_VOICE_SELFTEST_ALLOW_PHONE_RECORDING === "1";
+          const forkPointerId = body.forkPointerId;
+          if (
+            forkPointerId !== undefined &&
+            (typeof forkPointerId !== "string" ||
+              !/^[A-Za-z0-9_-]{1,128}$/.test(forkPointerId) ||
+              authenticated.kind !== "admin" ||
+              !authenticated.ownedDesktop ||
+              requestsPhoneCall ||
+              body.analysisSwap !== undefined)
+          )
+            throw new Error("Invalid owner topic fork request");
           const recordCalls =
             sessionChannel === "phone_call"
               ? allowPhoneCallRecording
@@ -4633,6 +4746,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 : undefined;
           return json(
             await options.createOpenAiCall({
+              desktopAttemptId: desktopAttemptId(body.desktopAttemptId, authenticated),
+              ...(typeof forkPointerId === "string" && { forkPointerId }),
               sessionId: body.sessionId,
               connectionEpoch: body.connectionEpoch,
               sdp: body.sdp,
@@ -4676,6 +4791,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
             typeof body.connectionEpoch !== "number" ||
             !Number.isInteger(body.connectionEpoch) ||
             body.connectionEpoch < 1 ||
+            (body.providerSessionId !== undefined &&
+              (typeof body.providerSessionId !== "string" ||
+                !/^[A-Za-z0-9_-]{1,256}$/.test(body.providerSessionId))) ||
             (body.reason !== undefined && body.reason !== "media-recovery")
           )
             throw new Error("Invalid OpenAI call teardown request");
@@ -4683,6 +4801,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
             ledger.assertSessionAuthorized(body.sessionId, authenticated.deviceId);
           const voiceCallId = androidVoiceCallId(body.voiceCallId, authenticated);
           const result = await options.endOpenAiCall({
+            desktopAttemptId: desktopAttemptId(body.desktopAttemptId, authenticated),
+            ...(typeof body.providerSessionId === "string"
+              ? { providerSessionId: body.providerSessionId }
+              : {}),
             ...(voiceCallId ? { voiceCallId } : {}),
             sessionId: body.sessionId,
             connectionEpoch: body.connectionEpoch,
@@ -5000,6 +5122,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
                   displayName: persona.displayName,
                   ...(persona.language ? { language: persona.language } : {}),
                 },
+                ...(init.provider === "openai" &&
+                init.owner === "desktop" &&
+                data.principal.kind === "admin" &&
+                data.principal.ownedDesktop &&
+                options.preferRecordedCallback?.(init.sessionId, data.clientId)
+                  ? { preferRecordedCallback: true }
+                  : {}),
                 ...(init.provider === "openai" && data.useOpenAiNegotiatedChannel
                   ? { openaiDataChannelId: OPENAI_WEBRTC_DATA_CHANNEL_ID }
                   : {}),
@@ -6604,6 +6733,29 @@ export function createControlService(options: ControlServiceOptions = {}) {
               authorizePluginCall,
             })
           : undefined;
+      // Binding precedes dispatch admission. The run and owner were checked above,
+      // but activeToolDispatch cannot resolve this task until the operator accepts it.
+      const pointerEligible = () =>
+        !options.isPhoneCallSession?.(sessionId) && options.canPeekContext?.(sessionId) === true;
+      const pointerAccess = () => isOwnerCurrent() && pointerEligible();
+      const pointers =
+        !lookup &&
+        !ephemeralReplay &&
+        !effectivePhoneTrust &&
+        (trigger === "user" || allowVoicePlugins) &&
+        pointerEligible()
+          ? createContextPointerToolBinding({
+              store: ledger.contextPointers,
+              currentSessionId: sessionId,
+              trustTier: "owner",
+              resolvers: createSqliteContextPointerResolvers({
+                database: ledger.database,
+                subagents: ledger.subagents,
+                routineTranscripts: ledger.routineTranscripts,
+                ...(options.pointerInspector && { t3Inspector: options.pointerInspector }),
+              }),
+            })
+          : undefined;
       const sessionPlanBinding =
         !lookup && (trigger === "user" || ephemeralReplay)
           ? createSessionPlanToolBinding({
@@ -6662,6 +6814,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...(voiceCallBinding?.tools ?? []),
           ...(nodeReplBinding?.tools ?? []),
           ...(sessionPlanBinding?.tools ?? []),
+          ...(pointers?.tools ?? []),
           ...(portable?.tools ?? []),
         ],
         async invoke(name, args, call) {
@@ -6837,6 +6990,18 @@ export function createControlService(options: ControlServiceOptions = {}) {
               return result;
             }
             if (!isCurrent()) return denied;
+            if (isUntrustedToolResult(result)) turnTainted = true;
+            return result;
+          }
+          if (pointers?.tools.some((tool) => tool.name === name)) {
+            if (!pointerAccess()) return denied;
+            try {
+              refreshScopedPointers(ledger, sessionId, expected.threadGeneration);
+            } catch (error) {
+              options.onError?.(error);
+            }
+            const result = await pointers.invoke(name, args, call);
+            if (call.signal?.aborted || !pointerAccess()) return denied;
             if (isUntrustedToolResult(result)) turnTainted = true;
             return result;
           }

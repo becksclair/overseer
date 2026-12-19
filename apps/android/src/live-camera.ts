@@ -41,11 +41,14 @@ export type NativeLiveCamera = {
   }): Promise<LiveCameraState>;
   switchFacing(options: { facing: CameraFacing }): Promise<LiveCameraState>;
   stop(options?: { reason?: string }): Promise<{ stopped: boolean; traceDir?: string }>;
-  loadOwnerProfile(options: { cameraId: string }): Promise<{ profile: OwnerEmbedding | null }>;
+  loadOwnerProfile(options: {
+    cameraId: string;
+  }): Promise<{ profile: OwnerEmbedding | null; revision?: string | null }>;
   postIdentityHint(options: {
     cameraId: string;
     hint: NativeIdentityHintPost;
-  }): Promise<{ accepted: boolean }>;
+    revision?: string;
+  }): Promise<{ accepted: boolean; denied?: boolean }>;
   addListener(
     event: "state",
     listener: (state: LiveCameraState) => void,
@@ -123,17 +126,29 @@ export function createLiveCameraControls(
   function handleIdentityHint(event: NativeIdentityHintEvent) {
     const { cameraId } = event;
     if (!canMatch(cameraId)) return;
-    matcher ??= createMobileOwnerIdentityMatcher({
-      loadOwnerProfile: async () => {
-        const { profile } = await native.loadOwnerProfile({ cameraId });
-        if (!canMatch(cameraId)) throw new Error("Camera changed while loading owner profile");
-        return profile;
-      },
-      sendIdentityHint: async ({ hint }) => {
-        if (!canMatch(cameraId)) return { accepted: false };
-        return native.postIdentityHint({ cameraId, hint });
-      },
-    });
+    if (!matcher) {
+      let revision: string | null = null;
+      matcher = createMobileOwnerIdentityMatcher({
+        loadOwnerProfile: async () => {
+          revision = null;
+          const response = await native.loadOwnerProfile({ cameraId });
+          if (!canMatch(cameraId)) throw new Error("Camera changed while loading owner profile");
+          // Local-only enrollments and daemons without explicit sharing grants are ineligible.
+          if (!response.profile || !response.revision?.trim()) return null;
+          revision = response.revision;
+          return response.profile;
+        },
+        currentRevision: () => (canMatch(cameraId) ? revision : null),
+        sendIdentityHint: async ({ hint }) => {
+          if (!canMatch(cameraId)) return { accepted: false };
+          return native.postIdentityHint({
+            cameraId,
+            hint,
+            ...(hint.ownerFaceIndex !== undefined && revision ? { revision } : {}),
+          });
+        },
+      });
+    }
     void matcher.handleEvent(event).catch(() => {});
   }
 
@@ -366,6 +381,7 @@ export function createLiveCameraControls(
 
   return {
     syncAvailability,
+    invalidateOwnerProfile: disposeMatcher,
     stop,
     currentState: () => state,
     async onCallEnded() {

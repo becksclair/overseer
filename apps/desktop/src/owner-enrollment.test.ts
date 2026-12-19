@@ -503,6 +503,33 @@ describe("createOwnerFaceController", () => {
     expect(h.counts().embedderCloses).toBe(1);
   });
 
+  test("paired sharing is off by default, bound to this enrollment and reversible", async () => {
+    const enrolledAt = "2026-12-17T19:30:00Z";
+    let shared = false;
+    const h = createHarness({
+      loadOwnerProfile: async () => ({
+        version: 1,
+        model: OWNER_ENROLLMENT_MODEL_NAME,
+        dims: 2,
+        vector: [1, 0],
+        enrolledAt,
+        ...(shared ? { pairedRevision: "revision" } : {}),
+      }),
+      shareOwnerProfile: async (at, enabled) => {
+        expect(at).toBe(enrolledAt);
+        shared = enabled;
+        return { ok: true, notificationFailed: !enabled };
+      },
+    });
+    await h.controller.load();
+    expect(h.controller.statusView().shared).toBeFalse();
+    expect(await h.controller.setSharing(true)).toBeTrue();
+    expect(h.controller.statusView().shared).toBeTrue();
+    expect(await h.controller.setSharing(false)).toBeTrue();
+    expect(h.controller.statusView().shared).toBeFalse();
+    expect(h.controller.statusView().note).toContain("Could not notify paired devices");
+  });
+
   test("removes an enrolled face profile, notifies live runtime, and preserves state on failure", async () => {
     let allowClear = false;
     const h = createHarness({

@@ -20,6 +20,7 @@ import type { DesktopFiles } from "./desktop-files.ts";
 import { createDesktopPhrases } from "./desktop-phrases.ts";
 import type { CameraSessions } from "./camera-sessions.ts";
 import { summarizeFramePose, type SpatialTraceRing } from "./analysis-spatial-trace.ts";
+import { LiveForkRegistry } from "./live-fork-registry.ts";
 import { createAnalysisReplay, type AnalysisReplayHooks } from "./analysis-replay.ts";
 import { AnalysisTurnLedger } from "./analysis-turn-ledger.ts";
 import { AnalysisContextLedger } from "./analysis-context-ledger.ts";
@@ -56,10 +57,18 @@ import {
   buildDeterministicCallEpisode,
   CallEpisodeStore,
   refineCallEpisodeWithBrain,
+  type CallEpisodeSummary,
   type CallEpisodeTaskInput,
   type CallEpisodeTurnInput,
   type EpisodeRefinerBrain,
 } from "./call-episodes.ts";
+import { fastPeekPointers } from "./context-pointer-peek.ts";
+import {
+  computePointerIndexDelta,
+  renderLivePointerIndex,
+  type PointerIndexSnapshot,
+} from "./context-pointers.ts";
+import { refreshScopedPointers } from "./context-pointer-sources.ts";
 import {
   formatHindsightMemories,
   LiveContextBriefingBuilder,
@@ -277,6 +286,11 @@ import {
   loadSkyphoneSkills,
   type LoadedSkyphoneSkill,
 } from "./phone-call-prompt.ts";
+import {
+  buildValidatedPhoneCallLessonsSection,
+  type PhoneCallLearningStore,
+} from "./phone-call-learning.ts";
+import { keypadDocRef, PhoneCallObservation } from "./phone-call-observation.ts";
 import { fitImage } from "./image-fit.ts";
 import type { WorkGraphForegroundTaskInput } from "./work-graph.ts";
 
@@ -554,6 +568,8 @@ export type OperatorRuntimeOptions = Omit<
   };
   ledger?: Ledger;
   nativeLearning?: { paths: NativeReviewPaths; signal: AbortSignal };
+  /** Borrowed, profile-local store. No approval authority is exposed to phone sessions. */
+  phoneCallLearning?: PhoneCallLearningStore;
   operators: OperatorManagerContract & {
     /** Multi-driver managers can check the generation's own backend before a queue claim. */
     probeGeneration?(voiceSessionId: string, threadGeneration: number): Promise<void>;
@@ -572,6 +588,8 @@ export type OperatorRuntimeOptions = Omit<
   listLearnedProcedures?: () => readonly string[];
   /** Enable/disable the owner startup context briefing and episodic memory (defaults to true). */
   liveContextEnabled?: boolean;
+  liveForksEnabled?: boolean;
+  selftestForkFrom?: string;
   /** Optional synthetic dev/selftest fixture backing the owner startup briefing and mid-call recall. */
   liveContextFixture?: LiveContextFixture;
   /** Override pre-connect async source race budget in milliseconds (default 750ms). */
@@ -623,6 +641,13 @@ export type OperatorRuntimeOptions = Omit<
       observer?: (sessionId: string, providerSessionId: string) => void,
     ) => void;
     createCall(input: {
+      forkFrom?: {
+        providerSessionId: string;
+        required: boolean;
+        briefing?: string;
+        isCurrent?: () => boolean;
+      };
+      onStored?: (providerSessionId: string) => void;
       voiceSessionId: string;
       isMediaReconnect?: boolean;
       supportsAnalysisSwap?: boolean;
@@ -655,11 +680,13 @@ export type OperatorRuntimeOptions = Omit<
       answerSdp: string;
       providerSessionId: string;
       replacedProviderSessionId?: string;
+      forkedFrom?: string;
     }>;
     attachInstantConnectCall?(input: {
       voiceSessionId: string;
       providerSessionId: string;
       expectedBindingToken?: string;
+      onStored?: (providerSessionId: string) => void;
       deferredPersonaInstructions?: string;
       sessionChannel?: SessionChannel;
       speechEagerness?: OpenAiSpeechEagerness;
@@ -681,6 +708,11 @@ export type OperatorRuntimeOptions = Omit<
       priorDialogueAgeMs?: number;
       warmedBriefing?: InstantConnectBriefingInput;
       currentBriefing?: InstantConnectBriefingInput;
+      finishBriefing?: () => Promise<{
+        currentBriefing?: InstantConnectBriefingInput;
+        coveredAreas?: readonly OwnerBriefingArea[];
+        allowCleanStartupCapture: boolean;
+      }>;
       briefingDeltaOptions?: ComputeBriefingDeltaOptions;
       signal?: AbortSignal;
     }): Promise<{
@@ -729,6 +761,8 @@ export type OperatorRuntimeOptions = Omit<
     ): boolean;
     /** Silent background for the voice model; see `prepare_context`. */
     addBackground?(input: {
+      volatile?: boolean;
+      isCurrent?: () => boolean;
       onSent?: () => void;
       voiceSessionId: string;
       providerSessionId: string;
@@ -1546,6 +1580,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   };
   const androidCallIntents = new Map<string, AndroidCallIntent>();
   type OpenAiCreation = {
+    desktopAttemptId?: string;
+    providerSessionId?: string;
     owner: { connectionEpoch: number; voiceCallId?: string };
     ended: boolean;
     analysisSwap?: "enter" | "exit";
@@ -1554,6 +1590,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     retryHangup?: () => Promise<void>;
   };
   const creatingOpenAiCalls = new Map<string, OpenAiCreation>();
+  // A final DELETE can overtake a POST whose body is still arriving. A resume
+  // advances the ledger epoch, at which point those POSTs fail the epoch check.
+  const cancelledDesktopAttempts = new Map<string, Set<string>>();
+  function assertDesktopAttempt(sessionId: string, id?: string) {
+    if (id && cancelledDesktopAttempts.get(sessionId)?.has(id))
+      throw new Error("Desktop voice attempt already ended");
+  }
   const analysisCoordinator = options.analysisMode
     ? new AnalysisModeCoordinator(options.analysisMode.brain, options.analysisMode.onPinsChanged)
     : undefined;
@@ -1640,6 +1683,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     }
   };
   type OpenAiConnection = {
+    desktopAttemptId?: string;
+    forkParent?: string;
+    closedAtMs?: number;
+    closedThroughSequence?: number;
     callDevice?: CallDevice;
     connectionEpoch: number;
     providerSessionId: string;
@@ -1651,6 +1698,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     state: "ready" | "provider-ended" | "closed";
     startedAtIso?: string;
     briefedFingerprints?: Set<string>;
+    deliveredPeeks?: Set<string>;
+    pointerSnapshot?: PointerIndexSnapshot;
+    pointerBinding?: Pick<ContextSnapshot, "threadGeneration" | "contextEpoch">;
+    episodeSaved?: boolean;
     ownerBriefingBlock?: string;
     ownerBriefingCovers?: readonly OwnerBriefingArea[];
     privateStartup?: boolean;
@@ -1659,6 +1710,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     sessionChannel?: SessionChannel;
     /** Direct live/bridge phone-call tool binding, shared with runtime.invokePhoneCallTool. */
     phoneCallTools?: OperatorToolBinding;
+    phoneObservation?: PhoneCallObservation;
     pendingMediaReplacement?: boolean;
     capture?: (eventIds: readonly string[]) => void;
     standby?: boolean;
@@ -1792,6 +1844,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       .digest("hex");
   };
   const invalidateWarmTicketsForDevice = async (deviceId: string) => {
+    ownerBriefingBuilder.invalidateCaches();
     const principalKey = `device:${deviceId}`;
     const orphanedTicketIds: string[] = [];
     for (const [ticketId, meta] of warmTicketsById.entries()) {
@@ -1926,6 +1979,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       }, Date.now)
     : undefined;
   const callEpisodes = new CallEpisodeStore(ledger.database);
+  const forkRegistry =
+    options.liveForksEnabled && options.openAiRealtime?.recordCallsEnabled
+      ? new LiveForkRegistry(ledger)
+      : undefined;
   const sharedSessionPlans = options.sessionPlans ?? new SessionPlanStore(ledger.database);
   const episodeRefinerAbort = new AbortController();
   const pendingEpisodeRefines = new Set<Promise<void>>();
@@ -1960,12 +2017,41 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       : {}),
   });
 
+  const saveIndexedEpisode = (episode: CallEpisodeSummary, connection: OpenAiConnection) => {
+    callEpisodes.save(episode);
+    // An indexing failure must not discard the episode or block hangup. Fork eligibility
+    // needs separate provider storage/finalization evidence, not just a provider ID.
+    try {
+      ledger.contextPointers.upsertPointer({
+        parentSessionId: episode.voiceSessionId,
+        kind: connection.forkParent ? "live_fork" : "episode",
+        ...(connection.forkParent && { parentPointerId: connection.forkParent }),
+        refId: episode.episodeId,
+        providerSessionId: episode.providerSessionId,
+        title: episode.topics.join(", ") || episode.endedAt,
+        summary: episode.summary,
+        topics: episode.topics,
+        openLoops: episode.openLoops,
+        state: "completed",
+        trust: connection.privateStartup ? "untrusted_external" : "owner_memory",
+        createdAt: episode.startedAt,
+        completedAt: episode.endedAt,
+      });
+    } catch (error) {
+      options.onError?.(error);
+    }
+  };
   const recordClosedCallEpisode = (
     sessionId: string,
     connection: OpenAiConnection,
     endingRegister: "friendly" | "flirting" | "task" | "upset" | undefined,
   ) => {
-    if (options.liveContextEnabled === false || !connection.providerSessionId) return;
+    if (
+      options.liveContextEnabled === false ||
+      !connection.providerSessionId ||
+      connection.episodeSaved
+    )
+      return;
     const gen = ledger.operatorGeneration(sessionId);
     if (gen && options.isSessionExcludedFromHindsight?.(sessionId, gen.threadGeneration)) return;
     const prefixes = [
@@ -1979,6 +2065,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const excludedTaskIds = new Set<string>();
     const startedAtMs = connection.startedAtIso ? Date.parse(connection.startedAtIso) : 0;
     for (const event of events) {
+      if (
+        connection.closedThroughSequence !== undefined &&
+        event.sequence > connection.closedThroughSequence
+      )
+        break;
       if (event.taskId && event.ingestionPolicy === "exclude") {
         excludedTaskIds.add(event.taskId);
         tasksById.delete(event.taskId);
@@ -2022,7 +2113,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         tasksById.set(event.taskId, existing);
       }
     }
-    const endedAt = new Date().toISOString();
+    const endedAt = new Date(connection.closedAtMs ?? Date.now()).toISOString();
     const episodeLocale = sessionLocale(sessionId);
     const episodeAssistantName = (() => {
       try {
@@ -2045,8 +2136,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     });
     if (!baseline) return;
     try {
-      callEpisodes.save(baseline, endedAt);
-    } catch {
+      saveIndexedEpisode(baseline, connection);
+      connection.episodeSaved = true;
+    } catch (error) {
+      options.onError?.(error);
       return;
     }
     const refiner = options.episodeRefiner;
@@ -2064,10 +2157,18 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     })
       .then((refined) => {
         if (!refined || closing) return;
-        // Confirm session was not deleted before persisting the refined summary.
-        if (!ledger.database.query("SELECT 1 FROM sessions WHERE session_id = ?").get(sessionId))
+        // Never recreate a deleted episode, even if a session ID was reused during refinement.
+        if (
+          !ledger.database
+            .query(
+              "SELECT 1 FROM call_episode_summaries WHERE voice_session_id = ? AND episode_id = ?",
+            )
+            .get(sessionId, baseline.episodeId)
+        )
           return;
-        callEpisodes.save(refined);
+        if (gen && options.isSessionExcludedFromHindsight?.(sessionId, gen.threadGeneration))
+          return;
+        saveIndexedEpisode(refined, connection);
       })
       .catch(() => undefined);
     pendingEpisodeRefines.add(job);
@@ -2083,6 +2184,27 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       (connection?.state === "ready" && connection.sessionChannel === "phone_call") ||
       options.isPhoneCallSession?.(sessionId) === true
     );
+  };
+  const phoneLessons = (direction: PhoneCallDirection) => {
+    try {
+      return options.phoneCallLearning?.listValidatedLessons({ direction }) ?? [];
+    } catch (error) {
+      options.onError?.(error);
+      return [];
+    }
+  };
+  const phoneOperatorLessons = (direction: PhoneCallDirection, locale: VoiceLocale) =>
+    buildValidatedPhoneCallLessonsSection(phoneLessons(direction), { direction, locale });
+  const finishPhoneObservation = (
+    connection: OpenAiConnection,
+    ending: "completed" | "transferred" | "disconnected",
+  ) => {
+    if (!connection.phoneObservation || !options.phoneCallLearning) return;
+    try {
+      connection.phoneObservation.finish(options.phoneCallLearning, ending);
+    } catch (error) {
+      options.onError?.(error);
+    }
   };
   const emitPhoneCallToolEvent = (event: PhoneCallToolEvent) => {
     if (event.name === endPhoneCallToolName && event.outcome === "completed") {
@@ -2152,7 +2274,38 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           }) ??
             true),
         adapter: options.phoneCallControl,
-        onEvent: emitPhoneCallToolEvent,
+        onKeypadFailure() {
+          const observation = connection.phoneObservation;
+          if (
+            !observation ||
+            openAiConnections.get(sessionId) !== connection ||
+            connection.state !== "ready" ||
+            connection.sessionChannel !== "phone_call" ||
+            sessionAuthState(sessionId) !== "external_public"
+          )
+            return;
+          observation.keypadFailed = true;
+          try {
+            return options.phoneCallLearning?.approvedPlaybookStep(
+              keypadDocRef,
+              observation.direction,
+            );
+          } catch (error) {
+            options.onError?.(error);
+            return undefined;
+          }
+        },
+        onEvent(event) {
+          if (openAiConnections.get(sessionId) !== connection) return;
+          if (
+            event.name === endPhoneCallToolName &&
+            event.outcome === "completed" &&
+            connection.state === "ready" &&
+            sessionAuthState(sessionId) === "external_public"
+          )
+            finishPhoneObservation(connection, "completed");
+          emitPhoneCallToolEvent(event);
+        },
       });
     }
     return connection.phoneCallTools;
@@ -2563,11 +2716,73 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     }
     return undefined;
   };
+  const canPeekContext = (sessionId: string) => {
+    if (
+      options.liveContextEnabled === false ||
+      phoneTrustSessions.has(sessionId) ||
+      isPhoneCallSessionId(sessionId) ||
+      sessionTrustTier(sessionId) !== "owner"
+    )
+      return false;
+    const generation = ledger.operatorGeneration(sessionId);
+    return Boolean(
+      generation &&
+      !options.isSessionExcludedFromHindsight?.(sessionId, generation.threadGeneration),
+    );
+  };
+  const forkConfigRevision = (
+    sessionId: string,
+    persona: ReturnType<Ledger["personaSnapshot"]>,
+    settings: VoiceSettings,
+    owner: NonNullable<OpenAiCallRequest["toolContext"]>,
+    device?: CallDevice,
+  ) =>
+    forkRegistry?.revision(sessionId, [
+      OPENAI_LIVE_MODEL,
+      persona.id,
+      persona.raw.live,
+      personaContracts(personaLanguage(persona)),
+      settings,
+      owner.ownerId,
+      desktopAccess?.mode(owner),
+      device,
+    ]);
+  const recordCheckpoint = (
+    sessionId: string,
+    id: string,
+    connection: OpenAiConnection | undefined,
+    revision: string,
+    depth: number,
+  ) => {
+    if (
+      closing ||
+      !connection ||
+      connection.state !== "closed" ||
+      !connection.closedAtMs ||
+      connection.privateStartup ||
+      connection.providerSessionId !== id ||
+      !canPeekContext(sessionId)
+    )
+      return;
+    // A finalized recovery leg can become a fork parent before logical hangup.
+    // Materialize its episode first; recordings without a pointer cannot fork.
+    if (connection.pendingMediaReplacement)
+      recordClosedCallEpisode(sessionId, connection, connection.lastKnownRegister);
+    forkRegistry?.stored(sessionId, id, revision, depth, connection.closedAtMs);
+  };
   const weatherByLocality = new Map<string, WeatherBrief>();
   const recentWeather = (fix: CallLocality) => {
     const key = weatherKey(fix);
     const cached = weatherByLocality.get(key);
     return cached && isFreshWeather(cached) ? cached : undefined;
+  };
+  const warmSlotOccupied = (sessionId: string) => {
+    const previous = openAiConnections.get(sessionId);
+    return (
+      creatingOpenAiCalls.has(sessionId) ||
+      previous?.state === "ready" ||
+      previous?.pendingMediaReplacement
+    );
   };
   const currentVoice = (sessionId: string) => {
     const connection = openAiConnections.get(sessionId);
@@ -3039,10 +3254,16 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
 
   /** A committed Reset leaves the superseded generation's in-process state behind. */
   const afterReset = (sessionId: string) => {
+    ownerBriefingBuilder.invalidateCaches();
     snapshots.clear(sessionId);
     clearVisualContext(sessionId);
     const connection = openAiConnections.get(sessionId);
     connection?.screen?.finish();
+    if (connection) {
+      delete connection.pointerBinding;
+      delete connection.pointerSnapshot;
+      connection.deliveredPeeks?.clear();
+    }
     // An offer belongs to the conversation Reset left behind.
     if (connection) endOffer(connection);
     bookmarks.clear(sessionId);
@@ -3159,6 +3380,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     for (const sessionId of sessionIds) {
       sessionOperators.delete(sessionId);
       openAiConnections.delete(sessionId);
+      cancelledDesktopAttempts.delete(sessionId);
       options.camera?.closeSession(sessionId);
       androidCallIntents.delete(sessionId);
       options.openAiRealtime?.closeCall(sessionId);
@@ -3461,6 +3683,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     // A call that is only replacing its media keeps its camera, but pauses video metering until
     // the replacement provider leg is ready so disconnected seconds are never billed to the old leg.
     if (!recovering) {
+      finishPhoneObservation(connection, "disconnected");
       activePhoneCalls.delete(sessionId);
       options.camera?.closeSession(sessionId);
       options.analysisMode?.spatialTrace?.clearSession(sessionId);
@@ -3496,6 +3719,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       ? (currentRegister ?? connection.lastKnownRegister)
       : undefined;
     connection.state = "closed";
+    connection.closedAtMs = Date.now();
     desktopAccess?.endCall(sessionId, connection.connectionEpoch);
     connection.screen?.finish();
     delete connection.surroundings;
@@ -3555,7 +3779,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         .catch((error: unknown) => options.onError?.(error));
     }
     // Buffered words flushed by closeCall still belong to the peer being replaced.
-    if (closed.recoveryIntent) closed.originEventSequence = ledger.sessionEventSequence(sessionId);
+    // Recording finalization can arrive after the next leg has already ended.
+    if (recovering) {
+      connection.closedThroughSequence = ledger.sessionEventSequence(sessionId);
+      if (closed.recoveryIntent) closed.originEventSequence = connection.closedThroughSequence;
+    }
     connection.pendingMediaReplacement = recovering;
     if (recovering) {
       const lane = quietLanes.get(sessionId);
@@ -5614,6 +5842,20 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           }
           return outboundErrands.handleOwnerEscalation(escalation);
         }),
+      canPeekContext,
+      recordedTopics: forkRegistry ? (id) => forkRegistry.topics(id) : undefined,
+      preferRecordedCallback: (id, clientId) => {
+        const previous = openAiConnections.get(id);
+        return !!(
+          forkRegistry &&
+          previous?.state === "closed" &&
+          previous.toolContext?.ownerId === clientId &&
+          !previous.privateStartup &&
+          canPeekContext(id) &&
+          forkRegistry.recent(id, previous.providerSessionId)
+        );
+      },
+      ...(t3Inspector && { pointerInspector: t3Inspector }),
       ...(options.phoneCalendar
         ? {
             phoneCalendar: (sessionId, phoneLineSettings, isCurrent) => {
@@ -5930,7 +6172,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             return { ok: false, takenOver: false, reason: "No active phone call to take over." };
           }
           const bridge = options.phoneLineControl ?? service?.phoneLineControl;
+          const observation =
+            sessionAuthState(sessionId) === "external_public" ? conn.phoneObservation : undefined;
           if (!bridge) {
+            if (observation) observation.transferFailed = true;
             return {
               ok: false,
               takenOver: false,
@@ -5952,6 +6197,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               reason,
             });
           } catch (error) {
+            if (observation) observation.transferFailed = true;
             return {
               ok: false,
               takenOver: false,
@@ -5961,13 +6207,17 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   : "Could not send take over command to phone-line device.",
             };
           }
+          if (openAiConnections.get(sessionId) !== conn || conn.state !== "ready")
+            return { ok: false, takenOver: false, reason: "Phone call changed during takeover." };
           if (!ack.ok) {
+            if (observation) observation.transferFailed = true;
             return {
               ok: false,
               takenOver: false,
               reason: ack.error ?? "Phone-line take over command was rejected.",
             };
           }
+          finishPhoneObservation(conn, "transferred");
           // Drop Marta's Realtime session while keeping the cellular call alive on the phone.
           closeOpenAiConnection(sessionId, conn, false);
           activePhoneCalls.delete(sessionId);
@@ -6020,6 +6270,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         comparison: callConnectLatency.compareBeforeAfter(surface),
       }),
       onSettingsChanged: async (affectedSessionIds?: readonly string[]) => {
+        ownerBriefingBuilder.invalidateCaches();
         if (!affectedSessionIds) {
           warmTicketsById.clear();
         } else {
@@ -6029,6 +6280,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       },
       onAndroidDeviceRevoked: invalidateWarmTicketsForDevice,
       onDeletionPreviewCreated: async (scope) => {
+        ownerBriefingBuilder.invalidateCaches();
         if (scope.kind === "all") {
           warmTicketsById.clear();
           await options.instantConnect?.invalidateAll("session_reset");
@@ -6087,7 +6339,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   code: "conflict",
                 });
               }
-              if (openAiConnections.has(sessionId) || creatingOpenAiCalls.has(sessionId)) {
+              if (warmSlotOccupied(sessionId)) {
                 throw Object.assign(new Error("Session already has an active OpenAI voice call"), {
                   status: 409,
                   code: "conflict",
@@ -6188,6 +6440,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 surface,
                 mediaProfile,
               });
+              if (options.liveContextEnabled !== false) {
+                void ownerBriefingBuilder
+                  .prefetchLocalNotes(sessionId)
+                  .catch((error: unknown) => options.onError?.(error));
+              }
               const ticket = await options.instantConnect!.warmSession({
                 sessionId,
                 principalKey,
@@ -6313,6 +6570,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         options.instantConnect && options.openAiRealtime?.attachInstantConnectCall
           ? async ({
               sessionId,
+              desktopAttemptId,
               connectionEpoch,
               ticketId,
               providerSessionId,
@@ -6342,7 +6600,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 return intent;
               };
               const owner = assertOwner();
-              if (openAiConnections.has(sessionId) || creatingOpenAiCalls.has(sessionId)) {
+              assertDesktopAttempt(sessionId, desktopAttemptId);
+              if (warmSlotOccupied(sessionId)) {
                 throw Object.assign(
                   new Error("Voice call is already active or starting for this session"),
                   { status: 409, code: "conflict" },
@@ -6469,8 +6728,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 expectedContextEpoch: binding.contextEpoch,
               };
               let initialContext: ContextSnapshot;
+              let allTasksTerminal: boolean | undefined;
               try {
-                initialContext = ledger.captureContextSnapshot(snapshotRequest).snapshot;
+                ({ snapshot: initialContext, allTasksTerminal } =
+                  ledger.captureContextSnapshot(snapshotRequest));
               } catch (error) {
                 abandonActivatedProviderSession(providerSessionId, warmMeta.bindingToken);
                 throw error;
@@ -6486,6 +6747,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               const drained = Promise.withResolvers<void>();
               const creation: OpenAiCreation = {
                 owner,
+                desktopAttemptId,
+                providerSessionId,
                 ended: false,
                 abort: new AbortController(),
                 drained: drained.promise,
@@ -6533,6 +6796,16 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 let effectiveOwnerBriefingCovers: readonly OwnerBriefingArea[] | undefined;
                 let privateStartup = false;
                 let connection: OpenAiConnection;
+                const warmRevision =
+                  recordCall && toolContext && allTasksTerminal && canPeekContext(sessionId)
+                    ? forkConfigRevision(
+                        sessionId,
+                        persona,
+                        settings.desired,
+                        toolContext,
+                        callDevice,
+                      )
+                    : undefined;
                 let attached: {
                   providerSessionId: string;
                   sidebandUrl: string;
@@ -6542,25 +6815,19 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   deliveredThinkingTexts?: string[];
                 };
                 try {
-                  currentBriefing =
+                  const ready = Promise.withResolvers<void>();
+                  const pendingBriefing =
                     options.liveContextEnabled !== false
-                      ? await ownerBriefingBuilder.prepareOwnerBriefing({
+                      ? ownerBriefingBuilder.prepareOwnerBriefing({
                           sessionId,
                           timeZone: callDevice?.timeZone,
                           locale,
                           signal: creation.abort.signal,
+                          sidebandReady: ready.promise,
                         })
                       : undefined;
-                  effectiveOwnerBriefingBlock = currentBriefing?.instructionsBlock;
-                  effectiveOwnerBriefingCovers = currentBriefing?.coveredAreas;
-                  privateStartup = Boolean(
-                    surroundings.location || currentBriefing?.hasUntrustedExternal,
-                  );
+                  void pendingBriefing?.catch(() => {});
                   const ownerInstructionsBase = `${persona.raw.live}\n\n${contracts.openAiLiveCallRules}${desktopRules ? `\n\n${contracts.openAiLiveDesktopRules}` : ""}\n\n${contracts.spokenFarewellRule}\n\n${localDeviceContext(service.conversationDeviceContext(sessionId, undefined, callDevice), surroundings, locale)}`;
-                  const effectiveLiveInstructions = effectiveOwnerBriefingBlock
-                    ? `${ownerInstructionsBase}\n\n${effectiveOwnerBriefingBlock}`
-                    : ownerInstructionsBase;
-
                   // Priority order: Active tasks and newest Recent dialogue MUST precede long
                   // background Owner briefing so recent turns are never evicted by a large dossier.
                   const activationSections: Record<string, string | undefined> = {};
@@ -6581,23 +6848,50 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                       .map((turn) => `${turn.role === "user" ? "User" : "Assistant"}: ${turn.text}`)
                       .join("\n");
                   }
-                  if (currentBriefing?.greetingHint?.trim()) {
-                    activationSections["Greeting context"] = currentBriefing.greetingHint.trim();
-                  }
-                  if (surroundings.location || surroundings.weather || surroundings.motion) {
-                    activationSections["Local surroundings"] = localDeviceContext(
-                      service.conversationDeviceContext(sessionId, undefined, callDevice),
-                      surroundings,
-                      locale,
+                  const finishBriefing = async () => {
+                    ready.resolve();
+                    currentBriefing = await pendingBriefing;
+                    creation.abort.signal.throwIfAborted();
+                    assertOwner();
+                    const current = ledger.operatorGeneration(sessionId);
+                    if (
+                      creation.ended ||
+                      sessionTrustTier(sessionId) !== "owner" ||
+                      isPhoneCallSessionId(sessionId) ||
+                      current?.threadGeneration !== binding?.threadGeneration ||
+                      current?.contextEpoch !== binding?.contextEpoch ||
+                      latestSessionOwnerEventId(ledger.database, sessionId) !== ownerEventId ||
+                      (toolContext && !service.ownsOpenAiCall(toolContext))
+                    )
+                      throw new Error("Owner changed during Instant Connect activation");
+                    effectiveOwnerBriefingBlock = currentBriefing?.instructionsBlock;
+                    effectiveOwnerBriefingCovers = currentBriefing?.coveredAreas;
+                    privateStartup = Boolean(
+                      surroundings.location || currentBriefing?.hasUntrustedExternal,
                     );
-                  }
-                  if (currentBriefing?.instructionsBlock?.trim()) {
-                    activationSections["Owner briefing"] = currentBriefing.instructionsBlock;
-                  }
-                  const freshActivationBriefing: InstantConnectBriefingInput | undefined =
-                    Object.keys(activationSections).length > 0
-                      ? { sections: activationSections }
-                      : undefined;
+                    if (currentBriefing?.greetingHint?.trim()) {
+                      activationSections["Greeting context"] = currentBriefing.greetingHint.trim();
+                    }
+                    if (surroundings.location || surroundings.weather || surroundings.motion) {
+                      activationSections["Local surroundings"] = localDeviceContext(
+                        service.conversationDeviceContext(sessionId, undefined, callDevice),
+                        surroundings,
+                        locale,
+                      );
+                    }
+                    if (currentBriefing?.instructionsBlock?.trim()) {
+                      activationSections["Owner briefing"] = currentBriefing.instructionsBlock;
+                    }
+
+                    return {
+                      currentBriefing: { sections: activationSections },
+                      coveredAreas: effectiveOwnerBriefingCovers,
+                      allowCleanStartupCapture:
+                        !privateStartup &&
+                        !initialContext.tasks.length &&
+                        !initialContext.dialogue.length,
+                    };
+                  };
 
                   attached = await options.openAiRealtime!.attachInstantConnectCall!({
                     ...(capture &&
@@ -6620,7 +6914,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                           )
                             return;
                           const ids = [voiceTurnId(sid, "user", userStartMs)];
-                          if (!privateStartup && assistantStartMs !== undefined)
+                          if (!connection.privateStartup && assistantStartMs !== undefined)
                             ids.push(voiceTurnId(sid, "assistant", assistantStartMs));
                           connection.capture(ids);
                         },
@@ -6629,6 +6923,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                     voiceSessionId: sessionId,
                     providerSessionId,
                     expectedBindingToken: warmMeta.bindingToken,
+                    ...(warmRevision &&
+                      forkRegistry && {
+                        onStored: (id: string) =>
+                          recordCheckpoint(sessionId, id, connection, warmRevision, 0),
+                      }),
                     deferredPersonaInstructions: persona.raw.live,
                     sessionChannel: "standard",
                     ...(settings.desired.realtime.speech_eagerness
@@ -6638,27 +6937,18 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                     ...(supportsAnalysisSwap ? { supportsAnalysisSwap: true } : {}),
                     settings: settings.desired,
                     persona: {
-                      effectiveLiveInstructions,
+                      effectiveLiveInstructions: ownerInstructionsBase,
                       assistantName: persona.id === "base" ? "Overseer" : persona.displayName,
                       voice,
                       language: locale,
                     },
                     contextSnapshot: initialContext,
-                    ...(effectiveOwnerBriefingCovers?.length
-                      ? { ownerBriefingCovers: effectiveOwnerBriefingCovers }
-                      : {}),
-                    ...(!privateStartup &&
-                    !initialContext.tasks.length &&
-                    !initialContext.dialogue.length
-                      ? { allowCleanStartupCapture: true }
-                      : {}),
+                    finishBriefing,
                     ...(Number.isFinite(newestAt)
                       ? { priorDialogueAgeMs: Math.max(0, Date.now() - newestAt) }
                       : {}),
                     warmedBriefing: "",
-                    ...(freshActivationBriefing !== undefined
-                      ? { currentBriefing: freshActivationBriefing }
-                      : {}),
+
                     briefingDeltaOptions: {
                       header: "Fresh session context:",
                       maxEvents: DEFAULT_INSTANT_CONNECT_BRIEFING_MAX_EVENTS,
@@ -6719,8 +7009,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   capture,
                   callDevice,
                   connectionEpoch: owner.connectionEpoch,
+                  desktopAttemptId,
                   providerSessionId: attached.providerSessionId,
                   providerSessionIds: new Set([attached.providerSessionId]),
+                  pointerBinding: binding,
                   sessionChannel: "standard",
                   toolContext,
                   ownerEventId,
@@ -6732,7 +7024,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   ...(effectiveOwnerBriefingBlock
                     ? { ownerBriefingBlock: effectiveOwnerBriefingBlock }
                     : {}),
-                  ...(effectiveOwnerBriefingCovers?.length
+                  ...(!attached.briefingDeltaTruncated && effectiveOwnerBriefingCovers?.length
                     ? { ownerBriefingCovers: [...effectiveOwnerBriefingCovers] }
                     : {}),
                   privateStartup,
@@ -6759,6 +7051,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 phoneCallSessions.delete(sessionId);
                 activePhoneCalls.delete(sessionId);
                 clearAutoPhoneTrustGate(sessionId);
+                updatePointerIndex(sessionId);
                 if (
                   intent?.connectionEpoch === connectionEpoch &&
                   intent.pendingMotion &&
@@ -6785,6 +7078,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                         const fp = normalizeBriefFingerprint(item.brief);
                         if (!fp || connection.briefedFingerprints?.has(fp)) continue;
                         connection.briefedFingerprints?.add(fp);
+                        if (item.trust !== "owner_memory") connection.privateStartup = true;
                         options.openAiRealtime?.addBackground?.({
                           voiceSessionId: sessionId,
                           providerSessionId: connection.providerSessionId,
@@ -6813,6 +7107,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       createOpenAiCall: options.openAiRealtime
         ? async ({
             sessionId,
+            desktopAttemptId,
+            forkPointerId,
             connectionEpoch,
             sdp,
             dcid,
@@ -6855,6 +7151,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               await previous.retryHangup();
             }
             const owner = assertOwner();
+            assertDesktopAttempt(sessionId, desktopAttemptId);
             const intent = androidCallIntents.get(sessionId);
             const existingConnection = analysisSwap ? openAiConnections.get(sessionId) : undefined;
             if (analysisSwap) {
@@ -6901,7 +7198,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               expectedThreadGeneration: binding.threadGeneration,
               expectedContextEpoch: binding.contextEpoch,
             };
-            const initialContext = ledger.captureContextSnapshot(snapshotRequest).snapshot;
+            const { snapshot: initialContext, allTasksTerminal } =
+              ledger.captureContextSnapshot(snapshotRequest);
             // The snapshot lists dialogue newest first; its age tells a reconnect from a new call.
             const newestTurn = initialContext.dialogue[0];
             const newestAt = newestTurn
@@ -6912,6 +7210,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             const drained = Promise.withResolvers<void>();
             const creation: OpenAiCreation = {
               owner,
+              desktopAttemptId: existingConnection?.desktopAttemptId ?? desktopAttemptId,
               ended: false,
               ...(analysisSwap ? { analysisSwap } : {}),
               abort: new AbortController(),
@@ -7099,6 +7398,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 surroundings.location ||
                 ownerBriefing?.hasUntrustedExternal ||
                 existingConnection?.privateStartup ||
+                recoveringMediaConnection?.privateStartup ||
                 analysisSwap !== undefined,
               );
               const effectiveToolContext = existingConnection?.toolContext ?? toolContext;
@@ -7111,7 +7411,76 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   ...(swapGeneration !== undefined ? { swapGeneration } : {}),
                 });
               }
-              const call = await options.openAiRealtime!.createCall({
+              const gateway = options.openAiRealtime!;
+              const evalSource = options.selftestForkFrom;
+              const standardOwner =
+                isOwnerSession &&
+                resolvedSessionChannel === "standard" &&
+                !analysisSwap &&
+                recordCalls !== false &&
+                gateway.recordCallsEnabled === true;
+              if (evalSource && !standardOwner)
+                throw new Error("Fork evaluation requires a recorded standard owner call");
+              const canStore =
+                standardOwner &&
+                !evalSource &&
+                !privateStartup &&
+                allTasksTerminal &&
+                !!effectiveToolContext &&
+                canPeekContext(sessionId);
+              const forkRevision = canStore
+                ? forkConfigRevision(
+                    sessionId,
+                    persona,
+                    settings.desired,
+                    effectiveToolContext,
+                    callDevice,
+                  )
+                : undefined;
+              const source = forkRevision
+                ? forkRegistry?.select(sessionId, forkRevision, {
+                    pointerId: forkPointerId,
+                    previousProviderId: existingConn?.providerSessionId,
+                  })
+                : undefined;
+              if (forkPointerId && !source)
+                throw new Error("This topic checkpoint is unavailable or incompatible");
+              const forkFrom = evalSource
+                ? { providerSessionId: evalSource, required: true }
+                : source
+                  ? { providerSessionId: source.providerSessionId, required: !!forkPointerId }
+                  : undefined;
+              const call = await gateway.createCall({
+                ...(forkFrom && {
+                  forkFrom: {
+                    ...forkFrom,
+                    briefing: effectiveOwnerBriefingBlock ?? "",
+                    isCurrent: () => {
+                      const active = ledger.operatorGeneration(sessionId);
+                      return (
+                        !closing &&
+                        !creation.ended &&
+                        sessionTrustTier(sessionId) === "owner" &&
+                        active?.threadGeneration === binding.threadGeneration &&
+                        active.contextEpoch === binding.contextEpoch &&
+                        latestSessionOwnerEventId(ledger.database, sessionId) ===
+                          effectiveOwnerEventId &&
+                        (!effectiveToolContext || service.ownsOpenAiCall(effectiveToolContext))
+                      );
+                    },
+                  },
+                }),
+                ...(forkRevision &&
+                  forkRegistry && {
+                    onStored: (id: string) =>
+                      recordCheckpoint(
+                        sessionId,
+                        id,
+                        connection,
+                        forkRevision,
+                        call.forkedFrom ? (source?.depth ?? 0) + 1 : 0,
+                      ),
+                  }),
                 ...(capture &&
                   effectiveToolContext && {
                     onOrdinaryDialogue({ providerSessionId, userStartMs, assistantStartMs }) {
@@ -7128,7 +7497,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                       )
                         return;
                       const ids = [voiceTurnId(providerSessionId, "user", userStartMs)];
-                      if (!privateStartup && assistantStartMs !== undefined)
+                      if (!connection.privateStartup && assistantStartMs !== undefined)
                         ids.push(voiceTurnId(providerSessionId, "assistant", assistantStartMs));
                       connection.capture(ids);
                     },
@@ -7150,8 +7519,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 ...(supportsAnalysisSwap || analysisSwap ? { supportsAnalysisSwap: true } : {}),
                 ...(analysisSwap ? { analysisSwap } : {}),
                 ...(swapGeneration !== undefined ? { swapGeneration } : {}),
-                ...(!analysisSwap && (intent || openAiConnections.get(sessionId)?.voiceCallId)
-                  ? { isMediaReconnect: intent?.recovering === true }
+                ...(!analysisSwap &&
+                (intent ||
+                  recoveringMediaConnection ||
+                  openAiConnections.get(sessionId)?.voiceCallId)
+                  ? { isMediaReconnect: intent?.recovering === true || !!recoveringMediaConnection }
                   : {}),
                 ...(dcid !== undefined ? { dcid } : {}),
                 settings: settings.desired,
@@ -7200,6 +7572,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                       persona: effectivePersona,
                       phoneLine: ledger.phoneLineSettings(),
                       callDirection: effectiveCallDirection,
+                      validatedLessons: phoneLessons(effectiveCallDirection),
                       courierCheckAvailable: hasCourierCheck(sessionId, effectiveCallDirection),
                       outboundBrief: effectiveOutboundBrief,
                       ...(currentPhoneMeta?.inboundCallbackHint
@@ -7283,7 +7656,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   : {
                       capture,
                       callDevice,
+                      pointerBinding: binding,
                       connectionEpoch: owner.connectionEpoch,
+                      desktopAttemptId,
                       providerSessionId: call.providerSessionId,
                       providerSessionIds: mergedProviderSessionIds,
                       sessionChannel: resolvedSessionChannel,
@@ -7292,6 +7667,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                       voiceCallId,
                       owner: ledger.sessionOwner(sessionId),
                       state: "ready",
+                      ...(call.forkedFrom && source?.pointerId
+                        ? { forkParent: source.pointerId }
+                        : recoveringMediaConnection?.forkParent
+                          ? { forkParent: recoveringMediaConnection.forkParent }
+                          : {}),
                       startedAtIso:
                         recoveringMediaConnection?.startedAtIso ?? new Date().toISOString(),
                       briefedFingerprints: mergedBriefedFingerprints,
@@ -7371,11 +7751,24 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 if (resolvedSessionChannel === "phone_call") {
                   phoneCallSessions.add(sessionId);
                   const existingRecord = activePhoneCalls.get(sessionId);
+                  if (options.phoneCallLearning && currentAuthState === "external_public") {
+                    const priorObservation = recoveringMediaConnection?.phoneObservation;
+                    if (
+                      priorObservation &&
+                      priorObservation.direction !== effectiveCallDirection &&
+                      recoveringMediaConnection
+                    )
+                      finishPhoneObservation(recoveringMediaConnection, "disconnected");
+                    connection.phoneObservation =
+                      priorObservation?.direction === effectiveCallDirection
+                        ? priorObservation
+                        : new PhoneCallObservation(effectiveCallDirection);
+                  }
                   activePhoneCalls.set(sessionId, {
                     sessionId,
                     phase: "active",
                     callerNumber: callerNumber ?? existingRecord?.callerNumber ?? null,
-                    callDirection: callDirection ?? existingRecord?.callDirection ?? "inbound",
+                    callDirection: effectiveCallDirection,
                     startedAt: existingRecord?.startedAt ?? new Date().toISOString(),
                     whispers: existingRecord?.whispers ?? [],
                   });
@@ -7385,6 +7778,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   clearAutoPhoneTrustGate(sessionId);
                 }
               }
+              if (resolvedSessionChannel !== "phone_call" && analysisSwap !== "enter")
+                updatePointerIndex(sessionId);
               if (analysisSwap === "exit") {
                 drainHiddenLateOutcomesForActiveCall(sessionId, owner.connectionEpoch);
               }
@@ -7416,6 +7811,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                           const fp = normalizeBriefFingerprint(line);
                           if (fp) connection.briefedFingerprints?.add(fp);
                         }
+                        if (item.trust !== "owner_memory") connection.privateStartup = true;
                         options.openAiRealtime?.addBackground?.({
                           voiceSessionId: sessionId,
                           providerSessionId: connection.providerSessionId,
@@ -7483,9 +7879,51 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           }
         : undefined,
       endOpenAiCall: options.openAiRealtime
-        ? async ({ sessionId, connectionEpoch, reason, voiceCallId }) => {
+        ? async ({
+            sessionId,
+            connectionEpoch,
+            reason,
+            voiceCallId,
+            providerSessionId,
+            desktopAttemptId,
+          }) => {
             const creation = creatingOpenAiCalls.get(sessionId);
             const connection = openAiConnections.get(sessionId);
+            const leg = creation ?? connection;
+            // A different leg may still be draining. Fence this cancelled POST
+            // before rejecting its authority to touch the current leg.
+            if (
+              desktopAttemptId &&
+              !reason &&
+              (desktopAttemptId !== leg?.desktopAttemptId ||
+                (!creation &&
+                  connection?.pendingMediaReplacement &&
+                  !providerSessionId &&
+                  connection.connectionEpoch === connectionEpoch))
+            ) {
+              ledger.assertCurrentConnection(sessionId, "openai", connectionEpoch);
+              const cancelled = cancelledDesktopAttempts.get(sessionId) ?? new Set<string>();
+              cancelled.add(desktopAttemptId);
+              cancelledDesktopAttempts.set(sessionId, cancelled);
+              if (
+                !creation &&
+                !providerSessionId &&
+                !voiceCallId &&
+                connection?.owner === "desktop" &&
+                connection.state === "closed" &&
+                !connection.pendingMediaReplacement
+              )
+                return { closed: false };
+            }
+            if (desktopAttemptId && leg && leg.desktopAttemptId !== desktopAttemptId)
+              throw new Error("OpenAI cleanup does not match the desktop attempt");
+            if (
+              providerSessionId &&
+              (creation || connection) &&
+              (creation ? creation.providerSessionId : connection?.providerSessionId) !==
+                providerSessionId
+            )
+              throw new Error("OpenAI cleanup does not match the attempted provider leg");
             const intent = androidCallIntents.get(sessionId);
             const target = creation?.owner ?? connection;
             // A phone can retry its saved final hangup after the daemon has restarted.
@@ -7496,10 +7934,23 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             const ownsIntent = intent !== undefined && voiceCallId === intent.voiceCallId;
             if (!ownsTarget && !ownsIntent)
               throw new Error("OpenAI hangup does not match the Android voice call");
-            // Only an authenticated device's exact final hangup can cross a control resume.
+            // A late final DELETE can cross a resume only for the original attempt
+            // and client. Never promote a bare provider ID or a recovery request.
             const ownerEpoch = ownsIntent ? intent.connectionEpoch : target?.connectionEpoch;
+            const resumedDesktop =
+              desktopAttemptId &&
+              !creation &&
+              connection?.owner === "desktop" &&
+              connection.toolContext?.connectionEpoch === connectionEpoch &&
+              service.ownsOpenAiCall({
+                ...connection.toolContext,
+                connectionEpoch: connection.connectionEpoch,
+              });
             const epoch =
-              voiceCallId && !reason && ownerEpoch && connectionEpoch < ownerEpoch
+              (voiceCallId || resumedDesktop) &&
+              !reason &&
+              ownerEpoch &&
+              connectionEpoch < ownerEpoch
                 ? ownerEpoch
                 : connectionEpoch;
             ledger.assertCurrentConnection(sessionId, "openai", epoch);
@@ -7526,6 +7977,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               if (!reason && !creation.ended) {
                 creation.ended = true;
                 if (connection?.pendingMediaReplacement) {
+                  finishPhoneObservation(connection, "disconnected");
                   connection.pendingMediaReplacement = false;
                   if (
                     connection.state === "closed" &&
@@ -7691,6 +8143,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           }
         }
         if (session.provider === "openai") {
+          cancelledDesktopAttempts.delete(session.sessionId);
           const intent = androidCallIntents.get(session.sessionId);
           const connection = openAiConnections.get(session.sessionId);
           if (!session.voiceCallId) androidCallIntents.delete(session.sessionId);
@@ -8055,6 +8508,33 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           return [];
         }
       },
+      onWrapUpComplete: (
+        { errandId, outcome },
+        { originatingSessionId: id, originatingGeneration, createdAt },
+      ) => {
+        try {
+          if (
+            closing ||
+            !canPeekContext(id) ||
+            originatingGeneration !== ledger.operatorGeneration(id)?.threadGeneration
+          )
+            return;
+          ledger.contextPointers.upsertPointer({
+            parentSessionId: id,
+            kind: "phone_call",
+            refId: errandId,
+            title: "Outbound phone errand",
+            summary: "Phone errand wrap-up: " + outcome.status,
+            state:
+              outcome.status === "failed" || outcome.status === "unanswered"
+                ? "failed"
+                : "completed",
+            createdAt,
+          });
+        } catch (error) {
+          options.onError?.(error);
+        }
+      },
       readSessionThreadGeneration: (ownerSessionId) =>
         ledger.operatorGeneration(ownerSessionId)?.threadGeneration ?? 1,
       asyncScrubber: options.phoneDataScrubber,
@@ -8063,6 +8543,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     });
   const unsubscribeWorkGraph = options.workGraph?.subscribe((snapshot) => {
     service.broadcastWorkGraphChanged(snapshot.sessionId, snapshot);
+    updatePointerIndex(snapshot.sessionId);
   });
   const unsubscribePlugins = options.plugins?.onChange((snapshot, brief) => {
     service.broadcastPluginsChanged(snapshot.fingerprint);
@@ -9303,6 +9784,109 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     });
   };
 
+  const pointerConnection = ({ voiceSessionId, providerSessionId }: CallIdentity) => {
+    const connection = currentVoice(voiceSessionId);
+    const generation = ledger.operatorGeneration(voiceSessionId);
+    if (
+      closing ||
+      !connection?.pointerBinding ||
+      !generation ||
+      connection.pointerBinding.threadGeneration !== generation.threadGeneration ||
+      connection.pointerBinding.contextEpoch !== generation.contextEpoch ||
+      connection.providerSessionId !== providerSessionId ||
+      connection.ownerEventId !== latestSessionOwnerEventId(ledger.database, voiceSessionId) ||
+      options.openAiRealtime?.isAnalysisMode?.(voiceSessionId) ||
+      analysisCoordinator?.isActive(voiceSessionId) ||
+      !canPeekContext(voiceSessionId)
+    )
+      return;
+    return connection;
+  };
+  const sendPointerIndex = (call: CallIdentity, full: boolean) => {
+    if (
+      closing ||
+      !options.openAiRealtime?.addBackground ||
+      options.backgroundChecksEnabled === false
+    )
+      return;
+    try {
+      const connection = pointerConnection(call);
+      if (!connection) return;
+      if (full) connection.deliveredPeeks?.clear();
+      refreshScopedPointers(
+        ledger,
+        call.voiceSessionId,
+        ledger.operatorGeneration(call.voiceSessionId)!.threadGeneration,
+      );
+      const recent = ledger.contextPointers.listPointers(call.voiceSessionId);
+      const index = renderLivePointerIndex(recent, { locale: sessionLocale(call.voiceSessionId) });
+      const delta =
+        full || !connection.pointerSnapshot
+          ? undefined
+          : computePointerIndexDelta(connection.pointerSnapshot, index.snapshot);
+      const brief = delta && !delta.truncated ? delta.text : index.text;
+      if (brief) {
+        if (index.hasUntrusted) connection.privateStartup = true;
+        options.openAiRealtime.addBackground({
+          isCurrent: () => !closing && pointerConnection(call) === connection,
+          voiceSessionId: call.voiceSessionId,
+          providerSessionId: call.providerSessionId,
+          brief,
+          volatile: true,
+          trust: index.hasUntrusted ? "untrusted" : "owner_memory",
+        });
+      }
+      connection.pointerSnapshot = index.snapshot;
+    } catch (error) {
+      options.onError?.(error);
+    }
+  };
+
+  const handleOpenAiContextCompacted = (call: CallIdentity) => sendPointerIndex(call, true);
+  function updatePointerIndex(voiceSessionId: string) {
+    const connection = openAiConnections.get(voiceSessionId);
+    if (connection?.state === "ready" && connection.sessionChannel !== "phone_call")
+      sendPointerIndex({ voiceSessionId, providerSessionId: connection.providerSessionId }, false);
+  }
+
+  // Both spoken-only recall and prepare_context can fire for the same utterance.
+  // Keep immediate SQLite references independent from the slower memory and Brain lanes.
+  const peekOwnerContext = (call: CallIdentity, utterance: string) => {
+    if (!options.openAiRealtime?.addBackground) return;
+    try {
+      const connection = pointerConnection(call);
+      if (!connection) return;
+      refreshScopedPointers(
+        ledger,
+        call.voiceSessionId,
+        ledger.operatorGeneration(call.voiceSessionId)!.threadGeneration,
+      );
+      const peek = fastPeekPointers({
+        store: ledger.contextPointers,
+        subagents: ledger.subagents,
+        parentSessionId: call.voiceSessionId,
+        utterance,
+      });
+      if (!peek.thinkingAppendText) return;
+      const key = JSON.stringify(
+        peek.hits.map(({ pointer }) => [pointer.pointerId, pointer.updatedAt]),
+      );
+      if (connection.deliveredPeeks?.has(key)) return;
+      if (!peek.preserveCapture) connection.privateStartup = true;
+      options.openAiRealtime.addBackground({
+        isCurrent: () => !closing && pointerConnection(call) === connection,
+        voiceSessionId: call.voiceSessionId,
+        providerSessionId: call.providerSessionId,
+        brief: peek.thinkingAppendText,
+        volatile: true,
+        trust: peek.preserveCapture ? "owner_memory" : "untrusted",
+      });
+      (connection.deliveredPeeks ??= new Set()).add(key);
+    } catch (error) {
+      options.onError?.(error);
+    }
+  };
+
   const handleOpenAiMemoryRecall = (input: {
     voiceSessionId: string;
     providerSessionId: string;
@@ -9329,6 +9913,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     };
     const current = quietCallCurrent(call, lane);
     if (!current()) return;
+    peekOwnerContext(call, conversation);
     void recallMidCallMemory(call, conversation, lane, current).catch((error: unknown) =>
       options.onError?.(error),
     );
@@ -9342,6 +9927,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const lane = quietLaneFor(call.voiceSessionId);
     const initialCurrent = quietCallCurrent(call, lane);
     if (!initialCurrent()) return;
+    peekOwnerContext(call, initialConversation);
     const hasMemoryRecall =
       options.liveContextEnabled !== false &&
       Boolean(
@@ -9749,6 +10335,24 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           "reason" in result && typeof result.reason === "string"
             ? result.reason
             : "Phone-call control was denied.";
+        // Direct voice controls report only an error, unlike the operator tool result.
+        // Do not put the lesson in the exception or diagnostic logs.
+        if (
+          "recoveryProcedure" in result &&
+          typeof result.recoveryProcedure === "string" &&
+          openAiConnections.get(call.voiceSessionId) === connection &&
+          sessionAuthState(call.voiceSessionId) === "external_public"
+        ) {
+          const failure =
+            sessionLocale(call.voiceSessionId) === "es-ES"
+              ? "Ha fallado send_dtmf. Procedimiento aprobado:"
+              : "send_dtmf failed. Approved recovery procedure:";
+          options.openAiRealtime?.deliverPhoneWhisper?.({
+            voiceSessionId: call.voiceSessionId,
+            providerSessionId: call.providerSessionId,
+            instruction: `${failure} ${result.recoveryProcedure}`,
+          });
+        }
         throw new Error(deniedReason);
       }
       return;
@@ -10716,8 +11320,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       const effectiveOperator = [
         snapshot.effective.operator.replace(snapshot.raw.operator, resolved.operatorPrompt),
         contextBlock,
-        ...(skillsBlock ? [skillsBlock] : []),
-      ].join("\n\n");
+        skillsBlock,
+        phoneOperatorLessons(callDirection, locale),
+      ]
+        .filter(Boolean)
+        .join("\n\n");
       return {
         ...snapshot,
         displayName: resolved.displayName,
@@ -10769,7 +11376,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       const skillsBlock = formatSkyphoneSkillsPrompt(meta?.skyphoneSkills ?? []);
       return {
         operatorPromptOverride: resolved.operatorPrompt,
-        extraGuidance: [contextBlock, ...(skillsBlock ? [skillsBlock] : [])].join("\n\n"),
+        extraGuidance: [contextBlock, skillsBlock, phoneOperatorLessons(callDirection, locale)]
+          .filter(Boolean)
+          .join("\n\n"),
       };
     },
     /** Async phone-turn transcript recording that scrubs any passphrase material before persistence/publish. */
@@ -11049,6 +11658,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     },
     handleOpenAiFunctionCall,
     handleOpenAiMemoryRecall,
+    handleOpenAiContextCompacted,
+    canPeekContext,
     /**
      * Direct live/bridge phone-call control invocation. The OpenAI Live model has no native tool
      * channel in this gateway, so Wave 3's bridge (and the voice self-test harness) can call this
@@ -11136,6 +11747,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       for (const sessionId of quietLanes.keys()) closeQuietLane(sessionId);
       options.openAiRealtime?.closeAll();
       warmTicketsById.clear();
+      ownerBriefingBuilder.invalidateCaches();
       await options.instantConnect?.dispose().catch((error: unknown) => options.onError?.(error));
       openAiConnections.clear();
       androidCallIntents.clear();

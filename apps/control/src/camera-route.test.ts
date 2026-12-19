@@ -340,7 +340,7 @@ describe("camera route", () => {
       ledger,
       operators,
       camera,
-      ownerProfilePath,
+      pairedOwnerFiles: { desktopDirectory: dir, modelPaths: [] },
       authenticate: (request) => {
         const token = request.headers.get("authorization");
         if (token === "Bearer admin") return { kind: "admin" };
@@ -455,9 +455,9 @@ describe("camera route", () => {
     expect(camera.isOn("ipad-sess-1")).toBe(true);
     expect(camera.latestPose("ipad-sess-1")).toMatchObject({ facing: "user", pitchDeg: 10 });
 
-    expect(await (await loadProfile()).json()).toEqual({ profile: null });
-    await writeFile(ownerProfilePath, "invalid");
-    expect(await (await loadProfile()).json()).toEqual({ profile: null });
+    expect(await (await loadProfile()).json()).toMatchObject({ profile: null, revision: null });
+    await writeFile(ownerProfilePath, "invalid", { mode: 0o600 });
+    expect(await (await loadProfile()).json()).toMatchObject({ profile: null, revision: null });
     const profile = {
       version: 1,
       model: DEFAULT_SFACE_MODEL_NAME,
@@ -465,7 +465,12 @@ describe("camera route", () => {
       vector: [1, ...Array(127).fill(0)],
       enrolledAt: "2026-12-01T00:00:00Z",
     };
-    await writeFile(ownerProfilePath, JSON.stringify({ ...profile, unexpected: "private" }));
+    await writeFile(ownerProfilePath, JSON.stringify(profile));
+    expect(await (await loadProfile()).json()).toMatchObject({ profile: null, revision: null });
+    await writeFile(
+      ownerProfilePath,
+      JSON.stringify({ ...profile, pairedRevision: "rev-1", unexpected: "private" }),
+    );
     expect((await loadProfile({ Authorization: "Bearer other" })).status).toBe(403);
     expect(
       (await loadProfile({ Authorization: "Bearer admin", "x-client-id": "desktop-1" })).status,
@@ -474,21 +479,23 @@ describe("camera route", () => {
     expect((await loadProfile({ "x-camera-id": "stale-camera" })).status).toBe(409);
     const loaded = await loadProfile();
     expect(loaded.headers.get("cache-control")).toContain("no-store");
-    expect(await loaded.json()).toEqual({ profile });
+    expect(await loaded.json()).toEqual({ enrolled: true, profile, revision: "rev-1" });
 
-    const solo = await fetch(
-      `http://127.0.0.1:${runtime.port}/v1/sessions/ipad-sess-1/camera/identity-hint`,
-      {
+    const postSolo = (revision?: string) =>
+      fetch(`http://127.0.0.1:${runtime.port}/v1/sessions/ipad-sess-1/camera/identity-hint`, {
         method: "POST",
         headers: {
           Authorization: "Bearer ipad",
+          ...(revision ? { "x-owner-revision": revision } : {}),
           "Content-Type": "application/json",
           "x-connection-epoch": String(epoch),
           "x-camera-id": "skadi-cam-01",
         },
         body: JSON.stringify({ faceCount: 1, ownerFaceIndex: 0, atMs: 260 }),
-      },
-    );
+      });
+    expect((await postSolo()).status).toBe(403);
+    expect((await postSolo("old-revision")).status).toBe(403);
+    const solo = await postSolo("rev-1");
     expect(await solo.json()).toEqual({ delivered: true });
     expect(cameraNotes.at(-1)?.note).toMatchObject({
       kind: "identity",
@@ -502,6 +509,7 @@ describe("camera route", () => {
         method: "POST",
         headers: {
           Authorization: "Bearer ipad",
+          "x-owner-revision": "rev-1",
           "Content-Type": "application/json",
           "x-connection-epoch": String(epoch),
           "x-camera-id": "skadi-cam-01",
@@ -520,6 +528,10 @@ describe("camera route", () => {
       kind: "identity",
       text: expect.stringMatching(/if asked.*later frames/i),
     });
+
+    await writeFile(ownerProfilePath, JSON.stringify(profile));
+    expect((await postSolo("rev-1")).status).toBe(403);
+    expect(await (await loadProfile()).json()).toMatchObject({ profile: null, revision: null });
 
     const invalidPayloads: unknown[] = [
       { faceCount: 0, atMs: 350 },

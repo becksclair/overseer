@@ -15,13 +15,15 @@ type Session = Pick<
   "sessionId" | "connectionEpoch" | "openaiDataChannelId" | "provider"
 >;
 export type NativeMediaVideoStats = {
-  enabled: boolean;
-  sending: boolean;
+  enabled?: boolean;
+  sending?: boolean;
   bytesSent: number;
   framesEncoded: number;
   framesSent: number;
-  packetsSent: number;
-  direction?: RTCRtpTransceiverDirection;
+  packetsSent?: number;
+  fps?: number | null;
+  codec?: string | null;
+  direction?: RTCRtpTransceiverDirection | null;
   currentDirection?: string | null;
 };
 export type NativeMediaStats = {
@@ -54,6 +56,8 @@ export interface NativeOpenAiBridge {
       callId?: string;
       inputEnabled?: boolean;
       outputEnabled?: boolean;
+      prewarm?: boolean;
+      startMuted?: boolean;
       measurePlayback?: boolean;
       outputGain?: number;
       videoEnabled?: boolean;
@@ -61,9 +65,14 @@ export interface NativeOpenAiBridge {
   ): Promise<{ sdp: string }>;
   answer(options: CallId & { sdp: string }): Promise<void>;
   send(options: CallId & { message: string }): Promise<void>;
-  setAudio(options: CallId & { inputEnabled: boolean; outputEnabled: boolean }): Promise<void>;
+  setAudio(
+    options: CallId & { inputEnabled: boolean; outputEnabled: boolean; callId?: string },
+  ): Promise<void>;
+  activatePrewarmed?(
+    options: CallId & { callId?: string; inputEnabled: boolean; outputEnabled: boolean },
+  ): Promise<void>;
   setVideoEnabled?(options: CallId & { enabled: boolean }): Promise<void>;
-  stats(options: CallId): Promise<NativeMediaStats>;
+  stats(options: CallId & { includeVideoStats?: boolean }): Promise<NativeMediaStats>;
   close(options: CallId & { callId?: string }): Promise<void>;
   addListener(
     event: "event",
@@ -109,10 +118,25 @@ export type AndroidPrewarmOptions = {
 };
 
 export type AndroidActivateOptions = {
+  callId?: string;
   inputEnabled?: boolean;
+  outputEnabled?: boolean;
   supportsAnalysisSwap?: boolean;
   tapAtMs?: number;
   expirySafetyMarginMs?: number;
+  /** Adopts the live call's cancellation predicate before activation without binding UI callbacks. */
+  current?: () => boolean;
+  /**
+   * When `true`, leaves audio muted and data-channel events buffered after `/activate` returns
+   * `{ ok: true }` so the caller can bind `openAiMedia`, check cancellation, and rebind live UI
+   * callbacks before calling `commitActivation()`.
+   */
+  deferCommit?: boolean;
+};
+
+export type AndroidCommitActivationOptions = {
+  inputEnabled: boolean;
+  outputEnabled?: boolean;
 };
 
 export type AndroidConnectTelemetryOptions = {
@@ -123,6 +147,14 @@ export type AndroidConnectTelemetryOptions = {
 
 const DEFAULT_EXPIRY_SAFETY_MARGIN_MS = 30_000;
 const DEFAULT_LATENCY_FLUSH_TIMEOUT_MS = 5_000;
+// Latency telemetry must never contain arbitrary native errors, URLs or response bodies.
+export function sanitizeInstantConnectFallbackReason(reason: unknown): string {
+  const code =
+    typeof reason === "object" && reason !== null && "code" in reason ? reason.code : reason;
+  return typeof code === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(code)
+    ? code
+    : "instant_connect_failed";
+}
 
 /**
  * Detects Capacitor plugin proxy rejections when a native method is not implemented yet
@@ -161,6 +193,8 @@ export function createSafeNativeInstantConnectHooks(native: {
     providerSessionId: string;
     surface: CallConnectSurface;
     voiceCallId?: string;
+    audioOnly?: boolean;
+    videoEnabled?: boolean;
     supportsAnalysisSwap?: boolean;
   }) => Promise<ActivateConnectionResult>;
   revokeOpenAiConnection?: (options: { ticketId: string }) => Promise<unknown>;
@@ -278,6 +312,8 @@ type Hooks = {
     providerSessionId: string;
     surface: CallConnectSurface;
     voiceCallId?: string;
+    audioOnly?: boolean;
+    videoEnabled?: boolean;
     supportsAnalysisSwap?: boolean;
   }): Promise<ActivateConnectionResult>;
   revokeConnection?(ticketId: string): Promise<unknown>;
@@ -302,14 +338,20 @@ export class AndroidOpenAiMedia {
   #listeners: Promise<PluginListenerHandle>[];
   signalingStarted = false;
   #teardownEpoch: number;
+  #activeCallId?: string;
   #providerSessionId?: string;
   #suppressDisconnect = false;
+  #bufferingEvents = false;
+  #bufferedEvents: Record<string, unknown>[] = [];
+  #activatedTicketAgeMs?: number;
+  #activationCommitted = false;
   #marks: CallConnectStageTimestamps = {};
   #warmState?: {
     ticketId: string;
     answerSdp: string;
     expiresAtMs: number;
     warmedAtMs: number;
+    videoEnabled: boolean;
     answerApplied: boolean;
     consumed: boolean;
   };
@@ -326,8 +368,9 @@ export class AndroidOpenAiMedia {
     private session: Session,
     private hooks: Hooks,
     private native = bridge,
-    readonly callId?: string,
+    callId?: string,
   ) {
+    this.#activeCallId = callId;
     this.#teardownEpoch = session.connectionEpoch;
     this.#listeners = [
       native.addListener("state", ({ id: peerId, state }) => {
@@ -340,7 +383,7 @@ export class AndroidOpenAiMedia {
           this.#closed = true;
           this.#resolveReady();
           if (!this.#suppressDisconnect) {
-            hooks.disconnected();
+            this.hooks.disconnected();
           }
         }
       }),
@@ -371,9 +414,30 @@ export class AndroidOpenAiMedia {
           this.#started = true;
           this.#resolveReady();
         }
-        hooks.event(value as Record<string, unknown>);
+        if (this.#bufferingEvents) {
+          this.#bufferedEvents.push(value as Record<string, unknown>);
+          return;
+        }
+        this.hooks.event(value as Record<string, unknown>);
       }),
     ];
+  }
+
+  get callId(): string | undefined {
+    return this.#activeCallId;
+  }
+
+  /** Rebinds live call callbacks when an idle prewarmed peer is adopted by an active voice call. */
+  rebindActiveHooks(
+    next: Pick<Hooks, "current" | "event" | "disconnected"> & { stage?: Hooks["stage"] },
+  ) {
+    this.hooks = {
+      ...this.hooks,
+      current: next.current,
+      event: next.event,
+      disconnected: next.disconnected,
+      ...(next.stage !== undefined ? { stage: next.stage } : {}),
+    };
   }
 
   private current() {
@@ -425,7 +489,8 @@ export class AndroidOpenAiMedia {
       (this.signalingStarted || this.warmed) &&
       next.provider === this.session.provider &&
       next.sessionId === this.session.sessionId &&
-      next.connectionEpoch > this.#teardownEpoch
+      (next.connectionEpoch > this.#teardownEpoch ||
+        (this.warmed && next.connectionEpoch === this.#teardownEpoch))
     ) {
       this.session = next;
       this.#teardownEpoch = next.connectionEpoch;
@@ -440,6 +505,10 @@ export class AndroidOpenAiMedia {
       throw new Error("Instant Connect warmup hook is not configured");
     }
     this.#suppressDisconnect = true;
+    this.#bufferingEvents = true;
+    this.#bufferedEvents = [];
+    this.#activationCommitted = false;
+    this.#activatedTicketAgeMs = undefined;
     this.#inputEnabled = false;
     this.#outputEnabled = false;
     await Promise.all(this.#listeners);
@@ -452,7 +521,9 @@ export class AndroidOpenAiMedia {
       id: this.id,
       sendOnly,
       ...dcid,
-      ...(this.callId && { callId: this.callId }),
+      ...(this.#activeCallId && { callId: this.#activeCallId }),
+      prewarm: true,
+      startMuted: true,
       inputEnabled: false,
       outputEnabled: false,
       ...(options.measurePlayback && { measurePlayback: true }),
@@ -472,7 +543,7 @@ export class AndroidOpenAiMedia {
       sdp,
       ...dcid,
       surface,
-      ...(this.callId ? { voiceCallId: this.callId } : {}),
+      ...(this.#activeCallId ? { voiceCallId: this.#activeCallId } : {}),
       audioOnly: !videoEnabled,
       ...(videoEnabled ? { videoEnabled: true } : {}),
     });
@@ -498,6 +569,7 @@ export class AndroidOpenAiMedia {
       answerSdp: warmed.answerSdp,
       expiresAtMs: warmed.expiresAtMs,
       warmedAtMs: Date.now(),
+      videoEnabled,
       answerApplied,
       consumed: false,
     };
@@ -508,6 +580,9 @@ export class AndroidOpenAiMedia {
   }
 
   async activate(options: AndroidActivateOptions = {}): Promise<ActivateConnectionResult> {
+    if (options.current) {
+      this.hooks = { ...this.hooks, current: options.current };
+    }
     const tapAtMs = options.tapAtMs ?? performance.now();
     this.#marks.tapAtMs = tapAtMs;
     const warm = this.#warmState;
@@ -531,10 +606,13 @@ export class AndroidOpenAiMedia {
     }
 
     this.assertCurrent();
-    this.signalingStarted = true;
-    const desiredInput = options.inputEnabled ?? true;
-    this.#inputEnabled = desiredInput;
-    this.#outputEnabled = true;
+    if (options.callId && !this.#activeCallId) {
+      this.#activeCallId = options.callId;
+    }
+    // Keep mic & speaker muted and buffer data-channel events until /activate confirms ok: true.
+    this.#bufferingEvents = true;
+    this.#inputEnabled = false;
+    this.#outputEnabled = false;
 
     const revokeBeforeActivate = async () => {
       if (warm.consumed) return;
@@ -545,15 +623,23 @@ export class AndroidOpenAiMedia {
     if (!warm.answerApplied) {
       await this.native.answer({ id: this.id, sdp: warm.answerSdp });
       this.#marks.answerAppliedAtMs = performance.now();
+      if (!this.hooks.current()) {
+        this.#bufferedEvents = [];
+        await revokeBeforeActivate();
+        throw new Error("OpenAI voice startup was cancelled");
+      }
+      if (this.#closed) {
+        this.#bufferedEvents = [];
+        await revokeBeforeActivate();
+        return {
+          ok: false,
+          connectMode: "instant_connect_fallback",
+          fallbackReason: "peer_closed",
+          ticketId: warm.ticketId,
+        };
+      }
       this.assertCurrent();
     }
-    await this.native.setAudio({
-      id: this.id,
-      inputEnabled: this.#inputEnabled,
-      outputEnabled: this.#outputEnabled,
-    });
-    this.assertCurrent();
-    this.#negotiated = true;
 
     let timedOut = false;
     const timeout = setTimeout(() => {
@@ -564,11 +650,27 @@ export class AndroidOpenAiMedia {
     try {
       await this.#ready;
       if (timedOut) {
+        this.#bufferedEvents = [];
         await revokeBeforeActivate();
         return {
           ok: false,
           connectMode: "instant_connect_fallback",
           fallbackReason: "session_start_timeout",
+          ticketId: warm.ticketId,
+        };
+      }
+      if (!this.hooks.current()) {
+        this.#bufferedEvents = [];
+        await revokeBeforeActivate();
+        throw new Error("OpenAI voice startup was cancelled");
+      }
+      if (this.#closed) {
+        this.#bufferedEvents = [];
+        await revokeBeforeActivate();
+        return {
+          ok: false,
+          connectMode: "instant_connect_fallback",
+          fallbackReason: "peer_closed",
           ticketId: warm.ticketId,
         };
       }
@@ -579,6 +681,7 @@ export class AndroidOpenAiMedia {
 
     const providerSessionId = this.#providerSessionId;
     if (!providerSessionId) {
+      this.#bufferedEvents = [];
       await revokeBeforeActivate();
       return {
         ok: false,
@@ -590,27 +693,95 @@ export class AndroidOpenAiMedia {
 
     warm.consumed = true;
     const surface: CallConnectSurface = this.hooks.surface ?? "android";
+    // A lost POST response is indistinguishable from an attached provider leg.
+    this.signalingStarted = true;
     const activated = await this.hooks.activateConnection({
       sessionId: this.session.sessionId,
       connectionEpoch: this.#teardownEpoch,
       ticketId: warm.ticketId,
       providerSessionId,
       surface,
-      ...(this.callId ? { voiceCallId: this.callId } : {}),
+      ...(this.#activeCallId ? { voiceCallId: this.#activeCallId } : {}),
+      ...(warm.videoEnabled ? { audioOnly: false, videoEnabled: true } : {}),
       ...(options.supportsAnalysisSwap !== undefined
         ? { supportsAnalysisSwap: options.supportsAnalysisSwap }
         : {}),
     });
-    if (activated.ok) {
-      this.#suppressDisconnect = false;
-      this.#pendingLatency = {
-        connectMode: "instant_connect",
-        ticketAgeMs: activated.ticketAgeMs,
-        reported: false,
-      };
-      this.#scheduleLatencyEmit();
+    // Both Capacitor bridges return untrusted JSON. Keep the teardown fence on ambiguity.
+    if (
+      typeof activated?.ok !== "boolean" ||
+      (activated.ok && activated.providerSessionId !== providerSessionId)
+    ) {
+      throw new Error("Invalid OpenAI activation reply");
+    }
+    if (!activated.ok) {
+      this.signalingStarted = false;
+      this.#bufferedEvents = [];
+      return activated;
+    }
+
+    this.#negotiated = true;
+    this.#activatedTicketAgeMs = activated.ticketAgeMs;
+    if (!options.deferCommit) {
+      await this.commitActivation({
+        inputEnabled: options.inputEnabled ?? true,
+        outputEnabled: options.outputEnabled ?? true,
+      });
     }
     return activated;
+  }
+
+  /**
+   * Promotes native audio from muted prewarm mode, enables live disconnect handling, and replays
+   * buffered data-channel events (including `session.started`) after `/activate` returned `ok: true`.
+   */
+  async commitActivation(options: AndroidCommitActivationOptions): Promise<void> {
+    if (this.#activationCommitted) return;
+    this.assertCurrent();
+    this.#inputEnabled = options.inputEnabled;
+    this.#outputEnabled = options.outputEnabled ?? true;
+
+    let activatedNativePrewarm = false;
+    if (this.native.activatePrewarmed) {
+      try {
+        await this.native.activatePrewarmed({
+          id: this.id,
+          ...(this.#activeCallId ? { callId: this.#activeCallId } : {}),
+          inputEnabled: this.#inputEnabled,
+          outputEnabled: this.#outputEnabled,
+        });
+        activatedNativePrewarm = true;
+      } catch (error) {
+        if (!isCapacitorUnimplementedError(error)) throw error;
+      }
+    }
+    if (!activatedNativePrewarm) {
+      await this.native.setAudio({
+        id: this.id,
+        ...(this.#activeCallId ? { callId: this.#activeCallId } : {}),
+        inputEnabled: this.#inputEnabled,
+        outputEnabled: this.#outputEnabled,
+      });
+    }
+    this.assertCurrent();
+
+    this.#activationCommitted = true;
+    this.#suppressDisconnect = false;
+    this.#bufferingEvents = false;
+    this.#pendingLatency = {
+      connectMode: "instant_connect",
+      ...(this.#activatedTicketAgeMs !== undefined
+        ? { ticketAgeMs: this.#activatedTicketAgeMs }
+        : {}),
+      reported: false,
+    };
+    this.#scheduleLatencyEmit();
+
+    const queued = this.#bufferedEvents.splice(0);
+    for (const buffered of queued) {
+      if (!this.current()) break;
+      this.hooks.event(buffered);
+    }
   }
 
   async connect(
@@ -632,7 +803,7 @@ export class AndroidOpenAiMedia {
       id: this.id,
       sendOnly,
       ...dcid,
-      ...(this.callId && { callId: this.callId }),
+      ...(this.#activeCallId && { callId: this.#activeCallId }),
       ...(!inputEnabled && { inputEnabled }),
       ...(measurePlayback && { measurePlayback }),
       ...(typeof outputGain === "number" && Number.isFinite(outputGain) && outputGain !== 1
@@ -672,7 +843,9 @@ export class AndroidOpenAiMedia {
     }
     this.#pendingLatency = {
       connectMode: telemetry?.connectMode ?? "direct",
-      ...(telemetry?.fallbackReason ? { fallbackReason: telemetry.fallbackReason } : {}),
+      ...(telemetry?.fallbackReason
+        ? { fallbackReason: sanitizeInstantConnectFallbackReason(telemetry.fallbackReason) }
+        : {}),
       reported: false,
     };
     this.#scheduleLatencyEmit();
@@ -705,11 +878,13 @@ export class AndroidOpenAiMedia {
     const sample: CallConnectLatencySample = {
       sampleId: crypto.randomUUID(),
       voiceSessionId: this.session.sessionId,
-      ...(this.callId ? { callId: this.callId } : {}),
+      ...(this.#activeCallId ? { callId: this.#activeCallId } : {}),
       surface: this.hooks.surface ?? "android",
       connectMode: pending.connectMode,
       recordedAt: new Date().toISOString(),
-      ...(pending.fallbackReason ? { fallbackReason: pending.fallbackReason } : {}),
+      ...(pending.fallbackReason
+        ? { fallbackReason: sanitizeInstantConnectFallbackReason(pending.fallbackReason) }
+        : {}),
       ...(pending.ticketAgeMs !== undefined ? { ticketAgeMs: pending.ticketAgeMs } : {}),
       stageTimestampsMs: { ...this.#marks },
       ...deltas,
@@ -760,9 +935,12 @@ export class AndroidOpenAiMedia {
     );
   }
 
-  async stats() {
+  async stats(options?: { includeVideoStats?: boolean }) {
     try {
-      const stats = await this.native.stats({ id: this.id });
+      const stats = await this.native.stats({
+        id: this.id,
+        ...(options?.includeVideoStats === false ? { includeVideoStats: false } : {}),
+      });
       this.#lastPlaybackSample = performance.now();
       // Match the native playout probe's -48 dBFS threshold and bridge gaps between meter samples.
       if (stats.outputLevel > 0.004) {
@@ -783,6 +961,8 @@ export class AndroidOpenAiMedia {
 
   close() {
     this.#closed = true;
+    this.#bufferingEvents = false;
+    this.#bufferedEvents = [];
     this.#resolveReady();
     if (this.#pendingLatency?.flushTimer !== undefined) {
       clearTimeout(this.#pendingLatency.flushTimer);
@@ -795,7 +975,10 @@ export class AndroidOpenAiMedia {
     }
     return (this.#closing ??= (async () => {
       const results = await Promise.allSettled([
-        this.native.close({ id: this.id, ...(this.callId && { callId: this.callId }) }),
+        this.native.close({
+          id: this.id,
+          ...(this.#activeCallId && { callId: this.#activeCallId }),
+        }),
         ...this.#listeners.map(async (listener) => (await listener).remove()),
       ]);
       for (const result of results) if (result.status === "rejected") throw result.reason;

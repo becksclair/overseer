@@ -9,10 +9,39 @@ import static org.junit.Assert.assertTrue;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import org.json.JSONObject;
 import org.junit.Test;
 
 public class SecureCredentialPluginTest {
+    @Test
+    public void pendingInboxEligibilityDoesNotBlockWarmActivation() throws Exception {
+        try (var signaling = Executors.newSingleThreadExecutor();
+             var settings = Executors.newSingleThreadExecutor()) {
+            var pending = new CountDownLatch(1);
+            var release = new CountDownLatch(1);
+            var activated = new CountDownLatch(1);
+            var executor = SecureCredentialPlugin.requestExecutor("/v1/settings/phone-line", signaling, settings);
+            try {
+                executor.execute(() -> {
+                    pending.countDown();
+                    try {
+                        release.await();
+                    } catch (InterruptedException error) {
+                        Thread.currentThread().interrupt();
+                    }
+                });
+                assertTrue(pending.await(2, TimeUnit.SECONDS));
+                signaling.execute(activated::countDown);
+                assertTrue(activated.await(2, TimeUnit.SECONDS));
+            } finally {
+                release.countDown();
+            }
+        }
+    }
+
     @Test
     public void enforcesOpenAiSdpCharacterCeilingBeforeRequestConstruction() {
         assertTrue(SecureCredentialPlugin.isValidOpenAiSdp("v=0" + "x".repeat(999_997)));
@@ -172,5 +201,22 @@ public class SecureCredentialPluginTest {
         assertNull(SecureCredentialPlugin.subscriptionPath("sub#frag", ""));
         assertNull(SecureCredentialPlugin.subscriptionPath("sub with space", ""));
         assertNull(SecureCredentialPlugin.subscriptionPath("a".repeat(129), ""));
+    }
+
+    @Test
+    public void validatesInstantConnectIdsAndRevokePaths() {
+        assertTrue(SecureCredentialPlugin.isValidInstantConnectId("tkt_abc-123_XYZ"));
+        assertFalse(SecureCredentialPlugin.isValidInstantConnectId(""));
+        assertFalse(SecureCredentialPlugin.isValidInstantConnectId(null));
+        assertFalse(SecureCredentialPlugin.isValidInstantConnectId("../escape"));
+        assertFalse(SecureCredentialPlugin.isValidInstantConnectId("tkt/sub"));
+        assertFalse(SecureCredentialPlugin.isValidInstantConnectId("a".repeat(257)));
+
+        assertEquals(
+            "/v1/openai/connections/tkt_123",
+            SecureCredentialPlugin.instantConnectRevokePath(" tkt_123 ")
+        );
+        assertNull(SecureCredentialPlugin.instantConnectRevokePath("../secret"));
+        assertNull(SecureCredentialPlugin.instantConnectRevokePath(""));
     }
 }

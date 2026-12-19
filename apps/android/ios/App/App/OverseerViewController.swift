@@ -51,7 +51,10 @@ final class OverseerViewController: CAPBridgeViewController {
     liveCamera.stopFromSystem("backgrounded")
     device.foreground = false
     device.locality.cancel()
-    if audio.id == nil { device.suspend() }
+    if audio.id == nil {
+      media.closePrewarmedIfIdle()
+      device.suspend()
+    }
   }
 
   func foreground() {
@@ -144,6 +147,8 @@ final class DevicePlugin: CAPPlugin, CAPBridgedPlugin {
     "getSettingsCapabilities", "getDefaultSettings", "patchDefaultSettings",
     "getPhoneLineSettings", "putPhoneLineSettings", "getReminders",
     "ackReminderItem", "resumeReminder", "createOpenAiCall", "endOpenAiCall",
+    "warmOpenAiConnection", "activateOpenAiConnection", "revokeOpenAiConnection",
+    "reportCallLatency",
     "createGeminiEphemeralToken", "uploadChatAttachment",
     "listPlugins", "listPluginEvents", "refreshPluginEvents", "updatePluginEventSubscription",
     "unsubscribePluginEvent", "installPlugin", "uninstallPlugin", "setPluginEnabled",
@@ -298,13 +303,20 @@ final class DevicePlugin: CAPPlugin, CAPBridgedPlugin {
         guard let device = try Enrollment.load() else {
           throw DeviceError("Enroll this iPad first")
         }
-        if ["createOpenAiCall", "createGeminiEphemeralToken", "uploadChatAttachment"].contains(
-          call.methodName),
+        if call.methodName == "warmOpenAiConnection", !foreground {
+          throw DeviceError("Open Overseer to prepare voice")
+        }
+        if [
+          "createOpenAiCall", "activateOpenAiConnection", "createGeminiEphemeralToken",
+          "uploadChatAttachment",
+        ].contains(call.methodName),
           control?.owns(call) != true
         {
           throw DeviceError("Control session changed")
         }
-        if call.methodName == "createOpenAiCall", audio?.id != call.getString("voiceCallId") {
+        if ["createOpenAiCall", "activateOpenAiConnection"].contains(call.methodName),
+          audio?.id != call.getString("voiceCallId")
+        {
           throw DeviceError("Voice call ended")
         }
         let request = try DeviceAPI.request(device, call)
@@ -341,6 +353,11 @@ final class DevicePlugin: CAPPlugin, CAPBridgedPlugin {
   @objc func resumeReminder(_ call: CAPPluginCall) { execute(call) }
   @objc func createOpenAiCall(_ call: CAPPluginCall) { execute(call) }
   @objc func endOpenAiCall(_ call: CAPPluginCall) { execute(call) }
+  @objc func warmOpenAiConnection(_ call: CAPPluginCall) { execute(call) }
+  @objc func activateOpenAiConnection(_ call: CAPPluginCall) { execute(call) }
+  @objc func revokeOpenAiConnection(_ call: CAPPluginCall) { execute(call) }
+  @objc func reportCallLatency(_ call: CAPPluginCall) { execute(call) }
+
   @objc func createGeminiEphemeralToken(_ call: CAPPluginCall) { execute(call) }
   @objc func uploadChatAttachment(_ call: CAPPluginCall) { execute(call) }
   @objc func listPlugins(_ call: CAPPluginCall) { execute(call) }

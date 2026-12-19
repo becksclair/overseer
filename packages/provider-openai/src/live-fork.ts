@@ -1,11 +1,11 @@
 import type { OPENAI_WEBRTC_DATA_CHANNEL_ID, OpenAiSpeechEagerness } from "@overseer/protocol";
+import { LiveSessionRateLimit } from "./live-session-rate-limit.ts";
 import {
   OPENAI_INSTANT_CONNECT_DEFAULT_BASE_URL,
   buildInstantConnectSidebandUrl,
   isValidWebRtcSdp,
   sanitizeInstantConnectDetail,
   type InstantConnectFetcher,
-  type InstantConnectSessionConfig,
 } from "./instant-connect.ts";
 
 export const SESSION_ID_PATTERN = /^[A-Za-z0-9_-]{1,256}$/;
@@ -95,7 +95,11 @@ export interface OpenAiLiveForkClientConfig {
 export interface OpenAiLiveForkSessionOverrides {
   store?: boolean;
   client?: OpenAiLiveForkClientConfig;
-  delegation?: InstantConnectSessionConfig["delegation"];
+  delegation?: {
+    type: "responses";
+    acknowledgement_delay_ms?: number;
+    responses?: Record<string, unknown>;
+  };
 }
 
 export interface LiveForkRequestInput extends OpenAiLiveForkSessionOverrides {
@@ -105,6 +109,10 @@ export interface LiveForkRequestInput extends OpenAiLiveForkSessionOverrides {
   /** Optional nested official session overrides (`store`, `client`, `delegation`). */
   session?: OpenAiLiveForkSessionOverrides;
   signal?: AbortSignal;
+  /** Allow an in-progress 201 body to finish after cancellation for orphan cleanup. */
+  answerDrainMs?: number;
+  /** Reports the distinct child before cancellation or transport validation can reject it. */
+  onChildSessionId?: (id: string) => void;
 }
 
 export interface LiveForkSessionResult {
@@ -685,8 +693,8 @@ function buildForkRequestBody(
     session.client = sanitizeForkClientConfig(client, endpoint);
   }
   if (delegation !== undefined) {
-    if (delegation !== null && !isRecord(delegation)) {
-      throw new LiveForkError("Live fork delegation override must be an object or null", {
+    if (!isRecord(delegation) || delegation.type !== "responses") {
+      throw new LiveForkError("Live fork delegation updates require a Responses backend", {
         code: "invalid_input",
         fallbackReason: "unsupported",
         retryable: false,
@@ -716,23 +724,25 @@ function parseForkResponsePayload(
     endpoint: string;
     baseUrl: string;
     dcid?: number;
+    signal?: AbortSignal;
+    onChildSessionId?: (id: string) => void;
   },
 ): LiveForkSessionResult {
-  if (!isRecord(raw)) {
-    throw new LiveForkError("Live fork response body is not a JSON object", {
-      code: "invalid_response",
-      fallbackReason: "invalid_response",
+  // Accept a flat session or a nested one, never an envelope ID in place of a nested ID.
+  const sessionObj = isRecord(raw) && raw.session !== undefined ? raw.session : raw;
+  const id = isRecord(sessionObj) ? sessionObj.id : undefined;
+  const child = isValidLiveSessionId(id) && id !== options.sourceProviderSessionId;
+  if (child) options.onChildSessionId?.(id);
+  if (options.signal?.aborted) {
+    throw new LiveForkError("Live fork request aborted", {
+      code: "aborted",
+      fallbackReason: "transient_http",
       retryable: false,
       endpoint: options.endpoint,
     });
   }
-
-  // Real GPT-Live 1.2 returns `{ session: { id, ... }, transport: { type, sdp } }`;
-  // also accept flat `{ id, object, model, transport, store, speech_eagerness }` payloads.
-  const sessionObj = isRecord(raw.session) ? raw.session : raw;
-  const id = typeof sessionObj.id === "string" ? sessionObj.id : raw.id;
-  if (!isValidLiveSessionId(id)) {
-    throw new LiveForkError("Live fork response missing valid session id", {
+  if (!child || !isRecord(raw) || !isRecord(sessionObj)) {
+    throw new LiveForkError("Live fork response missing valid child session id", {
       code: "invalid_response",
       fallbackReason: "invalid_response",
       retryable: false,
@@ -883,23 +893,41 @@ export class OpenAiLiveForkClient {
     }
 
     const body = JSON.stringify(buildForkRequestBody(input, endpoint));
-    const response = await this.#performRequest(endpoint, {
-      method: "POST",
-      headers: this.#authHeaders(true),
-      body,
-      signal: input.signal,
-    });
-
-    if (response.status !== 201) {
-      throw await this.#httpError(response, endpoint, input.signal);
+    const { signal, answerDrainMs = 0 } = input;
+    const transport = new AbortController();
+    let readingAnswer = false;
+    let drainTimeout: ReturnType<typeof setTimeout> | undefined;
+    const abort = () => {
+      if (readingAnswer && answerDrainMs > 0)
+        drainTimeout = setTimeout(() => transport.abort(signal?.reason), answerDrainMs);
+      else transport.abort(signal?.reason);
+    };
+    if (signal?.aborted) abort();
+    else signal?.addEventListener("abort", abort, { once: true });
+    let parsed: unknown;
+    try {
+      const response = await this.#performRequest(endpoint, {
+        method: "POST",
+        headers: this.#authHeaders(true),
+        body,
+        signal: transport.signal,
+      });
+      if (response.status !== 201) {
+        throw await this.#httpError(response, endpoint, signal);
+      }
+      readingAnswer = true;
+      parsed = await this.#parseJson(response, endpoint, signal);
+    } finally {
+      clearTimeout(drainTimeout);
+      signal?.removeEventListener("abort", abort);
     }
-
-    const parsed = await this.#parseJson(response, endpoint, input.signal);
     return parseForkResponsePayload(parsed, {
       sourceProviderSessionId: rawSourceId,
       endpoint,
       baseUrl: this.#baseUrl,
       dcid: input.dcid,
+      signal,
+      onChildSessionId: input.onChildSessionId,
     });
   }
 
@@ -992,20 +1020,8 @@ export class OpenAiLiveForkClient {
 
   async #parseJson(response: Response, endpoint: string, signal?: AbortSignal): Promise<unknown> {
     try {
-      const parsed = await response.json();
-      if (signal?.aborted) {
-        throw new LiveForkError("Live fork request aborted", {
-          code: "aborted",
-          fallbackReason: "transient_http",
-          retryable: false,
-          endpoint,
-        });
-      }
-      return parsed;
+      return await response.json();
     } catch (error) {
-      if (error instanceof LiveForkError) {
-        throw error;
-      }
       if (signal?.aborted || (error instanceof DOMException && error.name === "AbortError")) {
         throw new LiveForkError("Live fork request aborted", {
           code: "aborted",
@@ -1031,6 +1047,19 @@ export class OpenAiLiveForkClient {
     endpoint: string,
     signal?: AbortSignal,
   ): Promise<LiveForkError> {
+    if (response.status === 429) {
+      // Apply the same creation cooldown as a fresh offer. Do not wait for
+      // (or include) a response body that may echo the private offer.
+      void response.body?.cancel().catch(() => {});
+      return new LiveForkError("Live fork HTTP 429", {
+        code: "http_error",
+        status: 429,
+        endpoint,
+        retryable: true,
+        fallbackReason: "transient_http",
+        cause: new LiveSessionRateLimit(response.headers.get("retry-after")),
+      });
+    }
     let rawBody = "";
     try {
       rawBody = await response.text();

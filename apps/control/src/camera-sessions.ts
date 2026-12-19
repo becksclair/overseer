@@ -1503,8 +1503,12 @@ export class CameraSessions {
   }
 
   /** Whether the local camera RAM frame receiver is open for this session. */
-  isOn(sessionId: string): boolean {
-    return this.#cameras.has(sessionId);
+  isOn(sessionId: string, connectionEpoch?: number): boolean {
+    const camera = this.#cameras.get(sessionId);
+    return (
+      camera !== undefined &&
+      (connectionEpoch === undefined || camera.connectionEpoch === connectionEpoch)
+    );
   }
 
   /** Whether `(cameraId, connectionEpoch)` matches the currently active camera for `sessionId`. */

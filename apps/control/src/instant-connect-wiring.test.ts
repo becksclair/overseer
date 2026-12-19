@@ -4,6 +4,7 @@ import { loadBundledPersonas, PersonaRegistry } from "@overseer/personas";
 import { DEFAULT_VOICE_SETTINGS } from "@overseer/protocol";
 import {
   formatInstantConnectBindingMarker,
+  LiveSessionRateLimit,
   OpenAiLiveGateway,
   type FunctionCall,
 } from "@overseer/provider-openai";
@@ -132,6 +133,7 @@ async function connectSession(
     sessionId: string;
     owner: "desktop" | "android";
     clientId?: string;
+    resume?: boolean;
     voiceCallId?: string;
   },
 ) {
@@ -158,7 +160,8 @@ async function connectSession(
   await new Promise((resolve) => socket.addEventListener("open", resolve, { once: true }));
   socket.send(
     JSON.stringify({
-      type: "start",
+      type: options.resume ? "resume" : "start",
+      ...(options.resume && { afterSequence: 0 }),
       sessionId: options.sessionId,
       provider: "openai",
       owner: options.owner,
@@ -173,6 +176,164 @@ async function connectSession(
 }
 
 describe("Control daemon Instant Connect wiring", () => {
+  for (const mode of [
+    "direct",
+    "replacement",
+    "late warm",
+    "before admission",
+    "rate limited callback",
+    "busy cancellation",
+    "unconfirmed direct",
+    "unconfirmed replacement",
+  ])
+    test("desktop attempt cleanup: " + mode, async () => {
+      const ledger = new Ledger(":memory:");
+      const fake = fakeInstantConnectClient();
+      let closed = 0;
+      let retried = 0;
+      let creates = 0;
+      const runtime = await createOperatorRuntime({
+        port: 0,
+        ledger,
+        operators: fakeOperators(),
+        instantConnect: new InstantConnectManager({ client: fake.client }),
+        openAiRealtime: {
+          createCall: async () => {
+            creates++;
+            if (mode === "rate limited callback" && creates === 2)
+              throw new LiveSessionRateLimit("30");
+            if (mode === "busy cancellation" || mode.startsWith("unconfirmed")) {
+              throw Object.assign(new Error("provider cleanup pending"), {
+                code: "provider-hangup-unconfirmed",
+                retryHangup: async () => {
+                  retried++;
+                },
+              });
+            }
+            return { answerSdp: "v=0\r\nanswer", providerSessionId: "direct_leg" };
+          },
+          attachInstantConnectCall: async (input) => ({
+            providerSessionId: input.providerSessionId,
+            sidebandUrl: "wss://fixture",
+            briefingDeltaSent: 0,
+            briefingDeltaTruncated: false,
+          }),
+          closeCall() {
+            closed++;
+          },
+          closeAll() {},
+          waitUntilConnected: async () => {},
+          sendFunctionOutput: async () => {},
+        },
+      });
+      closers.push(() => runtime.close());
+      const sessionId = "desktop-attempt";
+      const desktop = {
+        sessionId,
+        owner: "desktop" as const,
+        clientId: "desktop-main",
+        token: "admin",
+      };
+      const first = await connectSession(runtime.port!, desktop);
+      const desktopAttemptId = crypto.randomUUID();
+      const post = (path: string, extra: object, method = "POST") =>
+        fetch(`http://127.0.0.1:${runtime.port}/v1/openai/${path}`, {
+          method,
+          headers: { Authorization: "Bearer admin", "Content-Type": "application/json" },
+          body: JSON.stringify({ sessionId, connectionEpoch: first.epoch, ...extra }),
+        });
+      const offer = {
+        surface: "desktop",
+        dcid: 4,
+        sdp: "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n",
+      };
+      const end = (extra: object = {}) => post("calls", { desktopAttemptId, ...extra }, "DELETE");
+      const warm = { desktopAttemptId, providerSessionId: "warm_leg" };
+      if (mode === "before admission") {
+        expect(await (await end()).json()).toEqual({ closed: false });
+        expect((await post("calls", { sdp: offer.sdp, dcid: 4, desktopAttemptId })).ok).toBe(false);
+        expect(
+          (await post("calls", { sdp: offer.sdp, dcid: 4, desktopAttemptId: crypto.randomUUID() }))
+            .ok,
+        ).toBe(true);
+        return;
+      }
+      if (mode === "late warm" || mode.endsWith("replacement")) {
+        const ticket = await post("connections", offer);
+        expect(ticket.status).toBe(201);
+        const activated = await post("connections/activate", {
+          ...warm,
+          ticketId: ((await ticket.json()) as { ticketId: string }).ticketId,
+          surface: "desktop",
+        });
+        expect(activated.ok).toBe(true);
+        if (mode.endsWith("replacement")) {
+          expect(await (await end({ ...warm, reason: "media-recovery" })).json()).toEqual({
+            closed: true,
+          });
+          closed = 0;
+        } else {
+          first.socket.close();
+          const other = await connectSession(runtime.port!, {
+            ...desktop,
+            clientId: "other-desktop",
+            resume: true,
+          });
+          expect((await end(warm)).ok).toBe(false);
+          other.socket.close();
+          const resumed = await connectSession(runtime.port!, { ...desktop, resume: true });
+          expect(resumed.epoch).toBeGreaterThan(first.epoch);
+          expect(await activated.json()).toMatchObject({ ok: true });
+          expect((await end({ ...warm, desktopAttemptId: crypto.randomUUID() })).ok).toBe(false);
+          expect((await end({ ...warm, providerSessionId: "unrelated" })).ok).toBe(false);
+          expect(closed).toBe(0);
+          expect(await (await end(warm)).json()).toEqual({ closed: true });
+          expect(closed).toBe(1);
+          return;
+        }
+      }
+      const created = await post("calls", { sdp: offer.sdp, dcid: 4, desktopAttemptId });
+      if (mode === "busy cancellation" || mode.startsWith("unconfirmed")) {
+        expect(created.status).toBe(400);
+        const cancelled = crypto.randomUUID();
+        if (mode === "busy cancellation") {
+          expect((await end({ desktopAttemptId: cancelled })).ok).toBe(false);
+          expect(retried).toBe(0);
+        }
+        expect((await end()).ok).toBe(true);
+        expect(retried).toBe(1);
+        if (mode === "busy cancellation") {
+          await post("calls", { sdp: offer.sdp, dcid: 4, desktopAttemptId: cancelled });
+          expect(creates).toBe(1);
+        }
+        expect((await post("connections", offer)).status).toBe(201);
+        return;
+      }
+      expect(created.ok).toBe(true);
+      await created.body?.cancel();
+      expect((await end({ desktopAttemptId: crypto.randomUUID() })).ok).toBe(false);
+      if (mode === "replacement") expect((await end(warm)).ok).toBe(false);
+      expect(closed).toBe(0);
+      expect(await (await end()).json()).toEqual({ closed: true });
+      if (mode === "rate limited callback") {
+        const callback = crypto.randomUUID();
+        const refused = await post("calls", {
+          sdp: offer.sdp,
+          dcid: 4,
+          desktopAttemptId: callback,
+        });
+        expect(refused.status).toBe(429);
+        const cleanup = await end({ desktopAttemptId: callback });
+        expect(cleanup.status).toBe(200);
+        expect(await cleanup.json()).toEqual({ closed: false });
+        expect(
+          (await end({ desktopAttemptId: callback, providerSessionId: "direct_leg" })).ok,
+        ).toBe(false);
+      }
+      expect(closed).toBe(1);
+      expect((await post("connections", offer)).status).toBe(201);
+    });
+
   test("supports WearPhoneService warm + revoke wire shape, enforces ticket ownership, and activates sideband", async () => {
     const ledger = new Ledger(":memory:");
     const fakeClient = fakeInstantConnectClient();
@@ -1165,7 +1326,8 @@ describe("Control daemon Instant Connect wiring", () => {
           attachInputs.push({
             providerSessionId: input.providerSessionId,
             warmedBriefing: input.warmedBriefing,
-            currentBriefing: input.currentBriefing,
+            currentBriefing:
+              (await input.finishBriefing?.())?.currentBriefing ?? input.currentBriefing,
           });
           return {
             providerSessionId: input.providerSessionId,
@@ -1840,7 +2002,7 @@ describe("Control daemon Instant Connect wiring", () => {
       owner: "desktop",
       clientId: "desktop-main-b",
     });
-    for (let i = 0; i < 6; i += 1) {
+    for (let i = 0; i < 4; i += 1) {
       ledger.appendEvent("desktop-partial-fp", desktopB.epoch, {
         eventId: crypto.randomUUID(),
         source: "openai",
@@ -1922,6 +2084,56 @@ describe("Control daemon Instant Connect wiring", () => {
     });
     await Bun.sleep(40);
     expect(backgroundAdds.some((b) => b.brief.includes("TRUNCATED_MEMORY_CANARY"))).toBe(true);
+
+    const headers = {
+      Authorization: "Bearer admin",
+      "Content-Type": "application/json",
+      "x-client-id": "desktop-main",
+    };
+    const post = (path: string, body: object, method = "POST") =>
+      fetch(`http://127.0.0.1:${runtime.port}/v1/openai/${path}`, {
+        method,
+        headers,
+        body: JSON.stringify({ sessionId: "desktop-canary-wire", ...body }),
+      });
+    const end = (providerSessionId: string) =>
+      post("calls", { providerSessionId, connectionEpoch: desktopA.epoch }, "DELETE");
+    expect((await end("sess_different")).ok).toBe(false);
+    expect(socketA.closed).toBe(false);
+    const recover = await post(
+      "calls",
+      {
+        providerSessionId: "sess_canary_wire_a",
+        connectionEpoch: desktopA.epoch,
+        reason: "media-recovery",
+      },
+      "DELETE",
+    );
+    expect(await recover.json()).toEqual({ closed: true });
+    const occupied = await post("connections", {
+      sdp: "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n",
+      dcid: 4,
+      surface: "desktop",
+    });
+    expect(occupied.status).toBe(409);
+    expect((await end("sess_canary_wire_a")).ok).toBe(true);
+    const repeat = await post("connections", {
+      sdp: "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n",
+      dcid: 4,
+      surface: "desktop",
+    });
+    expect(repeat.status).toBe(201);
+    sessionInstructionsByProviderId.set(
+      "sess_repeat",
+      String(fakeClient.created.at(-1)?.session?.instructions),
+    );
+    const second = await post("connections/activate", {
+      connectionEpoch: desktopA.epoch,
+      ticketId: ((await repeat.json()) as { ticketId: string }).ticketId,
+      providerSessionId: "sess_repeat",
+      surface: "desktop",
+    });
+    expect(await second.json()).toMatchObject({ ok: true });
   });
 
   test("Finding 3 security end-to-end: valid ticket owner passing an unrelated providerSessionId gets fail-closed mismatch with ZERO appends, ZERO delegations, and ZERO session.close (including on config_mismatch)", async () => {

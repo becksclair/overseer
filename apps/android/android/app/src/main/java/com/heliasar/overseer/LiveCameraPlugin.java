@@ -291,17 +291,21 @@ public final class LiveCameraPlugin extends Plugin {
                 return;
             }
             io.execute(() -> {
-                JSONObject profile;
+                JSONObject result;
                 try {
-                    profile = session.loadOwnerProfile(PROFILE_CLIENT, cameraId);
+                    result = session.loadOwnerProfile(PROFILE_CLIENT, cameraId);
                 } catch (Exception ignored) {
                     call.reject("Owner profile unavailable", "PROFILE_UNAVAILABLE");
                     return;
                 }
                 main.post(() -> {
                     boolean stillActive = activeSession == session && session.isActiveCamera(cameraId);
-                    Object value = stillActive && profile != null ? profile : JSONObject.NULL;
-                    call.resolve(new JSObject().put("profile", value));
+                    JSObject response = new JSObject().put("profile", JSONObject.NULL);
+                    if (stillActive && result != null) {
+                        response.put("profile", result.opt("profile"));
+                        response.put("revision", result.optString("revision"));
+                    }
+                    call.resolve(response);
                 });
             });
         });
@@ -325,11 +329,13 @@ public final class LiveCameraPlugin extends Plugin {
                 call.resolve(out);
                 return;
             }
+            String revision = call.getString("revision");
             byte[] body = wire.toString().getBytes(StandardCharsets.UTF_8);
             io.execute(() -> {
-                boolean accepted = session.postIdentityHint(body);
+                LiveCameraSession.HintResult result = session.postIdentityHint(body, revision);
                 JSObject out = new JSObject();
-                out.put("accepted", accepted);
+                out.put("accepted", result == LiveCameraSession.HintResult.ACCEPTED);
+                out.put("denied", result == LiveCameraSession.HintResult.DENIED);
                 call.resolve(out);
             });
         });

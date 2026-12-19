@@ -315,14 +315,18 @@ final class LiveCameraPlugin: CAPPlugin, CAPBridgedPlugin {
         call.resolve(["profile": NSNull()])
         return
       }
-      guard let data,
+      guard let data, data.count <= 256 * 1024,
         let response = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
         let profile = response["profile"], profile is NSNull || profile is [String: Any]
       else {
         call.reject("Owner profile unavailable", "UNAVAILABLE")
         return
       }
-      call.resolve(["profile": profile])
+      guard let revision = response["revision"] as? String, !revision.isEmpty, !(profile is NSNull) else {
+        call.resolve(["profile": NSNull()])
+        return
+      }
+      call.resolve(["profile": profile, "revision": revision])
     }
   }
 
@@ -340,8 +344,8 @@ final class LiveCameraPlugin: CAPPlugin, CAPBridgedPlugin {
         call.resolve(["accepted": false])
         return
       }
-      let accepted = await session.postIdentityHint(hintData: body)
-      call.resolve(["accepted": accepted])
+      let receipt = await session.postIdentityHint(hintData: body, revision: call.getString("revision"))
+      call.resolve(["accepted": receipt.accepted, "denied": receipt.denied])
     }
   }
 

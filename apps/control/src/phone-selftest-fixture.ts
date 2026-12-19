@@ -97,6 +97,8 @@ const fixtureStandingPolicySchema = z.object({
 });
 
 export const phoneToolsFixtureSchema = z.object({
+  /** Simulate a rejected keypad command without contacting a real phone. */
+  failKeypad: z.boolean().optional(),
   calendar: z
     .object({
       calendars: z

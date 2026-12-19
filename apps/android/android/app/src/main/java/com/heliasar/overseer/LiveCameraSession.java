@@ -1169,37 +1169,51 @@ final class LiveCameraSession {
             if (!response.isSuccessful() || response.body() == null) {
                 throw new IOException("Owner profile unavailable");
             }
-            Object profile = new JSONObject(response.body().string()).get("profile");
+            JSONObject result = new JSONObject(SecureCredentialPlugin.readBoundedResponse(
+                response.body().byteStream(), response.body().contentLength(), 256 * 1024
+            ));
+            Object profile = result.get("profile");
             if (profile == JSONObject.NULL || !isActiveCamera(requestedId)) return null;
             if (!(profile instanceof JSONObject)) throw new IOException("Invalid owner profile");
-            return (JSONObject) profile;
+            String revision = result.optString("revision", "");
+            if (!revision.matches("[A-Za-z0-9-]+")) return null;
+            return new JSONObject().put("profile", profile).put("revision", revision);
         }
     }
 
-    boolean postIdentityHint(byte[] hintJsonBytes) {
-        return postIdentityHint(UPLOAD_CLIENT, hintJsonBytes);
+    enum HintResult { ACCEPTED, DENIED, UNDELIVERED }
+
+    HintResult postIdentityHint(byte[] hintJsonBytes, String revision) {
+        return postIdentityHint(UPLOAD_CLIENT, hintJsonBytes, revision);
     }
 
-    boolean postIdentityHint(OkHttpClient client, byte[] hintJsonBytes) {
+    HintResult postIdentityHint(OkHttpClient client, byte[] hintJsonBytes, String revision) {
         if (closed.get() || terminalCallbackSent.get()
                 || hintJsonBytes == null || hintJsonBytes.length == 0
                 || hintJsonBytes.length > MAX_IDENTITY_HINT_BYTES) {
-            return false;
+            return HintResult.UNDELIVERED;
         }
         if (!identityHintPostInFlight.compareAndSet(false, true)) {
-            return false;
+            return HintResult.UNDELIVERED;
         }
         try {
-            Request req = identityRequest("identity-hint")
+            Request.Builder builder = identityRequest("identity-hint");
+            if (revision != null) {
+                if (!revision.matches("[A-Za-z0-9-]+")) return HintResult.UNDELIVERED;
+                builder.header("X-Owner-Revision", revision);
+            }
+            Request req = builder
                 .post(RequestBody.create(hintJsonBytes, APPLICATION_JSON))
                 .build();
             try (Response response = client.newCall(req).execute()) {
-                return response.isSuccessful() && response.body() != null
+                if (response.code() == 401 || response.code() == 403) return HintResult.DENIED;
+                boolean delivered = response.isSuccessful() && response.body() != null
                     && Boolean.TRUE.equals(new JSONObject(response.body().string()).opt("delivered"))
                     && !closed.get() && !terminalCallbackSent.get();
+                return delivered ? HintResult.ACCEPTED : HintResult.UNDELIVERED;
             }
         } catch (IOException | JSONException ignored) {
-            return false;
+            return HintResult.UNDELIVERED;
         } finally {
             identityHintPostInFlight.set(false);
         }

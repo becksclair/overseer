@@ -61,6 +61,8 @@ if (regionOverlay) {
       dcid?: OwningClientSession["openaiDataChannelId"],
       options?: {
         supportsAnalysisSwap?: boolean;
+        forkPointerId?: string;
+        desktopAttemptId?: string;
         analysisSwap?: "enter" | "exit";
         swapGeneration?: number;
       },
@@ -75,6 +77,7 @@ if (regionOverlay) {
       ipcRenderer.invoke("openai-revoke-connection", ticketId),
     activateConnection: (request: {
       ticketId: string;
+      desktopAttemptId?: string;
       providerSessionId: string;
       supportsAnalysisSwap?: boolean;
     }) => ipcRenderer.invoke("openai-activate-connection", request),
@@ -103,6 +106,8 @@ if (regionOverlay) {
       saveOwnerProfile: (embedding: unknown) =>
         ipcRenderer.invoke("camera-owner-profile-save", embedding),
       clearOwnerProfile: () => ipcRenderer.invoke("camera-owner-profile-clear"),
+      shareOwnerProfile: (enrolledAt: string, enabled: boolean) =>
+        ipcRenderer.invoke("camera-owner-profile-share", enrolledAt, enabled),
       end: (cameraId: string) => ipcRenderer.invoke("camera-end", cameraId),
       onStopped: (listener: (stopped: { cameraId: string; reason: string }) => void) => {
         const handler = (
@@ -250,6 +255,8 @@ if (regionOverlay) {
       monthly: (month?: string) => ipcRenderer.invoke("usage-monthly", month),
     },
     history: {
+      recordedTopics: (sessionId: string) =>
+        ipcRenderer.invoke("history-recorded-topics", sessionId),
       page: (options?: { limit?: number; cursor?: string }) =>
         ipcRenderer.invoke("history-catalog-page", options),
       status: () => ipcRenderer.invoke("history-catalog-status"),

@@ -235,6 +235,7 @@ export type PendingOutboundCallContext = Readonly<{
   attemptToken: string;
   kind: "errand" | "owner_callback";
   originatingSessionId: string;
+  originatingGeneration?: number;
   phoneNumber: string;
   personaId: OutboundPublicPersonaId;
   personaDisplayName: string;
@@ -374,7 +375,13 @@ export type OutboundErrandOrchestratorOptions = {
   researchSourceTimeoutMs?: number;
   researchTotalTimeoutMs?: number;
   now?: () => Date;
-  onWrapUpComplete?: (result: OutboundErrandWrapUpResult) => void;
+  onWrapUpComplete?: (
+    result: OutboundErrandWrapUpResult,
+    origin: Pick<
+      PendingOutboundCallContext,
+      "originatingSessionId" | "originatingGeneration" | "createdAt"
+    >,
+  ) => void;
   onError?: (error: unknown) => void;
 };
 
@@ -3733,6 +3740,7 @@ export class OutboundErrandOrchestrator {
       errandId,
       kind: "errand",
       originatingSessionId,
+      originatingGeneration: this.#options.readSessionThreadGeneration?.(originatingSessionId),
       phoneNumber: brief.phoneNumber,
       personaId: brief.personaId,
       personaDisplayName: brief.personaDisplayName,
@@ -4563,7 +4571,12 @@ export class OutboundErrandOrchestrator {
         nowFollowupAppended,
         hindsightRetained,
       });
-      this.#options.onWrapUpComplete?.(wrapUp);
+      const { originatingSessionId, originatingGeneration, createdAt } = active;
+      this.#options.onWrapUpComplete?.(wrapUp, {
+        originatingSessionId,
+        originatingGeneration,
+        createdAt,
+      });
       this.#tryDrainQueuedOwnerCallback();
       return wrapUp;
     } finally {
@@ -5042,6 +5055,7 @@ export class OutboundErrandOrchestrator {
       }
     }
 
+    // 1. Missed callback deadline watchdog.
     // 1. Missed callback deadline watchdog.
     const overdueCallbacks = this.#store.listDueCallbackDeadlines(nowIso);
     for (const errand of overdueCallbacks) {

@@ -101,6 +101,7 @@ import {
   readBoundedResponseText,
   resolveDesktopControlRoute,
 } from "./control-routing.ts";
+import { recordedTopicIpc } from "./recorded-topic-ipc.ts";
 import {
   connectionPreferenceView,
   nextConnectionPreference,
@@ -217,6 +218,22 @@ const packagedDesktop = isSupportedDesktop && app.isPackaged;
 const ownedDaemonExecutable = resolveOwnedDaemonExecutable();
 const primaryInstance = !packagedDesktop || app.requestSingleInstanceLock();
 const daemonDirectory = path.join(os.homedir(), ".overseer");
+let enrollmentWrite = Promise.resolve();
+function changeEnrollment(change: () => Promise<void>) {
+  const pending = enrollmentWrite.then(change);
+  enrollmentWrite = pending.catch(() => {});
+  return pending.then(
+    async () => {
+      if (!ownsDaemon) return { ok: true };
+      const result = await controlHttpRequest("/v1/camera/owner-profile/changed", {
+        method: "POST",
+        headers: daemon ? { "X-Overseer-Desktop-Instance": daemon.desktopInstance } : {},
+      });
+      return { ok: true, notificationFailed: !result.available };
+    },
+    () => ({ ok: false }),
+  );
+}
 // Chosen in settings and applied by relaunching. A source launch's OVERSEER_CONTROL_URL wins;
 // the packaged app ignores that variable, as it always has.
 const connectionPreference = readConnectionPreference(daemonDirectory);
@@ -272,6 +289,7 @@ const bubbleByWindow = new Map<number, VoiceBubbleController>();
 const snapshotUiByWindow = new Map<
   number,
   {
+    fromDesktopPage(event: IpcMainInvokeEvent): boolean;
     reset(): void;
     generation(): number;
     nextCapture(): number;
@@ -1081,6 +1099,7 @@ function createWindow() {
   };
   const nextCapture = () => ++snapshotCaptureSequence;
   snapshotUiByWindow.set(ownerWebContentsId, {
+    fromDesktopPage,
     reset: resetWindowSnapshotUi,
     generation: () => snapshotGeneration,
     nextCapture,
@@ -1323,21 +1342,24 @@ function createWindow() {
     if (!fromDesktopPage(event)) return { ok: false };
     const validated = validateOwnerEmbedding(input);
     if (!validated) return { ok: false };
-    try {
-      await saveOwnerEmbedding(ownerEmbeddingPath, validated);
-      return { ok: true };
-    } catch {
+    return changeEnrollment(() => saveOwnerEmbedding(ownerEmbeddingPath, validated));
+  });
+  window.webContents.ipc.handle("camera-owner-profile-share", (event, enrolledAt, enabled) => {
+    if (!fromDesktopPage(event) || !ownsDaemon || typeof enabled !== "boolean")
       return { ok: false };
-    }
+    return changeEnrollment(async () => {
+      const profile = await loadOwnerEmbedding(ownerEmbeddingPath);
+      if (!profile || profile.enrolledAt !== enrolledAt) throw new Error("Enrollment changed");
+      await saveOwnerEmbedding(ownerEmbeddingPath, profile, {
+        pairedRevision: enabled ? crypto.randomUUID() : undefined,
+      });
+    });
   });
   window.webContents.ipc.handle("camera-owner-profile-clear", async (event) => {
     if (!fromDesktopPage(event)) return { ok: false };
-    try {
+    return changeEnrollment(async () => {
       await deleteOwnerEmbedding(ownerEmbeddingPath);
-      return { ok: true };
-    } catch {
-      return { ok: false };
-    }
+    });
   });
   window.webContents.ipc.handle("camera-end", async (event, cameraId) => {
     if (fromDesktopPage(event)) await cameraHost.end(cameraId);
@@ -2573,7 +2595,17 @@ ipcMain.handle("history-catalog-page", (_event, options) => {
     return { available: false, reason: error instanceof Error ? error.message : "invalid options" };
   }
 });
-ipcMain.handle("history-catalog-status", () => controlHttpRequest("/v1/sessions/status"));
+const topicIpc = recordedTopicIpc(
+  (event: IpcMainInvokeEvent) => ({
+    trustedPage: snapshotUiByWindow.get(event.sender.id)?.fromDesktopPage(event) === true,
+    instance: ownsDaemon ? daemon?.desktopInstance : undefined,
+    ownedRoute,
+    route: ownsDaemon && ownedRoute ? controlRoute() : undefined,
+  }),
+  controlHttpRequest,
+);
+ipcMain.handle("history-catalog-status", topicIpc.status);
+ipcMain.handle("history-recorded-topics", topicIpc.list);
 ipcMain.handle("history-catalog-item", (_event, sessionId) => {
   if (typeof sessionId !== "string" || !sessionId)
     return { available: false, reason: "invalid session id" };
@@ -2651,6 +2683,11 @@ ipcMain.handle("openai-end-call", (_event, identity) => {
     body: JSON.stringify({
       sessionId: identity.sessionId,
       connectionEpoch: identity.connectionEpoch,
+      desktopAttemptId: identity.desktopAttemptId,
+      ...(identity.providerSessionId !== undefined
+        ? { providerSessionId: identity.providerSessionId }
+        : {}),
+      ...(identity.reason === "media-recovery" ? { reason: identity.reason } : {}),
     }),
   });
 });
@@ -2714,6 +2751,17 @@ ipcMain.handle("openai-create-call", async (event, sdp, dcid, options) => {
         candidate.swapGeneration < 1)
     )
       return { available: false, reason: "invalid swapGeneration option" };
+    if (candidate.desktopAttemptId !== undefined)
+      swapBody.desktopAttemptId = candidate.desktopAttemptId;
+    if (candidate.forkPointerId !== undefined) {
+      if (
+        typeof candidate.forkPointerId !== "string" ||
+        !/^[A-Za-z0-9_-]{1,128}$/.test(candidate.forkPointerId) ||
+        candidate.analysisSwap !== undefined
+      )
+        return { available: false, reason: "invalid recorded topic" };
+      swapBody.forkPointerId = candidate.forkPointerId;
+    }
     if (candidate.supportsAnalysisSwap !== undefined)
       swapBody.supportsAnalysisSwap = candidate.supportsAnalysisSwap;
     if (candidate.analysisSwap !== undefined) swapBody.analysisSwap = candidate.analysisSwap;
@@ -2724,6 +2772,7 @@ ipcMain.handle("openai-create-call", async (event, sdp, dcid, options) => {
     response = await fetch(controlHttpUrl(), {
       method: "POST",
       headers: {
+        ...topicIpc.offerHeaders(event, swapBody.forkPointerId),
         Authorization: `Bearer ${token}`,
         "Content-Type": "application/json",
       },
@@ -2863,6 +2912,7 @@ ipcMain.handle("openai-activate-connection", async (event, request) => {
     body: JSON.stringify({
       ...record.identity,
       ticketId: request.ticketId.trim(),
+      desktopAttemptId: request.desktopAttemptId,
       providerSessionId: request.providerSessionId.trim(),
       surface: "desktop",
       ...(request.supportsAnalysisSwap !== undefined
@@ -2871,7 +2921,7 @@ ipcMain.handle("openai-activate-connection", async (event, request) => {
     }),
     signal: AbortSignal.timeout(15_000),
   });
-  if (!result.available) return { available: false, reason: result.reason };
+  if (!result.available) return { available: false, reason: result.reason, status: result.status };
   const payload = result.body as Record<string, unknown> | undefined;
   if (!payload || typeof payload.ok !== "boolean") {
     return { available: false, reason: "invalid activate connection response" };
@@ -2927,7 +2977,10 @@ if (!primaryInstance) {
         daemon = startOwnedDaemon({
           executable: ownedDaemonExecutable,
           directory: daemonDirectory,
-          environment,
+          environment: {
+            ...environment,
+            OVERSEER_OWNER_PROFILE_DIRECTORY: app.getPath("userData"),
+          },
           onUnexpectedExit: daemonFailed,
         });
         daemonEnvironment = undefined;

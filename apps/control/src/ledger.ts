@@ -7115,7 +7115,11 @@ export class Ledger {
     });
   }
 
-  captureContextSnapshot(input: unknown): { duplicate: boolean; snapshot: ContextSnapshot } {
+  captureContextSnapshot(input: unknown): {
+    duplicate: boolean;
+    snapshot: ContextSnapshot;
+    allTasksTerminal?: boolean;
+  } {
     const request = contextSnapshotRequestSchema.parse(input);
     const hash = snapshotRequestHash(request);
     return this.transaction(() => {
@@ -7160,19 +7164,30 @@ export class Ledger {
         `)
         .get(request.voiceSessionId, boundary, session.last_event_sequence)?.count;
       if (dialogueCount === undefined) throw new Error("Unable to count snapshot dialogue");
-      const taskRows = this.database
-        .query<TaskSnapshotRow, [string, number, number, number]>(`
-          WITH task_events AS (
+      // An excluded event taints the whole task, including an otherwise
+      // eligible title or terminal summary. Filter before counting or capping.
+      const eligibleTasks = `
+        WITH excluded_tasks AS (
+          SELECT DISTINCT json_extract(envelope_json, '$.taskId') AS task_id
+          FROM session_events
+          WHERE session_id = ?1 AND sequence > ?2 AND sequence <= ?3
+            AND json_type(envelope_json, '$.taskId') = 'text'
+            AND json_extract(envelope_json, '$.ingestionPolicy') = 'exclude'
+        ), task_events AS (
             SELECT sequence, event_type, envelope_json,
                    json_extract(envelope_json, '$.taskId') AS task_id
             FROM session_events
-            WHERE session_id = ? AND sequence > ? AND sequence <= ?
+            WHERE session_id = ?1 AND sequence > ?2 AND sequence <= ?3
               AND event_type IN (
                 'TaskAccepted', 'TaskProgress', 'TaskQuestion', 'TaskApprovalRequired',
                 'TaskCompleted', 'TaskFailed', 'TaskCancelled'
               )
               AND json_type(envelope_json, '$.taskId') = 'text'
-          ), latest_tasks AS (
+              AND json_extract(envelope_json, '$.taskId') NOT IN (SELECT task_id FROM excluded_tasks)
+          )`;
+      const taskRows = this.database
+        .query<TaskSnapshotRow, [string, number, number, number]>(`
+          ${eligibleTasks}, latest_tasks AS (
             SELECT task_id, MAX(sequence) AS latest_sequence
             FROM task_events
             GROUP BY task_id
@@ -7204,26 +7219,26 @@ export class Ledger {
           session.last_event_sequence,
           CONTEXT_SNAPSHOT_LIMITS.tasks.maxItems,
         );
-      const taskCount = this.database
-        .query<{ count: number }, [string, number, number]>(`
-          SELECT COUNT(DISTINCT json_extract(envelope_json, '$.taskId')) AS count
-          FROM session_events
-          WHERE session_id = ? AND sequence > ? AND sequence <= ?
-            AND event_type IN (
-              'TaskAccepted', 'TaskProgress', 'TaskQuestion', 'TaskApprovalRequired',
-              'TaskCompleted', 'TaskFailed', 'TaskCancelled'
-            )
-            AND json_type(envelope_json, '$.taskId') = 'text'
+      // Fork admission needs the latest state of every eligible task, not
+      // just those that fit in the presentation budget.
+      const taskState = this.database
+        .query<{ count: number; outstanding: number }, [string, number, number]>(`
+          ${eligibleTasks}, latest AS (
+            SELECT MAX(sequence) AS sequence FROM task_events GROUP BY task_id
+          )
+          SELECT COUNT(*) AS count, COUNT(*) FILTER (
+            WHERE event_type NOT IN ('TaskCompleted','TaskFailed','TaskCancelled')
+          ) AS outstanding FROM task_events JOIN latest USING(sequence)
         `)
-        .get(request.voiceSessionId, boundary, session.last_event_sequence)?.count;
-      if (taskCount === undefined) throw new Error("Unable to count snapshot tasks");
+        .get(request.voiceSessionId, boundary, session.last_event_sequence);
+      if (!taskState) throw new Error("Unable to count snapshot tasks");
       const snapshot = this.buildContextSnapshot(
         request,
         session.last_event_sequence,
         dialogueRows,
         dialogueCount,
         taskRows,
-        taskCount,
+        taskState.count,
       );
       this.database
         .query(`
@@ -7242,7 +7257,7 @@ export class Ledger {
           JSON.stringify(snapshot),
           new Date().toISOString(),
         );
-      return { duplicate: false, snapshot };
+      return { duplicate: false, snapshot, allTasksTerminal: taskState.outstanding === 0 };
     });
   }
 

@@ -1,9 +1,7 @@
 package com.heliasar.overseer;
 
 import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
-import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.assertThrows;
 
 import java.io.IOException;
@@ -25,7 +23,7 @@ public final class LiveCameraOwnerProfileTest {
     );
     private int requests;
     private int status = 200;
-    private String body = "{\"profile\":{\"version\":1,\"vector\":[0,1]}}";
+    private String body = "{\"revision\":\"rev-1\",\"profile\":{\"version\":1,\"vector\":[0,1]}}";
     private boolean stopDuringRequest;
     private final OkHttpClient client = new OkHttpClient.Builder().addInterceptor(chain -> {
         Request request = chain.request();
@@ -43,16 +41,23 @@ public final class LiveCameraOwnerProfileTest {
     }).build();
 
     @Test public void onlyDeliveredHintsStartTheCooldown() {
-        OkHttpClient hints = new OkHttpClient.Builder().addInterceptor(chain ->
-            new Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
-                .code(200).message("OK")
-                .body(ResponseBody.create(body, MediaType.get("application/json"))).build()
-        ).build();
+        OkHttpClient hints = new OkHttpClient.Builder().addInterceptor(chain -> {
+            assertEquals("rev-1", chain.request().header("X-Owner-Revision"));
+            return new Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+                .code(status).message("Fixture")
+                .body(ResponseBody.create(body, MediaType.get("application/json"))).build();
+        }).build();
         byte[] payload = "{}".getBytes(java.nio.charset.StandardCharsets.UTF_8);
         body = "{\"delivered\":false}";
-        assertFalse(session.postIdentityHint(hints, payload));
+        assertEquals(LiveCameraSession.HintResult.UNDELIVERED, session.postIdentityHint(hints, payload, "rev-1"));
         body = "{\"delivered\":true}";
-        assertTrue(session.postIdentityHint(hints, payload));
+        assertEquals(LiveCameraSession.HintResult.ACCEPTED, session.postIdentityHint(hints, payload, "rev-1"));
+        for (int denial : new int[]{401, 403}) {
+            status = denial;
+            assertEquals(LiveCameraSession.HintResult.DENIED, session.postIdentityHint(hints, payload, "rev-1"));
+        }
+        status = 503;
+        assertEquals(LiveCameraSession.HintResult.UNDELIVERED, session.postIdentityHint(hints, payload, "rev-1"));
     }
 
     @After public void close() {
@@ -63,10 +68,13 @@ public final class LiveCameraOwnerProfileTest {
         assertNull(session.loadOwnerProfile(client, "other-camera"));
         assertEquals(0, requests);
         JSONObject profile = session.loadOwnerProfile(client, "camera-1");
-        assertEquals(1, profile.getJSONArray("vector").getInt(1));
+        assertEquals(1, profile.getJSONObject("profile").getJSONArray("vector").getInt(1));
+        assertEquals("rev-1", profile.getString("revision"));
+        body = "{\"profile\":{\"vector\":[0,1]}}";
+        assertNull(session.loadOwnerProfile(client, "camera-1"));
         body = "{\"profile\":null}";
         assertNull(session.loadOwnerProfile(client, "camera-1"));
-        assertEquals(2, requests);
+        assertEquals(3, requests);
     }
 
     @Test public void stopDropsAnInflightResultAndBlocksNewRequests() throws Exception {

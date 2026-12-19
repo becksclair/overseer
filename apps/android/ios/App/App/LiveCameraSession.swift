@@ -122,7 +122,7 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
   private var desiredFacingDuringBurst: String?
   private var pendingSwitchCompletions: [@MainActor (Result<String, Error>) -> Void] = []
   private var activeBurst: GeospatialBurstLocalizer?
-  private var identityTasks: [IdentityEndpoint: Task<Data?, Never>] = [:]
+  private var identityTasks: [IdentityEndpoint: Task<IdentityResponse?, Never>] = [:]
 
   // CoreMotion + CoreLocation state protected by `sensorLock`.
   private let sensorLock = NSLock()
@@ -1380,25 +1380,36 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
     case hint = "identity-hint"
   }
 
-  func loadOwnerProfile() async -> Data? {
-    await performIdentityRequest(.profile)
+  private enum IdentityResponse {
+    case data(Data)
+    case denied
   }
 
-  func postIdentityHint(hintData: Data) async -> Bool {
-    guard hintData.count <= 4 * 1024 else { return false }
-    guard let data = await performIdentityRequest(.hint, body: hintData) else { return false }
-    struct Receipt: Decodable { let delivered: Bool }
-    return (try? JSONDecoder().decode(Receipt.self, from: data))?.delivered == true
+  func loadOwnerProfile() async -> Data? {
+    guard case .data(let data) = await performIdentityRequest(.profile) else { return nil }
+    return data
+  }
+
+  func postIdentityHint(hintData: Data, revision: String?) async -> (accepted: Bool, denied: Bool) {
+    guard hintData.count <= 4 * 1024 else { return (false, false) }
+    switch await performIdentityRequest(.hint, body: hintData, revision: revision) {
+    case .denied:
+      return (false, true)
+    case .data(let data):
+      struct Receipt: Decodable { let delivered: Bool }
+      return ((try? JSONDecoder().decode(Receipt.self, from: data))?.delivered == true, false)
+    case nil:
+      return (false, false)
+    }
   }
 
   /// Profile reads and coarse hint posts are each single-flight and bound to this camera leg.
-  private func performIdentityRequest(_ endpoint: IdentityEndpoint, body: Data? = nil) async -> Data? {
-    let task: Task<Data?, Never>? = stateLock.withLock {
+  private func performIdentityRequest(_ endpoint: IdentityEndpoint, body: Data? = nil, revision: String? = nil) async -> IdentityResponse? {
+    let task: Task<IdentityResponse?, Never>? = stateLock.withLock {
       guard !closed, !terminalCallbackSent else { return nil }
-      if let pending = identityTasks[endpoint] {
-        return endpoint == .profile ? pending : nil
-      }
-      let created = Task<Data?, Never> { [device, sessionId, connectionEpoch, cameraId] in
+      // A new matcher after revocation must never inherit an earlier profile read.
+      guard identityTasks[endpoint] == nil else { return nil }
+      let created = Task<IdentityResponse?, Never> { [device, sessionId, connectionEpoch, cameraId] in
         do {
           let encodedSession = try DeviceAPI.component(sessionId)
           var request = try device.request("/v1/sessions/\(encodedSession)/camera/\(endpoint.rawValue)")
@@ -1411,12 +1422,18 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
             request.cachePolicy = .reloadIgnoringLocalCacheData
             request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
           case .hint:
+            if let revision {
+              guard revision.range(of: "^[A-Za-z0-9-]+$", options: .regularExpression) != nil else { return nil }
+              request.setValue(revision, forHTTPHeaderField: "X-Owner-Revision")
+            }
             request.httpMethod = "POST"
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = body
           }
           let (data, _) = try await DeviceAPI.perform(request)
-          return Task.isCancelled ? nil : data
+          return Task.isCancelled ? nil : .data(data)
+        } catch let error as DeviceError where error.code == "HTTP_401" || error.code == "HTTP_403" {
+          return .denied
         } catch {
           return nil
         }

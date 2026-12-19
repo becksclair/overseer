@@ -57,6 +57,60 @@ const basePersona = {
 };
 
 describe("OpenAiLiveGateway.attachInstantConnectCall", () => {
+  for (const phase of ["persona", "thinking", "buffered close"]) {
+    test(`rejects silent socket loss during ${phase}`, async () => {
+      const token = "ovw_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+      const socket = Object.assign(new FakeSidebandSocket(), { readyState: 1 });
+      const gateway = new OpenAiLiveGateway({
+        apiKey: "fixture",
+        onFunctionCall() {},
+        onError() {},
+        socketFactory: async () => {
+          setTimeout(() => {
+            socket.emit("message", {
+              data: JSON.stringify({
+                type: "session.started",
+                session: {
+                  id: "sess_probe",
+                  instructions: formatInstantConnectBindingMarker(token),
+                },
+              }),
+            });
+            if (phase === "buffered close")
+              socket.emit("message", {
+                data: JSON.stringify({ type: "session.closed", session_id: "sess_probe" }),
+              });
+            if (phase === "persona") socket.readyState = 2;
+          }, 0);
+          return socket;
+        },
+      });
+      const sent = socket.send.bind(socket);
+      socket.send = (data) => {
+        if (socket.readyState !== 1) return;
+        sent(data);
+        if (phase === "thinking" && JSON.parse(data).type === "session.instructions.append")
+          socket.readyState = 2;
+      };
+      try {
+        await expect(
+          gateway.attachInstantConnectCall({
+            voiceSessionId: "voice_probe",
+            providerSessionId: "sess_probe",
+            expectedBindingToken: token,
+            persona: basePersona,
+            deferredPersonaInstructions: "Persona",
+            currentBriefing: { sections: { "Recent dialogue": "essential" } },
+            warmedBriefing: "",
+          }),
+        ).rejects.toThrow();
+        if (phase !== "buffered close")
+          expect(socket.sent.some((e) => e.type === "session.thinking.append")).toBe(false);
+      } finally {
+        gateway.closeAll();
+      }
+    });
+  }
   test("attaches sideband via buildInstantConnectSidebandUrl, emits briefing delta, and runs full event lifecycle", async () => {
     const attachedUrls: string[] = [];
     const attachedHeaders: Array<Record<string, string> | undefined> = [];
@@ -680,18 +734,25 @@ describe("OpenAiLiveGateway.attachInstantConnectCall", () => {
       gateway.closeAll();
     }
 
-    // Partial send: socket fails on 3rd send -> deliveredThinkingTexts has ONLY the 2 transmitted chunks.
-    let sendCalls = 0;
+    const classifications: string[][] = [];
+    let partialSocket!: FakeSidebandSocket;
     const partialGateway = new OpenAiLiveGateway({
       apiKey: "sk-live-test-key",
+      timing: { userTurnGapMs: 10, delegatedTurnGapMs: 10 },
+      classify: async (input) => {
+        classifications.push([...(input.ownerBriefingCovers ?? [])]);
+        return "delegate";
+      },
       onFunctionCall() {},
       onError() {},
       socketFactory: async () => {
         const socket = new FakeSidebandSocket("open");
+        partialSocket = socket;
+        let sendCalls = 0;
         const origSend = socket.send.bind(socket);
         socket.send = (data: string) => {
-          sendCalls += 1;
-          if (sendCalls > 2) {
+          if (JSON.parse(data).type === "session.thinking.append") sendCalls += 1;
+          if (sendCalls > 2 && JSON.parse(data).type === "session.thinking.append") {
             throw new Error("socket closed mid-loop");
           }
           origSend(data);
@@ -700,20 +761,56 @@ describe("OpenAiLiveGateway.attachInstantConnectCall", () => {
       },
     });
     try {
-      const partial = await partialGateway.attachInstantConnectCall({
-        voiceSessionId: "session-partial-1",
-        providerSessionId: "sess_partial_1",
-        persona: basePersona,
-        warmedBriefing: "",
-        currentBriefing: {
-          sections: {
-            "Active tasks": activeTasks1200,
-            "Recent dialogue": dialogueLines,
-            "Owner briefing": ownerBriefing9k,
+      await expect(
+        partialGateway.attachInstantConnectCall({
+          voiceSessionId: "session-partial-1",
+          providerSessionId: "sess_partial_1",
+          persona: basePersona,
+          warmedBriefing: "",
+          currentBriefing: {
+            sections: {
+              "Active tasks": activeTasks1200,
+              "Recent dialogue": dialogueLines,
+              "Owner briefing": ownerBriefing9k,
+            },
           },
-        },
-        briefingDeltaOptions: { header: "Fresh session context:" },
+          briefingDeltaOptions: { header: "Fresh session context:" },
+        }),
+      ).rejects.toThrow("essential tasks or recent dialogue");
+      const partial = await partialGateway.attachInstantConnectCall({
+        voiceSessionId: "session-partial-2",
+        providerSessionId: "sess_partial_2",
+        persona: basePersona,
+        finishBriefing: async () => ({
+          coveredAreas: ["calendar", "now_md"],
+          allowCleanStartupCapture: false,
+          currentBriefing: {
+            sections: {
+              "Recent dialogue": "User: the codeword is LATEST_CANARY",
+              "Owner briefing": ownerBriefing9k + "\nCalendar: 14:00 appointment",
+            },
+          },
+        }),
       });
+      expect(partial.deliveredThinkingTexts.join("")).toContain("LATEST_CANARY");
+      partialSocket.emit("message", {
+        data: JSON.stringify({
+          type: "session.input_transcript.delta",
+          event_id: "ev_calendar",
+          delta: "Check my calendar",
+          start_ms: 100,
+          end_ms: 500,
+        }),
+      });
+      partialSocket.emit("message", {
+        data: JSON.stringify({
+          type: "session.delegation.created",
+          event_id: "ev_delegate",
+          delegation: { id: "del_calendar" },
+        }),
+      });
+      await Bun.sleep(60);
+      expect(classifications).toEqual([[]]);
       expect(partial.briefingDeltaSent).toBe(2);
       expect(partial.briefingDeltaTruncated).toBe(true);
       expect(partial.deliveredThinkingTexts).toHaveLength(2);

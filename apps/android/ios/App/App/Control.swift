@@ -11,6 +11,7 @@ import Foundation
     "btw.ask", "btw.cancel",
     "client.delivery.read", "client.delivery.ack", "client.late_outcome.retrieve",
     "client.command.lookup",
+    "client.live_video.stats",
     "gemini.transport.started", "gemini.transport.ended", "gemini.tool.call",
   ]
 
@@ -45,9 +46,11 @@ import Foundation
   }
 
   func owns(_ call: CAPPluginCall) -> Bool {
-    ready && call.getString("sessionId") == sessionId && call.getInt("connectionEpoch") == epoch
-      && (call.methodName != "createOpenAiCall"
-        || (callId != nil && call.getString("voiceCallId") == callId))
+    let requiresVoiceCall =
+      call.methodName == "createOpenAiCall" || call.methodName == "activateOpenAiConnection"
+    return ready && call.getString("sessionId") == sessionId
+      && call.getInt("connectionEpoch") == epoch
+      && (!requiresVoiceCall || (callId != nil && call.getString("voiceCallId") == callId))
   }
 
   // Keep the thread (including reconnects) but never resume an ended voice call.

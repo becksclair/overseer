@@ -388,6 +388,46 @@ describe("brain operator", () => {
     ]);
   });
 
+  test("foreground pointers are a separate dynamic block, never user text or a system instruction", async () => {
+    const transcripts = memoryTranscripts();
+    const cues = ["Pointer handle alpha", "Pointer delta beta"];
+    const { operator, fixture } = await setup({
+      transcripts: transcripts.store,
+      foregroundPointerIndex: (threadId) => {
+        expect(threadId).toBe("voice-1/1");
+        return { consume: () => cues.shift(), reset: () => {} };
+      },
+    });
+    const tools: OperatorToolBinding = {
+      ...modelTools(async () => ({ kind: "denied", reason: "unavailable" })),
+      tools: [
+        {
+          name: "peek_context",
+          description: "peek",
+          inputSchema: operatorModelSelectionSchema.pick({}),
+        },
+      ],
+    };
+    const events = await subscribe(operator);
+    for (const id of ["first", "second"]) {
+      fixture.answer(() => "reply");
+      await operator.dispatch(
+        { kind: "prompt", text: id, commandId: id, ingestionPolicy: "eligible" },
+        { tools },
+      );
+      await untilTerminal(events);
+    }
+    expect(fixture.requests.map((r) => r.userBlocks)).toEqual([
+      ["first", "Pointer handle alpha"],
+      ["second", "Pointer delta beta"],
+    ]);
+    expect(JSON.stringify(fixture.requests.at(-1)!.instructions)).not.toContain("Pointer handle");
+    expect(captures(transcripts).filter((c) => c.role === "user")).toEqual([
+      { role: "user", text: "first" },
+      { role: "user", text: "second" },
+    ]);
+  });
+
   describe("host background", () => {
     const background =
       "--- BEGIN UNTRUSTED BACKGROUND ---\nSynthetic Contact (1 unread): zebra-4417\n--- END UNTRUSTED BACKGROUND ---";
@@ -13212,6 +13252,54 @@ describe("onUsage, persisted providerSessionId, maxTurns, and 400k compaction", 
       kind: "failed",
       message: "turn_limit: maximum turns reached",
     });
+  });
+
+  test("real blocking compaction invalidates pointer deltas and the following turn injects a fresh table", async () => {
+    const transcripts = memoryTranscripts();
+    let full = true,
+      resets = 0;
+    const { fixture, operator } = await setup({
+      transcripts: transcripts.store,
+      compaction: { compactAtTokens: 120, backgroundTriggerTokens: 108, keepRecentTokens: 30 },
+      foregroundPointerIndex: () => ({
+        consume() {
+          const text = full ? "FULL_TABLE_" + resets : "DELTA_ONLY";
+          full = false;
+          return text;
+        },
+        reset() {
+          full = true;
+          resets++;
+        },
+      }),
+    });
+    fixture.answer((text) =>
+      text.includes("Conversation turns to summarize:") ? "ptr_abc: active." : "reply",
+    );
+    const tools: OperatorToolBinding = {
+      ...modelTools(async () => ({ kind: "denied", reason: "fixture" })),
+      tools: [{ name: "peek_context", description: "peek", inputSchema: emptySchema }],
+    };
+    const events = await subscribe(operator);
+    const send = async (text: string) => {
+      await operator.dispatch(
+        { kind: "prompt", text, commandId: crypto.randomUUID(), ingestionPolicy: "eligible" },
+        { tools },
+      );
+      expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+    };
+    await send("one ".repeat(100));
+    await send("two ".repeat(100));
+    await send("three ".repeat(100));
+    const compacted = (transcripts.threads.get(operator.target.threadId) ?? []).filter(
+      (e) => e.kind === "compaction",
+    );
+    expect(compacted.length).toBeGreaterThan(0);
+    expect(resets).toBeGreaterThan(0);
+    const fresh = "FULL_TABLE_" + resets;
+    await send("and now?");
+    expect(fixture.requests.at(-1)!.userBlocks).toContain(fresh);
+    expect(JSON.parse(compacted.at(-1)!.payload).summary).toBe("ptr_abc: active.");
   });
 
   test("performs non-destructive blocking compaction, preserves raw history & security on restore, and emits compaction usage", async () => {

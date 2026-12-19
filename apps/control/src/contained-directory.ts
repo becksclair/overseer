@@ -157,6 +157,13 @@ export class ContainedDirectory {
     }
   }
 
+  /** Revalidate a cached local summary through the same pinned directory and link checks as reads. */
+  async fileRevision(path: string) {
+    await using file = await this.openFile(path);
+    const info = await file.stat({ bigint: true });
+    return [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(":");
+  }
+
   async openFile(path: string) {
     const fd = this.#openBelow(this.#fd, path, fileFlags);
     try {

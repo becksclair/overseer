@@ -188,6 +188,8 @@ export interface ComputeBriefingDeltaOptions {
 export interface BriefingDeltaResult {
   hasDelta: boolean;
   deltaText: string;
+  /** Through the last changed task/dialogue section, before any packing or truncation. */
+  requiredPrefix?: string;
   events: InstantConnectThinkingAppendEvent[];
   truncated: boolean;
 }
@@ -1134,8 +1136,14 @@ export function computeBriefingDelta(
       return { hasDelta: false, deltaText: "", events: [], truncated: false };
     }
 
-    const bodyDelta = changedSections.map(formatBriefingSection).join("\n\n").trim();
-    const fullDelta = header ? `${header}\n${bodyDelta}` : bodyDelta;
+    const lastRequired = changedSections.findLastIndex(
+      ({ key }) => key === "Active tasks" || key === "Recent dialogue",
+    );
+    const formatDelta = (sections: typeof changedSections) => {
+      const body = sections.map(formatBriefingSection).join("\n\n").trim();
+      return header ? `${header}\n${body}` : body;
+    };
+    const fullDelta = formatDelta(changedSections);
     const allChunks = chunkTextForAppend(fullDelta, maxCharsPerEvent);
 
     let cappedChunks = allChunks;
@@ -1240,6 +1248,9 @@ export function computeBriefingDelta(
     return {
       hasDelta: events.length > 0,
       deltaText: fullDelta,
+      ...(lastRequired >= 0 && {
+        requiredPrefix: formatDelta(changedSections.slice(0, lastRequired + 1)),
+      }),
       events,
       truncated,
     };

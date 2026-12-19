@@ -82,7 +82,7 @@ describe("OpenAiLiveForkClient", () => {
           allowed_server_events: ["conversation.item.created"],
         },
       },
-      delegation: { type: "client", acknowledgement_delay_ms: 400 },
+      delegation: { type: "responses", acknowledgement_delay_ms: 400 },
     });
 
     expect(calls).toHaveLength(1);
@@ -103,7 +103,7 @@ describe("OpenAiLiveForkClient", () => {
             allowed_server_events: ["conversation.item.created"],
           },
         },
-        delegation: { type: "client", acknowledgement_delay_ms: 400 },
+        delegation: { type: "responses", acknowledgement_delay_ms: 400 },
       },
     });
 
@@ -165,7 +165,7 @@ describe("OpenAiLiveForkClient", () => {
       include_input_audio: true,
       session: {
         store: true,
-        delegation: { type: "client" },
+        delegation: { type: "responses" },
         model: "gpt-live-1.2",
         audio: { output: { voice: "ash" } },
         instructions: "Should never be sent on fork",
@@ -181,7 +181,7 @@ describe("OpenAiLiveForkClient", () => {
       transport: { type: "webrtc", sdp: SAMPLE_OFFER_SDP },
       session: {
         store: true,
-        delegation: { type: "client" },
+        delegation: { type: "responses" },
       },
     });
     const sessionKeys = Object.keys((capturedBody?.session as Record<string, unknown>) ?? {});
@@ -387,6 +387,75 @@ describe("OpenAiLiveForkClient", () => {
         expect(res.fallbackReason).toBe(c.expected);
       }
     }
+  });
+
+  test("reports a decoded flat child before rejecting an aborted 201", async () => {
+    const controller = new AbortController();
+    const children: string[] = [];
+    const client = new OpenAiLiveForkClient({
+      apiKey: "fixture",
+      fetch: async () =>
+        Object.assign(new Response(null, { status: 201 }), {
+          json: async () => {
+            controller.abort();
+            return { id: "child", transport: { sdp: SAMPLE_ANSWER_SDP } };
+          },
+        }),
+    });
+    const result = await client.tryForkSession({
+      sourceProviderSessionId: "parent",
+      sdp: SAMPLE_OFFER_SDP,
+      signal: controller.signal,
+      onChildSessionId: (id) => children.push(id),
+    });
+    expect(result).toMatchObject({ ok: false, error: { code: "aborted" } });
+    expect(children).toEqual(["child"]);
+  });
+
+  test("never claims the parent, an invalid ID, an envelope ID or a non-201 response", async () => {
+    const children: string[] = [];
+    for (const [status, payload] of [
+      [201, { session: { id: "parent" } }],
+      [201, { session: { id: "bad/id" } }],
+      [201, { session: {}, id: "foreign" }],
+      [200, { session: { id: "foreign" } }],
+    ] as const) {
+      const client = new OpenAiLiveForkClient({
+        apiKey: "fixture",
+        fetch: async () =>
+          Response.json({ ...payload, transport: { sdp: SAMPLE_ANSWER_SDP } }, { status }),
+      });
+      const result = await client.tryForkSession({
+        sourceProviderSessionId: "parent",
+        sdp: SAMPLE_OFFER_SDP,
+        onChildSessionId: (id) => children.push(id),
+      });
+      expect(result.ok).toBeFalse();
+    }
+    expect(children).toEqual([]);
+  });
+
+  test("a stalled 201 body is cancelled when its drain grace expires", async () => {
+    const controller = new AbortController();
+    const client = new OpenAiLiveForkClient({
+      apiKey: "fixture",
+      fetch: async (_url, init) =>
+        Object.assign(new Response(null, { status: 201 }), {
+          json: () =>
+            new Promise((_, reject) => {
+              const transport = init!.signal!;
+              transport.addEventListener("abort", () => reject(transport.reason));
+              controller.abort();
+            }),
+        }),
+    });
+    const result = await client.tryForkSession({
+      sourceProviderSessionId: "parent",
+      sdp: SAMPLE_OFFER_SDP,
+      signal: controller.signal,
+      answerDrainMs: 1,
+    });
+    expect(result).toMatchObject({ ok: false, error: { code: "aborted" } });
   });
 
   test("maps abort during response body parsing to code aborted and fallbackReason transient_http", async () => {

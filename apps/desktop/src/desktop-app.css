@@ -197,6 +197,12 @@ select:focus-visible {
   font-size: 17px;
 }
 
+#recorded-topics {
+  min-width: 0;
+}
+#recorded-topic-picker {
+  margin-block: 6px;
+}
 .session-library__status,
 .lifecycle-dialog p {
   margin: 0;

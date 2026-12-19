@@ -64,10 +64,13 @@ export type EnrollmentEmbedder = FaceEmbedder & {
   close?(): Promise<void> | void;
 };
 
+type ProfileWriteResult = { ok: boolean; notificationFailed?: boolean };
+
 export interface OwnerFacePorts {
   loadOwnerProfile(): Promise<OwnerEmbedding | null>;
-  saveOwnerProfile(embedding: OwnerEmbedding): Promise<{ ok: boolean }>;
-  clearOwnerProfile(): Promise<{ ok: boolean }>;
+  saveOwnerProfile(embedding: OwnerEmbedding): Promise<ProfileWriteResult>;
+  clearOwnerProfile(): Promise<ProfileWriteResult>;
+  shareOwnerProfile?(enrolledAt: string, enabled: boolean): Promise<ProfileWriteResult>;
   requestCameraAccess(): Promise<
     { granted: true; synthetic?: boolean } | { granted: false; reason: string }
   >;
@@ -92,6 +95,7 @@ export interface OwnerFaceStatusView {
   noteIsError: boolean;
   canEnroll: boolean;
   canRemove: boolean;
+  shared?: boolean;
   enrollLabel: string;
   busy: boolean;
 }
@@ -125,6 +129,7 @@ export interface OwnerFaceController {
   startEnrollment(): Promise<boolean>;
   cancelEnrollment(): void;
   removeProfile(): Promise<boolean>;
+  setSharing(enabled: boolean): Promise<boolean>;
   statusView(): OwnerFaceStatusView;
   dialogView(): OwnerEnrollmentDialogView;
 }
@@ -221,7 +226,7 @@ function buildStatusView(input: {
     return {
       status: "not-enrolled",
       badge: "Not enrolled",
-      summary: "Enroll to recognize your face on this Mac and paired mobile devices.",
+      summary: "Enroll on this computer. Sharing with paired devices is optional.",
       note: input.note,
       noteIsError: input.noteIsError,
       canEnroll: !input.busy,
@@ -233,7 +238,8 @@ function buildStatusView(input: {
   return {
     status: "enrolled",
     badge: "Enrolled",
-    summary: `${formatOwnerEnrolledAt(input.profile.enrolledAt, input.now)} · Paired mobile devices receive your face profile in memory during camera calls.`,
+    shared: "pairedRevision" in input.profile && Boolean(input.profile.pairedRevision),
+    summary: `${formatOwnerEnrolledAt(input.profile.enrolledAt, input.now)} · This computer identifies your face locally in groups.`,
     note: input.note,
     noteIsError: input.noteIsError,
     canEnroll: !input.busy,
@@ -292,6 +298,13 @@ export function createOwnerFaceController(
     faceState: "none",
     canRetry: false,
     canCancel: false,
+  };
+
+  const reportProfileChange = (message: string, result: ProfileWriteResult) => {
+    statusNoteIsError = result.notificationFailed === true;
+    statusNote = statusNoteIsError
+      ? message + " Could not notify paired devices. Restart any active mobile cameras to refresh."
+      : message;
   };
 
   const emitStatus = () => {
@@ -380,6 +393,32 @@ export function createOwnerFaceController(
       if (currentDialog.open) closeDialog();
     },
 
+    async setSharing(enabled) {
+      if (busy || activeRun || !profile || !ports.shareOwnerProfile) return false;
+      busy = true;
+      profileEpoch += 1;
+      emitStatus();
+      try {
+        const result = await ports.shareOwnerProfile(profile.enrolledAt, enabled);
+        if (!result.ok) throw new Error("Sharing unavailable");
+        profile = await ports.loadOwnerProfile();
+        if (!profile || Boolean("pairedRevision" in profile && profile.pairedRevision) !== enabled)
+          throw new Error("Enrollment changed");
+        reportProfileChange(
+          enabled ? "Sharing enabled for this enrollment." : "Sharing turned off.",
+          result,
+        );
+        return true;
+      } catch {
+        statusNote = "Could not confirm sharing. Reopen settings to check this profile.";
+        statusNoteIsError = true;
+        return false;
+      } finally {
+        busy = false;
+        emitStatus();
+      }
+    },
+
     async removeProfile(): Promise<boolean> {
       if (busy || activeRun) return false;
       busy = true;
@@ -396,8 +435,7 @@ export function createOwnerFaceController(
         }
         loaded = true;
         profile = null;
-        statusNote = "Face profile removed.";
-        statusNoteIsError = false;
+        reportProfileChange("Face profile removed.", result);
         ports.onProfileChanged?.(null);
         return true;
       } catch {
@@ -658,8 +696,7 @@ export function createOwnerFaceController(
 
         loaded = true;
         profile = embedding;
-        statusNote = "Owner face enrolled on this Mac.";
-        statusNoteIsError = false;
+        reportProfileChange("Owner face enrolled locally. Sharing is off.", saved);
         if (activeRun?.token === token) {
           activeRun = undefined;
           busy = false;
@@ -776,6 +813,8 @@ export interface OwnerFaceElements {
   badge: HTMLElement;
   summary: HTMLElement;
   note: HTMLElement;
+  sharing: HTMLLabelElement;
+  shareCheckbox: HTMLInputElement;
   enrollButton: HTMLButtonElement;
   removeButton: HTMLButtonElement;
   dialog: HTMLDialogElement;
@@ -817,6 +856,8 @@ export function bindOwnerFaceEnrollment(elements: OwnerFaceElements): OwnerFaceC
       loadOwnerProfile: () => window.overseer.camera.ownerProfile(),
       saveOwnerProfile: (embedding) => window.overseer.camera.saveOwnerProfile(embedding),
       clearOwnerProfile: () => window.overseer.camera.clearOwnerProfile(),
+      shareOwnerProfile: (enrolledAt, enabled) =>
+        window.overseer.camera.shareOwnerProfile(enrolledAt, enabled),
       requestCameraAccess: () => window.overseer.camera.access(),
       loadModels: () => window.overseer.camera.identityModels(),
       async openCamera(access) {
@@ -877,6 +918,9 @@ export function bindOwnerFaceEnrollment(elements: OwnerFaceElements): OwnerFaceC
         enrollButton.disabled = !view.canEnroll;
         removeButton.hidden = view.status !== "enrolled";
         removeButton.disabled = !view.canRemove;
+        elements.sharing.hidden = !window.overseer.localCommands || view.status !== "enrolled";
+        elements.shareCheckbox.disabled = !view.canRemove;
+        elements.shareCheckbox.checked = view.shared === true;
       },
       renderDialog(view) {
         dialog.dataset.phase = view.phase;
@@ -911,6 +955,10 @@ export function bindOwnerFaceEnrollment(elements: OwnerFaceElements): OwnerFaceC
   enrollButton.addEventListener("click", () => {
     returnFocusTo = enrollButton;
     void controller.startEnrollment();
+  });
+
+  elements.shareCheckbox.addEventListener("change", () => {
+    void controller.setSharing(elements.shareCheckbox.checked);
   });
 
   removeButton.addEventListener("click", () => {

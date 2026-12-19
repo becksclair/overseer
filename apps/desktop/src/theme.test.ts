@@ -50,7 +50,7 @@ describe("desktop T3 Chat theme", () => {
     const selectSource = await Bun.file(
       new URL("../../../packages/ui/src/select.tsx", import.meta.url),
     ).text();
-    expect(html.match(/<select\b/g)).toHaveLength(13);
+    expect(html.match(/<select\s+id="settings-/g)).toHaveLength(13);
     expect(source).toContain('from "@overseer/ui/select-enhancer"');
     expect(source).toContain("enhanceNativeSelects(document)");
     expect(source).toContain("refreshEnhancedSelect(select)");
@@ -64,6 +64,15 @@ describe("desktop T3 Chat theme", () => {
     ).text();
     expect(enhancerSource).toContain("wrappingLabel.htmlFor = triggerId");
     expect(ambientCss).not.toMatch(/\.settings-form select\s*\{[^}]*appearance:\s*none/s);
+  });
+
+  test("hides the recorded topic selector and its enhanced trigger together", async () => {
+    const html = await Bun.file(new URL("../renderer.html", import.meta.url)).text();
+    const source = await Bun.file(new URL("./desktop-app.ts", import.meta.url)).text();
+    expect(html).toMatch(/<div id="recorded-topic-picker" hidden>\s*<select\s+id="recorded-topic"/);
+    expect(source).toContain("topicPicker.hidden = true");
+    expect(source).toContain("topicPicker.hidden = entries.length === 0");
+    expect(source).toContain("topicPanel.hidden || topicPicker.hidden");
   });
 
   test("provides responsive device enrollment and management surfaces", async () => {

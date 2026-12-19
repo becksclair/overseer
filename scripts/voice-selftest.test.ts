@@ -41,7 +41,10 @@ import {
   partnerTraceContainsVoicemailGreeting,
   placeCall,
   pocketVoice,
+  readSelftestCheckpoint,
   redactSecretFromReport,
+  selftestCallEnv,
+  selftestEnvironment,
   resolveOutboundBrief,
   resolvePartnerAudioConfig,
   resolvePartnerVoice,
@@ -385,6 +388,139 @@ test("parseVoiceSelftestOptions preserves backward compatibility for --say, --co
     audio: { profile: "clean", noiseLevel: 0, glitchRate: 0, seed: 1337 },
   });
   expect(partner.partnerLang).toBe("es-ES");
+});
+
+test("--fork-from accepts one bare provider session ID, never a URL or another flag", () => {
+  const scripted = ["--say", "Hello"];
+  const parse = (...args: string[]) => parseVoiceSelftestOptions([...scripted, ...args]);
+  expect(parse().forkFrom).toBeUndefined();
+  const id = "s-A_9".padEnd(256, "z");
+  expect(parse("--fork-from", id, "--session-channel", "standard").forkFrom).toBe(id);
+  for (const value of [
+    "",
+    " a",
+    "a\n",
+    "a/b",
+    "a?token=secret",
+    "https://example.test",
+    id + "x",
+    "--no-record",
+  ]) {
+    expect(() => parse("--fork-from", value)).toThrow(
+      "--fork-from requires a single provider session ID, not a URL",
+    );
+  }
+  expect(() => parse("--fork-from")).toThrow("--fork-from");
+  expect(() => parse("--fork-from=s1")).toThrow("--fork-from");
+  expect(() => parse("--fork-from", "s1", "--fork-from", "s2")).toThrow("--fork-from");
+});
+
+test("forking rejects recording opt-out and phone controls even without phone_call", () => {
+  for (const args of [
+    ["--no-record"],
+    ["--session-channel", "phone_call"],
+    ["--caller-number", "+34600000101"],
+    ["--call-direction", "inbound"],
+    ["--owner-passphrase", "demo"],
+    ["--owner-bypass"],
+    ["--outbound-brief", "demo"],
+    ["--fixture-phone-tools", "fixture.json"],
+    ["--takeover-after-assistant-turns", "2"],
+    ["--dtmf-partner-bridge"],
+    ["--hold-resume-after-ms", "1500"],
+  ]) {
+    expect(() =>
+      parseVoiceSelftestOptions(["--partner", "scene.md", ...args, "--fork-from", "s1"]),
+    ).toThrow("--fork-from");
+  }
+});
+
+test("only an explicit fork sets the daemon checkpoint and disables instant connect", () => {
+  const inherited = selftestEnvironment({
+    OVERSEER_SELFTEST_FORK_FROM: "ambient",
+    OVERSEER_RECORD_CALLS_DIR: "/wrong",
+    OVERSEER_SELFTEST_PHONE_TOOLS_FIXTURE: "fixture.json",
+    OVERSEER_SELFTEST_SESSION_CHANNEL: "phone_call",
+    OVERSEER_VOICE_SELFTEST_ALLOW_PHONE_RECORDING: "1",
+    OVERSEER_VOICE_SELFTEST_ALLOW_ANALYSIS_RECORDING: "1",
+    OVERSEER_DESKTOP_INSTANCE: "unrelated",
+    OVERSEER_INSTANT_CONNECT: "0",
+    OVERSEER_OPERATOR_DRIVER: "brain",
+  });
+  expect(inherited).toEqual({ OVERSEER_OPERATOR_DRIVER: "brain" });
+  const env = (...args: string[]): NodeJS.ProcessEnv => ({
+    ...inherited,
+    ...selftestCallEnv(parseVoiceSelftestOptions(["--converse", "8799", ...args]), "/evidence"),
+  });
+  expect(env("--no-record")).toEqual(inherited);
+  expect(env()).toEqual({
+    ...inherited,
+    OVERSEER_VOICE_SELFTEST_ALLOW_ANALYSIS_RECORDING: "1",
+    OVERSEER_RECORD_CALLS_DIR: "/evidence",
+    OVERSEER_DIAGNOSTICS: "1",
+  });
+  expect(env("--fork-from", "sess_A-1")).toEqual({
+    ...inherited,
+    OVERSEER_SELFTEST_FORK_FROM: "sess_A-1",
+    OVERSEER_INSTANT_CONNECT: "0",
+    OVERSEER_VOICE_SELFTEST_ALLOW_ANALYSIS_RECORDING: "1",
+    OVERSEER_RECORD_CALLS_DIR: "/evidence",
+    OVERSEER_DIAGNOSTICS: "1",
+  });
+});
+
+test("only finalized owner checkpoints survive mixed Analysis, failed and unfinished legs", async () => {
+  const scratch = await mkdtemp(join(tmpdir(), "selftest-checkpoint-"));
+  try {
+    const dir = join(scratch, "diagnostics");
+    await mkdir(dir);
+    const log = join(dir, "diagnostics-1.jsonl");
+    await writeFile(
+      log,
+      [
+        { type: "call.ready", providerSessionId: "fresh" },
+        { type: "call.checkpoint", callMode: "fresh", providerSessionId: "fresh" },
+        { type: "call.ready", providerSessionId: "warm", connectMode: "instant_connect" },
+        { type: "call.failed", connectMode: "instant_connect" },
+        { type: "call.forked", providerSessionId: "unfinished" },
+        { type: "call.ready", providerSessionId: "unfinished" },
+        { type: "call.ready", providerSessionId: "private", analysisSwap: "enter" },
+        { type: "call.ready", providerSessionId: "handoff", analysisSwap: "exit" },
+        { type: "call.checkpoint", callMode: "fork", providerSessionId: "parent" },
+        {
+          type: "call.checkpoint",
+          callMode: "fork",
+          providerSessionId: "https://example.test?secret",
+        },
+        { type: "note", text: "call.checkpoint", callMode: "fork", providerSessionId: "other" },
+      ]
+        .map((event, seq) => JSON.stringify({ ...event, seq }))
+        .concat(['{"type":"call.checkpoint"'])
+        .join("\n"),
+    );
+    expect(await readSelftestCheckpoint(scratch)).toEqual({
+      callMode: "fresh",
+      providerSessionId: "fresh",
+    });
+    expect(await readSelftestCheckpoint(scratch, "parent")).toBeUndefined();
+    await writeFile(
+      join(dir, "diagnostics-2.jsonl"),
+      JSON.stringify({
+        type: "call.checkpoint",
+        callMode: "fork",
+        providerSessionId: "child",
+        seq: 12,
+        token: "private",
+      }),
+    );
+    expect((await readSelftestCheckpoint(scratch))?.providerSessionId).toBe("fresh");
+    expect(await readSelftestCheckpoint(scratch, "parent")).toEqual({
+      callMode: "fork",
+      providerSessionId: "child",
+    });
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
 });
 
 test("parseVoiceSelftestOptions parses and validates --speech-eagerness", () => {
@@ -842,8 +978,10 @@ test("loadPhoneToolsFixture loads a validated fixture file and rejects relative 
     );
 
     const minimal = join(dir, "minimal.json");
-    await writeFile(minimal, JSON.stringify({ lookup: {} }), "utf8");
+    expect(fixture.failKeypad).toBeUndefined();
+    await writeFile(minimal, JSON.stringify({ lookup: {}, failKeypad: true }), "utf8");
     const parsed = await loadPhoneToolsFixture(minimal);
+    expect(parsed.failKeypad).toBe(true);
     expect(parsed.lookup?.emailMessages).toEqual([]);
     expect(parsed.lookup?.whatsappMessages).toEqual([]);
     expect(parsed.lookup?.hindsightFacts).toEqual([]);

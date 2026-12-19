@@ -53,6 +53,8 @@
  *   --turn-timeout-s <n>   give up on a turn after n seconds (default 120)
  *   --quiet-ms <n>         a turn is over after this long idle (default 4000)
  *   --no-build             reuse apps/desktop/dist instead of rebuilding it
+ *   --fork-from <providerSessionId> fork a recorded synthetic GPT-Live 1.2 session (standard only).
+ *                          Use report.json's providerSessionId as the next checkpoint, never a URL.
  *   --no-record            do not record the call (by default OpenAI stores the call for 30
  *                          days and its audio is saved next to the report as recording.m4a)
  *   --speech-eagerness <v> GPT-Live reply pacing: low, medium, or high
@@ -243,6 +245,7 @@ export type VoiceSelftestOptions = {
   seedPlugins: string[];
   build: boolean;
   record: boolean;
+  forkFrom?: string;
   speechEagerness: OpenAiSpeechEagerness | undefined;
   withBrain: boolean;
   analysisEvidence: boolean;
@@ -264,7 +267,21 @@ export type VoiceSelftestOptions = {
   holdResumeAfterMs: number | undefined;
 };
 
+const providerSessionIdPattern = /^[A-Za-z0-9_-]{1,256}$/u;
+
+export function parseForkFrom(value: string | undefined, previous?: string): string {
+  if (
+    previous !== undefined ||
+    !value ||
+    value.startsWith("--") ||
+    !providerSessionIdPattern.test(value)
+  )
+    throw new Error("--fork-from requires a single provider session ID, not a URL");
+  return value;
+}
+
 export function parseVoiceSelftestOptions(argv: string[]): VoiceSelftestOptions {
+  let forkFrom: string | undefined;
   const says: string[] = [];
   const seedPlugins: string[] = [];
   const values = new Map<string, string>();
@@ -281,10 +298,32 @@ export function parseVoiceSelftestOptions(argv: string[]): VoiceSelftestOptions 
       argument === "--dtmf-partner-bridge"
     )
       flags.add(argument);
+    else if (argument === "--fork-from") forkFrom = parseForkFrom(argv[++index], forkFrom);
+    else if (argument.startsWith("--fork-from="))
+      throw new Error("Use --fork-from <providerSessionId>");
     else if (argument === "--say") says.push(argv[++index] ?? "");
     else if (argument === "--seed-plugin") seedPlugins.push(argv[++index] ?? "");
     else if (argument.startsWith("--")) values.set(argument, argv[++index] ?? "");
     else throw new Error(`Unexpected argument: ${argument}`);
+  }
+  if (forkFrom) {
+    if (argv.includes("--no-record")) throw new Error("--fork-from requires recording");
+    const phoneOptions = [
+      "--caller-number",
+      "--call-direction",
+      "--owner-passphrase",
+      "--owner-bypass",
+      "--outbound-brief",
+      "--fixture-phone-tools",
+      "--takeover-after-assistant-turns",
+      "--dtmf-partner-bridge",
+      "--hold-resume-after-ms",
+    ];
+    if (
+      values.get("--session-channel") === "phone_call" ||
+      phoneOptions.some((name) => flags.has(name) || values.has(name))
+    )
+      throw new Error("--fork-from cannot be used with phone calls or phone tools");
   }
   const converse = values.has("--converse");
   const partner = values.get("--partner");
@@ -441,6 +480,7 @@ export function parseVoiceSelftestOptions(argv: string[]): VoiceSelftestOptions 
     seedPlugins: seedPlugins.filter((name) => name.trim().length > 0),
     build: !flags.has("--no-build"),
     record: !flags.has("--no-record"),
+    forkFrom,
     speechEagerness,
     withBrain: flags.has("--with-brain"),
     analysisEvidence: flags.has("--analysis-evidence"),
@@ -2072,6 +2112,65 @@ export type PartnerScene = {
   controlToken: string;
 };
 
+/** A shell or .env file must not select a checkpoint, enable storage or turn this into a phone call. */
+export function selftestEnvironment(inherited: NodeJS.ProcessEnv) {
+  const env = { ...inherited };
+  for (const key of Object.keys(env)) {
+    if (key.startsWith("OVERSEER_SELFTEST_")) delete env[key];
+  }
+  delete env.OVERSEER_INSTANT_CONNECT;
+  delete env.OVERSEER_RECORD_CALLS_DIR;
+  delete env.OVERSEER_VOICE_SELFTEST_ALLOW_ANALYSIS_RECORDING;
+  delete env.OVERSEER_VOICE_SELFTEST_ALLOW_PHONE_RECORDING;
+  delete env.OVERSEER_DESKTOP_INSTANCE;
+  return env;
+}
+
+export function selftestCallEnv(selected: VoiceSelftestOptions, evidence: string) {
+  if (!selected.record) return {};
+  return {
+    OVERSEER_RECORD_CALLS_DIR: evidence,
+    OVERSEER_VOICE_SELFTEST_ALLOW_ANALYSIS_RECORDING: "1",
+    ...(selected.sessionChannel === "phone_call"
+      ? { OVERSEER_VOICE_SELFTEST_ALLOW_PHONE_RECORDING: "1" }
+      : { OVERSEER_DIAGNOSTICS: "1" }),
+    ...(selected.forkFrom
+      ? { OVERSEER_SELFTEST_FORK_FROM: selected.forkFrom, OVERSEER_INSTANT_CONNECT: "0" }
+      : {}),
+  };
+}
+
+/** Keep only the provider ID, not the scratch log's prompts, tool arguments or other diagnostics. */
+export async function readSelftestCheckpoint(scratch: string, forkFrom?: string) {
+  const callMode = forkFrom ? "fork" : "fresh";
+  let latest: { seq: number; providerSessionId: string } | undefined;
+  const logs = new Bun.Glob("diagnostics/diagnostics-*.jsonl");
+  for await (const path of logs.scan(scratch)) {
+    const lines = (await readFile(join(scratch, path), "utf8")).split("\n");
+    for (const line of lines) {
+      if (!line.includes("call.checkpoint")) continue;
+      let event;
+      try {
+        event = JSON.parse(line);
+      } catch {
+        continue; // A daemon killed during shutdown can leave a partial line.
+      }
+      if (
+        event?.type === "call.checkpoint" &&
+        event.callMode === callMode &&
+        Number.isSafeInteger(event.seq) &&
+        typeof event.providerSessionId === "string" &&
+        providerSessionIdPattern.test(event.providerSessionId) &&
+        event.providerSessionId !== forkFrom &&
+        (!latest || event.seq > latest.seq)
+      )
+        latest = event;
+    }
+  }
+  if (!latest) return undefined;
+  return { callMode, providerSessionId: latest.providerSessionId };
+}
+
 /**
  * Place one call. `direct` takes over a `--partner` call after the partner joins, and the call ends
  * when it settles. Returns the evidence folder and the report.
@@ -2082,7 +2181,8 @@ export async function placeCall(
 ): Promise<{ evidence: string; report: Record<string, unknown> }> {
   const selected = parseVoiceSelftestOptions(argv);
   const brainEnv = selected.withBrain ? await loadSelftestBrainEnv() : {};
-  const mergedEnv: NodeJS.ProcessEnv = { ...process.env, ...brainEnv };
+  const inherited = selftestEnvironment(process.env);
+  const mergedEnv: NodeJS.ProcessEnv = { ...inherited, ...brainEnv };
   const resolvedOutboundBrief = await resolveOutboundBrief(selected.outboundBrief);
   const resolvedFixtureVault = selected.fixtureVault ? resolve(selected.fixtureVault) : undefined;
   if (resolvedFixtureVault) {
@@ -2184,7 +2284,7 @@ export async function placeCall(
     const daemonLog = Bun.file(daemonPath);
     await using daemonOutput = await open(daemonPath, "w", 0o600);
     children.push(
-      Bun.spawn(["bun", "run", "apps/control/src/main.ts"], {
+      Bun.spawn(["bun", "--no-env-file", "run", "apps/control/src/main.ts"], {
         cwd: projectRoot,
         env: {
           ...mergedEnv,
@@ -2192,15 +2292,7 @@ export async function placeCall(
           OVERSEER_PORT: String(controlPort),
           OVERSEER_DATABASE: database,
           OVERSEER_CONTROL_TOKEN: token,
-          ...(selected.record
-            ? {
-                OVERSEER_RECORD_CALLS_DIR: evidence,
-                OVERSEER_VOICE_SELFTEST_ALLOW_ANALYSIS_RECORDING: "1",
-              }
-            : {}),
-          ...(selected.record && selected.sessionChannel === "phone_call"
-            ? { OVERSEER_VOICE_SELFTEST_ALLOW_PHONE_RECORDING: "1" }
-            : {}),
+          ...selftestCallEnv(selected, evidence),
           ...(resolvedFixtureVault ? { OVERSEER_OBSIDIAN_VAULT_ROOT: resolvedFixtureVault } : {}),
           ...(resolvedFixturePhoneTools
             ? { OVERSEER_SELFTEST_PHONE_TOOLS_FIXTURE: resolvedFixturePhoneTools }
@@ -2417,7 +2509,7 @@ export async function placeCall(
         {
           cwd: projectRoot,
           env: {
-            ...process.env,
+            ...inherited,
             ELECTRON_RUN_AS_NODE: undefined,
             OVERSEER_CONTROL_URL: `ws://127.0.0.1:${controlPort}/v1/control`,
             OVERSEER_CONTROL_TOKEN: token,
@@ -3047,6 +3139,19 @@ export async function placeCall(
       .catch(() => undefined);
     page?.close();
     await stopChildren();
+    if (!failure && selected.record && selected.sessionChannel !== "phone_call") {
+      const checkpoint = await readSelftestCheckpoint(scratch, selected.forkFrom).catch(
+        () => undefined,
+      );
+      if (checkpoint) Object.assign(report, checkpoint);
+      else {
+        const message = `No finalized ${selected.forkFrom ? "fork" : "fresh"} owner checkpoint confirmed`;
+        if (selected.forkFrom) {
+          failure = new Error(message);
+          report.error = message;
+        } else report.checkpointError = message;
+      }
+    }
     if (harnessTelemetry) await harnessTelemetry.flush().catch(() => undefined);
     if (phoneToolsLogPath) {
       report.phoneTools = await readPhoneToolsTelemetrySummary(phoneToolsLogPath);
@@ -3072,6 +3177,8 @@ export async function placeCall(
     console.log(
       `\nShe started speaking ${analysis.responseDelaysMs.map((ms) => `${(ms / 1_000).toFixed(1)} s`).join(", ")} after each time the user stopped.`,
     );
+  if (report.providerSessionId)
+    console.log(`Provider session (${report.callMode}): ${report.providerSessionId}`);
   if (report.recording) console.log(`Recording: ${report.recording}`);
   if (report.recordingTight) console.log(`Without the pauses: ${report.recordingTight}`);
   console.log(`Evidence: ${evidence}`);

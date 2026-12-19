@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(CoreFoundation)
+import CoreFoundation
+#endif
 #if canImport(CoreGraphics)
 import CoreGraphics
 #endif
@@ -759,7 +762,7 @@ public enum OwnerFaceCounter {
     // Check exact Swift Bool type before NSNumber bridging (SE-0170): `value is Bool` returns
     // `true` for bridged `NSNumber(0)` and `NSNumber(1)` from Capacitor/JSONSerialization.
     if type(of: value) == Bool.self { return true }
-    #if canImport(CoreFoundation) && (os(iOS) || os(macOS) || os(tvOS) || os(watchOS))
+    #if canImport(CoreFoundation)
     if let number = value as? NSNumber {
       return CFGetTypeID(number) == CFBooleanGetTypeID()
     }

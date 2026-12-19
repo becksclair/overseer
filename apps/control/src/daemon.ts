@@ -3,7 +3,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { parseEnv } from "node:util";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { timingSafeEqual } from "node:crypto";
+import { controlAdmin } from "./control-auth.ts";
 import { personaLanguage } from "@overseer/personas";
 import {
   DEFAULT_VOICE_LOCALE,
@@ -39,6 +39,7 @@ import { PluginManager } from "./plugin-manager.ts";
 import { ConnectorEventDispatcher } from "./connector-event-dispatcher.ts";
 import { ConnectorEventManager } from "./connector-event-manager.ts";
 import { OnePasswordSecretPlane } from "./onepassword-secrets.ts";
+import { PhoneCallLearningStore } from "./phone-call-learning.ts";
 import { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
 import { PhoneLineControlBridge } from "./phone-line-control.ts";
 import { createDaemonPreCallSources } from "./outbound-errand.ts";
@@ -111,6 +112,7 @@ import {
   OperatorDrivers,
   ollamaCloudFromEnvironment,
 } from "./operator-drivers.ts";
+import { brainPointerIndex } from "./context-pointer-sources.ts";
 import { phoneOperatorAccess } from "./phone-access.ts";
 import { fcmHandoffPush, fcmPhoneLineWakePush } from "./handoff-push.ts";
 import { resolveControlToken } from "./control-token.ts";
@@ -161,13 +163,6 @@ function codingJobStateToGraphStatus(state: string): WorkGraphCodingThreadStatus
     default:
       return "completed";
   }
-}
-
-function bearerMatches(request: Request, expected: string): boolean {
-  const supplied = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "") ?? "";
-  const actualBytes = Buffer.from(supplied);
-  const expectedBytes = Buffer.from(expected);
-  return actualBytes.length === expectedBytes.length && timingSafeEqual(actualBytes, expectedBytes);
 }
 
 /** Applies `~/.overseer/daemon.env` under any variable the environment already sets. */
@@ -736,6 +731,7 @@ async function startDaemon(
   nodeRepl = new NodeReplWorkerPool({
     onStatusChange: (status) => workGraph.markDirty(status.sessionId),
   });
+  let allowPointerIndex: ((sessionId: string) => boolean) | undefined;
   let resolveSessionTrustTier: ((sessionId: string) => "owner" | "external_phone") | undefined;
   let resolveSessionPersona:
     | ((sessionId: string) => ReturnType<Ledger["personaSnapshot"]>)
@@ -763,6 +759,7 @@ async function startDaemon(
       return resolveSessionTrustTier?.(sessionId);
     },
     (sessionId) => resolveExternalPhoneContext?.(sessionId),
+    (threadId) => brainPointerIndex(ledger, threadId, (id) => allowPointerIndex?.(id) === true),
   );
   // Any subagent left running from a prior crashed/restarted daemon is marked interrupted;
   // idle/completed subagents survive restart and rehydrate lazily on send_input.
@@ -933,6 +930,7 @@ async function startDaemon(
         Awaited<ReturnType<typeof createOperatorRuntime>>,
         | "handleOpenAiFunctionCall"
         | "handleOpenAiMemoryRecall"
+        | "handleOpenAiContextCompacted"
         | "handleOpenAiSidebandReconnected"
         | "handleVisualQuestion"
         | "desktopMode"
@@ -967,6 +965,17 @@ async function startDaemon(
       >
     | undefined;
   const recordingsDirectory = process.env.OVERSEER_RECORD_CALLS_DIR;
+  const selftestForkFrom = process.env.OVERSEER_SELFTEST_FORK_FROM;
+  const zdr = process.env.OVERSEER_OPENAI_ZDR === "1";
+  if (
+    selftestForkFrom !== undefined &&
+    (memoryProfile === "production" ||
+      !recordingsDirectory ||
+      zdr ||
+      !/^[A-Za-z0-9_-]{1,256}$/.test(selftestForkFrom) ||
+      phoneToolsFixture)
+  )
+    throw new StartupError("A fork checkpoint requires an isolated recorded owner selftest.");
   const decisions = {
     apiKey: openAiApiKey,
     fetch: notedJudgeFetch(),
@@ -984,6 +993,8 @@ async function startDaemon(
   // app settings (/v1/settings/camera). Local RAM frame ring is $0-idle; Fireworks examiner runs
   // strictly on demand for post-compaction lookback & fine-OCR when a key is configured.
   const cameraEnabledByEnv = process.env.OVERSEER_CAMERA !== "0";
+  const desktopDirectory = macAppOwned ? process.env.OVERSEER_OWNER_PROFILE_DIRECTORY : undefined;
+  delete process.env.OVERSEER_OWNER_PROFILE_DIRECTORY;
   const cameraKeyFile = cameraEnabledByEnv ? validatedFireworksKeyFile : undefined;
   const lookRayPlaces = cameraEnabledByEnv
     ? new LookRayPlacesResolver({
@@ -1135,7 +1146,8 @@ async function startDaemon(
         }
       }
     },
-    onContextCompacted({ voiceSessionId: session, before, after }) {
+    onContextCompacted({ voiceSessionId: session, providerSessionId, before, after }) {
+      voice?.handleOpenAiContextCompacted({ voiceSessionId: session, providerSessionId });
       note("call.compacted", { session, before, after });
       console.log(
         `Live context compacted: ${(before * 100).toFixed(1)}% -> ${(after * 100).toFixed(1)}%; work and recent results restated`,
@@ -1187,7 +1199,7 @@ async function startDaemon(
     // Opt-in, for tests and demos: OpenAI stores a recorded call for 30 days.
     // Hard retention policy (#20): production `phone_call` sessions NEVER record audio; only
     // isolated voice-selftest evals opt in explicitly via OVERSEER_VOICE_SELFTEST_ALLOW_PHONE_RECORDING=1.
-    recordCalls: recordingsDirectory !== undefined,
+    recordCalls: Boolean(recordingsDirectory) && !zdr,
     allowAnalysisRecording: process.env.OVERSEER_VOICE_SELFTEST_ALLOW_ANALYSIS_RECORDING === "1",
     allowPhoneCallRecording: process.env.OVERSEER_VOICE_SELFTEST_ALLOW_PHONE_RECORDING === "1",
     onRecording({ voiceSessionId, startedAt, wav }) {
@@ -1268,7 +1280,16 @@ async function startDaemon(
       console.error("Could not clean up expired window observations");
     });
   const publicWebBySession = new Map<string, { callKey: string; binding: OperatorToolBinding }>();
+  let phoneCallLearning: PhoneCallLearningStore | undefined;
+  if (daemonLearning.enabled) {
+    try {
+      phoneCallLearning = new PhoneCallLearningStore({ library: daemonLearning.library });
+    } catch {
+      console.error("Phone-call learning unavailable; continuing without lessons");
+    }
+  }
   const runtime = await createOperatorRuntime({
+    phoneCallLearning,
     // A packaged Mac never falls back to the separate snapshot model, even when
     // this configuration or an existing generation cannot use the foreground route.
     desktop: localDesktop
@@ -1295,9 +1316,17 @@ async function startDaemon(
     visionLane,
     camera,
     cameraCapable: cameraEnabledByEnv,
-    ...(macAppOwned
-      ? { ownerProfilePath: join(dirname(ledgerPath), "camera-owner-embedding.json") }
-      : {}),
+    pairedOwnerFiles: desktopDirectory
+      ? {
+          desktopDirectory,
+          modelPaths: [
+            process.env.OVERSEER_IDENTITY_FACE_EMBEDDER_PATH ??
+              process.env.OVERSEER_AFFECT_FACE_EMBEDDER_PATH,
+            join(desktopDirectory, "models", "face_recognition_sface_2021dec.onnx"),
+            join(homedir(), ".overseer", "models", "face_recognition_sface_2021dec.onnx"),
+          ].filter((path): path is string => Boolean(path)),
+        }
+      : undefined,
     analysisMode: {
       brain: brain.manager,
       classify: createDecisionsClassifier({ apiKey: openAiApiKey }),
@@ -1329,6 +1358,9 @@ async function startDaemon(
     brainRule,
     listLearnedProcedures,
     liveContextEnabled: process.env.OVERSEER_LIVE_CONTEXT_BRIEFING !== "0",
+    liveForksEnabled:
+      process.env.OVERSEER_LIVE_FORKS === "1" && Boolean(recordingsDirectory) && !zdr,
+    ...(selftestForkFrom && { selftestForkFrom }),
     ...(liveContextFixture ? { liveContextFixture } : {}),
     episodeRefiner: {
       brain: brain.manager,
@@ -1400,6 +1432,7 @@ async function startDaemon(
     personalReference: (sessionId) =>
       personalReference
         ? {
+            briefingRevision: () => personalReference!.briefingRevision(),
             bind: (isCurrent) => {
               const bound = personalReference?.bind(isCurrent);
               return bound && process.env.OVERSEER_SELFTEST_PHONE_TOOLS_LOG
@@ -1534,6 +1567,15 @@ async function startDaemon(
               openAiRealtime.closeCall(sessionId);
             },
             sendDtmf({ sessionId, digits, pauseMs }) {
+              if (phoneToolsFixture?.failKeypad) {
+                phoneToolsTelemetry.record({
+                  kind: "tool_call",
+                  sessionId,
+                  toolName: "send_dtmf",
+                  outcome: "failed",
+                });
+                throw new Error("Synthetic keypad command failed");
+              }
               phoneToolsTelemetry.record({
                 kind: "dtmf_sent",
                 sessionId,
@@ -1635,11 +1677,8 @@ async function startDaemon(
       ? fcmPhoneLineWakePush(process.env.OVERSEER_FCM_PROJECT_ID)
       : undefined,
     authenticate: (request): boolean | AuthPrincipal => {
-      if (bearerMatches(request, token)) {
-        if (localDesktop && request.headers.get("X-Overseer-Desktop-Instance") === desktopInstance)
-          return { kind: "admin", ownedDesktop: true };
-        return { kind: "admin" };
-      }
+      const admin = controlAdmin(request, token, localDesktop ? desktopInstance : undefined);
+      if (admin) return admin;
       const supplied = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "") ?? "";
       const device = ledger.authenticateAndroidDevice(supplied);
       return device ? { kind: "device", deviceId: device.deviceId } : false;
@@ -1694,6 +1733,7 @@ async function startDaemon(
       console.error("overseerd background operation failed:", errorMessage(error)),
   });
   voice = runtime;
+  allowPointerIndex = runtime.canPeekContext;
   resolveSessionTrustTier = runtime.sessionTrustTier;
   resolveSessionPersona = runtime.operatorPersonaSnapshot;
   resolveExternalPhoneContext = runtime.externalPhoneOperatorContext;
@@ -1803,6 +1843,7 @@ async function startDaemon(
           await runtime.close();
         } finally {
           try {
+            phoneCallLearning?.close();
             pluginManager.close();
             phoneLineControl.close();
             onePassword.close();

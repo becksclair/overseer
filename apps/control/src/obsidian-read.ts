@@ -97,6 +97,11 @@ class ObsidianRead {
     return false;
   }
 
+  async briefingRevision(path: string) {
+    if (!(await this.#rootIsCurrent())) return undefined;
+    return this.#directory?.fileRevision(path);
+  }
+
   [Symbol.dispose]() {
     const directory = this.#directory;
     this.#directory = undefined;
@@ -252,4 +257,5 @@ export async function configureObsidianRead(
   }
 }
 
-export type ObsidianReadBinding = Pick<ObsidianRead, "bind">;
+export type ObsidianReadBinding = Pick<ObsidianRead, "bind"> &
+  Partial<Pick<ObsidianRead, "briefingRevision">>;

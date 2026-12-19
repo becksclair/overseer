@@ -1,4 +1,10 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
+import {
+  FACE_CROP_RGB_BYTES,
+  OWNER_EMBEDDING_VERSION,
+  type OwnerEmbedding,
+} from "@overseer/camera-vision";
+import { createMobileOwnerIdentityMatcher } from "./owner-identity-matcher.ts";
 import {
   createLiveCameraControls,
   type CameraFacing,
@@ -527,4 +533,146 @@ test("discards a late profile after camera stop and reloads for the next camera"
   expect(loads).toEqual(["1", "2"]);
   expect(posts).toEqual([{ cameraId: "2", hint: { faceCount: 2, atMs: 200 } }]);
   controls.dispose();
+});
+
+function makeOwnerProfile(seed: number): OwnerEmbedding {
+  const vector = Array.from({ length: 128 }, (_, i) => (i === seed ? 1 : 0));
+  return {
+    version: OWNER_EMBEDDING_VERSION,
+    model: "face_recognition_sface_2021dec.onnx",
+    dims: 128,
+    enrolledAt: "2026-12-19T12:00:00.000Z",
+    vector,
+  };
+}
+
+test("sharing changes discard a pending profile and reload on the next frame without restarting the camera", async () => {
+  const stale = Promise.withResolvers<{ profile: OwnerEmbedding; revision: string }>();
+  let loads = 0;
+  const posts: unknown[] = [];
+  const cameraId = "active-camera";
+  const { controls, toggleButton, emitIdentityHint, starts, stops } = setup({
+    start: async ({ facing }) => ({ active: true, cameraId, facing }),
+    loadOwnerProfile: async () =>
+      ++loads === 1 ? stale.promise : { profile: makeOwnerProfile(0) },
+    postIdentityHint: async (payload) => {
+      posts.push(payload);
+      return { accepted: true };
+    },
+  });
+  const group = { cameraId, faceCount: 2, atMs: 200, cropsRgb112: ["private", "other"] };
+  await controls.syncAvailability();
+  controls.invalidateOwnerProfile();
+  expect(starts).toHaveLength(0);
+  await click(toggleButton);
+  emitIdentityHint(group);
+  controls.invalidateOwnerProfile();
+  stale.resolve({ profile: makeOwnerProfile(0), revision: "revoked" });
+  await tick();
+  expect(posts).toEqual([]);
+
+  // A legacy profile without a sharing revision cannot authorize owner matching.
+  emitIdentityHint(group);
+  await tick();
+  expect(loads).toBe(2);
+  expect(posts).toEqual([{ cameraId, hint: { faceCount: 2, atMs: 200 } }]);
+  expect(starts).toHaveLength(1);
+  expect(stops).toHaveLength(0);
+  controls.dispose();
+});
+
+for (const stage of ["model", "inference", "last-crop"]) {
+  for (const { refresh, scenario = "", elapsedMs = 31_000, wallMs = 31_000 } of [
+    { refresh: "opt-out" },
+    { refresh: "opt-out", scenario: " after clock rollback", wallMs: 31_000 - 3_600_000 },
+    { refresh: "opt-out", scenario: " after small clock correction", wallMs: 14_000 },
+    { refresh: "opt-out", scenario: " after sleep", elapsedMs: 0 },
+    { refresh: "offline" },
+    { refresh: "revision" },
+    { refresh: "unchanged" },
+  ]) {
+    test(`expired grant during ${stage} rechecks owner before use: ${refresh}${scenario}`, async () => {
+      let requests = 0;
+      let embeddings = 0;
+      const blocked = Promise.withResolvers<void>();
+      const resume = Promise.withResolvers<void>();
+      const wait = async () => {
+        blocked.resolve();
+        await resume.promise;
+      };
+      const profile = makeOwnerProfile(0);
+      const sent: unknown[] = [];
+      let revision: string | null = null;
+      const matcher = createMobileOwnerIdentityMatcher({
+        async loadOwnerProfile() {
+          requests++;
+          if (requests > 1 && refresh === "offline") throw new Error("timeout");
+          if (requests > 1 && refresh === "opt-out") return null;
+          revision = requests > 1 && refresh === "revision" ? "new" : "original";
+          return profile;
+        },
+        currentRevision: () => revision,
+        createEmbedder: async () => {
+          return {
+            async ready() {
+              if (stage === "model") await wait();
+            },
+            model: profile.model,
+            normalize: "raw",
+            async embed() {
+              embeddings++;
+              if (
+                (embeddings === 1 && stage === "inference") ||
+                (embeddings === 2 && stage === "last-crop")
+              )
+                await wait();
+              return makeOwnerProfile(embeddings === 1 ? 0 : 5).vector;
+            },
+          };
+        },
+        sendIdentityHint: async ({ hint }) => {
+          sent.push(hint);
+          return { accepted: true };
+        },
+      });
+      const crop = Buffer.alloc(FACE_CROP_RGB_BYTES, 10).toString("base64");
+      const start = Date.now();
+      const wall = spyOn(Date, "now").mockReturnValue(start);
+      const elapsed = spyOn(performance, "now").mockReturnValue(0);
+      try {
+        const pending = matcher.handleEvent({
+          cameraId: "camera",
+          faceCount: 2,
+          atMs: 1,
+          cropsRgb112: [crop, crop],
+        });
+        await blocked.promise;
+        elapsed.mockReturnValue(elapsedMs);
+        wall.mockReturnValue(start + wallMs);
+        resume.resolve();
+        await pending;
+      } finally {
+        elapsed.mockRestore();
+        wall.mockRestore();
+      }
+      expect(requests).toBe(2);
+      if (refresh !== "unchanged")
+        expect(embeddings).toBe(stage === "model" ? 0 : stage === "inference" ? 1 : 2);
+      expect(sent).toEqual([
+        { faceCount: 2, atMs: 1, ...(refresh === "unchanged" ? { ownerFaceIndex: 0 } : {}) },
+      ]);
+      await matcher.dispose();
+    });
+  }
+}
+
+test("main.ts wires Wave 2D-Native videoEnabled, live video stats publisher, prewarm producer, and owner identity matcher", async () => {
+  const main = await Bun.file(new URL("./main.ts", import.meta.url)).text();
+  expect(main).toContain("createMobileLiveVideoStatsPublisher");
+  expect(main).toContain("schedulePrewarmOpenAiMedia");
+  expect(main).toContain("videoEnabled: true");
+  expect(main).toContain('message.type === "camera.owner_profile.changed"');
+  expect(main).toContain("liveCamera.invalidateOwnerProfile()");
+  expect(main).toContain("liveVideoStatsPublisher.onCallEnded");
+  expect(main).toContain("candidate.rebindActiveHooks");
 });

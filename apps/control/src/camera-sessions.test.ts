@@ -125,7 +125,8 @@ describe("CameraSessions ($0-idle ring, unified sender state, metering, swap con
       clock += 500;
       expect(cameras.frame(upload(i * 500, { luma: patternedLuma(i) }))).toBe(true);
     }
-    expect(cameras.isOn("call-1")).toBe(true);
+    expect(cameras.isOn("call-1", 1)).toBe(true);
+    expect(cameras.isOn("call-1", 2)).toBe(false);
     expect(visionRequests).toHaveLength(0);
     expect(notes.every((entry) => entry.note.kind === "on")).toBe(true);
     expect(cameras.bufferStats("call-1")?.keyFrames).toBeGreaterThanOrEqual(1);
