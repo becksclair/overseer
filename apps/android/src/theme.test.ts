@@ -27,17 +27,22 @@ describe("Android T3 Chat theme", () => {
       ).text();
       const canvas = colors.match(/<color name="overseer_canvas">(#[a-f0-9]{6})<\/color>/)?.[1];
       expect(canvas).toBeDefined();
-      const [light, dark] = String(theme).split("@media (prefers-color-scheme: dark)");
-      expect(appearance === "dark" ? dark : light).toContain(`--t3-screen: ${canvas};`);
       const header = colors.match(/<color name="overseer_header">(#[a-f0-9]{6})<\/color>/)?.[1];
       expect(header).toBeDefined();
-      const glassTop = String(glass).match(
-        /linear-gradient\(light-dark\((#[a-f0-9]{6}),\s*(#[a-f0-9]{6})\)/,
-      );
-      expect(header).toBe(appearance === "dark" ? glassTop?.[2] : glassTop?.[1]);
       expect(html).toContain(`media="(prefers-color-scheme: ${appearance})" content="${header}"`);
-      if (appearance === "light")
+
+      const [light, dark] = String(theme).split("@media (prefers-color-scheme: dark)");
+      if (appearance === "light") {
+        expect(light).toContain(`--t3-screen: ${canvas};`);
+        expect(String(glass)).toContain(`linear-gradient(${header},`);
         expect(header).toBe(config.cordova.preferences.StatusBarBackgroundColor);
+      } else {
+        expect(canvas).toBe("#000000");
+        expect(header).toBe(canvas);
+        const [, darkGlass] = String(glass).split("@media (prefers-color-scheme: dark)");
+        expect(darkGlass).toContain(`--glass-canvas: ${canvas};`);
+        expect(dark).toContain("--t3-screen: #171018;");
+      }
     },
   );
 
