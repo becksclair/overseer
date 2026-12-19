@@ -64,7 +64,7 @@ SOFTWARE.
   .voice-stage::after {
     top: calc(50% + min(14dvh, 7rem));
     translate: 0 -50%;
-    width: min(22rem, 72vw);
+    width: min(22rem, 64vw);
     height: min(14rem, 28dvh);
   }
 }
