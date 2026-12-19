@@ -1,6 +1,6 @@
 import { lstat, readdir, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { StartupError } from "./daemon-config.ts";
 
@@ -25,27 +25,42 @@ export const isOwn = ({ uid }: Owned) => uid === process.geteuid?.();
 export const isPrivate = (entry: Owned) => isOwn(entry) && (entry.mode & 0o077) === 0;
 export const isMissing = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
 
-async function serviceFolder() {
+async function serviceFolder(xdgRuntimeDir?: string) {
+  if (xdgRuntimeDir) {
+    if (!isAbsolute(xdgRuntimeDir)) throw new Error("The window capture folder is not private.");
+    const runtimeRoot = await lstat(xdgRuntimeDir);
+    if (!runtimeRoot.isDirectory() || !isPrivate(runtimeRoot))
+      throw new Error("The window capture folder is not private.");
+    const root = join(xdgRuntimeDir, "sky-cua");
+    const parent = await lstat(root);
+    if (!parent.isDirectory() || !isOwn(parent) || (parent.mode & 0o022) !== 0)
+      throw new Error("The window capture folder is not private.");
+    return { root, parent, xdgPrivate: true };
+  }
   const root = join(tmpdir(), `sky-cua-uid-${process.geteuid?.()}`);
   const parent = await lstat(root);
   if (!parent.isDirectory() || !isOwn(parent) || (parent.mode & 0o022) !== 0)
     throw new Error("The window capture folder is not private.");
-  return { root, parent };
+  return { root, parent, xdgPrivate: false };
 }
 
 /** Where the service puts pictures of a whole display. Nobody else may reach into it. */
-export async function displayFolder() {
-  const { root, parent } = await serviceFolder();
+export async function displayFolder(xdgRuntimeDir?: string) {
+  const { root, parent, xdgPrivate } = await serviceFolder(xdgRuntimeDir);
   const folder = join(root, "captures");
   const entry = await lstat(folder);
-  if (!entry.isDirectory() || !isOwn(entry) || (!isPrivate(parent) && !isPrivate(entry)))
+  if (
+    !entry.isDirectory() ||
+    !isOwn(entry) ||
+    (xdgPrivate ? (entry.mode & 0o022) !== 0 : !isPrivate(parent) && !isPrivate(entry))
+  )
     throw new Error("The display capture folder is not private.");
   return folder;
 }
 
 /** The service's private folder, refused when it is a link or anyone else can change it. */
-export async function copyFolder() {
-  const { root } = await serviceFolder();
+export async function copyFolder(xdgRuntimeDir?: string) {
+  const { root } = await serviceFolder(xdgRuntimeDir);
   const folder = join(root, "appshots");
   const entry = await lstat(folder);
   if (!entry.isDirectory() || !isPrivate(entry))
@@ -56,8 +71,9 @@ export async function copyFolder() {
 /** Unlinks the Overseer copies that `select` names, never following a link. */
 export async function removeCopies(
   select: (requestId: string, path: string) => boolean | Promise<boolean>,
+  xdgRuntimeDir?: string,
 ) {
-  const folder = await copyFolder();
+  const folder = await copyFolder(xdgRuntimeDir);
   let removed = false;
   for (const name of await readdir(folder)) {
     const match = ownedCopy.exec(name);
@@ -81,7 +97,11 @@ export async function removeCopies(
  * waits until `handOver` or the end of this process closes its pipe; `dismiss` ends it when no copy
  * can follow. It resolves once the child is watching, so a capture never starts without one.
  */
-export async function startSkyCuaCleanup(requestId: string, stop: AbortSignal) {
+export async function startSkyCuaCleanup(
+  requestId: string,
+  stop: AbortSignal,
+  xdgRuntimeDir?: string,
+) {
   stop.throwIfAborted();
   // A compiled overseerd is its own entry point; from source, Bun needs the file.
   const compiled = import.meta.dir.startsWith("/$bunfs/");
@@ -89,7 +109,9 @@ export async function startSkyCuaCleanup(requestId: string, stop: AbortSignal) {
   const child = Bun.spawn([process.execPath, ...entry, COMMAND, requestId], {
     cwd: "/",
     // Nothing else is inherited: the daemon's environment holds credentials.
-    env: { TMPDIR: tmpdir() },
+    env: xdgRuntimeDir
+      ? { TMPDIR: tmpdir(), XDG_RUNTIME_DIR: xdgRuntimeDir }
+      : { TMPDIR: tmpdir() },
     stdin: "pipe",
     stdout: "pipe",
     stderr: "ignore",
@@ -126,9 +148,15 @@ export async function skyCuaCleanupCommand([requestId, ...rest]: string[]): Prom
   process.stdout.write(READY);
   await Promise.race([closed.promise, delay(RESPONSE_TIMEOUT_MS)]);
 
+  const xdgRuntimeDir =
+    process.platform === "linux" &&
+    process.env.XDG_RUNTIME_DIR &&
+    isAbsolute(process.env.XDG_RUNTIME_DIR)
+      ? process.env.XDG_RUNTIME_DIR
+      : undefined;
   // Counted rather than timed by the clock, so a Mac that sleeps meanwhile does not end the watch.
   for (let polls = LATE_COPY_WATCH_MS / LATE_COPY_POLL_MS; polls > 0; polls--) {
-    if (await removeCopies((owner) => owner === requestId).catch(() => false)) break;
+    if (await removeCopies((owner) => owner === requestId, xdgRuntimeDir).catch(() => false)) break;
     await delay(LATE_COPY_POLL_MS);
   }
   process.exit(0);

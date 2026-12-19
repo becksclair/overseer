@@ -1,10 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
-import { constants } from "node:fs";
+import { constants, existsSync } from "node:fs";
 import { lstat, open, unlink } from "node:fs/promises";
 import { createConnection } from "node:net";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, isAbsolute, join } from "node:path";
 import { z } from "zod";
+import { normalizeDesktopAppId } from "@overseer/protocol";
 import {
   copyFolder,
   displayFolder,
@@ -18,7 +19,54 @@ import {
 } from "./sky-cua-client-cleanup.ts";
 import { MAX_SNAPSHOT_BYTES } from "./snapshot-store.ts";
 
-export type SkyCuaWindowTarget = { pid: number; windowId: number; bundleId: string };
+export type SkyCuaWindowTarget = {
+  pid: number;
+  windowId: number;
+  bundleId: string;
+  /** Optional native compositor window ID (e.g. `kwin:{uuid}` on Linux Wayland). */
+  nativeWindowId?: string;
+};
+
+/** Resolves the installed sky-cua daemon socket path for macOS or Linux. */
+export function resolveSkyCuaSocketPath(
+  env: NodeJS.ProcessEnv = process.env,
+  home = env.HOME ?? homedir(),
+  platform: NodeJS.Platform = process.platform,
+): string {
+  if (platform === "linux" && env.XDG_RUNTIME_DIR && isAbsolute(env.XDG_RUNTIME_DIR)) {
+    const xdgSocket = join(env.XDG_RUNTIME_DIR, "sky-cua", "service.sock");
+    if (existsSync(xdgSocket) || !existsSync(join(home, ".cache", "sky-cua", "service.sock"))) {
+      return xdgSocket;
+    }
+  }
+  return join(home, ".cache/sky-cua/service.sock");
+}
+
+/** Minimal sanitized environment for invoking `sky-cua-client` without leaking daemon credentials. */
+export function skyCuaClientEnv(
+  home: string,
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): NodeJS.ProcessEnv {
+  const base: NodeJS.ProcessEnv = {
+    HOME: home,
+    TMPDIR: tmpdir(),
+    PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
+  };
+  if (platform === "linux") {
+    for (const key of [
+      "XDG_RUNTIME_DIR",
+      "WAYLAND_DISPLAY",
+      "DISPLAY",
+      "DBUS_SESSION_BUS_ADDRESS",
+      "XDG_CURRENT_DESKTOP",
+      "XDG_SESSION_TYPE",
+    ] as const) {
+      if (env[key]) base[key] = env[key];
+    }
+  }
+  return base;
+}
 
 /** How long a caller waits. */
 const CAPTURE_TIMEOUT_MS = 15_000;
@@ -40,6 +88,7 @@ const targetSchema = z.object({
   pid: z.int32().positive(),
   windowId: z.uint32().positive(),
   bundleId: z.string().regex(/^[A-Za-z0-9._-]{1,255}$/),
+  nativeWindowId: z.string().trim().min(1).max(255).optional(),
 });
 
 const healthSchema = z.object({
@@ -52,12 +101,45 @@ const healthSchema = z.object({
   browser_env: z.record(z.string(), z.string()),
 });
 
+const CAPTURE_BACKENDS = new Set([
+  "screen_capture_kit",
+  "portal_pipe_wire",
+  "portal_screenshot",
+  "x11",
+]);
+
 /** The response for exactly this request and window; every mismatch is a failed capture. */
-function captureSchema(requestId: string, { pid, windowId, bundleId }: SkyCuaWindowTarget) {
+function captureSchema(
+  requestId: string,
+  { pid, windowId, bundleId, nativeWindowId }: SkyCuaWindowTarget,
+) {
   const request = z.literal(requestId);
-  const window = z.literal(String(windowId));
-  const app = z.literal(bundleId);
-  const backend = z.literal("screen_capture_kit");
+  const wireWindow = nativeWindowId ?? String(windowId);
+  const window = z.literal(wireWindow);
+  const app = nativeWindowId
+    ? z
+        .string()
+        .refine(
+          (value) =>
+            value === "" ||
+            value === bundleId ||
+            normalizeDesktopAppId(value) === bundleId ||
+            value === wireWindow,
+        )
+        .nullish()
+    : z.literal(bundleId);
+  const backend = nativeWindowId
+    ? z.string().refine((value) => CAPTURE_BACKENDS.has(value))
+    : z.literal("screen_capture_kit");
+  const focusedApp = nativeWindowId
+    ? z
+        .object({
+          app_id: app,
+          pid: z.literal(pid).nullish(),
+          window_handle: window.nullish(),
+        })
+        .nullish()
+    : z.object({ app_id: app, pid: z.literal(pid), window_handle: window });
   const image = {
     mime_type: z.enum(["image/webp", "image/jpeg"]),
     size_bytes: z.int().min(1).max(MAX_IMAGE_BYTES),
@@ -76,7 +158,7 @@ function captureSchema(requestId: string, { pid, windowId, bundleId }: SkyCuaWin
       ax_text: z.never().optional(),
       capture_scope: z.literal("window"),
       capture_backend: backend,
-      image_backend: backend,
+      image_backend: nativeWindowId ? backend.optional() : backend,
       appshot: z.object({
         appshot_id: request,
         trigger: z.literal("observe"),
@@ -86,7 +168,7 @@ function captureSchema(requestId: string, { pid, windowId, bundleId }: SkyCuaWin
         window_id: window,
         semantic_projection: z.object({
           elements: z.array(z.never()),
-          focused_app: z.object({ app_id: app, pid: z.literal(pid), window_handle: window }),
+          focused_app: focusedApp,
         }),
         image: z.object({
           ...image,
@@ -119,9 +201,13 @@ type CopyReference = { filename: string; mime_type: string; size_bytes: number; 
 
 /** One capture request whose image comes back as a private copy named after `requestId`. */
 export type SkyCuaCapture<T> = {
-  request(requestId: string): object;
+  request(requestId: string, capabilities: ReadonlySet<string>): object;
   /** Accepts only the answer to exactly this request; anything it throws fails the capture. */
-  parse(requestId: string, response: unknown): T & { image: CopyImage; copy: CopyReference };
+  parse(
+    requestId: string,
+    response: unknown,
+    capabilities: ReadonlySet<string>,
+  ): T & { image: CopyImage; copy: CopyReference };
   maxResponseBytes?: number;
 };
 
@@ -150,7 +236,7 @@ export async function captureSkyCuaWindow(
         request: (requestId) => ({
           type: "appshot_capture",
           request_id: requestId,
-          target: { pid: exact.pid, window_id: String(exact.windowId) },
+          target: { pid: exact.pid, window_id: exact.nativeWindowId ?? String(exact.windowId) },
           flags: { include_ax_text: false },
         }),
         parse(requestId, response) {
@@ -206,7 +292,7 @@ export async function captureSkyCuaDisplay(
 ) {
   const stop = AbortSignal.any([signal, AbortSignal.timeout(CAPTURE_TIMEOUT_MS)]);
   stop.throwIfAborted();
-  await checkSkyCuaService(socketPath, stop);
+  const { xdgRuntimeDir } = await inspectSkyCuaService(socketPath, stop);
   const answer = exchange(
     socketPath,
     { type: "screenshot", display_target: { display_index: index } },
@@ -219,7 +305,7 @@ export async function captureSkyCuaDisplay(
     const path = z
       .object({ snapshot: z.object({ capture: z.object({ inspection_image_path: z.string() }) }) })
       .parse(response).snapshot.capture.inspection_image_path;
-    const encoded = await takeDisplayCopy(path);
+    const encoded = await takeDisplayCopy(path, xdgRuntimeDir);
     try {
       const { environment, capture: taken } = displaySchema.parse(response).snapshot;
       if (stop.aborted || taken.display.index !== index) throw new SkyCuaCaptureError();
@@ -255,9 +341,9 @@ export async function captureSkyCuaDisplay(
 }
 
 /** Reads a display picture from the service's own folder. It is gone from disk before that. */
-async function takeDisplayCopy(path: string) {
+async function takeDisplayCopy(path: string, xdgRuntimeDir?: string) {
   const name = basename(path);
-  const folder = await displayFolder();
+  const folder = await displayFolder(xdgRuntimeDir);
   const [, id, extension] = displayCopy.exec(name) ?? [];
   if (!id || path !== join(folder, name)) throw new SkyCuaCaptureError();
   const plain = `${id}${extension}`;
@@ -311,14 +397,24 @@ export async function sweepSkyCuaObservations(): Promise<void> {
 }
 
 async function sweepOrphans() {
-  try {
-    await removeCopies(async (requestId, path) => {
-      if (active.has(requestId)) return false;
-      return Date.now() - (await lstat(path)).mtimeMs >= ORPHAN_AGE_MS;
-    });
-  } catch (error) {
-    if (!isMissing(error))
-      throw new SkyCuaCaptureError("Earlier window captures could not be removed.");
+  const roots: Array<string | undefined> = [undefined];
+  if (
+    process.platform === "linux" &&
+    process.env.XDG_RUNTIME_DIR &&
+    isAbsolute(process.env.XDG_RUNTIME_DIR)
+  ) {
+    roots.push(process.env.XDG_RUNTIME_DIR);
+  }
+  for (const xdgRuntimeDir of roots) {
+    try {
+      await removeCopies(async (requestId, path) => {
+        if (active.has(requestId)) return false;
+        return Date.now() - (await lstat(path)).mtimeMs >= ORPHAN_AGE_MS;
+      }, xdgRuntimeDir);
+    } catch (error) {
+      if (!isMissing(error))
+        throw new SkyCuaCaptureError("Earlier window captures could not be removed.");
+    }
   }
 }
 
@@ -328,9 +424,9 @@ async function capture<T>(
   stop: AbortSignal,
   isCurrent: () => boolean,
 ) {
-  const capabilities = await checkSkyCuaService(socketPath, stop);
+  const { capabilities, xdgRuntimeDir } = await inspectSkyCuaService(socketPath, stop);
   const requestId = `overseer-${randomUUID()}`;
-  const cleanup = await startSkyCuaCleanup(requestId, stop);
+  const cleanup = await startSkyCuaCleanup(requestId, stop, xdgRuntimeDir);
 
   let sent = false;
   active.add(requestId);
@@ -338,7 +434,7 @@ async function capture<T>(
   try {
     response = await exchange(
       socketPath,
-      spec.request(requestId),
+      spec.request(requestId, capabilities),
       // Not `stop`: the answer tells when an abandoned capture has published its copy.
       AbortSignal.timeout(RESPONSE_TIMEOUT_MS),
       () => (sent = !stop.aborted && isCurrent()),
@@ -354,24 +450,24 @@ async function capture<T>(
 
   try {
     stop.throwIfAborted();
-    const answer = spec.parse(requestId, response);
+    const answer = spec.parse(requestId, response, capabilities);
     const { image, copy } = answer;
     // Both window reads and Mac observations must name a finished copy of this request.
     if (ownedCopy.exec(copy.filename)?.[1] !== requestId) throw new SkyCuaCaptureError();
     if (image.mime_type !== copy.mime_type || image.size_bytes !== copy.size_bytes)
       throw new SkyCuaCaptureError();
 
-    const encoded = await takeCopy(image.path, copy);
+    const encoded = await takeCopy(image.path, copy, xdgRuntimeDir);
     try {
       const { png } = await toPng(encoded, image);
-      if (!stop.aborted) return { png, answer, capabilities };
+      if (!stop.aborted) return { png, answer, capabilities, xdgRuntimeDir };
       png.fill(0);
       throw new SkyCuaCaptureError();
     } finally {
       encoded.fill(0);
     }
   } catch (error) {
-    await removeCopies((owner) => owner === requestId).catch(() => undefined);
+    await removeCopies((owner) => owner === requestId, xdgRuntimeDir).catch(() => undefined);
     throw error;
   } finally {
     cleanup.dismiss();
@@ -379,11 +475,7 @@ async function capture<T>(
   }
 }
 
-/**
- * Refuses a service whose copies would land elsewhere, before it takes any pixels. Returns what the
- * service can do. Its health reports no release version.
- */
-export async function checkSkyCuaService(socketPath: string, stop: AbortSignal) {
+export async function inspectSkyCuaService(socketPath: string, stop: AbortSignal) {
   const socket = await lstat(socketPath);
   if (!socket.isSocket() || !isPrivate(socket)) throw new SkyCuaCaptureError();
 
@@ -392,17 +484,39 @@ export async function checkSkyCuaService(socketPath: string, stop: AbortSignal) 
     throw new SkyCuaCaptureError();
   // The service does not report its temporary folder, but its browser socket sits there by default.
   // One configured elsewhere proves nothing about the copies, so it is refused too.
-  if (
+  let xdgRuntimeDir: string | undefined;
+  const reportedXdg = health.desktop_env.XDG_RUNTIME_DIR;
+  if (reportedXdg !== undefined) {
+    if (
+      process.platform !== "linux" ||
+      !isAbsolute(reportedXdg) ||
+      reportedXdg !== process.env.XDG_RUNTIME_DIR ||
+      health.browser_env.SKY_CUA_CODEX_BROWSER_SOCKET_PATH !==
+        join(reportedXdg, "sky-cua/codex-browser.sock")
+    ) {
+      throw new SkyCuaCaptureError();
+    }
+    xdgRuntimeDir = reportedXdg;
+  } else if (
     health.browser_env.SKY_CUA_CODEX_BROWSER_SOCKET_PATH !==
-      join(tmpdir(), "sky-cua/codex-browser.sock") ||
-    health.desktop_env.XDG_RUNTIME_DIR !== undefined
-  )
+    join(tmpdir(), "sky-cua/codex-browser.sock")
+  ) {
     throw new SkyCuaCaptureError();
+  }
   // The service creates the folder with its first capture.
-  await copyFolder().catch((error: unknown) => {
+  await copyFolder(xdgRuntimeDir).catch((error: unknown) => {
     if (!isMissing(error)) throw error;
   });
-  return new Set(health.capabilities);
+  return { capabilities: new Set(health.capabilities), xdgRuntimeDir };
+}
+
+/**
+ * Refuses a service whose copies would land elsewhere, before it takes any pixels. Returns what the
+ * service can do. Its health reports no release version.
+ */
+export async function checkSkyCuaService(socketPath: string, stop: AbortSignal) {
+  const { capabilities } = await inspectSkyCuaService(socketPath, stop);
+  return capabilities;
 }
 
 /**
@@ -465,8 +579,9 @@ export function exchange(
 async function takeCopy(
   reported: string,
   image: { filename: string; size_bytes: number; sha256: string },
+  xdgRuntimeDir?: string,
 ) {
-  const path = join(await copyFolder(), image.filename);
+  const path = join(await copyFolder(xdgRuntimeDir), image.filename);
   if (reported !== path) throw new SkyCuaCaptureError();
 
   const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = constants;
@@ -497,9 +612,9 @@ async function takeCopy(
 const serviceCopy = new RegExp(`^(?:destination|recovery)-${uuid}-${uuid}\\.(?:webp|jpg)$`);
 
 /** Removes one such copy that an answer to this process named. The service keeps it for an hour. */
-export async function removeSkyCuaServiceCopy(filename: string) {
+export async function removeSkyCuaServiceCopy(filename: string, xdgRuntimeDir?: string) {
   if (!serviceCopy.test(filename)) return;
-  const path = join(await copyFolder(), filename);
+  const path = join(await copyFolder(xdgRuntimeDir), filename);
   const entry = await lstat(path);
   if (entry.isFile() && isOwn(entry)) await unlink(path);
 }

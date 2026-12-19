@@ -1,0 +1,1044 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createServer, type Socket } from "node:net";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { stableDesktopWindowId } from "@overseer/protocol";
+import {
+  captureDesktopRegionSnapshot,
+  captureDesktopWindowSnapshot,
+  listEligibleDesktopWindows,
+  readDesktopSelectedText,
+} from "./desktop-snapshot.ts";
+import {
+  captureLinuxRegionSnapshot,
+  captureLinuxWindowSnapshot,
+  listEligibleLinuxWindows,
+  parsePngDimensions,
+  readLinuxSelectedText,
+} from "./linux-snapshot.ts";
+
+const TINY_PNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2nGkAAAAASUVORK5CYII=",
+  "base64",
+);
+
+type ExecOptions = { timeoutMs: number; maxBuffer?: number };
+type ExecCall = { command: string; args: string[]; options: ExecOptions };
+type StubRequest = Record<string, unknown>;
+
+interface SkyCuaStub {
+  socketPath: string;
+  requests: StubRequest[];
+  close(): Promise<void>;
+}
+
+const tempDirs: string[] = [];
+const stubs: SkyCuaStub[] = [];
+
+async function makeTempDir(prefix: string): Promise<string> {
+  const dir = await mkdtemp(path.join(tmpdir(), prefix));
+  await chmod(dir, 0o700);
+  tempDirs.push(dir);
+  return dir;
+}
+
+async function startSkyCuaStub(
+  dir: string,
+  handler: (request: StubRequest) => unknown,
+): Promise<SkyCuaStub> {
+  const socketPath = path.join(dir, "service.sock");
+  const requests: StubRequest[] = [];
+  const sockets = new Set<Socket>();
+  const server = createServer((socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+    socket.setEncoding("utf8");
+    let buffer = "";
+    socket.on("data", (chunk: string) => {
+      buffer += chunk;
+      const newline = buffer.indexOf("\n");
+      if (newline < 0) return;
+      let request: StubRequest;
+      try {
+        request = JSON.parse(buffer.slice(0, newline)) as StubRequest;
+      } catch {
+        socket.destroy();
+        return;
+      }
+      requests.push(request);
+      Promise.resolve()
+        .then(() => handler(request))
+        .then((response) => {
+          if (!socket.destroyed) socket.end(`${JSON.stringify(response)}\n`);
+        })
+        .catch(() => socket.destroy());
+    });
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(socketPath, () => {
+      server.removeListener("error", reject);
+      resolve();
+    });
+  });
+  await chmod(socketPath, 0o600);
+
+  const stub: SkyCuaStub = {
+    socketPath,
+    requests,
+    close: () =>
+      new Promise<void>((resolve) => {
+        for (const socket of sockets) socket.destroy();
+        server.close(() => resolve());
+      }),
+  };
+  stubs.push(stub);
+  return stub;
+}
+
+afterEach(async () => {
+  while (stubs.length) await stubs.pop()!.close();
+  while (tempDirs.length) await rm(tempDirs.pop()!, { recursive: true, force: true });
+});
+
+function linuxWindow(overrides: {
+  window_id: string;
+  pid: number;
+  app_id: string;
+  wm_class?: string;
+  title?: string;
+  focused?: boolean;
+  hidden?: boolean;
+  bounds?: { x: number; y: number; width: number; height: number };
+}) {
+  return {
+    wm_class: "",
+    title: "Window",
+    focused: false,
+    hidden: false,
+    bounds: { x: 0, y: 0, width: 500, height: 400 },
+    ...overrides,
+  };
+}
+
+function focusedResponse(window: Record<string, unknown>) {
+  return { type: "focused_window", window };
+}
+
+describe("listEligibleLinuxWindows", () => {
+  test("lists eligible windows from sky-cua socket with Wayland IDs, normalized app IDs, and policy filtering", async () => {
+    const dir = await makeTempDir("overseer-sky-list-");
+    const nativeId = "kwin:{11111111-2222-3333-4444-555555555555}";
+    const waylandId = stableDesktopWindowId(nativeId);
+    expect(waylandId).toBeDefined();
+    const stub = await startSkyCuaStub(dir, () => ({
+      type: "list_windows",
+      windows: [
+        linuxWindow({
+          window_id: nativeId,
+          pid: 200,
+          app_id: "org.kde.konsole.desktop",
+          wm_class: "konsole",
+          title: "Terminal",
+        }),
+        linuxWindow({
+          window_id: "0x100",
+          pid: 201,
+          app_id: "com.heliasar.overseer",
+          wm_class: "overseer",
+          title: "Overseer",
+        }),
+        linuxWindow({
+          window_id: "0x101",
+          pid: 999,
+          app_id: "dev.zed.Zed",
+          wm_class: "Zed",
+          title: "Own PID",
+        }),
+        linuxWindow({
+          window_id: "0x102",
+          pid: 202,
+          app_id: "org.keepassxc.keepassxc.desktop",
+          wm_class: "keepassxc",
+          title: "Vault",
+        }),
+        linuxWindow({
+          window_id: "0x103",
+          pid: 203,
+          app_id: "signal-desktop.desktop",
+          wm_class: "Signal",
+          title: "Chat",
+        }),
+        linuxWindow({
+          window_id: "0x104",
+          pid: 204,
+          app_id: "org.kde.plasmashell",
+          wm_class: "plasmashell",
+          title: "Desktop",
+        }),
+        linuxWindow({
+          window_id: "0x105",
+          pid: 205,
+          app_id: "org.kde.kate.desktop",
+          wm_class: "kate",
+          title: "Payroll 2026",
+        }),
+        linuxWindow({
+          window_id: "0x106",
+          pid: 206,
+          app_id: "org.kde.kate.desktop",
+          wm_class: "kate",
+          title: "",
+        }),
+        linuxWindow({
+          window_id: "0x107",
+          pid: 207,
+          app_id: "brave-browser",
+          wm_class: "Brave-browser",
+          title: "Docs",
+        }),
+        linuxWindow({
+          window_id: "0x108",
+          pid: 208,
+          app_id: "org.kde.gwenview.desktop",
+          wm_class: "gwenview",
+          title: "Image",
+        }),
+      ],
+    }));
+
+    const result = await listEligibleLinuxWindows({
+      excludePid: 999,
+      policy: { deniedTitles: ["payroll"], deniedDomains: ["bank.example.com"] },
+      runtime: { resolveSocket: () => stub.socketPath },
+    });
+
+    expect(stub.requests).toEqual([{ type: "list_windows" }]);
+    expect(result).toEqual({
+      status: "ok",
+      windows: [
+        {
+          pid: 200,
+          id: waylandId!,
+          bundleId: "org.kde.konsole",
+          ownerName: "konsole",
+          title: "Terminal",
+        },
+        {
+          pid: 208,
+          id: 0x108,
+          bundleId: "org.kde.gwenview",
+          ownerName: "gwenview",
+          title: "Image",
+        },
+      ],
+    });
+    const resultWindows = result.status === "ok" ? result.windows : [];
+    expect(resultWindows[0]?.id).toBeGreaterThanOrEqual(1);
+    expect(resultWindows[0]?.id).toBeLessThanOrEqual(0xffffffff);
+  });
+
+  test("returns unavailable when sky-cua socket is missing", async () => {
+    const result = await listEligibleLinuxWindows({
+      runtime: { resolveSocket: () => undefined },
+    });
+    expect(result).toMatchObject({ status: "unavailable", reason: "sky_cua_unavailable" });
+  });
+});
+
+describe("captureLinuxWindowSnapshot", () => {
+  test("captures via sky-cua appshot_capture using a private copy artifact and real WebP", async () => {
+    expect(parsePngDimensions(TINY_PNG)).toEqual({ width: 1, height: 1 });
+    const tinyWebp = Buffer.from(await new Bun.Image(TINY_PNG).webp().bytes());
+    const sockDir = await makeTempDir("overseer-sky-cap-");
+    const copyDir = path.join(sockDir, "appshots");
+    await mkdir(copyDir, { mode: 0o700 });
+    await chmod(copyDir, 0o700);
+    const nativeId = "kwin:{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}";
+    const sha = createHash("sha256").update(tinyWebp).digest("hex");
+    let copyPath = "";
+
+    const stub = await startSkyCuaStub(sockDir, async (request) => {
+      if (request.type === "list_windows") {
+        return {
+          type: "list_windows",
+          windows: [
+            linuxWindow({
+              window_id: nativeId,
+              pid: 300,
+              app_id: "org.kde.kate.desktop",
+              wm_class: "kate",
+              title: "notes.txt",
+              focused: true,
+              bounds: { x: 10, y: 20, width: 800, height: 600 },
+            }),
+          ],
+        };
+      }
+      if (request.type === "appshot_capture") {
+        copyPath = path.join(copyDir, `${String(request.request_id)}-copy.webp`);
+        await writeFile(copyPath, tinyWebp, { mode: 0o600 });
+        await chmod(copyPath, 0o600);
+        return {
+          type: "appshot_capture",
+          result: {
+            request_id: request.request_id,
+            application: { pid: 300, window_id: nativeId, app_id: "org.kde.kate.desktop" },
+            image: {
+              path: copyPath,
+              mime_type: "image/webp",
+              dimensions: { width: 1, height: 1 },
+            },
+            appshot: { image: { sha256: sha } },
+            ax_text: "Hello AX",
+          },
+        };
+      }
+      return { type: "unexpected" };
+    });
+
+    const result = await captureLinuxWindowSnapshot({
+      excludePid: 999,
+      allowMessaging: true,
+      runtime: {
+        resolveSocket: () => stub.socketPath,
+        now: () => "2026-12-19T00:00:00.000Z",
+      },
+    });
+
+    expect(stub.requests.map((request) => request.type)).toEqual([
+      "list_windows",
+      "appshot_capture",
+      "list_windows",
+    ]);
+    expect(String(stub.requests[1]?.request_id)).toMatch(
+      /^overseer-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/,
+    );
+    expect(stub.requests[1]).toMatchObject({
+      type: "appshot_capture",
+      target: { window_id: nativeId, pid: 300 },
+      flags: { include_ax_text: true },
+    });
+    expect(result).toMatchObject({
+      status: "captured",
+      imageWidth: 1,
+      imageHeight: 1,
+      axText: "Hello AX",
+      axTruncated: false,
+      capturedAt: "2026-12-19T00:00:00.000Z",
+      window: {
+        id: stableDesktopWindowId(nativeId),
+        title: "notes.txt",
+        bundleId: "org.kde.kate",
+        ownerName: "kate",
+        pid: 300,
+        bounds: { x: 10, y: 20, width: 800, height: 600 },
+      },
+    });
+    if (result.status === "captured") {
+      expect(parsePngDimensions(result.png)).toEqual({ width: 1, height: 1 });
+      expect(result.png.subarray(0, 8).equals(TINY_PNG.subarray(0, 8))).toBe(true);
+    }
+    expect(copyPath).not.toBe("");
+    expect(existsSync(copyPath)).toBe(false);
+  });
+
+  test("preserves captured PNG bytes without zeroing when appshot_capture returns PNG", async () => {
+    const sockDir = await makeTempDir("overseer-sky-cap-png-");
+    const copyDir = path.join(sockDir, "appshots");
+    await mkdir(copyDir, { mode: 0o700 });
+    await chmod(copyDir, 0o700);
+    const nativeId = "kwin:{bbbbbbbb-cccc-dddd-eeee-ffffffffffff}";
+    const sha = createHash("sha256").update(TINY_PNG).digest("hex");
+
+    const stub = await startSkyCuaStub(sockDir, async (request) => {
+      if (request.type === "list_windows") {
+        return {
+          type: "list_windows",
+          windows: [
+            linuxWindow({
+              window_id: nativeId,
+              pid: 301,
+              app_id: "org.kde.kate.desktop",
+              wm_class: "kate",
+              title: "png.txt",
+              focused: true,
+            }),
+          ],
+        };
+      }
+      const copyPath = path.join(copyDir, `${String(request.request_id)}-copy.png`);
+      await writeFile(copyPath, TINY_PNG, { mode: 0o600 });
+      await chmod(copyPath, 0o600);
+      return {
+        type: "appshot_capture",
+        result: {
+          request_id: request.request_id,
+          application: { pid: 301, window_id: nativeId, app_id: "org.kde.kate.desktop" },
+          image: { path: copyPath, mime_type: "image/png", dimensions: { width: 1, height: 1 } },
+          appshot: { image: { sha256: sha } },
+        },
+      };
+    });
+
+    const result = await captureLinuxWindowSnapshot({
+      excludePid: 999,
+      allowMessaging: false,
+      runtime: { resolveSocket: () => stub.socketPath },
+    });
+
+    expect(result.status).toBe("captured");
+    if (result.status === "captured") {
+      expect(result.png.equals(TINY_PNG)).toBe(true);
+    }
+  });
+
+  test("rejects mismatched response identity, outside-folder paths, and post-capture title changes", async () => {
+    const sockDir = await makeTempDir("overseer-sky-cap-toctou-");
+    const copyDir = path.join(sockDir, "appshots");
+    await mkdir(copyDir, { mode: 0o700 });
+    await chmod(copyDir, 0o700);
+    const outsideDir = await makeTempDir("overseer-sky-outside-");
+    const nativeId = "kwin:{cccccccc-dddd-eeee-ffff-111111111111}";
+    const sha = createHash("sha256").update(TINY_PNG).digest("hex");
+
+    // 1. Mismatched application pid
+    let mode: "wrong-pid" | "outside-path" | "title-changed" = "wrong-pid";
+    let listCalls = 0;
+    const stub = await startSkyCuaStub(sockDir, async (request) => {
+      if (request.type === "list_windows") {
+        listCalls += 1;
+        return {
+          type: "list_windows",
+          windows: [
+            linuxWindow({
+              window_id: nativeId,
+              pid: 302,
+              app_id: "org.kde.kate.desktop",
+              wm_class: "kate",
+              title: mode === "title-changed" && listCalls > 1 ? "Secret Vault" : "notes.txt",
+              focused: true,
+            }),
+          ],
+        };
+      }
+      const targetDir = mode === "outside-path" ? outsideDir : copyDir;
+      const copyPath = path.join(targetDir, `${String(request.request_id)}-copy.png`);
+      await writeFile(copyPath, TINY_PNG, { mode: 0o600 });
+      await chmod(copyPath, 0o600);
+      return {
+        type: "appshot_capture",
+        result: {
+          request_id: request.request_id,
+          application: {
+            pid: mode === "wrong-pid" ? 9999 : 302,
+            window_id: nativeId,
+            app_id: "org.kde.kate.desktop",
+          },
+          image: { path: copyPath, mime_type: "image/png", dimensions: { width: 1, height: 1 } },
+          appshot: { image: { sha256: sha } },
+        },
+      };
+    });
+
+    for (const [nextMode, expectedReason] of [
+      ["wrong-pid", "capture_failed"],
+      ["outside-path", "capture_failed"],
+      ["title-changed", "window_changed"],
+    ] as const) {
+      mode = nextMode;
+      listCalls = 0;
+      const result = await captureLinuxWindowSnapshot({
+        excludePid: 999,
+        allowMessaging: true,
+        runtime: { resolveSocket: () => stub.socketPath },
+      });
+      expect(result).toMatchObject({ status: "unavailable", reason: expectedReason });
+    }
+  });
+
+  test("fails closed with window_unverified whenever sky-cua is unavailable", async () => {
+    let execCalls = 0;
+    const result = await captureLinuxWindowSnapshot({
+      excludePid: 999,
+      allowMessaging: true,
+      runtime: {
+        resolveSocket: () => "/tmp/overseer-test-sky-cua.sock",
+        exchange: async () => {
+          throw new Error("sky-cua unavailable");
+        },
+        execCommand: async () => {
+          execCalls += 1;
+          return { stdout: "", stderr: "" };
+        },
+      },
+    });
+
+    expect(result).toMatchObject({ status: "unavailable", reason: "window_unverified" });
+    expect(execCalls).toBe(0);
+  });
+
+  test("refuses fail-closed when a strict denylist is active and sky-cua is unavailable", async () => {
+    for (const policy of [
+      { deniedBundles: ["com.acme.Vault"] },
+      { deniedTitles: ["secret"] },
+      { deniedDomains: ["bank.example.com"] },
+    ]) {
+      let execCalls = 0;
+      const result = await captureLinuxWindowSnapshot({
+        excludePid: 999,
+        allowMessaging: true,
+        policy,
+        runtime: {
+          resolveSocket: () => undefined,
+          execCommand: async () => {
+            execCalls += 1;
+            return { stdout: "", stderr: "" };
+          },
+        },
+      });
+      expect(result).toMatchObject({ status: "unavailable", reason: "window_unverified" });
+      expect(execCalls).toBe(0);
+    }
+  });
+});
+
+describe("captureLinuxRegionSnapshot", () => {
+  test("captures a programmatic rect when all overlapping windows are eligible", async () => {
+    const dir = await makeTempDir("overseer-sky-region-");
+    const stub = await startSkyCuaStub(dir, () => ({
+      type: "list_windows",
+      windows: [
+        linuxWindow({
+          window_id: "0x200",
+          pid: 100,
+          app_id: "org.keepassxc.keepassxc.desktop",
+          wm_class: "keepassxc",
+          title: "Vault",
+          bounds: { x: 1000, y: 1000, width: 200, height: 200 },
+        }),
+        linuxWindow({
+          window_id: "0x201",
+          pid: 200,
+          app_id: "org.kde.kate.desktop",
+          wm_class: "kate",
+          title: "notes.txt",
+          bounds: { x: 0, y: 0, width: 800, height: 600 },
+        }),
+      ],
+    }));
+    const execCalls: ExecCall[] = [];
+    const rect = { x: 10, y: 20, width: 100, height: 80 };
+
+    const result = await captureLinuxRegionSnapshot({
+      excludePid: 999,
+      rect,
+      allowMessaging: false,
+      runtime: {
+        resolveSocket: () => stub.socketPath,
+        execCommand: async (command, args, options) => {
+          execCalls.push({ command, args, options });
+          if (command !== "grim") throw new Error(`unexpected command ${command}`);
+          const outputPath = args[2];
+          if (!outputPath) throw new Error("missing output path");
+          await writeFile(outputPath, TINY_PNG, { mode: 0o600 });
+          return { stdout: "", stderr: "" };
+        },
+        now: () => "2026-12-19T02:00:00.000Z",
+      },
+    });
+
+    expect(execCalls).toHaveLength(1);
+    expect(execCalls[0]?.command).toBe("grim");
+    expect(execCalls[0]?.args[0]).toBe("-g");
+    expect(execCalls[0]?.args[1]).toBe("10,20 100x80");
+    expect(execCalls[0]?.args[2]).toContain("region.png");
+    expect(result).toMatchObject({
+      status: "captured",
+      imageWidth: 1,
+      imageHeight: 1,
+      capturedAt: "2026-12-19T02:00:00.000Z",
+      window: {
+        id: 1,
+        title: "Selected region",
+        ownerName: "Screen Region",
+        pid: 0,
+        bounds: rect,
+      },
+    });
+  });
+
+  test("refuses a programmatic rect overlapping a denied window", async () => {
+    const dir = await makeTempDir("overseer-sky-region-deny-");
+    const stub = await startSkyCuaStub(dir, () => ({
+      type: "list_windows",
+      windows: [
+        linuxWindow({
+          window_id: "0x202",
+          pid: 100,
+          app_id: "org.keepassxc.keepassxc.desktop",
+          wm_class: "keepassxc",
+          title: "Vault",
+          bounds: { x: 50, y: 50, width: 200, height: 200 },
+        }),
+      ],
+    }));
+    let execCalls = 0;
+
+    const result = await captureLinuxRegionSnapshot({
+      excludePid: 999,
+      rect: { x: 10, y: 20, width: 100, height: 80 },
+      allowMessaging: true,
+      runtime: {
+        resolveSocket: () => stub.socketPath,
+        execCommand: async () => {
+          execCalls += 1;
+          return { stdout: "", stderr: "" };
+        },
+      },
+    });
+
+    expect(result).toMatchObject({ status: "unavailable", reason: "denied_app" });
+    expect(execCalls).toBe(0);
+  });
+
+  test("reports interactive selection cancellation", async () => {
+    const execCalls: ExecCall[] = [];
+    const result = await captureLinuxRegionSnapshot({
+      excludePid: 999,
+      allowMessaging: true,
+      runtime: {
+        env: { XDG_CURRENT_DESKTOP: "sway" },
+        execCommand: async (command, args, options) => {
+          execCalls.push({ command, args, options });
+          if (command === "slurp") return { stdout: "\n", stderr: "" };
+          throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+        },
+      },
+    });
+
+    expect(execCalls).toHaveLength(1);
+    expect(execCalls[0]?.command).toBe("slurp");
+    expect(execCalls[0]?.args).toEqual([]);
+    expect(result).toMatchObject({
+      status: "unavailable",
+      reason: "cancelled",
+      message: "Region capture was cancelled.",
+    });
+  });
+
+  test("fails closed on KDE interactive region capture when denied window is open or sky-cua is unavailable", async () => {
+    let execCalls = 0;
+    const noSkyCua = await captureLinuxRegionSnapshot({
+      excludePid: 999,
+      allowMessaging: true,
+      runtime: {
+        env: { XDG_CURRENT_DESKTOP: "KDE" },
+        resolveSocket: () => undefined,
+        execCommand: async () => {
+          execCalls += 1;
+          return { stdout: "", stderr: "" };
+        },
+      },
+    });
+    expect(noSkyCua).toMatchObject({ status: "unavailable", reason: "window_unverified" });
+    expect(execCalls).toBe(0);
+
+    const dir = await makeTempDir("overseer-sky-kde-region-");
+    let phase: "pre-denied" | "post-denied" = "pre-denied";
+    let listCalls = 0;
+    const stub = await startSkyCuaStub(dir, () => {
+      listCalls += 1;
+      const showVault = phase === "pre-denied" || listCalls > 1;
+      return {
+        type: "list_windows",
+        windows: [
+          linuxWindow({
+            window_id: "0x210",
+            pid: 210,
+            app_id: "org.kde.kate.desktop",
+            wm_class: "kate",
+            title: "notes.txt",
+          }),
+          ...(showVault
+            ? [
+                linuxWindow({
+                  window_id: "0x211",
+                  pid: 211,
+                  app_id: "1password",
+                  wm_class: "1Password",
+                  title: "Vault",
+                }),
+              ]
+            : []),
+        ],
+      };
+    });
+
+    const preDenied = await captureLinuxRegionSnapshot({
+      excludePid: 999,
+      allowMessaging: true,
+      runtime: {
+        env: { XDG_CURRENT_DESKTOP: "KDE" },
+        resolveSocket: () => stub.socketPath,
+        execCommand: async () => {
+          execCalls += 1;
+          return { stdout: "", stderr: "" };
+        },
+      },
+    });
+    expect(preDenied).toMatchObject({ status: "unavailable", reason: "denied_app" });
+    expect(execCalls).toBe(0);
+
+    phase = "post-denied";
+    listCalls = 0;
+    const postDenied = await captureLinuxRegionSnapshot({
+      excludePid: 999,
+      allowMessaging: true,
+      runtime: {
+        env: { XDG_CURRENT_DESKTOP: "KDE" },
+        resolveSocket: () => stub.socketPath,
+        execCommand: async (_cmd, args) => {
+          execCalls += 1;
+          await writeFile(args[args.length - 1]!, TINY_PNG, { mode: 0o600 });
+          return { stdout: "", stderr: "" };
+        },
+      },
+    });
+    expect(postDenied).toMatchObject({ status: "unavailable", reason: "denied_app" });
+    expect(execCalls).toBe(1);
+  });
+
+  test("fails closed on programmatic region capture for missing sky-cua, unverified windows, and empty titles under deniedTitles", async () => {
+    const noSky = await captureLinuxRegionSnapshot({
+      excludePid: 999,
+      rect: { x: 0, y: 0, width: 100, height: 100 },
+      allowMessaging: false,
+      runtime: { resolveSocket: () => undefined },
+    });
+    expect(noSky).toMatchObject({ status: "unavailable", reason: "window_unverified" });
+
+    const dir = await makeTempDir("overseer-sky-region-strict-");
+    let windows: unknown[] = [];
+    const stub = await startSkyCuaStub(dir, () => ({ type: "list_windows", windows }));
+
+    windows = [
+      {
+        window_id: "0x220",
+        pid: null,
+        app_id: null,
+        wm_class: null,
+        hidden: false,
+        bounds: { x: 0, y: 0, width: 200, height: 200 },
+      },
+    ];
+    const unverified = await captureLinuxRegionSnapshot({
+      excludePid: 999,
+      rect: { x: 10, y: 10, width: 50, height: 50 },
+      allowMessaging: true,
+      runtime: { resolveSocket: () => stub.socketPath },
+    });
+    expect(unverified).toMatchObject({ status: "unavailable", reason: "window_unverified" });
+
+    windows = [
+      linuxWindow({
+        window_id: "0x221",
+        pid: 221,
+        app_id: "org.kde.kate.desktop",
+        wm_class: "kate",
+        title: "",
+        bounds: { x: 0, y: 0, width: 200, height: 200 },
+      }),
+    ];
+    const untitled = await captureLinuxRegionSnapshot({
+      excludePid: 999,
+      rect: { x: 10, y: 10, width: 50, height: 50 },
+      allowMessaging: true,
+      policy: { deniedTitles: ["payroll"] },
+      runtime: { resolveSocket: () => stub.socketPath },
+    });
+    expect(untitled).toMatchObject({ status: "unavailable", reason: "unverified_window_title" });
+  });
+});
+
+describe("readLinuxSelectedText", () => {
+  test("fails closed when sky-cua cannot verify the focused window before reading", async () => {
+    let execCalls = 0;
+    const result = await readLinuxSelectedText({
+      excludePid: 999,
+      runtime: {
+        resolveSocket: () => undefined,
+        execCommand: async () => {
+          execCalls += 1;
+          return { stdout: "secret", stderr: "" };
+        },
+      },
+    });
+    expect(result).toMatchObject({ status: "unavailable", reason: "window_unverified" });
+    expect(execCalls).toBe(0);
+  });
+
+  test("rejects password managers, messaging apps, and denied apps/titles without running clipboard tools", async () => {
+    const dir = await makeTempDir("overseer-sky-read-reject-");
+    let focused: ReturnType<typeof linuxWindow> = linuxWindow({
+      window_id: "0x300",
+      pid: 400,
+      app_id: "org.kde.kate.desktop",
+      wm_class: "kate",
+      title: "notes.txt",
+      focused: true,
+    });
+    const stub = await startSkyCuaStub(dir, (request) =>
+      request.type === "focused_window" ? focusedResponse(focused) : { type: "unexpected" },
+    );
+
+    const cases: Array<{
+      window: ReturnType<typeof linuxWindow>;
+      policy?: { deniedBundles?: string[]; deniedTitles?: string[] };
+      reason: string;
+    }> = [
+      {
+        window: linuxWindow({
+          window_id: "0x301",
+          pid: 401,
+          app_id: "org.keepassxc.keepassxc.desktop",
+          wm_class: "keepassxc",
+          title: "Vault",
+          focused: true,
+        }),
+        reason: "denied_app",
+      },
+      {
+        window: linuxWindow({
+          window_id: "0x302",
+          pid: 402,
+          app_id: "signal-desktop.desktop",
+          wm_class: "Signal",
+          title: "Chat",
+          focused: true,
+        }),
+        reason: "denied_messaging",
+      },
+      {
+        window: linuxWindow({
+          window_id: "0x303",
+          pid: 403,
+          app_id: "com.acme.vault",
+          wm_class: "vault",
+          title: "Safe",
+          focused: true,
+        }),
+        policy: { deniedBundles: ["com.acme.vault"] },
+        reason: "denied_app",
+      },
+      {
+        window: linuxWindow({
+          window_id: "0x304",
+          pid: 404,
+          app_id: "org.kde.kate.desktop",
+          wm_class: "kate",
+          title: "Payroll 2026",
+          focused: true,
+        }),
+        policy: { deniedTitles: ["payroll"] },
+        reason: "denied_title",
+      },
+      {
+        window: linuxWindow({
+          window_id: "0x305",
+          pid: 405,
+          app_id: "org.kde.kate.desktop",
+          wm_class: "kate",
+          title: "",
+          focused: true,
+        }),
+        policy: { deniedTitles: ["payroll"] },
+        reason: "unverified_window_title",
+      },
+    ];
+
+    for (const entry of cases) {
+      focused = entry.window;
+      let execCalls = 0;
+      const result = await readLinuxSelectedText({
+        excludePid: 999,
+        policy: entry.policy,
+        runtime: {
+          resolveSocket: () => stub.socketPath,
+          env: { WAYLAND_DISPLAY: "wayland-0" },
+          execCommand: async () => {
+            execCalls += 1;
+            return { stdout: "highlighted", stderr: "" };
+          },
+        },
+      });
+      expect(result).toMatchObject({ status: "unavailable", reason: entry.reason });
+      expect(execCalls).toBe(0);
+    }
+  });
+
+  test("discards selection when focus changes mid-read (TOCTOU)", async () => {
+    const dir = await makeTempDir("overseer-sky-read-toctou-");
+    const original = linuxWindow({
+      window_id: "0x310",
+      pid: 410,
+      app_id: "org.kde.kate.desktop",
+      wm_class: "kate",
+      title: "notes.txt",
+      focused: true,
+    });
+    let nextFocused: Array<Record<string, unknown>> = [];
+    const stub = await startSkyCuaStub(dir, (request) => {
+      if (request.type !== "focused_window") return { type: "unexpected" };
+      return nextFocused.shift() ?? { type: "focused_window" };
+    });
+
+    for (const second of [
+      focusedResponse({
+        ...original,
+        window_id: "0x311",
+        pid: 411,
+        title: "other.txt",
+      }),
+      focusedResponse({
+        ...original,
+        title: "other.txt",
+      }),
+      { type: "focused_window" },
+    ]) {
+      nextFocused = [focusedResponse(original), second];
+      const result = await readLinuxSelectedText({
+        excludePid: 999,
+        runtime: {
+          resolveSocket: () => stub.socketPath,
+          env: { WAYLAND_DISPLAY: "wayland-0" },
+          execCommand: async () => ({ stdout: "private selection\n", stderr: "" }),
+        },
+      });
+      expect(result).toMatchObject({
+        status: "unavailable",
+        reason: "window_changed_during_capture",
+      });
+    }
+  });
+
+  test("reads primary selection with wl-paste when focus identity is stable", async () => {
+    const dir = await makeTempDir("overseer-sky-read-ok-");
+    const window = linuxWindow({
+      window_id: "kwin:{11111111-2222-3333-4444-555555555555}",
+      pid: 420,
+      app_id: "org.kde.kate.desktop",
+      wm_class: "kate",
+      title: "notes.txt",
+      focused: true,
+    });
+    const stub = await startSkyCuaStub(dir, (request) =>
+      request.type === "focused_window" ? focusedResponse(window) : { type: "unexpected" },
+    );
+    const execCalls: ExecCall[] = [];
+
+    const result = await readLinuxSelectedText({
+      excludePid: 999,
+      runtime: {
+        resolveSocket: () => stub.socketPath,
+        env: { WAYLAND_DISPLAY: "wayland-0" },
+        execCommand: async (command, args, options) => {
+          execCalls.push({ command, args, options });
+          if (command !== "wl-paste") throw new Error(`unexpected command ${command}`);
+          return { stdout: "  highlighted text  \n", stderr: "" };
+        },
+      },
+    });
+
+    expect(stub.requests).toEqual([{ type: "focused_window" }, { type: "focused_window" }]);
+    expect(execCalls).toHaveLength(1);
+    expect(execCalls[0]?.command).toBe("wl-paste");
+    expect(execCalls[0]?.args).toEqual(["--primary", "--no-newline"]);
+    expect(execCalls[0]?.options).toEqual({ timeoutMs: 2_000, maxBuffer: 256 * 1024 });
+    expect(result).toEqual({
+      status: "selected_text",
+      text: "highlighted text",
+      appName: "kate",
+      windowTitle: "notes.txt",
+    });
+  });
+});
+
+describe("desktop-snapshot Linux dispatch", () => {
+  test("exports dispatchers and routes Linux calls to the Linux snapshot implementation", async () => {
+    expect(typeof listEligibleDesktopWindows).toBe("function");
+    expect(typeof captureDesktopWindowSnapshot).toBe("function");
+    expect(typeof captureDesktopRegionSnapshot).toBe("function");
+    expect(typeof readDesktopSelectedText).toBe("function");
+
+    const dir = await makeTempDir("overseer-desktop-dispatch-");
+    const stub = await startSkyCuaStub(dir, () => ({
+      type: "list_windows",
+      windows: [
+        linuxWindow({
+          window_id: "0x400",
+          pid: 500,
+          app_id: "org.kde.kate.desktop",
+          wm_class: "kate",
+          title: "notes.txt",
+          focused: true,
+        }),
+      ],
+    }));
+    const linuxRuntime = { resolveSocket: () => stub.socketPath };
+
+    await expect(
+      listEligibleDesktopWindows({
+        bundleRoot: "/nonexistent",
+        platform: "linux",
+        excludePid: 999,
+        linuxRuntime,
+      }),
+    ).resolves.toEqual({
+      status: "ok",
+      windows: [
+        {
+          pid: 500,
+          id: 0x400,
+          bundleId: "org.kde.kate",
+          ownerName: "kate",
+          title: "notes.txt",
+        },
+      ],
+    });
+
+    await expect(
+      captureDesktopWindowSnapshot({
+        bundleRoot: "/nonexistent",
+        platform: "linux",
+        excludePid: 999,
+        allowMessaging: false,
+        linuxRuntime: { resolveSocket: () => undefined },
+      }),
+    ).resolves.toMatchObject({ status: "unavailable", reason: "window_unverified" });
+
+    await expect(
+      captureDesktopRegionSnapshot({
+        bundleRoot: "/nonexistent",
+        platform: "linux",
+        excludePid: 999,
+        rect: { x: 0, y: 0, width: 4, height: 4 },
+        allowMessaging: true,
+        linuxRuntime,
+      }),
+    ).resolves.toMatchObject({ status: "unavailable", reason: "invalid_rect" });
+
+    await expect(
+      readDesktopSelectedText({
+        bundleRoot: "/nonexistent",
+        platform: "linux",
+        excludePid: 999,
+        linuxRuntime: { resolveSocket: () => undefined },
+      }),
+    ).resolves.toMatchObject({ status: "unavailable", reason: "window_unverified" });
+  });
+});

@@ -1,7 +1,35 @@
 import { copyFile, mkdir } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { homedir } from "node:os";
 import { isAbsolute, resolve } from "node:path";
 
 const projectRoot = resolve(import.meta.dir, "..");
+const EWC_NATIVE_NAME = "electron-wayland-clickthrough.linux-x64-gnu.node";
+
+function resolveLinuxClickthroughArtifact(): string | undefined {
+  if (process.platform !== "linux" || process.arch !== "x64") return undefined;
+  const candidates = [
+    process.env.EWC_NATIVE_PATH,
+    resolve(
+      projectRoot,
+      "..",
+      "electron-wayland-clickthrough",
+      "packages",
+      "linux-x64-gnu",
+      EWC_NATIVE_NAME,
+    ),
+    resolve(homedir(), ".local", "lib", "electron-wayland-clickthrough", EWC_NATIVE_NAME),
+    resolve(
+      homedir(),
+      "projects",
+      "electron-wayland-clickthrough",
+      "packages",
+      "linux-x64-gnu",
+      EWC_NATIVE_NAME,
+    ),
+  ].filter((candidate): candidate is string => Boolean(candidate));
+  return candidates.find((candidate) => existsSync(candidate));
+}
 
 export interface DesktopBuildOutputs {
   outputRoot: string;
@@ -54,6 +82,12 @@ export async function buildDesktopMainArtifacts(
       "-o",
       snapshotBin,
     ]);
+  }
+  if (process.platform === "linux" && process.arch === "x64") {
+    const clickthroughArtifact = resolveLinuxClickthroughArtifact();
+    if (clickthroughArtifact) {
+      await copyFile(clickthroughArtifact, resolve(outputRoot, EWC_NATIVE_NAME));
+    }
   }
   await copyFile(
     resolve(projectRoot, "assets/branding/overseer-orb-icon.png"),

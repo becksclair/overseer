@@ -4,8 +4,18 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
-import type { WindowLookup } from "@overseer/protocol";
-import { captureSkyCuaWindow } from "./sky-cua-client.ts";
+import {
+  resolveLinuxDesktopAppId,
+  stableDesktopWindowId,
+  type WindowLookup,
+} from "@overseer/protocol";
+import {
+  captureSkyCuaWindow,
+  exchange,
+  resolveSkyCuaSocketPath,
+  skyCuaClientEnv,
+  type SkyCuaWindowTarget,
+} from "./sky-cua-client.ts";
 import type { CaptureWindow } from "./sky-cua-observation.ts";
 
 const run = promisify(execFile);
@@ -88,4 +98,249 @@ export function macWindowObservation(
       throw new Error("Window observation unavailable");
     }
   };
+}
+
+const LINUX_OWN_APPS = new Set(["com.heliasar.overseer", "overseer-desktop", "overseer"]);
+const LINUX_DENIED_BUNDLES = new Set([
+  "com.1password.1password",
+  "com.agilebits.onepassword7",
+  "com.agilebits.onepassword-osx",
+  "com.apple.keychainaccess",
+  "com.bitwarden.desktop",
+  "com.apple.securityagent",
+  "com.apple.usernotificationcenter",
+  "1password",
+  "bitwarden",
+  "org.keepassxc.keepassxc",
+  "keepassxc",
+  "org.kde.kwalletmanager",
+  "kwalletmanager",
+  "org.gnome.seahorse.application",
+  "seahorse",
+]);
+const LINUX_MESSAGING_BUNDLES = new Set([
+  "com.apple.mobilesms",
+  "org.whispersystems.signal-desktop",
+  "signal",
+  "signal-desktop",
+  "org.signal.signal",
+]);
+const LINUX_BROWSER_BUNDLES = new Set([
+  "com.brave.browser",
+  "com.brave.browser.beta",
+  "com.brave.browser.nightly",
+  "com.google.chrome",
+  "com.google.chrome.canary",
+  "com.apple.safari",
+  "com.apple.safaritechnologypreview",
+  "company.thebrowser.browser",
+  "org.mozilla.firefox",
+  "com.microsoft.edgemac",
+  "com.vivaldi.vivaldi",
+  "brave-browser",
+  "brave-browser-beta",
+  "brave-browser-nightly",
+  "google-chrome",
+  "google-chrome-beta",
+  "google-chrome-unstable",
+  "chromium",
+  "chromium-browser",
+  "firefox",
+  "firefox-esr",
+  "vivaldi-stable",
+  "microsoft-edge",
+  "zen",
+  "app.zen_browser.zen",
+]);
+const LINUX_SYSTEM_CHROME_BUNDLES = new Set([
+  "org.kde.plasmashell",
+  "plasmashell",
+  "kwin",
+  "kwin_wayland",
+  "org.kde.krunner",
+  "krunner",
+  "xdg-desktop-portal",
+  "xdg-desktop-portal-kde",
+  "xdg-desktop-portal-gtk",
+  "xdg-desktop-portal-gnome",
+  "xdg-desktop-portal-wlr",
+  "waybar",
+  "mako",
+  "swaybg",
+  "gnome-shell",
+]);
+const LINUX_SYSTEM_CHROME_OWNERS = new Set([
+  "plasmashell",
+  "kwin_wayland",
+  "krunner",
+  "waybar",
+  "mako",
+  "xembedsniproxy",
+  "kaccess",
+]);
+
+const linuxWindowsSchema = z.object({
+  type: z.literal("list_windows"),
+  windows: z.array(
+    z.object({
+      window_id: z.string(),
+      pid: z.int32().positive().nullish(),
+      app_id: z.string().nullish(),
+      wm_class: z.string().nullish(),
+      title: z.string().nullish(),
+      hidden: z.boolean().optional(),
+    }),
+  ),
+});
+
+function parsePolicyCsv(raw: string | undefined): string[] {
+  if (!raw) return [];
+  return raw
+    .split(",")
+    .map((entry) => entry.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+function matchesBundle(bundleLower: string, set: ReadonlySet<string>): boolean {
+  for (const prefix of set) {
+    if (bundleLower === prefix || bundleLower.startsWith(`${prefix}.`)) return true;
+  }
+  return false;
+}
+
+/** Recheck the picker policy at the Linux capture boundary through the local sky-cua service. */
+export function linuxWindowObservation(
+  env: NodeJS.ProcessEnv,
+  home = env.HOME ?? homedir(),
+  capture: (
+    socketPath: string,
+    target: SkyCuaWindowTarget,
+    signal: AbortSignal,
+    isCurrent?: () => boolean,
+  ) => Promise<Uint8Array> = captureSkyCuaWindow,
+  listWindows?: (
+    socketPath: string,
+    signal: AbortSignal,
+    isCurrent: () => boolean,
+  ) => Promise<unknown>,
+): CaptureWindow | undefined {
+  const client = join(home, ".local/bin/sky-cua-client");
+  if (!existsSync(client)) return;
+  const expectedSocket = resolveSkyCuaSocketPath(env, home, "linux");
+  const environment = skyCuaClientEnv(home, env, "linux");
+  const extraDeniedBundles = new Set(parsePolicyCsv(env.OVERSEER_SNAPSHOT_DENIED_BUNDLES));
+  const deniedTitles = parsePolicyCsv(env.OVERSEER_SNAPSHOT_DENIED_TITLES);
+  const deniedDomains = parsePolicyCsv(env.OVERSEER_SNAPSHOT_DENIED_DOMAINS);
+
+  async function query(argv: string[], signal: AbortSignal, timeout = 5000) {
+    const { stdout } = await run(client, argv, {
+      env: environment,
+      cwd: "/",
+      signal,
+      timeout,
+      maxBuffer: 256 * 1024,
+    });
+    return JSON.parse(stdout);
+  }
+
+  async function check(
+    socketPath: string,
+    target: WindowLookup,
+    signal: AbortSignal,
+    isCurrent: () => boolean,
+  ) {
+    const raw = listWindows
+      ? await listWindows(socketPath, signal, isCurrent)
+      : await exchange(
+          socketPath,
+          { type: "list_windows" },
+          signal,
+          () => !signal.aborted && isCurrent(),
+        );
+    const { windows } = linuxWindowsSchema.parse(raw);
+    for (const entry of windows) {
+      if (entry.hidden || !entry.pid) continue;
+      const windowId = stableDesktopWindowId(entry.window_id);
+      const bundleId = resolveLinuxDesktopAppId(entry.app_id, entry.wm_class, entry.window_id);
+      if (!windowId || !bundleId) continue;
+      if (
+        entry.pid !== target.pid ||
+        windowId !== target.windowId ||
+        bundleId !== target.bundleId
+      ) {
+        continue;
+      }
+      const ownerName = (entry.wm_class ?? bundleId).trim();
+      const bundleLower = bundleId.toLowerCase();
+      if (
+        entry.pid === process.ppid ||
+        entry.pid === process.pid ||
+        matchesBundle(bundleLower, LINUX_OWN_APPS) ||
+        LINUX_SYSTEM_CHROME_OWNERS.has(ownerName) ||
+        LINUX_SYSTEM_CHROME_BUNDLES.has(bundleLower) ||
+        matchesBundle(bundleLower, LINUX_DENIED_BUNDLES) ||
+        matchesBundle(bundleLower, extraDeniedBundles) ||
+        matchesBundle(bundleLower, LINUX_MESSAGING_BUNDLES)
+      ) {
+        throw new Error("Selected window unavailable");
+      }
+      if (deniedDomains.length > 0 && matchesBundle(bundleLower, LINUX_BROWSER_BUNDLES)) {
+        throw new Error("Selected window unavailable");
+      }
+      const title = (entry.title ?? "").trim();
+      if (deniedTitles.length > 0) {
+        const titleLower = title.toLowerCase();
+        if (!titleLower || deniedTitles.some((needle) => titleLower.includes(needle))) {
+          throw new Error("Selected window unavailable");
+        }
+      }
+      return { nativeWindowId: entry.window_id, title };
+    }
+    throw new Error("Selected window unavailable");
+  }
+
+  return async (target, signal, isCurrent) => {
+    let png: Uint8Array | undefined;
+    try {
+      const health = await query(["health"], signal, 25_000);
+      if (health?.ok !== true || health.service_socket !== expectedSocket) throw new Error();
+      if (!isCurrent()) throw new Error();
+      const before = await check(expectedSocket, target, signal, isCurrent);
+      if (!isCurrent()) throw new Error();
+      png = await capture(
+        expectedSocket,
+        { ...target, nativeWindowId: before.nativeWindowId },
+        signal,
+        isCurrent,
+      );
+      const verify = async () => {
+        if (!isCurrent()) return false;
+        const [after, status] = await Promise.all([
+          check(expectedSocket, target, signal, isCurrent),
+          query(["doctor"], signal),
+        ]);
+        return (
+          isCurrent() &&
+          after.nativeWindowId === before.nativeWindowId &&
+          after.title === before.title &&
+          status?.readiness?.can_capture_screen === true
+        );
+      };
+      if (!(await verify())) throw new Error();
+      return { png, verify };
+    } catch {
+      png?.fill(0);
+      throw new Error("Window observation unavailable");
+    }
+  };
+}
+
+/** Platform-appropriate desktop window observation boundary (macOS or Linux). */
+export function desktopWindowObservation(
+  env: NodeJS.ProcessEnv = process.env,
+  home = env.HOME ?? homedir(),
+): CaptureWindow | undefined {
+  if (process.platform === "darwin") return macWindowObservation(env, home);
+  if (process.platform === "linux") return linuxWindowObservation(env, home);
+  return undefined;
 }

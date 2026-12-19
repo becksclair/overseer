@@ -10,6 +10,7 @@ import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { proveCamera } from "./camera.mjs";
 import { proveAnalysisMode } from "./analysis.mjs";
+import { proveWaylandBubble } from "./wayland-bubble.mjs";
 
 const marker = process.env.SKY_BOX_RUN_ID;
 if (!marker) throw new Error("Run mise run desktop:qa from the worktree to use its guest.");
@@ -21,6 +22,7 @@ const permissions = process.argv.includes("--permissions");
 const glass = process.argv.includes("--glass");
 const camera = process.argv.includes("--camera");
 const analysis = process.argv.includes("--analysis");
+const waylandBubble = process.argv.includes("--wayland-bubble");
 process.env.PLAYWRIGHT_BROWSERS_PATH = join(build, "media");
 const require = createRequire(import.meta.url);
 const { _electron } = require(join(build, "playwright-core"));
@@ -448,8 +450,8 @@ try {
               : []),
           ]),
       `--user-data-dir=${join(home, "profile")}`,
-      // The scripted-run switch: camera and analysis checks supply synthetic stand-ins.
-      ...(camera || analysis ? ["--synthetic-mic"] : []),
+      // The scripted-run switch: camera, analysis, and wayland-bubble checks supply synthetic stand-ins.
+      ...(camera || analysis || waylandBubble ? ["--synthetic-mic"] : []),
     ],
     env: {
       ...linuxSessionEnv,
@@ -612,6 +614,9 @@ try {
     await closeApp();
   } else if (analysis) {
     await proveAnalysisMode({ app, page, selectQaSession, useTheme });
+    await closeApp();
+  } else if (waylandBubble) {
+    await proveWaylandBubble({ app, page, selectQaSession });
     await closeApp();
   } else if (look) {
     await mkdir("test-results", { recursive: true });

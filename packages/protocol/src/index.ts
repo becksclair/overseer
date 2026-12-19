@@ -27,6 +27,11 @@ export type {
   BtwServerEvent,
 } from "./btw.ts";
 export {
+  normalizeDesktopAppId,
+  resolveLinuxDesktopAppId,
+  stableDesktopWindowId,
+} from "./window-id.ts";
+export {
   computerUseControlSchema,
   computerUseStateSchema,
   desktopSpeechSchema,

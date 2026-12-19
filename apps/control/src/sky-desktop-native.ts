@@ -1,10 +1,16 @@
 import { randomUUID } from "node:crypto";
+import { isAbsolute } from "node:path";
 import { z } from "zod";
+import {
+  normalizeDesktopAppId,
+  resolveLinuxDesktopAppId,
+  stableDesktopWindowId,
+} from "@overseer/protocol";
 import {
   captureSkyCuaCopy,
   captureSkyCuaDisplay,
-  checkSkyCuaService,
   exchange,
+  inspectSkyCuaService,
   removeSkyCuaServiceCopy,
 } from "./sky-cua-client.ts";
 import { note } from "./diagnostic-note.ts";
@@ -317,6 +323,197 @@ function shotSchema(requestId: string, sessionId: string, target: SkyWindow) {
   });
 }
 
+const LINUX_CAPTURE_BACKENDS = new Set([
+  "portal_pipe_wire",
+  "portal_screenshot",
+  "x11",
+  "screen_capture_kit",
+]);
+
+function isLinuxService(capabilities: ReadonlySet<string> | undefined): boolean {
+  if (!capabilities) return false;
+  for (const capability of capabilities) {
+    if (capability.startsWith("linux.")) return true;
+  }
+  return false;
+}
+
+function linuxShotSchema(requestId: string, target: SkyWindow, wireWindowId: string) {
+  const windowId = z.literal(wireWindowId);
+  const appId = z
+    .string()
+    .refine(
+      (value) =>
+        value === "" ||
+        value === target.appId ||
+        normalizeDesktopAppId(value) === target.appId ||
+        value === wireWindowId,
+    );
+  const image = { mime_type: z.string(), size_bytes: z.int().min(1).max(MAX_TREE_BYTES) };
+  return z.object({
+    type: z.literal("appshot_capture"),
+    result: z.object({
+      request_id: z.literal(requestId),
+      application: z.object({
+        app_id: appId.nullish(),
+        pid: z.literal(target.pid),
+        window_id: windowId,
+      }),
+      image: z.object({
+        ...image,
+        path: z.string(),
+        dimensions: z.object({ width: z.int().positive(), height: z.int().positive() }),
+      }),
+      capture_scope: z.literal("window"),
+      capture_backend: z.string().refine((value) => LINUX_CAPTURE_BACKENDS.has(value)),
+      appshot: z.object({
+        appshot_id: z.string().min(1),
+        surface: z.literal("desktop"),
+        consistency: z.enum(["stable", "partial"]),
+        window_id: windowId,
+        title: z.string().nullish(),
+        bounds: z.object({
+          x: z.number(),
+          y: z.number(),
+          width: z.number(),
+          height: z.number(),
+        }),
+        semantic_projection: z.object({
+          elements: z
+            .array(elementSchema)
+            .refine((elements) => elements.every((element, i) => element.element_index === i)),
+          accessibility: z.enum(["available", "empty", "unavailable"]),
+        }),
+        action_snapshot: z.object({
+          snapshot_id: z.string().min(1),
+          session_id: z.string().nullish(),
+        }),
+        coverage: z.object({ semantics_complete: z.boolean() }),
+        image: z.object({
+          ...image,
+          filename: z.string(),
+          sha256: z.string().regex(/^[0-9a-f]{64}$/),
+        }),
+      }),
+    }),
+  });
+}
+
+function linuxActionRequest(
+  target: SkyWindow,
+  wireWindowId: string,
+  shot: Pick<SkyShot, "appshotId" | "snapshotId">,
+  operation: MacOperation,
+): object | undefined {
+  const base = {
+    appshot_id: shot.appshotId,
+    snapshot_id: shot.snapshotId,
+  };
+  switch (operation.kind) {
+    case "click":
+      return {
+        type: "execute_action",
+        request: {
+          ...base,
+          action: "click",
+          arguments: {
+            x: operation.x,
+            y: operation.y,
+            mouse_button: operation.mouse_button,
+            click_count: operation.click_count,
+          },
+        },
+      };
+    case "drag":
+      return {
+        type: "execute_action",
+        request: {
+          ...base,
+          action: "drag",
+          arguments: {
+            from_x: operation.from_x,
+            from_y: operation.from_y,
+            to_x: operation.to_x,
+            to_y: operation.to_y,
+          },
+        },
+      };
+    case "move":
+      return {
+        type: "execute_action",
+        request: {
+          ...base,
+          action: "move",
+          arguments: { x: operation.x, y: operation.y },
+        },
+      };
+    case "press":
+      return {
+        type: "execute_action",
+        request: {
+          ...base,
+          action: "activate_element",
+          element_index: operation.element_index,
+          arguments: {},
+        },
+      };
+    case "perform_action":
+      return {
+        type: "execute_action",
+        request: {
+          ...base,
+          action: operation.action === "show_menu" ? "perform_secondary_action" : "perform_action",
+          element_index: operation.element_index,
+          arguments: operation.action === "show_menu" ? {} : { action: operation.action },
+        },
+      };
+    case "press_key":
+      return {
+        type: "execute_action",
+        request: {
+          ...base,
+          action: "press_key",
+          arguments: { key: operation.key, window_id: wireWindowId, pid: target.pid },
+        },
+      };
+    case "scroll":
+      return {
+        type: "execute_action",
+        request: {
+          ...base,
+          action: "scroll",
+          arguments: {
+            x: operation.x,
+            y: operation.y,
+            direction: operation.direction,
+            pixels: 100,
+          },
+        },
+      };
+    case "set_value":
+      return {
+        type: "execute_action",
+        request: {
+          ...base,
+          action: "set_value",
+          element_index: operation.element_index,
+          arguments: { value: operation.value },
+        },
+      };
+    case "type_text":
+      return {
+        type: "execute_action",
+        request: {
+          ...base,
+          action: "type_text",
+          arguments: { text: operation.text, window_id: wireWindowId, pid: target.pid },
+        },
+      };
+    case "select_text":
+      return undefined;
+  }
+}
+
 function refusal(response: unknown) {
   const code = errorSchema.safeParse(response).data?.code;
   if (code !== undefined) note("service.refused", { code, reason: messageOf(response) });
@@ -335,6 +532,11 @@ export type SkyNative = ReturnType<typeof skyNative>;
 /** `wake` starts the installed service when nothing answers on its socket. */
 export function skyNative(socketPath: string, wake: (signal: AbortSignal) => Promise<void>) {
   const sessionId = `overseer-${randomUUID()}`;
+  const nativeWindowIds = new Map<string, string>();
+  let serviceInspected = false;
+  let serviceXdgRuntimeDir: string | undefined;
+  const wireWindowId = (target: Pick<SkyWindow, "pid" | "windowId">) =>
+    nativeWindowIds.get(`${target.pid}:${target.windowId}`) ?? String(target.windowId);
   // Concurrent lookups share service startup, never their responses or cancellation.
   let starting: { abort: AbortController; ready: Promise<void>; waiting: number } | undefined;
   async function startService(signal: AbortSignal) {
@@ -366,9 +568,13 @@ export function skyNative(socketPath: string, wake: (signal: AbortSignal) => Pro
   });
 
   async function listWindows({ signal, isCurrent }: Live): Promise<SkyWindow[]> {
+    let linux = false;
     const read = async () => {
       const stop = AbortSignal.any([signal, AbortSignal.timeout(READ_TIMEOUT_MS)]);
-      await checkSkyCuaService(socketPath, stop);
+      const service = await inspectSkyCuaService(socketPath, stop);
+      linux = isLinuxService(service.capabilities);
+      serviceInspected = true;
+      serviceXdgRuntimeDir = service.xdgRuntimeDir;
       return exchange(
         socketPath,
         { type: "list_windows" },
@@ -389,6 +595,23 @@ export function skyNative(socketPath: string, wake: (signal: AbortSignal) => Pro
     if (!listed.windows.length && listed.diagnostics[0])
       throw new SkyRefusal(listed.diagnostics[0].code);
     return listed.windows.flatMap((window) => {
+      if (linux) {
+        const windowId = stableDesktopWindowId(window.window_id);
+        const appId = resolveLinuxDesktopAppId(window.app_id, window.wm_class, window.window_id);
+        if (!window.pid || !windowId || !appId) return [];
+        nativeWindowIds.set(`${window.pid}:${windowId}`, window.window_id);
+        return {
+          pid: window.pid,
+          windowId,
+          appId,
+          app: window.wm_class ?? appId,
+          title: window.title ?? "",
+          focused: window.focused,
+          hidden: window.hidden,
+          bounds: window.bounds ?? undefined,
+          display: window.display?.index,
+        };
+      }
       const windowId = /^[1-9]\d{0,9}$/.test(window.window_id) ? Number(window.window_id) : 0;
       if (!window.pid || !windowId || !window.app_id) return [];
       return {
@@ -414,29 +637,42 @@ export function skyNative(socketPath: string, wake: (signal: AbortSignal) => Pro
 
   /** Becomes the service's newest snapshot. Pixels and labels come from one exact window. */
   async function capture(target: SkyWindow, { signal, isCurrent }: Live): Promise<SkyShot> {
-    const { png, answer, capabilities } = await captureSkyCuaCopy(
+    const wireId = wireWindowId(target);
+    const { png, answer, capabilities, xdgRuntimeDir } = await captureSkyCuaCopy(
       socketPath,
       {
         maxResponseBytes: MAX_TREE_BYTES,
-        request: (requestId) => ({
-          type: "mac_appshot",
-          context: context(),
-          request_id: requestId,
-          target: { window_id: String(target.windowId), pid: target.pid },
-          flags: { include_ax_text: true },
-        }),
-        parse(requestId, response) {
+        request: (requestId, serviceCapabilities) =>
+          isLinuxService(serviceCapabilities)
+            ? {
+                type: "appshot_capture",
+                request_id: requestId,
+                target: { window_id: wireId, pid: target.pid },
+                flags: { include_ax_text: true },
+              }
+            : {
+                type: "mac_appshot",
+                context: context(),
+                request_id: requestId,
+                target: { window_id: String(target.windowId), pid: target.pid },
+                flags: { include_ax_text: true },
+              },
+        parse(requestId, response, serviceCapabilities) {
           const code = refusal(response);
           if (code) throw new SkyRefusal(code);
-          const { image, appshot } = shotSchema(requestId, sessionId, target).parse(
-            response,
-          ).result;
+          const { image, appshot } = (
+            isLinuxService(serviceCapabilities)
+              ? linuxShotSchema(requestId, target, wireId)
+              : shotSchema(requestId, sessionId, target)
+          ).parse(response).result;
           return { image, copy: appshot.image, appshot };
         },
       },
       signal,
       isCurrent,
     );
+    serviceInspected = true;
+    serviceXdgRuntimeDir = xdgRuntimeDir;
     const { appshot, image } = answer;
     const { accessibility, elements } = appshot.semantic_projection;
     const { x, y, width, height } = appshot.bounds;
@@ -468,6 +704,16 @@ export function skyNative(socketPath: string, wake: (signal: AbortSignal) => Pro
     live: Live,
     effect?: SkyEffect,
   ): Promise<SkyOutcome> {
+    if (isLinuxService(shot.capabilities)) {
+      if (effect) return { kind: "refused", code: "ActionUnsupportedForEnvironment" };
+      const request = linuxActionRequest(target, wireWindowId(target), shot, operation);
+      if (!request) return { kind: "refused", code: "ActionUnsupportedForEnvironment" };
+      const outcome = await detached(request, live);
+      if (outcome.kind === "confirmed" && SETTLE_MS > 0) {
+        await Bun.sleep(SETTLE_MS);
+      }
+      return outcome;
+    }
     const stop = AbortSignal.any([live.signal, AbortSignal.timeout(INPUT_TIMEOUT_MS)]);
     const sentContext = context(shot.appshotId);
     let sent = false;
@@ -631,7 +877,17 @@ export function skyNative(socketPath: string, wake: (signal: AbortSignal) => Pro
         })
         .safeParse(response).data;
       const copy = named?.destination_appshot ?? named?.rejection?.fresh_appshot;
-      if (copy) await removeSkyCuaServiceCopy(copy.image.filename).catch(() => undefined);
+      if (copy) {
+        const cleanupXdg = serviceInspected
+          ? serviceXdgRuntimeDir
+          : process.platform === "linux" &&
+              process.env.XDG_RUNTIME_DIR &&
+              isAbsolute(process.env.XDG_RUNTIME_DIR) &&
+              socketPath.startsWith(`${process.env.XDG_RUNTIME_DIR}/`)
+            ? process.env.XDG_RUNTIME_DIR
+            : undefined;
+        await removeSkyCuaServiceCopy(copy.image.filename, cleanupXdg).catch(() => undefined);
+      }
       return response;
     });
     const stopped = Promise.withResolvers<never>();
@@ -693,7 +949,7 @@ export function skyNative(socketPath: string, wake: (signal: AbortSignal) => Pro
       detached(
         {
           type: "activate_window",
-          target: { window_id: String(windowId), pid },
+          target: { window_id: wireWindowId({ windowId, pid }), pid },
           context: context(),
         },
         live,

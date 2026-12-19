@@ -1,11 +1,12 @@
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { isDeepStrictEqual, promisify } from "node:util";
 import { z } from "zod";
-import { OVERSEER_APP } from "./desktop-preview.ts";
+import { isOverseerApp } from "./desktop-preview.ts";
+import { resolveSkyCuaSocketPath, skyCuaClientEnv } from "./sky-cua-client.ts";
 import {
   skyNative,
   SkyRefusal,
@@ -296,7 +297,10 @@ const reasons: Record<string, string> = {
   ActionRequiresPhysicalInput:
     "That input was refused. Check the current target before choosing another way to interact.",
   ActionUnsupportedForEnvironment: "This element does not offer that operation.",
-  PermissionRequired: "macOS has not granted the desktop service the permission this needs.",
+  PermissionRequired:
+    process.platform === "linux"
+      ? "The desktop session has not granted the desktop service the permission this needs."
+      : "macOS has not granted the desktop service the permission this needs.",
   MacosAppLaunchDisabled: "The owner has not enabled opening apps in the desktop service.",
   DesktopBusy: "Another desktop request is running.",
   InvalidRequest: "The desktop service does not accept this input.",
@@ -369,13 +373,13 @@ export function createSkyDesktop(
   home = env.HOME ?? homedir(),
 ): SkyDesktop | undefined {
   const client = join(home, ".local/bin/sky-cua-client");
-  const socket = join(home, ".cache/sky-cua/service.sock");
+  const socket = resolveSkyCuaSocketPath(env, home);
   if (!existsSync(client)) return;
   return skyDesktop(
     skyNative(socket, async (signal) => {
       // The installed client starts the signed service. No permission prompt and no setup.
       const { stdout } = await promisify(execFile)(client, ["health"], {
-        env: { HOME: home, TMPDIR: tmpdir(), PATH: "/usr/bin:/bin:/usr/sbin:/sbin" },
+        env: skyCuaClientEnv(home, env),
         cwd: "/",
         signal,
         timeout: 25_000,
@@ -493,7 +497,7 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
     const windows = await list(live);
     await previous;
     if (!isLive(live)) return cancelled(false);
-    const front = windows.find((window) => !window.hidden && window.appId !== OVERSEER_APP);
+    const front = windows.find((window) => !window.hidden && !isOverseerApp(window.appId));
     const index = display ?? front?.display ?? 0;
     // The service keeps only its newest capture, so an earlier observation can take no more input.
     keep(undefined);

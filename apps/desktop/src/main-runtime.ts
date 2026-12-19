@@ -21,19 +21,19 @@ import { handleOnnxAssetRequest, resolveOnnxWasmDirs } from "./onnx-assets.ts";
 import { version as appVersion } from "../../../package.json";
 import { createGithubPreviewLookup } from "./github-preview.ts";
 import { readLearningStatus } from "./learning-status.ts";
-import { createReadStream, readFileSync } from "node:fs";
+import { createReadStream, existsSync, readFileSync } from "node:fs";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { handleDesktopMapAction } from "./desktop-map-actions.ts";
 import { desktopCallDevice } from "./call-device.ts";
 import { getMacLocation } from "./mac-location.ts";
 import {
-  captureMacRegionSnapshot,
-  captureMacWindowSnapshot,
-  listEligibleMacWindows,
-  parsePolicyFromEnv,
-  readMacSelectedText,
-} from "./mac-snapshot.ts";
+  captureDesktopRegionSnapshot,
+  captureDesktopWindowSnapshot,
+  listEligibleDesktopWindows,
+  readDesktopSelectedText,
+} from "./desktop-snapshot.ts";
+import { parsePolicyFromEnv } from "./mac-snapshot.ts";
 import os from "node:os";
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -168,13 +168,36 @@ async function readFirstModelFile(
   return undefined;
 }
 
-const packagedMac = process.platform === "darwin" && app.isPackaged;
-const primaryInstance = !packagedMac || app.requestSingleInstanceLock();
+if (process.platform === "linux") {
+  // Set reverse-DNS XDG app identity before app ready so Wayland app_id, audio managers,
+  // LauncherEntry D-Bus, and xdg-desktop-portal (GlobalShortcuts) resolve Overseer cleanly.
+  app.setDesktopName("com.heliasar.overseer");
+}
+
+function resolveOwnedDaemonExecutable(): string | undefined {
+  if (!app.isPackaged) return undefined;
+  if (process.platform === "darwin") {
+    return path.join(process.resourcesPath, "..", "Helpers", "overseerd");
+  }
+  if (process.platform === "linux") {
+    const candidates = [
+      path.join(process.resourcesPath, "overseerd"),
+      path.join(process.resourcesPath, "..", "Helpers", "overseerd"),
+    ];
+    return candidates.find((candidate) => existsSync(candidate));
+  }
+  return undefined;
+}
+
+const isSupportedDesktop = process.platform === "darwin" || process.platform === "linux";
+const packagedDesktop = isSupportedDesktop && app.isPackaged;
+const ownedDaemonExecutable = resolveOwnedDaemonExecutable();
+const primaryInstance = !packagedDesktop || app.requestSingleInstanceLock();
 const daemonDirectory = path.join(os.homedir(), ".overseer");
 // Chosen in settings and applied by relaunching. A source launch's OVERSEER_CONTROL_URL wins;
 // the packaged app ignores that variable, as it always has.
 const connectionPreference = readConnectionPreference(daemonDirectory);
-const preferenceApplies = packagedMac || !process.env.OVERSEER_CONTROL_URL;
+const preferenceApplies = packagedDesktop || !process.env.OVERSEER_CONTROL_URL;
 const remoteRoute =
   preferenceApplies && connectionPreference.mode === "remote"
     ? { url: connectionPreference.url, token: connectionPreference.token }
@@ -183,7 +206,8 @@ const remoteRoute =
 // switching to the bundled service.
 const unusablePreference = preferenceApplies && connectionPreference.mode === "unusable";
 // A remote overseerd runs and is stopped by its own host; this app never starts or stops it.
-const ownsDaemon = packagedMac && connectionPreference.mode === "local";
+const ownsDaemon =
+  packagedDesktop && Boolean(ownedDaemonExecutable) && connectionPreference.mode === "local";
 let daemonEnvironment = ownsDaemon && primaryInstance ? { ...process.env } : undefined;
 let daemon: OwnedDaemon | undefined;
 let ownedRoute: DesktopControlRoute | undefined;
@@ -234,12 +258,22 @@ const snapshotUiByWindow = new Map<
 // Each window's open camera session, so a closing connection or window can end it.
 const cameraByWindow = new Map<number, CameraHost>();
 const openFile = promisify(execFile);
-const macMapHost = {
+const desktopMapHost = {
   systemVersion: process.getSystemVersion(),
-  getLocation: getMacLocation,
+  getLocation: (kind: "location" | "local_context") =>
+    process.platform === "darwin"
+      ? getMacLocation(kind)
+      : Promise.resolve({
+          status: "unavailable" as const,
+          message: "Location services are currently unavailable on this Linux desktop.",
+        }),
   openExternal: (url: string) => shell.openExternal(url),
   openAppleMaps: async (url: string) => {
-    await openFile("/usr/bin/open", ["-b", "com.apple.Maps", url]);
+    if (process.platform === "darwin") {
+      await openFile("/usr/bin/open", ["-b", "com.apple.Maps", url]);
+      return;
+    }
+    await shell.openExternal(url);
   },
 };
 // Browsing history disconnects the control socket after replay. Its media stays readable.
@@ -698,23 +732,19 @@ function createWindow() {
     event.senderFrame.url.split(/[?#]/, 1)[0] === rendererPage;
   if (ownsDaemon) {
     window.webContents.ipc.handle("desktop-commands", async (event, id?: unknown) => {
-      if (!fromDesktopPage(event)) return null;
+      if (!fromDesktopPage(event) || !ownedDaemonExecutable) return null;
       const args = ["plugins", "desktop-commands"];
       if (id !== undefined) {
         if (typeof id !== "string" || !/^[0-9a-f]{64}$/.test(id)) return null;
         args.push(id);
       }
       try {
-        const { stdout } = await openFile(
-          path.join(process.resourcesPath, "..", "Helpers", "overseerd"),
-          args,
-          {
-            env: { HOME: os.homedir() },
-            cwd: "/",
-            timeout: 5000,
-            maxBuffer: 65536,
-          },
-        );
+        const { stdout } = await openFile(ownedDaemonExecutable, args, {
+          env: { HOME: os.homedir() },
+          cwd: "/",
+          timeout: 5000,
+          maxBuffer: 65536,
+        });
         return JSON.parse(stdout);
       } catch {
         return null;
@@ -727,7 +757,7 @@ function createWindow() {
           reason: "forbidden",
           message: "Window list must come from the desktop window.",
         };
-      return listEligibleMacWindows({
+      return listEligibleDesktopWindows({
         bundleRoot,
         excludePid: process.pid,
         policy: parsePolicyFromEnv(process.env),
@@ -775,7 +805,7 @@ function createWindow() {
   });
   nativeTheme.on("updated", updateCanvasColor);
   window.once("closed", () => nativeTheme.off("updated", updateCanvasColor));
-  if (packagedMac) app.on("second-instance", () => showDesktopWindow(window));
+  if (packagedDesktop) app.on("second-instance", () => showDesktopWindow(window));
   const allowClose = installCloseToTray(app, window);
   installMacReleaseUpdater(window, allowClose, stopDaemon);
   window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
@@ -866,13 +896,13 @@ function createWindow() {
     try {
       captured =
         mode === "region"
-          ? await captureMacRegionSnapshot({
+          ? await captureDesktopRegionSnapshot({
               bundleRoot,
               excludePid: process.pid,
               allowMessaging: true,
               policy: parsePolicyFromEnv(process.env),
             })
-          : await captureMacWindowSnapshot({
+          : await captureDesktopWindowSnapshot({
               bundleRoot,
               excludePid: process.pid,
               allowMessaging: true,
@@ -1213,7 +1243,7 @@ function createWindow() {
   bubbleByWindow.set(ownerWebContentsId, bubbleController);
   window.once("closed", () => bubbleByWindow.delete(ownerWebContentsId));
   const snapshotShortcut = process.env.OVERSEER_SNAPSHOT_SHORTCUT || "CommandOrControl+Alt+Shift+S";
-  if (process.platform === "darwin" && snapshotShortcut !== "off") {
+  if (isSupportedDesktop && snapshotShortcut !== "off") {
     try {
       globalShortcut.register(snapshotShortcut, () => {
         void triggerGestureSnapshot();
@@ -1223,7 +1253,7 @@ function createWindow() {
     }
   }
   const regionShortcut = process.env.OVERSEER_REGION_SHORTCUT || "CommandOrControl+Alt+Shift+R";
-  if (process.platform === "darwin" && regionShortcut !== "off") {
+  if (isSupportedDesktop && regionShortcut !== "off") {
     try {
       globalShortcut.register(regionShortcut, () => {
         void triggerGestureRegionSnapshot();
@@ -1321,7 +1351,7 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
       message = undefined;
     }
     if (message?.type === "phone.action") {
-      if (process.platform === "darwin") {
+      if (isSupportedDesktop) {
         const actionKind = message?.action?.kind;
         if (actionKind === "capture_window_snapshot" || actionKind === "read_selection") {
           void (async () => {
@@ -1342,7 +1372,7 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
             let result;
             try {
               if (actionKind === "read_selection") {
-                const selected = await readMacSelectedText({
+                const selected = await readDesktopSelectedText({
                   bundleRoot: snapBundleRoot,
                   excludePid: process.pid,
                   policy: parsePolicyFromEnv(process.env),
@@ -1355,7 +1385,7 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
                 const snapshotUi = snapshotUiByWindow.get(event.sender.id);
                 const startGen = snapshotUi?.generation();
                 const captureSequence = snapshotUi?.nextCapture();
-                const captured = await captureMacWindowSnapshot({
+                const captured = await captureDesktopWindowSnapshot({
                   bundleRoot: snapBundleRoot,
                   excludePid: process.pid,
                   allowMessaging: false,
@@ -1458,7 +1488,7 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
             socket.readyState === WebSocketClient.OPEN
               ? record.identity
               : undefined,
-          macMapHost,
+          desktopMapHost,
           (reply) => socket.send(JSON.stringify(reply)),
         );
       }
@@ -1648,8 +1678,12 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
           reminderPauseCards: 1,
           reminderCreateCards: 1,
           reminderMoveCards: 1,
-          ...(process.platform === "darwin"
-            ? { desktopMapActions: 1, desktopSnapshotActions: 1, callLocality: 1 }
+          ...(isSupportedDesktop
+            ? {
+                desktopMapActions: 1,
+                desktopSnapshotActions: 1,
+                ...(process.platform === "darwin" ? { callLocality: 1 } : {}),
+              }
             : {}),
           afterSequence: bootstrap.afterSequence,
         }),
@@ -2477,8 +2511,9 @@ if (!primaryInstance) {
       try {
         const environment = daemonEnvironment;
         if (!environment) throw new Error("Daemon environment is unavailable.");
+        if (!ownedDaemonExecutable) throw new Error("Bundled overseerd executable is unavailable.");
         daemon = startOwnedDaemon({
-          executable: path.join(process.resourcesPath, "..", "Helpers", "overseerd"),
+          executable: ownedDaemonExecutable,
           directory: daemonDirectory,
           environment,
           onUnexpectedExit: daemonFailed,

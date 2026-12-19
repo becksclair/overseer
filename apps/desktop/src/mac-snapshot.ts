@@ -60,11 +60,22 @@ export const DEFAULT_DENIED_BUNDLES = new Set([
   "com.bitwarden.desktop",
   "com.apple.securityagent",
   "com.apple.usernotificationcenter",
+  "1password",
+  "bitwarden",
+  "org.keepassxc.keepassxc",
+  "keepassxc",
+  "org.kde.kwalletmanager",
+  "kwalletmanager",
+  "org.gnome.seahorse.application",
+  "seahorse",
 ]);
 
 export const MESSAGING_BUNDLES = new Set([
   "com.apple.mobilesms",
   "org.whispersystems.signal-desktop",
+  "signal",
+  "signal-desktop",
+  "org.signal.signal",
 ]);
 
 export const BROWSER_BUNDLES = new Set([
@@ -79,9 +90,23 @@ export const BROWSER_BUNDLES = new Set([
   "org.mozilla.firefox",
   "com.microsoft.edgemac",
   "com.vivaldi.vivaldi",
+  "brave-browser",
+  "brave-browser-beta",
+  "brave-browser-nightly",
+  "google-chrome",
+  "google-chrome-beta",
+  "google-chrome-unstable",
+  "chromium",
+  "chromium-browser",
+  "firefox",
+  "firefox-esr",
+  "vivaldi-stable",
+  "microsoft-edge",
+  "zen",
+  "app.zen_browser.zen",
 ]);
 
-export const OWN_APP_BUNDLES = new Set(["com.heliasar.overseer"]);
+export const OWN_APP_BUNDLES = new Set(["com.heliasar.overseer", "overseer-desktop", "overseer"]);
 
 export const SYSTEM_CHROME_BUNDLES = new Set([
   "com.apple.dock",
@@ -92,6 +117,20 @@ export const SYSTEM_CHROME_BUNDLES = new Set([
   "com.apple.loginwindow",
   "com.apple.spotlight",
   "com.apple.screencaptureui",
+  "org.kde.plasmashell",
+  "plasmashell",
+  "kwin",
+  "kwin_wayland",
+  "org.kde.krunner",
+  "krunner",
+  "xdg-desktop-portal",
+  "xdg-desktop-portal-kde",
+  "xdg-desktop-portal-gtk",
+  "xdg-desktop-portal-gnome",
+  "waybar",
+  "mako",
+  "swaybg",
+  "gnome-shell",
 ]);
 
 export const SYSTEM_CHROME_OWNERS = new Set([
@@ -100,6 +139,13 @@ export const SYSTEM_CHROME_OWNERS = new Set([
   "SystemUIServer",
   "Control Center",
   "Wallpaper",
+  "plasmashell",
+  "kwin_wayland",
+  "krunner",
+  "waybar",
+  "mako",
+  "xembedsniproxy",
+  "kaccess",
 ]);
 
 export const MAX_LISTED_WINDOWS = 64;

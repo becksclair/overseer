@@ -320,4 +320,159 @@ describe("voice bubble host", () => {
     expect(getBounds()).toEqual({ x: 1116, y: 765, width: 312, height: 48 });
     expect(calls).not.toContain("bounds:451x374");
   });
+
+  test("defers Wayland region submission while hidden and applies on mapped surface", async () => {
+    const calls: string[] = [];
+    let mapped = false;
+    let shouldFailMappedSet = false;
+    const controller: InputRegionController = {
+      async set(rectangles) {
+        calls.push(`set:${mapped}:${rectangles.length}`);
+        if (!mapped || shouldFailMappedSet) {
+          return { status: "unavailable", reason: "unmapped surface" };
+        }
+        return { status: "submitted", generation: 1, rectCount: rectangles.length };
+      },
+      async restore() {
+        calls.push(`restore:${mapped}`);
+        return mapped ? { status: "restored" } : { status: "unavailable", reason: "unmapped" };
+      },
+      async dispose() {
+        return { status: "restored", disposed: true };
+      },
+      diagnostics: () => ({
+        backend: "wayland-proxy",
+        bootstrapStatus: "ready",
+        capabilities: {
+          maxRectangles: 128,
+          emptyRegion: true,
+          restore: true,
+          observedRouting: false,
+        },
+        disposed: false,
+        generation: 0,
+        identified: mapped,
+        lastError: null,
+        lastResult: null,
+      }),
+    };
+    const window = {
+      hide: () => {
+        mapped = false;
+        calls.push("hide");
+      },
+      isDestroyed: () => false,
+      setBounds: () => undefined,
+      setFocusable: () => undefined,
+      show: () => {
+        mapped = true;
+        calls.push("show");
+      },
+      showInactive: () => {
+        mapped = true;
+        calls.push("show-inactive");
+      },
+    };
+    const host = createVoiceBubbleHost(window, controller, undefined, {
+      requiresMappedSurface: true,
+    });
+
+    // Main window focused: enter + setRegions defers without calling native set while unmapped.
+    expect(await host.enter({ x: 0, y: 0, width: 1280, height: 800 }, true)).toEqual({
+      available: true,
+    });
+    expect(await host.setRegions([{ x: 10, y: 10, width: 40, height: 40 }])).toMatchObject({
+      status: "submitted",
+      rectCount: 1,
+    });
+    expect(mapped).toBe(false);
+    expect(calls.filter((call) => call.startsWith("set:"))).toEqual([]);
+
+    // Main window blurs: maps surface first, then submits stored rectangles.
+    host.setMainWindowFocused(false);
+    await Bun.sleep(10);
+    expect(mapped).toBe(true);
+    expect(host.visible()).toBe(true);
+    expect(calls).toContain("show-inactive");
+    expect(calls).toContain("set:true:1");
+
+    // Exit restores before hiding while the Wayland surface is still mapped.
+    expect(await host.exit()).toEqual({ available: true });
+    expect(calls.indexOf("restore:true")).toBeLessThan(calls.lastIndexOf("hide"));
+
+    // Fail closed if mapped surface identification fails after showing.
+    shouldFailMappedSet = true;
+    expect(await host.enter({ x: 0, y: 0, width: 1280, height: 800 }, false)).toEqual({
+      available: true,
+    });
+    const failed = await host.setRegions([{ x: 10, y: 10, width: 40, height: 40 }]);
+    expect(failed.status).toBe("unavailable");
+    expect(host.visible()).toBe(false);
+    expect(mapped).toBe(false);
+    expect(await host.exit()).toEqual({ available: true });
+  });
+
+  test("ignores superseded Wayland region updates and tolerates window destruction during exit restore", async () => {
+    let destroyed = false;
+    let mapped = false;
+    let hideCalls = 0;
+    const controller: InputRegionController = {
+      async set() {
+        return { status: "superseded", generation: 1, reason: "newer generation" };
+      },
+      async restore() {
+        destroyed = true;
+        return { status: "restored" };
+      },
+      async dispose() {
+        return { status: "restored", disposed: true };
+      },
+      diagnostics: () => ({
+        backend: "wayland-proxy",
+        bootstrapStatus: "ready",
+        capabilities: {
+          maxRectangles: 128,
+          emptyRegion: true,
+          restore: true,
+          observedRouting: false,
+        },
+        disposed: false,
+        generation: 1,
+        identified: mapped,
+        lastError: null,
+        lastResult: null,
+      }),
+    };
+    const window = {
+      hide: () => {
+        if (destroyed) throw new Error("Object has been destroyed");
+        mapped = false;
+        hideCalls += 1;
+      },
+      isDestroyed: () => destroyed,
+      setBounds: () => undefined,
+      setFocusable: () => {
+        if (destroyed) throw new Error("Object has been destroyed");
+      },
+      show: () => {
+        mapped = true;
+      },
+      showInactive: () => {
+        mapped = true;
+      },
+    };
+    const host = createVoiceBubbleHost(window, controller, undefined, {
+      requiresMappedSurface: true,
+    });
+
+    await host.enter({ x: 0, y: 0, width: 1280, height: 800 }, false);
+    const hideBefore = hideCalls;
+    const superseded = await host.setRegions([{ x: 10, y: 10, width: 40, height: 40 }]);
+    expect(superseded.status).toBe("superseded");
+    expect(host.visible()).toBe(true);
+    expect(hideCalls).toBe(hideBefore);
+
+    // Window gets destroyed while restore() is awaiting -> exit must not throw on hide/setFocusable.
+    expect(await host.exit()).toEqual({ available: true });
+  });
 });

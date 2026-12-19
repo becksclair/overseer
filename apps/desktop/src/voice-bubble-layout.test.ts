@@ -42,8 +42,10 @@ describe("compact macOS Computer Use voice bubble presentation", () => {
     // Toggles resizable around native size changes so macOS NSWindow actually resizes.
     expect(bubbleMain).toContain("bubbleWindow.setResizable(true)");
     expect(bubbleMain).toContain("bubbleWindow.setResizable(false)");
-    // Keeps Linux unchanged.
-    expect(bubbleMain).toContain('process.platform === "darwin" && compact');
+    // Enables compact Computer Use bubble on both macOS and Linux.
+    expect(bubbleMain).toContain(
+      '(process.platform === "darwin" || process.platform === "linux") && compact',
+    );
     expect(bubbleMain).toContain("compact: compactMode");
 
     // Main process drives compact state from authoritative computer-use.state and resets on lifecycle changes.

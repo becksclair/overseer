@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { chmod, copyFile, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
@@ -54,6 +55,16 @@ if (process.platform === "darwin") {
   ]);
 } else {
   await copyTree(dirname(executable), resolve(output, "electron"));
+  const ewcNative = resolve(
+    root,
+    "apps/desktop/dist/electron-wayland-clickthrough.linux-x64-gnu.node",
+  );
+  if (existsSync(ewcNative)) {
+    await copyFile(
+      ewcNative,
+      resolve(output, "electron/resources/electron-wayland-clickthrough.linux-x64-gnu.node"),
+    );
+  }
   const bunBinary = resolve(output, "bun");
   await copyFile(await realpath(process.execPath), bunBinary);
   await chmod(bunBinary, 0o755);

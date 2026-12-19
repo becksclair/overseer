@@ -1,7 +1,7 @@
 import { consumeComputerObservation, type OperatorToolBinding } from "@overseer/operator-contract";
 import type { DesktopPhrase } from "@overseer/provider-openai";
 import type { DesktopOwner } from "./desktop-access.ts";
-import { OVERSEER_APP, type DesktopPreviewWindow } from "./desktop-preview.ts";
+import { isOverseerApp, type DesktopPreviewWindow } from "./desktop-preview.ts";
 import type { SkyDesktopObservation, SkyDesktopResult } from "./sky-desktop.ts";
 
 type Scroll = Extract<DesktopPhrase, { kind: "scroll" }>;
@@ -9,19 +9,42 @@ type Command = Extract<DesktopPhrase, { kind: "key" }>["command"];
 type View = Omit<SkyDesktopObservation, "png">;
 
 /** Apps where every key below does what it says. Any other app is left to the Brain. */
-const browsers = new Set(
+const macBrowsers = new Set(
   `com.apple.safari com.apple.safaritechnologypreview
    com.google.chrome com.google.chrome.beta com.google.chrome.dev com.google.chrome.canary
    com.brave.browser com.brave.browser.beta com.brave.browser.nightly
    org.mozilla.firefox org.mozilla.firefoxdeveloperedition org.mozilla.nightly
    com.microsoft.edgemac com.vivaldi.vivaldi org.chromium.chromium`.split(/\s+/u),
 );
+const linuxBrowsers = new Set(
+  `brave-browser brave-browser-beta brave-browser-nightly
+   google-chrome google-chrome-beta google-chrome-unstable
+   chromium chromium-browser org.chromium.chromium
+   firefox org.mozilla.firefox firefox-esr firefox-developer-edition
+   microsoft-edge vivaldi-stable zen zen-browser`.split(/\s+/u),
+);
+const browsers = new Set([...macBrowsers, ...linuxBrowsers]);
 const tabbed = new Set([...browsers, "com.apple.finder", "com.apple.terminal"]);
+const macOnlyApps = new Set([
+  "com.apple.safari",
+  "com.apple.safaritechnologypreview",
+  "com.apple.finder",
+  "com.apple.terminal",
+  "com.google.chrome",
+  "com.google.chrome.beta",
+  "com.google.chrome.dev",
+  "com.google.chrome.canary",
+  "com.brave.browser",
+  "com.brave.browser.beta",
+  "com.brave.browser.nightly",
+  "com.microsoft.edgemac",
+  "com.vivaldi.vivaldi",
+]);
 
 const UNCHANGED = "I sent that, but nothing changed on screen.";
 const UNCHANGED_YET = "I sent that, but nothing has changed on screen yet.";
 const UNSURE = "I sent that, but I couldn't tell whether it worked.";
-const commands: Record<Command, { key: string; done: string; same: string }> = {
+const macCommands: Record<Command, { key: string; done: string; same: string }> = {
   next_tab: { key: "Cmd+Shift+]", done: "Moved to the next tab.", same: UNCHANGED },
   previous_tab: { key: "Cmd+Shift+[", done: "Moved to the previous tab.", same: UNCHANGED },
   back: { key: "Cmd+[", done: "Went back.", same: UNCHANGED_YET },
@@ -32,12 +55,32 @@ const commands: Record<Command, { key: string; done: string; same: string }> = {
     same: "I sent the reload. The page looks the same.",
   },
 };
+const linuxCommands: Record<Command, { key: string; done: string; same: string }> = {
+  next_tab: { key: "Ctrl+Tab", done: "Moved to the next tab.", same: UNCHANGED },
+  previous_tab: { key: "Ctrl+Shift+Tab", done: "Moved to the previous tab.", same: UNCHANGED },
+  back: { key: "Alt+Left", done: "Went back.", same: UNCHANGED_YET },
+  forward: { key: "Alt+Right", done: "Went forward.", same: UNCHANGED_YET },
+  reload: {
+    key: "Ctrl+R",
+    done: "I sent the reload.",
+    same: "I sent the reload. The page looks the same.",
+  },
+};
+
+function commandFor(appId: string, command: Command) {
+  const app = appId.toLowerCase();
+  const isLinuxApp =
+    (!macOnlyApps.has(app) && linuxBrowsers.has(app) && !macBrowsers.has(app)) ||
+    (process.platform === "linux" && !macOnlyApps.has(app));
+  return isLinuxApp ? linuxCommands[command] : macCommands[command];
+}
+
 /** Wheel notches of 3 lines. The half and full page are estimates. */
 const notches = { step: 3, half: 4, page: 7 } satisfies Record<Scroll["amount"], number>;
 
 function knows(appId: string, phrase: DesktopPhrase) {
   const app = appId.toLowerCase();
-  if (app === OVERSEER_APP) return false;
+  if (isOverseerApp(app)) return false;
   if (phrase.kind !== "key") return true;
   return (phrase.command.endsWith("_tab") ? tabbed : browsers).has(app);
 }
@@ -122,7 +165,7 @@ export function createDesktopPhrases() {
       if (phrase.kind === "key")
         result = await invoke("desktop_press_key", {
           observation,
-          key: commands[phrase.command].key,
+          key: commandFor(window.bundle_id, phrase.command).key,
         });
       else
         result = await invoke("desktop_scroll", {
@@ -138,7 +181,7 @@ export function createDesktopPhrases() {
       if (!binding.desktop?.canReport?.(unchanged ? "observed" : "effect")) return {};
       if (result.kind !== "action" || !result.completed || result.effect === "unknown") return {};
       if (phrase.kind === "key") {
-        const { done, same } = commands[phrase.command];
+        const { done, same } = commandFor(window.bundle_id, phrase.command);
         if (unchanged) return { answer: same };
         const led = result.observation && place(result.observation) !== place(look.observation);
         return { answer: led || phrase.command === "reload" ? done : UNSURE };

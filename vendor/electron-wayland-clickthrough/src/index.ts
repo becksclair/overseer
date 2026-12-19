@@ -319,7 +319,7 @@ export function getCompatibility() {
     platform: "linux" as const,
     arch: "x64" as const,
     session: "wayland" as const,
-    electronVersions: ["42.3.0"],
+    electronVersions: ["45.4.1"],
     minimumGlibc: null,
   };
 }

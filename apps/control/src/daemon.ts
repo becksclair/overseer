@@ -93,7 +93,7 @@ import { desktopStatusEvidence, desktopTelemetry } from "./desktop-telemetry.ts"
 import { note, protectText } from "./diagnostic-note.ts";
 import { noteBrain, notedJudgeFetch, noteLive } from "./diagnostic-sources.ts";
 import { openDiagnostics } from "./diagnostics.ts";
-import { macWindowObservation } from "./mac-window-observation.ts";
+import { desktopWindowObservation } from "./mac-window-observation.ts";
 import { sweepSkyCuaObservations } from "./sky-cua-client.ts";
 import { codingWorkerTarget, createCodingWorkerLane, releaseCodingWorkers } from "./worker-lane.ts";
 import { createGeminiEphemeralTokenIssuer } from "./gemini-ephemeral-token.ts";
@@ -242,7 +242,7 @@ export async function runDaemon(args: string[]): Promise<void> {
     close = await startDaemon(
       listener,
       enrollmentQr,
-      desktopOwned && process.platform === "darwin",
+      desktopOwned && (process.platform === "darwin" || process.platform === "linux"),
       installedMemory,
       desktopInstance,
     );
@@ -1207,7 +1207,7 @@ async function startDaemon(
         }
       : undefined,
     resolveWindowCapture:
-      localDesktop && brain.foreground ? () => macWindowObservation(process.env) : undefined,
+      localDesktop && brain.foreground ? () => desktopWindowObservation(process.env) : undefined,
     operators,
     t3Inspector: t3Operators.readOnlyInspector(),
     openAiRealtime,

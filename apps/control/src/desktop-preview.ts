@@ -1,18 +1,38 @@
 import { execFile } from "node:child_process";
-import { homedir, tmpdir } from "node:os";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
+import { resolveLinuxDesktopAppId, stableDesktopWindowId } from "@overseer/protocol";
+import { skyCuaClientEnv } from "./sky-cua-client.ts";
 
 const run = promisify(execFile);
 /** This app's own window is never the one a request is about. */
 export const OVERSEER_APP = "com.heliasar.overseer";
+export const OVERSEER_APPS: ReadonlySet<string> = new Set([
+  OVERSEER_APP,
+  "overseer-desktop",
+  "overseer",
+]);
+
+export function isOverseerApp(appId: string): boolean {
+  return OVERSEER_APPS.has(appId.toLowerCase());
+}
+
 /** Password managers. Their windows are only ever read when the request calls for it. */
 export const SECRET_APPS: ReadonlySet<string> = new Set([
   "com.1password.1password",
   "com.apple.Passwords",
   "com.apple.keychainaccess",
   "com.bitwarden.desktop",
+  "1password",
+  "bitwarden",
+  "org.keepassxc.keepassxc",
+  "keepassxc",
+  "org.kde.kwalletmanager",
+  "kwalletmanager",
+  "org.gnome.seahorse.application",
+  "seahorse",
 ]);
 const pollMs = 1000;
 const timeoutMs = 2000;
@@ -27,27 +47,61 @@ export type DesktopPreviewWindow = Readonly<{
   observedAtMs: number;
 }>;
 
-const focused = z.object({
-  diagnostics: z.tuple([]),
-  window: z.object({
-    backend: z.literal("macos-coregraphics"),
+const macFocusedWindow = z.object({
+  backend: z.literal("macos-coregraphics"),
+  focused: z.literal(true),
+  hidden: z.literal(false),
+  pid: z.int32().positive(),
+  window_id: z
+    .string()
+    .regex(/^[1-9]\d{0,9}$/)
+    .transform(Number)
+    .pipe(z.uint32()),
+  app_id: z
+    .string()
+    .trim()
+    .min(1)
+    .max(255)
+    .regex(/^[^\p{Cc}\p{Zl}\p{Zp}]+$/u),
+  wm_class: z.string().optional(),
+  title: z.string().optional(),
+});
+
+const linuxFocusedWindow = z
+  .object({
+    backend: z.enum(["kwin", "gnome-shell", "cosmic-wayland", "hyprland", "i3", "x11"]),
     focused: z.literal(true),
     hidden: z.literal(false),
     pid: z.int32().positive(),
     window_id: z
       .string()
-      .regex(/^[1-9]\d{0,9}$/)
-      .transform(Number)
-      .pipe(z.uint32()),
-    app_id: z
-      .string()
       .trim()
       .min(1)
       .max(255)
       .regex(/^[^\p{Cc}\p{Zl}\p{Zp}]+$/u),
-    wm_class: z.string().optional(),
-    title: z.string().optional(),
-  }),
+    app_id: z.string().nullish(),
+    wm_class: z.string().nullish(),
+    title: z.string().nullish(),
+  })
+  .transform((window, ctx) => {
+    const windowId = stableDesktopWindowId(window.window_id);
+    const appId = resolveLinuxDesktopAppId(window.app_id, window.wm_class, window.window_id);
+    if (!windowId || !appId) {
+      ctx.addIssue({ code: "custom", message: "Invalid Linux window identity" });
+      return z.NEVER;
+    }
+    return {
+      pid: window.pid,
+      window_id: windowId,
+      app_id: appId,
+      wm_class: window.wm_class ?? undefined,
+      title: window.title ?? undefined,
+    };
+  });
+
+const focused = z.object({
+  diagnostics: z.tuple([]),
+  window: z.union([macFocusedWindow, linuxFocusedWindow]),
 });
 
 function label(value?: string) {
@@ -78,7 +132,7 @@ function changed(a?: DesktopPreviewWindow, b?: DesktopPreviewWindow) {
 // captures either publish a snapshot (even across sibling windows) or leave files.
 async function focusedWindow(home: string, signal: AbortSignal): Promise<unknown> {
   const { stdout } = await run(join(home, ".local/bin/sky-cua-client"), ["focused-window"], {
-    env: { HOME: home, TMPDIR: tmpdir(), PATH: "/usr/bin:/bin:/usr/sbin:/sbin" },
+    env: skyCuaClientEnv(home),
     cwd: "/",
     signal,
     timeout: timeoutMs,
