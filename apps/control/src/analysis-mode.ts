@@ -14,6 +14,7 @@ import {
   type AnalysisSessionStateSnapshot,
   type FlightRecorderReader,
   type TurnCausalInspector,
+  type ContextAtTurnInspector,
   type LiveVideoInspector,
   type SubagentsInspector,
   type UsageCostInspector,
@@ -31,6 +32,7 @@ export type AnalysisModeTurnDeps = {
   turnLedger?: TurnCausalInspector;
   spatialTrace?: Pick<SpatialTraceRing, "query">;
   liveVideoInspector?: LiveVideoInspector;
+  contextLedger?: ContextAtTurnInspector;
   subagents?: SubagentsInspector;
   usage?: UsageCostInspector;
   workGraph?: WorkGraphInspector;
@@ -274,6 +276,7 @@ export class AnalysisModeCoordinator {
           turnLedger: deps.turnLedger,
           spatialTrace: deps.spatialTrace,
           liveVideoInspector: deps.liveVideoInspector,
+          contextLedger: deps.contextLedger,
           subagents: deps.subagents,
           usage: deps.usage,
           workGraph: deps.workGraph,
