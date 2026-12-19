@@ -870,6 +870,49 @@ describe("Inbound callback edge cases: ambiguous switchboard, unrelated caller, 
 });
 
 describe("Owner mid-call & post-disconnect resume (chat, decision card, owner phone callback)", () => {
+  test("a pending card cannot cancel or restart a completed errand", async () => {
+    const control = new FakePhoneLineControl();
+    const orch = new OutboundErrandOrchestrator({
+      getPhoneLineSettings: () => makeSettings(),
+      phoneLineControl: control,
+      schedulerIntervalMs: 0,
+    });
+    cleanups.push(() => orch.close());
+    const errandId = "already-done";
+    orch.store.createErrand({
+      errandId,
+      originatingSessionId: "owner",
+      venueName: "Repair shop",
+      normalizedPhone: REPAIR_SHOP_NUMBER,
+      goal: "Repair bike",
+      state: "confirmed",
+      createdAt: new Date().toISOString(),
+    });
+    const card = orch.store.createDecisionCard({
+      errandId,
+      sessionId: "owner",
+      title: "Quote",
+      question: "Proceed?",
+      lockScreenPrompt: "Review",
+      urgency: "normal",
+      options: [{ id: "no", label: "No", kind: "no" }],
+      allowFreeText: false,
+    });
+    expect(
+      (
+        await orch.answerDecisionCard({
+          cardId: card.cardId,
+          revision: card.revision,
+          singleUseNonce: card.singleUseNonce,
+          selectedOptionId: "no",
+          clientRequestId: "old",
+        })
+      ).status,
+    ).toBe("stale");
+    expect(orch.getErrand(errandId)?.state).toBe("confirmed");
+    expect(control.placeCalls).toEqual([]);
+  });
+
   test("mid-call owner chat reply injects live context; post-disconnect decision card reply resumes with check-status-first guard and rejects duplicate/stale replies harmlessly", async () => {
     const vault = await createIsolatedVault("# Now\n\n## Needs review\n\n## Waiting\n");
     const control = new FakePhoneLineControl();

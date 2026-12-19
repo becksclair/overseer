@@ -878,6 +878,13 @@ export class PhoneErrandStore {
           errandId,
         );
 
+      if (["confirmed", "cancelled", "failed", "declined"].includes(merged.state)) {
+        this.#database
+          .query(
+            "UPDATE phone_decision_cards SET state = 'superseded' WHERE errand_id = ? AND state = 'pending'",
+          )
+          .run(errandId);
+      }
       return merged;
     });
   }
