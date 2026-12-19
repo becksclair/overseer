@@ -149,6 +149,11 @@ import {
   type LiveVideoViewState,
 } from "./live-video-transport.ts";
 import {
+  createRendererDisplayMediaSwitcher,
+  displayMediaSourceKindLabel,
+  formatScreenShareBadge,
+} from "./display-media-picker.ts";
+import {
   bindComputerUseButton,
   createComputerUseController,
   parseComputerUseStateMessage,
@@ -1731,14 +1736,191 @@ const screenShareToggle = element<HTMLButtonElement>("#screen-share-toggle");
 const screenSharePanel = element<HTMLElement>("#screen-share-panel");
 const screenSharePreview = element<HTMLVideoElement>("#screen-share-preview");
 const screenShareTitle = element<HTMLElement>("#screen-share-title");
+const screenShareSource = element<HTMLElement>("#screen-share-source");
+const screenShareSwitch = element<HTMLButtonElement>("#screen-share-switch");
 const screenShareStop = element<HTMLButtonElement>("#screen-share-stop");
 const screenShareNotice = element<HTMLElement>("#screen-share-notice");
 const screenShareLive = element<HTMLElement>("#screen-share-live");
+const screenSharePickerDialog = element<HTMLDialogElement>("#screen-share-picker-dialog");
+const screenSharePickerStatus = element<HTMLElement>("#screen-share-picker-status");
+const screenSharePickerList = element<HTMLElement>("#screen-share-picker-list");
+const screenSharePickerCancel = element<HTMLButtonElement>("#screen-share-picker-cancel");
+const screenSharePickerConfirm = element<HTMLButtonElement>("#screen-share-picker-confirm");
 const SCREEN_SHARE_NOTICE_MS = 8_000;
 let screenShareNoticeTimer: ReturnType<typeof setTimeout> | undefined;
 let shownScreenShareNotice: string | undefined;
 let lastScreenShareAnnouncement = "";
 let attachedCameraTrack: MediaStreamTrack | undefined;
+let pendingChosenScreenSourceName: string | null = null;
+let screenShareSwitching = false;
+
+function renderScreenSharePickerOptions(
+  sources: ReadonlyArray<{ id: string; name: string; kind: "screen" | "window" }>,
+  activeSourceId: string | null,
+) {
+  screenSharePickerList.replaceChildren();
+  const screens = sources.filter((source) => source.kind === "screen");
+  const windows = sources.filter((source) => source.kind === "window");
+  const groups = [
+    { label: "Screens", items: screens },
+    { label: "Windows", items: windows },
+  ].filter((group) => group.items.length > 0);
+
+  for (const group of groups) {
+    const groupElement = document.createElement("div");
+    groupElement.className = "screen-share-picker__group";
+    groupElement.setAttribute("role", "group");
+    groupElement.setAttribute("aria-label", group.label);
+
+    const heading = document.createElement("span");
+    heading.className = "screen-share-picker__group-label";
+    heading.setAttribute("aria-hidden", "true");
+    heading.textContent = group.label;
+    groupElement.append(heading);
+
+    for (const source of group.items) {
+      const item = document.createElement("button");
+      item.type = "button";
+      item.className = "screen-share-picker__option";
+      item.setAttribute("role", "option");
+      item.setAttribute("aria-selected", "false");
+      item.dataset.sourceId = source.id;
+      item.dataset.sourceKind = source.kind;
+
+      const name = document.createElement("span");
+      name.className = "screen-share-picker__name";
+      name.textContent = source.name;
+
+      const badge = document.createElement("span");
+      badge.className = "screen-share-picker__badge";
+      badge.textContent =
+        source.id === activeSourceId
+          ? `${displayMediaSourceKindLabel(source.kind)} · Current`
+          : displayMediaSourceKindLabel(source.kind);
+
+      item.append(name, badge);
+      item.addEventListener("click", () => {
+        screenSharePicker.select(source.id);
+      });
+      item.addEventListener("dblclick", () => {
+        screenSharePicker.select(source.id);
+        screenSharePicker.confirm();
+      });
+      groupElement.append(item);
+    }
+    screenSharePickerList.append(groupElement);
+  }
+  screenSharePickerList.hidden = sources.length === 0;
+}
+
+const screenSharePicker = createRendererDisplayMediaSwitcher({
+  view: {
+    show(sources, activeSourceId) {
+      renderScreenSharePickerOptions(sources, activeSourceId);
+      screenSharePickerConfirm.disabled = true;
+      screenSharePickerStatus.textContent = "Choose a display or window to share.";
+      screenSharePickerDialog.returnValue = "";
+      if (screenSharePickerDialog.open) screenSharePickerDialog.close();
+      screenSharePickerDialog.showModal();
+      screenSharePickerCancel.focus();
+    },
+    renderSelection(selectedId, selected) {
+      for (const item of screenSharePickerList.querySelectorAll<HTMLButtonElement>(
+        ".screen-share-picker__option",
+      )) {
+        item.setAttribute("aria-selected", String(item.dataset.sourceId === selectedId));
+      }
+      screenSharePickerConfirm.disabled = !selected;
+      screenSharePickerStatus.textContent = selected
+        ? `Selected ${displayMediaSourceKindLabel(selected.kind).toLowerCase()}: ${selected.name}.`
+        : "Choose a display or window to share.";
+    },
+    close() {
+      screenSharePickerList.replaceChildren();
+      screenSharePickerList.hidden = true;
+      screenSharePickerStatus.textContent = "";
+      screenSharePickerConfirm.disabled = true;
+      if (screenSharePickerDialog.open) screenSharePickerDialog.close();
+    },
+  },
+  onConfirmSource: async (source) => {
+    if (screenShareSwitching) return;
+    screenShareSwitching = true;
+    screenShareSwitch.disabled = true;
+    try {
+      const selected = await window.overseer.screenShare.selectSource({ sourceId: source.id });
+      if (!selected.ok) {
+        showScreenShareNotice(selected.reason);
+        return;
+      }
+      pendingChosenScreenSourceName = selected.source.name;
+      await liveVideo.switchScreenShare();
+    } finally {
+      screenShareSwitching = false;
+      renderLiveVideo();
+    }
+  },
+  onCancel: () => {
+    void window.overseer.screenShare?.cancelSwitch().catch(() => {});
+  },
+});
+
+async function openScreenShareSwitcher() {
+  if (screenShareSwitching || screenSharePicker.isOpen()) return;
+  if (!window.overseer.screenShare) {
+    showScreenShareNotice("Source switching is not available in this desktop host.");
+    return;
+  }
+  screenShareSwitch.disabled = true;
+  try {
+    const listed = await window.overseer.screenShare.listSources();
+    if (!listed.available || listed.sources.length === 0) {
+      showScreenShareNotice(listed.reason ?? "No shareable screens or windows were found.");
+      return;
+    }
+    screenSharePicker.open(listed.sources, listed.activeSourceId);
+  } catch {
+    showScreenShareNotice("Could not list available screens and windows.");
+  } finally {
+    renderLiveVideo();
+  }
+}
+
+screenSharePickerList.addEventListener("keydown", (event) => {
+  const options = [
+    ...screenSharePickerList.querySelectorAll<HTMLButtonElement>(".screen-share-picker__option"),
+  ];
+  if (!options.length) return;
+  const active = document.activeElement;
+  const index = active instanceof HTMLButtonElement ? options.indexOf(active) : -1;
+  if (event.key === "ArrowDown") {
+    event.preventDefault();
+    options[(index + 1) % options.length]!.focus();
+  } else if (event.key === "ArrowUp") {
+    event.preventDefault();
+    options[(index - 1 + options.length) % options.length]!.focus();
+  } else if (event.key === "Home") {
+    event.preventDefault();
+    options[0]!.focus();
+  } else if (event.key === "End") {
+    event.preventDefault();
+    options.at(-1)!.focus();
+  }
+});
+
+screenSharePickerDialog.addEventListener("cancel", (event) => {
+  event.preventDefault();
+  screenSharePicker.cancel();
+});
+screenSharePickerDialog.addEventListener("close", () => {
+  if (!screenSharePickerDialog.open) screenSharePicker.cancel();
+});
+screenSharePickerCancel.addEventListener("click", () => {
+  screenSharePicker.cancel();
+});
+screenSharePickerConfirm.addEventListener("click", () => {
+  screenSharePicker.confirm();
+});
 
 function showScreenShareNotice(text: string | undefined) {
   if (text === shownScreenShareNotice) return;
@@ -1764,26 +1946,26 @@ function renderLiveVideo(state: LiveVideoViewState = liveVideo.state()) {
     identity !== undefined &&
     activity !== "standby" &&
     (state.canSendVideo || analysisSwapQueue.isSwapping());
+  const badge = formatScreenShareBadge(phase, state.screenShareSourceName, { visible, canStart });
+
+  if (phase === "off" && screenSharePicker.isOpen()) {
+    screenSharePicker.cancel();
+  }
+
   screenShareToggle.hidden = !visible;
   screenShareToggle.disabled = !visible || (phase === "off" && !canStart);
   screenShareToggle.setAttribute("aria-pressed", String(pressed));
-  screenShareToggle.setAttribute(
-    "aria-label",
-    phase === "on"
-      ? "Share screen: On"
-      : phase === "starting"
-        ? "Share screen: Starting"
-        : "Share screen: Off",
-  );
-  screenShareToggle.title = pressed
-    ? "Stop sharing screen"
-    : !canStart && visible
-      ? "Live video is not available on this call"
-      : "Share screen (view only)";
+  screenShareToggle.setAttribute("aria-label", badge.toggleAriaLabel);
+  screenShareToggle.title = badge.toggleTitle;
   screenShareToggle.dataset.state = phase;
   screenSharePanel.hidden = phase === "off";
   screenSharePanel.dataset.state = phase;
-  screenShareTitle.textContent = phase === "on" ? "Sharing screen" : "Starting screen share…";
+  screenSharePanel.setAttribute("aria-label", badge.panelAriaLabel);
+  screenShareTitle.textContent = badge.panelTitle;
+  screenShareSource.textContent = badge.sourceLabel ?? "";
+  screenShareSource.title = badge.sourceLabel ?? "";
+  screenShareSource.hidden = !badge.sourceLabel;
+  screenShareSwitch.disabled = phase !== "on" || screenShareSwitching;
 
   const previewStream =
     phase !== "off" && state.screenShareStream instanceof MediaStream
@@ -1804,11 +1986,25 @@ function renderLiveVideo(state: LiveVideoViewState = liveVideo.state()) {
 }
 
 const liveVideo = createLiveVideoTransport({
+  consumeChosenScreenSourceName: () => {
+    const chosen = pendingChosenScreenSourceName;
+    pendingChosenScreenSourceName = null;
+    return chosen;
+  },
   onStopCamera: () => camera.stop("user"),
   onStateChange: (state) => {
     renderLiveVideo(state);
     liveVideoStats.onStateChange(state);
   },
+});
+
+window.overseer.screenShare?.onSourceGranted((source) => {
+  pendingChosenScreenSourceName = source.name;
+  liveVideo.setScreenShareSourceName(source.name);
+});
+window.overseer.screenShare?.onStopRequested(({ reason }) => {
+  screenSharePicker.cancel();
+  void liveVideo.stopScreenShare(reason === "window-closed" ? "window-closed" : "ended");
 });
 
 const liveVideoStats = createLiveVideoStatsPublisher({
@@ -1845,14 +2041,20 @@ new MutationObserver(() => {
 screenShareToggle.addEventListener("click", () => {
   void liveVideo.toggleScreenShare().catch(showError);
 });
+screenShareSwitch.addEventListener("click", () => {
+  void openScreenShareSwitcher().catch(showError);
+});
 screenShareStop.addEventListener("click", () => {
   void liveVideo.stopScreenShare("user").catch(showError);
 });
-window.addEventListener("pagehide", () => {
+const stopLiveVideoForUnload = () => {
+  screenSharePicker.cancel();
   attachedCameraTrack = undefined;
   liveVideoStats.stop();
   void liveVideo.reset();
-});
+};
+window.addEventListener("beforeunload", stopLiveVideoForUnload);
+window.addEventListener("pagehide", stopLiveVideoForUnload);
 
 const ownerFace = bindOwnerFaceEnrollment({
   badge: element<HTMLElement>("#owner-face-badge"),
@@ -4317,7 +4519,8 @@ async function submitComposer(instruction: string, attachmentIds: string[]) {
     activeTaskId ||
     contactDialog.open ||
     driveDialog.open ||
-    lookDialog.open
+    lookDialog.open ||
+    screenSharePickerDialog.open
   )
     return;
 

@@ -116,9 +116,74 @@ export interface DisplayMediaRequestLike {
   readonly userGesture?: boolean;
 }
 
+export type DisplayMediaSourceKind = "screen" | "window";
+
 export interface DisplayMediaSourceLike {
   readonly id: string;
   readonly name: string;
+  readonly display_id?: string;
+}
+
+export interface DisplayMediaPickerSource {
+  readonly id: string;
+  readonly name: string;
+  readonly kind: DisplayMediaSourceKind;
+  readonly displayId?: string;
+}
+
+export interface DisplayMediaSourcePreference {
+  readonly sourceId: string;
+  readonly displayId?: string;
+  readonly kind: DisplayMediaSourceKind;
+  readonly name?: string;
+}
+
+export function displayMediaSourceKind(id: string): DisplayMediaSourceKind {
+  return id.startsWith("screen:") ? "screen" : "window";
+}
+
+function normalizedDisplayId(value: string | undefined): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+/**
+ * Converts a single Electron `desktopCapturer` source into a normalized descriptor for UI display
+ * and preference persistence.
+ */
+export function toDisplayMediaPickerSource(
+  source: DisplayMediaSourceLike,
+): DisplayMediaPickerSource {
+  const kind = displayMediaSourceKind(source.id);
+  const trimmed = typeof source.name === "string" ? source.name.trim() : "";
+  const displayId = normalizedDisplayId(source.display_id);
+  return {
+    id: source.id,
+    name: trimmed || (kind === "screen" ? "Screen" : "Window"),
+    kind,
+    ...(displayId ? { displayId } : {}),
+  };
+}
+
+/**
+ * Normalizes Electron `desktopCapturer` sources for the optional in-app switcher:
+ * deduplicates by ID, trims empty names to a sensible kind label, and lists screens before windows.
+ */
+export function normalizeDisplayMediaPickerSources(
+  sources: readonly DisplayMediaSourceLike[],
+): DisplayMediaPickerSource[] {
+  const seen = new Set<string>();
+  const screens: DisplayMediaPickerSource[] = [];
+  const windows: DisplayMediaPickerSource[] = [];
+  for (const source of sources) {
+    if (typeof source.id !== "string" || !source.id || seen.has(source.id)) continue;
+    seen.add(source.id);
+    const normalized = toDisplayMediaPickerSource(source);
+    if (normalized.kind === "screen") screens.push(normalized);
+    else windows.push(normalized);
+  }
+  return [...screens, ...windows];
 }
 
 export interface DisplayMediaStreamsGrant {
@@ -137,24 +202,140 @@ export interface DisplayMediaSessionLike {
   ) => void;
 }
 
-export interface DesktopDisplayMediaHandlerOptions {
-  getMainFrame: () => DisplayMediaFrameLike | null | undefined;
-  expectedRendererUrl?: string;
-  getSources?: (options: {
-    types: Array<"screen" | "window">;
-  }) => Promise<readonly DisplayMediaSourceLike[]>;
+export interface DisplayMediaResolutionResult {
+  readonly source: DisplayMediaSourceLike;
+  readonly explicitSwitch: boolean;
 }
 
 /**
- * Builds the Electron `setDisplayMediaRequestHandler` fallback callback fenced strictly to the
- * desktop window's main frame and renderer URL. Always grants view-only video (never audio).
+ * Deterministically selects the intended display-capture source from a fresh `desktopCapturer`
+ * list:
+ * 1. Explicit one-shot switch target (from the optional "Switch source" picker) — must match a
+ *    fresh source ID or fail closed (`null`).
+ * 2. Remembered user preference (matched by exact `sourceId`, or by `displayId` for displays),
+ *    falling through if the remembered display/window is no longer present.
+ * 3. Display currently in focus (cursor display `display_id`), screen sources only.
+ * 4. Primary display (`display_id`), screen sources only.
+ * 5. Sole screen source when only one screen exists and lacks `display_id`.
+ * Never falls back to an arbitrary window `sources[0]` or an unmatched multi-display `sources[0]`.
+ */
+export function resolveIntendedDisplayMediaSource(
+  sources: readonly DisplayMediaSourceLike[],
+  options: {
+    requestedSourceId?: string | null;
+    preferredSource?: DisplayMediaSourcePreference | null;
+    focusedDisplayId?: string | null;
+    primaryDisplayId?: string | null;
+  } = {},
+): DisplayMediaResolutionResult | null {
+  const sourceById = new Map<string, DisplayMediaSourceLike>();
+  const screenSources: DisplayMediaSourceLike[] = [];
+  for (const source of sources) {
+    if (typeof source.id !== "string" || !source.id || sourceById.has(source.id)) continue;
+    sourceById.set(source.id, source);
+    if (displayMediaSourceKind(source.id) === "screen") {
+      screenSources.push(source);
+    }
+  }
+  if (sourceById.size === 0) return null;
+
+  // 1. Explicit switch request: strictly validate against fresh sources (fail closed if spoofed/stale).
+  if (options.requestedSourceId !== undefined && options.requestedSourceId !== null) {
+    const requested =
+      typeof options.requestedSourceId === "string" && options.requestedSourceId.length > 0
+        ? sourceById.get(options.requestedSourceId)
+        : undefined;
+    return requested ? { source: requested, explicitSwitch: true } : null;
+  }
+
+  // 2. Remembered user preference when still present in fresh sources.
+  const preferred = options.preferredSource;
+  if (preferred) {
+    const exactPreferred = sourceById.get(preferred.sourceId);
+    if (exactPreferred) {
+      return { source: exactPreferred, explicitSwitch: false };
+    }
+    const preferredDisplayId = normalizedDisplayId(preferred.displayId);
+    if (preferred.kind === "screen" && preferredDisplayId) {
+      const displayMatch = screenSources.find(
+        (candidate) => normalizedDisplayId(candidate.display_id) === preferredDisplayId,
+      );
+      if (displayMatch) {
+        return { source: displayMatch, explicitSwitch: false };
+      }
+    }
+  }
+
+  // No screen sources available: refuse safely rather than silently sharing an arbitrary window.
+  if (screenSources.length === 0) return null;
+
+  // 3. Display currently in focus (cursor display).
+  const focusedId = normalizedDisplayId(options.focusedDisplayId ?? undefined);
+  if (focusedId) {
+    const focusedMatch = screenSources.find(
+      (candidate) => normalizedDisplayId(candidate.display_id) === focusedId,
+    );
+    if (focusedMatch) {
+      return { source: focusedMatch, explicitSwitch: false };
+    }
+  }
+
+  // 4. Primary display fallback.
+  const primaryId = normalizedDisplayId(options.primaryDisplayId ?? undefined);
+  if (primaryId) {
+    const primaryMatch = screenSources.find(
+      (candidate) => normalizedDisplayId(candidate.display_id) === primaryId,
+    );
+    if (primaryMatch) {
+      return { source: primaryMatch, explicitSwitch: false };
+    }
+  }
+
+  // 5. Sole screen source when only one display exists (e.g. single-monitor Linux without display_id).
+  if (screenSources.length === 1) {
+    return { source: screenSources[0]!, explicitSwitch: false };
+  }
+
+  return null;
+}
+
+export interface DesktopDisplayMediaHandlerOptions {
+  getMainFrame: () => DisplayMediaFrameLike | null | undefined;
+  expectedRendererUrl?: string;
+  isWindowDestroyed?: () => boolean;
+  getSources?: (options: {
+    types: Array<"screen" | "window">;
+  }) => Promise<readonly DisplayMediaSourceLike[]>;
+  /** Consumes an explicit one-shot source ID selected from the optional "Switch source" picker. */
+  consumeRequestedSourceId?: () => string | null | undefined;
+  /** Reads the user's remembered preferred display/window for one-step ambient sharing. */
+  getPreferredSource?: () => DisplayMediaSourcePreference | null | undefined;
+  /** Returns `String(screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).id)`. */
+  getFocusedDisplayId?: () => string | null | undefined;
+  /** Returns `String(screen.getPrimaryDisplay().id)`. */
+  getPrimaryDisplayId?: () => string | null | undefined;
+  /** Invoked when a source is validated and granted (for active-source UI + preference persistence). */
+  onSourceGranted?: (
+    source: DisplayMediaPickerSource,
+    details: { explicitSwitch: boolean },
+  ) => void;
+}
+
+/**
+ * Builds the Electron `setDisplayMediaRequestHandler` callback fenced strictly to the desktop
+ * window's main frame and renderer URL. Resolves one-step ambient sharing deterministically to the
+ * remembered preference, focused display, or primary display (never arbitrary `sources[0]`), and
+ * always grants view-only video (never audio).
  */
 export function createDesktopDisplayMediaHandler(options: DesktopDisplayMediaHandlerOptions) {
   return (
     request: DisplayMediaRequestLike,
     callback: (streams: DisplayMediaStreamsGrant) => void,
   ): void => {
+    let settled = false;
     const respond = (streams: DisplayMediaStreamsGrant) => {
+      if (settled) return;
+      settled = true;
       try {
         callback(streams);
       } catch {
@@ -162,16 +343,22 @@ export function createDesktopDisplayMediaHandler(options: DesktopDisplayMediaHan
       }
     };
 
-    const mainFrame = options.getMainFrame();
+    const isAuthorizedFrame = (
+      frame: DisplayMediaFrameLike | null,
+    ): frame is DisplayMediaFrameLike => {
+      if (options.isWindowDestroyed?.() === true) return false;
+      const mainFrame = options.getMainFrame();
+      return Boolean(
+        frame &&
+        mainFrame &&
+        frame === mainFrame &&
+        frame.isDestroyed?.() !== true &&
+        isDesktopRendererUrl(frame.url, options.expectedRendererUrl),
+      );
+    };
+
     const frame = request.frame;
-    if (
-      !frame ||
-      !mainFrame ||
-      frame !== mainFrame ||
-      frame.isDestroyed?.() === true ||
-      !isDesktopRendererUrl(frame.url, options.expectedRendererUrl) ||
-      request.videoRequested === false
-    ) {
+    if (!isAuthorizedFrame(frame) || request.videoRequested === false) {
       respond({});
       return;
     }
@@ -181,20 +368,38 @@ export function createDesktopDisplayMediaHandler(options: DesktopDisplayMediaHan
       return;
     }
 
+    const requestedSourceId = options.consumeRequestedSourceId?.();
+    const preferredSource = options.getPreferredSource?.();
+
     void options
       .getSources({ types: ["screen", "window"] })
       .then((sources) => {
-        if (frame.isDestroyed?.() === true || options.getMainFrame() !== frame) {
+        if (!isAuthorizedFrame(frame) || sources.length === 0) {
           respond({});
           return;
         }
-        const chosen = sources.find((source) => source.id.startsWith("screen:")) ?? sources[0];
-        if (!chosen) {
+        const resolved = resolveIntendedDisplayMediaSource(sources, {
+          requestedSourceId,
+          preferredSource,
+          focusedDisplayId: options.getFocusedDisplayId?.(),
+          primaryDisplayId: options.getPrimaryDisplayId?.(),
+        });
+        if (!resolved) {
           respond({});
           return;
+        }
+        if (!isAuthorizedFrame(frame)) {
+          respond({});
+          return;
+        }
+        const pickerSource = toDisplayMediaPickerSource(resolved.source);
+        try {
+          options.onSourceGranted?.(pickerSource, { explicitSwitch: resolved.explicitSwitch });
+        } catch {
+          // Observer failure must not prevent granting the validated video stream.
         }
         // View-only screen share: omit audio unconditionally (never loopback audio).
-        respond({ video: chosen });
+        respond({ video: resolved.source });
       })
       .catch(() => {
         respond({});
@@ -203,8 +408,9 @@ export function createDesktopDisplayMediaHandler(options: DesktopDisplayMediaHan
 }
 
 /**
- * Installs `setDisplayMediaRequestHandler(..., { useSystemPicker: true })` when supported by the
- * Electron session, degrading gracefully in mocks or runtimes without display-media support.
+ * Installs `setDisplayMediaRequestHandler(handler)` without forcing `{ useSystemPicker: true }`
+ * so one-step ambient sharing resolves deterministically to the user's intended display without an
+ * interrupting OS prompt on every toggle, while degrading gracefully in runtimes without the hook.
  */
 export function installDesktopDisplayMediaHandler(
   targetSession: DisplayMediaSessionLike | null | undefined,
@@ -212,7 +418,7 @@ export function installDesktopDisplayMediaHandler(
 ): boolean {
   if (typeof targetSession?.setDisplayMediaRequestHandler !== "function") return false;
   const handler = createDesktopDisplayMediaHandler(options);
-  targetSession.setDisplayMediaRequestHandler(handler, { useSystemPicker: true });
+  targetSession.setDisplayMediaRequestHandler(handler);
   return true;
 }
 

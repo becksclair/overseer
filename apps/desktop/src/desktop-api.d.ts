@@ -104,6 +104,17 @@ interface Window {
       end(cameraId: string): Promise<void>;
       onStopped(listener: (stopped: { cameraId: string; reason: string }) => void): () => void;
     };
+    screenShare: {
+      listSources(): Promise<import("./display-media-picker.ts").ScreenShareListSourcesResult>;
+      selectSource(
+        payload: import("./display-media-picker.ts").ScreenShareSelectSourcePayload,
+      ): Promise<import("./display-media-picker.ts").ScreenShareSelectSourceResult>;
+      cancelSwitch(): Promise<boolean>;
+      onSourceGranted(
+        listener: (source: import("./desktop-host-policy.ts").DisplayMediaPickerSource) => void,
+      ): () => void;
+      onStopRequested(listener: (payload: { reason: string }) => void): () => void;
+    };
     service: { health(): Promise<{ online: boolean }> };
     bubble: {
       enter(epoch: number): Promise<Availability>;

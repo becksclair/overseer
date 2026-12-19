@@ -98,6 +98,28 @@ if (regionOverlay) {
         return () => ipcRenderer.removeListener("camera-stopped", handler);
       },
     },
+    screenShare: {
+      listSources: () => ipcRenderer.invoke("screen-share-list-sources"),
+      selectSource: (payload: import("./display-media-picker.ts").ScreenShareSelectSourcePayload) =>
+        ipcRenderer.invoke("screen-share-select-source", payload),
+      cancelSwitch: () => ipcRenderer.invoke("screen-share-cancel-switch"),
+      onSourceGranted: (
+        listener: (source: import("./desktop-host-policy.ts").DisplayMediaPickerSource) => void,
+      ) => {
+        const handler = (
+          _event: Electron.IpcRendererEvent,
+          source: import("./desktop-host-policy.ts").DisplayMediaPickerSource,
+        ) => listener(source);
+        ipcRenderer.on("screen-share-source-granted", handler);
+        return () => ipcRenderer.removeListener("screen-share-source-granted", handler);
+      },
+      onStopRequested: (listener: (payload: { reason: string }) => void) => {
+        const handler = (_event: Electron.IpcRendererEvent, payload: { reason: string }) =>
+          listener(payload);
+        ipcRenderer.on("screen-share-stop", handler);
+        return () => ipcRenderer.removeListener("screen-share-stop", handler);
+      },
+    },
     service: {
       health: () => ipcRenderer.invoke("service-health"),
     },

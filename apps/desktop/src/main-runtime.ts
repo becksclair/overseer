@@ -10,6 +10,7 @@ import {
   nativeTheme,
   powerMonitor,
   protocol,
+  screen,
   session,
   shell,
   systemPreferences,
@@ -52,6 +53,12 @@ import {
   permitsDesktopMedia,
   requireDaemonGemini,
 } from "./desktop-host-policy.ts";
+import { createMainDisplayMediaCoordinator } from "./display-media-picker.ts";
+import {
+  clearScreenSharePreference,
+  readScreenSharePreference,
+  writeScreenSharePreference,
+} from "./screen-share-preference.ts";
 import {
   installVoiceBubble,
   type BubbleSnapshotState,
@@ -910,10 +917,84 @@ function createWindow() {
       ),
     ),
   );
+  const displayMediaCoordinator = createMainDisplayMediaCoordinator({
+    isWindowDestroyed: () => window.isDestroyed() || window.webContents.isDestroyed(),
+    getSources: (opts) => desktopCapturer.getSources(opts),
+    readPreference: () => readScreenSharePreference(daemonDirectory),
+    writePreference: (preference) => writeScreenSharePreference(daemonDirectory, preference),
+    clearPreference: () => clearScreenSharePreference(daemonDirectory),
+    notifySourceGranted: (source) => window.webContents.send("screen-share-source-granted", source),
+  });
+  const stopScreenShareForWindow = (reason: "window-closed" | "system") => {
+    displayMediaCoordinator.clearActiveSource();
+    if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
+      try {
+        window.webContents.send("screen-share-stop", { reason });
+      } catch {
+        // Renderer may already be tearing down.
+      }
+    }
+  };
+  window.webContents.ipc.handle("screen-share-list-sources", (event) =>
+    fromDesktopPage(event)
+      ? displayMediaCoordinator.listSources()
+      : {
+          available: false,
+          sources: [],
+          activeSourceId: null,
+          preferredSource: null,
+          reason: "Screen share source list must come from the desktop window.",
+        },
+  );
+  window.webContents.ipc.handle("screen-share-select-source", (event, payload) =>
+    fromDesktopPage(event)
+      ? displayMediaCoordinator.selectSource(payload)
+      : { ok: false, reason: "Screen share selection must come from the desktop window." },
+  );
+  window.webContents.ipc.handle("screen-share-cancel-switch", (event) => {
+    if (!fromDesktopPage(event)) return false;
+    displayMediaCoordinator.cancelPendingSwitch();
+    return true;
+  });
+  window.on("close", (event) => {
+    if (event.defaultPrevented) {
+      displayMediaCoordinator.cancelPendingSwitch();
+      return;
+    }
+    stopScreenShareForWindow("window-closed");
+  });
+  window.on("hide", () => {
+    displayMediaCoordinator.cancelPendingSwitch();
+  });
+  const stopScreenShareOnQuit = () => stopScreenShareForWindow("window-closed");
+  app.on("before-quit", stopScreenShareOnQuit);
+  window.once("closed", () => {
+    app.off("before-quit", stopScreenShareOnQuit);
+    displayMediaCoordinator.clearActiveSource();
+  });
   installDesktopDisplayMediaHandler(session.defaultSession, {
     getMainFrame: () => (window.isDestroyed() ? null : window.webContents.mainFrame),
     expectedRendererUrl: rendererPage,
+    isWindowDestroyed: () => window.isDestroyed() || window.webContents.isDestroyed(),
     getSources: (opts) => desktopCapturer.getSources(opts),
+    consumeRequestedSourceId: () => displayMediaCoordinator.consumeRequestedSourceId(),
+    getPreferredSource: () => displayMediaCoordinator.getPreferredSource(),
+    getFocusedDisplayId: () => {
+      try {
+        return String(screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).id);
+      } catch {
+        return undefined;
+      }
+    },
+    getPrimaryDisplayId: () => {
+      try {
+        return String(screen.getPrimaryDisplay().id);
+      } catch {
+        return undefined;
+      }
+    },
+    onSourceGranted: (source, details) =>
+      displayMediaCoordinator.recordSourceGranted(source, details),
   });
   let bubbleController: VoiceBubbleController | undefined;
   let snapshotClearTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1295,16 +1376,22 @@ function createWindow() {
           reason: "Live phone-call take over is only available from the desktop window.",
         },
   );
-  // A reload or navigation leaves the old page's camera behind unless it is ended here.
+  // A reload or navigation leaves the old page's camera or screen share behind unless ended here.
   window.webContents.on("did-start-navigation", (navigation) => {
-    if (navigation.isMainFrame && !navigation.isSameDocument) void cameraHost.stop("window-closed");
+    if (navigation.isMainFrame && !navigation.isSameDocument) {
+      void cameraHost.stop("window-closed");
+      displayMediaCoordinator.clearActiveSource();
+    }
   });
-  const stopCameraForSleep = () => void cameraHost.stop("system");
-  powerMonitor.on("suspend", stopCameraForSleep);
-  powerMonitor.on("lock-screen", stopCameraForSleep);
+  const stopMediaForSleep = () => {
+    void cameraHost.stop("system");
+    stopScreenShareForWindow("system");
+  };
+  powerMonitor.on("suspend", stopMediaForSleep);
+  powerMonitor.on("lock-screen", stopMediaForSleep);
   window.once("closed", () => {
-    powerMonitor.off("suspend", stopCameraForSleep);
-    powerMonitor.off("lock-screen", stopCameraForSleep);
+    powerMonitor.off("suspend", stopMediaForSleep);
+    powerMonitor.off("lock-screen", stopMediaForSleep);
     cameraByWindow.delete(ownerWebContentsId);
   });
   bubbleController = installVoiceBubble({
@@ -1319,12 +1406,14 @@ function createWindow() {
     onBubbleExit: resetWindowSnapshotUi,
     onOwnerDestroyed: () => {
       if (snapshotClearTimer) clearTimeout(snapshotClearTimer);
+      displayMediaCoordinator.clearActiveSource();
       void cameraHost.stop("window-closed");
       closeGemini(ownerWebContentsId);
       closeControl(ownerWebContentsId);
     },
     onOwnerRendererGone: () => {
       if (snapshotClearTimer) clearTimeout(snapshotClearTimer);
+      displayMediaCoordinator.clearActiveSource();
       void cameraHost.stop("window-closed");
       closeGemini(ownerWebContentsId);
       closeControl(ownerWebContentsId);

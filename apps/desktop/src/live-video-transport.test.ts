@@ -323,6 +323,8 @@ describe("zero-restart camera toggle and screen share switching", () => {
     expect(transport.state()).toMatchObject({
       source: "screen",
       screenSharePhase: "on",
+      screenShareSourceName: "Entire Screen",
+      announcement: "Sharing Entire Screen",
       trackAttached: true,
     });
 
@@ -335,6 +337,7 @@ describe("zero-restart camera toggle and screen share switching", () => {
       source: "camera",
       screenSharePhase: "off",
       screenShareStream: null,
+      screenShareSourceName: null,
       trackAttached: true,
     });
 
@@ -352,6 +355,7 @@ describe("zero-restart camera toggle and screen share switching", () => {
       source: "none",
       screenSharePhase: "off",
       screenShareStream: null,
+      screenShareSourceName: null,
       trackAttached: false,
       notice: "Screen sharing stopped.",
     });
@@ -427,6 +431,75 @@ describe("zero-restart camera toggle and screen share switching", () => {
     expect(outcome).toEqual({ started: false, reason: "cancelled" });
     expect(lateTrack.stopCalls).toBe(1);
     expect(transport.state().source).toBe("none");
+  });
+
+  test("prefers granted source name over raw track label, switches live sources seamlessly on one sender, and stops cleanly on window-closed", async () => {
+    const peer = new FakeVideoPeer();
+    let chosenName: string | null = null;
+    const screenTrack1 = new FakeVideoTrack("screen-raw-1", "screen:1:0");
+    const screenTrack2 = new FakeVideoTrack("screen-raw-2", "window:10:0");
+    let nextStream: FakeVideoStream | Error = new FakeVideoStream(screenTrack1);
+    const transport = createLiveVideoTransport({
+      getCapabilities: () => ({ codecs: SAMPLE_CODECS }),
+      consumeChosenScreenSourceName: () => {
+        const current = chosenName;
+        chosenName = null;
+        return current;
+      },
+      getDisplayMedia: async () => {
+        if (nextStream instanceof Error) throw nextStream;
+        return nextStream;
+      },
+    });
+    const prepared = transport.preparePeer(peer);
+    const transceiver = prepared.transceiver as FakeVideoTransceiver;
+    transceiver.currentDirection = "sendonly";
+    await transport.bindPeer(peer, prepared);
+
+    // 1. One-step ambient start with raw track label updated via setScreenShareSourceName.
+    expect(await transport.startScreenShare()).toEqual({ started: true });
+    transport.setScreenShareSourceName("Built-in Retina Display");
+    expect(transceiver.sender.track).toBe(screenTrack1);
+    expect(transport.state()).toMatchObject({
+      source: "screen",
+      screenSharePhase: "on",
+      screenShareSourceName: "Built-in Retina Display",
+      announcement: "Sharing Built-in Retina Display",
+    });
+
+    // 2. Failed switch leaves the active screen share running untouched.
+    nextStream = Object.assign(new Error("cancelled"), { name: "AbortError" });
+    expect(await transport.switchScreenShare()).toEqual({
+      switched: false,
+      reason: "Screen sharing was cancelled.",
+    });
+    expect(transceiver.sender.track).toBe(screenTrack1);
+    expect(screenTrack1.stopCalls).toBe(0);
+    expect(transport.state().screenSharePhase).toBe("on");
+    expect(transport.state().screenShareSourceName).toBe("Built-in Retina Display");
+
+    // 3. Successful switch replaces the track on the same sender and stops the old track cleanly.
+    chosenName = "Editor — main.ts";
+    nextStream = new FakeVideoStream(screenTrack2);
+    expect(await transport.switchScreenShare()).toEqual({ switched: true });
+    expect(transceiver.sender.track).toBe(screenTrack2);
+    expect(screenTrack1.stopCalls).toBe(1);
+    expect(transport.state()).toMatchObject({
+      source: "screen",
+      screenSharePhase: "on",
+      screenShareSourceName: "Editor — main.ts",
+      announcement: "Sharing Editor — main.ts",
+    });
+
+    // 4. Window close immediately stops the active screen share track.
+    await transport.stopScreenShare("window-closed");
+    expect(screenTrack2.stopCalls).toBe(1);
+    expect(transport.state()).toMatchObject({
+      source: "none",
+      screenSharePhase: "off",
+      screenShareStream: null,
+      screenShareSourceName: null,
+    });
   });
 });
 
@@ -645,6 +718,7 @@ function makeViewState(
     source,
     screenSharePhase: source === "screen" ? "on" : "off",
     screenShareStream: null,
+    screenShareSourceName: source === "screen" ? "Display 1" : null,
     canSendVideo: true,
     h264Preferred: true,
     currentDirection: "sendonly",
