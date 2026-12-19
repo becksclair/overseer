@@ -15,9 +15,10 @@ export function noteLive({ type, voiceSessionId, ...detail }: LiveDiagnostic): v
 export function noteBrain({ type, threadId, commandId, ...detail }: BrainDiagnostic): void {
   const session = /^(?!routine:|ephemeral:)(.+)\/\d+$/u.exec(threadId)?.[1];
   const isAnalysisThread = threadId.startsWith("ephemeral:analysis-");
-  const { toolCalls, text, ...rest } = detail as {
+  const { toolCalls, text, background, ...rest } = detail as {
     toolCalls?: { id: string; name: string; arguments: unknown }[];
     text?: unknown;
+    background?: unknown;
     [key: string]: unknown;
   };
   note(type, {
@@ -26,9 +27,13 @@ export function noteBrain({ type, threadId, commandId, ...detail }: BrainDiagnos
     ...(!session && { thread: threadId }),
     ...(isAnalysisThread && { analysis: true }),
     ...rest,
-    // Ephemeral Analysis Brain readouts may quote RAM-only affect telemetry; never write their prose to disk logs.
+    // Ephemeral Analysis Brain prompts, snapshots, and readouts may carry RAM-only affect telemetry; never write them to disk logs.
     ...(text !== undefined &&
       (isAnalysisThread ? { textLength: typeof text === "string" ? text.length : 0 } : { text })),
+    ...(background !== undefined &&
+      (isAnalysisThread
+        ? { backgroundLength: typeof background === "string" ? background.length : 0 }
+        : { background })),
     ...(toolCalls && {
       toolCalls: toolCalls.map(({ id, name, arguments: args }) => ({
         id,

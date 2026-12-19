@@ -210,13 +210,32 @@ describe("AnalysisModeCoordinator", () => {
       text: "Sad 0.94 detected with cueText keep voice gentle.",
     } as Parameters<typeof noteBrain>[0]);
 
-    // Disk sink receives length metadata only, never raw readout text.
+    noteBrain({
+      type: "brain.action",
+      threadId: "ephemeral:analysis-sess-privacy-1",
+      commandId: "analysis-1-2",
+      kind: "prompt",
+      text: "Why did you soften your voice?",
+      background:
+        '<<<snapshot\n{"recentAffect":{"entries":[{"perceivedState":{"sad":0.94},"cueText":"keep voice gentle"}]}}\nsnapshot>>>',
+    } as Parameters<typeof noteBrain>[0]);
+
+    // Disk sink receives length metadata only, never raw readout text or pre-hydrated snapshot background.
     const rawEvent = recorded.find((e) => e.type === "model.end");
     expect(rawEvent).toBeDefined();
     expect(rawEvent!.fields.analysis).toBe(true);
     expect(rawEvent!.fields.text).toBeUndefined();
     expect(rawEvent!.fields.textLength).toBe(49);
     expect(JSON.stringify(rawEvent!.fields)).not.toContain("Sad 0.94");
+
+    const actionEvent = recorded.find((e) => e.type === "brain.action");
+    expect(actionEvent).toBeDefined();
+    expect(actionEvent!.fields.analysis).toBe(true);
+    expect(actionEvent!.fields.text).toBeUndefined();
+    expect(actionEvent!.fields.background).toBeUndefined();
+    expect(actionEvent!.fields.backgroundLength).toBeGreaterThan(0);
+    expect(JSON.stringify(actionEvent!.fields)).not.toContain("perceivedState");
+    expect(JSON.stringify(actionEvent!.fields)).not.toContain("keep voice gentle");
 
     // FlightRecorder skips ephemeral Analysis Brain events so queries don't loop back into telemetry.
     expect(recorder.query("sess-privacy").events).toHaveLength(0);
