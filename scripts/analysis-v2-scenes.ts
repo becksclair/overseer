@@ -339,8 +339,35 @@ export function validateAnalysisV2Report(
     checks.push({ id, step, status: outcome, evidence, detail });
   };
   const index = (id: string) => scene.steps.findIndex((step) => step.id === id);
+  const taskResults = new Set(
+    events?.filter((event) => event.type === "TaskCompleted").map((event) => event.payload.summary),
+  );
+  const operatorRows =
+    events
+      ?.filter(
+        (event) =>
+          event.type === "AssistantTurnFinal" &&
+          textOf(event.payload.turnId).startsWith("chatcmpl-") &&
+          taskResults.has(event.payload.text),
+      )
+      .map((event) => event.payload.text) ?? [];
   const speech = scene.steps.map((step, i) => {
-    const displayed = assistantText(turns[i], scene.persona.displayName);
+    const turn = turns[i];
+    const displayed = assistantText(
+      step.kind === "ordinary-delegation" && turn
+        ? {
+            ...turn,
+            heard: turn.heard.filter((row) => {
+              if (row.label !== scene.persona.displayName) return true;
+              const at = operatorRows.indexOf(row.text);
+              if (at < 0) return true;
+              operatorRows.splice(at, 1);
+              return false;
+            }),
+          }
+        : turn,
+      scene.persona.displayName,
+    );
     const output = textOf(asRecord(asArray(report.turns)[i])?.outputTranscript).trim();
     if (kindIsAnalysis(step.kind) || (step.kind === "restored-recall" && scene.variant === "plain"))
       return output;

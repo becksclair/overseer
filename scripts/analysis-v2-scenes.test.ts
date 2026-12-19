@@ -567,6 +567,21 @@ describe("evidence reader", () => {
     expect(statusOf(report, scene, "restored.unrelated")).toBe("failed");
   });
 
+  test("a displayed task result is not a spoken response, even when labelled Kate", () => {
+    const scene = sceneById("en-forget");
+    const report = syntheticReport(scene);
+    const text = "Only in the operator result.";
+    (report.turns as { heard: TimelineEntry[] }[])[0]!.heard.unshift({ label: "Kate", text });
+    const payload = { turnId: "chatcmpl-id", text };
+    (report.events as unknown[]).unshift(
+      { type: "AssistantTurnFinal", payload },
+      { type: "TaskCompleted", payload: { summary: text } },
+    );
+    expect(statusOf(report, scene, "audio.transcript")).toBe("passed");
+    payload.turnId = "voice:session:assistant:4";
+    expect(statusOf(report, scene, "audio.transcript")).toBe("unverifiable");
+  });
+
   test("displayed answers are cross-checked against the output transcript stream", () => {
     const scene = sceneById("en-plain");
     const withDeltas = validateAnalysisV2Report(scene, syntheticReport(scene));
