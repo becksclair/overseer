@@ -29,7 +29,7 @@ bun run release:linux:deb -- \
 
 `--arch` accepts `x64` (default, producing `amd64`) or `arm64`. The package installs the bundle under `/opt/overseer`, links `/usr/bin/overseer`, and installs the icon at `/usr/share/icons/hicolor/512x512/apps/com.heliasar.overseer.png` and the desktop entry at `/usr/share/applications/com.heliasar.overseer.desktop`. Install it with `sudo apt install ./dist/linux/overseer_10.23.0_amd64.deb` (or `sudo dpkg -i ...`).
 
-The packer uses `dpkg-deb --build --root-owner-group` when it is available. On hosts without `dpkg-deb` (such as Arch Linux), it falls back to standard `tar` plus `ar rcs` to write the same `debian-binary`, `control.tar.gz`, and `data.tar.gz` archive layout.
+The packer uses `dpkg-deb --build --root-owner-group` when it is available. On hosts without `dpkg-deb` (such as Arch Linux), it falls back to standard `tar` (`--numeric-owner --owner=0 --group=0`) plus `ar rc` to write the same `debian-binary`, `control.tar.gz`, and `data.tar.gz` archive layout.
 
 ## Arch Linux `PKGBUILD`
 

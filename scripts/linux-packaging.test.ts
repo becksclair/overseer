@@ -16,6 +16,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   buildLinuxDebPackage,
+  parseCliArgs,
   refreshLinuxDesktopIntegration,
   renderArchPkgbuild,
 } from "./linux-packaging.ts";
@@ -222,6 +223,13 @@ describe("buildLinuxDebPackage", () => {
       });
       const extractDir = join(root, "extracted");
       await extractDeb(outputPath, extractDir);
+      for (const archive of ["control.tar.gz", "data.tar.gz"]) {
+        const listing = run("tar", ["-tvzf", join(extractDir, "ar", archive), "--numeric-owner"]);
+        expect(listing.status).toBe(0);
+        for (const line of listing.stdout.trim().split("\n")) {
+          expect(line).toMatch(/\s0\/0\s/u);
+        }
+      }
       const control = await readFile(join(extractDir, "control/control"), "utf8");
       expect(control).toContain("Architecture: arm64\n");
       expect(control).toContain("Maintainer: Builder <builder@example.invalid>\n");
@@ -342,5 +350,15 @@ describe("renderArchPkgbuild", () => {
         arch: "x86_64'\narch=('evil')" as "x64",
       }),
     ).toThrow("arch must be x64 or arm64");
+  });
+});
+
+describe("parseCliArgs", () => {
+  test("rejects missing values, unknown flags, and conflicting modes", () => {
+    expect(() => parseCliArgs([])).toThrow("Choose --deb or --pkgbuild");
+    expect(() => parseCliArgs(["--deb", "--pkgbuild"])).toThrow("not both");
+    expect(() => parseCliArgs(["--deb", "--output"])).toThrow("requires a value");
+    expect(() => parseCliArgs(["--deb", "--output", "--version"])).toThrow("requires a value");
+    expect(() => parseCliArgs(["--deb", "--bogus"])).toThrow("Unknown argument");
   });
 });

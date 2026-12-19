@@ -249,15 +249,23 @@ async function proveWindowSelection() {
   await page.waitForFunction(() => !document.querySelector("#look-dialog").open);
   await page.waitForFunction(() => {
     const field = document.querySelector("#task-input");
+    const sendButton = document.querySelector("#send-task");
     const thinking = document.querySelector(".chat-thinking-label");
     return (
       field instanceof HTMLTextAreaElement &&
       !field.disabled &&
-      field.value === "" &&
+      sendButton instanceof HTMLElement &&
+      sendButton.hidden &&
       thinking?.textContent === "Thinking"
     );
   });
-  const sent = await submissions();
+  let sent = [];
+  const deadline = Date.now() + 5_000;
+  while (Date.now() < deadline) {
+    sent = await submissions();
+    if (sent.length > 0) break;
+    await new Promise((done) => setTimeout(done, 25));
+  }
   assert.equal(sent.length, 1);
   assert.equal(sent[0].ingestionPolicy, "exclude");
   assert.deepEqual(sent[0].payload.windowLookup, {

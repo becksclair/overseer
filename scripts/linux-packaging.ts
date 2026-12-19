@@ -6,7 +6,7 @@
  *   bun run scripts/linux-packaging.ts --deb --app-dir dist/linux/Overseer --version X.Y.Z --output overseer_X.Y.Z_amd64.deb [--arch x64|arm64]
  *   bun run scripts/linux-packaging.ts --pkgbuild --version X.Y.Z --sha256 <64-hex> --url <https-url> [--arch x64|arm64] [--output PKGBUILD]
  */
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
   chmod,
   copyFile,
@@ -150,11 +150,25 @@ function renderDesktopEntry(): string {
   ].join("\n");
 }
 
-function defaultCommandRunner(command: string[], timeoutMs: number): boolean {
+function defaultCommandRunner(command: string[], timeoutMs: number): Promise<boolean> {
   const [program, ...args] = command;
-  if (!program) return false;
-  const result = spawnSync(program, args, { stdio: "ignore", timeout: timeoutMs });
-  return !result.error && result.status === 0;
+  if (!program) return Promise.resolve(false);
+  return new Promise((resolvePromise) => {
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolvePromise(ok);
+    };
+    const child = spawn(program, args, { stdio: "ignore" });
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      finish(false);
+    }, timeoutMs);
+    child.once("error", () => finish(false));
+    child.once("close", (code, signal) => finish(signal === null && code === 0));
+  });
 }
 
 export async function refreshLinuxDesktopIntegration({
@@ -229,9 +243,28 @@ async function packDebWithTarAndAr(
   const dataArchive = join(packDir, "data.tar.gz");
   await writeFile(debianBinary, "2.0\n", { mode: 0o644 });
   await chmod(debianBinary, 0o644);
-  runCommandOrThrow("tar", ["-czf", controlArchive, "-C", join(rootfs, "DEBIAN"), "."]);
-  runCommandOrThrow("tar", ["--exclude=./DEBIAN", "-czf", dataArchive, "-C", rootfs, "."]);
-  runCommandOrThrow("ar", ["rcs", outputPath, "debian-binary", "control.tar.gz", "data.tar.gz"], {
+  runCommandOrThrow("tar", [
+    "--numeric-owner",
+    "--owner=0",
+    "--group=0",
+    "-czf",
+    controlArchive,
+    "-C",
+    join(rootfs, "DEBIAN"),
+    ".",
+  ]);
+  runCommandOrThrow("tar", [
+    "--numeric-owner",
+    "--owner=0",
+    "--group=0",
+    "--exclude=./DEBIAN",
+    "-czf",
+    dataArchive,
+    "-C",
+    rootfs,
+    ".",
+  ]);
+  runCommandOrThrow("ar", ["rc", outputPath, "debian-binary", "control.tar.gz", "data.tar.gz"], {
     cwd: packDir,
   });
 }
@@ -316,7 +349,8 @@ export async function buildLinuxDebPackage({
 
     const installedSizeKb = Math.max(1, Math.ceil((await directorySizeBytes(rootfs)) / 1024));
     const debianDir = join(rootfs, "DEBIAN");
-    await mkdir(debianDir, { recursive: true });
+    await mkdir(debianDir, { recursive: true, mode: 0o755 });
+    await chmod(debianDir, 0o755);
     const controlPath = join(debianDir, "control");
     await writeFile(
       controlPath,
@@ -407,7 +441,7 @@ export function renderArchPkgbuild({
   ].join("\n");
 }
 
-function parseCliArgs(args: string[]) {
+export function parseCliArgs(args: string[]) {
   let mode: "deb" | "pkgbuild" | undefined;
   let appDir: string | undefined;
   let version: string | undefined;
@@ -465,8 +499,10 @@ async function runCli(args: string[]): Promise<void> {
       sourceUrl: parsed.sourceUrl,
       ...(parsed.arch ? { arch: parsed.arch as LinuxArch } : {}),
     });
-    await writeFile(resolve(output), pkgbuild, { mode: 0o644 });
-    console.log(`Wrote ${resolve(output)}`);
+    const outputPath = resolve(output);
+    await mkdir(dirname(outputPath), { recursive: true });
+    await writeFile(outputPath, pkgbuild, { mode: 0o644 });
+    console.log(`Wrote ${outputPath}`);
   }
 }
 
