@@ -104,6 +104,7 @@ export interface LiveVideoStatsInput {
   sessionId: string;
   providerSessionId?: string;
   connectionEpoch?: number;
+  swapGeneration?: number;
   activeSource: VideoSenderSource;
   cameraId?: string;
   stats: LiveVideoStatsSample | null;
@@ -165,6 +166,7 @@ export interface VideoSenderLegState {
   standby: boolean;
   paused: boolean;
   connectionEpoch?: number;
+  swapGeneration?: number;
   watchInstructions?: string;
   recentVisualContext?: string;
   preSwapSnapshot?: AnalysisSwapVisualSnapshot;
@@ -384,6 +386,7 @@ interface InternalVideoSenderLeg {
   lastReportedAtMs?: number;
   lastProgressAtMs?: number;
   connectionEpoch?: number;
+  swapGeneration?: number;
   /** Timestamp up to which outbound active video seconds have already been metered. */
   meterCursorMs?: number;
   /** Cumulative monotonic local estimated outbound video seconds for this leg. */
@@ -399,6 +402,8 @@ interface SessionVisualContext {
   paused: boolean;
   swapInProgress: boolean;
   connectionEpoch?: number;
+  swapGeneration?: number;
+  pendingSwapGeneration?: number;
   watchInstructions?: string;
   recentVisualContext?: string;
   preSwapSnapshot?: AnalysisSwapVisualSnapshot;
@@ -726,6 +731,21 @@ export class CameraSessions {
       );
     }
 
+    // Validate swapGeneration BEFORE mutating any context or RTP state.
+    if (
+      input.swapGeneration !== undefined &&
+      (typeof input.swapGeneration !== "number" ||
+        !Number.isInteger(input.swapGeneration) ||
+        input.swapGeneration < 0)
+    ) {
+      const existing = this.#getActiveLeg(sessionId);
+      return this.#snapshotLeg(
+        sessionId,
+        existing ?? createEmptyLeg(sessionId, undefined, now),
+        now,
+      );
+    }
+
     // Validate finite counters BEFORE mutating connectionEpoch, active leg, or RTP state so a
     // malformed packet from a newer epoch cannot wipe sender progress.
     if (
@@ -750,6 +770,40 @@ export class CameraSessions {
       input.connectionEpoch !== undefined &&
       ctx.connectionEpoch !== undefined &&
       input.connectionEpoch > ctx.connectionEpoch;
+
+    // Same-epoch Analysis swap fencing: drop delayed pre-swap packets arriving after a swap
+    // completed or while a swap is in flight without mutating counters, source, or metering.
+    if (!epochAdvanced && input.swapGeneration !== undefined) {
+      const currentSwapGen = ctx.swapGeneration ?? 0;
+      if (ctx.swapGeneration !== undefined && input.swapGeneration < ctx.swapGeneration) {
+        const existing = this.#getActiveLeg(sessionId);
+        return this.#snapshotLeg(
+          sessionId,
+          existing ?? createEmptyLeg(sessionId, undefined, now),
+          now,
+        );
+      }
+      if (
+        ctx.swapInProgress &&
+        (input.swapGeneration <= currentSwapGen ||
+          (ctx.pendingSwapGeneration !== undefined &&
+            input.swapGeneration < ctx.pendingSwapGeneration))
+      ) {
+        const existing = this.#getActiveLeg(sessionId);
+        return this.#snapshotLeg(
+          sessionId,
+          existing ?? createEmptyLeg(sessionId, undefined, now),
+          now,
+        );
+      }
+    }
+
+    const swapGenerationAdvanced =
+      !epochAdvanced &&
+      input.swapGeneration !== undefined &&
+      ctx.swapGeneration !== undefined &&
+      input.swapGeneration > ctx.swapGeneration;
+
     const incomingReportedAt =
       input.stats &&
       typeof input.stats.reportedAtMs === "number" &&
@@ -757,9 +811,9 @@ export class CameraSessions {
         ? Math.round(input.stats.reportedAtMs)
         : undefined;
 
-    // Ignore out-of-order stats packets on the same provider leg & connection epoch regardless of
-    // activeSource, so a delayed camera report arriving after a switch to screen cannot revert it.
-    if (!epochAdvanced && incomingReportedAt !== undefined) {
+    // Ignore out-of-order stats packets on the same provider leg, connection epoch & swap generation
+    // regardless of activeSource, so a delayed camera report arriving after a switch to screen cannot revert it.
+    if (!epochAdvanced && !swapGenerationAdvanced && incomingReportedAt !== undefined) {
       const currentLeg = this.#getActiveLeg(sessionId);
       const sameProviderLeg =
         currentLeg !== undefined &&
@@ -778,15 +832,26 @@ export class CameraSessions {
     if (input.connectionEpoch !== undefined) {
       ctx.connectionEpoch = input.connectionEpoch;
     }
+    if (epochAdvanced) {
+      ctx.swapGeneration = input.swapGeneration ?? 0;
+      ctx.pendingSwapGeneration = undefined;
+      ctx.swapInProgress = false;
+    } else if (input.swapGeneration !== undefined) {
+      ctx.swapGeneration = Math.max(ctx.swapGeneration ?? 0, input.swapGeneration);
+    }
 
     const leg = this.#selectOrSwitchLeg(sessionId, resolvedProviderId, now, false);
 
-    if (epochAdvanced) {
+    if (epochAdvanced || swapGenerationAdvanced) {
       this.#accrueLeg(leg, ctx, now, true);
       this.#resetLegRtpCounters(leg);
-      leg.connectionEpoch = input.connectionEpoch;
-    } else if (input.connectionEpoch !== undefined) {
-      leg.connectionEpoch = input.connectionEpoch;
+      if (input.connectionEpoch !== undefined) leg.connectionEpoch = input.connectionEpoch;
+      if (ctx.swapGeneration !== undefined) leg.swapGeneration = ctx.swapGeneration;
+    } else {
+      if (input.connectionEpoch !== undefined) leg.connectionEpoch = input.connectionEpoch;
+      if (input.swapGeneration !== undefined) {
+        leg.swapGeneration = Math.max(leg.swapGeneration ?? 0, input.swapGeneration);
+      }
     }
 
     if (input.activeSource === "none" || !input.stats) {
@@ -955,6 +1020,30 @@ export class CameraSessions {
     ctx.recentVisualContext = trimmed ? trimmed : undefined;
   }
 
+  /** Monotonically updates the session's active Analysis swap generation fence. */
+  setSwapGeneration(sessionId: string, swapGeneration: number): void {
+    if (!Number.isInteger(swapGeneration) || swapGeneration < 0) return;
+    const ctx = this.#ensureContext(sessionId);
+    ctx.swapGeneration = Math.max(ctx.swapGeneration ?? 0, swapGeneration);
+    const leg = this.#getActiveLeg(sessionId);
+    if (leg) leg.swapGeneration = Math.max(leg.swapGeneration ?? 0, ctx.swapGeneration);
+  }
+
+  /** Whether an Analysis Mode leg swap is currently in progress for `sessionId`. */
+  isAnalysisSwapInProgress(sessionId: string): boolean {
+    return this.#sessionContext.get(sessionId)?.swapInProgress === true;
+  }
+
+  /** Cancels an uncommitted Analysis swap (e.g. rollback to previous peer) and resumes metering. */
+  cancelAnalysisSwap(sessionId: string): void {
+    const ctx = this.#sessionContext.get(sessionId);
+    if (!ctx || !ctx.swapInProgress) return;
+    ctx.paused = false;
+    ctx.swapInProgress = false;
+    ctx.pendingSwapGeneration = undefined;
+    ctx.preSwapSnapshot = undefined;
+  }
+
   /**
    * Captures a pre-swap visual snapshot (`source`, watch instructions, recent visual context,
    * outbound RTP counters, local RAM buffer counts) and pauses outgoing leg metering before an
@@ -962,7 +1051,12 @@ export class CameraSessions {
    */
   beginAnalysisSwap(
     sessionId: string,
-    options: { watchInstructions?: string; recentVisualContext?: string; reason?: string } = {},
+    options: {
+      watchInstructions?: string;
+      recentVisualContext?: string;
+      reason?: string;
+      swapGeneration?: number;
+    } = {},
   ): AnalysisSwapVisualSnapshot {
     const now = this.#now();
     const ctx = this.#ensureContext(sessionId);
@@ -980,6 +1074,16 @@ export class CameraSessions {
       leg.meterCursorMs = undefined;
     }
 
+    if (ctx.swapGeneration === undefined) {
+      ctx.swapGeneration = leg?.swapGeneration ?? 0;
+    }
+    if (
+      options.swapGeneration !== undefined &&
+      Number.isInteger(options.swapGeneration) &&
+      options.swapGeneration >= 0
+    ) {
+      ctx.pendingSwapGeneration = Math.max(ctx.pendingSwapGeneration ?? 0, options.swapGeneration);
+    }
     ctx.paused = true;
     ctx.swapInProgress = true;
 
@@ -1029,7 +1133,11 @@ export class CameraSessions {
   completeAnalysisSwap(
     sessionId: string,
     newProviderSessionId: string,
-    options: { watchInstructions?: string; recentVisualContext?: string } = {},
+    options: {
+      watchInstructions?: string;
+      recentVisualContext?: string;
+      swapGeneration?: number;
+    } = {},
   ): VideoSenderLegState | undefined {
     const normalized = newProviderSessionId.trim();
     if (!normalized) return undefined;
@@ -1050,9 +1158,23 @@ export class CameraSessions {
     }
 
     const activeSwapSnapshot = ctx.swapInProgress ? ctx.preSwapSnapshot : undefined;
+    const explicitSwapGen =
+      options.swapGeneration !== undefined &&
+      Number.isInteger(options.swapGeneration) &&
+      options.swapGeneration >= 0
+        ? options.swapGeneration
+        : undefined;
+    const nextSwapGeneration =
+      explicitSwapGen !== undefined
+        ? Math.max(ctx.swapGeneration ?? 0, ctx.pendingSwapGeneration ?? 0, explicitSwapGen)
+        : ctx.pendingSwapGeneration !== undefined
+          ? Math.max(ctx.swapGeneration ?? 0, ctx.pendingSwapGeneration)
+          : (ctx.swapGeneration ?? previousLeg?.swapGeneration ?? 0) + 1;
     ctx.standby = false;
     ctx.paused = false;
     ctx.swapInProgress = false;
+    ctx.swapGeneration = nextSwapGeneration;
+    ctx.pendingSwapGeneration = undefined;
     ctx.preSwapSnapshot = undefined;
     this.#retiredProviderIds.get(sessionId)?.delete(normalized);
 
@@ -1069,6 +1191,7 @@ export class CameraSessions {
     nextLeg.source = preservedSource;
     nextLeg.cameraId = preservedCameraId;
     nextLeg.connectionEpoch = preservedEpoch;
+    nextLeg.swapGeneration = nextSwapGeneration;
     nextLeg.preSwapSnapshot = activeSwapSnapshot;
     return this.#snapshotLeg(sessionId, nextLeg, now);
   }
@@ -1080,7 +1203,12 @@ export class CameraSessions {
   swapProviderLeg(
     sessionId: string,
     newProviderSessionId: string,
-    options: { watchInstructions?: string; recentVisualContext?: string; reason?: string } = {},
+    options: {
+      watchInstructions?: string;
+      recentVisualContext?: string;
+      reason?: string;
+      swapGeneration?: number;
+    } = {},
   ): VideoSenderLegState | undefined {
     const normalized = newProviderSessionId.trim();
     if (!normalized) return undefined;
@@ -1472,10 +1600,12 @@ export class CameraSessions {
     ctx.standby = false;
     ctx.paused = false;
     ctx.swapInProgress = false;
+    ctx.pendingSwapGeneration = undefined;
     this.#retiredProviderIds.get(sessionId)?.delete(normalized);
 
     const activeKey = this.#activeLegKey.get(sessionId);
     if (activeKey === normalized) {
+      ctx.preSwapSnapshot = undefined;
       return;
     }
 
@@ -2159,6 +2289,11 @@ export class CameraSessions {
       standby: ctx?.standby ?? false,
       paused: ctx?.paused ?? false,
       ...(leg.connectionEpoch !== undefined ? { connectionEpoch: leg.connectionEpoch } : {}),
+      ...(leg.swapGeneration !== undefined
+        ? { swapGeneration: leg.swapGeneration }
+        : ctx?.swapGeneration !== undefined
+          ? { swapGeneration: ctx.swapGeneration }
+          : {}),
       ...(ctx?.watchInstructions ? { watchInstructions: ctx.watchInstructions } : {}),
       ...(ctx?.recentVisualContext ? { recentVisualContext: ctx.recentVisualContext } : {}),
       ...(preSwapSnapshot ? { preSwapSnapshot } : {}),

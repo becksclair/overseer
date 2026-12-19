@@ -1823,4 +1823,203 @@ describe("CameraSessions ($0-idle ring, unified sender state, metering, swap con
     cameras.closeAll();
     cameras2.closeAll();
   });
+
+  test("same-epoch swapGeneration fencing drops delayed old-leg stats during and after Analysis swap with zero double-bill or counter corruption", () => {
+    let clock = 0;
+    let activeProvider = "ps-1";
+    const usageUpdates: CameraVideoUsageUpdate[] = [];
+    const cameras = new CameraSessions({
+      note: () => true,
+      now: () => clock,
+      providerSessionId: () => activeProvider,
+      videoMeterFlushMs: 5_000,
+      onVideoSeconds: (update) => usageUpdates.push(update),
+    });
+
+    // Leg 1 (ps-1, connectionEpoch 1, swapGeneration 0): 10s of active screen-only video (camera OFF).
+    expect(cameras.isOn("call-1")).toBe(false);
+    clock = 0;
+    cameras.recordLiveVideoStats({
+      sessionId: "call-1",
+      providerSessionId: "ps-1",
+      connectionEpoch: 1,
+      swapGeneration: 0,
+      activeSource: "screen",
+      stats: {
+        bytesSent: 50_000,
+        framesEncoded: 10,
+        framesSent: 10,
+        fps: 10,
+        codec: "video/H264",
+        currentDirection: "sendonly",
+        reportedAtMs: 0,
+      },
+    });
+    expect(cameras.isOn("call-1")).toBe(false);
+    expect(cameras.isVideoTransmitting("call-1")).toBe(true);
+
+    clock = 10_000;
+    cameras.recordLiveVideoStats({
+      sessionId: "call-1",
+      providerSessionId: "ps-1",
+      connectionEpoch: 1,
+      swapGeneration: 0,
+      activeSource: "screen",
+      stats: {
+        bytesSent: 300_000,
+        framesEncoded: 100,
+        framesSent: 100,
+        fps: 10,
+        codec: "video/H264",
+        currentDirection: "sendonly",
+        reportedAtMs: 10_000,
+      },
+    });
+    expect(cameras.videoActiveSeconds("call-1", "ps-1")).toBeCloseTo(10, 3);
+
+    // Begin Analysis swap on same connectionEpoch (1) targeting swapGeneration 1.
+    clock = 12_000;
+    cameras.beginAnalysisSwap("call-1", { reason: "analysis-enter", swapGeneration: 1 });
+    expect(cameras.isAnalysisSwapInProgress("call-1")).toBe(true);
+
+    // Delayed pre-swap sample (swapGeneration 0) arriving while swapInProgress MUST be dropped.
+    clock = 13_000;
+    const droppedDuringSwap = cameras.recordLiveVideoStats({
+      sessionId: "call-1",
+      providerSessionId: "ps-1",
+      connectionEpoch: 1,
+      swapGeneration: 0,
+      activeSource: "camera",
+      stats: {
+        bytesSent: 350_000,
+        framesEncoded: 120,
+        framesSent: 120,
+        fps: 10,
+        codec: "video/H264",
+        currentDirection: "sendonly",
+        reportedAtMs: 13_000,
+      },
+    });
+    expect(droppedDuringSwap.source).toBe("screen");
+    expect(droppedDuringSwap.bytesSent).toBe(300_000);
+    expect(cameras.videoActiveSeconds("call-1", "ps-1")).toBeCloseTo(12, 3);
+
+    // Complete swap onto ps-2 at swapGeneration 1.
+    clock = 14_000;
+    activeProvider = "ps-2";
+    const postSwap = cameras.completeAnalysisSwap("call-1", "ps-2", { swapGeneration: 1 });
+    expect(postSwap?.swapGeneration).toBe(1);
+    expect(postSwap?.source).toBe("screen");
+    expect(postSwap?.bytesSent).toBe(0);
+
+    // Fresh lower post-swap counters arrive on ps-2 (swapGeneration 1).
+    clock = 15_000;
+    cameras.recordLiveVideoStats({
+      sessionId: "call-1",
+      providerSessionId: "ps-2",
+      connectionEpoch: 1,
+      swapGeneration: 1,
+      activeSource: "screen",
+      stats: {
+        bytesSent: 20_000,
+        framesEncoded: 5,
+        framesSent: 5,
+        fps: 10,
+        codec: "video/H264",
+        currentDirection: "sendonly",
+        reportedAtMs: 15_000,
+      },
+    });
+    clock = 20_000;
+    cameras.recordLiveVideoStats({
+      sessionId: "call-1",
+      providerSessionId: "ps-2",
+      connectionEpoch: 1,
+      swapGeneration: 1,
+      activeSource: "screen",
+      stats: {
+        bytesSent: 120_000,
+        framesEncoded: 55,
+        framesSent: 55,
+        fps: 10,
+        codec: "video/H264",
+        currentDirection: "sendonly",
+        reportedAtMs: 20_000,
+      },
+    });
+    expect(cameras.videoActiveSeconds("call-1", "ps-2")).toBeCloseTo(5, 3);
+
+    // Delayed old-leg packet (swapGeneration 0, high counters, camera source, even with newer timestamp
+    // and no providerSessionId override!) arrives AFTER same-epoch swap -> MUST be dropped cleanly!
+    clock = 22_000;
+    const afterDelayedOld = cameras.recordLiveVideoStats({
+      sessionId: "call-1",
+      connectionEpoch: 1,
+      swapGeneration: 0,
+      activeSource: "camera",
+      stats: {
+        bytesSent: 999_999,
+        framesEncoded: 500,
+        framesSent: 500,
+        fps: 15,
+        codec: "video/H264",
+        currentDirection: "sendonly",
+        reportedAtMs: 22_000,
+      },
+    });
+    expect(afterDelayedOld.source).toBe("screen");
+    expect(afterDelayedOld.bytesSent).toBe(120_000);
+    expect(afterDelayedOld.framesSent).toBe(55);
+    expect(afterDelayedOld.swapGeneration).toBe(1);
+    // Zero double-billing on ps-1 or ps-2.
+    expect(cameras.videoActiveSeconds("call-1", "ps-1")).toBeCloseTo(12, 3);
+    expect(cameras.videoActiveSeconds("call-1", "ps-2")).toBeCloseTo(7, 3);
+
+    // Client-ahead swapGeneration advance (1 -> 2) on same epoch resets counters cleanly with zero double-bill.
+    clock = 25_000;
+    const clientAhead = cameras.recordLiveVideoStats({
+      sessionId: "call-1",
+      connectionEpoch: 1,
+      swapGeneration: 2,
+      activeSource: "camera",
+      stats: {
+        bytesSent: 15_000,
+        framesEncoded: 4,
+        framesSent: 4,
+        fps: 10,
+        codec: "video/H264",
+        currentDirection: "sendonly",
+        reportedAtMs: 25_000,
+      },
+    });
+    expect(clientAhead.swapGeneration).toBe(2);
+    expect(clientAhead.source).toBe("camera");
+    expect(clientAhead.bytesSent).toBe(15_000);
+
+    // Reconnect on a newer connectionEpoch (2) resets swapGeneration back to 0 cleanly.
+    clock = 28_000;
+    const reconnected = cameras.recordLiveVideoStats({
+      sessionId: "call-1",
+      connectionEpoch: 2,
+      swapGeneration: 0,
+      activeSource: "screen",
+      stats: {
+        bytesSent: 8_000,
+        framesEncoded: 2,
+        framesSent: 2,
+        fps: 10,
+        codec: "video/H264",
+        currentDirection: "sendonly",
+        reportedAtMs: 28_000,
+      },
+    });
+    expect(reconnected.connectionEpoch).toBe(2);
+    expect(reconnected.swapGeneration).toBe(0);
+    expect(reconnected.source).toBe("screen");
+    expect(reconnected.bytesSent).toBe(8_000);
+    expect(usageUpdates.some((u) => u.providerSessionId === "ps-1")).toBe(true);
+    expect(usageUpdates.some((u) => u.providerSessionId === "ps-2")).toBe(true);
+
+    cameras.closeSession("call-1");
+  });
 });

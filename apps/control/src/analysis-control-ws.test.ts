@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { createControlService } from "./service.ts";
+import { CameraSessions, type CameraVideoUsageUpdate } from "./camera-sessions.ts";
+import { createControlService, type LiveVideoStatsReport } from "./service.ts";
 
 const closers: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -528,5 +529,324 @@ describe("Control WebSocket client.live_video.stats fencing, schema, and lifecyc
       activeSource: "none",
       outboundWebRtc: null,
     });
+  });
+
+  test("wires client.live_video.stats end-to-end into CameraSessions -> onVideoSeconds for camera & screen-only calls and fences same-epoch swapGeneration", async () => {
+    let clock = 1_000;
+    const activeProviderBySession = new Map<string, string>([
+      ["sess-cam-e2e", "ps-cam-1"],
+      ["sess-screen-e2e", "ps-screen-1"],
+    ]);
+    const usageUpdates: CameraVideoUsageUpdate[] = [];
+    const forwardedReports: LiveVideoStatsReport[] = [];
+
+    const cameras = new CameraSessions({
+      note: () => true,
+      now: () => clock,
+      providerSessionId: (sid) => activeProviderBySession.get(sid),
+      videoMeterFlushMs: 5_000,
+      onVideoSeconds: (update) => usageUpdates.push(update),
+    });
+
+    const service = createControlService({
+      port: 0,
+      authenticate: (request) =>
+        request.headers.get("authorization") === "Bearer admin-token" ? { kind: "admin" } : false,
+      prepareSession: async () => ({ commit: async () => {}, rollback: async () => {} }),
+      camera: cameras,
+      canStartCamera: () => true,
+      onLiveVideoStats: (report) => {
+        forwardedReports.push(report);
+        cameras.recordLiveVideoStats({
+          sessionId: report.sessionId,
+          providerSessionId: activeProviderBySession.get(report.sessionId),
+          connectionEpoch: report.connectionEpoch,
+          ...(report.swapGeneration !== undefined ? { swapGeneration: report.swapGeneration } : {}),
+          activeSource: report.activeSource,
+          stats: report.outboundWebRtc,
+        });
+      },
+      endOpenAiCall: async () => ({ closed: true }),
+    });
+    closers.push(async () => {
+      await service.close();
+      cameras.closeAll();
+    });
+
+    const openDesktop = async (clientId: string, sessionId: string) => {
+      const socket = new WebSocket(`ws://127.0.0.1:${service.port}/v1/control`, {
+        headers: { Authorization: "Bearer admin-token", "x-client-id": clientId },
+      } as never);
+      closers.push(async () => {
+        socket.close();
+      });
+      const ready = Promise.withResolvers<number>();
+      socket.addEventListener("message", ({ data }) => {
+        const msg = JSON.parse(String(data)) as Record<string, unknown>;
+        if (msg.type === "session") ready.resolve(Number(msg.connectionEpoch));
+        else if (msg.type === "error") ready.reject(new Error(String(msg.message ?? "ws error")));
+      });
+      await new Promise((resolve) => socket.addEventListener("open", resolve, { once: true }));
+      socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId,
+          provider: "openai",
+          owner: "desktop",
+        }),
+      );
+      const epoch = await ready.promise;
+      return { socket, epoch };
+    };
+
+    // 1) Screen-only call (camera OFF, screen share ON): records video_active_seconds & isVideoTransmitting=true.
+    const screenConn = await openDesktop("desktop-screen", "sess-screen-e2e");
+    screenConn.socket.send(
+      JSON.stringify({
+        type: "client.live_video.stats",
+        sessionId: "sess-screen-e2e",
+        connectionEpoch: screenConn.epoch,
+        swapGeneration: 0,
+        activeSource: "screen",
+        stats: {
+          bytesSent: 40_000,
+          framesEncoded: 10,
+          framesSent: 10,
+          fps: 10,
+          codec: "video/H264",
+          currentDirection: "sendonly",
+        },
+      }),
+    );
+    await Bun.sleep(40);
+    expect(cameras.isOn("sess-screen-e2e")).toBe(false);
+    expect(cameras.isVideoTransmitting("sess-screen-e2e")).toBe(true);
+
+    clock = 9_000;
+    screenConn.socket.send(
+      JSON.stringify({
+        type: "client.live_video.stats",
+        sessionId: "sess-screen-e2e",
+        connectionEpoch: screenConn.epoch,
+        swapGeneration: 0,
+        activeSource: "screen",
+        stats: {
+          bytesSent: 240_000,
+          framesEncoded: 90,
+          framesSent: 90,
+          fps: 10,
+          codec: "video/H264",
+          currentDirection: "sendonly",
+        },
+      }),
+    );
+    await Bun.sleep(40);
+    expect(
+      usageUpdates.some((u) => u.sessionId === "sess-screen-e2e" && u.source === "screen"),
+    ).toBe(true);
+    expect(cameras.videoActiveSeconds("sess-screen-e2e", "ps-screen-1")).toBeCloseTo(8, 3);
+    expect(service.inspectLiveVideo("sess-screen-e2e")).toMatchObject({
+      sessionId: "sess-screen-e2e",
+      activeSource: "screen",
+      cameraActive: false,
+      videoTransmitting: true,
+      diagnosis: "transmitted_unverified_perception",
+      estimatedVideoActiveSeconds: 8,
+      outboundWebRtc: {
+        bytesSent: 240_000,
+        framesSent: 90,
+        outboundProgressing: true,
+      },
+    });
+
+    // Stop report (activeSource: null) is forwarded and stops video transmitting cleanly.
+    clock = 10_000;
+    screenConn.socket.send(
+      JSON.stringify({
+        type: "client.live_video.stats",
+        sessionId: "sess-screen-e2e",
+        connectionEpoch: screenConn.epoch,
+        swapGeneration: 0,
+        activeSource: null,
+        stats: null,
+      }),
+    );
+    await Bun.sleep(40);
+    expect(forwardedReports.at(-1)).toMatchObject({
+      sessionId: "sess-screen-e2e",
+      activeSource: "none",
+      outboundWebRtc: null,
+      swapGeneration: 0,
+    });
+    expect(cameras.isVideoTransmitting("sess-screen-e2e")).toBe(false);
+
+    // 2) Live camera call + same-epoch Analysis swap fencing over real WS.
+    clock = 20_000;
+    const camConn = await openDesktop("desktop-cam-swap", "sess-cam-e2e");
+    camConn.socket.send(
+      JSON.stringify({
+        type: "client.live_video.stats",
+        sessionId: "sess-cam-e2e",
+        connectionEpoch: camConn.epoch,
+        swapGeneration: 0,
+        activeSource: "camera",
+        stats: {
+          bytesSent: 60_000,
+          framesEncoded: 15,
+          framesSent: 15,
+          fps: 15,
+          codec: "video/H264",
+          currentDirection: "sendonly",
+        },
+      }),
+    );
+    await Bun.sleep(40);
+
+    clock = 28_000;
+    camConn.socket.send(
+      JSON.stringify({
+        type: "client.live_video.stats",
+        sessionId: "sess-cam-e2e",
+        connectionEpoch: camConn.epoch,
+        swapGeneration: 0,
+        activeSource: "camera",
+        stats: {
+          bytesSent: 300_000,
+          framesEncoded: 135,
+          framesSent: 135,
+          fps: 15,
+          codec: "video/H264",
+          currentDirection: "sendonly",
+        },
+      }),
+    );
+    await Bun.sleep(40);
+    expect(usageUpdates.some((u) => u.sessionId === "sess-cam-e2e" && u.source === "camera")).toBe(
+      true,
+    );
+    expect(cameras.videoActiveSeconds("sess-cam-e2e", "ps-cam-1")).toBeCloseTo(8, 3);
+
+    // Perform same-epoch Analysis swap to ps-cam-2 (swapGeneration 1).
+    clock = 29_000;
+    cameras.beginAnalysisSwap("sess-cam-e2e", { reason: "analysis-enter", swapGeneration: 1 });
+    activeProviderBySession.set("sess-cam-e2e", "ps-cam-2");
+    cameras.completeAnalysisSwap("sess-cam-e2e", "ps-cam-2", { swapGeneration: 1 });
+
+    // Fresh post-swap counters arrive with swapGeneration: 1.
+    clock = 30_000;
+    camConn.socket.send(
+      JSON.stringify({
+        type: "client.live_video.stats",
+        sessionId: "sess-cam-e2e",
+        connectionEpoch: camConn.epoch,
+        swapGeneration: 1,
+        activeSource: "camera",
+        stats: {
+          bytesSent: 25_000,
+          framesEncoded: 6,
+          framesSent: 6,
+          fps: 15,
+          codec: "video/H264",
+          currentDirection: "sendonly",
+        },
+      }),
+    );
+    await Bun.sleep(40);
+
+    clock = 36_000;
+    camConn.socket.send(
+      JSON.stringify({
+        type: "client.live_video.stats",
+        sessionId: "sess-cam-e2e",
+        connectionEpoch: camConn.epoch,
+        swapGeneration: 1,
+        activeSource: "camera",
+        stats: {
+          bytesSent: 125_000,
+          framesEncoded: 96,
+          framesSent: 96,
+          fps: 15,
+          codec: "video/H264",
+          currentDirection: "sendonly",
+        },
+      }),
+    );
+    await Bun.sleep(40);
+    expect(cameras.videoActiveSeconds("sess-cam-e2e", "ps-cam-2")).toBeCloseTo(6, 3);
+
+    // Delayed old-leg packet (swapGeneration: 0, high counters, screen source) arrives AFTER swap!
+    // Also send malformed swapGeneration payloads (-1, 1.5, "1") -> all must be rejected/dropped cleanly.
+    clock = 37_000;
+    for (const staleOrInvalid of [
+      {
+        type: "client.live_video.stats",
+        sessionId: "sess-cam-e2e",
+        connectionEpoch: camConn.epoch,
+        swapGeneration: 0,
+        activeSource: "screen",
+        stats: {
+          bytesSent: 999_000,
+          framesEncoded: 400,
+          framesSent: 400,
+          fps: 15,
+          codec: "video/H264",
+          currentDirection: "sendonly",
+        },
+      },
+      {
+        type: "client.live_video.stats",
+        sessionId: "sess-cam-e2e",
+        connectionEpoch: camConn.epoch,
+        swapGeneration: -1,
+        activeSource: "screen",
+        stats: {
+          bytesSent: 888_000,
+          framesEncoded: 300,
+          framesSent: 300,
+          fps: 15,
+          codec: "video/H264",
+          currentDirection: "sendonly",
+        },
+      },
+      {
+        type: "client.live_video.stats",
+        sessionId: "sess-cam-e2e",
+        connectionEpoch: camConn.epoch,
+        swapGeneration: 1.5,
+        activeSource: "screen",
+        stats: null,
+      },
+      {
+        type: "client.live_video.stats",
+        sessionId: "sess-cam-e2e",
+        connectionEpoch: camConn.epoch,
+        swapGeneration: "1",
+        activeSource: "screen",
+        stats: null,
+      },
+    ]) {
+      camConn.socket.send(JSON.stringify(staleOrInvalid));
+    }
+    await Bun.sleep(50);
+
+    // Verify ZERO counter/source corruption and ZERO double-billing.
+    expect(service.inspectLiveVideo("sess-cam-e2e")).toMatchObject({
+      sessionId: "sess-cam-e2e",
+      activeSource: "camera",
+      videoTransmitting: true,
+      diagnosis: "transmitted_unverified_perception",
+      outboundWebRtc: {
+        bytesSent: 125_000,
+        framesSent: 96,
+        outboundProgressing: true,
+      },
+      preSwapSnapshot: {
+        previousProviderSessionId: "ps-cam-1",
+        source: "camera",
+        bytesSent: 300_000,
+      },
+    });
+    expect(cameras.videoActiveSeconds("sess-cam-e2e", "ps-cam-1")).toBeCloseTo(9, 3);
+    expect(cameras.videoActiveSeconds("sess-cam-e2e", "ps-cam-2")).toBeCloseTo(7, 3);
   });
 });

@@ -1066,6 +1066,7 @@ async function startDaemon(
     isExternalPhoneSession: (voiceSessionId) =>
       voice?.sessionTrustTier(voiceSessionId) === "external_phone",
     cameraOn: (voiceSessionId) => camera?.isOn(voiceSessionId) ?? false,
+    videoTransmitting: (voiceSessionId) => camera?.isVideoTransmitting(voiceSessionId) ?? false,
     onSilentVisualDelegation: (delegation) => voice?.handleSilentVisualDelegation(delegation),
     activeTask: (voiceSessionId) => voice?.activeTaskInstruction(voiceSessionId),
     waitingTask: (voiceSessionId) => voice?.waitingTask(voiceSessionId),

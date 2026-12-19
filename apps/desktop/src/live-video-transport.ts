@@ -385,6 +385,7 @@ export function createLiveVideoTransport(options: LiveVideoTransportOptions = {}
   let trackAttached = false;
   let swapping = false;
   let swapEpoch = 0;
+  let peerGeneration = 0;
   let screenStartEpoch = 0;
   let sourceEpoch = 0;
   let senderOpEpoch = 0;
@@ -580,6 +581,11 @@ export function createLiveVideoTransport(options: LiveVideoTransportOptions = {}
   return {
     state: viewState,
 
+    /** Monotonic peer generation incremented on bindPeer, beginSwap, commit, restore, abandon, and reset. */
+    getPeerGeneration(): number {
+      return peerGeneration;
+    },
+
     snapshot(): LiveVideoTransportSnapshot {
       return {
         source,
@@ -598,6 +604,7 @@ export function createLiveVideoTransport(options: LiveVideoTransportOptions = {}
 
     /** Bind a newly negotiated peer after setRemoteDescription(). Leaves sender.track null when idle. */
     async bindPeer(peer: VideoPeerLike, prepared: PreparedVideoTransceiver): Promise<boolean> {
+      peerGeneration += 1;
       activePeer = peer;
       activeTransceiver = prepared.transceiver;
       h264Preferred = prepared.h264Preferred;
@@ -1023,6 +1030,7 @@ export function createLiveVideoTransport(options: LiveVideoTransportOptions = {}
      */
     async beginSwap(): Promise<LiveVideoSwapSession> {
       const token = ++swapEpoch;
+      peerGeneration += 1;
       const previousPeer = activePeer;
       const previousTransceiver = activeTransceiver;
       const previousH264Preferred = h264Preferred;
@@ -1033,6 +1041,7 @@ export function createLiveVideoTransport(options: LiveVideoTransportOptions = {}
       return {
         async commit(nextPeer, nextPrepared) {
           if (token !== swapEpoch) return { attached: false };
+          peerGeneration += 1;
           swapping = false;
           activePeer = nextPeer;
           activeTransceiver = nextPrepared.transceiver;
@@ -1075,6 +1084,7 @@ export function createLiveVideoTransport(options: LiveVideoTransportOptions = {}
         },
         async restore() {
           if (token !== swapEpoch) return { restored: false };
+          peerGeneration += 1;
           swapping = false;
           activePeer = previousPeer;
           activeTransceiver = previousTransceiver;
@@ -1099,6 +1109,7 @@ export function createLiveVideoTransport(options: LiveVideoTransportOptions = {}
         },
         abandon() {
           if (token !== swapEpoch) return;
+          peerGeneration += 1;
           swapping = false;
           activePeer = undefined;
           activeTransceiver = undefined;
@@ -1110,10 +1121,16 @@ export function createLiveVideoTransport(options: LiveVideoTransportOptions = {}
 
     /** Reads outbound-rtp WebRTC video stats for diagnostics / `inspect_live_video`. */
     async readStats(): Promise<LiveVideoOutboundStats | null> {
+      if (swapping) return null;
+      const readPeerGeneration = peerGeneration;
+      const readSource = source;
       const stats = await readOutboundVideoStats(activePeer, activeTransceiver, {
         now,
         previous: lastStats,
       });
+      if (swapping || readPeerGeneration !== peerGeneration || readSource !== source) {
+        return null;
+      }
       if (stats) lastStats = stats;
       return stats;
     },
@@ -1121,6 +1138,7 @@ export function createLiveVideoTransport(options: LiveVideoTransportOptions = {}
     /** Tears down all video transport state on call end or disconnect. */
     async reset(): Promise<void> {
       swapEpoch += 1;
+      peerGeneration += 1;
       screenStartEpoch += 1;
       sourceEpoch += 1;
       swapping = false;
@@ -1175,6 +1193,7 @@ export interface LiveVideoStatsPayload {
   type: "client.live_video.stats";
   sessionId: string;
   connectionEpoch: number;
+  swapGeneration?: number;
   activeSource: "camera" | "screen" | null;
   stats: {
     bytesSent: number;
@@ -1189,6 +1208,8 @@ export interface LiveVideoStatsPayload {
 export interface LiveVideoStatsPublisherOptions {
   getIdentity: () => { sessionId: string; connectionEpoch: number } | undefined;
   getSource: () => LiveVideoSource;
+  getPeerGeneration?: () => number;
+  getSwapGeneration?: () => number | undefined;
   readStats: () => Promise<LiveVideoOutboundStats | null>;
   send: (payload: LiveVideoStatsPayload) => Promise<unknown> | unknown;
   intervalMs?: number;
@@ -1218,8 +1239,16 @@ export function createLiveVideoStatsPublisher(options: LiveVideoStatsPublisherOp
   let lastSource: LiveVideoSource = "none";
   let lastTrackAttached = false;
   let lastPublishedIdentityKey: string | undefined;
+  let lastPublishedPeerGeneration: number | undefined;
+  let lastPublishedSwapGeneration: number | undefined;
   let generation = 0;
   let inFlight = false;
+  let pendingPublish = false;
+
+  const readSwapGeneration = (): number | undefined => {
+    const value = options.getSwapGeneration?.();
+    return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : undefined;
+  };
 
   const stopTimer = () => {
     if (timer !== undefined) {
@@ -1241,6 +1270,14 @@ export function createLiveVideoStatsPublisher(options: LiveVideoStatsPublisherOp
       .then(() => undefined)
       .catch(() => undefined);
 
+  const flushPendingPublish = () => {
+    if (!pendingPublish) return;
+    pendingPublish = false;
+    if (options.getSource() !== "none" && options.getIdentity()) {
+      void publish();
+    }
+  };
+
   const publish = async (forcedSource?: LiveVideoSource): Promise<void> => {
     const currentIdentity = options.getIdentity();
     if (!currentIdentity) {
@@ -1248,11 +1285,13 @@ export function createLiveVideoStatsPublisher(options: LiveVideoStatsPublisherOp
       return;
     }
     const currentSource = forcedSource ?? options.getSource();
+    const startSwapGeneration = readSwapGeneration();
     if (currentSource === "none") {
       await sendPayload({
         type: "client.live_video.stats",
         sessionId: currentIdentity.sessionId,
         connectionEpoch: currentIdentity.connectionEpoch,
+        ...(startSwapGeneration !== undefined ? { swapGeneration: startSwapGeneration } : {}),
         activeSource: null,
         stats: null,
       });
@@ -1260,6 +1299,7 @@ export function createLiveVideoStatsPublisher(options: LiveVideoStatsPublisherOp
     }
     if (inFlight) return;
     const publishGeneration = generation;
+    const startPeerGeneration = options.getPeerGeneration?.();
     inFlight = true;
     let rawStats: LiveVideoOutboundStats | null = null;
     try {
@@ -1267,7 +1307,10 @@ export function createLiveVideoStatsPublisher(options: LiveVideoStatsPublisherOp
     } finally {
       inFlight = false;
     }
-    if (publishGeneration !== generation) return;
+    if (publishGeneration !== generation) {
+      flushPendingPublish();
+      return;
+    }
     const latestIdentity = options.getIdentity();
     if (
       !latestIdentity ||
@@ -1275,16 +1318,28 @@ export function createLiveVideoStatsPublisher(options: LiveVideoStatsPublisherOp
       latestIdentity.connectionEpoch !== currentIdentity.connectionEpoch
     ) {
       stopTimer();
+      pendingPublish = false;
       return;
     }
     const latestSource = options.getSource();
-    if (latestSource === "none") return;
+    const latestPeerGeneration = options.getPeerGeneration?.();
+    const latestSwapGeneration = readSwapGeneration();
+    if (
+      latestSource === "none" ||
+      latestSource !== currentSource ||
+      latestPeerGeneration !== startPeerGeneration ||
+      latestSwapGeneration !== startSwapGeneration
+    ) {
+      flushPendingPublish();
+      return;
+    }
 
     await sendPayload({
       type: "client.live_video.stats",
       sessionId: latestIdentity.sessionId,
       connectionEpoch: latestIdentity.connectionEpoch,
-      activeSource: latestSource,
+      ...(latestSwapGeneration !== undefined ? { swapGeneration: latestSwapGeneration } : {}),
+      activeSource: currentSource,
       stats: rawStats
         ? {
             bytesSent: rawStats.bytesSent,
@@ -1296,6 +1351,7 @@ export function createLiveVideoStatsPublisher(options: LiveVideoStatsPublisherOp
           }
         : null,
     });
+    flushPendingPublish();
   };
 
   return {
@@ -1303,32 +1359,56 @@ export function createLiveVideoStatsPublisher(options: LiveVideoStatsPublisherOp
       if (state.source === "none") {
         stopTimer();
         generation += 1;
+        pendingPublish = false;
         const wasActive = lastSource !== "none";
         lastSource = "none";
         lastTrackAttached = false;
         lastPublishedIdentityKey = undefined;
+        lastPublishedPeerGeneration = undefined;
+        lastPublishedSwapGeneration = undefined;
         if (wasActive) void publish("none");
         return;
       }
       const currentIdentity = options.getIdentity();
       if (!currentIdentity) {
         stopTimer();
+        pendingPublish = false;
         lastSource = state.source;
         lastTrackAttached = state.trackAttached;
         lastPublishedIdentityKey = undefined;
+        lastPublishedPeerGeneration = undefined;
+        lastPublishedSwapGeneration = undefined;
         return;
       }
       ensureTimer();
       const identityKey = `${currentIdentity.sessionId}:${currentIdentity.connectionEpoch}`;
+      const peerGeneration = options.getPeerGeneration?.();
+      const swapGeneration = readSwapGeneration();
       if (
         state.source !== lastSource ||
         state.trackAttached !== lastTrackAttached ||
-        identityKey !== lastPublishedIdentityKey
+        identityKey !== lastPublishedIdentityKey ||
+        peerGeneration !== lastPublishedPeerGeneration ||
+        swapGeneration !== lastPublishedSwapGeneration
       ) {
+        if (
+          state.source !== lastSource ||
+          identityKey !== lastPublishedIdentityKey ||
+          peerGeneration !== lastPublishedPeerGeneration ||
+          swapGeneration !== lastPublishedSwapGeneration
+        ) {
+          generation += 1;
+        }
         lastSource = state.source;
         lastTrackAttached = state.trackAttached;
         lastPublishedIdentityKey = identityKey;
-        void publish();
+        lastPublishedPeerGeneration = peerGeneration;
+        lastPublishedSwapGeneration = swapGeneration;
+        if (inFlight) {
+          pendingPublish = true;
+        } else {
+          void publish();
+        }
       }
     },
 
@@ -1339,9 +1419,12 @@ export function createLiveVideoStatsPublisher(options: LiveVideoStatsPublisherOp
     stop(): void {
       stopTimer();
       generation += 1;
+      pendingPublish = false;
       lastSource = "none";
       lastTrackAttached = false;
       lastPublishedIdentityKey = undefined;
+      lastPublishedPeerGeneration = undefined;
+      lastPublishedSwapGeneration = undefined;
     },
   };
 }

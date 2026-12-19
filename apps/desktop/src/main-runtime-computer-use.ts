@@ -18,6 +18,7 @@ export interface ClientLiveVideoStatsMessage {
   type: typeof CLIENT_LIVE_VIDEO_STATS_TYPE;
   sessionId: string;
   connectionEpoch: number;
+  swapGeneration?: number;
   activeSource: "camera" | "screen" | null;
   stats: {
     bytesSent: number;
@@ -104,7 +105,7 @@ export function validateClientLiveVideoStatsMessage(
 ): ValidationResult<ClientLiveVideoStatsMessage> {
   if (!isRecord(message) || Array.isArray(message) || message.type !== CLIENT_LIVE_VIDEO_STATS_TYPE)
     return { ok: false, reason: "invalid live video stats" };
-  const { sessionId, connectionEpoch, activeSource, stats } = message;
+  const { sessionId, connectionEpoch, swapGeneration, activeSource, stats } = message;
   if (
     typeof sessionId !== "string" ||
     !sessionId ||
@@ -114,6 +115,11 @@ export function validateClientLiveVideoStatsMessage(
     connectionEpoch < 1
   )
     return { ok: false, reason: "live video stats session is invalid" };
+  if (
+    swapGeneration !== undefined &&
+    (typeof swapGeneration !== "number" || !Number.isInteger(swapGeneration) || swapGeneration < 0)
+  )
+    return { ok: false, reason: "invalid live video swapGeneration" };
   if (!matchesIdentity({ sessionId, connectionEpoch }, identity))
     return { ok: false, reason: "live video stats session is stale" };
 
@@ -133,6 +139,7 @@ export function validateClientLiveVideoStatsMessage(
         type: CLIENT_LIVE_VIDEO_STATS_TYPE,
         sessionId,
         connectionEpoch,
+        ...(swapGeneration !== undefined ? { swapGeneration } : {}),
         activeSource: normalizedSource,
         stats: null,
       },
@@ -168,6 +175,7 @@ export function validateClientLiveVideoStatsMessage(
       type: CLIENT_LIVE_VIDEO_STATS_TYPE,
       sessionId,
       connectionEpoch,
+      ...(swapGeneration !== undefined ? { swapGeneration } : {}),
       activeSource: normalizedSource,
       stats: {
         bytesSent,

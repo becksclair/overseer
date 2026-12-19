@@ -110,7 +110,11 @@ import type {
   LiveVideoOutboundWebRtcStats,
   LiveVideoSourceKind,
 } from "./analysis-tools.ts";
-import type { CameraSessions } from "./camera-sessions.ts";
+import type {
+  CameraSessions,
+  LiveVideoDeliveryDiagnosis,
+  LiveVideoDiagnosticSnapshot,
+} from "./camera-sessions.ts";
 import { SnapshotStore, type SnapshotMetadata } from "./snapshot-store.ts";
 import type { T3ThreadWatcher } from "./t3-thread-watcher.ts";
 import {
@@ -497,13 +501,26 @@ export type CallConnectLatencyReportResponse = {
   comparison: BeforeAfterLatencyReport;
 };
 
+export type LiveVideoStatsReport = {
+  sessionId: string;
+  connectionEpoch: number;
+  swapGeneration?: number;
+  activeSource: LiveVideoSourceKind;
+  outboundWebRtc: LiveVideoOutboundWebRtcStats | null;
+};
+
 export type ControlServiceOptions = {
   desktopAccess?: DesktopAccess;
   /** Holds live camera frames in memory. Left out, the camera cannot be switched on. */
   camera?: Pick<CameraSessions, "frame" | "isOn" | "stop" | "closeConnection" | "closeAll"> & {
     isActiveCamera?: CameraSessions["isActiveCamera"];
     noteIdentityHint?: CameraSessions["noteIdentityHint"];
+    inspectLiveVideo?: CameraSessions["inspectLiveVideo"];
+    stopVideoSender?: CameraSessions["stopVideoSender"];
+    recordLiveVideoStats?: CameraSessions["recordLiveVideoStats"];
   };
+  /** Receives every validated `client.live_video.stats` report (including `activeSource: "none"` stops). */
+  onLiveVideoStats?: (report: LiveVideoStatsReport) => void;
   /** Whether a voice call is up on this session for a camera owned by `owner` to join. */
   canStartCamera?: (sessionId: string, owner: "desktop" | "android") => boolean;
   onDesktopEdge?: (owner: DesktopOwner, phase: "start" | "end") => void;
@@ -1213,6 +1230,7 @@ const clientLiveVideoStatsMessageSchema = z.strictObject({
   type: z.literal("client.live_video.stats"),
   sessionId: z.string().min(1).max(128),
   connectionEpoch: z.number().int().positive(),
+  swapGeneration: z.number().int().min(0).optional(),
   activeSource: z.enum(["camera", "screen", "none"]).nullable(),
   stats: liveVideoOutboundStatsPayloadSchema.nullable(),
 });
@@ -1327,6 +1345,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     string,
     {
       epoch: number;
+      swapGeneration?: number;
       activeSource: LiveVideoSourceKind;
       latestFrame?: {
         timestampMs: number;
@@ -4424,6 +4443,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
             ...(body.reason === "media-recovery" ? { reason: body.reason } : {}),
           });
           clearLiveVideoConnection(body.sessionId, body.connectionEpoch);
+          if (body.reason !== "media-recovery") {
+            options.camera?.stopVideoSender?.(body.sessionId, {
+              source: "all",
+              connectionEpoch: body.connectionEpoch,
+            });
+          }
           return json(result);
         } catch (error) {
           if (error instanceof SessionAuthorizationError)
@@ -4918,6 +4943,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               parsed.data.activeSource === "camera" || parsed.data.activeSource === "screen"
                 ? parsed.data.activeSource
                 : "none";
+            const swapGeneration = parsed.data.swapGeneration;
             const reportedAtMs = Date.now();
             const outboundWebRtc: LiveVideoOutboundWebRtcStats | null = parsed.data.stats
               ? {
@@ -4935,14 +4961,48 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 }
               : null;
             const existingVideo = liveVideoTelemetry.get(data.sessionId);
-            liveVideoTelemetry.set(data.sessionId, {
-              epoch: data.epoch,
+            const staleSwap =
+              existingVideo?.epoch === data.epoch &&
+              swapGeneration !== undefined &&
+              existingVideo.swapGeneration !== undefined &&
+              swapGeneration < existingVideo.swapGeneration;
+            if (!staleSwap) {
+              const nextSwapGeneration =
+                swapGeneration !== undefined
+                  ? swapGeneration
+                  : existingVideo?.epoch === data.epoch
+                    ? existingVideo.swapGeneration
+                    : undefined;
+              liveVideoTelemetry.set(data.sessionId, {
+                epoch: data.epoch,
+                ...(nextSwapGeneration !== undefined ? { swapGeneration: nextSwapGeneration } : {}),
+                activeSource,
+                ...(existingVideo?.epoch === data.epoch && existingVideo.latestFrame
+                  ? { latestFrame: existingVideo.latestFrame }
+                  : {}),
+                outboundWebRtc,
+              });
+            }
+            const statsReport: LiveVideoStatsReport = {
+              sessionId: data.sessionId,
+              connectionEpoch: data.epoch,
+              ...(swapGeneration !== undefined ? { swapGeneration } : {}),
               activeSource,
-              ...(existingVideo?.epoch === data.epoch && existingVideo.latestFrame
-                ? { latestFrame: existingVideo.latestFrame }
-                : {}),
               outboundWebRtc,
-            });
+            };
+            if (options.onLiveVideoStats) {
+              options.onLiveVideoStats(statsReport);
+            } else if (options.camera?.recordLiveVideoStats) {
+              options.camera.recordLiveVideoStats({
+                sessionId: statsReport.sessionId,
+                connectionEpoch: statsReport.connectionEpoch,
+                ...(statsReport.swapGeneration !== undefined
+                  ? { swapGeneration: statsReport.swapGeneration }
+                  : {}),
+                activeSource: statsReport.activeSource,
+                stats: statsReport.outboundWebRtc,
+              });
+            }
             return;
           }
           if (
@@ -6771,16 +6831,34 @@ export function createControlService(options: ControlServiceOptions = {}) {
       }
       return false;
     },
-    inspectLiveVideo(sessionId: string): LiveVideoInspectionSnapshot {
+    inspectLiveVideo(sessionId: string): LiveVideoInspectionSnapshot & {
+      videoTransmitting?: boolean;
+      paused?: boolean;
+      perceptionVerified?: false;
+      diagnosis?: LiveVideoDeliveryDiagnosis;
+      localBuffer?: LiveVideoDiagnosticSnapshot["localBuffer"];
+      historyStatus?: LiveVideoDiagnosticSnapshot["historyStatus"];
+      historicalLookbackAvailable?: boolean;
+      preSwapFramesAvailable?: boolean;
+      preSwapSnapshot?: LiveVideoDiagnosticSnapshot["preSwapSnapshot"];
+      estimatedVideoActiveSeconds?: number;
+      meteringLabel?: LiveVideoDiagnosticSnapshot["meteringLabel"];
+    } {
       const cameraActive = options.camera?.isOn(sessionId) ?? false;
+      const camDiag = options.camera?.inspectLiveVideo?.(sessionId);
       const entry = liveVideoTelemetry.get(sessionId);
       const currentConnection = ledger.currentSessionConnection(sessionId);
       const validEntry =
         entry && (!currentConnection || entry.epoch === currentConnection.connectionEpoch)
           ? entry
           : undefined;
-      const activeSource: LiveVideoSourceKind =
-        validEntry?.activeSource === "screen"
+      const activeSource: LiveVideoSourceKind = camDiag
+        ? camDiag.activeSource !== "none"
+          ? camDiag.activeSource
+          : camDiag.cameraActive
+            ? "camera"
+            : "none"
+        : validEntry?.activeSource === "screen"
           ? "screen"
           : validEntry?.activeSource === "camera" || cameraActive
             ? "camera"
@@ -6792,12 +6870,51 @@ export function createControlService(options: ControlServiceOptions = {}) {
               ageMs: Math.max(0, Date.now() - validEntry.latestFrame.timestampMs),
             }
           : null;
+      const outboundWebRtc = camDiag
+        ? camDiag.outboundWebRtc && (camDiag.activeSource !== "none" || validEntry?.outboundWebRtc)
+          ? {
+              bytesSent: camDiag.outboundWebRtc.bytesSent,
+              framesEncoded: camDiag.outboundWebRtc.framesEncoded,
+              framesSent: camDiag.outboundWebRtc.framesSent,
+              fps: camDiag.outboundWebRtc.fps,
+              codec: camDiag.outboundWebRtc.codec,
+              currentDirection: camDiag.outboundWebRtc.currentDirection,
+              reportedAtMs:
+                camDiag.outboundWebRtc.reportedAtMs ??
+                validEntry?.outboundWebRtc?.reportedAtMs ??
+                null,
+              reportedAt:
+                camDiag.outboundWebRtc.reportedAtMs !== null
+                  ? new Date(camDiag.outboundWebRtc.reportedAtMs).toISOString()
+                  : (validEntry?.outboundWebRtc?.reportedAt ?? null),
+              lastProgressAtMs: camDiag.outboundWebRtc.lastProgressAtMs,
+              outboundProgressing: camDiag.outboundWebRtc.outboundProgressing,
+            }
+          : null
+        : (validEntry?.outboundWebRtc ?? null);
       return {
         sessionId,
         activeSource,
-        cameraActive,
+        cameraActive: camDiag ? camDiag.cameraActive : cameraActive,
         latestFrame,
-        outboundWebRtc: validEntry?.outboundWebRtc ?? null,
+        outboundWebRtc,
+        ...(camDiag
+          ? {
+              standby: camDiag.standby,
+              paused: camDiag.paused,
+              videoTransmitting: camDiag.videoTransmitting,
+              perceptionVerified: camDiag.perceptionVerified,
+              diagnosis: camDiag.diagnosis,
+              note: camDiag.note,
+              localBuffer: camDiag.localBuffer,
+              historyStatus: camDiag.historyStatus,
+              historicalLookbackAvailable: camDiag.historicalLookbackAvailable,
+              preSwapFramesAvailable: camDiag.preSwapFramesAvailable,
+              preSwapSnapshot: camDiag.preSwapSnapshot,
+              estimatedVideoActiveSeconds: camDiag.estimatedVideoActiveSeconds,
+              meteringLabel: camDiag.meteringLabel,
+            }
+          : {}),
       };
     },
     phoneLineControl,

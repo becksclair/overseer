@@ -382,6 +382,64 @@ describe("main-runtime control bridge validation", () => {
       ).toBe(false);
     });
 
+    test("validates swapGeneration strictly: accepts non-negative integers and rejects negative/float/NaN/string/null", () => {
+      const base = {
+        type: CLIENT_LIVE_VIDEO_STATS_TYPE,
+        sessionId: identity.sessionId,
+        connectionEpoch: identity.connectionEpoch,
+        activeSource: "camera" as const,
+        stats: validStats,
+      };
+
+      for (const swapGeneration of [0, 1, 7]) {
+        const res = validateClientLiveVideoStatsMessage({ ...base, swapGeneration }, identity);
+        expect(res).toEqual({
+          ok: true,
+          payload: {
+            type: "client.live_video.stats",
+            sessionId: identity.sessionId,
+            connectionEpoch: identity.connectionEpoch,
+            swapGeneration,
+            activeSource: "camera",
+            stats: validStats,
+          },
+        });
+      }
+
+      const stopWithGen = validateClientLiveVideoStatsMessage(
+        { ...base, swapGeneration: 2, activeSource: "none", stats: null },
+        identity,
+      );
+      expect(stopWithGen).toEqual({
+        ok: true,
+        payload: {
+          type: "client.live_video.stats",
+          sessionId: identity.sessionId,
+          connectionEpoch: identity.connectionEpoch,
+          swapGeneration: 2,
+          activeSource: null,
+          stats: null,
+        },
+      });
+
+      for (const badSwapGeneration of [
+        -1,
+        -100,
+        1.5,
+        Number.NaN,
+        Number.POSITIVE_INFINITY,
+        "1",
+        null,
+      ]) {
+        expect(
+          validateClientLiveVideoStatsMessage(
+            { ...base, swapGeneration: badSwapGeneration },
+            identity,
+          ),
+        ).toEqual({ ok: false, reason: "invalid live video swapGeneration" });
+      }
+    });
+
     test("main-runtime wires validated client.live_video.stats pass-through in control-send", async () => {
       const main = await Bun.file(new URL("./main-runtime.ts", import.meta.url)).text();
       expect(main).toContain("if (message?.type === CLIENT_LIVE_VIDEO_STATS_TYPE)");
