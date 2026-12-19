@@ -287,6 +287,9 @@ describe("persona packages", () => {
   test("provides Peninsular Spanish OpenAI Live rules without English tool leaks", () => {
     const es = personaContracts("es-ES");
     expect(es.openAiLiveCallRules).toContain("Política de delegación:");
+    expect(es.openAiLiveCallRules).toContain("Silencio al cambiar de modo:");
+    expect(es.openAiLiveCallRules).toContain("entra en modo análisis");
+    expect(es.openAiLiveCallRules).toContain("congela todas las funciones motoras");
     expect(es.openAiLiveCallRules).toContain("Delega al sistema de fondo cuando:");
     expect(es.openAiLiveCallRules).toContain("No delegues cuando:");
     expect(es.openAiLiveCallRules).not.toMatch(
@@ -339,6 +342,9 @@ describe("persona packages", () => {
   test("gives an OpenAI Live call rules that name no tools", () => {
     for (const rule of [
       "Never mention a backend, operator, handoff, delegation",
+      "Mode-switch silence:",
+      "enter analysis mode",
+      "freeze all motor functions",
       "Backchannel policy:",
       "Interruption policy:",
       "Delegation policy:",
