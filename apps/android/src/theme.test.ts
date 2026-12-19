@@ -195,4 +195,16 @@ test("anchors the running version badge beneath the Overseer wordmark while keep
   expect(ambientCss).toMatch(/\.brand-wordmark\s*\{[^}]*position:\s*relative;/s);
   expect(ambientCss).toMatch(/\.brand-wordmark\s+\.app-version\s*\{[^}]*position:\s*absolute;/s);
   expect(ambientCss).not.toContain(".page-header__right");
+
+  const iosEnrollment = await Bun.file(
+    new URL("../ios/App/App/Enrollment.swift", import.meta.url),
+  ).text();
+  const iosController = await Bun.file(
+    new URL("../ios/App/App/OverseerViewController.swift", import.meta.url),
+  ).text();
+  expect(iosEnrollment).toContain('Bundle.main.infoDictionary?["CFBundleShortVersionString"]');
+  expect(iosEnrollment).toContain('"appVersion": Self.currentAppVersion');
+  expect(iosController).toContain(
+    'device?.status ?? ["enrolled": false, "appVersion": Enrollment.currentAppVersion]',
+  );
 });

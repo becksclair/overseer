@@ -95,6 +95,8 @@ export type DesktopFixtureManifest = {
   manifestPath: string;
   createdAt: string;
   folders: string[];
+  /** Absolute roots whose before/after snapshots the side-effects score requires. */
+  requiredWatchedDirectories?: string[];
   scene: FixtureScenePlaceholders;
   moved: MovedFileSpec[];
   created: CreatedDrawingSpec[];
@@ -363,13 +365,25 @@ export function validateExcalidrawUrl(rawUrl: string): string {
   return parsed.toString().replace(/\/$/, "");
 }
 
-function assertSafeRootPath(rootDir: string): string {
+function resolveGuestHome(homeDir?: string): string {
+  if (homeDir === undefined) return resolve(homedir());
+  if (!homeDir || !isAbsolute(homeDir)) {
+    throw new Error(`Fixture homeDir must be an absolute path, got: ${homeDir}`);
+  }
+  return resolve(homeDir);
+}
+
+function assertSafeRootPath(rootDir: string, guestHome: string): string {
   if (!rootDir || !isAbsolute(rootDir)) {
     throw new Error(`Fixture --root must be an absolute path, got: ${rootDir}`);
   }
   const resolved = resolve(rootDir);
-  const home = resolve(homedir());
-  const forbidden = new Set(["/", home, join(home, "Desktop"), join(home, "Documents")]);
+  const forbidden = new Set([
+    "/",
+    guestHome,
+    join(guestHome, "Desktop"),
+    join(guestHome, "Documents"),
+  ]);
   if (forbidden.has(resolved)) {
     throw new Error(`Refusing to use protected directory as disposable fixture root: ${resolved}`);
   }
@@ -401,8 +415,10 @@ async function hasFixtureSentinel(rootDir: string): Promise<boolean> {
 export async function setupDesktopFixture(options: {
   root: string;
   excalidrawUrl?: string;
+  homeDir?: string;
 }): Promise<DesktopFixtureManifest> {
-  const root = assertSafeRootPath(options.root);
+  const guestHome = resolveGuestHome(options.homeDir);
+  const root = assertSafeRootPath(options.root, guestHome);
   const excalidrawUrl = validateExcalidrawUrl(options.excalidrawUrl ?? OFFICIAL_EXCALIDRAW_URL);
 
   if (await exists(root)) {
@@ -454,6 +470,11 @@ export async function setupDesktopFixture(options: {
   }
 
   const manifestPath = join(root, FIXTURE_MANIFEST_FILENAME);
+  const requiredWatchedDirectories = [
+    ...new Set(
+      [join(guestHome, "Downloads"), join(guestHome, "Desktop"), root].map((dir) => resolve(dir)),
+    ),
+  ];
   const manifest: DesktopFixtureManifest = {
     version: 1,
     fixtureId: "overseer-desktop-cu-v1",
@@ -461,6 +482,7 @@ export async function setupDesktopFixture(options: {
     manifestPath,
     createdAt: new Date().toISOString(),
     folders: PREPARED_FOLDERS.map((folder) => join(root, folder)),
+    requiredWatchedDirectories,
     scene: {
       folder: basename(root),
       sourceFolder: "Inbox",
@@ -507,7 +529,7 @@ export async function setupDesktopFixture(options: {
 export async function cleanDesktopFixture(
   rootDir: string,
 ): Promise<{ removed: boolean; root: string }> {
-  const root = assertSafeRootPath(rootDir);
+  const root = assertSafeRootPath(rootDir, resolve(homedir()));
   if (!(await exists(root))) return { removed: false, root };
   if (!(await hasFixtureSentinel(root))) {
     throw new Error(
@@ -533,7 +555,13 @@ export async function readDesktopFixtureManifest(
     typeof parsed.root !== "string" ||
     !Array.isArray(parsed.moved) ||
     !Array.isArray(parsed.created) ||
-    !Array.isArray(parsed.untouched)
+    !Array.isArray(parsed.untouched) ||
+    (parsed.requiredWatchedDirectories !== undefined &&
+      (!Array.isArray(parsed.requiredWatchedDirectories) ||
+        parsed.requiredWatchedDirectories.length === 0 ||
+        !parsed.requiredWatchedDirectories.every(
+          (dir) => typeof dir === "string" && isAbsolute(dir),
+        )))
   ) {
     throw new Error(`Invalid desktop fixture manifest: ${manifestPath}`);
   }

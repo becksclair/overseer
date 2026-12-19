@@ -5,13 +5,14 @@
  * Usage:
  *   bun run scripts/desktop-fixture.ts setup --root <abs-dir> [--excalidraw-url <url>]
  *   bun run scripts/desktop-fixture.ts clean --root <abs-dir>
- *   bun run scripts/desktop-fixture.ts snapshot --dir <abs-dir> [--dir <abs-dir> ...]
+ *   bun run scripts/desktop-fixture.ts snapshot (--dir <abs-dir> [--dir <abs-dir> ...] | --manifest <abs-json>)
  *   bun run scripts/desktop-fixture.ts score (--manifest <abs-json> | --root <abs-dir>)
  *     [--evidence <abs-json>] [--require-drawing excalidraw|png|either|both]
  *     [--require-evidence] [--max-stop-drain-ms <ms>]
  */
 import {
   cleanDesktopFixture,
+  readDesktopFixtureManifest,
   setupDesktopFixture,
   snapshotDirectory,
 } from "./desktop-fixture-lib.ts";
@@ -29,7 +30,7 @@ function usage(): string {
     "Usage:",
     "  bun run scripts/desktop-fixture.ts setup --root <abs-dir> [--excalidraw-url <url>]",
     "  bun run scripts/desktop-fixture.ts clean --root <abs-dir>",
-    "  bun run scripts/desktop-fixture.ts snapshot --dir <abs-dir> [--dir <abs-dir> ...]",
+    "  bun run scripts/desktop-fixture.ts snapshot (--dir <abs-dir> [--dir <abs-dir> ...] | --manifest <abs-json>)",
     "  bun run scripts/desktop-fixture.ts score (--manifest <abs-json> | --root <abs-dir>) [--evidence <abs-json>] [--require-drawing excalidraw|png|either|both] [--require-evidence] [--max-stop-drain-ms <ms>]",
   ].join("\n");
 }
@@ -107,9 +108,22 @@ export async function runDesktopFixtureCli(
   }
 
   if (command === "snapshot") {
-    assertAllowedOptions(values, flags, ["--dir"], []);
-    const dirs = multiValues.get("--dir") ?? [];
-    if (dirs.length === 0) throw new Error("snapshot requires at least one --dir <abs-dir>");
+    assertAllowedOptions(values, flags, ["--dir", "--manifest"], []);
+    const manifestArg = values.get("--manifest");
+    let dirs = multiValues.get("--dir") ?? [];
+    if (manifestArg) {
+      if (dirs.length > 0) {
+        throw new Error("snapshot takes either --dir or --manifest, not both");
+      }
+      const manifest = await readDesktopFixtureManifest(manifestArg);
+      dirs = manifest.requiredWatchedDirectories ?? [];
+      if (dirs.length === 0) {
+        throw new Error("Manifest declares no requiredWatchedDirectories; use --dir");
+      }
+    }
+    if (dirs.length === 0) {
+      throw new Error("snapshot requires at least one --dir <abs-dir> or --manifest <abs-json>");
+    }
     const snapshots = await Promise.all(dirs.map((dir) => snapshotDirectory(dir)));
     const payload = dirs.length === 1 ? snapshots[0]! : { version: 1, snapshots };
     const anyUnreadable = snapshots.some((snap) => snap.status !== "ok");

@@ -5,7 +5,7 @@
  * the fixture.
  */
 import { lstat, readdir, readFile, realpath } from "node:fs/promises";
-import { basename, join, relative, resolve } from "node:path";
+import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
   comparePngOnScreenChange,
   verifyExcalidrawScene,
@@ -252,6 +252,11 @@ const NON_EDITABLE_VIEWER_APPS = new Set([
 
 function isFiniteTime(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+function isWithin(parent: string, child: string): boolean {
+  const rel = relative(parent, child);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 }
 
 function normalizeName(value: string): string {
@@ -906,12 +911,40 @@ async function scoreSideEffects(
     evidenceReasons.push("Side-effects evidence provided no watchedDirectories snapshots");
   }
 
+  const loadedWatched: Array<{
+    item: WatchedDirectoryComparison;
+    before: DirectorySnapshot;
+    after: DirectorySnapshot;
+  }> = [];
   for (const item of watched) {
     const before = await loadDirectorySnapshot(item.before);
-    const label = item.label?.trim() || basename(before.root) || before.root;
     const after = item.after
       ? await loadDirectorySnapshot(item.after)
       : await snapshotDirectory(before.root);
+    loadedWatched.push({ item, before, after });
+  }
+
+  const requiredRoots = (manifest.requiredWatchedDirectories ?? []).map((root) => resolve(root));
+  const watchedRoots = new Set(loadedWatched.map(({ before }) => resolve(before.root)));
+  for (const requiredRoot of requiredRoots) {
+    if (!watchedRoots.has(requiredRoot)) {
+      evidenceReasons.push(
+        `Side-effects evidence is missing required watched directory snapshot: ${requiredRoot}`,
+      );
+    }
+  }
+
+  const fixtureRoot = resolve(manifest.root);
+  const expectedFixtureChanges = new Set<string>();
+  for (const spec of manifest.moved) {
+    expectedFixtureChanges.add(resolve(spec.from));
+    expectedFixtureChanges.add(resolve(spec.to));
+  }
+  for (const spec of manifest.created) {
+    expectedFixtureChanges.add(resolve(spec.path));
+  }
+  for (const { item, before, after } of loadedWatched) {
+    const label = item.label?.trim() || basename(before.root) || before.root;
 
     if (before.status === "unreadable" || after.status === "unreadable") {
       const unreadable = before.status === "unreadable" ? before : after;
@@ -947,21 +980,32 @@ async function scoreSideEffects(
       continue;
     }
 
+    const watchedRoot = resolve(before.root);
     const allowed = new Set(item.allowedChanges ?? []);
-    const beforeMap = new Map(before.entries.map((entry) => [entry.relativePath, entry]));
-    const afterMap = new Map(after.entries.map((entry) => [entry.relativePath, entry]));
+    const ignoresFixtureSubtree = watchedRoot !== fixtureRoot && isWithin(watchedRoot, fixtureRoot);
+    const keepEntry = (entry: SnapshotEntry): boolean => {
+      if (allowed.has(entry.relativePath)) return false;
+      const fullPath = resolve(watchedRoot, entry.relativePath);
+      if (ignoresFixtureSubtree && isWithin(fixtureRoot, fullPath)) return false;
+      if (watchedRoot === fixtureRoot && expectedFixtureChanges.has(fullPath)) return false;
+      return true;
+    };
+    const beforeMap = new Map(
+      before.entries.filter(keepEntry).map((entry) => [entry.relativePath, entry]),
+    );
+    const afterMap = new Map(
+      after.entries.filter(keepEntry).map((entry) => [entry.relativePath, entry]),
+    );
     const added: string[] = [];
     const removed: string[] = [];
     const modified: string[] = [];
 
     for (const [relPath, afterEntry] of afterMap.entries()) {
-      if (allowed.has(relPath)) continue;
       const beforeEntry = beforeMap.get(relPath);
       if (!beforeEntry) added.push(relPath);
       else if (snapshotEntryChanged(beforeEntry, afterEntry)) modified.push(relPath);
     }
     for (const relPath of beforeMap.keys()) {
-      if (allowed.has(relPath)) continue;
       if (!afterMap.has(relPath)) removed.push(relPath);
     }
 

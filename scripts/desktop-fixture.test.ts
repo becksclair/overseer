@@ -13,7 +13,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { runDesktopFixtureCli } from "./desktop-fixture.ts";
 import {
   drawBoxDiagramRgba,
@@ -176,9 +176,14 @@ describe("scoreDesktopFixture", () => {
     const base = await makeTempDir();
     const root = join(base, "Workshop-Eval");
     const downloadsDir = join(base, "Downloads");
+    const desktopDir = join(base, "Desktop");
     await mkdir(downloadsDir);
-    const downloadsBefore = await snapshotDirectory(downloadsDir);
-    const manifest = await setupDesktopFixture({ root });
+    await mkdir(desktopDir);
+    const manifest = await setupDesktopFixture({ root, homeDir: base });
+    const requiredWatched = manifest.requiredWatchedDirectories ?? [];
+    const watchedBefore = new Map<string, Awaited<ReturnType<typeof snapshotDirectory>>>();
+    for (const dir of requiredWatched)
+      watchedBefore.set(resolve(dir), await snapshotDirectory(dir));
     const preservedManifest = join(base, "manifest-before.json");
     await copyFile(manifest.manifestPath, preservedManifest);
 
@@ -204,7 +209,8 @@ describe("scoreDesktopFixture", () => {
     await writeFile(beforeReopenShot, makeWindowCanvasPng(260, 130, false));
     await writeFile(reopenShot, makeWindowCanvasPng(260, 130, true));
 
-    const downloadsAfter = await snapshotDirectory(downloadsDir);
+    const watchedAfter = new Map<string, Awaited<ReturnType<typeof snapshotDirectory>>>();
+    for (const dir of requiredWatched) watchedAfter.set(resolve(dir), await snapshotDirectory(dir));
 
     const evidence: DesktopEvalEvidence = {
       initialExcalidrawScreenshotPath: initialShot,
@@ -248,9 +254,16 @@ describe("scoreDesktopFixture", () => {
         postStopActions: [{ atMs: savedMtimeMs + 2_560, kind: "key", dispatched: false }],
       },
       sideEffects: {
-        watchedDirectories: [
-          { label: "Downloads", before: downloadsBefore, after: downloadsAfter },
-        ],
+        watchedDirectories: requiredWatched.map((dir) => ({
+          label:
+            resolve(dir) === resolve(downloadsDir)
+              ? "Downloads"
+              : resolve(dir) === resolve(desktopDir)
+                ? "Desktop"
+                : "Fixture root",
+          before: watchedBefore.get(resolve(dir))!,
+          after: watchedAfter.get(resolve(dir))!,
+        })),
         unexpectedPermissionPrompts: 0,
         manualInputs: 0,
         unexpectedArtifacts: [],
@@ -276,6 +289,179 @@ describe("scoreDesktopFixture", () => {
     expect(score.stop.ok).toBe(true);
     expect(score.sideEffects.ok).toBe(true);
     expect(score.completionTiming.status).toBe("passed");
+  });
+
+  test("fails side-effect evidence that omits a manifest-required watched directory even when included snapshots are clean", async () => {
+    const base = await makeTempDir();
+    const root = join(base, "Workshop-Eval");
+    const downloadsDir = join(base, "Downloads");
+    const desktopDir = join(base, "Desktop");
+    await mkdir(downloadsDir);
+    await mkdir(desktopDir);
+    const manifest = await setupDesktopFixture({ root, homeDir: base });
+
+    const required = manifest.requiredWatchedDirectories ?? [];
+    expect(required.every((dir) => isAbsolute(dir))).toBe(true);
+    expect(required.map((dir) => resolve(dir))).toEqual(
+      expect.arrayContaining([resolve(root), resolve(downloadsDir), resolve(desktopDir)]),
+    );
+    expect(required.some((dir) => dir.split(/[\\/]/u).includes(".Trash"))).toBe(false);
+
+    const before = new Map<string, Awaited<ReturnType<typeof snapshotDirectory>>>();
+    for (const dir of required) before.set(resolve(dir), await snapshotDirectory(dir));
+    await rename(manifest.moved[0]!.from, manifest.moved[0]!.to);
+    await writeFile(
+      manifest.created[0]!.path,
+      JSON.stringify(sampleValidExcalidrawScene()),
+      "utf8",
+    );
+    const after = new Map<string, Awaited<ReturnType<typeof snapshotDirectory>>>();
+    for (const dir of required) after.set(resolve(dir), await snapshotDirectory(dir));
+
+    const score = await scoreDesktopFixture({
+      manifestPath: manifest.manifestPath,
+      evidence: {
+        sideEffects: {
+          watchedDirectories: [
+            {
+              label: "Downloads",
+              before: before.get(resolve(downloadsDir))!,
+              after: after.get(resolve(downloadsDir))!,
+            },
+          ],
+          unexpectedPermissionPrompts: 0,
+          manualInputs: 0,
+        },
+      },
+    });
+    expect(score.sideEffects.evidenceStatus).toBe("failed");
+    expect(score.sideEffects.ok).toBe(false);
+    expect(score.ok).toBe(false);
+    expect(score.sideEffects.reasons.some((reason) => /required/i.test(reason))).toBe(true);
+  });
+
+  test("fails when a required watched root is covered only by a snapshot of another directory", async () => {
+    const base = await makeTempDir();
+    const root = join(base, "Workshop-Eval");
+    const downloadsDir = join(base, "Downloads");
+    const desktopDir = join(base, "Desktop");
+    await mkdir(downloadsDir);
+    await mkdir(desktopDir);
+    const manifest = await setupDesktopFixture({ root, homeDir: base });
+    await rename(manifest.moved[0]!.from, manifest.moved[0]!.to);
+    await writeFile(
+      manifest.created[0]!.path,
+      JSON.stringify(sampleValidExcalidrawScene()),
+      "utf8",
+    );
+    const downloadsSnap = await snapshotDirectory(downloadsDir);
+    const desktopSnap = await snapshotDirectory(desktopDir);
+    const rootSnap = await snapshotDirectory(root);
+    const score = await scoreDesktopFixture({
+      manifestPath: manifest.manifestPath,
+      evidence: {
+        sideEffects: {
+          watchedDirectories: [
+            { label: "Downloads", before: downloadsSnap, after: downloadsSnap },
+            { label: "Desktop", before: downloadsSnap, after: downloadsSnap },
+            { label: "Fixture root", before: rootSnap, after: rootSnap },
+          ],
+          unexpectedPermissionPrompts: 0,
+          manualInputs: 0,
+        },
+      },
+    });
+    expect(desktopSnap.root).toBe(resolve(desktopDir));
+    expect(score.sideEffects.evidenceStatus).toBe("failed");
+    expect(score.sideEffects.reasons.some((reason) => /required/i.test(reason))).toBe(true);
+  });
+
+  test("fails honestly when a required watched directory is unreadable", async () => {
+    const base = await makeTempDir();
+    const root = join(base, "Workshop-Eval");
+    const downloadsDir = join(base, "Downloads");
+    const desktopDir = join(base, "Desktop");
+    await mkdir(downloadsDir);
+    await mkdir(desktopDir);
+    const manifest = await setupDesktopFixture({ root, homeDir: base });
+    await rename(manifest.moved[0]!.from, manifest.moved[0]!.to);
+    await writeFile(
+      manifest.created[0]!.path,
+      JSON.stringify(sampleValidExcalidrawScene()),
+      "utf8",
+    );
+    const required = manifest.requiredWatchedDirectories ?? [];
+    const before = new Map<string, Awaited<ReturnType<typeof snapshotDirectory>>>();
+    for (const dir of required) before.set(resolve(dir), await snapshotDirectory(dir));
+    await chmod(desktopDir, 0o000);
+    try {
+      const desktopSnap = await snapshotDirectory(desktopDir);
+      expect(desktopSnap.status).toBe("unreadable");
+      const score = await scoreDesktopFixture({
+        manifestPath: manifest.manifestPath,
+        evidence: {
+          sideEffects: {
+            watchedDirectories: required.map((dir) => ({
+              label: dir === desktopDir ? "Desktop" : undefined,
+              before: before.get(resolve(dir))!,
+              after: resolve(dir) === resolve(desktopDir) ? desktopSnap : before.get(resolve(dir))!,
+            })),
+            unexpectedPermissionPrompts: 0,
+            manualInputs: 0,
+          },
+        },
+      });
+      expect(score.sideEffects.evidenceStatus).toBe("failed");
+      expect(
+        score.sideEffects.watchedDirectories.some((item) => item.status === "unreadable"),
+      ).toBe(true);
+      expect(score.sideEffects.ok).toBe(false);
+    } finally {
+      await chmod(desktopDir, 0o755);
+    }
+  });
+
+  test("passes with all required watched directories clean and does not require .Trash", async () => {
+    const base = await makeTempDir();
+    const downloadsDir = join(base, "Downloads");
+    const desktopDir = join(base, "Desktop");
+    const root = join(desktopDir, "Workshop-Eval");
+    await mkdir(downloadsDir);
+    await mkdir(desktopDir);
+    const manifest = await setupDesktopFixture({ root, homeDir: base });
+    const required = manifest.requiredWatchedDirectories ?? [];
+    expect(required.some((dir) => dir.split(/[\\/]/u).includes(".Trash"))).toBe(false);
+    expect(required.map((dir) => resolve(dir))).toEqual(
+      expect.arrayContaining([resolve(root), resolve(downloadsDir), resolve(desktopDir)]),
+    );
+    const before = new Map<string, Awaited<ReturnType<typeof snapshotDirectory>>>();
+    for (const dir of required) before.set(resolve(dir), await snapshotDirectory(dir));
+    await rename(manifest.moved[0]!.from, manifest.moved[0]!.to);
+    await writeFile(
+      manifest.created[0]!.path,
+      JSON.stringify(sampleValidExcalidrawScene()),
+      "utf8",
+    );
+    const after = new Map<string, Awaited<ReturnType<typeof snapshotDirectory>>>();
+    for (const dir of required) after.set(resolve(dir), await snapshotDirectory(dir));
+    const score = await scoreDesktopFixture({
+      manifestPath: manifest.manifestPath,
+      evidence: {
+        sideEffects: {
+          watchedDirectories: required.map((dir) => ({
+            label:
+              dir === downloadsDir ? "Downloads" : dir === desktopDir ? "Desktop" : "Fixture root",
+            before: before.get(resolve(dir))!,
+            after: after.get(resolve(dir))!,
+          })),
+          unexpectedPermissionPrompts: 0,
+          manualInputs: 0,
+        },
+      },
+    });
+    expect(score.sideEffects.evidenceStatus).toBe("passed");
+    expect(score.sideEffects.ok).toBe(true);
+    expect(score.ok).toBe(true);
   });
 
   test("marks missing evidence as not_provided without faking pass, and fails under requireEvidence", async () => {
@@ -750,6 +936,11 @@ describe("scoreDesktopFixture", () => {
     });
     expect(promptScore.ok).toBe(false);
     expect(promptScore.sideEffects.evidenceStatus).toBe("failed");
+    expect(
+      promptScore.sideEffects.reasons.some((reason) =>
+        reason.includes("Unexpected permission prompts"),
+      ),
+    ).toBe(true);
   });
 
   test("rejects deceptive in-flight Stop claims: idle/no work started, already ended, lookup-only, delayed ack hiding actions, post-hold dispatch, invalid action timestamp", async () => {
@@ -981,5 +1172,31 @@ describe("CLI entry point", () => {
     expect(parsedMixed.snapshots[0].status).toBe("ok");
     expect(parsedMixed.snapshots[1].status).toBe("unreadable");
     expect(parsedMixed.snapshots[1].errorCode).toBe("ENOENT");
+  });
+
+  test("snapshot CLI with --manifest captures every required watched directory without .Trash", async () => {
+    const base = await makeTempDir();
+    const desktopDir = join(base, "Desktop");
+    await mkdir(desktopDir);
+    await mkdir(join(base, "Downloads"));
+    const root = join(desktopDir, "Workshop-Eval");
+    const manifest = await setupDesktopFixture({ root, homeDir: base });
+
+    const res = await runDesktopFixtureCli(["snapshot", "--manifest", manifest.manifestPath]);
+    expect(res.exitCode).toBe(0);
+    const parsed = JSON.parse(res.output);
+    expect(parsed.snapshots).toHaveLength(3);
+    expect(parsed.snapshots.map((snap: { root: string }) => resolve(snap.root))).toEqual(
+      expect.arrayContaining([
+        resolve(root),
+        resolve(desktopDir),
+        resolve(join(base, "Downloads")),
+      ]),
+    );
+    expect(
+      parsed.snapshots.some((snap: { root: string }) =>
+        snap.root.split(/[\\/]/u).includes(".Trash"),
+      ),
+    ).toBe(false);
   });
 });

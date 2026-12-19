@@ -72,10 +72,26 @@
             aria-hidden="true"
             tabindex="-1"
           ></video>
-          <div class="camera-panel__bar">
-            <span class="camera-panel__dot" aria-hidden="true"></span>
-            <strong id="screen-share-title">Sharing screen</strong>
-            <button class="camera-panel__stop" id="screen-share-stop" type="button">Stop</button>
+          <div class="camera-panel__bar screen-share-panel__bar">
+            <div class="screen-share-panel__header">
+              <span class="camera-panel__dot" aria-hidden="true"></span>
+              <div class="screen-share-panel__meta">
+                <strong id="screen-share-title">Sharing screen</strong>
+                <span class="screen-share-panel__source" id="screen-share-source" hidden></span>
+              </div>
+            </div>
+            <div class="screen-share-panel__actions">
+              <button
+                class="camera-panel__stop screen-share-panel__switch"
+                id="screen-share-switch"
+                type="button"
+                aria-haspopup="dialog"
+                title="Switch shared display or window"
+              >
+                Switch source
+              </button>
+              <button class="camera-panel__stop" id="screen-share-stop" type="button">Stop</button>
+            </div>
           </div>
         </section>
         <p class="camera-notice" id="screen-share-notice" hidden></p>
@@ -1004,6 +1020,50 @@
               disabled
             >
               Try again
+            </button>
+          </div>
+        </div>
+      </dialog>
+      <dialog
+        class="lifecycle-dialog screen-share-picker-dialog"
+        id="screen-share-picker-dialog"
+        aria-labelledby="screen-share-picker-title"
+        aria-describedby="screen-share-picker-disclosure"
+      >
+        <div class="lifecycle-dialog__content">
+          <div class="screen-share-picker__header">
+            <span class="eyebrow">View-only screen share</span>
+            <h2 id="screen-share-picker-title">Switch shared source</h2>
+          </div>
+          <p id="screen-share-picker-disclosure">
+            Choose a display or window to share without system audio. Overseer remembers your choice
+            for one-step sharing next time.
+          </p>
+          <p
+            class="screen-share-picker__status"
+            id="screen-share-picker-status"
+            role="status"
+            aria-live="polite"
+          ></p>
+          <div
+            class="screen-share-picker__list"
+            id="screen-share-picker-list"
+            role="listbox"
+            aria-label="Available screens and windows"
+            hidden
+          ></div>
+          <div class="approval-actions">
+            <button type="button" class="button" id="screen-share-picker-cancel" autofocus>
+              Cancel
+            </button>
+            <button
+              type="button"
+              class="button button--primary"
+              id="screen-share-picker-confirm"
+              aria-describedby="screen-share-picker-disclosure"
+              disabled
+            >
+              Share
             </button>
           </div>
         </div>

@@ -113,6 +113,52 @@ if (regionOverlay) {
         return () => ipcRenderer.removeListener("camera-stopped", handler);
       },
     },
+    screenShare: {
+      listSources: () => ipcRenderer.invoke("screen-share-list-sources"),
+      selectSource: (payload: import("./display-media-picker.ts").ScreenShareSelectSourcePayload) =>
+        ipcRenderer.invoke("screen-share-select-source", payload),
+      prepareAmbientShare: () => ipcRenderer.invoke("screen-share-prepare-ambient"),
+      cancelSwitch: () => ipcRenderer.invoke("screen-share-cancel-switch"),
+      commitActiveSource: () => ipcRenderer.invoke("screen-share-commit-source"),
+      discardPendingSource: () => ipcRenderer.invoke("screen-share-discard-pending-grant"),
+      notifyStopped: () => ipcRenderer.invoke("screen-share-stopped"),
+      onSourceGranted: (
+        listener: (source: import("./desktop-host-policy.ts").DisplayMediaPickerSource) => void,
+      ) => {
+        const handler = (
+          _event: Electron.IpcRendererEvent,
+          source: import("./desktop-host-policy.ts").DisplayMediaPickerSource,
+        ) => listener(source);
+        ipcRenderer.on("screen-share-source-granted", handler);
+        return () => ipcRenderer.removeListener("screen-share-source-granted", handler);
+      },
+      onPermissionDenied: (listener: (payload: { reason: string }) => void) => {
+        const handler = (_event: Electron.IpcRendererEvent, payload: { reason: string }) =>
+          listener(payload);
+        ipcRenderer.on("screen-share-permission-denied", handler);
+        return () => ipcRenderer.removeListener("screen-share-permission-denied", handler);
+      },
+      onNeedsSourceChoice: (
+        listener: (payload: {
+          sources: readonly import("./desktop-host-policy.ts").DisplayMediaPickerSource[];
+        }) => void,
+      ) => {
+        const handler = (
+          _event: Electron.IpcRendererEvent,
+          payload: {
+            sources: readonly import("./desktop-host-policy.ts").DisplayMediaPickerSource[];
+          },
+        ) => listener(payload);
+        ipcRenderer.on("screen-share-needs-choice", handler);
+        return () => ipcRenderer.removeListener("screen-share-needs-choice", handler);
+      },
+      onStopRequested: (listener: (payload: { reason: string }) => void) => {
+        const handler = (_event: Electron.IpcRendererEvent, payload: { reason: string }) =>
+          listener(payload);
+        ipcRenderer.on("screen-share-stop", handler);
+        return () => ipcRenderer.removeListener("screen-share-stop", handler);
+      },
+    },
     service: {
       health: () => ipcRenderer.invoke("service-health"),
     },
