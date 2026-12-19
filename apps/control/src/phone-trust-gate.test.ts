@@ -1053,6 +1053,22 @@ describe("phone trust gate", () => {
     expect(wrongCall).toMatchObject({ outcome: "rejected", reason: "call_id_mismatch" });
     expect(gate.authState).toBe("owner_locked");
 
+    let current = true;
+    const revoked = gate.unlockViaEnrolledDevice(
+      {
+        ...challenge!,
+        deviceAuthenticated: true,
+        localUserPresenceVerified: true,
+      },
+      () => current,
+    );
+    current = false;
+    expect(await revoked).toMatchObject({
+      outcome: "rejected",
+      reason: "device_not_authenticated",
+    });
+    expect(gate.authState).toBe("owner_locked");
+
     // Happy path unlocks with unmistakable verificationCue
     const unlocked = await gate.unlockViaEnrolledDevice({
       callId: "dev-unlock-1",

@@ -312,7 +312,13 @@ export type CallLocalContext = {
   motion?: CallMotion;
 };
 
+type PhoneUnlockOffer = {
+  nonce: string;
+  expiresAt: string;
+  approve: () => Promise<boolean>;
+};
 type SocketData = {
+  phoneUnlock?: PhoneUnlockOffer;
   callDevice?: CallDevice;
   useOpenAiNegotiatedChannel: boolean;
   clientId: string;
@@ -640,6 +646,7 @@ export type ControlServiceOptions = {
   personalLookup?: (sessionId: string) => PersonalLookupSubagentBinding | undefined;
   /** Outbound errand escalation handler for `escalate_to_owner` (Wave 2 evals & Wave 4). */
   onOwnerEscalation?: OwnerPhoneEscalationHandler;
+  issuePhoneUnlock?: (deviceId: string, isCurrent: () => boolean) => PhoneUnlockOffer | undefined;
   answerPhoneDecision?: (
     reply: PhoneDecisionReplyRequest,
     isCurrent?: () => boolean,
@@ -3645,6 +3652,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                   data.principal.deviceId === previous.outboundCompanionDeviceId
                 ) {
                   try {
+                    delete data.phoneUnlock;
                     if (socket.send(JSON.stringify({ type: "phone_inbox.invalidated" })) === 0)
                       socket.close();
                   } catch {
@@ -5457,12 +5465,39 @@ export function createControlService(options: ControlServiceOptions = {}) {
               return current?.connectionEpoch === data.epoch && current.owner === "android";
             };
             try {
-              if (!isCurrent()) return deny();
+              if (!isCurrent() || data.principal.kind !== "device") return deny();
               const store = ledger.phoneErrands;
               const command = request.data;
               const { action } = command;
               if (action === "get") {
-                send({ ...envelope, ok: true, action, snapshot: store.getInboxSnapshot() });
+                delete data.phoneUnlock;
+                const epoch = data.epoch;
+                const sessionId = data.sessionId;
+                const challenge: PhoneUnlockOffer | undefined = options.issuePhoneUnlock?.(
+                  data.principal.deviceId,
+                  (): boolean =>
+                    data.sessionId === sessionId &&
+                    data.epoch === epoch &&
+                    isCurrent() &&
+                    data.phoneUnlock === challenge,
+                );
+                if (challenge) data.phoneUnlock = challenge;
+                send({
+                  ...envelope,
+                  ok: true,
+                  action,
+                  snapshot: store.getInboxSnapshot(),
+                  ...(challenge
+                    ? { unlock: { nonce: challenge.nonce, expiresAt: challenge.expiresAt } }
+                    : {}),
+                });
+              } else if (action === "unlock") {
+                const challenge = data.phoneUnlock;
+                if (!challenge || challenge.nonce !== command.nonce) return deny();
+                const approved = await challenge.approve();
+                if (data.phoneUnlock === challenge) delete data.phoneUnlock;
+                if (!approved || !isCurrent()) return deny();
+                send({ ...envelope, ok: true, action });
               } else if (action === "reply") {
                 const { reply } = command;
                 if (

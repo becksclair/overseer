@@ -17,6 +17,7 @@ export type AndroidPhoneInboxTransport = {
   createId?: () => string;
   /** Called when the daemon rejects a pending request with `ok: false`. */
   onRejected?: (reason: string) => void;
+  onUnlockOffer?: (approve: (() => Promise<void>) | undefined) => void;
 };
 
 export type AndroidPhoneInboxClient = PhoneInboxApi & {
@@ -26,7 +27,7 @@ export type AndroidPhoneInboxClient = PhoneInboxApi & {
 };
 
 type PendingRequest = {
-  action: "get" | "reply" | "review" | "remove";
+  action: PhoneInboxWsRequest["action"];
   timer: ReturnType<typeof setTimeout>;
   resolve: (response: PhoneInboxWsResponse) => void;
 };
@@ -57,6 +58,13 @@ export function createAndroidPhoneInboxClient(
   transport: AndroidPhoneInboxTransport,
 ): AndroidPhoneInboxClient {
   const pending = new Map<string, PendingRequest>();
+  let offerGeneration = 0;
+  let expiry: ReturnType<typeof setTimeout> | undefined;
+  function clearOffer() {
+    offerGeneration++;
+    clearTimeout(expiry);
+    transport.onUnlockOffer?.(undefined);
+  }
   const timeoutMs = transport.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const createId = transport.createId ?? (() => crypto.randomUUID());
 
@@ -120,6 +128,8 @@ export function createAndroidPhoneInboxClient(
 
   return {
     async getSnapshot(): Promise<PhoneInboxSnapshot> {
+      clearOffer();
+      const generation = offerGeneration;
       const response = await request("get", (requestId) => ({
         type: "phone_inbox.request",
         requestId,
@@ -127,6 +137,27 @@ export function createAndroidPhoneInboxClient(
       }));
       if (!response.ok) throw new PhoneInboxRequestRejectedError(response.reason);
       if (response.action !== "get") throw new Error("Invalid phone inbox snapshot response.");
+      const unlock = response.unlock;
+      if (
+        unlock &&
+        generation === offerGeneration &&
+        Date.parse(unlock.expiresAt) > Date.now() &&
+        transport.onUnlockOffer
+      ) {
+        expiry = setTimeout(clearOffer, Date.parse(unlock.expiresAt) - Date.now());
+        transport.onUnlockOffer(async () => {
+          if (generation !== offerGeneration || Date.parse(unlock.expiresAt) <= Date.now())
+            throw new Error("Call approval expired.");
+          clearOffer();
+          const result = await request("unlock", (requestId) => ({
+            type: "phone_inbox.request",
+            requestId,
+            action: "unlock",
+            nonce: unlock.nonce,
+          }));
+          if (!result.ok) throw new PhoneInboxRequestRejectedError(result.reason);
+        });
+      }
       return response.snapshot;
     },
 
@@ -176,6 +207,7 @@ export function createAndroidPhoneInboxClient(
     handleMessage(message): boolean {
       if (typeof message !== "object" || message === null) return false;
       if ((message as { type?: unknown }).type === "phone_inbox.invalidated") {
+        clearOffer();
         transport.onRejected?.("Companion access ended.");
         return true;
       }
@@ -198,6 +230,7 @@ export function createAndroidPhoneInboxClient(
     },
 
     rejectPending(reason): void {
+      clearOffer();
       for (const [requestId, entry] of pending) {
         pending.delete(requestId);
         clearTimeout(entry.timer);

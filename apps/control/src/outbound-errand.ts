@@ -2451,6 +2451,13 @@ export class OutboundErrandOrchestrator {
     request: PhoneDecisionReplyRequest,
     isCurrent?: () => boolean,
   ): Promise<PhoneDecisionReplyResponse> {
+    // Bind a private companion answer to the matching live notification, never
+    // to the public transcript. Hangup during scrubbing requires a fresh reply.
+    const notification = isCurrent
+      ? Array.from(this.#activeByPhoneSessionId.values()).find(
+          (call) => call.kind === "owner_callback" && call.decisionCardId === request.cardId,
+        )
+      : undefined;
     const scrubOpts = {
       extraSecrets: this.#options.extraSecrets,
       extraScrubber: this.#options.extraScrubber,
@@ -2482,6 +2489,15 @@ export class OutboundErrandOrchestrator {
     const nowIso = this.#now().toISOString();
     if (this.#closed || (isCurrent && !isCurrent())) return { ok: false, status: "invalid" };
     const pending = this.#store.getDecisionCard(request.cardId);
+    if (
+      notification &&
+      (notification.ending ||
+        this.#activeByPhoneSessionId.get(notification.phoneSessionId) !== notification ||
+        notification.parentErrandId !== pending?.errandId ||
+        !request.singleUseNonce ||
+        pending?.singleUseNonce !== request.singleUseNonce)
+    )
+      return { ok: false, status: "invalid" };
     if (pending?.state === "pending" && pending.errandId) {
       const errand = this.#store.getErrand(pending.errandId);
       if (!errand || ["confirmed", "declined", "cancelled", "failed"].includes(errand.state))
@@ -4013,7 +4029,7 @@ export class OutboundErrandOrchestrator {
           startedAt: active.connectedAt,
           endedAt: nowIso,
           connected,
-          scrubbedSummary: "Owner notification call ended; awaiting private decision.",
+          scrubbedSummary: "Owner notification call ended. No spoken decision was taken.",
           createdAt: nowIso,
         });
         this.#store.markAttemptWrapupCompleted(active.phoneSessionId);

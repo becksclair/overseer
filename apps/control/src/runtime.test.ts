@@ -7108,6 +7108,104 @@ describe("sending work back to the operator", () => {
     },
   );
 
+  test("only an explicit current companion challenge can unlock the same active inbound owner call", async () => {
+    const ledger = new Ledger(":memory:");
+    const deviceId = crypto.randomUUID();
+    const ticket = ledger.createAndroidEnrollmentTicket({
+      origin: "https://fixture.invalid",
+      displayName: "Companion",
+    });
+    ledger.enrollAndroidDevice({
+      ticket: JSON.parse(ticket.payload).ticket,
+      deviceId,
+      credential: "a".repeat(43),
+      displayName: "Companion",
+    });
+    const settings = ledger.phoneLineSettings();
+    const callerNumber = "+34669910242";
+    ledger.setPhoneLineSettings(settings.revision, {
+      ...settings,
+      outboundCompanionDeviceId: deviceId,
+      ownerPhoneNumbers: [callerNumber],
+    });
+    const runtime = await createOperatorRuntime({
+      ledger,
+      operators: new FakeOperatorManager(new FakeOperator()),
+      openAiRealtime: new FakeOpenAiRealtime(),
+      authenticate: (req) =>
+        req.headers.has("x-companion") ? { kind: "device", deviceId } : { kind: "admin" },
+    });
+    const url = "ws://127.0.0.1:" + runtime.port + "/v1/control";
+    const phone = await Inbox.open(url);
+    const companion = await Inbox.open(url, { "x-companion": "yes" });
+    try {
+      await runtime.phoneLinePassphrase.setPassphrase("solar copper falcon");
+      const sessionId = "verify-inbound";
+      const rpc = async (nonce?: string) => {
+        companion.socket.send(
+          JSON.stringify({
+            type: "phone_inbox.request",
+            action: nonce ? "unlock" : "get",
+            nonce,
+            requestId: crypto.randomUUID(),
+          }),
+        );
+        return companion.type("phone_inbox.response");
+      };
+      companion.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "companion-private",
+          provider: "openai",
+          owner: "android",
+        }),
+      );
+      await companion.type("session");
+      phone.socket.send(
+        JSON.stringify({ type: "start", sessionId, provider: "openai", owner: "desktop" }),
+      );
+      const { connectionEpoch } = await phone.type("session");
+      const signal = async (method: string) => {
+        const response = await fetch("http://127.0.0.1:" + runtime.port + "/v1/openai/calls", {
+          method,
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            sessionId,
+            connectionEpoch,
+            ...(method === "POST"
+              ? {
+                  sessionChannel: "phone_call",
+                  callerNumber,
+                  callDirection: "inbound",
+                  sdp: "v=0\r\n",
+                }
+              : {}),
+          }),
+        });
+        expect(response.ok).toBeTrue();
+      };
+      expect((await rpc()).unlock).toBeUndefined();
+      await signal("POST");
+      const old = (await rpc()).unlock?.nonce;
+      expect(old).toHaveLength(64);
+      await signal("DELETE");
+      await signal("POST");
+      expect((await rpc(old)).ok).toBeFalse();
+      expect(runtime.sessionAuthState(sessionId)).toBe("owner_locked");
+      const nonce = (await rpc()).unlock.nonce;
+      expect((await rpc(nonce)).ok).toBeTrue();
+      expect(runtime.sessionAuthState(sessionId)).toBe("owner_unlocked");
+      expect((await rpc(nonce)).ok).toBeFalse();
+      expect((await rpc()).unlock).toBeUndefined();
+      expect(JSON.stringify(ledger.replay("companion-private", 0))).not.toContain(nonce);
+    } finally {
+      companion.socket.close();
+      phone.socket.close();
+      await runtime.close();
+      ledger.close();
+    }
+  });
+
   test("phone-call sessions sandbox external_public tools, expose skyphone after owner unlock, and support direct live control", async () => {
     const dir = mkdtempSync(join(tmpdir(), "overseer-phone-call-tools-"));
     const ledger = new Ledger(join(dir, "ledger.sqlite"));

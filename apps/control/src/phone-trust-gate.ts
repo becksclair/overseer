@@ -602,8 +602,9 @@ export class PhoneTrustGate {
    */
   unlockViaEnrolledDevice(
     approval: EnrolledDeviceUnlockApproval,
+    isCurrent?: () => boolean,
   ): Promise<PhoneEnrolledDeviceUnlockResult> {
-    const run = this.#serial.then(() => this.#processEnrolledDeviceUnlock(approval));
+    const run = this.#serial.then(() => this.#processEnrolledDeviceUnlock(approval, isCurrent));
     this.#serial = run.catch(() => undefined);
     return run;
   }
@@ -1009,6 +1010,7 @@ export class PhoneTrustGate {
 
   async #processEnrolledDeviceUnlock(
     approval: EnrolledDeviceUnlockApproval,
+    isCurrent?: () => boolean,
   ): Promise<PhoneEnrolledDeviceUnlockResult> {
     const runUnlock = async (): Promise<PhoneEnrolledDeviceUnlockResult> => {
       if (this.#authState === "owner_unlocked") {
@@ -1089,7 +1091,11 @@ export class PhoneTrustGate {
         };
       }
 
-      const check = this.#enrolledDeviceUnlock.verifyAndConsume(approval);
+      // The shared throttle or this gate's verification queue may have yielded
+      // while the call ended or the approving device lost its owner role.
+      const check = this.#enrolledDeviceUnlock.verifyAndConsume(
+        isCurrent && !isCurrent() ? { ...approval, deviceAuthenticated: false } : approval,
+      );
       if (!check.ok) {
         return {
           outcome: "rejected",

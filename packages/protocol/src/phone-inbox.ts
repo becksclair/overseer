@@ -212,6 +212,11 @@ export const phoneInboxWsRequestSchema = z.discriminatedUnion("action", [
   z.strictObject({ ...inboxRequest, action: z.literal("get") }),
   z.strictObject({
     ...inboxRequest,
+    action: z.literal("unlock"),
+    nonce: z.string().regex(/^[a-f0-9]{64}$/),
+  }),
+  z.strictObject({
+    ...inboxRequest,
     action: z.literal("reply"),
     reply: phoneDecisionReplyRequestSchema.refine((value) => Boolean(value.singleUseNonce)),
   }),
@@ -234,6 +239,12 @@ export const phoneInboxWsResponseSchema = z.union([
     ok: z.literal(true),
     action: z.literal("get"),
     snapshot: phoneInboxSnapshotSchema,
+    unlock: z
+      .strictObject({
+        nonce: z.string().regex(/^[a-f0-9]{64}$/),
+        expiresAt: z.iso.datetime({ offset: true }),
+      })
+      .optional(),
   }),
   z.strictObject({
     ...inboxResponse,
@@ -241,7 +252,11 @@ export const phoneInboxWsResponseSchema = z.union([
     action: z.literal("reply"),
     result: phoneDecisionReplyResponseSchema,
   }),
-  z.strictObject({ ...inboxResponse, ok: z.literal(true), action: z.enum(["review", "remove"]) }),
+  z.strictObject({
+    ...inboxResponse,
+    ok: z.literal(true),
+    action: z.enum(["review", "remove", "unlock"]),
+  }),
 ]);
 export type PhoneInboxWsResponse = z.infer<typeof phoneInboxWsResponseSchema>;
 export type PhoneInboxSnapshot = z.infer<typeof phoneInboxSnapshotSchema>;

@@ -620,6 +620,19 @@ button:active:not(:disabled) {
   border-radius: 999px;
   background: color-mix(in srgb, var(--t3-chevron) 52%, transparent);
 }
+#unlock-phone-call {
+  position: absolute;
+  top: 0;
+  left: max(0.75rem, env(safe-area-inset-left));
+  min-height: 2.75rem;
+  color: inherit;
+  background: var(--t3-thread-canvas);
+  border: 1px solid var(--overseer-sheet-border);
+  border-radius: 0.75rem;
+}
+.chat-drawer:not([data-open="true"]) #unlock-phone-call {
+  display: none;
+}
 #phone-inbox-root {
   position: absolute;
   top: calc(var(--grip-height, 2.75rem) + 0.35rem);

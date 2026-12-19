@@ -508,8 +508,25 @@ let serviceOnline: boolean | undefined;
 let stopHealthPolling: (() => void) | undefined;
 let sessionConnectionLabel: string | undefined;
 
+const unlockPhoneButton = $<HTMLButtonElement>("#unlock-phone-call");
+let approvePhoneCall: (() => Promise<void>) | undefined;
+unlockPhoneButton.addEventListener("click", () => {
+  const approve = approvePhoneCall;
+  if (
+    approve &&
+    document.visibilityState === "visible" &&
+    confirm(
+      "Are you speaking to Overseer on the current incoming call? Only approve your own call. This gives the caller access to private information and owner tools.",
+    )
+  )
+    void approve().catch(showError);
+});
 let phoneInboxHost: AndroidPhoneInboxHost | undefined;
 const phoneInboxClient = createAndroidPhoneInboxClient({
+  onUnlockOffer: (approve) => {
+    approvePhoneCall = approve;
+    unlockPhoneButton.hidden = !approve;
+  },
   send: async (message) => {
     const { sent } = await Native.sendControl({ message: JSON.stringify(message) });
     return { sent };

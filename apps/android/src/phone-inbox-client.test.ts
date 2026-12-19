@@ -66,6 +66,40 @@ const replyRequest: PhoneDecisionReplyRequest = {
 };
 
 describe("createAndroidPhoneInboxClient", () => {
+  it("offers unlock only after an authorized snapshot and revokes stale approvals", async () => {
+    let approve: (() => Promise<void>) | undefined;
+    const sent: PhoneInboxWsRequest[] = [];
+    const nonce = "a".repeat(64);
+    const client = createAndroidPhoneInboxClient({
+      onUnlockOffer: (offer) => {
+        approve = offer;
+      },
+      send: async (message) => {
+        sent.push(message);
+        client.handleMessage({
+          type: "phone_inbox.response",
+          requestId: message.requestId,
+          ok: true,
+          action: message.action,
+          ...(message.action === "get"
+            ? { snapshot, unlock: { nonce, expiresAt: new Date(Date.now() + 30000).toISOString() } }
+            : {}),
+        });
+        return { sent: true };
+      },
+    });
+    await client.getSnapshot();
+    const stale = approve!;
+    expect(sent.map((v) => v.action)).toEqual(["get"]);
+    client.handleMessage({ type: "phone_inbox.invalidated" });
+    await expect(stale()).rejects.toThrow("expired");
+    await client.getSnapshot();
+    const current = approve!;
+    await current();
+    await expect(current()).rejects.toThrow("expired");
+    expect(sent.map((v) => v.action)).toEqual(["get", "get", "unlock"]);
+    expect(sent[2]).toMatchObject({ nonce });
+  });
   it("validates and routes get, reply, review, and remove through private WS frames", async () => {
     const sent: PhoneInboxWsRequest[] = [];
     let nextId = 1;

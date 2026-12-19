@@ -241,7 +241,11 @@ import {
   type NativeReviewPaths,
 } from "./learning/native-review.ts";
 import type { ExternalPhoneBindOptions } from "./external-phone-policy.ts";
-import { PhoneAuthThrottle, SqlitePhoneAuthThrottleStore } from "./phone-auth-throttle.ts";
+import {
+  PhoneAuthThrottle,
+  PhoneEnrolledDeviceUnlockCoordinator,
+  SqlitePhoneAuthThrottleStore,
+} from "./phone-auth-throttle.ts";
 import {
   createCourierDeliveryMatcher,
   createFastmailCourierEmailSource,
@@ -2415,6 +2419,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       callId: `phone-call:${sessionId}:${crypto.randomUUID()}`,
       callerId: effectiveCallerId,
       throttle: phoneAuthThrottle,
+      enrolledDeviceUnlock: new PhoneEnrolledDeviceUnlockCoordinator(),
       ownerPhoneNumbers: phoneLine.ownerPhoneNumbers,
       ownerNumberTestBypass: phoneLine.ownerNumberTestBypass,
       verifier,
@@ -5522,6 +5527,38 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   },
           }
         : {}),
+      issuePhoneUnlock: (deviceId, isCurrent) => {
+        // Never select among multiple calls. No phone identities or session IDs leave the daemon.
+        if (activePhoneCalls.size !== 1) return;
+        const call = activePhoneCalls.values().next().value;
+        if (!call || call.phase !== "active" || call.callDirection !== "inbound") return;
+        const gate = phoneTrustSessions.get(call.sessionId)?.gate;
+        const valid = () =>
+          !closing &&
+          isCurrent() &&
+          activePhoneCalls.size === 1 &&
+          activePhoneCalls.get(call.sessionId) === call &&
+          phoneTrustSessions.get(call.sessionId)?.gate === gate;
+        if (!gate) return;
+        const challenge = gate.issueEnrolledDeviceUnlockChallenge(deviceId);
+        if (!challenge) return;
+        return {
+          nonce: challenge.oneTimeChallengeNonce,
+          expiresAt: challenge.expiresAt,
+          approve: async () => {
+            const result = await gate.unlockViaEnrolledDevice(
+              {
+                callId: challenge.callId,
+                enrolledDeviceId: deviceId,
+                oneTimeChallengeNonce: challenge.oneTimeChallengeNonce,
+                deviceAuthenticated: true,
+              },
+              valid,
+            );
+            return result.outcome === "unlocked";
+          },
+        };
+      },
       answerPhoneDecision: async (reply, isCurrent) => {
         if (!outboundErrands) throw new Error("Phone decision coordinator is not initialized");
         return outboundErrands.answerDecisionCard(reply, isCurrent);
