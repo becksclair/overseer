@@ -299,6 +299,7 @@ export type BusinessIndexEntry = Readonly<{
 }>;
 
 export type BusinessLookupQuery = {
+  onAmbiguous?: () => void;
   name?: string;
   phoneNumber?: string;
   query?: string;
@@ -2133,37 +2134,34 @@ export class ObsidianBusinessStore {
     const normalizedPhone = query.phoneNumber
       ? normalizeE164PhoneNumber(query.phoneNumber)
       : undefined;
-    if (normalizedPhone) {
-      const byPhone = entries.find((e) => e.phoneNumber === normalizedPhone);
-      if (byPhone) return { entry: byPhone, matchedBy: "phone" };
-    }
-
     const rawName = query.name?.trim() || query.query?.trim();
-    if (!rawName) return undefined;
-
-    // Also allow passing a phone string directly in `query`.
-    const phoneInQuery = normalizeE164PhoneNumber(rawName);
-    if (phoneInQuery) {
-      const byPhone = entries.find((e) => e.phoneNumber === phoneInQuery);
-      if (byPhone) return { entry: byPhone, matchedBy: "phone" };
+    const phone = normalizedPhone ?? (rawName ? normalizeE164PhoneNumber(rawName) : undefined);
+    const normalizedName = rawName ? normalizeLookupText(rawName) : "";
+    const names = normalizedName
+      ? entries.filter(
+          (entry) =>
+            normalizeLookupText(entry.businessName) === normalizedName ||
+            entry.aliases.some((alias) => normalizeLookupText(alias) === normalizedName),
+        )
+      : [];
+    const phones = phone ? entries.filter((entry) => entry.phoneNumber === phone) : [];
+    if (names.length > 1 || phones.length > 1) return "ambiguous";
+    const byName = names[0];
+    const byPhone = phones[0];
+    if (byPhone) {
+      if (query.name && !normalizeE164PhoneNumber(query.name) && byName !== byPhone)
+        return "ambiguous";
+      return { entry: byPhone, matchedBy: "phone" };
     }
-
-    const normalizedName = normalizeLookupText(rawName);
-    if (!normalizedName) return undefined;
-
-    // Exact canonical name match
-    for (const entry of entries) {
-      if (normalizeLookupText(entry.businessName) === normalizedName) {
-        return { entry, matchedBy: "name" };
-      }
+    if (byName) {
+      if (normalizedPhone && byName.phoneNumber && normalizedPhone !== byName.phoneNumber)
+        return "ambiguous";
+      return {
+        entry: byName,
+        matchedBy: normalizeLookupText(byName.businessName) === normalizedName ? "name" : "alias",
+      };
     }
-
-    // Exact alias match
-    for (const entry of entries) {
-      if (entry.aliases.some((alias) => normalizeLookupText(alias) === normalizedName)) {
-        return { entry, matchedBy: "alias" };
-      }
-    }
+    if (!rawName || !normalizedName) return undefined;
 
     // Specific token match (requires >= 2 matching tokens for multi-token queries; fails closed on ties).
     const queryTokens = [...new Set(tokenizeLookup(rawName))];
@@ -2210,7 +2208,10 @@ export class ObsidianBusinessStore {
     // Fast path: O(1) read of merged `_Directory.md` + legacy `_Index.md`.
     const indexEntries = await this.readIndex();
     const indexHit = this.#matchEntries(indexEntries, query);
-    if (indexHit === "ambiguous") return undefined;
+    if (indexHit === "ambiguous") {
+      query.onAmbiguous?.();
+      return undefined;
+    }
     if (indexHit) {
       return { ...indexHit, resolvedVia: "index" };
     }
@@ -2276,7 +2277,11 @@ export class ObsidianBusinessStore {
     }
 
     const scanHit = this.#matchEntries(scannedEntries, query);
-    return scanHit && scanHit !== "ambiguous" ? { ...scanHit, resolvedVia: "scan" } : undefined;
+    if (scanHit === "ambiguous") {
+      query.onAmbiguous?.();
+      return undefined;
+    }
+    return scanHit ? { ...scanHit, resolvedVia: "scan" } : undefined;
   }
 
   /** Reads ONLY the requested scoped owner preference notes, scrubbed and tagged `owner_instruction`. */

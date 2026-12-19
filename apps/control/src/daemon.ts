@@ -41,7 +41,8 @@ import { OnePasswordSecretPlane } from "./onepassword-secrets.ts";
 import { PhoneCallLearningStore } from "./phone-call-learning.ts";
 import { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
 import { PhoneLineControlBridge } from "./phone-line-control.ts";
-import { createDaemonOutboundResearchSources } from "./outbound-errand.ts";
+import { createDaemonPreCallSources } from "./outbound-errand.ts";
+import { configureObsidianBusinessStore, type ObsidianBusinessStore } from "./obsidian-business.ts";
 import { configurePersonalReferenceRead } from "./personal-reference-tool.ts";
 import { configureNowFollowupWrite } from "./now-followup-tool.ts";
 import {
@@ -100,7 +101,7 @@ import { desktopWindowObservation } from "./mac-window-observation.ts";
 import { sweepSkyCuaObservations } from "./sky-cua-client.ts";
 import { codingWorkerTarget, createCodingWorkerLane, releaseCodingWorkers } from "./worker-lane.ts";
 import { createGeminiEphemeralTokenIssuer } from "./gemini-ephemeral-token.ts";
-import { controlListener, StartupError } from "./daemon-config.ts";
+import { controlListener, phoneErrandVault, StartupError } from "./daemon-config.ts";
 import { overseerLedgerPath } from "./project-directory.ts";
 import { LazyT3OperatorManager } from "./t3-operator-manager.ts";
 import {
@@ -300,6 +301,8 @@ async function startDaemon(
   if (gmailLabelRead)
     console.log("The desktop Brain can count messages with the selected Gmail label");
   let obsidian: Awaited<ReturnType<typeof configureObsidianRead>>;
+  const errandVault = phoneErrandVault(process.env);
+  let businesses: ObsidianBusinessStore | undefined;
   let personalReference: Awaited<ReturnType<typeof configurePersonalReferenceRead>>;
   let nowFollowup: Awaited<ReturnType<typeof configureNowFollowupWrite>>;
   const phoneToolsFixturePath = process.env.OVERSEER_SELFTEST_PHONE_TOOLS_FIXTURE;
@@ -1384,37 +1387,46 @@ async function startDaemon(
     onePassword,
     phoneLinePassphrase,
     phoneLineControl,
+    courierReceiptMail: phoneToolsFixture ? undefined : fastmailRead,
     phoneDataScrubber,
-    outboundResearchSources: createDaemonOutboundResearchSources({
-      hindsight,
-      obsidian: () => obsidian,
-      fastmailRead,
-      ...(phoneToolsFixture
-        ? (() => {
-            const fixtureSources = createFixtureLookupSources(phoneToolsFixture);
-            return {
-              ...(fixtureSources.email ? { emailToolBinding: fixtureSources.email } : {}),
-              ...(fixtureSources.whatsapp ? { whatsappToolBinding: fixtureSources.whatsapp } : {}),
-              ...(fixtureSources.hindsight
-                ? { hindsightToolBinding: fixtureSources.hindsight }
-                : {}),
-            };
-          })()
-        : {}),
-      googlePlacesApiKey: process.env.OVERSEER_GOOGLE_PLACES_API_KEY,
-      placeSearch: process.env.OVERSEER_GOOGLE_PLACES_API_KEY
-        ? googlePlaceSearch(process.env.OVERSEER_GOOGLE_PLACES_API_KEY)
-        : photonPlaceSearch(),
-      getOwnerPhoneNumbers: () => ledger.phoneLineSettings().ownerPhoneNumbers,
-      publicWebBinding: () => {
-        const ownerPhoneNumbers = ledger.phoneLineSettings().ownerPhoneNumbers;
-        return phoneToolsFixture
-          ? createFixturePublicWebVerifyBinding(phoneToolsFixture, ownerPhoneNumbers)
-          : createPublicWebVerifyBinding({
-              braveSearchApiKey: process.env.BRAVE_SEARCH_API_KEY,
-              ownerPhoneNumbers,
-            });
-      },
+    preCallResearch: () => ({
+      obsidianStore: businesses,
+      sources: createDaemonPreCallSources({
+        ...(!phoneToolsFixture
+          ? {
+              hindsight,
+              fastmailRead,
+              googlePlacesApiKey: process.env.OVERSEER_GOOGLE_PLACES_API_KEY,
+              placeSearch: process.env.OVERSEER_GOOGLE_PLACES_API_KEY
+                ? googlePlaceSearch(process.env.OVERSEER_GOOGLE_PLACES_API_KEY)
+                : photonPlaceSearch(),
+            }
+          : {}),
+        ...(phoneToolsFixture
+          ? (() => {
+              const fixtureSources = createFixtureLookupSources(phoneToolsFixture);
+              return {
+                ...(fixtureSources.email ? { emailToolBinding: fixtureSources.email } : {}),
+                ...(fixtureSources.whatsapp
+                  ? { whatsappToolBinding: fixtureSources.whatsapp }
+                  : {}),
+                ...(fixtureSources.hindsight
+                  ? { hindsightToolBinding: fixtureSources.hindsight }
+                  : {}),
+              };
+            })()
+          : {}),
+        getOwnerPhoneNumbers: () => ledger.phoneLineSettings().ownerPhoneNumbers,
+        publicWebBinding: () => {
+          const ownerPhoneNumbers = ledger.phoneLineSettings().ownerPhoneNumbers;
+          return phoneToolsFixture
+            ? createFixturePublicWebVerifyBinding(phoneToolsFixture, ownerPhoneNumbers)
+            : createPublicWebVerifyBinding({
+                braveSearchApiKey: process.env.BRAVE_SEARCH_API_KEY,
+                ownerPhoneNumbers,
+              });
+        },
+      }),
     }),
     personalReference: (sessionId) =>
       personalReference
@@ -1431,7 +1443,7 @@ async function startDaemon(
     nowFollowup: (sessionId) =>
       !sessionId
         ? nowFollowup
-        : nowFollowup
+        : !errandVault.privateOnly && nowFollowup
           ? {
               bind: (isCurrent) => {
                 const bound = nowFollowup?.bind(isCurrent);
@@ -1748,6 +1760,14 @@ async function startDaemon(
   let closing = false;
   const vaultRoot = process.env.OVERSEER_OBSIDIAN_VAULT_ROOT;
   await Promise.all([
+    configureObsidianBusinessStore(
+      errandVault.root,
+      () => console.error("Assistant business notes are unavailable"),
+      { asyncScrubber: phoneDataScrubber },
+    ).then((store) => {
+      if (closing) store?.[Symbol.dispose]();
+      else businesses = store;
+    }),
     configureObsidianRead(vaultRoot, () => console.error("Obsidian note reading is unavailable"), {
       pathsJson: process.env.OVERSEER_OBSIDIAN_DISCOVERY_PATHS,
       onInvalid: () => console.error("Obsidian note discovery has invalid configuration"),
@@ -1768,7 +1788,7 @@ async function startDaemon(
       })
       .catch(() => undefined),
     configureNowFollowupWrite(
-      vaultRoot,
+      errandVault.root,
       () => console.error("Now.md follow-up writing is unavailable"),
       { asyncScrubber: phoneDataScrubber },
     )
@@ -1797,6 +1817,7 @@ async function startDaemon(
   return async () => {
     closing = true;
     shutdown.abort();
+    businesses?.[Symbol.dispose]();
     obsidian?.[Symbol.dispose]();
     personalReference?.[Symbol.dispose]();
     nowFollowup?.[Symbol.dispose]();

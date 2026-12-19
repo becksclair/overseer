@@ -7,6 +7,8 @@
 @import "./plan-checklist-panel.css";
 @import "./usage-panel.css";
 @import "./phone-call-panel.css";
+@import "./phone-inbox.css";
+@import "./phone-decision-card.css";
 
 .action-approval-card {
   display: grid;

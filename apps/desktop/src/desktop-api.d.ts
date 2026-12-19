@@ -237,6 +237,14 @@ interface Window {
       hangup(body?: { reason?: string; sessionId?: string }): Promise<SettingsResponse>;
       takeOver(body?: { reason?: string; sessionId?: string }): Promise<SettingsResponse>;
     };
+    phoneInbox: {
+      getSnapshot(): Promise<SettingsResponse>;
+      reply(
+        body: import("@overseer/protocol").PhoneDecisionReplyRequest,
+      ): Promise<SettingsResponse>;
+      review(itemId: string): Promise<SettingsResponse>;
+      remove(itemId: string): Promise<SettingsResponse>;
+    };
     devices: {
       issueEnrollment(): Promise<SettingsResponse>;
       list(): Promise<SettingsResponse>;

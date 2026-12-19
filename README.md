@@ -1040,6 +1040,16 @@ be free of symlinks. Desktop imports allow 64 commands per package and a total o
 import is running before removing an empty `~/.overseer/plugins/.overseer-desktop-import`
 directory with `rmdir`.
 
+### Use business notes and Now.md for phone errands only
+
+Set `OVERSEER_PHONE_ERRAND_VAULT_ROOT` to the absolute vault root in the
+daemon environment and restart. This enables scoped business and preference
+lookups and tracked errand follow-ups in `00 System/Now.md`. It does not give
+a caller a note reader or a direct follow-up writer, or enable the general
+desktop note tools. Leave it unset to disable this integration. An explicitly
+configured general vault below takes precedence. Phone tool fixtures ignore
+the errand-only setting.
+
 ### Read an exact Obsidian note
 
 Set `OVERSEER_OBSIDIAN_VAULT_ROOT` to the absolute path of a vault directory or

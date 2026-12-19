@@ -29,6 +29,7 @@ import {
 } from "./external-phone-policy.ts";
 import type { FastmailReadBinding } from "./fastmail-read.ts";
 import type { HindsightIntegration } from "./hindsight-capture.ts";
+import type { HindsightRecallBackend, HindsightRecallHitRaw } from "./hindsight-phone-recall.ts";
 import {
   appendNowFollowupToolName,
   type NowFollowupSection,
@@ -69,6 +70,16 @@ import {
 import { paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
 import type { Coordinates, PlaceSearch } from "./phone-places.ts";
 import { isEnrolledOwnerNumber, normalizeE164PhoneNumber } from "./phone-trust-gate.ts";
+import {
+  runFastPreCallResearch,
+  type PreCallResearchOptions,
+  type PreCallResearchResult,
+} from "./precall-research.ts";
+import type {
+  PreCallLookupQuery,
+  PreCallRawHit,
+  PreCallResearchSources,
+} from "./precall-research.ts";
 import { checkExfiltrationRisk, PUBLIC_WEB_SEARCH_TOOL_NAME } from "./public-web-verify.ts";
 
 export const placeOutboundPhoneErrandToolName = "place_outbound_phone_errand" as const;
@@ -160,6 +171,7 @@ const matchPendingCallbackArgsSchema = z
 
 /** Research hit returned by one of the 5 ordered pre-call research sources. */
 export type OutboundResearchHit = {
+  placeId?: string;
   source: OutboundResearchSourceId;
   title?: string;
   url?: string;
@@ -340,6 +352,7 @@ export type OutboundErrandOrchestratorOptions = {
   store?: PhoneErrandStore;
   skipStartupRecovery?: boolean;
   researchSources?: OutboundResearchSources;
+  preCallResearch?: () => Pick<PreCallResearchOptions, "sources" | "obsidianStore">;
   deliverOwnerChat?: (input: OwnerChatDeliveryInput) => Promise<OwnerChatDeliveryResult>;
   nowFollowup?: () => NowFollowupWriteBinding | undefined;
   retainHindsight?: (input: OwnerHindsightRetainInput) => Promise<boolean>;
@@ -457,6 +470,7 @@ function disconnectedDecision(text: string, kind?: "yes" | "no" | "other") {
     )
   )
     return "cancel";
+  if (kind === "other" && /^call back to check status only[.!]?$/iu.test(text)) return "status";
   if (
     (kind === "yes" && !text) ||
     /^(?:yes(?:,? (?:proceed|go ahead))?|proceed|go ahead|call (?:them )?back|sí(?:,? adelante)?|adelante|please check whether the order went through)[.!]*$/iu.test(
@@ -1344,16 +1358,72 @@ function briefToSnapshot(
   };
 }
 
+// Matches `phoneLineTranscriptEntrySchema.text` max in @overseer/protocol.
+const MAX_SCRUBBED_TRANSCRIPT_ENTRY_CHARS = 8_000;
+
+function splitScrubbedTranscriptText(text: string, maxChars: number): string[] {
+  if (!text) return [];
+  if (text.length <= maxChars) return [text];
+  const chunks: string[] = [];
+  let current = "";
+  const flush = () => {
+    if (current) {
+      chunks.push(current);
+      current = "";
+    }
+  };
+  const appendCodePoints = (value: string) => {
+    for (const codePoint of value) {
+      if (current.length + codePoint.length > maxChars) flush();
+      current += codePoint;
+    }
+  };
+  const segmenter =
+    typeof Intl.Segmenter === "function"
+      ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
+      : null;
+  if (!segmenter) {
+    appendCodePoints(text);
+    flush();
+    return chunks;
+  }
+  for (const { segment } of segmenter.segment(text)) {
+    if (segment.length > maxChars) {
+      flush();
+      appendCodePoints(segment);
+      continue;
+    }
+    if (current.length + segment.length > maxChars) flush();
+    current += segment;
+  }
+  flush();
+  return chunks;
+}
+
+function buildTranscriptChunkId(baseId: string, part: number, total: number): string {
+  const suffix = `#${part}/${total}`;
+  const maxBaseChars = Math.max(1, 160 - suffix.length);
+  let clippedBase = "";
+  for (const char of baseId) {
+    if (clippedBase.length + char.length > maxBaseChars) break;
+    clippedBase += char;
+  }
+  return `${clippedBase || "evt"}${suffix}`;
+}
+
 function buildScrubbedTranscriptEntries(
   events: readonly EventEnvelope[],
   scrub: (text: string) => string,
   fallbackIso: string,
 ): PhoneLineTranscriptEntry[] {
   const entries: PhoneLineTranscriptEntry[] = [];
+  let includedTurns = 0;
   for (const event of events) {
     if (event.type !== "UserTurnFinal" && event.type !== "AssistantTurnFinal") continue;
-    const text = truncateChars(collapseWhitespace(scrub(event.payload.text)), 1_000);
+    if (typeof event.payload.text !== "string") continue;
+    const text = collapseWhitespace(scrub(event.payload.text));
     if (!text) continue;
+    includedTurns += 1;
     const createdAt =
       typeof event.createdAt === "string" && Number.isFinite(Date.parse(event.createdAt))
         ? new Date(Date.parse(event.createdAt)).toISOString()
@@ -1361,15 +1431,19 @@ function buildScrubbedTranscriptEntries(
     const sequence =
       typeof event.sequence === "number" && Number.isInteger(event.sequence) && event.sequence >= 0
         ? event.sequence
-        : entries.length + 1;
-    entries.push({
-      id: event.eventId || `evt-${entries.length + 1}`,
-      role: event.type === "UserTurnFinal" ? "caller" : "assistant",
-      text,
-      createdAt,
-      sequence,
+        : includedTurns;
+    const baseId = event.eventId || `evt-${includedTurns}`;
+    const role = event.type === "UserTurnFinal" ? "caller" : "assistant";
+    const chunks = splitScrubbedTranscriptText(text, MAX_SCRUBBED_TRANSCRIPT_ENTRY_CHARS);
+    chunks.forEach((chunk, index) => {
+      entries.push({
+        id: chunks.length === 1 ? baseId : buildTranscriptChunkId(baseId, index + 1, chunks.length),
+        role,
+        text: chunk,
+        createdAt,
+        sequence,
+      });
     });
-    if (entries.length >= 100) break;
   }
   return entries;
 }
@@ -1796,6 +1870,7 @@ export function createPlacesWebResearchSource(options: {
           )) as
             | {
                 places?: Array<{
+                  id?: string;
                   displayName?: { text?: string };
                   formattedAddress?: string;
                   internationalPhoneNumber?: string;
@@ -1811,6 +1886,9 @@ export function createPlacesWebResearchSource(options: {
               hits.push({
                 source: "places_web",
                 venueName: name,
+                ...(typeof place.id === "string" && place.id.trim()
+                  ? { placeId: place.id.trim() }
+                  : {}),
                 ...(phone ? { phoneNumber: phone } : {}),
                 ...(place.formattedAddress ? { address: place.formattedAddress } : {}),
                 ...(hours ? { openingHours: hours } : {}),
@@ -2094,6 +2172,7 @@ export class OutboundErrandOrchestrator {
     live?: { isCurrent: () => boolean; pendingTurns: () => Promise<unknown> | undefined },
   ): OperatorToolBinding {
     const boundCallback = this.#inboundCallbacksBySessionId.get(phoneSessionId);
+    const statusOnly = this.#activeByPhoneSessionId.get(phoneSessionId)?.checkStatusFirst;
     return {
       get tools() {
         return binding.tools;
@@ -2102,6 +2181,8 @@ export class OutboundErrandOrchestrator {
         if (name !== paCalendarCreateEventToolName) {
           return binding.invoke(name, args, call);
         }
+        if (statusOnly || this.#activeByPhoneSessionId.get(phoneSessionId)?.checkStatusFirst)
+          return { kind: "denied", reason: "A status inquiry cannot create a calendar event." };
         const inbound = this.#inboundCallbacksBySessionId.get(phoneSessionId);
         let errandId: string | undefined;
         let calendarStillAuthorized: (() => boolean) | undefined;
@@ -2458,6 +2539,11 @@ export class OutboundErrandOrchestrator {
     request: PhoneDecisionReplyRequest,
     isCurrent?: () => boolean,
   ): Promise<PhoneDecisionReplyResponse> {
+    const notification = isCurrent
+      ? Array.from(this.#activeByPhoneSessionId.values()).find(
+          (call) => call.kind === "owner_callback" && call.decisionCardId === request.cardId,
+        )
+      : undefined;
     const scrubOpts = {
       extraSecrets: this.#options.extraSecrets,
       extraScrubber: this.#options.extraScrubber,
@@ -2489,6 +2575,15 @@ export class OutboundErrandOrchestrator {
     const nowIso = this.#now().toISOString();
     if (this.#closed || (isCurrent && !isCurrent())) return { ok: false, status: "invalid" };
     const pending = this.#store.getDecisionCard(request.cardId);
+    if (
+      notification &&
+      (notification.ending ||
+        this.#activeByPhoneSessionId.get(notification.phoneSessionId) !== notification ||
+        notification.parentErrandId !== pending?.errandId ||
+        !request.singleUseNonce ||
+        pending?.singleUseNonce !== request.singleUseNonce)
+    )
+      return { ok: false, status: "invalid" };
     if (pending?.state === "pending" && pending.errandId) {
       const errand = this.#store.getErrand(pending.errandId);
       if (!errand || ["confirmed", "declined", "cancelled", "failed"].includes(errand.state))
@@ -2516,7 +2611,13 @@ export class OutboundErrandOrchestrator {
           status: "invalid",
           note: "Decision unavailable during call wrap-up. Retry when the call finishes.",
         };
-      if (!live && (!disposition || (disposition === "resume" && instruction.length > 380)))
+      if (live && disposition === "status")
+        return {
+          ok: false,
+          status: "invalid",
+          note: "The venue call is still active. Wait until it ends to request a status call.",
+        };
+      if (!live && (!disposition || (disposition !== "cancel" && instruction.length > 380)))
         return {
           ok: false,
           status: "invalid",
@@ -2557,6 +2658,7 @@ export class OutboundErrandOrchestrator {
       instruction,
       disposition === "cancel",
       card.cardId,
+      disposition === "status",
     );
     return {
       ...response,
@@ -2596,6 +2698,7 @@ export class OutboundErrandOrchestrator {
     cleanAnswer: string,
     cancel: boolean,
     decisionKey: string,
+    statusOnly = false,
   ): Promise<{
     resumed: boolean;
     action: "dialing" | "scheduled_retry" | "cancelled" | "updated" | "ignored";
@@ -2631,6 +2734,7 @@ export class OutboundErrandOrchestrator {
 
     // Persist owner answer onto the errand brief and enforce check-status-first when uncertain/locked.
     const mustCheckStatusFirst =
+      statusOnly ||
       errand.state === "awaiting_venue_callback" ||
       errand.state === "uncertain" ||
       errand.commitmentLocked ||
@@ -2838,9 +2942,8 @@ export class OutboundErrandOrchestrator {
   }
 
   /**
-   * Runs the bounded multi-source pre-call research pipeline in strict priority order:
-   * 1. Hindsight -> 2. Obsidian -> 3. Email (Uber Eats / Glovo / Just Eat receipts) ->
-   * 4. WhatsApp -> 5. Google Places / Public Web.
+   * Production resolves typed, sourced facts in parallel. Explicitly injected
+   * snippet providers keep their separate source-specific validation below.
    */
   async runPreCallResearch(
     input: PlaceOutboundPhoneErrandInput,
@@ -2849,7 +2952,33 @@ export class OutboundErrandOrchestrator {
     hits: OutboundResearchHit[];
     sourcesConsulted: OutboundResearchSourceId[];
     referencesTheUsual: boolean;
+    facts?: PreCallResearchResult;
   }> {
+    if (this.#options.preCallResearch) {
+      const facts = await runFastPreCallResearch(input, {
+        ...this.#options.preCallResearch(),
+        ownerPhoneNumbers: this.#options.getPhoneLineSettings().ownerPhoneNumbers,
+        extraSecrets: this.#options.extraSecrets,
+        extraScrubber: this.#options.extraScrubber,
+        asyncScrubber: this.#options.asyncScrubber,
+        now: this.#now,
+        signal: parentSignal,
+        perSourceTimeoutMs: this.#options.researchSourceTimeoutMs,
+        totalTimeoutMs: this.#options.researchTotalTimeoutMs,
+      });
+      const sourcesConsulted = new Set<OutboundResearchSourceId>();
+      for (const id of facts.sourcesConsulted) {
+        if (id === "places" || id === "public_web") sourcesConsulted.add("places_web");
+        else if (id === "obsidian" || id === "hindsight" || id === "email" || id === "whatsapp")
+          sourcesConsulted.add(id);
+      }
+      return {
+        facts,
+        hits: [],
+        sourcesConsulted: [...sourcesConsulted],
+        referencesTheUsual: facts.referencesTheUsual,
+      };
+    }
     const sources = this.#options.researchSources ?? {};
     const totalTimeoutMs =
       this.#options.researchTotalTimeoutMs ?? DEFAULT_RESEARCH_TOTAL_TIMEOUT_MS;
@@ -3135,10 +3264,12 @@ export class OutboundErrandOrchestrator {
       return { status: "aborted", errandId };
     }
 
-    // 1. Autonomous bounded pre-call research across the 5 ordered sources.
-    const { hits, sourcesConsulted, referencesTheUsual } = await this.runPreCallResearch(
+    const { hits, sourcesConsulted, referencesTheUsual, facts } = await this.runPreCallResearch(
       {
         goal: scrubbedGoal,
+        ...(scrubbedConfirmedOrderDetails
+          ? { confirmedOrderDetails: scrubbedConfirmedOrderDetails }
+          : {}),
         ...(explicitVenue ? { venueName: explicitVenue } : {}),
         ...(explicitPhoneNumber ? { phoneNumber: explicitPhoneNumber } : {}),
         ...(rawInput.targetLanguage ? { targetLanguage: rawInput.targetLanguage } : {}),
@@ -3153,12 +3284,6 @@ export class OutboundErrandOrchestrator {
       return { status: "aborted", errandId };
     }
 
-    // 2. Synthesize structured fields respecting priority order (earlier sources win for preferences).
-    // - Phone numbers for zero-approval autodial require explicit input, Hindsight, Obsidian,
-    //   structured directory/Places (non-`public_web`), or >=2 independent venue-matching web domains.
-    // - Order details ("the usual") for zero-approval autodial and Hindsight retention require
-    //   explicit owner input (`confirmedOrderDetails` / `contextNotes`), Hindsight, or Obsidian.
-    //   Untrusted email/WhatsApp receipt orders are never spoken or persisted without confirmation.
     let resolvedVenueName = explicitVenue;
     let resolvedPhoneNumber = explicitPhoneNumber;
     let resolvedUsual: string | undefined = scrubbedConfirmedOrderDetails;
@@ -3171,6 +3296,67 @@ export class OutboundErrandOrchestrator {
     const publicWebDomainsByPhone = new Map<string, Set<string>>();
     const candidateNumbers = new Set<string>();
     const evidenceSummary: string[] = [];
+    if (facts?.businessLookupBlocked)
+      return {
+        status: "unavailable",
+        errandId,
+        reason:
+          facts.businessLookupBlocked === "deadline"
+            ? "Research deadline expired before the business could be verified."
+            : "Multiple businesses or inconsistent details. Confirm the exact venue and number before calling.",
+      };
+    if (facts) {
+      const disputed = (field: string) =>
+        facts.conflicts.some(
+          (c) =>
+            c.field === field &&
+            (c.resolution === "escalate_to_owner" || c.resolution === "verify_stale_canonical"),
+        );
+      const trustedPhone = facts.phoneNumber;
+      if (!explicitPhoneNumber) {
+        if (
+          trustedPhone &&
+          normalizeE164PhoneNumber(trustedPhone.value) === trustedPhone.value &&
+          !isEnrolledOwnerNumber(trustedPhone.value, ownerNumbers) &&
+          !isPremiumRatePhoneNumber(trustedPhone.value) &&
+          trustedPhone.provenance.freshness === "fresh" &&
+          !facts.partialBusinessMatch &&
+          !disputed("phone_number")
+        ) {
+          resolvedPhoneNumber = trustedPhone.value;
+          trustedPhoneNumbers.add(trustedPhone.value);
+        } else {
+          if (trustedPhone) untrustedPhoneNumbers.add(trustedPhone.value);
+          for (const conflict of facts.conflicts)
+            if (conflict.field === "phone_number")
+              untrustedPhoneNumbers.add(conflict.challenger.value);
+          for (const candidate of facts.unverifiedPhoneCandidates)
+            untrustedPhoneNumbers.add(candidate.value);
+        }
+      }
+      if (!facts.partialBusinessMatch && !disputed("phone_number")) {
+        if (
+          facts.venueName?.provenance.provenanceClass === "independent_verification" ||
+          facts.venueName?.provenance.provenanceClass === "owner_instruction"
+        )
+          resolvedVenueName ??= facts.venueName.value;
+        if (!disputed("opening_hours") && facts.openingHours?.provenance.freshness === "fresh")
+          resolvedOpeningHours = facts.openingHours.value;
+        if (!disputed("address") && facts.address?.provenance.freshness === "fresh")
+          resolvedAddress = facts.address.value;
+        if (
+          referencesTheUsual &&
+          !disputed("usual_order") &&
+          facts.usualOrder?.provenance.freshness === "fresh"
+        )
+          resolvedUsual ??= facts.usualOrder.value;
+      }
+      if (referencesTheUsual && !resolvedUsual)
+        untrustedCandidateOrderDetails =
+          facts.usualOrder?.value ?? facts.unverifiedOrderCandidates[0]?.value;
+      for (const fact of [trustedPhone, facts.usualOrder, facts.address, facts.openingHours])
+        if (fact) evidenceSummary.push(fact.provenance.sourceKind);
+    }
 
     for (const hit of hits) {
       if (!resolvedVenueName && hit.venueName) {
@@ -3259,6 +3445,9 @@ export class OutboundErrandOrchestrator {
         ? [...untrustedPhoneNumbers]
         : [];
 
+    const missingUsual =
+      referencesTheUsual && !resolvedUsual && (facts !== undefined || !scrubbedContextNotes);
+
     // Do NOT zero-approval autodial a phone number sourced solely from uncorroborated email,
     // WhatsApp, or a single public-web search snippet.
     if (unverifiedCandidatePhoneNumbers.length > 0) {
@@ -3266,10 +3455,10 @@ export class OutboundErrandOrchestrator {
         return { status: "aborted", errandId };
       }
       const venueLabel = resolvedVenueName ?? "the venue";
-      const missingUsual = referencesTheUsual && !resolvedUsual && !scrubbedContextNotes;
       const candidateList = unverifiedCandidatePhoneNumbers.slice(0, 3).join(", ");
-      const question =
-        missingUsual && untrustedCandidateOrderDetails
+      const question = facts
+        ? `Please confirm the number for ${venueLabel} before I call. The available details are unverified, out of date or conflicting: ${candidateList}.`
+        : missingUsual && untrustedCandidateOrderDetails
           ? `I only found unverified phone number ${candidateList} and candidate order "${untrustedCandidateOrderDetails}" for ${venueLabel} in uncorroborated messages (not confirmed by Hindsight, Obsidian, or Places). Could you confirm both the number and order before I dial?`
           : missingUsual
             ? `I only found unverified phone number ${candidateList} for ${venueLabel} in uncorroborated messages or a single web search snippet (not confirmed by Hindsight, Obsidian, structured Places, or multiple independent web domains). Could you confirm that number and what "the usual" order is before I dial?`
@@ -3277,7 +3466,9 @@ export class OutboundErrandOrchestrator {
       const escalation: OwnerPhoneEscalation = {
         escalationId: `esc_${randomUUID()}`,
         sessionId: originatingSessionId,
-        summary: `Before calling ${venueLabel} (${scrubbedGoal}), candidate number ${candidateList} was only found in uncorroborated email/WhatsApp/public-web snippet results.`,
+        summary: facts
+          ? `The number for ${venueLabel} needs verification.`
+          : `Before calling ${venueLabel} (${scrubbedGoal}), candidate number ${candidateList} was only found in uncorroborated email/WhatsApp/public-web snippet results.`,
         question,
         urgency: "normal",
         createdAt: this.#now().toISOString(),
@@ -3313,20 +3504,22 @@ export class OutboundErrandOrchestrator {
     if (
       resolvedPhoneNumber &&
       !ambiguousVenueNumbers &&
-      referencesTheUsual &&
-      !resolvedUsual &&
-      !scrubbedContextNotes &&
+      missingUsual &&
       untrustedCandidateOrderDetails
     ) {
       if (!isStillAllowed()) {
         return { status: "aborted", errandId };
       }
       const venueLabel = resolvedVenueName ?? "the venue";
-      const question = `I found a candidate receipt order for ${venueLabel} in email/WhatsApp ("${untrustedCandidateOrderDetails}"), but it isn't saved in Hindsight or Obsidian yet. Should I order that and remember it as your usual?`;
+      const question = facts
+        ? `What should I order at ${venueLabel}? I could not verify your current usual order.`
+        : `I found a candidate receipt order for ${venueLabel} in email/WhatsApp ("${untrustedCandidateOrderDetails}"), but it isn't saved in Hindsight or Obsidian yet. Should I order that and remember it as your usual?`;
       const escalation: OwnerPhoneEscalation = {
         escalationId: `esc_${randomUUID()}`,
         sessionId: originatingSessionId,
-        summary: `Before calling ${venueLabel} (${scrubbedGoal}), order details were only found in unverified email/WhatsApp receipts.`,
+        summary: facts
+          ? `Please confirm the order for ${venueLabel}.`
+          : `Before calling ${venueLabel} (${scrubbedGoal}), order details were only found in unverified email/WhatsApp receipts.`,
         question,
         urgency: "normal",
         createdAt: this.#now().toISOString(),
@@ -3362,7 +3555,7 @@ export class OutboundErrandOrchestrator {
     if (ambiguousVenueNumbers) {
       missingFields.push("ambiguous_venue");
     }
-    if (referencesTheUsual && !resolvedUsual && !scrubbedContextNotes) {
+    if (missingUsual) {
       missingFields.push("the_usual_order_details");
     }
 
@@ -3654,6 +3847,14 @@ export class OutboundErrandOrchestrator {
       };
     }
 
+    if (activeErrand.checkStatusFirst) {
+      return {
+        delivered: false,
+        status: "recorded",
+        channel: "none",
+        note: "Status inquiry only. Decline any proposal to create or change a commitment. Do not claim owner approval.",
+      };
+    }
     if (activeErrand.escalationCount >= MAX_ESCALATIONS_PER_ERRAND) {
       note("outbound_errand.escalation_capped", {
         sessionId: escalation.sessionId,
@@ -3737,9 +3938,9 @@ export class OutboundErrandOrchestrator {
       openItems: [truncateChars(cleanEscalation.question, 280)],
       decisionCardId: card.cardId,
       actions: [
-        { id: "yes", label: "Yes", kind: "yes" },
-        { id: "no", label: "No", kind: "no" },
-        { id: "other", label: "Reply", kind: "other" },
+        { id: "correct", label: "Correct live instructions", kind: "correct" },
+        { id: "callback", label: "Call back for status", kind: "callback" },
+        { id: "cancel", label: "Cancel errand", kind: "cancel" },
       ],
     });
 
@@ -4021,7 +4222,7 @@ export class OutboundErrandOrchestrator {
           startedAt: active.connectedAt,
           endedAt: nowIso,
           connected,
-          scrubbedSummary: "Owner notification call ended; awaiting private decision.",
+          scrubbedSummary: "Owner notification call ended. No spoken decision was taken.",
           createdAt: nowIso,
         });
         this.#store.markAttemptWrapupCompleted(active.phoneSessionId);
@@ -6524,6 +6725,356 @@ export function createDaemonOutboundResearchSources(
           }
         : {}),
     });
+  }
+
+  return sources;
+}
+
+const MAX_PRECALL_VENUE_QUERY_BYTES = 128;
+function normalizeVenueIdentity(name: string) {
+  return name
+    .normalize("NFKD")
+    .replace(/\p{M}/gu, "")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim();
+}
+
+function boundedPreCallVenueText(raw: string | undefined): string {
+  if (!raw) return "";
+  const scrubbed = scrubPersonalData(raw, { stripForbiddenSections: true });
+  return truncateUtf8Bytes(collapseWhitespace(scrubbed), MAX_PRECALL_VENUE_QUERY_BYTES);
+}
+
+function boundedPreCallVenueQuery(query: PreCallLookupQuery): string {
+  return boundedPreCallVenueText(query.venueName);
+}
+
+async function safePreCallVenueText(
+  boundedVenueText: string,
+  ownerPhoneNumbers: readonly string[],
+): Promise<string> {
+  if (!boundedVenueText) return "";
+  const exfiltration = await checkExfiltrationRisk(boundedVenueText, {
+    mode: "query",
+    ownerPhoneNumbers,
+  });
+  return exfiltration.safe ? boundedVenueText : "";
+}
+
+function toPreCallOutboundQuery(
+  venueQuery: string,
+  referencesTheUsual: boolean,
+): OutboundResearchQuery {
+  return {
+    goal: venueQuery,
+    venueName: venueQuery,
+    referencesTheUsual,
+    emailReceiptKeywords: EMAIL_RECEIPT_KEYWORDS,
+  };
+}
+
+function toPreCallRawHit(hit: OutboundResearchHit): PreCallRawHit {
+  return {
+    ...(hit.title ? { title: hit.title } : {}),
+    ...(hit.url ? { url: hit.url } : {}),
+    snippet: hit.snippet,
+    ...(hit.venueName ? { venueName: hit.venueName } : {}),
+    ...(hit.phoneNumber ? { phoneNumber: hit.phoneNumber } : {}),
+    ...(hit.orderDetails ? { orderDetails: hit.orderDetails } : {}),
+    ...(hit.openingHours ? { openingHours: hit.openingHours } : {}),
+    ...(hit.address ? { address: hit.address } : {}),
+  };
+}
+
+function readHindsightToolHits(data: unknown): HindsightRecallHitRaw[] {
+  if (!data || typeof data !== "object") return [];
+  const record = data as { results?: unknown; facts?: unknown };
+  const items = Array.isArray(record.results)
+    ? record.results
+    : Array.isArray(record.facts)
+      ? record.facts
+      : [];
+  const hits: HindsightRecallHitRaw[] = [];
+  for (const item of items) {
+    if (!item || typeof item !== "object") continue;
+    const entry = item as Record<string, unknown>;
+    if (typeof entry.text !== "string" || !entry.text.trim()) continue;
+    hits.push({
+      ...(typeof entry.id === "string" ? { id: entry.id } : {}),
+      text: entry.text,
+      ...(typeof entry.context === "string" ? { context: entry.context } : {}),
+      ...(typeof entry.eventTime === "string" ? { eventTime: entry.eventTime } : {}),
+      ...(typeof entry.observedAt === "string" ? { observedAt: entry.observedAt } : {}),
+      ...(entry.sourceRole === "user" || entry.sourceRole === "assistant"
+        ? { sourceRole: entry.sourceRole }
+        : {}),
+      ...(typeof entry.sourceAuthor === "string" ? { sourceAuthor: entry.sourceAuthor } : {}),
+    });
+  }
+  return hits;
+}
+
+function scrubPreCallHindsightHits(
+  rawHits: readonly HindsightRecallHitRaw[],
+): HindsightRecallHitRaw[] {
+  const hits: HindsightRecallHitRaw[] = [];
+  for (const hit of rawHits) {
+    if (typeof hit.text !== "string") continue;
+    const text = scrubPersonalData(hit.text, { stripForbiddenSections: true }).trim();
+    if (!text) continue;
+    const context = hit.context
+      ? scrubPersonalData(hit.context, { stripForbiddenSections: true }).trim()
+      : undefined;
+    hits.push({
+      ...(hit.id ? { id: hit.id } : {}),
+      text,
+      ...(context ? { context } : {}),
+      ...(hit.eventTime ? { eventTime: hit.eventTime } : {}),
+      ...(hit.observedAt ? { observedAt: hit.observedAt } : {}),
+      ...(hit.sourceRole ? { sourceRole: hit.sourceRole } : {}),
+      ...(hit.sourceAuthor ? { sourceAuthor: hit.sourceAuthor } : {}),
+    });
+  }
+  return hits;
+}
+
+/**
+ * Narrow daemon source adapter for `runFastPreCallResearch`.
+ *
+ * - Reuses the daemon's existing email/WhatsApp/Hindsight fixtures and read-only bindings.
+ * - Splits structured Google Places / `placeSearch` results from public web verification so
+ *   `places` never returns public-web fallback and `public_web` preserves independent URLs.
+ * - Sends every external source only bounded, scrubbed venue tokens (never private goal/order
+ *   details, context notes, preferred time, or owner numbers).
+ * - Hindsight is exposed only as a scrubbed recall backend; no retain/mutation path is exposed.
+ */
+export function createDaemonPreCallSources(
+  deps: DaemonOutboundResearchDeps,
+): PreCallResearchSources {
+  const sources: PreCallResearchSources = {};
+  const ownerPhoneNumbers = () => deps.getOwnerPhoneNumbers?.() ?? [];
+
+  if (deps.hindsightToolBinding || deps.hindsight) {
+    const hindsight: HindsightRecallBackend = {
+      recall: async (_query, signal, venueName) => {
+        if (signal?.aborted || !venueName) return [];
+        const boundedVenue = boundedPreCallVenueText(venueName);
+        const venueQuery = await safePreCallVenueText(boundedVenue, ownerPhoneNumbers());
+        if (!venueQuery || signal?.aborted) return [];
+        const active = () => !signal?.aborted;
+        let rawHits: readonly HindsightRecallHitRaw[] = [];
+
+        if (deps.hindsightToolBinding) {
+          const binding = deps.hindsightToolBinding(active);
+          if (!binding) return [];
+          const tool =
+            binding.tools.find((candidate) => candidate.name === "memory_recall") ??
+            binding.tools.find((candidate) => candidate.name === "hindsight_recall") ??
+            binding.tools[0];
+          if (!tool) return [];
+          const res = await binding.invoke(
+            tool.name,
+            { query: venueQuery },
+            {
+              toolCallId: `outbound-hindsight:${randomUUID()}`,
+              ...(signal ? { signal } : {}),
+            },
+          );
+          if (signal?.aborted) return [];
+          const data =
+            res && typeof res === "object" && "data" in res
+              ? (res as { data?: unknown }).data
+              : undefined;
+          rawHits = readHindsightToolHits(data);
+        } else if (deps.hindsight) {
+          const bound = deps.hindsight.bind({
+            scope: { sessionId: "outbound-errand-research", threadGeneration: 1 },
+            trigger: "read-only",
+            isCurrent: active,
+            claimRetain: () => false,
+          });
+          const res = await bound.invoke(
+            "memory_recall",
+            { query: venueQuery },
+            `outbound-hindsight:${randomUUID()}`,
+            signal,
+          );
+          if (signal?.aborted) return [];
+          if (res.kind === "recall") {
+            rawHits = res.value.results.flatMap((claim) => {
+              if (!claim || typeof claim.text !== "string") return [];
+              return [
+                {
+                  text: claim.text,
+                  ...(typeof claim.context === "string" ? { context: claim.context } : {}),
+                  ...(claim.sourceRole === "user" || claim.sourceRole === "assistant"
+                    ? { sourceRole: claim.sourceRole }
+                    : {}),
+                  ...(typeof claim.sourceAuthor === "string"
+                    ? { sourceAuthor: claim.sourceAuthor }
+                    : {}),
+                  ...(typeof claim.eventTime === "string" ? { eventTime: claim.eventTime } : {}),
+                },
+              ];
+            });
+          }
+        }
+
+        if (signal?.aborted) return [];
+        return scrubPreCallHindsightHits(rawHits);
+      },
+    };
+    sources.hindsight = hindsight;
+  }
+
+  if (deps.emailToolBinding || deps.fastmailRead || deps.whatsappToolBinding) {
+    const legacySources = createDaemonOutboundResearchSources({
+      ...(deps.emailToolBinding ? { emailToolBinding: deps.emailToolBinding } : {}),
+      ...(deps.fastmailRead ? { fastmailRead: deps.fastmailRead } : {}),
+      ...(deps.whatsappToolBinding ? { whatsappToolBinding: deps.whatsappToolBinding } : {}),
+    });
+
+    if (legacySources.email) {
+      const legacyEmail = legacySources.email;
+      sources.email = async (query, signal) => {
+        if (signal.aborted) return [];
+        const boundedVenue = boundedPreCallVenueQuery(query);
+        const venueQuery = await safePreCallVenueText(boundedVenue, ownerPhoneNumbers());
+        if (!venueQuery || signal.aborted) return [];
+        const hits = await legacyEmail(
+          toPreCallOutboundQuery(venueQuery, query.referencesTheUsual),
+          signal,
+        );
+        if (signal.aborted) return [];
+        return hits.map(toPreCallRawHit);
+      };
+    }
+
+    if (legacySources.whatsapp) {
+      const legacyWhatsApp = legacySources.whatsapp;
+      sources.whatsapp = async (query, signal) => {
+        if (signal.aborted) return [];
+        const boundedVenue = boundedPreCallVenueQuery(query);
+        const venueQuery = await safePreCallVenueText(boundedVenue, ownerPhoneNumbers());
+        if (!venueQuery || signal.aborted) return [];
+        const hits = await legacyWhatsApp(
+          toPreCallOutboundQuery(venueQuery, query.referencesTheUsual),
+          signal,
+        );
+        if (signal.aborted) return [];
+        return hits.map(toPreCallRawHit);
+      };
+    }
+  }
+
+  if (deps.googlePlacesApiKey || deps.placeSearch) {
+    const structuredPlaces = createPlacesWebResearchSource({
+      googlePlacesApiKey: deps.googlePlacesApiKey,
+      placeSearch: deps.placeSearch,
+      defaultCenter: deps.defaultCenter,
+      getOwnerPhoneNumbers: deps.getOwnerPhoneNumbers,
+      fetchImpl: deps.fetchImpl,
+    });
+    sources.places = async (query, signal) => {
+      if (signal.aborted) return [];
+      const boundedVenue = boundedPreCallVenueQuery(query);
+      const venueQuery = await safePreCallVenueText(boundedVenue, ownerPhoneNumbers());
+      if (!venueQuery || signal.aborted) return [];
+      const hits = await structuredPlaces(toPreCallOutboundQuery(venueQuery, false), signal);
+      if (signal.aborted) return [];
+      return hits.flatMap((hit) => {
+        const isStructuredPlace =
+          hit.tags?.includes("google_places") || hit.tags?.includes("phone_places");
+        if (
+          !isStructuredPlace ||
+          hit.tags?.includes("public_web") ||
+          !hit.venueName ||
+          !normalizeVenueIdentity(venueQuery) ||
+          normalizeVenueIdentity(hit.venueName) !== normalizeVenueIdentity(venueQuery)
+        )
+          return [];
+        return [
+          {
+            ...(hit.placeId ? { id: hit.placeId } : {}),
+            ...(hit.venueName ? { venueName: hit.venueName } : {}),
+            ...(hit.phoneNumber ? { phoneNumber: hit.phoneNumber } : {}),
+            ...(hit.openingHours ? { openingHours: hit.openingHours } : {}),
+            ...(hit.address ? { address: hit.address } : {}),
+            snippet: hit.snippet,
+          },
+        ];
+      });
+    };
+  }
+
+  if (deps.publicWebBinding) {
+    const publicWebBinding = deps.publicWebBinding;
+    const publicWeb = createPlacesWebResearchSource({
+      getOwnerPhoneNumbers: deps.getOwnerPhoneNumbers,
+      publicWebSearch: async (searchQuery, signal) => {
+        if (signal.aborted) return [];
+        const binding = publicWebBinding();
+        if (!binding) return [];
+        const res = await binding.invoke(
+          PUBLIC_WEB_SEARCH_TOOL_NAME,
+          { query: searchQuery, maxResults: 4 },
+          { toolCallId: `outbound-web:${randomUUID()}`, signal },
+        );
+        if (signal.aborted) return [];
+        const results =
+          res && typeof res === "object" && "data" in res
+            ? ((
+                res as {
+                  data?: {
+                    results?: Array<{ title?: unknown; url?: unknown; snippet?: unknown }>;
+                  };
+                }
+              ).data?.results ?? [])
+            : [];
+        return results.flatMap((item) =>
+          typeof item.title === "string" &&
+          typeof item.url === "string" &&
+          typeof item.snippet === "string"
+            ? [{ title: item.title, url: item.url, snippet: item.snippet }]
+            : [],
+        );
+      },
+    });
+    sources.public_web = async (query, signal) => {
+      if (signal.aborted) return [];
+      const boundedVenue = boundedPreCallVenueQuery(query);
+      const venueQuery = await safePreCallVenueText(boundedVenue, ownerPhoneNumbers());
+      if (!venueQuery || signal.aborted) return [];
+      const hits = await publicWeb(toPreCallOutboundQuery(venueQuery, false), signal);
+      if (signal.aborted) return [];
+      return hits.flatMap((hit) => {
+        if (!hit.tags?.includes("public_web")) return [];
+        const snippet = scrubPersonalData(hit.snippet, { stripForbiddenSections: true });
+        const venue = normalizeVenueIdentity(venueQuery);
+        const numbers = [...snippet.matchAll(new RegExp(PHONE_CANDIDATE_RE))];
+        const number = numbers.length === 1 ? numbers[0] : undefined;
+        const label = number
+          ? normalizeVenueIdentity(snippet.slice(0, number.index).split(" — ").at(-1) ?? "")
+          : "";
+        const phoneNumber =
+          number &&
+          venue &&
+          ["", " phone", " telephone", " tel", " telefono", " call"].some(
+            (suffix) => label === venue + suffix,
+          )
+            ? extractVenuePhoneNumber(number[0], ownerPhoneNumbers())
+            : undefined;
+        return [
+          {
+            ...(hit.title ? { title: hit.title } : {}),
+            ...(hit.url ? { url: hit.url } : {}),
+            ...(phoneNumber ? { phoneNumber } : {}),
+            snippet,
+          },
+        ];
+      });
+    };
   }
 
   return sources;

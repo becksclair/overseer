@@ -46,7 +46,11 @@ import {
   createRuntimePhoneLineLiveEndpoint,
   type ActivePhoneCallRuntimeRecord,
 } from "./phone-line-live-routes.ts";
-import { OutboundErrandOrchestrator, type OutboundResearchSources } from "./outbound-errand.ts";
+import {
+  OutboundErrandOrchestrator,
+  type OutboundErrandOrchestratorOptions,
+  type OutboundResearchSources,
+} from "./outbound-errand.ts";
 import type { HindsightBackgroundItem, HindsightIntegration } from "./hindsight-capture.ts";
 import {
   buildDeterministicCallEpisode,
@@ -125,6 +129,7 @@ import type {
 import {
   DEFAULT_TRUST_TIER,
   GEMINI_CONTROL_LIMITS,
+  PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS,
   REDACTED_PASSPHRASE_MARKER,
   type OPENAI_WEBRTC_DATA_CHANNEL_ID,
   type CallConnectLatencySample,
@@ -249,6 +254,16 @@ import {
   type NativeReviewPaths,
 } from "./learning/native-review.ts";
 import type { ExternalPhoneBindOptions } from "./external-phone-policy.ts";
+import {
+  PhoneAuthThrottle,
+  PhoneEnrolledDeviceUnlockCoordinator,
+  SqlitePhoneAuthThrottleStore,
+} from "./phone-auth-throttle.ts";
+import {
+  createCourierDeliveryMatcher,
+  createFastmailCourierEmailSource,
+  VERIFY_EXPECTED_DELIVERY_TOOL_NAME,
+} from "./courier-delivery-matcher.ts";
 import {
   createPhoneTrustGate,
   redactLockedPhoneTranscriptSync,
@@ -524,6 +539,7 @@ export type OperatorRuntimeOptions = Omit<
   | "canStartCamera"
   | "setAnalysisMode"
 > & {
+  courierReceiptMail?: ControlServiceOptions["fastmailRead"];
   camera?: CameraSessions;
   analysisMode?: {
     brain: AnalysisBrainFactory;
@@ -584,6 +600,7 @@ export type OperatorRuntimeOptions = Omit<
   outboundErrands?: OutboundErrandOrchestrator;
   /** Pre-call multi-source research providers for autonomous outbound errands. */
   outboundResearchSources?: OutboundResearchSources;
+  preCallResearch?: OutboundErrandOrchestratorOptions["preCallResearch"];
   /** Optional wait (ms) for an owner chat reply on high-urgency escalations before callback fallback. */
   urgentEscalationChatWaitMs?: number;
   /** Returns true when a session generation is excluded from Hindsight capture (e.g. after 1Password read). */
@@ -2348,6 +2365,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     skyphoneSkills?: LoadedSkyphoneSkill[];
   };
   const phoneTrustSessions = new Map<string, RegisteredPhoneTrustSession>();
+  const hasCourierCheck = (sessionId: string, direction: PhoneCallDirection | undefined) =>
+    direction === "inbound" &&
+    phoneTrustSessions
+      .get(sessionId)
+      ?.phoneBindings?.some((binding) =>
+        binding?.tools.some((tool) => tool.name === VERIFY_EXPECTED_DELIVERY_TOOL_NAME),
+      ) === true;
   const phoneCallMeta = new Map<string, PhoneCallBootstrapMeta>();
   const phoneTurnQueues = new Map<string, Promise<unknown>>();
   const hasExplicitCallerMeta = (meta?: PhoneCallBootstrapMeta): boolean =>
@@ -2515,6 +2539,30 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (isPhoneCallSessionId(sessionId)) return "external_public";
     return undefined;
   };
+  const phoneAuthThrottle = new PhoneAuthThrottle({
+    store: new SqlitePhoneAuthThrottleStore(ledger.database, { ensureSchema: false }),
+    onSecurityAlert: ({ occurredAt, summary }) => {
+      const itemId = crypto.randomUUID();
+      ledger.phoneErrands.upsertInboxItem({
+        itemId,
+        kind: "auth_alert",
+        priority: "high",
+        state: "unread",
+        title: "Phone verification warning",
+        summary,
+        lockScreenSummary: "Open Overseer to review a security alert.",
+        actions: [],
+        deepLink: `overseer://phone-inbox/${itemId}`,
+        createdAt: occurredAt,
+        updatedAt: occurredAt,
+        expiresAt: new Date(
+          Date.parse(occurredAt) + PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS,
+        ).toISOString(),
+        dedupeKey: `auth-alert:${itemId}`,
+      });
+      return true;
+    },
+  });
   const buildAutoPhoneTrustGate = async (
     sessionId: string,
     meta?: PhoneCallBootstrapMeta,
@@ -2527,6 +2575,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     return await createPhoneTrustGate({
       callId: `phone-call:${sessionId}:${crypto.randomUUID()}`,
       callerId: effectiveCallerId,
+      throttle: phoneAuthThrottle,
+      enrolledDeviceUnlock: new PhoneEnrolledDeviceUnlockCoordinator(),
       ownerPhoneNumbers: phoneLine.ownerPhoneNumbers,
       ownerNumberTestBypass: phoneLine.ownerNumberTestBypass,
       verifier,
@@ -2567,8 +2617,30 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       mergedMeta.allowOwnerEscalation !== undefined
         ? mergedMeta.allowOwnerEscalation
         : mergedMeta.callDirection === "outbound";
+    const mail = options.courierReceiptMail;
+    let courier: OperatorToolBinding | undefined;
+    if (mail && mergedMeta.callDirection === "inbound" && gate.authState === "external_public") {
+      const isAuthorized = () => {
+        const voice = currentVoice(sessionId);
+        return (
+          phoneTrustSessions.get(sessionId)?.gate === gate &&
+          !gate.ended &&
+          gate.authState === "external_public" &&
+          !!voice &&
+          options.openAiRealtime?.isCallActive?.({
+            voiceSessionId: sessionId,
+            providerSessionId: voice.providerSessionId,
+          }) === true
+        );
+      };
+      courier = createCourierDeliveryMatcher({
+        sources: { searchEmailReceipts: createFastmailCourierEmailSource(mail, isAuthorized) },
+        asyncScrubber: options.phoneDataScrubber,
+      }).bind({ callId: gate.callId, isAuthorized });
+    }
     phoneTrustSessions.set(sessionId, {
       gate,
+      ...(courier ? { phoneBindings: [courier] } : {}),
       ...(allowOwnerEscalation ? { allowOwnerEscalation: true } : {}),
       autoAttached: true,
       hasExplicitCallerMeta: nextHasMeta,
@@ -5574,7 +5646,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   let outboundErrands: OutboundErrandOrchestrator | undefined;
   const ownsOutboundErrands = !options.outboundErrands;
   const outboundErrandToolEnabled = Boolean(
-    options.outboundErrands || options.phoneLineControl || options.outboundResearchSources,
+    options.outboundErrands ||
+    options.phoneLineControl ||
+    options.outboundResearchSources ||
+    options.preCallResearch,
   );
   const isVoiceCallActive = (sessionId: string): boolean => {
     if (isPhoneCallSessionId(sessionId)) return false;
@@ -5687,6 +5762,45 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   },
           }
         : {}),
+      issuePhoneUnlock: (deviceId, isCurrent) => {
+        if (activePhoneCalls.size !== 1) return;
+        const call = activePhoneCalls.values().next().value;
+        if (!call || call.phase !== "active" || call.callDirection !== "inbound") return;
+        const gate = phoneTrustSessions.get(call.sessionId)?.gate;
+        const valid = () =>
+          !closing &&
+          isCurrent() &&
+          activePhoneCalls.size === 1 &&
+          call.phase === "active" &&
+          call.callDirection === "inbound" &&
+          openAiConnections.get(call.sessionId)?.state === "ready" &&
+          openAiConnections.get(call.sessionId)?.sessionChannel === "phone_call" &&
+          activePhoneCalls.get(call.sessionId) === call &&
+          phoneTrustSessions.get(call.sessionId)?.gate === gate;
+        if (!gate) return;
+        const challenge = gate.issueEnrolledDeviceUnlockChallenge(deviceId);
+        if (!challenge) return;
+        return {
+          nonce: challenge.oneTimeChallengeNonce,
+          expiresAt: challenge.expiresAt,
+          approve: async () => {
+            const result = await gate.unlockViaEnrolledDevice(
+              {
+                callId: challenge.callId,
+                enrolledDeviceId: deviceId,
+                oneTimeChallengeNonce: challenge.oneTimeChallengeNonce,
+                deviceAuthenticated: true,
+              },
+              valid,
+            );
+            return result.outcome === "unlocked";
+          },
+        };
+      },
+      answerPhoneDecision: async (reply, isCurrent) => {
+        if (!outboundErrands) throw new Error("Phone decision coordinator is not initialized");
+        return outboundErrands.answerDecisionCard(reply, isCurrent);
+      },
       onOwnerEscalation:
         options.onOwnerEscalation ??
         (async (escalation) => {
@@ -7432,6 +7546,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                       phoneLine: ledger.phoneLineSettings(),
                       callDirection: effectiveCallDirection,
                       validatedLessons: phoneLessons(effectiveCallDirection),
+                      courierCheckAvailable: hasCourierCheck(sessionId, effectiveCallDirection),
                       outboundBrief: effectiveOutboundBrief,
                       ...(currentPhoneMeta?.inboundCallbackHint
                         ? { inboundCallbackHint: currentPhoneMeta.inboundCallbackHint }
@@ -8280,6 +8395,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       getPhoneLineSettings: () => ledger.phoneLineSettings(),
       phoneLineControl: options.phoneLineControl ?? service.phoneLineControl,
       researchSources: options.outboundResearchSources,
+      preCallResearch: options.preCallResearch,
       deliverOwnerChat: (input) => service.deliverOwnerChatMessage(input),
       nowFollowup: () => options.nowFollowup?.(),
       injectLiveCallContext: ({ phoneSessionId, brief, trust }) => {
@@ -11099,6 +11215,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       const locale = personaLanguage(snapshot);
       const contextBlock = buildPhoneCallContextBlock({
         callDirection,
+        courierCheckAvailable: hasCourierCheck(sessionId, callDirection),
         outboundBrief: meta?.outboundBrief,
         ...(meta?.inboundCallbackHint ? { inboundCallbackHint: meta.inboundCallbackHint } : {}),
         locale,
@@ -11155,6 +11272,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       const locale = personaLanguage(snapshot);
       const contextBlock = buildPhoneCallContextBlock({
         callDirection,
+        courierCheckAvailable: hasCourierCheck(sessionId, callDirection),
         outboundBrief: meta?.outboundBrief,
         ...(meta?.inboundCallbackHint ? { inboundCallbackHint: meta.inboundCallbackHint } : {}),
         locale,

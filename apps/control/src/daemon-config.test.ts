@@ -1,5 +1,17 @@
 import { describe, expect, test } from "bun:test";
-import { controlListener } from "./daemon-config.ts";
+import { controlListener, phoneErrandVault } from "./daemon-config.ts";
+test("the errand vault is private, never overrides a general vault and cannot leak into phone fixtures", () => {
+  const config = { OVERSEER_PHONE_ERRAND_VAULT_ROOT: "/private" };
+  expect(phoneErrandVault({})).toEqual({ root: undefined, privateOnly: false });
+  expect(phoneErrandVault(config)).toEqual({ root: "/private", privateOnly: true });
+  expect(phoneErrandVault({ ...config, OVERSEER_OBSIDIAN_VAULT_ROOT: "/general" })).toEqual({
+    root: "/general",
+    privateOnly: false,
+  });
+  expect(
+    phoneErrandVault({ ...config, OVERSEER_SELFTEST_PHONE_TOOLS_FIXTURE: "yes" }).root,
+  ).toBeUndefined();
+});
 
 describe("overseerd listener contract", () => {
   test("defaults to the fixed loopback listener", () => {

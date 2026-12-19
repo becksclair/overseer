@@ -656,7 +656,10 @@ describe("PhoneErrandStore durable operations and v68 schema", () => {
           alertThresholdAttempts: 3,
           alertCooldownMs: 30 * 60_000,
           now: () => nowMs,
-          onSecurityAlert: (alert) => alerts1.push(alert),
+          onSecurityAlert: (alert) => {
+            alerts1.push(alert);
+            return true;
+          },
         });
 
         throttle1.recordFailedAttempt(callerNumber, "call-1");
@@ -699,7 +702,10 @@ describe("PhoneErrandStore durable operations and v68 schema", () => {
           alertThresholdAttempts: 3,
           alertCooldownMs: 30 * 60_000,
           now: () => nowMs,
-          onSecurityAlert: (alert) => alerts2.push(alert),
+          onSecurityAlert: (alert) => {
+            alerts2.push(alert);
+            return true;
+          },
         });
 
         const persistedRecord = throttleStore2.get(callerScope)!;

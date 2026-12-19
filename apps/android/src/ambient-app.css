@@ -620,6 +620,40 @@ button:active:not(:disabled) {
   border-radius: 999px;
   background: color-mix(in srgb, var(--t3-chevron) 52%, transparent);
 }
+#unlock-phone-call {
+  position: absolute;
+  top: 0;
+  left: max(0.75rem, env(safe-area-inset-left));
+  min-height: 2.75rem;
+  color: inherit;
+  background: var(--t3-thread-canvas);
+  border: 1px solid var(--overseer-sheet-border);
+  border-radius: 0.75rem;
+}
+.chat-drawer:not([data-open="true"]) #unlock-phone-call {
+  display: none;
+}
+#phone-inbox-root {
+  position: absolute;
+  top: calc(var(--grip-height, 2.75rem) + 0.35rem);
+  right: max(0.75rem, env(safe-area-inset-right));
+  z-index: 26;
+  width: min(38rem, calc(100% - 1.5rem));
+  bottom: 0.65rem;
+  pointer-events: none;
+}
+#phone-inbox-root[hidden],
+#phone-inbox-root:empty,
+.chat-drawer[data-open="false"] #phone-inbox-root {
+  display: none;
+}
+#phone-inbox-root .phone-inbox-drawer-mount {
+  justify-items: end;
+}
+#phone-inbox-root .phone-inbox-drawer__trigger,
+#phone-inbox-root .phone-inbox-drawer {
+  pointer-events: auto;
+}
 .chat-drawer__content {
   --drawer-content-left: max(0.7rem, env(safe-area-inset-left));
   --drawer-content-right: max(0.7rem, env(safe-area-inset-right));

@@ -606,6 +606,10 @@ export {
   phoneInboxItemStateSchema,
   phoneInboxPrioritySchema,
   phoneInboxSnapshotSchema,
+  phoneInboxWsRequestSchema,
+  phoneInboxWsResponseSchema,
+  type PhoneInboxWsRequest,
+  type PhoneInboxWsResponse,
 } from "./phone-inbox.ts";
 export type {
   PhoneDecisionCard,

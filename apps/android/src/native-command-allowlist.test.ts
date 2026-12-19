@@ -20,6 +20,8 @@ test("Android native bridge admits only outbound Gemini control messages", async
   expect(commandTypes).toContain('"DraftEdit"');
   expect(commandTypes).toContain('"analysis-mode.set"');
   expect(commandTypes).toContain('"analysis-mode.select"');
+  expect(commandTypes).toContain('"phone_inbox.request"');
+  expect(commandTypes).not.toContain('"phone_inbox.response"');
   expect(commandTypes).toContain('"btw.ask"');
   expect(commandTypes).toContain('"btw.cancel"');
   expect(commandTypes).not.toContain('"btw.result"');

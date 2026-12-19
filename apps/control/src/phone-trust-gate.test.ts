@@ -923,7 +923,10 @@ describe("phone trust gate", () => {
       alertThresholdAttempts: 3,
       alertCooldownMs: 60_000,
       now: () => now,
-      onSecurityAlert: (alert) => alerts.push(alert),
+      onSecurityAlert: (alert) => {
+        alerts.push(alert);
+        return true;
+      },
     });
     const fmt = makeVerifier();
 
@@ -1048,6 +1051,22 @@ describe("phone trust gate", () => {
       localUserPresenceVerified: true,
     });
     expect(wrongCall).toMatchObject({ outcome: "rejected", reason: "call_id_mismatch" });
+    expect(gate.authState).toBe("owner_locked");
+
+    let current = true;
+    const revoked = gate.unlockViaEnrolledDevice(
+      {
+        ...challenge!,
+        deviceAuthenticated: true,
+        localUserPresenceVerified: true,
+      },
+      () => current,
+    );
+    current = false;
+    expect(await revoked).toMatchObject({
+      outcome: "rejected",
+      reason: "device_not_authenticated",
+    });
     expect(gate.authState).toBe("owner_locked");
 
     // Happy path unlocks with unmistakable verificationCue
@@ -1300,6 +1319,7 @@ describe("phone trust gate", () => {
     expect(lockedPromptEs).toContain("NUNCA pronuncies la señal de verificación");
 
     const publicContextEn = buildPhoneCallContextBlock({
+      courierCheckAvailable: true,
       callDirection: "inbound",
       locale: "en",
       allowOwnerEscalation: false,

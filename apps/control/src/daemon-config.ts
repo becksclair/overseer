@@ -1,6 +1,14 @@
 /** A startup problem the operator can fix; reported as one plain line instead of a stack trace. */
 export class StartupError extends Error {}
 
+export function phoneErrandVault(environment: NodeJS.ProcessEnv) {
+  const general = environment.OVERSEER_OBSIDIAN_VAULT_ROOT;
+  const scoped = environment.OVERSEER_SELFTEST_PHONE_TOOLS_FIXTURE
+    ? undefined
+    : environment.OVERSEER_PHONE_ERRAND_VAULT_ROOT;
+  return { root: general || scoped, privateOnly: !general && Boolean(scoped) };
+}
+
 export type ControlListener = {
   hostname: "127.0.0.1";
   port: number;

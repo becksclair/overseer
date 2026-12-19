@@ -48,6 +48,7 @@ import {
   MAX_ATTACHMENT_TOTAL_BYTES,
   type OwningClientSession,
   type OperatorModelChoice,
+  type PhoneInboxSnapshot,
   type ProblemReportRequest,
   type SessionCatalogItem,
   type SessionCatalogPage,
@@ -108,6 +109,7 @@ import {
 } from "@overseer/protocol";
 import {
   androidPrivatePersonasForPicker,
+  describeAndroidPhoneLineDeviceMode,
   renderAndroidPhoneLineSettings,
 } from "./phone-line-settings.ts";
 import { PhoneLineController } from "./phone-line-controller.ts";
@@ -161,6 +163,7 @@ import {
   mountBtwDrawer,
   mountDraftCard,
   mountPhoneCallPanel,
+  mountPhoneInbox,
   mountPlanChecklistPanel,
   mountProblemReporter,
   mountPausedReminders,
@@ -172,6 +175,16 @@ import {
 } from "@overseer/ui";
 import { createAndroidVoiceOrb } from "./voice-orb.ts";
 import { createAndroidPhoneCallLiveClient } from "./phone-call-live-client.ts";
+import { createAndroidPhoneInboxClient } from "./phone-inbox-client.ts";
+import {
+  capturePhoneInboxBackgroundSession,
+  createAndroidPhoneInboxHost,
+  isVerifiedPhoneInboxBackgroundResume,
+  type AndroidPhoneInboxBackgroundSession,
+  type AndroidPhoneInboxDeactivateOptions,
+  type AndroidPhoneInboxHost,
+  type AndroidPhoneInboxNotificationTarget,
+} from "./phone-inbox-host.ts";
 import { createAnalysisModeController } from "@overseer/ui/analysis-mode-ui";
 import { createAnalysisModeAudioGate } from "@overseer/ui/analysis-mode-audio-gate";
 import { playAnalysisTransitionTone } from "@overseer/ui/analysis-mode-sound";
@@ -195,6 +208,11 @@ type NativeBridge = {
     settings?: boolean;
   }): Promise<{ available: boolean; enabled: boolean }>;
   consumeAssistantLaunch(options?: { expectedId?: number }): Promise<AssistantLaunchConsumption>;
+  syncPhoneInboxNotifications(options: {
+    snapshot: PhoneInboxSnapshot;
+  }): Promise<{ synced: boolean }>;
+  clearPhoneInboxNotifications(): Promise<void>;
+  consumePhoneInboxAction(): Promise<{ target: AndroidPhoneInboxNotificationTarget | null }>;
   callLocation(options: {
     enabled?: boolean;
     offer?: boolean;
@@ -370,6 +388,7 @@ type NativeBridge = {
       assistantLaunchId?: number;
     }) => void,
   ): Promise<PluginListenerHandle>;
+  addListener(eventName: "phoneInboxAction", listener: () => void): Promise<PluginListenerHandle>;
 };
 
 const isIPad = Capacitor.getPlatform() === "ios";
@@ -518,6 +537,100 @@ let serviceOrigin: string | undefined;
 let serviceOnline: boolean | undefined;
 let stopHealthPolling: (() => void) | undefined;
 let sessionConnectionLabel: string | undefined;
+
+const unlockPhoneButton = $<HTMLButtonElement>("#unlock-phone-call");
+let approvePhoneCall: (() => Promise<void>) | undefined;
+unlockPhoneButton.addEventListener("click", () => {
+  const approve = approvePhoneCall;
+  if (
+    approve &&
+    document.visibilityState === "visible" &&
+    confirm(
+      "Are you speaking to Overseer on the current incoming call? Only approve your own call. This gives the caller access to private information and owner tools.",
+    )
+  )
+    void approve().catch(showError);
+});
+let phoneInboxHost: AndroidPhoneInboxHost | undefined;
+let phoneInboxBackgroundSession: AndroidPhoneInboxBackgroundSession | undefined;
+function deactivatePhoneInbox(reason?: string, options?: AndroidPhoneInboxDeactivateOptions): void {
+  phoneInboxHost?.deactivate(reason, options);
+  if (options?.clearNotifications !== false) phoneInboxBackgroundSession = undefined;
+}
+const phoneInboxClient = createAndroidPhoneInboxClient({
+  onUnlockOffer: (approve) => {
+    approvePhoneCall = approve;
+    unlockPhoneButton.hidden = !approve;
+  },
+  send: async (message) => {
+    const { sent } = await Native.sendControl({ message: JSON.stringify(message) });
+    return { sent };
+  },
+  onRejected: () => {
+    deactivatePhoneInbox("Phone inbox authorization lost.");
+  },
+});
+async function phoneInboxEligible(): Promise<boolean> {
+  if (isIPad || !enrolled || suspended || !thread.ready || !thread.identity) return false;
+  if (thread.identity.owner !== "android" || !androidDeviceId) return false;
+  const [settings, companionStatus] = await Promise.all([
+    Native.getPhoneLineSettings().catch(() => undefined),
+    phoneLineController
+      ? phoneLineController.getCompanionStatus().catch(() => null)
+      : Promise.resolve(null),
+  ]);
+  if (settings) latestPhoneLineSettings = settings;
+  if (!settings) return false;
+  return (
+    describeAndroidPhoneLineDeviceMode({
+      companionStatus,
+      currentDeviceId: androidDeviceId,
+      settings,
+    }).role === "outbound_companion"
+  );
+}
+const phoneInboxNotifications =
+  Capacitor.getPlatform() === "android"
+    ? {
+        sync: async (snapshot: PhoneInboxSnapshot) => {
+          await Native.syncPhoneInboxNotifications({ snapshot });
+        },
+        clear: async () => {
+          await Native.clearPhoneInboxNotifications();
+        },
+      }
+    : undefined;
+phoneInboxHost = createAndroidPhoneInboxHost({
+  root: $("#phone-inbox-root"),
+  client: phoneInboxClient,
+  mount: mountPhoneInbox,
+  checkEligibility: phoneInboxEligible,
+  ...(phoneInboxNotifications ? { notifications: phoneInboxNotifications } : {}),
+});
+
+let phoneInboxActionBusy = false;
+async function consumePendingPhoneInboxAction(): Promise<void> {
+  if (
+    phoneInboxActionBusy ||
+    isIPad ||
+    Capacitor.getPlatform() !== "android" ||
+    !enrolled ||
+    suspended ||
+    !thread.ready ||
+    !thread.identity ||
+    !phoneInboxHost?.isMounted()
+  )
+    return;
+  phoneInboxActionBusy = true;
+  try {
+    const { target } = await Native.consumePhoneInboxAction();
+    if (target && (await phoneInboxHost.openNotificationTarget(target)))
+      chatDrawerController.open();
+  } catch {
+  } finally {
+    phoneInboxActionBusy = false;
+  }
+}
 
 function renderConnectionBadge() {
   connection.hidden = !enrolled;
@@ -1412,6 +1525,7 @@ const planChecklist = mountPlanChecklistPanel(planChecklistHost, {
 });
 
 function clearChat(keepComposer = false) {
+  deactivatePhoneInbox("Conversation changed.");
   if (!keepComposer) composerAttachments.reset();
   if (!keepComposer && selectedFiles.size) {
     selectedFiles.clear();
@@ -1434,6 +1548,7 @@ const chatDrawerController = mountChatDrawer(
   (open) => {
     voiceOrb.setDrawerOpen(open);
     if (!open) composerAttachments.close();
+    void phoneInboxHost?.onDrawerOpenChange(open);
   },
 );
 mountChatPreferences($("#chat-preferences"));
@@ -2141,6 +2256,11 @@ async function onControlMessage(raw: string) {
     return;
   }
   if (phoneCallLiveClient.handleMessage(message)) return;
+  if (message.type === "phone_inbox.changed") {
+    if (!suspended && phoneInboxHost?.isMounted()) void phoneInboxHost.sync();
+    return;
+  }
+  if (phoneInboxClient.handleMessage(message)) return;
   if (btwClient.handleMessage(message)) return;
   if (message.type === "analysis-mode.select.result") {
     const parsed = analysisSelectResultControlMessageSchema.safeParse(message);
@@ -2160,6 +2280,14 @@ async function onControlMessage(raw: string) {
     if (acceptanceStartupEvents.length < 64) acceptanceStartupEvents.push("session");
     const next = owningClientSessionSchema.parse(message);
     if (!thread.acceptSession(next)) return;
+    const preserveBackgroundResume = isVerifiedPhoneInboxBackgroundResume({
+      background: phoneInboxBackgroundSession,
+      next,
+      enrolled,
+      isIPad,
+      androidDeviceId,
+    });
+    phoneInboxBackgroundSession = undefined;
     setActiveAssistantName(next.persona.displayName, next.persona.id);
     planChecklist.setSession(next.sessionId, null, String(next.connectionEpoch));
     openAiMedia?.resumeControl(next);
@@ -2181,6 +2309,10 @@ async function onControlMessage(raw: string) {
     clearVoiceNative();
     clearWorkStatus();
     void readWorkStatus().catch(showError);
+    deactivatePhoneInbox("Control session changed.", {
+      clearNotifications: !preserveBackgroundResume,
+    });
+    if (thread.ready) void phoneInboxHost?.sync().then(consumePendingPhoneInboxAction);
     void phoneCallPanel.refresh();
     void flushGeminiControl();
     if (next.provider === "gemini" && voiceCall.phase === "connecting") {
@@ -2189,8 +2321,10 @@ async function onControlMessage(raw: string) {
         if (
           pendingGeminiSessionIdentity?.sessionId === next.sessionId &&
           pendingGeminiSessionIdentity.connectionEpoch === next.connectionEpoch
-        )
+        ) {
           thread.disconnect(error instanceof Error ? error.message : "Context read failed");
+          deactivatePhoneInbox("Control disconnected.");
+        }
       });
     }
     return;
@@ -2305,7 +2439,10 @@ async function onControlMessage(raw: string) {
     );
     rejectPendingLateOutcomeRequests(failure.message);
     // An error before the session frame is the daemon refusing the start or resume itself.
-    if (thread.opening) thread.disconnect(failure.message);
+    if (thread.opening) {
+      thread.disconnect(failure.message);
+      deactivatePhoneInbox("Control disconnected.");
+    }
     const error = message.error as { message?: string } | undefined;
     const errorMessage = error?.message ?? "Request failed";
     if (
@@ -3284,6 +3421,7 @@ async function connectThread(
   if (!forVoice && session.provider === "openai" && voiceCall.phase === "idle") {
     schedulePrewarmOpenAiMedia(session);
   }
+  void phoneInboxHost?.sync().then(consumePendingPhoneInboxAction);
   return session;
 }
 
@@ -3301,6 +3439,7 @@ async function openThread(item?: AndroidThread) {
   } catch (error) {
     if (!thread.ready) {
       thread.forget();
+      deactivatePhoneInbox("Control disconnected.");
       await Native.disconnectControl();
       setSessionConnection("Disconnected");
     }
@@ -3407,6 +3546,7 @@ async function startVoice(options?: { assistant?: boolean; captureId?: string })
     if (options?.captureId) screenShare.clearId(options.captureId);
     if (!target && !thread.ready && voiceCall.phase === "idle") {
       thread.forget();
+      deactivatePhoneInbox("Control disconnected.");
     } else await reconnectThread().catch(showError);
     throw error;
   }
@@ -3545,7 +3685,12 @@ async function releaseVoice(
     });
   try {
     const { closed } = await Native.disconnectControl({ afterVoice: true });
-    if (closed) thread.disconnect();
+    if (closed) {
+      thread.disconnect();
+      deactivatePhoneInbox("Control disconnected.", {
+        clearNotifications: !nativeBackgroundFence,
+      });
+    }
   } catch (error) {
     endError ??= error;
   }
@@ -4073,6 +4218,8 @@ async function loadSettings() {
     put: async (body) => {
       const settings = await Native.putPhoneLineSettings(body);
       latestPhoneLineSettings = settings;
+      deactivatePhoneInbox("Phone line settings changed.");
+      void phoneInboxHost?.sync().then(consumePendingPhoneInboxAction);
       void phoneLineController?.syncSettings(settings).catch(() => undefined);
       return settings;
     },
@@ -4083,10 +4230,14 @@ async function loadSettings() {
     currentDeviceId: androidDeviceId,
     getCompanionStatus: () =>
       phoneLineController ? phoneLineController.getCompanionStatus() : Promise.resolve(null),
-    configureCompanionMode: (enabled) =>
-      phoneLineController
-        ? phoneLineController.configureCompanionMode(enabled)
-        : Promise.resolve(null),
+    configureCompanionMode: async (enabled) => {
+      const status = phoneLineController
+        ? await phoneLineController.configureCompanionMode(enabled)
+        : null;
+      deactivatePhoneInbox("Phone line role changed.");
+      void phoneInboxHost?.sync().then(consumePendingPhoneInboxAction);
+      return status;
+    },
     configureAllowBluetoothListenIn: (allow) =>
       phoneLineController
         ? phoneLineController.configureAllowBluetoothListenIn(allow)
@@ -4307,6 +4458,7 @@ async function displayApp(status: EnrollmentStatus) {
   enrollment.hidden = status.enrolled;
   $("#app-chrome-root").hidden = !status.enrolled;
   if (!status.enrolled) delete document.documentElement.dataset.panel;
+  if (!status.enrolled || isIPad) deactivatePhoneInbox("Phone inbox unavailable.");
   voice.hidden = !status.enrolled;
   sessionsPanel.hidden = !status.enrolled;
   conversationPanel.hidden = !status.enrolled;
@@ -4611,6 +4763,7 @@ revokeButton.addEventListener("click", () => {
     return;
   }
   if (!confirm("Revoke this device? A new one-time QR will be required.")) return;
+  deactivatePhoneInbox("This phone was revoked.");
   void (
     voiceCall.phase === "active" || voiceCall.phase === "connecting"
       ? stopVoice()
@@ -4658,6 +4811,7 @@ void Native.addListener("controlStatus", (event) => {
       )
       .then((session) => {
         setSessionConnection(mediaRecovery ? "Reconnecting voice" : connectedVoiceLabel());
+        void phoneInboxHost?.sync().then(consumePendingPhoneInboxAction);
         renderCatalog();
         void reconcileCommandReceipts(session).catch(showError);
         void speakPendingOpenAiResults().catch(showError);
@@ -4682,6 +4836,7 @@ void Native.addListener("controlStatus", (event) => {
     return;
   }
   if (event.state === "connected") {
+    if (thread.ready) void phoneInboxHost?.sync().then(consumePendingPhoneInboxAction);
     if (voiceCall.phase === "connecting" || voiceCall.phase === "active")
       setSessionConnection(
         openAiMedia?.sessionStarted
@@ -4700,6 +4855,7 @@ void Native.addListener("controlStatus", (event) => {
   analysisModeControl.rejectPending("Control disconnected before analysis mode updated");
   btwClient.rejectPending("Control disconnected before side question answered");
   phoneCallLiveClient.rejectPending("Control disconnected before phone-line request completed");
+  deactivatePhoneInbox("Control disconnected.");
   phoneCallPanel.setSnapshot(null);
   btwDrawer.dismiss();
   analysisCompanion.clear({ resetConnection: true });
@@ -4728,9 +4884,19 @@ void Native.addListener("controlStatus", (event) => {
     openAiMedia?.sessionStarted ? "Voice connected · Reconnecting control" : "Disconnected",
   );
 });
+void Native.addListener("phoneInboxAction", () => {
+  void consumePendingPhoneInboxAction();
+});
 void Native.addListener("foregroundLost", () => {
   actionApprovalCard.show(null);
   draftCard.show(null);
+  phoneInboxBackgroundSession = capturePhoneInboxBackgroundSession({
+    identity: thread.identity,
+    enrolled,
+    isIPad,
+    androidDeviceId,
+  });
+  deactivatePhoneInbox("Control suspended.", { clearNotifications: false });
   screenShare.clear();
   void liveCamera.onForegroundLost();
   clearPrewarmedOpenAiMedia();
@@ -4754,6 +4920,9 @@ void Native.addListener("foregroundReady", (event) => {
   const signal = foregroundEpoch.signal;
   suspended = false;
   reminderStrip.refresh();
+  deactivatePhoneInbox("Device resumed.", { clearNotifications: false });
+  if (enrolled && !isIPad && thread.ready)
+    void phoneInboxHost?.sync().then(consumePendingPhoneInboxAction);
   if (enrolled) document.dispatchEvent(new CustomEvent("overseer-plugins-changed"));
   if (enrolled || !isIPad) void Native.callLocation({}).then(renderCallLocation).catch(showError);
   if (!isIPad) void Native.callMotion?.({}).then(renderCallMotion).catch(showError);

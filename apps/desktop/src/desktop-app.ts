@@ -86,6 +86,7 @@ import {
   mountReminderMoveCard,
   mountPausedReminders,
   mountPhoneCallPanel,
+  mountPhoneInbox,
   mountPlanChecklistPanel,
   mountProblemReporter,
   mountReminderStrip,
@@ -105,6 +106,7 @@ import {
   createDesktopPhoneCallLiveApi,
   startPhoneCallLivePolling,
 } from "./desktop-phone-call-live.ts";
+import { createDesktopPhoneInboxApi } from "./desktop-phone-inbox.ts";
 import { createDesktopCommand, type ControlIdentity } from "./desktop-state.ts";
 import { desktopLookup, desktopWindowLookup, lookupCommand } from "./personal-lookup.ts";
 import {
@@ -546,6 +548,8 @@ startPhoneCallLivePolling({
   refresh: () => phoneCallPanel.refresh(),
   isEnabled: () => !document.hidden,
 });
+const desktopPhoneInboxApi = createDesktopPhoneInboxApi(window.overseer.phoneInbox);
+const phoneInbox = mountPhoneInbox(element("#phone-inbox-root"), desktopPhoneInboxApi);
 let attachmentRoots: Root[] = [];
 // renderAttachments rebuilds every chip; only chips not shown before animate in.
 let renderedAttachmentIds = new Set<string>();
@@ -1664,6 +1668,11 @@ function setChatDrawer(open: boolean, focus = false) {
   chatDrawerToggle.setAttribute("aria-expanded", String(open));
   conversationContainer.inert = !open;
   conversationContainer.setAttribute("aria-hidden", String(!open));
+  if (open) {
+    void phoneInbox.refresh();
+  } else {
+    phoneInbox.close();
+  }
   syncDesktopOrb();
   if (open && focus) requestAnimationFrame(() => taskInput.focus());
 }
@@ -3287,6 +3296,10 @@ function receiveReminderPause(message: ReminderPauseControlMessage) {
 window.overseer.control.onMessage((raw) => {
   try {
     const message = JSON.parse(raw) as Record<string, unknown>;
+    if (message.type === "phone_inbox.changed") {
+      void phoneInbox.refresh();
+      return;
+    }
     if (btwClient.handleMessage(message)) return;
     if (message.type === "session") {
       identity = owningClientSessionSchema.parse(message);

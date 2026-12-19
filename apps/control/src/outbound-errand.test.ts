@@ -39,6 +39,7 @@ import { configureNowFollowupWrite, NOW_FOLLOWUP_NOTE_PATH } from "./now-followu
 import { PhoneLineControlBridge } from "./phone-line-control.ts";
 import {
   createDaemonOutboundResearchSources,
+  createDaemonPreCallSources,
   createPlacesWebResearchSource,
   extractOrderDetailsFromText,
   extractVenuePhoneNumber,
@@ -64,6 +65,12 @@ import type { PhoneLineCallStateListener } from "./phone-line-control.ts";
 import type { PhoneLineSettingsRecord } from "./phone-line-settings.ts";
 import { createOperatorRuntime, type OperatorRuntimeOptions } from "./runtime.ts";
 
+import {
+  DEFAULT_BUSINESSES_DIR,
+  DEFAULT_PREFERENCES_DIR,
+  OBSIDIAN_WRITE_AUTHORITY,
+  configureObsidianBusinessStore,
+} from "./obsidian-business.ts";
 const OWNER_NUMBER = DEFAULT_OWNER_PHONE_NUMBER;
 const PUBLIC_CALLER_NUMBER = "+34600111222";
 const KEBAB_NUMBER = "+34912345678";
@@ -259,6 +266,163 @@ function makeEscalation(
     ...overrides,
   };
 }
+
+const researchNow = () => new Date("2026-12-19T12:00:00Z");
+async function businessFixture() {
+  const root = createTempVault("# Now");
+  for (const dir of [DEFAULT_BUSINESSES_DIR, DEFAULT_PREFERENCES_DIR])
+    mkdirSync(join(root, dir), { recursive: true });
+  const now = researchNow;
+  const store = await configureObsidianBusinessStore(root, () => {}, { now });
+  if (!store) throw new Error("Business store unavailable");
+  registerCleanup(() => store[Symbol.dispose]());
+  return { now, store };
+}
+test.each(["shared alias", "inconsistent name", "late read", "directory drift", "phone drift"])(
+  "canonical authority rejects %s before dialing",
+  async (scenario) => {
+    const { now, store } = await businessFixture();
+    for (const [branch, value] of [
+      ["North", KEBAB_NUMBER],
+      ["South", LONDON_HOTEL_NUMBER],
+    ] as const) {
+      await store.upsertBusinessNote({
+        writeAuthority: OBSIDIAN_WRITE_AUTHORITY,
+        businessName: "Garden Cafe " + branch,
+        aliases: ["Garden Cafe"],
+        verifiedDetails: {
+          phoneNumber: { value, observedAt: "2026-12-15", verifiedBy: "owner" },
+          usualOrder: { value: branch + " special", observedAt: "2026-12-15", verifiedBy: "owner" },
+        },
+      });
+    }
+    if (scenario.endsWith("drift")) {
+      const read = store.readBusinessContext.bind(store);
+      store.readBusinessContext = async (...args) => {
+        const context = await read(...args);
+        return (
+          context && {
+            ...context,
+            ...(scenario === "directory drift" ? { businessName: "Pizza Planet" } : {}),
+            phoneNumber: { ...context.phoneNumber!, value: KEBAB_NUMBER },
+          }
+        );
+      };
+    }
+    if (scenario === "late read") {
+      const lookup = store.lookupBusinessByNameOrPhone.bind(store);
+      store.lookupBusinessByNameOrPhone = async (q) => {
+        await Bun.sleep(45);
+        return lookup(q);
+      };
+    }
+    const control = new FakePhoneLineControl();
+    const orch = createOrchestrator({
+      now,
+      getPhoneLineSettings: () => makeSettings(),
+      phoneLineControl: control,
+      deliverOwnerChat: async () => makeChatDelivery({ sessionId: "owner" }),
+      researchTotalTimeoutMs: scenario === "late read" ? 5 : 1000,
+      preCallResearch: () => ({ obsidianStore: store }),
+    });
+    const result = await orch.executeOutboundErrand("owner", {
+      goal: "Order the usual",
+      venueName: scenario === "shared alias" ? "Garden Cafe" : "Garden Cafe South",
+      ...(scenario === "inconsistent name" ? { phoneNumber: KEBAB_NUMBER } : {}),
+    });
+    expect(result.status).not.toBe("dialing");
+    expect(control.placeCalls).toEqual([]);
+  },
+);
+
+test("canonical business research dials only a fresh verified venue and the requested owner-authored usual", async () => {
+  const { now, store } = await businessFixture();
+  await store.upsertBusinessNote({
+    writeAuthority: OBSIDIAN_WRITE_AUTHORITY,
+    businessName: "Kebab Ejemplo",
+    category: "Food, Dining & Delivery",
+    verifiedDetails: {
+      phoneNumber: { value: KEBAB_NUMBER, observedAt: "2026-12-15", verifiedBy: "owner_note" },
+      usualOrder: {
+        value: "Chicken durum without onion",
+        observedAt: "2026-12-15",
+        verifiedBy: "owner",
+      },
+    },
+  });
+  let external = 0;
+  const control = new FakePhoneLineControl();
+  const make = () =>
+    createOrchestrator({
+      now,
+      getPhoneLineSettings: () => makeSettings(),
+      phoneLineControl: control,
+      deliverOwnerChat: async () => makeChatDelivery({ sessionId: "owner" }),
+      preCallResearch: () => ({
+        obsidianStore: store,
+        sources: createDaemonPreCallSources({
+          placeSearch: async () => {
+            external++;
+            return [];
+          },
+        }),
+      }),
+    });
+  const input = { goal: "Order the usual", venueName: "Kebab Ejemplo" };
+  const result = await executeDialing(make(), "owner", input);
+  expect(result.brief.theUsual).toBe("Chicken durum without onion");
+  expect(result.brief.sourcesConsulted).toEqual(["obsidian"]);
+  expect(external).toBe(0);
+  const query = await executeDialing(make(), "owner", {
+    ...input,
+    goal: "Ask about opening hours",
+  });
+  expect(query.brief.renderedPrompt).not.toContain("Chicken durum");
+  const wrong = await make().executeOutboundErrand("owner", {
+    ...input,
+    phoneNumber: LONDON_HOTEL_NUMBER,
+    contextNotes: "Ask for ETA",
+  });
+  expect(wrong.status).not.toBe("dialing");
+  expect(control.placeCalls).toEqual([KEBAB_NUMBER, KEBAB_NUMBER]);
+});
+test("stale business numbers and unverified orders never cause a production autodial", async () => {
+  const { now, store } = await businessFixture();
+  await store.upsertBusinessNote({
+    writeAuthority: OBSIDIAN_WRITE_AUTHORITY,
+    businessName: "Kebab Ejemplo",
+    verifiedDetails: {
+      phoneNumber: { value: KEBAB_NUMBER, observedAt: "2020-12-15", verifiedBy: "owner_note" },
+    },
+  });
+  const control = new FakePhoneLineControl();
+  const orch = createOrchestrator({
+    now,
+    getPhoneLineSettings: () => makeSettings(),
+    phoneLineControl: control,
+    deliverOwnerChat: async () => makeChatDelivery({ sessionId: "owner" }),
+    preCallResearch: () => ({
+      obsidianStore: store,
+      sources: {
+        email: async () => [
+          {
+            snippet: "Kebab Ejemplo receipt",
+            orderDetails: "unverified order",
+            venueName: "Kebab Ejemplo",
+          },
+        ],
+      },
+    }),
+  });
+  const input = { venueName: "Kebab Ejemplo", goal: "Order the usual" };
+  expect((await orch.executeOutboundErrand("owner", input)).status).toBe(
+    "needs_owner_confirmation",
+  );
+  expect(
+    (await orch.executeOutboundErrand("owner", { ...input, phoneNumber: KEBAB_NUMBER })).status,
+  ).not.toBe("dialing");
+  expect(control.placeCalls).toEqual([]);
+});
 
 function createTempVault(initialNow: string): string {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "overseer-outbound-errand-")));
@@ -1722,60 +1886,93 @@ describe("production escalation decision cards after call disconnect", () => {
     expect(orchestrator.pendingCalls()).toEqual([]);
   });
 
-  test("disconnected Yes, proceed carries the original escalation terms into the follow-up prompt", async () => {
-    const control = new FakePhoneLineControl();
-    const orchestrator = createOrchestrator({
-      getPhoneLineSettings: () => makeSettings(),
-      phoneLineControl: control,
-      researchSources: {},
-      now: () => new Date("2026-12-19T10:00:00.000Z"),
-      deliverOwnerChat: async () => makeChatDelivery({ sessionId: "owner-origin" }),
-    });
-    const dialed = await executeDialing(orchestrator, "owner-origin", {
-      goal: "Book a table for two",
-      venueName: "Restaurante Sol",
-      phoneNumber: KEBAB_NUMBER,
-    });
-    orchestrator.claimPendingOutboundCall({
-      phoneSessionId: "phone-yes-proceed",
-      dialedNumber: KEBAB_NUMBER,
-      callDirection: "outbound",
-    });
-    await orchestrator.handleOwnerEscalation(
-      makeEscalation({
-        sessionId: "phone-yes-proceed",
-        summary: "Venue only has 21:30 instead of 20:30 with a 15 € deposit.",
-        question: "Approve the change?",
-      }),
-    );
-    const card = orchestrator.store.getPendingDecisionCardForErrand(dialed.errandId);
-    expect(card).toBeDefined();
-    const wrapUp = await orchestrator.handlePhoneCallEnded({
-      phoneSessionId: "phone-yes-proceed",
-      events: [
-        transcriptEvent("UserTurnFinal", "Solo nos queda la mesa de las 21:30, ¿les encaja?"),
-      ],
-    });
-    expect(wrapUp?.outcome.status).toBe("escalated");
-    expect(orchestrator.getErrand(dialed.errandId)?.state).toBe("awaiting_owner_input");
+  test.each([false, true])(
+    "disconnected follow-up carries the proposal but enforces status-only callback: %s",
+    async (statusOnly) => {
+      const control = new FakePhoneLineControl();
+      const orchestrator = createOrchestrator({
+        getPhoneLineSettings: () => makeSettings(),
+        phoneLineControl: control,
+        researchSources: {},
+        now: () => new Date("2026-12-19T10:00:00.000Z"),
+        deliverOwnerChat: async () => makeChatDelivery({ sessionId: "owner-origin" }),
+      });
+      const dialed = await executeDialing(orchestrator, "owner-origin", {
+        goal: "Book a table for two",
+        venueName: "Restaurante Sol",
+        phoneNumber: KEBAB_NUMBER,
+        policy: { maxBudgetEur: 70 },
+      });
+      orchestrator.claimPendingOutboundCall({
+        phoneSessionId: "phone-yes-proceed",
+        dialedNumber: KEBAB_NUMBER,
+        callDirection: "outbound",
+      });
+      await orchestrator.handleOwnerEscalation(
+        makeEscalation({
+          sessionId: "phone-yes-proceed",
+          summary: "Venue only has 21:30 instead of 20:30 with a 15 € deposit.",
+          question: "Approve the change?",
+        }),
+      );
+      const card = orchestrator.store.getPendingDecisionCardForErrand(dialed.errandId);
+      expect(card).toBeDefined();
+      const wrapUp = await orchestrator.handlePhoneCallEnded({
+        phoneSessionId: "phone-yes-proceed",
+        events: [
+          transcriptEvent("UserTurnFinal", "Solo nos queda la mesa de las 21:30, ¿les encaja?"),
+        ],
+      });
+      expect(wrapUp?.outcome.status).toBe("escalated");
+      expect(orchestrator.getErrand(dialed.errandId)?.state).toBe("awaiting_owner_input");
 
-    const answer = await orchestrator.answerDecisionCard({
-      cardId: card!.cardId,
-      revision: card!.revision,
-      singleUseNonce: card!.singleUseNonce,
-      selectedOptionId: "yes",
-      clientRequestId: "yes-proceed",
-    });
-    expect(answer).toMatchObject({ ok: true, status: "accepted", resumed: true });
-    expect(control.placeCalls).toEqual([KEBAB_NUMBER, KEBAB_NUMBER]);
-    const followup = orchestrator
-      .pendingCalls()
-      .find((pending) => pending.errandId === dialed.errandId);
-    expect(followup).toBeDefined();
-    expect(followup!.brief.renderedPrompt).toContain("Approve the change?");
-    expect(followup!.brief.renderedPrompt).toContain("21:30 instead of 20:30 with a 15 € deposit");
-    expect(followup!.brief.renderedPrompt).toContain("Yes, proceed");
-  });
+      const answer = await orchestrator.answerDecisionCard({
+        cardId: card!.cardId,
+        revision: card!.revision,
+        singleUseNonce: card!.singleUseNonce,
+        selectedOptionId: statusOnly ? "other" : "yes",
+        ...(statusOnly ? { freeTextReply: "Call back to check status only." } : {}),
+        clientRequestId: "yes-proceed",
+      });
+      expect(answer).toMatchObject({ ok: true, status: "accepted", resumed: true });
+      expect(control.placeCalls).toEqual([KEBAB_NUMBER, KEBAB_NUMBER]);
+      const followup = orchestrator
+        .pendingCalls()
+        .find((pending) => pending.errandId === dialed.errandId);
+      expect(followup).toBeDefined();
+      expect(followup!.brief.renderedPrompt).toContain("Approve the change?");
+      expect(followup!.brief.renderedPrompt).toContain(
+        "21:30 instead of 20:30 with a 15 € deposit",
+      );
+      if (statusOnly) {
+        expect(followup!.checkStatusFirst).toBeTrue();
+        expect(followup!.brief.renderedPrompt).toContain("COMPRUEBA EL ESTADO PRIMERO");
+        const sessionId = "status-inquiry";
+        expect(
+          orchestrator.claimPendingOutboundCall({
+            phoneSessionId: sessionId,
+            dialedNumber: KEBAB_NUMBER,
+            callDirection: "outbound",
+          }),
+        ).toBeDefined();
+        const result = await orchestrator.handleOwnerEscalation(
+          makeEscalation({ sessionId, summary: "Total quote is 55 €.", question: "Approve 55 €?" }),
+        );
+        expect(result).toMatchObject({ delivered: false, channel: "none", status: "recorded" });
+        expect(result.note).toContain("Decline");
+        expect(orchestrator.store.getPendingDecisionCardForErrand(dialed.errandId)).toBeUndefined();
+        const binding = orchestrator.wrapPhoneCalendarBinding(sessionId, {
+          tools: [],
+          invoke: async () => {
+            throw new Error("calendar must not run");
+          },
+        });
+        expect(
+          await binding.invoke("pa_calendar_create_event", {}, { toolCallId: "status-only" }),
+        ).toMatchObject({ kind: "denied" });
+      } else expect(followup!.brief.renderedPrompt).toContain("Yes, proceed");
+    },
+  );
 });
 
 async function runUnconfirmedWrapUpCase(kind: "failed" | "escalated"): Promise<void> {
