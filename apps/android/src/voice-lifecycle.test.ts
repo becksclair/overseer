@@ -63,6 +63,18 @@ test("a transient error stays retryable and a stale 429 cannot stop a new call",
     ),
   ).rejects.toBe(transient);
   expect(await call.signalReplacement(generation, async () => "ready", stop)).toBe("ready");
+  const swapped = new AbortController();
+  const older = Promise.withResolvers<string>();
+  const replaced = call.signalReplacement(
+    generation,
+    () => older.promise,
+    stop,
+    () => call.isCurrent(generation) && !swapped.signal.aborted,
+  );
+  swapped.abort();
+  older.reject({ code: "HTTP_429" });
+  await expect(replaced).rejects.toThrow("rate limit");
+  expect(call.phase).toBe("active");
   const pending = Promise.withResolvers<string>();
   const stale = call.signalReplacement(generation, () => pending.promise, stop);
   await call.end(async () => {});

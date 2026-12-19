@@ -2667,11 +2667,16 @@ async function startOpenAiMedia(
             ...(swap ? { analysisSwap: swap.mode, swapGeneration: swap.generation } : {}),
           });
         return replacing
-          ? voiceCall.signalReplacement(generation, post, (reason) => {
-              void stopVoice()
-                .then(() => showError(reason))
-                .catch(showError);
-            })
+          ? voiceCall.signalReplacement(
+              generation,
+              post,
+              (reason) => {
+                void stopVoice()
+                  .then(() => showError(reason))
+                  .catch(showError);
+              },
+              isCurrent,
+            )
           : post();
       },
       event(value) {
