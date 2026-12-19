@@ -159,6 +159,11 @@ import {
   migrateContextPointers,
   purgeContextPointers,
 } from "./context-pointers.ts";
+import {
+  PhoneErrandStore,
+  migrateSkyPhoneErrands,
+  purgePhoneErrandsForSession,
+} from "./phone-errand-store.ts";
 import { migrateTaskEffortChoices } from "./task-effort-choice.ts";
 import { BrainTranscriptStore, migrateBrainSchema } from "./brain-transcript-store.ts";
 import { migrateHindsightReceipts } from "./hindsight-receipts.ts";
@@ -897,6 +902,7 @@ export class Ledger {
   readonly subagents: BrainSubagentStore;
   readonly usage: UsageStore;
   readonly contextPointers: ContextPointerStore;
+  readonly phoneErrands: PhoneErrandStore;
   /** The driver new generations are created on (always "brain" in production). */
   operatorDriver: OperatorDriverName = "brain";
 
@@ -925,6 +931,7 @@ export class Ledger {
     this.subagents = new BrainSubagentStore(this.database);
     this.usage = new UsageStore(this.database);
     this.contextPointers = new ContextPointerStore(this.database, { ensureSchema: false });
+    this.phoneErrands = new PhoneErrandStore(this.database);
     this.configure();
     this.migrate();
     this.assertPersonaRevisions();
@@ -1273,6 +1280,11 @@ export class Ledger {
       this.transaction(() => {
         migrateContextPointers(this.database);
         this.database.exec("PRAGMA user_version = 67");
+      });
+    if (version < 68)
+      this.transaction(() => {
+        migrateSkyPhoneErrands(this.database);
+        this.database.exec("PRAGMA user_version = 68");
       });
   }
 
@@ -3985,6 +3997,16 @@ export class Ledger {
     const event = this.transaction(() => this.appendEventInside(sessionId, connectionEpoch, draft));
     publish?.(event);
     return event;
+  }
+
+  /** Looks up an already-persisted session event by its globally unique `event_id`. */
+  findSessionEventById(eventId: string): { sessionId: string; sequence: number } | undefined {
+    const row = this.database
+      .query<{ session_id: string; sequence: number }, [string]>(
+        "SELECT session_id, sequence FROM session_events WHERE event_id = ?",
+      )
+      .get(eventId);
+    return row ? { sessionId: row.session_id, sequence: row.sequence } : undefined;
   }
 
   commitCommand(
@@ -7999,6 +8021,7 @@ export class Ledger {
       purgeSessionPlans(this.database, expected.session_id);
       purgeCallEpisodes(this.database, expected.session_id);
       purgeContextPointers(this.database, expected.session_id);
+      purgePhoneErrandsForSession(this.database, expected.session_id);
       this.database
         .query(`
           INSERT INTO deletion_tombstones (

@@ -634,6 +634,11 @@ export type ControlServiceOptions = {
   personalLookup?: (sessionId: string) => PersonalLookupSubagentBinding | undefined;
   /** Outbound errand escalation handler for `escalate_to_owner` (Wave 2 evals & Wave 4). */
   onOwnerEscalation?: OwnerPhoneEscalationHandler;
+  /** Safe inbound callback corroboration tool (`match_pending_callback`), bound only when open callbacks exist. */
+  phoneCallbackMatchTool?: (
+    sessionId: string,
+    isCurrent: () => boolean,
+  ) => OperatorToolBinding | undefined;
   /** Owner-only autonomous outbound errand tool binding (`place_outbound_phone_errand`). */
   outboundErrandTool?: OutboundErrandToolBindingFactory;
   /** Async passphrase scrubber for outbound phone escalation / safe personal-data outputs. */
@@ -5959,9 +5964,35 @@ export function createControlService(options: ControlServiceOptions = {}) {
           },
         };
         // Latch restricted ceiling so an in-flight pre-auth turn cannot widen mid-run on unlock.
-        return externalPhoneToolPolicy.wrapBinding(gated, readPhoneContext, {
+        const policyWrapped = externalPhoneToolPolicy.wrapBinding(gated, readPhoneContext, {
           latchRestricted: true,
         });
+        const configuredCallbackMatch =
+          isExternalPublic &&
+          !hasExplicitTool("match_pending_callback") &&
+          options.phoneCallbackMatchTool
+            ? options.phoneCallbackMatchTool(sessionId, isCurrent)
+            : undefined;
+        if (!configuredCallbackMatch) {
+          return policyWrapped;
+        }
+        const guardedCallbackMatch: OperatorToolBinding = {
+          get tools() {
+            const live = readPhoneContext();
+            return live.authState === "external_public" ? configuredCallbackMatch.tools : [];
+          },
+          async invoke(name, args, call) {
+            if (call.signal?.aborted || !isCurrentRun() || !sameOwner()) return denied;
+            if (!(await admissionAccepted) || call.signal?.aborted || !isCurrentRun()) {
+              return denied;
+            }
+            if (!isCurrent() || readPhoneContext().authState !== "external_public") return denied;
+            const result = await configuredCallbackMatch.invoke(name, args, call);
+            if (call.signal?.aborted || !sameOwner()) return denied;
+            return !isCurrent() ? denied : result;
+          },
+        };
+        return combineOperatorToolBindings([policyWrapped, guardedCallbackMatch]);
       }
       const initialTrustTier: TrustTier = initialPhoneContext?.trustTier ?? "owner";
       const isOwnerCurrent = () =>
@@ -6983,6 +7014,26 @@ export function createControlService(options: ControlServiceOptions = {}) {
         return offlineOriginating;
       };
 
+      const deterministicEventId = input.turnId?.trim()
+        ? `owner-msg:turn:${input.turnId.trim().slice(0, 200)}`
+        : undefined;
+      if (deterministicEventId) {
+        const existing = ledger.findSessionEventById(deterministicEventId);
+        if (existing) {
+          const current = ledger.currentSessionConnection(existing.sessionId);
+          const existingLiveClients = current
+            ? countLiveOwnerChatClients(existing.sessionId, current.connectionEpoch)
+            : 0;
+          return {
+            delivered: existingLiveClients > 0,
+            persisted: true,
+            sessionId: existing.sessionId,
+            liveClients: existingLiveClients,
+            pushSent: false,
+          };
+        }
+      }
+
       const target = findTargetSession();
       let persisted = false;
       const liveClients = target?.liveClients ?? 0;
@@ -6992,7 +7043,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             target.sessionId,
             target.connectionEpoch,
             {
-              eventId: `owner-msg:${crypto.randomUUID()}`,
+              eventId: deterministicEventId ?? `owner-msg:${crypto.randomUUID()}`,
               source: "system",
               ingestionPolicy: "exclude",
               type: "AssistantTurnFinal",
@@ -7006,6 +7057,22 @@ export function createControlService(options: ControlServiceOptions = {}) {
           );
           persisted = true;
         } catch (error) {
+          if (deterministicEventId) {
+            const raced = ledger.findSessionEventById(deterministicEventId);
+            if (raced) {
+              const current = ledger.currentSessionConnection(raced.sessionId);
+              const existingLiveClients = current
+                ? countLiveOwnerChatClients(raced.sessionId, current.connectionEpoch)
+                : 0;
+              return {
+                delivered: existingLiveClients > 0,
+                persisted: true,
+                sessionId: raced.sessionId,
+                liveClients: existingLiveClients,
+                pushSent: false,
+              };
+            }
+          }
           options.onError?.(error);
         }
       }

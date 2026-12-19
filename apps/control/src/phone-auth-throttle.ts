@@ -119,19 +119,27 @@ export class InMemoryPhoneAuthThrottleStore implements PhoneAuthThrottleStore {
 }
 
 /**
- * SQLite DDL for cross-call owner-auth throttle persistence.
- * Matches `phone_auth_throttle(scope_key, window_started_at, failed_attempts_json, cooldown_until, total_lockouts, last_alert_at, updated_at)`.
+ * Shared SQLite DDL for cross-call owner-auth throttle persistence (schema v68).
+ * Uses `INTEGER` epoch-ms columns matching `SqlitePhoneAuthThrottleStore`.
  */
-export const SQLITE_PHONE_AUTH_THROTTLE_SCHEMA = `
+export const PHONE_AUTH_THROTTLE_TABLE_SQL = `
 CREATE TABLE IF NOT EXISTS phone_auth_throttle (
   scope_key TEXT PRIMARY KEY,
-  window_started_at INTEGER NOT NULL,
-  failed_attempts_json TEXT NOT NULL,
-  cooldown_until INTEGER,
-  total_lockouts INTEGER NOT NULL DEFAULT 0,
-  last_alert_at INTEGER,
-  updated_at INTEGER NOT NULL
-)`;
+  window_started_at INTEGER NOT NULL CHECK (window_started_at >= 0),
+  failed_attempts_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(failed_attempts_json)),
+  cooldown_until INTEGER CHECK (cooldown_until IS NULL OR cooldown_until >= 0),
+  total_lockouts INTEGER NOT NULL DEFAULT 0 CHECK (total_lockouts >= 0),
+  last_alert_at INTEGER CHECK (last_alert_at IS NULL OR last_alert_at >= 0),
+  updated_at INTEGER NOT NULL CHECK (updated_at >= 0)
+) STRICT;`;
+
+/** Alias kept for compatibility with existing callers/tests. */
+export const SQLITE_PHONE_AUTH_THROTTLE_SCHEMA = PHONE_AUTH_THROTTLE_TABLE_SQL;
+
+/** Idempotently creates the `phone_auth_throttle` table on a SQLite database. */
+export function migratePhoneAuthThrottle(db: Database): void {
+  db.exec(PHONE_AUTH_THROTTLE_TABLE_SQL);
+}
 
 type SqliteThrottleRow = {
   scope_key: string;
@@ -169,7 +177,7 @@ export class SqlitePhoneAuthThrottleStore implements PhoneAuthThrottleStore {
   }
 
   ensureSchema(): void {
-    this.#db.exec(SQLITE_PHONE_AUTH_THROTTLE_SCHEMA);
+    migratePhoneAuthThrottle(this.#db);
   }
 
   get(scopeKey: string): PhoneAuthThrottleRecord | undefined {
