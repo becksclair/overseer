@@ -188,8 +188,14 @@ test("held response context is sampled at onset and published only for a matchin
   start("user");
   now = 200;
   note("turn.start", { session: "s", role: "assistant", replyId: 12, provisional: true });
+  now = 300;
+  ledger.delivered("s", "late", "done");
   now = 500;
   ledger.bindTurnId("s", 12, "turn:s:2");
+  expect(ledger.inspect("s", { turnId: "turn:s:2" })).toMatchObject({
+    atTurn: { taskResultsTiming: [{ arrivedBeforeSpeech: false, arrivedAtMs: 300 }] },
+    diffFromNow: { newTaskResultsArrived: true },
+  });
   expect(ledger.inspect("s", { turnId: "turn:s:2" }).atTurn?.capturedAtMs).toBe(200);
 });
 

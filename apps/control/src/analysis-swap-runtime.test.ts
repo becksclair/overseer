@@ -964,6 +964,7 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
     "parked",
     "lazy-park",
     "sealed-timeout",
+    "slow-failure",
     "recorded",
     "discard",
     "discard-one",
@@ -980,12 +981,12 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
 
     const diagnostics: unknown[] = [];
     let failNext = false;
+    const checkVideo = ["lazy-park", "sealed-timeout", "slow-failure"].includes(mode);
     let videoClock = 1_000;
     const camera = new CameraSessions({
       note: () => false,
       providerSessionId: (id) => runtimeRef?.activeOpenAiProviderSessionId(id),
       now: () => videoClock,
-      analysisSwapTimeoutMs: 100,
     });
     const gateway = new OpenAiLiveGateway({
       apiKey: "test-key",
@@ -1005,7 +1006,12 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
         assistantTurnGapMs: 15,
         callEndPlayoutBufferMs: 1,
         missedDelegationMs: 5,
-        swapParkTimeoutMs: mode === "parked" || mode === "sealed-timeout" ? 45 : 15000,
+        swapParkTimeoutMs:
+          mode === "slow-failure"
+            ? 150
+            : mode === "parked" || mode === "sealed-timeout"
+              ? 45
+              : 15000,
         reconnectMinMs: 10,
         reconnectMaxMs: 20,
       },
@@ -1021,6 +1027,7 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
         }
         if (failNext) {
           failNext = false;
+          if (mode === "slow-failure") await Bun.sleep(85);
           return new Response("", { status: 500 });
         }
         const id = `live_rt_readout_${++providerSeq}`;
@@ -1073,7 +1080,7 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
       openAiRealtime: gateway,
       authenticate: (request) =>
         request.headers.get("authorization") === "Bearer local-token" ? { kind: "admin" } : false,
-      camera: mode === "lazy-park" || mode === "sealed-timeout" ? camera : undefined,
+      camera: checkVideo ? camera : undefined,
       hindsight: {
         bind: () => ({
           tools: [],
@@ -1261,7 +1268,7 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
       assertClean();
       return;
     }
-    if (mode === "lazy-park" || mode === "sealed-timeout") {
+    if (checkVideo) {
       const provider = runtime.activeOpenAiProviderSessionId(sessionId)!;
       const stats = async (swapGeneration: number, framesSent: number) => {
         ws.send(
@@ -1311,8 +1318,14 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
         } finally {
           clock.mockRestore();
         }
+      } else if (mode === "slow-failure") {
+        analysisSocket.emit({ type: "session.closed" });
+        failNext = true;
+        expect((await offer("exit", 2)).ok).toBeFalse();
+        // The failed offer grants a fresh gateway window, not a restorable peer.
+        await Bun.sleep(30);
+        expect(gateway.hasPendingAnalysisSwap(sessionId)).toBeTrue();
       } else {
-        // Wait past both the gateway deadline and the camera rollback watchdog.
         await Bun.sleep(130);
       }
       expect(camera.getVideoSenderState(sessionId)?.paused).toBeTrue();
@@ -1322,9 +1335,14 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
       await stats(1, 30);
       expect(camera.isVideoTransmitting(sessionId)).toBeFalse();
       expect(camera.videoActiveSeconds(sessionId, provider)).toBe(billed);
-      expect(runtime.activeOpenAiProviderSessionId(sessionId)).toBeUndefined();
-      expect((await offer()).ok).toBeTrue();
-      await stats(0, 10);
+      if (mode === "slow-failure") {
+        expect((await offer("exit", 2)).ok).toBeTrue();
+        await stats(2, 10);
+      } else {
+        expect(runtime.activeOpenAiProviderSessionId(sessionId)).toBeUndefined();
+        expect((await offer()).ok).toBeTrue();
+        await stats(0, 10);
+      }
       expect(camera.isVideoTransmitting(sessionId)).toBeTrue();
       expect(runtime.activeOpenAiProviderSessionId(sessionId)).not.toBe(provider);
       return;

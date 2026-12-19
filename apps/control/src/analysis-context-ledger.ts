@@ -344,14 +344,16 @@ export class AnalysisContextLedger {
     // A spoken result can follow an acknowledgement without another user turn.
     session.pendingResponse = true;
     session.results.push(delivery);
-    for (const { record } of session.turns) {
+    const appendTiming = (record: ContextSnapshot) => {
       if (record.taskResultsTiming.length < maxItems)
         record.taskResultsTiming.push(timing(delivery, record.capturedAtMs));
       else if (!record.unknowns.includes("later_results_omitted")) {
         record.unknowns.push("later_results_omitted");
         record.evidenceGrounding = grounding(record);
       }
-    }
+    };
+    for (const { record } of session.turns) appendTiming(record);
+    if (session.provisional) appendTiming(session.provisional.snapshot);
     if (session.results.length > maxItems) {
       session.results.shift();
       session.truncated = true;

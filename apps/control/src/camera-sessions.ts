@@ -56,8 +56,6 @@ const POSE_TRACE_EVERY_MS = 1_000;
 const DEFAULT_VIDEO_METER_FLUSH_MS = 10_000;
 /** Staleness window after which outbound WebRTC RTP without counter progress is treated as stalled. */
 const DEFAULT_OUTBOUND_STALE_MS = 15_000;
-/** Bounded server-side backstop before an uncommitted Analysis swap automatically cancels. */
-const DEFAULT_ANALYSIS_SWAP_TIMEOUT_MS = 20_000;
 /** Minimum interval before repeating an identical multi-face owner identity hint. */
 const IDENTITY_HINT_COOLDOWN_MS = 15_000;
 /** Minimum interval between any two delivered multi-face owner identity hints per session. */
@@ -337,8 +335,6 @@ export interface CameraSessionsOptions {
   videoMeterFlushMs?: number;
   /** Staleness window in ms before un-advancing outbound RTP is marked stalled (default 15 s). */
   outboundStaleMs?: number;
-  /** Bounded safety timeout in ms before an uncommitted Analysis swap rolls back (default 20 s). */
-  analysisSwapTimeoutMs?: number;
   /** Inactivity timeout in ms before a silent/frozen camera closes (default 10 s). */
   lostAfterMs?: number;
   /** Optional RAM ring buffer sizing (defaults to 10-minute keyframe ring, 96 MiB cap). */
@@ -410,7 +406,6 @@ interface SessionVisualContext {
   connectionEpoch?: number;
   swapGeneration?: number;
   pendingSwapGeneration?: number;
-  swapTimeoutTimer?: Timer;
   watchInstructions?: string;
   recentVisualContext?: string;
   preSwapSnapshot?: AnalysisSwapVisualSnapshot;
@@ -537,7 +532,6 @@ export class CameraSessions {
   readonly #wallNow: () => number;
   readonly #flushMs: number;
   readonly #outboundStaleMs: number;
-  readonly #analysisSwapTimeoutMs: number;
   readonly #lostAfterMs: number;
   readonly #cameras = new Map<string, Camera>();
   /** Cameras that were stopped. A frame still on its way must not switch one back on. */
@@ -557,10 +551,6 @@ export class CameraSessions {
     this.#wallNow = options.wallNow ?? (() => Date.now());
     this.#flushMs = Math.max(100, options.videoMeterFlushMs ?? DEFAULT_VIDEO_METER_FLUSH_MS);
     this.#outboundStaleMs = Math.max(500, options.outboundStaleMs ?? DEFAULT_OUTBOUND_STALE_MS);
-    this.#analysisSwapTimeoutMs = Math.max(
-      25,
-      options.analysisSwapTimeoutMs ?? DEFAULT_ANALYSIS_SWAP_TIMEOUT_MS,
-    );
     this.#lostAfterMs = Math.max(10, options.lostAfterMs ?? LOST_AFTER_MS);
   }
 
@@ -856,7 +846,6 @@ export class CameraSessions {
       ctx.connectionEpoch = input.connectionEpoch;
     }
     if (epochAdvanced) {
-      this.#clearSwapTimer(ctx);
       ctx.swapGeneration = input.swapGeneration ?? 0;
       ctx.pendingSwapGeneration = undefined;
       ctx.swapInProgress = false;
@@ -1077,21 +1066,10 @@ export class CameraSessions {
     return this.#sessionContext.get(sessionId)?.swapInProgress === true;
   }
 
-  #clearSwapTimer(ctx: SessionVisualContext): void {
-    if (ctx.swapTimeoutTimer) {
-      clearTimeout(ctx.swapTimeoutTimer);
-      ctx.swapTimeoutTimer = undefined;
-    }
-  }
-
   /** Cancels an uncommitted Analysis swap (e.g. rollback to previous peer) and resumes metering. */
   cancelAnalysisSwap(sessionId: string, swapGeneration?: number): boolean {
     const ctx = this.#sessionContext.get(sessionId);
-    if (!ctx) return false;
-    if (!ctx.swapInProgress) {
-      this.#clearSwapTimer(ctx);
-      return false;
-    }
+    if (!ctx?.swapInProgress) return false;
     if (
       swapGeneration !== undefined &&
       ctx.pendingSwapGeneration !== undefined &&
@@ -1099,7 +1077,6 @@ export class CameraSessions {
     ) {
       return false;
     }
-    this.#clearSwapTimer(ctx);
     ctx.paused = false;
     ctx.swapInProgress = false;
     ctx.pendingSwapGeneration = undefined;
@@ -1147,18 +1124,10 @@ export class CameraSessions {
     ) {
       ctx.pendingSwapGeneration = Math.max(ctx.pendingSwapGeneration ?? 0, options.swapGeneration);
     }
+    // Only the gateway knows whether the outgoing peer is restorable. A failed
+    // offer can extend its park deadline; elapsed time never authorizes billing.
     ctx.paused = true;
     ctx.swapInProgress = true;
-    this.#clearSwapTimer(ctx);
-    const expectedSwapGeneration = ctx.pendingSwapGeneration;
-    const swapTimer = setTimeout(() => {
-      if (ctx.swapTimeoutTimer === swapTimer) ctx.swapTimeoutTimer = undefined;
-      if (this.#sessionContext.get(sessionId) === ctx && ctx.swapInProgress) {
-        this.cancelAnalysisSwap(sessionId, expectedSwapGeneration);
-      }
-    }, this.#analysisSwapTimeoutMs);
-    swapTimer.unref?.();
-    ctx.swapTimeoutTimer = swapTimer;
 
     const camera = this.#cameras.get(sessionId);
     const bufferStats = camera?.buffer.stats();
@@ -1243,7 +1212,6 @@ export class CameraSessions {
         : ctx.pendingSwapGeneration !== undefined
           ? Math.max(ctx.swapGeneration ?? 0, ctx.pendingSwapGeneration)
           : (ctx.swapGeneration ?? previousLeg?.swapGeneration ?? 0) + 1;
-    this.#clearSwapTimer(ctx);
     ctx.standby = false;
     ctx.paused = false;
     ctx.swapInProgress = false;
@@ -1653,8 +1621,7 @@ export class CameraSessions {
    */
   pauseProviderLeg(sessionId: string): void {
     const ctx = this.#ensureContext(sessionId);
-    // A retired leg is not a restorable swap. Its watchdog must not resume it.
-    this.#clearSwapTimer(ctx);
+    // A retired leg is not a restorable swap.
     ctx.swapInProgress = false;
     ctx.pendingSwapGeneration = undefined;
     ctx.preSwapSnapshot = undefined;
@@ -1676,7 +1643,6 @@ export class CameraSessions {
     if (!normalized) return;
     const now = this.#now();
     const ctx = this.#ensureContext(sessionId);
-    this.#clearSwapTimer(ctx);
     ctx.standby = false;
     ctx.paused = false;
     ctx.swapInProgress = false;
@@ -2011,7 +1977,6 @@ export class CameraSessions {
       this.#resetLegRtpCounters(activeLeg);
     }
 
-    if (ctx) this.#clearSwapTimer(ctx);
     this.#sessionContext.delete(sessionId);
     this.#activeLegKey.delete(sessionId);
     this.#retiredProviderIds.delete(sessionId);

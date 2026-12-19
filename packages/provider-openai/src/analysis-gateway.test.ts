@@ -2289,6 +2289,7 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
     "backchannel-closed",
     "backchannel-enter",
     "overlap-tail",
+    "overlap-split",
     "overlap-start",
     "enter",
     "interrupt",
@@ -2393,12 +2394,13 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
               sockets
                 .at(-1)!
                 .emit({ type: "session.output_transcript.delta", delta, start_ms: 30, end_ms: 40 });
-            if (action === "overlap-tail") output("First");
+            if (action !== "overlap-start") output("First");
             sockets.at(-1)!.emit({ type: "session.input_audio.speech_started" });
             say("What labeled finding did we keep");
             output(" answer");
             await Bun.sleep(32);
-            if (action === "overlap-start")
+            if (action === "overlap-split") output("Second");
+            if (action !== "overlap-tail")
               expect(diagnostics).toContainEqual(
                 expect.objectContaining({
                   type: "turn.start",
@@ -2410,7 +2412,8 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
             sockets.at(-1)!.emit({ type: "session.input_audio.speech_stopped" });
             await Bun.sleep(45);
             expect(turns.filter((t) => t.role === "assistant").map((t) => t.text)).toEqual([
-              action === "overlap-tail" ? "First answer" : "answer",
+              action === "overlap-start" ? "answer" : "First answer",
+              ...(action === "overlap-split" ? ["Second"] : []),
             ]);
             return;
           }

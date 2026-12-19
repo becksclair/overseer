@@ -854,7 +854,7 @@ type CausalReply = {
 };
 type OpenTurn = {
   /** Assistant overlap held until we know whether this caller turn requests private recall. */
-  pendingOutput?: Record<string, any>[];
+  pendingOutput?: { event: Record<string, any>; at: number; startsResponse: boolean }[];
   recallEligible?: boolean;
   reply?: CausalReply;
   text: string;
@@ -3765,21 +3765,22 @@ export class OpenAiLiveGateway {
     // diagnose its interrupted text until the caller's full request settles.
     if (role === "assistant" && call.open.user?.recallEligible && !call.analysis) {
       const user = call.open.user;
-      if (!user.pendingOutput) {
-        if (call.open.assistant) {
-          // Keep the earlier response and its causal token together while its tail is held.
-          clearTimeout(call.open.assistant.timer);
-        } else {
-          this.diagnose(call, "turn.start", {
-            role,
-            startMs: Number(event.start_ms) || 0,
-            replyId: user.reply?.id,
-            provisional: true,
-          });
-        }
-        user.pendingOutput = [];
+      const at = Date.now();
+      const pending = (user.pendingOutput ??= []);
+      const previous = pending.at(-1);
+      const startsResponse = previous
+        ? at - previous.at >= this.timing.assistantTurnGapMs
+        : !call.open.assistant || at >= (call.open.assistant.endsAt ?? Infinity);
+      if (!previous) clearTimeout(call.open.assistant?.timer);
+      if (startsResponse && !pending.some((part) => part.startsResponse)) {
+        this.diagnose(call, "turn.start", {
+          role,
+          startMs: Number(event.start_ms) || 0,
+          replyId: user.reply?.id,
+          provisional: true,
+        });
       }
-      user.pendingOutput.push(event);
+      pending.push({ event, at, startsResponse });
       return;
     }
     this.appendTranscript(call, role, event, speech);
@@ -3791,6 +3792,7 @@ export class OpenAiLiveGateway {
     event: Record<string, any>,
     speech?: DesktopSpeech,
     held?: OpenTurn,
+    receivedAt = Date.now(),
   ) {
     let turn = call.open[role];
     call.ordinary?.hear(
@@ -3805,7 +3807,7 @@ export class OpenAiLiveGateway {
       call.lastTranscriptAt,
     );
     if (!turn) {
-      turn = { text: "", startMs: Number(event.start_ms) || 0, endMs: 0, startedAt: Date.now() };
+      turn = { text: "", startMs: Number(event.start_ms) || 0, endMs: 0, startedAt: receivedAt };
       if (role === "user" && call.visualArm && Date.now() <= call.visualArm.armedUntil) {
         turn.armedCapture = call.visualArm;
       }
@@ -3899,17 +3901,25 @@ export class OpenAiLiveGateway {
         this.noteAnalysisSilentPending(call, turn, turn.delegationId);
       }
     }
-    this.armTurn(call, role, turn);
+    this.armTurn(call, role, turn, held ? receivedAt : Date.now());
   }
 
   /** (Re)start the quiet period after which a turn counts as finished. */
-  private armTurn(call: ActiveCall, role: "user" | "assistant", turn: OpenTurn): void {
+  private armTurn(
+    call: ActiveCall,
+    role: "user" | "assistant",
+    turn: OpenTurn,
+    at = Date.now(),
+  ): void {
     clearTimeout(turn.timer);
     if (role === "user" && (call.desktopSpeech?.local || call.desktopSpeech?.provider)) return;
     const quietMs =
       role === "assistant" ? this.timing.assistantTurnGapMs : this.userQuietMs(call, turn);
-    turn.endsAt = Date.now() + quietMs;
-    turn.timer = setTimeout(() => this.finishTurn(call, role), quietMs);
+    turn.endsAt = at + quietMs;
+    turn.timer = setTimeout(
+      () => this.finishTurn(call, role),
+      Math.max(0, turn.endsAt - Date.now()),
+    );
   }
 
   /** The conversation before a turn. With the camera on, also what she was still saying. */
@@ -3976,6 +3986,13 @@ export class OpenAiLiveGateway {
     return Math.min(userTurnGapMs, Math.max(handoffSettleMs, quietAt - Date.now()));
   }
 
+  private discardOverlap(call: ActiveCall, turn: OpenTurn) {
+    if (!turn.pendingOutput) return;
+    turn.pendingOutput = undefined;
+    this.diagnose(call, "turn.discard", { replyId: turn.reply?.id });
+    if (call.open.assistant) this.finishTurn(call, "assistant", "interrupted");
+  }
+
   private finishTurn(
     call: ActiveCall,
     role: "user" | "assistant",
@@ -3997,11 +4014,10 @@ export class OpenAiLiveGateway {
     if (role === "user") call.userSpeechStopped = undefined;
     clearTimeout(turn.timer);
     const text = turn.text.trim();
+    if (!text || recall || turn.analysis || call.privateExit || turn.analysisForgotten)
+      this.discardOverlap(call, turn);
     if (!text) return;
     if (recall) {
-      this.diagnose(call, "turn.discard", { replyId: turn.reply?.id });
-      if (turn.pendingOutput && call.open.assistant)
-        this.finishTurn(call, "assistant", "interrupted");
       call.ordinary?.discard();
       if (!route || call.privateExit || !call.exitSwapTakeaway) return;
       if (call.desktopSpeech) this.endDesktopSpeech(call, "cancel");
@@ -4238,8 +4254,12 @@ export class OpenAiLiveGateway {
         ...(isAnalysisTurn ? { analysis: true } : {}),
       });
     if (turn.pendingOutput && !isAnalysisTurn && !call.privateExit && !turn.analysisForgotten) {
-      for (const event of turn.pendingOutput)
-        this.appendTranscript(call, "assistant", event, undefined, turn);
+      for (const { event, at, startsResponse } of turn.pendingOutput) {
+        if (startsResponse && call.open.assistant) this.finishTurn(call, "assistant", flush);
+        this.appendTranscript(call, "assistant", event, undefined, turn, at);
+      }
+      if ((call.open.assistant?.endsAt ?? Infinity) <= Date.now())
+        this.finishTurn(call, "assistant", flush);
       turn.pendingOutput = undefined;
     }
     if (call.ordinary && route) {
@@ -6257,9 +6277,10 @@ export class OpenAiLiveGateway {
         call.ordinary?.discard();
         call.ordinary?.privateContext();
         call.open.user = undefined;
+        this.discardOverlap(call, user);
         this.diagnose(call, "turn.dropped", {
           role: "user",
-          ...(user.analysis || call.analysis || call.privateExit
+          ...(user.analysis || call.analysis || call.privateExit || user.recallEligible
             ? { length: user.text.length }
             : { text: user.text }),
           reason,
