@@ -2594,6 +2594,7 @@ function selectedCatalogItem(): SessionCatalogItem | undefined {
 }
 
 const topicPanel = element<HTMLElement>("#recorded-topics");
+const topicPicker = element<HTMLElement>("#recorded-topic-picker");
 const topicSelect = element<HTMLSelectElement>("#recorded-topic");
 const topicStatus = element<HTMLElement>("#recorded-topic-status");
 const loadTopics = element<HTMLButtonElement>("#load-recorded-topics");
@@ -2603,7 +2604,7 @@ function clearTopics() {
   topicRequest++;
   loadTopics.disabled = false;
   topicSelect.replaceChildren();
-  topicSelect.hidden = true;
+  topicPicker.hidden = true;
   topicStatus.textContent = "";
 }
 loadTopics.addEventListener("click", async () => {
@@ -2634,7 +2635,7 @@ loadTopics.addEventListener("click", async () => {
         ),
       );
     }
-    topicSelect.hidden = entries.length === 0;
+    topicPicker.hidden = entries.length === 0;
     topicStatus.textContent = entries.length
       ? "Choose a recording to continue on your next voice call."
       : "No saved topics for this session.";
@@ -4779,7 +4780,7 @@ async function startSession() {
   if (running) return;
   const tapAtMs = performance.now();
   const forkPointerId =
-    topicPanel.hidden || topicSelect.hidden ? undefined : topicSelect.value || undefined;
+    topicPanel.hidden || topicPicker.hidden ? undefined : topicSelect.value || undefined;
   running = true;
   callLifetime = new AbortController();
   callGeneration += 1;

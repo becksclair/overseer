@@ -126,12 +126,9 @@
           <button class="button" id="load-recorded-topics" type="button">
             Browse recorded topics
           </button>
-          <select
-            id="recorded-topic"
-            class="button"
-            aria-label="Topic for next voice call"
-            hidden
-          ></select>
+          <div id="recorded-topic-picker" hidden>
+            <select id="recorded-topic" aria-label="Topic for next voice call"></select>
+          </div>
           <p class="session-library__status" id="recorded-topic-status" aria-live="polite"></p>
         </div>
         <div class="session-library__paging">

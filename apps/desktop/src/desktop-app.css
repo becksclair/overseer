@@ -200,11 +200,8 @@ select:focus-visible {
 #recorded-topics {
   min-width: 0;
 }
-#recorded-topic {
-  width: 100%;
+#recorded-topic-picker {
   margin-block: 6px;
-  color: var(--t3-foreground);
-  background: var(--t3-card);
 }
 .session-library__status,
 .lifecycle-dialog p {
