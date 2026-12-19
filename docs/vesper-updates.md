@@ -17,11 +17,37 @@ OVERSEER_UPDATES_REMOTE_ROOT=/srv/<path>/overseer-updates
 - `OVERSEER_UPDATES_REMOTE_ROOT` is the absolute release directory on Vesper.
 - `OVERSEER_ARCORE_API_KEY` (optional) is an Android-restricted ARCore Geospatial API key embedded into the Android APK (`com.google.android.ar.API_KEY`) to enable outdoor sub-meter VPS bursts; omitting it leaves Android on fused GPS+IMU fallback.
 - `OVERSEER_ARCORE_IOS_API_KEY` (optional) is an iOS bundle-ID-restricted ARCore Geospatial API key embedded into the iPad app (`OverseerARCoreAPIKey` via `scripts/ipad.sh`) to enable outdoor sub-meter VPS bursts; omitting it leaves iPadOS on CoreLocation+CoreMotion fallback.
-- `OVERSEER_LINUX_BUILD_SSH_HOST` (optional) is the SSH alias of the Linux x64 builder host (for example `asgard`). When set, `bun run release:publish vX.Y.Z` builds `Overseer-X.Y.Z-linux-x64.tar.gz` in a clean detached git worktree at the tagged commit on that host, pulls the verified archive back, and publishes `linux-x64.json` alongside macOS and Android in the same atomic Vesper release.
+- `OVERSEER_LINUX_BUILD_SSH_HOST` (optional) is the SSH alias of the Linux x64 builder host (for example `asgard`). When set, `bun run release:publish vX.Y.Z` builds `Overseer-X.Y.Z-linux-x64.tar.gz` in a clean detached git worktree at the tagged commit on that host in parallel with the local Mac and Android builds, pulls the verified archive back, signs it with the Ed25519 release key, and publishes `Overseer-X.Y.Z-linux-x64.tar.gz.sig` and `linux-x64.json` alongside macOS and Android in the same atomic Vesper release.
 - `OVERSEER_LINUX_BUILD_REPO` (optional, default `~/projects/overseer`) is the repository path on the Linux builder host.
 - `OVERSEER_LINUX_ARCH` (optional, default `x64`) is the Linux architecture (`x64` or `arm64`) expected on the Linux builder host.
+- `OVERSEER_LINUX_SIGNING_KEY` (optional, default `~/.config/overseer/releases/linux-signing.pem`) is the Ed25519 PEM private key on the release Mac used to sign Linux releases when `OVERSEER_LINUX_BUILD_SSH_HOST` is set.
+- `OVERSEER_LINUX_SIGNING_PUBLIC_KEY` (optional in `release.env`; required when running standalone `bun run release:linux --publishable`) is the base64-encoded SPKI DER Ed25519 public key pinned into packaged Linux builds. During `bun run release:publish`, the publisher derives it automatically from `OVERSEER_LINUX_SIGNING_KEY` and passes it to the Linux builder.
 
-A non-empty environment variable with the same name overrides the file. The publisher fails before it does any work if a value is missing. A publishable Mac build (`bun run release:mac --publishable`), a publishable Linux build (`bun run release:linux --publishable`), and an Android release build fail without `OVERSEER_UPDATES_ORIGIN`, so a release never ships without its update channel. Builds that are not releases leave the updater off.
+A non-empty environment variable with the same name overrides the file. The publisher fails before it does any work if a value is missing. A publishable Mac build (`bun run release:mac --publishable`) and an Android release build fail without `OVERSEER_UPDATES_ORIGIN`, and a publishable Linux build (`bun run release:linux --publishable`) fails without both `OVERSEER_UPDATES_ORIGIN` and a valid `OVERSEER_LINUX_SIGNING_PUBLIC_KEY`, so a release never ships without its update channel and pinned verifier key. Builds that are not releases leave the updater off.
+
+### Provision Linux Ed25519 release signing
+
+Generate the persistent Ed25519 private key once on the release Mac and keep it owner-only:
+
+```sh
+mkdir -p ~/.config/overseer/releases
+chmod 700 ~/.config/overseer/releases
+openssl genpkey -algorithm ED25519 -out ~/.config/overseer/releases/linux-signing.pem
+chmod 600 ~/.config/overseer/releases/linux-signing.pem
+```
+
+To derive the base64 SPKI DER public key for standalone `bun run release:linux --publishable` builds (for example when bootstrapping a Linux machine directly):
+
+```sh
+openssl pkey -in ~/.config/overseer/releases/linux-signing.pem -pubout -outform DER | base64 | tr -d '\n'
+```
+
+How `linuxSigner` pinning works:
+
+- When `OVERSEER_LINUX_BUILD_SSH_HOST` is configured, `bun run release:publish` derives the Ed25519 public key (base64 SPKI DER) and its lowercase SHA-256 fingerprint (`linuxSigner`), passes `OVERSEER_LINUX_SIGNING_PUBLIC_KEY` to the Linux builder so the binary pins that key at compile time, and signs a canonical newline-delimited payload (`overseer-linux-release-v1`, `version`, `arch`, `filename`, `size`, `sha256`).
+- The publisher writes the detached `Overseer-X.Y.Z-linux-<arch>.tar.gz.sig`, embeds `signature` and `signer` in `linux-<arch>.json`, records `linuxSigner` in `release.json`, and verifies both the detached `.sig` file and feed signature over HTTPS before activating `stable`.
+- `scripts/release-channel.py` allows an existing unsigned Linux channel (such as `v10.22.0`/`v10.23.0`) to upgrade to a signed release once, and thereafter refuses any release that changes or drops `linuxSigner`.
+- Packaged Linux builds fail closed if `OVERSEER_LINUX_SIGNING_PUBLIC_KEY` is missing or invalid, verify the feed signature before downloading, and re-verify the signature against the actual downloaded bytes' `size` and `sha256` before extracting.
 
 ## Choose the version
 
@@ -36,7 +62,7 @@ Read the `tag` in Vesper’s stable release record at `https://<vesper-host>/ove
 ## Publish a version
 
 1. Set `version` in the root `package.json` to the chosen `X.Y.Z`. Commit that change and tag the exact commit `vX.Y.Z`. Push the commit and tag to `origin` when `OVERSEER_LINUX_BUILD_SSH_HOST` is configured so the Linux builder can fetch the exact tagged commit. The publisher checks that the tag, HEAD and package version agree and that the checkout is clean.
-2. On the configured Mac the publisher selects the dedicated `Overseer Personal Release` identity in `~/Library/Application Support/Overseer Release Signing/signing.keychain-db` and the owner-only `~/.config/overseer/releases/android-signing.properties`. Set `OVERSEER_MAC_SIGNING_IDENTITY` or `OVERSEER_ANDROID_SIGNING_PROPERTIES` to override those defaults. Keep both signing keys on the release Mac. Set `ANDROID_HOME` to the Android SDK and make the repository’s pinned mise tools available.
+2. On the configured Mac the publisher selects the dedicated `Overseer Personal Release` identity in `~/Library/Application Support/Overseer Release Signing/signing.keychain-db`, the owner-only `~/.config/overseer/releases/android-signing.properties`, and (when `OVERSEER_LINUX_BUILD_SSH_HOST` is set) the owner-only Ed25519 key `~/.config/overseer/releases/linux-signing.pem`. Set `OVERSEER_MAC_SIGNING_IDENTITY`, `OVERSEER_ANDROID_SIGNING_PROPERTIES`, or `OVERSEER_LINUX_SIGNING_KEY` to override those defaults. Keep all signing keys on the release Mac. Set `ANDROID_HOME` to the Android SDK and make the repository’s pinned mise tools available.
 3. From the repository root on Svartal, run the publisher with that tag. The configured shell supplies the pinned Bun, and the publisher invokes mise for the Android tools.
 
 ```sh

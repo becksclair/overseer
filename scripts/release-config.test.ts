@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
+import { generateKeyPairSync } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -186,12 +187,18 @@ test("CLI --optional exits 0 with empty stdout when unset, prints valid values, 
   }
 });
 
-test("readOptionalReleaseConfig validates optional Linux builder keys", async () => {
+test("readOptionalReleaseConfig validates optional Linux builder and signing keys", async () => {
+  const ed = generateKeyPairSync("ed25519");
+  const pubBase64 = (ed.publicKey.export({ format: "der", type: "spki" }) as Buffer).toString(
+    "base64",
+  );
   await writeReleaseEnv(
     [
       "OVERSEER_LINUX_BUILD_SSH_HOST=asgard",
       "OVERSEER_LINUX_BUILD_REPO=~/projects/overseer",
       "OVERSEER_LINUX_ARCH=x64",
+      "OVERSEER_LINUX_SIGNING_KEY=~/.config/overseer/releases/linux-signing.pem",
+      `OVERSEER_LINUX_SIGNING_PUBLIC_KEY=${pubBase64}`,
     ].join("\n"),
   );
   expect(
@@ -199,13 +206,25 @@ test("readOptionalReleaseConfig validates optional Linux builder keys", async ()
       "OVERSEER_LINUX_BUILD_SSH_HOST",
       "OVERSEER_LINUX_BUILD_REPO",
       "OVERSEER_LINUX_ARCH",
+      "OVERSEER_LINUX_SIGNING_KEY",
+      "OVERSEER_LINUX_SIGNING_PUBLIC_KEY",
     ]),
   ).toEqual({
     config: {
       OVERSEER_LINUX_BUILD_SSH_HOST: "asgard",
       OVERSEER_LINUX_BUILD_REPO: "~/projects/overseer",
       OVERSEER_LINUX_ARCH: "x64",
+      OVERSEER_LINUX_SIGNING_KEY: "~/.config/overseer/releases/linux-signing.pem",
+      OVERSEER_LINUX_SIGNING_PUBLIC_KEY: pubBase64,
     },
+  });
+
+  expect(
+    readOptional(["OVERSEER_LINUX_SIGNING_KEY"], {
+      OVERSEER_LINUX_SIGNING_KEY: "/etc/overseer/linux-signing.pem",
+    }),
+  ).toEqual({
+    config: { OVERSEER_LINUX_SIGNING_KEY: "/etc/overseer/linux-signing.pem" },
   });
 
   for (const [key, value] of [
@@ -213,6 +232,12 @@ test("readOptionalReleaseConfig validates optional Linux builder keys", async ()
     ["OVERSEER_LINUX_BUILD_REPO", "~/projects/../etc"],
     ["OVERSEER_LINUX_BUILD_REPO", "relative/repo"],
     ["OVERSEER_LINUX_ARCH", "ppc64"],
+    ["OVERSEER_LINUX_SIGNING_KEY", "relative/linux-signing.pem"],
+    ["OVERSEER_LINUX_SIGNING_KEY", "~/.config/../etc/passwd"],
+    ["OVERSEER_LINUX_SIGNING_KEY", "/tmp/./linux-signing.pem"],
+    ["OVERSEER_LINUX_SIGNING_KEY", "/tmp/path with spaces/key.pem"],
+    ["OVERSEER_LINUX_SIGNING_PUBLIC_KEY", "not!valid!base64"],
+    ["OVERSEER_LINUX_SIGNING_PUBLIC_KEY", "abc"],
   ] as const) {
     expect(readOptional([key], { [key]: value }).error).toStartWith(`${key} in `);
   }

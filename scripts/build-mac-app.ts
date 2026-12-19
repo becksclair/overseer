@@ -53,6 +53,30 @@ function run(command: string[], options: { quiet?: boolean } = {}): string {
   return output;
 }
 
+async function runAsync(command: string[], options: { quiet?: boolean } = {}): Promise<string> {
+  const child = Bun.spawn(command, {
+    cwd: projectRoot,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
+  ]);
+  if (exitCode !== 0)
+    throw new Error(`${command.join(" ")} failed (${exitCode}): ${stderr.trim()}`);
+  if (!options.quiet && stdout.trim()) console.log(stdout.trim());
+  return stdout;
+}
+
+async function awaitBoth<A, B>(first: Promise<A>, second: Promise<B>): Promise<[A, B]> {
+  const [firstResult, secondResult] = await Promise.allSettled([first, second]);
+  if (firstResult.status === "rejected") throw firstResult.reason;
+  if (secondResult.status === "rejected") throw secondResult.reason;
+  return [firstResult.value, secondResult.value];
+}
+
 /** Pick the signing identity: explicit, else a keychain code-signing identity, else ad-hoc. */
 export function chooseSigningIdentity(
   explicit: string | undefined,
@@ -97,7 +121,7 @@ async function writeIcon(appRoot: string): Promise<void> {
 export async function buildBundledDaemon(contents: string, desktopEval = false): Promise<string> {
   const executable = join(contents, "Helpers/overseerd");
   await mkdir(dirname(executable), { recursive: true });
-  run([
+  await runAsync([
     process.execPath,
     "--no-env-file",
     "build",
@@ -210,10 +234,16 @@ export async function buildMacApp(
   // ditto keeps the framework symlinks and extended attributes intact.
   run(["ditto", await electronApp(), appRoot]);
 
-  // Desktop payload, laid out like apps/desktop: package.json, the two pages, and dist/.
+  // Desktop payload writes to Contents/Resources/app/dist while the daemon writes to
+  // Contents/Helpers/overseerd and Contents/Resources/overseerd, so both builds run concurrently.
   const payload = join(appRoot, "Contents/Resources/app");
+  const contents = join(appRoot, "Contents");
+  const helpers = join(contents, "Helpers");
   await mkdir(payload, { recursive: true });
-  await buildDesktopArtifacts({ outputRoot: join(payload, "dist"), updatesOrigin });
+  const [, daemon] = await awaitBoth(
+    buildDesktopArtifacts({ outputRoot: join(payload, "dist"), updatesOrigin }),
+    buildBundledDaemon(contents, desktopEval),
+  );
   for (const page of ["renderer.html", "bubble.html"])
     await cp(join(projectRoot, "apps/desktop", page), join(payload, page));
   await writeFile(
@@ -222,9 +252,6 @@ export async function buildMacApp(
   );
 
   // Identity: rename the executable and set what macOS shows and asks permission for.
-  const contents = join(appRoot, "Contents");
-  const helpers = join(contents, "Helpers");
-  const daemon = await buildBundledDaemon(contents, desktopEval);
   if (desktopEval)
     await writeFile(join(contents, "Resources/overseerd/desktop-eval"), "synthetic-only\n", {
       flag: "wx",

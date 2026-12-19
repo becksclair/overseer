@@ -1,10 +1,12 @@
 import { afterEach, expect, test } from "bun:test";
+import { generateKeyPairSync } from "node:crypto";
 import { mkdir, mkdtemp, readFile, readlink, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   installLinuxApp,
   renderLinuxDesktopEntry,
+  resolvePublishableLinuxSigningPublicKey,
   verifyArchivedLinuxHelper,
 } from "./build-linux-app.ts";
 
@@ -76,4 +78,33 @@ test("renderLinuxDesktopEntry quotes special characters and rejects newlines", (
   const quoted = renderLinuxDesktopEntry("/home/user name/overseer 100%/$bin");
   expect(quoted).toContain('Exec="/home/user name/overseer 100%%/\\$bin" %U');
   expect(() => renderLinuxDesktopEntry("/home/bex/overseer\nExec=evil")).toThrow();
+});
+
+test("resolvePublishableLinuxSigningPublicKey requires a valid Ed25519 SPKI DER key for publishable builds", () => {
+  expect(resolvePublishableLinuxSigningPublicKey(false, "")).toBe("");
+
+  const ed = generateKeyPairSync("ed25519");
+  const edBase64 = (ed.publicKey.export({ format: "der", type: "spki" }) as Buffer).toString(
+    "base64",
+  );
+  expect(resolvePublishableLinuxSigningPublicKey(true, edBase64)).toBe(edBase64);
+
+  expect(() => resolvePublishableLinuxSigningPublicKey(true, "")).toThrow(
+    "OVERSEER_LINUX_SIGNING_PUBLIC_KEY is required",
+  );
+  expect(() => resolvePublishableLinuxSigningPublicKey(true, "not!base64")).toThrow(
+    "valid base64 Ed25519 SPKI DER",
+  );
+
+  const ec = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  const ecBase64 = (ec.publicKey.export({ format: "der", type: "spki" }) as Buffer).toString(
+    "base64",
+  );
+  expect(() => resolvePublishableLinuxSigningPublicKey(true, ecBase64)).toThrow("Ed25519");
+
+  // PEM string is rejected for OVERSEER_LINUX_SIGNING_PUBLIC_KEY (must be base64 SPKI DER).
+  const edPem = ed.publicKey.export({ format: "pem", type: "spki" }) as string;
+  expect(() => resolvePublishableLinuxSigningPublicKey(true, edPem)).toThrow(
+    "valid base64 Ed25519 SPKI DER",
+  );
 });

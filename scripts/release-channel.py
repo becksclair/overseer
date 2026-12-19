@@ -4,10 +4,13 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import sys
 import tempfile
 from pathlib import Path
 from uuid import uuid4
+
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 def verify(directory, tag, commit, arch):
@@ -22,11 +25,18 @@ def verify(directory, tag, commit, arch):
         "android.json",
     }
     linux_arch = record.get("linuxArch")
+    linux_signer = record.get("linuxSigner")
     if linux_arch is not None:
         if not isinstance(linux_arch, str) or linux_arch not in {"x64", "arm64"}:
             raise ValueError(f"unsupported linuxArch {linux_arch!r}")
         expected.add(f"Overseer-{version}-linux-{linux_arch}.tar.gz")
         expected.add(f"linux-{linux_arch}.json")
+        if linux_signer is not None:
+            if not isinstance(linux_signer, str) or not SHA256_RE.fullmatch(linux_signer):
+                raise ValueError(f"invalid linuxSigner {linux_signer!r}")
+            expected.add(f"Overseer-{version}-linux-{linux_arch}.tar.gz.sig")
+    elif linux_signer is not None:
+        raise ValueError("linuxSigner requires linuxArch")
     if set(record["files"]) != expected:
         raise ValueError("incomplete release")
     for name, digest in record["files"].items():
@@ -43,6 +53,8 @@ def check_signers(current, candidate):
                 raise ValueError(f"release cannot update the installed stable clients: {key} differs")
         if current.get("linuxArch") is not None and candidate.get("linuxArch") != current.get("linuxArch"):
             raise ValueError("release cannot update the installed stable clients: linuxArch differs")
+        if current.get("linuxSigner") is not None and candidate.get("linuxSigner") != current.get("linuxSigner"):
+            raise ValueError("release cannot update the installed stable clients: linuxSigner differs")
 
 
 def publish(root, command, tag, commit, arch, stage=None):

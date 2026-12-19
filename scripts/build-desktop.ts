@@ -34,23 +34,37 @@ function resolveLinuxClickthroughArtifact(): string | undefined {
 export interface DesktopBuildOutputs {
   outputRoot: string;
   rendererOutputRoot?: string;
-  /** Mac update origin for publishable builds. Empty leaves the updater off. */
+  /** Update origin for publishable builds. Empty leaves the updater off. */
   updatesOrigin?: string;
+  /** Base64 SPKI DER Ed25519 public key pinned into publishable Linux builds. */
+  linuxSigningPublicKey?: string;
 }
 
-function run(command: string[]): void {
-  const result = Bun.spawnSync(command, {
+async function runAsync(command: string[]): Promise<void> {
+  const child = Bun.spawn(command, {
     cwd: projectRoot,
     stdout: "inherit",
     stderr: "inherit",
   });
-  if (!result.success)
-    throw new Error(`desktop build command failed (${result.exitCode}): ${command.join(" ")}`);
+  const exitCode = await child.exited;
+  if (exitCode !== 0)
+    throw new Error(`desktop build command failed (${exitCode}): ${command.join(" ")}`);
+}
+
+async function runAll<T>(tasks: Promise<T>[]): Promise<T[]> {
+  const results = await Promise.allSettled(tasks);
+  const values: T[] = [];
+  for (const result of results) {
+    if (result.status === "rejected") throw result.reason;
+    values.push(result.value);
+  }
+  return values;
 }
 
 export async function buildDesktopMainArtifacts(
   outputRootInput: string,
   updatesOrigin = "",
+  linuxSigningPublicKey = "",
 ): Promise<void> {
   const outputRoot = resolve(outputRootInput);
   await mkdir(outputRoot, { recursive: true });
@@ -60,7 +74,7 @@ export async function buildDesktopMainArtifacts(
     const executable = resolve(helper, "Contents/MacOS/Overseer Location");
     await mkdir(resolve(helper, "Contents/MacOS"), { recursive: true });
     await copyFile(resolve(source, "Info.plist"), resolve(helper, "Contents/Info.plist"));
-    run([
+    await runAsync([
       "xcrun",
       "swiftc",
       "-target",
@@ -69,10 +83,10 @@ export async function buildDesktopMainArtifacts(
       "-o",
       executable,
     ]);
-    run(["codesign", "--force", "--sign", "-", helper]);
+    await runAsync(["codesign", "--force", "--sign", "-", helper]);
     const snapshotSource = resolve(projectRoot, "apps/desktop/native/mac-snapshot/SnapShot.swift");
     const snapshotBin = resolve(outputRoot, "overseer-snapshot");
-    run([
+    await runAsync([
       "xcrun",
       "swiftc",
       "-O",
@@ -103,33 +117,36 @@ export async function buildDesktopMainArtifacts(
       resolve(projectRoot, `assets/branding/overseer-trayTemplate${suffix}.png`),
       resolve(outputRoot, `trayTemplate${suffix}.png`),
     );
-  run([
-    "bun",
-    "build",
-    "apps/desktop/src/main.ts",
-    "--target=node",
-    "--format=cjs",
-    "--external=electron",
-    `--define=OVERSEER_UPDATES_ORIGIN=${JSON.stringify(updatesOrigin)}`,
-    `--outfile=${resolve(outputRoot, "main.cjs")}`,
-  ]);
-  run([
-    "bun",
-    "build",
-    "apps/desktop/src/preload.ts",
-    "--target=node",
-    "--format=cjs",
-    "--external=electron",
-    `--outfile=${resolve(outputRoot, "preload.cjs")}`,
-  ]);
-  run([
-    "bun",
-    "build",
-    "apps/desktop/src/bubble-preload.ts",
-    "--target=node",
-    "--format=cjs",
-    "--external=electron",
-    `--outfile=${resolve(outputRoot, "bubble-preload.cjs")}`,
+  await runAll([
+    runAsync([
+      "bun",
+      "build",
+      "apps/desktop/src/main.ts",
+      "--target=node",
+      "--format=cjs",
+      "--external=electron",
+      `--define=OVERSEER_UPDATES_ORIGIN=${JSON.stringify(updatesOrigin)}`,
+      `--define=OVERSEER_LINUX_SIGNING_PUBLIC_KEY=${JSON.stringify(linuxSigningPublicKey)}`,
+      `--outfile=${resolve(outputRoot, "main.cjs")}`,
+    ]),
+    runAsync([
+      "bun",
+      "build",
+      "apps/desktop/src/preload.ts",
+      "--target=node",
+      "--format=cjs",
+      "--external=electron",
+      `--outfile=${resolve(outputRoot, "preload.cjs")}`,
+    ]),
+    runAsync([
+      "bun",
+      "build",
+      "apps/desktop/src/bubble-preload.ts",
+      "--target=node",
+      "--format=cjs",
+      "--external=electron",
+      `--outfile=${resolve(outputRoot, "bubble-preload.cjs")}`,
+    ]),
   ]);
 }
 
@@ -160,7 +177,7 @@ export async function buildDesktopRendererArtifacts(
   for (const filename of ["ort-wasm-simd-threaded.mjs", "ort-wasm-simd-threaded.wasm"]) {
     await copyFile(resolve(onnxPkg, "dist", filename), resolve(onnxOut, filename));
   }
-  run([
+  await runAsync([
     "bun",
     "build",
     "apps/desktop/src/desktop-app.ts",
@@ -176,8 +193,14 @@ export async function buildDesktopRendererArtifacts(
 export async function buildDesktopArtifacts(outputs: DesktopBuildOutputs): Promise<void> {
   const outputRoot = resolve(outputs.outputRoot);
   const rendererOutputRoot = resolve(outputs.rendererOutputRoot ?? outputRoot);
-  await buildDesktopMainArtifacts(outputRoot, outputs.updatesOrigin);
-  await buildDesktopRendererArtifacts(rendererOutputRoot);
+  await mkdir(outputRoot, { recursive: true });
+  if (rendererOutputRoot !== outputRoot) {
+    await mkdir(rendererOutputRoot, { recursive: true });
+  }
+  await runAll([
+    buildDesktopMainArtifacts(outputRoot, outputs.updatesOrigin, outputs.linuxSigningPublicKey),
+    buildDesktopRendererArtifacts(rendererOutputRoot),
+  ]);
 }
 
 if (import.meta.main) {

@@ -1,13 +1,21 @@
 import { expect, test } from "bun:test";
-import { createHash } from "node:crypto";
-import { mkdtemp, readlink, rm } from "node:fs/promises";
+import { createHash, generateKeyPairSync } from "node:crypto";
+import { mkdir, mkdtemp, readlink, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
+  formatLinuxReleaseSigningPayload,
+  signLinuxReleasePayload,
+} from "../apps/desktop/src/linux-release-signature.ts";
+import {
   REMOTE_LINUX_REPO_EXPAND_SNIPPET,
+  loadLinuxSigningKey,
   parseRemoteLinuxOut,
   readApkSigner,
+  runWithBackgroundTask,
+  verifyPublishedReleaseOverHttps,
+  type ReleaseRecord,
 } from "./publish-release";
 
 function expandRemoteRepoInBash(repo: string, home = "/home/tester"): string {
@@ -204,4 +212,327 @@ test("upgrades a Mac+Android release channel to include Linux x64 and enforces l
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("upgrades an unsigned Linux channel to signed Ed25519 and forbids changing or dropping linuxSigner", async () => {
+  const root = await mkdtemp(join(tmpdir(), "overseer-release-linux-signer-"));
+  const channel = (command: string, tag: string, ...args: string[]) =>
+    Bun.spawnSync({
+      cmd: ["python3", script, command, root, tag, commit, "arm64", ...args],
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+  const stage = async (
+    tag: string,
+    options: {
+      linuxArch?: string;
+      linuxSigner?: string;
+      includeSigFile?: boolean;
+    } = {},
+  ) => {
+    const directory = channel("stage", tag).stdout.toString().trim();
+    const version = tag.slice(1);
+    const includeSig = options.includeSigFile ?? Boolean(options.linuxSigner);
+    const names = [
+      `Overseer-${version}-mac-arm64.zip`,
+      `Overseer-${version}.apk`,
+      "android.json",
+      "mac-arm64.json",
+      ...(options.linuxArch
+        ? [
+            `Overseer-${version}-linux-${options.linuxArch}.tar.gz`,
+            `linux-${options.linuxArch}.json`,
+            ...(includeSig ? [`Overseer-${version}-linux-${options.linuxArch}.tar.gz.sig`] : []),
+          ]
+        : []),
+    ];
+    const files: Record<string, string> = {};
+    for (const name of names) {
+      const bytes = name + version;
+      await Bun.write(join(directory, name), bytes);
+      files[name] = createHash("sha256").update(bytes).digest("hex");
+    }
+    await Bun.write(
+      join(directory, "release.json"),
+      JSON.stringify({
+        tag,
+        commit,
+        arch: "arm64",
+        ...(options.linuxArch ? { linuxArch: options.linuxArch } : {}),
+        ...(options.linuxSigner !== undefined ? { linuxSigner: options.linuxSigner } : {}),
+        androidSigner: "test signer",
+        macRequirement: "test requirement",
+        files,
+      }),
+    );
+    return directory;
+  };
+  const signerA = "a".repeat(64);
+  const signerB = "b".repeat(64);
+  try {
+    // Existing unsigned Linux v10.22.0 channel.
+    expect(
+      channel("register", "v10.22.0", await stage("v10.22.0", { linuxArch: "x64" })).exitCode,
+    ).toBe(0);
+    expect(channel("activate", "v10.22.0").exitCode).toBe(0);
+
+    // Invalid linuxSigner or missing .sig file is rejected.
+    expect(
+      channel(
+        "register",
+        "v10.24.0",
+        await stage("v10.24.0", { linuxArch: "x64", linuxSigner: "short" }),
+      ).stderr.toString(),
+    ).toContain("invalid linuxSigner");
+    expect(
+      channel(
+        "register",
+        "v10.24.0",
+        await stage("v10.24.0", { linuxArch: "x64", linuxSigner: signerA, includeSigFile: false }),
+      ).stderr.toString(),
+    ).toContain("incomplete release");
+    expect(
+      channel(
+        "register",
+        "v10.24.0",
+        await stage("v10.24.0", { linuxSigner: signerA }),
+      ).stderr.toString(),
+    ).toContain("linuxSigner requires linuxArch");
+
+    // Upgrading unsigned v10.22.0 -> signed v10.24.0 is allowed.
+    expect(
+      channel(
+        "register",
+        "v10.24.0",
+        await stage("v10.24.0", { linuxArch: "x64", linuxSigner: signerA }),
+      ).exitCode,
+    ).toBe(0);
+    expect(channel("activate", "v10.24.0").exitCode).toBe(0);
+    expect(await readlink(join(root, "stable"))).toBe("releases/v10.24.0");
+
+    // Subsequent signed release with same linuxSigner succeeds.
+    expect(
+      channel(
+        "register",
+        "v10.24.1",
+        await stage("v10.24.1", { linuxArch: "x64", linuxSigner: signerA }),
+      ).exitCode,
+    ).toBe(0);
+    expect(channel("activate", "v10.24.1").exitCode).toBe(0);
+
+    // Changing linuxSigner is refused.
+    expect(
+      channel(
+        "register",
+        "v10.24.2",
+        await stage("v10.24.2", { linuxArch: "x64", linuxSigner: signerB }),
+      ).stderr.toString(),
+    ).toContain("linuxSigner differs");
+
+    // Downgrading back to unsigned (dropping linuxSigner) is refused.
+    expect(
+      channel(
+        "register",
+        "v10.24.2",
+        await stage("v10.24.2", { linuxArch: "x64" }),
+      ).stderr.toString(),
+    ).toContain("linuxSigner differs");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("loadLinuxSigningKey loads default and custom Ed25519 keys and rejects missing or non-Ed25519 keys", async () => {
+  const home = await mkdtemp(join(tmpdir(), "overseer-linux-key-"));
+  try {
+    await expect(loadLinuxSigningKey(undefined, home)).rejects.toThrow("is missing");
+
+    const defaultPath = join(home, ".config/overseer/releases/linux-signing.pem");
+    await mkdir(join(home, ".config/overseer/releases"), { recursive: true });
+    const ed = generateKeyPairSync("ed25519");
+    const pem = ed.privateKey.export({ format: "pem", type: "pkcs8" }) as string;
+    const expectedPub = (ed.publicKey.export({ format: "der", type: "spki" }) as Buffer).toString(
+      "base64",
+    );
+    await writeFile(defaultPath, pem);
+
+    const loadedDefault = await loadLinuxSigningKey(undefined, home);
+    expect(loadedDefault.keyPath).toBe(defaultPath);
+    expect(loadedDefault.publicKeyBase64).toBe(expectedPub);
+    expect(loadedDefault.signer).toMatch(/^[0-9a-f]{64}$/);
+
+    const loadedTilde = await loadLinuxSigningKey(
+      "~/.config/overseer/releases/linux-signing.pem",
+      home,
+    );
+    expect(loadedTilde.signer).toBe(loadedDefault.signer);
+
+    const ecPath = join(home, "ec.pem");
+    const ec = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+    await writeFile(ecPath, ec.privateKey.export({ format: "pem", type: "pkcs8" }) as string);
+    await expect(loadLinuxSigningKey(ecPath, home)).rejects.toThrow("Ed25519");
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("verifyPublishedReleaseOverHttps verifies detached .sig and linux feed signature over HTTPS", async () => {
+  const ed = generateKeyPairSync("ed25519");
+  const otherEd = generateKeyPairSync("ed25519");
+  const pem = ed.privateKey.export({ format: "pem", type: "pkcs8" }) as string;
+  const otherPem = otherEd.privateKey.export({ format: "pem", type: "pkcs8" }) as string;
+  const baseUrl = "https://vesper.example.ts.net/overseer/updates";
+  const tag = "v10.24.0";
+  const version = "10.24.0";
+  const archiveName = `Overseer-${version}-linux-x64.tar.gz`;
+  const sigName = `${archiveName}.sig`;
+  const feedName = "linux-x64.json";
+  const archiveBytes = Buffer.from("fake-linux-tarball-bytes");
+  const archiveSha = createHash("sha256").update(archiveBytes).digest("hex");
+
+  const payload = formatLinuxReleaseSigningPayload({
+    version,
+    arch: "x64",
+    filename: archiveName,
+    size: archiveBytes.byteLength,
+    sha256: archiveSha,
+  });
+  const signed = signLinuxReleasePayload(payload, pem);
+
+  const makeArtifacts = (
+    overrides: { sigBody?: string; feedObj?: Record<string, unknown> } = {},
+  ) => {
+    const feedObj = overrides.feedObj ?? {
+      version,
+      name: `Overseer ${version}`,
+      url: `${baseUrl}/releases/${tag}/${archiveName}`,
+      sha256: archiveSha,
+      size: archiveBytes.byteLength,
+      signature: signed.signature,
+      signer: signed.signer,
+    };
+    const sigBody = overrides.sigBody ?? `${signed.signature}\n`;
+    const bodyMap: Record<string, Buffer> = {
+      [archiveName]: archiveBytes,
+      [sigName]: Buffer.from(sigBody, "utf8"),
+      [feedName]: Buffer.from(`${JSON.stringify(feedObj)}\n`, "utf8"),
+    };
+    const files: Record<string, string> = {};
+    for (const [name, buf] of Object.entries(bodyMap)) {
+      files[name] = createHash("sha256").update(buf).digest("hex");
+    }
+    const record: ReleaseRecord = {
+      tag,
+      commit,
+      arch: "arm64",
+      linuxArch: "x64",
+      linuxSigner: signed.signer,
+      macRequirement: "designated => test",
+      androidSigner: "a".repeat(64),
+      files,
+    };
+    const fetchImpl = (async (url: string | URL) => {
+      const name = String(url).slice(`${baseUrl}/releases/${tag}/`.length);
+      const buf = bodyMap[name];
+      return buf
+        ? new Response(new Uint8Array(buf), { status: 200 })
+        : new Response("missing", { status: 404 });
+    }) as unknown as typeof fetch;
+    return { record, fetchImpl };
+  };
+
+  const valid = makeArtifacts();
+  await verifyPublishedReleaseOverHttps({
+    baseUrl,
+    tag,
+    record: valid.record,
+    expectedLinuxPublicKeyBase64: signed.publicKeyBase64,
+    fetchImpl: valid.fetchImpl,
+  });
+
+  // Tampered detached .sig is rejected even when its SHA-256 matches record.files.
+  const wrongSigned = signLinuxReleasePayload(payload, otherPem);
+  const badSig = makeArtifacts({ sigBody: `${wrongSigned.signature}\n` });
+  await expect(
+    verifyPublishedReleaseOverHttps({
+      baseUrl,
+      tag,
+      record: badSig.record,
+      expectedLinuxPublicKeyBase64: signed.publicKeyBase64,
+      fetchImpl: badSig.fetchImpl,
+    }),
+  ).rejects.toThrow("detached Linux signature");
+
+  // Tampered feed signature is rejected even when its SHA-256 matches record.files.
+  const badFeed = makeArtifacts({
+    feedObj: {
+      version,
+      name: `Overseer ${version}`,
+      url: `${baseUrl}/releases/${tag}/${archiveName}`,
+      sha256: archiveSha,
+      size: archiveBytes.byteLength,
+      signature: wrongSigned.signature,
+      signer: signed.signer,
+    },
+  });
+  await expect(
+    verifyPublishedReleaseOverHttps({
+      baseUrl,
+      tag,
+      record: badFeed.record,
+      expectedLinuxPublicKeyBase64: signed.publicKeyBase64,
+      fetchImpl: badFeed.fetchImpl,
+    }),
+  ).rejects.toThrow("Linux feed signature");
+});
+
+test("runWithBackgroundTask runs work concurrently and settles background rejections on primary failure", async () => {
+  const events: string[] = [];
+  const ok = await runWithBackgroundTask(
+    async () => {
+      events.push("primary-start");
+      await Bun.sleep(20);
+      events.push("primary-end");
+      return "local-ok";
+    },
+    (async () => {
+      events.push("bg-start");
+      await Bun.sleep(10);
+      events.push("bg-end");
+      return "remote-ok";
+    })(),
+  );
+  expect(ok).toEqual({ primary: "local-ok", background: "remote-ok" });
+  expect(events[0]).toBe("bg-start");
+
+  // Primary failure waits for an in-flight rejecting background task before rethrowing primary error.
+  let bgSettled = false;
+  await expect(
+    runWithBackgroundTask(
+      async () => {
+        await Bun.sleep(10);
+        throw new Error("mac build failed");
+      },
+      (async () => {
+        await Bun.sleep(35);
+        bgSettled = true;
+        throw new Error("remote linux build also failed");
+      })(),
+    ),
+  ).rejects.toThrow("mac build failed");
+  expect(bgSettled).toBe(true);
+
+  // Fast background failure while primary is still running surfaces cleanly without unhandled rejection.
+  await expect(
+    runWithBackgroundTask(
+      async () => {
+        await Bun.sleep(30);
+        return "local-ok";
+      },
+      (async () => {
+        await Bun.sleep(5);
+        throw new Error("remote linux failed early");
+      })(),
+    ),
+  ).rejects.toThrow("remote linux failed early");
 });

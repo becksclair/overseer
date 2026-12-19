@@ -25,9 +25,10 @@ import {
 } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { fingerprintEd25519SpkiBase64 } from "../apps/desktop/src/linux-release-signature.ts";
 import { buildDesktopArtifacts } from "./build-desktop.ts";
 import { buildBundledDaemon } from "./build-mac-app.ts";
-import { readReleaseConfig } from "./release-config.ts";
+import { readOptionalReleaseConfig, readReleaseConfig, releaseEnvPath } from "./release-config.ts";
 
 const projectRoot = resolve(import.meta.dir, "..");
 const APP_ID = "com.heliasar.overseer";
@@ -179,6 +180,40 @@ export async function installLinuxApp(
   return { installDir: targetDir, binLink, desktopEntry, iconPath };
 }
 
+async function awaitBoth<A, B>(first: Promise<A>, second: Promise<B>): Promise<[A, B]> {
+  const [firstResult, secondResult] = await Promise.allSettled([first, second]);
+  if (firstResult.status === "rejected") throw firstResult.reason;
+  if (secondResult.status === "rejected") throw secondResult.reason;
+  return [firstResult.value, secondResult.value];
+}
+
+export function resolvePublishableLinuxSigningPublicKey(
+  publishable: boolean,
+  explicitKey?: string,
+): string {
+  if (!publishable) return "";
+  const key = (
+    explicitKey ??
+    readOptionalReleaseConfig("OVERSEER_LINUX_SIGNING_PUBLIC_KEY")
+      .OVERSEER_LINUX_SIGNING_PUBLIC_KEY ??
+    ""
+  ).trim();
+  if (!key) {
+    throw new Error(
+      `OVERSEER_LINUX_SIGNING_PUBLIC_KEY is required for publishable Linux builds: set it in ${releaseEnvPath()} or the environment`,
+    );
+  }
+  try {
+    fingerprintEd25519SpkiBase64(key);
+  } catch (error) {
+    throw new Error(
+      `OVERSEER_LINUX_SIGNING_PUBLIC_KEY must be a valid base64 Ed25519 SPKI DER public key: ${error instanceof Error ? error.message : String(error)}`,
+      { cause: error },
+    );
+  }
+  return key;
+}
+
 export async function buildLinuxApp(
   outputRoot: string,
   publishable = false,
@@ -189,6 +224,7 @@ export async function buildLinuxApp(
   const updatesOrigin = publishable
     ? readReleaseConfig("OVERSEER_UPDATES_ORIGIN").OVERSEER_UPDATES_ORIGIN
     : "";
+  const linuxSigningPublicKey = resolvePublishableLinuxSigningPublicKey(publishable);
   const version = (
     JSON.parse(await readFile(join(projectRoot, "package.json"), "utf8")) as {
       version: string;
@@ -207,7 +243,16 @@ export async function buildLinuxApp(
 
   const payload = join(appRoot, "resources/app");
   await mkdir(payload, { recursive: true });
-  await buildDesktopArtifacts({ outputRoot: join(payload, "dist"), updatesOrigin });
+  // Desktop payload writes to resources/app/dist while the daemon writes to Helpers/overseerd
+  // and Resources/overseerd, so both builds run concurrently without overlapping outputs.
+  const [, daemon] = await awaitBoth(
+    buildDesktopArtifacts({
+      outputRoot: join(payload, "dist"),
+      updatesOrigin,
+      linuxSigningPublicKey,
+    }),
+    buildBundledDaemon(appRoot),
+  );
   if (publishable && process.arch === "x64") {
     const clickthroughAddon = join(payload, "dist", EWC_NATIVE_NAME);
     if (!existsSync(clickthroughAddon)) {
@@ -228,8 +273,6 @@ export async function buildLinuxApp(
     join(appRoot, "overseer.png"),
   );
 
-  // Build bundled overseerd into Helpers/overseerd beside Resources/overseerd/{personas,skills,plugins}.
-  const daemon = await buildBundledDaemon(appRoot);
   await chmod(daemon, 0o755);
   if (run([daemon, "--version"], { quiet: true }).trim() !== `overseerd ${version}`) {
     throw new Error("Bundled overseerd version does not match the app");

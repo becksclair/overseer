@@ -1,9 +1,15 @@
 import { $ } from "bun";
 import { createHash } from "node:crypto";
-import { copyFile, mkdir, readdir, stat } from "node:fs/promises";
+import { copyFile, mkdir, readdir, readFile, stat } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { existsSync } from "node:fs";
+import {
+  deriveEd25519PublicKeyFromPrivatePem,
+  formatLinuxReleaseSigningPayload,
+  signLinuxReleasePayload,
+  verifyLinuxReleaseSignature,
+} from "../apps/desktop/src/linux-release-signature.ts";
 import {
   inspectAndroidReleaseIdentity,
   type AndroidReleaseIdentity,
@@ -13,6 +19,14 @@ import { readOptionalReleaseConfig, readReleaseConfig } from "./release-config";
 
 const root = resolve(import.meta.dir, "..");
 const arch = process.arch;
+
+export type LinuxSigningConfig = {
+  keyPath: string;
+  privateKeyPem: string;
+  publicKeyBase64: string;
+  signer: string;
+};
+
 type PublishConfig = {
   baseUrl: string;
   sshHost: string;
@@ -20,12 +34,15 @@ type PublishConfig = {
   linuxBuildHost?: string;
   linuxBuildRepo?: string;
   linuxArch?: "x64" | "arm64";
+  linuxSigning?: LinuxSigningConfig;
 };
-type ReleaseRecord = {
+
+export type ReleaseRecord = {
   tag: string;
   commit: string;
   arch: string;
   linuxArch?: "x64" | "arm64";
+  linuxSigner?: string;
   macRequirement: string;
   androidSigner: string;
   files: Record<string, string>;
@@ -47,6 +64,11 @@ tag="$2"
 commit="$3"
 base_url="$4"
 expected_arch="$5"
+linux_signing_public_key="$6"
+if [ -z "$linux_signing_public_key" ]; then
+  echo "Missing OVERSEER_LINUX_SIGNING_PUBLIC_KEY" >&2
+  exit 1
+fi
 ${REMOTE_LINUX_REPO_EXPAND_SNIPPET}
 actual_arch="$(uname -m)"
 case "$actual_arch" in
@@ -77,9 +99,35 @@ cleanup() {
 trap cleanup EXIT
 git -C "$repo" worktree add --detach "$wt" "$commit" >&2
 mkdir -p "$out"
-(cd "$wt" && bun install --frozen-lockfile >&2 && OVERSEER_UPDATES_ORIGIN="$base_url" bun run release:linux --publishable --output "$out" >&2)
+(cd "$wt" && bun install --frozen-lockfile >&2 && OVERSEER_UPDATES_ORIGIN="$base_url" OVERSEER_LINUX_SIGNING_PUBLIC_KEY="$linux_signing_public_key" bun run release:linux --publishable --output "$out" >&2)
 printf '${REMOTE_LINUX_OUT_PREFIX}%s\\n' "$out"
 `;
+
+export async function loadLinuxSigningKey(
+  configuredPath?: string,
+  home = homedir(),
+): Promise<LinuxSigningConfig> {
+  const keyPath = configuredPath
+    ? configuredPath.startsWith("~/")
+      ? join(home, configuredPath.slice(2))
+      : configuredPath
+    : join(home, ".config/overseer/releases/linux-signing.pem");
+  if (!existsSync(keyPath)) {
+    throw new Error(
+      `Linux release signing key is missing at ${keyPath} (generate one with: openssl genpkey -algorithm ED25519 -out ${keyPath})`,
+    );
+  }
+  const privateKeyPem = await readFile(keyPath, "utf8");
+  try {
+    const { publicKeyBase64, signer } = deriveEd25519PublicKeyFromPrivatePem(privateKeyPem);
+    return { keyPath, privateKeyPem, publicKeyBase64, signer };
+  } catch (error) {
+    throw new Error(
+      `Linux release signing key at ${keyPath} must be an Ed25519 PEM private key: ${error instanceof Error ? error.message : String(error)}`,
+      { cause: error },
+    );
+  }
+}
 
 export function parseRemoteLinuxOut(stdout: string): string {
   const lines = stdout
@@ -101,6 +149,7 @@ async function buildRemoteLinuxArchive(
   config: PublishConfig,
   identity: AndroidReleaseIdentity,
   destinationDir: string,
+  linuxSigningPublicKey: string,
 ): Promise<{ archiveName: string; linuxArch: "x64" | "arm64" }> {
   const host = config.linuxBuildHost;
   if (!host) throw new Error("OVERSEER_LINUX_BUILD_SSH_HOST is required for remote Linux builds");
@@ -113,6 +162,7 @@ async function buildRemoteLinuxArchive(
     identity.sourceCommit,
     config.baseUrl,
     linuxArch,
+    linuxSigningPublicKey,
   ]
     .map(shellQuote)
     .join(" ")}`;
@@ -158,10 +208,21 @@ async function channel(
     .trim();
 }
 
-async function sha256(stream: ReadableStream<Uint8Array>) {
+async function sha256AndSize(stream: ReadableStream<Uint8Array>): Promise<{
+  sha256: string;
+  size: number;
+}> {
   const hash = createHash("sha256");
-  for await (const chunk of stream) hash.update(chunk);
-  return hash.digest("hex");
+  let size = 0;
+  for await (const chunk of stream) {
+    size += chunk.byteLength;
+    hash.update(chunk);
+  }
+  return { sha256: hash.digest("hex"), size };
+}
+
+async function sha256(stream: ReadableStream<Uint8Array>) {
+  return (await sha256AndSize(stream)).sha256;
 }
 
 /** SDK 37 labels certificates by signature scheme; the same key can occur more than once. */
@@ -178,6 +239,128 @@ export function readApkSigner(output: string): string {
   return [...fingerprints][0]!;
 }
 
+/**
+ * Run a primary local build concurrently with an optional background task, settling the
+ * background task cleanly before rethrowing if the local build fails.
+ */
+export async function runWithBackgroundTask<Primary, Background>(
+  primary: () => Promise<Primary>,
+  backgroundPromise?: Promise<Background>,
+): Promise<{ primary: Primary; background: Background | undefined }> {
+  // Attach a rejection handler up front so a fast background failure never causes an unhandled
+  // rejection while primary work is still running.
+  backgroundPromise?.catch(() => undefined);
+  let primaryResult: Primary;
+  try {
+    primaryResult = await primary();
+  } catch (error) {
+    if (backgroundPromise) await Promise.allSettled([backgroundPromise]);
+    throw error;
+  }
+  const backgroundResult = backgroundPromise ? await backgroundPromise : undefined;
+  return { primary: primaryResult, background: backgroundResult };
+}
+
+export async function verifyPublishedReleaseOverHttps(options: {
+  baseUrl: string;
+  tag: string;
+  record: ReleaseRecord;
+  expectedLinuxPublicKeyBase64?: string;
+  fetchImpl?: typeof fetch;
+}): Promise<void> {
+  const { baseUrl, tag, record, expectedLinuxPublicKeyBase64, fetchImpl = fetch } = options;
+  const versionName = tag.slice(1);
+  const linuxArch = record.linuxArch;
+  const linuxArchiveName = linuxArch
+    ? `Overseer-${versionName}-linux-${linuxArch}.tar.gz`
+    : undefined;
+  const linuxSigName = linuxArchiveName ? `${linuxArchiveName}.sig` : undefined;
+  const linuxFeedName = linuxArch ? `linux-${linuxArch}.json` : undefined;
+
+  let linuxArchiveSize: number | undefined;
+  let linuxSigText: string | undefined;
+  let linuxFeedText: string | undefined;
+
+  for (const [name, digest] of Object.entries(record.files)) {
+    const url = `${baseUrl}/releases/${tag}/${name}`;
+    const response = await fetchImpl(url, { redirect: "error", cache: "no-store" });
+    if (response.status !== 200 || !response.body) {
+      throw new Error(`HTTPS download failed verification: ${url}`);
+    }
+    if (name === linuxSigName || name === linuxFeedName) {
+      const bytes = Buffer.from(await response.arrayBuffer());
+      const actualSha = createHash("sha256").update(bytes).digest("hex");
+      if (actualSha !== digest) {
+        throw new Error(`HTTPS download failed verification: ${url}`);
+      }
+      if (name === linuxSigName) linuxSigText = bytes.toString("utf8");
+      else linuxFeedText = bytes.toString("utf8");
+      continue;
+    }
+    const { sha256: actualSha, size } = await sha256AndSize(response.body);
+    if (actualSha !== digest) {
+      throw new Error(`HTTPS download failed verification: ${url}`);
+    }
+    if (name === linuxArchiveName) linuxArchiveSize = size;
+  }
+
+  if (expectedLinuxPublicKeyBase64 !== undefined || record.linuxSigner !== undefined) {
+    if (
+      !linuxArch ||
+      !expectedLinuxPublicKeyBase64 ||
+      !record.linuxSigner ||
+      !linuxArchiveName ||
+      !linuxSigName ||
+      !linuxFeedName ||
+      linuxArchiveSize === undefined ||
+      linuxSigText === undefined ||
+      linuxFeedText === undefined
+    ) {
+      throw new Error(`HTTPS Linux release signature artifacts missing for ${tag}`);
+    }
+    const detachedSignature = linuxSigText.replace(/\r?\n$/u, "");
+    const linuxSha = record.files[linuxArchiveName]!;
+    const payload = formatLinuxReleaseSigningPayload({
+      version: versionName,
+      arch: linuxArch,
+      filename: linuxArchiveName,
+      size: linuxArchiveSize,
+      sha256: linuxSha,
+    });
+    if (
+      !verifyLinuxReleaseSignature({
+        payload,
+        signatureBase64: detachedSignature,
+        expectedPublicKeyBase64: expectedLinuxPublicKeyBase64,
+        expectedSigner: record.linuxSigner,
+      })
+    ) {
+      throw new Error(`HTTPS detached Linux signature failed verification: ${linuxSigName}`);
+    }
+
+    const feed = JSON.parse(linuxFeedText) as Record<string, unknown>;
+    const expectedArchiveUrl = `${baseUrl}/releases/${tag}/${linuxArchiveName}`;
+    if (
+      feed.version !== versionName ||
+      feed.url !== expectedArchiveUrl ||
+      feed.sha256 !== linuxSha ||
+      feed.size !== linuxArchiveSize ||
+      typeof feed.signature !== "string" ||
+      typeof feed.signer !== "string" ||
+      feed.signer !== record.linuxSigner ||
+      feed.signature !== detachedSignature ||
+      !verifyLinuxReleaseSignature({
+        payload,
+        signatureBase64: feed.signature,
+        expectedPublicKeyBase64: expectedLinuxPublicKeyBase64,
+        expectedSigner: feed.signer,
+      })
+    ) {
+      throw new Error(`HTTPS Linux feed signature failed verification: ${linuxFeedName}`);
+    }
+  }
+}
+
 async function build(config: PublishConfig, identity: AndroidReleaseIdentity) {
   const { baseUrl } = config;
   const { versionName, versionCode, releaseTag, sourceCommit } = identity;
@@ -185,6 +368,7 @@ async function build(config: PublishConfig, identity: AndroidReleaseIdentity) {
   const mac = join(output, "mac");
   const files = join(output, "channel");
   await mkdir(files, { recursive: true });
+
   const sdk = process.env.ANDROID_HOME;
   if (!sdk) throw new Error("Set ANDROID_HOME on the release Mac");
   const properties =
@@ -200,47 +384,51 @@ async function build(config: PublishConfig, identity: AndroidReleaseIdentity) {
   // Both builds embed the origin this publish verifies, whatever their own config says.
   const optional = readOptionalReleaseConfig("OVERSEER_ARCORE_API_KEY");
   const env = { ...process.env, OVERSEER_UPDATES_ORIGIN: baseUrl };
-  await $`bun run release:mac --publishable --output ${mac}`.cwd(root).env(env);
-  const macRequirement = (await $`codesign -dr- ${join(mac, "Overseer.app")}`.quiet())
-    .text()
-    .trim();
-  if (!macRequirement.startsWith("designated => "))
-    throw new Error("Mac release signing requirement missing");
-  await $`bun run android:sync`.cwd(root);
-  await $`mise exec -- ./apps/android/android/gradlew -p apps/android/android :app:assembleRelease --console=plain -PoverseerReleaseTag=${releaseTag} -PoverseerReleaseSourceCommit=${sourceCommit}`
-    .cwd(root)
-    .env({
-      ...env,
-      OVERSEER_ANDROID_SIGNING_PROPERTIES: properties,
-      ...(optional.OVERSEER_ARCORE_API_KEY
-        ? { OVERSEER_ARCORE_API_KEY: optional.OVERSEER_ARCORE_API_KEY }
-        : {}),
-    });
 
-  const apkName = `Overseer-${versionName}.apk`;
-  const apk = join(files, apkName);
-  await copyFile(
-    join(root, "apps/android/android/app/build/outputs/apk/release/app-release.apk"),
-    apk,
-  );
-  const certificates = (
-    await $`mise exec -- ${tool("apksigner")} verify --print-certs ${apk}`.cwd(root).quiet()
-  ).text();
-  const androidSigner = readApkSigner(certificates);
-  const badging = (await $`${tool("aapt")} dump badging ${apk}`.quiet()).text();
-  if (
-    !badging.startsWith(
-      `package: name='com.heliasar.overseer' versionCode='${versionCode}' versionName='${versionName}'`,
+  const linuxPromise = config.linuxBuildHost
+    ? buildRemoteLinuxArchive(config, identity, files, config.linuxSigning!.publicKeyBase64)
+    : undefined;
+
+  const { primary, background: linuxResult } = await runWithBackgroundTask(async () => {
+    await $`bun run release:mac --publishable --output ${mac}`.cwd(root).env(env);
+    const macRequirement = (await $`codesign -dr- ${join(mac, "Overseer.app")}`.quiet())
+      .text()
+      .trim();
+    if (!macRequirement.startsWith("designated => "))
+      throw new Error("Mac release signing requirement missing");
+    await $`bun run android:sync`.cwd(root);
+    await $`mise exec -- ./apps/android/android/gradlew -p apps/android/android :app:assembleRelease --console=plain -PoverseerReleaseTag=${releaseTag} -PoverseerReleaseSourceCommit=${sourceCommit}`
+      .cwd(root)
+      .env({
+        ...env,
+        OVERSEER_ANDROID_SIGNING_PROPERTIES: properties,
+        ...(optional.OVERSEER_ARCORE_API_KEY
+          ? { OVERSEER_ARCORE_API_KEY: optional.OVERSEER_ARCORE_API_KEY }
+          : {}),
+      });
+
+    const apkName = `Overseer-${versionName}.apk`;
+    const apk = join(files, apkName);
+    await copyFile(
+      join(root, "apps/android/android/app/build/outputs/apk/release/app-release.apk"),
+      apk,
+    );
+    const certificates = (
+      await $`mise exec -- ${tool("apksigner")} verify --print-certs ${apk}`.cwd(root).quiet()
+    ).text();
+    const androidSigner = readApkSigner(certificates);
+    const badging = (await $`${tool("aapt")} dump badging ${apk}`.quiet()).text();
+    if (
+      !badging.startsWith(
+        `package: name='com.heliasar.overseer' versionCode='${versionCode}' versionName='${versionName}'`,
+      )
     )
-  )
-    throw new Error("APK package or version differs from the tagged release");
-  const zipName = `Overseer-${versionName}-mac-${arch}.zip`;
-  await copyFile(join(mac, zipName), join(files, zipName));
-
-  let linuxResult: { archiveName: string; linuxArch: "x64" | "arm64" } | undefined;
-  if (config.linuxBuildHost) {
-    linuxResult = await buildRemoteLinuxArchive(config, identity, files);
-  }
+      throw new Error("APK package or version differs from the tagged release");
+    const zipName = `Overseer-${versionName}-mac-${arch}.zip`;
+    await copyFile(join(mac, zipName), join(files, zipName));
+    return { macRequirement, androidSigner, apkName, zipName };
+  }, linuxPromise);
+  const { macRequirement, androidSigner, apkName, zipName } = primary;
 
   const record: ReleaseRecord = {
     tag: releaseTag,
@@ -271,13 +459,28 @@ async function build(config: PublishConfig, identity: AndroidReleaseIdentity) {
   };
   if (linuxResult) {
     const linuxSha = await digest(linuxResult.archiveName);
+    const linuxSize = (await stat(join(files, linuxResult.archiveName))).size;
+    const payload = formatLinuxReleaseSigningPayload({
+      version: versionName,
+      arch: linuxResult.linuxArch,
+      filename: linuxResult.archiveName,
+      size: linuxSize,
+      sha256: linuxSha,
+    });
+    const signed = signLinuxReleasePayload(payload, config.linuxSigning!.privateKeyPem);
+    const sigName = `${linuxResult.archiveName}.sig`;
+    await Bun.write(join(files, sigName), `${signed.signature}\n`);
+    record.linuxSigner = signed.signer;
     record.files[linuxResult.archiveName] = linuxSha;
+    record.files[sigName] = await digest(sigName);
     feeds[`linux-${linuxResult.linuxArch}.json`] = {
       version: versionName,
       name: `Overseer ${versionName}`,
       url: url(linuxResult.archiveName),
       sha256: linuxSha,
-      size: (await stat(join(files, linuxResult.archiveName))).size,
+      size: linuxSize,
+      signature: signed.signature,
+      signer: signed.signer,
     };
   }
   for (const [name, value] of Object.entries(feeds)) {
@@ -302,7 +505,11 @@ async function publish(tag: string) {
     "OVERSEER_LINUX_BUILD_SSH_HOST",
     "OVERSEER_LINUX_BUILD_REPO",
     "OVERSEER_LINUX_ARCH",
+    "OVERSEER_LINUX_SIGNING_KEY",
   );
+  const linuxSigning = linuxOptions.OVERSEER_LINUX_BUILD_SSH_HOST
+    ? await loadLinuxSigningKey(linuxOptions.OVERSEER_LINUX_SIGNING_KEY)
+    : undefined;
   const config: PublishConfig = {
     baseUrl,
     sshHost,
@@ -312,6 +519,7 @@ async function publish(tag: string) {
           linuxBuildHost: linuxOptions.OVERSEER_LINUX_BUILD_SSH_HOST,
           linuxBuildRepo: linuxOptions.OVERSEER_LINUX_BUILD_REPO,
           linuxArch: (linuxOptions.OVERSEER_LINUX_ARCH as "x64" | "arm64" | undefined) ?? "x64",
+          linuxSigning,
         }
       : {}),
   };
@@ -319,11 +527,22 @@ async function publish(tag: string) {
   const args = ["--release-tag", tag, "--source-commit", head];
   const identity = await inspectAndroidReleaseIdentity(args);
   let record: ReleaseRecord | null = JSON.parse(await channel(config, "inspect", identity));
+  if (record && record.linuxSigner && !config.linuxSigning) {
+    throw new Error(
+      `Registered release ${tag} is signed (linuxSigner=${record.linuxSigner}) and requires a configured Linux signing key to verify`,
+    );
+  }
   if (record && config.linuxBuildHost) {
     const expectedLinuxArch = config.linuxArch ?? "x64";
     if (record.linuxArch !== expectedLinuxArch) {
       throw new Error(
         `Registered release ${tag} has linuxArch=${record.linuxArch ?? "none"}, expected ${expectedLinuxArch}`,
+      );
+    }
+    const expectedLinuxSigner = config.linuxSigning!.signer;
+    if (record.linuxSigner !== expectedLinuxSigner) {
+      throw new Error(
+        `Registered release ${tag} has linuxSigner=${record.linuxSigner ?? "none"}, expected ${expectedLinuxSigner}`,
       );
     }
   }
@@ -349,12 +568,12 @@ async function publish(tag: string) {
       await $`ssh -o BatchMode=yes ${sshHost} rm -rf -- ${stage}`.nothrow();
     }
   }
-  for (const [name, digest] of Object.entries(record.files)) {
-    const url = `${baseUrl}/releases/${tag}/${name}`;
-    const response = await fetch(url, { redirect: "error", cache: "no-store" });
-    if (response.status !== 200 || !response.body || (await sha256(response.body)) !== digest)
-      throw new Error(`HTTPS download failed verification: ${url}`);
-  }
+  await verifyPublishedReleaseOverHttps({
+    baseUrl,
+    tag,
+    record,
+    expectedLinuxPublicKeyBase64: config.linuxSigning?.publicKeyBase64,
+  });
   await channel(config, "activate", identity);
   console.log(`Published ${tag} at ${baseUrl}/stable/`);
   if (process.env.OVERSEER_SKIP_IPAD_UPDATE !== "1" && existsSync(defaultConfigPath())) {
