@@ -22,247 +22,258 @@ async function problemReportReply(
   return result.body;
 }
 
-const localCommands = process.argv.includes("--overseer-local-commands");
-const localComputerUse =
-  (process.platform === "darwin" || process.platform === "linux") && localCommands;
+const regionOverlay = process.argv.includes("--overseer-region-overlay");
 
-contextBridge.exposeInMainWorld("overseer", {
-  updates: {
-    check: () => ipcRenderer.send("release-update-check"),
-    restart: () => ipcRenderer.send("release-update-install"),
-    onState: (listener: (state: import("./mac-release-updater.ts").MacUpdateState) => void) => {
-      ipcRenderer.on("release-update-state", (_event, state) => listener(state));
+if (regionOverlay) {
+  contextBridge.exposeInMainWorld("overseerRegionSelect", {
+    complete: (selection: { startX: number; startY: number; endX: number; endY: number }) =>
+      ipcRenderer.send("overseer-region-select-complete", selection),
+    cancel: () => ipcRenderer.send("overseer-region-select-cancel"),
+  });
+} else {
+  const localCommands = process.argv.includes("--overseer-local-commands");
+  const localComputerUse =
+    (process.platform === "darwin" || process.platform === "linux") && localCommands;
+
+  contextBridge.exposeInMainWorld("overseer", {
+    updates: {
+      check: () => ipcRenderer.send("release-update-check"),
+      restart: () => ipcRenderer.send("release-update-install"),
+      onState: (listener: (state: import("./mac-release-updater.ts").MacUpdateState) => void) => {
+        ipcRenderer.on("release-update-state", (_event, state) => listener(state));
+      },
     },
-  },
-  openLink: (url: string) => ipcRenderer.invoke("open-chat-link", url),
-  problemReports: {
-    defaultModel: () => problemReportReply(ipcRenderer.invoke("problem-report-default-model")),
-    send: (report: ProblemReportRequest) =>
-      problemReportReply(ipcRenderer.invoke("problem-report-send", report)),
-  },
-  githubPreview: (href: string) => ipcRenderer.invoke("github-preview", href),
-  createCall: (
-    sdp: string,
-    dcid?: OwningClientSession["openaiDataChannelId"],
-    options?: {
-      supportsAnalysisSwap?: boolean;
-      analysisSwap?: "enter" | "exit";
-      swapGeneration?: number;
+    openLink: (url: string) => ipcRenderer.invoke("open-chat-link", url),
+    problemReports: {
+      defaultModel: () => problemReportReply(ipcRenderer.invoke("problem-report-default-model")),
+      send: (report: ProblemReportRequest) =>
+        problemReportReply(ipcRenderer.invoke("problem-report-send", report)),
     },
-  ) => ipcRenderer.invoke("openai-create-call", sdp, dcid, options),
-  endCall: (identity: Identity) => ipcRenderer.invoke("openai-end-call", identity),
-  setAnalysisMode: (request: {
-    sessionId: string;
-    connectionEpoch: number;
-    active: boolean;
-    forget?: boolean;
-  }) => ipcRenderer.invoke("openai-set-analysis-mode", request),
-  voice: {
-    provider: () => ipcRenderer.invoke("voice-provider"),
-    microphoneAccess: () => ipcRenderer.invoke("microphone-access"),
-  },
-  camera: {
-    available: () => ipcRenderer.invoke("camera-available"),
-    affectAvailable: () => ipcRenderer.invoke("camera-affect-available"),
-    access: () => ipcRenderer.invoke("camera-access"),
-    begin: (input: { cameraId: string; sessionId: string; connectionEpoch: number }) =>
-      ipcRenderer.invoke("camera-begin", input),
-    frame: (frame: unknown) => ipcRenderer.invoke("camera-frame", frame),
-    affect: (input: unknown) => ipcRenderer.invoke("camera-affect", input),
-    affectStatus: (input: unknown) => ipcRenderer.invoke("camera-affect-status", input),
-    affectModels: () => ipcRenderer.invoke("camera-affect-models"),
-    ownerProfile: () => ipcRenderer.invoke("camera-owner-profile-get"),
-    saveOwnerProfile: (embedding: unknown) =>
-      ipcRenderer.invoke("camera-owner-profile-save", embedding),
-    clearOwnerProfile: () => ipcRenderer.invoke("camera-owner-profile-clear"),
-    end: (cameraId: string) => ipcRenderer.invoke("camera-end", cameraId),
-    onStopped: (listener: (stopped: { cameraId: string; reason: string }) => void) => {
-      const handler = (
-        _event: Electron.IpcRendererEvent,
-        stopped: { cameraId: string; reason: string },
-      ) => listener(stopped);
-      ipcRenderer.on("camera-stopped", handler);
-      return () => ipcRenderer.removeListener("camera-stopped", handler);
+    githubPreview: (href: string) => ipcRenderer.invoke("github-preview", href),
+    createCall: (
+      sdp: string,
+      dcid?: OwningClientSession["openaiDataChannelId"],
+      options?: {
+        supportsAnalysisSwap?: boolean;
+        analysisSwap?: "enter" | "exit";
+        swapGeneration?: number;
+      },
+    ) => ipcRenderer.invoke("openai-create-call", sdp, dcid, options),
+    endCall: (identity: Identity) => ipcRenderer.invoke("openai-end-call", identity),
+    setAnalysisMode: (request: {
+      sessionId: string;
+      connectionEpoch: number;
+      active: boolean;
+      forget?: boolean;
+    }) => ipcRenderer.invoke("openai-set-analysis-mode", request),
+    voice: {
+      provider: () => ipcRenderer.invoke("voice-provider"),
+      microphoneAccess: () => ipcRenderer.invoke("microphone-access"),
     },
-  },
-  service: {
-    health: () => ipcRenderer.invoke("service-health"),
-  },
-  bubble: {
-    enter: (epoch: number) => ipcRenderer.invoke("voice-bubble-enter", epoch),
-    exit: () => ipcRenderer.invoke("voice-bubble-exit"),
-    hide: () => ipcRenderer.invoke("voice-bubble-hide"),
-    present: (presentation: unknown) => ipcRenderer.invoke("voice-bubble-present", presentation),
-    onEndRequest: (listener: () => void) => {
-      const handler = () => listener();
-      ipcRenderer.on("voice-bubble-end-request", handler);
-      return () => ipcRenderer.removeListener("voice-bubble-end-request", handler);
+    camera: {
+      available: () => ipcRenderer.invoke("camera-available"),
+      affectAvailable: () => ipcRenderer.invoke("camera-affect-available"),
+      access: () => ipcRenderer.invoke("camera-access"),
+      begin: (input: { cameraId: string; sessionId: string; connectionEpoch: number }) =>
+        ipcRenderer.invoke("camera-begin", input),
+      frame: (frame: unknown) => ipcRenderer.invoke("camera-frame", frame),
+      affect: (input: unknown) => ipcRenderer.invoke("camera-affect", input),
+      affectStatus: (input: unknown) => ipcRenderer.invoke("camera-affect-status", input),
+      affectModels: () => ipcRenderer.invoke("camera-affect-models"),
+      ownerProfile: () => ipcRenderer.invoke("camera-owner-profile-get"),
+      saveOwnerProfile: (embedding: unknown) =>
+        ipcRenderer.invoke("camera-owner-profile-save", embedding),
+      clearOwnerProfile: () => ipcRenderer.invoke("camera-owner-profile-clear"),
+      end: (cameraId: string) => ipcRenderer.invoke("camera-end", cameraId),
+      onStopped: (listener: (stopped: { cameraId: string; reason: string }) => void) => {
+        const handler = (
+          _event: Electron.IpcRendererEvent,
+          stopped: { cameraId: string; reason: string },
+        ) => listener(stopped);
+        ipcRenderer.on("camera-stopped", handler);
+        return () => ipcRenderer.removeListener("camera-stopped", handler);
+      },
     },
-  },
-  gemini: {
-    start: (identity: GeminiIdentity) => ipcRenderer.invoke("gemini-start", identity),
-    sendAudio: (audio: { mimeType: string; data: string }) =>
-      ipcRenderer.invoke("gemini-send-audio", audio),
-    close: () => ipcRenderer.invoke("gemini-close"),
-    onEvent: (listener: Listener) => {
-      const handler = (_event: Electron.IpcRendererEvent, message: string) => listener(message);
-      ipcRenderer.on("gemini-event", handler);
-      return () => ipcRenderer.removeListener("gemini-event", handler);
+    service: {
+      health: () => ipcRenderer.invoke("service-health"),
     },
-  },
-  settings: {
-    operatorModel: (sessionId: string, choice?: unknown) =>
-      ipcRenderer.invoke("session-operator-model", sessionId, choice),
-    capabilities: (search?: string, includeFavorites?: boolean, includeBrain?: boolean) =>
-      ipcRenderer.invoke("settings-capabilities", search, includeFavorites, includeBrain),
-    defaults: () => ipcRenderer.invoke("settings-defaults-get"),
-    updateDefaults: (body: unknown) => ipcRenderer.invoke("settings-defaults-patch", body),
-    learningStatus: () => ipcRenderer.invoke("learning-status"),
-    camera: () => ipcRenderer.invoke("settings-camera-get"),
-    updateCamera: (body: unknown) => ipcRenderer.invoke("settings-camera-put", body),
-    phoneLine: () => ipcRenderer.invoke("settings-phone-line-get"),
-    updatePhoneLine: (body: unknown) => ipcRenderer.invoke("settings-phone-line-put", body),
-  },
-  phoneLineLive: {
-    getActiveCall: () => ipcRenderer.invoke("phone-line-active-call-get"),
-    whisper: (body: unknown) => ipcRenderer.invoke("phone-line-active-call-whisper", body),
-    hangup: (body?: unknown) => ipcRenderer.invoke("phone-line-active-call-hangup", body),
-    takeOver: (body?: unknown) => ipcRenderer.invoke("phone-line-active-call-take-over", body),
-  },
-  devices: {
-    issueEnrollment: () => ipcRenderer.invoke("devices-enrollment-qr"),
-    list: () => ipcRenderer.invoke("devices-list"),
-    revoke: (deviceId: string) => ipcRenderer.invoke("devices-revoke", deviceId),
-  },
-  sessionPlan: {
-    get: (sessionId: string) => ipcRenderer.invoke("session-plan-get", sessionId),
-    replace: (sessionId: string, body: unknown) =>
-      ipcRenderer.invoke("session-plan-replace", sessionId, body),
-    patchItem: (sessionId: string, itemId: string, body: unknown) =>
-      ipcRenderer.invoke("session-plan-patch-item", sessionId, itemId, body),
-  },
-  plugins: {
-    list: () => ipcRenderer.invoke("plugins-list"),
-    install: (body: unknown) => ipcRenderer.invoke("plugins-install", body),
-    uninstall: (body: unknown) => ipcRenderer.invoke("plugins-uninstall", body),
-    setEnabled: (body: unknown) => ipcRenderer.invoke("plugins-enable", body),
-    setPermission: (body: unknown) => ipcRenderer.invoke("plugins-permission", body),
-    setSecretAccess: (body: unknown) => ipcRenderer.invoke("plugins-secret-access", body),
-    startOAuth: (body: unknown) => ipcRenderer.invoke("plugins-oauth-start", body),
-    disconnectOAuth: (body: unknown) => ipcRenderer.invoke("plugins-oauth-disconnect", body),
-    upsertMarketplace: (body: unknown) => ipcRenderer.invoke("plugins-marketplace-upsert", body),
-    removeMarketplace: (id: string) => ipcRenderer.invoke("plugins-marketplace-remove", id),
-    refreshMarketplace: (id: string) => ipcRenderer.invoke("plugins-marketplace-refresh", id),
-    openAuthorizationUrl: (url: string) => ipcRenderer.invoke("plugins-open-auth-url", url),
-    listEvents: () => ipcRenderer.invoke("plugins-events-list"),
-    refreshEvents: (body?: unknown) => ipcRenderer.invoke("plugins-events-refresh", body),
-    updateEventSubscription: (id: string, body: unknown) =>
-      ipcRenderer.invoke("plugins-events-subscription-update", id, body),
-    unsubscribeEvent: (id: string) => ipcRenderer.invoke("plugins-events-subscription-delete", id),
-  },
-  onePassword: {
-    get: () => ipcRenderer.invoke("onepassword-get"),
-    update: (body: unknown) => ipcRenderer.invoke("onepassword-put", body),
-    testConnection: () => ipcRenderer.invoke("onepassword-test"),
-  },
-  usage: {
-    monthly: (month?: string) => ipcRenderer.invoke("usage-monthly", month),
-  },
-  history: {
-    page: (options?: { limit?: number; cursor?: string }) =>
-      ipcRenderer.invoke("history-catalog-page", options),
-    status: () => ipcRenderer.invoke("history-catalog-status"),
-    item: (sessionId: string) => ipcRenderer.invoke("history-catalog-item", sessionId),
-    preview: (clientId: string, scope: unknown) =>
-      ipcRenderer.invoke("history-deletion-preview", clientId, scope),
-    retry: (clientId: string, deletionOperationId: string) =>
-      ipcRenderer.invoke("history-deletion-retry", clientId, deletionOperationId),
-  },
-  localCommands,
-  localComputerUse,
-  commands: {
-    list: () => ipcRenderer.invoke("desktop-commands"),
-    preview: (id: string) => ipcRenderer.invoke("desktop-commands", id),
-  },
-  windows: {
-    list: () =>
-      localCommands
-        ? ipcRenderer.invoke("desktop-eligible-windows")
-        : Promise.resolve({
-            status: "unavailable",
-            reason: "local_only",
-            message: "Window observation requires the local desktop app.",
-          }),
-  },
-  attachments: {
-    pick: (request: unknown) => ipcRenderer.invoke("attachments-pick", request),
-    remove: (attachmentId: string) => ipcRenderer.invoke("attachments-remove", attachmentId),
-    onUpdate: (listener: (update: unknown) => void) => {
-      const handler = (_event: Electron.IpcRendererEvent, update: unknown) => listener(update);
-      ipcRenderer.on("attachment-upload-update", handler);
-      return () => ipcRenderer.removeListener("attachment-upload-update", handler);
+    bubble: {
+      enter: (epoch: number) => ipcRenderer.invoke("voice-bubble-enter", epoch),
+      exit: () => ipcRenderer.invoke("voice-bubble-exit"),
+      hide: () => ipcRenderer.invoke("voice-bubble-hide"),
+      present: (presentation: unknown) => ipcRenderer.invoke("voice-bubble-present", presentation),
+      onEndRequest: (listener: () => void) => {
+        const handler = () => listener();
+        ipcRenderer.on("voice-bubble-end-request", handler);
+        return () => ipcRenderer.removeListener("voice-bubble-end-request", handler);
+      },
     },
-  },
-  snapshots: {
-    captureRegion: () => ipcRenderer.invoke("snapshot-capture-region"),
-    handoffToT3: (input: { instruction: string; snapshotId?: string; diagnosis?: string }) =>
-      ipcRenderer.invoke("snapshot-handoff-to-t3", input),
-  },
-  t3Watches: {
-    threads: () => ipcRenderer.invoke("t3-threads-list"),
-    list: () => ipcRenderer.invoke("t3-watches-list"),
-    add: (input: { threadId: string; label?: string }) =>
-      ipcRenderer.invoke("t3-watches-add", input),
-    remove: (threadId: string) => ipcRenderer.invoke("t3-watches-remove", threadId),
-  },
-  watchRules: {
-    list: () => ipcRenderer.invoke("watch-rules-list"),
-    add: (input: {
-      name: string;
-      source?: "t3" | "build" | "connector" | "any";
-      kinds?: readonly string[];
-      containsText?: string;
-      action: "nudge" | "silent" | "badge";
-    }) => ipcRenderer.invoke("watch-rules-add", input),
-    remove: (ruleId: string) => ipcRenderer.invoke("watch-rules-remove", ruleId),
-    clearUnread: () => ipcRenderer.invoke("watch-rules-clear-unread"),
-  },
-  connection: {
-    get: () => ipcRenderer.invoke("connection-preference-get"),
-    set: (input: { mode: "local" | "remote"; url?: string; token?: string }) =>
-      ipcRenderer.invoke("connection-preference-set", input),
-  },
-  reminders: {
-    list: () => ipcRenderer.invoke("reminders-list"),
-    ack: (itemId: string) => ipcRenderer.invoke("reminders-ack", itemId),
-    resume: (reminderId: string, revision: number) =>
-      ipcRenderer.invoke("reminders-resume", reminderId, revision),
-  },
-  bookmarks: {
-    list: () => ipcRenderer.invoke("bookmarks-list"),
-    save: (input: {
-      decisionSummary: string;
-      appName?: string;
-      windowTitle?: string;
-      t3ThreadId?: string;
-      t3ThreadTitle?: string;
-    }) => ipcRenderer.invoke("bookmarks-save", input),
-    remove: (bookmarkId: string) => ipcRenderer.invoke("bookmarks-remove", bookmarkId),
-    clear: () => ipcRenderer.invoke("bookmarks-clear"),
-  },
-  control: {
-    connect: (bootstrap: ControlBootstrap) => ipcRenderer.invoke("control-connect", bootstrap),
-    send: (message: unknown) => ipcRenderer.invoke("control-send", message),
-    disconnect: () => ipcRenderer.invoke("control-disconnect"),
-    onMessage: (listener: Listener) => {
-      const handler = (_event: Electron.IpcRendererEvent, message: string) => listener(message);
-      ipcRenderer.on("control-message", handler);
-      return () => ipcRenderer.removeListener("control-message", handler);
+    gemini: {
+      start: (identity: GeminiIdentity) => ipcRenderer.invoke("gemini-start", identity),
+      sendAudio: (audio: { mimeType: string; data: string }) =>
+        ipcRenderer.invoke("gemini-send-audio", audio),
+      close: () => ipcRenderer.invoke("gemini-close"),
+      onEvent: (listener: Listener) => {
+        const handler = (_event: Electron.IpcRendererEvent, message: string) => listener(message);
+        ipcRenderer.on("gemini-event", handler);
+        return () => ipcRenderer.removeListener("gemini-event", handler);
+      },
     },
-    onStatus: (listener: Listener) => {
-      const handler = (_event: Electron.IpcRendererEvent, message: string) => listener(message);
-      ipcRenderer.on("control-status", handler);
-      return () => ipcRenderer.removeListener("control-status", handler);
+    settings: {
+      operatorModel: (sessionId: string, choice?: unknown) =>
+        ipcRenderer.invoke("session-operator-model", sessionId, choice),
+      capabilities: (search?: string, includeFavorites?: boolean, includeBrain?: boolean) =>
+        ipcRenderer.invoke("settings-capabilities", search, includeFavorites, includeBrain),
+      defaults: () => ipcRenderer.invoke("settings-defaults-get"),
+      updateDefaults: (body: unknown) => ipcRenderer.invoke("settings-defaults-patch", body),
+      learningStatus: () => ipcRenderer.invoke("learning-status"),
+      camera: () => ipcRenderer.invoke("settings-camera-get"),
+      updateCamera: (body: unknown) => ipcRenderer.invoke("settings-camera-put", body),
+      phoneLine: () => ipcRenderer.invoke("settings-phone-line-get"),
+      updatePhoneLine: (body: unknown) => ipcRenderer.invoke("settings-phone-line-put", body),
     },
-  },
-});
+    phoneLineLive: {
+      getActiveCall: () => ipcRenderer.invoke("phone-line-active-call-get"),
+      whisper: (body: unknown) => ipcRenderer.invoke("phone-line-active-call-whisper", body),
+      hangup: (body?: unknown) => ipcRenderer.invoke("phone-line-active-call-hangup", body),
+      takeOver: (body?: unknown) => ipcRenderer.invoke("phone-line-active-call-take-over", body),
+    },
+    devices: {
+      issueEnrollment: () => ipcRenderer.invoke("devices-enrollment-qr"),
+      list: () => ipcRenderer.invoke("devices-list"),
+      revoke: (deviceId: string) => ipcRenderer.invoke("devices-revoke", deviceId),
+    },
+    sessionPlan: {
+      get: (sessionId: string) => ipcRenderer.invoke("session-plan-get", sessionId),
+      replace: (sessionId: string, body: unknown) =>
+        ipcRenderer.invoke("session-plan-replace", sessionId, body),
+      patchItem: (sessionId: string, itemId: string, body: unknown) =>
+        ipcRenderer.invoke("session-plan-patch-item", sessionId, itemId, body),
+    },
+    plugins: {
+      list: () => ipcRenderer.invoke("plugins-list"),
+      install: (body: unknown) => ipcRenderer.invoke("plugins-install", body),
+      uninstall: (body: unknown) => ipcRenderer.invoke("plugins-uninstall", body),
+      setEnabled: (body: unknown) => ipcRenderer.invoke("plugins-enable", body),
+      setPermission: (body: unknown) => ipcRenderer.invoke("plugins-permission", body),
+      setSecretAccess: (body: unknown) => ipcRenderer.invoke("plugins-secret-access", body),
+      startOAuth: (body: unknown) => ipcRenderer.invoke("plugins-oauth-start", body),
+      disconnectOAuth: (body: unknown) => ipcRenderer.invoke("plugins-oauth-disconnect", body),
+      upsertMarketplace: (body: unknown) => ipcRenderer.invoke("plugins-marketplace-upsert", body),
+      removeMarketplace: (id: string) => ipcRenderer.invoke("plugins-marketplace-remove", id),
+      refreshMarketplace: (id: string) => ipcRenderer.invoke("plugins-marketplace-refresh", id),
+      openAuthorizationUrl: (url: string) => ipcRenderer.invoke("plugins-open-auth-url", url),
+      listEvents: () => ipcRenderer.invoke("plugins-events-list"),
+      refreshEvents: (body?: unknown) => ipcRenderer.invoke("plugins-events-refresh", body),
+      updateEventSubscription: (id: string, body: unknown) =>
+        ipcRenderer.invoke("plugins-events-subscription-update", id, body),
+      unsubscribeEvent: (id: string) =>
+        ipcRenderer.invoke("plugins-events-subscription-delete", id),
+    },
+    onePassword: {
+      get: () => ipcRenderer.invoke("onepassword-get"),
+      update: (body: unknown) => ipcRenderer.invoke("onepassword-put", body),
+      testConnection: () => ipcRenderer.invoke("onepassword-test"),
+    },
+    usage: {
+      monthly: (month?: string) => ipcRenderer.invoke("usage-monthly", month),
+    },
+    history: {
+      page: (options?: { limit?: number; cursor?: string }) =>
+        ipcRenderer.invoke("history-catalog-page", options),
+      status: () => ipcRenderer.invoke("history-catalog-status"),
+      item: (sessionId: string) => ipcRenderer.invoke("history-catalog-item", sessionId),
+      preview: (clientId: string, scope: unknown) =>
+        ipcRenderer.invoke("history-deletion-preview", clientId, scope),
+      retry: (clientId: string, deletionOperationId: string) =>
+        ipcRenderer.invoke("history-deletion-retry", clientId, deletionOperationId),
+    },
+    localCommands,
+    localComputerUse,
+    commands: {
+      list: () => ipcRenderer.invoke("desktop-commands"),
+      preview: (id: string) => ipcRenderer.invoke("desktop-commands", id),
+    },
+    windows: {
+      list: () =>
+        localCommands
+          ? ipcRenderer.invoke("desktop-eligible-windows")
+          : Promise.resolve({
+              status: "unavailable",
+              reason: "local_only",
+              message: "Window observation requires the local desktop app.",
+            }),
+    },
+    attachments: {
+      pick: (request: unknown) => ipcRenderer.invoke("attachments-pick", request),
+      remove: (attachmentId: string) => ipcRenderer.invoke("attachments-remove", attachmentId),
+      onUpdate: (listener: (update: unknown) => void) => {
+        const handler = (_event: Electron.IpcRendererEvent, update: unknown) => listener(update);
+        ipcRenderer.on("attachment-upload-update", handler);
+        return () => ipcRenderer.removeListener("attachment-upload-update", handler);
+      },
+    },
+    snapshots: {
+      captureRegion: () => ipcRenderer.invoke("snapshot-capture-region"),
+      handoffToT3: (input: { instruction: string; snapshotId?: string; diagnosis?: string }) =>
+        ipcRenderer.invoke("snapshot-handoff-to-t3", input),
+    },
+    t3Watches: {
+      threads: () => ipcRenderer.invoke("t3-threads-list"),
+      list: () => ipcRenderer.invoke("t3-watches-list"),
+      add: (input: { threadId: string; label?: string }) =>
+        ipcRenderer.invoke("t3-watches-add", input),
+      remove: (threadId: string) => ipcRenderer.invoke("t3-watches-remove", threadId),
+    },
+    watchRules: {
+      list: () => ipcRenderer.invoke("watch-rules-list"),
+      add: (input: {
+        name: string;
+        source?: "t3" | "build" | "connector" | "any";
+        kinds?: readonly string[];
+        containsText?: string;
+        action: "nudge" | "silent" | "badge";
+      }) => ipcRenderer.invoke("watch-rules-add", input),
+      remove: (ruleId: string) => ipcRenderer.invoke("watch-rules-remove", ruleId),
+      clearUnread: () => ipcRenderer.invoke("watch-rules-clear-unread"),
+    },
+    connection: {
+      get: () => ipcRenderer.invoke("connection-preference-get"),
+      set: (input: { mode: "local" | "remote"; url?: string; token?: string }) =>
+        ipcRenderer.invoke("connection-preference-set", input),
+    },
+    reminders: {
+      list: () => ipcRenderer.invoke("reminders-list"),
+      ack: (itemId: string) => ipcRenderer.invoke("reminders-ack", itemId),
+      resume: (reminderId: string, revision: number) =>
+        ipcRenderer.invoke("reminders-resume", reminderId, revision),
+    },
+    bookmarks: {
+      list: () => ipcRenderer.invoke("bookmarks-list"),
+      save: (input: {
+        decisionSummary: string;
+        appName?: string;
+        windowTitle?: string;
+        t3ThreadId?: string;
+        t3ThreadTitle?: string;
+      }) => ipcRenderer.invoke("bookmarks-save", input),
+      remove: (bookmarkId: string) => ipcRenderer.invoke("bookmarks-remove", bookmarkId),
+      clear: () => ipcRenderer.invoke("bookmarks-clear"),
+    },
+    control: {
+      connect: (bootstrap: ControlBootstrap) => ipcRenderer.invoke("control-connect", bootstrap),
+      send: (message: unknown) => ipcRenderer.invoke("control-send", message),
+      disconnect: () => ipcRenderer.invoke("control-disconnect"),
+      onMessage: (listener: Listener) => {
+        const handler = (_event: Electron.IpcRendererEvent, message: string) => listener(message);
+        ipcRenderer.on("control-message", handler);
+        return () => ipcRenderer.removeListener("control-message", handler);
+      },
+      onStatus: (listener: Listener) => {
+        const handler = (_event: Electron.IpcRendererEvent, message: string) => listener(message);
+        ipcRenderer.on("control-status", handler);
+        return () => ipcRenderer.removeListener("control-status", handler);
+      },
+    },
+  });
+}

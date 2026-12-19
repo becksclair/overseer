@@ -1,17 +1,27 @@
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { constants, existsSync, lstatSync } from "node:fs";
-import { lstat, mkdtemp, open, readFile, rm, unlink } from "node:fs/promises";
+import { chmod, lstat, mkdtemp, open, readFile, rm, unlink } from "node:fs/promises";
 import { createConnection } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import { deflateSync, inflateSync } from "node:zlib";
 import {
   linuxDesktopAppIdCandidates,
   normalizeDesktopAppId,
   resolveLinuxDesktopAppId,
   stableDesktopWindowId,
 } from "@overseer/protocol";
+import {
+  getElectronDisplayLayout,
+  selectLinuxRegionWithOverlay,
+  type LinuxDisplayInfo,
+  type LinuxDisplayLayout,
+  type MacSnapshotRegion,
+} from "./linux-region-overlay.ts";
+
+export type { LinuxDisplayInfo, LinuxDisplayLayout };
 import {
   evaluateRegionEligibility,
   evaluateSnapshotEligibility,
@@ -36,6 +46,20 @@ const MAX_SOCKET_RESPONSE_BYTES = 4 * 1024 * 1024;
 const MAX_IMAGE_BYTES = 16 * 1024 * 1024;
 const MAX_SELECTION_CHARS = 8_000;
 const MAX_AX_CHARS = 8_000;
+const MAX_PRIMARY_SELECTION_BYTES = 64 * 1024;
+const PRIMARY_SELECTION_TIMEOUT_MS = 1_500;
+
+export const PRIMARY_SELECTION_GPU_TERMINALS = new Set([
+  "kitty",
+  "alacritty",
+  "foot",
+  "ghostty",
+  "wezterm",
+  "rio",
+  "org.wezfurlong.wezterm",
+  "com.mitchellh.ghostty",
+  "codeberg.dnkl.foot",
+]);
 
 export interface LinuxSkyCuaWindow {
   nativeWindowId: string;
@@ -64,9 +88,21 @@ export interface LinuxSnapshotRuntime {
     options: { timeoutMs: number; maxBuffer?: number },
   ) => Promise<{ stdout: string; stderr: string }>;
   decodeToPng?: (bytes: Buffer, mimeType: string) => Promise<Buffer>;
-  cropPng?: (png: Buffer, rect: MacRegionRect) => Promise<Buffer>;
+  cropPng?: (png: Buffer, rect: MacRegionRect, displays?: LinuxDisplayLayout) => Promise<Buffer>;
+  getDisplayLayout?: () => Promise<LinuxDisplayLayout | undefined>;
   readPrivateCopy?: (filePath: string, expectedSha256?: string) => Promise<Buffer>;
+  selectRegionRect?: () => Promise<MacRegionRect | null | undefined>;
+  readPrimarySelection?: (env: NodeJS.ProcessEnv) => Promise<string | null>;
   now?: () => string;
+}
+
+export interface LinuxSelectionOptions {
+  excludePid: number;
+  preferredPid?: number;
+  policy?: MacSnapshotPolicy;
+  timeoutMs?: number;
+  allowPrimarySelectionFallback?: boolean;
+  runtime?: LinuxSnapshotRuntime;
 }
 
 function cleanText(raw: string, maxLength: number): string {
@@ -212,27 +248,321 @@ async function defaultDecodeToPng(bytes: Buffer, mimeType: string): Promise<Buff
   throw new Error("Could not decode image to PNG.");
 }
 
-async function defaultCropPng(png: Buffer, rect: MacRegionRect): Promise<Buffer> {
-  const rounded = {
-    x: Math.max(0, Math.round(rect.x)),
-    y: Math.max(0, Math.round(rect.y)),
-    width: Math.max(1, Math.round(rect.width)),
-    height: Math.max(1, Math.round(rect.height)),
-  };
+const CROP_DIMENSION_TOLERANCE_PX = 2;
+
+function normalizeZero(value: number): number {
+  return value === 0 ? 0 : value;
+}
+
+/**
+ * Maps a logical compositor region rect onto a full-desktop physical PNG capture using verified
+ * display layout metadata. Fails closed (`null`) on missing/invalid displays, mixed-DPI outputs,
+ * unexpected full-desktop image dimensions, or out-of-bounds crop rectangles.
+ */
+export function mapLogicalRectToPhysicalCrop(input: {
+  rect: MacRegionRect;
+  imageSize: { width: number; height: number };
+  displays: LinuxDisplayLayout;
+}): MacSnapshotRegion | null {
+  const { rect, imageSize, displays } = input;
+  if (
+    !rect ||
+    ![rect.x, rect.y, rect.width, rect.height].every(Number.isFinite) ||
+    rect.width <= 0 ||
+    rect.height <= 0
+  ) {
+    return null;
+  }
+  if (
+    !imageSize ||
+    !Number.isInteger(imageSize.width) ||
+    !Number.isInteger(imageSize.height) ||
+    imageSize.width < 1 ||
+    imageSize.height < 1
+  ) {
+    return null;
+  }
+  if (!Array.isArray(displays) || displays.length === 0) {
+    return null;
+  }
+
+  let minX = Number.POSITIVE_INFINITY;
+  let minY = Number.POSITIVE_INFINITY;
+  let maxX = Number.NEGATIVE_INFINITY;
+  let maxY = Number.NEGATIVE_INFINITY;
+  let uniformScale: number | undefined;
+
+  for (const display of displays) {
+    if (
+      !display ||
+      !display.bounds ||
+      ![
+        display.bounds.x,
+        display.bounds.y,
+        display.bounds.width,
+        display.bounds.height,
+        display.scaleFactor,
+      ].every(Number.isFinite) ||
+      display.bounds.width <= 0 ||
+      display.bounds.height <= 0 ||
+      display.scaleFactor <= 0
+    ) {
+      return null;
+    }
+    if (uniformScale === undefined) {
+      uniformScale = display.scaleFactor;
+    } else if (display.scaleFactor !== uniformScale) {
+      // Mixed-DPI multi-monitor full-desktop captures have ambiguous compositor scaling; fail closed.
+      return null;
+    }
+    minX = Math.min(minX, display.bounds.x);
+    minY = Math.min(minY, display.bounds.y);
+    maxX = Math.max(maxX, display.bounds.x + display.bounds.width);
+    maxY = Math.max(maxY, display.bounds.y + display.bounds.height);
+  }
+
+  if (uniformScale === undefined || maxX <= minX || maxY <= minY) {
+    return null;
+  }
+
+  const expectedWidth = Math.round((maxX - minX) * uniformScale);
+  const expectedHeight = Math.round((maxY - minY) * uniformScale);
+  if (
+    Math.abs(imageSize.width - expectedWidth) > CROP_DIMENSION_TOLERANCE_PX ||
+    Math.abs(imageSize.height - expectedHeight) > CROP_DIMENSION_TOLERANCE_PX
+  ) {
+    return null;
+  }
+
+  if (rect.x < minX || rect.y < minY || rect.x + rect.width > maxX || rect.y + rect.height > maxY) {
+    return null;
+  }
+
+  const x = normalizeZero(Math.round((rect.x - minX) * uniformScale));
+  const y = normalizeZero(Math.round((rect.y - minY) * uniformScale));
+  const rawRight = Math.round((rect.x + rect.width - minX) * uniformScale);
+  const rawBottom = Math.round((rect.y + rect.height - minY) * uniformScale);
+  if (
+    x < 0 ||
+    y < 0 ||
+    rawRight > imageSize.width + CROP_DIMENSION_TOLERANCE_PX ||
+    rawBottom > imageSize.height + CROP_DIMENSION_TOLERANCE_PX
+  ) {
+    return null;
+  }
+  const width = Math.min(rawRight, imageSize.width) - x;
+  const height = Math.min(rawBottom, imageSize.height) - y;
+  if (width < 1 || height < 1) {
+    return null;
+  }
+
+  return { x, y, width, height };
+}
+
+const PNG_CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i += 1) {
+    let c = i;
+    for (let k = 0; k < 8; k += 1) {
+      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function pngCrc32(buf: Buffer): number {
+  let crc = 0xffffffff;
+  for (let i = 0; i < buf.length; i += 1) {
+    crc = PNG_CRC32_TABLE[(crc ^ buf[i]!) & 0xff]! ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function makePngChunk(type: string, data: Buffer): Buffer {
+  const typeBuf = Buffer.from(type, "ascii");
+  const lenBuf = Buffer.alloc(4);
+  lenBuf.writeUInt32BE(data.length, 0);
+  const crcBuf = Buffer.alloc(4);
+  crcBuf.writeUInt32BE(pngCrc32(Buffer.concat([typeBuf, data])), 0);
+  return Buffer.concat([lenBuf, typeBuf, data, crcBuf]);
+}
+
+function paethPredictor(a: number, b: number, c: number): number {
+  const p = a + b - c;
+  const pa = Math.abs(p - a);
+  const pb = Math.abs(p - b);
+  const pc = Math.abs(p - c);
+  if (pa <= pb && pa <= pc) return a;
+  if (pb <= pc) return b;
+  return c;
+}
+
+function cropStandardPngInMemory(png: Buffer, rect: MacRegionRect): Buffer | undefined {
+  if (png.length < 33 || !png.subarray(0, 8).equals(PNG_SIGNATURE)) return undefined;
+  let offset = 8;
+  let width = 0;
+  let height = 0;
+  let bitDepth = 0;
+  let colorType = 0;
+  let sawIhdr = false;
+  let sawIend = false;
+  const idatParts: Buffer[] = [];
+  while (offset + 12 <= png.length) {
+    const length = png.readUInt32BE(offset);
+    const type = png.subarray(offset + 4, offset + 8).toString("ascii");
+    const dataStart = offset + 8;
+    const dataEnd = dataStart + length;
+    if (dataEnd + 4 > png.length) return undefined;
+    const data = png.subarray(dataStart, dataEnd);
+    if (type === "IHDR") {
+      if (length !== 13 || sawIhdr) return undefined;
+      width = data.readUInt32BE(0);
+      height = data.readUInt32BE(4);
+      bitDepth = data[8]!;
+      colorType = data[9]!;
+      const compression = data[10]!;
+      const filter = data[11]!;
+      const interlace = data[12]!;
+      if (
+        bitDepth !== 8 ||
+        (colorType !== 2 && colorType !== 6) ||
+        compression !== 0 ||
+        filter !== 0 ||
+        interlace !== 0
+      ) {
+        return undefined;
+      }
+      sawIhdr = true;
+    } else if (type === "IDAT") {
+      idatParts.push(data);
+    } else if (type === "IEND") {
+      sawIend = true;
+      break;
+    }
+    offset = dataEnd + 4;
+  }
+  if (!sawIhdr || !sawIend || idatParts.length === 0) return undefined;
+  const bpp = colorType === 6 ? 4 : 3;
+  const stride = width * bpp;
+  const expectedRawBytes = height * (1 + stride);
+  if (expectedRawBytes <= 0 || expectedRawBytes > 64 * 1024 * 1024) return undefined;
+
+  let inflated: Buffer | undefined;
+  let decoded: Buffer | undefined;
+  let outRaw: Buffer | undefined;
+  try {
+    inflated = inflateSync(Buffer.concat(idatParts), { maxOutputLength: expectedRawBytes });
+    if (inflated.length !== expectedRawBytes) return undefined;
+    decoded = Buffer.alloc(height * stride);
+    for (let y = 0; y < height; y += 1) {
+      const srcRowStart = y * (1 + stride);
+      const filterType = inflated[srcRowStart]!;
+      const dstRowStart = y * stride;
+      const prevRowStart = (y - 1) * stride;
+      for (let x = 0; x < stride; x += 1) {
+        const rawByte = inflated[srcRowStart + 1 + x]!;
+        const left = x >= bpp ? decoded[dstRowStart + x - bpp]! : 0;
+        const up = y > 0 ? decoded[prevRowStart + x]! : 0;
+        const upLeft = y > 0 && x >= bpp ? decoded[prevRowStart + x - bpp]! : 0;
+        let recon: number;
+        if (filterType === 0) recon = rawByte;
+        else if (filterType === 1) recon = (rawByte + left) & 0xff;
+        else if (filterType === 2) recon = (rawByte + up) & 0xff;
+        else if (filterType === 3) recon = (rawByte + ((left + up) >>> 1)) & 0xff;
+        else if (filterType === 4) recon = (rawByte + paethPredictor(left, up, upLeft)) & 0xff;
+        else return undefined;
+        decoded[dstRowStart + x] = recon;
+      }
+    }
+
+    const cropStride = rect.width * bpp;
+    outRaw = Buffer.alloc(rect.height * (1 + cropStride));
+    for (let row = 0; row < rect.height; row += 1) {
+      const dstStart = row * (1 + cropStride);
+      outRaw[dstStart] = 0;
+      const srcStart = (rect.y + row) * stride + rect.x * bpp;
+      decoded.copy(outRaw, dstStart + 1, srcStart, srcStart + cropStride);
+    }
+
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(rect.width, 0);
+    ihdr.writeUInt32BE(rect.height, 4);
+    ihdr[8] = 8;
+    ihdr[9] = colorType;
+    ihdr[10] = 0;
+    ihdr[11] = 0;
+    ihdr[12] = 0;
+    const compressed = deflateSync(outRaw);
+    return Buffer.concat([
+      PNG_SIGNATURE,
+      makePngChunk("IHDR", ihdr),
+      makePngChunk("IDAT", compressed),
+      makePngChunk("IEND", Buffer.alloc(0)),
+    ]);
+  } catch {
+    return undefined;
+  } finally {
+    inflated?.fill(0);
+    decoded?.fill(0);
+    outRaw?.fill(0);
+  }
+}
+
+export async function defaultCropPng(
+  png: Buffer,
+  rect: MacRegionRect,
+  displays?: LinuxDisplayLayout,
+): Promise<Buffer> {
+  const imageSize = parsePngDimensions(png);
+  if (!imageSize) {
+    throw new Error("Invalid PNG header for region crop.");
+  }
+  if (!displays || displays.length === 0) {
+    throw new Error("Display layout is unavailable for full-desktop crop.");
+  }
+  const physicalRect = mapLogicalRectToPhysicalCrop({ rect, imageSize, displays });
+  if (!physicalRect) {
+    throw new Error("Could not safely map logical region rect onto full-desktop capture.");
+  }
+
   try {
     const electron = await import("electron");
     const image = electron.nativeImage.createFromBuffer(png);
     if (!image.isEmpty()) {
-      const cropped = image.crop(rounded).toPNG();
-      if (parsePngDimensions(cropped)) return cropped;
+      const cropped = image.crop(physicalRect).toPNG();
+      const croppedDims = parsePngDimensions(cropped);
+      if (
+        croppedDims &&
+        croppedDims.width === physicalRect.width &&
+        croppedDims.height === physicalRect.height
+      ) {
+        return cropped;
+      }
+      cropped.fill(0);
     }
   } catch {
     // Outside Electron.
   }
+
+  const inMemory = cropStandardPngInMemory(png, physicalRect);
+  if (inMemory) {
+    const croppedDims = parsePngDimensions(inMemory);
+    if (
+      croppedDims &&
+      croppedDims.width === physicalRect.width &&
+      croppedDims.height === physicalRect.height
+    ) {
+      return inMemory;
+    }
+    inMemory.fill(0);
+  }
+
   const dir = await mkdtemp(path.join(tmpdir(), "overseer-crop-"));
   const inputPath = path.join(dir, "in.png");
   const outputPath = path.join(dir, "out.png");
   try {
+    await chmod(dir, 0o700);
     const handle = await open(
       inputPath,
       constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL,
@@ -252,13 +582,21 @@ async function defaultCropPng(png: Buffer, rect: MacRegionRect): Promise<Buffer>
         "-i",
         inputPath,
         "-vf",
-        `crop=${rounded.width}:${rounded.height}:${rounded.x}:${rounded.y}`,
+        `crop=${physicalRect.width}:${physicalRect.height}:${physicalRect.x}:${physicalRect.y}`,
         outputPath,
       ],
       { timeout: 8_000 },
     );
     const cropped = await readFile(outputPath);
-    if (!parsePngDimensions(cropped)) throw new Error("Cropped PNG is invalid.");
+    const croppedDims = parsePngDimensions(cropped);
+    if (
+      !croppedDims ||
+      croppedDims.width !== physicalRect.width ||
+      croppedDims.height !== physicalRect.height
+    ) {
+      cropped.fill(0);
+      throw new Error("Cropped PNG is invalid.");
+    }
     return cropped;
   } finally {
     await rm(dir, { recursive: true, force: true }).catch(() => undefined);
@@ -325,6 +663,46 @@ async function defaultExecCommand(
     maxBuffer: options.maxBuffer ?? 2 * 1024 * 1024,
   });
   return { stdout, stderr };
+}
+
+async function defaultReadPrimarySelection(
+  env: NodeJS.ProcessEnv,
+  execCommand?: LinuxSnapshotRuntime["execCommand"],
+): Promise<string | null> {
+  const isWayland = Boolean(env.WAYLAND_DISPLAY);
+  const command = isWayland ? "wl-paste" : "xclip";
+  const args = isWayland
+    ? ["--primary", "--no-newline", "--type", "text"]
+    : ["-o", "-selection", "primary", "-t", "UTF8_STRING"];
+  try {
+    const { stdout } = execCommand
+      ? await execCommand(command, args, {
+          timeoutMs: PRIMARY_SELECTION_TIMEOUT_MS,
+          maxBuffer: MAX_PRIMARY_SELECTION_BYTES,
+        })
+      : await execFileAsync(command, args, {
+          timeout: PRIMARY_SELECTION_TIMEOUT_MS,
+          maxBuffer: MAX_PRIMARY_SELECTION_BYTES,
+          env,
+        });
+    return stdout.trim() ? stdout : null;
+  } catch {
+    return null;
+  }
+}
+
+export function isPrimarySelectionGpuTerminal(win: Pick<LinuxSkyCuaWindow, "bundleId">): boolean {
+  const normalized = normalizeDesktopAppId(win.bundleId);
+  if (!normalized) return false;
+  return PRIMARY_SELECTION_GPU_TERMINALS.has(normalized.toLowerCase());
+}
+
+function sanitizePrimarySelectionText(raw: string): string {
+  return raw
+    .replace(/\r\n?/g, "\n")
+    .replace(/(?![\n\t])\p{Cc}/gu, "")
+    .trim()
+    .slice(0, MAX_SELECTION_CHARS);
 }
 
 export function parseLinuxSkyCuaWindow(raw: unknown): LinuxSkyCuaWindow | undefined {
@@ -800,6 +1178,7 @@ export function parseSlurpGeometry(stdout: string): MacRegionRect | undefined {
 }
 
 export async function captureLinuxRegionSnapshot(options: {
+  bundleRoot?: string;
   excludePid: number;
   rect?: MacRegionRect;
   allowMessaging: boolean;
@@ -934,157 +1313,293 @@ export async function captureLinuxRegionSnapshot(options: {
 
   const tempDir = await mkdtemp(path.join(tmpdir(), "overseer-region-"));
   const outputPath = path.join(tempDir, "region.png");
+  let png: Buffer | undefined;
   try {
+    await chmod(tempDir, 0o700);
     let capturedRect = options.rect;
-    let png: Buffer | undefined;
     let usedOpaqueRegionSelector = false;
 
-    if (options.rect) {
-      const geometry = `${Math.round(options.rect.x)},${Math.round(options.rect.y)} ${Math.round(options.rect.width)}x${Math.round(options.rect.height)}`;
+    type ExplicitCaptureResult =
+      | { status: "captured"; png: Buffer }
+      | { status: "helper_missing" }
+      | { status: "capture_failed" };
+
+    const cleanupPartialOutput = async () => {
+      await rm(outputPath, { force: true }).catch(() => undefined);
+    };
+
+    const resolveDisplayLayout = async (): Promise<LinuxDisplayLayout | undefined> => {
+      try {
+        return await (runtime.getDisplayLayout ?? getElectronDisplayLayout)();
+      } catch {
+        return undefined;
+      }
+    };
+
+    const captureExplicitRect = async (rect: MacRegionRect): Promise<ExplicitCaptureResult> => {
+      let foundAnyTool = false;
+      const geometry = `${Math.round(rect.x)},${Math.round(rect.y)} ${Math.round(rect.width)}x${Math.round(rect.height)}`;
+
+      // `grim -g` accepts Wayland logical compositor coordinates directly (including negative
+      // offsets) and handles per-output HiDPI natively, so no manual full-desktop crop is needed.
       try {
         await exec("grim", ["-g", geometry, outputPath], { timeoutMs });
-        if (existsSync(outputPath)) png = await readFile(outputPath);
-      } catch {
-        // Not a wlroots compositor or grim unavailable; fall back to full-screen Spectacle + crop.
+        foundAnyTool = true;
+        if (existsSync(outputPath)) {
+          const captured = await readFile(outputPath);
+          await cleanupPartialOutput();
+          return { status: "captured", png: captured };
+        }
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException | undefined)?.code;
+        if (code !== "ENOENT") foundAnyTool = true;
       }
-      if (!png) {
-        await exec("spectacle", ["-b", "-n", "-f", "-o", outputPath], { timeoutMs });
-        if (!existsSync(outputPath)) {
-          return {
+      await cleanupPartialOutput();
+
+      const captureFullDesktopAndCrop = async (
+        command: string,
+        args: string[],
+      ): Promise<ExplicitCaptureResult | undefined> => {
+        try {
+          await exec(command, args, { timeoutMs });
+          foundAnyTool = true;
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException | undefined)?.code;
+          if (code !== "ENOENT") foundAnyTool = true;
+          await cleanupPartialOutput();
+          return undefined;
+        }
+        if (!existsSync(outputPath)) return undefined;
+        const full = await readFile(outputPath);
+        await cleanupPartialOutput();
+        let cropped: Buffer | undefined;
+        try {
+          const displays = await resolveDisplayLayout();
+          if (runtime.cropPng) {
+            const imageSize = parsePngDimensions(full);
+            const physicalRect =
+              imageSize && displays
+                ? mapLogicalRectToPhysicalCrop({ rect, imageSize, displays })
+                : null;
+            if (!physicalRect) return { status: "capture_failed" };
+            cropped = await runtime.cropPng(full, physicalRect, displays);
+          } else {
+            cropped = await defaultCropPng(full, rect, displays);
+          }
+          return { status: "captured", png: cropped };
+        } catch {
+          return { status: "capture_failed" };
+        } finally {
+          if (cropped !== full) full.fill(0);
+        }
+      };
+
+      const spectacleResult = await captureFullDesktopAndCrop("spectacle", [
+        "-b",
+        "-n",
+        "-f",
+        "-o",
+        outputPath,
+      ]);
+      if (spectacleResult) return spectacleResult;
+
+      const gnomeResult = await captureFullDesktopAndCrop("gnome-screenshot", ["-f", outputPath]);
+      if (gnomeResult) return gnomeResult;
+
+      return foundAnyTool ? { status: "capture_failed" } : { status: "helper_missing" };
+    };
+
+    const explicitFailureResponse = (
+      result: Exclude<ExplicitCaptureResult, { status: "captured" }>,
+    ): MacSnapshotCaptureResult =>
+      result.status === "helper_missing"
+        ? {
+            status: "unavailable",
+            reason: "helper_missing",
+            message: "Region capture requires grim, Spectacle, or gnome-screenshot on Linux.",
+          }
+        : {
             status: "unavailable",
             reason: "capture_failed",
             message: "Could not capture the selected screen region.",
           };
-        }
-        const full = await readFile(outputPath);
-        try {
-          png = await (runtime.cropPng ?? defaultCropPng)(full, options.rect);
-        } finally {
-          if (png !== full) full.fill(0);
-        }
+
+    if (options.rect) {
+      const explicit = await captureExplicitRect(options.rect);
+      if (explicit.status !== "captured") {
+        return explicitFailureResponse(explicit);
       }
+      png = explicit.png;
     } else {
-      // Interactive region selection: prefer KDE Spectacle on Plasma, slurp+grim on wlroots,
-      // then gnome-screenshot. Geometry-less selectors fail closed if any visible window is denied.
-      const env = runtime.env ?? process.env;
-      const isKde = (env.XDG_CURRENT_DESKTOP ?? "").toUpperCase().includes("KDE");
-      let attempted = false;
-      let cancelled = false;
-
-      if (isKde) {
-        const preVerdict = await checkAllVisibleWindowsEligible();
-        if (!preVerdict.allowed) {
-          return {
-            status: "unavailable",
-            reason: preVerdict.reason,
-            message: preVerdict.message,
-          };
-        }
-        attempted = true;
-        usedOpaqueRegionSelector = true;
-        try {
-          await exec("spectacle", ["-b", "-n", "-r", "-o", outputPath], { timeoutMs });
-          if (existsSync(outputPath)) png = await readFile(outputPath);
-          else cancelled = true;
-        } catch (error) {
-          const code = (error as NodeJS.ErrnoException).code;
-          if (code !== "ENOENT") cancelled = true;
-        }
+      // First try the in-app transparent Electron overlay so we know the exact rect before capture
+      // and only enforce policy against windows intersecting that rect.
+      const selectRegionRect =
+        runtime.selectRegionRect ??
+        (() =>
+          selectLinuxRegionWithOverlay({
+            bundleRoot: options.bundleRoot,
+            timeoutMs,
+          }));
+      let overlaySelection: MacRegionRect | null | undefined;
+      try {
+        overlaySelection = await selectRegionRect();
+      } catch {
+        overlaySelection = undefined;
       }
 
-      if (!png && !cancelled) {
-        try {
-          const { stdout } = await exec("slurp", [], { timeoutMs });
-          attempted = true;
-          const rect = parseSlurpGeometry(stdout);
-          if (!rect) {
-            cancelled = true;
-          } else {
-            const verdict = await checkRegionPolicy(rect);
-            if (!verdict.allowed) {
-              return {
-                status: "unavailable",
-                reason: verdict.reason,
-                message: verdict.message,
-              };
+      if (overlaySelection === null) {
+        return {
+          status: "unavailable",
+          reason: "cancelled",
+          message: "Region capture was cancelled.",
+        };
+      }
+
+      if (overlaySelection !== undefined) {
+        const verdict = await checkRegionPolicy(overlaySelection);
+        if (!verdict.allowed) {
+          return {
+            status: "unavailable",
+            reason: verdict.reason,
+            message: verdict.message,
+          };
+        }
+        capturedRect = overlaySelection;
+        usedOpaqueRegionSelector = false;
+        const explicit = await captureExplicitRect(overlaySelection);
+        if (explicit.status !== "captured") {
+          return explicitFailureResponse(explicit);
+        }
+        png = explicit.png;
+      } else {
+        // Overlay selector unavailable (headless or non-Electron): fall back to external selectors.
+        // Geometry-less selectors fail closed if any visible window is denied.
+        const env = runtime.env ?? process.env;
+        const isKde = (env.XDG_CURRENT_DESKTOP ?? "").toUpperCase().includes("KDE");
+        let attempted = false;
+        let cancelled = false;
+
+        const runOpaqueRegionTool = async (command: string, args: string[]) => {
+          const preVerdict = await checkAllVisibleWindowsEligible();
+          if (!preVerdict.allowed) {
+            return { blocked: preVerdict } as const;
+          }
+          let ran = false;
+          try {
+            await exec(command, args, { timeoutMs });
+            ran = true;
+          } catch (error) {
+            const code = (error as NodeJS.ErrnoException | undefined)?.code;
+            if (code !== "ENOENT") {
+              attempted = true;
+              usedOpaqueRegionSelector = true;
+              cancelled = true;
             }
-            capturedRect = rect;
-            usedOpaqueRegionSelector = false;
-            const geometry = `${rect.x},${rect.y} ${rect.width}x${rect.height}`;
-            await exec("grim", ["-g", geometry, outputPath], { timeoutMs });
+          }
+          if (ran) {
+            attempted = true;
+            usedOpaqueRegionSelector = true;
             if (existsSync(outputPath)) png = await readFile(outputPath);
+            else cancelled = true;
           }
-        } catch (error) {
-          const code = (error as NodeJS.ErrnoException).code;
-          if (code !== "ENOENT") {
-            attempted = true;
-            cancelled = true;
-          }
-        }
-      }
+          return { blocked: undefined } as const;
+        };
 
-      if (!png && !cancelled && !isKde) {
-        const preVerdict = await checkAllVisibleWindowsEligible();
-        if (!preVerdict.allowed) {
-          return {
-            status: "unavailable",
-            reason: preVerdict.reason,
-            message: preVerdict.message,
-          };
-        }
-        try {
-          await exec("spectacle", ["-b", "-n", "-r", "-o", outputPath], { timeoutMs });
-          attempted = true;
-          usedOpaqueRegionSelector = true;
-          if (existsSync(outputPath)) png = await readFile(outputPath);
-          else cancelled = true;
-        } catch (error) {
-          const code = (error as NodeJS.ErrnoException).code;
-          if (code !== "ENOENT") {
-            attempted = true;
-            cancelled = true;
-          }
-        }
-      }
-
-      if (!png && !cancelled) {
-        const preVerdict = await checkAllVisibleWindowsEligible();
-        if (!preVerdict.allowed) {
-          return {
-            status: "unavailable",
-            reason: preVerdict.reason,
-            message: preVerdict.message,
-          };
-        }
-        try {
-          await exec("gnome-screenshot", ["-a", "-f", outputPath], { timeoutMs });
-          attempted = true;
-          usedOpaqueRegionSelector = true;
-          if (existsSync(outputPath)) png = await readFile(outputPath);
-          else cancelled = true;
-        } catch (error) {
-          const code = (error as NodeJS.ErrnoException).code;
-          if (code !== "ENOENT") {
-            attempted = true;
-            cancelled = true;
-          }
-        }
-      }
-
-      if (!png) {
-        return cancelled
-          ? {
+        if (isKde) {
+          const { blocked } = await runOpaqueRegionTool("spectacle", [
+            "-b",
+            "-n",
+            "-r",
+            "-o",
+            outputPath,
+          ]);
+          if (blocked) {
+            return {
               status: "unavailable",
-              reason: "cancelled",
-              message: "Region capture was cancelled.",
-            }
-          : {
-              status: "unavailable",
-              reason: attempted ? "capture_failed" : "helper_missing",
-              message: attempted
-                ? "Could not capture the selected screen region."
-                : "Region capture requires Spectacle, slurp+grim, or gnome-screenshot on Linux.",
+              reason: blocked.reason,
+              message: blocked.message,
             };
+          }
+        }
+
+        if (!png && !cancelled) {
+          try {
+            const { stdout } = await exec("slurp", [], { timeoutMs });
+            attempted = true;
+            const rect = parseSlurpGeometry(stdout);
+            if (!rect) {
+              cancelled = true;
+            } else {
+              const verdict = await checkRegionPolicy(rect);
+              if (!verdict.allowed) {
+                return {
+                  status: "unavailable",
+                  reason: verdict.reason,
+                  message: verdict.message,
+                };
+              }
+              capturedRect = rect;
+              usedOpaqueRegionSelector = false;
+              const geometry = `${rect.x},${rect.y} ${rect.width}x${rect.height}`;
+              await exec("grim", ["-g", geometry, outputPath], { timeoutMs });
+              if (existsSync(outputPath)) png = await readFile(outputPath);
+            }
+          } catch (error) {
+            const code = (error as NodeJS.ErrnoException | undefined)?.code;
+            if (code !== "ENOENT") {
+              attempted = true;
+              cancelled = true;
+            }
+          }
+        }
+
+        if (!png && !cancelled && !isKde) {
+          const { blocked } = await runOpaqueRegionTool("spectacle", [
+            "-b",
+            "-n",
+            "-r",
+            "-o",
+            outputPath,
+          ]);
+          if (blocked) {
+            return {
+              status: "unavailable",
+              reason: blocked.reason,
+              message: blocked.message,
+            };
+          }
+        }
+
+        if (!png && !cancelled) {
+          const { blocked } = await runOpaqueRegionTool("gnome-screenshot", [
+            "-a",
+            "-f",
+            outputPath,
+          ]);
+          if (blocked) {
+            return {
+              status: "unavailable",
+              reason: blocked.reason,
+              message: blocked.message,
+            };
+          }
+        }
+
+        if (!png) {
+          return cancelled
+            ? {
+                status: "unavailable",
+                reason: "cancelled",
+                message: "Region capture was cancelled.",
+              }
+            : {
+                status: "unavailable",
+                reason: attempted ? "capture_failed" : "helper_missing",
+                message: attempted
+                  ? "Could not capture the selected screen region."
+                  : "Region capture requires Spectacle, slurp+grim, or gnome-screenshot on Linux.",
+              };
+        }
       }
     }
 
@@ -1126,6 +1641,7 @@ export async function captureLinuxRegionSnapshot(options: {
       capturedAt: now(),
     };
   } catch {
+    png?.fill(0);
     return {
       status: "unavailable",
       reason: "capture_failed",
@@ -1221,15 +1737,14 @@ function extractSelectionFromAtspiElements(
   return { status: "empty" };
 }
 
-export async function readLinuxSelectedText(options: {
-  excludePid: number;
-  preferredPid?: number;
-  policy?: MacSnapshotPolicy;
-  timeoutMs?: number;
-  runtime?: LinuxSnapshotRuntime;
-}): Promise<MacSelectionResult> {
+export async function readLinuxSelectedText(
+  options: LinuxSelectionOptions,
+): Promise<MacSelectionResult> {
   const runtime = options.runtime ?? {};
+  const env = runtime.env ?? process.env;
   const timeoutMs = options.timeoutMs ?? 6_000;
+  const allowPrimarySelectionFallback =
+    options.allowPrimarySelectionFallback ?? env.OVERSEER_LINUX_PRIMARY_SELECTION_FALLBACK === "1";
 
   let beforeQuery: { window: LinuxSkyCuaWindow; socketPath: string } | undefined;
   try {
@@ -1277,7 +1792,8 @@ export async function readLinuxSelectedText(options: {
   }
 
   // Read window-bound AT-SPI text selection through sky-cua (`capture_screen: "never"`).
-  // Never read the session-global PRIMARY clipboard, which can hold stale text from a denied app.
+  // PRIMARY selection is off by default and only read when explicitly opted in for allowlisted GPU
+  // terminals after AT-SPI returns empty and window identity + policy are verified before & after.
   let stateResponse: unknown;
   try {
     stateResponse = await (runtime.exchange ?? exchangeLinuxSkyCua)(
@@ -1359,7 +1875,28 @@ export async function readLinuxSelectedText(options: {
       message: "Protected text fields cannot be read.",
     };
   }
-  if (extracted.status === "empty") {
+
+  let selectedText: string | undefined;
+  if (extracted.status === "ok") {
+    selectedText = extracted.text;
+  } else if (allowPrimarySelectionFallback && isPrimarySelectionGpuTerminal(before)) {
+    // Explicit opt-in fallback for GPU terminals that do not expose AT-SPI selection ranges.
+    const readPrimary =
+      runtime.readPrimarySelection ??
+      ((procEnv: NodeJS.ProcessEnv) => defaultReadPrimarySelection(procEnv, runtime.execCommand));
+    let rawPrimary: string | null = null;
+    try {
+      rawPrimary = await readPrimary(env);
+    } catch {
+      rawPrimary = null;
+    }
+    if (typeof rawPrimary === "string") {
+      const sanitized = sanitizePrimarySelectionText(rawPrimary);
+      if (sanitized) selectedText = sanitized;
+    }
+  }
+
+  if (!selectedText) {
     return {
       status: "unavailable",
       reason: "no_selection",
@@ -1398,7 +1935,7 @@ export async function readLinuxSelectedText(options: {
 
   return {
     status: "selected_text",
-    text: extracted.text,
+    text: selectedText,
     appName: before.ownerName,
     windowTitle: before.title,
   };
