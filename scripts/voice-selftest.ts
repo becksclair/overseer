@@ -2480,7 +2480,6 @@ export async function placeCall(
         window.__analysisEvidence = [];
         let exits = 0;
         let swapAt = 0;
-        // The second exit starts private recall. Don't speak over it or the clean return.
         window.__waitingForAnalysisPeer = () => exits === 2 || (swapAt > 0 &&
           !window.overseerSyntheticMic?.trace.some(e => e.type === "session.started" && e.at >= swapAt));
         window.overseer.control.onMessage(raw => {

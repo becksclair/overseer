@@ -63,8 +63,6 @@ export type AnalysisReplay = (
   signal?: AbortSignal,
 ) => Promise<{ ok: true; simulation: AnalysisSimulation } | { ok: false; reason: string }>;
 
-// Allowlist the settings that influence the available choices. Never substitute live
-// context, synthesize a task instruction, or send stored dialogue back to the judge.
 export const replaySettings = z
   .object({
     hasActiveTask: z.literal(false),
@@ -90,8 +88,6 @@ const stale = unavailable("Analysis session, selection or decision is no longer 
 
 const quoteTokens = (text: string) => [...text.matchAll(/[\p{L}\p{M}\p{N}\p{S}]+/gu)];
 
-// Match whole, consecutive words despite ASR punctuation and casing. Send the caller's
-// actual span, not model-provided text that could hide extra data in ignored characters.
 function callerQuote(question: string, proposed: string) {
   const heard = question.normalize("NFC");
   const words = quoteTokens(heard);
@@ -168,7 +164,6 @@ export function createAnalysisReplay(
     } else {
       if (!source.settings || !deps.classify)
         return unavailable("Classifier or safe idle-turn settings unavailable; no estimate made.");
-      // A quote can omit the prefix that identifies a credential.
       if (
         deps.callerQuestion !== undefined &&
         !deps.ledger.acceptsReplayWording(deps.callerQuestion)

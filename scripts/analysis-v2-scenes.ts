@@ -443,7 +443,6 @@ export function validateAnalysisV2Report(
       : tasks.length === 1 && tasks[0]! > users[0]! && tasks[0]! < users[1]!,
     "Exactly one accepted task on the first turn",
   );
-  // Gen 2 is ordinary. Only the requested readout (3 → 4) is private after exit.
   const betweenSwaps = (start: number) =>
     events && swaps[start] && swaps[start + 1]
       ? events.slice(events.indexOf(swaps[start]), events.indexOf(swaps[start + 1]!))

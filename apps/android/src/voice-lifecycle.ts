@@ -51,7 +51,6 @@ export class AndroidVoiceLifecycle extends VoiceStartupFence {
     } catch (error) {
       if ((error as { code?: unknown } | null)?.code !== "HTTP_429") throw error;
       const reason = new Error("Voice rate limit reached. Try again later.");
-      // Invalidate the call before either the swap or recovery loop can issue a second POST.
       if (isCurrent()) stop(reason);
       throw reason;
     }
