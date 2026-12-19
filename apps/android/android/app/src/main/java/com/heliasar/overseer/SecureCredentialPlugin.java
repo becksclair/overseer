@@ -299,6 +299,7 @@ public class SecureCredentialPlugin extends Plugin {
     }
 
     private void clearEnrollment(DeviceConfig device, boolean revoke) throws Exception {
+        PhoneInboxNotifications.clear(getContext());
         WearPhoneService.clearEnrollment(getContext(), device, () -> {
             if (revoke) execute(device, "/v1/android/devices/self", "DELETE", null);
             preferences().edit().remove(VALUE).commit();
@@ -825,6 +826,59 @@ public class SecureCredentialPlugin extends Plugin {
         synchronized (plugin) {
             plugin.sendCallMotion(plugin.controlSocket, plugin.resume, motion);
         }
+    }
+
+    static void phoneInboxActionPending() {
+        SecureCredentialPlugin plugin = current;
+        if (plugin == null) return;
+        plugin.notifyListeners("phoneInboxAction", new JSObject());
+    }
+
+    @PluginMethod
+    public void syncPhoneInboxNotifications(PluginCall call) {
+        JSObject snapshot = call.getObject("snapshot");
+        if (snapshot == null) {
+            call.reject("Invalid phone inbox snapshot", "INVALID_ARGUMENT");
+            return;
+        }
+        final JSONObject value;
+        try {
+            value = new JSONObject(snapshot.toString());
+        } catch (JSONException error) {
+            call.reject("Invalid phone inbox snapshot", "INVALID_ARGUMENT", error);
+            return;
+        }
+        controlTimer.post(() -> {
+            if (!(getActivity() instanceof MainActivity activity)
+                    || activity.isFinishing() || activity.isDestroyed()) {
+                call.resolve(new JSObject().put("synced", false));
+                return;
+            }
+            PhoneInboxNotifications.sync(activity, value);
+            call.resolve(new JSObject().put("synced", true));
+        });
+    }
+
+    @PluginMethod
+    public void clearPhoneInboxNotifications(PluginCall call) {
+        controlTimer.post(() -> {
+            if (getActivity() instanceof MainActivity activity) activity.clearPendingPhoneInboxAction();
+            PhoneInboxNotifications.clear(getContext());
+            call.resolve();
+        });
+    }
+
+    @PluginMethod
+    public void consumePhoneInboxAction(PluginCall call) {
+        controlTimer.post(() -> {
+            JSObject target = getActivity() instanceof MainActivity activity
+                ? activity.consumePhoneInboxAction()
+                : null;
+            JSObject result = new JSObject();
+            if (target != null) result.put("target", target);
+            else result.put("target", JSONObject.NULL);
+            call.resolve(result);
+        });
     }
 
     @PluginMethod
@@ -2016,6 +2070,7 @@ public class SecureCredentialPlugin extends Plugin {
     @Override
     protected void handleOnDestroy() {
         foreground = false;
+        PhoneInboxNotifications.clear(getContext());
         connectivity.unregisterNetworkCallback(networkChanges);
         endActiveCallBestEffort();
         closeControl();

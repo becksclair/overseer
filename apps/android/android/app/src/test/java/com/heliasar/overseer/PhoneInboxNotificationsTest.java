@@ -407,6 +407,31 @@ public class PhoneInboxNotificationsTest {
     }
 
     @Test
+    public void clearInvalidatesEveryOutstandingTokenForReauthorization() throws Exception {
+        PhoneInboxNotifications.Tracker tracker = new PhoneInboxNotifications.Tracker();
+        JSONObject snapshot = snapshot(
+            new JSONArray().put(item("item-1", "high", "unread", FUTURE, kinds("yes"))),
+            new JSONArray().put(card("card-1", 2, "pending", "high", FUTURE, kinds("no")))
+        );
+        List<PhoneInboxNotifications.Candidate> selected = PhoneInboxNotifications.select(snapshot, NOW);
+        LinkedHashMap<PhoneInboxNotifications.Action, String> itemTokens =
+            commit(tracker, candidate(selected, "item:item-1"));
+        LinkedHashMap<PhoneInboxNotifications.Action, String> cardTokens =
+            commit(tracker, candidate(selected, "card:card-1:2"));
+        assertEquals(2, tracker.entryCount());
+        assertEquals(2 + 2, tracker.targetCount());
+
+        tracker.clear();
+        assertEquals(0, tracker.entryCount());
+        assertEquals(0, tracker.targetCount());
+        assertNull(tracker.consume(itemTokens.get(PhoneInboxNotifications.Action.OPEN), NOW));
+        assertNull(tracker.consume(itemTokens.get(PhoneInboxNotifications.Action.YES), NOW));
+        assertNull(tracker.consume(cardTokens.get(PhoneInboxNotifications.Action.OPEN), NOW));
+        assertNull(tracker.consume(cardTokens.get(PhoneInboxNotifications.Action.NO), NOW));
+        assertEquals(2, tracker.plan(selected, NOW).fresh.size());
+    }
+
+    @Test
     public void ignoresMalformedEntriesFailClosed() throws Exception {
         JSONObject snapshot = new JSONObject()
             .put("items", new JSONArray()

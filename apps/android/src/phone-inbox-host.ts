@@ -1,5 +1,18 @@
 import type { PhoneInboxApi, PhoneInboxController } from "@overseer/ui";
+import type { PhoneInboxSnapshot } from "@overseer/protocol";
 import type { AndroidPhoneInboxClient } from "./phone-inbox-client.ts";
+
+export type AndroidPhoneInboxNotificationTarget = {
+  action: "open" | "yes" | "no" | "other";
+  itemId?: string;
+  cardId?: string;
+  revision?: number;
+};
+
+export type AndroidPhoneInboxNotificationBridge = {
+  sync(snapshot: PhoneInboxSnapshot): void | Promise<void>;
+  clear(): void | Promise<void>;
+};
 
 export type AndroidPhoneInboxHostOptions = {
   root: HTMLElement;
@@ -7,6 +20,13 @@ export type AndroidPhoneInboxHostOptions = {
   mount: (root: HTMLElement, api: PhoneInboxApi) => PhoneInboxController;
   /** Resolves true only for the enrolled owner companion device with an active owner session. */
   checkEligibility: () => boolean | Promise<boolean>;
+  /** Native private notification presentation; snapshots are passed in memory only. */
+  notifications?: AndroidPhoneInboxNotificationBridge;
+};
+
+export type AndroidPhoneInboxDeactivateOptions = {
+  /** Background suspension clears private DOM content but keeps posted notifications. */
+  clearNotifications?: boolean;
 };
 
 export type AndroidPhoneInboxHost = {
@@ -14,12 +34,69 @@ export type AndroidPhoneInboxHost = {
   sync(): Promise<void>;
   /** Drawer opening refreshes; closing collapses the private panel without auto-opening it. */
   onDrawerOpenChange(open: boolean): Promise<void>;
+  /** Focus an item/card only after a fresh authorized snapshot confirms its current identity. */
+  openNotificationTarget(target: unknown): Promise<boolean>;
   /** Reject pending requests, dispose React state, hide, and clear cached private content. */
-  deactivate(reason?: string): void;
+  deactivate(reason?: string, options?: AndroidPhoneInboxDeactivateOptions): void;
   isMounted(): boolean;
 };
 
 const DEFAULT_DEACTIVATE_REASON = "Phone inbox is unavailable.";
+const BACKGROUND_DEACTIVATE_REASONS = new Set(["Control suspended.", "Device resumed."]);
+const NOTIFICATION_ACTIONS = new Set(["open", "yes", "no", "other"]);
+const TARGET_ID_MAX = 128;
+
+const validTargetId = (value: unknown): value is string =>
+  typeof value === "string" &&
+  value.length > 0 &&
+  value.length <= TARGET_ID_MAX &&
+  !value.includes("\0") &&
+  !/[\r\n\p{Cc}\p{Surrogate}]/u.test(value);
+
+export function normalizePhoneInboxNotificationTarget(
+  raw: unknown,
+): AndroidPhoneInboxNotificationTarget | null {
+  if (typeof raw !== "object" || raw === null) return null;
+  const value = raw as Record<string, unknown>;
+  if (typeof value.action !== "string" || !NOTIFICATION_ACTIONS.has(value.action)) return null;
+  const action = value.action as AndroidPhoneInboxNotificationTarget["action"];
+  const itemId = value.itemId;
+  const cardId = value.cardId;
+  const revision = value.revision;
+  if (validTargetId(itemId) && cardId === undefined && revision === undefined) {
+    return { action, itemId };
+  }
+  if (
+    itemId === undefined &&
+    validTargetId(cardId) &&
+    typeof revision === "number" &&
+    Number.isSafeInteger(revision) &&
+    revision > 0
+  ) {
+    return { action, cardId, revision };
+  }
+  return null;
+}
+
+/** A notification target is stale unless the current snapshot still contains it. */
+export function phoneInboxNotificationTargetMatches(
+  snapshot: PhoneInboxSnapshot | null,
+  target: AndroidPhoneInboxNotificationTarget | null,
+): boolean {
+  if (!snapshot || !target) return false;
+  if (target.itemId !== undefined) {
+    return snapshot.items.some((item) => item.itemId === target.itemId && item.state === "unread");
+  }
+  if (target.cardId !== undefined) {
+    return snapshot.pendingDecisions.some(
+      (card) =>
+        card.cardId === target.cardId &&
+        card.revision === target.revision &&
+        card.state === "pending",
+    );
+  }
+  return false;
+}
 
 /**
  * Owns the Android Phone inbox mount lifecycle. The UI stays hidden until the daemon authorizes
@@ -35,11 +112,32 @@ export function createAndroidPhoneInboxHost(
 
   options.root.hidden = true;
 
+  const clearNotifications = (): void => {
+    if (!options.notifications) return;
+    try {
+      void Promise.resolve(options.notifications.clear()).catch(() => {});
+    } catch {
+      // Notification cleanup is best-effort and never keeps private DOM content alive.
+    }
+  };
+
+  const syncNotifications = async (snapshot: PhoneInboxSnapshot): Promise<void> => {
+    if (!options.notifications) return;
+    try {
+      await options.notifications.sync(snapshot);
+    } catch {
+      // A native presentation failure never exposes or retains private snapshot content here.
+    }
+  };
+
   const api: PhoneInboxApi = {
     async getSnapshot() {
       const token = mountToken;
       const snapshot = await options.client.getSnapshot();
-      if (controller !== null && token === mountToken) options.root.hidden = false;
+      if (controller !== null && token === mountToken) {
+        options.root.hidden = false;
+        await syncNotifications(snapshot);
+      }
       return snapshot;
     },
     reply: (request) => options.client.reply(request),
@@ -47,7 +145,10 @@ export function createAndroidPhoneInboxHost(
     remove: (itemId) => options.client.remove(itemId),
   };
 
-  const deactivate = (reason = DEFAULT_DEACTIVATE_REASON): void => {
+  const deactivate = (
+    reason = DEFAULT_DEACTIVATE_REASON,
+    deactivateOptions: AndroidPhoneInboxDeactivateOptions = {},
+  ): void => {
     generation += 1;
     try {
       options.client.rejectPending(reason);
@@ -66,6 +167,11 @@ export function createAndroidPhoneInboxHost(
     }
     options.root.hidden = true;
     options.root.replaceChildren();
+    const preserveNotifications =
+      deactivateOptions.clearNotifications === false ||
+      (deactivateOptions.clearNotifications === undefined &&
+        BACKGROUND_DEACTIVATE_REASONS.has(reason));
+    if (!preserveNotifications) clearNotifications();
   };
 
   const sync = async (): Promise<void> => {
@@ -98,6 +204,49 @@ export function createAndroidPhoneInboxHost(
     }
   };
 
+  const openNotificationTarget = async (rawTarget: unknown): Promise<boolean> => {
+    const target = normalizePhoneInboxNotificationTarget(rawTarget);
+    if (!target) return false;
+    const tokenBefore = mountToken;
+    let eligible = false;
+    try {
+      eligible = Boolean(await options.checkEligibility());
+    } catch {
+      eligible = false;
+    }
+    if (mountToken !== tokenBefore) return false;
+    if (!eligible) {
+      deactivate(DEFAULT_DEACTIVATE_REASON);
+      return false;
+    }
+    if (!controller) {
+      options.root.hidden = true;
+      mountToken += 1;
+      try {
+        controller = options.mount(options.root, api);
+      } catch {
+        deactivate(DEFAULT_DEACTIVATE_REASON);
+        return false;
+      }
+    }
+    const token = mountToken;
+    let snapshot: PhoneInboxSnapshot;
+    try {
+      snapshot = await options.client.getSnapshot();
+    } catch {
+      return false;
+    }
+    if (controller === null || token !== mountToken) return false;
+    options.root.hidden = false;
+    await syncNotifications(snapshot);
+    if (controller === null || token !== mountToken) return false;
+    if (!phoneInboxNotificationTargetMatches(snapshot, target)) return false;
+    controller.open(
+      target.itemId !== undefined ? { itemId: target.itemId } : { cardId: target.cardId },
+    );
+    return true;
+  };
+
   return {
     sync,
     onDrawerOpenChange(open) {
@@ -105,6 +254,7 @@ export function createAndroidPhoneInboxHost(
       controller?.close();
       return Promise.resolve();
     },
+    openNotificationTarget,
     deactivate,
     isMounted() {
       return controller !== null;

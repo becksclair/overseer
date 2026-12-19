@@ -437,7 +437,9 @@ describe("Android private phone inbox wiring", () => {
     expect(main).toContain('phoneInboxHost?.deactivate("Control disconnected.")');
     expect(main).toContain('phoneInboxHost?.deactivate("Control session changed.")');
     expect(main).toContain('phoneInboxHost?.deactivate("Phone inbox authorization lost.")');
-    expect(main).toContain('phoneInboxHost?.deactivate("Control suspended.")');
+    expect(main).toContain(
+      'phoneInboxHost?.deactivate("Control suspended.", { clearNotifications: false })',
+    );
     const setup = main.slice(
       main.indexOf("let phoneInboxHost"),
       main.indexOf("function renderConnectionBadge"),

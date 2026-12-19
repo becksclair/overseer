@@ -1,10 +1,15 @@
 import { describe, expect, it, mock } from "bun:test";
+import type { PhoneInboxSnapshot } from "@overseer/protocol";
 import type { PhoneInboxApi, PhoneInboxController } from "@overseer/ui";
 import {
   createAndroidPhoneInboxClient,
   type AndroidPhoneInboxClient,
 } from "./phone-inbox-client.ts";
-import { createAndroidPhoneInboxHost } from "./phone-inbox-host.ts";
+import {
+  createAndroidPhoneInboxHost,
+  normalizePhoneInboxNotificationTarget,
+  phoneInboxNotificationTargetMatches,
+} from "./phone-inbox-host.ts";
 
 const snapshot = {
   items: [],
@@ -12,6 +17,54 @@ const snapshot = {
   unreadCount: 0,
   updatedAt: "2026-12-19T10:00:00.000Z",
   recordCalls: false as const,
+};
+
+const itemSnapshot: PhoneInboxSnapshot = {
+  items: [
+    {
+      itemId: "item-1",
+      kind: "callback_update",
+      priority: "high",
+      state: "unread",
+      title: "Private title",
+      summary: "Private summary",
+      lockScreenSummary: "Private title",
+      actions: [{ id: "yes", label: "Yes", kind: "yes" }],
+      deepLink: "overseer://phone-inbox/item-1",
+      createdAt: "2026-12-19T10:00:00.000Z",
+      updatedAt: "2026-12-19T10:00:00.000Z",
+      expiresAt: "2026-12-19T12:00:00.000Z",
+      dedupeKey: "item-1",
+    },
+  ],
+  pendingDecisions: [],
+  unreadCount: 1,
+  updatedAt: "2026-12-19T10:00:00.000Z",
+  recordCalls: false,
+};
+
+const cardSnapshot: PhoneInboxSnapshot = {
+  items: [],
+  pendingDecisions: [
+    {
+      cardId: "card-1",
+      sessionId: "owner-1",
+      revision: 2,
+      title: "Private title",
+      question: "Private question",
+      lockScreenPrompt: "Private question",
+      urgency: "high",
+      state: "pending",
+      options: [{ id: "yes", label: "Yes", kind: "yes" }],
+      allowFreeText: false,
+      createdAt: "2026-12-19T10:00:00.000Z",
+      expiresAt: "2026-12-19T12:00:00.000Z",
+      singleUseNonce: "nonce-1",
+    },
+  ],
+  unreadCount: 0,
+  updatedAt: "2026-12-19T10:00:00.000Z",
+  recordCalls: false,
 };
 
 function deferred<T>() {
@@ -295,5 +348,205 @@ describe("createAndroidPhoneInboxHost", () => {
     });
     await expect(api.getSnapshot()).rejects.toThrow("offline");
     expect(root.hidden).toBe(true);
+  });
+
+  it("syncs native notifications only after authorized snapshots and clears on invalidation, not background", async () => {
+    const root = makeRoot();
+    const client = makeClient();
+    const notifications = {
+      sync: mock(async (_snapshot: PhoneInboxSnapshot) => {}),
+      clear: mock(async () => {}),
+    };
+    let eligible: boolean | Error = true;
+    const { mount, mounts } = makeMount();
+    const host = createAndroidPhoneInboxHost({
+      root,
+      client,
+      mount,
+      checkEligibility: () => {
+        if (eligible instanceof Error) throw eligible;
+        return eligible;
+      },
+      notifications,
+    });
+
+    await host.sync();
+    expect(notifications.sync).not.toHaveBeenCalled();
+    const snapshotRequest = deferred<PhoneInboxSnapshot>();
+    client.getSnapshot = mock(() => snapshotRequest.promise);
+    const pending = mounts[0]!.api.getSnapshot();
+    expect(notifications.sync).not.toHaveBeenCalled();
+    snapshotRequest.resolve(itemSnapshot);
+    expect(await pending).toEqual(itemSnapshot);
+    expect(notifications.sync).toHaveBeenCalledTimes(1);
+    expect(notifications.sync).toHaveBeenCalledWith(itemSnapshot);
+
+    host.deactivate("Control suspended.", { clearNotifications: false });
+    expect(notifications.clear).not.toHaveBeenCalled();
+    expect(host.isMounted()).toBe(false);
+    expect(root.hidden).toBe(true);
+
+    await host.sync();
+    host.deactivate("Control session changed.");
+    expect(notifications.clear).toHaveBeenCalledTimes(1);
+
+    await host.sync();
+    eligible = false;
+    await host.sync();
+    expect(notifications.clear).toHaveBeenCalledTimes(2);
+
+    eligible = new Error("eligibility lookup failed");
+    await host.sync();
+    expect(notifications.clear).toHaveBeenCalledTimes(3);
+  });
+
+  it("opens notification targets only after a fresh snapshot confirms item, card, and revision", async () => {
+    const root = makeRoot();
+    const client = makeClient();
+    let current: PhoneInboxSnapshot = cardSnapshot;
+    client.getSnapshot = mock(async () => current);
+    const notifications = {
+      sync: mock(async (_snapshot: PhoneInboxSnapshot) => {}),
+      clear: mock(async () => {}),
+    };
+    let eligible = true;
+    const { mount, mounts } = makeMount();
+    const host = createAndroidPhoneInboxHost({
+      root,
+      client,
+      mount,
+      checkEligibility: () => eligible,
+      notifications,
+    });
+
+    expect(
+      await host.openNotificationTarget({ action: "open", cardId: "card-1", revision: 2 }),
+    ).toBe(true);
+    expect(mount).toHaveBeenCalledTimes(1);
+    expect(mounts[0]!.controller.open).toHaveBeenCalledWith({ cardId: "card-1" });
+    expect(notifications.sync).toHaveBeenCalledWith(cardSnapshot);
+    expect(client.reply).not.toHaveBeenCalled();
+    expect(client.review).not.toHaveBeenCalled();
+    expect(client.remove).not.toHaveBeenCalled();
+
+    current = {
+      ...cardSnapshot,
+      pendingDecisions: [{ ...cardSnapshot.pendingDecisions[0]!, revision: 3 }],
+    };
+    expect(
+      await host.openNotificationTarget({ action: "yes", cardId: "card-1", revision: 2 }),
+    ).toBe(false);
+    expect(mounts[0]!.controller.open).toHaveBeenCalledTimes(1);
+
+    current = itemSnapshot;
+    expect(await host.openNotificationTarget({ action: "no", itemId: "item-1" })).toBe(true);
+    expect(mounts[0]!.controller.open).toHaveBeenLastCalledWith({ itemId: "item-1" });
+    expect(client.reply).not.toHaveBeenCalled();
+
+    current = snapshot;
+    expect(await host.openNotificationTarget({ action: "open", itemId: "item-1" })).toBe(false);
+    expect(
+      await host.openNotificationTarget({ action: "open", cardId: "card-1", revision: 2 }),
+    ).toBe(false);
+    expect(
+      await host.openNotificationTarget({
+        action: "open",
+        itemId: "item-1",
+        cardId: "card-1",
+        revision: 2,
+      }),
+    ).toBe(false);
+    expect(
+      await host.openNotificationTarget({ action: "open", cardId: "card-1", revision: 0 }),
+    ).toBe(false);
+    expect(mounts[0]!.controller.open).toHaveBeenCalledTimes(2);
+
+    eligible = false;
+    expect(await host.openNotificationTarget({ action: "open", itemId: "item-1" })).toBe(false);
+    expect(notifications.clear).toHaveBeenCalled();
+    expect(mounts[0]!.controller.open).toHaveBeenCalledTimes(2);
+  });
+
+  it("drops pending targets and clears notifications when the daemon invalidates the inbox", async () => {
+    const root = makeRoot();
+    let host!: ReturnType<typeof createAndroidPhoneInboxHost>;
+    const notifications = {
+      sync: mock(async (_snapshot: PhoneInboxSnapshot) => {}),
+      clear: mock(async () => {}),
+    };
+    const client = createAndroidPhoneInboxClient({
+      createId: () => "req-1",
+      onRejected: () => host.deactivate("Phone inbox authorization lost."),
+      send: async () => ({ sent: true }),
+    });
+    const { mount, mounts } = makeMount({ callGet: true });
+    host = createAndroidPhoneInboxHost({
+      root,
+      client,
+      mount,
+      checkEligibility: () => true,
+      notifications,
+    });
+    await host.sync();
+    client.handleMessage({
+      type: "phone_inbox.response",
+      requestId: "req-1",
+      action: "get",
+      ok: true,
+      snapshot: cardSnapshot,
+    });
+    await Bun.sleep(0);
+    expect(notifications.sync).toHaveBeenCalledWith(cardSnapshot);
+    expect(notifications.clear).not.toHaveBeenCalled();
+
+    expect(client.handleMessage({ type: "phone_inbox.invalidated" })).toBe(true);
+    expect(notifications.clear).toHaveBeenCalledTimes(1);
+    expect(mounts[0]!.controller.dispose).toHaveBeenCalledTimes(1);
+    expect(host.isMounted()).toBe(false);
+    expect(root.hidden).toBe(true);
+  });
+
+  it("rejects malformed notification targets and read or answered targets as stale", () => {
+    expect(normalizePhoneInboxNotificationTarget(null)).toBeNull();
+    expect(normalizePhoneInboxNotificationTarget({ action: "reply", itemId: "item-1" })).toBeNull();
+    expect(
+      normalizePhoneInboxNotificationTarget({ action: "open", itemId: "item-1", cardId: "card-1" }),
+    ).toBeNull();
+    expect(
+      normalizePhoneInboxNotificationTarget({ action: "open", cardId: "card-1", revision: 1.5 }),
+    ).toBeNull();
+    expect(normalizePhoneInboxNotificationTarget({ action: "open", itemId: "bad\nid" })).toBeNull();
+    expect(
+      normalizePhoneInboxNotificationTarget({ action: "other", cardId: "card-1", revision: 2 }),
+    ).toEqual({ action: "other", cardId: "card-1", revision: 2 });
+
+    expect(
+      phoneInboxNotificationTargetMatches(itemSnapshot, { action: "open", itemId: "item-1" }),
+    ).toBe(true);
+    expect(
+      phoneInboxNotificationTargetMatches(
+        {
+          ...itemSnapshot,
+          items: [{ ...itemSnapshot.items[0]!, state: "read" }],
+        },
+        { action: "open", itemId: "item-1" },
+      ),
+    ).toBe(false);
+    expect(
+      phoneInboxNotificationTargetMatches(cardSnapshot, {
+        action: "open",
+        cardId: "card-1",
+        revision: 2,
+      }),
+    ).toBe(true);
+    expect(
+      phoneInboxNotificationTargetMatches(
+        {
+          ...cardSnapshot,
+          pendingDecisions: [{ ...cardSnapshot.pendingDecisions[0]!, state: "answered" }],
+        },
+        { action: "open", cardId: "card-1", revision: 2 },
+      ),
+    ).toBe(false);
   });
 });
