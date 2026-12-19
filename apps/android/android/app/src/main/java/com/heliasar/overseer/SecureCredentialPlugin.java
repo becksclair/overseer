@@ -109,6 +109,7 @@ public class SecureCredentialPlugin extends Plugin {
     }
 
     private final ExecutorService io = Executors.newSingleThreadExecutor();
+    private final ExecutorService phoneSettingsIo = Executors.newSingleThreadExecutor();
     // Instant Connect idle warmup, revocation, and call-latency telemetry never block voice signaling.
     private final ExecutorService instantConnectIo = Executors.newFixedThreadPool(2);
     // Reminder polls must never queue ahead of voice signaling on the io thread.
@@ -496,7 +497,12 @@ public class SecureCredentialPlugin extends Plugin {
     }
 
     private void runHttp(PluginCall call, String path, String method, JSONObject body) {
-        runHttp(call, () -> execute(config(), path, method, body));
+        runHttp(call, requestExecutor(path, io, phoneSettingsIo), () -> execute(config(), path, method, body));
+    }
+
+    static Executor requestExecutor(String path, Executor signaling, Executor phoneSettings) {
+        // Preserve GET/PUT order without queueing warm activation behind inbox eligibility.
+        return "/v1/settings/phone-line".equals(path) ? phoneSettings : signaling;
     }
 
     private void readCatalog(PluginCall call, String path) {
@@ -2393,6 +2399,7 @@ public class SecureCredentialPlugin extends Plugin {
         closeControl();
         io.shutdown(); // allow the fenced provider DELETE to finish after the WebView is gone
         instantConnectIo.shutdown(); // allow pending warm ticket revocation / latency telemetry to finish
+        phoneSettingsIo.shutdownNow();
         reminderIo.shutdownNow();
         pluginIo.shutdownNow();
         if (current == this) current = null;
