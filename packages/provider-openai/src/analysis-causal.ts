@@ -54,6 +54,9 @@ export function alternatives(answer?: TurnAnswer) {
     .toSorted((a, b) => b.probability - a.probability);
 }
 
+// Only known owner personas can be replayed. Never retain a free-form display name.
+export const replayAssistantNames = ["Kate", "Marta", "Overseer"] as const;
+
 // Keep classifier settings, never a second copy of the conversation or task instructions.
 export function intentSnapshot(input: TurnIntentRequest) {
   return {
@@ -62,6 +65,9 @@ export function intentSnapshot(input: TurnIntentRequest) {
     cameraOn: !!input.cameraOn,
     screenOffered: !!input.screenOffered,
     desktopMode: input.desktopMode ?? null,
+    ...(input.desktopMode && replayAssistantNames.some((name) => name === input.assistantName)
+      ? { assistantName: input.assistantName }
+      : {}),
     desktopActive: !!input.desktopActive,
     desktopHeld: !!input.desktopHeld,
     desktopReference: !!input.desktopReference,

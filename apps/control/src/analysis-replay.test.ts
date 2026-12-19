@@ -56,6 +56,135 @@ function setup(classify?: TurnClassifier) {
   return { run, scope, published, turnId, replay, policy, record };
 }
 
+test("speech can only replay a contiguous quote from the current question, never inspected or invented text", async () => {
+  const sent: string[] = [];
+  const classify: TurnClassifier = async ({ dialogue, onAnswer }) => {
+    sent.push(dialogue[0]!.text);
+    onAnswer?.({ choice: "none", confidence: 0.91, probabilities: {} });
+    return "none";
+  };
+  const { turnId, replay } = setup(classify);
+  const speech = (callerQuestion: string) =>
+    createAnalysisToolBinding({
+      sessionId,
+      turnLedger: ledger,
+      getSessionState() {
+        throw new Error("no live state");
+      },
+      simulate: createAnalysisReplay({
+        sessionId,
+        ledger,
+        classify,
+        callerQuestion,
+        isCurrent: () => true,
+      }),
+    });
+  const call = { toolCallId: "speech" };
+  const binding = speech("Try: ¿Qué significa la palabra rama? No hagas nada.");
+  const { turn } = (await binding.invoke("inspect_turn", { turnId }, call)) as {
+    turn: { heardTranscript: string };
+  };
+  const args = { turnId, decisionId: replay.decisionId };
+  for (const wording of [
+    turn.heardTranscript,
+    "private task instruction",
+    "qué palabra rama",
+    "rama no hag",
+    "...",
+  ]) {
+    expect(await binding.invoke("replay_decision", { ...args, wording }, call)).toMatchObject({
+      ok: false,
+    });
+  }
+  expect(
+    await speech("").invoke("replay_decision", { ...args, wording: replay.wording }, call),
+  ).toMatchObject({ ok: false });
+  expect(sent).toEqual([]);
+  expect(
+    await binding.invoke(
+      "replay_decision",
+      { ...args, wording: "QUE\u0301   significa la palabra rama" },
+      call,
+    ),
+  ).toMatchObject({ ok: true });
+  expect(sent).toEqual(["¿Qué significa la palabra rama?"]);
+});
+
+test("desktop estimates preserve the original named addressee rule or decline without forwarding private names", async () => {
+  const requests: string[] = [];
+  const classify = createDecisionsClassifier({
+    apiKey: "fake",
+    fetch: (async (_, init) => {
+      requests.push(String(init?.body));
+      return Response.json({ answers: [{ choice: "desktop", confidence: 0.95 }] });
+    }) as typeof fetch,
+  });
+  const { run, replay } = setup(classify);
+  for (const assistantName of ["Kate", "Marta", undefined, "private task instruction"]) {
+    const turnId = ledger.startTurn(sessionId)!;
+    const snapshot = intentSnapshot({ dialogue: [], assistantName, desktopMode: "on" });
+    expect(JSON.stringify(snapshot)).not.toContain("private task instruction");
+    ledger.recordDecision(turnId, { kind: "intent", choice: "desktop", configSnapshot: snapshot });
+    const result = await run(turnId, {
+      ...replay,
+      decisionId: `${turnId}:decision:1`,
+      wording: "Kate, open Finder",
+    });
+    expect(result.ok).toBe(assistantName === "Kate" || assistantName === "Marta");
+  }
+  expect(requests).toHaveLength(2);
+  for (const [i, name] of ["Kate", "Marta"].entries()) {
+    expect(
+      JSON.parse(requests[i]!).input.some(
+        (m: { role: string; content: string }) =>
+          m.role === "developer" && m.content.includes(`is named "${name}"`),
+      ),
+    ).toBe(true);
+  }
+});
+
+test.each([111, 512])(
+  "both simulation tools accept ledger-generated IDs for a %i-character session",
+  async (length) => {
+    ledger = new AnalysisTurnLedger({ environment: {} });
+    const longSession = "s".repeat(length);
+    const turnId = ledger.startTurn(longSession)!;
+    ledger.recordDecision(turnId, {
+      kind: "intent",
+      choice: "delegate",
+      confidence: 0.8,
+      configSnapshot,
+    });
+    const binding = createAnalysisToolBinding({
+      sessionId: longSession,
+      turnLedger: ledger,
+      getSessionState() {
+        throw new Error("no live state");
+      },
+      simulate: createAnalysisReplay({
+        ledger,
+        sessionId: longSession,
+        isCurrent: () => true,
+        classify: async ({ onAnswer }) => {
+          onAnswer?.({ choice: "none", confidence: 0.9, probabilities: {} });
+          return "none";
+        },
+      }),
+    });
+    const call = { toolCallId: "long" };
+    const { turn } = (await binding.invoke("inspect_turn", { turnId }, call)) as {
+      turn: { decisions: { evidenceId: string }[] };
+    };
+    const target = { turnId, decisionId: turn.decisions[0]!.evidenceId };
+    expect(
+      await binding.invoke("simulate_policy", { ...target, threshold: 0.9 }, call),
+    ).toMatchObject({ ok: true, simulation: target });
+    expect(
+      await binding.invoke("replay_decision", { ...target, wording: "What is a branch?" }, call),
+    ).toMatchObject({ ok: true, simulation: target });
+  },
+);
+
 test("real Decisions request uses only allowlisted flags and changed wording; gate uses original raw choice and score", async () => {
   const requests: unknown[] = [];
   const classify = createDecisionsClassifier({

@@ -1,8 +1,9 @@
-import type { TurnClassifier } from "@overseer/provider-openai";
+import { replayAssistantNames, type TurnClassifier } from "@overseer/provider-openai";
 import { z } from "zod";
 import type { AnalysisTurnLedger } from "./analysis-turn-ledger.ts";
 
-const id = z.string().min(1).max(128);
+// Companion session IDs can be 512 characters before the ledger adds turn and evidence sequences.
+const id = z.string().min(1).max(576);
 const unit = z.number().min(0).max(1);
 const policy = z.strictObject({
   kind: z.literal("simulate_policy"),
@@ -21,7 +22,7 @@ export const simulationTools = [
   {
     name: "replay_decision",
     description:
-      "Fresh intent estimate for alternative wording only. Use inspect_turn's intent evidenceId as decisionId and its turnId (omit only for the selected turn). Never executes the request.",
+      "Fresh intent estimate. Quote the alternative wording directly from the current question. Use inspect_turn's intent evidenceId as decisionId and its turnId (omit only for the selected turn). Never executes the request.",
     inputSchema: wording.omit({ kind: true }).extend({ turnId: id.optional() }),
     validateRawArguments: true,
   },
@@ -50,6 +51,8 @@ export type AnalysisSimulation = {
   summary: string;
 };
 export type AnalysisReplayHooks = {
+  /** Required for speech, omitted only for direct authenticated UI input. */
+  callerQuestion?: string;
   selectedTurnId?: () => string | null | undefined;
   isCurrent?: () => boolean;
   publish?: (simulation: AnalysisSimulation) => void;
@@ -62,25 +65,49 @@ export type AnalysisReplay = (
 
 // Allowlist the settings that influence the available choices. Never substitute live
 // context, synthesize a task instruction, or send stored dialogue back to the judge.
-export const replaySettings = z.object({
-  hasActiveTask: z.literal(false),
-  waitingTaskState: z.null(),
-  allowVisual: z.boolean(),
-  allowHangup: z.boolean(),
-  cameraOn: z.boolean(),
-  screenOffered: z.boolean(),
-  desktopMode: z.enum(["on", "read"]).nullable(),
-  desktopActive: z.boolean(),
-  desktopHeld: z.boolean(),
-  desktopReference: z.boolean(),
-  desktopFileVerified: z.boolean(),
-  ownerBriefingCovers: z.array(
-    z.enum(["episodes", "calendar", "reminders", "now_md", "t3_threads", "memory"]),
-  ),
-});
+export const replaySettings = z
+  .object({
+    hasActiveTask: z.literal(false),
+    waitingTaskState: z.null(),
+    allowVisual: z.boolean(),
+    allowHangup: z.boolean(),
+    cameraOn: z.boolean(),
+    screenOffered: z.boolean(),
+    desktopMode: z.enum(["on", "read"]).nullable(),
+    assistantName: z.enum(replayAssistantNames).optional(),
+    desktopActive: z.boolean(),
+    desktopHeld: z.boolean(),
+    desktopReference: z.boolean(),
+    desktopFileVerified: z.boolean(),
+    ownerBriefingCovers: z.array(
+      z.enum(["episodes", "calendar", "reminders", "now_md", "t3_threads", "memory"]),
+    ),
+  })
+  .refine((settings) => !settings.desktopMode || !!settings.assistantName);
 const choice = z.string().regex(/^[a-z_]{1,48}$/u);
 const unavailable = (reason: string) => ({ ok: false as const, reason });
 const stale = unavailable("Analysis session, selection or decision is no longer current.");
+
+const quoteTokens = (text: string) => [...text.matchAll(/[\p{L}\p{M}\p{N}\p{S}]+/gu)];
+
+// Match whole, consecutive words despite ASR punctuation and casing. Send the caller's
+// actual span, not model-provided text that could hide extra data in ignored characters.
+function callerQuote(question: string, proposed: string) {
+  const heard = question.normalize("NFC");
+  const words = quoteTokens(heard);
+  const wanted = quoteTokens(proposed.normalize("NFC")).map(([word]) => word.toLowerCase());
+  if (!wanted.length) return;
+  const first = words.findIndex((_, i) =>
+    wanted.every((word, j) => words[i + j]?.[0].toLowerCase() === word),
+  );
+  if (first < 0) return;
+  const last = words[first + wanted.length - 1]!;
+  let start = words[first]!.index;
+  let end = last.index + last[0].length;
+  if (heard[start - 1] === "¿" || heard[start - 1] === "¡") start--;
+  if (heard[end] === "?" || heard[end] === "!") end++;
+  return wording.shape.wording.safeParse(heard.slice(start, end)).data;
+}
 
 /** Neither path has a dispatcher, tool binding, logger, or writable settings. */
 export function createAnalysisReplay(
@@ -141,7 +168,12 @@ export function createAnalysisReplay(
     } else {
       if (!source.settings || !deps.classify)
         return unavailable("Classifier or safe idle-turn settings unavailable; no estimate made.");
-      if (!deps.ledger.acceptsReplayWording(action.wording))
+      const text =
+        deps.callerQuestion === undefined
+          ? action.wording
+          : callerQuote(deps.callerQuestion, action.wording);
+      if (!text) return unavailable("Quote the alternative wording from the current question.");
+      if (!deps.ledger.acceptsReplayWording(text))
         return unavailable("Use alternative wording without protected data.");
       const {
         hasActiveTask: _active,
@@ -154,7 +186,7 @@ export function createAnalysisReplay(
         await deps.classify({
           ...flags,
           ...(desktopMode && { desktopMode }),
-          dialogue: [{ role: "user", text: action.wording }],
+          dialogue: [{ role: "user", text }],
           signal,
           onAnswer(answer) {
             if (answer) estimate = { choice: answer.choice, confidence: answer.confidence };
