@@ -23,6 +23,7 @@ import {
 
 export type { LinuxDisplayInfo, LinuxDisplayLayout };
 import {
+  BROWSER_BUNDLES,
   evaluateRegionEligibility,
   evaluateSnapshotEligibility,
   evaluateWindowListEligibility,
@@ -48,6 +49,9 @@ const MAX_SELECTION_CHARS = 8_000;
 const MAX_AX_CHARS = 8_000;
 const MAX_PRIMARY_SELECTION_BYTES = 64 * 1024;
 const PRIMARY_SELECTION_TIMEOUT_MS = 1_500;
+
+export const LINUX_WINDOW_STATE_CAPABILITY = "linux.window_state.v1";
+export const LINUX_BROWSER_URL_CAPABILITY = "linux.browser_url.v1";
 
 export const PRIMARY_SELECTION_GPU_TERMINALS = new Set([
   "kitty",
@@ -82,6 +86,7 @@ export interface LinuxSnapshotRuntime {
   home?: string;
   resolveSocket?: () => string | undefined;
   exchange?: (socketPath: string, request: object, timeoutMs: number) => Promise<unknown>;
+  capabilities?: readonly string[];
   execCommand?: (
     command: string,
     args: string[],
@@ -824,6 +829,439 @@ function evaluateLinuxSnapshotEligibility(
   return { allowed: true as const };
 }
 
+function isLinuxBrowserWindow(win: LinuxSkyCuaWindow): boolean {
+  return win.candidateBundleIds.some((bundleId) =>
+    matchesBundleOrSubBundle(bundleId.toLowerCase(), BROWSER_BUNDLES),
+  );
+}
+
+function policyWithoutDeniedDomains(policy?: MacSnapshotPolicy): MacSnapshotPolicy | undefined {
+  if (!policy) return undefined;
+  return {
+    ...(policy.deniedBundles ? { deniedBundles: policy.deniedBundles } : {}),
+    ...(policy.deniedTitles ? { deniedTitles: policy.deniedTitles } : {}),
+  };
+}
+
+export type ParsedLinuxDeniedDomains =
+  | { active: false; malformed: false; domains: readonly string[] }
+  | { active: true; malformed: true; domains: readonly string[] }
+  | { active: true; malformed: false; domains: readonly string[] };
+
+export type LinuxBrowserUrlVerdict =
+  | { status: "allowed"; originKey: string }
+  | { status: "denied"; host: string }
+  | { status: "unverified" };
+
+const CANONICAL_DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u;
+const IPV4_MAPPED_IPV6_HEX_RE = /^\[::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})\]$/i;
+const IPV4_MAPPED_IPV6_QUAD_RE = /^\[::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})\]$/i;
+const IPV4_COMPAT_IPV6_HEX_RE = /^\[::([0-9a-f]{1,4}):([0-9a-f]{1,4})\]$/i;
+const SAFE_ABOUT_PAGES = new Set(["blank", "newtab", "home", "preferences", "settings", "about"]);
+const SAFE_INTERNAL_BROWSER_HOSTS = new Set([
+  "newtab",
+  "settings",
+  "extensions",
+  "flags",
+  "version",
+  "about",
+  "help",
+  "components",
+  "gpu",
+  "system",
+]);
+
+function normalizeLinuxParsedHost(hostname: string): string {
+  const lower = hostname.trim().toLowerCase().replace(/\.$/u, "");
+  const mappedOrCompatHex =
+    IPV4_MAPPED_IPV6_HEX_RE.exec(lower) ?? IPV4_COMPAT_IPV6_HEX_RE.exec(lower);
+  if (mappedOrCompatHex) {
+    const hi = Number.parseInt(mappedOrCompatHex[1]!, 16);
+    const lo = Number.parseInt(mappedOrCompatHex[2]!, 16);
+    return `${(hi >>> 8) & 0xff}.${hi & 0xff}.${(lo >>> 8) & 0xff}.${lo & 0xff}`;
+  }
+  const quadMatch = IPV4_MAPPED_IPV6_QUAD_RE.exec(lower);
+  if (quadMatch) {
+    return quadMatch[1]!;
+  }
+  return lower;
+}
+
+function isValidCanonicalDnsHost(host: string): boolean {
+  if (!host || host.length > 253) return false;
+  return host.split(".").every((label) => CANONICAL_DNS_LABEL_RE.test(label));
+}
+
+function canonicalizeDeniedDomain(entry: string): string | undefined {
+  if (/[\p{Cc}\s/?#@\\%]/u.test(entry)) return undefined;
+  if (/^\.\.|\.\.$/u.test(entry)) return undefined;
+  const stripped = entry.replace(/^\.+|\.+$/gu, "");
+  if (!stripped || stripped.includes("..")) return undefined;
+  let candidate: string;
+  if (stripped.includes(":")) {
+    if (stripped.startsWith("[") && stripped.endsWith("]")) {
+      candidate = stripped;
+    } else if (!stripped.includes("[") && !stripped.includes("]")) {
+      candidate = `[${stripped}]`;
+    } else {
+      return undefined;
+    }
+  } else {
+    if (stripped.includes("[") || stripped.includes("]") || stripped.includes("*")) {
+      return undefined;
+    }
+    candidate = stripped;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(`http://${candidate}`);
+  } catch {
+    return undefined;
+  }
+  if (
+    parsed.pathname !== "/" ||
+    parsed.search !== "" ||
+    parsed.hash !== "" ||
+    parsed.port !== "" ||
+    parsed.username !== "" ||
+    parsed.password !== ""
+  ) {
+    return undefined;
+  }
+  const host = normalizeLinuxParsedHost(parsed.hostname);
+  if (!host) return undefined;
+  if (host.startsWith("[") && host.endsWith("]")) return host;
+  return isValidCanonicalDnsHost(host) ? host : undefined;
+}
+
+export function parseLinuxDeniedDomains(
+  deniedDomains?: readonly string[],
+): ParsedLinuxDeniedDomains {
+  const raw = (deniedDomains ?? []).map((entry) => entry.trim()).filter(Boolean);
+  if (raw.length === 0) {
+    return { active: false, malformed: false, domains: [] };
+  }
+  const canonical: string[] = [];
+  for (const entry of raw) {
+    const normalized = canonicalizeDeniedDomain(entry);
+    if (!normalized) {
+      return { active: true, malformed: true, domains: [] };
+    }
+    canonical.push(normalized);
+  }
+  return { active: true, malformed: false, domains: canonical };
+}
+
+function matchesCanonicalDeniedDomain(host: string, deniedDomains: readonly string[]): boolean {
+  return deniedDomains.some((denied) => host === denied || host.endsWith(`.${denied}`));
+}
+
+export function evaluateLinuxBrowserUrl(
+  rawUrl: unknown,
+  deniedPolicy: ParsedLinuxDeniedDomains,
+): LinuxBrowserUrlVerdict {
+  if (deniedPolicy.malformed) return { status: "unverified" };
+  if (typeof rawUrl !== "string") return { status: "unverified" };
+  if (/\p{Cc}/u.test(rawUrl)) return { status: "unverified" };
+  const trimmed = rawUrl.trim();
+  if (!trimmed || /\s/u.test(trimmed)) return { status: "unverified" };
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { status: "unverified" };
+  }
+
+  if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+    const host = normalizeLinuxParsedHost(parsed.hostname);
+    if (!host) return { status: "unverified" };
+    const isBracketedIpv6 = host.startsWith("[") && host.endsWith("]");
+    if (!isBracketedIpv6 && !isValidCanonicalDnsHost(host)) {
+      return { status: "unverified" };
+    }
+    if (matchesCanonicalDeniedDomain(host, deniedPolicy.domains)) {
+      return { status: "denied", host };
+    }
+    return { status: "allowed", originKey: `${parsed.protocol}//${host}` };
+  }
+
+  if (parsed.protocol === "file:") {
+    const lower = trimmed.toLowerCase();
+    if (!lower.startsWith("file://")) {
+      return { status: "unverified" };
+    }
+    const fileHost = normalizeLinuxParsedHost(parsed.hostname);
+    if (fileHost === "" || fileHost === "localhost") {
+      const isSafeLocalFile =
+        (lower.startsWith("file:///") || /^file:\/\/localhost\//i.test(trimmed)) &&
+        !trimmed.includes("\\") &&
+        !parsed.pathname.startsWith("//") &&
+        !/^file:\/\/\/\/+/i.test(trimmed) &&
+        !/^file:\/\/localhost\/\//i.test(trimmed);
+      if (!isSafeLocalFile) {
+        return { status: "unverified" };
+      }
+      return { status: "allowed", originKey: "file://local" };
+    }
+    if (matchesCanonicalDeniedDomain(fileHost, deniedPolicy.domains)) {
+      return { status: "denied", host: fileHost };
+    }
+    return { status: "unverified" };
+  }
+
+  if (parsed.protocol === "about:") {
+    const page = parsed.pathname.toLowerCase();
+    if (!SAFE_ABOUT_PAGES.has(page) || parsed.search !== "") {
+      return { status: "unverified" };
+    }
+    return { status: "allowed", originKey: `about:${page}` };
+  }
+
+  if (parsed.protocol === "chrome:" || parsed.protocol === "edge:") {
+    const host = parsed.hostname.toLowerCase();
+    if (
+      !trimmed.toLowerCase().startsWith(`${parsed.protocol}//`) ||
+      !SAFE_INTERNAL_BROWSER_HOSTS.has(host) ||
+      parsed.search !== ""
+    ) {
+      return { status: "unverified" };
+    }
+    return { status: "allowed", originKey: `${parsed.protocol}//${host}` };
+  }
+
+  return { status: "unverified" };
+}
+
+function createCapabilityProbe(
+  runtime: LinuxSnapshotRuntime,
+  socketPath: string,
+  timeoutMs: number,
+): () => Promise<ReadonlySet<string>> {
+  let cached: Promise<ReadonlySet<string>> | undefined;
+  return () => {
+    if (cached) return cached;
+    if (runtime.capabilities !== undefined) {
+      cached = Promise.resolve(new Set(runtime.capabilities));
+      return cached;
+    }
+    cached = (async () => {
+      try {
+        const response = await (runtime.exchange ?? exchangeLinuxSkyCua)(
+          socketPath,
+          { type: "health" },
+          timeoutMs,
+        );
+        if (!response || typeof response !== "object") return new Set<string>();
+        const record = response as { type?: unknown; ok?: unknown; capabilities?: unknown };
+        if (record.type !== "health" || record.ok !== true || !Array.isArray(record.capabilities)) {
+          return new Set<string>();
+        }
+        return new Set(record.capabilities.filter((cap): cap is string => typeof cap === "string"));
+      } catch {
+        return new Set<string>();
+      }
+    })();
+    return cached;
+  };
+}
+
+interface LinuxWindowAppStateSnapshot {
+  focusedApp: {
+    pid?: unknown;
+    app_id?: unknown;
+    name?: unknown;
+    window_handle?: unknown;
+    window_title?: unknown;
+  };
+  browserUrl: unknown;
+  elements?: unknown[];
+}
+
+function focusedAppMatchesWindow(
+  focusedApp: LinuxWindowAppStateSnapshot["focusedApp"],
+  win: LinuxSkyCuaWindow,
+  options: { requireAppId: boolean },
+): boolean {
+  const handleMatches =
+    typeof focusedApp.window_handle === "string" && focusedApp.window_handle === win.nativeWindowId;
+  if (!handleMatches || focusedApp.pid !== win.pid) return false;
+  const titleMatches =
+    focusedApp.window_title === undefined ||
+    focusedApp.window_title === null ||
+    (typeof focusedApp.window_title === "string" &&
+      cleanText(focusedApp.window_title, 200) === win.title);
+  if (!titleMatches) return false;
+
+  if (focusedApp.app_id !== undefined && focusedApp.app_id !== null) {
+    if (typeof focusedApp.app_id !== "string") return false;
+  }
+  const hasAppId = typeof focusedApp.app_id === "string" && focusedApp.app_id.trim() !== "";
+  if (!hasAppId) return !options.requireAppId;
+
+  const resolvedAppId = resolveLinuxDesktopAppId(
+    typeof focusedApp.app_id === "string" ? focusedApp.app_id : undefined,
+    typeof focusedApp.name === "string" ? focusedApp.name : undefined,
+    typeof focusedApp.window_handle === "string" ? focusedApp.window_handle : win.nativeWindowId,
+  );
+  return (
+    resolvedAppId === win.bundleId ||
+    focusedApp.app_id === win.bundleId ||
+    (win.rawAppId !== undefined && focusedApp.app_id === win.rawAppId) ||
+    (typeof focusedApp.app_id === "string" &&
+      (focusedApp.app_id.endsWith(`:${win.nativeWindowId}`) ||
+        win.candidateBundleIds.some(
+          (candidate) =>
+            candidate.toLowerCase() ===
+            (normalizeDesktopAppId(focusedApp.app_id as string)?.toLowerCase() ?? ""),
+        ))) ||
+    focusedApp.app_id === win.nativeWindowId
+  );
+}
+
+async function queryLinuxWindowAppState(options: {
+  runtime: LinuxSnapshotRuntime;
+  socketPath: string;
+  window: LinuxSkyCuaWindow;
+  timeoutMs: number;
+}): Promise<
+  | { status: "ok"; snapshot: LinuxWindowAppStateSnapshot }
+  | { status: "identity_mismatch" }
+  | { status: "unavailable" }
+> {
+  let response: unknown;
+  try {
+    response = await (options.runtime.exchange ?? exchangeLinuxSkyCua)(
+      options.socketPath,
+      {
+        type: "get_app_state_for_window",
+        target: {
+          window_id: options.window.nativeWindowId,
+          pid: options.window.pid,
+          ...(options.window.rawAppId ? { app_id: options.window.rawAppId } : {}),
+        },
+        capture_screen: "never",
+      },
+      options.timeoutMs,
+    );
+  } catch {
+    return { status: "unavailable" };
+  }
+
+  if (
+    !response ||
+    typeof response !== "object" ||
+    (response as { type?: unknown }).type !== "get_app_state_for_window"
+  ) {
+    return { status: "unavailable" };
+  }
+  const rawSnapshot = (response as { snapshot?: unknown }).snapshot;
+  if (!rawSnapshot || typeof rawSnapshot !== "object") {
+    return { status: "unavailable" };
+  }
+  const record = rawSnapshot as {
+    focused_app?: unknown;
+    browser_url?: unknown;
+    elements?: unknown;
+  };
+  if (!record.focused_app || typeof record.focused_app !== "object") {
+    return { status: "identity_mismatch" };
+  }
+  const focusedApp = record.focused_app as LinuxWindowAppStateSnapshot["focusedApp"];
+  if (!focusedAppMatchesWindow(focusedApp, options.window, { requireAppId: false })) {
+    return { status: "identity_mismatch" };
+  }
+  return {
+    status: "ok",
+    snapshot: {
+      focusedApp,
+      browserUrl: record.browser_url,
+      ...(Array.isArray(record.elements) ? { elements: record.elements } : {}),
+    },
+  };
+}
+
+async function verifyLinuxBrowserWindowPolicy(options: {
+  win: LinuxSkyCuaWindow;
+  deniedPolicy: ParsedLinuxDeniedDomains;
+  socketPath: string;
+  getCapabilities: () => Promise<ReadonlySet<string>>;
+  runtime: LinuxSnapshotRuntime;
+  timeoutMs: number;
+  expectedOriginKey?: string;
+}): Promise<
+  { allowed: true; originKey: string } | { allowed: false; reason: string; message: string }
+> {
+  if (!options.deniedPolicy.active) {
+    return { allowed: true, originKey: "" };
+  }
+  if (!isLinuxBrowserWindow(options.win)) {
+    if (options.expectedOriginKey !== undefined) {
+      return {
+        allowed: false,
+        reason: "origin_changed_during_capture",
+        message:
+          "The active browser window identity changed during capture; discarded fail-closed.",
+      };
+    }
+    return { allowed: true, originKey: "" };
+  }
+  if (options.deniedPolicy.malformed) {
+    return {
+      allowed: false,
+      reason: "unverified_browser_origin",
+      message: "Domain denylist contains a malformed entry; browser declined fail-closed.",
+    };
+  }
+  const capabilities = await options.getCapabilities();
+  if (
+    !capabilities.has(LINUX_WINDOW_STATE_CAPABILITY) ||
+    !capabilities.has(LINUX_BROWSER_URL_CAPABILITY)
+  ) {
+    return {
+      allowed: false,
+      reason: "unverified_browser_origin",
+      message: "Could not verify the active browser domain before capture; declined fail-closed.",
+    };
+  }
+  const state = await queryLinuxWindowAppState({
+    runtime: options.runtime,
+    socketPath: options.socketPath,
+    window: options.win,
+    timeoutMs: options.timeoutMs,
+  });
+  if (state.status !== "ok") {
+    return {
+      allowed: false,
+      reason: "unverified_browser_origin",
+      message: "Could not verify the active browser domain; declined fail-closed.",
+    };
+  }
+  const verdict = evaluateLinuxBrowserUrl(state.snapshot.browserUrl, options.deniedPolicy);
+  if (verdict.status === "denied") {
+    return {
+      allowed: false,
+      reason: "denied_domain",
+      message: `Capture is blocked for domain ${verdict.host}.`,
+    };
+  }
+  if (verdict.status === "unverified") {
+    return {
+      allowed: false,
+      reason: "unverified_browser_origin",
+      message: "Could not verify the active browser domain; declined fail-closed.",
+    };
+  }
+  if (options.expectedOriginKey !== undefined && verdict.originKey !== options.expectedOriginKey) {
+    return {
+      allowed: false,
+      reason: "origin_changed_during_capture",
+      message: "The active browser tab changed during capture; discarded fail-closed.",
+    };
+  }
+  return { allowed: true, originKey: verdict.originKey };
+}
+
 function isOwnOrChromeWindow(
   win: LinuxSkyCuaWindow,
   excludePid?: number,
@@ -914,9 +1352,10 @@ export async function listEligibleLinuxWindows(options: {
   runtime?: LinuxSnapshotRuntime;
 }): Promise<MacWindowListResult> {
   const runtime = options.runtime ?? {};
+  const timeoutMs = options.timeoutMs ?? 5_000;
   let listed: { windows: LinuxSkyCuaWindow[]; socketPath: string } | undefined;
   try {
-    listed = await queryLinuxWindows(runtime, options.timeoutMs ?? 5_000);
+    listed = await queryLinuxWindows(runtime, timeoutMs);
   } catch {
     return {
       status: "unavailable",
@@ -931,17 +1370,35 @@ export async function listEligibleLinuxWindows(options: {
       message: "Start sky-cua to list eligible Linux windows.",
     };
   }
+  const basePolicy = policyWithoutDeniedDomains(options.policy);
+  const deniedPolicy = parseLinuxDeniedDomains(options.policy?.deniedDomains);
+  const getCapabilities = createCapabilityProbe(
+    runtime,
+    listed.socketPath,
+    Math.min(timeoutMs, 3_000),
+  );
   const eligible: MacEligibleWindow[] = [];
   const seen = new Set<string>();
   for (const win of listed.windows) {
     if (eligible.length >= MAX_LISTED_WINDOWS) break;
     const verdict = evaluateLinuxWindowListEligibility(win, {
       excludePid: options.excludePid,
-      policy: options.policy,
+      policy: basePolicy,
     });
     if (!verdict.allowed) continue;
     const key = `${win.pid}:${win.id}`;
     if (seen.has(key)) continue;
+    if (deniedPolicy.active && isLinuxBrowserWindow(win)) {
+      const browserVerdict = await verifyLinuxBrowserWindowPolicy({
+        win,
+        deniedPolicy,
+        socketPath: listed.socketPath,
+        getCapabilities,
+        runtime,
+        timeoutMs: Math.min(timeoutMs, 3_000),
+      });
+      if (!browserVerdict.allowed) continue;
+    }
     seen.add(key);
     eligible.push({
       pid: win.pid,
@@ -1009,9 +1466,17 @@ export async function captureLinuxWindowSnapshot(options: {
     };
   }
 
+  const basePolicy = policyWithoutDeniedDomains(options.policy);
+  const deniedPolicy = parseLinuxDeniedDomains(options.policy?.deniedDomains);
+  const getCapabilities = createCapabilityProbe(
+    runtime,
+    listed.socketPath,
+    Math.min(timeoutMs, 3_000),
+  );
+
   const verdict = evaluateLinuxSnapshotEligibility(target, {
     allowMessaging: options.allowMessaging,
-    policy: options.policy,
+    policy: basePolicy,
   });
   if (!verdict.allowed) {
     return {
@@ -1019,6 +1484,26 @@ export async function captureLinuxWindowSnapshot(options: {
       reason: verdict.reason,
       message: verdict.message,
     };
+  }
+
+  let preBrowserOriginKey: string | undefined;
+  if (deniedPolicy.active && isLinuxBrowserWindow(target)) {
+    const browserVerdict = await verifyLinuxBrowserWindowPolicy({
+      win: target,
+      deniedPolicy,
+      socketPath: listed.socketPath,
+      getCapabilities,
+      runtime,
+      timeoutMs: Math.min(timeoutMs, 3_000),
+    });
+    if (!browserVerdict.allowed) {
+      return {
+        status: "unavailable",
+        reason: browserVerdict.reason,
+        message: browserVerdict.message,
+      };
+    }
+    preBrowserOriginKey = browserVerdict.originKey;
   }
 
   const requestId = `overseer-${randomUUID()}`;
@@ -1109,7 +1594,7 @@ export async function captureLinuxWindowSnapshot(options: {
         message: "Captured window image is invalid.",
       };
     }
-    // Post-capture TOCTOU verification: ensure the same window kept its title and eligibility.
+    // Post-capture TOCTOU verification: ensure the same window kept its title, eligibility, and URL.
     const afterListed = await queryLinuxWindows(runtime, Math.min(timeoutMs, 4_000));
     const after = afterListed?.windows.find(
       (win) =>
@@ -1120,12 +1605,18 @@ export async function captureLinuxWindowSnapshot(options: {
     const afterVerdict = after
       ? evaluateLinuxSnapshotEligibility(after, {
           allowMessaging: options.allowMessaging,
-          policy: options.policy,
+          policy: basePolicy,
         })
       : undefined;
+    const sameCandidates =
+      after !== undefined &&
+      after.candidateBundleIds.length === target.candidateBundleIds.length &&
+      after.candidateBundleIds.every((id, idx) => id === target.candidateBundleIds[idx]);
     if (
       !after ||
       after.title !== target.title ||
+      !sameCandidates ||
+      isLinuxBrowserWindow(after) !== isLinuxBrowserWindow(target) ||
       (hasDeniedTitles && !after.title.trim()) ||
       !afterVerdict?.allowed
     ) {
@@ -1135,6 +1626,25 @@ export async function captureLinuxWindowSnapshot(options: {
         reason: "window_changed",
         message: "The target window changed during capture; snapshot discarded.",
       };
+    }
+    if (deniedPolicy.active && (isLinuxBrowserWindow(target) || isLinuxBrowserWindow(after))) {
+      const postBrowserVerdict = await verifyLinuxBrowserWindowPolicy({
+        win: after,
+        deniedPolicy,
+        socketPath: afterListed?.socketPath ?? listed.socketPath,
+        getCapabilities,
+        runtime,
+        timeoutMs: Math.min(timeoutMs, 3_000),
+        expectedOriginKey: preBrowserOriginKey ?? "",
+      });
+      if (!postBrowserVerdict.allowed) {
+        png.fill(0);
+        return {
+          status: "unavailable",
+          reason: postBrowserVerdict.reason,
+          message: postBrowserVerdict.message,
+        };
+      }
     }
     const rawAx = typeof result.ax_text === "string" ? result.ax_text.trim() : "";
     const axText = rawAx ? rawAx.slice(0, MAX_AX_CHARS) : undefined;
@@ -1192,8 +1702,20 @@ export async function captureLinuxRegionSnapshot(options: {
   const now = runtime.now ?? (() => new Date().toISOString());
 
   const hasDeniedTitles = Boolean(options.policy?.deniedTitles?.some((entry) => entry.trim()));
+  const basePolicy = policyWithoutDeniedDomains(options.policy);
+  const deniedPolicy = parseLinuxDeniedDomains(options.policy?.deniedDomains);
+  const capabilityProbes = new Map<string, () => Promise<ReadonlySet<string>>>();
+  const getCapabilitiesForSocket = (socketPath: string): (() => Promise<ReadonlySet<string>>) => {
+    let probe = capabilityProbes.get(socketPath);
+    if (!probe) {
+      probe = createCapabilityProbe(runtime, socketPath, 3_000);
+      capabilityProbes.set(socketPath, probe);
+    }
+    return probe;
+  };
+  const preBrowserOrigins = new Map<string, string>();
 
-  const checkRegionPolicy = async (rect: MacRegionRect) => {
+  const checkRegionPolicy = async (rect: MacRegionRect, phase: "pre" | "post") => {
     let listed: Awaited<ReturnType<typeof queryLinuxWindows>>;
     try {
       listed = await queryLinuxWindows(runtime, 4_000);
@@ -1208,6 +1730,10 @@ export async function captureLinuxRegionSnapshot(options: {
           "Region capture requires sky-cua to verify overlapping windows against privacy rules on Linux.",
       };
     }
+    if (phase === "pre") {
+      preBrowserOrigins.clear();
+    }
+    const verifiedPostBrowsers = new Set<string>();
     for (const unverified of listed.unverifiedVisible) {
       if (!unverified.bounds || rectsOverlap(rect, unverified.bounds)) {
         return {
@@ -1233,9 +1759,43 @@ export async function captureLinuxRegionSnapshot(options: {
       }
       const verdict = evaluateLinuxSnapshotEligibility(win, {
         allowMessaging: options.allowMessaging,
-        policy: options.policy,
+        policy: basePolicy,
       });
       if (!verdict.allowed) return verdict;
+      if (
+        deniedPolicy.active &&
+        (isLinuxBrowserWindow(win) ||
+          (phase === "post" && preBrowserOrigins.has(win.nativeWindowId)))
+      ) {
+        const browserVerdict = await verifyLinuxBrowserWindowPolicy({
+          win,
+          deniedPolicy,
+          socketPath: listed.socketPath,
+          getCapabilities: getCapabilitiesForSocket(listed.socketPath),
+          runtime,
+          timeoutMs: 3_000,
+          expectedOriginKey:
+            phase === "post" ? (preBrowserOrigins.get(win.nativeWindowId) ?? "") : undefined,
+        });
+        if (!browserVerdict.allowed) return browserVerdict;
+        if (phase === "pre") {
+          preBrowserOrigins.set(win.nativeWindowId, browserVerdict.originKey);
+        } else {
+          verifiedPostBrowsers.add(win.nativeWindowId);
+        }
+      }
+    }
+    if (deniedPolicy.active && phase === "post") {
+      for (const preId of preBrowserOrigins.keys()) {
+        if (!verifiedPostBrowsers.has(preId)) {
+          return {
+            allowed: false as const,
+            reason: "origin_changed_during_capture",
+            message:
+              "An overlapping browser window moved, closed, or changed identity during region capture; discarded fail-closed.",
+          };
+        }
+      }
     }
     return evaluateRegionEligibility(
       rect,
@@ -1249,7 +1809,7 @@ export async function captureLinuxRegionSnapshot(options: {
       {
         excludePid: options.excludePid,
         allowMessaging: options.allowMessaging,
-        policy: options.policy,
+        policy: basePolicy,
       },
     );
   };
@@ -1258,7 +1818,7 @@ export async function captureLinuxRegionSnapshot(options: {
    * Interactive region selectors that do not report the chosen rect (`spectacle -r`,
    * `gnome-screenshot -a`) must fail closed if any visible non-own/non-chrome window is ineligible.
    */
-  const checkAllVisibleWindowsEligible = async () => {
+  const checkAllVisibleWindowsEligible = async (phase: "pre" | "post") => {
     let listed: Awaited<ReturnType<typeof queryLinuxWindows>>;
     try {
       listed = await queryLinuxWindows(runtime, 4_000);
@@ -1273,6 +1833,10 @@ export async function captureLinuxRegionSnapshot(options: {
           "Interactive region capture requires sky-cua to verify visible windows against privacy rules on Linux.",
       };
     }
+    if (phase === "pre") {
+      preBrowserOrigins.clear();
+    }
+    const verifiedPostBrowsers = new Set<string>();
     if (listed.unverifiedVisible.length > 0) {
       return {
         allowed: false as const,
@@ -1293,15 +1857,49 @@ export async function captureLinuxRegionSnapshot(options: {
       }
       const verdict = evaluateLinuxSnapshotEligibility(win, {
         allowMessaging: options.allowMessaging,
-        policy: options.policy,
+        policy: basePolicy,
       });
       if (!verdict.allowed) return verdict;
+      if (
+        deniedPolicy.active &&
+        (isLinuxBrowserWindow(win) ||
+          (phase === "post" && preBrowserOrigins.has(win.nativeWindowId)))
+      ) {
+        const browserVerdict = await verifyLinuxBrowserWindowPolicy({
+          win,
+          deniedPolicy,
+          socketPath: listed.socketPath,
+          getCapabilities: getCapabilitiesForSocket(listed.socketPath),
+          runtime,
+          timeoutMs: 3_000,
+          expectedOriginKey:
+            phase === "post" ? (preBrowserOrigins.get(win.nativeWindowId) ?? "") : undefined,
+        });
+        if (!browserVerdict.allowed) return browserVerdict;
+        if (phase === "pre") {
+          preBrowserOrigins.set(win.nativeWindowId, browserVerdict.originKey);
+        } else {
+          verifiedPostBrowsers.add(win.nativeWindowId);
+        }
+      }
+    }
+    if (deniedPolicy.active && phase === "post") {
+      for (const preId of preBrowserOrigins.keys()) {
+        if (!verifiedPostBrowsers.has(preId)) {
+          return {
+            allowed: false as const,
+            reason: "origin_changed_during_capture",
+            message:
+              "A visible browser window closed, hid, or changed identity during region capture; discarded fail-closed.",
+          };
+        }
+      }
     }
     return { allowed: true as const };
   };
 
   if (options.rect) {
-    const verdict = await checkRegionPolicy(options.rect);
+    const verdict = await checkRegionPolicy(options.rect, "pre");
     if (!verdict.allowed) {
       return {
         status: "unavailable",
@@ -1456,7 +2054,7 @@ export async function captureLinuxRegionSnapshot(options: {
       }
 
       if (overlaySelection !== undefined) {
-        const verdict = await checkRegionPolicy(overlaySelection);
+        const verdict = await checkRegionPolicy(overlaySelection, "pre");
         if (!verdict.allowed) {
           return {
             status: "unavailable",
@@ -1480,7 +2078,7 @@ export async function captureLinuxRegionSnapshot(options: {
         let cancelled = false;
 
         const runOpaqueRegionTool = async (command: string, args: string[]) => {
-          const preVerdict = await checkAllVisibleWindowsEligible();
+          const preVerdict = await checkAllVisibleWindowsEligible("pre");
           if (!preVerdict.allowed) {
             return { blocked: preVerdict } as const;
           }
@@ -1530,7 +2128,7 @@ export async function captureLinuxRegionSnapshot(options: {
             if (!rect) {
               cancelled = true;
             } else {
-              const verdict = await checkRegionPolicy(rect);
+              const verdict = await checkRegionPolicy(rect, "pre");
               if (!verdict.allowed) {
                 return {
                   status: "unavailable",
@@ -1605,8 +2203,8 @@ export async function captureLinuxRegionSnapshot(options: {
 
     const postVerdict =
       capturedRect && !usedOpaqueRegionSelector
-        ? await checkRegionPolicy(capturedRect)
-        : await checkAllVisibleWindowsEligible();
+        ? await checkRegionPolicy(capturedRect, "post")
+        : await checkAllVisibleWindowsEligible("post");
     if (!postVerdict.allowed) {
       png.fill(0);
       return {
@@ -1779,9 +2377,12 @@ export async function readLinuxSelectedText(
     };
   }
 
+  const basePolicy = policyWithoutDeniedDomains(options.policy);
+  const deniedPolicy = parseLinuxDeniedDomains(options.policy?.deniedDomains);
+
   const preVerdict = evaluateLinuxSnapshotEligibility(before, {
     allowMessaging: false,
-    policy: options.policy,
+    policy: basePolicy,
   });
   if (!preVerdict.allowed) {
     return {
@@ -1791,83 +2392,140 @@ export async function readLinuxSelectedText(
     };
   }
 
+  const getCapabilities = createCapabilityProbe(runtime, socketPath, Math.min(timeoutMs, 2_000));
+  const isBrowser = isLinuxBrowserWindow(before);
+  if (deniedPolicy.active && isBrowser && deniedPolicy.malformed) {
+    return {
+      status: "unavailable",
+      reason: "unverified_browser_origin",
+      message: "Domain denylist contains a malformed entry; browser declined fail-closed.",
+    };
+  }
+
+  const capabilities = await getCapabilities();
+  const useWindowState = capabilities.has(LINUX_WINDOW_STATE_CAPABILITY);
+  if (
+    deniedPolicy.active &&
+    isBrowser &&
+    (!useWindowState || !capabilities.has(LINUX_BROWSER_URL_CAPABILITY))
+  ) {
+    return {
+      status: "unavailable",
+      reason: "unverified_browser_origin",
+      message: "Could not verify the active browser domain before capture; declined fail-closed.",
+    };
+  }
+
   // Read window-bound AT-SPI text selection through sky-cua (`capture_screen: "never"`).
-  // PRIMARY selection is off by default and only read when explicitly opted in for allowlisted GPU
-  // terminals after AT-SPI returns empty and window identity + policy are verified before & after.
-  let stateResponse: unknown;
-  try {
-    stateResponse = await (runtime.exchange ?? exchangeLinuxSkyCua)(
+  // Prefer exact-window `get_app_state_for_window` when `linux.window_state.v1` is advertised;
+  // fall back to `get_app_state` on legacy daemons. PRIMARY selection is off by default and only
+  // read when explicitly opted in for allowlisted GPU terminals after AT-SPI returns empty and
+  // window identity + policy are verified before & after.
+  let elements: unknown[] | undefined;
+  let browserUrl: unknown;
+  if (useWindowState) {
+    const windowState = await queryLinuxWindowAppState({
+      runtime,
       socketPath,
-      { type: "get_app_state", capture_screen: "never" },
-      Math.min(timeoutMs, 3_000),
-    );
-  } catch {
-    return {
-      status: "unavailable",
-      reason: "selection_unavailable",
-      message: "Could not read highlighted text from the focused window.",
-    };
-  }
-
-  const snapshot =
-    stateResponse &&
-    typeof stateResponse === "object" &&
-    (stateResponse as { type?: unknown }).type === "get_app_state" &&
-    (stateResponse as { snapshot?: unknown }).snapshot &&
-    typeof (stateResponse as { snapshot?: unknown }).snapshot === "object"
-      ? ((stateResponse as { snapshot: Record<string, unknown> }).snapshot as {
-          focused_app?: {
-            pid?: unknown;
-            app_id?: unknown;
-            name?: unknown;
-            window_handle?: unknown;
-            window_title?: unknown;
+      window: before,
+      timeoutMs: Math.min(timeoutMs, 3_000),
+    });
+    if (windowState.status === "identity_mismatch") {
+      return {
+        status: "unavailable",
+        reason: "window_changed_during_capture",
+        message: "The focused window changed while reading selection; discarded fail-closed.",
+      };
+    }
+    if (windowState.status !== "ok") {
+      return deniedPolicy.active && isBrowser
+        ? {
+            status: "unavailable",
+            reason: "unverified_browser_origin",
+            message: "Could not verify the active browser domain; declined fail-closed.",
+          }
+        : {
+            status: "unavailable",
+            reason: "selection_unavailable",
+            message: "Could not read highlighted text from the focused window.",
           };
-          elements?: unknown;
-        })
-      : undefined;
-  const focusedApp = snapshot?.focused_app;
-  if (!snapshot || !focusedApp || !Array.isArray(snapshot.elements)) {
+    }
+    elements = windowState.snapshot.elements;
+    browserUrl = windowState.snapshot.browserUrl;
+  } else {
+    let stateResponse: unknown;
+    try {
+      stateResponse = await (runtime.exchange ?? exchangeLinuxSkyCua)(
+        socketPath,
+        { type: "get_app_state", capture_screen: "never" },
+        Math.min(timeoutMs, 3_000),
+      );
+    } catch {
+      return {
+        status: "unavailable",
+        reason: "selection_unavailable",
+        message: "Could not read highlighted text from the focused window.",
+      };
+    }
+
+    const snapshot =
+      stateResponse &&
+      typeof stateResponse === "object" &&
+      (stateResponse as { type?: unknown }).type === "get_app_state" &&
+      (stateResponse as { snapshot?: unknown }).snapshot &&
+      typeof (stateResponse as { snapshot?: unknown }).snapshot === "object"
+        ? ((stateResponse as { snapshot: Record<string, unknown> }).snapshot as {
+            focused_app?: LinuxWindowAppStateSnapshot["focusedApp"];
+            elements?: unknown;
+          })
+        : undefined;
+    const focusedApp = snapshot?.focused_app;
+    if (!snapshot || !focusedApp || !Array.isArray(snapshot.elements)) {
+      return {
+        status: "unavailable",
+        reason: "selection_unavailable",
+        message: "Could not read highlighted text from the focused window.",
+      };
+    }
+    if (!focusedAppMatchesWindow(focusedApp, before, { requireAppId: true })) {
+      return {
+        status: "unavailable",
+        reason: "window_changed_during_capture",
+        message: "The focused window changed while reading selection; discarded fail-closed.",
+      };
+    }
+    elements = snapshot.elements;
+  }
+
+  let preBrowserOriginKey: string | undefined;
+  if (deniedPolicy.active && isBrowser) {
+    const browserVerdict = evaluateLinuxBrowserUrl(browserUrl, deniedPolicy);
+    if (browserVerdict.status === "denied") {
+      return {
+        status: "unavailable",
+        reason: "denied_domain",
+        message: `Reading selection is blocked for domain ${browserVerdict.host}.`,
+      };
+    }
+    if (browserVerdict.status === "unverified") {
+      return {
+        status: "unavailable",
+        reason: "unverified_browser_origin",
+        message: "Could not verify the active browser domain; declined fail-closed.",
+      };
+    }
+    preBrowserOriginKey = browserVerdict.originKey;
+  }
+
+  if (!elements) {
     return {
       status: "unavailable",
       reason: "selection_unavailable",
       message: "Could not read highlighted text from the focused window.",
     };
   }
-  // Require an exact compositor window handle match so get_app_state is bound to the checked window.
-  const handleMatches =
-    typeof focusedApp.window_handle === "string" &&
-    focusedApp.window_handle === before.nativeWindowId;
-  const titleMatches =
-    focusedApp.window_title === undefined ||
-    focusedApp.window_title === null ||
-    (typeof focusedApp.window_title === "string" &&
-      cleanText(focusedApp.window_title, 200) === before.title);
-  const resolvedAppId = resolveLinuxDesktopAppId(
-    typeof focusedApp.app_id === "string" ? focusedApp.app_id : undefined,
-    typeof focusedApp.name === "string" ? focusedApp.name : undefined,
-    typeof focusedApp.window_handle === "string" ? focusedApp.window_handle : before.nativeWindowId,
-  );
-  const appMatches =
-    resolvedAppId === before.bundleId ||
-    focusedApp.app_id === before.bundleId ||
-    (before.rawAppId !== undefined && focusedApp.app_id === before.rawAppId) ||
-    (typeof focusedApp.app_id === "string" &&
-      before.candidateBundleIds.some(
-        (candidate) =>
-          candidate.toLowerCase() ===
-          (normalizeDesktopAppId(focusedApp.app_id as string)?.toLowerCase() ?? ""),
-      )) ||
-    focusedApp.app_id === before.nativeWindowId;
-  if (focusedApp.pid !== before.pid || !handleMatches || !titleMatches || !appMatches) {
-    return {
-      status: "unavailable",
-      reason: "window_changed_during_capture",
-      message: "The focused window changed while reading selection; discarded fail-closed.",
-    };
-  }
 
-  const extracted = extractSelectionFromAtspiElements(snapshot.elements);
+  const extracted = extractSelectionFromAtspiElements(elements);
   if (extracted.status === "protected") {
     return {
       status: "unavailable",
@@ -1915,14 +2573,20 @@ export async function readLinuxSelectedText(
   const afterVerdict = after
     ? evaluateLinuxSnapshotEligibility(after, {
         allowMessaging: false,
-        policy: options.policy,
+        policy: basePolicy,
       })
     : undefined;
+  const sameCandidates =
+    after !== undefined &&
+    after.candidateBundleIds.length === before.candidateBundleIds.length &&
+    after.candidateBundleIds.every((id, idx) => id === before.candidateBundleIds[idx]);
   if (
     !after ||
     after.pid !== before.pid ||
     after.nativeWindowId !== before.nativeWindowId ||
     after.bundleId !== before.bundleId ||
+    !sameCandidates ||
+    isLinuxBrowserWindow(after) !== isBrowser ||
     after.title !== before.title ||
     !afterVerdict?.allowed
   ) {
@@ -1931,6 +2595,24 @@ export async function readLinuxSelectedText(
       reason: "window_changed_during_capture",
       message: "The focused window changed while reading selection; discarded fail-closed.",
     };
+  }
+  if (deniedPolicy.active && (isBrowser || isLinuxBrowserWindow(after))) {
+    const postBrowserVerdict = await verifyLinuxBrowserWindowPolicy({
+      win: after,
+      deniedPolicy,
+      socketPath: afterQuery?.socketPath ?? socketPath,
+      getCapabilities,
+      runtime,
+      timeoutMs: Math.min(timeoutMs, 2_000),
+      expectedOriginKey: preBrowserOriginKey ?? "",
+    });
+    if (!postBrowserVerdict.allowed) {
+      return {
+        status: "unavailable",
+        reason: postBrowserVerdict.reason,
+        message: postBrowserVerdict.message,
+      };
+    }
   }
 
   return {
