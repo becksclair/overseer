@@ -8,6 +8,7 @@ import static org.junit.Assert.assertTrue;
 
 import com.google.mlkit.vision.face.FaceDetector;
 import java.lang.reflect.Proxy;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
@@ -492,5 +493,34 @@ public final class OwnerFaceIdentityDetectorTest {
             assertEquals(1, sanitized.getInt("ownerFaceIndex"));
             assertFalse(sanitized.has("ownerBox"));
         }
+    }
+
+    @Test
+    public void evaluateAndAlignCapsCrowdedFramesAtMaxWireFaceCount() throws Exception {
+        int width = 320;
+        int height = 240;
+        byte[] nv21 = new byte[width * height + (width * height) / 2];
+        List<OwnerFaceIdentityDetector.DetectedFaceInput> crowded = new ArrayList<>();
+        for (int i = 0; i < 40; i++) {
+            double size = 12.0 + i * 2.0;
+            crowded.add(new OwnerFaceIdentityDetector.DetectedFaceInput(
+                10.0, 10.0, 10.0 + size, 10.0 + size,
+                null, null, null, null, null
+            ));
+        }
+
+        OwnerFaceIdentityDetector.IdentityHintResult result =
+            OwnerFaceIdentityDetector.evaluateAndAlignNv21(crowded, nv21, width, height, 0, 900L);
+        assertNotNull(result);
+        assertEquals(OwnerFaceIdentityDetector.MAX_WIRE_FACE_COUNT, result.faceCount());
+        assertEquals(OwnerFaceIdentityDetector.MAX_WIRE_FACE_COUNT, result.boxes().size());
+        assertEquals(OwnerFaceIdentityDetector.MAX_WIRE_FACE_COUNT, result.cropsRgb112().size());
+
+        // Capped native result passes LiveCameraPlugin wire sanitizer cleanly.
+        JSONObject sanitized = LiveCameraPlugin.sanitizeIdentityHintWirePayload(
+            new JSONObject().put("faceCount", result.faceCount()).put("atMs", result.atMs())
+        );
+        assertNotNull(sanitized);
+        assertEquals(32, sanitized.getInt("faceCount"));
     }
 }

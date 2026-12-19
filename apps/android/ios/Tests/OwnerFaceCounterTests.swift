@@ -468,6 +468,40 @@ private func testWireIdentityHintPrivacyAllowlist() {
     ]) == nil,
     "rejects Double(Int64.max) without trapping"
   )
+
+  // Crowded frames (>32 faces) are capped largest-first at maxWireFaceCount so wire sanitizer accepts them.
+  var crowdedBoxes: [OwnerFaceCounter.NormalizedBox] = []
+  var crowdedFaces: [(box: OwnerFaceCounter.NormalizedBox, keypoints: [OwnerFaceCounter.Point2])] = []
+  for i in 0..<40 {
+    let size = 0.05 + Double(i) * 0.005
+    let box = OwnerFaceCounter.NormalizedBox(xMin: 0.01, yMin: 0.01, xMax: 0.01 + size, yMax: 0.01 + size)
+    crowdedBoxes.append(box)
+    crowdedFaces.append((
+      box: box,
+      keypoints: [
+        OwnerFaceCounter.Point2(x: 38.0, y: 51.0),
+        OwnerFaceCounter.Point2(x: 73.0, y: 51.0),
+        OwnerFaceCounter.Point2(x: 56.0, y: 71.0),
+        OwnerFaceCounter.Point2(x: 41.0, y: 92.0),
+        OwnerFaceCounter.Point2(x: 70.0, y: 92.0),
+      ]
+    ))
+  }
+  let crowdedEval = OwnerFaceCounter.evaluate(boxes: crowdedBoxes, atMs: 900)
+  check(crowdedEval?.faceCount == OwnerFaceCounter.maxWireFaceCount, "evaluate caps crowded frames at 32")
+  check(crowdedEval?.boxes.count == OwnerFaceCounter.maxWireFaceCount, "evaluate keeps 32 largest boxes")
+  let crowdedAligned = OwnerFaceCounter.buildAlignedIdentityHint(
+    faces: crowdedFaces,
+    atMs: 900,
+    warp: { _ in Data(repeating: 1, count: 112 * 112 * 3) }
+  )
+  check(crowdedAligned?.faceCount == OwnerFaceCounter.maxWireFaceCount, "buildAlignedIdentityHint caps crowded frames at 32")
+  check(crowdedAligned?.cropsRgb112.count == OwnerFaceCounter.maxWireFaceCount, "buildAlignedIdentityHint aligns 32 largest crops")
+  let sanitizedCrowded = OwnerFaceCounter.sanitizeIdentityHintWirePayload([
+    "faceCount": crowdedAligned?.faceCount ?? 0,
+    "atMs": crowdedAligned?.atMs ?? 0,
+  ])
+  check(sanitizedCrowded?["faceCount"] as? Int == 32, "capped crowded frame passes wire sanitizer")
 }
 
 @main

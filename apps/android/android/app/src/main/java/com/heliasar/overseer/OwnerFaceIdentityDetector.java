@@ -30,6 +30,7 @@ final class OwnerFaceIdentityDetector {
     static final int FACE_CROP_SIZE = 112;
     static final int FACE_CROP_PIXELS = FACE_CROP_SIZE * FACE_CROP_SIZE;
     static final int FACE_CROP_RGB_BYTES = FACE_CROP_PIXELS * 3;
+    static final int MAX_WIRE_FACE_COUNT = 32;
     private static final long DETECT_TIMEOUT_MS = 2_000L;
 
     /** Standard ArcFace/SFace 112x112 five-point template (viewer-left eye first). */
@@ -272,9 +273,12 @@ final class OwnerFaceIdentityDetector {
         int expectedMinLength = rawWidth * rawHeight + (rawWidth * rawHeight) / 2;
         if (nv21.length < expectedMinLength) return null;
 
-        List<NormalizedBox> sortedBoxes = new ArrayList<>(valid.size());
-        List<String> crops = new ArrayList<>(valid.size());
-        for (ValidFace entry : valid) {
+        List<ValidFace> capped = valid.size() > MAX_WIRE_FACE_COUNT
+            ? valid.subList(0, MAX_WIRE_FACE_COUNT)
+            : valid;
+        List<NormalizedBox> sortedBoxes = new ArrayList<>(capped.size());
+        List<String> crops = new ArrayList<>(capped.size());
+        for (ValidFace entry : capped) {
             sortedBoxes.add(entry.box);
             String encodedCrop = "";
             try {

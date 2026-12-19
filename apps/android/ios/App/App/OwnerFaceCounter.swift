@@ -142,7 +142,8 @@ public enum OwnerFaceCounter {
   public static func evaluate(boxes: [NormalizedBox], atMs: Int64) -> IdentityHint? {
     let valid = clampAndSortBoxes(boxes)
     guard valid.count >= 2 else { return nil }
-    return IdentityHint(faceCount: valid.count, boxes: valid, atMs: max(Int64(0), atMs))
+    let capped = Array(valid.prefix(maxWireFaceCount))
+    return IdentityHint(faceCount: capped.count, boxes: capped, atMs: max(Int64(0), atMs))
   }
 
   /// Allowlists and validates the coarse daemon identity-hint wire payload, natively stripping
@@ -236,13 +237,14 @@ public enum OwnerFaceCounter {
       if lhs.box.xMin != rhs.box.xMin { return lhs.box.xMin < rhs.box.xMin }
       return lhs.box.yMin < rhs.box.yMin
     }
+    let capped = Array(sorted.prefix(maxWireFaceCount))
 
     var sortedBoxes: [NormalizedBox] = []
     var crops: [String] = []
-    sortedBoxes.reserveCapacity(sorted.count)
-    crops.reserveCapacity(sorted.count)
+    sortedBoxes.reserveCapacity(capped.count)
+    crops.reserveCapacity(capped.count)
 
-    for entry in sorted {
+    for entry in capped {
       sortedBoxes.append(entry.box)
       if let affine = computeSimilarityTransform112(keypoints: entry.keypoints),
         let cropData = warp(affine)
