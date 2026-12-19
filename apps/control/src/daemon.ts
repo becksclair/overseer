@@ -24,6 +24,7 @@ import {
   createWatchTriage,
   OPENAI_LIVE_MODEL,
   OpenAiLiveGateway,
+  resolveLiveAudioControlFlags,
 } from "@overseer/provider-openai";
 import projectPackage from "../../../package.json";
 import { Ledger } from "./ledger.ts";
@@ -1049,6 +1050,7 @@ async function startDaemon(
     );
   const openAiRealtime = new OpenAiLiveGateway({
     apiKey: openAiApiKey,
+    audioControlFlags: resolveLiveAudioControlFlags(process.env),
     async onFunctionCall(call) {
       if (!voice) throw new Error("Operator runtime is not ready");
       await voice.handleOpenAiFunctionCall(call);
