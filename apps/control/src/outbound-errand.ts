@@ -2165,6 +2165,7 @@ export class OutboundErrandOrchestrator {
     live?: { isCurrent: () => boolean; pendingTurns: () => Promise<unknown> | undefined },
   ): OperatorToolBinding {
     const boundCallback = this.#inboundCallbacksBySessionId.get(phoneSessionId);
+    const statusOnly = this.#activeByPhoneSessionId.get(phoneSessionId)?.checkStatusFirst;
     return {
       get tools() {
         return binding.tools;
@@ -2173,6 +2174,8 @@ export class OutboundErrandOrchestrator {
         if (name !== paCalendarCreateEventToolName) {
           return binding.invoke(name, args, call);
         }
+        if (statusOnly || this.#activeByPhoneSessionId.get(phoneSessionId)?.checkStatusFirst)
+          return { kind: "denied", reason: "A status inquiry cannot create a calendar event." };
         const inbound = this.#inboundCallbacksBySessionId.get(phoneSessionId);
         let errandId: string | undefined;
         let calendarStillAuthorized: (() => boolean) | undefined;
@@ -3836,6 +3839,14 @@ export class OutboundErrandOrchestrator {
       };
     }
 
+    if (activeErrand.checkStatusFirst) {
+      return {
+        delivered: false,
+        status: "recorded",
+        channel: "none",
+        note: "Status inquiry only. Decline any proposal to create or change a commitment. Do not claim owner approval.",
+      };
+    }
     if (activeErrand.escalationCount >= MAX_ESCALATIONS_PER_ERRAND) {
       note("outbound_errand.escalation_capped", {
         sessionId: escalation.sessionId,

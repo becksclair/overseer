@@ -1901,6 +1901,7 @@ describe("production escalation decision cards after call disconnect", () => {
         goal: "Book a table for two",
         venueName: "Restaurante Sol",
         phoneNumber: KEBAB_NUMBER,
+        policy: { maxBudgetEur: 70 },
       });
       orchestrator.claimPendingOutboundCall({
         phoneSessionId: "phone-yes-proceed",
@@ -1946,6 +1947,29 @@ describe("production escalation decision cards after call disconnect", () => {
       if (statusOnly) {
         expect(followup!.checkStatusFirst).toBeTrue();
         expect(followup!.brief.renderedPrompt).toContain("COMPRUEBA EL ESTADO PRIMERO");
+        const sessionId = "status-inquiry";
+        expect(
+          orchestrator.claimPendingOutboundCall({
+            phoneSessionId: sessionId,
+            dialedNumber: KEBAB_NUMBER,
+            callDirection: "outbound",
+          }),
+        ).toBeDefined();
+        const result = await orchestrator.handleOwnerEscalation(
+          makeEscalation({ sessionId, summary: "Total quote is 55 €.", question: "Approve 55 €?" }),
+        );
+        expect(result).toMatchObject({ delivered: false, channel: "none", status: "recorded" });
+        expect(result.note).toContain("Decline");
+        expect(orchestrator.store.getPendingDecisionCardForErrand(dialed.errandId)).toBeUndefined();
+        const binding = orchestrator.wrapPhoneCalendarBinding(sessionId, {
+          tools: [],
+          invoke: async () => {
+            throw new Error("calendar must not run");
+          },
+        });
+        expect(
+          await binding.invoke("pa_calendar_create_event", {}, { toolCallId: "status-only" }),
+        ).toMatchObject({ kind: "denied" });
       } else expect(followup!.brief.renderedPrompt).toContain("Yes, proceed");
     },
   );
