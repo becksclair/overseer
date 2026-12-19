@@ -769,7 +769,9 @@ public enum OwnerFaceCounter {
   }
 
   private static func isBooleanValue(_ value: Any) -> Bool {
-    if value is Bool { return true }
+    // Check exact Swift Bool type before NSNumber bridging (SE-0170): `value is Bool` returns
+    // `true` for bridged `NSNumber(0)` and `NSNumber(1)` from Capacitor/JSONSerialization.
+    if type(of: value) == Bool.self { return true }
     #if canImport(CoreFoundation) && (os(iOS) || os(macOS) || os(tvOS) || os(watchOS))
     if let number = value as? NSNumber {
       return CFGetTypeID(number) == CFBooleanGetTypeID()
@@ -808,7 +810,9 @@ public enum OwnerFaceCounter {
     guard let value, !(value is NSNull), !isBooleanValue(value) else { return nil }
     if let i64 = value as? Int64 { return i64 >= 0 ? i64 : nil }
     if let i = value as? Int { return i >= 0 ? Int64(i) : nil }
-    if let d = parseFiniteDouble(value), d >= 0.0, d <= Double(Int64.max) {
+    // `Double(Int64.max)` rounds up to 2^63 in IEEE-754 binary64, so require strict `<`
+    // to prevent `Int64(d)` from trapping at runtime on `d == Double(Int64.max)`.
+    if let d = parseFiniteDouble(value), d >= 0.0, d < Double(Int64.max) {
       return Int64(d)
     }
     return nil

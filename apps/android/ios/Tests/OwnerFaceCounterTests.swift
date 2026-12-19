@@ -383,6 +383,91 @@ private func testWireIdentityHintPrivacyAllowlist() {
     check(res?["ownerFaceIndex"] as? Int == 1, "malformed ownerBox[\(idx)] preserves ownerFaceIndex")
     check(res?["ownerBox"] == nil, "malformed ownerBox[\(idx)] omitted")
   }
+
+  // Real JSONSerialization/NSNumber bridging (Capacitor WKScriptMessage path):
+  // numeric 0 and 1 MUST NOT be mistaken for booleans, while true/false MUST be rejected.
+  let jsonPayload = """
+  {
+    "faceCount": 2,
+    "atMs": 0,
+    "ownerFaceIndex": 0,
+    "ownerBox": { "xMin": 0.0, "yMin": 0.0, "xMax": 1.0, "yMax": 1.0 },
+    "cropsRgb112": ["strip-me"]
+  }
+  """
+  let parsedZero = (try? JSONSerialization.jsonObject(with: Data(jsonPayload.utf8))) as? [String: Any]
+  check(parsedZero != nil, "JSONSerialization parsed zero-edge payload")
+  let sanitizedZero = OwnerFaceCounter.sanitizeIdentityHintWirePayload(parsedZero ?? [:])
+  check(sanitizedZero != nil, "bridged NSNumber(0) atMs/ownerFaceIndex accepted")
+  check((sanitizedZero?["atMs"] as? NSNumber)?.int64Value == 0, "bridged atMs=0 preserved")
+  check(sanitizedZero?["ownerFaceIndex"] as? Int == 0, "bridged ownerFaceIndex=0 preserved")
+  check(sanitizedZero?["cropsRgb112"] == nil, "bridged cropsRgb112 stripped")
+  let zeroBox = sanitizedZero?["ownerBox"] as? [String: Double]
+  checkClose(zeroBox?["xMin"], 0.0, "bridged ownerBox.xMin=0.0 preserved")
+  checkClose(zeroBox?["yMin"], 0.0, "bridged ownerBox.yMin=0.0 preserved")
+  checkClose(zeroBox?["xMax"], 1.0, "bridged ownerBox.xMax=1.0 preserved")
+  checkClose(zeroBox?["yMax"], 1.0, "bridged ownerBox.yMax=1.0 preserved")
+
+  let jsonOnePayload = """
+  {
+    "faceCount": 2,
+    "atMs": 1,
+    "ownerFaceIndex": 1,
+    "ownerBox": { "xMin": 0.0, "yMin": 0.25, "xMax": 0.5, "yMax": 1.0 }
+  }
+  """
+  let parsedOne = (try? JSONSerialization.jsonObject(with: Data(jsonOnePayload.utf8))) as? [String: Any]
+  let sanitizedOne = OwnerFaceCounter.sanitizeIdentityHintWirePayload(parsedOne ?? [:])
+  check(sanitizedOne != nil, "bridged NSNumber(1) atMs/ownerFaceIndex accepted")
+  check((sanitizedOne?["atMs"] as? NSNumber)?.int64Value == 1, "bridged atMs=1 preserved")
+  check(sanitizedOne?["ownerFaceIndex"] as? Int == 1, "bridged ownerFaceIndex=1 preserved")
+  check((sanitizedOne?["ownerBox"] as? [String: Double]) != nil, "bridged ownerBox with 0/1 preserved")
+
+  let jsonBoolPayload = """
+  { "faceCount": true, "atMs": 100 }
+  """
+  let parsedBoolFaceCount =
+    (try? JSONSerialization.jsonObject(with: Data(jsonBoolPayload.utf8))) as? [String: Any]
+  check(
+    OwnerFaceCounter.sanitizeIdentityHintWirePayload(parsedBoolFaceCount ?? [:]) == nil,
+    "JSON boolean faceCount=true rejected"
+  )
+
+  let jsonBoolAtMsPayload = """
+  { "faceCount": 2, "atMs": false }
+  """
+  let parsedBoolAtMs =
+    (try? JSONSerialization.jsonObject(with: Data(jsonBoolAtMsPayload.utf8))) as? [String: Any]
+  check(
+    OwnerFaceCounter.sanitizeIdentityHintWirePayload(parsedBoolAtMs ?? [:]) == nil,
+    "JSON boolean atMs=false rejected"
+  )
+
+  let jsonBoolOwnerIndexPayload = """
+  {
+    "faceCount": 2,
+    "atMs": 50,
+    "ownerFaceIndex": true,
+    "ownerBox": { "xMin": false, "yMin": 0.1, "xMax": 0.5, "yMax": 0.6 }
+  }
+  """
+  let parsedBoolOwnerIndex =
+    (try? JSONSerialization.jsonObject(with: Data(jsonBoolOwnerIndexPayload.utf8))) as? [String: Any]
+  let sanitizedBoolOwnerIndex = OwnerFaceCounter.sanitizeIdentityHintWirePayload(
+    parsedBoolOwnerIndex ?? [:]
+  )
+  check(sanitizedBoolOwnerIndex != nil, "JSON boolean optional fields do not drop valid base hint")
+  check(sanitizedBoolOwnerIndex?["ownerFaceIndex"] == nil, "JSON boolean ownerFaceIndex=true stripped")
+  check(sanitizedBoolOwnerIndex?["ownerBox"] == nil, "JSON boolean ownerBox.xMin=false stripped")
+
+  // Double(Int64.max) rounds up to 2^63 and must return nil without trapping.
+  check(
+    OwnerFaceCounter.sanitizeIdentityHintWirePayload([
+      "faceCount": 2,
+      "atMs": Double(Int64.max),
+    ]) == nil,
+    "rejects Double(Int64.max) without trapping"
+  )
 }
 
 @main
