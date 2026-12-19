@@ -894,4 +894,160 @@ describe("OpenAiLiveGateway.attachInstantConnectCall", () => {
       gateway.closeAll();
     }
   });
+
+  test("fails closed on partial deferredPersonaInstructions send failure and preserves clean-startup capture when allowCleanStartupCapture is true", async () => {
+    const token = "ovw_0123456789abcdef0123456789abcdef";
+    const ordinaryTurns: Array<{
+      providerSessionId: string;
+      userStartMs?: number;
+      assistantStartMs?: number;
+    }> = [];
+    let failSecondInstructionSend = false;
+    const socketsBySession = new Map<string, FakeSidebandSocket[]>();
+
+    const gateway = new OpenAiLiveGateway({
+      apiKey: "test-key",
+      timing: {
+        bindingVerifyMs: 120,
+        userTurnGapMs: 15,
+        delegatedTurnGapMs: 15,
+        assistantTurnGapMs: 15,
+        missedDelegationMs: 15,
+      },
+      classify: async () => "none",
+      onFunctionCall() {},
+      onTurn() {},
+      socketFactory: async (url) => {
+        const sessionId = url.split("/sessions/")[1]?.split("/attach")[0] ?? "unknown";
+        const socket = new FakeSidebandSocket("open");
+        const origSend = socket.send.bind(socket);
+        let instrSendCount = 0;
+        socket.send = (data: string) => {
+          const parsed = JSON.parse(data) as { type?: string };
+          if (parsed.type === "session.instructions.append") {
+            instrSendCount += 1;
+            if (failSecondInstructionSend && instrSendCount === 2) {
+              throw new Error("simulated socket write error");
+            }
+          }
+          origSend(data);
+        };
+        const list = socketsBySession.get(sessionId) ?? [];
+        list.push(socket);
+        socketsBySession.set(sessionId, list);
+        setTimeout(() => {
+          if (socket.closed) return;
+          socket.emit("message", {
+            data: JSON.stringify({
+              type: "session.started",
+              session: {
+                id: sessionId,
+                instructions: `Generic warm stub\n\n${formatInstantConnectBindingMarker(token)}`,
+              },
+            }),
+          });
+        }, 0);
+        return socket;
+      },
+    });
+
+    try {
+      // P1 #1: Partial persona send failure MUST throw (never return ok: true or send thinking)
+      // and MUST close the verified bound provider session cleanly for direct fallback.
+      failSecondInstructionSend = true;
+      const longPersona = `${"You are Kate, sharp and grounded. ".repeat(65)}END_OF_PERSONA`;
+      let partialErr: unknown;
+      try {
+        await gateway.attachInstantConnectCall({
+          voiceSessionId: "voice-partial-persona",
+          providerSessionId: "sess_partial_persona",
+          expectedBindingToken: token,
+          deferredPersonaInstructions: longPersona,
+          persona: basePersona,
+          warmedBriefing: "",
+          currentBriefing: { sections: { "Active tasks": "- [active] Should not send" } },
+          briefingDeltaOptions: { header: "Fresh session context:" },
+        });
+      } catch (err) {
+        partialErr = err;
+      }
+      expect(partialErr).toBeInstanceOf(Error);
+      expect(String(partialErr)).toContain("deferred persona instructions");
+      const partialSocket = socketsBySession.get("sess_partial_persona")!.at(-1)!;
+      expect(partialSocket.sent.some((e) => e.type === "session.thinking.append")).toBe(false);
+      expect(partialSocket.sent.some((e) => e.type === "session.close")).toBe(true);
+      expect(partialSocket.closed).toBe(true);
+      expect(
+        gateway.isCallActive({
+          voiceSessionId: "voice-partial-persona",
+          providerSessionId: "sess_partial_persona",
+        }),
+      ).toBe(false);
+
+      // P1 #2: Clean startup (`allowCleanStartupCapture: true`, no private briefing delta) with
+      // deferredPersonaInstructions MUST NOT taint OrdinaryDialogueTracker!
+      failSecondInstructionSend = false;
+      const cleanResult = await gateway.attachInstantConnectCall({
+        voiceSessionId: "voice-clean-capture",
+        providerSessionId: "sess_clean_capture",
+        expectedBindingToken: token,
+        allowCleanStartupCapture: true,
+        deferredPersonaInstructions: "You are Kate. Keep replies crisp.",
+        persona: basePersona,
+        warmedBriefing: "",
+        currentBriefing: "",
+        onOrdinaryDialogue(turn) {
+          ordinaryTurns.push({
+            providerSessionId: turn.providerSessionId,
+            userStartMs: turn.userStartMs,
+            assistantStartMs: turn.assistantStartMs,
+          });
+        },
+      });
+      expect(cleanResult.personaInstructionsSent).toBe(1);
+      expect(cleanResult.briefingDeltaSent).toBe(0);
+
+      const cleanSocket = socketsBySession.get("sess_clean_capture")!.at(-1)!;
+      cleanSocket.emit("message", {
+        data: JSON.stringify({
+          type: "session.input_transcript.delta",
+          event_id: "ev_u1",
+          delta: "Hey Kate",
+          start_ms: 100,
+          end_ms: 300,
+        }),
+      });
+      await Bun.sleep(40);
+      cleanSocket.emit("message", {
+        data: JSON.stringify({
+          type: "session.output_transcript.delta",
+          event_id: "ev_a1",
+          delta: "Hey Bex, what's up?",
+          start_ms: 350,
+          end_ms: 700,
+        }),
+      });
+      await Bun.sleep(40);
+      cleanSocket.emit("message", {
+        data: JSON.stringify({
+          type: "session.input_transcript.delta",
+          event_id: "ev_u2",
+          delta: "Cool.",
+          start_ms: 900,
+          end_ms: 1050,
+        }),
+      });
+      await Bun.sleep(40);
+      gateway.closeCall("voice-clean-capture");
+      expect(ordinaryTurns).toEqual([
+        {
+          providerSessionId: "sess_clean_capture",
+          userStartMs: 100,
+          assistantStartMs: 350,
+        },
+      ]);
+    } finally {
+      gateway.closeAll();
+    }
+  });
 });

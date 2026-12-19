@@ -1186,21 +1186,38 @@ export function computeBriefingDelta(
           } else if (lines.length > 0 && packedChunks.length < maxEventsCap) {
             const newestLine = lines[lines.length - 1]!;
             const prefix = appendBlock(assembled, `${section.key}:\n`);
-            const remainingBudgetChars = maxEventsCap * maxCharsPerEvent - prefix.length;
-            if (remainingBudgetChars > 16) {
-              let tailSlice = newestLine.slice(-remainingBudgetChars).trim();
+            const maxTry = Math.min(
+              newestLine.length,
+              (maxEventsCap - packedChunks.length + 1) * maxCharsPerEvent,
+            );
+            let tailLo = 1;
+            let tailHi = maxTry;
+            let bestTailText: string | undefined;
+            let bestTailChunks: string[] | undefined;
+            while (tailLo <= tailHi) {
+              const mid = Math.floor((tailLo + tailHi) / 2);
+              let tailSlice = newestLine.slice(-mid).trim();
               if (tailSlice.length > 0) {
                 const firstCodeUnit = tailSlice.charCodeAt(0);
                 if (firstCodeUnit >= 0xdc00 && firstCodeUnit <= 0xdfff) {
                   tailSlice = tailSlice.slice(1);
                 }
               }
-              const tailCandidate = `${prefix}${tailSlice}`;
+              const tailCandidate = tailSlice.length > 0 ? `${prefix}${tailSlice}` : prefix;
               const tailChunks = chunkTextForAppend(tailCandidate, maxCharsPerEvent);
               if (tailChunks.length <= maxEventsCap) {
-                assembled = tailCandidate;
-                packedChunks = tailChunks;
+                if (tailSlice.length > 0) {
+                  bestTailText = tailCandidate;
+                  bestTailChunks = tailChunks;
+                }
+                tailLo = mid + 1;
+              } else {
+                tailHi = mid - 1;
               }
+            }
+            if (bestTailText !== undefined && bestTailChunks !== undefined) {
+              assembled = bestTailText;
+              packedChunks = bestTailChunks;
             }
           }
           break;

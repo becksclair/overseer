@@ -647,6 +647,32 @@ describe("OpenAiInstantConnectClient", () => {
     expect(joined3).toContain("Task #0");
     expect(joined3).toContain("LATEST_CANARY");
     expect(joined3).not.toContain("Background dossier fact #44");
+
+    // P2 #3: single long newest dialogue line after multiple newline-split task chunks under tight maxEvents
+    // MUST binary-search its tail slice into the remaining chunk instead of dropping Recent dialogue completely.
+    const fiveTaskChunks = Array.from(
+      { length: 20 },
+      (_, i) => `- [active] Task chunk item #${i}: ${"x".repeat(290)}`,
+    ).join("\n");
+    const singleLongDialogueLine = `${"conversation filler ".repeat(115)}LATEST_CANARY`;
+    const result6 = computeBriefingDelta(
+      "",
+      {
+        sections: {
+          "Active tasks": fiveTaskChunks,
+          "Recent dialogue": singleLongDialogueLine,
+        },
+      },
+      {
+        header: "Fresh session context:",
+        maxEvents: 6,
+        eventIdFactory: (i) => `tail_${i}`,
+      },
+    );
+    expect(result6.events.length).toBeLessThanOrEqual(6);
+    expect(result6.truncated).toBe(true);
+    const joined6 = result6.events.map((e) => e.content).join("\n");
+    expect(joined6).toContain("LATEST_CANARY");
   });
 
   test("validates, formats, verifies, and redacts 128-bit Instant Connect ticket binding tokens (Finding 3)", () => {

@@ -1445,6 +1445,7 @@ export class OpenAiLiveGateway {
     const abort = new AbortController();
     const verifyMs = Math.min(2_000, this.timing.bindingVerifyMs);
     const timeout = setTimeout(() => abort.abort(new Error("binding verify timeout")), verifyMs);
+    timeout.unref?.();
     let settled = false;
     let nonStartedCount = 0;
     const outcome = Promise.withResolvers<boolean>();
@@ -2281,23 +2282,40 @@ export class OpenAiLiveGateway {
       });
 
       // 1. Deliver private persona instructions FIRST via `session.instructions.append`
-      //    (never embedded in idle pre-warmed tickets).
+      //    (never embedded in idle pre-warmed tickets). Any partial or failed delivery fails
+      //    activation cleanly so the caller falls back to a direct call with the full persona
+      //    instead of answering with the generic warm stub.
       let personaInstructionsSent = 0;
       const deferredPersona = input.deferredPersonaInstructions?.trim();
-      if (deferredPersona && !call.closed && call.connected && call.socket) {
+      if (deferredPersona) {
+        if (call.closed || !call.connected || !call.socket) {
+          throw new Error(
+            "OpenAI Instant Connect sideband closed before persona instructions were delivered",
+          );
+        }
         const personaChunks = splitText(deferredPersona, MAX_APPEND_CHARS);
+        const preserveCleanStartup = input.allowCleanStartupCapture === true;
         for (let index = 0; index < personaChunks.length; index += 1) {
           const chunk = personaChunks[index]!;
-          if (call.closed || !call.connected || this.calls.get(input.voiceSessionId) !== call) {
-            (call.pendingInstructions ??= []).push(...personaChunks.slice(index));
-            break;
+          if (
+            call.closed ||
+            !call.connected ||
+            this.calls.get(input.voiceSessionId) !== call ||
+            !this.append(
+              call,
+              "instructions",
+              undefined,
+              chunk,
+              false,
+              undefined,
+              preserveCleanStartup,
+            )
+          ) {
+            throw new Error(
+              `OpenAI Instant Connect failed to deliver deferred persona instructions (${personaInstructionsSent}/${personaChunks.length} chunks sent)`,
+            );
           }
-          if (this.append(call, "instructions", undefined, chunk)) {
-            personaInstructionsSent += 1;
-          } else {
-            (call.pendingInstructions ??= []).push(...personaChunks.slice(index));
-            break;
-          }
+          personaInstructionsSent += 1;
         }
       }
 
