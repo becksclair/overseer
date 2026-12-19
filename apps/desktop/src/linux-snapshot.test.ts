@@ -3241,6 +3241,22 @@ describe("Linux browser URL policy (linux.browser_url.v1 + linux.window_state.v1
     }
     expect(parseLinuxDeniedDomains(["..bank.example.."]).malformed).toBe(true);
     expect(parseLinuxDeniedDomains(["bank%20.example"]).malformed).toBe(true);
+
+    // IPv4-mapped IPv6 addresses canonicalize to their embedded IPv4 address symmetrically.
+    const ipv4Policy = parseLinuxDeniedDomains(["127.0.0.1", "::ffff:192.168.0.1"]);
+    expect(ipv4Policy.malformed).toBe(false);
+    expect(evaluateLinuxBrowserUrl("http://[::ffff:127.0.0.1]/secret", ipv4Policy)).toEqual({
+      status: "denied",
+      host: "127.0.0.1",
+    });
+    expect(evaluateLinuxBrowserUrl("http://[::ffff:7f00:1]/secret", ipv4Policy)).toEqual({
+      status: "denied",
+      host: "127.0.0.1",
+    });
+    expect(evaluateLinuxBrowserUrl("http://192.168.0.1/admin", ipv4Policy)).toEqual({
+      status: "denied",
+      host: "192.168.0.1",
+    });
   });
 
   test("region capture rejects newly-overlapping browser mid-capture even when post-capture URL is allowed (S1)", async () => {

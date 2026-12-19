@@ -854,6 +854,23 @@ export type LinuxBrowserUrlVerdict =
   | { status: "unverified" };
 
 const CANONICAL_DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u;
+const IPV4_MAPPED_IPV6_HEX_RE = /^\[::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})\]$/i;
+const IPV4_MAPPED_IPV6_QUAD_RE = /^\[::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})\]$/i;
+
+function normalizeLinuxParsedHost(hostname: string): string {
+  const lower = hostname.trim().toLowerCase().replace(/\.$/u, "");
+  const hexMatch = IPV4_MAPPED_IPV6_HEX_RE.exec(lower);
+  if (hexMatch) {
+    const hi = Number.parseInt(hexMatch[1]!, 16);
+    const lo = Number.parseInt(hexMatch[2]!, 16);
+    return `${(hi >>> 8) & 0xff}.${hi & 0xff}.${(lo >>> 8) & 0xff}.${lo & 0xff}`;
+  }
+  const quadMatch = IPV4_MAPPED_IPV6_QUAD_RE.exec(lower);
+  if (quadMatch) {
+    return quadMatch[1]!;
+  }
+  return lower;
+}
 
 function isValidCanonicalDnsHost(host: string): boolean {
   if (!host || host.length > 253) return false;
@@ -896,7 +913,7 @@ function canonicalizeDeniedDomain(entry: string): string | undefined {
   ) {
     return undefined;
   }
-  const host = parsed.hostname.toLowerCase().replace(/\.+$/u, "");
+  const host = normalizeLinuxParsedHost(parsed.hostname);
   if (!host) return undefined;
   if (host.startsWith("[") && host.endsWith("]")) return host;
   return isValidCanonicalDnsHost(host) ? host : undefined;
@@ -942,7 +959,7 @@ export function evaluateLinuxBrowserUrl(
   }
 
   if (parsed.protocol === "http:" || parsed.protocol === "https:") {
-    const host = parsed.hostname.toLowerCase().replace(/\.$/u, "");
+    const host = normalizeLinuxParsedHost(parsed.hostname);
     if (!host) return { status: "unverified" };
     const isBracketedIpv6 = host.startsWith("[") && host.endsWith("]");
     if (!isBracketedIpv6 && !isValidCanonicalDnsHost(host)) {
@@ -959,7 +976,7 @@ export function evaluateLinuxBrowserUrl(
     if (!lower.startsWith("file://")) {
       return { status: "unverified" };
     }
-    const fileHost = parsed.hostname.toLowerCase().replace(/\.$/u, "");
+    const fileHost = normalizeLinuxParsedHost(parsed.hostname);
     if (fileHost === "" || fileHost === "localhost") {
       const isSafeLocalFile =
         (lower.startsWith("file:///") || /^file:\/\/localhost\//i.test(trimmed)) &&
