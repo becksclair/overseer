@@ -1155,33 +1155,33 @@ function isProtectedAtspiElement(element: LinuxAtspiElement, text?: LinuxAtspiTe
 function extractSelectionFromAtspiElements(
   elements: unknown[],
 ): { status: "ok"; text: string } | { status: "protected" } | { status: "empty" } {
-  const ordered: LinuxAtspiElement[] = [];
-  const unfocused: LinuxAtspiElement[] = [];
+  const focusedElements: LinuxAtspiElement[] = [];
   for (const raw of elements) {
     if (!raw || typeof raw !== "object") continue;
     const element = raw as LinuxAtspiElement;
     const flags = Array.isArray(element.state_flags)
       ? element.state_flags.filter((f): f is string => typeof f === "string")
       : [];
-    const focused = flags.some((flag) => flag.toLowerCase() === "focused");
-    if (focused) ordered.push(element);
-    else unfocused.push(element);
+    if (flags.some((flag) => flag.toLowerCase() === "focused")) {
+      focusedElements.push(element);
+    }
   }
-  // Fail closed if the focused element is a protected/password field.
-  for (const element of ordered) {
+  // Fail closed if any focused element is a protected/password field.
+  for (const element of focusedElements) {
     const text =
       element.text && typeof element.text === "object"
         ? (element.text as LinuxAtspiText)
         : undefined;
     if (isProtectedAtspiElement(element, text)) return { status: "protected" };
   }
-  const candidates = [...ordered, ...unfocused];
-  for (const element of candidates) {
+  // Only read selections from focused elements so unfocused sibling windows of the same process
+  // cannot leak highlighted text across window-title policies.
+  for (const element of focusedElements) {
     const text =
       element.text && typeof element.text === "object"
         ? (element.text as LinuxAtspiText)
         : undefined;
-    if (!text || isProtectedAtspiElement(element, text)) continue;
+    if (!text) continue;
     if (typeof text.content !== "string" || !Array.isArray(text.selections)) continue;
     const chars = Array.from(text.content);
     const pieces: string[] = [];
@@ -1295,6 +1295,7 @@ export async function readLinuxSelectedText(options: {
             app_id?: unknown;
             name?: unknown;
             window_handle?: unknown;
+            window_title?: unknown;
           };
           elements?: unknown;
         })
@@ -1307,10 +1308,15 @@ export async function readLinuxSelectedText(options: {
       message: "Could not read highlighted text from the focused window.",
     };
   }
+  // Require an exact compositor window handle match so get_app_state is bound to the checked window.
   const handleMatches =
-    focusedApp.window_handle === undefined ||
-    focusedApp.window_handle === null ||
+    typeof focusedApp.window_handle === "string" &&
     focusedApp.window_handle === before.nativeWindowId;
+  const titleMatches =
+    focusedApp.window_title === undefined ||
+    focusedApp.window_title === null ||
+    (typeof focusedApp.window_title === "string" &&
+      cleanText(focusedApp.window_title, 200) === before.title);
   const resolvedAppId = resolveLinuxDesktopAppId(
     typeof focusedApp.app_id === "string" ? focusedApp.app_id : undefined,
     typeof focusedApp.name === "string" ? focusedApp.name : undefined,
@@ -1327,7 +1333,7 @@ export async function readLinuxSelectedText(options: {
           (normalizeDesktopAppId(focusedApp.app_id as string)?.toLowerCase() ?? ""),
       )) ||
     focusedApp.app_id === before.nativeWindowId;
-  if (focusedApp.pid !== before.pid || !handleMatches || !appMatches) {
+  if (focusedApp.pid !== before.pid || !handleMatches || !titleMatches || !appMatches) {
     return {
       status: "unavailable",
       reason: "window_changed_during_capture",

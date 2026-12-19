@@ -980,33 +980,46 @@ describe("readLinuxSelectedText", () => {
       });
     }
 
-    // Mismatched focused_app inside get_app_state (e.g. window switched between focused_window and get_app_state).
-    nextFocused = [focusedResponse(original), focusedResponse(original)];
-    appStateReply = {
-      type: "get_app_state",
-      snapshot: {
-        focused_app: { pid: 9999, app_id: "1password", name: "1Password", window_handle: "0x999" },
-        elements: [
-          {
-            role: "text",
-            state_flags: ["focused"],
-            text: {
-              content: "secret",
-              content_suppressed: false,
-              selections: [{ start_offset: 0, end_offset: 6 }],
-            },
-          },
-        ],
+    // Mismatched or missing window_handle / window_title inside get_app_state must fail closed.
+    for (const badFocusedApp of [
+      { pid: 9999, app_id: "1password", name: "1Password", window_handle: "0x999" },
+      { pid: 410, app_id: "org.kde.kate.desktop", name: "kate" },
+      { pid: 410, app_id: "org.kde.kate.desktop", name: "kate", window_handle: null },
+      {
+        pid: 410,
+        app_id: "org.kde.kate.desktop",
+        name: "kate",
+        window_handle: "0x310",
+        window_title: "secrets.txt",
       },
-    };
-    const mismatched = await readLinuxSelectedText({
-      excludePid: 999,
-      runtime: { resolveSocket: () => stub.socketPath },
-    });
-    expect(mismatched).toMatchObject({
-      status: "unavailable",
-      reason: "window_changed_during_capture",
-    });
+    ]) {
+      nextFocused = [focusedResponse(original), focusedResponse(original)];
+      appStateReply = {
+        type: "get_app_state",
+        snapshot: {
+          focused_app: badFocusedApp,
+          elements: [
+            {
+              role: "text",
+              state_flags: ["focused"],
+              text: {
+                content: "secret",
+                content_suppressed: false,
+                selections: [{ start_offset: 0, end_offset: 6 }],
+              },
+            },
+          ],
+        },
+      };
+      const mismatched = await readLinuxSelectedText({
+        excludePid: 999,
+        runtime: { resolveSocket: () => stub.socketPath },
+      });
+      expect(mismatched).toMatchObject({
+        status: "unavailable",
+        reason: "window_changed_during_capture",
+      });
+    }
   });
 
   test("reads window-bound AT-SPI selection via sky-cua without touching the clipboard and refuses protected fields", async () => {
@@ -1091,6 +1104,24 @@ describe("readLinuxSelectedText", () => {
       runtime: { resolveSocket: () => stub.socketPath },
     });
     expect(protectedRes).toMatchObject({ status: "unavailable", reason: "protected_field" });
+
+    // Selection on an unfocused element (e.g. another window of the same process) must be ignored.
+    elements = [
+      {
+        role: "text",
+        state_flags: ["enabled", "visible"],
+        text: {
+          content: "sibling window secret",
+          content_suppressed: false,
+          selections: [{ start_offset: 0, end_offset: 21 }],
+        },
+      },
+    ];
+    const unfocusedRes = await readLinuxSelectedText({
+      excludePid: 999,
+      runtime: { resolveSocket: () => stub.socketPath },
+    });
+    expect(unfocusedRes).toMatchObject({ status: "unavailable", reason: "no_selection" });
   });
 
   test("blocks Chromium, Firefox Developer Edition, and Zen Browser fail-closed when deniedDomains is set", async () => {
