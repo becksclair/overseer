@@ -2585,7 +2585,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const connection = currentVoice(sessionId);
     const epoch = analysisCoordinator?.epoch(sessionId);
     if (!connection || !turnLedger || epoch === undefined) return;
-    const { connectionEpoch, ownerEventId } = connection;
+    const { connectionEpoch } = connection;
+    const ownerEventId = latestSessionOwnerEventId(ledger.database, sessionId);
+    if (!ownerEventId) return;
     return createAnalysisReplay({
       ...hooks,
       sessionId,
@@ -7607,7 +7609,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           analysisCoordinator?.isActive(sessionId);
         if (!analysisCoordinator || !ownsEpoch())
           return { ok: false, reason: "No active analysis session." };
-        return analysisCompanion.runAction(request, () => {
+        return analysisCompanion.runAction(request, async (isCurrent) => {
           if (!ownsEpoch()) return { ok: false, reason: "Analysis session changed." };
           const pad = analysisCoordinator.scratchpad;
           if (action.kind === "pin" || action.kind === "discard") {
@@ -7617,7 +7619,19 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 : pad.discard(sessionId, { findingId: action.findingId });
             return result.ok ? { ok: true } : { ok: false, reason: result.reason };
           }
-          return { ok: false, reason: "No replay provider available." };
+          const replay = bindAnalysisReplay(sessionId, {
+            isCurrent: () => isCurrent() && !!ownsEpoch(),
+            publish: analysisCompanion.simulationPublisher(
+              sessionId,
+              connectionEpoch,
+              analysisEpoch,
+            ),
+          });
+          if (!replay || !turnId) return { ok: false, reason: "No current turn to replay." };
+          const result = await replay(turnId, action);
+          if (!result.ok) return result;
+          refreshCompanion(sessionId, analysisEpoch);
+          return { ok: true };
         });
       },
       selectAnalysisCompanion: async ({
@@ -10476,6 +10490,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       });
 
       const selection = analysisCompanion.getSelection(sessionId);
+      const publishSimulation =
+        selection &&
+        analysisCompanion.simulationPublisher(sessionId, selection.connectionEpoch, analysisEpoch);
+      let simulationPublished = false;
       let snapshotPluginInventoryCaptured = false;
       const buildSessionBinding = () => buildAnalysisReplayBinding(sessionId, connection);
       const getSessionState = () =>
@@ -10501,6 +10519,15 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           locale: sessionLocale(sessionId),
           turnLedger,
           contextLedger,
+          simulate: bindAnalysisReplay(sessionId, {
+            selectedTurnId: () => (selection?.selectionExpired ? null : selection?.selectedTurnId),
+            isCurrent: () =>
+              !selection ||
+              analysisCompanion.getSelection(sessionId)?.revision === selection.revision,
+            publish: (result) => {
+              if (publishSimulation?.(result)) simulationPublished = true;
+            },
+          }),
           companion: selection
             ? {
                 selectedTurnId: selection.selectedTurnId,
@@ -10614,6 +10641,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           note: "ask_threw",
         });
         throw error;
+      } finally {
+        if (simulationPublished) refreshCompanion(sessionId, analysisEpoch);
       }
     },
     /** Attach a per-call PhoneTrustGate to a voice session so routing, scrubbing, and sandboxing enforce its state. */

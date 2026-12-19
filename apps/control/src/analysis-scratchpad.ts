@@ -164,7 +164,7 @@ export class AnalysisScratchpad {
     const prefix = `turn:${sessionId}:`;
     if (
       input.turnId != null &&
-      (input.turnId.length > 256 ||
+      (input.turnId.length > 576 ||
         !input.turnId.startsWith(prefix) ||
         !/^[1-9]\d*$/u.test(input.turnId.slice(prefix.length)))
     )

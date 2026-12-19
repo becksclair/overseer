@@ -281,7 +281,10 @@ test.each(["exit", "forget", "reconnect"])(
       });
     mode("enter", true);
     const ask = () =>
-      runtime.handleAnalysisQuestion({ ...call, text: "Compare the intent and gate." });
+      runtime.handleAnalysisQuestion({
+        ...call,
+        text: "Compare the intent and gate for: What does the word branch mean?",
+      });
     expect(await ask()).toBe("Done.");
     expect(results).toMatchObject([
       {
@@ -301,14 +304,90 @@ test.each(["exit", "forget", "reconnect"])(
 
     const pending = ask();
     await started.promise;
-    if (change === "reconnect") ledger.resumeSessionConnection(sessionId, "openai", "desktop");
-    else {
+    const frames: Record<string, any>[] = [];
+    const resumed = new WebSocket(`ws://127.0.0.1:${runtime.port}/v1/control`, {
+      headers: { "x-client-id": "desktop-replay-next" },
+    } as never);
+    closers.unshift(async () => resumed.close());
+    const waitFrame = async (predicate: (msg: Record<string, any>) => boolean) => {
+      for (let i = 0; i < 200; i++) {
+        const frame = frames.findLast(predicate);
+        if (frame) return frame;
+        await Bun.sleep(5);
+      }
+      throw new Error(
+        "Missing frame: " + JSON.stringify(frames.map((m) => [m.type, m.ok, m.reason, m.revision])),
+      );
+    };
+    resumed.addEventListener("message", ({ data }) => frames.push(JSON.parse(String(data))));
+    if (change === "reconnect") {
+      await new Promise((resolve) => resumed.addEventListener("open", resolve, { once: true }));
+      resumed.send(
+        JSON.stringify({ type: "resume", sessionId, provider: "openai", owner: "desktop" }),
+      );
+      await waitFrame((m) => m.type === "session" && m.connectionEpoch > connectionEpoch);
+    } else {
       mode(change, false);
       mode("re-enter", true);
     }
     stop.resolve();
     await pending;
     expect(results.slice(2)).toMatchObject([{ ok: false }, { ok: false }]);
+    if (change === "reconnect") {
+      expect(await ask()).toBe("Done.");
+      expect(results.slice(4)).toMatchObject([{ ok: true }, { ok: true }]);
+      const view = await waitFrame(
+        (m) => m.type === "analysis-mode.companion" && m.simulations?.length === 2,
+      );
+      const act = async (frame: Record<string, any>, action: unknown, override = {}) => {
+        const requestId = crypto.randomUUID();
+        const { analysisEpoch, revision, selectedTurnId: turnId } = frame;
+        resumed.send(
+          JSON.stringify({
+            type: "analysis-mode.action",
+            requestId,
+            sessionId,
+            connectionEpoch: frame.connectionEpoch,
+            analysisEpoch,
+            revision,
+            turnId,
+            action,
+            ...override,
+          }),
+        );
+        return await waitFrame(
+          (m) => m.type === "analysis-mode.action.result" && m.requestId === requestId,
+        );
+      };
+      const pin = { kind: "pin", label: "Blue Lantern", summary: "Synthetic private finding" };
+      expect((await act(view, pin, { connectionEpoch })).ok).toBeFalse();
+      expect((await act(view, pin, { analysisEpoch: view.analysisEpoch + 1 })).ok).toBeFalse();
+      expect(await act(view, pin)).toMatchObject({ ok: true });
+      const pinned = await waitFrame((m) => m.pins?.length === 1);
+      expect(pinned.pins[0]).toMatchObject({ turnId: view.selectedTurnId, label: pin.label });
+      expect((await act(view, pin)).ok).toBeFalse();
+      const decisionId = view.simulations[0].decisionId;
+      expect(
+        await act(pinned, { kind: "simulate_policy", decisionId, threshold: 0.75 }),
+      ).toMatchObject({ ok: true });
+      const gate = await waitFrame((m) => m.simulations?.length === 3);
+      expect(gate.simulations[0]).toMatchObject({ originalChoice: "delegate", gatePassed: true });
+      expect(
+        await act(gate, { kind: "replay_decision", decisionId, wording: "Define branch." }),
+      ).toMatchObject({ ok: true });
+      const estimated = await waitFrame((m) => m.simulations?.length === 4);
+      expect(input.at(-1)).toBe("Define branch.");
+      expect(
+        await act(estimated, { kind: "discard", findingId: pinned.pins[0].findingId }),
+      ).toMatchObject({ ok: true });
+      await waitFrame((m) => m.revision > estimated.revision && !m.pins?.length);
+      mode("done", false);
+      const closed = await waitFrame((m) => m.type === "analysis-mode.companion" && !m.active);
+      expect(closed.simulations?.length ?? 0).toBe(0);
+      expect(JSON.stringify(ledger.replay(sessionId, 0))).not.toMatch(
+        /Blue Lantern|Synthetic private finding|Define branch/,
+      );
+    }
     expect(primary.actions).toEqual([]);
     expect(actions).toBe(0);
     expect(JSON.stringify(ledger.replay(sessionId, 0))).not.toContain(

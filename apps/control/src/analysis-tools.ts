@@ -303,7 +303,7 @@ const spatialHistoryArgs = z.strictObject({
   limit: z.number().int().min(1).max(60).optional(),
 });
 const contextArgs = z.strictObject({
-  turnId: z.string().min(1).max(160).optional(),
+  turnId: z.string().min(1).max(576).optional(),
   turnSeq: z.number().int().positive().optional(),
   offsetFromLatest: z.number().int().nonnegative().optional(),
   compareWithNow: z.boolean().optional(),
@@ -334,7 +334,7 @@ const replayArgs = z.strictObject({
   reason: z.string().min(1).max(500),
 });
 const selectAnalysisTurnArgs = z.strictObject({
-  turnId: z.string().min(1).max(128).nullable(),
+  turnId: z.string().min(1).max(576).nullable(),
   view: z.enum(["live", "timeline", "inspector"]).optional(),
 });
 
@@ -438,7 +438,7 @@ const pinFindingTool = {
     label: z.string().trim().min(1),
     summary: z.string().trim().min(1),
     certainty: z.enum(["confirmed", "uncertain"]).optional(),
-    turnId: z.string().min(1).max(256).optional(),
+    turnId: z.string().min(1).max(576).optional(),
     discardRest: z.boolean().optional(),
   }),
   validateRawArguments: true as const,
