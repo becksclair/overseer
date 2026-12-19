@@ -173,4 +173,26 @@ public class SecureCredentialPluginTest {
         assertNull(SecureCredentialPlugin.subscriptionPath("sub with space", ""));
         assertNull(SecureCredentialPlugin.subscriptionPath("a".repeat(129), ""));
     }
+
+    @Test
+    public void validatesInstantConnectIdsRevokePathsAndIfNoneMatchHeaders() {
+        assertTrue(SecureCredentialPlugin.isValidInstantConnectId("tkt_abc-123_XYZ"));
+        assertFalse(SecureCredentialPlugin.isValidInstantConnectId(""));
+        assertFalse(SecureCredentialPlugin.isValidInstantConnectId(null));
+        assertFalse(SecureCredentialPlugin.isValidInstantConnectId("../escape"));
+        assertFalse(SecureCredentialPlugin.isValidInstantConnectId("tkt/sub"));
+        assertFalse(SecureCredentialPlugin.isValidInstantConnectId("a".repeat(257)));
+
+        assertEquals(
+            "/v1/openai/connections/tkt_123",
+            SecureCredentialPlugin.instantConnectRevokePath(" tkt_123 ")
+        );
+        assertNull(SecureCredentialPlugin.instantConnectRevokePath("../secret"));
+        assertNull(SecureCredentialPlugin.instantConnectRevokePath(""));
+
+        assertEquals("\"abc123\"", SecureCredentialPlugin.sanitizeIfNoneMatchHeader(" \"abc123\" "));
+        assertNull(SecureCredentialPlugin.sanitizeIfNoneMatchHeader(""));
+        assertNull(SecureCredentialPlugin.sanitizeIfNoneMatchHeader("etag\r\nX-Injected: 1"));
+        assertNull(SecureCredentialPlugin.sanitizeIfNoneMatchHeader("a".repeat(257)));
+    }
 }

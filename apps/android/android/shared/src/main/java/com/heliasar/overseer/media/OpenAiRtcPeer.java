@@ -10,6 +10,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Consumer;
+import java.util.regex.Pattern;
 import livekit.org.webrtc.AudioSource;
 import livekit.org.webrtc.AudioTrack;
 import livekit.org.webrtc.DataChannel;
@@ -37,7 +38,18 @@ import livekit.org.webrtc.audio.JavaAudioDeviceModule;
 
 /** One native OpenAI media connection. Its owner drives it, and receives events, on the main looper. */
 public abstract class OpenAiRtcPeer implements PeerConnection.Observer, DataChannel.Observer {
-    public record VideoStats(long bytesSent, long framesEncoded, long framesSent, long packetsSent) {}
+    public record VideoStats(
+        long bytesSent,
+        long framesEncoded,
+        long framesSent,
+        long packetsSent,
+        Double fps,
+        String codec
+    ) {}
+
+    private static final Pattern VIDEO_MIME_PATTERN = Pattern.compile(
+        "^[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,20}/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,40}$"
+    );
 
     private static final String TRIALS =
         "WebRTC-ForceDtls13/Enabled/WebRTC-IceHandshakeDtls/Enabled/WebRTC-Sctp-Snap/Enabled/";
@@ -91,6 +103,19 @@ public abstract class OpenAiRtcPeer implements PeerConnection.Observer, DataChan
      */
     protected final void open(JavaAudioDeviceModule audio, boolean sendOnly, boolean input, boolean output,
                               boolean enableVideo, Consumer<String> offered) {
+        open(audio, sendOnly, input, output, enableVideo, false, offered);
+    }
+
+    /**
+     * Takes ownership of the supplied ADM, including on partial setup failure.
+     *
+     * <p>When {@code deferAudioTrack} is {@code true} (idle Instant Connect prewarm), adds the
+     * audio transceiver with no attached {@link AudioTrack} and disables ADM recording/playout so
+     * zero microphone capture, OS audio focus, or speaker output occurs until
+     * {@link #ensureAudioTrackAttached(boolean, boolean)} activates the peer.
+     */
+    protected final void open(JavaAudioDeviceModule audio, boolean sendOnly, boolean input, boolean output,
+                              boolean enableVideo, boolean deferAudioTrack, Consumer<String> offered) {
         devices = audio;
         pendingOffer = offered;
         videoEnabled = enableVideo;
@@ -112,11 +137,17 @@ public abstract class OpenAiRtcPeer implements PeerConnection.Observer, DataChan
         config.enableSctpSnap = true;
         peer = factory.createPeerConnection(config, this);
         if (peer == null) throw new IllegalStateException("Peer creation failed");
-        source = factory.createAudioSource(new MediaConstraints());
-        microphone = factory.createAudioTrack("microphone", source);
-        setAudio(input, output);
-        transceiver = peer.addTransceiver(microphone, new RtpTransceiver.RtpTransceiverInit(sendOnly
-            ? RtpTransceiver.RtpTransceiverDirection.SEND_ONLY : RtpTransceiver.RtpTransceiverDirection.SEND_RECV));
+        RtpTransceiver.RtpTransceiverInit audioInit = new RtpTransceiver.RtpTransceiverInit(sendOnly
+            ? RtpTransceiver.RtpTransceiverDirection.SEND_ONLY : RtpTransceiver.RtpTransceiverDirection.SEND_RECV);
+        if (deferAudioTrack) {
+            setAudio(false, false);
+            transceiver = peer.addTransceiver(MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO, audioInit);
+        } else {
+            source = factory.createAudioSource(new MediaConstraints());
+            microphone = factory.createAudioTrack("microphone", source);
+            setAudio(input, output);
+            transceiver = peer.addTransceiver(microphone, audioInit);
+        }
         if (enableVideo) {
             videoSource = factory.createVideoSource(false);
             videoTrack = factory.createVideoTrack("camera", videoSource);
@@ -141,6 +172,27 @@ public abstract class OpenAiRtcPeer implements PeerConnection.Observer, DataChan
         main.postDelayed(offerTimeout, 10000);
         // libwebrtc creates and sets the offer in one operation while signaling is stable.
         peer.setLocalDescription(new DescriptionObserver(this::finishOffer, "Unable to create native OpenAI offer"));
+    }
+
+    /**
+     * Attaches the local microphone track to a deferred-audio (prewarmed) peer without SDP
+     * renegotiation and applies the requested input/output audio gates.
+     */
+    protected final void ensureAudioTrackAttached(boolean input, boolean output) {
+        if (closed || peer == null || factory == null) return;
+        if (source == null) {
+            source = factory.createAudioSource(new MediaConstraints());
+        }
+        if (microphone == null) {
+            microphone = factory.createAudioTrack("microphone", source);
+        }
+        if (transceiver != null) {
+            RtpSender audioSender = transceiver.getSender();
+            if (audioSender != null && audioSender.track() == null) {
+                audioSender.setTrack(microphone, false);
+            }
+        }
+        setAudio(input, output);
     }
 
     private void preferH264Codec(RtpTransceiver target) {
@@ -174,30 +226,110 @@ public abstract class OpenAiRtcPeer implements PeerConnection.Observer, DataChan
         return ordered;
     }
 
+    public static String normalizeVideoCodec(String raw) {
+        if (raw == null) return null;
+        String trimmed = raw.trim();
+        if (trimmed.length() < 3 || trimmed.length() > 64) return null;
+        return VIDEO_MIME_PATTERN.matcher(trimmed).matches() ? trimmed : null;
+    }
+
+    public static String normalizeTransceiverDirection(RtpTransceiver.RtpTransceiverDirection direction) {
+        if (direction == null) return null;
+        return switch (direction) {
+            case SEND_ONLY -> "sendonly";
+            case SEND_RECV -> "sendrecv";
+            case RECV_ONLY -> "recvonly";
+            case INACTIVE -> "inactive";
+            case STOPPED -> "stopped";
+        };
+    }
+
+    public static Double computeVideoFps(
+        Double reportedFps,
+        long framesSent,
+        long nowMs,
+        long previousFramesSent,
+        long previousAtMs
+    ) {
+        if (reportedFps != null && Double.isFinite(reportedFps) && reportedFps >= 0.0) {
+            return Math.round(reportedFps * 10.0) / 10.0;
+        }
+        if (previousAtMs >= 0L && nowMs > previousAtMs && framesSent >= previousFramesSent) {
+            double computed = ((double) (framesSent - previousFramesSent) * 1000.0) / (double) (nowMs - previousAtMs);
+            if (Double.isFinite(computed) && computed >= 0.0) {
+                return Math.round(computed * 10.0) / 10.0;
+            }
+        }
+        return null;
+    }
+
     public static VideoStats extractVideoStats(RTCStatsReport report) {
         long bytesSent = 0L;
         long framesEncoded = 0L;
         long framesSent = 0L;
         long packetsSent = 0L;
+        double fpsSum = 0.0;
+        boolean hasFps = false;
+        String activeCodec = null;
+        String fallbackCodec = null;
         if (report != null && report.getStatsMap() != null) {
-            for (RTCStats stat : report.getStatsMap().values()) {
+            Map<String, RTCStats> statsMap = report.getStatsMap();
+            for (RTCStats stat : statsMap.values()) {
                 if (stat == null || !"outbound-rtp".equals(stat.getType())) continue;
                 Map<String, Object> fields = stat.getMembers();
                 if (fields == null) continue;
                 if (!"video".equals(fields.get("kind")) && !"video".equals(fields.get("mediaType"))) {
                     continue;
                 }
-                bytesSent += longMember(fields, "bytesSent");
-                framesEncoded += longMember(fields, "framesEncoded");
-                framesSent += longMember(fields, "framesSent");
-                packetsSent += longMember(fields, "packetsSent");
+                long streamBytes = Math.max(0L, longMember(fields, "bytesSent"));
+                long streamEncoded = Math.max(0L, longMember(fields, "framesEncoded"));
+                long streamSent = Math.max(0L, longMember(fields, "framesSent"));
+                long streamPackets = Math.max(0L, longMember(fields, "packetsSent"));
+                bytesSent += streamBytes;
+                framesEncoded += streamEncoded;
+                framesSent += streamSent;
+                packetsSent += streamPackets;
+                Double streamFps = finiteNonNegativeDouble(fields, "framesPerSecond");
+                if (streamFps != null) {
+                    fpsSum += streamFps;
+                    hasFps = true;
+                }
+                if (fields.get("codecId") instanceof String codecId) {
+                    RTCStats codecStat = statsMap.get(codecId);
+                    if (codecStat != null && codecStat.getMembers() != null
+                            && codecStat.getMembers().get("mimeType") instanceof String mime) {
+                        String normalized = normalizeVideoCodec(mime);
+                        if (normalized != null) {
+                            if (fallbackCodec == null) fallbackCodec = normalized;
+                            if (activeCodec == null && (streamBytes > 0L || streamSent > 0L)) {
+                                activeCodec = normalized;
+                            }
+                        }
+                    }
+                }
             }
         }
-        return new VideoStats(bytesSent, framesEncoded, framesSent, packetsSent);
+        Double fps = hasFps && Double.isFinite(fpsSum) && fpsSum >= 0.0
+            ? Math.round(fpsSum * 10.0) / 10.0
+            : null;
+        return new VideoStats(
+            bytesSent,
+            framesEncoded,
+            framesSent,
+            packetsSent,
+            fps,
+            activeCodec != null ? activeCodec : fallbackCodec
+        );
     }
 
     private static long longMember(Map<String, Object> fields, String key) {
         return fields.get(key) instanceof Number value ? value.longValue() : 0L;
+    }
+
+    private static Double finiteNonNegativeDouble(Map<String, Object> fields, String key) {
+        if (!(fields.get(key) instanceof Number value)) return null;
+        double d = value.doubleValue();
+        return Double.isFinite(d) && d >= 0.0 ? d : null;
     }
 
     public final boolean hasVideoTransceiver() {
@@ -298,11 +430,11 @@ public abstract class OpenAiRtcPeer implements PeerConnection.Observer, DataChan
     }
 
     public final void setAudio(boolean input, boolean output) {
-        if (closed || microphone == null) return;
+        if (closed || peer == null || devices == null) return;
         devices.setMicrophoneMute(!input);
         devices.setSpeakerMute(!output);
-        microphone.setEnabled(input);
-        peer.setAudioRecording(input);
+        if (microphone != null) microphone.setEnabled(input);
+        peer.setAudioRecording(input && microphone != null);
         peer.setAudioPlayout(output);
     }
 

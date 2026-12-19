@@ -159,7 +159,7 @@ final class VoicePeer: CAPPlugin, CAPBridgedPlugin, RTCPeerConnectionDelegate,
   let identifier = "VoicePeer"
   let jsName = "NativeOpenAiMedia"
   let pluginMethods = methods([
-    "offer", "answer", "send", "setAudio", "setVideoEnabled", "stats", "close",
+    "offer", "answer", "send", "setAudio", "setVideoEnabled", "activatePrewarmed", "stats", "close",
   ])
   weak var audio: CallAudio?
   private lazy var factory: RTCPeerConnectionFactory = {
@@ -172,6 +172,7 @@ final class VoicePeer: CAPPlugin, CAPBridgedPlugin, RTCPeerConnectionDelegate,
   private var peer: RTCPeerConnection?
   private var channel: RTCDataChannel?
   private var microphone: RTCAudioTrack?
+  private var audioTransceiver: RTCRtpTransceiver?
   private var videoTransceiver: RTCRtpTransceiver?
   private var videoSender: RTCRtpSender?
   private var videoSource: RTCVideoSource?
@@ -179,17 +180,51 @@ final class VoicePeer: CAPPlugin, CAPBridgedPlugin, RTCPeerConnectionDelegate,
   private var videoTrack: RTCVideoTrack?
   private var outputGain: Double = 1.0
   private var outputEnabled = true
+  private var isPrewarmed = false
+  private var videoAnswerAccepted = false
+  private var lastVideoFramesSent: Int64?
+  private var lastVideoStatsAtMs: Double?
   private var id: String?
   private var pending: CAPPluginCall?
   private let constraints = RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil)
 
   @objc func offer(_ call: CAPPluginCall) {
     DispatchQueue.main.async { [self] in
-      guard let next = call.getString("id"), let callId = call.getString("callId"),
-        audio?.id == callId, peer == nil
-      else {
+      let prewarm = call.getBool("prewarm") ?? false
+      let startMuted = prewarm || (call.getBool("startMuted") ?? false)
+      guard let next = call.getString("id"), !next.isEmpty else {
         call.reject("Call unavailable")
         return
+      }
+      if prewarm {
+        guard audio?.id == nil else {
+          call.reject("Call unavailable")
+          return
+        }
+        if peer != nil {
+          if isPrewarmed {
+            shutdown()
+          } else {
+            call.reject("Call unavailable")
+            return
+          }
+        }
+        let rtcAudio = RTCAudioSession.sharedInstance()
+        rtcAudio.useManualAudio = true
+        rtcAudio.isAudioEnabled = false
+      } else {
+        if isPrewarmed && peer != nil {
+          shutdown()
+        }
+        guard let callId = call.getString("callId"), audio?.id == callId, peer == nil else {
+          call.reject("Call unavailable")
+          return
+        }
+        let rtcAudio = RTCAudioSession.sharedInstance()
+        if rtcAudio.useManualAudio {
+          rtcAudio.isAudioEnabled = true
+          rtcAudio.useManualAudio = false
+        }
       }
       let config = RTCConfiguration()
       config.sdpSemantics = .unifiedPlan
@@ -199,31 +234,54 @@ final class VoicePeer: CAPPlugin, CAPBridgedPlugin, RTCPeerConnectionDelegate,
         let connection = factory.peerConnection(
           with: config, constraints: constraints, delegate: self)
       else {
+        if prewarm {
+          let rtcAudio = RTCAudioSession.sharedInstance()
+          rtcAudio.isAudioEnabled = false
+          rtcAudio.useManualAudio = false
+        }
         call.reject("Cannot start voice")
         return
       }
       peer = connection
       id = next
       pending = call
+      isPrewarmed = prewarm
+      videoAnswerAccepted = false
+      lastVideoFramesSent = nil
+      lastVideoStatsAtMs = nil
       if let rawGain = call.getDouble("outputGain"), rawGain.isFinite {
         outputGain = min(4.0, max(0.25, rawGain))
       } else {
         outputGain = 1.0
       }
       outputEnabled = call.getBool("outputEnabled") ?? true
-      let track = factory.audioTrack(withTrackId: "microphone")
-      microphone = track
-      track.isEnabled = call.getBool("inputEnabled") ?? true
+      if startMuted {
+        outputEnabled = false
+      }
       let transceiver = RTCRtpTransceiverInit()
-      transceiver.direction = .sendRecv
+      transceiver.direction = (call.getBool("sendOnly") ?? false) ? .sendOnly : .sendRecv
       let options = RTCDataChannelConfiguration()
       if call.getInt("dcid") == 4 {
         options.isNegotiated = true
         options.channelId = 4
       }
-      guard connection.addTransceiver(with: track, init: transceiver) != nil else {
-        shutdown()
-        return
+      if prewarm {
+        guard let aTransceiver = connection.addTransceiver(of: .audio, init: transceiver) else {
+          shutdown()
+          return
+        }
+        aTransceiver.sender.track = nil
+        audioTransceiver = aTransceiver
+        microphone = nil
+      } else {
+        let track = factory.audioTrack(withTrackId: "microphone")
+        microphone = track
+        track.isEnabled = startMuted ? false : (call.getBool("inputEnabled") ?? true)
+        guard let aTransceiver = connection.addTransceiver(with: track, init: transceiver) else {
+          shutdown()
+          return
+        }
+        audioTransceiver = aTransceiver
       }
       let videoEnabled = call.getBool("videoEnabled") ?? false
       if videoEnabled {
@@ -305,9 +363,14 @@ final class VoicePeer: CAPPlugin, CAPBridgedPlugin, RTCPeerConnectionDelegate,
                 !transceiver.isStopped
                 && transceiver.currentDirection(&direction)
                 && (direction == .sendOnly || direction == .sendRecv)
+              self.videoAnswerAccepted = videoAccepted
               if videoAccepted {
-                let shouldAttach = VoicePeerVideoBridge.shared.markPeerReady(peerId: currentId)
-                self.applyVideoTrackAttachment(shouldAttach)
+                if !self.isPrewarmed {
+                  let shouldAttach = VoicePeerVideoBridge.shared.markPeerReady(peerId: currentId)
+                  self.applyVideoTrackAttachment(shouldAttach)
+                } else {
+                  self.applyVideoTrackAttachment(false)
+                }
               } else {
                 VoicePeerVideoBridge.shared.unregisterPeer(peerId: currentId, owner: self)
                 self.applyVideoTrackAttachment(false)
@@ -335,9 +398,79 @@ final class VoicePeer: CAPPlugin, CAPBridgedPlugin, RTCPeerConnectionDelegate,
     }
   }
 
+  @objc func activatePrewarmed(_ call: CAPPluginCall) {
+    DispatchQueue.main.async { [self] in
+      guard peer != nil, let currentId = id, currentId == call.getString("id") else {
+        call.reject("Call ended")
+        return
+      }
+      let nextInput = call.getBool("inputEnabled") ?? true
+      let nextOutput = call.getBool("outputEnabled") ?? true
+      if !isPrewarmed {
+        microphone?.isEnabled = nextInput
+        outputEnabled = nextOutput
+        applyRemoteOutputAudio()
+        call.resolve()
+        return
+      }
+      guard let callId = call.getString("callId"), audio?.id == callId else {
+        call.reject("Call unavailable")
+        return
+      }
+      promotePrewarmedPeer(peerId: currentId, inputEnabled: nextInput, outputEnabled: nextOutput)
+      call.resolve()
+    }
+  }
+
+  private func promotePrewarmedPeer(peerId: String, inputEnabled: Bool, outputEnabled: Bool) {
+    let track: RTCAudioTrack
+    if let existing = microphone {
+      track = existing
+    } else {
+      let created = factory.audioTrack(withTrackId: "microphone")
+      microphone = created
+      track = created
+    }
+    track.isEnabled = inputEnabled
+    if let sender = audioTransceiver?.sender, sender.track !== track {
+      sender.track = track
+    }
+    self.outputEnabled = outputEnabled
+    isPrewarmed = false
+    let rtcAudio = RTCAudioSession.sharedInstance()
+    rtcAudio.useManualAudio = true
+    rtcAudio.isAudioEnabled = true
+    applyRemoteOutputAudio()
+    if videoAnswerAccepted {
+      let shouldAttach = VoicePeerVideoBridge.shared.markPeerReady(peerId: peerId)
+      applyVideoTrackAttachment(shouldAttach)
+    }
+  }
+
   @objc func setAudio(_ call: CAPPluginCall) {
     DispatchQueue.main.async { [self] in
-      guard let microphone, id == call.getString("id") else {
+      guard peer != nil, let currentId = id, currentId == call.getString("id") else {
+        call.reject("Call ended")
+        return
+      }
+      if isPrewarmed {
+        let nextInput = call.getBool("inputEnabled") ?? true
+        let nextOutput = call.getBool("outputEnabled") ?? true
+        if !nextInput && !nextOutput {
+          outputEnabled = false
+          applyRemoteOutputAudio()
+          call.resolve()
+          return
+        }
+        guard let callId = call.getString("callId"), audio?.id == callId else {
+          call.reject("Call unavailable")
+          return
+        }
+        promotePrewarmedPeer(peerId: currentId, inputEnabled: nextInput, outputEnabled: nextOutput)
+        call.resolve()
+        return
+      }
+      guard let microphone else {
         call.reject("Call ended")
         return
       }
@@ -372,6 +505,29 @@ final class VoicePeer: CAPPlugin, CAPBridgedPlugin, RTCPeerConnectionDelegate,
     }
   }
 
+  private static func sanitizeVideoCodec(_ raw: String?) -> String? {
+    guard let raw else { return nil }
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard trimmed.count >= 3, trimmed.count <= 64,
+      trimmed.range(
+        of: "\\A[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,20}/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,40}\\z",
+        options: .regularExpression
+      ) != nil
+    else { return nil }
+    return trimmed
+  }
+
+  private static func transceiverDirectionName(_ direction: RTCRtpTransceiverDirection) -> String? {
+    switch direction {
+    case .sendOnly: return "sendonly"
+    case .sendRecv: return "sendrecv"
+    case .recvOnly: return "recvonly"
+    case .inactive: return "inactive"
+    case .stopped: return "stopped"
+    @unknown default: return nil
+    }
+  }
+
   @objc func stats(_ call: CAPPluginCall) {
     DispatchQueue.main.async { [self] in
       guard let peer, id == call.getString("id") else {
@@ -384,6 +540,11 @@ final class VoicePeer: CAPPlugin, CAPBridgedPlugin, RTCPeerConnectionDelegate,
         var videoBytesSent: Int64 = 0
         var videoFramesEncoded: Int64 = 0
         var videoFramesSent: Int64 = 0
+        var videoPacketsSent: Int64 = 0
+        var reportedFpsSum = 0.0
+        var hasReportedFps = false
+        var activeCodec: String?
+        var fallbackCodec: String?
         for item in report.statistics.values {
           if let level = item.values["audioLevel"] as? NSNumber {
             if item.type == "media-source" { input = level.doubleValue }
@@ -392,27 +553,104 @@ final class VoicePeer: CAPPlugin, CAPBridgedPlugin, RTCPeerConnectionDelegate,
           if item.type == "outbound-rtp" {
             let kind = (item.values["kind"] as? String) ?? (item.values["mediaType"] as? String)
             if kind == "video" {
-              if let bytes = item.values["bytesSent"] as? NSNumber {
-                videoBytesSent += bytes.int64Value
+              let streamBytes = max(Int64(0), (item.values["bytesSent"] as? NSNumber)?.int64Value ?? 0)
+              let streamEncoded = max(Int64(0), (item.values["framesEncoded"] as? NSNumber)?.int64Value ?? 0)
+              let streamSent = max(Int64(0), (item.values["framesSent"] as? NSNumber)?.int64Value ?? 0)
+              let streamPackets = max(Int64(0), (item.values["packetsSent"] as? NSNumber)?.int64Value ?? 0)
+              videoBytesSent += streamBytes
+              videoFramesEncoded += streamEncoded
+              videoFramesSent += streamSent
+              videoPacketsSent += streamPackets
+              if let rawFps = item.values["framesPerSecond"] as? NSNumber {
+                let value = rawFps.doubleValue
+                if value.isFinite && value >= 0.0 {
+                  reportedFpsSum += value
+                  hasReportedFps = true
+                }
               }
-              if let encoded = item.values["framesEncoded"] as? NSNumber {
-                videoFramesEncoded += encoded.int64Value
-              }
-              if let sent = item.values["framesSent"] as? NSNumber {
-                videoFramesSent += sent.int64Value
+              if let codecId = item.values["codecId"] as? String,
+                let codecStats = report.statistics[codecId],
+                let mime = codecStats.values["mimeType"] as? String,
+                let cleanCodec = Self.sanitizeVideoCodec(mime)
+              {
+                if fallbackCodec == nil { fallbackCodec = cleanCodec }
+                if activeCodec == nil && (streamBytes > 0 || streamSent > 0) {
+                  activeCodec = cleanCodec
+                }
               }
             }
           }
         }
-        call.resolve([
-          "inputLevel": input,
-          "outputLevel": output,
-          "video": [
+        DispatchQueue.main.async {
+          let nowMs = ProcessInfo.processInfo.systemUptime * 1000.0
+          var resolvedFps: Double? =
+            hasReportedFps && reportedFpsSum.isFinite && reportedFpsSum >= 0.0
+            ? (reportedFpsSum * 10.0).rounded() / 10.0
+            : nil
+          if peer === self.peer {
+            if resolvedFps == nil,
+              let prevFrames = self.lastVideoFramesSent,
+              let prevAtMs = self.lastVideoStatsAtMs,
+              nowMs > prevAtMs,
+              videoFramesSent >= prevFrames
+            {
+              let deltaFps = Double(videoFramesSent - prevFrames) * 1000.0 / (nowMs - prevAtMs)
+              if deltaFps.isFinite && deltaFps >= 0.0 {
+                resolvedFps = (deltaFps * 10.0).rounded() / 10.0
+              }
+            }
+            self.lastVideoFramesSent = videoFramesSent
+            self.lastVideoStatsAtMs = nowMs
+          }
+          var currentDirectionName: String?
+          var directionName: String?
+          var videoEnabledFlag = false
+          var videoSendingFlag = false
+          if peer === self.peer {
+            videoEnabledFlag = self.videoTransceiver != nil
+            videoSendingFlag = self.videoSender?.track != nil
+            if let transceiver = self.videoTransceiver {
+              directionName = Self.transceiverDirectionName(transceiver.direction)
+              if transceiver.isStopped {
+                currentDirectionName = "stopped"
+              } else {
+                var currentDir = RTCRtpTransceiverDirection.inactive
+                if transceiver.currentDirection(&currentDir) {
+                  currentDirectionName = Self.transceiverDirectionName(currentDir)
+                }
+              }
+            }
+          }
+          let resolvedCodec = activeCodec ?? fallbackCodec
+          var videoPayload: [String: Any] = [
+            "enabled": videoEnabledFlag,
+            "sending": videoSendingFlag,
             "bytesSent": videoBytesSent,
             "framesEncoded": videoFramesEncoded,
             "framesSent": videoFramesSent,
-          ],
-        ])
+            "packetsSent": videoPacketsSent,
+            "fps": NSNull(),
+            "codec": NSNull(),
+            "currentDirection": NSNull(),
+          ]
+          if let resolvedFps {
+            videoPayload["fps"] = resolvedFps
+          }
+          if let resolvedCodec {
+            videoPayload["codec"] = resolvedCodec
+          }
+          if let currentDirectionName {
+            videoPayload["currentDirection"] = currentDirectionName
+          }
+          if let directionName {
+            videoPayload["direction"] = directionName
+          }
+          call.resolve([
+            "inputLevel": input,
+            "outputLevel": output,
+            "video": videoPayload,
+          ])
+        }
       }
     }
   }
@@ -421,6 +659,12 @@ final class VoicePeer: CAPPlugin, CAPBridgedPlugin, RTCPeerConnectionDelegate,
     DispatchQueue.main.async { [self] in
       if id == call.getString("id") { shutdown() }
       call.resolve()
+    }
+  }
+
+  func closePrewarmedIfIdle() {
+    DispatchQueue.main.async { [self] in
+      if isPrewarmed && peer != nil { shutdown() }
     }
   }
 
@@ -465,6 +709,10 @@ final class VoicePeer: CAPPlugin, CAPBridgedPlugin, RTCPeerConnectionDelegate,
     id = nil
     outputGain = 1.0
     outputEnabled = true
+    isPrewarmed = false
+    videoAnswerAccepted = false
+    lastVideoFramesSent = nil
+    lastVideoStatsAtMs = nil
     VoicePeerVideoBridge.shared.unregisterPeer(peerId: closingId, owner: self)
     videoSender?.track = nil
     videoTrack?.isEnabled = false
@@ -473,6 +721,8 @@ final class VoicePeer: CAPPlugin, CAPBridgedPlugin, RTCPeerConnectionDelegate,
     videoCapturer = nil
     videoSource = nil
     videoTransceiver = nil
+    audioTransceiver?.sender.track = nil
+    audioTransceiver = nil
     microphone?.isEnabled = false
     microphone = nil
     channel?.delegate = nil
@@ -481,6 +731,11 @@ final class VoicePeer: CAPPlugin, CAPBridgedPlugin, RTCPeerConnectionDelegate,
     peer?.delegate = nil
     peer?.close()
     peer = nil
+    let rtcAudio = RTCAudioSession.sharedInstance()
+    if rtcAudio.useManualAudio {
+      rtcAudio.isAudioEnabled = false
+      rtcAudio.useManualAudio = false
+    }
   }
 
   func dataChannelDidChangeState(_ dataChannel: RTCDataChannel) {

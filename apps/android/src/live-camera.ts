@@ -1,5 +1,10 @@
 import { Capacitor, registerPlugin, type PluginListenerHandle } from "@capacitor/core";
-import type { OwnerFaceBox } from "@overseer/camera-vision";
+import {
+  validateOwnerEmbedding,
+  type OwnerEmbedding,
+  type OwnerFaceBox,
+} from "@overseer/camera-vision";
+import type { MobileOwnerIdentityModelAssets } from "./owner-identity-matcher.ts";
 
 export type CameraFacing = "user" | "environment";
 export type LiveCameraAvailability = {
@@ -53,10 +58,291 @@ export type NativeLiveCamera = {
 
 const bridge = registerPlugin<NativeLiveCamera>("LiveCamera");
 
+export type NativeCameraOwnerProfileResponse = {
+  status?: number;
+  enrolled: boolean;
+  profile: OwnerEmbedding | null;
+  revision: string | null;
+  revoked?: boolean;
+};
+
+export type NativeCameraOwnerModelResponse = {
+  status?: number;
+  available?: boolean;
+  notModified?: boolean;
+  base64?: string;
+  etag?: string;
+  modelName?: string;
+  reason?: string;
+  revoked?: boolean;
+};
+
+export type OwnerIdentityInvalidationReason =
+  | "unenrolled"
+  | "revision_changed"
+  | "unauthorized"
+  | "logout";
+
+export interface MobileOwnerIdentitySyncNative {
+  getCameraOwnerProfile?(): Promise<NativeCameraOwnerProfileResponse>;
+  getCameraOwnerModel?(options?: { etag?: string }): Promise<NativeCameraOwnerModelResponse>;
+}
+
+export interface MobileOwnerIdentitySync {
+  /** Refreshes `GET /v1/camera/owner-profile` (no-store) and invalidates caches on removal/revision change/401/403. */
+  refreshOwnerProfile(): Promise<OwnerEmbedding | null>;
+  /** Returns the cached enrolled profile or fetches it on demand; returns `null` when unavailable. */
+  loadOwnerProfile(): Promise<OwnerEmbedding | null>;
+  /** Fetches `GET /v1/camera/owner-model` with `If-None-Match` (`304 Not Modified` reuses cached bytes). */
+  loadEmbedderModel(): Promise<MobileOwnerIdentityModelAssets | null>;
+  /** Clears cached profile, revision, and ONNX model bytes immediately (e.g. logout or revocation). */
+  clearAll(reason?: OwnerIdentityInvalidationReason): void;
+  /** Current cached profile revision (or `null`). */
+  currentRevision(): string | null;
+  /** True when the ONNX model bytes are currently held in memory. */
+  hasCachedModel(): boolean;
+}
+
 function isUnimplementedPluginError(error: unknown): boolean {
+  if (!error || typeof error !== "object") {
+    return typeof error === "string" && /\bunimplemented\b|not implemented/i.test(error);
+  }
+  const code = (error as { code?: unknown }).code;
+  if (typeof code === "string" && code.toUpperCase() === "UNIMPLEMENTED") return true;
+  const message = (error as { message?: unknown }).message;
+  return typeof message === "string" && /\bunimplemented\b|not implemented/i.test(message);
+}
+
+function isUnauthorizedHttpError(error: unknown): boolean {
   if (!error || typeof error !== "object") return false;
   const code = (error as { code?: unknown }).code;
-  return code === "UNIMPLEMENTED";
+  if (code === "HTTP_401" || code === "HTTP_403") return true;
+  const status = (error as { status?: unknown }).status;
+  return status === 401 || status === 403;
+}
+
+/** Decodes a base64 ONNX model payload into raw bytes without logging sensitive data. */
+export function decodeOwnerModelBase64(encoded: string | undefined): Uint8Array | null {
+  if (typeof encoded !== "string" || encoded.length === 0) return null;
+  try {
+    if (typeof atob === "function") {
+      const binary = atob(encoded);
+      if (binary.length === 0) return null;
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i += 1) {
+        bytes[i] = binary.charCodeAt(i) & 0xff;
+      }
+      return bytes;
+    }
+    if (typeof Buffer !== "undefined") {
+      const buf = Buffer.from(encoded, "base64");
+      if (buf.byteLength === 0) return null;
+      return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Authenticated owner-only sync client for `/v1/camera/owner-profile` and `/v1/camera/owner-model`.
+ *
+ * Keeps the enrolled profile and ONNX bytes strictly in transient memory, validates revision changes
+ * and enrollment removals, honors `If-None-Match` / `304 Not Modified`, and immediately purges all
+ * cached state on `401`/`403` revocation or logout.
+ */
+export function createMobileOwnerIdentitySync(options: {
+  native: MobileOwnerIdentitySyncNative;
+  onInvalidated?: (reason: OwnerIdentityInvalidationReason) => void;
+}): MobileOwnerIdentitySync {
+  let profileUnsupported = false;
+  let modelUnsupported = false;
+  let cacheGeneration = 0;
+  let profileFetched = false;
+  let cachedProfile: OwnerEmbedding | null = null;
+  let cachedRevision: string | null = null;
+  let cachedModel:
+    | {
+        bytes: Uint8Array;
+        etag?: string;
+        modelName?: string;
+      }
+    | undefined;
+  let pendingProfile: Promise<OwnerEmbedding | null> | undefined;
+  let pendingModel: Promise<MobileOwnerIdentityModelAssets | null> | undefined;
+
+  const clearCachedProfile = () => {
+    profileFetched = false;
+    cachedProfile = null;
+    cachedRevision = null;
+  };
+
+  const clearCachedModel = () => {
+    cachedModel = undefined;
+  };
+
+  const invalidateUnauthorized = () => {
+    cacheGeneration += 1;
+    clearCachedProfile();
+    clearCachedModel();
+    options.onInvalidated?.("unauthorized");
+  };
+
+  const refreshOwnerProfile = async (): Promise<OwnerEmbedding | null> => {
+    if (profileUnsupported || !options.native.getCameraOwnerProfile) return null;
+    if (pendingProfile) return pendingProfile;
+    const generation = cacheGeneration;
+    let request: Promise<OwnerEmbedding | null> | undefined;
+    request = (async (): Promise<OwnerEmbedding | null> => {
+      try {
+        const response = await options.native.getCameraOwnerProfile!();
+        if (generation !== cacheGeneration) return null;
+        if (response.revoked === true || response.status === 401 || response.status === 403) {
+          invalidateUnauthorized();
+          return null;
+        }
+        if (response.enrolled !== true || response.profile === null) {
+          const hadProfile = cachedProfile !== null || cachedRevision !== null;
+          profileFetched = true;
+          cachedProfile = null;
+          cachedRevision = null;
+          if (hadProfile || response.enrolled === false) {
+            options.onInvalidated?.("unenrolled");
+          }
+          return null;
+        }
+        const validated = validateOwnerEmbedding(response.profile);
+        const nextRevision =
+          typeof response.revision === "string" && response.revision.trim().length > 0
+            ? response.revision.trim()
+            : null;
+        if (!validated) {
+          profileFetched = true;
+          cachedProfile = null;
+          cachedRevision = null;
+          options.onInvalidated?.("unenrolled");
+          return null;
+        }
+        const revisionChanged = cachedProfile !== null && cachedRevision !== nextRevision;
+        const profileBecameEnrolled = cachedProfile === null && profileFetched;
+        profileFetched = true;
+        cachedProfile = validated;
+        cachedRevision = nextRevision;
+        if (revisionChanged || profileBecameEnrolled) {
+          options.onInvalidated?.("revision_changed");
+        }
+        return cachedProfile;
+      } catch (error) {
+        if (generation !== cacheGeneration) return null;
+        if (isUnimplementedPluginError(error)) {
+          profileUnsupported = true;
+          return null;
+        }
+        if (isUnauthorizedHttpError(error)) {
+          invalidateUnauthorized();
+          return null;
+        }
+        return cachedProfile;
+      } finally {
+        if (pendingProfile === request) {
+          pendingProfile = undefined;
+        }
+      }
+    })();
+    pendingProfile = request;
+    return request;
+  };
+
+  const loadOwnerProfile = async (): Promise<OwnerEmbedding | null> => {
+    if (pendingProfile) return pendingProfile;
+    if (profileFetched) return cachedProfile;
+    return refreshOwnerProfile();
+  };
+
+  const loadEmbedderModel = async (): Promise<MobileOwnerIdentityModelAssets | null> => {
+    if (modelUnsupported || !options.native.getCameraOwnerModel) return null;
+    if (pendingModel) return pendingModel;
+    const generation = cacheGeneration;
+    const previousModel = cachedModel;
+    let request: Promise<MobileOwnerIdentityModelAssets | null> | undefined;
+    request = (async (): Promise<MobileOwnerIdentityModelAssets | null> => {
+      try {
+        const response = await options.native.getCameraOwnerModel!(
+          previousModel?.etag ? { etag: previousModel.etag } : undefined,
+        );
+        if (generation !== cacheGeneration) return null;
+        if (response.revoked === true || response.status === 401 || response.status === 403) {
+          invalidateUnauthorized();
+          return null;
+        }
+        if (response.status === 304 || response.notModified === true) {
+          if (!previousModel) return null;
+          const nextEtag = response.etag ?? previousModel.etag;
+          const nextModelName = response.modelName ?? previousModel.modelName;
+          cachedModel = {
+            bytes: previousModel.bytes,
+            ...(nextEtag ? { etag: nextEtag } : {}),
+            ...(nextModelName ? { modelName: nextModelName } : {}),
+          };
+          return {
+            embedderBytes: cachedModel.bytes,
+            ...(cachedModel.modelName ? { embedderModelName: cachedModel.modelName } : {}),
+          };
+        }
+        if (response.available !== true || !response.base64) {
+          return null;
+        }
+        const bytes = decodeOwnerModelBase64(response.base64);
+        if (!bytes || bytes.byteLength === 0) return null;
+        cachedModel = {
+          bytes,
+          ...(response.etag ? { etag: response.etag } : {}),
+          ...(response.modelName ? { modelName: response.modelName } : {}),
+        };
+        return {
+          embedderBytes: bytes,
+          ...(cachedModel.modelName ? { embedderModelName: cachedModel.modelName } : {}),
+        };
+      } catch (error) {
+        if (generation !== cacheGeneration) return null;
+        if (isUnimplementedPluginError(error)) {
+          modelUnsupported = true;
+          return null;
+        }
+        if (isUnauthorizedHttpError(error)) {
+          invalidateUnauthorized();
+          return null;
+        }
+        return previousModel
+          ? {
+              embedderBytes: previousModel.bytes,
+              ...(previousModel.modelName ? { embedderModelName: previousModel.modelName } : {}),
+            }
+          : null;
+      } finally {
+        if (pendingModel === request) {
+          pendingModel = undefined;
+        }
+      }
+    })();
+    pendingModel = request;
+    return request;
+  };
+
+  return {
+    refreshOwnerProfile,
+    loadOwnerProfile,
+    loadEmbedderModel,
+    clearAll(reason: OwnerIdentityInvalidationReason = "logout") {
+      cacheGeneration += 1;
+      clearCachedProfile();
+      clearCachedModel();
+      options.onInvalidated?.(reason);
+    },
+    currentRevision: () => cachedRevision,
+    hasCachedModel: () => cachedModel !== undefined,
+  };
 }
 
 export function createLiveCameraControls(

@@ -220,17 +220,29 @@ public final class WearCallService extends Service {
                 }
             }
         } else audio.setSpeakerphoneOn(true);
-        peer = new WristPeer(getApplicationContext(), main, state, new WristPeer.Listener() {
+        peer = new WristPeer(getApplicationContext(), main, state, createPeerListener());
+        peer.start();
+    }
+
+    private WristPeer.Listener createPeerListener() {
+        return new WristPeer.Listener() {
             @Override public void connected() {
                 main.removeCallbacks(timeout);
                 update(state.update(Phase.ACTIVE, state.muted, state.interrupted));
             }
             @Override public void finished(String error) { finishCall(error); }
+            @Override public boolean onWarmActivateFallback(String reason) {
+                if (state.phase == Phase.IDLE || peer == null) return true;
+                long originalTapAtMs = peer.currentLatency().tapAtMs;
+                peer.abandonWithoutPhoneEnd();
+                peer = new WristPeer(getApplicationContext(), main, state, createPeerListener());
+                peer.startFallback(originalTapAtMs, reason);
+                return true;
+            }
             @Override public void onLatencyUpdated(WristPeer.LatencySnapshot latency) {
                 lastConnectLatency = latency;
             }
-        });
-        peer.start();
+        };
     }
 
     private void onFocus(int change) {

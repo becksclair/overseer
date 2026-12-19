@@ -121,7 +121,17 @@ import { resumeThroughBridge } from "./reminder-resume.ts";
 import { watchServiceHealth } from "./service-health.ts";
 import { AndroidThreadConnection, type AndroidThread } from "./thread-connection.ts";
 import { createCallAudioControls } from "./call-audio.ts";
-import { createLiveCameraControls } from "./live-camera.ts";
+import {
+  createLiveCameraControls,
+  createMobileOwnerIdentitySync,
+  type NativeCameraOwnerModelResponse,
+  type NativeCameraOwnerProfileResponse,
+} from "./live-camera.ts";
+import { createMobileLiveVideoStatsPublisher } from "./live-video-stats.ts";
+import {
+  createMobileOwnerIdentityMatcher,
+  type MobileOwnerIdentityMatcher,
+} from "./owner-identity-matcher.ts";
 import { mountCallOutputPicker } from "./call-output-picker.tsx";
 import { AndroidGeminiHost } from "./gemini-host.ts";
 import {
@@ -285,6 +295,8 @@ type NativeBridge = {
     providerSessionId: string;
     surface: CallConnectSurface;
     voiceCallId?: string;
+    audioOnly?: boolean;
+    videoEnabled?: boolean;
     supportsAnalysisSwap?: boolean;
   }): Promise<
     | {
@@ -303,6 +315,8 @@ type NativeBridge = {
   >;
   revokeOpenAiConnection?(options: { ticketId: string }): Promise<unknown>;
   reportCallLatency?(sample: CallConnectLatencySample): Promise<unknown>;
+  getCameraOwnerProfile?(): Promise<NativeCameraOwnerProfileResponse>;
+  getCameraOwnerModel?(options?: { etag?: string }): Promise<NativeCameraOwnerModelResponse>;
   getAudioDiagnostics(): Promise<{
     mode: number;
     microphoneMuted: boolean;
@@ -530,15 +544,111 @@ function setSessionConnection(label?: string) {
 }
 
 let openAiMedia: AndroidOpenAiMedia | undefined;
+let openAiPeerGeneration = 0;
 let prewarmedOpenAiMedia: { sessionId: string; media: AndroidOpenAiMedia } | undefined;
+let prewarmInFlight:
+  | { generation: number; sessionId: string; media: AndroidOpenAiMedia }
+  | undefined;
+let prewarmGeneration = 0;
 const nativeInstantConnectHooks = createSafeNativeInstantConnectHooks(Native);
 
 function clearPrewarmedOpenAiMedia() {
+  prewarmGeneration += 1;
+  const inFlight = prewarmInFlight;
+  prewarmInFlight = undefined;
+  if (inFlight) {
+    void inFlight.media.close().catch(() => {});
+  }
   const existing = prewarmedOpenAiMedia;
   prewarmedOpenAiMedia = undefined;
   if (existing) {
     void existing.media.close().catch(() => {});
   }
+}
+
+function schedulePrewarmOpenAiMedia(session: OwningClientSession | undefined) {
+  if (
+    !session ||
+    !enrolled ||
+    suspended ||
+    lifecycleBusy ||
+    voiceCall.phase !== "idle" ||
+    session.provider !== "openai" ||
+    nativeInstantConnectHooks.instantConnectUnsupported ||
+    !thread.ready ||
+    thread.identity?.sessionId !== session.sessionId
+  ) {
+    return;
+  }
+  if (prewarmedOpenAiMedia?.sessionId === session.sessionId && prewarmedOpenAiMedia.media.warmed) {
+    prewarmedOpenAiMedia.media.resumeControl(session);
+    return;
+  }
+  if (prewarmInFlight?.sessionId === session.sessionId) {
+    prewarmInFlight.media.resumeControl(session);
+    return;
+  }
+  clearPrewarmedOpenAiMedia();
+  const generation = ++prewarmGeneration;
+  const surface: CallConnectSurface = isIPad ? "ios" : "android";
+  const peerId = crypto.randomUUID();
+  const candidate = new AndroidOpenAiMedia(peerId, session, {
+    current: () =>
+      generation === prewarmGeneration &&
+      enrolled &&
+      !suspended &&
+      !lifecycleBusy &&
+      voiceCall.phase === "idle" &&
+      thread.identity?.sessionId === session.sessionId,
+    controlSession: () => thread.identity,
+    surface,
+    warmConnection: nativeInstantConnectHooks.warmConnection,
+    activateConnection: nativeInstantConnectHooks.activateConnection,
+    revokeConnection: nativeInstantConnectHooks.revokeConnection,
+    ...(!nativeInstantConnectHooks.latencyTelemetryUnsupported
+      ? { reportLatency: nativeInstantConnectHooks.reportLatency }
+      : {}),
+    signal: async () => {
+      throw new Error("Idle prewarm peer cannot signal directly");
+    },
+    event: () => {},
+    disconnected: () => {
+      if (prewarmedOpenAiMedia?.media === candidate) {
+        clearPrewarmedOpenAiMedia();
+      }
+    },
+  });
+  prewarmInFlight = { generation, sessionId: session.sessionId, media: candidate };
+  void candidate
+    .prewarm({
+      sendOnly: import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_OPENAI_SENDONLY === "1",
+      outputGain: activeAndroidOutputGain(session),
+      videoEnabled: true,
+    })
+    .then(() => {
+      if (prewarmInFlight?.generation === generation) {
+        prewarmInFlight = undefined;
+      }
+      if (
+        generation !== prewarmGeneration ||
+        !enrolled ||
+        suspended ||
+        lifecycleBusy ||
+        voiceCall.phase !== "idle" ||
+        thread.identity?.sessionId !== session.sessionId ||
+        !candidate.warmed
+      ) {
+        void candidate.close().catch(() => {});
+        return;
+      }
+      prewarmedOpenAiMedia = { sessionId: session.sessionId, media: candidate };
+    })
+    .catch(() => {
+      if (prewarmInFlight?.generation === generation) {
+        prewarmInFlight = undefined;
+      }
+      void candidate.close().catch(() => {});
+    });
 }
 let cachedSettingsPersonas: SettingsCapabilities["personas"] = [];
 let cachedDefaultPersonaId: string | undefined;
@@ -819,6 +929,42 @@ const callAudio = createCallAudioControls({
 const cameraTraceEnabled = $<HTMLInputElement>("#camera-trace-enabled");
 const liveCameraBar = $("#live-camera-bar");
 cameraTraceEnabled.checked = false;
+let ownerIdentityMatcher: MobileOwnerIdentityMatcher | undefined;
+function disposeOwnerIdentityMatcher() {
+  const previous = ownerIdentityMatcher;
+  ownerIdentityMatcher = undefined;
+  if (previous) {
+    void previous.dispose().catch(() => undefined);
+  }
+}
+const ownerIdentitySync = createMobileOwnerIdentitySync({
+  native: Native,
+  onInvalidated: (reason) => {
+    if (reason === "unauthorized" || reason === "logout") {
+      disposeOwnerIdentityMatcher();
+    } else {
+      ownerIdentityMatcher?.reset();
+    }
+  },
+});
+function ensureOwnerIdentityMatcher(): MobileOwnerIdentityMatcher {
+  ownerIdentityMatcher ??= createMobileOwnerIdentityMatcher({
+    loadOwnerProfile: () => ownerIdentitySync.loadOwnerProfile(),
+    loadEmbedderModel: () => ownerIdentitySync.loadEmbedderModel(),
+    sendIdentityHint: ({ cameraId, hint }) => liveCamera.postIdentityHint(cameraId, hint),
+  });
+  return ownerIdentityMatcher;
+}
+const liveVideoStatsPublisher = createMobileLiveVideoStatsPublisher({
+  getIdentity: () =>
+    thread.ready && thread.identity && thread.identity.provider === "openai"
+      ? { sessionId: thread.identity.sessionId, connectionEpoch: thread.identity.connectionEpoch }
+      : undefined,
+  getActiveSource: () => (liveCamera.currentState().active ? "camera" : "none"),
+  getPeerGeneration: () => openAiPeerGeneration,
+  readStats: async () => (openAiMedia?.sessionStarted ? await openAiMedia.stats() : null),
+  send: (payload) => Native.sendControl({ message: JSON.stringify(payload) }),
+});
 const liveCamera = createLiveCameraControls({
   toggleButton: $<HTMLButtonElement>("#live-camera-toggle"),
   indicator: $("#live-camera-indicator"),
@@ -840,16 +986,19 @@ const liveCamera = createLiveCameraControls({
     thread.identity !== undefined,
   onStateChange: (next) => {
     liveCameraBar.hidden = !next.active;
+    liveVideoStatsPublisher.onSourceChange(next.active ? "camera" : "none");
+    if (next.active) {
+      void ownerIdentitySync.refreshOwnerProfile().catch(() => undefined);
+    } else {
+      ownerIdentityMatcher?.reset();
+    }
   },
   onIdentityHint: (hint) => {
     const cameraId = hint.cameraId ?? liveCamera.currentState().cameraId;
     if (!cameraId || hint.faceCount < 2) return;
-    void liveCamera.postIdentityHint(cameraId, {
-      faceCount: hint.faceCount,
-      ...(hint.ownerFaceIndex !== undefined ? { ownerFaceIndex: hint.ownerFaceIndex } : {}),
-      ...(hint.ownerBox ? { ownerBox: hint.ownerBox } : {}),
-      atMs: hint.atMs,
-    });
+    void ensureOwnerIdentityMatcher()
+      .handleEvent(hint, cameraId)
+      .catch(() => undefined);
   },
   onError: showError,
 });
@@ -2049,6 +2198,12 @@ async function onControlMessage(raw: string) {
     setActiveAssistantName(next.persona.displayName, next.persona.id);
     planChecklist.setSession(next.sessionId, null, String(next.connectionEpoch));
     openAiMedia?.resumeControl(next);
+    if (prewarmedOpenAiMedia?.sessionId === next.sessionId) {
+      prewarmedOpenAiMedia.media.resumeControl(next);
+    }
+    if (prewarmInFlight?.sessionId === next.sessionId) {
+      prewarmInFlight.media.resumeControl(next);
+    }
     if (
       openAiSignalingIdentity &&
       next.provider === "openai" &&
@@ -2152,6 +2307,13 @@ async function onControlMessage(raw: string) {
             (prompt.type === "TaskApprovalRequired" || prompt.type === "TaskQuestion"))
         ) {
           showPendingPrompt(prompt);
+        }
+      }
+      if (!replay && event.type === "SessionReady" && thread.identity) {
+        if (voiceCall.phase === "idle" && thread.identity.provider === "openai") {
+          schedulePrewarmOpenAiMedia(thread.identity);
+        } else if (voiceCall.phase === "active" && openAiMedia?.sessionStarted) {
+          liveVideoStatsPublisher.sync();
         }
       }
     }
@@ -2375,6 +2537,98 @@ async function startOpenAiMedia(
   }
   const surface: CallConnectSurface = isIPad ? "ios" : "android";
   const tapAtMs = performance.now();
+  const buildLiveCallbacks = (targetRef: {
+    media?: AndroidOpenAiMedia;
+    farewell?: SpokenFarewell;
+  }) => ({
+    current: isCurrent,
+    event(value: Record<string, unknown>) {
+      const target = targetRef.media;
+      if (!target) return;
+      if (acceptance && typeof value.type === "string" && acceptanceProviderEvents.length < 256)
+        acceptanceProviderEvents.push(value.type);
+      if (value.type === "session.started") {
+        interruptButton.disabled = false;
+        setSessionConnection("Connected");
+        if (!analysisMode.getState().active) void speakPendingOpenAiResults().catch(showError);
+        setActivity("listening");
+      } else if (value.type === "error") {
+        const failure = value.error as { message?: unknown } | undefined;
+        chatTimeline.append({
+          role: "error",
+          text:
+            typeof failure?.message === "string"
+              ? failure.message
+              : "The voice call reported an error",
+        });
+      } else if (value.type === "session.closed") {
+        if (openAiMedia === target && !analysisSwapQueue.isSwapping()) {
+          screenShare.clear();
+          void liveCamera.onDisconnected();
+        }
+        targetRef.farewell?.close();
+      }
+      if (target.sessionStarted) {
+        speaking.handle(value);
+        analysisAudioGate.handleRealtimeEvent(value);
+        if (!analysisMode.getState().active) {
+          if (typeof value.delta === "string") {
+            if (value.type === "session.input_transcript.delta")
+              targetRef.farewell?.hear("user", value.delta, value.start_ms);
+            if (value.type === "session.output_transcript.delta")
+              targetRef.farewell?.hear("assistant", value.delta, value.end_ms);
+          }
+        }
+      }
+    },
+    disconnected() {
+      const target = targetRef.media;
+      if (!target) return;
+      if (openAiMedia === target && !analysisSwapQueue.isSwapping()) {
+        screenShare.clear();
+        void liveCamera.onDisconnected();
+      }
+      targetRef.farewell?.close();
+      interruptButton.disabled = true;
+      if (
+        target.negotiated &&
+        openAiMedia === target &&
+        voiceCall.phase === "active" &&
+        !analysisSwapQueue.isSwapping()
+      ) {
+        setSessionConnection("Reconnecting voice");
+        analysisAudioGate.reset();
+        outgoingSwapMedia = undefined;
+        lastAnalysisToneActive = false;
+        analysisModeControl.rejectPending("Voice call is reconnecting");
+        analysisMode.setCallRunning(false);
+        syncVoiceOrb(false);
+        mediaRecovery ??= {
+          sessionId: current.sessionId,
+          generation,
+          callId,
+          busy: false,
+          attempts: 0,
+        };
+        void recoverOpenAiMedia().catch(showError);
+      } else if (!mediaRecovery && !analysisSwapQueue.isSwapping()) {
+        void stopVoice()
+          .then(() => showError(new Error("OpenAI voice disconnected")))
+          .catch(showError);
+      }
+    },
+    stage: acceptance
+      ? (stage: string, stats: NativeMediaStats) =>
+          stages.push({
+            stage,
+            trackReadyState: stats.track.readyState,
+            transceiverDirection: stats.transceiver.direction,
+            transceiverCurrentDirection: stats.transceiver.currentDirection,
+            localAudioDirection: stats.localAudioDirection,
+            remoteAudioDirection: stats.remoteAudioDirection,
+          })
+      : undefined,
+  });
   let instantFallbackReason: string | undefined;
   if (
     !replacing &&
@@ -2384,12 +2638,26 @@ async function startOpenAiMedia(
   ) {
     const candidate = prewarmedOpenAiMedia.media;
     prewarmedOpenAiMedia = undefined;
-    const warmCleanup = () => candidate.close();
+    prewarmGeneration += 1;
+    if (prewarmInFlight) {
+      const staleInFlight = prewarmInFlight;
+      prewarmInFlight = undefined;
+      void staleInFlight.media.close().catch(() => {});
+    }
+    const warmRef: { media?: AndroidOpenAiMedia; farewell?: SpokenFarewell } = {
+      media: candidate,
+    };
+    const warmCleanup = () => {
+      warmRef.farewell?.close();
+      return candidate.close();
+    };
     pendingMedia.install(warmCleanup);
     try {
       candidate.resumeControl(current);
+      candidate.rebindActiveHooks(buildLiveCallbacks(warmRef));
       const desiredInput = callAudio.inputEnabled;
       const activated = await candidate.activate({
+        callId,
         inputEnabled: desiredInput,
         supportsAnalysisSwap: true,
         tapAtMs,
@@ -2408,9 +2676,12 @@ async function startOpenAiMedia(
           connectionEpoch: current.connectionEpoch,
         };
         const farewell = startSpokenFarewell(generation, () => candidate.playbackActive);
+        warmRef.farewell = farewell;
+        openAiPeerGeneration += 1;
         openAiMedia = candidate;
         outgoingSwapMedia = undefined;
         startOpenAiMeter(candidate, farewell);
+        liveVideoStatsPublisher.onPeerChanged();
         return candidate;
       }
       instantFallbackReason = activated.fallbackReason;
@@ -2419,15 +2690,18 @@ async function startOpenAiMedia(
     } finally {
       pendingMedia.clear(warmCleanup);
     }
+    warmRef.farewell?.close();
     await candidate.close().catch(() => {});
-  } else if (!replacing && !swap && prewarmedOpenAiMedia) {
+  } else if (!replacing && !swap) {
     clearPrewarmedOpenAiMedia();
   }
+  const directRef: { media?: AndroidOpenAiMedia; farewell?: SpokenFarewell } = {};
+  const liveCallbacks = buildLiveCallbacks(directRef);
   const media = new AndroidOpenAiMedia(
     replacing ? crypto.randomUUID() : callId,
     current,
     {
-      current: isCurrent,
+      ...liveCallbacks,
       controlSession: () => thread.identity,
       surface,
       ...(!nativeInstantConnectHooks.instantConnectUnsupported
@@ -2453,96 +2727,17 @@ async function startOpenAiMedia(
           ...(swap ? { analysisSwap: swap.mode, swapGeneration: swap.generation } : {}),
         });
       },
-      event(value) {
-        if (acceptance && typeof value.type === "string" && acceptanceProviderEvents.length < 256)
-          acceptanceProviderEvents.push(value.type);
-        if (value.type === "session.started") {
-          interruptButton.disabled = false;
-          setSessionConnection("Connected");
-          if (!analysisMode.getState().active) void speakPendingOpenAiResults().catch(showError);
-          setActivity("listening");
-        } else if (value.type === "error") {
-          const failure = value.error as { message?: unknown } | undefined;
-          chatTimeline.append({
-            role: "error",
-            text:
-              typeof failure?.message === "string"
-                ? failure.message
-                : "The voice call reported an error",
-          });
-        } else if (value.type === "session.closed") {
-          if (openAiMedia === media && !analysisSwapQueue.isSwapping()) {
-            screenShare.clear();
-            void liveCamera.onDisconnected();
-          }
-          farewell?.close();
-        }
-        if (media.sessionStarted) {
-          speaking.handle(value);
-          analysisAudioGate.handleRealtimeEvent(value);
-          if (!analysisMode.getState().active) {
-            if (typeof value.delta === "string") {
-              if (value.type === "session.input_transcript.delta")
-                farewell?.hear("user", value.delta, value.start_ms);
-              if (value.type === "session.output_transcript.delta")
-                farewell?.hear("assistant", value.delta, value.end_ms);
-            }
-          }
-        }
-      },
-      disconnected() {
-        if (openAiMedia === media && !analysisSwapQueue.isSwapping()) {
-          screenShare.clear();
-          void liveCamera.onDisconnected();
-        }
-        farewell?.close();
-        interruptButton.disabled = true;
-        if (
-          media.negotiated &&
-          openAiMedia === media &&
-          voiceCall.phase === "active" &&
-          !analysisSwapQueue.isSwapping()
-        ) {
-          setSessionConnection("Reconnecting voice");
-          analysisAudioGate.reset();
-          outgoingSwapMedia = undefined;
-          lastAnalysisToneActive = false;
-          analysisModeControl.rejectPending("Voice call is reconnecting");
-          analysisMode.setCallRunning(false);
-          syncVoiceOrb(false);
-          mediaRecovery ??= {
-            sessionId: current.sessionId,
-            generation,
-            callId,
-            busy: false,
-            attempts: 0,
-          };
-          void recoverOpenAiMedia().catch(showError);
-        } else if (!mediaRecovery && !analysisSwapQueue.isSwapping()) {
-          void stopVoice()
-            .then(() => showError(new Error("OpenAI voice disconnected")))
-            .catch(showError);
-        }
-      },
-      stage: acceptance
-        ? (stage, stats) =>
-            stages.push({
-              stage,
-              trackReadyState: stats.track.readyState,
-              transceiverDirection: stats.transceiver.direction,
-              transceiverCurrentDirection: stats.transceiver.currentDirection,
-              localAudioDirection: stats.localAudioDirection,
-              remoteAudioDirection: stats.remoteAudioDirection,
-            })
-        : undefined,
     },
     undefined,
     callId,
   );
+  directRef.media = media;
   const farewell =
     swap?.mode === "enter"
       ? undefined
       : startSpokenFarewell(generation, () => media.playbackActive);
+  directRef.farewell = farewell;
+  openAiPeerGeneration += 1;
   openAiMedia = media;
   outgoingSwapMedia = undefined;
   const cleanup = () => {
@@ -2561,7 +2756,7 @@ async function startOpenAiMedia(
       enabled,
       acceptance,
       activeAndroidOutputGain(current),
-      false,
+      true,
       {
         tapAtMs,
         connectMode: instantFallbackReason ? "instant_connect_fallback" : "direct",
@@ -2590,6 +2785,7 @@ async function startOpenAiMedia(
       };
     }
     startOpenAiMeter(media, farewell);
+    liveVideoStatsPublisher.onPeerChanged();
     return media;
   } catch (error) {
     await cleanup();
@@ -2656,6 +2852,7 @@ const analysisSwapQueue = createAnalysisModeSwapQueue({
     liveSpeaking?.close();
     clearInterval(openAiMeterTimer);
     openAiMeterTimer = undefined;
+    openAiPeerGeneration += 1;
     await openAiMedia?.close();
     if (!ctx.isCurrent() || voiceCall.phase !== "active" || !voiceCall.isCurrent(generation))
       return;
@@ -2737,6 +2934,7 @@ async function recoverOpenAiMedia() {
     liveSpeaking?.close();
     clearInterval(openAiMeterTimer);
     openAiMeterTimer = undefined;
+    openAiPeerGeneration += 1;
     await openAiMedia?.close();
     if (repair !== mediaRecovery || thread.identity !== session) return;
     await Native.endOpenAiCall({
@@ -3097,11 +3295,15 @@ async function connectThread(
   const forVoice = voiceCallId !== undefined;
   const sameThread = thread.target?.sessionId === target.sessionId;
   if (!sameThread) {
+    clearPrewarmedOpenAiMedia();
+    disposeOwnerIdentityMatcher();
     clearChat(!thread.target);
     clearTask();
     clearWorkStatus();
     if (import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO === "1")
       acceptanceTaskEvents.clearForNewVoiceSession();
+  } else if (target.provider !== "openai") {
+    clearPrewarmedOpenAiMedia();
   }
   activeProvider = target.provider;
   setSessionConnection(
@@ -3121,6 +3323,9 @@ async function connectThread(
   selectedSessionId = target.sessionId;
   localStorage.setItem("overseer:android:selected-session", target.sessionId);
   setSessionConnection(forVoice ? "Connecting voice" : connectedVoiceLabel());
+  if (!forVoice && session.provider === "openai" && voiceCall.phase === "idle") {
+    schedulePrewarmOpenAiMedia(session);
+  }
   return session;
 }
 
@@ -3194,6 +3399,7 @@ async function startVoice(options?: { assistant?: boolean; captureId?: string })
         // A fresh epoch includes any intervening typed work in Gemini's startup snapshot.
         const destination = target ?? newThread();
         if (options?.captureId && destination.provider !== "openai") screenShare.clear();
+        if (destination.provider !== "openai") clearPrewarmedOpenAiMedia();
         const id = crypto.randomUUID();
         const start = performance.now();
         const timings: typeof voiceStartupMs = {};
@@ -3263,6 +3469,13 @@ async function releaseVoice(
   const hadSignaledCall = openAiCallSignaled;
   const fallbackSignalingIdentity = openAiSignalingIdentity;
   const fallbackCallId = activeOpenAiCallId;
+  const statsEndingIdentity =
+    thread.identity && thread.identity.provider === "openai"
+      ? { sessionId: thread.identity.sessionId, connectionEpoch: thread.identity.connectionEpoch }
+      : openAiSignalingIdentity;
+  clearPrewarmedOpenAiMedia();
+  openAiPeerGeneration += 1;
+  liveVideoStatsPublisher.onCallEnded(statsEndingIdentity);
   voiceCallMinEpoch = undefined;
   voiceCallMinSequence = 0;
   activeOpenAiGeneration = 0;
@@ -3450,6 +3663,8 @@ async function withLifecycleControl<T>(
     return await operation();
   } finally {
     if (!keepOpen || !thread.ready) {
+      clearPrewarmedOpenAiMedia();
+      disposeOwnerIdentityMatcher();
       await Native.disconnectControl().catch(() => ({ closed: false }));
       thread.forget();
       clearTask();
@@ -3868,6 +4083,8 @@ async function loadSettings() {
         !lifecycleBusy
       ) {
         thread.forget();
+        clearPrewarmedOpenAiMedia();
+        disposeOwnerIdentityMatcher();
         await Native.disconnectControl().catch(() => ({ closed: false }));
         selectedSessionId = undefined;
         selectedCatalogRecord = undefined;
@@ -4134,6 +4351,10 @@ async function displayApp(status: EnrollmentStatus) {
   renderAndroidAppVersion(status.appVersion);
   androidDeviceId = status.deviceId;
   enrolled = status.enrolled;
+  if (!status.enrolled) {
+    clearPrewarmedOpenAiMedia();
+    ownerIdentitySync.clearAll("logout");
+  }
   enrollment.hidden = status.enrolled;
   $("#app-chrome-root").hidden = !status.enrolled;
   if (!status.enrolled) delete document.documentElement.dataset.panel;
@@ -4447,6 +4668,8 @@ revokeButton.addEventListener("click", () => {
       : Promise.resolve()
   )
     .then(() => {
+      clearPrewarmedOpenAiMedia();
+      ownerIdentitySync.clearAll("logout");
       thread.forget();
       clearTask();
       clearChat();
@@ -4520,6 +4743,7 @@ void Native.addListener("controlStatus", (event) => {
   }
   screenShare.clear();
   void liveCamera.onDisconnected();
+  clearPrewarmedOpenAiMedia();
   actionApprovalCard.show(null);
   draftCard.show(null);
   const message = "Control disconnected before acknowledgement";
@@ -4558,6 +4782,7 @@ void Native.addListener("foregroundLost", () => {
   draftCard.show(null);
   screenShare.clear();
   void liveCamera.onForegroundLost();
+  clearPrewarmedOpenAiMedia();
   foregroundEpoch.abort();
   foregroundEpoch = new AbortController();
   suspended = true;

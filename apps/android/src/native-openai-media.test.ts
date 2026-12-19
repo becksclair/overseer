@@ -469,6 +469,8 @@ test("prewarm + activate runs Instant Connect flow, unmutes audio, and reports l
     callId: "ic-service-1",
     dcid: 4,
     sendOnly: true,
+    prewarm: true,
+    startMuted: true,
     inputEnabled: false,
     outputEnabled: false,
   });
@@ -828,4 +830,124 @@ test("createSafeNativeInstantConnectHooks caches Capacitor Proxy UNIMPLEMENTED r
     recordedAt: new Date().toISOString(),
   });
   expect(telemetryCalls).toBe(1);
+});
+
+test("idle prewarm with videoEnabled binds callId via activatePrewarmed and rebinds live hooks cleanly", async () => {
+  const { native, answered, emitEvent, emitState } = makeStandaloneBridge();
+  const activatePrewarmed = mock(async () => {});
+  const bridgeWithActivate: NativeOpenAiBridge = {
+    ...native,
+    activatePrewarmed,
+  };
+  const session = {
+    sessionId: "thread-video",
+    connectionEpoch: 11,
+    openaiDataChannelId: 4 as const,
+    provider: "openai" as const,
+  };
+  const warmConnection = mock(async () => ({
+    ticketId: "tkt_video_1",
+    answerSdp: "v=0\r\nwarm-video-answer",
+    expiresAtMs: Date.now() + 600_000,
+    surface: "android" as const,
+    dcid: 4,
+  }));
+  const activateConnection = mock(async () => ({
+    ok: true as const,
+    providerSessionId: "sess_video_live_1",
+    connectMode: "instant_connect" as const,
+    ticketAgeMs: 900,
+    refreshedCount: 0,
+  }));
+  const idleEvent = mock(() => {});
+  const idleDisconnected = mock(() => {});
+  const liveEvent = mock(() => {});
+  const liveDisconnected = mock(() => {});
+
+  const media = new AndroidOpenAiMedia(
+    "peer-prewarm-1",
+    session,
+    {
+      current: () => true,
+      controlSession: () => session,
+      surface: "android",
+      event: idleEvent,
+      disconnected: idleDisconnected,
+      signal: mock(async () => ({ answerSdp: "unused" })),
+      warmConnection,
+      activateConnection,
+    },
+    bridgeWithActivate,
+  );
+
+  await media.prewarm({ sendOnly: false, videoEnabled: true });
+  expect(bridgeWithActivate.offer).toHaveBeenCalledWith({
+    id: "peer-prewarm-1",
+    dcid: 4,
+    sendOnly: false,
+    prewarm: true,
+    startMuted: true,
+    inputEnabled: false,
+    outputEnabled: false,
+    videoEnabled: true,
+  });
+  expect(warmConnection).toHaveBeenCalledWith({
+    sessionId: "thread-video",
+    sdp: "offer",
+    dcid: 4,
+    surface: "android",
+    audioOnly: false,
+    videoEnabled: true,
+  });
+  expect(media.callId).toBeUndefined();
+
+  // Adopt into a live voice call with a newly allocated callId and live hooks.
+  media.rebindActiveHooks({
+    current: () => true,
+    event: liveEvent,
+    disconnected: liveDisconnected,
+  });
+  const activating = media.activate({
+    callId: "call-live-99",
+    inputEnabled: true,
+    supportsAnalysisSwap: true,
+  });
+  await answered.promise;
+  emitEvent({
+    id: "peer-prewarm-1",
+    message: JSON.stringify({ type: "session.started", session: { id: "sess_video_live_1" } }),
+  });
+  const result = await activating;
+  expect(result.ok).toBe(true);
+  expect(media.callId).toBe("call-live-99");
+  expect(activatePrewarmed).toHaveBeenCalledWith({
+    id: "peer-prewarm-1",
+    callId: "call-live-99",
+    inputEnabled: true,
+    outputEnabled: true,
+  });
+  expect(bridgeWithActivate.setAudio).not.toHaveBeenCalled();
+  expect(activateConnection).toHaveBeenCalledWith({
+    sessionId: "thread-video",
+    connectionEpoch: 11,
+    ticketId: "tkt_video_1",
+    providerSessionId: "sess_video_live_1",
+    surface: "android",
+    voiceCallId: "call-live-99",
+    audioOnly: false,
+    videoEnabled: true,
+    supportsAnalysisSwap: true,
+  });
+  expect(idleEvent).not.toHaveBeenCalled();
+  expect(liveEvent).toHaveBeenCalledTimes(1);
+
+  emitState({ id: "peer-prewarm-1", state: "failed" });
+  expect(idleDisconnected).not.toHaveBeenCalled();
+  expect(liveDisconnected).toHaveBeenCalledTimes(1);
+
+  await media.close();
+  expect(bridgeWithActivate.close).toHaveBeenCalledWith({
+    id: "peer-prewarm-1",
+    callId: "call-live-99",
+  });
 });

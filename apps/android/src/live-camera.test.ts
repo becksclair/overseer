@@ -1,11 +1,22 @@
 import { expect, test } from "bun:test";
 import {
+  FACE_CROP_RGB_BYTES,
+  OWNER_EMBEDDING_VERSION,
+  type OwnerEmbedding,
+} from "@overseer/camera-vision";
+import {
   createLiveCameraControls,
+  createMobileOwnerIdentitySync,
+  decodeOwnerModelBase64,
   type CameraFacing,
   type LiveCameraAvailability,
   type LiveCameraState,
+  type NativeCameraOwnerModelResponse,
+  type NativeCameraOwnerProfileResponse,
   type NativeLiveCamera,
+  type OwnerIdentityInvalidationReason,
 } from "./live-camera.ts";
+import { createMobileOwnerIdentityMatcher } from "./owner-identity-matcher.ts";
 
 type StartRequest = {
   sessionId: string;
@@ -535,4 +546,235 @@ test("forwards multi-face identityHint events only when faceCount >= 2 and posts
   controls.dispose();
   await tick();
   expect(identityListenerRemoved).toBe(true);
+});
+
+function makeOwnerProfile(seed: number): OwnerEmbedding {
+  const vector = Array.from({ length: 128 }, (_, i) => (i === seed ? 1 : 0));
+  return {
+    version: OWNER_EMBEDDING_VERSION,
+    model: "face_recognition_sface_2021dec.onnx",
+    dims: 128,
+    enrolledAt: "2026-12-19T12:00:00.000Z",
+    vector,
+  };
+}
+
+test("createMobileOwnerIdentitySync handles enrolled, unenrolled, revision change, 304 model ETag, 404, and 401/403 invalidation", async () => {
+  const profileRev1 = makeOwnerProfile(0);
+  const profileRev2 = makeOwnerProfile(1);
+  let profileResponse: NativeCameraOwnerProfileResponse = {
+    status: 200,
+    enrolled: true,
+    profile: profileRev1,
+    revision: "sha256-rev-1",
+  };
+  const modelBytes = new Uint8Array([0x08, 0x07, 0x12, 0x05, 0x53, 0x46, 0x61, 0x63, 0x65]);
+  const modelBase64 = Buffer.from(modelBytes).toString("base64");
+  const modelRequestEtags: Array<string | undefined> = [];
+  let modelHandler = async (options?: {
+    etag?: string;
+  }): Promise<NativeCameraOwnerModelResponse> => {
+    modelRequestEtags.push(options?.etag);
+    if (options?.etag === '"etag-sface-1"') {
+      return {
+        status: 304,
+        notModified: true,
+        etag: '"etag-sface-1"',
+        modelName: "face_recognition_sface_2021dec.onnx",
+      };
+    }
+    return {
+      status: 200,
+      available: true,
+      base64: modelBase64,
+      etag: '"etag-sface-1"',
+      modelName: "face_recognition_sface_2021dec.onnx",
+    };
+  };
+
+  const invalidations: OwnerIdentityInvalidationReason[] = [];
+  let profileError: Error | undefined;
+  const sync = createMobileOwnerIdentitySync({
+    native: {
+      async getCameraOwnerProfile() {
+        if (profileError) throw profileError;
+        return profileResponse;
+      },
+      async getCameraOwnerModel(options) {
+        return modelHandler(options);
+      },
+    },
+    onInvalidated: (reason) => invalidations.push(reason),
+  });
+
+  // 1. Initial enrolled profile load ({ enrolled: true, profile, revision }).
+  const loaded1 = await sync.refreshOwnerProfile();
+  expect(loaded1).toEqual(profileRev1);
+  expect(sync.currentRevision()).toBe("sha256-rev-1");
+  expect(invalidations).toEqual([]);
+
+  // 2. Owner model 200 OK -> decodes bytes & caches ETag; subsequent call sends If-None-Match -> 304 reuses bytes.
+  const assets1 = await sync.loadEmbedderModel();
+  expect(assets1?.embedderModelName).toBe("face_recognition_sface_2021dec.onnx");
+  expect(Array.from(assets1!.embedderBytes!)).toEqual(Array.from(modelBytes));
+  expect(sync.hasCachedModel()).toBe(true);
+  expect(modelRequestEtags).toEqual([undefined]);
+
+  const assets2 = await sync.loadEmbedderModel();
+  expect(Array.from(assets2!.embedderBytes!)).toEqual(Array.from(modelBytes));
+  expect(modelRequestEtags).toEqual([undefined, '"etag-sface-1"']);
+
+  // 3. Revision change -> replaces cached profile & triggers revision_changed invalidation.
+  profileResponse = {
+    status: 200,
+    enrolled: true,
+    profile: profileRev2,
+    revision: "sha256-rev-2",
+  };
+  const loaded2 = await sync.refreshOwnerProfile();
+  expect(loaded2).toEqual(profileRev2);
+  expect(sync.currentRevision()).toBe("sha256-rev-2");
+  expect(invalidations).toEqual(["revision_changed"]);
+
+  // 4. Enrollment cleared ({ enrolled: false, profile: null, revision: null }) -> clears profile & triggers unenrolled.
+  profileResponse = {
+    status: 200,
+    enrolled: false,
+    profile: null,
+    revision: null,
+  };
+  const loadedCleared = await sync.refreshOwnerProfile();
+  expect(loadedCleared).toBeNull();
+  expect(sync.currentRevision()).toBeNull();
+  expect(invalidations).toEqual(["revision_changed", "unenrolled"]);
+
+  // 5. 401/403 structured response clears BOTH cached profile AND cached ONNX model immediately.
+  profileResponse = {
+    status: 403,
+    enrolled: false,
+    profile: null,
+    revision: null,
+    revoked: true,
+  };
+  expect(await sync.refreshOwnerProfile()).toBeNull();
+  expect(sync.hasCachedModel()).toBe(false);
+  expect(sync.currentRevision()).toBeNull();
+  expect(invalidations).toEqual(["revision_changed", "unenrolled", "unauthorized"]);
+
+  // 6. 404 owner_model_missing degrades gracefully without crashing or revoking.
+  modelHandler = async () => ({
+    status: 404,
+    available: false,
+    reason: "owner_model_missing",
+  });
+  expect(await sync.loadEmbedderModel()).toBeNull();
+  expect(sync.hasCachedModel()).toBe(false);
+
+  // 7. Thrown HTTP_401 error also triggers unauthorized invalidation cleanly.
+  profileError = Object.assign(new Error("Unauthorized"), { code: "HTTP_401" });
+  expect(await sync.refreshOwnerProfile()).toBeNull();
+  expect(invalidations).toEqual(["revision_changed", "unenrolled", "unauthorized", "unauthorized"]);
+
+  expect(decodeOwnerModelBase64("")).toBeNull();
+  expect(decodeOwnerModelBase64(undefined)).toBeNull();
+});
+
+test("mobile owner identity matcher + sync stays idle on 0-1 faces and matches 2+ faces with stripped crops", async () => {
+  let profileCalls = 0;
+  let modelCalls = 0;
+  const ownerProfile = makeOwnerProfile(0);
+  const sync = createMobileOwnerIdentitySync({
+    native: {
+      async getCameraOwnerProfile() {
+        profileCalls += 1;
+        return {
+          status: 200,
+          enrolled: true,
+          profile: ownerProfile,
+          revision: "sha256-match-1",
+        };
+      },
+      async getCameraOwnerModel() {
+        modelCalls += 1;
+        return {
+          status: 200,
+          available: true,
+          base64: Buffer.from([1, 2, 3, 4]).toString("base64"),
+          etag: '"etag-1"',
+          modelName: "face_recognition_sface_2021dec.onnx",
+        };
+      },
+    },
+  });
+
+  const sentHints: Array<{ cameraId: string; hint: Record<string, unknown> }> = [];
+  const matcher = createMobileOwnerIdentityMatcher({
+    loadOwnerProfile: () => sync.loadOwnerProfile(),
+    loadEmbedderModel: () => sync.loadEmbedderModel(),
+    createEmbedder: async () => ({
+      model: "face_recognition_sface_2021dec.onnx",
+      normalize: "raw",
+      async embed(tensor) {
+        // Owner crop has R=10 -> matches ownerProfile (seed 0); stranger crop has R=200 -> seed 5.
+        const r = Math.round(tensor[0] ?? 0);
+        const vec = Array.from({ length: 128 }, () => 0);
+        vec[r === 10 ? 0 : 5] = 1;
+        return vec;
+      },
+    }),
+    sendIdentityHint: async ({ cameraId, hint }) => {
+      sentHints.push({ cameraId, hint: hint as unknown as Record<string, unknown> });
+      return { accepted: true };
+    },
+    now: () => 10_000,
+  });
+
+  // Strict 0-1 face idle invariant: zero profile load, zero model load, zero posts.
+  expect(await matcher.handleEvent({ cameraId: "cam-1", faceCount: 0, atMs: 100 })).toBeNull();
+  expect(await matcher.handleEvent({ cameraId: "cam-1", faceCount: 1, atMs: 200 })).toBeNull();
+  expect(profileCalls).toBe(0);
+  expect(modelCalls).toBe(0);
+  expect(sentHints).toHaveLength(0);
+
+  // 2+ faces triggers lazy profile + model load, matches face 1 as owner, and strips cropsRgb112/boxes.
+  const strangerCrop = new Uint8Array(FACE_CROP_RGB_BYTES).fill(200);
+  const ownerCrop = new Uint8Array(FACE_CROP_RGB_BYTES).fill(10);
+  const emitted = await matcher.handleEvent({
+    cameraId: "cam-1",
+    faceCount: 2,
+    boxes: [
+      { xMin: 0.05, yMin: 0.1, xMax: 0.3, yMax: 0.45 },
+      { xMin: 0.6, yMin: 0.12, xMax: 0.85, yMax: 0.5 },
+    ],
+    cropsRgb112: [
+      Buffer.from(strangerCrop).toString("base64"),
+      Buffer.from(ownerCrop).toString("base64"),
+    ],
+    atMs: 500,
+  });
+  expect(profileCalls).toBe(1);
+  expect(modelCalls).toBe(1);
+  expect(emitted).toEqual({
+    faceCount: 2,
+    ownerFaceIndex: 1,
+    ownerBox: { xMin: 0.6, yMin: 0.12, xMax: 0.85, yMax: 0.5 },
+    atMs: 500,
+  });
+  expect(sentHints).toHaveLength(1);
+  expect(sentHints[0]!.hint).not.toHaveProperty("cropsRgb112");
+  expect(sentHints[0]!.hint).not.toHaveProperty("boxes");
+
+  await matcher.dispose();
+});
+
+test("main.ts wires Wave 2D-Native videoEnabled, live video stats publisher, prewarm producer, and owner identity matcher", async () => {
+  const main = await Bun.file(new URL("./main.ts", import.meta.url)).text();
+  expect(main).toContain("createMobileLiveVideoStatsPublisher");
+  expect(main).toContain("schedulePrewarmOpenAiMedia");
+  expect(main).toContain("videoEnabled: true");
+  expect(main).toContain("createMobileOwnerIdentitySync");
+  expect(main).toContain("createMobileOwnerIdentityMatcher");
+  expect(main).toContain("ownerIdentitySync.refreshOwnerProfile()");
+  expect(main).toContain("liveVideoStatsPublisher.onCallEnded");
+  expect(main).toContain("candidate.rebindActiveHooks");
 });

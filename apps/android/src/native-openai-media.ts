@@ -15,13 +15,15 @@ type Session = Pick<
   "sessionId" | "connectionEpoch" | "openaiDataChannelId" | "provider"
 >;
 export type NativeMediaVideoStats = {
-  enabled: boolean;
-  sending: boolean;
+  enabled?: boolean;
+  sending?: boolean;
   bytesSent: number;
   framesEncoded: number;
   framesSent: number;
-  packetsSent: number;
-  direction?: RTCRtpTransceiverDirection;
+  packetsSent?: number;
+  fps?: number | null;
+  codec?: string | null;
+  direction?: RTCRtpTransceiverDirection | null;
   currentDirection?: string | null;
 };
 export type NativeMediaStats = {
@@ -54,6 +56,8 @@ export interface NativeOpenAiBridge {
       callId?: string;
       inputEnabled?: boolean;
       outputEnabled?: boolean;
+      prewarm?: boolean;
+      startMuted?: boolean;
       measurePlayback?: boolean;
       outputGain?: number;
       videoEnabled?: boolean;
@@ -61,7 +65,12 @@ export interface NativeOpenAiBridge {
   ): Promise<{ sdp: string }>;
   answer(options: CallId & { sdp: string }): Promise<void>;
   send(options: CallId & { message: string }): Promise<void>;
-  setAudio(options: CallId & { inputEnabled: boolean; outputEnabled: boolean }): Promise<void>;
+  setAudio(
+    options: CallId & { inputEnabled: boolean; outputEnabled: boolean; callId?: string },
+  ): Promise<void>;
+  activatePrewarmed?(
+    options: CallId & { callId?: string; inputEnabled: boolean; outputEnabled: boolean },
+  ): Promise<void>;
   setVideoEnabled?(options: CallId & { enabled: boolean }): Promise<void>;
   stats(options: CallId): Promise<NativeMediaStats>;
   close(options: CallId & { callId?: string }): Promise<void>;
@@ -109,6 +118,7 @@ export type AndroidPrewarmOptions = {
 };
 
 export type AndroidActivateOptions = {
+  callId?: string;
   inputEnabled?: boolean;
   supportsAnalysisSwap?: boolean;
   tapAtMs?: number;
@@ -161,6 +171,8 @@ export function createSafeNativeInstantConnectHooks(native: {
     providerSessionId: string;
     surface: CallConnectSurface;
     voiceCallId?: string;
+    audioOnly?: boolean;
+    videoEnabled?: boolean;
     supportsAnalysisSwap?: boolean;
   }) => Promise<ActivateConnectionResult>;
   revokeOpenAiConnection?: (options: { ticketId: string }) => Promise<unknown>;
@@ -278,6 +290,8 @@ type Hooks = {
     providerSessionId: string;
     surface: CallConnectSurface;
     voiceCallId?: string;
+    audioOnly?: boolean;
+    videoEnabled?: boolean;
     supportsAnalysisSwap?: boolean;
   }): Promise<ActivateConnectionResult>;
   revokeConnection?(ticketId: string): Promise<unknown>;
@@ -302,6 +316,7 @@ export class AndroidOpenAiMedia {
   #listeners: Promise<PluginListenerHandle>[];
   signalingStarted = false;
   #teardownEpoch: number;
+  #activeCallId?: string;
   #providerSessionId?: string;
   #suppressDisconnect = false;
   #marks: CallConnectStageTimestamps = {};
@@ -310,6 +325,7 @@ export class AndroidOpenAiMedia {
     answerSdp: string;
     expiresAtMs: number;
     warmedAtMs: number;
+    videoEnabled: boolean;
     answerApplied: boolean;
     consumed: boolean;
   };
@@ -326,8 +342,9 @@ export class AndroidOpenAiMedia {
     private session: Session,
     private hooks: Hooks,
     private native = bridge,
-    readonly callId?: string,
+    callId?: string,
   ) {
+    this.#activeCallId = callId;
     this.#teardownEpoch = session.connectionEpoch;
     this.#listeners = [
       native.addListener("state", ({ id: peerId, state }) => {
@@ -340,7 +357,7 @@ export class AndroidOpenAiMedia {
           this.#closed = true;
           this.#resolveReady();
           if (!this.#suppressDisconnect) {
-            hooks.disconnected();
+            this.hooks.disconnected();
           }
         }
       }),
@@ -371,9 +388,26 @@ export class AndroidOpenAiMedia {
           this.#started = true;
           this.#resolveReady();
         }
-        hooks.event(value as Record<string, unknown>);
+        this.hooks.event(value as Record<string, unknown>);
       }),
     ];
+  }
+
+  get callId(): string | undefined {
+    return this.#activeCallId;
+  }
+
+  /** Rebinds live call callbacks when an idle prewarmed peer is adopted by an active voice call. */
+  rebindActiveHooks(
+    next: Pick<Hooks, "current" | "event" | "disconnected"> & { stage?: Hooks["stage"] },
+  ) {
+    this.hooks = {
+      ...this.hooks,
+      current: next.current,
+      event: next.event,
+      disconnected: next.disconnected,
+      ...(next.stage !== undefined ? { stage: next.stage } : {}),
+    };
   }
 
   private current() {
@@ -452,7 +486,9 @@ export class AndroidOpenAiMedia {
       id: this.id,
       sendOnly,
       ...dcid,
-      ...(this.callId && { callId: this.callId }),
+      ...(this.#activeCallId && { callId: this.#activeCallId }),
+      prewarm: true,
+      startMuted: true,
       inputEnabled: false,
       outputEnabled: false,
       ...(options.measurePlayback && { measurePlayback: true }),
@@ -472,7 +508,7 @@ export class AndroidOpenAiMedia {
       sdp,
       ...dcid,
       surface,
-      ...(this.callId ? { voiceCallId: this.callId } : {}),
+      ...(this.#activeCallId ? { voiceCallId: this.#activeCallId } : {}),
       audioOnly: !videoEnabled,
       ...(videoEnabled ? { videoEnabled: true } : {}),
     });
@@ -498,6 +534,7 @@ export class AndroidOpenAiMedia {
       answerSdp: warmed.answerSdp,
       expiresAtMs: warmed.expiresAtMs,
       warmedAtMs: Date.now(),
+      videoEnabled,
       answerApplied,
       consumed: false,
     };
@@ -531,6 +568,9 @@ export class AndroidOpenAiMedia {
     }
 
     this.assertCurrent();
+    if (options.callId && !this.#activeCallId) {
+      this.#activeCallId = options.callId;
+    }
     this.signalingStarted = true;
     const desiredInput = options.inputEnabled ?? true;
     this.#inputEnabled = desiredInput;
@@ -547,11 +587,27 @@ export class AndroidOpenAiMedia {
       this.#marks.answerAppliedAtMs = performance.now();
       this.assertCurrent();
     }
-    await this.native.setAudio({
-      id: this.id,
-      inputEnabled: this.#inputEnabled,
-      outputEnabled: this.#outputEnabled,
-    });
+    let activatedNativePrewarm = false;
+    if (this.native.activatePrewarmed) {
+      try {
+        await this.native.activatePrewarmed({
+          id: this.id,
+          ...(this.#activeCallId ? { callId: this.#activeCallId } : {}),
+          inputEnabled: this.#inputEnabled,
+          outputEnabled: this.#outputEnabled,
+        });
+        activatedNativePrewarm = true;
+      } catch (error) {
+        if (!isCapacitorUnimplementedError(error)) throw error;
+      }
+    }
+    if (!activatedNativePrewarm) {
+      await this.native.setAudio({
+        id: this.id,
+        inputEnabled: this.#inputEnabled,
+        outputEnabled: this.#outputEnabled,
+      });
+    }
     this.assertCurrent();
     this.#negotiated = true;
 
@@ -596,7 +652,8 @@ export class AndroidOpenAiMedia {
       ticketId: warm.ticketId,
       providerSessionId,
       surface,
-      ...(this.callId ? { voiceCallId: this.callId } : {}),
+      ...(this.#activeCallId ? { voiceCallId: this.#activeCallId } : {}),
+      ...(warm.videoEnabled ? { audioOnly: false, videoEnabled: true } : {}),
       ...(options.supportsAnalysisSwap !== undefined
         ? { supportsAnalysisSwap: options.supportsAnalysisSwap }
         : {}),
@@ -632,7 +689,7 @@ export class AndroidOpenAiMedia {
       id: this.id,
       sendOnly,
       ...dcid,
-      ...(this.callId && { callId: this.callId }),
+      ...(this.#activeCallId && { callId: this.#activeCallId }),
       ...(!inputEnabled && { inputEnabled }),
       ...(measurePlayback && { measurePlayback }),
       ...(typeof outputGain === "number" && Number.isFinite(outputGain) && outputGain !== 1
@@ -705,7 +762,7 @@ export class AndroidOpenAiMedia {
     const sample: CallConnectLatencySample = {
       sampleId: crypto.randomUUID(),
       voiceSessionId: this.session.sessionId,
-      ...(this.callId ? { callId: this.callId } : {}),
+      ...(this.#activeCallId ? { callId: this.#activeCallId } : {}),
       surface: this.hooks.surface ?? "android",
       connectMode: pending.connectMode,
       recordedAt: new Date().toISOString(),
@@ -795,7 +852,10 @@ export class AndroidOpenAiMedia {
     }
     return (this.#closing ??= (async () => {
       const results = await Promise.allSettled([
-        this.native.close({ id: this.id, ...(this.callId && { callId: this.callId }) }),
+        this.native.close({
+          id: this.id,
+          ...(this.#activeCallId && { callId: this.#activeCallId }),
+        }),
         ...this.#listeners.map(async (listener) => (await listener).remove()),
       ]);
       for (const result of results) if (result.status === "rejected") throw result.reason;

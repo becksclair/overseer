@@ -51,7 +51,10 @@ final class OverseerViewController: CAPBridgeViewController {
     liveCamera.stopFromSystem("backgrounded")
     device.foreground = false
     device.locality.cancel()
-    if audio.id == nil { device.suspend() }
+    if audio.id == nil {
+      media.closePrewarmedIfIdle()
+      device.suspend()
+    }
   }
 
   func foreground() {
@@ -144,6 +147,8 @@ final class DevicePlugin: CAPPlugin, CAPBridgedPlugin {
     "getSettingsCapabilities", "getDefaultSettings", "patchDefaultSettings",
     "getPhoneLineSettings", "putPhoneLineSettings", "getReminders",
     "ackReminderItem", "resumeReminder", "createOpenAiCall", "endOpenAiCall",
+    "warmOpenAiConnection", "activateOpenAiConnection", "revokeOpenAiConnection",
+    "reportCallLatency", "getCameraOwnerProfile", "getCameraOwnerModel",
     "createGeminiEphemeralToken", "uploadChatAttachment",
     "listPlugins", "listPluginEvents", "refreshPluginEvents", "updatePluginEventSubscription",
     "unsubscribePluginEvent", "installPlugin", "uninstallPlugin", "setPluginEnabled",
@@ -298,13 +303,17 @@ final class DevicePlugin: CAPPlugin, CAPBridgedPlugin {
         guard let device = try Enrollment.load() else {
           throw DeviceError("Enroll this iPad first")
         }
-        if ["createOpenAiCall", "createGeminiEphemeralToken", "uploadChatAttachment"].contains(
-          call.methodName),
+        if [
+          "createOpenAiCall", "activateOpenAiConnection", "createGeminiEphemeralToken",
+          "uploadChatAttachment",
+        ].contains(call.methodName),
           control?.owns(call) != true
         {
           throw DeviceError("Control session changed")
         }
-        if call.methodName == "createOpenAiCall", audio?.id != call.getString("voiceCallId") {
+        if ["createOpenAiCall", "activateOpenAiConnection"].contains(call.methodName),
+          audio?.id != call.getString("voiceCallId")
+        {
           throw DeviceError("Voice call ended")
         }
         let request = try DeviceAPI.request(device, call)
@@ -341,6 +350,142 @@ final class DevicePlugin: CAPPlugin, CAPBridgedPlugin {
   @objc func resumeReminder(_ call: CAPPluginCall) { execute(call) }
   @objc func createOpenAiCall(_ call: CAPPluginCall) { execute(call) }
   @objc func endOpenAiCall(_ call: CAPPluginCall) { execute(call) }
+  @objc func warmOpenAiConnection(_ call: CAPPluginCall) { execute(call) }
+  @objc func activateOpenAiConnection(_ call: CAPPluginCall) { execute(call) }
+  @objc func revokeOpenAiConnection(_ call: CAPPluginCall) { execute(call) }
+  @objc func reportCallLatency(_ call: CAPPluginCall) { execute(call) }
+
+  @objc func getCameraOwnerProfile(_ call: CAPPluginCall) {
+    Task { @MainActor in
+      do {
+        guard let device = try Enrollment.load() else {
+          call.resolve([
+            "status": 401,
+            "enrolled": false,
+            "profile": NSNull(),
+            "revision": NSNull(),
+            "revoked": true,
+          ])
+          return
+        }
+        var request = try device.request("/v1/camera/owner-profile")
+        request.httpMethod = "GET"
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        let (data, response) = try await DeviceAPI.session.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+          throw DeviceError("Invalid service response")
+        }
+        let code = http.statusCode
+        if code == 401 || code == 403 {
+          call.resolve([
+            "status": code,
+            "enrolled": false,
+            "profile": NSNull(),
+            "revision": NSNull(),
+            "revoked": true,
+          ])
+          return
+        }
+        if code == 404 || code == 501 {
+          call.resolve([
+            "status": code,
+            "enrolled": false,
+            "profile": NSNull(),
+            "revision": NSNull(),
+          ])
+          return
+        }
+        guard (200..<300).contains(code) else {
+          throw DeviceError("Overseer returned HTTP \(code)", "HTTP_\(code)")
+        }
+        guard data.count <= 256 * 1024 else {
+          throw DeviceError("Response too large")
+        }
+        var parsed: [String: Any] =
+          data.isEmpty
+          ? [:]
+          : ((try JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:])
+        parsed["status"] = code
+        call.resolve(parsed)
+      } catch { call.fail(error) }
+    }
+  }
+
+  @objc func getCameraOwnerModel(_ call: CAPPluginCall) {
+    Task { @MainActor in
+      do {
+        guard let device = try Enrollment.load() else {
+          call.resolve([
+            "status": 401,
+            "available": false,
+            "revoked": true,
+          ])
+          return
+        }
+        var request = try device.request("/v1/camera/owner-model")
+        request.httpMethod = "GET"
+        request.timeoutInterval = 120
+        var sentEtag: String?
+        if let rawEtag = call.getString("etag") {
+          let trimmed = rawEtag.trimmingCharacters(in: .whitespacesAndNewlines)
+          if !trimmed.isEmpty, trimmed.count <= 256,
+            trimmed.unicodeScalars.allSatisfy({ $0.value > 0x1f && $0.value != 0x7f })
+          {
+            request.setValue(trimmed, forHTTPHeaderField: "If-None-Match")
+            sentEtag = trimmed
+          }
+        }
+        let (data, response) = try await DeviceAPI.session.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+          throw DeviceError("Invalid service response")
+        }
+        let code = http.statusCode
+        let etag = http.value(forHTTPHeaderField: "ETag")
+        let modelName = http.value(forHTTPHeaderField: "X-Overseer-Model-Name")
+        if code == 304 {
+          var out: [String: Any] = ["status": 304, "notModified": true]
+          if let etag, !etag.isEmpty {
+            out["etag"] = etag
+          } else if let sentEtag {
+            out["etag"] = sentEtag
+          }
+          if let modelName, !modelName.isEmpty { out["modelName"] = modelName }
+          call.resolve(out)
+          return
+        }
+        if code == 401 || code == 403 {
+          call.resolve([
+            "status": code,
+            "available": false,
+            "revoked": true,
+          ])
+          return
+        }
+        if code == 404 || code == 501 {
+          call.resolve([
+            "status": code,
+            "available": false,
+            "reason": "owner_model_missing",
+          ])
+          return
+        }
+        guard (200..<300).contains(code) else {
+          throw DeviceError("Overseer returned HTTP \(code)", "HTTP_\(code)")
+        }
+        guard data.count <= 64 * 1024 * 1024 else {
+          throw DeviceError("Owner model response too large")
+        }
+        var out: [String: Any] = [
+          "status": code,
+          "available": true,
+          "base64": data.base64EncodedString(),
+        ]
+        if let etag, !etag.isEmpty { out["etag"] = etag }
+        if let modelName, !modelName.isEmpty { out["modelName"] = modelName }
+        call.resolve(out)
+      } catch { call.fail(error) }
+    }
+  }
   @objc func createGeminiEphemeralToken(_ call: CAPPluginCall) { execute(call) }
   @objc func uploadChatAttachment(_ call: CAPPluginCall) { execute(call) }
   @objc func listPlugins(_ call: CAPPluginCall) { execute(call) }

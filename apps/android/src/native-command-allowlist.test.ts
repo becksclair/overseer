@@ -15,6 +15,7 @@ test("Android native bridge admits only outbound Gemini control messages", async
   expect(commandTypes).toContain('"client.delivery.read"');
   expect(commandTypes).toContain('"client.delivery.ack"');
   expect(commandTypes).toContain('"client.late_outcome.retrieve"');
+  expect(commandTypes).toContain('"client.live_video.stats"');
   expect(commandTypes).toContain('"DraftRespond"');
   expect(commandTypes).toContain('"DraftEdit"');
   expect(commandTypes).toContain('"analysis-mode.set"');
@@ -38,6 +39,7 @@ test("Android native bridge admits only outbound Gemini control messages", async
   expect(iosCommands).toContain('"analysis-mode.set"');
   expect(iosCommands).toContain('"btw.ask"');
   expect(iosCommands).toContain('"btw.cancel"');
+  expect(iosCommands).toContain('"client.live_video.stats"');
   expect(iosCommands).not.toContain('"btw.result"');
   expect(iosCommands).not.toContain('"analysis-mode.result"');
 });

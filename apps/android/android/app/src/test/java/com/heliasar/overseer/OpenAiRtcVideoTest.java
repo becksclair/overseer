@@ -79,12 +79,18 @@ public class OpenAiRtcVideoTest {
         videoIn.put("framesEncoded", 99L);
         stats.put("video-in", new RTCStats(1L, "inbound-rtp", "video-in", videoIn));
 
+        Map<String, Object> codecH264 = new HashMap<>();
+        codecH264.put("mimeType", "video/H264");
+        stats.put("codec-h264", new RTCStats(1L, "codec", "codec-h264", codecH264));
+
         Map<String, Object> videoOut1 = new HashMap<>();
         videoOut1.put("kind", "video");
         videoOut1.put("bytesSent", 12_345L);
         videoOut1.put("framesEncoded", 42L);
         videoOut1.put("framesSent", 40L);
         videoOut1.put("packetsSent", 110L);
+        videoOut1.put("framesPerSecond", 12.46);
+        videoOut1.put("codecId", "codec-h264");
         stats.put("video-out-1", new RTCStats(1L, "outbound-rtp", "video-out-1", videoOut1));
 
         Map<String, Object> videoOut2 = new HashMap<>();
@@ -101,12 +107,41 @@ public class OpenAiRtcVideoTest {
         assertEquals(45L, result.framesEncoded());
         assertEquals(42L, result.framesSent());
         assertEquals(115L, result.packetsSent());
+        assertEquals(Double.valueOf(12.5), result.fps());
+        assertEquals("video/H264", result.codec());
 
         OpenAiRtcPeer.VideoStats empty = OpenAiRtcPeer.extractVideoStats(null);
         assertEquals(0L, empty.bytesSent());
         assertEquals(0L, empty.framesEncoded());
         assertEquals(0L, empty.framesSent());
         assertEquals(0L, empty.packetsSent());
+        assertNull(empty.fps());
+        assertNull(empty.codec());
+    }
+
+    @Test
+    public void normalizesVideoCodecDirectionAndDeltaFpsForDaemonStatsContract() {
+        assertEquals("video/H264", OpenAiRtcPeer.normalizeVideoCodec("video/H264"));
+        assertEquals("video/vp8", OpenAiRtcPeer.normalizeVideoCodec(" video/vp8 "));
+        assertNull(OpenAiRtcPeer.normalizeVideoCodec("H264"));
+        assertNull(OpenAiRtcPeer.normalizeVideoCodec("video/H264; level=3.1"));
+        assertNull(OpenAiRtcPeer.normalizeVideoCodec("a/"));
+        assertNull(OpenAiRtcPeer.normalizeVideoCodec(null));
+
+        assertEquals("sendonly", OpenAiRtcPeer.normalizeTransceiverDirection(RtpTransceiver.RtpTransceiverDirection.SEND_ONLY));
+        assertEquals("sendrecv", OpenAiRtcPeer.normalizeTransceiverDirection(RtpTransceiver.RtpTransceiverDirection.SEND_RECV));
+        assertEquals("recvonly", OpenAiRtcPeer.normalizeTransceiverDirection(RtpTransceiver.RtpTransceiverDirection.RECV_ONLY));
+        assertEquals("inactive", OpenAiRtcPeer.normalizeTransceiverDirection(RtpTransceiver.RtpTransceiverDirection.INACTIVE));
+        assertEquals("stopped", OpenAiRtcPeer.normalizeTransceiverDirection(RtpTransceiver.RtpTransceiverDirection.STOPPED));
+        assertNull(OpenAiRtcPeer.normalizeTransceiverDirection(null));
+
+        // Prefers valid reported fps, otherwise computes delta fps cleanly, otherwise null.
+        assertEquals(Double.valueOf(14.8), OpenAiRtcPeer.computeVideoFps(14.84, 50L, 2_000L, 20L, 1_000L));
+        assertEquals(Double.valueOf(12.0), OpenAiRtcPeer.computeVideoFps(null, 40L, 3_500L, 10L, 1_000L));
+        assertEquals(Double.valueOf(12.0), OpenAiRtcPeer.computeVideoFps(Double.NaN, 40L, 3_500L, 10L, 1_000L));
+        assertNull(OpenAiRtcPeer.computeVideoFps(null, 40L, 1_000L, -1L, -1L));
+        assertNull(OpenAiRtcPeer.computeVideoFps(null, 5L, 3_500L, 10L, 1_000L));
+        assertNull(OpenAiRtcPeer.computeVideoFps(null, 40L, 1_000L, 10L, 1_000L));
     }
 
     @Test

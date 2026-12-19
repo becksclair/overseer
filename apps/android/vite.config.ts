@@ -27,6 +27,15 @@ function copyOnnxWasmAssets(): Plugin {
   };
 }
 
+const ORT_DIST_DIR = path.dirname(require.resolve("onnxruntime-web/ort-wasm-simd-threaded.mjs"));
+
 export default defineConfig({
+  resolve: {
+    alias: {
+      // Resolve `@overseer/camera-vision`'s lazy `import("onnxruntime-web/wasm")` against
+      // `apps/android`'s installed `onnxruntime-web` extern-wasm ESM entry (`./ort-wasm/`).
+      "onnxruntime-web/wasm": path.join(ORT_DIST_DIR, "ort.wasm.min.mjs"),
+    },
+  },
   plugins: [copyOnnxWasmAssets()],
 });

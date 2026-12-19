@@ -2,6 +2,7 @@ package com.heliasar.overseer;
 
 import android.content.Context;
 import android.os.Handler;
+import android.os.SystemClock;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.PluginCall;
 import com.heliasar.overseer.media.OpenAiRtcPeer;
@@ -18,33 +19,44 @@ import org.json.JSONObject;
 /** Handset bridge for the native media connection and its diagnostic callbacks. */
 final class OpenAiMediaPeer extends OpenAiRtcPeer {
     final String id;
-    final String callId;
+    String callId;
     private final NativeOpenAiMediaPlugin plugin;
     private final OpenAiMediaStats metrics;
     private final long startedAt;
     private final Set<PluginCall> pendingStats = new HashSet<>();
     private boolean sessionStarted;
     private boolean answerApplied;
+    boolean prewarmed;
     boolean inputEnabled = true;
     boolean outputEnabled = true;
     boolean videoAllowed;
+    private long lastVideoFramesSent = -1L;
+    private long lastVideoStatsAtMs = -1L;
     private PluginCall pendingOffer;
     private PluginCall pendingAnswer;
 
     OpenAiMediaPeer(String id, String callId, NativeOpenAiMediaPlugin plugin, Handler main,
                     boolean negotiated, long startedAt) {
+        this(id, callId, plugin, main, negotiated, startedAt, false);
+    }
+
+    OpenAiMediaPeer(String id, String callId, NativeOpenAiMediaPlugin plugin, Handler main,
+                    boolean negotiated, long startedAt, boolean prewarmed) {
         super(main, negotiated);
         this.id = id;
         this.callId = callId;
         this.plugin = plugin;
         this.startedAt = startedAt;
+        this.prewarmed = prewarmed;
         metrics = new OpenAiMediaStats(startedAt);
         metrics.mark("sdkReady");
     }
 
     void offer(Context context, PluginCall call, boolean sendOnly) {
         pendingOffer = call;
-        inputEnabled = call.getBoolean("inputEnabled", true);
+        boolean startMuted = prewarmed || call.getBoolean("startMuted", false);
+        inputEnabled = startMuted ? false : call.getBoolean("inputEnabled", true);
+        outputEnabled = startMuted ? false : call.getBoolean("outputEnabled", true);
         boolean enableVideo = call.getBoolean("videoEnabled", false);
         videoAllowed = enableVideo;
         Double outputGain = call.getDouble("outputGain");
@@ -53,9 +65,9 @@ final class OpenAiMediaPeer extends OpenAiRtcPeer {
             .setAudioBufferCallback(metrics::measureInput);
         if (BuildConfig.DEBUG && call.getBoolean("measurePlayback", false))
             audio.setPlaybackSamplesReadyCallback(metrics::measurePlayout);
-        boolean focus = !CallAudioPlugin.isInterrupted(callId);
+        boolean focus = !prewarmed && callId != null && !CallAudioPlugin.isInterrupted(callId);
         open(audio.createAudioDeviceModule(), sendOnly, focus && inputEnabled, focus && outputEnabled,
-            enableVideo, sdp -> {
+            enableVideo, prewarmed, sdp -> {
                 metrics.local = new OpenAiMediaStats.Description(sdp);
                 pendingOffer.resolve(new JSObject().put("sdp", sdp));
                 pendingOffer = null;
@@ -72,20 +84,39 @@ final class OpenAiMediaPeer extends OpenAiRtcPeer {
         acceptAnswer(sdp, remote -> {
             metrics.remote = new OpenAiMediaStats.Description(remote);
             answerApplied = true;
-            applyVideo(NativeOpenAiMediaPlugin.isCameraAttached());
+            if (prewarmed) {
+                setAudio(false, false);
+            } else {
+                applyAudio();
+                applyVideo(NativeOpenAiMediaPlugin.isCameraAttached());
+            }
             pendingAnswer.resolve();
             pendingAnswer = null;
         });
     }
 
+    void activatePrewarmed(String activeCallId, boolean enableInput, boolean enableOutput) {
+        callId = activeCallId;
+        prewarmed = false;
+        inputEnabled = enableInput;
+        outputEnabled = enableOutput;
+        boolean focus = callId != null && !CallAudioPlugin.isInterrupted(callId);
+        ensureAudioTrackAttached(focus && inputEnabled, focus && outputEnabled);
+        applyVideo(NativeOpenAiMediaPlugin.isCameraAttached());
+    }
+
     void applyAudio() {
-        boolean focus = !CallAudioPlugin.isInterrupted(callId);
-        setAudio(focus && inputEnabled, focus && outputEnabled);
+        if (prewarmed) {
+            setAudio(false, false);
+            return;
+        }
+        boolean focus = callId != null && !CallAudioPlugin.isInterrupted(callId);
+        ensureAudioTrackAttached(focus && inputEnabled, focus && outputEnabled);
     }
 
     void applyVideo(boolean cameraAttached) {
         if (!hasVideoTransceiver()) return;
-        setVideoSending(answerApplied && videoAllowed && cameraAttached);
+        setVideoSending(!prewarmed && answerApplied && videoAllowed && cameraAttached);
     }
 
     void send(PluginCall call) {
@@ -127,24 +158,41 @@ final class OpenAiMediaPeer extends OpenAiRtcPeer {
             result.put("dataChannel", new JSObject().put("negotiated", negotiated)
                 .put("id", channelId < 0 ? JSONObject.NULL : channelId)
                 .put("readyState", OpenAiMediaStats.name(channel.state())));
-            result.put("track", new JSObject().put("enabled", microphone.enabled())
-                .put("muted", source.state() == MediaSource.State.MUTED)
-                .put("readyState", OpenAiMediaStats.name(microphone.state())));
-            RtpTransceiver.RtpTransceiverDirection direction = transceiver.getCurrentDirection();
-            result.put("transceiver", new JSObject().put("direction", OpenAiMediaStats.name(transceiver.getDirection()))
+            result.put("track", new JSObject()
+                .put("enabled", microphone != null && microphone.enabled())
+                .put("muted", source == null || source.state() == MediaSource.State.MUTED)
+                .put("readyState", microphone == null ? "ended" : OpenAiMediaStats.name(microphone.state())));
+            RtpTransceiver.RtpTransceiverDirection direction = transceiver != null ? transceiver.getCurrentDirection() : null;
+            result.put("transceiver", new JSObject()
+                .put("direction", transceiver == null ? JSONObject.NULL : OpenAiMediaStats.name(transceiver.getDirection()))
                 .put("currentDirection", direction == null ? JSONObject.NULL : OpenAiMediaStats.name(direction)));
+            long nowMs = SystemClock.elapsedRealtime();
             VideoStats videoStats = extractVideoStats(report);
+            Double fps = computeVideoFps(
+                videoStats.fps(),
+                videoStats.framesSent(),
+                nowMs,
+                lastVideoFramesSent,
+                lastVideoStatsAtMs
+            );
+            lastVideoFramesSent = videoStats.framesSent();
+            lastVideoStatsAtMs = nowMs;
+            String currentVideoDirection = videoTransceiver != null
+                ? normalizeTransceiverDirection(videoTransceiver.getCurrentDirection())
+                : null;
             JSObject video = new JSObject()
                 .put("enabled", hasVideoTransceiver())
                 .put("sending", isVideoSending())
                 .put("bytesSent", videoStats.bytesSent())
                 .put("framesEncoded", videoStats.framesEncoded())
                 .put("framesSent", videoStats.framesSent())
-                .put("packetsSent", videoStats.packetsSent());
+                .put("packetsSent", videoStats.packetsSent())
+                .put("fps", fps == null ? JSONObject.NULL : fps)
+                .put("codec", videoStats.codec() == null ? JSONObject.NULL : videoStats.codec())
+                .put("currentDirection", currentVideoDirection == null ? JSONObject.NULL : currentVideoDirection);
             if (videoTransceiver != null) {
-                RtpTransceiver.RtpTransceiverDirection videoDirection = videoTransceiver.getCurrentDirection();
-                video.put("direction", OpenAiMediaStats.name(videoTransceiver.getDirection()))
-                    .put("currentDirection", videoDirection == null ? JSONObject.NULL : OpenAiMediaStats.name(videoDirection));
+                String videoDir = normalizeTransceiverDirection(videoTransceiver.getDirection());
+                video.put("direction", videoDir == null ? JSONObject.NULL : videoDir);
             }
             result.put("video", video);
             call.resolve(result);
