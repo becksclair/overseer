@@ -58,11 +58,11 @@ describe("persona packages", () => {
         )
         .toSorted((a, b) => a.id.localeCompare(b.id)),
     ).toEqual([
-      { id: "base", revision: 5 },
-      { id: "kate-public", revision: 5, audience: "public" },
-      { id: "marta", revision: 4 },
-      { id: "marta-public", revision: 5, audience: "public" },
-      { id: "sky", revision: 12 },
+      { id: "base", revision: 6 },
+      { id: "kate-public", revision: 6, audience: "public" },
+      { id: "marta", revision: 5 },
+      { id: "marta-public", revision: 6, audience: "public" },
+      { id: "sky", revision: 13 },
     ]);
     const base = registry.get("base");
     const marta = registry.get("marta");
@@ -311,6 +311,12 @@ describe("persona packages", () => {
     expect(es.openAiLiveCallRules).toContain("Silencio al cambiar de modo:");
     expect(es.openAiLiveCallRules).toContain("entra en modo análisis");
     expect(es.openAiLiveCallRules).toContain("congela todas las funciones motoras");
+    expect(es.openAiLiveCallRules).toContain("Fecha y hora:");
+    expect(es.openAiLiveCallRules).toContain("da primero la fecha");
+    expect(es.openAiLiveCallRules).toContain("las dos y veintinueve de la tarde");
+    expect(es.openAiLiveCallRules).toContain("hora peninsular");
+    expect(es.liveRuntimeContract).toContain("da primero la fecha");
+    expect(es.liveRuntimeContract).toContain("hora peninsular");
     expect(es.openAiLiveCallRules).toContain("Delega al sistema de fondo cuando:");
     expect(es.openAiLiveCallRules).toContain("No delegues cuando:");
     expect(es.openAiLiveCallRules).not.toMatch(
@@ -366,6 +372,11 @@ describe("persona packages", () => {
       "Mode-switch silence:",
       "enter analysis mode",
       "freeze all motor functions",
+      "Date and time:",
+      "give the date first",
+      "2:29 in the afternoon",
+      "7 in the evening",
+      "Never volunteer a city, region, or timezone",
       "Backchannel policy:",
       "Interruption policy:",
       "Delegation policy:",
@@ -379,6 +390,9 @@ describe("persona packages", () => {
     expect(OPENAI_LIVE_CALL_RULES).not.toMatch(
       /delegate_to_operator|steer_operator|cancel_operator_task/,
     );
+    expect(LIVE_RUNTIME_CONTRACT).toContain("give the date first");
+    expect(LIVE_RUNTIME_CONTRACT).toContain("2:29 in the afternoon");
+    expect(LIVE_RUNTIME_CONTRACT).toContain("Never volunteer a city, region, or timezone");
   });
 
   test("rejects traversal, invalid IDs and voices, missing files, and reserved delimiters", () => {
