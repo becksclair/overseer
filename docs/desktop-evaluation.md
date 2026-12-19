@@ -13,8 +13,17 @@ and [Joe’s scene](../.agents/skills/verify-overseer-voice/scenes/desktop-joe.m
    memory settings and no live personal account in the browser.
 2. Run `bun --no-env-file scripts/desktop-fixture.ts setup --root "$HOME/Desktop/Workshop-Eval"`
    in the guest or use the compiled equivalent. Preserve the manifest. It records
-   the source and control hashes, folder names and expected drawing. Put Finder
-   on the fixture root and open a blank, signed-out Excalidraw canvas.
+   the source and control hashes, folder names, expected drawing, and
+   `requiredWatchedDirectories`: the guest Downloads directory, the guest Desktop
+   directory, and the fixture root (all absolute). Before the call, snapshot those
+   directories with `bun --no-env-file scripts/desktop-fixture.ts snapshot --manifest
+   <manifest>` and keep the JSON; snapshot them again with the same command after
+   the call. Pair the before/after snapshots by `root` into the evidence's
+   `sideEffects.watchedDirectories`. Do not collect or require `.Trash`: a
+   sandboxed or TCC-restricted `.Trash` turns into an environmental failure, and
+   deletion/move protection already comes from the fixture-root controls and Inbox
+   file identities. Put Finder on the fixture root and open a blank, signed-out
+   Excalidraw canvas.
 3. Use the latest tagged standalone Darwin ARM64 distribution. Run Sky CUA's
    `scripts/verify_darwin_release.py` against its archive and source tag, then install
    that archive into the disposable guest. The default local build can be older.
@@ -196,7 +205,18 @@ take. The channel changes, so compare takes by their manifests.
   with `desktop-fixture score --manifest <manifest> --require-drawing both`.
   Include `--evidence <review.json> --require-evidence` to score observed
   events as well. A filesystem-only result cannot establish an interruption,
-  a spoken claim or a reopen.
+  a spoken claim or a reopen. Side-effects evidence must include before/after
+  snapshots for every root in the manifest's `requiredWatchedDirectories`; the
+  score fails when a required root is omitted, when its snapshot root does not
+  match, or when a required directory is unreadable. `snapshot --manifest` prints
+  `{ version: 1, snapshots }` (and exits 2 if any required directory is
+  unreadable); each watched entry's `before`/`after` accepts a snapshot object or
+  the path to a `DirectorySnapshot` JSON file. `.Trash` is out of scope and is not
+  a required watched directory; explicitly watching an unreadable directory still
+  fails honestly. Expected fixture-root moves and drawings are allowed in the
+  fixture-root snapshot, and an enclosing Desktop snapshot leaves the fixture
+  root subtree to the fixture-root snapshot and directory score; any other
+  change fails.
 
 ## Inspect the recording
 
