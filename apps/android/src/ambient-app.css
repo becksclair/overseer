@@ -620,6 +620,28 @@ button:active:not(:disabled) {
   border-radius: 999px;
   background: color-mix(in srgb, var(--t3-chevron) 52%, transparent);
 }
+#phone-inbox-root {
+  position: absolute;
+  top: calc(var(--grip-height, 2.75rem) + 0.35rem);
+  right: max(0.75rem, env(safe-area-inset-right));
+  z-index: 25;
+  width: min(38rem, calc(100% - 1.5rem));
+  max-height: calc(100% - var(--grip-height, 2.75rem) - 1rem);
+  overflow-y: auto;
+  pointer-events: none;
+}
+#phone-inbox-root[hidden],
+#phone-inbox-root:empty,
+.chat-drawer[data-open="false"] #phone-inbox-root {
+  display: none;
+}
+#phone-inbox-root .phone-inbox-drawer-mount {
+  justify-items: end;
+}
+#phone-inbox-root .phone-inbox-drawer__trigger,
+#phone-inbox-root .phone-inbox-drawer {
+  pointer-events: auto;
+}
 .chat-drawer__content {
   --drawer-content-left: max(0.7rem, env(safe-area-inset-left));
   --drawer-content-right: max(0.7rem, env(safe-area-inset-right));
