@@ -968,6 +968,30 @@
   text-align: center;
 }
 
+.ac-empty--loading {
+  gap: 0.45rem;
+}
+
+.ac-spinner {
+  color: var(--ac-accent);
+  animation: ac-spin 0.9s linear infinite;
+}
+
+@keyframes ac-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.ac-selection-error {
+  padding: 0.45rem 0.85rem;
+  border-bottom: 1px solid var(--t3-danger-border);
+  background: var(--t3-danger);
+  color: var(--t3-danger-foreground);
+  font-size: 0.76rem;
+  font-weight: 600;
+}
+
 .ac-empty__title {
   margin: 0;
   font-weight: 650;
@@ -1025,6 +1049,10 @@
   .ac-turn-row,
   .ac-meter__fill {
     transition: none;
+  }
+
+  .ac-spinner {
+    animation: none;
   }
 }
 

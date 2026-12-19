@@ -9,6 +9,7 @@ import {
   AnalysisCompanionStateManager,
   createFlightRecorderCompanionProviders,
 } from "./analysis-companion-state.ts";
+import { SessionFlightRecorder } from "./analysis-flight-recorder.ts";
 
 const sampleSummary: AnalysisTurnSummary = {
   turnId: "turn-1",
@@ -80,7 +81,7 @@ const sampleContext: AnalysisContextAtTurnRecord = {
 };
 
 describe("AnalysisCompanionStateManager", () => {
-  test("enters, auto-selects latest turn, synchronizes user and assistant selections, and fences epochs and owners", async () => {
+  test("enters, auto-selects latest turn, synchronizes user and assistant selections, resets assistant source on refresh, and fences epochs/owners", async () => {
     const manager = new AnalysisCompanionStateManager({
       providers: {
         getLive: () => ({
@@ -181,7 +182,7 @@ describe("AnalysisCompanionStateManager", () => {
       expect(userSelected.message.inspectedTurn?.turnId).toBe("turn-1");
     }
 
-    // Assistant selection overrides selectionSource to "assistant" and defaults view to inspector.
+    // Assistant selection sets selectionSource to "assistant" and defaults view to inspector.
     const assistantSelected = await manager.selectFromAssistant("sess-1", {
       turnId: "turn-2",
     });
@@ -193,7 +194,7 @@ describe("AnalysisCompanionStateManager", () => {
       expect(assistantSelected.message.revision).toBe(3);
     }
 
-    // Recording self-query timing attaches to live snapshot on refresh.
+    // Routine telemetry refresh resets sticky "assistant" source to "auto" (S8).
     expect(
       manager.recordQueryTiming("sess-1", {
         querySeq: 1,
@@ -207,6 +208,73 @@ describe("AnalysisCompanionStateManager", () => {
     const refreshed = await manager.refresh("sess-1");
     expect(refreshed?.live.latestQueryTiming?.totalMs).toBe(420);
     expect(refreshed?.revision).toBe(4);
+    expect(refreshed?.selectionSource).toBe("auto");
+  });
+
+  test("generation fencing prevents exit during enter() or select() from resurrecting RAM state or emitting late active snapshots (S3)", async () => {
+    const listGate = Promise.withResolvers<AnalysisTurnSummary[]>();
+    const liveGate = Promise.withResolvers<ReturnType<typeof emptyAnalysisCompanionLiveSnapshot>>();
+    let useLiveGate = false;
+
+    const manager = new AnalysisCompanionStateManager({
+      providers: {
+        listTurns: () => listGate.promise,
+        getLive: () => (useLiveGate ? liveGate.promise : emptyAnalysisCompanionLiveSnapshot()),
+        getTurn: () => sampleTurn,
+        getContextAtTurn: () => sampleContext,
+      },
+    });
+
+    // Race 1: Immediate exit while enter() is awaiting listTurns.
+    const pendingEnter = manager.enter("sess-race", {
+      connectionEpoch: 1,
+      analysisEpoch: 1,
+      isOwner: true,
+    });
+    // Entry was reserved synchronously so exit() can immediately tear it down and emit active=false.
+    expect(manager.isActive("sess-race")).toBe(true);
+    const teardown1 = manager.exit("sess-race");
+    expect(teardown1?.active).toBe(false);
+    expect(manager.isActive("sess-race")).toBe(false);
+
+    listGate.resolve([sampleSummary]);
+    const lateEnterMsg = await pendingEnter;
+    expect(lateEnterMsg).toBeNull();
+    expect(manager.isActive("sess-race")).toBe(false);
+    expect(manager.getSelection("sess-race")).toBeUndefined();
+
+    // Race 2: Exit while selectFromClient() is awaiting getLive inside #buildMessage.
+    const manager2 = new AnalysisCompanionStateManager({
+      providers: {
+        listTurns: () => [sampleSummary],
+        getLive: () => (useLiveGate ? liveGate.promise : emptyAnalysisCompanionLiveSnapshot()),
+        getTurn: () => sampleTurn,
+        getContextAtTurn: () => sampleContext,
+      },
+    });
+    const entered = await manager2.enter("sess-race-2", {
+      connectionEpoch: 2,
+      analysisEpoch: 1,
+      isOwner: true,
+    });
+    expect(entered?.active).toBe(true);
+
+    useLiveGate = true;
+    const pendingSelect = manager2.selectFromClient("sess-race-2", {
+      connectionEpoch: 2,
+      analysisEpoch: 1,
+      turnId: "turn-1",
+      view: "inspector",
+      isOwner: true,
+    });
+    await Promise.resolve();
+    const teardown2 = manager2.exit("sess-race-2");
+    expect(teardown2?.active).toBe(false);
+
+    liveGate.resolve(emptyAnalysisCompanionLiveSnapshot());
+    const lateSelect = await pendingSelect;
+    expect(lateSelect).toMatchObject({ ok: false, code: "INACTIVE" });
+    expect(manager2.isActive("sess-race-2")).toBe(false);
   });
 
   test("teardown clears RAM state immediately and emits active=false with empty payload", async () => {
@@ -269,93 +337,136 @@ describe("AnalysisCompanionStateManager", () => {
     expect(JSON.stringify(msg)).not.toContain(secret);
   });
 
-  test("flight-recorder adapter builds grounded baseline turns and marks unavailable fields explicitly", async () => {
-    const providers = createFlightRecorderCompanionProviders({
-      getSessionState: () => ({
-        sessionId: "sess-fr",
-        analysisMode: true,
-        standby: false,
-        register: "casual",
-        liveContextUsageRatio: 0.35,
-        desktopAccess: { mode: "read", expired: false, held: false },
-        camera: { active: true },
-        tasks: { active: { taskId: "task-1", state: "active" }, waiting: null },
-        availableReplayTools: ["desktop_observe"],
-        boundSessionTools: ["desktop_observe", "desktop_click", "end_voice_call"],
-        callCost: {
-          totalCostUsd: 0.12,
-          voiceCostUsd: 0.08,
-          llmCostUsd: 0.04,
-          voiceActiveSeconds: 95,
-          voicePausedSeconds: 0,
-          totalTokens: 1200,
-          cachedInputTokens: 300,
-          subscriptionTokens: 0,
-          callCostFormatted: "12 cents",
-          callDurationFormatted: "1 minute and 35 seconds",
-        },
-      }),
-      inspectLiveVideo: () => ({
-        activeSource: "camera",
-        cameraActive: true,
-        latestFrame: { timestampMs: 1_760_000_000_000, ageMs: 450, width: 640, height: 480 },
-      }),
-      flightRecorder: {
-        query: () => ({
-          events: [
-            {
-              seq: 1,
-              timestampMs: 1_760_000_000_000,
-              category: "gateway",
-              event: "user_turn_final",
-              data: { turnId: "t-10", transcript: "Click the submit button", route: "delegation" },
-            },
-            {
-              seq: 2,
-              timestampMs: 1_760_000_000_200,
-              category: "judge",
-              event: "route_judge",
-              data: { choice: "delegate_operator", confidence: 0.85, threshold: 0.7 },
-              summary: "Routed to operator",
-            },
-            {
-              seq: 3,
-              timestampMs: 1_760_000_000_500,
-              category: "desktop",
-              event: "desktop_click_denied",
-              data: {
-                toolName: "desktop_click",
-                outcome: "denied",
-                code: "READ_ONLY",
-                durationMs: 5,
-              },
-              summary: "Blocked by read-only mode",
-            },
-          ],
+  test("flight-recorder adapter consumes real SessionFlightRecorder events (type + fields) and keeps live telemetry out of historical context (S2, S9)", async () => {
+    let clock = 1_760_000_000_000;
+    const recorder = new SessionFlightRecorder({ now: () => clock });
+    try {
+      recorder.record("turn", {
+        session: "sess-real-fr",
+        role: "user",
+        text: "Click the submit button",
+      });
+      clock += 100;
+      recorder.record("route.selected", {
+        session: "sess-real-fr",
+        route: "delegation",
+      });
+      clock += 150;
+      recorder.record("judge", {
+        session: "sess-real-fr",
+        questions: ["register"],
+        answer: { answers: [{ choice: "focused", confidence: 0.85 }] },
+      });
+      clock += 100;
+      recorder.record("tool.start", {
+        session: "sess-real-fr",
+        name: "desktop_observe",
+      });
+      clock += 50;
+      recorder.record("tool", {
+        session: "sess-real-fr",
+        name: "desktop_observe",
+        outcome: "action",
+        durationMs: 50,
+      });
+      clock += 50;
+      recorder.record("desktop.click", {
+        session: "sess-real-fr",
+        name: "desktop_click",
+        outcome: "denied",
+        code: "READ_ONLY",
+        reason: "Desktop access is read-only",
+        durationMs: 4,
+      });
+      clock += 50;
+      recorder.record("turn", {
+        session: "sess-real-fr",
+        role: "assistant",
+        text: "Desktop access is currently read-only.",
+      });
+
+      const providers = createFlightRecorderCompanionProviders({
+        getSessionState: () => ({
+          sessionId: "sess-real-fr",
+          analysisMode: true,
+          standby: false,
+          register: "focused",
+          liveContextUsageRatio: 0.35,
+          desktopAccess: { mode: "read", expired: false, held: false },
+          camera: { active: true },
+          tasks: { active: { taskId: "task-1", state: "active" }, waiting: null },
+          availableReplayTools: ["desktop_observe"],
+          boundSessionTools: ["desktop_observe", "desktop_click", "end_voice_call"],
+          callCost: {
+            totalCostUsd: 0.12,
+            voiceCostUsd: 0.08,
+            llmCostUsd: 0.04,
+            voiceActiveSeconds: 95,
+            voicePausedSeconds: 0,
+            totalTokens: 1200,
+            cachedInputTokens: 300,
+            subscriptionTokens: 0,
+            callCostFormatted: "12 cents",
+            callDurationFormatted: "1 minute and 35 seconds",
+          },
         }),
-      },
-      now: () => 1_760_000_001_000,
-      timeZone: "UTC",
-    });
+        inspectLiveVideo: () => ({
+          activeSource: "camera",
+          cameraActive: true,
+          recentCompaction: { beforeRatio: 0.82, afterRatio: 0.35 },
+          latestFrame: { timestampMs: clock - 450, ageMs: 450, width: 640, height: 480 },
+        }),
+        flightRecorder: recorder,
+        now: () => clock,
+        timeZone: "UTC",
+      });
 
-    const live = await providers.getLive("sess-fr");
-    expect(live.register).toBe("casual");
-    expect(live.boundToolCount).toBe(3);
-    expect(live.activeTaskCount).toBe(1);
-    expect(live.latestFrameAgeMs).toBe(450);
+      // Live view gets current camera + frame age + bound tool count.
+      const live = await providers.getLive("sess-real-fr");
+      expect(live.register).toBe("focused");
+      expect(live.boundToolCount).toBe(3);
+      expect(live.activeTaskCount).toBe(1);
+      expect(live.videoSource).toBe("camera");
+      expect(live.latestFrameAgeMs).toBe(450);
 
-    const timeline = await providers.listTurns("sess-fr");
-    expect(timeline).toHaveLength(1);
-    expect(timeline[0]?.turnId).toBe("t-10");
-    expect(timeline[0]?.hasDeniedTool).toBe(true);
+      // Timeline parses real SessionFlightRecorder events (not empty []).
+      const timeline = await providers.listTurns("sess-real-fr");
+      expect(timeline).toHaveLength(1);
+      expect(timeline[0]?.heardExcerpt).toBe("Click the submit button");
+      expect(timeline[0]?.route).toBe("delegation");
+      expect(timeline[0]?.decisionConfidence).toBe(0.85);
+      expect(timeline[0]?.toolCount).toBe(2); // tool.start skipped; desktop_observe + desktop_click counted
+      expect(timeline[0]?.hasDeniedTool).toBe(true);
 
-    const turn = await providers.getTurn("sess-fr", "t-10");
-    expect(turn?.decisions[0]?.chosen).toBe("delegate_operator");
-    expect(turn?.toolExecutions[0]?.gateStatus).toBe("denied");
-    expect(turn?.omissions?.[0]?.reason).toBe("unavailable");
+      const turnId = timeline[0]!.turnId;
+      const turn = await providers.getTurn("sess-real-fr", turnId);
+      expect(turn?.responseExcerpt).toBe("Desktop access is currently read-only.");
+      expect(turn?.decisions[0]).toMatchObject({
+        kind: "register",
+        chosen: "focused",
+        confidence: 0.85,
+      });
+      expect(turn?.toolExecutions.map((t) => [t.toolName, t.gateStatus])).toEqual([
+        ["desktop_observe", "allowed"],
+        ["desktop_click", "denied"],
+      ]);
 
-    const ctx = await providers.getContextAtTurn("sess-fr", "t-10");
-    expect(ctx?.visual?.source).toBe("camera");
-    expect(ctx?.omissions?.some((o) => o.field === "inspectedContext.memory")).toBe(true);
+      // S9: Historical context must NOT stamp current live camera or recent compaction onto turns.
+      const ctx = await providers.getContextAtTurn("sess-real-fr", turnId);
+      expect(ctx?.visual).toBeNull();
+      expect(ctx?.compactionBeforeTurn).toBeNull();
+      expect(ctx?.memory).toBeNull();
+      expect(ctx?.grounding).toBe("unknown");
+      expect(ctx?.omissions?.map((o) => o.field)).toEqual(
+        expect.arrayContaining([
+          "inspectedContext.memory",
+          "inspectedContext.visual",
+          "inspectedContext.compactionBeforeTurn",
+          "inspectedContext.instructionCategories",
+        ]),
+      );
+    } finally {
+      recorder.close();
+    }
   });
 });

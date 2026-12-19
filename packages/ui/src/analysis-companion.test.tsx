@@ -180,9 +180,22 @@ describe("mountAnalysisCompanion bidirectional sync and teardown", () => {
     expect(element.props.snapshot?.selectedTurnId).toBe("turn-3");
     expect(element.props.snapshot?.selectionSource).toBe("assistant");
 
-    // User tapping a turn invokes onSelect with analysisEpoch, turnId, and view.
+    // User tapping a turn invokes onSelect with requestId, analysisEpoch, turnId, and view,
+    // and enters pending state without rendering stale mismatched inspector evidence (S7).
     element.props.onSelectTurn("turn-1", "inspector");
-    expect(selections).toEqual([{ analysisEpoch: 1, turnId: "turn-1", view: "inspector" }]);
+    expect(selections).toHaveLength(1);
+    expect(selections[0]).toMatchObject({
+      analysisEpoch: 1,
+      turnId: "turn-1",
+      view: "inspector",
+    });
+    const pendingEl = rendered.at(-1) as ReactElement<AnalysisCompanionProps>;
+    expect(pendingEl.props.pendingTurnId).toBe("turn-1");
+    const pendingHtml = renderToStaticMarkup(pendingEl);
+    expect(pendingHtml).toContain('data-pending="true"');
+    expect(pendingHtml).toContain("Loading turn details");
+    expect(pendingHtml).not.toContain("User barge-in after 410ms");
+    expect(pendingHtml).not.toContain("Camera frame freshness check");
 
     // Stale revision for the same epoch is ignored.
     const beforeStaleRev = controller.getSnapshot()?.revision;
@@ -204,6 +217,197 @@ describe("mountAnalysisCompanion bidirectional sync and teardown", () => {
     // Explicit clear() and dispose() clean up cleanly.
     controller.dispose();
     expect(unmounted).toBe(true);
+  });
+
+  test("preserves connection watermark across exit so delayed stale active/inactive frames are dropped (S4)", () => {
+    const host = { hidden: true } as HTMLElement;
+    const rendered: Array<React.ReactNode> = [];
+    const controller = mountAnalysisCompanion(host, {
+      surface: "desktop",
+      createRoot: () => ({
+        render(node) {
+          rendered.push(node);
+        },
+        unmount() {},
+      }),
+      onSelect() {},
+    });
+
+    // Enter epoch 2, rev 3.
+    const epoch2Rev3 = {
+      ...ANALYSIS_COMPANION_FIXTURE_DELEGATION_DENIED,
+      analysisEpoch: 2,
+      revision: 3,
+      selectionSource: "assistant" as const,
+    };
+    controller.applyMessage(epoch2Rev3);
+    expect(controller.isExpanded()).toBe(true);
+
+    // Delayed teardown from OLDER epoch 1 must NOT wipe active epoch 2.
+    controller.applyMessage({
+      ...epoch2Rev3,
+      analysisEpoch: 1,
+      revision: 99,
+      active: false,
+      selectedTurnId: null,
+      timeline: [],
+      inspectedTurn: null,
+      inspectedContext: null,
+    });
+    expect(controller.getSnapshot()?.analysisEpoch).toBe(2);
+    expect(controller.isExpanded()).toBe(true);
+
+    // Local clear() on Analysis Mode exit preserves watermark so delayed rev 2 or rev 3 active frame
+    // from the exited epoch cannot repopulate or reopen the console.
+    controller.clear();
+    expect(controller.getSnapshot()).toBeNull();
+    expect(controller.isExpanded()).toBe(false);
+
+    controller.applyMessage({ ...epoch2Rev3, revision: 2 });
+    controller.applyMessage({ ...epoch2Rev3, revision: 3 });
+    expect(controller.getSnapshot()).toBeNull();
+    expect(controller.isExpanded()).toBe(false);
+    expect(host.hidden).toBe(true);
+
+    // A genuinely newer epoch (epoch 3, rev 1) IS accepted.
+    controller.applyMessage({
+      ...epoch2Rev3,
+      analysisEpoch: 3,
+      revision: 1,
+      selectionSource: "auto",
+    });
+    expect(controller.getSnapshot()?.analysisEpoch).toBe(3);
+
+    // resetConnection clears the watermark for a brand new call/connection.
+    controller.clear({ resetConnection: true });
+    controller.applyMessage({
+      ...epoch2Rev3,
+      analysisEpoch: 1,
+      revision: 1,
+      selectionSource: "auto",
+    });
+    expect(controller.getSnapshot()?.analysisEpoch).toBe(1);
+  });
+
+  test("correlates analysis-mode.select.result and restores previous selection with error notice on rejection (S7)", async () => {
+    const host = { hidden: true } as HTMLElement;
+    const rendered: Array<React.ReactNode> = [];
+    let reqCounter = 0;
+    let shouldThrow = false;
+    const controller = mountAnalysisCompanion(host, {
+      surface: "desktop",
+      createRequestId: () => `req-${++reqCounter}`,
+      createRoot: () => ({
+        render(node) {
+          rendered.push(node);
+        },
+        unmount() {},
+      }),
+      onSelect() {
+        if (shouldThrow) throw new Error("control is disconnected");
+      },
+    });
+
+    controller.applyMessage({
+      ...ANALYSIS_COMPANION_FIXTURE_DELEGATION_DENIED,
+      selectedTurnId: "turn-4",
+      selectedView: "inspector",
+      selectionSource: "assistant",
+    });
+
+    // Server rejects turn-1 selection via analysis-mode.select.result.
+    const el1 = rendered.at(-1) as ReactElement<AnalysisCompanionProps>;
+    el1.props.onSelectTurn("turn-1", "timeline");
+    expect((rendered.at(-1) as ReactElement<AnalysisCompanionProps>).props.pendingTurnId).toBe(
+      "turn-1",
+    );
+
+    controller.handleSelectResult({
+      type: "analysis-mode.select.result",
+      requestId: "req-1",
+      ok: false,
+      reason: "Turn is no longer available",
+    });
+
+    const rolledBack = rendered.at(-1) as ReactElement<AnalysisCompanionProps>;
+    expect(rolledBack.props.pendingTurnId).toBeNull();
+    expect(rolledBack.props.activeView).toBe("inspector");
+    expect(rolledBack.props.snapshot?.selectedTurnId).toBe("turn-4");
+    expect(rolledBack.props.selectionError).toBe("Turn is no longer available");
+
+    // Transport failure in onSelect also rolls back cleanly.
+    shouldThrow = true;
+    rolledBack.props.onSelectTurn("turn-2", "timeline");
+    await Promise.resolve();
+    await Promise.resolve();
+    const rolledBack2 = rendered.at(-1) as ReactElement<AnalysisCompanionProps>;
+    expect(rolledBack2.props.pendingTurnId).toBeNull();
+    expect(rolledBack2.props.activeView).toBe("inspector");
+    expect(rolledBack2.props.selectionError).toBe("control is disconnected");
+  });
+
+  test("Hide sticks across routine telemetry refreshes and only re-opens on a new explicit assistant highlight (S8)", () => {
+    const host = { hidden: true } as HTMLElement;
+    const rendered: Array<React.ReactNode> = [];
+    const controller = mountAnalysisCompanion(host, {
+      surface: "desktop",
+      createRoot: () => ({
+        render(node) {
+          rendered.push(node);
+        },
+        unmount() {},
+      }),
+      onSelect() {},
+    });
+
+    const base = {
+      ...ANALYSIS_COMPANION_FIXTURE_DELEGATION_DENIED,
+      analysisEpoch: 1,
+      revision: 2,
+      selectedTurnId: "turn-4",
+      selectedView: "inspector" as const,
+      selectionSource: "assistant" as const,
+    };
+    controller.applyMessage(base);
+    expect(controller.isExpanded()).toBe(true);
+
+    // User collapses (hides) the console.
+    const el = rendered.at(-1) as ReactElement<AnalysisCompanionProps>;
+    el.props.onCollapse();
+    expect(controller.isExpanded()).toBe(false);
+
+    // Routine telemetry refresh (same turn, even if sticky "assistant" OR reset to "auto") must NOT reopen.
+    controller.applyMessage({
+      ...base,
+      revision: 3,
+      selectionSource: "assistant",
+      live: {
+        ...base.live,
+        latestQueryTiming: {
+          querySeq: 4,
+          totalMs: 310,
+          stages: [{ stage: "brain", durationMs: 310 }],
+        },
+      },
+    });
+    expect(controller.isExpanded()).toBe(false);
+
+    controller.applyMessage({
+      ...base,
+      revision: 4,
+      selectionSource: "auto",
+    });
+    expect(controller.isExpanded()).toBe(false);
+
+    // A genuinely new explicit assistant highlight on another turn DOES auto-expand.
+    controller.applyMessage({
+      ...base,
+      revision: 5,
+      selectedTurnId: "turn-3",
+      selectedView: "inspector",
+      selectionSource: "assistant",
+    });
+    expect(controller.isExpanded()).toBe(true);
   });
 });
 

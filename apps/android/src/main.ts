@@ -3,6 +3,7 @@ import {
   actionApprovalControlMessageSchema,
   analysisCompanionControlMessageSchema,
   analysisReadoutControlMessageSchema,
+  analysisSelectResultControlMessageSchema,
   callCostUpdatedControlMessageSchema,
   draftCardControlMessageSchema,
   isDaemonApprovalId,
@@ -662,9 +663,18 @@ function syncVoiceOrb(analysisModeOverride?: boolean) {
 
 const analysisCompanion = mountAnalysisCompanion(analysisCompanionRoot, {
   surface: "mobile",
-  onSelect: async ({ analysisEpoch, turnId, view }) => {
-    if (!thread.ready || !thread.identity) return;
+  onSelect: async ({ requestId, analysisEpoch, turnId, view }) => {
+    if (
+      voiceCall.phase !== "active" ||
+      activeProvider !== "openai" ||
+      mediaRecovery !== undefined ||
+      !thread.ready ||
+      !thread.identity
+    ) {
+      throw new Error("No active voice session.");
+    }
     await analysisModeControl.select({
+      requestId,
       analysisEpoch,
       turnId,
       ...(view !== undefined ? { view } : {}),
@@ -766,7 +776,7 @@ function onVoicePhaseChanged() {
   const running = voiceCall.phase === "active" && activeProvider === "openai" && !mediaRecovery;
   analysisMode.setCallRunning(running);
   if (!running) {
-    analysisCompanion.clear();
+    analysisCompanion.clear({ resetConnection: true });
     voiceCallMinEpoch = undefined;
     voiceCallMinSequence = 0;
     syncVoiceOrb(false);
@@ -2063,6 +2073,11 @@ async function onControlMessage(raw: string) {
   }
   if (phoneCallLiveClient.handleMessage(message)) return;
   if (btwClient.handleMessage(message)) return;
+  if (message.type === "analysis-mode.select.result") {
+    const parsed = analysisSelectResultControlMessageSchema.safeParse(message);
+    if (parsed.success) analysisCompanion.handleSelectResult(parsed.data);
+    return;
+  }
   if (analysisModeControl.handleResult(message)) return;
   if (typeof message.type === "string" && message.type === "gemini.tool.result") {
     geminiHost?.acceptControl(message as unknown as GeminiControlServerMessage);
@@ -2153,12 +2168,13 @@ async function onControlMessage(raw: string) {
   }
   if (message.type === "analysis-mode.companion") {
     const parsed = analysisCompanionControlMessageSchema.parse(message);
-    const activeSessionId = thread.identity?.sessionId ?? thread.target?.sessionId;
     if (
-      activeSessionId &&
-      parsed.sessionId === activeSessionId &&
+      voiceCall.phase === "active" &&
+      activeProvider === "openai" &&
+      mediaRecovery === undefined &&
+      thread.identity &&
+      parsed.sessionId === thread.identity.sessionId &&
       (parsed.connectionEpoch === undefined ||
-        !thread.identity ||
         parsed.connectionEpoch === thread.identity.connectionEpoch)
     ) {
       analysisCompanion.applyMessage(parsed);
@@ -4573,7 +4589,7 @@ void Native.addListener("controlStatus", (event) => {
   phoneCallLiveClient.rejectPending("Control disconnected before phone-line request completed");
   phoneCallPanel.setSnapshot(null);
   btwDrawer.dismiss();
-  analysisCompanion.clear();
+  analysisCompanion.clear({ resetConnection: true });
   thread.disconnect(message);
   if (event.terminal) {
     thread.forget();

@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   createAnalysisModeController,
   isAnalysisModeShortcut,
+  validateDesktopAnalysisSelectMessage,
   type AnalysisModeCallbacks,
   type AnalysisModeElements,
   type AnalysisModeShortcutEvent,
@@ -522,5 +523,43 @@ describe("analysis-mode-ui.css theme and accessibility checks", () => {
     expect(css).toContain("@media (prefers-contrast: more)");
     expect(css).toContain("@media (forced-colors: active)");
     expect(css).toContain(":focus-visible");
+  });
+});
+
+describe("Desktop control-send analysis-mode.select IPC forwarding (S1)", () => {
+  test("validates analysis-mode.select frames and rejects missing identity or malformed payloads", () => {
+    const identity = { sessionId: "sess-desktop-1", connectionEpoch: 2 };
+    const valid = {
+      type: "analysis-mode.select",
+      requestId: "req-1",
+      analysisEpoch: 3,
+      turnId: "turn-4",
+      view: "inspector",
+    } as const;
+
+    expect(validateDesktopAnalysisSelectMessage(valid, identity)).toEqual({
+      ok: true,
+      payload: valid,
+    });
+    expect(validateDesktopAnalysisSelectMessage(valid, undefined)).toEqual({
+      ok: false,
+      reason: "analysis companion session is not ready",
+    });
+    expect(validateDesktopAnalysisSelectMessage({ ...valid, analysisEpoch: 0 }, identity).ok).toBe(
+      false,
+    );
+    expect(validateDesktopAnalysisSelectMessage({ ...valid, extra: true }, identity).ok).toBe(
+      false,
+    );
+  });
+
+  test("main-runtime forwards validated analysis-mode.select frames before commandId gating", async () => {
+    const main = await Bun.file(new URL("./main-runtime.ts", import.meta.url)).text();
+    const selectIdx = main.indexOf('if (message?.type === "analysis-mode.select")');
+    const commandIdIdx = main.indexOf("control command is missing commandId");
+    expect(selectIdx).toBeGreaterThan(-1);
+    expect(commandIdIdx).toBeGreaterThan(selectIdx);
+    expect(main).toContain("validateDesktopAnalysisSelectMessage(message, record.identity)");
+    expect(main).toContain("return sendControlFrame(record.socket, validated.payload);");
   });
 });

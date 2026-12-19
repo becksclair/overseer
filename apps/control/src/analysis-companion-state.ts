@@ -70,6 +70,7 @@ export type AnalysisCompanionSelectResult =
   | { ok: false; code: AnalysisCompanionRejectCode; reason: string };
 
 type ActiveCompanionEntry = {
+  generation: number;
   sessionId: string;
   connectionEpoch: number;
   analysisEpoch: number;
@@ -106,8 +107,9 @@ function sanitizeMessage(
 /**
  * RAM-only state manager for the Analysis Mode Interactive Visual Diagnostic Companion.
  *
- * Keyed by `sessionId` with strict `connectionEpoch` and `analysisEpoch` fencing so stale
- * connections, non-owners, and post-teardown updates can never leak or mutate state.
+ * Keyed by `sessionId` with strict `connectionEpoch`, `analysisEpoch`, and per-entry
+ * `generation` fencing so stale connections, non-owners, and async races with exit/forget/
+ * disconnect can never resurrect RAM state or emit late `active: true` snapshots.
  * Pluggable evidence providers allow Lanes B/C/D/F/G to supply the exact same evidence
  * backing the spoken Analysis Brain.
  */
@@ -115,6 +117,7 @@ export class AnalysisCompanionStateManager {
   readonly #sessions = new Map<string, ActiveCompanionEntry>();
   readonly #getSecrets?: () => Iterable<string>;
   #providers: AnalysisCompanionEvidenceProviders;
+  #nextGeneration = 0;
 
   constructor(options: AnalysisCompanionStateManagerOptions = {}) {
     this.#providers = {
@@ -150,6 +153,13 @@ export class AnalysisCompanionStateManager {
     };
   }
 
+  #isCurrentEntry(entry: ActiveCompanionEntry, expectedRevision?: number): boolean {
+    const live = this.#sessions.get(entry.sessionId);
+    if (!live || live !== entry || live.generation !== entry.generation) return false;
+    if (expectedRevision !== undefined && live.revision !== expectedRevision) return false;
+    return true;
+  }
+
   async enter(
     sessionId: string,
     input: {
@@ -160,20 +170,27 @@ export class AnalysisCompanionStateManager {
     },
   ): Promise<AnalysisCompanionControlMessage | null> {
     if (input.isOwner === false) return null;
-    const timeline = (await this.#providers.listTurns(sessionId)).slice(0, 64);
-    const defaultTurnId = timeline.at(-1)?.turnId ?? null;
+
+    // Reserve entry synchronously BEFORE any await so an immediate exit/disconnect invalidates it.
+    const generation = ++this.#nextGeneration;
     const entry: ActiveCompanionEntry = {
+      generation,
       sessionId,
       connectionEpoch: input.connectionEpoch,
       analysisEpoch: input.analysisEpoch,
       revision: 1,
-      selectedTurnId: defaultTurnId,
+      selectedTurnId: null,
       selectedView: input.initialView ?? "live",
       selectionSource: "auto",
       latestQueryTiming: null,
     };
     this.#sessions.set(sessionId, entry);
-    return this.#buildMessage(entry, timeline);
+
+    const timeline = (await this.#providers.listTurns(sessionId)).slice(0, 64);
+    if (!this.#isCurrentEntry(entry, 1)) return null;
+
+    entry.selectedTurnId = timeline.at(-1)?.turnId ?? null;
+    return this.#buildMessage(entry, 1, timeline);
   }
 
   async selectFromClient(
@@ -253,10 +270,25 @@ export class AnalysisCompanionStateManager {
     },
   ): Promise<AnalysisCompanionSelectResult> {
     const timeline = (await this.#providers.listTurns(entry.sessionId)).slice(0, 64);
+    if (!this.#isCurrentEntry(entry)) {
+      return {
+        ok: false,
+        code: "INACTIVE",
+        reason: "Analysis mode exited before selection completed.",
+      };
+    }
+
     if (input.turnId !== null) {
       const inTimeline = timeline.some((item) => item.turnId === input.turnId);
       const exists =
         inTimeline || (await this.#providers.getTurn(entry.sessionId, input.turnId)) !== null;
+      if (!this.#isCurrentEntry(entry)) {
+        return {
+          ok: false,
+          code: "INACTIVE",
+          reason: "Analysis mode exited before selection completed.",
+        };
+      }
       if (!exists) {
         return {
           ok: false,
@@ -266,19 +298,19 @@ export class AnalysisCompanionStateManager {
       }
     }
 
-    if (this.#sessions.get(entry.sessionId) !== entry) {
-      return {
-        ok: false,
-        code: "INACTIVE",
-        reason: "Analysis mode exited before selection completed.",
-      };
-    }
-
     entry.selectedTurnId = input.turnId;
     if (input.view) entry.selectedView = input.view;
     entry.selectionSource = input.source;
     entry.revision += 1;
-    const message = await this.#buildMessage(entry, timeline);
+    const expectedRevision = entry.revision;
+    const message = await this.#buildMessage(entry, expectedRevision, timeline);
+    if (!message) {
+      return {
+        ok: false,
+        code: "INACTIVE",
+        reason: "Analysis mode state changed before selection completed.",
+      };
+    }
     return { ok: true, message };
   }
 
@@ -292,14 +324,18 @@ export class AnalysisCompanionStateManager {
   async refresh(sessionId: string): Promise<AnalysisCompanionControlMessage | null> {
     const entry = this.#sessions.get(sessionId);
     if (!entry) return null;
+    const startingRevision = entry.revision;
     const timeline = (await this.#providers.listTurns(sessionId)).slice(0, 64);
-    if (this.#sessions.get(sessionId) !== entry) return null;
+    if (!this.#isCurrentEntry(entry, startingRevision)) return null;
     if (entry.selectedTurnId === null && timeline.length > 0) {
       entry.selectedTurnId = timeline.at(-1)!.turnId;
+    }
+    // Routine telemetry refreshes must not re-fire assistant auto-expand highlights.
+    if (entry.selectionSource === "assistant") {
       entry.selectionSource = "auto";
     }
     entry.revision += 1;
-    return this.#buildMessage(entry, timeline);
+    return this.#buildMessage(entry, entry.revision, timeline);
   }
 
   /**
@@ -343,11 +379,14 @@ export class AnalysisCompanionStateManager {
 
   async #buildMessage(
     entry: ActiveCompanionEntry,
+    expectedRevision: number,
     preloadedTimeline?: AnalysisTurnSummary[],
-  ): Promise<AnalysisCompanionControlMessage> {
+  ): Promise<AnalysisCompanionControlMessage | null> {
     const timeline = (
       preloadedTimeline ?? (await this.#providers.listTurns(entry.sessionId))
     ).slice(0, 64);
+    if (!this.#isCurrentEntry(entry, expectedRevision)) return null;
+
     const selectedTurnId = entry.selectedTurnId;
     const [liveBase, inspectedTurn, inspectedContext, simulations, pins, omissions] =
       await Promise.all([
@@ -363,6 +402,8 @@ export class AnalysisCompanionStateManager {
           : undefined,
       ]);
 
+    if (!this.#isCurrentEntry(entry, expectedRevision)) return null;
+
     const live: AnalysisCompanionLiveSnapshot = {
       ...liveBase,
       latestQueryTiming: entry.latestQueryTiming ?? liveBase.latestQueryTiming ?? null,
@@ -373,7 +414,7 @@ export class AnalysisCompanionStateManager {
       sessionId: entry.sessionId,
       connectionEpoch: entry.connectionEpoch,
       analysisEpoch: entry.analysisEpoch,
-      revision: entry.revision,
+      revision: expectedRevision,
       active: true,
       selectedTurnId,
       selectedView: entry.selectedView,
@@ -394,7 +435,10 @@ type RawFlightEvent = {
   seq?: unknown;
   at?: unknown;
   timestampMs?: unknown;
+  type?: unknown;
   category?: unknown;
+  fields?: unknown;
+  // Legacy/synthetic fallback keys
   event?: unknown;
   summary?: unknown;
   data?: unknown;
@@ -411,17 +455,39 @@ function eventTimestampMs(event: RawFlightEvent, fallbackMs: number): number {
   return fallbackMs;
 }
 
-function deriveToolGateStatus(event: RawFlightEvent): AnalysisToolGateStatus {
-  const data = (event.data && typeof event.data === "object" ? event.data : {}) as Record<
-    string,
-    unknown
-  >;
-  const raw = String(data.outcome ?? data.gateStatus ?? event.event ?? "").toLowerCase();
-  if (raw.includes("denied") || raw.includes("refused") || raw.includes("blocked")) return "denied";
+function eventTypeOf(event: RawFlightEvent): string {
+  if (typeof event.type === "string" && event.type) return event.type;
+  if (typeof event.event === "string" && event.event) return event.event;
+  return "";
+}
+
+function eventFieldsOf(event: RawFlightEvent): Record<string, unknown> {
+  if (event.fields && typeof event.fields === "object" && !Array.isArray(event.fields)) {
+    return event.fields as Record<string, unknown>;
+  }
+  if (event.data && typeof event.data === "object" && !Array.isArray(event.data)) {
+    return event.data as Record<string, unknown>;
+  }
+  return {};
+}
+
+function deriveToolGateStatus(
+  eventType: string,
+  fields: Record<string, unknown>,
+): AnalysisToolGateStatus {
+  const raw = String(fields.outcome ?? fields.gateStatus ?? eventType).toLowerCase();
+  if (
+    raw.includes("denied") ||
+    raw.includes("refused") ||
+    raw.includes("blocked") ||
+    raw.includes("expired")
+  )
+    return "denied";
   if (raw.includes("approval")) return "approval";
   if (raw.includes("withheld")) return "withheld";
   if (raw.includes("fail") || raw.includes("error") || raw.includes("threw")) return "failed";
   if (
+    raw.includes("action") ||
     raw.includes("allow") ||
     raw.includes("ok") ||
     raw.includes("return") ||
@@ -438,10 +504,25 @@ function clampText(text: string, max: number): string {
   return `${cleaned.slice(0, Math.max(1, max - 1)).trimEnd()}…`;
 }
 
+function clampRatio(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value)
+    ? Math.max(0, Math.min(1, value))
+    : null;
+}
+
+function nonNegDuration(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? Math.round(value)
+    : null;
+}
+
 /**
  * Default evidence adapter derived from live session state, live video telemetry, and the
- * RAM flight recorder. Provides grounded baseline timeline/inspector records before Lanes B/C/D
- * plug in richer causal/context stores, while disclosing unavailable causal/memory fields explicitly.
+ * RAM `SessionFlightRecorder` (`FlightRecorderEvent` shape: `type` + `fields`).
+ *
+ * Current live video/compaction telemetry is reported strictly in `getLive()`. Historical
+ * turn context (`getContextAtTurn()`) marks visual/memory/compaction fields unavailable until
+ * turn-specific providers (Lanes B/C) are plugged in.
  */
 export function createFlightRecorderCompanionProviders(deps: {
   getSessionState: (
@@ -473,52 +554,71 @@ export function createFlightRecorderCompanionProviders(deps: {
     let seq = 0;
 
     for (const item of events) {
-      const eventName = typeof item.event === "string" ? item.event : "";
+      const eventType = eventTypeOf(item);
       const category = typeof item.category === "string" ? item.category : "other";
-      const data = (item.data && typeof item.data === "object" ? item.data : {}) as Record<
-        string,
-        unknown
-      >;
+      const fields = eventFieldsOf(item);
       const ts = eventTimestampMs(item, nowMs);
 
+      if (eventType === "route.selected" && currentTurn && typeof fields.route === "string") {
+        const route = fields.route.trim();
+        if (route) currentTurn.route = route;
+        continue;
+      }
+
+      if (
+        (eventType === "turn" && fields.role === "assistant") ||
+        (eventType === "told" && currentTurn && fields.role !== "user")
+      ) {
+        const spoken =
+          typeof fields.text === "string"
+            ? fields.text
+            : typeof fields.content === "string"
+              ? fields.content
+              : undefined;
+        if (currentTurn && spoken && !currentTurn.responseExcerpt) {
+          currentTurn.responseExcerpt = clampText(spoken, 1_800);
+        }
+        continue;
+      }
+
       const isTurnStart =
-        eventName.includes("turn") ||
-        eventName.includes("transcript") ||
+        (eventType === "turn" && fields.role !== "assistant") ||
+        eventType.startsWith("turn.") ||
+        eventType.includes("transcript") ||
         (category === "gateway" &&
-          (typeof data.transcript === "string" || typeof data.text === "string"));
+          (typeof fields.transcript === "string" ||
+            (eventType === "told" && !currentTurn && typeof fields.content === "string")));
 
       if (isTurnStart) {
         seq += 1;
         const transcriptRaw =
-          typeof data.transcript === "string"
-            ? data.transcript
-            : typeof data.text === "string"
-              ? data.text
-              : typeof item.summary === "string"
-                ? item.summary
-                : eventName || `Turn ${seq}`;
+          typeof fields.transcript === "string"
+            ? fields.transcript
+            : typeof fields.text === "string"
+              ? fields.text
+              : typeof fields.content === "string"
+                ? fields.content
+                : typeof item.summary === "string"
+                  ? item.summary
+                  : eventType || `Turn ${seq}`;
         const interrupted =
-          eventName.includes("interrupt") ||
-          data.interrupted === true ||
-          data.status === "interrupted";
+          eventType.includes("interrupt") ||
+          fields.interrupted === true ||
+          fields.status === "interrupted";
         currentTurn = {
           turnId:
-            typeof data.turnId === "string" && data.turnId.trim()
-              ? data.turnId.trim()
+            typeof fields.turnId === "string" && fields.turnId.trim()
+              ? fields.turnId.trim()
               : `flight-turn-${item.seq ?? seq}`,
           turnSeq: seq,
           localTime: formatAnalysisLocalTime(ts, nowMs, tz, locale),
           timestampMs: ts,
           heardTranscript: clampText(transcriptRaw, 1_800),
-          route: typeof data.route === "string" && data.route.trim() ? data.route.trim() : null,
+          route:
+            typeof fields.route === "string" && fields.route.trim() ? fields.route.trim() : null,
           status: interrupted ? "interrupted" : "completed",
           ...(interrupted ? { interrupted: true } : {}),
-          durationMs:
-            typeof data.durationMs === "number" &&
-            Number.isFinite(data.durationMs) &&
-            data.durationMs >= 0
-              ? Math.round(data.durationMs)
-              : null,
+          durationMs: nonNegDuration(fields.durationMs),
           decisions: [],
           toolExecutions: [],
           provenance: "observed",
@@ -535,22 +635,61 @@ export function createFlightRecorderCompanionProviders(deps: {
       }
 
       if (category === "judge" && currentTurn) {
+        const questions = Array.isArray(fields.questions) ? fields.questions : [];
+        const answerObj =
+          fields.answer && typeof fields.answer === "object"
+            ? (fields.answer as { answers?: unknown[] })
+            : undefined;
+        const answers = Array.isArray(answerObj?.answers) ? answerObj.answers : [];
+
+        if (answers.length > 0) {
+          for (const [idx, entry] of answers.entries()) {
+            if (!entry || typeof entry !== "object") continue;
+            const rec = entry as Record<string, unknown>;
+            const chosen =
+              typeof rec.choice === "string" && rec.choice.trim()
+                ? rec.choice.trim()
+                : typeof rec.decision === "string" && rec.decision.trim()
+                  ? rec.decision.trim()
+                  : "recorded";
+            const confidence = clampRatio(rec.confidence);
+            const threshold = clampRatio(rec.threshold ?? fields.threshold);
+            const kind =
+              typeof questions[idx] === "string" && questions[idx].trim()
+                ? questions[idx].trim()
+                : eventType || "judge";
+            currentTurn.decisions.push({
+              kind,
+              chosen,
+              confidence,
+              threshold,
+              alternatives:
+                confidence !== null
+                  ? [{ choice: chosen, probability: confidence, selected: true }]
+                  : [],
+              provenance: "observed",
+              timestampMs: ts,
+            });
+          }
+          continue;
+        }
+
         const chosen =
-          typeof data.choice === "string"
-            ? data.choice
-            : typeof data.decision === "string"
-              ? data.decision
-              : eventName || "recorded";
-        const confidence =
-          typeof data.confidence === "number" && Number.isFinite(data.confidence)
-            ? Math.max(0, Math.min(1, data.confidence))
-            : null;
-        const threshold =
-          typeof data.threshold === "number" && Number.isFinite(data.threshold)
-            ? Math.max(0, Math.min(1, data.threshold))
-            : null;
+          typeof fields.choice === "string"
+            ? fields.choice
+            : typeof fields.decision === "string"
+              ? fields.decision
+              : eventType || "recorded";
+        const confidence = clampRatio(fields.confidence);
+        const threshold = clampRatio(fields.threshold);
+        const summary =
+          typeof fields.summary === "string"
+            ? fields.summary
+            : typeof item.summary === "string"
+              ? item.summary
+              : undefined;
         currentTurn.decisions.push({
-          kind: eventName || "judge",
+          kind: eventType || "judge",
           chosen,
           confidence,
           threshold,
@@ -559,37 +698,43 @@ export function createFlightRecorderCompanionProviders(deps: {
               ? [{ choice: chosen, probability: confidence, selected: true }]
               : [],
           provenance: "observed",
-          ...(typeof item.summary === "string" && item.summary.trim()
-            ? { summary: clampText(item.summary, 500) }
-            : {}),
+          ...(summary?.trim() ? { summary: clampText(summary, 500) } : {}),
           timestampMs: ts,
         });
         continue;
       }
 
       if ((category === "tool" || category === "desktop" || category === "plugin") && currentTurn) {
+        if (eventType === "tools.bound" || eventType === "tool.start") continue;
         const toolName =
-          typeof data.toolName === "string"
-            ? data.toolName
-            : typeof data.tool === "string"
-              ? data.tool
-              : eventName || category;
+          typeof fields.name === "string" && fields.name.trim()
+            ? fields.name.trim()
+            : typeof fields.toolName === "string" && fields.toolName.trim()
+              ? fields.toolName.trim()
+              : typeof fields.tool === "string" && fields.tool.trim()
+                ? fields.tool.trim()
+                : eventType || category;
+        const summaryText =
+          typeof fields.summary === "string"
+            ? fields.summary
+            : typeof item.summary === "string"
+              ? item.summary
+              : undefined;
+        const reasonText =
+          typeof fields.reason === "string"
+            ? fields.reason
+            : typeof fields.error === "string"
+              ? fields.error
+              : undefined;
         const exec: AnalysisToolExecutionRecord = {
           toolName,
-          gateStatus: deriveToolGateStatus(item),
-          durationMs:
-            typeof data.durationMs === "number" &&
-            Number.isFinite(data.durationMs) &&
-            data.durationMs >= 0
-              ? Math.round(data.durationMs)
-              : null,
-          ...(typeof item.summary === "string" && item.summary.trim()
-            ? { summary: clampText(item.summary, 500) }
+          gateStatus: deriveToolGateStatus(eventType, fields),
+          durationMs: nonNegDuration(fields.durationMs ?? fields.latencyMs),
+          ...(summaryText?.trim() ? { summary: clampText(summaryText, 500) } : {}),
+          ...(typeof fields.code === "string" && fields.code.trim()
+            ? { code: fields.code.trim() }
             : {}),
-          ...(typeof data.code === "string" && data.code.trim() ? { code: data.code.trim() } : {}),
-          ...(typeof data.reason === "string" && data.reason.trim()
-            ? { reason: clampText(data.reason, 360) }
-            : {}),
+          ...(reasonText?.trim() ? { reason: clampText(reasonText, 360) } : {}),
           provenance: "observed",
           timestampMs: ts,
         };
@@ -616,11 +761,7 @@ export function createFlightRecorderCompanionProviders(deps: {
       return {
         register: state.register ?? null,
         standby: state.standby === true,
-        liveContextUsageRatio:
-          typeof state.liveContextUsageRatio === "number" &&
-          Number.isFinite(state.liveContextUsageRatio)
-            ? Math.max(0, Math.min(1, state.liveContextUsageRatio))
-            : null,
+        liveContextUsageRatio: clampRatio(state.liveContextUsageRatio),
         desktopAccessMode: state.desktopAccess.mode || "off",
         cameraActive: video?.cameraActive ?? state.camera.active,
         videoSource: video?.activeSource ?? (state.camera.active ? "camera" : "none"),
@@ -660,34 +801,29 @@ export function createFlightRecorderCompanionProviders(deps: {
       const turns = await extractTurns(sessionId);
       return turns.find((turn) => turn.turnId === turnId) ?? null;
     },
-    async getContextAtTurn(sessionId, turnId) {
-      const video = deps.inspectLiveVideo ? await deps.inspectLiveVideo(sessionId) : undefined;
-      const frameAgeMs =
-        video?.latestFrame?.ageMs !== undefined
-          ? Math.max(0, Math.round(video.latestFrame.ageMs))
-          : video?.latestFrame?.timestampMs !== undefined
-            ? Math.max(0, Math.round(now() - video.latestFrame.timestampMs))
-            : null;
+    async getContextAtTurn(_sessionId, turnId) {
+      // Do NOT stamp current live video or compaction telemetry onto historical turns.
+      // Live telemetry stays in `getLive()`; historical per-turn context is supplied by Lane C.
       return {
         turnId,
         memory: null,
-        visual: video
-          ? {
-              source: video.activeSource,
-              active: video.cameraActive,
-              frameAgeMs,
-              stale: frameAgeMs !== null ? frameAgeMs > 3_000 : false,
-              provenance: "observed",
-            }
-          : null,
+        visual: null,
         instructionCategories: [],
-        compactionBeforeTurn: video?.recentCompaction ? true : null,
+        compactionBeforeTurn: null,
         taskTimings: [],
         grounding: "unknown",
         provenance: "unknown",
         omissions: [
           {
             field: "inspectedContext.memory",
+            reason: "unavailable",
+          },
+          {
+            field: "inspectedContext.visual",
+            reason: "unavailable",
+          },
+          {
+            field: "inspectedContext.compactionBeforeTurn",
             reason: "unavailable",
           },
           {

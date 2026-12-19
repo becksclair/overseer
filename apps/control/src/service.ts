@@ -7056,6 +7056,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
         }
       }
     },
+    /** Returns the current live daemon tool context for the active owning control connection. */
+    currentDaemonToolContext(sessionId: string): OpenAiCallRequest["toolContext"] {
+      return daemonToolContext(sessionId);
+    },
     /** Push an Analysis Mode visual companion snapshot or teardown frame to the owning session client. */
     broadcastAnalysisCompanion(sessionId: string, message: AnalysisCompanionControlMessage): void {
       const encoded = JSON.stringify(message);

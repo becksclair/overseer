@@ -5,13 +5,14 @@ import type {
   AnalysisDecisionRecord,
   AnalysisOmission,
   AnalysisPinView,
+  AnalysisSelectResultControlMessage,
   AnalysisSelfQueryTiming,
   AnalysisSimulationView,
   AnalysisToolExecutionRecord,
   AnalysisTurnRecord,
   AnalysisTurnSummary,
 } from "@overseer/protocol";
-import { ChevronDown, X } from "lucide-react";
+import { ChevronDown, LoaderCircle, X } from "lucide-react";
 import { useEffect, useId, useMemo, useRef } from "react";
 import { createRoot } from "react-dom/client";
 
@@ -22,6 +23,8 @@ export type AnalysisCompanionProps = {
   expanded: boolean;
   activeView: AnalysisCompanionView;
   surface?: AnalysisCompanionSurface;
+  pendingTurnId?: string | null;
+  selectionError?: string | null;
   onSelectTurn: (turnId: string | null, view?: AnalysisCompanionView) => void;
   onSelectView: (view: AnalysisCompanionView) => void;
   onCollapse: () => void;
@@ -29,7 +32,9 @@ export type AnalysisCompanionProps = {
 
 export type AnalysisCompanionActions = {
   surface?: AnalysisCompanionSurface;
+  createRequestId?: () => string;
   onSelect: (input: {
+    requestId: string;
     analysisEpoch: number;
     turnId: string | null;
     view?: AnalysisCompanionView;
@@ -43,11 +48,12 @@ export type AnalysisCompanionActions = {
 
 export type AnalysisCompanionController = {
   applyMessage(message: AnalysisCompanionControlMessage): void;
+  handleSelectResult(result: AnalysisSelectResultControlMessage): void;
   setExpanded(expanded: boolean): void;
   toggleExpanded(): void;
   isExpanded(): boolean;
   getSnapshot(): AnalysisCompanionControlMessage | null;
-  clear(): void;
+  clear(options?: { resetConnection?: boolean }): void;
   dispose(): void;
 };
 
@@ -644,16 +650,30 @@ function InspectorView({
   turn,
   context,
   omissions,
+  pendingTurnId,
   onSelectTurn,
 }: {
   snapshot: AnalysisCompanionControlMessage;
   turn: AnalysisTurnRecord | null;
   context: AnalysisContextAtTurnRecord | null;
   omissions: readonly AnalysisOmission[];
+  pendingTurnId?: string | null;
   onSelectTurn: (turnId: string | null, view?: AnalysisCompanionView) => void;
 }) {
   const simulations = snapshot.simulations ?? [];
   const pins = snapshot.pins ?? [];
+
+  if (pendingTurnId && turn?.turnId !== pendingTurnId) {
+    return (
+      <div className="ac-inspector" data-view="inspector" data-pending="true">
+        <div className="ac-empty ac-empty--loading" role="status" aria-live="polite">
+          <LoaderCircle className="ac-spinner" size={18} aria-hidden="true" />
+          <p className="ac-empty__title">Loading turn details…</p>
+          <p className="ac-empty__body">Syncing inspected evidence with the daemon.</p>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="ac-inspector" data-view="inspector">
@@ -819,6 +839,8 @@ export function AnalysisCompanion({
   expanded,
   activeView,
   surface = "desktop",
+  pendingTurnId = null,
+  selectionError = null,
   onSelectTurn,
   onSelectView,
   onCollapse,
@@ -929,6 +951,12 @@ export function AnalysisCompanion({
         })}
       </div>
 
+      {selectionError && (
+        <div className="ac-selection-error" role="status" aria-live="polite">
+          {selectionError}
+        </div>
+      )}
+
       <div className="ac-body" data-split={activeView !== "live" ? "true" : "false"}>
         {activeView === "live" ? (
           <div className="ac-pane ac-pane--live" role="tabpanel" aria-label="Live telemetry">
@@ -944,8 +972,8 @@ export function AnalysisCompanion({
             >
               <TimelineList
                 turns={snapshot.timeline}
-                selectedTurnId={snapshot.selectedTurnId}
-                selectionSource={snapshot.selectionSource}
+                selectedTurnId={pendingTurnId ?? snapshot.selectedTurnId}
+                selectionSource={pendingTurnId ? "user" : snapshot.selectionSource}
                 onSelectTurn={onSelectTurn}
               />
             </div>
@@ -957,9 +985,18 @@ export function AnalysisCompanion({
             >
               <InspectorView
                 snapshot={snapshot}
-                turn={snapshot.inspectedTurn}
-                context={snapshot.inspectedContext}
+                turn={
+                  pendingTurnId && snapshot.inspectedTurn?.turnId !== pendingTurnId
+                    ? null
+                    : snapshot.inspectedTurn
+                }
+                context={
+                  pendingTurnId && snapshot.inspectedContext?.turnId !== pendingTurnId
+                    ? null
+                    : snapshot.inspectedContext
+                }
                 omissions={omissions}
+                pendingTurnId={pendingTurnId}
                 onSelectTurn={onSelectTurn}
               />
             </div>
@@ -991,10 +1028,36 @@ export function mountAnalysisCompanion(
   actions: AnalysisCompanionActions,
 ): AnalysisCompanionController {
   const root = (actions.createRoot ?? createRoot)(host);
+  const createRequestId = actions.createRequestId ?? (() => crypto.randomUUID());
   let snapshot: AnalysisCompanionControlMessage | null = null;
   let expanded = false;
   let activeView: AnalysisCompanionView = "live";
   let lastNotifiedExpanded = false;
+  // Non-sensitive connection-scoped watermark; persists across Analysis Mode exit so delayed
+  // active frames from an exited epoch cannot repopulate or reopen the console (S4).
+  let watermark: { analysisEpoch: number; revision: number } | null = null;
+  // Tracks last explicit assistant highlight so routine refreshes never re-open a hidden console (S8).
+  let lastAssistantHighlightKey: string | null = null;
+  // Tracks in-flight user selection so mismatched inspector evidence is cleared until confirmed
+  // and restored cleanly if the daemon or transport rejects the selection (S7).
+  let pendingSelection: {
+    requestId: string;
+    turnId: string | null;
+    previousView: AnalysisCompanionView;
+  } | null = null;
+  let selectionError: string | null = null;
+
+  const isStaleFrame = (message: AnalysisCompanionControlMessage): boolean => {
+    if (!watermark) return false;
+    if (message.analysisEpoch < watermark.analysisEpoch) return true;
+    if (
+      message.analysisEpoch === watermark.analysisEpoch &&
+      message.revision <= watermark.revision
+    ) {
+      return true;
+    }
+    return false;
+  };
 
   const notifyExpanded = () => {
     const visible = expanded && snapshot?.active === true;
@@ -1004,15 +1067,45 @@ export function mountAnalysisCompanion(
     }
   };
 
-  const dispatchSelect = (turnId: string | null, view: AnalysisCompanionView) => {
+  const rollbackSelection = (requestId: string, reason: string) => {
+    if (!pendingSelection || pendingSelection.requestId !== requestId) return;
+    activeView = pendingSelection.previousView;
+    pendingSelection = null;
+    selectionError = reason;
+    render();
+  };
+
+  const dispatchSelect = (
+    turnId: string | null,
+    view: AnalysisCompanionView,
+    previousView: AnalysisCompanionView,
+  ) => {
     if (!snapshot || snapshot.analysisEpoch <= 0) return;
-    void Promise.resolve(
-      actions.onSelect({
-        analysisEpoch: snapshot.analysisEpoch,
-        turnId,
-        view,
-      }),
-    ).catch(() => undefined);
+    const requestId = createRequestId();
+    const epoch = snapshot.analysisEpoch;
+    pendingSelection = { requestId, turnId, previousView };
+    selectionError = null;
+    render();
+    const handleFailure = (error: unknown) => {
+      rollbackSelection(
+        requestId,
+        error instanceof Error && error.message
+          ? error.message
+          : "Selection could not be synchronized.",
+      );
+    };
+    try {
+      void Promise.resolve(
+        actions.onSelect({
+          requestId,
+          analysisEpoch: epoch,
+          turnId,
+          view,
+        }),
+      ).catch(handleFailure);
+    } catch (error: unknown) {
+      handleFailure(error);
+    }
   };
 
   const render = () => {
@@ -1026,27 +1119,26 @@ export function mountAnalysisCompanion(
           expanded={visible}
           activeView={activeView}
           surface={actions.surface ?? "desktop"}
+          pendingTurnId={pendingSelection?.turnId ?? null}
+          selectionError={selectionError}
           onSelectTurn={(turnId, view) => {
+            const previousView = activeView;
             const nextView = view ?? activeView;
             activeView = nextView;
-            if (snapshot) {
-              snapshot = {
-                ...snapshot,
-                selectedTurnId: turnId,
-                selectedView: nextView,
-                selectionSource: "user",
-              };
-            }
-            render();
-            dispatchSelect(turnId, nextView);
+            dispatchSelect(turnId, nextView, previousView);
           }}
           onSelectView={(view) => {
+            const previousView = activeView;
             activeView = view;
             if (snapshot) {
-              snapshot = { ...snapshot, selectedView: view };
+              dispatchSelect(
+                pendingSelection?.turnId ?? snapshot.selectedTurnId,
+                view,
+                previousView,
+              );
+            } else {
+              render();
             }
-            render();
-            if (snapshot) dispatchSelect(snapshot.selectedTurnId, view);
           }}
           onCollapse={() => {
             expanded = false;
@@ -1057,10 +1149,16 @@ export function mountAnalysisCompanion(
     );
   };
 
-  const clear = () => {
+  const clear = (options?: { resetConnection?: boolean }) => {
     snapshot = null;
     expanded = false;
     activeView = "live";
+    pendingSelection = null;
+    selectionError = null;
+    lastAssistantHighlightKey = null;
+    if (options?.resetConnection) {
+      watermark = null;
+    }
     render();
   };
 
@@ -1068,33 +1166,41 @@ export function mountAnalysisCompanion(
 
   return {
     applyMessage(message) {
+      if (isStaleFrame(message)) return;
+      watermark = {
+        analysisEpoch: message.analysisEpoch,
+        revision: message.revision,
+      };
       if (!message.active) {
         clear();
         return;
       }
-      // Drop stale revisions for the same epoch.
-      if (
-        snapshot &&
-        snapshot.sessionId === message.sessionId &&
-        snapshot.analysisEpoch === message.analysisEpoch &&
-        message.revision < snapshot.revision
-      ) {
-        return;
-      }
-      const prevRevision = snapshot?.revision ?? -1;
+
       const prevEpoch = snapshot?.analysisEpoch ?? -1;
       snapshot = message;
+      pendingSelection = null;
+      selectionError = null;
       if (message.selectedView) {
         activeView = message.selectedView;
       }
-      // Auto-expand when Kate highlights a turn via voice.
-      if (
-        message.selectionSource === "assistant" &&
-        (message.revision !== prevRevision || message.analysisEpoch !== prevEpoch)
-      ) {
-        expanded = true;
+
+      // Auto-expand ONLY on a new explicit assistant selection (not telemetry/timing refreshes).
+      if (message.selectionSource === "assistant") {
+        const highlightKey = `${message.analysisEpoch}:${message.selectedTurnId ?? ""}:${message.selectedView ?? ""}`;
+        if (highlightKey !== lastAssistantHighlightKey || message.analysisEpoch !== prevEpoch) {
+          lastAssistantHighlightKey = highlightKey;
+          expanded = true;
+        }
+      } else {
+        lastAssistantHighlightKey = null;
       }
       render();
+    },
+    handleSelectResult(result) {
+      if (!pendingSelection || pendingSelection.requestId !== result.requestId) return;
+      if (!result.ok) {
+        rollbackSelection(result.requestId, result.reason || "Selection was rejected.");
+      }
     },
     setExpanded(next) {
       expanded = next && snapshot?.active === true;
@@ -1115,6 +1221,10 @@ export function mountAnalysisCompanion(
     dispose() {
       snapshot = null;
       expanded = false;
+      pendingSelection = null;
+      selectionError = null;
+      watermark = null;
+      lastAssistantHighlightKey = null;
       root.unmount();
       host.hidden = true;
     },

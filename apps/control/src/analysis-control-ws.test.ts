@@ -1,8 +1,20 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { CameraSessions, type CameraVideoUsageUpdate } from "./camera-sessions.ts";
 import { createControlService, type LiveVideoStatsReport } from "./service.ts";
+import type {
+  OperatorAction,
+  OperatorCatalog,
+  OperatorContract,
+  OperatorEvent,
+  OperatorManagerContract,
+  OperatorModelSelection,
+  OperatorResult,
+  OperatorTarget,
+} from "@overseer/operator-contract";
 import { emptyAnalysisCompanionLiveSnapshot } from "@overseer/protocol";
 import { AnalysisCompanionStateManager } from "./analysis-companion-state.ts";
+import { Ledger } from "./ledger.ts";
+import { createOperatorRuntime } from "./runtime.ts";
 
 const closers: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -1204,5 +1216,228 @@ describe("Control WebSocket analysis-mode.select fencing and disconnect teardown
     await Bun.sleep(40);
     expect(disconnected.some((item) => item.sessionId === "sess-comp-ws")).toBe(true);
     expect(companion.isActive("sess-comp-ws")).toBe(false);
+  });
+
+  test("same-call control reconnect re-initializes companion for new connectionEpoch and reports real boundToolCount (S5, S6)", async () => {
+    const model: OperatorModelSelection = {
+      instanceId: "codex",
+      model: "gpt-6.1-terra",
+      options: [],
+    };
+    const fakeOperator: OperatorContract = {
+      target: { projectId: "/project", threadId: "op-1", model },
+      async dispatch(action: OperatorAction): Promise<OperatorResult> {
+        return { kind: "accepted", commandId: action.commandId };
+      },
+      async reconcile() {
+        return undefined;
+      },
+      async events(): Promise<AsyncIterable<OperatorEvent>> {
+        return {
+          [Symbol.asyncIterator]: () => ({
+            async next() {
+              return { done: true as const, value: undefined };
+            },
+          }),
+        };
+      },
+    };
+    const operators: OperatorManagerContract = {
+      async create() {
+        return fakeOperator;
+      },
+      async bind() {
+        return fakeOperator;
+      },
+      async discard() {},
+      async settleWhenIdle() {},
+      async deleteTarget(target: OperatorTarget) {
+        return { kind: "verified-absent" as const, target };
+      },
+      async catalog(): Promise<OperatorCatalog> {
+        return {
+          providers: [
+            {
+              instanceId: "codex",
+              displayName: "Codex",
+              models: [{ id: model.model, label: "Terra", options: [] }],
+            },
+          ],
+        };
+      },
+    };
+
+    let analysisActive = false;
+    const ledger = new Ledger(":memory:");
+    const runtime = await createOperatorRuntime({
+      port: 0,
+      ledger,
+      operators,
+      authenticate: (request) =>
+        request.headers.get("authorization") === "Bearer admin-token" ? { kind: "admin" } : false,
+      openAiRealtime: {
+        async createCall({ voiceSessionId }) {
+          return { providerSessionId: `live-${voiceSessionId}`, answerSdp: "v=0" };
+        },
+        async waitUntilConnected() {},
+        async sendFunctionOutput() {},
+        closeCall() {
+          return true;
+        },
+        closeAll() {},
+        isAnalysisMode() {
+          return analysisActive;
+        },
+        setAnalysisMode(_sid, active) {
+          analysisActive = active;
+          return true;
+        },
+        callStateSnapshot() {
+          return {
+            analysisMode: analysisActive,
+            standby: false,
+            register: "task",
+            liveContextUsageRatio: 0.4,
+            voiceTriggers: {
+              assistantName: "Kate",
+              enterPhrases: ["enter analysis mode"],
+              exitPhrases: ["exit analysis mode"],
+              forgetPhrases: ["exit analysis mode and forget"],
+              splitAddressWindowMs: 4000,
+              priorAddressActive: false,
+              recentEvaluations: [],
+            },
+          };
+        },
+      },
+    });
+    closers.push(async () => {
+      await runtime.close();
+      ledger.close();
+    });
+
+    const connectControl = async (mode: "start" | "resume", clientId: string) => {
+      const socket = new WebSocket(`ws://127.0.0.1:${runtime.port}/v1/control`, {
+        headers: { Authorization: "Bearer admin-token", "x-client-id": clientId },
+      } as never);
+      closers.push(async () => {
+        socket.close();
+      });
+      const ready = Promise.withResolvers<number>();
+      const companionFrames: Array<Record<string, unknown>> = [];
+      const selectWaiters = new Map<
+        string,
+        ReturnType<typeof Promise.withResolvers<Record<string, unknown>>>
+      >();
+      socket.addEventListener("message", ({ data }) => {
+        const msg = JSON.parse(String(data)) as Record<string, unknown>;
+        if (msg.type === "session") ready.resolve(Number(msg.connectionEpoch));
+        else if (msg.type === "error") ready.reject(new Error(JSON.stringify(msg)));
+        else if (msg.type === "analysis-mode.companion") companionFrames.push(msg);
+        else if (msg.type === "analysis-mode.select.result") {
+          const waiter = selectWaiters.get(String(msg.requestId ?? ""));
+          if (waiter) {
+            selectWaiters.delete(String(msg.requestId ?? ""));
+            waiter.resolve(msg);
+          }
+        }
+      });
+      await new Promise((resolve) => socket.addEventListener("open", resolve, { once: true }));
+      socket.send(
+        JSON.stringify({
+          type: mode,
+          sessionId: "sess-reconnect-s5",
+          provider: "openai",
+          owner: "desktop",
+        }),
+      );
+      const epoch = await ready.promise;
+      return {
+        socket,
+        epoch,
+        companionFrames,
+        sendSelect(payload: Record<string, unknown>) {
+          const deferred = Promise.withResolvers<Record<string, unknown>>();
+          selectWaiters.set(String(payload.requestId ?? ""), deferred);
+          socket.send(JSON.stringify(payload));
+          return deferred.promise;
+        },
+      };
+    };
+
+    const conn1 = await connectControl("start", "desktop-1");
+    const callRes = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer admin-token",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        sessionId: "sess-reconnect-s5",
+        connectionEpoch: conn1.epoch,
+        sdp: "v=0\r\n",
+      }),
+    });
+    expect(callRes.status).toBe(200);
+
+    // Enter Analysis Mode -> companion pushes initial snapshot with real boundToolCount > 0 (S6).
+    analysisActive = true;
+    runtime.recordVoiceAnalysisMode({
+      voiceSessionId: "sess-reconnect-s5",
+      providerSessionId: "live-sess-reconnect-s5",
+      eventId: "enter-1",
+      active: true,
+      forget: false,
+      source: "ui",
+    });
+    await Bun.sleep(50);
+
+    const firstFrame = conn1.companionFrames.at(-1) as
+      | {
+          active: boolean;
+          connectionEpoch: number;
+          analysisEpoch: number;
+          live: { boundToolCount: number };
+        }
+      | undefined;
+    expect(firstFrame?.active).toBe(true);
+    expect(firstFrame?.connectionEpoch).toBe(conn1.epoch);
+    expect(firstFrame?.live.boundToolCount).toBeGreaterThan(0);
+
+    // Drop control socket (epoch 1) -> teardown clears RAM companion state.
+    conn1.socket.close();
+    await Bun.sleep(50);
+    expect(runtime.analysisCompanion.isActive("sess-reconnect-s5")).toBe(false);
+
+    // Reconnect same call (epoch 2) while Analysis Mode is still active -> companion re-initializes
+    // for epoch 2, pushes fresh snapshot, and accepts analysis-mode.select on epoch 2 (S5).
+    const conn2 = await connectControl("resume", "desktop-2");
+    expect(conn2.epoch).toBeGreaterThan(conn1.epoch);
+    await Bun.sleep(60);
+
+    expect(runtime.analysisCompanion.isActive("sess-reconnect-s5")).toBe(true);
+    const resumedFrame = conn2.companionFrames.at(-1) as
+      | {
+          active: boolean;
+          connectionEpoch: number;
+          analysisEpoch: number;
+          live: { boundToolCount: number };
+        }
+      | undefined;
+    expect(resumedFrame?.active).toBe(true);
+    expect(resumedFrame?.connectionEpoch).toBe(conn2.epoch);
+    expect(resumedFrame?.live.boundToolCount).toBeGreaterThan(0);
+
+    const selectAfterReconnect = await conn2.sendSelect({
+      type: "analysis-mode.select",
+      requestId: "req-after-reconnect",
+      analysisEpoch: resumedFrame!.analysisEpoch,
+      turnId: null,
+      view: "live",
+    });
+    expect(selectAfterReconnect).toMatchObject({
+      requestId: "req-after-reconnect",
+      ok: true,
+    });
   });
 });

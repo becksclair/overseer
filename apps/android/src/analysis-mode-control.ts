@@ -5,6 +5,7 @@ export interface AnalysisModeControlResult {
 }
 
 export interface AnalysisModeSelectInput {
+  requestId?: string;
   analysisEpoch: number;
   turnId: string | null;
   view?: AnalysisCompanionView;
@@ -82,7 +83,7 @@ export function createAnalysisModeControl(
     },
 
     async select(input) {
-      const requestId = createId();
+      const requestId = input.requestId ?? createId();
       const payload = {
         type: "analysis-mode.select",
         requestId,
