@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { lookup as dnsLookup } from "node:dns/promises";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { VOCALIS_DEFAULT_PORT } from "./protocol.ts";
@@ -238,7 +239,8 @@ export function parseAvahiBrowseOutput(
     const port = Number(portStr);
     if (!Number.isInteger(port) || port < 1 || port > 65535) continue;
     const txt = parseTxtRecords(txtRaw);
-    if (txt.device_id !== deviceId) continue;
+    const advertisedDeviceId = txt.device_id ?? txt.id;
+    if (advertisedDeviceId !== deviceId) continue;
     return {
       deviceId,
       ipv4: address,
@@ -286,7 +288,7 @@ export function parseDnsSdLookupOutput(stdout: string): {
       }
       continue;
     }
-    if (line.includes("device_id=") || line.includes("fp=")) {
+    if (line.includes("device_id=") || /\bid=/.test(line) || line.includes("fp=")) {
       Object.assign(txt, parseTxtRecords(line));
     }
   }
@@ -407,10 +409,13 @@ export function createSystemMdnsDiscoveryAdapter(
             ["-L", instance, "_skyphone._tcp", "local."],
             Math.min(remaining(), 1_500),
             signal,
-            (out) => out.includes("can be reached at") && out.includes("device_id="),
+            (out) =>
+              out.includes("can be reached at") &&
+              (out.includes("device_id=") || /\bid=/.test(out)),
           );
           const lookup = parseDnsSdLookupOutput(lookupOut);
-          if (!lookup || lookup.txt.device_id !== deviceId) continue;
+          const advertisedDeviceId = lookup?.txt.device_id ?? lookup?.txt.id;
+          if (!lookup || advertisedDeviceId !== deviceId) continue;
           const addrOut = await collectCommandOutput(
             "dns-sd",
             ["-G", "v4", lookup.host],
@@ -418,7 +423,21 @@ export function createSystemMdnsDiscoveryAdapter(
             signal,
             (out) => parseDnsSdAddressOutput(out) !== undefined,
           );
-          const ipv4 = parseDnsSdAddressOutput(addrOut);
+          let ipv4 = parseDnsSdAddressOutput(addrOut);
+          if (!ipv4) {
+            try {
+              const resolved = await dnsLookup(lookup.host, { family: 4 });
+              if (
+                isValidIpv4(resolved.address) &&
+                resolved.address !== "0.0.0.0" &&
+                resolved.address !== "255.255.255.255"
+              ) {
+                ipv4 = resolved.address;
+              }
+            } catch {
+              // Fall through to check remaining instances if host IPv4 resolution fails.
+            }
+          }
           if (!ipv4) continue;
           return {
             deviceId,

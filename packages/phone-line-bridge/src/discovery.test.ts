@@ -483,6 +483,18 @@ describe("parseAvahiBrowseOutput", () => {
     const output = AVAHI_MULTI_DEVICE.replace(/\n/g, "\r\n");
     expect(parseAvahiBrowseOutput(output, "px8a1")?.ipv4).toBe("192.168.1.42");
   });
+
+  it("matches Vocalis gateway TXT records using the short id= key", () => {
+    const output =
+      '=;wlan0;IPv4;vocalis;_skyphone._tcp;local;vocalis.local;192.168.1.140;8060;"id=912eb497b3282d1c6d2655874570eb27" "fp=28a563b8591ab630" "paired=1" "v=1"\n';
+    expect(parseAvahiBrowseOutput(output, "912eb497b3282d1c6d2655874570eb27")).toEqual({
+      deviceId: "912eb497b3282d1c6d2655874570eb27",
+      ipv4: "192.168.1.140",
+      port: 8060,
+      host: "vocalis.local",
+      txtFp: "28a563b8591ab630",
+    });
+  });
 });
 
 const DNS_SD_BROWSE = `Browsing for _skyphone._tcp.local.
@@ -547,6 +559,23 @@ describe("parseDnsSdLookupOutput", () => {
  device_id=px8a1
 `;
     expect(parseDnsSdLookupOutput(output)?.txt).toEqual({ device_id: "px8a1" });
+  });
+
+  it("parses real Vocalis gateway TXT records using id= without device_id=", () => {
+    const output = `Lookup vocalis._skyphone._tcp.local.
+11:02:54.203  vocalis._skyphone._tcp.local. can be reached at vocalis.local.:8060 (interface 15)
+ id=912eb497b3282d1c6d2655874570eb27 paired=1 setup=0 v=1
+`;
+    expect(parseDnsSdLookupOutput(output)).toEqual({
+      host: "vocalis.local",
+      port: 8060,
+      txt: {
+        id: "912eb497b3282d1c6d2655874570eb27",
+        paired: "1",
+        setup: "0",
+        v: "1",
+      },
+    });
   });
 
   it("returns null when the instance never resolves to a host", () => {
