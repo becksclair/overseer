@@ -8,6 +8,7 @@ import {
   phoneLineLiveWsWhisperCommandSchema,
   phoneLineWhisperRequestSchema,
   phoneLineWhisperResponseSchema,
+  vocalisHealthSummarySchema,
   type ActivePhoneCallSnapshot,
   type EventEnvelope,
   type PhoneLineAuthState,
@@ -120,9 +121,52 @@ export async function handlePhoneLineLiveHttpRequest(input: {
   if (
     pathname !== "/v1/phone-line/active-call" &&
     pathname !== "/v1/phone-line/active-call/whisper" &&
-    pathname !== "/v1/phone-line/active-call/hangup"
+    pathname !== "/v1/phone-line/active-call/hangup" &&
+    pathname !== "/v1/phone-line/bridge-health"
   ) {
     return null;
+  }
+
+  if (pathname === "/v1/phone-line/bridge-health") {
+    if (input.request.method !== "POST") {
+      return errorResponse("method_not_allowed", "Use POST for /v1/phone-line/bridge-health", 405);
+    }
+    if (!input.endpoint) {
+      return errorResponse("unavailable", "Live phone-call health monitor is unavailable", 503);
+    }
+    let rawBody: string;
+    try {
+      rawBody = await (input.readBody ?? readBoundedText)(
+        input.request,
+        PHONE_LINE_LIVE_HTTP_BODY_MAX_BYTES,
+      );
+    } catch (error) {
+      if (
+        (error instanceof Error && error.name === "RequestBodyTooLarge") ||
+        (typeof error === "object" &&
+          error !== null &&
+          (error as { code?: unknown }).code === "body_too_large")
+      ) {
+        return errorResponse("invalid_request", "Bridge health request is too large", 413);
+      }
+      return errorResponse("invalid_request", "Could not read bridge health request body", 400);
+    }
+    let parsedJson: unknown;
+    try {
+      parsedJson = JSON.parse(rawBody);
+    } catch {
+      return errorResponse("invalid_request", "Invalid bridge health JSON", 400);
+    }
+    const parsed = vocalisHealthSummarySchema.safeParse(parsedJson);
+    if (!parsed.success) {
+      return errorResponse(
+        "invalid_request",
+        parsed.error.issues[0]?.message ?? "Invalid Vocalis bridge health payload",
+        400,
+      );
+    }
+    input.endpoint.updateVocalisHealth?.(parsed.data);
+    return json({ ok: true, vocalis: parsed.data }, 200);
   }
 
   if (pathname === "/v1/phone-line/active-call") {

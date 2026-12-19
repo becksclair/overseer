@@ -97,6 +97,25 @@ export {
 } from "./bridge.ts";
 
 export {
+  applySoftLimitedOutputGain,
+  createWrtcAudioPeerFactory,
+  DEFAULT_ICE_GATHERING_TIMEOUT_MS,
+  downmixToMonoInt16,
+  WRTC_AUDIO_FRAME_BYTES,
+  WRTC_AUDIO_FRAME_MS,
+  WRTC_AUDIO_FRAME_SAMPLES,
+  WRTC_AUDIO_SAMPLE_RATE,
+  type WrtcAudioData,
+  type WrtcAudioPeerFactoryOptions,
+  type WrtcAudioSinkLike,
+  type WrtcAudioSourceLike,
+  type WrtcDataChannelLike,
+  type WrtcMediaStreamTrackLike,
+  type WrtcModuleLike,
+  type WrtcPeerConnectionLike,
+} from "./wrtc-peer.ts";
+
+export {
   createOverseerCallStateSubscriber,
   createOverseerControlSessionAllocator,
   createStandalonePhoneLineBridge,

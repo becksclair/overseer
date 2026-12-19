@@ -35,7 +35,10 @@ export type OverseerCallEndRequest = {
 };
 
 export interface OverseerCallSignalingClient {
-  createCall(request: OverseerCallCreateRequest): Promise<{ answerSdp: string }>;
+  createCall(request: OverseerCallCreateRequest): Promise<{
+    answerSdp: string;
+    outputGainDb?: number;
+  }>;
   endCall(request: OverseerCallEndRequest): Promise<{ closed: boolean }>;
   reportBridgeHealth?(health: VocalisConnectionHealth): void | Promise<void>;
 }
@@ -62,7 +65,9 @@ export function createHttpOverseerSignalingClient(
   });
 
   return {
-    async createCall(request: OverseerCallCreateRequest): Promise<{ answerSdp: string }> {
+    async createCall(
+      request: OverseerCallCreateRequest,
+    ): Promise<{ answerSdp: string; outputGainDb?: number }> {
       // Double-enforce strict invariants on the wire regardless of caller casts.
       const wirePayload: OverseerCallCreateRequest = {
         sessionId: request.sessionId,
@@ -82,11 +87,18 @@ export function createHttpOverseerSignalingClient(
         const text = await response.text().catch(() => "");
         throw new Error(`Overseer POST /v1/openai/calls failed (${response.status}): ${text}`);
       }
-      const parsed = (await response.json()) as { answerSdp?: unknown };
+      const parsed = (await response.json()) as { answerSdp?: unknown; outputGainDb?: unknown };
       if (typeof parsed.answerSdp !== "string" || !parsed.answerSdp.startsWith("v=0")) {
         throw new Error("Overseer POST /v1/openai/calls returned invalid answerSdp");
       }
-      return { answerSdp: parsed.answerSdp };
+      const outputGainDb =
+        typeof parsed.outputGainDb === "number" && Number.isFinite(parsed.outputGainDb)
+          ? parsed.outputGainDb
+          : undefined;
+      return {
+        answerSdp: parsed.answerSdp,
+        ...(outputGainDb !== undefined ? { outputGainDb } : {}),
+      };
     },
 
     async endCall(request: OverseerCallEndRequest): Promise<{ closed: boolean }> {
@@ -105,6 +117,27 @@ export function createHttpOverseerSignalingClient(
       const parsed = (await response.json()) as { closed?: unknown };
       return { closed: parsed.closed === true };
     },
+
+    async reportBridgeHealth(health: VocalisConnectionHealth): Promise<void> {
+      const payload: Record<string, unknown> = {
+        status: health.status,
+        usingCachedIp: health.usingCachedIp,
+        reconnectCount: health.reconnectCount,
+        lastError: health.lastError ? health.lastError.slice(0, 500) : null,
+      };
+      if (health.usbAudioState === "idle" || health.usbAudioState === "active") {
+        payload.usbAudioState = health.usbAudioState;
+      }
+      try {
+        await fetchFn(`${baseUrl}/v1/phone-line/bridge-health`, {
+          method: "POST",
+          headers: headers(),
+          body: JSON.stringify(payload),
+        });
+      } catch {
+        // Health updates are best-effort so transient daemon restarts never disrupt calls.
+      }
+    },
   };
 }
 
@@ -117,6 +150,8 @@ export interface WebRtcAudioPeer {
   readonly sampleRate: number;
   createOffer(): Promise<string>;
   applyAnswer(answerSdp: string): Promise<void>;
+  /** Updates playback gain in dB (e.g., `+5.5 dB` for Marta) once resolved by Overseer signaling. */
+  setOutputGainDb?(gainDb: number): void;
   /** Delivers resampled mono PCM16 LE caller audio into the WebRTC local audio track. */
   pushCallerAudio(pcm16LeBytes: Uint8Array): void;
   /** Subscribes to decoded mono PCM16 LE model audio arriving on the remote WebRTC track. */
@@ -130,6 +165,7 @@ export interface WebRtcAudioPeerFactory {
     callId: string;
     callerNumber: string | null;
     callDirection: CellularCallDirection;
+    outputGainDb?: number;
   }): Promise<WebRtcAudioPeer> | WebRtcAudioPeer;
 }
 
@@ -164,10 +200,14 @@ export type PhoneLineBridgeOptions = {
     | Promise<{
         sessionId: string;
         connectionEpoch: number;
+        outputGainDb?: number;
+        release?: () => void;
       }>
     | {
         sessionId: string;
         connectionEpoch: number;
+        outputGainDb?: number;
+        release?: () => void;
       };
   onCallStarted?: (call: ActiveBridgedCall) => void;
   onCallEnded?: (call: ActiveBridgedCall, reason: string) => void;
@@ -198,12 +238,14 @@ export class PhoneLineBridge {
   private cellularState: CellularCallState = "idle";
   private activeCall: ActiveBridgedCall | null = null;
   private activePeer: WebRtcAudioPeer | null = null;
+  private activeSessionRelease: (() => void) | null = null;
   private unsubscribeModelAudio: (() => void) | null = null;
   private captureToModelResampler: Pcm16Resampler | null = null;
   private modelToPlaybackResampler: Pcm16Resampler | null = null;
   private vocalisSampleRate: number = VOCALIS_SAMPLE_RATE;
   private playbackChunker = new PcmFrameChunker(VOCALIS_FRAME_BYTES);
   private transitionChain: Promise<void> = Promise.resolve();
+  private healthReportChain: Promise<void> = Promise.resolve();
 
   constructor(options: PhoneLineBridgeOptions) {
     this.signaling = options.signaling;
@@ -253,7 +295,12 @@ export class PhoneLineBridge {
         },
         onHealthChange: (health) => {
           options.onHealthChange?.(health);
-          void Promise.resolve(this.signaling.reportBridgeHealth?.(health)).catch(() => undefined);
+          if (this.signaling.reportBridgeHealth) {
+            const snapshot = { ...health };
+            this.healthReportChain = this.healthReportChain
+              .then(() => this.signaling.reportBridgeHealth?.(snapshot))
+              .catch(() => undefined);
+          }
         },
         onError: (error) => {
           this.onError?.(error);
@@ -277,6 +324,7 @@ export class PhoneLineBridge {
   async stop(): Promise<void> {
     await this.handleCellularCallState({ state: "idle" });
     this.gateway.close();
+    await this.healthReportChain;
   }
 
   /**
@@ -322,17 +370,18 @@ export class PhoneLineBridge {
     const callerNumber = event.callerNumber ?? null;
     const allocated = await this.allocateSession(event);
 
-    const peer = await this.peerFactory.createPeer({
-      sessionId: allocated.sessionId,
-      callId,
-      callerNumber,
-      callDirection,
-    });
-
+    let peer: WebRtcAudioPeer | null = null;
     let callCreated = false;
     try {
+      peer = await this.peerFactory.createPeer({
+        sessionId: allocated.sessionId,
+        callId,
+        callerNumber,
+        callDirection,
+        ...(allocated.outputGainDb !== undefined ? { outputGainDb: allocated.outputGainDb } : {}),
+      });
       const offerSdp = await peer.createOffer();
-      const { answerSdp } = await this.signaling.createCall({
+      const { answerSdp, outputGainDb } = await this.signaling.createCall({
         sessionId: allocated.sessionId,
         connectionEpoch: allocated.connectionEpoch,
         sdp: offerSdp,
@@ -342,6 +391,9 @@ export class PhoneLineBridge {
         recordCalls: false,
       });
       callCreated = true;
+      if (outputGainDb !== undefined) {
+        peer.setOutputGainDb?.(outputGainDb);
+      }
       await peer.applyAnswer(answerSdp);
 
       const vocalisRate = this.vocalisSampleRate;
@@ -362,12 +414,15 @@ export class PhoneLineBridge {
 
       this.activePeer = peer;
       this.activeCall = callRecord;
+      this.activeSessionRelease = allocated.release ?? null;
       this.unsubscribeModelAudio = peer.onModelAudio((modelPcm16) => {
         this.handleModelAudio(modelPcm16);
       });
       this.onCallStarted?.({ ...callRecord });
     } catch (error) {
-      await Promise.resolve(peer.close()).catch(() => undefined);
+      if (peer) {
+        await Promise.resolve(peer.close()).catch(() => undefined);
+      }
       if (callCreated) {
         await this.signaling
           .endCall({
@@ -375,6 +430,11 @@ export class PhoneLineBridge {
             connectionEpoch: allocated.connectionEpoch,
           })
           .catch(() => undefined);
+      }
+      try {
+        allocated.release?.();
+      } catch {
+        // Ignore session release errors on startup failure.
       }
       throw error;
     }
@@ -416,9 +476,11 @@ export class PhoneLineBridge {
     const call = this.activeCall;
     const peer = this.activePeer;
     const unsub = this.unsubscribeModelAudio;
+    const releaseSession = this.activeSessionRelease;
 
     this.activeCall = null;
     this.activePeer = null;
+    this.activeSessionRelease = null;
     this.unsubscribeModelAudio = null;
     this.captureToModelResampler = null;
     this.modelToPlaybackResampler = null;
@@ -444,6 +506,13 @@ export class PhoneLineBridge {
       } catch (error) {
         this.onError?.(error instanceof Error ? error : new Error(String(error)));
       }
+    }
+    try {
+      releaseSession?.();
+    } catch {
+      // Ignore control socket release errors during teardown.
+    }
+    if (call) {
       this.onCallEnded?.(call, reason);
     }
   }

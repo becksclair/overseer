@@ -7,6 +7,7 @@ import tls, { type TLSSocket } from "node:tls";
 import { afterEach, describe, expect, it } from "bun:test";
 import {
   computeSpkiSha256FromCertDer,
+  createOverseerControlSessionAllocator,
   createStandalonePhoneLineBridge,
   parseBridgeCliEnv,
   runPhoneLineBridgeCli,
@@ -352,5 +353,185 @@ describe("runPhoneLineBridgeCli", () => {
     const pollsAfterStop = pollCount;
     await Bun.sleep(130);
     expect(pollCount).toBe(pollsAfterStop);
+  });
+
+  it("memoizes concurrent stop() calls so shutdown waits for health flush", async () => {
+    const cert = makeSelfSignedCert();
+    cleanups.push(cert.cleanup);
+
+    const vocalisServer = tls.createServer({ key: cert.keyPem, cert: cert.certPem }, (socket) => {
+      let buf = Buffer.alloc(0);
+      socket.on("data", (chunk) => {
+        buf = Buffer.concat([buf, typeof chunk === "string" ? Buffer.from(chunk) : chunk]);
+        const end = buf.indexOf("\r\n\r\n");
+        if (end < 0) return;
+        const headerText = buf.subarray(0, end).toString("utf8");
+        const keyMatch = /^Sec-WebSocket-Key:\s*(.+)$/im.exec(headerText);
+        if (!keyMatch) return;
+        const accept = crypto
+          .createHash("sha1")
+          .update(`${keyMatch[1]!.trim()}${WS_GUID}`)
+          .digest("base64");
+        socket.write(
+          [
+            "HTTP/1.1 101 Switching Protocols",
+            "Upgrade: websocket",
+            "Connection: Upgrade",
+            `Sec-WebSocket-Accept: ${accept}`,
+            "",
+            "",
+          ].join("\r\n"),
+        );
+        socket.write(
+          encodeUnmaskedServerFrame(
+            0x1,
+            Buffer.from(
+              JSON.stringify({
+                type: "hello",
+                proto: 1,
+                state: "idle",
+                format: "pcm16le",
+                rate: 48_000,
+                channels: 1,
+                frame_ms: 20,
+                frame_bytes: VOCALIS_FRAME_BYTES,
+              }),
+              "utf8",
+            ),
+          ),
+        );
+      });
+    });
+    await new Promise<void>((resolve) => vocalisServer.listen(0, "127.0.0.1", resolve));
+    const vocalisAddr = vocalisServer.address();
+    if (!vocalisAddr || typeof vocalisAddr === "string") throw new Error("No Vocalis port");
+    cleanups.push(() => new Promise<void>((resolve) => vocalisServer.close(() => resolve())));
+
+    let disconnectedFinished = false;
+    const standalone = await createStandalonePhoneLineBridge({
+      config: parseBridgeCliEnv({
+        SKYPHONE_VOCALIS_DEVICE_ID: "vocalis-stop-1",
+        SKYPHONE_VOCALIS_SPKI_SHA256: cert.spkiHex,
+        SKYPHONE_VOCALIS_BEARER_TOKEN: "tok-vocalis",
+        OVERSEER_CONTROL_URL: "http://127.0.0.1:1",
+      }),
+      discovery: {
+        async discover(deviceId) {
+          return { deviceId, ipv4: "127.0.0.1", port: vocalisAddr.port };
+        },
+      },
+      signaling: {
+        async createCall() {
+          return { answerSdp: "v=0\r\ns=answer\r\n" };
+        },
+        async endCall() {
+          return { closed: true };
+        },
+        async reportBridgeHealth(health) {
+          if (health.status === "disconnected") {
+            await Bun.sleep(60);
+            disconnectedFinished = true;
+          }
+        },
+      },
+      peerFactory: {
+        createPeer() {
+          return {
+            sampleRate: 48_000,
+            async createOffer() {
+              return "v=0\r\n";
+            },
+            async applyAnswer() {},
+            pushCallerAudio() {},
+            onModelAudio() {
+              return () => {};
+            },
+            close() {},
+          };
+        },
+      },
+      allocateSession: () => ({ sessionId: "stop-sess-1", connectionEpoch: 1 }),
+    });
+    await standalone.start();
+
+    const first = standalone.stop();
+    const second = standalone.stop();
+    await second;
+    expect(disconnectedFinished).toBe(true);
+    await first;
+  });
+
+  it("allocates unique sessionIds across reused Android callIds and fails fast on control error frames", async () => {
+    const startedSessionIds: string[] = [];
+    let rejectNextStart = false;
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req, srv) {
+        if (srv.upgrade(req)) return undefined;
+        return new Response("Not found", { status: 404 });
+      },
+      websocket: {
+        message(ws, message) {
+          const parsed = JSON.parse(String(message)) as { type?: string; sessionId?: string };
+          if (parsed.type === "start" && parsed.sessionId) {
+            if (rejectNextStart) {
+              ws.send(
+                JSON.stringify({
+                  type: "error",
+                  error: { code: "conflict", message: "Simulated session rejection" },
+                }),
+              );
+              return;
+            }
+            startedSessionIds.push(parsed.sessionId);
+            ws.send(
+              JSON.stringify({
+                type: "session",
+                sessionId: parsed.sessionId,
+                connectionEpoch: startedSessionIds.length,
+              }),
+            );
+          }
+        },
+      },
+    });
+    cleanups.push(() => server.stop(true));
+
+    const allocator = createOverseerControlSessionAllocator({
+      overseerUrl: `http://127.0.0.1:${server.port}`,
+      timeoutMs: 5_000,
+    });
+    cleanups.push(() => allocator.closeAll());
+
+    const first = await allocator.allocate({
+      state: "active",
+      callId: "call-1",
+      callerNumber: "+34611222333",
+      direction: "inbound",
+    });
+    const second = await allocator.allocate({
+      state: "active",
+      callId: "call-1",
+      callerNumber: "+34611222333",
+      direction: "inbound",
+    });
+    expect(first.sessionId).not.toBe(second.sessionId);
+    expect(first.sessionId.length).toBeLessThanOrEqual(160);
+    expect(second.sessionId.length).toBeLessThanOrEqual(160);
+    first.release();
+    second.release();
+
+    rejectNextStart = true;
+    const startedAt = Date.now();
+    await expect(
+      allocator.allocate({
+        state: "active",
+        callId: "call-2",
+        callerNumber: "+34611222333",
+        direction: "inbound",
+      }),
+    ).rejects.toThrow("Simulated session rejection");
+    expect(Date.now() - startedAt).toBeLessThan(1_000);
   });
 });
