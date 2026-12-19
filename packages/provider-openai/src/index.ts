@@ -1385,7 +1385,12 @@ export class OpenAiLiveGateway {
     const preSnapshot = swapFrom
       ? (swapFrom.exitSwapSnapshot ?? swapFrom.preAnalysisSnapshot)
       : undefined;
-    const effectiveCallDevice = input.callDevice ?? preSnapshot?.callDevice ?? swapFrom?.callDevice;
+    const rawCallDevice = input.callDevice ?? preSnapshot?.callDevice ?? swapFrom?.callDevice;
+    const effectiveCallDevice = rawCallDevice
+      ? rawCallDevice.name
+        ? { kind: rawCallDevice.kind, name: rawCallDevice.name }
+        : { kind: rawCallDevice.kind }
+      : undefined;
     const effectiveTasks =
       swapMode === "exit"
         ? (snapshot?.tasks ?? preSnapshot?.tasks ?? swapFrom?.initialTasks)

@@ -475,10 +475,10 @@ describe("control service", () => {
       expect(capabilitiesBody.application.new_session).toContain("realtime.speech_eagerness");
       const personaCapabilities = await fetch(`${base}/settings/capabilities`, { headers });
       expect((await personaCapabilities.json()).personas).toEqual([
-        expect.objectContaining({ id: "base", revision: 5 }),
+        expect.objectContaining({ id: "base", revision: 6 }),
         expect.objectContaining({
           id: "kate-public",
-          revision: 5,
+          revision: 6,
           language: "en",
           audience: "public",
           voices: [
@@ -492,7 +492,7 @@ describe("control service", () => {
         }),
         expect.objectContaining({
           id: "marta",
-          revision: 4,
+          revision: 5,
           language: "es-ES",
           voices: [
             { id: "senda", label: "Senda", outputGainDb: 3.5 },
@@ -510,7 +510,7 @@ describe("control service", () => {
         }),
         expect.objectContaining({
           id: "marta-public",
-          revision: 5,
+          revision: 6,
           language: "es-ES",
           audience: "public",
           voices: [
@@ -529,7 +529,7 @@ describe("control service", () => {
         }),
         expect.objectContaining({
           id: "sky",
-          revision: 12,
+          revision: 13,
           voices: [
             {
               id: "voice_6b268b111f54819186c1060a73ff5165",
@@ -2446,7 +2446,7 @@ describe("control service", () => {
           owner: scenario.owner,
           threadGeneration: 1,
           contextEpoch: 1,
-          persona: { id: "sky", revision: 12, displayName: "Kate" },
+          persona: { id: "sky", revision: 13, displayName: "Kate" },
         });
         if (scenario.provider === "gemini") {
           const instructions = session.livePersona.systemInstruction;

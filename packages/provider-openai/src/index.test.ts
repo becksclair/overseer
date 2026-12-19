@@ -2318,6 +2318,25 @@ describe("OpenAiLiveGateway", () => {
     expect(input[3].content[0].text).not.toContain("just reconnected");
   });
 
+  test("currentCallDeviceNote omits callDevice timeZone so live turns do not volunteer timezone boilerplate", async () => {
+    const deviceWithZone = {
+      kind: "desktop" as const,
+      name: "Svartal",
+      timeZone: "Europe/Madrid",
+    };
+    const live = harness({
+      isMediaReconnect: false,
+      callDevice: deviceWithZone,
+    });
+    await live.start(earlierSnapshot, undefined, 15_000);
+    const input = live.requests[0]!.body.session.input;
+    expect(input[3].content[0].text).toContain(
+      `Current call device: ${JSON.stringify({ kind: "desktop", name: "Svartal" })}`,
+    );
+    expect(input[3].content[0].text).not.toContain("Europe/Madrid");
+    expect(input[3].content[0].text).not.toContain("timeZone");
+  });
+
   test("repairing the same logical call reconnects even with old dialogue", async () => {
     const live = harness({ isMediaReconnect: true });
     await live.start(earlierSnapshot, undefined, 5 * 60 * 60_000);

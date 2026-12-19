@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "base",
-  "revision": 5,
+  "revision": 6,
   "displayName": "Base",
   "description": "Calm, capable, direct, resourceful, and conversational.",
   "memoryNamespace": "overseer.base",
