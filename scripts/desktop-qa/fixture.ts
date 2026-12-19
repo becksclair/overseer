@@ -43,7 +43,38 @@ if (process.argv.includes("--glass")) {
   for (let i = 0; i < 24; i++) ledger.startSessionConnection(`history-${i}`, "openai", "desktop");
 }
 ledger.startSessionConnection(marker, "openai", "desktop");
+if (process.argv.includes("--phone-inbox")) {
+  const createdAt = new Date().toISOString();
+  ledger.phoneErrands.createDecisionCard({
+    sessionId: marker,
+    title: "Repair shop",
+    question: "Is pickup at 18:30 okay?",
+    lockScreenPrompt: "Decision needed",
+    urgency: "high",
+    options: [
+      { id: "yes", label: "Yes, proceed", kind: "yes" },
+      { id: "no", label: "No, cancel", kind: "no" },
+    ],
+    allowFreeText: true,
+  });
+  ledger.phoneErrands.upsertInboxItem({
+    itemId: "qa-repair",
+    kind: "call_summary",
+    priority: "normal",
+    state: "unread",
+    title: "Workshop update",
+    summary: "The shop quoted 52 euros.",
+    lockScreenSummary: "Update",
+    actions: [],
+    deepLink: "overseer://phone-inbox/qa-repair",
+    createdAt,
+    updatedAt: createdAt,
+    expiresAt: new Date(Date.now() + 3600000).toISOString(),
+    dedupeKey: "qa-repair",
+  });
+}
 const service = createControlService({
+  answerPhoneDecision: async (reply) => ledger.phoneErrands.answerDecisionCard(reply),
   hostname: "127.0.0.1",
   port: 0,
   ledger,

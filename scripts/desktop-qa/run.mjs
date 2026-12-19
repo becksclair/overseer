@@ -17,6 +17,7 @@ if (!marker) throw new Error("Run mise run desktop:qa from the worktree to use i
 const build = resolve("dist/desktop-qa");
 const interactive = process.argv.includes("--interactive");
 const attachments = process.argv.includes("--attachments");
+const phoneInbox = process.argv.includes("--phone-inbox");
 const look = process.argv.includes("--look");
 const permissions = process.argv.includes("--permissions");
 const glass = process.argv.includes("--glass");
@@ -36,6 +37,7 @@ const fixture = spawn(
     ...(permissions ? ["--permissions"] : []),
     ...(glass ? ["--glass"] : []),
     ...(attachments ? ["--attachments"] : []),
+    ...(phoneInbox ? ["--phone-inbox"] : []),
   ],
   {
     cwd: home,
@@ -450,7 +452,7 @@ try {
           .map((key) => [key, process.env[key]]),
       );
   app = await _electron.launch({
-    ...(interactive
+    ...(interactive || phoneInbox
       ? {}
       : { recordVideo: { dir: join(home, "video"), size: { width: 520, height: 720 } } }),
     executablePath: isMac
@@ -696,6 +698,42 @@ try {
     await mkdir("test-results", { recursive: true });
     await selectQaSession(page);
     await proveApprovals(page, lines);
+    await closeApp();
+  } else if (phoneInbox) {
+    await mkdir("test-results", { recursive: true });
+    await selectQaSession(page);
+    if ((await page.locator("#chat-drawer").getAttribute("data-open")) !== "true")
+      await page.locator("#chat-drawer-toggle").click();
+    await page.locator(".phone-inbox-drawer__trigger").click();
+    const question = page.getByText("Is pickup at 18:30 okay?", { exact: true });
+    await question.waitFor({ timeout: 6000 });
+    const history = page.getByText("The shop quoted 52 euros.", { exact: true });
+    assert(await history.isHidden());
+    await page.locator(".phone-inbox-drawer__history-toggle").click();
+    await history.waitFor({ timeout: 6000 });
+    for (const theme of ["light", "dark"]) {
+      await useTheme(page, theme);
+      assert.equal(
+        await page
+          .locator("#phone-inbox-root")
+          .evaluate(
+            (root) =>
+              [root, ...root.querySelectorAll("*")].filter(
+                (el) =>
+                  el.scrollHeight > el.clientHeight + 1 &&
+                  getComputedStyle(el).overflowY === "auto",
+              ).length,
+          ),
+        1,
+      );
+      await page.screenshot({ path: `test-results/phone-inbox-${theme}.png` });
+    }
+    await page.getByText("No, cancel", { exact: true }).click();
+    await page.locator(".phone-decision-card__submit").click();
+    await question.waitFor({ state: "hidden", timeout: 6000 });
+    await page.locator(".phone-inbox__review").click();
+    await page.locator(".phone-inbox__review").waitFor({ state: "hidden", timeout: 6000 });
+    await page.getByRole("button", { name: "Close phone inbox" }).click();
     await closeApp();
   } else if (camera) {
     await proveCamera({ app, page, selectQaSession, useTheme });

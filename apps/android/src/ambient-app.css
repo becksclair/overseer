@@ -637,10 +637,9 @@ button:active:not(:disabled) {
   position: absolute;
   top: calc(var(--grip-height, 2.75rem) + 0.35rem);
   right: max(0.75rem, env(safe-area-inset-right));
-  z-index: 25;
+  z-index: 26;
   width: min(38rem, calc(100% - 1.5rem));
-  max-height: calc(100% - var(--grip-height, 2.75rem) - 1rem);
-  overflow-y: auto;
+  bottom: 0.65rem;
   pointer-events: none;
 }
 #phone-inbox-root[hidden],
