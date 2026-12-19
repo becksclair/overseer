@@ -1,5 +1,7 @@
 package com.heliasar.overseer;
 
+import java.util.List;
+import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
@@ -26,13 +28,119 @@ public final class CameraPoseMath {
             String source,
             Long ageMs) {}
 
+    /**
+     * Optional 6DoF camera pose in AR world coordinates (right-handed Y-up meters, unit quaternion).
+     */
+    public record WorldPose(
+            double x,
+            double y,
+            double z,
+            double qx,
+            double qy,
+            double qz,
+            double qw,
+            String tracking) {
+        public static WorldPose fromArCorePose(
+                float[] translation3, float[] rotationQuaternion4, String tracking) {
+            if (translation3 == null || translation3.length < 3
+                    || rotationQuaternion4 == null || rotationQuaternion4.length < 4) {
+                throw new IllegalArgumentException("ARCore pose requires 3D translation and 4D quaternion");
+            }
+            return new WorldPose(
+                translation3[0],
+                translation3[1],
+                translation3[2],
+                rotationQuaternion4[0],
+                rotationQuaternion4[1],
+                rotationQuaternion4[2],
+                rotationQuaternion4[3],
+                tracking
+            );
+        }
+    }
+
+    /** Optional tracked AR plane summary (floor, table, wall, ceiling) in world meters. */
+    public record SpatialPlane(
+            String id,
+            String orientation,
+            double centerX,
+            double centerY,
+            double centerZ,
+            double extentX,
+            double extentZ,
+            Double normalX,
+            Double normalY,
+            Double normalZ) {
+        public SpatialPlane(
+                String id,
+                String orientation,
+                double centerX,
+                double centerY,
+                double centerZ,
+                double extentX,
+                double extentZ) {
+            this(id, orientation, centerX, centerY, centerZ, extentX, extentZ, null, null, null);
+        }
+    }
+
+    /** Optional tracked 3D spatial anchor in AR world coordinates. */
+    public record SpatialAnchor(
+            String id,
+            String label,
+            double x,
+            double y,
+            double z,
+            Double qx,
+            Double qy,
+            Double qz,
+            Double qw,
+            Double confidence) {
+        public SpatialAnchor(String id, String label, double x, double y, double z) {
+            this(id, label, x, y, z, null, null, null, null, null);
+        }
+    }
+
+    /** Optional compact depth-map statistics in meters. */
+    public record DepthSummary(
+            Double centerM,
+            Double minM,
+            Double medianM,
+            Double maxM,
+            Double validRatio,
+            String source) {}
+
     public record FramePoseSnapshot(
             String facing,
             Double headingDeg,
             Double pitchDeg,
             Double rollDeg,
             Double angularVelDegPerSec,
-            LocationFix location) {}
+            LocationFix location,
+            WorldPose worldPose,
+            List<SpatialPlane> planes,
+            List<SpatialAnchor> anchors,
+            DepthSummary depth) {
+        public FramePoseSnapshot(
+                String facing,
+                Double headingDeg,
+                Double pitchDeg,
+                Double rollDeg,
+                Double angularVelDegPerSec,
+                LocationFix location) {
+            this(
+                facing,
+                headingDeg,
+                pitchDeg,
+                rollDeg,
+                angularVelDegPerSec,
+                location,
+                null,
+                null,
+                null,
+                null
+            );
+        }
+    }
 
     /**
      * Computes camera orientation from the Android rotation matrix
@@ -199,6 +307,50 @@ public final class CameraPoseMath {
             }
         }
 
+        WorldPose worldPose = pose.worldPose();
+        if (worldPose != null) {
+            JSONObject worldPoseJson = worldPoseToJson(worldPose);
+            if (worldPoseJson != null) {
+                put(json, "worldPose", worldPoseJson);
+            }
+        }
+
+        List<SpatialPlane> planes = pose.planes();
+        if (planes != null && !planes.isEmpty()) {
+            JSONArray planesJson = new JSONArray();
+            for (SpatialPlane plane : planes) {
+                JSONObject planeJson = spatialPlaneToJson(plane);
+                if (planeJson != null) {
+                    planesJson.put(planeJson);
+                }
+            }
+            if (planesJson.length() > 0) {
+                put(json, "planes", planesJson);
+            }
+        }
+
+        List<SpatialAnchor> anchors = pose.anchors();
+        if (anchors != null && !anchors.isEmpty()) {
+            JSONArray anchorsJson = new JSONArray();
+            for (SpatialAnchor anchor : anchors) {
+                JSONObject anchorJson = spatialAnchorToJson(anchor);
+                if (anchorJson != null) {
+                    anchorsJson.put(anchorJson);
+                }
+            }
+            if (anchorsJson.length() > 0) {
+                put(json, "anchors", anchorsJson);
+            }
+        }
+
+        DepthSummary depth = pose.depth();
+        if (depth != null) {
+            JSONObject depthJson = depthSummaryToJson(depth);
+            if (depthJson != null) {
+                put(json, "depth", depthJson);
+            }
+        }
+
         return json;
     }
 
@@ -258,6 +410,179 @@ public final class CameraPoseMath {
         return json;
     }
 
+    private static final double MIN_NORM_SQ = 1e-12;
+    private static final double MAX_DEPTH_M = 100.0;
+
+    private static JSONObject worldPoseToJson(WorldPose pose) {
+        if (!Double.isFinite(pose.x())
+                || !Double.isFinite(pose.y())
+                || !Double.isFinite(pose.z())
+                || !Double.isFinite(pose.qx())
+                || !Double.isFinite(pose.qy())
+                || !Double.isFinite(pose.qz())
+                || !Double.isFinite(pose.qw())) {
+            return null;
+        }
+        String tracking = pose.tracking();
+        if (!"normal".equals(tracking) && !"limited".equals(tracking) && !"none".equals(tracking)) {
+            return null;
+        }
+        double normSq = pose.qx() * pose.qx()
+            + pose.qy() * pose.qy()
+            + pose.qz() * pose.qz()
+            + pose.qw() * pose.qw();
+        if (!Double.isFinite(normSq) || normSq < MIN_NORM_SQ) {
+            return null;
+        }
+        double invNorm = 1.0 / Math.sqrt(normSq);
+
+        JSONObject json = new JSONObject();
+        put(json, "x", round3(pose.x()));
+        put(json, "y", round3(pose.y()));
+        put(json, "z", round3(pose.z()));
+        put(json, "qx", round4(pose.qx() * invNorm));
+        put(json, "qy", round4(pose.qy() * invNorm));
+        put(json, "qz", round4(pose.qz() * invNorm));
+        put(json, "qw", round4(pose.qw() * invNorm));
+        put(json, "tracking", tracking);
+        return json;
+    }
+
+    private static JSONObject spatialPlaneToJson(SpatialPlane plane) {
+        if (plane == null) return null;
+        String orientation = plane.orientation();
+        if (!"horizontal_up".equals(orientation)
+                && !"horizontal_down".equals(orientation)
+                && !"vertical".equals(orientation)) {
+            return null;
+        }
+        if (!Double.isFinite(plane.centerX())
+                || !Double.isFinite(plane.centerY())
+                || !Double.isFinite(plane.centerZ())
+                || !Double.isFinite(plane.extentX())
+                || !Double.isFinite(plane.extentZ())
+                || plane.extentX() < 0.0
+                || plane.extentZ() < 0.0) {
+            return null;
+        }
+
+        JSONObject json = new JSONObject();
+        if (plane.id() != null && !plane.id().isBlank()) {
+            put(json, "id", plane.id());
+        }
+        put(json, "orientation", orientation);
+        JSONObject center = new JSONObject();
+        put(center, "x", round3(plane.centerX()));
+        put(center, "y", round3(plane.centerY()));
+        put(center, "z", round3(plane.centerZ()));
+        put(json, "center", center);
+        put(json, "extentX", round3(plane.extentX()));
+        put(json, "extentZ", round3(plane.extentZ()));
+
+        if (plane.normalX() != null && plane.normalY() != null && plane.normalZ() != null
+                && Double.isFinite(plane.normalX())
+                && Double.isFinite(plane.normalY())
+                && Double.isFinite(plane.normalZ())) {
+            double normSq = plane.normalX() * plane.normalX()
+                + plane.normalY() * plane.normalY()
+                + plane.normalZ() * plane.normalZ();
+            if (Double.isFinite(normSq) && normSq >= MIN_NORM_SQ) {
+                double invNorm = 1.0 / Math.sqrt(normSq);
+                JSONObject normal = new JSONObject();
+                put(normal, "x", round4(plane.normalX() * invNorm));
+                put(normal, "y", round4(plane.normalY() * invNorm));
+                put(normal, "z", round4(plane.normalZ() * invNorm));
+                put(json, "normal", normal);
+            }
+        }
+        return json;
+    }
+
+    private static JSONObject spatialAnchorToJson(SpatialAnchor anchor) {
+        if (anchor == null || anchor.id() == null || anchor.id().isBlank()) return null;
+        if (!Double.isFinite(anchor.x())
+                || !Double.isFinite(anchor.y())
+                || !Double.isFinite(anchor.z())) {
+            return null;
+        }
+
+        JSONObject json = new JSONObject();
+        put(json, "id", anchor.id());
+        if (anchor.label() != null && !anchor.label().isBlank()) {
+            put(json, "label", anchor.label());
+        }
+        put(json, "x", round3(anchor.x()));
+        put(json, "y", round3(anchor.y()));
+        put(json, "z", round3(anchor.z()));
+
+        if (anchor.qx() != null && anchor.qy() != null && anchor.qz() != null && anchor.qw() != null
+                && Double.isFinite(anchor.qx())
+                && Double.isFinite(anchor.qy())
+                && Double.isFinite(anchor.qz())
+                && Double.isFinite(anchor.qw())) {
+            double normSq = anchor.qx() * anchor.qx()
+                + anchor.qy() * anchor.qy()
+                + anchor.qz() * anchor.qz()
+                + anchor.qw() * anchor.qw();
+            if (Double.isFinite(normSq) && normSq >= MIN_NORM_SQ) {
+                double invNorm = 1.0 / Math.sqrt(normSq);
+                put(json, "qx", round4(anchor.qx() * invNorm));
+                put(json, "qy", round4(anchor.qy() * invNorm));
+                put(json, "qz", round4(anchor.qz() * invNorm));
+                put(json, "qw", round4(anchor.qw() * invNorm));
+            }
+        }
+        if (anchor.confidence() != null
+                && Double.isFinite(anchor.confidence())
+                && anchor.confidence() >= 0.0
+                && anchor.confidence() <= 1.0) {
+            put(json, "confidence", round3(anchor.confidence()));
+        }
+        return json;
+    }
+
+    private static JSONObject depthSummaryToJson(DepthSummary depth) {
+        JSONObject json = new JSONObject();
+        boolean hasMetric = false;
+        if (isValidDepthMeters(depth.centerM())) {
+            put(json, "centerM", round3(depth.centerM()));
+            hasMetric = true;
+        }
+        if (isValidDepthMeters(depth.minM())) {
+            put(json, "minM", round3(depth.minM()));
+            hasMetric = true;
+        }
+        if (isValidDepthMeters(depth.medianM())) {
+            put(json, "medianM", round3(depth.medianM()));
+            hasMetric = true;
+        }
+        if (isValidDepthMeters(depth.maxM())) {
+            put(json, "maxM", round3(depth.maxM()));
+            hasMetric = true;
+        }
+        if (!hasMetric) return null;
+
+        if (depth.validRatio() != null
+                && Double.isFinite(depth.validRatio())
+                && depth.validRatio() >= 0.0
+                && depth.validRatio() <= 1.0) {
+            put(json, "validRatio", round3(depth.validRatio()));
+        }
+        String source = depth.source();
+        if ("tof".equals(source)
+                || "arcore_depth".equals(source)
+                || "arcore_raw_depth".equals(source)
+                || "stereo".equals(source)
+                || "lidar".equals(source)) {
+            put(json, "source", source);
+        }
+        return json;
+    }
+
+    private static boolean isValidDepthMeters(Double value) {
+        return value != null && Double.isFinite(value) && value > 0.0 && value <= MAX_DEPTH_M;
+    }
+
     private static void put(JSONObject json, String key, Object value) {
         try {
             json.put(key, value);
@@ -276,6 +601,16 @@ public final class CameraPoseMath {
 
     private static double round2(double value) {
         double rounded = Math.round(value * 100.0) / 100.0;
+        return rounded == 0.0 ? 0.0 : rounded;
+    }
+
+    private static double round3(double value) {
+        double rounded = Math.round(value * 1_000.0) / 1_000.0;
+        return rounded == 0.0 ? 0.0 : rounded;
+    }
+
+    private static double round4(double value) {
+        double rounded = Math.round(value * 10_000.0) / 10_000.0;
         return rounded == 0.0 ? 0.0 : rounded;
     }
 

@@ -12,14 +12,77 @@ import java.util.HashSet;
 import java.util.Set;
 import java.util.function.Consumer;
 import com.heliasar.overseer.media.OpenAiRtcPeer;
+import livekit.org.webrtc.VideoFrame;
 
 /** Media ownership follows the foreground call service. All ownership changes run on its main looper. */
 @CapacitorPlugin(name = "NativeOpenAiMedia")
 public final class NativeOpenAiMediaPlugin extends Plugin {
+    private static volatile Handler mainHandler;
     private static NativeOpenAiMediaPlugin current;
-    private final Handler main = new Handler(Looper.getMainLooper());
+    private static volatile OpenAiMediaPeer activeVideoPeer;
+    private static Object activeCameraToken;
+
+    private static final LiveCameraSession.VideoFrameSink VIDEO_SINK = new LiveCameraSession.VideoFrameSink() {
+        @Override public void onCameraStarted(Object sourceToken) {
+            runOnMain(() -> {
+                activeCameraToken = sourceToken;
+                NativeOpenAiMediaPlugin plugin = current;
+                if (plugin != null && plugin.active != null) {
+                    plugin.active.applyVideo(true);
+                }
+            });
+        }
+
+        @Override public void onCameraStopped(Object sourceToken) {
+            runOnMain(() -> {
+                if (activeCameraToken != sourceToken) return;
+                activeCameraToken = null;
+                NativeOpenAiMediaPlugin plugin = current;
+                if (plugin != null && plugin.active != null) {
+                    plugin.active.applyVideo(false);
+                }
+            });
+        }
+
+        @Override public boolean isAcceptingFrames() {
+            OpenAiMediaPeer peer = activeVideoPeer;
+            return peer != null && peer.isVideoSending();
+        }
+
+        @Override public boolean pushVideoFrame(VideoFrame frame) {
+            OpenAiMediaPeer peer = activeVideoPeer;
+            return peer != null && peer.pushVideoFrame(frame);
+        }
+    };
+
+    private final Handler main = getMainHandler();
     private OpenAiMediaPeer active;
     private final Set<String> closedPeers = new HashSet<>();
+
+    static LiveCameraSession.VideoFrameSink videoFrameSink() {
+        return VIDEO_SINK;
+    }
+
+    static boolean isCameraAttached() {
+        return activeCameraToken != null;
+    }
+
+    private static Handler getMainHandler() {
+        Handler handler = mainHandler;
+        if (handler == null) {
+            handler = new Handler(Looper.getMainLooper());
+            mainHandler = handler;
+        }
+        return handler;
+    }
+
+    private static void runOnMain(Runnable action) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            action.run();
+        } else {
+            getMainHandler().post(action);
+        }
+    }
 
     @Override public void load() { current = this; }
 
@@ -41,6 +104,7 @@ public final class NativeOpenAiMediaPlugin extends Plugin {
             try {
                 OpenAiRtcPeer.initialize(getContext());
                 active = new OpenAiMediaPeer(id, callId, this, main, dcid != null, startedAt);
+                activeVideoPeer = active;
                 active.offer(getContext(), call, call.getBoolean("sendOnly", false));
             } catch (RuntimeException | UnsatisfiedLinkError error) {
                 // Native SDP failures may contain the offending line. Never echo them across the bridge.
@@ -59,6 +123,14 @@ public final class NativeOpenAiMediaPlugin extends Plugin {
             peer.inputEnabled = call.getBoolean("inputEnabled", true);
             peer.outputEnabled = call.getBoolean("outputEnabled", true);
             peer.applyAudio();
+            call.resolve();
+        });
+    }
+
+    @PluginMethod public void setVideoEnabled(PluginCall call) {
+        withPeer(call, peer -> {
+            peer.videoAllowed = call.getBoolean("enabled", false);
+            peer.applyVideo(isCameraAttached());
             call.resolve();
         });
     }
@@ -101,6 +173,7 @@ public final class NativeOpenAiMediaPlugin extends Plugin {
         if (active == null || !active.id.equals(id)) return;
         OpenAiMediaPeer ending = active;
         active = null;
+        if (activeVideoPeer == ending) activeVideoPeer = null;
         closedPeers.add(id);
         ending.close(reason);
     }

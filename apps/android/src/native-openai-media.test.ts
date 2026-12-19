@@ -21,6 +21,7 @@ function harness(dcid?: 4, serviceId?: string) {
     send: mock(async () => {}),
     close: mock(async () => {}),
     setAudio: mock(async () => {}),
+    setVideoEnabled: mock(async () => {}),
     stats: mock(async (): Promise<NativeMediaStats> => {
       throw new Error("Unrequested stats");
     }),
@@ -339,5 +340,59 @@ test("setInputEnabled and setOutputEnabled preserve each other's audio state wit
     outputEnabled: true,
   });
 
+  await media.close();
+});
+
+test("connect forwards opt-in videoEnabled, toggles native video, and exposes video stats", async () => {
+  const { media, native, answered, event } = harness(4, "video-service");
+  const connecting = media.connect(false, true, false, undefined, true);
+  await answered.promise;
+  event({ id: "call", message: '{"type":"session.started"}' });
+  await connecting;
+  expect(native.offer).toHaveBeenCalledWith({
+    id: "call",
+    callId: "video-service",
+    dcid: 4,
+    sendOnly: false,
+    videoEnabled: true,
+  });
+
+  await media.setVideoEnabled(true);
+  await media.setVideoEnabled(false);
+  expect(native.setVideoEnabled).toHaveBeenNthCalledWith(1, { id: "call", enabled: true });
+  expect(native.setVideoEnabled).toHaveBeenNthCalledWith(2, { id: "call", enabled: false });
+
+  native.stats.mockResolvedValue({
+    outputLevel: 0,
+    video: {
+      enabled: true,
+      sending: true,
+      bytesSent: 4096,
+      framesEncoded: 24,
+      framesSent: 23,
+      packetsSent: 30,
+      direction: "sendonly",
+      currentDirection: "sendonly",
+    },
+  } as NativeMediaStats);
+  const stats = await media.stats();
+  expect(stats.video).toEqual({
+    enabled: true,
+    sending: true,
+    bytesSent: 4096,
+    framesEncoded: 24,
+    framesSent: 23,
+    packetsSent: 30,
+    direction: "sendonly",
+    currentDirection: "sendonly",
+  });
+  await media.close();
+});
+
+test("setVideoEnabled is a safe no-op when native bridge omits it", async () => {
+  const { native, hooks, session } = harness(4);
+  const { setVideoEnabled: _omitted, ...legacyNative } = native;
+  const media = new AndroidOpenAiMedia("call", session, hooks, legacyNative);
+  await expect(media.setVideoEnabled(true)).resolves.toBeUndefined();
   await media.close();
 });

@@ -47,6 +47,8 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import livekit.org.webrtc.JavaI420Buffer;
+import livekit.org.webrtc.VideoFrame;
 import okhttp3.MediaType;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
@@ -66,7 +68,15 @@ final class LiveCameraSession {
         void onError(String message);
     }
 
-    private static final long MIN_FRAME_INTERVAL_MS = 230L; // ~4 fps target
+    interface VideoFrameSink {
+        void onCameraStarted(Object sourceToken);
+        void onCameraStopped(Object sourceToken);
+        boolean isAcceptingFrames();
+        boolean pushVideoFrame(VideoFrame frame);
+    }
+
+    private static final long MIN_FRAME_INTERVAL_MS = 230L; // ~4 fps target for HTTP frame ring
+    static final long MIN_VIDEO_FRAME_INTERVAL_MS = 80L; // ~12.5 fps target for WebRTC H.264
     private static final long KEEPALIVE_INTERVAL_MS = 2_000L; // Keep below server FROZEN_AFTER_MS (3s)
     private static final long MAX_CACHED_LOCATION_AGE_MS = 15L * 60_000L;
     private static final int LUMA_TARGET_WIDTH = 160;
@@ -105,6 +115,7 @@ final class LiveCameraSession {
     private final int connectionEpoch;
     private final String cameraId;
     private final Callbacks callbacks;
+    private final VideoFrameSink videoSink;
     private final CameraTraceRecorder traceRecorder;
 
     private final ExecutorService analysisExecutor = Executors.newSingleThreadExecutor();
@@ -121,6 +132,7 @@ final class LiveCameraSession {
     private volatile int displayRotation = Surface.ROTATION_0;
     private volatile long firstFrameElapsedMs = -1L;
     private volatile long lastSampleElapsedMs = 0L;
+    private volatile long lastVideoFrameElapsedMs = 0L;
     private volatile long lastUploadEnqueuedMs = -1L;
     private int consecutiveUploadRejections = 0;
     private volatile GeospatialBurstLocalizer activeBurst;
@@ -192,6 +204,34 @@ final class LiveCameraSession {
         boolean recordTrace,
         Callbacks callbacks
     ) {
+        this(
+            activity,
+            lifecycleOwner,
+            previewView,
+            device,
+            sessionId,
+            connectionEpoch,
+            cameraId,
+            initialFacing,
+            recordTrace,
+            callbacks,
+            NativeOpenAiMediaPlugin.videoFrameSink()
+        );
+    }
+
+    LiveCameraSession(
+        Activity activity,
+        LifecycleOwner lifecycleOwner,
+        PreviewView previewView,
+        SecureCredentialPlugin.DeviceConfig device,
+        String sessionId,
+        int connectionEpoch,
+        String cameraId,
+        String initialFacing,
+        boolean recordTrace,
+        Callbacks callbacks,
+        VideoFrameSink videoSink
+    ) {
         this.activity = activity;
         this.lifecycleOwner = lifecycleOwner;
         this.previewView = previewView;
@@ -201,6 +241,7 @@ final class LiveCameraSession {
         this.cameraId = cameraId;
         this.facing = "user".equals(initialFacing) ? "user" : "environment";
         this.callbacks = callbacks;
+        this.videoSink = videoSink;
         CameraTraceRecorder rec = null;
         if (recordTrace) {
             try {
@@ -222,6 +263,7 @@ final class LiveCameraSession {
             try {
                 cameraProvider = future.get();
                 bindUseCases();
+                if (videoSink != null) videoSink.onCameraStarted(this);
                 if (onReady != null) onReady.run();
             } catch (Exception error) {
                 callbacks.onError("Unable to open camera: " + error.getMessage());
@@ -234,6 +276,7 @@ final class LiveCameraSession {
         String normalized = "user".equals(nextFacing) ? "user" : "environment";
         if (normalized.equals(facing)) return;
         facing = normalized;
+        lastVideoFrameElapsedMs = 0L;
         cancelActiveBurst(true);
         pendingUpload.set(null);
         synchronized (frameFilter) {
@@ -254,6 +297,9 @@ final class LiveCameraSession {
     String stop(boolean notifyServer) {
         if (!closed.compareAndSet(false, true)) return null;
         bindGeneration++;
+        if (videoSink != null) {
+            videoSink.onCameraStopped(this);
+        }
         cancelActiveBurst(true);
         pendingUpload.set(null);
         stopSensorsAndLocation();
@@ -416,6 +462,11 @@ final class LiveCameraSession {
         try {
             if (closed.get() || generation != bindGeneration) return;
             long now = SystemClock.elapsedRealtime();
+
+            // Decoupled WebRTC H.264 video push (~12.5 fps), independent of the 4 fps
+            // motion-gated HTTP frame-ring upload below.
+            maybePushWebRtcVideoFrame(image, now);
+
             if (lastSampleElapsedMs > 0 && now - lastSampleElapsedMs < MIN_FRAME_INTERVAL_MS) return;
             lastSampleElapsedMs = now;
             if (firstFrameElapsedMs < 0) firstFrameElapsedMs = now;
@@ -805,6 +856,142 @@ final class LiveCameraSession {
             }
         }
         return nv21;
+    }
+
+    private void maybePushWebRtcVideoFrame(@NonNull ImageProxy image, long now) {
+        VideoFrameSink sink = videoSink;
+        if (sink == null || !sink.isAcceptingFrames()) return;
+        if (!shouldPushVideoFrame(now, lastVideoFrameElapsedMs)) return;
+
+        int width = image.getWidth();
+        int height = image.getHeight();
+        ImageProxy.PlaneProxy[] planes = image.getPlanes();
+        if (width <= 0 || height <= 0 || planes.length < 3) return;
+
+        lastVideoFrameElapsedMs = now;
+        JavaI420Buffer i420 = null;
+        VideoFrame frame = null;
+        try {
+            i420 = JavaI420Buffer.allocate(width, height);
+            ImageProxy.PlaneProxy yPlane = planes[0];
+            ImageProxy.PlaneProxy uPlane = planes[1];
+            ImageProxy.PlaneProxy vPlane = planes[2];
+            copyYuv420888PlanesToI420(
+                width,
+                height,
+                yPlane.getBuffer(),
+                yPlane.getRowStride(),
+                yPlane.getPixelStride(),
+                uPlane.getBuffer(),
+                uPlane.getRowStride(),
+                uPlane.getPixelStride(),
+                vPlane.getBuffer(),
+                vPlane.getRowStride(),
+                vPlane.getPixelStride(),
+                i420.getDataY(),
+                i420.getStrideY(),
+                i420.getDataU(),
+                i420.getStrideU(),
+                i420.getDataV(),
+                i420.getStrideV()
+            );
+            int rotation = normalizeVideoRotation(image.getImageInfo().getRotationDegrees());
+            frame = new VideoFrame(i420, rotation, SystemClock.elapsedRealtimeNanos());
+            i420 = null;
+            sink.pushVideoFrame(frame);
+        } catch (RuntimeException ignored) {
+            // Never let a transient WebRTC video frame error disrupt the HTTP frame-ring path.
+        } finally {
+            if (frame != null) {
+                frame.release();
+            } else if (i420 != null) {
+                i420.release();
+            }
+        }
+    }
+
+    static boolean shouldPushVideoFrame(long nowMs, long lastVideoFrameMs) {
+        return lastVideoFrameMs <= 0L || (nowMs - lastVideoFrameMs) >= MIN_VIDEO_FRAME_INTERVAL_MS;
+    }
+
+    static int normalizeVideoRotation(int degrees) {
+        int normalized = Math.floorMod(degrees, 360);
+        return switch (normalized) {
+            case 90, 180, 270 -> normalized;
+            default -> 0;
+        };
+    }
+
+    static void copyYuv420888PlanesToI420(
+        int width,
+        int height,
+        ByteBuffer ySrc,
+        int yRowStride,
+        int yPixelStride,
+        ByteBuffer uSrc,
+        int uRowStride,
+        int uPixelStride,
+        ByteBuffer vSrc,
+        int vRowStride,
+        int vPixelStride,
+        ByteBuffer yDst,
+        int dstStrideY,
+        ByteBuffer uDst,
+        int dstStrideU,
+        ByteBuffer vDst,
+        int dstStrideV
+    ) {
+        int chromaWidth = (width + 1) / 2;
+        int chromaHeight = (height + 1) / 2;
+        copyPlane(ySrc, yRowStride, yPixelStride, yDst, dstStrideY, width, height, (byte) 0);
+        copyPlane(uSrc, uRowStride, uPixelStride, uDst, dstStrideU, chromaWidth, chromaHeight, (byte) 128);
+        copyPlane(vSrc, vRowStride, vPixelStride, vDst, dstStrideV, chromaWidth, chromaHeight, (byte) 128);
+    }
+
+    private static void copyPlane(
+        ByteBuffer src,
+        int srcRowStride,
+        int srcPixelStride,
+        ByteBuffer dst,
+        int dstStride,
+        int planeWidth,
+        int planeHeight,
+        byte fillValue
+    ) {
+        ByteBuffer srcDup = src.duplicate();
+        ByteBuffer dstDup = dst.duplicate();
+        int srcBase = srcDup.position();
+        int srcLimit = srcDup.limit();
+        int dstBase = dstDup.position();
+
+        if (srcPixelStride == 1) {
+            for (int row = 0; row < planeHeight; row++) {
+                int srcRow = srcBase + row * srcRowStride;
+                int dstRow = dstBase + row * dstStride;
+                int available = Math.max(0, srcLimit - srcRow);
+                int copyLen = Math.min(planeWidth, available);
+                if (copyLen > 0) {
+                    srcDup.limit(srcLimit);
+                    srcDup.position(srcRow);
+                    srcDup.limit(srcRow + copyLen);
+                    dstDup.position(dstRow);
+                    dstDup.put(srcDup);
+                }
+                for (int col = copyLen; col < planeWidth; col++) {
+                    dstDup.put(dstRow + col, fillValue);
+                }
+            }
+            return;
+        }
+
+        for (int row = 0; row < planeHeight; row++) {
+            int srcRow = srcBase + row * srcRowStride;
+            int dstRow = dstBase + row * dstStride;
+            for (int col = 0; col < planeWidth; col++) {
+                int idx = srcRow + col * srcPixelStride;
+                dstDup.put(dstRow + col, idx < srcLimit ? srcDup.get(idx) : fillValue);
+            }
+        }
     }
 
     private boolean uploadFrame(
