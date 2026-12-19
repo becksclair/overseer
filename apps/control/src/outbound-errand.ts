@@ -1561,6 +1561,70 @@ function corroboratedCallbacks<T extends { evaluation: CallbackCorroborationEval
   return exact.length ? exact : entries.filter(({ evaluation }) => evaluation.corroborated);
 }
 
+function callerTurns(events: readonly EventEnvelope[]): string[] {
+  return events
+    .flatMap((event) =>
+      event.type === "UserTurnFinal" ? [collapseWhitespace(event.payload.text)] : [],
+    )
+    .filter(Boolean);
+}
+
+function callerMatches(pool: readonly PhoneErrandRecord[], transcriptText: string) {
+  return corroboratedCallbacks(
+    pool
+      .filter((errand) => errand.state === "awaiting_venue_callback")
+      .map((errand) => ({
+        errand,
+        evaluation: evaluateCallbackCorroboration(errand, { transcriptText }),
+      })),
+  );
+}
+
+const pad = (n: number) => String(n).padStart(2, "0");
+const localDate = (d: Date) => [d.getFullYear(), pad(d.getMonth() + 1), pad(d.getDate())].join("-");
+
+// A quote, a ready time, and even an affirmative answer to an assistant-invented
+// slot aren't calendar authority. Require an explicit interval from the caller.
+// Unsupported/ambiguous phrasings stay in the call record for owner review.
+function callerConfirmedSlot(lastTurn: string, args: unknown, now: Date): boolean {
+  const slot = z
+    .object({
+      start: z.iso.datetime({ offset: true }),
+      end: z.iso.datetime({ offset: true }),
+      timeZone: z.string().optional(),
+    })
+    .safeParse(args);
+  if (!slot.success) return false;
+  const { start, end, timeZone } = slot.data;
+  if (timeZone && timeZone !== Intl.DateTimeFormat().resolvedOptions().timeZone) return false;
+  const sentence = lastTurn.replace(/^(?:sí|yes)(?:,\s*(?:exacto|correct))?[.!,]\s+/iu, "");
+  const confirmed =
+    /^(?:(?:cita|reserva|recogida)\s+confirmada|(?:appointment|booking|pickup)\s+(?:is\s+)?confirmed)\s+(?:el\s+|on\s+)?(hoy|today|mañana|tomorrow|\d{4}-\d{2}-\d{2})\s+(?:de|from)\s+(\d{1,2}:\d{2})\s+(?:a|to)\s+(\d{1,2}:\d{2})[.!]?$/iu.exec(
+      sentence,
+    );
+  if (!confirmed) return false;
+  const [, day, from, to] = confirmed;
+  // Interpret the caller's civil time in the host's local zone, not a model-supplied offset.
+  const date = new Date(now);
+  if (/^(mañana|tomorrow)$/iu.test(day!)) date.setDate(date.getDate() + 1);
+  const wanted = /^\d/u.test(day!) ? day : localDate(date);
+  const matches = (timestamp: string, time: string) => {
+    const d = new Date(timestamp);
+    return (
+      localDate(d) === wanted &&
+      d.getSeconds() === 0 &&
+      d.getMilliseconds() === 0 &&
+      pad(d.getHours()) + ":" + pad(d.getMinutes()) === time.padStart(5, "0")
+    );
+  };
+  return (
+    Date.parse(start) > now.getTime() &&
+    Date.parse(end) > Date.parse(start) &&
+    matches(start, from!) &&
+    matches(end, to!)
+  );
+}
+
 async function readBoundedResponseJson(
   response: Response,
   maxBytes: number,
@@ -1762,7 +1826,8 @@ type InboundCallbackSessionState = {
   callerNumberNormalized?: string;
   matchMode: Exclude<CallbackMatchMode, "none">;
   candidateErrandIds: string[];
-  corroboratedErrandId?: string;
+  /** Model-supplied hint only. Never authorizes an effect. */
+  suggestedErrandId?: string;
   startedAt: string;
 };
 
@@ -1947,7 +2012,9 @@ export class OutboundErrandOrchestrator {
   wrapPhoneCalendarBinding(
     phoneSessionId: string,
     binding: OperatorToolBinding,
+    live?: { isCurrent: () => boolean; pendingTurns: () => Promise<unknown> | undefined },
   ): OperatorToolBinding {
+    const boundCallback = this.#inboundCallbacksBySessionId.get(phoneSessionId);
     return {
       get tools() {
         return binding.tools;
@@ -1956,7 +2023,52 @@ export class OutboundErrandOrchestrator {
         if (name !== paCalendarCreateEventToolName) {
           return binding.invoke(name, args, call);
         }
-        const errandId = this.#resolveErrandIdForPhoneSession(phoneSessionId);
+        const inbound = this.#inboundCallbacksBySessionId.get(phoneSessionId);
+        let errandId: string | undefined;
+        if (boundCallback && boundCallback !== inbound) {
+          return { kind: "denied", reason: "Callback session is no longer active." };
+        }
+        if (inbound) {
+          // Wait for passphrase scrubbing before consulting the ledger. A correction queued
+          // during that wait makes this snapshot stale, not permission to book the old slot.
+          const pending = live?.pendingTurns();
+          if (pending) await pending;
+          if (
+            call.signal?.aborted ||
+            (live && (!live.isCurrent() || pending !== live.pendingTurns())) ||
+            inbound !== this.#inboundCallbacksBySessionId.get(phoneSessionId)
+          ) {
+            return {
+              kind: "denied",
+              reason: "Callback session or transcript changed. Recheck the appointment.",
+            };
+          }
+          const turns = callerTurns(this.#options.readSessionEvents?.(phoneSessionId) ?? []);
+          const now = this.#now();
+          const candidates = this.#store.findPendingCallbackCandidates(
+            inbound.callerNumberNormalized,
+            now.toISOString(),
+          );
+          const matches = callerMatches(candidates.allOpenCallbackErrands, turns.join(" "));
+          // Never let a failed callback check fall through to an untracked create.
+          if (inbound.suggestedErrandId || matches.length) {
+            const verified = matches.length === 1 ? matches[0]?.errand : undefined;
+            if (
+              !verified ||
+              verified.errandId !== inbound.suggestedErrandId ||
+              !callerConfirmedSlot(turns.at(-1) ?? "", args, now)
+            ) {
+              return {
+                kind: "denied",
+                reason:
+                  "Verify the callback and obtain explicit caller confirmation of the appointment date and start and end times before saving.",
+              };
+            }
+            errandId = verified.errandId;
+          }
+        } else {
+          errandId = this.#resolveErrandIdForPhoneSession(phoneSessionId);
+        }
         if (!errandId) {
           return binding.invoke(name, args, call);
         }
@@ -2176,7 +2288,7 @@ export class OutboundErrandOrchestrator {
         }
 
         const matched = corroborated[0]!.errand;
-        state.corroboratedErrandId = matched.errandId;
+        state.suggestedErrandId = matched.errandId;
 
         // STRICT SERVER-SIDE PRIVACY BOUNDARY:
         // NEVER return budgets (`maxBudgetEur`, `maxFeeEur`), `approvedSubstitutions`, full `goal`,
@@ -4329,14 +4441,7 @@ export class OutboundErrandOrchestrator {
           : []);
 
       // Collect ONLY venue (remote caller) turns for corroboration so assistant text cannot fake a match.
-      const venueTranscript = events
-        .filter(
-          (event): event is Extract<EventEnvelope, { type: "UserTurnFinal" }> =>
-            event.type === "UserTurnFinal",
-        )
-        .map((event) => collapseWhitespace(event.payload.text))
-        .filter(Boolean)
-        .join(" ");
+      const venueTranscript = callerTurns(events).join(" ");
 
       let matchedErrand: PhoneErrandRecord | undefined;
       let matchConfidence: "single_exact" | "corroborated_tool" | "corroborated_transcript" =
@@ -4366,20 +4471,11 @@ export class OutboundErrandOrchestrator {
       // authorize changing an errand, including when the tool suggested a unique match.
       if (!matchedErrand && venueTranscript.length > 0) {
         const candidates = this.#store.findPendingCallbackCandidates(effectiveCaller, nowIso);
-        const matches = corroboratedCallbacks(
-          candidates.allOpenCallbackErrands
-            .filter((errand) => errand.state === "awaiting_venue_callback")
-            .map((errand) => ({
-              errand,
-              evaluation: evaluateCallbackCorroboration(errand, {
-                transcriptText: venueTranscript,
-              }),
-            })),
-        );
+        const matches = callerMatches(candidates.allOpenCallbackErrands, venueTranscript);
         if (matches.length === 1) {
           matchedErrand = matches[0]!.errand;
-          if (inboundState?.corroboratedErrandId) {
-            if (inboundState.corroboratedErrandId !== matchedErrand.errandId) return undefined;
+          if (inboundState?.suggestedErrandId) {
+            if (inboundState.suggestedErrandId !== matchedErrand.errandId) return undefined;
             matchConfidence = "corroborated_tool";
           } else if (
             candidates.numberMatched.some((entry) => entry.errandId === matchedErrand?.errandId)
@@ -5100,10 +5196,6 @@ export class OutboundErrandOrchestrator {
     const active = this.#activeByPhoneSessionId.get(phoneSessionId);
     if (active && active.kind === "errand") {
       return active.errandId;
-    }
-    const inbound = this.#inboundCallbacksBySessionId.get(phoneSessionId);
-    if (inbound?.corroboratedErrandId) {
-      return inbound.corroboratedErrandId;
     }
     return this.#store.findByActivePhoneSessionId(phoneSessionId)?.errandId;
   }

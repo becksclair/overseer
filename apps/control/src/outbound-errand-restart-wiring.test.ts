@@ -351,6 +351,7 @@ describe("Callback recovery through the control runtime", () => {
     }
     const ownerSessionId = "owner-prod-session-1";
     let calendarPostCount = 0;
+    let postedAppointment: unknown;
 
     // Helper to build a REAL production ControlRuntime + ControlService + Ledger + NowFollowupWrite instance.
     async function bootProductionStack() {
@@ -389,8 +390,9 @@ describe("Callback recovery through the control runtime", () => {
               } as never,
             },
           ],
-          invoke: async (name) => {
+          invoke: async (name, args) => {
             if (name === paCalendarCreateEventToolName) {
+              postedAppointment = args;
               calendarPostCount += 1;
               return {
                 kind: "untrusted" as const,
@@ -633,12 +635,56 @@ describe("Callback recovery through the control runtime", () => {
       expect(toolPayloadJson).not.toContain(forbidden);
     }
 
-    // 3c. Exercise wrapped PA Calendar creation twice -> deduplicates via `calendar_upsert` & saves calendarEventId!
+    // Tool arguments alone cannot reserve the errand's one calendar slot.
+    const tomorrow = new Date();
+    tomorrow.setDate(tomorrow.getDate() + 1);
+    tomorrow.setHours(18, 0, 0, 0);
     const appointment = {
       title: "Bike pickup",
-      start: "2026-12-19T18:00:00+01:00",
-      end: "2026-12-19T18:30:00+01:00",
+      start: tomorrow.toISOString(),
+      end: new Date(tomorrow.getTime() + 30 * 60_000).toISOString(),
     };
+    const expectDenied = async (args: typeof appointment, toolCallId: string) => {
+      expect(
+        await boundTools.invoke(paCalendarCreateEventToolName, args, { toolCallId }),
+      ).toMatchObject({ kind: "denied" });
+      expect(calendarPostCount).toBe(0);
+      expect(
+        stack2.ledger.phoneErrands.getEffect(`calendar_upsert:${dialed.errandId}`),
+      ).toBeUndefined();
+      expect(stack2.ledger.phoneErrands.getErrand(dialed.errandId)?.calendarEventId).toBeFalsy();
+    };
+    await expectDenied(appointment, "no-caller");
+
+    stack2.runtime.recordVoiceTurn({
+      voiceSessionId: "phone-prod-in-cb-1",
+      providerSessionId: inCall.providerSessionId,
+      role: "user",
+      text: "Hola, llamo de Taller Ciclos Norte por la bicicleta y los frenos. Al final con IVA son 52,50 euros y estará lista mañana a las 18:00. Referencia TK-402.",
+      startMs: 3_000,
+    });
+    stack2.runtime.recordVoiceTurn({
+      voiceSessionId: "phone-prod-in-cb-1",
+      providerSessionId: inCall.providerSessionId,
+      role: "assistant",
+      text: "Perfecto, confirmo 52,50 euros, lista mañana a las 18:00, referencia TK-402. ¡Gracias!",
+      startMs: 4_000,
+    });
+    await expectDenied(appointment, "ready-time-is-not-an-appointment");
+    stack2.runtime.recordVoiceTurn({
+      voiceSessionId: "phone-prod-in-cb-1",
+      providerSessionId: inCall.providerSessionId,
+      role: "user",
+      text: "Sí, exacto. Recogida confirmada mañana de 18:00 a 18:30.",
+      startMs: 5_000,
+    });
+
+    const shifted = (minutes: number) =>
+      new Date(tomorrow.getTime() + minutes * 60_000).toISOString();
+    await expectDenied({ ...appointment, start: shifted(10) }, "wrong-start");
+    await expectDenied({ ...appointment, end: shifted(60) }, "wrong-end");
+    await expectDenied({ ...appointment, start: shifted(1440), end: shifted(1470) }, "wrong-day");
+
     const cal1 = await boundTools.invoke(paCalendarCreateEventToolName, appointment, {
       toolCallId: "prod-cal-1",
     });
@@ -655,28 +701,7 @@ describe("Callback recovery through the control runtime", () => {
       "gcal-prod-1",
     );
 
-    // 3d. Record shop's corroborated callback answer through real voice transcript pipeline & hang up!
-    stack2.runtime.recordVoiceTurn({
-      voiceSessionId: "phone-prod-in-cb-1",
-      providerSessionId: inCall.providerSessionId,
-      role: "user",
-      text: "Hola, llamo de Taller Ciclos Norte por la bicicleta y los frenos. Al final con IVA son 52,50 euros y estará lista hoy a las 18:00. Referencia TK-402.",
-      startMs: 3_000,
-    });
-    stack2.runtime.recordVoiceTurn({
-      voiceSessionId: "phone-prod-in-cb-1",
-      providerSessionId: inCall.providerSessionId,
-      role: "assistant",
-      text: "Perfecto, confirmo 52,50 euros, lista hoy a las 18:00, referencia TK-402. ¡Gracias!",
-      startMs: 4_000,
-    });
-    stack2.runtime.recordVoiceTurn({
-      voiceSessionId: "phone-prod-in-cb-1",
-      providerSessionId: inCall.providerSessionId,
-      role: "user",
-      text: "Sí, exacto, confirmado. Hasta luego.",
-      startMs: 5_000,
-    });
+    expect(postedAppointment).toEqual(appointment);
 
     const endInRes = await stack2.runtime.invokePhoneCallTool({
       sessionId: "phone-prod-in-cb-1",

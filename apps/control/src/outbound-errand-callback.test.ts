@@ -560,7 +560,9 @@ describe("Inbound callback edge cases: ambiguous switchboard, unrelated caller, 
   });
 
   test("caller ID cannot break a tie and operator guesses cannot replace caller evidence", async () => {
+    const transcript: EventEnvelope[] = [];
     const orch = new OutboundErrandOrchestrator({
+      readSessionEvents: () => transcript,
       getPhoneLineSettings: () => makeSettings(),
       phoneLineControl: new FakePhoneLineControl(),
       schedulerIntervalMs: 0,
@@ -615,13 +617,60 @@ describe("Inbound callback edge cases: ambiguous switchboard, unrelated caller, 
         { toolCallId: "guess" },
       ),
     ).toMatchObject({ data: { matched: true } });
+    let writes = 0;
+    const calendar = {
+      tools: [],
+      invoke: async () => {
+        writes++;
+        return { kind: "untrusted" as const, source: "pa_calendar", data: { eventId: "ordinary" } };
+      },
+    };
+    const wrapped = orch.wrapPhoneCalendarBinding(second.phoneSessionId, calendar);
+    const args = {
+      title: "Pickup",
+      start: new Date(2026, 11, 20, 18).toISOString(),
+      end: new Date(2026, 11, 20, 18, 30).toISOString(),
+    };
+    const create = () =>
+      wrapped.invoke(paCalendarCreateEventToolName, args, { toolCallId: "wrong-ticket" });
+    transcript.push(
+      makeTurnEvent(
+        "AssistantTurnFinal",
+        "Ticket BK-4821. Pickup confirmed tomorrow from 18:00 to 18:30.",
+      ),
+    );
+    transcript.push(
+      makeTurnEvent(
+        "UserTurnFinal",
+        "Ticket BK-4820. Pickup confirmed tomorrow from 18:00 to 18:30.",
+      ),
+    );
+    expect(await create()).toMatchObject({ kind: "denied" });
+    transcript.splice(
+      0,
+      transcript.length,
+      makeTurnEvent(
+        "UserTurnFinal",
+        "Ticket BK-4821. Pickup confirmed tomorrow from 18:00 to 18:30.",
+      ),
+      makeTurnEvent("UserTurnFinal", "No, cancel that."),
+    );
+    expect(await create()).toMatchObject({ kind: "denied" });
     expect(
       await orch.handleInboundCallEnded({
         ...second,
         events: [makeTurnEvent("UserTurnFinal", "This is a different shop. Wrong number.")],
       }),
     ).toBeUndefined();
+    expect(await create()).toMatchObject({ kind: "denied" });
+    expect(writes).toBe(0);
+    await orch
+      .wrapPhoneCalendarBinding("ordinary", calendar)
+      .invoke(paCalendarCreateEventToolName, args, { toolCallId: "ordinary" });
+    expect(writes).toBe(1);
     for (const id of ["errand_tie_0", "errand_tie_1"]) {
+      expect(orch.store.getEffect("calendar_upsert:" + id)).toBeUndefined();
+      expect(orch.getErrand(id)?.calendarEventId).toBeFalsy();
       expect(orch.getErrand(id)?.state).toBe("awaiting_venue_callback");
     }
   });

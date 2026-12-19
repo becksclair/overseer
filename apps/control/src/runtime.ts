@@ -5474,7 +5474,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             phoneCalendar: (sessionId, phoneLineSettings, isCurrent) => {
               const binding = options.phoneCalendar?.(sessionId, phoneLineSettings, isCurrent);
               return binding && outboundErrands
-                ? outboundErrands.wrapPhoneCalendarBinding(sessionId, binding)
+                ? outboundErrands.wrapPhoneCalendarBinding(sessionId, binding, {
+                    isCurrent,
+                    pendingTurns: () => phoneTurnQueues.get(sessionId),
+                  })
                 : binding;
             },
           }
