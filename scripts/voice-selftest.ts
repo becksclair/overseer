@@ -108,6 +108,7 @@ import {
   readPhoneToolsTelemetrySummary,
 } from "../apps/control/src/phone-selftest-fixture.ts";
 import { sessionChannelSchema, type SessionChannel } from "../apps/control/src/session-channel.ts";
+import { ANALYSIS_V2_SCENES } from "./analysis-v2-scenes.ts";
 
 const projectRoot = resolve(import.meta.dir, "..");
 
@@ -2469,7 +2470,13 @@ export async function placeCall(
         : undefined,
     );
     if (selected.analysisEvidence) {
+      const expectedLabel = ANALYSIS_V2_SCENES.find((scene) =>
+        scene.steps.some(
+          (step) => step.kind === "analysis-pin" && selected.says.includes(step.say),
+        ),
+      )?.canary;
       await page.evaluate(`(() => {
+        const expectedLabel = ${JSON.stringify(expectedLabel?.normalize("NFC").toLowerCase())};
         window.__analysisEvidence = [];
         let exits = 0;
         let swapAt = 0;
@@ -2502,6 +2509,7 @@ export async function placeCall(
               ({simId,kind,turnId,decisionId,originalChoice,simulatedChoice,threshold,
                 provenance,method,gatePassed,simulatedConfidence})),
             pins: message.pins?.length,
+            pinLabelMatches: expectedLabel && message.pins?.some(pin=>pin.label.trim().normalize("NFC").toLowerCase()===expectedLabel),
           });
         });
       })()`);

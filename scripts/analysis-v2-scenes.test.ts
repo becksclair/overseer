@@ -134,6 +134,7 @@ function syntheticReport(
                 ]
               : [],
         pins: step.kind === "analysis-pin" ? 1 : 0,
+        pinLabelMatches: step.kind === "analysis-pin",
       };
       return {
         said: step.say,
@@ -385,6 +386,25 @@ describe("evidence reader", () => {
     expect(
       statusOf(syntheticReport(scene, { taskAccepted: 0 }), scene, "ordinary.delegation"),
     ).toBe("failed");
+  });
+
+  test("mentioning a refused label is not an exact pin or recall", () => {
+    const scene = sceneById("es-ES-plain");
+    const report = syntheticReport(scene, {
+      answers: {
+        "analysis-pin": "No puedo ponerle la etiqueta «faro azul».",
+        "restored-recall": "Cámara inactiva: no procede la etiqueta «faro azul».",
+      },
+    });
+    const frames = report.turns as { analysisEvidence: { pinLabelMatches?: boolean }[] }[];
+    const pin =
+      frames[scene.steps.findIndex((step) => step.kind === "analysis-pin")]!.analysisEvidence[0]!;
+    pin.pinLabelMatches = false;
+    expect(statusOf(report, scene, "analysis.pin.ack")).toBe("failed");
+    expect(statusOf(report, scene, "restored.recall")).not.toBe("passed");
+    delete pin.pinLabelMatches;
+    expect(statusOf(report, scene, "analysis.pin.ack")).toBe("missing");
+    expect(statusOf(report, scene, "restored.recall")).not.toBe("passed");
   });
 
   test("a plain run that cannot recall its one pinned label fails", () => {

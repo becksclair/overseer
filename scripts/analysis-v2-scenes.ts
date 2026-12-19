@@ -618,15 +618,17 @@ export function validateAnalysisV2Report(
         : "unverifiable",
     "Previous observed total (ms): " + String(ms),
   );
-  const pin = containsPhrase(answer("analysis-pin"), scene.canary);
+  const pinFrame = frames("analysis-pin").at(-1);
+  const pinMentioned = containsPhrase(answer("analysis-pin"), scene.canary);
+  const pin = pinMentioned && pinFrame?.pinLabelMatches === true;
   verify(
     "analysis.pin.ack",
     "analysis-pin",
-    "report.turns[].outputTranscript",
-    pin ? true : "missing",
-    "Pin acknowledged by name",
+    "report.turns[].analysisEvidence + outputTranscript",
+    pinFrame?.pinLabelMatches === false ? false : pin ? true : "missing",
+    "Pin label matches the request and was acknowledged by name",
   );
-  const pinCount = frames("analysis-pin").at(-1)?.pins;
+  const pinCount = pinFrame?.pins;
   verify(
     "analysis.pin.count",
     "analysis-pin",
@@ -643,7 +645,7 @@ export function validateAnalysisV2Report(
     !handoff || !recall
       ? "missing"
       : scene.variant === "plain"
-        ? recalled
+        ? recalled && (pin || "unverifiable")
         : recalled
           ? false
           : pin
