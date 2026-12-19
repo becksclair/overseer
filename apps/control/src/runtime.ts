@@ -2681,7 +2681,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         responseInstructions: controlPrompts(sessionLocale(claimed.sessionId))
           .terminalResultResponseInstructions,
       });
-      contextLedger?.delivered(claimed.sessionId, claimed.taskId, event.type);
+      if (offered === undefined) {
+        contextLedger?.delivered(claimed.sessionId, claimed.taskId, event.type);
+      }
       ledger.completeDelegationCallback(
         claimed.delegationId,
         claimed.sessionId,
