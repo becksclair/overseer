@@ -1,7 +1,7 @@
 import Foundation
 
 /// Pure-Swift IMU device pose math and JSON serialization matching the camera pose contract in
-/// `packages/camera-vision/src/pose.ts`, `packages/camera-affect/src/device-pose.ts`, and
+/// `packages/camera-vision/src/pose.ts` and
 /// `apps/android/android/app/src/main/java/com/heliasar/overseer/CameraPoseMath.java`.
 ///
 /// Free of UIKit/CoreMotion imports so it compiles and unit-tests directly on macOS and iPadOS.
@@ -72,6 +72,149 @@ public enum CameraPoseMath {
     }
   }
 
+  public struct Vector3: Equatable, Sendable {
+    public let x: Double
+    public let y: Double
+    public let z: Double
+
+    public init(x: Double, y: Double, z: Double) {
+      self.x = x
+      self.y = y
+      self.z = z
+    }
+  }
+
+  public struct Quaternion: Equatable, Sendable {
+    public let x: Double
+    public let y: Double
+    public let z: Double
+    public let w: Double
+
+    public init(x: Double, y: Double, z: Double, w: Double) {
+      self.x = x
+      self.y = y
+      self.z = z
+      self.w = w
+    }
+  }
+
+  /// Optional 6DoF AR world-tracking pose (e.g., ARKit / ARCore VIO or VPS).
+  public struct WorldPose: Equatable, Sendable {
+    public let frame: String
+    public let positionM: Vector3
+    public let rotation: Quaternion
+    public let tracking: String
+    public let source: String
+    public let timestampMs: Int64?
+    public let confidence: Double?
+
+    public init(
+      frame: String,
+      positionM: Vector3,
+      rotation: Quaternion,
+      tracking: String,
+      source: String,
+      timestampMs: Int64? = nil,
+      confidence: Double? = nil
+    ) {
+      self.frame = frame
+      self.positionM = positionM
+      self.rotation = rotation
+      self.tracking = tracking
+      self.source = source
+      self.timestampMs = timestampMs
+      self.confidence = confidence
+    }
+  }
+
+  public struct Extent2D: Equatable, Sendable {
+    public let width: Double
+    public let height: Double
+
+    public init(width: Double, height: Double) {
+      self.width = width
+      self.height = height
+    }
+  }
+
+  /// Optional detected AR surface plane summary in world coordinates.
+  public struct DetectedPlane: Equatable, Sendable {
+    public let id: String
+    public let alignment: String
+    public let classification: String?
+    public let centerM: Vector3
+    public let extentM: Extent2D
+    public let confidence: Double?
+
+    public init(
+      id: String,
+      alignment: String,
+      classification: String? = nil,
+      centerM: Vector3,
+      extentM: Extent2D,
+      confidence: Double? = nil
+    ) {
+      self.id = id
+      self.alignment = alignment
+      self.classification = classification
+      self.centerM = centerM
+      self.extentM = extentM
+      self.confidence = confidence
+    }
+  }
+
+  /// Optional persistent or session-scoped AR spatial anchor summary.
+  public struct SpatialAnchor: Equatable, Sendable {
+    public let id: String
+    public let label: String?
+    public let positionM: Vector3
+    public let rotation: Quaternion?
+    public let tracking: String?
+    public let confidence: Double?
+
+    public init(
+      id: String,
+      label: String? = nil,
+      positionM: Vector3,
+      rotation: Quaternion? = nil,
+      tracking: String? = nil,
+      confidence: Double? = nil
+    ) {
+      self.id = id
+      self.label = label
+      self.positionM = positionM
+      self.rotation = rotation
+      self.tracking = tracking
+      self.confidence = confidence
+    }
+  }
+
+  /// Optional lightweight AR depth sensor summary (e.g., LiDAR or stereo depth statistics).
+  public struct DepthSummary: Equatable, Sendable {
+    public let source: String
+    public let centerM: Double?
+    public let minM: Double?
+    public let maxM: Double?
+    public let confidence: Double?
+    public let timestampMs: Int64?
+
+    public init(
+      source: String,
+      centerM: Double? = nil,
+      minM: Double? = nil,
+      maxM: Double? = nil,
+      confidence: Double? = nil,
+      timestampMs: Int64? = nil
+    ) {
+      self.source = source
+      self.centerM = centerM
+      self.minM = minM
+      self.maxM = maxM
+      self.confidence = confidence
+      self.timestampMs = timestampMs
+    }
+  }
+
   public struct FramePoseSnapshot: Equatable, Sendable {
     public let facing: String?
     public let headingDeg: Double?
@@ -79,6 +222,10 @@ public enum CameraPoseMath {
     public let rollDeg: Double?
     public let angularVelDegPerSec: Double?
     public let location: LocationFix?
+    public let world: WorldPose?
+    public let planes: [DetectedPlane]?
+    public let anchors: [SpatialAnchor]?
+    public let depth: DepthSummary?
 
     public init(
       facing: String?,
@@ -86,7 +233,11 @@ public enum CameraPoseMath {
       pitchDeg: Double?,
       rollDeg: Double?,
       angularVelDegPerSec: Double?,
-      location: LocationFix?
+      location: LocationFix?,
+      world: WorldPose? = nil,
+      planes: [DetectedPlane]? = nil,
+      anchors: [SpatialAnchor]? = nil,
+      depth: DepthSummary? = nil
     ) {
       self.facing = facing
       self.headingDeg = headingDeg
@@ -94,6 +245,10 @@ public enum CameraPoseMath {
       self.rollDeg = rollDeg
       self.angularVelDegPerSec = angularVelDegPerSec
       self.location = location
+      self.world = world
+      self.planes = planes
+      self.anchors = anchors
+      self.depth = depth
     }
   }
 
@@ -160,9 +315,9 @@ public enum CameraPoseMath {
     let optUp = r22 * optZ
     let pitchDeg = asin(clamp(optUp, min: -1.0, max: 1.0)) * 180.0 / .pi
 
-    // MediaPipe camera frame (-Z_cam = optical axis, +Y_cam = image up, +X_cam = +Y_cam x +Z_cam):
-    // +X_cam is +right for rear camera and -right for unmirrored front camera, matching
-    // `camToWorld = Rx(devicePitch) * Rz(-deviceRoll)` in `packages/camera-affect/src/device-pose.ts`.
+    // Right-handed camera frame (-Z_cam = optical axis, +Y_cam = image up, +X_cam = +Y_cam x +Z_cam):
+    // +X_cam is +right for rear camera and -right for unmirrored front camera, so camera-to-world
+    // gravity alignment follows `Rx(pitchDeg) * Rz(-rollDeg)`.
     let upDotRight = (r20 * rightX + r21 * rightY) * (frontCamera ? -1.0 : 1.0)
     let upDotUp = r20 * upX + r21 * upY
     var rollDeg = 0.0
@@ -248,6 +403,24 @@ public enum CameraPoseMath {
     if let location = pose.location, let locDict = locationToDictionary(location) {
       dict["location"] = locDict
     }
+    if let world = pose.world, let worldDict = worldPoseToDictionary(world) {
+      dict["world"] = worldDict
+    }
+    if let planes = pose.planes {
+      let serialized = planes.compactMap(planeToDictionary)
+      if !serialized.isEmpty {
+        dict["planes"] = serialized
+      }
+    }
+    if let anchors = pose.anchors {
+      let serialized = anchors.compactMap(anchorToDictionary)
+      if !serialized.isEmpty {
+        dict["anchors"] = serialized
+      }
+    }
+    if let depth = pose.depth, let depthDict = depthToDictionary(depth) {
+      dict["depth"] = depthDict
+    }
     return dict
   }
 
@@ -303,6 +476,135 @@ public enum CameraPoseMath {
     return dict
   }
 
+  private static func isValidTrackingState(_ tracking: String) -> Bool {
+    tracking == "normal" || tracking == "limited" || tracking == "none"
+  }
+
+  private static func vector3ToDictionary(_ vec: Vector3) -> [String: Double]? {
+    guard vec.x.isFinite, vec.y.isFinite, vec.z.isFinite else { return nil }
+    return [
+      "x": round4(vec.x),
+      "y": round4(vec.y),
+      "z": round4(vec.z),
+    ]
+  }
+
+  private static func quaternionToDictionary(_ quat: Quaternion) -> [String: Double]? {
+    guard quat.x.isFinite, quat.y.isFinite, quat.z.isFinite, quat.w.isFinite else { return nil }
+    let norm = sqrt(quat.x * quat.x + quat.y * quat.y + quat.z * quat.z + quat.w * quat.w)
+    guard norm >= 1e-9 else { return nil }
+    return [
+      "x": round4(quat.x / norm),
+      "y": round4(quat.y / norm),
+      "z": round4(quat.z / norm),
+      "w": round4(quat.w / norm),
+    ]
+  }
+
+  private static func worldPoseToDictionary(_ world: WorldPose) -> [String: Any]? {
+    let frame = world.frame.trimmingCharacters(in: .whitespacesAndNewlines)
+    let source = world.source.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !frame.isEmpty, !source.isEmpty,
+      isValidTrackingState(world.tracking),
+      let pos = vector3ToDictionary(world.positionM),
+      let rot = quaternionToDictionary(world.rotation)
+    else { return nil }
+
+    var dict: [String: Any] = [
+      "frame": frame,
+      "positionM": pos,
+      "rotation": rot,
+      "tracking": world.tracking,
+      "source": source,
+    ]
+    if let ts = world.timestampMs, ts >= 0 {
+      dict["timestampMs"] = ts
+    }
+    if let conf = world.confidence, conf.isFinite {
+      dict["confidence"] = round4(clamp(conf, min: 0.0, max: 1.0))
+    }
+    return dict
+  }
+
+  private static func planeToDictionary(_ plane: DetectedPlane) -> [String: Any]? {
+    let id = plane.id.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !id.isEmpty,
+      plane.alignment == "horizontal" || plane.alignment == "vertical" || plane.alignment == "unknown",
+      let center = vector3ToDictionary(plane.centerM),
+      plane.extentM.width.isFinite, plane.extentM.height.isFinite,
+      plane.extentM.width >= 0.0, plane.extentM.height >= 0.0
+    else { return nil }
+
+    var dict: [String: Any] = [
+      "id": id,
+      "alignment": plane.alignment,
+      "centerM": center,
+      "extentM": [
+        "width": round4(plane.extentM.width),
+        "height": round4(plane.extentM.height),
+      ],
+    ]
+    if let classification = plane.classification?.trimmingCharacters(in: .whitespacesAndNewlines),
+      !classification.isEmpty
+    {
+      dict["classification"] = classification
+    }
+    if let conf = plane.confidence, conf.isFinite {
+      dict["confidence"] = round4(clamp(conf, min: 0.0, max: 1.0))
+    }
+    return dict
+  }
+
+  private static func anchorToDictionary(_ anchor: SpatialAnchor) -> [String: Any]? {
+    let id = anchor.id.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !id.isEmpty,
+      let pos = vector3ToDictionary(anchor.positionM)
+    else { return nil }
+
+    var dict: [String: Any] = [
+      "id": id,
+      "positionM": pos,
+    ]
+    if let label = anchor.label?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
+      dict["label"] = label
+    }
+    if let rot = anchor.rotation, let rotDict = quaternionToDictionary(rot) {
+      dict["rotation"] = rotDict
+    }
+    if let tracking = anchor.tracking, isValidTrackingState(tracking) {
+      dict["tracking"] = tracking
+    }
+    if let conf = anchor.confidence, conf.isFinite {
+      dict["confidence"] = round4(clamp(conf, min: 0.0, max: 1.0))
+    }
+    return dict
+  }
+
+  private static func depthToDictionary(_ depth: DepthSummary) -> [String: Any]? {
+    let source = depth.source.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !source.isEmpty else { return nil }
+
+    let validMin = depth.minM.flatMap { $0.isFinite && $0 >= 0.0 ? $0 : nil }
+    let validMax = depth.maxM.flatMap { $0.isFinite && $0 >= 0.0 ? $0 : nil }
+    if let lo = validMin, let hi = validMax, lo > hi {
+      return nil
+    }
+    let validCenter = depth.centerM.flatMap { $0.isFinite && $0 >= 0.0 ? $0 : nil }
+    guard validCenter != nil || validMin != nil || validMax != nil else { return nil }
+
+    var dict: [String: Any] = ["source": source]
+    if let center = validCenter { dict["centerM"] = round4(center) }
+    if let lo = validMin { dict["minM"] = round4(lo) }
+    if let hi = validMax { dict["maxM"] = round4(hi) }
+    if let conf = depth.confidence, conf.isFinite {
+      dict["confidence"] = round4(clamp(conf, min: 0.0, max: 1.0))
+    }
+    if let ts = depth.timestampMs, ts >= 0 {
+      dict["timestampMs"] = ts
+    }
+    return dict
+  }
+
   private static func screenAxes(_ displayRotationDeg: Int) -> (Double, Double, Double, Double) {
     let mod = ((displayRotationDeg % 360) + 360) % 360
     switch mod {
@@ -319,6 +621,11 @@ public enum CameraPoseMath {
 
   private static func round2(_ value: Double) -> Double {
     let rounded = (value * 100.0).rounded() / 100.0
+    return rounded == 0.0 ? 0.0 : rounded
+  }
+
+  private static func round4(_ value: Double) -> Double {
+    let rounded = (value * 10_000.0).rounded() / 10_000.0
     return rounded == 0.0 ? 0.0 : rounded
   }
 

@@ -4,16 +4,18 @@ import CoreLocation
 import CoreMotion
 import Foundation
 import UIKit
+import WebRTC
 
-/// Owns iPadOS `AVCaptureSession` (~4 fps, front Center Stage / rear wide — no LiDAR/TrueDepth),
-/// `CMMotionManager` attitude/gravity/gyroscope, optional foreground `CLLocationManager`,
-/// on-device `CameraFrameFilter`, optional local dev trace recording, and single-flight uploads to
+/// Owns iPadOS `AVCaptureSession` (~15 fps WebRTC H.264 stream + ~4 fps luma-gated scene upload,
+/// front Center Stage / rear wide — no LiDAR/TrueDepth), `CMMotionManager` attitude/gravity/gyroscope,
+/// optional foreground `CLLocationManager`, on-device `CameraFrameFilter`, low-cadence multi-face
+/// `OwnerFaceCounter`, optional local dev trace recording, and single-flight uploads to
 /// `/v1/sessions/:id/camera` with `X-Camera-Pose`.
 final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked Sendable {
   struct Callbacks {
     let onStoppedByServer: (String) -> Void
     let onError: (String) -> Void
-    let onAffectSample: (([String: Any]) -> Void)?
+    let onIdentityHint: (([String: Any]) -> Void)?
   }
 
   /// Immutable per-bind sample forwarder so stale buffers from an older camera configuration can
@@ -63,7 +65,8 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
   }
 
   private static let minFrameIntervalMs: Int64 = 230 // ~4 fps scene upload target
-  private static let affectFrameIntervalMs: Int64 = 66 // ~15 fps front-camera affect cadence
+  private static let videoFrameIntervalMs: Int64 = 66 // ~15 fps WebRTC H.264 stream target
+  private static let faceCountIntervalMs: Int64 = 500 // ~2 Hz multi-face identity hint cadence
   private static let keepaliveIntervalMs: Int64 = 2_000 // Stay below server FROZEN_AFTER_MS (3s)
   private static let maxCachedLocationAgeSec: TimeInterval = 15 * 60
   private static let lumaTargetWidth = 160
@@ -75,7 +78,7 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
   private let sessionId: String
   private let connectionEpoch: Int
   let cameraId: String
-  private let affectEnabled: Bool
+  private let videoSessionToken = UUID()
   private let callbacks: Callbacks
   private weak var previewLayer: AVCaptureVideoPreviewLayer?
   private let traceRecorder: CameraTraceRecorder?
@@ -83,11 +86,10 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
   private let captureSession = AVCaptureSession()
   private let sessionQueue = DispatchQueue(label: "com.heliasar.overseer.camera.session")
   private let sampleQueue = DispatchQueue(label: "com.heliasar.overseer.camera.sample")
-  private let affectQueue = DispatchQueue(
-    label: "com.heliasar.overseer.camera.affect",
-    qos: .userInitiated
+  private let faceCountQueue = DispatchQueue(
+    label: "com.heliasar.overseer.camera.faces",
+    qos: .utility
   )
-  private let affectVisual = CameraAffectVisual()
   private let motionQueue: OperationQueue = {
     let q = OperationQueue()
     q.name = "com.heliasar.overseer.camera.motion"
@@ -107,10 +109,9 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
   private var displayRotationDeg: Int = 0
   private var firstFrameMonotonicMs: Int64 = -1
   private var lastSampleMonotonicMs: Int64 = 0
-  private var lastAffectMonotonicMs: Int64 = 0
-  private var affectInFlight = false
-  private var affectPostTask: Task<Bool, Never>?
-  private var affectStatusTask: Task<Bool, Never>?
+  private var lastVideoMonotonicMs: Int64 = 0
+  private var lastFaceCountMonotonicMs: Int64 = 0
+  private var faceCountInFlight = false
   private var lastUploadEnqueuedMs: Int64 = -1
   private var pendingUpload: PendingUpload?
   private var uploaderRunning = false
@@ -159,7 +160,6 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
     connectionEpoch: Int,
     cameraId: String,
     initialFacing: String,
-    affectEnabled: Bool = false,
     recordTrace: Bool,
     previewLayer: AVCaptureVideoPreviewLayer,
     initialDisplayRotationDeg: Int,
@@ -170,7 +170,6 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
     self.sessionId = sessionId
     self.connectionEpoch = connectionEpoch
     self.cameraId = cameraId
-    self.affectEnabled = affectEnabled
     self.currentFacing = normalized
     self.displayRotationDeg = initialDisplayRotationDeg
     self.previewLayer = previewLayer
@@ -180,6 +179,7 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
   }
 
   deinit {
+    VoicePeerVideoBridge.shared.detachCamera(token: videoSessionToken)
     motionManager.stopDeviceMotionUpdates()
     let obs1 = interruptionObserver
     let obs2 = runtimeErrorObserver
@@ -213,6 +213,10 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
         try self.configureSession(requestedFacing: self.facing)
         guard !self.isClosed() else { return }
         self.captureSession.startRunning()
+        self.stateLock.withLock {
+          guard !self.closed && !self.terminalCallbackSent else { return }
+          VoicePeerVideoBridge.shared.attachCamera(token: self.videoSessionToken)
+        }
         DispatchQueue.main.async {
           if !self.isClosed() { onReady() }
         }
@@ -329,15 +333,12 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
     closed = true
     bindGeneration += 1
     pendingUpload = nil
-    let activeAffectPost = affectPostTask
-    let activeAffectStatus = affectStatusTask
     let burstToCancel = activeBurst
     let pendingSwitches = pendingSwitchCompletions
-    affectPostTask = nil
-    affectStatusTask = nil
     activeBurst = nil
     pendingSwitchCompletions.removeAll()
     desiredFacingDuringBurst = nil
+    VoicePeerVideoBridge.shared.detachCamera(token: videoSessionToken)
     stateLock.unlock()
 
     burstToCancel?.cancel()
@@ -346,11 +347,6 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
         let err = DeviceError("Camera is closed", "CANCELLED")
         for cb in pendingSwitches { cb(.failure(err)) }
       }
-    }
-    activeAffectPost?.cancel()
-    activeAffectStatus?.cancel()
-    affectQueue.async { [affectVisual] in
-      affectVisual.reset()
     }
 
     stopSensorsAndObservers()
@@ -365,9 +361,6 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
     let tracePath = traceRecorder?.closeAndGetPath()
     if notifyServer {
       Task.detached(priority: .utility) { [device, sessionId, connectionEpoch, cameraId] in
-        // Await cancelled affect requests before DELETE so stale posts never race a rapid restart.
-        _ = await activeAffectPost?.value
-        _ = await activeAffectStatus?.value
         await Self.sendDeleteToServer(
           device: device,
           sessionId: sessionId,
@@ -402,15 +395,9 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
     bindGeneration += 1
     let gen = bindGeneration
     pendingUpload = nil
-    lastAffectMonotonicMs = 0
-    let staleAffectPost = affectPostTask
-    affectPostTask = nil
+    lastVideoMonotonicMs = 0
+    lastFaceCountMonotonicMs = 0
     stateLock.unlock()
-
-    staleAffectPost?.cancel()
-    affectQueue.async { [affectVisual] in
-      affectVisual.reset()
-    }
 
     // 2. Reconfigure inputs, device-supported preset, output, and initial capture rotation +
     //    unmirrored orientation atomically before any new samples can flow.
@@ -543,7 +530,7 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
     }
     if connection.isVideoMirroringSupported {
       connection.automaticallyAdjustsVideoMirroring = false
-      // Always deliver unmirrored buffers so front-camera roll matches MediaPipe / device-pose.ts.
+      // Always deliver unmirrored buffers so front-camera roll matches CameraPoseMath.
       connection.isVideoMirrored = false
     }
   }
@@ -1032,6 +1019,7 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
     }
 
     let nowMs = Int64(ProcessInfo.processInfo.systemUptime * 1000.0)
+    let videoBridgeReady = VoicePeerVideoBridge.shared.isAcceptingFrames
 
     stateLock.lock()
     if closed || terminalCallbackSent || generation != bindGeneration {
@@ -1042,14 +1030,21 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
     let atMs = max(Int64(0), nowMs - firstFrameMonotonicMs)
     let dispRot = displayRotationDeg
 
-    let runAffect =
-      affectEnabled
-      && boundFacing == "user"
-      && !affectInFlight
-      && (lastAffectMonotonicMs == 0 || nowMs - lastAffectMonotonicMs >= Self.affectFrameIntervalMs)
-    if runAffect {
-      affectInFlight = true
-      lastAffectMonotonicMs = nowMs
+    let runVideo =
+      videoBridgeReady
+      && (lastVideoMonotonicMs == 0 || nowMs - lastVideoMonotonicMs >= Self.videoFrameIntervalMs)
+    if runVideo {
+      lastVideoMonotonicMs = nowMs
+    }
+
+    let runFaceCount =
+      callbacks.onIdentityHint != nil
+      && !faceCountInFlight
+      && (lastFaceCountMonotonicMs == 0
+        || nowMs - lastFaceCountMonotonicMs >= Self.faceCountIntervalMs)
+    if runFaceCount {
+      faceCountInFlight = true
+      lastFaceCountMonotonicMs = nowMs
     }
 
     let runScene =
@@ -1063,39 +1058,43 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
       && (nowMs - lastUploadEnqueuedMs) >= Self.keepaliveIntervalMs
     stateLock.unlock()
 
-    if !runAffect && !runScene { return }
+    if !runVideo && !runFaceCount && !runScene { return }
     guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
-      if runAffect {
+      if runFaceCount {
         stateLock.lock()
-        affectInFlight = false
+        faceCountInFlight = false
         stateLock.unlock()
       }
       return
     }
 
-    if runAffect {
-      let affectPose = capturePoseSnapshot(
-        facing: boundFacing,
-        displayRotationDeg: dispRot,
-        resetGyroPeak: false
+    if runVideo {
+      let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+      let timeStampNs: Int64
+      if pts.isValid && pts.isNumeric {
+        timeStampNs = CMTimeConvertScale(pts, timescale: 1_000_000_000, method: .default).value
+      } else {
+        timeStampNs = Int64(ProcessInfo.processInfo.systemUptime * 1_000_000_000.0)
+      }
+      VoicePeerVideoBridge.shared.pushFrame(
+        pixelBuffer: pixelBuffer,
+        rotation: ._0,
+        timeStampNs: timeStampNs
       )
-      let poseDict = Self.poseToDictionary(affectPose)
-      affectQueue.async { [weak self] in
+    }
+
+    if runFaceCount {
+      faceCountQueue.async { [weak self] in
         guard let self else { return }
         defer {
           self.stateLock.lock()
-          self.affectInFlight = false
+          self.faceCountInFlight = false
           self.stateLock.unlock()
         }
         guard self.isCurrentGeneration(generation) else { return }
-        let sample = self.affectVisual.extract(from: pixelBuffer, atMs: atMs)
+        guard let hint = OwnerFaceCounter.detect(in: pixelBuffer, atMs: atMs) else { return }
         guard self.isCurrentGeneration(generation) else { return }
-        let event: [String: Any] = [
-          "cameraId": self.cameraId,
-          "sample": sample.toDictionary(),
-          "pose": poseDict,
-        ]
-        self.callbacks.onAffectSample?(event)
+        self.callbacks.onIdentityHint?(hint.toDictionary(cameraId: self.cameraId))
       }
     }
 
@@ -1310,98 +1309,6 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
     )
   }
 
-  private static func poseToDictionary(_ pose: CameraPoseMath.FramePoseSnapshot) -> [String: Any] {
-    var out: [String: Any] = [:]
-    if let facing = pose.facing {
-      out["facing"] = facing
-    }
-    if let pitch = pose.pitchDeg, pitch.isFinite {
-      out["pitchDeg"] = (pitch * 100.0).rounded() / 100.0
-    }
-    if let roll = pose.rollDeg, roll.isFinite {
-      out["rollDeg"] = (roll * 100.0).rounded() / 100.0
-    }
-    if let heading = pose.headingDeg, heading.isFinite {
-      out["headingDeg"] = (heading * 100.0).rounded() / 100.0
-    }
-    if let angularVel = pose.angularVelDegPerSec, angularVel.isFinite {
-      out["angularVelDegPerSec"] = (angularVel * 100.0).rounded() / 100.0
-    }
-    return out
-  }
-
-  func postAffect(snapshotData: Data) async -> Bool {
-    guard snapshotData.count <= 64 * 1024 else { return false }
-    let task: Task<Bool, Never>? = stateLock.withLock {
-      if closed || terminalCallbackSent || affectPostTask != nil {
-        return nil
-      }
-      let created = Task<Bool, Never> { [device, sessionId, connectionEpoch, cameraId] in
-        do {
-          let encodedSession = try DeviceAPI.component(sessionId)
-          var request = try device.request("/v1/sessions/\(encodedSession)/camera/affect")
-          request.httpMethod = "POST"
-          request.timeoutInterval = 8
-          request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-          request.setValue(String(connectionEpoch), forHTTPHeaderField: "X-Connection-Epoch")
-          request.setValue(cameraId, forHTTPHeaderField: "X-Camera-Id")
-          request.httpBody = snapshotData
-          let (_, response) = try await DeviceAPI.session.data(for: request)
-          guard !Task.isCancelled, let http = response as? HTTPURLResponse else { return false }
-          return (200..<300).contains(http.statusCode)
-        } catch {
-          return false
-        }
-      }
-      affectPostTask = created
-      return created
-    }
-    guard let task else { return false }
-    let ok = await task.value
-    let stillOpen = stateLock.withLock {
-      if affectPostTask == task { affectPostTask = nil }
-      return !closed && !terminalCallbackSent
-    }
-    return ok && stillOpen
-  }
-
-  func postAffectStatus(statusData: Data) async -> Bool {
-    guard statusData.count <= 4 * 1024 else { return false }
-    let createdPair: (Task<Bool, Never>, Task<Bool, Never>?)? = stateLock.withLock {
-      if closed || terminalCallbackSent {
-        return nil
-      }
-      let previous = affectStatusTask
-      let created = Task<Bool, Never> { [device, sessionId, connectionEpoch, cameraId] in
-        do {
-          let encodedSession = try DeviceAPI.component(sessionId)
-          var request = try device.request("/v1/sessions/\(encodedSession)/camera/affect/status")
-          request.httpMethod = "POST"
-          request.timeoutInterval = 3
-          request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-          request.setValue(String(connectionEpoch), forHTTPHeaderField: "X-Connection-Epoch")
-          request.setValue(cameraId, forHTTPHeaderField: "X-Camera-Id")
-          request.httpBody = statusData
-          let (_, response) = try await DeviceAPI.session.data(for: request)
-          guard !Task.isCancelled, let http = response as? HTTPURLResponse else { return false }
-          return (200..<300).contains(http.statusCode)
-        } catch {
-          return false
-        }
-      }
-      affectStatusTask = created
-      return (created, previous)
-    }
-    guard let (task, previous) = createdPair else { return false }
-    previous?.cancel()
-    let ok = await task.value
-    let stillOpen = stateLock.withLock {
-      if affectStatusTask == task { affectStatusTask = nil }
-      return !closed && !terminalCallbackSent
-    }
-    return ok && stillOpen
-  }
-
   private func extractLuma(
     from pixelBuffer: CVPixelBuffer
   ) -> CameraFrameFilter<FramePayload>.LumaPlane? {
@@ -1497,12 +1404,14 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
       if [401, 403, 404, 409].contains(statusCode) {
         terminalCallbackSent = true
         pendingUpload = nil
+        VoicePeerVideoBridge.shared.detachCamera(token: videoSessionToken)
         return .stopByServer
       }
       consecutiveUploadRejections += 1
       if consecutiveUploadRejections >= Self.maxConsecutiveUploadRejections {
         terminalCallbackSent = true
         pendingUpload = nil
+        VoicePeerVideoBridge.shared.detachCamera(token: videoSessionToken)
         return .stopWithError
       }
       return .keepGoing

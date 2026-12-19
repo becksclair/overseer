@@ -13,7 +13,7 @@ final class LiveCameraPlugin: CAPPlugin, CAPBridgedPlugin {
   let identifier = "LiveCameraPlugin"
   let jsName = "LiveCamera"
   let pluginMethods = methods([
-    "availability", "start", "switchFacing", "stop", "postAffect", "postAffectStatus",
+    "availability", "start", "switchFacing", "stop",
   ])
 
   weak var audio: CallAudio?
@@ -84,11 +84,7 @@ final class LiveCameraPlugin: CAPPlugin, CAPBridgedPlugin {
           return
         }
         let body = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
-        var out: [String: Any] = ["available": body["available"] as? Bool ?? false]
-        if let affectAvailable = body["affectAvailable"] as? Bool {
-          out["affectAvailable"] = affectAvailable
-        }
-        call.resolve(out)
+        call.resolve(["available": body["available"] as? Bool ?? false])
       } catch {
         call.resolve(["available": false, "reason": "offline"])
       }
@@ -176,7 +172,6 @@ final class LiveCameraPlugin: CAPPlugin, CAPBridgedPlugin {
         reason: "restarting", notifyServer: true, errorMessage: nil, cancelPending: false
       )
 
-      let affectEnabled = call.getBool("affectEnabled") ?? false
       let recordTrace = call.getBool("recordTrace") ?? false
       let cameraId = UUID().uuidString.lowercased()
 
@@ -213,7 +208,6 @@ final class LiveCameraPlugin: CAPPlugin, CAPBridgedPlugin {
         connectionEpoch: epoch,
         cameraId: cameraId,
         initialFacing: requestedFacing,
-        affectEnabled: affectEnabled,
         recordTrace: recordTrace,
         previewLayer: overlay.previewLayer,
         initialDisplayRotationDeg: LiveCameraSession.currentPhysicalRotationDeg(),
@@ -238,10 +232,10 @@ final class LiveCameraPlugin: CAPPlugin, CAPBridgedPlugin {
               _ = self.stopInternal(reason: "error", notifyServer: true, errorMessage: message)
             }
           },
-          onAffectSample: { [weak self] event in
+          onIdentityHint: { [weak self] event in
             DispatchQueue.main.async {
               guard let self, self.activeSession?.cameraId == cameraId else { return }
-              self.notifyListeners("affectSample", data: event)
+              self.notifyListeners("identityHint", data: event)
             }
           }
         )
@@ -305,42 +299,6 @@ final class LiveCameraPlugin: CAPPlugin, CAPBridgedPlugin {
       var result: [String: Any] = ["stopped": true]
       if let traceDir { result["traceDir"] = traceDir }
       call.resolve(result)
-    }
-  }
-
-  @objc func postAffect(_ call: CAPPluginCall) {
-    Task { @MainActor [weak self] in
-      guard let self,
-        let cameraId = call.getString("cameraId"),
-        let session = self.activeSession,
-        session.cameraId == cameraId,
-        let snapshot = call.getObject("snapshot"),
-        JSONSerialization.isValidJSONObject(snapshot),
-        let body = try? JSONSerialization.data(withJSONObject: snapshot)
-      else {
-        call.resolve(["accepted": false])
-        return
-      }
-      let accepted = await session.postAffect(snapshotData: body)
-      call.resolve(["accepted": accepted])
-    }
-  }
-
-  @objc func postAffectStatus(_ call: CAPPluginCall) {
-    Task { @MainActor [weak self] in
-      guard let self,
-        let cameraId = call.getString("cameraId"),
-        let session = self.activeSession,
-        session.cameraId == cameraId,
-        let status = call.getObject("status"),
-        JSONSerialization.isValidJSONObject(status),
-        let body = try? JSONSerialization.data(withJSONObject: status)
-      else {
-        call.resolve(["accepted": false])
-        return
-      }
-      let accepted = await session.postAffectStatus(statusData: body)
-      call.resolve(["accepted": accepted])
     }
   }
 

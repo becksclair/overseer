@@ -92,7 +92,7 @@ private func testPoseMath() {
   checkClose(gravFront?.rollDeg, 0.0, "gravity fallback front roll 0")
 
   // 4. Clockwise tilt (+20 deg): rear reports +20 deg, unmirrored front reports -20 deg
-  //    (matching device-pose.ts camToWorld = Rx(pitch) * Rz(-roll)).
+  //    (matching right-handed camera-to-world alignment Rx(pitch) * Rz(-roll)).
   let tilt = 20.0 * .pi / 180.0
   let tilted = cmMatrixFromEnu(
     [cos(tilt), 0, -sin(tilt)],
@@ -175,6 +175,145 @@ private func testPoseMath() {
   )
   let line = CameraPoseMath.toPoseTrackJsonLine(atMs: 1250, pose: valid)
   check(line != nil && !(line!.contains("\n")), "pose track JSONL is single-line")
+
+  // 8. Optional AR fields are omitted when nil (100% backward-compatible wire JSON).
+  let validDict = CameraPoseMath.toPoseDictionary(valid)
+  check(validDict["world"] == nil, "world omitted when nil")
+  check(validDict["planes"] == nil, "planes omitted when nil")
+  check(validDict["anchors"] == nil, "anchors omitted when nil")
+  check(validDict["depth"] == nil, "depth omitted when nil")
+
+  // 9. AR-ready fields (world, planes, anchors, depth) round-trip cleanly via JSON.
+  let arPose = CameraPoseMath.FramePoseSnapshot(
+    facing: "environment",
+    headingDeg: 45.0,
+    pitchDeg: -10.0,
+    rollDeg: 2.0,
+    angularVelDegPerSec: 3.5,
+    location: nil,
+    world: CameraPoseMath.WorldPose(
+      frame: "arkit_local",
+      positionM: CameraPoseMath.Vector3(x: 1.23456, y: -0.5, z: 2.0),
+      rotation: CameraPoseMath.Quaternion(x: 0.0, y: 0.0, z: 0.0, w: 2.0),
+      tracking: "normal",
+      source: "arkit",
+      timestampMs: 42_000,
+      confidence: 0.95
+    ),
+    planes: [
+      CameraPoseMath.DetectedPlane(
+        id: "plane-1",
+        alignment: "horizontal",
+        classification: "table",
+        centerM: CameraPoseMath.Vector3(x: 0.5, y: -0.75, z: -1.2),
+        extentM: CameraPoseMath.Extent2D(width: 1.4, height: 0.8),
+        confidence: 0.88
+      ),
+    ],
+    anchors: [
+      CameraPoseMath.SpatialAnchor(
+        id: "anchor-1",
+        label: "mug",
+        positionM: CameraPoseMath.Vector3(x: 0.25, y: -0.7, z: -1.0),
+        rotation: CameraPoseMath.Quaternion(x: 0.0, y: 1.0, z: 0.0, w: 0.0),
+        tracking: "normal",
+        confidence: 0.92
+      ),
+    ],
+    depth: CameraPoseMath.DepthSummary(
+      source: "lidar",
+      centerM: 1.15,
+      minM: 0.45,
+      maxM: 4.8,
+      confidence: 0.9,
+      timestampMs: 42_000
+    )
+  )
+
+  let arJson = CameraPoseMath.toPoseJsonString(arPose)
+  check(arJson != nil, "AR pose serializes to JSON")
+  if let arJson,
+    let data = arJson.data(using: .utf8),
+    let parsed = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+  {
+    let world = parsed["world"] as? [String: Any]
+    check(world?["frame"] as? String == "arkit_local", "world.frame round-trips")
+    check(world?["tracking"] as? String == "normal", "world.tracking round-trips")
+    check(world?["source"] as? String == "arkit", "world.source round-trips")
+    check((world?["timestampMs"] as? NSNumber)?.int64Value == 42_000, "world.timestampMs round-trips")
+    checkClose(world?["confidence"] as? Double, 0.95, "world.confidence round-trips")
+    let worldPos = world?["positionM"] as? [String: Any]
+    checkClose(worldPos?["x"] as? Double, 1.2346, "world.positionM.x rounded to 4 decimals")
+    checkClose(worldPos?["y"] as? Double, -0.5, "world.positionM.y round-trips")
+    checkClose(worldPos?["z"] as? Double, 2.0, "world.positionM.z round-trips")
+    let worldRot = world?["rotation"] as? [String: Any]
+    checkClose(worldRot?["w"] as? Double, 1.0, "world.rotation normalized to unit quaternion")
+
+    let planes = parsed["planes"] as? [[String: Any]]
+    check(planes?.count == 1, "planes array count == 1")
+    check(planes?.first?["id"] as? String == "plane-1", "plane.id round-trips")
+    check(planes?.first?["alignment"] as? String == "horizontal", "plane.alignment round-trips")
+    check(planes?.first?["classification"] as? String == "table", "plane.classification round-trips")
+    let extent = planes?.first?["extentM"] as? [String: Any]
+    checkClose(extent?["width"] as? Double, 1.4, "plane.extentM.width round-trips")
+    checkClose(extent?["height"] as? Double, 0.8, "plane.extentM.height round-trips")
+
+    let anchors = parsed["anchors"] as? [[String: Any]]
+    check(anchors?.count == 1, "anchors array count == 1")
+    check(anchors?.first?["id"] as? String == "anchor-1", "anchor.id round-trips")
+    check(anchors?.first?["label"] as? String == "mug", "anchor.label round-trips")
+    check(anchors?.first?["tracking"] as? String == "normal", "anchor.tracking round-trips")
+    let anchorRot = anchors?.first?["rotation"] as? [String: Any]
+    checkClose(anchorRot?["y"] as? Double, 1.0, "anchor.rotation round-trips")
+
+    let depth = parsed["depth"] as? [String: Any]
+    check(depth?["source"] as? String == "lidar", "depth.source round-trips")
+    checkClose(depth?["centerM"] as? Double, 1.15, "depth.centerM round-trips")
+    checkClose(depth?["minM"] as? Double, 0.45, "depth.minM round-trips")
+    checkClose(depth?["maxM"] as? Double, 4.8, "depth.maxM round-trips")
+    checkClose(depth?["confidence"] as? Double, 0.9, "depth.confidence round-trips")
+    check((depth?["timestampMs"] as? NSNumber)?.int64Value == 42_000, "depth.timestampMs round-trips")
+  } else {
+    check(false, "AR pose JSON failed to parse")
+  }
+
+  // 10. Invalid AR fields are rejected cleanly without breaking the base pose.
+  let invalidArPose = CameraPoseMath.FramePoseSnapshot(
+    facing: "environment",
+    headingDeg: 10.0,
+    pitchDeg: 0.0,
+    rollDeg: 0.0,
+    angularVelDegPerSec: 1.0,
+    location: nil,
+    world: CameraPoseMath.WorldPose(
+      frame: "arkit_local",
+      positionM: CameraPoseMath.Vector3(x: 0, y: 0, z: 0),
+      rotation: CameraPoseMath.Quaternion(x: 0, y: 0, z: 0, w: 0), // zero quat invalid
+      tracking: "normal",
+      source: "arkit"
+    ),
+    planes: [
+      CameraPoseMath.DetectedPlane(
+        id: "",
+        alignment: "horizontal",
+        centerM: CameraPoseMath.Vector3(x: 0, y: 0, z: 0),
+        extentM: CameraPoseMath.Extent2D(width: 1.0, height: 1.0)
+      ),
+    ],
+    anchors: [],
+    depth: CameraPoseMath.DepthSummary(
+      source: "lidar",
+      centerM: nil,
+      minM: 3.0,
+      maxM: 1.0 // inverted range invalid
+    )
+  )
+  let invalidArDict = CameraPoseMath.toPoseDictionary(invalidArPose)
+  check(invalidArDict["facing"] as? String == "environment", "base pose preserved when AR fields invalid")
+  check(invalidArDict["world"] == nil, "zero-quaternion world pose dropped")
+  check(invalidArDict["planes"] == nil, "empty-id planes list dropped")
+  check(invalidArDict["anchors"] == nil, "empty anchors array omitted")
+  check(invalidArDict["depth"] == nil, "inverted minM > maxM depth dropped")
 }
 
 private func makePlane(width: Int, height: Int, fill: UInt8, stripeX: Int? = nil)
