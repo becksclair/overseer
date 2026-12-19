@@ -1718,408 +1718,425 @@ export function createAnalysisToolBinding(deps: AnalysisToolDeps): OperatorToolB
     return sanitize(payload, secrets(...protectedTexts));
   };
 
-  const tools = [
-    inspectFlightRecorderTool,
-    inspectSpatialHistoryTool,
-    inspectLiveVideoTool,
-    ...(deps.contextLedger ? [inspectContextTool] : []),
-    inspectSubagentsTool,
-    inspectUsageCostTool,
-    inspectWorkGraphTool,
-    inspectSessionStateTool,
-    ...(deps.turnLedger ? [inspectTurnTool] : []),
-    inspectAnalysisPerformanceTool,
-    replayTool,
-  ];
-  const invokeCore: OperatorToolBinding["invoke"] = async (name, rawArgs, call) => {
-    if (name === inspectTurnTool.name) {
-      const parsed = turnArgs.safeParse(rawArgs);
-      if (!parsed.success) return denied("INVALID_ARGUMENTS", invalidArguments(name, parsed.error));
-      const { sessionId, turnLedger, locale } = deps;
-      const turn = turnLedger?.inspectTurn(sessionId, parsed.data);
-      const now = deps.now?.() ?? Date.now(),
-        tz = resolvedTimeZone(deps.timeZone);
-      const local = (ms: number) => formatAnalysisLocalTime(ms, now, tz, locale);
-      return sanitize(
-        {
-          sessionId,
-          available: !!turn,
-          provenance: turn ? "observed" : "unknown",
-          turn: turn
-            ? {
-                ...turn,
-                localTime: local(turn.startedAtMs),
-                ...(turn.completedAtMs != null && {
-                  completedLocalTime: local(turn.completedAtMs),
-                }),
-                ...(turn.delivery?.deliveredAtMs != null && {
-                  delivery: { ...turn.delivery, localTime: local(turn.delivery.deliveredAtMs) },
-                }),
-                decisions: enrichRecordsWithLocalTime(turn.decisions, now, tz, locale).enriched,
-                tools: enrichRecordsWithLocalTime(turn.tools, now, tz, locale).enriched,
-              }
-            : null,
-          unknowns: turn?.unknowns ?? ["Ordinary turn not recorded or no longer retained"],
-          ...(parsed.data.includeList && {
-            recentTurns: turnLedger?.listTurns(sessionId, parsed.data.listLimit) ?? [],
-          }),
-        },
-        secrets(),
-      );
-    }
-    if (name === inspectFlightRecorderTool.name) {
-      const parsed = flightRecorderArgs.safeParse(rawArgs);
-      if (!parsed.success) return denied("INVALID_ARGUMENTS", invalidArguments(name, parsed.error));
-      if (!deps.flightRecorder)
-        return {
-          sessionId: deps.sessionId,
-          available: false,
-          reason: "Flight recorder is not available for this session.",
-        };
-      const result = await deps.flightRecorder.query(deps.sessionId, parsed.data);
-      const nowMs = deps.now?.() ?? Date.now();
-      return enrichQueryWithLocalTime(
-        result,
-        "events",
-        nowMs,
-        resolvedTimeZone(deps.timeZone),
-        deps.locale,
-      );
-    }
+  const binding: OperatorToolBinding = {
+    tools: [
+      inspectFlightRecorderTool,
+      inspectSpatialHistoryTool,
+      inspectLiveVideoTool,
+      ...(deps.contextLedger ? [inspectContextTool] : []),
+      inspectSubagentsTool,
+      inspectUsageCostTool,
+      inspectWorkGraphTool,
+      inspectSessionStateTool,
+      ...(deps.turnLedger ? [inspectTurnTool] : []),
+      inspectAnalysisPerformanceTool,
+      replayTool,
+    ],
+    async invoke(name, rawArgs, call) {
+      if (name === inspectTurnTool.name) {
+        const parsed = turnArgs.safeParse(rawArgs);
+        if (!parsed.success)
+          return denied("INVALID_ARGUMENTS", invalidArguments(name, parsed.error));
+        const { sessionId, turnLedger, locale } = deps;
+        const turn = turnLedger?.inspectTurn(sessionId, parsed.data);
+        const now = deps.now?.() ?? Date.now(),
+          tz = resolvedTimeZone(deps.timeZone);
+        const local = (ms: number) => formatAnalysisLocalTime(ms, now, tz, locale);
+        return sanitize(
+          {
+            sessionId,
+            available: !!turn,
+            provenance: turn ? "observed" : "unknown",
+            turn: turn
+              ? {
+                  ...turn,
+                  localTime: local(turn.startedAtMs),
+                  ...(turn.completedAtMs != null && {
+                    completedLocalTime: local(turn.completedAtMs),
+                  }),
+                  ...(turn.delivery?.deliveredAtMs != null && {
+                    delivery: { ...turn.delivery, localTime: local(turn.delivery.deliveredAtMs) },
+                  }),
+                  decisions: enrichRecordsWithLocalTime(turn.decisions, now, tz, locale).enriched,
+                  tools: enrichRecordsWithLocalTime(turn.tools, now, tz, locale).enriched,
+                }
+              : null,
+            unknowns: turn?.unknowns ?? ["Ordinary turn not recorded or no longer retained"],
+            ...(parsed.data.includeList && {
+              recentTurns: turnLedger?.listTurns(sessionId, parsed.data.listLimit) ?? [],
+            }),
+          },
+          secrets(),
+        );
+      }
+      if (name === inspectFlightRecorderTool.name) {
+        const parsed = flightRecorderArgs.safeParse(rawArgs);
+        if (!parsed.success)
+          return denied("INVALID_ARGUMENTS", invalidArguments(name, parsed.error));
+        if (!deps.flightRecorder)
+          return {
+            sessionId: deps.sessionId,
+            available: false,
+            reason: "Flight recorder is not available for this session.",
+          };
+        const result = await deps.flightRecorder.query(deps.sessionId, parsed.data);
+        const nowMs = deps.now?.() ?? Date.now();
+        return enrichQueryWithLocalTime(
+          result,
+          "events",
+          nowMs,
+          resolvedTimeZone(deps.timeZone),
+          deps.locale,
+        );
+      }
 
-    if (name === inspectSpatialHistoryTool.name) {
-      const parsed = spatialHistoryArgs.safeParse(rawArgs);
-      if (!parsed.success) return denied("INVALID_ARGUMENTS", invalidArguments(name, parsed.error));
-      if (!deps.spatialTrace)
-        return {
-          sessionId: deps.sessionId,
-          available: false,
-          totalRecorded: 0,
-          retained: 0,
-          evicted: 0,
-          entries: [],
-          reason: "Spatial trace is not available for this session.",
-        };
-      const nowMs = deps.now?.() ?? Date.now();
-      return enrichQueryWithLocalTime(
-        deps.spatialTrace.query(deps.sessionId, parsed.data),
-        "entries",
-        nowMs,
-        resolvedTimeZone(deps.timeZone),
-        deps.locale,
-      );
-    }
+      if (name === inspectSpatialHistoryTool.name) {
+        const parsed = spatialHistoryArgs.safeParse(rawArgs);
+        if (!parsed.success)
+          return denied("INVALID_ARGUMENTS", invalidArguments(name, parsed.error));
+        if (!deps.spatialTrace)
+          return {
+            sessionId: deps.sessionId,
+            available: false,
+            totalRecorded: 0,
+            retained: 0,
+            evicted: 0,
+            entries: [],
+            reason: "Spatial trace is not available for this session.",
+          };
+        const nowMs = deps.now?.() ?? Date.now();
+        return enrichQueryWithLocalTime(
+          deps.spatialTrace.query(deps.sessionId, parsed.data),
+          "entries",
+          nowMs,
+          resolvedTimeZone(deps.timeZone),
+          deps.locale,
+        );
+      }
 
-    if (name === inspectContextTool.name) {
-      const parsed = contextArgs.safeParse(rawArgs);
-      if (!parsed.success) return denied("INVALID_ARGUMENTS", invalidArguments(name, parsed.error));
-      const { turnId, turnSeq, offsetFromLatest } = parsed.data;
-      if ([turnId, turnSeq, offsetFromLatest].filter((v) => v !== undefined).length > 1)
-        return denied("INVALID_ARGUMENTS", "Select only one turn.");
-      const inspected = deps.contextLedger?.inspect(deps.sessionId, parsed.data);
-      if (!inspected?.atTurn)
+      if (name === inspectContextTool.name) {
+        const parsed = contextArgs.safeParse(rawArgs);
+        if (!parsed.success)
+          return denied("INVALID_ARGUMENTS", invalidArguments(name, parsed.error));
+        const { turnId, turnSeq, offsetFromLatest } = parsed.data;
+        if ([turnId, turnSeq, offsetFromLatest].filter((v) => v !== undefined).length > 1)
+          return denied("INVALID_ARGUMENTS", "Select only one turn.");
+        const inspected = deps.contextLedger?.inspect(deps.sessionId, parsed.data);
+        if (!inspected?.atTurn)
+          return sanitize(
+            {
+              sessionId: deps.sessionId,
+              available: false,
+              atTurn: null,
+              unknowns: inspected?.unknowns ?? ["ledger_unavailable"],
+            },
+            secrets(),
+          );
+        const nowMs = deps.now?.() ?? Date.now();
+        const local = (ms?: number | null) =>
+          ms == null
+            ? null
+            : formatAnalysisLocalTime(ms, nowMs, resolvedTimeZone(deps.timeZone), deps.locale);
+        const enrich = (record: Omit<typeof inspected.atTurn, "turnId" | "turnSeq">) => ({
+          ...record,
+          localTime: local(record.capturedAtMs),
+          visual: {
+            ...record.visual,
+            lastFrameLocalTime: local(record.visual.lastFrameTimestampMs),
+          },
+          compaction: {
+            ...record.compaction,
+            lastCompactionLocalTime: local(record.compaction.lastCompactionAtMs),
+          },
+          taskResultsTiming: record.taskResultsTiming.map((r) => ({
+            ...r,
+            localTime: local(r.arrivedAtMs),
+          })),
+        });
         return sanitize(
           {
             sessionId: deps.sessionId,
-            available: false,
-            atTurn: null,
-            unknowns: inspected?.unknowns ?? ["ledger_unavailable"],
+            ...inspected,
+            atTurn: enrich(inspected.atTurn),
+            ...(inspected.now && { now: enrich(inspected.now) }),
           },
           secrets(),
         );
-      const nowMs = deps.now?.() ?? Date.now();
-      const local = (ms?: number | null) =>
-        ms == null
-          ? null
-          : formatAnalysisLocalTime(ms, nowMs, resolvedTimeZone(deps.timeZone), deps.locale);
-      const enrich = (record: Omit<typeof inspected.atTurn, "turnId" | "turnSeq">) => ({
-        ...record,
-        localTime: local(record.capturedAtMs),
-        visual: {
-          ...record.visual,
-          lastFrameLocalTime: local(record.visual.lastFrameTimestampMs),
-        },
-        compaction: {
-          ...record.compaction,
-          lastCompactionLocalTime: local(record.compaction.lastCompactionAtMs),
-        },
-        taskResultsTiming: record.taskResultsTiming.map((r) => ({
-          ...r,
-          localTime: local(r.arrivedAtMs),
-        })),
-      });
-      return sanitize(
-        {
-          sessionId: deps.sessionId,
-          ...inspected,
-          atTurn: enrich(inspected.atTurn),
-          ...(inspected.now && { now: enrich(inspected.now) }),
-        },
-        secrets(),
-      );
-    }
-    if (name === inspectLiveVideoTool.name) {
-      const parsed = liveVideoArgs.safeParse(rawArgs);
-      if (!parsed.success) return denied("INVALID_ARGUMENTS", invalidArguments(name, parsed.error));
-      if (!deps.liveVideoInspector) {
-        return {
-          sessionId: deps.sessionId,
-          available: false,
-          activeSource: "none" as const,
-          cameraActive: false,
-          reason: "Live video telemetry is not configured for this daemon.",
-        };
       }
-      const inspected = await deps.liveVideoInspector.inspect(deps.sessionId);
-      if (!inspected) {
-        return {
-          sessionId: deps.sessionId,
-          available: false,
-          activeSource: "none" as const,
-          cameraActive: false,
-          reason: "Live video telemetry is not available for this session.",
-        };
-      }
-      const nowMs = deps.now?.() ?? Date.now();
-      const tz = resolvedTimeZone(deps.timeZone);
-      const needsStateFallback =
-        inspected.standby === undefined || inspected.liveContextUsageRatio === undefined;
-      const fallbackState = needsStateFallback ? await deps.getSessionState() : undefined;
-      const activeSource: LiveVideoSourceKind =
-        inspected.activeSource === "camera" || inspected.activeSource === "screen"
-          ? inspected.activeSource
-          : "none";
-      const standby = inspected.standby ?? fallbackState?.standby ?? false;
-      const rawUsageRatio =
-        inspected.liveContextUsageRatio !== undefined
-          ? inspected.liveContextUsageRatio
-          : (fallbackState?.liveContextUsageRatio ?? null);
-      const liveContextUsageRatio =
-        typeof rawUsageRatio === "number" && Number.isFinite(rawUsageRatio)
-          ? Math.round(Math.max(0, Math.min(1, rawUsageRatio)) * 1000) / 1000
-          : null;
-      const diagnosis =
-        inspected.diagnosis && LIVE_VIDEO_DIAGNOSES.has(inspected.diagnosis)
-          ? inspected.diagnosis
-          : undefined;
-      const historyStatus =
-        inspected.historyStatus && LIVE_VIDEO_HISTORY_STATUSES.has(inspected.historyStatus)
-          ? inspected.historyStatus
-          : undefined;
-      const estimatedVideoActiveSeconds =
-        typeof inspected.estimatedVideoActiveSeconds === "number" &&
-        Number.isFinite(inspected.estimatedVideoActiveSeconds) &&
-        inspected.estimatedVideoActiveSeconds >= 0
-          ? Math.round(inspected.estimatedVideoActiveSeconds * 1000) / 1000
-          : undefined;
-      const payload = {
-        sessionId: deps.sessionId,
-        available: true,
-        clock: buildAnalysisLocalClock(nowMs, tz, deps.locale),
-        activeSource,
-        cameraActive: inspected.cameraActive === true,
-        ...(typeof inspected.videoTransmitting === "boolean"
-          ? { videoTransmitting: inspected.videoTransmitting }
-          : {}),
-        standby,
-        ...(typeof inspected.paused === "boolean" ? { paused: inspected.paused } : {}),
-        ...(inspected.perceptionVerified === false ? { perceptionVerified: false as const } : {}),
-        ...(diagnosis !== undefined ? { diagnosis } : {}),
-        liveContextUsageRatio,
-        recentCompaction: sanitizeCompactionMarker(
-          inspected.recentCompaction,
-          nowMs,
-          tz,
-          deps.locale,
-        ),
-        latestFrame: sanitizeLiveVideoFrame(inspected.latestFrame, nowMs, tz, deps.locale),
-        outboundWebRtc: sanitizeOutboundWebRtcStats(
-          inspected.outboundWebRtc,
-          nowMs,
-          tz,
-          deps.locale,
-        ),
-        ...(inspected.localBuffer !== undefined
-          ? { localBuffer: sanitizeLocalBuffer(inspected.localBuffer) }
-          : {}),
-        ...(historyStatus !== undefined ? { historyStatus } : {}),
-        ...(typeof inspected.historicalLookbackAvailable === "boolean"
-          ? { historicalLookbackAvailable: inspected.historicalLookbackAvailable }
-          : {}),
-        ...(typeof inspected.preSwapFramesAvailable === "boolean"
-          ? { preSwapFramesAvailable: inspected.preSwapFramesAvailable }
-          : {}),
-        ...(inspected.preSwapSnapshot !== undefined
-          ? {
-              preSwapSnapshot: sanitizePreSwapSnapshot(
-                inspected.preSwapSnapshot,
-                nowMs,
-                tz,
-                deps.locale,
-              ),
-            }
-          : {}),
-        ...(estimatedVideoActiveSeconds !== undefined ? { estimatedVideoActiveSeconds } : {}),
-        ...(inspected.meteringLabel === "local_estimated_outbound_video_seconds"
-          ? { meteringLabel: inspected.meteringLabel }
-          : {}),
-        ...(typeof inspected.note === "string" && inspected.note.trim()
-          ? { note: scrubLiveVideoText(inspected.note.trim()) }
-          : {}),
-      };
-      return sanitize(payload, secrets());
-    }
-
-    if (name === inspectSubagentsTool.name) {
-      const parsed = inspectSubagentsArgs.safeParse(rawArgs);
-      if (!parsed.success) return denied("INVALID_ARGUMENTS", invalidArguments(name, parsed.error));
-      if (!deps.subagents) {
-        return {
-          sessionId: deps.sessionId,
-          available: false,
-          agents: [],
-          reason: "Subagent telemetry is not configured for this daemon.",
-        };
-      }
-      if (parsed.data.agentId) {
-        const detail = deps.subagents.inspect(deps.sessionId, parsed.data.agentId, {
-          includeTranscript: parsed.data.includeTranscript ?? true,
-          includeEvents: parsed.data.includeEvents ?? true,
-          eventLimit: parsed.data.limit ?? 40,
-        });
-        if (!detail) {
+      if (name === inspectLiveVideoTool.name) {
+        const parsed = liveVideoArgs.safeParse(rawArgs);
+        if (!parsed.success)
+          return denied("INVALID_ARGUMENTS", invalidArguments(name, parsed.error));
+        if (!deps.liveVideoInspector) {
           return {
             sessionId: deps.sessionId,
-            found: false,
-            reason: `Subagent "${parsed.data.agentId}" was not found for this session.`,
+            available: false,
+            activeSource: "none" as const,
+            cameraActive: false,
+            reason: "Live video telemetry is not configured for this daemon.",
+          };
+        }
+        const inspected = await deps.liveVideoInspector.inspect(deps.sessionId);
+        if (!inspected) {
+          return {
+            sessionId: deps.sessionId,
+            available: false,
+            activeSource: "none" as const,
+            cameraActive: false,
+            reason: "Live video telemetry is not available for this session.",
+          };
+        }
+        const nowMs = deps.now?.() ?? Date.now();
+        const tz = resolvedTimeZone(deps.timeZone);
+        const needsStateFallback =
+          inspected.standby === undefined || inspected.liveContextUsageRatio === undefined;
+        const fallbackState = needsStateFallback ? await deps.getSessionState() : undefined;
+        const activeSource: LiveVideoSourceKind =
+          inspected.activeSource === "camera" || inspected.activeSource === "screen"
+            ? inspected.activeSource
+            : "none";
+        const standby = inspected.standby ?? fallbackState?.standby ?? false;
+        const rawUsageRatio =
+          inspected.liveContextUsageRatio !== undefined
+            ? inspected.liveContextUsageRatio
+            : (fallbackState?.liveContextUsageRatio ?? null);
+        const liveContextUsageRatio =
+          typeof rawUsageRatio === "number" && Number.isFinite(rawUsageRatio)
+            ? Math.round(Math.max(0, Math.min(1, rawUsageRatio)) * 1000) / 1000
+            : null;
+        const diagnosis =
+          inspected.diagnosis && LIVE_VIDEO_DIAGNOSES.has(inspected.diagnosis)
+            ? inspected.diagnosis
+            : undefined;
+        const historyStatus =
+          inspected.historyStatus && LIVE_VIDEO_HISTORY_STATUSES.has(inspected.historyStatus)
+            ? inspected.historyStatus
+            : undefined;
+        const estimatedVideoActiveSeconds =
+          typeof inspected.estimatedVideoActiveSeconds === "number" &&
+          Number.isFinite(inspected.estimatedVideoActiveSeconds) &&
+          inspected.estimatedVideoActiveSeconds >= 0
+            ? Math.round(inspected.estimatedVideoActiveSeconds * 1000) / 1000
+            : undefined;
+        const payload = {
+          sessionId: deps.sessionId,
+          available: true,
+          clock: buildAnalysisLocalClock(nowMs, tz, deps.locale),
+          activeSource,
+          cameraActive: inspected.cameraActive === true,
+          ...(typeof inspected.videoTransmitting === "boolean"
+            ? { videoTransmitting: inspected.videoTransmitting }
+            : {}),
+          standby,
+          ...(typeof inspected.paused === "boolean" ? { paused: inspected.paused } : {}),
+          ...(inspected.perceptionVerified === false ? { perceptionVerified: false as const } : {}),
+          ...(diagnosis !== undefined ? { diagnosis } : {}),
+          liveContextUsageRatio,
+          recentCompaction: sanitizeCompactionMarker(
+            inspected.recentCompaction,
+            nowMs,
+            tz,
+            deps.locale,
+          ),
+          latestFrame: sanitizeLiveVideoFrame(inspected.latestFrame, nowMs, tz, deps.locale),
+          outboundWebRtc: sanitizeOutboundWebRtcStats(
+            inspected.outboundWebRtc,
+            nowMs,
+            tz,
+            deps.locale,
+          ),
+          ...(inspected.localBuffer !== undefined
+            ? { localBuffer: sanitizeLocalBuffer(inspected.localBuffer) }
+            : {}),
+          ...(historyStatus !== undefined ? { historyStatus } : {}),
+          ...(typeof inspected.historicalLookbackAvailable === "boolean"
+            ? { historicalLookbackAvailable: inspected.historicalLookbackAvailable }
+            : {}),
+          ...(typeof inspected.preSwapFramesAvailable === "boolean"
+            ? { preSwapFramesAvailable: inspected.preSwapFramesAvailable }
+            : {}),
+          ...(inspected.preSwapSnapshot !== undefined
+            ? {
+                preSwapSnapshot: sanitizePreSwapSnapshot(
+                  inspected.preSwapSnapshot,
+                  nowMs,
+                  tz,
+                  deps.locale,
+                ),
+              }
+            : {}),
+          ...(estimatedVideoActiveSeconds !== undefined ? { estimatedVideoActiveSeconds } : {}),
+          ...(inspected.meteringLabel === "local_estimated_outbound_video_seconds"
+            ? { meteringLabel: inspected.meteringLabel }
+            : {}),
+          ...(typeof inspected.note === "string" && inspected.note.trim()
+            ? { note: scrubLiveVideoText(inspected.note.trim()) }
+            : {}),
+        };
+        return sanitize(payload, secrets());
+      }
+
+      if (name === inspectSubagentsTool.name) {
+        const parsed = inspectSubagentsArgs.safeParse(rawArgs);
+        if (!parsed.success)
+          return denied("INVALID_ARGUMENTS", invalidArguments(name, parsed.error));
+        if (!deps.subagents) {
+          return {
+            sessionId: deps.sessionId,
+            available: false,
+            agents: [],
+            reason: "Subagent telemetry is not configured for this daemon.",
+          };
+        }
+        if (parsed.data.agentId) {
+          const detail = deps.subagents.inspect(deps.sessionId, parsed.data.agentId, {
+            includeTranscript: parsed.data.includeTranscript ?? true,
+            includeEvents: parsed.data.includeEvents ?? true,
+            eventLimit: parsed.data.limit ?? 40,
+          });
+          if (!detail) {
+            return {
+              sessionId: deps.sessionId,
+              found: false,
+              reason: `Subagent "${parsed.data.agentId}" was not found for this session.`,
+            };
+          }
+          return sanitize(
+            typeof detail === "object" && detail !== null
+              ? (detail as Record<string, unknown>)
+              : { detail },
+            secrets(),
+          );
+        }
+        return sanitize(
+          {
+            sessionId: deps.sessionId,
+            agents: deps.subagents.list(deps.sessionId, {
+              includeClosed: parsed.data.includeClosed ?? true,
+              limit: parsed.data.limit ?? 30,
+            }),
+          },
+          secrets(),
+        );
+      }
+
+      if (name === inspectUsageCostTool.name) {
+        const parsed = usageCostArgs.safeParse(rawArgs);
+        if (!parsed.success)
+          return denied("INVALID_ARGUMENTS", invalidArguments(name, parsed.error));
+        if (!deps.usage) {
+          return {
+            sessionId: deps.sessionId,
+            available: false,
+            reason: "Usage and cost telemetry is not configured for this daemon.",
+          };
+        }
+        const month =
+          parsed.data.month ?? new Date(deps.now?.() ?? Date.now()).toISOString().slice(0, 7);
+        const callRollup = deps.usage.callRollup(deps.sessionId);
+        const monthlyRollup = deps.usage.monthlyRollup(month);
+        return {
+          sessionId: deps.sessionId,
+          available: true,
+          callDurationFormatted: formatAnalysisDuration(
+            callRollup.voice.activeSeconds,
+            deps.locale,
+          ),
+          callCostFormatted: formatAnalysisCost(callRollup.totalCostUsd, deps.locale),
+          monthlyCostFormatted: formatAnalysisCost(monthlyRollup.totalCostUsd, deps.locale),
+          call: callRollup,
+          monthly: monthlyRollup,
+        };
+      }
+
+      if (name === inspectWorkGraphTool.name) {
+        const parsed = workGraphArgs.safeParse(rawArgs);
+        if (!parsed.success)
+          return denied("INVALID_ARGUMENTS", invalidArguments(name, parsed.error));
+        if (!deps.workGraph) {
+          return {
+            sessionId: deps.sessionId,
+            available: false,
+            reason: "WorkGraph telemetry is not configured for this daemon.",
           };
         }
         return sanitize(
-          typeof detail === "object" && detail !== null
-            ? (detail as Record<string, unknown>)
-            : { detail },
+          {
+            sessionId: deps.sessionId,
+            available: true,
+            graph: deps.workGraph.snapshot(deps.sessionId),
+          },
           secrets(),
         );
       }
-      return sanitize(
-        {
-          sessionId: deps.sessionId,
-          agents: deps.subagents.list(deps.sessionId, {
-            includeClosed: parsed.data.includeClosed ?? true,
-            limit: parsed.data.limit ?? 30,
-          }),
-        },
-        secrets(),
-      );
-    }
 
-    if (name === inspectUsageCostTool.name) {
-      const parsed = usageCostArgs.safeParse(rawArgs);
-      if (!parsed.success) return denied("INVALID_ARGUMENTS", invalidArguments(name, parsed.error));
-      if (!deps.usage) {
-        return {
-          sessionId: deps.sessionId,
-          available: false,
-          reason: "Usage and cost telemetry is not configured for this daemon.",
-        };
+      if (name === inspectSessionStateTool.name) {
+        const parsed = sessionStateArgs.safeParse(rawArgs);
+        if (!parsed.success)
+          return denied("INVALID_ARGUMENTS", invalidArguments(name, parsed.error));
+        const state = await deps.getSessionState();
+        const nowMs = deps.now?.() ?? Date.now();
+        const tz = resolvedTimeZone(deps.timeZone);
+        const enrichedState = state.voiceTriggers?.recentEvaluations?.length
+          ? {
+              ...state,
+              voiceTriggers: {
+                ...state.voiceTriggers,
+                recentEvaluations: enrichRecordsWithLocalTime(
+                  state.voiceTriggers.recentEvaluations,
+                  nowMs,
+                  tz,
+                  deps.locale,
+                ).enriched,
+              },
+            }
+          : state;
+        return sanitize(enrichedState, secrets());
       }
-      const month =
-        parsed.data.month ?? new Date(deps.now?.() ?? Date.now()).toISOString().slice(0, 7);
-      const callRollup = deps.usage.callRollup(deps.sessionId);
-      const monthlyRollup = deps.usage.monthlyRollup(month);
-      return {
-        sessionId: deps.sessionId,
-        available: true,
-        callDurationFormatted: formatAnalysisDuration(callRollup.voice.activeSeconds, deps.locale),
-        callCostFormatted: formatAnalysisCost(callRollup.totalCostUsd, deps.locale),
-        monthlyCostFormatted: formatAnalysisCost(monthlyRollup.totalCostUsd, deps.locale),
-        call: callRollup,
-        monthly: monthlyRollup,
-      };
-    }
 
-    if (name === inspectWorkGraphTool.name) {
-      const parsed = workGraphArgs.safeParse(rawArgs);
-      if (!parsed.success) return denied("INVALID_ARGUMENTS", invalidArguments(name, parsed.error));
-      if (!deps.workGraph) {
-        return {
-          sessionId: deps.sessionId,
-          available: false,
-          reason: "WorkGraph telemetry is not configured for this daemon.",
-        };
-      }
-      return sanitize(
-        {
-          sessionId: deps.sessionId,
-          available: true,
-          graph: deps.workGraph.snapshot(deps.sessionId),
-        },
-        secrets(),
-      );
-    }
-
-    if (name === inspectSessionStateTool.name) {
-      const parsed = sessionStateArgs.safeParse(rawArgs);
-      if (!parsed.success) return denied("INVALID_ARGUMENTS", invalidArguments(name, parsed.error));
-      const state = await deps.getSessionState();
-      const nowMs = deps.now?.() ?? Date.now();
-      const tz = resolvedTimeZone(deps.timeZone);
-      const enrichedState = state.voiceTriggers?.recentEvaluations?.length
-        ? {
-            ...state,
-            voiceTriggers: {
-              ...state.voiceTriggers,
-              recentEvaluations: enrichRecordsWithLocalTime(
-                state.voiceTriggers.recentEvaluations,
-                nowMs,
-                tz,
-                deps.locale,
-              ).enriched,
+      if (name === inspectAnalysisPerformanceTool.name) {
+        const parsed = analysisPerformanceArgs.safeParse(rawArgs ?? {});
+        if (!parsed.success)
+          return denied("INVALID_ARGUMENTS", invalidArguments(name, parsed.error));
+        if (!deps.selfDiagnostics) {
+          return {
+            sessionId: deps.sessionId,
+            available: false,
+            totalRecorded: 0,
+            retained: 0,
+            evicted: 0,
+            summary: {
+              count: 0,
+              completedCount: 0,
+              p50Ms: emptyAnalysisSelfStages(),
+              latest: null,
+              latestCompleted: null,
             },
-          }
-        : state;
-      return sanitize(enrichedState, secrets());
-    }
-
-    if (name === inspectAnalysisPerformanceTool.name) {
-      const parsed = analysisPerformanceArgs.safeParse(rawArgs ?? {});
-      if (!parsed.success) return denied("INVALID_ARGUMENTS", invalidArguments(name, parsed.error));
-      if (!deps.selfDiagnostics) {
-        return {
-          sessionId: deps.sessionId,
-          available: false,
-          totalRecorded: 0,
-          retained: 0,
-          evicted: 0,
-          summary: {
-            count: 0,
-            completedCount: 0,
-            p50Ms: emptyAnalysisSelfStages(),
-            latest: null,
-            latestCompleted: null,
-          },
-          queries: [],
-          reason: "Analysis performance self-diagnostics is not configured for this daemon.",
-        };
+            queries: [],
+            reason: "Analysis performance self-diagnostics is not configured for this daemon.",
+          };
+        }
+        return deps.selfDiagnostics.query(deps.sessionId, parsed.data);
       }
-      return deps.selfDiagnostics.query(deps.sessionId, parsed.data);
-    }
 
-    if (name === replayTool.name) {
-      const parsed = replayArgs.safeParse(rawArgs);
-      if (!parsed.success) return denied("INVALID_ARGUMENTS", invalidArguments(name, parsed.error));
-      return replay(parsed.data, call);
-    }
+      if (name === replayTool.name) {
+        const parsed = replayArgs.safeParse(rawArgs);
+        if (!parsed.success)
+          return denied("INVALID_ARGUMENTS", invalidArguments(name, parsed.error));
+        return replay(parsed.data, call);
+      }
 
-    return denied("TOOL_NOT_BOUND", `Tool "${name}" is not bound to this analysis session.`);
+      return denied("TOOL_NOT_BOUND", `Tool "${name}" is not bound to this analysis session.`);
+    },
   };
 
+  if (!deps.onToolTiming) return binding;
   return {
-    tools,
+    tools: binding.tools,
     async invoke(name, rawArgs, call) {
       const startedAt = performance.now();
       try {
-        const result = await invokeCore(name, rawArgs, call);
+        const result = await binding.invoke(name, rawArgs, call);
         const ok = !(
           result &&
           typeof result === "object" &&
