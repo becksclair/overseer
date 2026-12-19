@@ -15,7 +15,17 @@ import {
 } from "node:fs/promises";
 import { isIP } from "node:net";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
+import {
+  basename,
+  delimiter,
+  dirname,
+  isAbsolute,
+  join,
+  posix,
+  relative,
+  resolve,
+  sep,
+} from "node:path";
 import { pipeline } from "node:stream/promises";
 import { z } from "zod";
 import { ContainedDirectory, ContainedFileError } from "./contained-directory.ts";
@@ -129,10 +139,7 @@ const MAX_TOTAL_PACKAGE_BYTES = 16 * 1024 * 1024;
 const MAX_DOWNLOAD_BYTES = 32 * 1024 * 1024;
 const MAX_REDIRECT_HOPS = 5;
 const GITHUB_FETCH_CONCURRENCY = 6;
-const GITHUB_CLI_TOKEN_TTL_MS = 5 * 60_000;
 const PLUGIN_NAME_PATTERN = /^[a-z0-9]+(?:[.-][a-z0-9]+)*$/;
-
-let cachedGhCliToken: { token: string | undefined; expiresAt: number } | undefined;
 
 function isGitHubTokenHost(url: URL): boolean {
   return (
@@ -143,7 +150,35 @@ function isGitHubTokenHost(url: URL): boolean {
   );
 }
 
-async function resolveGitHubToken(
+/** Finder-launched apps get a minimal PATH; include the usual gh install locations. */
+function githubCliEnvironment(): NodeJS.ProcessEnv {
+  const home = process.env.HOME ?? homedir();
+  const extras = [
+    join(home, ".local/bin"),
+    ...(process.platform === "darwin" ? ["/opt/homebrew/bin"] : []),
+    "/usr/local/bin",
+  ];
+  const pathEntries = (process.env.PATH ?? "").split(delimiter).filter(Boolean);
+  for (const extra of extras) {
+    if (!pathEntries.includes(extra)) pathEntries.push(extra);
+  }
+  const env: NodeJS.ProcessEnv = {
+    HOME: home,
+    PATH: pathEntries.join(delimiter),
+    GH_CONFIG_DIR: process.env.GH_CONFIG_DIR,
+    XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
+    XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR,
+    DBUS_SESSION_BUS_ADDRESS: process.env.DBUS_SESSION_BUS_ADDRESS,
+    GH_PROMPT_DISABLED: "1",
+    GH_NO_UPDATE_NOTIFIER: "1",
+  };
+  for (const key of Object.keys(env)) {
+    if (env[key] === undefined) delete env[key];
+  }
+  return env;
+}
+
+export async function resolveGitHubToken(
   explicitToken: string | undefined,
   useAmbientFallbacks: boolean,
 ): Promise<string | undefined> {
@@ -151,16 +186,16 @@ async function resolveGitHubToken(
     const trimmed = explicitToken.trim();
     return trimmed || undefined;
   }
-  const envToken = (process.env.OVERSEER_GITHUB_TOKEN ?? process.env.GITHUB_TOKEN)?.trim();
+  const envToken =
+    process.env.OVERSEER_GITHUB_TOKEN?.trim() ||
+    process.env.GH_TOKEN?.trim() ||
+    process.env.GITHUB_TOKEN?.trim();
   if (envToken) return envToken;
   if (!useAmbientFallbacks) return undefined;
-  const now = Date.now();
-  if (cachedGhCliToken && now < cachedGhCliToken.expiresAt) {
-    return cachedGhCliToken.token;
-  }
   let token: string | undefined;
   try {
-    const proc = Bun.spawn(["gh", "auth", "token"], {
+    const proc = Bun.spawn(["gh", "auth", "token", "--hostname", "github.com"], {
+      env: githubCliEnvironment(),
       stdout: "pipe",
       stderr: "ignore",
     });
@@ -180,7 +215,6 @@ async function resolveGitHubToken(
   } catch {
     token = undefined;
   }
-  cachedGhCliToken = { token, expiresAt: now + GITHUB_CLI_TOKEN_TTL_MS };
   return token;
 }
 
@@ -418,10 +452,10 @@ export async function fetchMarketplaceCatalog(
   options: { fetchFn?: typeof fetch; signal?: AbortSignal; githubToken?: string } = {},
 ): Promise<MarketplaceCatalog> {
   const fetchFn = options.fetchFn ?? fetch;
-  const token = await resolveGitHubToken(options.githubToken, options.fetchFn === undefined);
 
   const github = parseGitHubRepoUrl(marketplaceUrl);
   if (github) {
+    const token = await resolveGitHubToken(options.githubToken, options.fetchFn === undefined);
     const ref = github.ref ?? "main";
     const candidates = [
       `https://raw.githubusercontent.com/${github.owner}/${github.repo}/${encodeURIComponent(ref)}/.agents/plugins/marketplace.json`,
@@ -449,7 +483,8 @@ export async function fetchMarketplaceCatalog(
       return parsed.data;
     }
     throw new PluginMarketplaceError(
-      `Marketplace catalog was not found (HTTP ${lastStatus || 404}).`,
+      `Marketplace catalog was not found (HTTP ${lastStatus || 404}). ` +
+        'If the repository is private, sign in with "gh auth login" or set OVERSEER_GITHUB_TOKEN.',
     );
   }
 
@@ -646,7 +681,10 @@ export async function installFullPluginPackage(
     if (remoteUrl && remoteUrl.protocol === "https:") {
       const fetchFn = options.fetchFn ?? fetch;
       const resolveDns = options.fetchFn === undefined;
-      const token = await resolveGitHubToken(options.githubToken, resolveDns);
+      const token =
+        remoteUrl.hostname === "github.com" || isGitHubTokenHost(remoteUrl)
+          ? await resolveGitHubToken(options.githubToken, resolveDns)
+          : undefined;
       const bytes = await downloadHttpsArchive(
         sourcePathOrUrl,
         fetchFn,

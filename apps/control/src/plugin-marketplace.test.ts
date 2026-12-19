@@ -10,6 +10,7 @@ import {
   installFullPluginPackage,
   isSafeHttpsArchiveUrl,
   parseGitHubRepoUrl,
+  resolveGitHubToken,
   uninstallFullPluginPackage,
 } from "./plugin-marketplace.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
@@ -136,6 +137,40 @@ test("installs full plugin from local directory, skips disallowed files/symlinks
   expect(existsSync(installed.destination)).toBe(false);
   expect(env.grants.get({ plugin: "sample-connector", server: "sample" })).toBeNull();
   expect(env.ledger.plugins.getInstallation("sample-connector")).toBeUndefined();
+});
+
+test("finds gh from a Finder-launched PATH and retries after an unauthenticated lookup", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "overseer-gh-"));
+  const binDir = join(dir, ".local/bin");
+  mkdirSync(binDir, { recursive: true });
+  const counterPath = join(dir, "calls");
+  writeFileSync(
+    join(binDir, "gh"),
+    `#!/bin/sh\ncount=0\n[ -f "${counterPath}" ] && IFS= read -r count < "${counterPath}"\ncount=$((count + 1))\nprintf '%s' "$count" > "${counterPath}"\n[ "$count" -ge 2 ] || exit 1\nprintf '%s' "ghs_test_token"\n`,
+    { mode: 0o755 },
+  );
+  const saved = {
+    HOME: process.env.HOME,
+    PATH: process.env.PATH,
+    OVERSEER_GITHUB_TOKEN: process.env.OVERSEER_GITHUB_TOKEN,
+    GH_TOKEN: process.env.GH_TOKEN,
+    GITHUB_TOKEN: process.env.GITHUB_TOKEN,
+  };
+  process.env.HOME = dir;
+  process.env.PATH = join(dir, "empty-bin");
+  delete process.env.OVERSEER_GITHUB_TOKEN;
+  delete process.env.GH_TOKEN;
+  delete process.env.GITHUB_TOKEN;
+  try {
+    expect(await resolveGitHubToken(undefined, true)).toBeUndefined();
+    expect(await resolveGitHubToken(undefined, true)).toBe("ghs_test_token");
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("installs from .tar.gz archive with top-level wrapper directory and verifies SHA-256", async () => {
