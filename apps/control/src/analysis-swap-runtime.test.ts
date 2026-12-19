@@ -940,7 +940,8 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
     expect(lateDeliveries.length).toBeGreaterThanOrEqual(1);
   });
 
-  test("broadcasts analysis-mode.readout over control WS before readout commentary and wires plain Exit takeaway", async () => {
+  const exits = test.each(["ordinary", "selected", "forget"]);
+  exits("broadcasts analysis-mode.readout before commentary and wires %s exit", async (mode) => {
     const ledger = new Ledger(":memory:");
     ledger.operatorDriver = "t3";
     const operator = new FakeOperator();
@@ -984,6 +985,7 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
       },
     });
 
+    const pinChanges: string[] = [];
     const ephemeralBrain = {
       target: { threadId: "ephemeral-readout" },
       async dispatch(action: { kind: string; commandId: string }) {
@@ -1010,6 +1012,7 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
         request.headers.get("authorization") === "Bearer local-token" ? { kind: "admin" } : false,
       analysisMode: {
         model: OPERATOR_MODEL,
+        onPinsChanged: (id) => pinChanges.push(id),
         brain: {
           createEphemeral: async () => ephemeralBrain as unknown as OperatorContract,
           discard: async () => {},
@@ -1118,6 +1121,16 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
       sessionId,
       connectionEpoch,
     });
+    if (mode !== "ordinary") {
+      expect(
+        runtime.analysisScratchpad!.pin(sessionId, {
+          label: "Blue Lantern",
+          summary: "Probe succeeded",
+          certainty: "confirmed",
+          discardRest: true,
+        }).ok,
+      ).toBe(true);
+    }
 
     expect(
       (
@@ -1126,7 +1139,7 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
           {
             method: "POST",
             headers: authHeaders,
-            body: JSON.stringify({ connectionEpoch, active: false, forget: false }),
+            body: JSON.stringify({ connectionEpoch, active: false, forget: mode === "forget" }),
           },
         )
       ).status,
@@ -1148,8 +1161,34 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
       ).status,
     ).toBe(200);
     const exitPayload = JSON.stringify(createBodies.at(-1)?.session?.input ?? []);
-    expect(exitPayload).toContain("<<<takeaway");
-    expect(exitPayload).toContain("Camera was off, so I saw nothing.");
+    expect(exitPayload.includes("<<<takeaway")).toBe(mode !== "forget");
+    expect(exitPayload.includes("Camera was off, so I saw nothing.")).toBe(mode === "ordinary");
+    expect(exitPayload.includes("[confirmed] Blue Lantern: Probe succeeded")).toBe(
+      mode === "selected",
+    );
+    expect(runtime.analysisScratchpad!.listPins(sessionId)).toEqual([]);
+    expect(runtime.getAnalysisExitTakeaway(sessionId)).toBeUndefined();
+    expect(pinChanges).toEqual(mode === "ordinary" ? [] : [sessionId, sessionId]);
+
+    runtime.recordVoiceTurn({
+      voiceSessionId: sessionId,
+      providerSessionId: `live_rt_readout_${providerSeq}`,
+      role: "assistant",
+      startMs: 300,
+      text: mode === "selected" ? "Blue Lantern passed." : "Hello.",
+    });
+    const reply = ledger
+      .replay(sessionId, 0)
+      .events.findLast((event) => event.type === "AssistantTurnFinal");
+    expect(reply?.ingestionPolicy).toBe(mode === "selected" ? "exclude" : "eligible");
+    runtime.recordVoiceTurn({
+      voiceSessionId: sessionId,
+      providerSessionId: `live_rt_readout_${providerSeq}`,
+      role: "user",
+      startMs: 400,
+      text: "How's the weather?",
+    });
+    expect(ledger.replay(sessionId, 0).events.at(-1)?.ingestionPolicy).toBe("eligible");
   });
 
   test("Neon review regressions (P0 #1, P0 #2, P1 #4): swap failure/retry/restore rollback, media-recovery swapGeneration reset, and screen-only disconnect/compaction/camera->screen sync", async () => {

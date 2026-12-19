@@ -15,6 +15,7 @@ import {
   type AnalysisSelfToolCallTiming,
 } from "./analysis-self-diagnostics.ts";
 import type { SpatialPoseSummary, SpatialTraceRing } from "./analysis-spatial-trace.ts";
+import type { AnalysisScratchpad } from "./analysis-scratchpad.ts";
 import type { AnalysisTurnLedger } from "./analysis-turn-ledger.ts";
 import type { AnalysisContextLedger } from "./analysis-context-ledger.ts";
 import { protectText } from "./diagnostic-note.ts";
@@ -251,6 +252,7 @@ export type AnalysisCompanionToolBridge = {
 };
 
 export type AnalysisToolDeps = {
+  getScratchpad?: () => AnalysisScratchpad | undefined;
   turnLedger?: TurnCausalInspector;
   sessionId: string;
   locale?: VoiceLocale;
@@ -425,7 +427,40 @@ const selectAnalysisTurnTool = {
   validateRawArguments: true as const,
 };
 
+const pinFindingTool = {
+  name: "pin_analysis_finding",
+  description:
+    "Pin one diagnostic finding in RAM for plain exit. discardRest replaces all prior pins and excludes all Q&A. Only on explicit request.",
+  inputSchema: z.strictObject({
+    label: z.string().trim().min(1),
+    summary: z.string().trim().min(1),
+    certainty: z.enum(["confirmed", "uncertain"]).optional(),
+    turnId: z.string().min(1).max(256).optional(),
+    discardRest: z.boolean().optional(),
+  }),
+  validateRawArguments: true as const,
+};
+const summarizeFindingsTool = {
+  name: "summarize_analysis_findings",
+  description: "Read current pins with IDs, grouped by certainty, and recent unpinned exchanges.",
+  inputSchema: z.strictObject({}),
+  validateRawArguments: true as const,
+};
+const discardFindingTool = {
+  name: "discard_analysis_finding",
+  description:
+    "On request, discard exactly one finding by ID, all unpinned exchanges, or everything. The latter two exclude Q&A from plain exit.",
+  inputSchema: z.strictObject({
+    findingId: z.string().min(1).optional(),
+    discardUnpinned: z.boolean().optional(),
+    discardAll: z.boolean().optional(),
+  }),
+  validateRawArguments: true as const,
+};
+const scratchpadTools = [pinFindingTool, summarizeFindingsTool, discardFindingTool];
+
 const analysisToolNames = new Set([
+  ...scratchpadTools.map((tool) => tool.name),
   inspectFlightRecorderTool.name,
   inspectSpatialHistoryTool.name,
   inspectLiveVideoTool.name,
@@ -1781,10 +1816,33 @@ export function createAnalysisToolBinding(deps: AnalysisToolDeps): OperatorToolB
       inspectSessionStateTool,
       ...(deps.turnLedger ? [inspectTurnTool] : []),
       inspectAnalysisPerformanceTool,
+      ...(deps.getScratchpad ? scratchpadTools : []),
       replayTool,
       selectAnalysisTurnTool,
     ],
     async invoke(name, rawArgs, call) {
+      if (scratchpadTools.some((tool) => tool.name === name)) {
+        const activeSecrets = secrets();
+        const pad = deps.getScratchpad?.();
+        if (!pad || call?.signal?.aborted)
+          return denied("ANALYSIS_INACTIVE", "Analysis turn is no longer active.");
+        if (name === pinFindingTool.name) {
+          const parsed = pinFindingTool.inputSchema.safeParse(rawArgs);
+          if (!parsed.success)
+            return denied("INVALID_ARGUMENTS", invalidArguments(name, parsed.error));
+          return pad.pin(deps.sessionId, parsed.data, activeSecrets);
+        }
+        if (name === discardFindingTool.name) {
+          const parsed = discardFindingTool.inputSchema.safeParse(rawArgs);
+          if (!parsed.success)
+            return denied("INVALID_ARGUMENTS", invalidArguments(name, parsed.error));
+          return pad.discard(deps.sessionId, parsed.data);
+        }
+        const parsed = summarizeFindingsTool.inputSchema.safeParse(rawArgs);
+        if (!parsed.success)
+          return denied("INVALID_ARGUMENTS", invalidArguments(name, parsed.error));
+        return sanitize(pad.summarize(deps.sessionId), activeSecrets);
+      }
       if (name === inspectTurnTool.name) {
         const parsed = turnArgs.safeParse(rawArgs);
         if (!parsed.success)

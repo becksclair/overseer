@@ -35,11 +35,10 @@ export function noteBrain({ type, threadId, commandId, ...detail }: BrainDiagnos
         ? { backgroundLength: typeof background === "string" ? background.length : 0 }
         : { background })),
     ...(toolCalls && {
-      toolCalls: toolCalls.map(({ id, name, arguments: args }) => ({
-        id,
-        name,
-        arguments: withoutTypedText(name, args),
-      })),
+      // Analysis arguments can contain entire RAM-only findings.
+      toolCalls: toolCalls.map(({ id, name, arguments: args }) =>
+        isAnalysisThread ? { id, name } : { id, name, arguments: withoutTypedText(name, args) },
+      ),
     }),
   });
 }

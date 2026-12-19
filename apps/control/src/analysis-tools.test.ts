@@ -3,6 +3,7 @@ import { expect, test } from "bun:test";
 import { desktopObservation, type OperatorToolBinding } from "@overseer/operator-contract";
 import { z } from "zod";
 import { AnalysisTurnLedger } from "./analysis-turn-ledger.ts";
+import { AnalysisScratchpad } from "./analysis-scratchpad.ts";
 import { SpatialTraceRing } from "./analysis-spatial-trace.ts";
 import {
   ANALYSIS_BRAIN_SYSTEM_PROMPT,
@@ -267,6 +268,38 @@ test("replay_tool invokes an allowed bound tool and returns a sanitized outcome 
   });
 });
 
+test("scratchpad tools validate arguments, scrub output, and reject aborted mutations", async () => {
+  const pad = new AnalysisScratchpad();
+  pad.resetEpoch(snapshot.sessionId, 1);
+  const binding = createAnalysisToolBinding(
+    depsWith({
+      getScratchpad: () => pad,
+      getSecrets: () => ["sensitive-value"],
+    }),
+  );
+  const input = { label: "camera", summary: "sensitive-value" };
+  expect(
+    await binding.invoke("pin_analysis_finding", { ...input, certainty: "likely" }, call),
+  ).toMatchObject({ ok: false, code: "INVALID_ARGUMENTS" });
+  expect(await binding.invoke("pin_analysis_finding", input, call)).toMatchObject({
+    ok: true,
+    pin: { summary: "[redacted]", certainty: "uncertain" },
+  });
+  expect(
+    await binding.invoke(
+      "discard_analysis_finding",
+      { discardAll: true },
+      { ...call, signal: AbortSignal.abort() },
+    ),
+  ).toMatchObject({ ok: false });
+  const result = await binding.invoke("summarize_analysis_findings", {}, call);
+  expect(result).toMatchObject({
+    confirmed: [],
+    uncertain: [{ label: "camera", summary: "[redacted]" }],
+  });
+  pad.close();
+});
+
 test("replay_tool blocks recursive analysis tools and Hindsight memory writes", async () => {
   let invoked = 0;
   const sessionBinding: OperatorToolBinding = {
@@ -290,6 +323,9 @@ test("replay_tool blocks recursive analysis tools and Hindsight memory writes", 
     "memory_retain",
     "hindsight_retain",
     "hindsight_memory_retain",
+    "pin_analysis_finding",
+    "discard_analysis_finding",
+    "summarize_analysis_findings",
     "inspect_flight_recorder",
     "inspect_spatial_history",
     "inspect_session_state",
