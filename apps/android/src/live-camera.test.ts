@@ -4,19 +4,15 @@ import {
   OWNER_EMBEDDING_VERSION,
   type OwnerEmbedding,
 } from "@overseer/camera-vision";
+import { createMobileOwnerIdentityMatcher } from "./owner-identity-matcher.ts";
 import {
   createLiveCameraControls,
-  createMobileOwnerIdentitySync,
-  decodeOwnerModelBase64,
   type CameraFacing,
   type LiveCameraAvailability,
   type LiveCameraState,
-  type NativeCameraOwnerModelResponse,
-  type NativeCameraOwnerProfileResponse,
   type NativeLiveCamera,
-  type OwnerIdentityInvalidationReason,
+  type NativeIdentityHintEvent,
 } from "./live-camera.ts";
-import { createMobileOwnerIdentityMatcher } from "./owner-identity-matcher.ts";
 
 type StartRequest = {
   sessionId: string;
@@ -58,6 +54,8 @@ function setup(
     switchFacing?: (request: { facing: CameraFacing }) => Promise<LiveCameraState>;
     stop?: (request?: { reason?: string }) => Promise<{ stopped: boolean; traceDir?: string }>;
     defaultFacing?: CameraFacing;
+    loadOwnerProfile?: NativeLiveCamera["loadOwnerProfile"];
+    postIdentityHint?: NativeLiveCamera["postIdentityHint"];
   } = {},
 ) {
   const toggleButton = element();
@@ -79,6 +77,8 @@ function setup(
   let recordTrace = false;
   let onState: ((state: LiveCameraState) => void) | undefined;
   let listenerRemoved = false;
+  let onIdentityHint: ((event: NativeIdentityHintEvent) => void) | undefined;
+  let identityListenerRemoved = false;
   let startImpl =
     overrides.start ??
     (async (request: StartRequest): Promise<LiveCameraState> => ({
@@ -112,11 +112,15 @@ function setup(
       stops.push(request?.reason);
       return stopImpl(request);
     },
+    loadOwnerProfile: overrides.loadOwnerProfile ?? (async () => ({ profile: null })),
+    postIdentityHint: overrides.postIdentityHint ?? (async () => ({ accepted: false })),
     async addListener(event, listener) {
+      if (event === "identityHint") onIdentityHint = listener as typeof onIdentityHint;
       if (event === "state") onState = listener as (state: LiveCameraState) => void;
       return {
         async remove() {
-          listenerRemoved = true;
+          if (event === "state") listenerRemoved = true;
+          else identityListenerRemoved = true;
         },
       };
     },
@@ -155,6 +159,8 @@ function setup(
       return availabilityCalls;
     },
     listenerRemoved: () => listenerRemoved,
+    identityListenerRemoved: () => identityListenerRemoved,
+    emitIdentityHint: (event: NativeIdentityHintEvent) => onIdentityHint?.(event),
     setCanCapture(value: boolean) {
       canCapture = value;
     },
@@ -444,108 +450,89 @@ test("treats UNIMPLEMENTED plugin errors silently as unavailable", async () => {
   expect(errors).toEqual([]);
 });
 
-test("forwards multi-face identityHint events only when faceCount >= 2 and posts identity hints", async () => {
-  const toggleButton = element();
-  const indicator = element();
-  const facingLabel = element();
-  const flipButton = element();
-  const stopButton = element();
-  const starts: StartRequest[] = [];
-  const receivedHints: unknown[] = [];
-  const postedHints: unknown[] = [];
-  let onIdentityHint: ((hint: unknown) => void) | undefined;
-  let identityListenerRemoved = false;
-
-  const native: NativeLiveCamera = {
-    availability: async () => ({ available: true }),
-    start: async (request) => {
-      starts.push(request);
-      return { active: true, cameraId: "cam-11111111", facing: request.facing };
+test("matches only the active camera and call, suppresses unknown solos and strips private fields", async () => {
+  const loads: string[] = [];
+  const posts: unknown[] = [];
+  const cameraId = "cam-1";
+  const { controls, toggleButton, emitIdentityHint, identityListenerRemoved, setSession } = setup({
+    start: async ({ facing }) => ({ active: true, cameraId, facing }),
+    loadOwnerProfile: async (request) => {
+      loads.push(request.cameraId);
+      return { profile: null };
     },
-    switchFacing: async (request) => ({
-      active: true,
-      cameraId: "cam-11111111",
-      facing: request.facing,
-    }),
-    stop: async () => ({ stopped: true }),
     postIdentityHint: async (payload) => {
-      postedHints.push(payload);
+      posts.push(payload);
       return { accepted: true };
     },
-    addListener: (async (event: string, listener: (value: unknown) => void) => {
-      if (event === "identityHint") onIdentityHint = listener;
-      return {
-        async remove() {
-          if (event === "identityHint") identityListenerRemoved = true;
-        },
-      };
-    }) as NativeLiveCamera["addListener"],
-  };
-
-  const controls = createLiveCameraControls(
-    {
-      toggleButton: toggleButton as unknown as HTMLButtonElement,
-      indicator: indicator as unknown as HTMLElement,
-      facingLabel: facingLabel as unknown as HTMLElement,
-      flipButton: flipButton as unknown as HTMLButtonElement,
-      stopButton: stopButton as unknown as HTMLButtonElement,
-      defaultFacing: "user",
-      activeSession: () => ({ sessionId: "sess-1", connectionEpoch: 2 }),
-      canCapture: () => true,
-      onIdentityHint: (hint) => receivedHints.push(hint),
-      onError: () => {},
-    },
-    native,
-  );
-
-  await tick();
+  });
+  const event = { cameraId, faceCount: 1, atMs: 100, cropsRgb112: ["private"] };
   await controls.syncAvailability();
-
+  emitIdentityHint(event);
   await click(toggleButton);
-  expect(starts).toEqual([
-    {
-      sessionId: "sess-1",
-      connectionEpoch: 2,
-      facing: "user",
-      recordTrace: false,
-    },
-  ]);
+  emitIdentityHint({ ...event, cameraId: "stale" });
+  emitIdentityHint({ ...event, cameraId: "" });
+  emitIdentityHint({ ...event, faceCount: 0 });
+  await tick();
+  expect(loads).toEqual([]);
 
-  // 0 or 1 faces stay completely idle
-  onIdentityHint?.({ cameraId: "cam-11111111", faceCount: 0, boxes: [], atMs: 50 });
-  onIdentityHint?.({ cameraId: "cam-11111111", faceCount: 1, atMs: 100 });
-  expect(receivedHints).toHaveLength(0);
-  expect(await controls.postIdentityHint("cam-11111111", { faceCount: 0, atMs: 50 })).toEqual({
-    accepted: false,
-  });
-  expect(await controls.postIdentityHint("cam-11111111", { faceCount: 1, atMs: 100 })).toEqual({
-    accepted: false,
-  });
-  expect(postedHints).toHaveLength(0);
+  emitIdentityHint(event);
+  await tick();
+  expect(loads).toEqual([cameraId]);
+  expect(posts).toEqual([]);
+  const group = { ...event, faceCount: 2, atMs: 600, cropsRgb112: ["private", "other"] };
+  emitIdentityHint(group);
+  await tick();
+  expect(loads).toEqual([cameraId]);
+  expect(posts).toEqual([{ cameraId, hint: { faceCount: 2, atMs: 600 } }]);
 
-  // 2+ faces (including iOS OwnerFaceCounter events with `boxes`) forward cleanly
-  onIdentityHint?.({
-    cameraId: "cam-11111111",
-    faceCount: 2,
-    boxes: [
-      { x: 0.1, y: 0.2, width: 0.2, height: 0.25 },
-      { x: 0.6, y: 0.2, width: 0.18, height: 0.22 },
-    ],
-    atMs: 200,
-  });
-  expect(receivedHints).toHaveLength(1);
-
-  const hintRes = await controls.postIdentityHint("cam-11111111", {
-    faceCount: 2,
-    ownerFaceIndex: 0,
-    atMs: 200,
-  });
-  expect(hintRes).toEqual({ accepted: true });
-  expect(postedHints).toHaveLength(1);
-
+  await controls.stop();
+  emitIdentityHint(group);
+  await click(toggleButton);
+  setSession({ sessionId: "call-1", connectionEpoch: 5 });
+  emitIdentityHint(group);
+  await tick();
+  expect(loads).toEqual([cameraId]);
+  expect(posts).toHaveLength(1);
   controls.dispose();
   await tick();
-  expect(identityListenerRemoved).toBe(true);
+  expect(identityListenerRemoved()).toBe(true);
+});
+
+test("discards a late profile after camera stop and reloads for the next camera", async () => {
+  let starts = 0;
+  let resolve!: (value: { profile: null }) => void;
+  const loads: string[] = [];
+  const posts: unknown[] = [];
+  const { controls, toggleButton, emitIdentityHint } = setup({
+    start: async ({ facing }) => ({ active: true, cameraId: String(++starts), facing }),
+    loadOwnerProfile: ({ cameraId }) => {
+      loads.push(cameraId);
+      return new Promise((done) => {
+        resolve = done;
+      });
+    },
+    postIdentityHint: async (payload) => {
+      posts.push(payload);
+      return { accepted: true };
+    },
+  });
+  const group = { faceCount: 2, atMs: 200, cropsRgb112: ["private", "other"] };
+  await controls.syncAvailability();
+  await click(toggleButton);
+  emitIdentityHint({ ...group, cameraId: "1" });
+  await controls.onForegroundLost();
+  resolve({ profile: null });
+  await tick();
+  expect(posts).toEqual([]);
+
+  await click(toggleButton);
+  emitIdentityHint({ ...group, cameraId: "1" });
+  emitIdentityHint({ ...group, cameraId: "2" });
+  resolve({ profile: null });
+  await tick();
+  expect(loads).toEqual(["1", "2"]);
+  expect(posts).toEqual([{ cameraId: "2", hint: { faceCount: 2, atMs: 200 } }]);
+  controls.dispose();
 });
 
 function makeOwnerProfile(seed: number): OwnerEmbedding {
@@ -559,156 +546,46 @@ function makeOwnerProfile(seed: number): OwnerEmbedding {
   };
 }
 
-test("createMobileOwnerIdentitySync handles enrolled, unenrolled, revision change, 304 model ETag, 404, and 401/403 invalidation", async () => {
-  const profileRev1 = makeOwnerProfile(0);
-  const profileRev2 = makeOwnerProfile(1);
-  let profileResponse: NativeCameraOwnerProfileResponse = {
-    status: 200,
-    enrolled: true,
-    profile: profileRev1,
-    revision: "sha256-rev-1",
-  };
-  const modelBytes = new Uint8Array([0x08, 0x07, 0x12, 0x05, 0x53, 0x46, 0x61, 0x63, 0x65]);
-  const modelBase64 = Buffer.from(modelBytes).toString("base64");
-  const modelRequestEtags: Array<string | undefined> = [];
-  let modelHandler = async (options?: {
-    etag?: string;
-  }): Promise<NativeCameraOwnerModelResponse> => {
-    modelRequestEtags.push(options?.etag);
-    if (options?.etag === '"etag-sface-1"') {
-      return {
-        status: 304,
-        notModified: true,
-        etag: '"etag-sface-1"',
-        modelName: "face_recognition_sface_2021dec.onnx",
-      };
-    }
-    return {
-      status: 200,
-      available: true,
-      base64: modelBase64,
-      etag: '"etag-sface-1"',
-      modelName: "face_recognition_sface_2021dec.onnx",
-    };
-  };
-
-  const invalidations: OwnerIdentityInvalidationReason[] = [];
-  let profileError: Error | undefined;
-  const sync = createMobileOwnerIdentitySync({
-    native: {
-      async getCameraOwnerProfile() {
-        if (profileError) throw profileError;
-        return profileResponse;
-      },
-      async getCameraOwnerModel(options) {
-        return modelHandler(options);
-      },
-    },
-    onInvalidated: (reason) => invalidations.push(reason),
-  });
-
-  const loaded1 = await sync.refreshOwnerProfile();
-  expect(loaded1).toEqual(profileRev1);
-  expect(sync.currentRevision()).toBe("sha256-rev-1");
-  expect(invalidations).toEqual([]);
-
-  const assets1 = await sync.loadEmbedderModel();
-  expect(assets1?.embedderModelName).toBe("face_recognition_sface_2021dec.onnx");
-  expect(Array.from(assets1!.embedderBytes!)).toEqual(Array.from(modelBytes));
-  expect(sync.hasCachedModel()).toBe(true);
-  expect(modelRequestEtags).toEqual([undefined]);
-
-  const assets2 = await sync.loadEmbedderModel();
-  expect(Array.from(assets2!.embedderBytes!)).toEqual(Array.from(modelBytes));
-  expect(modelRequestEtags).toEqual([undefined, '"etag-sface-1"']);
-
-  profileResponse = {
-    status: 200,
-    enrolled: true,
-    profile: profileRev2,
-    revision: "sha256-rev-2",
-  };
-  const loaded2 = await sync.refreshOwnerProfile();
-  expect(loaded2).toEqual(profileRev2);
-  expect(sync.currentRevision()).toBe("sha256-rev-2");
-  expect(invalidations).toEqual(["revision_changed"]);
-
-  profileResponse = {
-    status: 200,
-    enrolled: false,
-    profile: null,
-    revision: null,
-  };
-  const loadedCleared = await sync.refreshOwnerProfile();
-  expect(loadedCleared).toBeNull();
-  expect(sync.currentRevision()).toBeNull();
-  expect(invalidations).toEqual(["revision_changed", "unenrolled"]);
-
-  profileResponse = {
-    status: 403,
-    enrolled: false,
-    profile: null,
-    revision: null,
-    revoked: true,
-  };
-  expect(await sync.refreshOwnerProfile()).toBeNull();
-  expect(sync.hasCachedModel()).toBe(false);
-  expect(sync.currentRevision()).toBeNull();
-  expect(invalidations).toEqual(["revision_changed", "unenrolled", "unauthorized"]);
-
-  modelHandler = async () => ({
-    status: 404,
-    available: false,
-    reason: "owner_model_missing",
-  });
-  expect(await sync.loadEmbedderModel()).toBeNull();
-  expect(sync.hasCachedModel()).toBe(false);
-
-  profileError = Object.assign(new Error("Unauthorized"), { code: "HTTP_401" });
-  expect(await sync.refreshOwnerProfile()).toBeNull();
-  expect(invalidations).toEqual(["revision_changed", "unenrolled", "unauthorized", "unauthorized"]);
-
-  expect(decodeOwnerModelBase64("")).toBeNull();
-  expect(decodeOwnerModelBase64(undefined)).toBeNull();
-});
-
-test("missed opt-out pushes cannot extend biometric consent across a timeout or camera restart", async () => {
-  let now = 0;
-  let failure: Error | undefined;
-  let profile = makeOwnerProfile(0);
-  const sync = createMobileOwnerIdentitySync({
-    now: () => now,
-    native: {
-      async getCameraOwnerProfile() {
-        if (failure) throw failure;
-        return { status: 200, enrolled: true, profile, revision: "current" };
-      },
+test("sharing changes discard a pending profile and reload on the next frame without restarting the camera", async () => {
+  const stale = Promise.withResolvers<{ profile: OwnerEmbedding; revision: string }>();
+  let loads = 0;
+  const posts: unknown[] = [];
+  const cameraId = "active-camera";
+  const { controls, toggleButton, emitIdentityHint, starts, stops } = setup({
+    start: async ({ facing }) => ({ active: true, cameraId, facing }),
+    loadOwnerProfile: async () =>
+      ++loads === 1 ? stale.promise : { profile: makeOwnerProfile(0) },
+    postIdentityHint: async (payload) => {
+      posts.push(payload);
+      return { accepted: true };
     },
   });
-  expect(await sync.loadOwnerProfile()).toEqual(profile);
-  now += 31_000;
-  failure = new Error("network timeout");
-  expect(await sync.loadOwnerProfile()).toBeNull();
-  now += 600_000;
-  expect(await sync.loadOwnerProfile()).toBeNull();
-  failure = undefined;
-  now += 31_000;
-  profile = makeOwnerProfile(1);
-  expect(await sync.loadOwnerProfile()).toEqual(profile);
-  sync.invalidateProfile();
-  failure = Object.assign(new Error("unavailable"), { code: "HTTP_503" });
-  expect(await sync.loadOwnerProfile()).toBeNull();
-  failure = undefined;
-  now += 31_000;
-  profile = makeOwnerProfile(2);
-  expect(await sync.loadOwnerProfile()).toEqual(profile);
+  const group = { cameraId, faceCount: 2, atMs: 200, cropsRgb112: ["private", "other"] };
+  await controls.syncAvailability();
+  controls.invalidateOwnerProfile();
+  expect(starts).toHaveLength(0);
+  await click(toggleButton);
+  emitIdentityHint(group);
+  controls.invalidateOwnerProfile();
+  stale.resolve({ profile: makeOwnerProfile(0), revision: "revoked" });
+  await tick();
+  expect(posts).toEqual([]);
+
+  // A legacy profile without a sharing revision cannot authorize owner matching.
+  emitIdentityHint(group);
+  await tick();
+  expect(loads).toBe(2);
+  expect(posts).toEqual([{ cameraId, hint: { faceCount: 2, atMs: 200 } }]);
+  expect(starts).toHaveLength(1);
+  expect(stops).toHaveLength(0);
+  controls.dispose();
 });
 
 for (const stage of ["model", "inference", "last-crop"]) {
   for (const { refresh, scenario = "", elapsedMs = 31_000, wallMs = 31_000 } of [
     { refresh: "opt-out" },
     { refresh: "opt-out", scenario: " after clock rollback", wallMs: 31_000 - 3_600_000 },
-    { refresh: "opt-out", scenario: " after small clock correction", wallMs: 29_000 },
+    { refresh: "opt-out", scenario: " after small clock correction", wallMs: 14_000 },
     { refresh: "opt-out", scenario: " after sleep", elapsedMs: 0 },
     { refresh: "offline" },
     { refresh: "revision" },
@@ -724,28 +601,17 @@ for (const stage of ["model", "inference", "last-crop"]) {
         await resume.promise;
       };
       const profile = makeOwnerProfile(0);
-      const sync = createMobileOwnerIdentitySync({
-        native: {
-          async getCameraOwnerProfile() {
-            requests++;
-            if (requests > 1 && refresh === "offline") throw new Error("timeout");
-            if (requests > 1 && refresh === "opt-out") {
-              return { status: 200, enrolled: false, profile: null, revision: null };
-            }
-            return {
-              status: 200,
-              enrolled: true,
-              profile,
-              revision: requests > 1 && refresh === "revision" ? "new" : "original",
-            };
-          },
-        },
-      });
       const sent: unknown[] = [];
+      let revision: string | null = null;
       const matcher = createMobileOwnerIdentityMatcher({
-        profileFreshnessMs: 0,
-        loadOwnerProfile: sync.loadOwnerProfile,
-        currentRevision: sync.currentRevision,
+        async loadOwnerProfile() {
+          requests++;
+          if (requests > 1 && refresh === "offline") throw new Error("timeout");
+          if (requests > 1 && refresh === "opt-out") return null;
+          revision = requests > 1 && refresh === "revision" ? "new" : "original";
+          return profile;
+        },
+        currentRevision: () => revision,
         createEmbedder: async () => {
           return {
             async ready() {
@@ -800,113 +666,13 @@ for (const stage of ["model", "inference", "last-crop"]) {
   }
 }
 
-test("mobile owner identity matcher + sync stays idle on 0-1 faces and matches 2+ faces with stripped crops", async () => {
-  let profileCalls = 0;
-  let modelCalls = 0;
-  const ownerProfile = makeOwnerProfile(0);
-  let now = 10_000;
-  const sync = createMobileOwnerIdentitySync({
-    now: () => now,
-    native: {
-      async getCameraOwnerProfile() {
-        profileCalls += 1;
-        if (profileCalls === 2) throw new Error("timeout");
-        return {
-          status: 200,
-          enrolled: true,
-          profile: ownerProfile,
-          revision: "sha256-match-1",
-        };
-      },
-      async getCameraOwnerModel() {
-        modelCalls += 1;
-        return {
-          status: 200,
-          available: true,
-          base64: Buffer.from([1, 2, 3, 4]).toString("base64"),
-          etag: '"etag-1"',
-          modelName: "face_recognition_sface_2021dec.onnx",
-        };
-      },
-    },
-  });
-
-  const sentHints: Array<{ cameraId: string; hint: Record<string, unknown> }> = [];
-  const matcher = createMobileOwnerIdentityMatcher({
-    profileFreshnessMs: 0,
-    loadOwnerProfile: () => sync.loadOwnerProfile(),
-    loadEmbedderModel: () => sync.loadEmbedderModel(),
-    createEmbedder: async () => ({
-      model: "face_recognition_sface_2021dec.onnx",
-      normalize: "raw",
-      async embed(tensor) {
-        const r = Math.round(tensor[0] ?? 0);
-        const vec = Array.from({ length: 128 }, () => 0);
-        vec[r === 10 ? 0 : 5] = 1;
-        return vec;
-      },
-    }),
-    sendIdentityHint: async ({ cameraId, hint }) => {
-      sentHints.push({ cameraId, hint: hint as unknown as Record<string, unknown> });
-      return { accepted: true };
-    },
-    now: () => now,
-  });
-
-  expect(await matcher.handleEvent({ cameraId: "cam-1", faceCount: 0, atMs: 100 })).toBeNull();
-  expect(await matcher.handleEvent({ cameraId: "cam-1", faceCount: 1, atMs: 200 })).toBeNull();
-  expect(profileCalls).toBe(0);
-  expect(modelCalls).toBe(0);
-  expect(sentHints).toHaveLength(0);
-
-  const strangerCrop = new Uint8Array(FACE_CROP_RGB_BYTES).fill(200);
-  const ownerCrop = new Uint8Array(FACE_CROP_RGB_BYTES).fill(10);
-  const frame = {
-    cameraId: "cam-1",
-    faceCount: 2,
-    boxes: [
-      { xMin: 0.05, yMin: 0.1, xMax: 0.3, yMax: 0.45 },
-      { xMin: 0.6, yMin: 0.12, xMax: 0.85, yMax: 0.5 },
-    ],
-    cropsRgb112: [
-      Buffer.from(strangerCrop).toString("base64"),
-      Buffer.from(ownerCrop).toString("base64"),
-    ],
-    atMs: 500,
-  };
-  const emitted = await matcher.handleEvent(frame);
-  expect(profileCalls).toBe(1);
-  expect(modelCalls).toBe(1);
-  expect(emitted).toEqual({
-    faceCount: 2,
-    ownerFaceIndex: 1,
-    ownerBox: { xMin: 0.6, yMin: 0.12, xMax: 0.85, yMax: 0.5 },
-    atMs: 500,
-  });
-  expect(sentHints).toHaveLength(1);
-  expect(sentHints[0]!.hint).not.toHaveProperty("cropsRgb112");
-  expect(sentHints[0]!.hint).not.toHaveProperty("boxes");
-
-  now += 29_000;
-  await matcher.handleEvent({ ...frame, atMs: now });
-  expect(profileCalls).toBe(1);
-  now += 2_000;
-  expect(await matcher.handleEvent({ ...frame, atMs: now })).toEqual({ faceCount: 2, atMs: now });
-  now += 31_000;
-  expect((await matcher.handleEvent({ ...frame, atMs: now }))?.ownerFaceIndex).toBe(1);
-  await matcher.dispose();
-});
-
 test("main.ts wires Wave 2D-Native videoEnabled, live video stats publisher, prewarm producer, and owner identity matcher", async () => {
   const main = await Bun.file(new URL("./main.ts", import.meta.url)).text();
   expect(main).toContain("createMobileLiveVideoStatsPublisher");
   expect(main).toContain("schedulePrewarmOpenAiMedia");
   expect(main).toContain("videoEnabled: true");
-  expect(main).toContain("createMobileOwnerIdentitySync");
-  expect(main).toContain("createMobileOwnerIdentityMatcher");
-  expect(main).not.toContain("ownerIdentitySync.refreshOwnerProfile()");
-  expect(main).toContain("ownerIdentitySync.invalidateProfile()");
-  expect(main).toContain('ownerIdentitySync.clearAll("unauthorized")');
+  expect(main).toContain('message.type === "camera.owner_profile.changed"');
+  expect(main).toContain("liveCamera.invalidateOwnerProfile()");
   expect(main).toContain("liveVideoStatsPublisher.onCallEnded");
   expect(main).toContain("candidate.rebindActiveHooks");
 });

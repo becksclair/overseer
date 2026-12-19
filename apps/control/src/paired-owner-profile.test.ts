@@ -11,8 +11,8 @@ test("only a paired device in a live owner camera call gets the opted-in profile
   const profile = {
     version: 1,
     model: "face_recognition_sface_2021dec.onnx",
-    dims: 2,
-    vector: [1, 0],
+    dims: 128,
+    vector: [1, ...Array(127).fill(0)],
     enrolledAt: new Date().toISOString(),
   };
   const enroll = (pairedRevision?: string) =>
@@ -35,7 +35,9 @@ test("only a paired device in a live owner camera call gets the opted-in profile
     sessionTrustTier: () => (owner ? "owner" : "external_phone"),
     canStartCamera: () => voice,
     camera: {
-      isOn: (_, epoch) => cameraOn && epoch === 1,
+      isOn: () => cameraOn,
+      isActiveCamera: (sessionId, cameraId, epoch) =>
+        cameraOn && sessionId === "mobile-owner" && cameraId === "mobile-camera" && epoch === 1,
       frame: () => true,
       stop() {},
       closeConnection() {},
@@ -43,10 +45,18 @@ test("only a paired device in a live owner camera call gets the opted-in profile
     },
   });
   const get = (resource = "profile", token = "phone", etag?: string) =>
-    fetch(`http://127.0.0.1:${service.port}/v1/camera/owner-${resource}`, {
-      method: resource.endsWith("changed") ? "POST" : "GET",
-      headers: { Authorization: `Bearer ${token}`, ...(etag ? { "If-None-Match": etag } : {}) },
-    });
+    fetch(
+      `http://127.0.0.1:${service.port}/v1/${resource.endsWith("changed") ? "" : "sessions/mobile-owner/"}camera/owner-${resource}`,
+      {
+        method: resource.endsWith("changed") ? "POST" : "GET",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "x-connection-epoch": "1",
+          "x-camera-id": "mobile-camera",
+          ...(etag ? { "If-None-Match": etag } : {}),
+        },
+      },
+    );
   let socket: WebSocket | undefined;
   try {
     await enroll();
@@ -73,8 +83,12 @@ test("only a paired device in a live owner camera call gets the opted-in profile
       }),
     );
     await ready.promise;
-    expect((await get()).status).toBe(403);
+    expect((await get()).status).toBe(409);
     cameraOn = true;
+    const unscoped = await fetch(`http://127.0.0.1:${service.port}/v1/camera/owner-profile`, {
+      headers: { Authorization: "Bearer phone" },
+    });
+    expect(unscoped.status).toBe(404);
     const empty = { enrolled: false, profile: null, revision: null };
     expect(await (await get()).json()).toEqual(empty);
     expect((await get("model")).status).toBe(403);
@@ -117,7 +131,7 @@ test("only a paired device in a live owner camera call gets the opted-in profile
       body: JSON.stringify({ expectedRevision: 1, camera_enabled: false }),
     });
     expect(disabled.ok).toBeTrue();
-    expect((await get()).status).toBe(403);
+    expect((await get()).status).toBe(404);
   } finally {
     socket?.close();
     await service.close();

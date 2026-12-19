@@ -1,5 +1,7 @@
 import {
   buildOwnerIdentityHint,
+  IDENTITY_HINT_COOLDOWN_MS,
+  IDENTITY_HINT_MIN_INTERVAL_MS,
   computeVisualSignature,
   createChangeFilter,
   createChatVision,
@@ -56,10 +58,6 @@ const POSE_TRACE_EVERY_MS = 1_000;
 const DEFAULT_VIDEO_METER_FLUSH_MS = 10_000;
 /** Staleness window after which outbound WebRTC RTP without counter progress is treated as stalled. */
 const DEFAULT_OUTBOUND_STALE_MS = 15_000;
-/** Minimum interval before repeating an identical multi-face owner identity hint. */
-const IDENTITY_HINT_COOLDOWN_MS = 15_000;
-/** Minimum interval between any two delivered multi-face owner identity hints per session. */
-const IDENTITY_HINT_MIN_INTERVAL_MS = 2_000;
 /** Maximum frames sent on an on-demand lookback / fine-OCR query. */
 const MAX_EXAMINE_FRAMES = 8;
 /** Internal leg map key while a providerSessionId has not yet been bound. */
@@ -1578,8 +1576,7 @@ export class CameraSessions {
   }
 
   /**
-   * Minimal multi-face owner-identity hint delivery.
-   * Strictly idle for 0 or 1 faces (`buildOwnerIdentityHint` returns null).
+   * Deliver a solo owner match or a multi-face identity hint.
    * Enforces active-camera fencing when `fence` is supplied, a minimum inter-hint interval
    * across alternating keys, and identical-key cooldown deduplication.
    */

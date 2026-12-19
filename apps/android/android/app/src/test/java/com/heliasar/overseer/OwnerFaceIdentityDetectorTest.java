@@ -55,38 +55,48 @@ public final class OwnerFaceIdentityDetectorTest {
     }
 
     @Test
-    public void zeroAndOneFaceStayCompletelyIdle() {
+    public void noValidFaceStaysIdle() {
         byte[] nv21 = makeSolidNv21(160, 120, 180, 128, 128);
-        assertNull(
-            OwnerFaceIdentityDetector.evaluateAndAlignNv21(
-                Collections.emptyList(), nv21, 160, 120, 0, 100L
-            )
+        assertNull(OwnerFaceIdentityDetector.evaluateAndAlignNv21(
+            Collections.emptyList(), nv21, 160, 120, 0, 100L
+        ));
+        var offScreen = new OwnerFaceIdentityDetector.DetectedFaceInput(
+            -50, 10, -10, 60, null, null, null, null, null
         );
+        var zeroArea = new OwnerFaceIdentityDetector.DetectedFaceInput(
+            40, 40, 40, 80, null, null, null, null, null
+        );
+        assertNull(OwnerFaceIdentityDetector.evaluateAndAlignNv21(
+            List.of(offScreen, zeroArea), nv21, 160, 120, 0, 250L
+        ));
+    }
 
-        OwnerFaceIdentityDetector.DetectedFaceInput oneFace =
-            new OwnerFaceIdentityDetector.DetectedFaceInput(
-                20, 20, 80, 90, null, null, null, null, null
-            );
-        assertNull(
-            OwnerFaceIdentityDetector.evaluateAndAlignNv21(
-                List.of(oneFace), nv21, 160, 120, 0, 200L
-            )
+    @Test
+    public void soloFaceEmitsUprightBoxAndAlignedRgbCropAfter270DegreeRotation() throws Exception {
+        byte[] nv21 = makeTwoRegionNv21(320, 240, 150, 40);
+        for (int i = 320 * 240; i < nv21.length; i += 2) nv21[i] = (byte) 168;
+        var face = new OwnerFaceIdentityDetector.DetectedFaceInput(
+            60, 180, 180, 300, null, null, null, null, null
         );
-
-        // One valid face + one degenerate/off-screen face still stays idle (< 2 valid faces).
-        OwnerFaceIdentityDetector.DetectedFaceInput offScreen =
-            new OwnerFaceIdentityDetector.DetectedFaceInput(
-                -50, 10, -10, 60, null, null, null, null, null
-            );
-        OwnerFaceIdentityDetector.DetectedFaceInput zeroArea =
-            new OwnerFaceIdentityDetector.DetectedFaceInput(
-                40, 40, 40, 80, null, null, null, null, null
-            );
-        assertNull(
-            OwnerFaceIdentityDetector.evaluateAndAlignNv21(
-                List.of(oneFace, offScreen, zeroArea), nv21, 160, 120, 0, 250L
-            )
+        var result = OwnerFaceIdentityDetector.evaluateAndAlignNv21(
+            List.of(face), nv21, 320, 240, 270, 200L
         );
+        assertNotNull(result);
+        JSONObject event = result.toJsonObject("solo-camera");
+        assertEquals("solo-camera", event.getString("cameraId"));
+        assertEquals(1, event.getInt("faceCount"));
+        assertEquals(200L, event.getLong("atMs"));
+        assertEquals(1, event.getJSONArray("boxes").length());
+        JSONObject box = event.getJSONArray("boxes").getJSONObject(0);
+        assertEquals(0.25, box.getDouble("xMin"), 1e-4);
+        assertEquals(0.5625, box.getDouble("yMin"), 1e-4);
+        assertEquals(1, event.getJSONArray("cropsRgb112").length());
+        byte[] crop = Base64.getDecoder().decode(event.getJSONArray("cropsRgb112").getString(0));
+        assertEquals(112 * 112 * 3, crop.length);
+        int center = (56 * 112 + 56) * 3;
+        assertEquals(206, crop[center] & 0xFF);
+        assertEquals(121, crop[center + 1] & 0xFF);
+        assertEquals(150, crop[center + 2] & 0xFF);
     }
 
     @Test
@@ -437,10 +447,28 @@ public final class OwnerFaceIdentityDetectorTest {
     }
 
     @Test
+    public void soloWireRequiresAnExplicitMatchWhileGroupsCanRemainUnknown() throws Exception {
+        JSONObject hint = new JSONObject().put("faceCount", 1).put("atMs", 100)
+            .put("cropsRgb112", new JSONArray().put("private"));
+        assertNull(LiveCameraPlugin.sanitizeIdentityHintWirePayload(hint));
+        for (Object invalid : List.of(JSONObject.NULL, -1, 1, 0.1, "0", false)) {
+            assertNull(LiveCameraPlugin.sanitizeIdentityHintWirePayload(hint.put("ownerFaceIndex", invalid)));
+        }
+        JSONObject solo = LiveCameraPlugin.sanitizeIdentityHintWirePayload(hint.put("ownerFaceIndex", 0));
+        assertEquals(1, solo.getInt("faceCount"));
+        assertEquals(0, solo.getInt("ownerFaceIndex"));
+        assertFalse(solo.has("cropsRgb112"));
+
+        hint.remove("ownerFaceIndex");
+        JSONObject group = LiveCameraPlugin.sanitizeIdentityHintWirePayload(hint.put("faceCount", 2));
+        assertEquals(2, group.getInt("faceCount"));
+        assertFalse(group.has("ownerFaceIndex"));
+    }
+
+    @Test
     public void liveCameraPluginWireSanitizerCapsFaceCountStripsPrivateKeysAndIsolatesBadOwnerBox() throws Exception {
-        // Rejects faceCount < 2 or > 32 or negative atMs.
         assertNull(LiveCameraPlugin.sanitizeIdentityHintWirePayload(
-            new JSONObject().put("faceCount", 1).put("atMs", 100)
+            new JSONObject().put("faceCount", 0).put("atMs", 100).put("ownerFaceIndex", 0)
         ));
         assertNull(LiveCameraPlugin.sanitizeIdentityHintWirePayload(
             new JSONObject().put("faceCount", 33).put("atMs", 100)

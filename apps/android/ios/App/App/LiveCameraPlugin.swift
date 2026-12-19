@@ -13,7 +13,7 @@ final class LiveCameraPlugin: CAPPlugin, CAPBridgedPlugin {
   let identifier = "LiveCameraPlugin"
   let jsName = "LiveCamera"
   let pluginMethods = methods([
-    "availability", "start", "switchFacing", "stop", "postIdentityHint",
+    "availability", "start", "switchFacing", "stop", "loadOwnerProfile", "postIdentityHint",
   ])
 
   weak var audio: CallAudio?
@@ -302,6 +302,34 @@ final class LiveCameraPlugin: CAPPlugin, CAPBridgedPlugin {
     }
   }
 
+  @objc func loadOwnerProfile(_ call: CAPPluginCall) {
+    Task { @MainActor [weak self] in
+      guard let self, let session = self.activeSession,
+        session.cameraId == call.getString("cameraId")
+      else {
+        call.resolve(["profile": NSNull()])
+        return
+      }
+      let data = await session.loadOwnerProfile()
+      guard self.activeSession === session else {
+        call.resolve(["profile": NSNull()])
+        return
+      }
+      guard let data, data.count <= 256 * 1024,
+        let response = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+        let profile = response["profile"], profile is NSNull || profile is [String: Any]
+      else {
+        call.reject("Owner profile unavailable", "UNAVAILABLE")
+        return
+      }
+      guard let revision = response["revision"] as? String, !revision.isEmpty, !(profile is NSNull) else {
+        call.resolve(["profile": NSNull()])
+        return
+      }
+      call.resolve(["profile": profile, "revision": revision])
+    }
+  }
+
   @objc func postIdentityHint(_ call: CAPPluginCall) {
     Task { @MainActor [weak self] in
       guard let self,
@@ -316,7 +344,7 @@ final class LiveCameraPlugin: CAPPlugin, CAPBridgedPlugin {
         call.resolve(["accepted": false])
         return
       }
-      let accepted = await session.postIdentityHint(hintData: body)
+      let accepted = await session.postIdentityHint(hintData: body, revision: call.getString("revision"))
       call.resolve(["accepted": accepted])
     }
   }

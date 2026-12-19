@@ -226,7 +226,7 @@ function buildStatusView(input: {
     return {
       status: "not-enrolled",
       badge: "Not enrolled",
-      summary: "When multiple people are in view, Overseer won't know which face is yours.",
+      summary: "Enroll on this computer. Sharing with paired devices is optional.",
       note: input.note,
       noteIsError: input.noteIsError,
       canEnroll: !input.busy,
@@ -239,7 +239,7 @@ function buildStatusView(input: {
     status: "enrolled",
     badge: "Enrolled",
     shared: "pairedRevision" in input.profile && Boolean(input.profile.pairedRevision),
-    summary: `${formatOwnerEnrolledAt(input.profile.enrolledAt, input.now)} · Identifies your face locally when multiple people are in view.`,
+    summary: `${formatOwnerEnrolledAt(input.profile.enrolledAt, input.now)} · This computer identifies your face locally in groups.`,
     note: input.note,
     noteIsError: input.noteIsError,
     canEnroll: !input.busy,
@@ -696,10 +696,7 @@ export function createOwnerFaceController(
 
         loaded = true;
         profile = embedding;
-        reportProfileChange(
-          "Owner face enrolled locally. Used only when multiple people are in frame.",
-          saved,
-        );
+        reportProfileChange("Owner face enrolled locally. Sharing is off.", saved);
         if (activeRun?.token === token) {
           activeRun = undefined;
           busy = false;

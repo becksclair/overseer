@@ -609,7 +609,7 @@ Desktop and Android pre-negotiate WebRTC data channel 4 when the daemon advertis
 
 **Returning to a conversation.** Recording is off by default. If you already record OpenAI calls, set `OVERSEER_LIVE_FORKS=1` on the daemon to let a compatible call resume from a stored session. To choose a different point in the same conversation, select it in the local desktop session library, click **Browse recorded topics**, and pick a topic before starting voice. Only finalized, eligible owner calls appear. Zero data retention disables this feature.
 
-**Face matching on paired devices.** After enrolling on desktop, you can separately allow paired phones and iPads to use the face profile during camera calls. When two or more faces appear, the device matches them locally. Clear the sharing checkbox to revoke access. Re-enrollment starts with sharing off.
+**Face matching on paired devices.** After enrolling on desktop, you can separately allow paired phones and iPads to use the face profile during camera calls. The device matches your face locally, whether you’re alone or in a group, and keeps the profile in memory only. Clear the sharing checkbox to revoke access. Re-enrollment starts with sharing off.
 
 **Phone lessons.** A failed phone action can propose an improvement. From an interactive owner terminal, run `bun scripts/phone-lessons.ts --production-owner list` to review candidates. Use `approve ID --direction inbound` or `approve ID --direction outbound` in place of `list` to apply a lesson to future calls in that direction. Use `revoke ID` to withdraw it. Both changes require you to confirm the candidate ID. For an isolated test profile, replace `--production-owner` with `--profile NAME`.
 

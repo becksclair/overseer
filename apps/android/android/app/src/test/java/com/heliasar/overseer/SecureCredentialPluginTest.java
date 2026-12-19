@@ -204,7 +204,7 @@ public class SecureCredentialPluginTest {
     }
 
     @Test
-    public void validatesInstantConnectIdsRevokePathsAndIfNoneMatchHeaders() {
+    public void validatesInstantConnectIdsAndRevokePaths() {
         assertTrue(SecureCredentialPlugin.isValidInstantConnectId("tkt_abc-123_XYZ"));
         assertFalse(SecureCredentialPlugin.isValidInstantConnectId(""));
         assertFalse(SecureCredentialPlugin.isValidInstantConnectId(null));
@@ -218,10 +218,5 @@ public class SecureCredentialPluginTest {
         );
         assertNull(SecureCredentialPlugin.instantConnectRevokePath("../secret"));
         assertNull(SecureCredentialPlugin.instantConnectRevokePath(""));
-
-        assertEquals("\"abc123\"", SecureCredentialPlugin.sanitizeIfNoneMatchHeader(" \"abc123\" "));
-        assertNull(SecureCredentialPlugin.sanitizeIfNoneMatchHeader(""));
-        assertNull(SecureCredentialPlugin.sanitizeIfNoneMatchHeader("etag\r\nX-Injected: 1"));
-        assertNull(SecureCredentialPlugin.sanitizeIfNoneMatchHeader("a".repeat(257)));
     }
 }

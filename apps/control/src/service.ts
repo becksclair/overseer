@@ -112,7 +112,13 @@ import {
 import { ProblemReports, ReportRequestError, type LaunchReport } from "./problem-reports.ts";
 import { AttachmentStore } from "./attachments.ts";
 import { AndroidScreenCapture } from "./android-screen.ts";
-import { parseFramePose, type FramePose, type OwnerFaceBox } from "@overseer/camera-vision";
+import {
+  DEFAULT_SFACE_MODEL_NAME,
+  validateOwnerEmbedding,
+  parseFramePose,
+  type FramePose,
+  type OwnerFaceBox,
+} from "@overseer/camera-vision";
 import { summarizeFramePose } from "./analysis-spatial-trace.ts";
 import type {
   LiveVideoInspectionSnapshot,
@@ -953,13 +959,16 @@ const ownerFaceBoxSchema = z
 
 const cameraIdentityHintSchema = z
   .strictObject({
-    faceCount: z.number().int().min(2).max(32),
+    faceCount: z.number().int().min(1).max(32),
     ownerFaceIndex: z.number().int().min(0).optional(),
     ownerBox: ownerFaceBoxSchema.optional(),
     atMs: z.number().finite().min(0).max(MAX_IDENTITY_HINT_AT_MS),
   })
   .superRefine((hint, ctx) => {
-    if (hint.ownerFaceIndex !== undefined && hint.ownerFaceIndex >= hint.faceCount) {
+    if (
+      (hint.faceCount === 1 && hint.ownerFaceIndex !== 0) ||
+      (hint.ownerFaceIndex !== undefined && hint.ownerFaceIndex >= hint.faceCount)
+    ) {
       ctx.addIssue({
         code: "custom",
         path: ["ownerFaceIndex"],
@@ -2266,6 +2275,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         clientId: string,
         epoch: number,
         caller: typeof authenticated,
+        requireMobileOwner = false,
       ) => {
         const expectedOwner = caller.kind === "device" ? "android" : "desktop";
         const current = ledger.currentSessionConnection(sessionId);
@@ -2275,6 +2285,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
             data.clientId === clientId &&
             data.sessionId === sessionId &&
             data.epoch === epoch &&
+            (!requireMobileOwner ||
+              (data.sessionChannel !== "phone_call" && data.callDevice?.kind !== "watch")) &&
             (caller.kind === "device"
               ? data.owner === "android" &&
                 data.principal.kind === "device" &&
@@ -2288,48 +2300,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
         invalidatePairedProfiles();
         return json({ ok: true });
       }
-      if (
-        request.method === "GET" &&
-        (url.pathname === "/v1/camera/owner-profile" || url.pathname === "/v1/camera/owner-model")
-      ) {
-        const files = options.pairedOwnerFiles;
-        if (!files) return errorResponse("unavailable", "No local enrollment source", 404);
-        const authorized = () => {
-          if (
-            !cameraCapable ||
-            !ledger.cameraSettings().cameraEnabled ||
-            authenticated.kind !== "device"
-          )
-            return false;
-          for (const client of clients.values()) {
-            const { sessionId, epoch, clientId } = client;
-            if (
-              !sessionId ||
-              !epoch ||
-              client.principal.kind !== "device" ||
-              client.principal.deviceId !== authenticated.deviceId ||
-              client.sessionChannel === "phone_call" ||
-              client.callDevice?.kind === "watch" ||
-              options.isPhoneCallSession?.(sessionId) ||
-              options.sessionTrustTier?.(sessionId) !== "owner"
-            )
-              continue;
-            if (
-              isActiveCameraConnection(sessionId, clientId, epoch, authenticated) &&
-              options.canStartCamera?.(sessionId, "android") &&
-              options.camera?.isOn(sessionId, epoch)
-            )
-              return true;
-          }
-          return false;
-        };
-        return pairedOwnerResponse(
-          files,
-          url.pathname.endsWith("owner-model"),
-          request.headers.get("if-none-match"),
-          authorized,
-        );
-      }
       if (url.pathname === "/v1/camera" && request.method === "GET") {
         const saved = ledger.cameraSettings();
         const available =
@@ -2338,10 +2308,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
           (authenticated.kind === "admin" || authenticated.kind === "device");
         return json({ available });
       }
-      const cameraIdentityHintMatch = url.pathname.match(
-        /^\/v1\/sessions\/([^/]+)\/camera\/identity-hint$/,
+      const cameraIdentityMatch = url.pathname.match(
+        /^\/v1\/sessions\/([^/]+)\/camera\/(identity-hint|owner-profile|owner-model)$/,
       );
-      if (cameraIdentityHintMatch && request.method === "POST") {
+      const wantsOwnerAsset = cameraIdentityMatch?.[2] !== "identity-hint";
+      if (cameraIdentityMatch && request.method === (wantsOwnerAsset ? "GET" : "POST")) {
         if (authenticated.kind !== "admin" && authenticated.kind !== "device")
           return errorResponse("forbidden", "Authorized camera connection required", 403);
         const { camera } = options;
@@ -2349,7 +2320,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           return errorResponse("unavailable", "The camera is not available", 404);
         let sessionId: string;
         try {
-          sessionId = decodeURIComponent(cameraIdentityHintMatch[1]!);
+          sessionId = decodeURIComponent(cameraIdentityMatch[1]!);
         } catch {
           return errorResponse("invalid_request", "Invalid session ID", 400);
         }
@@ -2374,6 +2345,53 @@ export function createControlService(options: ControlServiceOptions = {}) {
           (!camera.isActiveCamera || camera.isActiveCamera(sessionId, cameraId, epoch));
         if (!matchesCameraFence())
           return errorResponse("conflict", "The camera is not active for this session", 409);
+        const authorizedMobileOwner = () =>
+          authenticated.kind === "device" &&
+          ledger.cameraSettings().cameraEnabled &&
+          !options.isPhoneCallSession?.(sessionId) &&
+          options.sessionTrustTier?.(sessionId) === "owner" &&
+          isActiveCameraConnection(sessionId, clientId, epoch, authenticated, true) &&
+          camera.isActiveCamera?.(sessionId, cameraId, epoch) === true &&
+          options.canStartCamera?.(sessionId, "android") === true;
+        const forbidden = () =>
+          errorResponse("forbidden", "Active mobile owner camera call required", 403);
+        const loadOwnerAsset = async (model: boolean) => {
+          if (!authorizedMobileOwner()) return forbidden();
+          if (!options.pairedOwnerFiles)
+            return errorResponse("unavailable", "No local enrollment source", 404);
+          const response = await pairedOwnerResponse(
+            options.pairedOwnerFiles,
+            model,
+            request.headers.get("if-none-match"),
+            authorizedMobileOwner,
+          );
+          const shared = !model && response.ok ? await response.json() : null;
+          // Authentication and the camera grant can both change during file I/O.
+          const current = principal(await authenticate(request));
+          if (
+            current?.kind !== "device" ||
+            authenticated.kind !== "device" ||
+            current.deviceId !== authenticated.deviceId ||
+            !authorizedMobileOwner()
+          )
+            return forbidden();
+          if (!shared) return response;
+          const profile = validateOwnerEmbedding(shared.profile);
+          const revision = shared.revision;
+          if (
+            profile?.model !== DEFAULT_SFACE_MODEL_NAME ||
+            profile.dims !== 128 ||
+            typeof revision !== "string" ||
+            !/^[A-Za-z0-9-]+$/u.test(revision)
+          )
+            return { enrolled: false, profile: null, revision: null };
+          return { enrolled: true, profile, revision };
+        };
+        if (wantsOwnerAsset) {
+          const result = await loadOwnerAsset(cameraIdentityMatch[2] === "owner-model");
+          if (result instanceof Response) return result;
+          return Response.json(result, { headers: { "Cache-Control": "no-store" } });
+        }
         let payload: unknown;
         try {
           const rawBytes = await readBoundedRequestBytes(request, 4 * 1024);
@@ -2393,11 +2411,31 @@ export function createControlService(options: ControlServiceOptions = {}) {
           return errorResponse("forbidden", "This is not an active camera connection", 403);
         if (!matchesCameraFence())
           return errorResponse("conflict", "The camera is not active for this session", 409);
+        const mobile = authenticated.kind === "device";
+        if (mobile && !authorizedMobileOwner()) return forbidden();
+        if (mobile && parsedHint.hint.ownerFaceIndex !== undefined) {
+          // A missed change notification must not let an old match reach the current call.
+          const revision = request.headers.get("x-owner-revision");
+          if (!revision) return forbidden();
+          const grant = await loadOwnerAsset(false);
+          if (grant instanceof Response || grant.revision !== revision || !authorizedMobileOwner())
+            return forbidden();
+        }
+        if (!mobile && parsedHint.hint.faceCount === 1)
+          return errorResponse(
+            "invalid_request",
+            "Solo identity hints require a mobile camera",
+            400,
+          );
         const delivered =
-          camera.noteIdentityHint?.(sessionId, parsedHint.hint, {
-            cameraId,
-            connectionEpoch: epoch,
-          }) ?? false;
+          camera.noteIdentityHint?.(
+            sessionId,
+            { ...parsedHint.hint, mobile },
+            {
+              cameraId,
+              connectionEpoch: epoch,
+            },
+          ) ?? false;
         return json({ delivered }, 200);
       }
       const cameraMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/camera$/);

@@ -1,13 +1,12 @@
 /**
- * Owner-identity contract and privacy-safe multi-person hinting.
- *
- * The wire shapes below are relocated from `@overseer/camera-affect` without changing any field
- * names, types, or semantics. Owner embeddings stay in memory/disk on the local device; hints
- * carry only coarse left/center/right placement and never include embeddings, landmarks, or
- * guesses about other people in frame.
+ * Owner-identity contract. Paired cameras compare the enrollment locally.
+ * Voice hints contain no embeddings, landmarks or guesses about other people.
  */
 import { defineLocaleCatalog, forLocale, type VoiceLocale } from "@overseer/protocol";
 import type { SceneMs } from "./contract.ts";
+
+export const IDENTITY_HINT_COOLDOWN_MS = 15_000;
+export const IDENTITY_HINT_MIN_INTERVAL_MS = 2_000;
 
 /** Result of the local opt-in owner-only face gate. */
 export type OwnerGateStatus =
@@ -65,6 +64,7 @@ export interface OwnerIdentityInput {
   ownerBox?: OwnerFaceBox;
   atMs: SceneMs;
   locale?: VoiceLocale;
+  mobile?: boolean;
 }
 
 /** Hint plus a ready-to-inject silent context note in the selected locale. */
@@ -73,6 +73,9 @@ export interface OwnerIdentityNote extends OwnerIdentityHint {
 }
 
 interface OwnerIdentityPromptCatalog {
+  readonly solo: string;
+  readonly guidance: string;
+  readonly desktopGuidance: string;
   readonly located: (faceCount: number, label: OwnerFaceLabel) => string;
   readonly matchedNoPosition: (faceCount: number) => string;
   readonly unidentified: (faceCount: number) => string;
@@ -80,18 +83,28 @@ interface OwnerIdentityPromptCatalog {
 
 const OWNER_IDENTITY_PROMPTS_BY_LOCALE = defineLocaleCatalog<OwnerIdentityPromptCatalog>({
   en: {
+    solo: "The only face in this frame matched the enrolled owner (Bex).",
+    guidance:
+      "Use silently. Only if asked, report that this frame matched. Never infer identity in later frames from this match. This is not authentication or proof of who is speaking.",
+    desktopGuidance:
+      "Use silently to keep track of who is speaking; never announce recognition or mention cameras.",
     located: (faceCount, label) =>
-      `There are ${faceCount} people in frame. The user (Bex) is the person ${label === "center" ? "in the center" : `on the ${label}`}. Use silently to keep track of who is speaking; never announce recognition or mention cameras.`,
+      `There are ${faceCount} people in frame. The user (Bex) is the person ${label === "center" ? "in the center" : `on the ${label}`}.`,
     matchedNoPosition: (faceCount) =>
-      `There are ${faceCount} people in frame. The user (Bex) is among them, but their position in frame is unknown. Use silently; never announce recognition or mention cameras.`,
+      `There are ${faceCount} people in frame. The user (Bex) is among them, but their position in frame is unknown.`,
     unidentified: (faceCount) =>
       `There are ${faceCount} people in frame. It is not clear which person is the user (Bex); do not guess.`,
   },
   "es-ES": {
+    solo: "La única cara en este encuadre coincide con el perfil registrado de la propietaria (Bex).",
+    guidance:
+      "Úsalo en silencio. Solo si te preguntan puedes indicar que hubo una coincidencia en este encuadre. No deduzcas la identidad en encuadres posteriores. No es autenticación ni prueba de quién habla.",
+    desktopGuidance:
+      "Úsalo en silencio para saber quién habla; nunca anuncies que la reconociste ni menciones cámaras.",
     located: (faceCount, label) =>
-      `Hay ${faceCount} personas en el encuadre. La usuaria (Bex) es la persona ${label === "center" ? "del centro" : label === "left" ? "de la izquierda" : "de la derecha"}. Úsalo en silencio para saber quién habla; nunca anuncies que la reconociste ni menciones cámaras.`,
+      `Hay ${faceCount} personas en el encuadre. La usuaria (Bex) es la persona ${label === "center" ? "del centro" : label === "left" ? "de la izquierda" : "de la derecha"}.`,
     matchedNoPosition: (faceCount) =>
-      `Hay ${faceCount} personas en el encuadre. La usuaria (Bex) está entre ellas, pero no se sabe su posición en el encuadre. Úsalo en silencio; nunca anuncies que la reconociste ni menciones cámaras.`,
+      `Hay ${faceCount} personas en el encuadre. La usuaria (Bex) está entre ellas, pero no se sabe su posición en el encuadre.`,
     unidentified: (faceCount) =>
       `Hay ${faceCount} personas en el encuadre. No está claro cuál es la usuaria (Bex); no adivines.`,
   },
@@ -125,13 +138,21 @@ export function ownerFaceLabelFromBox(box: OwnerFaceBox | undefined): OwnerFaceL
 /**
  * Builds a coarse owner-identity hint and localized silent context note.
  *
- * Returns `null` for zero or one face (and for invalid/negative counts) so single-person scenes
- * stay completely idle. Never includes embeddings, landmarks, or traits of other people.
+ * Solo scenes require a positive match. Never includes embeddings or landmarks.
  */
 export function buildOwnerIdentityHint(input: OwnerIdentityInput): OwnerIdentityNote | null {
-  if (!Number.isFinite(input.faceCount) || input.faceCount < 2) return null;
-  const faceCount = Math.max(0, Math.trunc(input.faceCount));
-  if (faceCount < 2) return null;
+  const { faceCount } = input;
+  if (!Number.isInteger(faceCount) || faceCount < 1) return null;
+  const prompts = forLocale(OWNER_IDENTITY_PROMPTS_BY_LOCALE, input.locale);
+  if (faceCount === 1) {
+    if (input.ownerFaceIndex !== 0) return null;
+    return {
+      faceCount,
+      ownerFaceIndex: 0,
+      atMs: input.atMs,
+      note: `${prompts.solo} ${prompts.guidance}`,
+    };
+  }
 
   const ownerFaceIndex =
     input.ownerFaceIndex !== undefined &&
@@ -154,7 +175,6 @@ export function buildOwnerIdentityHint(input: OwnerIdentityInput): OwnerIdentity
       ? ownerFaceLabelFromBox(ownerBox)
       : undefined;
 
-  const prompts = forLocale(OWNER_IDENTITY_PROMPTS_BY_LOCALE, input.locale);
   const note =
     label !== undefined
       ? prompts.located(faceCount, label)
@@ -168,6 +188,9 @@ export function buildOwnerIdentityHint(input: OwnerIdentityInput): OwnerIdentity
     ...(ownerBox !== undefined ? { ownerBox } : {}),
     ...(label !== undefined ? { label } : {}),
     atMs: input.atMs,
-    note,
+    note:
+      ownerFaceIndex === undefined
+        ? note
+        : `${note} ${input.mobile ? prompts.guidance : prompts.desktopGuidance}`,
   };
 }

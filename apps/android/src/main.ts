@@ -125,17 +125,8 @@ import { resumeThroughBridge } from "./reminder-resume.ts";
 import { watchServiceHealth } from "./service-health.ts";
 import { AndroidThreadConnection, type AndroidThread } from "./thread-connection.ts";
 import { createCallAudioControls } from "./call-audio.ts";
-import {
-  createLiveCameraControls,
-  createMobileOwnerIdentitySync,
-  type NativeCameraOwnerModelResponse,
-  type NativeCameraOwnerProfileResponse,
-} from "./live-camera.ts";
+import { createLiveCameraControls } from "./live-camera.ts";
 import { createMobileLiveVideoStatsPublisher } from "./live-video-stats.ts";
-import {
-  createMobileOwnerIdentityMatcher,
-  type MobileOwnerIdentityMatcher,
-} from "./owner-identity-matcher.ts";
 import { mountCallOutputPicker } from "./call-output-picker.tsx";
 import { AndroidGeminiHost } from "./gemini-host.ts";
 import {
@@ -337,8 +328,6 @@ type NativeBridge = {
   >;
   revokeOpenAiConnection?(options: { ticketId: string }): Promise<unknown>;
   reportCallLatency?(sample: CallConnectLatencySample): Promise<unknown>;
-  getCameraOwnerProfile?(): Promise<NativeCameraOwnerProfileResponse>;
-  getCameraOwnerModel?(options?: { etag?: string }): Promise<NativeCameraOwnerModelResponse>;
   getAudioDiagnostics(): Promise<{
     mode: number;
     microphoneMuted: boolean;
@@ -1011,34 +1000,6 @@ const callAudio = createCallAudioControls({
 const cameraTraceEnabled = $<HTMLInputElement>("#camera-trace-enabled");
 const liveCameraBar = $("#live-camera-bar");
 cameraTraceEnabled.checked = false;
-let ownerIdentityMatcher: MobileOwnerIdentityMatcher | undefined;
-function disposeOwnerIdentityMatcher() {
-  const previous = ownerIdentityMatcher;
-  ownerIdentityMatcher = undefined;
-  if (previous) {
-    void previous.dispose().catch(() => undefined);
-  }
-}
-const ownerIdentitySync = createMobileOwnerIdentitySync({
-  native: Native,
-  onInvalidated: (reason) => {
-    if (reason !== "revision_changed") {
-      disposeOwnerIdentityMatcher();
-    } else {
-      ownerIdentityMatcher?.reset();
-    }
-  },
-});
-function ensureOwnerIdentityMatcher(): MobileOwnerIdentityMatcher {
-  ownerIdentityMatcher ??= createMobileOwnerIdentityMatcher({
-    profileFreshnessMs: 0,
-    loadOwnerProfile: () => ownerIdentitySync.loadOwnerProfile(),
-    currentRevision: ownerIdentitySync.currentRevision,
-    loadEmbedderModel: () => ownerIdentitySync.loadEmbedderModel(),
-    sendIdentityHint: ({ cameraId, hint }) => liveCamera.postIdentityHint(cameraId, hint),
-  });
-  return ownerIdentityMatcher;
-}
 const liveVideoStatsPublisher = createMobileLiveVideoStatsPublisher({
   getIdentity: () =>
     thread.ready && thread.identity && thread.identity.provider === "openai"
@@ -1071,14 +1032,6 @@ const liveCamera = createLiveCameraControls({
   onStateChange: (next) => {
     liveCameraBar.hidden = !next.active;
     liveVideoStatsPublisher.onSourceChange(next.active ? "camera" : "none");
-    ownerIdentitySync.invalidateProfile();
-  },
-  onIdentityHint: (hint) => {
-    const cameraId = hint.cameraId ?? liveCamera.currentState().cameraId;
-    if (!cameraId || hint.faceCount < 2) return;
-    void ensureOwnerIdentityMatcher()
-      .handleEvent(hint, cameraId)
-      .catch(() => undefined);
   },
   onError: showError,
 });
@@ -2288,7 +2241,7 @@ async function onControlMessage(raw: string) {
     return;
   }
   if (message.type === "camera.owner_profile.changed") {
-    ownerIdentitySync.clearAll("profile_stale");
+    liveCamera.invalidateOwnerProfile();
     return;
   }
   if (message.type === "session") {
@@ -3424,7 +3377,7 @@ async function connectThread(
   const sameThread = thread.target?.sessionId === target.sessionId;
   if (!sameThread) {
     clearPrewarmedOpenAiMedia();
-    disposeOwnerIdentityMatcher();
+    liveCamera.invalidateOwnerProfile();
     clearChat(!thread.target);
     clearTask();
     clearWorkStatus();
@@ -3791,7 +3744,7 @@ async function withLifecycleControl<T>(
   } finally {
     if (!keepOpen || !thread.ready) {
       clearPrewarmedOpenAiMedia();
-      disposeOwnerIdentityMatcher();
+      liveCamera.invalidateOwnerProfile();
       await Native.disconnectControl().catch(() => ({ closed: false }));
       thread.forget();
       clearTask();
@@ -4211,7 +4164,7 @@ async function loadSettings() {
       ) {
         thread.forget();
         clearPrewarmedOpenAiMedia();
-        disposeOwnerIdentityMatcher();
+        liveCamera.invalidateOwnerProfile();
         await Native.disconnectControl().catch(() => ({ closed: false }));
         selectedSessionId = undefined;
         selectedCatalogRecord = undefined;
@@ -4486,7 +4439,7 @@ async function displayApp(status: EnrollmentStatus) {
   enrolled = status.enrolled;
   if (!status.enrolled) {
     clearPrewarmedOpenAiMedia();
-    ownerIdentitySync.clearAll("logout");
+    liveCamera.invalidateOwnerProfile();
   }
   enrollment.hidden = status.enrolled;
   $("#app-chrome-root").hidden = !status.enrolled;
@@ -4804,7 +4757,7 @@ revokeButton.addEventListener("click", () => {
   )
     .then(() => {
       clearPrewarmedOpenAiMedia();
-      ownerIdentitySync.clearAll("logout");
+      liveCamera.invalidateOwnerProfile();
       thread.forget();
       clearTask();
       clearChat();
@@ -4894,7 +4847,7 @@ void Native.addListener("controlStatus", (event) => {
   analysisCompanion.clear({ resetConnection: true });
   thread.disconnect(message);
   if (event.terminal) {
-    ownerIdentitySync.clearAll("unauthorized");
+    liveCamera.invalidateOwnerProfile();
     thread.forget();
     commandReceipts.rejectAll("Control session refused");
     setSessionConnection("Disconnected");

@@ -84,8 +84,6 @@ public class SecureCredentialPlugin extends Plugin {
     private static final int OPENAI_WEBRTC_DATA_CHANNEL_ID = 4;
     private static final int MAX_OPENAI_CALL_RESPONSE_BYTES = 1_000_000;
     private static final int MAX_CALL_LATENCY_BYTES = 16 * 1024;
-    private static final int MAX_OWNER_PROFILE_RESPONSE_BYTES = 256 * 1024;
-    private static final int MAX_OWNER_MODEL_RESPONSE_BYTES = 64 * 1024 * 1024;
     private static final java.util.regex.Pattern INSTANT_CONNECT_ID_PATTERN =
         java.util.regex.Pattern.compile("^[A-Za-z0-9_-]{1,256}$");
     private static final Set<String> COMMAND_TYPES = Set.of(
@@ -483,17 +481,6 @@ public class SecureCredentialPlugin extends Plugin {
         String trimmed = ticketId.trim();
         if (!isValidInstantConnectId(trimmed)) return null;
         return "/v1/openai/connections/" + encodePathComponent(trimmed);
-    }
-
-    static String sanitizeIfNoneMatchHeader(String raw) {
-        if (raw == null) return null;
-        String trimmed = raw.trim();
-        if (trimmed.isEmpty() || trimmed.length() > 256) return null;
-        for (int i = 0; i < trimmed.length(); i++) {
-            char c = trimmed.charAt(i);
-            if (c <= 0x1f || c == 0x7f) return null;
-        }
-        return trimmed;
     }
 
     private void runHttp(PluginCall call, String path, String method, JSONObject body) {
@@ -1713,108 +1700,6 @@ public class SecureCredentialPlugin extends Plugin {
             new JSONObject(serialized),
             16 * 1024
         ));
-    }
-
-    @PluginMethod
-    public void getCameraOwnerProfile(PluginCall call) {
-        runHttp(call, pluginIo, () -> {
-            DeviceConfig device = config();
-            Request request = new Request.Builder()
-                .url(endpoint(device, "/v1/camera/owner-profile"))
-                .header("Authorization", "Bearer " + device.credential())
-                .header("X-Client-Id", "android:" + device.deviceId())
-                .header("Cache-Control", "no-store")
-                .get()
-                .build();
-            try (Response response = Clients.REQUEST.newCall(request).execute()) {
-                int code = response.code();
-                if (code == 401 || code == 403) {
-                    return new JSONObject()
-                        .put("status", code)
-                        .put("enrolled", false)
-                        .put("profile", JSONObject.NULL)
-                        .put("revision", JSONObject.NULL)
-                        .put("revoked", true);
-                }
-                if (code == 404 || code == 501) {
-                    return new JSONObject()
-                        .put("status", code)
-                        .put("enrolled", false)
-                        .put("profile", JSONObject.NULL)
-                        .put("revision", JSONObject.NULL);
-                }
-                if (!response.isSuccessful()) throw new HttpStatusException(code);
-                ResponseBody responseBodyValue = response.body();
-                String text = responseBodyValue == null
-                    ? "{}"
-                    : readBoundedResponse(
-                        responseBodyValue.byteStream(),
-                        responseBodyValue.contentLength(),
-                        MAX_OWNER_PROFILE_RESPONSE_BYTES
-                    );
-                JSONObject parsed = text.isEmpty() ? new JSONObject() : new JSONObject(text);
-                parsed.put("status", code);
-                return parsed;
-            }
-        });
-    }
-
-    @PluginMethod
-    public void getCameraOwnerModel(PluginCall call) {
-        String ifNoneMatch = sanitizeIfNoneMatchHeader(call.getString("etag"));
-        runHttp(call, pluginIo, () -> {
-            DeviceConfig device = config();
-            Request.Builder request = new Request.Builder()
-                .url(endpoint(device, "/v1/camera/owner-model"))
-                .header("Authorization", "Bearer " + device.credential())
-                .header("X-Client-Id", "android:" + device.deviceId())
-                .get();
-            if (ifNoneMatch != null) {
-                request.header("If-None-Match", ifNoneMatch);
-            }
-            try (Response response = Clients.REPORT.newCall(request.build()).execute()) {
-                int code = response.code();
-                String etag = response.header("ETag");
-                String modelName = response.header("X-Overseer-Model-Name");
-                if (code == 304) {
-                    JSONObject out = new JSONObject()
-                        .put("status", 304)
-                        .put("notModified", true);
-                    if (etag != null && !etag.isEmpty()) out.put("etag", etag);
-                    else if (ifNoneMatch != null) out.put("etag", ifNoneMatch);
-                    if (modelName != null && !modelName.isEmpty()) out.put("modelName", modelName);
-                    return out;
-                }
-                if (code == 401 || code == 403) {
-                    return new JSONObject()
-                        .put("status", code)
-                        .put("available", false)
-                        .put("revoked", true);
-                }
-                if (code == 404 || code == 501) {
-                    return new JSONObject()
-                        .put("status", code)
-                        .put("available", false)
-                        .put("reason", "owner_model_missing");
-                }
-                if (!response.isSuccessful() || response.body() == null) {
-                    throw new HttpStatusException(code);
-                }
-                ResponseBody responseBodyValue = response.body();
-                byte[] modelBytes = readBoundedBytes(
-                    responseBodyValue.byteStream(),
-                    responseBodyValue.contentLength(),
-                    MAX_OWNER_MODEL_RESPONSE_BYTES
-                );
-                JSONObject out = new JSONObject()
-                    .put("status", code)
-                    .put("available", true)
-                    .put("base64", Base64.encodeToString(modelBytes, Base64.NO_WRAP));
-                if (etag != null && !etag.isEmpty()) out.put("etag", etag);
-                if (modelName != null && !modelName.isEmpty()) out.put("modelName", modelName);
-                return out;
-            }
-        });
     }
 
     @PluginMethod

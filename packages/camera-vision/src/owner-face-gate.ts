@@ -1,5 +1,5 @@
 /**
- * Shared local owner-only face alignment, SFace/ArcFace embedding, and multi-face matching.
+ * Shared local owner-only face alignment, SFace/ArcFace embedding, and owner matching.
  *
  * All platforms (Desktop, Android, iOS) share this exact 112x112 5-keypoint ArcFace/SFace
  * template, cosine similarity math, `OwnerEmbedding` v1 validation, and `0.42` threshold contract.
@@ -527,30 +527,20 @@ function findTrackedBox(
 }
 
 /**
- * Matches 2+ native-aligned 112x112 RGB face crops against an enrolled `OwnerEmbedding` v1 using
- * the shared SFace/ArcFace cosine threshold (`0.42`), tie margin (`0.05`), and optional box-IoU
- * tracking between ~2 Hz re-verifications.
- *
- * Strict 0–1 face invariant: returns immediately with zero embedder invocations whenever
- * `faceCount < 2`. Never guesses when all faces score below threshold or tie within margin.
+ * Matches native-aligned crops against the enrolled owner. Always verify a solo crop directly.
+ * Groups can track boxes between verifications, but a fresh failure or tie invalidates tracking.
  */
 export async function matchAlignedFaceCropsToOwner(
   input: MatchAlignedFaceCropsInput,
 ): Promise<AlignedOwnerMatchResult> {
-  const faceCount = Math.max(
-    0,
-    Math.trunc(input.faceCount ?? Math.max(input.boxes.length, input.cropsRgb112?.length ?? 0)),
-  );
-  const state = input.state;
-  if (faceCount < 2) {
-    if (state) resetAlignedOwnerMatchState(state);
-    return {
-      status: faceCount === 0 ? "no_face" : "non_owner",
-      faceCount,
-      didEmbed: false,
-    };
+  const faceCount = input.faceCount ?? Math.max(input.boxes.length, input.cropsRgb112?.length ?? 0);
+  if (!Number.isSafeInteger(faceCount) || faceCount < 1) {
+    if (input.state) resetAlignedOwnerMatchState(input.state);
+    return { status: "no_face", faceCount: 0, didEmbed: false };
   }
 
+  if (faceCount === 1 && input.state) resetAlignedOwnerMatchState(input.state);
+  const state = faceCount === 1 ? undefined : input.state;
   const embedding = validateOwnerEmbedding(input.embedding);
   if (!embedding || !input.embedder) {
     return { status: "unenrolled", faceCount, didEmbed: false };
@@ -597,10 +587,11 @@ export async function matchAlignedFaceCropsToOwner(
 
   let didEmbed = false;
   let freshVerification = false;
-  let verification: AlignedOwnerVerification | undefined = state?.verification;
+  if (due && state) resetAlignedOwnerMatchState(state);
+  let verification = state?.verification;
 
   if (due && hasAnyCrop && crops) {
-    const count = Math.min(crops.length, Math.max(input.boxes.length, crops.length));
+    const count = Math.min(crops.length, faceCount);
     const similarities = Array.from({ length: count }, () => Number.NaN);
     const verifiedBoxes: OwnerFaceBox[] = [];
     const reusableTensor = new Float32Array(FACE_CROP_RGB_BYTES);
@@ -676,20 +667,17 @@ export async function matchAlignedFaceCropsToOwner(
   let accepted: { faceIndex: number; similarity: number } | undefined;
   if (top && top.similarity >= threshold) {
     const marginOk = !second || top.similarity - second.similarity >= margin;
-    const stickySame =
-      matchedTrack !== undefined &&
-      matchedTrack.similarity >= threshold &&
-      trackedNow?.index === top.faceIndex;
-    if (marginOk || stickySame) accepted = top;
+    if (marginOk) accepted = top;
   }
 
-  if (!accepted && matchedTrack && matchedTrack.similarity >= threshold && trackedNow) {
-    const trackedSimilarity = bestByFace.get(trackedNow.index);
-    const rejectedByVerification =
-      freshVerification && (trackedSimilarity === undefined || trackedSimilarity < threshold);
-    if (!rejectedByVerification) {
-      accepted = { faceIndex: trackedNow.index, similarity: matchedTrack.similarity };
-    }
+  if (
+    !freshVerification &&
+    !accepted &&
+    matchedTrack &&
+    matchedTrack.similarity >= threshold &&
+    trackedNow
+  ) {
+    accepted = { faceIndex: trackedNow.index, similarity: matchedTrack.similarity };
   }
 
   if (accepted && accepted.faceIndex < faceCount) {
@@ -713,7 +701,7 @@ export async function matchAlignedFaceCropsToOwner(
   }
 
   if (freshVerification && state) {
-    state.matchedTrack = undefined;
+    resetAlignedOwnerMatchState(state);
   } else if (
     state?.matchedTrack &&
     input.atMs - state.matchedTrack.lastMatchedAtMs > occlusionGraceMs
