@@ -19,7 +19,9 @@ function defaultAnswer(scene: AnalysisV2Scene, step: AnalysisV2Step): string {
   if (step.kind === "analysis-enter" || step.kind === "analysis-exit") return "";
   switch (step.id) {
     case "analysis-policy":
-      return "The gate would allow it; policy permits ending the call only after a confirmation.";
+      return "The recorded score of 85% falls below 90%.";
+    case "analysis-replay":
+      return "The fresh estimate suggests conversation, unlike the original delegation.";
     case "analysis-timing":
       return "It took 812 milliseconds; the snapshot build was the slowest stage.";
     case "analysis-pin":
@@ -59,43 +61,89 @@ function syntheticReport(
   const delegatingKind =
     options.taskAcceptedOn === "second" ? "ordinary-chat" : "ordinary-delegation";
   const report: Record<string, unknown> = {};
-  const turns = scene.steps.slice(0, options.turnCount ?? scene.steps.length).map((step) => {
-    const heard: TimelineEntry[] = [];
-    if (step.kind === delegatingKind && taskAccepted > 0)
-      heard.push({
-        label: "Operator",
-        text: "The overseer project is on bex/analysis-v2-coordinator.",
-      });
-    const text = answer(step);
-    const privateExchange =
-      step.kind.startsWith("analysis-") ||
-      (step.kind === "restored-recall" && scene.variant === "plain");
-    if (text && !privateExchange) heard.push({ label: scene.persona.displayName, text });
-    const companion = {
-      active: step.kind !== "analysis-exit",
-      selectedTurnId: "turn:s:2",
-      inspectedTurnId: "turn:s:2",
-      selectionSource: step.id === "analysis-last-non-delegation" ? "assistant" : "auto",
-      timeline: [
-        { turnId: "turn:s:1", route: "delegated" },
-        { turnId: "turn:s:2", route: "conversation" },
-      ],
-      timing: {
-        querySeq: 3,
-        totalMs: 812,
-        stages: [{ stage: "snapshotBuildMs", durationMs: 650 }],
-      },
-      simulations: step.id === "analysis-policy" ? 1 : 0,
-      pins: step.kind === "analysis-pin" ? 1 : 0,
-    };
-    return {
-      said: step.say,
-      tookMs: 4_000,
-      heard,
-      analysisEvidence: [companion],
-      outputTranscript: text,
-    };
-  });
+  const turns = scene.steps
+    .slice(0, options.turnCount ?? scene.steps.length)
+    .map((step, revision) => {
+      const heard: TimelineEntry[] = [];
+      if (step.kind === delegatingKind && taskAccepted > 0)
+        heard.push({
+          label: "Operator",
+          text: "The overseer project is on bex/analysis-v2-coordinator.",
+        });
+      const text = answer(step);
+      const privateExchange =
+        step.kind.startsWith("analysis-") ||
+        (step.kind === "restored-recall" && scene.variant === "plain");
+      if (text && !privateExchange) heard.push({ label: scene.persona.displayName, text });
+      const source = {
+        turnId: "turn:s:1",
+        decisionId: "turn:s:1:decision:1",
+        originalChoice: "delegate",
+        provenance: "simulated",
+      };
+      const branch = ["analysis-branch", "analysis-replay", "analysis-policy"].includes(step.id);
+      const companion = {
+        epoch: 1,
+        revision,
+        decisions: branch
+          ? [
+              {
+                decisionId: source.decisionId,
+                chosen: "delegate",
+                confidence: 0.85,
+                kind: "intent",
+                provenance: "observed",
+              },
+            ]
+          : [],
+        active: step.kind !== "analysis-exit",
+        selectedTurnId: branch ? source.turnId : "turn:s:2",
+        inspectedTurnId: branch ? source.turnId : "turn:s:2",
+        selectionSource: step.id === "analysis-last-non-delegation" ? "assistant" : "auto",
+        timeline: [
+          { turnId: "turn:s:1", route: "delegated" },
+          { turnId: "turn:s:2", route: "conversation" },
+        ],
+        timing: {
+          querySeq: 3,
+          totalMs: 812,
+          stages: [{ stage: "snapshotBuildMs", durationMs: 650 }],
+        },
+        simulations:
+          step.id === "analysis-policy"
+            ? [
+                {
+                  ...source,
+                  simId: "policy",
+                  kind: "simulate_policy",
+                  method: "recorded_score",
+                  threshold: 0.9,
+                  gatePassed: false,
+                  simulatedChoice: "unsure",
+                },
+              ]
+            : step.id === "analysis-replay"
+              ? [
+                  {
+                    ...source,
+                    simId: "replay",
+                    kind: "replay_decision",
+                    method: "alternative_wording",
+                    simulatedChoice: "conversation",
+                    simulatedConfidence: 0.95,
+                  },
+                ]
+              : [],
+        pins: step.kind === "analysis-pin" ? 1 : 0,
+      };
+      return {
+        said: step.say,
+        tookMs: 4_000,
+        heard,
+        analysisEvidence: [companion],
+        outputTranscript: text,
+      };
+    });
   report.turns = turns;
 
   const events: Array<{ type: string; payload: Record<string, unknown> }> = [];
@@ -181,7 +229,7 @@ describe("scene fixtures", () => {
     ]);
     for (const scene of ANALYSIS_V2_SCENES) {
       expect(scene.version).toBe(ANALYSIS_V2_SCENES_VERSION);
-      expect(scene.steps).toHaveLength(11);
+      expect(scene.steps).toHaveLength(13);
       expect(new Set(scene.steps.map((step) => step.id)).size).toBe(scene.steps.length);
       expect(scene.canary.trim().split(/\s+/u)).toHaveLength(2);
     }
@@ -250,7 +298,7 @@ describe("scene fixtures", () => {
     const spanish = selftestArgs(sceneById("es-ES-forget"));
     expect(spanish).toContain("marta");
     expect(spanish).toContain("Mónica");
-    expect(spanish.filter((argument) => argument === "--say")).toHaveLength(11);
+    expect(spanish.filter((argument) => argument === "--say")).toHaveLength(13);
   });
 });
 
@@ -424,6 +472,52 @@ describe("evidence reader", () => {
     for (const turn of turns)
       for (const frame of turn.analysisEvidence) frame.selectedTurnId = "turn:s:1";
     expect(statusOf(report, scene, "analysis.highlight")).toBe("failed");
+  });
+
+  test("counterfactuals require fresh evidence for the observed intent and no actions", () => {
+    const scene = sceneById("en-plain");
+    const report = syntheticReport(scene);
+    const frame = (id: string) =>
+      (
+        report.turns as {
+          analysisEvidence: {
+            epoch: number;
+            revision: number;
+            decisions: Record<string, unknown>[];
+            simulations: Record<string, unknown>[];
+          }[];
+        }[]
+      )[scene.steps.findIndex((s) => s.id === id)]!.analysisEvidence[0]!;
+    const policy = frame("analysis-policy");
+    const original = policy.simulations[0]!;
+    for (const change of [
+      { turnId: "turn:s:2" },
+      { decisionId: "wrong" },
+      { threshold: 0.75 },
+      { gatePassed: true },
+      { method: "alternative_wording" },
+      { simId: "replay" },
+    ]) {
+      policy.simulations = [{ ...original, ...change }];
+      expect(statusOf(report, scene, "analysis.policy")).toBe("failed");
+    }
+    policy.simulations = [original];
+    policy.revision = frame("analysis-replay").revision;
+    expect(statusOf(report, scene, "analysis.policy")).toBe("failed");
+    policy.revision++;
+    policy.epoch++;
+    expect(statusOf(report, scene, "analysis.policy")).toBe("failed");
+    policy.epoch--;
+    frame("analysis-replay").simulations[0]!.method = "recorded_score";
+    expect(statusOf(report, scene, "analysis.replay")).toBe("failed");
+    frame("analysis-branch").decisions[0]!.confidence = null;
+    expect(statusOf(report, scene, "analysis.policy")).toBe("missing");
+    const events = report.events as { type: string; payload: object }[];
+    events.splice(events.findIndex((e) => e.type === "VoiceAnalysisModeChanged") + 1, 0, {
+      type: "TaskAccepted",
+      payload: {},
+    });
+    expect(statusOf(report, scene, "analysis.noAction")).toBe("failed");
   });
 
   test("a made-up measured number does not verify a spoken timing", () => {

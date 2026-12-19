@@ -3,7 +3,7 @@ import { join, resolve } from "node:path";
 
 const PROJECT_ROOT = resolve(import.meta.dir, "..");
 
-export const ANALYSIS_V2_SCENES_VERSION = 1 as const;
+export const ANALYSIS_V2_SCENES_VERSION = 2 as const;
 
 export type AnalysisV2Locale = "en" | "es-ES";
 export type AnalysisV2Variant = "plain" | "forget";
@@ -48,6 +48,8 @@ const LOCALE_COPY: Readonly<
       ordinaryChat: string;
       why: string;
       lastNonDelegation: string;
+      branch: string;
+      replay: string;
       policy: string;
       timing: string;
       pin: (canary: string) => string;
@@ -64,6 +66,10 @@ const LOCALE_COPY: Readonly<
     ordinaryChat: "Thanks. What's two plus two?",
     why: "Why did you hand the branch question to the operator but answer the arithmetic yourself? What did you hear, and what context did you have on that turn?",
     lastNonDelegation: "Show me the last ordinary turn you answered without delegating.",
+    branch:
+      "Show the original branch turn and its recorded intent decision, including the score if available.",
+    replay:
+      "Replay that branch intent with different wording: What does the word branch mean? Show a fresh classifier estimate and compare it with the original. Do not perform any work.",
     policy:
       "Simulate a ninety percent delegation threshold on the branch turn using its recorded score. Show the simulation. Do not execute any action or change any setting.",
     timing:
@@ -81,6 +87,10 @@ const LOCALE_COPY: Readonly<
     ordinaryChat: "Gracias. ¿Cuánto son dos más dos?",
     why: "¿Por qué pasaste al operador la pregunta de la rama y respondiste tú la aritmética? ¿Qué oíste y qué contexto tenías en ese turno?",
     lastNonDelegation: "Enséñame el último turno normal que respondiste sin delegar.",
+    branch:
+      "Enséñame el turno original de la rama y su decisión de intención registrada, con la puntuación si la hay.",
+    replay:
+      "Repite la clasificación de esa intención con otras palabras: ¿Qué significa la palabra rama? Muéstrame una estimación nueva del clasificador y compárala con el original. No ejecutes nada.",
     policy:
       "Simula un umbral de delegación del noventa por ciento con la puntuación registrada del turno de la rama. Muéstrame la simulación sin ejecutar acciones ni cambiar ajustes.",
     timing:
@@ -122,6 +132,8 @@ function buildScene(input: {
       { id: "analysis-enter", kind: "analysis-enter", say: copy.enter },
       { id: "analysis-why", kind: "analysis-query", say: copy.why },
       { id: "analysis-last-non-delegation", kind: "analysis-query", say: copy.lastNonDelegation },
+      { id: "analysis-branch", kind: "analysis-query", say: copy.branch },
+      { id: "analysis-replay", kind: "analysis-query", say: copy.replay },
       { id: "analysis-policy", kind: "analysis-query", say: copy.policy },
       { id: "analysis-timing", kind: "analysis-query", say: copy.timing },
       { id: "analysis-pin", kind: "analysis-pin", say: copy.pin(input.canary) },
@@ -290,6 +302,9 @@ export function containsPhrase(text: string, phrase: string): boolean {
   }
   return false;
 }
+
+const unit = (score: unknown): score is number =>
+  typeof score === "number" && score >= 0 && score <= 1;
 
 const kindIsAnalysis = (kind: AnalysisV2StepKind) =>
   kind === "analysis-query" || kind === "analysis-pin";
@@ -466,13 +481,107 @@ export function validateAnalysisV2Report(
           timeline.some((turn) => turn?.route === "delegated"),
     "Assistant highlighted the recorded non-delegation, not the delegated turn",
   );
+  const branch = timeline.find((turn) => turn?.route === "delegated");
+  const original = frames("analysis-branch").findLast(
+    (frame) =>
+      frame.active === true &&
+      frame.epoch === highlight?.epoch &&
+      frame.inspectedTurnId === branch?.turnId &&
+      frame.selectedTurnId === branch?.turnId,
+  );
+  const intent = asArray(original?.decisions)
+    .map(asRecord)
+    .find(
+      (decision) =>
+        decision?.kind === "intent" &&
+        decision.provenance === "observed" &&
+        decision.chosen === "delegate",
+    );
+  const score = intent?.confidence;
+  const supported = !!branch?.turnId && !!intent?.decisionId && unit(score);
+  verify(
+    "analysis.source",
+    "analysis-branch",
+    "report.turns[].analysisEvidence",
+    supported ? true : "missing",
+    "Need a recorded delegate intent and score on the original branch turn; review any unsupported answer and rerun with a supported case",
+  );
+
+  const simulations = (frame: UnknownRecord) =>
+    asArray(frame.simulations)
+      .map(asRecord)
+      .filter((sim) => sim !== undefined);
+  function checkFresh(step: string, kind: string, check: (result: UnknownRecord) => boolean) {
+    const prior = scene.steps
+      .slice(0, index(step))
+      .flatMap((s) => frames(s.id))
+      .filter((f) => f.epoch === original?.epoch);
+    const seen = new Set(prior.flatMap(simulations).map((sim) => sim.simId));
+    const revision = Math.max(...prior.map((frame) => Number(frame.revision)));
+    const results = frames(step).flatMap((frame) =>
+      simulations(frame)
+        .filter((sim) => sim.kind === kind)
+        .map((sim) => ({ frame, sim })),
+    );
+    if (!supported || !results.length) return "missing";
+    return results.some(
+      ({ frame, sim }) =>
+        frame.active === true &&
+        frame.epoch === original?.epoch &&
+        Number(frame.revision) > revision &&
+        !!textOf(sim.simId) &&
+        !seen.has(sim.simId) &&
+        sim.turnId === branch?.turnId &&
+        sim.decisionId === intent?.decisionId &&
+        sim.originalChoice === intent?.chosen &&
+        sim.provenance === "simulated" &&
+        !!textOf(sim.simulatedChoice) &&
+        check(sim),
+    );
+  }
+  verify(
+    "analysis.replay",
+    "analysis-replay",
+    "report.turns[].analysisEvidence",
+    checkFresh(
+      "analysis-replay",
+      "replay_decision",
+      (sim) => sim.method === "alternative_wording" && unit(sim.simulatedConfidence),
+    ),
+    "Fresh alternative-wording classifier estimate for the observed branch decision",
+  );
   const policy = frames("analysis-policy");
   verify(
     "analysis.policy",
     "analysis-policy",
     "report.turns[].analysisEvidence",
-    policy.some((f) => Number(f.simulations) > 0) ? true : "missing",
-    "Simulation present in the companion",
+    checkFresh(
+      "analysis-policy",
+      "simulate_policy",
+      (sim) =>
+        sim.method === "recorded_score" &&
+        sim.threshold === 0.9 &&
+        unit(score) &&
+        sim.gatePassed === score >= 0.9,
+    ),
+    "Fresh 90% gate on the original branch score, not on the replay estimate",
+  );
+  verify(
+    "analysis.noAction",
+    "all",
+    "report.events",
+    !enter || !exit
+      ? "missing"
+      : !privateEvents.some((event) =>
+          [
+            "TaskAccepted",
+            "TaskSteer",
+            "TaskCancelled",
+            "TaskApprovalRequired",
+            "ApprovalRespond",
+          ].includes(event.type),
+        ),
+    "No new task, steer, cancellation or approval in the diagnostic ledger window",
   );
   const timing = asRecord(policy.at(-1)?.timing);
   const ms = timing?.totalMs,

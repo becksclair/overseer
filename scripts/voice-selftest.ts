@@ -2473,7 +2473,14 @@ export async function placeCall(
             contextTurnId: message.inspectedContext?.turnId,
             timeline: message.timeline.map(({turnId,route}) => ({turnId,route})),
             timing: message.live?.latestQueryTiming,
-            simulations: message.simulations?.length,
+            decisions: message.inspectedTurn?.decisions.map(
+              ({decisionId,kind,chosen,confidence,threshold,provenance}) =>
+                ({decisionId,kind,chosen,confidence,threshold,provenance})),
+            simulations: message.simulations?.map(
+              ({simId,kind,turnId,decisionId,originalChoice,simulatedChoice,threshold,
+                provenance,method,gatePassed,simulatedConfidence}) =>
+              ({simId,kind,turnId,decisionId,originalChoice,simulatedChoice,threshold,
+                provenance,method,gatePassed,simulatedConfidence})),
             pins: message.pins?.length,
           });
         });
