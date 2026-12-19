@@ -78,11 +78,45 @@ public final class PhoneLineControlPlugin extends Plugin {
         notifyListeners("commandStreamStatus", status);
     };
 
+    private final PhoneLineCallController.TelemetryListener telemetryListener =
+        new PhoneLineCallController.TelemetryListener() {
+            @Override
+            public void onDeviceHealthChanged(PhoneLineReadinessGate.ReadinessSnapshot health) {
+                if (health == null) return;
+                try {
+                    notifyListeners("deviceHealthChanged", JSObject.fromJSONObject(health.toDeviceHealthJson()));
+                } catch (JSONException ignored) {
+                    // Validated health snapshots always serialize cleanly.
+                }
+            }
+
+            @Override
+            public void onReadinessAlert(String eventType, JSONObject alertPayload) {
+                if (alertPayload == null) return;
+                try {
+                    notifyListeners("readinessAlert", JSObject.fromJSONObject(alertPayload));
+                } catch (JSONException ignored) {
+                    // Validated alert payloads always serialize cleanly.
+                }
+            }
+
+            @Override
+            public void onCallLatencyMetrics(PhoneLineDuplexMonitor.LatencyMetricsSnapshot metrics) {
+                if (metrics == null) return;
+                try {
+                    notifyListeners("callLatencyMetrics", JSObject.fromJSONObject(metrics.toProtocolJson()));
+                } catch (JSONException ignored) {
+                    // Validated latency snapshots always serialize cleanly.
+                }
+            }
+        };
+
     @Override
     public void load() {
         controller = PhoneLineCallController.getInstance(getContext());
         lastObservedDialerRoleHeld = PhoneLineCallController.isDialerRoleHeld(getContext());
         controller.addListener(stateListener);
+        controller.addTelemetryListener(telemetryListener);
         controller.daemonTransport().setObserver(streamObserver);
     }
 
@@ -102,6 +136,7 @@ public final class PhoneLineControlPlugin extends Plugin {
     protected void handleOnDestroy() {
         if (controller != null) {
             controller.removeListener(stateListener);
+            controller.removeTelemetryListener(telemetryListener);
             controller.daemonTransport().setObserver(null);
             // Keep native daemon transport alive if ROLE_DIALER is held OR outbound companion mode
             // is enabled; only stop it when neither mode is active.
@@ -242,6 +277,30 @@ public final class PhoneLineControlPlugin extends Plugin {
     @PluginMethod
     public void getCompanionStatus(PluginCall call) {
         call.resolve(companionStatusObject(controller.getCompanionStatus()));
+    }
+
+    @PluginMethod
+    public void getDeviceHealth(PluginCall call) {
+        try {
+            PhoneLineReadinessGate.ReadinessSnapshot health = controller.getDeviceHealthSnapshot();
+            call.resolve(JSObject.fromJSONObject(health.toDeviceHealthJson()));
+        } catch (JSONException error) {
+            call.reject("Failed to serialize device health status", "INTERNAL", error);
+        }
+    }
+
+    @PluginMethod
+    public void getLastCallLatencyMetrics(PluginCall call) {
+        PhoneLineDuplexMonitor.LatencyMetricsSnapshot metrics = controller.lastCallLatencyMetrics();
+        if (metrics == null) {
+            call.resolve(new JSObject().put("metrics", JSONObject.NULL));
+            return;
+        }
+        try {
+            call.resolve(new JSObject().put("metrics", JSObject.fromJSONObject(metrics.toProtocolJson())));
+        } catch (JSONException error) {
+            call.reject("Failed to serialize call latency metrics", "INTERNAL", error);
+        }
     }
 
     @PluginMethod
@@ -397,12 +456,19 @@ public final class PhoneLineControlPlugin extends Plugin {
         JSObject out = new JSObject();
         out.put("companionModeEnabled", status.companionModeEnabled());
         out.put("deviceRole", status.deviceRole());
+        out.put("roleConflict", status.roleConflict());
         out.put("allowBluetoothListenIn", status.allowBluetoothListenIn());
         out.put("activeCompanionCall", status.activeCompanionCall());
         if (status.activeCompanionCallId() != null) {
             out.put("activeCompanionCallId", status.activeCompanionCallId());
         } else {
             out.put("activeCompanionCallId", JSONObject.NULL);
+        }
+        out.put("manualFallbackActive", status.manualFallbackActive());
+        if (status.manualFallbackReason() != null) {
+            out.put("manualFallbackReason", status.manualFallbackReason());
+        } else {
+            out.put("manualFallbackReason", JSONObject.NULL);
         }
         return out;
     }

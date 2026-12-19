@@ -35,6 +35,7 @@ final class PhoneLineCompanionGuard {
         DIALING,
         ACTIVE,
         TAKEN_OVER,
+        MANUAL_FALLBACK,
     }
 
     enum ActionType {
@@ -67,6 +68,7 @@ final class PhoneLineCompanionGuard {
     private Phase phase = Phase.IDLE;
     private String callId;
     private String phoneNumber;
+    private String manualFallbackReason;
     private long armExpiresAtMs;
     private int lastRinging = PRECISE_IDLE;
     private int lastForeground = PRECISE_IDLE;
@@ -116,9 +118,13 @@ final class PhoneLineCompanionGuard {
             && callId != null;
     }
 
-    /** True while an Overseer companion call is armed/live OR taken over and still live. */
+    /** True while an Overseer companion call is armed/live OR taken over / manual fallback and still live. */
     synchronized boolean hasActiveOrTakenOverCall() {
-        return hasOverseerOwnedCall() || phase == Phase.TAKEN_OVER;
+        return hasOverseerOwnedCall() || phase == Phase.TAKEN_OVER || phase == Phase.MANUAL_FALLBACK;
+    }
+
+    synchronized String manualFallbackReason() {
+        return phase == Phase.MANUAL_FALLBACK ? manualFallbackReason : null;
     }
 
     /** True if the last observed cellular PreciseCallState indicates any live/ringing/held call. */
@@ -159,17 +165,49 @@ final class PhoneLineCompanionGuard {
     /**
      * Releases Overseer ownership immediately on Take Over so Marta drops off while the cellular
      * call remains alive and subsequent {@code ACTIVE} events never re-attach.
+     * Transitions {@code MANUAL_FALLBACK -> TAKEN_OVER} without resetting mid-call, and stays
+     * idempotent if already {@code TAKEN_OVER}.
      */
     synchronized TakeOverOutcome markTakenOver() {
         boolean owned = hasOverseerOwnedCall();
+        boolean fromFallback = (phase == Phase.MANUAL_FALLBACK);
         String prevCallId = this.callId;
         String prevNumber = this.phoneNumber;
-        if (owned) {
+        if (owned || fromFallback) {
             this.phase = Phase.TAKEN_OVER;
-        } else {
-            resetLocked();
+            this.manualFallbackReason = null;
+            return new TakeOverOutcome(true, prevCallId, prevNumber, this.phase);
         }
-        return new TakeOverOutcome(owned, prevCallId, prevNumber, this.phase);
+        if (phase == Phase.TAKEN_OVER) {
+            return new TakeOverOutcome(false, prevCallId, prevNumber, Phase.TAKEN_OVER);
+        }
+        resetLocked();
+        return new TakeOverOutcome(false, prevCallId, prevNumber, this.phase);
+    }
+
+    /**
+     * Transitions an active/dialing/armed companion call to explicit {@code MANUAL_FALLBACK} when
+     * native audio fails to attach or duplex stalls/dies mid-call. Detaches AI ownership immediately
+     * so Marta never re-attaches while the user speaks directly, and blocks colliding dials until
+     * the cellular call ends. Idempotent in {@code MANUAL_FALLBACK} and never resets {@code TAKEN_OVER}.
+     */
+    synchronized TakeOverOutcome markManualFallback(String reason) {
+        String prevCallId = this.callId;
+        String prevNumber = this.phoneNumber;
+        if (phase == Phase.MANUAL_FALLBACK) {
+            return new TakeOverOutcome(false, prevCallId, prevNumber, Phase.MANUAL_FALLBACK);
+        }
+        if (phase == Phase.TAKEN_OVER) {
+            return new TakeOverOutcome(false, prevCallId, prevNumber, Phase.TAKEN_OVER);
+        }
+        boolean owned = hasOverseerOwnedCall();
+        if (owned) {
+            this.phase = Phase.MANUAL_FALLBACK;
+            this.manualFallbackReason = (reason != null && !reason.isBlank()) ? reason : "manual_fallback";
+            return new TakeOverOutcome(true, prevCallId, prevNumber, this.phase);
+        }
+        resetLocked();
+        return new TakeOverOutcome(false, prevCallId, prevNumber, this.phase);
     }
 
     /**
@@ -196,6 +234,25 @@ final class PhoneLineCompanionGuard {
             // Owner took over the call; keep Marta detached and block new dials until all-idle/disconnected.
             if (isAllIdleOrDisconnected(ringingState, foregroundState, backgroundState)) {
                 resetLocked();
+            }
+            return Transition.ignore(phase);
+        }
+
+        if (phase == Phase.MANUAL_FALLBACK) {
+            // Duplex fell back to manual; keep Marta detached until all-idle/disconnected, then
+            // emit STOP_AND_END so foreground service/notification, wake lock, and call state clean up!
+            if (isAllIdleOrDisconnected(ringingState, foregroundState, backgroundState)) {
+                String endedCallId = this.callId;
+                String endedNumber = this.phoneNumber;
+                String mapped = mapPreciseForegroundState(foregroundState);
+                resetLocked();
+                return new Transition(
+                    ActionType.STOP_AND_END,
+                    endedCallId,
+                    endedNumber,
+                    mapped,
+                    Phase.IDLE
+                );
             }
             return Transition.ignore(phase);
         }
@@ -286,6 +343,7 @@ final class PhoneLineCompanionGuard {
         this.phase = Phase.IDLE;
         this.callId = null;
         this.phoneNumber = null;
+        this.manualFallbackReason = null;
         this.armExpiresAtMs = 0L;
     }
 

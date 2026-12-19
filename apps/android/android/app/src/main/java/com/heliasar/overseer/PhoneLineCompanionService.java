@@ -17,7 +17,8 @@ import androidx.core.app.NotificationCompat;
 /**
  * Lightweight {@code phoneCall} foreground service keeping Overseer's WebRTC, Shizuku audio
  * bridge, and SSE threads alive while the OEM phone dialer (e.g. Samsung Phone) is foregrounded
- * during an active outbound-only companion call.
+ * during an active outbound-only companion call — and switching immediately to explicit
+ * {@code manual_fallback} notification state if native audio fails to attach or stalls mid-call.
  */
 public final class PhoneLineCompanionService extends Service {
     private static final String TAG = "PhoneLineCompanionSvc";
@@ -27,14 +28,86 @@ public final class PhoneLineCompanionService extends Service {
     static final String EXTRA_CALL_ID = "callId";
     static final String EXTRA_PHONE_NUMBER = "phoneNumber";
     static final String EXTRA_ACTIVE = "active";
+    static final String EXTRA_MODE = "mode";
+    static final String EXTRA_FALLBACK_REASON = "fallbackReason";
+
+    static final String MODE_DIALING = "dialing";
+    static final String MODE_ACTIVE = "active";
+    static final String MODE_MANUAL_FALLBACK = "manual_fallback";
+
+    record NotificationCopy(String mode, String title, String text, boolean showTakeOverAction) {}
+
+    /** Pure-Java notification copy resolver tested directly in JVM unit tests. */
+    static NotificationCopy resolveNotificationCopy(
+        String rawMode,
+        String phoneNumber,
+        String fallbackReason
+    ) {
+        String mode = normalizeMode(rawMode);
+        String targetLabel = (phoneNumber != null && !phoneNumber.isBlank()) ? phoneNumber : "Active call";
+        if (MODE_MANUAL_FALLBACK.equals(mode)) {
+            String reasonSuffix = (fallbackReason != null && !fallbackReason.isBlank())
+                ? " (" + fallbackReason + ")"
+                : "";
+            return new NotificationCopy(
+                MODE_MANUAL_FALLBACK,
+                "Manual Fallback — Take Over Call",
+                targetLabel + " · AI audio detached" + reasonSuffix + " · Speak directly on handset",
+                true
+            );
+        }
+        if (MODE_ACTIVE.equals(mode)) {
+            return new NotificationCopy(
+                MODE_ACTIVE,
+                "Marta handling outbound call",
+                targetLabel + " · Tap Take Over to speak directly",
+                true
+            );
+        }
+        return new NotificationCopy(
+            MODE_DIALING,
+            "Marta dialing outbound call",
+            targetLabel + " · Connecting outbound call",
+            true
+        );
+    }
+
+    static String normalizeMode(String rawMode) {
+        if (MODE_MANUAL_FALLBACK.equals(rawMode)) return MODE_MANUAL_FALLBACK;
+        if (MODE_ACTIVE.equals(rawMode)) return MODE_ACTIVE;
+        return MODE_DIALING;
+    }
 
     static void startOrUpdate(Context context, String callId, String phoneNumber, boolean active) {
+        startOrUpdateMode(context, callId, phoneNumber, active ? MODE_ACTIVE : MODE_DIALING, null);
+    }
+
+    static void startOrUpdateManualFallback(
+        Context context,
+        String callId,
+        String phoneNumber,
+        String fallbackReason
+    ) {
+        startOrUpdateMode(context, callId, phoneNumber, MODE_MANUAL_FALLBACK, fallbackReason);
+    }
+
+    private static void startOrUpdateMode(
+        Context context,
+        String callId,
+        String phoneNumber,
+        String mode,
+        String fallbackReason
+    ) {
         if (context == null) return;
         Context appCtx = context.getApplicationContext();
+        String normalizedMode = normalizeMode(mode);
+        boolean active = MODE_ACTIVE.equals(normalizedMode);
         Intent intent = new Intent(appCtx, PhoneLineCompanionService.class)
             .putExtra(EXTRA_CALL_ID, callId)
             .putExtra(EXTRA_PHONE_NUMBER, phoneNumber)
-            .putExtra(EXTRA_ACTIVE, active);
+            .putExtra(EXTRA_ACTIVE, active)
+            .putExtra(EXTRA_MODE, normalizedMode)
+            .putExtra(EXTRA_FALLBACK_REASON, fallbackReason);
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 appCtx.startForegroundService(intent);
@@ -43,7 +116,7 @@ public final class PhoneLineCompanionService extends Service {
             }
         } catch (RuntimeException err) {
             Log.w(TAG, "Unable to start companion foreground service; falling back to notification: " + err.getMessage());
-            postFallbackNotification(appCtx, callId, phoneNumber, active);
+            postFallbackNotification(appCtx, callId, phoneNumber, normalizedMode, fallbackReason);
         }
     }
 
@@ -67,6 +140,17 @@ public final class PhoneLineCompanionService extends Service {
 
     @SuppressLint("MissingPermission")
     static Notification buildNotification(Context context, String callId, String phoneNumber, boolean active) {
+        return buildNotification(context, callId, phoneNumber, active ? MODE_ACTIVE : MODE_DIALING, null);
+    }
+
+    @SuppressLint("MissingPermission")
+    static Notification buildNotification(
+        Context context,
+        String callId,
+        String phoneNumber,
+        String mode,
+        String fallbackReason
+    ) {
         NotificationManager nm = context.getSystemService(NotificationManager.class);
         if (nm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             NotificationChannel channel = new NotificationChannel(
@@ -98,23 +182,22 @@ public final class PhoneLineCompanionService extends Service {
             PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
         );
 
-        String targetLabel = (phoneNumber != null && !phoneNumber.isBlank()) ? phoneNumber : "Active call";
-        String title = active ? "Marta handling outbound call" : "Marta dialing outbound call";
-        String text = active
-            ? targetLabel + " · Tap Take Over to speak directly"
-            : targetLabel + " · Connecting outbound call";
+        NotificationCopy copy = resolveNotificationCopy(mode, phoneNumber, fallbackReason);
+        boolean alertNow = MODE_MANUAL_FALLBACK.equals(copy.mode());
 
-        return new NotificationCompat.Builder(context, CHANNEL_ID)
+        NotificationCompat.Builder builder = new NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_voice_call)
-            .setContentTitle(title)
-            .setContentText(text)
+            .setContentTitle(copy.title())
+            .setContentText(copy.text())
             .setOngoing(true)
-            .setOnlyAlertOnce(true)
+            .setOnlyAlertOnce(!alertNow)
             .setCategory(NotificationCompat.CATEGORY_CALL)
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .addAction(0, "Take Over", takeOverPi)
-            .addAction(0, "Hang Up", hangupPi)
-            .build();
+            .setPriority(NotificationCompat.PRIORITY_HIGH);
+        if (copy.showTakeOverAction()) {
+            builder.addAction(0, "Take Over", takeOverPi);
+        }
+        builder.addAction(0, "Hang Up", hangupPi);
+        return builder.build();
     }
 
     @SuppressLint("MissingPermission")
@@ -122,12 +205,13 @@ public final class PhoneLineCompanionService extends Service {
         Context context,
         String callId,
         String phoneNumber,
-        boolean active
+        String mode,
+        String fallbackReason
     ) {
         NotificationManager nm = context.getSystemService(NotificationManager.class);
         if (nm == null) return;
         try {
-            nm.notify(NOTIFICATION_ID, buildNotification(context, callId, phoneNumber, active));
+            nm.notify(NOTIFICATION_ID, buildNotification(context, callId, phoneNumber, mode, fallbackReason));
         } catch (SecurityException err) {
             Log.w(TAG, "Unable to post fallback companion notification: " + err.getMessage());
         }
@@ -142,8 +226,13 @@ public final class PhoneLineCompanionService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         String callId = intent != null ? intent.getStringExtra(EXTRA_CALL_ID) : null;
         String phoneNumber = intent != null ? intent.getStringExtra(EXTRA_PHONE_NUMBER) : null;
+        String explicitMode = intent != null ? intent.getStringExtra(EXTRA_MODE) : null;
         boolean active = intent != null && intent.getBooleanExtra(EXTRA_ACTIVE, false);
-        Notification notification = buildNotification(this, callId, phoneNumber, active);
+        String resolvedMode = explicitMode != null
+            ? normalizeMode(explicitMode)
+            : (active ? MODE_ACTIVE : MODE_DIALING);
+        String fallbackReason = intent != null ? intent.getStringExtra(EXTRA_FALLBACK_REASON) : null;
+        Notification notification = buildNotification(this, callId, phoneNumber, resolvedMode, fallbackReason);
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 startForeground(
@@ -156,7 +245,7 @@ public final class PhoneLineCompanionService extends Service {
             }
         } catch (RuntimeException err) {
             Log.w(TAG, "startForeground failed for companion service: " + err.getMessage());
-            postFallbackNotification(this, callId, phoneNumber, active);
+            postFallbackNotification(this, callId, phoneNumber, resolvedMode, fallbackReason);
             stopSelf(startId);
         }
         return START_NOT_STICKY;
