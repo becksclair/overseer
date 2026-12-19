@@ -711,8 +711,6 @@ export class PhoneAuthThrottle {
       summary,
     };
 
-    // The failed-attempt budget is already durable. Atomically commit the inbox
-    // entry and its rate-limit marker so a crash cannot suppress an unsent alert.
     const deliver = () => {
       const stored = this.#store.get(record.scopeKey) ?? record;
       if (stored.lastAlertAt !== null && nowMs - stored.lastAlertAt < this.#alertCooldownMs)

@@ -107,9 +107,7 @@ function createItemHarness(item: PhoneInboxItem) {
     useId() {
       return "phone-inbox-transcript-test";
     },
-    useEffect() {
-      // Static expiration effects are not needed for transcript reveal checks.
-    },
+    useEffect() {},
   };
 
   const expand = (node: React.ReactNode): React.ReactNode => {

@@ -1554,7 +1554,6 @@ describe("Wave 1 phone end-to-end integration", () => {
       const first = await createWave1Fixture({ ledgerPath });
       try {
         await putPhoneLineSettings(first.runtime, settings);
-        // Fail after the inbox write, before its delivery marker can commit.
         first.ledger.database.exec(`CREATE TEMP TRIGGER reject_alert_marker
           BEFORE UPDATE ON phone_auth_throttle WHEN NEW.last_alert_at IS NOT NULL
           BEGIN SELECT RAISE(ABORT, 'injected marker fault'); END`);

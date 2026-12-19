@@ -1414,7 +1414,6 @@ function buildScrubbedTranscriptEntries(
   for (const event of events) {
     if (event.type !== "UserTurnFinal" && event.type !== "AssistantTurnFinal") continue;
     if (typeof event.payload.text !== "string") continue;
-    // Scrub the complete turn before chunking so secrets spanning a chunk boundary are removed.
     const text = collapseWhitespace(scrub(event.payload.text));
     if (!text) continue;
     includedTurns += 1;
@@ -2530,8 +2529,6 @@ export class OutboundErrandOrchestrator {
     request: PhoneDecisionReplyRequest,
     isCurrent?: () => boolean,
   ): Promise<PhoneDecisionReplyResponse> {
-    // Bind a private companion answer to the matching live notification, never
-    // to the public transcript. Hangup during scrubbing requires a fresh reply.
     const notification = isCurrent
       ? Array.from(this.#activeByPhoneSessionId.values()).find(
           (call) => call.kind === "owner_callback" && call.decisionCardId === request.cardId,
@@ -3277,8 +3274,6 @@ export class OutboundErrandOrchestrator {
       return { status: "aborted", errandId };
     }
 
-    // Never flatten typed facts into snippets: that would let an incidental
-    // phone number or receipt acquire the trust of an unrelated field.
     let resolvedVenueName = explicitVenue;
     let resolvedPhoneNumber = explicitPhoneNumber;
     let resolvedUsual: string | undefined = scrubbedConfirmedOrderDetails;
@@ -3440,7 +3435,6 @@ export class OutboundErrandOrchestrator {
         ? [...untrustedPhoneNumbers]
         : [];
 
-    // Free-form context (e.g. "ask for ETA") isn't a verified usual order.
     const missingUsual =
       referencesTheUsual && !resolvedUsual && (facts !== undefined || !scrubbedContextNotes);
 
@@ -6847,8 +6841,6 @@ export function createDaemonPreCallSources(
         let rawHits: readonly HindsightRecallHitRaw[] = [];
 
         if (deps.hindsightToolBinding) {
-          // Fixture tool binding is authoritative when present: never fall through to production
-          // Hindsight if the fixture binding is inactive, missing, or returns no hits.
           const binding = deps.hindsightToolBinding(active);
           if (!binding) return [];
           const tool =
@@ -7034,8 +7026,6 @@ export function createDaemonPreCallSources(
       return hits.flatMap((hit) => {
         if (!hit.tags?.includes("public_web")) return [];
         const snippet = scrubPersonalData(hit.snippet, { stripForbiddenSections: true });
-        // A list of nearby businesses is not an attribution. Require a single
-        // international number immediately after the requested name and an optional label.
         const venue = normalizeVenueIdentity(venueQuery);
         const numbers = [...snippet.matchAll(new RegExp(PHONE_CANDIDATE_RE))];
         const number = numbers.length === 1 ? numbers[0] : undefined;

@@ -2386,7 +2386,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (isPhoneCallSessionId(sessionId)) return "external_public";
     return undefined;
   };
-  // Serialize verification across calls, not just within a single caller's gate.
   const phoneAuthThrottle = new PhoneAuthThrottle({
     store: new SqlitePhoneAuthThrottleStore(ledger.database, { ensureSchema: false }),
     onSecurityAlert: ({ occurredAt, summary }) => {
@@ -2465,7 +2464,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       mergedMeta.allowOwnerEscalation !== undefined
         ? mergedMeta.allowOwnerEscalation
         : mergedMeta.callDirection === "outbound";
-    // One matcher per incoming call: all operator turns share its budget and cache.
     const mail = options.courierReceiptMail;
     let courier: OperatorToolBinding | undefined;
     if (mail && mergedMeta.callDirection === "inbound" && gate.authState === "external_public") {
@@ -5536,7 +5534,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           }
         : {}),
       issuePhoneUnlock: (deviceId, isCurrent) => {
-        // Never select among multiple calls. No phone identities or session IDs leave the daemon.
         if (activePhoneCalls.size !== 1) return;
         const call = activePhoneCalls.values().next().value;
         if (!call || call.phase !== "active" || call.callDirection !== "inbound") return;

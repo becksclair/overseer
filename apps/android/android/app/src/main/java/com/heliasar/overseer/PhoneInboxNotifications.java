@@ -250,7 +250,6 @@ public final class PhoneInboxNotifications {
             for (int index = 0; index < items.length(); index++) {
                 JSONObject item = items.optJSONObject(index);
                 if (item == null) continue;
-                // A linked decision is represented only by its authoritative pending card.
                 if (!item.optString("decisionCardId").isEmpty()) continue;
                 if (!"unread".equals(item.optString("state"))) continue;
                 String priority = item.optString("priority");

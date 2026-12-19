@@ -593,7 +593,6 @@ export class PhoneErrandStore {
     return () => this.#inboxListeners.delete(listener);
   }
 
-  // Coalesce synchronous changes and read only after the outer SQLite transaction.
   #inboxChanged() {
     if (this.#inboxDirty || !this.#inboxListeners.size) return;
     this.#inboxDirty = true;

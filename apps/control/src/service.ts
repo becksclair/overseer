@@ -3639,8 +3639,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
               outboundCompanionDeviceId: saved.outboundCompanionDeviceId,
               defaultOutboundDeviceRole: saved.defaultOutboundDeviceRole,
             });
-            // Role changes arrive on a different channel from owner chat. Erase
-            // private snapshots even when the original chat socket stays open.
             if (
               previous.outboundCompanionDeviceId &&
               phoneLineControl.deviceRole(previous.outboundCompanionDeviceId) !==
@@ -5948,7 +5946,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
     return current?.connectionEpoch === data.epoch && current.owner === "android";
   }
 
-  // Signal only; reauthorize each private read. Never replay an inbox event.
   const stopInboxChanges = ledger.phoneErrands.onInboxChange(() => {
     for (const [socket, data] of clients) {
       try {

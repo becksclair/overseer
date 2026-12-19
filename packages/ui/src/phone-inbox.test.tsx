@@ -188,9 +188,7 @@ function createItemHarness(initialProps: PhoneInboxItemCardProps) {
     useId() {
       return "phone-inbox-test";
     },
-    useEffect() {
-      // Timer and prop-reset effects are exercised by static expiration/focus tests.
-    },
+    useEffect() {},
   };
 
   const render = () => {

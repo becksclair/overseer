@@ -612,7 +612,6 @@ async function consumePendingPhoneInboxAction(): Promise<void> {
     if (target && (await phoneInboxHost.openNotificationTarget(target)))
       chatDrawerController.open();
   } catch {
-    // Notification targets are best-effort and never surface private errors.
   } finally {
     phoneInboxActionBusy = false;
   }

@@ -106,9 +106,7 @@ function createCardHarness(initialProps: PhoneDecisionCardProps) {
     useId() {
       return "phone-decision-card-test";
     },
-    useEffect() {
-      // Timer and prop-reset effects are exercised by the static expiration/revision tests.
-    },
+    useEffect() {},
   };
 
   const render = () => {

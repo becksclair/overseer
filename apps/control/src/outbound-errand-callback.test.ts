@@ -1047,7 +1047,6 @@ describe("Owner mid-call & post-disconnect resume (chat, decision card, owner ph
       });
       control.inProgress = true;
 
-      // Escalate with no live owner chat -> queues owner_callback while venue call is in progress.
       const esc = await orch.handleOwnerEscalation({
         escalationId: "esc-owner-cb",
         sessionId: "phone-venue-1",
@@ -1059,7 +1058,6 @@ describe("Owner mid-call & post-disconnect resume (chat, decision card, owner ph
       expect(esc.channel).toBe("owner_phone_callback");
       expect(esc.status).toBe("queued");
 
-      // Venue call ends -> line becomes idle -> queued owner_callback dials OWNER_SYNTHETIC_NUMBER!
       control.inProgress = false;
       await orch.handlePhoneCallEnded({
         phoneSessionId: "phone-venue-1",
@@ -1094,7 +1092,6 @@ describe("Owner mid-call & post-disconnect resume (chat, decision card, owner ph
         expect((await answer).status).toBe(mode === "ending" ? "invalid" : "accepted");
         expect(control.placeCalls).toHaveLength(2);
       }
-      // A verbal approval is never a trusted decision.
       control.inProgress = false;
       await orch.handlePhoneCallEnded({
         phoneSessionId: "phone-owner-cb-1",

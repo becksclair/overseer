@@ -3561,8 +3561,6 @@ describe("control service", () => {
         (await send("reply", { reply: { ...reply, singleUseNonce: card.singleUseNonce } })).result
           .status,
       ).toBe("accepted");
-      // External writers (e.g. throttle security alerts) notify an already-open
-      // owner chat even when the user hasn't requested another snapshot.
       const createdAt = new Date().toISOString();
       ledger.phoneErrands.upsertInboxItem({
         itemId: "alert",

@@ -1210,7 +1210,6 @@ export async function runFastPreCallResearch(
             fallbackGoal: scrubbedGoal,
           }),
         );
-        // The index is a pointer, not authority over a renamed or replaced note.
         const noteNames = ctx
           ? [ctx.businessName, ...ctx.aliases].map(normalizeComparisonText)
           : [];

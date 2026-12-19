@@ -15,7 +15,6 @@ import { Ledger } from "./ledger.ts";
 import { OutboundErrandOrchestrator, type OwnerChatDeliveryResult } from "./outbound-errand.ts";
 import type { PhoneLineSettingsRecord } from "./phone-line-settings.ts";
 
-// Strictly synthetic RFC-style numbers and synthetic test secrets.
 const REPAIR_SHOP_NUMBER = "+34900111222";
 const OWNER_SYNTHETIC_NUMBER = "+34600000111";
 const SYNTHETIC_IBAN = "ES91 2100 0418 4502 0005 1332";

@@ -1091,8 +1091,6 @@ export class PhoneTrustGate {
         };
       }
 
-      // The shared throttle or this gate's verification queue may have yielded
-      // while the call ended or the approving device lost its owner role.
       const check = this.#enrolledDeviceUnlock.verifyAndConsume(
         isCurrent && !isCurrent() ? { ...approval, deviceAuthenticated: false } : approval,
       );

@@ -206,7 +206,6 @@ export const phoneInboxSnapshotSchema = z
 
 export const PhoneInboxSnapshotSchema = phoneInboxSnapshotSchema;
 
-// Private request/response only; never append these payloads to a session event stream.
 const inboxRequest = { type: z.literal("phone_inbox.request"), requestId: boundedSafeString(128) };
 export const phoneInboxWsRequestSchema = z.discriminatedUnion("action", [
   z.strictObject({ ...inboxRequest, action: z.literal("get") }),
