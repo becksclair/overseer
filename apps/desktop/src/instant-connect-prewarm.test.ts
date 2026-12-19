@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   activateDesktopWarmPeer,
+  waitForMicrophoneAccess,
   DesktopInstantConnectPrewarmer,
   hasInboundAudioStarted,
   type DesktopWarmPeer,
@@ -325,6 +326,7 @@ describe("DesktopInstantConnectPrewarmer", () => {
       }),
       endCall: async () => {
         endCallCount += 1;
+        return true;
       },
     });
     await Bun.sleep(5);
@@ -367,6 +369,7 @@ describe("DesktopInstantConnectPrewarmer", () => {
       },
       endCall: async () => {
         cancelEndedRemote += 1;
+        return true;
       },
     });
     await Bun.sleep(5);
@@ -402,7 +405,7 @@ describe("DesktopInstantConnectPrewarmer", () => {
         ticketAgeMs: 420,
         refreshedCount: 0,
       }),
-      endCall: async () => {},
+      endCall: async () => true,
       nowMs: () => 123,
     });
     await Bun.sleep(5);
@@ -450,7 +453,7 @@ describe("DesktopInstantConnectPrewarmer", () => {
           fallbackReason: "binding_mismatch",
         };
       },
-      endCall: async () => {},
+      endCall: async () => true,
       recoverCall: async () => {
         throw new Error("no recovery on explicit rejection");
       },
@@ -480,6 +483,7 @@ describe("DesktopInstantConnectPrewarmer", () => {
       const fixture = makeInteractiveWarm();
       let active = true;
       let recovered = 0;
+      const ended: string[] = [];
       fixture.warm.audioTransceiver.sender.replaceTrack = async () => {
         throw new Error("promotion failed");
       };
@@ -498,7 +502,10 @@ describe("DesktopInstantConnectPrewarmer", () => {
             refreshedCount: 0,
           };
         },
-        endCall: async () => {},
+        endCall: async (id) => {
+          ended.push(id);
+          return true;
+        },
         recoverCall: async () => {
           expect(fixture.isClosed()).toBe(true);
           recovered++;
@@ -514,6 +521,11 @@ describe("DesktopInstantConnectPrewarmer", () => {
       if (scenario === "cleanup failure") await expect(result).rejects.toThrow("unconfirmed");
       else expect((await result).outcome).toBe(active ? "fallback" : "cancelled");
       expect(recovered).toBe(1);
+      expect(ended).toEqual(
+        scenario === "cancel during recovery" || scenario === "cleanup failure"
+          ? ["sess_bound"]
+          : [],
+      );
     });
   }
 
@@ -550,6 +562,7 @@ describe("DesktopInstantConnectPrewarmer", () => {
         },
         endCall: async (id) => {
           cleaned.push("end:" + id);
+          return true;
         },
         recoverCall: async (id) => {
           cleaned.push("recover:" + id);
@@ -571,6 +584,115 @@ describe("DesktopInstantConnectPrewarmer", () => {
             : [],
       );
       expect(f.isClosed()).toBe(true);
+    });
+  }
+
+  test("Chromium granted does not start a greeting before native permission resolves", async () => {
+    const native = Promise.withResolvers<{ granted: true }>();
+    const browser = Promise.resolve({ state: "granted" as const });
+    const never = new Promise<void>(() => {});
+    const abort = new AbortController();
+    let applied = false;
+    const gate = waitForMicrophoneAccess(native.promise, browser, never, abort.signal).then(() => {
+      applied = true;
+    });
+    await Bun.sleep(0);
+    expect(applied).toBe(false);
+    native.resolve({ granted: true });
+    await gate;
+    expect(applied).toBe(true);
+    const blocked = waitForMicrophoneAccess(new Promise(() => {}), browser, never, abort.signal);
+    abort.abort();
+    await expect(blocked).rejects.toThrow();
+  });
+
+  test("a POST admitted after early DELETE is finalized by exact provider ID", async () => {
+    const f = makeInteractiveWarm();
+    const abort = new AbortController();
+    const started = Promise.withResolvers<void>();
+    const reply = Promise.withResolvers<void>();
+    const ended = Promise.withResolvers<void>();
+    const attempts: string[] = [];
+    let bound = false;
+    const result = activateDesktopWarmPeer({
+      warm: f.warm,
+      signal: abort.signal,
+      micTracks: [{ readyState: "live" } as MediaStreamTrack],
+      isStillActive: () => !abort.signal.aborted,
+      activateConnection: async () => {
+        started.resolve();
+        await reply.promise;
+        bound = true;
+        return {
+          available: true,
+          ok: true,
+          providerSessionId: "sess_late",
+          connectMode: "instant_connect",
+          ticketAgeMs: 1,
+          refreshedCount: 0,
+        };
+      },
+      endCall: async (id) => {
+        attempts.push(id);
+        if (!bound) return false;
+        bound = false;
+        ended.resolve();
+        return true;
+      },
+      recoverCall: async () => {
+        throw new Error("cancel cannot recover");
+      },
+    });
+    f.channelTarget.dispatchEvent(
+      new MessageEvent("message", {
+        data: JSON.stringify({ type: "session.started", session: { id: "sess_late" } }),
+      }),
+    );
+    await started.promise;
+    abort.abort();
+    expect(await result).toEqual({ outcome: "cancelled", endedRemoteCall: false });
+    reply.resolve();
+    await ended.promise;
+    expect(attempts).toEqual(["sess_late", "sess_late"]);
+    expect(bound).toBe(false);
+  });
+
+  for (const stalled of ["channel close", "deadline"]) {
+    test(`stalled sender promotion is interrupted by ${stalled}`, async () => {
+      const f = makeInteractiveWarm();
+      const recovered: string[] = [];
+      f.warm.audioTransceiver.sender.replaceTrack = async () => {
+        if (stalled === "channel close") f.warm.events.channel.close();
+        await new Promise(() => {});
+      };
+      const result = activateDesktopWarmPeer({
+        warm: f.warm,
+        timeoutMs: stalled === "deadline" ? 50 : 10000,
+        micTracks: [{ readyState: "live" } as MediaStreamTrack],
+        isStillActive: () => true,
+        activateConnection: async () => ({
+          available: true,
+          ok: true,
+          providerSessionId: "sess_stall",
+          connectMode: "instant_connect",
+          ticketAgeMs: 1,
+          refreshedCount: 0,
+        }),
+        endCall: async () => false,
+        recoverCall: async (id) => {
+          recovered.push(id);
+        },
+      });
+      f.channelTarget.dispatchEvent(
+        new MessageEvent("message", {
+          data: JSON.stringify({ type: "session.started", session: { id: "sess_stall" } }),
+        }),
+      );
+      expect(await result).toMatchObject({
+        outcome: "fallback",
+        replacingProviderSessionId: "sess_stall",
+      });
+      expect(recovered).toEqual(["sess_stall"]);
     });
   }
 

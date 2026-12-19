@@ -31,12 +31,15 @@ async function capture() {
   return {
     posted,
     send: (data: string) => port.dispatchEvent(new MessageEvent("message", { data })),
-    tick(value: number | Float32Array) {
+    frame(value: number | Float32Array) {
       const input = typeof value === "number" ? new Float32Array(128).fill(value) : value;
       const output = new Float32Array(128);
       const running = processor.process([[input]], [[output]]);
       input.fill(0); // the browser reuses its buffers
-      return running ? output[0] : undefined;
+      return running ? output : undefined;
+    },
+    tick(value: number | Float32Array) {
+      return this.frame(value)?.[0];
     },
   };
 }
@@ -95,6 +98,54 @@ for (const [hz, level] of [
   });
 }
 
+for (const [hz, level, noise, start] of [
+  [60, 0.004, 0, "silence"],
+  [100, 0.004, 0, "speech"],
+  [59.99, 0.004, 0, "room"],
+  [500, 0.01, 0.0005, "room"],
+  [0, 0, 0.004, "room"],
+] as const) {
+  test(`returns live over ${hz} Hz + ${noise} broadband noise after ${start} at tap`, async () => {
+    const mic = await capture();
+    const heard: number[] = [];
+    let seed = 42;
+    for (let i = 0; i <= 3750; i++) {
+      if (i === 375) mic.send("open");
+      const room = Float32Array.from({ length: 128 }, (_, j) => {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        return (
+          level * Math.sin((2 * Math.PI * hz * (128 * i + j)) / 48000) +
+          noise * (seed / 2 ** 31 - 1)
+        );
+      });
+      const marker = i === 188 || i === 1500 || i === 3750;
+      const input = i === 0 && start !== "room" ? (start === "speech" ? 0.25 : 0) : room;
+      const sample = mic.tick(marker ? 0.5 : input);
+      if (sample === 0.25 || sample === 0.5) heard.push(i);
+    }
+    expect(heard).toEqual(start === "speech" ? [375, 563, 1500, 3750] : [563, 1500, 3750]);
+    expect(mic.posted).toEqual([]);
+  });
+}
+
+for (const hz of [100, 120, 150]) {
+  test(`a quiet standalone ${hz} Hz utterance resembling hum survives sample-for-sample`, async () => {
+    const mic = await capture();
+    const utterance = Array.from({ length: 100 }, (_frame, i) =>
+      Float32Array.from({ length: 128 }, (_, j) => {
+        const t = (2 * Math.PI * (128 * i + j)) / 48000;
+        return (
+          0.004 * (Math.sin(hz * t) + 0.35 * Math.cos(2 * hz * t)) * (1 + 0.015 * Math.sin(3 * t))
+        );
+      }),
+    );
+    for (const frame of utterance) expect(mic.tick(frame.slice())).toBe(0);
+    for (let i = utterance.length; i < 375; i++) mic.tick(0);
+    mic.send("open");
+    for (const frame of utterance) expect(mic.frame(0)).toEqual(frame);
+  });
+}
+
 for (const level of [0.0008, 0.004]) {
   test(`standalone soft speech and sustained vowels at ${level} survive without a loud marker`, async () => {
     const mic = await capture();
@@ -126,6 +177,21 @@ test("a quiet start needs no replay; cancellation discards buffered speech even 
   cancelled.send("open");
   expect(cancelled.tick(0.25)).toBeUndefined();
   expect(cancelled.posted).toEqual([]);
+});
+
+test("continuous quiet voiced audio is never skipped to catch up", async () => {
+  const mic = await capture();
+  const frames = Array.from({ length: 1200 }, (_frame, i) =>
+    Float32Array.from({ length: 128 }, (_, j) => {
+      const t = (2 * Math.PI * (i * 128 + j)) / 48000;
+      return 0.002 * (Math.sin(120 * t) + 0.35 * Math.cos(240 * t)) * (1 + 0.015 * Math.sin(3 * t));
+    }),
+  );
+  for (let i = 0; i < frames.length; i++) {
+    if (i === 375) mic.send("open");
+    const result = mic.frame(frames[i]!.slice());
+    if (i >= 375) expect(result).toEqual(frames[i - 375]!);
+  }
 });
 
 test("continuous speech survives compaction and a stalled transport fails explicitly", async () => {
