@@ -51,7 +51,12 @@ import {
   type EpisodeRefinerBrain,
 } from "./call-episodes.ts";
 import { fastPeekPointers } from "./context-pointer-peek.ts";
-import { renderLivePointerIndex } from "./context-pointers.ts";
+import {
+  computePointerIndexDelta,
+  renderLivePointerIndex,
+  type PointerIndexSnapshot,
+} from "./context-pointers.ts";
+import { refreshScopedPointers } from "./context-pointer-sources.ts";
 import {
   formatHindsightMemories,
   LiveContextBriefingBuilder,
@@ -1553,6 +1558,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     startedAtIso?: string;
     briefedFingerprints?: Set<string>;
     deliveredPeeks?: Set<string>;
+    pointerSnapshot?: PointerIndexSnapshot;
     ownerBriefingBlock?: string;
     ownerBriefingCovers?: readonly OwnerBriefingArea[];
     privateStartup?: boolean;
@@ -5329,6 +5335,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           return outboundErrands.handleOwnerEscalation(escalation);
         }),
       canPeekContext,
+      ...(t3Inspector && { pointerInspector: t3Inspector }),
       isPhoneCallSession: (sessionId) => isPhoneCallSessionId(sessionId),
       sessionTrustTier: (sessionId) => sessionTrustTier(sessionId),
       isPhoneCallActive: (sessionId) => {
@@ -6449,6 +6456,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 phoneCallSessions.delete(sessionId);
                 activePhoneCalls.delete(sessionId);
                 clearAutoPhoneTrustGate(sessionId);
+                updatePointerIndex(sessionId);
                 if (
                   intent?.connectionEpoch === connectionEpoch &&
                   intent.pendingMotion &&
@@ -7054,6 +7062,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   clearAutoPhoneTrustGate(sessionId);
                 }
               }
+              if (resolvedSessionChannel !== "phone_call" && analysisSwap !== "enter")
+                updatePointerIndex(sessionId);
               if (analysisSwap === "exit") {
                 drainHiddenLateOutcomesForActiveCall(sessionId, owner.connectionEpoch);
               }
@@ -7454,6 +7464,35 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           return [];
         }
       },
+      onWrapUpComplete: (
+        { errandId, outcome },
+        { originatingSessionId: id, originatingGeneration, createdAt },
+      ) => {
+        try {
+          if (
+            closing ||
+            !canPeekContext(id) ||
+            originatingGeneration !== ledger.operatorGeneration(id)?.threadGeneration
+          )
+            return;
+          // Only the errand's owner receives a handle. Never bind it to a caller transcript,
+          // phone number or a caller-supplied confirmation reference.
+          ledger.contextPointers.upsertPointer({
+            parentSessionId: id,
+            kind: "phone_call",
+            refId: errandId,
+            title: "Outbound phone errand",
+            summary: "Phone errand wrap-up: " + outcome.status,
+            state:
+              outcome.status === "failed" || outcome.status === "unanswered"
+                ? "failed"
+                : "completed",
+            createdAt,
+          });
+        } catch (error) {
+          options.onError?.(error);
+        }
+      },
       readSessionThreadGeneration: (ownerSessionId) =>
         ledger.operatorGeneration(ownerSessionId)?.threadGeneration ?? 1,
       asyncScrubber: options.phoneDataScrubber,
@@ -7462,6 +7501,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     });
   const unsubscribeWorkGraph = options.workGraph?.subscribe((snapshot) => {
     service.broadcastWorkGraphChanged(snapshot.sessionId, snapshot);
+    updatePointerIndex(snapshot.sessionId);
   });
   const unsubscribePlugins = options.plugins?.onChange((snapshot, brief) => {
     service.broadcastPluginsChanged(snapshot.fingerprint);
@@ -8692,7 +8732,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       return;
     return connection;
   };
-  const handleOpenAiContextCompacted = (call: CallIdentity) => {
+  const sendPointerIndex = (call: CallIdentity, full: boolean) => {
     if (
       closing ||
       !options.openAiRealtime?.addBackground ||
@@ -8702,22 +8742,38 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     try {
       const connection = pointerConnection(call);
       if (!connection) return;
-      connection.deliveredPeeks?.clear();
-      const recent = ledger.contextPointers.listPointers(call.voiceSessionId, {
-        kinds: ["episode", "live_fork"],
-      });
+      if (full) connection.deliveredPeeks?.clear();
+      refreshScopedPointers(
+        ledger,
+        call.voiceSessionId,
+        ledger.operatorGeneration(call.voiceSessionId)!.threadGeneration,
+      );
+      const recent = ledger.contextPointers.listPointers(call.voiceSessionId);
       const index = renderLivePointerIndex(recent, { locale: sessionLocale(call.voiceSessionId) });
-      if (index.text)
+      const delta =
+        full || !connection.pointerSnapshot
+          ? undefined
+          : computePointerIndexDelta(connection.pointerSnapshot, index.snapshot);
+      const brief = delta && !delta.truncated ? delta.text : index.text;
+      if (brief)
         options.openAiRealtime.addBackground({
           voiceSessionId: call.voiceSessionId,
           providerSessionId: call.providerSessionId,
-          brief: index.text,
+          brief,
           trust: index.hasUntrusted ? "untrusted" : "owner_memory",
         });
+      connection.pointerSnapshot = index.snapshot;
     } catch (error) {
       options.onError?.(error);
     }
   };
+
+  const handleOpenAiContextCompacted = (call: CallIdentity) => sendPointerIndex(call, true);
+  function updatePointerIndex(voiceSessionId: string) {
+    const connection = openAiConnections.get(voiceSessionId);
+    if (connection?.state === "ready" && connection.sessionChannel !== "phone_call")
+      sendPointerIndex({ voiceSessionId, providerSessionId: connection.providerSessionId }, false);
+  }
 
   // Both spoken-only recall and prepare_context can fire for the same utterance.
   // Keep immediate SQLite references independent from the slower memory and Brain lanes.
@@ -8726,8 +8782,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     try {
       const connection = pointerConnection(call);
       if (!connection) return;
+      refreshScopedPointers(
+        ledger,
+        call.voiceSessionId,
+        ledger.operatorGeneration(call.voiceSessionId)!.threadGeneration,
+      );
       const peek = fastPeekPointers({
         store: ledger.contextPointers,
+        subagents: ledger.subagents,
         parentSessionId: call.voiceSessionId,
         utterance,
       });
@@ -10440,6 +10502,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     handleOpenAiFunctionCall,
     handleOpenAiMemoryRecall,
     handleOpenAiContextCompacted,
+    canPeekContext,
     /**
      * Direct live/bridge phone-call control invocation. The OpenAI Live model has no native tool
      * channel in this gateway, so Wave 3's bridge (and the voice self-test harness) can call this

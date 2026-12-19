@@ -14,6 +14,8 @@ export const TOOL_SEARCH_TOOL_NAME = "tool_search";
 /** Everyday and subagent tools stay always-on so normal turns need zero extra search calls. */
 export const DEFAULT_CORE_BRAIN_TOOLS: ReadonlySet<string> = new Set([
   "memory_recall",
+  "peek_context",
+  "search_pointers",
   "list_plugins",
   "spawn_agent",
   "send_input",

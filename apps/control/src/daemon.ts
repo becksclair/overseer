@@ -109,6 +109,7 @@ import {
   OperatorDrivers,
   ollamaCloudFromEnvironment,
 } from "./operator-drivers.ts";
+import { brainPointerIndex } from "./context-pointer-sources.ts";
 import { phoneOperatorAccess } from "./phone-access.ts";
 import { fcmHandoffPush, fcmPhoneLineWakePush } from "./handoff-push.ts";
 import { resolveControlToken } from "./control-token.ts";
@@ -732,6 +733,7 @@ async function startDaemon(
   nodeRepl = new NodeReplWorkerPool({
     onStatusChange: (status) => workGraph.markDirty(status.sessionId),
   });
+  let allowPointerIndex: ((sessionId: string) => boolean) | undefined;
   let resolveSessionTrustTier: ((sessionId: string) => "owner" | "external_phone") | undefined;
   let resolveSessionPersona:
     | ((sessionId: string) => ReturnType<Ledger["personaSnapshot"]>)
@@ -759,6 +761,7 @@ async function startDaemon(
       return resolveSessionTrustTier?.(sessionId);
     },
     (sessionId) => resolveExternalPhoneContext?.(sessionId),
+    (threadId) => brainPointerIndex(ledger, threadId, (id) => allowPointerIndex?.(id) === true),
   );
   // Any subagent left running from a prior crashed/restarted daemon is marked interrupted;
   // idle/completed subagents survive restart and rehydrate lazily on send_input.
@@ -1676,6 +1679,7 @@ async function startDaemon(
       console.error("overseerd background operation failed:", errorMessage(error)),
   });
   voice = runtime;
+  allowPointerIndex = runtime.canPeekContext;
   resolveSessionTrustTier = runtime.sessionTrustTier;
   resolveSessionPersona = runtime.operatorPersonaSnapshot;
   resolveExternalPhoneContext = runtime.externalPhoneOperatorContext;

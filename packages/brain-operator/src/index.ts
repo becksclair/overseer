@@ -221,6 +221,11 @@ export type BrainOperatorOptions = {
    * If it throws, the thread does not open and nothing is recorded.
    */
   foregroundSystemPrompt?: (threadId: string) => string;
+  /** Per-open foreground index. Dynamic data never becomes part of the system prompt. */
+  foregroundPointerIndex?: (threadId: string) => {
+    consume(): string | undefined;
+    reset(): void;
+  };
   /** Project id that marks brain targets. */
   projectId?: string;
   /** Replaces the provider endpoint, for loopback tests only. */
@@ -605,6 +610,11 @@ export class BrainOperatorManager implements OperatorManagerContract {
         }),
         ...(this.#options.compaction && { compaction: this.#options.compaction }),
         ...(this.#options.onCompacted && { onCompacted: this.#options.onCompacted }),
+        ...(this.#options.foregroundPointerIndex &&
+          usageSurfaceForThread(threadId) === "brain" &&
+          policy.trustTier !== "external_phone" && {
+            pointerIndex: this.#options.foregroundPointerIndex(threadId),
+          }),
         onClose: (closed) => {
           if (this.#operators.get(closed.target.threadId) === closed) {
             this.#operators.delete(closed.target.threadId);
@@ -1078,6 +1088,7 @@ export const COMPACTION_SYSTEM_PROMPT = [
 ].join(" ");
 
 type OperatorDeps = {
+  pointerIndex?: ReturnType<NonNullable<BrainOperatorOptions["foregroundPointerIndex"]>>;
   models: MutableModels;
   model: Model<any>;
   /** Same-provider model lookup for turn-scoped skill frontmatter overrides. */
@@ -1631,11 +1642,6 @@ class BrainOperator implements OperatorContract {
           effectiveTrustTier === "external_phone"
             ? fence(this.#nonce!, PHONE_CALLER_SOURCE, action.text)
             : action.text;
-        const message = userMessage(
-          promptText,
-          effectiveTrustTier === "external_phone" ? undefined : action.deviceContext,
-          effectiveTrustTier === "external_phone" ? undefined : action.background,
-        );
         // Every prompt is admitted against a usable credential, including steers and queued ones.
         const unavailable = await this.#deps.checkAuth();
         if (unavailable) {
@@ -1681,6 +1687,26 @@ class BrainOperator implements OperatorContract {
           action.ingestionPolicy === "eligible" &&
           effectiveTrustTier !== "external_phone" &&
           !action.text.includes(REDACTED_PASSPHRASE_MARKER);
+        let pointerCue: string | undefined;
+        if (
+          effectiveTrustTier === "owner" &&
+          action.delivery !== "steer" &&
+          !tools?.desktop &&
+          tools?.tools.some((tool) => tool.name === "peek_context")
+        ) {
+          try {
+            pointerCue = this.#deps.pointerIndex?.consume();
+          } catch {
+            // Optional local recall must not prevent admission.
+            this.#deps.pointerIndex?.reset();
+          }
+        }
+        const message = userMessage(
+          promptText,
+          effectiveTrustTier === "external_phone" ? undefined : action.deviceContext,
+          effectiveTrustTier === "external_phone" ? undefined : action.background,
+          pointerCue,
+        );
         const background = action.background !== undefined;
         if (effectiveTrustTier === "external_phone") {
           this.#sources.add(PHONE_CALLER_SOURCE);
@@ -1700,6 +1726,7 @@ class BrainOperator implements OperatorContract {
             ...(idle && { run: this.#runs + 1 }),
           });
         } catch {
+          if (pointerCue) this.#deps.pointerIndex?.reset();
           return { kind: "rejected", commandId, reason: "the brain could not record the turn" };
         }
         this.#commands.set(message, commandId);
@@ -2442,6 +2469,7 @@ class BrainOperator implements OperatorContract {
         .length,
     );
     try {
+      this.#deps.pointerIndex?.reset();
       const res: unknown = this.#deps.onCompacted?.({
         threadId: this.target.threadId,
         compactedCount,
@@ -3226,11 +3254,17 @@ function toolText(text: string, isError = false): AgentToolResult<undefined> {
   return { content, details: undefined, ...(isError && { isError }) };
 }
 
-function userMessage(text: string, deviceContext?: string, background?: string): AgentMessage {
+function userMessage(
+  text: string,
+  deviceContext?: string,
+  background?: string,
+  pointerCue?: string,
+): AgentMessage {
   const content = [{ type: "text" as const, text }];
   if (deviceContext) content.push({ type: "text", text: `Device context: ${deviceContext}` });
   // A separate block after hers, so what memory may keep of the turn stays her words alone.
   if (background !== undefined) content.push({ type: "text", text: background });
+  if (pointerCue) content.push({ type: "text", text: pointerCue });
   return { role: "user", content, timestamp: Date.now() };
 }
 

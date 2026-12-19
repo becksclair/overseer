@@ -260,7 +260,9 @@ import {
 import {
   createContextPointerToolBinding,
   createSqliteContextPointerResolvers,
+  type ContextPointerPeekResolvers,
 } from "./context-pointer-peek.ts";
+import { refreshScopedPointers } from "./context-pointer-sources.ts";
 import { handleSessionPlanRoute, matchSessionPlanRoute } from "./session-plan-routes.ts";
 import {
   parseOptionalCallerNumber,
@@ -643,6 +645,7 @@ export type ControlServiceOptions = {
   /** Revision-checked shared plan checklist; defaults to a store on the ledger database. */
   sessionPlans?: SessionPlanStore;
   canPeekContext?: (sessionId: string) => boolean;
+  pointerInspector?: ContextPointerPeekResolvers["t3Inspector"];
   /**
    * The enabled learning library's saved procedures, for the local desktop owner's typed tasks.
    * Without it no procedure is offered, and no task is recorded as evidence to learn from.
@@ -6130,7 +6133,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
               store: ledger.contextPointers,
               currentSessionId: sessionId,
               trustTier: "owner",
-              resolvers: createSqliteContextPointerResolvers({ database: ledger.database }),
+              resolvers: createSqliteContextPointerResolvers({
+                database: ledger.database,
+                subagents: ledger.subagents,
+                routineTranscripts: ledger.routineTranscripts,
+                ...(options.pointerInspector && { t3Inspector: options.pointerInspector }),
+              }),
             })
           : undefined;
       const sessionPlanBinding =
@@ -6372,6 +6380,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
           }
           if (pointers?.tools.some((tool) => tool.name === name)) {
             if (!pointerAccess()) return denied;
+            try {
+              refreshScopedPointers(ledger, sessionId, expected.threadGeneration);
+            } catch (error) {
+              options.onError?.(error);
+            }
             const result = await pointers.invoke(name, args, call);
             if (call.signal?.aborted || !pointerAccess()) return denied;
             if (isUntrustedToolResult(result)) turnTainted = true;

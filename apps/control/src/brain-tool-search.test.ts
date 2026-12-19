@@ -302,7 +302,14 @@ test("wrapping a 34-tool registry defers schemas and cuts upfront tokens by over
   const afterTokens = estimateTokens(wrapped.tools);
 
   expect(wrapped).not.toBe(binding);
-  expect(toolNames(wrapped)).toHaveLength(DEFAULT_CORE_BRAIN_TOOLS.size + 1);
+  expect(toolNames(wrapped).toSorted()).toEqual(
+    [
+      ...binding.tools
+        .filter((tool) => DEFAULT_CORE_BRAIN_TOOLS.has(tool.name))
+        .map((tool) => tool.name),
+      TOOL_SEARCH_TOOL_NAME,
+    ].toSorted(),
+  );
   expect(toolNames(wrapped)).toContain(TOOL_SEARCH_TOOL_NAME);
   expect(toolNames(wrapped)).toContain("end_phone_call");
   expect(toolNames(wrapped)).toContain("send_dtmf");

@@ -10,6 +10,7 @@ import {
   foregroundCatalog,
   isForegroundModel,
   BrainOperatorManager,
+  type BrainOperatorOptions,
   type BrainDiagnostic,
   type BrainTranscripts,
   type BrainUsageEvent,
@@ -225,6 +226,7 @@ export function brainFromEnvironment(
   resolveExternalPhoneContext?: (
     sessionId: string,
   ) => { operatorPromptOverride?: string; extraGuidance?: string } | undefined,
+  foregroundPointerIndex?: BrainOperatorOptions["foregroundPointerIndex"],
 ): BrainDriver {
   const fireworksKeyFile = fireworksKeyFromEnvironment(environment, allowFireworksPluginRoute);
   const foregroundFireworks = isForegroundModel(environment.OVERSEER_BRAIN_MODEL);
@@ -234,6 +236,7 @@ export function brainFromEnvironment(
       credentialsFile: environment.OVERSEER_BRAIN_CREDENTIALS,
     }),
     systemPrompt: BRAIN_SYSTEM_PROMPT,
+    ...(foregroundPointerIndex && { foregroundPointerIndex }),
     ...(sessionPersona && {
       foregroundSystemPrompt: (threadId: string) => {
         const sessionId = parseThreadId(threadId).voiceSessionId;
