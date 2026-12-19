@@ -33,6 +33,7 @@ import {
   type SpeakerAttributedFact,
 } from "@overseer/protocol";
 import { z } from "zod";
+import { migratePhoneAuthThrottle } from "./phone-auth-throttle.ts";
 import { normalizeE164PhoneNumber } from "./phone-trust-gate.ts";
 
 export type CallbackMatchMode = "none" | "single_exact" | "ambiguous_multiple" | "no_number_match";
@@ -59,11 +60,39 @@ export type ClaimEffectResult =
   | { claimed: true }
   | { claimed: false; status: "claimed" | "completed"; externalRef?: string };
 
+export const IDEMPOTENT_RECONCILABLE_EFFECT_TYPES: ReadonlySet<PhoneErrandEffectType> = new Set([
+  "owner_chat_notify",
+  "now_followup_open",
+  "now_followup_close",
+  "calendar_upsert",
+  "hindsight_retain",
+  "inbox_upsert",
+]);
+
+export const NON_IDEMPOTENT_COMMITMENT_EFFECT_TYPES: ReadonlySet<PhoneErrandEffectType> = new Set([
+  "retry_dial",
+  "alternate_venue_dial",
+  "commitment_commit",
+]);
+
+/** Normalizes any valid ISO-8601 datetime (including offset forms like `+02:00`) to canonical UTC `.toISOString()`. */
+export function toCanonicalUtcIso(value: string): string {
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : value;
+}
+
+function toOptionalCanonicalUtcIso(value: string | null | undefined): string | null {
+  if (!value) return null;
+  return toCanonicalUtcIso(value);
+}
+
 export type StartupRecoveryResult = {
   recoveredUncertainErrands: PhoneErrandRecord[];
   preservedWaitingErrands: PhoneErrandRecord[];
   preservedAwaitingOwnerInput: PhoneErrandRecord[];
   preservedScheduledRetries: PhoneErrandRecord[];
+  recoveredReclaimableEffects: string[];
+  quarantinedCommitmentEffects: string[];
 };
 
 type PhoneErrandRow = {
@@ -107,6 +136,7 @@ type PhoneErrandAttemptRow = {
   outcome_classification: string | null;
   extracted_facts_json: string;
   scrubbed_summary: string | null;
+  wrapup_completed: number;
   created_at: string;
 };
 
@@ -247,6 +277,7 @@ export function migrateSkyPhoneErrands(database: Database): void {
       ),
       extracted_facts_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(extracted_facts_json)),
       scrubbed_summary TEXT,
+      wrapup_completed INTEGER NOT NULL DEFAULT 0 CHECK (wrapup_completed IN (0, 1)),
       created_at TEXT NOT NULL
     ) STRICT;
 
@@ -327,28 +358,35 @@ export function migrateSkyPhoneErrands(database: Database): void {
       ON phone_decision_cards (session_id, state);
     CREATE INDEX IF NOT EXISTS phone_decision_cards_expires_idx
       ON phone_decision_cards (expires_at);
-
-    CREATE TABLE IF NOT EXISTS phone_auth_throttle (
-      scope_key TEXT PRIMARY KEY,
-      window_started_at TEXT NOT NULL,
-      failed_attempts_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(failed_attempts_json)),
-      cooldown_until TEXT,
-      total_lockouts INTEGER NOT NULL DEFAULT 0 CHECK (total_lockouts >= 0),
-      last_alert_at TEXT,
-      updated_at TEXT NOT NULL
-    ) STRICT;
   `);
+
+  migratePhoneAuthThrottle(database);
+
+  const attemptCols = database
+    .query<{ name: string }, []>("PRAGMA table_info(phone_errand_attempts)")
+    .all();
+  if (!attemptCols.some((col) => col.name === "wrapup_completed")) {
+    database.exec(
+      "ALTER TABLE phone_errand_attempts ADD COLUMN wrapup_completed INTEGER NOT NULL DEFAULT 0 CHECK (wrapup_completed IN (0, 1));",
+    );
+  }
 }
 
-/** Removes session-owned phone errand, inbox, and decision card rows on confirmed history deletion. */
+/**
+ * Removes session-owned phone errand, inbox, decision card, and attempt rows on confirmed history
+ * deletion. Deleting a transient phone call session deletes its attempt and clears
+ * `active_phone_session_id` without destroying the owner's durable errand row.
+ */
 export function purgePhoneErrandsForSession(database: Database, sessionId: string): void {
   database.query("DELETE FROM phone_inbox_items WHERE session_id = ?").run(sessionId);
   database.query("DELETE FROM phone_decision_cards WHERE session_id = ?").run(sessionId);
+  database.query("DELETE FROM phone_errand_attempts WHERE phone_session_id = ?").run(sessionId);
   database
     .query(
-      "DELETE FROM phone_errands WHERE originating_session_id = ? OR active_phone_session_id = ?",
+      "UPDATE phone_errands SET active_phone_session_id = NULL WHERE active_phone_session_id = ?",
     )
-    .run(sessionId, sessionId);
+    .run(sessionId);
+  database.query("DELETE FROM phone_errands WHERE originating_session_id = ?").run(sessionId);
 }
 
 const phoneArraySchema = z.array(z.string());
@@ -570,8 +608,8 @@ export class PhoneErrandStore {
   }
 
   createErrand(input: CreatePhoneErrandInput): PhoneErrandRecord {
-    const nowIso = input.createdAt ?? new Date().toISOString();
-    const updatedAt = input.updatedAt ?? nowIso;
+    const nowIso = toCanonicalUtcIso(input.createdAt ?? new Date().toISOString());
+    const updatedAt = toCanonicalUtcIso(input.updatedAt ?? nowIso);
     const normalizedPhone =
       normalizeE164PhoneNumber(input.normalizedPhone) ?? input.normalizedPhone;
     const alternatePhones = [
@@ -580,7 +618,7 @@ export class PhoneErrandStore {
           .map((phone) => normalizeE164PhoneNumber(phone))
           .filter((phone): phone is string => Boolean(phone && phone !== normalizedPhone)),
       ),
-    ];
+    ].slice(-16);
     const validated = phoneErrandRecordSchema.parse({
       errandId: input.errandId,
       originatingSessionId: input.originatingSessionId,
@@ -591,22 +629,29 @@ export class PhoneErrandStore {
       state: input.state,
       outcomeClassification: input.outcomeClassification ?? null,
       brief: input.brief ?? null,
-      policy: input.policy ?? null,
+      policy: input.policy
+        ? {
+            ...input.policy,
+            ...(input.policy.callbackDeadlineAt
+              ? { callbackDeadlineAt: toCanonicalUtcIso(input.policy.callbackDeadlineAt) }
+              : {}),
+          }
+        : null,
       acceptedTerms: input.acceptedTerms ?? null,
       pendingQuestion: input.pendingQuestion ?? null,
-      callbackExpectedUntil: input.callbackExpectedUntil ?? null,
+      callbackExpectedUntil: toOptionalCanonicalUtcIso(input.callbackExpectedUntil),
       callbackWindowText: input.callbackWindowText ?? null,
       nowFollowupId: input.nowFollowupId ?? null,
       nowFollowupSection: input.nowFollowupSection ?? null,
       calendarEventId: input.calendarEventId ?? null,
       commitmentLocked: input.commitmentLocked ?? false,
       retryCount: input.retryCount ?? 0,
-      nextRetryAt: input.nextRetryAt ?? null,
+      nextRetryAt: toOptionalCanonicalUtcIso(input.nextRetryAt),
       activePhoneSessionId: input.activePhoneSessionId ?? null,
       lastEscalationId: input.lastEscalationId ?? null,
       createdAt: nowIso,
       updatedAt,
-      completedAt: input.completedAt ?? null,
+      completedAt: toOptionalCanonicalUtcIso(input.completedAt),
       recordCalls: false,
     });
 
@@ -713,12 +758,12 @@ export class PhoneErrandStore {
                   .map((p) => normalizeE164PhoneNumber(p))
                   .filter((p): p is string => Boolean(p && p !== normalizedPhone)),
               ),
-            ]
+            ].slice(-16)
           : existing.alternatePhones;
 
       // Single-commitment lock is monotonic: once locked, never implicitly unlocked.
       const commitmentLocked = existing.commitmentLocked || patch.commitmentLocked === true;
-      const updatedAt = patch.updatedAt ?? new Date().toISOString();
+      const updatedAt = toCanonicalUtcIso(patch.updatedAt ?? new Date().toISOString());
 
       const merged = phoneErrandRecordSchema.parse({
         ...existing,
@@ -731,11 +776,22 @@ export class PhoneErrandStore {
           ? { outcomeClassification: patch.outcomeClassification }
           : {}),
         ...(patch.brief !== undefined ? { brief: patch.brief } : {}),
-        ...(patch.policy !== undefined ? { policy: patch.policy } : {}),
+        ...(patch.policy !== undefined
+          ? {
+              policy: patch.policy
+                ? {
+                    ...patch.policy,
+                    ...(patch.policy.callbackDeadlineAt
+                      ? { callbackDeadlineAt: toCanonicalUtcIso(patch.policy.callbackDeadlineAt) }
+                      : {}),
+                  }
+                : null,
+            }
+          : {}),
         ...(patch.acceptedTerms !== undefined ? { acceptedTerms: patch.acceptedTerms } : {}),
         ...(patch.pendingQuestion !== undefined ? { pendingQuestion: patch.pendingQuestion } : {}),
         ...(patch.callbackExpectedUntil !== undefined
-          ? { callbackExpectedUntil: patch.callbackExpectedUntil }
+          ? { callbackExpectedUntil: toOptionalCanonicalUtcIso(patch.callbackExpectedUntil) }
           : {}),
         ...(patch.callbackWindowText !== undefined
           ? { callbackWindowText: patch.callbackWindowText }
@@ -747,14 +803,18 @@ export class PhoneErrandStore {
         ...(patch.calendarEventId !== undefined ? { calendarEventId: patch.calendarEventId } : {}),
         commitmentLocked,
         ...(patch.retryCount !== undefined ? { retryCount: patch.retryCount } : {}),
-        ...(patch.nextRetryAt !== undefined ? { nextRetryAt: patch.nextRetryAt } : {}),
+        ...(patch.nextRetryAt !== undefined
+          ? { nextRetryAt: toOptionalCanonicalUtcIso(patch.nextRetryAt) }
+          : {}),
         ...(patch.activePhoneSessionId !== undefined
           ? { activePhoneSessionId: patch.activePhoneSessionId }
           : {}),
         ...(patch.lastEscalationId !== undefined
           ? { lastEscalationId: patch.lastEscalationId }
           : {}),
-        ...(patch.completedAt !== undefined ? { completedAt: patch.completedAt } : {}),
+        ...(patch.completedAt !== undefined
+          ? { completedAt: toOptionalCanonicalUtcIso(patch.completedAt) }
+          : {}),
         updatedAt,
         recordCalls: false,
       });
@@ -821,7 +881,7 @@ export class PhoneErrandStore {
   lockCommitment(errandId: string, nowIso = new Date().toISOString()): boolean {
     const result = this.#database
       .query("UPDATE phone_errands SET commitment_locked = 1, updated_at = ? WHERE errand_id = ?")
-      .run(nowIso, errandId);
+      .run(toCanonicalUtcIso(nowIso), errandId);
     return result.changes > 0;
   }
 
@@ -843,8 +903,10 @@ export class PhoneErrandStore {
     outcomeClassification?: PhoneErrandOutcomeClassification | null;
     extractedFacts?: readonly SpeakerAttributedFact[];
     scrubbedSummary?: string | null;
+    wrapupCompleted?: boolean;
     createdAt?: string;
   }): PhoneErrandAttempt {
+    const startedAt = toCanonicalUtcIso(input.startedAt);
     const validated = phoneErrandAttemptSchema.parse({
       attemptId: input.attemptId ?? `att_${randomUUID()}`,
       errandId: input.errandId,
@@ -854,13 +916,13 @@ export class PhoneErrandStore {
         ? (normalizeE164PhoneNumber(input.callerNumberNormalized) ?? null)
         : null,
       matchConfidence: input.matchConfidence ?? null,
-      startedAt: input.startedAt,
-      endedAt: input.endedAt ?? null,
+      startedAt,
+      endedAt: toOptionalCanonicalUtcIso(input.endedAt),
       connected: input.connected,
       outcomeClassification: input.outcomeClassification ?? null,
       extractedFacts: [...(input.extractedFacts ?? [])],
       scrubbedSummary: input.scrubbedSummary ?? null,
-      createdAt: input.createdAt ?? input.startedAt,
+      createdAt: toCanonicalUtcIso(input.createdAt ?? startedAt),
     });
 
     this.#database
@@ -869,8 +931,8 @@ export class PhoneErrandStore {
         INSERT INTO phone_errand_attempts (
           attempt_id, errand_id, direction, phone_session_id, caller_number_normalized,
           match_confidence, started_at, ended_at, connected, outcome_classification,
-          extracted_facts_json, scrubbed_summary, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          extracted_facts_json, scrubbed_summary, wrapup_completed, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `,
       )
       .run(
@@ -886,10 +948,85 @@ export class PhoneErrandStore {
         validated.outcomeClassification ?? null,
         JSON.stringify(validated.extractedFacts),
         validated.scrubbedSummary ?? null,
+        input.wrapupCompleted ? 1 : 0,
         validated.createdAt,
       );
 
     return validated;
+  }
+
+  /**
+   * Idempotently records an attempt for `phoneSessionId` (returning any pre-existing row from a
+   * crashed wrap-up attempt instead of inserting a duplicate).
+   */
+  recordAttemptIfAbsent(input: {
+    attemptId?: string;
+    errandId: string;
+    direction: "inbound" | "outbound";
+    phoneSessionId?: string | null;
+    callerNumberNormalized?: string | null;
+    matchConfidence?:
+      | "direct_outbound"
+      | "single_exact"
+      | "corroborated_tool"
+      | "corroborated_transcript"
+      | null;
+    startedAt: string;
+    endedAt?: string | null;
+    connected: boolean;
+    outcomeClassification?: PhoneErrandOutcomeClassification | null;
+    extractedFacts?: readonly SpeakerAttributedFact[];
+    scrubbedSummary?: string | null;
+    createdAt?: string;
+  }): { attempt: PhoneErrandAttempt; created: boolean; wrapupCompleted: boolean } {
+    return this.#runTx(() => {
+      if (input.phoneSessionId) {
+        const existing = this.#database
+          .query<PhoneErrandAttemptRow, [string]>(
+            "SELECT * FROM phone_errand_attempts WHERE phone_session_id = ? LIMIT 1",
+          )
+          .get(input.phoneSessionId);
+        if (existing) {
+          return {
+            attempt: rowToAttempt(existing),
+            created: false,
+            wrapupCompleted: existing.wrapup_completed === 1,
+          };
+        }
+      }
+      const attempt = this.recordAttempt({ ...input, wrapupCompleted: false });
+      return { attempt, created: true, wrapupCompleted: false };
+    });
+  }
+
+  getAttemptByPhoneSession(
+    phoneSessionId: string,
+  ): { attempt: PhoneErrandAttempt; wrapupCompleted: boolean } | undefined {
+    const row = this.#database
+      .query<PhoneErrandAttemptRow, [string]>(
+        "SELECT * FROM phone_errand_attempts WHERE phone_session_id = ? LIMIT 1",
+      )
+      .get(phoneSessionId);
+    if (!row) return undefined;
+    return {
+      attempt: rowToAttempt(row),
+      wrapupCompleted: row.wrapup_completed === 1,
+    };
+  }
+
+  hasCompletedWrapupForPhoneSession(phoneSessionId: string): boolean {
+    const row = this.#database
+      .query<{ found: number }, [string]>(
+        "SELECT 1 AS found FROM phone_errand_attempts WHERE phone_session_id = ? AND wrapup_completed = 1 LIMIT 1",
+      )
+      .get(phoneSessionId);
+    return row !== null;
+  }
+
+  markAttemptWrapupCompleted(phoneSessionId: string): void {
+    this.#database
+      .query("UPDATE phone_errand_attempts SET wrapup_completed = 1 WHERE phone_session_id = ?")
+      .run(phoneSessionId);
   }
 
   listAttempts(errandId: string): PhoneErrandAttempt[] {
@@ -922,6 +1059,7 @@ export class PhoneErrandStore {
     payloadHash: string,
     nowIso = new Date().toISOString(),
   ): ClaimEffectResult {
+    const canonicalNow = toCanonicalUtcIso(nowIso);
     return this.#runTx(() => {
       const existing = this.#database
         .query<PhoneErrandEffectRow, [string]>(
@@ -943,7 +1081,7 @@ export class PhoneErrandStore {
             ...(existing.external_ref ? { externalRef: existing.external_ref } : {}),
           };
         }
-        // Previously failed -> re-claim cleanly.
+        // Previously failed (or recovered reclaimable idempotent effect) -> re-claim cleanly.
         this.#database
           .query(
             `
@@ -952,7 +1090,7 @@ export class PhoneErrandStore {
             WHERE effect_key = ?
           `,
           )
-          .run(payloadHash, nowIso, effectKey);
+          .run(payloadHash, canonicalNow, effectKey);
         return { claimed: true as const };
       }
 
@@ -964,7 +1102,7 @@ export class PhoneErrandStore {
           ) VALUES (?, ?, ?, 'claimed', NULL, ?, ?, NULL)
         `,
         )
-        .run(effectKey, errandId, effectType, payloadHash, nowIso);
+        .run(effectKey, errandId, effectType, payloadHash, canonicalNow);
       return { claimed: true as const };
     });
   }
@@ -978,7 +1116,7 @@ export class PhoneErrandStore {
         WHERE effect_key = ?
       `,
       )
-      .run(externalRef ?? null, nowIso, effectKey);
+      .run(externalRef ?? null, toCanonicalUtcIso(nowIso), effectKey);
   }
 
   failEffect(effectKey: string): void {
@@ -1008,9 +1146,15 @@ export class PhoneErrandStore {
   }
 
   /**
-   * Returns all open errands awaiting a venue callback or owner input, along with caller-ID
-   * match classification (`single_exact`, `ambiguous_multiple`, `no_number_match`, or `none`).
-   * Caller ID is strictly a hint, never authentication.
+   * Returns open errands strictly in `awaiting_venue_callback` for inbound callback matching,
+   * along with caller-ID match classification (`single_exact`, `ambiguous_multiple`,
+   * `no_number_match`, or `none`).
+   *
+   * Security invariant:
+   * - Caller ID is strictly a hint, NEVER authentication.
+   * - `awaiting_owner_input` errands are NEVER eligible for inbound venue callback matching
+   *   (they are exposed only in `awaitingOwnerInputErrands` for inspection, never in
+   *   `numberMatched` or `allOpenCallbackErrands`).
    */
   findPendingCallbackCandidates(
     normalizedCallerNumber: string | null | undefined,
@@ -1029,12 +1173,12 @@ export class PhoneErrandStore {
     const awaitingCallback = allOpen.filter((errand) => errand.state === "awaiting_venue_callback");
     const awaitingOwnerInput = allOpen.filter((errand) => errand.state === "awaiting_owner_input");
 
-    if (allOpen.length === 0) {
+    if (awaitingCallback.length === 0) {
       return {
         matchMode: "none",
         numberMatched: [],
         allOpenCallbackErrands: [],
-        awaitingOwnerInputErrands: [],
+        awaitingOwnerInputErrands: awaitingOwnerInput,
       };
     }
 
@@ -1044,10 +1188,8 @@ export class PhoneErrandStore {
         caller && (errand.normalizedPhone === caller || errand.alternatePhones.includes(caller)),
       );
 
-    // Prefer awaiting_venue_callback matches when checking caller ID, falling back to any open awaiting errand.
-    const callbackNumberMatched = awaitingCallback.filter(matchesCaller);
-    const numberMatched =
-      callbackNumberMatched.length > 0 ? callbackNumberMatched : allOpen.filter(matchesCaller);
+    // Strictly match ONLY `awaiting_venue_callback` errands — NEVER fall back to `awaiting_owner_input`.
+    const numberMatched = awaitingCallback.filter(matchesCaller);
 
     let matchMode: CallbackMatchMode;
     if (numberMatched.length === 1) {
@@ -1061,12 +1203,13 @@ export class PhoneErrandStore {
     return {
       matchMode,
       numberMatched,
-      allOpenCallbackErrands: awaitingCallback.length > 0 ? awaitingCallback : allOpen,
+      allOpenCallbackErrands: awaitingCallback,
       awaitingOwnerInputErrands: awaitingOwnerInput,
     };
   }
 
   listDueCallbackDeadlines(nowIso: string): PhoneErrandRecord[] {
+    const canonicalNow = toCanonicalUtcIso(nowIso);
     const rows = this.#database
       .query<PhoneErrandRow, [string]>(
         `
@@ -1077,11 +1220,12 @@ export class PhoneErrandStore {
         ORDER BY callback_expected_until ASC
       `,
       )
-      .all(nowIso);
+      .all(canonicalNow);
     return rows.map(rowToErrand);
   }
 
   listDueRetries(nowIso: string): PhoneErrandRecord[] {
+    const canonicalNow = toCanonicalUtcIso(nowIso);
     const rows = this.#database
       .query<PhoneErrandRow, [string]>(
         `
@@ -1092,20 +1236,21 @@ export class PhoneErrandStore {
         ORDER BY next_retry_at ASC
       `,
       )
-      .all(nowIso);
+      .all(canonicalNow);
     return rows.map(rowToErrand);
   }
 
   createDecisionCard(input: CreateDecisionCardInput): PhoneDecisionCard {
     return this.#runTx(() => {
-      const createdAt = input.createdAt ?? new Date().toISOString();
+      const createdAt = toCanonicalUtcIso(input.createdAt ?? new Date().toISOString());
       const createdMs = Date.parse(createdAt);
-      const expiresAt =
+      const expiresAt = toCanonicalUtcIso(
         input.expiresAt ??
-        new Date(
-          (Number.isFinite(createdMs) ? createdMs : Date.now()) +
-            PHONE_DECISION_CARD_DEFAULT_TTL_MS,
-        ).toISOString();
+          new Date(
+            (Number.isFinite(createdMs) ? createdMs : Date.now()) +
+              PHONE_DECISION_CARD_DEFAULT_TTL_MS,
+          ).toISOString(),
+      );
 
       let nextRevision = 1;
       if (input.errandId) {
@@ -1190,16 +1335,26 @@ export class PhoneErrandStore {
     return row ? rowToDecisionCard(row) : undefined;
   }
 
+  updateDecisionCardSession(cardId: string, sessionId: string): void {
+    this.#database
+      .query(
+        "UPDATE phone_decision_cards SET session_id = ? WHERE card_id = ? AND state = 'pending'",
+      )
+      .run(sessionId, cardId);
+  }
+
   listPendingDecisionCards(nowIso = new Date().toISOString()): PhoneDecisionCard[] {
+    const canonicalNow = toCanonicalUtcIso(nowIso);
     const rows = this.#database
       .query<PhoneDecisionCardRow, [string]>(
         `
         SELECT * FROM phone_decision_cards
         WHERE state = 'pending' AND expires_at > ?
         ORDER BY created_at DESC
+        LIMIT 50
       `,
       )
-      .all(nowIso);
+      .all(canonicalNow);
     return rows.map(rowToDecisionCard);
   }
 
@@ -1212,6 +1367,7 @@ export class PhoneErrandStore {
     rawRequest: PhoneDecisionReplyRequest,
     nowIso = new Date().toISOString(),
   ): PhoneDecisionReplyResponse {
+    const canonicalNow = toCanonicalUtcIso(nowIso);
     const parsed = phoneDecisionReplyRequestSchema.safeParse(rawRequest);
     if (!parsed.success) {
       return {
@@ -1262,7 +1418,7 @@ export class PhoneErrandStore {
         };
       }
 
-      if (card.state === "expired" || card.expiresAt <= nowIso) {
+      if (card.state === "expired" || toCanonicalUtcIso(card.expiresAt) <= canonicalNow) {
         if (card.state === "pending") {
           this.#database
             .query("UPDATE phone_decision_cards SET state = 'expired' WHERE card_id = ?")
@@ -1326,7 +1482,13 @@ export class PhoneErrandStore {
           WHERE card_id = ? AND state = 'pending' AND revision = ?
         `,
         )
-        .run(JSON.stringify(answerPayload), idempotencyKey, nowIso, card.cardId, card.revision);
+        .run(
+          JSON.stringify(answerPayload),
+          idempotencyKey,
+          canonicalNow,
+          card.cardId,
+          card.revision,
+        );
 
       const updated = this.getDecisionCard(card.cardId)!;
       return {
@@ -1339,7 +1501,13 @@ export class PhoneErrandStore {
   }
 
   upsertInboxItem(rawItem: PhoneInboxItem): PhoneInboxItem {
-    const item = phoneInboxItemSchema.parse(rawItem);
+    const item = phoneInboxItemSchema.parse({
+      ...rawItem,
+      createdAt: toCanonicalUtcIso(rawItem.createdAt),
+      updatedAt: toCanonicalUtcIso(rawItem.updatedAt),
+      expiresAt: toCanonicalUtcIso(rawItem.expiresAt),
+      ...(rawItem.reviewedAt ? { reviewedAt: toCanonicalUtcIso(rawItem.reviewedAt) } : {}),
+    });
     return this.#runTx(() => {
       const existing = this.#database
         .query<PhoneInboxItemRow, [string]>("SELECT * FROM phone_inbox_items WHERE dedupe_key = ?")
@@ -1432,13 +1600,14 @@ export class PhoneErrandStore {
     nextState: "read" | "acted" | "dismissed",
     nowIso = new Date().toISOString(),
   ): PhoneInboxItem | undefined {
+    const canonicalNow = toCanonicalUtcIso(nowIso);
     return this.#runTx(() => {
       const row = this.#database
         .query<PhoneInboxItemRow, [string]>("SELECT * FROM phone_inbox_items WHERE item_id = ?")
         .get(itemId);
       if (!row) return undefined;
 
-      const nowMs = Date.parse(nowIso);
+      const nowMs = Date.parse(canonicalNow);
       const postReviewExpiryMs =
         (Number.isFinite(nowMs) ? nowMs : Date.now()) + PHONE_INBOX_POST_REVIEW_TTL_MS;
       const existingExpiryMs = Date.parse(row.expires_at);
@@ -1456,7 +1625,7 @@ export class PhoneErrandStore {
           WHERE item_id = ?
         `,
         )
-        .run(nextState, nowIso, nowIso, nextExpiryIso, itemId);
+        .run(nextState, canonicalNow, canonicalNow, nextExpiryIso, itemId);
 
       const updated = this.#database
         .query<PhoneInboxItemRow, [string]>("SELECT * FROM phone_inbox_items WHERE item_id = ?")
@@ -1479,7 +1648,7 @@ export class PhoneErrandStore {
         .all(limit);
       return rows.map(rowToInboxItem);
     }
-    const nowIso = options?.nowIso ?? new Date().toISOString();
+    const nowIso = toCanonicalUtcIso(options?.nowIso ?? new Date().toISOString());
     const rows = this.#database
       .query<PhoneInboxItemRow, [string, number]>(
         `
@@ -1494,14 +1663,15 @@ export class PhoneErrandStore {
   }
 
   getInboxSnapshot(nowIso = new Date().toISOString()): PhoneInboxSnapshot {
-    const items = this.listInboxItems({ nowIso, limit: 200 });
-    const pendingDecisions = this.listPendingDecisionCards(nowIso);
+    const canonicalNow = toCanonicalUtcIso(nowIso);
+    const items = this.listInboxItems({ nowIso: canonicalNow, limit: 200 });
+    const pendingDecisions = this.listPendingDecisionCards(canonicalNow);
     const unreadCount = items.filter((item) => item.state === "unread").length;
     return phoneInboxSnapshotSchema.parse({
       items,
       pendingDecisions,
       unreadCount,
-      updatedAt: nowIso,
+      updatedAt: canonicalNow,
       recordCalls: false,
     });
   }
@@ -1511,15 +1681,16 @@ export class PhoneErrandStore {
     purgedInboxCount: number;
     expiredCardCount: number;
   } {
+    const canonicalNow = toCanonicalUtcIso(nowIso);
     return this.#runTx(() => {
       const inboxDeleted = this.#database
         .query("DELETE FROM phone_inbox_items WHERE expires_at <= ? OR state = 'expired'")
-        .run(nowIso);
+        .run(canonicalNow);
       const cardsExpired = this.#database
         .query(
           "UPDATE phone_decision_cards SET state = 'expired' WHERE state = 'pending' AND expires_at <= ?",
         )
-        .run(nowIso);
+        .run(canonicalNow);
       return {
         purgedInboxCount: inboxDeleted.changes,
         expiredCardCount: cardsExpired.changes,
@@ -1532,10 +1703,19 @@ export class PhoneErrandStore {
    * - Stale `dialing` / `active` errands from a previous daemon crash transition safely to
    *   `uncertain` (with `commitment_locked = 1` for crashed `active` calls so follow-ups MUST
    *   check status first and NEVER place a duplicate order or switch venues blindly!).
+   * - Stale `'claimed'` rows of idempotent/reconcilable side effects (`owner_chat_notify`,
+   *   `now_followup_open`, `now_followup_close`, `calendar_upsert`, `hindsight_retain`,
+   *   `inbox_upsert`) are marked reclaimable (`'failed'`) so post-crash replay safely reconciles
+   *   via downstream idempotency (`turnId`, `trackingId`, `dedupeKey`, `requestKey`).
+   * - Stale `'claimed'` rows of non-idempotent external commitments/dials (`retry_dial`,
+   *   `alternate_venue_dial`, `commitment_commit`) are NEVER blindly retried; they stay
+   *   quarantined and their errand transitions to `uncertain` with `commitment_locked = 1` and
+   *   `checkStatusFirst = true`.
    * - `awaiting_venue_callback`, `awaiting_owner_input`, and `scheduled_retry` errands are
    *   preserved intact across restarts.
    */
   recoverOnStartup(nowIso = new Date().toISOString()): StartupRecoveryResult {
+    const canonicalNow = toCanonicalUtcIso(nowIso);
     return this.#runTx(() => {
       const staleRows = this.#database
         .query<PhoneErrandRow, []>(
@@ -1543,7 +1723,7 @@ export class PhoneErrandStore {
         )
         .all();
 
-      const recoveredUncertainErrands: PhoneErrandRecord[] = [];
+      const recoveredById = new Map<string, PhoneErrandRecord>();
       for (const row of staleRows) {
         const existing = rowToErrand(row);
         const lockCommitment = existing.commitmentLocked || existing.state === "active";
@@ -1560,9 +1740,50 @@ export class PhoneErrandStore {
           commitmentLocked: lockCommitment,
           brief: nextBrief ?? null,
           pendingQuestion,
-          updatedAt: nowIso,
+          updatedAt: canonicalNow,
         });
-        if (updated) recoveredUncertainErrands.push(updated);
+        if (updated) recoveredById.set(updated.errandId, updated);
+      }
+
+      const staleEffects = this.#database
+        .query<PhoneErrandEffectRow, []>(
+          "SELECT * FROM phone_errand_effects WHERE status = 'claimed' ORDER BY created_at ASC",
+        )
+        .all();
+
+      const recoveredReclaimableEffects: string[] = [];
+      const quarantinedCommitmentEffects: string[] = [];
+
+      for (const effect of staleEffects) {
+        const effectType = effect.effect_type as PhoneErrandEffectType;
+        if (IDEMPOTENT_RECONCILABLE_EFFECT_TYPES.has(effectType)) {
+          this.#database
+            .query(
+              "UPDATE phone_errand_effects SET status = 'failed' WHERE effect_key = ? AND status = 'claimed'",
+            )
+            .run(effect.effect_key);
+          recoveredReclaimableEffects.push(effect.effect_key);
+        } else {
+          // Non-idempotent dial/commitment effect: leave quarantined (`claimed`), NEVER blind-retry!
+          quarantinedCommitmentEffects.push(effect.effect_key);
+          const errand = this.getErrand(effect.errand_id);
+          if (errand && errand.state !== "confirmed" && errand.state !== "cancelled") {
+            const nextBrief = errand.brief
+              ? { ...errand.brief, checkStatusFirst: true }
+              : errand.brief;
+            const updated = this.updateErrand(errand.errandId, {
+              state: "uncertain",
+              outcomeClassification: "uncertain",
+              activePhoneSessionId: null,
+              commitmentLocked: true,
+              brief: nextBrief ?? null,
+              pendingQuestion:
+                "Previous dial or commitment was interrupted before completion; CHECK STATUS FIRST — DO NOT PLACE A DUPLICATE ORDER.",
+              updatedAt: canonicalNow,
+            });
+            if (updated) recoveredById.set(updated.errandId, updated);
+          }
+        }
       }
 
       const preservedWaitingErrands = this.listErrands({ states: ["awaiting_venue_callback"] });
@@ -1570,10 +1791,12 @@ export class PhoneErrandStore {
       const preservedScheduledRetries = this.listErrands({ states: ["scheduled_retry"] });
 
       return {
-        recoveredUncertainErrands,
+        recoveredUncertainErrands: [...recoveredById.values()],
         preservedWaitingErrands,
         preservedAwaitingOwnerInput,
         preservedScheduledRetries,
+        recoveredReclaimableEffects,
+        quarantinedCommitmentEffects,
       };
     });
   }

@@ -178,6 +178,15 @@ export const phoneErrandBriefSnapshotSchema = z
     sourcesConsulted: z.array(boundedSafeString(40)).max(8).optional(),
     ownerInstructions: z.array(boundedSafeString(400)).max(16).optional(),
     checkStatusFirst: z.boolean().optional(),
+    pendingDialReason: z
+      .enum([
+        "initial_business_hours",
+        "owner_resume",
+        "alternate_venue",
+        "missed_callback",
+        "retry",
+      ])
+      .optional(),
   })
   .strict();
 export type PhoneErrandBriefSnapshot = z.infer<typeof phoneErrandBriefSnapshotSchema>;

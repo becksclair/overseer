@@ -283,6 +283,8 @@ export type OperatorToolBinding = {
     call: {
       toolCallId: string;
       signal?: AbortSignal;
+      /** Stable host-generated Google Calendar event ID for replayable phone errands. */
+      readonly calendarEventId?: string;
       /** Host-only snapshot of untrusted context labels, including "batch" for sibling calls. */
       readonly untrustedSources?: readonly string[];
       /** Zero-based position in this preflighted desktop proposal. Never supplied by the model. */

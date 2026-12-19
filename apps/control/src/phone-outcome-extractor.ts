@@ -88,8 +88,13 @@ const CONFIRMATION_REF_RE =
 const PART_NUMBER_RE =
   /\b(?:part\s*(?:number|no\.?|#|code)|referencia\s+de\s+pieza|pieza\s*(?:ref(?:erencia)?|n[uú]mero|#|:)|sku)\s*(?:is|es|:|#)?\s*((?=[A-Z0-9-]*\d)[A-Z0-9][A-Z0-9-]{1,24})\b/giu;
 
-const PRICE_RE =
-  /(?:[€£$]\s*\d{1,5}(?:[.,]\d{1,2})?|\d{1,5}(?:[.,]\d{1,2})?\s*(?:€|£|\$|euros?|eur\b|pounds?|gbp\b|dollars?|usd\b))/giu;
+const PRICE_NUM_SRC =
+  "(?:\\d{1,3}(?:\\.\\d{3})+(?:,\\d{1,2})?|\\d{1,3}(?:,\\d{3})+(?:\\.\\d{1,2})?|\\d{1,7}(?:[.,]\\d{1,2})?)";
+
+const PRICE_RE = new RegExp(
+  `(?:[€£$]\\s*${PRICE_NUM_SRC}(?![.,]?\\d)|(?<![\\d.,])${PRICE_NUM_SRC}(?![.,]?\\d)\\s*(?:€|£|\\$|euros?|eur\\b|pounds?|gbp\\b|dollars?|usd\\b))`,
+  "giu",
+);
 
 const ETA_TIME_RE =
   /\b(?:(?:in|en)\s+(?:\d{1,3}|un\s+par\s+de|una|dos|tres|a\s+couple\s+of|an?)\s*(?:min(?:utes?|utos?)?|hours?|horas?)|(?:ready|listo|lista|llega|delivery|entrega|pickup|recogida|table|mesa|appointment|cita|check-?in|recogerlo|recogerla)\s+(?:by|at|a\s+las|around|sobre|para\s+las|before|antes\s+de\s+las|in|en)\s+(?:\d{1,2}[:.]\d{2}(?:\s*(?:am|pm))?|\d{1,2}\s*(?:am|pm|de\s+la\s+(?:ma[nñ]ana|tarde|noche))|\d{1,3}\s*(?:min(?:utes?|utos?)?|hours?|horas?))|(?:between|entre\s+las)\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?\s*(?:and|y\s+las)\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?|(?:at|by|a\s+las|para\s+las|sobre\s+las)\s+(?:\d{1,2}:\d{2}(?:\s*(?:am|pm))?|\d{1,2}\s*(?:am|pm|de\s+la\s+(?:ma[nñ]ana|tarde|noche))))\b/giu;
@@ -107,7 +112,18 @@ const SUBSTITUTION_RE =
   /\b(?:(?:en\s+vez\s+de|en\s+lugar\s+de|cambio\s+por|sustituir\s+por|alternativa\s+(?:de\s+)?|instead\s+of|substitute\s+(?:with|for)?|swap(?:ping)?\s+for)\s+[^.,;?!]{3,90})\b/giu;
 
 const VOICEMAIL_RE =
-  /\b(?:voicemail|leave\s+a\s+message|after\s+the\s+(?:tone|beep)|buz[oó]n\s+de\s+voz|deje\s+su\s+mensaje|despu[eé]s\s+de\s+la\s+se[nñ]al|no\s+podemos\s+atenderle)\b/iu;
+  /\b(?:voicemail|leave\s+(?:a\s+)?(?:your\s+)?message|after\s+the\s+(?:tone|beep)|at\s+the\s+(?:tone|beep)|mailbox\s+is\s+full|automated\s+voice\s+message|unable\s+to\s+take\s+your\s+call|not\s+available\s+right\s+now|buz[oó]n\s+de\s+voz|contestador|deje\s+su\s+mensaje|despu[eé]s\s+de\s+la\s+se[nñ]al|tras\s+la\s+se[nñ]al|no\s+podemos\s+atenderle|no\s+puede\s+atender\s+su\s+llamada|el\s+tel[eé]fono\s+m[oó]vil\s+al\s+que\s+llama|el\s+n[uú]mero\s+marcado\s+no\s+responde)\b/iu;
+
+/** Returns true when a transcript contains carrier or handset voicemail greeting phrases. */
+export function isVoicemailTranscript(text: string): boolean {
+  return VOICEMAIL_RE.test(text);
+}
+
+const HOLD_OR_CHECK_RE =
+  /\b(?:d[eé]jame\s+(?:comprobar|ver|mirar|revisar|consultar|preguntar)|un\s+(?:momento|momentito|segundo|segundito)|espera(?:me)?\s+(?:un|que)|voy\s+a\s+(?:comprobar|mirar|ver|revisar|consultar|preguntar)|lo\s+(?:compruebo|miro|consulto|reviso)|que\s+(?:lo\s+)?(?:miro|compruebo|apunto|consulto)|let\s+me\s+(?:check|see|look|ask|verify)|one\s+(?:moment|second|sec)|just\s+a\s+(?:moment|second|sec)|hold\s+on|hang\s+on|bear\s+with\s+me|checking\s+(?:now|availability|that)|i(?:'ll|\s+will)\s+(?:check|look|see|ask))\b/iu;
+
+const TRAILING_CLOSING_COURTESY_QUESTION_RE =
+  /^[¿?]?\s*(?:algo\s+m[aá]s|necesita[ns]?\s+algo\s+m[aá]s|te\s+ayudo\s+con\s+algo\s+m[aá]s|anything\s+else|can\s+i\s+help\s+(?:you\s+)?with\s+anything\s+else)\s*\??$/iu;
 
 const CALLBACK_PROMISE_RE =
   /\b(?:(?:we(?:'ll|\s+will)|i(?:'ll|\s+will)|let\s+me|let\s+us)\s+(?:[^.?!]{0,60}\s+)?(?:call\s+(?:you\s+)?back|ring\s+(?:you\s+)?back|get\s+back\s+to\s+you|let\s+you\s+know)|call\s+(?:you\s+)?back\s+(?:in|once|when|later|shortly|as\s+soon|this|tomorrow)|ring\s+(?:you\s+)?back|(?:te|le|os)\s+(?:llamamos|llamo|devolvemos\s+la\s+llamada|avisamos|aviso)\b|devolver(?:emos|te|le)?\s+la\s+llamada|cuando\s+lo\s+(?:revisemos|mire|comprobemos)|en\s+cuanto\s+lo\s+(?:revisemos|mire|comprobemos)|pendiente\s+de\s+(?:revisar|confirmar|comprobar)|pending\s+(?:confirmation|check)|once\s+the\s+\w+\s+checks)\b/iu;
@@ -152,6 +168,12 @@ function isBareQuestion(text: string): boolean {
   return true;
 }
 
+function normalizeUtcIso(iso: string | undefined): string | undefined {
+  if (!iso) return undefined;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : undefined;
+}
+
 function parseCallbackDeadline(
   text: string,
   observedAtIso: string,
@@ -159,6 +181,7 @@ function parseCallbackDeadline(
 ): { windowText?: string; expectedUntil?: string } {
   const baseMs = Date.parse(observedAtIso);
   const nowMs = Number.isFinite(baseMs) ? baseMs : Date.now();
+  const normalizedExplicit = normalizeUtcIso(explicitDeadline);
 
   const dur = CALLBACK_DURATION_RE.exec(text);
   if (dur) {
@@ -175,18 +198,18 @@ function parseCallbackDeadline(
     }
     return {
       windowText: rawWindow,
-      expectedUntil: explicitDeadline ?? new Date(nowMs + deltaMs).toISOString(),
+      expectedUntil: normalizedExplicit ?? new Date(nowMs + deltaMs).toISOString(),
     };
   }
   if (CALLBACK_TOMORROW_RE.test(text)) {
     const tomorrow = new Date(nowMs + 24 * 60 * 60_000);
     return {
       windowText: CALLBACK_TOMORROW_RE.exec(text)?.[0] ?? "tomorrow",
-      expectedUntil: explicitDeadline ?? tomorrow.toISOString(),
+      expectedUntil: normalizedExplicit ?? tomorrow.toISOString(),
     };
   }
   return {
-    expectedUntil: explicitDeadline ?? new Date(nowMs + DEFAULT_CALLBACK_WINDOW_MS).toISOString(),
+    expectedUntil: normalizedExplicit ?? new Date(nowMs + DEFAULT_CALLBACK_WINDOW_MS).toISOString(),
   };
 }
 
@@ -249,6 +272,19 @@ function isVenueAffirmingPreviousReadback(turn: TranscriptTurn): boolean {
   if (NEGATIVE_REFUSAL_IN_TURN_RE.test(turn.text)) return false;
   if (DECLINE_RE.test(turn.text) && !PARTIAL_CAVEAT_RE.test(turn.text)) return false;
   if (CALLBACK_PROMISE_RE.test(turn.text)) return false;
+  // Never treat hold/check replies ("Vale, déjame comprobar", "Sí, un momento", "Yes, let me check")
+  // as confirmation of an assistant readback or proposal.
+  if (HOLD_OR_CHECK_RE.test(turn.text)) return false;
+  // Reject bare or substantive questions ("Sí, ¿a nombre de quién?", "Yes, what name?").
+  // Allow only a confirmed declarative statement followed by a pure closing courtesy question ("¿Algo más?").
+  if (/[¿?]/u.test(turn.text)) {
+    if (isBareQuestion(turn.text)) return false;
+    const firstQIdx = turn.text.search(/[¿?]/u);
+    const beforeQ = firstQIdx >= 0 ? turn.text.slice(0, firstQIdx).trim() : "";
+    const questionPart = firstQIdx >= 0 ? turn.text.slice(firstQIdx).trim() : turn.text;
+    if (!TRAILING_CLOSING_COURTESY_QUESTION_RE.test(questionPart)) return false;
+    return AFFIRMATIVE_ACK_RE.test(beforeQ) || VENUE_CONFIRMATION_RE.test(beforeQ);
+  }
   return AFFIRMATIVE_ACK_RE.test(turn.text) || VENUE_CONFIRMATION_RE.test(turn.text);
 }
 
@@ -377,8 +413,9 @@ export function extractSpeakerAttributedOutcome(
     const hasCallbackPromise = CALLBACK_PROMISE_RE.test(turn.text);
     const hasPartialCaveat = PARTIAL_CAVEAT_RE.test(turn.text);
     const hasDecline = DECLINE_RE.test(turn.text) && !hasPartialCaveat;
+    const hasHoldOrCheck = HOLD_OR_CHECK_RE.test(turn.text);
     const hasExplicitConfirmation =
-      !bareQuestion && !hasDecline && VENUE_CONFIRMATION_RE.test(turn.text);
+      !bareQuestion && !hasDecline && !hasHoldOrCheck && VENUE_CONFIRMATION_RE.test(turn.text);
 
     // Record venue-spoken facts. Even if the venue ends with "¿le parece bien?", a venue-stated
     // price/ETA/date/partNumber/ref is still a venue claim (not assistant-invented).

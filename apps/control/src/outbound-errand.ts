@@ -61,9 +61,11 @@ import type { PhoneLineControlBridge } from "./phone-line-control.ts";
 import type { PhoneLineSettingsRecord } from "./phone-line-settings.ts";
 import {
   extractSpeakerAttributedOutcome,
+  isVoicemailTranscript,
   mergeAcceptedTerms,
   type PhoneOutcomeExtraction,
 } from "./phone-outcome-extractor.ts";
+import { paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
 import type { Coordinates, PlaceSearch } from "./phone-places.ts";
 import { isEnrolledOwnerNumber, normalizeE164PhoneNumber } from "./phone-trust-gate.ts";
 import { checkExfiltrationRisk, PUBLIC_WEB_SEARCH_TOOL_NAME } from "./public-web-verify.ts";
@@ -101,6 +103,7 @@ const COMMAND_TIMEOUT_PENDING_TTL_MS = 30_000;
 const DEFAULT_RESEARCH_SOURCE_TIMEOUT_MS = 8_000;
 const DEFAULT_RESEARCH_TOTAL_TIMEOUT_MS = 25_000;
 const DEFAULT_URGENT_REPLY_WAIT_MS = 0;
+const DEFAULT_SCHEDULER_INTERVAL_MS = 30_000;
 const DEFAULT_MAX_RETRY_ATTEMPTS = 2;
 const DEFAULT_IN_HOURS_RETRY_DELAY_MS = 15 * 60_000;
 const MAX_RESEARCH_SNIPPETS_PER_SOURCE = 6;
@@ -215,6 +218,7 @@ export type OutboundCallBrief = Readonly<{
 
 export type PendingOutboundCallContext = Readonly<{
   errandId: string;
+  attemptToken: string;
   kind: "errand" | "owner_callback";
   originatingSessionId: string;
   phoneNumber: string;
@@ -238,6 +242,8 @@ export type ActiveOutboundErrandSession = PendingOutboundCallContext & {
   escalated: boolean;
   escalationCount: number;
   lastEscalation?: OwnerPhoneEscalation;
+  /** Session ID where owner chat escalation was actually delivered (may differ from originatingSessionId on fallback). */
+  deliveredChatSessionId?: string;
 };
 
 export type OutboundCallOutcome = Readonly<{
@@ -344,6 +350,8 @@ export type OutboundErrandOrchestratorOptions = {
   asyncScrubber?: AsyncPersonalDataScrubber;
   /** Optional wait budget (ms) for an owner chat reply on `high`-urgency escalations before callback fallback. */
   urgentEscalationChatWaitMs?: number;
+  /** Periodic background scheduler interval in ms (default 30s; set 0 to disable periodic timer). */
+  schedulerIntervalMs?: number;
   pendingCallTtlMs?: number;
   researchSourceTimeoutMs?: number;
   researchTotalTimeoutMs?: number;
@@ -432,8 +440,217 @@ const UK_LOCAL_PHONE_RE = /(?<![+\d])(0[1237]\d{2,3}[\s.-]?\d{3}[\s.-]?\d{3,4})(
 const OWNER_CANCEL_REPLY_RE =
   /\b(?:cancel(?:ar|a|lo|la|led)?|don't\s+(?:do|place|proceed|order|book)|do\s+not\s+(?:do|place|proceed|order|book)|never\s*mind|forget\s+it|olv[ií]dalo|mejor\s+no|no\s+(?:lo\s+hagas|sigas|procedas|confirmes|reserves|pidas)|deja(?:lo)?|abort)\b/iu;
 
-const CALLBACK_FRAMING_RE =
-  /\b(?:call(?:ing)?\s+back|ring(?:ing)?\s+back|return(?:ing)?\s+(?:your|the)\s+call|follow(?:ing)?\s+up|about\s+(?:your|the)\s+(?:bike|bicycle|repair|order|reservation|table|booking|appointment|quote|part|car|delivery)|devolvi(?:endo|mos)\s+la\s+llamada|te\s+llamo\s+(?:de|por|para)|le\s+llamamos\s+(?:de|por|para)|llamamos\s+(?:de|del|desde|por)|presupuesto|ya\s+(?:est[aá]|lo\s+tenemos|tenemos)\s+(?:list[oa]|revisad[oa]|el\s+presupuesto)|reparaci[oó]n|pedido|reserva|cita)\b/iu;
+const NON_SUBSTANTIVE_OWNER_GREETING_RE =
+  /^(?:(?:hola|buenas|buenos\s+d[ií]as|buenas\s+tardes|diga|d[ií]game|hello|hi|hey|speaking|al[oó])\s*[.,!?¿¡]*\s*){1,2}$/iu;
+
+const GENERIC_VENUE_CATEGORY_WORDS = new Set([
+  "shop",
+  "store",
+  "taller",
+  "tienda",
+  "clinic",
+  "clinica",
+  "restaurant",
+  "restaurante",
+  "bar",
+  "cafe",
+  "hotel",
+  "service",
+  "servicio",
+  "center",
+  "centro",
+  "repair",
+  "reparacion",
+  "office",
+  "oficina",
+]);
+
+const CALLBACK_TOPIC_STOPWORDS = new Set([
+  "calling",
+  "back",
+  "callback",
+  "phone",
+  "call",
+  "quote",
+  "presupuesto",
+  "price",
+  "precio",
+  "euros",
+  "eur",
+  "time",
+  "hora",
+  "today",
+  "hoy",
+  "tomorrow",
+  "manana",
+  "ready",
+  "listo",
+  "lista",
+  "check",
+  "revisar",
+  "revisado",
+  "revisada",
+  "status",
+  "estado",
+  "update",
+  "llamada",
+  "llamo",
+  "llamamos",
+  "devolver",
+  "devolviendo",
+  "confirm",
+  "confirmar",
+  "confirmado",
+  "confirmada",
+  "ask",
+  "hola",
+  "buenas",
+  "gracias",
+  "perdona",
+  "perdon",
+  "iva",
+  "incluido",
+  "referencia",
+  "numero",
+  "bex",
+  "rebecca",
+  "clair",
+  "clari",
+  "owner",
+  "client",
+  "clienta",
+  "deliver",
+  "invoice",
+  "prefers",
+  "preferred",
+  "needed",
+  "otro",
+  "otra",
+  "linea",
+  "desde",
+  "este",
+  "esta",
+  "sobre",
+  "tiene",
+  "tienen",
+  "queda",
+  "estara",
+  "estar",
+  "afternoon",
+  "morning",
+  "evening",
+  "tarde",
+  "noche",
+  "horas",
+  "hours",
+  "min",
+  "minutes",
+  "minutos",
+  ...GENERIC_VENUE_CATEGORY_WORDS,
+]);
+
+const MATTER_STEM_ALIASES: Record<string, string> = {
+  bike: "stem:bike",
+  bikes: "stem:bike",
+  bicycle: "stem:bike",
+  bicycles: "stem:bike",
+  bici: "stem:bike",
+  bicis: "stem:bike",
+  bicicleta: "stem:bike",
+  bicicletas: "stem:bike",
+  ciclo: "stem:bike",
+  ciclos: "stem:bike",
+  brake: "stem:brake",
+  brakes: "stem:brake",
+  freno: "stem:brake",
+  frenos: "stem:brake",
+  pad: "stem:pad",
+  pads: "stem:pad",
+  pastilla: "stem:pad",
+  pastillas: "stem:pad",
+  part: "stem:part",
+  parts: "stem:part",
+  pieza: "stem:part",
+  piezas: "stem:part",
+  repuesto: "stem:part",
+  repuestos: "stem:part",
+  chain: "stem:chain",
+  cadena: "stem:chain",
+  wheel: "stem:wheel",
+  wheels: "stem:wheel",
+  tire: "stem:wheel",
+  tires: "stem:wheel",
+  tyre: "stem:wheel",
+  tyres: "stem:wheel",
+  rueda: "stem:wheel",
+  ruedas: "stem:wheel",
+  neumatico: "stem:wheel",
+  neumaticos: "stem:wheel",
+  cable: "stem:cable",
+  cables: "stem:cable",
+  pickup: "stem:pickup",
+  recogida: "stem:pickup",
+  recoger: "stem:pickup",
+  recogerlo: "stem:pickup",
+  recogerla: "stem:pickup",
+  dental: "stem:dental",
+  dentist: "stem:dental",
+  dentista: "stem:dental",
+  tooth: "stem:tooth",
+  teeth: "stem:tooth",
+  muela: "stem:tooth",
+  muelas: "stem:tooth",
+  cleaning: "stem:cleaning",
+  limpieza: "stem:cleaning",
+  physio: "stem:physio",
+  physiotherapy: "stem:physio",
+  fisio: "stem:physio",
+  fisioterapia: "stem:physio",
+  shoulder: "stem:shoulder",
+  hombro: "stem:shoulder",
+  session: "stem:appointment",
+  sesion: "stem:appointment",
+  appointment: "stem:appointment",
+  cita: "stem:appointment",
+  table: "stem:table",
+  mesa: "stem:table",
+  dinner: "stem:dinner",
+  cena: "stem:dinner",
+  lunch: "stem:lunch",
+  comida: "stem:lunch",
+  reservation: "stem:reservation",
+  reserva: "stem:reservation",
+  glasses: "stem:glasses",
+  gafas: "stem:glasses",
+  lens: "stem:lens",
+  lenses: "stem:lens",
+  lente: "stem:lens",
+  lentes: "stem:lens",
+  car: "stem:car",
+  coche: "stem:car",
+  clutch: "stem:clutch",
+  embrague: "stem:clutch",
+  oil: "stem:oil",
+  aceite: "stem:oil",
+  prescription: "stem:prescription",
+  receta: "stem:prescription",
+  shoe: "stem:shoe",
+  shoes: "stem:shoe",
+  zapato: "stem:shoe",
+  zapatos: "stem:shoe",
+  battery: "stem:battery",
+  bateria: "stem:battery",
+  screen: "stem:screen",
+  pantalla: "stem:screen",
+  laptop: "stem:laptop",
+  portatil: "stem:laptop",
+  replacement: "stem:replacement",
+  reemplazo: "stem:replacement",
+  sustitucion: "stem:replacement",
+};
+
+const EXPLICIT_CODE_TOKEN_RE =
+  /(?<![a-z0-9-])(?=[a-z0-9-]*[a-z])(?=[a-z0-9-]*\d)[a-z0-9-]{4,24}(?![a-z0-9-])/giu;
 
 const SENSITIVE_HINT_RE =
   /\b(?:iban|cvv|cvc|pin|dni|nie|passport|pasaporte|vaultwarden|password|passphrase|contrase[nñ]a|master\s+key|recovery\s+code|api\s*key)\b/iu;
@@ -1061,8 +1278,14 @@ function formatOwnerSummaryMessage(
 
 function briefToSnapshot(
   brief: OutboundCallBrief,
-  options?: { ownerInstructions?: readonly string[]; checkStatusFirst?: boolean },
+  options?: {
+    ownerInstructions?: readonly string[];
+    checkStatusFirst?: boolean;
+    orderOrDetailsOverride?: string;
+    pendingDialReason?: PhoneErrandBriefSnapshot["pendingDialReason"];
+  },
 ): PhoneErrandBriefSnapshot {
+  const baseOrderOrDetails = options?.orderOrDetailsOverride ?? brief.orderOrDetails;
   return {
     goal: truncateChars(brief.goal, 600),
     venueName: truncateChars(brief.venueName, 200),
@@ -1071,7 +1294,7 @@ function briefToSnapshot(
     personaId: brief.personaId,
     personaDisplayName: truncateChars(brief.personaDisplayName, 128),
     voice: brief.voice ? truncateChars(brief.voice, 64) : null,
-    orderOrDetails: truncateChars(brief.orderOrDetails, 1_000),
+    orderOrDetails: truncateChars(baseOrderOrDetails, 1_000),
     ...(brief.theUsual ? { theUsual: truncateChars(brief.theUsual, 600) } : {}),
     ...(brief.preferredTime ? { preferredTime: truncateChars(brief.preferredTime, 160) } : {}),
     ...(brief.openingHours ? { openingHours: truncateChars(brief.openingHours, 240) } : {}),
@@ -1087,24 +1310,34 @@ function briefToSnapshot(
         }
       : {}),
     ...(options?.checkStatusFirst ? { checkStatusFirst: true } : {}),
+    ...(options?.pendingDialReason ? { pendingDialReason: options.pendingDialReason } : {}),
   };
 }
 
 function buildScrubbedTranscriptEntries(
   events: readonly EventEnvelope[],
   scrub: (text: string) => string,
+  fallbackIso: string,
 ): PhoneLineTranscriptEntry[] {
   const entries: PhoneLineTranscriptEntry[] = [];
   for (const event of events) {
     if (event.type !== "UserTurnFinal" && event.type !== "AssistantTurnFinal") continue;
     const text = truncateChars(collapseWhitespace(scrub(event.payload.text)), 1_000);
     if (!text) continue;
+    const createdAt =
+      typeof event.createdAt === "string" && Number.isFinite(Date.parse(event.createdAt))
+        ? new Date(Date.parse(event.createdAt)).toISOString()
+        : fallbackIso;
+    const sequence =
+      typeof event.sequence === "number" && Number.isInteger(event.sequence) && event.sequence >= 0
+        ? event.sequence
+        : entries.length + 1;
     entries.push({
-      id: event.eventId,
+      id: event.eventId || `evt-${entries.length + 1}`,
       role: event.type === "UserTurnFinal" ? "caller" : "assistant",
       text,
-      createdAt: event.createdAt,
-      sequence: event.sequence,
+      createdAt,
+      sequence,
     });
     if (entries.length >= 100) break;
   }
@@ -1155,76 +1388,177 @@ function buildNonDisclosingCallbackHint(
       ].join("\n");
 }
 
-function scoreCallbackCorroboration(
+function extractExplicitCodeTokens(text: string): string[] {
+  const normalized = text
+    .normalize("NFD")
+    .replace(/\p{M}+/gu, "")
+    .toLowerCase();
+  EXPLICIT_CODE_TOKEN_RE.lastIndex = 0;
+  const tokens: string[] = [];
+  let match: RegExpExecArray | null;
+  while ((match = EXPLICIT_CODE_TOKEN_RE.exec(normalized)) !== null) {
+    tokens.push(match[0]);
+  }
+  return tokens;
+}
+
+function normalizeStoredCode(code: string): string {
+  return collapseWhitespace(code)
+    .normalize("NFD")
+    .replace(/\p{M}+/gu, "")
+    .replace(/^#+/u, "")
+    .toLowerCase();
+}
+
+function extractMatterStems(text: string): Set<string> {
+  const stems = new Set<string>();
+  const tokens = text
+    .normalize("NFD")
+    .replace(/\p{M}+/gu, "")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/u)
+    .filter((token) => token.length >= 3);
+  for (const token of tokens) {
+    if (VENUE_STOPWORDS.has(token) || CALLBACK_TOPIC_STOPWORDS.has(token)) continue;
+    const mapped = MATTER_STEM_ALIASES[token];
+    if (mapped) {
+      stems.add(mapped);
+    } else {
+      stems.add(token.length >= 5 && token.endsWith("s") ? token.slice(0, -1) : token);
+    }
+  }
+  return stems;
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+}
+
+function stripVenueNameFromText(text: string, venueName: string): string {
+  const trimmedVenue = collapseWhitespace(venueName);
+  if (!trimmedVenue) return text;
+  const normText = text.normalize("NFD").replace(/\p{M}+/gu, "");
+  const normVenue = trimmedVenue.normalize("NFD").replace(/\p{M}+/gu, "");
+  return normText.replace(new RegExp(escapeRegExp(normVenue), "giu"), " ");
+}
+
+type CallbackCorroborationEvaluation = {
+  corroborated: boolean;
+  hasExactRef: boolean;
+  venueMatched: boolean;
+  partialVenueOverlap: boolean;
+  topicOverlap: number;
+};
+
+/**
+ * Evaluates independent caller corroboration for a pending callback errand.
+ *
+ * Security invariants:
+ * - Caller ID alone (even `single_exact`) + generic callback phrasing ("calling back") NEVER passes.
+ * - A public shop name alone NEVER passes (caller must also corroborate matter/item or exact code).
+ * - Arbitrary >=3-char substrings of `errand.goal` (e.g. `"the"`, `"car"`, `"rep"`) NEVER match
+ *   `clues.reference`; only exact stored confirmation/part/digit-bearing codes match.
+ */
+function evaluateCallbackCorroboration(
   errand: PhoneErrandRecord,
   clues: { venueName?: string; reference?: string; topic?: string; transcriptText?: string },
-  callerNumberMatched: boolean,
-): number {
-  let score = 0;
-  const venueTokens = [...new Set(tokenizeForVenueMatch(errand.venueName))];
-  const goalTokens = [
-    ...new Set(tokenizeForVenueMatch(`${errand.goal} ${errand.brief?.orderOrDetails ?? ""}`)),
-  ];
-  const refTokens = new Set<string>();
+): CallbackCorroborationEvaluation {
+  const storedCodes = new Set<string>();
   if (errand.acceptedTerms?.confirmationReference) {
-    refTokens.add(errand.acceptedTerms.confirmationReference.toLowerCase());
+    const c = normalizeStoredCode(errand.acceptedTerms.confirmationReference);
+    if (c.length >= 3) storedCodes.add(c);
   }
   if (errand.acceptedTerms?.partNumber) {
-    refTokens.add(errand.acceptedTerms.partNumber.toLowerCase());
+    const c = normalizeStoredCode(errand.acceptedTerms.partNumber);
+    if (c.length >= 3) storedCodes.add(c);
+  }
+  for (const code of extractExplicitCodeTokens(
+    `${errand.goal} ${errand.brief?.orderOrDetails ?? ""}`,
+  )) {
+    storedCodes.add(code);
   }
 
-  const clueCombined = [clues.venueName, clues.reference, clues.topic, clues.transcriptText]
-    .filter(Boolean)
-    .join(" ");
-  const clueNorm = clueCombined.toLowerCase();
-  const clueTokenSet = new Set(tokenizeForVenueMatch(clueCombined));
-
-  // Explicit reference match is strong corroboration.
+  // 1. Exact stored reference / part / digit-bearing ticket code match ONLY.
+  let hasExactRef = false;
   if (clues.reference) {
-    const refNorm = collapseWhitespace(clues.reference).toLowerCase();
-    if (
-      refTokens.has(refNorm) ||
-      (refNorm.length >= 3 && errand.goal.toLowerCase().includes(refNorm))
-    ) {
-      score += 10;
+    const refNorm = normalizeStoredCode(clues.reference);
+    if (refNorm && storedCodes.has(refNorm)) {
+      hasExactRef = true;
     }
-  } else {
-    for (const ref of refTokens) {
-      if (ref.length >= 3 && clueNorm.includes(ref)) {
-        score += 10;
+  }
+  if (!hasExactRef && storedCodes.size > 0) {
+    const fullClue = [clues.reference, clues.topic, clues.transcriptText].filter(Boolean).join(" ");
+    const normClue = fullClue
+      .normalize("NFD")
+      .replace(/\p{M}+/gu, "")
+      .toLowerCase();
+    for (const code of storedCodes) {
+      const codeRe = new RegExp(`(?<![a-z0-9-])${escapeRegExp(code)}(?![a-z0-9-])`, "u");
+      if (codeRe.test(normClue)) {
+        hasExactRef = true;
+        break;
       }
     }
   }
 
-  // Venue name corroboration.
+  // 2. Venue name matching (distinctive tokens required; generic words like "taller"/"clínica" alone fail).
+  const venueTokens = [...new Set(tokenizeForVenueMatch(errand.venueName))];
+  const distinctiveVenueTokens = venueTokens.filter((t) => !GENERIC_VENUE_CATEGORY_WORDS.has(t));
+  const venueClueSource = [clues.venueName, clues.transcriptText].filter(Boolean).join(" ");
+  const venueClueTokenSet = new Set(tokenizeForVenueMatch(venueClueSource));
+
   let venueOverlap = 0;
   for (const token of venueTokens) {
-    if (clueTokenSet.has(token)) venueOverlap += 1;
+    if (venueClueTokenSet.has(token)) venueOverlap += 1;
   }
-  if (venueTokens.length >= 2 && venueOverlap >= 2) {
-    score += 8;
-  } else if (venueOverlap >= 1) {
-    score += callerNumberMatched || venueTokens.length === 1 ? 5 : 3;
+  let distinctiveOverlap = 0;
+  for (const token of distinctiveVenueTokens) {
+    if (venueClueTokenSet.has(token)) distinctiveOverlap += 1;
+  }
+  const venueMatched =
+    (distinctiveVenueTokens.length >= 2 && distinctiveOverlap >= 2) ||
+    (distinctiveVenueTokens.length === 1 &&
+      distinctiveOverlap === 1 &&
+      (venueTokens.length === 1 || venueOverlap >= 2)) ||
+    (distinctiveVenueTokens.length === 0 &&
+      venueTokens.length >= 2 &&
+      venueOverlap === venueTokens.length);
+  const partialVenueOverlap = venueOverlap >= 1;
+
+  // 3. Matter / topic corroboration (venue name text stripped so repeating the shop name alone gives 0).
+  const errandMatterStems = extractMatterStems(
+    `${errand.goal} ${errand.brief?.orderOrDetails ?? ""}`,
+  );
+  const topicClueText = [
+    clues.topic ? stripVenueNameFromText(clues.topic, errand.venueName) : undefined,
+    clues.transcriptText
+      ? stripVenueNameFromText(clues.transcriptText, errand.venueName)
+      : undefined,
+  ]
+    .filter(Boolean)
+    .join(" ");
+  const clueMatterStems = extractMatterStems(topicClueText);
+  let topicOverlap = 0;
+  for (const stem of errandMatterStems) {
+    if (clueMatterStems.has(stem)) topicOverlap += 1;
   }
 
-  // Topic / goal / order corroboration.
-  let goalOverlap = 0;
-  for (const token of goalTokens) {
-    if (clueTokenSet.has(token)) goalOverlap += 1;
-  }
-  if (goalOverlap >= 2) {
-    score += 6;
-  } else if (goalOverlap === 1 && callerNumberMatched) {
-    score += 3;
-  }
+  const corroborated = hasExactRef || (venueMatched && topicOverlap >= 1) || topicOverlap >= 2;
+  return {
+    corroborated,
+    hasExactRef,
+    venueMatched,
+    partialVenueOverlap,
+    topicOverlap,
+  };
+}
 
-  // Explicit callback framing + caller ID match corroborates a single exact candidate
-  // (while spam / wrong number without callback framing or topic overlap scores 0!).
-  if (callerNumberMatched && CALLBACK_FRAMING_RE.test(clueCombined)) {
-    score += 3;
-  }
-
-  return score;
+// Exact references can disambiguate shared topics. Caller ID must never break a tie.
+function corroboratedCallbacks<T extends { evaluation: CallbackCorroborationEvaluation }>(
+  entries: T[],
+): T[] {
+  const exact = entries.filter(({ evaluation }) => evaluation.hasExactRef);
+  return exact.length ? exact : entries.filter(({ evaluation }) => evaluation.corroborated);
 }
 
 async function readBoundedResponseJson(
@@ -1452,10 +1786,17 @@ export class OutboundErrandOrchestrator {
   readonly #pendingByErrandId = new Map<string, PendingOutboundCallContext>();
   readonly #activeByPhoneSessionId = new Map<string, ActiveOutboundErrandSession>();
   readonly #inboundCallbacksBySessionId = new Map<string, InboundCallbackSessionState>();
+  readonly #inFlightInboundSessions = new Set<string>();
+  readonly #inFlightOutboundSessions = new Set<string>();
+  readonly #inFlightOwnerCallbackSessions = new Set<string>();
   readonly #completedAttemptKeys = new Set<string>();
   readonly #replyWaitersBySessionId = new Map<string, Set<PendingOwnerReplyWaiter>>();
+  readonly #pendingReplyOps = new Set<Promise<void>>();
   readonly #queuedOwnerCallbacks: QueuedOwnerCallback[] = [];
   #unsubscribeCallState?: () => void;
+  #schedulerTimer?: ReturnType<typeof setInterval>;
+  #scheduledWorkChain: Promise<void> = Promise.resolve();
+  #scheduledWorkQueued = false;
   #drainingCallback = false;
   #dialInFlight = false;
   #closed = false;
@@ -1480,6 +1821,16 @@ export class OutboundErrandOrchestrator {
       this.#unsubscribeCallState = options.phoneLineControl.onCallStateChange((event, previous) => {
         this.#handleCellularCallStateChange(event, previous);
       });
+    }
+
+    const schedulerIntervalMs = options.schedulerIntervalMs ?? DEFAULT_SCHEDULER_INTERVAL_MS;
+    if (schedulerIntervalMs > 0) {
+      this.#schedulerTimer = setInterval(() => {
+        this.#triggerScheduledWork();
+      }, schedulerIntervalMs);
+      if (typeof this.#schedulerTimer === "object" && "unref" in this.#schedulerTimer) {
+        (this.#schedulerTimer as { unref?: () => void }).unref?.();
+      }
     }
   }
 
@@ -1507,6 +1858,10 @@ export class OutboundErrandOrchestrator {
 
   close(): void {
     this.#closed = true;
+    if (this.#schedulerTimer) {
+      clearInterval(this.#schedulerTimer);
+      this.#schedulerTimer = undefined;
+    }
     this.#unsubscribeCallState?.();
     this.#unsubscribeCallState = undefined;
     for (const waiters of this.#replyWaitersBySessionId.values()) {
@@ -1519,7 +1874,11 @@ export class OutboundErrandOrchestrator {
     this.#pendingByErrandId.clear();
     this.#activeByPhoneSessionId.clear();
     this.#inboundCallbacksBySessionId.clear();
+    this.#inFlightInboundSessions.clear();
+    this.#inFlightOutboundSessions.clear();
+    this.#inFlightOwnerCallbackSessions.clear();
     this.#completedAttemptKeys.clear();
+    this.#pendingReplyOps.clear();
     this.#queuedOwnerCallbacks.length = 0;
     this.#closeOwnedStore?.();
   }
@@ -1567,6 +1926,107 @@ export class OutboundErrandOrchestrator {
   /** True when an inbound `external_public` session has registered pending-callback tracking. */
   hasInboundCallbackSession(phoneSessionId: string): boolean {
     return this.#inboundCallbacksBySessionId.has(phoneSessionId);
+  }
+
+  /** Releases in-memory inbound callback tracking if call signaling fails before connect. */
+  releaseInboundCallbackSession(phoneSessionId: string): void {
+    this.#inboundCallbacksBySessionId.delete(phoneSessionId);
+  }
+
+  /** Awaits any in-flight async-scrubbed owner reply persistence/injection operations (for tests/shutdown). */
+  async flushPendingOwnerReplies(): Promise<void> {
+    if (this.#pendingReplyOps.size === 0) return;
+    await Promise.allSettled(this.#pendingReplyOps);
+  }
+
+  /**
+   * Wraps a `phoneCalendar` `OperatorToolBinding` so `pa_calendar_create_event` calls executed
+   * during an active outbound errand or corroborated inbound callback are deduplicated through
+   * `phone_errand_effects` (`calendar_upsert`) and persist `calendarEventId` on the errand.
+   */
+  wrapPhoneCalendarBinding(
+    phoneSessionId: string,
+    binding: OperatorToolBinding,
+  ): OperatorToolBinding {
+    return {
+      get tools() {
+        return binding.tools;
+      },
+      invoke: async (name, args, call) => {
+        if (name !== paCalendarCreateEventToolName) {
+          return binding.invoke(name, args, call);
+        }
+        const errandId = this.#resolveErrandIdForPhoneSession(phoneSessionId);
+        if (!errandId) {
+          return binding.invoke(name, args, call);
+        }
+
+        const existingErrand = this.#store.getErrand(errandId);
+        if (existingErrand?.calendarEventId) {
+          return {
+            kind: "untrusted",
+            source: "pa_calendar",
+            data: {
+              eventId: existingErrand.calendarEventId,
+              deduplicated: true,
+              note: "PA Calendar event already recorded for this errand.",
+            },
+          } as const;
+        }
+
+        const effectKey = `calendar_upsert:${errandId}`;
+        const nowIso = this.#now().toISOString();
+        const claim = this.#store.claimEffect(
+          effectKey,
+          errandId,
+          "calendar_upsert",
+          hashPayload(args),
+          nowIso,
+        );
+        if (!claim.claimed) {
+          return {
+            kind: "untrusted",
+            source: "pa_calendar",
+            data: {
+              eventId: claim.externalRef ?? existingErrand?.calendarEventId ?? null,
+              deduplicated: true,
+              status: claim.status,
+              note: "PA Calendar event creation already recorded for this errand.",
+            },
+          } as const;
+        }
+
+        try {
+          const result = await binding.invoke(name, args, {
+            ...call,
+            calendarEventId: hashPayload(effectKey),
+          });
+          const createdEventId =
+            result &&
+            typeof result === "object" &&
+            "kind" in result &&
+            (result as { kind?: unknown }).kind === "untrusted" &&
+            "data" in result &&
+            typeof (result as { data?: { eventId?: unknown } }).data?.eventId === "string"
+              ? (result as { data: { eventId: string } }).data.eventId.trim()
+              : "";
+          if (createdEventId) {
+            const completedAt = this.#now().toISOString();
+            this.#store.completeEffect(effectKey, createdEventId, completedAt);
+            this.#store.updateErrand(errandId, {
+              calendarEventId: createdEventId,
+              updatedAt: completedAt,
+            });
+          } else {
+            this.#store.failEffect(effectKey);
+          }
+          return result;
+        } catch (error) {
+          this.#store.failEffect(effectKey);
+          throw error;
+        }
+      },
+    };
   }
 
   /** Queued owner callbacks waiting for an active cellular call to hang up before dialing Bex. */
@@ -1661,84 +2121,76 @@ export class OutboundErrandOrchestrator {
           state.callerNumberNormalized,
           nowIso,
         );
-        const pool = candidates.allOpenCallbackErrands;
+        // Strictly match ONLY `awaiting_venue_callback` errands (never `awaiting_owner_input`).
+        const pool = candidates.allOpenCallbackErrands.filter(
+          (errand) => errand.state === "awaiting_venue_callback",
+        );
         if (pool.length === 0) {
           return {
             kind: "untrusted",
             source: "callback_match",
             data: {
               matched: false,
+              matchStatus: "insufficient_corroboration",
               note: "No open pending callbacks exist right now. Handle as an ordinary inbound call.",
             },
           } as const;
         }
 
-        const numberMatchedIds = new Set(candidates.numberMatched.map((e) => e.errandId));
-        const scored = pool
-          .map((errand) => ({
-            errand,
-            score: scoreCallbackCorroboration(
-              errand,
-              parsed.data,
-              numberMatchedIds.has(errand.errandId),
-            ),
-          }))
-          .filter((entry) => entry.score >= 5)
-          .toSorted((a, b) => b.score - a.score);
+        const evaluated = pool.map((errand) => ({
+          errand,
+          evaluation: evaluateCallbackCorroboration(errand, parsed.data),
+        }));
+        const corroborated = corroboratedCallbacks(evaluated);
 
-        if (scored.length === 0) {
+        if (corroborated.length === 0) {
+          const partialMatches = evaluated.filter(
+            (entry) => entry.evaluation.partialVenueOverlap || entry.evaluation.topicOverlap > 0,
+          );
+          const isAmbiguous =
+            partialMatches.length >= 2 ||
+            (candidates.matchMode === "ambiguous_multiple" && Boolean(parsed.data.venueName));
           return {
             kind: "untrusted",
             source: "callback_match",
             data: {
               matched: false,
-              note: "No pending callback matched those details. Treat as an ordinary inbound call and do not reveal any private context.",
+              matchStatus: isAmbiguous ? "ambiguous" : "insufficient_corroboration",
+              note: isAmbiguous
+                ? "Multiple open matters could match; ask the caller for a specific item, matter, or ticket reference without mentioning any existing matters."
+                : "Caller details did not sufficiently corroborate an open callback. Treat as an ordinary inbound call and do not reveal any private context.",
             },
           } as const;
         }
 
-        if (scored.length >= 2 && scored[0]!.score === scored[1]!.score) {
+        if (corroborated.length > 1) {
           return {
             kind: "untrusted",
             source: "callback_match",
             data: {
               matched: false,
-              ambiguous: true,
-              note: "Multiple open matters could match; ask the caller for a more specific reference, item, or order detail without mentioning any existing matters.",
+              matchStatus: "ambiguous",
+              note: "Multiple open matters could match; ask the caller for a specific item, matter, or ticket reference without mentioning any existing matters.",
             },
           } as const;
         }
 
-        const matched = scored[0]!.errand;
+        const matched = corroborated[0]!.errand;
         state.corroboratedErrandId = matched.errandId;
-        const official = matched.brief?.officialBusiness ?? false;
-        const clientName =
-          matched.brief?.clientNameForExternalParty ??
-          (official ? EXTERNAL_OFFICIAL_CLIENT_FULL_NAME : EXTERNAL_EVERYDAY_CLIENT_FULL_NAME);
 
+        // STRICT SERVER-SIDE PRIVACY BOUNDARY:
+        // NEVER return budgets (`maxBudgetEur`, `maxFeeEur`), `approvedSubstitutions`, full `goal`,
+        // `venueAddress`, `clientNameForExternalParty`, `errandId`, or unrelated errands into the
+        // `external_public` model context! Return ONLY a minimal server-vetted safe cue.
         return {
           kind: "untrusted",
           source: "callback_match",
           data: {
             matched: true,
-            errandId: matched.errandId,
-            venueName: matched.venueName,
-            goalSummary: sanitizeClientNameForExternalParty(matched.goal, official),
-            clientNameForExternalParty: clientName,
-            ...(matched.pendingQuestion
-              ? {
-                  pendingQuestion: sanitizeClientNameForExternalParty(
-                    matched.pendingQuestion,
-                    official,
-                  ),
-                }
-              : {}),
-            ...(matched.policy?.maxBudgetEur !== undefined
-              ? { maxBudgetEur: matched.policy.maxBudgetEur }
-              : {}),
-            ...(matched.policy?.approvedSubstitutions?.length
-              ? { approvedSubstitutions: matched.policy.approvedSubstitutions }
-              : {}),
+            matchStatus: "corroborated",
+            safeMatterTopic: "Pending venue callback update",
+            safePendingQuestion:
+              "Collect the caller's final update (price, ready time, date, availability, or reference), confirm it back naturally, and do not disclose private budgets, substitutions, addresses, or personal details.",
           },
         } as const;
       },
@@ -1748,13 +2200,28 @@ export class OutboundErrandOrchestrator {
   /**
    * Called when Bex sends a message in an owner chat session:
    * 1. Wakes any urgent mid-call escalation waiter synchronously.
-   * 2. If a live venue call is escalated for this session, injects Bex's answer live.
-   * 3. If an errand already disconnected in `awaiting_owner_input`, persists Bex's decision
-   *    and resumes the errand cleanly.
+   * 2. If a live venue call is escalated for this session (matching `originatingSessionId` OR
+   *    `deliveredChatSessionId`), scrubs the reply strictly BEFORE persisting and injecting live.
+   * 3. NEVER hijacks an arbitrary disconnected `awaiting_owner_input` errand from an untargeted
+   *    chat turn; disconnected errands resume ONLY via `answerDecisionCard` or explicit
+   *    `options.errandId` / `options.decisionCardId` targeting.
    */
-  recordOwnerChatReply(sessionId: string, text: string): boolean {
+  recordOwnerChatReply(
+    sessionId: string,
+    text: string,
+    options?: { errandId?: string; decisionCardId?: string },
+  ): boolean {
     const trimmed = text.trim();
-    if (!trimmed) return false;
+    if (!trimmed || this.#closed) return false;
+
+    const syncScrubbed = collapseWhitespace(
+      scrubPersonalData(trimmed, {
+        stripForbiddenSections: true,
+        extraSecrets: this.#options.extraSecrets,
+        extraScrubber: this.#options.extraScrubber,
+      }),
+    );
+    if (!syncScrubbed) return false;
 
     let handled = false;
     const waiters = this.#replyWaitersBySessionId.get(sessionId);
@@ -1762,7 +2229,7 @@ export class OutboundErrandOrchestrator {
       for (const waiter of Array.from(waiters)) {
         clearTimeout(waiter.timer);
         waiters.delete(waiter);
-        waiter.resolve(trimmed);
+        waiter.resolve(syncScrubbed);
       }
       if (waiters.size === 0) {
         this.#replyWaitersBySessionId.delete(sessionId);
@@ -1770,48 +2237,100 @@ export class OutboundErrandOrchestrator {
       handled = true;
     }
 
-    // Inject answer into any live escalated venue call for this owner session.
+    // Inject scrubbed answer into any live escalated venue call for this owner session.
+    const matchingLive: ActiveOutboundErrandSession[] = [];
     for (const active of this.#activeByPhoneSessionId.values()) {
+      if (active.kind !== "errand" || !active.escalated) continue;
+      if (options?.errandId && active.errandId !== options.errandId) continue;
       if (
-        active.kind !== "errand" ||
-        active.originatingSessionId !== sessionId ||
-        !active.escalated
+        active.originatingSessionId !== sessionId &&
+        active.deliveredChatSessionId !== sessionId
       ) {
         continue;
       }
-      handled = true;
-      const card = this.#store.getPendingDecisionCardForErrand(active.errandId);
-      if (card) {
-        this.#store.answerDecisionCard(
-          {
-            cardId: card.cardId,
-            revision: card.revision,
-            clientRequestId: `chat:${sessionId}:${this.#now().getTime()}`,
-            freeTextReply: truncateChars(trimmed, 600),
-          },
-          this.#now().toISOString(),
-        );
-      }
-      this.#persistOwnerAnswerOnErrand(active.errandId, trimmed);
-      this.#options.injectLiveCallContext?.({
-        phoneSessionId: active.phoneSessionId,
-        brief: `[OWNER DECISION] Rebecca replied: ${truncateChars(collapseWhitespace(trimmed), 400)}`,
-        trust: "owner_memory",
-      });
+      matchingLive.push(active);
     }
 
-    if (!handled) {
-      // Check if an errand already ended awaiting owner input -> resume asynchronously.
-      const awaiting = this.#store.listErrands({
-        states: ["awaiting_owner_input"],
-        sessionId,
-        limit: 1,
-      })[0];
-      if (awaiting) {
+    if (matchingLive.length > 0) {
+      handled = true;
+      const applyCleanLiveReply = (cleanText: string): void => {
+        if (this.#closed || !cleanText) return;
+        const nowIso = this.#now().toISOString();
+        for (const active of matchingLive) {
+          const card = this.#store.getPendingDecisionCardForErrand(active.errandId);
+          if (card) {
+            this.#store.answerDecisionCard(
+              {
+                cardId: card.cardId,
+                revision: card.revision,
+                clientRequestId: `chat:${sessionId}:${this.#now().getTime()}`,
+                freeTextReply: truncateChars(cleanText, 600),
+              },
+              nowIso,
+            );
+          }
+          this.#persistOwnerAnswerOnErrand(active.errandId, cleanText);
+          if (this.#activeByPhoneSessionId.get(active.phoneSessionId) === active) {
+            const safeForVenue = sanitizeClientNameForExternalParty(
+              cleanText,
+              active.brief.officialBusiness,
+            );
+            this.#options.injectLiveCallContext?.({
+              phoneSessionId: active.phoneSessionId,
+              brief: `[OWNER DECISION] Rebecca replied: ${truncateChars(safeForVenue, 400)}`,
+              trust: "owner_memory",
+            });
+          }
+        }
+      };
+
+      if (this.#options.asyncScrubber) {
+        const op = applyAsyncScrubber(syncScrubbed, this.#options.asyncScrubber)
+          .then((fullyScrubbed) => {
+            applyCleanLiveReply(collapseWhitespace(fullyScrubbed));
+          })
+          .catch((error: unknown) => this.#options.onError?.(error))
+          .finally(() => {
+            this.#pendingReplyOps.delete(op);
+          });
+        this.#pendingReplyOps.add(op);
+      } else {
+        applyCleanLiveReply(syncScrubbed);
+      }
+    }
+
+    // Disconnected errands are NEVER matched from an untargeted general chat turn — ONLY when
+    // explicitly targeted by `decisionCardId` or `errandId`.
+    if (!handled && options?.decisionCardId) {
+      const card = this.#store.getDecisionCard(options.decisionCardId);
+      if (card && card.state === "pending") {
         handled = true;
-        void this.resumeErrandWithOwnerAnswer(awaiting.errandId, trimmed, {
+        const op = this.answerDecisionCard({
+          cardId: card.cardId,
+          revision: card.revision,
+          clientRequestId: `chat-card:${sessionId}:${this.#now().getTime()}`,
+          freeTextReply: truncateChars(trimmed, 600),
+        })
+          .then(() => undefined)
+          .catch((error: unknown) => this.#options.onError?.(error))
+          .finally(() => {
+            this.#pendingReplyOps.delete(op);
+          });
+        this.#pendingReplyOps.add(op);
+      }
+    } else if (!handled && options?.errandId) {
+      const targeted = this.#store.getErrand(options.errandId);
+      if (targeted) {
+        handled = true;
+        const op = this.resumeErrandWithOwnerAnswer(targeted.errandId, trimmed, {
           source: "owner_chat",
-        }).catch((error: unknown) => this.#options.onError?.(error));
+        })
+          .then(() => undefined)
+          .catch((error: unknown) => this.#options.onError?.(error))
+          .finally(() => {
+            this.#pendingReplyOps.delete(op);
+          });
+        this.#pendingReplyOps.add(op);
       }
     }
 
@@ -1820,14 +2339,31 @@ export class OutboundErrandOrchestrator {
 
   /**
    * Answers a durable `PhoneDecisionCard` idempotently (`cardId + revision + clientRequestId`).
+   * Strictly scrubs free-text replies BEFORE persisting to SQLite or injecting live into a call.
    * Duplicate, stale, or expired replies return harmless status without side effects; an accepted
    * answer injects live into an active call or resumes a disconnected errand.
    */
   async answerDecisionCard(
     request: PhoneDecisionReplyRequest,
   ): Promise<PhoneDecisionReplyResponse> {
+    const scrubOpts = {
+      extraSecrets: this.#options.extraSecrets,
+      extraScrubber: this.#options.extraScrubber,
+      asyncScrubber: this.#options.asyncScrubber,
+    };
+    const scrubbedFreeText =
+      request.freeTextReply !== undefined
+        ? collapseWhitespace(await scrubStrict(request.freeTextReply, scrubOpts))
+        : undefined;
+    const sanitizedRequest: PhoneDecisionReplyRequest = {
+      ...request,
+      ...(scrubbedFreeText !== undefined
+        ? { freeTextReply: truncateChars(scrubbedFreeText, 600) }
+        : {}),
+    };
+
     const nowIso = this.#now().toISOString();
-    const response = this.#store.answerDecisionCard(request, nowIso);
+    const response = this.#store.answerDecisionCard(sanitizedRequest, nowIso);
     if (response.status !== "accepted" || !response.card) {
       return response;
     }
@@ -1836,10 +2372,13 @@ export class OutboundErrandOrchestrator {
     const selectedOption = card.selectedOptionId
       ? card.options.find((opt) => opt.id === card.selectedOptionId)
       : undefined;
-    const answerText = [selectedOption?.value ?? selectedOption?.label, card.freeTextReply]
+    const rawAnswerText = [selectedOption?.value ?? selectedOption?.label, card.freeTextReply]
       .filter(Boolean)
       .join(" — ")
       .trim();
+    const answerText = rawAnswerText
+      ? collapseWhitespace(await scrubStrict(rawAnswerText, scrubOpts))
+      : "";
 
     if (!card.errandId || !answerText) {
       return response;
@@ -1847,23 +2386,33 @@ export class OutboundErrandOrchestrator {
 
     // Wake live waiter or inject into active call if still connected.
     let liveHandled = false;
-    const waiters = this.#replyWaitersBySessionId.get(card.sessionId);
-    if (waiters && waiters.size > 0) {
+    const wakeSessionWaiters = (targetSessionId: string | undefined): void => {
+      if (!targetSessionId) return;
+      const waiters = this.#replyWaitersBySessionId.get(targetSessionId);
+      if (!waiters || waiters.size === 0) return;
       for (const waiter of Array.from(waiters)) {
         clearTimeout(waiter.timer);
         waiters.delete(waiter);
         waiter.resolve(answerText);
       }
-      if (waiters.size === 0) this.#replyWaitersBySessionId.delete(card.sessionId);
+      if (waiters.size === 0) this.#replyWaitersBySessionId.delete(targetSessionId);
       liveHandled = true;
-    }
+    };
+
+    wakeSessionWaiters(card.sessionId);
 
     for (const active of this.#activeByPhoneSessionId.values()) {
       if (active.errandId === card.errandId && active.kind === "errand") {
+        wakeSessionWaiters(active.originatingSessionId);
+        wakeSessionWaiters(active.deliveredChatSessionId);
         this.#persistOwnerAnswerOnErrand(active.errandId, answerText);
+        const safeForVenue = sanitizeClientNameForExternalParty(
+          answerText,
+          active.brief.officialBusiness,
+        );
         this.#options.injectLiveCallContext?.({
           phoneSessionId: active.phoneSessionId,
-          brief: `[OWNER DECISION] Rebecca answered "${card.title}": ${truncateChars(collapseWhitespace(answerText), 400)}`,
+          brief: `[OWNER DECISION] Rebecca answered "${card.title}": ${truncateChars(safeForVenue, 400)}`,
           trust: "owner_memory",
         });
         liveHandled = true;
@@ -1982,6 +2531,11 @@ export class OutboundErrandOrchestrator {
         state: "scheduled_retry",
         nextRetryAt,
         pendingQuestion: null,
+        completedAt: null,
+        outcomeClassification: null,
+        brief: updatedErrand.brief
+          ? { ...updatedErrand.brief, pendingDialReason: "owner_resume" }
+          : null,
         updatedAt: nowIso,
       });
       return {
@@ -1992,13 +2546,13 @@ export class OutboundErrandOrchestrator {
       };
     }
 
-    const dialed = await this.#dialFollowupForErrand(updatedErrand, {
+    const dialStatus = await this.#dialFollowupForErrand(updatedErrand, {
       effectKey: `retry_dial:${errandId}:owner-resume:${meta?.phoneSessionId ?? hashPayload(cleanAnswer)}`,
       effectType: "retry_dial",
       checkStatusFirst: mustCheckStatusFirst,
       incrementRetryCount: false,
     });
-    if (dialed) {
+    if (dialStatus === "dialed") {
       return {
         resumed: true,
         action: "dialing",
@@ -2006,12 +2560,17 @@ export class OutboundErrandOrchestrator {
       };
     }
 
-    // Phone line currently busy or disconnected -> schedule retry so next drain picks it up cleanly.
-    const nextRetryAt = new Date(nowDate.getTime() + 60_000).toISOString();
+    // Phone line currently busy or disconnected -> schedule retry so next idle/scheduler tick picks it up cleanly.
+    const nextRetryAt = new Date(nowDate.getTime() + 15_000).toISOString();
     this.#store.updateErrand(errandId, {
       state: "scheduled_retry",
       nextRetryAt,
       pendingQuestion: null,
+      completedAt: null,
+      outcomeClassification: null,
+      brief: updatedErrand.brief
+        ? { ...updatedErrand.brief, pendingDialReason: "owner_resume" }
+        : null,
       updatedAt: nowIso,
     });
     return {
@@ -2028,13 +2587,16 @@ export class OutboundErrandOrchestrator {
    * Redmi's cellular call reaches `active`.
    */
   registerPendingOutboundCall(
-    context: Omit<PendingOutboundCallContext, "createdAt" | "expiresAtMs">,
+    context: Omit<PendingOutboundCallContext, "createdAt" | "expiresAtMs" | "attemptToken"> & {
+      attemptToken?: string;
+    },
   ): PendingOutboundCallContext {
     this.#pruneExpiredPending();
     const nowDate = this.#now();
     const ttlMs = this.#options.pendingCallTtlMs ?? DEFAULT_PENDING_CALL_TTL_MS;
     const record: PendingOutboundCallContext = {
       ...context,
+      attemptToken: context.attemptToken ?? randomUUID().slice(0, 12),
       createdAt: nowDate.toISOString(),
       expiresAtMs: nowDate.getTime() + ttlMs,
     };
@@ -2103,6 +2665,8 @@ export class OutboundErrandOrchestrator {
       this.#ensureErrandPersisted(active, "active");
       this.#store.updateErrand(active.errandId, {
         state: "active",
+        outcomeClassification: null,
+        completedAt: null,
         activePhoneSessionId: input.phoneSessionId,
         updatedAt: connectedAt,
       });
@@ -2138,6 +2702,8 @@ export class OutboundErrandOrchestrator {
       if (pending.kind === "errand") {
         this.#store.updateErrand(pending.errandId, {
           state: "dialing",
+          outcomeClassification: null,
+          completedAt: null,
           activePhoneSessionId: null,
           updatedAt: this.#now().toISOString(),
         });
@@ -2773,7 +3339,7 @@ export class OutboundErrandOrchestrator {
         normalizedPhone: brief.phoneNumber,
         goal: brief.goal,
         state: "scheduled_retry",
-        brief: briefToSnapshot(brief),
+        brief: briefToSnapshot(brief, { pendingDialReason: "initial_business_hours" }),
         policy: rawInput.policy,
         nextRetryAt,
         createdAt: nowIso,
@@ -3031,6 +3597,8 @@ export class OutboundErrandOrchestrator {
       errandId: activeErrand.errandId,
       origin: "mid_call_external",
       alreadyScrubbed: true,
+      activeErrand,
+      decisionCardId: card.cardId,
     });
   }
 
@@ -3042,6 +3610,8 @@ export class OutboundErrandOrchestrator {
       errandId?: string;
       origin: "pre_call_errand" | "mid_call_external";
       alreadyScrubbed?: boolean;
+      activeErrand?: ActiveOutboundErrandSession;
+      decisionCardId?: string;
     },
   ): Promise<OwnerPhoneEscalationResult> {
     const scrubOpts = {
@@ -3093,6 +3663,16 @@ export class OutboundErrandOrchestrator {
     }
 
     const chatDelivered = chatResult?.delivered === true;
+    // Track actual delivered chat session (important when deliverOwnerChat routes to a fallback live
+    // owner session) so live replies and decision card answers match cleanly.
+    if (chatResult?.sessionId) {
+      if (meta.activeErrand) {
+        meta.activeErrand.deliveredChatSessionId = chatResult.sessionId;
+      }
+      if (meta.decisionCardId && chatResult.sessionId !== originatingSessionId) {
+        this.#store.updateDecisionCardSession(meta.decisionCardId, chatResult.sessionId);
+      }
+    }
     const urgentWaitMs =
       cleanEscalation.urgency === "high"
         ? (this.#options.urgentEscalationChatWaitMs ?? DEFAULT_URGENT_REPLY_WAIT_MS)
@@ -3178,11 +3758,87 @@ export class OutboundErrandOrchestrator {
         connected = false;
         active = {
           ...pending,
-          phoneSessionId: input.phoneSessionId ?? `unanswered:${pending.errandId}`,
+          phoneSessionId:
+            input.phoneSessionId ?? `unanswered:${pending.errandId}:${pending.attemptToken}`,
           connectedAt: pending.createdAt,
           escalated: false,
           escalationCount: 0,
         };
+      }
+    }
+
+    // Crash-reconciliation recovery: if the daemon restarted mid-wrap-up (after recording the
+    // attempt with wrapup_completed = 0 and before completing all side effects), reconstruct the
+    // outbound context from SQLite so replay finishes any remaining idempotent effects cleanly.
+    if (!active && input.phoneSessionId) {
+      const existingAttempt = this.#store.getAttemptByPhoneSession(input.phoneSessionId);
+      if (
+        existingAttempt &&
+        !existingAttempt.wrapupCompleted &&
+        existingAttempt.attempt.direction === "outbound"
+      ) {
+        const persisted = this.#store.getErrand(existingAttempt.attempt.errandId);
+        if (persisted) {
+          const settings = this.#options.getPhoneLineSettings();
+          const target = resolveOutboundTargetPersona({
+            targetLanguage: persisted.brief?.targetLanguage ?? "auto",
+            phoneNumber: persisted.normalizedPhone,
+            venueName: persisted.venueName,
+            goal: persisted.goal,
+            phoneLineSettings: settings,
+          });
+          const officialBusiness = persisted.brief?.officialBusiness ?? false;
+          const briefBase: Omit<OutboundCallBrief, "renderedPrompt"> = {
+            errandId: persisted.errandId,
+            goal: persisted.goal,
+            venueName: persisted.venueName,
+            phoneNumber: persisted.normalizedPhone,
+            targetLanguage: target.targetLanguage,
+            personaId: persisted.brief?.personaId ?? target.personaId,
+            personaDisplayName: persisted.brief?.personaDisplayName ?? target.personaDisplayName,
+            voice: persisted.brief?.voice ?? target.voice,
+            orderOrDetails: persisted.brief?.orderOrDetails ?? persisted.goal,
+            ...(persisted.brief?.theUsual ? { theUsual: persisted.brief.theUsual } : {}),
+            ...(persisted.brief?.preferredTime
+              ? { preferredTime: persisted.brief.preferredTime }
+              : {}),
+            ...(persisted.brief?.openingHours
+              ? { openingHours: persisted.brief.openingHours }
+              : {}),
+            ...(persisted.brief?.venueAddress
+              ? { venueAddress: persisted.brief.venueAddress }
+              : {}),
+            officialBusiness,
+            clientNameForExternalParty:
+              persisted.brief?.clientNameForExternalParty ??
+              (officialBusiness
+                ? EXTERNAL_OFFICIAL_CLIENT_FULL_NAME
+                : EXTERNAL_EVERYDAY_CLIENT_FULL_NAME),
+            fallbackConstraints: [],
+            sourcesConsulted: [],
+            evidenceSummary: [],
+          };
+          connected = input.connected ?? existingAttempt.attempt.connected;
+          active = {
+            errandId: persisted.errandId,
+            attemptToken: existingAttempt.attempt.attemptId,
+            kind: "errand",
+            originatingSessionId: persisted.originatingSessionId,
+            phoneNumber: persisted.normalizedPhone,
+            personaId: briefBase.personaId,
+            personaDisplayName: briefBase.personaDisplayName,
+            voice: briefBase.voice,
+            targetLanguage: briefBase.targetLanguage,
+            brief: { ...briefBase, renderedPrompt: "" },
+            createdAt: existingAttempt.attempt.startedAt,
+            expiresAtMs: 0,
+            ...(persisted.policy ? { policy: persisted.policy } : {}),
+            phoneSessionId: input.phoneSessionId,
+            connectedAt: existingAttempt.attempt.startedAt,
+            escalated: persisted.state === "awaiting_owner_input",
+            escalationCount: persisted.lastEscalationId ? 1 : 0,
+          };
+        }
       }
     }
 
@@ -3195,706 +3851,870 @@ export class OutboundErrandOrchestrator {
         : []);
 
     // Owner callback: extract Bex's spoken decision and resume the parent errand instead of discarding it!
+    // Guard synchronously against concurrent hooks AND ignore carrier voicemail / empty greetings.
     if (active.kind !== "errand") {
       if (
-        active.parentErrandId &&
-        connected &&
-        !this.#store.hasAttemptForPhoneSession(active.phoneSessionId)
+        this.#inFlightOwnerCallbackSessions.has(active.phoneSessionId) ||
+        this.#store.hasCompletedWrapupForPhoneSession(active.phoneSessionId)
       ) {
-        const ownerTurns: string[] = [];
-        for (const event of events) {
-          if (event.type === "UserTurnFinal") {
-            const cleaned = collapseWhitespace(event.payload.text);
-            if (cleaned) ownerTurns.push(cleaned);
+        return undefined;
+      }
+      this.#inFlightOwnerCallbackSessions.add(active.phoneSessionId);
+      try {
+        if (active.parentErrandId && connected) {
+          let assistantAskedQuestion = false;
+          const ownerTurns: string[] = [];
+          const ownerTurnsAfterAssistant: string[] = [];
+          for (const event of events) {
+            if (event.type === "AssistantTurnFinal") {
+              if (collapseWhitespace(event.payload.text)) {
+                assistantAskedQuestion = true;
+              }
+            } else if (event.type === "UserTurnFinal") {
+              const cleaned = collapseWhitespace(event.payload.text);
+              if (cleaned) {
+                ownerTurns.push(cleaned);
+                if (assistantAskedQuestion) {
+                  ownerTurnsAfterAssistant.push(cleaned);
+                }
+              }
+            }
           }
-        }
-        const ownerDecisionText = ownerTurns.join(" ").trim();
-        if (ownerDecisionText) {
+          const fullOwnerTranscript = ownerTurns.join(" ").trim();
+          const substantiveDecisionText = (
+            ownerTurnsAfterAssistant.length > 0 ? ownerTurnsAfterAssistant : ownerTurns
+          )
+            .join(" ")
+            .trim();
           const parent = this.#store.getErrand(active.parentErrandId);
-          if (parent) {
-            const scrubOpts = {
-              extraSecrets: this.#options.extraSecrets,
-              extraScrubber: this.#options.extraScrubber,
-              asyncScrubber: this.#options.asyncScrubber,
-            };
-            const scrubbedDecision = collapseWhitespace(
-              await scrubStrict(ownerDecisionText, scrubOpts),
-            );
+          if (parent && fullOwnerTranscript) {
             const nowIso = this.#now().toISOString();
-            this.#store.recordAttempt({
-              errandId: parent.errandId,
-              direction: "outbound",
-              phoneSessionId: active.phoneSessionId,
-              callerNumberNormalized: active.phoneNumber,
-              matchConfidence: "direct_outbound",
-              startedAt: active.connectedAt,
-              endedAt: nowIso,
-              connected: true,
-              scrubbedSummary: truncateChars(`Owner callback decision: ${scrubbedDecision}`, 800),
-              createdAt: nowIso,
-            });
-            await this.resumeErrandWithOwnerAnswer(parent.errandId, scrubbedDecision, {
-              source: "owner_callback",
-              phoneSessionId: active.phoneSessionId,
-            });
+            const voicemailDetected = isVoicemailTranscript(fullOwnerTranscript);
+            const greetingOnlyBeforeQuestion =
+              !assistantAskedQuestion &&
+              NON_SUBSTANTIVE_OWNER_GREETING_RE.test(fullOwnerTranscript);
+            if (voicemailDetected || greetingOnlyBeforeQuestion || !substantiveDecisionText) {
+              // Carrier voicemail or greeting-only disconnect: record attempt and keep parent in
+              // awaiting_owner_input (with its decision card still pending!).
+              this.#store.recordAttemptIfAbsent({
+                errandId: parent.errandId,
+                direction: "outbound",
+                phoneSessionId: active.phoneSessionId,
+                callerNumberNormalized: active.phoneNumber,
+                matchConfidence: "direct_outbound",
+                startedAt: active.connectedAt,
+                endedAt: nowIso,
+                connected: true,
+                outcomeClassification: "unanswered",
+                scrubbedSummary: voicemailDetected
+                  ? "Owner callback reached voicemail; awaiting owner decision."
+                  : "Owner callback ended before a decision was spoken; awaiting owner decision.",
+                createdAt: nowIso,
+              });
+              this.#store.markAttemptWrapupCompleted(active.phoneSessionId);
+            } else {
+              const scrubOpts = {
+                extraSecrets: this.#options.extraSecrets,
+                extraScrubber: this.#options.extraScrubber,
+                asyncScrubber: this.#options.asyncScrubber,
+              };
+              const scrubbedDecision = collapseWhitespace(
+                await scrubStrict(substantiveDecisionText, scrubOpts),
+              );
+              this.#store.recordAttemptIfAbsent({
+                errandId: parent.errandId,
+                direction: "outbound",
+                phoneSessionId: active.phoneSessionId,
+                callerNumberNormalized: active.phoneNumber,
+                matchConfidence: "direct_outbound",
+                startedAt: active.connectedAt,
+                endedAt: nowIso,
+                connected: true,
+                scrubbedSummary: truncateChars(`Owner callback decision: ${scrubbedDecision}`, 800),
+                createdAt: nowIso,
+              });
+              if (scrubbedDecision) {
+                await this.resumeErrandWithOwnerAnswer(parent.errandId, scrubbedDecision, {
+                  source: "owner_callback",
+                  phoneSessionId: active.phoneSessionId,
+                });
+              }
+              this.#store.markAttemptWrapupCompleted(active.phoneSessionId);
+            }
           }
         }
+      } finally {
+        this.#inFlightOwnerCallbackSessions.delete(active.phoneSessionId);
       }
       this.#tryDrainQueuedOwnerCallback();
       return undefined;
     }
 
     const attemptKey = `${active.errandId}:${active.phoneSessionId}`;
+    // Synchronous in-flight + durable wrap-up completion guard (BEFORE first await).
     if (
+      this.#inFlightOutboundSessions.has(active.phoneSessionId) ||
       this.#completedAttemptKeys.has(attemptKey) ||
-      this.#store.hasAttemptForPhoneSession(active.phoneSessionId)
+      this.#store.hasCompletedWrapupForPhoneSession(active.phoneSessionId)
     ) {
       return undefined;
     }
-    this.#recordCompletedAttemptKey(attemptKey);
+    this.#inFlightOutboundSessions.add(active.phoneSessionId);
 
-    const nowDate = this.#now();
-    const nowIso = nowDate.toISOString();
-    const { outcome: rawOutcome, extraction } = extractStructuredOutcomeFromTranscript(
-      active,
-      events,
-      connected,
-      nowIso,
-    );
-    const scrubOpts = {
-      extraSecrets: this.#options.extraSecrets,
-      extraScrubber: this.#options.extraScrubber,
-      asyncScrubber: this.#options.asyncScrubber,
-    };
-
-    const scrubbedNotes = collapseWhitespace(await scrubStrict(rawOutcome.notes, scrubOpts));
-    const scrubbedFollowupEntry = rawOutcome.followupEntry
-      ? truncateChars(
-          collapseWhitespace(await scrubStrict(rawOutcome.followupEntry, scrubOpts)),
-          MAX_NOW_FOLLOWUP_ENTRY_CHARS,
-        )
-      : undefined;
-    const scrubbedConfirmationRef = rawOutcome.confirmationReference
-      ? collapseWhitespace(await scrubStrict(rawOutcome.confirmationReference, scrubOpts))
-      : undefined;
-    const scrubbedEta = rawOutcome.etaOrTime
-      ? collapseWhitespace(await scrubStrict(rawOutcome.etaOrTime, scrubOpts))
-      : undefined;
-    const scrubbedDate = rawOutcome.date
-      ? collapseWhitespace(await scrubStrict(rawOutcome.date, scrubOpts))
-      : undefined;
-    const scrubbedPrice = rawOutcome.price
-      ? collapseWhitespace(await scrubStrict(rawOutcome.price, scrubOpts))
-      : undefined;
-    const scrubbedSummary = rawOutcome.acceptedTermsSummary
-      ? collapseWhitespace(await scrubStrict(rawOutcome.acceptedTermsSummary, scrubOpts))
-      : undefined;
-    const scrubbedOpenQuestion = rawOutcome.openQuestion
-      ? collapseWhitespace(await scrubStrict(rawOutcome.openQuestion, scrubOpts))
-      : undefined;
-
-    const cleanLearnedMemory = rawOutcome.learnedMemory
-      ? await sanitizeMemoryForHindsightRetention(rawOutcome.learnedMemory, scrubOpts)
-      : undefined;
-
-    const outcome: OutboundCallOutcome = {
-      ...rawOutcome,
-      ...(scrubbedConfirmationRef ? { confirmationReference: scrubbedConfirmationRef } : {}),
-      ...(scrubbedEta ? { etaOrTime: scrubbedEta } : {}),
-      ...(scrubbedDate ? { date: scrubbedDate } : {}),
-      ...(scrubbedPrice ? { price: scrubbedPrice } : {}),
-      ...(scrubbedSummary ? { acceptedTermsSummary: scrubbedSummary } : {}),
-      ...(scrubbedOpenQuestion ? { openQuestion: scrubbedOpenQuestion } : {}),
-      notes: scrubbedNotes,
-      ...(scrubbedFollowupEntry ? { followupEntry: scrubbedFollowupEntry } : {}),
-      ...(cleanLearnedMemory
-        ? { learnedMemory: cleanLearnedMemory }
-        : { learnedMemory: undefined }),
-    };
-
-    // Persist durable errand state + attempt before executing idempotent external side effects.
-    const existingErrand = this.#ensureErrandPersisted(active, "active");
-    const mergedTerms = mergeAcceptedTerms(existingErrand.acceptedTerms, extraction);
-    const shouldLockCommitment =
-      extraction.classification === "confirmed" ||
-      extraction.classification === "partial" ||
-      (extraction.classification === "uncertain" && connected && events.length > 0);
-    const isTerminalState =
-      extraction.errandState === "confirmed" ||
-      extraction.errandState === "declined" ||
-      extraction.errandState === "failed";
-
-    this.#store.recordAttempt({
-      errandId: active.errandId,
-      direction: "outbound",
-      phoneSessionId: active.phoneSessionId,
-      callerNumberNormalized: active.phoneNumber,
-      matchConfidence: "direct_outbound",
-      startedAt: active.connectedAt,
-      endedAt: nowIso,
-      connected,
-      outcomeClassification: extraction.classification,
-      extractedFacts: extraction.facts,
-      scrubbedSummary: truncateChars(scrubbedNotes, 900),
-      createdAt: nowIso,
-    });
-
-    const nextBriefSnapshot = existingErrand.brief
-      ? {
-          ...existingErrand.brief,
-          ...(extraction.classification === "uncertain" && shouldLockCommitment
-            ? { checkStatusFirst: true }
-            : {}),
-        }
-      : briefToSnapshot(active.brief, {
-          checkStatusFirst: extraction.classification === "uncertain" && shouldLockCommitment,
-        });
-
-    let persistedErrand = this.#store.updateErrand(active.errandId, {
-      state: extraction.errandState,
-      outcomeClassification: extraction.classification,
-      acceptedTerms: mergedTerms,
-      brief: nextBriefSnapshot,
-      pendingQuestion: scrubbedOpenQuestion ?? null,
-      callbackExpectedUntil: outcome.callbackExpectedUntil ?? null,
-      callbackWindowText: outcome.callbackWindowText ?? null,
-      commitmentLocked: shouldLockCommitment,
-      activePhoneSessionId: null,
-      completedAt: isTerminalState ? nowIso : null,
-      updatedAt: nowIso,
-    })!;
-
-    // Bounded retries & authorized alternate venues (strictly respecting single-commitment lock!).
-    const policy = persistedErrand.policy ?? active.policy;
-    const maxRetries = policy?.maxRetryAttempts ?? DEFAULT_MAX_RETRY_ATTEMPTS;
-    let scheduledRetryAt: string | undefined;
-    let alternateVenueDialed: string | undefined;
-
-    if (
-      extraction.classification === "unanswered" &&
-      policy &&
-      (policy.maxRetryAttempts !== undefined || policy.businessHoursWindow !== undefined) &&
-      persistedErrand.retryCount < maxRetries
-    ) {
-      const nextRetryAt =
-        policy.businessHoursWindow && !isWithinBusinessHours(nowDate, policy.businessHoursWindow)
-          ? nextBusinessHoursOpenIso(nowDate, policy.businessHoursWindow)
-          : new Date(nowDate.getTime() + DEFAULT_IN_HOURS_RETRY_DELAY_MS).toISOString();
-      scheduledRetryAt = nextRetryAt;
-      persistedErrand = this.#store.updateErrand(active.errandId, {
-        state: "scheduled_retry",
-        nextRetryAt,
-        updatedAt: nowIso,
-      })!;
-    } else if (
-      policy?.allowAlternateVenues === true &&
-      !persistedErrand.commitmentLocked &&
-      (extraction.classification === "declined" ||
-        (extraction.classification === "unanswered" && persistedErrand.retryCount >= maxRetries))
-    ) {
-      const alt = await this.#trySwitchToAlternateVenue(persistedErrand, nowDate);
-      if (alt?.dialed) {
-        alternateVenueDialed = alt.phoneNumber;
-        persistedErrand = alt.errand;
-      } else if (alt?.scheduledRetryAt) {
-        scheduledRetryAt = alt.scheduledRetryAt;
-        persistedErrand = alt.errand;
-      }
-    }
-
-    // 1. Post concise structured outcome summary to Bex's originating Overseer chat (idempotent).
-    let ownerChatPosted = false;
-    if (this.#options.deliverOwnerChat) {
-      const chatKey = `owner_chat_notify:${attemptKey}`;
-      const chatPayload = formatOwnerSummaryMessage(outcome);
-      const claim = this.#store.claimEffect(
-        chatKey,
-        active.errandId,
-        "owner_chat_notify",
-        hashPayload(chatPayload),
+    try {
+      const nowDate = this.#now();
+      const nowIso = nowDate.toISOString();
+      const { outcome: rawOutcome, extraction } = extractStructuredOutcomeFromTranscript(
+        active,
+        events,
+        connected,
         nowIso,
       );
-      if (claim.claimed) {
-        try {
-          const delivery = await this.#options.deliverOwnerChat({
-            sessionId: active.originatingSessionId,
-            text: chatPayload,
-            turnId: `errand-summary:${active.errandId}:${active.phoneSessionId}`,
-            urgency: outcome.status === "escalated" ? "high" : "normal",
-          });
-          ownerChatPosted = delivery.persisted || delivery.delivered;
-          if (ownerChatPosted) {
-            this.#store.completeEffect(chatKey, delivery.sessionId, nowIso);
-          } else {
-            this.#store.failEffect(chatKey);
-          }
-        } catch (error) {
-          this.#store.failEffect(chatKey);
-          this.#options.onError?.(error);
-        }
-      }
-    }
-
-    // 2. Tracked `00 System/Now.md` upsert (deduplicated by errandId) or exact closure when resolved.
-    let nowFollowupAppended = false;
-    let nowFollowupSection: NowFollowupSection | undefined;
-    if (outcome.followupNeeded && outcome.followupSection && outcome.followupEntry) {
-      const written = await this.#upsertNowFollowupIdempotent(
-        persistedErrand,
-        attemptKey,
-        outcome.followupSection,
-        outcome.followupEntry,
-      );
-      if (written) {
-        nowFollowupAppended = true;
-        nowFollowupSection = outcome.followupSection;
-      }
-    } else if (extraction.classification === "confirmed" && persistedErrand.nowFollowupId) {
-      await this.#closeNowFollowupIdempotent(
-        persistedErrand,
-        attemptKey,
-        outcome.acceptedTermsSummary ?? "Confirmed",
-      );
-    }
-
-    // 3. Upsert redacted Phone Inbox summary item (idempotent).
-    const scrubbedTranscript = buildScrubbedTranscriptEntries(events, (text) =>
-      scrubPersonalData(text, {
-        stripForbiddenSections: true,
+      const scrubOpts = {
         extraSecrets: this.#options.extraSecrets,
         extraScrubber: this.#options.extraScrubber,
-      }),
-    );
-    const inboxUpserted = await this.#upsertInboxItemIdempotent(persistedErrand, attemptKey, {
-      kind: outcome.classification === "escalated" ? "owner_decision" : "call_summary",
-      priority:
-        outcome.classification === "escalated" || outcome.classification === "uncertain"
-          ? "high"
-          : "normal",
-      callSessionId: active.phoneSessionId,
-      title: truncateChars(`${outcome.venueName} — ${outcome.classification}`, 160),
-      summary: truncateChars(
-        outcome.acceptedTermsSummary
-          ? `${outcome.acceptedTermsSummary} (${outcome.notes})`
-          : outcome.notes,
-        1_100,
-      ),
-      lockScreenSummary:
-        outcome.classification === "pending_callback"
-          ? "Waiting for venue callback"
-          : outcome.classification === "confirmed"
-            ? "Phone errand confirmed"
-            : "Phone errand update ready",
-      agreements: outcome.acceptedTermsSummary ? [outcome.acceptedTermsSummary] : [],
-      openItems: outcome.openQuestion ? [outcome.openQuestion] : [],
-      scrubbedTranscript,
-    });
+        asyncScrubber: this.#options.asyncScrubber,
+      };
 
-    // 4. Retain clean, double-scrubbed venue / "the usual" preferences into Hindsight (idempotent).
-    let hindsightRetained = false;
-    if (outcome.learnedMemory && this.#options.retainHindsight) {
-      const hsKey = `hindsight_retain:${attemptKey}`;
-      const claim = this.#store.claimEffect(
-        hsKey,
-        active.errandId,
-        "hindsight_retain",
-        hashPayload(outcome.learnedMemory),
-        nowIso,
-      );
-      if (claim.claimed) {
-        try {
-          const threadGeneration =
-            this.#options.readSessionThreadGeneration?.(active.originatingSessionId) ?? 1;
-          hindsightRetained = await this.#options.retainHindsight({
-            scope: { sessionId: active.originatingSessionId, threadGeneration },
-            requestKey: `outbound-errand:${active.errandId}`,
-            content: outcome.learnedMemory,
-            occurredAt: nowIso,
-          });
-          if (hindsightRetained) {
-            this.#store.completeEffect(hsKey, undefined, nowIso);
-          } else {
-            this.#store.failEffect(hsKey);
+      const scrubbedNotes = collapseWhitespace(await scrubStrict(rawOutcome.notes, scrubOpts));
+      const scrubbedFollowupEntry = rawOutcome.followupEntry
+        ? truncateChars(
+            collapseWhitespace(await scrubStrict(rawOutcome.followupEntry, scrubOpts)),
+            MAX_NOW_FOLLOWUP_ENTRY_CHARS,
+          )
+        : undefined;
+      const scrubbedConfirmationRef = rawOutcome.confirmationReference
+        ? collapseWhitespace(await scrubStrict(rawOutcome.confirmationReference, scrubOpts))
+        : undefined;
+      const scrubbedEta = rawOutcome.etaOrTime
+        ? collapseWhitespace(await scrubStrict(rawOutcome.etaOrTime, scrubOpts))
+        : undefined;
+      const scrubbedDate = rawOutcome.date
+        ? collapseWhitespace(await scrubStrict(rawOutcome.date, scrubOpts))
+        : undefined;
+      const scrubbedPrice = rawOutcome.price
+        ? collapseWhitespace(await scrubStrict(rawOutcome.price, scrubOpts))
+        : undefined;
+      const scrubbedSummary = rawOutcome.acceptedTermsSummary
+        ? collapseWhitespace(await scrubStrict(rawOutcome.acceptedTermsSummary, scrubOpts))
+        : undefined;
+      const scrubbedOpenQuestion = rawOutcome.openQuestion
+        ? collapseWhitespace(await scrubStrict(rawOutcome.openQuestion, scrubOpts))
+        : undefined;
+
+      const cleanLearnedMemory = rawOutcome.learnedMemory
+        ? await sanitizeMemoryForHindsightRetention(rawOutcome.learnedMemory, scrubOpts)
+        : undefined;
+
+      const outcome: OutboundCallOutcome = {
+        ...rawOutcome,
+        ...(scrubbedConfirmationRef ? { confirmationReference: scrubbedConfirmationRef } : {}),
+        ...(scrubbedEta ? { etaOrTime: scrubbedEta } : {}),
+        ...(scrubbedDate ? { date: scrubbedDate } : {}),
+        ...(scrubbedPrice ? { price: scrubbedPrice } : {}),
+        ...(scrubbedSummary ? { acceptedTermsSummary: scrubbedSummary } : {}),
+        ...(scrubbedOpenQuestion ? { openQuestion: scrubbedOpenQuestion } : {}),
+        notes: scrubbedNotes,
+        ...(scrubbedFollowupEntry ? { followupEntry: scrubbedFollowupEntry } : {}),
+        ...(cleanLearnedMemory
+          ? { learnedMemory: cleanLearnedMemory }
+          : { learnedMemory: undefined }),
+      };
+
+      // Persist durable errand state + attempt (idempotently) BEFORE executing idempotent side effects.
+      const existingErrand = this.#ensureErrandPersisted(active, "active");
+      const mergedTerms = mergeAcceptedTerms(existingErrand.acceptedTerms, extraction);
+      const shouldLockCommitment =
+        extraction.classification === "confirmed" ||
+        extraction.classification === "partial" ||
+        (extraction.classification === "uncertain" && connected && events.length > 0);
+      const isTerminalState =
+        extraction.errandState === "confirmed" ||
+        extraction.errandState === "declined" ||
+        extraction.errandState === "failed";
+
+      const attemptRecord = this.#store.recordAttemptIfAbsent({
+        errandId: active.errandId,
+        direction: "outbound",
+        phoneSessionId: active.phoneSessionId,
+        callerNumberNormalized: active.phoneNumber,
+        matchConfidence: "direct_outbound",
+        startedAt: active.connectedAt,
+        endedAt: nowIso,
+        connected,
+        outcomeClassification: extraction.classification,
+        extractedFacts: extraction.facts,
+        scrubbedSummary: truncateChars(scrubbedNotes, 900),
+        createdAt: nowIso,
+      });
+
+      const nextBriefSnapshot = existingErrand.brief
+        ? {
+            ...existingErrand.brief,
+            pendingDialReason: undefined,
+            ...(extraction.classification === "uncertain" && shouldLockCommitment
+              ? { checkStatusFirst: true }
+              : {}),
           }
-        } catch (error) {
-          this.#store.failEffect(hsKey);
-          this.#options.onError?.(error);
+        : briefToSnapshot(active.brief, {
+            checkStatusFirst: extraction.classification === "uncertain" && shouldLockCommitment,
+          });
+
+      let persistedErrand = attemptRecord.created
+        ? this.#store.updateErrand(active.errandId, {
+            state: extraction.errandState,
+            outcomeClassification: extraction.classification,
+            acceptedTerms: mergedTerms,
+            brief: nextBriefSnapshot,
+            pendingQuestion: scrubbedOpenQuestion ?? null,
+            callbackExpectedUntil: outcome.callbackExpectedUntil ?? null,
+            callbackWindowText: outcome.callbackWindowText ?? null,
+            commitmentLocked: shouldLockCommitment,
+            activePhoneSessionId: null,
+            completedAt: isTerminalState ? nowIso : null,
+            updatedAt: nowIso,
+          })!
+        : (this.#store.getErrand(active.errandId) ?? existingErrand);
+
+      // Bounded retries & authorized alternate venues (only on fresh attempt completion, NEVER on
+      // post-crash effect reconciliation replay!).
+      const policy = persistedErrand.policy ?? active.policy;
+      const maxRetries = policy?.maxRetryAttempts ?? DEFAULT_MAX_RETRY_ATTEMPTS;
+      let scheduledRetryAt: string | undefined;
+      let alternateVenueDialed: string | undefined;
+
+      if (attemptRecord.created) {
+        if (
+          extraction.classification === "unanswered" &&
+          policy &&
+          (policy.maxRetryAttempts !== undefined || policy.businessHoursWindow !== undefined) &&
+          persistedErrand.retryCount < maxRetries
+        ) {
+          const nextRetryAt =
+            policy.businessHoursWindow &&
+            !isWithinBusinessHours(nowDate, policy.businessHoursWindow)
+              ? nextBusinessHoursOpenIso(nowDate, policy.businessHoursWindow)
+              : new Date(nowDate.getTime() + DEFAULT_IN_HOURS_RETRY_DELAY_MS).toISOString();
+          scheduledRetryAt = nextRetryAt;
+          persistedErrand = this.#store.updateErrand(active.errandId, {
+            state: "scheduled_retry",
+            nextRetryAt,
+            brief: persistedErrand.brief
+              ? { ...persistedErrand.brief, pendingDialReason: "retry" }
+              : null,
+            updatedAt: nowIso,
+          })!;
+        } else if (
+          policy?.allowAlternateVenues === true &&
+          !persistedErrand.commitmentLocked &&
+          (extraction.classification === "declined" ||
+            (extraction.classification === "unanswered" &&
+              persistedErrand.retryCount >= maxRetries))
+        ) {
+          const alt = await this.#trySwitchToAlternateVenue(persistedErrand, nowDate);
+          if (alt?.dialed) {
+            alternateVenueDialed = alt.phoneNumber;
+            persistedErrand = alt.errand;
+          } else if (alt?.scheduledRetryAt) {
+            scheduledRetryAt = alt.scheduledRetryAt;
+            persistedErrand = alt.errand;
+          }
         }
       }
-    }
 
-    const wrapUp: OutboundErrandWrapUpResult = {
-      errandId: active.errandId,
-      outcome,
-      ownerChatPosted,
-      nowFollowupAppended,
-      ...(nowFollowupSection ? { nowFollowupSection } : {}),
-      hindsightRetained,
-      inboxUpserted,
-      ...(scheduledRetryAt ? { scheduledRetryAt } : {}),
-      ...(alternateVenueDialed ? { alternateVenueDialed } : {}),
-    };
-    note("outbound_errand.wrap_up", {
-      errandId: active.errandId,
-      status: outcome.status,
-      classification: outcome.classification,
-      ownerChatPosted,
-      nowFollowupAppended,
-      hindsightRetained,
-    });
-    this.#options.onWrapUpComplete?.(wrapUp);
-    this.#tryDrainQueuedOwnerCallback();
-    return wrapUp;
+      let allEffectsComplete = true;
+
+      // 1. Post concise structured outcome summary to Bex's originating Overseer chat (idempotent).
+      let ownerChatPosted = false;
+      if (this.#options.deliverOwnerChat) {
+        const chatKey = `owner_chat_notify:${attemptKey}`;
+        const chatPayload = formatOwnerSummaryMessage(outcome);
+        const claim = this.#store.claimEffect(
+          chatKey,
+          active.errandId,
+          "owner_chat_notify",
+          hashPayload(chatPayload),
+          nowIso,
+        );
+        if (claim.claimed) {
+          try {
+            const delivery = await this.#options.deliverOwnerChat({
+              sessionId: active.originatingSessionId,
+              text: chatPayload,
+              turnId: `errand-summary:${active.errandId}:${active.phoneSessionId}`,
+              urgency: outcome.status === "escalated" ? "high" : "normal",
+            });
+            ownerChatPosted = delivery.persisted || delivery.delivered;
+            if (ownerChatPosted) {
+              this.#store.completeEffect(chatKey, delivery.sessionId, nowIso);
+            } else {
+              this.#store.failEffect(chatKey);
+              allEffectsComplete = false;
+            }
+          } catch (error) {
+            this.#store.failEffect(chatKey);
+            allEffectsComplete = false;
+            this.#options.onError?.(error);
+          }
+        } else if (claim.status !== "completed") {
+          allEffectsComplete = false;
+        }
+      }
+
+      // 2. Tracked `00 System/Now.md` upsert (deduplicated by errandId) or exact closure when resolved.
+      let nowFollowupAppended = false;
+      let nowFollowupSection: NowFollowupSection | undefined;
+      if (outcome.followupNeeded && outcome.followupSection && outcome.followupEntry) {
+        const written = await this.#upsertNowFollowupIdempotent(
+          persistedErrand,
+          attemptKey,
+          outcome.followupSection,
+          outcome.followupEntry,
+        );
+        if (written.executed) {
+          nowFollowupAppended = true;
+          nowFollowupSection = outcome.followupSection;
+        }
+        if (!written.complete) allEffectsComplete = false;
+      } else if (extraction.classification === "confirmed" && persistedErrand.nowFollowupId) {
+        const closed = await this.#closeNowFollowupIdempotent(
+          persistedErrand,
+          attemptKey,
+          outcome.acceptedTermsSummary ?? "Confirmed",
+        );
+        if (!closed.complete) allEffectsComplete = false;
+      }
+
+      // 3. Upsert redacted Phone Inbox summary item (idempotent).
+      const scrubbedTranscript = buildScrubbedTranscriptEntries(
+        events,
+        (text) =>
+          scrubPersonalData(text, {
+            stripForbiddenSections: true,
+            extraSecrets: this.#options.extraSecrets,
+            extraScrubber: this.#options.extraScrubber,
+          }),
+        nowIso,
+      );
+      const inboxResult = await this.#upsertInboxItemIdempotent(persistedErrand, attemptKey, {
+        kind: outcome.classification === "escalated" ? "owner_decision" : "call_summary",
+        priority:
+          outcome.classification === "escalated" || outcome.classification === "uncertain"
+            ? "high"
+            : "normal",
+        callSessionId: active.phoneSessionId,
+        title: truncateChars(`${outcome.venueName} — ${outcome.classification}`, 160),
+        summary: truncateChars(
+          outcome.acceptedTermsSummary
+            ? `${outcome.acceptedTermsSummary} (${outcome.notes})`
+            : outcome.notes,
+          1_100,
+        ),
+        lockScreenSummary:
+          outcome.classification === "pending_callback"
+            ? "Waiting for venue callback"
+            : outcome.classification === "confirmed"
+              ? "Phone errand confirmed"
+              : "Phone errand update ready",
+        agreements: outcome.acceptedTermsSummary ? [outcome.acceptedTermsSummary] : [],
+        openItems: outcome.openQuestion ? [outcome.openQuestion] : [],
+        scrubbedTranscript,
+      });
+      if (!inboxResult.complete) allEffectsComplete = false;
+
+      // 4. Retain clean, double-scrubbed venue / "the usual" preferences into Hindsight (idempotent).
+      let hindsightRetained = false;
+      if (outcome.learnedMemory && this.#options.retainHindsight) {
+        const hsKey = `hindsight_retain:${attemptKey}`;
+        const claim = this.#store.claimEffect(
+          hsKey,
+          active.errandId,
+          "hindsight_retain",
+          hashPayload(outcome.learnedMemory),
+          nowIso,
+        );
+        if (claim.claimed) {
+          try {
+            const threadGeneration =
+              this.#options.readSessionThreadGeneration?.(active.originatingSessionId) ?? 1;
+            hindsightRetained = await this.#options.retainHindsight({
+              scope: { sessionId: active.originatingSessionId, threadGeneration },
+              requestKey: `outbound-errand:${active.errandId}`,
+              content: outcome.learnedMemory,
+              occurredAt: nowIso,
+            });
+            if (hindsightRetained) {
+              this.#store.completeEffect(hsKey, undefined, nowIso);
+            } else {
+              this.#store.failEffect(hsKey);
+              allEffectsComplete = false;
+            }
+          } catch (error) {
+            this.#store.failEffect(hsKey);
+            allEffectsComplete = false;
+            this.#options.onError?.(error);
+          }
+        } else if (claim.status !== "completed") {
+          allEffectsComplete = false;
+        }
+      }
+
+      if (allEffectsComplete) {
+        this.#store.markAttemptWrapupCompleted(active.phoneSessionId);
+        this.#recordCompletedAttemptKey(attemptKey);
+      }
+
+      const wrapUp: OutboundErrandWrapUpResult = {
+        errandId: active.errandId,
+        outcome,
+        ownerChatPosted,
+        nowFollowupAppended,
+        ...(nowFollowupSection ? { nowFollowupSection } : {}),
+        hindsightRetained,
+        inboxUpserted: inboxResult.executed,
+        ...(scheduledRetryAt ? { scheduledRetryAt } : {}),
+        ...(alternateVenueDialed ? { alternateVenueDialed } : {}),
+      };
+      note("outbound_errand.wrap_up", {
+        errandId: active.errandId,
+        status: outcome.status,
+        classification: outcome.classification,
+        ownerChatPosted,
+        nowFollowupAppended,
+        hindsightRetained,
+      });
+      this.#options.onWrapUpComplete?.(wrapUp);
+      this.#tryDrainQueuedOwnerCallback();
+      return wrapUp;
+    } finally {
+      this.#inFlightOutboundSessions.delete(active.phoneSessionId);
+    }
   }
 
   /**
    * Handles completion of an inbound `external_public` phone call to detect and resolve a pending
    * venue callback:
-   * - Requires genuine corroboration (via `match_pending_callback` tool OR caller transcript
-   *   evidence) — unrelated callers leave ALL open errands 100% untouched!
-   * - Runs speaker-attributed extraction, merges venue-confirmed terms into the exact errand,
-   *   closes/updates its exact `Now.md` bullet, upserts Phone Inbox, and notifies Bex EXACTLY ONCE
-   *   (idempotent across replays and daemon restarts via `phone_errand_effects`!).
+   * - Requires strong independent corroboration (via `match_pending_callback` tool OR caller
+   *   transcript evidence) — unrelated callers, spoofed caller IDs, or public shop name alone
+   *   leave ALL open errands 100% untouched!
+   * - ONLY matches `awaiting_venue_callback` errands (NEVER `awaiting_owner_input`!).
+   * - Guarded synchronously against concurrent hooks AND gated on durable wrap-up completion so
+   *   mid-wrap-up crashes safely reconcile through downstream idempotency with ZERO duplicates!
    */
   async handleInboundCallEnded(input: {
     phoneSessionId: string;
     callerNumber?: string | null;
     events?: readonly EventEnvelope[];
   }): Promise<InboundCallbackWrapUpResult | undefined> {
+    // Synchronous in-flight + durable wrap-up completion guard BEFORE the first await!
+    if (
+      this.#inFlightInboundSessions.has(input.phoneSessionId) ||
+      this.#store.hasCompletedWrapupForPhoneSession(input.phoneSessionId)
+    ) {
+      return undefined;
+    }
+    this.#inFlightInboundSessions.add(input.phoneSessionId);
+
     const inboundState = this.#inboundCallbacksBySessionId.get(input.phoneSessionId);
     this.#inboundCallbacksBySessionId.delete(input.phoneSessionId);
 
-    // Durable replay guard: never process the same inbound call session twice (even after restart!).
-    if (this.#store.hasAttemptForPhoneSession(input.phoneSessionId)) {
-      return undefined;
-    }
+    try {
+      const nowDate = this.#now();
+      const nowIso = nowDate.toISOString();
+      const effectiveCaller = input.callerNumber ?? inboundState?.callerNumberNormalized ?? null;
+      const events =
+        input.events ??
+        (this.#options.readSessionEvents
+          ? this.#options.readSessionEvents(input.phoneSessionId)
+          : []);
 
-    const nowDate = this.#now();
-    const nowIso = nowDate.toISOString();
-    const effectiveCaller = input.callerNumber ?? inboundState?.callerNumberNormalized ?? null;
-    const events =
-      input.events ??
-      (this.#options.readSessionEvents
-        ? this.#options.readSessionEvents(input.phoneSessionId)
-        : []);
+      // Collect ONLY venue (remote caller) turns for corroboration so assistant text cannot fake a match.
+      const venueTranscript = events
+        .filter(
+          (event): event is Extract<EventEnvelope, { type: "UserTurnFinal" }> =>
+            event.type === "UserTurnFinal",
+        )
+        .map((event) => collapseWhitespace(event.payload.text))
+        .filter(Boolean)
+        .join(" ");
 
-    // Collect ONLY venue (remote caller) turns for corroboration so assistant text cannot fake a match.
-    const venueTranscript = events
-      .filter(
-        (event): event is Extract<EventEnvelope, { type: "UserTurnFinal" }> =>
-          event.type === "UserTurnFinal",
-      )
-      .map((event) => collapseWhitespace(event.payload.text))
-      .filter(Boolean)
-      .join(" ");
+      let matchedErrand: PhoneErrandRecord | undefined;
+      let matchConfidence: "single_exact" | "corroborated_tool" | "corroborated_transcript" =
+        "corroborated_transcript";
 
-    let matchedErrand: PhoneErrandRecord | undefined;
-    let matchConfidence: "single_exact" | "corroborated_tool" | "corroborated_transcript" =
-      "corroborated_transcript";
-
-    if (inboundState?.corroboratedErrandId) {
-      const candidate = this.#store.getErrand(inboundState.corroboratedErrandId);
-      if (
-        candidate &&
-        (candidate.state === "awaiting_venue_callback" ||
-          candidate.state === "awaiting_owner_input")
-      ) {
-        matchedErrand = candidate;
-        matchConfidence = "corroborated_tool";
+      // Crash-reconciliation check: if an incomplete inbound attempt already exists for this
+      // phoneSessionId (crashed mid-wrap-up after updating errand state), resume THAT exact errand.
+      const priorIncompleteAttempt = this.#store.getAttemptByPhoneSession(input.phoneSessionId);
+      const isReconcilingReplay = Boolean(
+        priorIncompleteAttempt &&
+        !priorIncompleteAttempt.wrapupCompleted &&
+        priorIncompleteAttempt.attempt.direction === "inbound",
+      );
+      if (isReconcilingReplay && priorIncompleteAttempt) {
+        matchedErrand = this.#store.getErrand(priorIncompleteAttempt.attempt.errandId);
+        const priorConf = priorIncompleteAttempt.attempt.matchConfidence;
+        if (
+          priorConf === "corroborated_tool" ||
+          priorConf === "corroborated_transcript" ||
+          priorConf === "single_exact"
+        ) {
+          matchConfidence = priorConf;
+        }
       }
-    }
 
-    if (!matchedErrand && venueTranscript.length > 0) {
-      const candidates = this.#store.findPendingCallbackCandidates(effectiveCaller, nowIso);
-      if (candidates.matchMode === "none") return undefined;
-
-      const numberMatchedIds = new Set(candidates.numberMatched.map((e) => e.errandId));
-      const pool = candidates.allOpenCallbackErrands;
-      const minThreshold = candidates.matchMode === "single_exact" ? 3 : 6;
-      const scored = pool
-        .map((errand) => ({
-          errand,
-          isNumberMatch: numberMatchedIds.has(errand.errandId),
-          score: scoreCallbackCorroboration(
-            errand,
-            { transcriptText: venueTranscript },
-            numberMatchedIds.has(errand.errandId),
-          ),
-        }))
-        .filter((entry) => entry.score >= minThreshold)
-        .toSorted((a, b) => b.score - a.score);
-
-      if (scored.length === 1 || (scored.length >= 2 && scored[0]!.score > scored[1]!.score)) {
-        matchedErrand = scored[0]!.errand;
-        matchConfidence = scored[0]!.isNumberMatch ? "single_exact" : "corroborated_transcript";
+      // Tool arguments are model-generated. Only the remote speaker's own turns can
+      // authorize changing an errand, including when the tool suggested a unique match.
+      if (!matchedErrand && venueTranscript.length > 0) {
+        const candidates = this.#store.findPendingCallbackCandidates(effectiveCaller, nowIso);
+        const matches = corroboratedCallbacks(
+          candidates.allOpenCallbackErrands
+            .filter((errand) => errand.state === "awaiting_venue_callback")
+            .map((errand) => ({
+              errand,
+              evaluation: evaluateCallbackCorroboration(errand, {
+                transcriptText: venueTranscript,
+              }),
+            })),
+        );
+        if (matches.length === 1) {
+          matchedErrand = matches[0]!.errand;
+          if (inboundState?.corroboratedErrandId) {
+            if (inboundState.corroboratedErrandId !== matchedErrand.errandId) return undefined;
+            matchConfidence = "corroborated_tool";
+          } else if (
+            candidates.numberMatched.some((entry) => entry.errandId === matchedErrand?.errandId)
+          ) {
+            matchConfidence = "single_exact";
+          }
+        }
       }
-    }
 
-    if (!matchedErrand) {
-      // Unrelated or ambiguous caller: leave ALL open errands strictly untouched!
-      return undefined;
-    }
+      if (!matchedErrand) {
+        // Unrelated, weakly corroborated, or ambiguous caller: leave ALL open errands untouched!
+        return undefined;
+      }
 
-    const extraction = extractSpeakerAttributedOutcome(events, true, {
-      errandId: matchedErrand.errandId,
-      venueName: matchedErrand.venueName,
-      phoneNumber: matchedErrand.normalizedPhone,
-      goal: matchedErrand.goal,
-      orderOrDetails: matchedErrand.brief?.orderOrDetails,
-      theUsual: matchedErrand.brief?.theUsual,
-      preferredTime: matchedErrand.brief?.preferredTime,
-      openingHours: matchedErrand.brief?.openingHours,
-      callbackDeadlineAt: matchedErrand.policy?.callbackDeadlineAt,
-      phoneSessionId: input.phoneSessionId,
-      observedAt: nowIso,
-    });
-
-    const rawOutcome = buildOutcomeFromExtraction(
-      {
+      const extraction = extractSpeakerAttributedOutcome(events, true, {
         errandId: matchedErrand.errandId,
         venueName: matchedErrand.venueName,
         phoneNumber: matchedErrand.normalizedPhone,
         goal: matchedErrand.goal,
-      },
-      extraction,
-    );
+        orderOrDetails: matchedErrand.brief?.orderOrDetails,
+        theUsual: matchedErrand.brief?.theUsual,
+        preferredTime: matchedErrand.brief?.preferredTime,
+        openingHours: matchedErrand.brief?.openingHours,
+        callbackDeadlineAt: matchedErrand.policy?.callbackDeadlineAt,
+        phoneSessionId: input.phoneSessionId,
+        observedAt: nowIso,
+      });
 
-    const scrubOpts = {
-      extraSecrets: this.#options.extraSecrets,
-      extraScrubber: this.#options.extraScrubber,
-      asyncScrubber: this.#options.asyncScrubber,
-    };
-
-    const scrubbedNotes = collapseWhitespace(await scrubStrict(rawOutcome.notes, scrubOpts));
-    const scrubbedConfirmationRef = rawOutcome.confirmationReference
-      ? collapseWhitespace(await scrubStrict(rawOutcome.confirmationReference, scrubOpts))
-      : undefined;
-    const scrubbedEta = rawOutcome.etaOrTime
-      ? collapseWhitespace(await scrubStrict(rawOutcome.etaOrTime, scrubOpts))
-      : undefined;
-    const scrubbedDate = rawOutcome.date
-      ? collapseWhitespace(await scrubStrict(rawOutcome.date, scrubOpts))
-      : undefined;
-    const scrubbedPrice = rawOutcome.price
-      ? collapseWhitespace(await scrubStrict(rawOutcome.price, scrubOpts))
-      : undefined;
-    const scrubbedSummary = rawOutcome.acceptedTermsSummary
-      ? collapseWhitespace(await scrubStrict(rawOutcome.acceptedTermsSummary, scrubOpts))
-      : undefined;
-    const scrubbedOpenQuestion = rawOutcome.openQuestion
-      ? collapseWhitespace(await scrubStrict(rawOutcome.openQuestion, scrubOpts))
-      : undefined;
-    const cleanLearnedMemory = rawOutcome.learnedMemory
-      ? await sanitizeMemoryForHindsightRetention(rawOutcome.learnedMemory, scrubOpts)
-      : undefined;
-
-    const outcome: OutboundCallOutcome = {
-      ...rawOutcome,
-      ...(scrubbedConfirmationRef ? { confirmationReference: scrubbedConfirmationRef } : {}),
-      ...(scrubbedEta ? { etaOrTime: scrubbedEta } : {}),
-      ...(scrubbedDate ? { date: scrubbedDate } : {}),
-      ...(scrubbedPrice ? { price: scrubbedPrice } : {}),
-      ...(scrubbedSummary ? { acceptedTermsSummary: scrubbedSummary } : {}),
-      ...(scrubbedOpenQuestion ? { openQuestion: scrubbedOpenQuestion } : {}),
-      notes: scrubbedNotes,
-      ...(cleanLearnedMemory
-        ? { learnedMemory: cleanLearnedMemory }
-        : { learnedMemory: undefined }),
-    };
-
-    const mergedTerms = mergeAcceptedTerms(matchedErrand.acceptedTerms, extraction);
-    const normalizedCaller = normalizeE164PhoneNumber(effectiveCaller);
-    const updatedAltPhones =
-      normalizedCaller &&
-      normalizedCaller !== matchedErrand.normalizedPhone &&
-      !matchedErrand.alternatePhones.includes(normalizedCaller)
-        ? [...matchedErrand.alternatePhones, normalizedCaller]
-        : matchedErrand.alternatePhones;
-    const isResolved =
-      extraction.classification === "confirmed" || extraction.classification === "declined";
-
-    this.#store.recordAttempt({
-      errandId: matchedErrand.errandId,
-      direction: "inbound",
-      phoneSessionId: input.phoneSessionId,
-      callerNumberNormalized: normalizedCaller ?? null,
-      matchConfidence,
-      startedAt: inboundState?.startedAt ?? nowIso,
-      endedAt: nowIso,
-      connected: true,
-      outcomeClassification: extraction.classification,
-      extractedFacts: extraction.facts,
-      scrubbedSummary: truncateChars(scrubbedNotes, 900),
-      createdAt: nowIso,
-    });
-
-    const updatedErrand = this.#store.updateErrand(matchedErrand.errandId, {
-      alternatePhones: updatedAltPhones,
-      state: extraction.errandState,
-      outcomeClassification: extraction.classification,
-      acceptedTerms: mergedTerms,
-      pendingQuestion: isResolved ? null : (scrubbedOpenQuestion ?? matchedErrand.pendingQuestion),
-      callbackExpectedUntil:
-        extraction.classification === "pending_callback"
-          ? (outcome.callbackExpectedUntil ?? matchedErrand.callbackExpectedUntil)
-          : null,
-      callbackWindowText:
-        extraction.classification === "pending_callback"
-          ? (outcome.callbackWindowText ?? matchedErrand.callbackWindowText)
-          : null,
-      commitmentLocked:
-        extraction.classification === "confirmed" || extraction.classification === "partial",
-      completedAt: isResolved ? nowIso : null,
-      updatedAt: nowIso,
-    })!;
-
-    const effectSuffix = `callback:${matchedErrand.errandId}:${input.phoneSessionId}`;
-
-    // Close exact `Now.md` bullet when resolved, or update tracked bullet in place if still open.
-    let nowFollowupClosed = false;
-    let nowFollowupUpdated = false;
-    if (isResolved) {
-      const resolutionNote =
-        extraction.classification === "confirmed"
-          ? (mergedTerms.summary ?? "Confirmed on callback")
-          : `Declined on callback (${scrubbedNotes})`;
-      nowFollowupClosed = await this.#closeNowFollowupIdempotent(
-        updatedErrand,
-        effectSuffix,
-        resolutionNote,
+      const rawOutcome = buildOutcomeFromExtraction(
+        {
+          errandId: matchedErrand.errandId,
+          venueName: matchedErrand.venueName,
+          phoneNumber: matchedErrand.normalizedPhone,
+          goal: matchedErrand.goal,
+        },
+        extraction,
       );
-    } else if (outcome.followupSection && outcome.followupEntry) {
-      nowFollowupUpdated = await this.#upsertNowFollowupIdempotent(
-        updatedErrand,
-        effectSuffix,
-        outcome.followupSection,
-        outcome.followupEntry,
-      );
-    }
 
-    // Upsert Phone Inbox callback update item.
-    const scrubbedTranscript = buildScrubbedTranscriptEntries(events, (text) =>
-      scrubPersonalData(text, {
-        stripForbiddenSections: true,
+      const scrubOpts = {
         extraSecrets: this.#options.extraSecrets,
         extraScrubber: this.#options.extraScrubber,
-      }),
-    );
-    const inboxUpserted = await this.#upsertInboxItemIdempotent(updatedErrand, effectSuffix, {
-      kind: "callback_update",
-      priority: isResolved ? "normal" : "high",
-      callSessionId: input.phoneSessionId,
-      title: truncateChars(`${updatedErrand.venueName} called back`, 160),
-      summary: truncateChars(
-        mergedTerms.summary ? `${mergedTerms.summary} — ${scrubbedNotes}` : scrubbedNotes,
-        1_100,
-      ),
-      lockScreenSummary:
-        extraction.classification === "confirmed"
-          ? "Callback received — errand confirmed"
-          : "Callback update received",
-      agreements: mergedTerms.summary ? [mergedTerms.summary] : [],
-      openItems: isResolved ? [] : scrubbedOpenQuestion ? [scrubbedOpenQuestion] : [],
-      scrubbedTranscript,
-    });
+        asyncScrubber: this.#options.asyncScrubber,
+      };
 
-    // Notify Bex in owner chat EXACTLY ONCE.
-    let ownerChatPosted = false;
-    if (this.#options.deliverOwnerChat) {
-      const chatKey = `owner_chat_notify:${effectSuffix}`;
-      const chatText = formatOwnerSummaryMessage(outcome, { isCallback: true });
-      const claim = this.#store.claimEffect(
-        chatKey,
-        updatedErrand.errandId,
-        "owner_chat_notify",
-        hashPayload(chatText),
+      const scrubbedNotes = collapseWhitespace(await scrubStrict(rawOutcome.notes, scrubOpts));
+      const scrubbedConfirmationRef = rawOutcome.confirmationReference
+        ? collapseWhitespace(await scrubStrict(rawOutcome.confirmationReference, scrubOpts))
+        : undefined;
+      const scrubbedEta = rawOutcome.etaOrTime
+        ? collapseWhitespace(await scrubStrict(rawOutcome.etaOrTime, scrubOpts))
+        : undefined;
+      const scrubbedDate = rawOutcome.date
+        ? collapseWhitespace(await scrubStrict(rawOutcome.date, scrubOpts))
+        : undefined;
+      const scrubbedPrice = rawOutcome.price
+        ? collapseWhitespace(await scrubStrict(rawOutcome.price, scrubOpts))
+        : undefined;
+      const scrubbedSummary = rawOutcome.acceptedTermsSummary
+        ? collapseWhitespace(await scrubStrict(rawOutcome.acceptedTermsSummary, scrubOpts))
+        : undefined;
+      const scrubbedOpenQuestion = rawOutcome.openQuestion
+        ? collapseWhitespace(await scrubStrict(rawOutcome.openQuestion, scrubOpts))
+        : undefined;
+      const cleanLearnedMemory = rawOutcome.learnedMemory
+        ? await sanitizeMemoryForHindsightRetention(rawOutcome.learnedMemory, scrubOpts)
+        : undefined;
+
+      const outcome: OutboundCallOutcome = {
+        ...rawOutcome,
+        ...(scrubbedConfirmationRef ? { confirmationReference: scrubbedConfirmationRef } : {}),
+        ...(scrubbedEta ? { etaOrTime: scrubbedEta } : {}),
+        ...(scrubbedDate ? { date: scrubbedDate } : {}),
+        ...(scrubbedPrice ? { price: scrubbedPrice } : {}),
+        ...(scrubbedSummary ? { acceptedTermsSummary: scrubbedSummary } : {}),
+        ...(scrubbedOpenQuestion ? { openQuestion: scrubbedOpenQuestion } : {}),
+        notes: scrubbedNotes,
+        ...(cleanLearnedMemory
+          ? { learnedMemory: cleanLearnedMemory }
+          : { learnedMemory: undefined }),
+      };
+
+      const mergedTerms = mergeAcceptedTerms(matchedErrand.acceptedTerms, extraction);
+      const normalizedCaller = normalizeE164PhoneNumber(effectiveCaller);
+      const updatedAltPhones =
+        normalizedCaller &&
+        normalizedCaller !== matchedErrand.normalizedPhone &&
+        !matchedErrand.alternatePhones.includes(normalizedCaller)
+          ? [...matchedErrand.alternatePhones, normalizedCaller].slice(-16)
+          : matchedErrand.alternatePhones;
+      const isResolved =
+        extraction.classification === "confirmed" || extraction.classification === "declined";
+
+      const attemptRecord = this.#store.recordAttemptIfAbsent({
+        errandId: matchedErrand.errandId,
+        direction: "inbound",
+        phoneSessionId: input.phoneSessionId,
+        callerNumberNormalized: normalizedCaller ?? null,
+        matchConfidence,
+        startedAt: inboundState?.startedAt ?? nowIso,
+        endedAt: nowIso,
+        connected: true,
+        outcomeClassification: extraction.classification,
+        extractedFacts: extraction.facts,
+        scrubbedSummary: truncateChars(scrubbedNotes, 900),
+        createdAt: nowIso,
+      });
+
+      const updatedErrand = attemptRecord.created
+        ? this.#store.updateErrand(matchedErrand.errandId, {
+            alternatePhones: updatedAltPhones,
+            state: extraction.errandState,
+            outcomeClassification: extraction.classification,
+            acceptedTerms: mergedTerms,
+            pendingQuestion: isResolved
+              ? null
+              : (scrubbedOpenQuestion ?? matchedErrand.pendingQuestion),
+            callbackExpectedUntil:
+              extraction.classification === "pending_callback"
+                ? (outcome.callbackExpectedUntil ?? matchedErrand.callbackExpectedUntil)
+                : null,
+            callbackWindowText:
+              extraction.classification === "pending_callback"
+                ? (outcome.callbackWindowText ?? matchedErrand.callbackWindowText)
+                : null,
+            commitmentLocked:
+              extraction.classification === "confirmed" || extraction.classification === "partial",
+            completedAt: isResolved ? nowIso : null,
+            updatedAt: nowIso,
+          })!
+        : (this.#store.getErrand(matchedErrand.errandId) ?? matchedErrand);
+
+      const effectSuffix = `callback:${matchedErrand.errandId}:${input.phoneSessionId}`;
+      let allEffectsComplete = true;
+
+      // Close exact `Now.md` bullet when resolved, or update tracked bullet in place if still open.
+      let nowFollowupClosed = false;
+      let nowFollowupUpdated = false;
+      if (isResolved) {
+        const resolutionNote =
+          extraction.classification === "confirmed"
+            ? (mergedTerms.summary ?? "Confirmed on callback")
+            : `Declined on callback (${scrubbedNotes})`;
+        const closed = await this.#closeNowFollowupIdempotent(
+          updatedErrand,
+          effectSuffix,
+          resolutionNote,
+        );
+        nowFollowupClosed = closed.executed;
+        if (!closed.complete) allEffectsComplete = false;
+      } else if (outcome.followupSection && outcome.followupEntry) {
+        const updated = await this.#upsertNowFollowupIdempotent(
+          updatedErrand,
+          effectSuffix,
+          outcome.followupSection,
+          outcome.followupEntry,
+        );
+        nowFollowupUpdated = updated.executed;
+        if (!updated.complete) allEffectsComplete = false;
+      }
+
+      // Upsert Phone Inbox callback update item.
+      const scrubbedTranscript = buildScrubbedTranscriptEntries(
+        events,
+        (text) =>
+          scrubPersonalData(text, {
+            stripForbiddenSections: true,
+            extraSecrets: this.#options.extraSecrets,
+            extraScrubber: this.#options.extraScrubber,
+          }),
         nowIso,
       );
-      if (claim.claimed) {
-        try {
-          const delivery = await this.#options.deliverOwnerChat({
-            sessionId: updatedErrand.originatingSessionId,
-            text: chatText,
-            turnId: `errand-callback:${updatedErrand.errandId}:${input.phoneSessionId}`,
-            urgency: isResolved ? "normal" : "high",
-          });
-          ownerChatPosted = delivery.persisted || delivery.delivered;
-          if (ownerChatPosted) {
-            this.#store.completeEffect(chatKey, delivery.sessionId, nowIso);
-          } else {
+      const inboxRes = await this.#upsertInboxItemIdempotent(updatedErrand, effectSuffix, {
+        kind: "callback_update",
+        priority: isResolved ? "normal" : "high",
+        callSessionId: input.phoneSessionId,
+        title: truncateChars(`${updatedErrand.venueName} called back`, 160),
+        summary: truncateChars(
+          mergedTerms.summary ? `${mergedTerms.summary} — ${scrubbedNotes}` : scrubbedNotes,
+          1_100,
+        ),
+        lockScreenSummary:
+          extraction.classification === "confirmed"
+            ? "Callback received — errand confirmed"
+            : "Callback update received",
+        agreements: mergedTerms.summary ? [mergedTerms.summary] : [],
+        openItems: isResolved ? [] : scrubbedOpenQuestion ? [scrubbedOpenQuestion] : [],
+        scrubbedTranscript,
+      });
+      if (!inboxRes.complete) allEffectsComplete = false;
+
+      // Notify Bex in owner chat EXACTLY ONCE.
+      let ownerChatPosted = false;
+      if (this.#options.deliverOwnerChat) {
+        const chatKey = `owner_chat_notify:${effectSuffix}`;
+        const chatText = formatOwnerSummaryMessage(outcome, { isCallback: true });
+        const claim = this.#store.claimEffect(
+          chatKey,
+          updatedErrand.errandId,
+          "owner_chat_notify",
+          hashPayload(chatText),
+          nowIso,
+        );
+        if (claim.claimed) {
+          try {
+            const delivery = await this.#options.deliverOwnerChat({
+              sessionId: updatedErrand.originatingSessionId,
+              text: chatText,
+              turnId: `errand-callback:${updatedErrand.errandId}:${input.phoneSessionId}`,
+              urgency: isResolved ? "normal" : "high",
+            });
+            ownerChatPosted = delivery.persisted || delivery.delivered;
+            if (ownerChatPosted) {
+              this.#store.completeEffect(chatKey, delivery.sessionId, nowIso);
+            } else {
+              this.#store.failEffect(chatKey);
+              allEffectsComplete = false;
+            }
+          } catch (error) {
             this.#store.failEffect(chatKey);
+            allEffectsComplete = false;
+            this.#options.onError?.(error);
           }
-        } catch (error) {
-          this.#store.failEffect(chatKey);
-          this.#options.onError?.(error);
+        } else if (claim.status !== "completed") {
+          allEffectsComplete = false;
         }
       }
-    }
 
-    // Safe Hindsight retention ONLY when confirmed with venue evidence (idempotent).
-    let hindsightRetained = false;
-    if (outcome.learnedMemory && this.#options.retainHindsight) {
-      const hsKey = `hindsight_retain:${effectSuffix}`;
-      const claim = this.#store.claimEffect(
-        hsKey,
-        updatedErrand.errandId,
-        "hindsight_retain",
-        hashPayload(outcome.learnedMemory),
-        nowIso,
-      );
-      if (claim.claimed) {
-        try {
-          const threadGeneration =
-            this.#options.readSessionThreadGeneration?.(updatedErrand.originatingSessionId) ?? 1;
-          hindsightRetained = await this.#options.retainHindsight({
-            scope: { sessionId: updatedErrand.originatingSessionId, threadGeneration },
-            requestKey: `outbound-errand-callback:${updatedErrand.errandId}:${input.phoneSessionId}`,
-            content: outcome.learnedMemory,
-            occurredAt: nowIso,
-          });
-          if (hindsightRetained) {
-            this.#store.completeEffect(hsKey, undefined, nowIso);
-          } else {
+      // Safe Hindsight retention ONLY when confirmed with venue evidence (idempotent).
+      let hindsightRetained = false;
+      if (outcome.learnedMemory && this.#options.retainHindsight) {
+        const hsKey = `hindsight_retain:${effectSuffix}`;
+        const claim = this.#store.claimEffect(
+          hsKey,
+          updatedErrand.errandId,
+          "hindsight_retain",
+          hashPayload(outcome.learnedMemory),
+          nowIso,
+        );
+        if (claim.claimed) {
+          try {
+            const threadGeneration =
+              this.#options.readSessionThreadGeneration?.(updatedErrand.originatingSessionId) ?? 1;
+            hindsightRetained = await this.#options.retainHindsight({
+              scope: { sessionId: updatedErrand.originatingSessionId, threadGeneration },
+              requestKey: `outbound-errand-callback:${updatedErrand.errandId}:${input.phoneSessionId}`,
+              content: outcome.learnedMemory,
+              occurredAt: nowIso,
+            });
+            if (hindsightRetained) {
+              this.#store.completeEffect(hsKey, undefined, nowIso);
+            } else {
+              this.#store.failEffect(hsKey);
+              allEffectsComplete = false;
+            }
+          } catch (error) {
             this.#store.failEffect(hsKey);
+            allEffectsComplete = false;
+            this.#options.onError?.(error);
           }
-        } catch (error) {
-          this.#store.failEffect(hsKey);
-          this.#options.onError?.(error);
+        } else if (claim.status !== "completed") {
+          allEffectsComplete = false;
         }
       }
+
+      if (allEffectsComplete) {
+        this.#store.markAttemptWrapupCompleted(input.phoneSessionId);
+      }
+
+      note("outbound_errand.inbound_callback_resolved", {
+        errandId: updatedErrand.errandId,
+        phoneSessionId: input.phoneSessionId,
+        matchConfidence,
+        classification: extraction.classification,
+        nowFollowupClosed,
+        ownerChatPosted,
+      });
+
+      return {
+        errandId: updatedErrand.errandId,
+        phoneSessionId: input.phoneSessionId,
+        matchConfidence,
+        outcome,
+        ownerChatPosted,
+        nowFollowupClosed,
+        nowFollowupUpdated,
+        inboxUpserted: inboxRes.executed,
+        hindsightRetained,
+      };
+    } finally {
+      this.#inFlightInboundSessions.delete(input.phoneSessionId);
     }
-
-    note("outbound_errand.inbound_callback_resolved", {
-      errandId: updatedErrand.errandId,
-      phoneSessionId: input.phoneSessionId,
-      matchConfidence,
-      classification: extraction.classification,
-      nowFollowupClosed,
-      ownerChatPosted,
-    });
-
-    return {
-      errandId: updatedErrand.errandId,
-      phoneSessionId: input.phoneSessionId,
-      matchConfidence,
-      outcome,
-      ownerChatPosted,
-      nowFollowupClosed,
-      nowFollowupUpdated,
-      inboxUpserted,
-      hindsightRetained,
-    };
   }
 
   /**
-   * Bounded scheduler tick handling:
-   * 1. Overdue `awaiting_venue_callback` errands past `callbackExpectedUntil` (bounded check-back
-   *    call within business hours & maxRetryAttempts, OR clean escalation to `Needs review` + single
-   *    owner notification).
-   * 2. Due `scheduled_retry` errands (respecting business hours & retry cap).
+   * Serialized bounded scheduler tick handling:
+   * 1. Overdue `awaiting_venue_callback` errands past `callbackExpectedUntil` (defers cleanly if
+   *    the cellular line is busy; dials bounded check-back in hours; escalates to `Needs review`
+   *    once when retries are exhausted or phone control is absent).
+   * 2. Due `scheduled_retry` errands (separates initial out-of-hours / owner-resumed / alternate-
+   *    venue dials from `retryCount` & `maxRetryAttempts`).
    * 3. Review-then-delete expiry sweep of `phone_inbox_items` and overdue `phone_decision_cards`.
    */
   async processScheduledWork(nowOverride?: Date): Promise<{
+    retriedErrandIds: string[];
+    escalatedErrandIds: string[];
+    rescheduledErrandIds: string[];
+  }> {
+    const prev = this.#scheduledWorkChain;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    this.#scheduledWorkChain = prev.then(
+      () => gate,
+      () => gate,
+    );
+    await prev;
+    try {
+      return await this.#runScheduledWorkOnce(nowOverride);
+    } finally {
+      release();
+    }
+  }
+
+  #triggerScheduledWork(): void {
+    if (this.#closed || this.#scheduledWorkQueued) return;
+    this.#scheduledWorkQueued = true;
+    void this.processScheduledWork()
+      .catch((error: unknown) => this.#options.onError?.(error))
+      .finally(() => {
+        this.#scheduledWorkQueued = false;
+      });
+  }
+
+  async #runScheduledWorkOnce(nowOverride?: Date): Promise<{
     retriedErrandIds: string[];
     escalatedErrandIds: string[];
     rescheduledErrandIds: string[];
@@ -3922,12 +4742,13 @@ export class OutboundErrandOrchestrator {
           this.#store.updateErrand(errand.errandId, {
             state: "scheduled_retry",
             nextRetryAt,
+            brief: errand.brief ? { ...errand.brief, pendingDialReason: "missed_callback" } : null,
             updatedAt: nowIso,
           });
           rescheduledErrandIds.push(errand.errandId);
           continue;
         }
-        const dialed = await this.#dialFollowupForErrand(errand, {
+        const dialStatus = await this.#dialFollowupForErrand(errand, {
           effectKey: `retry_dial:${errand.errandId}:missed-callback-${errand.retryCount + 1}`,
           effectType: "retry_dial",
           checkStatusFirst: true,
@@ -3937,13 +4758,19 @@ export class OutboundErrandOrchestrator {
               ? "Comprobamos si ya tienen la actualización que quedaron en devolver por teléfono."
               : "Checking back on the callback update the venue promised earlier.",
         });
-        if (dialed) {
+        if (dialStatus === "dialed") {
           retriedErrandIds.push(errand.errandId);
+          continue;
+        }
+        if (dialStatus === "busy") {
+          // Cellular line is merely busy or temporarily disconnected -> defer cleanly without
+          // prematurely escalating to `uncertain`!
+          rescheduledErrandIds.push(errand.errandId);
           continue;
         }
       }
 
-      // Retries exhausted or phone line unavailable -> escalate cleanly to Needs review ONCE.
+      // Retries exhausted, phone control unconfigured, or dial rejected -> escalate cleanly ONCE.
       const escalated = this.#store.updateErrand(errand.errandId, {
         state: "uncertain",
         outcomeClassification: "uncertain",
@@ -4003,10 +4830,16 @@ export class OutboundErrandOrchestrator {
       escalatedErrandIds.push(errand.errandId);
     }
 
-    // 2. Due scheduled retries.
+    // 2. Due scheduled dials/retries.
     const dueRetries = this.#store.listDueRetries(nowIso);
     for (const errand of dueRetries) {
       const maxRetries = errand.policy?.maxRetryAttempts ?? DEFAULT_MAX_RETRY_ATTEMPTS;
+      const dialReason = errand.brief?.pendingDialReason ?? "retry";
+      const isNonRetryDial =
+        dialReason === "initial_business_hours" ||
+        dialReason === "owner_resume" ||
+        dialReason === "alternate_venue";
+
       if (
         errand.policy?.businessHoursWindow &&
         !isWithinBusinessHours(nowDate, errand.policy.businessHoursWindow)
@@ -4020,11 +4853,15 @@ export class OutboundErrandOrchestrator {
         continue;
       }
 
-      if (errand.retryCount >= maxRetries) {
+      if (!isNonRetryDial && errand.retryCount >= maxRetries) {
         if (errand.policy?.allowAlternateVenues === true && !errand.commitmentLocked) {
           const alt = await this.#trySwitchToAlternateVenue(errand, nowDate);
           if (alt?.dialed) {
             retriedErrandIds.push(errand.errandId);
+            continue;
+          }
+          if (alt?.scheduledRetryAt) {
+            rescheduledErrandIds.push(errand.errandId);
             continue;
           }
         }
@@ -4045,14 +4882,27 @@ export class OutboundErrandOrchestrator {
         continue;
       }
 
-      const dialed = await this.#dialFollowupForErrand(errand, {
-        effectKey: `retry_dial:${errand.errandId}:attempt-${errand.retryCount + 1}`,
-        effectType: "retry_dial",
+      const effectType: "retry_dial" | "alternate_venue_dial" =
+        dialReason === "alternate_venue" ? "alternate_venue_dial" : "retry_dial";
+      const effectKey =
+        dialReason === "initial_business_hours"
+          ? `retry_dial:${errand.errandId}:initial-open`
+          : dialReason === "owner_resume"
+            ? `retry_dial:${errand.errandId}:owner-resume-${errand.updatedAt}`
+            : dialReason === "alternate_venue"
+              ? `alternate_venue_dial:${errand.errandId}:${errand.normalizedPhone}`
+              : `retry_dial:${errand.errandId}:attempt-${errand.retryCount + 1}`;
+
+      const dialStatus = await this.#dialFollowupForErrand(errand, {
+        effectKey,
+        effectType,
         checkStatusFirst: errand.commitmentLocked || errand.brief?.checkStatusFirst === true,
-        incrementRetryCount: true,
+        incrementRetryCount: !isNonRetryDial,
       });
-      if (dialed) {
+      if (dialStatus === "dialed") {
         retriedErrandIds.push(errand.errandId);
+      } else if (dialStatus === "busy") {
+        rescheduledErrandIds.push(errand.errandId);
       }
     }
 
@@ -4246,14 +5096,26 @@ export class OutboundErrandOrchestrator {
     });
   }
 
+  #resolveErrandIdForPhoneSession(phoneSessionId: string): string | undefined {
+    const active = this.#activeByPhoneSessionId.get(phoneSessionId);
+    if (active && active.kind === "errand") {
+      return active.errandId;
+    }
+    const inbound = this.#inboundCallbacksBySessionId.get(phoneSessionId);
+    if (inbound?.corroboratedErrandId) {
+      return inbound.corroboratedErrandId;
+    }
+    return this.#store.findByActivePhoneSessionId(phoneSessionId)?.errandId;
+  }
+
   async #upsertNowFollowupIdempotent(
     errand: PhoneErrandRecord,
     effectSuffix: string,
     section: NowFollowupSection,
     entry: string,
-  ): Promise<boolean> {
+  ): Promise<{ executed: boolean; complete: boolean }> {
     const writer = this.#options.nowFollowup?.();
-    if (!writer) return false;
+    if (!writer) return { executed: false, complete: true };
     const effectKey = `now_followup_open:${effectSuffix}`;
     const nowIso = this.#now().toISOString();
     const claim = this.#store.claimEffect(
@@ -4263,7 +5125,9 @@ export class OutboundErrandOrchestrator {
       hashPayload({ section, entry }),
       nowIso,
     );
-    if (!claim.claimed) return false;
+    if (!claim.claimed) {
+      return { executed: false, complete: claim.status === "completed" };
+    }
 
     try {
       const trackingId = errand.nowFollowupId ?? errand.errandId;
@@ -4309,11 +5173,11 @@ export class OutboundErrandOrchestrator {
       } else {
         this.#store.failEffect(effectKey);
       }
-      return ok;
+      return { executed: ok, complete: ok };
     } catch (error) {
       this.#store.failEffect(effectKey);
       this.#options.onError?.(error);
-      return false;
+      return { executed: false, complete: false };
     }
   }
 
@@ -4321,9 +5185,9 @@ export class OutboundErrandOrchestrator {
     errand: PhoneErrandRecord,
     effectSuffix: string,
     resolutionNote?: string,
-  ): Promise<boolean> {
+  ): Promise<{ executed: boolean; complete: boolean }> {
     const writer = this.#options.nowFollowup?.();
-    if (!writer?.resolveFollowup) return false;
+    if (!writer?.resolveFollowup) return { executed: false, complete: true };
     const trackingId = errand.nowFollowupId ?? errand.errandId;
     const effectKey = `now_followup_close:${effectSuffix}`;
     const nowIso = this.#now().toISOString();
@@ -4334,7 +5198,9 @@ export class OutboundErrandOrchestrator {
       hashPayload({ trackingId, resolutionNote }),
       nowIso,
     );
-    if (!claim.claimed) return false;
+    if (!claim.claimed) {
+      return { executed: false, complete: claim.status === "completed" };
+    }
 
     try {
       const res = await writer.resolveFollowup({
@@ -4344,14 +5210,14 @@ export class OutboundErrandOrchestrator {
       });
       if (res.ok) {
         this.#store.completeEffect(effectKey, trackingId, nowIso);
-        return true;
+        return { executed: true, complete: true };
       }
       this.#store.failEffect(effectKey);
-      return false;
+      return { executed: false, complete: false };
     } catch (error) {
       this.#store.failEffect(effectKey);
       this.#options.onError?.(error);
-      return false;
+      return { executed: false, complete: false };
     }
   }
 
@@ -4371,7 +5237,7 @@ export class OutboundErrandOrchestrator {
       decisionCardId?: string;
       actions?: PhoneInboxItem["actions"];
     },
-  ): Promise<boolean> {
+  ): Promise<{ executed: boolean; complete: boolean }> {
     const effectKey = `inbox_upsert:${dedupeSuffix}`;
     const nowDate = this.#now();
     const nowIso = nowDate.toISOString();
@@ -4382,7 +5248,9 @@ export class OutboundErrandOrchestrator {
       hashPayload({ title: input.title, summary: input.summary, kind: input.kind }),
       nowIso,
     );
-    if (!claim.claimed) return false;
+    if (!claim.claimed) {
+      return { executed: false, complete: claim.status === "completed" };
+    }
 
     try {
       const itemId = `inbox_${randomUUID()}`;
@@ -4414,11 +5282,11 @@ export class OutboundErrandOrchestrator {
         dedupeKey: `phone-inbox:${dedupeSuffix}`,
       });
       this.#store.completeEffect(effectKey, item.itemId, nowIso);
-      return true;
+      return { executed: true, complete: true };
     } catch (error) {
       this.#store.failEffect(effectKey);
       this.#options.onError?.(error);
-      return false;
+      return { executed: false, complete: false };
     }
   }
 
@@ -4431,10 +5299,10 @@ export class OutboundErrandOrchestrator {
       incrementRetryCount: boolean;
       extraInstruction?: string;
     },
-  ): Promise<boolean> {
+  ): Promise<"dialed" | "busy" | "failed"> {
     const control = this.#options.phoneLineControl;
-    if (!control || this.#closed) return false;
-    if (!control.snapshot().connected) return false;
+    if (!control || this.#closed) return "failed";
+    if (!control.snapshot().connected) return "busy";
 
     this.#pruneExpiredPending();
     if (
@@ -4442,7 +5310,7 @@ export class OutboundErrandOrchestrator {
       control.isCellularCallInProgress() ||
       this.#pendingByErrandId.size > 0
     ) {
-      return false;
+      return "busy";
     }
 
     const nowIso = this.#now().toISOString();
@@ -4457,106 +5325,122 @@ export class OutboundErrandOrchestrator {
       }),
       nowIso,
     );
-    if (!claim.claimed) return false;
-
-    const settings = this.#options.getPhoneLineSettings();
-    const target = resolveOutboundTargetPersona({
-      targetLanguage: errand.brief?.targetLanguage ?? "auto",
-      phoneNumber: errand.normalizedPhone,
-      venueName: errand.venueName,
-      goal: errand.goal,
-      phoneLineSettings: settings,
-    });
-    const officialBusiness = errand.brief?.officialBusiness ?? false;
-    const ownerNotes = [
-      ...(errand.brief?.ownerInstructions ?? []),
-      ...(options.extraInstruction ? [options.extraInstruction] : []),
-    ];
-    const orderOrDetails = [
-      errand.brief?.orderOrDetails ?? errand.goal,
-      ownerNotes.length > 0 ? `Owner confirmed instructions: ${ownerNotes.join("; ")}` : undefined,
-    ]
-      .filter(Boolean)
-      .join(" — ");
-
-    const briefBase: Omit<OutboundCallBrief, "renderedPrompt"> = {
-      errandId: errand.errandId,
-      goal: sanitizeClientNameForExternalParty(errand.goal, officialBusiness),
-      venueName: sanitizeClientNameForExternalParty(errand.venueName, officialBusiness),
-      phoneNumber: errand.normalizedPhone,
-      targetLanguage: target.targetLanguage,
-      personaId: target.personaId,
-      personaDisplayName: target.personaDisplayName,
-      voice: target.voice,
-      orderOrDetails: sanitizeClientNameForExternalParty(orderOrDetails, officialBusiness),
-      ...(errand.brief?.theUsual ? { theUsual: errand.brief.theUsual } : {}),
-      ...(errand.brief?.preferredTime ? { preferredTime: errand.brief.preferredTime } : {}),
-      ...(errand.brief?.openingHours ? { openingHours: errand.brief.openingHours } : {}),
-      ...(errand.brief?.venueAddress ? { venueAddress: errand.brief.venueAddress } : {}),
-      officialBusiness,
-      clientNameForExternalParty:
-        errand.brief?.clientNameForExternalParty ??
-        (officialBusiness
-          ? EXTERNAL_OFFICIAL_CLIENT_FULL_NAME
-          : EXTERNAL_EVERYDAY_CLIENT_FULL_NAME),
-      fallbackConstraints: buildFallbackConstraints(target.targetLanguage, officialBusiness, {
-        policy: errand.policy,
-        checkStatusFirst: options.checkStatusFirst,
-      }),
-      sourcesConsulted: [],
-      evidenceSummary: [],
-    };
-    const scrubOpts = {
-      extraSecrets: this.#options.extraSecrets,
-      extraScrubber: this.#options.extraScrubber,
-      asyncScrubber: this.#options.asyncScrubber,
-    };
-    const brief: OutboundCallBrief = {
-      ...briefBase,
-      renderedPrompt: await scrubStrict(renderOutboundBriefPrompt(briefBase, "errand"), scrubOpts),
-    };
+    if (!claim.claimed) return "failed";
 
     this.#dialInFlight = true;
-    this.registerPendingOutboundCall({
-      errandId: errand.errandId,
-      kind: "errand",
-      originatingSessionId: errand.originatingSessionId,
-      phoneNumber: errand.normalizedPhone,
-      personaId: brief.personaId,
-      personaDisplayName: brief.personaDisplayName,
-      voice: brief.voice,
-      targetLanguage: brief.targetLanguage,
-      brief,
-      ...(errand.policy ? { policy: errand.policy } : {}),
-      checkStatusFirst: options.checkStatusFirst,
-    });
-
     try {
+      const settings = this.#options.getPhoneLineSettings();
+      const target = resolveOutboundTargetPersona({
+        targetLanguage: errand.brief?.targetLanguage ?? "auto",
+        phoneNumber: errand.normalizedPhone,
+        venueName: errand.venueName,
+        goal: errand.goal,
+        phoneLineSettings: settings,
+      });
+      const officialBusiness = errand.brief?.officialBusiness ?? false;
+      const baseOrderOrDetails = errand.brief?.orderOrDetails ?? errand.goal;
+      const ownerNotes = [
+        ...(errand.brief?.ownerInstructions ?? []),
+        ...(options.extraInstruction ? [options.extraInstruction] : []),
+      ];
+      const renderedOrderOrDetails = [
+        baseOrderOrDetails,
+        ownerNotes.length > 0
+          ? `Owner confirmed instructions: ${ownerNotes.join("; ")}`
+          : undefined,
+      ]
+        .filter(Boolean)
+        .join(" — ");
+
+      const briefBase: Omit<OutboundCallBrief, "renderedPrompt"> = {
+        errandId: errand.errandId,
+        goal: sanitizeClientNameForExternalParty(errand.goal, officialBusiness),
+        venueName: sanitizeClientNameForExternalParty(errand.venueName, officialBusiness),
+        phoneNumber: errand.normalizedPhone,
+        targetLanguage: target.targetLanguage,
+        personaId: target.personaId,
+        personaDisplayName: target.personaDisplayName,
+        voice: target.voice,
+        orderOrDetails: sanitizeClientNameForExternalParty(
+          renderedOrderOrDetails,
+          officialBusiness,
+        ),
+        ...(errand.brief?.theUsual ? { theUsual: errand.brief.theUsual } : {}),
+        ...(errand.brief?.preferredTime ? { preferredTime: errand.brief.preferredTime } : {}),
+        ...(errand.brief?.openingHours ? { openingHours: errand.brief.openingHours } : {}),
+        ...(errand.brief?.venueAddress ? { venueAddress: errand.brief.venueAddress } : {}),
+        officialBusiness,
+        clientNameForExternalParty:
+          errand.brief?.clientNameForExternalParty ??
+          (officialBusiness
+            ? EXTERNAL_OFFICIAL_CLIENT_FULL_NAME
+            : EXTERNAL_EVERYDAY_CLIENT_FULL_NAME),
+        fallbackConstraints: buildFallbackConstraints(target.targetLanguage, officialBusiness, {
+          policy: errand.policy,
+          checkStatusFirst: options.checkStatusFirst,
+        }),
+        sourcesConsulted: [],
+        evidenceSummary: [],
+      };
+      const scrubOpts = {
+        extraSecrets: this.#options.extraSecrets,
+        extraScrubber: this.#options.extraScrubber,
+        asyncScrubber: this.#options.asyncScrubber,
+      };
+      const brief: OutboundCallBrief = {
+        ...briefBase,
+        renderedPrompt: await scrubStrict(
+          renderOutboundBriefPrompt(briefBase, "errand"),
+          scrubOpts,
+        ),
+      };
+
+      this.registerPendingOutboundCall({
+        errandId: errand.errandId,
+        kind: "errand",
+        originatingSessionId: errand.originatingSessionId,
+        phoneNumber: errand.normalizedPhone,
+        personaId: brief.personaId,
+        personaDisplayName: brief.personaDisplayName,
+        voice: brief.voice,
+        targetLanguage: brief.targetLanguage,
+        brief,
+        ...(errand.policy ? { policy: errand.policy } : {}),
+        checkStatusFirst: options.checkStatusFirst,
+      });
+
       const ack = await control.placeCall(errand.normalizedPhone, {
         targetDeviceRole: settings.defaultOutboundDeviceRole,
       });
       if (!ack.ok) {
         this.#pendingByErrandId.delete(errand.errandId);
         this.#store.failEffect(options.effectKey);
-        return false;
+        return "failed";
       }
       this.#store.updateErrand(errand.errandId, {
         state: "dialing",
+        outcomeClassification: null,
+        completedAt: null,
         nextRetryAt: null,
         retryCount: options.incrementRetryCount ? errand.retryCount + 1 : errand.retryCount,
+        // Keep base `orderOrDetails` separate from `ownerInstructions` so retries do not duplicate text!
         brief: briefToSnapshot(brief, {
+          orderOrDetailsOverride: sanitizeClientNameForExternalParty(
+            baseOrderOrDetails,
+            officialBusiness,
+          ),
           ownerInstructions: errand.brief?.ownerInstructions,
           checkStatusFirst: options.checkStatusFirst,
         }),
         updatedAt: nowIso,
       });
       this.#store.completeEffect(options.effectKey, ack.commandId, nowIso);
-      return true;
+      return "dialed";
     } catch (error) {
       this.#pendingByErrandId.delete(errand.errandId);
       this.#store.failEffect(options.effectKey);
       this.#options.onError?.(error);
-      return false;
+      return "failed";
     } finally {
       this.#dialInFlight = false;
     }
@@ -4600,14 +5484,18 @@ export class OutboundErrandOrchestrator {
     const updatedErrand = this.#store.updateErrand(errand.errandId, {
       venueName: nextAlt.venueName,
       normalizedPhone: altPhone,
-      alternatePhones: [...triedPhones].filter((p) => p !== altPhone),
+      alternatePhones: [...triedPhones].filter((p) => p !== altPhone).slice(-16),
       retryCount: 0,
+      outcomeClassification: null,
+      completedAt: null,
+      pendingQuestion: null,
       brief: errand.brief
         ? {
             ...errand.brief,
             venueName: nextAlt.venueName,
             phoneNumber: altPhone,
             checkStatusFirst: false,
+            pendingDialReason: "alternate_venue",
           }
         : null,
       updatedAt: nowIso,
@@ -4623,21 +5511,47 @@ export class OutboundErrandOrchestrator {
       );
       const scheduled = this.#store.updateErrand(updatedErrand.errandId, {
         state: "scheduled_retry",
+        outcomeClassification: null,
+        completedAt: null,
         nextRetryAt: scheduledRetryAt,
         updatedAt: nowIso,
       })!;
       return { dialed: false, scheduledRetryAt, errand: scheduled };
     }
 
-    const dialed = await this.#dialFollowupForErrand(updatedErrand, {
+    const dialStatus = await this.#dialFollowupForErrand(updatedErrand, {
       effectKey: `alternate_venue_dial:${updatedErrand.errandId}:${altPhone}`,
       effectType: "alternate_venue_dial",
       checkStatusFirst: false,
       incrementRetryCount: false,
     });
+    if (dialStatus === "dialed") {
+      return {
+        dialed: true,
+        phoneNumber: altPhone,
+        errand: this.#store.getErrand(updatedErrand.errandId) ?? updatedErrand,
+      };
+    }
+
+    // If the cellular line is busy / tearing down from the primary call, transition cleanly to
+    // `scheduled_retry` (never leave `state: "declined"` attributed to the uncalled alternate!).
+    if (dialStatus === "busy") {
+      const scheduledRetryAt = new Date(nowDate.getTime() + 15_000).toISOString();
+      const scheduled = this.#store.updateErrand(updatedErrand.errandId, {
+        state: "scheduled_retry",
+        outcomeClassification: null,
+        completedAt: null,
+        nextRetryAt: scheduledRetryAt,
+        brief: updatedErrand.brief
+          ? { ...updatedErrand.brief, pendingDialReason: "alternate_venue" }
+          : null,
+        updatedAt: nowIso,
+      })!;
+      return { dialed: false, scheduledRetryAt, errand: scheduled };
+    }
+
     return {
-      dialed,
-      ...(dialed ? { phoneNumber: altPhone } : {}),
+      dialed: false,
       errand: this.#store.getErrand(updatedErrand.errandId) ?? updatedErrand,
     };
   }
@@ -4889,8 +5803,10 @@ export class OutboundErrandOrchestrator {
       }
     }
 
-    // Drain at most one queued owner callback once the single Redmi line is genuinely clear.
+    // Drain at most one queued owner callback once the single Redmi line is genuinely clear,
+    // and trigger a non-blocking scheduled work tick so queued retries / resumes / watchdogs run!
     this.#tryDrainQueuedOwnerCallback();
+    this.#triggerScheduledWork();
   }
 
   #tryDrainQueuedOwnerCallback(): void {

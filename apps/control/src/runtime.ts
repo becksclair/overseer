@@ -5469,6 +5469,16 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           }
           return outboundErrands.handleOwnerEscalation(escalation);
         }),
+      ...(options.phoneCalendar
+        ? {
+            phoneCalendar: (sessionId, phoneLineSettings, isCurrent) => {
+              const binding = options.phoneCalendar?.(sessionId, phoneLineSettings, isCurrent);
+              return binding && outboundErrands
+                ? outboundErrands.wrapPhoneCalendarBinding(sessionId, binding)
+                : binding;
+            },
+          }
+        : {}),
       phoneCallbackMatchTool: (sessionId, isCurrent) =>
         outboundErrands?.bindPendingCallbackTool({ sessionId, isCurrent }),
       isPhoneCallSession: (sessionId) => isPhoneCallSessionId(sessionId),
@@ -6762,6 +6772,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             const hadActivePhoneConn =
               existingConn?.state === "ready" && existingConn.sessionChannel === "phone_call";
             let claimedErrandId: string | undefined;
+            let registeredInboundCallback = false;
             try {
               let skyphoneSkills: LoadedSkyphoneSkill[] = [];
               if (!analysisSwap) {
@@ -6839,6 +6850,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                             phoneSessionId: sessionId,
                           })
                         : undefined;
+                    if (inboundCallbackMatch) {
+                      registeredInboundCallback = true;
+                    }
                     mergePhoneCallMeta(sessionId, {
                       skyphoneSkills,
                       ...(inboundCallbackMatch
@@ -7277,6 +7291,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               }
               if (claimedErrandId) {
                 outboundErrands?.releaseClaimedOutboundCall(sessionId, claimedErrandId);
+              }
+              if (registeredInboundCallback) {
+                outboundErrands?.releaseInboundCallbackSession(sessionId);
               }
               if (!analysisSwap && resolvedSessionChannel === "phone_call" && !hadActivePhoneConn) {
                 if (!hadPhoneCallBefore) phoneCallSessions.delete(sessionId);
@@ -9880,13 +9897,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       },
       service.publish,
     );
-    if (
-      turn.role === "user" &&
-      !isPhoneCallSessionId(turn.voiceSessionId) &&
-      sessionTrustTier(turn.voiceSessionId) === "owner"
-    ) {
-      outboundErrands?.recordOwnerChatReply(turn.voiceSessionId, text);
-    }
     // The offer to hold a request is answered in her next turns, or not at all.
     if (
       turn.role === "user" &&

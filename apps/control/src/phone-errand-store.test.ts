@@ -4,7 +4,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PHONE_INBOX_POST_REVIEW_TTL_MS, type PhoneInboxItem } from "@overseer/protocol";
 import { Ledger, SCHEMA_VERSION } from "./ledger.ts";
-import { PhoneErrandStore } from "./phone-errand-store.ts";
+import {
+  ownerPhoneThrottleScope,
+  PhoneAuthThrottle,
+  SqlitePhoneAuthThrottleStore,
+  type PhoneAuthSecurityAlert,
+} from "./phone-auth-throttle.ts";
+import { PhoneErrandStore, purgePhoneErrandsForSession } from "./phone-errand-store.ts";
 
 const T0 = "2026-12-19T10:00:00.000Z";
 const T1 = "2026-12-19T12:00:00.000Z";
@@ -451,6 +457,275 @@ describe("PhoneErrandStore durable operations and v68 schema", () => {
       expect(recovery.preservedScheduledRetries.map((e) => e.errandId)).toEqual(["errand_retry"]);
     } finally {
       ctx.close();
+    }
+  });
+
+  test("S6/Bugbot #3: findPendingCallbackCandidates NEVER returns awaiting_owner_input errands as callback candidates", () => {
+    const ctx = PhoneErrandStore.inMemory();
+    try {
+      ctx.store.createErrand({
+        errandId: "errand_owner_only",
+        originatingSessionId: "owner-1",
+        venueName: "Taller Norte",
+        normalizedPhone: "+34900111222",
+        goal: "Approve 95 EUR repair",
+        state: "awaiting_owner_input",
+        pendingQuestion: "Approve 95 EUR?",
+        createdAt: T0,
+      });
+
+      const res = ctx.store.findPendingCallbackCandidates("+34900111222", T0);
+      expect(res.matchMode).toBe("none");
+      expect(res.numberMatched).toEqual([]);
+      expect(res.allOpenCallbackErrands).toEqual([]);
+      expect(res.awaitingOwnerInputErrands.map((e) => e.errandId)).toEqual(["errand_owner_only"]);
+    } finally {
+      ctx.close();
+    }
+  });
+
+  test("S8/Bugbot #4: recoverOnStartup resets stale claimed idempotent effects while quarantining non-idempotent commitments", () => {
+    const ctx = PhoneErrandStore.inMemory();
+    try {
+      ctx.store.createErrand({
+        errandId: "errand_idempotent",
+        originatingSessionId: "owner-1",
+        venueName: "Taller Norte",
+        normalizedPhone: "+34900111222",
+        goal: "Brake quote",
+        state: "awaiting_venue_callback",
+        createdAt: T0,
+      });
+      ctx.store.createErrand({
+        errandId: "errand_commit",
+        originatingSessionId: "owner-1",
+        venueName: "Kebab El Sol",
+        normalizedPhone: "+34900111223",
+        goal: "Place dinner order",
+        state: "scheduled_retry",
+        brief: {
+          goal: "Place dinner order",
+          venueName: "Kebab El Sol",
+          phoneNumber: "+34900111223",
+          targetLanguage: "es-ES",
+          personaId: "marta-public",
+          personaDisplayName: "Marta Serrano",
+          orderOrDetails: "1x Kebab",
+          officialBusiness: false,
+          clientNameForExternalParty: "Rebecca Clair",
+        },
+        createdAt: T0,
+      });
+
+      // Leave stale 'claimed' idempotent effects and a stale 'claimed' commitment_commit effect.
+      ctx.store.claimEffect("chat:1", "errand_idempotent", "owner_chat_notify", "h1", T0);
+      ctx.store.claimEffect("now:1", "errand_idempotent", "now_followup_close", "h2", T0);
+      ctx.store.claimEffect("inbox:1", "errand_idempotent", "inbox_upsert", "h3", T0);
+      ctx.store.claimEffect("cal:1", "errand_idempotent", "calendar_upsert", "h4", T0);
+      ctx.store.claimEffect("commit:1", "errand_commit", "commitment_commit", "h5", T0);
+
+      const recovery = ctx.store.recoverOnStartup(T1);
+      expect(recovery.recoveredReclaimableEffects).toEqual(["chat:1", "now:1", "inbox:1", "cal:1"]);
+      expect(recovery.quarantinedCommitmentEffects).toEqual(["commit:1"]);
+
+      // Idempotent effects are now reclaimable ('failed' -> claimEffect succeeds!).
+      expect(ctx.store.getEffect("chat:1")?.status).toBe("failed");
+      expect(
+        ctx.store.claimEffect("chat:1", "errand_idempotent", "owner_chat_notify", "h1", T1),
+      ).toEqual({
+        claimed: true,
+      });
+
+      // Non-idempotent commitment stays quarantined ('claimed' -> claimEffect refuses blind retry!)
+      // and its errand transitions safely to uncertain + commitmentLocked + checkStatusFirst!
+      expect(ctx.store.getEffect("commit:1")?.status).toBe("claimed");
+      expect(
+        ctx.store.claimEffect("commit:1", "errand_commit", "commitment_commit", "h5", T1),
+      ).toEqual({ claimed: false, status: "claimed" });
+      const quarantinedErrand = ctx.store.getErrand("errand_commit")!;
+      expect(quarantinedErrand.state).toBe("uncertain");
+      expect(quarantinedErrand.commitmentLocked).toBe(true);
+      expect(quarantinedErrand.brief?.checkStatusFirst).toBe(true);
+    } finally {
+      ctx.close();
+    }
+  });
+
+  test("S15: normalizes offset ISO timestamps to canonical UTC and caps listPendingDecisionCards at LIMIT 50", () => {
+    const ctx = PhoneErrandStore.inMemory();
+    try {
+      // +02:00 offset: 14:00+02:00 === 12:00:00.000Z
+      const errand = ctx.store.createErrand({
+        errandId: "errand_tz",
+        originatingSessionId: "owner-1",
+        venueName: "Taller Norte",
+        normalizedPhone: "+34900111222",
+        goal: "Check quote",
+        state: "awaiting_venue_callback",
+        callbackExpectedUntil: "2026-12-19T14:00:00+02:00",
+        createdAt: "2026-12-19T12:00:00+02:00",
+      });
+      expect(errand.createdAt).toBe("2026-12-19T10:00:00.000Z");
+      expect(errand.callbackExpectedUntil).toBe("2026-12-19T12:00:00.000Z");
+      // Due check with a different timezone offset (-05:00 -> 07:05-05:00 === 12:05Z > 12:00Z) matches accurately!
+      expect(
+        ctx.store.listDueCallbackDeadlines("2026-12-19T07:05:00-05:00").map((e) => e.errandId),
+      ).toEqual(["errand_tz"]);
+
+      // Insert 55 pending decision cards -> getInboxSnapshot must NOT throw ZodError (max 50)!
+      for (let i = 0; i < 55; i += 1) {
+        ctx.store.createDecisionCard({
+          sessionId: "owner-1",
+          title: `Decision #${i}`,
+          question: `Question #${i}`,
+          lockScreenPrompt: "Decision needed",
+          urgency: "normal",
+          options: [{ id: "yes", label: "Yes", kind: "yes" }],
+          allowFreeText: false,
+          createdAt: T0,
+          expiresAt: T2,
+        });
+      }
+      const pending = ctx.store.listPendingDecisionCards(T1);
+      expect(pending).toHaveLength(50);
+      const snapshot = ctx.store.getInboxSnapshot(T1);
+      expect(snapshot.pendingDecisions).toHaveLength(50);
+    } finally {
+      ctx.close();
+    }
+  });
+
+  test("S17: purgePhoneErrandsForSession deletes phone attempts and nulls active_phone_session_id without destroying owner errands", () => {
+    const ctx = PhoneErrandStore.inMemory();
+    try {
+      ctx.store.createErrand({
+        errandId: "errand_keep",
+        originatingSessionId: "owner-session-1",
+        venueName: "Taller Norte",
+        normalizedPhone: "+34900111222",
+        goal: "Brake check",
+        state: "active",
+        activePhoneSessionId: "phone-session-transient",
+        createdAt: T0,
+      });
+      ctx.store.recordAttempt({
+        errandId: "errand_keep",
+        direction: "outbound",
+        phoneSessionId: "phone-session-transient",
+        startedAt: T0,
+        connected: true,
+      });
+
+      // Purging transient phone_call session deletes attempt and clears active_phone_session_id,
+      // while preserving the owner's durable errand!
+      purgePhoneErrandsForSession(ctx.database, "phone-session-transient");
+      const afterPhonePurge = ctx.store.getErrand("errand_keep");
+      expect(afterPhonePurge).toBeDefined();
+      expect(afterPhonePurge!.activePhoneSessionId).toBeNull();
+      expect(ctx.store.listAttempts("errand_keep")).toHaveLength(0);
+
+      // Purging originating owner session deletes the errand itself!
+      purgePhoneErrandsForSession(ctx.database, "owner-session-1");
+      expect(ctx.store.getErrand("errand_keep")).toBeUndefined();
+    } finally {
+      ctx.close();
+    }
+  });
+
+  test("Cross-lane v68 compatibility: real SqlitePhoneAuthThrottleStore persists numeric timestamps, cooldown, and alert dedupe across ControlLedger close & reopen", () => {
+    const dir = mkdtempSync(join(tmpdir(), "overseer-v68-throttle-"));
+    const dbPath = join(dir, "ledger.sqlite");
+    const callerNumber = "+34600000111";
+    const callerScope = ownerPhoneThrottleScope(callerNumber)!;
+    let nowMs = Date.parse("2026-12-19T10:00:00.000Z");
+    const alerts1: PhoneAuthSecurityAlert[] = [];
+    const alerts2: PhoneAuthSecurityAlert[] = [];
+
+    try {
+      // Phase 1: v68-migrated ControlLedger creates phone_auth_throttle via shared DDL.
+      const ledger1 = new Ledger(dbPath);
+      try {
+        const throttleStore1 = new SqlitePhoneAuthThrottleStore(ledger1.database, {
+          ensureSchema: false,
+        });
+        const throttle1 = new PhoneAuthThrottle({
+          store: throttleStore1,
+          maxFailedAttempts: 3,
+          globalMaxFailedAttempts: 3,
+          cooldownScheduleMs: [15 * 60_000, 60 * 60_000],
+          alertThresholdAttempts: 3,
+          alertCooldownMs: 30 * 60_000,
+          now: () => nowMs,
+          onSecurityAlert: (alert) => alerts1.push(alert),
+        });
+
+        throttle1.recordFailedAttempt(callerNumber, "call-1");
+        nowMs += 1_000;
+        throttle1.recordFailedAttempt(callerNumber, "call-1");
+        nowMs += 1_000;
+        const lockout = throttle1.recordFailedAttempt(callerNumber, "call-1");
+        expect(lockout.cooldownTriggered).toBe(true);
+        expect(lockout.inCooldown).toBe(true);
+        expect(lockout.alertEmitted).toBe(true);
+        expect(alerts1).toHaveLength(1);
+
+        // Verify numeric epoch-ms round-trip (NEVER strings!).
+        const rawRecord = throttleStore1.get(callerScope)!;
+        expect(rawRecord).toBeDefined();
+        expect(typeof rawRecord.windowStartedAt).toBe("number");
+        expect(Number.isFinite(rawRecord.windowStartedAt)).toBe(true);
+        expect(typeof rawRecord.cooldownUntil).toBe("number");
+        expect(Number.isFinite(rawRecord.cooldownUntil)).toBe(true);
+        expect(typeof rawRecord.lastAlertAt).toBe("number");
+        expect(Number.isFinite(rawRecord.lastAlertAt)).toBe(true);
+        expect(typeof rawRecord.updatedAt).toBe("number");
+        expect(Number.isFinite(rawRecord.updatedAt)).toBe(true);
+      } finally {
+        ledger1.close();
+      }
+
+      // Phase 2: Reopen ControlLedger from disk -> cooldown & alert dedupe survive restart!
+      nowMs += 60_000; // 1 minute into 15-minute cooldown
+      const ledger2 = new Ledger(dbPath);
+      try {
+        const throttleStore2 = new SqlitePhoneAuthThrottleStore(ledger2.database, {
+          ensureSchema: false,
+        });
+        const throttle2 = new PhoneAuthThrottle({
+          store: throttleStore2,
+          maxFailedAttempts: 3,
+          globalMaxFailedAttempts: 3,
+          cooldownScheduleMs: [15 * 60_000, 60 * 60_000],
+          alertThresholdAttempts: 3,
+          alertCooldownMs: 30 * 60_000,
+          now: () => nowMs,
+          onSecurityAlert: (alert) => alerts2.push(alert),
+        });
+
+        const persistedRecord = throttleStore2.get(callerScope)!;
+        expect(typeof persistedRecord.cooldownUntil).toBe("number");
+        expect(Number.isFinite(persistedRecord.cooldownUntil)).toBe(true);
+        expect(persistedRecord.totalLockouts).toBe(1);
+
+        const duringCooldown = throttle2.checkStatus(callerNumber, {
+          callId: "call-2",
+          emitAlert: true,
+        });
+        expect(duringCooldown.inCooldown).toBe(true);
+        expect(duringCooldown.remainingCooldownMs).toBeGreaterThan(0);
+        // Alert cooldown (30m) dedupes alerts across daemon restart!
+        expect(alerts2).toHaveLength(0);
+
+        // Advance clock past the 15-minute cooldown -> expires cleanly on schedule!
+        nowMs += 16 * 60_000;
+        const afterExpiry = throttle2.checkStatus(callerNumber, { callId: "call-3" });
+        expect(afterExpiry.inCooldown).toBe(false);
+        expect(afterExpiry.cooldownUntil).toBeNull();
+      } finally {
+        ledger2.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

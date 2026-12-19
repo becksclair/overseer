@@ -1,7 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import type { EventEnvelope } from "@overseer/protocol";
 import {
+  evaluateErrandPolicyAction,
+  parseLocalizedEurAmount,
+  tryResolveEscalationByStandingPolicy,
+} from "./phone-errand-policy.ts";
+import {
   extractSpeakerAttributedOutcome,
+  isVoicemailTranscript,
   mergeAcceptedTerms,
   type PhoneOutcomeExtractionContext,
 } from "./phone-outcome-extractor.ts";
@@ -257,5 +263,167 @@ describe("extractSpeakerAttributedOutcome", () => {
     expect(outcome.classification).toBe("confirmed");
     expect(outcome.price).toBe("49 €");
     expect(outcome.etaOrTime).toContain("18:00");
+  });
+
+  test("S4: extracts grouped thousands prices without misparsing 1.250 € as 250 €", () => {
+    const cases: Array<{ text: string; expected: string }> = [
+      { text: "El presupuesto final son 1.250 € confirmado.", expected: "1.250 €" },
+      { text: "Con IVA incluido son 1.250,50 euros, confirmado.", expected: "1.250,50 euros" },
+      { text: "Total confirmed at 1,250.00 EUR.", expected: "1,250.00 EUR" },
+      { text: "Confirmed total is €1,200.00.", expected: "€1,200.00" },
+    ];
+    for (const c of cases) {
+      const outcome = extractSpeakerAttributedOutcome(
+        [turn("UserTurnFinal", c.text)],
+        true,
+        baseContext,
+      );
+      expect(outcome.price).toBe(c.expected);
+    }
+
+    expect(parseLocalizedEurAmount("1.250")).toBe(1250);
+    expect(parseLocalizedEurAmount("1.250,50")).toBe(1250.5);
+    expect(parseLocalizedEurAmount("1,250.00")).toBe(1250);
+    expect(parseLocalizedEurAmount("1,200")).toBe(1200);
+    expect(parseLocalizedEurAmount("52,50")).toBe(52.5);
+  });
+
+  test("S4 + Bugbot #1 & #2: grouped thousands cap, fee+budget dual cap, and negated standing preferences fail closed", () => {
+    // 1. Grouped thousands NEVER parses `1.250 €` as `250 €`!
+    expect(
+      tryResolveEscalationByStandingPolicy(
+        { maxBudgetEur: 300 },
+        { summary: "Total repair quote is 1.250 €.", question: "Approve 1.250 €?" },
+      ),
+    ).toBeUndefined();
+    expect(
+      tryResolveEscalationByStandingPolicy(
+        { maxBudgetEur: 300 },
+        { summary: "Quote is €1,200.00.", question: "Approve €1,200.00?" },
+      ),
+    ).toBeUndefined();
+
+    // 2. Fee wording MUST NEVER bypass maxBudgetEur!
+    expect(
+      tryResolveEscalationByStandingPolicy(
+        { maxBudgetEur: 70, maxFeeEur: 10 },
+        {
+          summary: "Total is 120 € including a 5 € delivery fee.",
+          question: "Approve 120 € with 5 € delivery fee?",
+        },
+      ),
+    ).toBeUndefined();
+    // Fee within maxFeeEur AND total within maxBudgetEur IS authorized!
+    expect(
+      tryResolveEscalationByStandingPolicy(
+        { maxBudgetEur: 70, maxFeeEur: 10 },
+        {
+          summary: "Total is 55 € including a 5 € delivery fee.",
+          question: "Approve 55 € with 5 € delivery fee?",
+        },
+      )?.authorized,
+    ).toBe(true);
+    // Total within maxBudgetEur but fee exceeds maxFeeEur -> escalates!
+    expect(
+      tryResolveEscalationByStandingPolicy(
+        { maxBudgetEur: 70, maxFeeEur: 10 },
+        {
+          summary: "Total is 55 € including a 15 € express fee.",
+          question: "Approve?",
+        },
+      ),
+    ).toBeUndefined();
+    // Multiple amounts with fee wording and NO maxBudgetEur -> fail closed!
+    expect(
+      tryResolveEscalationByStandingPolicy(
+        { maxFeeEur: 10 },
+        { summary: "Total is 120 € plus 5 € surcharge.", question: "Approve?" },
+      ),
+    ).toBeUndefined();
+
+    // 3. Negated/exclusion standing preferences MUST fail closed!
+    expect(
+      evaluateErrandPolicyAction(
+        { standingPreferences: ["No pork or shellfish"] },
+        { kind: "preference", description: "Contains pork and shellfish — okay?" },
+      ).authorized,
+    ).toBe(false);
+    expect(
+      evaluateErrandPolicyAction(
+        { standingPreferences: ["Sin lactosa ni frutos secos"] },
+        { kind: "preference", description: "El plato lleva lactosa y frutos secos, ¿vale?" },
+      ).authorized,
+    ).toBe(false);
+    expect(
+      evaluateErrandPolicyAction(
+        { standingPreferences: ["afternoon pickup"] },
+        { kind: "preference", description: "No afternoon pickup available, morning only — okay?" },
+      ).authorized,
+    ).toBe(false);
+    // Positive standing preference with affirmative non-negated proposal still authorizes!
+    expect(
+      evaluateErrandPolicyAction(
+        { standingPreferences: ["afternoon pickup"] },
+        { kind: "preference", description: "They can do afternoon pickup at 17:00 — okay?" },
+      ).authorized,
+    ).toBe(true);
+  });
+
+  test("S5: rejects questions and hold/check replies in venue readback affirmation", () => {
+    const nonConfirmingReplies = [
+      "Sí, ¿a nombre de quién?",
+      "Yes, what name should I put it under?",
+      "Vale, déjame comprobar si tenemos hueco.",
+      "Sí, un momento que lo miro.",
+      "Yes, let me check availability first.",
+      "Sure, one moment please.",
+      "Claro, espera un segundo que lo consulto.",
+    ];
+
+    for (const venueReply of nonConfirmingReplies) {
+      const events = [
+        turn("AssistantTurnFinal", "¿Podemos reservar mesa a las 20:30 por 45 euros?"),
+        turn("UserTurnFinal", venueReply),
+      ];
+      const outcome = extractSpeakerAttributedOutcome(events, true, baseContext);
+      expect(outcome.classification).toBe("uncertain");
+      expect(outcome.price).toBeUndefined();
+      expect(outcome.etaOrTime).toBeUndefined();
+      expect(outcome.facts.every((f) => !f.acceptedByVenue)).toBe(true);
+    }
+
+    // Genuine confirmation followed by closing courtesy question STILL confirms!
+    const confirmedWithCourtesy = extractSpeakerAttributedOutcome(
+      [
+        turn("AssistantTurnFinal", "Entonces queda confirmado a las 20:30 por 45 euros."),
+        turn("UserTurnFinal", "Sí, confirmado. ¿Algo más?"),
+      ],
+      true,
+      baseContext,
+    );
+    expect(confirmedWithCourtesy.classification).toBe("confirmed");
+    expect(confirmedWithCourtesy.price).toBe("45 euros");
+  });
+
+  test("S14 & S15: detects EN/ES carrier voicemail transcripts and normalizes offset callback deadlines to UTC", () => {
+    expect(
+      isVoicemailTranscript(
+        "El teléfono móvil al que llama no está disponible, deje su mensaje tras la señal.",
+      ),
+    ).toBe(true);
+    expect(
+      isVoicemailTranscript(
+        "You have reached the voicemail box. Please leave a message at the beep.",
+      ),
+    ).toBe(true);
+    expect(isVoicemailTranscript("Yes, 21:30 works great, go ahead and book it.")).toBe(false);
+
+    const outcome = extractSpeakerAttributedOutcome(
+      [turn("UserTurnFinal", "Te llamamos en un par de horas cuando lo revisemos.")],
+      true,
+      { ...baseContext, callbackDeadlineAt: "2026-12-19T14:30:00+02:00" },
+    );
+    expect(outcome.classification).toBe("pending_callback");
+    expect(outcome.callbackExpectedUntil).toBe("2026-12-19T12:30:00.000Z");
   });
 });

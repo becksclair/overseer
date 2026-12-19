@@ -264,14 +264,25 @@ export function evaluateErrandPolicyAction(
     };
   }
 
-  // Preference evaluation.
+  // Preference evaluation: fail closed on any negated/exclusion preference (e.g. "No pork or shellfish",
+  // "Sin lactosa") OR negated/contradictory venue proposal ("no afternoon pickup", "morning only")
+  // so dietary/exclusion rules NEVER auto-approve conflicting items.
   const prefs = policy.standingPreferences ?? [];
   if (prefs.length === 0) {
     return { authorized: false, reason: "No standing preferences configured." };
   }
+  if (NEGATED_PROPOSAL_RE.test(proposal.description)) {
+    return {
+      authorized: false,
+      reason: "Proposal contains negation or restriction cues; escalating to owner.",
+    };
+  }
   const descNorm = normalizeText(proposal.description);
   const descTokens = new Set(distinctiveTokens(proposal.description));
   for (const pref of prefs) {
+    if (NEGATION_OR_EXCLUSION_PREF_RE.test(pref)) {
+      continue;
+    }
     const prefNorm = normalizeText(pref);
     if (!prefNorm) continue;
     if (descNorm.includes(prefNorm)) {
@@ -286,25 +297,95 @@ export function evaluateErrandPolicyAction(
   return { authorized: false, reason: "Not covered by standing preferences." };
 }
 
-const EUR_AMOUNT_RE =
-  /(?:€\s*(\d{1,5}(?:[.,]\d{1,2})?)|(\d{1,5}(?:[.,]\d{1,2})?)\s*(?:€|euros?|eur\b))/giu;
+const NEGATION_OR_EXCLUSION_PREF_RE =
+  /(?:^|(?<![\p{L}\p{N}]))(?:no|not|never|avoid|without|allergic|allergy|allergies|intolerant|intolerance|exclude|excluding|free\s+of|dairy-?free|gluten-?free|nut-?free|meat-?free|shellfish-?free|pork-?free|don'?t|do\s+not|cannot|can'?t|hate|dislike|sin|nunca|jam[aá]s|evitar|evita|al[eé]rgic[oa]s?|alergia|intolerante|intolerancia|nada\s+de|libre\s+de|excepto|menos)(?![\p{L}\p{N}])/iu;
+
+const NEGATED_PROPOSAL_RE =
+  /(?:^|(?<![\p{L}\p{N}]))(?:no|not|unavailable|cannot|can'?t|without|instead|only|sin|imposible|solo|solamente|no\s+hay|no\s+podemos)(?![\p{L}\p{N}])/iu;
+
+// Matches plain numbers (`45`, `52,50`, `52.50`) AND grouped thousands (`1.250`, `1.250,50`,
+// `1,250`, `1,250.00`) with strict digit/separator boundaries so `1.250 €` NEVER parses as `250 €`.
+const EUR_NUM_SRC =
+  "(?:\\d{1,3}(?:\\.\\d{3})+(?:,\\d{1,2})?|\\d{1,3}(?:,\\d{3})+(?:\\.\\d{1,2})?|\\d{1,7}(?:[.,]\\d{1,2})?)";
+
+const EUR_AMOUNT_RE = new RegExp(
+  `(?:€\\s*(${EUR_NUM_SRC})(?![.,]?\\d)|(?<![\\d.,])(${EUR_NUM_SRC})(?![.,]?\\d)\\s*(?:€|euros?|eur\\b))`,
+  "giu",
+);
 
 const FEE_CUE_RE =
   /\b(?:fee|surcharge|extra\s+charge|deposit|delivery\s+fee|recargo|suplemento|comisi[oó]n|fianza|gastos\s+de\s+env[ií]o|cargo\s+adicional)\b/iu;
 
 const SUBSTITUTION_CUE_RE =
-  /\b(?:substitut|instead\s+of|alternative|swap|replace\s+with|out\s+of\s+stock|sold\s+out|en\s+vez\s+de|en\s+lugar\s+de|alternativa|sustitu|cambio\s+por|agotad[oa]|sin\s+stock)\b/iu;
+  /\b(?:substitut|instead\s+of|alternative|swap|replace\s+with|out\s+of\s+stock|sold\s+out|en\s+vez\s+de|en\s+lugar\s+de|alternativa|sustitu|cambio\s+por|agotad[oa]s?|sin\s+stock)\b/iu;
 
-function extractEurAmounts(text: string): number[] {
+/** Parses an ES/EN localized currency amount string (`1.250,50`, `1,250.00`, `1.250`, `52,50`). */
+export function parseLocalizedEurAmount(raw: string): number {
+  const trimmed = raw.trim();
+  if (/^\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?$/u.test(trimmed)) {
+    return Number(trimmed.replaceAll(".", "").replace(",", "."));
+  }
+  if (/^\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?$/u.test(trimmed)) {
+    return Number(trimmed.replaceAll(",", ""));
+  }
+  return Number(trimmed.replace(",", "."));
+}
+
+type ExtractedEurAmount = {
+  amount: number;
+  index: number;
+  endIndex: number;
+};
+
+function extractEurAmountMatches(text: string): ExtractedEurAmount[] {
   EUR_AMOUNT_RE.lastIndex = 0;
-  const amounts: number[] = [];
+  const results: ExtractedEurAmount[] = [];
   let match: RegExpExecArray | null;
   while ((match = EUR_AMOUNT_RE.exec(text)) !== null) {
-    const raw = (match[1] ?? match[2] ?? "").replace(",", ".");
-    const num = Number(raw);
-    if (Number.isFinite(num) && num >= 0) amounts.push(num);
+    const raw = match[1] ?? match[2] ?? "";
+    const num = parseLocalizedEurAmount(raw);
+    if (Number.isFinite(num) && num >= 0) {
+      results.push({
+        amount: num,
+        index: match.index,
+        endIndex: match.index + match[0].length,
+      });
+    }
   }
-  return amounts;
+  return results;
+}
+
+function extractFeeScopedAmounts(text: string, matches: readonly ExtractedEurAmount[]): number[] {
+  const feeScoped: number[] = [];
+  for (let i = 0; i < matches.length; i += 1) {
+    const item = matches[i]!;
+    const prevEnd = i > 0 ? matches[i - 1]!.endIndex : 0;
+    const nextStart = i + 1 < matches.length ? matches[i + 1]!.index : text.length;
+    let windowStart = Math.max(prevEnd, item.index - 28);
+    let windowEnd = Math.min(nextStart, item.endIndex + 32);
+    // Do not cross sentence boundaries so a fee mentioned in an earlier/later sentence does not
+    // misclassify a total amount in the adjacent sentence.
+    const before = text.slice(windowStart, item.index);
+    const lastSentenceBreak = Math.max(
+      before.lastIndexOf("."),
+      before.lastIndexOf("!"),
+      before.lastIndexOf("?"),
+      before.lastIndexOf(";"),
+    );
+    if (lastSentenceBreak >= 0) {
+      windowStart = windowStart + lastSentenceBreak + 1;
+    }
+    const after = text.slice(item.endIndex, windowEnd);
+    const firstSentenceBreak = after.search(/[.!?;]/u);
+    if (firstSentenceBreak >= 0) {
+      windowEnd = item.endIndex + firstSentenceBreak;
+    }
+    const slice = text.slice(windowStart, windowEnd);
+    if (FEE_CUE_RE.test(slice)) {
+      feeScoped.push(item.amount);
+    }
+  }
+  return feeScoped;
 }
 
 /**
@@ -318,7 +399,8 @@ export function tryResolveEscalationByStandingPolicy(
 ): PolicyActionDecision | undefined {
   if (!policy) return undefined;
   const combined = `${escalation.summary} ${escalation.question}`;
-  const amounts = extractEurAmounts(combined);
+  const amountMatches = extractEurAmountMatches(combined);
+  const amounts = amountMatches.map((m) => m.amount);
   const isFeeQuestion = FEE_CUE_RE.test(combined);
   const isSubQuestion = SUBSTITUTION_CUE_RE.test(combined);
 
@@ -326,11 +408,37 @@ export function tryResolveEscalationByStandingPolicy(
   if (amounts.length > 0) {
     const maxAmount = Math.max(...amounts);
     if (isFeeQuestion) {
-      if (policy.maxFeeEur === undefined || maxAmount > policy.maxFeeEur) {
+      if (policy.maxFeeEur === undefined) {
         return undefined;
       }
-      if (!isSubQuestion) {
-        return evaluateErrandPolicyAction(policy, { kind: "fee", amountEur: maxAmount });
+      // Fee wording MUST NEVER bypass maxBudgetEur! Whenever maxBudgetEur is configured, EVERY
+      // quoted amount (total or fee) must stay <= maxBudgetEur. When multiple amounts appear
+      // (e.g. total + fee) and no maxBudgetEur is configured, fail closed.
+      if (policy.maxBudgetEur !== undefined && maxAmount > policy.maxBudgetEur) {
+        return undefined;
+      }
+      if (amounts.length >= 2) {
+        if (policy.maxBudgetEur === undefined) {
+          return undefined;
+        }
+        const feeScoped = extractFeeScopedAmounts(combined, amountMatches);
+        const maxFeeCandidate = feeScoped.length > 0 ? Math.max(...feeScoped) : maxAmount;
+        if (maxFeeCandidate > policy.maxFeeEur) {
+          return undefined;
+        }
+        if (!isSubQuestion) {
+          return {
+            authorized: true,
+            reason: `Total ${maxAmount} € is within standing budget cap (${policy.maxBudgetEur} €) and fee ${maxFeeCandidate} € is within standing fee cap (${policy.maxFeeEur} €).`,
+          };
+        }
+      } else {
+        if (maxAmount > policy.maxFeeEur) {
+          return undefined;
+        }
+        if (!isSubQuestion) {
+          return evaluateErrandPolicyAction(policy, { kind: "fee", amountEur: maxAmount });
+        }
       }
     } else {
       if (policy.maxBudgetEur === undefined || maxAmount > policy.maxBudgetEur) {

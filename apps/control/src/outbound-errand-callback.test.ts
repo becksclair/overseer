@@ -5,10 +5,12 @@ import { join } from "node:path";
 import {
   DEFAULT_PHONE_LINE_SETTINGS,
   DEFAULT_VOICE_SETTINGS,
+  REDACTED_PASSPHRASE_MARKER,
   type EventEnvelope,
   type PhoneLineCallCommandAck,
   type PhoneLineCallStateEvent,
 } from "@overseer/protocol";
+import { paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
 import { Ledger } from "./ledger.ts";
 import { summarizeNowFollowups } from "./live-context-briefing.ts";
 import {
@@ -129,6 +131,38 @@ class FakePhoneLineControl {
     return () => {
       this.#listeners.delete(listener);
     };
+  }
+
+  emitCallState(
+    state: PhoneLineCallStateEvent["state"],
+    previousState: PhoneLineCallStateEvent["state"] | null = null,
+    direction: PhoneLineCallStateEvent["direction"] = "outbound",
+    callerNumber: string | null = null,
+  ): void {
+    this.inProgress = state === "dialing" || state === "ringing" || state === "active";
+    const prev: PhoneLineCallStateEvent | null = previousState
+      ? {
+          callId: "call-1",
+          state: previousState,
+          direction,
+          callerNumber,
+          hasDialerRole: true,
+          usbHeadsetConnected: true,
+          timestamp: "2026-12-19T10:00:00.000Z",
+        }
+      : null;
+    const next: PhoneLineCallStateEvent = {
+      callId: "call-1",
+      state,
+      direction,
+      callerNumber,
+      hasDialerRole: true,
+      usbHeadsetConnected: true,
+      timestamp: "2026-12-19T10:01:00.000Z",
+    };
+    for (const listener of this.#listeners) {
+      listener(next, prev);
+    }
   }
 }
 
@@ -321,12 +355,16 @@ describe("First Acceptance Slice E2E: Repair shop outbound -> callback across si
       source: "callback_match",
       data: {
         matched: true,
-        errandId: dialed.errandId,
-        venueName: "Taller Ciclos Norte",
-        clientNameForExternalParty: "Rebecca Clair",
+        matchStatus: "corroborated",
       },
     });
-    expect(JSON.stringify(matchRes)).not.toMatch(/\bBex\b/iu);
+    const matchJson = JSON.stringify(matchRes);
+    expect(matchJson).not.toMatch(/\bBex\b/iu);
+    expect(matchJson).not.toContain("Calle Privada 99");
+    expect(matchJson).not.toContain("Rebecca");
+    expect(matchJson).not.toContain(dialed.errandId);
+    expect(matchJson).not.toContain("maxBudgetEur");
+    expect(matchJson).not.toContain("approvedSubstitutions");
 
     const callbackEvents: EventEnvelope[] = [
       makeTurnEvent(
@@ -488,12 +526,12 @@ describe("Inbound callback edge cases: ambiguous switchboard, unrelated caller, 
     );
     expect(vague).toMatchObject({
       kind: "untrusted",
-      data: { matched: false, ambiguous: true },
+      data: { matched: false, matchStatus: "ambiguous" },
     });
     expect(JSON.stringify(vague)).not.toContain("Dental");
     expect(JSON.stringify(vague)).not.toContain("Fisio");
 
-    // Specific clue matches ONLY physio and never leaks dental!
+    // Specific clue matches ONLY physio server-side and never leaks dental OR internal errandId!
     const specific = await tool.invoke(
       matchPendingCallbackToolName,
       { topic: "sesión de fisioterapia de hombro" },
@@ -501,9 +539,10 @@ describe("Inbound callback edge cases: ambiguous switchboard, unrelated caller, 
     );
     expect(specific).toMatchObject({
       kind: "untrusted",
-      data: { matched: true, errandId: "errand_physio" },
+      data: { matched: true, matchStatus: "corroborated" },
     });
     expect(JSON.stringify(specific)).not.toContain("Dental");
+    expect(JSON.stringify(specific)).not.toContain("errand_physio");
 
     await orch.handleInboundCallEnded({
       phoneSessionId: "phone-ambig-1",
@@ -518,6 +557,73 @@ describe("Inbound callback edge cases: ambiguous switchboard, unrelated caller, 
 
     expect(orch.getErrand("errand_physio")?.state).toBe("confirmed");
     expect(orch.getErrand("errand_dental")?.state).toBe("awaiting_venue_callback");
+  });
+
+  test("caller ID cannot break a tie and operator guesses cannot replace caller evidence", async () => {
+    const orch = new OutboundErrandOrchestrator({
+      getPhoneLineSettings: () => makeSettings(),
+      phoneLineControl: new FakePhoneLineControl(),
+      schedulerIntervalMs: 0,
+      now: () => new Date("2026-12-19T11:00:00.000Z"),
+    });
+    cleanups.push(() => orch.close());
+    for (const [index, normalizedPhone] of [REPAIR_SHOP_NUMBER, SWITCHBOARD_NUMBER].entries()) {
+      orch.store.createErrand({
+        errandId: "errand_tie_" + index,
+        originatingSessionId: "owner-1",
+        venueName: "Taller Ciclos Norte",
+        normalizedPhone,
+        goal: "Replace brake pads on bike ticket BK-482" + index,
+        state: "awaiting_venue_callback",
+        createdAt: "2026-12-19T09:00:00.000Z",
+      });
+    }
+    const call = { callerNumber: REPAIR_SHOP_NUMBER, phoneSessionId: "phone-tie" };
+    orch.matchInboundCallbackContext({ ...call, locale: "es-ES" });
+    const tools = orch.bindPendingCallbackTool({
+      sessionId: call.phoneSessionId,
+      isCurrent: () => true,
+    })!;
+    const check = (args: unknown) =>
+      tools.invoke(matchPendingCallbackToolName, args, { toolCallId: "check" });
+    expect(
+      await check({ venueName: "Taller Ciclos Norte", topic: "bike brake pads" }),
+    ).toMatchObject({
+      data: { matched: false, matchStatus: "ambiguous" },
+    });
+    expect(
+      await orch.handleInboundCallEnded({
+        ...call,
+        events: [
+          makeTurnEvent(
+            "UserTurnFinal",
+            "Taller Ciclos Norte, bike brake pads confirmed for 55 euros.",
+          ),
+        ],
+      }),
+    ).toBeUndefined();
+    const second = { ...call, phoneSessionId: "phone-guessed" };
+    orch.matchInboundCallbackContext({ ...second, locale: "es-ES" });
+    const guessed = orch.bindPendingCallbackTool({
+      sessionId: second.phoneSessionId,
+      isCurrent: () => true,
+    })!;
+    expect(
+      await guessed.invoke(
+        matchPendingCallbackToolName,
+        { reference: "BK-4821" },
+        { toolCallId: "guess" },
+      ),
+    ).toMatchObject({ data: { matched: true } });
+    expect(
+      await orch.handleInboundCallEnded({
+        ...second,
+        events: [makeTurnEvent("UserTurnFinal", "This is a different shop. Wrong number.")],
+      }),
+    ).toBeUndefined();
+    for (const id of ["errand_tie_0", "errand_tie_1"]) {
+      expect(orch.getErrand(id)?.state).toBe("awaiting_venue_callback");
+    }
   });
 
   test("unrelated caller leaves ALL open errands untouched with zero notifications or Now.md edits", async () => {
@@ -927,18 +1033,55 @@ describe("Autonomous guardrails: business hours, retry cap, alternate venues + s
     expect(closedTick.retriedErrandIds).toEqual([]);
     expect(control.placeCalls).toEqual([]);
 
-    // Monday 09:05 -> open! Dials attempt 1.
+    // Monday 09:05 -> open! Places the INITIAL dial (does NOT consume retryCount; retryCount stays 0).
     now = new Date("2026-12-21T09:05:00.000Z");
     const openTick = await orch.processScheduledWork(now);
     expect(openTick.retriedErrandIds).toEqual([scheduled.errandId]);
     expect(control.placeCalls).toEqual([REPAIR_SHOP_NUMBER]);
+    expect(orch.getErrand(scheduled.errandId)?.retryCount).toBe(0);
 
-    // Attempt 1 goes unanswered -> retryCount is already 1 (=== maxRetryAttempts), so NO 2nd retry!
+    // Initial dial goes unanswered -> retryCount (0) < maxRetryAttempts (1) -> schedules retry #1!
+    await orch.handlePhoneCallEnded({ errandId: scheduled.errandId, connected: false });
+    expect(orch.getErrand(scheduled.errandId)?.state).toBe("scheduled_retry");
+
+    // 20 minutes later -> places retry #1 (increments retryCount to 1).
+    now = new Date("2026-12-21T09:25:00.000Z");
+    const retryTick = await orch.processScheduledWork(now);
+    expect(retryTick.retriedErrandIds).toEqual([scheduled.errandId]);
+    expect(control.placeCalls).toHaveLength(2);
+    expect(orch.getErrand(scheduled.errandId)?.retryCount).toBe(1);
+
+    // Retry #1 also goes unanswered (unique attemptToken -> NOT swallowed!) -> cap reached (1 >= 1) -> stops!
     await orch.handlePhoneCallEnded({ errandId: scheduled.errandId, connected: false });
     expect(orch.getErrand(scheduled.errandId)?.state).toBe("unanswered");
     now = new Date("2026-12-21T10:00:00.000Z");
     await orch.processScheduledWork(now);
-    expect(control.placeCalls).toHaveLength(1);
+    expect(control.placeCalls).toHaveLength(2);
+
+    // S12: Initial out-of-hours dial with maxRetryAttempts: 0 STILL places its initial dial on open!
+    now = new Date("2026-12-19T20:30:00.000Z");
+    const zeroRetry = await orch.executeOutboundErrand("owner-1", {
+      goal: "Single-shot business hours call",
+      venueName: "Taller Sur",
+      phoneNumber: ALT_VENUE_NUMBER,
+      policy: {
+        businessHoursWindow: {
+          timezone: "UTC",
+          openMinuteOfDay: 9 * 60,
+          closeMinuteOfDay: 18 * 60,
+          daysOfWeek: [1, 2, 3, 4, 5],
+        },
+        maxRetryAttempts: 0,
+      },
+    });
+    expect(zeroRetry.status).toBe("scheduled_retry");
+    if (zeroRetry.status !== "scheduled_retry") throw new Error("Expected scheduled_retry");
+    now = new Date("2026-12-21T09:05:00.000Z");
+    const zeroOpen = await orch.processScheduledWork(now);
+    expect(zeroOpen.retriedErrandIds).toEqual([zeroRetry.errandId]);
+    expect(control.placeCalls).toEqual([REPAIR_SHOP_NUMBER, REPAIR_SHOP_NUMBER, ALT_VENUE_NUMBER]);
+    await orch.handlePhoneCallEnded({ errandId: zeroRetry.errandId, connected: false });
+    expect(orch.getErrand(zeroRetry.errandId)?.state).toBe("unanswered");
   });
 
   test("alternate venue triggers ONLY when authorized + primary definitively unavailable + commitment_locked === false", async () => {
@@ -1162,11 +1305,15 @@ describe("Autonomous guardrails: business hours, retry cap, alternate venues + s
     cleanups.push(() => ledger.close());
     const passphraseStore = new PhoneLinePassphraseStore(join(dir, "passphrase"));
     const createdCalls: Array<{ sessionId: string; instructions: string }> = [];
+    let failNextCreateCall = false;
     const realtime = {
       async createCall(input: {
         voiceSessionId: string;
         persona: { effectiveLiveInstructions: string };
       }) {
+        if (failNextCreateCall) {
+          throw new Error("Simulated OpenAI signaling failure");
+        }
         createdCalls.push({
           sessionId: input.voiceSessionId,
           instructions: input.persona.effectiveLiveInstructions,
@@ -1209,19 +1356,50 @@ describe("Autonomous guardrails: business hours, retry cap, alternate venues + s
     });
     cleanups.push(() => runtime.close());
 
-    ledger.startSessionConnection("phone-in-rt-1", "openai", "android");
-    await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+    // Open a real WebSocket session before calling /v1/openai/calls so signaling succeeds end-to-end.
+    const ws = new WebSocket(`ws://127.0.0.1:${runtime.port}/v1/control`);
+    cleanups.push(() => ws.close());
+    const epoch = await new Promise<number>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("WS start timeout")), 4_000);
+      ws.addEventListener("open", () => {
+        ws.send(
+          JSON.stringify({
+            type: "start",
+            sessionId: "phone-in-rt-1",
+            provider: "openai",
+            owner: "desktop",
+            sessionChannel: "phone_call",
+            callDirection: "inbound",
+            callerNumber: REPAIR_SHOP_NUMBER,
+          }),
+        );
+      });
+      ws.addEventListener("message", (event) => {
+        const msg = JSON.parse(String(event.data)) as {
+          type?: string;
+          sessionId?: string;
+          connectionEpoch?: number;
+        };
+        if (msg.type === "session" && msg.sessionId === "phone-in-rt-1" && msg.connectionEpoch) {
+          clearTimeout(timer);
+          resolve(msg.connectionEpoch);
+        }
+      });
+    });
+
+    const okResp = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
         sessionId: "phone-in-rt-1",
-        connectionEpoch: 1,
-        sdp: "v=0",
+        connectionEpoch: epoch,
+        sdp: "v=0\r\n",
         sessionChannel: "phone_call",
         callDirection: "inbound",
         callerNumber: REPAIR_SHOP_NUMBER,
       }),
     });
+    expect(okResp.status).toBe(200);
 
     expect(createdCalls).toHaveLength(1);
     const fullInstructions = createdCalls[0]!.instructions;
@@ -1236,5 +1414,892 @@ describe("Autonomous guardrails: business hours, retry cap, alternate venues + s
     );
     expect(hintSection).not.toMatch(/\bBex\b/iu);
     expect(runtime.outboundErrands.hasInboundCallbackSession("phone-in-rt-1")).toBe(true);
+
+    // S18: If createCall throws on a second inbound call, inbound callback state is cleaned up!
+    failNextCreateCall = true;
+    const ws2 = new WebSocket(`ws://127.0.0.1:${runtime.port}/v1/control`);
+    cleanups.push(() => ws2.close());
+    const epoch2 = await new Promise<number>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("WS2 start timeout")), 4_000);
+      ws2.addEventListener("open", () => {
+        ws2.send(
+          JSON.stringify({
+            type: "start",
+            sessionId: "phone-in-rt-fail",
+            provider: "openai",
+            owner: "desktop",
+            sessionChannel: "phone_call",
+            callDirection: "inbound",
+            callerNumber: REPAIR_SHOP_NUMBER,
+          }),
+        );
+      });
+      ws2.addEventListener("message", (event) => {
+        const msg = JSON.parse(String(event.data)) as {
+          type?: string;
+          sessionId?: string;
+          connectionEpoch?: number;
+        };
+        if (msg.type === "session" && msg.sessionId === "phone-in-rt-fail" && msg.connectionEpoch) {
+          clearTimeout(timer);
+          resolve(msg.connectionEpoch);
+        }
+      });
+    });
+    const failResp = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        sessionId: "phone-in-rt-fail",
+        connectionEpoch: epoch2,
+        sdp: "v=0\r\n",
+        sessionChannel: "phone_call",
+        callDirection: "inbound",
+        callerNumber: REPAIR_SHOP_NUMBER,
+      }),
+    });
+    expect(failResp.ok).toBe(false);
+    expect(runtime.outboundErrands.hasInboundCallbackSession("phone-in-rt-fail")).toBe(false);
+  });
+});
+
+describe("Round 1 Review, Security & Crash-Reconciliation Regressions (S1-S18 + Bugbot #1-#4)", () => {
+  test("S6 + Bugbot #3 + S11: strict callback corroboration rejects spoofed caller ID, shop name alone, weak 3-char refs, awaiting_owner_input, and strips all private terms from tool output", async () => {
+    const chats: OwnerChatDeliveryInput[] = [];
+    const orch = new OutboundErrandOrchestrator({
+      getPhoneLineSettings: () => makeSettings(),
+      phoneLineControl: new FakePhoneLineControl(),
+      deliverOwnerChat: async (input) => {
+        chats.push(input);
+        return deliveredChat();
+      },
+      now: () => new Date("2026-12-19T11:00:00.000Z"),
+    });
+    cleanups.push(() => orch.close());
+
+    // 1. Errand in awaiting_venue_callback with rich private terms that MUST stay strictly server-side!
+    orch.store.createErrand({
+      errandId: "errand_sec_cb",
+      originatingSessionId: "owner-1",
+      venueName: "Taller Ciclos Norte",
+      normalizedPhone: REPAIR_SHOP_NUMBER,
+      goal: "Replace rear brake pads on Bex's commuter bike (ticket BK-4821)",
+      state: "awaiting_venue_callback",
+      pendingQuestion: "Awaiting quote from Taller Ciclos Norte for Bex's bike at Calle Privada 99",
+      brief: {
+        goal: "Replace rear brake pads on Rebecca's commuter bike (ticket BK-4821)",
+        venueName: "Taller Ciclos Norte",
+        phoneNumber: REPAIR_SHOP_NUMBER,
+        targetLanguage: "es-ES",
+        personaId: "marta-public",
+        personaDisplayName: "Marta Serrano",
+        orderOrDetails: "Rear brake pads replacement, invoice to Calle Privada 99",
+        venueAddress: "Calle Privada 99, Madrid",
+        officialBusiness: false,
+        clientNameForExternalParty: "Rebecca Clair",
+      },
+      policy: {
+        maxBudgetEur: 85,
+        maxFeeEur: 12,
+        approvedSubstitutions: ["organic ceramic pads"],
+      },
+      createdAt: "2026-12-19T09:00:00.000Z",
+    });
+
+    // 2. Errand in awaiting_owner_input on ALT_VENUE_NUMBER -> MUST NEVER be matched as callback!
+    orch.store.createErrand({
+      errandId: "errand_owner_input_only",
+      originatingSessionId: "owner-1",
+      venueName: "Farmacia Central",
+      normalizedPhone: ALT_VENUE_NUMBER,
+      goal: "Confirm generic medication substitution",
+      state: "awaiting_owner_input",
+      pendingQuestion: "Approve generic medication?",
+      createdAt: "2026-12-19T09:05:00.000Z",
+    });
+
+    // awaiting_owner_input errand is NOT offered as a number-matched callback candidate!
+    const ownerInputHint = orch.matchInboundCallbackContext({
+      callerNumber: ALT_VENUE_NUMBER,
+      phoneSessionId: "phone-owner-input-probe",
+      locale: "es-ES",
+    });
+    expect(ownerInputHint?.matchMode).toBe("no_number_match");
+    expect(ownerInputHint?.candidateErrandIds).toEqual(["errand_sec_cb"]);
+
+    // Even if caller calls from ALT_VENUE_NUMBER and talks about Farmacia Central + generic medication,
+    // handleInboundCallEnded MUST NOT touch the awaiting_owner_input errand!
+    const ownerInputEnded = await orch.handleInboundCallEnded({
+      phoneSessionId: "phone-owner-input-probe",
+      callerNumber: ALT_VENUE_NUMBER,
+      events: [
+        makeTurnEvent(
+          "UserTurnFinal",
+          "Hola, llamo de Farmacia Central sobre la sustitución de medicamento genérico. Confirmado.",
+        ),
+      ],
+    });
+    expect(ownerInputEnded).toBeUndefined();
+    expect(orch.getErrand("errand_owner_input_only")?.state).toBe("awaiting_owner_input");
+
+    // Spoofed caller ID matching REPAIR_SHOP_NUMBER -> test weak/spoofed attempts on tool AND call end!
+    orch.matchInboundCallbackContext({
+      callerNumber: REPAIR_SHOP_NUMBER,
+      phoneSessionId: "phone-spoof-1",
+      locale: "es-ES",
+    });
+    const tool = orch.bindPendingCallbackTool({
+      sessionId: "phone-spoof-1",
+      isCurrent: () => true,
+    })!;
+
+    // (a) Public shop name alone -> REJECTED!
+    const nameOnly = await tool.invoke(
+      matchPendingCallbackToolName,
+      { venueName: "Taller Ciclos Norte" },
+      { toolCallId: "spoof-name" },
+    );
+    expect(nameOnly).toMatchObject({
+      kind: "untrusted",
+      data: { matched: false, matchStatus: "insufficient_corroboration" },
+    });
+    expect(JSON.stringify(nameOnly)).not.toContain("85");
+    expect(JSON.stringify(nameOnly)).not.toContain("BK-4821");
+
+    // (b) Generic callback framing -> REJECTED!
+    const genericOnly = await tool.invoke(
+      matchPendingCallbackToolName,
+      { venueName: "Taller Ciclos Norte", topic: "calling back about quote" },
+      { toolCallId: "spoof-generic" },
+    );
+    expect(genericOnly).toMatchObject({
+      kind: "untrusted",
+      data: { matched: false, matchStatus: "insufficient_corroboration" },
+    });
+
+    // (c) Weak 3-char reference substring guesses ("rep", "bik", "the", "car") -> REJECTED!
+    for (const weakRef of ["rep", "bik", "the", "car", "pad"]) {
+      const weakRes = await tool.invoke(
+        matchPendingCallbackToolName,
+        { reference: weakRef },
+        { toolCallId: `weak-${weakRef}` },
+      );
+      expect(weakRes).toMatchObject({
+        kind: "untrusted",
+        data: { matched: false, matchStatus: "insufficient_corroboration" },
+      });
+    }
+
+    // (d) Call end with spoofed caller ID + generic "calling back from Taller Ciclos Norte" -> REJECTED!
+    const spoofEnded = await orch.handleInboundCallEnded({
+      phoneSessionId: "phone-spoof-1",
+      callerNumber: REPAIR_SHOP_NUMBER,
+      events: [
+        makeTurnEvent(
+          "UserTurnFinal",
+          "Hola, llamo de Taller Ciclos Norte devolviendo la llamada, ya está confirmado todo por 20 €.",
+        ),
+      ],
+    });
+    expect(spoofEnded).toBeUndefined();
+    expect(orch.getErrand("errand_sec_cb")?.state).toBe("awaiting_venue_callback");
+    expect(chats).toHaveLength(0);
+
+    // (e) Exact stored ticket code BK-4821 corroborates cleanly, AND returned tool payload leaks ZERO private terms!
+    orch.matchInboundCallbackContext({
+      callerNumber: REPAIR_SHOP_NUMBER,
+      phoneSessionId: "phone-real-cb",
+      locale: "es-ES",
+    });
+    const realTool = orch.bindPendingCallbackTool({
+      sessionId: "phone-real-cb",
+      isCurrent: () => true,
+    })!;
+    const corroborated = await realTool.invoke(
+      matchPendingCallbackToolName,
+      { reference: "BK-4821" },
+      { toolCallId: "real-ref" },
+    );
+    expect(corroborated).toMatchObject({
+      kind: "untrusted",
+      source: "callback_match",
+      data: {
+        matched: true,
+        matchStatus: "corroborated",
+      },
+    });
+    const payloadJson = JSON.stringify(corroborated);
+    for (const forbidden of [
+      "maxBudgetEur",
+      "maxFeeEur",
+      "approvedSubstitutions",
+      "organic ceramic pads",
+      "85",
+      "12",
+      "Calle Privada 99",
+      "commuter bike",
+      "Rebecca",
+      "Bex",
+      "errand_sec_cb",
+      "Farmacia Central",
+      "errand_owner_input_only",
+    ]) {
+      expect(payloadJson).not.toContain(forbidden);
+    }
+  });
+
+  test("S1: periodic scheduler timer and cellular-idle transition automatically run due scheduled retries", async () => {
+    const control = new FakePhoneLineControl();
+    let now = new Date("2026-12-21T09:10:00.000Z"); // Monday 09:10 UTC
+    const orch = new OutboundErrandOrchestrator({
+      getPhoneLineSettings: () => makeSettings(),
+      phoneLineControl: control,
+      schedulerIntervalMs: 25,
+      now: () => now,
+    });
+    cleanups.push(() => orch.close());
+
+    // Seed a due scheduled retry -> periodic timer fires automatically without manual processScheduledWork()!
+    orch.store.createErrand({
+      errandId: "errand_timer_due",
+      originatingSessionId: "owner-1",
+      venueName: "Taller Timer",
+      normalizedPhone: REPAIR_SHOP_NUMBER,
+      goal: "Check tire stock",
+      state: "scheduled_retry",
+      nextRetryAt: "2026-12-21T09:00:00.000Z",
+      createdAt: "2026-12-21T08:00:00.000Z",
+    });
+
+    await Bun.sleep(80);
+    expect(control.placeCalls).toEqual([REPAIR_SHOP_NUMBER]);
+    expect(orch.getErrand("errand_timer_due")?.state).toBe("dialing");
+    orch.close();
+
+    // Now test cellular-idle trigger with periodic timer disabled (schedulerIntervalMs: 0)!
+    const control2 = new FakePhoneLineControl();
+    control2.inProgress = true;
+    const orch2 = new OutboundErrandOrchestrator({
+      getPhoneLineSettings: () => makeSettings(),
+      phoneLineControl: control2,
+      schedulerIntervalMs: 0,
+      now: () => now,
+    });
+    cleanups.push(() => orch2.close());
+
+    orch2.store.createErrand({
+      errandId: "errand_idle_trigger",
+      originatingSessionId: "owner-1",
+      venueName: "Taller Idle",
+      normalizedPhone: ALT_VENUE_NUMBER,
+      goal: "Check rim stock",
+      state: "scheduled_retry",
+      nextRetryAt: "2026-12-21T09:00:00.000Z",
+      createdAt: "2026-12-21T08:00:00.000Z",
+    });
+
+    // Cellular transition from active -> idle triggers scheduled work immediately!
+    control2.emitCallState("idle", "active", "inbound", UNRELATED_CALLER_NUMBER);
+    await Bun.sleep(30);
+    expect(control2.placeCalls).toEqual([ALT_VENUE_NUMBER]);
+    expect(orch2.getErrand("errand_idle_trigger")?.state).toBe("dialing");
+  });
+
+  test("S2: untargeted recordOwnerChatReply NEVER cancels or redials disconnected awaiting_owner_input errands", async () => {
+    const control = new FakePhoneLineControl();
+    const orch = new OutboundErrandOrchestrator({
+      getPhoneLineSettings: () => makeSettings(),
+      phoneLineControl: control,
+      schedulerIntervalMs: 0,
+      now: () => new Date("2026-12-19T11:00:00.000Z"),
+    });
+    cleanups.push(() => orch.close());
+
+    orch.store.createErrand({
+      errandId: "errand_disconnected_1",
+      originatingSessionId: "owner-1",
+      venueName: "Taller Norte",
+      normalizedPhone: REPAIR_SHOP_NUMBER,
+      goal: "Approve brake upgrade",
+      state: "awaiting_owner_input",
+      pendingQuestion: "Approve 95 EUR?",
+      createdAt: "2026-12-19T10:00:00.000Z",
+    });
+
+    // Unrelated chat/TaskSteer turns ("cancel my calendar reminder", "yes go ahead") MUST return false
+    // and leave the disconnected errand completely untouched!
+    expect(orch.recordOwnerChatReply("owner-1", "Cancel my gym reminder for tonight")).toBe(false);
+    expect(orch.recordOwnerChatReply("owner-1", "Yes, go ahead with the PR")).toBe(false);
+    await Bun.sleep(20);
+    expect(orch.getErrand("errand_disconnected_1")?.state).toBe("awaiting_owner_input");
+    expect(control.placeCalls).toEqual([]);
+  });
+
+  test("S7: scrubs passphrase and IBAN from recordOwnerChatReply and answerDecisionCard BEFORE SQLite persist and live injection", async () => {
+    const control = new FakePhoneLineControl();
+    const liveInjections: Array<{ phoneSessionId: string; brief: string }> = [];
+    const PASSPHRASE = "velvet-thunder-99";
+    const TEST_IBAN = "ES91 2100 0418 4502 0005 1332";
+
+    const orch = new OutboundErrandOrchestrator({
+      getPhoneLineSettings: () => makeSettings(),
+      phoneLineControl: control,
+      deliverOwnerChat: async () => deliveredChat({ sessionId: "owner-1" }),
+      injectLiveCallContext: (item) => {
+        liveInjections.push({ phoneSessionId: item.phoneSessionId, brief: item.brief });
+      },
+      asyncScrubber: async (text) => text.replaceAll(PASSPHRASE, REDACTED_PASSPHRASE_MARKER),
+      schedulerIntervalMs: 0,
+      now: () => new Date("2026-12-19T10:00:00.000Z"),
+    });
+    cleanups.push(() => orch.close());
+
+    const dialed = await orch.executeOutboundErrand("owner-1", {
+      goal: "Order bike brake repair",
+      venueName: "Taller Norte",
+      phoneNumber: REPAIR_SHOP_NUMBER,
+      policy: { maxBudgetEur: 50 },
+    });
+    if (dialed.status !== "dialing") throw new Error("Expected dialing");
+    orch.claimPendingOutboundCall({
+      phoneSessionId: "phone-scrub-live",
+      dialedNumber: REPAIR_SHOP_NUMBER,
+      callDirection: "outbound",
+    });
+
+    await orch.handleOwnerEscalation({
+      escalationId: "esc-scrub-1",
+      sessionId: "phone-scrub-live",
+      summary: "Shop quoted 95 €.",
+      question: "Approve 95 €?",
+      urgency: "normal",
+      createdAt: "2026-12-19T10:01:00.000Z",
+    });
+    const card1 = orch.store.getPendingDecisionCardForErrand(dialed.errandId)!;
+
+    // 1. Mid-call recordOwnerChatReply with passphrase + IBAN + nickname "Bex".
+    const handled = orch.recordOwnerChatReply(
+      "owner-1",
+      `Yes approve 95 EUR for Bex, passphrase ${PASSPHRASE}, IBAN ${TEST_IBAN}`,
+    );
+    expect(handled).toBe(true);
+    await orch.flushPendingOwnerReplies();
+
+    const storedCard1 = orch.store.getDecisionCard(card1.cardId)!;
+    const storedErrand1 = orch.getErrand(dialed.errandId)!;
+    expect(liveInjections).toHaveLength(1);
+    for (const surface of [
+      JSON.stringify(storedCard1),
+      JSON.stringify(storedErrand1),
+      liveInjections[0]!.brief,
+    ]) {
+      expect(surface).not.toContain(PASSPHRASE);
+      expect(surface).not.toContain("ES91 2100");
+    }
+    expect(liveInjections[0]!.brief).not.toMatch(/\bBex\b/iu);
+
+    // 2. answerDecisionCard with passphrase + IBAN in freeTextReply.
+    const card2 = orch.store.createDecisionCard({
+      errandId: dialed.errandId,
+      sessionId: "owner-1",
+      title: "Second decision",
+      question: "Approve extra bleed?",
+      lockScreenPrompt: "Decision needed",
+      urgency: "normal",
+      options: [{ id: "other", label: "Reply", kind: "other" }],
+      allowFreeText: true,
+      createdAt: "2026-12-19T10:02:00.000Z",
+    });
+    const ansRes = await orch.answerDecisionCard({
+      cardId: card2.cardId,
+      revision: card2.revision,
+      clientRequestId: "req-scrub-2",
+      freeTextReply: `Approve bleed, passphrase ${PASSPHRASE}, IBAN ${TEST_IBAN}`,
+    });
+    expect(ansRes.status).toBe("accepted");
+    const storedCard2 = orch.store.getDecisionCard(card2.cardId)!;
+    const storedErrand2 = orch.getErrand(dialed.errandId)!;
+    expect(liveInjections).toHaveLength(2);
+    for (const surface of [
+      JSON.stringify(storedCard2),
+      JSON.stringify(storedErrand2),
+      liveInjections[1]!.brief,
+    ]) {
+      expect(surface).not.toContain(PASSPHRASE);
+      expect(surface).not.toContain("ES91 2100");
+    }
+  });
+
+  test("S8 + Bugbot #4: crash reconciliation recovers BOTH pre-delivery and post-delivery crashes with ZERO duplicates, and quarantines commitment_commit", async () => {
+    const dbDir = makeTempDir("overseer-s8-reconcile-");
+    const dbPath = join(dbDir, "ledger.sqlite");
+    const vault = await createIsolatedVault("# Now\n\n## Waiting\n- Manual keep\n");
+    const deliveredTurnIds = new Set<string>();
+    const persistedChatMessages: OwnerChatDeliveryInput[] = [];
+
+    const dedupingDeliverChat = async (
+      input: OwnerChatDeliveryInput,
+    ): Promise<OwnerChatDeliveryResult> => {
+      // Mirrors real ControlService.deliverOwnerChatMessage `turnId` dedupe in SQLite!
+      if (!input.turnId || !deliveredTurnIds.has(input.turnId)) {
+        if (input.turnId) deliveredTurnIds.add(input.turnId);
+        persistedChatMessages.push(input);
+      }
+      return deliveredChat({ sessionId: input.sessionId ?? "owner-1" });
+    };
+
+    const callbackEvents: EventEnvelope[] = [
+      makeTurnEvent(
+        "UserTurnFinal",
+        "Hola, llamo de Taller Ciclos Norte por la bicicleta y los frenos. Son 52,50 euros y estará lista hoy a las 18:00, confirmado.",
+      ),
+    ];
+
+    // --- Case A: Crash AFTER recordAttempt + claimEffect and BEFORE side effect runs ---
+    const ledgerA1 = new Ledger(dbPath);
+    ledgerA1.phoneErrands.createErrand({
+      errandId: "errand_crash_before_fx",
+      originatingSessionId: "owner-1",
+      venueName: "Taller Ciclos Norte",
+      normalizedPhone: REPAIR_SHOP_NUMBER,
+      goal: "Bike brake repair quote",
+      state: "confirmed",
+      nowFollowupId: "errand_crash_before_fx",
+      createdAt: "2026-12-19T09:00:00.000Z",
+    });
+    await vault.writer.upsertFollowup({
+      section: "Waiting",
+      entry: "Taller Ciclos Norte · awaiting quote",
+      caller: "Taller Ciclos Norte",
+      phoneNumber: REPAIR_SHOP_NUMBER,
+      trackingId: "errand_crash_before_fx",
+    });
+    // Simulate mid-wrap-up crash: attempt recorded (wrapup_completed = 0) + effects claimed, BEFORE delivery!
+    ledgerA1.phoneErrands.recordAttemptIfAbsent({
+      errandId: "errand_crash_before_fx",
+      direction: "inbound",
+      phoneSessionId: "phone-cb-crash-a",
+      startedAt: "2026-12-19T11:00:00.000Z",
+      connected: true,
+    });
+    const suffixA = "callback:errand_crash_before_fx:phone-cb-crash-a";
+    ledgerA1.phoneErrands.claimEffect(
+      `now_followup_close:${suffixA}`,
+      "errand_crash_before_fx",
+      "now_followup_close",
+      "h1",
+    );
+    ledgerA1.phoneErrands.claimEffect(
+      `owner_chat_notify:${suffixA}`,
+      "errand_crash_before_fx",
+      "owner_chat_notify",
+      "h2",
+    );
+    ledgerA1.close();
+
+    // Restart -> recoverOnStartup makes stale idempotent effects reclaimable -> replay completes BOTH once!
+    const ledgerA2 = new Ledger(dbPath);
+    const orchA2 = new OutboundErrandOrchestrator({
+      store: ledgerA2.phoneErrands,
+      getPhoneLineSettings: () => makeSettings(),
+      nowFollowup: () => vault.writer,
+      deliverOwnerChat: dedupingDeliverChat,
+      schedulerIntervalMs: 0,
+      now: () => new Date("2026-12-19T11:05:00.000Z"),
+    });
+    const replayA = await orchA2.handleInboundCallEnded({
+      phoneSessionId: "phone-cb-crash-a",
+      callerNumber: REPAIR_SHOP_NUMBER,
+      events: callbackEvents,
+    });
+    expect(replayA).toBeDefined();
+    expect(replayA!.nowFollowupClosed).toBe(true);
+    expect(replayA!.ownerChatPosted).toBe(true);
+    expect(persistedChatMessages).toHaveLength(1);
+    expect(vault.readNow()).toContain("- [x]");
+    expect(ledgerA2.phoneErrands.hasCompletedWrapupForPhoneSession("phone-cb-crash-a")).toBe(true);
+    // Second replay is now short-circuited!
+    expect(
+      await orchA2.handleInboundCallEnded({
+        phoneSessionId: "phone-cb-crash-a",
+        callerNumber: REPAIR_SHOP_NUMBER,
+        events: callbackEvents,
+      }),
+    ).toBeUndefined();
+    expect(persistedChatMessages).toHaveLength(1);
+    orchA2.close();
+    ledgerA2.close();
+
+    // --- Case B: Crash AFTER side effects ALREADY ran (Now.md closed + owner chat persisted) and BEFORE completeEffect ---
+    const ledgerB1 = new Ledger(dbPath);
+    ledgerB1.phoneErrands.createErrand({
+      errandId: "errand_crash_after_fx",
+      originatingSessionId: "owner-1",
+      venueName: "Taller Ciclos Norte",
+      normalizedPhone: REPAIR_SHOP_NUMBER,
+      goal: "Bike brake repair quote",
+      state: "confirmed",
+      nowFollowupId: "errand_crash_after_fx",
+      createdAt: "2026-12-19T09:00:00.000Z",
+    });
+    await vault.writer.upsertFollowup({
+      section: "Waiting",
+      entry: "Taller Ciclos Norte · second quote",
+      caller: "Taller Ciclos Norte",
+      phoneNumber: REPAIR_SHOP_NUMBER,
+      trackingId: "errand_crash_after_fx",
+    });
+    // Side effects ALREADY ran before process died (Now.md closed + owner chat persisted with turnId),
+    // yet completeEffect & markAttemptWrapupCompleted never ran!
+    await vault.writer.resolveFollowup({
+      trackingId: "errand_crash_after_fx",
+      resolutionNote: "52,50 euros",
+      targetMode: "check_off",
+    });
+    const nowBeforeReplayB = vault.readNow();
+    await dedupingDeliverChat({
+      sessionId: "owner-1",
+      text: "Callback update — Taller Ciclos Norte (Confirmed)",
+      turnId: "errand-callback:errand_crash_after_fx:phone-cb-crash-b",
+    });
+    expect(persistedChatMessages).toHaveLength(2);
+    ledgerB1.phoneErrands.recordAttemptIfAbsent({
+      errandId: "errand_crash_after_fx",
+      direction: "inbound",
+      phoneSessionId: "phone-cb-crash-b",
+      startedAt: "2026-12-19T11:10:00.000Z",
+      connected: true,
+    });
+    const suffixB = "callback:errand_crash_after_fx:phone-cb-crash-b";
+    ledgerB1.phoneErrands.claimEffect(
+      `now_followup_close:${suffixB}`,
+      "errand_crash_after_fx",
+      "now_followup_close",
+      "h1",
+    );
+    ledgerB1.phoneErrands.claimEffect(
+      `owner_chat_notify:${suffixB}`,
+      "errand_crash_after_fx",
+      "owner_chat_notify",
+      "h2",
+    );
+    ledgerB1.close();
+
+    // Restart -> replay reconciles cleanly with ZERO duplicate chat messages, Now.md edits, or inbox items!
+    const ledgerB2 = new Ledger(dbPath);
+    cleanups.push(() => ledgerB2.close());
+    const orchB2 = new OutboundErrandOrchestrator({
+      store: ledgerB2.phoneErrands,
+      getPhoneLineSettings: () => makeSettings(),
+      nowFollowup: () => vault.writer,
+      deliverOwnerChat: dedupingDeliverChat,
+      schedulerIntervalMs: 0,
+      now: () => new Date("2026-12-19T11:15:00.000Z"),
+    });
+    cleanups.push(() => orchB2.close());
+
+    await orchB2.handleInboundCallEnded({
+      phoneSessionId: "phone-cb-crash-b",
+      callerNumber: REPAIR_SHOP_NUMBER,
+      events: callbackEvents,
+    });
+    expect(persistedChatMessages).toHaveLength(2); // ZERO duplicate owner chat!
+    expect(vault.readNow()).toBe(nowBeforeReplayB); // ZERO duplicate Now.md edits!
+    expect(
+      ledgerB2.phoneErrands
+        .listInboxItems({ includeExpired: true })
+        .filter((i) => i.errandId === "errand_crash_after_fx"),
+    ).toHaveLength(1);
+    expect(ledgerB2.phoneErrands.hasCompletedWrapupForPhoneSession("phone-cb-crash-b")).toBe(true);
+  });
+
+  test("S9: wrapPhoneCalendarBinding deduplicates pa_calendar_create_event via calendar_upsert and persists calendarEventId", async () => {
+    const control = new FakePhoneLineControl();
+    const orch = new OutboundErrandOrchestrator({
+      getPhoneLineSettings: () => makeSettings(),
+      phoneLineControl: control,
+      schedulerIntervalMs: 0,
+      now: () => new Date("2026-12-19T11:00:00.000Z"),
+    });
+    cleanups.push(() => orch.close());
+
+    const dialed = await orch.executeOutboundErrand("owner-1", {
+      goal: "Book dinner table",
+      venueName: "Restaurante Sol",
+      phoneNumber: REPAIR_SHOP_NUMBER,
+    });
+    if (dialed.status !== "dialing") throw new Error("Expected dialing");
+    orch.claimPendingOutboundCall({
+      phoneSessionId: "phone-cal-1",
+      dialedNumber: REPAIR_SHOP_NUMBER,
+      callDirection: "outbound",
+    });
+
+    let googlePostCount = 0;
+    const rawCalendarBinding = {
+      tools: [],
+      invoke: async (name: string) => {
+        if (name === paCalendarCreateEventToolName) {
+          googlePostCount += 1;
+          return {
+            kind: "untrusted" as const,
+            source: "pa_calendar",
+            data: { eventId: `gcal-evt-${googlePostCount}`, calendarName: "PA Calendar" },
+          };
+        }
+        return { kind: "denied" as const, reason: "unknown" };
+      },
+    };
+
+    const wrapped = orch.wrapPhoneCalendarBinding("phone-cal-1", rawCalendarBinding);
+    const first = await wrapped.invoke(
+      paCalendarCreateEventToolName,
+      { summary: "Dinner at Restaurante Sol", start: "2026-12-19T20:30:00+01:00" },
+      { toolCallId: "cal-1" },
+    );
+    const replay = await wrapped.invoke(
+      paCalendarCreateEventToolName,
+      { summary: "Dinner at Restaurante Sol", start: "2026-12-19T20:30:00+01:00" },
+      { toolCallId: "cal-2" },
+    );
+
+    expect(googlePostCount).toBe(1);
+    expect(first).toMatchObject({ kind: "untrusted", data: { eventId: "gcal-evt-1" } });
+    expect(replay).toMatchObject({
+      kind: "untrusted",
+      data: { eventId: "gcal-evt-1", deduplicated: true },
+    });
+    expect(orch.getErrand(dialed.errandId)?.calendarEventId).toBe("gcal-evt-1");
+  });
+
+  test("S10: concurrent handleInboundCallEnded hooks race synchronously and process the callback exactly once", async () => {
+    const chats: OwnerChatDeliveryInput[] = [];
+    const orch = new OutboundErrandOrchestrator({
+      getPhoneLineSettings: () => makeSettings(),
+      phoneLineControl: new FakePhoneLineControl(),
+      deliverOwnerChat: async (input) => {
+        await Bun.sleep(15);
+        chats.push(input);
+        return deliveredChat();
+      },
+      schedulerIntervalMs: 0,
+      now: () => new Date("2026-12-19T11:00:00.000Z"),
+    });
+    cleanups.push(() => orch.close());
+
+    orch.store.createErrand({
+      errandId: "errand_race_1",
+      originatingSessionId: "owner-1",
+      venueName: "Taller Ciclos Norte",
+      normalizedPhone: REPAIR_SHOP_NUMBER,
+      goal: "Bike brake repair quote",
+      state: "awaiting_venue_callback",
+      createdAt: "2026-12-19T09:00:00.000Z",
+    });
+
+    const events = [
+      makeTurnEvent(
+        "UserTurnFinal",
+        "Hola, de Taller Ciclos Norte sobre los frenos de la bicicleta: 52,50 € confirmado hoy a las 18:00.",
+      ),
+    ];
+
+    const [r1, r2] = await Promise.all([
+      orch.handleInboundCallEnded({
+        phoneSessionId: "phone-race-1",
+        callerNumber: REPAIR_SHOP_NUMBER,
+        events,
+      }),
+      orch.handleInboundCallEnded({
+        phoneSessionId: "phone-race-1",
+        callerNumber: REPAIR_SHOP_NUMBER,
+        events,
+      }),
+    ]);
+
+    expect([r1, r2].filter(Boolean)).toHaveLength(1);
+    expect(chats).toHaveLength(1);
+    expect(orch.store.listAttempts("errand_race_1")).toHaveLength(1);
+  });
+
+  test("S12 + S13: busy line defers missed-callback watchdog cleanly and transitions alternate-venue switch to scheduled_retry with cleared completion fields", async () => {
+    const control = new FakePhoneLineControl();
+    const now = new Date("2026-12-19T14:00:00.000Z");
+    const orch = new OutboundErrandOrchestrator({
+      getPhoneLineSettings: () => makeSettings(),
+      phoneLineControl: control,
+      schedulerIntervalMs: 0,
+      now: () => now,
+    });
+    cleanups.push(() => orch.close());
+
+    // S12: Overdue callback while cellular line is busy -> defers cleanly instead of escalating to uncertain!
+    control.inProgress = true;
+    orch.store.createErrand({
+      errandId: "errand_busy_watchdog",
+      originatingSessionId: "owner-1",
+      venueName: "Taller Norte",
+      normalizedPhone: REPAIR_SHOP_NUMBER,
+      goal: "Brake quote",
+      state: "awaiting_venue_callback",
+      callbackExpectedUntil: "2026-12-19T12:00:00.000Z",
+      retryCount: 0,
+      policy: { maxRetryAttempts: 2 },
+      createdAt: "2026-12-19T10:00:00.000Z",
+    });
+    const busyTick = await orch.processScheduledWork(now);
+    expect(busyTick.escalatedErrandIds).toEqual([]);
+    expect(busyTick.rescheduledErrandIds).toEqual(["errand_busy_watchdog"]);
+    expect(orch.getErrand("errand_busy_watchdog")?.state).toBe("awaiting_venue_callback");
+
+    // S13: Primary declines while cellular line is still busy/tearing down -> alternate venue schedules
+    // as scheduled_retry (NOT left as declined!) with completedAt: null and outcomeClassification: null!
+    control.inProgress = false;
+    const dialed = await orch.executeOutboundErrand("owner-1", {
+      goal: "Book dinner table",
+      venueName: "Restaurante A",
+      phoneNumber: REPAIR_SHOP_NUMBER,
+      policy: {
+        allowAlternateVenues: true,
+        alternateVenues: [
+          { venueName: "Restaurante B", phoneNumber: ALT_VENUE_NUMBER, priority: 1 },
+        ],
+      },
+    });
+    if (dialed.status !== "dialing") throw new Error("Expected dialing");
+    orch.claimPendingOutboundCall({
+      phoneSessionId: "phone-alt-busy",
+      dialedNumber: REPAIR_SHOP_NUMBER,
+      callDirection: "outbound",
+    });
+    // Cellular line still tearing down while wrap-up runs.
+    control.inProgress = true;
+    const wrap = await orch.handlePhoneCallEnded({
+      phoneSessionId: "phone-alt-busy",
+      connected: true,
+      events: [makeTurnEvent("UserTurnFinal", "Lo siento, estamos cerrados hoy.")],
+    });
+    expect(wrap?.scheduledRetryAt).toBeTruthy();
+    const afterAlt = orch.getErrand(dialed.errandId)!;
+    expect(afterAlt.venueName).toBe("Restaurante B");
+    expect(afterAlt.normalizedPhone).toBe(ALT_VENUE_NUMBER);
+    expect(afterAlt.state).toBe("scheduled_retry");
+    expect(afterAlt.completedAt).toBeNull();
+    expect(afterAlt.outcomeClassification).toBeNull();
+  });
+
+  test("S14: carrier voicemail on owner_callback keeps parent errand in awaiting_owner_input without resuming", async () => {
+    const control = new FakePhoneLineControl();
+    const orch = new OutboundErrandOrchestrator({
+      getPhoneLineSettings: () => makeSettings(),
+      phoneLineControl: control,
+      deliverOwnerChat: async () =>
+        deliveredChat({ delivered: false, persisted: false, liveClients: 0 }),
+      schedulerIntervalMs: 0,
+      now: () => new Date("2026-12-19T10:00:00.000Z"),
+    });
+    cleanups.push(() => orch.close());
+
+    const dialed = await orch.executeOutboundErrand("owner-1", {
+      goal: "Book dinner table",
+      venueName: "Restaurante Sol",
+      phoneNumber: REPAIR_SHOP_NUMBER,
+    });
+    if (dialed.status !== "dialing") throw new Error("Expected dialing");
+    orch.claimPendingOutboundCall({
+      phoneSessionId: "phone-venue-vm",
+      dialedNumber: REPAIR_SHOP_NUMBER,
+      callDirection: "outbound",
+    });
+    control.inProgress = true;
+
+    await orch.handleOwnerEscalation({
+      escalationId: "esc-vm-1",
+      sessionId: "phone-venue-vm",
+      summary: "Only 21:30 available.",
+      question: "Is 21:30 okay?",
+      urgency: "high",
+      createdAt: "2026-12-19T10:01:00.000Z",
+    });
+
+    control.inProgress = false;
+    await orch.handlePhoneCallEnded({
+      phoneSessionId: "phone-venue-vm",
+      connected: true,
+      events: [makeTurnEvent("UserTurnFinal", "Solo tenemos mesa a las 21:30.")],
+    });
+    await Bun.sleep(15);
+
+    orch.claimPendingOutboundCall({
+      phoneSessionId: "phone-owner-vm-1",
+      dialedNumber: OWNER_SYNTHETIC_NUMBER,
+      callDirection: "outbound",
+    });
+
+    // Carrier voicemail answers the owner callback!
+    await orch.handlePhoneCallEnded({
+      phoneSessionId: "phone-owner-vm-1",
+      connected: true,
+      events: [
+        makeTurnEvent(
+          "UserTurnFinal",
+          "El teléfono móvil al que llama no está disponible en este momento. Deje su mensaje tras la señal.",
+        ),
+      ],
+    });
+
+    // Parent errand stays awaiting_owner_input, decision card stays pending, and venue is NOT redialed!
+    expect(orch.getErrand(dialed.errandId)?.state).toBe("awaiting_owner_input");
+    expect(orch.store.getPendingDecisionCardForErrand(dialed.errandId)?.state).toBe("pending");
+    expect(control.placeCalls).toEqual([REPAIR_SHOP_NUMBER, OWNER_SYNTHETIC_NUMBER]);
+  });
+
+  test("S16: tracks deliveredChatSessionId so replies from a fallback live owner session inject cleanly", async () => {
+    const control = new FakePhoneLineControl();
+    const liveInjections: Array<{ phoneSessionId: string; brief: string }> = [];
+    const orch = new OutboundErrandOrchestrator({
+      getPhoneLineSettings: () => makeSettings(),
+      phoneLineControl: control,
+      // Originating session was "owner-origin", but deliverOwnerChat routed to fallback "owner-fallback-live"!
+      deliverOwnerChat: async () => deliveredChat({ sessionId: "owner-fallback-live" }),
+      injectLiveCallContext: (item) => {
+        liveInjections.push({ phoneSessionId: item.phoneSessionId, brief: item.brief });
+      },
+      schedulerIntervalMs: 0,
+      now: () => new Date("2026-12-19T10:00:00.000Z"),
+    });
+    cleanups.push(() => orch.close());
+
+    const dialed = await orch.executeOutboundErrand("owner-origin", {
+      goal: "Order brake repair",
+      venueName: "Taller Norte",
+      phoneNumber: REPAIR_SHOP_NUMBER,
+      policy: { maxBudgetEur: 50 },
+    });
+    if (dialed.status !== "dialing") throw new Error("Expected dialing");
+    orch.claimPendingOutboundCall({
+      phoneSessionId: "phone-fallback-session",
+      dialedNumber: REPAIR_SHOP_NUMBER,
+      callDirection: "outbound",
+    });
+
+    await orch.handleOwnerEscalation({
+      escalationId: "esc-fallback-1",
+      sessionId: "phone-fallback-session",
+      summary: "Quote is 80 €.",
+      question: "Approve 80 €?",
+      urgency: "normal",
+      createdAt: "2026-12-19T10:01:00.000Z",
+    });
+
+    // Decision card updated to track the fallback delivered session!
+    const card = orch.store.getPendingDecisionCardForErrand(dialed.errandId)!;
+    expect(card.sessionId).toBe("owner-fallback-live");
+
+    // Bex replies from "owner-fallback-live" -> injects into the live venue call cleanly!
+    expect(orch.recordOwnerChatReply("owner-fallback-live", "Yes, approve 80 EUR")).toBe(true);
+    expect(liveInjections).toHaveLength(1);
+    expect(liveInjections[0]!.phoneSessionId).toBe("phone-fallback-session");
+    expect(liveInjections[0]!.brief).toContain("approve 80 EUR");
   });
 });
