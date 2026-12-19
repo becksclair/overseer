@@ -5,12 +5,15 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import {
   computeOverlaySelectionRect,
+  getElectronDisplayLayout,
+  MIN_OVERLAY_SELECTION_PX,
   parseOverlaySelectionPayload,
   REGION_OVERLAY_ARG,
   REGION_OVERLAY_CANCEL_CHANNEL,
   REGION_OVERLAY_COMPLETE_CHANNEL,
   renderRegionOverlayHtml,
   selectLinuxRegionWithOverlay,
+  type LinuxDisplayInfo,
   type LinuxRegionOverlayElectron,
   type OverlayBrowserWindowLike,
   type OverlayDisplayBounds,
@@ -68,6 +71,13 @@ class FakeEmitter {
 function createFakeElectron(options: {
   displayBounds: OverlayDisplayBounds;
   scaleFactor?: number;
+  mappedBounds?: OverlayDisplayBounds | (() => OverlayDisplayBounds) | null;
+  matchedDisplay?: LinuxDisplayInfo | ((bounds: OverlayDisplayBounds) => LinuxDisplayInfo);
+  allDisplays?: LinuxDisplayInfo[];
+  emitReadyToShow?: boolean;
+  loadFileError?: Error;
+  loadFileSyncError?: Error;
+  onceError?: Error;
   onLoadFile?: (ctx: {
     filePath: string;
     window: OverlayBrowserWindowLike & FakeEmitter;
@@ -101,16 +111,42 @@ function createFakeElectron(options: {
         destroyed: false,
       };
       instances.push(this.record);
+      if (options.mappedBounds === null) {
+        this.getBounds = undefined;
+      }
+    }
+
+    override once(event: string, listener: Listener): void {
+      if (options.onceError && event === "closed") {
+        throw options.onceError;
+      }
+      super.once(event, listener);
     }
 
     isDestroyed(): boolean {
       return this.record.destroyed;
     }
 
-    async loadFile(filePath: string): Promise<void> {
+    getBounds?: () => OverlayDisplayBounds = () => {
+      if (typeof options.mappedBounds === "function") return options.mappedBounds();
+      if (options.mappedBounds) return options.mappedBounds;
+      return options.displayBounds;
+    };
+
+    loadFile(filePath: string): Promise<void> {
       this.record.loadedFile = filePath;
-      this.emit("ready-to-show");
-      await options.onLoadFile?.({ filePath, window: this, ipcMain });
+      if (options.loadFileSyncError) {
+        throw options.loadFileSyncError;
+      }
+      if (options.loadFileError) {
+        return Promise.reject(options.loadFileError);
+      }
+      return (async () => {
+        if (options.emitReadyToShow !== false) {
+          this.emit("ready-to-show");
+        }
+        await options.onLoadFile?.({ filePath, window: this, ipcMain });
+      })();
     }
 
     show(): void {
@@ -131,8 +167,12 @@ function createFakeElectron(options: {
 
     setAlwaysOnTop(): void {}
     setVisibleOnAllWorkspaces(): void {}
-    setBounds(): void {}
   }
+
+  const defaultDisplay: LinuxDisplayInfo = {
+    bounds: options.displayBounds,
+    scaleFactor: options.scaleFactor ?? 1,
+  };
 
   const electron: LinuxRegionOverlayElectron = {
     app: { isReady: () => true },
@@ -146,10 +186,12 @@ function createFakeElectron(options: {
         x: options.displayBounds.x + 10,
         y: options.displayBounds.y + 10,
       }),
-      getDisplayNearestPoint: () => ({
-        bounds: options.displayBounds,
-        scaleFactor: options.scaleFactor ?? 1,
-      }),
+      getDisplayNearestPoint: () => defaultDisplay,
+      getDisplayMatching: (bounds) => {
+        if (typeof options.matchedDisplay === "function") return options.matchedDisplay(bounds);
+        return options.matchedDisplay ?? defaultDisplay;
+      },
+      getAllDisplays: () => options.allDisplays ?? [defaultDisplay],
     },
   };
 
@@ -214,12 +256,13 @@ describe("computeOverlaySelectionRect", () => {
     });
   });
 
-  test("rejects tiny, degenerate, out-of-bounds, and non-finite inputs", () => {
+  test("rejects tiny (<8px), degenerate, out-of-bounds, and non-finite inputs", () => {
+    expect(MIN_OVERLAY_SELECTION_PX).toBe(8);
     expect(
       computeOverlaySelectionRect({
         startX: 10,
         startY: 10,
-        endX: 13,
+        endX: 17,
         endY: 50,
         displayBounds: primaryDisplay,
       }),
@@ -229,7 +272,7 @@ describe("computeOverlaySelectionRect", () => {
         startX: 10,
         startY: 10,
         endX: 50,
-        endY: 13,
+        endY: 17,
         displayBounds: primaryDisplay,
       }),
     ).toBeNull();
@@ -261,16 +304,16 @@ describe("computeOverlaySelectionRect", () => {
         scaleFactor: 0,
       }),
     ).toBeNull();
-    // Exactly 4x4 is the minimum accepted threshold.
+    // Exactly 8x8 is the minimum accepted threshold (matching evaluateRegionEligibility).
     expect(
       computeOverlaySelectionRect({
         startX: 10,
         startY: 20,
-        endX: 14,
-        endY: 24,
+        endX: 18,
+        endY: 28,
         displayBounds: primaryDisplay,
       }),
-    ).toEqual({ x: 10, y: 20, width: 4, height: 4 });
+    ).toEqual({ x: 10, y: 20, width: 8, height: 8 });
   });
 });
 
@@ -303,6 +346,16 @@ describe("renderRegionOverlayHtml", () => {
     expect(html).toContain(`<script nonce="${nonce}">`);
     expect(html).toContain("rgba(0, 0, 0, 0.22)");
     expect(html).toContain("cursor: crosshair");
+    expect(html).toContain("touch-action: none");
+    expect(html).toContain("pointerdown");
+    expect(html).toContain("pointermove");
+    expect(html).toContain("pointerup");
+    expect(html).toContain("pointercancel");
+    expect(html).toContain("setPointerCapture(event.pointerId)");
+    expect(html).toContain("releasePointerCapture");
+    expect(html).not.toContain('"mousedown"');
+    expect(html).not.toContain('"mouseup"');
+    expect(html).toContain("Math.abs(endX - startX) < 8");
     expect(html).toContain("window.overseerRegionSelect");
     expect(html).toContain("bridge?.complete?.");
     expect(html).toContain("bridge?.cancel?.");
@@ -358,7 +411,19 @@ describe("selectLinuxRegionWithOverlay", () => {
           { startX: 0, startY: 0, endX: 999, endY: 999 },
         );
 
-        // Authentic IPC from overlay.webContents completes selection.
+        // Missing senderFrame or spoofed subframe when mainFrame exists must also be ignored.
+        ipcMain.emit(
+          REGION_OVERLAY_COMPLETE_CHANNEL,
+          { sender: window.webContents, senderFrame: undefined },
+          { startX: 0, startY: 0, endX: 999, endY: 999 },
+        );
+        ipcMain.emit(
+          REGION_OVERLAY_COMPLETE_CHANNEL,
+          { sender: window.webContents, senderFrame: { frameId: 2 } },
+          { startX: 0, startY: 0, endX: 999, endY: 999 },
+        );
+
+        // Authentic IPC from overlay.webContents + mainFrame completes selection.
         ipcMain.emit(
           REGION_OVERLAY_COMPLETE_CHANNEL,
           { sender: window.webContents, senderFrame: window.webContents.mainFrame },
@@ -388,6 +453,8 @@ describe("selectLinuxRegionWithOverlay", () => {
       height: 1440,
       frame: false,
       transparent: true,
+      fullscreen: true,
+      fullscreenable: true,
       skipTaskbar: true,
       alwaysOnTop: true,
       webPreferences: {
@@ -449,5 +516,225 @@ describe("selectLinuxRegionWithOverlay", () => {
       }),
     ).toBeNull();
     expect(timeoutFake.instances[0]?.destroyed).toBe(true);
+  });
+
+  test("falls back cleanly (returns undefined) when Wayland constrains overlay bounds to a panel-offset workArea or cannot verify bounds", async () => {
+    const dir = await makeTempDir("overseer-overlay-panel-offset-");
+    const preloadPath = path.join(dir, "preload.cjs");
+    await writeFile(preloadPath, "// stub preload\n", { mode: 0o600 });
+
+    let observedHtmlPath = "";
+    const panelOffsetFake = createFakeElectron({
+      displayBounds: { x: 0, y: 0, width: 1920, height: 1080 },
+      // Simulates GNOME top bar / KDE panel shifting the window to workArea (y + 32, height - 32).
+      mappedBounds: { x: 0, y: 32, width: 1920, height: 1048 },
+      onLoadFile: ({ filePath }) => {
+        observedHtmlPath = filePath;
+      },
+    });
+
+    const panelResult = await selectLinuxRegionWithOverlay({
+      preloadPath,
+      settleDelayMs: 0,
+      electron: panelOffsetFake.electron,
+    });
+    expect(panelResult).toBeUndefined();
+    expect(panelOffsetFake.instances[0]?.destroyed).toBe(true);
+    expect(panelOffsetFake.ipcMain.listenerCount(REGION_OVERLAY_COMPLETE_CHANNEL)).toBe(0);
+    expect(panelOffsetFake.ipcMain.listenerCount(REGION_OVERLAY_CANCEL_CHANNEL)).toBe(0);
+    expect(observedHtmlPath).not.toBe("");
+    expect(existsSync(observedHtmlPath)).toBe(false);
+
+    // Missing getBounds() cannot be verified -> must fail closed to undefined fallback.
+    const unverifiableFake = createFakeElectron({
+      displayBounds: { x: 0, y: 0, width: 1920, height: 1080 },
+      mappedBounds: null,
+    });
+    expect(
+      await selectLinuxRegionWithOverlay({
+        preloadPath,
+        settleDelayMs: 0,
+        electron: unverifiableFake.electron,
+      }),
+    ).toBeUndefined();
+    expect(unverifiableFake.instances[0]?.destroyed).toBe(true);
+
+    // If Wayland maps the fullscreen overlay onto a different output cleanly, reconcile to that output.
+    const secondaryDisplay: LinuxDisplayInfo = {
+      bounds: { x: -1920, y: 0, width: 1920, height: 1080 },
+      scaleFactor: 2,
+    };
+    const reconciledFake = createFakeElectron({
+      displayBounds: { x: 0, y: 0, width: 1920, height: 1080 },
+      mappedBounds: { x: -1919, y: 0, width: 1920, height: 1080 },
+      matchedDisplay: secondaryDisplay,
+      onLoadFile: ({ window, ipcMain }) => {
+        ipcMain.emit(
+          REGION_OVERLAY_COMPLETE_CHANNEL,
+          { sender: window.webContents, senderFrame: window.webContents.mainFrame },
+          { startX: 100, startY: 50, endX: 300, endY: 250 },
+        );
+      },
+    });
+    expect(
+      await selectLinuxRegionWithOverlay({
+        preloadPath,
+        settleDelayMs: 0,
+        electron: reconciledFake.electron,
+      }),
+    ).toEqual({ x: -1820, y: 50, width: 200, height: 200 });
+
+    // If compositor shifts bounds to workArea between show and complete, fail closed to undefined.
+    let shifted = false;
+    const asyncShiftFake = createFakeElectron({
+      displayBounds: { x: 0, y: 0, width: 1920, height: 1080 },
+      mappedBounds: () =>
+        shifted
+          ? { x: 0, y: 28, width: 1920, height: 1052 }
+          : { x: 0, y: 0, width: 1920, height: 1080 },
+      onLoadFile: ({ window, ipcMain }) => {
+        shifted = true;
+        ipcMain.emit(
+          REGION_OVERLAY_COMPLETE_CHANNEL,
+          { sender: window.webContents, senderFrame: window.webContents.mainFrame },
+          { startX: 100, startY: 50, endX: 300, endY: 250 },
+        );
+      },
+    });
+    expect(
+      await selectLinuxRegionWithOverlay({
+        preloadPath,
+        settleDelayMs: 0,
+        electron: asyncShiftFake.electron,
+      }),
+    ).toBeUndefined();
+  });
+
+  test("cleans up IPC listeners, timers, overlay, and tempDir on loadFile errors, synchronous throws, render-process-gone, and did-fail-load", async () => {
+    const dir = await makeTempDir("overseer-overlay-errors-");
+    const preloadPath = path.join(dir, "preload.cjs");
+    await writeFile(preloadPath, "// stub preload\n", { mode: 0o600 });
+
+    // 1. Async loadFile rejection.
+    const asyncRejectFake = createFakeElectron({
+      displayBounds: { x: 0, y: 0, width: 1280, height: 720 },
+      loadFileError: new Error("ERR_FILE_NOT_FOUND"),
+    });
+    expect(
+      await selectLinuxRegionWithOverlay({
+        preloadPath,
+        timeoutMs: 5_000,
+        settleDelayMs: 0,
+        electron: asyncRejectFake.electron,
+      }),
+    ).toBeUndefined();
+    expect(asyncRejectFake.ipcMain.listenerCount(REGION_OVERLAY_COMPLETE_CHANNEL)).toBe(0);
+    expect(asyncRejectFake.ipcMain.listenerCount(REGION_OVERLAY_CANCEL_CHANNEL)).toBe(0);
+    expect(asyncRejectFake.instances[0]?.destroyed).toBe(true);
+    expect(existsSync(path.dirname(asyncRejectFake.instances[0]!.loadedFile!))).toBe(false);
+
+    // 2. Synchronous throw from loadFile.
+    const syncThrowFake = createFakeElectron({
+      displayBounds: { x: 0, y: 0, width: 1280, height: 720 },
+      loadFileSyncError: new Error("sync loadFile boom"),
+    });
+    expect(
+      await selectLinuxRegionWithOverlay({
+        preloadPath,
+        timeoutMs: 5_000,
+        settleDelayMs: 0,
+        electron: syncThrowFake.electron,
+      }),
+    ).toBeUndefined();
+    expect(syncThrowFake.ipcMain.listenerCount(REGION_OVERLAY_COMPLETE_CHANNEL)).toBe(0);
+    expect(syncThrowFake.ipcMain.listenerCount(REGION_OVERLAY_CANCEL_CHANNEL)).toBe(0);
+    expect(syncThrowFake.instances[0]?.destroyed).toBe(true);
+    expect(existsSync(path.dirname(syncThrowFake.instances[0]!.loadedFile!))).toBe(false);
+
+    // 3. Synchronous throw from BrowserWindow.once still cleans up listeners & overlay in finally.
+    const onceThrowFake = createFakeElectron({
+      displayBounds: { x: 0, y: 0, width: 1280, height: 720 },
+      onceError: new Error("sync once boom"),
+    });
+    await expect(
+      selectLinuxRegionWithOverlay({
+        preloadPath,
+        timeoutMs: 5_000,
+        settleDelayMs: 0,
+        electron: onceThrowFake.electron,
+      }),
+    ).rejects.toThrow("sync once boom");
+    expect(onceThrowFake.ipcMain.listenerCount(REGION_OVERLAY_COMPLETE_CHANNEL)).toBe(0);
+    expect(onceThrowFake.ipcMain.listenerCount(REGION_OVERLAY_CANCEL_CHANNEL)).toBe(0);
+    expect(onceThrowFake.instances[0]?.destroyed).toBe(true);
+
+    // 4. render-process-gone and did-fail-load before show -> undefined; after show -> null.
+    for (const eventName of ["render-process-gone", "did-fail-load"] as const) {
+      const preShowFake = createFakeElectron({
+        displayBounds: { x: 0, y: 0, width: 1280, height: 720 },
+        emitReadyToShow: false,
+        onLoadFile: ({ window }) => {
+          (window.webContents as unknown as FakeEmitter).emit(eventName);
+        },
+      });
+      expect(
+        await selectLinuxRegionWithOverlay({
+          preloadPath,
+          settleDelayMs: 0,
+          electron: preShowFake.electron,
+        }),
+      ).toBeUndefined();
+      expect(preShowFake.ipcMain.listenerCount(REGION_OVERLAY_COMPLETE_CHANNEL)).toBe(0);
+      expect(preShowFake.ipcMain.listenerCount(REGION_OVERLAY_CANCEL_CHANNEL)).toBe(0);
+      expect(preShowFake.instances[0]?.destroyed).toBe(true);
+      expect(existsSync(path.dirname(preShowFake.instances[0]!.loadedFile!))).toBe(false);
+
+      const postShowFake = createFakeElectron({
+        displayBounds: { x: 0, y: 0, width: 1280, height: 720 },
+        emitReadyToShow: true,
+        onLoadFile: ({ window }) => {
+          (window.webContents as unknown as FakeEmitter).emit(eventName);
+        },
+      });
+      expect(
+        await selectLinuxRegionWithOverlay({
+          preloadPath,
+          settleDelayMs: 0,
+          electron: postShowFake.electron,
+        }),
+      ).toBeNull();
+      expect(postShowFake.ipcMain.listenerCount(REGION_OVERLAY_COMPLETE_CHANNEL)).toBe(0);
+      expect(postShowFake.ipcMain.listenerCount(REGION_OVERLAY_CANCEL_CHANNEL)).toBe(0);
+      expect(postShowFake.instances[0]?.destroyed).toBe(true);
+      expect(existsSync(path.dirname(postShowFake.instances[0]!.loadedFile!))).toBe(false);
+    }
+  });
+});
+
+describe("getElectronDisplayLayout", () => {
+  test("returns validated display list and fails closed on empty or invalid displays", async () => {
+    const valid = createFakeElectron({
+      displayBounds: { x: 0, y: 0, width: 1920, height: 1080 },
+      allDisplays: [
+        { bounds: { x: -1920, y: 0, width: 1920, height: 1080 }, scaleFactor: 2 },
+        { bounds: { x: 0, y: 0, width: 1920, height: 1080 }, scaleFactor: 2 },
+      ],
+    });
+    expect(await getElectronDisplayLayout(valid.electron)).toEqual([
+      { bounds: { x: -1920, y: 0, width: 1920, height: 1080 }, scaleFactor: 2 },
+      { bounds: { x: 0, y: 0, width: 1920, height: 1080 }, scaleFactor: 2 },
+    ]);
+
+    const empty = createFakeElectron({
+      displayBounds: { x: 0, y: 0, width: 1920, height: 1080 },
+      allDisplays: [],
+    });
+    expect(await getElectronDisplayLayout(empty.electron)).toBeUndefined();
+
+    const invalid = createFakeElectron({
+      displayBounds: { x: 0, y: 0, width: 1920, height: 1080 },
+      allDisplays: [{ bounds: { x: 0, y: 0, width: 1920, height: 1080 }, scaleFactor: 0 }],
+    });
+    expect(await getElectronDisplayLayout(invalid.electron)).toBeUndefined();
   });
 });

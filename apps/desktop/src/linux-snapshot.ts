@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { constants, existsSync, lstatSync } from "node:fs";
-import { lstat, mkdtemp, open, readFile, rm, unlink } from "node:fs/promises";
+import { chmod, lstat, mkdtemp, open, readFile, rm, unlink } from "node:fs/promises";
 import { createConnection } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
@@ -12,7 +12,15 @@ import {
   resolveLinuxDesktopAppId,
   stableDesktopWindowId,
 } from "@overseer/protocol";
-import { selectLinuxRegionWithOverlay } from "./linux-region-overlay.ts";
+import {
+  getElectronDisplayLayout,
+  selectLinuxRegionWithOverlay,
+  type LinuxDisplayInfo,
+  type LinuxDisplayLayout,
+  type MacSnapshotRegion,
+} from "./linux-region-overlay.ts";
+
+export type { LinuxDisplayInfo, LinuxDisplayLayout };
 import {
   evaluateRegionEligibility,
   evaluateSnapshotEligibility,
@@ -79,7 +87,8 @@ export interface LinuxSnapshotRuntime {
     options: { timeoutMs: number; maxBuffer?: number },
   ) => Promise<{ stdout: string; stderr: string }>;
   decodeToPng?: (bytes: Buffer, mimeType: string) => Promise<Buffer>;
-  cropPng?: (png: Buffer, rect: MacRegionRect) => Promise<Buffer>;
+  cropPng?: (png: Buffer, rect: MacRegionRect, displays?: LinuxDisplayLayout) => Promise<Buffer>;
+  getDisplayLayout?: () => Promise<LinuxDisplayLayout | undefined>;
   readPrivateCopy?: (filePath: string, expectedSha256?: string) => Promise<Buffer>;
   selectRegionRect?: () => Promise<MacRegionRect | null | undefined>;
   readPrimarySelection?: (env: NodeJS.ProcessEnv) => Promise<string | null>;
@@ -238,27 +247,151 @@ async function defaultDecodeToPng(bytes: Buffer, mimeType: string): Promise<Buff
   throw new Error("Could not decode image to PNG.");
 }
 
-async function defaultCropPng(png: Buffer, rect: MacRegionRect): Promise<Buffer> {
-  const rounded = {
-    x: Math.max(0, Math.round(rect.x)),
-    y: Math.max(0, Math.round(rect.y)),
-    width: Math.max(1, Math.round(rect.width)),
-    height: Math.max(1, Math.round(rect.height)),
-  };
+const CROP_DIMENSION_TOLERANCE_PX = 2;
+
+function normalizeZero(value: number): number {
+  return value === 0 ? 0 : value;
+}
+
+/**
+ * Maps a logical compositor region rect onto a full-desktop physical PNG capture using verified
+ * display layout metadata. Fails closed (`null`) on missing/invalid displays, mixed-DPI outputs,
+ * unexpected full-desktop image dimensions, or out-of-bounds crop rectangles.
+ */
+export function mapLogicalRectToPhysicalCrop(input: {
+  rect: MacRegionRect;
+  imageSize: { width: number; height: number };
+  displays: LinuxDisplayLayout;
+}): MacSnapshotRegion | null {
+  const { rect, imageSize, displays } = input;
+  if (
+    !rect ||
+    ![rect.x, rect.y, rect.width, rect.height].every(Number.isFinite) ||
+    rect.width <= 0 ||
+    rect.height <= 0
+  ) {
+    return null;
+  }
+  if (
+    !imageSize ||
+    !Number.isInteger(imageSize.width) ||
+    !Number.isInteger(imageSize.height) ||
+    imageSize.width < 1 ||
+    imageSize.height < 1
+  ) {
+    return null;
+  }
+  if (!Array.isArray(displays) || displays.length === 0) {
+    return null;
+  }
+
+  let minX = Number.POSITIVE_INFINITY;
+  let minY = Number.POSITIVE_INFINITY;
+  let maxX = Number.NEGATIVE_INFINITY;
+  let maxY = Number.NEGATIVE_INFINITY;
+  let uniformScale: number | undefined;
+
+  for (const display of displays) {
+    if (
+      !display ||
+      !display.bounds ||
+      ![
+        display.bounds.x,
+        display.bounds.y,
+        display.bounds.width,
+        display.bounds.height,
+        display.scaleFactor,
+      ].every(Number.isFinite) ||
+      display.bounds.width <= 0 ||
+      display.bounds.height <= 0 ||
+      display.scaleFactor <= 0
+    ) {
+      return null;
+    }
+    if (uniformScale === undefined) {
+      uniformScale = display.scaleFactor;
+    } else if (display.scaleFactor !== uniformScale) {
+      // Mixed-DPI multi-monitor full-desktop captures have ambiguous compositor scaling; fail closed.
+      return null;
+    }
+    minX = Math.min(minX, display.bounds.x);
+    minY = Math.min(minY, display.bounds.y);
+    maxX = Math.max(maxX, display.bounds.x + display.bounds.width);
+    maxY = Math.max(maxY, display.bounds.y + display.bounds.height);
+  }
+
+  if (uniformScale === undefined || maxX <= minX || maxY <= minY) {
+    return null;
+  }
+
+  const expectedWidth = Math.round((maxX - minX) * uniformScale);
+  const expectedHeight = Math.round((maxY - minY) * uniformScale);
+  if (
+    Math.abs(imageSize.width - expectedWidth) > CROP_DIMENSION_TOLERANCE_PX ||
+    Math.abs(imageSize.height - expectedHeight) > CROP_DIMENSION_TOLERANCE_PX
+  ) {
+    return null;
+  }
+
+  const x = normalizeZero(Math.round((rect.x - minX) * uniformScale));
+  const y = normalizeZero(Math.round((rect.y - minY) * uniformScale));
+  const width = Math.round(rect.width * uniformScale);
+  const height = Math.round(rect.height * uniformScale);
+  if (
+    width < 1 ||
+    height < 1 ||
+    x < 0 ||
+    y < 0 ||
+    x + width > imageSize.width ||
+    y + height > imageSize.height
+  ) {
+    return null;
+  }
+
+  return { x, y, width, height };
+}
+
+export async function defaultCropPng(
+  png: Buffer,
+  rect: MacRegionRect,
+  displays?: LinuxDisplayLayout,
+): Promise<Buffer> {
+  const imageSize = parsePngDimensions(png);
+  if (!imageSize) {
+    throw new Error("Invalid PNG header for region crop.");
+  }
+  if (!displays || displays.length === 0) {
+    throw new Error("Display layout is unavailable for full-desktop crop.");
+  }
+  const physicalRect = mapLogicalRectToPhysicalCrop({ rect, imageSize, displays });
+  if (!physicalRect) {
+    throw new Error("Could not safely map logical region rect onto full-desktop capture.");
+  }
+
   try {
     const electron = await import("electron");
     const image = electron.nativeImage.createFromBuffer(png);
     if (!image.isEmpty()) {
-      const cropped = image.crop(rounded).toPNG();
-      if (parsePngDimensions(cropped)) return cropped;
+      const cropped = image.crop(physicalRect).toPNG();
+      const croppedDims = parsePngDimensions(cropped);
+      if (
+        croppedDims &&
+        croppedDims.width === physicalRect.width &&
+        croppedDims.height === physicalRect.height
+      ) {
+        return cropped;
+      }
+      cropped.fill(0);
     }
   } catch {
     // Outside Electron.
   }
+
   const dir = await mkdtemp(path.join(tmpdir(), "overseer-crop-"));
   const inputPath = path.join(dir, "in.png");
   const outputPath = path.join(dir, "out.png");
   try {
+    await chmod(dir, 0o700);
     const handle = await open(
       inputPath,
       constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL,
@@ -278,13 +411,21 @@ async function defaultCropPng(png: Buffer, rect: MacRegionRect): Promise<Buffer>
         "-i",
         inputPath,
         "-vf",
-        `crop=${rounded.width}:${rounded.height}:${rounded.x}:${rounded.y}`,
+        `crop=${physicalRect.width}:${physicalRect.height}:${physicalRect.x}:${physicalRect.y}`,
         outputPath,
       ],
       { timeout: 8_000 },
     );
     const cropped = await readFile(outputPath);
-    if (!parsePngDimensions(cropped)) throw new Error("Cropped PNG is invalid.");
+    const croppedDims = parsePngDimensions(cropped);
+    if (
+      !croppedDims ||
+      croppedDims.width !== physicalRect.width ||
+      croppedDims.height !== physicalRect.height
+    ) {
+      cropped.fill(0);
+      throw new Error("Cropped PNG is invalid.");
+    }
     return cropped;
   } finally {
     await rm(dir, { recursive: true, force: true }).catch(() => undefined);
@@ -359,7 +500,9 @@ async function defaultReadPrimarySelection(
 ): Promise<string | null> {
   const isWayland = Boolean(env.WAYLAND_DISPLAY);
   const command = isWayland ? "wl-paste" : "xclip";
-  const args = isWayland ? ["--primary", "--no-newline"] : ["-o", "-selection", "primary"];
+  const args = isWayland
+    ? ["--primary", "--no-newline", "--type", "text"]
+    : ["-o", "-selection", "primary", "-t", "UTF8_STRING"];
   try {
     const { stdout } = execCommand
       ? await execCommand(command, args, {
@@ -378,7 +521,9 @@ async function defaultReadPrimarySelection(
 }
 
 export function isPrimarySelectionGpuTerminal(win: Pick<LinuxSkyCuaWindow, "bundleId">): boolean {
-  return PRIMARY_SELECTION_GPU_TERMINALS.has(win.bundleId.trim().toLowerCase());
+  const normalized = normalizeDesktopAppId(win.bundleId);
+  if (!normalized) return false;
+  return PRIMARY_SELECTION_GPU_TERMINALS.has(normalized.toLowerCase());
 }
 
 function sanitizePrimarySelectionText(raw: string): string {
@@ -999,38 +1144,121 @@ export async function captureLinuxRegionSnapshot(options: {
   const outputPath = path.join(tempDir, "region.png");
   let png: Buffer | undefined;
   try {
+    await chmod(tempDir, 0o700);
     let capturedRect = options.rect;
     let usedOpaqueRegionSelector = false;
 
-    const captureExplicitRect = async (rect: MacRegionRect): Promise<Buffer | undefined> => {
-      const geometry = `${Math.round(rect.x)},${Math.round(rect.y)} ${Math.round(rect.width)}x${Math.round(rect.height)}`;
+    type ExplicitCaptureResult =
+      | { status: "captured"; png: Buffer }
+      | { status: "helper_missing" }
+      | { status: "capture_failed" };
+
+    const cleanupPartialOutput = async () => {
+      await rm(outputPath, { force: true }).catch(() => undefined);
+    };
+
+    const resolveDisplayLayout = async (): Promise<LinuxDisplayLayout | undefined> => {
       try {
-        await exec("grim", ["-g", geometry, outputPath], { timeoutMs });
-        if (existsSync(outputPath)) return await readFile(outputPath);
+        return await (runtime.getDisplayLayout ?? getElectronDisplayLayout)();
       } catch {
-        // Not a wlroots compositor or grim unavailable; fall back to full-screen Spectacle + crop.
-      }
-      await exec("spectacle", ["-b", "-n", "-f", "-o", outputPath], { timeoutMs });
-      if (!existsSync(outputPath)) return undefined;
-      const full = await readFile(outputPath);
-      let cropped: Buffer | undefined;
-      try {
-        cropped = await (runtime.cropPng ?? defaultCropPng)(full, rect);
-        return cropped;
-      } finally {
-        if (cropped !== full) full.fill(0);
+        return undefined;
       }
     };
 
-    if (options.rect) {
-      png = await captureExplicitRect(options.rect);
-      if (!png) {
-        return {
-          status: "unavailable",
-          reason: "capture_failed",
-          message: "Could not capture the selected screen region.",
-        };
+    const captureExplicitRect = async (rect: MacRegionRect): Promise<ExplicitCaptureResult> => {
+      let foundAnyTool = false;
+      const geometry = `${Math.round(rect.x)},${Math.round(rect.y)} ${Math.round(rect.width)}x${Math.round(rect.height)}`;
+
+      // `grim -g` accepts Wayland logical compositor coordinates directly (including negative
+      // offsets) and handles per-output HiDPI natively, so no manual full-desktop crop is needed.
+      try {
+        await exec("grim", ["-g", geometry, outputPath], { timeoutMs });
+        foundAnyTool = true;
+        if (existsSync(outputPath)) {
+          const captured = await readFile(outputPath);
+          await cleanupPartialOutput();
+          return { status: "captured", png: captured };
+        }
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException | undefined)?.code;
+        if (code !== "ENOENT") foundAnyTool = true;
       }
+      await cleanupPartialOutput();
+
+      const captureFullDesktopAndCrop = async (
+        command: string,
+        args: string[],
+      ): Promise<ExplicitCaptureResult | undefined> => {
+        try {
+          await exec(command, args, { timeoutMs });
+          foundAnyTool = true;
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException | undefined)?.code;
+          if (code !== "ENOENT") foundAnyTool = true;
+          await cleanupPartialOutput();
+          return undefined;
+        }
+        if (!existsSync(outputPath)) return undefined;
+        const full = await readFile(outputPath);
+        await cleanupPartialOutput();
+        let cropped: Buffer | undefined;
+        try {
+          const displays = await resolveDisplayLayout();
+          if (runtime.cropPng) {
+            const imageSize = parsePngDimensions(full);
+            const physicalRect =
+              imageSize && displays
+                ? mapLogicalRectToPhysicalCrop({ rect, imageSize, displays })
+                : null;
+            if (!physicalRect) return { status: "capture_failed" };
+            cropped = await runtime.cropPng(full, physicalRect, displays);
+          } else {
+            cropped = await defaultCropPng(full, rect, displays);
+          }
+          return { status: "captured", png: cropped };
+        } catch {
+          return { status: "capture_failed" };
+        } finally {
+          if (cropped !== full) full.fill(0);
+        }
+      };
+
+      const spectacleResult = await captureFullDesktopAndCrop("spectacle", [
+        "-b",
+        "-n",
+        "-f",
+        "-o",
+        outputPath,
+      ]);
+      if (spectacleResult) return spectacleResult;
+
+      const gnomeResult = await captureFullDesktopAndCrop("gnome-screenshot", ["-f", outputPath]);
+      if (gnomeResult) return gnomeResult;
+
+      return foundAnyTool ? { status: "capture_failed" } : { status: "helper_missing" };
+    };
+
+    const explicitFailureResponse = (
+      result: Exclude<ExplicitCaptureResult, { status: "captured" }>,
+    ): MacSnapshotCaptureResult =>
+      result.status === "helper_missing"
+        ? {
+            status: "unavailable",
+            reason: "helper_missing",
+            message: "Region capture requires grim, Spectacle, or gnome-screenshot on Linux.",
+          }
+        : {
+            status: "unavailable",
+            reason: "capture_failed",
+            message: "Could not capture the selected screen region.",
+          };
+
+    if (options.rect) {
+      const explicit = await captureExplicitRect(options.rect);
+      if (explicit.status !== "captured") {
+        return explicitFailureResponse(explicit);
+      }
+      png = explicit.png;
     } else {
       // First try the in-app transparent Electron overlay so we know the exact rect before capture
       // and only enforce policy against windows intersecting that rect.
@@ -1067,14 +1295,11 @@ export async function captureLinuxRegionSnapshot(options: {
         }
         capturedRect = overlaySelection;
         usedOpaqueRegionSelector = false;
-        png = await captureExplicitRect(overlaySelection);
-        if (!png) {
-          return {
-            status: "unavailable",
-            reason: "capture_failed",
-            message: "Could not capture the selected screen region.",
-          };
+        const explicit = await captureExplicitRect(overlaySelection);
+        if (explicit.status !== "captured") {
+          return explicitFailureResponse(explicit);
         }
+        png = explicit.png;
       } else {
         // Overlay selector unavailable (headless or non-Electron): fall back to external selectors.
         // Geometry-less selectors fail closed if any visible window is denied.

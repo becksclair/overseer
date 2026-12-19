@@ -11,9 +11,10 @@ export type MacSnapshotRegion = MacRegionRect;
 export const REGION_OVERLAY_COMPLETE_CHANNEL = "overseer-region-select-complete";
 export const REGION_OVERLAY_CANCEL_CHANNEL = "overseer-region-select-cancel";
 export const REGION_OVERLAY_ARG = "--overseer-region-overlay";
-export const MIN_OVERLAY_SELECTION_PX = 4;
+export const MIN_OVERLAY_SELECTION_PX = 8;
 export const DEFAULT_OVERLAY_TIMEOUT_MS = 60_000;
 export const DEFAULT_OVERLAY_SETTLE_DELAY_MS = 80;
+export const OVERLAY_BOUNDS_TOLERANCE_PX = 2;
 
 const VALID_CSP_NONCE = /^[A-Za-z0-9+/=_-]+$/;
 
@@ -23,6 +24,13 @@ export interface OverlayDisplayBounds {
   width: number;
   height: number;
 }
+
+export interface LinuxDisplayInfo {
+  bounds: OverlayDisplayBounds;
+  scaleFactor: number;
+}
+
+export type LinuxDisplayLayout = readonly LinuxDisplayInfo[];
 
 export interface OverlaySelectionInput {
   startX: number;
@@ -56,9 +64,9 @@ export interface OverlayBrowserWindowLike {
   destroy(): void;
   on(event: string, listener: (...args: unknown[]) => void): void;
   once(event: string, listener: (...args: unknown[]) => void): void;
+  getBounds?(): OverlayDisplayBounds;
   setAlwaysOnTop?(flag: boolean, level?: string): void;
   setVisibleOnAllWorkspaces?(visible: boolean): void;
-  setBounds?(bounds: OverlayDisplayBounds): void;
 }
 
 export interface LinuxRegionOverlayElectron {
@@ -79,10 +87,9 @@ export interface LinuxRegionOverlayElectron {
   };
   screen: {
     getCursorScreenPoint(): { x: number; y: number };
-    getDisplayNearestPoint(point: { x: number; y: number }): {
-      bounds: OverlayDisplayBounds;
-      scaleFactor: number;
-    };
+    getDisplayNearestPoint(point: { x: number; y: number }): LinuxDisplayInfo;
+    getAllDisplays?(): LinuxDisplayInfo[];
+    getDisplayMatching?(rect: OverlayDisplayBounds): LinuxDisplayInfo;
   };
 }
 
@@ -100,6 +107,44 @@ function clamp(value: number, min: number, max: number): number {
 
 function normalizeZero(value: number): number {
   return value === 0 ? 0 : value;
+}
+
+function isValidDisplayBounds(bounds: unknown): bounds is OverlayDisplayBounds {
+  if (!bounds || typeof bounds !== "object") return false;
+  const candidate = bounds as Record<string, unknown>;
+  return (
+    typeof candidate.x === "number" &&
+    typeof candidate.y === "number" &&
+    typeof candidate.width === "number" &&
+    typeof candidate.height === "number" &&
+    [candidate.x, candidate.y, candidate.width, candidate.height].every(Number.isFinite) &&
+    candidate.width > 0 &&
+    candidate.height > 0
+  );
+}
+
+function isValidDisplayInfo(display: unknown): display is LinuxDisplayInfo {
+  if (!display || typeof display !== "object") return false;
+  const candidate = display as Record<string, unknown>;
+  return (
+    isValidDisplayBounds(candidate.bounds) &&
+    typeof candidate.scaleFactor === "number" &&
+    Number.isFinite(candidate.scaleFactor) &&
+    candidate.scaleFactor > 0
+  );
+}
+
+function boundsMatchWithinTolerance(
+  actual: OverlayDisplayBounds,
+  expected: OverlayDisplayBounds,
+  tolerancePx = OVERLAY_BOUNDS_TOLERANCE_PX,
+): boolean {
+  return (
+    Math.abs(actual.x - expected.x) <= tolerancePx &&
+    Math.abs(actual.y - expected.y) <= tolerancePx &&
+    Math.abs(actual.width - expected.width) <= tolerancePx &&
+    Math.abs(actual.height - expected.height) <= tolerancePx
+  );
 }
 
 export function parseOverlaySelectionPayload(raw: unknown): OverlaySelectionCoordinates | null {
@@ -193,6 +238,7 @@ export function renderRegionOverlayHtml(nonce: string): string {
       overflow: hidden;
       background: transparent;
       cursor: crosshair;
+      touch-action: none;
       user-select: none;
       -webkit-user-select: none;
       font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
@@ -202,6 +248,7 @@ export function renderRegionOverlayHtml(nonce: string): string {
       inset: 0;
       background: rgba(0, 0, 0, 0.22);
       cursor: crosshair;
+      touch-action: none;
     }
     #backdrop.dragging {
       background: transparent;
@@ -272,13 +319,24 @@ export function renderRegionOverlayHtml(nonce: string): string {
       const badge = document.getElementById("badge");
       let dragging = false;
       let finished = false;
+      let activePointerId = null;
       let startX = 0;
       let startY = 0;
+
+      const releaseCapture = () => {
+        if (activePointerId !== null) {
+          try {
+            backdrop.releasePointerCapture?.(activePointerId);
+          } catch {}
+          activePointerId = null;
+        }
+      };
 
       const cancel = () => {
         if (finished) return;
         finished = true;
         dragging = false;
+        releaseCapture();
         bridge?.cancel?.();
       };
 
@@ -286,6 +344,7 @@ export function renderRegionOverlayHtml(nonce: string): string {
         if (finished) return;
         finished = true;
         dragging = false;
+        releaseCapture();
         if (Math.abs(endX - startX) < ${MIN_OVERLAY_SELECTION_PX} || Math.abs(endY - startY) < ${MIN_OVERLAY_SELECTION_PX}) {
           bridge?.cancel?.();
           return;
@@ -315,16 +374,20 @@ export function renderRegionOverlayHtml(nonce: string): string {
         badge.style.top = badgeTop + "px";
       };
 
-      window.addEventListener("mousedown", (event) => {
+      backdrop.addEventListener("pointerdown", (event) => {
         if (finished) return;
         if (event.button === 2) {
           event.preventDefault();
           cancel();
           return;
         }
-        if (event.button !== 0) return;
+        if (event.button !== 0 || dragging) return;
         event.preventDefault();
         dragging = true;
+        activePointerId = event.pointerId;
+        try {
+          backdrop.setPointerCapture(event.pointerId);
+        } catch {}
         startX = event.clientX;
         startY = event.clientY;
         backdrop.classList.add("dragging");
@@ -334,17 +397,23 @@ export function renderRegionOverlayHtml(nonce: string): string {
         updateSelection(startX, startY);
       });
 
-      window.addEventListener("mousemove", (event) => {
-        if (!dragging || finished) return;
+      backdrop.addEventListener("pointermove", (event) => {
+        if (!dragging || finished || event.pointerId !== activePointerId) return;
         updateSelection(event.clientX, event.clientY);
       });
 
-      window.addEventListener("mouseup", (event) => {
-        if (!dragging || finished) return;
+      backdrop.addEventListener("pointerup", (event) => {
+        if (!dragging || finished || event.pointerId !== activePointerId) return;
         if (event.button !== 0) return;
         event.preventDefault();
         updateSelection(event.clientX, event.clientY);
         complete(event.clientX, event.clientY);
+      });
+
+      backdrop.addEventListener("pointercancel", (event) => {
+        if (!dragging || finished || event.pointerId !== activePointerId) return;
+        event.preventDefault();
+        cancel();
       });
 
       window.addEventListener("contextmenu", (event) => {
@@ -390,6 +459,36 @@ async function loadElectronRuntime(
   }
 }
 
+export async function getElectronDisplayLayout(
+  injected?: LinuxRegionOverlayElectron,
+): Promise<LinuxDisplayLayout | undefined> {
+  const electron = await loadElectronRuntime(injected);
+  if (!electron || typeof electron.screen.getAllDisplays !== "function") {
+    return undefined;
+  }
+  let displays: unknown;
+  try {
+    displays = electron.screen.getAllDisplays();
+  } catch {
+    return undefined;
+  }
+  if (!Array.isArray(displays) || displays.length === 0) return undefined;
+  const validated: LinuxDisplayInfo[] = [];
+  for (const display of displays) {
+    if (!isValidDisplayInfo(display)) return undefined;
+    validated.push({
+      bounds: {
+        x: display.bounds.x,
+        y: display.bounds.y,
+        width: display.bounds.width,
+        height: display.bounds.height,
+      },
+      scaleFactor: display.scaleFactor,
+    });
+  }
+  return validated;
+}
+
 function resolvePreloadPath(
   options: SelectLinuxRegionOverlayOptions,
   appPath?: string,
@@ -432,20 +531,10 @@ export async function selectLinuxRegionWithOverlay(
   try {
     const cursor = electron.screen.getCursorScreenPoint();
     const display = electron.screen.getDisplayNearestPoint(cursor);
+    if (!isValidDisplayInfo(display)) return undefined;
     displayBounds = display.bounds;
     scaleFactor = display.scaleFactor;
   } catch {
-    return undefined;
-  }
-
-  if (
-    !displayBounds ||
-    ![displayBounds.x, displayBounds.y, displayBounds.width, displayBounds.height].every(
-      Number.isFinite,
-    ) ||
-    displayBounds.width <= 0 ||
-    displayBounds.height <= 0
-  ) {
     return undefined;
   }
 
@@ -462,13 +551,18 @@ export async function selectLinuxRegionWithOverlay(
       ? options.settleDelayMs
       : DEFAULT_OVERLAY_SETTLE_DELAY_MS;
   const tempDir = await mkdtemp(path.join(tmpdir(), "overseer-region-"));
-  await chmod(tempDir, 0o700);
   const htmlPath = path.join(tempDir, "overlay.html");
 
   let overlay: OverlayBrowserWindowLike | undefined;
   let shown = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onComplete:
+    | ((event: { sender: unknown; senderFrame?: unknown }, payload: unknown) => void)
+    | undefined;
+  let onCancel: ((event: { sender: unknown; senderFrame?: unknown }) => void) | undefined;
 
   try {
+    await chmod(tempDir, 0o700);
     const nonce = randomBytes(16).toString("base64");
     const html = renderRegionOverlayHtml(nonce);
     const handle = await open(
@@ -495,7 +589,8 @@ export async function selectLinuxRegionWithOverlay(
       movable: false,
       minimizable: false,
       maximizable: false,
-      fullscreenable: false,
+      fullscreen: true,
+      fullscreenable: true,
       hasShadow: false,
       skipTaskbar: true,
       alwaysOnTop: true,
@@ -520,11 +615,41 @@ export async function selectLinuxRegionWithOverlay(
     });
 
     const activeOverlay = overlay;
+    let activeDisplayBounds = displayBounds;
+    let activeScaleFactor = scaleFactor;
+
+    const reconcileOverlayDisplay = (): LinuxDisplayInfo | null => {
+      if (activeOverlay.isDestroyed() || typeof activeOverlay.getBounds !== "function") {
+        return null;
+      }
+      let mappedBounds: OverlayDisplayBounds;
+      try {
+        mappedBounds = activeOverlay.getBounds();
+      } catch {
+        return null;
+      }
+      if (!isValidDisplayBounds(mappedBounds)) return null;
+
+      let targetDisplay: LinuxDisplayInfo;
+      if (typeof electron.screen.getDisplayMatching === "function") {
+        try {
+          targetDisplay = electron.screen.getDisplayMatching(mappedBounds);
+        } catch {
+          return null;
+        }
+      } else {
+        targetDisplay = { bounds: activeDisplayBounds, scaleFactor: activeScaleFactor };
+      }
+
+      if (!isValidDisplayInfo(targetDisplay)) return null;
+      if (!boundsMatchWithinTolerance(mappedBounds, targetDisplay.bounds)) return null;
+      return targetDisplay;
+    };
+
     const isFromOverlay = (event: { sender: unknown; senderFrame?: unknown }): boolean => {
       if (activeOverlay.isDestroyed() || event.sender !== activeOverlay.webContents) return false;
       if (
         activeOverlay.webContents.mainFrame !== undefined &&
-        event.senderFrame !== undefined &&
         event.senderFrame !== activeOverlay.webContents.mainFrame
       ) {
         return false;
@@ -534,34 +659,47 @@ export async function selectLinuxRegionWithOverlay(
 
     const result = await new Promise<MacSnapshotRegion | null | undefined>((resolve) => {
       let settled = false;
-      let timer: ReturnType<typeof setTimeout> | undefined;
 
       const finish = (value: MacSnapshotRegion | null | undefined) => {
         if (settled) return;
         settled = true;
-        if (timer) clearTimeout(timer);
-        electron.ipcMain.removeListener(REGION_OVERLAY_COMPLETE_CHANNEL, onComplete);
-        electron.ipcMain.removeListener(REGION_OVERLAY_CANCEL_CHANNEL, onCancel);
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        if (onComplete) {
+          electron.ipcMain.removeListener(REGION_OVERLAY_COMPLETE_CHANNEL, onComplete);
+        }
+        if (onCancel) {
+          electron.ipcMain.removeListener(REGION_OVERLAY_CANCEL_CHANNEL, onCancel);
+        }
         resolve(value);
       };
 
-      const onComplete = (event: { sender: unknown; senderFrame?: unknown }, payload: unknown) => {
+      onComplete = (event: { sender: unknown; senderFrame?: unknown }, payload: unknown) => {
         if (!isFromOverlay(event)) return;
         const coords = parseOverlaySelectionPayload(payload);
         if (!coords) {
           finish(null);
           return;
         }
+        const verifiedDisplay = reconcileOverlayDisplay();
+        if (!verifiedDisplay) {
+          finish(undefined);
+          return;
+        }
+        activeDisplayBounds = verifiedDisplay.bounds;
+        activeScaleFactor = verifiedDisplay.scaleFactor;
         finish(
           computeOverlaySelectionRect({
             ...coords,
-            displayBounds,
-            scaleFactor,
+            displayBounds: activeDisplayBounds,
+            scaleFactor: activeScaleFactor,
           }),
         );
       };
 
-      const onCancel = (event: { sender: unknown; senderFrame?: unknown }) => {
+      onCancel = (event: { sender: unknown; senderFrame?: unknown }) => {
         if (!isFromOverlay(event)) return;
         finish(null);
       };
@@ -569,13 +707,14 @@ export async function selectLinuxRegionWithOverlay(
       const showOverlay = () => {
         if (settled || shown || activeOverlay.isDestroyed()) return;
         shown = true;
-        activeOverlay.setBounds?.({
-          x: displayBounds.x,
-          y: displayBounds.y,
-          width: displayBounds.width,
-          height: displayBounds.height,
-        });
         activeOverlay.show();
+        const verifiedDisplay = reconcileOverlayDisplay();
+        if (!verifiedDisplay) {
+          finish(undefined);
+          return;
+        }
+        activeDisplayBounds = verifiedDisplay.bounds;
+        activeScaleFactor = verifiedDisplay.scaleFactor;
         activeOverlay.focus();
       };
 
@@ -593,10 +732,13 @@ export async function selectLinuxRegionWithOverlay(
 
       timer = setTimeout(() => finish(null), timeoutMs);
 
-      void activeOverlay
-        .loadFile(htmlPath)
-        .then(showOverlay)
-        .catch(() => finish(shown ? null : undefined));
+      try {
+        void Promise.resolve(activeOverlay.loadFile(htmlPath))
+          .then(showOverlay)
+          .catch(() => finish(shown ? null : undefined));
+      } catch {
+        finish(shown ? null : undefined);
+      }
     });
 
     if (!activeOverlay.isDestroyed()) {
@@ -609,6 +751,16 @@ export async function selectLinuxRegionWithOverlay(
 
     return result;
   } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+    if (onComplete) {
+      electron.ipcMain.removeListener(REGION_OVERLAY_COMPLETE_CHANNEL, onComplete);
+    }
+    if (onCancel) {
+      electron.ipcMain.removeListener(REGION_OVERLAY_CANCEL_CHANNEL, onCancel);
+    }
     if (overlay && !overlay.isDestroyed()) {
       overlay.hide();
       overlay.destroy();

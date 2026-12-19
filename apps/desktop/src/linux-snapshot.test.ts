@@ -5,6 +5,7 @@ import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { deflateSync } from "node:zlib";
 import { stableDesktopWindowId } from "@overseer/protocol";
 import {
   captureDesktopRegionSnapshot,
@@ -15,15 +16,66 @@ import {
 import {
   captureLinuxRegionSnapshot,
   captureLinuxWindowSnapshot,
+  defaultCropPng,
+  isPrimarySelectionGpuTerminal,
   listEligibleLinuxWindows,
+  mapLogicalRectToPhysicalCrop,
   parsePngDimensions,
   readLinuxSelectedText,
+  type LinuxDisplayLayout,
 } from "./linux-snapshot.ts";
 
 const TINY_PNG = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2nGkAAAAASUVORK5CYII=",
   "base64",
 );
+
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n += 1) {
+    let c = n;
+    for (let k = 0; k < 8; k += 1) {
+      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[n] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32(buf: Buffer): number {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i += 1) {
+    c = CRC32_TABLE[(c ^ buf[i]!) & 0xff]! ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type: string, data: Buffer): Buffer {
+  const header = Buffer.alloc(8);
+  header.writeUInt32BE(data.length, 0);
+  header.write(type, 4, 4, "ascii");
+  const crcBuf = Buffer.alloc(4);
+  crcBuf.writeUInt32BE(crc32(Buffer.concat([header.subarray(4), data])), 0);
+  return Buffer.concat([header, data, crcBuf]);
+}
+
+function createTestPng(width: number, height: number): Buffer {
+  const signature = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // 8-bit depth
+  ihdr[9] = 2; // RGB
+  const stride = 1 + width * 3;
+  const raw = Buffer.alloc(stride * height);
+  const idat = deflateSync(raw);
+  return Buffer.concat([
+    signature,
+    pngChunk("IHDR", ihdr),
+    pngChunk("IDAT", idat),
+    pngChunk("IEND", Buffer.alloc(0)),
+  ]);
+}
 
 type ExecOptions = { timeoutMs: number; maxBuffer?: number };
 type ExecCall = { command: string; args: string[]; options: ExecOptions };
@@ -812,6 +864,11 @@ describe("captureLinuxRegionSnapshot", () => {
     }));
 
     const selectedRect = { x: 50, y: 60, width: 400, height: 300 };
+    const displays: LinuxDisplayLayout = [
+      { bounds: { x: 0, y: 0, width: 1920, height: 1080 }, scaleFactor: 1 },
+      { bounds: { x: 1920, y: 0, width: 1920, height: 1080 }, scaleFactor: 1 },
+    ];
+    const fullDesktopPng = createTestPng(3840, 1080);
     const execCalls: ExecCall[] = [];
     const croppedPng = Buffer.from(TINY_PNG);
     let fullBufferSeen: Buffer | undefined;
@@ -823,6 +880,7 @@ describe("captureLinuxRegionSnapshot", () => {
         env: { XDG_CURRENT_DESKTOP: "KDE" },
         resolveSocket: () => stub.socketPath,
         selectRegionRect: async () => selectedRect,
+        getDisplayLayout: async () => displays,
         execCommand: async (command, args, options) => {
           execCalls.push({ command, args, options });
           if (command === "grim") {
@@ -830,7 +888,7 @@ describe("captureLinuxRegionSnapshot", () => {
           }
           if (command === "spectacle") {
             const outputPath = args[args.length - 1]!;
-            await writeFile(outputPath, TINY_PNG, { mode: 0o600 });
+            await writeFile(outputPath, fullDesktopPng, { mode: 0o600 });
             return { stdout: "", stderr: "" };
           }
           throw new Error(`unexpected command ${command}`);
@@ -916,18 +974,22 @@ describe("captureLinuxRegionSnapshot", () => {
     mode = "post-overlap";
     listCalls = 0;
     const croppedPng = Buffer.from(TINY_PNG);
+    const fullDesktopPng = createTestPng(1920, 1080);
     const postResult = await captureLinuxRegionSnapshot({
       excludePid: 999,
       allowMessaging: true,
       runtime: {
         resolveSocket: () => stub.socketPath,
         selectRegionRect: async () => selectedRect,
+        getDisplayLayout: async () => [
+          { bounds: { x: 0, y: 0, width: 1920, height: 1080 }, scaleFactor: 1 },
+        ],
         execCommand: async (command, args) => {
           execCalls += 1;
           if (command === "grim") {
             throw Object.assign(new Error("no grim"), { code: "ENOENT" });
           }
-          await writeFile(args[args.length - 1]!, TINY_PNG, { mode: 0o600 });
+          await writeFile(args[args.length - 1]!, fullDesktopPng, { mode: 0o600 });
           return { stdout: "", stderr: "" };
         },
         cropPng: async () => croppedPng,
@@ -984,6 +1046,356 @@ describe("captureLinuxRegionSnapshot", () => {
     });
     expect(execCalls.map((c) => c.command)).toEqual(["slurp", "spectacle", "gnome-screenshot"]);
     expect(missingTools).toMatchObject({ status: "unavailable", reason: "helper_missing" });
+  });
+
+  test("falls back safely when selectRegionRect throws", async () => {
+    const dir = await makeTempDir("overseer-sky-overlay-throw-");
+    const stub = await startSkyCuaStub(dir, () => ({
+      type: "list_windows",
+      windows: [
+        linuxWindow({
+          window_id: "0x725",
+          pid: 725,
+          app_id: "org.kde.kate.desktop",
+          wm_class: "kate",
+          title: "notes.txt",
+        }),
+      ],
+    }));
+    const execCalls: ExecCall[] = [];
+    const result = await captureLinuxRegionSnapshot({
+      excludePid: 999,
+      allowMessaging: true,
+      runtime: {
+        env: { XDG_CURRENT_DESKTOP: "sway" },
+        resolveSocket: () => stub.socketPath,
+        selectRegionRect: async () => {
+          throw new Error("overlay crashed");
+        },
+        execCommand: async (command, args, options) => {
+          execCalls.push({ command, args, options });
+          if (command === "slurp") return { stdout: "10,20 100x80\n", stderr: "" };
+          if (command === "grim") {
+            await writeFile(args[2]!, TINY_PNG, { mode: 0o600 });
+            return { stdout: "", stderr: "" };
+          }
+          throw Object.assign(new Error(`${command} ENOENT`), { code: "ENOENT" });
+        },
+      },
+    });
+    expect(execCalls.map((c) => c.command)).toEqual(["slurp", "grim"]);
+    expect(result).toMatchObject({
+      status: "captured",
+      window: { bounds: { x: 10, y: 20, width: 100, height: 80 } },
+    });
+  });
+
+  test("supports GNOME explicit-rect capture via gnome-screenshot -f, cleans partial files between tools, and reports helper_missing when all explicit tools are absent", async () => {
+    const dir = await makeTempDir("overseer-sky-gnome-explicit-");
+    const stub = await startSkyCuaStub(dir, () => ({
+      type: "list_windows",
+      windows: [
+        linuxWindow({
+          window_id: "0x730",
+          pid: 730,
+          app_id: "org.kde.kate.desktop",
+          wm_class: "kate",
+          title: "notes.txt",
+          bounds: { x: -200, y: 0, width: 400, height: 200 },
+        }),
+      ],
+    }));
+
+    const displays: LinuxDisplayLayout = [
+      { bounds: { x: -200, y: 0, width: 200, height: 100 }, scaleFactor: 2 },
+      { bounds: { x: 0, y: 0, width: 200, height: 100 }, scaleFactor: 2 },
+    ];
+    const fullDesktopPng = createTestPng(800, 200);
+    const rect = { x: -180, y: 10, width: 50, height: 40 };
+
+    const execCalls: ExecCall[] = [];
+    let partialSeenBySpectacle = true;
+    let partialSeenByGnome = true;
+
+    const gnomeRes = await captureLinuxRegionSnapshot({
+      excludePid: 999,
+      rect,
+      allowMessaging: true,
+      runtime: {
+        env: { XDG_CURRENT_DESKTOP: "GNOME" },
+        resolveSocket: () => stub.socketPath,
+        getDisplayLayout: async () => displays,
+        execCommand: async (command, args, options) => {
+          execCalls.push({ command, args, options });
+          const outPath = args[args.length - 1]!;
+          if (command === "grim") {
+            // Simulate grim writing a partial file before failing on non-wlroots compositor.
+            await writeFile(outPath, Buffer.from("partial-grim"), { mode: 0o600 });
+            throw new Error("compositor doesn't support wlr-screencopy");
+          }
+          if (command === "spectacle") {
+            partialSeenBySpectacle = existsSync(outPath);
+            // Simulate spectacle failing after leaving a partial file too.
+            await writeFile(outPath, Buffer.from("partial-spectacle"), { mode: 0o600 });
+            throw Object.assign(new Error("spectacle ENOENT"), { code: "ENOENT" });
+          }
+          if (command === "gnome-screenshot") {
+            partialSeenByGnome = existsSync(outPath);
+            await writeFile(outPath, fullDesktopPng, { mode: 0o600 });
+            return { stdout: "", stderr: "" };
+          }
+          throw new Error(`unexpected command ${command}`);
+        },
+      },
+    });
+
+    expect(execCalls.map((c) => c.command)).toEqual(["grim", "spectacle", "gnome-screenshot"]);
+    expect(execCalls[2]?.args[0]).toBe("-f");
+    expect(partialSeenBySpectacle).toBe(false);
+    expect(partialSeenByGnome).toBe(false);
+    expect(gnomeRes).toMatchObject({
+      status: "captured",
+      imageWidth: 100,
+      imageHeight: 80,
+      window: { bounds: rect },
+    });
+
+    // When grim, spectacle, and gnome-screenshot all return ENOENT, return helper_missing cleanly.
+    const missingCalls: string[] = [];
+    const missingRes = await captureLinuxRegionSnapshot({
+      excludePid: 999,
+      rect,
+      allowMessaging: true,
+      runtime: {
+        resolveSocket: () => stub.socketPath,
+        execCommand: async (command) => {
+          missingCalls.push(command);
+          throw Object.assign(new Error(`${command} ENOENT`), { code: "ENOENT" });
+        },
+      },
+    });
+    expect(missingCalls).toEqual(["grim", "spectacle", "gnome-screenshot"]);
+    expect(missingRes).toMatchObject({ status: "unavailable", reason: "helper_missing" });
+  });
+
+  test("fails closed and zeroes full-desktop buffer when display layout is unavailable, mixed-DPI, or dimension-mismatched", async () => {
+    const dir = await makeTempDir("overseer-sky-crop-fail-");
+    const stub = await startSkyCuaStub(dir, () => ({
+      type: "list_windows",
+      windows: [
+        linuxWindow({
+          window_id: "0x740",
+          pid: 740,
+          app_id: "org.kde.kate.desktop",
+          wm_class: "kate",
+          title: "notes.txt",
+          bounds: { x: 0, y: 0, width: 1000, height: 800 },
+        }),
+      ],
+    }));
+
+    const fullPng = createTestPng(400, 300);
+    const rect = { x: 10, y: 10, width: 50, height: 40 };
+
+    const failureLayouts: Array<LinuxDisplayLayout | undefined> = [
+      undefined,
+      [],
+      // Mixed DPI
+      [
+        { bounds: { x: 0, y: 0, width: 200, height: 300 }, scaleFactor: 1 },
+        { bounds: { x: 200, y: 0, width: 100, height: 150 }, scaleFactor: 2 },
+      ],
+      // Dimension mismatch (expected 800x600 at 2x, actual 400x300)
+      [{ bounds: { x: 0, y: 0, width: 400, height: 300 }, scaleFactor: 2 }],
+    ];
+
+    for (const layout of failureLayouts) {
+      let cropCalls = 0;
+      const res = await captureLinuxRegionSnapshot({
+        excludePid: 999,
+        rect,
+        allowMessaging: true,
+        runtime: {
+          resolveSocket: () => stub.socketPath,
+          getDisplayLayout: async () => layout,
+          execCommand: async (command, args) => {
+            if (command === "grim") {
+              throw Object.assign(new Error("no grim"), { code: "ENOENT" });
+            }
+            if (command === "spectacle") {
+              await writeFile(args[args.length - 1]!, fullPng, { mode: 0o600 });
+              return { stdout: "", stderr: "" };
+            }
+            throw new Error(`should not fall through to ${command} after crop refusal`);
+          },
+          cropPng: async () => {
+            cropCalls += 1;
+            return TINY_PNG;
+          },
+        },
+      });
+      expect(res).toMatchObject({ status: "unavailable", reason: "capture_failed" });
+      expect(cropCalls).toBe(0);
+    }
+  });
+});
+
+describe("mapLogicalRectToPhysicalCrop and defaultCropPng", () => {
+  test("maps HiDPI (2x and 1.5x) and negative multi-monitor offsets accurately", () => {
+    // 2x HiDPI single display
+    expect(
+      mapLogicalRectToPhysicalCrop({
+        rect: { x: 100, y: 50, width: 400, height: 300 },
+        imageSize: { width: 3840, height: 2160 },
+        displays: [{ bounds: { x: 0, y: 0, width: 1920, height: 1080 }, scaleFactor: 2 }],
+      }),
+    ).toEqual({ x: 200, y: 100, width: 800, height: 600 });
+
+    // 1.5x fractional scaling with <= 2px rounding tolerance (1707 * 1.5 = 2560.5 -> 2561 vs 2560)
+    expect(
+      mapLogicalRectToPhysicalCrop({
+        rect: { x: 100, y: 60, width: 200, height: 120 },
+        imageSize: { width: 2560, height: 1440 },
+        displays: [{ bounds: { x: 0, y: 0, width: 1707, height: 960 }, scaleFactor: 1.5 }],
+      }),
+    ).toEqual({ x: 150, y: 90, width: 300, height: 180 });
+
+    // Negative multi-monitor offset at 2x DPI (left monitor x=-1920, primary x=0)
+    const dual2x: LinuxDisplayLayout = [
+      { bounds: { x: -1920, y: 0, width: 1920, height: 1080 }, scaleFactor: 2 },
+      { bounds: { x: 0, y: 0, width: 1920, height: 1080 }, scaleFactor: 2 },
+    ];
+    expect(
+      mapLogicalRectToPhysicalCrop({
+        rect: { x: -1820, y: 100, width: 200, height: 150 },
+        imageSize: { width: 7680, height: 2160 },
+        displays: dual2x,
+      }),
+    ).toEqual({ x: 200, y: 200, width: 400, height: 300 });
+    expect(
+      mapLogicalRectToPhysicalCrop({
+        rect: { x: 100, y: 100, width: 200, height: 150 },
+        imageSize: { width: 7680, height: 2160 },
+        displays: dual2x,
+      }),
+    ).toEqual({ x: 4040, y: 200, width: 400, height: 300 });
+  });
+
+  test("refuses mixed-DPI, dimension-mismatch, missing displays, and out-of-bounds rects fail-closed", () => {
+    // Mixed DPI
+    expect(
+      mapLogicalRectToPhysicalCrop({
+        rect: { x: 10, y: 10, width: 100, height: 100 },
+        imageSize: { width: 5760, height: 2160 },
+        displays: [
+          { bounds: { x: 0, y: 0, width: 1920, height: 1080 }, scaleFactor: 1 },
+          { bounds: { x: 1920, y: 0, width: 1920, height: 1080 }, scaleFactor: 2 },
+        ],
+      }),
+    ).toBeNull();
+
+    // Dimension mismatch (e.g. single-output capture on dual-monitor desktop or diff > 2px)
+    expect(
+      mapLogicalRectToPhysicalCrop({
+        rect: { x: 10, y: 10, width: 100, height: 100 },
+        imageSize: { width: 1920, height: 1080 },
+        displays: [
+          { bounds: { x: -1920, y: 0, width: 1920, height: 1080 }, scaleFactor: 1 },
+          { bounds: { x: 0, y: 0, width: 1920, height: 1080 }, scaleFactor: 1 },
+        ],
+      }),
+    ).toBeNull();
+    expect(
+      mapLogicalRectToPhysicalCrop({
+        rect: { x: 10, y: 10, width: 100, height: 100 },
+        imageSize: { width: 1923, height: 1080 },
+        displays: [{ bounds: { x: 0, y: 0, width: 1920, height: 1080 }, scaleFactor: 1 }],
+      }),
+    ).toBeNull();
+
+    // Out-of-bounds rects must be rejected (never silently clamped to 0)
+    const single1x: LinuxDisplayLayout = [
+      { bounds: { x: 0, y: 0, width: 1920, height: 1080 }, scaleFactor: 1 },
+    ];
+    expect(
+      mapLogicalRectToPhysicalCrop({
+        rect: { x: -10, y: 10, width: 100, height: 100 },
+        imageSize: { width: 1920, height: 1080 },
+        displays: single1x,
+      }),
+    ).toBeNull();
+    expect(
+      mapLogicalRectToPhysicalCrop({
+        rect: { x: 1850, y: 10, width: 100, height: 100 },
+        imageSize: { width: 1920, height: 1080 },
+        displays: single1x,
+      }),
+    ).toBeNull();
+    expect(
+      mapLogicalRectToPhysicalCrop({
+        rect: { x: 10, y: 1000, width: 100, height: 100 },
+        imageSize: { width: 1920, height: 1080 },
+        displays: single1x,
+      }),
+    ).toBeNull();
+
+    // Empty or invalid displays
+    expect(
+      mapLogicalRectToPhysicalCrop({
+        rect: { x: 10, y: 10, width: 100, height: 100 },
+        imageSize: { width: 1920, height: 1080 },
+        displays: [],
+      }),
+    ).toBeNull();
+    expect(
+      mapLogicalRectToPhysicalCrop({
+        rect: { x: 10, y: 10, width: 100, height: 100 },
+        imageSize: { width: 1920, height: 1080 },
+        displays: [{ bounds: { x: 0, y: 0, width: 1920, height: 1080 }, scaleFactor: 0 }],
+      }),
+    ).toBeNull();
+  });
+
+  test("defaultCropPng crops real PNGs with HiDPI (2x, 1.5x) and negative offsets and rejects invalid mappings", async () => {
+    // 2x HiDPI crop
+    const png2x = createTestPng(400, 300);
+    const cropped2x = await defaultCropPng(png2x, { x: 20, y: 10, width: 50, height: 40 }, [
+      { bounds: { x: 0, y: 0, width: 200, height: 150 }, scaleFactor: 2 },
+    ]);
+    expect(parsePngDimensions(cropped2x)).toEqual({ width: 100, height: 80 });
+
+    // 1.5x HiDPI crop
+    const png15x = createTestPng(300, 150);
+    const cropped15x = await defaultCropPng(png15x, { x: 10, y: 20, width: 40, height: 30 }, [
+      { bounds: { x: 0, y: 0, width: 200, height: 100 }, scaleFactor: 1.5 },
+    ]);
+    expect(parsePngDimensions(cropped15x)).toEqual({ width: 60, height: 45 });
+
+    // Negative offset multi-monitor crop at 2x
+    const pngDualNeg = createTestPng(800, 200);
+    const croppedNeg = await defaultCropPng(pngDualNeg, { x: -180, y: 10, width: 50, height: 40 }, [
+      { bounds: { x: -200, y: 0, width: 200, height: 100 }, scaleFactor: 2 },
+      { bounds: { x: 0, y: 0, width: 200, height: 100 }, scaleFactor: 2 },
+    ]);
+    expect(parsePngDimensions(croppedNeg)).toEqual({ width: 100, height: 80 });
+
+    // Missing display layout -> fail closed
+    await expect(
+      defaultCropPng(png2x, { x: 10, y: 10, width: 50, height: 40 }, undefined),
+    ).rejects.toThrow();
+    // Mixed DPI -> fail closed
+    await expect(
+      defaultCropPng(pngDualNeg, { x: 10, y: 10, width: 50, height: 40 }, [
+        { bounds: { x: 0, y: 0, width: 200, height: 100 }, scaleFactor: 1 },
+        { bounds: { x: 200, y: 0, width: 200, height: 100 }, scaleFactor: 2 },
+      ]),
+    ).rejects.toThrow();
+    // Out-of-bounds -> fail closed
+    await expect(
+      defaultCropPng(png2x, { x: -10, y: 10, width: 50, height: 40 }, [
+        { bounds: { x: 0, y: 0, width: 200, height: 150 }, scaleFactor: 2 },
+      ]),
+    ).rejects.toThrow();
   });
 });
 
@@ -1725,7 +2137,7 @@ describe("readLinuxSelectedText", () => {
     expect(waylandCalls).toEqual([
       {
         command: "wl-paste",
-        args: ["--primary", "--no-newline"],
+        args: ["--primary", "--no-newline", "--type", "text"],
         options: { timeoutMs: 1_500, maxBuffer: 64 * 1024 },
       },
     ]);
@@ -1750,7 +2162,7 @@ describe("readLinuxSelectedText", () => {
     expect(x11Calls).toEqual([
       {
         command: "xclip",
-        args: ["-o", "-selection", "primary"],
+        args: ["-o", "-selection", "primary", "-t", "UTF8_STRING"],
         options: { timeoutMs: 1_500, maxBuffer: 64 * 1024 },
       },
     ]);
@@ -1760,6 +2172,116 @@ describe("readLinuxSelectedText", () => {
       appName: "kitty",
       windowTitle: "logs",
     });
+  });
+
+  test("normalizes .desktop suffixes in isPrimarySelectionGpuTerminal, enforces exact env==='1', respects explicit false override, and handles wl-paste/xclip errors safely", async () => {
+    expect(isPrimarySelectionGpuTerminal({ bundleId: "kitty.desktop" })).toBe(true);
+    expect(isPrimarySelectionGpuTerminal({ bundleId: "KITTY.DESKTOP" })).toBe(true);
+    expect(isPrimarySelectionGpuTerminal({ bundleId: "com.mitchellh.ghostty.desktop" })).toBe(true);
+    expect(isPrimarySelectionGpuTerminal({ bundleId: "org.wezfurlong.wezterm.desktop" })).toBe(
+      true,
+    );
+    expect(isPrimarySelectionGpuTerminal({ bundleId: "codeberg.dnkl.foot.desktop" })).toBe(true);
+    expect(isPrimarySelectionGpuTerminal({ bundleId: "google-chrome.desktop" })).toBe(false);
+    expect(isPrimarySelectionGpuTerminal({ bundleId: "org.kde.kate.desktop" })).toBe(false);
+    expect(isPrimarySelectionGpuTerminal({ bundleId: "" })).toBe(false);
+
+    const dir = await makeTempDir("overseer-sky-primary-edge-");
+    const kitty = linuxWindow({
+      window_id: "kwin:{kitty-edge}",
+      pid: 816,
+      app_id: "kitty.desktop",
+      wm_class: "kitty",
+      title: "shell",
+      focused: true,
+    });
+    const stub = await startSkyCuaStub(dir, (request) => {
+      if (request.type === "focused_window") return focusedResponse(kitty);
+      if (request.type === "get_app_state") {
+        return {
+          type: "get_app_state",
+          snapshot: {
+            focused_app: {
+              pid: 816,
+              app_id: "kitty.desktop",
+              name: "kitty",
+              window_handle: kitty.window_id,
+            },
+            elements: [],
+          },
+        };
+      }
+      return { type: "unexpected" };
+    });
+
+    // Non-"1" truthy env values ("true", "yes") must NOT enable primary-selection fallback.
+    for (const envVal of ["true", "yes", "TRUE", "on"]) {
+      let primaryReads = 0;
+      const res = await readLinuxSelectedText({
+        excludePid: 999,
+        runtime: {
+          env: { WAYLAND_DISPLAY: "wayland-0", OVERSEER_LINUX_PRIMARY_SELECTION_FALLBACK: envVal },
+          resolveSocket: () => stub.socketPath,
+          readPrimarySelection: async () => {
+            primaryReads += 1;
+            return "should not be read";
+          },
+        },
+      });
+      expect(res).toMatchObject({ status: "unavailable", reason: "no_selection" });
+      expect(primaryReads).toBe(0);
+    }
+
+    // Explicit allowPrimarySelectionFallback: false overrides OVERSEER_LINUX_PRIMARY_SELECTION_FALLBACK="1".
+    let overrideReads = 0;
+    const overrideRes = await readLinuxSelectedText({
+      excludePid: 999,
+      allowPrimarySelectionFallback: false,
+      runtime: {
+        env: { WAYLAND_DISPLAY: "wayland-0", OVERSEER_LINUX_PRIMARY_SELECTION_FALLBACK: "1" },
+        resolveSocket: () => stub.socketPath,
+        readPrimarySelection: async () => {
+          overrideReads += 1;
+          return "should not be read";
+        },
+      },
+    });
+    expect(overrideRes).toMatchObject({ status: "unavailable", reason: "no_selection" });
+    expect(overrideReads).toBe(0);
+
+    // Non-zero exit and maxBuffer overflow from wl-paste / xclip return clean no_selection.
+    for (const [env, err] of [
+      [
+        { WAYLAND_DISPLAY: "wayland-0" },
+        Object.assign(new Error("wl-paste exited 1: Nothing is copied"), { code: 1 }),
+      ],
+      [
+        { WAYLAND_DISPLAY: "wayland-0" },
+        Object.assign(new Error("stdout maxBuffer length exceeded"), {
+          code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER",
+        }),
+      ],
+      [{ DISPLAY: ":0" }, Object.assign(new Error("xclip exited 1"), { code: 1 })],
+      [
+        { DISPLAY: ":0" },
+        Object.assign(new Error("stdout maxBuffer length exceeded"), {
+          code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER",
+        }),
+      ],
+    ] as const) {
+      const errRes = await readLinuxSelectedText({
+        excludePid: 999,
+        allowPrimarySelectionFallback: true,
+        runtime: {
+          env,
+          resolveSocket: () => stub.socketPath,
+          execCommand: async () => {
+            throw err;
+          },
+        },
+      });
+      expect(errRes).toMatchObject({ status: "unavailable", reason: "no_selection" });
+    }
   });
 
   test("refuses primary-selection fallback for browsers, password managers, non-terminal apps, protected AT-SPI fields, and focus/title changes", async () => {
