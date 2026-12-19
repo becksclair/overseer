@@ -200,4 +200,62 @@ public final class PhoneLineWebRtcPrewarmTest {
         assertFalse("recordCalls invariant must always be false", payload.getBoolean("recordCalls"));
         assertNull(payload.opt("audioData"));
     }
+
+    @Test
+    public void offerActivationHandoffTransitionsMediaGateBeforePublishingActivationUnderConcurrency()
+            throws Exception {
+        for (int i = 0; i < 400; i++) {
+            Object stateLock = new Object();
+            var gate = new PhoneLineNativeWebRtcSession.MediaGate();
+            gate.beginPrewarm(10_000L);
+            var handoff = new PhoneLineNativeWebRtcSession.OfferActivationHandoff(stateLock, gate);
+            var closed = new java.util.concurrent.atomic.AtomicBoolean(false);
+            var startLatch = new java.util.concurrent.CountDownLatch(1);
+            var submittedCount = new java.util.concurrent.atomic.AtomicInteger(0);
+            var strandedCount = new java.util.concurrent.atomic.AtomicInteger(0);
+
+            Thread offerThread = new Thread(() -> {
+                try {
+                    startLatch.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+                if (handoff.onLocalOfferReady("v=0\r\ns=offer\r\n", 10_150L, closed)) {
+                    if (gate.markOpenAiCallSubmitted()) {
+                        submittedCount.incrementAndGet();
+                    } else {
+                        strandedCount.incrementAndGet();
+                    }
+                }
+            });
+
+            Thread activeThread = new Thread(() -> {
+                try {
+                    startLatch.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+                String offer = handoff.onCellularActive(10_200L, closed);
+                if (offer != null) {
+                    if (gate.markOpenAiCallSubmitted()) {
+                        submittedCount.incrementAndGet();
+                    } else {
+                        strandedCount.incrementAndGet();
+                    }
+                }
+            });
+
+            offerThread.start();
+            activeThread.start();
+            startLatch.countDown();
+            offerThread.join(2_000L);
+            activeThread.join(2_000L);
+
+            assertEquals("Iteration " + i + " must never strand OpenAI call submission", 0, strandedCount.get());
+            assertEquals("Iteration " + i + " must submit OpenAI call exactly once", 1, submittedCount.get());
+            assertTrue("Iteration " + i + " must mark openAiCallSubmitted=true", gate.openAiCallSubmitted());
+        }
+    }
 }

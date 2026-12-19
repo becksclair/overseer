@@ -362,6 +362,81 @@ final class PhoneLineNativeWebRtcSession {
     }
 
     /**
+     * Thread-safe handoff coordinating local prewarmed SDP offer completion with cellular
+     * {@code ACTIVE} activation under a single lock so {@link MediaGate#onCellularActiveRequested}
+     * ALWAYS happens-before {@code mediaActivationRequested = true} and {@code markOpenAiCallSubmitted()}
+     * can never observe a stale pre-active phase and silently strand the call.
+     */
+    static final class OfferActivationHandoff {
+        private final Object lock;
+        private final MediaGate mediaGate;
+        private boolean localOfferReady;
+        private boolean openAiSubmitStarted;
+        private boolean mediaActivationRequested;
+        private long activeRequestedAtMs = -1L;
+        private String prewarmedOfferSdp;
+
+        OfferActivationHandoff(Object lock, MediaGate mediaGate) {
+            this.lock = lock;
+            this.mediaGate = mediaGate;
+        }
+
+        boolean wasNeverActivated() {
+            synchronized (lock) {
+                return !mediaActivationRequested;
+            }
+        }
+
+        long activeRequestedAtMs() {
+            synchronized (lock) {
+                return activeRequestedAtMs;
+            }
+        }
+
+        boolean isMediaActivationRequested() {
+            synchronized (lock) {
+                return mediaActivationRequested;
+            }
+        }
+
+        /** Records local SDP offer completion; returns {@code true} iff this caller should submit now. */
+        boolean onLocalOfferReady(String offerSdp, long readyAtMs, AtomicBoolean closed) {
+            mediaGate.markSignalingReady(readyAtMs);
+            synchronized (lock) {
+                if (closed.get()) return false;
+                this.prewarmedOfferSdp = offerSdp;
+                this.localOfferReady = true;
+                if (this.mediaActivationRequested && !this.openAiSubmitStarted) {
+                    this.openAiSubmitStarted = true;
+                    return true;
+                }
+                return false;
+            }
+        }
+
+        /**
+         * Marks cellular ACTIVE strictly inside {@code lock} BEFORE publishing
+         * {@code mediaActivationRequested = true}; returns the prewarmed SDP offer iff this
+         * caller should submit {@code POST /v1/openai/calls} immediately.
+         */
+        String onCellularActive(long nowMs, AtomicBoolean closed) {
+            synchronized (lock) {
+                if (closed.get()) return null;
+                mediaGate.onCellularActiveRequested(nowMs);
+                if (!mediaActivationRequested) {
+                    mediaActivationRequested = true;
+                    activeRequestedAtMs = nowMs;
+                }
+                if (localOfferReady && !openAiSubmitStarted && prewarmedOfferSdp != null) {
+                    openAiSubmitStarted = true;
+                    return prewarmedOfferSdp;
+                }
+                return null;
+            }
+        }
+    }
+
+    /**
      * Builds the strict wire payload for {@code POST /v1/openai/calls} with hard-coded
      * {@code sessionChannel: "phone_call"} and {@code recordCalls: false}.
      */
@@ -505,16 +580,12 @@ final class PhoneLineNativeWebRtcSession {
     private final CountDownLatch audioTeardownDone = new CountDownLatch(1);
     private final TxFrameGate txGate = new TxFrameGate(TX_QUEUE_CAPACITY);
     private final MediaGate mediaGate = new MediaGate();
+    private final OfferActivationHandoff offerHandoff = new OfferActivationHandoff(stateLock, mediaGate);
     private final PhoneLineDuplexMonitor duplexMonitor;
 
-    private volatile boolean localOfferReady;
-    private volatile boolean openAiSubmitStarted;
-    private volatile boolean mediaActivationRequested;
     private volatile boolean duplexPipesStarted;
-    private volatile long activeRequestedAtMs = -1L;
 
     private volatile SecureCredentialPlugin.DeviceConfig prewarmedConfig;
-    private volatile String prewarmedOfferSdp;
     private volatile NativePhoneRtcPeer prewarmedPeer;
 
     private volatile double outputGainDb = 0.0;
@@ -643,7 +714,7 @@ final class PhoneLineNativeWebRtcSession {
 
     /** True while this session has never had cellular ACTIVE activation requested or pipes started. */
     boolean wasNeverActivated() {
-        return !mediaActivationRequested && !duplexPipesStarted;
+        return offerHandoff.wasNeverActivated() && !duplexPipesStarted;
     }
 
     boolean isPrewarmedOnly() {
@@ -655,11 +726,7 @@ final class PhoneLineNativeWebRtcSession {
      */
     void start() {
         long now = System.currentTimeMillis();
-        synchronized (stateLock) {
-            mediaActivationRequested = true;
-            activeRequestedAtMs = now;
-        }
-        mediaGate.onCellularActiveRequested(now);
+        offerHandoff.onCellularActive(now, closed);
         duplexMonitor.markCellularActive(now);
         if (closed.get() || workerExecutor.isShutdown()) return;
         try {
@@ -690,8 +757,9 @@ final class PhoneLineNativeWebRtcSession {
 
     /**
      * Promotes a locally prewarmed session strictly when cellular call state transitions to
-     * {@code ACTIVE}: submits the already-gathered SDP offer to {@code POST /v1/openai/calls},
-     * attaches cellular TX/RX pipes, applies the remote answer, and opens the media gate.
+     * {@code ACTIVE}: transitions {@link MediaGate} BEFORE publishing activation so concurrent
+     * offer completion never observes a pre-active gate, then submits the already-gathered SDP
+     * offer to {@code POST /v1/openai/calls}.
      */
     void activateMedia() {
         long now = System.currentTimeMillis();
@@ -700,26 +768,18 @@ final class PhoneLineNativeWebRtcSession {
         int epoch = -1;
         String offerSdp = null;
         NativePhoneRtcPeer peer = null;
-        boolean submitNow = false;
         synchronized (stateLock) {
             if (closed.get()) return;
-            if (!mediaActivationRequested) {
-                mediaActivationRequested = true;
-                activeRequestedAtMs = now;
-            }
-            if (localOfferReady && !openAiSubmitStarted && prewarmedOfferSdp != null && prewarmedPeer != null) {
-                openAiSubmitStarted = true;
-                submitNow = true;
+            duplexMonitor.markCellularActive(now);
+            offerSdp = offerHandoff.onCellularActive(now, closed);
+            if (offerSdp != null && prewarmedPeer != null) {
                 cfg = prewarmedConfig;
                 sid = sessionId;
                 epoch = connectionEpoch;
-                offerSdp = prewarmedOfferSdp;
                 peer = prewarmedPeer;
             }
         }
-        mediaGate.onCellularActiveRequested(now);
-        duplexMonitor.markCellularActive(now);
-        if (submitNow && !workerExecutor.isShutdown()) {
+        if (offerSdp != null && peer != null && !workerExecutor.isShutdown()) {
             final SecureCredentialPlugin.DeviceConfig finalCfg = cfg;
             final String finalSid = sid;
             final int finalEpoch = epoch;
@@ -1326,19 +1386,13 @@ final class PhoneLineNativeWebRtcSession {
             peer.startOffer(offerSdp -> {
                 if (closed.get() || workerExecutor.isShutdown()) return;
                 long readyAtMs = System.currentTimeMillis();
-                mediaGate.markSignalingReady(readyAtMs);
                 duplexMonitor.markPrewarmReady(readyAtMs);
                 boolean submitNow;
                 synchronized (stateLock) {
                     if (closed.get()) return;
                     this.prewarmedConfig = config;
-                    this.prewarmedOfferSdp = offerSdp;
                     this.prewarmedPeer = peer;
-                    this.localOfferReady = true;
-                    submitNow = this.mediaActivationRequested && !this.openAiSubmitStarted;
-                    if (submitNow) {
-                        this.openAiSubmitStarted = true;
-                    }
+                    submitNow = offerHandoff.onLocalOfferReady(offerSdp, readyAtMs, closed);
                 }
                 if (!submitNow) {
                     // S1: Stay strictly prewarmed locally without calling POST /v1/openai/calls until ACTIVE!
@@ -1363,7 +1417,7 @@ final class PhoneLineNativeWebRtcSession {
         String offerSdp,
         NativePhoneRtcPeer peer
     ) {
-        if (closed.get() || !mediaActivationRequested) return;
+        if (closed.get() || !offerHandoff.isMediaActivationRequested()) return;
         try {
             if (!mediaGate.markOpenAiCallSubmitted()) {
                 return;
@@ -1417,7 +1471,7 @@ final class PhoneLineNativeWebRtcSession {
 
     private void attachDuplexPipesAndOpenGate(NativePhoneRtcPeer peer, String answerSdp) {
         synchronized (stateLock) {
-            if (closed.get() || !mediaActivationRequested || duplexPipesStarted) {
+            if (closed.get() || !offerHandoff.isMediaActivationRequested() || duplexPipesStarted) {
                 return;
             }
             duplexPipesStarted = true;
@@ -1433,7 +1487,8 @@ final class PhoneLineNativeWebRtcSession {
             }
 
             long openedAtMs = System.currentTimeMillis();
-            long activeAnchor = activeRequestedAtMs > 0L ? activeRequestedAtMs : openedAtMs;
+            long requestedAt = offerHandoff.activeRequestedAtMs();
+            long activeAnchor = requestedAt > 0L ? requestedAt : openedAtMs;
             mediaGate.openMediaOnActive(activeAnchor, openedAtMs);
             mediaGate.markTelephonyAudioOpened();
             duplexMonitor.markMediaGateOpened(openedAtMs);

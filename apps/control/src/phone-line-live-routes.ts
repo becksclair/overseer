@@ -133,6 +133,7 @@ export async function handlePhoneLineLiveHttpRequest(input: {
   url: URL;
   request: Request;
   endpoint?: PhoneLineLiveEndpoint;
+  onVocalisHealthUpdated?: (health: VocalisHealthSummary) => void;
   readBody?: (request: Request, maxBytes: number) => Promise<string>;
 }): Promise<Response | null> {
   const { pathname } = input.url;
@@ -185,6 +186,7 @@ export async function handlePhoneLineLiveHttpRequest(input: {
       );
     }
     input.endpoint.updateVocalisHealth?.(parsed.data);
+    input.onVocalisHealthUpdated?.(parsed.data);
     return json({ ok: true, vocalis: parsed.data }, 200);
   }
 
@@ -624,6 +626,7 @@ export type RuntimePhoneLineLiveDeps = {
     sessionId: string,
     reason: string,
   ) => Promise<{ ok: boolean; takenOver?: boolean; reason?: string }>;
+  onVocalisHealthUpdated?: (health: VocalisHealthSummary) => void;
   now?: () => Date;
 };
 
@@ -641,6 +644,7 @@ export function createRuntimePhoneLineLiveEndpoint(
   return {
     updateVocalisHealth(health: VocalisHealthSummary) {
       vocalisHealth = { ...health };
+      deps.onVocalisHealthUpdated?.({ ...health });
     },
 
     getActiveCall(): ActivePhoneCallSnapshot {

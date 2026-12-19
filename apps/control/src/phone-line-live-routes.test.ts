@@ -1870,4 +1870,139 @@ describe("enrolled Android phone-line device phone_call sessions", () => {
     });
     expect(takeOvers).toHaveLength(beforeDeviceCount + 1);
   });
+
+  test("POST /v1/phone-line/bridge-health forwards vocalis_health SSE and vocalisGatewayHealthy in settings_updated to Android subscribers", async () => {
+    const bridge = new PhoneLineControlBridge({
+      authorizedDeviceId: "dev-redmi",
+      keepaliveIntervalMs: 0,
+      getLiveSettings: () => ({
+        revision: 12,
+        answerRingDelay: 2,
+        audioBackend: "vocalis",
+      }),
+    });
+    const phoneLineLive = createRuntimePhoneLineLiveEndpoint({
+      getActiveRecord: () => undefined,
+      getAuthState: () => undefined,
+      getPersona: () => undefined,
+      getPhoneLineSettings: () => ({
+        martaSurname: "Serrano",
+        kateSurname: "Vance",
+        audioBackend: "vocalis",
+      }),
+      readSessionEvents: () => [],
+      deliverWhisper: () => false,
+      hangupCall: async () => ({ ok: false }),
+    });
+
+    const service = createControlService({
+      port: 0,
+      authenticate: (request) => {
+        const auth = request.headers.get("authorization");
+        if (auth === "Bearer admin-token") return { kind: "admin" };
+        if (auth === "Bearer redmi-cred") return { kind: "device", deviceId: "dev-redmi" };
+        return false;
+      },
+      phoneLineControl: bridge,
+      phoneLineLive,
+    });
+    closers.push(async () => {
+      await service.close();
+      bridge.close();
+    });
+
+    const base = `http://127.0.0.1:${service.port}`;
+    const abort = new AbortController();
+    const sseResponse = await fetch(`${base}/v1/phone-line/commands/stream`, {
+      headers: { Authorization: "Bearer redmi-cred" },
+      signal: abort.signal,
+    });
+    expect(sseResponse.status).toBe(200);
+    const reader = sseResponse.body!.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+
+    const nextSseEvent = async (): Promise<{ event: string; data: unknown }> => {
+      for (;;) {
+        const sep = buffer.indexOf("\n\n");
+        if (sep !== -1) {
+          const raw = buffer.slice(0, sep);
+          buffer = buffer.slice(sep + 2);
+          let event = "";
+          let data: unknown;
+          for (const line of raw.split("\n")) {
+            if (line.startsWith("event: ")) event = line.slice("event: ".length);
+            else if (line.startsWith("data: ")) data = JSON.parse(line.slice("data: ".length));
+          }
+          return { event, data };
+        }
+        const { done, value } = await reader.read();
+        if (done) throw new Error("SSE stream closed early");
+        buffer += decoder.decode(value, { stream: true });
+      }
+    };
+
+    try {
+      expect((await nextSseEvent()).event).toBe("connected");
+      const initialSettings = await nextSseEvent();
+      expect(initialSettings.event).toBe("settings_updated");
+      expect(initialSettings.data).toMatchObject({
+        audioBackend: "auto",
+        vocalisGatewayHealthy: false,
+      });
+
+      // Production HTTP POST /v1/phone-line/bridge-health -> Android SSE immediately receives vocalis_health!
+      const healthyRes = await fetch(`${base}/v1/phone-line/bridge-health`, {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer admin-token",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ status: "connected", usbAudioState: "idle" }),
+      });
+      expect(healthyRes.status).toBe(200);
+
+      const vocalisHealthyEvent = await nextSseEvent();
+      expect(vocalisHealthyEvent.event).toBe("vocalis_health");
+      expect(vocalisHealthyEvent.data).toMatchObject({
+        status: "connected",
+        healthy: true,
+      });
+
+      // Subsequent settings_updated carries vocalisGatewayHealthy: true.
+      bridge.notifySettingsUpdated({
+        revision: 13,
+        answerRingDelay: 2,
+        audioBackend: "auto",
+      });
+      const updatedSettings = await nextSseEvent();
+      expect(updatedSettings.event).toBe("settings_updated");
+      expect(updatedSettings.data).toMatchObject({
+        revision: 13,
+        audioBackend: "auto",
+        vocalisGatewayHealthy: true,
+      });
+
+      // Disconnected bridge-health POST flips vocalis_health back to healthy: false.
+      const unhealthyRes = await fetch(`${base}/v1/phone-line/bridge-health`, {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer admin-token",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ status: "disconnected", lastError: "usb unplug" }),
+      });
+      expect(unhealthyRes.status).toBe(200);
+
+      const vocalisDownEvent = await nextSseEvent();
+      expect(vocalisDownEvent.event).toBe("vocalis_health");
+      expect(vocalisDownEvent.data).toMatchObject({
+        status: "disconnected",
+        healthy: false,
+      });
+    } finally {
+      abort.abort();
+      await reader.cancel().catch(() => undefined);
+    }
+  });
 });
