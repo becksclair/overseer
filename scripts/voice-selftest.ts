@@ -23,7 +23,9 @@
  *   --partner <scene.md>   instead of scripted lines, a second GPT-Live session plays the other
  *                          side of the call, briefed by the scene file, and talks with her at
  *                          natural speed until --partner-s seconds have passed (default 180)
- *   --partner-voice <v>    the partner's gpt-live voice (default willow, or Dani for es-ES)
+ *   --partner-voice <v>    the partner's gpt-live voice (default willow, or Dani for es-ES;
+ *                          "female" selects willow for en or Elena for es-ES; also accepts
+ *                          "dani-madrid", "elena-madrid", or any built-in / voice_* ID)
  *   --partner-name <name>  the partner's name in the scene (default: none given)
  *   --partner-lang <locale> partner framing language: en or es-ES (default: the persona's)
  *   --partner-audio-profile <profile> phone/ambient audio impairment for the partner's voice:
@@ -94,6 +96,30 @@ export const DEFAULT_PARTNER_VOICES: Readonly<Record<VoiceLocale, string>> = def
   en: "willow",
   "es-ES": "voice_6b2495426be88191a1cf6dbaf784c283",
 });
+
+/** Dedicated female partner voices per locale (for Bex or other female counterparts). */
+export const FEMALE_PARTNER_VOICES: Readonly<Record<VoiceLocale, string>> = defineLocaleCatalog({
+  en: "willow",
+  "es-ES": "voice_6b267cbb89148191be1c6856d634b638",
+});
+
+const PARTNER_VOICE_ALIASES: Readonly<Record<string, string>> = {
+  "dani-madrid": DEFAULT_PARTNER_VOICES["es-ES"],
+  "elena-madrid": FEMALE_PARTNER_VOICES["es-ES"],
+};
+
+/**
+ * Resolves `--partner-voice` for a given locale: omitted -> locale default (`willow` / Dani),
+ * `"female"` -> locale female partner voice (`willow` / Elena `elena-madrid`), named custom
+ * Prompt-to-Voice aliases (`dani-madrid`, `elena-madrid`) -> their `voice_*` IDs, and any other
+ * built-in or `voice_*` ID passes through unchanged.
+ */
+export function resolvePartnerVoice(voice: string | undefined, locale: VoiceLocale): string {
+  const trimmed = voice?.trim();
+  if (!trimmed) return DEFAULT_PARTNER_VOICES[locale];
+  if (trimmed === "female") return FEMALE_PARTNER_VOICES[locale];
+  return PARTNER_VOICE_ALIASES[trimmed] ?? trimmed;
+}
 
 type TimelineEntry = { label: string; text: string; kind: string };
 type Snapshot = {
@@ -1661,17 +1687,19 @@ const PARTNER_FRAMING = defineLocaleCatalog({
 
 /** The GPT-Live session payload for a partner playing the other side of the call. */
 export function partnerSessionPayload(partner: PartnerSessionInput) {
-  const framing = forLocale(PARTNER_FRAMING, resolveVoiceLocale(partner.language));
+  const locale = resolveVoiceLocale(partner.language);
+  const framing = forLocale(PARTNER_FRAMING, locale);
   const brief = partner.brief.trim();
   const scene = partner.name ? framing.named(partner.name, brief) : brief;
   const assistantName = partner.assistantName?.trim() || "Kate";
+  const resolvedVoice = resolvePartnerVoice(partner.voice, locale);
   return {
     session: {
       model: "gpt-live-1.1",
       // Only the main call is recorded. It already has both voices.
       store: false,
       instructions: framing.instructions(scene, assistantName),
-      audio: { output: { voice: formatOpenAiLiveVoice(partner.voice) } },
+      audio: { output: { voice: formatOpenAiLiveVoice(resolvedVoice) } },
       input: [
         {
           type: "message",
@@ -1928,7 +1956,7 @@ export async function placeCall(
     const partnerConfig = selected.partner
       ? {
           ...selected.partner,
-          voice: selected.partner.voice ?? DEFAULT_PARTNER_VOICES[partnerLocale],
+          voice: resolvePartnerVoice(selected.partner.voice, partnerLocale),
           language: partnerLocale,
           assistantName,
         }

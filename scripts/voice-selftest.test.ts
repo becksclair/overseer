@@ -26,6 +26,7 @@ import {
   concatStereoWavs,
   countExpectedRecordingSegments,
   DEFAULT_PARTNER_VOICES,
+  FEMALE_PARTNER_VOICES,
   fromLocalDriver,
   mixToMono,
   PARTNER_AUDIO_PROFILES,
@@ -36,6 +37,7 @@ import {
   redactSecretFromReport,
   resolveOutboundBrief,
   resolvePartnerAudioConfig,
+  resolvePartnerVoice,
   sortRecordingSegmentPaths,
   trimPauses,
   type PartnerAudioProfile,
@@ -258,6 +260,36 @@ test("keeps the English partner framing and plain voice for Kate", () => {
 test("defaults Spanish partner voice to Dani and English to willow", () => {
   expect(DEFAULT_PARTNER_VOICES.en).toBe("willow");
   expect(DEFAULT_PARTNER_VOICES["es-ES"]).toBe("voice_6b2495426be88191a1cf6dbaf784c283");
+});
+
+test("exposes a dedicated Spanish female partner voice distinct from Dani and Marta", () => {
+  expect(FEMALE_PARTNER_VOICES.en).toBe("willow");
+  expect(FEMALE_PARTNER_VOICES["es-ES"]).toBe("voice_6b267cbb89148191be1c6856d634b638");
+  expect(FEMALE_PARTNER_VOICES["es-ES"]).not.toBe(DEFAULT_PARTNER_VOICES["es-ES"]);
+  // Distinct from Marta's own Madrid Viva and Norte Clara voices.
+  expect(FEMALE_PARTNER_VOICES["es-ES"]).not.toBe("voice_6b2495e7072081918a470e776700814c");
+  expect(FEMALE_PARTNER_VOICES["es-ES"]).not.toBe("voice_6b249545b0e881918315b31f2c7ba90b");
+
+  expect(resolvePartnerVoice(undefined, "en")).toBe("willow");
+  expect(resolvePartnerVoice(undefined, "es-ES")).toBe(DEFAULT_PARTNER_VOICES["es-ES"]);
+  expect(resolvePartnerVoice("female", "en")).toBe("willow");
+  expect(resolvePartnerVoice("female", "es-ES")).toBe(FEMALE_PARTNER_VOICES["es-ES"]);
+  expect(resolvePartnerVoice("elena-madrid", "es-ES")).toBe(FEMALE_PARTNER_VOICES["es-ES"]);
+  expect(resolvePartnerVoice("dani-madrid", "es-ES")).toBe(DEFAULT_PARTNER_VOICES["es-ES"]);
+  expect(resolvePartnerVoice("vesper", "es-ES")).toBe("vesper");
+  expect(resolvePartnerVoice("voice_custom_123", "es-ES")).toBe("voice_custom_123");
+
+  const bexPayload = partnerSessionPayload({
+    brief: "Eres Bex llamando a Marta.",
+    voice: "female",
+    language: "es-ES",
+    assistantName: "Marta",
+  });
+  expect(bexPayload.session.audio.output.voice).toEqual({
+    id: "voice_6b267cbb89148191be1c6856d634b638",
+  });
+  expect(bexPayload.session.instructions).toStartWith("Eres Bex llamando a Marta.\n\n");
+  expect(bexPayload.session.instructions).not.toContain("Tu nombre es");
 });
 
 test("male and female name the pocket-tts voices configured for them", () => {
