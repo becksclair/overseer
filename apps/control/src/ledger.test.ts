@@ -4550,14 +4550,14 @@ describe("SQLite ledger", () => {
       expect.objectContaining({ id: "base", revision: 5 }),
       expect.objectContaining({
         id: "kate-public",
-        revision: 3,
+        revision: 4,
         language: "en",
         audience: "public",
       }),
       expect.objectContaining({ id: "marta", revision: 3, language: "es-ES" }),
       expect.objectContaining({
         id: "marta-public",
-        revision: 3,
+        revision: 4,
         language: "es-ES",
         audience: "public",
       }),
