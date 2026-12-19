@@ -310,3 +310,34 @@ test("connect forwards non-unity outputGain to native offer", async () => {
   });
   await media.close();
 });
+
+test("setInputEnabled and setOutputEnabled preserve each other's audio state without clobbering", async () => {
+  const { media, native, answered, event } = harness(4);
+  const connecting = media.connect(false, false);
+  await answered.promise;
+  event({ id: "call", message: '{"type":"session.started"}' });
+  await connecting;
+
+  await media.setOutputEnabled(false);
+  expect(native.setAudio).toHaveBeenLastCalledWith({
+    id: "call",
+    inputEnabled: false,
+    outputEnabled: false,
+  });
+
+  await media.setInputEnabled(true);
+  expect(native.setAudio).toHaveBeenLastCalledWith({
+    id: "call",
+    inputEnabled: true,
+    outputEnabled: false,
+  });
+
+  await media.setOutputEnabled(true);
+  expect(native.setAudio).toHaveBeenLastCalledWith({
+    id: "call",
+    inputEnabled: true,
+    outputEnabled: true,
+  });
+
+  await media.close();
+});

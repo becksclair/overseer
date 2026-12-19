@@ -74,6 +74,8 @@ export class AndroidOpenAiMedia {
   #started = false;
   #negotiated = false;
   #closed = false;
+  #inputEnabled = true;
+  #outputEnabled = true;
   #closing?: Promise<void>;
   #lastAudiblePlayback = -Infinity;
   #lastPlaybackSample = -Infinity;
@@ -172,6 +174,8 @@ export class AndroidOpenAiMedia {
     measurePlayback = false,
     outputGain?: number,
   ) {
+    this.#inputEnabled = inputEnabled;
+    this.#outputEnabled = true;
     await Promise.all(this.#listeners);
     this.assertCurrent();
     const { sessionId, connectionEpoch, openaiDataChannelId } = this.session;
@@ -226,7 +230,21 @@ export class AndroidOpenAiMedia {
   }
 
   setInputEnabled(inputEnabled: boolean) {
-    return this.native.setAudio({ id: this.id, inputEnabled, outputEnabled: true });
+    this.#inputEnabled = inputEnabled;
+    return this.native.setAudio({
+      id: this.id,
+      inputEnabled: this.#inputEnabled,
+      outputEnabled: this.#outputEnabled,
+    });
+  }
+
+  setOutputEnabled(outputEnabled: boolean) {
+    this.#outputEnabled = outputEnabled;
+    return this.native.setAudio({
+      id: this.id,
+      inputEnabled: this.#inputEnabled,
+      outputEnabled: this.#outputEnabled,
+    });
   }
 
   get playbackActive() {

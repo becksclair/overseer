@@ -28,6 +28,7 @@ import {
   DEFAULT_PARTNER_VOICES,
   FEMALE_PARTNER_VOICES,
   fromLocalDriver,
+  loadSelftestBrainEnv,
   mixToMono,
   PARTNER_AUDIO_PROFILES,
   parseVoiceSelftestOptions,
@@ -1170,6 +1171,53 @@ test("phone tools telemetry records every event kind and scrubs passphrases befo
       sessionId,
       outcome: "unlocked",
     });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("--with-brain flag parses cleanly and loadSelftestBrainEnv loads only allowlisted Brain/Fireworks vars without leaking prod config", async () => {
+  expect(parseVoiceSelftestOptions(["--say", "Hi"]).withBrain).toBe(false);
+  expect(parseVoiceSelftestOptions(["--say", "Hi", "--with-brain"]).withBrain).toBe(true);
+
+  const dir = await mkdtemp(join(tmpdir(), "overseer-selftest-brain-env-"));
+  try {
+    const envPath = join(dir, "daemon.env");
+    await writeFile(
+      envPath,
+      [
+        "# comment line",
+        'OPENAI_API_KEY="sk-test-openai"',
+        "export OVERSEER_OPERATOR_DRIVER=brain",
+        "OVERSEER_BRAIN_MODEL='fireworks/fw-deepseek-v3'",
+        "OVERSEER_FIREWORKS_KEY_FILE=/Users/example/.overseer/fireworks.key",
+        "OVERSEER_DATABASE=/Users/example/.overseer/prod.sqlite",
+        "OVERSEER_HINDSIGHT_PRODUCTION_BASE_URL=https://hindsight.internal",
+        "OVERSEER_HINDSIGHT_PRODUCTION_COMPANION_TOKEN=secret-hindsight",
+        "OVERSEER_PUBLIC_ORIGIN=https://overseer.example.com",
+        "OVERSEER_SAGA_INTEGRATION_CONTROL_TOKEN=secret-saga",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const loaded = await loadSelftestBrainEnv({
+      envPath,
+      currentEnv: { OVERSEER_BRAIN_MODEL: "explicit-override-model" },
+    });
+    expect(loaded).toEqual({
+      OPENAI_API_KEY: "sk-test-openai",
+      OVERSEER_OPERATOR_DRIVER: "brain",
+      OVERSEER_FIREWORKS_KEY_FILE: "/Users/example/.overseer/fireworks.key",
+    });
+    expect(loaded.OVERSEER_DATABASE).toBeUndefined();
+    expect(loaded.OVERSEER_HINDSIGHT_PRODUCTION_BASE_URL).toBeUndefined();
+    expect(loaded.OVERSEER_HINDSIGHT_PRODUCTION_COMPANION_TOKEN).toBeUndefined();
+    expect(loaded.OVERSEER_PUBLIC_ORIGIN).toBeUndefined();
+    expect(loaded.OVERSEER_SAGA_INTEGRATION_CONTROL_TOKEN).toBeUndefined();
+
+    await expect(
+      loadSelftestBrainEnv({ envPath: join(dir, "missing.env"), currentEnv: {} }),
+    ).rejects.toThrow("--with-brain requested");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

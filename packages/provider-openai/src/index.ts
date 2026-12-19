@@ -276,6 +276,12 @@ export type LiveAnalysisQuestion = {
   text: string;
 };
 
+export type LiveAnalysisReadoutReady = {
+  voiceSessionId: string;
+  providerSessionId: string;
+  querySeq: number;
+};
+
 export type AnalysisTriggerTraceEntry = {
   at: string;
   startMs: number;
@@ -485,6 +491,10 @@ export type LiveGatewayOptions = {
   onAnalysisModeChanged?: (change: LiveAnalysisModeChange) => void | Promise<void>;
   /** Routes every user turn while Analysis Mode is active to the ephemeral Analysis Brain. */
   onAnalysisQuestion?: (question: LiveAnalysisQuestion) => Promise<string | undefined>;
+  /** Reads a bounded, RAM-only takeaway from the active Analysis epoch before plain Exit (`forget: false`). */
+  getAnalysisExitTakeaway?: (voiceSessionId: string) => string | undefined;
+  /** Fired right before an authorized Analysis Mode readout commentary is sent to OpenAI so clients can unmute cleanly. */
+  onAnalysisReadoutReady?: (ready: LiveAnalysisReadoutReady) => void | Promise<void>;
   /** Returns the camera-affect standing instruction to re-apply on Analysis Mode exit, when enabled. */
   cameraAffectStandingInstruction?: (voiceSessionId: string) => string | undefined;
   /**
@@ -781,6 +791,8 @@ type ActiveCall = {
   pendingSwapTimer?: Timer;
   preAnalysisSnapshot?: PreAnalysisSnapshot;
   exitSwapSnapshot?: PreAnalysisSnapshot;
+  /** Bounded RAM-only takeaway carried across plain Tier-2 Exit (`forget: false`); always omitted on `forget: true`. */
+  exitSwapTakeaway?: string;
   desktopSpeech?: DesktopSpeech;
   /** After mid-speech revocation only a fresh onset from that owner can bind words. */
   awaitDesktopOnset?: "local" | "provider";
@@ -1422,6 +1434,9 @@ export class OpenAiLiveGateway {
       exitSections.push(`${prompts.registerPrefix} ${prompts.registerLines[restoredRegister]}`);
       if (exitCapabilitiesNote) exitSections.push(exitCapabilitiesNote);
       if (exitAffectStanding) exitSections.push(exitAffectStanding);
+      const exitTakeawayNote = swapFrom?.exitSwapTakeaway
+        ? prompts.analysisMode.exitTakeawayNote(swapFrom.exitSwapTakeaway)
+        : "";
       instructions = exitSections.join("\n\n");
       sessionInput = [
         ...dialogue.map(({ role, text }) => ({
@@ -1429,7 +1444,7 @@ export class OpenAiLiveGateway {
           role,
           content: [{ type: role === "user" ? "input_text" : "output_text", text }],
         })),
-        developerMessage(deviceNote + prompts.analysisMode.silentResumeNote),
+        developerMessage(deviceNote + exitTakeawayNote + prompts.analysisMode.silentResumeNote),
       ];
     } else {
       instructions = snapshot?.tasks.length
@@ -1678,6 +1693,7 @@ export class OpenAiLiveGateway {
             ? [...swapFrom.preAnalysisResults]
             : undefined;
         call.exitSwapSnapshot = undefined;
+        call.exitSwapTakeaway = undefined;
         call.camera = swapFrom.camera;
         call.capabilitiesTracked = swapFrom.capabilitiesTracked;
         call.asked = swapFrom.analysis
@@ -5730,6 +5746,7 @@ export class OpenAiLiveGateway {
         };
       }
       call.exitSwapSnapshot = undefined;
+      call.exitSwapTakeaway = undefined;
       if (call.desktopSpeech) this.endDesktopSpeech(call, "cancel");
       call.lastAddressOnly = undefined;
       call.pendingAnalysisInstructions = undefined;
@@ -5863,6 +5880,12 @@ export class OpenAiLiveGateway {
     call.ordinary?.privateContext();
     call.ordinary?.discard();
     const shouldSwap = Boolean(call.supportsAnalysisSwap);
+    // Capture any bounded RAM-only takeaway before onAnalysisModeChanged discards the ephemeral epoch.
+    // `forget: true` always wipes cleanly with zero takeaway carried into the restored session.
+    call.exitSwapTakeaway =
+      shouldSwap && !options.forget
+        ? trimmed(this.opts.getAnalysisExitTakeaway?.(call.voiceSessionId))
+        : undefined;
     const swapGeneration = shouldSwap
       ? (call.analysisSwapGeneration = (call.analysisSwapGeneration ?? 0) + 1)
       : undefined;
@@ -6013,6 +6036,7 @@ export class OpenAiLiveGateway {
         durationMs: Date.now() - startedAt,
         readoutLength: grounded.length,
       });
+      this.notifyAnalysisReadoutReady(call, querySeq);
       this.append(
         call,
         "commentary",
@@ -6050,6 +6074,7 @@ export class OpenAiLiveGateway {
         durationMs: Date.now() - startedAt,
         error: message,
       });
+      this.notifyAnalysisReadoutReady(call, querySeq);
       this.append(
         call,
         "commentary",
@@ -6059,6 +6084,16 @@ export class OpenAiLiveGateway {
         true,
       );
     }
+  }
+
+  private notifyAnalysisReadoutReady(call: ActiveCall, querySeq: number): void {
+    void Promise.resolve(
+      this.opts.onAnalysisReadoutReady?.({
+        voiceSessionId: call.voiceSessionId,
+        providerSessionId: call.providerSessionId,
+        querySeq,
+      }),
+    ).catch((notifyError: unknown) => this.opts.onError?.(notifyError));
   }
 
   private endCamera(call: ActiveCall): boolean {

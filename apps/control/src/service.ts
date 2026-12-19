@@ -217,6 +217,7 @@ import {
   monthlyUsageRollupSchema,
   workGraphSnapshotSchema,
   type ActionApprovalControlMessage,
+  type AnalysisReadoutControlMessage,
   type CallCostUpdatedControlMessage,
   type CallUsageRollup,
   type DraftCardControlMessage,
@@ -6127,6 +6128,29 @@ export function createControlService(options: ControlServiceOptions = {}) {
         ...(input.reason ? { reason: input.reason } : {}),
         ...(input.waitForPlayback ? { waitForPlayback: true } : {}),
         endedAt: new Date().toISOString(),
+      };
+      const encoded = JSON.stringify(message);
+      for (const [socket, data] of clients) {
+        if ((socket as any).readyState !== 1) continue;
+        if (data.sessionId !== sessionId) continue;
+        if (input.connectionEpoch !== undefined && data.epoch !== input.connectionEpoch) continue;
+        try {
+          (socket as any).send(encoded);
+        } catch {
+          // A socket closing concurrently must not interrupt remaining broadcasts.
+        }
+      }
+    },
+    /** Notify connected clients right before an authorized Analysis Mode readout is spoken so audio gates can unmute without clipping. */
+    broadcastAnalysisReadoutReady(
+      sessionId: string,
+      input: { connectionEpoch?: number; querySeq: number },
+    ): void {
+      const message: AnalysisReadoutControlMessage = {
+        type: "analysis-mode.readout",
+        sessionId,
+        ...(input.connectionEpoch !== undefined ? { connectionEpoch: input.connectionEpoch } : {}),
+        querySeq: input.querySeq,
       };
       const encoded = JSON.stringify(message);
       for (const [socket, data] of clients) {

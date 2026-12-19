@@ -16,6 +16,7 @@ import type {
 } from "@overseer/protocol";
 import {
   actionApprovalControlMessageSchema,
+  analysisReadoutControlMessageSchema,
   callCostUpdatedControlMessageSchema,
   draftCardControlMessageSchema,
   reminderPauseControlMessageSchema,
@@ -138,6 +139,8 @@ import {
 } from "./session-library.ts";
 import { commandChooser } from "./command-chooser.ts";
 import { createAnalysisModeController } from "./analysis-mode-ui.ts";
+import { createAnalysisModeAudioGate } from "@overseer/ui/analysis-mode-audio-gate";
+import { playAnalysisTransitionTone } from "@overseer/ui/analysis-mode-sound";
 import { createAnalysisModeSwapQueue } from "@overseer/ui/analysis-mode-swap";
 import { bindCamera } from "./camera-ui.ts";
 import {
@@ -505,7 +508,9 @@ let swappingOutgoingEvents: ReturnType<typeof createOpenAiEventChannel> | undefi
 let microphone: MediaStream | undefined;
 let remoteAudio: HTMLAudioElement | undefined;
 let remoteAudioSource: MediaElementAudioSourceNode | undefined;
+let remoteAudioGateGain: GainNode | undefined;
 let remoteAudioNodes: AudioNode[] = [];
+let lastAnalysisToneActive = false;
 let playbackIsAudible: (() => boolean) | undefined;
 let audioContext: AudioContext | undefined;
 let micAnalyser: AnalyserNode | undefined;
@@ -2398,11 +2403,22 @@ function handleControlEvent(event: EventEnvelope, replay = false) {
   const started = heldTasks.apply(event);
   if (started) activeTaskId = started;
   switch (event.type) {
-    case "VoiceAnalysisModeChanged":
+    case "VoiceAnalysisModeChanged": {
       if (!running || !identity || event.connectionEpoch !== identity.connectionEpoch) break;
-      analysisMode.setActive(event.payload.active);
-      syncDesktopOrb(event.payload.active);
-      void bubbleClient.setAnalysisMode(event.payload.active).catch(reportBubblePresentationError);
+      const nextActive = event.payload.active;
+      if (!replay && event.payload.swap && remoteAudio) {
+        remoteAudio.muted = true;
+      }
+      analysisMode.setActive(nextActive);
+      analysisAudioGate.setActive(nextActive);
+      syncDesktopOrb(nextActive);
+      void bubbleClient.setAnalysisMode(nextActive).catch(reportBubblePresentationError);
+      if (replay) {
+        lastAnalysisToneActive = nextActive;
+      } else if (nextActive !== lastAnalysisToneActive) {
+        lastAnalysisToneActive = nextActive;
+        playAnalysisTransitionTone(nextActive ? "enter" : "exit", { audioContext });
+      }
       if (
         !replay &&
         voiceProvider === "openai" &&
@@ -2410,10 +2426,11 @@ function handleControlEvent(event: EventEnvelope, replay = false) {
         event.payload.swapGeneration !== undefined
       ) {
         analysisSwapQueue.schedule(event.payload.swap, event.payload.swapGeneration);
-      } else if (!event.payload.active && !event.payload.swap) {
+      } else if (!nextActive && !event.payload.swap) {
         drainPendingDesktopOutcomeCommentary();
       }
       break;
+    }
     case "UserTurnFinal":
       if (event.source === "openai" && !analysisMode.getState().active)
         handleVoiceNativeInput(event.payload.text);
@@ -2599,6 +2616,16 @@ window.overseer.control.onMessage((raw) => {
         ...(typeof message.reason === "string" ? { reason: message.reason } : {}),
       });
       void queueSessionStop();
+    } else if (message.type === "analysis-mode.readout") {
+      const parsed = analysisReadoutControlMessageSchema.parse(message);
+      if (
+        identity &&
+        parsed.sessionId === identity.sessionId &&
+        (parsed.connectionEpoch === undefined ||
+          parsed.connectionEpoch === identity.connectionEpoch)
+      ) {
+        analysisAudioGate.allowReadout();
+      }
     } else if (message.type === "voice_call_ended") {
       const parsed = voiceCallEndedControlMessageSchema.parse(message);
       if (
@@ -2762,6 +2789,7 @@ function handleRealtime(raw: string) {
       farewell?.hear("assistant", event.delta, event.end_ms);
   }
   liveSpeaking?.handle(event);
+  analysisAudioGate.handleRealtimeEvent(event);
   const compaction = liveContext?.observe(event);
   if (compaction) {
     chatTimeline.append({
@@ -3214,6 +3242,8 @@ function disposeRemoteAudio(
 function handleDesktopPeerDisconnected() {
   void camera.stop("call-failed");
   closeFarewell();
+  analysisAudioGate.reset();
+  lastAnalysisToneActive = false;
   interruptButton.disabled = true;
   setActivity("idle");
   setVoiceStatus("Voice disconnected");
@@ -3250,13 +3280,16 @@ function bindOpenAiPeerHandlers(
     const nextAnalyser = audioContext.createAnalyser();
     nextAnalyser.fftSize = 512;
     const nextSource = audioContext.createMediaElementSource(nextAudio);
+    const nextGate = audioContext.createGain();
+    nextGate.gain.value = analysisAudioGate.isMuted() ? 0 : 1;
     const gainDb = activeOutputGainDb();
-    const nextNodes: AudioNode[] = [];
+    const nextNodes: AudioNode[] = [nextGate];
+    nextSource.connect(nextGate);
     if (gainDb !== 0) {
       const nextGain = audioContext.createGain();
       nextGain.gain.value = dbToLinearGain(gainDb);
       nextNodes.push(nextGain);
-      nextSource.connect(nextGain);
+      nextGate.connect(nextGain);
       if (gainDb > 0) {
         const nextLimiter = audioContext.createDynamicsCompressor();
         nextLimiter.threshold.value = -2;
@@ -3271,11 +3304,12 @@ function bindOpenAiPeerHandlers(
         nextGain.connect(nextAnalyser);
       }
     } else {
-      nextSource.connect(nextAnalyser);
+      nextGate.connect(nextAnalyser);
     }
     nextAnalyser.connect(audioContext.destination);
     remoteAudio = nextAudio;
     remoteAudioSource = nextSource;
+    remoteAudioGateGain = nextGate;
     remoteAudioNodes = nextNodes;
     outputAnalyser = nextAnalyser;
     playbackIsAudible = createSpeechPlaybackProbe(nextAnalyser);
@@ -3284,10 +3318,35 @@ function bindOpenAiPeerHandlers(
   });
 }
 
+function applyDesktopAnalysisAudioGate(muted: boolean) {
+  if (!remoteAudioGateGain || !audioContext) return;
+  const target = muted ? 0 : 1;
+  try {
+    const now = audioContext.currentTime;
+    remoteAudioGateGain.gain.cancelScheduledValues(now);
+    remoteAudioGateGain.gain.setValueAtTime(remoteAudioGateGain.gain.value, now);
+    remoteAudioGateGain.gain.linearRampToValueAtTime(target, now + 0.008);
+  } catch {
+    remoteAudioGateGain.gain.value = target;
+  }
+}
+
+const analysisAudioGate = createAnalysisModeAudioGate({
+  onMutedChange(muted, phase) {
+    applyDesktopAnalysisAudioGate(muted);
+    syntheticMicrophone?.record({
+      type: "overseer.analysis.audio_gate",
+      muted,
+      phase,
+    });
+  },
+});
+
 function installLiveSpeaking(currentChannel: RTCDataChannel) {
   liveSpeaking?.close();
   liveSpeaking = new LiveSpeakingState((next) => {
     if (currentChannel.readyState !== "open") return;
+    analysisAudioGate.handleSpeakingChanged(next);
     interruptButton.disabled = next === "standby";
     setActivity(next);
   });
@@ -3344,6 +3403,7 @@ const analysisSwapQueue = createAnalysisModeSwapQueue({
       if (remoteAudio === oldAudio) {
         remoteAudio = undefined;
         remoteAudioSource = undefined;
+        remoteAudioGateGain = undefined;
         remoteAudioNodes = [];
         outputAnalyser = undefined;
         playbackIsAudible = undefined;
@@ -3376,6 +3436,7 @@ const analysisSwapQueue = createAnalysisModeSwapQueue({
         }
       }
       if (oldAudio && remoteAudio === oldAudio) oldAudio.muted = false;
+      analysisAudioGate.reset();
       installLiveSpeaking(oldEvents.channel);
     };
 
@@ -3525,6 +3586,8 @@ async function stopSession() {
   closeFarewell();
   liveSpeaking?.close();
   liveSpeaking = undefined;
+  analysisAudioGate.reset();
+  lastAnalysisToneActive = false;
   try {
     await exitVoiceBubble();
   } catch (error) {
@@ -3546,6 +3609,7 @@ async function stopSession() {
   microphone = undefined;
   remoteAudio = undefined;
   remoteAudioSource = undefined;
+  remoteAudioGateGain = undefined;
   remoteAudioNodes = [];
   playbackIsAudible = undefined;
   audioContext = undefined;

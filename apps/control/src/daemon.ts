@@ -947,6 +947,8 @@ async function startDaemon(
         | "recordVoiceStandby"
         | "recordVoiceAnalysisMode"
         | "handleAnalysisQuestion"
+        | "getAnalysisExitTakeaway"
+        | "notifyAnalysisReadoutReady"
         | "singleActiveOpenAiSessionId"
         | "broadcastCallCostUpdated"
         | "foregroundTaskSnapshot"
@@ -1165,6 +1167,16 @@ async function startDaemon(
     onAnalysisQuestion(question) {
       if (!voice) return Promise.resolve("Operator runtime is not ready.");
       return voice.handleAnalysisQuestion(question);
+    },
+    getAnalysisExitTakeaway(voiceSessionId) {
+      return voice?.getAnalysisExitTakeaway(voiceSessionId);
+    },
+    onAnalysisReadoutReady(ready) {
+      try {
+        voice?.notifyAnalysisReadoutReady(ready);
+      } catch (error) {
+        console.error("Analysis readout ready notification failed", errorMessage(error));
+      }
     },
     cameraAffectStandingInstruction(voiceSessionId) {
       const settings = ledger.cameraSettings();

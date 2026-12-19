@@ -9,6 +9,8 @@ import type { SpatialTraceRing } from "./analysis-spatial-trace.ts";
 import type { VoiceLocale } from "@overseer/protocol";
 import {
   analysisBrainSystemPrompt,
+  buildAnalysisTurnSnapshot,
+  collectAnalysisSecrets,
   createAnalysisToolBinding,
   type AnalysisSessionStateSnapshot,
   type FlightRecorderReader,
@@ -16,6 +18,7 @@ import {
   type UsageCostInspector,
   type WorkGraphInspector,
 } from "./analysis-tools.ts";
+import { sanitize } from "./diagnostic-sanitize.ts";
 
 export type AnalysisBrainFactory = Pick<BrainOperatorManager, "createEphemeral" | "discard">;
 
@@ -42,13 +45,53 @@ export type AnalysisModeAnswer =
   | { ok: true; text: string }
   | { ok: false; reason: string; cancelled?: boolean };
 
+type ActiveAnalysisExchange = {
+  question: string;
+  answer: string;
+};
+
 type ActiveAnalysisSession = {
   epoch: number;
   model: OperatorModelSelection;
   operatorPromise: Promise<OperatorContract>;
   activeAbort?: AbortController;
   queue: Promise<void>;
+  exchanges: ActiveAnalysisExchange[];
 };
+
+const MAX_RETAINED_EXCHANGES = 3;
+const MAX_EXIT_TAKEAWAY_CHARS = 1_100;
+const MAX_TAKEAWAY_QUESTION_CHARS = 120;
+const MAX_TAKEAWAY_ANSWER_CHARS = 360;
+
+function compactTakeawayField(text: string, maxChars: number): string {
+  const cleaned = text.replace(/\s+/gu, " ").replace(/<{3,}/gu, "<").replace(/>{3,}/gu, ">").trim();
+  if (cleaned.length <= maxChars) return cleaned;
+  return `${cleaned.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
+}
+
+function formatExitTakeaway(exchanges: readonly ActiveAnalysisExchange[]): string | undefined {
+  if (exchanges.length === 0) return undefined;
+  const formatted = exchanges
+    .map(
+      (item) =>
+        `Q: ${compactTakeawayField(item.question, MAX_TAKEAWAY_QUESTION_CHARS)} | A: ${compactTakeawayField(item.answer, MAX_TAKEAWAY_ANSWER_CHARS)}`,
+    )
+    .filter((line) => line.length > 0);
+  if (formatted.length === 0) return undefined;
+  const kept: string[] = [];
+  let total = 0;
+  for (let index = formatted.length - 1; index >= 0; index -= 1) {
+    const line = formatted[index]!;
+    const sep = kept.length > 0 ? 1 : 0;
+    if (kept.length > 0 && total + sep + line.length > MAX_EXIT_TAKEAWAY_CHARS) break;
+    kept.unshift(line);
+    total += sep + line.length;
+  }
+  const combined = kept.join("\n");
+  if (combined.length <= MAX_EXIT_TAKEAWAY_CHARS) return combined;
+  return `${combined.slice(0, MAX_EXIT_TAKEAWAY_CHARS - 1).trimEnd()}…`;
+}
 
 const safeChildSegment = (sessionId: string) =>
   sessionId.replace(/[^A-Za-z0-9._-]+/gu, "_") || "session";
@@ -74,6 +117,17 @@ export class AnalysisModeCoordinator {
 
   isActive(sessionId: string): boolean {
     return this.#sessions.has(sessionId);
+  }
+
+  /**
+   * Returns a bounded, secret-scrubbed RAM-only takeaway of recent Q&A from the active Analysis
+   * Mode epoch so plain Exit (`forget: false`) can silently carry it into the restored call.
+   * Never persisted to SQLite or Hindsight, and discarded on `exit()`, `reset`, or `close()`.
+   */
+  takeaway(sessionId: string): string | undefined {
+    const active = this.#sessions.get(sessionId);
+    if (!active) return undefined;
+    return formatExitTakeaway(active.exchanges);
   }
 
   enter(
@@ -112,6 +166,7 @@ export class AnalysisModeCoordinator {
       model,
       operatorPromise,
       queue: Promise.resolve(),
+      exchanges: [],
     });
     return epoch;
   }
@@ -209,7 +264,7 @@ export class AnalysisModeCoordinator {
         }
 
         const commandId = `analysis-${epoch}-${++this.#commandSeq}`;
-        const tools = createAnalysisToolBinding({
+        const toolDeps = {
           sessionId,
           locale: deps.locale,
           timeZone: deps.timeZone,
@@ -223,13 +278,23 @@ export class AnalysisModeCoordinator {
           getSessionToolBinding: deps.getSessionToolBinding,
           getSecrets: deps.getSecrets,
           onProtectText: deps.onProtectText,
-        });
+        };
+        const tools = createAnalysisToolBinding(toolDeps);
+        const liveSnapshot = await buildAnalysisTurnSnapshot(toolDeps).catch(() => undefined);
+        if (
+          this.#closed ||
+          this.#sessions.get(sessionId)?.epoch !== epoch ||
+          abort.signal.aborted
+        ) {
+          return { ok: false, reason: "Analysis query was cancelled.", cancelled: true };
+        }
 
         const stream = await operator.events(abort.signal);
         const dispatch = await operator.dispatch(
           {
             kind: "prompt",
             text: question,
+            ...(liveSnapshot !== undefined ? { background: liveSnapshot } : {}),
             commandId,
             ingestionPolicy: "exclude",
           },
@@ -241,6 +306,23 @@ export class AnalysisModeCoordinator {
             reason: `Analysis brain rejected the query: ${dispatch.reason}`,
           };
         }
+
+        const recordTakeaway = (rawAnswer: string) => {
+          const liveSession = this.#sessions.get(sessionId);
+          if (!liveSession || liveSession.epoch !== epoch) return;
+          const activeSecrets = collectAnalysisSecrets(toolDeps);
+          const scrubbed = sanitize(
+            { question: question.trim(), answer: rawAnswer.trim() },
+            activeSecrets,
+          ) as { question?: unknown; answer?: unknown };
+          const q = typeof scrubbed.question === "string" ? scrubbed.question.trim() : "";
+          const a = typeof scrubbed.answer === "string" ? scrubbed.answer.trim() : "";
+          if (!a) return;
+          liveSession.exchanges.push({ question: q, answer: a });
+          while (liveSession.exchanges.length > MAX_RETAINED_EXCHANGES) {
+            liveSession.exchanges.shift();
+          }
+        };
 
         let answerText = "";
         for await (const event of stream) {
@@ -254,18 +336,21 @@ export class AnalysisModeCoordinator {
           if (event.kind === "assistant-text") {
             answerText = event.text.trim();
           } else if (event.kind === "completed") {
-            return answerText
-              ? { ok: true, text: answerText }
-              : { ok: false, reason: "Analysis brain returned no diagnostic text." };
+            if (!answerText)
+              return { ok: false, reason: "Analysis brain returned no diagnostic text." };
+            recordTakeaway(answerText);
+            return { ok: true, text: answerText };
           } else if (event.kind === "failed") {
             return { ok: false, reason: event.message || "Analysis brain run failed." };
           } else if (event.kind === "cancelled") {
             return { ok: false, reason: "Analysis query was cancelled.", cancelled: true };
           }
         }
-        return answerText
-          ? { ok: true, text: answerText }
-          : { ok: false, reason: "Analysis stream ended before completion.", cancelled: true };
+        if (!answerText) {
+          return { ok: false, reason: "Analysis stream ended before completion.", cancelled: true };
+        }
+        recordTakeaway(answerText);
+        return { ok: true, text: answerText };
       } finally {
         if (active.activeAbort === abort) active.activeAbort = undefined;
         abort.abort();
