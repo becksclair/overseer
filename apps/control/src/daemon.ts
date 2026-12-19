@@ -38,6 +38,7 @@ import { PluginManager } from "./plugin-manager.ts";
 import { ConnectorEventDispatcher } from "./connector-event-dispatcher.ts";
 import { ConnectorEventManager } from "./connector-event-manager.ts";
 import { OnePasswordSecretPlane } from "./onepassword-secrets.ts";
+import { PhoneCallLearningStore } from "./phone-call-learning.ts";
 import { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
 import { PhoneLineControlBridge } from "./phone-line-control.ts";
 import { createDaemonOutboundResearchSources } from "./outbound-errand.ts";
@@ -1265,7 +1266,17 @@ async function startDaemon(
       console.error("Could not clean up expired window observations");
     });
   const publicWebBySession = new Map<string, { callKey: string; binding: OperatorToolBinding }>();
+  let phoneCallLearning: PhoneCallLearningStore | undefined;
+  if (daemonLearning.enabled) {
+    try {
+      phoneCallLearning = new PhoneCallLearningStore({ library: daemonLearning.library });
+    } catch {
+      // An unreadable optional learning library must not take down the phone line.
+      console.error("Phone-call learning unavailable; continuing without lessons");
+    }
+  }
   const runtime = await createOperatorRuntime({
+    phoneCallLearning,
     // A packaged Mac never falls back to the separate snapshot model, even when
     // this configuration or an existing generation cannot use the foreground route.
     desktop: localDesktop
@@ -1777,6 +1788,7 @@ async function startDaemon(
           await runtime.close();
         } finally {
           try {
+            phoneCallLearning?.close();
             pluginManager.close();
             phoneLineControl.close();
             onePassword.close();
