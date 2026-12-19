@@ -54,7 +54,7 @@ export function alternatives(answer?: TurnAnswer) {
     .toSorted((a, b) => b.probability - a.probability);
 }
 
-// Project the actual inputs. Dialogue entries can also carry live desktop and timer objects.
+// Keep classifier settings, never a second copy of the conversation or task instructions.
 export function intentSnapshot(input: TurnIntentRequest) {
   return {
     allowVisual: !!input.allowVisual,
@@ -69,6 +69,5 @@ export function intentSnapshot(input: TurnIntentRequest) {
     hasActiveTask: input.activeTask !== undefined,
     waitingTaskState: input.waitingTask?.state ?? null,
     ownerBriefingCovers: input.ownerBriefingCovers ?? [],
-    dialogue: input.dialogue.map(({ role, text }) => ({ role, text })),
   };
 }

@@ -20,6 +20,7 @@ import type { DesktopFiles } from "./desktop-files.ts";
 import { createDesktopPhrases } from "./desktop-phrases.ts";
 import type { CameraSessions } from "./camera-sessions.ts";
 import { summarizeFramePose, type SpatialTraceRing } from "./analysis-spatial-trace.ts";
+import { createAnalysisReplay, type AnalysisReplayHooks } from "./analysis-replay.ts";
 import { AnalysisTurnLedger } from "./analysis-turn-ledger.ts";
 import { AnalysisContextLedger } from "./analysis-context-ledger.ts";
 import type { SessionFlightRecorder } from "./analysis-flight-recorder.ts";
@@ -100,6 +101,7 @@ import type {
   AndroidScreenOffer,
   AnswerPicker,
   CausalObserver,
+  TurnClassifier,
   FunctionCall,
   LiveAnalysisModeChange,
   LiveAnalysisQuestion,
@@ -530,6 +532,7 @@ export type OperatorRuntimeOptions = Omit<
   analysisMode?: {
     brain: AnalysisBrainFactory;
     onPinsChanged?: (sessionId: string) => void;
+    classify?: TurnClassifier;
     model: OperatorModelSelection;
     flightRecorder?: SessionFlightRecorder;
     spatialTrace?: SpatialTraceRing;
@@ -2577,6 +2580,30 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     )
       return connection;
   };
+
+  const bindAnalysisReplay = (sessionId: string, hooks: AnalysisReplayHooks = {}) => {
+    const connection = currentVoice(sessionId);
+    const epoch = analysisCoordinator?.epoch(sessionId);
+    if (!connection || !turnLedger || epoch === undefined) return;
+    const { connectionEpoch, ownerEventId } = connection;
+    return createAnalysisReplay({
+      ...hooks,
+      sessionId,
+      ledger: turnLedger,
+      classify: options.analysisMode?.classify,
+      isCurrent: () =>
+        !closing &&
+        analysisCoordinator?.epoch(sessionId) === epoch &&
+        sessionTrustTier(sessionId) === "owner" &&
+        openAiConnections.get(sessionId) === connection &&
+        connection.state === "ready" &&
+        connection.connectionEpoch === connectionEpoch &&
+        ledger.currentSessionConnection(sessionId)?.connectionEpoch === connectionEpoch &&
+        latestSessionOwnerEventId(ledger.database, sessionId) === ownerEventId &&
+        (hooks.isCurrent?.() ?? true),
+    });
+  };
+
   const currentSurroundings = (sessionId: string) => currentVoice(sessionId)?.surroundings;
   // Pin the media and its original signaling owner before dispatch can wait for an operator.
   const weatherForDispatch = (scope: DaemonToolScope) => {

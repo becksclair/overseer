@@ -59,6 +59,7 @@ export type OwnerBriefingArea =
   | "memory";
 
 export type TurnIntentRequest = {
+  signal?: AbortSignal;
   /** Recent turns, oldest first, ending with the turn being judged. */
   dialogue: ReadonlyArray<{ role: "user" | "assistant"; text: string }>;
   /** The instruction of the task running for this call, if one is. */
@@ -311,6 +312,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
     recentDesktopAction,
     assistantAsked,
     ownerBriefingCovers,
+    signal,
     onAnswer,
     onThreshold,
   }) => {
@@ -666,6 +668,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
             choices,
           },
         ],
+        signal,
       );
       onAnswer?.(answer);
       if (!answer) return "unsure";

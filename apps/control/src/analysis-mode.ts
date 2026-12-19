@@ -25,6 +25,7 @@ import {
 } from "./analysis-tools.ts";
 import { AnalysisScratchpad } from "./analysis-scratchpad.ts";
 import { addDiagnosticSink } from "./diagnostic-note.ts";
+import type { AnalysisReplay } from "./analysis-replay.ts";
 
 export type AnalysisBrainFactory = Pick<BrainOperatorManager, "createEphemeral" | "discard">;
 
@@ -42,6 +43,7 @@ export type AnalysisModeTurnDeps = {
   flightRecorder?: FlightRecorderReader;
   turnLedger?: TurnCausalInspector;
   companion?: AnalysisCompanionToolBridge;
+  simulate?: AnalysisReplay;
   spatialTrace?: Pick<SpatialTraceRing, "query">;
   liveVideoInspector?: LiveVideoInspector;
   contextLedger?: ContextAtTurnInspector;
@@ -282,6 +284,8 @@ export class AnalysisModeCoordinator {
           flightRecorder: deps.flightRecorder,
           turnLedger: deps.turnLedger,
           companion: deps.companion,
+          simulate: deps.simulate,
+          querySignal: abort.signal,
           spatialTrace: deps.spatialTrace,
           liveVideoInspector: deps.liveVideoInspector,
           contextLedger: deps.contextLedger,

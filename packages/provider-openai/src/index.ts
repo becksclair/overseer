@@ -18,7 +18,7 @@ import {
   type CausalObserver,
   type CausalSink,
 } from "./analysis-causal.ts";
-export type { CausalObserver, CausalSink } from "./analysis-causal.ts";
+export { intentSnapshot, type CausalObserver, type CausalSink } from "./analysis-causal.ts";
 import {
   contextSnapshotSchema,
   formatOpenAiLiveVoice,
