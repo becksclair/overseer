@@ -988,7 +988,12 @@ type ActiveCall = {
   background: Array<
     | string
     | (() => string)
-    | { content: string; redactDiagnostic?: boolean; preserveCapture?: boolean }
+    | {
+        content: string;
+        redactDiagnostic?: boolean;
+        preserveCapture?: boolean;
+        onSent?: () => void;
+      }
   >;
   /** Watches context use, to notice when Live compacts the conversation. */
   meter: LiveContextMeter;
@@ -6147,6 +6152,8 @@ export class OpenAiLiveGateway {
    * something else. It is silent and is used only if the conversation goes there.
    */
   addBackground(input: {
+    /** Fired after the final queued part actually reaches the socket. */
+    onSent?: () => void;
     voiceSessionId: string;
     providerSessionId: string;
     brief: string;
@@ -6169,12 +6176,13 @@ export class OpenAiLiveGateway {
     const header = preserveCapture ? prompts.addMemoryHeader : prompts.addBackgroundHeader;
     const end = preserveCapture ? prompts.addMemoryFooter : prompts.addBackgroundFooter;
     const room = MAX_APPEND_CHARS - byteLength(header + end);
-    for (const part of splitText(brief.replace(/>{3,}/gu, ">"), room)) {
-      call.background.push(
-        preserveCapture
-          ? { content: header + part + end, preserveCapture: true }
-          : header + part + end,
-      );
+    const parts = splitText(brief.replace(/>{3,}/gu, ">"), room);
+    for (const [index, part] of parts.entries()) {
+      call.background.push({
+        content: header + part + end,
+        preserveCapture,
+        ...(index === parts.length - 1 && input.onSent && { onSent: input.onSent }),
+      });
     }
     this.flushBackground(call);
   }
@@ -6242,6 +6250,7 @@ export class OpenAiLiveGateway {
       )
         return;
       call.background.shift();
+      if (typeof next === "object") next.onSent?.();
     }
   }
 
