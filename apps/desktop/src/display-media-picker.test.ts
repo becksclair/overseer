@@ -89,11 +89,19 @@ describe("main display-media coordinator and preference persistence", () => {
     // Consuming is strictly one-shot.
     expect(coordinator.consumeRequestedSourceId()).toBeNull();
 
-    // 4. Recording an explicit switch grant updates active source, persists preference, and notifies renderer.
+    // 4. Recording an explicit switch grant stages it without overwriting activeSource or
+    //    preferredSource until commitGrantedSource() runs; discarding keeps prior state intact.
     coordinator.recordSourceGranted(
       { id: "screen:2:0", name: "External Studio Display", kind: "screen", displayId: "202" },
       { explicitSwitch: true },
     );
+    expect(notified).toEqual([
+      { id: "screen:2:0", name: "External Studio Display", kind: "screen", displayId: "202" },
+    ]);
+    expect(coordinator.getActiveSource()).toBeNull();
+    expect(stored.current).toBeNull();
+    expect(coordinator.commitGrantedSource()).toBe(true);
+    expect(coordinator.commitGrantedSource()).toBe(false);
     expect(stored.current).toEqual({
       sourceId: "screen:2:0",
       displayId: "202",
@@ -102,15 +110,25 @@ describe("main display-media coordinator and preference persistence", () => {
     });
     expect(coordinator.getPreferredSource()).toEqual(stored.current);
     expect(coordinator.getActiveSource()?.id).toBe("screen:2:0");
-    expect(notified).toEqual([
-      { id: "screen:2:0", name: "External Studio Display", kind: "screen", displayId: "202" },
-    ]);
 
-    // 5. Non-explicit ambient grant updates activeSource but does NOT overwrite remembered preference.
+    // 4b. Failed switch grant discarded before commit leaves running activeSource & preference intact.
+    coordinator.recordSourceGranted(
+      { id: "window:10:0", name: "Editor — main.ts", kind: "window" },
+      { explicitSwitch: true },
+    );
+    expect(coordinator.getActiveSource()?.id).toBe("screen:2:0");
+    coordinator.discardPendingGrant();
+    expect(coordinator.commitGrantedSource()).toBe(false);
+    expect(coordinator.getActiveSource()?.id).toBe("screen:2:0");
+    expect((await coordinator.listSources()).activeSourceId).toBe("screen:2:0");
+    expect(coordinator.getPreferredSource()?.sourceId).toBe("screen:2:0");
+
+    // 5. Non-explicit ambient grant updates activeSource on commit but does NOT overwrite preference.
     coordinator.recordSourceGranted(
       { id: "screen:1:0", name: "Built-in Retina Display", kind: "screen", displayId: "101" },
       { explicitSwitch: false },
     );
+    expect(coordinator.commitGrantedSource()).toBe(true);
     expect(coordinator.getActiveSource()?.id).toBe("screen:1:0");
     expect(coordinator.getPreferredSource()?.sourceId).toBe("screen:2:0");
 
@@ -126,7 +144,7 @@ describe("main display-media coordinator and preference persistence", () => {
     expect(await coordinator.selectSource({ sourceId: "screen:1:0" })).toMatchObject({ ok: false });
   });
 
-  test("expires abandoned pendingRequestedSourceId after TTL so it never hijacks a later 1-step share", async () => {
+  test("invalidated or expired explicit switches fail closed instead of falling back to ambient sharing", async () => {
     let clock = 10_000;
     const coordinator = createMainDisplayMediaCoordinator({
       isWindowDestroyed: () => false,
@@ -137,15 +155,48 @@ describe("main display-media coordinator and preference persistence", () => {
     // Staged switch consumed just before TTL succeeds.
     expect((await coordinator.selectSource({ sourceId: "window:10:0" })).ok).toBe(true);
     clock += DEFAULT_PENDING_SWITCH_TTL_MS - 1;
-    expect(coordinator.consumeRequestedSourceId()).toBe("window:10:0");
+    expect(coordinator.consumeDisplayMediaRequest()).toEqual({
+      kind: "explicit",
+      sourceId: "window:10:0",
+    });
 
-    // Staged switch abandoned until TTL elapses expires cleanly to null.
+    // Staged switch abandoned until TTL elapses returns aborted-explicit (never ambient fallback).
     expect((await coordinator.selectSource({ sourceId: "window:20:0" })).ok).toBe(true);
     clock += DEFAULT_PENDING_SWITCH_TTL_MS;
-    expect(coordinator.consumeRequestedSourceId()).toBeNull();
+    expect(coordinator.consumeDisplayMediaRequest()).toEqual({ kind: "aborted-explicit" });
+    // Subsequent ambient request resolves normally.
+    expect(coordinator.consumeDisplayMediaRequest()).toEqual({ kind: "ambient" });
+
+    // Window hide / prevented close invalidating a staged switch yields aborted-explicit.
+    expect((await coordinator.selectSource({ sourceId: "window:10:0" })).ok).toBe(true);
+    coordinator.invalidatePendingSwitch();
+    expect(coordinator.consumeDisplayMediaRequest()).toEqual({ kind: "aborted-explicit" });
+
+    // clearActiveSource invalidating a staged switch yields aborted-explicit; prepareAmbientShare resets cleanly.
+    expect((await coordinator.selectSource({ sourceId: "window:20:0" })).ok).toBe(true);
+    coordinator.clearActiveSource();
+    coordinator.prepareAmbientShare();
+    expect(coordinator.consumeDisplayMediaRequest()).toEqual({ kind: "ambient" });
+
+    // Invalidation while selectSource() is awaiting getSources cancels the switch cleanly.
+    const gate = Promise.withResolvers<void>();
+    const gatedCoordinator = createMainDisplayMediaCoordinator({
+      isWindowDestroyed: () => false,
+      getSources: async () => {
+        await gate.promise;
+        return RAW_SOURCES;
+      },
+    });
+    const pendingSelect = gatedCoordinator.selectSource({ sourceId: "window:10:0" });
+    gatedCoordinator.invalidatePendingSwitch();
+    gate.resolve();
+    expect(await pendingSelect).toEqual({
+      ok: false,
+      reason: "Screen share source switch was cancelled.",
+    });
   });
 
-  test("enforces macOS Screen Recording OS consent in listSources and selectSource", async () => {
+  test("enforces macOS Screen Recording OS consent while allowing first-time not-determined prompt in listSources and selectSource", async () => {
     let accessStatus = "denied";
     let getSourcesCalls = 0;
     const deniedEvents: string[] = [];
@@ -176,6 +227,32 @@ describe("main display-media coordinator and preference persistence", () => {
     });
     expect(getSourcesCalls).toBe(0);
 
+    // First-time `"not-determined"` invokes getSources to trigger OS prompt, then denies if still ungranted.
+    accessStatus = "not-determined";
+    expect(await coordinator.listSources()).toEqual({
+      available: false,
+      sources: [],
+      activeSourceId: null,
+      preferredSource: null,
+      reason: MACOS_SCREEN_RECORDING_DENIED_REASON,
+    });
+    expect(getSourcesCalls).toBe(1);
+
+    // When macOS transitions from `"not-determined"` -> `"granted"` during getSources, listing succeeds.
+    const promptGrantCoordinator = createMainDisplayMediaCoordinator({
+      isWindowDestroyed: () => false,
+      platform: "darwin",
+      getScreenAccessStatus: () => accessStatus,
+      getSources: async () => {
+        getSourcesCalls += 1;
+        accessStatus = "granted";
+        return RAW_SOURCES;
+      },
+    });
+    accessStatus = "not-determined";
+    expect((await promptGrantCoordinator.listSources()).available).toBe(true);
+    expect(getSourcesCalls).toBe(2);
+
     coordinator.reportPermissionDenied(MACOS_SCREEN_RECORDING_DENIED_REASON);
     coordinator.reportNeedsSourceChoice(PICKER_SOURCES);
     expect(deniedEvents).toEqual([MACOS_SCREEN_RECORDING_DENIED_REASON]);
@@ -185,7 +262,7 @@ describe("main display-media coordinator and preference persistence", () => {
     accessStatus = "granted";
     expect((await coordinator.listSources()).available).toBe(true);
     expect((await coordinator.selectSource({ sourceId: "screen:1:0" })).ok).toBe(true);
-    expect(getSourcesCalls).toBe(2);
+    expect(getSourcesCalls).toBe(4);
   });
 
   test("validates selectSource payloads strictly", () => {

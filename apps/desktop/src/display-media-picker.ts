@@ -1,9 +1,11 @@
 import {
+  getScreenRecordingAccessState,
   hasScreenRecordingAccess,
   MACOS_SCREEN_RECORDING_DENIED_REASON,
   normalizeDisplayMediaPickerSources,
   toDisplayMediaPickerSource,
   type DisplayMediaPickerSource,
+  type DisplayMediaRequestIntent,
   type DisplayMediaSourceKind,
   type DisplayMediaSourceLike,
   type DisplayMediaSourcePreference,
@@ -76,14 +78,40 @@ export function createMainDisplayMediaCoordinator(host: MainDisplayMediaCoordina
   const now = host.now ?? Date.now;
   const pendingSwitchTtlMs = host.pendingSwitchTtlMs ?? DEFAULT_PENDING_SWITCH_TTL_MS;
   let preferredSource: DisplayMediaSourcePreference | null = host.readPreference?.() ?? null;
-  let pendingRequestedSourceId: string | null = null;
-  let pendingRequestedAtMs: number | null = null;
+  type PendingRequestState =
+    | { readonly kind: "ambient" }
+    | { readonly kind: "explicit"; readonly sourceId: string; readonly stagedAtMs: number }
+    | { readonly kind: "aborted-explicit" };
+  let pendingRequest: PendingRequestState = { kind: "ambient" };
+  let pendingSwitchEpoch = 0;
   let activeSource: DisplayMediaPickerSource | null = null;
+  let pendingGrant: {
+    readonly source: DisplayMediaPickerSource;
+    readonly explicitSwitch: boolean;
+  } | null = null;
 
-  const clearPendingSwitch = () => {
-    pendingRequestedSourceId = null;
-    pendingRequestedAtMs = null;
+  const resetPendingRequestToAmbient = () => {
+    pendingSwitchEpoch += 1;
+    pendingRequest = { kind: "ambient" };
   };
+
+  /**
+   * Invalidates any staged explicit switch (e.g. on window `hide`, prevented `close`, or active
+   * share stop) by marking it `aborted-explicit` so an already-in-flight explicit `getDisplayMedia`
+   * fails closed instead of silently falling back to ambient display selection.
+   */
+  const invalidatePendingSwitch = () => {
+    pendingSwitchEpoch += 1;
+    if (pendingRequest.kind === "explicit") {
+      pendingRequest = { kind: "aborted-explicit" };
+    }
+  };
+
+  const screenRecordingAccessState = () =>
+    getScreenRecordingAccessState({
+      platform: host.platform,
+      getScreenAccessStatus: host.getScreenAccessStatus,
+    });
 
   const isScreenRecordingAllowed = () =>
     hasScreenRecordingAccess({
@@ -100,22 +128,70 @@ export function createMainDisplayMediaCoordinator(host: MainDisplayMediaCoordina
       return activeSource;
     },
 
+    prepareAmbientShare(): void {
+      resetPendingRequestToAmbient();
+      pendingGrant = null;
+    },
+
+    consumeDisplayMediaRequest(): DisplayMediaRequestIntent {
+      const current = pendingRequest;
+      pendingRequest = { kind: "ambient" };
+      if (current.kind === "aborted-explicit") {
+        return { kind: "aborted-explicit" };
+      }
+      if (current.kind === "explicit") {
+        if (now() - current.stagedAtMs >= pendingSwitchTtlMs) {
+          return { kind: "aborted-explicit" };
+        }
+        return { kind: "explicit", sourceId: current.sourceId };
+      }
+      return { kind: "ambient" };
+    },
+
     consumeRequestedSourceId(): string | null {
-      const requested = pendingRequestedSourceId;
-      const stagedAt = pendingRequestedAtMs;
-      clearPendingSwitch();
-      if (!requested || stagedAt === null) return null;
-      if (now() - stagedAt >= pendingSwitchTtlMs) return null;
-      return requested;
+      const intent = this.consumeDisplayMediaRequest();
+      return intent.kind === "explicit" ? intent.sourceId : null;
+    },
+
+    invalidatePendingSwitch(): void {
+      invalidatePendingSwitch();
     },
 
     cancelPendingSwitch(): void {
-      clearPendingSwitch();
+      resetPendingRequestToAmbient();
+      pendingGrant = null;
+    },
+
+    discardPendingGrant(): void {
+      pendingGrant = null;
+    },
+
+    commitGrantedSource(): boolean {
+      const grant = pendingGrant;
+      if (!grant) return false;
+      pendingGrant = null;
+      activeSource = grant.source;
+      if (grant.explicitSwitch) {
+        const nextPreference: DisplayMediaSourcePreference = {
+          sourceId: grant.source.id,
+          kind: grant.source.kind,
+          name: grant.source.name,
+          ...(grant.source.displayId ? { displayId: grant.source.displayId } : {}),
+        };
+        preferredSource = nextPreference;
+        try {
+          host.writePreference?.(nextPreference);
+        } catch {
+          // Persistence failure must not break active sharing.
+        }
+      }
+      return true;
     },
 
     clearActiveSource(): void {
       activeSource = null;
-      clearPendingSwitch();
+      pendingGrant = null;
+      invalidatePendingSwitch();
     },
 
     async listSources(): Promise<ScreenShareListSourcesResult> {
@@ -128,7 +204,7 @@ export function createMainDisplayMediaCoordinator(host: MainDisplayMediaCoordina
           reason: "Window is no longer available.",
         };
       }
-      if (!isScreenRecordingAllowed()) {
+      if (screenRecordingAccessState() === "denied") {
         return {
           available: false,
           sources: [],
@@ -148,6 +224,15 @@ export function createMainDisplayMediaCoordinator(host: MainDisplayMediaCoordina
             reason: "Window is no longer available.",
           };
         }
+        if (!isScreenRecordingAllowed()) {
+          return {
+            available: false,
+            sources: [],
+            activeSourceId: activeSource?.id ?? null,
+            preferredSource,
+            reason: MACOS_SCREEN_RECORDING_DENIED_REASON,
+          };
+        }
         return {
           available: true,
           sources: normalizeDisplayMediaPickerSources(rawSources),
@@ -160,7 +245,9 @@ export function createMainDisplayMediaCoordinator(host: MainDisplayMediaCoordina
           sources: [],
           activeSourceId: activeSource?.id ?? null,
           preferredSource,
-          reason: "Could not list available screens and windows.",
+          reason: isScreenRecordingAllowed()
+            ? "Could not list available screens and windows."
+            : MACOS_SCREEN_RECORDING_DENIED_REASON,
         };
       }
     },
@@ -173,33 +260,45 @@ export function createMainDisplayMediaCoordinator(host: MainDisplayMediaCoordina
       if (!payload) {
         return { ok: false, reason: "Invalid screen share source." };
       }
-      if (!isScreenRecordingAllowed()) {
-        clearPendingSwitch();
+      if (screenRecordingAccessState() === "denied") {
+        invalidatePendingSwitch();
         return { ok: false, reason: MACOS_SCREEN_RECORDING_DENIED_REASON };
       }
+      const epoch = pendingSwitchEpoch;
       let rawSources: readonly DisplayMediaSourceLike[];
       try {
         rawSources = await host.getSources({ types: ["screen", "window"] });
       } catch {
-        return { ok: false, reason: "Could not verify available screens and windows." };
+        return {
+          ok: false,
+          reason: isScreenRecordingAllowed()
+            ? "Could not verify available screens and windows."
+            : MACOS_SCREEN_RECORDING_DENIED_REASON,
+        };
       }
       if (host.isWindowDestroyed()) {
         return { ok: false, reason: "Window is no longer available." };
       }
+      if (!isScreenRecordingAllowed()) {
+        invalidatePendingSwitch();
+        return { ok: false, reason: MACOS_SCREEN_RECORDING_DENIED_REASON };
+      }
+      if (epoch !== pendingSwitchEpoch) {
+        return { ok: false, reason: "Screen share source switch was cancelled." };
+      }
       const matched = rawSources.find((candidate) => candidate.id === payload.sourceId);
       if (!matched) {
-        clearPendingSwitch();
+        invalidatePendingSwitch();
         return { ok: false, reason: "Selected screen or window is no longer available." };
       }
       const normalized = toDisplayMediaPickerSource(matched);
-      pendingRequestedSourceId = normalized.id;
-      pendingRequestedAtMs = now();
+      pendingRequest = { kind: "explicit", sourceId: normalized.id, stagedAtMs: now() };
       return { ok: true, source: normalized };
     },
 
     resetPreference(): void {
       preferredSource = null;
-      clearPendingSwitch();
+      invalidatePendingSwitch();
       try {
         host.clearPreference?.();
       } catch {
@@ -208,7 +307,8 @@ export function createMainDisplayMediaCoordinator(host: MainDisplayMediaCoordina
     },
 
     reportPermissionDenied(reason: string): void {
-      clearPendingSwitch();
+      invalidatePendingSwitch();
+      pendingGrant = null;
       if (!host.isWindowDestroyed()) {
         try {
           host.notifyPermissionDenied?.(reason);
@@ -219,7 +319,8 @@ export function createMainDisplayMediaCoordinator(host: MainDisplayMediaCoordina
     },
 
     reportNeedsSourceChoice(sources: readonly DisplayMediaPickerSource[]): void {
-      clearPendingSwitch();
+      invalidatePendingSwitch();
+      pendingGrant = null;
       if (!host.isWindowDestroyed()) {
         try {
           host.notifyNeedsSourceChoice?.(sources);
@@ -233,21 +334,9 @@ export function createMainDisplayMediaCoordinator(host: MainDisplayMediaCoordina
       source: DisplayMediaPickerSource,
       details: { explicitSwitch: boolean },
     ): void {
-      activeSource = source;
-      if (details.explicitSwitch) {
-        const nextPreference: DisplayMediaSourcePreference = {
-          sourceId: source.id,
-          kind: source.kind,
-          name: source.name,
-          ...(source.displayId ? { displayId: source.displayId } : {}),
-        };
-        preferredSource = nextPreference;
-        try {
-          host.writePreference?.(nextPreference);
-        } catch {
-          // Persistence failure must not break active sharing.
-        }
-      }
+      // Stage as a pending grant until the renderer commits the track onto the WebRTC sender so
+      // a failed switch never overwrites the still-running activeSource or preferredSource.
+      pendingGrant = { source, explicitSwitch: details.explicitSwitch };
       if (!host.isWindowDestroyed()) {
         try {
           host.notifySourceGranted?.(source);

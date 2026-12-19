@@ -205,25 +205,50 @@ export interface DisplayMediaSessionLike {
 export const MACOS_SCREEN_RECORDING_DENIED_REASON =
   "Overseer needs Screen Recording permission. Enable Screen Recording for Overseer in macOS System Settings › Privacy & Security › Screen Recording, then try again.";
 
+export type ScreenRecordingAccessState = "granted" | "prompt" | "denied";
+
 /**
- * On macOS (`darwin`), display capture requires explicit Screen Recording OS consent before
- * querying or granting `desktopCapturer` sources. Other platforms do not use macOS TCC.
+ * Resolves macOS Screen Recording TCC access state:
+ * - Non-macOS platforms do not use macOS TCC (`"granted"`).
+ * - `"granted"` allows immediate capture.
+ * - `"not-determined"` (`"prompt"`) allows calling `desktopCapturer.getSources(...)` so macOS
+ *   can display the first-time Screen Recording prompt and register Overseer in System Settings;
+ *   callers must re-check `hasScreenRecordingAccess` afterward before granting capture.
+ * - `"denied"`, `"restricted"`, missing status callbacks, or errors fail closed (`"denied"`).
+ */
+export function getScreenRecordingAccessState(options: {
+  platform?: NodeJS.Platform;
+  getScreenAccessStatus?: () => string;
+}): ScreenRecordingAccessState {
+  const platform = options.platform ?? process.platform;
+  if (platform !== "darwin") return "granted";
+  if (typeof options.getScreenAccessStatus !== "function") {
+    return options.platform !== "darwin" ? "granted" : "denied";
+  }
+  try {
+    const status = options.getScreenAccessStatus();
+    if (status === "granted") return "granted";
+    if (status === "not-determined") return "prompt";
+    return "denied";
+  } catch {
+    return "denied";
+  }
+}
+
+/**
+ * Returns true only when Screen Recording OS consent is actively granted (or on non-macOS).
  */
 export function hasScreenRecordingAccess(options: {
   platform?: NodeJS.Platform;
   getScreenAccessStatus?: () => string;
 }): boolean {
-  const platform = options.platform ?? process.platform;
-  if (platform !== "darwin") return true;
-  if (typeof options.getScreenAccessStatus !== "function") {
-    return options.platform !== "darwin";
-  }
-  try {
-    return options.getScreenAccessStatus() === "granted";
-  } catch {
-    return false;
-  }
+  return getScreenRecordingAccessState(options) === "granted";
 }
+
+export type DisplayMediaRequestIntent =
+  | { readonly kind: "ambient" }
+  | { readonly kind: "explicit"; readonly sourceId: string }
+  | { readonly kind: "aborted-explicit" };
 
 export interface DisplayMediaResolutionResult {
   readonly source: DisplayMediaSourceLike;
@@ -294,24 +319,27 @@ export function resolveIntendedDisplayMediaOutcome(
   // 2. Remembered user preference when still present in fresh sources.
   const preferred = options.preferredSource;
   if (preferred) {
-    const preferredDisplayId = normalizedDisplayId(preferred.displayId);
-    if (preferred.kind === "screen" && preferredDisplayId) {
-      const displayMatch = screenSources.find(
-        (candidate) => normalizedDisplayId(candidate.display_id) === preferredDisplayId,
-      );
-      if (displayMatch) {
-        return { ok: true, source: displayMatch, explicitSwitch: false };
+    if (preferred.kind === "screen") {
+      const preferredDisplayId = normalizedDisplayId(preferred.displayId);
+      if (preferredDisplayId) {
+        const displayMatch = screenSources.find(
+          (candidate) => normalizedDisplayId(candidate.display_id) === preferredDisplayId,
+        );
+        if (displayMatch) {
+          return { ok: true, source: displayMatch, explicitSwitch: false };
+        }
+      } else if (screenSources.length === 1) {
+        // Without a display_id, only trust reusable screen:N:0 IDs when a single screen exists.
+        // On multi-display setups (e.g. Linux with empty display_id), fall through so we never
+        // silently capture a different monitor after display reindexing.
+        const exactPreferred = sourceById.get(preferred.sourceId);
+        if (exactPreferred && displayMediaSourceKind(exactPreferred.id) === "screen") {
+          return { ok: true, source: exactPreferred, explicitSwitch: false };
+        }
       }
-    }
-    const exactPreferred = sourceById.get(preferred.sourceId);
-    if (exactPreferred) {
-      const exactDisplayId = normalizedDisplayId(exactPreferred.display_id);
-      const displayIdDisagrees =
-        preferred.kind === "screen" &&
-        preferredDisplayId !== undefined &&
-        exactDisplayId !== undefined &&
-        exactDisplayId !== preferredDisplayId;
-      if (!displayIdDisagrees) {
+    } else {
+      const exactPreferred = sourceById.get(preferred.sourceId);
+      if (exactPreferred && displayMediaSourceKind(exactPreferred.id) === "window") {
         return { ok: true, source: exactPreferred, explicitSwitch: false };
       }
     }
@@ -375,6 +403,12 @@ export interface DesktopDisplayMediaHandlerOptions {
   }) => Promise<readonly DisplayMediaSourceLike[]>;
   /** Consumes an explicit one-shot source ID selected from the optional "Switch source" picker. */
   consumeRequestedSourceId?: () => string | null | undefined;
+  /**
+   * Consumes the pending request intent (`ambient`, `explicit`, or `aborted-explicit`).
+   * When provided, takes precedence over `consumeRequestedSourceId` so a cleared/expired explicit
+   * switch fails closed rather than silently falling back to ambient selection.
+   */
+  consumeDisplayMediaRequest?: () => DisplayMediaRequestIntent;
   /** Reads the user's remembered preferred display/window for one-step ambient sharing. */
   getPreferredSource?: () => DisplayMediaSourcePreference | null | undefined;
   /** Returns `String(screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).id)`. */
@@ -440,29 +474,65 @@ export function createDesktopDisplayMediaHandler(options: DesktopDisplayMediaHan
       return;
     }
 
-    if (
-      !hasScreenRecordingAccess({
-        platform: options.platform,
-        getScreenAccessStatus: options.getScreenAccessStatus,
-      })
-    ) {
-      options.consumeRequestedSourceId?.();
+    const consumeIntent = (): DisplayMediaRequestIntent => {
+      if (typeof options.consumeDisplayMediaRequest === "function") {
+        return options.consumeDisplayMediaRequest();
+      }
+      const requested = options.consumeRequestedSourceId?.();
+      if (requested !== undefined && requested !== null) {
+        return { kind: "explicit", sourceId: requested };
+      }
+      return { kind: "ambient" };
+    };
+
+    const notifyDenied = () => {
       try {
         options.onPermissionDenied?.(MACOS_SCREEN_RECORDING_DENIED_REASON);
       } catch {
         // Observer failure must not prevent failing closed.
       }
+    };
+
+    const accessState = getScreenRecordingAccessState({
+      platform: options.platform,
+      getScreenAccessStatus: options.getScreenAccessStatus,
+    });
+    if (accessState === "denied") {
+      consumeIntent();
+      notifyDenied();
       respond({});
       return;
     }
 
-    const requestedSourceId = options.consumeRequestedSourceId?.();
+    const intent = consumeIntent();
+    if (intent.kind === "aborted-explicit") {
+      respond({});
+      return;
+    }
+
+    const requestedSourceId = intent.kind === "explicit" ? intent.sourceId : null;
     const preferredSource = options.getPreferredSource?.();
 
     void options
       .getSources({ types: ["screen", "window"] })
       .then((sources) => {
-        if (!isAuthorizedFrame(frame) || sources.length === 0) {
+        if (!isAuthorizedFrame(frame)) {
+          respond({});
+          return;
+        }
+        // On macOS, a first-time `"not-determined"` state was allowed to call `getSources` so
+        // the OS can show the Screen Recording prompt; require `"granted"` before sharing.
+        if (
+          !hasScreenRecordingAccess({
+            platform: options.platform,
+            getScreenAccessStatus: options.getScreenAccessStatus,
+          })
+        ) {
+          notifyDenied();
+          respond({});
+          return;
+        }
+        if (sources.length === 0) {
           respond({});
           return;
         }
@@ -500,6 +570,15 @@ export function createDesktopDisplayMediaHandler(options: DesktopDisplayMediaHan
         respond({ video: resolved.source });
       })
       .catch(() => {
+        if (
+          isAuthorizedFrame(frame) &&
+          !hasScreenRecordingAccess({
+            platform: options.platform,
+            getScreenAccessStatus: options.getScreenAccessStatus,
+          })
+        ) {
+          notifyDenied();
+        }
         respond({});
       });
   };

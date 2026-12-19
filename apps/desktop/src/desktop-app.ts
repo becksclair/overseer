@@ -1899,7 +1899,7 @@ const screenSharePicker = createRendererDisplayMediaSwitcher({
           pendingChosenScreenSourceName = name;
         },
         switchScreenShare: () => liveVideo.switchScreenShare(),
-        startScreenShare: () => liveVideo.startScreenShare(),
+        startScreenShare: () => liveVideo.startScreenShare({ explicitSelection: true }),
         showNotice: (message) => setCoordinatorScreenShareNotice(message),
       });
     } finally {
@@ -2067,6 +2067,12 @@ const liveVideo = createLiveVideoTransport({
     pendingChosenScreenSourceName = null;
     return chosen;
   },
+  onPrepareAmbientScreenShare: () =>
+    window.overseer.screenShare?.prepareAmbientShare().then(() => undefined),
+  onScreenShareCommitted: () =>
+    window.overseer.screenShare?.commitActiveSource().then(() => undefined),
+  onScreenShareAborted: () =>
+    window.overseer.screenShare?.discardPendingSource().then(() => undefined),
   onStopCamera: () => camera.stop("user"),
   onStateChange: (state) => {
     const isSharing = state.screenSharePhase === "on";

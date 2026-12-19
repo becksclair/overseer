@@ -637,6 +637,102 @@ describe("zero-restart camera toggle and screen share switching", () => {
     expect(screenTrack2.stopCalls).toBeGreaterThanOrEqual(1);
     expect(transport.state().notice).toBeUndefined();
     expect(transport.state().screenSharePhase).toBe("off");
+
+    // 3. Stop + immediate restart while switchScreenShare()'s replaceTrack is still pending:
+    //    - concurrent switchScreenShare() is rejected while replaceTrack is in flight
+    //    - stale switch attach MUST NOT call replaceTrack(null) over the restarted share's track.
+    const baseTrack = new FakeVideoTrack("screen-base", "Display 1");
+    const switchTrack = new FakeVideoTrack("screen-switch", "Window B");
+    const restartedTrack = new FakeVideoTrack("screen-restarted", "Display 2");
+    nextStream = new FakeVideoStream(baseTrack);
+    expect(await transport.startScreenShare()).toEqual({ started: true });
+
+    const replaceGate3 = Promise.withResolvers<void>();
+    let intercepted3 = false;
+    tx.sender.replaceTrack = async (track) => {
+      if (!intercepted3 && track === switchTrack) {
+        intercepted3 = true;
+        await replaceGate3.promise;
+        return origReplace(track);
+      }
+      return origReplace(track);
+    };
+
+    nextStream = new FakeVideoStream(switchTrack);
+    const pendingSwitch = transport.switchScreenShare();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Still switching while replaceTrack(switchTrack) is pending.
+    expect(await transport.switchScreenShare()).toEqual({ switched: false, reason: "switching" });
+
+    // User stops and immediately starts sharing Display 2 while switchTrack's replaceTrack is pending.
+    const stop3 = transport.stopScreenShare("user");
+    nextStream = new FakeVideoStream(restartedTrack);
+    const restart3 = transport.startScreenShare();
+
+    // Unblock the stale switch replaceTrack.
+    replaceGate3.resolve();
+    expect(await pendingSwitch).toEqual({ switched: false, reason: "cancelled" });
+    await stop3;
+    expect(await restart3).toEqual({ started: true });
+    expect(tx.sender.track).toBe(restartedTrack);
+    expect(transport.state().trackAttached).toBe(true);
+    expect(transport.state().screenSharePhase).toBe("on");
+    expect(transport.state().source).toBe("screen");
+    expect(switchTrack.stopCalls).toBeGreaterThanOrEqual(1);
+    expect(restartedTrack.stopCalls).toBe(0);
+  });
+
+  test("notifies ambient prep, commit, and abort hooks cleanly without leaking stale aborts", async () => {
+    const peer = new FakeVideoPeer();
+    let prepareAmbientCalls = 0;
+    let commitCalls = 0;
+    let abortCalls = 0;
+    let nextStream: VideoStreamLike = new FakeVideoStream(new FakeVideoTrack("s1", "Display 1"));
+
+    const transport = createLiveVideoTransport({
+      getCapabilities: () => ({ codecs: SAMPLE_CODECS }),
+      getDisplayMedia: async () => nextStream,
+      onPrepareAmbientScreenShare: () => {
+        prepareAmbientCalls += 1;
+      },
+      onScreenShareCommitted: () => {
+        commitCalls += 1;
+      },
+      onScreenShareAborted: () => {
+        abortCalls += 1;
+      },
+    });
+    const prep = transport.preparePeer(peer);
+    (prep.transceiver as FakeVideoTransceiver).currentDirection = "sendonly";
+    await transport.bindPeer(peer, prep);
+
+    // Ambient start calls onPrepareAmbientScreenShare and onScreenShareCommitted.
+    expect(await transport.startScreenShare()).toEqual({ started: true });
+    expect(prepareAmbientCalls).toBe(1);
+    expect(commitCalls).toBe(1);
+    expect(abortCalls).toBe(0);
+
+    // Failed switch (no live video track) calls onScreenShareAborted, NOT commit or prepareAmbient.
+    nextStream = { getTracks: () => [], getVideoTracks: () => [] };
+    expect(await transport.switchScreenShare()).toEqual({
+      switched: false,
+      reason: "no-video-track",
+    });
+    expect(prepareAmbientCalls).toBe(1);
+    expect(commitCalls).toBe(1);
+    expect(abortCalls).toBe(1);
+
+    // Explicit selection start skips onPrepareAmbientScreenShare and calls onScreenShareCommitted.
+    await transport.stopScreenShare("user");
+    nextStream = new FakeVideoStream(new FakeVideoTrack("s2", "Display 2"));
+    expect(await transport.startScreenShare({ explicitSelection: true })).toEqual({
+      started: true,
+    });
+    expect(prepareAmbientCalls).toBe(1);
+    expect(commitCalls).toBe(2);
+    expect(abortCalls).toBe(1);
   });
 
   test("reportScreenShareBlocked surfaces macOS Screen Recording notice and suppresses ambiguous-choice error regardless of IPC arrival order", async () => {

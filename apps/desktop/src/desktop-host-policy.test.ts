@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { geminiEnabled, SETTINGS_CAPABILITIES_BASE } from "@overseer/protocol";
 import {
   createDesktopDisplayMediaHandler,
+  getScreenRecordingAccessState,
   hasScreenRecordingAccess,
   installDesktopDisplayMediaHandler,
   isCurrentControlRecord,
@@ -15,6 +16,7 @@ import {
   resolveIntendedDisplayMediaSource,
   type DisplayMediaFrameLike,
   type DisplayMediaPickerSource,
+  type DisplayMediaRequestIntent,
   type DisplayMediaSourceLike,
   type DisplayMediaSourcePreference,
   type DisplayMediaStreamsGrant,
@@ -463,6 +465,35 @@ describe("desktop host policy", () => {
           handler({ frame: mainFrame, videoRequested: true }, resolve),
         ),
       ).toEqual({});
+
+      // Cleared/aborted explicit switch (e.g. window hide/stop/TTL before handler runs) MUST
+      // fail closed without calling getSources or falling back to ambient display selection.
+      let abortedGetSourcesCalls = 0;
+      const choiceEvents: Array<readonly DisplayMediaPickerSource[]> = [];
+      let nextIntent: DisplayMediaRequestIntent = { kind: "aborted-explicit" };
+      const abortedHandler = createDesktopDisplayMediaHandler({
+        getMainFrame: () => mainFrame,
+        expectedRendererUrl: rendererUrl,
+        getSources: async () => {
+          abortedGetSourcesCalls += 1;
+          return multiDisplaySources;
+        },
+        consumeDisplayMediaRequest: () => {
+          const current = nextIntent;
+          nextIntent = { kind: "ambient" };
+          return current;
+        },
+        getFocusedDisplayId: () => "202",
+        getPrimaryDisplayId: () => "101",
+        onNeedsSourceChoice: (sources) => choiceEvents.push(sources),
+      });
+      expect(
+        await new Promise<DisplayMediaStreamsGrant>((resolve) =>
+          abortedHandler({ frame: mainFrame, videoRequested: true }, resolve),
+        ),
+      ).toEqual({});
+      expect(abortedGetSourcesCalls).toBe(0);
+      expect(choiceEvents).toEqual([]);
     });
 
     test("refuses when window or frame is destroyed or navigated away during lookup", async () => {
@@ -645,7 +676,7 @@ describe("desktop host policy", () => {
       ).toBe(false);
     });
 
-    test("enforces macOS Screen Recording OS consent before calling getSources and reports System Settings guidance", async () => {
+    test("enforces macOS Screen Recording OS consent while allowing first-time not-determined prompt via getSources", async () => {
       const mainFrame: DisplayMediaFrameLike = {
         url: rendererUrl,
         isDestroyed: () => false,
@@ -653,7 +684,8 @@ describe("desktop host policy", () => {
       let getSourcesCalls = 0;
       const deniedNotices: string[] = [];
 
-      for (const deniedStatus of ["denied", "not-determined", "restricted", "unknown"]) {
+      // Explicitly denied / restricted / unknown fail closed BEFORE calling getSources.
+      for (const deniedStatus of ["denied", "restricted", "unknown"]) {
         const deniedHandler = createDesktopDisplayMediaHandler({
           getMainFrame: () => mainFrame,
           expectedRendererUrl: rendererUrl,
@@ -675,10 +707,67 @@ describe("desktop host policy", () => {
       }
 
       expect(getSourcesCalls).toBe(0);
-      expect(deniedNotices).toHaveLength(4);
+      expect(deniedNotices).toHaveLength(3);
       expect(deniedNotices[0]).toBe(MACOS_SCREEN_RECORDING_DENIED_REASON);
       expect(deniedNotices[0]).toContain("Screen Recording");
       expect(deniedNotices[0]).toContain("System Settings");
+
+      // First-time `"not-determined"` MUST call getSources so macOS triggers the OS consent
+      // prompt, and still deny cleanly if status remains ungranted afterward.
+      expect(
+        getScreenRecordingAccessState({
+          platform: "darwin",
+          getScreenAccessStatus: () => "not-determined",
+        }),
+      ).toBe("prompt");
+
+      let firstPromptStatus = "not-determined";
+      let promptGetSourcesCalls = 0;
+      const promptDeniedNotices: string[] = [];
+      const firstPromptStillDenied = createDesktopDisplayMediaHandler({
+        getMainFrame: () => mainFrame,
+        expectedRendererUrl: rendererUrl,
+        platform: "darwin",
+        getScreenAccessStatus: () => firstPromptStatus,
+        getSources: async () => {
+          promptGetSourcesCalls += 1;
+          // User dismissed or needs restart -> still not granted.
+          return multiDisplaySources;
+        },
+        getFocusedDisplayId: () => "202",
+        onPermissionDenied: (reason) => promptDeniedNotices.push(reason),
+      });
+      expect(
+        await new Promise<DisplayMediaStreamsGrant>((resolve) =>
+          firstPromptStillDenied({ frame: mainFrame, videoRequested: true }, resolve),
+        ),
+      ).toEqual({});
+      expect(promptGetSourcesCalls).toBe(1);
+      expect(promptDeniedNotices).toEqual([MACOS_SCREEN_RECORDING_DENIED_REASON]);
+
+      // First-time `"not-determined"` succeeds immediately when macOS transitions to `"granted"` during getSources.
+      firstPromptStatus = "not-determined";
+      const firstPromptGranted = createDesktopDisplayMediaHandler({
+        getMainFrame: () => mainFrame,
+        expectedRendererUrl: rendererUrl,
+        platform: "darwin",
+        getScreenAccessStatus: () => firstPromptStatus,
+        getSources: async () => {
+          promptGetSourcesCalls += 1;
+          firstPromptStatus = "granted";
+          return multiDisplaySources;
+        },
+        getFocusedDisplayId: () => "202",
+        getPrimaryDisplayId: () => "101",
+      });
+      expect(
+        await new Promise<DisplayMediaStreamsGrant>((resolve) =>
+          firstPromptGranted({ frame: mainFrame, videoRequested: true }, resolve),
+        ),
+      ).toEqual({
+        video: { id: "screen:2:0", name: "External Studio Display", display_id: "202" },
+      });
+      expect(promptGetSourcesCalls).toBe(2);
 
       // Missing probe on explicit darwin fails closed; Linux ignores macOS Screen Recording status.
       expect(hasScreenRecordingAccess({ platform: "darwin" })).toBe(false);
@@ -716,7 +805,7 @@ describe("desktop host policy", () => {
       });
     });
 
-    test("surfaces onNeedsSourceChoice on multi-display Linux with empty display_id instead of deadlocking", async () => {
+    test("surfaces onNeedsSourceChoice on multi-display Linux with empty display_id even when an empty-displayId screen was remembered", async () => {
       const mainFrame: DisplayMediaFrameLike = {
         url: rendererUrl,
         isDestroyed: () => false,
@@ -734,12 +823,48 @@ describe("desktop host policy", () => {
         }),
       ).toEqual({ ok: false, reason: "ambiguous-displays" });
 
+      // Remembered screen WITHOUT displayId MUST NOT trust reusable screen:1:0 on multi-display Linux.
+      expect(
+        resolveIntendedDisplayMediaOutcome(linuxMultiDisplay, {
+          preferredSource: {
+            sourceId: "screen:1:0",
+            kind: "screen",
+            name: "Screen 2 (HDMI-1)",
+          },
+          focusedDisplayId: "101",
+          primaryDisplayId: "101",
+        }),
+      ).toEqual({ ok: false, reason: "ambiguous-displays" });
+
+      // Single-display Linux without displayId still resolves cleanly.
+      expect(
+        resolveIntendedDisplayMediaOutcome(
+          [{ id: "screen:0:0", name: "Entire Screen", display_id: "" }],
+          {
+            preferredSource: {
+              sourceId: "screen:0:0",
+              kind: "screen",
+              name: "Entire Screen",
+            },
+          },
+        ),
+      ).toEqual({
+        ok: true,
+        source: { id: "screen:0:0", name: "Entire Screen", display_id: "" },
+        explicitSwitch: false,
+      });
+
       const choicePrompts: Array<readonly DisplayMediaPickerSource[]> = [];
       const handler = createDesktopDisplayMediaHandler({
         getMainFrame: () => mainFrame,
         expectedRendererUrl: rendererUrl,
         platform: "linux",
         getSources: async () => linuxMultiDisplay,
+        getPreferredSource: () => ({
+          sourceId: "screen:1:0",
+          kind: "screen",
+          name: "Screen 2 (HDMI-1)",
+        }),
         getFocusedDisplayId: () => "101",
         getPrimaryDisplayId: () => "101",
         onNeedsSourceChoice: (sources) => choicePrompts.push(sources),
@@ -781,12 +906,15 @@ describe("desktop host policy", () => {
       expect(main).toContain('systemPreferences.getMediaAccessStatus("screen")');
       expect(main).toContain("screen.getDisplayNearestPoint(screen.getCursorScreenPoint())");
       expect(main).toContain("screen.getPrimaryDisplay()");
-      expect(main).toContain("consumeRequestedSourceId:");
+      expect(main).toContain("consumeDisplayMediaRequest:");
       expect(main).toContain("getPreferredSource:");
       expect(main).toContain("onPermissionDenied:");
       expect(main).toContain("onNeedsSourceChoice:");
       expect(main).toContain('window.webContents.ipc.handle("screen-share-list-sources"');
       expect(main).toContain('window.webContents.ipc.handle("screen-share-select-source"');
+      expect(main).toContain('window.webContents.ipc.handle("screen-share-prepare-ambient"');
+      expect(main).toContain('window.webContents.ipc.handle("screen-share-commit-source"');
+      expect(main).toContain('window.webContents.ipc.handle("screen-share-discard-pending-grant"');
       expect(main).toContain('window.webContents.ipc.handle("screen-share-stopped"');
       expect(main).toContain("isWindowDestroyed:");
     });

@@ -957,9 +957,23 @@ function createWindow() {
       ? displayMediaCoordinator.selectSource(payload)
       : { ok: false, reason: "Screen share selection must come from the desktop window." },
   );
+  window.webContents.ipc.handle("screen-share-prepare-ambient", (event) => {
+    if (!fromDesktopPage(event)) return false;
+    displayMediaCoordinator.prepareAmbientShare();
+    return true;
+  });
   window.webContents.ipc.handle("screen-share-cancel-switch", (event) => {
     if (!fromDesktopPage(event)) return false;
     displayMediaCoordinator.cancelPendingSwitch();
+    return true;
+  });
+  window.webContents.ipc.handle("screen-share-commit-source", (event) => {
+    if (!fromDesktopPage(event)) return false;
+    return displayMediaCoordinator.commitGrantedSource();
+  });
+  window.webContents.ipc.handle("screen-share-discard-pending-grant", (event) => {
+    if (!fromDesktopPage(event)) return false;
+    displayMediaCoordinator.discardPendingGrant();
     return true;
   });
   window.webContents.ipc.handle("screen-share-stopped", (event) => {
@@ -969,13 +983,13 @@ function createWindow() {
   });
   window.on("close", (event) => {
     if (event.defaultPrevented) {
-      displayMediaCoordinator.cancelPendingSwitch();
+      displayMediaCoordinator.invalidatePendingSwitch();
       return;
     }
     stopScreenShareForWindow("window-closed");
   });
   window.on("hide", () => {
-    displayMediaCoordinator.cancelPendingSwitch();
+    displayMediaCoordinator.invalidatePendingSwitch();
   });
   const stopScreenShareOnQuit = () => stopScreenShareForWindow("window-closed");
   app.on("before-quit", stopScreenShareOnQuit);
@@ -990,7 +1004,7 @@ function createWindow() {
     platform: process.platform,
     getScreenAccessStatus: () => systemPreferences.getMediaAccessStatus("screen"),
     getSources: (opts) => desktopCapturer.getSources(opts),
-    consumeRequestedSourceId: () => displayMediaCoordinator.consumeRequestedSourceId(),
+    consumeDisplayMediaRequest: () => displayMediaCoordinator.consumeDisplayMediaRequest(),
     getPreferredSource: () => displayMediaCoordinator.getPreferredSource(),
     getFocusedDisplayId: () => {
       try {

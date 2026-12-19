@@ -109,7 +109,10 @@ interface Window {
       selectSource(
         payload: import("./display-media-picker.ts").ScreenShareSelectSourcePayload,
       ): Promise<import("./display-media-picker.ts").ScreenShareSelectSourceResult>;
+      prepareAmbientShare(): Promise<boolean>;
       cancelSwitch(): Promise<boolean>;
+      commitActiveSource(): Promise<boolean>;
+      discardPendingSource(): Promise<boolean>;
       notifyStopped(): Promise<boolean>;
       onSourceGranted(
         listener: (source: import("./desktop-host-policy.ts").DisplayMediaPickerSource) => void,

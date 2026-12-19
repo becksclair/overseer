@@ -102,7 +102,10 @@ if (regionOverlay) {
       listSources: () => ipcRenderer.invoke("screen-share-list-sources"),
       selectSource: (payload: import("./display-media-picker.ts").ScreenShareSelectSourcePayload) =>
         ipcRenderer.invoke("screen-share-select-source", payload),
+      prepareAmbientShare: () => ipcRenderer.invoke("screen-share-prepare-ambient"),
       cancelSwitch: () => ipcRenderer.invoke("screen-share-cancel-switch"),
+      commitActiveSource: () => ipcRenderer.invoke("screen-share-commit-source"),
+      discardPendingSource: () => ipcRenderer.invoke("screen-share-discard-pending-grant"),
       notifyStopped: () => ipcRenderer.invoke("screen-share-stopped"),
       onSourceGranted: (
         listener: (source: import("./desktop-host-policy.ts").DisplayMediaPickerSource) => void,
