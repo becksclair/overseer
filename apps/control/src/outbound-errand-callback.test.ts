@@ -1403,6 +1403,16 @@ describe("Autonomous guardrails: business hours, retry cap, alternate venues + s
     expect(control.placeCalls).toEqual([REPAIR_SHOP_NUMBER]);
   });
 
+  test("standing policy secrets are refused before persistence or dial",async()=>{
+    const control=new FakePhoneLineControl();
+    const orch=new OutboundErrandOrchestrator({getPhoneLineSettings:()=>makeSettings(),phoneLineControl:control,asyncScrubber:async text=>text.replaceAll("synthetic-secret","[redacted]"),schedulerIntervalMs:0});
+    cleanups.push(()=>orch.close());
+    const result=await orch.executeOutboundErrand("owner",{goal:"Check quote",phoneNumber:REPAIR_SHOP_NUMBER,policy:{standingPreferences:["synthetic-secret"]}});
+    expect(result.status).toBe("unavailable");
+    expect(orch.getErrand(result.errandId)).toBeUndefined();
+    expect(control.placeCalls).toEqual([]);
+  });
+
   test("standing policy auto-authorizes in-policy budgets, fees, substitutions, and preferences without nagging Bex, while out-of-policy creates a decision card", async () => {
     const chats: OwnerChatDeliveryInput[] = [];
     const control = new FakePhoneLineControl();
@@ -1429,8 +1439,8 @@ describe("Autonomous guardrails: business hours, retry cap, alternate venues + s
       },
     });
     if (dialed.status !== "dialing") throw new Error("Expected dialing");
-    expect(dialed.brief.renderedPrompt).toContain("70 €");
-    expect(dialed.brief.renderedPrompt).toContain("organic pads");
+    expect(dialed.brief.renderedPrompt).not.toContain("70 €");
+    expect(dialed.brief.renderedPrompt).not.toContain("organic pads");
 
     orch.claimPendingOutboundCall({
       phoneSessionId: "phone-policy-1",
@@ -1462,6 +1472,7 @@ describe("Autonomous guardrails: business hours, retry cap, alternate venues + s
       createdAt: "2026-12-19T11:02:00.000Z",
     });
     expect(inSub.channel).toBe("standing_policy");
+    expect(inSub.note).not.toContain("organic pads");
     expect(chats).toHaveLength(0);
 
     // Out-of-policy fee (25 € > 10 € cap) -> escalates to Bex & creates durable decision card!

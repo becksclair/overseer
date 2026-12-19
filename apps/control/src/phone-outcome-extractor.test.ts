@@ -414,6 +414,8 @@ describe("extractSpeakerAttributedOutcome", () => {
     ).toBeUndefined();
     for (const summary of [
       "68 € plus a 5 € delivery fee.",
+      "68 € plus 5 € delivery.",
+      "The order is 68 euros plus 5 euros for delivery.",
       "68 € más un suplemento de 5 €.",
       "68 € + 5 € delivery fee.",
       "68 € before delivery. Fee is 5 €.",
@@ -422,6 +424,18 @@ describe("extractSpeakerAttributedOutcome", () => {
         tryResolveEscalationByStandingPolicy(
           { maxBudgetEur: 70, maxFeeEur: 10 },
           { summary, question: "Approve?" },
+        ),
+      ).toBeUndefined();
+    }
+    for (const [summary, question] of [
+      ["Oat milk is sold out.", "Can they swap it for dairy milk?"],
+      ["Organic ceramic pads are sold out.", "Should I accept steel pads instead?"],
+      ["The repair price is 45 €.", "Can they share my address with a courier?"],
+    ] as const) {
+      expect(
+        tryResolveEscalationByStandingPolicy(
+          { maxBudgetEur: 50, approvedSubstitutions: ["organic ceramic pads", "oat milk"] },
+          { summary, question },
         ),
       ).toBeUndefined();
     }

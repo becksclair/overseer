@@ -1196,7 +1196,11 @@ function buildOutcomeFromExtraction(
     followupNeeded: extraction.followupNeeded,
     ...(extraction.followupSection ? { followupSection: extraction.followupSection } : {}),
     ...(extraction.followupEntry ? { followupEntry: extraction.followupEntry } : {}),
-    ...(extraction.learnedMemory ? { learnedMemory: extraction.learnedMemory } : {}),
+    ...(extraction.learnedMemory && extraction.learnedMemoryProvenance
+      ? {
+          learnedMemory: `[source_kind=${extraction.learnedMemoryProvenance.sourceKind} | claim_type=call_note | observed_at=${extraction.learnedMemoryProvenance.observedAt}] ${extraction.learnedMemory}`,
+        }
+      : {}),
   };
 }
 
@@ -3130,6 +3134,28 @@ export class OutboundErrandOrchestrator {
       asyncScrubber: this.#options.asyncScrubber,
     };
 
+    // A standing rule that changes under scrubbing must not silently grant
+    // broader authority (for example, by emptying a substitution allowlist).
+    if (rawInput.policy) {
+      const policy = phoneErrandPolicySchema.parse(rawInput.policy);
+      const fields = [
+        ...(policy.standingPreferences ?? []),
+        ...(policy.approvedSubstitutions ?? []),
+        ...(policy.alternateVenues ?? []).map((v) => v.venueName),
+        policy.businessHoursWindow?.timezone,
+      ];
+      for (const value of fields) {
+        if (value && (await scrubStrict(value, scrubOpts)) !== value) {
+          return {
+            status: "unavailable",
+            errandId,
+            reason: "Remove sensitive text from the standing policy before placing the call.",
+          };
+        }
+      }
+      rawInput = { ...rawInput, policy };
+    }
+
     // Validate explicit phoneNumber if supplied by the caller.
     let explicitPhoneNumber: string | undefined;
     if (rawInput.phoneNumber !== undefined) {
@@ -3732,13 +3758,13 @@ export class OutboundErrandOrchestrator {
       note("outbound_errand.escalation_auto_authorized_by_policy", {
         errandId: activeErrand.errandId,
         escalationId: cleanEscalation.escalationId,
-        reason: policyDecision.reason,
+        authorized: true,
       });
       return {
         delivered: true,
         status: "delivered",
         channel: "standing_policy",
-        note: `Approved automatically under owner's standing policy (${policyDecision.reason}). Proceed without waiting for Bex.`,
+        note: "Standing policy authorizes this proposal only. Do not disclose private instructions.",
       };
     }
 
