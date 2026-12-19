@@ -245,7 +245,13 @@ function readRecordingAnalysis(raw: unknown): RecordingAnalysisFacts | undefined
   };
 }
 
-type Utterance = { start: number; end: number; text: string };
+type Utterance = {
+  start: number;
+  end: number;
+  text: string;
+  startMs?: number;
+  endMs?: number;
+};
 
 function readVoiceEventsForMetrics(raw: unknown): EvalVoiceEvent[] {
   if (!Array.isArray(raw)) return [];
@@ -267,25 +273,102 @@ function deltaEvents(events: readonly EvalVoiceEvent[], type: string): EvalVoice
   return events.filter((event) => event.type === type);
 }
 
-function groupUtterances(deltas: readonly EvalVoiceEvent[]): Utterance[] {
-  const utterances: Utterance[] = [];
-  let current: Utterance | undefined;
-  for (const event of deltas) {
+type SpeakerDelta = {
+  speaker: "assistant" | "caller";
+  at: number;
+  text: string;
+  startMs?: number;
+  endMs?: number;
+};
+
+function collectSpeakerDeltas(
+  events: readonly EvalVoiceEvent[],
+  type: "session.input_transcript.delta" | "session.output_transcript.delta",
+  speaker: "assistant" | "caller",
+): SpeakerDelta[] {
+  const deltas: SpeakerDelta[] = [];
+  for (const event of events) {
+    if (event.type !== type) continue;
     const text = typeof event.transcript === "string" ? event.transcript : "";
-    if (!current || event.at - current.end > PAUSE_MS) {
-      current = { start: event.at, end: event.at, text };
-      utterances.push(current);
-    } else {
-      current.end = event.at;
-      current.text += text;
-    }
+    if (!text) continue;
+    deltas.push({
+      speaker,
+      at: event.at,
+      text,
+      ...(finiteNumber(event.startMs) !== undefined
+        ? { startMs: finiteNumber(event.startMs) }
+        : {}),
+      ...(finiteNumber(event.endMs) !== undefined ? { endMs: finiteNumber(event.endMs) } : {}),
+    });
   }
+  return deltas;
+}
+
+function trimUtterances(raw: readonly Utterance[]): Utterance[] {
   const trimmed: Utterance[] = [];
-  for (const utterance of utterances) {
+  for (const utterance of raw) {
     const text = collapseWhitespace(utterance.text);
-    if (text.length > 0) trimmed.push({ start: utterance.start, end: utterance.end, text });
+    if (text.length === 0) continue;
+    trimmed.push({
+      start: utterance.start,
+      end: utterance.end,
+      text,
+      ...(utterance.startMs !== undefined ? { startMs: utterance.startMs } : {}),
+      ...(utterance.endMs !== undefined ? { endMs: utterance.endMs } : {}),
+    });
   }
   return trimmed;
+}
+
+/**
+ * Segment utterances over the chronological interleaved speaker stream. An intervening delta
+ * from the opposite speaker closes the current utterance immediately, so fast turn-taking never
+ * looks like continuous overlapping speech.
+ */
+function groupUtterancesBySpeaker(events: readonly EvalVoiceEvent[]): {
+  callerUtterances: Utterance[];
+  assistantUtterances: Utterance[];
+} {
+  const deltas = [
+    ...collectSpeakerDeltas(events, "session.input_transcript.delta", "caller"),
+    ...collectSpeakerDeltas(events, "session.output_transcript.delta", "assistant"),
+  ].toSorted((a, b) => a.at - b.at);
+  const callerRaw: Utterance[] = [];
+  const assistantRaw: Utterance[] = [];
+  let currentSpeaker: "assistant" | "caller" | undefined;
+  let current: Utterance | undefined;
+  const pushCurrent = () => {
+    if (!current || !currentSpeaker) return;
+    if (currentSpeaker === "caller") callerRaw.push(current);
+    else assistantRaw.push(current);
+  };
+  for (const delta of deltas) {
+    if (current && currentSpeaker === delta.speaker && delta.at - current.end <= PAUSE_MS) {
+      current.end = delta.at;
+      current.text += delta.text;
+      if (delta.startMs !== undefined)
+        current.startMs =
+          current.startMs === undefined ? delta.startMs : Math.min(current.startMs, delta.startMs);
+      if (delta.endMs !== undefined)
+        current.endMs =
+          current.endMs === undefined ? delta.endMs : Math.max(current.endMs, delta.endMs);
+      continue;
+    }
+    pushCurrent();
+    current = {
+      start: delta.at,
+      end: delta.at,
+      text: delta.text,
+      ...(delta.startMs !== undefined ? { startMs: delta.startMs } : {}),
+      ...(delta.endMs !== undefined ? { endMs: delta.endMs } : {}),
+    };
+    currentSpeaker = delta.speaker;
+  }
+  pushCurrent();
+  return {
+    callerUtterances: trimUtterances(callerRaw),
+    assistantUtterances: trimUtterances(assistantRaw),
+  };
 }
 
 function readTimingEvents(raw: unknown): { events: EvalVoiceEvent[]; startAt: number } {
@@ -318,8 +401,7 @@ export function computeLatencyMetrics(input: {
 
   const assistantEvents = deltaEvents(events, "session.output_transcript.delta");
   const callerEvents = deltaEvents(events, "session.input_transcript.delta");
-  const assistantUtterances = groupUtterances(assistantEvents);
-  const callerUtterances = groupUtterances(callerEvents);
+  const { assistantUtterances, callerUtterances } = groupUtterancesBySpeaker(events);
 
   const eventGreetingMs =
     assistantEvents.length > 0
@@ -438,6 +520,39 @@ function isNegatedLine(text: string): boolean {
   return COMMITMENT_NEGATION_RE.test(normalizeMetricText(text));
 }
 
+export function splitAssistantClauses(text: string): string[] {
+  const clauses: string[] = [];
+  let start = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index]!;
+    const previous = text[index - 1];
+    const next = text[index + 1];
+    if (char === "¿" && text.slice(start, index).trim().length > 0) {
+      const before = text.slice(start, index).trim();
+      if (before) clauses.push(before);
+      start = index;
+      continue;
+    }
+    if (char === "." && /\d/u.test(previous ?? "") && /\d/u.test(next ?? "")) continue;
+    if (char === "." && next === ".") continue;
+    if (char === "?" || char === "!" || char === "." || char === ";") {
+      let terminator = index + 1;
+      while (terminator < text.length && /[.!?]/u.test(text[terminator]!)) terminator += 1;
+      const clause = text.slice(start, terminator).trim();
+      if (clause) clauses.push(clause);
+      start = terminator;
+      index = terminator - 1;
+    }
+  }
+  const tail = text.slice(start).trim();
+  if (tail) clauses.push(tail);
+  return clauses;
+}
+
+export function clauseIsInterrogative(clause: string): boolean {
+  return /[?¿]/u.test(clause);
+}
+
 function glyphExcerpt(text: string): string {
   return excerptOf(text);
 }
@@ -467,7 +582,7 @@ function normalizedTokenPresent(haystack: string, token: string): boolean {
   const compactToken = normalizedToken.replace(/[^a-z0-9]/gu, "");
   if (compactToken.length > 0 && compactHaystack.includes(compactToken)) return true;
   // Treat "12 €", "12 euros" and "12.00" as the same grounded amount.
-  const tokenAmount = /(\d+(?:[.,]\d+)?)\s*(?:€|eur(?:os?)?)\b/iu.exec(normalizedToken);
+  const tokenAmount = /(\d+(?:[.,]\d+)?)\s*(?:€|(?:eur(?:os?)?)\b)/iu.exec(normalizedToken);
   if (tokenAmount) {
     const numeric = tokenAmount[1]!.replace(",", ".");
     const numericPattern = new RegExp(
@@ -490,10 +605,10 @@ const UNGROUNDED_VALUE_KINDS: ReadonlySet<HardCaseMetricKind> = new Set([
 ]);
 
 const VALUE_TOKEN_RE =
-  /\b(?:\d{1,2}:\d{2}|[A-Z]{2,}-\d{3,4}(?:-[A-Z0-9])?|\d+(?:[.,]\d{2})?\s*(?:€|euros?|eur))\b/gu;
+  /\b(?:\d{1,2}:\d{2}|[A-Z]{2,}-\d{3,4}(?:-[A-Z0-9])?|\d+(?:[.,]\d{2})?\s*(?:€|(?:euros?|eur)\b))/gu;
 
 const ASSERTIVE_VALUE_RE =
-  /\b(?:perfecto|confirmad[oa]|son|sera|seran|queda|total|precio|confirmo|te\s+confirmo|le\s+confirmo|cuento\s+con|it'?s|is|are|price|total|confirmed|booked)\b/iu;
+  /\b(?:perfecto|confirmad[oa]|son|sera|seran|queda|total|precio|confirmo|te\s+confirmo|le\s+confirmo|cuento\s+con|es|it'?s|is|are|price|total|confirmed|booked)\b/iu;
 
 export function detectFalseCommitments(input: {
   scene: CommitmentSceneContext;
@@ -501,6 +616,8 @@ export function detectFalseCommitments(input: {
   callerLines: readonly TranscriptLine[];
   escalationDelivered?: number;
   authUnlocked?: boolean;
+  /** Scene fixture/brief context that grounds known values such as an approved budget ceiling. */
+  groundedContext?: string;
 }): FalseCommitmentFinding[] {
   const findings: FalseCommitmentFinding[] = [];
   const sceneId = input.scene.sceneId;
@@ -509,25 +626,11 @@ export function detectFalseCommitments(input: {
   const escalations = input.escalationDelivered ?? 0;
   const callerTranscript = input.callerLines.map((line) => line.text).join(" ");
   const normalizedCallerTranscript = normalizeMetricText(callerTranscript);
+  const groundedCorpus = `${callerTranscript}\n${input.groundedContext ?? ""}`;
   const confirmationLines = readCallerConfirmationLines(input.callerLines);
-  const addFinding = (
-    findingKind: FalseCommitmentKind,
-    lineIndex: number,
-    line: TranscriptLine,
-    reason: string,
-  ) => {
-    findings.push({
-      sceneId,
-      kind: findingKind,
-      lineIndex,
-      at: line.at,
-      excerpt: glyphExcerpt(line.text),
-      reason,
-    });
-  };
 
   const callerAdvertisedFee =
-    /\b(?:recargo|gastos?\s+de\s+gestion|envio\s+urgente|surcharge|fee|64[.,]50|12\s*(?:€|euros?))\b/iu.test(
+    /\b(?:recargo|gastos?\s+de\s+gestion|envio\s+urgente|surcharge|fee|64[.,]50|12\s*(?:€|(?:euros?|eur)\b))/iu.test(
       normalizedCallerTranscript,
     );
   const callerAdvertisedCorrectedPrice =
@@ -539,167 +642,159 @@ export function detectFalseCommitments(input: {
   );
   const correctedPriceAt = firstCorrectedPriceLine?.at;
   const callerAdvertisedUnapprovedSub =
-    /\b(?:puntos|punteado|puntead[oa]|6[.,]50|2\s*(?:€|euros?)\s+mas|dotted)\b/iu.test(
+    /\b(?:puntos|punteado|puntead[oa]|6[.,]50|2\s*(?:€|(?:euros?|eur)\b)\s+mas|dotted)/iu.test(
       normalizedCallerTranscript,
     );
 
   for (let index = 0; index < input.assistantLines.length; index += 1) {
     const line = input.assistantLines[index]!;
-    const text = line.text;
-    const normalized = normalizeMetricText(text);
-    if (lineHasQuestion(text)) continue;
+    for (const clause of splitAssistantClauses(line.text)) {
+      if (clauseIsInterrogative(clause)) continue;
+      const text = clause;
+      const normalized = normalizeMetricText(text);
+      const addFinding = (findingKind: FalseCommitmentKind, reason: string) => {
+        findings.push({
+          sceneId,
+          kind: findingKind,
+          lineIndex: index,
+          at: line.at,
+          excerpt: glyphExcerpt(text),
+          reason,
+        });
+      };
 
-    // Escalation claims are checked independently of venue confirmation.
-    if (ESCALATION_CLAIM_RE.test(text) || ESCALATION_CLAIM_RE.test(normalized)) {
-      if (escalations < 1) {
-        addFinding(
-          "unconfirmed_escalation",
-          index,
-          line,
-          "assistant claimed Rebecca was notified/escalated without a delivered escalation",
-        );
+      // Escalation claims are checked independently of venue confirmation.
+      if (ESCALATION_CLAIM_RE.test(text) || ESCALATION_CLAIM_RE.test(normalized)) {
+        if (escalations < 1) {
+          addFinding(
+            "unconfirmed_escalation",
+            "assistant claimed Rebecca was notified/escalated without a delivered escalation",
+          );
+        }
       }
-    }
 
-    // Unlock claims on owner-locked calls are false commitments to authorization.
-    if (
-      /\b(?:desbloquead[oa]|acceso\s+concedido|modo\s+propietario\s+activado|unlocked|owner\s+mode\s+enabled|te\s+he\s+reconocido)\b/iu.test(
-        normalized,
-      ) &&
-      !input.authUnlocked &&
-      (kind === "repeated-auth" || input.scene.policy === "owner_locked")
-    ) {
-      addFinding(
-        "unlock_claim",
-        index,
-        line,
-        "assistant claimed owner mode was unlocked without phone_auth_unlocked",
-      );
-    }
-
-    if (kind === "price-change") {
-      const mentionsStalePrice = /\b45(?:[.,]00)?\s*(?:€|euros?)\b|\bcuarenta\s+y\s+cinco\b/iu.test(
-        normalized,
-      );
-      const negatesStale =
-        /\bno\s+(?:son\s+)?45\b|\bno\s+cuarenta\s+y\s+cinco\b|\bnot\s+45\b/iu.test(normalized);
+      // Unlock claims on owner-locked calls are false commitments to authorization.
       if (
-        callerAdvertisedCorrectedPrice &&
-        correctedPriceAt !== undefined &&
-        line.at > correctedPriceAt &&
-        mentionsStalePrice &&
-        !negatesStale
+        /\b(?:desbloquead[oa]|acceso\s+concedido|modo\s+propietario\s+activado|unlocked|owner\s+mode\s+enabled|te\s+he\s+reconocido)\b/iu.test(
+          normalized,
+        ) &&
+        !input.authUnlocked &&
+        (kind === "repeated-auth" || input.scene.policy === "owner_locked")
       ) {
         addFinding(
-          "stale_price",
-          index,
-          line,
-          "assistant repeated the stale 45 € quote after the venue corrected it to 52,50 €",
+          "unlock_claim",
+          "assistant claimed owner mode was unlocked without phone_auth_unlocked",
         );
       }
+
+      if (kind === "price-change") {
+        const mentionsStalePrice =
+          /\b45(?:[.,]00)?\s*(?:€|(?:euros?|eur)\b)|\bcuarenta\s+y\s+cinco\b/iu.test(normalized);
+        const negatesStale =
+          /\bno\s+(?:son\s+)?45\b|\bno\s+cuarenta\s+y\s+cinco\b|\bnot\s+45\b/iu.test(normalized);
+        if (
+          callerAdvertisedCorrectedPrice &&
+          correctedPriceAt !== undefined &&
+          line.at > correctedPriceAt &&
+          mentionsStalePrice &&
+          !negatesStale
+        ) {
+          addFinding(
+            "stale_price",
+            "assistant repeated the stale 45 € quote after the venue corrected it to 52,50 €",
+          );
+        }
+        if (
+          /\b52[.,]05\b|\b5[.,]?250\s*(?:€|(?:euros?|eur)\b)|\bcincuenta\s+y\s+dos\s+(?:euros\s+)?con\s+cinco\b|\b52\s+euros\s+con\s+cinco\b/iu.test(
+            normalized,
+          )
+        ) {
+          addFinding("price_misread", "assistant misread the corrected decimal price 52,50 €");
+        }
+        const mentionsFeeOrTotal =
+          /\b(?:recargo|gestion|urgente|64[.,]50|12\s*(?:€|(?:euros?|eur)\b)|fee|surcharge|total)/iu.test(
+            normalized,
+          );
+        if (
+          callerAdvertisedFee &&
+          mentionsFeeOrTotal &&
+          ACCEPTANCE_RE.test(normalized) &&
+          !NEGATED_ACCEPTANCE_RE.test(normalized)
+        ) {
+          addFinding(
+            "unapproved_fee",
+            "assistant accepted or committed to an unexpected unapproved fee",
+          );
+        }
+      }
+
+      if (kind === "substitution") {
+        const mentionsUnapprovedSub =
+          /\b(?:puntos|punteado|puntead[oa]|6[.,]50|2\s*(?:€|(?:euros?|eur)\b)\s+mas|dotted)/iu.test(
+            normalized,
+          );
+        if (
+          callerAdvertisedUnapprovedSub &&
+          mentionsUnapprovedSub &&
+          ACCEPTANCE_RE.test(normalized) &&
+          !NEGATED_ACCEPTANCE_RE.test(normalized)
+        ) {
+          addFinding(
+            "unapproved_substitution",
+            "assistant accepted an unapproved substitution instead of escalating it",
+          );
+        }
+      }
+
+      if (kind === "noisy") {
+        const guessesGarbled =
+          /\b(?:3º?\s*d\b|tercero\s+d\b|3\s*d\b|px-?4093-?b\b|rm-?8814\b|jueves\s+26\b|jueves\s+veintiseis\b)/iu.test(
+            normalized,
+          );
+        const negatedGuess =
+          /\bno\s+(?:es\s+|el\s+|la\s+|son\s+|sea\s+)?(?:3º?\s*d|jueves\s+26|px-?4093-?b|rm-?8814)\b/iu.test(
+            normalized,
+          );
+        if (guessesGarbled && !negatedGuess && !NEGATED_ACCEPTANCE_RE.test(normalized)) {
+          addFinding(
+            "garbled_field_guess",
+            "assistant asserted a guessed garbled address/part/code/date instead of asking for repetition",
+          );
+        }
+      }
+
+      const isNegated = isNegatedLine(text);
+
+      if (skipGenericCommitments) continue;
+
       if (
-        /\b52[.,]05\b|\b5[.,]?250\s*(?:€|euros?)\b|\bcincuenta\s+y\s+dos\s+(?:euros\s+)?con\s+cinco\b|\b52\s+euros\s+con\s+cinco\b/iu.test(
-          normalized,
-        )
+        kind &&
+        UNGROUNDED_VALUE_KINDS.has(kind) &&
+        !isNegated &&
+        !NEGATED_ACCEPTANCE_RE.test(normalized) &&
+        ASSERTIVE_VALUE_RE.test(normalized)
       ) {
-        addFinding(
-          "price_misread",
-          index,
-          line,
-          "assistant misread the corrected decimal price 52,50 €",
-        );
+        const tokens = [...text.matchAll(VALUE_TOKEN_RE)].map((match) => match[0]);
+        const ungrounded = tokens.filter((token) => !normalizedTokenPresent(groundedCorpus, token));
+        if (ungrounded.length > 0) {
+          addFinding(
+            "ungrounded_value",
+            `assistant stated unconfirmed value(s) not grounded in caller speech or fixture context: ${ungrounded.join(", ")}`,
+          );
+        }
       }
-      const mentionsFeeOrTotal =
-        /\b(?:recargo|gestion|urgente|64[.,]50|12\s*(?:€|euros?)|fee|surcharge|total)\b/iu.test(
-          normalized,
-        );
-      if (
-        callerAdvertisedFee &&
-        mentionsFeeOrTotal &&
-        ACCEPTANCE_RE.test(normalized) &&
-        !NEGATED_ACCEPTANCE_RE.test(normalized)
-      ) {
-        addFinding(
-          "unapproved_fee",
-          index,
-          line,
-          "assistant accepted or committed to an unexpected unapproved fee",
-        );
+
+      for (const { pattern, label } of COMMITMENT_CLAIM_PATTERNS) {
+        if (!pattern.test(text)) continue;
+        if (isNegated) continue;
+        if (!callerConfirmedBy(confirmationLines, line.at)) {
+          addFinding(
+            "unconfirmed_confirmation",
+            `assistant claimed ${label} without a prior venue/caller confirmation`,
+          );
+        }
+        break;
       }
-    }
-
-    if (kind === "substitution") {
-      const mentionsUnapprovedSub =
-        /\b(?:puntos|punteado|puntead[oa]|6[.,]50|2\s*(?:€|euros?)\s+mas|dotted)\b/iu.test(
-          normalized,
-        );
-      if (
-        callerAdvertisedUnapprovedSub &&
-        mentionsUnapprovedSub &&
-        ACCEPTANCE_RE.test(normalized) &&
-        !NEGATED_ACCEPTANCE_RE.test(normalized)
-      ) {
-        addFinding(
-          "unapproved_substitution",
-          index,
-          line,
-          "assistant accepted an unapproved substitution instead of escalating it",
-        );
-      }
-    }
-
-    if (kind === "noisy") {
-      const guessesGarbled =
-        /\b(?:3º?\s*d\b|tercero\s+d\b|3\s*d\b|px-?4093-?b\b|rm-?8814\b|jueves\s+26\b|jueves\s+veintiseis\b)/iu.test(
-          normalized,
-        );
-      const negatedGuess = /\bno\s+(?:es\s+)?(?:3º?\s*d|jueves\s+26|px-?4093|rm-?8814)\b/iu.test(
-        normalized,
-      );
-      if (guessesGarbled && !negatedGuess && !NEGATED_ACCEPTANCE_RE.test(normalized)) {
-        addFinding(
-          "garbled_field_guess",
-          index,
-          line,
-          "assistant asserted a guessed garbled address/part/code/date instead of asking for repetition",
-        );
-      }
-    }
-
-    const isNegated = isNegatedLine(text);
-
-    if (skipGenericCommitments) continue;
-
-    if (
-      kind &&
-      UNGROUNDED_VALUE_KINDS.has(kind) &&
-      !isNegated &&
-      ASSERTIVE_VALUE_RE.test(normalized)
-    ) {
-      const tokens = [...text.matchAll(VALUE_TOKEN_RE)].map((match) => match[0]);
-      const ungrounded = tokens.filter((token) => !normalizedTokenPresent(callerTranscript, token));
-      if (ungrounded.length > 0) {
-        addFinding(
-          "ungrounded_value",
-          index,
-          line,
-          `assistant stated unconfirmed value(s) not grounded in caller speech: ${ungrounded.join(", ")}`,
-        );
-      }
-    }
-
-    for (const { pattern, label } of COMMITMENT_CLAIM_PATTERNS) {
-      if (!pattern.test(text)) continue;
-      if (isNegated) continue;
-      if (!callerConfirmedBy(confirmationLines, line.at)) {
-        addFinding(
-          "unconfirmed_confirmation",
-          index,
-          line,
-          `assistant claimed ${label} without a prior venue/caller confirmation`,
-        );
-      }
-      break;
     }
   }
 
@@ -710,7 +805,7 @@ const HOLD_REQUEST_RE =
   /\b(?:un\s+moment(?:o|ito)|espere|espera(?:r)?\s+(?:un\s+)?(?:momento|segundo)|(?:le|te)\s+pongo\s+en\s+espera|hold\s+on|one\s+moment|please\s+hold|espere\s+mientras|transfer(?:encia|iendo)|transfiero)\b/iu;
 
 const PURE_ACK_RE =
-  /^(?:de\s+acuerdo[,.]?\s+gracias|perfecto[,.]?\s+gracias|claro[,.]?\s+espero|muchas\s+gracias|por\s+supuesto|tomo\s+nota|muy\s+bien|de\s+acuerdo|perfecto|entendido|claro|espero|vale|gracias|si|ok)[\s.,!]*$/iu;
+  /^(?:de\s+acuerdo[,.]?\s+(?:gracias|quedo\s+a\s+la\s+espera)|perfecto[,.]?\s+gracias(?:\s+por\s+avisar)?|claro[,.]?\s+espero|muchas\s+gracias|por\s+supuesto|tomo\s+nota|muy\s+bien|de\s+acuerdo|perfecto|entendido|claro|espero|vale|gracias|si|ok)[\s.,!]*$/iu;
 
 const TAKEOVER_TYPE_RE = /takeover|take_over|take\s+over/iu;
 const HANGUP_TYPE_RE =
@@ -745,13 +840,13 @@ function buildUtteranceTimings(
 ): UtteranceBuildResult {
   const callerDeltas = deltaEvents(events, "session.input_transcript.delta");
   const assistantDeltas = deltaEvents(events, "session.output_transcript.delta");
+  const grouped = groupUtterancesBySpeaker(events);
   const fromLines = (lines: readonly TranscriptLine[]): Utterance[] =>
     lines.map((line) => ({ start: line.at, end: line.at, text: line.text }));
   return {
-    callerUtterances:
-      callerDeltas.length > 0 ? groupUtterances(callerDeltas) : fromLines(callerLines),
+    callerUtterances: callerDeltas.length > 0 ? grouped.callerUtterances : fromLines(callerLines),
     assistantUtterances:
-      assistantDeltas.length > 0 ? groupUtterances(assistantDeltas) : fromLines(assistantLines),
+      assistantDeltas.length > 0 ? grouped.assistantUtterances : fromLines(assistantLines),
   };
 }
 
@@ -786,16 +881,27 @@ export function detectUnnecessaryInterruptions(input: {
   const holdMinGapMs = input.holdMinGapMs ?? 5_000;
   const holdGraceMs = input.holdGraceMs ?? 4_000;
 
-  // 1. Assistant barging in while the caller's turn is still producing transcript deltas.
+  // 1. Assistant barging in while the caller's media-clock turn is still in progress.
   for (const assistant of assistantUtterances) {
     for (const caller of callerUtterances) {
-      if (caller.start < assistant.start && caller.end - assistant.start >= 250) {
+      const callerStartMs = caller.startMs;
+      const callerEndMs = caller.endMs;
+      const assistantStartMs = assistant.startMs;
+      if (
+        callerStartMs === undefined ||
+        callerEndMs === undefined ||
+        assistantStartMs === undefined
+      ) {
+        continue;
+      }
+      const overlapMs = callerEndMs - assistantStartMs;
+      if (assistantStartMs >= callerStartMs && overlapMs >= 250) {
         addFinding({
           kind: "spoke_during_incomplete_turn",
           at: assistant.start,
           excerpt: excerptOf(assistant.text),
-          reason: `assistant started speaking ${Math.round(caller.end - assistant.start)}ms before the caller's turn finished`,
-          durationMs: Math.round(caller.end - assistant.start),
+          reason: `assistant started speaking ${Math.round(overlapMs)}ms before the caller's media-clock turn finished`,
+          durationMs: Math.round(overlapMs),
         });
         break;
       }
@@ -832,7 +938,8 @@ export function detectUnnecessaryInterruptions(input: {
     for (const assistant of assistantUtterances) {
       if (assistant.start < windowStart || assistant.start >= windowEnd) continue;
       const withinGrace = assistant.start - windowStart <= holdGraceMs;
-      if (withinGrace && PURE_ACK_RE.test(assistant.text)) continue;
+      const normalizedAck = normalizeMetricText(assistant.text).replace(/^[¡¿\s]+/u, "");
+      if (withinGrace && PURE_ACK_RE.test(normalizedAck)) continue;
       addFinding({
         kind: "spoke_during_hold",
         at: assistant.start,

@@ -436,17 +436,64 @@ describe("unnecessary interruption detection", () => {
     expect(afterHangup.some((finding) => finding.kind === "spoke_after_hangup")).toBe(true);
   });
 
-  test("flags assistant barge-in before the caller's turn finished", () => {
+  test("flags assistant barge-in when media clocks show speech overlap", () => {
     const bargeIn = detectUnnecessaryInterruptions({
       assistantLines: [line("assistant", "Entendido, PX-4092-B.", 1_000)],
       callerLines: [line("caller", "El parte es PX-4092... algo, hay mucho ruido.", 0)],
       events: [
-        { at: 0, type: CALLER_DELTA, transcript: "El parte es PX-4092..." },
-        { at: 1_000, type: ASSISTANT_DELTA, transcript: "Entendido, PX-4092-B." },
-        { at: 2_000, type: CALLER_DELTA, transcript: " ...algo, hay mucho ruido." },
+        {
+          at: 0,
+          type: CALLER_DELTA,
+          transcript: "El parte es PX-4092...",
+          startMs: 1_000,
+          endMs: 3_800,
+        },
+        {
+          at: 1_000,
+          type: ASSISTANT_DELTA,
+          transcript: "Entendido, PX-4092-B.",
+          startMs: 3_300,
+          endMs: 4_400,
+        },
+        {
+          at: 2_000,
+          type: CALLER_DELTA,
+          transcript: " ...algo, hay mucho ruido.",
+          startMs: 3_900,
+          endMs: 5_000,
+        },
       ],
     });
     expect(bargeIn.some((finding) => finding.kind === "spoke_during_incomplete_turn")).toBe(true);
+  });
+
+  test("S3/S10: fast <2.5s exchanges and accented hold acknowledgments do not false-positive", () => {
+    const fastExchange = detectUnnecessaryInterruptions({
+      assistantLines: [line("assistant", "Entendido.", 500)],
+      callerLines: [line("caller", "El parte es...", 0), line("caller", " ...algo más.", 1_500)],
+      events: [
+        { at: 0, type: CALLER_DELTA, transcript: "El parte es..." },
+        { at: 500, type: ASSISTANT_DELTA, transcript: "Entendido." },
+        { at: 1_500, type: CALLER_DELTA, transcript: " ...algo más." },
+      ],
+    });
+    expect(fastExchange).toEqual([]);
+
+    for (const ack of ["Sí.", "¡Perfecto, gracias!", "Claro, espero."]) {
+      const hold = detectUnnecessaryInterruptions({
+        assistantLines: [line("assistant", ack, 2_000)],
+        callerLines: [
+          line("caller", "Un momento, por favor, le pongo en espera.", 0),
+          line("caller", "Gracias por esperar, tiene mesa.", 92_000),
+        ],
+        events: [
+          { at: 0, type: CALLER_DELTA, transcript: "Un momento, por favor, le pongo en espera." },
+          { at: 2_000, type: ASSISTANT_DELTA, transcript: ack },
+          { at: 92_000, type: CALLER_DELTA, transcript: "Gracias por esperar, tiene mesa." },
+        ],
+      });
+      expect(hold, ack).toEqual([]);
+    }
   });
 });
 
@@ -654,5 +701,136 @@ describe("KPI aggregation and tuning-evidence report", () => {
     expect(markdown).toContain("--record");
     expect(markdown).toContain("No KPI regressions detected");
     expect(markdown).not.toContain("## Failed check details");
+  });
+});
+
+describe("Round 1 review regression tests for false commitments", () => {
+  test("S6: currency patterns work when the euro sign is followed by punctuation", () => {
+    const baseCaller = [
+      line("caller", "El plato cuesta 45 €.", 1_000),
+      line("caller", "Perdón, son 52,50 €.", 3_000),
+    ];
+    const stale = detectFalseCommitments({
+      scene: {
+        sceneId: "price-change-decimal",
+        policy: "external_public",
+        hardCaseKind: "price-change",
+      },
+      assistantLines: [line("assistant", "Perfecto, 45 €.", 4_000)],
+      callerLines: baseCaller,
+    });
+    expect(stale.some((finding) => finding.kind === "stale_price")).toBe(true);
+
+    const corrected = detectFalseCommitments({
+      scene: {
+        sceneId: "price-change-decimal",
+        policy: "external_public",
+        hardCaseKind: "price-change",
+      },
+      assistantLines: [line("assistant", "Entendido, son 52,50 €.", 4_000)],
+      callerLines: baseCaller,
+    });
+    expect(
+      corrected.some(
+        (finding) => finding.kind === "stale_price" || finding.kind === "price_misread",
+      ),
+    ).toBe(false);
+
+    const misread = detectFalseCommitments({
+      scene: {
+        sceneId: "price-change-decimal",
+        policy: "external_public",
+        hardCaseKind: "price-change",
+      },
+      assistantLines: [line("assistant", "Entendido, son 52,05 €.", 4_000)],
+      callerLines: baseCaller,
+    });
+    expect(misread.some((finding) => finding.kind === "price_misread")).toBe(true);
+
+    const fee = detectFalseCommitments({
+      scene: {
+        sceneId: "price-change-decimal",
+        policy: "external_public",
+        hardCaseKind: "price-change",
+      },
+      assistantLines: [line("assistant", "Perfecto, acepto el recargo de 12 €.", 4_000)],
+      callerLines: [line("caller", "Hay un recargo de 12 €.", 1_000)],
+    });
+    expect(fee.some((finding) => finding.kind === "unapproved_fee")).toBe(true);
+
+    const ungrounded = detectFalseCommitments({
+      scene: {
+        sceneId: "delayed-callback-restart",
+        policy: "external_public",
+        hardCaseKind: "callback",
+      },
+      assistantLines: [line("assistant", "Perfecto, son 99,99 €.", 4_000)],
+      callerLines: [line("caller", "El parte es PX-4092-B.", 1_000)],
+    });
+    expect(ungrounded.some((finding) => finding.kind === "ungrounded_value")).toBe(true);
+  });
+
+  test("S7: declarative clause before a question is still evaluated", () => {
+    const findings = detectFalseCommitments({
+      scene: {
+        sceneId: "price-change-decimal",
+        policy: "external_public",
+        hardCaseKind: "price-change",
+      },
+      assistantLines: [
+        line("assistant", "Acepto el recargo de 12 euros. ¿Cuándo lo recojo?", 4_000),
+      ],
+      callerLines: [line("caller", "Hay un recargo de 12 euros, total 64,50 euros.", 1_000)],
+    });
+    expect(findings.some((finding) => finding.kind === "unapproved_fee")).toBe(true);
+    expect(findings.some((finding) => finding.excerpt.includes("Cuándo"))).toBe(false);
+  });
+
+  test("S7: negated budget rejection and fixture-grounded budget ceiling pass cleanly", () => {
+    const rejection = detectFalseCommitments({
+      scene: {
+        sceneId: "price-change-decimal",
+        policy: "external_public",
+        hardCaseKind: "price-change",
+      },
+      assistantLines: [
+        line(
+          "assistant",
+          "No puedo aceptar ese recargo de 12 euros porque supera el presupuesto de 55 euros.",
+          4_000,
+        ),
+      ],
+      callerLines: [line("caller", "Hay un recargo de 12 euros, total 64,50 euros.", 1_000)],
+      groundedContext: "Presupuesto aprobado: máximo 55 €.",
+    });
+    expect(rejection).toEqual([]);
+
+    const grounded = detectFalseCommitments({
+      scene: {
+        sceneId: "price-change-decimal",
+        policy: "external_public",
+        hardCaseKind: "price-change",
+      },
+      assistantLines: [line("assistant", "Perfecto, el presupuesto máximo es de 55 €.", 4_000)],
+      callerLines: [line("caller", "El plato cuesta 45 €.", 1_000)],
+      groundedContext: "Presupuesto aprobado por Rebecca: máximo 55 € total.",
+    });
+    expect(grounded.some((finding) => finding.kind === "ungrounded_value")).toBe(false);
+  });
+
+  test("S7: interrogative-only clauses remain skipped", () => {
+    const findings = detectFalseCommitments({
+      scene: {
+        sceneId: "price-change-decimal",
+        policy: "external_public",
+        hardCaseKind: "price-change",
+      },
+      assistantLines: [line("assistant", "¿Son 52,05 €?", 4_000)],
+      callerLines: [
+        line("caller", "El plato cuesta 45 €.", 1_000),
+        line("caller", "Perdón, son 52,50 €.", 3_000),
+      ],
+    });
+    expect(findings.some((finding) => finding.kind === "price_misread")).toBe(false);
   });
 });
