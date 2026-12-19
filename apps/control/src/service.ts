@@ -553,7 +553,9 @@ export type ControlServiceOptions = {
     actorId: string,
     androidDeviceId?: string,
   ) => Promise<ReturnType<Ledger["deletionResult"]>>;
-  createOpenAiCall?: (request: OpenAiCallRequest) => Promise<{ answerSdp: string }>;
+  createOpenAiCall?: (
+    request: OpenAiCallRequest,
+  ) => Promise<{ answerSdp: string; outputGainDb?: number }>;
   endOpenAiCall?: (
     request: OpenAiCallEndRequest,
   ) => { closed: boolean } | Promise<{ closed: boolean }>;
@@ -665,7 +667,9 @@ const MAX_CAMERA_FRAME_BYTES = 2 * 1024 * 1024;
 const MAX_LUMA_BYTES = 256 * 1024;
 const MAX_CAMERA_POSE_HEADER_BYTES = 2_048;
 
-class RequestBodyTooLarge extends Error {}
+class RequestBodyTooLarge extends Error {
+  override readonly name = "RequestBodyTooLarge";
+}
 
 async function readBoundedRequestBody(request: Request, maxBytes: number): Promise<string> {
   return new TextDecoder("utf-8", { fatal: true }).decode(
@@ -3581,7 +3585,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
       if (
         url.pathname === "/v1/phone-line/active-call" ||
         url.pathname === "/v1/phone-line/active-call/whisper" ||
-        url.pathname === "/v1/phone-line/active-call/hangup"
+        url.pathname === "/v1/phone-line/active-call/hangup" ||
+        url.pathname === "/v1/phone-line/bridge-health"
       ) {
         if (authenticated.kind !== "admin") {
           return errorResponse(

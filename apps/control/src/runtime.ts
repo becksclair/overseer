@@ -1,6 +1,12 @@
 import { SQLiteError } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { personaContracts, personaLanguage, resolvePersonaVoice } from "@overseer/personas";
+import {
+  isPublicPersona,
+  personaContracts,
+  personaLanguage,
+  resolvePersonaVoice,
+  resolvePersonaVoiceOutputGainDb,
+} from "@overseer/personas";
 import { controlPrompts } from "./prompts/index.ts";
 import {
   DesktopAccess,
@@ -1591,6 +1597,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const locale = resolveSessionLocale(sessionId);
     const ownerPersona = resolveOwnerPersonaForLocale(locale);
     entry.unlockedPersonaId = ownerPersona.id;
+    const existingMeta = phoneCallMeta.get(sessionId);
+    if (existingMeta) {
+      delete existingMeta.personaIdOverride;
+      delete existingMeta.voiceOverride;
+    }
     // If a pre-unlock `external_phone` operator thread was already created while `owner_locked`,
     // rotate to a fresh unbound generation so post-unlock dispatches get a true `"owner"` thread.
     if (ledger.rotateOperatorThreadOnOwnerUnlock(sessionId)) {
@@ -1847,9 +1858,22 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         true;
     if (isCurrent()) return { isCurrent, read: () => callWeatherData(surroundings.measured) };
   };
+  const effectivePhonePersona = (
+    sessionId: string,
+    base: ReturnType<Ledger["personaSnapshot"]>,
+  ) => {
+    const trust = phoneTrustSessions.get(sessionId);
+    const unlockedPersonaId =
+      trust?.gate.authState === "owner_unlocked" ? trust.unlockedPersonaId : undefined;
+    return resolvePersonaOverride(
+      unlockedPersonaId ?? phoneCallMeta.get(sessionId)?.personaIdOverride,
+      base,
+    );
+  };
   const sessionLocale = (sessionId: string): VoiceLocale | undefined => {
     try {
-      return personaLanguage(ledger.personaSnapshot(sessionId));
+      const base = ledger.personaSnapshot(sessionId);
+      return personaLanguage(effectivePhonePersona(sessionId, base));
     } catch {
       return undefined;
     }
@@ -4861,10 +4885,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         getPersona: (sessionId) => {
           try {
             const base = ledger.personaSnapshot(sessionId);
-            const snap = resolvePersonaOverride(
-              phoneCallMeta.get(sessionId)?.personaIdOverride,
-              base,
-            );
+            const snap = effectivePhonePersona(sessionId, base);
             return { id: snap.id, displayName: snap.displayName };
           } catch {
             return undefined;
@@ -5103,6 +5124,25 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                         }
                       : {}),
                   });
+                  if (
+                    sessionTrustTier(sessionId) !== "owner" &&
+                    !phoneCallMeta.get(sessionId)?.personaIdOverride &&
+                    !isPublicPersona(persona)
+                  ) {
+                    const phoneLine = ledger.phoneLineSettings();
+                    const configuredPersonaId =
+                      effectiveInitDirection === "outbound"
+                        ? phoneLine.outboundPersonaId
+                        : phoneLine.inboundPersonaId;
+                    const configuredVoice =
+                      effectiveInitDirection === "outbound"
+                        ? phoneLine.outboundVoice
+                        : phoneLine.inboundVoice;
+                    mergePhoneCallMeta(sessionId, {
+                      personaIdOverride: configuredPersonaId,
+                      ...(configuredVoice ? { voiceOverride: configuredVoice } : {}),
+                    });
+                  }
                   if (sessionAuthState(sessionId) === "external_public") {
                     skyphoneSkills = await loadSkyphoneSkills({
                       pluginRoots: options.skyphonePluginRoots,
@@ -5177,6 +5217,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               const effectiveToolContext = existingConnection?.toolContext ?? toolContext;
               const effectiveOwnerEventId = existingConnection?.ownerEventId ?? ownerEventId;
               let connection: OpenAiConnection;
+              let resolvedOutputGainDb = 0;
               const call = await options.openAiRealtime!.createCall({
                 ...(capture &&
                   effectiveToolContext && {
@@ -5237,6 +5278,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   const voice = resolvePersonaVoice(effectivePersona, "openai", requestedVoice, {
                     fallbackToDefault: true,
                   });
+                  resolvedOutputGainDb = resolvePersonaVoiceOutputGainDb(
+                    effectivePersona,
+                    "openai",
+                    voice,
+                  );
                   if (
                     resolvedSessionChannel === "phone_call" &&
                     currentAuthState === "owner_locked"
@@ -5383,7 +5429,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   );
                 }
               }
-              return { answerSdp: call.answerSdp };
+              return {
+                answerSdp: call.answerSdp,
+                ...(resolvedOutputGainDb !== 0 ? { outputGainDb: resolvedOutputGainDb } : {}),
+              };
             } catch (error) {
               if (claimedErrandId) {
                 outboundErrands?.releaseClaimedOutboundCall(sessionId, claimedErrandId);

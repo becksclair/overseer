@@ -1,4 +1,7 @@
+import { realpathSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { phoneLineControlSnapshotSchema } from "@overseer/protocol";
+import WebSocketClient from "ws";
 import {
   createHttpOverseerSignalingClient,
   PhoneLineBridge,
@@ -17,6 +20,7 @@ import {
   type CellularCallStateEvent,
   type VocalisConnectionHealth,
 } from "./protocol.ts";
+import { createWrtcAudioPeerFactory } from "./wrtc-peer.ts";
 
 export const DEFAULT_OVERSEER_CONTROL_URL = "http://127.0.0.1:43123" as const;
 export const DEFAULT_CALL_STATE_POLL_MS = 250 as const;
@@ -241,96 +245,141 @@ export function createOverseerControlSessionAllocator(options: {
   overseerUrl: string;
   overseerToken?: string;
   timeoutMs?: number;
+  onError?: (error: Error) => void;
 }): {
-  allocate: (
-    event: CellularCallStateEvent,
-  ) => Promise<{ sessionId: string; connectionEpoch: number }>;
+  allocate: (event: CellularCallStateEvent) => Promise<{
+    sessionId: string;
+    connectionEpoch: number;
+    release: () => void;
+  }>;
   closeAll: () => void;
 } {
   const timeoutMs = options.timeoutMs ?? 10_000;
-  const openSockets = new Set<WebSocket>();
-  const wsBase = options.overseerUrl
-    .replace(/\/+$/, "")
-    .replace(/^https:\/\//i, "wss://")
-    .replace(/^http:\/\//i, "ws://");
+  const openSockets = new Set<WebSocketClient>();
+  const baseUrl = options.overseerUrl.replace(/\/+$/, "");
+  const wsBase = baseUrl.replace(/^https:\/\//i, "wss://").replace(/^http:\/\//i, "ws://");
 
   return {
     async allocate(event: CellularCallStateEvent) {
-      const sessionId = `phone-line-${event.callId ?? crypto.randomUUID()}`;
-      const ws = new WebSocket(`${wsBase}/v1/control`, {
+      // Always use a globally unique sessionId per allocation because Android's InCallService
+      // callId counter resets across Telecom rebinds and restarts (ledger rejects reused IDs).
+      const sessionId = `phone-line-${crypto.randomUUID()}`;
+      const ws = new WebSocketClient(`${wsBase}/v1/control`, {
         headers: {
           ...(options.overseerToken ? { Authorization: `Bearer ${options.overseerToken}` } : {}),
           "x-client-id": "overseer-phone-line-bridge",
         },
-      } as never);
+      });
       openSockets.add(ws);
-      ws.addEventListener("close", () => openSockets.delete(ws));
+      ws.on("close", () => openSockets.delete(ws));
 
-      return await new Promise<{ sessionId: string; connectionEpoch: number }>(
-        (resolve, reject) => {
-          let settled = false;
-          const finish = (err?: Error, result?: { sessionId: string; connectionEpoch: number }) => {
-            if (settled) return;
-            settled = true;
-            clearTimeout(timer);
-            if (err) {
-              try {
-                ws.close();
-              } catch {
-                // Ignore close errors on failed startup.
-              }
-              openSockets.delete(ws);
-              reject(err);
-            } else {
-              resolve(result!);
+      const release = () => {
+        openSockets.delete(ws);
+        try {
+          ws.close();
+        } catch {
+          // Ignore close errors during session teardown.
+        }
+      };
+
+      const ack = await new Promise<{
+        sessionId: string;
+        connectionEpoch: number;
+      }>((resolve, reject) => {
+        let settled = false;
+        const onMessage = (raw: WebSocketClient.RawData) => {
+          try {
+            const text = typeof raw === "string" ? raw : raw.toString("utf8");
+            const data = JSON.parse(text) as Record<string, unknown>;
+            if (
+              data.type === "session" &&
+              data.sessionId === sessionId &&
+              typeof data.connectionEpoch === "number" &&
+              Number.isInteger(data.connectionEpoch)
+            ) {
+              finish(undefined, {
+                sessionId,
+                connectionEpoch: data.connectionEpoch,
+              });
+              return;
             }
-          };
+            if (data.type === "error") {
+              const errObj =
+                typeof data.error === "object" && data.error !== null
+                  ? (data.error as Record<string, unknown>)
+                  : undefined;
+              const message =
+                typeof errObj?.message === "string" && errObj.message.trim().length > 0
+                  ? errObj.message.trim()
+                  : typeof data.message === "string" && data.message.trim().length > 0
+                    ? data.message.trim()
+                    : "Overseer control WebSocket rejected phone-call session start";
+              finish(new Error(message));
+            }
+          } catch {
+            // Ignore non-JSON control messages.
+          }
+        };
+        const onCloseBeforeAck = () => {
+          finish(new Error("Overseer control WebSocket closed before session ack"));
+        };
+        const finish = (
+          err?: Error,
+          result?: {
+            sessionId: string;
+            connectionEpoch: number;
+          },
+        ) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          ws.off("message", onMessage);
+          ws.off("close", onCloseBeforeAck);
+          if (err) {
+            release();
+            reject(err);
+          } else {
+            resolve(result!);
+          }
+        };
 
-          const timer = setTimeout(() => {
-            finish(new Error("Timed out waiting for Overseer control session acknowledgment"));
-          }, timeoutMs);
-          timer.unref?.();
+        const timer = setTimeout(() => {
+          finish(new Error("Timed out waiting for Overseer control session acknowledgment"));
+        }, timeoutMs);
+        timer.unref?.();
 
-          ws.addEventListener("error", () => {
+        // Keep an error listener attached for the socket's full lifetime so post-ack or
+        // post-close transport resets never surface as unhandled ws EventEmitter errors.
+        ws.on("error", (err) => {
+          if (!settled) {
             finish(new Error("Overseer control WebSocket failed during phone-call session start"));
-          });
-          ws.addEventListener("close", () => {
-            finish(new Error("Overseer control WebSocket closed before session ack"));
-          });
-          ws.addEventListener("message", (msg) => {
-            try {
-              const data = JSON.parse(String(msg.data)) as Record<string, unknown>;
-              if (
-                data.type === "session" &&
-                data.sessionId === sessionId &&
-                typeof data.connectionEpoch === "number" &&
-                Number.isInteger(data.connectionEpoch)
-              ) {
-                finish(undefined, { sessionId, connectionEpoch: data.connectionEpoch });
-              }
-            } catch {
-              // Ignore non-JSON control messages.
-            }
-          });
-          ws.addEventListener(
-            "open",
-            () => {
-              ws.send(
-                JSON.stringify({
-                  type: "start",
-                  sessionId,
-                  provider: "openai",
-                  owner: "desktop",
-                  sessionChannel: "phone_call",
-                  ...(event.callerNumber !== undefined ? { callerNumber: event.callerNumber } : {}),
-                  ...(event.direction ? { callDirection: event.direction } : {}),
-                }),
-              );
-            },
-            { once: true },
+            return;
+          }
+          openSockets.delete(ws);
+          options.onError?.(err instanceof Error ? err : new Error(String(err)));
+        });
+        ws.on("close", onCloseBeforeAck);
+        ws.on("message", onMessage);
+        ws.once("open", () => {
+          ws.send(
+            JSON.stringify({
+              type: "start",
+              sessionId,
+              provider: "openai",
+              owner: "desktop",
+              sessionChannel: "phone_call",
+              ...(event.callerNumber !== undefined ? { callerNumber: event.callerNumber } : {}),
+              ...(event.direction ? { callDirection: event.direction } : {}),
+            }),
           );
-        },
-      );
+        });
+      });
+
+      return {
+        sessionId: ack.sessionId,
+        connectionEpoch: ack.connectionEpoch,
+        release,
+      };
     },
     closeAll() {
       for (const ws of openSockets) {
@@ -351,11 +400,19 @@ export type StandalonePhoneLineBridgeOptions = {
   discovery?: VocalisDiscoveryAdapter;
   cache?: Ipv4EndpointCache;
   signaling?: OverseerCallSignalingClient;
-  allocateSession?: (
-    event: CellularCallStateEvent,
-  ) =>
-    | Promise<{ sessionId: string; connectionEpoch: number }>
-    | { sessionId: string; connectionEpoch: number };
+  allocateSession?: (event: CellularCallStateEvent) =>
+    | Promise<{
+        sessionId: string;
+        connectionEpoch: number;
+        outputGainDb?: number;
+        release?: () => void;
+      }>
+    | {
+        sessionId: string;
+        connectionEpoch: number;
+        outputGainDb?: number;
+        release?: () => void;
+      };
   fetchImpl?: typeof fetch;
   onCallStarted?: (call: ActiveBridgedCall) => void;
   onCallEnded?: (call: ActiveBridgedCall, reason: string) => void;
@@ -374,8 +431,12 @@ async function resolvePeerFactory(
   options: StandalonePhoneLineBridgeOptions,
 ): Promise<WebRtcAudioPeerFactory> {
   if (options.peerFactory) return options.peerFactory;
-  if (options.config.webrtcAdapterModule) {
-    const mod = (await import(options.config.webrtcAdapterModule)) as {
+  const adapterSpec = options.config.webrtcAdapterModule;
+  if (adapterSpec === "wrtc" || adapterSpec === "builtin") {
+    return createWrtcAudioPeerFactory();
+  }
+  if (adapterSpec) {
+    const mod = (await import(adapterSpec)) as {
       createWebRtcAudioPeerFactory?: () => WebRtcAudioPeerFactory | Promise<WebRtcAudioPeerFactory>;
       default?:
         | WebRtcAudioPeerFactory
@@ -391,11 +452,14 @@ async function resolvePeerFactory(
       return mod.default;
     }
     throw new Error(
-      `WebRTC adapter module "${options.config.webrtcAdapterModule}" must export createWebRtcAudioPeerFactory() or a default WebRtcAudioPeerFactory`,
+      `WebRTC adapter module "${adapterSpec}" must export createWebRtcAudioPeerFactory() or a default WebRtcAudioPeerFactory`,
     );
   }
+  if (!("Bun" in globalThis)) {
+    return createWrtcAudioPeerFactory();
+  }
   throw new Error(
-    "A WebRTC audio peer adapter is required to bridge call audio. Supply peerFactory programmatically or set SKYPHONE_WEBRTC_ADAPTER_MODULE / --webrtc-adapter.",
+    "A WebRTC audio peer adapter is required to bridge call audio. Run under Node (`bun run phone-line:bridge`), supply peerFactory programmatically, or set SKYPHONE_WEBRTC_ADAPTER_MODULE / --webrtc-adapter.",
   );
 }
 
@@ -418,6 +482,7 @@ export async function createStandalonePhoneLineBridge(
     : createOverseerControlSessionAllocator({
         overseerUrl: config.overseerUrl,
         ...(config.overseerToken ? { overseerToken: config.overseerToken } : {}),
+        ...(options.onError ? { onError: options.onError } : {}),
       });
 
   const signaling =
@@ -443,10 +508,7 @@ export async function createStandalonePhoneLineBridge(
     peerFactory,
     allocateSession: options.allocateSession ?? ((event) => sessionAllocator!.allocate(event)),
     onCallStarted: options.onCallStarted,
-    onCallEnded: (call, reason) => {
-      sessionAllocator?.closeAll();
-      options.onCallEnded?.(call, reason);
-    },
+    onCallEnded: options.onCallEnded,
     onHealthChange: options.onHealthChange,
     onError: options.onError,
   });
@@ -463,23 +525,28 @@ export async function createStandalonePhoneLineBridge(
   });
 
   let stopped = false;
+  let stopPromise: Promise<void> | null = null;
 
   return {
     bridge,
     subscriber,
     async start() {
       stopped = false;
+      stopPromise = null;
       await bridge.start();
       if (!stopped) {
         subscriber.start();
       }
     },
-    async stop() {
-      if (stopped) return;
+    stop() {
+      if (stopPromise) return stopPromise;
       stopped = true;
-      subscriber.stop();
-      await bridge.stop();
-      sessionAllocator?.closeAll();
+      stopPromise = (async () => {
+        subscriber.stop();
+        await bridge.stop();
+        sessionAllocator?.closeAll();
+      })();
+      return stopPromise;
     },
   };
 }
@@ -559,7 +626,18 @@ export async function runPhoneLineBridgeCli(
   return standalone;
 }
 
-if (import.meta.main) {
+function isCliEntrypoint(): boolean {
+  if ((import.meta as { main?: boolean }).main === true) return true;
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return realpathSync(fileURLToPath(import.meta.url)) === realpathSync(entry);
+  } catch {
+    return false;
+  }
+}
+
+if (isCliEntrypoint()) {
   const controller = new AbortController();
   let shuttingDown = false;
   const shutdown = () => {

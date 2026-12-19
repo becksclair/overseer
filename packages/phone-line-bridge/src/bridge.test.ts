@@ -361,7 +361,18 @@ type BridgeFixture = {
 const activeFixtures: BridgeFixture[] = [];
 
 async function startBridge(
-  options: { hello?: Record<string, unknown>; peerSampleRate?: number } = {},
+  options: {
+    hello?: Record<string, unknown>;
+    peerSampleRate?: number;
+    signaling?: OverseerCallSignalingClient;
+    peerFactory?: WebRtcAudioPeerFactory;
+    allocateSession?: () => {
+      sessionId: string;
+      connectionEpoch: number;
+      outputGainDb?: number;
+      release?: () => void;
+    };
+  } = {},
 ): Promise<BridgeFixture> {
   const gateway = new FakeVocalisGateway(options.hello);
   await gateway.start();
@@ -385,7 +396,7 @@ async function startBridge(
     },
   };
 
-  const peerFactory: WebRtcAudioPeerFactory = {
+  const peerFactory: WebRtcAudioPeerFactory = options.peerFactory ?? {
     createPeer() {
       const peer = new FakePeer();
       peers.push(peer);
@@ -403,9 +414,9 @@ async function startBridge(
       connectTimeoutMs: 4_000,
       autoReconnect: false,
     },
-    signaling,
+    signaling: options.signaling ?? signaling,
     peerFactory,
-    allocateSession: () => ({ ...SIGNALING_SESSION }),
+    allocateSession: options.allocateSession ?? (() => ({ ...SIGNALING_SESSION })),
     onCallStarted: (call) => started.push(call),
     onCallEnded: (call, reason) => ended.push({ call, reason }),
     onError: (error) => errors.push(error),
@@ -1045,6 +1056,200 @@ describe("createHttpOverseerSignalingClient", () => {
       const client = createHttpOverseerSignalingClient({ baseUrl });
       await expect(client.createCall(CREATE_REQUEST)).rejects.toThrow(/invalid answerSdp/);
     });
+  });
+
+  it("parses optional outputGainDb from createCall and posts bridge health summaries", async () => {
+    await withHttpServer(
+      {
+        status: 200,
+        body: JSON.stringify({
+          answerSdp: "v=0\r\ns=marta-answer\r\n",
+          outputGainDb: 5.5,
+        }),
+      },
+      async ({ baseUrl, requests }) => {
+        const client = createHttpOverseerSignalingClient({
+          baseUrl,
+          bearerToken: "admin-token",
+        });
+
+        const created = await client.createCall(CREATE_REQUEST);
+        expect(created).toEqual({
+          answerSdp: "v=0\r\ns=marta-answer\r\n",
+          outputGainDb: 5.5,
+        });
+
+        await client.reportBridgeHealth?.({
+          status: "connected",
+          resolvedIp: "192.168.1.140",
+          port: 8060,
+          usingCachedIp: true,
+          usbAudioState: "active",
+          lastHelloAt: "2026-12-19T10:00:00.000Z",
+          reconnectCount: 2,
+          captureFramesReceived: 10,
+          playbackFramesSent: 12,
+          audioControl: null,
+          lastError: "x".repeat(700),
+        });
+
+        expect(requests).toHaveLength(2);
+        expect(requests[1]).toMatchObject({
+          method: "POST",
+          url: "/v1/phone-line/bridge-health",
+        });
+        expect(requests[1]?.headers.authorization).toBe("Bearer admin-token");
+        const healthBody = JSON.parse(requests[1]!.body) as Record<string, unknown>;
+        expect(healthBody).toMatchObject({
+          status: "connected",
+          usingCachedIp: true,
+          usbAudioState: "active",
+          reconnectCount: 2,
+        });
+        expect((healthBody.lastError as string).length).toBe(500);
+      },
+    );
+  });
+});
+
+describe("PhoneLineBridge outputGainDb, session release, and shutdown health flush", () => {
+  it("applies createCall outputGainDb before applyAnswer, releases control session on failure and teardown, and flushes disconnected health on stop", async () => {
+    const order: string[] = [];
+    let releasedCount = 0;
+    const reportedHealth: string[] = [];
+
+    const fixture = await startBridge({
+      allocateSession: () => ({
+        sessionId: "phone-line-gain-test",
+        connectionEpoch: 1,
+        release: () => {
+          releasedCount += 1;
+        },
+      }),
+      signaling: {
+        async createCall() {
+          return { answerSdp: "v=0\r\ns=answer\r\n", outputGainDb: 5.5 };
+        },
+        async endCall() {
+          return { closed: true };
+        },
+        async reportBridgeHealth(health) {
+          reportedHealth.push(health.status);
+        },
+      },
+      peerFactory: {
+        createPeer() {
+          return {
+            sampleRate: 48_000,
+            async createOffer() {
+              return "v=0\r\ns=offer\r\n";
+            },
+            setOutputGainDb(gainDb) {
+              order.push(`gain:${gainDb}`);
+            },
+            async applyAnswer() {
+              order.push("applyAnswer");
+            },
+            pushCallerAudio() {},
+            onModelAudio() {
+              return () => {};
+            },
+            close() {},
+          };
+        },
+      },
+    });
+
+    await fixture.bridge.handleCellularCallState({
+      state: "active",
+      callId: "gain-call-1",
+      callerNumber: "+34611222333",
+      direction: "inbound",
+    });
+    expect(order).toEqual(["gain:5.5", "applyAnswer"]);
+
+    await fixture.bridge.handleCellularCallState({ state: "ended", callId: "gain-call-1" });
+    expect(releasedCount).toBe(1);
+
+    await fixture.bridge.stop();
+    expect(reportedHealth.at(-1)).toBe("disconnected");
+  });
+
+  it("releases the allocated control session when createCall fails", async () => {
+    let released = false;
+    const fixture = await startBridge({
+      allocateSession: () => ({
+        sessionId: "phone-line-fail-test",
+        connectionEpoch: 1,
+        release: () => {
+          released = true;
+        },
+      }),
+      signaling: {
+        async createCall() {
+          throw new Error("signaling failed");
+        },
+        async endCall() {
+          return { closed: true };
+        },
+      },
+    });
+
+    await expect(
+      fixture.bridge.handleCellularCallState({
+        state: "active",
+        callId: "fail-call-1",
+        callerNumber: "+34611222333",
+        direction: "inbound",
+      }),
+    ).rejects.toThrow("signaling failed");
+    expect(released).toBe(true);
+  });
+
+  it("does not hang stop() when a bridge-health report stalls indefinitely", async () => {
+    const gateway = new FakeVocalisGateway();
+    await gateway.start();
+    const bridge = new PhoneLineBridge({
+      vocalis: {
+        deviceId: DEVICE_ID,
+        pinnedSpkiSha256: gateway.pin,
+        bearerToken: BEARER_TOKEN,
+        discovery: {
+          discover: async (deviceId) => ({
+            deviceId,
+            ipv4: "127.0.0.1",
+            port: gateway.listenPort,
+            host: "vocalis.local",
+          }),
+        },
+        cache: new Ipv4EndpointCache(),
+        connectTimeoutMs: 4_000,
+        autoReconnect: false,
+      },
+      signaling: {
+        async createCall() {
+          return { answerSdp: ANSWER_SDP };
+        },
+        async endCall() {
+          return { closed: true };
+        },
+        reportBridgeHealth() {
+          return new Promise<void>(() => {
+            // Intentionally never resolves to simulate a wedged daemon socket.
+          });
+        },
+      },
+      peerFactory: {
+        createPeer: () => new FakePeer(),
+      },
+      allocateSession: () => ({ ...SIGNALING_SESSION }),
+      healthFlushTimeoutMs: 50,
+    });
+    await bridge.start();
+    const startedAt = Date.now();
+    await bridge.stop();
+    expect(Date.now() - startedAt).toBeLessThan(500);
+    await gateway.stop();
   });
 });
 

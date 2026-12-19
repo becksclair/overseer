@@ -8,10 +8,16 @@
   },
   "scripts": {
     "build": "tsc -b",
+    "build:cli": "bun build ./src/cli.ts --outfile ./dist/cli.mjs --target=node --external @roamhq/wrtc",
     "typecheck": "tsc -b"
   },
   "dependencies": {
     "@overseer/protocol": "workspace:*",
+    "@roamhq/wrtc": "0.10.0",
+    "ws": "8.23.0",
     "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/ws": "^8.18.2"
   }
 }

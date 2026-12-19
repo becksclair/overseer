@@ -579,6 +579,81 @@ describe("live phone-call HTTP routes over the control service", () => {
       headers,
     });
     expect(unrelated.status).toBe(404);
+
+    const bridgeHealth = await fetch(`${base}/v1/phone-line/bridge-health`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        status: "connected",
+        usingCachedIp: true,
+        usbAudioState: "active",
+        reconnectCount: 1,
+        lastError: null,
+      }),
+    });
+    expect(bridgeHealth.status).toBe(200);
+    expect(await bridgeHealth.json()).toEqual({
+      ok: true,
+      vocalis: {
+        status: "connected",
+        usingCachedIp: true,
+        usbAudioState: "active",
+        reconnectCount: 1,
+        lastError: null,
+      },
+    });
+    expect(endpoint.calls.vocalis).toEqual([
+      {
+        status: "connected",
+        usingCachedIp: true,
+        usbAudioState: "active",
+        reconnectCount: 1,
+        lastError: null,
+      },
+    ]);
+  });
+
+  test("rejects bridge-health from non-admin device tokens and validates payload/method/size", async () => {
+    const endpoint = endpointHarness();
+    const service = createControlService({
+      port: 0,
+      authenticate: (request) => {
+        const auth = request.headers.get("authorization");
+        if (auth === "Bearer admin") return { kind: "admin" };
+        if (auth === "Bearer device") return { kind: "device", deviceId: "dev-1" };
+        return false;
+      },
+      phoneLineLive: endpoint,
+    });
+    closers.push(() => service.close());
+    const base = `http://127.0.0.1:${service.port}`;
+
+    const deviceForbidden = await fetch(`${base}/v1/phone-line/bridge-health`, {
+      method: "POST",
+      headers: { Authorization: "Bearer device", "Content-Type": "application/json" },
+      body: JSON.stringify({ status: "connected" }),
+    });
+    expect(deviceForbidden.status).toBe(403);
+
+    const wrongMethod = await fetch(`${base}/v1/phone-line/bridge-health`, {
+      method: "GET",
+      headers: { Authorization: "Bearer admin" },
+    });
+    expect(wrongMethod.status).toBe(405);
+
+    const badPayload = await fetch(`${base}/v1/phone-line/bridge-health`, {
+      method: "POST",
+      headers: { Authorization: "Bearer admin", "Content-Type": "application/json" },
+      body: JSON.stringify({ status: "not-a-real-status" }),
+    });
+    expect(badPayload.status).toBe(400);
+
+    const tooLarge = await fetch(`${base}/v1/phone-line/bridge-health`, {
+      method: "POST",
+      headers: { Authorization: "Bearer admin", "Content-Type": "application/json" },
+      body: JSON.stringify({ status: "error", lastError: "a".repeat(20_000) }),
+    });
+    expect(tooLarge.status).toBe(413);
   });
 
   test("requires authentication for every live phone-call route", async () => {
