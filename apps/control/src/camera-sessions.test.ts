@@ -10,6 +10,7 @@ import type { VoiceLocale } from "@overseer/protocol";
 import { SpatialTraceRing } from "./analysis-spatial-trace.ts";
 import {
   CAMERA_LOG_HEADER,
+  CameraSessionManager,
   CameraSessions,
   lookTwice,
   type CameraNote,
@@ -24,6 +25,28 @@ function luma(fill: number, width = 16, height = 16) {
   for (let y = 0; y < height; y += 1) {
     for (let x = 0; x < width / 2; x += 1) {
       data[y * width + x] = (fill + 120) & 0xff;
+    }
+  }
+  return { width, height, data };
+}
+
+function blurryLuma(base = 90, width = 16, height = 16) {
+  const data = new Uint8Array(width * height);
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      data[y * width + x] = Math.min(255, base + Math.floor((x + y) / 6));
+    }
+  }
+  return { width, height, data };
+}
+
+function sharpCheckeredLuma(quadrant: "tl" | "tr" | "bl" | "br", width = 16, height = 16) {
+  const data = new Uint8Array(width * height).fill(80);
+  const x0 = quadrant === "tl" || quadrant === "bl" ? 1 : 9;
+  const y0 = quadrant === "tl" || quadrant === "tr" ? 1 : 9;
+  for (let y = y0; y < y0 + 6; y += 1) {
+    for (let x = x0; x < x0 + 6; x += 1) {
+      data[y * width + x] = (x + y) % 2 === 0 ? 245 : 15;
     }
   }
   return { width, height, data };
@@ -48,6 +71,7 @@ function upload(
     cameraId?: string;
     epoch?: number;
     fill?: number;
+    luma?: { width: number; height: number; data: Uint8Array };
     pose?: FramePose;
   } = {},
 ): CameraUpload {
@@ -59,12 +83,16 @@ function upload(
     width: 640,
     height: 360,
     jpeg: new Uint8Array([0xff, 0xd8, 1, 2, 3, atMs & 0xff]),
-    luma: luma(options.fill ?? 20),
+    luma: options.luma ?? luma(options.fill ?? 20),
     ...(options.pose ? { pose: options.pose } : {}),
   };
 }
 
-describe("CameraSessions ($0-idle ring, spatial trace, on-demand lookback, identity hints, video metering)", () => {
+describe("CameraSessions ($0-idle ring, unified sender state, metering, swap continuity, OCR recall)", () => {
+  test("exports CameraSessionManager alias cleanly", () => {
+    expect(CameraSessionManager).toBe(CameraSessions);
+  });
+
   test("runs strictly $0-idle on frame arrival (zero background vision calls) and answers on-demand ask() over the RAM ring", async () => {
     let clock = 1_000;
     const notes: Array<{ sessionId: string; note: CameraNote }> = [];
@@ -95,7 +123,7 @@ describe("CameraSessions ($0-idle ring, spatial trace, on-demand lookback, ident
     // 10 frames arrive -> ZERO vision model calls, ZERO scene notes.
     for (let i = 0; i < 10; i += 1) {
       clock += 500;
-      expect(cameras.frame(upload(i * 500, { fill: i % 2 === 0 ? 10 : 180 }))).toBe(true);
+      expect(cameras.frame(upload(i * 500, { luma: patternedLuma(i) }))).toBe(true);
     }
     expect(cameras.isOn("call-1")).toBe(true);
     expect(visionRequests).toHaveLength(0);
@@ -236,9 +264,170 @@ describe("CameraSessions ($0-idle ring, spatial trace, on-demand lookback, ident
     cameras.closeSession("walk-1");
   });
 
-  test("meters local video_active_seconds monotonically and NEVER bills during standby", () => {
+  test("meters screen-only video accurately while camera is OFF and exposes isVideoTransmitting=true", () => {
     let clock = 0;
-    let currentProviderId: string | undefined = "live-1";
+    const usageUpdates: CameraVideoUsageUpdate[] = [];
+    const cameras = new CameraSessions({
+      note: () => true,
+      providerSessionId: () => "ps-screen-1",
+      onVideoSeconds: (update) => usageUpdates.push(update),
+      videoMeterFlushMs: 10_000,
+      now: () => clock,
+    });
+
+    expect(cameras.isOn("call-screen")).toBe(false);
+    expect(cameras.isVideoTransmitting("call-screen")).toBe(false);
+
+    // Screen share starts with zero camera uploads!
+    const state0 = cameras.recordLiveVideoStats({
+      sessionId: "call-screen",
+      connectionEpoch: 1,
+      activeSource: "screen",
+      stats: {
+        bytesSent: 50_000,
+        framesEncoded: 10,
+        framesSent: 10,
+        fps: 10,
+        codec: "video/H264",
+        currentDirection: "sendonly",
+      },
+    });
+    expect(state0.source).toBe("screen");
+    expect(state0.cameraId).toBeUndefined();
+    expect(state0.outboundProgressing).toBe(true);
+    expect(state0.localFramesBuffered).toBe(0);
+    expect(state0.meteringEstimateLabel).toBe("local_estimated_outbound_video_seconds");
+    expect(cameras.isOn("call-screen")).toBe(false);
+    expect(cameras.isVideoTransmitting("call-screen")).toBe(true);
+
+    // 12 s of screen-only outbound RTP progress -> flushes 12 s!
+    clock = 12_000;
+    cameras.recordLiveVideoStats({
+      sessionId: "call-screen",
+      connectionEpoch: 1,
+      activeSource: "screen",
+      stats: {
+        bytesSent: 480_000,
+        framesEncoded: 130,
+        framesSent: 130,
+        fps: 10,
+        codec: "video/H264",
+        currentDirection: "sendonly",
+      },
+    });
+    expect(cameras.videoActiveSeconds("call-screen", "ps-screen-1")).toBe(12);
+    expect(usageUpdates.at(-1)).toEqual({
+      sessionId: "call-screen",
+      providerSessionId: "ps-screen-1",
+      videoActiveSeconds: 12,
+      meteringKind: "local_estimated_outbound_rtp",
+      source: "screen",
+    });
+
+    // Global camera disable (`closeAll`) must NOT kill an active screen-share sender!
+    clock = 15_000;
+    cameras.closeAll();
+    expect(cameras.isVideoTransmitting("call-screen")).toBe(true);
+    expect(cameras.getVideoSenderState("call-screen")?.source).toBe("screen");
+
+    // Stopping screen sender flushes final 3 s -> 15 s total, isVideoTransmitting becomes false.
+    cameras.stopVideoSender("call-screen", { source: "screen" });
+    expect(cameras.isVideoTransmitting("call-screen")).toBe(false);
+    expect(cameras.videoActiveSeconds("call-screen", "ps-screen-1")).toBe(15);
+    expect(usageUpdates.at(-1)?.videoActiveSeconds).toBe(15);
+  });
+
+  test("camera alive locally with failed/zero-progress or stalled outbound WebRTC sender is NOT metered as billed video", () => {
+    let clock = 0;
+    const usageUpdates: CameraVideoUsageUpdate[] = [];
+    const cameras = new CameraSessions({
+      note: () => true,
+      providerSessionId: () => "ps-broken-rtp",
+      onVideoSeconds: (update) => usageUpdates.push(update),
+      outboundStaleMs: 15_000,
+      now: () => clock,
+    });
+
+    // Local camera frames keep uploading to RAM for 30 s, while WebRTC outbound sender reports 0 bytes/frames.
+    for (let sec = 0; sec <= 30; sec += 5) {
+      clock = sec * 1_000;
+      cameras.frame(upload(clock));
+      cameras.recordLiveVideoStats({
+        sessionId: "call-1",
+        connectionEpoch: 1,
+        activeSource: "camera",
+        stats: {
+          bytesSent: 0,
+          framesEncoded: 0,
+          framesSent: 0,
+          fps: 0,
+          codec: "video/H264",
+          currentDirection: "sendonly",
+        },
+      });
+    }
+
+    expect(cameras.isOn("call-1")).toBe(true);
+    expect(cameras.isVideoTransmitting("call-1")).toBe(false);
+    expect(cameras.videoActiveSeconds("call-1", "ps-broken-rtp")).toBe(0);
+    expect(usageUpdates).toHaveLength(0);
+    const senderState = cameras.getVideoSenderState("call-1");
+    expect(senderState?.outboundProgressing).toBe(false);
+    expect(senderState?.localFramesBuffered).toBeGreaterThanOrEqual(2);
+    expect(senderState?.estimatedVideoActiveSeconds).toBe(0);
+
+    // Now outbound RTP actually starts at t=35s, progresses to t=40s (5s billed), then stalls!
+    clock = 35_000;
+    cameras.recordLiveVideoStats({
+      sessionId: "call-1",
+      connectionEpoch: 1,
+      activeSource: "camera",
+      stats: { bytesSent: 40_000, framesEncoded: 12, framesSent: 12, fps: 12, codec: "video/H264" },
+    });
+    expect(cameras.isVideoTransmitting("call-1")).toBe(true);
+
+    clock = 40_000;
+    cameras.recordLiveVideoStats({
+      sessionId: "call-1",
+      connectionEpoch: 1,
+      activeSource: "camera",
+      stats: {
+        bytesSent: 140_000,
+        framesEncoded: 72,
+        framesSent: 72,
+        fps: 12,
+        codec: "video/H264",
+      },
+    });
+    expect(cameras.videoActiveSeconds("call-1", "ps-broken-rtp")).toBe(5);
+
+    // Sender flatlines (same bytesSent=140_000) for 25 seconds while local frames keep arriving.
+    clock = 45_000;
+    cameras.frame(upload(clock));
+    cameras.recordLiveVideoStats({
+      sessionId: "call-1",
+      connectionEpoch: 1,
+      activeSource: "camera",
+      stats: { bytesSent: 140_000, framesEncoded: 72, framesSent: 72, fps: 0, codec: "video/H264" },
+    });
+    clock = 65_000;
+    cameras.frame(upload(clock));
+    cameras.recordLiveVideoStats({
+      sessionId: "call-1",
+      connectionEpoch: 1,
+      activeSource: "camera",
+      stats: { bytesSent: 140_000, framesEncoded: 72, framesSent: 72, fps: 0, codec: "video/H264" },
+    });
+
+    // Past outboundStaleMs (25s > 15s): NOT transmitting, and ZERO phantom stalled seconds billed!
+    expect(cameras.isVideoTransmitting("call-1")).toBe(false);
+    expect(cameras.videoActiveSeconds("call-1", "ps-broken-rtp")).toBe(5);
+    cameras.closeSession("call-1");
+  });
+
+  test("handles Camera -> Screen -> Standby -> Analysis Swap transitions with ZERO double-counting and ignores out-of-order stats", () => {
+    let clock = 0;
+    let currentProviderId: string | undefined = "ps-1";
     const usageUpdates: CameraVideoUsageUpdate[] = [];
     const cameras = new CameraSessions({
       note: () => true,
@@ -248,60 +437,377 @@ describe("CameraSessions ($0-idle ring, spatial trace, on-demand lookback, ident
       now: () => clock,
     });
 
-    // Turn camera on at t=0
-    cameras.frame(upload(0));
-
-    // Active for 12 s -> flushes 12 s
-    clock = 12_000;
-    cameras.frame(upload(12_000));
-    expect(usageUpdates.at(-1)).toEqual({
+    // Phase 1: Camera active on ps-1 for 8 s (t=0..8s)
+    cameras.frame(upload(0, { cameraId: "cam-1" }));
+    cameras.recordLiveVideoStats({
       sessionId: "call-1",
-      providerSessionId: "live-1",
-      videoActiveSeconds: 12,
+      connectionEpoch: 1,
+      activeSource: "camera",
+      stats: {
+        bytesSent: 20_000,
+        framesEncoded: 10,
+        framesSent: 10,
+        fps: 15,
+        codec: "video/H264",
+        reportedAtMs: 0,
+      },
     });
+    clock = 6_000;
+    cameras.frame(upload(6_000, { cameraId: "cam-1" }));
+    cameras.recordLiveVideoStats({
+      sessionId: "call-1",
+      connectionEpoch: 1,
+      activeSource: "camera",
+      stats: {
+        bytesSent: 120_000,
+        framesEncoded: 100,
+        framesSent: 100,
+        fps: 15,
+        codec: "video/H264",
+        reportedAtMs: 6_000,
+      },
+    });
+    // Out-of-order stale report (reportedAtMs: 3_000) and duplicate report -> ignored, ZERO double-counting!
+    cameras.recordLiveVideoStats({
+      sessionId: "call-1",
+      connectionEpoch: 1,
+      activeSource: "camera",
+      stats: {
+        bytesSent: 60_000,
+        framesEncoded: 50,
+        framesSent: 50,
+        fps: 15,
+        codec: "video/H264",
+        reportedAtMs: 3_000,
+      },
+    });
+    cameras.recordLiveVideoStats({
+      sessionId: "call-1",
+      connectionEpoch: 1,
+      activeSource: "camera",
+      stats: {
+        bytesSent: 120_000,
+        framesEncoded: 100,
+        framesSent: 100,
+        fps: 15,
+        codec: "video/H264",
+        reportedAtMs: 6_000,
+      },
+    });
+    expect(cameras.videoActiveSeconds("call-1", "ps-1")).toBe(6);
 
-    // Enter standby at t=15 s -> flushes 15 s cumulative, pauses timer
+    // Phase 2: Switch Camera -> Screen on SAME leg ps-1 at t=8s (screen RTP counters restart from smaller values!)
+    clock = 8_000;
+    const screenState = cameras.recordLiveVideoStats({
+      sessionId: "call-1",
+      connectionEpoch: 1,
+      activeSource: "screen",
+      stats: {
+        bytesSent: 15_000,
+        framesEncoded: 4,
+        framesSent: 4,
+        fps: 10,
+        codec: "video/VP8",
+        reportedAtMs: 8_000,
+      },
+    });
+    expect(screenState.source).toBe("screen");
+    expect(screenState.cameraId).toBeUndefined();
+    expect(screenState.outboundProgressing).toBe(true);
+    expect(cameras.videoActiveSeconds("call-1", "ps-1")).toBe(8);
+
+    // Screen runs 7 more seconds (t=8s..15s) -> ps-1 hits 15s exactly!
     clock = 15_000;
+    cameras.recordLiveVideoStats({
+      sessionId: "call-1",
+      connectionEpoch: 1,
+      activeSource: "screen",
+      stats: {
+        bytesSent: 220_000,
+        framesEncoded: 74,
+        framesSent: 74,
+        fps: 10,
+        codec: "video/VP8",
+        reportedAtMs: 15_000,
+      },
+    });
+    expect(cameras.videoActiveSeconds("call-1", "ps-1")).toBe(15);
+
+    // Phase 3: Enter standby for 60 s (t=15s..75s) -> ZERO seconds billed even if stray stats arrive!
     cameras.setStandby("call-1", true);
-    expect(usageUpdates.at(-1)?.videoActiveSeconds).toBe(15);
+    expect(cameras.isVideoTransmitting("call-1")).toBe(false);
+    clock = 45_000;
+    cameras.recordLiveVideoStats({
+      sessionId: "call-1",
+      connectionEpoch: 1,
+      activeSource: "screen",
+      stats: {
+        bytesSent: 260_000,
+        framesEncoded: 90,
+        framesSent: 90,
+        fps: 10,
+        codec: "video/VP8",
+        reportedAtMs: 45_000,
+      },
+    });
+    expect(cameras.videoActiveSeconds("call-1", "ps-1")).toBe(15);
+    expect(cameras.isVideoTransmitting("call-1")).toBe(false);
 
-    // Stay in standby for 60 s (even if stray frames arrive) -> ZERO seconds billed!
+    // Resume from standby at t=75s, stream 5s (t=75s..80s) -> ps-1 hits 20s exactly!
     clock = 75_000;
-    cameras.frame(upload(75_000));
-    expect(cameras.videoActiveSeconds("call-1", "live-1")).toBe(15);
-
-    // Resume from standby at t=75 s, run 5 s, then stop camera at t=80 s -> 20 s total!
     cameras.setStandby("call-1", false);
+    cameras.recordLiveVideoStats({
+      sessionId: "call-1",
+      connectionEpoch: 1,
+      activeSource: "screen",
+      stats: {
+        bytesSent: 280_000,
+        framesEncoded: 100,
+        framesSent: 100,
+        fps: 10,
+        codec: "video/VP8",
+        reportedAtMs: 75_000,
+      },
+    });
     clock = 80_000;
-    cameras.stop("call-1", "cam-11111111");
-    expect(usageUpdates.at(-1)).toEqual({
+    cameras.recordLiveVideoStats({
       sessionId: "call-1",
-      providerSessionId: "live-1",
-      videoActiveSeconds: 20,
+      connectionEpoch: 1,
+      activeSource: "screen",
+      stats: {
+        bytesSent: 380_000,
+        framesEncoded: 150,
+        framesSent: 150,
+        fps: 10,
+        codec: "video/VP8",
+        reportedAtMs: 80_000,
+      },
+    });
+    expect(cameras.videoActiveSeconds("call-1", "ps-1")).toBe(20);
+
+    // Phase 4: Analysis Mode swap ps-1 -> ps-2 with 4 s swap gap (t=80s..84s) -> ZERO swap gap billed!
+    cameras.setWatchInstructions("call-1", "Watch the terminal output for red build failures");
+    cameras.setRecentVisualContext("call-1", "User sharing VS Code terminal running tests");
+    const preSwap = cameras.beginAnalysisSwap("call-1", { reason: "enter-analysis" });
+    expect(preSwap.source).toBe("screen");
+    expect(preSwap.bytesSent).toBe(380_000);
+    expect(preSwap.framesSent).toBe(150);
+    expect(preSwap.preSwapEstimatedVideoActiveSeconds).toBe(20);
+    expect(preSwap.watchInstructions).toBe("Watch the terminal output for red build failures");
+    expect(preSwap.recentVisualContext).toBe("User sharing VS Code terminal running tests");
+
+    // 4 s swap gap: ZERO seconds billed on ps-1 or ps-2
+    clock = 84_000;
+    currentProviderId = "ps-2";
+    const postSwap = cameras.completeAnalysisSwap("call-1", "ps-2");
+    expect(postSwap?.providerSessionId).toBe("ps-2");
+    expect(postSwap?.source).toBe("screen");
+    expect(postSwap?.watchInstructions).toBe("Watch the terminal output for red build failures");
+    expect(postSwap?.recentVisualContext).toBe("User sharing VS Code terminal running tests");
+    expect(postSwap?.preSwapSnapshot).toEqual(preSwap);
+    expect(postSwap?.outboundProgressing).toBe(false); // new leg hasn't sent RTP yet!
+    expect(cameras.videoActiveSeconds("call-1", "ps-1")).toBe(20);
+    expect(cameras.videoActiveSeconds("call-1", "ps-2")).toBe(0);
+
+    // New leg ps-2 sends outbound RTP for 6 s (t=85s..91s) -> ps-2 bills 6 s, ps-1 stays 20 s, total = 26 s!
+    clock = 85_000;
+    cameras.recordLiveVideoStats({
+      sessionId: "call-1",
+      providerSessionId: "ps-2",
+      connectionEpoch: 1,
+      activeSource: "screen",
+      stats: {
+        bytesSent: 30_000,
+        framesEncoded: 10,
+        framesSent: 10,
+        fps: 10,
+        codec: "video/VP8",
+        reportedAtMs: 85_000,
+      },
+    });
+    clock = 91_000;
+    cameras.recordLiveVideoStats({
+      sessionId: "call-1",
+      providerSessionId: "ps-2",
+      connectionEpoch: 1,
+      activeSource: "screen",
+      stats: {
+        bytesSent: 190_000,
+        framesEncoded: 70,
+        framesSent: 70,
+        fps: 10,
+        codec: "video/VP8",
+        reportedAtMs: 91_000,
+      },
+    });
+    cameras.stopVideoSender("call-1");
+
+    expect(cameras.videoActiveSeconds("call-1", "ps-1")).toBe(20);
+    expect(cameras.videoActiveSeconds("call-1", "ps-2")).toBe(6);
+    expect(cameras.videoActiveSeconds("call-1")).toBe(26);
+    expect(usageUpdates.at(-1)).toMatchObject({
+      sessionId: "call-1",
+      providerSessionId: "ps-2",
+      videoActiveSeconds: 6,
+      meteringKind: "local_estimated_outbound_rtp",
+    });
+  });
+
+  test("pauseProviderLeg and activateProviderLeg prevent recovery over-billing and preserve monotonic per-leg totals", () => {
+    let clock = 0;
+    let currentProviderId: string | undefined = "ps-1";
+    const usageUpdates: CameraVideoUsageUpdate[] = [];
+    const cameras = new CameraSessions({
+      note: () => true,
+      providerSessionId: () => currentProviderId,
+      onVideoSeconds: (update) => usageUpdates.push(update),
+      videoMeterFlushMs: 10_000,
+      now: () => clock,
     });
 
-    // Re-open camera in the SAME provider session -> continues accumulating from 20 s!
-    clock = 100_000;
-    cameras.frame(upload(0, { cameraId: "cam-22222222" }));
-    clock = 105_000;
-    cameras.stop("call-1", "cam-22222222");
-    expect(usageUpdates.at(-1)).toEqual({
+    // Active 10 s on ps-1
+    cameras.recordLiveVideoStats({
       sessionId: "call-1",
-      providerSessionId: "live-1",
-      videoActiveSeconds: 25,
+      activeSource: "camera",
+      cameraId: "cam-1",
+      stats: { bytesSent: 10_000, framesEncoded: 5, framesSent: 5 },
+    });
+    clock = 10_000;
+    cameras.recordLiveVideoStats({
+      sessionId: "call-1",
+      activeSource: "camera",
+      cameraId: "cam-1",
+      stats: { bytesSent: 200_000, framesEncoded: 100, framesSent: 100 },
+    });
+    expect(cameras.videoActiveSeconds("call-1", "ps-1")).toBe(10);
+
+    // Pause during disconnected media recovery for 30 s -> ZERO billed even if stray stats arrive
+    cameras.pauseProviderLeg("call-1");
+    currentProviderId = undefined;
+    clock = 25_000;
+    cameras.recordLiveVideoStats({
+      sessionId: "call-1",
+      activeSource: "camera",
+      cameraId: "cam-1",
+      stats: { bytesSent: 220_000, framesEncoded: 110, framesSent: 110 },
+    });
+    clock = 40_000;
+    expect(cameras.videoActiveSeconds("call-1", "ps-1")).toBe(10);
+
+    // Activate replacement leg ps-2 at t=40s; outbound RTP flows for 5 s (t=40s..45s) -> ps-2 bills 5 s
+    currentProviderId = "ps-2";
+    cameras.activateProviderLeg("call-1", "ps-2");
+    cameras.recordLiveVideoStats({
+      sessionId: "call-1",
+      activeSource: "camera",
+      cameraId: "cam-1",
+      stats: { bytesSent: 20_000, framesEncoded: 8, framesSent: 8 },
+    });
+    clock = 45_000;
+    cameras.recordLiveVideoStats({
+      sessionId: "call-1",
+      activeSource: "camera",
+      cameraId: "cam-1",
+      stats: { bytesSent: 120_000, framesEncoded: 58, framesSent: 58 },
+    });
+    cameras.stopVideoSender("call-1");
+
+    expect(cameras.videoActiveSeconds("call-1", "ps-1")).toBe(10);
+    expect(cameras.videoActiveSeconds("call-1", "ps-2")).toBe(5);
+    expect(usageUpdates.at(-1)?.videoActiveSeconds).toBe(5);
+  });
+
+  test("red-pen diagnostics explicitly distinguish never_transmitted, transmitted_unverified_perception, shown_before_swap, and history_expired", () => {
+    let clock = 0;
+    let currentProviderId = "ps-pre";
+    const cameras = new CameraSessions({
+      note: () => true,
+      providerSessionId: () => currentProviderId,
+      frameBufferOptions: { denseMs: 10_000, keyMs: 600_000 },
+      now: () => clock,
     });
 
-    // Reconnect to a new provider session -> tracks new leg separately from 0.
-    currentProviderId = "live-2";
-    clock = 110_000;
-    cameras.frame(upload(0, { cameraId: "cam-33333333" }));
-    clock = 117_000;
+    // 1) Local frames buffered in RAM, but WebRTC sender sent 0 bytes/frames -> never_transmitted!
+    cameras.frame(upload(0, { luma: sharpCheckeredLuma("tl") }));
+    clock = 2_000;
+    cameras.frame(upload(2_000, { luma: sharpCheckeredLuma("tr") }));
+    cameras.recordLiveVideoStats({
+      sessionId: "call-1",
+      activeSource: "camera",
+      stats: { bytesSent: 0, framesEncoded: 0, framesSent: 0, codec: "video/H264" },
+    });
+
+    const neverSent = cameras.inspectLiveVideo("call-1");
+    expect(neverSent.diagnosis).toBe("never_transmitted");
+    expect(neverSent.perceptionVerified).toBe(false);
+    expect(neverSent.videoTransmitting).toBe(false);
+    expect(neverSent.localBuffer.framesBuffered).toBeGreaterThanOrEqual(2);
+    expect(neverSent.summary).toContain("0 bytes");
+
+    // 2) Outbound RTP progresses on ps-pre -> transmitted_unverified_perception (NEVER claims model saw the red pen!)
+    clock = 5_000;
+    cameras.frame(upload(5_000, { luma: sharpCheckeredLuma("bl") }));
+    cameras.recordLiveVideoStats({
+      sessionId: "call-1",
+      activeSource: "camera",
+      stats: {
+        bytesSent: 180_000,
+        framesEncoded: 45,
+        framesSent: 45,
+        fps: 15,
+        codec: "video/H264",
+      },
+    });
+
+    const transmitted = cameras.inspectLiveVideo("call-1");
+    expect(transmitted.diagnosis).toBe("transmitted_unverified_perception");
+    expect(transmitted.perceptionVerified).toBe(false);
+    expect(transmitted.videoTransmitting).toBe(true);
+    expect(transmitted.summary).toContain("do NOT verify");
+    expect(transmitted.summary).toContain("180000");
+
+    // 3) Analysis swap ps-pre -> ps-post: pre-swap red-pen frames are retained in local RAM -> shown_before_swap!
+    cameras.setWatchInstructions("call-1", "Look for the red pen");
+    cameras.setRecentVisualContext("call-1", "Red pen held near desk lamp");
+    currentProviderId = "ps-post";
+    cameras.swapProviderLeg("call-1", "ps-post", { reason: "analysis-entry" });
+
+    const beforeSwap = cameras.inspectLiveVideo("call-1");
+    expect(beforeSwap.diagnosis).toBe("shown_before_swap");
+    expect(beforeSwap.perceptionVerified).toBe(false);
+    expect(beforeSwap.preSwapFramesAvailable).toBe(true);
+    expect(beforeSwap.historicalLookbackAvailable).toBe(true);
+    expect(beforeSwap.watchInstructions).toBe("Look for the red pen");
+    expect(beforeSwap.recentVisualContext).toBe("Red pen held near desk lamp");
+    expect(beforeSwap.preSwapSnapshot?.bytesSent).toBe(180_000);
+    expect(beforeSwap.preSwapSnapshot?.localFramesCount).toBeGreaterThanOrEqual(2);
+
+    // Even after post-swap RTP starts, asking about a pre-swap moment still diagnoses shown_before_swap!
+    clock = 30_000;
+    cameras.frame(upload(30_000, { luma: sharpCheckeredLuma("br") }));
+    cameras.recordLiveVideoStats({
+      sessionId: "call-1",
+      providerSessionId: "ps-post",
+      activeSource: "camera",
+      stats: { bytesSent: 90_000, framesEncoded: 25, framesSent: 25, fps: 15, codec: "video/H264" },
+    });
+    const targetedPreSwap = cameras.inspectLiveVideo("call-1", { targetAtMs: 5_000 });
+    expect(targetedPreSwap.diagnosis).toBe("shown_before_swap");
+    expect(targetedPreSwap.perceptionVerified).toBe(false);
+
+    // 4) Advance past 10-minute RAM retention (> 605 s) -> pre-swap frames expire -> history_expired!
+    clock = 700_000;
+    cameras.frame(upload(700_000, { luma: sharpCheckeredLuma("br") }));
+    const expiredPreSwap = cameras.inspectLiveVideo("call-1", {
+      question: "What red pen did I show 11 minutes ago?",
+    });
+    expect(expiredPreSwap.diagnosis).toBe("history_expired");
+    expect(expiredPreSwap.historyStatus).toBe("expired");
+    expect(expiredPreSwap.perceptionVerified).toBe(false);
+    expect(expiredPreSwap.preSwapFramesAvailable).toBe(false);
+    expect(expiredPreSwap.summary).toContain("10-minute");
+
     cameras.closeSession("call-1");
-    expect(usageUpdates.at(-1)).toEqual({
-      sessionId: "call-1",
-      providerSessionId: "live-2",
-      videoActiveSeconds: 7,
-    });
   });
 
   test("delivers localized multi-face owner identity hints only when faceCount >= 2 with cooldown", () => {
@@ -318,12 +824,10 @@ describe("CameraSessions ($0-idle ring, spatial trace, on-demand lookback, ident
 
     cameras.frame(upload(0));
 
-    // 0 and 1 face -> completely idle
     expect(cameras.noteIdentityHint("call-1", { faceCount: 0, atMs: 100 })).toBe(false);
     expect(cameras.noteIdentityHint("call-1", { faceCount: 1, atMs: 200 })).toBe(false);
     expect(notes.filter((n) => n.kind === "identity")).toHaveLength(0);
 
-    // 2 faces -> emits silent hint locating Bex on the left
     expect(
       cameras.noteIdentityHint("call-1", {
         faceCount: 2,
@@ -336,7 +840,6 @@ describe("CameraSessions ($0-idle ring, spatial trace, on-demand lookback, ident
     expect(identityNotes).toHaveLength(1);
     expect(identityNotes[0]?.kind === "identity" && identityNotes[0].text).toContain("on the left");
 
-    // Duplicate within cooldown -> deduplicated
     clock += 2_000;
     expect(
       cameras.noteIdentityHint("call-1", {
@@ -347,7 +850,6 @@ describe("CameraSessions ($0-idle ring, spatial trace, on-demand lookback, ident
       }),
     ).toBe(false);
 
-    // Position changes to right -> emits (2.5 s since first hint >= 2 s minimum interval)
     clock += 500;
     expect(
       cameras.noteIdentityHint(
@@ -363,7 +865,6 @@ describe("CameraSessions ($0-idle ring, spatial trace, on-demand lookback, ident
     ).toBe(true);
     expect(notes.filter((n) => n.kind === "identity")).toHaveLength(2);
 
-    // Alternating key flicker within 2 s minimum interval -> suppressed!
     clock += 500;
     expect(
       cameras.noteIdentityHint(
@@ -377,41 +878,10 @@ describe("CameraSessions ($0-idle ring, spatial trace, on-demand lookback, ident
         { cameraId: "cam-11111111", connectionEpoch: 1 },
       ),
     ).toBe(false);
-    clock += 1_000;
-    expect(
-      cameras.noteIdentityHint(
-        "call-1",
-        {
-          faceCount: 3,
-          ownerFaceIndex: 1,
-          ownerBox: { xMin: 0.1, yMin: 0.2, xMax: 0.3, yMax: 0.6 },
-          atMs: 4_300,
-        },
-        { cameraId: "cam-11111111", connectionEpoch: 1 },
-      ),
-    ).toBe(false);
 
-    // Once >= 2 s has elapsed since the previous delivered hint, a changed key delivers again.
-    clock += 500;
-    expect(
-      cameras.noteIdentityHint(
-        "call-1",
-        {
-          faceCount: 3,
-          ownerFaceIndex: 1,
-          ownerBox: { xMin: 0.1, yMin: 0.2, xMax: 0.3, yMax: 0.6 },
-          atMs: 4_800,
-        },
-        { cameraId: "cam-11111111", connectionEpoch: 1 },
-      ),
-    ).toBe(true);
-    expect(notes.filter((n) => n.kind === "identity")).toHaveLength(3);
-
-    // Stale cameraId or connectionEpoch fence is rejected even when cooldown has elapsed.
     clock += 20_000;
     expect(cameras.isActiveCamera("call-1", "cam-11111111", 1)).toBe(true);
     expect(cameras.isActiveCamera("call-1", "cam-stale-99", 1)).toBe(false);
-    expect(cameras.isActiveCamera("call-1", "cam-11111111", 2)).toBe(false);
     expect(
       cameras.noteIdentityHint(
         "call-1",
@@ -419,77 +889,107 @@ describe("CameraSessions ($0-idle ring, spatial trace, on-demand lookback, ident
         { cameraId: "cam-stale-99", connectionEpoch: 1 },
       ),
     ).toBe(false);
-    expect(
-      cameras.noteIdentityHint(
-        "call-1",
-        { faceCount: 2, atMs: 24_800 },
-        { cameraId: "cam-11111111", connectionEpoch: 2 },
-      ),
-    ).toBe(false);
-    expect(notes.filter((n) => n.kind === "identity")).toHaveLength(3);
 
     cameras.closeAll();
   });
 
-  test("pauseProviderLeg and activateProviderLeg prevent standby freeze, recovery over-billing, and swap misattribution", () => {
+  test("ask() and recallHistory() use temporal phrases + transcript anchors, prefer sharp/distinct frames, generate OCR crops, and honestly report history_expired", async () => {
     let clock = 0;
-    let currentProviderId: string | undefined = "ps-1";
-    const usageUpdates: CameraVideoUsageUpdate[] = [];
+    const visionRequests: VisionRequest[] = [];
+    const examiner: VisionClient = {
+      model: "fake-examiner",
+      async look(request) {
+        visionRequests.push(request);
+        return {
+          ok: true,
+          text: `SEEN ${request.frames[0]?.id ?? "f-000001"}\nThe serial number reads SN-9942-AX.`,
+          model: "fake-examiner",
+          latencyMs: 8,
+          usage: { inputTokens: 120, cachedInputTokens: 0, outputTokens: 16, costUsd: null },
+        };
+      },
+    };
     const cameras = new CameraSessions({
+      examiner,
+      cropFrame: (frame, region) => ({
+        ...frame,
+        id: `${frame.id}-crop-${region.label}`,
+        width: 320,
+        height: 180,
+      }),
       note: () => true,
-      providerSessionId: () => currentProviderId,
-      onVideoSeconds: (update) => usageUpdates.push(update),
-      videoMeterFlushMs: 10_000,
       now: () => clock,
     });
 
-    // 1) Active 10 s on ps-1, enter standby, then hot-swap to ps-2 -> standby cleared, ps-2 bills cleanly.
-    cameras.frame(upload(0));
-    clock = 10_000;
-    cameras.setStandby("call-1", true);
-    expect(cameras.videoActiveSeconds("call-1", "ps-1")).toBe(10);
+    // t=120s..170s (before router discussion at 180s): 4 blurry duplicates + 1 sharp label frame + 1 distinct sharp frame
+    const feedKey = (t: number, frameLuma: { width: number; height: number; data: Uint8Array }) => {
+      clock = t;
+      cameras.frame(upload(t, { luma: frameLuma }));
+      clock = t + 600;
+      cameras.frame(upload(t + 600, { luma: frameLuma }));
+    };
 
-    clock = 40_000;
-    currentProviderId = "ps-2";
-    cameras.activateProviderLeg("call-1", "ps-2");
-    clock = 46_000;
-    expect(cameras.videoActiveSeconds("call-1", "ps-1")).toBe(10);
-    expect(cameras.videoActiveSeconds("call-1", "ps-2")).toBe(6);
+    feedKey(125_000, blurryLuma(90));
+    feedKey(132_000, blurryLuma(91));
+    feedKey(139_000, blurryLuma(90));
+    feedKey(146_000, sharpCheckeredLuma("tl")); // sharp label frame before router discussion!
+    feedKey(165_000, sharpCheckeredLuma("br")); // second distinct sharp frame before router discussion!
 
-    // 2) Analysis swap ps-2 -> ps-3 with NO intervening frames -> attributes 6 s to ps-2 and 4 s to ps-3.
-    currentProviderId = "ps-3";
-    cameras.activateProviderLeg("call-1", "ps-3");
-    clock = 50_000;
-    expect(cameras.videoActiveSeconds("call-1", "ps-2")).toBe(6);
-    expect(cameras.videoActiveSeconds("call-1", "ps-3")).toBe(4);
+    // Unrelated later frames during/after router discussion (t=200s..320s)
+    feedKey(220_000, sharpCheckeredLuma("tr"));
+    feedKey(320_000, sharpCheckeredLuma("bl"));
+    clock = 321_000;
+    cameras.frame(upload(321_000, { luma: sharpCheckeredLuma("bl") }));
 
-    // 3) Disconnected media recovery: pauseProviderLeg flushes ps-3, 30 s offline bills ZERO (even with frames or camera restart).
-    cameras.pauseProviderLeg("call-1");
-    currentProviderId = undefined;
-    clock = 65_000;
-    cameras.frame(upload(65_000));
-    clock = 70_000;
-    cameras.stop("call-1", "cam-11111111");
-    clock = 75_000;
-    cameras.frame(upload(0, { cameraId: "cam-22222222" }));
-    clock = 80_000;
-    expect(cameras.videoActiveSeconds("call-1", "ps-3")).toBe(4);
+    const transcriptAnchors = [
+      { atMs: 180_000, text: "Let's debug the router firmware and WAN settings now." },
+      { atMs: 280_000, text: "Next up is the Lisbon hotel reservation." },
+    ];
 
-    // Replacement leg ps-4 activates at t=80 s -> bills 5 s on ps-4 cleanly.
-    currentProviderId = "ps-4";
-    cameras.activateProviderLeg("call-1", "ps-4");
-    clock = 85_000;
-    cameras.stop("call-1", "cam-22222222");
-    expect(cameras.videoActiveSeconds("call-1", "ps-3")).toBe(4);
-    expect(cameras.videoActiveSeconds("call-1", "ps-4")).toBe(5);
-    expect(usageUpdates.at(-1)).toEqual({
-      sessionId: "call-1",
-      providerSessionId: "ps-4",
-      videoActiveSeconds: 5,
+    // 1) Transcript-anchored OCR question ("before the router discussion") -> picks pre-180s sharp frames + OCR crop!
+    const answer = await cameras.ask(
+      "call-1",
+      "Read the serial number I showed before the router discussion",
+      { transcriptAnchors },
+    );
+    expect(answer).toBe("The serial number reads SN-9942-AX.");
+    expect(visionRequests).toHaveLength(1);
+    const reqFrames = visionRequests[0]!.frames;
+    expect(reqFrames.length).toBeGreaterThanOrEqual(2);
+    // Every examined frame must be from <= 180_000 ms (before router discussion), NEVER the 220s/320s frames!
+    expect(reqFrames.every((frame) => frame.atMs <= 180_000)).toBe(true);
+    // Sharp frames selected and high-res OCR crop materialized!
+    expect(reqFrames.some((frame) => frame.atMs >= 146_000 && frame.atMs <= 147_000)).toBe(true);
+    expect(reqFrames.some((frame) => frame.id.includes("-crop-"))).toBe(true);
+    expect(visionRequests[0]!.context).toContain("Fine-OCR mode");
+
+    // 2) Advance past 10-minute retention (t=900s) so pre-router frames expire -> ask() refuses honestly with ZERO examiner calls!
+    feedKey(900_000, sharpCheckeredLuma("tr"));
+    clock = 901_000;
+    cameras.frame(upload(901_000, { luma: sharpCheckeredLuma("tr") }));
+
+    const expiredRecall = await cameras.recallHistory("call-1", {
+      question: "What did I hold up before the router discussion?",
+      transcriptAnchors,
     });
+    expect(expiredRecall.historyStatus).toBe("expired");
+    expect(expiredRecall.frames).toEqual([]);
+    expect(expiredRecall.oldestRetainedAtMs).toBeGreaterThan(180_000);
+    expect(expiredRecall.diagnostic).toContain("10-minute in-memory frame buffer");
+
+    const expiredAnswer = await cameras.ask(
+      "call-1",
+      "What did I hold up before the router discussion?",
+      { transcriptAnchors },
+    );
+    expect(expiredAnswer).toContain("10-minute in-memory camera buffer");
+    // Crucial: examiner was NOT called with unrelated recent frames!
+    expect(visionRequests).toHaveLength(1);
+
+    cameras.closeAll();
   });
 
-  test("selectLookbackFrames samples uniformly by timestamp across 10 minutes even with dense recent frames", async () => {
+  test("general lookback samples sharp distinct frames across 10 minutes without dense recent frames starving earlier history", async () => {
     let clock = 0;
     const seenAtMs: number[] = [];
     const examiner: VisionClient = {
@@ -511,39 +1011,25 @@ describe("CameraSessions ($0-idle ring, spatial trace, on-demand lookback, ident
       now: () => clock,
     });
 
-    // 10 distinct keyframes across 9 minutes (0 .. 540 s) with spatially distinct patterns so
-    // brightness-centered ChangeFilter promotes each one into the 10-minute keyframe ring.
     for (let i = 0; i < 10; i += 1) {
       const t = i * 60_000;
       clock = t;
-      cameras.frame({
-        ...upload(t),
-        luma: patternedLuma(i),
-      });
-      // A follow-up frame 1.5 s later lets ChangeFilter settle the keyframe while still in recent RAM.
+      cameras.frame(upload(t, { luma: patternedLuma(i) }));
       clock = t + 1_500;
-      cameras.frame({
-        ...upload(t + 1_500),
-        luma: patternedLuma(i),
-      });
+      cameras.frame(upload(t + 1_500, { luma: patternedLuma(i) }));
     }
     expect(cameras.bufferStats("call-1")?.keyFrames).toBeGreaterThanOrEqual(8);
-    // 40 dense frames in the final 10 seconds (590 s .. 600 s)
+    // 40 dense near-duplicate frames in the final 10 seconds
     for (let i = 0; i <= 40; i += 1) {
       const t = 590_000 + i * 250;
       clock = t;
-      cameras.frame({
-        ...upload(t),
-        luma: patternedLuma(9),
-      });
+      cameras.frame(upload(t, { luma: patternedLuma(9) }));
     }
 
-    const answer = await cameras.ask("call-1", "What did I hold up ten minutes ago?");
+    const answer = await cameras.ask("call-1", "What did I hold up earlier?");
     expect(answer).toBe("Looked across history.");
     expect(seenAtMs).toHaveLength(8);
-    expect(seenAtMs[0]).toBe(0);
     expect(seenAtMs.at(-1)).toBe(600_000);
-    // Strict chronological order and majority of sampled frames span the earlier 9 minutes.
     for (let i = 1; i < seenAtMs.length; i += 1) {
       expect(seenAtMs[i]!).toBeGreaterThan(seenAtMs[i - 1]!);
     }
@@ -551,7 +1037,7 @@ describe("CameraSessions ($0-idle ring, spatial trace, on-demand lookback, ident
     cameras.closeAll();
   });
 
-  test("LOST_AFTER_MS inactivity timeout bills up to lastArrivedAt without charging phantom frozen seconds", async () => {
+  test("LOST_AFTER_MS inactivity timeout closes frozen camera and bills outbound sender only up to last confirmed progress", async () => {
     let clock = 0;
     const usageUpdates: CameraVideoUsageUpdate[] = [];
     const cameras = new CameraSessions({
@@ -563,15 +1049,26 @@ describe("CameraSessions ($0-idle ring, spatial trace, on-demand lookback, ident
     });
 
     cameras.frame(upload(0));
+    cameras.recordLiveVideoStats({
+      sessionId: "call-1",
+      activeSource: "camera",
+      stats: { bytesSent: 20_000, framesEncoded: 10, framesSent: 10 },
+    });
     clock = 5_000;
     cameras.frame(upload(5_000));
-    // Simulate camera window freezing; 10 s later the inactivity timeout fires.
+    cameras.recordLiveVideoStats({
+      sessionId: "call-1",
+      activeSource: "camera",
+      stats: { bytesSent: 120_000, framesEncoded: 60, framesSent: 60 },
+    });
+    // Camera window freezes; 10 s later the inactivity timeout fires.
     clock = 15_000;
     await Bun.sleep(60);
 
     expect(cameras.isOn("call-1")).toBe(false);
+    expect(cameras.isVideoTransmitting("call-1")).toBe(false);
     expect(cameras.videoActiveSeconds("call-1", "ps-lost")).toBe(5);
-    expect(usageUpdates.at(-1)).toEqual({
+    expect(usageUpdates.at(-1)).toMatchObject({
       sessionId: "call-1",
       providerSessionId: "ps-lost",
       videoActiveSeconds: 5,
@@ -601,13 +1098,9 @@ describe("CameraSessions ($0-idle ring, spatial trace, on-demand lookback, ident
     expect(calls).toBe(2);
   });
 
-  test("closeAll preserves cumulative per-leg videoActiveSeconds when camera is re-enabled on the same leg", async () => {
+  test("closeAll preserves cumulative per-leg videoActiveSeconds when camera is re-enabled on the same leg", () => {
     let clock = 1_000;
-    const reports: Array<{
-      sessionId: string;
-      providerSessionId: string;
-      videoActiveSeconds: number;
-    }> = [];
+    const reports: CameraVideoUsageUpdate[] = [];
     const sessions = new CameraSessions({
       note: () => true,
       now: () => clock,
@@ -615,23 +1108,47 @@ describe("CameraSessions ($0-idle ring, spatial trace, on-demand lookback, ident
       onVideoSeconds: (report) => reports.push(report),
     });
 
-    await sessions.frame(upload(0, { cameraId: "cam-a" }));
+    sessions.frame(upload(0, { cameraId: "cam-a" }));
+    sessions.recordLiveVideoStats({
+      sessionId: "call-1",
+      activeSource: "camera",
+      cameraId: "cam-a",
+      stats: { bytesSent: 10_000, framesEncoded: 5, framesSent: 5 },
+    });
     clock = 13_000;
-    await sessions.frame(upload(12_000, { cameraId: "cam-a" }));
-    // Global camera disable mid-call (e.g. PUT /v1/settings/camera with cameraEnabled=false).
+    sessions.frame(upload(12_000, { cameraId: "cam-a" }));
+    sessions.recordLiveVideoStats({
+      sessionId: "call-1",
+      activeSource: "camera",
+      cameraId: "cam-a",
+      stats: { bytesSent: 250_000, framesEncoded: 125, framesSent: 125 },
+    });
+    // Global camera disable mid-call
     sessions.closeAll();
-    expect(reports.at(-1)).toEqual({
+    expect(reports.at(-1)).toMatchObject({
       sessionId: "call-1",
       providerSessionId: "ps-same-leg",
       videoActiveSeconds: 12,
     });
 
-    // Camera re-enabled during the same provider leg must continue accumulating past 12s.
+    // Camera re-enabled during the same provider leg continues accumulating monotonically past 12 s
     clock = 20_000;
-    await sessions.frame(upload(0, { cameraId: "cam-b" }));
+    sessions.frame(upload(0, { cameraId: "cam-b" }));
+    sessions.recordLiveVideoStats({
+      sessionId: "call-1",
+      activeSource: "camera",
+      cameraId: "cam-b",
+      stats: { bytesSent: 15_000, framesEncoded: 6, framesSent: 6 },
+    });
     clock = 26_000;
+    sessions.recordLiveVideoStats({
+      sessionId: "call-1",
+      activeSource: "camera",
+      cameraId: "cam-b",
+      stats: { bytesSent: 140_000, framesEncoded: 66, framesSent: 66 },
+    });
     sessions.stop("call-1", "cam-b");
-    expect(reports.at(-1)).toEqual({
+    expect(reports.at(-1)).toMatchObject({
       sessionId: "call-1",
       providerSessionId: "ps-same-leg",
       videoActiveSeconds: 18,

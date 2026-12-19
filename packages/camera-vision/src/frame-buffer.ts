@@ -14,6 +14,18 @@ export interface FrameBufferStats {
   thinned: number;
 }
 
+/** Optional lightweight metadata stored alongside a retained frame in RAM (never serialized). */
+export interface FrameMetadata {
+  /** Precomputed local sharpness score (e.g. Laplacian variance over luma plane). */
+  sharpness?: number;
+  /** Compact mean-centered grayscale signature for fast visual distinctiveness ranking. */
+  visualSignature?: Uint8Array;
+  /** Optional wall/session clock timestamp when the frame was received. */
+  capturedAtWallMs?: number;
+  /** Optional capture source label. */
+  source?: "camera" | "screen";
+}
+
 const DEFAULT_DENSE_MS = 10_000;
 const DEFAULT_KEY_MS = 600_000;
 const DEFAULT_MAX_BYTES = 96 * 1024 * 1024;
@@ -22,6 +34,7 @@ const DENSE_THIN_AGE_MS = 2_000;
 interface Entry {
   frame: CameraFrame;
   key: boolean;
+  metadata?: FrameMetadata;
 }
 
 export class FrameBuffer {
@@ -36,6 +49,7 @@ export class FrameBuffer {
   #bytes = 0;
   #thinned = 0;
   #forgot = false;
+  #hasExpiredKeyWindow = false;
 
   constructor(options: FrameBufferOptions = {}) {
     this.#denseMs = options.denseMs ?? DEFAULT_DENSE_MS;
@@ -43,7 +57,7 @@ export class FrameBuffer {
     this.#maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES;
   }
 
-  add(frame: CameraFrame): void {
+  add(frame: CameraFrame, metadata?: FrameMetadata): void {
     const size = frame.bytes.byteLength;
     if (size > this.#maxBytes)
       throw new Error(`Frame ${frame.id} is ${size} bytes, larger than maxBytes ${this.#maxBytes}`);
@@ -53,7 +67,7 @@ export class FrameBuffer {
       );
     if (this.#byId.has(frame.id)) throw new Error(`Frame ${frame.id} is already in the buffer`);
 
-    const entry: Entry = { frame, key: false };
+    const entry: Entry = metadata ? { frame, key: false, metadata } : { frame, key: false };
     this.#entries.push(entry);
     this.#byId.set(frame.id, entry);
     this.#bytes += size;
@@ -77,8 +91,26 @@ export class FrameBuffer {
     return this.#entries[this.#entries.length - 1]?.frame;
   }
 
+  oldest(): CameraFrame | undefined {
+    return this.#entries[0]?.frame;
+  }
+
   frame(id: string): CameraFrame | undefined {
     return this.#byId.get(id)?.frame;
+  }
+
+  metadata(id: string): FrameMetadata | undefined {
+    return this.#byId.get(id)?.metadata;
+  }
+
+  /** All retained frames oldest-first. */
+  all(): readonly CameraFrame[] {
+    return this.#entries.map((entry) => entry.frame);
+  }
+
+  /** Keyframe retention horizon in ms (defaults to 600,000 ms = 10 minutes). */
+  retentionMs(): number {
+    return this.#keyMs;
   }
 
   between(fromMs: SceneMs, toMs: SceneMs): readonly CameraFrame[] {
@@ -90,6 +122,11 @@ export class FrameBuffer {
   /** Whether entries have been dropped for being as old as the oldest frames kept. */
   get forgot(): boolean {
     return this.#forgot;
+  }
+
+  /** Whether any frame has expired beyond the full keyframe retention window (`keyMs`). */
+  get hasExpiredKeyWindow(): boolean {
+    return this.#hasExpiredKeyWindow;
   }
 
   observations(
@@ -117,6 +154,7 @@ export class FrameBuffer {
     this.#bytes = 0;
     this.#thinned = 0;
     this.#forgot = false;
+    this.#hasExpiredKeyWindow = false;
   }
 
   stats(): FrameBufferStats {
@@ -153,7 +191,10 @@ export class FrameBuffer {
       const age = newest - entry.frame.atMs;
       return entry.key ? age > this.#keyMs : age > this.#denseMs;
     });
-    for (const entry of expired) this.#remove(entry);
+    for (const entry of expired) {
+      if (newest - entry.frame.atMs > this.#keyMs) this.#hasExpiredKeyWindow = true;
+      this.#remove(entry);
+    }
 
     // Without its frames an entry can no longer be checked, and every look reads the whole log.
     const kept = this.#observations.filter(({ toMs }) => newest - toMs <= this.#keyMs);

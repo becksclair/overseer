@@ -179,10 +179,47 @@ describe("FrameBuffer", () => {
 
   test("toJSON exposes stats only and never frame bytes", () => {
     const buffer = new FrameBuffer();
-    buffer.add(makeFrame("a", 0, 8, 0x7f));
+    buffer.add(makeFrame("a", 0, 8, 0x7f), {
+      sharpness: 420,
+      visualSignature: new Uint8Array(64).fill(128),
+      source: "camera",
+    });
     buffer.note(makeObservation("o1", { frameIds: ["a"] }));
     const json = JSON.stringify(buffer);
     expect(json).toBe(JSON.stringify(buffer.stats()));
     expect(JSON.parse(json)).not.toHaveProperty("frame");
+    expect(JSON.parse(json)).not.toHaveProperty("metadata");
+  });
+
+  test("stores optional lightweight metadata and tracks oldest(), all(), retentionMs(), and hasExpiredKeyWindow", () => {
+    const buffer = new FrameBuffer({ denseMs: 500, keyMs: 2_000 });
+    expect(buffer.oldest()).toBeUndefined();
+    expect(buffer.all()).toEqual([]);
+    expect(buffer.retentionMs()).toBe(2_000);
+    expect(buffer.hasExpiredKeyWindow).toBe(false);
+
+    const sig = new Uint8Array(64).fill(90);
+    buffer.add(makeFrame("k1", 100), { sharpness: 880, visualSignature: sig, source: "camera" });
+    buffer.keep("k1");
+    buffer.add(makeFrame("f2", 400), { sharpness: 120, source: "camera" });
+
+    expect(buffer.oldest()?.id).toBe("k1");
+    expect(buffer.all().map((f) => f.id)).toEqual(["k1", "f2"]);
+    expect(buffer.metadata("k1")).toEqual({
+      sharpness: 880,
+      visualSignature: sig,
+      source: "camera",
+    });
+    expect(buffer.metadata("missing")).toBeUndefined();
+
+    // Advance past keyMs retention -> k1 expires and hasExpiredKeyWindow flips to true
+    buffer.add(makeFrame("f3", 2_200));
+    expect(buffer.frame("k1")).toBeUndefined();
+    expect(buffer.hasExpiredKeyWindow).toBe(true);
+    expect(buffer.oldest()?.id).toBe("f3");
+
+    buffer.clear();
+    expect(buffer.hasExpiredKeyWindow).toBe(false);
+    expect(buffer.oldest()).toBeUndefined();
   });
 });
