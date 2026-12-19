@@ -69,6 +69,7 @@ export function createAnalysisModeAudioGate(
   let highestQuerySeq: number | undefined;
   let closedQuerySeq: number | undefined;
   let activeReadoutQuerySeq: number | undefined;
+  let suppressCommentaryFallback = false;
 
   const clearIdleTimer = () => {
     if (idleTimer !== undefined) {
@@ -81,6 +82,7 @@ export function createAnalysisModeAudioGate(
     highestQuerySeq = undefined;
     closedQuerySeq = undefined;
     activeReadoutQuerySeq = undefined;
+    suppressCommentaryFallback = false;
   };
 
   const isMuted = () => phase === "muted";
@@ -107,6 +109,7 @@ export function createAnalysisModeAudioGate(
   const enterGreeting = () => {
     clearIdleTimer();
     activeReadoutQuerySeq = undefined;
+    suppressCommentaryFallback = false;
     sawSpeech = false;
     transition("greeting");
     idleTimer = setTimeout(() => {
@@ -157,11 +160,15 @@ export function createAnalysisModeAudioGate(
           !sawSpeech &&
           (activeReadoutQuerySeq === undefined || activeReadoutQuerySeq <= seq)
         ) {
+          suppressCommentaryFallback = true;
           closeToMuted();
+        } else if (phase === "muted") {
+          suppressCommentaryFallback = true;
         }
         return true;
       }
       if (phase === "readout" && !sawSpeech) {
+        suppressCommentaryFallback = true;
         closeToMuted();
         return true;
       }
@@ -179,9 +186,17 @@ export function createAnalysisModeAudioGate(
         return false;
       }
       highestQuerySeq = highestQuerySeq === undefined ? seq : Math.max(highestQuerySeq, seq);
+      suppressCommentaryFallback = false;
+      // If an unsequenced commentary fallback already opened (and may already be speaking),
+      // adopt this delayed control authorization without clearing `sawSpeech` or re-arming idle.
+      if (phase === "readout" && activeReadoutQuerySeq === undefined) {
+        activeReadoutQuerySeq = seq;
+        return true;
+      }
       activeReadoutQuerySeq = seq;
     } else {
       activeReadoutQuerySeq = undefined;
+      suppressCommentaryFallback = false;
     }
 
     clearIdleTimer();
@@ -241,7 +256,13 @@ export function createAnalysisModeAudioGate(
         return;
       }
       if (type === "session.commentary.appended") {
-        if (phase === "muted") allowReadout();
+        if (phase === "muted") {
+          if (suppressCommentaryFallback) {
+            suppressCommentaryFallback = false;
+            return;
+          }
+          allowReadout();
+        }
         return;
       }
       if (type === "session.output_transcript.delta") {

@@ -156,6 +156,42 @@ describe("createAnalysisModeAudioGate", () => {
     expect(gate.getPhase()).toBe("readout");
   });
 
+  test("S2: cancelled readout cannot reopen via commentary fallback, and delayed control open adopts speaking fallback without clearing sawSpeech", () => {
+    const gate = createAnalysisModeAudioGate();
+    gate.setActive(true);
+    gate.handleRealtimeEvent({ type: "session.input_transcript.delta", delta: "Q1" });
+    expect(gate.getPhase()).toBe("muted");
+
+    // Ordering 1: open(1) -> cancel(1) -> session.commentary.appended MUST stay muted!
+    expect(gate.allowReadout({ analysisEpoch: 1, querySeq: 1, action: "open" })).toBe(true);
+    expect(gate.getPhase()).toBe("readout");
+    expect(gate.allowReadout({ analysisEpoch: 1, querySeq: 1, action: "cancel" })).toBe(true);
+    expect(gate.getPhase()).toBe("muted");
+
+    gate.handleRealtimeEvent({ type: "session.commentary.appended" });
+    expect(gate.getPhase()).toBe("muted");
+    expect(gate.isMuted()).toBe(true);
+
+    // Ordering 2: session.commentary.appended opens fallback -> speech starts -> delayed control
+    // open(2) arrives -> must adopt querySeq 2 WITHOUT clearing sawSpeech, so listening closes gate!
+    gate.handleRealtimeEvent({ type: "session.commentary.appended" });
+    expect(gate.getPhase()).toBe("readout");
+    gate.handleRealtimeEvent({ type: "session.output_transcript.delta", delta: "Answer 2." });
+    gate.handleSpeakingChanged("speaking");
+
+    expect(gate.allowReadout({ analysisEpoch: 1, querySeq: 2, action: "open" })).toBe(true);
+    expect(gate.getPhase()).toBe("readout");
+
+    // When speech finishes, gate must close to muted immediately (not stay stuck open)!
+    gate.handleSpeakingChanged("listening");
+    expect(gate.getPhase()).toBe("muted");
+    expect(gate.isMuted()).toBe(true);
+
+    // And querySeq 2 is now closed, so a duplicate open(2) is rejected.
+    expect(gate.allowReadout({ analysisEpoch: 1, querySeq: 2, action: "open" })).toBe(false);
+    expect(gate.getPhase()).toBe("muted");
+  });
+
   test("handles analysisEpoch rollover, re-entry rejection of exited epoch, reconnects, and fail-open reset", () => {
     const gate = createAnalysisModeAudioGate();
     gate.setActive(true);

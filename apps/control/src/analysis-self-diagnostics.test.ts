@@ -221,8 +221,21 @@ describe("AnalysisSelfDiagnostics", () => {
       [3, "interrupted"],
       [4, "completed"],
     ]);
-    expect(snapA.queries[0]?.note).toBe("brain_failed:_with_spaces_and_quotes");
+    expect(snapA.queries[0]?.note).toBeNull();
+    expect(sanitizeSelfDiagnosticsNote("brain_failed")).toBe("brain_failed");
+    expect(sanitizeSelfDiagnosticsNote("error:TIMEOUT/v1.0")).toBe("error:TIMEOUT/v1.0");
+    expect(sanitizeSelfDiagnosticsNote("freeform prose with spaces")).toBeNull();
+    expect(sanitizeSelfDiagnosticsNote("quote'bad")).toBeNull();
     expect(sanitizeSelfDiagnosticsNote("a".repeat(120))).toHaveLength(80);
+
+    // Non-identifier tool names are rejected to "unknown_tool".
+    diag.recordToolCall(
+      "sess-a",
+      4,
+      { toolName: "not a valid tool name!", durationMs: 5, ok: true },
+      { analysisEpoch: 1 },
+    );
+    expect(diag.query("sess-a").queries.at(-1)?.toolCalls[0]?.toolName).toBe("unknown_tool");
 
     // LRU session eviction when exceeding maxSessions=2.
     nowMs += 100;
@@ -561,7 +574,8 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
     expect(q1?.swapOutcome).toBe("succeeded");
     expect(q1?.stagesMs.recognitionToDispatchMs).not.toBeNull();
     expect(q1?.stagesMs.snapshotBuildMs).not.toBeNull();
-    expect(q1?.stagesMs.brainTimeToFirstTokenMs).not.toBeNull();
+    // S1: fake operator only emits assistant-text (message_end) without onFirstTextDelta -> TTFT stays honestly null!
+    expect(q1?.stagesMs.brainTimeToFirstTokenMs).toBeNull();
     expect(q1?.stagesMs.brainTotalMs).not.toBeNull();
     expect(q1?.stagesMs.readoutAuthMs).not.toBeNull();
     expect(q1?.stagesMs.observedAudioOnsetMs).not.toBeNull();
@@ -594,5 +608,417 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
     ).toBe(200);
     await Bun.sleep(20);
     expect(selfDiagnostics.query(sessionId).retained).toBe(0);
+  });
+
+  test("S1 + S6: records true first-delta TTFT separately from message_end and preserves initial cold snapshot pluginInventoryMs across later inspect_session_state calls", async () => {
+    const ledger = new Ledger(":memory:");
+    ledger.operatorDriver = "t3";
+    const selfDiagnostics = new AnalysisSelfDiagnostics();
+    const sockets: FakeSocket[] = [];
+    let providerSeq = 0;
+    let runtimeRef: Awaited<ReturnType<typeof createOperatorRuntime>> | undefined;
+
+    const gateway = new OpenAiLiveGateway({
+      apiKey: "test-key",
+      onFunctionCall: () => {},
+      timing: {
+        userTurnGapMs: 15,
+        analysisPhraseGapMs: 15,
+        analysisQuestionGapMs: 15,
+        assistantTurnGapMs: 15,
+        reconnectMinMs: 10,
+        reconnectMaxMs: 20,
+      },
+      onAnalysisModeChanged: (change) => runtimeRef?.recordVoiceAnalysisMode(change),
+      onAnalysisQuestion: async (q) => await runtimeRef?.handleAnalysisQuestion(q),
+      onAnalysisReadoutReady: (ready) => runtimeRef?.notifyAnalysisReadoutReady(ready),
+      onTurn: (turn) => runtimeRef?.recordVoiceTurn(turn),
+      fetch: async () => {
+        const id = `live_s1s6_${++providerSeq}`;
+        return new Response(
+          JSON.stringify({ session: { id }, transport: { sdp: `v=0\r\ns=${id}\r\n` } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+      socketFactory: async () => {
+        const socket = new FakeSocket();
+        sockets.push(socket);
+        setTimeout(() => socket.onopen?.(), 0);
+        return socket;
+      },
+    });
+
+    let capturedFirstDelta: ((atPerfMs: number) => void) | undefined;
+    let listPluginsCalls = 0;
+    const fakeSubagents = {
+      async listPlugins() {
+        listPluginsCalls += 1;
+        // First call simulates cold discovery (35 ms); later call simulates warm cache hit (0 ms).
+        if (listPluginsCalls === 1) await Bun.sleep(35);
+        return [];
+      },
+      listSubagents() {
+        return [];
+      },
+      inspectSubagent() {
+        return undefined;
+      },
+      bind() {
+        return {
+          tools: [],
+          async invoke() {
+            return {};
+          },
+        };
+      },
+      async close() {},
+    };
+
+    const ephemeralBrain = {
+      target: { threadId: "ephemeral-s1s6" },
+      async dispatch(action: { kind: string; commandId: string }, ctx?: OperatorDispatchContext) {
+        if (action.kind === "prompt" && ctx?.tools) {
+          // Simulate a subsequent inspect_session_state call during the Brain turn (warm 0ms cache hit).
+          await ctx.tools.invoke("inspect_session_state", {}, { toolCallId: "state-warm-1" });
+        }
+        return { kind: "accepted" as const, commandId: action.commandId };
+      },
+      async events() {
+        return {
+          async *[Symbol.asyncIterator]() {
+            await Bun.sleep(10);
+            capturedFirstDelta?.(performance.now());
+            await Bun.sleep(45);
+            yield { kind: "assistant-text" as const, text: "Streamed answer." };
+            yield { kind: "completed" as const };
+          },
+        };
+      },
+    };
+
+    const runtime = await createOperatorRuntime({
+      port: 0,
+      ledger,
+      operators: new FakeOperatorManager(new FakeMainOperator()),
+      openAiRealtime: gateway,
+      brainSubagents: fakeSubagents as never,
+      authenticate: (request) =>
+        request.headers.get("authorization") === "Bearer local-token" ? { kind: "admin" } : false,
+      analysisMode: {
+        model: OPERATOR_MODEL,
+        selfDiagnostics,
+        brain: {
+          createEphemeral: async (_id, _model, _prompt, opts) => {
+            capturedFirstDelta = opts?.onFirstTextDelta;
+            return ephemeralBrain as unknown as OperatorContract;
+          },
+          discard: async () => {},
+        },
+      },
+    });
+    runtimeRef = runtime;
+    closers.push(async () => {
+      gateway.closeAll();
+      await runtime.close();
+      ledger.close();
+    });
+
+    const ws = new WebSocket(`ws://127.0.0.1:${runtime.port}/v1/control`, {
+      headers: { Authorization: "Bearer local-token", "x-client-id": "desktop-s1s6" },
+    } as never);
+    closers.push(() => ws.close());
+    const sessionReady = Promise.withResolvers<{ sessionId: string; connectionEpoch: number }>();
+    ws.addEventListener("message", ({ data }) => {
+      const msg = JSON.parse(String(data)) as Record<string, unknown>;
+      if (msg.type === "session") {
+        sessionReady.resolve({
+          sessionId: String(msg.sessionId),
+          connectionEpoch: Number(msg.connectionEpoch),
+        });
+      }
+    });
+    await new Promise((resolve) => ws.addEventListener("open", resolve, { once: true }));
+    ws.send(
+      JSON.stringify({
+        type: "start",
+        sessionId: "sess-s1s6",
+        provider: "openai",
+        owner: "desktop",
+      }),
+    );
+    const { sessionId, connectionEpoch } = await sessionReady.promise;
+    const authHeaders = {
+      Authorization: "Bearer local-token",
+      "Content-Type": "application/json",
+    };
+
+    expect(
+      (
+        await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({ sessionId, connectionEpoch, sdp: "v=0\r\n" }),
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await fetch(
+          `http://127.0.0.1:${runtime.port}/v1/sessions/${encodeURIComponent(sessionId)}/analysis-mode`,
+          {
+            method: "POST",
+            headers: authHeaders,
+            body: JSON.stringify({ connectionEpoch, active: true }),
+          },
+        )
+      ).status,
+    ).toBe(200);
+    await Bun.sleep(20);
+
+    const socket = sockets.at(-1)!;
+    socket.emit({
+      type: "session.input_transcript.delta",
+      event_id: "s1s6-u1",
+      start_ms: 100,
+      end_ms: 200,
+      delta: "Check state",
+    });
+    socket.emit({ type: "session.input_audio.speech_stopped" });
+    await Bun.sleep(180);
+
+    expect(listPluginsCalls).toBe(2);
+    const record = selfDiagnostics.query(sessionId).queries[0];
+    expect(record).toBeDefined();
+    // S1: TTFT fired ~45ms before message_end, so TTFT is strictly less than brainTotalMs.
+    expect(record?.stagesMs.brainTimeToFirstTokenMs).not.toBeNull();
+    expect(record?.stagesMs.brainTotalMs).not.toBeNull();
+    expect(record!.stagesMs.brainTimeToFirstTokenMs!).toBeLessThan(
+      record!.stagesMs.brainTotalMs! - 20,
+    );
+    // S6: pluginInventoryMs kept the initial cold 35ms snapshot measurement (NOT overwritten by warm 0ms inspect_session_state).
+    expect(record?.stagesMs.pluginInventoryMs).toBeGreaterThanOrEqual(25);
+  });
+
+  test("S3 + S4: records mid-speech barge-in interruption, keeps completed ordinary follow-ups intact, and cancels + marks failed when append() returns false", async () => {
+    const ledger = new Ledger(":memory:");
+    ledger.operatorDriver = "t3";
+    const selfDiagnostics = new AnalysisSelfDiagnostics();
+    const sockets: FakeSocket[] = [];
+    let providerSeq = 0;
+    let runtimeRef: Awaited<ReturnType<typeof createOperatorRuntime>> | undefined;
+    let disconnectBeforeTurn3 = false;
+
+    const gateway = new OpenAiLiveGateway({
+      apiKey: "test-key",
+      onFunctionCall: () => {},
+      timing: {
+        userTurnGapMs: 15,
+        analysisPhraseGapMs: 15,
+        analysisQuestionGapMs: 15,
+        assistantTurnGapMs: 25,
+        reconnectMinMs: 10_000,
+        reconnectMaxMs: 20_000,
+      },
+      onAnalysisModeChanged: (change) => runtimeRef?.recordVoiceAnalysisMode(change),
+      onAnalysisQuestion: async (q) => await runtimeRef?.handleAnalysisQuestion(q),
+      onAnalysisReadoutReady: (ready) => runtimeRef?.notifyAnalysisReadoutReady(ready),
+      onTurn: (turn) => runtimeRef?.recordVoiceTurn(turn),
+      fetch: async () => {
+        const id = `live_s3s4_${++providerSeq}`;
+        return new Response(
+          JSON.stringify({ session: { id }, transport: { sdp: `v=0\r\ns=${id}\r\n` } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+      socketFactory: async () => {
+        const socket = new FakeSocket();
+        sockets.push(socket);
+        setTimeout(() => socket.onopen?.(), 0);
+        return socket;
+      },
+    });
+
+    let turnCount = 0;
+    const ephemeralBrain = {
+      target: { threadId: "ephemeral-s3s4" },
+      async dispatch(action: { kind: string; commandId: string }) {
+        if (action.kind === "prompt") {
+          turnCount += 1;
+          if (turnCount === 3 && disconnectBeforeTurn3) {
+            // Simulate sideband socket closing right before append() runs so append() returns false.
+            sockets.at(-1)?.close();
+          }
+        }
+        return { kind: "accepted" as const, commandId: action.commandId };
+      },
+      async events() {
+        const current = turnCount;
+        return {
+          async *[Symbol.asyncIterator]() {
+            await Bun.sleep(5);
+            yield { kind: "assistant-text" as const, text: `Reply ${current}.` };
+            yield { kind: "completed" as const };
+          },
+        };
+      },
+    };
+
+    const runtime = await createOperatorRuntime({
+      port: 0,
+      ledger,
+      operators: new FakeOperatorManager(new FakeMainOperator()),
+      openAiRealtime: gateway,
+      authenticate: (request) =>
+        request.headers.get("authorization") === "Bearer local-token" ? { kind: "admin" } : false,
+      analysisMode: {
+        model: OPERATOR_MODEL,
+        selfDiagnostics,
+        brain: {
+          createEphemeral: async () => ephemeralBrain as unknown as OperatorContract,
+          discard: async () => {},
+        },
+      },
+    });
+    runtimeRef = runtime;
+    closers.push(async () => {
+      gateway.closeAll();
+      await runtime.close();
+      ledger.close();
+    });
+
+    const ws = new WebSocket(`ws://127.0.0.1:${runtime.port}/v1/control`, {
+      headers: { Authorization: "Bearer local-token", "x-client-id": "desktop-s3s4" },
+    } as never);
+    closers.push(() => ws.close());
+    const sessionReady = Promise.withResolvers<{ sessionId: string; connectionEpoch: number }>();
+    const readoutSignals: Array<Record<string, unknown>> = [];
+    ws.addEventListener("message", ({ data }) => {
+      const msg = JSON.parse(String(data)) as Record<string, unknown>;
+      if (msg.type === "session") {
+        sessionReady.resolve({
+          sessionId: String(msg.sessionId),
+          connectionEpoch: Number(msg.connectionEpoch),
+        });
+      } else if (msg.type === "analysis-mode.readout") {
+        readoutSignals.push(msg);
+      }
+    });
+    await new Promise((resolve) => ws.addEventListener("open", resolve, { once: true }));
+    ws.send(
+      JSON.stringify({
+        type: "start",
+        sessionId: "sess-s3s4",
+        provider: "openai",
+        owner: "desktop",
+      }),
+    );
+    const { sessionId, connectionEpoch } = await sessionReady.promise;
+    const authHeaders = {
+      Authorization: "Bearer local-token",
+      "Content-Type": "application/json",
+    };
+
+    expect(
+      (
+        await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({ sessionId, connectionEpoch, sdp: "v=0\r\n" }),
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await fetch(
+          `http://127.0.0.1:${runtime.port}/v1/sessions/${encodeURIComponent(sessionId)}/analysis-mode`,
+          {
+            method: "POST",
+            headers: authHeaders,
+            body: JSON.stringify({ connectionEpoch, active: true }),
+          },
+        )
+      ).status,
+    ).toBe(200);
+    await Bun.sleep(20);
+
+    const socket = sockets.at(-1)!;
+
+    // Query 1: speaks completely and assistant turn retires BEFORE Query 2 -> stays "completed"!
+    socket.emit({
+      type: "session.input_transcript.delta",
+      event_id: "s3-u1",
+      start_ms: 100,
+      end_ms: 200,
+      delta: "First question",
+    });
+    socket.emit({ type: "session.input_audio.speech_stopped" });
+    await Bun.sleep(60);
+    const q1Seq = Number(readoutSignals.at(-1)?.querySeq);
+    socket.emit({
+      type: "session.output_transcript.delta",
+      event_id: "s3-a1",
+      start_ms: 300,
+      end_ms: 400,
+      delta: "Reply 1.",
+    });
+    // Wait past assistantTurnGapMs (25ms) so Query 1's spoken readout retires cleanly.
+    await Bun.sleep(60);
+
+    // Query 2: starts speaking, then user barges in MID-SPEECH via speech_started -> marked "interrupted"!
+    socket.emit({
+      type: "session.input_transcript.delta",
+      event_id: "s3-u2",
+      start_ms: 500,
+      end_ms: 600,
+      delta: "Second question",
+    });
+    socket.emit({ type: "session.input_audio.speech_stopped" });
+    await Bun.sleep(60);
+    const q2Seq = Number(readoutSignals.at(-1)?.querySeq);
+    socket.emit({
+      type: "session.output_transcript.delta",
+      event_id: "s3-a2",
+      start_ms: 700,
+      end_ms: 800,
+      delta: "Reply 2 starting...",
+    });
+    // Immediate barge-in during active spoken readout (before assistantTurnGapMs retires it)!
+    socket.emit({ type: "session.input_audio.speech_started" });
+    await Bun.sleep(20);
+
+    // Query 3 (S4): sideband socket closes before append() -> append() returns false -> cancel emitted + failed!
+    disconnectBeforeTurn3 = true;
+    socket.emit({
+      type: "session.input_transcript.delta",
+      event_id: "s4-u3",
+      start_ms: 900,
+      end_ms: 1000,
+      delta: "Third question whose append fails",
+    });
+    socket.emit({ type: "session.input_audio.speech_stopped" });
+    await Bun.sleep(80);
+
+    const queries = selfDiagnostics.query(sessionId).queries;
+    const q1 = queries.find((q) => q.querySeq === q1Seq);
+    const q2 = queries.find((q) => q.querySeq === q2Seq);
+    const q3 = queries.find((q) => q.querySeq > q2Seq);
+
+    // S3 assertions:
+    expect(q1?.status).toBe("completed");
+    expect(q1?.stagesMs.observedAudioOnsetMs).not.toBeNull();
+    expect(q2?.status).toBe("interrupted");
+    expect(q2?.stagesMs.observedAudioOnsetMs).not.toBeNull();
+
+    // S4 assertions:
+    expect(q3).toBeDefined();
+    expect(q3?.status).toBe("failed");
+    expect(q3?.note).toBe("readout_append_failed");
+    expect(q3?.stagesMs.observedAudioOnsetMs).toBeNull();
+    expect(readoutSignals.some((m) => m.querySeq === q3?.querySeq && m.action === "open")).toBe(
+      true,
+    );
+    expect(readoutSignals.some((m) => m.querySeq === q3?.querySeq && m.action === "cancel")).toBe(
+      true,
+    );
   });
 });

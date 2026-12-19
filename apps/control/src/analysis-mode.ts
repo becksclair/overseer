@@ -70,6 +70,7 @@ type ActiveAnalysisSession = {
   model: OperatorModelSelection;
   operatorPromise: Promise<OperatorContract>;
   activeAbort?: AbortController;
+  onFirstTextDelta?: (atPerfMs: number) => void;
   queue: Promise<void>;
   exchanges: ActiveAnalysisExchange[];
 };
@@ -175,6 +176,12 @@ export class AnalysisModeCoordinator {
       {
         allowTools: true,
         admit: () => !this.#closed && this.#sessions.get(sessionId)?.epoch === epoch,
+        onFirstTextDelta: (atPerfMs) => {
+          const live = this.#sessions.get(sessionId);
+          if (live && live.epoch === epoch) {
+            live.onFirstTextDelta?.(atPerfMs);
+          }
+        },
       },
     );
     // Avoid unhandled rejection if exit happens before ask awaits creation.
@@ -221,6 +228,11 @@ export class AnalysisModeCoordinator {
     const run = async (): Promise<AnalysisModeAnswer> => {
       let brainStartedPerf: number | undefined;
       let brainFirstTokenRecorded = false;
+      const firstTokenHandler = (atPerfMs: number) => {
+        if (brainFirstTokenRecorded || brainStartedPerf === undefined) return;
+        brainFirstTokenRecorded = true;
+        deps.timing?.onBrainFirstToken?.(Math.max(0, Math.round(atPerfMs - brainStartedPerf)));
+      };
       try {
         const current = this.#sessions.get(sessionId);
         if (this.#closed || !current || current.epoch !== epoch || abort.signal.aborted) {
@@ -320,6 +332,7 @@ export class AnalysisModeCoordinator {
 
         const stream = await operator.events(abort.signal);
         brainStartedPerf = performance.now();
+        current.onFirstTextDelta = firstTokenHandler;
         const dispatch = await operator.dispatch(
           {
             kind: "prompt",
@@ -368,12 +381,6 @@ export class AnalysisModeCoordinator {
             return { ok: false, reason: "Analysis query was cancelled.", cancelled: true };
           }
           if (event.kind === "assistant-text") {
-            if (!brainFirstTokenRecorded && brainStartedPerf !== undefined && event.text.trim()) {
-              brainFirstTokenRecorded = true;
-              deps.timing?.onBrainFirstToken?.(
-                Math.max(0, Math.round(performance.now() - brainStartedPerf)),
-              );
-            }
             answerText = event.text.trim();
           } else if (event.kind === "completed") {
             if (!answerText)
@@ -394,6 +401,9 @@ export class AnalysisModeCoordinator {
           cancelled: abort.signal.aborted,
         };
       } finally {
+        if (active.onFirstTextDelta === firstTokenHandler) {
+          active.onFirstTextDelta = undefined;
+        }
         if (brainStartedPerf !== undefined) {
           deps.timing?.onBrainFinished?.(
             Math.max(0, Math.round(performance.now() - brainStartedPerf)),

@@ -195,6 +195,7 @@ type CachedPluginInventoryEntry = {
 type CachedPluginInventory = {
   stateFingerprint: string;
   fsStamp: string;
+  trackedPaths: readonly string[];
   cachedAtMs: number;
   invalidationEpoch: number;
   entries: readonly CachedPluginInventoryEntry[];
@@ -211,17 +212,58 @@ async function statPathToken(path: string): Promise<string> {
   }
 }
 
+function collectTrackedPackagePaths(plugins: readonly DiscoveredPortablePluginPackage[]): string[] {
+  const paths = new Set<string>();
+  for (const pkg of plugins) {
+    paths.add(pkg.root);
+    paths.add(join(pkg.root, pkg.manifest));
+    paths.add(join(pkg.root, "mcp.json"));
+    paths.add(join(pkg.root, ".mcp.json"));
+    paths.add(join(pkg.root, "skills"));
+    for (const skill of pkg.components.skills) {
+      paths.add(join(pkg.root, skill.path));
+    }
+  }
+  return [...paths].toSorted();
+}
+
+async function collectInitialCandidatePaths(roots: readonly string[]): Promise<string[]> {
+  const paths = new Set<string>();
+  await Promise.all(
+    roots.map(async (root) => {
+      const entries = await readdir(root, { withFileTypes: true }).catch(() => []);
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        const dir = join(root, entry.name);
+        paths.add(dir);
+        paths.add(join(dir, "plugin.json"));
+        paths.add(join(dir, ".claude-plugin", "plugin.json"));
+        paths.add(join(dir, ".codex-plugin", "plugin.json"));
+        paths.add(join(dir, ".cursor-plugin", "plugin.json"));
+        paths.add(join(dir, "mcp.json"));
+        paths.add(join(dir, ".mcp.json"));
+        paths.add(join(dir, "skills"));
+      }
+    }),
+  );
+  return [...paths].toSorted();
+}
+
 async function computePluginInventoryFsStamp(
   roots: readonly string[],
   stateDirectory: string,
+  trackedPaths: readonly string[] = [],
 ): Promise<string> {
   const oauthDir = join(stateDirectory, "oauth");
-  const [rootTokens, oauthDirToken, oauthEntries] = await Promise.all([
+  const [rootTokens, oauthDirToken, oauthEntries, trackedTokens] = await Promise.all([
     Promise.all(roots.map((root) => statPathToken(root))),
     statPathToken(oauthDir),
     readdir(oauthDir)
       .then((names) => names.filter((name) => name.endsWith(".json")).toSorted())
       .catch(() => [] as string[]),
+    trackedPaths.length > 0
+      ? Promise.all(trackedPaths.map((path) => statPathToken(path)))
+      : Promise.resolve([] as string[]),
   ]);
   const oauthFileTokens =
     oauthEntries.length > 0
@@ -229,7 +271,7 @@ async function computePluginInventoryFsStamp(
           oauthEntries.map(async (name) => `${name}=${await statPathToken(join(oauthDir, name))}`),
         )
       : [];
-  return `${rootTokens.join("|")}#${oauthDirToken}#${oauthFileTokens.join(",")}`;
+  return `${rootTokens.join("|")}#${oauthDirToken}#${oauthFileTokens.join(",")}#${trackedTokens.join("|")}`;
 }
 
 type LiveSubagent = {
@@ -431,7 +473,6 @@ export class BrainSubagentCoordinator {
       resolvePath(root),
     );
     const stateFingerprint = this.#options.stateStore.stateFingerprint();
-    const fsStamp = await computePluginInventoryFsStamp(roots, this.#options.stateDirectory);
     const epoch = this.#pluginInventoryEpoch;
 
     const cached = this.#pluginInventoryCache;
@@ -440,30 +481,52 @@ export class BrainSubagentCoordinator {
       cached &&
       cached.invalidationEpoch === epoch &&
       cached.stateFingerprint === stateFingerprint &&
-      cached.fsStamp === fsStamp &&
       now - cached.cachedAtMs < ttlMs
     ) {
-      return cached.entries;
+      const currentStamp = await computePluginInventoryFsStamp(
+        roots,
+        this.#options.stateDirectory,
+        cached.trackedPaths,
+      );
+      if (currentStamp === cached.fsStamp) {
+        return cached.entries;
+      }
     }
 
     if (this.#pluginInventoryInflight && this.#pluginInventoryInflight.epoch === epoch) {
       const inflight = await this.#pluginInventoryInflight.promise;
       if (
         inflight.invalidationEpoch === this.#pluginInventoryEpoch &&
-        inflight.stateFingerprint === stateFingerprint &&
-        inflight.fsStamp === fsStamp
+        inflight.stateFingerprint === stateFingerprint
       ) {
-        return inflight.entries;
+        const currentStamp = await computePluginInventoryFsStamp(
+          roots,
+          this.#options.stateDirectory,
+          inflight.trackedPaths,
+        );
+        if (currentStamp === inflight.fsStamp) {
+          return inflight.entries;
+        }
       }
     }
 
     const loadPromise = (async (): Promise<CachedPluginInventory> => {
+      // Capture pre-load fingerprint and input file stamps BEFORE scanning so concurrent edits
+      // during discovery cannot publish a stale load under a newer stamp (TOCTOU guard).
+      const preEpoch = this.#pluginInventoryEpoch;
+      const preFingerprint = this.#options.stateStore.stateFingerprint();
+      const prePaths = cached?.trackedPaths ?? (await collectInitialCandidatePaths(roots));
+      const preStamp = await computePluginInventoryFsStamp(
+        roots,
+        this.#options.stateDirectory,
+        prePaths,
+      );
+
       const discovered = await discoverPortablePluginPackages(this.#options.pluginsRoots, {
         includePhoneCallOnly: true,
       });
       this.#rememberPhoneCallOnlyPlugins(discovered.plugins);
       const loadedAtMs = this.#options.now?.() ?? Date.now();
-      const loadedFingerprint = this.#options.stateStore.stateFingerprint();
 
       const entries = await Promise.all(
         discovered.plugins.map(async (pkg): Promise<CachedPluginInventoryEntry> => {
@@ -504,18 +567,26 @@ export class BrainSubagentCoordinator {
         }),
       );
 
-      const loadedFsStamp = await computePluginInventoryFsStamp(
-        roots,
-        this.#options.stateDirectory,
-      );
+      const trackedPaths = collectTrackedPackagePaths(discovered.plugins);
+      const [postPreStamp, postTrackedStamp] = await Promise.all([
+        computePluginInventoryFsStamp(roots, this.#options.stateDirectory, prePaths),
+        computePluginInventoryFsStamp(roots, this.#options.stateDirectory, trackedPaths),
+      ]);
+      const postFingerprint = this.#options.stateStore.stateFingerprint();
+      const stable =
+        this.#pluginInventoryEpoch === preEpoch &&
+        postFingerprint === preFingerprint &&
+        postPreStamp === preStamp;
+
       const snapshot: CachedPluginInventory = {
-        stateFingerprint: loadedFingerprint,
-        fsStamp: loadedFsStamp,
+        stateFingerprint: preFingerprint,
+        fsStamp: postTrackedStamp,
+        trackedPaths,
         cachedAtMs: loadedAtMs,
-        invalidationEpoch: epoch,
+        invalidationEpoch: preEpoch,
         entries,
       };
-      if (this.#pluginInventoryEpoch === epoch && ttlMs > 0) {
+      if (stable && ttlMs > 0) {
         this.#pluginInventoryCache = snapshot;
       }
       return snapshot;

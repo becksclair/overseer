@@ -1551,6 +1551,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           analysisEpoch: event.analysisEpoch,
           note: event.reason,
         });
+      } else if (event.kind === "readout_failed") {
+        analysisSelfDiagnostics.finishQuery(event.voiceSessionId, event.querySeq, "failed", {
+          analysisEpoch: event.analysisEpoch,
+          note: event.reason,
+        });
       }
     },
   );
@@ -9955,6 +9960,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         );
       };
 
+      let snapshotPluginInventoryCaptured = false;
       const getSessionState = async (): Promise<AnalysisSessionStateSnapshot> => {
         const live = options.openAiRealtime?.callStateSnapshot?.(sessionId);
         const mode = connection.toolContext
@@ -9985,13 +9991,19 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 includeDisabled: false,
                 isPhoneCallSession: isPhoneCallSessionId(sessionId),
               });
-              const pluginInventoryMs = Math.max(0, Math.round(performance.now() - pluginInvStart));
-              analysisSelfDiagnostics?.recordStages(
-                sessionId,
-                querySeq,
-                { pluginInventoryMs },
-                { analysisEpoch },
-              );
+              if (!snapshotPluginInventoryCaptured) {
+                snapshotPluginInventoryCaptured = true;
+                const pluginInventoryMs = Math.max(
+                  0,
+                  Math.round(performance.now() - pluginInvStart),
+                );
+                analysisSelfDiagnostics?.recordStages(
+                  sessionId,
+                  querySeq,
+                  { pluginInventoryMs },
+                  { analysisEpoch },
+                );
+              }
               return {
                 enabled: listed.map((p) => ({
                   name: p.name,
@@ -10106,6 +10118,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           timing: analysisSelfDiagnostics
             ? {
                 onSnapshotBuilt: (snapshotBuildMs) => {
+                  snapshotPluginInventoryCaptured = true;
                   analysisSelfDiagnostics.recordStages(
                     sessionId,
                     querySeq,

@@ -331,46 +331,78 @@ describe("Analysis Mode plugin inventory benchmark & invalidation", () => {
       });
       expect(afterInstall.map((p) => p.name)).toEqual([plugin1, plugin2, "connector-03"]);
 
-      // 5. Explicit invalidation + safety TTL expiry pick up deep manifest changes.
+      // 5. S5: In-place edits to plugin.json, mcp.json, and SKILL.md invalidate IMMEDIATELY
+      // without advancing clockMs and without explicit invalidatePluginInventory()!
       const manifestPath = join(fixture.pluginsRoot, "connector-03", "plugin.json");
       writeFileSync(
         manifestPath,
         JSON.stringify({
           $schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
           name: "connector-03",
-          description: "Updated description.",
+          description: "Updated in-place manifest.",
           extensions: {
-            "com.openai": { interface: { displayName: "Connector 3 Renamed", category: "Tools" } },
+            "com.openai": {
+              interface: { displayName: "Connector 3 In-Place", category: "Tools" },
+            },
           },
         }),
       );
-      fixture.coordinator.invalidatePluginInventory();
-      const afterExplicitInvalidation = await fixture.coordinator.listPlugins(
+      const afterManifestEdit = await fixture.coordinator.listPlugins(
         fixture.sessionId,
         undefined,
         { includeDisabled: false },
       );
-      expect(afterExplicitInvalidation.find((p) => p.name === "connector-03")?.displayName).toBe(
-        "Connector 3 Renamed",
+      expect(afterManifestEdit.find((p) => p.name === "connector-03")?.displayName).toBe(
+        "Connector 3 In-Place",
       );
 
-      // In-place manifest edit without explicit invalidation still expires after bounded TTL.
+      const skillPath = join(fixture.pluginsRoot, "connector-03", "skills", "skill-1", "SKILL.md");
       writeFileSync(
-        manifestPath,
+        skillPath,
+        "---\nname: skill-1\ndescription: Updated skill description in-place.\n---\nBody.\n",
+      );
+      const afterSkillEdit = await fixture.coordinator.listPlugins(fixture.sessionId, undefined, {
+        includeDisabled: false,
+      });
+      expect(
+        afterSkillEdit
+          .find((p) => p.name === "connector-03")
+          ?.skills.find((s) => s.name === "skill-1")?.description,
+      ).toBe("Updated skill description in-place.");
+
+      const mcpPath = join(fixture.pluginsRoot, "connector-03", "mcp.json");
+      writeFileSync(
+        mcpPath,
         JSON.stringify({
-          $schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
-          name: "connector-03",
-          description: "TTL refreshed.",
-          extensions: {
-            "com.openai": { interface: { displayName: "Connector 3 TTL", category: "Tools" } },
+          $schema: "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+          mcpServers: {
+            "srv-1": {
+              type: "streamable-http",
+              url: "https://connector-03-srv-1.example.test/mcp",
+            },
+            "srv-2": {
+              type: "streamable-http",
+              url: "https://connector-03-srv-2.example.test/mcp",
+            },
           },
         }),
       );
+      const afterMcpEdit = await fixture.coordinator.listPlugins(fixture.sessionId, undefined, {
+        includeDisabled: false,
+      });
+      expect(
+        afterMcpEdit.find((p) => p.name === "connector-03")?.mcpServers.map((s) => s.name),
+      ).toEqual(["srv-1", "srv-2"]);
+
+      // Explicit invalidation and safety TTL expiry still work cleanly.
+      fixture.coordinator.invalidatePluginInventory();
       clockMs += 5_500;
       const afterTtl = await fixture.coordinator.listPlugins(fixture.sessionId, undefined, {
         includeDisabled: false,
       });
-      expect(afterTtl.find((p) => p.name === "connector-03")?.displayName).toBe("Connector 3 TTL");
+      expect(afterTtl.find((p) => p.name === "connector-03")?.displayName).toBe(
+        "Connector 3 In-Place",
+      );
 
       // 6. Active subagents are always read fresh even on inventory cache hit.
       fixture.ledger.subagents.create({

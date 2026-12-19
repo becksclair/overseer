@@ -147,28 +147,27 @@ export function emptyAnalysisSelfStages(): AnalysisSelfStageSummaryMs {
   };
 }
 
+const STRICT_METADATA_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9_.:/-]*$/u;
+
 /**
- * Normalizes a metadata note or reason into a safe, bounded token/code string.
- * Rejects multi-word prose, quotes, or secret-looking payloads so speech or secrets never enter.
+ * Validates that a metadata note or reason is a strict machine-readable identifier
+ * (`[A-Za-z0-9][A-Za-z0-9_.:/-]*`). Rejects freeform prose, whitespace, quotes, or
+ * arbitrary text so speech or secret payloads can never enter self-diagnostics.
  */
 export function sanitizeSelfDiagnosticsNote(
   raw: string | null | undefined,
   maxChars = MAX_NOTE_CHARS,
 ): string | null {
   if (typeof raw !== "string") return null;
-  const cleaned = raw
-    .replace(/[\r\n\t]+/gu, " ")
-    .replace(/[^A-Za-z0-9._:/-]/gu, "_")
-    .replace(/_+/gu, "_")
-    .replace(/^_+|_+$/gu, "");
-  if (!cleaned) return null;
-  return cleaned.length <= maxChars ? cleaned : cleaned.slice(0, maxChars);
+  const trimmed = raw.trim();
+  if (!trimmed || !STRICT_METADATA_TOKEN_RE.test(trimmed)) return null;
+  return trimmed.length <= maxChars ? trimmed : trimmed.slice(0, maxChars);
 }
 
 function sanitizeToolName(raw: string): string {
-  const cleaned = raw.replace(/[^A-Za-z0-9._:/-]/gu, "_").trim();
-  if (!cleaned) return "unknown_tool";
-  return cleaned.length <= MAX_TOOL_NAME_CHARS ? cleaned : cleaned.slice(0, MAX_TOOL_NAME_CHARS);
+  const trimmed = raw.trim();
+  if (!trimmed || !STRICT_METADATA_TOKEN_RE.test(trimmed)) return "unknown_tool";
+  return trimmed.length <= MAX_TOOL_NAME_CHARS ? trimmed : trimmed.slice(0, MAX_TOOL_NAME_CHARS);
 }
 
 function cloneRecord(record: AnalysisSelfQueryTiming): AnalysisSelfQueryTiming {
@@ -490,11 +489,14 @@ export class AnalysisSelfDiagnostics {
     ring.updatedAtMs = this.#now();
 
     // Preserve an earlier terminal status unless upgrading from `in_progress` or marking a
-    // completed query as superseded/interrupted before it could speak.
+    // completed query as superseded/interrupted/cancelled/failed during readout delivery or speech.
     if (
       entry.record.status === "in_progress" ||
       (entry.record.status === "completed" &&
-        (status === "superseded" || status === "interrupted" || status === "cancelled"))
+        (status === "superseded" ||
+          status === "interrupted" ||
+          status === "cancelled" ||
+          status === "failed"))
     ) {
       entry.record.status = status;
     }
