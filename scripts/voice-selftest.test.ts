@@ -442,6 +442,7 @@ test("only an explicit fork sets the daemon checkpoint and disables instant conn
     OVERSEER_SELFTEST_PHONE_TOOLS_FIXTURE: "fixture.json",
     OVERSEER_SELFTEST_SESSION_CHANNEL: "phone_call",
     OVERSEER_VOICE_SELFTEST_ALLOW_PHONE_RECORDING: "1",
+    OVERSEER_VOICE_SELFTEST_ALLOW_ANALYSIS_RECORDING: "1",
     OVERSEER_DESKTOP_INSTANCE: "unrelated",
     OVERSEER_INSTANT_CONNECT: "0",
     OVERSEER_OPERATOR_DRIVER: "brain",
@@ -454,6 +455,7 @@ test("only an explicit fork sets the daemon checkpoint and disables instant conn
   expect(env("--no-record")).toEqual(inherited);
   expect(env()).toEqual({
     ...inherited,
+    OVERSEER_VOICE_SELFTEST_ALLOW_ANALYSIS_RECORDING: "1",
     OVERSEER_RECORD_CALLS_DIR: "/evidence",
     OVERSEER_DIAGNOSTICS: "1",
   });
@@ -461,6 +463,7 @@ test("only an explicit fork sets the daemon checkpoint and disables instant conn
     ...inherited,
     OVERSEER_SELFTEST_FORK_FROM: "sess_A-1",
     OVERSEER_INSTANT_CONNECT: "0",
+    OVERSEER_VOICE_SELFTEST_ALLOW_ANALYSIS_RECORDING: "1",
     OVERSEER_RECORD_CALLS_DIR: "/evidence",
     OVERSEER_DIAGNOSTICS: "1",
   });
