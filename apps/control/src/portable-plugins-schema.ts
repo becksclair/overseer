@@ -15,10 +15,6 @@ const text = z.string().trim().min(1);
 export const configObject = z.record(z.string(), z.unknown());
 export const portablePluginSessionScopeSchema = z.enum(["all", "phone-call-only"]);
 export type PortablePluginSessionScope = z.infer<typeof portablePluginSessionScopeSchema>;
-/** Overseer-specific portable plugin metadata under the manifest's `extensions.overseer` key. */
-export const overseerPluginExtensionSchema = z.strictObject({
-  sessionScope: portablePluginSessionScopeSchema.optional(),
-});
 const source = z.union([text, configObject]);
 const sources = z.union([source, z.array(source)]);
 const paths = z.union([text, z.array(text)]);
@@ -92,6 +88,21 @@ export const openaiMcpAuthSchema = z.strictObject({
   defaultScopes: z.array(text.max(128)).max(32).optional(),
 });
 export type OpenAiMcpAuth = z.infer<typeof openaiMcpAuthSchema>;
+
+/** Overseer-specific portable plugin metadata under the manifest's `extensions.overseer` key. */
+const mcpAuthServerKey = z
+  .string()
+  .min(1)
+  .max(128)
+  .refine((key) => key === key.trim(), "Server name must not have surrounding whitespace.");
+
+export const overseerMcpAuthMapSchema = z.record(mcpAuthServerKey, openaiMcpAuthSchema);
+export type OverseerMcpAuthMap = z.infer<typeof overseerMcpAuthMapSchema>;
+
+export const overseerPluginExtensionSchema = z.strictObject({
+  sessionScope: portablePluginSessionScopeSchema.optional(),
+  mcpAuth: overseerMcpAuthMapSchema.optional(),
+});
 
 export const skillMetadata = z.object({
   name: z

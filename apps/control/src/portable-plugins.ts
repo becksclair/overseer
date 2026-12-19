@@ -13,10 +13,12 @@ import {
   hookEvents,
   manifestPaths,
   openaiPluginInterfaceSchema,
+  overseerMcpAuthMapSchema,
   parseMcpServer,
   portablePluginSessionScopeSchema,
   skillMetadata,
   type OpenAiPluginInterface,
+  type OverseerMcpAuthMap,
   type PluginFormat,
   type PluginManifest,
   type PortablePluginSessionScope,
@@ -288,6 +290,7 @@ async function mcpServers(
   manifest: PluginManifest,
   manifestPath: string,
   report: Report,
+  mcpAuth?: OverseerMcpAuthMap,
 ) {
   const agent = format === "agent";
   const entries = new Map<string, NonNullable<ReturnType<typeof parseMcpServer>>>();
@@ -305,11 +308,19 @@ async function mcpServers(
       continue;
     }
     for (const name of Object.keys(data).toSorted()) {
-      const declaration = parseMcpServer(data[name], agent);
-      if (!declaration || !name.trim())
+      const parsed = parseMcpServer(data[name], agent);
+      if (!parsed || !name.trim())
         report(config.path, `Ignored invalid or unsupported MCP server "${name}".`);
       else if (entries.has(name)) report(config.path, `Ignored duplicate MCP server "${name}".`);
-      else entries.set(name, declaration);
+      else if (
+        parsed.type === "streamable-http" &&
+        !parsed.auth &&
+        mcpAuth &&
+        Object.hasOwn(mcpAuth, name)
+      ) {
+        const fallbackAuth = mcpAuth[name];
+        entries.set(name, fallbackAuth ? { ...parsed, auth: fallbackAuth } : parsed);
+      } else entries.set(name, parsed);
     }
   }
   return Array.from(entries, ([name, declaration]) => ({ name, declaration }));
@@ -391,6 +402,7 @@ export async function readPortablePluginManifest(
       report(file, `Ignored unsupported manifest field "${key}".`);
     let uiInterface: OpenAiPluginInterface | undefined;
     let sessionScope: PortablePluginSessionScope | undefined;
+    let mcpAuth: OverseerMcpAuthMap | undefined;
     const extensions = configObject.safeParse(manifest.extensions);
     if (extensions.success) {
       for (const name of Object.keys(extensions.data).toSorted()) {
@@ -425,8 +437,13 @@ export async function readPortablePluginManifest(
             }
             sessionScope = parsed.data;
           }
+          if (Object.hasOwn(overseer.data, "mcpAuth")) {
+            const parsedAuth = overseerMcpAuthMapSchema.safeParse(overseer.data.mcpAuth);
+            if (parsedAuth.success) mcpAuth = parsedAuth.data;
+            else report(file, 'Ignored invalid "overseer.mcpAuth" extension.');
+          }
           for (const extra of Object.keys(overseer.data)
-            .filter((key) => key !== "sessionScope")
+            .filter((key) => key !== "sessionScope" && key !== "mcpAuth")
             .toSorted()) {
             report(file, `Ignored client extension "overseer.${extra}".`);
           }
@@ -439,7 +456,7 @@ export async function readPortablePluginManifest(
     }
     if (await hasEntry(join(root, ".app.json"), report))
       report(join(root, ".app.json"), "Ignored vendor app configuration.");
-    return { format, manifest, file, uiInterface, sessionScope };
+    return { format, manifest, file, uiInterface, sessionScope, mcpAuth };
   }
 }
 
@@ -449,6 +466,7 @@ async function listComponents(
   manifest: PluginManifest,
   file: string,
   report: Report,
+  mcpAuth?: OverseerMcpAuthMap,
 ) {
   const supplement = format === "codex";
   return {
@@ -460,7 +478,7 @@ async function listComponents(
       ).keys(),
     ],
     hooks: await hooks(root, manifest, file, report, supplement),
-    mcpServers: await mcpServers(root, format, manifest, file, report),
+    mcpServers: await mcpServers(root, format, manifest, file, report, mcpAuth),
   };
 }
 
@@ -556,7 +574,7 @@ async function discoverPackages(
       directories.add(pluginRoot);
       const selected = await readPortablePluginManifest(pluginRoot, report);
       if (!selected) continue;
-      const { format, manifest, file, uiInterface, sessionScope } = selected;
+      const { format, manifest, file, uiInterface, sessionScope, mcpAuth } = selected;
       if (sessionScope === "phone-call-only" && !includePhoneCallOnly) continue;
       const { name, version, description } = manifest;
       const first = names.get(name);
@@ -565,7 +583,7 @@ async function discoverPackages(
         continue;
       }
       names.set(name, file);
-      const components = await listComponents(pluginRoot, format, manifest, file, report);
+      const components = await listComponents(pluginRoot, format, manifest, file, report, mcpAuth);
       const bundled = bundledRoots.some(
         (bundledRoot) =>
           pluginRoot === bundledRoot ||
