@@ -199,7 +199,13 @@ describe("FrameBuffer", () => {
     expect(buffer.hasExpiredKeyWindow).toBe(false);
 
     const sig = new Uint8Array(64).fill(90);
-    buffer.add(makeFrame("k1", 100), { sharpness: 880, visualSignature: sig, source: "camera" });
+    const cropRect = { x: 0, y: 0, width: 0.6, height: 0.6, label: "high-detail" };
+    buffer.add(makeFrame("k1", 100), {
+      sharpness: 880,
+      visualSignature: sig,
+      highDetailCropRect: cropRect,
+      source: "camera",
+    });
     buffer.keep("k1");
     buffer.add(makeFrame("f2", 400), { sharpness: 120, source: "camera" });
 
@@ -208,6 +214,7 @@ describe("FrameBuffer", () => {
     expect(buffer.metadata("k1")).toEqual({
       sharpness: 880,
       visualSignature: sig,
+      highDetailCropRect: cropRect,
       source: "camera",
     });
     expect(buffer.metadata("missing")).toBeUndefined();

@@ -4,6 +4,7 @@ import {
   createChangeFilter,
   createChatVision,
   describeTurnBetween,
+  detectHighDetailCropRect,
   formatPoseTag,
   FrameBuffer,
   isMotionStable,
@@ -63,6 +64,10 @@ const IDENTITY_HINT_MIN_INTERVAL_MS = 2_000;
 const MAX_EXAMINE_FRAMES = 8;
 /** Internal leg map key while a providerSessionId has not yet been bound. */
 const PENDING_LEG_KEY = "__pending__";
+/** Bounded per-session history of superseded providerSessionIds to reject late stats rollbacks. */
+const MAX_RETIRED_PROVIDER_IDS = 32;
+/** Threshold distinguishing Unix-epoch wall timestamps (ms since 1970) from scene/monotonic clocks. */
+const UNIX_EPOCH_MS_THRESHOLD = 1_000_000_000_000;
 
 const ON_DEMAND_EXAMINE_INSTRUCTIONS = [
   "You are the on-demand lookback and fine-OCR examiner of a voice assistant. The images are moments from the user's camera in time order, ending with the most recent kept frame.",
@@ -145,6 +150,8 @@ export interface VideoSenderLegState {
   framesSent: number;
   fps?: number;
   lastStatsAtMs?: number;
+  /** Client-reported stats clock timestamp from `LiveVideoStatsSample.reportedAtMs`. */
+  lastReportedAtMs?: number;
   lastProgressAtMs?: number;
   /**
    * True ONLY when `source !== "none"` AND `(bytesSent > 0 || framesSent > 0)` AND counter
@@ -184,8 +191,8 @@ export interface InspectLiveVideoOptions {
   question?: string;
   /** Optional conversation transcript anchors for phrases like `"before the router discussion"`. */
   transcriptAnchors?: readonly TranscriptAnchor[];
-  /** Timebase of `transcriptAnchors` (`"auto"` detects wall vs scene clock automatically). */
-  anchorTimebase?: "auto" | "scene" | "wall";
+  /** Timebase of `transcriptAnchors` (`"auto"` detects Unix wall vs scene clock automatically). */
+  anchorTimebase?: "auto" | "scene" | "wall" | "monotonic";
   /** Optional explicit target timestamp (scene ms) being checked. */
   targetAtMs?: number;
 }
@@ -241,8 +248,8 @@ export interface CameraAskOptions {
   signal?: AbortSignal;
   /** Optional conversation transcript anchors for phrases like `"before the router discussion"`. */
   transcriptAnchors?: readonly TranscriptAnchor[];
-  /** Timebase of `transcriptAnchors` (`"auto"` detects wall vs scene clock automatically). */
-  anchorTimebase?: "auto" | "scene" | "wall";
+  /** Timebase of `transcriptAnchors` (`"auto"` detects Unix wall vs scene clock automatically). */
+  anchorTimebase?: "auto" | "scene" | "wall" | "monotonic";
   /** Enable or customize question-aware high-resolution OCR region crops. */
   highResCrop?: boolean | NormalizedCropRect | readonly NormalizedCropRect[];
   /** Optional per-call frame cropper override. */
@@ -254,7 +261,7 @@ export interface CameraAskOptions {
 export interface HistoricalRecallOptions {
   question: string;
   transcriptAnchors?: readonly TranscriptAnchor[];
-  anchorTimebase?: "auto" | "scene" | "wall";
+  anchorTimebase?: "auto" | "scene" | "wall" | "monotonic";
   highResCrop?: boolean | NormalizedCropRect | readonly NormalizedCropRect[];
   cropFrame?: FrameCropper;
   maxFrames?: number;
@@ -329,6 +336,8 @@ export interface CameraSessionsOptions {
   /** Optional RAM ring buffer sizing (defaults to 10-minute keyframe ring, 96 MiB cap). */
   frameBufferOptions?: FrameBufferOptions;
   now?: () => number;
+  /** Optional Unix-epoch wall clock override (defaults to `Date.now()`). */
+  wallNow?: () => number;
   log?: (message: string) => void;
 }
 
@@ -339,8 +348,10 @@ interface Camera {
   buffer: FrameBuffer;
   changeFilter: ChangeFilter;
   clock: SceneClock;
-  /** When this camera's first frame was taken, on this machine's clock. */
+  /** When this camera's first frame was taken, on this machine's monotonic clock (`now()`). */
   startedAt: number;
+  /** When this camera's first frame was taken, on Unix wall clock (`wallNow()`). */
+  startedAtWallMs: number;
   lastAtMs: number;
   lastArrivedAt: number;
   frames: number;
@@ -386,6 +397,7 @@ interface InternalVideoSenderLeg {
 interface SessionVisualContext {
   standby: boolean;
   paused: boolean;
+  swapInProgress: boolean;
   connectionEpoch?: number;
   watchInstructions?: string;
   recentVisualContext?: string;
@@ -510,6 +522,7 @@ function createEmptyLeg(
 export class CameraSessions {
   readonly #options: CameraSessionsOptions;
   readonly #now: () => number;
+  readonly #wallNow: () => number;
   readonly #flushMs: number;
   readonly #outboundStaleMs: number;
   readonly #lostAfterMs: number;
@@ -520,12 +533,15 @@ export class CameraSessions {
   readonly #legsBySession = new Map<string, Map<string, InternalVideoSenderLeg>>();
   /** Active leg key (`providerSessionId` or `PENDING_LEG_KEY`) per `voiceSessionId`. */
   readonly #activeLegKey = new Map<string, string>();
+  /** Superseded providerSessionIds per voiceSessionId so late stats never roll back active legs. */
+  readonly #retiredProviderIds = new Map<string, Set<string>>();
   /** Session-level continuity flags preserved across camera restarts and Analysis leg swaps. */
   readonly #sessionContext = new Map<string, SessionVisualContext>();
 
   constructor(options: CameraSessionsOptions) {
     this.#options = options;
     this.#now = options.now ?? (() => performance.now());
+    this.#wallNow = options.wallNow ?? (() => Date.now());
     this.#flushMs = Math.max(100, options.videoMeterFlushMs ?? DEFAULT_VIDEO_METER_FLUSH_MS);
     this.#outboundStaleMs = Math.max(500, options.outboundStaleMs ?? DEFAULT_OUTBOUND_STALE_MS);
     this.#lostAfterMs = Math.max(10, options.lostAfterMs ?? LOST_AFTER_MS);
@@ -551,7 +567,12 @@ export class CameraSessions {
     if (upload.atMs <= camera.lastAtMs) return true;
     camera.lastAtMs = upload.atMs;
     // The quickest upload so far is the best estimate, and no frame is ever from the future.
-    camera.startedAt = Math.min(camera.startedAt, arrivedAt - upload.atMs);
+    const nextStartedAt = arrivedAt - upload.atMs;
+    if (nextStartedAt < camera.startedAt) {
+      const improvement = camera.startedAt - nextStartedAt;
+      camera.startedAt = nextStartedAt;
+      camera.startedAtWallMs -= improvement;
+    }
     camera.frames += 1;
     camera.latestLuma = upload.luma;
 
@@ -568,9 +589,11 @@ export class CameraSessions {
 
     let frameSharpness: number | undefined;
     let visualSignature: Uint8Array | undefined;
+    let highDetailCropRect: NormalizedCropRect | undefined;
     try {
       frameSharpness = sharpness(upload.luma);
       visualSignature = computeVisualSignature(upload.luma);
+      highDetailCropRect = detectHighDetailCropRect(upload.luma);
     } catch {
       // Malformed luma is still caught by changeFilter below; keep buffer metadata optional.
     }
@@ -579,6 +602,7 @@ export class CameraSessions {
       camera.buffer.add(frame, {
         ...(frameSharpness !== undefined ? { sharpness: frameSharpness } : {}),
         ...(visualSignature ? { visualSignature } : {}),
+        ...(highDetailCropRect ? { highDetailCropRect } : {}),
         capturedAtWallMs: arrivedAt,
         source: "camera",
       });
@@ -668,9 +692,25 @@ export class CameraSessions {
    *   and provider leg swaps.
    */
   recordLiveVideoStats(input: LiveVideoStatsInput): VideoSenderLegState {
-    const now = input.observedAtMs ?? this.#now();
+    const now =
+      typeof input.observedAtMs === "number" && Number.isFinite(input.observedAtMs)
+        ? input.observedAtMs
+        : this.#now();
     const sessionId = input.sessionId;
     const ctx = this.#ensureContext(sessionId);
+
+    const resolvedProviderId =
+      input.providerSessionId?.trim() || this.#resolveProviderSessionId(sessionId);
+
+    // Reject late stats carrying a superseded/retired providerSessionId so they cannot roll back `#activeLegKey`.
+    if (resolvedProviderId && this.#isRetiredProviderId(sessionId, resolvedProviderId)) {
+      const existing = this.#getActiveLeg(sessionId);
+      return this.#snapshotLeg(
+        sessionId,
+        existing ?? createEmptyLeg(sessionId, undefined, now),
+        now,
+      );
+    }
 
     // Reject stale connection epochs so superseded windows cannot clobber active sender state.
     if (
@@ -694,8 +734,6 @@ export class CameraSessions {
       ctx.connectionEpoch = input.connectionEpoch;
     }
 
-    const resolvedProviderId =
-      input.providerSessionId?.trim() || this.#resolveProviderSessionId(sessionId);
     const leg = this.#selectOrSwitchLeg(sessionId, resolvedProviderId, now, false);
 
     if (epochAdvanced) {
@@ -732,6 +770,17 @@ export class CameraSessions {
       return this.#snapshotLeg(sessionId, leg, now);
     }
 
+    if (
+      typeof input.stats.bytesSent !== "number" ||
+      !Number.isFinite(input.stats.bytesSent) ||
+      typeof input.stats.framesEncoded !== "number" ||
+      !Number.isFinite(input.stats.framesEncoded) ||
+      typeof input.stats.framesSent !== "number" ||
+      !Number.isFinite(input.stats.framesSent)
+    ) {
+      return this.#snapshotLeg(sessionId, leg, now);
+    }
+
     const bytesSent = Math.max(0, Math.round(input.stats.bytesSent));
     const framesEncoded = Math.max(0, Math.round(input.stats.framesEncoded));
     const framesSent = Math.max(0, Math.round(input.stats.framesSent));
@@ -744,21 +793,37 @@ export class CameraSessions {
     const codec = input.stats.codec?.trim() || undefined;
     const currentDirection = input.stats.currentDirection?.trim() || undefined;
     const directionSending = normalizeDirectionSending(currentDirection);
+    const hasPositiveCounters = bytesSent > 0 || framesSent > 0;
 
     const sourceChanged = leg.source !== "none" && leg.source !== input.activeSource;
-    if (sourceChanged) {
-      // Flush outgoing source up to `now` cleanly, then reset stream RTP counters for the new track
-      // so camera <-> screen switches never double-count or reject fresh positive counters.
+    const nextCameraId =
+      input.activeSource === "camera"
+        ? (input.cameraId ?? this.#cameras.get(sessionId)?.cameraId ?? leg.cameraId)
+        : undefined;
+    const cameraIdChanged =
+      input.activeSource === "camera" &&
+      leg.source === "camera" &&
+      leg.cameraId !== undefined &&
+      nextCameraId !== undefined &&
+      nextCameraId !== leg.cameraId;
+    const countersStrictlyDropped =
+      hasPositiveCounters &&
+      incomingReportedAt !== undefined &&
+      leg.lastReportedAtMs !== undefined &&
+      incomingReportedAt > leg.lastReportedAtMs &&
+      bytesSent < leg.bytesSent &&
+      framesSent < leg.framesSent;
+
+    if (sourceChanged || cameraIdChanged || countersStrictlyDropped) {
+      // Flush outgoing track up to `now` cleanly, then reset stream RTP counters for the new track
+      // so camera <-> screen switches, front <-> back flips, and replaceTrack/ICE restarts accept
+      // fresh positive counters without double-counting.
       this.#accrueLeg(leg, ctx, now, true);
       this.#resetLegRtpCounters(leg);
     }
 
     leg.source = input.activeSource;
-    if (input.activeSource === "screen") {
-      leg.cameraId = undefined;
-    } else {
-      leg.cameraId = input.cameraId ?? this.#cameras.get(sessionId)?.cameraId ?? leg.cameraId;
-    }
+    leg.cameraId = nextCameraId;
     const prevLastStatsAtMs = leg.lastStatsAtMs;
     leg.codec = codec;
     leg.currentDirection = currentDirection;
@@ -766,13 +831,22 @@ export class CameraSessions {
     leg.lastStatsAtMs = now;
     if (incomingReportedAt !== undefined) leg.lastReportedAtMs = incomingReportedAt;
 
-    const hasPositiveCounters = bytesSent > 0 || framesSent > 0;
+    if (!hasPositiveCounters) {
+      this.#accrueLeg(leg, ctx, now, true);
+      leg.bytesSent = 0;
+      leg.framesEncoded = 0;
+      leg.framesSent = 0;
+      leg.lastProgressAtMs = undefined;
+      leg.meterCursorMs = undefined;
+      return this.#snapshotLeg(sessionId, leg, now);
+    }
+
     const counterAdvanced = bytesSent > leg.bytesSent || framesSent > leg.framesSent;
     if (bytesSent > leg.bytesSent) leg.bytesSent = bytesSent;
     if (framesSent > leg.framesSent) leg.framesSent = framesSent;
     if (framesEncoded > leg.framesEncoded) leg.framesEncoded = framesEncoded;
 
-    if (!directionSending || !hasPositiveCounters) {
+    if (!directionSending) {
       this.#accrueLeg(leg, ctx, now, true);
       leg.meterCursorMs = undefined;
       return this.#snapshotLeg(sessionId, leg, now);
@@ -886,6 +960,7 @@ export class CameraSessions {
     }
 
     ctx.paused = true;
+    ctx.swapInProgress = true;
 
     const camera = this.#cameras.get(sessionId);
     const bufferStats = camera?.buffer.stats();
@@ -955,6 +1030,8 @@ export class CameraSessions {
 
     ctx.standby = false;
     ctx.paused = false;
+    ctx.swapInProgress = false;
+    this.#retiredProviderIds.get(sessionId)?.delete(normalized);
 
     const preservedSource = ctx.preSwapSnapshot?.source ?? previousLeg?.source ?? "none";
     const preservedCameraId =
@@ -984,11 +1061,14 @@ export class CameraSessions {
   ): VideoSenderLegState | undefined {
     const normalized = newProviderSessionId.trim();
     if (!normalized) return undefined;
+    const ctx = this.#sessionContext.get(sessionId);
     const active = this.#getActiveLeg(sessionId);
-    if (active?.providerSessionId === normalized && !this.#sessionContext.get(sessionId)?.paused) {
+    if (active?.providerSessionId === normalized && !ctx?.paused) {
       return this.#snapshotLeg(sessionId, active, this.#now());
     }
-    this.beginAnalysisSwap(sessionId, options);
+    if (!(ctx?.swapInProgress && ctx.preSwapSnapshot)) {
+      this.beginAnalysisSwap(sessionId, options);
+    }
     return this.completeAnalysisSwap(sessionId, normalized, options);
   }
 
@@ -1077,10 +1157,14 @@ export class CameraSessions {
     const outboundProgressing = state?.outboundProgressing ?? false;
 
     const preSwapSceneCutoff = preSwap?.swapSceneAtMs;
-    const preSwapFramesRetained =
+    const samePreSwapCamera =
       preSwap !== undefined &&
-      preSwap.localFramesCount > 0 &&
       camera !== undefined &&
+      preSwap.cameraId !== undefined &&
+      camera.cameraId === preSwap.cameraId;
+    const preSwapFramesRetained =
+      samePreSwapCamera &&
+      preSwap.localFramesCount > 0 &&
       preSwapSceneCutoff !== undefined &&
       camera.buffer.between(0, preSwapSceneCutoff).length > 0;
 
@@ -1088,7 +1172,7 @@ export class CameraSessions {
       preSwap !== undefined &&
       preSwap.localFramesCount > 0 &&
       !preSwapFramesRetained &&
-      (camera === undefined
+      (camera === undefined || !samePreSwapCamera
         ? now - preSwap.capturedAtMs > retentionMs
         : (oldestFrame !== undefined &&
             preSwapSceneCutoff !== undefined &&
@@ -1096,18 +1180,30 @@ export class CameraSessions {
           camera.buffer.hasExpiredKeyWindow ||
           now - preSwap.capturedAtMs > retentionMs);
 
-    const targetsPreSwap =
+    const targetsPostSwap =
       preSwap !== undefined &&
       ((options.targetAtMs !== undefined &&
         preSwapSceneCutoff !== undefined &&
+        options.targetAtMs > preSwapSceneCutoff) ||
+        (temporalAnchor?.matched === true &&
+          (temporalAnchor.kind === "just_now" ||
+            (preSwapSceneCutoff !== undefined &&
+              ((temporalAnchor.anchorAtMs !== undefined &&
+                temporalAnchor.anchorAtMs > preSwapSceneCutoff) ||
+                temporalAnchor.windowStartMs > preSwapSceneCutoff)))));
+
+    const targetsPreSwap =
+      preSwap !== undefined &&
+      !targetsPostSwap &&
+      (camera === undefined || samePreSwapCamera) &&
+      ((options.targetAtMs !== undefined &&
+        preSwapSceneCutoff !== undefined &&
         options.targetAtMs <= preSwapSceneCutoff) ||
-        (temporalAnchor?.matched &&
-          temporalAnchor.anchorAtMs !== undefined &&
+        (temporalAnchor?.matched === true &&
           preSwapSceneCutoff !== undefined &&
-          temporalAnchor.anchorAtMs <= preSwapSceneCutoff) ||
-        (temporalAnchor?.matched &&
-          preSwapSceneCutoff !== undefined &&
-          temporalAnchor.windowEndMs <= preSwapSceneCutoff));
+          ((temporalAnchor.anchorAtMs !== undefined &&
+            temporalAnchor.anchorAtMs <= preSwapSceneCutoff) ||
+            temporalAnchor.windowEndMs <= preSwapSceneCutoff)));
 
     const targetExpired =
       temporalAnchor?.historyStatus === "expired" ||
@@ -1125,7 +1221,7 @@ export class CameraSessions {
       summary =
         temporalAnchor?.diagnostic ??
         `Requested visual history predates the ${Math.round(retentionMs / 60_000)}-minute in-memory frame buffer (oldest retained frame is at ${oldestFrame ? Math.round(oldestFrame.atMs / 1000) : 0}s).`;
-    } else if (preSwap && (targetsPreSwap || !hasCurrentOutboundRtp)) {
+    } else if (preSwap && (targetsPreSwap || (!hasCurrentOutboundRtp && !targetsPostSwap))) {
       if (preSwapFramesRetained) {
         diagnosis = "shown_before_swap";
         historyStatus = temporalAnchor?.historyStatus ?? "available";
@@ -1169,7 +1265,7 @@ export class CameraSessions {
             fps: state.fps ?? null,
             codec: state.codec ?? null,
             currentDirection: state.currentDirection ?? null,
-            reportedAtMs: state.lastStatsAtMs ?? null,
+            reportedAtMs: state.lastReportedAtMs ?? null,
             lastProgressAtMs: state.lastProgressAtMs ?? null,
             outboundProgressing,
           }
@@ -1349,6 +1445,8 @@ export class CameraSessions {
     const ctx = this.#ensureContext(sessionId);
     ctx.standby = false;
     ctx.paused = false;
+    ctx.swapInProgress = false;
+    this.#retiredProviderIds.get(sessionId)?.delete(normalized);
 
     const activeKey = this.#activeLegKey.get(sessionId);
     if (activeKey === normalized) {
@@ -1397,21 +1495,28 @@ export class CameraSessions {
   /**
    * Cumulative local estimated active outbound video seconds recorded so far for a session (or one
    * provider leg). Driven strictly by outbound WebRTC sender progress — never local RAM uploads.
+   * Strictly side-effect-free (does not mutate committed leg accrual or meter cursors).
    */
   videoActiveSeconds(sessionId: string, providerSessionId?: string): number {
     const now = this.#now();
     const ctx = this.#sessionContext.get(sessionId);
     const activeLeg = this.#getActiveLeg(sessionId);
-    if (activeLeg) {
-      this.#accrueLeg(activeLeg, ctx, now, false);
-    }
-
     const byProvider = this.#legsBySession.get(sessionId);
     if (!byProvider) return 0;
-    if (providerSessionId) return byProvider.get(providerSessionId)?.meteredSeconds ?? 0;
+
+    if (providerSessionId) {
+      const leg = byProvider.get(providerSessionId);
+      if (!leg) return 0;
+      return leg === activeLeg
+        ? this.#estimateLegMeteredSeconds(leg, ctx, now)
+        : leg.meteredSeconds;
+    }
 
     let total = 0;
-    for (const leg of byProvider.values()) total += leg.meteredSeconds;
+    for (const leg of byProvider.values()) {
+      total +=
+        leg === activeLeg ? this.#estimateLegMeteredSeconds(leg, ctx, now) : leg.meteredSeconds;
+    }
     return total;
   }
 
@@ -1452,7 +1557,6 @@ export class CameraSessions {
       minVisualDistance: options.minVisualDistance,
       highResCrop: options.highResCrop,
       cropFrame: options.cropFrame ?? this.#options.cropFrame,
-      focusLuma: camera.latestLuma,
     });
     return { sessionId, ...result };
   }
@@ -1530,10 +1634,20 @@ export class CameraSessions {
       extraNotes.push(`History note: ${recall.diagnostic}`);
     }
     if (recall.highResMode) {
-      const regionSummary = recall.cropRegions.map((r) => r.label).join(", ");
-      extraNotes.push(
-        `Fine-OCR mode: full-resolution sharp frames prioritized${regionSummary ? ` (focus regions: ${regionSummary})` : ""}. Read small text, numbers, labels, and error strings verbatim when legible.`,
-      );
+      const materializedCrops = recall.selected.filter((entry) => entry.isCrop);
+      if (recall.materializedCropCount > 0 && materializedCrops.length > 0) {
+        const regionSummary = materializedCrops
+          .map((entry) => entry.cropRegion?.label)
+          .filter((label): label is string => Boolean(label))
+          .join(", ");
+        extraNotes.push(
+          `Fine-OCR mode: full-resolution sharp frames prioritized with cropped focus regions included${regionSummary ? ` (${regionSummary})` : ""}. Read small text, numbers, labels, and error strings verbatim when legible.`,
+        );
+      } else {
+        extraNotes.push(
+          "Fine-OCR mode: full-resolution sharp frames prioritized (no cropped detail tiles materialized). Read small text, numbers, labels, and error strings verbatim when legible.",
+        );
+      }
     }
     const combinedContext = extraNotes.length > 0 ? extraNotes.join("\n") : undefined;
 
@@ -1654,6 +1768,7 @@ export class CameraSessions {
 
     this.#sessionContext.delete(sessionId);
     this.#activeLegKey.delete(sessionId);
+    this.#retiredProviderIds.delete(sessionId);
 
     const activeProviderId = this.#resolveProviderSessionId(sessionId);
     if (!activeProviderId) {
@@ -1694,6 +1809,8 @@ export class CameraSessions {
 
   #start(upload: CameraUpload): Camera {
     const now = this.#now();
+    const wallNow =
+      !this.#options.wallNow && now >= UNIX_EPOCH_MS_THRESHOLD ? now : this.#wallNow();
     const clock: SceneClock = { now: () => this.#now() - camera.startedAt };
     const lost = setTimeout(() => {
       if (this.#cameras.get(upload.sessionId) === camera) this.#end(camera, camera.lastArrivedAt);
@@ -1707,6 +1824,7 @@ export class CameraSessions {
       changeFilter: createChangeFilter(),
       clock,
       startedAt: now - upload.atMs,
+      startedAtWallMs: wallNow - upload.atMs,
       lastAtMs: -1,
       lastArrivedAt: now,
       frames: 0,
@@ -1779,10 +1897,28 @@ export class CameraSessions {
   #ensureContext(sessionId: string): SessionVisualContext {
     let ctx = this.#sessionContext.get(sessionId);
     if (!ctx) {
-      ctx = { standby: false, paused: false };
+      ctx = { standby: false, paused: false, swapInProgress: false };
       this.#sessionContext.set(sessionId, ctx);
     }
     return ctx;
+  }
+
+  #retireProviderId(sessionId: string, providerSessionId: string | undefined): void {
+    if (!providerSessionId || providerSessionId === PENDING_LEG_KEY) return;
+    let retired = this.#retiredProviderIds.get(sessionId);
+    if (!retired) {
+      retired = new Set();
+      this.#retiredProviderIds.set(sessionId, retired);
+    }
+    retired.add(providerSessionId);
+    if (retired.size > MAX_RETIRED_PROVIDER_IDS) {
+      retired.delete(retired.values().next().value!);
+    }
+  }
+
+  #isRetiredProviderId(sessionId: string, providerSessionId: string | undefined): boolean {
+    if (!providerSessionId) return false;
+    return this.#retiredProviderIds.get(sessionId)?.has(providerSessionId) ?? false;
   }
 
   #getActiveLeg(sessionId: string): InternalVideoSenderLeg | undefined {
@@ -1806,8 +1942,9 @@ export class CameraSessions {
     const activeKey = this.#activeLegKey.get(sessionId);
     const targetKey = providerSessionId ?? activeKey ?? PENDING_LEG_KEY;
 
-    // Migrate an unassigned pending leg onto the first known providerSessionId without double-counting.
-    if (providerSessionId && activeKey === PENDING_LEG_KEY) {
+    // Migrate an unassigned pending leg onto the first known providerSessionId without double-counting
+    // ONLY when not resetting counters for a replacement leg swap.
+    if (providerSessionId && activeKey === PENDING_LEG_KEY && !resetNewLegCounters) {
       const pending = byProvider.get(PENDING_LEG_KEY);
       if (pending) {
         byProvider.delete(PENDING_LEG_KEY);
@@ -1838,12 +1975,15 @@ export class CameraSessions {
       }
     }
 
-    // Switching from one real provider leg to another: flush outgoing leg cleanly first.
-    if (activeKey && activeKey !== targetKey && activeKey !== PENDING_LEG_KEY) {
+    // Switching from one provider leg to another: flush outgoing leg cleanly and retire its ID.
+    if (activeKey && activeKey !== targetKey) {
       const outgoing = byProvider.get(activeKey);
       if (outgoing) {
         this.#accrueLeg(outgoing, this.#sessionContext.get(sessionId), now, true);
         outgoing.meterCursorMs = undefined;
+      }
+      if (activeKey !== PENDING_LEG_KEY) {
+        this.#retireProviderId(sessionId, activeKey);
       }
     }
 
@@ -1883,6 +2023,29 @@ export class CameraSessions {
     return now - leg.lastProgressAtMs <= this.#outboundStaleMs;
   }
 
+  /** Pure, side-effect-free read-only preview estimate of cumulative metered outbound video seconds. */
+  #estimateLegMeteredSeconds(
+    leg: InternalVideoSenderLeg,
+    ctx: SessionVisualContext | undefined,
+    now: number,
+  ): number {
+    if (leg.meterCursorMs === undefined || leg.lastProgressAtMs === undefined) {
+      return leg.meteredSeconds;
+    }
+
+    const stale = now - leg.lastProgressAtMs > this.#outboundStaleMs;
+    const stalledAfterProgress =
+      leg.lastStatsAtMs !== undefined && leg.lastStatsAtMs > leg.lastProgressAtMs;
+    const inactive =
+      Boolean(ctx?.standby || ctx?.paused) ||
+      leg.source === "none" ||
+      !normalizeDirectionSending(leg.currentDirection);
+
+    const endMs = stale || stalledAfterProgress || inactive ? leg.lastProgressAtMs : now;
+    const pendingSeconds = endMs > leg.meterCursorMs ? (endMs - leg.meterCursorMs) / 1_000 : 0;
+    return leg.meteredSeconds + pendingSeconds;
+  }
+
   #accrueLeg(
     leg: InternalVideoSenderLeg,
     ctx: SessionVisualContext | undefined,
@@ -1898,12 +2061,11 @@ export class CameraSessions {
     const stalledAfterProgress =
       leg.lastStatsAtMs !== undefined && leg.lastStatsAtMs > leg.lastProgressAtMs;
     const inactive =
-      ctx?.standby ||
-      ctx?.paused ||
+      Boolean(ctx?.standby || ctx?.paused) ||
       leg.source === "none" ||
       !normalizeDirectionSending(leg.currentDirection);
 
-    const endMs = stale || stalledAfterProgress ? leg.lastProgressAtMs : now;
+    const endMs = stale || stalledAfterProgress || inactive ? leg.lastProgressAtMs : now;
     if (endMs > leg.meterCursorMs) {
       leg.meteredSeconds += (endMs - leg.meterCursorMs) / 1_000;
       leg.meterCursorMs = endMs;
@@ -1935,15 +2097,16 @@ export class CameraSessions {
     });
   }
 
+  /** Strictly side-effect-free snapshot of a video sender leg. */
   #snapshotLeg(sessionId: string, leg: InternalVideoSenderLeg, now: number): VideoSenderLegState {
     const ctx = this.#sessionContext.get(sessionId);
-    this.#accrueLeg(leg, ctx, now, false);
     const camera = this.#cameras.get(sessionId);
     const stats = camera?.buffer.stats();
     const localFramesBuffered = stats ? stats.denseFrames + stats.keyFrames : 0;
     const outboundProgressing = this.#isLegOutboundProgressing(leg, ctx, now);
     const cameraId = leg.source === "screen" ? undefined : leg.cameraId;
     const preSwapSnapshot = leg.preSwapSnapshot ?? ctx?.preSwapSnapshot;
+    const estimatedVideoActiveSeconds = this.#estimateLegMeteredSeconds(leg, ctx, now);
 
     return {
       voiceSessionId: sessionId,
@@ -1957,6 +2120,7 @@ export class CameraSessions {
       framesSent: leg.framesSent,
       ...(leg.fps !== undefined ? { fps: leg.fps } : {}),
       ...(leg.lastStatsAtMs !== undefined ? { lastStatsAtMs: leg.lastStatsAtMs } : {}),
+      ...(leg.lastReportedAtMs !== undefined ? { lastReportedAtMs: leg.lastReportedAtMs } : {}),
       ...(leg.lastProgressAtMs !== undefined ? { lastProgressAtMs: leg.lastProgressAtMs } : {}),
       outboundProgressing,
       localFramesBuffered,
@@ -1967,7 +2131,7 @@ export class CameraSessions {
       ...(ctx?.watchInstructions ? { watchInstructions: ctx.watchInstructions } : {}),
       ...(ctx?.recentVisualContext ? { recentVisualContext: ctx.recentVisualContext } : {}),
       ...(preSwapSnapshot ? { preSwapSnapshot } : {}),
-      estimatedVideoActiveSeconds: leg.meteredSeconds,
+      estimatedVideoActiveSeconds,
       meteringEstimateLabel: "local_estimated_outbound_video_seconds",
     };
   }
@@ -1975,18 +2139,47 @@ export class CameraSessions {
   #normalizeTranscriptAnchors(
     camera: Camera | undefined,
     anchors: readonly TranscriptAnchor[] | undefined,
-    timebase: "auto" | "scene" | "wall" = "auto",
+    timebase: "auto" | "scene" | "wall" | "monotonic" = "auto",
   ): readonly TranscriptAnchor[] | undefined {
     if (!anchors || anchors.length === 0 || !camera) return anchors;
     if (timebase === "scene") return anchors;
+    if (timebase === "monotonic") {
+      return anchors.map((anchor) =>
+        Number.isFinite(anchor.atMs) ? { ...anchor, atMs: anchor.atMs - camera.startedAt } : anchor,
+      );
+    }
+    if (timebase === "wall") {
+      return anchors.map((anchor) => {
+        if (!Number.isFinite(anchor.atMs)) return anchor;
+        const origin =
+          anchor.atMs >= UNIX_EPOCH_MS_THRESHOLD ? camera.startedAtWallMs : camera.startedAt;
+        return { ...anchor, atMs: anchor.atMs - origin };
+      });
+    }
+
+    // Auto mode: explicitly separate Unix-epoch wall timestamps (>= 1e12 ms) from scene-relative
+    // timestamps (< 1e12 ms). Also detect a monotonic `now()` batch when non-epoch anchors extend
+    // past `sceneNow` into `[camera.startedAt, now]`.
+    const now = this.#now();
     const sceneNow = camera.clock.now();
     const retentionMs = camera.buffer.retentionMs();
+    const nonEpochAnchors = anchors.filter(
+      (anchor) => Number.isFinite(anchor.atMs) && anchor.atMs < UNIX_EPOCH_MS_THRESHOLD,
+    );
+    const nonEpochLooksMonotonic =
+      camera.startedAt > 0 &&
+      nonEpochAnchors.length > 0 &&
+      nonEpochAnchors.every((anchor) => anchor.atMs >= camera.startedAt - retentionMs) &&
+      nonEpochAnchors.some(
+        (anchor) => anchor.atMs > sceneNow + 1_000 && anchor.atMs <= now + 5_000,
+      );
+
     return anchors.map((anchor) => {
-      if (timebase === "wall") {
-        return { ...anchor, atMs: anchor.atMs - camera.startedAt };
+      if (!Number.isFinite(anchor.atMs)) return anchor;
+      if (anchor.atMs >= UNIX_EPOCH_MS_THRESHOLD) {
+        return { ...anchor, atMs: anchor.atMs - camera.startedAtWallMs };
       }
-      // Auto mode: detect wall-clock timestamps when camera.startedAt is meaningfully offset from scene 0.
-      if (camera.startedAt > sceneNow + 1_000 && anchor.atMs >= camera.startedAt - retentionMs) {
+      if (nonEpochLooksMonotonic) {
         return { ...anchor, atMs: anchor.atMs - camera.startedAt };
       }
       return anchor;

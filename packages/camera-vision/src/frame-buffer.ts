@@ -14,12 +14,28 @@ export interface FrameBufferStats {
   thinned: number;
 }
 
+/** Normalized `[0..1]` crop region relative to full frame dimensions. */
+export interface NormalizedCropRect {
+  /** Normalized left coordinate in [0, 1). */
+  x: number;
+  /** Normalized top coordinate in [0, 1). */
+  y: number;
+  /** Normalized width in (0, 1]. */
+  width: number;
+  /** Normalized height in (0, 1]. */
+  height: number;
+  /** Short descriptive label for the region (e.g. "center", "top-left", "high-detail"). */
+  label: string;
+}
+
 /** Optional lightweight metadata stored alongside a retained frame in RAM (never serialized). */
 export interface FrameMetadata {
   /** Precomputed local sharpness score (e.g. Laplacian variance over luma plane). */
   sharpness?: number;
   /** Compact mean-centered grayscale signature for fast visual distinctiveness ranking. */
   visualSignature?: Uint8Array;
+  /** Precomputed highest-detail crop region for this frame (derived from its own luma plane). */
+  highDetailCropRect?: NormalizedCropRect;
   /** Optional wall/session clock timestamp when the frame was received. */
   capturedAtWallMs?: number;
   /** Optional capture source label. */

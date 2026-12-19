@@ -1,6 +1,8 @@
 import { changeBetween, sharpness } from "./change-filter.ts";
 import type { CameraFrame, LumaPlane, SceneMs } from "./contract.ts";
-import type { FrameBuffer } from "./frame-buffer.ts";
+import type { FrameBuffer, NormalizedCropRect } from "./frame-buffer.ts";
+
+export type { NormalizedCropRect };
 
 /** One timestamped conversation turn or topic marker used to anchor historical visual recall. */
 export interface TranscriptAnchor {
@@ -57,19 +59,6 @@ export interface RankableFrame {
   luma?: LumaPlane;
   sharpness?: number;
   visualSignature?: Uint8Array;
-}
-
-export interface NormalizedCropRect {
-  /** Normalized left coordinate in [0, 1). */
-  x: number;
-  /** Normalized top coordinate in [0, 1). */
-  y: number;
-  /** Normalized width in (0, 1]. */
-  width: number;
-  /** Normalized height in (0, 1]. */
-  height: number;
-  /** Short descriptive label for the region (e.g. "center", "top-left", "high-detail"). */
-  label: string;
 }
 
 export interface PixelCropRect {
@@ -147,6 +136,8 @@ export interface BufferRecallResult {
   selected: readonly SelectedRecallFrame[];
   /** Planned or materialized high-resolution OCR crop regions. */
   cropRegions: readonly NormalizedCropRect[];
+  /** Number of cropped detail tiles actually materialized via `cropFrame`. */
+  materializedCropCount: number;
   /** True when full-resolution un-downscaled frames were prioritized for OCR/small text. */
   highResMode: boolean;
 }
@@ -259,6 +250,20 @@ const STOPWORDS = new Set([
   "stuff",
   "moment",
   "time",
+  "second",
+  "seconds",
+  "sec",
+  "secs",
+  "minute",
+  "minutes",
+  "min",
+  "mins",
+  "hour",
+  "hours",
+  "hr",
+  "hrs",
+  "ago",
+  "earlier",
   "right",
   "just",
   "back",
@@ -289,6 +294,13 @@ const STOPWORDS = new Set([
   "tema",
   "cosa",
   "justo",
+  "hace",
+  "segundo",
+  "segundos",
+  "minuto",
+  "minutos",
+  "hora",
+  "horas",
 ]);
 
 function stripDiacritics(input: string): string {
@@ -313,11 +325,38 @@ function tokenMatches(queryToken: string, candidateToken: string): boolean {
   return false;
 }
 
+const COMPOUND_TENS: Record<string, number> = {
+  twenty: 20,
+  thirty: 30,
+  forty: 40,
+  fifty: 50,
+};
+
+const COMPOUND_ONES: Record<string, number> = {
+  one: 1,
+  two: 2,
+  three: 3,
+  four: 4,
+  five: 5,
+  six: 6,
+  seven: 7,
+  eight: 8,
+  nine: 9,
+};
+
 function parseNumberToken(raw: string | undefined): number | undefined {
   if (!raw) return undefined;
-  const cleaned = stripDiacritics(raw)
-    .toLowerCase()
-    .replace(/[\s-]+/gu, "");
+  const normalized = stripDiacritics(raw).toLowerCase().trim();
+  const compoundMatch =
+    /^(twenty|thirty|forty|fifty)[\s-]+(one|two|three|four|five|six|seven|eight|nine)$/u.exec(
+      normalized,
+    );
+  if (compoundMatch) {
+    const tens = COMPOUND_TENS[compoundMatch[1]!];
+    const ones = COMPOUND_ONES[compoundMatch[2]!];
+    if (tens !== undefined && ones !== undefined) return tens + ones;
+  }
+  const cleaned = normalized.replace(/[\s-]+/gu, "");
   if (/^\d+(?:\.\d+)?$/u.test(cleaned)) {
     const parsed = Number.parseFloat(cleaned);
     return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
@@ -348,7 +387,6 @@ function formatClockSeconds(ms: number): string {
 function evaluateHistoryStatus(
   windowStartMs: number,
   windowEndMs: number,
-  anchorAtMs: number | undefined,
   oldestRetainedAtMs: number | undefined,
   retentionMs: number,
   matchedPhrase?: string,
@@ -363,11 +401,7 @@ function evaluateHistoryStatus(
       diagnostic: `Requested window${label} predates the ${retentionLabel} in-memory frame buffer (oldest retained frame is at ${formatClockSeconds(oldestRetainedAtMs)}).`,
     };
   }
-  if (
-    anchorAtMs !== undefined &&
-    anchorAtMs < oldestRetainedAtMs &&
-    windowStartMs < oldestRetainedAtMs
-  ) {
+  if (windowStartMs < oldestRetainedAtMs && windowEndMs >= oldestRetainedAtMs) {
     return {
       historyStatus: "partial",
       diagnostic: `Requested window${label} starts before the ${retentionLabel} in-memory frame buffer (oldest retained frame is at ${formatClockSeconds(oldestRetainedAtMs)}); only later frames in the window remain available.`,
@@ -384,9 +418,20 @@ interface ParsedRelativeTime {
 function matchRelativeTimePhrase(question: string): ParsedRelativeTime | undefined {
   const normalized = stripDiacritics(question).toLowerCase();
 
-  const halfHourMatch = /\b(?:half\s+an?\s+hour\s+ago|hace\s+media\s+hora)\b/u.exec(normalized);
+  const halfHourMatch =
+    /\b(?:half\s+an?\s+hour\s+(?:ago|back|earlier|before\s+now)|hace\s+media\s+hora)\b/u.exec(
+      normalized,
+    );
   if (halfHourMatch) {
     return { offsetMs: 1_800_000, matchedPhrase: halfHourMatch[0] };
+  }
+
+  const halfMinuteMatch =
+    /\b(?:half\s+a\s+minute\s+(?:ago|back|earlier|before\s+now)|hace\s+medio\s+minuto)\b/u.exec(
+      normalized,
+    );
+  if (halfMinuteMatch) {
+    return { offsetMs: 30_000, matchedPhrase: halfMinuteMatch[0] };
   }
 
   const coupleMatch =
@@ -401,9 +446,11 @@ function matchRelativeTimePhrase(question: string): ParsedRelativeTime | undefin
     if (unitMs) return { offsetMs: Math.round(qty * unitMs), matchedPhrase: coupleMatch[0] };
   }
 
+  const compoundWordNumPattern =
+    "(?:twenty|thirty|forty|fifty)[\\s-]+(?:one|two|three|four|five|six|seven|eight|nine)";
   const wordNumPattern = Object.keys(WORD_NUMBERS).join("|");
   const enRegex = new RegExp(
-    `\\b(\\d+(?:\\.\\d+)?|${wordNumPattern})\\s*(seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h)\\s+(?:ago|back|earlier|before\\s+now)\\b`,
+    `\\b(\\d+(?:\\.\\d+)?|${compoundWordNumPattern}|${wordNumPattern})\\s*(seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h)\\s+(?:ago|back|earlier|before\\s+now)\\b`,
     "u",
   );
   const enMatch = enRegex.exec(normalized);
@@ -428,6 +475,16 @@ function matchRelativeTimePhrase(question: string): ParsedRelativeTime | undefin
     }
   }
 
+  const esUnosMatch = /\bhace\s+(?:unos|unas)\s+(segundos?|segs?|minutos?|mins?|horas?)\b/u.exec(
+    normalized,
+  );
+  if (esUnosMatch) {
+    const unitMs = unitToMs(esUnosMatch[1]!);
+    if (unitMs !== undefined) {
+      return { offsetMs: 3 * unitMs, matchedPhrase: esUnosMatch[0] };
+    }
+  }
+
   return undefined;
 }
 
@@ -444,7 +501,8 @@ function extractTranscriptClauses(question: string): ParsedTranscriptClause[] {
   const patterns: Array<{ relation: "before" | "during" | "after"; regex: RegExp }> = [
     {
       relation: "before",
-      regex: /\b(?:(?:right|just)\s+before|prior\s+to|before|antes\s+de)\s+([^?.!,;]+)/gu,
+      regex:
+        /\b(?:(?:right|just)\s+before|prior\s+to|before|antes\s+de(?:l|\s+la|\s+los|\s+las|\s+el)?)\s+([^?.!,;]+)/gu,
     },
     {
       relation: "during",
@@ -452,7 +510,8 @@ function extractTranscriptClauses(question: string): ParsedTranscriptClause[] {
     },
     {
       relation: "after",
-      regex: /\b(?:(?:right|just)\s+after|following|after|despues\s+de)\s+([^?.!,;]+)/gu,
+      regex:
+        /\b(?:(?:right|just)\s+after|following|after|despues\s+de(?:l|\s+la|\s+los|\s+las|\s+el)?)\s+([^?.!,;]+)/gu,
     },
   ];
 
@@ -499,6 +558,7 @@ function matchTranscriptAnchor(
 
     const scoredAnchors: Array<{ anchor: TranscriptAnchor; score: number }> = [];
     for (const anchor of transcriptAnchors) {
+      if (!Number.isFinite(anchor.atMs)) continue;
       const anchorTokens = tokenizeContent(anchor.text);
       if (anchorTokens.length === 0) continue;
 
@@ -588,12 +648,72 @@ export function parseTemporalAnchor(
   nowMs: number,
   options: ParseTemporalAnchorOptions = {},
 ): TemporalAnchorResult {
-  const retentionMs = options.retentionMs ?? DEFAULT_RETENTION_MS;
-  const oldestRetainedAtMs = options.oldestRetainedAtMs;
-  const minHalf = options.minWindowHalfWidthMs ?? DEFAULT_MIN_HALF_WIDTH_MS;
-  const maxHalf = options.maxWindowHalfWidthMs ?? DEFAULT_MAX_HALF_WIDTH_MS;
+  const retentionMs =
+    typeof options.retentionMs === "number" &&
+    Number.isFinite(options.retentionMs) &&
+    options.retentionMs > 0
+      ? options.retentionMs
+      : DEFAULT_RETENTION_MS;
+  const oldestRetainedAtMs =
+    typeof options.oldestRetainedAtMs === "number" &&
+    Number.isFinite(options.oldestRetainedAtMs) &&
+    options.oldestRetainedAtMs >= 0
+      ? options.oldestRetainedAtMs
+      : undefined;
+  const minHalf =
+    typeof options.minWindowHalfWidthMs === "number" &&
+    Number.isFinite(options.minWindowHalfWidthMs) &&
+    options.minWindowHalfWidthMs >= 0
+      ? options.minWindowHalfWidthMs
+      : DEFAULT_MIN_HALF_WIDTH_MS;
+  const rawMaxHalf =
+    typeof options.maxWindowHalfWidthMs === "number" &&
+    Number.isFinite(options.maxWindowHalfWidthMs) &&
+    options.maxWindowHalfWidthMs >= 0
+      ? options.maxWindowHalfWidthMs
+      : DEFAULT_MAX_HALF_WIDTH_MS;
+  const maxHalf = Math.max(minHalf, rawMaxHalf);
 
-  // 1. Transcript-anchored topic references ("before the router discussion", etc.)
+  if (!Number.isFinite(nowMs) || nowMs < 0) {
+    return {
+      matched: false,
+      kind: "none",
+      windowStartMs: oldestRetainedAtMs ?? 0,
+      windowEndMs: oldestRetainedAtMs ?? 0,
+      historyStatus: "available",
+      ...(oldestRetainedAtMs !== undefined ? { oldestRetainedAtMs } : {}),
+    };
+  }
+
+  // 1. Explicit relative time phrases ("2 minutes ago", "30 seconds ago", "hace 2 minutos")
+  // Checked before transcript clauses so phrases like "before 2 minutes ago" are never hijacked.
+  const relative = matchRelativeTimePhrase(question);
+  if (relative) {
+    const anchorAtMs = nowMs - relative.offsetMs;
+    const halfWidthMs = Math.min(maxHalf, Math.max(minHalf, Math.round(relative.offsetMs * 0.25)));
+    const windowStartMs = anchorAtMs - halfWidthMs;
+    const windowEndMs = Math.min(nowMs, anchorAtMs + halfWidthMs);
+    const status = evaluateHistoryStatus(
+      windowStartMs,
+      windowEndMs,
+      oldestRetainedAtMs,
+      retentionMs,
+      relative.matchedPhrase,
+    );
+    return {
+      matched: true,
+      kind: "relative_time",
+      windowStartMs,
+      windowEndMs,
+      anchorAtMs,
+      matchedPhrase: relative.matchedPhrase,
+      historyStatus: status.historyStatus,
+      ...(oldestRetainedAtMs !== undefined ? { oldestRetainedAtMs } : {}),
+      ...(status.diagnostic ? { diagnostic: status.diagnostic } : {}),
+    };
+  }
+
+  // 2. Transcript-anchored topic references ("before the router discussion", etc.)
   const transcriptMatch = matchTranscriptAnchor(question, transcriptAnchors);
   if (transcriptMatch) {
     let windowStartMs: number;
@@ -621,7 +741,6 @@ export function parseTemporalAnchor(
     const status = evaluateHistoryStatus(
       windowStartMs,
       windowEndMs,
-      anchorAtMs,
       oldestRetainedAtMs,
       retentionMs,
       transcriptMatch.matchedPhrase,
@@ -641,39 +760,11 @@ export function parseTemporalAnchor(
     };
   }
 
-  // 2. Explicit relative time phrases ("2 minutes ago", "30 seconds ago", "hace 2 minutos")
-  const relative = matchRelativeTimePhrase(question);
-  if (relative) {
-    const anchorAtMs = nowMs - relative.offsetMs;
-    const halfWidthMs = Math.min(maxHalf, Math.max(minHalf, Math.round(relative.offsetMs * 0.25)));
-    const windowStartMs = anchorAtMs - halfWidthMs;
-    const windowEndMs = Math.min(nowMs, anchorAtMs + halfWidthMs);
-    const status = evaluateHistoryStatus(
-      windowStartMs,
-      windowEndMs,
-      anchorAtMs,
-      oldestRetainedAtMs,
-      retentionMs,
-      relative.matchedPhrase,
-    );
-    return {
-      matched: true,
-      kind: "relative_time",
-      windowStartMs,
-      windowEndMs,
-      anchorAtMs,
-      matchedPhrase: relative.matchedPhrase,
-      historyStatus: status.historyStatus,
-      ...(oldestRetainedAtMs !== undefined ? { oldestRetainedAtMs } : {}),
-      ...(status.diagnostic ? { diagnostic: status.diagnostic } : {}),
-    };
-  }
-
   const normalized = stripDiacritics(question).toLowerCase();
 
-  // 3. Immediate recency ("just now", "a moment ago", "ahora mismo")
+  // 3. Immediate recency ("just now", "a moment ago", "ahora mismo", "hace un momento")
   const justNowMatch =
-    /\b(?:just\s+now|right\s+now|a\s+moment\s+ago|just\s+a\s+moment\s+ago|a\s+second\s+ago|ahora\s+mismo|justo\s+ahora|hace\s+un\s+momento|recien)\b/u.exec(
+    /\b(?:just\s+now|right\s+now|a\s+moment\s+ago|just\s+a\s+moment\s+ago|ahora\s+mismo|justo\s+ahora|hace\s+un\s+momento|recien)\b/u.exec(
       normalized,
     );
   if (justNowMatch) {
@@ -715,13 +806,34 @@ export function parseTemporalAnchor(
   };
 }
 
+function isValidLuma(luma: LumaPlane, exactLength = false): boolean {
+  const { width, height, data } = luma;
+  if (
+    !Number.isFinite(width) ||
+    !Number.isFinite(height) ||
+    !Number.isInteger(width) ||
+    !Number.isInteger(height) ||
+    width <= 0 ||
+    height <= 0
+  ) {
+    return false;
+  }
+  const expected = width * height;
+  if (!Number.isFinite(expected) || expected <= 0) return false;
+  return exactLength ? data.length === expected : data.length >= expected;
+}
+
 /**
  * Downsamples a `LumaPlane` into a compact mean-centered `gridSize x gridSize` grayscale signature
  * (default 64 bytes) for fast, low-memory visual distinctiveness comparisons across retained frames.
  */
 export function computeVisualSignature(luma: LumaPlane, gridSize = 8): Uint8Array {
+  const safeGrid = Number.isFinite(gridSize) && gridSize > 0 ? gridSize : 8;
+  const size = Math.max(2, Math.min(16, Math.floor(safeGrid)));
+  if (!isValidLuma(luma)) {
+    return new Uint8Array(size * size).fill(128);
+  }
   const { width, height, data } = luma;
-  const size = Math.max(2, Math.min(16, Math.floor(gridSize)));
   const cells = new Float32Array(size * size);
 
   let mean = 0;
@@ -795,10 +907,20 @@ function extractJpegScanBytes(bytes: Uint8Array): Uint8Array {
  * flat or motion-blurred frames of the same dimensions.
  */
 function scoreJpegBytesSharpness(frame: CameraFrame): number {
+  if (
+    !Number.isFinite(frame.width) ||
+    !Number.isFinite(frame.height) ||
+    frame.width <= 0 ||
+    frame.height <= 0
+  ) {
+    return 0;
+  }
+  const pixels = frame.width * frame.height;
+  if (!Number.isFinite(pixels) || pixels <= 0) return 0;
+
   const payload = extractJpegScanBytes(frame.bytes);
   if (payload.length === 0) return 0;
 
-  const pixels = Math.max(1, frame.width * frame.height);
   const bytesPerPixel = payload.length / pixels;
 
   // Sample up to 4096 bytes evenly to keep scoring O(1) even on multi-megapixel frames.
@@ -849,10 +971,15 @@ export function scoreFrameSharpness(input: CameraFrame | RankableFrame): number 
     ) {
       return input.sharpness;
     }
-    if (input.luma) return sharpness(input.luma);
-    return scoreJpegBytesSharpness(input.frame);
+    if (input.luma && isValidLuma(input.luma, true)) {
+      const score = sharpness(input.luma);
+      if (Number.isFinite(score) && score >= 0) return score;
+    }
+    const fallback = scoreJpegBytesSharpness(input.frame);
+    return Number.isFinite(fallback) && fallback >= 0 ? fallback : 0;
   }
-  return scoreJpegBytesSharpness(input);
+  const score = scoreJpegBytesSharpness(input);
+  return Number.isFinite(score) && score >= 0 ? score : 0;
 }
 
 function signatureDistance(a: Uint8Array, b: Uint8Array): number {
@@ -901,17 +1028,24 @@ function byteStreamDistance(a: Uint8Array, b: Uint8Array): number {
 
 /** Estimates normalized visual distance in `[0, 1]` between two candidate frames. */
 export function visualDistanceBetween(a: RankableFrame, b: RankableFrame): number {
-  if (a.luma && b.luma && a.luma.width === b.luma.width && a.luma.height === b.luma.height) {
+  if (
+    a.luma &&
+    b.luma &&
+    isValidLuma(a.luma, true) &&
+    isValidLuma(b.luma, true) &&
+    a.luma.width === b.luma.width &&
+    a.luma.height === b.luma.height
+  ) {
     return changeBetween(a.luma, b.luma, 2);
   }
   if (a.visualSignature && b.visualSignature) {
     return signatureDistance(a.visualSignature, b.visualSignature);
   }
-  if (a.luma && b.visualSignature) {
+  if (a.luma && isValidLuma(a.luma) && b.visualSignature) {
     const side = Math.round(Math.sqrt(b.visualSignature.length));
     return signatureDistance(computeVisualSignature(a.luma, side), b.visualSignature);
   }
-  if (a.visualSignature && b.luma) {
+  if (a.visualSignature && b.luma && isValidLuma(b.luma)) {
     const side = Math.round(Math.sqrt(a.visualSignature.length));
     return signatureDistance(a.visualSignature, computeVisualSignature(b.luma, side));
   }
@@ -927,21 +1061,51 @@ export function selectDistinctSharpFrames(
   candidates: readonly RankableFrame[],
   options: SelectDistinctSharpFramesOptions = {},
 ): readonly SelectedRecallFrame[] {
-  const maxFrames = Math.max(1, options.maxFrames ?? DEFAULT_MAX_RECALL_FRAMES);
+  const maxFrames =
+    typeof options.maxFrames === "number" &&
+    Number.isFinite(options.maxFrames) &&
+    options.maxFrames > 0
+      ? Math.max(1, Math.floor(options.maxFrames))
+      : DEFAULT_MAX_RECALL_FRAMES;
   if (candidates.length === 0) return [];
 
-  const minVisualDistance = Math.max(0, options.minVisualDistance ?? DEFAULT_MIN_VISUAL_DISTANCE);
-  const minTimeGapMs = Math.max(0, options.minTimeGapMs ?? 0);
+  const validCandidates = candidates.filter(
+    (item) => Number.isFinite(item.frame.atMs) && item.frame.atMs >= 0,
+  );
+  if (validCandidates.length === 0) return [];
+
+  const minVisualDistance =
+    typeof options.minVisualDistance === "number" &&
+    Number.isFinite(options.minVisualDistance) &&
+    options.minVisualDistance >= 0
+      ? options.minVisualDistance
+      : DEFAULT_MIN_VISUAL_DISTANCE;
+  const minTimeGapMs =
+    typeof options.minTimeGapMs === "number" &&
+    Number.isFinite(options.minTimeGapMs) &&
+    options.minTimeGapMs >= 0
+      ? options.minTimeGapMs
+      : 0;
   const includeLatest = options.includeLatest === true;
-  const targetAtMs = options.targetAtMs;
+  const targetAtMs =
+    typeof options.targetAtMs === "number" && Number.isFinite(options.targetAtMs)
+      ? options.targetAtMs
+      : undefined;
   const fillWithNearDuplicates = options.fillWithNearDuplicates === true;
 
-  const sorted = candidates.toSorted((a, b) => a.frame.atMs - b.frame.atMs);
-  const scores = sorted.map((item) => scoreFrameSharpness(item));
-  const maxSharpness = Math.max(...scores, 1e-6);
+  const sorted = validCandidates.toSorted((a, b) => a.frame.atMs - b.frame.atMs);
+  const scores = new Float64Array(sorted.length);
+  let maxSharpness = 1e-6;
+  for (let i = 0; i < sorted.length; i += 1) {
+    const rawScore = scoreFrameSharpness(sorted[i]!);
+    const safeScore = Number.isFinite(rawScore) && rawScore >= 0 ? rawScore : 0;
+    scores[i] = safeScore;
+    if (safeScore > maxSharpness) maxSharpness = safeScore;
+  }
   const firstMs = sorted[0]!.frame.atMs;
   const lastMs = sorted[sorted.length - 1]!.frame.atMs;
-  const spanMs = Math.max(1, lastMs - firstMs);
+  const rawSpan = lastMs - firstMs;
+  const spanMs = Number.isFinite(rawSpan) && rawSpan > 0 ? rawSpan : 1;
 
   const chosenIndices: number[] = [];
   const chosenSet = new Set<number>();
@@ -956,7 +1120,8 @@ export function selectDistinctSharpFrames(
     for (let i = 0; i < sorted.length; i += 1) {
       if (chosenSet.has(i)) continue;
       const dist = visualDistanceBetween(sorted[i]!, picked);
-      if (dist < minDistToChosen[i]!) minDistToChosen[i] = dist;
+      const safeDist = Number.isFinite(dist) ? Math.max(0, Math.min(1, dist)) : 1;
+      if (safeDist < minDistToChosen[i]!) minDistToChosen[i] = safeDist;
     }
   };
 
@@ -1144,7 +1309,7 @@ export function detectOcrDetailIntent(question: string): OcrDetailIntent {
  */
 export function detectHighDetailCropRect(luma: LumaPlane): NormalizedCropRect {
   const { width, height, data } = luma;
-  if (width < 4 || height < 4) {
+  if (!isValidLuma(luma) || width < 4 || height < 4) {
     return { x: 0.15, y: 0.15, width: 0.7, height: 0.7, label: "center" };
   }
 
@@ -1201,12 +1366,18 @@ export function toPixelCropRect(
   frame: Pick<CameraFrame, "width" | "height">,
   region: NormalizedCropRect,
 ): PixelCropRect {
-  const safeW = Math.max(1, Math.round(frame.width));
-  const safeH = Math.max(1, Math.round(frame.height));
-  const clampedX = Math.max(0, Math.min(0.99, region.x));
-  const clampedY = Math.max(0, Math.min(0.99, region.y));
-  const clampedW = Math.max(0.01, Math.min(1 - clampedX, region.width));
-  const clampedH = Math.max(0.01, Math.min(1 - clampedY, region.height));
+  const safeW =
+    Number.isFinite(frame.width) && frame.width > 0 ? Math.max(1, Math.round(frame.width)) : 1;
+  const safeH =
+    Number.isFinite(frame.height) && frame.height > 0 ? Math.max(1, Math.round(frame.height)) : 1;
+  const rawX = Number.isFinite(region.x) ? region.x : 0;
+  const rawY = Number.isFinite(region.y) ? region.y : 0;
+  const rawW = Number.isFinite(region.width) && region.width > 0 ? region.width : 1;
+  const rawH = Number.isFinite(region.height) && region.height > 0 ? region.height : 1;
+  const clampedX = Math.max(0, Math.min(0.99, rawX));
+  const clampedY = Math.max(0, Math.min(0.99, rawY));
+  const clampedW = Math.max(0.01, Math.min(1 - clampedX, rawW));
+  const clampedH = Math.max(0.01, Math.min(1 - clampedY, rawH));
 
   const x = Math.min(safeW - 1, Math.floor(clampedX * safeW));
   const y = Math.min(safeH - 1, Math.floor(clampedY * safeH));
@@ -1218,29 +1389,37 @@ export function toPixelCropRect(
 function normalizeRequestedCrops(
   highResCrop: RecallFromBufferOptions["highResCrop"],
   ocrIntent: OcrDetailIntent,
+  highDetailCropRect?: NormalizedCropRect,
   focusLuma?: LumaPlane,
-): { highResMode: boolean; cropRegions: NormalizedCropRect[] } {
-  if (highResCrop === false) return { highResMode: false, cropRegions: [] };
+): { highResMode: boolean; cropRegions: NormalizedCropRect[]; explicit: boolean } {
+  if (highResCrop === false) return { highResMode: false, cropRegions: [], explicit: false };
   if (Array.isArray(highResCrop)) {
-    return { highResMode: highResCrop.length > 0, cropRegions: [...highResCrop] };
+    return {
+      highResMode: highResCrop.length > 0,
+      cropRegions: [...highResCrop],
+      explicit: true,
+    };
   }
   if (highResCrop && typeof highResCrop === "object") {
-    return { highResMode: true, cropRegions: [highResCrop as NormalizedCropRect] };
+    return {
+      highResMode: true,
+      cropRegions: [highResCrop as NormalizedCropRect],
+      explicit: true,
+    };
   }
   const highResMode = highResCrop === true || ocrIntent.isOcrOrFineDetail;
-  if (!highResMode) return { highResMode: false, cropRegions: [] };
+  if (!highResMode) return { highResMode: false, cropRegions: [], explicit: false };
 
   const regions: NormalizedCropRect[] = [...ocrIntent.suggestedCrops];
-  if (focusLuma) {
-    const highDetail = detectHighDetailCropRect(focusLuma);
-    if (!regions.some((r) => r.label === highDetail.label)) {
-      regions.unshift(highDetail);
-    }
+  const resolvedHighDetail =
+    highDetailCropRect ?? (focusLuma ? detectHighDetailCropRect(focusLuma) : undefined);
+  if (resolvedHighDetail && !regions.some((r) => r.label === resolvedHighDetail.label)) {
+    regions.unshift(resolvedHighDetail);
   }
   if (regions.length === 0) {
     regions.push({ x: 0.15, y: 0.15, width: 0.7, height: 0.7, label: "center" });
   }
-  return { highResMode: true, cropRegions: regions };
+  return { highResMode: true, cropRegions: regions, explicit: false };
 }
 
 /**
@@ -1270,11 +1449,14 @@ export async function recallFramesFromBuffer(
     },
   );
 
-  const { highResMode, cropRegions } = normalizeRequestedCrops(
+  const initialCrops = normalizeRequestedCrops(
     options.highResCrop,
     ocrIntent,
+    undefined,
     options.focusLuma,
   );
+  const highResMode = initialCrops.highResMode;
+  let cropRegions = initialCrops.cropRegions;
 
   if (!oldest) {
     return {
@@ -1285,6 +1467,7 @@ export async function recallFramesFromBuffer(
       frames: [],
       selected: [],
       cropRegions,
+      materializedCropCount: 0,
       highResMode,
     };
   }
@@ -1299,11 +1482,17 @@ export async function recallFramesFromBuffer(
       frames: [],
       selected: [],
       cropRegions,
+      materializedCropCount: 0,
       highResMode,
     };
   }
 
-  const maxFrames = Math.max(1, options.maxFrames ?? DEFAULT_MAX_RECALL_FRAMES);
+  const maxFrames =
+    typeof options.maxFrames === "number" &&
+    Number.isFinite(options.maxFrames) &&
+    options.maxFrames > 0
+      ? Math.max(1, Math.floor(options.maxFrames))
+      : DEFAULT_MAX_RECALL_FRAMES;
   const targetedWindow =
     temporalAnchor.kind === "relative_time" ||
     temporalAnchor.kind === "transcript_before" ||
@@ -1333,6 +1522,7 @@ export async function recallFramesFromBuffer(
         frames: [],
         selected: [],
         cropRegions,
+        materializedCropCount: 0,
         highResMode,
       };
     }
@@ -1342,7 +1532,12 @@ export async function recallFramesFromBuffer(
     const anchor = temporalAnchor.anchorAtMs ?? clampedEnd;
     const expanded = buffer.between(
       Math.max(oldestRetainedAtMs!, anchor - 60_000),
-      Math.min(options.nowMs, anchor + 60_000),
+      Math.min(
+        Number.isFinite(options.nowMs) && options.nowMs >= 0
+          ? options.nowMs
+          : (buffer.latest()?.atMs ?? anchor),
+        anchor + 60_000,
+      ),
     );
     rawFrames = expanded;
   }
@@ -1357,22 +1552,35 @@ export async function recallFramesFromBuffer(
       frames: [],
       selected: [],
       cropRegions,
+      materializedCropCount: 0,
       highResMode,
     };
   }
 
   const rankable: RankableFrame[] = [];
+  let anyFrameHasHighDetail = false;
   for (const frame of rawFrames) {
     const meta = buffer.metadata(frame.id);
     const entry: RankableFrame = { frame };
     if (meta?.sharpness !== undefined) entry.sharpness = meta.sharpness;
     if (meta?.visualSignature) entry.visualSignature = meta.visualSignature;
+    if (meta?.highDetailCropRect) anyFrameHasHighDetail = true;
     rankable.push(entry);
   }
 
+  const plannedCropCount = initialCrops.explicit
+    ? cropRegions.length
+    : highResMode
+      ? Math.max(
+          cropRegions.length,
+          ocrIntent.suggestedCrops.length + (anyFrameHasHighDetail || options.focusLuma ? 1 : 0),
+          1,
+        )
+      : 0;
+
   const reserveCropSlots =
-    highResMode && options.cropFrame && cropRegions.length > 0
-      ? Math.min(2, cropRegions.length, Math.max(0, maxFrames - 1))
+    highResMode && options.cropFrame && plannedCropCount > 0
+      ? Math.min(2, plannedCropCount, Math.max(0, maxFrames - 1))
       : 0;
 
   const baseSelection = selectDistinctSharpFrames(rankable, {
@@ -1385,15 +1593,32 @@ export async function recallFramesFromBuffer(
   });
 
   const selected: SelectedRecallFrame[] = [...baseSelection];
+  const sharpestPick =
+    baseSelection.length > 0
+      ? baseSelection.reduce((best, item) => (item.sharpness > best.sharpness ? item : best))
+      : undefined;
+
+  if (highResMode && !initialCrops.explicit && sharpestPick) {
+    const frameHighDetail = buffer.metadata(sharpestPick.frame.id)?.highDetailCropRect;
+    cropRegions = normalizeRequestedCrops(
+      options.highResCrop,
+      ocrIntent,
+      frameHighDetail,
+      frameHighDetail ? undefined : options.focusLuma,
+    ).cropRegions;
+  }
 
   // Materialize high-resolution focused region crop(s) around the sharpest selected frame when
   // an OCR/fine-detail question is detected and a cropper is configured.
-  if (reserveCropSlots > 0 && options.cropFrame && baseSelection.length > 0) {
-    const sharpestPick = baseSelection.reduce((best, item) =>
-      item.sharpness > best.sharpness ? item : best,
-    );
+  let materializedCropCount = 0;
+  if (reserveCropSlots > 0 && options.cropFrame && sharpestPick) {
     for (const region of cropRegions.slice(0, reserveCropSlots)) {
-      const cropped = await options.cropFrame(sharpestPick.frame, region);
+      let cropped: CameraFrame | Uint8Array | undefined;
+      try {
+        cropped = await options.cropFrame(sharpestPick.frame, region);
+      } catch {
+        continue;
+      }
       if (!cropped) continue;
       const pixelRect = toPixelCropRect(sharpestPick.frame, region);
       const cropFrame: CameraFrame =
@@ -1414,6 +1639,7 @@ export async function recallFramesFromBuffer(
         isCrop: true,
         cropRegion: region,
       });
+      materializedCropCount += 1;
     }
   }
 
@@ -1428,6 +1654,7 @@ export async function recallFramesFromBuffer(
     frames: selected.map((entry) => entry.frame),
     selected,
     cropRegions,
+    materializedCropCount,
     highResMode,
   };
 }

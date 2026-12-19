@@ -312,11 +312,11 @@ describe("OCR detail intent, high-detail crop rects, and recallFramesFromBuffer"
       buffer.keep(id);
     };
 
-    // Frames before router discussion (120_000 .. 180_000): 4 blurry duplicates + 1 sharp label frame
+    // Frames before router discussion (120_000 .. 180_000): 3 blurry duplicates + 2 sharp frames
     const blurry = makeBlurryLuma(80, 18, 18);
     const sharpLabel = makeSharpPatternLuma("top-left", 18, 18);
     const sharpOther = makeSharpPatternLuma("right-band", 18, 18);
-    addKey("pre-blur-1", 130_000, blurry);
+    addKey("pre-blur-1", 120_000, blurry);
     addKey("pre-blur-2", 135_000, blurry);
     addKey("pre-blur-3", 140_000, blurry);
     addKey("pre-sharp-label", 150_000, sharpLabel);
@@ -357,5 +357,269 @@ describe("OCR detail intent, high-detail crop rects, and recallFramesFromBuffer"
     expect(expired.frames).toEqual([]);
     expect(expired.oldestRetainedAtMs).toBeGreaterThan(180_000);
     expect(expired.diagnostic).toContain("10-minute in-memory frame buffer");
+  });
+
+  test("recallFramesFromBuffer uses per-frame highDetailCropRect over latest focusLuma and isolates cropFrame errors", async () => {
+    const buffer = new FrameBuffer({ denseMs: 10_000, keyMs: 600_000 });
+    const anchors: TranscriptAnchor[] = [
+      { atMs: 180_000, text: "Let's check the router serial number now." },
+    ];
+
+    const historicalTopLeft = makeSharpPatternLuma("top-left", 18, 18);
+    const latestBottomRight = makeSharpPatternLuma("bottom-right", 18, 18);
+
+    const f1 = makeFrame("hist-tl", 150_000);
+    buffer.add(f1, {
+      sharpness: scoreFrameSharpness({ frame: f1, luma: historicalTopLeft }),
+      visualSignature: computeVisualSignature(historicalTopLeft),
+      highDetailCropRect: detectHighDetailCropRect(historicalTopLeft),
+    });
+    buffer.keep("hist-tl");
+
+    const f2 = makeFrame("latest-br", 400_000);
+    buffer.add(f2, {
+      sharpness: scoreFrameSharpness({ frame: f2, luma: latestBottomRight }),
+      visualSignature: computeVisualSignature(latestBottomRight),
+      highDetailCropRect: detectHighDetailCropRect(latestBottomRight),
+    });
+    buffer.keep("latest-br");
+
+    const croppedRegions: Array<{ frameId: string; x: number; y: number; label: string }> = [];
+    const recall = await recallFramesFromBuffer(buffer, {
+      question: "Read the serial number I showed before the router discussion",
+      nowMs: 420_000,
+      transcriptAnchors: anchors,
+      focusLuma: latestBottomRight,
+      cropFrame: (frame, region) => {
+        croppedRegions.push({ frameId: frame.id, x: region.x, y: region.y, label: region.label });
+        return makeSyntheticJpeg(42, 120);
+      },
+    });
+
+    expect(recall.materializedCropCount).toBeGreaterThanOrEqual(1);
+    expect(croppedRegions[0]).toMatchObject({ frameId: "hist-tl", label: "high-detail" });
+    // Top-left high-detail rect from hist-tl (x <= 0.1, y <= 0.1), NOT bottom-right from latestBottomRight!
+    expect(croppedRegions[0]!.x).toBeLessThanOrEqual(0.1);
+    expect(croppedRegions[0]!.y).toBeLessThanOrEqual(0.1);
+
+    // Throwing cropFrame is isolated cleanly and falls back to full sharp frames with materializedCropCount=0.
+    const fallbackRecall = await recallFramesFromBuffer(buffer, {
+      question: "Read the serial number I showed before the router discussion",
+      nowMs: 420_000,
+      transcriptAnchors: anchors,
+      cropFrame: () => {
+        throw new Error("synthetic crop failure");
+      },
+    });
+    expect(fallbackRecall.materializedCropCount).toBe(0);
+    expect(fallbackRecall.frames.map((f) => f.id)).toContain("hist-tl");
+    expect(fallbackRecall.frames.some((f) => f.id.includes("-crop-"))).toBe(false);
+  });
+});
+
+describe("parseTemporalAnchor edge cases (Spanish contractions, hyphenated numbers, relative-time priority, partial history)", () => {
+  const anchors: TranscriptAnchor[] = [
+    { atMs: 180_000, speaker: "user", text: "Wait 2 minutes while the router firmware restarts." },
+    { atMs: 320_000, speaker: "user", text: "Reserva del hotel en Lisboa confirmada." },
+  ];
+
+  test("handles Spanish contractions (antes del / después del), hace unos minutos, and hace un momento", () => {
+    const nowMs = 600_000;
+
+    const antesDel = parseTemporalAnchor("¿Qué te enseñé antes del router?", anchors, nowMs, {
+      oldestRetainedAtMs: 0,
+    });
+    expect(antesDel.matched).toBe(true);
+    expect(antesDel.kind).toBe("transcript_before");
+    expect(antesDel.anchorAtMs).toBe(180_000);
+    expect(antesDel.windowStartMs).toBe(120_000);
+    expect(antesDel.windowEndMs).toBe(180_000);
+
+    const despuesDel = parseTemporalAnchor("¿Qué salió después del hotel?", anchors, nowMs, {
+      oldestRetainedAtMs: 0,
+    });
+    expect(despuesDel.matched).toBe(true);
+    expect(despuesDel.kind).toBe("transcript_after");
+    expect(despuesDel.anchorAtMs).toBe(320_000);
+    expect(despuesDel.windowStartMs).toBe(320_000);
+    expect(despuesDel.windowEndMs).toBe(380_000);
+
+    const unosMinutos = parseTemporalAnchor("¿Qué mostré hace unos minutos?", anchors, nowMs, {
+      oldestRetainedAtMs: 0,
+    });
+    expect(unosMinutos.matched).toBe(true);
+    expect(unosMinutos.kind).toBe("relative_time");
+    expect(unosMinutos.anchorAtMs).toBe(420_000);
+
+    const unMomento = parseTemporalAnchor("¿Qué sostuve hace un momento?", anchors, nowMs, {
+      oldestRetainedAtMs: 0,
+    });
+    expect(unMomento.matched).toBe(true);
+    expect(unMomento.kind).toBe("just_now");
+    expect(unMomento.windowStartMs).toBe(585_000);
+    expect(unMomento.windowEndMs).toBe(600_000);
+  });
+
+  test("handles hyphenated word numbers, half a minute ago (30s), and prevents transcript hijacking on 'before 2 minutes ago'", () => {
+    const nowMs = 600_000;
+
+    const fortyFive = parseTemporalAnchor(
+      "What did I hold up forty-five seconds ago?",
+      anchors,
+      nowMs,
+      { oldestRetainedAtMs: 0 },
+    );
+    expect(fortyFive.kind).toBe("relative_time");
+    expect(fortyFive.anchorAtMs).toBe(555_000);
+
+    const halfMinute = parseTemporalAnchor(
+      "What was on screen half a minute ago?",
+      anchors,
+      nowMs,
+      { oldestRetainedAtMs: 0 },
+    );
+    expect(halfMinute.kind).toBe("relative_time");
+    expect(halfMinute.anchorAtMs).toBe(570_000);
+
+    const aSecond = parseTemporalAnchor("What flashed a second ago?", anchors, nowMs, {
+      oldestRetainedAtMs: 0,
+    });
+    expect(aSecond.kind).toBe("relative_time");
+    expect(aSecond.anchorAtMs).toBe(599_000);
+
+    // Must NOT be hijacked by transcript anchor "Wait 2 minutes while the router firmware restarts." at 180_000!
+    const beforeTwoMin = parseTemporalAnchor(
+      "What did I show before 2 minutes ago?",
+      anchors,
+      nowMs,
+      { oldestRetainedAtMs: 0 },
+    );
+    expect(beforeTwoMin.kind).toBe("relative_time");
+    expect(beforeTwoMin.anchorAtMs).toBe(480_000);
+    expect(beforeTwoMin.matchedTranscriptAnchor).toBeUndefined();
+  });
+
+  test("reports historyStatus=partial whenever windowStartMs < oldestRetainedAtMs <= windowEndMs (including transcript_before)", () => {
+    const nowMs = 600_000;
+    // Router discussion at 180_000 -> transcript_before window is [120_000, 180_000].
+    // With oldestRetainedAtMs = 150_000, anchorAtMs (180_000) >= oldestRetainedAtMs, yet half the window expired!
+    const partialBefore = parseTemporalAnchor(
+      "What did I show before the router discussion?",
+      anchors,
+      nowMs,
+      { oldestRetainedAtMs: 150_000, retentionMs: 600_000 },
+    );
+    expect(partialBefore.kind).toBe("transcript_before");
+    expect(partialBefore.anchorAtMs).toBe(180_000);
+    expect(partialBefore.windowStartMs).toBe(120_000);
+    expect(partialBefore.windowEndMs).toBe(180_000);
+    expect(partialBefore.historyStatus).toBe("partial");
+    expect(partialBefore.diagnostic).toContain("starts before");
+  });
+});
+
+describe("non-finite and truncated-buffer defensive guards in visual-recall", () => {
+  test("guards detectHighDetailCropRect, toPixelCropRect, computeVisualSignature, scoreFrameSharpness, selectDistinctSharpFrames, and parseTemporalAnchor", () => {
+    // Infinity / NaN / 0 / truncated luma must return safe fallback immediately (no infinite loop!)
+    for (const badLuma of [
+      { width: Number.POSITIVE_INFINITY, height: 18, data: new Uint8Array(64) },
+      { width: 18, height: Number.POSITIVE_INFINITY, data: new Uint8Array(64) },
+      { width: Number.NaN, height: 18, data: new Uint8Array(64) },
+      { width: 0, height: 18, data: new Uint8Array(0) },
+      { width: -10, height: 18, data: new Uint8Array(64) },
+      { width: 18, height: 18, data: new Uint8Array(10) }, // truncated
+    ]) {
+      const rect = detectHighDetailCropRect(badLuma);
+      expect(rect).toEqual({ x: 0.15, y: 0.15, width: 0.7, height: 0.7, label: "center" });
+
+      const sig = computeVisualSignature(badLuma, Number.NaN);
+      expect(sig).toHaveLength(64);
+      expect(sig.every((v) => v === 128)).toBe(true);
+    }
+
+    expect(
+      computeVisualSignature(makeSharpPatternLuma("center"), Number.POSITIVE_INFINITY),
+    ).toHaveLength(64);
+    expect(computeVisualSignature(makeSharpPatternLuma("center"), 0)).toHaveLength(64);
+
+    // toPixelCropRect with non-finite dims and coords
+    const clampedPx = toPixelCropRect(
+      { width: Number.NaN, height: Number.POSITIVE_INFINITY },
+      {
+        x: Number.NEGATIVE_INFINITY,
+        y: Number.NaN,
+        width: Number.POSITIVE_INFINITY,
+        height: 0,
+        label: "bad",
+      },
+    );
+    expect(Number.isFinite(clampedPx.x)).toBe(true);
+    expect(Number.isFinite(clampedPx.y)).toBe(true);
+    expect(clampedPx.width).toBeGreaterThanOrEqual(1);
+    expect(clampedPx.height).toBeGreaterThanOrEqual(1);
+
+    // scoreFrameSharpness with non-finite dimensions / sharpness / truncated luma
+    expect(scoreFrameSharpness(makeFrame("nan-w", 100, { width: Number.NaN, height: 720 }))).toBe(
+      0,
+    );
+    expect(
+      scoreFrameSharpness(
+        makeFrame("inf-h", 100, { width: 1280, height: Number.POSITIVE_INFINITY }),
+      ),
+    ).toBe(0);
+    expect(scoreFrameSharpness(makeFrame("zero-w", 100, { width: 0, height: 720 }))).toBe(0);
+    expect(
+      Number.isFinite(
+        scoreFrameSharpness({
+          frame: makeFrame("trunc", 100),
+          luma: { width: 18, height: 18, data: new Uint8Array(5) },
+          sharpness: Number.POSITIVE_INFINITY,
+        }),
+      ),
+    ).toBe(true);
+
+    // selectDistinctSharpFrames must NOT let one malformed frame poison valid frames to []
+    const validSharpA = {
+      frame: makeFrame("valid-a", 1_000),
+      luma: makeSharpPatternLuma("top-left", 18, 18),
+    };
+    const validSharpB = {
+      frame: makeFrame("valid-b", 2_000),
+      luma: makeSharpPatternLuma("bottom-right", 18, 18),
+    };
+    const picked = selectDistinctSharpFrames(
+      [
+        { frame: makeFrame("bad-nan-time", Number.NaN), sharpness: Number.NaN },
+        {
+          frame: makeFrame("bad-inf-time", Number.POSITIVE_INFINITY),
+          sharpness: Number.POSITIVE_INFINITY,
+        },
+        { frame: makeFrame("bad-neg-time", -500), sharpness: 500 },
+        {
+          frame: makeFrame("bad-dims", 1_500, { width: Number.NaN, height: 0 }),
+          sharpness: Number.POSITIVE_INFINITY,
+        },
+        validSharpA,
+        validSharpB,
+      ],
+      { maxFrames: 4 },
+    );
+    const pickedIds = picked.map((entry) => entry.frame.id);
+    expect(pickedIds).toContain("valid-a");
+    expect(pickedIds).toContain("valid-b");
+    expect(pickedIds).not.toContain("bad-nan-time");
+    expect(pickedIds).not.toContain("bad-inf-time");
+    expect(pickedIds).not.toContain("bad-neg-time");
+
+    // parseTemporalAnchor with non-finite nowMs and anchors
+    const badAnchorResult = parseTemporalAnchor(
+      "What did I show 2 minutes ago?",
+      [{ atMs: Number.NaN, text: "router firmware" }],
+      Number.NaN,
+      { oldestRetainedAtMs: Number.POSITIVE_INFINITY, retentionMs: -100 },
+    );
+    expect(badAnchorResult.matched).toBe(false);
+    expect(Number.isFinite(badAnchorResult.windowStartMs)).toBe(true);
+    expect(Number.isFinite(badAnchorResult.windowEndMs)).toBe(true);
   });
 });

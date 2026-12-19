@@ -1154,4 +1154,540 @@ describe("CameraSessions ($0-idle ring, unified sender state, metering, swap con
       videoActiveSeconds: 18,
     });
   });
+
+  test("P0 #1: read-only observers (getVideoSenderState, inspectLiveVideo, videoActiveSeconds) never mutate state or bill phantom stalled seconds", () => {
+    let clock = 0;
+    const usageUpdates: CameraVideoUsageUpdate[] = [];
+    const cameras = new CameraSessions({
+      note: () => true,
+      providerSessionId: () => "ps-observe",
+      onVideoSeconds: (update) => usageUpdates.push(update),
+      outboundStaleMs: 15_000,
+      now: () => clock,
+    });
+
+    // t=0: first positive report (10_000 bytes sent)
+    cameras.recordLiveVideoStats({
+      sessionId: "call-1",
+      activeSource: "camera",
+      cameraId: "cam-1",
+      stats: { bytesSent: 10_000, framesEncoded: 5, framesSent: 5, reportedAtMs: 1_000 },
+    });
+
+    // t=14_000: poll read-only observers repeatedly while within outboundStaleMs
+    clock = 14_000;
+    const polledState = cameras.getVideoSenderState("call-1");
+    const polledDiag = cameras.inspectLiveVideo("call-1");
+    const polledSeconds = cameras.videoActiveSeconds("call-1", "ps-observe");
+    expect(polledState?.outboundProgressing).toBe(true);
+    expect(polledDiag.diagnosis).toBe("transmitted_unverified_perception");
+    expect(polledSeconds).toBe(14); // live preview only — MUST NOT mutate committed state!
+    expect(usageUpdates).toHaveLength(0);
+
+    // t=14_500: flat stats report arrives (still 10_000 bytes -> sender was stalled since t=0!)
+    clock = 14_500;
+    const flatState = cameras.recordLiveVideoStats({
+      sessionId: "call-1",
+      activeSource: "camera",
+      cameraId: "cam-1",
+      stats: { bytesSent: 10_000, framesEncoded: 5, framesSent: 5, reportedAtMs: 15_500 },
+    });
+    expect(flatState.estimatedVideoActiveSeconds).toBe(0);
+    expect(cameras.videoActiveSeconds("call-1", "ps-observe")).toBe(0);
+    expect(cameras.inspectLiveVideo("call-1").estimatedVideoActiveSeconds).toBe(0);
+
+    // Even after stopping the sender, billed seconds MUST remain 0!
+    cameras.stopVideoSender("call-1");
+    expect(cameras.videoActiveSeconds("call-1", "ps-observe")).toBe(0);
+    expect(usageUpdates).toHaveLength(0);
+  });
+
+  test("P1 #2: resets RTP counters on cameraId change, zero-counter broken sender, and strict counter drop on newer reportedAtMs", () => {
+    let clock = 0;
+    const cameras = new CameraSessions({
+      note: () => true,
+      providerSessionId: () => "ps-reset",
+      outboundStaleMs: 15_000,
+      now: () => clock,
+    });
+
+    // Start front camera cam-front
+    cameras.recordLiveVideoStats({
+      sessionId: "call-1",
+      activeSource: "camera",
+      cameraId: "cam-front",
+      stats: { bytesSent: 50_000, framesEncoded: 20, framesSent: 20, reportedAtMs: 100 },
+    });
+    clock = 5_000;
+    cameras.recordLiveVideoStats({
+      sessionId: "call-1",
+      activeSource: "camera",
+      cameraId: "cam-front",
+      stats: { bytesSent: 250_000, framesEncoded: 100, framesSent: 100, reportedAtMs: 5_100 },
+    });
+    expect(cameras.videoActiveSeconds("call-1", "ps-reset")).toBe(5);
+    expect(cameras.isVideoTransmitting("call-1")).toBe(true);
+
+    // (a) Flip to rear camera cam-back: fresh smaller positive counters are accepted immediately!
+    clock = 7_000;
+    const flipped = cameras.recordLiveVideoStats({
+      sessionId: "call-1",
+      activeSource: "camera",
+      cameraId: "cam-back",
+      stats: { bytesSent: 12_000, framesEncoded: 4, framesSent: 4, reportedAtMs: 7_100 },
+    });
+    expect(flipped.cameraId).toBe("cam-back");
+    expect(flipped.bytesSent).toBe(12_000);
+    expect(flipped.framesSent).toBe(4);
+    expect(flipped.outboundProgressing).toBe(true);
+    expect(cameras.videoActiveSeconds("call-1", "ps-reset")).toBe(7);
+
+    clock = 10_000;
+    cameras.recordLiveVideoStats({
+      sessionId: "call-1",
+      activeSource: "camera",
+      cameraId: "cam-back",
+      stats: { bytesSent: 112_000, framesEncoded: 44, framesSent: 44, reportedAtMs: 10_100 },
+    });
+    expect(cameras.videoActiveSeconds("call-1", "ps-reset")).toBe(10);
+
+    // (b) Broken sender reports bytesSent=0, framesSent=0 on a newer report -> flips isVideoTransmitting false immediately!
+    clock = 11_000;
+    const broken = cameras.recordLiveVideoStats({
+      sessionId: "call-1",
+      activeSource: "camera",
+      cameraId: "cam-back",
+      stats: { bytesSent: 0, framesEncoded: 0, framesSent: 0, reportedAtMs: 11_100 },
+    });
+    expect(broken.bytesSent).toBe(0);
+    expect(broken.framesSent).toBe(0);
+    expect(broken.lastProgressAtMs).toBeUndefined();
+    expect(broken.outboundProgressing).toBe(false);
+    expect(cameras.isVideoTransmitting("call-1")).toBe(false);
+    expect(cameras.videoActiveSeconds("call-1", "ps-reset")).toBe(10);
+
+    // (c) Sender recovers, then counters strictly drop on a newer reportedAtMs (replaceTrack / ICE restart)
+    clock = 15_000;
+    cameras.recordLiveVideoStats({
+      sessionId: "call-1",
+      activeSource: "camera",
+      cameraId: "cam-back",
+      stats: { bytesSent: 300_000, framesEncoded: 120, framesSent: 120, reportedAtMs: 15_100 },
+    });
+    expect(cameras.isVideoTransmitting("call-1")).toBe(true);
+
+    clock = 18_000;
+    const replaced = cameras.recordLiveVideoStats({
+      sessionId: "call-1",
+      activeSource: "camera",
+      cameraId: "cam-back",
+      stats: { bytesSent: 18_000, framesEncoded: 6, framesSent: 6, reportedAtMs: 18_100 },
+    });
+    expect(replaced.bytesSent).toBe(18_000);
+    expect(replaced.framesSent).toBe(6);
+    expect(replaced.outboundProgressing).toBe(true);
+    expect(cameras.videoActiveSeconds("call-1", "ps-reset")).toBe(13);
+
+    clock = 21_000;
+    cameras.recordLiveVideoStats({
+      sessionId: "call-1",
+      activeSource: "camera",
+      cameraId: "cam-back",
+      stats: { bytesSent: 90_000, framesEncoded: 36, framesSent: 36, reportedAtMs: 21_100 },
+    });
+    expect(cameras.videoActiveSeconds("call-1", "ps-reset")).toBe(16);
+  });
+
+  test("P1 #3: prevents late retired-provider stats rollback, PENDING_LEG_KEY swap counter leak, and swapProviderLeg double-snapshot clobber", () => {
+    // (1) Late stats from retired ps-1 after swap to ps-2 must NOT roll back active leg
+    {
+      let clock = 0;
+      const cameras = new CameraSessions({
+        note: () => true,
+        now: () => clock,
+      });
+
+      cameras.recordLiveVideoStats({
+        sessionId: "call-retire",
+        providerSessionId: "ps-1",
+        activeSource: "camera",
+        cameraId: "cam-1",
+        stats: { bytesSent: 40_000, framesEncoded: 15, framesSent: 15, reportedAtMs: 100 },
+      });
+      clock = 5_000;
+      cameras.recordLiveVideoStats({
+        sessionId: "call-retire",
+        providerSessionId: "ps-1",
+        activeSource: "camera",
+        cameraId: "cam-1",
+        stats: { bytesSent: 140_000, framesEncoded: 65, framesSent: 65, reportedAtMs: 5_100 },
+      });
+
+      cameras.swapProviderLeg("call-retire", "ps-2", { reason: "enter-analysis" });
+      expect(cameras.getVideoSenderState("call-retire")?.providerSessionId).toBe("ps-2");
+
+      // Late packet from retired ps-1 arrives after swap!
+      clock = 6_000;
+      const lateResult = cameras.recordLiveVideoStats({
+        sessionId: "call-retire",
+        providerSessionId: "ps-1",
+        activeSource: "camera",
+        cameraId: "cam-1",
+        stats: { bytesSent: 160_000, framesEncoded: 75, framesSent: 75, reportedAtMs: 6_100 },
+      });
+      expect(lateResult.providerSessionId).toBe("ps-2");
+      expect(cameras.getVideoSenderState("call-retire")?.providerSessionId).toBe("ps-2");
+      expect(cameras.videoActiveSeconds("call-retire", "ps-1")).toBe(5);
+      expect(cameras.videoActiveSeconds("call-retire", "ps-2")).toBe(0);
+    }
+
+    // (2) completeAnalysisSwap while activeKey === PENDING_LEG_KEY must start ps-2 with fresh counters
+    {
+      let clock = 0;
+      const cameras = new CameraSessions({
+        note: () => true,
+        now: () => clock,
+      });
+
+      // Stats arrive before any providerSessionId is bound (stored under PENDING_LEG_KEY)
+      cameras.recordLiveVideoStats({
+        sessionId: "call-pending",
+        activeSource: "camera",
+        cameraId: "cam-1",
+        stats: { bytesSent: 20_000, framesEncoded: 10, framesSent: 10, reportedAtMs: 100 },
+      });
+      clock = 4_000;
+      cameras.recordLiveVideoStats({
+        sessionId: "call-pending",
+        activeSource: "camera",
+        cameraId: "cam-1",
+        stats: { bytesSent: 90_000, framesEncoded: 45, framesSent: 45, reportedAtMs: 4_100 },
+      });
+
+      const postSwap = cameras.completeAnalysisSwap("call-pending", "ps-2");
+      expect(postSwap?.providerSessionId).toBe("ps-2");
+      expect(postSwap?.bytesSent).toBe(0);
+      expect(postSwap?.framesSent).toBe(0);
+      expect(postSwap?.lastProgressAtMs).toBeUndefined();
+      expect(postSwap?.outboundProgressing).toBe(false);
+      expect(cameras.videoActiveSeconds("call-pending", "ps-2")).toBe(0);
+      // Pre-swap pending seconds remain preserved in session total without leaking onto ps-2
+      expect(cameras.videoActiveSeconds("call-pending")).toBe(4);
+    }
+
+    // (3) swapProviderLeg called after beginAnalysisSwap preserves captured outboundRtpProgressing & reason
+    {
+      let clock = 0;
+      const cameras = new CameraSessions({
+        note: () => true,
+        now: () => clock,
+      });
+
+      cameras.recordLiveVideoStats({
+        sessionId: "call-double",
+        providerSessionId: "ps-1",
+        activeSource: "screen",
+        stats: { bytesSent: 80_000, framesEncoded: 20, framesSent: 20, reportedAtMs: 100 },
+      });
+      const initialSnap = cameras.beginAnalysisSwap("call-double", {
+        reason: "enter-analysis",
+        watchInstructions: "Check compiler errors",
+      });
+      expect(initialSnap.outboundRtpProgressing).toBe(true);
+      expect(initialSnap.reason).toBe("enter-analysis");
+
+      clock = 2_000;
+      const swapped = cameras.swapProviderLeg("call-double", "ps-2");
+      expect(swapped?.preSwapSnapshot).toEqual(initialSnap);
+      expect(swapped?.preSwapSnapshot?.outboundRtpProgressing).toBe(true);
+      expect(swapped?.preSwapSnapshot?.reason).toBe("enter-analysis");
+    }
+  });
+
+  test("P1 #4: uses per-frame historical highDetailCropRect, writes honest Fine-OCR prompt text, and survives cropFrame exceptions", async () => {
+    let clock = 0;
+    const visionRequests: VisionRequest[] = [];
+    const examiner: VisionClient = {
+      model: "fake-examiner",
+      async look(request) {
+        visionRequests.push(request);
+        return {
+          ok: true,
+          text: `SEEN ${request.frames[0]?.id ?? "f-000001"}\nLabel reads A123.`,
+          model: "fake-examiner",
+          latencyMs: 5,
+          usage: { inputTokens: 80, cachedInputTokens: 0, outputTokens: 10, costUsd: null },
+        };
+      },
+    };
+
+    const cameras = new CameraSessions({
+      examiner,
+      note: () => true,
+      now: () => clock,
+    });
+
+    const feedKey = (t: number, frameLuma: { width: number; height: number; data: Uint8Array }) => {
+      clock = t;
+      cameras.frame(upload(t, { luma: frameLuma }));
+      clock = t + 600;
+      cameras.frame(upload(t + 600, { luma: frameLuma }));
+    };
+
+    // Historical frame (before router discussion at 180s) has sharp text detail in TOP-LEFT
+    feedKey(150_000, sharpCheckeredLuma("tl", 18, 18));
+    // Current/latest frame at 320s has sharp detail in BOTTOM-RIGHT (different region!)
+    feedKey(320_000, sharpCheckeredLuma("br", 18, 18));
+    clock = 321_000;
+    cameras.frame(upload(321_000, { luma: sharpCheckeredLuma("br", 18, 18) }));
+
+    const anchors = [{ atMs: 180_000, text: "Let's check the router settings now." }];
+
+    // 1) Without cropFrame: prompt MUST honestly say no cropped detail tiles materialized
+    await cameras.ask("call-1", "Read the serial number before the router discussion", {
+      transcriptAnchors: anchors,
+    });
+    expect(visionRequests).toHaveLength(1);
+    expect(visionRequests[0]!.context).toContain(
+      "full-resolution sharp frames prioritized (no cropped detail tiles materialized)",
+    );
+    expect(visionRequests[0]!.context).not.toContain("cropped focus regions included");
+
+    // 2) With cropFrame: historical frame uses ITS OWN top-left highDetailCropRect (NOT latestLuma bottom-right!)
+    // and prompt honestly says "cropped focus regions included"
+    const seenRegions: Array<{ frameAtMs: number; x: number; y: number; label: string }> = [];
+    await cameras.ask("call-1", "Read the serial number before the router discussion", {
+      transcriptAnchors: anchors,
+      cropFrame: (frame, region) => {
+        seenRegions.push({ frameAtMs: frame.atMs, x: region.x, y: region.y, label: region.label });
+        return { ...frame, id: `${frame.id}-crop-${region.label}`, width: 320, height: 180 };
+      },
+    });
+    expect(visionRequests).toHaveLength(2);
+    expect(seenRegions[0]).toMatchObject({ label: "high-detail" });
+    expect(seenRegions[0]!.frameAtMs).toBeLessThanOrEqual(180_000);
+    expect(seenRegions[0]!.x).toBeLessThanOrEqual(0.1);
+    expect(seenRegions[0]!.y).toBeLessThanOrEqual(0.1);
+    expect(visionRequests[1]!.context).toContain("cropped focus regions included");
+
+    // 3) With throwing cropFrame: ask() does NOT abort; falls back to full sharp frames with honest prompt!
+    const fallbackAnswer = await cameras.ask(
+      "call-1",
+      "Read the serial number before the router discussion",
+      {
+        transcriptAnchors: anchors,
+        cropFrame: () => {
+          throw new Error("boom crop");
+        },
+      },
+    );
+    expect(fallbackAnswer).toBe("Label reads A123.");
+    expect(visionRequests).toHaveLength(3);
+    expect(visionRequests[2]!.frames.some((f) => f.id.includes("-crop-"))).toBe(false);
+    expect(visionRequests[2]!.context).toContain(
+      "full-resolution sharp frames prioritized (no cropped detail tiles materialized)",
+    );
+    cameras.closeAll();
+  });
+
+  test("P1 #5: normalizes both Date.now() wall anchors and monotonic performance.now() anchors after long camera uptime", async () => {
+    // Process started 10s ago; camera runs for 300s (camera uptime 300s >> process uptime 10s at start!)
+    let monoClock = 10_000;
+    const baseWallMs = 1_770_000_000_000;
+    let wallClock = baseWallMs;
+
+    const cameras = new CameraSessions({
+      note: () => true,
+      now: () => monoClock,
+      wallNow: () => wallClock,
+    });
+
+    const advanceToScene = (
+      sceneMs: number,
+      frameLuma: { width: number; height: number; data: Uint8Array },
+    ) => {
+      monoClock = 10_000 + sceneMs;
+      wallClock = baseWallMs + sceneMs;
+      cameras.frame(upload(sceneMs, { luma: frameLuma }));
+    };
+
+    advanceToScene(0, sharpCheckeredLuma("tl"));
+    advanceToScene(100_000, sharpCheckeredLuma("tr"));
+    advanceToScene(101_000, sharpCheckeredLuma("tr"));
+    advanceToScene(150_000, sharpCheckeredLuma("bl"));
+    advanceToScene(151_000, sharpCheckeredLuma("bl"));
+    advanceToScene(300_000, sharpCheckeredLuma("br"));
+
+    // 1) Unix wall-clock anchors (Date.now() >= 1e12) in default "auto" mode -> resolves to scene 180_000!
+    const wallRecall = await cameras.recallHistory("call-1", {
+      question: "What did I show before the router discussion?",
+      transcriptAnchors: [
+        { atMs: baseWallMs + 180_000, text: "Let's check the router firmware settings." },
+      ],
+    });
+    expect(wallRecall.temporalAnchor.kind).toBe("transcript_before");
+    expect(wallRecall.temporalAnchor.anchorAtMs).toBe(180_000);
+    expect(wallRecall.frames.every((f) => f.atMs <= 180_000)).toBe(true);
+    expect(wallRecall.frames.some((f) => f.atMs >= 150_000 && f.atMs <= 151_000)).toBe(true);
+
+    // 2) Monotonic performance.now() anchors with anchorTimebase: "wall" (and "monotonic") -> resolves to scene 180_000!
+    const monoExplicit = await cameras.recallHistory("call-1", {
+      question: "What did I show before the router discussion?",
+      anchorTimebase: "wall",
+      transcriptAnchors: [
+        { atMs: 10_000 + 180_000, text: "Let's check the router firmware settings." },
+      ],
+    });
+    expect(monoExplicit.temporalAnchor.kind).toBe("transcript_before");
+    expect(monoExplicit.temporalAnchor.anchorAtMs).toBe(180_000);
+
+    // 3) Monotonic performance.now() batch in "auto" mode when recent anchor lies past sceneNow in [startedAt, now]
+    const monoAuto = await cameras.recallHistory("call-1", {
+      question: "What did I show before the router discussion?",
+      transcriptAnchors: [
+        { atMs: 10_000 + 180_000, text: "Let's check the router firmware settings." },
+        { atMs: 10_000 + 298_000, text: "And we wrapped up the meeting." },
+      ],
+    });
+    expect(monoAuto.temporalAnchor.kind).toBe("transcript_before");
+    expect(monoAuto.temporalAnchor.anchorAtMs).toBe(180_000);
+
+    cameras.closeAll();
+  });
+
+  test("P1 #6: inspectLiveVideo rejects restarted-camera pre-swap collision and diagnoses post-swap broken leg as never_transmitted", () => {
+    let clock = 0;
+    const cameras = new CameraSessions({
+      note: () => true,
+      now: () => clock,
+    });
+
+    // Pre-swap frames on cam-1 up to scene t=5_000 with active RTP
+    cameras.frame(upload(0, { cameraId: "cam-1", luma: sharpCheckeredLuma("tl") }));
+    clock = 5_000;
+    cameras.frame(upload(5_000, { cameraId: "cam-1", luma: sharpCheckeredLuma("tr") }));
+    cameras.recordLiveVideoStats({
+      sessionId: "call-1",
+      providerSessionId: "ps-pre",
+      activeSource: "camera",
+      cameraId: "cam-1",
+      stats: { bytesSent: 120_000, framesEncoded: 40, framesSent: 40, reportedAtMs: 5_000 },
+    });
+
+    // Swap to ps-post; post-swap WebRTC sender fails (0 bytesSent, 0 framesSent)
+    cameras.swapProviderLeg("call-1", "ps-post", { reason: "enter-analysis" });
+
+    // (1) Same camera still running at post-swap moment t=30_000 while ps-post failed -> never_transmitted!
+    clock = 30_000;
+    cameras.frame(upload(30_000, { cameraId: "cam-1", luma: sharpCheckeredLuma("bl") }));
+    cameras.recordLiveVideoStats({
+      sessionId: "call-1",
+      providerSessionId: "ps-post",
+      activeSource: "camera",
+      cameraId: "cam-1",
+      stats: { bytesSent: 0, framesEncoded: 0, framesSent: 0, reportedAtMs: 30_000 },
+    });
+
+    const postSwapTarget = cameras.inspectLiveVideo("call-1", { targetAtMs: 30_000 });
+    expect(postSwapTarget.diagnosis).toBe("never_transmitted");
+
+    const postSwapJustNow = cameras.inspectLiveVideo("call-1", {
+      question: "What did I hold up just now?",
+    });
+    expect(postSwapJustNow.diagnosis).toBe("never_transmitted");
+
+    // Pre-swap target still diagnoses shown_before_swap while cam-1 is still active
+    expect(cameras.inspectLiveVideo("call-1", { targetAtMs: 5_000 }).diagnosis).toBe(
+      "shown_before_swap",
+    );
+
+    // (2) Restart camera to cam-2 (fresh buffer starts at atMs=0!) -> NEVER falsely claims preSwapFramesAvailable=true!
+    clock = 35_000;
+    cameras.stop("call-1", "cam-1");
+    cameras.frame(upload(0, { cameraId: "cam-2", luma: sharpCheckeredLuma("br") }));
+    cameras.frame(upload(1_000, { cameraId: "cam-2", luma: sharpCheckeredLuma("tl") }));
+
+    const restartedDiag = cameras.inspectLiveVideo("call-1");
+    expect(restartedDiag.preSwapFramesAvailable).toBe(false);
+    expect(restartedDiag.diagnosis).toBe("never_transmitted");
+
+    cameras.closeSession("call-1");
+  });
+
+  test("P2 #9: guards non-finite RTP stats inputs and returns client lastReportedAtMs for outboundWebRtc.reportedAtMs", () => {
+    let clock = 5_000;
+    const cameras = new CameraSessions({
+      note: () => true,
+      providerSessionId: () => "ps-hygiene",
+      now: () => clock,
+    });
+
+    const valid = cameras.recordLiveVideoStats({
+      sessionId: "call-1",
+      activeSource: "camera",
+      cameraId: "cam-1",
+      observedAtMs: Number.NaN, // must fall back to this.#now() (5_000)
+      stats: {
+        bytesSent: 40_000,
+        framesEncoded: 20,
+        framesSent: 20,
+        fps: Number.POSITIVE_INFINITY, // ignored cleanly -> undefined
+        reportedAtMs: 1_770_000_005_123,
+      },
+    });
+    expect(valid.lastStatsAtMs).toBe(5_000);
+    expect(valid.lastReportedAtMs).toBe(1_770_000_005_123);
+    expect(valid.fps).toBeUndefined();
+
+    // Non-finite bytesSent / framesSent MUST be ignored and MUST NOT wedge counters at Infinity/NaN!
+    clock = 8_000;
+    const rejectedInf = cameras.recordLiveVideoStats({
+      sessionId: "call-1",
+      activeSource: "camera",
+      cameraId: "cam-1",
+      stats: {
+        bytesSent: Number.POSITIVE_INFINITY,
+        framesEncoded: 30,
+        framesSent: 30,
+        reportedAtMs: 1_770_000_008_000,
+      },
+    });
+    expect(rejectedInf.bytesSent).toBe(40_000);
+    expect(rejectedInf.framesSent).toBe(20);
+
+    const rejectedNaN = cameras.recordLiveVideoStats({
+      sessionId: "call-1",
+      activeSource: "camera",
+      cameraId: "cam-1",
+      stats: {
+        bytesSent: Number.NaN,
+        framesEncoded: Number.NaN,
+        framesSent: Number.NaN,
+        reportedAtMs: 1_770_000_008_500,
+      },
+    });
+    expect(rejectedNaN.bytesSent).toBe(40_000);
+    expect(rejectedNaN.outboundProgressing).toBe(true);
+
+    // Subsequent valid report advances normally!
+    clock = 10_000;
+    cameras.recordLiveVideoStats({
+      sessionId: "call-1",
+      activeSource: "camera",
+      cameraId: "cam-1",
+      stats: {
+        bytesSent: 90_000,
+        framesEncoded: 50,
+        framesSent: 50,
+        fps: 15,
+        reportedAtMs: 1_770_000_010_999,
+      },
+    });
+
+    const diag = cameras.inspectLiveVideo("call-1");
+    // outboundWebRtc.reportedAtMs MUST be client stats clock (lastReportedAtMs), NOT server clock (10_000)!
+    expect(diag.outboundWebRtc?.reportedAtMs).toBe(1_770_000_010_999);
+    expect(diag.outboundWebRtc?.bytesSent).toBe(90_000);
+    expect(cameras.videoActiveSeconds("call-1", "ps-hygiene")).toBe(5);
+  });
 });
