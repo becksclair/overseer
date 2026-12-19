@@ -2008,6 +2008,9 @@ describe("brain tools", () => {
     await untilTerminal(events);
     expect(calls).toEqual([]);
     expect(fixture.requests.map((r) => r.tools)).toEqual([[], []]);
+    expect(fixture.requests.at(-1)?.toolOutputs).toEqual([
+      "No tools are available for this request. Do not retry tool calls.",
+    ]);
   });
 
   test("a steer brings no tools, and a queued prompt brings its own", async () => {
