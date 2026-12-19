@@ -404,14 +404,14 @@ export function validateAnalysisV2Report(
     "report.events",
     !exit
       ? "missing"
-      : (scene.variant === "forget"
-          ? swaps.length === 2
-          : swaps.length === 3 &&
-            swaps[2]?.payload.active === false &&
-            swaps[2]?.payload.swap === "exit" &&
-            !swaps[2]?.payload.forget) &&
-          swaps[1] === exit &&
-          (exit.payload.forget === true) === (scene.variant === "forget"),
+      : swaps.length === (scene.variant === "forget" ? 2 : 4) &&
+          swaps.every(
+            ({ payload }, i) =>
+              payload.swapGeneration === i + 1 &&
+              payload.swap === (i === 0 ? "enter" : "exit") &&
+              payload.active === (i === 0) &&
+              (payload.forget === true) === (scene.variant === "forget" && i === 1),
+          ),
     "Exit matches " + scene.variant,
   );
   const before = events && enter ? events.slice(0, events.indexOf(enter)) : [];
@@ -426,10 +426,12 @@ export function validateAnalysisV2Report(
       : tasks.length === 1 && tasks[0]! > users[0]! && tasks[0]! < users[1]!,
     "Exactly one accepted task on the first turn",
   );
-  const privateEvents =
-    events && enter && exit
-      ? events.slice(events.indexOf(enter) + 1, events.indexOf(swaps.at(-1)!))
+  // Gen 2 is ordinary. Only the requested readout (3 → 4) is private after exit.
+  const betweenSwaps = (start: number) =>
+    events && swaps[start] && swaps[start + 1]
+      ? events.slice(events.indexOf(swaps[start]), events.indexOf(swaps[start + 1]!))
       : [];
+  const privateEvents = [...betweenSwaps(0), ...betweenSwaps(2)];
   verify(
     "ledger.privacy",
     "all",

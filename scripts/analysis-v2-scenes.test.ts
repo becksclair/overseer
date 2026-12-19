@@ -163,6 +163,7 @@ function syntheticReport(
           active: override?.active ?? step.kind === "analysis-enter",
           ...(forget ? { forget: true } : {}),
           swap: step.kind === "analysis-enter" ? "enter" : "exit",
+          swapGeneration: swapIndex + 1,
         },
       });
       swapIndex += 1;
@@ -172,7 +173,11 @@ function syntheticReport(
     const privateTurn =
       mode === "analysis" || (step.kind === "restored-recall" && scene.variant === "plain");
     if (step.kind === "restored-recall" && scene.variant === "plain")
-      events.push({ type: "VoiceAnalysisModeChanged", payload: { active: false, swap: "exit" } });
+      for (const swapGeneration of [3, 4])
+        events.push({
+          type: "VoiceAnalysisModeChanged",
+          payload: { active: false, swap: "exit", swapGeneration },
+        });
     if (!privateTurn)
       events.push({
         type: "UserTurnFinal",
@@ -518,6 +523,25 @@ describe("evidence reader", () => {
       payload: {},
     });
     expect(statusOf(report, scene, "analysis.noAction")).toBe("failed");
+  });
+
+  test("only the requested readout is private after plain exit and a clean peer must follow", () => {
+    const scene = sceneById("en-plain");
+    const report = syntheticReport(scene);
+    const events = report.events as {
+      type: string;
+      payload: { swapGeneration?: number; text?: string };
+    }[];
+    const pos = (n: number) => events.findIndex((e) => e.payload.swapGeneration === n);
+    const speech = { type: "UserTurnFinal", payload: { text: "Ordinary request" } };
+    events.splice(pos(2) + 1, 0, speech);
+    expect(statusOf(report, scene, "ledger.privacy")).toBe("passed");
+    events.splice(pos(3) + 1, 0, speech);
+    expect(statusOf(report, scene, "ledger.privacy")).toBe("failed");
+    events[pos(4)]!.payload.swapGeneration = 3;
+    expect(statusOf(report, scene, "analysis.exit")).toBe("failed");
+    events.splice(pos(3), 1);
+    expect(statusOf(report, scene, "analysis.exit")).toBe("failed");
   });
 
   test("a made-up measured number does not verify a spoken timing", () => {
