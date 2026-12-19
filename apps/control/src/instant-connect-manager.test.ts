@@ -818,6 +818,304 @@ describe("InstantConnectManager", () => {
 
     await manager.dispose();
   });
+
+  test("distinguishes local invalidation from provider revocation, tracks unconfirmed 404/405/501 without spinning, and retries transient failures (Item #2)", async () => {
+    const clock = createFakeClock();
+    const revokeAttempts = new Map<string, number>();
+    const modeByTicket = new Map<string, "404" | "503-then-204" | "503-always">();
+
+    const { client } = createMockClient(clock, {
+      revokeTicket: async (ticketId) => {
+        const count = (revokeAttempts.get(ticketId) ?? 0) + 1;
+        revokeAttempts.set(ticketId, count);
+        const mode = modeByTicket.get(ticketId) ?? "404";
+        if (mode === "404") {
+          return {
+            ticketId,
+            revoked: false,
+            confirmedAtProvider: false,
+            unsupportedByProvider: true,
+            alreadyGone: false,
+            status: 404,
+          };
+        }
+        if (mode === "503-then-204") {
+          if (count <= 2) {
+            throw Object.assign(new Error("503 upstream busy"), { status: 503, retryable: true });
+          }
+          return {
+            ticketId,
+            revoked: true,
+            confirmedAtProvider: true,
+            unsupportedByProvider: false,
+            alreadyGone: false,
+            status: 204,
+          };
+        }
+        throw Object.assign(new Error("503 still down"), { status: 503, retryable: true });
+      },
+    });
+
+    const manager = new InstantConnectManager({
+      client,
+      now: clock.now,
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+      baseBackoffMs: 5_000,
+      maxRevokeRetries: 2,
+    });
+
+    // 1. Live OpenAI 404 -> invalidatedLocally=true, revokedAtProvider=false, unsupportedByProvider=true, NO retry spin!
+    const t404 = await manager.warmSession({
+      sessionId: "sess-404",
+      principalKey: "device:phone-1",
+      surface: "android",
+      mediaProfile: "audio",
+      sdp: OFFER_SDP,
+    });
+    modeByTicket.set(t404.id, "404");
+    const outcome404 = await manager.invalidateTicket(t404.id, "phone_auth_changed");
+    expect(outcome404).toEqual({
+      ticketId: t404.id,
+      sessionId: "sess-404",
+      principalKey: "device:phone-1",
+      surface: "android",
+      mediaProfile: "audio",
+      invalidatedLocally: true,
+      revokedAtProvider: false,
+      unsupportedByProvider: true,
+      alreadyGone: false,
+      status: 404,
+    });
+    expect(manager.peek("sess-404")).toBeNull();
+    expect(clock.activeTimers()).toHaveLength(0);
+    expect(manager.listUnconfirmedRevocations()).toEqual([
+      {
+        ticketId: t404.id,
+        sessionId: "sess-404",
+        principalKey: "device:phone-1",
+        surface: "android",
+        reason: "phone_auth_changed",
+        status: 404,
+        unsupportedByProvider: true,
+        retryable: false,
+        attempts: 1,
+        expiresAtMs: t404.expiresAtMs,
+        lastAttemptAtMs: clock.now(),
+      },
+    ]);
+    // Advancing 1 hour must NOT retry an unsupported 404!
+    await clock.advanceBy(3_600_000);
+    expect(revokeAttempts.get(t404.id)).toBe(1);
+    expect(manager.diagnostics().unconfirmedRevocationCount).toBe(1);
+
+    // 2. Retryable 503 -> bounded exponential backoff retries until 204 confirms & clears diagnostics!
+    const tRecover = await manager.warmSession({
+      sessionId: "sess-recover",
+      principalKey: "admin",
+      surface: "desktop",
+      mediaProfile: "video",
+      sdp: OFFER_SDP,
+    });
+    modeByTicket.set(tRecover.id, "503-then-204");
+    const outcomeRecover = await manager.invalidateTicket(tRecover.id, "manual");
+    expect(outcomeRecover?.invalidatedLocally).toBe(true);
+    expect(outcomeRecover?.revokedAtProvider).toBe(false);
+    expect(outcomeRecover?.unsupportedByProvider).toBe(false);
+    expect(outcomeRecover?.retryable).toBe(true);
+    expect(revokeAttempts.get(tRecover.id)).toBe(1);
+    expect(manager.listUnconfirmedRevocations().some((r) => r.ticketId === tRecover.id)).toBe(true);
+
+    // Retry 1 at +5s (still 503) -> schedules retry 2 at +10s -> succeeds with 204 and clears record.
+    await clock.advanceBy(5_000);
+    expect(revokeAttempts.get(tRecover.id)).toBe(2);
+    await clock.advanceBy(10_000);
+    expect(revokeAttempts.get(tRecover.id)).toBe(3);
+    expect(manager.listUnconfirmedRevocations().some((r) => r.ticketId === tRecover.id)).toBe(
+      false,
+    );
+
+    // 3. Exhausted retries stay in diagnostics with retryable=false until expiresAtMs passes.
+    const tExhaust = await manager.warmSession({
+      sessionId: "sess-exhaust",
+      principalKey: "admin",
+      surface: "desktop",
+      mediaProfile: "video",
+      sdp: OFFER_SDP,
+    });
+    modeByTicket.set(tExhaust.id, "503-always");
+    await manager.invalidateTicket(tExhaust.id, "settings_changed");
+    await clock.advanceBy(60_000);
+    // Initial attempt (1) + maxRevokeRetries (2) = 3 total attempts, then stops.
+    expect(revokeAttempts.get(tExhaust.id)).toBe(3);
+    const exhaustedRecord = manager
+      .listUnconfirmedRevocations()
+      .find((r) => r.ticketId === tExhaust.id);
+    expect(exhaustedRecord).toMatchObject({
+      ticketId: tExhaust.id,
+      unsupportedByProvider: false,
+      retryable: false,
+      attempts: 3,
+      status: 503,
+    });
+
+    // Advance past expiresAtMs -> both t404 and tExhaust are pruned cleanly from diagnostics!
+    await clock.advanceBy(TTL_MS);
+    expect(manager.listUnconfirmedRevocations()).toEqual([]);
+    expect(manager.diagnostics().unconfirmedRevocationCount).toBe(0);
+
+    await manager.dispose();
+  });
+
+  test("supports simultaneous multi-device composite slots on one session without cross-eviction (Item #8)", async () => {
+    const clock = createFakeClock();
+    const { client, revoked } = createMockClient(clock);
+    const manager = new InstantConnectManager({
+      client,
+      now: clock.now,
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+    });
+
+    // 1. Desktop + Android + iPad + Watch ALL warm simultaneously on the SAME sessionId!
+    const desktop = await manager.warmSession({
+      sessionId: "sess-parent",
+      principalKey: "admin",
+      surface: "desktop",
+      mediaProfile: "video",
+      sdp: OFFER_SDP,
+      configFingerprint: "fp-desktop",
+    });
+    const android = await manager.warmSession({
+      sessionId: "sess-parent",
+      principalKey: "device:phone-1",
+      surface: "android",
+      mediaProfile: "video",
+      sdp: OFFER_SDP,
+      configFingerprint: "fp-android",
+    });
+    const ipad = await manager.warmSession({
+      sessionId: "sess-parent",
+      principalKey: "device:ipad-1",
+      surface: "ios",
+      mediaProfile: "video",
+      sdp: OFFER_SDP,
+      configFingerprint: "fp-ipad",
+    });
+    const watch = await manager.warmSession({
+      sessionId: "sess-parent",
+      principalKey: "device:phone-1",
+      surface: "watch",
+      mediaProfile: "audio",
+      sdp: OFFER_SDP,
+      configFingerprint: "fp-watch",
+    });
+
+    expect(manager.activeTicketCount).toBe(4);
+    expect(revoked).toEqual([]);
+    expect(manager.listSessionTickets("sess-parent").map((t) => t.ticketId)).toEqual([
+      desktop.id,
+      android.id,
+      ipad.id,
+      watch.id,
+    ]);
+
+    // 2. Re-warming Watch replaces ONLY Watch without evicting Desktop, Android, or iPad!
+    const watch2 = await manager.warmSession({
+      sessionId: "sess-parent",
+      principalKey: "device:phone-1",
+      surface: "watch",
+      mediaProfile: "audio",
+      sdp: OFFER_SDP,
+      configFingerprint: "fp-watch-2",
+    });
+    expect(manager.activeTicketCount).toBe(4);
+    expect(revoked).toEqual([watch.id]);
+    expect(manager.peekTicket(desktop.id)?.ticketId).toBe(desktop.id);
+    expect(manager.peekTicket(android.id)?.ticketId).toBe(android.id);
+    expect(manager.peekTicket(ipad.id)?.ticketId).toBe(ipad.id);
+    expect(manager.peekTicket(watch2.id)?.ticketId).toBe(watch2.id);
+
+    // 3. Revoking device:phone-1 invalidates ONLY Android & Watch; Desktop and iPad stay warm & consumable!
+    const phoneOutcomes = await manager.invalidatePrincipal("device:phone-1", "phone_auth_changed");
+    expect(phoneOutcomes.map((o) => o.ticketId).toSorted()).toEqual(
+      [android.id, watch2.id].toSorted(),
+    );
+    expect(manager.activeTicketCount).toBe(2);
+    expect(manager.peekTicket(android.id)).toBeNull();
+    expect(manager.peekTicket(watch2.id)).toBeNull();
+    expect(manager.peekTicket(desktop.id)?.ticketId).toBe(desktop.id);
+    expect(manager.peekTicket(ipad.id)?.ticketId).toBe(ipad.id);
+
+    // Consuming iPad atomically succeeds once and does NOT disturb Desktop!
+    const ipadConsume = manager.consumeTicket("sess-parent", {
+      ticketId: ipad.id,
+      principalKey: "device:ipad-1",
+      expectedSurface: "ios",
+      mediaProfile: "video",
+      expectedConfigFingerprint: "fp-ipad",
+    });
+    expect(ipadConsume.ok).toBe(true);
+    if (ipadConsume.ok) {
+      expect(ipadConsume.ticket.id).toBe(ipad.id);
+    }
+    expect(manager.peekTicket(desktop.id)?.ticketId).toBe(desktop.id);
+
+    // Re-warm phone + watch + ipad so all 4 are warm, then invalidateSession clears ALL 4!
+    await manager.warmSession({
+      sessionId: "sess-parent",
+      principalKey: "device:phone-1",
+      surface: "android",
+      mediaProfile: "video",
+      sdp: OFFER_SDP,
+    });
+    await manager.warmSession({
+      sessionId: "sess-parent",
+      principalKey: "device:ipad-1",
+      surface: "ios",
+      mediaProfile: "video",
+      sdp: OFFER_SDP,
+    });
+    await manager.warmSession({
+      sessionId: "sess-parent",
+      principalKey: "device:phone-1",
+      surface: "watch",
+      mediaProfile: "audio",
+      sdp: OFFER_SDP,
+    });
+    expect(manager.activeTicketCount).toBe(4);
+    expect(await manager.onSessionReset("sess-parent")).toBe(true);
+    expect(manager.activeTicketCount).toBe(0);
+    expect(manager.listSessionTickets("sess-parent")).toEqual([]);
+
+    // Per-session slot cap (maxSlotsPerSession: 8) evicts only the oldest slot when exceeded.
+    for (let i = 0; i < 9; i += 1) {
+      await manager.warmSession({
+        sessionId: "sess-cap",
+        principalKey: `device:dev-${i}`,
+        surface: "android",
+        mediaProfile: "audio",
+        sdp: OFFER_SDP,
+      });
+    }
+    expect(manager.listSessionTickets("sess-cap")).toHaveLength(8);
+    expect(
+      manager.peek("sess-cap", {
+        principalKey: "device:dev-0",
+        surface: "android",
+        mediaProfile: "audio",
+      }),
+    ).toBeNull();
+    expect(
+      manager.peek("sess-cap", {
+        principalKey: "device:dev-8",
+        surface: "android",
+        mediaProfile: "audio",
+      }),
+    ).not.toBeNull();
+
+    await manager.dispose();
+  });
 });
 
 describe("CallConnectLatencyStore", () => {

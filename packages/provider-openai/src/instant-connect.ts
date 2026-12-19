@@ -127,6 +127,8 @@ export type RefreshInstantConnectTicketResult =
 export interface RevokeInstantConnectTicketResult {
   ticketId: string;
   revoked: boolean;
+  confirmedAtProvider: boolean;
+  unsupportedByProvider: boolean;
   alreadyGone: boolean;
   status: number;
 }
@@ -332,7 +334,7 @@ function normalizeBaseUrl(baseUrl?: string): string {
 }
 
 function isRetryableHttpStatus(status: number): boolean {
-  return status === 408 || status === 429 || status >= 500;
+  return status === 408 || status === 429 || (status >= 500 && status !== 501);
 }
 
 function assertValidIdentifier(
@@ -642,24 +644,33 @@ export class OpenAiInstantConnectClient {
       return {
         ticketId: safeId,
         revoked: true,
+        confirmedAtProvider: true,
+        unsupportedByProvider: false,
         alreadyGone: false,
         status: response.status,
       };
     }
 
-    if (response.status === 404 || response.status === 410) {
+    if (response.status === 410) {
       return {
         ticketId: safeId,
         revoked: true,
+        confirmedAtProvider: true,
+        unsupportedByProvider: false,
         alreadyGone: true,
-        status: response.status,
+        status: 410,
       };
     }
 
-    if (response.status === 405 || response.status === 501) {
+    // Live OpenAI gpt-live-1.2 returns an empty HTTP 404 for DELETE /v1/live/connections/{id}
+    // while leaving the ticket refreshable and activatable. Never report 404/405/501 as
+    // confirmed provider revocation.
+    if (response.status === 404 || response.status === 405 || response.status === 501) {
       return {
         ticketId: safeId,
         revoked: false,
+        confirmedAtProvider: false,
+        unsupportedByProvider: true,
         alreadyGone: false,
         status: response.status,
       };

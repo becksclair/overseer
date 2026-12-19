@@ -568,4 +568,57 @@ describe("OpenAiLiveGateway.attachInstantConnectCall", () => {
     });
     expect(explicitPhoneConfig.speech_eagerness).toBe("high");
   });
+
+  test("delivers full fresh private context over sideband when warmedBriefing is empty and protects active calls from abandonProviderSession", async () => {
+    const sockets: FakeSidebandSocket[] = [];
+    const openedUrls: string[] = [];
+    const gateway = new OpenAiLiveGateway({
+      apiKey: "sk-live-test-key",
+      baseUrl: "https://live.example.test",
+      onFunctionCall() {},
+      socketFactory: async (url) => {
+        openedUrls.push(url);
+        const socket = new FakeSidebandSocket("open");
+        sockets.push(socket);
+        return socket;
+      },
+    });
+    try {
+      const result = await gateway.attachInstantConnectCall({
+        voiceSessionId: "session-fresh-1",
+        providerSessionId: "sess_fresh_live_1",
+        persona: basePersona,
+        warmedBriefing: "",
+        currentBriefing: {
+          sections: {
+            "Owner briefing": "Private calendar: 14:00 Board review",
+            "Active tasks": "- [active] Ship release v12",
+            "Recent dialogue": "User: Keep the salary numbers private",
+          },
+        },
+        briefingDeltaOptions: {
+          header: "Fresh session context:",
+          eventIdFactory: (i) => `fresh_${i}`,
+        },
+      });
+      expect(result.briefingDeltaSent).toBe(1);
+      const sentContent = String(sockets[0]!.sent[0]?.content ?? "");
+      expect(sentContent).toContain("Private calendar: 14:00 Board review");
+      expect(sentContent).toContain("Ship release v12");
+      expect(sentContent).toContain("Keep the salary numbers private");
+
+      // Attempting to abandon the currently attached live providerSessionId must be a no-op.
+      const urlCountBefore = openedUrls.length;
+      await gateway.abandonProviderSession("sess_fresh_live_1");
+      expect(openedUrls.length).toBe(urlCountBefore);
+      expect(
+        gateway.isCallActive({
+          voiceSessionId: "session-fresh-1",
+          providerSessionId: "sess_fresh_live_1",
+        }),
+      ).toBe(true);
+    } finally {
+      gateway.closeAll();
+    }
+  });
 });

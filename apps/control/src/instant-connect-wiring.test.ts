@@ -798,7 +798,8 @@ describe("Control daemon Instant Connect wiring", () => {
     });
     expect(badVideoWatch.status).toBe(400);
 
-    // Record a user turn and a task event so warm config includes tasks & recordCall=true.
+    // Record a user turn and a task event: warm config must keep store=true while omitting
+    // ALL private dialogue and task payloads (pushed fresh over sideband at activation instead).
     ledger.appendEvent("desktop-parity-1", desktop.epoch, {
       eventId: crypto.randomUUID(),
       source: "openai",
@@ -830,17 +831,10 @@ describe("Control daemon Instant Connect wiring", () => {
     const { ticketId: parityTicket } = (await warmParity.json()) as { ticketId: string };
     const createdSession = fakeClient.created.at(-1)?.session;
     expect(createdSession?.store).toBe(true);
-    expect(String(createdSession?.instructions)).toContain("Deploy v11 release");
+    expect(JSON.stringify(createdSession)).not.toContain("Deploy v11 release");
+    expect(JSON.stringify(createdSession)).not.toContain("Deploy the release");
 
-    // 4. New text chat message advances newestSequence -> activate falls back AND abandons providerSessionId!
-    ledger.appendEvent("desktop-parity-1", desktop.epoch, {
-      eventId: crypto.randomUUID(),
-      source: "openai",
-      ingestionPolicy: "eligible",
-      type: "UserTurnFinal",
-      payload: { turnId: "turn-2", text: "Wait, cancel the deploy" },
-    });
-
+    // 4. Verified-owner post-verification config_mismatch (videoEnabled changed) falls back AND abandons providerSessionId.
     const driftedActivate = await fetch(
       `http://127.0.0.1:${runtime.port}/v1/openai/connections/activate`,
       {
@@ -856,6 +850,7 @@ describe("Control daemon Instant Connect wiring", () => {
           ticketId: parityTicket,
           providerSessionId: "sess_drifted_1",
           surface: "desktop",
+          videoEnabled: true,
         }),
       },
     );
@@ -958,7 +953,7 @@ describe("Control daemon Instant Connect wiring", () => {
     });
     expect(fakeClient.revoked).toContain("conn_replaced_unreachable_1");
 
-    // 8. voiceCallId mismatch on activate falls back cleanly and abandons providerSessionId.
+    // 8. voiceCallId mismatch on activate falls back cleanly WITHOUT abandoning unverified providerSessionId.
     const phoneCallA = "22222222-2222-4222-8222-222222222222";
     const phoneCallB = "33333333-3333-4333-8333-333333333333";
     const phone = await connectSession(runtime.port!, {
@@ -999,7 +994,7 @@ describe("Control daemon Instant Connect wiring", () => {
     expect(((await mismatchCallIdRes.json()) as { fallbackReason: string }).fallbackReason).toBe(
       "config_mismatch",
     );
-    expect(abandonedProviderSessions).toContain("sess_callid_mismatch");
+    expect(abandonedProviderSessions).not.toContain("sess_callid_mismatch");
   });
 
   test("scopes call-latency telemetry routes by principal and surface (P2 #15)", async () => {
@@ -1073,5 +1068,511 @@ describe("Control daemon Instant Connect wiring", () => {
     );
     expect(getFromAdmin.status).toBe(200);
     expect(((await getFromAdmin.json()) as { sampleCount: number }).sampleCount).toBe(1);
+  });
+
+  test("keeps ZERO private briefing/dialogue/tasks in pre-warmed tickets, pushes fresh private context only after authenticated activate, and reports honest 404 revocations (Item #2)", async () => {
+    const ledger = new Ledger(":memory:");
+    const baseFake = fakeInstantConnectClient();
+    const client404: InstantConnectClientLike = {
+      ...baseFake.client,
+      async revokeTicket(ticketId) {
+        baseFake.revoked.push(ticketId);
+        return {
+          ticketId,
+          revoked: false,
+          confirmedAtProvider: false,
+          unsupportedByProvider: true,
+          alreadyGone: false,
+          status: 404,
+        };
+      },
+    };
+    const instantConnect = new InstantConnectManager({ client: client404 });
+    const attachInputs: Array<{
+      providerSessionId: string;
+      warmedBriefing?: unknown;
+      currentBriefing?: unknown;
+    }> = [];
+
+    const runtime = await createOperatorRuntime({
+      port: 0,
+      ledger,
+      operators: fakeOperators(),
+      instantConnect,
+      liveContextFixture: {
+        personalReferenceText: "SECRET_PERSONAL_NOTE: Private medical appointment Tuesday 15:00",
+        learnedProcedures: [],
+        hindsightStartupMemories: [
+          {
+            text: "SECRET_MEMORY_FACT: Bex prefers oat cortados at Café Sol",
+            domain: "private:kate",
+          },
+        ],
+        hindsightRecallEntries: [],
+        calendarEvents: [],
+        t3Threads: [],
+        reminders: [],
+        seededEpisodes: [],
+      },
+      authenticate: (request) =>
+        request.headers.get("authorization") === "Bearer admin" ? { kind: "admin" } : false,
+      openAiRealtime: {
+        createCall: async () => ({ answerSdp: "v=0\r\n", providerSessionId: "sess_direct" }),
+        attachInstantConnectCall: async (input) => {
+          attachInputs.push({
+            providerSessionId: input.providerSessionId,
+            warmedBriefing: input.warmedBriefing,
+            currentBriefing: input.currentBriefing,
+          });
+          return {
+            providerSessionId: input.providerSessionId,
+            sidebandUrl: `wss://api.openai.com/v1/live/sessions/${input.providerSessionId}/attach`,
+            briefingDeltaSent: 1,
+            briefingDeltaTruncated: false,
+          };
+        },
+        closeCall() {},
+        closeAll() {},
+        waitUntilConnected: async () => {},
+        sendFunctionOutput: async () => {},
+      },
+    });
+    closers.push(() => runtime.close());
+
+    const desktop = await connectSession(runtime.port!, {
+      token: "admin",
+      sessionId: "desktop-private-1",
+      owner: "desktop",
+      clientId: "desktop-main",
+    });
+
+    // Seed private dialogue and private task before warming.
+    ledger.appendEvent("desktop-private-1", desktop.epoch, {
+      eventId: crypto.randomUUID(),
+      source: "openai",
+      ingestionPolicy: "eligible",
+      type: "UserTurnFinal",
+      payload: { turnId: "t-priv-1", text: "SECRET_DIALOGUE: Wire $42k to escrow tomorrow" },
+    });
+    ledger.appendEvent("desktop-private-1", desktop.epoch, {
+      eventId: crypto.randomUUID(),
+      source: "operator",
+      ingestionPolicy: "eligible",
+      taskId: "task-priv-1",
+      type: "TaskAccepted",
+      payload: { title: "SECRET_TASK_TITLE: Prepare tax filing packet" },
+    });
+    ledger.appendEvent("desktop-private-1", desktop.epoch, {
+      eventId: crypto.randomUUID(),
+      source: "operator",
+      ingestionPolicy: "eligible",
+      taskId: "task-priv-1",
+      type: "TaskCompleted",
+      payload: { summary: "SECRET_TASK_SUMMARY: CPA PDF ready for review" },
+    });
+
+    // 1. Pre-warm ticket: payload sent to OpenAI POST /v1/live/connections MUST contain ZERO private context!
+    const warmRes = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/connections`, {
+      method: "POST",
+      headers: { Authorization: "Bearer admin", "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sessionId: "desktop-private-1",
+        sdp: "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n",
+        dcid: 4,
+        surface: "desktop",
+        videoEnabled: true,
+      }),
+    });
+    expect(warmRes.status).toBe(201);
+    const { ticketId } = (await warmRes.json()) as { ticketId: string };
+    const serializedWarmPayload = JSON.stringify(baseFake.created.at(-1)?.session ?? {});
+    expect(serializedWarmPayload).not.toContain("SECRET_PERSONAL_NOTE");
+    expect(serializedWarmPayload).not.toContain("SECRET_MEMORY_FACT");
+    expect(serializedWarmPayload).not.toContain("SECRET_DIALOGUE");
+    expect(serializedWarmPayload).not.toContain("SECRET_TASK_TITLE");
+    expect(serializedWarmPayload).not.toContain("SECRET_TASK_SUMMARY");
+
+    // 2. Add another dialogue turn AFTER warmup; activate must still succeed and push ALL fresh private context!
+    ledger.appendEvent("desktop-private-1", desktop.epoch, {
+      eventId: crypto.randomUUID(),
+      source: "openai",
+      ingestionPolicy: "eligible",
+      type: "UserTurnFinal",
+      payload: { turnId: "t-priv-2", text: "SECRET_DIALOGUE_LATER: Also check passport renewal" },
+    });
+
+    const activateRes = await fetch(
+      `http://127.0.0.1:${runtime.port}/v1/openai/connections/activate`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer admin",
+          "x-client-id": "desktop-main",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          sessionId: "desktop-private-1",
+          connectionEpoch: desktop.epoch,
+          ticketId,
+          providerSessionId: "sess_private_live_1",
+          surface: "desktop",
+        }),
+      },
+    );
+    expect(activateRes.status).toBe(200);
+    const activated = (await activateRes.json()) as { ok: boolean; briefingDeltaSent: number };
+    expect(activated.ok).toBe(true);
+    expect(activated.briefingDeltaSent).toBe(1);
+    expect(attachInputs).toHaveLength(1);
+    expect(attachInputs[0]?.warmedBriefing).toBe("");
+    const deliveredContext = JSON.stringify(attachInputs[0]?.currentBriefing ?? {});
+    expect(deliveredContext).toContain("SECRET_PERSONAL_NOTE");
+    expect(deliveredContext).toContain("SECRET_MEMORY_FACT");
+    expect(deliveredContext).toContain("SECRET_DIALOGUE");
+    expect(deliveredContext).toContain("SECRET_DIALOGUE_LATER");
+    expect(deliveredContext).toContain("SECRET_TASK_TITLE");
+    expect(deliveredContext).toContain("SECRET_TASK_SUMMARY");
+
+    // 3. Honest 404 revocation on a separate session: DELETE returns HTTP 200 with
+    // invalidatedLocally=true, revokedAtProvider=false, unsupportedByProvider=true, revoked=false!
+    await connectSession(runtime.port!, {
+      token: "admin",
+      sessionId: "desktop-404-rev",
+      owner: "desktop",
+      clientId: "desktop-404",
+    });
+    const warm404 = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/connections`, {
+      method: "POST",
+      headers: { Authorization: "Bearer admin", "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sessionId: "desktop-404-rev",
+        sdp: "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n",
+        surface: "desktop",
+      }),
+    });
+    expect(warm404.status).toBe(201);
+    const { ticketId: ticket404 } = (await warm404.json()) as { ticketId: string };
+    const del404 = await fetch(
+      `http://127.0.0.1:${runtime.port}/v1/openai/connections/${ticket404}`,
+      {
+        method: "DELETE",
+        headers: { Authorization: "Bearer admin" },
+      },
+    );
+    expect(del404.status).toBe(200);
+    expect(await del404.json()).toEqual({
+      ticketId: ticket404,
+      revoked: false,
+      invalidatedLocally: true,
+      revokedAtProvider: false,
+      unsupportedByProvider: true,
+      alreadyGone: false,
+      status: 404,
+    });
+    expect(instantConnect.peekTicket(ticket404)).toBeNull();
+    expect(instantConnect.listUnconfirmedRevocations()).toMatchObject([
+      {
+        ticketId: ticket404,
+        sessionId: "desktop-404-rev",
+        unsupportedByProvider: true,
+        retryable: false,
+        status: 404,
+      },
+    ]);
+  });
+
+  test("never calls abandonProviderSession for foreign or unknown ticketId during activate (Item #2)", async () => {
+    const ledger = new Ledger(":memory:");
+    const fakeClient = fakeInstantConnectClient();
+    const instantConnect = new InstantConnectManager({ client: fakeClient.client });
+    const abandonedProviderSessions: string[] = [];
+
+    const runtime = await createOperatorRuntime({
+      port: 0,
+      ledger,
+      operators: fakeOperators(),
+      instantConnect,
+      authenticate: (request) => {
+        const auth = request.headers.get("authorization");
+        if (auth === "Bearer admin") return { kind: "admin" };
+        if (auth === "Bearer phone-a") return { kind: "device", deviceId: "phone-a" };
+        if (auth === "Bearer phone-b") return { kind: "device", deviceId: "phone-b" };
+        return false;
+      },
+      openAiRealtime: {
+        abandonProviderSession: async (providerSessionId) => {
+          abandonedProviderSessions.push(providerSessionId);
+        },
+        createCall: async () => ({ answerSdp: "v=0\r\n", providerSessionId: "sess_1" }),
+        attachInstantConnectCall: async (input) => ({
+          providerSessionId: input.providerSessionId,
+          sidebandUrl: `wss://api.openai.com/v1/live/sessions/${input.providerSessionId}/attach`,
+          briefingDeltaSent: 0,
+          briefingDeltaTruncated: false,
+        }),
+        closeCall() {},
+        closeAll() {},
+        waitUntilConnected: async () => {},
+        sendFunctionOutput: async () => {},
+      },
+    });
+    closers.push(() => runtime.close());
+
+    const desktop = await connectSession(runtime.port!, {
+      token: "admin",
+      sessionId: "desktop-guard-1",
+      owner: "desktop",
+      clientId: "desktop-main",
+    });
+    const phoneA = await connectSession(runtime.port!, {
+      token: "phone-a",
+      sessionId: "phone-a-guard",
+      owner: "android",
+    });
+    const phoneB = await connectSession(runtime.port!, {
+      token: "phone-b",
+      sessionId: "phone-b-guard",
+      owner: "android",
+    });
+
+    // Warm Desktop ticket on desktop-guard-1 and phone-a ticket on phone-a-guard.
+    const warmDesktop = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/connections`, {
+      method: "POST",
+      headers: { Authorization: "Bearer admin", "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sessionId: "desktop-guard-1",
+        sdp: "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n",
+        surface: "desktop",
+      }),
+    });
+    const { ticketId: desktopTicket } = (await warmDesktop.json()) as { ticketId: string };
+
+    const warmPhoneA = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/connections`, {
+      method: "POST",
+      headers: { Authorization: "Bearer phone-a", "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sessionId: "phone-a-guard",
+        sdp: "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n",
+        surface: "android",
+      }),
+    });
+    const { ticketId: phoneATicket } = (await warmPhoneA.json()) as { ticketId: string };
+
+    // 1. Foreign ticketId (phone-b supplies phone-a's ticketId + arbitrary victim providerSessionId) -> 403, ZERO abandon calls!
+    const foreignRes = await fetch(
+      `http://127.0.0.1:${runtime.port}/v1/openai/connections/activate`,
+      {
+        method: "POST",
+        headers: { Authorization: "Bearer phone-b", "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sessionId: "phone-b-guard",
+          connectionEpoch: phoneB.epoch,
+          ticketId: phoneATicket,
+          providerSessionId: "sess_victim_live_foreign",
+          surface: "android",
+        }),
+      },
+    );
+    expect(foreignRes.status).toBe(403);
+    expect(abandonedProviderSessions).toEqual([]);
+    // phone-a's ticket must remain warm and untouched!
+    expect(instantConnect.peekTicket(phoneATicket)?.ticketId).toBe(phoneATicket);
+
+    // 2. Admin passing a foreign session's ticketId -> 403, ZERO abandon calls!
+    const crossSessionRes = await fetch(
+      `http://127.0.0.1:${runtime.port}/v1/openai/connections/activate`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer admin",
+          "x-client-id": "desktop-main",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          sessionId: "desktop-guard-1",
+          connectionEpoch: desktop.epoch,
+          ticketId: phoneATicket,
+          providerSessionId: "sess_victim_live_cross",
+          surface: "desktop",
+        }),
+      },
+    );
+    expect(crossSessionRes.status).toBe(403);
+    expect(abandonedProviderSessions).toEqual([]);
+
+    // 3. Unknown ticketId + arbitrary victim providerSessionId -> fallback, ZERO abandon calls!
+    const unknownRes = await fetch(
+      `http://127.0.0.1:${runtime.port}/v1/openai/connections/activate`,
+      {
+        method: "POST",
+        headers: { Authorization: "Bearer phone-a", "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sessionId: "phone-a-guard",
+          connectionEpoch: phoneA.epoch,
+          ticketId: "conn_ticket_fabricated_999",
+          providerSessionId: "sess_victim_live_unknown",
+          surface: "android",
+        }),
+      },
+    );
+    expect(unknownRes.status).toBe(200);
+    expect(((await unknownRes.json()) as { ok: boolean }).ok).toBe(false);
+    expect(abandonedProviderSessions).toEqual([]);
+    // Both real warm tickets are still intact!
+    expect(instantConnect.peekTicket(desktopTicket)?.ticketId).toBe(desktopTicket);
+    expect(instantConnect.peekTicket(phoneATicket)?.ticketId).toBe(phoneATicket);
+  });
+
+  test("keeps Desktop, Android, iPad, and Watch simultaneously warm on one session and scopes device revocation vs session invalidation (Item #8)", async () => {
+    const ledger = new Ledger(":memory:");
+    const fakeClient = fakeInstantConnectClient();
+    const instantConnect = new InstantConnectManager({ client: fakeClient.client });
+
+    const runtime = await createOperatorRuntime({
+      port: 0,
+      ledger,
+      operators: fakeOperators(),
+      instantConnect,
+      revokeInstantConnectTicket: (ticketId) => fakeClient.client.revokeTicket(ticketId),
+      revokeAndroidDevice: (deviceId) => ({ deviceId, revoked: true }),
+      authenticate: (request) => {
+        const auth = request.headers.get("authorization");
+        if (auth === "Bearer admin") return { kind: "admin" };
+        if (auth === "Bearer phone-1") return { kind: "device", deviceId: "phone-1" };
+        return false;
+      },
+      openAiRealtime: {
+        createCall: async () => ({ answerSdp: "v=0\r\n", providerSessionId: "sess_1" }),
+        attachInstantConnectCall: async (input) => ({
+          providerSessionId: input.providerSessionId,
+          sidebandUrl: `wss://api.openai.com/v1/live/sessions/${input.providerSessionId}/attach`,
+          briefingDeltaSent: 0,
+          briefingDeltaTruncated: false,
+        }),
+        closeCall() {},
+        closeAll() {},
+        waitUntilConnected: async () => {},
+        sendFunctionOutput: async () => {},
+      },
+    });
+    closers.push(() => runtime.close());
+
+    // Create a session accessible to phone-1 (and admin for Desktop/iPad surfaces).
+    await connectSession(runtime.port!, {
+      token: "phone-1",
+      sessionId: "shared-parent-1",
+      owner: "android",
+    });
+
+    // 1. Warm Desktop (admin, desktop, video), Android (device:phone-1, android, video),
+    // iPad (admin, ios, video), and Watch (device:phone-1, watch, audio) on the SAME sessionId!
+    const warmDesktop = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/connections`, {
+      method: "POST",
+      headers: { Authorization: "Bearer admin", "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sessionId: "shared-parent-1",
+        sdp: "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n",
+        surface: "desktop",
+        videoEnabled: true,
+      }),
+    });
+    expect(warmDesktop.status).toBe(201);
+    const { ticketId: desktopTicket } = (await warmDesktop.json()) as { ticketId: string };
+
+    const warmAndroid = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/connections`, {
+      method: "POST",
+      headers: { Authorization: "Bearer phone-1", "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sessionId: "shared-parent-1",
+        sdp: "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n",
+        surface: "android",
+        videoEnabled: true,
+      }),
+    });
+    expect(warmAndroid.status).toBe(201);
+    const { ticketId: androidTicket } = (await warmAndroid.json()) as { ticketId: string };
+
+    const warmIpad = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/connections`, {
+      method: "POST",
+      headers: { Authorization: "Bearer admin", "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sessionId: "shared-parent-1",
+        sdp: "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n",
+        surface: "ios",
+        videoEnabled: true,
+      }),
+    });
+    expect(warmIpad.status).toBe(201);
+    const { ticketId: ipadTicket } = (await warmIpad.json()) as { ticketId: string };
+
+    const warmWatch = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/connections`, {
+      method: "POST",
+      headers: { Authorization: "Bearer phone-1", "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sessionId: "shared-parent-1",
+        sdp: "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n",
+        surface: "watch",
+        audioOnly: true,
+      }),
+    });
+    expect(warmWatch.status).toBe(201);
+    const { ticketId: watchTicket } = (await warmWatch.json()) as { ticketId: string };
+
+    expect(instantConnect.listSessionTickets("shared-parent-1")).toHaveLength(4);
+    expect(fakeClient.revoked).toEqual([]);
+
+    // 2. Re-warming Watch replaces ONLY Watch and does NOT evict Desktop, Android, or iPad!
+    const rewarmWatch = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/connections`, {
+      method: "POST",
+      headers: { Authorization: "Bearer phone-1", "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sessionId: "shared-parent-1",
+        sdp: "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n",
+        surface: "watch",
+        audioOnly: true,
+      }),
+    });
+    expect(rewarmWatch.status).toBe(201);
+    const { ticketId: watchTicket2 } = (await rewarmWatch.json()) as { ticketId: string };
+    expect(fakeClient.revoked).toEqual([watchTicket]);
+    expect(instantConnect.listSessionTickets("shared-parent-1")).toHaveLength(4);
+    expect(instantConnect.peekTicket(desktopTicket)?.ticketId).toBe(desktopTicket);
+    expect(instantConnect.peekTicket(androidTicket)?.ticketId).toBe(androidTicket);
+    expect(instantConnect.peekTicket(ipadTicket)?.ticketId).toBe(ipadTicket);
+    expect(instantConnect.peekTicket(watchTicket2)?.ticketId).toBe(watchTicket2);
+
+    // 3. Revoking phone-1 invalidates ONLY Android & Watch while Desktop and iPad stay warm and activatable!
+    const revokePhoneRes = await fetch(
+      `http://127.0.0.1:${runtime.port}/v1/android/devices/phone-1`,
+      {
+        method: "DELETE",
+        headers: { Authorization: "Bearer admin" },
+      },
+    );
+    expect(revokePhoneRes.status).toBe(200);
+    expect(fakeClient.revoked).toContain(androidTicket);
+    expect(fakeClient.revoked).toContain(watchTicket2);
+    expect(fakeClient.revoked).not.toContain(desktopTicket);
+    expect(fakeClient.revoked).not.toContain(ipadTicket);
+    expect(instantConnect.peekTicket(androidTicket)).toBeNull();
+    expect(instantConnect.peekTicket(watchTicket2)).toBeNull();
+    expect(instantConnect.peekTicket(desktopTicket)?.ticketId).toBe(desktopTicket);
+    expect(instantConnect.peekTicket(ipadTicket)?.ticketId).toBe(ipadTicket);
+
+    // 4. Settings change invalidates ALL remaining warm tickets on the session (Desktop + iPad)!
+    const defaults = ledger.defaultSettings();
+    const patchRes = await fetch(`http://127.0.0.1:${runtime.port}/v1/settings/defaults`, {
+      method: "PATCH",
+      headers: { Authorization: "Bearer admin", "Content-Type": "application/json" },
+      body: JSON.stringify({
+        expectedRevision: defaults.revision,
+        settings: defaults.settings,
+      }),
+    });
+    expect(patchRes.status).toBe(200);
+    await Bun.sleep(20);
+    expect(fakeClient.revoked).toContain(desktopTicket);
+    expect(fakeClient.revoked).toContain(ipadTicket);
+    expect(instantConnect.listSessionTickets("shared-parent-1")).toEqual([]);
   });
 });

@@ -1410,6 +1410,10 @@ export class OpenAiLiveGateway {
   async abandonProviderSession(providerSessionId: string): Promise<void> {
     const safeId = providerSessionId.trim();
     if (!safeId || !idPattern.test(safeId)) return;
+    if (this.creatingProviderSessions.has(safeId)) return;
+    for (const active of this.calls.values()) {
+      if (!active.closed && active.providerSessionId === safeId) return;
+    }
     await this.closeProviderSession(safeId);
   }
 

@@ -452,7 +452,11 @@ export type OpenAiRevokeConnectionRequest = {
 export type OpenAiRevokeConnectionResponse = {
   ticketId: string;
   revoked: boolean;
+  invalidatedLocally?: boolean;
+  revokedAtProvider?: boolean;
+  unsupportedByProvider?: boolean;
   alreadyGone?: boolean;
+  status?: number;
 };
 
 export type OpenAiActivateConnectionRequest = {
@@ -4196,7 +4200,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             ticketId,
             principal: authenticated,
           });
-          if (!result.revoked && result.alreadyGone) {
+          if (!result.invalidatedLocally && !result.revoked && result.alreadyGone) {
             return json(result, 404);
           }
           return json(result, 200);

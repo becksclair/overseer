@@ -194,8 +194,8 @@ describe("OpenAiInstantConnectClient", () => {
     expect(replaced.ticket.expiresAtSeconds).toBe(1_797_723_583);
   });
 
-  test("revokes a ticket via DELETE and treats 404/410 as idempotently gone", async () => {
-    const statuses = [204, 404, 503];
+  test("revokes a ticket via DELETE with honest provider confirmation (200/204/410 vs 404/405/501 vs 503)", async () => {
+    const statuses = [200, 204, 410, 404, 503, 429, 401];
     let index = 0;
     const client = new OpenAiInstantConnectClient({
       apiKey: "sk-test-secret-1234567890",
@@ -210,13 +210,34 @@ describe("OpenAiInstantConnectClient", () => {
     expect(await client.revokeTicket("ticket_abc")).toEqual({
       ticketId: "ticket_abc",
       revoked: true,
+      confirmedAtProvider: true,
+      unsupportedByProvider: false,
+      alreadyGone: false,
+      status: 200,
+    });
+    expect(await client.revokeTicket("ticket_abc")).toEqual({
+      ticketId: "ticket_abc",
+      revoked: true,
+      confirmedAtProvider: true,
+      unsupportedByProvider: false,
       alreadyGone: false,
       status: 204,
     });
     expect(await client.revokeTicket("ticket_abc")).toEqual({
       ticketId: "ticket_abc",
       revoked: true,
+      confirmedAtProvider: true,
+      unsupportedByProvider: false,
       alreadyGone: true,
+      status: 410,
+    });
+    // Live OpenAI returns empty 404 while leaving tickets live; NEVER treat 404 as confirmed.
+    expect(await client.revokeTicket("ticket_abc")).toEqual({
+      ticketId: "ticket_abc",
+      revoked: false,
+      confirmedAtProvider: false,
+      unsupportedByProvider: true,
+      alreadyGone: false,
       status: 404,
     });
 
@@ -224,6 +245,16 @@ describe("OpenAiInstantConnectClient", () => {
       code: "http_error",
       status: 503,
       retryable: true,
+    });
+    await expect(client.revokeTicket("ticket_abc")).rejects.toMatchObject({
+      code: "http_error",
+      status: 429,
+      retryable: true,
+    });
+    await expect(client.revokeTicket("ticket_abc")).rejects.toMatchObject({
+      code: "http_error",
+      status: 401,
+      retryable: false,
     });
   });
 
@@ -517,23 +548,35 @@ describe("OpenAiInstantConnectClient", () => {
     expect(surrogateSafe.events.map((e) => e.content).join("")).toBe(emojiWall);
   });
 
-  test("revokeTicket handles HTTP 405 and 501 cleanly without throwing http_error", async () => {
-    const statuses = [405, 501];
+  test("revokeTicket handles HTTP 404, 405, and 501 as unsupportedByProvider without throwing", async () => {
+    const statuses = [404, 405, 501];
     let index = 0;
     const client = new OpenAiInstantConnectClient({
       apiKey: "sk-test-secret-1234567890",
       fetch: async () => new Response(null, { status: statuses[index++]! }),
     });
 
+    expect(await client.revokeTicket("ticket_404")).toEqual({
+      ticketId: "ticket_404",
+      revoked: false,
+      confirmedAtProvider: false,
+      unsupportedByProvider: true,
+      alreadyGone: false,
+      status: 404,
+    });
     expect(await client.revokeTicket("ticket_405")).toEqual({
       ticketId: "ticket_405",
       revoked: false,
+      confirmedAtProvider: false,
+      unsupportedByProvider: true,
       alreadyGone: false,
       status: 405,
     });
     expect(await client.revokeTicket("ticket_501")).toEqual({
       ticketId: "ticket_501",
       revoked: false,
+      confirmedAtProvider: false,
+      unsupportedByProvider: true,
       alreadyGone: false,
       status: 501,
     });
