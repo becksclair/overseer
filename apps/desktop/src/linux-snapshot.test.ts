@@ -1210,6 +1210,8 @@ describe("readLinuxSelectedText", () => {
 
   test("prefix-matches sub-bundle denied and messaging identities consistently across listing, capture, region, and selection", async () => {
     for (const [appId, wmClass, policy, allowMessaging, expectedReason] of [
+      ["com.onepassword.OnePassword", "com.onepassword.OnePassword", undefined, true, "denied_app"],
+      ["1password_1password", "1password_1password", undefined, true, "denied_app"],
       ["com.bitwarden.Bitwarden", "Bitwarden", undefined, true, "denied_app"],
       ["com.1password.1password.helper", "1PasswordHelper", undefined, true, "denied_app"],
       [
@@ -1220,6 +1222,27 @@ describe("readLinuxSelectedText", () => {
         "denied_app",
       ],
       ["org.signal.Signal.beta", "SignalBeta", undefined, false, "denied_messaging"],
+      [
+        "firefox_firefox",
+        "firefox_firefox",
+        { deniedDomains: ["bank.example"] },
+        true,
+        "unverified_browser_origin",
+      ],
+      [
+        "chromium_chromium",
+        "chromium_chromium",
+        { deniedDomains: ["bank.example"] },
+        true,
+        "unverified_browser_origin",
+      ],
+      [
+        "brave_brave",
+        "brave_brave",
+        { deniedDomains: ["bank.example"] },
+        true,
+        "unverified_browser_origin",
+      ],
     ] as const) {
       const dir = await makeTempDir("overseer-sky-prefix-deny-");
       const row = linuxWindow({

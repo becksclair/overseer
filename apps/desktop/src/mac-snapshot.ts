@@ -54,6 +54,8 @@ export interface MacSnapshotEligibilityInput {
 
 export const DEFAULT_DENIED_BUNDLES = new Set([
   "com.1password.1password",
+  "com.onepassword",
+  "com.onepassword.onepassword",
   "com.agilebits.onepassword7",
   "com.agilebits.onepassword-osx",
   "com.apple.keychainaccess",
@@ -62,13 +64,19 @@ export const DEFAULT_DENIED_BUNDLES = new Set([
   "com.apple.securityagent",
   "com.apple.usernotificationcenter",
   "1password",
+  "1password-beta",
+  "onepassword",
   "bitwarden",
   "org.keepassxc.keepassxc",
   "keepassxc",
   "org.kde.kwalletmanager",
   "kwalletmanager",
   "org.gnome.seahorse.application",
+  "org.gnome.seahorse",
   "seahorse",
+  "org.gnome.world.secrets",
+  "me.proton.pass",
+  "proton-pass",
 ]);
 
 export const MESSAGING_BUNDLES = new Set([
@@ -99,6 +107,7 @@ export const BROWSER_BUNDLES = new Set([
   "brave-browser",
   "brave-browser-beta",
   "brave-browser-nightly",
+  "brave_brave",
   "google-chrome",
   "google-chrome-beta",
   "google-chrome-unstable",
@@ -109,7 +118,13 @@ export const BROWSER_BUNDLES = new Set([
   "firefox-esr",
   "firefox-developer-edition",
   "firefox-nightly",
+  "vivaldi",
   "vivaldi-stable",
+  "opera",
+  "librewolf",
+  "io.gitlab.librewolf-community",
+  "org.gnome.epiphany",
+  "epiphany",
   "microsoft-edge",
   "zen",
   "zen-browser",
@@ -190,7 +205,13 @@ export function matchesBundleOrSubBundle(
   excluded: ReadonlySet<string>,
 ): boolean {
   for (const prefix of excluded) {
-    if (bundleLower === prefix || bundleLower.startsWith(`${prefix}.`)) return true;
+    if (
+      bundleLower === prefix ||
+      bundleLower.startsWith(`${prefix}.`) ||
+      bundleLower.startsWith(`${prefix}_`)
+    ) {
+      return true;
+    }
   }
   return false;
 }

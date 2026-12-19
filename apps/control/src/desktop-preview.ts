@@ -23,7 +23,7 @@ function matchesBundlePrefix(appId: string, prefixes: ReadonlySet<string>): bool
   const lower = appId.toLowerCase();
   if (prefixes.has(lower)) return true;
   for (const prefix of prefixes) {
-    if (lower.startsWith(`${prefix}.`)) return true;
+    if (lower.startsWith(`${prefix}.`) || lower.startsWith(`${prefix}_`)) return true;
   }
   return false;
 }
@@ -35,18 +35,26 @@ export function isOverseerApp(appId: string): boolean {
 /** Password managers. Their windows are only ever read when the request calls for it. */
 export const SECRET_APPS: ReadonlySet<string> = new Set([
   "com.1password.1password",
+  "com.onepassword",
+  "com.onepassword.onepassword",
   "com.apple.Passwords",
   "com.apple.keychainaccess",
   "com.bitwarden",
   "com.bitwarden.desktop",
   "1password",
+  "1password-beta",
+  "onepassword",
   "bitwarden",
   "org.keepassxc.keepassxc",
   "keepassxc",
   "org.kde.kwalletmanager",
   "kwalletmanager",
   "org.gnome.seahorse.application",
+  "org.gnome.seahorse",
   "seahorse",
+  "org.gnome.world.secrets",
+  "me.proton.pass",
+  "proton-pass",
 ]);
 const SECRET_APPS_LOWER: ReadonlySet<string> = new Set(
   [...SECRET_APPS].map((entry) => entry.toLowerCase()),

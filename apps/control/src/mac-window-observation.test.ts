@@ -236,6 +236,8 @@ test.each(["title", "permission"] as const)(
 
 const refusalCases: [string, { bundleId?: string; env?: NodeJS.ProcessEnv }][] = [
   ["1Password", { bundleId: "com.1password.1password" }],
+  ["1Password Wayland", { bundleId: "com.onepassword.OnePassword" }],
+  ["1Password Snap", { bundleId: "1password_1password" }],
   ["Bitwarden (normalized)", { bundleId: "com.bitwarden" }],
   ["Bitwarden", { bundleId: "com.bitwarden.desktop" }],
   ["KeePassXC", { bundleId: "org.keepassxc.keepassxc" }],
@@ -246,6 +248,10 @@ const refusalCases: [string, { bundleId?: string; env?: NodeJS.ProcessEnv }][] =
   [
     "a browser when domains are denied",
     { bundleId: "brave-browser", env: { OVERSEER_SNAPSHOT_DENIED_DOMAINS: "example.test" } },
+  ],
+  [
+    "Ubuntu Snap Firefox when domains are denied",
+    { bundleId: "firefox_firefox", env: { OVERSEER_SNAPSHOT_DENIED_DOMAINS: "example.test" } },
   ],
   [
     "Chromium Flatpak when domains are denied",

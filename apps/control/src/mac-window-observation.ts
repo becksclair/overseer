@@ -105,6 +105,8 @@ export function macWindowObservation(
 const LINUX_OWN_APPS = new Set(["com.heliasar.overseer", "overseer-desktop", "overseer"]);
 const LINUX_DENIED_BUNDLES = new Set([
   "com.1password.1password",
+  "com.onepassword",
+  "com.onepassword.onepassword",
   "com.agilebits.onepassword7",
   "com.agilebits.onepassword-osx",
   "com.apple.keychainaccess",
@@ -113,13 +115,19 @@ const LINUX_DENIED_BUNDLES = new Set([
   "com.apple.securityagent",
   "com.apple.usernotificationcenter",
   "1password",
+  "1password-beta",
+  "onepassword",
   "bitwarden",
   "org.keepassxc.keepassxc",
   "keepassxc",
   "org.kde.kwalletmanager",
   "kwalletmanager",
   "org.gnome.seahorse.application",
+  "org.gnome.seahorse",
   "seahorse",
+  "org.gnome.world.secrets",
+  "me.proton.pass",
+  "proton-pass",
 ]);
 const LINUX_MESSAGING_BUNDLES = new Set([
   "com.apple.mobilesms",
@@ -148,6 +156,7 @@ const LINUX_BROWSER_BUNDLES = new Set([
   "brave-browser",
   "brave-browser-beta",
   "brave-browser-nightly",
+  "brave_brave",
   "google-chrome",
   "google-chrome-beta",
   "google-chrome-unstable",
@@ -158,7 +167,13 @@ const LINUX_BROWSER_BUNDLES = new Set([
   "firefox-esr",
   "firefox-developer-edition",
   "firefox-nightly",
+  "vivaldi",
   "vivaldi-stable",
+  "opera",
+  "librewolf",
+  "io.gitlab.librewolf-community",
+  "org.gnome.epiphany",
+  "epiphany",
   "microsoft-edge",
   "zen",
   "zen-browser",
@@ -215,7 +230,13 @@ function parsePolicyCsv(raw: string | undefined): string[] {
 
 function matchesBundle(bundleLower: string, set: ReadonlySet<string>): boolean {
   for (const prefix of set) {
-    if (bundleLower === prefix || bundleLower.startsWith(`${prefix}.`)) return true;
+    if (
+      bundleLower === prefix ||
+      bundleLower.startsWith(`${prefix}.`) ||
+      bundleLower.startsWith(`${prefix}_`)
+    ) {
+      return true;
+    }
   }
   return false;
 }
