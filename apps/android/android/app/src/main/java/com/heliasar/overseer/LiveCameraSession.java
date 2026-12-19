@@ -66,6 +66,7 @@ final class LiveCameraSession {
     interface Callbacks {
         void onStoppedByServer(String reason);
         void onError(String message);
+        default void onIdentityHint(JSONObject payload) {}
     }
 
     interface VideoFrameSink {
@@ -77,13 +78,16 @@ final class LiveCameraSession {
 
     private static final long MIN_FRAME_INTERVAL_MS = 230L; // ~4 fps target for HTTP frame ring
     static final long MIN_VIDEO_FRAME_INTERVAL_MS = 80L; // ~12.5 fps target for WebRTC H.264
+    private static final long MIN_IDENTITY_HINT_INTERVAL_MS = 500L; // ~2 Hz multi-face detection cadence
     private static final long KEEPALIVE_INTERVAL_MS = 2_000L; // Keep below server FROZEN_AFTER_MS (3s)
     private static final long MAX_CACHED_LOCATION_AGE_MS = 15L * 60_000L;
     private static final int LUMA_TARGET_WIDTH = 160;
     private static final int JPEG_MAX_WIDTH = 640;
     private static final int JPEG_QUALITY = 78;
     private static final int MAX_CONSECUTIVE_UPLOAD_REJECTIONS = 3;
+    private static final int MAX_IDENTITY_HINT_BYTES = 4 * 1024;
     private static final MediaType OCTET_STREAM = MediaType.get("application/octet-stream");
+    private static final MediaType APPLICATION_JSON = MediaType.get("application/json");
     private static final OkHttpClient UPLOAD_CLIENT = new OkHttpClient.Builder()
         .connectTimeout(5, TimeUnit.SECONDS)
         .writeTimeout(5, TimeUnit.SECONDS)
@@ -120,11 +124,15 @@ final class LiveCameraSession {
 
     private final ExecutorService analysisExecutor = Executors.newSingleThreadExecutor();
     private final ExecutorService uploadExecutor = Executors.newSingleThreadExecutor();
+    private final ExecutorService faceExecutor = Executors.newSingleThreadExecutor();
+    private final OwnerFaceIdentityDetector faceDetector = new OwnerFaceIdentityDetector();
     private final CameraFrameFilter<YuvSnapshot> frameFilter = new CameraFrameFilter<>();
     private final GeospatialPoseMath.BurstPolicy geospatialPolicy = new GeospatialPoseMath.BurstPolicy();
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private final AtomicBoolean terminalCallbackSent = new AtomicBoolean(false);
     private final AtomicBoolean uploaderRunning = new AtomicBoolean(false);
+    private final AtomicBoolean faceDetectInFlight = new AtomicBoolean(false);
+    private final AtomicBoolean identityHintPostInFlight = new AtomicBoolean(false);
     private final AtomicReference<PendingUpload> pendingUpload = new AtomicReference<>();
 
     private volatile String facing;
@@ -133,6 +141,7 @@ final class LiveCameraSession {
     private volatile long firstFrameElapsedMs = -1L;
     private volatile long lastSampleElapsedMs = 0L;
     private volatile long lastVideoFrameElapsedMs = 0L;
+    private volatile long lastFaceDetectElapsedMs = 0L;
     private volatile long lastUploadEnqueuedMs = -1L;
     private int consecutiveUploadRejections = 0;
     private volatile GeospatialBurstLocalizer activeBurst;
@@ -278,6 +287,7 @@ final class LiveCameraSession {
         if (normalized.equals(facing)) return;
         facing = normalized;
         lastVideoFrameElapsedMs = 0L;
+        lastFaceDetectElapsedMs = 0L;
         cancelActiveBurst(true);
         pendingUpload.set(null);
         synchronized (frameFilter) {
@@ -320,6 +330,8 @@ final class LiveCameraSession {
         }
         analysisExecutor.shutdown();
         uploadExecutor.shutdown();
+        faceExecutor.shutdown();
+        faceDetector.close();
         return traceDir;
     }
 
@@ -471,10 +483,26 @@ final class LiveCameraSession {
             // motion-gated HTTP frame-ring upload below.
             maybePushWebRtcVideoFrame(image, now);
 
-            if (lastSampleElapsedMs > 0 && now - lastSampleElapsedMs < MIN_FRAME_INTERVAL_MS) return;
-            lastSampleElapsedMs = now;
             if (firstFrameElapsedMs < 0) firstFrameElapsedMs = now;
             long atMs = Math.max(0L, now - firstFrameElapsedMs);
+            boolean faceDetectDue = isFaceDetectDue(now);
+            boolean sceneSampleDue = lastSampleElapsedMs == 0L
+                || now - lastSampleElapsedMs >= MIN_FRAME_INTERVAL_MS;
+            if (!sceneSampleDue && !faceDetectDue) return;
+
+            int rotation = image.getImageInfo().getRotationDegrees();
+            int width = image.getWidth();
+            int height = image.getHeight();
+            ImageProxy.PlaneProxy[] planes = image.getPlanes();
+            if (planes.length < 1) return;
+
+            if (!sceneSampleDue) {
+                byte[] nv21Only = extractNv21(image);
+                scheduleFaceDetect(nv21Only, width, height, rotation, atMs, now, generation);
+                return;
+            }
+
+            lastSampleElapsedMs = now;
 
             CameraPoseMath.FramePoseSnapshot pose = capturePoseSnapshot(boundFacing);
             boolean keepaliveDue = lastUploadEnqueuedMs >= 0
@@ -483,16 +511,15 @@ final class LiveCameraSession {
                 pose.angularVelDegPerSec(),
                 CameraFrameFilter.DEFAULT_MAX_ANGULAR_VEL_DEG_PER_SEC
             );
-            // Skip YUV/NV21 conversion when a motion-blurred frame will be dropped anyway.
+            // Skip scene luma/upload work when a motion-blurred frame will be dropped anyway,
+            // while still allowing the ~2 Hz off-thread multi-face detector to run.
             if (traceRecorder == null && !keepaliveDue && !motionStable) {
+                if (faceDetectDue) {
+                    byte[] nv21Only = extractNv21(image);
+                    scheduleFaceDetect(nv21Only, width, height, rotation, atMs, now, generation);
+                }
                 return;
             }
-
-            int rotation = image.getImageInfo().getRotationDegrees();
-            int width = image.getWidth();
-            int height = image.getHeight();
-            ImageProxy.PlaneProxy[] planes = image.getPlanes();
-            if (planes.length < 1) return;
 
             ImageProxy.PlaneProxy yPlane = planes[0];
             ByteBuffer yBuf = yPlane.getBuffer().duplicate();
@@ -509,6 +536,9 @@ final class LiveCameraSession {
             );
 
             byte[] nv21 = yuv420ToNv21(image, yBytes);
+            if (faceDetectDue) {
+                scheduleFaceDetect(nv21, width, height, rotation, atMs, now, generation);
+            }
             EncodedJpeg preEncoded = null;
             if (traceRecorder != null) {
                 preEncoded = encodeJpeg(new YuvSnapshot(nv21, width, height, rotation, pose, null));
@@ -1054,6 +1084,86 @@ final class LiveCameraSession {
         } catch (IOException ignored) {
             // Transient tailnet blips drop one frame; next sharp frame uploads cleanly.
             return !closed.get() && !terminalCallbackSent.get();
+        }
+    }
+
+    private boolean isFaceDetectDue(long nowMs) {
+        return !closed.get()
+            && !terminalCallbackSent.get()
+            && !faceDetectInFlight.get()
+            && (lastFaceDetectElapsedMs == 0L || nowMs - lastFaceDetectElapsedMs >= MIN_IDENTITY_HINT_INTERVAL_MS);
+    }
+
+    private static byte[] extractNv21(@NonNull ImageProxy image) {
+        ImageProxy.PlaneProxy yPlane = image.getPlanes()[0];
+        ByteBuffer yBuf = yPlane.getBuffer().duplicate();
+        byte[] yBytes = new byte[yBuf.remaining()];
+        yBuf.get(yBytes);
+        return yuv420ToNv21(image, yBytes);
+    }
+
+    private void scheduleFaceDetect(
+        byte[] nv21,
+        int width,
+        int height,
+        int rotationDegrees,
+        long atMs,
+        long nowMs,
+        long generation
+    ) {
+        if (closed.get() || terminalCallbackSent.get() || generation != bindGeneration) return;
+        if (!faceDetectInFlight.compareAndSet(false, true)) return;
+        lastFaceDetectElapsedMs = nowMs;
+        try {
+            faceExecutor.execute(() -> {
+                try {
+                    if (closed.get() || terminalCallbackSent.get() || generation != bindGeneration) {
+                        return;
+                    }
+                    OwnerFaceIdentityDetector.IdentityHintResult result =
+                        faceDetector.detectNv21(nv21, width, height, rotationDegrees, atMs);
+                    if (result == null || closed.get() || terminalCallbackSent.get() || generation != bindGeneration) {
+                        return;
+                    }
+                    callbacks.onIdentityHint(result.toJsonObject(cameraId));
+                } catch (Exception ignored) {
+                    // Never disrupt live camera streaming on a transient face-detection error.
+                } finally {
+                    faceDetectInFlight.set(false);
+                }
+            });
+        } catch (RejectedExecutionException ignored) {
+            faceDetectInFlight.set(false);
+        }
+    }
+
+    boolean postIdentityHint(byte[] hintJsonBytes) {
+        if (closed.get() || terminalCallbackSent.get()
+                || hintJsonBytes == null || hintJsonBytes.length == 0
+                || hintJsonBytes.length > MAX_IDENTITY_HINT_BYTES) {
+            return false;
+        }
+        if (!identityHintPostInFlight.compareAndSet(false, true)) {
+            return false;
+        }
+        try {
+            String url = device.origin().replaceAll("/$", "")
+                + "/v1/sessions/" + SecureCredentialPlugin.encodePathComponent(sessionId)
+                + "/camera/identity-hint";
+            Request req = new Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer " + device.credential())
+                .header("X-Connection-Epoch", String.valueOf(connectionEpoch))
+                .header("X-Camera-Id", cameraId)
+                .post(RequestBody.create(hintJsonBytes, APPLICATION_JSON))
+                .build();
+            try (Response response = UPLOAD_CLIENT.newCall(req).execute()) {
+                return response.isSuccessful() && !closed.get() && !terminalCallbackSent.get();
+            }
+        } catch (IOException ignored) {
+            return false;
+        } finally {
+            identityHintPostInFlight.set(false);
         }
     }
 

@@ -15,6 +15,7 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 import com.getcapacitor.annotation.Permission;
 import com.getcapacitor.annotation.PermissionCallback;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -221,6 +222,15 @@ public final class LiveCameraPlugin extends Plugin {
                         stopInternal("error", true, message);
                     });
                 }
+                @Override public void onIdentityHint(JSONObject payload) {
+                    if (payload == null) return;
+                    main.post(() -> {
+                        if (activeSession == null || !cameraId.equals(activeSession.cameraId())) return;
+                        try {
+                            notifyListeners("identityHint", JSObject.fromJSONObject(payload));
+                        } catch (Exception ignored) {}
+                    });
+                }
             }
         );
         activeOverlay = overlay;
@@ -264,6 +274,60 @@ public final class LiveCameraPlugin extends Plugin {
             result.put("stopped", true);
             if (traceDir != null) result.put("traceDir", traceDir);
             call.resolve(result);
+        });
+    }
+
+    @PluginMethod public void postIdentityHint(PluginCall call) {
+        main.post(() -> {
+            String cameraId = call.getString("cameraId");
+            JSObject hint = call.getObject("hint");
+            LiveCameraSession session = activeSession;
+            if (cameraId == null || hint == null || session == null || !cameraId.equals(session.cameraId())) {
+                JSObject out = new JSObject();
+                out.put("accepted", false);
+                call.resolve(out);
+                return;
+            }
+            int faceCount = hint.optInt("faceCount", 0);
+            if (faceCount < 2) {
+                JSObject out = new JSObject();
+                out.put("accepted", false);
+                call.resolve(out);
+                return;
+            }
+            // Strip everything except the coarse daemon wire shape so crops or boxes never leave the device.
+            JSONObject wire = new JSONObject();
+            try {
+                wire.put("faceCount", faceCount);
+                wire.put("atMs", Math.max(0L, hint.optLong("atMs", 0L)));
+                if (hint.has("ownerFaceIndex") && !hint.isNull("ownerFaceIndex")) {
+                    int ownerFaceIndex = hint.optInt("ownerFaceIndex", -1);
+                    if (ownerFaceIndex >= 0 && ownerFaceIndex < faceCount) {
+                        wire.put("ownerFaceIndex", ownerFaceIndex);
+                        JSONObject ownerBox = hint.optJSONObject("ownerBox");
+                        if (ownerBox != null) {
+                            JSONObject cleanBox = new JSONObject();
+                            cleanBox.put("xMin", ownerBox.getDouble("xMin"));
+                            cleanBox.put("yMin", ownerBox.getDouble("yMin"));
+                            cleanBox.put("xMax", ownerBox.getDouble("xMax"));
+                            cleanBox.put("yMax", ownerBox.getDouble("yMax"));
+                            wire.put("ownerBox", cleanBox);
+                        }
+                    }
+                }
+            } catch (Exception ignored) {
+                JSObject out = new JSObject();
+                out.put("accepted", false);
+                call.resolve(out);
+                return;
+            }
+            byte[] body = wire.toString().getBytes(StandardCharsets.UTF_8);
+            io.execute(() -> {
+                boolean accepted = session.postIdentityHint(body);
+                JSObject out = new JSObject();
+                out.put("accepted", accepted);
+                call.resolve(out);
+            });
         });
     }
 
