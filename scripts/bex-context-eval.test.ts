@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { liveContextFixtureSchema } from "../apps/control/src/live-context-briefing.ts";
 import {
   BEX_EVAL_SECRET_CANARY,
+  bexArmArgs,
   buildBexAttunedFixture,
   ELENA_ES_PARTNER_VOICE,
   parseBexEvalOptions,
@@ -15,6 +16,38 @@ describe("bex-context-eval", () => {
     expect(parsed.partnerSeconds).toBe(150);
     expect(parsed.build).toBe(false);
     expect(() => parseBexEvalOptions(["--mode", "bogus"])).toThrow("Unsupported --mode");
+  });
+
+  test("both A/B arms explicitly fork the same checkpoint, with independent context flags", () => {
+    const options = parseBexEvalOptions([
+      "--mode",
+      "ab",
+      "--lang",
+      "es-ES",
+      "--fork-from",
+      "live_1-A",
+    ]);
+    for (const mode of ["baseline", "enhanced"] as const) {
+      const args = bexArmArgs({ ...options, mode, fixturePath: "fixture.json" });
+      expect(args.filter((arg) => arg === "--fork-from")).toHaveLength(1);
+      expect(args[args.indexOf("--fork-from") + 1]).toBe("live_1-A");
+      expect(args.includes("--no-live-context")).toBe(mode === "baseline");
+      expect(args.includes("--fixture-live-context")).toBe(mode === "enhanced");
+      expect(
+        bexArmArgs({ ...parseBexEvalOptions([]), mode, fixturePath: "fixture.json" }),
+      ).not.toContain("--fork-from");
+    }
+  });
+
+  test("invalid and duplicate checkpoints are rejected before the eval starts", () => {
+    for (const args of [
+      [],
+      ["https://example.test/token"],
+      ["a", "--fork-from", "b"],
+      ["--no-build"],
+    ]) {
+      expect(() => parseBexEvalOptions(["--fork-from", ...args])).toThrow("--fork-from");
+    }
   });
 
   test("fixture validates against liveContextFixtureSchema and keeps Sara strictly in mid-call recall", () => {
