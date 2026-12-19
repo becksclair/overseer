@@ -10242,6 +10242,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                     return { ok: false, reason: selected.reason };
                   }
                   selection.selectedTurnId = selected.message.selectedTurnId;
+                  if (selection.selectedTurnId !== null) delete selection.selectionExpired;
                   selection.selectedView = selected.message.selectedView ?? selection.selectedView;
                   selection.revision = selected.message.revision;
                   service.broadcastAnalysisCompanion(sessionId, selected.message);

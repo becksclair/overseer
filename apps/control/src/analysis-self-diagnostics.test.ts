@@ -657,11 +657,21 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
       async close() {},
     };
 
+    let reselectedState: unknown;
     const ephemeralBrain = {
       target: { threadId: "ephemeral-s1s6" },
       async dispatch(action: { kind: string; commandId: string }, ctx?: OperatorDispatchContext) {
         if (action.kind === "prompt" && ctx?.tools) {
-          await ctx.tools.invoke("inspect_session_state", {}, { toolCallId: "state-warm-1" });
+          await ctx.tools.invoke(
+            "select_analysis_turn",
+            { turnId: "retained" },
+            { toolCallId: "reselect" },
+          );
+          reselectedState = await ctx.tools.invoke(
+            "inspect_session_state",
+            {},
+            { toolCallId: "state-warm-1" },
+          );
         }
         return { kind: "accepted" as const, commandId: action.commandId };
       },
@@ -757,6 +767,34 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
     ).toBe(200);
     await Bun.sleep(20);
 
+    let retained = "old";
+    runtime.analysisCompanion.setProviders({
+      listTurns: () => [
+        {
+          turnId: retained,
+          turnSeq: 1,
+          localTime: "10:00",
+          heardExcerpt: "example",
+          status: "completed",
+        },
+      ],
+      getTurn: (_, id) =>
+        id === retained
+          ? {
+              turnId: id,
+              turnSeq: 1,
+              localTime: "10:00",
+              heardTranscript: "example",
+              status: "completed",
+              decisions: [],
+              toolExecutions: [],
+            }
+          : null,
+    });
+    await runtime.analysisCompanion.refresh(sessionId);
+    retained = "retained";
+    await runtime.analysisCompanion.refresh(sessionId);
+    expect(runtime.analysisCompanion.getSelection(sessionId)?.selectionExpired).toBeTrue();
     const socket = sockets.at(-1)!;
     socket.emit({
       type: "session.input_transcript.delta",
@@ -768,6 +806,8 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
     socket.emit({ type: "session.input_audio.speech_stopped" });
     await Bun.sleep(180);
 
+    expect(reselectedState).toMatchObject({ selectedTurnId: "retained" });
+    expect(reselectedState).not.toHaveProperty("selectionExpired");
     expect(listPluginsCalls).toBe(2);
     const record = selfDiagnostics.query(sessionId).queries[0];
     expect(record).toBeDefined();
