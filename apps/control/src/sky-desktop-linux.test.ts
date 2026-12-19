@@ -1463,3 +1463,67 @@ test("skyDesktop denies Linux plans targeting unsafe AT-SPI states or suppressed
     desktop.dispose();
   }
 });
+
+test.each(["popup menu", "alert", "file chooser"] as const)(
+  "skyDesktop blocks Linux plans when AT-SPI %s overlay is open",
+  async (overlayRole) => {
+    service.health.capabilities = [
+      "appshot_capture.v1",
+      "linux.activate_window",
+      "linux.click",
+      "linux.effect.v1",
+      "linux.sequence.v1",
+    ];
+    service.elements = [
+      {
+        element_index: 0,
+        role: "push button",
+        name: "North",
+        state_flags: ["enabled", "showing"],
+        semantic_actions: ["activate"],
+        bounds: { x: 10, y: 10, width: 80, height: 30, space: "desktop_logical" },
+      },
+      {
+        element_index: 1,
+        role: "push button",
+        name: "South",
+        state_flags: ["enabled", "showing"],
+        semantic_actions: ["activate"],
+        bounds: { x: 100, y: 10, width: 80, height: 30, space: "desktop_logical" },
+      },
+      {
+        element_index: 2,
+        role: overlayRole,
+        name: "Overlay",
+        state_flags: ["enabled", "showing"],
+        semantic_actions: [],
+        bounds: { x: 20, y: 20, width: 200, height: 120, space: "desktop_logical" },
+      },
+    ];
+
+    const desktop = skyDesktop(native);
+    try {
+      const call = { isCurrent: () => true };
+      const obs = await desktop.invoke("desktop_observe", { app: "Konsole" }, call);
+      expect(obs.kind).toBe("observation");
+      if (obs.kind !== "observation") return;
+      service.requests.length = 0;
+
+      const denied = await desktop.invoke(
+        "desktop_press_plan",
+        {
+          observation: obs.observation.id,
+          steps: [
+            { element: 0, expect: { title: "North" } },
+            { element: 1, expect: { title: "South" } },
+          ],
+        },
+        call,
+      );
+      expect(denied).toMatchObject({ kind: "refused", code: "PlanNotAllowed" });
+      expect(service.requests).toHaveLength(0);
+    } finally {
+      desktop.dispose();
+    }
+  },
+);

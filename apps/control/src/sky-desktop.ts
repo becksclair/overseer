@@ -1537,14 +1537,14 @@ function pressOf({ element, expect }: PlannedPress, { id }: Observed): ObservedA
   return { name: "desktop_element", args };
 }
 
-/** The service checks a press only in a focused window without a dialog or menu. */
+/** The service checks a press only in a focused window without a dialog, alert, or menu. */
 function canCheck({ window, shot }: Observed) {
   return (
     ((shot.capabilities.has("mac.effect.v1") && shot.capabilities.has("mac.press")) ||
       shot.capabilities.has("linux.effect.v1")) &&
     window.focused &&
     !window.hidden &&
-    !shot.elements.some(({ role }) => role !== "window" && layerRoles.has(role))
+    !shot.elements.some(({ role }) => isBlockingLayerRole(role, shot.capabilities))
   );
 }
 
@@ -1738,12 +1738,31 @@ function hasTwin(target: SkyElement, { elements }: Observed["shot"]) {
 }
 
 const layerRoles = new Set(["window", "dialog", "popover", "menu"]);
+const linuxBlockingLayerRoles = new Set([
+  "dialog",
+  "popover",
+  "menu",
+  "popup menu",
+  "alert",
+  "file chooser",
+  "color chooser",
+  "font chooser",
+  "option pane",
+  "notification",
+]);
 const textFields = new Set(["text", "combo_box"]);
+
+function isBlockingLayerRole(role: string, capabilities: ReadonlySet<string>): boolean {
+  if (role === "window") return false;
+  if (layerRoles.has(role)) return true;
+  if (!capabilities.has("linux.effect.v1")) return false;
+  return linuxBlockingLayerRoles.has(role.trim().toLowerCase().replaceAll("_", " "));
+}
 
 /** Whether another element says what a control would act on, or could be in its way. */
 function givesMeaning(item: SkyElement, target: SkyElement, shot: Observed["shot"]) {
   if (item === target) return false;
-  if (layerRoles.has(item.role)) return true;
+  if (layerRoles.has(item.role) || isBlockingLayerRole(item.role, shot.capabilities)) return true;
   const { state_flags, semantic_actions } = item;
   if (state_flags.some((flag) => flag === "selected" || flag.startsWith("toggle_"))) return true;
   if (textFields.has(item.role) && semantic_actions.includes("set_value")) return true;
