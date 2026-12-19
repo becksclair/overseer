@@ -240,6 +240,7 @@ import {
   type NativeReviewPaths,
 } from "./learning/native-review.ts";
 import type { ExternalPhoneBindOptions } from "./external-phone-policy.ts";
+import { PhoneAuthThrottle, SqlitePhoneAuthThrottleStore } from "./phone-auth-throttle.ts";
 import {
   createPhoneTrustGate,
   redactLockedPhoneTranscriptSync,
@@ -2362,6 +2363,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (isPhoneCallSessionId(sessionId)) return "external_public";
     return undefined;
   };
+  // Serialize verification across calls, not just within a single caller's gate.
+  const phoneAuthThrottle = new PhoneAuthThrottle({
+    store: new SqlitePhoneAuthThrottleStore(ledger.database),
+  });
   const buildAutoPhoneTrustGate = async (
     sessionId: string,
     meta?: PhoneCallBootstrapMeta,
@@ -2374,6 +2379,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     return await createPhoneTrustGate({
       callId: `phone-call:${sessionId}:${crypto.randomUUID()}`,
       callerId: effectiveCallerId,
+      throttle: phoneAuthThrottle,
       ownerPhoneNumbers: phoneLine.ownerPhoneNumbers,
       ownerNumberTestBypass: phoneLine.ownerNumberTestBypass,
       verifier,

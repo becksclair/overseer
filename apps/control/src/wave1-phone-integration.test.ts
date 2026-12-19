@@ -1377,6 +1377,48 @@ describe("Wave 1 phone end-to-end integration", () => {
     }
   });
 
+  test("production gates share the failed-attempt budget across distinct incoming calls", async () => {
+    const fixture = await createWave1Fixture({ personaId: "kate-public" });
+    try {
+      await putPhoneLineSettings(fixture.runtime, {
+        ownerPhoneNumbers: [OWNER_NUMBER],
+        ownerNumberTestBypass: false,
+        ownerPassphrase: PASSPHRASE,
+      });
+      for (const [index, attempts] of [3, 2, 0].entries()) {
+        const sessionId = `wave1-rolling-${index}`;
+        const session = await openPhoneSession(fixture, sessionId, {
+          sessionChannel: "phone_call",
+          callerNumber: OWNER_NUMBER,
+          callDirection: "inbound",
+        });
+        try {
+          const gate = fixture.runtime.phoneTrustGate(sessionId)!;
+          if (!attempts) {
+            expect(gate.snapshot().routeReason).toBe("owner_auth_cooldown");
+            expect(gate.authState).toBe("external_public");
+            expect(fixture.runtime.sessionTrustTier(sessionId)).toBe("external_phone");
+            continue;
+          }
+          expect(gate.authState).toBe("owner_locked");
+          for (let i = 0; i < attempts; i++) {
+            await fixture.runtime.recordPhoneTurn({
+              voiceSessionId: sessionId,
+              providerSessionId: session.providerSessionId,
+              role: "user",
+              text: `incorrect spoken phrase ${i}`,
+              startMs: (i + 1) * 1_000,
+            });
+          }
+        } finally {
+          session.socket.close();
+        }
+      }
+    } finally {
+      await fixture.close();
+    }
+  });
+
   test("owner_locked lockout rejects wrong spoken passphrases, redacts transcripts, emits safe lockout events, and keeps a 4th correct attempt locked", async () => {
     const fixture = await createWave1Fixture({ personaId: "kate-public" });
     const sessionId = "wave1-lockout";
