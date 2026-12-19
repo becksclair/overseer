@@ -18,6 +18,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
+import android.telecom.PhoneAccountHandle;
 import android.telecom.TelecomManager;
 import android.telephony.TelephonyCallback;
 import android.telephony.TelephonyManager;
@@ -380,16 +381,18 @@ final class PhoneLineCallController {
         autoAnswerScheduler.onCallStateChanged(callId, mapped, monotonicEnteredAtMs);
     }
 
-    void onPrimaryCallUpdated(
+    PhoneLineCallState.Snapshot onPrimaryCallUpdated(
         String callId,
         int telecomState,
         String direction,
         String rawHandle,
         String callerDisplayName,
         long connectTimeMillis,
-        String disconnectCauseLabel
+        String disconnectCauseLabel,
+        PhoneAccountHandle accountHandle
     ) {
         PhoneLineCallState.Snapshot previous = stateTracker.snapshot();
+        String defaultCountryIso = resolveDefaultCountryIso(appContext, accountHandle);
         PhoneLineCallState.Snapshot snap = stateTracker.updateFromInCall(
             callId,
             telecomState,
@@ -398,7 +401,8 @@ final class PhoneLineCallController {
             callerDisplayName,
             connectTimeMillis,
             disconnectCauseLabel,
-            System.currentTimeMillis()
+            System.currentTimeMillis(),
+            defaultCountryIso
         );
         refreshAudioAndRoleMetadata();
 
@@ -408,6 +412,66 @@ final class PhoneLineCallController {
             maybeAutoRouteUsbHeadsetAsync();
         }
         notifyListeners(true);
+        return snap;
+    }
+
+    /**
+     * Resolves the SIM/network ISO-3166-1 alpha-2 country code for domestic carrier caller IDs
+     * delivered without an international prefix. Deliberately avoids {@link java.util.Locale}
+     * fallback so a phone UI language (e.g. {@code en_US}) never overrides the active SIM country.
+     */
+    @SuppressLint("MissingPermission")
+    static String resolveDefaultCountryIso(Context context, PhoneAccountHandle accountHandle) {
+        if (context == null) return null;
+        TelephonyManager telephony = context.getSystemService(TelephonyManager.class);
+        if (telephony == null) return null;
+
+        if (accountHandle != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            try {
+                TelephonyManager scoped = telephony.createForPhoneAccountHandle(accountHandle);
+                if (scoped != null) {
+                    String scopedIso = PhoneLineNumberNormalizer.normalizeCountryIso(
+                        scoped.getNetworkCountryIso()
+                    );
+                    if (scopedIso != null) return scopedIso;
+                    scopedIso = PhoneLineNumberNormalizer.normalizeCountryIso(scoped.getSimCountryIso());
+                    if (scopedIso != null) return scopedIso;
+                }
+            } catch (RuntimeException ignored) {
+                // Fall back to default TelephonyManager network/SIM country lookup below.
+            }
+        }
+
+        try {
+            String networkIso = PhoneLineNumberNormalizer.normalizeCountryIso(
+                telephony.getNetworkCountryIso()
+            );
+            if (networkIso != null) return networkIso;
+        } catch (RuntimeException ignored) {
+            // Continue to SIM / slot fallback.
+        }
+
+        try {
+            String simIso = PhoneLineNumberNormalizer.normalizeCountryIso(telephony.getSimCountryIso());
+            if (simIso != null) return simIso;
+        } catch (RuntimeException ignored) {
+            // Continue to multi-SIM slot fallback.
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                int slots = telephony.getActiveModemCount();
+                for (int slot = 0; slot < slots; slot++) {
+                    String slotIso = PhoneLineNumberNormalizer.normalizeCountryIso(
+                        telephony.getNetworkCountryIso(slot)
+                    );
+                    if (slotIso != null) return slotIso;
+                }
+            } catch (RuntimeException ignored) {
+                // Fail closed: return null when telephony cannot provide a country ISO.
+            }
+        }
+        return null;
     }
 
     void onInCallRemoved(String callId, boolean hasRemainingCalls) {

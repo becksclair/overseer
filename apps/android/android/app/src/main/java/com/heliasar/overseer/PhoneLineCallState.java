@@ -196,10 +196,62 @@ final class PhoneLineCallState {
             String nextDisconnectCauseLabel,
             long nowMs
         ) {
+            return updateFromInCall(
+                nextCallId,
+                telecomState,
+                nextDirection,
+                rawHandle,
+                nextDisplayName,
+                nextConnectTimeMillis,
+                nextDisconnectCauseLabel,
+                nowMs,
+                null
+            );
+        }
+
+        synchronized Snapshot updateFromInCall(
+            String nextCallId,
+            int telecomState,
+            String nextDirection,
+            String rawHandle,
+            String nextDisplayName,
+            long nextConnectTimeMillis,
+            String nextDisconnectCauseLabel,
+            long nowMs,
+            String defaultCountryIso
+        ) {
+            return updateFromInCall(
+                nextCallId,
+                telecomState,
+                nextDirection,
+                rawHandle,
+                nextDisplayName,
+                nextConnectTimeMillis,
+                nextDisconnectCauseLabel,
+                nowMs,
+                defaultCountryIso,
+                null
+            );
+        }
+
+        synchronized Snapshot updateFromInCall(
+            String nextCallId,
+            int telecomState,
+            String nextDirection,
+            String rawHandle,
+            String nextDisplayName,
+            long nextConnectTimeMillis,
+            String nextDisconnectCauseLabel,
+            long nowMs,
+            String defaultCountryIso,
+            PhoneLineNumberNormalizer.DomesticE164Formatter domesticFormatter
+        ) {
             this.callId = nextCallId;
             this.state = mapInCallState(telecomState);
             this.direction = nextDirection;
-            this.callerNumber = PhoneLineNumberNormalizer.normalizeE164(rawHandle);
+            this.callerNumber = domesticFormatter != null
+                ? PhoneLineNumberNormalizer.normalizeE164(rawHandle, defaultCountryIso, domesticFormatter)
+                : PhoneLineNumberNormalizer.normalizeE164(rawHandle, defaultCountryIso);
             this.callerDisplayName = (nextDisplayName != null && !nextDisplayName.isBlank())
                 ? nextDisplayName.trim()
                 : null;
@@ -234,6 +286,17 @@ final class PhoneLineCallState {
             String rawCallerNumber,
             long nowMs
         ) {
+            return updateFromTelephonyFallback(telephonyState, fallbackCallId, rawCallerNumber, nowMs, null, null);
+        }
+
+        synchronized Snapshot updateFromTelephonyFallback(
+            int telephonyState,
+            String fallbackCallId,
+            String rawCallerNumber,
+            long nowMs,
+            String defaultCountryIso,
+            PhoneLineNumberNormalizer.DomesticE164Formatter domesticFormatter
+        ) {
             String mapped = mapTelephonyState(telephonyState);
             if (STATE_IDLE.equals(mapped)) {
                 if (STATE_RINGING.equals(this.state) || STATE_ACTIVE.equals(this.state) || STATE_DIALING.equals(this.state)) {
@@ -258,7 +321,9 @@ final class PhoneLineCallState {
                 this.connectTimeMillis = nowMs;
             }
             this.state = mapped;
-            String normalized = PhoneLineNumberNormalizer.normalizeE164(rawCallerNumber);
+            String normalized = domesticFormatter != null
+                ? PhoneLineNumberNormalizer.normalizeE164(rawCallerNumber, defaultCountryIso, domesticFormatter)
+                : PhoneLineNumberNormalizer.normalizeE164(rawCallerNumber, defaultCountryIso);
             if (normalized != null) {
                 this.callerNumber = normalized;
             }

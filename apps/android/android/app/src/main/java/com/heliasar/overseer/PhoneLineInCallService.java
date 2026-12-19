@@ -17,6 +17,7 @@ import android.telecom.CallEndpoint;
 import android.telecom.CallEndpointException;
 import android.telecom.DisconnectCause;
 import android.telecom.InCallService;
+import android.telecom.PhoneAccountHandle;
 import android.telecom.TelecomManager;
 import android.telecom.VideoProfile;
 import android.util.Log;
@@ -48,13 +49,41 @@ import java.util.concurrent.atomic.AtomicReference;
  */
 public final class PhoneLineInCallService extends InCallService {
     private static final String TAG = "PhoneLineInCallService";
-    private static final String CALL_NOTIFICATION_CHANNEL_ID = "overseer_phone_line_calls";
-    private static final int CALL_NOTIFICATION_ID = 41019;
+    static final String LEGACY_CALL_NOTIFICATION_CHANNEL_ID = "overseer_phone_line_calls";
+    static final String INCOMING_CALL_NOTIFICATION_CHANNEL_ID = "overseer_phone_line_incoming";
+    static final String ONGOING_CALL_NOTIFICATION_CHANNEL_ID = "overseer_phone_line_ongoing";
+    static final int INCOMING_CALL_NOTIFICATION_ID = 41019;
+    static final int ONGOING_CALL_NOTIFICATION_ID = 41020;
     private static final int REQ_OPEN_UI = 41019;
     private static final int REQ_ACTION_ANSWER = 41020;
     private static final int REQ_ACTION_DECLINE = 41021;
     private static final int REQ_ACTION_HANGUP = 41022;
     private static final long ENDPOINT_SWITCH_TIMEOUT_SECONDS = 3L;
+
+    record CallNotificationPlan(
+        boolean cancelIncoming,
+        boolean cancelOngoing,
+        boolean postIncoming,
+        boolean postOngoing
+    ) {}
+
+    /**
+     * Pure-Java notification lifecycle plan: incoming calls use a dedicated high-importance
+     * channel/ID that is explicitly cancelled the moment the call leaves ringing, while active or
+     * dialing calls use a separate silent ongoing channel/ID so incoming heads-up banners never
+     * remain stuck above {@link PhoneLineInCallActivity}.
+     */
+    static CallNotificationPlan planCallNotification(int callState) {
+        if (callState == PhoneLineCallState.TELECOM_STATE_DISCONNECTED
+                || callState == PhoneLineCallState.TELECOM_STATE_DISCONNECTING) {
+            return new CallNotificationPlan(true, true, false, false);
+        }
+        if (callState == PhoneLineCallState.TELECOM_STATE_RINGING
+                || callState == PhoneLineCallState.TELECOM_STATE_SIMULATED_RINGING) {
+            return new CallNotificationPlan(false, true, true, false);
+        }
+        return new CallNotificationPlan(true, false, false, true);
+    }
 
     private final AtomicInteger idCounter = new AtomicInteger(0);
     private final Object callsLock = new Object();
@@ -441,18 +470,20 @@ public final class PhoneLineInCallService extends InCallService {
         }
         long connectTime = details != null ? details.getConnectTimeMillis() : 0L;
         String disconnectLabel = disconnectLabelOf(details, state);
+        PhoneAccountHandle accountHandle = details != null ? details.getAccountHandle() : null;
 
-        controller().onPrimaryCallUpdated(
+        PhoneLineCallState.Snapshot snapshot = controller().onPrimaryCallUpdated(
             callId,
             state,
             direction,
             rawHandle,
             displayName,
             connectTime,
-            disconnectLabel
+            disconnectLabel,
+            accountHandle
         );
 
-        String normalizedCaller = PhoneLineNumberNormalizer.normalizeE164(rawHandle);
+        String normalizedCaller = snapshot.callerNumber();
         String callerLabel = displayName != null && !displayName.isBlank()
             ? displayName.trim()
             : normalizedCaller != null ? normalizedCaller : "Private / Unknown Caller";
@@ -518,20 +549,47 @@ public final class PhoneLineInCallService extends InCallService {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
         NotificationManager manager = getSystemService(NotificationManager.class);
         if (manager == null) return;
-        NotificationChannel channel = new NotificationChannel(
-            CALL_NOTIFICATION_CHANNEL_ID,
-            "Phone Line Calls",
+
+        NotificationChannel incomingChannel = new NotificationChannel(
+            INCOMING_CALL_NOTIFICATION_CHANNEL_ID,
+            "Incoming Phone Line Calls",
             NotificationManager.IMPORTANCE_HIGH
         );
-        channel.setDescription("Ongoing and incoming cellular calls handled by Overseer");
-        channel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
-        manager.createNotificationChannel(channel);
+        incomingChannel.setDescription("Incoming cellular calls handled by Overseer");
+        incomingChannel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+        manager.createNotificationChannel(incomingChannel);
+
+        NotificationChannel ongoingChannel = new NotificationChannel(
+            ONGOING_CALL_NOTIFICATION_CHANNEL_ID,
+            "Ongoing Phone Line Calls",
+            NotificationManager.IMPORTANCE_DEFAULT
+        );
+        ongoingChannel.setDescription("Active and dialing cellular calls handled by Overseer");
+        ongoingChannel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+        ongoingChannel.setSound(null, null);
+        ongoingChannel.enableVibration(false);
+        manager.createNotificationChannel(ongoingChannel);
+
+        try {
+            manager.deleteNotificationChannel(LEGACY_CALL_NOTIFICATION_CHANNEL_ID);
+        } catch (RuntimeException ignored) {
+            // Best-effort cleanup of deprecated shared channel.
+        }
     }
 
     @SuppressWarnings("deprecation")
     private void updateCallNotification(String callId, int callState, String callerLabel) {
-        if (callState == Call.STATE_DISCONNECTED || callState == Call.STATE_DISCONNECTING) {
-            cancelCallNotification();
+        NotificationManager manager = getSystemService(NotificationManager.class);
+        if (manager == null) return;
+
+        CallNotificationPlan plan = planCallNotification(callState);
+        if (plan.cancelIncoming()) {
+            manager.cancel(INCOMING_CALL_NOTIFICATION_ID);
+        }
+        if (plan.cancelOngoing()) {
+            manager.cancel(ONGOING_CALL_NOTIFICATION_ID);
+        }
+        if (!plan.postIncoming() && !plan.postOngoing()) {
             return;
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
@@ -539,8 +597,6 @@ public final class PhoneLineInCallService extends InCallService {
                     != PackageManager.PERMISSION_GRANTED) {
             return;
         }
-        NotificationManager manager = getSystemService(NotificationManager.class);
-        if (manager == null) return;
 
         PendingIntent openUiIntent = PendingIntent.getActivity(
             this,
@@ -564,9 +620,16 @@ public final class PhoneLineInCallService extends InCallService {
             callId
         );
 
-        boolean ringing = callState == Call.STATE_RINGING || callState == Call.STATE_SIMULATED_RINGING;
+        boolean ringing = plan.postIncoming();
+        String channelId = ringing
+            ? INCOMING_CALL_NOTIFICATION_CHANNEL_ID
+            : ONGOING_CALL_NOTIFICATION_CHANNEL_ID;
+        int notificationId = ringing
+            ? INCOMING_CALL_NOTIFICATION_ID
+            : ONGOING_CALL_NOTIFICATION_ID;
+
         Notification.Builder builder = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
-            ? new Notification.Builder(this, CALL_NOTIFICATION_CHANNEL_ID)
+            ? new Notification.Builder(this, channelId)
             : new Notification.Builder(this);
 
         builder.setSmallIcon(android.R.drawable.sym_action_call)
@@ -574,6 +637,7 @@ public final class PhoneLineInCallService extends InCallService {
             .setContentText(callerLabel)
             .setCategory(Notification.CATEGORY_CALL)
             .setOngoing(true)
+            .setOnlyAlertOnce(true)
             .setContentIntent(openUiIntent);
 
         if (ringing) {
@@ -595,7 +659,7 @@ public final class PhoneLineInCallService extends InCallService {
         }
 
         try {
-            manager.notify(CALL_NOTIFICATION_ID, builder.build());
+            manager.notify(notificationId, builder.build());
         } catch (RuntimeException error) {
             Log.w(TAG, "Unable to post call notification: " + error.getMessage());
         }
@@ -604,7 +668,8 @@ public final class PhoneLineInCallService extends InCallService {
     private void cancelCallNotification() {
         NotificationManager manager = getSystemService(NotificationManager.class);
         if (manager != null) {
-            manager.cancel(CALL_NOTIFICATION_ID);
+            manager.cancel(INCOMING_CALL_NOTIFICATION_ID);
+            manager.cancel(ONGOING_CALL_NOTIFICATION_ID);
         }
     }
 
