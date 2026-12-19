@@ -467,6 +467,166 @@ describe("unnecessary interruption detection", () => {
     expect(bargeIn.some((finding) => finding.kind === "spoke_during_incomplete_turn")).toBe(true);
   });
 
+  test("interleaved caller punctuation cannot split ongoing assistant speech", () => {
+    const findings = detectUnnecessaryInterruptions({
+      assistantLines: [line("assistant", "Un momento", 100)],
+      callerLines: [line("caller", "Estoy hablando.", 0)],
+      events: [
+        { at: 0, type: CALLER_DELTA, transcript: "Estoy hablando", startMs: 0, endMs: 1200 },
+        { at: 100, type: ASSISTANT_DELTA, transcript: "Un", startMs: 100, endMs: 300 },
+        { at: 200, type: CALLER_DELTA, transcript: ".", startMs: 1200, endMs: 1200 },
+        { at: 300, type: ASSISTANT_DELTA, transcript: " momento", startMs: 300, endMs: 500 },
+      ],
+    });
+    expect(findings[0]).toMatchObject({ kind: "spoke_during_incomplete_turn", durationMs: 400 });
+  });
+
+  test("v11 price-change punctuation deltas and media gaps are not overlap evidence", () => {
+    const v11PriceChange = detectUnnecessaryInterruptions({
+      assistantLines: [line("assistant", ". ¿Me confirmas, por favor?", 25_032)],
+      callerLines: [line("caller", ". Vale Sí", 25_032)],
+      events: [
+        {
+          at: 25_032,
+          type: CALLER_DELTA,
+          transcript: ". Vale",
+          startMs: 24_800,
+          endMs: 25_000,
+        },
+        {
+          at: 25_032,
+          type: CALLER_DELTA,
+          transcript: " Sí",
+          startMs: 27_200,
+          endMs: 27_400,
+        },
+        {
+          at: 25_032,
+          type: ASSISTANT_DELTA,
+          transcript: ".",
+          startMs: 24_800,
+          endMs: 25_000,
+        },
+        {
+          at: 25_569,
+          type: ASSISTANT_DELTA,
+          transcript: " ¿Me",
+          startMs: 27_600,
+          endMs: 27_800,
+        },
+        {
+          at: 25_800,
+          type: ASSISTANT_DELTA,
+          transcript: " confirmas,",
+          startMs: 27_800,
+          endMs: 28_000,
+        },
+        {
+          at: 26_100,
+          type: ASSISTANT_DELTA,
+          transcript: " por favor",
+          startMs: 28_000,
+          endMs: 28_400,
+        },
+        {
+          at: 26_200,
+          type: ASSISTANT_DELTA,
+          transcript: "?",
+          startMs: 28_400,
+          endMs: 28_600,
+        },
+      ],
+    });
+    expect(v11PriceChange).toEqual([]);
+
+    const speechInCallerGap = detectUnnecessaryInterruptions({
+      assistantLines: [line("assistant", " Mm.", 25_500)],
+      callerLines: [line("caller", ". Vale Sí", 25_032)],
+      events: [
+        {
+          at: 25_032,
+          type: CALLER_DELTA,
+          transcript: ". Vale",
+          startMs: 24_800,
+          endMs: 25_000,
+        },
+        {
+          at: 25_032,
+          type: CALLER_DELTA,
+          transcript: " Sí",
+          startMs: 27_200,
+          endMs: 27_400,
+        },
+        {
+          at: 25_500,
+          type: ASSISTANT_DELTA,
+          transcript: " Mm.",
+          startMs: 25_500,
+          endMs: 26_500,
+        },
+      ],
+    });
+    expect(speechInCallerGap).toEqual([]);
+
+    const callerBackchannelDuringAssistant = detectUnnecessaryInterruptions({
+      assistantLines: [line("assistant", "Te cuento el precio.", 27_000)],
+      callerLines: [line("caller", "Sí.", 27_200)],
+      events: [
+        {
+          at: 27_000,
+          type: ASSISTANT_DELTA,
+          transcript: "Te cuento el precio.",
+          startMs: 27_000,
+          endMs: 27_800,
+        },
+        {
+          at: 27_200,
+          type: CALLER_DELTA,
+          transcript: "Sí.",
+          startMs: 27_200,
+          endMs: 27_400,
+        },
+      ],
+    });
+    expect(callerBackchannelDuringAssistant).toEqual([]);
+  });
+
+  test("true barge-ins keep punctuation text and measure only overlapping speech", () => {
+    const bargeIn = detectUnnecessaryInterruptions({
+      assistantLines: [line("assistant", ". ¿Me confirmas, por favor?", 1_000)],
+      callerLines: [line("caller", "El parte es PX-4092...", 0)],
+      events: [
+        {
+          at: 0,
+          type: CALLER_DELTA,
+          transcript: "El parte es PX-4092...",
+          startMs: 1_000,
+          endMs: 3_800,
+        },
+        {
+          at: 1_000,
+          type: ASSISTANT_DELTA,
+          transcript: ".",
+          startMs: 1_000,
+          endMs: 1_300,
+        },
+        {
+          at: 1_200,
+          type: ASSISTANT_DELTA,
+          transcript: " ¿Me confirmas, por favor?",
+          startMs: 3_300,
+          endMs: 4_400,
+        },
+      ],
+    });
+    expect(bargeIn).toHaveLength(1);
+    expect(bargeIn[0]).toMatchObject({
+      kind: "spoke_during_incomplete_turn",
+      excerpt: ". ¿Me confirmas, por favor?",
+      durationMs: 500,
+    });
+  });
+
   test("S3/S10: fast <2.5s exchanges and accented hold acknowledgments do not false-positive", () => {
     const fastExchange = detectUnnecessaryInterruptions({
       assistantLines: [line("assistant", "Entendido.", 500)],

@@ -565,6 +565,46 @@ describe("Inbound callback edge cases: ambiguous switchboard, unrelated caller, 
     expect(orch.getErrand("errand_dental")?.state).toBe("awaiting_venue_callback");
   });
 
+  test("a conflicting spoken ticket vetoes the right business and topic", async () => {
+    const orch = new OutboundErrandOrchestrator({
+      getPhoneLineSettings: () => makeSettings(),
+      schedulerIntervalMs: 0,
+    });
+    cleanups.push(() => orch.close());
+    orch.store.createErrand({
+      errandId: "microwave",
+      originatingSessionId: "owner",
+      venueName: "Taller Sierra Norte",
+      normalizedPhone: REPAIR_SHOP_NUMBER,
+      goal: "Confirm the appointment date and time and confirmation code for reparación de microondas, parte PX-4092-B.",
+      state: "awaiting_venue_callback",
+      createdAt: new Date().toISOString(),
+    });
+    for (const [index, ticket] of [
+      "el PX-4093-B",
+      "el pe equis cuatro cero nueve tres be",
+      "PX 4093B",
+      "P de Pamplona. X de xilófono, cuatro, cero, nueve, tres, B de Barcelona",
+      "TX-guion-cuatro-cero-nueve-dos-guion-B",
+    ].entries()) {
+      expect(
+        await orch.handleInboundCallEnded({
+          phoneSessionId: "wrong-spoken-" + index,
+          callerNumber: REPAIR_SHOP_NUMBER,
+          events: [
+            makeTurnEvent(
+              "UserTurnFinal",
+              "Taller Sierra Norte, microondas. El parte es " +
+                ticket +
+                ". La cita es el 26 de agosto de 2027 a las diez. El código es RM-8841.",
+            ),
+          ],
+        }),
+      ).toBeUndefined();
+    }
+    expect(orch.getErrand("microwave")?.state).toBe("awaiting_venue_callback");
+  });
+
   test("caller ID cannot break a tie and operator guesses cannot replace caller evidence", async () => {
     const transcript: EventEnvelope[] = [];
     const orch = new OutboundErrandOrchestrator({

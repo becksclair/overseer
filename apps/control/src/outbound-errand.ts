@@ -581,6 +581,8 @@ const CALLBACK_TOPIC_STOPWORDS = new Set([
 ]);
 
 const MATTER_STEM_ALIASES: Record<string, string> = {
+  microondas: "stem:microwave",
+  microwave: "stem:microwave",
   bike: "stem:bike",
   bikes: "stem:bike",
   bicycle: "stem:bike",
@@ -1591,7 +1593,7 @@ function evaluateCallbackCorroboration(
   }
 
   // 1. Exact stored reference / part / digit-bearing ticket code match ONLY.
-  let hasExactRef = false;
+  let hasExactRef = reported.some((code) => jobs.includes(code));
   if (clues.reference) {
     const refNorm = normalizeStoredCode(clues.reference);
     if (refNorm && storedCodes.has(refNorm)) {

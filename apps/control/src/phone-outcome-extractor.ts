@@ -70,6 +70,7 @@ export type PhoneOutcomeExtraction = Readonly<{
 const answerLabels = {
   price: "price",
   etaOrTime: "pickup time",
+  date: "appointment date",
   confirmationReference: "reference number",
   partNumber: "part number",
 } as const;
@@ -77,6 +78,12 @@ type AnswerKey = keyof typeof answerLabels;
 
 function requestedAnswers(goal: string): AnswerKey[] {
   const fields: AnswerKey[] = [];
+  if (
+    /\b(?:appointment date|date (?:and time )?of (?:the )?(?:appointment|visit)|fecha (?:y hora )?de (?:la )?(?:cita|visita))\b/iu.test(
+      goal,
+    )
+  )
+    fields.push("date");
   if (/\b(?:price|cost|quote|how much|precio|presupuesto|cu[aá]nto cuesta)\b/iu.test(goal))
     fields.push("price");
   if (
@@ -85,6 +92,7 @@ function requestedAnswers(goal: string): AnswerKey[] {
     )
   )
     fields.push("etaOrTime");
+  else if (fields.includes("date") && /\b(?:time|hora)\b/iu.test(goal)) fields.push("etaOrTime");
   if (
     /\b(?:reference(?: number)?|ticket number|confirmation (?:code|number)|(?:n[uú]mero de )?referencia|c[oó]digo de confirmaci[oó]n)\b(?!\s*[:#]?\s*[a-z-]*\d)/iu.test(
       goal,
@@ -117,13 +125,154 @@ function normalizeFactValue(value: string): string {
     .toLowerCase();
 }
 
-// Explicit confirmation / booking / order / ticket reference containing at least one digit.
-export function jobTickets(text: string) {
-  return extractMatches(
-    /\b(?:ticket|expediente|job|parte|orden de reparación)\b\s*(?:number|no\.?|número|id|ref(?:erence)?)?\s*(?:is|es)?\s*[:#-]?\s*((?=[a-z0-9-]*\d)[a-z0-9-]+)\b/giu,
-    text,
-    1,
+const spanishNumbers =
+  "cero uno dos tres cuatro cinco seis siete ocho nueve diez once doce trece catorce quince dieciseis diecisiete dieciocho diecinueve veinte veintiuno veintidos veintitres veinticuatro veinticinco veintiseis veintisiete veintiocho veintinueve treinta".split(
+    " ",
   );
+
+const spokenLetters: Record<string, string> = {
+  erre: "r",
+  eme: "m",
+  ele: "l",
+  efe: "f",
+  ese: "s",
+  ene: "n",
+  te: "t",
+  be: "b",
+  pe: "p",
+  equis: "x",
+};
+
+function normalizeSpokenNumbers(text: string) {
+  return normalizeFactValue(text)
+    .replace(/\btreinta y uno\b/g, "31")
+    .replace(/\bdos mil (\w+)\b/g, (all, year: string) =>
+      spanishNumbers.includes(year) ? String(2000 + spanishNumbers.indexOf(year)) : all,
+    )
+    .replace(/\b[a-z]+\b/g, (word) => {
+      const index = spanishNumbers.indexOf(word);
+      return index < 0 ? word : String(index);
+    });
+}
+
+function normalizeSpelledCode(text: string) {
+  return normalizeSpokenNumbers(text)
+    .replace(/\bguion\b/g, "-")
+    .replace(/\b[a-z]+\b/g, (word) =>
+      Object.hasOwn(spokenLetters, word) ? spokenLetters[word]! : word,
+    )
+    .replace(/\b([a-z]) de \1[a-z]+\b/g, "$1")
+    .replace(/\b([a-z])[, .-]+([a-z])\b(?=[, -]+\d)/g, "$1$2");
+}
+
+function spokenSerial(text: string) {
+  const match =
+    /^([a-z]{1,5})?[, -]*(\d(?:[, -]*\d)*)(?:[, -]*((?![ay] )[a-z])\b)?(?![a-z0-9-]|[, -]*\d)/.exec(
+      normalizeSpelledCode(text),
+    );
+  if (!match) return;
+  return [match[1], match[2]!.replace(/\D/g, ""), match[3]].filter(Boolean).join("-");
+}
+
+export function jobTickets(text: string) {
+  const tickets: string[] = [];
+  const normalized = normalizeFactValue(text);
+  for (const label of normalized.matchAll(
+    /\b(?:ticket|expediente|job|parte|orden de reparacion)\b\s*(?:number|no\.?|numero|id|ref(?:erence)?)?\s*(?:is|es)?\s*[:#-]?\s*(?:el\s+)?/g,
+  )) {
+    const tail = normalized.slice(label.index + label[0].length).split(/[!?;]/, 1)[0]!;
+    const literal = /^(?=[a-z0-9-]*\d)[a-z0-9-]+\b/.exec(tail);
+    if (literal) {
+      tickets.push(literal[0]);
+      continue;
+    }
+    const spoken = spokenSerial(tail);
+    if (spoken) tickets.push(spoken);
+  }
+  return tickets;
+}
+
+const months =
+  "enero febrero marzo abril mayo junio julio agosto septiembre octubre noviembre diciembre".split(
+    " ",
+  );
+const weekdays = "domingo lunes martes miercoles jueves viernes sabado".split(" ");
+
+function appointmentDate(clause: string) {
+  const match =
+    /\b(?:(?:el )?(lunes|martes|miercoles|jueves|viernes|sabado|domingo),? )?(\d{1,2}) de ([a-z]+)(?: (?:de |del )?(20\d\d))?\b/.exec(
+      clause,
+    );
+  if (!match)
+    return /\b(?:\d{4}-\d\d-\d\d|(?:january|february|march|april|may|june|july|august|september|october|november|december) \d{1,2}(?:st|nd|rd|th)?(?:,? 20\d\d)?)\b/.exec(
+      clause,
+    )?.[0];
+  const [, weekday, day, month, year] = match;
+  const index = months.indexOf(month!);
+  if (index < 0) return;
+  const date = new Date(Date.UTC(Number(year ?? 2000), index, Number(day)));
+  if (date.getUTCMonth() !== index || (weekday && year && weekday !== weekdays[date.getUTCDay()]))
+    return;
+  return match[0].replace(",", "");
+}
+
+const codeLabel =
+  /\b(?:codigo(?: de confirmacion)?|confirmation code)\b\s*(?:correcto\s+)?(?:es\b|is\b|:)?\s*/u;
+
+function appointmentFragment(turns: readonly TranscriptTurn[], turn: TranscriptTurn) {
+  const label = codeLabel.exec(normalizeFactValue(turn.text));
+  if (!label) return turn.text;
+  let text = turn.text;
+  // ASR may finalize the label, copula and digits separately.
+  for (let i = turn.turnIndex + 1; i < turns.length; i++) {
+    const next = turns[i]!;
+    if (next.speaker !== turn.speaker) break;
+    const fragment = normalizeSpelledCode(next.text);
+    if (!/^(?:es|is|(?:es |is )?(?:[a-z]{1,4}[, -]*)?\d[\d ,.-]*(?:[a-z])?[.!]?)$/u.test(fragment))
+      break;
+    text += " " + next.text;
+  }
+  return text;
+}
+
+function appointmentUpdate(text: string) {
+  const facts: Array<{ field: SpeakerAttributedFactField; value: string }> = [];
+  const normalized = normalizeSpokenNumbers(text);
+  for (const clause of normalized.split(
+    /(?<=[.!?;])\s*|\bpero\s+|,\s+(?:y\s+)?(?=(?:antes|ahora|no|la cita|anteriormente|el codigo|es a las|es el)\b)/u,
+  )) {
+    if (
+      /\b(?:antes|anterior|anteriormente|horario|cerrado|previously|originally|old|was|not|no|quizas?|puede|sin confirmar|pendiente)\b|[?¿]/u.test(
+        clause,
+      )
+    )
+      continue;
+    const label = codeLabel.exec(clause);
+    if (label) {
+      const serial = spokenSerial(clause.slice(label.index + label[0].length));
+      if (serial && serial.replace(/\D/g, "").length >= 2)
+        facts.push({ field: "confirmation_ref", value: serial.toUpperCase() });
+    }
+    const date = appointmentDate(clause);
+    if (date) facts.push({ field: "date", value: date });
+    const time =
+      /\b(?:a las|at)\s+([01]?\d|2[0-3])(?::([0-5]\d))?(?:\s+(de la (?:manana|tarde|noche)|am|pm))?(?:\s+en punto)?(?=\s*(?:$|[,.!;])|\s+(?:y el|del|el |con |hora))/u.exec(
+        clause,
+      );
+    if (time) {
+      const hour = Number(time[1]);
+      const pm = /tarde|noche|pm/.test(time[3] ?? "");
+      facts.push({
+        field: "eta_or_time",
+        value:
+          "a las " +
+          String(hour + (pm && hour < 12 ? 12 : 0)).padStart(2, "0") +
+          ":" +
+          (time[2] ?? "00"),
+      });
+    }
+  }
+  return facts;
 }
 
 const GENERAL_CLOSURE = /\b(?:closed|cerrad[oa]s?)\s+(?:on|los|el)\s+\p{L}+/giu;
@@ -443,8 +592,12 @@ export function extractSpeakerAttributedOutcome(
   const turns = extractTranscriptTurns(events, observedAt);
 
   const requested = requestedAnswers(context.goal);
+  const appointment = requested.includes("date");
   const transactional = TRANSACTION_GOAL.test(context.goal);
-  const knownCodes = new Set(context.goal.toLowerCase().split(/[^a-z0-9-]+/u));
+  const knownCodes = new Set([
+    ...context.goal.toLowerCase().split(/[^a-z0-9-]+/u),
+    ...jobTickets(context.goal),
+  ]);
   const facts: SpeakerAttributedFact[] = [];
   const lastAcceptedValueByField = new Map<SpeakerAttributedFactField, string>();
   let pendingAssistantReadbackIndices: number[] = [];
@@ -465,13 +618,21 @@ export function extractSpeakerAttributedOutcome(
     const rawFacts = extractFactsFromTurn(
       turn,
       sessionTag,
-      requested.includes("etaOrTime"),
+      !appointment && requested.includes("etaOrTime"),
       lastAcceptedValueByField.has("eta_or_time") ||
         Boolean(context.previousTerms?.etaOrTime) ||
         Boolean(
           prior?.speaker === "assistant" && requestedAnswers(prior.text).includes("etaOrTime"),
         ),
     );
+
+    if (appointment) {
+      for (let i = rawFacts.length - 1; i >= 0; i--) {
+        if (["date", "eta_or_time", "confirmation_ref"].includes(rawFacts[i]!.field))
+          rawFacts.splice(i, 1);
+      }
+      rawFacts.push(...appointmentUpdate(appointmentFragment(turns, turn)));
+    }
 
     if (turn.speaker === "assistant") {
       // Assistant proposals start unconfirmed (`acceptedByVenue: false`); only a subsequent
@@ -641,6 +802,7 @@ export function extractSpeakerAttributedOutcome(
   ).length;
 
   const answers = {
+    date: dateFact?.value,
     price: priceFact?.value,
     etaOrTime: etaFact?.value,
     confirmationReference: confirmationRefFact?.value,
@@ -648,7 +810,13 @@ export function extractSpeakerAttributedOutcome(
   };
   const missing = requested
     .filter((key) => !answers[key] && !context.previousTerms?.[key])
-    .map((key) => answerLabels[key]);
+    .map((key) =>
+      appointment && key === "etaOrTime"
+        ? "appointment time"
+        : appointment && key === "confirmationReference"
+          ? "confirmation code"
+          : answerLabels[key],
+    );
   const suppliedAnswer = requested.some((key) => answers[key]);
   const lastPositiveVenueTurn = Math.max(lastVenueConfirmationTurn, venueAffirmedReadbackTurn);
   const hasVenueConfirmation =
