@@ -6,6 +6,7 @@ import {
   type VoiceLocale,
 } from "@overseer/protocol";
 import { controlPrompts } from "./prompts/index.ts";
+import { formatSpokenLocalDateTime } from "./spoken-clock.ts";
 import type { DesktopAccess, DesktopOwner } from "./desktop-access.ts";
 import { note, protectText } from "./diagnostic-note.ts";
 import { createHash } from "node:crypto";
@@ -906,15 +907,14 @@ function describeConversationDevice(
     : prompts.noDeviceName;
   const detail = callDevice ? prompts.deviceDetail(label) : "";
   const delivery = wrist ? prompts.wristDelivery : "";
-  const dateLocale = locale === "es-ES" ? "es-ES" : "en-US";
   const clock = callDevice?.timeZone
     ? prompts.localClock(
-        callDevice.timeZone,
-        new Intl.DateTimeFormat(dateLocale, {
+        formatSpokenLocalDateTime(Date.now(), {
           timeZone: callDevice.timeZone,
-          dateStyle: "full",
-          timeStyle: "short",
-        }).format(new Date()),
+          locale,
+          includeYear: true,
+        }).formatted,
+        driver ? callDevice.timeZone : undefined,
       )
     : "";
   const identity = prompts.conversationDeviceIdentity(surface, detail, delivery, clock);

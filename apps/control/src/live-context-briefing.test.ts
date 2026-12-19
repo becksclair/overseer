@@ -214,6 +214,8 @@ describe("owner Live startup briefing", () => {
     );
     const block = briefing.instructionsBlock!;
     expect(block).toContain("[overseer_owner_briefing as_of=call_start untrusted_data=true]");
+    expect(block).toContain("Current time: Saturday, December 19, 9:45 in the morning.");
+    expect(block).not.toContain("Europe/Madrid");
     expect(block).toContain("Bex lives in Madrid");
     expect(block).toContain("cursed plans");
     // Relationship memories appear before shared memories.
@@ -389,14 +391,18 @@ describe("owner Live startup briefing", () => {
       locale: "es-ES",
     });
 
-    expect(briefing.instructionsBlock).toContain("Hora actual:");
+    expect(briefing.instructionsBlock).toContain(
+      "Hora actual: sábado, 19 de diciembre, las 9:45 de la mañana.",
+    );
+    expect(briefing.instructionsBlock).not.toContain("Europe/Madrid");
     expect(briefing.instructionsBlock).toContain("Sobre Bex y vuestra relación:");
     expect(briefing.instructionsBlock).toContain("Llamadas recientes e hilos abiertos");
     expect(briefing.instructionsBlock).toContain("Esperando por Bex (prioridad máxima");
     expect(briefing.instructionsBlock).toContain("esperando aprobación/respuesta");
     expect(briefing.instructionsBlock).not.toContain("Current time:");
     expect(briefing.instructionsBlock).not.toContain("Waiting on Bex");
-    expect(briefing.greetingHint).toContain("por la mañana");
+    expect(briefing.greetingHint).toContain("sábado, 19 de diciembre, las 9:45 de la mañana");
+    expect(briefing.greetingHint).not.toContain("Europe/Madrid");
     expect(briefing.greetingHint).toContain("hace 10 h");
     expect(briefing.greetingHint).toContain("sonaba cansada o agobiada");
 

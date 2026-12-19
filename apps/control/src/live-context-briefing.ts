@@ -24,6 +24,7 @@ import {
   type PersonalReferenceReadBinding,
 } from "./personal-reference-tool.ts";
 import type { ScheduledReminder } from "./reminders.ts";
+import { formatSpokenLocalDateTime } from "./spoken-clock.ts";
 import type { SessionPlan } from "@overseer/protocol";
 import type { WorkGraphSnapshot } from "./work-graph.ts";
 
@@ -584,64 +585,6 @@ export function formatHindsightMemories(
   return takeWithinBytes(lines, maxBytes);
 }
 
-function resolveHostTimeZone(): string | undefined {
-  try {
-    return Intl.DateTimeFormat().resolvedOptions().timeZone || undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-function formatClockCue(
-  nowMs: number,
-  timeZone: string | undefined,
-  locale: VoiceLocale,
-): { timeOfDay: string; formatted: string; resolvedZone?: string } {
-  const resolvedZone = timeZone || resolveHostTimeZone();
-  const dateLocale = locale === "es-ES" ? "es-ES" : "en-US";
-  const now = new Date(nowMs);
-  let hour = now.getHours();
-  let formatted = now.toISOString();
-  try {
-    const parts = new Intl.DateTimeFormat("en-US", {
-      ...(resolvedZone ? { timeZone: resolvedZone } : {}),
-      hour: "numeric",
-      hour12: false,
-    }).formatToParts(now);
-    const hourPart = Number(parts.find((p) => p.type === "hour")?.value);
-    if (Number.isFinite(hourPart)) hour = hourPart % 24;
-    formatted = new Intl.DateTimeFormat(dateLocale, {
-      ...(resolvedZone ? { timeZone: resolvedZone } : {}),
-      weekday: "long",
-      month: "short",
-      day: "numeric",
-      hour: "numeric",
-      minute: "2-digit",
-    }).format(now);
-  } catch {
-    // Keep ISO fallback.
-  }
-  const timeOfDay =
-    locale === "es-ES"
-      ? hour < 5
-        ? "de madrugada"
-        : hour < 12
-          ? "por la mañana"
-          : hour < 20
-            ? "por la tarde"
-            : "por la noche"
-      : hour < 5
-        ? "late night"
-        : hour < 12
-          ? "morning"
-          : hour < 17
-            ? "afternoon"
-            : hour < 21
-              ? "evening"
-              : "night";
-  return { timeOfDay, formatted, resolvedZone };
-}
-
 function formatEventTime(
   iso: string,
   allDay: boolean | undefined,
@@ -834,7 +777,10 @@ export class LiveContextBriefingBuilder {
       : (this.sources.now?.() ?? Date.now());
     const locale: VoiceLocale = input.locale ?? "en";
     const effectiveTimeZone = input.timeZone ?? fixture?.timeZone;
-    const clock = formatClockCue(nowMs, effectiveTimeZone, locale);
+    const clock = formatSpokenLocalDateTime(nowMs, {
+      timeZone: effectiveTimeZone,
+      locale,
+    });
     const budgetMs = this.sources.preconnectBudgetMs ?? DEFAULT_PRECONNECT_BUDGET_MS;
 
     const isEs = locale === "es-ES";
@@ -934,11 +880,8 @@ export class LiveContextBriefingBuilder {
       t3Lines.length > 0;
 
     if (hasSubstantiveContext) {
-      const timeMeta = clock.resolvedZone
-        ? `${clock.formatted} (${clock.resolvedZone}, ${clock.timeOfDay})`
-        : `${clock.formatted} (${clock.timeOfDay})`;
       sectionEntries.push([
-        { text: isEs ? `Hora actual: ${timeMeta}.` : `Current time: ${timeMeta}.` },
+        { text: isEs ? `Hora actual: ${clock.formatted}.` : `Current time: ${clock.formatted}.` },
       ]);
 
       const aboutEntries = takeEntriesWithinBytes(
@@ -1139,7 +1082,7 @@ export class LiveContextBriefingBuilder {
           latestEpisode.openLoops.length > 0
             ? ` Hilo pendiente de entonces: ${clean(latestEpisode.openLoops[0]!, 90)}.`
             : "";
-        greetingHint = `Es ${clock.timeOfDay} (${clock.formatted}). Tu última llamada con Bex fue ${age}.${toneNote}${loopHint} Todavía no ha hablado: no comentes cómo suena su voz ahora mismo; abre breve y cercana dejándole hueco, sin soltar la agenda ni enumerar tareas en el saludo.`;
+        greetingHint = `Es ${clock.formatted}. Tu última llamada con Bex fue ${age}.${toneNote}${loopHint} Todavía no ha hablado: no comentes cómo suena su voz ahora mismo; abre breve y cercana dejándole hueco, sin soltar la agenda ni enumerar tareas en el saludo.`;
       } else {
         const toneNote =
           latestEpisode.registerArc === "upset"
@@ -1151,12 +1094,12 @@ export class LiveContextBriefingBuilder {
           latestEpisode.openLoops.length > 0
             ? ` Unfinished thread from then: ${clean(latestEpisode.openLoops[0]!, 90)}.`
             : "";
-        greetingHint = `It is ${clock.timeOfDay} (${clock.formatted}). Your last call with Bex was ${age}.${toneNote}${loopHint} She has not spoken yet—do not comment on how she sounds right now; keep your opening brief and warm and leave space for her, without reciting an agenda or listing tasks.`;
+        greetingHint = `It is ${clock.formatted}. Your last call with Bex was ${age}.${toneNote}${loopHint} She has not spoken yet—do not comment on how she sounds right now; keep your opening brief and warm and leave space for her, without reciting an agenda or listing tasks.`;
       }
     } else if (hasSubstantiveContext) {
       greetingHint = isEs
-        ? `Es ${clock.timeOfDay} (${clock.formatted}). Todavía no ha hablado: salúdala breve y con naturalidad según la hora del día, sin enumerar su agenda ni sus tareas.`
-        : `It is ${clock.timeOfDay} (${clock.formatted}). She has not spoken yet—greet her briefly and naturally for the time of day without listing her calendar or tasks.`;
+        ? `Es ${clock.formatted}. Todavía no ha hablado: salúdala breve y con naturalidad según la hora del día, sin enumerar su agenda ni sus tareas.`
+        : `It is ${clock.formatted}. She has not spoken yet—greet her briefly and naturally for the time of day without listing her calendar or tasks.`;
     }
 
     // Any slow source that missed the pre-connect budget can still land quietly right after connect.

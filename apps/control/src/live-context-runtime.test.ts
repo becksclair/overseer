@@ -205,8 +205,9 @@ describe("GPT-Live owner context integration", () => {
       });
       expect(res1.status).toBe(200);
       expect(createdCalls[0]!.instructions).toContain(
-        "when this context was prepared (Europe/Madrid)",
+        "Local date and time when this context was prepared:",
       );
+      expect(createdCalls[0]!.instructions).not.toContain("Europe/Madrid");
       expect(createdCalls[0]!.instructions).toContain("Bex builds Overseer");
       expect(createdCalls[0]!.instructions).toContain("cursed plans");
       expect(createdCalls[0]!.instructions).toContain("Auth middleware cleanup");
