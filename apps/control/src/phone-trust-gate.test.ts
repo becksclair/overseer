@@ -6,10 +6,14 @@ import { HindsightLiveQueue } from "./hindsight-live.ts";
 import { HindsightReceipts } from "./hindsight-receipts.ts";
 import { addDiagnosticSink } from "./diagnostic-note.ts";
 import { clearRuntimeSecrets, sanitize } from "./diagnostic-sanitize.ts";
+import { loadBundledPersonas } from "@overseer/personas";
 import {
   DEFAULT_PASSPHRASE_MAX_ATTEMPTS,
   DEFAULT_PASSPHRASE_WINDOW_MS,
+  OWNER_VERIFICATION_CHIME_TOKEN,
+  OWNER_VERIFICATION_SPOKEN_PHRASES,
   PhoneTrustGate,
+  buildPhoneVerificationCue,
   createPhoneTrustGate,
   isEnrolledOwnerNumber,
   normalizeE164PhoneNumber,
@@ -20,6 +24,17 @@ import {
   type PhoneAuthLockoutEvent,
   type PhoneAuthUpgradeEvent,
 } from "./phone-trust-gate.ts";
+import {
+  PhoneAuthThrottle,
+  PhoneEnrolledDeviceUnlockCoordinator,
+  type PhoneAuthSecurityAlert,
+} from "./phone-auth-throttle.ts";
+import {
+  buildOwnerLockedVerificationPrompt,
+  buildOwnerLockoutPrompt,
+  buildOwnerUnlockedHotSwapPrompt,
+  buildPhoneCallContextBlock,
+} from "./phone-call-prompt.ts";
 import { Ledger } from "./ledger.ts";
 
 const OWNER_NUMBER = "+34669910242";
@@ -342,6 +357,8 @@ describe("phone trust gate", () => {
       fromTrustTier: "external_phone",
       toTrustTier: "owner",
       attemptsUsed: 1,
+      unlockMethod: "passphrase",
+      verificationCue: buildPhoneVerificationCue("passphrase"),
       upgradedAt: new Date(START_MS).toISOString(),
     });
     expect(upgrades).toHaveLength(1);
@@ -893,5 +910,407 @@ describe("phone trust gate", () => {
     });
     expect(gate).toBeInstanceOf(PhoneTrustGate);
     expect(gate.authState).toBe("owner_locked");
+  });
+
+  test("cross-call rolling failed attempts trigger owner_auth_cooldown and fail closed to external_public", async () => {
+    let now = START_MS;
+    const syntheticOwner = "+34600000111";
+    const alerts: PhoneAuthSecurityAlert[] = [];
+    const throttle = new PhoneAuthThrottle({
+      rollingWindowMs: 15 * 60_000,
+      maxFailedAttempts: 5,
+      cooldownScheduleMs: [5 * 60_000, 30 * 60_000],
+      alertThresholdAttempts: 3,
+      alertCooldownMs: 60_000,
+      now: () => now,
+      onSecurityAlert: (alert) => alerts.push(alert),
+    });
+    const fmt = makeVerifier();
+
+    // Call 1: 3 failed attempts -> per-call lockout, 3/5 rolling attempts used.
+    const gate1 = await createPhoneTrustGate({
+      callId: "cross-1",
+      callerId: syntheticOwner,
+      ownerPhoneNumbers: [syntheticOwner],
+      verifier: fmt.verifier,
+      throttle,
+      now: () => now,
+    });
+    expect(gate1.authState).toBe("owner_locked");
+    expect((await gate1.handleCallerUtterance("guess one")).outcome).toBe("failed");
+    expect((await gate1.handleCallerUtterance("guess two")).outcome).toBe("failed");
+    expect((await gate1.handleCallerUtterance("guess three")).outcome).toBe("locked_out");
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]?.kind).toBe("repeated_failed_attempts");
+
+    // Call 2 (2 min later): 2 more failed attempts hit 5/5 -> cooldown triggers immediately on attempt 2!
+    now += 2 * 60_000;
+    const gate2 = await createPhoneTrustGate({
+      callId: "cross-2",
+      callerId: syntheticOwner,
+      ownerPhoneNumbers: [syntheticOwner],
+      verifier: fmt.verifier,
+      throttle,
+      now: () => now,
+    });
+    expect(gate2.authState).toBe("owner_locked");
+    expect((await gate2.handleCallerUtterance("guess four")).outcome).toBe("failed");
+    const fifth = await gate2.handleCallerUtterance("guess five");
+    expect(fifth).toMatchObject({
+      outcome: "locked_out",
+      lockoutReason: "cooldown",
+      authState: "owner_locked",
+      trustTier: "external_phone",
+    });
+
+    // Call 3 during cooldown: fails closed silently to external_public (`owner_auth_cooldown`)!
+    now += 60_000;
+    const verifyCountBefore = fmt.verifiedTexts.length;
+    const gate3 = await createPhoneTrustGate({
+      callId: "cross-3",
+      callerId: syntheticOwner,
+      ownerPhoneNumbers: [syntheticOwner],
+      verifier: fmt.verifier,
+      throttle,
+      now: () => now,
+    });
+    expect(gate3.routeReason).toBe("owner_auth_cooldown");
+    expect(gate3.authState).toBe("external_public");
+    expect(gate3.trustTier).toBe("external_phone");
+    expect(gate3.verificationCue).toBeUndefined();
+    const attemptDuringCooldown = await gate3.handleCallerUtterance(PASSPHRASE);
+    expect(attemptDuringCooldown).toMatchObject({
+      outcome: "not_applicable",
+      authState: "external_public",
+      trustTier: "external_phone",
+      sanitizedText: REDACTED_PASSPHRASE_MARKER,
+    });
+    expect(fmt.verifiedTexts).toHaveLength(verifyCountBefore);
+
+    // Zero spoken guess text or raw passphrase ever appears in discreet security alerts.
+    const serializedAlerts = JSON.stringify(alerts);
+    expect(serializedAlerts).not.toContain("guess one");
+    expect(serializedAlerts).not.toContain("guess five");
+    expect(serializedAlerts).not.toContain(PASSPHRASE);
+    expect(serializedAlerts).not.toContain(syntheticOwner);
+
+    // After 5-min cooldown expires, Call 4 enters owner_locked and can unlock normally.
+    now += 4 * 60_000 + 1;
+    const gate4 = await createPhoneTrustGate({
+      callId: "cross-4",
+      callerId: syntheticOwner,
+      ownerPhoneNumbers: [syntheticOwner],
+      verifier: fmt.verifier,
+      throttle,
+      now: () => now,
+    });
+    expect(gate4.routeReason).toBe("owner_passphrase_required");
+    expect(gate4.authState).toBe("owner_locked");
+    const unlocked = await gate4.handleCallerUtterance(PASSPHRASE);
+    expect(unlocked.outcome).toBe("unlocked");
+    expect(throttle.checkStatus(syntheticOwner).totalLockouts).toBe(0);
+  });
+
+  test("enrolled-device unlock happy path, replay/expiry/wrong-callId rejection, and fail-closed boundaries", async () => {
+    let now = START_MS;
+    const syntheticOwner = "+34600000111";
+    const fmt = makeVerifier();
+    const coordinator = new PhoneEnrolledDeviceUnlockCoordinator({
+      challengeTtlMs: 30_000,
+      isEnrolledDevice: (id) => id === "mac-owner-1",
+      requireLocalUserPresence: true,
+      now: () => now,
+    });
+    const upgrades: PhoneAuthUpgradeEvent[] = [];
+
+    const gate = await createPhoneTrustGate({
+      callId: "dev-unlock-1",
+      callerId: syntheticOwner,
+      ownerPhoneNumbers: [syntheticOwner],
+      verifier: fmt.verifier,
+      enrolledDeviceUnlock: coordinator,
+      now: () => now,
+      onAuthUpgrade: (event) => upgrades.push(event),
+    });
+
+    expect(gate.verificationCue).toBeUndefined();
+    expect(gate.snapshot().verificationCue).toBeUndefined();
+
+    const challenge = gate.issueEnrolledDeviceUnlockChallenge("mac-owner-1");
+    expect(challenge).toBeDefined();
+
+    // Wrong callId fails closed
+    const wrongCall = await gate.unlockViaEnrolledDevice({
+      callId: "wrong-call",
+      enrolledDeviceId: "mac-owner-1",
+      oneTimeChallengeNonce: challenge!.oneTimeChallengeNonce,
+      deviceAuthenticated: true,
+      localUserPresenceVerified: true,
+    });
+    expect(wrongCall).toMatchObject({ outcome: "rejected", reason: "call_id_mismatch" });
+    expect(gate.authState).toBe("owner_locked");
+
+    // Happy path unlocks with unmistakable verificationCue
+    const unlocked = await gate.unlockViaEnrolledDevice({
+      callId: "dev-unlock-1",
+      enrolledDeviceId: "mac-owner-1",
+      oneTimeChallengeNonce: challenge!.oneTimeChallengeNonce,
+      deviceAuthenticated: true,
+      localUserPresenceVerified: true,
+    });
+    expect(unlocked).toMatchObject({
+      outcome: "unlocked",
+      authState: "owner_unlocked",
+      trustTier: "owner",
+      unlockMethod: "enrolled_device",
+      enrolledDeviceId: "mac-owner-1",
+      verificationCue: {
+        chimeToken: OWNER_VERIFICATION_CHIME_TOKEN,
+        spokenPhraseByLocale: OWNER_VERIFICATION_SPOKEN_PHRASES,
+        unlockMethod: "enrolled_device",
+        enrolledDeviceId: "mac-owner-1",
+      },
+    });
+    expect(gate.verificationCue).toEqual(
+      buildPhoneVerificationCue("enrolled_device", "mac-owner-1"),
+    );
+    expect(gate.snapshot().verificationCue).toEqual(gate.verificationCue);
+    expect(upgrades).toHaveLength(1);
+
+    // Replay on same gate returns already_unlocked without firing a second upgrade event
+    const replaySame = await gate.unlockViaEnrolledDevice({
+      callId: "dev-unlock-1",
+      enrolledDeviceId: "mac-owner-1",
+      oneTimeChallengeNonce: challenge!.oneTimeChallengeNonce,
+      deviceAuthenticated: true,
+      localUserPresenceVerified: true,
+    });
+    expect(replaySame.outcome).toBe("already_unlocked");
+    expect(upgrades).toHaveLength(1);
+
+    // Replay of consumed nonce on a brand-new call is rejected
+    const gate2 = await createPhoneTrustGate({
+      callId: "dev-unlock-2",
+      callerId: syntheticOwner,
+      ownerPhoneNumbers: [syntheticOwner],
+      verifier: fmt.verifier,
+      enrolledDeviceUnlock: coordinator,
+      now: () => now,
+    });
+    const c2 = gate2.issueEnrolledDeviceUnlockChallenge("mac-owner-1")!;
+    now += 30_000;
+    const expired = await gate2.unlockViaEnrolledDevice({
+      callId: "dev-unlock-2",
+      enrolledDeviceId: "mac-owner-1",
+      oneTimeChallengeNonce: c2.oneTimeChallengeNonce,
+      deviceAuthenticated: true,
+      localUserPresenceVerified: true,
+    });
+    expect(expired).toMatchObject({ outcome: "rejected", reason: "challenge_expired" });
+    expect(gate2.authState).toBe("owner_locked");
+
+    // Non-owner external_public and ownerNumberTestBypass can NEVER escalate via enrolled-device unlock
+    const publicGate = await createPhoneTrustGate({
+      callId: "public-no-escalate",
+      callerId: "+34600000999",
+      ownerPhoneNumbers: [syntheticOwner],
+      verifier: fmt.verifier,
+      enrolledDeviceUnlock: coordinator,
+      now: () => now,
+    });
+    expect(publicGate.issueEnrolledDeviceUnlockChallenge("mac-owner-1")).toBeUndefined();
+    const publicAttempt = await publicGate.unlockViaEnrolledDevice({
+      callId: "public-no-escalate",
+      enrolledDeviceId: "mac-owner-1",
+      oneTimeChallengeNonce: c2.oneTimeChallengeNonce,
+      deviceAuthenticated: true,
+      localUserPresenceVerified: true,
+    });
+    expect(publicAttempt).toMatchObject({
+      outcome: "not_applicable",
+      reason: "external_public",
+      authState: "external_public",
+      trustTier: "external_phone",
+    });
+
+    const bypassGate = await createPhoneTrustGate({
+      callId: "bypass-no-escalate",
+      callerId: syntheticOwner,
+      ownerPhoneNumbers: [syntheticOwner],
+      ownerNumberTestBypass: true,
+      verifier: fmt.verifier,
+      enrolledDeviceUnlock: coordinator,
+      now: () => now,
+    });
+    expect(bypassGate.issueEnrolledDeviceUnlockChallenge("mac-owner-1")).toBeUndefined();
+    const bypassAttempt = await bypassGate.unlockViaEnrolledDevice({
+      callId: "bypass-no-escalate",
+      enrolledDeviceId: "mac-owner-1",
+      oneTimeChallengeNonce: c2.oneTimeChallengeNonce,
+      deviceAuthenticated: true,
+      localUserPresenceVerified: true,
+    });
+    expect(bypassAttempt).toMatchObject({ outcome: "not_applicable", reason: "external_public" });
+
+    // Ended call fails closed and revokes challenge
+    const endedGate = await createPhoneTrustGate({
+      callId: "ended-call",
+      callerId: syntheticOwner,
+      ownerPhoneNumbers: [syntheticOwner],
+      verifier: fmt.verifier,
+      enrolledDeviceUnlock: coordinator,
+      now: () => now,
+    });
+    const endedChallenge = endedGate.issueEnrolledDeviceUnlockChallenge("mac-owner-1")!;
+    endedGate.markCallEnded();
+    const afterEnd = await endedGate.unlockViaEnrolledDevice({
+      callId: "ended-call",
+      enrolledDeviceId: "mac-owner-1",
+      oneTimeChallengeNonce: endedChallenge.oneTimeChallengeNonce,
+      deviceAuthenticated: true,
+      localUserPresenceVerified: true,
+    });
+    expect(afterEnd).toMatchObject({ outcome: "rejected", reason: "call_ended" });
+    expect(endedGate.authState).toBe("owner_locked");
+  });
+
+  test("enrolled-device unlock fails closed during active cross-call cooldown", async () => {
+    let now = START_MS;
+    const syntheticOwner = "+34600000111";
+    const throttle = new PhoneAuthThrottle({
+      maxFailedAttempts: 2,
+      cooldownScheduleMs: [5 * 60_000],
+      now: () => now,
+    });
+    const coordinator = new PhoneEnrolledDeviceUnlockCoordinator({ now: () => now });
+    const fmt = makeVerifier();
+
+    const gate = await createPhoneTrustGate({
+      callId: "cooldown-device-1",
+      callerId: syntheticOwner,
+      ownerPhoneNumbers: [syntheticOwner],
+      verifier: fmt.verifier,
+      throttle,
+      enrolledDeviceUnlock: coordinator,
+      now: () => now,
+    });
+    const challenge = gate.issueEnrolledDeviceUnlockChallenge("mac-owner-1")!;
+
+    // Trigger cross-call cooldown from another call while gate is open.
+    throttle.recordFailedAttempt(syntheticOwner, "other-call");
+    throttle.recordFailedAttempt(syntheticOwner, "other-call");
+    expect(throttle.checkStatus(syntheticOwner).inCooldown).toBe(true);
+
+    const result = await gate.unlockViaEnrolledDevice({
+      callId: "cooldown-device-1",
+      enrolledDeviceId: "mac-owner-1",
+      oneTimeChallengeNonce: challenge.oneTimeChallengeNonce,
+      deviceAuthenticated: true,
+    });
+    expect(result).toMatchObject({
+      outcome: "locked_out",
+      lockoutReason: "cooldown",
+      authState: "owner_locked",
+      trustTier: "external_phone",
+    });
+    expect(gate.verificationCue).toBeUndefined();
+  });
+
+  test("concurrent spoken passphrase and enrolled-device unlock serialize without racing or double-unlock", async () => {
+    const release = deferred<void>();
+    const fmt = makeVerifier({
+      onVerify: async () => {
+        await release.promise;
+      },
+    });
+    const coordinator = new PhoneEnrolledDeviceUnlockCoordinator({ now: () => START_MS });
+    const upgrades: PhoneAuthUpgradeEvent[] = [];
+    const gate = await createPhoneTrustGate({
+      callId: "race-call",
+      callerId: "+34600000111",
+      ownerPhoneNumbers: ["+34600000111"],
+      verifier: fmt.verifier,
+      enrolledDeviceUnlock: coordinator,
+      now: () => START_MS,
+      onAuthUpgrade: (event) => upgrades.push(event),
+    });
+    const challenge = gate.issueEnrolledDeviceUnlockChallenge("mac-owner-1")!;
+
+    const spokenPromise = gate.handleCallerUtterance(PASSPHRASE);
+    const devicePromise = gate.unlockViaEnrolledDevice({
+      callId: "race-call",
+      enrolledDeviceId: "mac-owner-1",
+      oneTimeChallengeNonce: challenge.oneTimeChallengeNonce,
+      deviceAuthenticated: true,
+    });
+    release.resolve();
+
+    const [spokenResult, deviceResult] = await Promise.all([spokenPromise, devicePromise]);
+    expect(spokenResult.outcome).toBe("unlocked");
+    expect(deviceResult.outcome).toBe("already_unlocked");
+    expect(upgrades).toHaveLength(1);
+    expect(upgrades[0]?.unlockMethod).toBe("passphrase");
+  });
+
+  test("verificationCue is emitted ONLY on owner_unlocked and prompts enforce cue discipline", async () => {
+    const fmt = makeVerifier();
+    const publicGate = await createPhoneTrustGate({
+      callId: "cue-public",
+      callerId: "+34600000999",
+      ownerPhoneNumbers: ["+34600000111"],
+      verifier: fmt.verifier,
+      now: () => START_MS,
+    });
+    expect(publicGate.verificationCue).toBeUndefined();
+    expect(publicGate.snapshot().verificationCue).toBeUndefined();
+
+    const lockedGate = await createPhoneTrustGate({
+      callId: "cue-locked",
+      callerId: "+34600000111",
+      ownerPhoneNumbers: ["+34600000111"],
+      verifier: fmt.verifier,
+      now: () => START_MS,
+    });
+    expect(lockedGate.verificationCue).toBeUndefined();
+    expect(lockedGate.snapshot().verificationCue).toBeUndefined();
+
+    const unlocked = await lockedGate.handleCallerUtterance(PASSPHRASE);
+    expect(unlocked.outcome).toBe("unlocked");
+    expect(lockedGate.verificationCue).toEqual(buildPhoneVerificationCue("passphrase"));
+    expect(lockedGate.snapshot().verificationCue).toEqual(buildPhoneVerificationCue("passphrase"));
+
+    const personas = loadBundledPersonas();
+    const ownerPersona = personas.get("sky");
+    const unlockedEn = buildOwnerUnlockedHotSwapPrompt({
+      ownerPersona,
+      locale: "en",
+      verificationCue: lockedGate.verificationCue,
+    });
+    const unlockedEs = buildOwnerUnlockedHotSwapPrompt({
+      ownerPersona,
+      locale: "es-ES",
+      verificationCue: lockedGate.verificationCue,
+    });
+    expect(unlockedEn).toContain(OWNER_VERIFICATION_SPOKEN_PHRASES.en);
+    expect(unlockedEs).toContain(OWNER_VERIFICATION_SPOKEN_PHRASES["es-ES"]);
+
+    const lockedPromptEn = buildOwnerLockedVerificationPrompt({ locale: "en" });
+    const lockedPromptEs = buildOwnerLockedVerificationPrompt({ locale: "es-ES" });
+    expect(lockedPromptEn).toContain("NEVER speak the owner verification cue");
+    expect(lockedPromptEs).toContain("NUNCA pronuncies la señal de verificación");
+
+    const publicContextEn = buildPhoneCallContextBlock({
+      callDirection: "inbound",
+      locale: "en",
+      allowOwnerEscalation: false,
+    });
+    expect(publicContextEn).toContain("verify_expected_delivery");
+    expect(publicContextEn).toContain("NEVER speak the owner verification cue");
+
+    // Cooldown lockout prompt does not leak cooldown state or timer duration.
+    const cooldownLockoutPrompt = buildOwnerLockoutPrompt({ locale: "en", reason: "cooldown" });
+    expect(cooldownLockoutPrompt).toContain(
+      "reveal ZERO personal data, tools, or lockout/cooldown details",
+    );
   });
 });

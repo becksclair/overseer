@@ -4,15 +4,58 @@ import {
   trustTierForPhoneAuthState,
   type PhoneAuthState,
   type TrustTier,
+  type VoiceLocale,
 } from "@overseer/protocol";
 import { note, protectText } from "./diagnostic-note.ts";
 import { registerRuntimePassphrase } from "./diagnostic-sanitize.ts";
+import type {
+  EnrolledDeviceUnlockApproval,
+  EnrolledDeviceUnlockChallenge,
+  EnrolledDeviceUnlockRejectionReason,
+  PhoneAuthThrottle,
+  PhoneEnrolledDeviceUnlockCoordinator,
+} from "./phone-auth-throttle.ts";
 
 /** Maximum failed spoken passphrase attempts before permanent per-call lockout. */
 export const DEFAULT_PASSPHRASE_MAX_ATTEMPTS = 3;
 
 /** Maximum verification window (ms) before permanent per-call lockout. */
 export const DEFAULT_PASSPHRASE_WINDOW_MS = 60_000;
+
+/** Non-secret chime/audio token emitted ONLY upon transitioning into `owner_unlocked`. */
+export const OWNER_VERIFICATION_CHIME_TOKEN = "owner_verified_chime" as const;
+
+/** Deterministic, non-secret confirmation phrases emitted ONLY on `owner_unlocked`. */
+export const OWNER_VERIFICATION_SPOKEN_PHRASES: Readonly<Record<VoiceLocale, string>> =
+  Object.freeze({
+    en: "Owner mode verified.",
+    "es-ES": "Modo propietario verificado.",
+  });
+
+export type PhoneAuthUnlockMethod = "passphrase" | "enrolled_device";
+
+/**
+ * Unmistakable non-secret verification cue exposed ONLY after `owner_unlocked`.
+ * NEVER exposed while `owner_locked` or `external_public`.
+ */
+export type PhoneVerificationCue = Readonly<{
+  chimeToken: typeof OWNER_VERIFICATION_CHIME_TOKEN;
+  spokenPhraseByLocale: Readonly<Record<VoiceLocale, string>>;
+  unlockMethod: PhoneAuthUnlockMethod;
+  enrolledDeviceId?: string;
+}>;
+
+export function buildPhoneVerificationCue(
+  unlockMethod: PhoneAuthUnlockMethod,
+  enrolledDeviceId?: string,
+): PhoneVerificationCue {
+  return Object.freeze({
+    chimeToken: OWNER_VERIFICATION_CHIME_TOKEN,
+    spokenPhraseByLocale: OWNER_VERIFICATION_SPOKEN_PHRASES,
+    unlockMethod,
+    ...(unlockMethod === "enrolled_device" && enrolledDeviceId ? { enrolledDeviceId } : {}),
+  });
+}
 
 /**
  * Injectable verifier contract backed by Track 1A's encrypted `PhoneLinePassphraseStore`
@@ -28,9 +71,10 @@ export type PhoneTrustRouteReason =
   | "external_caller"
   | "owner_test_bypass"
   | "passphrase_not_configured"
+  | "owner_auth_cooldown"
   | "owner_passphrase_required";
 
-export type PhoneLockoutReason = "max_attempts" | "timeout";
+export type PhoneLockoutReason = "max_attempts" | "timeout" | "cooldown";
 
 export type PhoneAuthUpgradeEvent = Readonly<{
   callId: string;
@@ -39,6 +83,9 @@ export type PhoneAuthUpgradeEvent = Readonly<{
   fromTrustTier: "external_phone";
   toTrustTier: "owner";
   attemptsUsed: number;
+  unlockMethod: PhoneAuthUnlockMethod;
+  enrolledDeviceId?: string;
+  verificationCue: PhoneVerificationCue;
   upgradedAt: string;
 }>;
 
@@ -58,6 +105,10 @@ export type PhoneTrustGateConfig = {
   /** When true, an enrolled owner number enters live external roleplay (`external_public`). */
   ownerNumberTestBypass?: boolean;
   verifier?: PassphraseVerifier;
+  /** Optional cross-call rolling failed-attempt throttle and cooldown manager. */
+  throttle?: PhoneAuthThrottle;
+  /** Optional challenge-bound enrolled-device unlock coordinator. */
+  enrolledDeviceUnlock?: PhoneEnrolledDeviceUnlockCoordinator;
   /** Defaults to 3. */
   maxAttempts?: number;
   /** Defaults to 60_000ms. */
@@ -80,6 +131,8 @@ export type PhoneUtteranceAuthResult =
       remainingAttempts: number;
       sanitizedText: string;
       excludeFromHindsight: true;
+      unlockMethod: "passphrase";
+      verificationCue: PhoneVerificationCue;
       upgradeEvent: PhoneAuthUpgradeEvent;
     }
   | {
@@ -134,6 +187,46 @@ export type PhoneUtteranceAuthResult =
       excludeFromHindsight: boolean;
     };
 
+export type PhoneEnrolledDeviceUnlockResult =
+  | {
+      outcome: "unlocked";
+      authState: "owner_unlocked";
+      trustTier: "owner";
+      lockedOut: false;
+      unlockMethod: "enrolled_device";
+      enrolledDeviceId: string;
+      verificationCue: PhoneVerificationCue;
+      upgradeEvent: PhoneAuthUpgradeEvent;
+    }
+  | {
+      outcome: "already_unlocked";
+      authState: "owner_unlocked";
+      trustTier: "owner";
+      lockedOut: false;
+      verificationCue: PhoneVerificationCue;
+    }
+  | {
+      outcome: "locked_out";
+      lockoutReason: PhoneLockoutReason;
+      authState: "owner_locked";
+      trustTier: "external_phone";
+      lockedOut: true;
+    }
+  | {
+      outcome: "not_applicable";
+      reason: "external_public" | "enrolled_device_unlock_not_configured";
+      authState: "external_public" | "owner_locked";
+      trustTier: "external_phone";
+      lockedOut: boolean;
+    }
+  | {
+      outcome: "rejected";
+      reason: EnrolledDeviceUnlockRejectionReason;
+      authState: "owner_locked";
+      trustTier: "external_phone";
+      lockedOut: boolean;
+    };
+
 export type PhoneTrustSnapshot = Readonly<{
   callId: string;
   authState: PhoneAuthState;
@@ -144,6 +237,8 @@ export type PhoneTrustSnapshot = Readonly<{
   attemptsUsed: number;
   maxAttempts: number;
   remainingAttempts: number;
+  unlockMethod?: PhoneAuthUnlockMethod;
+  verificationCue?: PhoneVerificationCue;
 }>;
 
 const E164_PATTERN = /^\+[1-9]\d{6,14}$/u;
@@ -284,7 +379,10 @@ export function shouldExcludePhoneTurnFromHindsight(
 export class PhoneTrustGate {
   readonly callId: string;
   readonly routeReason: PhoneTrustRouteReason;
+  readonly #normalizedCallerId: string | undefined;
   readonly #verifier: PassphraseVerifier | undefined;
+  readonly #throttle: PhoneAuthThrottle | undefined;
+  readonly #enrolledDeviceUnlock: PhoneEnrolledDeviceUnlockCoordinator | undefined;
   readonly #maxAttempts: number;
   readonly #verificationWindowMs: number;
   readonly #startedAtMs: number;
@@ -298,14 +396,20 @@ export class PhoneTrustGate {
   #attemptsUsed = 0;
   #lockedOut = false;
   #lockoutReason: PhoneLockoutReason | undefined;
+  #unlockMethod: PhoneAuthUnlockMethod | undefined;
+  #verificationCue: PhoneVerificationCue | undefined;
+  #ended = false;
   #unlockingUtteranceNormalized: string | undefined;
   #serial: Promise<unknown> = Promise.resolve();
 
   private constructor(params: {
     callId: string;
+    normalizedCallerId: string | undefined;
     authState: PhoneAuthState;
     routeReason: PhoneTrustRouteReason;
     verifier: PassphraseVerifier | undefined;
+    throttle: PhoneAuthThrottle | undefined;
+    enrolledDeviceUnlock: PhoneEnrolledDeviceUnlockCoordinator | undefined;
     maxAttempts: number;
     verificationWindowMs: number;
     startedAtMs: number;
@@ -315,10 +419,13 @@ export class PhoneTrustGate {
     onLockout: ((event: PhoneAuthLockoutEvent) => void) | undefined;
   }) {
     this.callId = params.callId;
+    this.#normalizedCallerId = params.normalizedCallerId;
     this.#authState = params.authState;
     this.#trustTier = trustTierForPhoneAuthState(params.authState);
     this.routeReason = params.routeReason;
     this.#verifier = params.verifier;
+    this.#throttle = params.throttle;
+    this.#enrolledDeviceUnlock = params.enrolledDeviceUnlock;
     this.#maxAttempts = params.maxAttempts;
     this.#verificationWindowMs = params.verificationWindowMs;
     this.#startedAtMs = params.startedAtMs;
@@ -340,6 +447,7 @@ export class PhoneTrustGate {
     // Use monotonic performance.now() by default so NTP wall-clock steps cannot extend the window.
     const elapsedClock = config.now ?? (() => performance.now());
     const wallClock = config.now ?? Date.now;
+    const normalizedCallerId = normalizeE164PhoneNumber(config.callerId);
     const callerMatchesOwner = isEnrolledOwnerNumber(config.callerId, config.ownerPhoneNumbers);
 
     let authState: PhoneAuthState = "external_public";
@@ -353,22 +461,34 @@ export class PhoneTrustGate {
         const hasPassphrase = config.verifier
           ? await config.verifier.hasPassphrase().catch(() => false)
           : false;
-        if (hasPassphrase) {
-          authState = "owner_locked";
-          routeReason = "owner_passphrase_required";
-        } else {
+        if (!hasPassphrase) {
           // Fail closed: caller ID alone can NEVER unlock owner mode.
           authState = "external_public";
           routeReason = "passphrase_not_configured";
+        } else if (
+          config.throttle?.checkStatus(normalizedCallerId, {
+            callId: config.callId,
+            emitAlert: true,
+          }).inCooldown
+        ) {
+          // Fail closed silently to external_public without leaking cooldown state to the caller.
+          authState = "external_public";
+          routeReason = "owner_auth_cooldown";
+        } else {
+          authState = "owner_locked";
+          routeReason = "owner_passphrase_required";
         }
       }
     }
 
     const gate = new PhoneTrustGate({
       callId: config.callId,
+      normalizedCallerId,
       authState,
       routeReason,
       verifier: config.verifier,
+      throttle: config.throttle,
+      enrolledDeviceUnlock: config.enrolledDeviceUnlock,
       maxAttempts,
       verificationWindowMs,
       startedAtMs: elapsedClock(),
@@ -414,13 +534,76 @@ export class PhoneTrustGate {
 
   get remainingAttempts(): number {
     this.#checkTimeoutLockout();
-    if (this.#authState !== "owner_locked" || this.#lockedOut) return 0;
+    if (this.#authState !== "owner_locked" || this.#lockedOut || this.#ended) return 0;
     return Math.max(0, this.#maxAttempts - this.#attemptsUsed);
+  }
+
+  /** Exposed ONLY after transitioning to `owner_unlocked`; always `undefined` while locked or public. */
+  get verificationCue(): PhoneVerificationCue | undefined {
+    this.#checkTimeoutLockout();
+    return this.#authState === "owner_unlocked" ? this.#verificationCue : undefined;
+  }
+
+  get ended(): boolean {
+    return this.#ended;
+  }
+
+  /** Marks the call ended and revokes any outstanding enrolled-device unlock challenges. */
+  markCallEnded(): void {
+    this.#ended = true;
+    this.#enrolledDeviceUnlock?.revokeCall(this.callId);
+  }
+
+  /**
+   * Issues a call-bound single-use challenge for an enrolled owner device, clamped to this call's
+   * remaining verification window. Returns `undefined` unless the call is actively `owner_locked`.
+   */
+  issueEnrolledDeviceUnlockChallenge(
+    enrolledDeviceId: string,
+  ): EnrolledDeviceUnlockChallenge | undefined {
+    if (
+      !this.#enrolledDeviceUnlock ||
+      this.#ended ||
+      this.#authState !== "owner_locked" ||
+      this.#checkTimeoutLockout() ||
+      this.#lockedOut
+    ) {
+      return undefined;
+    }
+    if (
+      this.#throttle?.checkStatus(this.#normalizedCallerId, {
+        callId: this.callId,
+        emitAlert: true,
+      }).inCooldown
+    ) {
+      this.#enterLockout("cooldown");
+      return undefined;
+    }
+    const elapsedMs = this.#elapsedClock() - this.#startedAtMs;
+    const remainingWindowMs = Math.max(1, Math.ceil(this.#verificationWindowMs - elapsedMs));
+    return this.#enrolledDeviceUnlock.issueChallenge({
+      callId: this.callId,
+      enrolledDeviceId,
+      ttlMs: remainingWindowMs,
+    });
   }
 
   /** Evaluates a spoken caller utterance against the active auth state and returns scrubbed text. */
   handleCallerUtterance(utterance: string): Promise<PhoneUtteranceAuthResult> {
     const run = this.#serial.then(() => this.#processUtterance(utterance));
+    this.#serial = run.catch(() => undefined);
+    return run;
+  }
+
+  /**
+   * Unlocks an active `owner_locked` call using a challenge-bound approval from an authenticated
+   * enrolled owner device. Serialized on the exact same mutex queue as spoken passphrase attempts
+   * so passphrase and device unlock can NEVER race or double-unlock.
+   */
+  unlockViaEnrolledDevice(
+    approval: EnrolledDeviceUnlockApproval,
+  ): Promise<PhoneEnrolledDeviceUnlockResult> {
+    const run = this.#serial.then(() => this.#processEnrolledDeviceUnlock(approval));
     this.#serial = run.catch(() => undefined);
     return run;
   }
@@ -464,6 +647,12 @@ export class PhoneTrustGate {
       attemptsUsed: this.#attemptsUsed,
       maxAttempts: this.#maxAttempts,
       remainingAttempts: this.remainingAttempts,
+      ...(this.#authState === "owner_unlocked" && this.#unlockMethod
+        ? { unlockMethod: this.#unlockMethod }
+        : {}),
+      ...(this.#authState === "owner_unlocked" && this.#verificationCue
+        ? { verificationCue: this.#verificationCue }
+        : {}),
     };
   }
 
@@ -510,6 +699,25 @@ export class PhoneTrustGate {
     }
 
     // authState === "owner_locked"
+    if (this.#ended) {
+      const sanitizedText = await sanitizePhoneTranscriptText(
+        utterance,
+        this.#verifier,
+        "owner_locked",
+      );
+      return {
+        outcome: "locked_out",
+        lockoutReason: this.#lockoutReason ?? "timeout",
+        authState: "owner_locked",
+        trustTier: "external_phone",
+        lockedOut: true,
+        attemptsUsed: this.#attemptsUsed,
+        remainingAttempts: 0,
+        sanitizedText,
+        excludeFromHindsight: true,
+      };
+    }
+
     if (this.#checkTimeoutLockout() || this.#lockedOut) {
       const sanitizedText = await sanitizePhoneTranscriptText(
         utterance,
@@ -519,6 +727,31 @@ export class PhoneTrustGate {
       return {
         outcome: "locked_out",
         lockoutReason: this.#lockoutReason ?? "max_attempts",
+        authState: "owner_locked",
+        trustTier: "external_phone",
+        lockedOut: true,
+        attemptsUsed: this.#attemptsUsed,
+        remainingAttempts: 0,
+        sanitizedText,
+        excludeFromHindsight: true,
+      };
+    }
+
+    if (
+      this.#throttle?.checkStatus(this.#normalizedCallerId, {
+        callId: this.callId,
+        emitAlert: true,
+      }).inCooldown
+    ) {
+      this.#enterLockout("cooldown");
+      const sanitizedText = await sanitizePhoneTranscriptText(
+        utterance,
+        this.#verifier,
+        "owner_locked",
+      );
+      return {
+        outcome: "locked_out",
+        lockoutReason: "cooldown",
         authState: "owner_locked",
         trustTier: "external_phone",
         lockedOut: true,
@@ -546,8 +779,8 @@ export class PhoneTrustGate {
       ? await this.#verifier.verifySpokenUtterance(utterance).catch(() => false)
       : false;
 
-    // Re-check verification window after async check: fail closed if the window elapsed.
-    if (this.#checkTimeoutLockout()) {
+    // Re-check verification window and call lifetime after async check: fail closed if elapsed/ended.
+    if (this.#ended || this.#checkTimeoutLockout()) {
       const sanitizedText = await sanitizePhoneTranscriptText(
         utterance,
         this.#verifier,
@@ -555,7 +788,7 @@ export class PhoneTrustGate {
       );
       return {
         outcome: "locked_out",
-        lockoutReason: "timeout",
+        lockoutReason: this.#lockoutReason ?? "timeout",
         authState: "owner_locked",
         trustTier: "external_phone",
         lockedOut: true,
@@ -593,30 +826,7 @@ export class PhoneTrustGate {
         }
       }
       this.#unlockingUtteranceNormalized = utterance.trim().toLowerCase();
-      this.#authState = "owner_unlocked";
-      this.#trustTier = "owner";
-      const upgradedWallMs = this.#wallClock();
-      const upgradedAt = Number.isFinite(upgradedWallMs)
-        ? new Date(upgradedWallMs).toISOString()
-        : new Date().toISOString();
-      const upgradeEvent: PhoneAuthUpgradeEvent = {
-        callId: this.callId,
-        fromAuthState: "owner_locked",
-        toAuthState: "owner_unlocked",
-        fromTrustTier: "external_phone",
-        toTrustTier: "owner",
-        attemptsUsed: this.#attemptsUsed,
-        upgradedAt,
-      };
-      note("phone.trust.unlocked", {
-        callId: this.callId,
-        attemptsUsed: this.#attemptsUsed,
-      });
-      try {
-        this.#onAuthUpgrade?.(upgradeEvent);
-      } catch {
-        // Listener failures must not revert or leak passphrase verification state.
-      }
+      const { upgradeEvent, verificationCue } = this.#completeUnlock("passphrase");
       return {
         outcome: "unlocked",
         authState: "owner_unlocked",
@@ -626,16 +836,36 @@ export class PhoneTrustGate {
         remainingAttempts: 0,
         sanitizedText: REDACTED_PASSPHRASE_MARKER,
         excludeFromHindsight: true,
+        unlockMethod: "passphrase",
+        verificationCue,
         upgradeEvent,
       };
     }
 
     this.#attemptsUsed += 1;
+    const throttleDecision = this.#throttle?.recordFailedAttempt(
+      this.#normalizedCallerId,
+      this.callId,
+    );
     const sanitizedText = await sanitizePhoneTranscriptText(
       utterance,
       this.#verifier,
       "owner_locked",
     );
+    if (throttleDecision?.cooldownTriggered) {
+      this.#enterLockout("cooldown");
+      return {
+        outcome: "locked_out",
+        lockoutReason: "cooldown",
+        authState: "owner_locked",
+        trustTier: "external_phone",
+        lockedOut: true,
+        attemptsUsed: this.#attemptsUsed,
+        remainingAttempts: 0,
+        sanitizedText,
+        excludeFromHindsight: true,
+      };
+    }
     if (this.#attemptsUsed >= this.#maxAttempts) {
       this.#enterLockout("max_attempts");
       return {
@@ -669,6 +899,158 @@ export class PhoneTrustGate {
     };
   }
 
+  #processEnrolledDeviceUnlock(
+    approval: EnrolledDeviceUnlockApproval,
+  ): PhoneEnrolledDeviceUnlockResult {
+    if (this.#authState === "owner_unlocked") {
+      return {
+        outcome: "already_unlocked",
+        authState: "owner_unlocked",
+        trustTier: "owner",
+        lockedOut: false,
+        verificationCue:
+          this.#verificationCue ?? buildPhoneVerificationCue(this.#unlockMethod ?? "passphrase"),
+      };
+    }
+
+    if (this.#authState === "external_public") {
+      return {
+        outcome: "not_applicable",
+        reason: "external_public",
+        authState: "external_public",
+        trustTier: "external_phone",
+        lockedOut: false,
+      };
+    }
+
+    if (this.#ended) {
+      return {
+        outcome: "rejected",
+        reason: "call_ended",
+        authState: "owner_locked",
+        trustTier: "external_phone",
+        lockedOut: this.#lockedOut,
+      };
+    }
+
+    if (!this.#enrolledDeviceUnlock) {
+      return {
+        outcome: "not_applicable",
+        reason: "enrolled_device_unlock_not_configured",
+        authState: "owner_locked",
+        trustTier: "external_phone",
+        lockedOut: this.#lockedOut,
+      };
+    }
+
+    if (this.#checkTimeoutLockout() || this.#lockedOut) {
+      return {
+        outcome: "locked_out",
+        lockoutReason: this.#lockoutReason ?? "max_attempts",
+        authState: "owner_locked",
+        trustTier: "external_phone",
+        lockedOut: true,
+      };
+    }
+
+    if (
+      this.#throttle?.checkStatus(this.#normalizedCallerId, {
+        callId: this.callId,
+        emitAlert: true,
+      }).inCooldown
+    ) {
+      this.#enterLockout("cooldown");
+      return {
+        outcome: "locked_out",
+        lockoutReason: "cooldown",
+        authState: "owner_locked",
+        trustTier: "external_phone",
+        lockedOut: true,
+      };
+    }
+
+    const submittedCallId = typeof approval.callId === "string" ? approval.callId.trim() : "";
+    if (!submittedCallId || !constantTimeEquals(submittedCallId, this.callId)) {
+      return {
+        outcome: "rejected",
+        reason: "call_id_mismatch",
+        authState: "owner_locked",
+        trustTier: "external_phone",
+        lockedOut: false,
+      };
+    }
+
+    const check = this.#enrolledDeviceUnlock.verifyAndConsume(approval);
+    if (!check.ok) {
+      return {
+        outcome: "rejected",
+        reason: check.reason,
+        authState: "owner_locked",
+        trustTier: "external_phone",
+        lockedOut: this.#lockedOut,
+      };
+    }
+
+    const enrolledDeviceId = check.challenge.enrolledDeviceId;
+    const { upgradeEvent, verificationCue } = this.#completeUnlock(
+      "enrolled_device",
+      enrolledDeviceId,
+    );
+    return {
+      outcome: "unlocked",
+      authState: "owner_unlocked",
+      trustTier: "owner",
+      lockedOut: false,
+      unlockMethod: "enrolled_device",
+      enrolledDeviceId,
+      verificationCue,
+      upgradeEvent,
+    };
+  }
+
+  #completeUnlock(
+    unlockMethod: PhoneAuthUnlockMethod,
+    enrolledDeviceId?: string,
+  ): { upgradeEvent: PhoneAuthUpgradeEvent; verificationCue: PhoneVerificationCue } {
+    const verificationCue = buildPhoneVerificationCue(unlockMethod, enrolledDeviceId);
+    this.#authState = "owner_unlocked";
+    this.#trustTier = "owner";
+    this.#unlockMethod = unlockMethod;
+    this.#verificationCue = verificationCue;
+    this.#throttle?.recordUnlockSuccess(this.#normalizedCallerId);
+    this.#enrolledDeviceUnlock?.revokeCall(this.callId);
+
+    const upgradedWallMs = this.#wallClock();
+    const upgradedAt = Number.isFinite(upgradedWallMs)
+      ? new Date(upgradedWallMs).toISOString()
+      : new Date().toISOString();
+    const upgradeEvent: PhoneAuthUpgradeEvent = {
+      callId: this.callId,
+      fromAuthState: "owner_locked",
+      toAuthState: "owner_unlocked",
+      fromTrustTier: "external_phone",
+      toTrustTier: "owner",
+      attemptsUsed: this.#attemptsUsed,
+      unlockMethod,
+      ...(unlockMethod === "enrolled_device" && enrolledDeviceId ? { enrolledDeviceId } : {}),
+      verificationCue,
+      upgradedAt,
+    };
+    note("phone.trust.unlocked", {
+      callId: this.callId,
+      attemptsUsed: this.#attemptsUsed,
+      unlockMethod,
+      ...(unlockMethod === "enrolled_device" && enrolledDeviceId ? { enrolledDeviceId } : {}),
+      chimeToken: verificationCue.chimeToken,
+    });
+    try {
+      this.#onAuthUpgrade?.(upgradeEvent);
+    } catch {
+      // Listener failures must not revert or leak passphrase verification state.
+    }
+    return { upgradeEvent, verificationCue };
+  }
+
   #checkTimeoutLockout(): boolean {
     if (this.#authState !== "owner_locked") return false;
     if (this.#lockedOut) return true;
@@ -690,6 +1072,7 @@ export class PhoneTrustGate {
     if (this.#lockedOut) return;
     this.#lockedOut = true;
     this.#lockoutReason = reason;
+    this.#enrolledDeviceUnlock?.revokeCall(this.callId);
     const wallMs = this.#wallClock();
     const lockedOutAt = Number.isFinite(wallMs)
       ? new Date(wallMs).toISOString()
