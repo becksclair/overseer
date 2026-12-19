@@ -17,6 +17,7 @@ import {
   createTandemPicker,
   createToolIntentJudge,
   createBackgroundJudge,
+  createDecisionsClassifier,
   createNarrationJudge,
   createRegisterJudge,
   createReplyJudge,
@@ -1296,6 +1297,7 @@ async function startDaemon(
     cameraCapable: cameraEnabledByEnv,
     analysisMode: {
       brain: brain.manager,
+      classify: createDecisionsClassifier({ apiKey: openAiApiKey }),
       model: brain.foreground
         ? {
             instanceId: brain.foreground.provider,

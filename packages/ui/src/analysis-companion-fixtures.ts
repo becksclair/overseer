@@ -21,9 +21,9 @@ const TURN_RECORDS: Record<string, AnalysisTurnRecord> = {
     durationMs: 740,
     decisions: [
       {
-        decisionId: "dec-1-route",
-        kind: "route",
-        label: "Turn routing",
+        decisionId: "dec-1-intent",
+        kind: "intent",
+        label: "Intent classification",
         chosen: "memory_lookup",
         confidence: 0.79,
         threshold: 0.65,
@@ -417,6 +417,10 @@ const TIMELINE_SUMMARIES: AnalysisTurnSummary[] = [
 const FIXTURE_SIMULATIONS: AnalysisSimulationView[] = [
   {
     simId: "sim-policy-write",
+    turnId: "turn-4",
+    decisionId: "dec-4-policy",
+    method: "recorded_score",
+    gatePassed: true,
     kind: "simulate_policy",
     label: "If desktop access were 'on'",
     originalChoice: "denied",
@@ -428,14 +432,17 @@ const FIXTURE_SIMULATIONS: AnalysisSimulationView[] = [
   },
   {
     simId: "sim-route-replay",
+    turnId: "turn-4",
+    decisionId: "dec-4-route",
+    method: "alternative_wording",
     kind: "replay_decision",
-    label: "Replay delegation threshold at 60%",
+    label: "Fresh estimate for alternative wording",
     originalChoice: "delegate_operator",
     simulatedChoice: "delegate_operator",
     simulatedConfidence: 0.91,
     threshold: 0.6,
     provenance: "simulated",
-    summary: "Routing remains stable under a relaxed delegation threshold.",
+    summary: "The new wording also favors delegation. No action was taken.",
   },
 ];
 
@@ -594,6 +601,7 @@ export function createAnalysisCompanionFixtureState(
         selectedTurnId: turnId,
         selectedView: view ?? current.selectedView ?? "inspector",
         selectionSource: source,
+        simulations: initial.simulations?.filter((s) => s.turnId === turnId),
         inspectedTurn: turnId ? (TURN_RECORDS[turnId] ?? null) : null,
         inspectedContext: turnId ? (CONTEXT_RECORDS[turnId] ?? null) : null,
       };

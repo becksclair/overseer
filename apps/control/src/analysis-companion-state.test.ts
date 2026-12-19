@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  analysisSelectResultControlMessageSchema,
   emptyAnalysisCompanionLiveSnapshot,
   type AnalysisContextAtTurnRecord,
   type AnalysisTurnRecord,
@@ -82,6 +83,116 @@ const sampleContext: AnalysisContextAtTurnRecord = {
 };
 
 describe("AnalysisCompanionStateManager", () => {
+  test("publishes simulations only for their original turn and rejects publishers retained across teardown", async () => {
+    const manager = new AnalysisCompanionStateManager({
+      providers: {
+        listTurns: () => [sampleSummary, { ...sampleSummary, turnId: "other" }],
+        getTurn: (_, turnId) => ({ ...sampleTurn, turnId }),
+      },
+    });
+    const scope = { connectionEpoch: 1, analysisEpoch: 2 };
+    await manager.enter("s", scope);
+    const publish = manager.simulationPublisher("s", 1, 2);
+    const sim = {
+      simId: "latest",
+      kind: "simulate_policy" as const,
+      turnId: "turn-1",
+      decisionId: "d",
+      label: "Test",
+      originalChoice: "delegate",
+      simulatedChoice: "unsure",
+      threshold: 0.95,
+      gatePassed: false,
+      provenance: "simulated" as const,
+      method: "recorded_score" as const,
+      summary: "Below threshold.",
+    };
+    expect(manager.simulationPublisher("s", 2, 2)(sim)).toBeFalse();
+    expect(manager.simulationPublisher("s", 1, 1)(sim)).toBeFalse();
+    for (let i = 0; i < 25; i++) expect(publish({ ...sim, simId: String(i) })).toBeTrue();
+    expect((await manager.refresh("s"))?.simulations).toEqual([]);
+    const selected = await manager.selectFromClient("s", {
+      ...scope,
+      turnId: "turn-1",
+      isOwner: true,
+    });
+    if (!selected.ok) throw new Error(selected.reason);
+    expect(selected.message.simulations).toHaveLength(24);
+    expect(selected.message.simulations?.[0]?.simId).toBe("24");
+    expect(selected.message.omissions).toContainEqual({
+      field: "session simulations",
+      reason: "evicted",
+      omittedCount: 1,
+    });
+    manager.exit("s");
+    await manager.enter("s", scope);
+    expect(publish(sim)).toBeFalse();
+  });
+  test("only one action can claim an observed decision from the current owning snapshot", async () => {
+    let present = true;
+    const manager = new AnalysisCompanionStateManager({
+      providers: {
+        listTurns: () => [sampleSummary],
+        getTurn: () =>
+          present
+            ? { ...sampleTurn, decisions: [{ ...sampleTurn.decisions[0]!, decisionId: "d" }] }
+            : null,
+      },
+    });
+    const enter = () => manager.enter("s", { analysisEpoch: 1, connectionEpoch: 3 });
+    await enter();
+    const request = {
+      type: "analysis-mode.action" as const,
+      requestId: "req",
+      sessionId: "s",
+      connectionEpoch: 3,
+      analysisEpoch: 1,
+      turnId: sampleTurn.turnId,
+      revision: 1,
+      action: { kind: "simulate_policy" as const, decisionId: "d", threshold: 0.8 },
+    };
+    const seen: string[] = [];
+    const run = () => {
+      seen.push("accepted");
+      return { ok: true as const };
+    };
+    for (const patch of [
+      { sessionId: "other" },
+      { connectionEpoch: 4 },
+      { analysisEpoch: 2 },
+      { revision: 2 },
+      { turnId: "other" },
+      { action: { ...request.action, decisionId: "missing" } },
+    ]) {
+      expect((await manager.runAction({ ...request, ...patch }, run)).ok).toBeFalse();
+    }
+    present = false;
+    expect((await manager.runAction(request, run)).ok).toBeFalse();
+    present = true;
+    expect(seen).toEqual([]);
+    const results = await Promise.all([
+      manager.runAction(request, run),
+      manager.runAction(request, run),
+    ]);
+    expect(results.filter((r) => r.ok)).toHaveLength(1);
+    expect(seen).toEqual(["accepted"]);
+    expect((await manager.runAction(request, run)).ok).toBeFalse();
+    await manager.refresh("s");
+    const started = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    const pending = manager.runAction({ ...request, revision: 2 }, async (isCurrent) => {
+      started.resolve();
+      await finish.promise;
+      if (isCurrent()) return run();
+      return { ok: false, reason: "stale" };
+    });
+    await started.promise;
+    manager.exit("s");
+    await enter();
+    finish.resolve();
+    expect((await pending).ok).toBeFalse();
+    expect(seen).toEqual(["accepted"]);
+  });
   test("enters, auto-selects latest turn, synchronizes user and assistant selections, resets assistant source on refresh, and fences epochs/owners", async () => {
     const manager = new AnalysisCompanionStateManager({
       providers: {
@@ -163,10 +274,19 @@ describe("AnalysisCompanionStateManager", () => {
     const missingTurn = await manager.selectFromClient("sess-1", {
       connectionEpoch: 2,
       analysisEpoch: 3,
-      turnId: "turn-999",
+      turnId: `turn:${"x".repeat(512)}:999`,
       isOwner: true,
     });
     expect(missingTurn).toMatchObject({ ok: false, code: "TURN_NOT_FOUND" });
+    if (!missingTurn.ok)
+      expect(
+        analysisSelectResultControlMessageSchema.safeParse({
+          type: "analysis-mode.select.result",
+          requestId: "expired-pin",
+          ok: false,
+          reason: missingTurn.reason,
+        }).success,
+      ).toBe(true);
 
     const userSelected = await manager.selectFromClient("sess-1", {
       connectionEpoch: 2,

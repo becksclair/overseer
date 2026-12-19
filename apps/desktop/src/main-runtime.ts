@@ -2006,7 +2006,7 @@ ipcMain.handle("control-send", (event, message) => {
       return { sent: false, reason: "side question session is stale" };
     return sendControlFrame(record.socket, parsed.data);
   }
-  if (message?.type === "analysis-mode.select") {
+  if (message?.type === "analysis-mode.select" || message?.type === "analysis-mode.action") {
     const validated = validateDesktopAnalysisSelectMessage(message, record.identity);
     if (!validated.ok) return { sent: false, reason: validated.reason };
     return sendControlFrame(record.socket, validated.payload);
@@ -2753,6 +2753,17 @@ ipcMain.handle("openai-create-call", async (event, sdp, dcid, options) => {
         error instanceof BoundedResponseTooLargeError
           ? "call response is too large"
           : "call response could not be read",
+    };
+  }
+  if (response.status === 429) {
+    const seconds = response.headers.get("retry-after");
+    return {
+      available: false,
+      rateLimited: true,
+      reason:
+        seconds && /^\d+$/u.test(seconds) && Number.isSafeInteger(Number(seconds))
+          ? `Voice rate limit reached. Try again in ${Number(seconds)} seconds.`
+          : "Voice rate limit reached. Try again later.",
     };
   }
   if (!response.ok || text.length > 1_000_000)

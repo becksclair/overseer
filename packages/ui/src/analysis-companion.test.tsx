@@ -123,6 +123,65 @@ describe("AnalysisCompanion views", () => {
 });
 
 describe("mountAnalysisCompanion bidirectional sync and teardown", () => {
+  test("binds actions to the visible revision, prevents duplicate sends and drops retired controls and acknowledgements", () => {
+    const fixture = createAnalysisCompanionFixtureState();
+    const actions: unknown[] = [];
+    const rendered: React.ReactNode[] = [];
+    const view = () => (rendered.at(-1) as ReactElement<AnalysisCompanionProps>).props;
+    const controller = mountAnalysisCompanion({ hidden: true } as HTMLElement, {
+      createRoot: () => ({ render: (node) => rendered.push(node), unmount() {} }),
+      createRequestId: () => "test-action",
+      onSelect() {},
+      onAction: async (request) => {
+        actions.push(request);
+      },
+    });
+    const frame = fixture.get();
+    controller.applyMessage(frame);
+    const stale = view().controls!;
+    const html = renderToStaticMarkup(rendered.at(-1));
+    expect(html).toContain("Pin a finding");
+    expect(html).toContain("Compare decisions");
+    expect(html).toContain("Discard finding");
+    const action = { kind: "pin" as const, label: "Check", summary: "Confirmed" };
+    const selected = fixture.select("turn-1", "inspector", "assistant");
+    controller.applyMessage(selected);
+    stale.run(action);
+    expect(actions).toHaveLength(0);
+    const current = view().controls!;
+    current.run(action);
+    current.run(action);
+    expect(actions).toEqual([
+      {
+        type: "analysis-mode.action",
+        requestId: "test-action",
+        sessionId: selected.sessionId,
+        connectionEpoch: selected.connectionEpoch,
+        analysisEpoch: selected.analysisEpoch,
+        turnId: "turn-1",
+        revision: selected.revision,
+        action,
+      },
+    ]);
+    expect(view().controls?.pending).toBeTrue();
+    controller.handleSelectResult({
+      type: "analysis-mode.select.result",
+      requestId: "test-action",
+      ok: true,
+    });
+    expect(view().controls?.pending).toBeTrue();
+    controller.applyMessage(fixture.teardown());
+    current.run(action);
+    controller.handleSelectResult({
+      type: "analysis-mode.action.result",
+      requestId: "test-action",
+      ok: false,
+      reason: "stale",
+    });
+    expect(rendered.at(-1)).toBeNull();
+    expect(actions).toHaveLength(1);
+    controller.dispose();
+  });
   test("starts collapsed on auto snapshot, expands on assistant highlight, forwards user turn taps, and wipes DOM on teardown", () => {
     const fixture = createAnalysisCompanionFixtureState({
       ...ANALYSIS_COMPANION_FIXTURE_DELEGATION_DENIED,

@@ -776,6 +776,19 @@ function syncVoiceOrb(analysisModeOverride?: boolean) {
 
 const analysisCompanion = mountAnalysisCompanion(analysisCompanionRoot, {
   surface: "mobile",
+  onAction: async (request) => {
+    if (
+      voiceCall.phase !== "active" ||
+      activeProvider !== "openai" ||
+      mediaRecovery ||
+      !thread.ready ||
+      thread.identity?.sessionId !== request.sessionId ||
+      thread.identity.connectionEpoch !== request.connectionEpoch
+    )
+      throw new Error("Stale session");
+    const { sent } = await Native.sendControl({ message: JSON.stringify(request) });
+    if (!sent) throw new Error("Analysis action unavailable");
+  },
   onSelect: async ({ requestId, analysisEpoch, turnId, view }) => {
     if (
       voiceCall.phase !== "active" ||
@@ -2193,7 +2206,10 @@ async function onControlMessage(raw: string) {
   }
   if (phoneInboxClient.handleMessage(message)) return;
   if (btwClient.handleMessage(message)) return;
-  if (message.type === "analysis-mode.select.result") {
+  if (
+    message.type === "analysis-mode.select.result" ||
+    message.type === "analysis-mode.action.result"
+  ) {
     const parsed = analysisSelectResultControlMessageSchema.safeParse(message);
     if (parsed.success) analysisCompanion.handleSelectResult(parsed.data);
     return;
@@ -2643,12 +2659,25 @@ async function startOpenAiMedia(
           sessionId: options.sessionId,
           connectionEpoch: options.connectionEpoch,
         };
-        return Native.createOpenAiCall({
-          ...options,
-          voiceCallId: callId,
-          supportsAnalysisSwap: true,
-          ...(swap ? { analysisSwap: swap.mode, swapGeneration: swap.generation } : {}),
-        });
+        const post = () =>
+          Native.createOpenAiCall({
+            ...options,
+            voiceCallId: callId,
+            supportsAnalysisSwap: true,
+            ...(swap ? { analysisSwap: swap.mode, swapGeneration: swap.generation } : {}),
+          });
+        return replacing
+          ? voiceCall.signalReplacement(
+              generation,
+              post,
+              (reason) => {
+                void stopVoice()
+                  .then(() => showError(reason))
+                  .catch(showError);
+              },
+              isCurrent,
+            )
+          : post();
       },
       event(value) {
         if (acceptance && typeof value.type === "string" && acceptanceProviderEvents.length < 256)
@@ -2955,7 +2984,12 @@ async function recoverOpenAiMedia() {
     }
     void liveCamera.syncAvailability();
   } catch (error) {
-    if (repair !== mediaRecovery || thread.identity !== session) return;
+    if (
+      repair !== mediaRecovery ||
+      thread.identity !== session ||
+      !voiceCall.isCurrent(repair.generation)
+    )
+      return;
     if (repair.attempts < 3) {
       repair.retry = setTimeout(
         () => void recoverOpenAiMedia().catch(showError),

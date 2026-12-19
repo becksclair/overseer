@@ -19,7 +19,9 @@ function installPageStandIns() {
     createDataChannel() {
       return new Channel();
     }
-    addTrack() {}
+    addTrack(track) {
+      if (track.kind === "audio") window.qaVoiceTrack = track;
+    }
     addTransceiver() {
       return { currentDirection: "inactive", sender: { track: null, async replaceTrack() {} } };
     }
@@ -36,15 +38,39 @@ function installPageStandIns() {
 function installMainStandIns({ ipcMain }, fixtures) {
   const requests = (globalThis.analysisRequests = []);
   ipcMain.removeHandler("openai-create-call");
-  ipcMain.handle("openai-create-call", () => ({ available: true, answerSdp: "v=0\r\n" }));
+  globalThis.swapAttempts = 0;
+  ipcMain.handle("openai-create-call", () =>
+    ++globalThis.swapAttempts === 1
+      ? { available: true, answerSdp: "v=0\r\n" }
+      : {
+          available: false,
+          reason: "Voice rate limit reached. Try again later.",
+          rateLimited: true,
+        },
+  );
   ipcMain.removeHandler("openai-end-call");
   ipcMain.handle("openai-end-call", () => ({ available: true, body: { closed: true } }));
   ipcMain.removeHandler("openai-set-analysis-mode");
   let epoch = 0;
   let revision = 0;
   const selections = (globalThis.analysisSelections = []);
+  const actions = (globalThis.analysisActions = []);
   ipcMain.handle("openai-set-analysis-mode", ({ sender }, request) => {
     requests.push(request);
+    globalThis.throttleSwap = () =>
+      sender.send(
+        "control-message",
+        JSON.stringify({
+          type: "event",
+          event: {
+            sessionId: request.sessionId,
+            connectionEpoch: request.connectionEpoch,
+            sequence: 1,
+            type: "VoiceAnalysisModeChanged",
+            payload: { active: true, swap: "enter", swapGeneration: 1 },
+          },
+        }),
+      );
     if (request.active) {
       epoch++;
       const show = (id, view, source) => {
@@ -67,6 +93,17 @@ function installMainStandIns({ ipcMain }, fixtures) {
         if (command.type === "analysis-mode.select") {
           selections.push(command);
           show(command.turnId, command.view, "user");
+        } else if (command.type === "analysis-mode.action") {
+          actions.push(command);
+          sender.send(
+            "control-message",
+            JSON.stringify({
+              type: "analysis-mode.action.result",
+              requestId: command.requestId,
+              ok: true,
+            }),
+          );
+          show(command.turnId, "inspector", "user");
         }
         return { sent: true };
       });
@@ -154,6 +191,26 @@ export async function proveAnalysisMode({ app, page, selectQaSession, useTheme }
     );
     await page.screenshot({ path: `test-results/analysis-companion-${theme}.png` });
   }
+  await panel.getByText("Pin a finding", { exact: true }).click();
+  await panel.getByLabel("Label", { exact: true }).fill("Layout");
+  await panel.getByLabel("Finding", { exact: true }).fill("Wide screens split");
+  await panel.getByRole("button", { name: "Pin to this call" }).click();
+  await panel.getByText("Compare decisions", { exact: true }).click();
+  await panel.getByLabel("Hypothetical threshold (%)").fill("90");
+  await panel.getByRole("button", { name: "Simulate with recorded score" }).click();
+  await panel.getByLabel("Alternative wording").fill("Define layout.");
+  await page.screenshot({ path: "test-results/analysis-actions.png" });
+  await panel.getByRole("button", { name: "Get a fresh classifier estimate" }).click();
+  await panel.getByRole("button", { name: "Discard finding" }).first().click();
+  await page.waitForFunction(() => document.querySelector(".ac-actions button:not(:disabled)"));
+  const actions = await app.evaluate(() => globalThis.analysisActions);
+  assert.deepEqual(
+    actions.map((a) => a.action.kind),
+    ["pin", "simulate_policy", "replay_decision", "discard"],
+  );
+  assert.equal(actions[1].action.threshold, 0.9);
+  assert.equal(actions[2].action.wording, "Define layout.");
+  assert.ok(actions.every((a) => a.turnId === "turn-1" && a.analysisEpoch === 1));
   const collapse = panel.getByRole("button", { name: "Collapse diagnostic console" });
   await collapse.click();
   await app.evaluate(() => globalThis.highlightTurn("turn-2"));
@@ -184,6 +241,17 @@ export async function proveAnalysisMode({ app, page, selectQaSession, useTheme }
   assert.equal(recorded[2].active, true);
   assert.equal(recorded[3].active, false);
   assert.equal(recorded[3].forget, true);
+
+  assert.equal(await page.evaluate(() => window.qaVoiceTrack?.readyState), "live");
+  await app.evaluate(() => globalThis.throttleSwap());
+  await page
+    .getByText("Voice rate limit reached. Try again later.", { exact: true })
+    .first()
+    .waitFor({ state: "attached", timeout: 5000 });
+  await page.waitForFunction(() => window.qaVoiceTrack?.readyState === "ended", null, {
+    timeout: 5000,
+  });
+  assert.equal(await app.evaluate(() => globalThis.swapAttempts), 2);
 
   await writeFile(
     "test-results/analysis-mode.json",

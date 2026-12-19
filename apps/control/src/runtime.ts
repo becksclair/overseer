@@ -20,6 +20,7 @@ import type { DesktopFiles } from "./desktop-files.ts";
 import { createDesktopPhrases } from "./desktop-phrases.ts";
 import type { CameraSessions } from "./camera-sessions.ts";
 import { summarizeFramePose, type SpatialTraceRing } from "./analysis-spatial-trace.ts";
+import { createAnalysisReplay, type AnalysisReplayHooks } from "./analysis-replay.ts";
 import { AnalysisTurnLedger } from "./analysis-turn-ledger.ts";
 import { AnalysisContextLedger } from "./analysis-context-ledger.ts";
 import type { SessionFlightRecorder } from "./analysis-flight-recorder.ts";
@@ -100,6 +101,7 @@ import type {
   AndroidScreenOffer,
   AnswerPicker,
   CausalObserver,
+  TurnClassifier,
   FunctionCall,
   LiveAnalysisModeChange,
   LiveAnalysisQuestion,
@@ -530,6 +532,7 @@ export type OperatorRuntimeOptions = Omit<
   analysisMode?: {
     brain: AnalysisBrainFactory;
     onPinsChanged?: (sessionId: string) => void;
+    classify?: TurnClassifier;
     model: OperatorModelSelection;
     flightRecorder?: SessionFlightRecorder;
     spatialTrace?: SpatialTraceRing;
@@ -2574,6 +2577,32 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     )
       return connection;
   };
+
+  const bindAnalysisReplay = (sessionId: string, hooks: AnalysisReplayHooks = {}) => {
+    const connection = currentVoice(sessionId);
+    const epoch = analysisCoordinator?.epoch(sessionId);
+    if (!connection || !turnLedger || epoch === undefined) return;
+    const { connectionEpoch } = connection;
+    const ownerEventId = latestSessionOwnerEventId(ledger.database, sessionId);
+    if (!ownerEventId) return;
+    return createAnalysisReplay({
+      ...hooks,
+      sessionId,
+      ledger: turnLedger,
+      classify: options.analysisMode?.classify,
+      isCurrent: () =>
+        !closing &&
+        analysisCoordinator?.epoch(sessionId) === epoch &&
+        sessionTrustTier(sessionId) === "owner" &&
+        openAiConnections.get(sessionId) === connection &&
+        connection.state === "ready" &&
+        connection.connectionEpoch === connectionEpoch &&
+        ledger.currentSessionConnection(sessionId)?.connectionEpoch === connectionEpoch &&
+        latestSessionOwnerEventId(ledger.database, sessionId) === ownerEventId &&
+        (hooks.isCurrent?.() ?? true),
+    });
+  };
+
   const currentSurroundings = (sessionId: string) => currentVoice(sessionId)?.surroundings;
   // Pin the media and its original signaling owner before dispatch can wait for an operator.
   const weatherForDispatch = (scope: DaemonToolScope) => {
@@ -7568,6 +7597,41 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             return { active: applied };
           }
         : undefined,
+      runAnalysisAction: async (request) => {
+        const { sessionId, connectionEpoch, analysisEpoch, action, turnId } = request;
+        const ownsEpoch = () =>
+          sessionTrustTier(sessionId) === "owner" &&
+          service.hasCompanionOwner(sessionId, connectionEpoch) &&
+          analysisEpochBySession.get(sessionId) === analysisEpoch &&
+          analysisCoordinator?.isActive(sessionId);
+        if (!analysisCoordinator || !ownsEpoch())
+          return { ok: false, reason: "No active analysis session." };
+        return analysisCompanion.runAction(request, async (isCurrent) => {
+          if (!ownsEpoch()) return { ok: false, reason: "Analysis session changed." };
+          const pad = analysisCoordinator.scratchpad;
+          if (action.kind === "pin" || action.kind === "discard") {
+            const result =
+              action.kind === "pin"
+                ? pad.pin(sessionId, { turnId, label: action.label, summary: action.summary })
+                : pad.discard(sessionId, { findingId: action.findingId });
+            if (result.ok) refreshCompanion(sessionId, analysisEpoch);
+            return result.ok ? { ok: true } : { ok: false, reason: result.reason };
+          }
+          const replay = bindAnalysisReplay(sessionId, {
+            isCurrent: () => isCurrent() && !!ownsEpoch(),
+            publish: analysisCompanion.simulationPublisher(
+              sessionId,
+              connectionEpoch,
+              analysisEpoch,
+            ),
+          });
+          if (!replay || !turnId) return { ok: false, reason: "No current turn to replay." };
+          const result = await replay(turnId, action);
+          if (!result.ok) return result;
+          refreshCompanion(sessionId, analysisEpoch);
+          return { ok: true };
+        });
+      },
       selectAnalysisCompanion: async ({
         sessionId,
         connectionEpoch,
@@ -7916,6 +7980,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   };
 
   t3Watcher?.start();
+  if (analysisCoordinator)
+    analysisCompanion.setProviders({
+      getPins: (sessionId) =>
+        analysisCoordinator.scratchpad
+          .listPins(sessionId)
+          .map(({ turnId, ...pin }) => (turnId ? Object.assign(pin, { turnId }) : pin)),
+    });
   analysisCompanion.setProviders(
     createLedgerCompanionProviders({
       getSessionState: (sessionId) => buildAnalysisSessionStateSnapshot(sessionId),
@@ -10417,6 +10488,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       });
 
       const selection = analysisCompanion.getSelection(sessionId);
+      const publishSimulation =
+        selection &&
+        analysisCompanion.simulationPublisher(sessionId, selection.connectionEpoch, analysisEpoch);
+      let companionChanged = false;
       let snapshotPluginInventoryCaptured = false;
       const buildSessionBinding = () => buildAnalysisReplayBinding(sessionId, connection);
       const getSessionState = () =>
@@ -10442,6 +10517,19 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           locale: sessionLocale(sessionId),
           turnLedger,
           contextLedger,
+          onPinsChanged: () => {
+            companionChanged = true;
+          },
+          simulate: bindAnalysisReplay(sessionId, {
+            callerQuestion: question.text,
+            selectedTurnId: () => (selection?.selectionExpired ? null : selection?.selectedTurnId),
+            isCurrent: () =>
+              !selection ||
+              analysisCompanion.getSelection(sessionId)?.revision === selection.revision,
+            publish: (result) => {
+              if (publishSimulation?.(result)) companionChanged = true;
+            },
+          }),
           companion: selection
             ? {
                 selectedTurnId: selection.selectedTurnId,
@@ -10555,6 +10643,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           note: "ask_threw",
         });
         throw error;
+      } finally {
+        if (companionChanged) refreshCompanion(sessionId, analysisEpoch);
       }
     },
     /** Attach a per-call PhoneTrustGate to a voice session so routing, scrubbing, and sandboxing enforce its state. */

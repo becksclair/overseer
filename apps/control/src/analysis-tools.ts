@@ -16,6 +16,7 @@ import {
 } from "./analysis-self-diagnostics.ts";
 import type { SpatialPoseSummary, SpatialTraceRing } from "./analysis-spatial-trace.ts";
 import type { AnalysisScratchpad } from "./analysis-scratchpad.ts";
+import { simulationTools, type AnalysisReplay } from "./analysis-replay.ts";
 import type { AnalysisTurnLedger } from "./analysis-turn-ledger.ts";
 import type { AnalysisContextLedger } from "./analysis-context-ledger.ts";
 import { protectText } from "./diagnostic-note.ts";
@@ -253,7 +254,10 @@ export type AnalysisCompanionToolBridge = {
 
 export type AnalysisToolDeps = {
   getScratchpad?: () => AnalysisScratchpad | undefined;
+  onPinsChanged?: () => void;
   turnLedger?: TurnCausalInspector;
+  simulate?: AnalysisReplay;
+  querySignal?: AbortSignal;
   sessionId: string;
   locale?: VoiceLocale;
   timeZone?: string;
@@ -300,7 +304,7 @@ const spatialHistoryArgs = z.strictObject({
   limit: z.number().int().min(1).max(60).optional(),
 });
 const contextArgs = z.strictObject({
-  turnId: z.string().min(1).max(160).optional(),
+  turnId: z.string().min(1).max(576).optional(),
   turnSeq: z.number().int().positive().optional(),
   offsetFromLatest: z.number().int().nonnegative().optional(),
   compareWithNow: z.boolean().optional(),
@@ -331,7 +335,7 @@ const replayArgs = z.strictObject({
   reason: z.string().min(1).max(500),
 });
 const selectAnalysisTurnArgs = z.strictObject({
-  turnId: z.string().min(1).max(128).nullable(),
+  turnId: z.string().min(1).max(576).nullable(),
   view: z.enum(["live", "timeline", "inspector"]).optional(),
 });
 
@@ -435,7 +439,7 @@ const pinFindingTool = {
     label: z.string().trim().min(1),
     summary: z.string().trim().min(1),
     certainty: z.enum(["confirmed", "uncertain"]).optional(),
-    turnId: z.string().min(1).max(256).optional(),
+    turnId: z.string().min(1).max(576).optional(),
     discardRest: z.boolean().optional(),
   }),
   validateRawArguments: true as const,
@@ -471,6 +475,7 @@ const analysisToolNames = new Set([
   inspectSessionStateTool.name,
   inspectTurnTool.name,
   inspectAnalysisPerformanceTool.name,
+  ...simulationTools.map((tool) => tool.name),
   replayTool.name,
   selectAnalysisTurnTool.name,
 ]);
@@ -1817,6 +1822,7 @@ export function createAnalysisToolBinding(deps: AnalysisToolDeps): OperatorToolB
       ...(deps.turnLedger ? [inspectTurnTool] : []),
       inspectAnalysisPerformanceTool,
       ...(deps.getScratchpad ? scratchpadTools : []),
+      ...(deps.simulate ? simulationTools : []),
       replayTool,
       selectAnalysisTurnTool,
     ],
@@ -1830,18 +1836,39 @@ export function createAnalysisToolBinding(deps: AnalysisToolDeps): OperatorToolB
           const parsed = pinFindingTool.inputSchema.safeParse(rawArgs);
           if (!parsed.success)
             return denied("INVALID_ARGUMENTS", invalidArguments(name, parsed.error));
-          return pad.pin(deps.sessionId, parsed.data, activeSecrets);
+          const result = pad.pin(deps.sessionId, parsed.data, activeSecrets);
+          if (result.ok) deps.onPinsChanged?.();
+          return result;
         }
         if (name === discardFindingTool.name) {
           const parsed = discardFindingTool.inputSchema.safeParse(rawArgs);
           if (!parsed.success)
             return denied("INVALID_ARGUMENTS", invalidArguments(name, parsed.error));
-          return pad.discard(deps.sessionId, parsed.data);
+          const result = pad.discard(deps.sessionId, parsed.data);
+          if (result.ok) deps.onPinsChanged?.();
+          return result;
         }
         const parsed = summarizeFindingsTool.inputSchema.safeParse(rawArgs);
         if (!parsed.success)
           return denied("INVALID_ARGUMENTS", invalidArguments(name, parsed.error));
         return sanitize(pad.summarize(deps.sessionId), activeSecrets);
+      }
+      const simulation = simulationTools.find((tool) => tool.name === name);
+      if (simulation && deps.simulate) {
+        const parsed = simulation.inputSchema.safeParse(rawArgs);
+        if (!parsed.success) return denied("INVALID_ARGUMENTS", "Invalid simulation arguments.");
+        const { turnId, ...args } = parsed.data;
+        const signal =
+          deps.querySignal && call?.signal
+            ? AbortSignal.any([deps.querySignal, call.signal])
+            : (deps.querySignal ?? call?.signal);
+        return deps.simulate(
+          turnId,
+          "wording" in args
+            ? { kind: "replay_decision", ...args }
+            : { kind: "simulate_policy", ...args },
+          signal,
+        );
       }
       if (name === inspectTurnTool.name) {
         const parsed = turnArgs.safeParse(rawArgs);

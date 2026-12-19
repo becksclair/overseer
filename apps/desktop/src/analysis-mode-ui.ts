@@ -1,5 +1,6 @@
 import {
-  analysisSelectClientMessageSchema,
+  analysisCompanionRequestSchema,
+  type AnalysisActionClientMessage,
   type AnalysisSelectClientMessage,
 } from "@overseer/protocol";
 
@@ -24,7 +25,7 @@ export {
 } from "@overseer/ui/analysis-mode-ui";
 
 export type DesktopAnalysisSelectValidation =
-  | { ok: true; payload: AnalysisSelectClientMessage }
+  | { ok: true; payload: AnalysisSelectClientMessage | AnalysisActionClientMessage }
   | { ok: false; reason: string };
 
 /**
@@ -38,9 +39,15 @@ export function validateDesktopAnalysisSelectMessage(
   if (!identity) {
     return { ok: false, reason: "analysis companion session is not ready" };
   }
-  const parsed = analysisSelectClientMessageSchema.safeParse(message);
+  const parsed = analysisCompanionRequestSchema.safeParse(message);
   if (!parsed.success) {
     return { ok: false, reason: "invalid analysis companion selection" };
   }
+  if (
+    parsed.data.type === "analysis-mode.action" &&
+    (identity.sessionId !== parsed.data.sessionId ||
+      identity.connectionEpoch !== parsed.data.connectionEpoch)
+  )
+    return { ok: false, reason: "Stale companion action." };
   return { ok: true, payload: parsed.data };
 }

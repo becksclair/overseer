@@ -60,7 +60,10 @@ interface Window {
         analysisSwap?: "enter" | "exit";
         swapGeneration?: number;
       },
-    ): Promise<{ available: true; answerSdp: string } | { available: false; reason: string }>;
+    ): Promise<
+      | { available: true; answerSdp: string }
+      | { available: false; reason: string; rateLimited?: boolean }
+    >;
     warmConnection(request: {
       sessionId: string;
       sdp: string;

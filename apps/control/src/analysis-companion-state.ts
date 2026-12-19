@@ -1,6 +1,7 @@
 import {
   analysisCompanionControlMessageSchema,
   emptyAnalysisCompanionLiveSnapshot,
+  type AnalysisActionClientMessage,
   type AnalysisCompanionControlMessage,
   type AnalysisCompanionLiveSnapshot,
   type AnalysisCompanionView,
@@ -36,10 +37,7 @@ export interface AnalysisCompanionEvidenceProviders {
     sessionId: string,
     turnId: string,
   ) => AnalysisContextAtTurnRecord | null | Promise<AnalysisContextAtTurnRecord | null>;
-  getSimulations?: (
-    sessionId: string,
-    turnId: string | null,
-  ) => AnalysisSimulationView[] | Promise<AnalysisSimulationView[]>;
+
   getPins?: (sessionId: string) => AnalysisPinView[] | Promise<AnalysisPinView[]>;
   getOmissions?: (
     sessionId: string,
@@ -69,7 +67,13 @@ export type AnalysisCompanionSelectResult =
   | { ok: true; message: AnalysisCompanionControlMessage }
   | { ok: false; code: AnalysisCompanionRejectCode; reason: string };
 
+type ActionResult = { ok: true } | { ok: false; reason: string };
+
 type ActiveCompanionEntry = {
+  simulations: AnalysisSimulationView[];
+  evictedSimulations: number;
+  actionInFlight?: boolean;
+  completedActionRevision?: number;
   selectionExpired?: boolean;
   generation: number;
   sessionId: string;
@@ -179,6 +183,8 @@ export class AnalysisCompanionStateManager {
       connectionEpoch: input.connectionEpoch,
       analysisEpoch: input.analysisEpoch,
       revision: 1,
+      simulations: [],
+      evictedSimulations: 0,
       selectedTurnId: null,
       selectedView: input.initialView ?? "live",
       selectionSource: "auto",
@@ -190,6 +196,73 @@ export class AnalysisCompanionStateManager {
 
     entry.selectedTurnId = timeline.at(-1)?.turnId ?? null;
     return this.#buildMessage(entry, 1, timeline);
+  }
+
+  /** Owner authentication is performed on the socket. Bind its action to the evidence shown. */
+  async runAction(
+    request: AnalysisActionClientMessage,
+    perform: (isCurrent: () => boolean) => ActionResult | Promise<ActionResult>,
+  ): Promise<ActionResult> {
+    const { sessionId, analysisEpoch, connectionEpoch, revision, turnId, action } = request;
+    const entry = this.#sessions.get(sessionId);
+    const stale = {
+      ok: false as const,
+      reason: "This view has changed. Check the current turn and try again.",
+    };
+    if (
+      !entry ||
+      entry.analysisEpoch !== analysisEpoch ||
+      entry.connectionEpoch !== connectionEpoch ||
+      entry.selectedTurnId !== turnId ||
+      entry.revision !== revision ||
+      entry.completedActionRevision === revision ||
+      entry.actionInFlight
+    )
+      return stale;
+    const isCurrent = () => this.#isCurrentEntry(entry, revision);
+    entry.actionInFlight = true;
+    try {
+      if (action.kind !== "discard") {
+        if (!turnId || entry.selectionExpired) return stale;
+        const turn = await this.#providers.getTurn(sessionId, turnId);
+        if (!isCurrent() || turn?.turnId !== turnId) return stale;
+        if (
+          action.kind !== "pin" &&
+          !turn.decisions.some(
+            (decision) =>
+              decision.decisionId === action.decisionId &&
+              decision.provenance === "observed" &&
+              typeof decision.confidence === "number",
+          )
+        )
+          return { ok: false, reason: "No recorded score for this decision." };
+      }
+      const result = await perform(isCurrent);
+      if (result.ok) entry.completedActionRevision = revision;
+      return result;
+    } finally {
+      entry.actionInFlight = false;
+    }
+  }
+
+  /** Capture this exact session instance, not merely the numeric epoch of a later reconnect. */
+  simulationPublisher(sessionId: string, connectionEpoch: number, analysisEpoch: number) {
+    const entry = this.#sessions.get(sessionId);
+    return (result: AnalysisSimulationView): boolean => {
+      if (
+        !entry ||
+        !this.#isCurrentEntry(entry) ||
+        entry.connectionEpoch !== connectionEpoch ||
+        entry.analysisEpoch !== analysisEpoch
+      )
+        return false;
+      entry.simulations.unshift({ ...result });
+      if (entry.simulations.length > 24) {
+        entry.simulations.pop();
+        entry.evictedSimulations++;
+      }
+      return true;
+    };
   }
 
   async selectFromClient(
@@ -301,7 +374,7 @@ export class AnalysisCompanionStateManager {
         return {
           ok: false,
           code: "TURN_NOT_FOUND",
-          reason: `Turn "${input.turnId}" is not available in this session.`,
+          reason: "That turn is not available in this session.",
         };
       }
     }
@@ -397,23 +470,27 @@ export class AnalysisCompanionStateManager {
     if (!this.#isCurrentEntry(entry, expectedRevision)) return null;
 
     const selectedTurnId = entry.selectedTurnId;
-    const [liveBase, inspectedTurn, inspectedContext, simulations, pins, omissions] =
-      await Promise.all([
-        this.#providers.getLive(entry.sessionId),
-        selectedTurnId ? this.#providers.getTurn(entry.sessionId, selectedTurnId) : null,
-        selectedTurnId ? this.#providers.getContextAtTurn(entry.sessionId, selectedTurnId) : null,
-        this.#providers.getSimulations
-          ? this.#providers.getSimulations(entry.sessionId, selectedTurnId)
-          : undefined,
-        this.#providers.getPins ? this.#providers.getPins(entry.sessionId) : undefined,
-        this.#providers.getOmissions
-          ? this.#providers.getOmissions(entry.sessionId, selectedTurnId)
-          : undefined,
-      ]);
+    const [liveBase, inspectedTurn, inspectedContext, pins, omissions] = await Promise.all([
+      this.#providers.getLive(entry.sessionId),
+      selectedTurnId ? this.#providers.getTurn(entry.sessionId, selectedTurnId) : null,
+      selectedTurnId ? this.#providers.getContextAtTurn(entry.sessionId, selectedTurnId) : null,
+      this.#providers.getPins ? this.#providers.getPins(entry.sessionId) : undefined,
+      this.#providers.getOmissions
+        ? this.#providers.getOmissions(entry.sessionId, selectedTurnId)
+        : undefined,
+    ]);
 
     if (!this.#isCurrentEntry(entry, expectedRevision)) return null;
 
     const live = liveBase;
+    const missing: AnalysisOmission[] = [...(omissions ?? [])];
+    if (entry.evictedSimulations)
+      missing.unshift({
+        field: "session simulations",
+        reason: "evicted",
+        omittedCount: entry.evictedSimulations,
+      });
+    if (entry.selectionExpired) missing.unshift({ field: "selectedTurn", reason: "evicted" });
 
     const message: AnalysisCompanionControlMessage = {
       type: "analysis-mode.companion",
@@ -429,18 +506,9 @@ export class AnalysisCompanionStateManager {
       timeline,
       inspectedTurn: inspectedTurn ?? null,
       inspectedContext: inspectedContext ?? null,
-      ...(simulations !== undefined ? { simulations: simulations.slice(0, 24) } : {}),
+      simulations: entry.simulations.filter((result) => result.turnId === selectedTurnId),
       ...(pins !== undefined ? { pins: pins.slice(0, 32) } : {}),
-      ...(entry.selectionExpired
-        ? {
-            omissions: [
-              { field: "selectedTurn", reason: "evicted" as const },
-              ...(omissions ?? []),
-            ].slice(0, 32),
-          }
-        : omissions !== undefined
-          ? { omissions: omissions.slice(0, 32) }
-          : {}),
+      ...(missing.length ? { omissions: missing.slice(0, 32) } : {}),
     };
     return sanitizeMessage(message, this.#getSecrets);
   }

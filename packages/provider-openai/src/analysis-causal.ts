@@ -54,7 +54,8 @@ export function alternatives(answer?: TurnAnswer) {
     .toSorted((a, b) => b.probability - a.probability);
 }
 
-// Project the actual inputs. Dialogue entries can also carry live desktop and timer objects.
+export const replayAssistantNames = ["Kate", "Marta", "Overseer"] as const;
+
 export function intentSnapshot(input: TurnIntentRequest) {
   return {
     allowVisual: !!input.allowVisual,
@@ -62,6 +63,9 @@ export function intentSnapshot(input: TurnIntentRequest) {
     cameraOn: !!input.cameraOn,
     screenOffered: !!input.screenOffered,
     desktopMode: input.desktopMode ?? null,
+    ...(input.desktopMode && replayAssistantNames.some((name) => name === input.assistantName)
+      ? { assistantName: input.assistantName }
+      : {}),
     desktopActive: !!input.desktopActive,
     desktopHeld: !!input.desktopHeld,
     desktopReference: !!input.desktopReference,
@@ -69,6 +73,5 @@ export function intentSnapshot(input: TurnIntentRequest) {
     hasActiveTask: input.activeTask !== undefined,
     waitingTaskState: input.waitingTask?.state ?? null,
     ownerBriefingCovers: input.ownerBriefingCovers ?? [],
-    dialogue: input.dialogue.map(({ role, text }) => ({ role, text })),
   };
 }

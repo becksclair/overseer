@@ -141,6 +141,10 @@ describe("analysis-companion protocol schemas", () => {
       simulations: [
         {
           simId: "sim-1",
+          turnId: "turn-42",
+          decisionId: "dec-42-policy",
+          method: "recorded_score",
+          gatePassed: true,
           kind: "simulate_policy",
           label: "If desktop access were 'on'",
           originalChoice: "denied",
@@ -258,6 +262,9 @@ describe("analysis-companion protocol schemas", () => {
     expect(
       analysisSimulationViewSchema.safeParse({
         simId: "sim-bad",
+        turnId: "turn-42",
+        decisionId: "dec-42-policy",
+        method: "alternative_wording",
         kind: "replay_decision",
         label: "Bad provenance",
         originalChoice: "a",

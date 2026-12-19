@@ -10,7 +10,7 @@ import type {
   OperatorTarget,
   OperatorThreadMode,
 } from "@overseer/operator-contract";
-import { OpenAiLiveGateway } from "@overseer/provider-openai";
+import { intentSnapshot, OpenAiLiveGateway, type CausalObserver } from "@overseer/provider-openai";
 import { SessionFlightRecorder } from "./analysis-flight-recorder.ts";
 import { SpatialTraceRing } from "./analysis-spatial-trace.ts";
 import { CameraSessions } from "./camera-sessions.ts";
@@ -132,6 +132,290 @@ const closers: Array<() => Promise<void>> = [];
 afterEach(async () => {
   for (const close of closers.splice(0)) await close();
 });
+
+test.each(["exit", "forget", "reconnect"])(
+  "Analysis questions replay an observed intent without dispatching work and reject results after %s",
+  async (change) => {
+    const ledger = new Ledger(":memory:");
+    const sessionId = "replay-owner".padEnd(160, "x");
+    const providerSessionId = "replay-provider";
+    const primary = new FakeOperator();
+    const stop = Promise.withResolvers<void>();
+    const started = Promise.withResolvers<void>();
+    const input: string[] = [];
+    const results: unknown[] = [];
+    const scratchpadResults: unknown[] = [];
+    let observe: CausalObserver | undefined;
+    let actions = 0;
+    const runtime = await createOperatorRuntime({
+      port: 0,
+      ledger,
+      operators: new FakeOperatorManager(primary),
+      authenticate: () => ({ kind: "admin" }),
+      openAiRealtime: {
+        setCausalObserver: (sink) => {
+          observe = sink;
+        },
+        createCall: async () => ({ answerSdp: "v=0\r\n", providerSessionId }),
+        waitUntilConnected: async () => {},
+        sendFunctionOutput: async () => {
+          actions++;
+        },
+        closeCall() {},
+        closeAll() {},
+      },
+      analysisMode: {
+        model: OPERATOR_MODEL,
+        classify: async ({ dialogue, onAnswer }) => {
+          input.push(dialogue[0]!.text);
+          if (input.length === 2) {
+            started.resolve();
+            await stop.promise;
+          }
+          onAnswer?.({ choice: "none", confidence: 0.96, probabilities: {} });
+          return "none";
+        },
+        brain: {
+          discard: async () => {},
+          createEphemeral: async () => {
+            const brain = new FakeOperator("ephemeral-analysis");
+            return {
+              target: brain.target,
+              events: (signal) => brain.events(signal),
+              reconcile: () => brain.reconcile(),
+              async dispatch(action, context) {
+                if (action.kind === "prompt" && context?.tools) {
+                  const call = { toolCallId: "simulation" };
+                  const { turn } = (await context.tools.invoke("inspect_turn", {}, call)) as {
+                    turn: { turnId: string; decisions: { evidenceId: string }[] };
+                  };
+                  const target = { turnId: turn.turnId, decisionId: turn.decisions[0]!.evidenceId };
+                  if (results.length === 0) {
+                    const pinned = await context.tools.invoke(
+                      "pin_analysis_finding",
+                      { label: "Temporary", summary: "Private probe" },
+                      call,
+                    );
+                    const selected = await context.tools.invoke(
+                      "select_analysis_turn",
+                      { turnId: turn.turnId, view: "inspector" },
+                      call,
+                    );
+                    const discarded = await context.tools.invoke(
+                      "discard_analysis_finding",
+                      { discardAll: true },
+                      call,
+                    );
+                    scratchpadResults.push(pinned, selected, discarded);
+                  }
+                  results.push(
+                    await context.tools.invoke(
+                      "replay_decision",
+                      { ...target, wording: "What does the word branch mean?" },
+                      call,
+                    ),
+                  );
+                  results.push(
+                    await context.tools.invoke(
+                      "simulate_policy",
+                      { ...target, threshold: 0.9 },
+                      call,
+                    ),
+                  );
+                  brain.emit({
+                    kind: "assistant-text",
+                    eventId: "t",
+                    threadId: "ephemeral-analysis",
+                    messageID: "m",
+                    text: "Done.",
+                    finalized: true,
+                  });
+                  brain.emit({
+                    kind: "completed",
+                    eventId: "d",
+                    threadId: "ephemeral-analysis",
+                  });
+                }
+                return { kind: "accepted", commandId: action.commandId };
+              },
+            };
+          },
+        },
+      },
+    });
+    closers.push(async () => {
+      stop.resolve();
+      await runtime.close();
+      ledger.close();
+    });
+
+    const ws = new WebSocket(`ws://127.0.0.1:${runtime.port}/v1/control`, {
+      headers: { "x-client-id": "desktop-replay" },
+    } as never);
+    closers.unshift(async () => ws.close());
+    const ready = Promise.withResolvers<number>();
+    ws.addEventListener("message", ({ data }) => {
+      const msg = JSON.parse(String(data));
+      if (msg.type === "session") ready.resolve(msg.connectionEpoch);
+    });
+    ws.addEventListener(
+      "open",
+      () =>
+        ws.send(JSON.stringify({ type: "start", provider: "openai", owner: "desktop", sessionId })),
+      { once: true },
+    );
+    const connectionEpoch = await ready.promise;
+    const res = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sessionId, connectionEpoch, sdp: "v=0\r\n" }),
+    });
+    expect(res.status, await res.text()).toBe(200);
+
+    const heardTranscript = "Which git branch is the overseer project on right now?";
+    const sink = observe!({ sessionId, heardTranscript, startedAtMs: Date.now() })!;
+    sink({
+      type: "decision",
+      decision: {
+        kind: "intent",
+        choice: "delegate",
+        confidence: 0.83,
+        outcome: "delegate",
+        configSnapshot: intentSnapshot({
+          dialogue: [{ role: "user", text: heardTranscript }],
+          allowHangup: true,
+        }),
+      },
+    });
+    sink({ type: "status", status: "completed" });
+
+    const call = { voiceSessionId: sessionId, providerSessionId };
+    const mode = (eventId: string, active: boolean) =>
+      runtime.recordVoiceAnalysisMode({
+        ...call,
+        eventId,
+        active,
+        forget: !active && change === "forget",
+        source: "ui",
+      });
+    mode("enter", true);
+    const ask = () =>
+      runtime.handleAnalysisQuestion({
+        ...call,
+        text: "Compare the intent and gate for: What does the word branch mean?",
+      });
+    expect(await ask()).toBe("Done.");
+    expect(scratchpadResults).toMatchObject([{ ok: true }, { ok: true }, { ok: true }]);
+    expect(results).toMatchObject([
+      {
+        ok: true,
+        simulation: {
+          originalChoice: "delegate",
+          simulatedChoice: "none",
+          simulatedConfidence: 0.96,
+        },
+      },
+      {
+        ok: true,
+        simulation: { originalChoice: "delegate", method: "recorded_score", gatePassed: false },
+      },
+    ]);
+    expect(input).toEqual(["What does the word branch mean?"]);
+
+    const pending = ask();
+    await started.promise;
+    const frames: Record<string, any>[] = [];
+    const resumed = new WebSocket(`ws://127.0.0.1:${runtime.port}/v1/control`, {
+      headers: { "x-client-id": "desktop-replay-next" },
+    } as never);
+    closers.unshift(async () => resumed.close());
+    const waitFrame = async (predicate: (msg: Record<string, any>) => boolean) => {
+      for (let i = 0; i < 200; i++) {
+        const frame = frames.findLast(predicate);
+        if (frame) return frame;
+        await Bun.sleep(5);
+      }
+      throw new Error(
+        "Missing frame: " + JSON.stringify(frames.map((m) => [m.type, m.ok, m.reason, m.revision])),
+      );
+    };
+    resumed.addEventListener("message", ({ data }) => frames.push(JSON.parse(String(data))));
+    if (change === "reconnect") {
+      await new Promise((resolve) => resumed.addEventListener("open", resolve, { once: true }));
+      resumed.send(
+        JSON.stringify({ type: "resume", sessionId, provider: "openai", owner: "desktop" }),
+      );
+      await waitFrame((m) => m.type === "session" && m.connectionEpoch > connectionEpoch);
+    } else {
+      mode(change, false);
+      mode("re-enter", true);
+    }
+    stop.resolve();
+    await pending;
+    expect(results.slice(2)).toMatchObject([{ ok: false }, { ok: false }]);
+    if (change === "reconnect") {
+      expect(await ask()).toBe("Done.");
+      expect(results.slice(4)).toMatchObject([{ ok: true }, { ok: true }]);
+      const view = await waitFrame(
+        (m) => m.type === "analysis-mode.companion" && m.simulations?.length === 2,
+      );
+      const act = async (frame: Record<string, any>, action: unknown, override = {}) => {
+        const requestId = crypto.randomUUID();
+        const { analysisEpoch, revision, selectedTurnId: turnId } = frame;
+        resumed.send(
+          JSON.stringify({
+            type: "analysis-mode.action",
+            requestId,
+            sessionId,
+            connectionEpoch: frame.connectionEpoch,
+            analysisEpoch,
+            revision,
+            turnId,
+            action,
+            ...override,
+          }),
+        );
+        return await waitFrame(
+          (m) => m.type === "analysis-mode.action.result" && m.requestId === requestId,
+        );
+      };
+      const pin = { kind: "pin", label: "Blue Lantern", summary: "Synthetic private finding" };
+      expect((await act(view, pin, { connectionEpoch })).ok).toBeFalse();
+      expect((await act(view, pin, { analysisEpoch: view.analysisEpoch + 1 })).ok).toBeFalse();
+      expect(await act(view, pin)).toMatchObject({ ok: true });
+      const pinned = await waitFrame((m) => m.pins?.length === 1);
+      expect(pinned.pins[0]).toMatchObject({ turnId: view.selectedTurnId, label: pin.label });
+      expect((await act(view, pin)).ok).toBeFalse();
+      const decisionId = view.simulations[0].decisionId;
+      expect(
+        await act(pinned, { kind: "simulate_policy", decisionId, threshold: 0.75 }),
+      ).toMatchObject({ ok: true });
+      const gate = await waitFrame((m) => m.simulations?.length === 3);
+      expect(gate.simulations[0]).toMatchObject({ originalChoice: "delegate", gatePassed: true });
+      expect(
+        await act(gate, { kind: "replay_decision", decisionId, wording: "Define branch." }),
+      ).toMatchObject({ ok: true });
+      const estimated = await waitFrame((m) => m.simulations?.length === 4);
+      expect(input.at(-1)).toBe("Define branch.");
+      expect(
+        await act(estimated, { kind: "discard", findingId: pinned.pins[0].findingId }),
+      ).toMatchObject({ ok: true });
+      await waitFrame((m) => m.revision > estimated.revision && !m.pins?.length);
+      mode("done", false);
+      const closed = await waitFrame((m) => m.type === "analysis-mode.companion" && !m.active);
+      expect(closed.simulations?.length ?? 0).toBe(0);
+      expect(JSON.stringify(ledger.replay(sessionId, 0))).not.toMatch(
+        /Blue Lantern|Synthetic private finding|Define branch/,
+      );
+    }
+    expect(primary.actions).toEqual([]);
+    expect(actions).toBe(0);
+    expect(JSON.stringify(ledger.replay(sessionId, 0))).not.toContain(
+      "What does the word branch mean?",
+    );
+    expect(ledger.database.query("SELECT * FROM brain_transcript_entries").all()).toEqual([]);
+  },
+);
 
 describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
   test("executes Enter and Exit hot-swaps via /v1/openai/calls while preserving camera, traces, and coordinator, and validates invalid swap requests", async () => {
@@ -1550,7 +1834,10 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
       fetch: async () => {
         if (failNextCallCreate) {
           failNextCallCreate = false;
-          return new Response(JSON.stringify({ error: "transient" }), { status: 500 });
+          return new Response(JSON.stringify({ error: { message: "private-offer-echo" } }), {
+            status: 429,
+            headers: { "retry-after": "0" },
+          });
         }
         const id = `live_neon_${++providerSeq}`;
         return new Response(
@@ -1782,7 +2069,9 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
         swapGeneration: 3,
       }),
     });
-    expect(failedAttempt.ok).toBe(false);
+    expect(failedAttempt.status).toBe(429);
+    expect(failedAttempt.headers.get("retry-after")).toBe("0");
+    expect(await failedAttempt.text()).not.toContain("private-offer-echo");
     // Still parked with preSwapSnapshot intact between retries!
     expect(cameras.isAnalysisSwapInProgress(sessionId)).toBe(true);
     expect(cameras.inspectLiveVideo(sessionId).preSwapSnapshot).not.toBeNull();

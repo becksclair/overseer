@@ -1,4 +1,6 @@
+import { TurnActions, type CompanionControls } from "./analysis-actions.tsx";
 import type {
+  AnalysisActionClientMessage,
   AnalysisCompanionControlMessage,
   AnalysisCompanionView,
   AnalysisContextAtTurnRecord,
@@ -19,6 +21,7 @@ import { createRoot } from "react-dom/client";
 export type AnalysisCompanionSurface = "desktop" | "mobile";
 
 export type AnalysisCompanionProps = {
+  controls?: CompanionControls;
   snapshot: AnalysisCompanionControlMessage | null;
   expanded: boolean;
   activeView: AnalysisCompanionView;
@@ -31,6 +34,7 @@ export type AnalysisCompanionProps = {
 };
 
 export type AnalysisCompanionActions = {
+  onAction?: (request: AnalysisActionClientMessage) => Promise<void>;
   surface?: AnalysisCompanionSurface;
   createRequestId?: () => string;
   onSelect: (input: {
@@ -150,7 +154,9 @@ function SelfTimingCard({ timing }: { timing: AnalysisSelfQueryTiming | null | u
 function LiveView({
   snapshot,
   onSelectTurn,
+  controls,
 }: {
+  controls?: CompanionControls;
   snapshot: AnalysisCompanionControlMessage;
   onSelectTurn: (turnId: string | null, view?: AnalysisCompanionView) => void;
 }) {
@@ -264,6 +270,7 @@ function LiveView({
           <ul className="ac-pin-list">
             {pins.map((pin) => (
               <PinItem
+                controls={controls}
                 key={pin.findingId}
                 pin={pin}
                 onJump={(turnId) => onSelectTurn(turnId, "inspector")}
@@ -622,7 +629,15 @@ function SimulationCard({ simulation }: { simulation: AnalysisSimulationView }) 
   );
 }
 
-function PinItem({ pin, onJump }: { pin: AnalysisPinView; onJump?: (turnId: string) => void }) {
+function PinItem({
+  pin,
+  onJump,
+  controls,
+}: {
+  pin: AnalysisPinView;
+  controls?: CompanionControls;
+  onJump?: (turnId: string) => void;
+}) {
   return (
     <li className="ac-pin-item">
       <div className="ac-pin-item__top">
@@ -641,6 +656,16 @@ function PinItem({ pin, onJump }: { pin: AnalysisPinView; onJump?: (turnId: stri
         </div>
       </div>
       <p className="ac-pin-item__summary">{pin.summary}</p>
+      {controls && (
+        <button
+          type="button"
+          className="ac-pin-jump"
+          disabled={controls.pending}
+          onClick={() => controls.run({ kind: "discard", findingId: pin.findingId })}
+        >
+          Discard finding
+        </button>
+      )}
     </li>
   );
 }
@@ -652,7 +677,9 @@ function InspectorView({
   omissions,
   pendingTurnId,
   onSelectTurn,
+  controls,
 }: {
+  controls?: CompanionControls;
   snapshot: AnalysisCompanionControlMessage;
   turn: AnalysisTurnRecord | null;
   context: AnalysisContextAtTurnRecord | null;
@@ -713,6 +740,20 @@ function InspectorView({
             )}
           </section>
 
+          {controls && (snapshot.pins || snapshot.simulations) && (
+            <TurnActions
+              key={JSON.stringify([
+                snapshot.sessionId,
+                snapshot.connectionEpoch,
+                snapshot.analysisEpoch,
+                turn.turnId,
+              ])}
+              turn={turn}
+              controls={controls}
+              pins={!!snapshot.pins}
+              simulations={!!snapshot.simulations}
+            />
+          )}
           <section className="ac-section" aria-label="Decision interpretation">
             <div className="ac-section__header">
               <h3 className="ac-section__title">Decisions</h3>
@@ -822,6 +863,7 @@ function InspectorView({
           <ul className="ac-pin-list">
             {pins.map((pin) => (
               <PinItem
+                controls={controls}
                 key={pin.findingId}
                 pin={pin}
                 onJump={(turnId) => onSelectTurn(turnId, "inspector")}
@@ -841,6 +883,7 @@ export function AnalysisCompanion({
   surface = "desktop",
   pendingTurnId = null,
   selectionError = null,
+  controls,
   onSelectTurn,
   onSelectView,
   onCollapse,
@@ -853,6 +896,8 @@ export function AnalysisCompanion({
   useEffect(() => {
     if (!expanded || !snapshot?.active) return;
     const handleKeydown = (event: KeyboardEvent) => {
+      if (event.target instanceof HTMLElement && event.target.matches("input,textarea,select"))
+        return;
       if (event.key === "Escape") {
         event.preventDefault();
         onCollapse();
@@ -960,7 +1005,7 @@ export function AnalysisCompanion({
       <div className="ac-body" data-split={activeView !== "live" ? "true" : "false"}>
         {activeView === "live" ? (
           <div className="ac-pane ac-pane--live" role="tabpanel" aria-label="Live telemetry">
-            <LiveView snapshot={snapshot} onSelectTurn={onSelectTurn} />
+            <LiveView controls={controls} snapshot={snapshot} onSelectTurn={onSelectTurn} />
           </div>
         ) : (
           <>
@@ -997,6 +1042,7 @@ export function AnalysisCompanion({
                 }
                 omissions={omissions}
                 pendingTurnId={pendingTurnId}
+                controls={controls}
                 onSelectTurn={onSelectTurn}
               />
             </div>
@@ -1005,7 +1051,7 @@ export function AnalysisCompanion({
       </div>
 
       <footer className="ac-footer">
-        <span className="ac-footer__hint">RAM-only diagnostics · cleared on exit</span>
+        <span className="ac-footer__hint">RAM only · forget to clear handoff</span>
         <button type="button" className="ac-footer__collapse" onClick={onCollapse}>
           <ChevronDown size={14} aria-hidden="true" />
           <span>Hide</span>
@@ -1043,6 +1089,54 @@ export function mountAnalysisCompanion(
     confirmedRevision: number | null;
   } | null = null;
   let selectionError: string | null = null;
+  let pendingAction: { id: string; timer: ReturnType<typeof setTimeout> } | undefined;
+  const clearAction = () => {
+    if (pendingAction) clearTimeout(pendingAction.timer);
+    pendingAction = undefined;
+  };
+  const finishAction = (id: string, error?: string) => {
+    if (pendingAction?.id !== id) return;
+    clearAction();
+    selectionError = error ?? null;
+    render();
+  };
+  const runAction = (
+    source: AnalysisCompanionControlMessage,
+    action: AnalysisActionClientMessage["action"],
+  ) => {
+    if (
+      !actions.onAction ||
+      !source.connectionEpoch ||
+      source !== snapshot ||
+      pendingSelection ||
+      pendingAction ||
+      !expanded
+    )
+      return;
+    const id = createRequestId();
+    pendingAction = {
+      id,
+      timer: setTimeout(
+        () =>
+          finishAction(id, "No confirmation received. Check the current findings before retrying."),
+        30000,
+      ),
+    };
+    selectionError = null;
+    render();
+    void actions
+      .onAction({
+        type: "analysis-mode.action",
+        requestId: id,
+        sessionId: source.sessionId,
+        connectionEpoch: source.connectionEpoch,
+        analysisEpoch: source.analysisEpoch,
+        turnId: source.selectedTurnId,
+        revision: source.revision,
+        action,
+      })
+      .catch(() => finishAction(id, "Could not send analysis action."));
+  };
 
   const isStaleFrame = (message: AnalysisCompanionControlMessage): boolean => {
     if (!watermark) return false;
@@ -1112,6 +1206,7 @@ export function mountAnalysisCompanion(
   };
 
   const render = () => {
+    const source = snapshot;
     const visible = expanded && snapshot?.active === true;
     host.hidden = !visible;
     notifyExpanded();
@@ -1124,6 +1219,14 @@ export function mountAnalysisCompanion(
           surface={actions.surface ?? "desktop"}
           pendingTurnId={pendingSelection?.turnId ?? null}
           selectionError={selectionError}
+          controls={
+            source?.connectionEpoch && actions.onAction
+              ? {
+                  pending: !!pendingAction || !!pendingSelection,
+                  run: (action) => runAction(source, action),
+                }
+              : undefined
+          }
           onSelectTurn={(turnId, view) => {
             const previousView = activeView;
             const nextView = view ?? activeView;
@@ -1153,6 +1256,7 @@ export function mountAnalysisCompanion(
   };
 
   const clear = (options?: { resetConnection?: boolean }) => {
+    clearAction();
     snapshot = null;
     expanded = false;
     activeView = "live";
@@ -1180,6 +1284,7 @@ export function mountAnalysisCompanion(
       }
 
       const prevEpoch = snapshot?.analysisEpoch ?? -1;
+      if (prevEpoch !== message.analysisEpoch) clearAction();
       snapshot = message;
 
       if (pendingSelection) {
@@ -1224,6 +1329,13 @@ export function mountAnalysisCompanion(
       render();
     },
     handleSelectResult(result) {
+      if (result.type === "analysis-mode.action.result") {
+        finishAction(
+          result.requestId,
+          result.ok ? undefined : (result.reason ?? "Analysis action rejected."),
+        );
+        return;
+      }
       if (!pendingSelection || pendingSelection.requestId !== result.requestId) return;
       if (!result.ok) {
         rollbackSelection(result.requestId, result.reason || "Selection was rejected.");
@@ -1259,6 +1371,7 @@ export function mountAnalysisCompanion(
     },
     clear,
     dispose() {
+      clearAction();
       snapshot = null;
       expanded = false;
       pendingSelection = null;

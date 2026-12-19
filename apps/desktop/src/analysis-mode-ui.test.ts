@@ -567,7 +567,7 @@ describe("Desktop control-send analysis-mode.select IPC forwarding (S1)", () => 
 
   test("main-runtime forwards validated analysis-mode.select frames before commandId gating", async () => {
     const main = await Bun.file(new URL("./main-runtime.ts", import.meta.url)).text();
-    const selectIdx = main.indexOf('if (message?.type === "analysis-mode.select")');
+    const selectIdx = main.indexOf('if (message?.type === "analysis-mode.select"');
     const commandIdIdx = main.indexOf("control command is missing commandId");
     expect(selectIdx).toBeGreaterThan(-1);
     expect(commandIdIdx).toBeGreaterThan(selectIdx);

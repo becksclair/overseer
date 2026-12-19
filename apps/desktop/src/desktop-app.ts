@@ -337,6 +337,16 @@ const draftCard = mountDraftCard(draftCardRoot, {
 const orb = new VoiceOrb({ size: 248, label: "Overseer voice activity" }).mount(orbHost);
 const analysisCompanion = mountAnalysisCompanion(analysisCompanionRoot, {
   surface: "desktop",
+  onAction: async (request) => {
+    if (
+      !running ||
+      identity?.sessionId !== request.sessionId ||
+      identity.connectionEpoch !== request.connectionEpoch
+    )
+      throw new Error("Stale session");
+    const result = await window.overseer.control.send(request);
+    if (!result.sent) throw new Error("Analysis action unavailable");
+  },
   onSelect: async ({ requestId, analysisEpoch, turnId, view }) => {
     if (!running || !identity) throw new Error("No active voice session.");
     const sent = await window.overseer.control.send({
@@ -3341,7 +3351,10 @@ window.overseer.control.onMessage((raw) => {
       ) {
         analysisCompanion.applyMessage(parsed);
       }
-    } else if (message.type === "analysis-mode.select.result") {
+    } else if (
+      message.type === "analysis-mode.select.result" ||
+      message.type === "analysis-mode.action.result"
+    ) {
       const parsed = analysisSelectResultControlMessageSchema.safeParse(message);
       if (parsed.success) analysisCompanion.handleSelectResult(parsed.data);
     } else if (message.type === "voice_call_ended") {
@@ -4182,6 +4195,12 @@ const analysisSwapQueue = createAnalysisModeSwapQueue({
           nextPeer.close();
           lastError = new Error(call.reason);
           if (!running || !ctx.isCurrent()) return;
+          if (call.rateLimited) {
+            videoSwap.abandon();
+            entry("error", call.reason);
+            void queueSessionStop(callGeneration);
+            return;
+          }
           continue;
         }
         serverSwapped = true;
