@@ -1,5 +1,14 @@
+import type { AnalysisCompanionView } from "@overseer/protocol";
+
 export interface AnalysisModeControlResult {
   active: boolean;
+}
+
+export interface AnalysisModeSelectInput {
+  requestId?: string;
+  analysisEpoch: number;
+  turnId: string | null;
+  view?: AnalysisCompanionView;
 }
 
 export interface AnalysisModeControlOptions {
@@ -9,6 +18,7 @@ export interface AnalysisModeControlOptions {
 
 export interface AnalysisModeControl {
   set(active: boolean, forget?: boolean): Promise<AnalysisModeControlResult>;
+  select(input: AnalysisModeSelectInput): Promise<void>;
   handleResult(message: Record<string, unknown>): boolean;
   rejectPending(reason: string): void;
   pendingCount(): number;
@@ -72,7 +82,20 @@ export function createAnalysisModeControl(
       return response;
     },
 
+    async select(input) {
+      const requestId = input.requestId ?? createId();
+      const payload = {
+        type: "analysis-mode.select",
+        requestId,
+        analysisEpoch: input.analysisEpoch,
+        turnId: input.turnId,
+        ...(input.view !== undefined ? { view: input.view } : {}),
+      };
+      await send(JSON.stringify(payload));
+    },
+
     handleResult(message) {
+      if (message.type === "analysis-mode.select.result") return true;
       if (message.type !== "analysis-mode.result") return false;
       const requestId = typeof message.requestId === "string" ? message.requestId : "";
       const entry = settleDelete(requestId);

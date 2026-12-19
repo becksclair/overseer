@@ -4,6 +4,7 @@ import type {
   OperatorModelSelection,
   OperatorToolBinding,
 } from "@overseer/operator-contract";
+import type { AnalysisSelfToolCallTiming } from "./analysis-self-diagnostics.ts";
 import type { SpatialTraceRing } from "./analysis-spatial-trace.ts";
 import type { VoiceLocale } from "@overseer/protocol";
 import {
@@ -11,6 +12,8 @@ import {
   buildAnalysisTurnSnapshot,
   collectAnalysisSecrets,
   createAnalysisToolBinding,
+  type AnalysisPerformanceInspector,
+  type AnalysisCompanionToolBridge,
   type AnalysisSessionStateSnapshot,
   type FlightRecorderReader,
   type TurnCausalInspector,
@@ -20,9 +23,17 @@ import {
   type UsageCostInspector,
   type WorkGraphInspector,
 } from "./analysis-tools.ts";
-import { sanitize } from "./diagnostic-sanitize.ts";
+import { AnalysisScratchpad } from "./analysis-scratchpad.ts";
+import { addDiagnosticSink } from "./diagnostic-note.ts";
 
 export type AnalysisBrainFactory = Pick<BrainOperatorManager, "createEphemeral" | "discard">;
+
+export type AnalysisModeTurnTimingObserver = {
+  onSnapshotBuilt?: (durationMs: number) => void;
+  onBrainFirstToken?: (durationMs: number) => void;
+  onBrainFinished?: (durationMs: number, completedAtMs: number) => void;
+  onToolCall?: (timing: AnalysisSelfToolCallTiming) => void;
+};
 
 export type AnalysisModeTurnDeps = {
   model: OperatorModelSelection;
@@ -30,12 +41,15 @@ export type AnalysisModeTurnDeps = {
   timeZone?: string;
   flightRecorder?: FlightRecorderReader;
   turnLedger?: TurnCausalInspector;
+  companion?: AnalysisCompanionToolBridge;
   spatialTrace?: Pick<SpatialTraceRing, "query">;
   liveVideoInspector?: LiveVideoInspector;
   contextLedger?: ContextAtTurnInspector;
   subagents?: SubagentsInspector;
   usage?: UsageCostInspector;
   workGraph?: WorkGraphInspector;
+  selfDiagnostics?: AnalysisPerformanceInspector;
+  timing?: AnalysisModeTurnTimingObserver;
   getSessionState: () => AnalysisSessionStateSnapshot | Promise<AnalysisSessionStateSnapshot>;
   getSessionToolBinding?: () =>
     | OperatorToolBinding
@@ -49,53 +63,14 @@ export type AnalysisModeAnswer =
   | { ok: true; text: string }
   | { ok: false; reason: string; cancelled?: boolean };
 
-type ActiveAnalysisExchange = {
-  question: string;
-  answer: string;
-};
-
 type ActiveAnalysisSession = {
   epoch: number;
   model: OperatorModelSelection;
   operatorPromise: Promise<OperatorContract>;
   activeAbort?: AbortController;
+  onFirstTextDelta?: (atPerfMs: number) => void;
   queue: Promise<void>;
-  exchanges: ActiveAnalysisExchange[];
 };
-
-const MAX_RETAINED_EXCHANGES = 3;
-const MAX_EXIT_TAKEAWAY_CHARS = 1_100;
-const MAX_TAKEAWAY_QUESTION_CHARS = 120;
-const MAX_TAKEAWAY_ANSWER_CHARS = 360;
-
-function compactTakeawayField(text: string, maxChars: number): string {
-  const cleaned = text.replace(/\s+/gu, " ").replace(/<{3,}/gu, "<").replace(/>{3,}/gu, ">").trim();
-  if (cleaned.length <= maxChars) return cleaned;
-  return `${cleaned.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
-}
-
-function formatExitTakeaway(exchanges: readonly ActiveAnalysisExchange[]): string | undefined {
-  if (exchanges.length === 0) return undefined;
-  const formatted = exchanges
-    .map(
-      (item) =>
-        `Q: ${compactTakeawayField(item.question, MAX_TAKEAWAY_QUESTION_CHARS)} | A: ${compactTakeawayField(item.answer, MAX_TAKEAWAY_ANSWER_CHARS)}`,
-    )
-    .filter((line) => line.length > 0);
-  if (formatted.length === 0) return undefined;
-  const kept: string[] = [];
-  let total = 0;
-  for (let index = formatted.length - 1; index >= 0; index -= 1) {
-    const line = formatted[index]!;
-    const sep = kept.length > 0 ? 1 : 0;
-    if (kept.length > 0 && total + sep + line.length > MAX_EXIT_TAKEAWAY_CHARS) break;
-    kept.unshift(line);
-    total += sep + line.length;
-  }
-  const combined = kept.join("\n");
-  if (combined.length <= MAX_EXIT_TAKEAWAY_CHARS) return combined;
-  return `${combined.slice(0, MAX_EXIT_TAKEAWAY_CHARS - 1).trimEnd()}…`;
-}
 
 const safeChildSegment = (sessionId: string) =>
   sessionId.replace(/[^A-Za-z0-9._-]+/gu, "_") || "session";
@@ -115,7 +90,15 @@ export class AnalysisModeCoordinator {
   #commandSeq = 0;
   #closed = false;
 
-  constructor(brain: AnalysisBrainFactory) {
+  readonly scratchpad: AnalysisScratchpad;
+  readonly #detach: () => void;
+
+  constructor(brain: AnalysisBrainFactory, onPinsChanged?: (sessionId: string) => void) {
+    this.scratchpad = new AnalysisScratchpad(onPinsChanged);
+    this.#detach = addDiagnosticSink({
+      record() {},
+      protect: (text) => this.scratchpad.protect(text),
+    });
     this.#brain = brain;
   }
 
@@ -123,15 +106,17 @@ export class AnalysisModeCoordinator {
     return this.#sessions.has(sessionId);
   }
 
+  epoch(sessionId: string): number | undefined {
+    return this.#sessions.get(sessionId)?.epoch;
+  }
+
   /**
-   * Returns a bounded, secret-scrubbed RAM-only takeaway of recent Q&A from the active Analysis
+   * Returns a bounded, secret-scrubbed RAM-only takeaway of selected findings and Q&A from the active Analysis
    * Mode epoch so plain Exit (`forget: false`) can silently carry it into the restored call.
    * Never persisted to SQLite or Hindsight, and discarded on `exit()`, `reset`, or `close()`.
    */
   takeaway(sessionId: string): string | undefined {
-    const active = this.#sessions.get(sessionId);
-    if (!active) return undefined;
-    return formatExitTakeaway(active.exchanges);
+    return this.scratchpad.takeaway(sessionId);
   }
 
   enter(
@@ -145,6 +130,7 @@ export class AnalysisModeCoordinator {
     if (existing) {
       if (!options.reset) return existing.epoch;
       this.#sessions.delete(sessionId);
+      this.scratchpad.clearSession(sessionId);
       existing.activeAbort?.abort();
       void existing.operatorPromise
         .then((operator) => this.#brain.discard(operator))
@@ -160,6 +146,12 @@ export class AnalysisModeCoordinator {
       {
         allowTools: true,
         admit: () => !this.#closed && this.#sessions.get(sessionId)?.epoch === epoch,
+        onFirstTextDelta: (atPerfMs) => {
+          const live = this.#sessions.get(sessionId);
+          if (live && live.epoch === epoch) {
+            live.onFirstTextDelta?.(atPerfMs);
+          }
+        },
       },
     );
     // Avoid unhandled rejection if exit happens before ask awaits creation.
@@ -170,8 +162,8 @@ export class AnalysisModeCoordinator {
       model,
       operatorPromise,
       queue: Promise.resolve(),
-      exchanges: [],
     });
+    this.scratchpad.resetEpoch(sessionId, epoch);
     return epoch;
   }
 
@@ -179,6 +171,7 @@ export class AnalysisModeCoordinator {
     const active = this.#sessions.get(sessionId);
     if (!active) return;
     this.#sessions.delete(sessionId);
+    this.scratchpad.clearSession(sessionId);
     active.activeAbort?.abort();
     const operator = await active.operatorPromise.catch(() => undefined);
     if (operator) {
@@ -204,6 +197,13 @@ export class AnalysisModeCoordinator {
     active.activeAbort = abort;
 
     const run = async (): Promise<AnalysisModeAnswer> => {
+      let brainStartedPerf: number | undefined;
+      let brainFirstTokenRecorded = false;
+      const firstTokenHandler = (atPerfMs: number) => {
+        if (brainFirstTokenRecorded || brainStartedPerf === undefined) return;
+        brainFirstTokenRecorded = true;
+        deps.timing?.onBrainFirstToken?.(Math.max(0, Math.round(atPerfMs - brainStartedPerf)));
+      };
       try {
         const current = this.#sessions.get(sessionId);
         if (this.#closed || !current || current.epoch !== epoch || abort.signal.aborted) {
@@ -268,25 +268,39 @@ export class AnalysisModeCoordinator {
         }
 
         const commandId = `analysis-${epoch}-${++this.#commandSeq}`;
+        let usedScratchpad = false;
         const toolDeps = {
           sessionId,
+          getScratchpad: () => {
+            usedScratchpad = true;
+            return abort.signal.aborted || this.#sessions.get(sessionId) !== active
+              ? undefined
+              : this.scratchpad;
+          },
           locale: deps.locale,
           timeZone: deps.timeZone,
           flightRecorder: deps.flightRecorder,
           turnLedger: deps.turnLedger,
+          companion: deps.companion,
           spatialTrace: deps.spatialTrace,
           liveVideoInspector: deps.liveVideoInspector,
           contextLedger: deps.contextLedger,
           subagents: deps.subagents,
           usage: deps.usage,
           workGraph: deps.workGraph,
+          selfDiagnostics: deps.selfDiagnostics,
+          onToolTiming: deps.timing?.onToolCall,
           getSessionState: deps.getSessionState,
           getSessionToolBinding: deps.getSessionToolBinding,
           getSecrets: deps.getSecrets,
           onProtectText: deps.onProtectText,
         };
         const tools = createAnalysisToolBinding(toolDeps);
+        const snapshotStartedPerf = performance.now();
         const liveSnapshot = await buildAnalysisTurnSnapshot(toolDeps).catch(() => undefined);
+        deps.timing?.onSnapshotBuilt?.(
+          Math.max(0, Math.round(performance.now() - snapshotStartedPerf)),
+        );
         if (
           this.#closed ||
           this.#sessions.get(sessionId)?.epoch !== epoch ||
@@ -296,6 +310,8 @@ export class AnalysisModeCoordinator {
         }
 
         const stream = await operator.events(abort.signal);
+        brainStartedPerf = performance.now();
+        current.onFirstTextDelta = firstTokenHandler;
         const dispatch = await operator.dispatch(
           {
             kind: "prompt",
@@ -314,24 +330,15 @@ export class AnalysisModeCoordinator {
         }
 
         const recordTakeaway = (rawAnswer: string) => {
-          const liveSession = this.#sessions.get(sessionId);
-          if (!liveSession || liveSession.epoch !== epoch) return;
-          const activeSecrets = collectAnalysisSecrets(toolDeps);
-          const scrubbed = sanitize(
+          // Scratchpad acknowledgements and summaries can repeat discarded findings.
+          if (usedScratchpad) return;
+          const secrets = collectAnalysisSecrets(toolDeps);
+          if (abort.signal.aborted || this.#sessions.get(sessionId) !== active) return;
+          this.scratchpad.recordExchange(
+            sessionId,
             { question: question.trim(), answer: rawAnswer.trim() },
-            activeSecrets,
-          ) as { question?: unknown; answer?: unknown };
-          const q = typeof scrubbed.question === "string" ? scrubbed.question.trim() : "";
-          const a = typeof scrubbed.answer === "string" ? scrubbed.answer.trim() : "";
-          if (!a) return;
-          // A re-entrant getSecrets() can reset or exit the session while the answer is being
-          // scrubbed, so confirm the turn is still current before keeping it.
-          if (this.#closed || abort.signal.aborted || this.#sessions.get(sessionId) !== liveSession)
-            return;
-          liveSession.exchanges.push({ question: q, answer: a });
-          while (liveSession.exchanges.length > MAX_RETAINED_EXCHANGES) {
-            liveSession.exchanges.shift();
-          }
+            secrets,
+          );
         };
 
         let answerText = "";
@@ -364,6 +371,15 @@ export class AnalysisModeCoordinator {
           cancelled: abort.signal.aborted,
         };
       } finally {
+        if (active.onFirstTextDelta === firstTokenHandler) {
+          active.onFirstTextDelta = undefined;
+        }
+        if (brainStartedPerf !== undefined) {
+          deps.timing?.onBrainFinished?.(
+            Math.max(0, Math.round(performance.now() - brainStartedPerf)),
+            Date.now(),
+          );
+        }
         if (active.activeAbort === abort) active.activeAbort = undefined;
         abort.abort();
       }
@@ -379,6 +395,8 @@ export class AnalysisModeCoordinator {
 
   async close(): Promise<void> {
     this.#closed = true;
+    this.#detach();
+    this.scratchpad.close();
     const ids = [...this.#sessions.keys()];
     await Promise.all(ids.map((sessionId) => this.exit(sessionId)));
   }

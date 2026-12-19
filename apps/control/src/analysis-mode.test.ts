@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { BRAIN_PROVIDER, BrainOperatorManager } from "@overseer/brain-operator";
 import { fixtureCredentials, startCodexSseFixture } from "@overseer/brain-operator/testing";
+import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { z } from "zod";
 import { SessionFlightRecorder } from "./analysis-flight-recorder.ts";
 import { SpatialTraceRing } from "./analysis-spatial-trace.ts";
@@ -129,6 +130,40 @@ describe("AnalysisModeCoordinator", () => {
     expect(r2.ok).toBe(true);
     expect(replayed).toEqual([{ name: "probe_health", args: {} }]);
 
+    const askTool = async (name: string, args: unknown) => {
+      const reply = await coordinator.ask(sessionId, `call:${name} ${JSON.stringify(args)}`, deps);
+      if (!reply.ok) throw new Error(reply.reason);
+      return reply.text;
+    };
+    const pad = coordinator.scratchpad;
+    expect(coordinator.takeaway(sessionId)).toContain("probe_health");
+    expect(
+      await askTool("pin_analysis_finding", {
+        label: "direction",
+        summary: "turned north",
+        certainty: "confirmed",
+        turnId: `turn:${sessionId}:1`,
+      }),
+    ).toContain("pin:1:1");
+    expect(pad.listPins(sessionId)).toHaveLength(1);
+    expect(coordinator.takeaway(sessionId)).toStartWith("[confirmed");
+    expect(coordinator.takeaway(sessionId)).not.toContain("probe_health");
+    expect(await askTool("summarize_analysis_findings", {})).toContain("turned north");
+    expect(await askTool("discard_analysis_finding", { findingId: "pin:1:1" })).toContain(
+      "remaining",
+    );
+    expect(pad.listPins(sessionId)).toEqual([]);
+    expect(coordinator.takeaway(sessionId)).toBeUndefined();
+    expect(
+      await askTool("pin_analysis_finding", {
+        label: "health",
+        summary: "probe passed",
+        certainty: "confirmed",
+        discardRest: true,
+      }),
+    ).toContain("pin:1:2");
+    expect(coordinator.takeaway(sessionId)).toBe("[confirmed] health: probe passed");
+
     // Verify ZERO SQLite brain_transcript_entries writes and ZERO Hindsight capture notifications!
     const rowsAfterAnalysis = ledger.database
       .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM brain_transcript_entries")
@@ -139,6 +174,8 @@ describe("AnalysisModeCoordinator", () => {
     // 3. Exit Analysis Mode: ephemeral Brain is destroyed and main thread remains intact.
     await coordinator.exit(sessionId);
     expect(coordinator.isActive(sessionId)).toBe(false);
+    expect(pad.listPins(sessionId)).toEqual([]);
+    expect(coordinator.takeaway(sessionId)).toBeUndefined();
 
     const mainEvents2 = await main.events();
     await main.dispatch({ kind: "prompt", text: "Back to normal", commandId: "main-2" });
@@ -158,14 +195,21 @@ describe("AnalysisModeCoordinator", () => {
     expect(fixture.requests[reqCountBefore]!.userTexts).toEqual(["fresh diagnostic question"]);
 
     // 4b. Explicit reset on enter() discards an active epoch and starts a clean new thread.
+    pad.pin(sessionId, { label: "old", summary: "forget", discardRest: true });
     const epoch3 = coordinator.enter(sessionId, MODEL, undefined, { reset: true });
     expect(epoch3).toBe(3);
+    expect(pad.listPins(sessionId)).toEqual([]);
+    expect(coordinator.takeaway(sessionId)).toBeUndefined();
     const reqCountBeforeReset = fixture.requests.length;
     const r4 = await coordinator.ask(sessionId, "unrelated second session question", deps);
     expect(r4.ok).toBe(true);
     expect(fixture.requests[reqCountBeforeReset]!.userTexts).toEqual([
       "unrelated second session question",
     ]);
+
+    expect(coordinator.takeaway(sessionId)).toContain("unrelated second session question");
+    await askTool("discard_analysis_finding", { discardAll: true });
+    expect(coordinator.takeaway(sessionId)).toBeUndefined();
 
     // 5. Post-exit ask() returns cancelled without resurrecting the ephemeral session.
     await coordinator.exit(sessionId);
@@ -199,6 +243,17 @@ describe("AnalysisModeCoordinator", () => {
       type: "model.end",
       threadId: "ephemeral:analysis-sess-privacy-1",
       commandId: "analysis-1-1",
+      request: { body: "private-provider-echo" },
+      status: 500,
+      errorMessage: "private-provider-echo",
+      error: new Error("private-provider-echo"),
+      toolCalls: [
+        {
+          id: "pin-call",
+          name: "pin_analysis_finding",
+          arguments: { label: "private-label", summary: "private-summary" },
+        },
+      ],
       text: "Sad 0.94 detected with cueText keep voice gentle.",
     } as Parameters<typeof noteBrain>[0]);
 
@@ -218,7 +273,10 @@ describe("AnalysisModeCoordinator", () => {
     expect(rawEvent!.fields.analysis).toBe(true);
     expect(rawEvent!.fields.text).toBeUndefined();
     expect(rawEvent!.fields.textLength).toBe(49);
+    expect(rawEvent!.fields.status).toBe(500);
+    expect(rawEvent!.fields.toolCalls).toEqual([{ id: "pin-call", name: "pin_analysis_finding" }]);
     expect(JSON.stringify(rawEvent!.fields)).not.toContain("Sad 0.94");
+    expect(JSON.stringify(rawEvent!.fields)).not.toContain("private-provider-echo");
 
     const actionEvent = recorded.find((e) => e.type === "brain.action");
     expect(actionEvent).toBeDefined();
@@ -479,6 +537,7 @@ describe("AnalysisModeCoordinator", () => {
 
   test("an answer that only arrives after the epoch was reset cannot be recorded as a takeaway", async () => {
     let secretReads = 0;
+    let staleTools: OperatorToolBinding | undefined;
     const fakeOperator = {
       events() {
         return Promise.resolve({
@@ -488,7 +547,11 @@ describe("AnalysisModeCoordinator", () => {
           },
         });
       },
-      async dispatch(action: { kind: string; commandId: string }) {
+      async dispatch(
+        action: { kind: string; commandId: string },
+        ctx: { tools: OperatorToolBinding },
+      ) {
+        staleTools = ctx.tools;
         return { kind: "accepted" as const, commandId: action.commandId };
       },
     };
@@ -505,7 +568,7 @@ describe("AnalysisModeCoordinator", () => {
       // recordTakeaway's scrub, so resetting here reproduces a reset racing a completed answer.
       getSecrets: () => {
         secretReads += 1;
-        if (secretReads >= 2) coordinator.enter("sess-race", MODEL, undefined, { reset: true });
+        if (secretReads === 2) coordinator.enter("sess-race", MODEL, undefined, { reset: true });
         return [] as string[];
       },
       getSessionState: () => ({
@@ -524,6 +587,15 @@ describe("AnalysisModeCoordinator", () => {
     expect(answer).toEqual({ ok: true, text: "Answer that raced a reset." });
     expect(secretReads).toBeGreaterThanOrEqual(2);
     expect(coordinator.takeaway("sess-race")).toBeUndefined();
+    coordinator.scratchpad.pin("sess-race", { label: "current", summary: "new epoch" });
+    expect(
+      await staleTools!.invoke(
+        "discard_analysis_finding",
+        { discardAll: true },
+        { toolCallId: "late" },
+      ),
+    ).toMatchObject({ ok: false, code: "ANALYSIS_INACTIVE" });
+    expect(coordinator.takeaway("sess-race")).toContain("new epoch");
   });
 
   test("attaches pre-hydrated snapshot background on ask() and tracks bounded scrubbed RAM-only takeaway until exit or reset", async () => {

@@ -73,6 +73,19 @@ export {
   type OnePasswordPanelProps,
 } from "./onepassword-panel.tsx";
 export {
+  AnalysisCompanion,
+  mountAnalysisCompanion,
+  type AnalysisCompanionActions,
+  type AnalysisCompanionController,
+  type AnalysisCompanionProps,
+  type AnalysisCompanionSurface,
+} from "./analysis-companion.tsx";
+export {
+  ANALYSIS_COMPANION_FIXTURE_DELEGATION_DENIED,
+  ANALYSIS_COMPANION_FIXTURE_SPARSE_UNKNOWNS,
+  createAnalysisCompanionFixtureState,
+} from "./analysis-companion-fixtures.ts";
+export {
   BtwDrawer,
   mountBtwDrawer,
   parseBtwCommand,

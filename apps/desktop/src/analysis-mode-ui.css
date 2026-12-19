@@ -130,6 +130,12 @@
   opacity: 0.5;
 }
 
+.analysis-mode-pill__action--inspect[aria-expanded="true"] {
+  border-color: transparent;
+  color: var(--analysis-mode-accent-foreground);
+  background: var(--analysis-mode-accent);
+}
+
 .analysis-mode-pill__action--forget {
   border-color: var(--t3-danger-border);
   color: var(--t3-danger-foreground);

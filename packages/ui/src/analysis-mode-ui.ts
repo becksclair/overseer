@@ -61,6 +61,7 @@ export interface AnalysisModeElements {
   root: HTMLElement; // e.g. document.documentElement (sets data-analysis-mode)
   pill: HTMLElement; // active ANALYSIS MODE status banner/pill
   toggleButton: HTMLButtonElement; // toggle enter/exit button
+  inspectButton?: HTMLButtonElement; // optional expand/collapse button for visual companion
   exitButton?: HTMLButtonElement; // explicit Exit button inside pill
   forgetButton?: HTMLButtonElement; // explicit Exit & forget button inside pill
   liveRegion?: HTMLElement; // screen-reader role="status" aria-live="polite"
@@ -69,12 +70,14 @@ export interface AnalysisModeElements {
 export interface AnalysisModeCallbacks {
   onEnter: () => Promise<void> | void;
   onExit: (options: { forget: boolean }) => Promise<void> | void;
+  onInspectToggle?: () => void;
 }
 
 export interface AnalysisModeController {
   getState(): AnalysisModeUiState;
   setActive(active: boolean): void;
   setCallRunning(running: boolean): void;
+  setCompanionExpanded(expanded: boolean): void;
   toggle(): Promise<void>;
   handleKeydown(event: AnalysisModeShortcutEvent & { preventDefault?: () => void }): boolean;
   dispose(): void;
@@ -84,8 +87,10 @@ export function createAnalysisModeController(
   elements: AnalysisModeElements,
   callbacks: AnalysisModeCallbacks,
 ): AnalysisModeController {
-  const { root, pill, toggleButton, exitButton, forgetButton, liveRegion } = elements;
+  const { root, pill, toggleButton, inspectButton, exitButton, forgetButton, liveRegion } =
+    elements;
   const state: AnalysisModeUiState = { active: false, callRunning: false, busy: false };
+  let companionExpanded = false;
   let callEpoch = 0;
 
   const announce = (message: string) => {
@@ -117,6 +122,11 @@ export function createAnalysisModeController(
     else toggleButton.removeAttribute("aria-busy");
 
     const actionsEnabled = callRunning && !busy;
+    if (inspectButton) {
+      inspectButton.disabled = !actionsEnabled || !active;
+      inspectButton.setAttribute("aria-expanded", String(active && companionExpanded));
+      inspectButton.dataset.expanded = active && companionExpanded ? "true" : "false";
+    }
     if (exitButton) exitButton.disabled = !actionsEnabled;
     if (forgetButton) forgetButton.disabled = !actionsEnabled;
 
@@ -126,12 +136,18 @@ export function createAnalysisModeController(
   };
 
   const setActive = (active: boolean) => {
+    if (!active) companionExpanded = false;
     if (state.active === active) {
       render();
       return;
     }
     state.active = active;
     announce(active ? "Analysis mode active." : "Analysis mode exited.");
+    render();
+  };
+
+  const setCompanionExpanded = (expanded: boolean) => {
+    companionExpanded = expanded && state.active;
     render();
   };
 
@@ -199,6 +215,10 @@ export function createAnalysisModeController(
   const handleToggleClick = () => {
     void toggle().catch(() => undefined);
   };
+  const handleInspectClick = () => {
+    if (!state.active || !state.callRunning || state.busy) return;
+    callbacks.onInspectToggle?.();
+  };
   const handleExitClick = () => {
     void exitWith(false).catch(() => undefined);
   };
@@ -207,6 +227,7 @@ export function createAnalysisModeController(
   };
 
   toggleButton.addEventListener("click", handleToggleClick);
+  inspectButton?.addEventListener("click", handleInspectClick);
   exitButton?.addEventListener("click", handleExitClick);
   forgetButton?.addEventListener("click", handleForgetClick);
 
@@ -216,10 +237,12 @@ export function createAnalysisModeController(
     getState: () => ({ ...state }),
     setActive,
     setCallRunning,
+    setCompanionExpanded,
     toggle,
     handleKeydown,
     dispose() {
       toggleButton.removeEventListener("click", handleToggleClick);
+      inspectButton?.removeEventListener("click", handleInspectClick);
       exitButton?.removeEventListener("click", handleExitClick);
       forgetButton?.removeEventListener("click", handleForgetClick);
     },
