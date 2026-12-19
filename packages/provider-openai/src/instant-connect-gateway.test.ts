@@ -343,4 +343,229 @@ describe("OpenAiLiveGateway.attachInstantConnectCall", () => {
     expect(config.instructions).toContain("Be concise and warm.");
     expect(config.input?.length).toBeGreaterThanOrEqual(2);
   });
+
+  test("rejects concurrent attachInstantConnectCall calls racing on the same providerSessionId", async () => {
+    const firstSocketGate = Promise.withResolvers<FakeSidebandSocket>();
+    const gateway = new OpenAiLiveGateway({
+      apiKey: "sk-live-test-key",
+      onFunctionCall() {},
+      socketFactory: async () => firstSocketGate.promise,
+    });
+    try {
+      const first = gateway.attachInstantConnectCall({
+        voiceSessionId: "session-race-a",
+        providerSessionId: "sess_race_1",
+        persona: basePersona,
+      });
+      await Bun.sleep(5);
+
+      await expect(
+        gateway.attachInstantConnectCall({
+          voiceSessionId: "session-race-b",
+          providerSessionId: "sess_race_1",
+          persona: basePersona,
+        }),
+      ).rejects.toThrow("provider session is already attached");
+
+      firstSocketGate.resolve(new FakeSidebandSocket("open"));
+      const attached = await first;
+      expect(attached.providerSessionId).toBe("sess_race_1");
+      expect(
+        gateway.isCallActive({
+          voiceSessionId: "session-race-a",
+          providerSessionId: "sess_race_1",
+        }),
+      ).toBe(true);
+    } finally {
+      gateway.closeAll();
+    }
+  });
+
+  test("aborted attachInstantConnectCall tears down cleanly and sends remote session.end", async () => {
+    const sockets: FakeSidebandSocket[] = [];
+    let attempt = 0;
+    const abortController = new AbortController();
+    const gateway = new OpenAiLiveGateway({
+      apiKey: "sk-live-test-key",
+      onFunctionCall() {},
+      socketFactory: async () => {
+        attempt += 1;
+        if (attempt === 1) {
+          // Hang on the initial attach socket until aborted.
+          const manual = {
+            sent: [] as Record<string, unknown>[],
+            closed: false,
+            handlers: new Map<string, Set<(...args: any[]) => void>>(),
+            on(event: string, cb: (...args: any[]) => void) {
+              let set = this.handlers.get(event);
+              if (!set) {
+                set = new Set();
+                this.handlers.set(event, set);
+              }
+              set.add(cb);
+            },
+            send(data: string) {
+              this.sent.push(JSON.parse(data) as Record<string, unknown>);
+            },
+            close() {
+              this.closed = true;
+            },
+          };
+          queueMicrotask(() => abortController.abort(new Error("caller cancelled")));
+          return manual;
+        }
+        const hangupSocket = new FakeSidebandSocket("open");
+        sockets.push(hangupSocket);
+        return hangupSocket;
+      },
+    });
+    try {
+      await expect(
+        gateway.attachInstantConnectCall({
+          voiceSessionId: "session-abort-1",
+          providerSessionId: "sess_abort_1",
+          persona: basePersona,
+          signal: abortController.signal,
+        }),
+      ).rejects.toThrow("caller cancelled");
+
+      expect(
+        gateway.isCallActive({
+          voiceSessionId: "session-abort-1",
+          providerSessionId: "sess_abort_1",
+        }),
+      ).toBe(false);
+      // Hangup socket should have sent session.close to avoid leaving an orphan OpenAI session.
+      expect(sockets.length).toBeGreaterThanOrEqual(1);
+      expect(sockets[0]!.sent.some((event) => event.type === "session.close")).toBe(true);
+    } finally {
+      gateway.closeAll();
+    }
+  });
+
+  test("taints ordinary dialogue tracker when briefing delta is injected on clean startup", async () => {
+    const sockets: FakeSidebandSocket[] = [];
+    const ordinaryExchanges: Array<{
+      providerSessionId: string;
+      userStartMs: number;
+      assistantStartMs?: number;
+    }> = [];
+    const gateway = new OpenAiLiveGateway({
+      apiKey: "sk-live-test-key",
+      timing: {
+        userTurnGapMs: 15,
+        delegatedTurnGapMs: 15,
+        assistantTurnGapMs: 15,
+        missedDelegationMs: 15,
+      },
+      classify: async () => "none",
+      onFunctionCall() {},
+      onTurn() {},
+      socketFactory: async () => {
+        const socket = new FakeSidebandSocket("open");
+        sockets.push(socket);
+        return socket;
+      },
+    });
+    try {
+      const result = await gateway.attachInstantConnectCall({
+        voiceSessionId: "session-privacy-1",
+        providerSessionId: "sess_privacy_1",
+        persona: basePersona,
+        allowCleanStartupCapture: true,
+        warmedBriefing: "Calendar:\n- 10:00 Standup",
+        currentBriefing: "Calendar:\n- 10:00 Standup\n- Private medical appointment at 14:00",
+        onOrdinaryDialogue(exchange) {
+          ordinaryExchanges.push(exchange);
+        },
+      });
+      expect(result.briefingDeltaSent).toBe(1);
+
+      const socket = sockets[0]!;
+      socket.emit("message", {
+        data: JSON.stringify({
+          type: "session.input_transcript.delta",
+          event_id: "ev_u1",
+          delta: "What is on my schedule?",
+          start_ms: 100,
+          end_ms: 400,
+        }),
+      });
+      await Bun.sleep(50);
+      socket.emit("message", {
+        data: JSON.stringify({
+          type: "session.output_transcript.delta",
+          event_id: "ev_a1",
+          delta: "You have a private appointment at two.",
+          start_ms: 500,
+          end_ms: 900,
+        }),
+      });
+      await Bun.sleep(50);
+      // Second user turn establishes the exchange boundary so the first exchange releases.
+      socket.emit("message", {
+        data: JSON.stringify({
+          type: "session.input_transcript.delta",
+          event_id: "ev_u2",
+          delta: "Thanks.",
+          start_ms: 1000,
+          end_ms: 1200,
+        }),
+      });
+      await Bun.sleep(50);
+      gateway.closeCall("session-privacy-1");
+
+      expect(ordinaryExchanges).toEqual([
+        {
+          providerSessionId: "sess_privacy_1",
+          userStartMs: 100,
+        },
+      ]);
+    } finally {
+      gateway.closeAll();
+    }
+  });
+
+  test("applies default maxEvents cap of 8 for briefing delta and defaults phone_call speechEagerness to low", async () => {
+    const sockets: FakeSidebandSocket[] = [];
+    const gateway = new OpenAiLiveGateway({
+      apiKey: "sk-live-test-key",
+      onFunctionCall() {},
+      socketFactory: async () => {
+        const socket = new FakeSidebandSocket("open");
+        sockets.push(socket);
+        return socket;
+      },
+    });
+    try {
+      const largeLines = Array.from(
+        { length: 40 },
+        (_, i) => `- Added event #${i}: ${"x".repeat(500)}`,
+      ).join("\n");
+      const result = await gateway.attachInstantConnectCall({
+        voiceSessionId: "session-cap-1",
+        providerSessionId: "sess_cap_1",
+        persona: basePersona,
+        warmedBriefing: "Base briefing",
+        currentBriefing: `Base briefing\n${largeLines}`,
+      });
+      expect(result.briefingDeltaSent).toBeLessThanOrEqual(8);
+      expect(result.briefingDeltaTruncated).toBe(true);
+    } finally {
+      gateway.closeAll();
+    }
+
+    const phoneConfig = buildOpenAiLiveSessionConfig({
+      persona: basePersona,
+      sessionChannel: "phone_call",
+    });
+    expect(phoneConfig.speech_eagerness).toBe("low");
+
+    const explicitPhoneConfig = buildOpenAiLiveSessionConfig({
+      persona: basePersona,
+      sessionChannel: "phone_call",
+      speechEagerness: "high",
+    });
+    expect(explicitPhoneConfig.speech_eagerness).toBe("high");
+  });
 });

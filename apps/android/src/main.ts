@@ -134,7 +134,11 @@ import {
   type AssistantScreenStatus,
   type ScreenControl,
 } from "./assistant-screen.ts";
-import { AndroidOpenAiMedia, type NativeMediaStats } from "./native-openai-media.ts";
+import {
+  AndroidOpenAiMedia,
+  createSafeNativeInstantConnectHooks,
+  type NativeMediaStats,
+} from "./native-openai-media.ts";
 import { decodePcm16, pcm16Base64 } from "./gemini-media.ts";
 import {
   createBtwControlClient,
@@ -527,6 +531,7 @@ function setSessionConnection(label?: string) {
 
 let openAiMedia: AndroidOpenAiMedia | undefined;
 let prewarmedOpenAiMedia: { sessionId: string; media: AndroidOpenAiMedia } | undefined;
+const nativeInstantConnectHooks = createSafeNativeInstantConnectHooks(Native);
 
 function clearPrewarmedOpenAiMedia() {
   const existing = prewarmedOpenAiMedia;
@@ -2371,17 +2376,32 @@ async function startOpenAiMedia(
   const surface: CallConnectSurface = isIPad ? "ios" : "android";
   const tapAtMs = performance.now();
   let instantFallbackReason: string | undefined;
-  if (!replacing && !swap && prewarmedOpenAiMedia?.sessionId === current.sessionId) {
+  if (
+    !replacing &&
+    !swap &&
+    !nativeInstantConnectHooks.instantConnectUnsupported &&
+    prewarmedOpenAiMedia?.sessionId === current.sessionId
+  ) {
     const candidate = prewarmedOpenAiMedia.media;
     prewarmedOpenAiMedia = undefined;
+    const warmCleanup = () => candidate.close();
+    pendingMedia.install(warmCleanup);
     try {
       candidate.resumeControl(current);
+      const desiredInput = callAudio.inputEnabled;
       const activated = await candidate.activate({
-        inputEnabled: callAudio.inputEnabled,
+        inputEnabled: desiredInput,
         supportsAnalysisSwap: true,
         tapAtMs,
       });
       if (activated.ok) {
+        if (desiredInput !== callAudio.inputEnabled) {
+          await candidate.setInputEnabled(callAudio.inputEnabled);
+        }
+        if (analysisAudioGate.isMuted()) {
+          await candidate.setOutputEnabled(false);
+        }
+        voiceCall.assertCurrent(generation);
         openAiCallSignaled = true;
         openAiSignalingIdentity = {
           sessionId: current.sessionId,
@@ -2390,13 +2410,14 @@ async function startOpenAiMedia(
         const farewell = startSpokenFarewell(generation, () => candidate.playbackActive);
         openAiMedia = candidate;
         outgoingSwapMedia = undefined;
-        voiceCall.assertCurrent(generation);
         startOpenAiMeter(candidate, farewell);
         return candidate;
       }
       instantFallbackReason = activated.fallbackReason;
     } catch (error) {
       instantFallbackReason = error instanceof Error ? error.message : "instant_connect_failed";
+    } finally {
+      pendingMedia.clear(warmCleanup);
     }
     await candidate.close().catch(() => {});
   } else if (!replacing && !swap && prewarmedOpenAiMedia) {
@@ -2409,17 +2430,15 @@ async function startOpenAiMedia(
       current: isCurrent,
       controlSession: () => thread.identity,
       surface,
-      ...(typeof Native.warmOpenAiConnection === "function"
-        ? { warmConnection: (opts) => Native.warmOpenAiConnection!(opts) }
+      ...(!nativeInstantConnectHooks.instantConnectUnsupported
+        ? {
+            warmConnection: nativeInstantConnectHooks.warmConnection,
+            activateConnection: nativeInstantConnectHooks.activateConnection,
+            revokeConnection: nativeInstantConnectHooks.revokeConnection,
+          }
         : {}),
-      ...(typeof Native.activateOpenAiConnection === "function"
-        ? { activateConnection: (opts) => Native.activateOpenAiConnection!(opts) }
-        : {}),
-      ...(typeof Native.revokeOpenAiConnection === "function"
-        ? { revokeConnection: (ticketId) => Native.revokeOpenAiConnection!({ ticketId }) }
-        : {}),
-      ...(typeof Native.reportCallLatency === "function"
-        ? { reportLatency: (sample) => Native.reportCallLatency!(sample) }
+      ...(!nativeInstantConnectHooks.latencyTelemetryUnsupported
+        ? { reportLatency: nativeInstantConnectHooks.reportLatency }
         : {}),
       signal: (options) => {
         openAiCallSignaled = true;

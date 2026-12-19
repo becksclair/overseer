@@ -53,6 +53,7 @@ export interface NativeOpenAiBridge {
       sendOnly: boolean;
       callId?: string;
       inputEnabled?: boolean;
+      outputEnabled?: boolean;
       measurePlayback?: boolean;
       outputGain?: number;
       videoEnabled?: boolean;
@@ -121,6 +122,132 @@ export type AndroidConnectTelemetryOptions = {
 };
 
 const DEFAULT_EXPIRY_SAFETY_MARGIN_MS = 30_000;
+const DEFAULT_LATENCY_FLUSH_TIMEOUT_MS = 5_000;
+
+/**
+ * Detects Capacitor plugin proxy rejections when a native method is not implemented yet
+ * (`registerPlugin` returns a JS Proxy where every property has `typeof === "function"`).
+ */
+export function isCapacitorUnimplementedError(error: unknown): boolean {
+  if (!error || typeof error !== "object") {
+    return typeof error === "string" && /\bunimplemented\b|not implemented/i.test(error);
+  }
+  const code = (error as { code?: unknown }).code;
+  if (typeof code === "string" && code.toUpperCase() === "UNIMPLEMENTED") {
+    return true;
+  }
+  const message = (error as { message?: unknown }).message;
+  return typeof message === "string" && /\bunimplemented\b|not implemented/i.test(message);
+}
+
+/**
+ * Safely wraps optional Capacitor Instant Connect & latency bridge methods so unimplemented
+ * native methods cache `unsupported` cleanly on first `UNIMPLEMENTED` rejection without noise.
+ */
+export function createSafeNativeInstantConnectHooks(native: {
+  warmOpenAiConnection?: (options: {
+    sessionId: string;
+    sdp: string;
+    dcid?: 4;
+    surface: CallConnectSurface;
+    voiceCallId?: string;
+    audioOnly?: boolean;
+    videoEnabled?: boolean;
+  }) => Promise<WarmConnectionResult>;
+  activateOpenAiConnection?: (options: {
+    sessionId: string;
+    connectionEpoch: number;
+    ticketId: string;
+    providerSessionId: string;
+    surface: CallConnectSurface;
+    voiceCallId?: string;
+    supportsAnalysisSwap?: boolean;
+  }) => Promise<ActivateConnectionResult>;
+  revokeOpenAiConnection?: (options: { ticketId: string }) => Promise<unknown>;
+  reportCallLatency?: (sample: CallConnectLatencySample) => Promise<unknown>;
+}): {
+  readonly instantConnectUnsupported: boolean;
+  readonly latencyTelemetryUnsupported: boolean;
+  warmConnection: NonNullable<Hooks["warmConnection"]>;
+  activateConnection: NonNullable<Hooks["activateConnection"]>;
+  revokeConnection: NonNullable<Hooks["revokeConnection"]>;
+  reportLatency: NonNullable<Hooks["reportLatency"]>;
+} {
+  let instantConnectUnsupported = false;
+  let latencyTelemetryUnsupported = false;
+
+  return {
+    get instantConnectUnsupported() {
+      return instantConnectUnsupported;
+    },
+    get latencyTelemetryUnsupported() {
+      return latencyTelemetryUnsupported;
+    },
+    async warmConnection(options) {
+      if (instantConnectUnsupported || !native.warmOpenAiConnection) {
+        throw Object.assign(new Error("Native Instant Connect is not supported"), {
+          code: "UNIMPLEMENTED",
+        });
+      }
+      try {
+        return await native.warmOpenAiConnection(options);
+      } catch (error) {
+        if (isCapacitorUnimplementedError(error)) {
+          instantConnectUnsupported = true;
+        }
+        throw error;
+      }
+    },
+    async activateConnection(options) {
+      if (instantConnectUnsupported || !native.activateOpenAiConnection) {
+        return {
+          ok: false,
+          connectMode: "instant_connect_fallback",
+          fallbackReason: "native_unimplemented",
+          ticketId: options.ticketId,
+        };
+      }
+      try {
+        return await native.activateOpenAiConnection(options);
+      } catch (error) {
+        if (isCapacitorUnimplementedError(error)) {
+          instantConnectUnsupported = true;
+          return {
+            ok: false,
+            connectMode: "instant_connect_fallback",
+            fallbackReason: "native_unimplemented",
+            ticketId: options.ticketId,
+          };
+        }
+        throw error;
+      }
+    },
+    async revokeConnection(ticketId) {
+      if (instantConnectUnsupported || !native.revokeOpenAiConnection) return;
+      try {
+        await native.revokeOpenAiConnection({ ticketId });
+      } catch (error) {
+        if (isCapacitorUnimplementedError(error)) {
+          instantConnectUnsupported = true;
+          return;
+        }
+        throw error;
+      }
+    },
+    async reportLatency(sample) {
+      if (latencyTelemetryUnsupported || !native.reportCallLatency) return;
+      try {
+        await native.reportCallLatency(sample);
+      } catch (error) {
+        if (isCapacitorUnimplementedError(error)) {
+          latencyTelemetryUnsupported = true;
+          return;
+        }
+        // Telemetry errors never disrupt active calls.
+      }
+    },
+  };
+}
 
 type Hooks = {
   current(): boolean;
@@ -176,6 +303,7 @@ export class AndroidOpenAiMedia {
   signalingStarted = false;
   #teardownEpoch: number;
   #providerSessionId?: string;
+  #suppressDisconnect = false;
   #marks: CallConnectStageTimestamps = {};
   #warmState?: {
     ticketId: string;
@@ -190,11 +318,12 @@ export class AndroidOpenAiMedia {
     fallbackReason?: string;
     ticketAgeMs?: number;
     reported: boolean;
+    flushTimer?: ReturnType<typeof setTimeout>;
   };
 
   constructor(
     readonly id: string,
-    private readonly session: Session,
+    private session: Session,
     private hooks: Hooks,
     private native = bridge,
     readonly callId?: string,
@@ -210,7 +339,9 @@ export class AndroidOpenAiMedia {
         if (state === "closed" || state === "failed") {
           this.#closed = true;
           this.#resolveReady();
-          hooks.disconnected();
+          if (!this.#suppressDisconnect) {
+            hooks.disconnected();
+          }
         }
       }),
       native.addListener("event", ({ id: peerId, message }) => {
@@ -291,12 +422,14 @@ export class AndroidOpenAiMedia {
 
   resumeControl(next: Session) {
     if (
-      this.signalingStarted &&
+      (this.signalingStarted || this.warmed) &&
       next.provider === this.session.provider &&
       next.sessionId === this.session.sessionId &&
       next.connectionEpoch > this.#teardownEpoch
-    )
+    ) {
+      this.session = next;
       this.#teardownEpoch = next.connectionEpoch;
+    }
   }
 
   async prewarm(options: AndroidPrewarmOptions = {}): Promise<{
@@ -306,6 +439,7 @@ export class AndroidOpenAiMedia {
     if (!this.hooks.warmConnection) {
       throw new Error("Instant Connect warmup hook is not configured");
     }
+    this.#suppressDisconnect = true;
     this.#inputEnabled = false;
     this.#outputEnabled = false;
     await Promise.all(this.#listeners);
@@ -320,6 +454,7 @@ export class AndroidOpenAiMedia {
       ...dcid,
       ...(this.callId && { callId: this.callId }),
       inputEnabled: false,
+      outputEnabled: false,
       ...(options.measurePlayback && { measurePlayback: true }),
       ...(typeof options.outputGain === "number" &&
       Number.isFinite(options.outputGain) &&
@@ -459,12 +594,13 @@ export class AndroidOpenAiMedia {
         : {}),
     });
     if (activated.ok) {
+      this.#suppressDisconnect = false;
       this.#pendingLatency = {
         connectMode: "instant_connect",
         ticketAgeMs: activated.ticketAgeMs,
         reported: false,
       };
-      this.#emitLatencySample();
+      this.#scheduleLatencyEmit();
     }
     return activated;
   }
@@ -531,13 +667,32 @@ export class AndroidOpenAiMedia {
       ...(telemetry?.fallbackReason ? { fallbackReason: telemetry.fallbackReason } : {}),
       reported: false,
     };
-    this.#emitLatencySample();
+    this.#scheduleLatencyEmit();
+  }
+
+  #scheduleLatencyEmit() {
+    const pending = this.#pendingLatency;
+    if (!pending || pending.reported || !this.hooks.reportLatency) return;
+    if (this.#marks.firstAudioAtMs !== undefined) {
+      this.#emitLatencySample();
+      return;
+    }
+    if (pending.flushTimer === undefined) {
+      pending.flushTimer = setTimeout(() => {
+        pending.flushTimer = undefined;
+        this.#emitLatencySample();
+      }, DEFAULT_LATENCY_FLUSH_TIMEOUT_MS);
+    }
   }
 
   #emitLatencySample() {
     const pending = this.#pendingLatency;
     if (!pending || pending.reported || !this.hooks.reportLatency) return;
     pending.reported = true;
+    if (pending.flushTimer !== undefined) {
+      clearTimeout(pending.flushTimer);
+      pending.flushTimer = undefined;
+    }
     const deltas = computeCallConnectLatencyDeltas(this.#marks);
     const sample: CallConnectLatencySample = {
       sampleId: crypto.randomUUID(),
@@ -606,6 +761,9 @@ export class AndroidOpenAiMedia {
         this.#lastAudiblePlayback = this.#lastPlaybackSample;
         if (this.#marks.firstAudioAtMs === undefined) {
           this.#marks.firstAudioAtMs = this.#lastPlaybackSample;
+          if (this.#pendingLatency && !this.#pendingLatency.reported) {
+            this.#emitLatencySample();
+          }
         }
       }
       return stats;
@@ -618,6 +776,10 @@ export class AndroidOpenAiMedia {
   close() {
     this.#closed = true;
     this.#resolveReady();
+    if (this.#pendingLatency?.flushTimer !== undefined) {
+      clearTimeout(this.#pendingLatency.flushTimer);
+      this.#pendingLatency.flushTimer = undefined;
+    }
     if (this.#warmState && !this.#warmState.consumed) {
       const ticketId = this.#warmState.ticketId;
       this.#warmState.consumed = true;

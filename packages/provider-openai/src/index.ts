@@ -1358,9 +1358,11 @@ export function buildOpenAiLiveSessionConfig(
               }`),
     ),
   ];
+  const effectiveSpeechEagerness =
+    input.speechEagerness ?? (input.sessionChannel === "phone_call" ? "low" : undefined);
   return buildInstantConnectSessionConfig({
     model: OPENAI_LIVE_MODEL,
-    ...(input.speechEagerness ? { speechEagerness: input.speechEagerness } : {}),
+    ...(effectiveSpeechEagerness ? { speechEagerness: effectiveSpeechEagerness } : {}),
     wakePolicy: { type: "speech", vad_threshold: 0.5 },
     idleTimeoutSeconds: 12,
     instructions,
@@ -1377,6 +1379,7 @@ export class OpenAiLiveGateway {
   private readonly classify: TurnClassifier;
   private readonly calls = new Map<string, ActiveCall>();
   private readonly creating = new Map<string, AbortController>();
+  private readonly creatingProviderSessions = new Set<string>();
   private readonly creatingSwaps = new Set<string>();
 
   private shutdownGeneration = 0;
@@ -1397,6 +1400,17 @@ export class OpenAiLiveGateway {
         ...(options.fetch ? { fetch: options.fetch as typeof fetch } : {}),
         ...(options.onError ? { onError: options.onError } : {}),
       });
+  }
+
+  get recordCallsEnabled(): boolean {
+    return this.opts.recordCalls === true;
+  }
+
+  /** Best-effort remote hangup for an activated Instant Connect session that failed or fell back before attachment. */
+  async abandonProviderSession(providerSessionId: string): Promise<void> {
+    const safeId = providerSessionId.trim();
+    if (!safeId || !idPattern.test(safeId)) return;
+    await this.closeProviderSession(safeId);
   }
 
   async createCall(input: {
@@ -1607,19 +1621,19 @@ export class OpenAiLiveGateway {
     let call: ActiveCall | undefined;
     let abandoned = false;
     const hangup = async () => {
+      const socket = call?.socket;
+      const providerEnded = call?.providerEnded === true;
       if (call) {
-        call.farewell?.close();
-        call.reflectedAudio.clear();
-        call.closed = true;
-        if (call.providerEnded) {
-          call.socket?.close();
+        this.teardownCallTimersAndHandles(call);
+        if (providerEnded) {
+          socket?.close();
           return;
         }
       }
       const id = providerId;
       if (!id) return;
       try {
-        await this.closeProviderSession(id, call?.socket);
+        await this.closeProviderSession(id, socket);
       } catch (cause) {
         throw Object.assign(new Error("Could not send provider hangup during startup", { cause }), {
           code: "provider-hangup-unconfirmed",
@@ -1942,6 +1956,9 @@ export class OpenAiLiveGateway {
     if (this.calls.has(input.voiceSessionId) || this.creating.has(input.voiceSessionId)) {
       throw new Error("voice session already has an active call");
     }
+    if (this.creatingProviderSessions.has(providerSessionId)) {
+      throw new Error("provider session is already attached");
+    }
     for (const active of this.calls.values()) {
       if (!active.closed && active.providerSessionId === providerSessionId) {
         throw new Error("provider session is already attached");
@@ -1984,12 +2001,14 @@ export class OpenAiLiveGateway {
       ...(effectiveSpeechEagerness ? { speech_eagerness: effectiveSpeechEagerness } : {}),
     });
 
+    const generation = this.shutdownGeneration;
     const creation = new AbortController();
     const signal = input.signal
       ? AbortSignal.any([creation.signal, input.signal])
       : creation.signal;
     signal.throwIfAborted();
     this.creating.set(input.voiceSessionId, creation);
+    this.creatingProviderSessions.add(providerSessionId);
     const timeout = setTimeout(
       () => creation.abort(new Error("Live call sideband attach timed out")),
       this.timing.startupMs,
@@ -2086,17 +2105,21 @@ export class OpenAiLiveGateway {
       if (this.calls.has(input.voiceSessionId)) {
         throw new Error("voice session already has an active call");
       }
+      for (const active of this.calls.values()) {
+        if (!active.closed && active.providerSessionId === providerSessionId) {
+          throw new Error("provider session is already attached");
+        }
+      }
       this.calls.set(input.voiceSessionId, call);
       this.diagnose(call, "call.ready", {
         providerSessionId,
         connectMode: "instant_connect",
       });
 
-      const delta = computeBriefingDelta(
-        input.warmedBriefing,
-        input.currentBriefing,
-        input.briefingDeltaOptions,
-      );
+      const delta = computeBriefingDelta(input.warmedBriefing, input.currentBriefing, {
+        ...input.briefingDeltaOptions,
+        maxEvents: input.briefingDeltaOptions?.maxEvents ?? 8,
+      });
       let briefingDeltaSent = 0;
       if (delta.hasDelta && !call.closed && call.connected && call.socket) {
         for (const event of delta.events) {
@@ -2113,6 +2136,9 @@ export class OpenAiLiveGateway {
             });
           }
         }
+        if (briefingDeltaSent > 0) {
+          call.ordinary?.privateContext();
+        }
       }
 
       return {
@@ -2123,25 +2149,31 @@ export class OpenAiLiveGateway {
       };
     } catch (error) {
       this.diagnose(input, "call.failed", { error, connectMode: "instant_connect" });
+      const socket = call?.socket;
+      const providerEnded = call?.providerEnded === true;
       if (call) {
-        call.farewell?.close();
-        call.reflectedAudio.clear();
-        call.closed = true;
         if (this.calls.get(input.voiceSessionId) === call) {
           this.calls.delete(input.voiceSessionId);
         }
-        if (call.socket && !call.providerEnded) {
-          try {
-            endProviderSession(call.socket);
-          } catch {
-            // Socket may already be closing.
+        this.teardownCallTimersAndHandles(call);
+      }
+      if (providerEnded) {
+        socket?.close();
+      } else if (socket || signal.aborted) {
+        try {
+          await this.closeProviderSession(providerSessionId, socket);
+        } catch {
+          if (generation === this.shutdownGeneration) {
+            this.queueProviderHangup(input.voiceSessionId, providerSessionId);
           }
-          call.socket.close();
+        } finally {
+          socket?.close();
         }
       }
       throw error;
     } finally {
       clearTimeout(timeout);
+      this.creatingProviderSessions.delete(providerSessionId);
       if (this.creating.get(input.voiceSessionId) === creation) {
         this.creating.delete(input.voiceSessionId);
       }
@@ -7075,6 +7107,44 @@ export class OpenAiLiveGateway {
   clearReflectedAudio(voiceSessionId: string): void {
     const call = this.calls.get(voiceSessionId);
     call?.reflectedAudio.clear();
+  }
+
+  /** Shared local cleanup for failed/aborted startup calls and teardown paths. */
+  private teardownCallTimersAndHandles(call: ActiveCall): void {
+    if (call.desktopSpeech || call.desktopWork) this.endDesktopSpeech(call, "cancel");
+    call.desktopRequest = undefined;
+    call.farewell?.close();
+    if (call.pendingEnd?.timer) clearTimeout(call.pendingEnd.timer);
+    call.pendingEnd = undefined;
+    call.ordinary = undefined;
+    call.reflectedAudio.clear();
+    call.closed = true;
+    call.pendingSwap = undefined;
+    if (call.pendingSwapTimer) {
+      clearTimeout(call.pendingSwapTimer);
+      call.pendingSwapTimer = undefined;
+    }
+    call.reconnectAbort.abort();
+    for (const timer of [
+      call.reconnectTimer,
+      call.open.user?.timer,
+      call.open.assistant?.timer,
+      ...(call.unclaimed ?? []).map((waiting) => waiting.timer),
+      call.orphan?.timer,
+      call.work?.timer,
+      call.idleNudgeTimer,
+      call.watchTimer,
+    ]) {
+      if (timer) clearTimeout(timer);
+    }
+    call.reconnectTimer = undefined;
+    call.idleNudgeTimer = undefined;
+    call.watchTimer = undefined;
+    call.open = {};
+    call.orphan = undefined;
+    for (const waiting of call.unclaimed?.splice(0) ?? []) waiting.settle();
+    call.socket = undefined;
+    call.connected = false;
   }
 
   closeCall(voiceSessionId: string): void {

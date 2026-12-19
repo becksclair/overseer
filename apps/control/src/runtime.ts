@@ -477,6 +477,8 @@ export type OperatorRuntimeOptions = Omit<
   | "executeDeletion"
   | "ledger"
   | "onSession"
+  | "onAndroidDeviceRevoked"
+  | "onDeletionPreviewCreated"
   | "desktopAccess"
   | "onDesktopEdge"
   | "camera"
@@ -554,7 +556,13 @@ export type OperatorRuntimeOptions = Omit<
   }) => void;
   /** Optional OpenAI Instant Connect ticket manager for pre-warmed low-latency owner calls. */
   instantConnect?: InstantConnectManager;
+  /** Optional direct ticket revocation fallback for orphaned tickets outside the manager map. */
+  revokeInstantConnectTicket?: (ticketId: string) => Promise<unknown>;
   openAiRealtime?: {
+    /** Whether gateway-level call audio recording (`store: true`) is enabled for standard calls. */
+    recordCallsEnabled?: boolean;
+    /** Best-effort remote hangup for an activated Instant Connect session that fell back before attach. */
+    abandonProviderSession?(providerSessionId: string): Promise<void>;
     createCall(input: {
       voiceSessionId: string;
       isMediaReconnect?: boolean;
@@ -1532,6 +1540,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     principalKey: string;
     surface: CallConnectSurface;
     dcid?: number;
+    audioOnly: boolean;
+    videoEnabled: boolean;
     voiceCallId?: string;
     configFingerprint: string;
     warmedBriefing?: string;
@@ -1558,6 +1568,91 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       warmTicketsById.delete(oldest);
     }
   };
+  const isSessionFrozenForDeletion = (sessionId: string): boolean => {
+    const sessionFrozen = ledger.database
+      .query<{ deletion_operation_id: string }, [string]>(`
+        SELECT s.deletion_operation_id
+        FROM deletion_operation_sessions s
+        JOIN deletion_operations o
+          ON o.deletion_operation_id = s.deletion_operation_id
+        WHERE s.session_id = ? AND o.state <> 'finalized' LIMIT 1
+      `)
+      .get(sessionId);
+    if (sessionFrozen) return true;
+    const globalFrozen = ledger.database
+      .query<{ deletion_operation_id: string }, []>(`
+        SELECT deletion_operation_id FROM deletion_operations
+        WHERE global_scope = 1 AND state <> 'finalized' LIMIT 1
+      `)
+      .get();
+    return Boolean(globalFrozen);
+  };
+  const readSessionWarmState = (sessionId: string) => {
+    const dialogue: Array<{ role: "user" | "assistant"; text: string }> = [];
+    const tasksById = new Map<string, ContextSnapshot["tasks"][number]>();
+    let newestSequence: number | undefined;
+    try {
+      const replay = ledger.replay(sessionId, 0);
+      for (const event of replay.events) {
+        if (event.ingestionPolicy === "exclude") continue;
+        if (event.type === "UserTurnFinal") {
+          dialogue.push({ role: "user", text: event.payload.text });
+          newestSequence = event.sequence;
+        } else if (event.type === "AssistantTurnFinal") {
+          dialogue.push({ role: "assistant", text: event.payload.text });
+          newestSequence = event.sequence;
+        } else if (
+          event.taskId &&
+          (event.type === "TaskAccepted" ||
+            event.type === "TaskProgress" ||
+            event.type === "TaskQuestion" ||
+            event.type === "TaskApprovalRequired" ||
+            event.type === "TaskCompleted" ||
+            event.type === "TaskFailed" ||
+            event.type === "TaskCancelled")
+        ) {
+          newestSequence = event.sequence;
+          const prev = tasksById.get(event.taskId);
+          const status: ContextSnapshot["tasks"][number]["status"] =
+            event.type === "TaskProgress"
+              ? "active"
+              : event.type === "TaskQuestion"
+                ? "waiting_for_question"
+                : event.type === "TaskApprovalRequired"
+                  ? "waiting_for_approval"
+                  : event.type === "TaskCompleted"
+                    ? "completed"
+                    : event.type === "TaskFailed"
+                      ? "failed"
+                      : event.type === "TaskCancelled"
+                        ? "cancelled"
+                        : "accepted";
+          const title =
+            event.type === "TaskAccepted"
+              ? (event.payload as { title?: string }).title
+              : prev?.title;
+          const summary =
+            event.type === "TaskCompleted"
+              ? (event.payload as { summary?: string }).summary
+              : undefined;
+          tasksById.set(event.taskId, {
+            sequence: event.sequence,
+            status,
+            ...(title ? { title } : {}),
+            ...(summary ? { summary } : {}),
+          });
+        }
+      }
+    } catch {
+      // Brand-new or unreadable replay stays empty; activate still captures full snapshot.
+    }
+    const tasks = [...tasksById.values()].toSorted((a, b) => b.sequence - a.sequence).slice(0, 12);
+    return {
+      recentDialogue: dialogue.slice(-12),
+      tasks,
+      newestSequence,
+    };
+  };
   const computeInstantConnectFingerprint = (input: {
     sessionId: string;
     persona: ReturnType<Ledger["personaSnapshot"]>;
@@ -1566,6 +1661,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     surface: CallConnectSurface;
     dcid?: number;
     desktopRules: boolean;
+    recordCall: boolean;
+    audioOnly: boolean;
+    videoEnabled: boolean;
+    newestSequence?: number;
   }): string => {
     let cameraEnabled = false;
     try {
@@ -1586,10 +1685,90 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           surface: input.surface,
           dcid: input.dcid ?? null,
           desktopRules: input.desktopRules,
+          recordCall: input.recordCall,
+          audioOnly: input.audioOnly,
+          videoEnabled: input.videoEnabled,
+          newestSequence: input.newestSequence ?? null,
           cameraEnabled,
         }),
       )
       .digest("hex");
+  };
+  const invalidateWarmTicketsForDevice = async (deviceId: string) => {
+    const principalKey = `device:${deviceId}`;
+    const orphanedTicketIds: string[] = [];
+    const sessionIds = new Set<string>();
+    for (const [ticketId, meta] of warmTicketsById.entries()) {
+      if (meta.principalKey === principalKey) {
+        warmTicketsById.delete(ticketId);
+        sessionIds.add(meta.sessionId);
+        const current = options.instantConnect?.peek(meta.sessionId);
+        if (current?.ticketId !== ticketId) {
+          orphanedTicketIds.push(ticketId);
+        }
+      }
+    }
+    try {
+      const ownedRows = ledger.database
+        .query<{ session_id: string }, [string]>(
+          `SELECT session_id FROM sessions WHERE android_device_id = ?`,
+        )
+        .all(deviceId);
+      for (const row of ownedRows) {
+        sessionIds.add(row.session_id);
+        clearWarmTicketsForSession(row.session_id);
+      }
+    } catch {
+      // Ledger may not have rows or may be closing.
+    }
+    await Promise.all([
+      ...[...sessionIds].map((sessionId) =>
+        options.instantConnect
+          ?.invalidateSession(sessionId, "phone_auth_changed")
+          .catch((error: unknown) => options.onError?.(error)),
+      ),
+      ...orphanedTicketIds.map((ticketId) =>
+        options
+          .revokeInstantConnectTicket?.(ticketId)
+          .catch((error: unknown) => options.onError?.(error)),
+      ),
+    ]);
+  };
+  const handleInstantConnectTicketInvalidated = (event: {
+    sessionId: string;
+    ticketId: string;
+    reason: string;
+  }) => {
+    warmTicketsById.delete(event.ticketId);
+  };
+  const handleInstantConnectTicketReplaced = async (event: {
+    sessionId: string;
+    previousTicketId: string;
+    ticket: { id: string };
+  }) => {
+    warmTicketsById.delete(event.previousTicketId);
+    warmTicketsById.delete(event.ticket.id);
+    // Idle clients have no server-push channel for a replaced 201 answerSdp; revoke immediately
+    // rather than letting an unreachable ticket keep refreshing.
+    const current = options.instantConnect?.peek(event.sessionId);
+    if (current?.ticketId === event.ticket.id) {
+      await options.instantConnect
+        ?.invalidateSession(event.sessionId, "superseded")
+        .catch((error: unknown) => options.onError?.(error));
+    } else {
+      await options
+        .revokeInstantConnectTicket?.(event.ticket.id)
+        .catch((error: unknown) => options.onError?.(error));
+    }
+  };
+  const abandonActivatedProviderSession = (providerSessionId: string) => {
+    if (!options.openAiRealtime?.abandonProviderSession) return;
+    for (const active of openAiConnections.values()) {
+      if (active.providerSessionId === providerSessionId) return;
+    }
+    void options.openAiRealtime
+      .abandonProviderSession(providerSessionId)
+      .catch((error: unknown) => options.onError?.(error));
   };
   const callEpisodes = new CallEpisodeStore(ledger.database);
   const sharedSessionPlans = options.sessionPlans ?? new SessionPlanStore(ledger.database);
@@ -2755,6 +2934,17 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     androidDeviceId?: string,
   ) => {
     const prepared = ledger.prepareDeletion(command, actorId, androidDeviceId);
+    if (command.type === "HistoryDeleteAll") {
+      warmTicketsById.clear();
+      await options.instantConnect
+        ?.invalidateAll("session_reset")
+        .catch((error: unknown) => options.onError?.(error));
+    } else if (command.type === "HistoryDeleteSession") {
+      clearWarmTicketsForSession(command.payload.targetSessionId);
+      await options.instantConnect
+        ?.invalidateSession(command.payload.targetSessionId, "session_reset")
+        .catch((error: unknown) => options.onError?.(error));
+    }
     return continueDeletion(prepared.operation, prepared.duplicate);
   };
 
@@ -4356,6 +4546,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         },
         onState(sessionId) {
           options.openAiRealtime?.noteDesktopMode?.(sessionId);
+          clearWarmTicketsForSession(sessionId);
+          void options.instantConnect
+            ?.invalidateSession(sessionId, "settings_changed")
+            .catch((error: unknown) => options.onError?.(error));
         },
         interrupt(sessionId, id) {
           const task = slot.task;
@@ -5418,6 +5612,16 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         }
         await options.instantConnect?.onSettingsChanged(affectedSessionIds);
       },
+      onAndroidDeviceRevoked: invalidateWarmTicketsForDevice,
+      onDeletionPreviewCreated: async (scope) => {
+        if (scope.kind === "all") {
+          warmTicketsById.clear();
+          await options.instantConnect?.invalidateAll("session_reset");
+        } else {
+          clearWarmTicketsForSession(scope.sessionId);
+          await options.instantConnect?.invalidateSession(scope.sessionId, "session_reset");
+        }
+      },
       warmOpenAiConnection:
         options.instantConnect && options.openAiRealtime
           ? async ({
@@ -5425,15 +5629,48 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               sdp,
               dcid,
               surface,
+              audioOnly,
+              videoEnabled,
               voiceCallId,
               connectionEpoch,
               principalKey,
+              toolContext,
             }) => {
               if (isPhoneCallSessionId(sessionId) || sessionTrustTier(sessionId) !== "owner") {
                 throw Object.assign(
                   new Error("Instant Connect warmup is only available for owner sessions"),
                   { status: 403, code: "forbidden" },
                 );
+              }
+              const enforceAudioOnly = audioOnly === true || surface === "watch";
+              if (enforceAudioOnly && /^m=video\b/m.test(sdp)) {
+                throw Object.assign(
+                  new Error("Video media lines are not allowed for audio-only Instant Connect"),
+                  { status: 400, code: "invalid_request" },
+                );
+              }
+              const sessionRow = ledger.database
+                .query<{ provider: string }, [string]>(
+                  `SELECT provider FROM sessions WHERE session_id = ?`,
+                )
+                .get(sessionId);
+              if (!sessionRow) {
+                throw Object.assign(new Error(`Unknown session ${sessionId}`), {
+                  status: 404,
+                  code: "not_found",
+                });
+              }
+              if (sessionRow.provider !== "openai") {
+                throw Object.assign(
+                  new Error("Instant Connect warmup is only available for OpenAI sessions"),
+                  { status: 409, code: "conflict" },
+                );
+              }
+              if (isSessionFrozenForDeletion(sessionId)) {
+                throw Object.assign(new Error("Session is frozen for deletion"), {
+                  status: 409,
+                  code: "conflict",
+                });
               }
               if (openAiConnections.has(sessionId) || creatingOpenAiCalls.has(sessionId)) {
                 throw Object.assign(new Error("Session already has an active OpenAI voice call"), {
@@ -5455,24 +5692,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   { status: 404, code: "not_found" },
                 );
               }
-              const dialogue: Array<{ role: "user" | "assistant"; text: string }> = [];
-              let newestSequence: number | undefined;
-              try {
-                const replay = ledger.replay(sessionId, 0);
-                for (const event of replay.events) {
-                  if (event.ingestionPolicy === "exclude") continue;
-                  if (event.type === "UserTurnFinal") {
-                    dialogue.push({ role: "user", text: event.payload.text });
-                    newestSequence = event.sequence;
-                  } else if (event.type === "AssistantTurnFinal") {
-                    dialogue.push({ role: "assistant", text: event.payload.text });
-                    newestSequence = event.sequence;
-                  }
-                }
-              } catch {
-                // Brand-new or unreadable replay stays empty; activate still captures full snapshot.
-              }
-              const recentDialogue = dialogue.slice(-12);
+              const { recentDialogue, tasks, newestSequence } = readSessionWarmState(sessionId);
               const newestAt =
                 newestSequence !== undefined
                   ? Date.parse(ledger.eventCreatedAt(sessionId, newestSequence) ?? "")
@@ -5506,8 +5726,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                       locale,
                     })
                   : undefined;
-              const desktopRules = false;
-              const ownerInstructionsBase = `${persona.raw.live}\n\n${contracts.openAiLiveCallRules}\n\n${contracts.spokenFarewellRule}\n\n${localDeviceContext(service.conversationDeviceContext(sessionId, undefined, callDevice), {}, locale)}`;
+              const desktopRules = Boolean(desktopAccess?.mode(toolContext));
+              const recordCall = Boolean(options.openAiRealtime?.recordCallsEnabled);
+              const effectiveVideoEnabled = enforceAudioOnly
+                ? false
+                : (videoEnabled ?? surface === "desktop");
+              const effectiveAudioOnly = enforceAudioOnly || !effectiveVideoEnabled;
+              const ownerInstructionsBase = `${persona.raw.live}\n\n${contracts.openAiLiveCallRules}${desktopRules ? `\n\n${contracts.openAiLiveDesktopRules}` : ""}\n\n${contracts.spokenFarewellRule}\n\n${localDeviceContext(service.conversationDeviceContext(sessionId, undefined, callDevice), {}, locale)}`;
               const effectiveLiveInstructions = ownerBriefing?.instructionsBlock
                 ? `${ownerInstructionsBase}\n\n${ownerBriefing.instructionsBlock}`
                 : ownerInstructionsBase;
@@ -5520,8 +5745,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   language: locale,
                 },
                 ...(speechEagerness ? { speechEagerness } : {}),
+                recordCall,
                 callDevice,
                 dialogue: recentDialogue,
+                ...(tasks.length ? { tasks } : {}),
                 ...(ownerBriefing?.greetingHint
                   ? { greetingHint: ownerBriefing.greetingHint }
                   : {}),
@@ -5537,6 +5764,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 surface,
                 dcid,
                 desktopRules,
+                recordCall,
+                audioOnly: effectiveAudioOnly,
+                videoEnabled: effectiveVideoEnabled,
+                newestSequence,
               });
               const ticket = await options.instantConnect!.warmSession({
                 sessionId,
@@ -5554,6 +5785,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 principalKey,
                 surface,
                 ...(ticket.dcid !== undefined ? { dcid: ticket.dcid } : {}),
+                audioOnly: effectiveAudioOnly,
+                videoEnabled: effectiveVideoEnabled,
                 ...(voiceCallId ? { voiceCallId } : {}),
                 configFingerprint,
                 ...(ownerBriefing?.instructionsBlock
@@ -5585,12 +5818,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               }
               if (principal.kind === "device") {
                 if (meta.principalKey !== `device:${principal.deviceId}`) {
-                  throw Object.assign(new Error("This ticket is unavailable"), {
-                    status: 403,
-                    code: "forbidden",
-                  });
+                  return { ticketId, revoked: false, alreadyGone: true };
                 }
-                ledger.assertSessionAuthorized(meta.sessionId, principal.deviceId);
+                try {
+                  ledger.assertSessionAuthorized(meta.sessionId, principal.deviceId);
+                } catch {
+                  return { ticketId, revoked: false, alreadyGone: true };
+                }
               }
               warmTicketsById.delete(ticketId);
               const current = options.instantConnect!.peek(meta.sessionId);
@@ -5608,11 +5842,15 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               ticketId,
               providerSessionId,
               surface,
+              principalKey,
+              audioOnly,
+              videoEnabled,
               voiceCallId,
               supportsAnalysisSwap,
               toolContext,
             }) => {
               if (isPhoneCallSessionId(sessionId) || sessionTrustTier(sessionId) !== "owner") {
+                abandonActivatedProviderSession(providerSessionId);
                 throw Object.assign(
                   new Error("Instant Connect activation is only available for owner sessions"),
                   { status: 403, code: "forbidden" },
@@ -5627,8 +5865,15 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   throw new Error("Android voice call is no longer current");
                 return intent;
               };
-              const owner = assertOwner();
+              let owner: { connectionEpoch: number };
+              try {
+                owner = assertOwner();
+              } catch (error) {
+                abandonActivatedProviderSession(providerSessionId);
+                throw error;
+              }
               if (openAiConnections.has(sessionId) || creatingOpenAiCalls.has(sessionId)) {
+                abandonActivatedProviderSession(providerSessionId);
                 throw Object.assign(
                   new Error("Voice call is already active or starting for this session"),
                   { status: 409, code: "conflict" },
@@ -5636,6 +5881,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               }
               const binding = ledger.operatorGeneration(sessionId);
               if (!binding) {
+                abandonActivatedProviderSession(providerSessionId);
                 throw new Error(`Voice session ${sessionId} has no active operator binding`);
               }
               const settings = ledger.sessionSettings(sessionId);
@@ -5658,8 +5904,33 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
 
               const peeked = options.instantConnect!.peek(sessionId);
               const warmMeta = warmTicketsById.get(ticketId);
+              if (
+                principalKey.startsWith("device:") &&
+                warmMeta &&
+                warmMeta.principalKey !== principalKey
+              ) {
+                abandonActivatedProviderSession(providerSessionId);
+                throw Object.assign(new Error("This ticket is unavailable"), {
+                  status: 403,
+                  code: "forbidden",
+                });
+              }
+              if (warmMeta?.voiceCallId && voiceCallId && warmMeta.voiceCallId !== voiceCallId) {
+                warmTicketsById.delete(ticketId);
+                if (peeked?.ticketId === ticketId) {
+                  await options.instantConnect!.invalidateSession(sessionId, "config_mismatch");
+                }
+                abandonActivatedProviderSession(providerSessionId);
+                return {
+                  ok: false,
+                  connectMode: "instant_connect_fallback" as const,
+                  fallbackReason: "config_mismatch",
+                  ticketId,
+                };
+              }
               if (peeked && peeked.ticketId !== ticketId) {
                 warmTicketsById.delete(ticketId);
+                abandonActivatedProviderSession(providerSessionId);
                 return {
                   ok: false,
                   connectMode: "instant_connect_fallback" as const,
@@ -5667,6 +5938,21 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   ticketId,
                 };
               }
+              const desktopRules = Boolean(desktopAccess?.mode(toolContext));
+              const recordCall = Boolean(options.openAiRealtime?.recordCallsEnabled);
+              const { newestSequence } = readSessionWarmState(sessionId);
+              const expectedVideoEnabled =
+                videoEnabled !== undefined
+                  ? videoEnabled
+                  : audioOnly !== undefined
+                    ? !audioOnly
+                    : (warmMeta?.videoEnabled ?? surface === "desktop");
+              const expectedAudioOnly =
+                audioOnly !== undefined
+                  ? audioOnly
+                  : videoEnabled !== undefined
+                    ? !videoEnabled
+                    : (warmMeta?.audioOnly ?? !expectedVideoEnabled);
               const expectedConfigFingerprint = computeInstantConnectFingerprint({
                 sessionId,
                 persona,
@@ -5674,7 +5960,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 voice,
                 surface,
                 dcid: peeked?.dcid ?? warmMeta?.dcid,
-                desktopRules: false,
+                desktopRules,
+                recordCall,
+                audioOnly: expectedAudioOnly,
+                videoEnabled: expectedVideoEnabled,
+                newestSequence,
               });
               const consumed = options.instantConnect!.consumeTicket(sessionId, {
                 expectedSurface: surface,
@@ -5682,6 +5972,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               });
               warmTicketsById.delete(ticketId);
               if (!consumed.ok) {
+                abandonActivatedProviderSession(providerSessionId);
                 return {
                   ok: false,
                   connectMode: "instant_connect_fallback" as const,
@@ -5697,7 +5988,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 expectedThreadGeneration: binding.threadGeneration,
                 expectedContextEpoch: binding.contextEpoch,
               };
-              const initialContext = ledger.captureContextSnapshot(snapshotRequest).snapshot;
+              let initialContext: ContextSnapshot;
+              try {
+                initialContext = ledger.captureContextSnapshot(snapshotRequest).snapshot;
+              } catch (error) {
+                abandonActivatedProviderSession(providerSessionId);
+                throw error;
+              }
               const newestTurn = initialContext.dialogue[0];
               const newestAt = newestTurn
                 ? Date.parse(ledger.eventCreatedAt(sessionId, newestTurn.sequence) ?? "")
@@ -5749,29 +6046,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   toolContext && !intent?.recovering
                     ? options.hindsight?.beginLiveCapture(sessionId)
                     : undefined;
-                const currentBriefing =
-                  options.liveContextEnabled !== false
-                    ? await ownerBriefingBuilder.prepareOwnerBriefing({
-                        sessionId,
-                        timeZone: callDevice?.timeZone,
-                        locale,
-                        signal: creation.abort.signal,
-                      })
-                    : undefined;
-                const effectiveOwnerBriefingBlock =
-                  currentBriefing?.instructionsBlock ?? consumed.warmedBriefing;
-                const effectiveOwnerBriefingCovers =
-                  currentBriefing?.coveredAreas ?? warmMeta?.ownerBriefingCovers;
-                const privateStartup = Boolean(
-                  surroundings.location ||
-                  currentBriefing?.hasUntrustedExternal ||
-                  warmMeta?.hasUntrustedExternal,
-                );
-                const ownerInstructionsBase = `${persona.raw.live}\n\n${contracts.openAiLiveCallRules}${desktopAccess?.mode(toolContext) ? `\n\n${contracts.openAiLiveDesktopRules}` : ""}\n\n${contracts.spokenFarewellRule}\n\n${localDeviceContext(service.conversationDeviceContext(sessionId, undefined, callDevice), surroundings, locale)}`;
-                const effectiveLiveInstructions = effectiveOwnerBriefingBlock
-                  ? `${ownerInstructionsBase}\n\n${effectiveOwnerBriefingBlock}`
-                  : ownerInstructionsBase;
-
+                let currentBriefing:
+                  | Awaited<ReturnType<typeof ownerBriefingBuilder.prepareOwnerBriefing>>
+                  | undefined;
+                let effectiveOwnerBriefingBlock: string | undefined;
+                let effectiveOwnerBriefingCovers: readonly OwnerBriefingArea[] | undefined;
+                let privateStartup = false;
                 let connection: OpenAiConnection;
                 let attached: {
                   providerSessionId: string;
@@ -5780,6 +6060,29 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   briefingDeltaTruncated: boolean;
                 };
                 try {
+                  currentBriefing =
+                    options.liveContextEnabled !== false
+                      ? await ownerBriefingBuilder.prepareOwnerBriefing({
+                          sessionId,
+                          timeZone: callDevice?.timeZone,
+                          locale,
+                          signal: creation.abort.signal,
+                        })
+                      : undefined;
+                  effectiveOwnerBriefingBlock =
+                    currentBriefing?.instructionsBlock ?? consumed.warmedBriefing;
+                  effectiveOwnerBriefingCovers =
+                    currentBriefing?.coveredAreas ?? warmMeta?.ownerBriefingCovers;
+                  privateStartup = Boolean(
+                    surroundings.location ||
+                    currentBriefing?.hasUntrustedExternal ||
+                    warmMeta?.hasUntrustedExternal,
+                  );
+                  const ownerInstructionsBase = `${persona.raw.live}\n\n${contracts.openAiLiveCallRules}${desktopRules ? `\n\n${contracts.openAiLiveDesktopRules}` : ""}\n\n${contracts.spokenFarewellRule}\n\n${localDeviceContext(service.conversationDeviceContext(sessionId, undefined, callDevice), surroundings, locale)}`;
+                  const effectiveLiveInstructions = effectiveOwnerBriefingBlock
+                    ? `${ownerInstructionsBase}\n\n${effectiveOwnerBriefingBlock}`
+                    : ownerInstructionsBase;
+
                   attached = await options.openAiRealtime!.attachInstantConnectCall!({
                     ...(capture &&
                       toolContext && {
@@ -5842,9 +6145,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                       : {}),
                     briefingDeltaOptions: {
                       header: "Updates since connection was prepared:",
+                      maxEvents: 8,
                     },
                   });
                 } catch (error) {
+                  abandonActivatedProviderSession(providerSessionId);
                   if (creation.abort.signal.aborted || creation.ended) {
                     throw error;
                   }
@@ -9801,6 +10106,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     outboundErrands: outboundErrands!,
     watchRules,
     callEpisodes,
+    handleInstantConnectTicketInvalidated,
+    handleInstantConnectTicketReplaced,
     async close() {
       closing = true;
       episodeRefinerAbort.abort();

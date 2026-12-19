@@ -1,6 +1,8 @@
 import { expect, jest, mock, spyOn, test } from "bun:test";
 import {
   AndroidOpenAiMedia,
+  createSafeNativeInstantConnectHooks,
+  isCapacitorUnimplementedError,
   type NativeMediaStats,
   type NativeOpenAiBridge,
 } from "./native-openai-media.ts";
@@ -413,9 +415,7 @@ test("prewarm + activate runs Instant Connect flow, unmutes audio, and reports l
     close: mock(async () => {}),
     setAudio: mock(async () => {}),
     setVideoEnabled: mock(async () => {}),
-    stats: mock(async (): Promise<NativeMediaStats> => {
-      throw new Error("Unrequested stats");
-    }),
+    stats: mock(async (): Promise<NativeMediaStats> => ({ outputLevel: 0.08 }) as NativeMediaStats),
   };
   const session = {
     sessionId: "thread",
@@ -470,6 +470,7 @@ test("prewarm + activate runs Instant Connect flow, unmutes audio, and reports l
     dcid: 4,
     sendOnly: true,
     inputEnabled: false,
+    outputEnabled: false,
   });
   expect(warmConnection).toHaveBeenCalledWith({
     sessionId: "thread",
@@ -509,9 +510,20 @@ test("prewarm + activate runs Instant Connect flow, unmutes audio, and reports l
     voiceCallId: "ic-service-1",
     supportsAnalysisSwap: true,
   });
+  // Latency telemetry waits for first audible stats() sample so firstAudioAtMs is populated.
+  expect(reportedLatency).toHaveLength(0);
+  await media.stats();
   expect(reportedLatency).toHaveLength(1);
-  expect((reportedLatency[0] as { connectMode: string }).connectMode).toBe("instant_connect");
-  expect((reportedLatency[0] as { surface: string }).surface).toBe("android");
+  const sample = reportedLatency[0] as {
+    connectMode: string;
+    surface: string;
+    tapToFirstAudioMs?: number;
+    stageTimestampsMs?: { firstAudioAtMs?: number };
+  };
+  expect(sample.connectMode).toBe("instant_connect");
+  expect(sample.surface).toBe("android");
+  expect(sample.stageTimestampsMs?.firstAudioAtMs).toBeNumber();
+  expect(sample.tapToFirstAudioMs).toBeNumber();
   expect(revokeConnection).not.toHaveBeenCalled();
   await media.close();
 });
@@ -577,4 +589,243 @@ test("prewarm revokes unconsumed ticket on close and falls back cleanly on expir
   });
   expect(revokeExpired).toHaveBeenCalledWith("tkt_expired");
   await expiring.close();
+});
+
+function makeStandaloneBridge() {
+  let state!: (event: { id: string; state: "open" | "closed" | "failed" }) => void;
+  let event!: (value: { id: string; message: string }) => void;
+  const answered = Promise.withResolvers<void>();
+  const native: NativeOpenAiBridge = {
+    addListener: async (kind: "event" | "state", callback: typeof event | typeof state) => {
+      if (kind === "event") event = callback as typeof event;
+      else state = callback as typeof state;
+      return { remove: async () => {} };
+    },
+    offer: mock(async () => ({ sdp: "offer" })),
+    answer: mock(async () => answered.resolve()),
+    send: mock(async () => {}),
+    close: mock(async () => {}),
+    setAudio: mock(async () => {}),
+    setVideoEnabled: mock(async () => {}),
+    stats: mock(async (): Promise<NativeMediaStats> => ({ outputLevel: 0 }) as NativeMediaStats),
+  };
+  return {
+    native,
+    answered,
+    emitState: (payload: { id: string; state: "open" | "closed" | "failed" }) => state(payload),
+    emitEvent: (payload: { id: string; message: string }) => event(payload),
+  };
+}
+
+test("resumeControl updates warmed session epoch before signalingStarted and suppresses disconnect until activated (P1 #12)", async () => {
+  const { native, answered, emitState, emitEvent } = makeStandaloneBridge();
+  const session = {
+    sessionId: "thread",
+    connectionEpoch: 7,
+    openaiDataChannelId: 4 as const,
+    provider: "openai" as const,
+  };
+  const control: { session: typeof session | undefined } = { session };
+  const disconnected = mock(() => {});
+  const activateConnection = mock(async () => ({
+    ok: true as const,
+    providerSessionId: "sess_resumed_1",
+    connectMode: "instant_connect" as const,
+    ticketAgeMs: 500,
+    refreshedCount: 0,
+  }));
+  const media = new AndroidOpenAiMedia(
+    "call",
+    session,
+    {
+      event: mock(() => {}),
+      signal: mock(async () => ({ answerSdp: "answer" })),
+      disconnected,
+      current: () => true,
+      controlSession: () => control.session,
+      surface: "android",
+      warmConnection: async () => ({
+        ticketId: "tkt_resume_1",
+        answerSdp: "v=0\r\nwarm-answer",
+        expiresAtMs: Date.now() + 600_000,
+      }),
+      activateConnection,
+    },
+    native,
+  );
+
+  await media.prewarm();
+  expect(media.warmed).toBe(true);
+  // Control WS reconnects with a newer epoch while prewarmed.
+  const resumedSession = { ...session, connectionEpoch: 9 };
+  control.session = resumedSession;
+  media.resumeControl(resumedSession);
+  expect(media.signalingIdentity.connectionEpoch).toBe(9);
+
+  const activating = media.activate({ inputEnabled: true });
+  await answered.promise;
+  emitEvent({
+    id: "call",
+    message: JSON.stringify({ type: "session.started", session: { id: "sess_resumed_1" } }),
+  });
+  const result = await activating;
+  expect(result.ok).toBe(true);
+  expect(activateConnection).toHaveBeenCalledWith(
+    expect.objectContaining({ connectionEpoch: 9, ticketId: "tkt_resume_1" }),
+  );
+
+  // Now that activation succeeded, a subsequent transport failure DOES trigger hooks.disconnected().
+  emitState({ id: "call", state: "failed" });
+  expect(disconnected).toHaveBeenCalledTimes(1);
+  await media.close();
+});
+
+test("suppresses hooks.disconnected() when a prewarmed peer closes before activation succeeds (P1 #12)", async () => {
+  const { native, emitState } = makeStandaloneBridge();
+  const session = {
+    sessionId: "thread",
+    connectionEpoch: 7,
+    openaiDataChannelId: 4 as const,
+    provider: "openai" as const,
+  };
+  const disconnected = mock(() => {});
+  const media = new AndroidOpenAiMedia(
+    "call",
+    session,
+    {
+      event: mock(() => {}),
+      signal: mock(async () => ({ answerSdp: "answer" })),
+      disconnected,
+      current: () => true,
+      controlSession: () => session,
+      surface: "android",
+      warmConnection: async () => ({
+        ticketId: "tkt_disc_1",
+        answerSdp: "v=0\r\nwarm-answer",
+        expiresAtMs: Date.now() + 600_000,
+      }),
+      activateConnection: async () => ({
+        ok: false as const,
+        connectMode: "instant_connect_fallback" as const,
+        fallbackReason: "expired",
+      }),
+    },
+    native,
+  );
+
+  await media.prewarm();
+  emitState({ id: "call", state: "closed" });
+  expect(disconnected).not.toHaveBeenCalled();
+  await media.close();
+});
+
+test("deferred latency telemetry flushes via bounded timeout when no audible stats arrive (P1 #12)", async () => {
+  jest.useFakeTimers();
+  const { native, answered, emitEvent } = makeStandaloneBridge();
+  const session = {
+    sessionId: "thread",
+    connectionEpoch: 7,
+    openaiDataChannelId: 4 as const,
+    provider: "openai" as const,
+  };
+  const reported: unknown[] = [];
+  const media = new AndroidOpenAiMedia(
+    "call",
+    session,
+    {
+      event: mock(() => {}),
+      signal: mock(async () => ({ answerSdp: "answer" })),
+      disconnected: mock(() => {}),
+      current: () => true,
+      controlSession: () => session,
+      surface: "android",
+      reportLatency: (sample) => {
+        reported.push(sample);
+      },
+    },
+    native,
+  );
+  try {
+    const connecting = media.connect(false);
+    await answered.promise;
+    emitEvent({ id: "call", message: '{"type":"session.started"}' });
+    await connecting;
+    expect(reported).toHaveLength(0);
+    jest.advanceTimersByTime(5_100);
+    expect(reported).toHaveLength(1);
+  } finally {
+    await media.close();
+    jest.useRealTimers();
+  }
+});
+
+test("createSafeNativeInstantConnectHooks caches Capacitor Proxy UNIMPLEMENTED rejections cleanly (P0 #3)", async () => {
+  let warmCalls = 0;
+  let telemetryCalls = 0;
+  // Simulate Capacitor registerPlugin Proxy where every method exists as a function and rejects UNIMPLEMENTED.
+  const capacitorProxy = new Proxy(
+    {},
+    {
+      get(_target, prop) {
+        return async () => {
+          if (prop === "warmOpenAiConnection") warmCalls += 1;
+          if (prop === "reportCallLatency") telemetryCalls += 1;
+          throw Object.assign(new Error(`"${String(prop)}" is not implemented on android`), {
+            code: "UNIMPLEMENTED",
+          });
+        };
+      },
+    },
+  ) as Parameters<typeof createSafeNativeInstantConnectHooks>[0];
+
+  expect(isCapacitorUnimplementedError({ code: "UNIMPLEMENTED" })).toBe(true);
+  expect(isCapacitorUnimplementedError(new Error("method is not implemented"))).toBe(true);
+  expect(isCapacitorUnimplementedError(new Error("network timeout"))).toBe(false);
+
+  const safe = createSafeNativeInstantConnectHooks(capacitorProxy);
+  expect(safe.instantConnectUnsupported).toBe(false);
+  expect(safe.latencyTelemetryUnsupported).toBe(false);
+
+  await expect(
+    safe.warmConnection({ sessionId: "s1", sdp: "v=0\r\n", surface: "android" }),
+  ).rejects.toThrow();
+  expect(safe.instantConnectUnsupported).toBe(true);
+  expect(warmCalls).toBe(1);
+
+  // Subsequent calls short-circuit without hitting the native proxy again.
+  await expect(
+    safe.warmConnection({ sessionId: "s1", sdp: "v=0\r\n", surface: "android" }),
+  ).rejects.toThrow("not supported");
+  expect(warmCalls).toBe(1);
+
+  const fallbackActivate = await safe.activateConnection({
+    sessionId: "s1",
+    connectionEpoch: 1,
+    ticketId: "t1",
+    providerSessionId: "p1",
+    surface: "android",
+  });
+  expect(fallbackActivate).toEqual({
+    ok: false,
+    connectMode: "instant_connect_fallback",
+    fallbackReason: "native_unimplemented",
+    ticketId: "t1",
+  });
+
+  // reportLatency catches UNIMPLEMENTED silently and caches unsupported.
+  await safe.reportLatency({
+    sampleId: "smp-1",
+    surface: "android",
+    connectMode: "direct",
+    recordedAt: new Date().toISOString(),
+  });
+  expect(safe.latencyTelemetryUnsupported).toBe(true);
+  expect(telemetryCalls).toBe(1);
+  await safe.reportLatency({
+    sampleId: "smp-2",
+    surface: "android",
+    connectMode: "direct",
+    recordedAt: new Date().toISOString(),
+  });
+  expect(telemetryCalls).toBe(1);
 });

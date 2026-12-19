@@ -433,6 +433,7 @@ export type OpenAiWarmConnectionRequest = {
   connectionEpoch?: number;
   principalKey: string;
   owner?: Extract<SessionOwner, "desktop" | "android">;
+  toolContext?: OpenAiCallRequest["toolContext"];
 };
 
 export type OpenAiWarmConnectionResponse = {
@@ -460,6 +461,9 @@ export type OpenAiActivateConnectionRequest = {
   ticketId: string;
   providerSessionId: string;
   surface: CallConnectSurface;
+  principalKey: string;
+  audioOnly?: boolean;
+  videoEnabled?: boolean;
   voiceCallId?: string;
   supportsAnalysisSwap?: boolean;
   owner?: Extract<SessionOwner, "desktop" | "android">;
@@ -654,6 +658,10 @@ export type ControlServiceOptions = {
   recordCallConnectLatency?: (sample: CallConnectLatencySample) => CallConnectLatencySample;
   getCallConnectLatency?: (surface?: CallConnectSurface) => CallConnectLatencyReportResponse;
   onSettingsChanged?: (affectedSessionIds?: readonly string[]) => void | Promise<void>;
+  onAndroidDeviceRevoked?: (deviceId: string) => void | Promise<void>;
+  onDeletionPreviewCreated?: (
+    scope: { kind: "session"; sessionId: string } | { kind: "all" },
+  ) => void | Promise<void>;
   setAnalysisMode?: (request: {
     sessionId: string;
     connectionEpoch: number;
@@ -1855,7 +1863,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     }
   };
 
-  const revokeAndroidDevice = (deviceId: string) => {
+  const revokeAndroidDevice = async (deviceId: string) => {
     if (!options.revokeAndroidDevice)
       return errorResponse("unavailable", "Android revocation is unavailable", 503);
     try {
@@ -1869,6 +1877,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
           } catch {
             /* closed concurrently */
           }
+      try {
+        await options.onAndroidDeviceRevoked?.(deviceId);
+      } catch (error) {
+        options.onError?.(error);
+      }
       notifyDecisionWaiters();
       return json(revoked);
     } catch (error) {
@@ -3179,13 +3192,17 @@ export function createControlService(options: ControlServiceOptions = {}) {
         if (!actorId)
           return errorResponse("invalid_request", "Deletion previews require x-client-id");
         try {
-          return json(
-            ledger.createDeletionPreview(
-              actorId,
-              await request.json(),
-              authenticated.kind === "device" ? authenticated.deviceId : undefined,
-            ),
+          const preview = ledger.createDeletionPreview(
+            actorId,
+            await request.json(),
+            authenticated.kind === "device" ? authenticated.deviceId : undefined,
           );
+          try {
+            await options.onDeletionPreviewCreated?.(preview.scope);
+          } catch (error) {
+            options.onError?.(error);
+          }
+          return json(preview);
         } catch (error) {
           return requestFailure(error, "invalid_request");
         }
@@ -4015,6 +4032,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           }
           const principalKey =
             authenticated.kind === "device" ? `device:${authenticated.deviceId}` : "admin";
+          const toolContext = daemonToolContext(sessionId, undefined, authenticated);
           const warmed = await options.warmOpenAiConnection({
             sessionId,
             sdp: body.sdp,
@@ -4030,6 +4048,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
               ? { connectionEpoch: body.connectionEpoch }
               : {}),
             ...(owner ? { owner } : {}),
+            ...(toolContext &&
+            (body.connectionEpoch === undefined ||
+              toolContext.connectionEpoch === body.connectionEpoch)
+              ? { toolContext }
+              : {}),
           });
           return json(warmed, 201);
         } catch (error) {
@@ -4091,6 +4114,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
             typeof body.providerSessionId !== "string" ||
             !INSTANT_CONNECT_ID_PATTERN.test(body.providerSessionId.trim()) ||
             !surfaceResult.success ||
+            (body.audioOnly !== undefined && typeof body.audioOnly !== "boolean") ||
+            (body.videoEnabled !== undefined && typeof body.videoEnabled !== "boolean") ||
             (body.supportsAnalysisSwap !== undefined &&
               typeof body.supportsAnalysisSwap !== "boolean")
           ) {
@@ -4101,6 +4126,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
             ledger.assertSessionAuthorized(sessionId, authenticated.deviceId);
           }
           const voiceCallId = androidVoiceCallId(body.voiceCallId, authenticated);
+          const principalKey =
+            authenticated.kind === "device" ? `device:${authenticated.deviceId}` : "admin";
           let owner: Extract<SessionOwner, "desktop" | "android"> | undefined;
           try {
             owner = ledger.sessionOwner(sessionId);
@@ -4114,6 +4141,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
             ticketId: body.ticketId.trim(),
             providerSessionId: body.providerSessionId.trim(),
             surface: surfaceResult.data,
+            principalKey,
+            ...(body.audioOnly !== undefined ? { audioOnly: body.audioOnly } : {}),
+            ...(body.videoEnabled !== undefined ? { videoEnabled: body.videoEnabled } : {}),
             ...(voiceCallId ? { voiceCallId } : {}),
             ...(body.supportsAnalysisSwap !== undefined
               ? { supportsAnalysisSwap: body.supportsAnalysisSwap }
@@ -4196,8 +4226,17 @@ export function createControlService(options: ControlServiceOptions = {}) {
             await readBoundedRequestBody(request, CALL_LATENCY_BODY_MAX_BYTES),
           );
           const sample = callConnectLatencySampleSchema.parse(parsedBody);
-          if (authenticated.kind === "device" && sample.voiceSessionId) {
-            ledger.assertSessionAuthorized(sample.voiceSessionId, authenticated.deviceId);
+          if (authenticated.kind === "device") {
+            if (sample.surface === "desktop") {
+              return errorResponse(
+                "forbidden",
+                "Paired devices cannot submit desktop telemetry",
+                403,
+              );
+            }
+            if (sample.voiceSessionId) {
+              ledger.assertSessionAuthorized(sample.voiceSessionId, authenticated.deviceId);
+            }
           }
           const recorded = options.recordCallConnectLatency
             ? options.recordCallConnectLatency(sample)
@@ -4216,6 +4255,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
         }
       }
       if (url.pathname === "/v1/telemetry/call-latency" && request.method === "GET") {
+        if (authenticated.kind !== "admin") {
+          return errorResponse("forbidden", "Administrator authorization required", 403);
+        }
         const rawSurface = url.searchParams.get("surface");
         let surface: CallConnectSurface | undefined;
         if (rawSurface !== null && rawSurface.length > 0) {
