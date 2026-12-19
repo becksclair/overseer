@@ -1695,6 +1695,7 @@ export async function captureLinuxRegionSnapshot(options: {
     if (phase === "pre") {
       preBrowserOrigins.clear();
     }
+    const verifiedPostBrowsers = new Set<string>();
     for (const unverified of listed.unverifiedVisible) {
       if (!unverified.bounds || rectsOverlap(rect, unverified.bounds)) {
         return {
@@ -1741,6 +1742,20 @@ export async function captureLinuxRegionSnapshot(options: {
         if (!browserVerdict.allowed) return browserVerdict;
         if (phase === "pre") {
           preBrowserOrigins.set(win.nativeWindowId, browserVerdict.originKey);
+        } else {
+          verifiedPostBrowsers.add(win.nativeWindowId);
+        }
+      }
+    }
+    if (deniedPolicy.active && phase === "post") {
+      for (const preId of preBrowserOrigins.keys()) {
+        if (!verifiedPostBrowsers.has(preId)) {
+          return {
+            allowed: false as const,
+            reason: "origin_changed_during_capture",
+            message:
+              "An overlapping browser window moved, closed, or changed identity during region capture; discarded fail-closed.",
+          };
         }
       }
     }
@@ -1783,6 +1798,7 @@ export async function captureLinuxRegionSnapshot(options: {
     if (phase === "pre") {
       preBrowserOrigins.clear();
     }
+    const verifiedPostBrowsers = new Set<string>();
     if (listed.unverifiedVisible.length > 0) {
       return {
         allowed: false as const,
@@ -1824,6 +1840,20 @@ export async function captureLinuxRegionSnapshot(options: {
         if (!browserVerdict.allowed) return browserVerdict;
         if (phase === "pre") {
           preBrowserOrigins.set(win.nativeWindowId, browserVerdict.originKey);
+        } else {
+          verifiedPostBrowsers.add(win.nativeWindowId);
+        }
+      }
+    }
+    if (deniedPolicy.active && phase === "post") {
+      for (const preId of preBrowserOrigins.keys()) {
+        if (!verifiedPostBrowsers.has(preId)) {
+          return {
+            allowed: false as const,
+            reason: "origin_changed_during_capture",
+            message:
+              "A visible browser window closed, hid, or changed identity during region capture; discarded fail-closed.",
+          };
         }
       }
     }

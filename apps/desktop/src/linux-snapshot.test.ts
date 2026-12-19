@@ -3537,6 +3537,86 @@ describe("Linux browser URL policy (linux.browser_url.v1 + linux.window_state.v1
     });
     expect(pngCopy.every((byte) => byte === 0)).toBe(true);
   });
+
+  test("region capture fails closed and zeroes PNG when a pre-verified browser moves out of rect or closes mid-capture", async () => {
+    for (const mode of ["moved-away", "closed"] as const) {
+      const dir = await makeTempDir(`overseer-region-departed-${mode}-`);
+      let listCalls = 0;
+      const beforeWin = linuxWindow({
+        window_id: `kwin:{departed-${mode}}`,
+        pid: 740,
+        app_id: "brave-browser.desktop",
+        wm_class: "Brave-browser",
+        title: "Docs",
+        bounds: { x: 20, y: 20, width: 400, height: 300 },
+        focused: false,
+      });
+      const movedWin = {
+        ...beforeWin,
+        bounds: { x: 1200, y: 1200, width: 400, height: 300 },
+      };
+      const stub = await startSkyCuaStub(dir, (request) => {
+        if (request.type === "health") {
+          return {
+            type: "health",
+            ok: true,
+            capabilities: [LINUX_WINDOW_STATE_CAPABILITY, LINUX_BROWSER_URL_CAPABILITY],
+          };
+        }
+        if (request.type === "list_windows") {
+          listCalls += 1;
+          if (listCalls === 1) return { type: "list_windows", windows: [beforeWin] };
+          return {
+            type: "list_windows",
+            windows: mode === "moved-away" ? [movedWin] : [],
+          };
+        }
+        if (request.type === "get_app_state_for_window") {
+          return {
+            type: "get_app_state_for_window",
+            snapshot: {
+              focused_app: {
+                pid: 740,
+                app_id: "brave-browser.desktop",
+                window_handle: beforeWin.window_id,
+                window_title: "Docs",
+              },
+              browser_url: "https://docs.example.com/",
+            },
+          };
+        }
+        return { type: "unexpected" };
+      });
+
+      const pngCopy = Buffer.from(TINY_PNG);
+      const fullDesktopPng = createTestPng(1920, 1080);
+      const result = await captureLinuxRegionSnapshot({
+        excludePid: 999,
+        rect: { x: 0, y: 0, width: 300, height: 300 },
+        allowMessaging: true,
+        policy: { deniedDomains: ["bank.example"] },
+        runtime: {
+          resolveSocket: () => stub.socketPath,
+          getDisplayLayout: async () => [
+            { bounds: { x: 0, y: 0, width: 1920, height: 1080 }, scaleFactor: 1 },
+          ],
+          execCommand: async (command, args) => {
+            if (command === "grim") throw Object.assign(new Error("missing"), { code: "ENOENT" });
+            const outPath = args[args.length - 1]!;
+            await writeFile(outPath, fullDesktopPng, { mode: 0o600 });
+            return { stdout: "", stderr: "" };
+          },
+          cropPng: async () => pngCopy,
+        },
+      });
+
+      expect(result).toMatchObject({
+        status: "unavailable",
+        reason: "origin_changed_during_capture",
+      });
+      expect(pngCopy.every((byte) => byte === 0)).toBe(true);
+    }
+  });
 });
 
 describe("desktop-snapshot Linux dispatch", () => {
