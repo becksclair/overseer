@@ -1273,6 +1273,10 @@ describe("Speed 2: createContextPointerToolBinding (peek_context & search_pointe
         }),
         capture: { role: "assistant", text: "Visible captured brain turn." },
       });
+      ledger.database.run(
+        "UPDATE brain_transcript_entries SET committed_at = ? WHERE voice_session_id = ?",
+        [isoOffset(-HOUR_MS), brainOnlySession],
+      );
       const brainPtr = ledger.contextPointers.upsertPointer({
         parentSessionId: brainOnlySession,
         kind: "episode",
