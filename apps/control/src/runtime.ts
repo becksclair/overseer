@@ -5483,7 +5483,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           }
         : {}),
       phoneCallbackMatchTool: (sessionId, isCurrent) =>
-        outboundErrands?.bindPendingCallbackTool({ sessionId, isCurrent }),
+        outboundErrands?.bindPendingCallbackTool({
+          sessionId,
+          isCurrent,
+          pendingTurns: () => phoneTurnQueues.get(sessionId),
+        }),
       isPhoneCallSession: (sessionId) => isPhoneCallSessionId(sessionId),
       sessionTrustTier: (sessionId) => sessionTrustTier(sessionId),
       isPhoneCallActive: (sessionId) => {

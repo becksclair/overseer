@@ -1204,6 +1204,7 @@ function extractStructuredOutcomeFromTranscript(
   events: readonly EventEnvelope[],
   connected: boolean,
   observedAt: string,
+  previousTerms: PhoneErrandRecord["acceptedTerms"],
 ): { outcome: OutboundCallOutcome; extraction: PhoneOutcomeExtraction } {
   const extraction = extractSpeakerAttributedOutcome(events, connected, {
     errandId: active.errandId,
@@ -1218,6 +1219,7 @@ function extractStructuredOutcomeFromTranscript(
     lastEscalationQuestion: active.lastEscalation?.question,
     callbackDeadlineAt: active.policy?.callbackDeadlineAt,
     phoneSessionId: active.phoneSessionId,
+    previousTerms,
     observedAt,
   });
   return {
@@ -1559,6 +1561,30 @@ function corroboratedCallbacks<T extends { evaluation: CallbackCorroborationEval
 ): T[] {
   const exact = entries.filter(({ evaluation }) => evaluation.hasExactRef);
   return exact.length ? exact : entries.filter(({ evaluation }) => evaluation.corroborated);
+}
+
+function callbackAnswers(
+  matchedErrand: PhoneErrandRecord,
+  events: readonly EventEnvelope[],
+  phoneSessionId: string,
+  nowIso: string,
+) {
+  const extraction = extractSpeakerAttributedOutcome(events, true, {
+    errandId: matchedErrand.errandId,
+    venueName: matchedErrand.venueName,
+    phoneNumber: matchedErrand.normalizedPhone,
+    goal: matchedErrand.goal,
+    orderOrDetails: matchedErrand.brief?.orderOrDetails,
+    theUsual: matchedErrand.brief?.theUsual,
+    preferredTime: matchedErrand.brief?.preferredTime,
+    openingHours: matchedErrand.brief?.openingHours,
+    callbackDeadlineAt: matchedErrand.policy?.callbackDeadlineAt,
+    phoneSessionId,
+    isCallback: true,
+    previousTerms: matchedErrand.acceptedTerms,
+    observedAt: nowIso,
+  });
+  return { extraction, mergedTerms: mergeAcceptedTerms(matchedErrand.acceptedTerms, extraction) };
 }
 
 function callerTurns(events: readonly EventEnvelope[]): string[] {
@@ -2199,6 +2225,7 @@ export class OutboundErrandOrchestrator {
    */
   bindPendingCallbackTool(input: {
     sessionId: string;
+    pendingTurns?: () => Promise<unknown> | undefined;
     isCurrent: () => boolean;
   }): OperatorToolBinding | undefined {
     const state = this.#inboundCallbacksBySessionId.get(input.sessionId);
@@ -2227,6 +2254,14 @@ export class OutboundErrandOrchestrator {
         if (name !== matchPendingCallbackToolName) return invalid;
         const parsed = matchPendingCallbackArgsSchema.safeParse(rawArgs);
         if (!parsed.success) return invalid;
+        const pending = input.pendingTurns?.();
+        if (pending) await pending;
+        if (
+          !current() ||
+          pending !== input.pendingTurns?.() ||
+          this.#inboundCallbacksBySessionId.get(input.sessionId) !== state
+        )
+          return stale;
 
         const nowIso = this.#now().toISOString();
         const candidates = this.#store.findPendingCallbackCandidates(
@@ -2289,6 +2324,17 @@ export class OutboundErrandOrchestrator {
 
         const matched = corroborated[0]!.errand;
         state.suggestedErrandId = matched.errandId;
+        const events = this.#options.readSessionEvents?.(input.sessionId) ?? [];
+        const spoken = callerMatches(pool, callerTurns(events).join(" "));
+        let cue = "Ask the caller for their update without volunteering any private details.";
+        if (spoken.length === 1 && spoken[0]!.errand.errandId === matched.errandId) {
+          const { extraction } = callbackAnswers(matched, events, input.sessionId, nowIso);
+          const missing = extraction.missingAnswers;
+          if (missing.length)
+            cue = `Ask only for the ${missing.join(" and ")}. Confirm the answer without disclosing any private details.`;
+          else if (extraction.classification === "confirmed")
+            cue = "Confirm the caller's update and end the call without making any new commitment.";
+        }
 
         // STRICT SERVER-SIDE PRIVACY BOUNDARY:
         // NEVER return budgets (`maxBudgetEur`, `maxFeeEur`), `approvedSubstitutions`, full `goal`,
@@ -2301,8 +2347,7 @@ export class OutboundErrandOrchestrator {
             matched: true,
             matchStatus: "corroborated",
             safeMatterTopic: "Pending venue callback update",
-            safePendingQuestion:
-              "Collect the caller's final update (price, ready time, date, availability, or reference), confirm it back naturally, and do not disclose private budgets, substitutions, addresses, or personal details.",
+            safePendingQuestion: cue,
           },
         } as const;
       },
@@ -4081,6 +4126,7 @@ export class OutboundErrandOrchestrator {
         events,
         connected,
         nowIso,
+        this.#store.getErrand(active.errandId)?.acceptedTerms,
       );
       const scrubOpts = {
         extraSecrets: this.#options.extraSecrets,
@@ -4489,20 +4535,12 @@ export class OutboundErrandOrchestrator {
         // Unrelated, weakly corroborated, or ambiguous caller: leave ALL open errands untouched!
         return undefined;
       }
-
-      const extraction = extractSpeakerAttributedOutcome(events, true, {
-        errandId: matchedErrand.errandId,
-        venueName: matchedErrand.venueName,
-        phoneNumber: matchedErrand.normalizedPhone,
-        goal: matchedErrand.goal,
-        orderOrDetails: matchedErrand.brief?.orderOrDetails,
-        theUsual: matchedErrand.brief?.theUsual,
-        preferredTime: matchedErrand.brief?.preferredTime,
-        openingHours: matchedErrand.brief?.openingHours,
-        callbackDeadlineAt: matchedErrand.policy?.callbackDeadlineAt,
-        phoneSessionId: input.phoneSessionId,
-        observedAt: nowIso,
-      });
+      const { extraction, mergedTerms } = callbackAnswers(
+        matchedErrand,
+        events,
+        input.phoneSessionId,
+        nowIso,
+      );
 
       const rawOutcome = buildOutcomeFromExtraction(
         {
@@ -4511,7 +4549,14 @@ export class OutboundErrandOrchestrator {
           phoneNumber: matchedErrand.normalizedPhone,
           goal: matchedErrand.goal,
         },
-        extraction,
+        {
+          ...extraction,
+          confirmationReference: mergedTerms.confirmationReference,
+          price: mergedTerms.price,
+          etaOrTime: mergedTerms.etaOrTime,
+          date: mergedTerms.date,
+          acceptedTermsSummary: mergedTerms.summary,
+        },
       );
 
       const scrubOpts = {
@@ -4557,7 +4602,6 @@ export class OutboundErrandOrchestrator {
           : { learnedMemory: undefined }),
       };
 
-      const mergedTerms = mergeAcceptedTerms(matchedErrand.acceptedTerms, extraction);
       const normalizedCaller = normalizeE164PhoneNumber(effectiveCaller);
       const updatedAltPhones =
         normalizedCaller &&
@@ -4601,7 +4645,9 @@ export class OutboundErrandOrchestrator {
                 ? (outcome.callbackWindowText ?? matchedErrand.callbackWindowText)
                 : null,
             commitmentLocked:
-              extraction.classification === "confirmed" || extraction.classification === "partial",
+              matchedErrand.commitmentLocked ||
+              extraction.classification === "confirmed" ||
+              extraction.classification === "partial",
             completedAt: isResolved ? nowIso : null,
             updatedAt: nowIso,
           })!
@@ -4666,9 +4712,10 @@ export class OutboundErrandOrchestrator {
       });
       if (!inboxRes.complete) allEffectsComplete = false;
 
-      // Notify Bex in owner chat EXACTLY ONCE.
+      // Incomplete callbacks update the tracked item and private inbox, not
+      // the owner chat. Send one resolution when the remaining answers arrive.
       let ownerChatPosted = false;
-      if (this.#options.deliverOwnerChat) {
+      if (this.#options.deliverOwnerChat && extraction.classification !== "pending_callback") {
         const chatKey = `owner_chat_notify:${effectSuffix}`;
         const chatText = formatOwnerSummaryMessage(outcome, { isCallback: true });
         const claim = this.#store.claimEffect(

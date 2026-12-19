@@ -145,13 +145,31 @@ class StubOperator implements OperatorContract {
     return undefined;
   }
 
-  async events(): Promise<AsyncIterable<OperatorEvent>> {
-    return (async function* () {})();
+  async events(signal?: AbortSignal): Promise<AsyncIterable<OperatorEvent>> {
+    const { promise, resolve } = Promise.withResolvers<OperatorEvent | undefined>();
+    signal?.addEventListener("abort", () => resolve(undefined), { once: true });
+    this.manager.finish = () =>
+      resolve({ kind: "completed", threadId: this.target.threadId, eventId: crypto.randomUUID() });
+    return (async function* () {
+      const event = await promise;
+      if (event) {
+        yield {
+          kind: "assistant-text" as const,
+          threadId: event.threadId,
+          eventId: crypto.randomUUID(),
+          messageID: "result",
+          text: "Callback lookup complete.",
+          finalized: true,
+        };
+        yield event;
+      }
+    })();
   }
 }
 
 class StubOperatorManager implements OperatorManagerContract {
   tools?: OperatorToolBinding;
+  finish?: () => void;
   async create(
     voiceSessionId: string,
     threadGeneration: number,
@@ -548,6 +566,90 @@ describe("Callback recovery through the control runtime", () => {
     // =========================================================================
     // PHASE 3: Inbound callback routed through restarted Runtime #2's REAL path
     // =========================================================================
+    const store = stack2.ledger.phoneErrands;
+    const finishCallback = async (sessionId: string) => {
+      stack2.operators.finish!();
+      await until(
+        () =>
+          stack2.ledger.replay(sessionId, 0).events.some((event) => event.type === "TaskCompleted"),
+        "operator completed",
+      );
+      expect(
+        await stack2.runtime.invokePhoneCallTool({
+          sessionId,
+          name: "end_phone_call",
+          arguments: { reason: "Caller finished" },
+        }),
+      ).toMatchObject({ ok: true, ended: true });
+      await until(
+        () => store.getAttemptByPhoneSession(sessionId)?.wrapupCompleted === true,
+        "callback wrap-up " + sessionId,
+      );
+    };
+    const checkOpen = () => {
+      const current = store.getErrand(dialed.errandId)!;
+      expect(current.state).toBe("awaiting_venue_callback");
+      expect(current.completedAt).toBeFalsy();
+      expect(current.nowFollowupId).toBe(dialed.errandId);
+      const lines = readFileSync(nowMdPath, "utf8")
+        .split("\n")
+        .filter((line) => line.includes(`[id:${dialed.errandId}]`));
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain("- [ ]");
+      expect(readOwnerChatNotifications(stack2.ledger, ownerSessionId)).toHaveLength(1);
+      expect(stack2.phoneControl.placeCalls).toHaveLength(0);
+      return current;
+    };
+    const operatorTools = async (sessionId: string, providerSessionId: string) => {
+      const previous = stack2.operators.tools;
+      await stack2.runtime.handleOpenAiFunctionCall({
+        voiceSessionId: sessionId,
+        providerSessionId,
+        providerCallId: "callback-lookup-" + sessionId,
+        name: "delegate_to_operator",
+        instruction: "Check whether this caller has a pending callback.",
+      });
+      await until(
+        () => !!stack2.operators.tools && stack2.operators.tools !== previous,
+        "inbound operator tools",
+      );
+      return stack2.operators.tools!;
+    };
+    const identify = async (sessionId: string) => {
+      const call = await openAttachedSession(stack2.runtime, sessionId, {
+        sessionChannel: "phone_call",
+        callerNumber: REPAIR_SHOP_NUMBER,
+        callDirection: "inbound",
+        openRealtimeCall: true,
+      });
+      await stack2.runtime.recordPhoneTurn({
+        voiceSessionId: sessionId,
+        providerSessionId: call.providerSessionId,
+        role: "user",
+        text: "Hola, llamo de Taller Ciclos Norte por la bicicleta y los frenos. Referencia BK-7741.",
+        startMs: 1000,
+      });
+      const matcher = await operatorTools(sessionId, call.providerSessionId);
+      const match = await matcher.invoke(
+        matchPendingCallbackToolName,
+        { reference: "BK-7741" },
+        { toolCallId: "match-" + sessionId },
+      );
+      expect(match).toMatchObject({ data: { matched: true } });
+      const cue = (match as { data: { safePendingQuestion: string } }).data.safePendingQuestion;
+      expect(cue).not.toMatch(/BK-7741|Taller|Rebecca|Bex|Privada|85|ceramic|18:00/iu);
+      return { call, cue };
+    };
+    const first = await identify("phone-identification-only");
+    await finishCallback("phone-identification-only");
+    const unanswered = checkOpen();
+    expect(unanswered.acceptedTerms?.etaOrTime).toBeUndefined();
+    expect(unanswered.pendingQuestion).toContain("price");
+    expect(unanswered.pendingQuestion).toContain("pickup time");
+    expect(first.cue).toContain("price");
+    expect(first.cue).toContain("pickup time");
+    first.call.socket.close();
+
     const inCall = await openAttachedSession(stack2.runtime, "phone-prod-in-cb-1", {
       sessionChannel: "phone_call",
       callerNumber: REPAIR_SHOP_NUMBER,
@@ -573,15 +675,7 @@ describe("Callback recovery through the control runtime", () => {
     }
 
     // Exercise REAL bound operator tools (`match_pending_callback` + wrapped `pa_calendar_create_event`)!
-    await stack2.runtime.handleOpenAiFunctionCall({
-      voiceSessionId: "phone-prod-in-cb-1",
-      providerSessionId: inCall.providerSessionId,
-      providerCallId: "callback-lookup",
-      name: "delegate_to_operator",
-      instruction: "Check whether this caller has a pending callback.",
-    });
-    await until(() => !!stack2.operators.tools, "inbound operator tools");
-    const boundTools = stack2.operators.tools!;
+    const boundTools = await operatorTools("phone-prod-in-cb-1", inCall.providerSessionId);
 
     // 3a. Spoofed / weak clues fail closed with ZERO leakage!
     const weakShopOnly = await boundTools.invoke(
@@ -660,17 +754,26 @@ describe("Callback recovery through the control runtime", () => {
       voiceSessionId: "phone-prod-in-cb-1",
       providerSessionId: inCall.providerSessionId,
       role: "user",
-      text: "Hola, llamo de Taller Ciclos Norte por la bicicleta y los frenos. Al final con IVA son 52,50 euros y estará lista mañana a las 18:00. Referencia TK-402.",
+      text: "Hola, llamo de Taller Ciclos Norte por la bicicleta y los frenos. Estará lista mañana a las 18:00. Referencia TK-402.",
       startMs: 3_000,
     });
     stack2.runtime.recordVoiceTurn({
       voiceSessionId: "phone-prod-in-cb-1",
       providerSessionId: inCall.providerSessionId,
       role: "assistant",
-      text: "Perfecto, confirmo 52,50 euros, lista mañana a las 18:00, referencia TK-402. ¡Gracias!",
+      text: "Perfecto, confirmo lista mañana a las 18:00, referencia TK-402. ¡Gracias!",
       startMs: 4_000,
     });
     await expectDenied(appointment, "ready-time-is-not-an-appointment");
+    const remaining = await boundTools.invoke(
+      matchPendingCallbackToolName,
+      { venueName: "Taller Ciclos Norte", topic: "bicicleta frenos" },
+      { toolCallId: "missing-after-pickup" },
+    );
+    expect(remaining).toMatchObject({
+      data: { safePendingQuestion: expect.stringContaining("only for the price") },
+    });
+    expect(JSON.stringify(remaining)).not.toContain("18:00");
     stack2.runtime.recordVoiceTurn({
       voiceSessionId: "phone-prod-in-cb-1",
       providerSessionId: inCall.providerSessionId,
@@ -703,12 +806,28 @@ describe("Callback recovery through the control runtime", () => {
 
     expect(postedAppointment).toEqual(appointment);
 
-    const endInRes = await stack2.runtime.invokePhoneCallTool({
-      sessionId: "phone-prod-in-cb-1",
-      name: "end_phone_call",
-      arguments: { reason: "Callback confirmed" },
+    await finishCallback("phone-prod-in-cb-1");
+    const partial = checkOpen();
+    expect(partial.acceptedTerms?.price).toBeUndefined();
+    expect(
+      store.getEffect(`hindsight_retain:callback:${dialed.errandId}:phone-prod-in-cb-1`),
+    ).toBeUndefined();
+    expect(partial.acceptedTerms?.etaOrTime).toContain("18:00");
+    expect(partial.pendingQuestion).toContain("price");
+    expect(partial.pendingQuestion).not.toContain("pickup time");
+    inCall.socket.close();
+
+    const final = await identify("phone-price-only");
+    expect(final.cue).toContain("price");
+    expect(final.cue).not.toMatch(/pickup|ready time|reference|availability/iu);
+    await stack2.runtime.recordPhoneTurn({
+      voiceSessionId: "phone-price-only",
+      providerSessionId: final.call.providerSessionId,
+      role: "user",
+      text: "El precio final con IVA son 52,50 euros.",
+      startMs: 2000,
     });
-    expect(endInRes).toMatchObject({ ok: true, ended: true });
+    await finishCallback("phone-price-only");
 
     await until(
       () => stack2.ledger.phoneErrands.getErrand(dialed.errandId)?.state === "confirmed",
@@ -727,19 +846,20 @@ describe("Callback recovery through the control runtime", () => {
     );
     const nowSnapshotAfterCallback = readFileSync(nowMdPath, "utf8");
 
-    // 3e. Replay `handleInboundCallEnded` TWICE -> assert ZERO duplicates everywhere!
-    expect(
-      await stack2.runtime.outboundErrands.handleInboundCallEnded({
-        phoneSessionId: "phone-prod-in-cb-1",
-        callerNumber: REPAIR_SHOP_NUMBER,
-      }),
-    ).toBeUndefined();
-    expect(
-      await stack2.runtime.outboundErrands.handleInboundCallEnded({
-        phoneSessionId: "phone-prod-in-cb-1",
-        callerNumber: REPAIR_SHOP_NUMBER,
-      }),
-    ).toBeUndefined();
+    // Replaying either partial leg or the final result cannot reopen or notify twice.
+    for (const phoneSessionId of [
+      "phone-identification-only",
+      "phone-prod-in-cb-1",
+      "phone-price-only",
+      "phone-price-only",
+    ]) {
+      expect(
+        await stack2.runtime.outboundErrands.handleInboundCallEnded({
+          phoneSessionId,
+          callerNumber: REPAIR_SHOP_NUMBER,
+        }),
+      ).toBeUndefined();
+    }
 
     // Final assertions across SQLite `phone_errands`, disk `Now.md`, and real SQLite `session_events`!
     const finalErrand = stack2.ledger.phoneErrands.getErrand(dialed.errandId)!;
@@ -748,7 +868,12 @@ describe("Callback recovery through the control runtime", () => {
     expect(finalErrand.acceptedTerms?.confirmationReference).toBe("TK-402");
     expect(finalErrand.calendarEventId).toBe("gcal-prod-1");
 
+    expect(finalErrand.acceptedTerms?.etaOrTime).toContain("18:00");
+    expect(finalErrand.pendingQuestion).toBeFalsy();
+    expect(stack2.phoneControl.placeCalls).toHaveLength(0);
+    expect(calendarPostCount).toBe(1);
     const finalNowMd = readFileSync(nowMdPath, "utf8");
+    expect(finalNowMd.split(`[id:${dialed.errandId}]`)).toHaveLength(2);
     expect(finalNowMd).toBe(nowSnapshotAfterCallback);
     expect(finalNowMd).toContain("- [x] [2026-12-19 10:05]");
     expect(finalNowMd).toContain("52,50 euros");
@@ -772,5 +897,6 @@ describe("Callback recovery through the control runtime", () => {
     expect(callbackNotifications).toHaveLength(1);
     expect(callbackNotifications[0]!.text).toContain("52,50 euros");
     expect(callbackNotifications[0]!.text).toContain("TK-402");
+    expect(callbackNotifications[0]!.text).toContain("18:00");
   });
 });

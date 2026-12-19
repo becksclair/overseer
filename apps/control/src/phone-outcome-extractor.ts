@@ -21,6 +21,9 @@ export type PhoneOutcomeExtractionContext = Readonly<{
   venueName: string;
   phoneNumber: string;
   goal: string;
+  /** Previously accepted answers from this same errand, never from model tool arguments. */
+  previousTerms?: PhoneErrandAcceptedTerms | null;
+  isCallback?: boolean;
   orderOrDetails?: string;
   theUsual?: string;
   preferredTime?: string;
@@ -36,6 +39,7 @@ export type PhoneOutcomeExtraction = Readonly<{
   classification: PhoneErrandOutcomeClassification;
   errandState: PhoneErrandState;
   facts: readonly SpeakerAttributedFact[];
+  missingAnswers: readonly string[];
   acceptedTerms: PhoneErrandAcceptedTerms;
   confirmationReference?: string;
   etaOrTime?: string;
@@ -59,6 +63,37 @@ export type PhoneOutcomeExtraction = Readonly<{
   isVoicemail: boolean;
   hasVenueEvidence: boolean;
 }>;
+
+// Derive the checklist from the durable owner goal, not the latest caller's
+// description. Only these fixed labels may cross the public callback boundary.
+const answerLabels = {
+  price: "price",
+  etaOrTime: "pickup time",
+  confirmationReference: "reference number",
+  partNumber: "part number",
+} as const;
+type AnswerKey = keyof typeof answerLabels;
+
+function requestedAnswers(goal: string): AnswerKey[] {
+  const fields: AnswerKey[] = [];
+  if (/\b(?:price|cost|quote|how much|precio|presupuesto|cu[aá]nto cuesta)\b/iu.test(goal))
+    fields.push("price");
+  if (
+    /\b(?:(?:pick[ -]?up|ready|collection)\s+time|when [^?!;.]*(?:ready|pick [^?!;.]*up|collect)|hora de (?:recogida|retiro)|cu[aá]ndo [^?!;.]*(?:list[ao]|recoger))\b/iu.test(
+      goal,
+    )
+  )
+    fields.push("etaOrTime");
+  if (
+    /\b(?:reference(?: number)?|ticket number|confirmation (?:code|number)|(?:n[uú]mero de )?referencia|c[oó]digo de confirmaci[oó]n)\b(?!\s*[:#]?\s*[a-z-]*\d)/iu.test(
+      goal,
+    )
+  )
+    fields.push("confirmationReference");
+  if (/\b(?:part number|n[uú]mero de pieza)\b(?!\s*[:#]?\s*[a-z-]*\d)/iu.test(goal))
+    fields.push("partNumber");
+  return fields;
+}
 
 const DEFAULT_CALLBACK_WINDOW_MS = 4 * 60 * 60 * 1000;
 
@@ -239,8 +274,19 @@ function extractFactsFromTurn(
   pushAll("confirmation_ref", extractMatches(CONFIRMATION_REF_RE, turn.text, 1));
   pushAll("part_number", extractMatches(PART_NUMBER_RE, turn.text, 1));
   pushAll("price", extractMatches(PRICE_RE, turn.text, 0));
-  pushAll("eta_or_time", extractMatches(ETA_TIME_RE, turn.text, 0));
-  pushAll("date", extractMatches(DATE_RE, turn.text, 0));
+  // "We'll call you back in two hours" is a watchdog deadline, not pickup.
+  const schedule = turn.text
+    .split(/(?<=[.!?;])\s+|,\s+(?=(?:we|te|le)\b)/iu)
+    .filter(
+      (sentence) =>
+        !CALLBACK_PROMISE_RE.test(sentence) &&
+        !/\b(?:open|opens|close|closes|abrimos|cerramos|horario|opening hours|closing time)\b/iu.test(
+          sentence,
+        ),
+    )
+    .join(" ");
+  pushAll("eta_or_time", extractMatches(ETA_TIME_RE, schedule, 0));
+  pushAll("date", extractMatches(DATE_RE, schedule, 0));
   pushAll("terms", extractMatches(TERMS_RE, turn.text, 0));
   pushAll("address", extractMatches(ADDRESS_RE, turn.text, 0));
   pushAll("substitution", extractMatches(SUBSTITUTION_RE, turn.text, 0));
@@ -326,11 +372,14 @@ export function extractSpeakerAttributedOutcome(
   const sessionTag = context.phoneSessionId ?? context.errandId;
   const turns = extractTranscriptTurns(events, observedAt);
 
+  const requested = requestedAnswers(context.goal);
+  const knownCodes = new Set(context.goal.toLowerCase().split(/[^a-z0-9-]+/u));
   const facts: SpeakerAttributedFact[] = [];
   const lastAcceptedValueByField = new Map<SpeakerAttributedFactField, string>();
   let pendingAssistantReadbackIndices: number[] = [];
 
   let isVoicemail = false;
+  let mentionedTicket = false;
   let lastVenueConfirmationTurn = -1;
   let lastVenueDeclineTurn = -1;
   let lastVenueCallbackTurn = -1;
@@ -409,6 +458,7 @@ export function extractSpeakerAttributedOutcome(
     }
     pendingAssistantReadbackIndices = [];
 
+    if (rawFacts.some((f) => f.field === "confirmation_ref")) mentionedTicket = true;
     const bareQuestion = isBareQuestion(turn.text);
     const hasCallbackPromise = CALLBACK_PROMISE_RE.test(turn.text);
     const hasPartialCaveat = PARTIAL_CAVEAT_RE.test(turn.text);
@@ -430,6 +480,15 @@ export function extractSpeakerAttributedOutcome(
       );
     if (allowVenueFacts) {
       for (const item of rawFacts) {
+        // A caller repeating the owner's ticket identifies the job; it is not
+        // a new confirmation code and must not replace one given earlier.
+        if (item.field === "confirmation_ref" && knownCodes.has(item.value.toLowerCase())) continue;
+        if (
+          requested.length &&
+          (bareQuestion || hasHoldOrCheck) &&
+          ["price", "eta_or_time", "date", "confirmation_ref", "part_number"].includes(item.field)
+        )
+          continue;
         const prevNorm = lastAcceptedValueByField.get(item.field);
         const nextNorm = normalizeFactValue(item.value);
         const supersedes = prevNorm !== undefined && prevNorm !== nextNorm;
@@ -465,13 +524,7 @@ export function extractSpeakerAttributedOutcome(
       lastVenuePartialTurn = turn.turnIndex;
       latestPartialText = turn.text;
     }
-    if (
-      hasExplicitConfirmation ||
-      (!bareQuestion &&
-        !hasDecline &&
-        !hasCallbackPromise &&
-        rawFacts.some((f) => f.field === "confirmation_ref"))
-    ) {
+    if (hasExplicitConfirmation) {
       lastVenueConfirmationTurn = turn.turnIndex;
     }
   }
@@ -502,11 +555,21 @@ export function extractSpeakerAttributedOutcome(
     (f) => f.field !== "callback_promise" && f.field !== "decline_reason",
   ).length;
 
+  const answers = {
+    price: priceFact?.value,
+    etaOrTime: etaFact?.value,
+    confirmationReference: confirmationRefFact?.value,
+    partNumber: partNumberFact?.value,
+  };
+  const missing = requested
+    .filter((key) => !answers[key] && !context.previousTerms?.[key])
+    .map((key) => answerLabels[key]);
+  const suppliedAnswer = requested.some((key) => answers[key]);
   const lastPositiveVenueTurn = Math.max(lastVenueConfirmationTurn, venueAffirmedReadbackTurn);
   const hasVenueConfirmation =
     lastPositiveVenueTurn >= 0 ||
     (confirmationRefFact !== undefined &&
-      confirmationRefFact.acceptedByVenue &&
+      requested.includes("confirmationReference") &&
       lastVenueDeclineTurn < confirmationRefFact.turnIndex &&
       lastVenueCallbackTurn < confirmationRefFact.turnIndex) ||
     // A venue callback / update turn delivering concrete price + time/ready details without
@@ -545,15 +608,27 @@ export function extractSpeakerAttributedOutcome(
         return "declined";
       }
       if (
+        missing.length &&
+        (context.isCallback || suppliedAnswer || hasVenueConfirmation || mentionedTicket)
+      ) {
+        return "pending_callback";
+      }
+      if (
         lastVenuePartialTurn >= 0 &&
         (hasVenueConfirmation || venueConcreteTermsCount > 0) &&
         lastPositiveVenueTurn <= lastVenuePartialTurn
       ) {
         return "partial";
       }
-      if (hasVenueConfirmation) {
+      // Answering an information request is not authority to infer an order.
+      const informationOnly =
+        !/\b(?:order|book|reserve|purchase|buy|place|encarga|reserva|compra|pide)\b/iu.test(
+          context.goal,
+        );
+      if (hasVenueConfirmation || (suppliedAnswer && !missing.length && informationOnly)) {
         return "confirmed";
       }
+      if (context.isCallback) return "pending_callback";
       return "uncertain";
     })();
 
@@ -579,8 +654,8 @@ export function extractSpeakerAttributedOutcome(
   })();
 
   const callbackTiming =
-    classification === "pending_callback" && latestCallbackText
-      ? parseCallbackDeadline(latestCallbackText, observedAt, context.callbackDeadlineAt)
+    classification === "pending_callback"
+      ? parseCallbackDeadline(latestCallbackText ?? "", observedAt, context.callbackDeadlineAt)
       : {};
 
   // Rule 4: Concise natural readback summary built strictly from venue-accepted facts.
@@ -597,9 +672,11 @@ export function extractSpeakerAttributedOutcome(
 
   let openQuestion: string | undefined;
   if (classification === "pending_callback") {
-    openQuestion = callbackTiming.windowText
-      ? `Awaiting callback from ${context.venueName} (${callbackTiming.windowText})`
-      : `Awaiting callback from ${context.venueName} regarding: ${context.goal}`;
+    openQuestion = missing.length
+      ? `Awaiting ${missing.join(" and ")} from ${context.venueName}`
+      : callbackTiming.windowText
+        ? `Awaiting callback from ${context.venueName} (${callbackTiming.windowText})`
+        : `Awaiting callback from ${context.venueName} regarding: ${context.goal}`;
   } else if (classification === "escalated") {
     openQuestion = context.lastEscalationQuestion ?? "Owner decision needed to complete errand";
   } else if (classification === "partial") {
@@ -624,6 +701,7 @@ export function extractSpeakerAttributedOutcome(
       callbackTiming.windowText
         ? `awaiting venue callback (${callbackTiming.windowText})`
         : "awaiting venue callback",
+      missing.length ? `still needed: ${missing.join(" and ")}` : undefined,
       acceptedTermsSummary,
     ]
       .filter(Boolean)
@@ -739,6 +817,7 @@ export function extractSpeakerAttributedOutcome(
   return {
     classification,
     errandState,
+    missingAnswers: missing,
     facts,
     acceptedTerms,
     ...(confirmationRefFact ? { confirmationReference: confirmationRefFact.value } : {}),

@@ -49,6 +49,68 @@ const baseContext: PhoneOutcomeExtractionContext = {
 };
 
 describe("extractSpeakerAttributedOutcome", () => {
+  test("ticket identity and a callback window do not answer a price and pickup question", () => {
+    for (const text of [
+      "This is North Bike Shop. Ticket BK-7741.",
+      "Hola, llamo de Taller Ciclos Norte por la bicicleta y los frenos. Referencia BK-7741.",
+      "This is North Bike Shop calling about bike brake pads. It will be ready at 18:00.",
+      "El total es de 52 euros, confirmado.",
+      "We're calling about ticket BK-7741. We'll call back at 18:00.",
+    ]) {
+      const result = extractSpeakerAttributedOutcome(
+        [turn("UserTurnFinal", text)],
+        true,
+        baseContext,
+      );
+      expect(result.classification).toBe("pending_callback");
+      expect(result.errandState).toBe("awaiting_venue_callback");
+      expect(result.learnedMemory).toBeUndefined();
+      expect(result.openQuestion).toContain(text.includes("52 euros") ? "pickup time" : "price");
+      if (text.includes("call back")) expect(result.etaOrTime).toBeUndefined();
+    }
+    const ref = extractSpeakerAttributedOutcome(
+      [turn("UserTurnFinal", "Your reference is BK-7741.")],
+      true,
+      { ...baseContext, goal: "Get the repair reference number" },
+    );
+    expect(ref.classification).toBe("confirmed");
+    expect(ref.confirmationReference).toBe("BK-7741");
+  });
+
+  test("a return ticket, an opening hour and a proposed price are not answers", () => {
+    const context = {
+      ...baseContext,
+      goal: "Consultar precio y hora de recogida (ticket BK-7741)",
+      isCallback: true,
+    };
+    const first = extractSpeakerAttributedOutcome(
+      [
+        turn("UserTurnFinal", "Referencia BK-7741. Abrimos a las 09:00."),
+        turn("AssistantTurnFinal", "¿Serán 45 euros?"),
+        turn("UserTurnFinal", "Un segundo, lo reviso."),
+      ],
+      true,
+      context,
+    );
+    expect(first.classification).toBe("pending_callback");
+    expect(first.acceptedTerms.etaOrTime).toBeUndefined();
+    expect(first.acceptedTerms.price).toBeUndefined();
+    expect(first.learnedMemory).toBeUndefined();
+    const quote = extractSpeakerAttributedOutcome(
+      [turn("UserTurnFinal", "Son 52 euros con IVA.")],
+      true,
+      context,
+    );
+    expect(quote.openQuestion).toContain("pickup time");
+    const pickup = extractSpeakerAttributedOutcome(
+      [turn("UserTurnFinal", "Puede recogerla a las 17:30.")],
+      true,
+      { ...context, previousTerms: quote.acceptedTerms },
+    );
+    expect(pickup.classification).toBe("confirmed");
+    expect(mergeAcceptedTerms(quote.acceptedTerms, pickup).price).toBe("52 euros");
+  });
+
   test("Rule 1: assistant-only questions or claims NEVER confirm or populate accepted terms", () => {
     const cases: EventEnvelope[][] = [
       [turn("AssistantTurnFinal", "¿Serían 45 euros y estaría listo a las 19:00?")],
@@ -231,7 +293,8 @@ describe("extractSpeakerAttributedOutcome", () => {
       ),
     ];
     const outcome = extractSpeakerAttributedOutcome(events, true, baseContext);
-    expect(outcome.classification).toBe("confirmed");
+    expect(outcome.classification).toBe("pending_callback");
+    expect(outcome.openQuestion).toContain("pickup time");
     expect(outcome.price).toBe("58,50 €");
     expect(outcome.confirmationReference).toBe("REF-222");
     expect(outcome.acceptedTermsSummary).not.toContain("45");
@@ -243,7 +306,8 @@ describe("extractSpeakerAttributedOutcome", () => {
       turn("UserTurnFinal", "Son 45 euros... perdón, con IVA son 52,50 euros, todo confirmado."),
     ];
     const outcome = extractSpeakerAttributedOutcome(events, true, baseContext);
-    expect(outcome.classification).toBe("confirmed");
+    expect(outcome.classification).toBe("pending_callback");
+    expect(outcome.openQuestion).toContain("pickup time");
     expect(outcome.price).toBe("52,50 euros");
     const prices = outcome.facts.filter((f) => f.field === "price");
     expect(prices).toHaveLength(2);
