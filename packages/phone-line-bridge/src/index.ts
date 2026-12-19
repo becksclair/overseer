@@ -87,9 +87,14 @@ export {
 
 export {
   createHttpOverseerSignalingClient,
+  DEFAULT_BRIDGE_HEALTH_TIMEOUT_MS,
+  DEFAULT_DUPLEX_STALL_THRESHOLD_MS,
+  DEFAULT_SILENCE_HOLD_MS,
+  DEFAULT_SPEECH_RMS_THRESHOLD,
   PhoneLineBridge,
   type ActiveBridgedCall,
   type HttpOverseerSignalingOptions,
+  type MediaGateSnapshot,
   type OverseerCallCreateRequest,
   type OverseerCallEndRequest,
   type OverseerCallSignalingClient,

@@ -1,0 +1,184 @@
+package com.heliasar.overseer;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
+
+import org.json.JSONObject;
+import org.junit.Test;
+
+public final class PhoneLineWebRtcPrewarmTest {
+    @Test
+    public void prewarmStartsOnRingingEnforcesStrictActiveMediaGateAndOpensImmediatelyOnActive() {
+        var gate = new PhoneLineNativeWebRtcSession.MediaGate();
+
+        // Initially IDLE: strict closed gate and recordCalls == false.
+        assertEquals(PhoneLineNativeWebRtcSession.MediaGate.Phase.IDLE, gate.phase());
+        assertFalse(gate.recordCalls());
+        assertTrue(gate.isTxMuted());
+        assertTrue(gate.isRxMuted());
+        assertFalse(gate.isMediaGateOpen());
+        assertFalse(gate.telephonyAudioOpened());
+        assertFalse(gate.allowCaptureToModel());
+        assertFalse(gate.allowPlaybackToTelephony());
+
+        // RINGING -> begin signaling-only prewarm.
+        assertTrue(gate.beginPrewarm(10_000L));
+        assertEquals(PhoneLineNativeWebRtcSession.MediaGate.Phase.PREWARMING_SIGNALING, gate.phase());
+        assertTrue(gate.isTxMuted());
+        assertTrue(gate.isRxMuted());
+        assertFalse(gate.isMediaGateOpen());
+        assertFalse("Telephony audio must NOT open before ACTIVE", gate.markTelephonyAudioOpened());
+
+        // 100% of TX (capture -> model) and RX (model -> telephony) frames dropped while prewarming.
+        for (int i = 0; i < 5; i++) {
+            assertFalse(gate.allowCaptureToModel());
+            assertFalse(gate.allowPlaybackToTelephony());
+        }
+        assertEquals(5L, gate.droppedPreActiveCaptureFrames());
+        assertEquals(5L, gate.droppedPreActivePlaybackFrames());
+        assertEquals(0L, gate.forwardedCaptureFrames());
+        assertEquals(0L, gate.forwardedPlaybackFrames());
+
+        // SDP/ICE ready during RINGING -> still strictly muted until ACTIVE!
+        assertTrue(gate.markSignalingReady(10_240L));
+        assertEquals(
+            PhoneLineNativeWebRtcSession.MediaGate.Phase.PREWARMED_WAITING_ACTIVE,
+            gate.phase()
+        );
+        assertEquals(Long.valueOf(240L), gate.ringToPrewarmReadyMs());
+        assertTrue(gate.isTxMuted());
+        assertTrue(gate.isRxMuted());
+        assertFalse(gate.allowCaptureToModel());
+        assertFalse(gate.allowPlaybackToTelephony());
+        assertEquals(6L, gate.droppedPreActiveCaptureFrames());
+        assertEquals(6L, gate.droppedPreActivePlaybackFrames());
+        assertFalse(gate.telephonyAudioOpened());
+
+        // Cellular call transitions strictly to ACTIVE -> opens gate immediately!
+        assertTrue(gate.openMediaOnActive(12_000L, 12_009L));
+        assertEquals(PhoneLineNativeWebRtcSession.MediaGate.Phase.ACTIVE_MEDIA_OPEN, gate.phase());
+        assertTrue(gate.isMediaGateOpen());
+        assertFalse(gate.isTxMuted());
+        assertFalse(gate.isRxMuted());
+        assertEquals(Long.valueOf(9L), gate.activeToMediaGateOpenMs());
+        assertTrue(gate.markTelephonyAudioOpened());
+        assertTrue(gate.telephonyAudioOpened());
+
+        // Now capture and playback frames flow normally.
+        assertTrue(gate.allowCaptureToModel());
+        assertTrue(gate.allowPlaybackToTelephony());
+        assertEquals(1L, gate.forwardedCaptureFrames());
+        assertEquals(1L, gate.forwardedPlaybackFrames());
+        assertFalse(gate.recordCalls());
+    }
+
+    @Test
+    public void abortingPrewarmOnMissedRejectedOrTakeOverNeverOpensTelephonyAudio() {
+        var gate = new PhoneLineNativeWebRtcSession.MediaGate();
+        assertTrue(gate.beginPrewarm(20_000L));
+        assertTrue(gate.markSignalingReady(20_190L));
+
+        // Frames arriving before abort are dropped cleanly.
+        assertFalse(gate.allowCaptureToModel());
+        assertFalse(gate.allowPlaybackToTelephony());
+
+        // Call missed / rejected / taken over before ACTIVE -> cleanly abort!
+        assertTrue(gate.abortBeforeActive("cellular_ended_before_active"));
+        assertEquals(PhoneLineNativeWebRtcSession.MediaGate.Phase.ABORTED, gate.phase());
+        assertEquals("cellular_ended_before_active", gate.abortReason());
+        assertFalse(gate.isMediaGateOpen());
+        assertTrue(gate.isTxMuted());
+        assertTrue(gate.isRxMuted());
+        assertFalse(gate.telephonyAudioOpened());
+        assertEquals(0L, gate.forwardedCaptureFrames());
+        assertEquals(0L, gate.forwardedPlaybackFrames());
+
+        // Late ACTIVE attempt on an aborted gate MUST fail closed and never open media!
+        assertFalse(gate.openMediaOnActive(21_000L));
+        assertFalse(gate.markTelephonyAudioOpened());
+        assertFalse(gate.allowCaptureToModel());
+        assertFalse(gate.allowPlaybackToTelephony());
+        assertFalse(gate.telephonyAudioOpened());
+    }
+
+    @Test
+    public void controllerPrewarmPlannerPromotesOnActiveAbortsOnMissedAndBlocksOnRoleConflict() {
+        // 1. RINGING starts signaling-only prewarm.
+        var ringAction = PhoneLineCallController.planPrewarmTransition(
+            PhoneLineCallState.STATE_RINGING,
+            "call-1",
+            null,
+            false,
+            null,
+            null,
+            false
+        );
+        assertTrue(ringAction.startPrewarm());
+        assertFalse(ringAction.promotePrewarmToActive());
+        assertFalse(ringAction.abortPrewarm());
+
+        // 2. ACTIVE with matching prewarmed session promotes it without starting a duplicate.
+        var activeAction = PhoneLineCallController.planPrewarmTransition(
+            PhoneLineCallState.STATE_ACTIVE,
+            "call-1",
+            "call-1",
+            true,
+            null,
+            null,
+            false
+        );
+        assertFalse(activeAction.startPrewarm());
+        assertTrue(activeAction.promotePrewarmToActive());
+        assertFalse(activeAction.abortPrewarm());
+
+        // 3. ENDED before ACTIVE aborts prewarm cleanly.
+        var missedAction = PhoneLineCallController.planPrewarmTransition(
+            PhoneLineCallState.STATE_ENDED,
+            "call-1",
+            "call-1",
+            true,
+            null,
+            null,
+            false
+        );
+        assertFalse(missedAction.startPrewarm());
+        assertFalse(missedAction.promotePrewarmToActive());
+        assertTrue(missedAction.abortPrewarm());
+        assertEquals("cellular_ended_before_active", missedAction.abortReason());
+
+        // 4. Role conflict aborts any prewarm and blocks new prewarm.
+        var conflictAction = PhoneLineCallController.planPrewarmTransition(
+            PhoneLineCallState.STATE_RINGING,
+            "call-2",
+            "call-1",
+            true,
+            null,
+            null,
+            true
+        );
+        assertFalse(conflictAction.startPrewarm());
+        assertTrue(conflictAction.abortPrewarm());
+        assertEquals("role_conflict", conflictAction.abortReason());
+    }
+
+    @Test
+    public void openAiCallCreatePayloadAlwaysEnforcesPhoneCallChannelAndRecordCallsFalse() throws Exception {
+        JSONObject payload = PhoneLineNativeWebRtcSession.buildOpenAiCallCreatePayload(
+            "phone-line-native-abc",
+            3,
+            "v=0\r\ns=offer\r\n",
+            "+34669910242",
+            PhoneLineCallState.DIRECTION_INBOUND
+        );
+
+        assertEquals("phone-line-native-abc", payload.getString("sessionId"));
+        assertEquals(3, payload.getInt("connectionEpoch"));
+        assertEquals("phone_call", payload.getString("sessionChannel"));
+        assertEquals("inbound", payload.getString("callDirection"));
+        assertEquals("+34669910242", payload.getString("callerNumber"));
+        assertFalse("recordCalls invariant must always be false", payload.getBoolean("recordCalls"));
+        assertNull(payload.opt("audioData"));
+    }
+}

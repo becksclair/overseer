@@ -629,7 +629,7 @@ describe("PhoneLineBridge cell-state gating", () => {
     expect(fixture.bridge.gateway.health.playbackFramesSent).toBe(0);
   });
 
-  it("does not start a call while the cellular call is ringing", async () => {
+  it("prewarms signaling on cellular ringing while strictly gating 100% of capture and model playback frames until active", async () => {
     const fixture = await startBridge();
 
     await fixture.bridge.handleCellularCallState({
@@ -638,17 +638,94 @@ describe("PhoneLineBridge cell-state gating", () => {
       callerNumber: "+15551234567",
       direction: "inbound",
     });
+
+    // Signaling prewarmed during ringing, but media gate is strictly closed and no active call started yet.
+    expect(fixture.bridge.currentCellularState).toBe("ringing");
+    expect(fixture.signaling.createCalls).toHaveLength(1);
+    expect(fixture.signaling.createCalls[0]?.recordCalls).toBe(false);
+    expect(fixture.peers).toHaveLength(1);
+    expect(fixture.started).toHaveLength(0);
+    expect(fixture.bridge.currentCall).toBeNull();
+    expect(fixture.bridge.mediaGate).toMatchObject({
+      mediaGateOpen: false,
+      txMuted: true,
+      rxMuted: true,
+      prewarmedCallId: "cell-call-1",
+    });
+
+    // Capture audio arriving during ringing MUST be dropped at the media gate.
     fixture.gateway.sendBinary(audioFrame(0x21));
     await waitFor(
       () => fixture.bridge.gateway.health.captureFramesReceived === 1,
       "one capture frame while ringing",
     );
+    // Model audio arriving during ringing MUST also be dropped at the media gate.
+    fixture.peers[0]!.emitModelAudio(audioFrame(0x42));
     await flush(100);
 
-    expect(fixture.bridge.currentCellularState).toBe("ringing");
-    expect(fixture.signaling.createCalls).toHaveLength(0);
-    expect(fixture.peers).toHaveLength(0);
-    expect(fixture.bridge.currentCall).toBeNull();
+    expect(fixture.peers[0]!.callerAudio).toHaveLength(0);
+    expect(fixture.gateway.connection.binaryFrames).toHaveLength(0);
+    expect(fixture.bridge.gateway.health.playbackFramesSent).toBe(0);
+    expect(fixture.bridge.mediaGate.droppedPreActiveCaptureFrames).toBe(1);
+    expect(fixture.bridge.mediaGate.droppedPreActivePlaybackFrames).toBe(1);
+
+    // Missed / rejected before ACTIVE cleanly aborts and disposes the prewarmed peer without opening media.
+    await fixture.bridge.handleCellularCallState({ state: "ended", callId: "cell-call-1" });
+    expect(fixture.peers[0]!.closed).toBe(true);
+    expect(fixture.signaling.endCalls).toHaveLength(1);
+    expect(fixture.started).toHaveLength(0);
+    expect(fixture.bridge.mediaGate.prewarmedCallId).toBeNull();
+    expect(fixture.bridge.mediaGate.mediaGateOpen).toBe(false);
+  });
+
+  it("can disable ringing prewarm explicitly so signaling waits strictly for active", async () => {
+    const gateway = new FakeVocalisGateway();
+    await gateway.start();
+    const signaling = new FakeSignalingClient();
+    const peers: FakePeer[] = [];
+    const bridge = new PhoneLineBridge({
+      vocalis: {
+        deviceId: DEVICE_ID,
+        pinnedSpkiSha256: gateway.pin,
+        bearerToken: BEARER_TOKEN,
+        discovery: {
+          discover: async (deviceId) => ({
+            deviceId,
+            ipv4: "127.0.0.1",
+            port: gateway.listenPort,
+            host: "vocalis.local",
+          }),
+        },
+        cache: new Ipv4EndpointCache(),
+        connectTimeoutMs: 4_000,
+        autoReconnect: false,
+      },
+      signaling,
+      peerFactory: {
+        createPeer() {
+          const peer = new FakePeer();
+          peers.push(peer);
+          return peer;
+        },
+      },
+      allocateSession: () => ({ ...SIGNALING_SESSION }),
+      prewarmOnRinging: false,
+    });
+    await bridge.start();
+    try {
+      await bridge.handleCellularCallState({
+        state: "ringing",
+        callId: "cell-no-prewarm",
+        callerNumber: "+15551234567",
+        direction: "inbound",
+      });
+      expect(signaling.createCalls).toHaveLength(0);
+      expect(peers).toHaveLength(0);
+      expect(bridge.currentCall).toBeNull();
+    } finally {
+      await bridge.stop();
+      await gateway.stop();
+    }
   });
 
   it("starts exactly one call on cellular active with strict phone_call invariants", async () => {
@@ -1393,6 +1470,135 @@ describe("PhoneLineBridge outputGainDb, session release, and shutdown health flu
     expect(fixture.bridge.currentCall).toBeNull();
 
     await fixture.bridge.stop();
+  });
+
+  it("promotes a ringing-prewarmed peer on active without duplicate createCall and records zero-audio latency & duplex stall telemetry", async () => {
+    let clockMs = 10_000;
+    const gateway = new FakeVocalisGateway();
+    await gateway.start();
+    const signaling = new FakeSignalingClient();
+    const reportedMetrics: Array<Record<string, unknown>> = [];
+    const stallEvents: string[] = [];
+    const peers: FakePeer[] = [];
+
+    const bridge = new PhoneLineBridge({
+      vocalis: {
+        deviceId: DEVICE_ID,
+        pinnedSpkiSha256: gateway.pin,
+        bearerToken: BEARER_TOKEN,
+        discovery: {
+          discover: async (deviceId) => ({
+            deviceId,
+            ipv4: "127.0.0.1",
+            port: gateway.listenPort,
+            host: "vocalis.local",
+          }),
+        },
+        cache: new Ipv4EndpointCache(),
+        connectTimeoutMs: 4_000,
+        autoReconnect: false,
+      },
+      signaling: {
+        createCall: (req) => {
+          clockMs += 180;
+          return signaling.createCall(req);
+        },
+        endCall: (req) => signaling.endCall(req),
+        reportCallLatencyMetrics: (metrics) => {
+          reportedMetrics.push(metrics as unknown as Record<string, unknown>);
+        },
+      },
+      peerFactory: {
+        createPeer() {
+          const peer = new FakePeer();
+          peers.push(peer);
+          return peer;
+        },
+      },
+      allocateSession: () => ({ ...SIGNALING_SESSION }),
+      nowMs: () => clockMs,
+      silenceHoldMs: 200,
+      duplexStallThresholdMs: 3_000,
+      onDuplexStall: (reason) => stallEvents.push(reason),
+    });
+
+    await bridge.start();
+    try {
+      // 1. Ringing starts signaling-only prewarm; media gate stays closed.
+      await bridge.handleCellularCallState({
+        state: "ringing",
+        callId: "prewarm-call-1",
+        callerNumber: "+34669910242",
+        direction: "inbound",
+      });
+      expect(signaling.createCalls).toHaveLength(1);
+      expect(peers).toHaveLength(1);
+      expect(bridge.mediaGate.mediaGateOpen).toBe(false);
+
+      // 2. Call transitions to ACTIVE 1000ms later -> promotes prewarmed peer with ZERO extra createCall!
+      clockMs += 1_000;
+      await bridge.handleCellularCallState({
+        state: "active",
+        callId: "prewarm-call-1",
+        callerNumber: "+34669910242",
+        direction: "inbound",
+      });
+      expect(signaling.createCalls).toHaveLength(1);
+      expect(peers).toHaveLength(1);
+      expect(bridge.currentCall?.prewarmed).toBe(true);
+      expect(bridge.currentCall?.mediaGateOpen).toBe(true);
+      expect(bridge.mediaGate.mediaGateOpen).toBe(true);
+
+      // Helper to build a speech-energy 20 ms 48kHz PCM16 frame (amplitude 4000) or digital silence.
+      const speechFrame = new Uint8Array(FRAME_BYTES);
+      const speechView = new DataView(speechFrame.buffer);
+      for (let i = 0; i < FRAME_BYTES; i += 2) speechView.setInt16(i, 4000, true);
+      const silenceFrame = new Uint8Array(FRAME_BYTES);
+
+      // 3. First assistant greeting frame 250ms after ACTIVE -> records activeToFirstGreetingMs = 250.
+      clockMs += 250;
+      peers[0]!.emitModelAudio(speechFrame);
+      await waitFor(() => gateway.connection.binaryFrames.length >= 1, "greeting frame");
+
+      // 4. Caller barges in 100ms into assistant speech, assistant drops to silence 250ms later -> barge-in latency!
+      clockMs += 100;
+      gateway.sendBinary(speechFrame);
+      await waitFor(() => peers[0]!.callerAudio.length >= 1, "barge-in caller frame");
+      clockMs += 250;
+      peers[0]!.emitModelAudio(silenceFrame);
+      await waitFor(() => gateway.connection.binaryFrames.length >= 2, "assistant silence frame");
+
+      // 5. Caller finishes speaking (silence >= 200ms) and assistant replies 320ms later -> turn latency!
+      clockMs += 250;
+      gateway.sendBinary(silenceFrame);
+      await waitFor(() => peers[0]!.callerAudio.length >= 2, "caller silence frame");
+      clockMs += 320;
+      peers[0]!.emitModelAudio(speechFrame);
+      await waitFor(() => gateway.connection.binaryFrames.length >= 3, "assistant reply frame");
+
+      // 6. Simulate RX stall (3500ms without capture frames) -> triggers duplex_rx_stalled!
+      clockMs += 3_500;
+      expect(bridge.checkDuplexHealth()).toBe("duplex_rx_stalled");
+      expect(stallEvents).toEqual(["duplex_rx_stalled"]);
+
+      await bridge.handleCellularCallState({ state: "ended", callId: "prewarm-call-1" });
+      await bridge.stop();
+
+      expect(reportedMetrics).toHaveLength(1);
+      const metrics = reportedMetrics[0]!;
+      expect(metrics.callId).toBe("prewarm-call-1");
+      expect(metrics.ringToPrewarmReadyMs).toBe(180);
+      expect(metrics.activeToMediaGateOpenMs).toBe(0);
+      expect(metrics.activeToFirstGreetingMs).toBe(250);
+      expect(metrics.bargeInLatencyMs).toEqual([250]);
+      expect(metrics.turnLatencyMs).toEqual([820]);
+      expect(metrics.duplexFallbackTriggered).toBe(true);
+      expect(metrics.duplexFailureReason).toBe("duplex_rx_stalled");
+      expect(metrics.recordCalls).toBe(false);
+    } finally {
+      await bridge.stop().catch(() => undefined);
+      await gateway.stop();
+    }
   });
 });
 
