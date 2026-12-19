@@ -469,4 +469,114 @@ describe("AnalysisCompanionStateManager", () => {
       recorder.close();
     }
   });
+
+  test("correlates production provider-openai turn.start, turn.verdict, turn.routed, turn, and ignores assistant turn.start into a single turn record (S2)", async () => {
+    let clock = 1_760_000_000_000;
+    const startMs = clock;
+    const recorder = new SessionFlightRecorder({ now: () => clock });
+    try {
+      // Exact production sequence emitted by packages/provider-openai/src/index.ts for one utterance:
+      recorder.record("turn.start", {
+        session: "sess-prod-seq",
+        role: "user",
+        startMs,
+      });
+      clock += 240;
+      recorder.record("turn.verdict", {
+        session: "sess-prod-seq",
+        startMs,
+        text: "Open Safari and check Vesper",
+        intent: "delegate",
+        choice: "delegate",
+        confidence: 0.89,
+        probabilities: { delegate: 0.89, direct: 0.11 },
+        latencyMs: 92,
+      });
+      clock += 180;
+      recorder.record("turn.routed", {
+        session: "sess-prod-seq",
+        startMs,
+        text: "Open Safari and check Vesper",
+        acted: true,
+        handedOff: true,
+      });
+      clock += 200;
+      recorder.record("turn", {
+        session: "sess-prod-seq",
+        role: "user",
+        text: "Open Safari and check Vesper",
+        startMs,
+        endMs: clock,
+        handedOff: true,
+      });
+      clock += 80;
+      // Assistant turn.start + assistant turn must NOT spawn a phantom user timeline entry!
+      recorder.record("turn.start", {
+        session: "sess-prod-seq",
+        role: "assistant",
+        startMs: clock,
+      });
+      clock += 120;
+      recorder.record("tool", {
+        session: "sess-prod-seq",
+        name: "desktop_observe",
+        outcome: "action",
+        durationMs: 45,
+      });
+      clock += 100;
+      recorder.record("turn", {
+        session: "sess-prod-seq",
+        role: "assistant",
+        text: "Checking Vesper in Safari now.",
+        startMs: clock - 220,
+        endMs: clock,
+      });
+
+      const providers = createFlightRecorderCompanionProviders({
+        getSessionState: () => ({
+          sessionId: "sess-prod-seq",
+          analysisMode: true,
+          standby: false,
+          desktopAccess: { mode: "read", expired: false, held: false },
+          camera: { active: false },
+          tasks: {},
+          availableReplayTools: [],
+        }),
+        flightRecorder: recorder,
+        now: () => clock,
+        timeZone: "UTC",
+      });
+
+      const timeline = await providers.listTurns("sess-prod-seq");
+      expect(timeline).toHaveLength(1);
+      expect(timeline[0]).toMatchObject({
+        turnId: `turn-${startMs}`,
+        turnSeq: 1,
+        heardExcerpt: "Open Safari and check Vesper",
+        route: "delegation",
+        status: "completed",
+        decisionConfidence: 0.89,
+        durationMs: 620,
+        toolCount: 1,
+      });
+
+      const inspected = await providers.getTurn("sess-prod-seq", `turn-${startMs}`);
+      expect(inspected?.heardTranscript).toBe("Open Safari and check Vesper");
+      expect(inspected?.responseExcerpt).toBe("Checking Vesper in Safari now.");
+      expect(inspected?.decisions).toHaveLength(1);
+      expect(inspected?.decisions[0]).toMatchObject({
+        kind: "turn_verdict",
+        chosen: "delegate",
+        confidence: 0.89,
+      });
+      expect(inspected?.decisions[0]?.alternatives).toEqual([
+        { choice: "delegate", probability: 0.89, selected: true },
+        { choice: "direct", probability: 0.11, selected: false },
+      ]);
+      expect(inspected?.toolExecutions).toHaveLength(1);
+      expect(inspected?.toolExecutions[0]?.toolName).toBe("desktop_observe");
+    } finally {
+      recorder.close();
+    }
+  });
 });

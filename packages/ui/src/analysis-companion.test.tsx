@@ -346,6 +346,111 @@ describe("mountAnalysisCompanion bidirectional sync and teardown", () => {
     expect(rolledBack2.props.selectionError).toBe("control is disconnected");
   });
 
+  test("retains pending selection B across earlier A response and routine telemetry refresh until B confirms or rejects (S7)", () => {
+    const fixture = createAnalysisCompanionFixtureState({
+      ...ANALYSIS_COMPANION_FIXTURE_DELEGATION_DENIED,
+      revision: 4,
+      selectedTurnId: "turn-4",
+      selectedView: "inspector",
+      selectionSource: "assistant",
+    });
+    const host = { hidden: true } as HTMLElement;
+    const rendered: Array<React.ReactNode> = [];
+    let reqCounter = 0;
+
+    const controller = mountAnalysisCompanion(host, {
+      surface: "desktop",
+      createRequestId: () => `req-${++reqCounter}`,
+      createRoot: () => ({
+        render(node) {
+          rendered.push(node);
+        },
+        unmount() {},
+      }),
+      onSelect() {},
+    });
+
+    controller.applyMessage(fixture.get());
+
+    // 1. User selects A (turn-1, req-1), then immediately selects B (turn-2, req-2) before A resolves.
+    const el0 = rendered.at(-1) as ReactElement<AnalysisCompanionProps>;
+    el0.props.onSelectTurn("turn-1", "inspector");
+    const elAfterA = rendered.at(-1) as ReactElement<AnalysisCompanionProps>;
+    expect(elAfterA.props.pendingTurnId).toBe("turn-1");
+
+    elAfterA.props.onSelectTurn("turn-2", "inspector");
+    const elAfterB = rendered.at(-1) as ReactElement<AnalysisCompanionProps>;
+    expect(elAfterB.props.pendingTurnId).toBe("turn-2");
+
+    // 2. Earlier A result (req-1, rev 5) and A's companion snapshot (turn-1, rev 5) arrive while B is pending.
+    controller.handleSelectResult({
+      type: "analysis-mode.select.result",
+      requestId: "req-1",
+      ok: true,
+      revision: 5,
+    });
+    controller.applyMessage(fixture.select("turn-1", "inspector", "user"));
+
+    // Pending B MUST remain active (not cleared by A's snapshot!) and Inspector stays in pending state for turn-2.
+    const afterASnapshot = rendered.at(-1) as ReactElement<AnalysisCompanionProps>;
+    expect(afterASnapshot.props.pendingTurnId).toBe("turn-2");
+    expect(renderToStaticMarkup(afterASnapshot)).toContain('data-pending="true"');
+
+    // 3. Routine telemetry refresh (rev 6, selectionSource: "auto") arrives while B is still pending.
+    controller.applyMessage({
+      ...fixture.get(),
+      revision: 6,
+      selectionSource: "auto",
+      live: {
+        ...fixture.get().live,
+        latestQueryTiming: {
+          querySeq: 5,
+          totalMs: 280,
+          stages: [{ stage: "brain", durationMs: 280 }],
+        },
+      },
+    });
+    const afterTelemetry = rendered.at(-1) as ReactElement<AnalysisCompanionProps>;
+    expect(afterTelemetry.props.pendingTurnId).toBe("turn-2");
+    expect(afterTelemetry.props.snapshot?.live.latestQueryTiming?.totalMs).toBe(280);
+
+    // 4. Now B (req-2) is rejected by the server -> rejection handler STILL fires and rolls back cleanly!
+    controller.handleSelectResult({
+      type: "analysis-mode.select.result",
+      requestId: "req-2",
+      ok: false,
+      reason: "Turn turn-2 was evicted",
+    });
+    const afterBRejected = rendered.at(-1) as ReactElement<AnalysisCompanionProps>;
+    expect(afterBRejected.props.pendingTurnId).toBeNull();
+    expect(afterBRejected.props.selectionError).toBe("Turn turn-2 was evicted");
+    expect(afterBRejected.props.snapshot?.selectedTurnId).toBe("turn-1");
+
+    // 5. Next selection C (turn-3, req-3): server acks ok with rev 7, then rev 7 companion snapshot arrives -> clears cleanly!
+    afterBRejected.props.onSelectTurn("turn-3", "inspector");
+    expect((rendered.at(-1) as ReactElement<AnalysisCompanionProps>).props.pendingTurnId).toBe(
+      "turn-3",
+    );
+    controller.handleSelectResult({
+      type: "analysis-mode.select.result",
+      requestId: "req-3",
+      ok: true,
+      revision: 7,
+    });
+    // Still pending until rev 7 snapshot arrives.
+    expect((rendered.at(-1) as ReactElement<AnalysisCompanionProps>).props.pendingTurnId).toBe(
+      "turn-3",
+    );
+    controller.applyMessage({
+      ...fixture.select("turn-3", "inspector", "user"),
+      revision: 7,
+    });
+    const afterCConfirmed = rendered.at(-1) as ReactElement<AnalysisCompanionProps>;
+    expect(afterCConfirmed.props.pendingTurnId).toBeNull();
+    expect(afterCConfirmed.props.selectionError).toBeNull();
+    expect(afterCConfirmed.props.snapshot?.inspectedTurn?.turnId).toBe("turn-3");
+  });
+
   test("Hide sticks across routine telemetry refreshes and only re-opens on a new explicit assistant highlight (S8)", () => {
     const host = { hidden: true } as HTMLElement;
     const rendered: Array<React.ReactNode> = [];

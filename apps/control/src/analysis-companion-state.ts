@@ -550,8 +550,73 @@ export function createFlightRecorderCompanionProviders(deps: {
     const nowMs = now();
     const locale = deps.getLocale?.(sessionId);
     const turns: AnalysisTurnRecord[] = [];
-    let currentTurn: AnalysisTurnRecord | null = null;
+    const turnsByStartMs = new Map<number, AnalysisTurnRecord>();
     let seq = 0;
+
+    const latestTurn = (): AnalysisTurnRecord | null => turns.at(-1) ?? null;
+
+    const findOrCreateUserTurn = (
+      ts: number,
+      fields: Record<string, unknown>,
+      item: RawFlightEvent,
+      defaults: {
+        transcript?: string;
+        status?: AnalysisTurnRecord["status"];
+        interrupted?: boolean;
+        route?: string | null;
+      } = {},
+    ): AnalysisTurnRecord => {
+      const startMs =
+        typeof fields.startMs === "number" && Number.isFinite(fields.startMs)
+          ? Math.round(fields.startMs)
+          : undefined;
+      if (startMs !== undefined) {
+        const existing = turnsByStartMs.get(startMs);
+        if (existing) return existing;
+      }
+      seq += 1;
+      const turn: AnalysisTurnRecord = {
+        turnId:
+          typeof fields.turnId === "string" && fields.turnId.trim()
+            ? fields.turnId.trim()
+            : startMs !== undefined
+              ? `turn-${startMs}`
+              : `flight-turn-${item.seq ?? seq}`,
+        turnSeq: seq,
+        localTime: formatAnalysisLocalTime(startMs ?? ts, nowMs, tz, locale),
+        timestampMs: startMs ?? ts,
+        heardTranscript: defaults.transcript ? clampText(defaults.transcript, 1_800) : "",
+        route: defaults.route ?? null,
+        status: defaults.status ?? "completed",
+        ...(defaults.interrupted ? { interrupted: true } : {}),
+        durationMs: nonNegDuration(fields.durationMs),
+        decisions: [],
+        toolExecutions: [],
+        provenance: "observed",
+        omissions: [
+          {
+            field: "decisions.alternatives",
+            reason: "unavailable",
+            retrieveWith: "inspect_flight_recorder",
+          },
+        ],
+      };
+      turns.push(turn);
+      if (startMs !== undefined) turnsByStartMs.set(startMs, turn);
+      return turn;
+    };
+
+    const resolveTargetTurn = (fields: Record<string, unknown>): AnalysisTurnRecord | null => {
+      const startMs =
+        typeof fields.startMs === "number" && Number.isFinite(fields.startMs)
+          ? Math.round(fields.startMs)
+          : undefined;
+      if (startMs !== undefined) {
+        const matched = turnsByStartMs.get(startMs);
+        if (matched) return matched;
+      }
+      return latestTurn();
+    };
 
     for (const item of events) {
       const eventType = eventTypeOf(item);
@@ -559,15 +624,106 @@ export function createFlightRecorderCompanionProviders(deps: {
       const fields = eventFieldsOf(item);
       const ts = eventTimestampMs(item, nowMs);
 
-      if (eventType === "route.selected" && currentTurn && typeof fields.route === "string") {
+      if (eventType === "route.selected" && typeof fields.route === "string") {
+        const target = resolveTargetTurn(fields);
         const route = fields.route.trim();
-        if (route) currentTurn.route = route;
+        if (target && route) target.route = route;
         continue;
       }
 
+      // Production provider-openai emits `turn.start` for both user and assistant speech.
+      // Ignore assistant `turn.start` as a user turn; correlate user `turn.start` by `startMs`.
+      if (eventType === "turn.start") {
+        if (fields.role === "assistant") continue;
+        findOrCreateUserTurn(ts, fields, item, {
+          status: "in_progress",
+        });
+        continue;
+      }
+
+      // Production `turn.verdict` enriches the correlated user turn with intent + choice probabilities.
+      if (eventType === "turn.verdict") {
+        const target =
+          resolveTargetTurn(fields) ??
+          findOrCreateUserTurn(ts, fields, item, {
+            transcript: typeof fields.text === "string" ? fields.text : undefined,
+          });
+        if (!target.heardTranscript && typeof fields.text === "string" && fields.text.trim()) {
+          target.heardTranscript = clampText(fields.text, 1_800);
+        }
+        if (typeof fields.intent === "string" && fields.intent.trim() && !target.route) {
+          target.route = fields.intent.trim();
+        }
+        const chosen =
+          typeof fields.choice === "string" && fields.choice.trim()
+            ? fields.choice.trim()
+            : typeof fields.intent === "string" && fields.intent.trim()
+              ? fields.intent.trim()
+              : undefined;
+        const confidence = clampRatio(fields.confidence);
+        const threshold = clampRatio(fields.threshold);
+        const rawProbs =
+          fields.probabilities &&
+          typeof fields.probabilities === "object" &&
+          !Array.isArray(fields.probabilities)
+            ? Object.entries(fields.probabilities as Record<string, unknown>)
+                .map(([choice, prob]) => ({
+                  choice,
+                  probability: clampRatio(prob),
+                  selected: choice === chosen,
+                }))
+                .filter((entry) => entry.choice.length > 0)
+            : [];
+        if (chosen) {
+          target.decisions.push({
+            kind: "turn_verdict",
+            chosen,
+            confidence,
+            threshold,
+            alternatives:
+              rawProbs.length > 0
+                ? rawProbs
+                : confidence !== null
+                  ? [{ choice: chosen, probability: confidence, selected: true }]
+                  : [],
+            provenance: "observed",
+            timestampMs: ts,
+          });
+          if (rawProbs.length > 0 && target.omissions) {
+            target.omissions = target.omissions.filter((o) => o.field !== "decisions.alternatives");
+          }
+        }
+        continue;
+      }
+
+      // Production `turn.routed` / `turn.route_failed` enrich the correlated user turn rather than spawning a new row.
+      if (eventType === "turn.routed" || eventType === "turn.route_failed") {
+        const target = resolveTargetTurn(fields);
+        if (target) {
+          if (!target.heardTranscript && typeof fields.text === "string" && fields.text.trim()) {
+            target.heardTranscript = clampText(fields.text, 1_800);
+          }
+          if (eventType === "turn.route_failed") {
+            target.status = "failed";
+          } else if (fields.handedOff === true) {
+            target.route = "delegation";
+          } else if (
+            typeof fields.heldBack === "string" &&
+            fields.heldBack.trim() &&
+            !target.route
+          ) {
+            target.route = `held:${fields.heldBack.trim()}`;
+          } else if (fields.acted === true && !target.route) {
+            target.route = "acted";
+          }
+        }
+        continue;
+      }
+
+      const activeTurn = latestTurn();
       if (
         (eventType === "turn" && fields.role === "assistant") ||
-        (eventType === "told" && currentTurn && fields.role !== "user")
+        (eventType === "told" && activeTurn && fields.role !== "user")
       ) {
         const spoken =
           typeof fields.text === "string"
@@ -575,22 +731,20 @@ export function createFlightRecorderCompanionProviders(deps: {
             : typeof fields.content === "string"
               ? fields.content
               : undefined;
-        if (currentTurn && spoken && !currentTurn.responseExcerpt) {
-          currentTurn.responseExcerpt = clampText(spoken, 1_800);
+        if (activeTurn && spoken && !activeTurn.responseExcerpt) {
+          activeTurn.responseExcerpt = clampText(spoken, 1_800);
         }
         continue;
       }
 
-      const isTurnStart =
+      const isUserTurnAnchor =
         (eventType === "turn" && fields.role !== "assistant") ||
-        eventType.startsWith("turn.") ||
-        eventType.includes("transcript") ||
+        (eventType.includes("transcript") && fields.role !== "assistant") ||
         (category === "gateway" &&
           (typeof fields.transcript === "string" ||
-            (eventType === "told" && !currentTurn && typeof fields.content === "string")));
+            (eventType === "told" && !activeTurn && typeof fields.content === "string")));
 
-      if (isTurnStart) {
-        seq += 1;
+      if (isUserTurnAnchor) {
         const transcriptRaw =
           typeof fields.transcript === "string"
             ? fields.transcript
@@ -600,41 +754,46 @@ export function createFlightRecorderCompanionProviders(deps: {
                 ? fields.content
                 : typeof item.summary === "string"
                   ? item.summary
-                  : eventType || `Turn ${seq}`;
+                  : eventType || `Turn ${seq + 1}`;
         const interrupted =
           eventType.includes("interrupt") ||
           fields.interrupted === true ||
           fields.status === "interrupted";
-        currentTurn = {
-          turnId:
-            typeof fields.turnId === "string" && fields.turnId.trim()
-              ? fields.turnId.trim()
-              : `flight-turn-${item.seq ?? seq}`,
-          turnSeq: seq,
-          localTime: formatAnalysisLocalTime(ts, nowMs, tz, locale),
-          timestampMs: ts,
-          heardTranscript: clampText(transcriptRaw, 1_800),
-          route:
-            typeof fields.route === "string" && fields.route.trim() ? fields.route.trim() : null,
+        const route =
+          typeof fields.route === "string" && fields.route.trim()
+            ? fields.route.trim()
+            : fields.handedOff === true
+              ? "delegation"
+              : null;
+        const turn = findOrCreateUserTurn(ts, fields, item, {
+          transcript: transcriptRaw,
           status: interrupted ? "interrupted" : "completed",
-          ...(interrupted ? { interrupted: true } : {}),
-          durationMs: nonNegDuration(fields.durationMs),
-          decisions: [],
-          toolExecutions: [],
-          provenance: "observed",
-          omissions: [
-            {
-              field: "decisions.alternatives",
-              reason: "unavailable",
-              retrieveWith: "inspect_flight_recorder",
-            },
-          ],
-        };
-        turns.push(currentTurn);
+          interrupted,
+          route,
+        });
+        turn.heardTranscript = clampText(transcriptRaw, 1_800);
+        turn.status = interrupted ? "interrupted" : "completed";
+        if (interrupted) turn.interrupted = true;
+        if (route && !turn.route) turn.route = route;
+        const startMs =
+          typeof fields.startMs === "number" && Number.isFinite(fields.startMs)
+            ? fields.startMs
+            : undefined;
+        const endMs =
+          typeof fields.endMs === "number" && Number.isFinite(fields.endMs)
+            ? fields.endMs
+            : undefined;
+        const computedDuration =
+          nonNegDuration(fields.durationMs) ??
+          (startMs !== undefined && endMs !== undefined && endMs >= startMs
+            ? Math.round(endMs - startMs)
+            : null);
+        if (computedDuration !== null) turn.durationMs = computedDuration;
         continue;
       }
 
-      if (category === "judge" && currentTurn) {
+      const judgeTarget = resolveTargetTurn(fields);
+      if (category === "judge" && judgeTarget) {
         const questions = Array.isArray(fields.questions) ? fields.questions : [];
         const answerObj =
           fields.answer && typeof fields.answer === "object"
@@ -658,7 +817,7 @@ export function createFlightRecorderCompanionProviders(deps: {
               typeof questions[idx] === "string" && questions[idx].trim()
                 ? questions[idx].trim()
                 : eventType || "judge";
-            currentTurn.decisions.push({
+            judgeTarget.decisions.push({
               kind,
               chosen,
               confidence,
@@ -688,7 +847,7 @@ export function createFlightRecorderCompanionProviders(deps: {
             : typeof item.summary === "string"
               ? item.summary
               : undefined;
-        currentTurn.decisions.push({
+        judgeTarget.decisions.push({
           kind: eventType || "judge",
           chosen,
           confidence,
@@ -704,7 +863,8 @@ export function createFlightRecorderCompanionProviders(deps: {
         continue;
       }
 
-      if ((category === "tool" || category === "desktop" || category === "plugin") && currentTurn) {
+      const toolTarget = resolveTargetTurn(fields);
+      if ((category === "tool" || category === "desktop" || category === "plugin") && toolTarget) {
         if (eventType === "tools.bound" || eventType === "tool.start") continue;
         const toolName =
           typeof fields.name === "string" && fields.name.trim()
@@ -738,7 +898,7 @@ export function createFlightRecorderCompanionProviders(deps: {
           provenance: "observed",
           timestampMs: ts,
         };
-        currentTurn.toolExecutions.push(exec);
+        toolTarget.toolExecutions.push(exec);
       }
     }
 

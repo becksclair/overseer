@@ -1038,12 +1038,14 @@ export function mountAnalysisCompanion(
   let watermark: { analysisEpoch: number; revision: number } | null = null;
   // Tracks last explicit assistant highlight so routine refreshes never re-open a hidden console (S8).
   let lastAssistantHighlightKey: string | null = null;
-  // Tracks in-flight user selection so mismatched inspector evidence is cleared until confirmed
-  // and restored cleanly if the daemon or transport rejects the selection (S7).
+  // Tracks in-flight user selection so mismatched inspector evidence is cleared until the matching
+  // request is confirmed (by revision or matching user selection) or rejected/rolled back (S7).
   let pendingSelection: {
     requestId: string;
     turnId: string | null;
+    view: AnalysisCompanionView;
     previousView: AnalysisCompanionView;
+    confirmedRevision: number | null;
   } | null = null;
   let selectionError: string | null = null;
 
@@ -1069,7 +1071,7 @@ export function mountAnalysisCompanion(
 
   const rollbackSelection = (requestId: string, reason: string) => {
     if (!pendingSelection || pendingSelection.requestId !== requestId) return;
-    activeView = pendingSelection.previousView;
+    activeView = snapshot?.selectedView ?? pendingSelection.previousView;
     pendingSelection = null;
     selectionError = reason;
     render();
@@ -1083,7 +1085,13 @@ export function mountAnalysisCompanion(
     if (!snapshot || snapshot.analysisEpoch <= 0) return;
     const requestId = createRequestId();
     const epoch = snapshot.analysisEpoch;
-    pendingSelection = { requestId, turnId, previousView };
+    pendingSelection = {
+      requestId,
+      turnId,
+      view,
+      previousView: pendingSelection?.previousView ?? previousView,
+      confirmedRevision: null,
+    };
     selectionError = null;
     render();
     const handleFailure = (error: unknown) => {
@@ -1178,10 +1186,35 @@ export function mountAnalysisCompanion(
 
       const prevEpoch = snapshot?.analysisEpoch ?? -1;
       snapshot = message;
-      pendingSelection = null;
-      selectionError = null;
-      if (message.selectedView) {
-        activeView = message.selectedView;
+
+      if (pendingSelection) {
+        const epochChanged = prevEpoch !== -1 && message.analysisEpoch !== prevEpoch;
+        const confirmedRevisionSatisfied =
+          pendingSelection.confirmedRevision !== null &&
+          message.revision >= pendingSelection.confirmedRevision;
+        const matchesPendingUserSelection =
+          pendingSelection.confirmedRevision === null &&
+          message.selectionSource === "user" &&
+          message.selectedTurnId === pendingSelection.turnId &&
+          (message.selectedView ?? pendingSelection.view) === pendingSelection.view;
+        const supersededByAssistant = message.selectionSource === "assistant";
+        if (
+          epochChanged ||
+          confirmedRevisionSatisfied ||
+          matchesPendingUserSelection ||
+          supersededByAssistant
+        ) {
+          pendingSelection = null;
+          selectionError = null;
+          if (message.selectedView) {
+            activeView = message.selectedView;
+          }
+        }
+      } else {
+        selectionError = null;
+        if (message.selectedView) {
+          activeView = message.selectedView;
+        }
       }
 
       // Auto-expand ONLY on a new explicit assistant selection (not telemetry/timing refreshes).
@@ -1200,7 +1233,20 @@ export function mountAnalysisCompanion(
       if (!pendingSelection || pendingSelection.requestId !== result.requestId) return;
       if (!result.ok) {
         rollbackSelection(result.requestId, result.reason || "Selection was rejected.");
+        return;
       }
+      const targetRev = result.revision ?? null;
+      if (targetRev !== null && snapshot && snapshot.revision >= targetRev) {
+        pendingSelection = null;
+        selectionError = null;
+        if (snapshot.selectedView) activeView = snapshot.selectedView;
+        render();
+        return;
+      }
+      pendingSelection = {
+        ...pendingSelection,
+        confirmedRevision: targetRev ?? (snapshot ? snapshot.revision + 1 : 1),
+      };
     },
     setExpanded(next) {
       expanded = next && snapshot?.active === true;
