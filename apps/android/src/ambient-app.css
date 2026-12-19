@@ -29,7 +29,7 @@ body {
   height: 100dvh;
   overflow: clip;
   color: var(--t3-foreground);
-  background: var(--glass-canvas), var(--t3-screen);
+  background: var(--glass-canvas);
   background-attachment: fixed;
 }
 
@@ -279,12 +279,12 @@ h2 {
 }
 :root:is([data-activity="listening"], [data-activity="thinking"], [data-activity="speaking"])
   .voice-stage::before {
-  opacity: 1;
+  opacity: var(--overseer-aurora-active, 1);
   animation-duration: 3.8s;
 }
 :root:is([data-activity="listening"], [data-activity="thinking"], [data-activity="speaking"])
   .voice-stage::after {
-  opacity: 0.95;
+  opacity: var(--overseer-aurora-active, 0.95);
   animation-duration: 4.6s;
 }
 .voice-stage > :not(.orb) {
