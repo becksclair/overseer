@@ -109,6 +109,7 @@ export function createAutoUpdateCoordinator(options: AutoUpdateCoordinatorOption
   };
   let windowHidden = false;
   let idleSinceMs: number | undefined;
+  let daemonRetryNotBeforeMs: number | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let scheduledFireAtMs: number | undefined;
   let generation = 0;
@@ -133,21 +134,22 @@ export function createAutoUpdateCoordinator(options: AutoUpdateCoordinatorOption
     return true;
   }
 
-  function scheduleAt(delayMs: number) {
-    const targetMs = now() + Math.max(0, delayMs);
-    if (timer !== undefined && scheduledFireAtMs !== undefined && scheduledFireAtMs <= targetMs) {
+  function scheduleAt(targetMs: number) {
+    const currentMs = now();
+    const clampedTargetMs = Math.max(currentMs, targetMs);
+    if (timer !== undefined && scheduledFireAtMs === clampedTargetMs) {
       return;
     }
     cancelTimer();
     const expectedGeneration = generation;
-    scheduledFireAtMs = targetMs;
+    scheduledFireAtMs = clampedTargetMs;
     timer = setTimer(
       () => {
         timer = undefined;
         scheduledFireAtMs = undefined;
         void attemptInstall(expectedGeneration);
       },
-      Math.max(0, delayMs),
+      Math.max(0, clampedTargetMs - currentMs),
     );
   }
 
@@ -164,9 +166,12 @@ export function createAutoUpdateCoordinator(options: AutoUpdateCoordinatorOption
     }
     if (checkingDaemon) return;
     const requiredDelayMs = windowHidden ? hiddenIdleDelayMs : visibleIdleDelayMs;
-    const elapsedMs = Math.max(0, currentMs - idleSinceMs);
-    const remainingMs = Math.max(0, requiredDelayMs - elapsedMs);
-    scheduleAt(remainingMs);
+    const idleTargetMs = idleSinceMs + requiredDelayMs;
+    const targetMs =
+      daemonRetryNotBeforeMs !== undefined && daemonRetryNotBeforeMs > idleTargetMs
+        ? daemonRetryNotBeforeMs
+        : idleTargetMs;
+    scheduleAt(targetMs);
   }
 
   async function attemptInstall(expectedGeneration: number) {
@@ -181,15 +186,21 @@ export function createAutoUpdateCoordinator(options: AutoUpdateCoordinatorOption
       } finally {
         checkingDaemon = false;
       }
-      if (expectedGeneration !== generation || !isEligibleForAutoInstall()) return;
+      if (expectedGeneration !== generation) {
+        if (isEligibleForAutoInstall()) reconcile(false);
+        return;
+      }
+      if (!isEligibleForAutoInstall()) return;
       if (!daemonIdle) {
         log("Overseer auto-update deferred: bundled daemon has an active call or device session");
-        scheduleAt(daemonBusyRetryMs);
+        daemonRetryNotBeforeMs = now() + daemonBusyRetryMs;
+        reconcile(false);
         return;
       }
     }
     if (expectedGeneration !== generation || !isEligibleForAutoInstall()) return;
     installing = true;
+    daemonRetryNotBeforeMs = undefined;
     cancelTimer();
     log(
       `Overseer auto-update: restarting to apply update (${windowHidden ? "window hidden" : "idle"})`,
@@ -198,6 +209,7 @@ export function createAutoUpdateCoordinator(options: AutoUpdateCoordinatorOption
       await options.installUpdate();
     } catch {
       installing = false;
+      daemonRetryNotBeforeMs = now() + daemonBusyRetryMs;
       reconcile(true);
     }
   }
@@ -207,6 +219,8 @@ export function createAutoUpdateCoordinator(options: AutoUpdateCoordinatorOption
       updateState = next;
       if (next !== "ready") {
         generation += 1;
+        idleSinceMs = undefined;
+        daemonRetryNotBeforeMs = undefined;
         cancelTimer();
         return;
       }
@@ -222,8 +236,16 @@ export function createAutoUpdateCoordinator(options: AutoUpdateCoordinatorOption
 
     setWindowHidden(hidden: boolean) {
       if (windowHidden === hidden) return;
+      const wasEligible = isEligibleForAutoInstall();
       windowHidden = hidden;
-      reconcile(false);
+      const nowEligible = isEligibleForAutoInstall();
+      if (!hidden) {
+        generation += 1;
+        cancelTimer();
+        reconcile(true);
+        return;
+      }
+      reconcile(!wasEligible && nowEligible);
     },
 
     /** Called on keyboard/pointer input inside a visible window to defer visible-mode restarts. */

@@ -20,6 +20,7 @@ export type BtwDrawerProps = {
 export type BtwDrawerActions = {
   ask(question: string): Promise<BtwAskOutcome>;
   cancel(): void | Promise<void>;
+  onOpenChange?: (open: boolean) => void;
 };
 
 export type BtwDrawerController = {
@@ -149,10 +150,16 @@ export function BtwDrawer({ exchange, onAsk, onCancel, onDismiss }: BtwDrawerPro
 export function mountBtwDrawer(host: HTMLElement, actions: BtwDrawerActions): BtwDrawerController {
   const root = createRoot(host);
   let exchange: BtwDrawerExchange | null = null;
+  let lastOpen = false;
   let sequence = 0;
 
   const render = () => {
-    host.hidden = exchange === null;
+    const open = exchange !== null;
+    host.hidden = !open;
+    if (open !== lastOpen) {
+      lastOpen = open;
+      actions.onOpenChange?.(open);
+    }
     root.render(
       exchange ? (
         <BtwDrawer exchange={exchange} onAsk={startAsk} onCancel={cancel} onDismiss={dismiss} />

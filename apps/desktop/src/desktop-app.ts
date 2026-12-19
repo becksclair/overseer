@@ -236,18 +236,12 @@ async function respondToApproval(
     throw error;
   }
 }
-const actionApprovalCard = mountActionApprovalCard(
-  element("#action-approval-root"),
-  respondToApproval,
-);
-const reminderPauseCard = mountReminderPauseCard(
-  element("#reminder-pause-root"),
-  respondToApproval,
-);
-const reminderCreateCard = mountReminderCreateCard(
-  element("#reminder-create-root"),
-  respondToApproval,
-);
+const actionApprovalRoot = element<HTMLElement>("#action-approval-root");
+const actionApprovalCard = mountActionApprovalCard(actionApprovalRoot, respondToApproval);
+const reminderPauseRoot = element<HTMLElement>("#reminder-pause-root");
+const reminderPauseCard = mountReminderPauseCard(reminderPauseRoot, respondToApproval);
+const reminderCreateRoot = element<HTMLElement>("#reminder-create-root");
+const reminderCreateCard = mountReminderCreateCard(reminderCreateRoot, respondToApproval);
 /** A daemon approval's receipt subject, by ID prefix, and what to say when it can't be verified. */
 const DAEMON_LOOKUP_COPY = [
   [
@@ -271,8 +265,10 @@ const DAEMON_LOOKUP_COPY = [
     "Could not verify the coding approval decision. Check your coding jobs before trying again.",
   ],
 ] as const;
-const reminderMoveCard = mountReminderMoveCard(element("#reminder-move-root"), respondToApproval);
-const draftCard = mountDraftCard(element("#draft-card-root"), {
+const reminderMoveRoot = element<HTMLElement>("#reminder-move-root");
+const reminderMoveCard = mountReminderMoveCard(reminderMoveRoot, respondToApproval);
+const draftCardRoot = element<HTMLElement>("#draft-card-root");
+const draftCard = mountDraftCard(draftCardRoot, {
   async respond(pending, action) {
     try {
       await sendCommand(
@@ -449,13 +445,29 @@ type ComposerAttachment = ComposerFenceFile & {
 const composerAttachments = new Map<string, ComposerAttachment>();
 /** Set when the control socket drops, even while a call keeps the old identity for recovery. */
 let controlLost = false;
+const btwDrawerRoot = element<HTMLElement>("#btw-drawer-root");
 const btwClient = createBtwControlClient({
   send: (message) => window.overseer.control.send(message),
   sessionId: () => identity?.sessionId,
 });
-const btwDrawer = mountBtwDrawer(element("#btw-drawer-root"), {
-  ask: (question) => btwClient.ask(question),
-  cancel: () => btwClient.cancel(),
+const btwDrawer = mountBtwDrawer(btwDrawerRoot, {
+  ask: async (question) => {
+    const pending = btwClient.ask(question);
+    reportDesktopIdleState();
+    try {
+      return await pending;
+    } finally {
+      reportDesktopIdleState();
+    }
+  },
+  cancel: async () => {
+    try {
+      await btwClient.cancel();
+    } finally {
+      reportDesktopIdleState();
+    }
+  },
+  onOpenChange: () => reportDesktopIdleState(),
 });
 let phoneCallLiveActive = false;
 const desktopPhoneCallLiveApi = createDesktopPhoneCallLiveApi(window.overseer.phoneLineLive);
@@ -534,14 +546,27 @@ function currentDesktopIdleSnapshot(): DesktopIdleSnapshot {
   } else if (phoneCallLiveActive) {
     busyReason = "phone-call";
   } else if (
-    activeTaskId !== undefined ||
+    heldTasks.stopTarget(activeTaskId) !== undefined ||
+    pendingSubmissionTaskId !== undefined ||
     pendingApproval !== undefined ||
     pendingQuestion !== undefined ||
     stagedActionApproval !== undefined ||
     stagedDraftCard !== undefined ||
+    stagedReminderPause !== undefined ||
+    stagedReminderCreate !== undefined ||
+    stagedReminderMove !== undefined ||
+    !actionApprovalRoot.hidden ||
+    !draftCardRoot.hidden ||
+    !reminderPauseRoot.hidden ||
+    !reminderCreateRoot.hidden ||
+    !reminderMoveRoot.hidden ||
     questionSubmitting
   ) {
     busyReason = "operator-task";
+  } else if (btwClient.pendingCount() > 0 || !btwDrawerRoot.hidden) {
+    busyReason = "side-question";
+  } else if (composerAttachments.size > 0) {
+    busyReason = "composer-attachments";
   } else if (taskInput.value.trim().length > 0) {
     busyReason = "composer-draft";
   } else if (document.querySelector("dialog[open]")) {
@@ -1831,6 +1856,7 @@ function updateComposerAvailability() {
   sendTaskButton.disabled = (!canCompose && !canBtw) || !hasText || (!canBtw && !!sendBlock);
   if (sendBlock) sendTaskButton.title = sendBlock;
   else sendTaskButton.removeAttribute("title");
+  reportDesktopIdleState();
 }
 
 function renderAttachments() {
@@ -2513,56 +2539,66 @@ function receiveActionApproval(message: ActionApprovalControlMessage) {
   if (!identity) {
     // Gemini can finish delivering context before the renderer receives its session identity.
     stagedActionApproval = message;
+    reportDesktopIdleState();
     return;
   }
   const { sessionId, connectionEpoch, approval: card } = message;
   if (identity?.sessionId !== sessionId || identity.connectionEpoch !== connectionEpoch) return;
   actionApprovalCard.show(card);
   if (card) setChatDrawer(true);
+  reportDesktopIdleState();
 }
 
 function receiveDraftCard(message: DraftCardControlMessage) {
   if (!identity) {
     stagedDraftCard = message;
+    reportDesktopIdleState();
     return;
   }
   const { sessionId, connectionEpoch, draft } = message;
   if (identity.sessionId !== sessionId || identity.connectionEpoch !== connectionEpoch) return;
   draftCard.show(draft);
   if (draft) setChatDrawer(true);
+  reportDesktopIdleState();
 }
 
 function receiveReminderCreate(message: ReminderCreateControlMessage) {
   if (!identity) {
     stagedReminderCreate = message;
+    reportDesktopIdleState();
     return;
   }
   const { sessionId, connectionEpoch, create } = message;
   if (identity.sessionId !== sessionId || identity.connectionEpoch !== connectionEpoch) return;
   reminderCreateCard.show(create);
   if (create) setChatDrawer(true);
+  reportDesktopIdleState();
 }
 
 function receiveReminderMove(message: ReminderMoveControlMessage) {
   if (!identity) {
     stagedReminderMove = message;
+    reportDesktopIdleState();
     return;
   }
   const { sessionId, connectionEpoch, move } = message;
   if (identity.sessionId !== sessionId || identity.connectionEpoch !== connectionEpoch) return;
   reminderMoveCard.show(move);
   if (move) setChatDrawer(true);
+  reportDesktopIdleState();
 }
 
 function receiveReminderPause(message: ReminderPauseControlMessage) {
   if (!identity) {
     stagedReminderPause = message;
+    reportDesktopIdleState();
     return;
   }
   const { sessionId, connectionEpoch, pause } = message;
   if (identity.sessionId !== sessionId || identity.connectionEpoch !== connectionEpoch) return;
   reminderPauseCard.show(pause);
   if (pause) setChatDrawer(true);
+  reportDesktopIdleState();
 }
 
 window.overseer.control.onMessage((raw) => {
@@ -4223,6 +4259,7 @@ async function answerApproval(decision: "approve" | "deny") {
   );
   pendingApproval = undefined;
   approval.dataset.visible = "false";
+  reportDesktopIdleState();
 }
 
 approveButton.addEventListener("click", () => void answerApproval("approve").catch(showError));
@@ -4242,6 +4279,7 @@ async function answerQuestion() {
   }
   questionSubmitting = true;
   questionSubmit.disabled = true;
+  reportDesktopIdleState();
   try {
     await sendCommand(
       "QuestionRespond",
@@ -4257,6 +4295,7 @@ async function answerQuestion() {
   } finally {
     questionSubmitting = false;
     renderQuestion();
+    reportDesktopIdleState();
   }
 }
 
