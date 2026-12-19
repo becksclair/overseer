@@ -14,6 +14,7 @@ import {
   createAnalysisToolBinding,
   type AnalysisSessionStateSnapshot,
   type FlightRecorderReader,
+  type LiveVideoInspector,
   type SubagentsInspector,
   type UsageCostInspector,
   type WorkGraphInspector,
@@ -29,6 +30,7 @@ export type AnalysisModeTurnDeps = {
   flightRecorder?: FlightRecorderReader;
   affectTrace?: Pick<AffectTraceRing, "query">;
   spatialTrace?: Pick<SpatialTraceRing, "query">;
+  liveVideoInspector?: LiveVideoInspector;
   subagents?: SubagentsInspector;
   usage?: UsageCostInspector;
   workGraph?: WorkGraphInspector;
@@ -271,6 +273,7 @@ export class AnalysisModeCoordinator {
           flightRecorder: deps.flightRecorder,
           affectTrace: deps.affectTrace,
           spatialTrace: deps.spatialTrace,
+          liveVideoInspector: deps.liveVideoInspector,
           subagents: deps.subagents,
           usage: deps.usage,
           workGraph: deps.workGraph,

@@ -143,6 +143,7 @@ import { createAnalysisModeAudioGate } from "@overseer/ui/analysis-mode-audio-ga
 import { playAnalysisTransitionTone } from "@overseer/ui/analysis-mode-sound";
 import { createAnalysisModeSwapQueue } from "@overseer/ui/analysis-mode-swap";
 import { bindCamera } from "./camera-ui.ts";
+import { createLiveVideoTransport, type LiveVideoViewState } from "./live-video-transport.ts";
 import {
   bindComputerUseButton,
   createComputerUseController,
@@ -1718,15 +1719,133 @@ const computerUse = createComputerUseController({
   onError: (message) => entry("error", message),
 });
 
+const cameraPanel = element<HTMLElement>("#camera-panel");
+const cameraPreview = element<HTMLVideoElement>("#camera-preview");
 const camera = bindCamera({
   button: element<HTMLButtonElement>("#camera-toggle"),
-  panel: element<HTMLElement>("#camera-panel"),
-  preview: element<HTMLVideoElement>("#camera-preview"),
+  panel: cameraPanel,
+  preview: cameraPreview,
   title: element<HTMLElement>("#camera-title"),
   stop: element<HTMLButtonElement>("#camera-stop"),
   notice: element<HTMLElement>("#camera-notice"),
   live: element<HTMLElement>("#camera-live"),
   getAudioStream: () => microphone,
+});
+
+const screenShareToggle = element<HTMLButtonElement>("#screen-share-toggle");
+const screenSharePanel = element<HTMLElement>("#screen-share-panel");
+const screenSharePreview = element<HTMLVideoElement>("#screen-share-preview");
+const screenShareTitle = element<HTMLElement>("#screen-share-title");
+const screenShareStop = element<HTMLButtonElement>("#screen-share-stop");
+const screenShareNotice = element<HTMLElement>("#screen-share-notice");
+const screenShareLive = element<HTMLElement>("#screen-share-live");
+const SCREEN_SHARE_NOTICE_MS = 8_000;
+let screenShareNoticeTimer: ReturnType<typeof setTimeout> | undefined;
+let shownScreenShareNotice: string | undefined;
+let lastScreenShareAnnouncement = "";
+let attachedCameraTrack: MediaStreamTrack | undefined;
+
+function showScreenShareNotice(text: string | undefined) {
+  if (text === shownScreenShareNotice) return;
+  shownScreenShareNotice = text;
+  if (screenShareNoticeTimer) clearTimeout(screenShareNoticeTimer);
+  screenShareNoticeTimer = undefined;
+  screenShareNotice.textContent = text ?? "";
+  screenShareNotice.hidden = !text;
+  if (text) {
+    screenShareNoticeTimer = setTimeout(() => {
+      screenShareNotice.hidden = true;
+      screenShareNotice.textContent = "";
+    }, SCREEN_SHARE_NOTICE_MS);
+  }
+}
+
+function renderLiveVideo(state: LiveVideoViewState = liveVideo.state()) {
+  const visible = running && voiceProvider === "openai";
+  const phase = state.screenSharePhase;
+  const pressed = phase === "on";
+  const canStart =
+    visible &&
+    identity !== undefined &&
+    activity !== "standby" &&
+    (state.canSendVideo || analysisSwapQueue.isSwapping());
+  screenShareToggle.hidden = !visible;
+  screenShareToggle.disabled = !visible || (phase === "off" && !canStart);
+  screenShareToggle.setAttribute("aria-pressed", String(pressed));
+  screenShareToggle.setAttribute(
+    "aria-label",
+    phase === "on"
+      ? "Share screen: On"
+      : phase === "starting"
+        ? "Share screen: Starting"
+        : "Share screen: Off",
+  );
+  screenShareToggle.title = pressed
+    ? "Stop sharing screen"
+    : !canStart && visible
+      ? "Live video is not available on this call"
+      : "Share screen (view only)";
+  screenShareToggle.dataset.state = phase;
+  screenSharePanel.hidden = phase === "off";
+  screenSharePanel.dataset.state = phase;
+  screenShareTitle.textContent = phase === "on" ? "Sharing screen" : "Starting screen share…";
+
+  const previewStream =
+    phase !== "off" && state.screenShareStream instanceof MediaStream
+      ? state.screenShareStream
+      : null;
+  if (!previewStream) {
+    if (screenSharePreview.srcObject) screenSharePreview.srcObject = null;
+  } else if (screenSharePreview.srcObject !== previewStream) {
+    screenSharePreview.srcObject = previewStream;
+    void screenSharePreview.play().catch(() => {});
+  }
+
+  showScreenShareNotice(visible ? state.notice : undefined);
+  if (state.announcement !== lastScreenShareAnnouncement) {
+    lastScreenShareAnnouncement = state.announcement;
+    screenShareLive.textContent = state.announcement;
+  }
+}
+
+const liveVideo = createLiveVideoTransport({
+  onStopCamera: () => camera.stop("user"),
+  onStateChange: (state) => renderLiveVideo(state),
+});
+
+function syncCameraTrackToLiveVideo() {
+  const state = cameraPanel.dataset.state;
+  if (state === "on") {
+    const stream = cameraPreview.srcObject;
+    const track =
+      stream instanceof MediaStream
+        ? stream.getVideoTracks().find((candidate) => candidate.readyState !== "ended")
+        : undefined;
+    if (track && track !== attachedCameraTrack) {
+      attachedCameraTrack = track;
+      void liveVideo.attachCameraTrack(track).catch(showError);
+    }
+    return;
+  }
+  if (state === "off") {
+    attachedCameraTrack = undefined;
+    void liveVideo.detachCamera().catch(showError);
+  }
+}
+
+new MutationObserver(() => {
+  syncCameraTrackToLiveVideo();
+}).observe(cameraPanel, { attributes: true, attributeFilter: ["data-state"] });
+
+screenShareToggle.addEventListener("click", () => {
+  void liveVideo.toggleScreenShare().catch(showError);
+});
+screenShareStop.addEventListener("click", () => {
+  void liveVideo.stopScreenShare("user").catch(showError);
+});
+window.addEventListener("pagehide", () => {
+  attachedCameraTrack = undefined;
+  void liveVideo.reset();
 });
 
 const ownerFace = bindOwnerFaceEnrollment({
@@ -1757,6 +1876,8 @@ function syncCamera() {
     standby: activity === "standby",
     indicator: bubbleClient.active(),
   });
+  if (activity === "standby") void liveVideo.stopScreenShare("standby");
+  renderLiveVideo();
 }
 
 function commandScope() {
@@ -2767,6 +2888,7 @@ window.overseer.control.onStatus(() => {
   if (lookDialog.open) lookPicker.cancel();
   computerUse.reset(true);
   void camera.stop("connection-changed");
+  void liveVideo.stopScreenShare("call-ended");
   stagedActionApproval = undefined;
   stagedDraftCard = undefined;
   stagedReminderPause = undefined;
@@ -3341,6 +3463,8 @@ function disposeRemoteAudio(
 
 function handleDesktopPeerDisconnected() {
   void camera.stop("call-failed");
+  attachedCameraTrack = undefined;
+  void liveVideo.reset();
   closeFarewell();
   analysisAudioGate.reset();
   lastAnalysisToneActive = false;
@@ -3493,6 +3617,7 @@ const analysisSwapQueue = createAnalysisModeSwapQueue({
         }
       }
     }
+    const videoSwap = await liveVideo.beginSwap();
 
     const closeOutgoingPeer = () => {
       if (peer === oldPeer) peer = undefined;
@@ -3538,6 +3663,7 @@ const analysisSwapQueue = createAnalysisModeSwapQueue({
       if (oldAudio && remoteAudio === oldAudio) oldAudio.muted = false;
       analysisAudioGate.reset();
       installLiveSpeaking(oldEvents.channel);
+      await videoSwap.restore();
     };
 
     const maxAttempts = ctx.mode === "exit" ? 3 : 2;
@@ -3551,6 +3677,7 @@ const analysisSwapQueue = createAnalysisModeSwapQueue({
       const nextEvents = createOpenAiEventChannel(nextPeer, dcid);
       bindOpenAiPeerHandlers(nextPeer, nextEvents);
       for (const track of micTracks) nextPeer.addTrack(track, microphone);
+      const nextVideo = liveVideo.preparePeer(nextPeer);
       let serverSwapped = false;
 
       try {
@@ -3576,6 +3703,7 @@ const analysisSwapQueue = createAnalysisModeSwapQueue({
         // Once the server accepts the swap, it has already retired oldPeer — close oldPeer unconditionally.
         closeOutgoingPeer();
         if (!running || !ctx.isCurrent()) {
+          videoSwap.abandon();
           swappingOutgoingEvents = nextEvents;
           nextEvents.channel.close();
           nextPeer.close();
@@ -3593,13 +3721,16 @@ const analysisSwapQueue = createAnalysisModeSwapQueue({
           sdp: call.answerSdp,
         });
         if (!running || !ctx.isCurrent()) {
+          videoSwap.abandon();
           if (peer === nextPeer) peer = undefined;
           if (eventChannel === nextEvents) eventChannel = undefined;
           swappingOutgoingEvents = nextEvents;
           nextEvents.channel.close();
           nextPeer.close();
           if (swappingOutgoingEvents === nextEvents) swappingOutgoingEvents = undefined;
+          return;
         }
+        await videoSwap.commit(nextPeer, nextVideo);
         return;
       } catch (error) {
         swappingOutgoingEvents = nextEvents;
@@ -3609,6 +3740,7 @@ const analysisSwapQueue = createAnalysisModeSwapQueue({
         if (peer === nextPeer) peer = undefined;
         if (eventChannel === nextEvents) eventChannel = undefined;
         if (serverSwapped) {
+          videoSwap.abandon();
           if (running && ctx.isCurrent()) handleDesktopPeerDisconnected();
           throw error;
         }
@@ -3654,6 +3786,7 @@ async function startMedia(dcid: OwningClientSession["openaiDataChannelId"]) {
   installLiveSpeaking(currentEvents.channel);
   bindOpenAiPeerHandlers(currentPeer, currentEvents);
   for (const track of microphone.getAudioTracks()) currentPeer.addTrack(track, microphone);
+  const preparedVideo = liveVideo.preparePeer(currentPeer);
   await currentPeer.setLocalDescription(await currentPeer.createOffer());
   const call = await window.overseer.createCall(currentPeer.localDescription?.sdp ?? "", dcid, {
     supportsAnalysisSwap: true,
@@ -3663,6 +3796,7 @@ async function startMedia(dcid: OwningClientSession["openaiDataChannelId"]) {
     type: "answer",
     sdp: call.answerSdp,
   });
+  await liveVideo.bindPeer(currentPeer, preparedVideo);
   analyserFrame = requestAnimationFrame(updateOrbAudio);
 }
 
@@ -3677,8 +3811,10 @@ async function stopSession() {
   analysisMode.setCallRunning(false);
   syncDesktopOrb(false);
   void bubbleClient.setAnalysisMode(false).catch(() => {});
-  // First, so the camera is released and its session ended before anything else is torn down.
+  // First, so the camera and live screen share are released before anything else is torn down.
   syncCamera();
+  attachedCameraTrack = undefined;
+  await liveVideo.reset();
   desktopSpeech?.close();
   desktopSpeech = undefined;
   startButtonLabel.textContent = "Start voice";

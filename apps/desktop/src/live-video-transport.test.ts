@@ -1,0 +1,627 @@
+import { describe, expect, test } from "bun:test";
+import {
+  canSendVideoOnTransceiver,
+  createLiveVideoTransport,
+  friendlyScreenShareError,
+  prepareVideoTransceiver,
+  prioritizeH264Codecs,
+  readOutboundVideoStats,
+  type LiveVideoViewState,
+  type RTCStatsReportLike,
+  type VideoCodecCapabilityLike,
+  type VideoPeerLike,
+  type VideoSenderLike,
+  type VideoStreamLike,
+  type VideoTrackLike,
+  type VideoTransceiverLike,
+} from "./live-video-transport.ts";
+
+class FakeVideoTrack implements VideoTrackLike {
+  readonly id: string;
+  readonly kind = "video";
+  readonly label: string;
+  readyState: "live" | "ended" = "live";
+  stopCalls = 0;
+  readonly #listeners = new Set<() => void>();
+
+  constructor(id: string, label = id) {
+    this.id = id;
+    this.label = label;
+  }
+
+  stop() {
+    this.stopCalls += 1;
+    this.readyState = "ended";
+  }
+
+  addEventListener(type: "ended", listener: () => void, options?: { once?: boolean }) {
+    if (type !== "ended") return;
+    if (options?.once) {
+      const wrapped = () => {
+        this.#listeners.delete(wrapped);
+        listener();
+      };
+      this.#listeners.add(wrapped);
+      return;
+    }
+    this.#listeners.add(listener);
+  }
+
+  removeEventListener(type: "ended", listener: () => void) {
+    if (type !== "ended") return;
+    this.#listeners.delete(listener);
+  }
+
+  /** Simulates the browser/OS "Stop sharing" button or hardware unplug. */
+  emitEnded() {
+    this.readyState = "ended";
+    for (const listener of this.#listeners) listener();
+  }
+}
+
+class FakeVideoStream implements VideoStreamLike {
+  readonly tracks: FakeVideoTrack[];
+
+  constructor(...tracks: FakeVideoTrack[]) {
+    this.tracks = tracks;
+  }
+
+  getTracks() {
+    return this.tracks;
+  }
+
+  getVideoTracks() {
+    return this.tracks;
+  }
+}
+
+class FakeVideoSender implements VideoSenderLike {
+  track: VideoTrackLike | null = null;
+  readonly replaceHistory: Array<VideoTrackLike | null> = [];
+  statsReport: RTCStatsReportLike | undefined;
+
+  async replaceTrack(next: VideoTrackLike | null) {
+    this.track = next;
+    this.replaceHistory.push(next);
+  }
+
+  async getStats() {
+    if (!this.statsReport) throw new Error("no sender stats");
+    return this.statsReport;
+  }
+}
+
+class FakeVideoTransceiver implements VideoTransceiverLike {
+  readonly sender = new FakeVideoSender();
+  readonly direction: RTCRtpTransceiverDirection;
+  currentDirection: RTCRtpTransceiverDirection | null;
+  codecPreferences: VideoCodecCapabilityLike[] | undefined;
+  throwOnSetCodecPreferences = false;
+
+  constructor(
+    direction: RTCRtpTransceiverDirection = "sendonly",
+    currentDirection: RTCRtpTransceiverDirection | null = null,
+  ) {
+    this.direction = direction;
+    this.currentDirection = currentDirection;
+  }
+
+  setCodecPreferences(codecs: VideoCodecCapabilityLike[]) {
+    if (this.throwOnSetCodecPreferences) throw new Error("setCodecPreferences unsupported");
+    this.codecPreferences = [...codecs];
+  }
+}
+
+class FakeVideoPeer implements VideoPeerLike {
+  readonly transceivers: FakeVideoTransceiver[] = [];
+  readonly addTransceiverCalls: Array<{ kind: string; init?: RTCRtpTransceiverInit }> = [];
+  statsReport: RTCStatsReportLike | undefined;
+  throwOnGetStats = false;
+
+  addTransceiver(trackOrKind: string, init?: RTCRtpTransceiverInit): FakeVideoTransceiver {
+    this.addTransceiverCalls.push({ kind: trackOrKind, init });
+    const transceiver = new FakeVideoTransceiver(init?.direction ?? "sendrecv", null);
+    this.transceivers.push(transceiver);
+    return transceiver;
+  }
+
+  async getStats(): Promise<RTCStatsReportLike> {
+    if (this.throwOnGetStats || !this.statsReport) throw new Error("stats unavailable");
+    return this.statsReport;
+  }
+}
+
+function statsReportOf(entries: Record<string, Record<string, unknown>>): RTCStatsReportLike {
+  const map = new Map<string, unknown>(Object.entries(entries));
+  return {
+    forEach(cb) {
+      map.forEach((value, key) => cb(value, key));
+    },
+    get(key) {
+      return map.get(key);
+    },
+  };
+}
+
+const SAMPLE_CODECS: VideoCodecCapabilityLike[] = [
+  { mimeType: "video/VP8", clockRate: 90000 },
+  { mimeType: "video/rtx", clockRate: 90000, sdpFmtpLine: "apt=96" },
+  { mimeType: "video/VP9", clockRate: 90000 },
+  {
+    mimeType: "video/H264",
+    clockRate: 90000,
+    sdpFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+  },
+  {
+    mimeType: "video/h264",
+    clockRate: 90000,
+    sdpFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=4d001f",
+  },
+  { mimeType: "video/AV1", clockRate: 90000 },
+];
+
+describe("H.264 codec preference and pre-negotiation", () => {
+  test("prioritizeH264Codecs moves video/H264 first, keeps RTX next, and preserves fallbacks", () => {
+    const ordered = prioritizeH264Codecs(SAMPLE_CODECS);
+    expect(ordered.map((c) => c.mimeType)).toEqual([
+      "video/H264",
+      "video/h264",
+      "video/rtx",
+      "video/VP8",
+      "video/VP9",
+      "video/AV1",
+    ]);
+    // Relative H.264 profile order is preserved.
+    expect(ordered[0]?.sdpFmtpLine).toContain("42e01f");
+    expect(ordered[1]?.sdpFmtpLine).toContain("4d001f");
+  });
+
+  test("prioritizeH264Codecs returns original order when H.264 is absent", () => {
+    const noH264 = [
+      { mimeType: "video/VP8", clockRate: 90000 },
+      { mimeType: "video/VP9", clockRate: 90000 },
+    ];
+    expect(prioritizeH264Codecs(noH264)).toEqual(noH264);
+  });
+
+  test("prepareVideoTransceiver creates sendonly video transceiver with null track and H.264 first", () => {
+    const peer = new FakeVideoPeer();
+    const prepared = prepareVideoTransceiver(peer, {
+      getCapabilities: () => ({ codecs: SAMPLE_CODECS }),
+    });
+
+    expect(peer.addTransceiverCalls).toEqual([{ kind: "video", init: { direction: "sendonly" } }]);
+    expect(prepared.h264Preferred).toBe(true);
+    expect(prepared.transceiver.sender.track).toBeNull();
+    expect(
+      (prepared.transceiver as FakeVideoTransceiver).codecPreferences?.map((c) => c.mimeType),
+    ).toEqual(["video/H264", "video/h264", "video/rtx", "video/VP8", "video/VP9", "video/AV1"]);
+  });
+
+  test("prepareVideoTransceiver gracefully no-ops when capabilities or setCodecPreferences are unavailable", () => {
+    const peer = new FakeVideoPeer();
+    const prepared = prepareVideoTransceiver(peer, { getCapabilities: () => undefined });
+    expect(prepared.h264Preferred).toBe(false);
+    expect(prepared.transceiver.sender.track).toBeNull();
+
+    const throwingPeer: VideoPeerLike = {
+      addTransceiver() {
+        const t = new FakeVideoTransceiver("sendonly", null);
+        t.throwOnSetCodecPreferences = true;
+        return t;
+      },
+    };
+    const fallback = prepareVideoTransceiver(throwingPeer, {
+      getCapabilities: () => ({ codecs: SAMPLE_CODECS }),
+    });
+    expect(fallback.h264Preferred).toBe(false);
+    expect(fallback.transceiver.sender.track).toBeNull();
+  });
+
+  test("canSendVideoOnTransceiver allows only sendonly and sendrecv", () => {
+    expect(canSendVideoOnTransceiver(new FakeVideoTransceiver("sendonly", "sendonly"))).toBe(true);
+    expect(canSendVideoOnTransceiver(new FakeVideoTransceiver("sendonly", "sendrecv"))).toBe(true);
+    expect(canSendVideoOnTransceiver(new FakeVideoTransceiver("sendonly", "inactive"))).toBe(false);
+    expect(canSendVideoOnTransceiver(new FakeVideoTransceiver("sendonly", "recvonly"))).toBe(false);
+    expect(canSendVideoOnTransceiver(new FakeVideoTransceiver("sendonly", "stopped"))).toBe(false);
+    expect(canSendVideoOnTransceiver(new FakeVideoTransceiver("sendonly", null))).toBe(false);
+    expect(canSendVideoOnTransceiver(undefined)).toBe(false);
+  });
+});
+
+describe("zero-restart camera toggle and screen share switching", () => {
+  test("starts idle with null video track, attaches camera without restart, and detaches + stops on off", async () => {
+    const peer = new FakeVideoPeer();
+    const transport = createLiveVideoTransport({
+      getCapabilities: () => ({ codecs: SAMPLE_CODECS }),
+    });
+    const prepared = transport.preparePeer(peer);
+    const transceiver = prepared.transceiver as FakeVideoTransceiver;
+    transceiver.currentDirection = "sendonly";
+
+    expect(await transport.bindPeer(peer, prepared)).toBe(true);
+    expect(transceiver.sender.track).toBeNull();
+    expect(transport.snapshot()).toMatchObject({
+      source: "none",
+      trackAttached: false,
+      canSendVideo: true,
+      h264Preferred: true,
+      currentDirection: "sendonly",
+    });
+
+    const camTrack = new FakeVideoTrack("cam-1");
+    expect(await transport.attachCameraTrack(camTrack)).toEqual({ attached: true });
+    expect(transceiver.sender.track).toBe(camTrack);
+    expect(transport.state().source).toBe("camera");
+    expect(transport.state().trackAttached).toBe(true);
+
+    await transport.detachCamera();
+    expect(transceiver.sender.track).toBeNull();
+    expect(camTrack.stopCalls).toBe(1);
+    expect(transport.state().source).toBe("none");
+    expect(transport.state().trackAttached).toBe(false);
+  });
+
+  test("guards track attachment when remote SDP answer rejects video (inactive/stopped)", async () => {
+    const peer = new FakeVideoPeer();
+    const transport = createLiveVideoTransport({
+      getCapabilities: () => ({ codecs: SAMPLE_CODECS }),
+    });
+    const prepared = transport.preparePeer(peer);
+    const transceiver = prepared.transceiver as FakeVideoTransceiver;
+    transceiver.currentDirection = "inactive";
+
+    expect(await transport.bindPeer(peer, prepared)).toBe(false);
+    const camTrack = new FakeVideoTrack("cam-rejected");
+    const result = await transport.attachCameraTrack(camTrack);
+    expect(result).toEqual({ attached: false, reason: "negotiated-direction-disallows-send" });
+    expect(transceiver.sender.track).toBeNull();
+    expect(transceiver.sender.replaceHistory).toEqual([]);
+  });
+
+  test("screen share acquires display media, switches cleanly with camera on one sender, and handles OS Stop sharing", async () => {
+    const peer = new FakeVideoPeer();
+    const states: LiveVideoViewState[] = [];
+    let cameraStoppedCount = 0;
+    let displayCalls: DisplayMediaStreamOptions[] = [];
+    let nextDisplayStream: FakeVideoStream | undefined;
+
+    const transport = createLiveVideoTransport({
+      getCapabilities: () => ({ codecs: SAMPLE_CODECS }),
+      getDisplayMedia: async (constraints) => {
+        displayCalls.push(constraints);
+        if (!nextDisplayStream) throw new Error("no mock display stream");
+        return nextDisplayStream;
+      },
+      onStopCamera: async () => {
+        cameraStoppedCount += 1;
+      },
+      onStateChange: (state) => states.push(state),
+    });
+
+    const prepared = transport.preparePeer(peer);
+    const transceiver = prepared.transceiver as FakeVideoTransceiver;
+    transceiver.currentDirection = "sendonly";
+    await transport.bindPeer(peer, prepared);
+
+    // 1. Start camera first.
+    const camTrack1 = new FakeVideoTrack("cam-1");
+    await transport.attachCameraTrack(camTrack1);
+    expect(transceiver.sender.track).toBe(camTrack1);
+
+    // 2. Switch to live screen share -> stops camera cleanly and replaces on the SAME sender.
+    const screenTrack1 = new FakeVideoTrack("screen-1", "Entire Screen");
+    nextDisplayStream = new FakeVideoStream(screenTrack1);
+    const started = await transport.startScreenShare();
+    expect(started).toEqual({ started: true });
+    expect(displayCalls).toEqual([{ video: true, audio: false }]);
+    expect(cameraStoppedCount).toBe(1);
+    expect(camTrack1.stopCalls).toBe(1);
+    expect(transceiver.sender.track).toBe(screenTrack1);
+    expect(transport.state()).toMatchObject({
+      source: "screen",
+      screenSharePhase: "on",
+      trackAttached: true,
+    });
+
+    // 3. Switch back to camera -> stops screen share track cleanly and replaces on the SAME sender.
+    const camTrack2 = new FakeVideoTrack("cam-2");
+    await transport.attachCameraTrack(camTrack2);
+    expect(screenTrack1.stopCalls).toBe(1);
+    expect(transceiver.sender.track).toBe(camTrack2);
+    expect(transport.state()).toMatchObject({
+      source: "camera",
+      screenSharePhase: "off",
+      screenShareStream: null,
+      trackAttached: true,
+    });
+
+    // 4. Start screen share again and simulate OS/browser "Stop sharing" button (track ended).
+    const screenTrack2 = new FakeVideoTrack("screen-2");
+    nextDisplayStream = new FakeVideoStream(screenTrack2);
+    await transport.startScreenShare();
+    expect(transceiver.sender.track).toBe(screenTrack2);
+
+    screenTrack2.emitEnded();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(transceiver.sender.track).toBeNull();
+    expect(transport.state()).toMatchObject({
+      source: "none",
+      screenSharePhase: "off",
+      screenShareStream: null,
+      trackAttached: false,
+      notice: "Screen sharing stopped.",
+    });
+    expect(states.length).toBeGreaterThan(0);
+  });
+
+  test("gracefully handles display permission denial and Electron desktopCapturer errors without breaking active camera or call", async () => {
+    const peer = new FakeVideoPeer();
+    let errorToThrow: Error = Object.assign(new Error("Permission denied"), {
+      name: "NotAllowedError",
+    });
+    let cameraStopped = false;
+
+    const transport = createLiveVideoTransport({
+      getCapabilities: () => ({ codecs: SAMPLE_CODECS }),
+      getDisplayMedia: async () => {
+        throw errorToThrow;
+      },
+      onStopCamera: () => {
+        cameraStopped = true;
+      },
+    });
+    const prepared = transport.preparePeer(peer);
+    (prepared.transceiver as FakeVideoTransceiver).currentDirection = "sendonly";
+    await transport.bindPeer(peer, prepared);
+
+    const camTrack = new FakeVideoTrack("cam-active");
+    await transport.attachCameraTrack(camTrack);
+
+    const denied = await transport.startScreenShare();
+    expect(denied.started).toBe(false);
+    expect(denied.reason).toContain("denied");
+    expect(cameraStopped).toBe(false);
+    expect(camTrack.stopCalls).toBe(0);
+    expect((prepared.transceiver as FakeVideoTransceiver).sender.track).toBe(camTrack);
+    expect(transport.state().source).toBe("camera");
+    expect(transport.state().screenSharePhase).toBe("off");
+
+    errorToThrow = Object.assign(new Error("desktopCapturer handler missing"), {
+      name: "NotSupportedError",
+    });
+    const unsupported = await transport.startScreenShare();
+    expect(unsupported.started).toBe(false);
+    expect(unsupported.reason).toContain("not available");
+    expect((prepared.transceiver as FakeVideoTransceiver).sender.track).toBe(camTrack);
+    expect(
+      friendlyScreenShareError(Object.assign(new Error("cancel"), { name: "AbortError" })),
+    ).toBe("Screen sharing was cancelled.");
+  });
+
+  test("cancelling or resetting while display picker is open immediately stops the late stream", async () => {
+    const peer = new FakeVideoPeer();
+    let resolveDisplay!: (stream: VideoStreamLike) => void;
+    const transport = createLiveVideoTransport({
+      getCapabilities: () => ({ codecs: SAMPLE_CODECS }),
+      getDisplayMedia: () =>
+        new Promise<VideoStreamLike>((resolve) => {
+          resolveDisplay = resolve;
+        }),
+    });
+    const prepared = transport.preparePeer(peer);
+    (prepared.transceiver as FakeVideoTransceiver).currentDirection = "sendonly";
+    await transport.bindPeer(peer, prepared);
+
+    const pending = transport.startScreenShare();
+    expect(transport.state().screenSharePhase).toBe("starting");
+
+    await transport.reset();
+    const lateTrack = new FakeVideoTrack("late-screen");
+    resolveDisplay(new FakeVideoStream(lateTrack));
+    const outcome = await pending;
+
+    expect(outcome).toEqual({ started: false, reason: "cancelled" });
+    expect(lateTrack.stopCalls).toBe(1);
+    expect(transport.state().source).toBe("none");
+  });
+});
+
+describe("Analysis Mode hot-swap video continuity", () => {
+  test("transfers active camera track continuously across enter and exit swaps without stopping the track", async () => {
+    const transport = createLiveVideoTransport({
+      getCapabilities: () => ({ codecs: SAMPLE_CODECS }),
+    });
+
+    // Initial voice peer
+    const peer1 = new FakeVideoPeer();
+    const prep1 = transport.preparePeer(peer1);
+    const tx1 = prep1.transceiver as FakeVideoTransceiver;
+    tx1.currentDirection = "sendonly";
+    await transport.bindPeer(peer1, prep1);
+
+    const camTrack = new FakeVideoTrack("live-cam");
+    await transport.attachCameraTrack(camTrack);
+    expect(tx1.sender.track).toBe(camTrack);
+
+    // Enter Analysis Mode swap
+    const enterSwap = await transport.beginSwap();
+    expect(tx1.sender.track).toBeNull();
+    expect(camTrack.stopCalls).toBe(0);
+
+    const peer2 = new FakeVideoPeer();
+    const prep2 = transport.preparePeer(peer2);
+    const tx2 = prep2.transceiver as FakeVideoTransceiver;
+    expect(tx2.sender.track).toBeNull();
+    expect(prep2.h264Preferred).toBe(true);
+    tx2.currentDirection = "sendonly";
+
+    expect(await enterSwap.commit(peer2, prep2)).toEqual({ attached: true });
+    expect(tx2.sender.track).toBe(camTrack);
+    expect(camTrack.stopCalls).toBe(0);
+    expect(transport.state().source).toBe("camera");
+
+    // Exit Analysis Mode swap
+    const exitSwap = await transport.beginSwap();
+    expect(tx2.sender.track).toBeNull();
+    expect(camTrack.stopCalls).toBe(0);
+
+    const peer3 = new FakeVideoPeer();
+    const prep3 = transport.preparePeer(peer3);
+    const tx3 = prep3.transceiver as FakeVideoTransceiver;
+    tx3.currentDirection = "sendrecv";
+
+    expect(await exitSwap.commit(peer3, prep3)).toEqual({ attached: true });
+    expect(tx3.sender.track).toBe(camTrack);
+    expect(camTrack.stopCalls).toBe(0);
+    expect(transport.state().trackAttached).toBe(true);
+  });
+
+  test("transfers active live screen share across Analysis Mode swaps and restores safely if a swap fails", async () => {
+    const screenTrack = new FakeVideoTrack("live-screen");
+    const transport = createLiveVideoTransport({
+      getCapabilities: () => ({ codecs: SAMPLE_CODECS }),
+      getDisplayMedia: async () => new FakeVideoStream(screenTrack),
+    });
+
+    const peer1 = new FakeVideoPeer();
+    const prep1 = transport.preparePeer(peer1);
+    const tx1 = prep1.transceiver as FakeVideoTransceiver;
+    tx1.currentDirection = "sendonly";
+    await transport.bindPeer(peer1, prep1);
+
+    await transport.startScreenShare();
+    expect(tx1.sender.track).toBe(screenTrack);
+
+    // Swap attempt fails before server commits -> restore() re-attaches on oldPeer.
+    const failedSwap = await transport.beginSwap();
+    expect(tx1.sender.track).toBeNull();
+    expect(screenTrack.stopCalls).toBe(0);
+    expect(await failedSwap.restore()).toEqual({ restored: true });
+    expect(tx1.sender.track).toBe(screenTrack);
+    expect(screenTrack.stopCalls).toBe(0);
+
+    // Superseded swap: swap1 begins, swap2 supersedes it, swap1's stale commit is ignored, swap2 attaches cleanly.
+    const swap1 = await transport.beginSwap();
+    const swap2 = await transport.beginSwap();
+    const stalePeer = new FakeVideoPeer();
+    const stalePrep = transport.preparePeer(stalePeer);
+    (stalePrep.transceiver as FakeVideoTransceiver).currentDirection = "sendonly";
+    expect(await swap1.commit(stalePeer, stalePrep)).toEqual({ attached: false });
+    expect((stalePrep.transceiver as FakeVideoTransceiver).sender.track).toBeNull();
+
+    const finalPeer = new FakeVideoPeer();
+    const finalPrep = transport.preparePeer(finalPeer);
+    (finalPrep.transceiver as FakeVideoTransceiver).currentDirection = "sendonly";
+    expect(await swap2.commit(finalPeer, finalPrep)).toEqual({ attached: true });
+    expect((finalPrep.transceiver as FakeVideoTransceiver).sender.track).toBe(screenTrack);
+    expect(screenTrack.stopCalls).toBe(0);
+  });
+});
+
+describe("outbound-rtp WebRTC video stats", () => {
+  test("extracts H.264 codec, bytesSent, framesEncoded, framesSent, fps, and currentDirection", async () => {
+    let clock = 10_000;
+    const peer = new FakeVideoPeer();
+    const transport = createLiveVideoTransport({
+      getCapabilities: () => ({ codecs: SAMPLE_CODECS }),
+      now: () => clock,
+    });
+    const prepared = transport.preparePeer(peer);
+    const tx = prepared.transceiver as FakeVideoTransceiver;
+    tx.currentDirection = "sendonly";
+    await transport.bindPeer(peer, prepared);
+
+    peer.statsReport = statsReportOf({
+      "codec-h264": { id: "codec-h264", type: "codec", mimeType: "video/H264" },
+      "out-audio": { id: "out-audio", type: "outbound-rtp", kind: "audio", bytesSent: 9999 },
+      "out-video": {
+        id: "out-video",
+        type: "outbound-rtp",
+        kind: "video",
+        codecId: "codec-h264",
+        bytesSent: 184320,
+        framesEncoded: 30,
+        framesSent: 30,
+        framesPerSecond: 15.24,
+      },
+    });
+
+    const first = await transport.readStats();
+    expect(first).toEqual({
+      bytesSent: 184320,
+      framesEncoded: 30,
+      framesSent: 30,
+      fps: 15.2,
+      codec: "video/H264",
+      currentDirection: "sendonly",
+      timestampMs: 10_000,
+    });
+
+    // When framesPerSecond is omitted on the next sample, delta fps is computed from framesSent.
+    clock = 12_000;
+    peer.statsReport = statsReportOf({
+      "codec-h264": { id: "codec-h264", type: "codec", mimeType: "video/H264" },
+      "out-video": {
+        id: "out-video",
+        type: "outbound-rtp",
+        kind: "video",
+        codecId: "codec-h264",
+        bytesSent: 368640,
+        framesEncoded: 60,
+        framesSent: 60,
+      },
+    });
+    const second = await transport.readStats();
+    expect(second).toMatchObject({
+      bytesSent: 368640,
+      framesEncoded: 60,
+      framesSent: 60,
+      fps: 15,
+      codec: "video/H264",
+      currentDirection: "sendonly",
+    });
+
+    // Gracefully returns null when stats are missing or throw.
+    peer.throwOnGetStats = true;
+    expect(await readOutboundVideoStats(peer, tx)).toBeNull();
+  });
+});
+
+describe("desktop live video and screen share page wiring", () => {
+  test("renderer.html adds a theme-aware view-only Share screen control distinct from Computer Use", async () => {
+    const html = await Bun.file(new URL("../renderer.html", import.meta.url)).text();
+    const css = await Bun.file(new URL("./ambient-app.css", import.meta.url)).text();
+    const app = await Bun.file(new URL("./desktop-app.ts", import.meta.url)).text();
+
+    const button = html.match(/<button[^>]*id="screen-share-toggle"[^>]*>/s)?.[0] ?? "";
+    expect(button).toContain('aria-pressed="false"');
+    expect(button).toContain('aria-label="Share screen: Off"');
+    expect(button).toMatch(/\bhidden\b/);
+    expect(button).toMatch(/\bdisabled\b/);
+    expect(html.indexOf('id="screen-share-toggle"')).toBeGreaterThan(
+      html.indexOf('id="camera-toggle"'),
+    );
+    expect(html.indexOf('id="screen-share-toggle"')).toBeLessThan(
+      html.indexOf('id="operator-picker-root"'),
+    );
+    expect(html).toContain('id="screen-share-panel"');
+    expect(html).toContain('id="screen-share-stop"');
+    expect(css).toContain('.icon-button--screen-share[aria-pressed="true"]::after');
+    expect(css).toContain(".screen-share-panel__video");
+
+    // Pre-negotiates video transceiver before createOffer in both startMedia and analysisSwapQueue.
+    expect(app).toContain("const preparedVideo = liveVideo.preparePeer(currentPeer);");
+    expect(app.indexOf("const preparedVideo = liveVideo.preparePeer(currentPeer);")).toBeLessThan(
+      app.indexOf("await currentPeer.setLocalDescription(await currentPeer.createOffer());"),
+    );
+    expect(app).toContain("const nextVideo = liveVideo.preparePeer(nextPeer);");
+    expect(app.indexOf("const nextVideo = liveVideo.preparePeer(nextPeer);")).toBeLessThan(
+      app.indexOf("await nextPeer.setLocalDescription(await nextPeer.createOffer());"),
+    );
+    expect(app).toContain("const videoSwap = await liveVideo.beginSwap();");
+    expect(app).toContain("await videoSwap.commit(nextPeer, nextVideo);");
+    expect(app).toContain("await videoSwap.restore();");
+  });
+});

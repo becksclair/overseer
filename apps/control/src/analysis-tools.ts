@@ -114,6 +114,54 @@ export type WorkGraphInspector = {
   snapshot(sessionId: string): WorkGraphSnapshot;
 };
 
+export type LiveVideoSourceKind = "none" | "camera" | "screen";
+
+export type LiveVideoOutboundWebRtcStats = {
+  bytesSent: number;
+  framesEncoded: number;
+  framesSent: number;
+  fps?: number | null;
+  codec?: string | null;
+  currentDirection?: string | null;
+  reportedAt?: string | null;
+  reportedAtMs?: number | null;
+};
+
+export type LiveVideoFrameMetadata = {
+  timestampMs: number;
+  at?: string;
+  ageMs?: number;
+  width: number;
+  height: number;
+  facing?: "user" | "environment" | null;
+  pose?: SpatialPoseSummary | null;
+};
+
+export type LiveVideoCompactionMarker = {
+  at?: string;
+  timestampMs?: number;
+  beforeRatio?: number | null;
+  afterRatio?: number | null;
+};
+
+export type LiveVideoInspectionSnapshot = {
+  sessionId?: string;
+  activeSource: LiveVideoSourceKind;
+  cameraActive: boolean;
+  standby?: boolean;
+  liveContextUsageRatio?: number | null;
+  recentCompaction?: LiveVideoCompactionMarker | null;
+  latestFrame?: LiveVideoFrameMetadata | null;
+  outboundWebRtc?: LiveVideoOutboundWebRtcStats | null;
+  note?: string | null;
+};
+
+export type LiveVideoInspector = {
+  inspect(
+    sessionId: string,
+  ): LiveVideoInspectionSnapshot | undefined | Promise<LiveVideoInspectionSnapshot | undefined>;
+};
+
 export type AnalysisToolDeps = {
   sessionId: string;
   locale?: VoiceLocale;
@@ -121,6 +169,7 @@ export type AnalysisToolDeps = {
   flightRecorder?: FlightRecorderReader;
   affectTrace?: Pick<AffectTraceRing, "query">;
   spatialTrace?: Pick<SpatialTraceRing, "query">;
+  liveVideoInspector?: LiveVideoInspector;
   subagents?: SubagentsInspector;
   usage?: UsageCostInspector;
   workGraph?: WorkGraphInspector;
@@ -162,6 +211,7 @@ const spatialHistoryArgs = z.strictObject({
     .optional(),
   limit: z.number().int().min(1).max(60).optional(),
 });
+const liveVideoArgs = z.strictObject({});
 const sessionStateArgs = z.strictObject({});
 const workGraphArgs = z.strictObject({});
 const usageCostArgs = z.strictObject({
@@ -195,6 +245,13 @@ const inspectSpatialHistoryTool = {
   description:
     "Read bounded recent RAM-only mobile spatial telemetry (heading, tilt, IMU blur drops, turns, look-ray cone candidates, VPS/GPS source lock, and affect pose-gate decisions) with zero image bytes or raw coordinates.",
   inputSchema: spatialHistoryArgs,
+  validateRawArguments: true as const,
+};
+const inspectLiveVideoTool = {
+  name: "inspect_live_video",
+  description:
+    "Read grounded live video transport and camera pipeline evidence for this session: active video source (none, camera, or screen), camera active flag, standby and recent compaction markers (liveContextUsageRatio, standby), latest RAM frame metadata (timestamp, ageMs, dimensions, facing, pose summary — never raw coordinates or image bytes), and outbound WebRTC H.264 video stats (bytesSent, framesEncoded, framesSent, fps, codec, currentDirection) when reported by the owning client.",
+  inputSchema: liveVideoArgs,
   validateRawArguments: true as const,
 };
 const inspectSubagentsTool = {
@@ -237,6 +294,7 @@ const analysisToolNames = new Set([
   inspectFlightRecorderTool.name,
   inspectAffectHistoryTool.name,
   inspectSpatialHistoryTool.name,
+  inspectLiveVideoTool.name,
   inspectSubagentsTool.name,
   inspectUsageCostTool.name,
   inspectWorkGraphTool.name,
@@ -488,6 +546,144 @@ function enrichQueryWithLocalTime(
     localNow: clock.localNow,
     [listKey]: enriched,
   });
+}
+
+function safePoseSummary(pose: SpatialPoseSummary | null | undefined): SpatialPoseSummary | null {
+  if (!pose || typeof pose !== "object") return null;
+  const summary: SpatialPoseSummary = {};
+  if (pose.facing === "user" || pose.facing === "environment") summary.facing = pose.facing;
+  if (typeof pose.headingDeg === "number" && Number.isFinite(pose.headingDeg))
+    summary.headingDeg = Math.round(pose.headingDeg * 100) / 100;
+  if (typeof pose.headingSector === "string" && pose.headingSector.trim())
+    summary.headingSector = pose.headingSector.trim();
+  if (typeof pose.pitchDeg === "number" && Number.isFinite(pose.pitchDeg))
+    summary.pitchDeg = Math.round(pose.pitchDeg * 100) / 100;
+  if (typeof pose.rollDeg === "number" && Number.isFinite(pose.rollDeg))
+    summary.rollDeg = Math.round(pose.rollDeg * 100) / 100;
+  if (typeof pose.angularVelDegPerSec === "number" && Number.isFinite(pose.angularVelDegPerSec))
+    summary.angularVelDegPerSec = Math.round(pose.angularVelDegPerSec * 100) / 100;
+  if (typeof pose.motionStable === "boolean") summary.motionStable = pose.motionStable;
+  if (pose.locationSource === "gps" || pose.locationSource === "vps")
+    summary.locationSource = pose.locationSource;
+  if (typeof pose.accuracyM === "number" && Number.isFinite(pose.accuracyM))
+    summary.accuracyM = Math.round(pose.accuracyM * 100) / 100;
+  if (typeof pose.headingAccuracyDeg === "number" && Number.isFinite(pose.headingAccuracyDeg))
+    summary.headingAccuracyDeg = Math.round(pose.headingAccuracyDeg * 100) / 100;
+  if (typeof pose.locationAgeMs === "number" && Number.isFinite(pose.locationAgeMs))
+    summary.locationAgeMs = Math.max(0, Math.round(pose.locationAgeMs));
+  if (pose.tracking === "normal" || pose.tracking === "limited" || pose.tracking === "none")
+    summary.tracking = pose.tracking;
+  return Object.keys(summary).length > 0 ? summary : null;
+}
+
+function sanitizeLiveVideoFrame(
+  frame: LiveVideoFrameMetadata | null | undefined,
+  nowMs: number,
+  timeZone: string,
+  locale?: VoiceLocale | null,
+) {
+  if (!frame || typeof frame !== "object") return null;
+  if (typeof frame.timestampMs !== "number" || !Number.isFinite(frame.timestampMs)) return null;
+  const timestampMs = Math.round(frame.timestampMs);
+  const width =
+    typeof frame.width === "number" && Number.isFinite(frame.width) && frame.width > 0
+      ? Math.round(frame.width)
+      : 0;
+  const height =
+    typeof frame.height === "number" && Number.isFinite(frame.height) && frame.height > 0
+      ? Math.round(frame.height)
+      : 0;
+  const ageMs =
+    typeof frame.ageMs === "number" && Number.isFinite(frame.ageMs)
+      ? Math.max(0, Math.round(frame.ageMs))
+      : Math.max(0, Math.round(nowMs - timestampMs));
+  const pose = safePoseSummary(frame.pose);
+  const facing =
+    frame.facing === "user" || frame.facing === "environment"
+      ? frame.facing
+      : (pose?.facing ?? null);
+  return {
+    timestampMs,
+    at: typeof frame.at === "string" && frame.at ? frame.at : new Date(timestampMs).toISOString(),
+    localTime: formatAnalysisLocalTime(timestampMs, nowMs, timeZone, locale),
+    ageMs,
+    dimensions: { width, height },
+    facing,
+    pose,
+  };
+}
+
+function nonNegativeStatInt(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.round(value) : 0;
+}
+
+function clampedRatio(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value)
+    ? Math.round(Math.max(0, Math.min(1, value)) * 1000) / 1000
+    : null;
+}
+
+function sanitizeOutboundWebRtcStats(
+  stats: LiveVideoOutboundWebRtcStats | null | undefined,
+  nowMs: number,
+  timeZone: string,
+  locale?: VoiceLocale | null,
+) {
+  if (!stats || typeof stats !== "object") return null;
+  const fps =
+    typeof stats.fps === "number" && Number.isFinite(stats.fps) && stats.fps >= 0
+      ? Math.round(stats.fps * 10) / 10
+      : null;
+  const reportedAtMs =
+    typeof stats.reportedAtMs === "number" && Number.isFinite(stats.reportedAtMs)
+      ? Math.round(stats.reportedAtMs)
+      : typeof stats.reportedAt === "string" && Number.isFinite(Date.parse(stats.reportedAt))
+        ? Date.parse(stats.reportedAt)
+        : null;
+  return {
+    bytesSent: nonNegativeStatInt(stats.bytesSent),
+    framesEncoded: nonNegativeStatInt(stats.framesEncoded),
+    framesSent: nonNegativeStatInt(stats.framesSent),
+    fps,
+    codec: typeof stats.codec === "string" && stats.codec.trim() ? stats.codec.trim() : null,
+    currentDirection:
+      typeof stats.currentDirection === "string" && stats.currentDirection.trim()
+        ? stats.currentDirection.trim()
+        : null,
+    ...(reportedAtMs !== null
+      ? {
+          reportedAtMs,
+          reportedAt: new Date(reportedAtMs).toISOString(),
+          localTime: formatAnalysisLocalTime(reportedAtMs, nowMs, timeZone, locale),
+        }
+      : {}),
+  };
+}
+
+function sanitizeCompactionMarker(
+  compaction: LiveVideoCompactionMarker | null | undefined,
+  nowMs: number,
+  timeZone: string,
+  locale?: VoiceLocale | null,
+) {
+  if (!compaction || typeof compaction !== "object") return null;
+  const timestampMs =
+    typeof compaction.timestampMs === "number" && Number.isFinite(compaction.timestampMs)
+      ? Math.round(compaction.timestampMs)
+      : typeof compaction.at === "string" && Number.isFinite(Date.parse(compaction.at))
+        ? Date.parse(compaction.at)
+        : undefined;
+  return {
+    ...(timestampMs !== undefined
+      ? {
+          timestampMs,
+          at: new Date(timestampMs).toISOString(),
+          localTime: formatAnalysisLocalTime(timestampMs, nowMs, timeZone, locale),
+        }
+      : {}),
+    beforeRatio: clampedRatio(compaction.beforeRatio),
+    afterRatio: clampedRatio(compaction.afterRatio),
+  };
 }
 
 export function collectAnalysisSecrets(
@@ -781,6 +977,7 @@ export function createAnalysisToolBinding(deps: AnalysisToolDeps): OperatorToolB
       inspectFlightRecorderTool,
       inspectAffectHistoryTool,
       inspectSpatialHistoryTool,
+      inspectLiveVideoTool,
       inspectSubagentsTool,
       inspectUsageCostTool,
       inspectWorkGraphTool,
@@ -855,6 +1052,75 @@ export function createAnalysisToolBinding(deps: AnalysisToolDeps): OperatorToolB
           resolvedTimeZone(deps.timeZone),
           deps.locale,
         );
+      }
+
+      if (name === inspectLiveVideoTool.name) {
+        const parsed = liveVideoArgs.safeParse(rawArgs);
+        if (!parsed.success)
+          return denied("INVALID_ARGUMENTS", invalidArguments(name, parsed.error));
+        if (!deps.liveVideoInspector) {
+          return {
+            sessionId: deps.sessionId,
+            available: false,
+            activeSource: "none" as const,
+            cameraActive: false,
+            reason: "Live video telemetry is not configured for this daemon.",
+          };
+        }
+        const inspected = await deps.liveVideoInspector.inspect(deps.sessionId);
+        if (!inspected) {
+          return {
+            sessionId: deps.sessionId,
+            available: false,
+            activeSource: "none" as const,
+            cameraActive: false,
+            reason: "Live video telemetry is not available for this session.",
+          };
+        }
+        const nowMs = deps.now?.() ?? Date.now();
+        const tz = resolvedTimeZone(deps.timeZone);
+        const needsStateFallback =
+          inspected.standby === undefined || inspected.liveContextUsageRatio === undefined;
+        const fallbackState = needsStateFallback ? await deps.getSessionState() : undefined;
+        const activeSource: LiveVideoSourceKind =
+          inspected.activeSource === "camera" || inspected.activeSource === "screen"
+            ? inspected.activeSource
+            : "none";
+        const standby = inspected.standby ?? fallbackState?.standby ?? false;
+        const rawUsageRatio =
+          inspected.liveContextUsageRatio !== undefined
+            ? inspected.liveContextUsageRatio
+            : (fallbackState?.liveContextUsageRatio ?? null);
+        const liveContextUsageRatio =
+          typeof rawUsageRatio === "number" && Number.isFinite(rawUsageRatio)
+            ? Math.round(Math.max(0, Math.min(1, rawUsageRatio)) * 1000) / 1000
+            : null;
+        const payload = {
+          sessionId: deps.sessionId,
+          available: true,
+          clock: buildAnalysisLocalClock(nowMs, tz, deps.locale),
+          activeSource,
+          cameraActive: inspected.cameraActive === true,
+          standby,
+          liveContextUsageRatio,
+          recentCompaction: sanitizeCompactionMarker(
+            inspected.recentCompaction,
+            nowMs,
+            tz,
+            deps.locale,
+          ),
+          latestFrame: sanitizeLiveVideoFrame(inspected.latestFrame, nowMs, tz, deps.locale),
+          outboundWebRtc: sanitizeOutboundWebRtcStats(
+            inspected.outboundWebRtc,
+            nowMs,
+            tz,
+            deps.locale,
+          ),
+          ...(typeof inspected.note === "string" && inspected.note.trim()
+            ? { note: inspected.note.trim() }
+            : {}),
+        };
+        return sanitize(payload, secrets());
       }
 
       if (name === inspectSubagentsTool.name) {
