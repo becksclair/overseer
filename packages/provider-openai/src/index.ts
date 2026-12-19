@@ -3987,9 +3987,9 @@ export class OpenAiLiveGateway {
   }
 
   private discardOverlap(call: ActiveCall, turn: OpenTurn) {
+    if (turn.recallEligible) this.diagnose(call, "turn.discard", { replyId: turn.reply?.id });
     if (!turn.pendingOutput) return;
     turn.pendingOutput = undefined;
-    this.diagnose(call, "turn.discard", { replyId: turn.reply?.id });
     if (call.open.assistant) this.finishTurn(call, "assistant", "interrupted");
   }
 

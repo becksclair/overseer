@@ -2517,6 +2517,7 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
             expect(offers.join("")).not.toContain("private-source");
           } else {
             expect(changes.at(-1)).toMatchObject({ active: false, swapGeneration: 3 });
+            expect(diagnostics).toContainEqual(expect.objectContaining({ type: "turn.discard" }));
             expect(sockets.at(-1)!.sent).toContainEqual(
               expect.objectContaining({
                 type: "session.commentary.append",
