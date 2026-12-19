@@ -454,6 +454,9 @@ test("Spanish Desktop instant commands match alongside English", () => {
 test("Spanish backchannels are offer backchannels and prompt exports keep English aliases", () => {
   for (const text of ["ajá", "Ajá.", "aja", "¡ajá!"]) expect(isOfferBackchannel(text)).toBe(true);
   expect(analysisVoicePrompts("es-ES").enterCommentary).toContain(
+    "Di solo «Modo análisis activo. Por privacidad, la llamada terminará al salir.»",
+  );
+  expect(analysisVoicePrompts("es-ES").bareSessionEnterGreeting).toContain(
     "Di solo «Modo análisis activo.»",
   );
   expect(analysisVoicePrompts("es-ES").bareSessionInstructions("Marta")).toContain(
@@ -462,7 +465,12 @@ test("Spanish backchannels are offer backchannels and prompt exports keep Englis
   // Tier-1 non-swap enterInstruction is sent via session.instructions.append (MAX_APPEND_CHARS = 1600).
   expect(analysisVoicePrompts("en").enterInstruction.length).toBeLessThanOrEqual(1_600);
   expect(analysisVoicePrompts("es-ES").enterInstruction.length).toBeLessThanOrEqual(1_600);
-  expect(ANALYSIS_MODE_ENTER_COMMENTARY).toContain('Say only "Analysis mode active."');
+  expect(ANALYSIS_MODE_ENTER_COMMENTARY).toContain(
+    'Say only "Analysis mode active. For privacy, exiting will end this call."',
+  );
+  expect(analysisVoicePrompts("en").bareSessionEnterGreeting).toContain(
+    'Say only "Analysis mode active."',
+  );
   expect(formatAnalysisReadoutCommentary("x")).toContain("in plain spoken English");
   expect(analysisVoicePrompts("es-ES").formatReadoutCommentary("x")).toContain(
     "en español peninsular claro y directo",
