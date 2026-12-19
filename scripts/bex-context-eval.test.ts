@@ -32,7 +32,7 @@ describe("bex-context-eval", () => {
       expect(args.filter((arg) => arg === "--fork-from")).toHaveLength(1);
       expect(args[args.indexOf("--fork-from") + 1]).toBe("live_1-A");
       expect(args.includes("--no-live-context")).toBe(mode === "baseline");
-      expect(args.includes("--fixture-live-context")).toBe(mode === "enhanced");
+      expect(args[args.indexOf("--fixture-live-context") + 1]).toBe("fixture.json");
       expect(
         bexArmArgs({ ...parseBexEvalOptions([]), mode, fixturePath: "fixture.json" }),
       ).not.toContain("--fork-from");

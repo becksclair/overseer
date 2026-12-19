@@ -621,9 +621,11 @@ export function bexArmArgs(input: BexArm) {
     personaId,
     "--no-build",
     ...(input.forkFrom ? ["--fork-from", input.forkFrom] : []),
-    ...(input.mode === "enhanced"
-      ? ["--fixture-live-context", input.fixturePath]
-      : ["--no-live-context"]),
+    // Keep both arms inside the fixture. Without one the baseline can run a
+    // real background lookup, which also makes the child ineligible for reuse.
+    "--fixture-live-context",
+    input.fixturePath,
+    ...(input.mode === "baseline" ? ["--no-live-context"] : []),
   ];
 }
 
@@ -723,6 +725,9 @@ async function main() {
     "utf8",
   );
 
+  const emptyFixturePath = join(opts.outDir, "empty-context.json");
+  if (opts.mode !== "enhanced") await writeFile(emptyFixturePath, "{}\n");
+
   if (opts.build) {
     const build = Bun.spawnSync(["bun", "run", "--cwd", "apps/desktop", "build"], {
       cwd: projectRoot,
@@ -740,7 +745,7 @@ async function main() {
     const result = await runSingleArm({
       mode,
       lang: opts.lang,
-      fixturePath,
+      fixturePath: mode === "baseline" ? emptyFixturePath : fixturePath,
       outDir: opts.outDir,
       partnerSeconds: opts.partnerSeconds,
       forkFrom: opts.forkFrom,
