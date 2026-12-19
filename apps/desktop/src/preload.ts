@@ -36,9 +36,15 @@ if (regionOverlay) {
     (process.platform === "darwin" || process.platform === "linux") && localCommands;
 
   contextBridge.exposeInMainWorld("overseer", {
+    app: {
+      version: () => ipcRenderer.invoke("app-version"),
+    },
     updates: {
       check: () => ipcRenderer.send("release-update-check"),
       restart: () => ipcRenderer.send("release-update-install"),
+      reportIdleState: (state: import("./auto-update-coordinator.ts").DesktopIdleSnapshot) =>
+        ipcRenderer.send("release-update-idle-state", state),
+      noteUserActivity: () => ipcRenderer.send("release-update-user-activity"),
       onState: (listener: (state: import("./mac-release-updater.ts").MacUpdateState) => void) => {
         ipcRenderer.on("release-update-state", (_event, state) => listener(state));
       },

@@ -64,6 +64,12 @@ import { installCloseToTray, showDesktopWindow } from "./desktop-window-lifecycl
 import { ownedControlTokenPath, startOwnedDaemon, type OwnedDaemon } from "./owned-daemon.ts";
 import { installMacReleaseUpdater } from "./mac-release-updater.ts";
 import { installLinuxReleaseUpdater } from "./linux-release-updater.ts";
+import {
+  createAutoUpdateCoordinator,
+  isDaemonActivityIdle,
+  isValidDesktopIdleSnapshot,
+  type ReleaseUpdaterController,
+} from "./auto-update-coordinator.ts";
 import { resolveMicrophoneAccess } from "./microphone-access.ts";
 import { resolveCameraAccess } from "./camera-access.ts";
 import {
@@ -808,8 +814,83 @@ function createWindow() {
   window.once("closed", () => nativeTheme.off("updated", updateCanvasColor));
   if (packagedDesktop) app.on("second-instance", () => showDesktopWindow(window));
   const allowClose = installCloseToTray(app, window);
-  installMacReleaseUpdater(window, allowClose, stopDaemon);
-  installLinuxReleaseUpdater(window, allowClose, stopDaemon, { app, ipcMain });
+  window.webContents.ipc.handle("app-version", (event) =>
+    fromDesktopPage(event) ? (app.isPackaged ? app.getVersion() : appVersion) : "",
+  );
+  let releaseUpdater: ReleaseUpdaterController | undefined;
+  const autoUpdateCoordinator = createAutoUpdateCoordinator({
+    checkForUpdates: () => releaseUpdater?.check(),
+    installUpdate: () => releaseUpdater?.install(),
+    ...(ownsDaemon
+      ? {
+          isDaemonIdle: async () => {
+            const [activeCall, deviceActivity] = await Promise.all([
+              controlHttpRequest("/v1/phone-line/active-call", {
+                signal: AbortSignal.timeout(3_000),
+              }),
+              controlHttpRequest("/v1/android/devices/activity", {
+                signal: AbortSignal.timeout(3_000),
+              }),
+            ]);
+            if (!activeCall.available || !deviceActivity.available) return false;
+            return isDaemonActivityIdle(activeCall.body, deviceActivity.body);
+          },
+        }
+      : {}),
+  });
+  releaseUpdater =
+    installMacReleaseUpdater(window, allowClose, stopDaemon, {
+      onState: (state) => autoUpdateCoordinator.setUpdateState(state),
+    }) ??
+    installLinuxReleaseUpdater(
+      window,
+      allowClose,
+      stopDaemon,
+      { app, ipcMain },
+      { onState: (state) => autoUpdateCoordinator.setUpdateState(state) },
+    );
+  const syncAutoUpdateWindowState = () => {
+    const hidden =
+      window.isDestroyed() || !window.isVisible() || window.isMinimized() || !window.isFocused();
+    autoUpdateCoordinator.setWindowHidden(hidden);
+  };
+  const onIdleReport = (event: Electron.IpcMainEvent, raw: unknown) => {
+    if (
+      event.sender !== window.webContents ||
+      event.senderFrame !== window.webContents.mainFrame ||
+      !isValidDesktopIdleSnapshot(raw)
+    ) {
+      return;
+    }
+    autoUpdateCoordinator.setRendererIdle(raw);
+  };
+  const onUserActivity = (event: Electron.IpcMainEvent) => {
+    if (event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame) {
+      return;
+    }
+    autoUpdateCoordinator.noteUserActivity();
+  };
+  const onPowerResume = () => autoUpdateCoordinator.requestOpportunisticCheck();
+  const onWindowHidden = () => {
+    syncAutoUpdateWindowState();
+    autoUpdateCoordinator.requestOpportunisticCheck();
+  };
+  window.webContents.ipc.on("release-update-idle-state", onIdleReport);
+  window.webContents.ipc.on("release-update-user-activity", onUserActivity);
+  window.on("hide", onWindowHidden);
+  window.on("minimize", onWindowHidden);
+  window.on("blur", syncAutoUpdateWindowState);
+  window.on("show", syncAutoUpdateWindowState);
+  window.on("restore", syncAutoUpdateWindowState);
+  window.on("focus", syncAutoUpdateWindowState);
+  powerMonitor.on("resume", onPowerResume);
+  syncAutoUpdateWindowState();
+  const disposeAutoUpdater = () => {
+    autoUpdateCoordinator.dispose();
+    powerMonitor.off("resume", onPowerResume);
+  };
+  app.once("will-quit", disposeAutoUpdater);
+  window.once("closed", disposeAutoUpdater);
   window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   session.defaultSession.setPermissionCheckHandler((webContents, permission, requestingOrigin) =>
     permitsDesktopMedia(ownerWebContentsId, webContents?.id, permission, requestingOrigin),

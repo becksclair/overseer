@@ -508,6 +508,19 @@ try {
         bounds && bounds.height >= 44 && bounds.height <= 50,
         "Unexpected voice control height",
       );
+      const versionBadge = page.locator("#app-version");
+      await versionBadge.waitFor({ state: "visible" });
+      assert.match(
+        (await versionBadge.textContent())?.trim() ?? "",
+        /^v\d+\.\d+\.\d+$/,
+        "Header version badge must display the running vX.Y.Z version",
+      );
+      const statusBox = await page.locator("#connection-status").boundingBox();
+      const versionBox = await versionBadge.boundingBox();
+      assert(
+        statusBox && versionBox && versionBox.y >= statusBox.y + statusBox.height - 2,
+        "Header version badge must sit directly beneath the Online status badge",
+      );
       await page.screenshot({ path: `test-results/voice-${colorScheme}.png` });
       await page.getByRole("button", { name: "Open voice settings" }).click();
       const panel = page.locator(".settings-panel");

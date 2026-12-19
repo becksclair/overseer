@@ -81,6 +81,26 @@ select {
   align-items: center;
   gap: 0.65rem;
 }
+.brand-meta {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+  min-width: 0;
+  line-height: 1.15;
+}
+.app-version {
+  color: var(--glass-secondary, var(--t3-foreground-secondary));
+  opacity: 0.78;
+  font-size: 10px;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.app-version[hidden] {
+  display: none;
+}
 .brand strong {
   font-size: 1.06rem;
   letter-spacing: -0.025em;

@@ -159,6 +159,7 @@ import {
 } from "./phone-line-settings-form.ts";
 import { bindOwnerFaceEnrollment } from "./owner-enrollment.ts";
 import { learningStatusRefresher } from "./learning-status.ts";
+import { formatAppVersionLabel, type DesktopIdleSnapshot } from "./auto-update-coordinator.ts";
 import {
   appendSessionCatalogPage,
   beginSessionCatalogLookup,
@@ -235,18 +236,12 @@ async function respondToApproval(
     throw error;
   }
 }
-const actionApprovalCard = mountActionApprovalCard(
-  element("#action-approval-root"),
-  respondToApproval,
-);
-const reminderPauseCard = mountReminderPauseCard(
-  element("#reminder-pause-root"),
-  respondToApproval,
-);
-const reminderCreateCard = mountReminderCreateCard(
-  element("#reminder-create-root"),
-  respondToApproval,
-);
+const actionApprovalRoot = element<HTMLElement>("#action-approval-root");
+const actionApprovalCard = mountActionApprovalCard(actionApprovalRoot, respondToApproval);
+const reminderPauseRoot = element<HTMLElement>("#reminder-pause-root");
+const reminderPauseCard = mountReminderPauseCard(reminderPauseRoot, respondToApproval);
+const reminderCreateRoot = element<HTMLElement>("#reminder-create-root");
+const reminderCreateCard = mountReminderCreateCard(reminderCreateRoot, respondToApproval);
 /** A daemon approval's receipt subject, by ID prefix, and what to say when it can't be verified. */
 const DAEMON_LOOKUP_COPY = [
   [
@@ -270,8 +265,10 @@ const DAEMON_LOOKUP_COPY = [
     "Could not verify the coding approval decision. Check your coding jobs before trying again.",
   ],
 ] as const;
-const reminderMoveCard = mountReminderMoveCard(element("#reminder-move-root"), respondToApproval);
-const draftCard = mountDraftCard(element("#draft-card-root"), {
+const reminderMoveRoot = element<HTMLElement>("#reminder-move-root");
+const reminderMoveCard = mountReminderMoveCard(reminderMoveRoot, respondToApproval);
+const draftCardRoot = element<HTMLElement>("#draft-card-root");
+const draftCard = mountDraftCard(draftCardRoot, {
   async respond(pending, action) {
     try {
       await sendCommand(
@@ -449,18 +446,43 @@ type ComposerAttachment = ComposerFenceFile & {
 const composerAttachments = new Map<string, ComposerAttachment>();
 /** Set when the control socket drops, even while a call keeps the old identity for recovery. */
 let controlLost = false;
+const btwDrawerRoot = element<HTMLElement>("#btw-drawer-root");
 const btwClient = createBtwControlClient({
   send: (message) => window.overseer.control.send(message),
   sessionId: () => identity?.sessionId,
 });
-const btwDrawer = mountBtwDrawer(element("#btw-drawer-root"), {
-  ask: (question) => btwClient.ask(question),
-  cancel: () => btwClient.cancel(),
+const btwDrawer = mountBtwDrawer(btwDrawerRoot, {
+  ask: async (question) => {
+    const pending = btwClient.ask(question);
+    reportDesktopIdleState();
+    try {
+      return await pending;
+    } finally {
+      reportDesktopIdleState();
+    }
+  },
+  cancel: async () => {
+    try {
+      await btwClient.cancel();
+    } finally {
+      reportDesktopIdleState();
+    }
+  },
+  onOpenChange: () => reportDesktopIdleState(),
 });
-const phoneCallPanel = mountPhoneCallPanel(
-  element("#phone-call-panel-root"),
-  createDesktopPhoneCallLiveApi(window.overseer.phoneLineLive),
-);
+let phoneCallLiveActive = false;
+const desktopPhoneCallLiveApi = createDesktopPhoneCallLiveApi(window.overseer.phoneLineLive);
+const phoneCallPanel = mountPhoneCallPanel(element("#phone-call-panel-root"), {
+  ...desktopPhoneCallLiveApi,
+  async getActiveCall() {
+    const snapshot = await desktopPhoneCallLiveApi.getActiveCall();
+    if (phoneCallLiveActive !== snapshot.active) {
+      phoneCallLiveActive = snapshot.active;
+      reportDesktopIdleState();
+    }
+    return snapshot;
+  },
+});
 startPhoneCallLivePolling({
   refresh: () => phoneCallPanel.refresh(),
   isEnabled: () => !document.hidden,
@@ -479,15 +501,33 @@ let pendingQuestion:
 let questionSubmitting = false;
 let running = false;
 let callGeneration = 0;
+const appVersionLabel = element<HTMLElement>("#app-version");
+let formattedAppVersion: string | null = null;
 const updateButton = element<HTMLButtonElement>("#release-update");
 let updateState: import("./mac-release-updater.ts").MacUpdateState | undefined;
+function renderAppVersionBadge() {
+  if (!formattedAppVersion) {
+    appVersionLabel.hidden = true;
+    return;
+  }
+  appVersionLabel.textContent = formattedAppVersion;
+  appVersionLabel.hidden = false;
+  appVersionLabel.title =
+    updateState === "ready"
+      ? `Overseer ${formattedAppVersion} · update ready (restarts automatically when idle)`
+      : updateState === "downloading"
+        ? `Overseer ${formattedAppVersion} · downloading update…`
+        : `Overseer ${formattedAppVersion}`;
+}
 function renderUpdateButton() {
+  renderAppVersionBadge();
+  reportDesktopIdleState();
   if (!updateState) return;
   const labels = {
     checking: "Checking for updates…",
     current: "Up to date · Check again",
     downloading: "Downloading update…",
-    ready: running ? "Update ready after call" : "Restart to update",
+    ready: running ? "Update ready after call" : "Update ready · Restart now",
     failed: "Update check failed · Retry",
   };
   updateButton.hidden = false;
@@ -496,6 +536,55 @@ function renderUpdateButton() {
     updateState === "checking" ||
     updateState === "downloading" ||
     (updateState === "ready" && running);
+}
+let lastReportedIdleKey: string | undefined;
+let lastUserActivityPokeAt = 0;
+function currentDesktopIdleSnapshot(): DesktopIdleSnapshot {
+  const panelOpen = Boolean(document.documentElement.dataset.panel);
+  let busyReason: string | undefined;
+  if (running || reconnectingCall !== undefined || activity !== "idle") {
+    busyReason = "voice-call";
+  } else if (phoneCallLiveActive) {
+    busyReason = "phone-call";
+  } else if (
+    heldTasks.stopTarget(activeTaskId) !== undefined ||
+    pendingSubmissionTaskId !== undefined ||
+    pendingApproval !== undefined ||
+    pendingQuestion !== undefined ||
+    stagedActionApproval !== undefined ||
+    stagedDraftCard !== undefined ||
+    stagedReminderPause !== undefined ||
+    stagedReminderCreate !== undefined ||
+    stagedReminderMove !== undefined ||
+    !actionApprovalRoot.hidden ||
+    !draftCardRoot.hidden ||
+    !reminderPauseRoot.hidden ||
+    !reminderCreateRoot.hidden ||
+    !reminderMoveRoot.hidden ||
+    questionSubmitting
+  ) {
+    busyReason = "operator-task";
+  } else if (btwClient.pendingCount() > 0 || !btwDrawerRoot.hidden) {
+    busyReason = "side-question";
+  } else if (composerAttachments.size > 0) {
+    busyReason = "composer-attachments";
+  } else if (taskInput.value.trim().length > 0) {
+    busyReason = "composer-draft";
+  } else if (document.querySelector("dialog[open]")) {
+    busyReason = "modal-dialog";
+  }
+  return {
+    idle: busyReason === undefined,
+    panelOpen,
+    ...(busyReason ? { busyReason } : {}),
+  };
+}
+function reportDesktopIdleState(force = false) {
+  const snapshot = currentDesktopIdleSnapshot();
+  const key = `${snapshot.idle}:${snapshot.panelOpen}:${snapshot.busyReason ?? ""}`;
+  if (!force && key === lastReportedIdleKey) return;
+  lastReportedIdleKey = key;
+  window.overseer.updates.reportIdleState(snapshot);
 }
 let bubbleRestoreFailure: Error | undefined;
 let activity: VoiceOrbActivity = "idle";
@@ -1781,6 +1870,7 @@ function updateComposerAvailability() {
   sendTaskButton.disabled = (!canCompose && !canBtw) || !hasText || (!canBtw && !!sendBlock);
   if (sendBlock) sendTaskButton.title = sendBlock;
   else sendTaskButton.removeAttribute("title");
+  reportDesktopIdleState();
 }
 
 function renderAttachments() {
@@ -2463,56 +2553,66 @@ function receiveActionApproval(message: ActionApprovalControlMessage) {
   if (!identity) {
     // Gemini can finish delivering context before the renderer receives its session identity.
     stagedActionApproval = message;
+    reportDesktopIdleState();
     return;
   }
   const { sessionId, connectionEpoch, approval: card } = message;
   if (identity?.sessionId !== sessionId || identity.connectionEpoch !== connectionEpoch) return;
   actionApprovalCard.show(card);
   if (card) setChatDrawer(true);
+  reportDesktopIdleState();
 }
 
 function receiveDraftCard(message: DraftCardControlMessage) {
   if (!identity) {
     stagedDraftCard = message;
+    reportDesktopIdleState();
     return;
   }
   const { sessionId, connectionEpoch, draft } = message;
   if (identity.sessionId !== sessionId || identity.connectionEpoch !== connectionEpoch) return;
   draftCard.show(draft);
   if (draft) setChatDrawer(true);
+  reportDesktopIdleState();
 }
 
 function receiveReminderCreate(message: ReminderCreateControlMessage) {
   if (!identity) {
     stagedReminderCreate = message;
+    reportDesktopIdleState();
     return;
   }
   const { sessionId, connectionEpoch, create } = message;
   if (identity.sessionId !== sessionId || identity.connectionEpoch !== connectionEpoch) return;
   reminderCreateCard.show(create);
   if (create) setChatDrawer(true);
+  reportDesktopIdleState();
 }
 
 function receiveReminderMove(message: ReminderMoveControlMessage) {
   if (!identity) {
     stagedReminderMove = message;
+    reportDesktopIdleState();
     return;
   }
   const { sessionId, connectionEpoch, move } = message;
   if (identity.sessionId !== sessionId || identity.connectionEpoch !== connectionEpoch) return;
   reminderMoveCard.show(move);
   if (move) setChatDrawer(true);
+  reportDesktopIdleState();
 }
 
 function receiveReminderPause(message: ReminderPauseControlMessage) {
   if (!identity) {
     stagedReminderPause = message;
+    reportDesktopIdleState();
     return;
   }
   const { sessionId, connectionEpoch, pause } = message;
   if (identity.sessionId !== sessionId || identity.connectionEpoch !== connectionEpoch) return;
   reminderPauseCard.show(pause);
   if (pause) setChatDrawer(true);
+  reportDesktopIdleState();
 }
 
 window.overseer.control.onMessage((raw) => {
@@ -3718,7 +3818,26 @@ startButton.addEventListener("click", () => {
 window.overseer.updates.onState((state) => {
   updateState = state;
   renderUpdateButton();
+  reportDesktopIdleState(true);
 });
+void window.overseer.app
+  .version()
+  .then((version) => {
+    formattedAppVersion = formatAppVersionLabel(version);
+    renderAppVersionBadge();
+  })
+  .catch(() => undefined);
+const pokeUpdateUserActivity = () => {
+  if (updateState !== "ready") return;
+  const nowMs = Date.now();
+  if (nowMs - lastUserActivityPokeAt < 2_000) return;
+  lastUserActivityPokeAt = nowMs;
+  window.overseer.updates.noteUserActivity();
+};
+document.addEventListener("pointerdown", pokeUpdateUserActivity, { passive: true });
+document.addEventListener("keydown", pokeUpdateUserActivity, { passive: true });
+taskInput.addEventListener("input", () => reportDesktopIdleState());
+document.addEventListener("overseer-panel-change", () => reportDesktopIdleState());
 updateButton.addEventListener("click", () => {
   if (updateState !== "ready") {
     window.overseer.updates.check();
@@ -4154,6 +4273,7 @@ async function answerApproval(decision: "approve" | "deny") {
   );
   pendingApproval = undefined;
   approval.dataset.visible = "false";
+  reportDesktopIdleState();
 }
 
 approveButton.addEventListener("click", () => void answerApproval("approve").catch(showError));
@@ -4173,6 +4293,7 @@ async function answerQuestion() {
   }
   questionSubmitting = true;
   questionSubmit.disabled = true;
+  reportDesktopIdleState();
   try {
     await sendCommand(
       "QuestionRespond",
@@ -4188,6 +4309,7 @@ async function answerQuestion() {
   } finally {
     questionSubmitting = false;
     renderQuestion();
+    reportDesktopIdleState();
   }
 }
 
@@ -4361,4 +4483,8 @@ attachmentList.hidden = true;
 resizeTaskInput();
 updateComposerAvailability();
 void refreshServiceStatus();
-window.setInterval(() => void refreshServiceStatus(), 2_000);
+reportDesktopIdleState(true);
+window.setInterval(() => {
+  void refreshServiceStatus();
+  reportDesktopIdleState();
+}, 2_000);

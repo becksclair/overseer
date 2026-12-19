@@ -91,12 +91,32 @@ main:has(.voice-stage:not([hidden])) {
   font-size: 1.08rem;
   text-shadow: 0 1px 10px rgb(28 10 42 / 35%);
 }
+.page-header__right {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+}
 .page-header__actions {
   flex: none;
   white-space: nowrap;
   display: flex;
   align-items: center;
   gap: 0.45rem;
+}
+.app-version {
+  color: var(--glass-secondary, var(--t3-foreground-secondary));
+  opacity: 0.78;
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1.1;
+  letter-spacing: 0.01em;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.app-version[hidden] {
+  display: none;
 }
 .page-header__actions svg,
 .ui-menu-item svg {

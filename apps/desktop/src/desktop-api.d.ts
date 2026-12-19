@@ -34,9 +34,14 @@ type AttachmentUploadUpdate = {
 
 interface Window {
   overseer: {
+    app: {
+      version(): Promise<string>;
+    };
     updates: {
       check(): void;
       restart(): void;
+      reportIdleState(state: import("./auto-update-coordinator.ts").DesktopIdleSnapshot): void;
+      noteUserActivity(): void;
       onState(listener: (state: import("./mac-release-updater.ts").MacUpdateState) => void): void;
     };
     openLink(url: string): Promise<void>;
