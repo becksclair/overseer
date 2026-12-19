@@ -4,7 +4,31 @@ import { mkdtemp, readlink, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { parseRemoteLinuxOut, readApkSigner } from "./publish-release";
+import {
+  REMOTE_LINUX_REPO_EXPAND_SNIPPET,
+  parseRemoteLinuxOut,
+  readApkSigner,
+} from "./publish-release";
+
+function expandRemoteRepoInBash(repo: string, home = "/home/tester"): string {
+  return Bun.spawnSync({
+    cmd: [
+      "bash",
+      "-c",
+      `repo="$1"; ${REMOTE_LINUX_REPO_EXPAND_SNIPPET}; printf '%s' "$repo"`,
+      "--",
+      repo,
+    ],
+    env: { ...process.env, HOME: home },
+    stdout: "pipe",
+    stderr: "pipe",
+  }).stdout.toString();
+}
+
+test("expands ~/ repo paths in bash without mangling literal tilde", () => {
+  expect(expandRemoteRepoInBash("~/projects/overseer")).toBe("/home/tester/projects/overseer");
+  expect(expandRemoteRepoInBash("/srv/overseer")).toBe("/srv/overseer");
+});
 
 test("parses only anchored remote Linux output paths from sentinel output", () => {
   expect(
