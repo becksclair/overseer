@@ -3636,7 +3636,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
             // private snapshots even when the original chat socket stays open.
             if (
               previous.outboundCompanionDeviceId &&
-              previous.outboundCompanionDeviceId !== saved.outboundCompanionDeviceId
+              phoneLineControl.deviceRole(previous.outboundCompanionDeviceId) !==
+                "outbound_companion"
             ) {
               for (const [socket, data] of clients) {
                 if (

@@ -3528,22 +3528,35 @@ describe("control service", () => {
       ).toBe("accepted");
       expect((await send("get")).snapshot.pendingDecisions).toHaveLength(0);
       expect(JSON.stringify(ledger.replay(sessionId, 0))).not.toContain(card.singleUseNonce);
-      const { revision, ...line } = ledger.phoneLineSettings();
-      const put = await fetch(`http://127.0.0.1:${service.port}/v1/settings/phone-line`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          ...line,
-          expectedRevision: revision,
-          outboundCompanionDeviceId: null,
-        }),
-      });
-      expect(put.status).toBe(200);
-      expect(await inbox.next("phone_inbox.invalidated")).toEqual({
-        type: "phone_inbox.invalidated",
-      });
-      await deny("get");
-      phoneLineControl.configureDevices({ outboundCompanionDeviceId: deviceId });
+      const changeRole = async (
+        fullLineDeviceId: string | null,
+        outboundCompanionDeviceId: string | null,
+      ) => {
+        const { revision, ...line } = ledger.phoneLineSettings();
+        const put = await fetch(`http://127.0.0.1:${service.port}/v1/settings/phone-line`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            ...line,
+            expectedRevision: revision,
+            fullLineDeviceId,
+            outboundCompanionDeviceId,
+          }),
+        });
+        expect(put.status).toBe(200);
+      };
+      for (const [full, companion] of [
+        [deviceId, deviceId],
+        [null, null],
+      ] as const) {
+        await changeRole(full, companion);
+        expect(await inbox.next("phone_inbox.invalidated")).toEqual({
+          type: "phone_inbox.invalidated",
+        });
+        await deny("get");
+        await changeRole(null, deviceId);
+        expect((await send("get")).ok).toBe(true);
+      }
       ledger.revokeAndroidDevice(deviceId);
       await deny("get");
     } finally {
