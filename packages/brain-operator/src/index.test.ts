@@ -13254,6 +13254,54 @@ describe("onUsage, persisted providerSessionId, maxTurns, and 400k compaction", 
     });
   });
 
+  test("real blocking compaction invalidates pointer deltas and the following turn injects a fresh table", async () => {
+    const transcripts = memoryTranscripts();
+    let full = true,
+      resets = 0;
+    const { fixture, operator } = await setup({
+      transcripts: transcripts.store,
+      compaction: { compactAtTokens: 120, backgroundTriggerTokens: 108, keepRecentTokens: 30 },
+      foregroundPointerIndex: () => ({
+        consume() {
+          const text = full ? "FULL_TABLE_" + resets : "DELTA_ONLY";
+          full = false;
+          return text;
+        },
+        reset() {
+          full = true;
+          resets++;
+        },
+      }),
+    });
+    fixture.answer((text) =>
+      text.includes("Conversation turns to summarize:") ? "ptr_abc: active." : "reply",
+    );
+    const tools: OperatorToolBinding = {
+      ...modelTools(async () => ({ kind: "denied", reason: "fixture" })),
+      tools: [{ name: "peek_context", description: "peek", inputSchema: emptySchema }],
+    };
+    const events = await subscribe(operator);
+    const send = async (text: string) => {
+      await operator.dispatch(
+        { kind: "prompt", text, commandId: crypto.randomUUID(), ingestionPolicy: "eligible" },
+        { tools },
+      );
+      expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+    };
+    await send("one ".repeat(100));
+    await send("two ".repeat(100));
+    await send("three ".repeat(100));
+    const compacted = (transcripts.threads.get(operator.target.threadId) ?? []).filter(
+      (e) => e.kind === "compaction",
+    );
+    expect(compacted.length).toBeGreaterThan(0);
+    expect(resets).toBeGreaterThan(0);
+    const fresh = "FULL_TABLE_" + resets;
+    await send("and now?");
+    expect(fixture.requests.at(-1)!.userBlocks).toContain(fresh);
+    expect(JSON.parse(compacted.at(-1)!.payload).summary).toBe("ptr_abc: active.");
+  });
+
   test("performs non-destructive blocking compaction, preserves raw history & security on restore, and emits compaction usage", async () => {
     const transcripts = memoryTranscripts();
     const usageEvents: BrainUsageEvent[] = [];

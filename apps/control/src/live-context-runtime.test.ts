@@ -967,6 +967,99 @@ describe("GPT-Live owner context integration", () => {
   });
 });
 
+test("a provider context-window drop re-seeds only current hot and warm pointers as volatile thinking", async () => {
+  const ledger = new Ledger(":memory:");
+  const sent: string[] = [];
+  let receive!: (data: string) => void;
+  const gw = new OpenAiLiveGateway({
+    apiKey: "fixture",
+    onFunctionCall() {},
+    onContextCompacted(event) {
+      runtime.handleOpenAiContextCompacted(event);
+    },
+    fetch: async () =>
+      Response.json({ session: { id: "meter" }, transport: { sdp: "v=0\r\nanswer" } }),
+    socketFactory: async () => ({
+      on(event, cb) {
+        if (event === "open") queueMicrotask(cb);
+        if (event === "message") receive = cb;
+      },
+      send(raw) {
+        sent.push(raw);
+      },
+      close() {},
+    }),
+  });
+  const runtime = await createOperatorRuntime({
+    ledger,
+    port: 0,
+    openAiRealtime: gw,
+    operators: new IdleOperatorManager(),
+  });
+  const sessionId = "sess-live-meter";
+  const socket = await openSocket(runtime.port!, {
+    type: "start",
+    provider: "openai",
+    sessionId,
+    owner: "desktop",
+  });
+  const usage = (ratio: number) =>
+    receive(
+      JSON.stringify({
+        type: "session.usage.updated",
+        usage: { seconds: 60 },
+        context_window: { usage_ratio: ratio },
+      }),
+    );
+  const pointer = (title: string, active: boolean, age: number) => {
+    const timestamp = new Date(Date.now() - age).toISOString();
+    return ledger.contextPointers.upsertPointer({
+      parentSessionId: sessionId,
+      kind: "episode",
+      refId: title,
+      title,
+      summary: title,
+      state: active ? "active" : "completed",
+      createdAt: timestamp,
+      lastTouchedAt: timestamp,
+      updatedAt: timestamp,
+      completedAt: active ? null : timestamp,
+    });
+  };
+  try {
+    const hot = pointer("HOT_CANARY", true, 0);
+    const res = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ sessionId, connectionEpoch: socket.epoch, sdp: "v=0\r\n" }),
+    });
+    expect(res.ok).toBe(true);
+    expect(sent.join("")).toContain(hot.pointerId);
+    sent.length = 0;
+    const warm = pointer("WARM_CANARY", false, 1000);
+    const faded = pointer("FADED_CANARY", false, 90 * 86400000);
+    usage(0.92);
+    expect(sent.join("")).not.toContain(warm.pointerId);
+    usage(0.31);
+    const thinking = sent
+      .map((s) => JSON.parse(s))
+      .filter((e) => e.type === "session.thinking.append")
+      .map((e) => e.content)
+      .join("");
+    expect(thinking).toContain(hot.pointerId);
+    expect(thinking).toContain(warm.pointerId);
+    expect(thinking).not.toContain(faded.pointerId);
+    expect(sent.filter((s) => s.includes("session.instructions.append")).join("")).not.toContain(
+      warm.pointerId,
+    );
+  } finally {
+    socket.close();
+    await runtime.close();
+    gw.closeAll();
+    ledger.close();
+  }
+});
+
 test("only finalized recorded owner calls fork, with a child pointer back to the same conversation", async () => {
   const ledger = new Ledger(":memory:");
   const offers: string[] = [];
