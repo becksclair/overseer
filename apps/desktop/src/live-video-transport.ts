@@ -12,7 +12,7 @@ export type LiveVideoSource = "none" | "camera" | "screen";
 
 export type ScreenSharePhase = "off" | "starting" | "on";
 
-export type ScreenShareStopReason = "user" | "ended" | "standby" | "call-ended";
+export type ScreenShareStopReason = "user" | "ended" | "standby" | "call-ended" | "window-closed";
 
 export interface VideoCodecCapabilityLike {
   mimeType: string;
@@ -85,6 +85,7 @@ export interface LiveVideoViewState {
   source: LiveVideoSource;
   screenSharePhase: ScreenSharePhase;
   screenShareStream: VideoStreamLike | null;
+  screenShareSourceName: string | null;
   canSendVideo: boolean;
   h264Preferred: boolean;
   currentDirection: RTCRtpTransceiverDirection | null;
@@ -115,6 +116,20 @@ export interface LiveVideoTransportOptions {
   getCapabilities?: GetVideoCapabilities;
   getDisplayMedia?: GetDisplayMedia;
   now?: () => number;
+  /**
+   * Consumes the human-readable source name explicitly chosen in the in-app fallback picker,
+   * if one was used for the current `getDisplayMedia` request. Falls back to `track.label`.
+   */
+  consumeChosenScreenSourceName?: () => string | null | undefined;
+  /**
+   * Invoked before `getDisplayMedia` for one-step ambient screen sharing (not explicit picker
+   * selections) so the host resets any previously aborted switch back to ambient mode.
+   */
+  onPrepareAmbientScreenShare?: () => void | Promise<void>;
+  /** Invoked once a started or switched screen-share track has been committed onto the sender. */
+  onScreenShareCommitted?: () => void | Promise<void>;
+  /** Invoked when a screen-share start or switch fails/cancels before committing its track. */
+  onScreenShareAborted?: () => void | Promise<void>;
   /** Invoked when switching to live screen share while camera is active so camera shuts down cleanly. */
   onStopCamera?: () => void | Promise<void>;
   /** Invoked whenever view/transport state changes. */
@@ -345,6 +360,10 @@ function subscribeTrackEnded(track: VideoTrackLike, onEnded: () => void): () => 
   };
 }
 
+type PendingScreenShareBlock =
+  | { kind: "permission-denied"; reason: string }
+  | { kind: "needs-choice" };
+
 export function createLiveVideoTransport(options: LiveVideoTransportOptions = {}) {
   const getCapabilities = options.getCapabilities ?? defaultGetVideoCapabilities;
   const getDisplayMedia = options.getDisplayMedia ?? defaultGetDisplayMedia;
@@ -357,20 +376,53 @@ export function createLiveVideoTransport(options: LiveVideoTransportOptions = {}
   let screenSharePhase: ScreenSharePhase = "off";
   let activeTrack: VideoTrackLike | undefined;
   let activeScreenStream: VideoStreamLike | undefined;
+  let screenShareSourceName: string | null = null;
+  let pendingGrantedSourceName: string | null = null;
+  let screenShareSwitching = false;
+  let pendingScreenShareBlock: PendingScreenShareBlock | null = null;
+  let lastScreenShareRejectedEpoch = 0;
   let unsubscribeEnded: (() => void) | undefined;
   let trackAttached = false;
   let swapping = false;
   let swapEpoch = 0;
   let screenStartEpoch = 0;
   let sourceEpoch = 0;
+  let senderOpEpoch = 0;
+  let senderOpChain: Promise<void> = Promise.resolve();
   let notice: string | undefined;
   let announcement = "";
   let lastStats: LiveVideoOutboundStats | null = null;
+
+  const enqueueSenderOp = <T>(op: () => Promise<T>): Promise<T> => {
+    const next = senderOpChain.then(op, op);
+    senderOpChain = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  };
+
+  const notifyScreenShareCommitted = () => {
+    try {
+      void Promise.resolve(options.onScreenShareCommitted?.()).catch(() => {});
+    } catch {
+      // Host observer failure must not break active screen sharing.
+    }
+  };
+
+  const notifyScreenShareAborted = () => {
+    try {
+      void Promise.resolve(options.onScreenShareAborted?.()).catch(() => {});
+    } catch {
+      // Host observer failure must not break screen-share cleanup.
+    }
+  };
 
   const viewState = (): LiveVideoViewState => ({
     source,
     screenSharePhase,
     screenShareStream: activeScreenStream ?? null,
+    screenShareSourceName,
     canSendVideo: canSendVideoOnTransceiver(activeTransceiver),
     h264Preferred,
     currentDirection: activeTransceiver?.currentDirection ?? null,
@@ -392,10 +444,25 @@ export function createLiveVideoTransport(options: LiveVideoTransportOptions = {}
     transceiver: VideoTransceiverLike | undefined,
   ): Promise<void> => {
     if (!transceiver) return;
-    if (transceiver.sender.track !== null) {
-      await transceiver.sender.replaceTrack(null).catch(() => {});
-    }
-    if (transceiver === activeTransceiver) trackAttached = false;
+    const myEpoch = ++senderOpEpoch;
+    await enqueueSenderOp(async () => {
+      // If a newer attach/detach superseded us on the same active transceiver while a live track
+      // is already queued to replace it, skip the redundant null hop so we never detach it.
+      if (
+        transceiver === activeTransceiver &&
+        myEpoch !== senderOpEpoch &&
+        activeTrack !== undefined &&
+        !swapping
+      ) {
+        return;
+      }
+      if (transceiver.sender.track !== null) {
+        await transceiver.sender.replaceTrack(null).catch(() => {});
+      }
+      if (transceiver === activeTransceiver && myEpoch === senderOpEpoch) {
+        trackAttached = false;
+      }
+    });
   };
 
   const attachTrackToActiveSender = async (
@@ -414,18 +481,55 @@ export function createLiveVideoTransport(options: LiveVideoTransportOptions = {}
       trackAttached = false;
       return { attached: false, reason: "track-ended" };
     }
-    await transceiver.sender.replaceTrack(track);
-    if (transceiver !== activeTransceiver || activeTrack !== track || swapping) {
-      if (transceiver.sender.track === track) {
-        await transceiver.sender.replaceTrack(null).catch(() => {});
-        if (transceiver === activeTransceiver) trackAttached = false;
-      } else if (transceiver === activeTransceiver && (!activeTrack || swapping)) {
-        trackAttached = false;
+    const myEpoch = ++senderOpEpoch;
+    return enqueueSenderOp(async () => {
+      if (
+        myEpoch !== senderOpEpoch ||
+        swapping ||
+        transceiver !== activeTransceiver ||
+        activeTrack !== track
+      ) {
+        return { attached: false, reason: "state-changed" };
       }
-      return { attached: false, reason: "state-changed" };
-    }
-    trackAttached = transceiver.sender.track === track;
-    return { attached: trackAttached };
+      if (track.readyState === "ended") {
+        if (transceiver === activeTransceiver) trackAttached = false;
+        return { attached: false, reason: "track-ended" };
+      }
+      await transceiver.sender.replaceTrack(track);
+      if (transceiver !== activeTransceiver || activeTrack !== track || swapping) {
+        // Only clear the sender if this op is still the latest sender op on this transceiver (or
+        // if the transceiver itself was swapped out). When a newer stop/start/attach already bumped
+        // `senderOpEpoch`, that queued op owns the sender and we must NOT call `replaceTrack(null)`
+        // after it.
+        const ownsTransceiver = transceiver !== activeTransceiver || myEpoch === senderOpEpoch;
+        if (ownsTransceiver && transceiver.sender.track === track) {
+          await transceiver.sender.replaceTrack(null).catch(() => {});
+          if (transceiver === activeTransceiver) trackAttached = false;
+        } else if (
+          transceiver === activeTransceiver &&
+          myEpoch === senderOpEpoch &&
+          (!activeTrack || swapping)
+        ) {
+          trackAttached = false;
+        }
+        return { attached: false, reason: "state-changed" };
+      }
+      trackAttached = transceiver.sender.track === track;
+      return { attached: trackAttached };
+    });
+  };
+
+  const consumeResolvedScreenSourceName = (): string | null => {
+    const granted = pendingGrantedSourceName;
+    pendingGrantedSourceName = null;
+    const chosen = options.consumeChosenScreenSourceName?.()?.trim() || null;
+    return granted ?? chosen;
+  };
+
+  const consumePendingScreenShareBlock = (): PendingScreenShareBlock | null => {
+    const blocked = pendingScreenShareBlock;
+    pendingScreenShareBlock = null;
+    return blocked;
   };
 
   const stopScreenShareInternal = async (
@@ -445,7 +549,13 @@ export function createLiveVideoTransport(options: LiveVideoTransportOptions = {}
       trackAttached = false;
     }
     screenSharePhase = "off";
+    screenShareSwitching = false;
     activeScreenStream = undefined;
+    screenShareSourceName = null;
+    pendingGrantedSourceName = null;
+    pendingScreenShareBlock = null;
+    lastScreenShareRejectedEpoch = 0;
+    options.consumeChosenScreenSourceName?.();
 
     if (hadScreen) {
       if (optionsArg.clearNotice) {
@@ -539,7 +649,9 @@ export function createLiveVideoTransport(options: LiveVideoTransportOptions = {}
      * Starts lightweight view-only live screen sharing via `getDisplayMedia({ video: true, audio: false })`
      * on the same `videoSender`. Distinct from Computer Use (no GUI input/click/file authority).
      */
-    async startScreenShare(): Promise<{ started: boolean; reason?: string }> {
+    async startScreenShare(
+      startOptions: { explicitSelection?: boolean } = {},
+    ): Promise<{ started: boolean; reason?: string }> {
       if (screenSharePhase === "starting") return { started: false, reason: "starting" };
       if (screenSharePhase === "on") return { started: true };
       if (!swapping && !canSendVideoOnTransceiver(activeTransceiver)) {
@@ -552,17 +664,44 @@ export function createLiveVideoTransport(options: LiveVideoTransportOptions = {}
       const epoch = ++screenStartEpoch;
       sourceEpoch += 1;
       screenSharePhase = "starting";
+      screenShareSourceName = null;
+      pendingGrantedSourceName = null;
+      pendingScreenShareBlock = null;
+      lastScreenShareRejectedEpoch = 0;
       notice = undefined;
       announcement = "Starting screen share";
       emit();
+
+      if (!startOptions.explicitSelection && options.onPrepareAmbientScreenShare) {
+        try {
+          await options.onPrepareAmbientScreenShare();
+        } catch {
+          // Host preparation failure must not block getDisplayMedia.
+        }
+        if (epoch !== screenStartEpoch) {
+          return { started: false, reason: "cancelled" };
+        }
+      }
 
       let stream: VideoStreamLike;
       try {
         stream = await getDisplayMedia({ video: true, audio: false });
       } catch (error) {
+        consumeResolvedScreenSourceName();
         if (epoch !== screenStartEpoch) return { started: false, reason: "cancelled" };
-        const message = friendlyScreenShareError(error);
+        notifyScreenShareAborted();
+        const blocked = consumePendingScreenShareBlock();
+        lastScreenShareRejectedEpoch = epoch;
         screenSharePhase = "off";
+        screenShareSourceName = null;
+        if (blocked?.kind === "needs-choice") {
+          notice = undefined;
+          announcement = "Choose a display or window to share";
+          emit();
+          return { started: false, reason: "needs-choice" };
+        }
+        const message =
+          blocked?.kind === "permission-denied" ? blocked.reason : friendlyScreenShareError(error);
         notice = message;
         announcement = message;
         emit();
@@ -573,9 +712,12 @@ export function createLiveVideoTransport(options: LiveVideoTransportOptions = {}
         .getVideoTracks()
         .find((candidate) => candidate.readyState !== "ended");
       if (!displayTrack) {
+        consumeResolvedScreenSourceName();
         stopUniqueTracks(stream);
         if (epoch === screenStartEpoch) {
+          notifyScreenShareAborted();
           screenSharePhase = "off";
+          screenShareSourceName = null;
           notice = "No live screen video track was returned.";
           announcement = notice;
           emit();
@@ -584,6 +726,7 @@ export function createLiveVideoTransport(options: LiveVideoTransportOptions = {}
       }
 
       if (epoch !== screenStartEpoch) {
+        consumeResolvedScreenSourceName();
         stopUniqueTracks(stream);
         return { started: false, reason: "cancelled" };
       }
@@ -606,20 +749,31 @@ export function createLiveVideoTransport(options: LiveVideoTransportOptions = {}
       stopSingleTrack(previousCameraTrack);
 
       if (epoch !== screenStartEpoch || displayTrack.readyState === "ended") {
+        consumeResolvedScreenSourceName();
         stopUniqueTracks(stream);
         if (epoch === screenStartEpoch) {
+          notifyScreenShareAborted();
           screenSharePhase = "off";
+          screenShareSourceName = null;
           emit();
         }
         return { started: false, reason: "cancelled" };
       }
 
+      const chosenSourceName = consumeResolvedScreenSourceName();
+      const trackLabel =
+        typeof displayTrack.label === "string" && displayTrack.label.trim()
+          ? displayTrack.label.trim()
+          : null;
       source = "screen";
       screenSharePhase = "on";
       activeScreenStream = stream;
       activeTrack = displayTrack;
+      screenShareSourceName = chosenSourceName ?? trackLabel;
       notice = undefined;
-      announcement = "Screen sharing on";
+      announcement = screenShareSourceName
+        ? `Sharing ${screenShareSourceName}`
+        : "Screen sharing on";
 
       clearEndedListener();
       unsubscribeEnded = subscribeTrackEnded(displayTrack, () => {
@@ -630,7 +784,12 @@ export function createLiveVideoTransport(options: LiveVideoTransportOptions = {}
 
       try {
         const result = await attachTrackToActiveSender(displayTrack);
+        if (epoch !== screenStartEpoch) {
+          stopUniqueTracks(stream, displayTrack);
+          return { started: false, reason: "cancelled" };
+        }
         if (!result.attached && !swapping) {
+          notifyScreenShareAborted();
           await stopScreenShareInternal("call-ended", { clearNotice: false, emitState: false });
           notice = "Live video is not available on this call.";
           announcement = notice;
@@ -638,6 +797,11 @@ export function createLiveVideoTransport(options: LiveVideoTransportOptions = {}
           return { started: false, reason: result.reason };
         }
       } catch (error) {
+        if (epoch !== screenStartEpoch) {
+          stopUniqueTracks(stream, displayTrack);
+          return { started: false, reason: "cancelled" };
+        }
+        notifyScreenShareAborted();
         await stopScreenShareInternal("call-ended", { clearNotice: false, emitState: false });
         const message = friendlyScreenShareError(error);
         notice = message;
@@ -646,12 +810,206 @@ export function createLiveVideoTransport(options: LiveVideoTransportOptions = {}
         return { started: false, reason: message };
       }
 
+      notifyScreenShareCommitted();
       emit();
       return { started: true };
     },
 
     async stopScreenShare(reason: ScreenShareStopReason = "user"): Promise<void> {
       await stopScreenShareInternal(reason);
+    },
+
+    /**
+     * Records a main-process screen-share refusal (e.g. macOS Screen Recording permission denied
+     * or multi-display Linux chooser required) regardless of whether the IPC event arrives before
+     * or after `getDisplayMedia()` rejects. Returns true when an active or just-rejected attempt
+     * (or permission notice) handled the signal.
+     */
+    reportScreenShareBlocked(
+      blocked: { kind: "permission-denied"; reason: string } | { kind: "needs-choice" },
+    ): boolean {
+      if (screenSharePhase === "starting" || screenShareSwitching) {
+        pendingScreenShareBlock = blocked;
+        return true;
+      }
+      if (lastScreenShareRejectedEpoch === screenStartEpoch && lastScreenShareRejectedEpoch > 0) {
+        lastScreenShareRejectedEpoch = 0;
+        if (blocked.kind === "permission-denied") {
+          notice = blocked.reason;
+          announcement = blocked.reason;
+        } else {
+          notice = undefined;
+          announcement = "Choose a display or window to share";
+        }
+        emit();
+        return true;
+      }
+      if (blocked.kind === "permission-denied") {
+        notice = blocked.reason;
+        announcement = blocked.reason;
+        emit();
+        return true;
+      }
+      return false;
+    },
+
+    /**
+     * Updates the human-readable active source label when the main process reports which display
+     * or window was granted (for example when Chromium reports a raw ID as `track.label`).
+     * Caches updates while starting or switching so late IPC isn't dropped and failed switches
+     * never overwrite the active badge.
+     */
+    setScreenShareSourceName(name: string | null): void {
+      const clean = typeof name === "string" && name.trim() ? name.trim() : null;
+      if (!clean) return;
+      if (screenSharePhase === "starting" || screenShareSwitching) {
+        pendingGrantedSourceName = clean;
+        return;
+      }
+      if (source !== "screen" || screenSharePhase !== "on") return;
+      if (clean === screenShareSourceName) return;
+      screenShareSourceName = clean;
+      announcement = `Sharing ${clean}`;
+      emit();
+    },
+
+    /**
+     * Switches an active live screen share to a newly selected display/window on the same
+     * `videoSender` without restarting WebRTC. Never restarts sharing if already stopped.
+     * Leaves the current share running untouched if acquisition fails or is cancelled.
+     */
+    async switchScreenShare(): Promise<{ switched: boolean; reason?: string }> {
+      if (screenSharePhase === "starting") return { switched: false, reason: "starting" };
+      if (screenSharePhase !== "on" || source !== "screen") {
+        consumeResolvedScreenSourceName();
+        return { switched: false, reason: "not-sharing" };
+      }
+      if (screenShareSwitching) return { switched: false, reason: "switching" };
+
+      const epoch = ++screenStartEpoch;
+      screenShareSwitching = true;
+      pendingGrantedSourceName = null;
+      pendingScreenShareBlock = null;
+      lastScreenShareRejectedEpoch = 0;
+
+      let stream: VideoStreamLike;
+      try {
+        try {
+          stream = await getDisplayMedia({ video: true, audio: false });
+        } catch (error) {
+          consumeResolvedScreenSourceName();
+          if (epoch !== screenStartEpoch) return { switched: false, reason: "cancelled" };
+          notifyScreenShareAborted();
+          const blocked = consumePendingScreenShareBlock();
+          lastScreenShareRejectedEpoch = epoch;
+          const message =
+            blocked?.kind === "permission-denied"
+              ? blocked.reason
+              : friendlyScreenShareError(error);
+          notice = message;
+          announcement = message;
+          emit();
+          return { switched: false, reason: message };
+        }
+
+        const displayTrack = stream
+          .getVideoTracks()
+          .find((candidate) => candidate.readyState !== "ended");
+        if (!displayTrack) {
+          consumeResolvedScreenSourceName();
+          stopUniqueTracks(stream);
+          if (epoch === screenStartEpoch) {
+            notifyScreenShareAborted();
+            notice = "No live screen video track was returned.";
+            announcement = notice;
+            emit();
+          }
+          return { switched: false, reason: "no-video-track" };
+        }
+
+        if (epoch !== screenStartEpoch || source !== "screen" || screenSharePhase !== "on") {
+          consumeResolvedScreenSourceName();
+          if (epoch === screenStartEpoch) notifyScreenShareAborted();
+          stopUniqueTracks(stream);
+          return { switched: false, reason: "cancelled" };
+        }
+
+        const previousStream = activeScreenStream;
+        const previousTrack = activeTrack;
+        const chosenSourceName = consumeResolvedScreenSourceName();
+        const trackLabel =
+          typeof displayTrack.label === "string" && displayTrack.label.trim()
+            ? displayTrack.label.trim()
+            : null;
+
+        activeScreenStream = stream;
+        activeTrack = displayTrack;
+        screenShareSourceName = chosenSourceName ?? trackLabel;
+        notice = undefined;
+        announcement = screenShareSourceName
+          ? `Sharing ${screenShareSourceName}`
+          : "Screen sharing on";
+
+        clearEndedListener();
+        unsubscribeEnded = subscribeTrackEnded(displayTrack, () => {
+          if (source === "screen" && activeTrack === displayTrack) {
+            void stopScreenShareInternal("ended");
+          }
+        });
+
+        try {
+          const result = await attachTrackToActiveSender(displayTrack);
+          if (epoch !== screenStartEpoch) {
+            stopUniqueTracks(stream, displayTrack);
+            if (previousTrack !== displayTrack) {
+              stopUniqueTracks(previousStream, previousTrack);
+            }
+            return { switched: false, reason: "cancelled" };
+          }
+          if (!result.attached && !swapping) {
+            notifyScreenShareAborted();
+            await stopScreenShareInternal("call-ended", { clearNotice: false, emitState: false });
+            stopUniqueTracks(previousStream, previousTrack);
+            notice = "Live video is not available on this call.";
+            announcement = notice;
+            emit();
+            return { switched: false, reason: result.reason };
+          }
+        } catch (error) {
+          if (epoch !== screenStartEpoch) {
+            stopUniqueTracks(stream, displayTrack);
+            if (previousTrack !== displayTrack) {
+              stopUniqueTracks(previousStream, previousTrack);
+            }
+            return { switched: false, reason: "cancelled" };
+          }
+          notifyScreenShareAborted();
+          await stopScreenShareInternal("call-ended", { clearNotice: false, emitState: false });
+          stopUniqueTracks(previousStream, previousTrack);
+          const message = friendlyScreenShareError(error);
+          notice = message;
+          announcement = message;
+          emit();
+          return { switched: false, reason: message };
+        }
+
+        const lateGrantedName = consumeResolvedScreenSourceName();
+        if (lateGrantedName) {
+          screenShareSourceName = lateGrantedName;
+          announcement = `Sharing ${lateGrantedName}`;
+        }
+
+        if (previousTrack !== displayTrack) {
+          stopUniqueTracks(previousStream, previousTrack);
+        }
+        notifyScreenShareCommitted();
+        emit();
+        return { switched: true };
+      } finally {
+        if (epoch === screenStartEpoch) {
+          screenShareSwitching = false;
+        }
+      }
     },
 
     async toggleScreenShare(): Promise<void> {
@@ -777,8 +1135,14 @@ export function createLiveVideoTransport(options: LiveVideoTransportOptions = {}
       h264Preferred = false;
       source = "none";
       screenSharePhase = "off";
+      screenShareSwitching = false;
       activeTrack = undefined;
       activeScreenStream = undefined;
+      screenShareSourceName = null;
+      pendingGrantedSourceName = null;
+      pendingScreenShareBlock = null;
+      lastScreenShareRejectedEpoch = 0;
+      options.consumeChosenScreenSourceName?.();
       trackAttached = false;
       notice = undefined;
       announcement = "";

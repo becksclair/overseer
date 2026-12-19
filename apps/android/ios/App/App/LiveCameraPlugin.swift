@@ -309,8 +309,9 @@ final class LiveCameraPlugin: CAPPlugin, CAPBridgedPlugin {
         let session = self.activeSession,
         session.cameraId == cameraId,
         let hint = call.getObject("hint"),
-        JSONSerialization.isValidJSONObject(hint),
-        let body = try? JSONSerialization.data(withJSONObject: hint)
+        let wire = OwnerFaceCounter.sanitizeIdentityHintWirePayload(hint),
+        JSONSerialization.isValidJSONObject(wire),
+        let body = try? JSONSerialization.data(withJSONObject: wire)
       else {
         call.resolve(["accepted": false])
         return

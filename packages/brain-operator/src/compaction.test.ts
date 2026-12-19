@@ -1,4 +1,7 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   COMPACTION_SUMMARY_PREFIX,
   DEFAULT_COMPACTION_CONFIG,
@@ -11,6 +14,16 @@ import {
   isContextOverflowError,
   selectCut,
 } from "./compaction.ts";
+import {
+  BrainOperatorManager,
+  COMPACTION_SYSTEM_PROMPT,
+  FIREWORKS_BRAIN_MODEL,
+  FIREWORKS_PROVIDER,
+  type BrainCompactionEvent,
+  type BrainTranscriptRecord,
+  type BrainTranscripts,
+} from "./index.ts";
+import { operatorModelSelectionSchema } from "@overseer/operator-contract";
 
 describe("effectiveCompactionThresholds", () => {
   test("preserves 400k/360k/40k defaults on 1M context window", () => {
@@ -317,5 +330,501 @@ describe("extractiveCompactionSummary", () => {
     };
     expect(isCompactionSummaryMessage(fenced)).toBe(true);
     expect(extractPreviousCompactionSummary([fenced])).toBe("Prior summary text");
+  });
+});
+
+function createMemoryTranscripts(): {
+  store: BrainTranscripts;
+  threads: Map<string, BrainTranscriptRecord[]>;
+} {
+  const threads = new Map<string, BrainTranscriptRecord[]>();
+  return {
+    threads,
+    store: {
+      load: (threadId) => (threads.get(threadId) ?? []).slice(),
+      commit: (threadId, record) => {
+        const list = threads.get(threadId) ?? [];
+        list.push(record);
+        threads.set(threadId, list);
+      },
+    },
+  };
+}
+
+function makeFireworksSseResponse(delta: Record<string, unknown>, finishReason: string): Response {
+  const chunk = {
+    model: "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+    choices: [{ index: 0, delta, finish_reason: finishReason }],
+  };
+  return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, {
+    headers: { "content-type": "text/event-stream" },
+  });
+}
+
+describe("COMPACTION_SYSTEM_PROMPT and onCompacted hook", () => {
+  const cleanups: Array<() => void> = [];
+
+  afterEach(() => {
+    while (cleanups.length > 0) {
+      cleanups.pop()!();
+    }
+  });
+
+  test("COMPACTION_SYSTEM_PROMPT enforces pointer-ID preservation without copying verbose child dumps", () => {
+    expect(COMPACTION_SYSTEM_PROMPT).toContain("ptr_...");
+    expect(COMPACTION_SYSTEM_PROMPT).toContain("open loops");
+    expect(COMPACTION_SYSTEM_PROMPT).toContain("peek_context");
+    expect(COMPACTION_SYSTEM_PROMPT.toLowerCase()).toContain(
+      "do not copy verbose child transcripts",
+    );
+    expect(COMPACTION_SYSTEM_PROMPT.toLowerCase()).toContain("subagent dumps");
+    expect(COMPACTION_SYSTEM_PROMPT.toLowerCase()).toContain("phone-call excerpts");
+  });
+
+  test("onCompacted fires with threadId, compactedCount, and summaryChars and tolerates throwing observers", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "overseer-brain-compact-hook-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const keyFile = join(dir, "fw-key");
+    writeFileSync(keyFile, "fw_synthetic\n", { mode: 0o600 });
+
+    const usagePlan = [220, 480, 120];
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch() {
+        const promptTokens = usagePlan.shift() ?? 100;
+        const chunk1 = {
+          model: "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+          choices: [{ index: 0, delta: { content: "Acknowledged." }, finish_reason: "stop" }],
+        };
+        const chunk2 = {
+          model: "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+          choices: [],
+          usage: {
+            prompt_tokens: promptTokens,
+            completion_tokens: 6,
+            total_tokens: promptTokens + 6,
+          },
+        };
+        return new Response(
+          `data: ${JSON.stringify(chunk1)}\n\ndata: ${JSON.stringify(chunk2)}\n\ndata: [DONE]\n\n`,
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      },
+    });
+    cleanups.push(() => server.stop(true));
+
+    const transcripts = createMemoryTranscripts();
+    const compactedEvents: BrainCompactionEvent[] = [];
+    const summaryText = "Active pointer ptr_abc123456789 (waiting): finish Wave 3 tests.";
+
+    const manager = new BrainOperatorManager({
+      systemPrompt: "Compaction hook test",
+      fireworksKeyFile: keyFile,
+      fireworksTestBaseUrl: `http://127.0.0.1:${server.port}/v1`,
+      transcripts: transcripts.store,
+      compaction: {
+        compactAtTokens: 500,
+        backgroundTriggerTokens: 450,
+        keepRecentTokens: 40,
+        summarize: async () => summaryText,
+      },
+      onCompacted: (info) => {
+        compactedEvents.push(info);
+        throw new Error("observer failure must not disrupt compaction");
+      },
+    });
+    cleanups.push(() => void manager.close());
+
+    const operator = await manager.create("compact-hook-sess", 1, {
+      instanceId: FIREWORKS_PROVIDER,
+      model: FIREWORKS_BRAIN_MODEL,
+      options: [{ id: "reasoningEffort", value: "high" }],
+    });
+
+    const runPrompt = async (text: string, commandId: string) => {
+      const controller = new AbortController();
+      const events = await operator.events(controller.signal);
+      const sent = await operator.dispatch({ kind: "prompt", text, commandId });
+      expect(sent.kind).toBe("accepted");
+      for await (const event of events) {
+        if (event.kind === "completed" || event.kind === "failed" || event.kind === "cancelled") {
+          controller.abort();
+          expect(event.kind).toBe("completed");
+          break;
+        }
+      }
+    };
+
+    await runPrompt("turn one ".repeat(20), "cmd-1");
+    await runPrompt("turn two ".repeat(20), "cmd-2");
+    await runPrompt("turn three triggers compaction ".repeat(40), "cmd-3");
+
+    expect(compactedEvents).toHaveLength(1);
+    expect(compactedEvents[0]!.threadId).toBe("compact-hook-sess/1");
+    expect(compactedEvents[0]!.compactedCount).toBeGreaterThanOrEqual(2);
+    expect(compactedEvents[0]!.summaryChars).toBe(summaryText.length);
+    expect(compactedEvents[0]!.reason).toBe("threshold");
+  });
+
+  test("untrusted context pointer peeks with privateContext exclude assistant capture while owner_memory peeks preserve capture", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "overseer-brain-pointer-capture-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const keyFile = join(dir, "fw-key");
+    writeFileSync(keyFile, "fw_synthetic\n", { mode: 0o600 });
+
+    let step = 0;
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch() {
+        step += 1;
+        if (step === 1) {
+          return makeFireworksSseResponse(
+            {
+              tool_calls: [
+                {
+                  index: 0,
+                  id: "call_owner",
+                  type: "function",
+                  function: {
+                    name: "peek_context",
+                    arguments: JSON.stringify({ model: "ptr_owner" }),
+                  },
+                },
+              ],
+            },
+            "tool_calls",
+          );
+        }
+        if (step === 2) {
+          return makeFireworksSseResponse({ content: "Owner pointer recalled cleanly." }, "stop");
+        }
+        if (step === 3) {
+          return makeFireworksSseResponse(
+            {
+              tool_calls: [
+                {
+                  index: 0,
+                  id: "call_phone",
+                  type: "function",
+                  function: {
+                    name: "peek_context",
+                    arguments: JSON.stringify({ model: "ptr_phone" }),
+                  },
+                },
+              ],
+            },
+            "tool_calls",
+          );
+        }
+        return makeFireworksSseResponse({ content: "Phone caller pointer summarized." }, "stop");
+      },
+    });
+    cleanups.push(() => server.stop(true));
+
+    const transcripts = createMemoryTranscripts();
+    const manager = new BrainOperatorManager({
+      systemPrompt: "Pointer trust hygiene test",
+      fireworksKeyFile: keyFile,
+      fireworksTestBaseUrl: `http://127.0.0.1:${server.port}/v1`,
+      transcripts: transcripts.store,
+    });
+    cleanups.push(() => void manager.close());
+
+    const operator = await manager.create("pointer-capture-sess", 1, {
+      instanceId: FIREWORKS_PROVIDER,
+      model: FIREWORKS_BRAIN_MODEL,
+      options: [{ id: "reasoningEffort", value: "high" }],
+    });
+
+    const tools = {
+      tools: [
+        {
+          name: "peek_context",
+          description: "Peek context pointer",
+          inputSchema: operatorModelSelectionSchema.pick({ model: true }).strict(),
+          validateRawArguments: true as const,
+        },
+      ],
+      async invoke(_name: string, args: unknown) {
+        const pointerId = (args as { model: string }).model;
+        if (pointerId === "ptr_owner") {
+          return {
+            kind: "ok",
+            pointerId,
+            excerpt: "Owner call notes",
+            preserveCapture: true,
+            privateContext: false,
+          };
+        }
+        return {
+          kind: "untrusted",
+          source: "phone_caller",
+          preserveCapture: false,
+          privateContext: true,
+          data: {
+            pointerId,
+            excerpt:
+              "<<<untrusted_pointer_0123456789abcdef0123456789abcdef>>>\nCaller note\n<<<end_untrusted_pointer_0123456789abcdef0123456789abcdef>>>",
+            preserveCapture: false,
+            privateContext: true,
+          },
+        };
+      },
+    };
+
+    const runWithTools = async (text: string, commandId: string) => {
+      const controller = new AbortController();
+      const events = await operator.events(controller.signal);
+      const sent = await operator.dispatch(
+        { kind: "prompt", text, commandId, ingestionPolicy: "eligible" },
+        { tools },
+      );
+      expect(sent.kind).toBe("accepted");
+      for await (const event of events) {
+        if (event.kind === "completed" || event.kind === "failed" || event.kind === "cancelled") {
+          controller.abort();
+          expect(event.kind).toBe("completed");
+          break;
+        }
+      }
+    };
+
+    await runWithTools("Peek my owner call notes", "cmd-owner");
+    await runWithTools("Now peek the phone call pointer", "cmd-phone");
+
+    const assistantCaptures = (transcripts.threads.get("pointer-capture-sess/1") ?? [])
+      .filter((r) => r.capture?.role === "assistant")
+      .map((r) => r.capture!.text);
+
+    // Owner memory peek preserves Hindsight capture; phone_caller untrusted peek excludes subsequent assistant capture!
+    expect(assistantCaptures).toContain("Owner pointer recalled cleanly.");
+    expect(assistantCaptures).not.toContain("Phone caller pointer summarized.");
+  });
+
+  test("onCompacted swallows rejected Promises from async observers without unhandled rejections", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "overseer-brain-compact-async-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const keyFile = join(dir, "fw-key");
+    writeFileSync(keyFile, "fw_synthetic\n", { mode: 0o600 });
+
+    const usagePlan = [220, 480, 120];
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch() {
+        const promptTokens = usagePlan.shift() ?? 100;
+        const chunk1 = {
+          model: "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+          choices: [{ index: 0, delta: { content: "Acknowledged." }, finish_reason: "stop" }],
+        };
+        const chunk2 = {
+          model: "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+          choices: [],
+          usage: {
+            prompt_tokens: promptTokens,
+            completion_tokens: 6,
+            total_tokens: promptTokens + 6,
+          },
+        };
+        return new Response(
+          `data: ${JSON.stringify(chunk1)}\n\ndata: ${JSON.stringify(chunk2)}\n\ndata: [DONE]\n\n`,
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      },
+    });
+    cleanups.push(() => server.stop(true));
+
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    cleanups.push(() => process.off("unhandledRejection", onUnhandled));
+
+    const transcripts = createMemoryTranscripts();
+    let observerCalls = 0;
+    const manager = new BrainOperatorManager({
+      systemPrompt: "Async compaction hook test",
+      fireworksKeyFile: keyFile,
+      fireworksTestBaseUrl: `http://127.0.0.1:${server.port}/v1`,
+      transcripts: transcripts.store,
+      compaction: {
+        compactAtTokens: 500,
+        backgroundTriggerTokens: 450,
+        keepRecentTokens: 40,
+        summarize: async () => "Compacted summary with ptr_async123456.",
+      },
+      onCompacted: async () => {
+        observerCalls += 1;
+        throw new Error("boom");
+      },
+    });
+    cleanups.push(() => void manager.close());
+
+    const operator = await manager.create("compact-async-sess", 1, {
+      instanceId: FIREWORKS_PROVIDER,
+      model: FIREWORKS_BRAIN_MODEL,
+      options: [{ id: "reasoningEffort", value: "high" }],
+    });
+
+    const runPrompt = async (text: string, commandId: string) => {
+      const controller = new AbortController();
+      const events = await operator.events(controller.signal);
+      const sent = await operator.dispatch({ kind: "prompt", text, commandId });
+      expect(sent.kind).toBe("accepted");
+      for await (const event of events) {
+        if (event.kind === "completed" || event.kind === "failed" || event.kind === "cancelled") {
+          controller.abort();
+          expect(event.kind).toBe("completed");
+          break;
+        }
+      }
+    };
+
+    await runPrompt("turn one ".repeat(20), "cmd-a1");
+    await runPrompt("turn two ".repeat(20), "cmd-a2");
+    await runPrompt("turn three triggers async compaction ".repeat(40), "cmd-a3");
+
+    // Flush microtasks/timers to verify no unhandledRejection fires.
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    expect(observerCalls).toBe(1);
+    expect(unhandled).toHaveLength(0);
+  });
+
+  test("toolResult excludes assistant capture for ok+privateContext and untrusted+preserveCapture:false consistently", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "overseer-brain-capture-consistency-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const keyFile = join(dir, "fw-key");
+    writeFileSync(keyFile, "fw_synthetic\n", { mode: 0o600 });
+
+    let step = 0;
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch() {
+        step += 1;
+        if (step === 1) {
+          return makeFireworksSseResponse(
+            {
+              tool_calls: [
+                {
+                  index: 0,
+                  id: "call_ok_private",
+                  type: "function",
+                  function: {
+                    name: "peek_context",
+                    arguments: JSON.stringify({ model: "ok_private" }),
+                  },
+                },
+              ],
+            },
+            "tool_calls",
+          );
+        }
+        if (step === 2) {
+          return makeFireworksSseResponse(
+            { content: "Private ok reply must not capture." },
+            "stop",
+          );
+        }
+        if (step === 3) {
+          return makeFireworksSseResponse(
+            {
+              tool_calls: [
+                {
+                  index: 0,
+                  id: "call_untrusted_no_capture",
+                  type: "function",
+                  function: {
+                    name: "peek_context",
+                    arguments: JSON.stringify({ model: "untrusted_no_capture" }),
+                  },
+                },
+              ],
+            },
+            "tool_calls",
+          );
+        }
+        return makeFireworksSseResponse(
+          { content: "Untrusted preserveCapture false reply must not capture." },
+          "stop",
+        );
+      },
+    });
+    cleanups.push(() => server.stop(true));
+
+    const transcripts = createMemoryTranscripts();
+    const manager = new BrainOperatorManager({
+      systemPrompt: "Capture exclusion consistency test",
+      fireworksKeyFile: keyFile,
+      fireworksTestBaseUrl: `http://127.0.0.1:${server.port}/v1`,
+      transcripts: transcripts.store,
+    });
+    cleanups.push(() => void manager.close());
+
+    const operator = await manager.create("capture-consistency-sess", 1, {
+      instanceId: FIREWORKS_PROVIDER,
+      model: FIREWORKS_BRAIN_MODEL,
+      options: [{ id: "reasoningEffort", value: "high" }],
+    });
+
+    const tools = {
+      tools: [
+        {
+          name: "peek_context",
+          description: "Peek context pointer",
+          inputSchema: operatorModelSelectionSchema.pick({ model: true }).strict(),
+          validateRawArguments: true as const,
+        },
+      ],
+      async invoke(_name: string, args: unknown) {
+        const mode = (args as { model: string }).model;
+        if (mode === "ok_private") {
+          return {
+            kind: "ok",
+            privateContext: true,
+            excerpt: "Sensitive private ok data",
+          };
+        }
+        return {
+          kind: "untrusted",
+          source: "other",
+          preserveCapture: false,
+          data: { excerpt: "External data with preserveCapture false" },
+        };
+      },
+    };
+
+    const runWithTools = async (text: string, commandId: string) => {
+      const controller = new AbortController();
+      const events = await operator.events(controller.signal);
+      const sent = await operator.dispatch(
+        { kind: "prompt", text, commandId, ingestionPolicy: "eligible" },
+        { tools },
+      );
+      expect(sent.kind).toBe("accepted");
+      for await (const event of events) {
+        if (event.kind === "completed" || event.kind === "failed" || event.kind === "cancelled") {
+          controller.abort();
+          expect(event.kind).toBe("completed");
+          break;
+        }
+      }
+    };
+
+    await runWithTools("Run ok privateContext tool", "cmd-c1");
+    await runWithTools("Run untrusted preserveCapture false tool", "cmd-c2");
+
+    const assistantCaptures = (transcripts.threads.get("capture-consistency-sess/1") ?? [])
+      .filter((r) => r.capture?.role === "assistant")
+      .map((r) => r.capture!.text);
+
+    expect(assistantCaptures).not.toContain("Private ok reply must not capture.");
+    expect(assistantCaptures).not.toContain(
+      "Untrusted preserveCapture false reply must not capture.",
+    );
   });
 });

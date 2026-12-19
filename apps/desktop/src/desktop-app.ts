@@ -18,6 +18,7 @@ import {
   actionApprovalControlMessageSchema,
   analysisReadoutControlMessageSchema,
   callCostUpdatedControlMessageSchema,
+  computeCallConnectLatencyDeltas,
   draftCardControlMessageSchema,
   reminderPauseControlMessageSchema,
   reminderCreateControlMessageSchema,
@@ -54,6 +55,9 @@ import {
 } from "@overseer/protocol";
 import type {
   ActionApprovalControlMessage,
+  CallConnectLatencySample,
+  CallConnectMode,
+  CallConnectStageTimestamps,
   DraftCardControlMessage,
   ReminderPauseControlMessage,
   ReminderCreateControlMessage,
@@ -128,6 +132,11 @@ import {
   liveAppendEvent,
 } from "@overseer/provider-openai";
 import {
+  activateDesktopWarmPeer,
+  DesktopInstantConnectPrewarmer,
+  hasInboundAudioStarted,
+} from "./instant-connect-prewarm.ts";
+import {
   clearSessionCursor,
   createNewSessionSelection,
   persistSessionSelection,
@@ -148,6 +157,12 @@ import {
   createLiveVideoTransport,
   type LiveVideoViewState,
 } from "./live-video-transport.ts";
+import {
+  confirmDisplayMediaSelection,
+  createRendererDisplayMediaSwitcher,
+  displayMediaSourceKindLabel,
+  formatScreenShareBadge,
+} from "./display-media-picker.ts";
 import {
   bindComputerUseButton,
   createComputerUseController,
@@ -1731,14 +1746,253 @@ const screenShareToggle = element<HTMLButtonElement>("#screen-share-toggle");
 const screenSharePanel = element<HTMLElement>("#screen-share-panel");
 const screenSharePreview = element<HTMLVideoElement>("#screen-share-preview");
 const screenShareTitle = element<HTMLElement>("#screen-share-title");
+const screenShareSource = element<HTMLElement>("#screen-share-source");
+const screenShareSwitch = element<HTMLButtonElement>("#screen-share-switch");
 const screenShareStop = element<HTMLButtonElement>("#screen-share-stop");
 const screenShareNotice = element<HTMLElement>("#screen-share-notice");
 const screenShareLive = element<HTMLElement>("#screen-share-live");
+const screenSharePickerDialog = element<HTMLDialogElement>("#screen-share-picker-dialog");
+const screenSharePickerTitle = element<HTMLElement>("#screen-share-picker-title");
+const screenSharePickerStatus = element<HTMLElement>("#screen-share-picker-status");
+const screenSharePickerList = element<HTMLElement>("#screen-share-picker-list");
+const screenSharePickerCancel = element<HTMLButtonElement>("#screen-share-picker-cancel");
+const screenSharePickerConfirm = element<HTMLButtonElement>("#screen-share-picker-confirm");
 const SCREEN_SHARE_NOTICE_MS = 8_000;
 let screenShareNoticeTimer: ReturnType<typeof setTimeout> | undefined;
 let shownScreenShareNotice: string | undefined;
 let lastScreenShareAnnouncement = "";
 let attachedCameraTrack: MediaStreamTrack | undefined;
+let pendingChosenScreenSourceName: string | null = null;
+let screenShareSwitching = false;
+let screenShareWasActive = false;
+let screenSharePickerTrigger: HTMLElement | null = null;
+
+function canStartLiveScreenShare(state: LiveVideoViewState = liveVideo.state()): boolean {
+  return (
+    running &&
+    voiceProvider === "openai" &&
+    identity !== undefined &&
+    activity !== "standby" &&
+    (state.canSendVideo || analysisSwapQueue.isSwapping())
+  );
+}
+
+function renderScreenSharePickerOptions(
+  sources: ReadonlyArray<{ id: string; name: string; kind: "screen" | "window" }>,
+  activeSourceId: string | null,
+) {
+  screenSharePickerList.replaceChildren();
+  const screens = sources.filter((source) => source.kind === "screen");
+  const windows = sources.filter((source) => source.kind === "window");
+  const groups = [
+    { label: "Screens", items: screens },
+    { label: "Windows", items: windows },
+  ].filter((group) => group.items.length > 0);
+
+  for (const group of groups) {
+    const groupElement = document.createElement("div");
+    groupElement.className = "screen-share-picker__group";
+    groupElement.setAttribute("role", "group");
+    groupElement.setAttribute("aria-label", group.label);
+
+    const heading = document.createElement("span");
+    heading.className = "screen-share-picker__group-label";
+    heading.setAttribute("aria-hidden", "true");
+    heading.textContent = group.label;
+    groupElement.append(heading);
+
+    for (const source of group.items) {
+      const item = document.createElement("button");
+      item.type = "button";
+      item.className = "screen-share-picker__option";
+      item.setAttribute("role", "option");
+      item.setAttribute("aria-selected", "false");
+      item.dataset.sourceId = source.id;
+      item.dataset.sourceKind = source.kind;
+
+      const name = document.createElement("span");
+      name.className = "screen-share-picker__name";
+      name.textContent = source.name;
+
+      const badge = document.createElement("span");
+      badge.className = "screen-share-picker__badge";
+      badge.textContent =
+        source.id === activeSourceId
+          ? `${displayMediaSourceKindLabel(source.kind)} · Current`
+          : displayMediaSourceKindLabel(source.kind);
+
+      item.append(name, badge);
+      item.addEventListener("click", () => {
+        screenSharePicker.select(source.id);
+      });
+      item.addEventListener("dblclick", () => {
+        screenSharePicker.select(source.id);
+        screenSharePicker.confirm();
+      });
+      groupElement.append(item);
+    }
+    screenSharePickerList.append(groupElement);
+  }
+  screenSharePickerList.hidden = sources.length === 0;
+}
+
+const screenSharePicker = createRendererDisplayMediaSwitcher({
+  view: {
+    show(sources, activeSourceId, mode) {
+      renderScreenSharePickerOptions(sources, activeSourceId);
+      screenSharePickerTitle.textContent =
+        mode === "start" ? "Choose screen to share" : "Switch shared source";
+      screenSharePickerConfirm.disabled = true;
+      screenSharePickerStatus.textContent =
+        mode === "start"
+          ? "Multiple displays detected. Choose a display or window to share."
+          : "Choose a display or window to share.";
+      screenSharePickerDialog.returnValue = "";
+      if (screenSharePickerDialog.open) screenSharePickerDialog.close();
+      screenSharePickerDialog.showModal();
+      screenSharePickerCancel.focus();
+    },
+    renderSelection(selectedId, selected, mode) {
+      for (const item of screenSharePickerList.querySelectorAll<HTMLButtonElement>(
+        ".screen-share-picker__option",
+      )) {
+        item.setAttribute("aria-selected", String(item.dataset.sourceId === selectedId));
+      }
+      screenSharePickerConfirm.disabled = !selected;
+      screenSharePickerStatus.textContent = selected
+        ? `Selected ${displayMediaSourceKindLabel(selected.kind).toLowerCase()}: ${selected.name}.`
+        : mode === "start"
+          ? "Multiple displays detected. Choose a display or window to share."
+          : "Choose a display or window to share.";
+    },
+    close({ reason, mode }) {
+      screenSharePickerList.replaceChildren();
+      screenSharePickerList.hidden = true;
+      screenSharePickerStatus.textContent = "";
+      screenSharePickerConfirm.disabled = true;
+      if (screenSharePickerDialog.open) screenSharePickerDialog.close();
+      const trigger =
+        screenSharePickerTrigger ?? (mode === "start" ? screenShareToggle : screenShareSwitch);
+      screenSharePickerTrigger = null;
+      if (reason === "cancel") {
+        const triggerVisible =
+          trigger.isConnected &&
+          !trigger.hidden &&
+          !(trigger === screenShareSwitch && screenSharePanel.hidden) &&
+          !(trigger instanceof HTMLButtonElement && trigger.disabled);
+        if (triggerVisible) {
+          trigger.focus();
+        } else if (
+          screenShareToggle.isConnected &&
+          !screenShareToggle.hidden &&
+          !screenShareToggle.disabled
+        ) {
+          screenShareToggle.focus();
+        }
+      }
+    },
+  },
+  onConfirmSource: async (source, mode) => {
+    if (screenShareSwitching) return;
+    screenShareSwitching = true;
+    screenShareSwitch.disabled = true;
+    try {
+      await confirmDisplayMediaSelection({
+        source,
+        mode,
+        selectSource: (payload) => window.overseer.screenShare.selectSource(payload),
+        cancelSwitch: () => window.overseer.screenShare?.cancelSwitch() ?? Promise.resolve(false),
+        getScreenSharePhase: () => liveVideo.state().screenSharePhase,
+        canStartScreenShare: () => canStartLiveScreenShare(),
+        setPendingSourceName: (name) => {
+          pendingChosenScreenSourceName = name;
+        },
+        switchScreenShare: () => liveVideo.switchScreenShare(),
+        startScreenShare: () => liveVideo.startScreenShare({ explicitSelection: true }),
+        showNotice: (message) => setCoordinatorScreenShareNotice(message),
+      });
+    } finally {
+      screenShareSwitching = false;
+      renderLiveVideo();
+    }
+  },
+  onCancel: () => {
+    void window.overseer.screenShare?.cancelSwitch().catch(() => {});
+  },
+});
+
+async function openScreenShareSwitcher() {
+  if (screenShareSwitching || screenSharePicker.isOpen()) return;
+  if (!window.overseer.screenShare) {
+    setCoordinatorScreenShareNotice("Source switching is not available in this desktop host.");
+    return;
+  }
+  screenShareSwitch.disabled = true;
+  try {
+    const listed = await window.overseer.screenShare.listSources();
+    if (!listed.available || listed.sources.length === 0) {
+      setCoordinatorScreenShareNotice(
+        listed.reason ?? "No shareable screens or windows were found.",
+      );
+      return;
+    }
+    if (liveVideo.state().screenSharePhase !== "on") return;
+    screenSharePickerTrigger = screenShareSwitch;
+    screenSharePicker.open(listed.sources, listed.activeSourceId, "switch");
+  } catch {
+    setCoordinatorScreenShareNotice("Could not list available screens and windows.");
+  } finally {
+    renderLiveVideo();
+  }
+}
+
+screenSharePickerList.addEventListener("keydown", (event) => {
+  const options = [
+    ...screenSharePickerList.querySelectorAll<HTMLButtonElement>(".screen-share-picker__option"),
+  ];
+  if (!options.length) return;
+  const active = document.activeElement;
+  const index = active instanceof HTMLButtonElement ? options.indexOf(active) : -1;
+  if (event.key === "ArrowDown") {
+    event.preventDefault();
+    options[(index + 1) % options.length]!.focus();
+  } else if (event.key === "ArrowUp") {
+    event.preventDefault();
+    options[(index - 1 + options.length) % options.length]!.focus();
+  } else if (event.key === "Home") {
+    event.preventDefault();
+    options[0]!.focus();
+  } else if (event.key === "End") {
+    event.preventDefault();
+    options.at(-1)!.focus();
+  }
+});
+
+screenSharePickerDialog.addEventListener("cancel", (event) => {
+  event.preventDefault();
+  screenSharePicker.cancel();
+});
+screenSharePickerDialog.addEventListener("close", () => {
+  if (!screenSharePickerDialog.open) screenSharePicker.cancel();
+});
+screenSharePickerCancel.addEventListener("click", () => {
+  screenSharePicker.cancel();
+});
+screenSharePickerConfirm.addEventListener("click", () => {
+  screenSharePicker.confirm();
+});
+
+let coordinatorScreenShareNotice: string | undefined;
+let lastLiveVideoNotice: string | undefined;
+
+function setCoordinatorScreenShareNotice(text: string | undefined) {
+  coordinatorScreenShareNotice = text;
+  if (text && shownScreenShareNotice === text) {
+    // Allow repeated failures with identical messages to re-trigger the 8s display timer.
+    shownScreenShareNotice = undefined;
+  }
+  showScreenShareNotice(text);
+}
 
 function showScreenShareNotice(text: string | undefined) {
   if (text === shownScreenShareNotice) return;
@@ -1751,6 +2005,8 @@ function showScreenShareNotice(text: string | undefined) {
     screenShareNoticeTimer = setTimeout(() => {
       screenShareNotice.hidden = true;
       screenShareNotice.textContent = "";
+      if (shownScreenShareNotice === text) shownScreenShareNotice = undefined;
+      if (coordinatorScreenShareNotice === text) coordinatorScreenShareNotice = undefined;
     }, SCREEN_SHARE_NOTICE_MS);
   }
 }
@@ -1759,31 +2015,33 @@ function renderLiveVideo(state: LiveVideoViewState = liveVideo.state()) {
   const visible = running && voiceProvider === "openai";
   const phase = state.screenSharePhase;
   const pressed = phase === "on";
-  const canStart =
-    visible &&
-    identity !== undefined &&
-    activity !== "standby" &&
-    (state.canSendVideo || analysisSwapQueue.isSwapping());
+  const canStart = canStartLiveScreenShare(state);
+  const badge = formatScreenShareBadge(phase, state.screenShareSourceName, { visible, canStart });
+
   screenShareToggle.hidden = !visible;
   screenShareToggle.disabled = !visible || (phase === "off" && !canStart);
   screenShareToggle.setAttribute("aria-pressed", String(pressed));
-  screenShareToggle.setAttribute(
-    "aria-label",
-    phase === "on"
-      ? "Share screen: On"
-      : phase === "starting"
-        ? "Share screen: Starting"
-        : "Share screen: Off",
-  );
-  screenShareToggle.title = pressed
-    ? "Stop sharing screen"
-    : !canStart && visible
-      ? "Live video is not available on this call"
-      : "Share screen (view only)";
+  screenShareToggle.setAttribute("aria-label", badge.toggleAriaLabel);
+  screenShareToggle.title = badge.toggleTitle;
   screenShareToggle.dataset.state = phase;
   screenSharePanel.hidden = phase === "off";
   screenSharePanel.dataset.state = phase;
-  screenShareTitle.textContent = phase === "on" ? "Sharing screen" : "Starting screen share…";
+  screenSharePanel.setAttribute("aria-label", badge.panelAriaLabel);
+  screenShareTitle.textContent = badge.panelTitle;
+  screenShareSource.textContent = badge.sourceLabel ?? "";
+  screenShareSource.title = badge.sourceLabel ?? "";
+  screenShareSource.hidden = !badge.sourceLabel;
+  screenShareSwitch.disabled = phase !== "on" || screenShareSwitching;
+
+  // Cancel the picker AFTER updating panel/button visibility so focus fallback sees the real
+  // disabled/hidden state of `#screen-share-switch` and falls back to `#screen-share-toggle`.
+  const pickerMode = screenSharePicker.mode();
+  if (
+    (pickerMode === "switch" && phase === "off") ||
+    (pickerMode === "start" && (!canStart || phase === "on"))
+  ) {
+    screenSharePicker.cancel();
+  }
 
   const previewStream =
     phase !== "off" && state.screenShareStream instanceof MediaStream
@@ -1796,7 +2054,16 @@ function renderLiveVideo(state: LiveVideoViewState = liveVideo.state()) {
     void screenSharePreview.play().catch(() => {});
   }
 
-  showScreenShareNotice(visible ? state.notice : undefined);
+  if (state.notice !== lastLiveVideoNotice) {
+    lastLiveVideoNotice = state.notice;
+    if (state.notice !== undefined) {
+      coordinatorScreenShareNotice = undefined;
+    }
+  }
+  if (!visible) {
+    coordinatorScreenShareNotice = undefined;
+  }
+  showScreenShareNotice(visible ? (coordinatorScreenShareNotice ?? state.notice) : undefined);
   if (state.announcement !== lastScreenShareAnnouncement) {
     lastScreenShareAnnouncement = state.announcement;
     screenShareLive.textContent = state.announcement;
@@ -1804,11 +2071,48 @@ function renderLiveVideo(state: LiveVideoViewState = liveVideo.state()) {
 }
 
 const liveVideo = createLiveVideoTransport({
+  consumeChosenScreenSourceName: () => {
+    const chosen = pendingChosenScreenSourceName;
+    pendingChosenScreenSourceName = null;
+    return chosen;
+  },
+  onPrepareAmbientScreenShare: () =>
+    window.overseer.screenShare?.prepareAmbientShare().then(() => undefined),
+  onScreenShareCommitted: () =>
+    window.overseer.screenShare?.commitActiveSource().then(() => undefined),
+  onScreenShareAborted: () =>
+    window.overseer.screenShare?.discardPendingSource().then(() => undefined),
   onStopCamera: () => camera.stop("user"),
   onStateChange: (state) => {
+    const isSharing = state.screenSharePhase === "on";
+    if (isSharing !== screenShareWasActive) {
+      coordinatorScreenShareNotice = undefined;
+    }
+    if (screenShareWasActive && state.screenSharePhase === "off") {
+      void window.overseer.screenShare?.notifyStopped().catch(() => {});
+    }
+    screenShareWasActive = isSharing;
     renderLiveVideo(state);
     liveVideoStats.onStateChange(state);
   },
+});
+
+window.overseer.screenShare?.onSourceGranted((source) => {
+  liveVideo.setScreenShareSourceName(source.name);
+});
+window.overseer.screenShare?.onPermissionDenied(({ reason }) => {
+  liveVideo.reportScreenShareBlocked({ kind: "permission-denied", reason });
+});
+window.overseer.screenShare?.onNeedsSourceChoice(({ sources }) => {
+  if (!canStartLiveScreenShare() || sources.length === 0) return;
+  if (!liveVideo.reportScreenShareBlocked({ kind: "needs-choice" })) return;
+  if (screenShareSwitching || screenSharePicker.isOpen()) return;
+  screenSharePickerTrigger = screenShareToggle;
+  screenSharePicker.open(sources, null, "start");
+});
+window.overseer.screenShare?.onStopRequested(({ reason }) => {
+  screenSharePicker.cancel();
+  void liveVideo.stopScreenShare(reason === "window-closed" ? "window-closed" : "ended");
 });
 
 const liveVideoStats = createLiveVideoStatsPublisher({
@@ -1845,14 +2149,123 @@ new MutationObserver(() => {
 screenShareToggle.addEventListener("click", () => {
   void liveVideo.toggleScreenShare().catch(showError);
 });
+screenShareSwitch.addEventListener("click", () => {
+  void openScreenShareSwitcher().catch(showError);
+});
 screenShareStop.addEventListener("click", () => {
   void liveVideo.stopScreenShare("user").catch(showError);
 });
-window.addEventListener("pagehide", () => {
+const desktopPrewarmer = new DesktopInstantConnectPrewarmer({
+  prepareVideo: (targetPeer) => liveVideo.preparePeer(targetPeer),
+  warmConnection: (input) => window.overseer.warmConnection(input),
+  revokeConnection: (ticketId) => window.overseer.revokeConnection(ticketId),
+});
+
+type ActiveDesktopCallLatency = {
+  voiceSessionId: string;
+  connectMode: CallConnectMode;
+  fallbackReason?: string;
+  ticketAgeMs?: number;
+  marks: CallConnectStageTimestamps;
+  activated: boolean;
+  reported: boolean;
+  fallbackTimer?: number;
+  audioProbeTimer?: number;
+};
+
+let activeCallLatency: ActiveDesktopCallLatency | undefined;
+let activatingWarmPeer: RTCPeerConnection | undefined;
+
+function clearDesktopCallLatencyTimers(tracker: ActiveDesktopCallLatency | undefined) {
+  if (!tracker) return;
+  if (tracker.fallbackTimer !== undefined) {
+    window.clearTimeout(tracker.fallbackTimer);
+    tracker.fallbackTimer = undefined;
+  }
+  if (tracker.audioProbeTimer !== undefined) {
+    window.clearInterval(tracker.audioProbeTimer);
+    tracker.audioProbeTimer = undefined;
+  }
+}
+
+function flushDesktopCallLatency(tracker: ActiveDesktopCallLatency | undefined) {
+  if (!tracker || tracker.reported || !tracker.activated) return;
+  tracker.reported = true;
+  clearDesktopCallLatencyTimers(tracker);
+  const deltas = computeCallConnectLatencyDeltas(tracker.marks);
+  const sample: CallConnectLatencySample = {
+    sampleId: crypto.randomUUID(),
+    voiceSessionId: tracker.voiceSessionId,
+    surface: "desktop",
+    connectMode: tracker.connectMode,
+    recordedAt: new Date().toISOString(),
+    ...(tracker.fallbackReason ? { fallbackReason: tracker.fallbackReason } : {}),
+    ...(tracker.ticketAgeMs !== undefined ? { ticketAgeMs: tracker.ticketAgeMs } : {}),
+    stageTimestampsMs: { ...tracker.marks },
+    ...deltas,
+  };
+  void window.overseer.reportCallLatency(sample).catch(() => {});
+}
+
+function armDesktopCallLatencyMonitor(
+  tracker: ActiveDesktopCallLatency | undefined,
+  currentPeer: RTCPeerConnection | undefined,
+) {
+  if (
+    !tracker ||
+    tracker.reported ||
+    !tracker.activated ||
+    tracker.marks.sessionStartedAtMs === undefined
+  ) {
+    return;
+  }
+  if (tracker.fallbackTimer === undefined) {
+    tracker.fallbackTimer = window.setTimeout(() => flushDesktopCallLatency(tracker), 5_000);
+  }
+  if (tracker.audioProbeTimer === undefined && tracker.marks.firstAudioAtMs === undefined) {
+    let probing = false;
+    tracker.audioProbeTimer = window.setInterval(() => {
+      if (probing || tracker.reported || activeCallLatency !== tracker) {
+        if (tracker.reported || activeCallLatency !== tracker) {
+          clearDesktopCallLatencyTimers(tracker);
+        }
+        return;
+      }
+      probing = true;
+      void hasInboundAudioStarted({
+        peer: currentPeer,
+        isAudible: () => playbackIsAudible?.() === true,
+      })
+        .then((started) => {
+          if (started && !tracker.reported && activeCallLatency === tracker) {
+            tracker.marks.firstAudioAtMs = performance.now();
+            flushDesktopCallLatency(tracker);
+          }
+        })
+        .finally(() => {
+          probing = false;
+        });
+    }, 40);
+  }
+}
+
+function maybePrewarmSelectedSession() {
+  if (running) return;
+  if (sessionSelection.mode !== "resume" || !sessionSelection.sessionId) return;
+  const selected = selectedCatalogItem();
+  if (!selected || selected.provider !== "openai" || selected.deletion) return;
+  void desktopPrewarmer.prewarm(selected.sessionId);
+}
+
+const stopLiveVideoForUnload = () => {
+  desktopPrewarmer.invalidate();
+  screenSharePicker.cancel();
   attachedCameraTrack = undefined;
   liveVideoStats.stop();
   void liveVideo.reset();
-});
+};
+window.addEventListener("beforeunload", stopLiveVideoForUnload);
+window.addEventListener("pagehide", stopLiveVideoForUnload);
 
 const ownerFace = bindOwnerFaceEnrollment({
   badge: element<HTMLElement>("#owner-face-badge"),
@@ -2116,10 +2529,14 @@ function selectedCatalogItem(): SessionCatalogItem | undefined {
 function setSessionSelection(selection: SessionSelection) {
   if (commandDialog.open) chooser.cancel();
   if (lookDialog.open) lookPicker.cancel();
-  if (selection.sessionId !== sessionSelection.sessionId) computerUse.reset(true);
+  if (selection.sessionId !== sessionSelection.sessionId) {
+    computerUse.reset(true);
+    desktopPrewarmer.invalidate();
+  }
   sessionSelection = selection;
   persistSessionSelection(localStorage, selection);
   sessionCatalogRequestFence = invalidateSessionCatalogLookup(sessionCatalogRequestFence);
+  if (selection.mode === "resume") maybePrewarmSelectedSession();
 }
 
 function retryableDeletion(session: SessionCatalogItem | undefined) {
@@ -2317,8 +2734,10 @@ async function refreshSessionCatalog() {
     sessionCatalogStatus = status;
     applyCatalogState(resetSessionCatalog(page));
     await resolveSelectedCatalogRecord();
-    if (canCommitSessionCatalogRefresh(sessionCatalogRequestFence, started.request))
+    if (canCommitSessionCatalogRefresh(sessionCatalogRequestFence, started.request)) {
       renderSessionCatalog();
+      maybePrewarmSelectedSession();
+    }
   } catch (error) {
     if (canCommitSessionCatalogRefresh(sessionCatalogRequestFence, started.request)) throw error;
   }
@@ -3005,6 +3424,10 @@ function handleRealtime(raw: string) {
   }
   syntheticMicrophone?.record(event);
   if (event.type === "session.started") {
+    if (activeCallLatency && activeCallLatency.marks.sessionStartedAtMs === undefined) {
+      activeCallLatency.marks.sessionStartedAtMs = performance.now();
+    }
+    armDesktopCallLatencyMonitor(activeCallLatency, peer);
     eventChannel?.markSessionStarted();
     interruptButton.disabled = false;
     setVoiceStatus("Voice connected");
@@ -3482,12 +3905,76 @@ function handleDesktopPeerDisconnected() {
   if (bubbleClient.active()) void exitVoiceBubble().catch(showError);
 }
 
+function attachDesktopRemoteAudioTrack(currentPeer: RTCPeerConnection, event: RTCTrackEvent) {
+  if (!running || peer !== currentPeer || !audioContext) return false;
+  const prevAudio = remoteAudio;
+  const prevSource = remoteAudioSource;
+  const prevAnalyser = outputAnalyser;
+  const prevNodes = remoteAudioNodes;
+  const stream = event.streams[0] ?? new MediaStream([event.track]);
+  const nextAudio = document.createElement("audio");
+  nextAudio.autoplay = true;
+  nextAudio.srcObject = stream;
+  syntheticMicrophone?.hear(stream);
+  const nextAnalyser = audioContext.createAnalyser();
+  nextAnalyser.fftSize = 512;
+  const nextSource = audioContext.createMediaElementSource(nextAudio);
+  const nextGate = audioContext.createGain();
+  nextGate.gain.value = analysisAudioGate.isMuted() ? 0 : 1;
+  const gainDb = activeOutputGainDb();
+  const nextNodes: AudioNode[] = [nextGate];
+  nextSource.connect(nextGate);
+  if (gainDb !== 0) {
+    const nextGain = audioContext.createGain();
+    nextGain.gain.value = dbToLinearGain(gainDb);
+    nextNodes.push(nextGain);
+    nextGate.connect(nextGain);
+    if (gainDb > 0) {
+      const nextLimiter = audioContext.createDynamicsCompressor();
+      nextLimiter.threshold.value = -2;
+      nextLimiter.knee.value = 6;
+      nextLimiter.ratio.value = 12;
+      nextLimiter.attack.value = 0.002;
+      nextLimiter.release.value = 0.05;
+      nextNodes.push(nextLimiter);
+      nextGain.connect(nextLimiter);
+      nextLimiter.connect(nextAnalyser);
+    } else {
+      nextGain.connect(nextAnalyser);
+    }
+  } else {
+    nextGate.connect(nextAnalyser);
+  }
+  nextAnalyser.connect(audioContext.destination);
+  remoteAudio = nextAudio;
+  remoteAudioSource = nextSource;
+  remoteAudioGateGain = nextGate;
+  remoteAudioNodes = nextNodes;
+  outputAnalyser = nextAnalyser;
+  playbackIsAudible = createSpeechPlaybackProbe(nextAnalyser);
+  disposeRemoteAudio(prevAudio, prevSource, prevAnalyser, prevNodes);
+  void nextAudio.play().catch(showError);
+  return true;
+}
+
 function bindOpenAiPeerHandlers(
   currentPeer: RTCPeerConnection,
   currentEvents: ReturnType<typeof createOpenAiEventChannel>,
+  initialTrackBound = false,
 ) {
   const currentChannel = currentEvents.channel;
-  let trackBound = false;
+  let trackBound = initialTrackBound;
+  currentChannel.addEventListener("open", () => {
+    if (
+      running &&
+      eventChannel === currentEvents &&
+      currentEvents !== swappingOutgoingEvents &&
+      activeCallLatency &&
+      activeCallLatency.marks.channelOpenAtMs === undefined
+    ) {
+      activeCallLatency.marks.channelOpenAtMs = performance.now();
+    }
+  });
   currentChannel.addEventListener("message", (event) => {
     if (running && eventChannel === currentEvents && currentEvents !== swappingOutgoingEvents)
       handleRealtime(String(event.data));
@@ -3498,55 +3985,10 @@ function bindOpenAiPeerHandlers(
     }
   });
   currentPeer.addEventListener("track", (event) => {
-    if (!running || peer !== currentPeer || !audioContext || trackBound) return;
-    trackBound = true;
-    const prevAudio = remoteAudio;
-    const prevSource = remoteAudioSource;
-    const prevAnalyser = outputAnalyser;
-    const prevNodes = remoteAudioNodes;
-    const stream = event.streams[0] ?? new MediaStream([event.track]);
-    const nextAudio = document.createElement("audio");
-    nextAudio.autoplay = true;
-    nextAudio.srcObject = stream;
-    syntheticMicrophone?.hear(stream);
-    const nextAnalyser = audioContext.createAnalyser();
-    nextAnalyser.fftSize = 512;
-    const nextSource = audioContext.createMediaElementSource(nextAudio);
-    const nextGate = audioContext.createGain();
-    nextGate.gain.value = analysisAudioGate.isMuted() ? 0 : 1;
-    const gainDb = activeOutputGainDb();
-    const nextNodes: AudioNode[] = [nextGate];
-    nextSource.connect(nextGate);
-    if (gainDb !== 0) {
-      const nextGain = audioContext.createGain();
-      nextGain.gain.value = dbToLinearGain(gainDb);
-      nextNodes.push(nextGain);
-      nextGate.connect(nextGain);
-      if (gainDb > 0) {
-        const nextLimiter = audioContext.createDynamicsCompressor();
-        nextLimiter.threshold.value = -2;
-        nextLimiter.knee.value = 6;
-        nextLimiter.ratio.value = 12;
-        nextLimiter.attack.value = 0.002;
-        nextLimiter.release.value = 0.05;
-        nextNodes.push(nextLimiter);
-        nextGain.connect(nextLimiter);
-        nextLimiter.connect(nextAnalyser);
-      } else {
-        nextGain.connect(nextAnalyser);
-      }
-    } else {
-      nextGate.connect(nextAnalyser);
+    if (trackBound) return;
+    if (attachDesktopRemoteAudioTrack(currentPeer, event)) {
+      trackBound = true;
     }
-    nextAnalyser.connect(audioContext.destination);
-    remoteAudio = nextAudio;
-    remoteAudioSource = nextSource;
-    remoteAudioGateGain = nextGate;
-    remoteAudioNodes = nextNodes;
-    outputAnalyser = nextAnalyser;
-    playbackIsAudible = createSpeechPlaybackProbe(nextAnalyser);
-    disposeRemoteAudio(prevAudio, prevSource, prevAnalyser, prevNodes);
-    void nextAudio.play().catch(showError);
   });
 }
 
@@ -3765,10 +4207,15 @@ const analysisSwapQueue = createAnalysisModeSwapQueue({
   },
 });
 
-async function startMedia(dcid: OwningClientSession["openaiDataChannelId"]) {
+async function startMedia(
+  dcid: OwningClientSession["openaiDataChannelId"],
+  tapAtMs: number = performance.now(),
+) {
   if (!identity) throw new Error("Control session is not ready");
+  const currentSessionId = identity.sessionId;
   analysisSwapQueue.reset();
   swappingOutgoingEvents = undefined;
+  activeCallLatency = undefined;
   microphone = await openMicrophone();
   audioContext = new AudioContext();
   await audioContext.resume();
@@ -3782,8 +4229,101 @@ async function startMedia(dcid: OwningClientSession["openaiDataChannelId"]) {
   mutedMonitor.connect(audioContext.destination);
   // Computer Use needs the app's own daemon, so no other daemon is sent speech edges.
   if (window.overseer.localCommands)
-    watchDesktopSpeech(microphoneSource, mutedMonitor, identity.sessionId);
+    watchDesktopSpeech(microphoneSource, mutedMonitor, currentSessionId);
 
+  const micTracks = microphone.getAudioTracks();
+  const warmCheck = desktopPrewarmer.takeReady(currentSessionId, dcid);
+  let fallbackReason: string | undefined = warmCheck.ready
+    ? undefined
+    : warmCheck.fallbackReason === "not_warmed"
+      ? undefined
+      : warmCheck.fallbackReason;
+
+  if (warmCheck.ready) {
+    const warm = warmCheck.warm;
+    const activationIdentity = {
+      sessionId: identity.sessionId,
+      connectionEpoch: identity.connectionEpoch,
+    };
+    activatingWarmPeer = warm.peer;
+    const activation = await activateDesktopWarmPeer({
+      warm,
+      micTracks,
+      isStillActive: () => running && activatingWarmPeer === warm.peer,
+      activateConnection: (request) => window.overseer.activateConnection(request),
+      endCall: () => window.overseer.endCall(activationIdentity),
+    });
+    if (activatingWarmPeer === warm.peer) activatingWarmPeer = undefined;
+    if (activation.outcome === "cancelled") {
+      return;
+    }
+    if (activation.outcome === "activated") {
+      const warmTracker: ActiveDesktopCallLatency = {
+        voiceSessionId: currentSessionId,
+        connectMode: "instant_connect",
+        ticketAgeMs: activation.ticketAgeMs,
+        marks: {
+          tapAtMs,
+          offerReadyAtMs: warm.offerReadyAtMs,
+          answerAppliedAtMs: activation.answerAppliedAtMs,
+          ...(activation.channelOpenAtMs !== undefined
+            ? { channelOpenAtMs: activation.channelOpenAtMs }
+            : {}),
+          ...(activation.sessionStartedAtMs !== undefined
+            ? { sessionStartedAtMs: activation.sessionStartedAtMs }
+            : {}),
+        },
+        activated: true,
+        reported: false,
+      };
+      activeCallLatency = warmTracker;
+      peer = warm.peer;
+      eventChannel = warm.events;
+      playbackIsAudible = undefined;
+      watchForFarewell(() => playbackIsAudible?.() ?? true);
+      liveContext = new LiveContextMeter();
+      installLiveSpeaking(warm.events.channel);
+      const attachedBufferedTrack = activation.bufferedTrackEvent
+        ? attachDesktopRemoteAudioTrack(warm.peer, activation.bufferedTrackEvent)
+        : false;
+      bindOpenAiPeerHandlers(warm.peer, warm.events, attachedBufferedTrack);
+      for (const rawMessage of activation.bufferedMessages) {
+        if (!running || peer !== warm.peer) return;
+        handleRealtime(rawMessage);
+      }
+      armDesktopCallLatencyMonitor(warmTracker, warm.peer);
+      await liveVideo.bindPeer(warm.peer, warm.preparedVideo);
+      if (!running || peer !== warm.peer) return;
+      analyserFrame = requestAnimationFrame(updateOrbAudio);
+      return;
+    }
+    // Fallback path: ensure no stale peer/audio references exist before transparent direct call.
+    clearDesktopCallLatencyTimers(activeCallLatency);
+    activeCallLatency = undefined;
+    if (peer === warm.peer) peer = undefined;
+    if (eventChannel === warm.events) eventChannel = undefined;
+    if (remoteAudio) {
+      disposeRemoteAudio(remoteAudio, remoteAudioSource, outputAnalyser, remoteAudioNodes);
+      remoteAudio = undefined;
+      remoteAudioSource = undefined;
+      remoteAudioGateGain = undefined;
+      remoteAudioNodes = [];
+      outputAnalyser = undefined;
+      playbackIsAudible = undefined;
+    }
+    fallbackReason = activation.fallbackReason;
+    if (!running) return;
+  }
+
+  const directTracker: ActiveDesktopCallLatency = {
+    voiceSessionId: currentSessionId,
+    connectMode: fallbackReason ? "instant_connect_fallback" : "direct",
+    ...(fallbackReason ? { fallbackReason } : {}),
+    marks: { tapAtMs },
+    activated: true,
+    reported: false,
+  };
+  activeCallLatency = directTracker;
   const currentPeer = new RTCPeerConnection();
   const currentEvents = createOpenAiEventChannel(currentPeer, dcid);
   peer = currentPeer;
@@ -3793,9 +4333,10 @@ async function startMedia(dcid: OwningClientSession["openaiDataChannelId"]) {
   liveContext = new LiveContextMeter();
   installLiveSpeaking(currentEvents.channel);
   bindOpenAiPeerHandlers(currentPeer, currentEvents);
-  for (const track of microphone.getAudioTracks()) currentPeer.addTrack(track, microphone);
+  for (const track of micTracks) currentPeer.addTrack(track, microphone);
   const preparedVideo = liveVideo.preparePeer(currentPeer);
   await currentPeer.setLocalDescription(await currentPeer.createOffer());
+  directTracker.marks.offerReadyAtMs = performance.now();
   const call = await window.overseer.createCall(currentPeer.localDescription?.sdp ?? "", dcid, {
     supportsAnalysisSwap: true,
   });
@@ -3804,6 +4345,7 @@ async function startMedia(dcid: OwningClientSession["openaiDataChannelId"]) {
     type: "answer",
     sdp: call.answerSdp,
   });
+  directTracker.marks.answerAppliedAtMs = performance.now();
   await liveVideo.bindPeer(currentPeer, preparedVideo);
   analyserFrame = requestAnimationFrame(updateOrbAudio);
 }
@@ -3813,6 +4355,10 @@ async function stopSession() {
   let bubbleExitError = bubbleRestoreFailure;
   bubbleRestoreFailure = undefined;
   running = false;
+  activatingWarmPeer = undefined;
+  desktopPrewarmer.invalidate();
+  clearDesktopCallLatencyTimers(activeCallLatency);
+  activeCallLatency = undefined;
   analysisSwapQueue.reset();
   swappingOutgoingEvents = undefined;
   pendingDesktopOutcomeCommentary.length = 0;
@@ -3977,6 +4523,7 @@ function queueSessionStop(
 
 async function startSession() {
   if (running) return;
+  const tapAtMs = performance.now();
   running = true;
   callGeneration += 1;
   renderUpdateButton();
@@ -4007,7 +4554,7 @@ async function startSession() {
       interruptButton.disabled = false;
       await startGeminiMedia(currentIdentity);
     } else {
-      await startMedia(currentIdentity.openaiDataChannelId);
+      await startMedia(currentIdentity.openaiDataChannelId, tapAtMs);
       analysisMode.setCallRunning(true);
     }
     await refreshSessionCatalog();
@@ -4317,7 +4864,8 @@ async function submitComposer(instruction: string, attachmentIds: string[]) {
     activeTaskId ||
     contactDialog.open ||
     driveDialog.open ||
-    lookDialog.open
+    lookDialog.open ||
+    screenSharePickerDialog.open
   )
     return;
 
@@ -4569,6 +5117,7 @@ defaultsForm.addEventListener("submit", (event) => {
       const body = defaultSettingsRecordSchema.parse(result.body);
       defaultsRevision = body.revision;
       defaultsSettings = body.settings;
+      desktopPrewarmer.invalidate();
       const personaChanged = body.settings.persona_id !== previousPersonaId;
       const voiceChanged = body.settings.realtime.voice !== previousVoice;
       const speechEagernessChanged =
@@ -4604,6 +5153,7 @@ defaultsForm.addEventListener("submit", (event) => {
     });
 });
 cameraEnabledInput.addEventListener("change", () => {
+  desktopPrewarmer.invalidate();
   void cameraSettings.update({ cameraEnabled: cameraEnabledInput.checked }).catch((error) => {
     cameraSettingsNote.textContent = `Error: ${error instanceof Error ? error.message : "camera setting update failed"}`;
     showError(error);

@@ -61,6 +61,49 @@ interface Window {
         swapGeneration?: number;
       },
     ): Promise<{ available: true; answerSdp: string } | { available: false; reason: string }>;
+    warmConnection(request: {
+      sessionId: string;
+      sdp: string;
+      dcid?: import("@overseer/protocol").OwningClientSession["openaiDataChannelId"];
+      videoEnabled?: boolean;
+    }): Promise<
+      | {
+          available: true;
+          ticketId: string;
+          answerSdp: string;
+          expiresAtMs: number;
+          surface: string;
+          dcid?: number;
+        }
+      | { available: false; reason: string }
+    >;
+    revokeConnection(ticketId: string): Promise<SettingsResponse>;
+    activateConnection(request: {
+      ticketId: string;
+      providerSessionId: string;
+      supportsAnalysisSwap?: boolean;
+    }): Promise<
+      | {
+          available: true;
+          ok: true;
+          providerSessionId: string;
+          connectMode: "instant_connect";
+          ticketAgeMs: number;
+          refreshedCount: number;
+          briefingDeltaSent?: number;
+        }
+      | {
+          available: true;
+          ok: false;
+          connectMode: "instant_connect_fallback";
+          fallbackReason: string;
+          ticketId?: string;
+        }
+      | { available: false; reason: string }
+    >;
+    reportCallLatency(
+      sample: import("@overseer/protocol").CallConnectLatencySample,
+    ): Promise<SettingsResponse>;
     endCall(identity: { sessionId: string; connectionEpoch: number }): Promise<SettingsResponse>;
     setAnalysisMode(request: {
       sessionId: string;
@@ -103,6 +146,27 @@ interface Window {
       clearOwnerProfile(): Promise<{ ok: boolean }>;
       end(cameraId: string): Promise<void>;
       onStopped(listener: (stopped: { cameraId: string; reason: string }) => void): () => void;
+    };
+    screenShare: {
+      listSources(): Promise<import("./display-media-picker.ts").ScreenShareListSourcesResult>;
+      selectSource(
+        payload: import("./display-media-picker.ts").ScreenShareSelectSourcePayload,
+      ): Promise<import("./display-media-picker.ts").ScreenShareSelectSourceResult>;
+      prepareAmbientShare(): Promise<boolean>;
+      cancelSwitch(): Promise<boolean>;
+      commitActiveSource(): Promise<boolean>;
+      discardPendingSource(): Promise<boolean>;
+      notifyStopped(): Promise<boolean>;
+      onSourceGranted(
+        listener: (source: import("./desktop-host-policy.ts").DisplayMediaPickerSource) => void,
+      ): () => void;
+      onPermissionDenied(listener: (payload: { reason: string }) => void): () => void;
+      onNeedsSourceChoice(
+        listener: (payload: {
+          sources: readonly import("./desktop-host-policy.ts").DisplayMediaPickerSource[];
+        }) => void,
+      ): () => void;
+      onStopRequested(listener: (payload: { reason: string }) => void): () => void;
     };
     service: { health(): Promise<{ online: boolean }> };
     bubble: {

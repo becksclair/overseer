@@ -10,6 +10,7 @@ import {
   nativeTheme,
   powerMonitor,
   protocol,
+  screen,
   session,
   shell,
   systemPreferences,
@@ -52,6 +53,12 @@ import {
   permitsDesktopMedia,
   requireDaemonGemini,
 } from "./desktop-host-policy.ts";
+import { createMainDisplayMediaCoordinator } from "./display-media-picker.ts";
+import {
+  clearScreenSharePreference,
+  readScreenSharePreference,
+  writeScreenSharePreference,
+} from "./screen-share-preference.ts";
 import {
   installVoiceBubble,
   type BubbleSnapshotState,
@@ -910,10 +917,113 @@ function createWindow() {
       ),
     ),
   );
+  const displayMediaCoordinator = createMainDisplayMediaCoordinator({
+    isWindowDestroyed: () => window.isDestroyed() || window.webContents.isDestroyed(),
+    platform: process.platform,
+    getScreenAccessStatus: () => systemPreferences.getMediaAccessStatus("screen"),
+    getSources: (opts) => desktopCapturer.getSources(opts),
+    readPreference: () => readScreenSharePreference(daemonDirectory),
+    writePreference: (preference) => writeScreenSharePreference(daemonDirectory, preference),
+    clearPreference: () => clearScreenSharePreference(daemonDirectory),
+    notifySourceGranted: (source) => window.webContents.send("screen-share-source-granted", source),
+    notifyPermissionDenied: (reason) =>
+      window.webContents.send("screen-share-permission-denied", { reason }),
+    notifyNeedsSourceChoice: (sources) =>
+      window.webContents.send("screen-share-needs-choice", { sources }),
+  });
+  const stopScreenShareForWindow = (reason: "window-closed" | "system") => {
+    displayMediaCoordinator.clearActiveSource();
+    if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
+      try {
+        window.webContents.send("screen-share-stop", { reason });
+      } catch {
+        // Renderer may already be tearing down.
+      }
+    }
+  };
+  window.webContents.ipc.handle("screen-share-list-sources", (event) =>
+    fromDesktopPage(event)
+      ? displayMediaCoordinator.listSources()
+      : {
+          available: false,
+          sources: [],
+          activeSourceId: null,
+          preferredSource: null,
+          reason: "Screen share source list must come from the desktop window.",
+        },
+  );
+  window.webContents.ipc.handle("screen-share-select-source", (event, payload) =>
+    fromDesktopPage(event)
+      ? displayMediaCoordinator.selectSource(payload)
+      : { ok: false, reason: "Screen share selection must come from the desktop window." },
+  );
+  window.webContents.ipc.handle("screen-share-prepare-ambient", (event) => {
+    if (!fromDesktopPage(event)) return false;
+    displayMediaCoordinator.prepareAmbientShare();
+    return true;
+  });
+  window.webContents.ipc.handle("screen-share-cancel-switch", (event) => {
+    if (!fromDesktopPage(event)) return false;
+    displayMediaCoordinator.cancelPendingSwitch();
+    return true;
+  });
+  window.webContents.ipc.handle("screen-share-commit-source", (event) => {
+    if (!fromDesktopPage(event)) return false;
+    return displayMediaCoordinator.commitGrantedSource();
+  });
+  window.webContents.ipc.handle("screen-share-discard-pending-grant", (event) => {
+    if (!fromDesktopPage(event)) return false;
+    displayMediaCoordinator.discardPendingGrant();
+    return true;
+  });
+  window.webContents.ipc.handle("screen-share-stopped", (event) => {
+    if (!fromDesktopPage(event)) return false;
+    displayMediaCoordinator.clearActiveSource();
+    return true;
+  });
+  window.on("close", (event) => {
+    if (event.defaultPrevented) {
+      displayMediaCoordinator.invalidatePendingSwitch();
+      return;
+    }
+    stopScreenShareForWindow("window-closed");
+  });
+  window.on("hide", () => {
+    displayMediaCoordinator.invalidatePendingSwitch();
+  });
+  const stopScreenShareOnQuit = () => stopScreenShareForWindow("window-closed");
+  app.on("before-quit", stopScreenShareOnQuit);
+  window.once("closed", () => {
+    app.off("before-quit", stopScreenShareOnQuit);
+    displayMediaCoordinator.clearActiveSource();
+  });
   installDesktopDisplayMediaHandler(session.defaultSession, {
     getMainFrame: () => (window.isDestroyed() ? null : window.webContents.mainFrame),
     expectedRendererUrl: rendererPage,
+    isWindowDestroyed: () => window.isDestroyed() || window.webContents.isDestroyed(),
+    platform: process.platform,
+    getScreenAccessStatus: () => systemPreferences.getMediaAccessStatus("screen"),
     getSources: (opts) => desktopCapturer.getSources(opts),
+    consumeDisplayMediaRequest: () => displayMediaCoordinator.consumeDisplayMediaRequest(),
+    getPreferredSource: () => displayMediaCoordinator.getPreferredSource(),
+    getFocusedDisplayId: () => {
+      try {
+        return String(screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).id);
+      } catch {
+        return undefined;
+      }
+    },
+    getPrimaryDisplayId: () => {
+      try {
+        return String(screen.getPrimaryDisplay().id);
+      } catch {
+        return undefined;
+      }
+    },
+    onSourceGranted: (source, details) =>
+      displayMediaCoordinator.recordSourceGranted(source, details),
+    onPermissionDenied: (reason) => displayMediaCoordinator.reportPermissionDenied(reason),
+    onNeedsSourceChoice: (sources) => displayMediaCoordinator.reportNeedsSourceChoice(sources),
   });
   let bubbleController: VoiceBubbleController | undefined;
   let snapshotClearTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1295,16 +1405,22 @@ function createWindow() {
           reason: "Live phone-call take over is only available from the desktop window.",
         },
   );
-  // A reload or navigation leaves the old page's camera behind unless it is ended here.
+  // A reload or navigation leaves the old page's camera or screen share behind unless ended here.
   window.webContents.on("did-start-navigation", (navigation) => {
-    if (navigation.isMainFrame && !navigation.isSameDocument) void cameraHost.stop("window-closed");
+    if (navigation.isMainFrame && !navigation.isSameDocument) {
+      void cameraHost.stop("window-closed");
+      displayMediaCoordinator.clearActiveSource();
+    }
   });
-  const stopCameraForSleep = () => void cameraHost.stop("system");
-  powerMonitor.on("suspend", stopCameraForSleep);
-  powerMonitor.on("lock-screen", stopCameraForSleep);
+  const stopMediaForSleep = () => {
+    void cameraHost.stop("system");
+    stopScreenShareForWindow("system");
+  };
+  powerMonitor.on("suspend", stopMediaForSleep);
+  powerMonitor.on("lock-screen", stopMediaForSleep);
   window.once("closed", () => {
-    powerMonitor.off("suspend", stopCameraForSleep);
-    powerMonitor.off("lock-screen", stopCameraForSleep);
+    powerMonitor.off("suspend", stopMediaForSleep);
+    powerMonitor.off("lock-screen", stopMediaForSleep);
     cameraByWindow.delete(ownerWebContentsId);
   });
   bubbleController = installVoiceBubble({
@@ -1319,12 +1435,14 @@ function createWindow() {
     onBubbleExit: resetWindowSnapshotUi,
     onOwnerDestroyed: () => {
       if (snapshotClearTimer) clearTimeout(snapshotClearTimer);
+      displayMediaCoordinator.clearActiveSource();
       void cameraHost.stop("window-closed");
       closeGemini(ownerWebContentsId);
       closeControl(ownerWebContentsId);
     },
     onOwnerRendererGone: () => {
       if (snapshotClearTimer) clearTimeout(snapshotClearTimer);
+      displayMediaCoordinator.clearActiveSource();
       void cameraHost.stop("window-closed");
       closeGemini(ownerWebContentsId);
       closeControl(ownerWebContentsId);
@@ -2572,6 +2690,114 @@ ipcMain.handle("openai-create-call", async (event, sdp, dcid, options) => {
   if (typeof answerSdp !== "string" || !answerSdp.startsWith("v=0"))
     return { available: false, reason: "invalid call response" };
   return { available: true, answerSdp };
+});
+
+ipcMain.handle("openai-warm-connection", async (_event, request) => {
+  if (
+    !request ||
+    typeof request !== "object" ||
+    typeof request.sessionId !== "string" ||
+    !request.sessionId.trim() ||
+    typeof request.sdp !== "string" ||
+    !request.sdp.startsWith("v=0") ||
+    request.sdp.length > 1_000_000 ||
+    (request.dcid !== undefined && request.dcid !== OPENAI_WEBRTC_DATA_CHANNEL_ID) ||
+    (request.videoEnabled !== undefined && typeof request.videoEnabled !== "boolean")
+  ) {
+    return { available: false, reason: "invalid warm connection request" };
+  }
+  const result = await controlHttpRequest("/v1/openai/connections", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      sessionId: request.sessionId.trim(),
+      sdp: request.sdp,
+      surface: "desktop",
+      ...(request.dcid !== undefined ? { dcid: request.dcid } : {}),
+      ...(request.videoEnabled !== undefined ? { videoEnabled: request.videoEnabled } : {}),
+    }),
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (!result.available) return { available: false, reason: result.reason };
+  const payload = result.body as Record<string, unknown> | undefined;
+  if (
+    !payload ||
+    typeof payload.ticketId !== "string" ||
+    typeof payload.answerSdp !== "string" ||
+    !payload.answerSdp.startsWith("v=0") ||
+    typeof payload.expiresAtMs !== "number"
+  ) {
+    return { available: false, reason: "invalid warm connection response" };
+  }
+  return {
+    available: true,
+    ticketId: payload.ticketId,
+    answerSdp: payload.answerSdp,
+    expiresAtMs: payload.expiresAtMs,
+    surface: typeof payload.surface === "string" ? payload.surface : "desktop",
+    ...(typeof payload.dcid === "number" ? { dcid: payload.dcid } : {}),
+  };
+});
+
+ipcMain.handle("openai-revoke-connection", async (_event, ticketId) => {
+  if (typeof ticketId !== "string" || !/^[A-Za-z0-9_-]{1,256}$/.test(ticketId.trim())) {
+    return { available: false, reason: "invalid ticket ID" };
+  }
+  return controlHttpRequest(`/v1/openai/connections/${encodeURIComponent(ticketId.trim())}`, {
+    method: "DELETE",
+    signal: AbortSignal.timeout(10_000),
+  });
+});
+
+ipcMain.handle("openai-activate-connection", async (event, request) => {
+  const record = controlSockets.get(event.sender.id);
+  if (!record?.identity || record.socket.readyState !== WebSocketClient.OPEN) {
+    return { available: false, reason: "control session is not ready" };
+  }
+  if (
+    !request ||
+    typeof request !== "object" ||
+    typeof request.ticketId !== "string" ||
+    !/^[A-Za-z0-9_-]{1,256}$/.test(request.ticketId.trim()) ||
+    typeof request.providerSessionId !== "string" ||
+    !/^[A-Za-z0-9_-]{1,256}$/.test(request.providerSessionId.trim()) ||
+    (request.supportsAnalysisSwap !== undefined &&
+      typeof request.supportsAnalysisSwap !== "boolean")
+  ) {
+    return { available: false, reason: "invalid activate connection request" };
+  }
+  const result = await controlHttpRequest("/v1/openai/connections/activate", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      ...record.identity,
+      ticketId: request.ticketId.trim(),
+      providerSessionId: request.providerSessionId.trim(),
+      surface: "desktop",
+      ...(request.supportsAnalysisSwap !== undefined
+        ? { supportsAnalysisSwap: request.supportsAnalysisSwap }
+        : {}),
+    }),
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (!result.available) return { available: false, reason: result.reason };
+  const payload = result.body as Record<string, unknown> | undefined;
+  if (!payload || typeof payload.ok !== "boolean") {
+    return { available: false, reason: "invalid activate connection response" };
+  }
+  return { available: true, ...payload };
+});
+
+ipcMain.handle("telemetry-call-latency", async (_event, sample) => {
+  if (!sample || typeof sample !== "object") {
+    return { available: false, reason: "invalid latency sample" };
+  }
+  return controlHttpRequest("/v1/telemetry/call-latency", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(sample),
+    signal: AbortSignal.timeout(8_000),
+  });
 });
 
 async function stopDaemon() {
