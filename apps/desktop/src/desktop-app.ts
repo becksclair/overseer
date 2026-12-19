@@ -4195,7 +4195,12 @@ const analysisSwapQueue = createAnalysisModeSwapQueue({
           nextPeer.close();
           lastError = new Error(call.reason);
           if (!running || !ctx.isCurrent()) return;
-          if (call.rateLimited) break;
+          if (call.rateLimited) {
+            videoSwap.abandon();
+            entry("error", call.reason);
+            void queueSessionStop(callGeneration);
+            return;
+          }
           continue;
         }
         serverSwapped = true;

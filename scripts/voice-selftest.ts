@@ -2437,7 +2437,13 @@ export async function placeCall(
       return until("the conversation to settle", timeoutMs, async () => {
         const now = await snapshot();
         if (now.farewellEnded) return now;
-        if (selected.analysisEvidence && now.activity === "Voice disconnected")
+        if (
+          selected.analysisEvidence &&
+          (now.activity === "Voice disconnected" ||
+            now.entries.some(
+              (row) => row.kind === "error" && row.text.startsWith("Voice rate limit reached."),
+            ))
+        )
           throw new Error("Analysis audition disconnected before the conversation settled");
         // Private analysis speech intentionally has no durable timeline rows. A provider
         // response or a silent swap is also evidence that the synthetic input was consumed.
