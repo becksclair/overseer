@@ -100,7 +100,7 @@ import { desktopWindowObservation } from "./mac-window-observation.ts";
 import { sweepSkyCuaObservations } from "./sky-cua-client.ts";
 import { codingWorkerTarget, createCodingWorkerLane, releaseCodingWorkers } from "./worker-lane.ts";
 import { createGeminiEphemeralTokenIssuer } from "./gemini-ephemeral-token.ts";
-import { controlListener, StartupError } from "./daemon-config.ts";
+import { controlListener, phoneErrandVault, StartupError } from "./daemon-config.ts";
 import { overseerLedgerPath } from "./project-directory.ts";
 import { LazyT3OperatorManager } from "./t3-operator-manager.ts";
 import {
@@ -306,6 +306,7 @@ async function startDaemon(
   if (gmailLabelRead)
     console.log("The desktop Brain can count messages with the selected Gmail label");
   let obsidian: Awaited<ReturnType<typeof configureObsidianRead>>;
+  const errandVault = phoneErrandVault(process.env);
   let businesses: ObsidianBusinessStore | undefined;
   let personalReference: Awaited<ReturnType<typeof configurePersonalReferenceRead>>;
   let nowFollowup: Awaited<ReturnType<typeof configureNowFollowupWrite>>;
@@ -1405,7 +1406,7 @@ async function startDaemon(
     nowFollowup: (sessionId) =>
       !sessionId
         ? nowFollowup
-        : nowFollowup
+        : !errandVault.privateOnly && nowFollowup
           ? {
               bind: (isCurrent) => {
                 const bound = nowFollowup?.bind(isCurrent);
@@ -1725,7 +1726,7 @@ async function startDaemon(
   const vaultRoot = process.env.OVERSEER_OBSIDIAN_VAULT_ROOT;
   await Promise.all([
     configureObsidianBusinessStore(
-      vaultRoot,
+      errandVault.root,
       () => console.error("Assistant business notes are unavailable"),
       { asyncScrubber: phoneDataScrubber },
     ).then((store) => {
@@ -1752,7 +1753,7 @@ async function startDaemon(
       })
       .catch(() => undefined),
     configureNowFollowupWrite(
-      vaultRoot,
+      errandVault.root,
       () => console.error("Now.md follow-up writing is unavailable"),
       { asyncScrubber: phoneDataScrubber },
     )
