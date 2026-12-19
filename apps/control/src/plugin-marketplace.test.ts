@@ -139,25 +139,27 @@ test("installs full plugin from local directory, skips disallowed files/symlinks
   expect(env.ledger.plugins.getInstallation("sample-connector")).toBeUndefined();
 });
 
-test("finds gh from a Finder-launched PATH and retries after an unauthenticated lookup", async () => {
+test("finds gh from a Finder-launched PATH, keeps proxy settings, and retries after an unauthenticated lookup", async () => {
   const dir = mkdtempSync(join(tmpdir(), "overseer-gh-"));
   const binDir = join(dir, ".local/bin");
   mkdirSync(binDir, { recursive: true });
   const counterPath = join(dir, "calls");
   writeFileSync(
     join(binDir, "gh"),
-    `#!/bin/sh\ncount=0\n[ -f "${counterPath}" ] && IFS= read -r count < "${counterPath}"\ncount=$((count + 1))\nprintf '%s' "$count" > "${counterPath}"\n[ "$count" -ge 2 ] || exit 1\nprintf '%s' "ghs_test_token"\n`,
+    `#!/bin/sh\n[ "\${HTTPS_PROXY:-}" = "http://proxy.example.test" ] || exit 2\ncount=0\n[ -f "${counterPath}" ] && IFS= read -r count < "${counterPath}"\ncount=$((count + 1))\nprintf '%s' "$count" > "${counterPath}"\n[ "$count" -ge 2 ] || exit 1\nprintf '%s' "ghs_test_token"\n`,
     { mode: 0o755 },
   );
   const saved = {
     HOME: process.env.HOME,
     PATH: process.env.PATH,
+    HTTPS_PROXY: process.env.HTTPS_PROXY,
     OVERSEER_GITHUB_TOKEN: process.env.OVERSEER_GITHUB_TOKEN,
     GH_TOKEN: process.env.GH_TOKEN,
     GITHUB_TOKEN: process.env.GITHUB_TOKEN,
   };
   process.env.HOME = dir;
   process.env.PATH = join(dir, "empty-bin");
+  process.env.HTTPS_PROXY = "http://proxy.example.test";
   delete process.env.OVERSEER_GITHUB_TOKEN;
   delete process.env.GH_TOKEN;
   delete process.env.GITHUB_TOKEN;

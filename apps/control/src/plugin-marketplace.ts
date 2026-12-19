@@ -139,6 +139,7 @@ const MAX_TOTAL_PACKAGE_BYTES = 16 * 1024 * 1024;
 const MAX_DOWNLOAD_BYTES = 32 * 1024 * 1024;
 const MAX_REDIRECT_HOPS = 5;
 const GITHUB_FETCH_CONCURRENCY = 6;
+const GITHUB_CLI_TOKEN_TIMEOUT_MS = 15_000;
 const PLUGIN_NAME_PATTERN = /^[a-z0-9]+(?:[.-][a-z0-9]+)*$/;
 
 function isGitHubTokenHost(url: URL): boolean {
@@ -162,20 +163,13 @@ function githubCliEnvironment(): NodeJS.ProcessEnv {
   for (const extra of extras) {
     if (!pathEntries.includes(extra)) pathEntries.push(extra);
   }
-  const env: NodeJS.ProcessEnv = {
+  return {
+    ...process.env,
     HOME: home,
     PATH: pathEntries.join(delimiter),
-    GH_CONFIG_DIR: process.env.GH_CONFIG_DIR,
-    XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
-    XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR,
-    DBUS_SESSION_BUS_ADDRESS: process.env.DBUS_SESSION_BUS_ADDRESS,
     GH_PROMPT_DISABLED: "1",
     GH_NO_UPDATE_NOTIFIER: "1",
   };
-  for (const key of Object.keys(env)) {
-    if (env[key] === undefined) delete env[key];
-  }
-  return env;
 }
 
 export async function resolveGitHubToken(
@@ -203,7 +197,7 @@ export async function resolveGitHubToken(
       try {
         proc.kill();
       } catch {}
-    }, 2_000);
+    }, GITHUB_CLI_TOKEN_TIMEOUT_MS);
     timer.unref?.();
     try {
       const output = await new Response(proc.stdout).text();
