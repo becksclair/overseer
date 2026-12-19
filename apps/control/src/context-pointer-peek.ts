@@ -1066,6 +1066,11 @@ export function createSqliteContextPointerResolvers(options: {
         turnClauses.push("event_id LIKE ? ESCAPE '\\'");
         turnParams.push(voicePrefixPattern);
       } else {
+        if (voicePrefixPattern) {
+          // If this provider leg wrote zero `voice:<id>:` events, never pull in turns belonging
+          // to a DIFFERENT overlapping `voice:*` leg during the same time window.
+          turnClauses.push("event_id NOT LIKE 'voice:%'");
+        }
         if (window?.startedAt) {
           turnClauses.push("created_at >= ?");
           turnParams.push(window.startedAt);
@@ -1131,6 +1136,13 @@ export function createSqliteContextPointerResolvers(options: {
         "COALESCE(json_extract(envelope_json, '$.ingestionPolicy'), 'eligible') != 'exclude'",
       ];
       const taskParams: string[] = [sessionId];
+      if (excludedTaskIds.size > 0 && excludedTaskIds.size <= 500) {
+        const excludedList = [...excludedTaskIds];
+        taskClauses.push(
+          `COALESCE(json_extract(envelope_json, '$.taskId'), '') NOT IN (${excludedList.map(() => "?").join(", ")})`,
+        );
+        taskParams.push(...excludedList);
+      }
       if (window?.startedAt) {
         taskClauses.push("created_at >= ?");
         taskParams.push(window.startedAt);

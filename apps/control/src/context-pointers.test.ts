@@ -1138,4 +1138,35 @@ describe("Salience, decay ladder, UTF-8 byte packing, and delta cues", () => {
 
     db.close();
   });
+
+  test("degrades gracefully with full-session scan when context_pointers_fts is absent and ensureSchema is false", () => {
+    const db = new Database(":memory:");
+    const storeWithFts = new ContextPointerStore(db);
+    const completed = storeWithFts.upsertPointer({
+      parentSessionId: "sess-no-fts",
+      kind: "episode",
+      refId: "ep-deploy",
+      title: "Staging deployment verification",
+      summary: "Rolled out staging build and checked smoke endpoints.",
+      topics: ["staging", "deployment"],
+      state: "completed",
+      now: isoOffset(-3 * DAY_MS),
+    });
+
+    // Drop FTS5 table + triggers to simulate a pre-FTS5 DB opened with ensureSchema: false.
+    db.exec(`
+      DROP TRIGGER IF EXISTS trg_context_pointers_fts_ai;
+      DROP TRIGGER IF EXISTS trg_context_pointers_fts_au;
+      DROP TRIGGER IF EXISTS trg_context_pointers_fts_ad;
+      DROP TABLE IF EXISTS context_pointers_fts;
+    `);
+
+    const storeNoFts = new ContextPointerStore(db, { ensureSchema: false });
+    const hits = storeNoFts.searchPointers("sess-no-fts", "staging deployment", {
+      nowMs: BASE_NOW_MS,
+    });
+    expect(hits.map((h) => h.pointer.pointerId)).toEqual([completed.pointerId]);
+
+    db.close();
+  });
 });

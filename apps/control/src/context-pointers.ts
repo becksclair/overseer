@@ -997,7 +997,7 @@ export function migrateContextPointers(database: Database): void {
     END;
 
     CREATE TRIGGER IF NOT EXISTS trg_context_pointers_fts_au
-    AFTER UPDATE OF parent_session_id, title, summary, open_loops_json, topics_json, ref_id ON context_pointers
+    AFTER UPDATE OF pointer_id, parent_session_id, title, summary, open_loops_json, topics_json, ref_id ON context_pointers
     BEGIN
       DELETE FROM context_pointers_fts WHERE rowid = OLD.rowid;
       INSERT INTO context_pointers_fts (
@@ -2090,11 +2090,32 @@ export class ContextPointerStore {
       }
     }
 
-    // 2. Direct FTS5 query on the user query/utterance across 100% of rows.
+    // 2. Direct FTS5 query on the user query/utterance across 100% of rows (with full-session
+    //    fallback when `ensureSchema: false` is used on a DB without `context_pointers_fts`).
+    const ftsAvailable = this.#hasFtsTable();
     const queryTerms = extractFtsTerms(trimmedQuery);
     const queryFtsExpr = buildFtsMatchQuery(queryTerms);
     const ftsMatchedParentIds: string[] = [];
-    if (queryFtsExpr) {
+    if (!ftsAvailable) {
+      const scanClauses = ["parent_session_id = ?"];
+      const scanParams: string[] = [parentSessionId];
+      if (kinds) {
+        scanClauses.push(`kind IN (${kinds.map(() => "?").join(", ")})`);
+        scanParams.push(...kinds);
+      }
+      const allRows = this.#database
+        .query<ContextPointerRow, string[]>(
+          `SELECT * FROM context_pointers
+           WHERE ${scanClauses.join(" AND ")}
+           ORDER BY CASE WHEN state IN ('active', 'waiting') THEN 0 ELSE 1 END,
+                    last_touched_at DESC,
+                    updated_at DESC`,
+        )
+        .all(...scanParams);
+      for (const pointer of this.#parseRows(allRows)) {
+        addCandidate(pointer);
+      }
+    } else if (queryFtsExpr) {
       const ftsHits = this.#queryFtsCandidates(parentSessionId, queryFtsExpr, kinds, ftsLimit);
       for (const [idx, pointer] of ftsHits.entries()) {
         addCandidate(pointer);
@@ -2108,7 +2129,7 @@ export class ContextPointerStore {
     }
 
     // 3. FTS5 query on recentTurns anchor keywords (resolves indirect queries like "that thing from yesterday").
-    if (recentTurns.length > 0) {
+    if (ftsAvailable && recentTurns.length > 0) {
       const recentTerms = extractFtsTerms(recentTurns.join(" "));
       const recentFtsExpr = buildFtsMatchQuery(recentTerms);
       if (recentFtsExpr) {

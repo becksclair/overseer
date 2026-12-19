@@ -4971,3 +4971,53 @@ test("schema 67 adds context_pointers + FTS5 to a schema 66 ledger and purges pa
     ledger.close();
   }
 });
+
+test("reopening a pre-FTS5 v67 ledger creates context_pointers_fts and backfills existing rows", () => {
+  const dir = mkdtempSync(join(tmpdir(), "overseer-v67-fts-upgrade-"));
+  const dbPath = join(dir, "ledger.sqlite");
+  try {
+    const initial = new Ledger(dbPath);
+    try {
+      initial.startSessionConnection("voice-upgrade", "openai", "desktop");
+      initial.contextPointers.upsertPointer({
+        parentSessionId: "voice-upgrade",
+        kind: "episode",
+        refId: "ep-prefill",
+        title: "Staging deployment notes",
+        summary: "Verified staging deployment canary and rollback scripts.",
+        topics: ["staging", "deployment"],
+        state: "completed",
+      });
+      // Simulate an earlier v67 DB created before FTS5 was added.
+      initial.database.exec(`
+        DROP TRIGGER IF EXISTS trg_context_pointers_fts_ai;
+        DROP TRIGGER IF EXISTS trg_context_pointers_fts_au;
+        DROP TRIGGER IF EXISTS trg_context_pointers_fts_ad;
+        DROP TABLE IF EXISTS context_pointers_fts;
+        PRAGMA user_version = 67;
+      `);
+    } finally {
+      initial.close();
+    }
+
+    const reopened = new Ledger(dbPath);
+    try {
+      const ftsTable = reopened.database
+        .query<{ name: string }, []>(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'context_pointers_fts'",
+        )
+        .get();
+      expect(ftsTable?.name).toBe("context_pointers_fts");
+      const matches = reopened.contextPointers.searchPointers(
+        "voice-upgrade",
+        "staging deployment",
+      );
+      expect(matches).toHaveLength(1);
+      expect(matches[0]?.pointer.refId).toBe("ep-prefill");
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -950,7 +950,14 @@ export class Ledger {
       throw new Error(
         `Database schema ${version} is newer than supported schema ${SCHEMA_VERSION}`,
       );
-    if (version === SCHEMA_VERSION) return;
+    const hasContextPointersFts = Boolean(
+      this.database
+        .query<{ name: string }, []>(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'context_pointers_fts'",
+        )
+        .get(),
+    );
+    if (version === SCHEMA_VERSION && hasContextPointersFts) return;
 
     if (version === 0)
       this.transaction(() => {
@@ -1262,7 +1269,7 @@ export class Ledger {
         this.database.exec("PRAGMA user_version = 65");
       });
     if (version < 66) this.migrateLiveVoiceModel(66);
-    if (version < 67)
+    if (version < 67 || !hasContextPointersFts)
       this.transaction(() => {
         migrateContextPointers(this.database);
         this.database.exec("PRAGMA user_version = 67");
