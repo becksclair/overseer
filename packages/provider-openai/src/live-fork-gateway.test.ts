@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { OpenAiLiveGateway, openAiPrompts, type LiveDiagnostic } from "./index.ts";
 
-function fixture(response?: (signal?: AbortSignal | null) => Response) {
+function fixture(response?: (signal?: AbortSignal | null) => Response | Promise<Response>) {
   const offers: string[] = [];
   const hangups: string[] = [];
   const sent: string[] = [];
@@ -131,6 +131,31 @@ test("a rejected fork cannot close its parent or another active session", async 
     } finally {
       f.gateway.closeAll();
     }
+  }
+});
+
+test("a concurrent rate limit blocks fallback after a delayed fork refusal", async () => {
+  const started = Promise.withResolvers<void>();
+  const refusal = Promise.withResolvers<Response>();
+  let first = true;
+  const f = fixture(() => {
+    if (!first) return new Response(null, { status: 429, headers: { "retry-after": "120" } });
+    first = false;
+    started.resolve();
+    return refusal.promise;
+  });
+  try {
+    const pending = f.gateway.createCall(f.input);
+    await started.promise;
+    await expect(
+      f.gateway.createCall({ ...f.input, voiceSessionId: "another" }),
+    ).rejects.toMatchObject({ retryAfterSeconds: 120 });
+    refusal.resolve(new Response(null, { status: 404 }));
+    await expect(pending).rejects.toThrow("rate limited");
+    expect(f.offers).toHaveLength(2);
+    expect(f.offers.every((url) => url.endsWith("/fork"))).toBe(true);
+  } finally {
+    f.gateway.closeAll();
   }
 });
 

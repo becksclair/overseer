@@ -1766,8 +1766,11 @@ export class OpenAiLiveGateway {
       input.sdp.length > MAX_OPENAI_SDP_CHARS
     )
       throw new Error("Invalid SDP offer");
-    const remaining = this.liveRetryAt - performance.now();
-    if (remaining > 0) throw new LiveSessionRateLimit(String(Math.ceil(remaining / 1000)));
+    const checkCooldown = () => {
+      const remaining = this.liveRetryAt - performance.now();
+      if (remaining > 0) throw new LiveSessionRateLimit(String(Math.ceil(remaining / 1000)));
+    };
+    checkCooldown();
     const swapMode = input.analysisSwap;
     const swapFrom = swapMode ? this.calls.get(input.voiceSessionId) : undefined;
     if (swapMode) {
@@ -2028,8 +2031,14 @@ export class OpenAiLiveGateway {
       }
     };
     const requestAnswer = async () => {
+      // Another creation may have received Retry-After while cleanup or
+      // this fork was pending. Check again before each new offer.
+      checkCooldown();
       const fork = input.forkFrom ? await postFork() : undefined;
-      if (!fork) signal.throwIfAborted();
+      if (!fork) {
+        signal.throwIfAborted();
+        if (input.forkFrom) checkCooldown();
+      }
       const created =
         fork ??
         (await postLiveOffer(
