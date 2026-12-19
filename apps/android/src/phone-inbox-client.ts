@@ -175,6 +175,10 @@ export function createAndroidPhoneInboxClient(
 
     handleMessage(message): boolean {
       if (typeof message !== "object" || message === null) return false;
+      if ((message as { type?: unknown }).type === "phone_inbox.invalidated") {
+        transport.onRejected?.("Companion access ended.");
+        return true;
+      }
       if ((message as { type?: unknown }).type !== "phone_inbox.response") return false;
       const parsed = phoneInboxWsResponseSchema.safeParse(message);
       if (!parsed.success) return true;

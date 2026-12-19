@@ -2203,6 +2203,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     skyphoneSkills?: LoadedSkyphoneSkill[];
   };
   const phoneTrustSessions = new Map<string, RegisteredPhoneTrustSession>();
+  const hasCourierCheck = (sessionId: string, direction: PhoneCallDirection | undefined) =>
+    direction === "inbound" &&
+    phoneTrustSessions
+      .get(sessionId)
+      ?.phoneBindings?.some((binding) =>
+        binding?.tools.some((tool) => tool.name === VERIFY_EXPECTED_DELIVERY_TOOL_NAME),
+      ) === true;
   const phoneCallMeta = new Map<string, PhoneCallBootstrapMeta>();
   const phoneTurnQueues = new Map<string, Promise<unknown>>();
   const hasExplicitCallerMeta = (meta?: PhoneCallBootstrapMeta): boolean =>
@@ -7118,15 +7125,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                       persona: effectivePersona,
                       phoneLine: ledger.phoneLineSettings(),
                       callDirection: effectiveCallDirection,
-                      courierCheckAvailable:
-                        effectiveCallDirection === "inbound" &&
-                        phoneTrustSessions
-                          .get(sessionId)
-                          ?.phoneBindings?.some((phoneBinding) =>
-                            phoneBinding?.tools.some(
-                              (tool) => tool.name === VERIFY_EXPECTED_DELIVERY_TOOL_NAME,
-                            ),
-                          ),
+                      courierCheckAvailable: hasCourierCheck(sessionId, effectiveCallDirection),
                       outboundBrief: effectiveOutboundBrief,
                       ...(currentPhoneMeta?.inboundCallbackHint
                         ? { inboundCallbackHint: currentPhoneMeta.inboundCallbackHint }
@@ -10570,6 +10569,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       const locale = personaLanguage(snapshot);
       const contextBlock = buildPhoneCallContextBlock({
         callDirection,
+        courierCheckAvailable: hasCourierCheck(sessionId, callDirection),
         outboundBrief: meta?.outboundBrief,
         ...(meta?.inboundCallbackHint ? { inboundCallbackHint: meta.inboundCallbackHint } : {}),
         locale,
@@ -10623,6 +10623,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       const locale = personaLanguage(snapshot);
       const contextBlock = buildPhoneCallContextBlock({
         callDirection,
+        courierCheckAvailable: hasCourierCheck(sessionId, callDirection),
         outboundBrief: meta?.outboundBrief,
         ...(meta?.inboundCallbackHint ? { inboundCallbackHint: meta.inboundCallbackHint } : {}),
         locale,

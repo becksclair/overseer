@@ -3477,7 +3477,8 @@ describe("control service", () => {
     const service = createControlService({
       ledger,
       phoneLineControl,
-      authenticate: () => ({ kind: "device", deviceId }),
+      authenticate: (req) =>
+        req.method === "PUT" ? { kind: "admin" } : { kind: "device", deviceId },
       prepareSession: async () => ({ commit() {}, rollback() {} }),
       sessionTrustTier: () => (external ? "external_phone" : "owner"),
       answerPhoneDecision: async (reply) => ledger.phoneErrands.answerDecisionCard(reply),
@@ -3527,6 +3528,22 @@ describe("control service", () => {
       ).toBe("accepted");
       expect((await send("get")).snapshot.pendingDecisions).toHaveLength(0);
       expect(JSON.stringify(ledger.replay(sessionId, 0))).not.toContain(card.singleUseNonce);
+      const { revision, ...line } = ledger.phoneLineSettings();
+      const put = await fetch(`http://127.0.0.1:${service.port}/v1/settings/phone-line`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ...line,
+          expectedRevision: revision,
+          outboundCompanionDeviceId: null,
+        }),
+      });
+      expect(put.status).toBe(200);
+      expect(await inbox.next("phone_inbox.invalidated")).toEqual({
+        type: "phone_inbox.invalidated",
+      });
+      await deny("get");
+      phoneLineControl.configureDevices({ outboundCompanionDeviceId: deviceId });
       ledger.revokeAndroidDevice(deviceId);
       await deny("get");
     } finally {

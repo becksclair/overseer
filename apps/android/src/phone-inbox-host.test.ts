@@ -204,6 +204,31 @@ describe("createAndroidPhoneInboxHost", () => {
     expect(mount).toHaveBeenCalledTimes(2);
   });
 
+  it("removes visible history on a remote role change without reconnecting", async () => {
+    const root = makeRoot();
+    let host!: ReturnType<typeof createAndroidPhoneInboxHost>;
+    const client = createAndroidPhoneInboxClient({
+      createId: () => "req-1",
+      onRejected: () => host.deactivate("Role changed"),
+      send: async () => ({ sent: true }),
+    });
+    const { mount, mounts } = makeMount({ callGet: true });
+    host = createAndroidPhoneInboxHost({ root, client, mount, checkEligibility: () => true });
+    await host.sync();
+    client.handleMessage({
+      type: "phone_inbox.response",
+      requestId: "req-1",
+      action: "get",
+      ok: true,
+      snapshot,
+    });
+    await Bun.sleep(0);
+    expect(root.hidden).toBe(false);
+    expect(client.handleMessage({ type: "phone_inbox.invalidated" })).toBe(true);
+    expect(root.hidden).toBe(true);
+    expect(mounts[0]!.controller.dispose).toHaveBeenCalledTimes(1);
+    expect(host.isMounted()).toBe(false);
+  });
   it("requires a successful snapshot before revealing and disposes immediately on server rejection", async () => {
     const root = makeRoot();
     const sent: unknown[] = [];

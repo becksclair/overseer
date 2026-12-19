@@ -926,6 +926,12 @@ describe("Wave 1 phone end-to-end integration", () => {
         expect(created.persona.language).toBe("en");
         expect(created.persona.assistantName).toBe("Kate Mercer");
         expect(created.persona.effectiveLiveInstructions).not.toContain("verify_expected_delivery");
+        expect(
+          fixture.runtime.externalPhoneOperatorContext(sessionId)?.extraGuidance,
+        ).not.toContain("verify_expected_delivery");
+        expect(fixture.runtime.operatorPersonaSnapshot(sessionId).effective.operator).not.toContain(
+          "verify_expected_delivery",
+        );
         expect(created.persona.effectiveLiveInstructions).toContain(
           "This is an inbound call from an external caller.",
         );
@@ -1498,6 +1504,12 @@ describe("Wave 1 phone end-to-end integration", () => {
         );
         expect(toolNames(tools)).not.toContain("fastmail_search_subjects");
         expect(toolNames(tools)).toContain("verify_expected_delivery");
+        expect(fixture.runtime.externalPhoneOperatorContext(sessionId)?.extraGuidance).toContain(
+          "verify_expected_delivery",
+        );
+        expect(fixture.runtime.operatorPersonaSnapshot(sessionId).effective.operator).toContain(
+          "verify_expected_delivery",
+        );
         const result = await tools.invoke(
           "verify_expected_delivery",
           { carrier: "DHL", orderRefHint: "1244" },
@@ -2524,6 +2536,12 @@ describe("Wave 1 phone end-to-end integration", () => {
         const externalPhoneContext = fixture.runtime.externalPhoneOperatorContext(sessionId);
         expect(externalPhoneContext?.operatorPromptOverride).toBeTruthy();
         expect(externalPhoneContext?.extraGuidance).toContain("Call direction: outbound");
+        expect(
+          fixture.runtime.externalPhoneOperatorContext(sessionId)?.extraGuidance,
+        ).not.toContain("verify_expected_delivery");
+        expect(fixture.runtime.operatorPersonaSnapshot(sessionId).effective.operator).not.toContain(
+          "verify_expected_delivery",
+        );
         expect(externalPhoneContext?.extraGuidance).toContain(outboundBrief);
         // Give the raw projection a default-surname token so the override must actually replace it.
         const rawProjection = `${snapshot.raw.operator}\n\nDefault full name: Kate Vance.`;

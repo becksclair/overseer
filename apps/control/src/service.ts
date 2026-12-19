@@ -3632,6 +3632,26 @@ export function createControlService(options: ControlServiceOptions = {}) {
               outboundCompanionDeviceId: saved.outboundCompanionDeviceId,
               defaultOutboundDeviceRole: saved.defaultOutboundDeviceRole,
             });
+            // Role changes arrive on a different channel from owner chat. Erase
+            // private snapshots even when the original chat socket stays open.
+            if (
+              previous.outboundCompanionDeviceId &&
+              previous.outboundCompanionDeviceId !== saved.outboundCompanionDeviceId
+            ) {
+              for (const [socket, data] of clients) {
+                if (
+                  data.principal.kind === "device" &&
+                  data.principal.deviceId === previous.outboundCompanionDeviceId
+                ) {
+                  try {
+                    if (socket.send(JSON.stringify({ type: "phone_inbox.invalidated" })) === 0)
+                      socket.close();
+                  } catch {
+                    socket.close();
+                  }
+                }
+              }
+            }
             phoneLineControl.notifySettingsUpdated?.({
               revision: saved.revision,
               answerRingDelay: saved.answerRingDelay,
