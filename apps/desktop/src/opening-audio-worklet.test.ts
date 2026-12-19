@@ -98,6 +98,31 @@ for (const [hz, level] of [
   });
 }
 
+function randomNoise() {
+  let seed = 42;
+  return () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed / 2 ** 31 - 1;
+  };
+}
+
+test("stationary low-pass room noise does not keep later turns a second behind", async () => {
+  const mic = await capture();
+  const noise = randomNoise();
+  const heard: number[] = [];
+  let n = 0;
+  for (let i = 0; i <= 11625; i++) {
+    if (i === 375) mic.send("open");
+    const room = Float32Array.from({ length: 128 }, () => {
+      n = 0.75 * n + 0.004 * noise();
+      return n;
+    });
+    const marker = i === 188 || i === 1500 || i === 3750 || i === 11250;
+    if (mic.tick(marker ? 0.5 : room) === 0.5) heard.push(i);
+  }
+  expect(heard).toEqual([563, 1500, 3750, 11250]);
+});
+
 for (const [hz, level, noise, start] of [
   [60, 0.004, 0, "silence"],
   [100, 0.004, 0, "speech"],
@@ -108,15 +133,11 @@ for (const [hz, level, noise, start] of [
   test(`returns live over ${hz} Hz + ${noise} broadband noise after ${start} at tap`, async () => {
     const mic = await capture();
     const heard: number[] = [];
-    let seed = 42;
+    const random = randomNoise();
     for (let i = 0; i <= 3750; i++) {
       if (i === 375) mic.send("open");
       const room = Float32Array.from({ length: 128 }, (_, j) => {
-        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
-        return (
-          level * Math.sin((2 * Math.PI * hz * (128 * i + j)) / 48000) +
-          noise * (seed / 2 ** 31 - 1)
-        );
+        return level * Math.sin((2 * Math.PI * hz * (128 * i + j)) / 48000) + noise * random();
       });
       const marker = i === 188 || i === 1500 || i === 3750;
       const input = i === 0 && start !== "room" ? (start === "speech" ? 0.25 : 0) : room;
@@ -178,6 +199,32 @@ test("a quiet start needs no replay; cancellation discards buffered speech even 
   expect(cancelled.tick(0.25)).toBeUndefined();
   expect(cancelled.posted).toEqual([]);
 });
+
+for (const [vibrato, length] of [
+  [1, 487],
+  [0, 750],
+] as const) {
+  test(`a quiet vowel with ${vibrato} Hz pitch variation spanning authorization plays in full`, async () => {
+    const mic = await capture();
+    const vowel = Array.from({ length }, (_frame, i) =>
+      Float32Array.from({ length: 128 }, (_, j) => {
+        const t = (2 * Math.PI * (128 * i + j)) / 48000;
+        const phase = 120 * t + (vibrato * Math.sin(3 * t)) / 3;
+        return (
+          0.002 * (1 + 0.003 * Math.sin(3 * t)) * (Math.sin(phase) + 0.35 * Math.cos(2 * phase))
+        );
+      }),
+    );
+    const heard: Float32Array[] = [];
+    for (let i = 0; i < vowel.length + 375; i++) {
+      if (i === 375) mic.send("open");
+      const frame = mic.frame(vowel[i]?.slice() ?? 0)!;
+      if (frame.some(Boolean)) heard.push(frame);
+    }
+    expect(heard).toHaveLength(vowel.length);
+    expect(heard).toEqual(vowel);
+  });
+}
 
 test("continuous quiet voiced audio is never skipped to catch up", async () => {
   const mic = await capture();
