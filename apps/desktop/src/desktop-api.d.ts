@@ -142,8 +142,12 @@ interface Window {
       ownerProfile(): Promise<import("@overseer/camera-vision").OwnerEmbedding | null>;
       saveOwnerProfile(
         embedding: import("@overseer/camera-vision").OwnerEmbedding,
-      ): Promise<{ ok: boolean }>;
-      clearOwnerProfile(): Promise<{ ok: boolean }>;
+      ): Promise<{ ok: boolean; notificationFailed?: boolean }>;
+      clearOwnerProfile(): Promise<{ ok: boolean; notificationFailed?: boolean }>;
+      shareOwnerProfile(
+        enrolledAt: string,
+        enabled: boolean,
+      ): Promise<{ ok: boolean; notificationFailed?: boolean }>;
       end(cameraId: string): Promise<void>;
       onStopped(listener: (stopped: { cameraId: string; reason: string }) => void): () => void;
     };

@@ -599,6 +599,11 @@
                 aria-live="polite"
                 hidden
               ></p>
+              <label id="owner-face-sharing" class="settings-note" hidden>
+                <input type="checkbox" id="owner-face-share" disabled />
+                Share this face profile with paired phones and iPads during camera calls. They match
+                faces locally when two or more people are in view. Re-enrolling turns sharing off.
+              </label>
               <div class="owner-face-section__actions">
                 <button id="owner-face-enroll" class="button" type="button" disabled>
                   Enroll my face
@@ -970,8 +975,9 @@
             <h2 id="owner-face-dialog-title">Enroll your face</h2>
           </div>
           <p id="owner-face-dialog-privacy">
-            Captures 5 brief samples on this Mac to recognize only your face during camera affect
-            awareness. Photos are never saved or uploaded.
+            Captures 5 brief samples to recognize only your face in groups. Photos are never saved
+            or uploaded. Your face profile stays on this computer unless you enable sharing with
+            paired devices.
           </p>
           <div class="owner-face-dialog__stage">
             <video

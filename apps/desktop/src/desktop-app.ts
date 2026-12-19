@@ -2276,6 +2276,8 @@ const ownerFace = bindOwnerFaceEnrollment({
   badge: element<HTMLElement>("#owner-face-badge"),
   summary: element<HTMLElement>("#owner-face-summary"),
   note: element<HTMLElement>("#owner-face-note"),
+  sharing: element<HTMLLabelElement>("#owner-face-sharing"),
+  shareCheckbox: element<HTMLInputElement>("#owner-face-share"),
   enrollButton: element<HTMLButtonElement>("#owner-face-enroll"),
   removeButton: element<HTMLButtonElement>("#owner-face-remove"),
   dialog: element<HTMLDialogElement>("#owner-face-dialog"),

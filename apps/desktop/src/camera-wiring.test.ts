@@ -64,6 +64,7 @@ describe("camera main process", () => {
       "camera-owner-profile-get",
       "camera-owner-profile-save",
       "camera-owner-profile-clear",
+      "camera-owner-profile-share",
       "camera-end",
       "settings-camera-get",
       "settings-camera-put",

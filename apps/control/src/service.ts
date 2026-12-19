@@ -286,6 +286,7 @@ import {
   escalateToOwnerToolName,
   type OwnerPhoneEscalationHandler,
 } from "./phone-escalation-tool.ts";
+import { pairedOwnerResponse, type PairedOwnerFiles } from "./paired-owner-profile.ts";
 import type { AsyncPersonalDataScrubber } from "./personal-data-scrubber.ts";
 export { Ledger } from "./ledger.ts";
 
@@ -527,6 +528,7 @@ export type ControlServiceOptions = {
    * stay unavailable while `options.camera` can still meter and track screen-only live video.
    */
   cameraCapable?: boolean;
+  pairedOwnerFiles?: PairedOwnerFiles;
   /** Receives every validated `client.live_video.stats` report (including `activeSource: "none"` stops). */
   onLiveVideoStats?: (report: LiveVideoStatsReport) => void;
   /** Fired when a screen-only outbound video sender stops via disconnect or call teardown. */
@@ -1420,6 +1422,16 @@ export function createControlService(options: ControlServiceOptions = {}) {
   const authenticate = options.authenticate ?? (() => true);
   const decide = options.decide ?? (() => []);
   const clients = new Map<ServerWebSocket<SocketData>, SocketData>();
+  function invalidatePairedProfiles() {
+    for (const [socket, client] of clients) {
+      if (client.principal.kind !== "device" || client.sessionChannel === "phone_call") continue;
+      try {
+        socket.send(JSON.stringify({ type: "camera.owner_profile.changed" }));
+      } catch {
+        // Disconnected clients discard their matcher on teardown.
+      }
+    }
+  }
   const deviceLastHttpAt = new Map<string, number>();
   const sessionPlans = options.sessionPlans ?? new SessionPlanStore(ledger.database);
   const stopSessionPlanBroadcast = sessionPlans.onChanged((plan) => {
@@ -2167,6 +2179,54 @@ export function createControlService(options: ControlServiceOptions = {}) {
               : data.owner === "desktop" && data.principal.kind === "admin"),
         );
       };
+      if (url.pathname === "/v1/camera/owner-profile/changed" && request.method === "POST") {
+        if (authenticated.kind !== "admin" || !authenticated.ownedDesktop)
+          return errorResponse("forbidden", "Desktop only", 403);
+        invalidatePairedProfiles();
+        return json({ ok: true });
+      }
+      if (
+        request.method === "GET" &&
+        (url.pathname === "/v1/camera/owner-profile" || url.pathname === "/v1/camera/owner-model")
+      ) {
+        const files = options.pairedOwnerFiles;
+        if (!files) return errorResponse("unavailable", "No local enrollment source", 404);
+        const authorized = () => {
+          if (
+            !cameraCapable ||
+            !ledger.cameraSettings().cameraEnabled ||
+            authenticated.kind !== "device"
+          )
+            return false;
+          for (const client of clients.values()) {
+            const { sessionId, epoch, clientId } = client;
+            if (
+              !sessionId ||
+              !epoch ||
+              client.principal.kind !== "device" ||
+              client.principal.deviceId !== authenticated.deviceId ||
+              client.sessionChannel === "phone_call" ||
+              client.callDevice?.kind === "watch" ||
+              options.isPhoneCallSession?.(sessionId) ||
+              options.sessionTrustTier?.(sessionId) !== "owner"
+            )
+              continue;
+            if (
+              isActiveCameraConnection(sessionId, clientId, epoch, authenticated) &&
+              options.canStartCamera?.(sessionId, "android") &&
+              options.camera?.isOn(sessionId, epoch)
+            )
+              return true;
+          }
+          return false;
+        };
+        return pairedOwnerResponse(
+          files,
+          url.pathname.endsWith("owner-model"),
+          request.headers.get("if-none-match"),
+          authorized,
+        );
+      }
       if (url.pathname === "/v1/camera" && request.method === "GET") {
         const saved = ledger.cameraSettings();
         const available =
@@ -3411,6 +3471,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               cameraEnabled: update.camera_enabled,
             });
             if (!saved.cameraEnabled) {
+              invalidatePairedProfiles();
               options.camera?.closeAll();
               for (const [sessionId, entry] of liveVideoTelemetry) {
                 if (entry.activeSource === "camera") {
