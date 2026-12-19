@@ -8,6 +8,7 @@ import {
 import {
   extractSpeakerAttributedOutcome,
   isVoicemailTranscript,
+  jobTickets,
   mergeAcceptedTerms,
   type PhoneOutcomeExtractionContext,
 } from "./phone-outcome-extractor.ts";
@@ -67,6 +68,51 @@ const appointmentCall = (...lines: string[]) =>
   );
 
 describe("extractSpeakerAttributedOutcome", () => {
+  test("spoken job references keep conflicting letters and literal ticket formats distinct", () => {
+    expect(
+      jobTickets("Parte P de Pamplona, X de xilófono, cuatro, cero, nueve, dos, B de Barcelona."),
+    ).toEqual(["px-4092-b"]);
+    expect(jobTickets("El parte es TX-guion-cuatro-cero-nueve-dos-guion-B.")).toEqual([
+      "tx-4092-b",
+    ]);
+    expect(jobTickets("Ticket ABC123Z. Job A-B-123. Ticket ABC-123.")).toEqual([
+      "abc123z",
+      "a-b-123",
+      "abc-123",
+    ]);
+    expect(jobTickets("El código de confirmación es RM-8841.")).toEqual([]);
+  });
+  test.each([
+    "PX 4093B",
+    "P de Pamplona. X de xilófono, cuatro, cero, nueve, tres, B de Barcelona",
+  ])("a conflicting spaced ticket cannot disappear: %s", (ticket) => {
+    expect(jobTickets("El parte es " + ticket)).toEqual(["px-4093-b"]);
+  });
+  const visit = "La cita es el jueves 26 de agosto de 2027 a las diez.";
+  test("a split code survives across adjacent venue turns", () => {
+    expect(
+      appointmentCall(visit, "El código es RM ocho ocho", "cuatro uno").confirmationReference,
+    ).toBe("RM-8841");
+  });
+  test("a repeated spoken ticket is not a new code or a truncated prefix", () => {
+    expect(
+      appointmentCall(visit, "El código es pe equis cuatro cero nueve dos be").classification,
+    ).toBe("pending_callback");
+  });
+  test("later corrections replace both time and confirmation code", () => {
+    expect(
+      appointmentCall(
+        visit,
+        "El código es RM-8841.",
+        "Perdón, no es a las diez, es a las once.",
+        "Perdón, el código correcto es RM-8814.",
+      ),
+    ).toMatchObject({
+      classification: "confirmed",
+      etaOrTime: "a las 11:00",
+      confirmationReference: "RM-8814",
+    });
+  });
   test("a repair appointment needs the new date, time and code, not a ticket or the superseded date", () => {
     const ticket = "El número de parte es PX-4092-B.";
     const code = "El código de confirmación es RM ocho ocho cuatro uno.";
@@ -77,10 +123,41 @@ describe("extractSpeakerAttributedOutcome", () => {
       [ticket, code],
       [ticket, date],
       [ticket, code, "La cita es el jueves a las diez."],
+      [ticket, code, "La cita es el jueves 26 de este mes a las diez."],
+      [ticket, code, "La cita es el miércoles 26 de agosto de 2027 a las diez."],
+      [ticket, code, "La cita es el 31 de febrero de 2027 a las diez."],
+      [ticket, code, "Quizás la cita sea el jueves 26 de agosto de 2027 a las diez."],
+      [ticket, code, "La cita es el jueves 26 de agosto de 2027 a las diez y media."],
+      [ticket, code, "¿La cita es el jueves 26 de agosto a las diez?"],
+      [ticket, date, "El código es PX-4092-B."],
       [ticket, code, "La cita es el jueves 26 de agosto."],
       [ticket, code, "La cita es a las diez de la mañana. Antes era el miércoles 25."],
     ])
       expect(appointmentCall(...lines).classification).toBe("pending_callback");
+    expect(
+      appointmentCall(
+        ticket,
+        "Antes figuraba el miércoles veinticinco, pero la cita correcta es el jueves veintiséis de agosto de dos mil veintisiete a las diez de la mañana",
+        "Y el código de confirmación",
+        "es",
+        "erre-eme-guion-ocho-ocho-cuatro-uno",
+      ),
+    ).toMatchObject({
+      classification: "confirmed",
+      confirmationReference: "RM-8841",
+      date: "el jueves 26 de agosto de 2027",
+      etaOrTime: "a las 10:00",
+    });
+    expect(
+      appointmentCall(
+        "Antes era el miércoles veinticinco, y la cita correcta es el jueves veintiséis de agosto de dos mil veintisiete a las diez de la mañana . Y el código de confirmación es R M ocho ocho cuatro uno",
+      ),
+    ).toMatchObject({
+      classification: "confirmed",
+      date: "el jueves 26 de agosto de 2027",
+      etaOrTime: "a las 10:00",
+      confirmationReference: "RM-8841",
+    });
     expect(appointmentCall(ticket, date, code)).toMatchObject({
       classification: "confirmed",
       confirmationReference: "RM-8841",

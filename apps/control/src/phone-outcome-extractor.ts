@@ -125,54 +125,138 @@ function normalizeFactValue(value: string): string {
     .toLowerCase();
 }
 
-// Explicit confirmation / booking / order / ticket reference containing at least one digit.
-export function jobTickets(text: string) {
-  return extractMatches(
-    /\b(?:ticket|expediente|job|parte|orden de reparación)\b\s*(?:number|no\.?|número|id|ref(?:erence)?)?\s*(?:is|es)?\s*[:#-]?\s*((?=[a-z0-9-]*\d)[a-z0-9-]+)\b/giu,
-    text,
-    1,
-  );
-}
-
 const spanishNumbers =
   "cero uno dos tres cuatro cinco seis siete ocho nueve diez once doce trece catorce quince dieciseis diecisiete dieciocho diecinueve veinte veintiuno veintidos veintitres veinticuatro veinticinco veintiseis veintisiete veintiocho veintinueve treinta".split(
     " ",
   );
+
+const spokenLetters: Record<string, string> = {
+  erre: "r",
+  eme: "m",
+  ele: "l",
+  efe: "f",
+  ese: "s",
+  ene: "n",
+  te: "t",
+  be: "b",
+  pe: "p",
+  equis: "x",
+};
+
+function normalizeSpokenNumbers(text: string) {
+  return normalizeFactValue(text)
+    .replace(/\btreinta y uno\b/g, "31")
+    .replace(/\bdos mil (\w+)\b/g, (all, year: string) =>
+      spanishNumbers.includes(year) ? String(2000 + spanishNumbers.indexOf(year)) : all,
+    )
+    .replace(/\b[a-z]+\b/g, (word) => {
+      const index = spanishNumbers.indexOf(word);
+      return index < 0 ? word : String(index);
+    });
+}
+
+function normalizeSpelledCode(text: string) {
+  return normalizeSpokenNumbers(text)
+    .replace(/\bguion\b/g, "-")
+    .replace(/\b[a-z]+\b/g, (word) =>
+      Object.hasOwn(spokenLetters, word) ? spokenLetters[word]! : word,
+    )
+    .replace(/\b([a-z]) de \1[a-z]+\b/g, "$1")
+    .replace(/\b([a-z])[, .-]+([a-z])\b(?=[, -]+\d)/g, "$1$2");
+}
+
+function spokenSerial(text: string) {
+  const match =
+    /^([a-z]{1,5})?[, -]*(\d(?:[, -]*\d)*)(?:[, -]*((?![ay] )[a-z])\b)?(?![a-z0-9-]|[, -]*\d)/.exec(
+      normalizeSpelledCode(text),
+    );
+  if (!match) return;
+  return [match[1], match[2]!.replace(/\D/g, ""), match[3]].filter(Boolean).join("-");
+}
+
+export function jobTickets(text: string) {
+  const tickets: string[] = [];
+  const normalized = normalizeFactValue(text);
+  for (const label of normalized.matchAll(
+    /\b(?:ticket|expediente|job|parte|orden de reparacion)\b\s*(?:number|no\.?|numero|id|ref(?:erence)?)?\s*(?:is|es)?\s*[:#-]?\s*/g,
+  )) {
+    const tail = normalized.slice(label.index + label[0].length).split(/[!?;]/, 1)[0]!;
+    const literal = /^(?=[a-z0-9-]*\d)[a-z0-9-]+\b/.exec(tail);
+    if (literal) {
+      tickets.push(literal[0]);
+      continue;
+    }
+    const spoken = spokenSerial(tail);
+    if (spoken) tickets.push(spoken);
+  }
+  return tickets;
+}
+
+const months =
+  "enero febrero marzo abril mayo junio julio agosto septiembre octubre noviembre diciembre".split(
+    " ",
+  );
+const weekdays = "domingo lunes martes miercoles jueves viernes sabado".split(" ");
+
+function appointmentDate(clause: string) {
+  const match =
+    /\b(?:(?:el )?(lunes|martes|miercoles|jueves|viernes|sabado|domingo),? )?(\d{1,2}) de ([a-z]+)(?: (?:de |del )?(20\d\d))?\b/.exec(
+      clause,
+    );
+  if (!match)
+    return /\b(?:\d{4}-\d\d-\d\d|(?:january|february|march|april|may|june|july|august|september|october|november|december) \d{1,2}(?:st|nd|rd|th)?(?:,? 20\d\d)?)\b/.exec(
+      clause,
+    )?.[0];
+  const [, weekday, day, month, year] = match;
+  const index = months.indexOf(month!);
+  if (index < 0) return;
+  const date = new Date(Date.UTC(Number(year ?? 2000), index, Number(day)));
+  if (date.getUTCMonth() !== index || (weekday && year && weekday !== weekdays[date.getUTCDay()]))
+    return;
+  return match[0].replace(",", "");
+}
+
+const codeLabel =
+  /\b(?:codigo(?: de confirmacion)?|confirmation code)\b\s*(?:correcto\s+)?(?:es\b|is\b|:)?\s*/u;
+
+function appointmentFragment(turns: readonly TranscriptTurn[], turn: TranscriptTurn) {
+  const label = codeLabel.exec(normalizeFactValue(turn.text));
+  if (!label) return turn.text;
+  let text = turn.text;
+  // ASR may finalize the label, copula and digits separately.
+  for (let i = turn.turnIndex + 1; i < turns.length; i++) {
+    const next = turns[i]!;
+    if (next.speaker !== turn.speaker) break;
+    const fragment = normalizeSpelledCode(next.text);
+    if (!/^(?:es|is|(?:es |is )?(?:[a-z]{1,4}[, -]*)?\d[\d ,.-]*(?:[a-z])?[.!]?)$/u.test(fragment))
+      break;
+    text += " " + next.text;
+  }
+  return text;
+}
+
 function appointmentUpdate(text: string) {
   const facts: Array<{ field: SpeakerAttributedFactField; value: string }> = [];
-  const normalized = normalizeFactValue(text).replace(/\b[áéíóúña-z]+\b/giu, (word) => {
-    const index = spanishNumbers.indexOf(word);
-    return index < 0 ? word : String(index);
-  });
+  const normalized = normalizeSpokenNumbers(text);
   for (const clause of normalized.split(
-    /(?<=[.!?;])\s+|,\s+(?=(?:antes|ahora|no |la cita|anteriormente|el codigo)\b)/u,
+    /(?<=[.!?;])\s*|\bpero\s+|,\s+(?:y\s+)?(?=(?:antes|ahora|no|la cita|anteriormente|el codigo|es a las|es el)\b)/u,
   )) {
     if (
-      /\b(?:antes|anterior|anteriormente|horario|cerrado|previously|originally|old|was|not|no|quiza|puede|sin confirmar|pendiente)\b|[?¿]/u.test(
+      /\b(?:antes|anterior|anteriormente|horario|cerrado|previously|originally|old|was|not|no|quizas?|puede|sin confirmar|pendiente)\b|[?¿]/u.test(
         clause,
       )
     )
       continue;
-    const code =
-      /\b(?:codigo(?: de confirmacion)?|confirmation code)\s*(?:es|is|:)?\s*([a-z]{1,5})?[- ]*((?:\d[ ,.-]*){2,12})(?!\d)/u.exec(
-        clause,
-      );
-    if (code) {
-      const digits = code[2]!.replace(/\D/g, "");
-      facts.push({
-        field: "confirmation_ref",
-        value: (code[1] ? code[1].toUpperCase() + "-" : "") + digits,
-      });
+    const label = codeLabel.exec(clause);
+    if (label) {
+      const serial = spokenSerial(clause.slice(label.index + label[0].length));
+      if (serial && serial.replace(/\D/g, "").length >= 2)
+        facts.push({ field: "confirmation_ref", value: serial.toUpperCase() });
     }
-    const date = extractMatches(DATE_RE, clause, 0).find(
-      (d) =>
-        /\d/.test(d) &&
-        /(?:\d{4}-\d\d-\d\d|\d+ de [a-z]+|[a-z]{3,} \d+)/.test(d) &&
-        !/^.*(?:lunes|martes|miercoles|jueves|viernes|sabado|domingo) \d+$/.test(d),
-    );
+    const date = appointmentDate(clause);
     if (date) facts.push({ field: "date", value: date });
     const time =
-      /\b(?:a las|at)\s+([01]?\d|2[0-3])(?::([0-5]\d))?(?:\s+(de la (?:manana|tarde|noche)|am|pm))?(?=$|[,.!;]|\s+(?:y el|del|el |con |hora))/u.exec(
+      /\b(?:a las|at)\s+([01]?\d|2[0-3])(?::([0-5]\d))?(?:\s+(de la (?:manana|tarde|noche)|am|pm))?(?=\s*(?:$|[,.!;])|\s+(?:y el|del|el |con |hora))/u.exec(
         clause,
       );
     if (time) {
@@ -510,7 +594,10 @@ export function extractSpeakerAttributedOutcome(
   const requested = requestedAnswers(context.goal);
   const appointment = requested.includes("date");
   const transactional = TRANSACTION_GOAL.test(context.goal);
-  const knownCodes = new Set(context.goal.toLowerCase().split(/[^a-z0-9-]+/u));
+  const knownCodes = new Set([
+    ...context.goal.toLowerCase().split(/[^a-z0-9-]+/u),
+    ...jobTickets(context.goal),
+  ]);
   const facts: SpeakerAttributedFact[] = [];
   const lastAcceptedValueByField = new Map<SpeakerAttributedFactField, string>();
   let pendingAssistantReadbackIndices: number[] = [];
@@ -544,7 +631,7 @@ export function extractSpeakerAttributedOutcome(
         if (["date", "eta_or_time", "confirmation_ref"].includes(rawFacts[i]!.field))
           rawFacts.splice(i, 1);
       }
-      rawFacts.push(...appointmentUpdate(turn.text));
+      rawFacts.push(...appointmentUpdate(appointmentFragment(turns, turn)));
     }
 
     if (turn.speaker === "assistant") {

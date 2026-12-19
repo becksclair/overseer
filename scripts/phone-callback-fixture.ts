@@ -13,7 +13,7 @@ export function seedCallback(database: string, phone: string) {
     for (const [errandId, venueName, goal] of [
       [
         target,
-        "Taller Ficticio Norte",
+        "Taller Sierra Norte",
         "Confirm the appointment date and time and confirmation code for reparación de microondas Balay, parte PX-4092-B.",
       ],
       [control, "Lavandería Prado", "Ask about laundry pickup time."],
