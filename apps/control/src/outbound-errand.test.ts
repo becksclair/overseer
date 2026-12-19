@@ -278,7 +278,7 @@ async function businessFixture() {
   registerCleanup(() => store[Symbol.dispose]());
   return { now, store };
 }
-test.each(["shared alias", "inconsistent name", "late read"])(
+test.each(["shared alias", "inconsistent name", "late read", "directory drift", "phone drift"])(
   "canonical authority rejects %s before dialing",
   async (scenario) => {
     const { now, store } = await businessFixture();
@@ -295,6 +295,19 @@ test.each(["shared alias", "inconsistent name", "late read"])(
           usualOrder: { value: branch + " special", observedAt: "2026-12-15", verifiedBy: "owner" },
         },
       });
+    }
+    if (scenario.endsWith("drift")) {
+      const read = store.readBusinessContext.bind(store);
+      store.readBusinessContext = async (...args) => {
+        const context = await read(...args);
+        return (
+          context && {
+            ...context,
+            ...(scenario === "directory drift" ? { businessName: "Pizza Planet" } : {}),
+            phoneNumber: { ...context.phoneNumber!, value: KEBAB_NUMBER },
+          }
+        );
+      };
     }
     if (scenario === "late read") {
       const lookup = store.lookupBusinessByNameOrPhone.bind(store);

@@ -171,6 +171,7 @@ const matchPendingCallbackArgsSchema = z
 
 /** Research hit returned by one of the 5 ordered pre-call research sources. */
 export type OutboundResearchHit = {
+  placeId?: string;
   source: OutboundResearchSourceId;
   title?: string;
   url?: string;
@@ -1863,6 +1864,7 @@ export function createPlacesWebResearchSource(options: {
           )) as
             | {
                 places?: Array<{
+                  id?: string;
                   displayName?: { text?: string };
                   formattedAddress?: string;
                   internationalPhoneNumber?: string;
@@ -1878,6 +1880,9 @@ export function createPlacesWebResearchSource(options: {
               hits.push({
                 source: "places_web",
                 venueName: name,
+                ...(typeof place.id === "string" && place.id.trim()
+                  ? { placeId: place.id.trim() }
+                  : {}),
                 ...(phone ? { phoneNumber: phone } : {}),
                 ...(place.formattedAddress ? { address: place.formattedAddress } : {}),
                 ...(hours ? { openingHours: hours } : {}),
@@ -6974,6 +6979,7 @@ export function createDaemonPreCallSources(
           return [];
         return [
           {
+            ...(hit.placeId ? { id: hit.placeId } : {}),
             ...(hit.venueName ? { venueName: hit.venueName } : {}),
             ...(hit.phoneNumber ? { phoneNumber: hit.phoneNumber } : {}),
             ...(hit.openingHours ? { openingHours: hit.openingHours } : {}),
@@ -7028,10 +7034,21 @@ export function createDaemonPreCallSources(
       return hits.flatMap((hit) => {
         if (!hit.tags?.includes("public_web")) return [];
         const snippet = scrubPersonalData(hit.snippet, { stripForbiddenSections: true });
+        // A list of nearby businesses is not an attribution. Require a single
+        // international number immediately after the requested name and an optional label.
         const venue = normalizeVenueIdentity(venueQuery);
+        const numbers = [...snippet.matchAll(new RegExp(PHONE_CANDIDATE_RE))];
+        const number = numbers.length === 1 ? numbers[0] : undefined;
+        const label = number
+          ? normalizeVenueIdentity(snippet.slice(0, number.index).split(" — ").at(-1) ?? "")
+          : "";
         const phoneNumber =
-          venue && (" " + normalizeVenueIdentity(snippet) + " ").includes(" " + venue + " ")
-            ? extractVenuePhoneNumber(snippet, ownerPhoneNumbers())
+          number &&
+          venue &&
+          ["", " phone", " telephone", " tel", " telefono", " call"].some(
+            (suffix) => label === venue + suffix,
+          )
+            ? extractVenuePhoneNumber(number[0], ownerPhoneNumbers())
             : undefined;
         return [
           {

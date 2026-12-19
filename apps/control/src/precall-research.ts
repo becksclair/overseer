@@ -1210,14 +1210,22 @@ export async function runFastPreCallResearch(
             fallbackGoal: scrubbedGoal,
           }),
         );
+        // The index is a pointer, not authority over a renamed or replaced note.
+        const noteNames = ctx
+          ? [ctx.businessName, ...ctx.aliases].map(normalizeComparisonText)
+          : [];
+        const notePhone = normalizeE164PhoneNumber(ctx?.phoneNumber?.value);
         if (
-          explicitPhone &&
-          ctx?.phoneNumber &&
-          normalizeE164PhoneNumber(ctx.phoneNumber.value) !== explicitPhone &&
-          scrubbedVenueName
-        )
+          !ctx ||
+          !noteNames.includes(normalizeComparisonText(lookup.entry.businessName)) ||
+          (scrubbedVenueName &&
+            !obsidianLookupWasPartialTokenMatch &&
+            !noteNames.includes(normalizeComparisonText(scrubbedVenueName))) ||
+          (lookup.entry.phoneNumber && lookup.entry.phoneNumber !== notePhone) ||
+          (explicitPhone && notePhone && notePhone !== explicitPhone)
+        ) {
           businessLookupBlocked = "ambiguous";
-        if (ctx) {
+        } else {
           obsidianBusinessContext = ctx;
           loadedPreferencePaths = [...ctx.loadedPreferencePaths];
           ingestObsidianBusinessContext(ctx, buckets, ownerPhoneNumbers, now);
@@ -1610,7 +1618,15 @@ export async function runFastPreCallResearch(
           const locations = new Set(
             hits.flatMap((hit) => (hit.address ? [normalizeComparisonText(hit.address)] : [])),
           );
-          if (locations.size > 1)
+          const identities = new Set(hits.map((hit) => hit.id));
+          if (
+            locations.size > 1 ||
+            identities.size > 1 ||
+            (hits.length > 1 &&
+              !hits[0]?.id &&
+              hits.some((hit) => !hit.address) &&
+              hits.some((hit) => hit.address))
+          )
             return {
               ambiguousPlace: true,
               buckets: localBuckets,

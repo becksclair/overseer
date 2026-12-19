@@ -665,6 +665,52 @@ describe("createDaemonPreCallSources", () => {
     );
     expect(result.phoneNumber).toBeUndefined();
   });
+  test("distinct Places identities cannot merge partial branches", async () => {
+    const sources = createDaemonPreCallSources({
+      googlePlacesApiKey: "fixture",
+      fetchImpl: (async () =>
+        Response.json({
+          places: [
+            { id: "north", displayName: { text: VENUE }, formattedAddress: "North Street" },
+            {
+              id: "south",
+              displayName: { text: VENUE },
+              internationalPhoneNumber: "+34 912 345 679",
+            },
+          ],
+        })) as unknown as typeof fetch,
+    });
+    const result = await runFastPreCallResearch(
+      { venueName: VENUE, goal: "Ask about pickup" },
+      { sources },
+    );
+    expect(result.businessLookupBlocked).toBe("ambiguous");
+    expect(result.phoneNumber).toBeUndefined();
+  });
+  test.each([
+    "Pizza Planet phone +442079460001. Garden Cafe phone +442079460002.",
+    "Pizza Planet phone +442079460001.",
+  ])("web numbers must belong to the venue: %s", async (snippet) => {
+    const sources = createDaemonPreCallSources({
+      publicWebBinding: () =>
+        makeToolBinding("public_web_search", async () => ({
+          kind: "untrusted",
+          source: "public_web",
+          data: {
+            results: ["one.test", "two.test"].map((host) => ({
+              url: "https://" + host + "/listing",
+              title: "Restaurants near Garden Cafe",
+              snippet,
+            })),
+          },
+        })),
+    });
+    const result = await runFastPreCallResearch(
+      { venueName: "Garden Cafe", goal: "Ask about hours" },
+      { sources },
+    );
+    expect(result.phoneNumber).toBeUndefined();
+  });
   test("independent web evidence conflicts with a different Places number", async () => {
     const sources = createDaemonPreCallSources({
       publicWebBinding: () =>
