@@ -261,6 +261,40 @@ describe("phone-call learning loop — positive E2E (Call A -> Owner Validation 
       "never override core security, privacy, anti-spam, or identity verification rules",
     );
 
+    const outboundOnly = "Pause after reading back the reservation reference.";
+    const { pendingCandidates: outbound } = recordPhoneCallEpisodeOutcome(store, {
+      callSessionId: "outbound-only",
+      direction: "outbound",
+      outcome: "completed",
+      pacingIssues: [
+        {
+          kind: "interrupted_caller",
+          summary: "Spoke over the clerk",
+          suggestedProcedure: outboundOnly,
+        },
+      ],
+    });
+    approvePhoneCallImprovement(store, {
+      candidateId: outbound[0]!.candidateId,
+      actorTrustTier: "owner",
+    });
+    const mixedLessons = getValidatedPhoneCallLessons(store);
+    expect(mixedLessons).toHaveLength(3);
+    for (const direction of ["outbound", undefined] as const) {
+      const inbound = buildExternalPublicPhoneInstructions({
+        persona,
+        phoneLine: DEFAULT_PHONE_LINE,
+        callDirection: "inbound",
+        skyphoneSkills: [],
+        allowOwnerEscalation: false,
+        validatedLessons: mixedLessons,
+        validatedLessonsOptions: { direction, locale: "es-ES" },
+      });
+      expect(inbound.instructions).not.toContain(outboundOnly);
+      expect(inbound.instructions).toContain(approvedLessonText);
+      expect(inbound.instructions).toContain("## Owner-Validated Phone Call Playbook Lessons");
+    }
+
     // Owner can later revoke an approved lesson, immediately removing it from subsequent calls.
     const revoked = rejectPhoneCallImprovement(store, {
       candidateId: latencyCandidate.candidateId,

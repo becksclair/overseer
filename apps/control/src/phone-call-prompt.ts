@@ -202,9 +202,9 @@ export function buildExternalPublicPhoneInstructions(input: {
   if (skillsBlock) blocks.push(skillsBlock);
   if (input.validatedLessons && input.validatedLessons.length > 0) {
     const lessonsBlock = buildValidatedPhoneCallLessonsSection(input.validatedLessons, {
+      ...input.validatedLessonsOptions,
       locale,
       direction: input.callDirection,
-      ...input.validatedLessonsOptions,
     });
     if (lessonsBlock) blocks.push(lessonsBlock);
   }
