@@ -3,7 +3,8 @@ import { createHash } from "node:crypto";
 import { copyFile, mkdir, readdir, readFile, stat } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { parseEnv } from "node:util";
 import {
   deriveEd25519PublicKeyFromPrivatePem,
   formatLinuxReleaseSigningPayload,
@@ -14,8 +15,8 @@ import {
   inspectAndroidReleaseIdentity,
   type AndroidReleaseIdentity,
 } from "./android-release-version";
-import { defaultConfigPath } from "./ipad-updater";
-import { readOptionalReleaseConfig, readReleaseConfig } from "./release-config";
+import { defaultConfigPath, LAUNCH_AGENT_LABEL } from "./ipad-updater";
+import { readOptionalReleaseConfig, readReleaseConfig, releaseEnvPath } from "./release-config";
 
 const root = resolve(import.meta.dir, "..");
 const arch = process.arch;
@@ -491,6 +492,99 @@ async function build(config: PublishConfig, identity: AndroidReleaseIdentity) {
   return { files, record };
 }
 
+function normalizeOrigin(raw: string | undefined): string | undefined {
+  const trimmed = raw?.trim().replace(/\/+$/, "");
+  return trimmed || undefined;
+}
+
+function readLaunchAgentDefaultOrigin(configPath = defaultConfigPath()): string | undefined {
+  try {
+    const fileOrigin = normalizeOrigin(
+      parseEnv(readFileSync(releaseEnvPath(), "utf8")).OVERSEER_UPDATES_ORIGIN,
+    );
+    if (fileOrigin) return fileOrigin;
+  } catch {}
+  try {
+    const cfg = JSON.parse(readFileSync(configPath, "utf8")) as { updatesOrigin?: unknown };
+    return typeof cfg.updatesOrigin === "string" ? normalizeOrigin(cfg.updatesOrigin) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export type IpadSyncTriggerDeps = {
+  platform?: NodeJS.Platform;
+  uid?: number;
+  skip?: boolean;
+  envOrigin?: string;
+  configExists?: () => boolean;
+  launchAgentOrigin?: () => string | undefined;
+  kickstartLaunchAgent?: (serviceTarget: string) => Promise<{ exitCode: number }>;
+  runDirectSync?: (tag: string, baseUrl: string) => Promise<{ exitCode: number }>;
+  log?: (message: string) => void;
+};
+
+/**
+ * Triggers an immediate best-effort iPad update after a release activates on Vesper.
+ * Prefers `launchctl kickstart` into the macOS GUI LaunchAgent so SSH-triggered publishes
+ * run `xcodebuild` / `codesign` inside the Aqua session with login-keychain access instead of
+ * failing headless signing, falling back to a direct sync when the LaunchAgent is absent or
+ * `OVERSEER_UPDATES_ORIGIN` targets a non-default origin.
+ */
+export async function triggerIpadUpdateAfterPublish(
+  tag: string,
+  baseUrl: string,
+  deps: IpadSyncTriggerDeps = {},
+): Promise<"skipped" | "kickstarted" | "synced" | "deferred"> {
+  const skip = deps.skip ?? process.env.OVERSEER_SKIP_IPAD_UPDATE === "1";
+  const configExists = deps.configExists ?? (() => existsSync(defaultConfigPath()));
+  if (skip || !configExists()) return "skipped";
+
+  const platform = deps.platform ?? process.platform;
+  const uid = deps.uid ?? process.getuid?.();
+  const log = deps.log ?? ((message: string) => console.log(message));
+  const normalizedBaseUrl = normalizeOrigin(baseUrl);
+  const envOrigin = normalizeOrigin(
+    deps.envOrigin !== undefined ? deps.envOrigin : process.env.OVERSEER_UPDATES_ORIGIN,
+  );
+  const launchAgentOrigin = (deps.launchAgentOrigin ?? readLaunchAgentDefaultOrigin)();
+  const originMatchesLaunchAgent =
+    launchAgentOrigin === undefined ? !envOrigin : launchAgentOrigin === normalizedBaseUrl;
+
+  if (platform === "darwin" && uid !== undefined && originMatchesLaunchAgent) {
+    const serviceTarget = `gui/${uid}/${LAUNCH_AGENT_LABEL}`;
+    const kickstart =
+      deps.kickstartLaunchAgent ??
+      (async (target: string) => {
+        const res = await $`launchctl kickstart ${target}`.quiet().nothrow();
+        return { exitCode: res.exitCode };
+      });
+    try {
+      const res = await kickstart(serviceTarget);
+      if (res.exitCode === 0) {
+        log(`Triggered Svartal LaunchAgent (${LAUNCH_AGENT_LABEL}) to sync iPad for ${tag}.`);
+        return "kickstarted";
+      }
+    } catch {}
+  }
+
+  const runDirectSync =
+    deps.runDirectSync ??
+    (async (targetTag: string, origin: string) => {
+      const sync = await $`bun run scripts/ipad-updater.ts --target-tag ${targetTag}`
+        .cwd(root)
+        .env({ ...process.env, OVERSEER_UPDATES_ORIGIN: origin })
+        .nothrow();
+      return { exitCode: sync.exitCode };
+    });
+  try {
+    const sync = await runDirectSync(tag, baseUrl);
+    if (sync.exitCode === 0) return "synced";
+  } catch {}
+  log(`iPad update for ${tag} deferred; the Svartal LaunchAgent will retry automatically.`);
+  return "deferred";
+}
+
 async function publish(tag: string) {
   const {
     OVERSEER_UPDATES_ORIGIN: baseUrl,
@@ -576,17 +670,7 @@ async function publish(tag: string) {
   });
   await channel(config, "activate", identity);
   console.log(`Published ${tag} at ${baseUrl}/stable/`);
-  if (process.env.OVERSEER_SKIP_IPAD_UPDATE !== "1" && existsSync(defaultConfigPath())) {
-    const sync = await $`bun run scripts/ipad-updater.ts --target-tag ${tag}`
-      .cwd(root)
-      .env({ ...process.env, OVERSEER_UPDATES_ORIGIN: baseUrl })
-      .nothrow();
-    if (sync.exitCode !== 0) {
-      console.log(
-        `iPad update for ${tag} deferred; the Svartal LaunchAgent will retry automatically.`,
-      );
-    }
-  }
+  await triggerIpadUpdateAfterPublish(tag, baseUrl);
 }
 
 if (import.meta.main) {
