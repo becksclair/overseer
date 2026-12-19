@@ -174,7 +174,15 @@ public final class WearPhoneService extends WearableListenerService {
                         ? offer(app, device, node, session, call, body.getString("sdp"))
                         : WearProtocol.WARM_OFFER.equals(path)
                             ? warmOffer(device, node, session, call, body.getString("sdp"))
-                            : end(app, device, node, session, call, body.optString("ticketId", ""));
+                            : end(
+                                app,
+                                device,
+                                node,
+                                session,
+                                call,
+                                body.optString("ticketId", ""),
+                                body.optBoolean("warmTicketOnly", false)
+                            );
                 }
             } catch (Exception e) {
                 String problem = e instanceof WristError ? e.getMessage() :
@@ -550,16 +558,24 @@ public final class WearPhoneService extends WearableListenerService {
                 throw new WristError("Instant Connect is unavailable on this server.");
             throw status;
         }
+        String ticketId = null;
+        if (answer.has("ticketId") && !answer.isNull("ticketId")) {
+            ticketId = answer.getString("ticketId");
+        }
         String remote = answer.getString("answerSdp");
-        if (!SecureCredentialPlugin.isValidOpenAiSdp(remote) || !isAudioOnlyWatchSdp(remote))
+        if (!SecureCredentialPlugin.isValidOpenAiSdp(remote) || !isAudioOnlyWatchSdp(remote)) {
+            if (isValidTicketId(ticketId)) {
+                try {
+                    revokeWarmTicket(path -> request(device, path, "DELETE", null), ticketId);
+                } catch (Exception ignored) {}
+            }
             throw new WristError("Invalid warm voice service answer.");
+        }
         JSONObject result = new JSONObject()
             .put("sessionId", session)
             .put("callId", call)
             .put("sdp", remote);
-        String ticketId = null;
-        if (answer.has("ticketId") && !answer.isNull("ticketId")) {
-            ticketId = answer.getString("ticketId");
+        if (ticketId != null) {
             result.put("ticketId", ticketId);
         }
         if (answer.has("expiresAtMs") && !answer.isNull("expiresAtMs"))
@@ -638,11 +654,22 @@ public final class WearPhoneService extends WearableListenerService {
         return null;
     }
 
+    static boolean shouldFinishCallOnEnd(
+        boolean warmTicketOnly,
+        WearCallBinding saved,
+        String node,
+        String session,
+        String call
+    ) {
+        return !warmTicketOnly && saved != null && saved.matches(node, session, call);
+    }
+
     private static JSONObject end(Context c, SecureCredentialPlugin.DeviceConfig device, String node,
-                                  String session, String call, String requestTicketId) throws Exception {
+                                  String session, String call, String requestTicketId,
+                                  boolean warmTicketOnly) throws Exception {
         String warmTicketId = resolveWarmTicketForEnd(node, session, call, requestTicketId);
-        WearCallBinding saved = binding(c);
-        if (saved != null && saved.matches(node, session, call)) {
+        WearCallBinding saved = warmTicketOnly ? null : binding(c);
+        if (shouldFinishCallOnEnd(warmTicketOnly, saved, node, session, call)) {
             try {
                 finish(c, device, saved);
             } catch (Exception failure) {

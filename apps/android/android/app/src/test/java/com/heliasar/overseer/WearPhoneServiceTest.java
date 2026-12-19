@@ -205,5 +205,11 @@ public class WearPhoneServiceTest {
         } catch (SecureCredentialPlugin.HttpStatusException expected) {
             assertEquals(503, expected.code);
         }
+
+        // warmTicketOnly END must never finish an active fallback WearCallBinding for the same call.
+        WearCallBinding liveBinding = new WearCallBinding("node-1", "sess-1", "call-1", 4);
+        assertFalse(WearPhoneService.shouldFinishCallOnEnd(true, liveBinding, "node-1", "sess-1", "call-1"));
+        assertTrue(WearPhoneService.shouldFinishCallOnEnd(false, liveBinding, "node-1", "sess-1", "call-1"));
+        assertFalse(WearPhoneService.shouldFinishCallOnEnd(false, liveBinding, "node-1", "sess-1", "call-2"));
     }
 }

@@ -227,13 +227,25 @@ final class WristPeer extends OpenAiRtcPeer {
     }
 
     static JSONObject buildEndRequest(String sessionId, String callId, String ticketId) {
+        return buildEndRequest(sessionId, callId, ticketId, false);
+    }
+
+    static JSONObject buildEndRequest(
+        String sessionId,
+        String callId,
+        String ticketId,
+        boolean warmTicketOnly
+    ) {
         JSONObject body = WearPhone.identity(sessionId, callId);
-        if (ticketId != null && !ticketId.isEmpty()) {
-            try {
+        try {
+            if (ticketId != null && !ticketId.isEmpty()) {
                 body.put("ticketId", ticketId);
-            } catch (JSONException impossible) {
-                throw new IllegalStateException(impossible);
             }
+            if (warmTicketOnly) {
+                body.put("warmTicketOnly", true);
+            }
+        } catch (JSONException impossible) {
+            throw new IllegalStateException(impossible);
         }
         return body;
     }
@@ -394,7 +406,8 @@ final class WristPeer extends OpenAiRtcPeer {
             warmOfferInFlight = false;
             if (ended) {
                 if (error == null && reply != null && binding.matches(binding.nodeId, reply)) {
-                    endOnPhone(reply.optString("ticketId", ""));
+                    String lateTicketId = reply.optString("ticketId", "");
+                    if (!lateTicketId.isEmpty()) endOnPhone(lateTicketId, true);
                 }
                 return;
             }
@@ -410,7 +423,7 @@ final class WristPeer extends OpenAiRtcPeer {
             if (parsed == null) {
                 if (reply != null && binding.matches(binding.nodeId, reply)) {
                     String rejectedTicketId = reply.optString("ticketId", "");
-                    if (!rejectedTicketId.isEmpty()) endOnPhone(rejectedTicketId);
+                    if (!rejectedTicketId.isEmpty()) endOnPhone(rejectedTicketId, true);
                 }
                 fallbackReason = "invalid_warm_answer";
                 listener.onWarmFailed("The phone returned an invalid warm call answer.");
@@ -598,8 +611,12 @@ final class WristPeer extends OpenAiRtcPeer {
     }
 
     private void endOnPhone(String ticketId) {
+        endOnPhone(ticketId, false);
+    }
+
+    private void endOnPhone(String ticketId, boolean warmTicketOnly) {
         if (binding == null || (app == null && phoneTransport == null)) return;
-        JSONObject body = buildEndRequest(binding.sessionId, binding.callId, ticketId);
+        JSONObject body = buildEndRequest(binding.sessionId, binding.callId, ticketId, warmTicketOnly);
         phoneRequest(WearProtocol.END, body, 15, (reply, error) -> {
             if (error != null) {
                 try {

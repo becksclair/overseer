@@ -402,4 +402,42 @@ public class WristWarmOfferTest {
         assertEquals(2_210L, peer.currentLatency().channelOpenAtMs);
         assertEquals(1, latencyCallbacks.get());
     }
+
+    @Test public void rejectedWarmAnswerRetiresTicketWithWarmTicketOnlyFlagBeforeFallbackOffer() throws Exception {
+        WearCallService.State binding = new WearCallService.State(
+            WearCallService.Phase.CONNECTING, "phone-1", "sess-1", "Work", "call-1", false, false, "");
+        long nowWall = 1_797_687_583_000L;
+        List<String> paths = new ArrayList<>();
+        List<JSONObject> bodies = new ArrayList<>();
+        AtomicReference<BiConsumer<JSONObject, Exception>> pendingWarm = new AtomicReference<>();
+
+        WristPeer peer = new WristPeer(null, null, binding, new WristPeer.Listener() {
+            @Override public void connected() {}
+            @Override public void finished(String error) {}
+        }, () -> 1_000L, () -> nowWall, (path, body, timeout, cb) -> {
+            paths.add(path);
+            bodies.add(body);
+            if (WearProtocol.WARM_OFFER.equals(path)) {
+                pendingWarm.set(cb);
+            }
+        }, null);
+
+        peer.sendWarmOffer(AUDIO_ONLY_SDP);
+        // Activate while WARM_OFFER is still in flight.
+        assertTrue(peer.activateWarm());
+        // Reply matches binding and has a ticketId, but expiresAtMs is missing/zero -> rejected -> fallback OFFER.
+        pendingWarm.get().accept(new JSONObject()
+            .put("sessionId", "sess-1")
+            .put("callId", "call-1")
+            .put("sdp", AUDIO_ONLY_SDP)
+            .put("ticketId", "ticket_rejected")
+            .put("expiresAtMs", 0L), null);
+
+        assertEquals(List.of(WearProtocol.WARM_OFFER, WearProtocol.END, WearProtocol.OFFER), paths);
+        assertEquals("ticket_rejected", bodies.get(1).getString("ticketId"));
+        assertTrue(bodies.get(1).optBoolean("warmTicketOnly", false));
+        assertEquals(AUDIO_ONLY_SDP, bodies.get(2).getString("sdp"));
+        // Normal end() does NOT set warmTicketOnly so active fallback call tears down cleanly.
+        assertFalse(WristPeer.buildEndRequest("sess-1", "call-1", "ticket_ok").optBoolean("warmTicketOnly", false));
+    }
 }
