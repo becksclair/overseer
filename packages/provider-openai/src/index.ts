@@ -1174,6 +1174,15 @@ function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
   });
 }
 
+export class LiveSessionRateLimit extends Error {
+  readonly retryAfterSeconds?: number;
+  constructor(retryAfter: string | null) {
+    super("OpenAI Live session creation rate limited");
+    if (retryAfter && /^\d+$/u.test(retryAfter) && Number.isSafeInteger(Number(retryAfter)))
+      this.retryAfterSeconds = Number(retryAfter);
+  }
+}
+
 async function postLiveOffer(
   fetcher: Fetcher,
   apiKey: string,
@@ -1198,8 +1207,10 @@ async function postLiveOffer(
       signal: transport.signal,
     });
     if (!response.ok) {
-      const detail = await response.text().catch(() => "");
-      throw new Error(`Live session creation HTTP ${response.status}: ${detail.slice(0, 300)}`);
+      await response.body?.cancel().catch(() => {});
+      if (response.status === 429)
+        throw new LiveSessionRateLimit(response.headers.get("retry-after"));
+      throw new Error(`Live session creation HTTP ${response.status}`);
     }
     readingAnswer = true;
     return (await response.json()) as {
@@ -2181,7 +2192,10 @@ export class OpenAiLiveGateway {
       }
       // A failed POST may echo its input. Neither the log nor a client-visible error
       // should ever carry the private offer, even if the provider included it verbatim.
-      const failure = recall ? new Error("Private voice handoff failed") : error;
+      const failure =
+        recall && !(error instanceof LiveSessionRateLimit)
+          ? new Error("Private voice handoff failed")
+          : error;
       this.diagnose(input, "call.failed", { error: failure });
       abandoned = true;
       await hangup();

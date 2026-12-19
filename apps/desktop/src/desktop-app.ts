@@ -4195,6 +4195,7 @@ const analysisSwapQueue = createAnalysisModeSwapQueue({
           nextPeer.close();
           lastError = new Error(call.reason);
           if (!running || !ctx.isCurrent()) return;
+          if (call.rateLimited) break;
           continue;
         }
         serverSwapped = true;

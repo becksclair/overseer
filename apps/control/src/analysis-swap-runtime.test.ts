@@ -1814,7 +1814,10 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
       fetch: async () => {
         if (failNextCallCreate) {
           failNextCallCreate = false;
-          return new Response(JSON.stringify({ error: "transient" }), { status: 500 });
+          return new Response(JSON.stringify({ error: { message: "private-offer-echo" } }), {
+            status: 429,
+            headers: { "retry-after": "15" },
+          });
         }
         const id = `live_neon_${++providerSeq}`;
         return new Response(
@@ -2046,7 +2049,9 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
         swapGeneration: 3,
       }),
     });
-    expect(failedAttempt.ok).toBe(false);
+    expect(failedAttempt.status).toBe(429);
+    expect(failedAttempt.headers.get("retry-after")).toBe("15");
+    expect(await failedAttempt.text()).not.toContain("private-offer-echo");
     // Still parked with preSwapSnapshot intact between retries!
     expect(cameras.isAnalysisSwapInProgress(sessionId)).toBe(true);
     expect(cameras.inspectLiveVideo(sessionId).preSwapSnapshot).not.toBeNull();

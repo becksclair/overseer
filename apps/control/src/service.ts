@@ -15,7 +15,11 @@ import {
   type AnalysisSelectResultControlMessage,
   type VoiceLocale,
 } from "@overseer/protocol";
-import { isValidWebRtcSdp, sanitizeInstantConnectDetail } from "@overseer/provider-openai";
+import {
+  isValidWebRtcSdp,
+  LiveSessionRateLimit,
+  sanitizeInstantConnectDetail,
+} from "@overseer/provider-openai";
 import {
   CallConnectLatencyStore,
   type BeforeAfterLatencyReport,
@@ -4598,6 +4602,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
         } catch (error) {
           if (error instanceof RequestBodyTooLarge)
             return errorResponse("invalid_request", "OpenAI call request is too large", 413);
+          if (error instanceof LiveSessionRateLimit) {
+            const response = errorResponse("rate_limited", error.message, 429);
+            if (error.retryAfterSeconds !== undefined)
+              response.headers.set("retry-after", String(error.retryAfterSeconds));
+            return response;
+          }
           return requestFailure(error, "invalid_request");
         }
       }

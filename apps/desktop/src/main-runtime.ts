@@ -2755,6 +2755,17 @@ ipcMain.handle("openai-create-call", async (event, sdp, dcid, options) => {
           : "call response could not be read",
     };
   }
+  if (response.status === 429) {
+    const seconds = response.headers.get("retry-after");
+    return {
+      available: false,
+      rateLimited: true,
+      reason:
+        seconds && /^\d+$/u.test(seconds) && Number.isSafeInteger(Number(seconds))
+          ? `Voice rate limit reached. Try again in ${Number(seconds)} seconds.`
+          : "Voice rate limit reached. Try again later.",
+    };
+  }
   if (!response.ok || text.length > 1_000_000)
     return {
       available: false,
