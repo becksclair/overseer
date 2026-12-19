@@ -57,6 +57,7 @@ import {
 type Panel =
   | "sessions"
   | "settings"
+  | "phone-line"
   | "devices"
   | "connection"
   | "plugins"
@@ -770,6 +771,8 @@ document.addEventListener("click", (event) => {
   const target = event.target;
   if (!(target instanceof HTMLElement)) return;
   if (target.closest("[data-close-panel]")) setPanel();
+  else if (target.closest("[data-back-to-settings]")) setPanel("settings");
+  else if (target.closest("[data-open-phone-line]")) setPanel("phone-line");
   else if (target.closest("[data-open-devices]")) setPanel("devices");
   else if (target.closest("[data-open-connection]")) setPanel("connection");
   else if (target.closest("[data-open-plugins]")) setPanel("plugins");

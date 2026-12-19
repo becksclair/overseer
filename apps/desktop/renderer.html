@@ -92,6 +92,289 @@
         </div>
       </aside>
 
+      <aside
+        id="phone-line-settings-section"
+        class="devices-panel phone-line-panel phone-line-section"
+        aria-labelledby="phone-line-settings-title"
+      >
+        <div class="devices-panel__heading phone-line-section__header">
+          <button
+            class="ui-button ui-button--ghost ui-button--icon"
+            data-back-to-settings
+            type="button"
+            aria-label="Back to voice settings"
+          >
+            <svg
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="m15 18-6-6 6-6" />
+            </svg>
+          </button>
+          <div>
+            <span class="eyebrow">App settings</span>
+            <h2 id="phone-line-settings-title">Phone Line</h2>
+          </div>
+          <button class="panel-close" data-close-panel type="button" aria-label="Close">×</button>
+        </div>
+
+        <div id="settings-phone-line-error-banner" class="phone-line-banner" role="alert" hidden>
+          <p id="settings-phone-line-error-text"></p>
+          <button id="retry-phone-line-settings" class="button" type="button">Retry</button>
+        </div>
+
+        <form id="phone-line-settings-form" class="phone-line-form">
+          <section class="phone-line-card" aria-labelledby="phone-line-devices-heading">
+            <div class="phone-line-card__header">
+              <h3 id="phone-line-devices-heading">Paired phones &amp; audio</h3>
+              <p class="phone-line-card__sub">
+                Assign enrolled phones and choose how assistant call audio connects.
+              </p>
+            </div>
+            <div class="phone-line-field-group">
+              <label class="phone-line-field">
+                <span>Full-line device</span>
+                <select
+                  id="settings-phone-full-line-device"
+                  aria-describedby="settings-phone-full-line-device-note"
+                >
+                  <option value="">None (environment default)</option>
+                </select>
+              </label>
+              <small class="settings-note" id="settings-phone-full-line-device-note">
+                Dedicated phone (default dialer) handling inbound and outbound calls.
+              </small>
+            </div>
+            <div class="phone-line-field-group">
+              <label class="phone-line-field">
+                <span>Outbound companion device</span>
+                <select
+                  id="settings-phone-outbound-companion-device"
+                  aria-describedby="settings-phone-outbound-companion-device-note"
+                >
+                  <option value="">None</option>
+                </select>
+              </label>
+              <small class="settings-note" id="settings-phone-outbound-companion-device-note">
+                Daily-driver phone (Shizuku / Root) for Overseer outbound calls only — keeps your
+                stock Phone app.
+              </small>
+            </div>
+            <p
+              id="settings-phone-device-conflict-note"
+              class="settings-note phone-line-card__warn"
+              role="status"
+              aria-live="polite"
+              hidden
+            ></p>
+            <label class="phone-line-field">
+              <span>Default outbound device</span>
+              <select id="settings-phone-default-outbound-role">
+                <option value="auto">Auto (prefer connected device)</option>
+                <option value="full_line">Full-line device</option>
+                <option value="outbound_companion">Outbound companion device</option>
+              </select>
+            </label>
+            <div class="phone-line-field-group">
+              <label class="phone-line-field">
+                <span>Call audio backend</span>
+                <select
+                  id="settings-phone-audio-backend"
+                  aria-describedby="settings-phone-audio-backend-note"
+                >
+                  <option value="auto">Auto (Native if available, else Vocalis)</option>
+                  <option value="native">Native On-Device (Shizuku / Root)</option>
+                  <option value="vocalis">SkyPhone via Vocalis</option>
+                </select>
+              </label>
+              <small class="settings-note" id="settings-phone-audio-backend-note">
+                Auto prefers native on-device cellular duplex (Shizuku or rooted priv-app) and falls
+                back to SkyPhone via Vocalis when unavailable.
+              </small>
+            </div>
+            <div class="phone-line-toggle-group">
+              <label class="phone-line-toggle">
+                <span>Allow Bluetooth listen-in</span>
+                <input
+                  id="settings-phone-allow-bluetooth-listen-in"
+                  type="checkbox"
+                  role="switch"
+                  aria-describedby="settings-phone-allow-bluetooth-listen-in-note"
+                />
+              </label>
+              <small class="settings-note" id="settings-phone-allow-bluetooth-listen-in-note">
+                Off keeps calls off earbuds and watches. On lets paired Bluetooth headsets listen in
+                passively while your mic stays muted.
+              </small>
+            </div>
+          </section>
+
+          <section class="phone-line-card" aria-labelledby="phone-line-personas-heading">
+            <div class="phone-line-card__header">
+              <h3 id="phone-line-personas-heading">Personas &amp; identity</h3>
+              <p class="phone-line-card__sub">
+                Choose who answers external calls and places outbound errands.
+              </p>
+            </div>
+            <label class="phone-line-field">
+              <span>Inbound public persona</span>
+              <select id="settings-phone-inbound-persona"></select>
+            </label>
+            <label id="settings-phone-inbound-voice-field" class="phone-line-field" hidden>
+              <span>Inbound voice</span>
+              <select id="settings-phone-inbound-voice"></select>
+            </label>
+            <label class="phone-line-field">
+              <span>Outbound persona</span>
+              <select id="settings-phone-outbound-persona"></select>
+            </label>
+            <label id="settings-phone-outbound-voice-field" class="phone-line-field" hidden>
+              <span>Outbound voice</span>
+              <select id="settings-phone-outbound-voice"></select>
+            </label>
+            <div class="phone-line-surnames">
+              <label class="phone-line-field">
+                <span>Marta surname</span>
+                <input
+                  id="settings-phone-marta-surname"
+                  type="text"
+                  maxlength="64"
+                  autocomplete="off"
+                  required
+                />
+              </label>
+              <label class="phone-line-field">
+                <span>Kate surname</span>
+                <input
+                  id="settings-phone-kate-surname"
+                  type="text"
+                  maxlength="64"
+                  autocomplete="off"
+                  required
+                />
+              </label>
+            </div>
+          </section>
+
+          <section class="phone-line-card" aria-labelledby="phone-line-security-heading">
+            <div class="phone-line-card__header">
+              <h3 id="phone-line-security-heading">Owner verification &amp; testing</h3>
+              <p class="phone-line-card__sub">
+                Recognize your numbers and unlock Owner Mode with a spoken passphrase.
+              </p>
+            </div>
+            <div class="phone-line-field-group">
+              <span class="phone-line-field-label">Owner phone numbers (E.164)</span>
+              <ul
+                id="settings-phone-owner-numbers"
+                class="phone-number-list"
+                aria-label="Owner phone numbers"
+              ></ul>
+              <div class="phone-number-add">
+                <input
+                  id="settings-phone-owner-number-input"
+                  type="tel"
+                  inputmode="tel"
+                  placeholder="+34669910242"
+                  autocomplete="off"
+                  aria-label="Add owner E.164 phone number"
+                />
+                <button id="settings-phone-owner-number-add" class="button" type="button">
+                  Add
+                </button>
+              </div>
+            </div>
+            <div class="phone-line-field-group">
+              <label class="phone-line-field-label" for="settings-phone-passphrase"
+                >Owner spoken passphrase</label
+              >
+              <div class="phone-passphrase-row">
+                <input
+                  id="settings-phone-passphrase"
+                  type="password"
+                  maxlength="128"
+                  autocomplete="new-password"
+                  placeholder="Set spoken passphrase"
+                />
+                <button
+                  id="settings-phone-passphrase-clear"
+                  class="button button--danger"
+                  type="button"
+                  hidden
+                >
+                  Clear
+                </button>
+              </div>
+            </div>
+            <div class="phone-line-toggle-group">
+              <label class="phone-line-toggle">
+                <span>Treat owner number as external caller (test mode)</span>
+                <input
+                  id="settings-phone-test-bypass"
+                  type="checkbox"
+                  role="switch"
+                  aria-describedby="settings-phone-test-bypass-note"
+                />
+              </label>
+              <small class="settings-note" id="settings-phone-test-bypass-note">
+                Runs calls from your own numbers through the external caller flow for live testing.
+              </small>
+            </div>
+          </section>
+
+          <section class="phone-line-card" aria-labelledby="phone-line-answering-heading">
+            <div class="phone-line-card__header">
+              <h3 id="phone-line-answering-heading">Answering &amp; calendar</h3>
+            </div>
+            <div class="phone-line-answering-row">
+              <label class="phone-line-field">
+                <span>Ring delay (rings)</span>
+                <input
+                  id="settings-phone-ring-delay"
+                  type="number"
+                  min="0"
+                  max="10"
+                  step="1"
+                  required
+                />
+              </label>
+              <label class="phone-line-field">
+                <span>PA Calendar name</span>
+                <input
+                  id="settings-phone-pa-calendar-name"
+                  type="text"
+                  maxlength="128"
+                  autocomplete="off"
+                  required
+                />
+              </label>
+            </div>
+          </section>
+
+          <div class="phone-line-actions">
+            <div
+              class="settings-note phone-line-section__note"
+              id="settings-phone-line-note"
+              role="status"
+              aria-live="polite"
+            ></div>
+            <button
+              class="button button--primary"
+              id="save-phone-line-settings"
+              data-glass-host="rose"
+              type="submit"
+            >
+              Save phone line
+            </button>
+          </div>
+        </form>
+      </aside>
+
       <section class="voice-stage" aria-label="Voice session">
         <span
           id="analysis-mode-live"
@@ -290,227 +573,58 @@
                 </button>
               </div>
             </section>
-            <section
-              id="phone-line-settings-section"
-              class="phone-line-section"
-              aria-labelledby="phone-line-settings-title"
-              hidden
-            >
-              <div class="phone-line-section__header">
-                <h3 id="phone-line-settings-title">Phone Line</h3>
-              </div>
-              <form id="phone-line-settings-form" class="settings-form phone-line-form">
-                <label
-                  >Inbound public persona
-                  <select id="settings-phone-inbound-persona"></select
-                ></label>
-                <label id="settings-phone-inbound-voice-field" hidden
-                  >Inbound voice
-                  <select id="settings-phone-inbound-voice"></select
-                ></label>
-                <label
-                  >Outbound persona
-                  <select id="settings-phone-outbound-persona"></select
-                ></label>
-                <label id="settings-phone-outbound-voice-field" hidden
-                  >Outbound voice
-                  <select id="settings-phone-outbound-voice"></select
-                ></label>
-                <div class="phone-line-surnames">
-                  <label
-                    >Marta surname
-                    <input
-                      id="settings-phone-marta-surname"
-                      type="text"
-                      maxlength="64"
-                      autocomplete="off"
-                      required
-                  /></label>
-                  <label
-                    >Kate surname
-                    <input
-                      id="settings-phone-kate-surname"
-                      type="text"
-                      maxlength="64"
-                      autocomplete="off"
-                      required
-                  /></label>
-                </div>
-                <div class="phone-line-field-group">
-                  <span class="phone-line-field-label">Owner phone numbers (E.164)</span>
-                  <ul
-                    id="settings-phone-owner-numbers"
-                    class="phone-number-list"
-                    aria-label="Owner phone numbers"
-                  ></ul>
-                  <div class="phone-number-add">
-                    <input
-                      id="settings-phone-owner-number-input"
-                      type="tel"
-                      inputmode="tel"
-                      placeholder="+34669910242"
-                      autocomplete="off"
-                      aria-label="Add owner E.164 phone number"
-                    />
-                    <button id="settings-phone-owner-number-add" class="button" type="button">
-                      Add
-                    </button>
-                  </div>
-                </div>
-                <div class="phone-line-field-group">
-                  <label for="settings-phone-passphrase">Owner spoken passphrase</label>
-                  <div class="phone-passphrase-row">
-                    <input
-                      id="settings-phone-passphrase"
-                      type="password"
-                      maxlength="128"
-                      autocomplete="new-password"
-                      placeholder="Set spoken passphrase"
-                    />
-                    <button
-                      id="settings-phone-passphrase-clear"
-                      class="button button--danger"
-                      type="button"
-                      hidden
-                    >
-                      Clear
-                    </button>
-                  </div>
-                </div>
-                <label class="phone-line-toggle">
-                  <span>Treat owner number as external caller (test mode)</span>
-                  <input
-                    id="settings-phone-test-bypass"
-                    type="checkbox"
-                    role="switch"
-                    aria-describedby="settings-phone-test-bypass-note"
-                  />
-                </label>
-                <div class="settings-note" id="settings-phone-test-bypass-note">
-                  When enabled, calls from your own numbers run through the external caller flow for
-                  live testing.
-                </div>
-                <label
-                  >PA Calendar name
-                  <input
-                    id="settings-phone-pa-calendar-name"
-                    type="text"
-                    maxlength="128"
-                    autocomplete="off"
-                    required
-                /></label>
-                <label
-                  >Answer ring delay (rings)
-                  <input
-                    id="settings-phone-ring-delay"
-                    type="number"
-                    min="0"
-                    max="10"
-                    step="1"
-                    required
-                /></label>
-                <label
-                  >Call audio backend
-                  <select
-                    id="settings-phone-audio-backend"
-                    aria-describedby="settings-phone-audio-backend-note"
-                  >
-                    <option value="auto">Auto (Native if available, else Vocalis)</option>
-                    <option value="native">Native On-Device (Shizuku / Root)</option>
-                    <option value="vocalis">SkyPhone via Vocalis</option>
-                  </select>
-                </label>
-                <div class="settings-note" id="settings-phone-audio-backend-note">
-                  Auto uses native on-device cellular duplex audio (Shizuku or rooted priv-app) when
-                  ready on the paired phone. When native audio is unavailable on the paired phone,
-                  SkyPhone via Vocalis (USB-C / Bluetooth bridge) is recommended.
-                </div>
-                <label
-                  >Full-line device
-                  <select id="settings-phone-full-line-device">
-                    <option value="">None (environment default)</option>
-                  </select>
-                </label>
-                <label
-                  >Outbound companion device
-                  <select id="settings-phone-outbound-companion-device">
-                    <option value="">None</option>
-                  </select>
-                </label>
-                <label
-                  >Default outbound device
-                  <select id="settings-phone-default-outbound-role">
-                    <option value="auto">Auto (prefer connected device)</option>
-                    <option value="full_line">Full-line device</option>
-                    <option value="outbound_companion">Outbound companion device</option>
-                  </select>
-                </label>
-                <label class="phone-line-toggle">
-                  <span>Allow Bluetooth listen-in</span>
-                  <input
-                    id="settings-phone-allow-bluetooth-listen-in"
-                    type="checkbox"
-                    role="switch"
-                    aria-describedby="settings-phone-allow-bluetooth-listen-in-note"
-                  />
-                </label>
-                <div class="settings-note" id="settings-phone-allow-bluetooth-listen-in-note">
-                  When off, assistant calls route away from Bluetooth so earbuds and watches are not
-                  hijacked. When on, Bluetooth headsets can passively listen in while your mic stays
-                  muted.
-                </div>
-                <div
-                  class="settings-note phone-line-section__note"
-                  id="settings-phone-line-note"
-                  role="status"
-                  aria-live="polite"
-                ></div>
-                <button
-                  class="button button--primary"
-                  id="save-phone-line-settings"
-                  data-glass-host="rose"
-                  type="submit"
-                >
-                  Save phone line
-                </button>
-              </form>
-            </section>
             <div id="chat-preferences"></div>
-            <button class="settings-link" data-open-plugins type="button">
-              <span>
-                <strong>Plugins</strong>
-                <small>Install connectors, sign in, and set permissions</small>
-              </span>
-              <span aria-hidden="true">›</span>
-            </button>
-            <button class="settings-link" data-open-onepassword type="button">
-              <span>
-                <strong>1Password</strong>
-                <small>Configure Service Account and Desktop App vaults</small>
-              </span>
-              <span aria-hidden="true">›</span>
-            </button>
-            <button class="settings-link" data-open-usage type="button">
-              <span>
-                <strong>Usage &amp; Cost</strong>
-                <small>Monthly voice and model spend by surface</small>
-              </span>
-              <span aria-hidden="true">›</span>
-            </button>
-            <button class="settings-link" data-open-devices type="button">
-              <span>
-                <strong>Manage devices</strong>
-                <small>Enroll or remove Android devices</small>
-              </span>
-              <span aria-hidden="true">›</span>
-            </button>
-            <button class="settings-link" data-open-connection type="button">
-              <span>
-                <strong>Service connection</strong>
-                <small>Use the bundled service or a remote overseerd</small>
-              </span>
-              <span aria-hidden="true">›</span>
-            </button>
+            <div class="settings-links">
+              <button
+                class="settings-link"
+                id="open-phone-line-settings"
+                data-open-phone-line
+                type="button"
+              >
+                <span>
+                  <strong>Phone Line</strong>
+                  <small id="settings-phone-line-summary"
+                    >Paired phones, call personas, and audio routing</small
+                  >
+                </span>
+                <span aria-hidden="true">›</span>
+              </button>
+              <button class="settings-link" data-open-plugins type="button">
+                <span>
+                  <strong>Plugins</strong>
+                  <small>Install connectors, sign in, and set permissions</small>
+                </span>
+                <span aria-hidden="true">›</span>
+              </button>
+              <button class="settings-link" data-open-onepassword type="button">
+                <span>
+                  <strong>1Password</strong>
+                  <small>Configure Service Account and Desktop App vaults</small>
+                </span>
+                <span aria-hidden="true">›</span>
+              </button>
+              <button class="settings-link" data-open-usage type="button">
+                <span>
+                  <strong>Usage &amp; Cost</strong>
+                  <small>Monthly voice and model spend by surface</small>
+                </span>
+                <span aria-hidden="true">›</span>
+              </button>
+              <button class="settings-link" data-open-devices type="button">
+                <span>
+                  <strong>Manage devices</strong>
+                  <small>Enroll or remove Android devices</small>
+                </span>
+                <span aria-hidden="true">›</span>
+              </button>
+              <button class="settings-link" data-open-connection type="button">
+                <span>
+                  <strong>Service connection</strong>
+                  <small>Use the bundled service or a remote overseerd</small>
+                </span>
+                <span aria-hidden="true">›</span>
+              </button>
+            </div>
             <button id="release-update" class="button" type="button" hidden>
               Check for updates
             </button>

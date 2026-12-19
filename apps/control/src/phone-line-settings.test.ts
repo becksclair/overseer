@@ -125,6 +125,52 @@ describe("phone line settings migration and storage", () => {
     expect(names).not.toContain("owner_passphrase");
     expect(names.some((name) => /passphrase/i.test(name))).toBe(false);
   });
+
+  test("migrates an existing schema 63 database lacking audio_backend and multi-device columns to 64", () => {
+    const { ledgerPath } = makeTempState();
+    const first = new Ledger(ledgerPath);
+    first.database.exec(`
+      DROP TABLE phone_line_settings;
+      CREATE TABLE phone_line_settings (
+        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+        inbound_persona_id TEXT NOT NULL,
+        inbound_voice TEXT,
+        outbound_persona_id TEXT NOT NULL,
+        outbound_voice TEXT,
+        marta_surname TEXT NOT NULL,
+        kate_surname TEXT NOT NULL,
+        owner_phone_numbers_json TEXT NOT NULL CHECK (json_valid(owner_phone_numbers_json)),
+        owner_number_test_bypass INTEGER NOT NULL CHECK (owner_number_test_bypass IN (0, 1)),
+        pa_calendar_name TEXT NOT NULL,
+        pa_calendar_id TEXT,
+        answer_ring_delay INTEGER NOT NULL CHECK (answer_ring_delay BETWEEN 0 AND 10),
+        revision INTEGER NOT NULL CHECK (revision >= 1),
+        updated_at TEXT NOT NULL
+      ) STRICT;
+      INSERT INTO phone_line_settings VALUES (
+        1, 'marta-public', NULL, 'marta-public', NULL, 'Serrano', 'Vance',
+        '["+34669910242"]', 1, 'PA Calendar', NULL, 2, 7, '2026-12-19T00:00:00.000Z'
+      );
+      PRAGMA user_version = 63;
+    `);
+    first.close();
+
+    const upgraded = new Ledger(ledgerPath);
+    closers.push(() => upgraded.close());
+    expect(upgraded.database.query("PRAGMA user_version").get()).toEqual({
+      user_version: SCHEMA_VERSION,
+    });
+    expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(64);
+    expect(upgraded.phoneLineSettings()).toMatchObject({
+      revision: 7,
+      ownerNumberTestBypass: true,
+      audioBackend: "auto",
+      fullLineDeviceId: null,
+      outboundCompanionDeviceId: null,
+      defaultOutboundDeviceRole: "auto",
+      allowBluetoothListenIn: false,
+    });
+  });
 });
 
 describe("phone line settings HTTP routes", () => {

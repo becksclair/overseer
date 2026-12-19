@@ -385,6 +385,13 @@ describe("phone line desktop wiring", () => {
     const html = await read("../renderer.html");
 
     expect(html).toContain('id="phone-line-settings-section"');
+    expect(html).toContain('id="open-phone-line-settings"');
+    expect(html).toContain("data-open-phone-line");
+    expect(html).toContain("data-back-to-settings");
+    expect(html).toContain('id="settings-phone-line-summary"');
+    expect(html).toContain('id="settings-phone-line-error-banner"');
+    expect(html).toContain('id="retry-phone-line-settings"');
+    expect(html).toContain('id="settings-phone-device-conflict-note"');
     expect(html).toContain('id="phone-line-settings-title"');
     expect(html).toContain('aria-labelledby="phone-line-settings-title"');
     expect(html).toContain('id="phone-line-settings-form"');

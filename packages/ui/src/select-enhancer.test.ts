@@ -102,8 +102,16 @@ mock.module("react-dom/client", () => ({
   },
 }));
 
-const { enhanceNativeSelect, enhanceNativeSelects, observeNativeSelect, refreshEnhancedSelect } =
-  await import("./select-enhancer.tsx");
+const {
+  EMPTY_SELECT_OPTION_VALUE,
+  decodeRadixSelectValue,
+  encodeRadixSelectValue,
+  enhanceNativeSelect,
+  enhanceNativeSelects,
+  observeNativeSelect,
+  readNativeSelectState,
+  refreshEnhancedSelect,
+} = await import("./select-enhancer.tsx");
 
 const runtime = globalThis as unknown as Record<string, unknown>;
 let originalDocument: unknown;
@@ -226,5 +234,31 @@ describe("native select enhancement", () => {
     expect(disconnected).toBe(true);
     expect(select.listeners.get("overseer-select-refresh")?.size).toBe(0);
     expect(select.listeners.get("change")?.size).toBe(0);
+  });
+
+  test("preserves empty-string native option selection and encodes/decodes safely for Radix Select", () => {
+    const select = new FakeSelect();
+    select.value = "";
+    select.options = [
+      { value: "", label: "None", disabled: false },
+      { value: "dev-1", label: "Galaxy S26 Ultra", disabled: false },
+    ];
+
+    expect(readNativeSelectState(select as unknown as HTMLSelectElement)).toEqual({
+      value: "",
+      disabled: false,
+      options: [
+        { value: "", label: "None", disabled: false },
+        { value: "dev-1", label: "Galaxy S26 Ultra", disabled: false },
+      ],
+    });
+    expect(encodeRadixSelectValue("")).toBe(EMPTY_SELECT_OPTION_VALUE);
+    expect(encodeRadixSelectValue("")).not.toBe("");
+    expect(decodeRadixSelectValue(EMPTY_SELECT_OPTION_VALUE)).toBe("");
+    expect(encodeRadixSelectValue("dev-1")).toBe("dev-1");
+    expect(decodeRadixSelectValue("dev-1")).toBe("dev-1");
+
+    select.value = "missing";
+    expect(readNativeSelectState(select as unknown as HTMLSelectElement).value).toBeUndefined();
   });
 });

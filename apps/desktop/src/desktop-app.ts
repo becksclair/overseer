@@ -378,6 +378,11 @@ const cameraEnabledInput = element<HTMLInputElement>("#settings-camera-enabled")
 const cameraAffectEnabledInput = element<HTMLInputElement>("#settings-camera-affect-enabled");
 const cameraSettingsNote = element<HTMLElement>("#settings-camera-note");
 const phoneLineSection = element<HTMLElement>("#phone-line-settings-section");
+const phoneLineSummary = element<HTMLElement>("#settings-phone-line-summary");
+const phoneLineErrorBanner = element<HTMLElement>("#settings-phone-line-error-banner");
+const phoneLineErrorText = element<HTMLElement>("#settings-phone-line-error-text");
+const phoneLineRetryButton = element<HTMLButtonElement>("#retry-phone-line-settings");
+const phoneDeviceConflictNote = element<HTMLElement>("#settings-phone-device-conflict-note");
 const phoneLineForm = element<HTMLFormElement>("#phone-line-settings-form");
 const phoneInboundPersonaSelect = element<HTMLSelectElement>("#settings-phone-inbound-persona");
 const phoneInboundVoiceField = element<HTMLElement>("#settings-phone-inbound-voice-field");
@@ -922,6 +927,56 @@ function setPhoneLineNote(text: string, isError = false) {
   phoneLineNote.dataset.error = isError ? "true" : "false";
 }
 
+function phoneLineDeviceLabel(deviceId: string | null): string | null {
+  if (!deviceId) return null;
+  const matched = phoneLineEnrolledDevices.find((device) => device.deviceId === deviceId);
+  return matched ? matched.displayName : deviceId.slice(0, 8);
+}
+
+function updatePhoneLineSummary(
+  setting?: { fullLineDeviceId: string | null; outboundCompanionDeviceId: string | null },
+  error?: string,
+) {
+  if (error) {
+    phoneLineSummary.textContent = "Unavailable — open to retry";
+    return;
+  }
+  if (!setting) {
+    phoneLineSummary.textContent = "Paired phones, call personas, and audio routing";
+    return;
+  }
+  const fullLine = phoneLineDeviceLabel(setting.fullLineDeviceId);
+  const companion = phoneLineDeviceLabel(setting.outboundCompanionDeviceId);
+  const parts: string[] = [];
+  if (fullLine) parts.push(`Full line: ${fullLine}`);
+  if (companion) parts.push(`Companion: ${companion}`);
+  phoneLineSummary.textContent =
+    parts.length > 0 ? parts.join(" · ") : "Paired phones, call personas, and audio routing";
+}
+
+function syncPhoneLineDeviceConflictWarning() {
+  const fullLineId = phoneFullLineDeviceSelect.value.trim();
+  const companionId = phoneOutboundCompanionDeviceSelect.value.trim();
+  if (fullLineId && companionId && fullLineId === companionId) {
+    phoneDeviceConflictNote.textContent =
+      "Same phone selected for both roles — Full-line already handles outbound calls on this device. Choose another phone for Outbound companion or leave it None.";
+    phoneDeviceConflictNote.hidden = false;
+  } else {
+    phoneDeviceConflictNote.textContent = "";
+    phoneDeviceConflictNote.hidden = true;
+  }
+}
+
+function setPhoneLineErrorBanner(message?: string) {
+  if (message) {
+    phoneLineErrorText.textContent = message;
+    phoneLineErrorBanner.hidden = false;
+  } else {
+    phoneLineErrorText.textContent = "";
+    phoneLineErrorBanner.hidden = true;
+  }
+}
+
 function setPhoneLineBusy(busy: boolean) {
   renderPhoneLineOwnerNumbers(busy);
   for (const control of [
@@ -946,6 +1001,18 @@ function setPhoneLineBusy(busy: boolean) {
     phoneLineSaveButton,
   ]) {
     control.disabled = busy;
+  }
+  for (const select of [
+    phoneInboundPersonaSelect,
+    phoneInboundVoiceSelect,
+    phoneOutboundPersonaSelect,
+    phoneOutboundVoiceSelect,
+    phoneAudioBackendSelect,
+    phoneFullLineDeviceSelect,
+    phoneOutboundCompanionDeviceSelect,
+    phoneDefaultOutboundRoleSelect,
+  ]) {
+    refreshEnhancedSelect(select);
   }
 }
 
@@ -992,6 +1059,9 @@ const phoneLineSettings = phoneLineSettingsForm({
     phoneAllowBluetoothListenInInput.checked = setting.allowBluetoothListenIn;
     phonePassphraseInput.placeholder = view.passphrasePlaceholder;
     phonePassphraseClearButton.hidden = !view.showClearPassphrase;
+    setPhoneLineErrorBanner();
+    syncPhoneLineDeviceConflictWarning();
+    updatePhoneLineSummary(setting);
     setPhoneLineBusy(busy);
     phoneLineSection.hidden = false;
   },
@@ -1110,6 +1180,11 @@ phoneOutboundPersonaSelect.addEventListener("change", () =>
     phoneOutboundVoiceSelect,
   ),
 );
+phoneFullLineDeviceSelect.addEventListener("change", syncPhoneLineDeviceConflictWarning);
+phoneOutboundCompanionDeviceSelect.addEventListener("change", syncPhoneLineDeviceConflictWarning);
+phoneLineRetryButton.addEventListener("click", () => {
+  void refreshPhoneLineSettings();
+});
 phoneOwnerNumberAddButton.addEventListener("click", () => {
   const checked = validateNewOwnerPhoneNumber(phoneOwnerNumberInput.value, phoneLineOwnerNumbers);
   if (!checked.ok) {
@@ -4210,10 +4285,10 @@ const refreshPhoneLineSettings = () =>
   refreshPhoneLineEnrolledDevices()
     .then(() => phoneLineSettings.load())
     .catch((error) => {
-      setPhoneLineNote(
-        `Unavailable: ${error instanceof Error ? error.message : "phone line settings request failed"}`,
-        true,
-      );
+      const message = error instanceof Error ? error.message : "phone line settings request failed";
+      setPhoneLineErrorBanner(`Unable to load Phone Line settings: ${message}`);
+      setPhoneLineNote(`Unavailable: ${message}`, true);
+      updatePhoneLineSummary(undefined, message);
       if (!phoneLineSettings.current()) setPhoneLineBusy(true);
       phoneLineSection.hidden = false;
     });
@@ -4237,7 +4312,13 @@ const refreshLearningStatus = learningStatusRefresher({
 });
 // Reread on each opening, so a choice saved elsewhere or a failed first load is not kept.
 document.addEventListener("overseer-panel-change", (event) => {
-  if ((event as CustomEvent<string>).detail !== "settings") return;
+  const detail = (event as CustomEvent<string>).detail;
+  if (detail === "phone-line") {
+    if (settingsPersonas.length === 0) void refreshDefaultsSettings();
+    void refreshPhoneLineSettings();
+    return;
+  }
+  if (detail !== "settings") return;
   void refreshDefaultsSettings();
   void refreshCameraSettings();
   void refreshPhoneLineSettings();

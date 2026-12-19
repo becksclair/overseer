@@ -570,13 +570,24 @@ try {
       await page.waitForFunction(
         () => getComputedStyle(document.querySelector(".panel-scrollbar")).opacity === "0",
       );
+      if (colorScheme === "light") {
+        await panel.evaluate((node) => {
+          node.scrollTop = node.scrollHeight;
+        });
+        await delay(150);
+        await page.screenshot({ path: "test-results/settings-bottom-light.png" });
+        await panel.evaluate((node) => {
+          node.scrollTop = 0;
+        });
+      }
       await page.locator(".settings-panel .panel-close").click();
       await delay(300);
     }
-    for (const panel of ["devices", "connection"]) {
+    for (const panel of ["phone-line", "devices", "connection"]) {
       await page.getByRole("button", { name: "Open voice settings" }).click();
       await page.locator(`[data-open-${panel}]`).click();
-      const close = page.locator(".devices-panel:visible .panel-close");
+      const visiblePanel = page.locator(".devices-panel:visible");
+      const close = visiblePanel.locator(".panel-close");
       await close.waitFor();
       await delay(400);
       assert.equal(
@@ -584,11 +595,53 @@ try {
         0,
         "Previous pane left its thumb behind",
       );
-      const backIcon = await page
-        .locator(".devices-panel:visible .devices-panel__heading svg")
-        .boundingBox();
+      const backIcon = await visiblePanel.locator(".devices-panel__heading svg").boundingBox();
       assert(backIcon && backIcon.width >= 14, "Back icon was compressed by button padding");
-      await page.screenshot({ path: `test-results/${panel}.png` });
+      if (panel === "phone-line") {
+        assert.equal(
+          await page.locator("#settings-phone-line-error-banner").isVisible(),
+          false,
+          "Phone Line error banner must stay hidden when daemon responds cleanly",
+        );
+        assert.equal(
+          await page.locator("#save-phone-line-settings").isDisabled(),
+          false,
+          "Phone Line save button must be enabled when loaded",
+        );
+        assert.equal(
+          await page.locator("#settings-phone-passphrase-clear").isVisible(),
+          false,
+          "Clear passphrase button must stay hidden when no passphrase is configured",
+        );
+        const fullLineTrigger = page.locator("#settings-phone-full-line-device-trigger");
+        assert.equal(
+          (await fullLineTrigger.textContent())?.trim(),
+          "None (environment default)",
+          "Empty-value full-line select must render its None option label",
+        );
+        await fullLineTrigger.click();
+        await page.getByRole("option", { name: "None (environment default)" }).waitFor();
+        await page.keyboard.press("Escape");
+        await delay(200);
+        for (const theme of ["light", "dark"]) {
+          await useTheme(page, theme);
+          assert(
+            await visiblePanel.evaluate((node) => node.scrollWidth <= node.clientWidth + 1),
+            `Phone Line panel must not overflow horizontally in ${theme}`,
+          );
+          await page.screenshot({ path: `test-results/phone-line-${theme}.png` });
+        }
+        await visiblePanel.evaluate((node) => {
+          node.scrollTop = node.scrollHeight;
+        });
+        await delay(150);
+        await page.screenshot({ path: "test-results/phone-line-bottom-dark.png" });
+        await visiblePanel.evaluate((node) => {
+          node.scrollTop = 0;
+        });
+      } else {
+        await page.screenshot({ path: `test-results/${panel}.png` });
+      }
       await close.click();
       await delay(300);
     }
