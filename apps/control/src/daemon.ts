@@ -1429,16 +1429,18 @@ async function startDaemon(
           }
         : undefined,
     nowFollowup: (sessionId) =>
-      nowFollowup
-        ? {
-            bind: (isCurrent) => {
-              const bound = nowFollowup?.bind(isCurrent);
-              return bound && process.env.OVERSEER_SELFTEST_PHONE_TOOLS_LOG
-                ? observePhoneToolBinding(bound, sessionId ?? "phone-call", phoneToolsTelemetry)
-                : bound;
-            },
-          }
-        : undefined,
+      !sessionId
+        ? nowFollowup
+        : nowFollowup
+          ? {
+              bind: (isCurrent) => {
+                const bound = nowFollowup?.bind(isCurrent);
+                return bound && process.env.OVERSEER_SELFTEST_PHONE_TOOLS_LOG
+                  ? observePhoneToolBinding(bound, sessionId ?? "phone-call", phoneToolsTelemetry)
+                  : bound;
+              },
+            }
+          : undefined,
     phoneCalendar: (sessionId, phoneLine, isCurrent) => {
       const bound = phoneToolsFixture
         ? createFixturePhoneCalendarBinding(phoneToolsFixture, phoneLine, phoneDataScrubber).bind(

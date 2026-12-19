@@ -1,0 +1,605 @@
+import { describe, expect, test } from "bun:test";
+import type { EventEnvelope } from "@overseer/protocol";
+import {
+  evaluateErrandPolicyAction,
+  parseLocalizedEurAmount,
+  tryResolveEscalationByStandingPolicy,
+} from "./phone-errand-policy.ts";
+import {
+  extractSpeakerAttributedOutcome,
+  isVoicemailTranscript,
+  mergeAcceptedTerms,
+  type PhoneOutcomeExtractionContext,
+} from "./phone-outcome-extractor.ts";
+
+let seq = 0;
+
+function turn(
+  type: "UserTurnFinal" | "AssistantTurnFinal",
+  text: string,
+  createdAt = "2026-12-19T10:00:00.000Z",
+): EventEnvelope {
+  seq += 1;
+  return {
+    protocolVersion: 1,
+    sessionId: "phone-session-1",
+    provider: "openai",
+    connectionEpoch: 1,
+    sequence: seq,
+    eventId: `evt-${seq}`,
+    source: type === "UserTurnFinal" ? "user" : "openai",
+    ingestionPolicy: "exclude",
+    createdAt,
+    type,
+    payload: {
+      turnId: `turn-${seq}`,
+      text,
+      ...(type === "AssistantTurnFinal" ? { displayed: true } : {}),
+    },
+  } as EventEnvelope;
+}
+
+const baseContext: PhoneOutcomeExtractionContext = {
+  errandId: "errand_test_1",
+  venueName: "Taller Norte",
+  phoneNumber: "+34900111222",
+  goal: "Check bike brake replacement quote and ready time",
+  observedAt: "2026-12-19T10:00:00.000Z",
+  phoneSessionId: "phone-session-1",
+};
+
+const extract = (text: string, goal = baseContext.goal) =>
+  extractSpeakerAttributedOutcome([turn("UserTurnFinal", text)], true, {
+    ...baseContext,
+    goal,
+    isCallback: true,
+  });
+
+describe("extractSpeakerAttributedOutcome", () => {
+  test("ticket identity and a callback window do not answer a price and pickup question", () => {
+    for (const text of [
+      "This is North Bike Shop. Ticket BK-7741.",
+      "Hola, llamo de Taller Ciclos Norte por la bicicleta y los frenos. Referencia BK-7741.",
+      "This is North Bike Shop calling about bike brake pads. It will be ready at 18:00.",
+      "El total es de 52 euros, confirmado.",
+      "We're calling about ticket BK-7741. We'll call back at 18:00.",
+    ]) {
+      const result = extractSpeakerAttributedOutcome(
+        [turn("UserTurnFinal", text)],
+        true,
+        baseContext,
+      );
+      expect(result.classification).toBe("pending_callback");
+      expect(result.errandState).toBe("awaiting_venue_callback");
+      expect(result.learnedMemory).toBeUndefined();
+      expect(result.openQuestion).toContain(text.includes("52 euros") ? "pickup time" : "price");
+      if (text.includes("call back")) expect(result.etaOrTime).toBeUndefined();
+    }
+    const ref = extractSpeakerAttributedOutcome(
+      [turn("UserTurnFinal", "Your reference is BK-7741.")],
+      true,
+      { ...baseContext, goal: "Get the repair reference number" },
+    );
+    expect(ref.classification).toBe("confirmed");
+    expect(ref.confirmationReference).toBe("BK-7741");
+  });
+
+  test("a return ticket, an opening hour and a proposed price are not answers", () => {
+    const context = {
+      ...baseContext,
+      goal: "Consultar precio y hora de recogida (ticket BK-7741)",
+      isCallback: true,
+    };
+    const first = extractSpeakerAttributedOutcome(
+      [
+        turn("UserTurnFinal", "Referencia BK-7741. Abrimos a las 09:00."),
+        turn("AssistantTurnFinal", "¿Serán 45 euros?"),
+        turn("UserTurnFinal", "Un segundo, lo reviso."),
+      ],
+      true,
+      context,
+    );
+    expect(first.classification).toBe("pending_callback");
+    expect(first.acceptedTerms.etaOrTime).toBeUndefined();
+    expect(first.acceptedTerms.price).toBeUndefined();
+    expect(first.learnedMemory).toBeUndefined();
+    const quote = extractSpeakerAttributedOutcome(
+      [turn("UserTurnFinal", "Son 52 euros con IVA.")],
+      true,
+      context,
+    );
+    expect(quote.openQuestion).toContain("pickup time");
+    const pickup = extractSpeakerAttributedOutcome(
+      [turn("UserTurnFinal", "Puede recogerla a las 17:30.")],
+      true,
+      { ...context, previousTerms: quote.acceptedTerms },
+    );
+    expect(pickup.classification).toBe("confirmed");
+    expect(mergeAcceptedTerms(quote.acceptedTerms, pickup).price).toBe("52 euros");
+  });
+
+  test("Rule 1: assistant-only questions or claims NEVER confirm or populate accepted terms", () => {
+    const cases: EventEnvelope[][] = [
+      [turn("AssistantTurnFinal", "¿Serían 45 euros y estaría listo a las 19:00?")],
+      [turn("AssistantTurnFinal", "Can you do 7pm? So confirmation code ABC123?")],
+      [turn("AssistantTurnFinal", "Confirmado. Referencia REF-9999. Total 45 euros.")],
+      [
+        turn("AssistantTurnFinal", "¿Serían 45 euros?"),
+        turn("UserTurnFinal", "Un momento, déjame mirarlo..."),
+      ],
+    ];
+
+    for (const events of cases) {
+      const outcome = extractSpeakerAttributedOutcome(events, true, baseContext);
+      expect(outcome.classification).toBe("uncertain");
+      expect(outcome.errandState).toBe("uncertain");
+      expect(outcome.price).toBeUndefined();
+      expect(outcome.etaOrTime).toBeUndefined();
+      expect(outcome.confirmationReference).toBeUndefined();
+      expect(outcome.learnedMemory).toBeUndefined();
+      expect(outcome.facts.every((fact) => !fact.acceptedByVenue)).toBe(true);
+    }
+  });
+
+  test("transaction acceptance, pickup corrections and calendar dates are field-specific", () => {
+    const booking = extract(
+      "Your reservation is confirmed for Saturday at 18:00. We are closed on Sunday",
+      "Book dinner",
+    );
+    expect(booking.date).toBe("Saturday");
+    expect(booking.facts.some((f) => f.field === "decline_reason")).toBe(false);
+    expect(
+      extract("Payment confirmed at 09:00. Price is 52 euros. Pickup still unknown.").etaOrTime,
+    ).toBeUndefined();
+    expect(
+      extract("The price is 52 euros. Pickup confirmed tomorrow from 18:00 to 18:30.")
+        .classification,
+    ).toBe("confirmed");
+    const corrected = extractSpeakerAttributedOutcome(
+      [
+        turn("UserTurnFinal", "It will be ready at 18:00. Price is 52 euros."),
+        turn("UserTurnFinal", "Correction: at 19:00."),
+      ],
+      true,
+      baseContext,
+    );
+    expect(corrected.etaOrTime).toContain("19:00");
+    expect(
+      extract(
+        "We could have it ready at 18:00 for 20 euros. Do you want us to place the order?",
+        "Order a pizza",
+      ).commitmentEvidence,
+    ).toBe(false);
+    expect(
+      extractSpeakerAttributedOutcome(
+        [turn("AssistantTurnFinal", "Price is 20 euros?"), turn("UserTurnFinal", "Yes.")],
+        true,
+        { ...baseContext, goal: "Order a pizza" },
+      ).classification,
+    ).not.toBe("confirmed");
+  });
+  test("only affirmative requested facts complete a callback; quotes do not place orders", () => {
+    for (const text of [
+      "It will not be ready at 18:00. The price is 52 euros.",
+      "It costs 52 euros. Our mechanic comes in at 11:00. The pickup time is still unknown.",
+      "The 40 euros was not the price and it will not be ready at 16:30",
+      "Your deposit was 10 euros. Our mechanic arrives at 09:00",
+    ]) {
+      expect(extract(text).classification).toBe("pending_callback");
+    }
+    expect(
+      extract(
+        "We could do that for 20 euros by 18:00. Do you want us to place the order?",
+        "Order a pizza",
+      ).classification,
+    ).not.toBe("confirmed");
+    expect(
+      extract(
+        "Your reservation is confirmed for Saturday at 18:00. We are closed on Sunday",
+        "Book dinner",
+      ).classification,
+    ).toBe("confirmed");
+    for (const text of [
+      "Pickup confirmed tomorrow from 18:00 to 18:30",
+      "Recogida confirmada mañana de 18:00 a 18:30",
+    ]) {
+      expect(extract(text).etaOrTime).toContain("18:00");
+    }
+  });
+
+  test("Rule 1: assistant readback explicitly confirmed by subsequent venue turn IS accepted", () => {
+    const events = [
+      turn(
+        "AssistantTurnFinal",
+        "Entonces queda reservado a las 20:30, referencia REF-4711 y total 32,50 €, ¿correcto?",
+      ),
+      turn("UserTurnFinal", "Sí, exacto, todo correcto."),
+    ];
+    const outcome = extractSpeakerAttributedOutcome(events, true, baseContext);
+    expect(outcome.classification).toBe("confirmed");
+    expect(outcome.confirmationReference).toBe("REF-4711");
+    expect(outcome.price).toBe("32,50 €");
+    expect(outcome.etaOrTime).toContain("20:30");
+    expect(outcome.facts.every((fact) => fact.acceptedByVenue)).toBe(true);
+    expect(outcome.learnedMemory).toContain("+34900111222");
+    expect(outcome.learnedMemoryProvenance?.sourceKind).toBe("external_claim");
+  });
+
+  test("Rule 2: later venue corrections supersede earlier quotes (including Spanish decimal prices & date/time)", () => {
+    const events = [
+      turn("UserTurnFinal", "El presupuesto inicial son 45 euros y estaría el martes a las 10:00."),
+      turn("AssistantTurnFinal", "¿Eso incluye el IVA?"),
+      turn(
+        "UserTurnFinal",
+        "Perdona, con IVA incluido son 52,50 euros y mejor el miércoles a las 11:30. Confirmado.",
+      ),
+    ];
+    const outcome = extractSpeakerAttributedOutcome(events, true, baseContext);
+    expect(outcome.classification).toBe("confirmed");
+    expect(outcome.price).toBe("52,50 euros");
+    expect(outcome.date?.toLowerCase()).toContain("miércoles");
+    expect(outcome.etaOrTime).toContain("11:30");
+    expect(outcome.terms?.toLowerCase()).toContain("iva incluido");
+
+    const priceFacts = outcome.facts.filter((f) => f.field === "price");
+    expect(priceFacts).toHaveLength(2);
+    expect(priceFacts[0]!.value).toBe("45 euros");
+    expect(priceFacts[0]!.supersedesPrevious).toBeUndefined();
+    expect(priceFacts[1]!.value).toBe("52,50 euros");
+    expect(priceFacts[1]!.supersedesPrevious).toBe(true);
+    expect(outcome.acceptedTermsSummary).toContain("52,50 euros");
+    expect(outcome.acceptedTermsSummary).not.toContain("45 euros");
+  });
+
+  test("Rule 3: classifies pending_callback with parsed callback window and expected deadline", () => {
+    const esEvents = [
+      turn(
+        "AssistantTurnFinal",
+        "Llamo por la bicicleta de Rebecca para saber precio y hora de recogida.",
+      ),
+      turn(
+        "UserTurnFinal",
+        "Ahora mismo está en el banco; te llamamos en un par de horas cuando lo revisemos.",
+      ),
+    ];
+    const esOutcome = extractSpeakerAttributedOutcome(esEvents, true, baseContext);
+    expect(esOutcome.classification).toBe("pending_callback");
+    expect(esOutcome.errandState).toBe("awaiting_venue_callback");
+    expect(esOutcome.callbackWindowText?.toLowerCase()).toContain("un par de horas");
+    expect(esOutcome.callbackExpectedUntil).toBe("2026-12-19T12:00:00.000Z");
+    expect(esOutcome.followupSection).toBe("Waiting");
+    expect(esOutcome.openQuestion).toContain("Taller Norte");
+    expect(esOutcome.learnedMemory).toBeUndefined();
+
+    const enEvents = [
+      turn("UserTurnFinal", "We'll check the part and call you back in 30 minutes."),
+    ];
+    const enOutcome = extractSpeakerAttributedOutcome(enEvents, true, baseContext);
+    expect(enOutcome.classification).toBe("pending_callback");
+    expect(enOutcome.callbackExpectedUntil).toBe("2026-12-19T10:30:00.000Z");
+  });
+
+  test("Rule 3: classifies partial confirmation cleanly", () => {
+    const events = [
+      turn(
+        "UserTurnFinal",
+        "Tenemos las pastillas listas hoy a las 18:00 por 52,50 €, pero el filtro no llega hasta la semana que viene.",
+      ),
+    ];
+    const outcome = extractSpeakerAttributedOutcome(events, true, baseContext);
+    expect(outcome.classification).toBe("partial");
+    expect(outcome.errandState).toBe("partial");
+    expect(outcome.price).toBe("52,50 €");
+    expect(outcome.etaOrTime).toContain("18:00");
+    expect(outcome.followupSection).toBe("Needs review");
+    expect(outcome.openQuestion).toContain("Partial confirmation");
+    expect(outcome.learnedMemory).toBeUndefined();
+  });
+
+  test("Rule 3: classifies declined, unanswered, voicemail, and escalated accurately", () => {
+    const declined = extractSpeakerAttributedOutcome(
+      [turn("UserTurnFinal", "Lo siento, estamos cerrados hoy y sin disponibilidad.")],
+      true,
+      baseContext,
+    );
+    expect(declined.classification).toBe("declined");
+    expect(declined.errandState).toBe("declined");
+    expect(declined.declineReason).toContain("cerrados");
+    expect(declined.learnedMemory).toBeUndefined();
+
+    const voicemail = extractSpeakerAttributedOutcome(
+      [turn("UserTurnFinal", "Please leave a message after the tone.")],
+      true,
+      baseContext,
+    );
+    expect(voicemail.classification).toBe("unanswered");
+    expect(voicemail.isVoicemail).toBe(true);
+
+    const noConnect = extractSpeakerAttributedOutcome([], false, baseContext);
+    expect(noConnect.classification).toBe("unanswered");
+    expect(noConnect.isVoicemail).toBe(false);
+
+    const escalated = extractSpeakerAttributedOutcome(
+      [turn("UserTurnFinal", "¿Prefieren pastillas orgánicas o metálicas?")],
+      true,
+      { ...baseContext, escalated: true, lastEscalationQuestion: "Organic or metallic pads?" },
+    );
+    expect(escalated.classification).toBe("escalated");
+    expect(escalated.errandState).toBe("awaiting_owner_input");
+    expect(escalated.openQuestion).toBe("Organic or metallic pads?");
+  });
+
+  test("mergeAcceptedTerms merges callback updates cleanly over prior tentative facts", () => {
+    const initial = extractSpeakerAttributedOutcome(
+      [turn("UserTurnFinal", "Recibido el aviso, te llamamos en un par de horas con el precio.")],
+      true,
+      baseContext,
+    );
+    const callback = extractSpeakerAttributedOutcome(
+      [
+        turn(
+          "UserTurnFinal",
+          "Ya está revisada, el total son 52,50 € y estará lista hoy a las 18:00. Referencia TK-402.",
+        ),
+      ],
+      true,
+      {
+        ...baseContext,
+        phoneSessionId: "phone-callback-2",
+        observedAt: "2026-12-19T12:15:00.000Z",
+      },
+    );
+    const merged = mergeAcceptedTerms(initial.acceptedTerms, callback);
+    expect(merged.price).toBe("52,50 €");
+    expect(merged.etaOrTime).toContain("18:00");
+    expect(merged.confirmationReference).toBe("TK-402");
+    expect(merged.summary).toContain("TK-402");
+    expect(merged.summary).toContain("52,50 €");
+  });
+
+  test("venue negating assistant readback rejects assistant quote and keeps only venue-stated price", () => {
+    const events = [
+      turn("AssistantTurnFinal", "¿Entonces serían 45 euros y confirmación REF-111?"),
+      turn(
+        "UserTurnFinal",
+        "No, perdón, son 58,50 € con IVA incluido y la referencia es REF-222. Confirmado.",
+      ),
+    ];
+    const outcome = extractSpeakerAttributedOutcome(events, true, baseContext);
+    expect(outcome.classification).toBe("pending_callback");
+    expect(outcome.openQuestion).toContain("pickup time");
+    expect(outcome.price).toBe("58,50 €");
+    expect(outcome.confirmationReference).toBe("REF-222");
+    expect(outcome.acceptedTermsSummary).not.toContain("45");
+    expect(outcome.acceptedTermsSummary).not.toContain("REF-111");
+  });
+
+  test("same-turn venue self-correction supersedes earlier value in chronological order", () => {
+    const events = [
+      turn("UserTurnFinal", "Son 45 euros... perdón, con IVA son 52,50 euros, todo confirmado."),
+    ];
+    const outcome = extractSpeakerAttributedOutcome(events, true, baseContext);
+    expect(outcome.classification).toBe("pending_callback");
+    expect(outcome.openQuestion).toContain("pickup time");
+    expect(outcome.price).toBe("52,50 euros");
+    const prices = outcome.facts.filter((f) => f.field === "price");
+    expect(prices).toHaveLength(2);
+    expect(prices[1]!.supersedesPrevious).toBe(true);
+  });
+
+  test("earlier venue decline overridden by later venue confirmation of substitute classifies as confirmed", () => {
+    const events = [
+      turn("UserTurnFinal", "Lo siento, las pastillas metálicas están agotadas."),
+      turn("AssistantTurnFinal", "¿Tienen orgánicas? Si sí, póngalas por favor."),
+      turn(
+        "UserTurnFinal",
+        "Sí, ponemos sustitución por pastillas orgánicas, recogida confirmada para hoy a las 18:00 por 49 €.",
+      ),
+    ];
+    const outcome = extractSpeakerAttributedOutcome(events, true, baseContext);
+    expect(outcome.classification).toBe("confirmed");
+    expect(outcome.price).toBe("49 €");
+    expect(outcome.etaOrTime).toContain("18:00");
+  });
+
+  test("S4: extracts grouped thousands prices without misparsing 1.250 € as 250 €", () => {
+    const cases: Array<{ text: string; expected: string }> = [
+      { text: "El presupuesto final son 1.250 € confirmado.", expected: "1.250 €" },
+      { text: "Con IVA incluido son 1.250,50 euros, confirmado.", expected: "1.250,50 euros" },
+      { text: "Total confirmed at 1,250.00 EUR.", expected: "1,250.00 EUR" },
+      { text: "Confirmed total is €1,200.00.", expected: "€1,200.00" },
+    ];
+    for (const c of cases) {
+      const outcome = extractSpeakerAttributedOutcome(
+        [turn("UserTurnFinal", c.text)],
+        true,
+        baseContext,
+      );
+      expect(outcome.price).toBe(c.expected);
+    }
+
+    expect(parseLocalizedEurAmount("1.250")).toBe(1250);
+    expect(parseLocalizedEurAmount("1.250,50")).toBe(1250.5);
+    expect(parseLocalizedEurAmount("1,250.00")).toBe(1250);
+    expect(parseLocalizedEurAmount("1,200")).toBe(1200);
+    expect(parseLocalizedEurAmount("52,50")).toBe(52.5);
+  });
+
+  test("S4 + Bugbot #1 & #2: grouped thousands cap, fee+budget dual cap, and negated standing preferences fail closed", () => {
+    // 1. Grouped thousands NEVER parses `1.250 €` as `250 €`!
+    expect(
+      tryResolveEscalationByStandingPolicy(
+        { maxBudgetEur: 300 },
+        { summary: "Total repair quote is 1.250 €.", question: "Approve 1.250 €?" },
+      ),
+    ).toBeUndefined();
+    expect(
+      tryResolveEscalationByStandingPolicy(
+        { maxBudgetEur: 300 },
+        { summary: "Quote is €1,200.00.", question: "Approve €1,200.00?" },
+      ),
+    ).toBeUndefined();
+
+    // 2. Fee wording MUST NEVER bypass maxBudgetEur!
+    expect(
+      tryResolveEscalationByStandingPolicy(
+        { maxBudgetEur: 70, maxFeeEur: 10 },
+        {
+          summary: "Total is 120 € including a 5 € delivery fee.",
+          question: "Approve 120 € with 5 € delivery fee?",
+        },
+      ),
+    ).toBeUndefined();
+    for (const summary of [
+      "68 € plus a 5 € delivery fee.",
+      "68 plus 5 euros for delivery.",
+      "The quote is 45 €. They want to keep my card on file.",
+      "Oat milk is unavailable; shop can do whole milk for 4 €.",
+      "68 € plus 5 € delivery.",
+      "The order is 68 euros plus 5 euros for delivery.",
+      "68 € más un suplemento de 5 €.",
+      "68 € + 5 € delivery fee.",
+      "68 € before delivery. Fee is 5 €.",
+    ]) {
+      expect(
+        tryResolveEscalationByStandingPolicy(
+          { maxBudgetEur: 70, maxFeeEur: 10 },
+          { summary, question: "Approve?" },
+        ),
+      ).toBeUndefined();
+    }
+    for (const [summary, question] of [
+      ["Oat milk is sold out.", "Can they swap it for dairy milk?"],
+      ["Organic ceramic pads are sold out.", "Should I accept steel pads instead?"],
+      ["The repair price is 45 €.", "Can they share my address with a courier?"],
+    ] as const) {
+      expect(
+        tryResolveEscalationByStandingPolicy(
+          { maxBudgetEur: 50, approvedSubstitutions: ["organic ceramic pads", "oat milk"] },
+          { summary, question },
+        ),
+      ).toBeUndefined();
+    }
+    expect(
+      tryResolveEscalationByStandingPolicy(
+        { maxBudgetEur: 70, maxFeeEur: 10, approvedSubstitutions: ["organic pads"] },
+        {
+          summary: "The repair is 65 € plus 10 € for organic pads.",
+          question: "Substitute with organic pads?",
+        },
+      ),
+    ).toBeUndefined();
+    // Fee within maxFeeEur AND total within maxBudgetEur IS authorized!
+    expect(
+      tryResolveEscalationByStandingPolicy(
+        { maxBudgetEur: 70, maxFeeEur: 10 },
+        {
+          summary: "Total is 55 € including a 5 € delivery fee.",
+          question: "Approve 55 € with 5 € delivery fee?",
+        },
+      )?.authorized,
+    ).toBe(true);
+    // Total within maxBudgetEur but fee exceeds maxFeeEur -> escalates!
+    expect(
+      tryResolveEscalationByStandingPolicy(
+        { maxBudgetEur: 70, maxFeeEur: 10 },
+        {
+          summary: "Total is 55 € including a 15 € express fee.",
+          question: "Approve?",
+        },
+      ),
+    ).toBeUndefined();
+    // Multiple amounts with fee wording and NO maxBudgetEur -> fail closed!
+    expect(
+      tryResolveEscalationByStandingPolicy(
+        { maxFeeEur: 10 },
+        { summary: "Total is 120 € plus 5 € surcharge.", question: "Approve?" },
+      ),
+    ).toBeUndefined();
+
+    // 3. Negated/exclusion standing preferences MUST fail closed!
+    expect(
+      evaluateErrandPolicyAction(
+        { standingPreferences: ["No pork or shellfish"] },
+        { kind: "preference", description: "Contains pork and shellfish — okay?" },
+      ).authorized,
+    ).toBe(false);
+    expect(
+      evaluateErrandPolicyAction(
+        { standingPreferences: ["Sin lactosa ni frutos secos"] },
+        { kind: "preference", description: "El plato lleva lactosa y frutos secos, ¿vale?" },
+      ).authorized,
+    ).toBe(false);
+    expect(
+      evaluateErrandPolicyAction(
+        { standingPreferences: ["afternoon pickup"] },
+        { kind: "preference", description: "No afternoon pickup available, morning only — okay?" },
+      ).authorized,
+    ).toBe(false);
+    // Positive standing preference with affirmative non-negated proposal still authorizes!
+    expect(
+      evaluateErrandPolicyAction(
+        { standingPreferences: ["afternoon pickup"] },
+        { kind: "preference", description: "They can do afternoon pickup at 17:00 — okay?" },
+      ).authorized,
+    ).toBe(true);
+  });
+
+  test("S5: rejects questions and hold/check replies in venue readback affirmation", () => {
+    const nonConfirmingReplies = [
+      "Sí, ¿a nombre de quién?",
+      "Yes, what name should I put it under?",
+      "Vale, déjame comprobar si tenemos hueco.",
+      "Sí, un momento que lo miro.",
+      "Yes, let me check availability first.",
+      "Sure, one moment please.",
+      "Claro, espera un segundo que lo consulto.",
+    ];
+
+    for (const venueReply of nonConfirmingReplies) {
+      const events = [
+        turn("AssistantTurnFinal", "¿Podemos reservar mesa a las 20:30 por 45 euros?"),
+        turn("UserTurnFinal", venueReply),
+      ];
+      const outcome = extractSpeakerAttributedOutcome(events, true, baseContext);
+      expect(outcome.classification).toBe("uncertain");
+      expect(outcome.price).toBeUndefined();
+      expect(outcome.etaOrTime).toBeUndefined();
+      expect(outcome.facts.every((f) => !f.acceptedByVenue)).toBe(true);
+    }
+
+    // Genuine confirmation followed by closing courtesy question STILL confirms!
+    const confirmedWithCourtesy = extractSpeakerAttributedOutcome(
+      [
+        turn("AssistantTurnFinal", "Entonces queda confirmado a las 20:30 por 45 euros."),
+        turn("UserTurnFinal", "Sí, confirmado. ¿Algo más?"),
+      ],
+      true,
+      baseContext,
+    );
+    expect(confirmedWithCourtesy.classification).toBe("confirmed");
+    expect(confirmedWithCourtesy.price).toBe("45 euros");
+  });
+
+  test("S14 & S15: detects EN/ES carrier voicemail transcripts and normalizes offset callback deadlines to UTC", () => {
+    expect(
+      isVoicemailTranscript(
+        "El teléfono móvil al que llama no está disponible, deje su mensaje tras la señal.",
+      ),
+    ).toBe(true);
+    expect(
+      isVoicemailTranscript(
+        "You have reached the voicemail box. Please leave a message at the beep.",
+      ),
+    ).toBe(true);
+    expect(isVoicemailTranscript("Yes, 21:30 works great, go ahead and book it.")).toBe(false);
+
+    const outcome = extractSpeakerAttributedOutcome(
+      [turn("UserTurnFinal", "Te llamamos en un par de horas cuando lo revisemos.")],
+      true,
+      { ...baseContext, callbackDeadlineAt: "2026-12-19T14:30:00+02:00" },
+    );
+    expect(outcome.classification).toBe("pending_callback");
+    expect(outcome.callbackExpectedUntil).toBe("2026-12-19T12:30:00.000Z");
+  });
+});

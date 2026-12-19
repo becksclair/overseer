@@ -863,9 +863,12 @@ export function paCalendarCreateEvent(
             validateRawArguments: true as const,
           },
         ],
-        async invoke(name, args, { signal }) {
-          const current = () => !signal?.aborted && isAuthorized() === true;
+        async invoke(name, args, { signal, calendarEventId, calendarStillAuthorized }) {
+          const current = () =>
+            !signal?.aborted && isAuthorized() === true && (calendarStillAuthorized?.() ?? true);
           if (!current()) return createStale;
+          if (calendarEventId !== undefined && !/^[a-f0-9]{32}$/.test(calendarEventId))
+            return createInvalid;
           if (name !== paCalendarCreateEventToolName) return createInvalid;
           const parsed = createEventInputSchema.safeParse(args);
           if (!parsed.success) return createInvalid;
@@ -921,6 +924,7 @@ export function paCalendarCreateEvent(
 
           const effectiveTimeZone = timeZone ?? defaultTimeZone;
           const eventPayload = {
+            ...(calendarEventId ? { id: calendarEventId } : {}),
             summary: cleanTitle,
             start: {
               dateTime: start,
@@ -939,15 +943,43 @@ export function paCalendarCreateEvent(
               throw new CalendarApiError("Refusing to write to primary calendar");
             }
             const url = `${CALENDAR_API_BASE}/calendars/${encodeURIComponent(calendarId)}/events`;
-            const raw = await googleCalendarJsonRequest(
-              dependencies,
-              url,
-              "POST",
-              requestSignal,
-              current,
-              eventPayload,
-            );
-            return googleCreatedEventSchema.parse(raw);
+            try {
+              const raw = await googleCalendarJsonRequest(
+                dependencies,
+                url,
+                "POST",
+                requestSignal,
+                current,
+                eventPayload,
+              );
+              return googleCreatedEventSchema.parse(raw);
+            } catch (error) {
+              if (!calendarEventId || !(error instanceof CalendarApiError) || error.status !== 409)
+                throw error;
+              // The first POST may have committed before a lost response. A conflict
+              // alone does not prove that a live event exists.
+              const raw = await googleCalendarJsonRequest(
+                dependencies,
+                `${url}/${calendarEventId}`,
+                "GET",
+                requestSignal,
+                current,
+              ).catch(() => {
+                throw new CalendarApiError("Could not verify existing event");
+              });
+              return googleCreatedEventSchema
+                .extend({
+                  id: z.literal(calendarEventId),
+                  status: z.enum(["confirmed", "tentative"]),
+                  start: z.object({
+                    dateTime: z.string().refine((value) => Date.parse(value) === Date.parse(start)),
+                  }),
+                  end: z.object({
+                    dateTime: z.string().refine((value) => Date.parse(value) === Date.parse(end)),
+                  }),
+                })
+                .parse(raw);
+            }
           };
 
           try {

@@ -1,0 +1,208 @@
+import { z } from "zod";
+import { phoneLineTranscriptEntrySchema } from "./phone-line.ts";
+
+const loneSurrogate = /\p{Surrogate}/u;
+const hasControlChars = (value: string) => /[\r\n\0\p{Cc}]/u.test(value);
+
+const boundedSafeString = (max: number) =>
+  z
+    .string()
+    .trim()
+    .min(1)
+    .max(max)
+    .refine((value) => !loneSurrogate.test(value) && !value.includes("\0"));
+
+const lockScreenSafeString = (max: number) =>
+  boundedSafeString(max).refine(
+    (value) => !hasControlChars(value),
+    "Lock-screen text must not contain control characters",
+  );
+
+/** Simple review-then-delete retention defaults for Phone Inbox items and decision cards. */
+export const PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS = 72 * 60 * 60 * 1000;
+export const PHONE_INBOX_POST_REVIEW_TTL_MS = 24 * 60 * 60 * 1000;
+export const PHONE_DECISION_CARD_DEFAULT_TTL_MS = 24 * 60 * 60 * 1000;
+
+export const PHONE_INBOX_RETENTION_POLICY = {
+  unreviewedTtlMs: PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS,
+  postReviewTtlMs: PHONE_INBOX_POST_REVIEW_TTL_MS,
+  decisionCardTtlMs: PHONE_DECISION_CARD_DEFAULT_TTL_MS,
+  recordCalls: false,
+} as const;
+
+export const PHONE_INBOX_ITEM_KINDS = [
+  "call_summary",
+  "errand_update",
+  "owner_decision",
+  "callback_update",
+  "device_health",
+  "auth_alert",
+] as const;
+
+export const phoneInboxItemKindSchema = z.enum(PHONE_INBOX_ITEM_KINDS);
+export type PhoneInboxItemKind = z.infer<typeof phoneInboxItemKindSchema>;
+
+export const PHONE_INBOX_PRIORITIES = ["critical", "high", "normal", "quiet"] as const;
+export const phoneInboxPrioritySchema = z.enum(PHONE_INBOX_PRIORITIES);
+export type PhoneInboxPriority = z.infer<typeof phoneInboxPrioritySchema>;
+
+export const PHONE_INBOX_ITEM_STATES = ["unread", "read", "acted", "dismissed", "expired"] as const;
+export const phoneInboxItemStateSchema = z.enum(PHONE_INBOX_ITEM_STATES);
+export type PhoneInboxItemState = z.infer<typeof phoneInboxItemStateSchema>;
+
+export const PHONE_INBOX_ACTION_KINDS = [
+  "yes",
+  "no",
+  "other",
+  "correct",
+  "callback",
+  "cancel",
+  "open",
+] as const;
+export const phoneInboxActionKindSchema = z.enum(PHONE_INBOX_ACTION_KINDS);
+export type PhoneInboxActionKind = z.infer<typeof phoneInboxActionKindSchema>;
+
+export const phoneInboxActionSchema = z
+  .object({
+    id: boundedSafeString(80),
+    label: boundedSafeString(80),
+    kind: phoneInboxActionKindSchema,
+  })
+  .strict();
+export type PhoneInboxAction = z.infer<typeof phoneInboxActionSchema>;
+
+export const phoneInboxItemSchema = z
+  .object({
+    itemId: boundedSafeString(128),
+    kind: phoneInboxItemKindSchema,
+    priority: phoneInboxPrioritySchema,
+    state: phoneInboxItemStateSchema,
+    errandId: boundedSafeString(128).optional(),
+    callSessionId: boundedSafeString(160).optional(),
+    sessionId: boundedSafeString(160).optional(),
+    title: boundedSafeString(160),
+    summary: boundedSafeString(1_200),
+    lockScreenSummary: lockScreenSafeString(160),
+    agreements: z.array(boundedSafeString(300)).max(16).optional(),
+    openItems: z.array(boundedSafeString(300)).max(16).optional(),
+    scrubbedTranscript: z.array(phoneLineTranscriptEntrySchema).max(200).optional(),
+    linkedCalendarEventId: boundedSafeString(200).optional(),
+    linkedNowFollowupId: boundedSafeString(128).optional(),
+    decisionCardId: boundedSafeString(128).optional(),
+    actions: z.array(phoneInboxActionSchema).max(8),
+    deepLink: boundedSafeString(300),
+    createdAt: z.iso.datetime({ offset: true }),
+    updatedAt: z.iso.datetime({ offset: true }),
+    expiresAt: z.iso.datetime({ offset: true }),
+    reviewedAt: z.iso.datetime({ offset: true }).optional(),
+    dedupeKey: boundedSafeString(200),
+  })
+  .strict();
+
+export const PhoneInboxItemSchema = phoneInboxItemSchema;
+export type PhoneInboxItem = z.infer<typeof phoneInboxItemSchema>;
+
+export const PHONE_DECISION_CARD_STATES = ["pending", "answered", "expired", "superseded"] as const;
+export const phoneDecisionCardStateSchema = z.enum(PHONE_DECISION_CARD_STATES);
+export type PhoneDecisionCardState = z.infer<typeof phoneDecisionCardStateSchema>;
+
+export const PHONE_DECISION_CARD_URGENCIES = ["low", "normal", "high"] as const;
+export const phoneDecisionCardUrgencySchema = z.enum(PHONE_DECISION_CARD_URGENCIES);
+export type PhoneDecisionCardUrgency = z.infer<typeof phoneDecisionCardUrgencySchema>;
+
+export const phoneDecisionOptionSchema = z
+  .object({
+    id: boundedSafeString(80),
+    label: boundedSafeString(100),
+    kind: z.enum(["yes", "no", "other"]),
+    value: boundedSafeString(240).optional(),
+  })
+  .strict();
+export type PhoneDecisionOption = z.infer<typeof phoneDecisionOptionSchema>;
+
+export const phoneDecisionCardSchema = z
+  .object({
+    cardId: boundedSafeString(128),
+    errandId: boundedSafeString(128).optional(),
+    sessionId: boundedSafeString(160),
+    revision: z.number().int().positive(),
+    title: boundedSafeString(160),
+    question: boundedSafeString(1_003),
+    lockScreenPrompt: lockScreenSafeString(160),
+    urgency: phoneDecisionCardUrgencySchema,
+    state: phoneDecisionCardStateSchema,
+    options: z.array(phoneDecisionOptionSchema).min(1).max(8),
+    allowFreeText: z.boolean(),
+    createdAt: z.iso.datetime({ offset: true }),
+    expiresAt: z.iso.datetime({ offset: true }),
+    answeredAt: z.iso.datetime({ offset: true }).optional(),
+    selectedOptionId: boundedSafeString(80).optional(),
+    freeTextReply: boundedSafeString(600).optional(),
+    singleUseNonce: boundedSafeString(128),
+  })
+  .strict();
+
+export const PhoneDecisionCardSchema = phoneDecisionCardSchema;
+export type PhoneDecisionCard = z.infer<typeof phoneDecisionCardSchema>;
+
+export const phoneDecisionReplyRequestSchema = z
+  .object({
+    cardId: boundedSafeString(128),
+    revision: z.number().int().positive(),
+    clientRequestId: boundedSafeString(128),
+    singleUseNonce: boundedSafeString(128).optional(),
+    selectedOptionId: boundedSafeString(80).optional(),
+    freeTextReply: boundedSafeString(600).optional(),
+  })
+  .strict()
+  .superRefine((value, ctx) => {
+    if (!value.selectedOptionId && !value.freeTextReply) {
+      ctx.addIssue({
+        code: "custom",
+        message: "At least one of selectedOptionId or freeTextReply is required",
+        path: ["selectedOptionId"],
+      });
+    }
+  });
+
+export const PhoneDecisionReplyRequestSchema = phoneDecisionReplyRequestSchema;
+export type PhoneDecisionReplyRequest = z.infer<typeof phoneDecisionReplyRequestSchema>;
+
+export const PHONE_DECISION_REPLY_STATUSES = [
+  "accepted",
+  "already_answered",
+  "stale",
+  "expired",
+  "not_found",
+  "invalid",
+] as const;
+
+export const phoneDecisionReplyStatusSchema = z.enum(PHONE_DECISION_REPLY_STATUSES);
+export type PhoneDecisionReplyStatus = z.infer<typeof phoneDecisionReplyStatusSchema>;
+
+export const phoneDecisionReplyResponseSchema = z
+  .object({
+    ok: z.boolean(),
+    status: phoneDecisionReplyStatusSchema,
+    card: phoneDecisionCardSchema.optional(),
+    errandId: boundedSafeString(128).optional(),
+    resumed: z.boolean().optional(),
+    note: boundedSafeString(500).optional(),
+  })
+  .strict();
+
+export const PhoneDecisionReplyResponseSchema = phoneDecisionReplyResponseSchema;
+export type PhoneDecisionReplyResponse = z.infer<typeof phoneDecisionReplyResponseSchema>;
+
+export const phoneInboxSnapshotSchema = z
+  .object({
+    items: z.array(phoneInboxItemSchema).max(200),
+    pendingDecisions: z.array(phoneDecisionCardSchema).max(50),
+    unreadCount: z.number().int().nonnegative(),
+    updatedAt: z.iso.datetime({ offset: true }),
+    recordCalls: z.literal(false),
+  })
+  .strict();
+
+export const PhoneInboxSnapshotSchema = phoneInboxSnapshotSchema;
+export type PhoneInboxSnapshot = z.infer<typeof phoneInboxSnapshotSchema>;

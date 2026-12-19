@@ -39,12 +39,57 @@ const safeSingleText = (max: number) =>
     .max(max)
     .refine((value) => !loneSurrogate.test(value) && !value.includes("\0"));
 
+export const NOW_FOLLOWUP_TRACKING_ID_RE = /^[a-zA-Z0-9._:-]{1,64}$/;
+
+const safeTrackingIdSchema = z
+  .string()
+  .trim()
+  .regex(NOW_FOLLOWUP_TRACKING_ID_RE, "Tracking ID must contain 1-64 safe identifier characters");
+
+export function formatNowFollowupTrackingTag(trackingId: string): string {
+  const trimmed = trackingId.trim();
+  if (!NOW_FOLLOWUP_TRACKING_ID_RE.test(trimmed)) {
+    throw new Error("Invalid Now.md trackingId");
+  }
+  return `[id:${trimmed}]`;
+}
+
 const inputSchema = z.strictObject({
   section: z.enum(NOW_FOLLOWUP_SECTIONS),
   entry: safeSingleText(500),
   caller: safeSingleText(120).optional(),
   phoneNumber: safeSingleText(40).optional(),
+  trackingId: safeTrackingIdSchema.optional(),
 });
+
+export type NowFollowupTargetMode = "check_off" | "remove";
+
+export type NowFollowupUpsertInput = {
+  section: NowFollowupSection;
+  entry: string;
+  caller?: string;
+  phoneNumber?: string;
+  trackingId?: string;
+};
+
+export type NowFollowupUpsertResult =
+  | { ok: true; path: typeof NOW_FOLLOWUP_NOTE_PATH; section: NowFollowupSection; bullet: string }
+  | { ok: false; reason: string };
+
+export type NowFollowupResolveInput = {
+  trackingId: string;
+  resolutionNote?: string;
+  targetMode?: NowFollowupTargetMode;
+};
+
+export type NowFollowupResolveResult =
+  | {
+      ok: true;
+      alreadyResolved: boolean;
+      path: typeof NOW_FOLLOWUP_NOTE_PATH;
+      updatedLine?: string;
+    }
+  | { ok: false; reason: string };
 
 const stale = { kind: "denied", reason: "Tool binding is no longer active" } as const;
 const unavailable = {
@@ -201,7 +246,7 @@ function formatTimestamp(date: Date, timeZone?: string): string {
 }
 
 export function formatNowFollowupBullet(
-  input: { entry: string; caller?: string; phoneNumber?: string },
+  input: { entry: string; caller?: string; phoneNumber?: string; trackingId?: string },
   options: NowFollowupOptions = {},
 ): string {
   const timestamp = formatTimestamp((options.now ?? (() => new Date()))(), options.timeZone);
@@ -211,7 +256,211 @@ export function formatNowFollowupBullet(
 
   const meta = [caller, phone].filter(Boolean).join(", ");
   const prefix = meta ? `(${meta}) ` : "";
+  const trimmedTrackingId = input.trackingId?.trim();
+  if (trimmedTrackingId && NOW_FOLLOWUP_TRACKING_ID_RE.test(trimmedTrackingId)) {
+    const tag = formatNowFollowupTrackingTag(trimmedTrackingId);
+    return `- [ ] [${timestamp}] ${prefix}${entry || "(empty)"} ${tag}`;
+  }
   return `- [${timestamp}] ${prefix}${entry || "(empty)"}`;
+}
+
+function findSectionSpans(
+  lines: readonly string[],
+  closedFences: ReadonlySet<number>,
+): Array<{ sectionNorm: string; headerEndIndex: number; endIndex: number }> {
+  const headings: Array<{ level: number; norm: string; headerStart: number; headerEnd: number }> =
+    [];
+  for (let i = 0; i < lines.length; i++) {
+    if (closedFences.has(i)) continue;
+    const line = lines[i]!;
+    const nextLine = i + 1 < lines.length && !closedFences.has(i + 1) ? lines[i + 1] : undefined;
+    const setext =
+      nextLine !== undefined && isPlainSetextHeadingCandidate(line)
+        ? SETEXT_UNDERLINE_RE.exec(nextLine)
+        : null;
+    if (setext) {
+      const level = setext[1]![0] === "=" ? 1 : 2;
+      headings.push({
+        level,
+        norm: normalizeMarkdownHeadingTitle(line.trim()),
+        headerStart: i,
+        headerEnd: i + 1,
+      });
+      i++;
+      continue;
+    }
+    const heading = ATX_HEADING_RE.exec(line);
+    if (!heading) continue;
+    headings.push({
+      level: heading[1]!.length,
+      norm: normalizeMarkdownHeadingTitle(stripClosingHashesLinear(heading[2]!)),
+      headerStart: i,
+      headerEnd: i,
+    });
+  }
+
+  const spans: Array<{ sectionNorm: string; headerEndIndex: number; endIndex: number }> = [];
+  for (let h = 0; h < headings.length; h++) {
+    const current = headings[h]!;
+    if (current.level !== 2) continue;
+    let endIndex = lines.length;
+    for (let k = h + 1; k < headings.length; k++) {
+      if (headings[k]!.level <= 2) {
+        endIndex = headings[k]!.headerStart;
+        break;
+      }
+    }
+    spans.push({
+      sectionNorm: current.norm,
+      headerEndIndex: current.headerEnd,
+      endIndex,
+    });
+  }
+  return spans;
+}
+
+function findTrackedLineIndex(
+  lines: readonly string[],
+  closedFences: ReadonlySet<number>,
+  trackingTag: string,
+): number {
+  for (let i = 0; i < lines.length; i++) {
+    if (closedFences.has(i)) continue;
+    const line = lines[i]!;
+    if (/^\s*[-*•]\s/.test(line) && line.includes(trackingTag)) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Deduplicated tracked bullet upsert: if `trackingId` already exists on a bullet line in `existing`,
+ * updates it in place (when under the same section) or moves it cleanly to `section` without
+ * creating a duplicate and while preserving all manual edits, comments, BOM, and line endings.
+ */
+export function upsertTrackedBulletUnderSection(
+  existing: string,
+  section: NowFollowupSection,
+  bullet: string,
+  trackingId: string,
+): string {
+  const tag = formatNowFollowupTrackingTag(trackingId);
+  if (existing.length === 0) {
+    return insertBulletUnderSection(existing, section, bullet);
+  }
+
+  const hasBom = existing.startsWith("\uFEFF");
+  const content = hasBom ? existing.slice(1) : existing;
+  const bom = hasBom ? "\uFEFF" : "";
+  const eol = content.includes("\r\n") ? "\r\n" : "\n";
+  const hasTrailingNewline = content.endsWith("\n");
+  const rawBody = hasTrailingNewline
+    ? content.slice(0, content.endsWith("\r\n") ? -2 : -1)
+    : content;
+  const lines = rawBody.split(/\r?\n/);
+  const closedFences = findClosedFenceLineIndices(lines);
+
+  const matchIdx = findTrackedLineIndex(lines, closedFences, tag);
+  if (matchIdx === -1) {
+    return insertBulletUnderSection(existing, section, bullet);
+  }
+
+  const targetNorm = normalizeMarkdownHeadingTitle(section);
+  const spans = findSectionSpans(lines, closedFences);
+  const inTargetSection = spans.some(
+    (span) =>
+      span.sectionNorm === targetNorm && matchIdx > span.headerEndIndex && matchIdx < span.endIndex,
+  );
+  if (inTargetSection) {
+    const nextLines = [...lines];
+    nextLines[matchIdx] = bullet;
+    return `${bom}${nextLines.join(eol)}${eol}`;
+  }
+
+  // Tracked bullet exists under a different section: remove only that line, then insert under target section.
+  const withoutOld = [...lines.slice(0, matchIdx), ...lines.slice(matchIdx + 1)];
+  const intermediate = `${bom}${withoutOld.join(eol)}${hasTrailingNewline ? eol : ""}`;
+  return insertBulletUnderSection(intermediate, section, bullet);
+}
+
+/**
+ * Pure idempotent closure helper for tracked `Now.md` bullets.
+ * - `"check_off"` (default): converts `- [ ] ... [id:<trackingId>]` (or `- ...`) to `- [x] ...`
+ *   so `summarizeNowFollowups` stops treating it as open, optionally appending a scrubbed note.
+ * - `"remove"`: deletes only the exact tracked bullet line.
+ * All unrelated lines, sections, manual edits, comments, BOM, and line endings stay verbatim.
+ */
+export function resolveTrackedBulletInMarkdown(
+  existing: string,
+  input: NowFollowupResolveInput,
+  options: NowFollowupOptions = {},
+): { changed: boolean; alreadyResolved: boolean; markdown: string; updatedLine?: string } {
+  const tag = formatNowFollowupTrackingTag(input.trackingId);
+  const targetMode: NowFollowupTargetMode = input.targetMode ?? "check_off";
+  if (existing.length === 0) {
+    return { changed: false, alreadyResolved: true, markdown: existing };
+  }
+
+  const hasBom = existing.startsWith("\uFEFF");
+  const content = hasBom ? existing.slice(1) : existing;
+  const bom = hasBom ? "\uFEFF" : "";
+  const eol = content.includes("\r\n") ? "\r\n" : "\n";
+  const hasTrailingNewline = content.endsWith("\n");
+  const rawBody = hasTrailingNewline
+    ? content.slice(0, content.endsWith("\r\n") ? -2 : -1)
+    : content;
+  const lines = rawBody.split(/\r?\n/);
+  const closedFences = findClosedFenceLineIndices(lines);
+
+  const matchIdx = findTrackedLineIndex(lines, closedFences, tag);
+  if (matchIdx === -1) {
+    return { changed: false, alreadyResolved: true, markdown: existing };
+  }
+
+  const line = lines[matchIdx]!;
+  if (targetMode === "remove") {
+    const nextLines = [...lines.slice(0, matchIdx), ...lines.slice(matchIdx + 1)];
+    const nextMarkdown =
+      nextLines.length === 0 ? "" : `${bom}${nextLines.join(eol)}${hasTrailingNewline ? eol : ""}`;
+    return { changed: true, alreadyResolved: false, markdown: nextMarkdown };
+  }
+
+  // Already checked off -> strictly idempotent no-op.
+  if (/^\s*[-*•]\s*\[[xX]\]/.test(line)) {
+    return { changed: false, alreadyResolved: true, markdown: existing, updatedLine: line };
+  }
+
+  let checkedLine: string;
+  if (/^\s*[-*•]\s*\[\s*\]\s*/.test(line)) {
+    checkedLine = line.replace(/^(\s*[-*•]\s*)\[\s*\]/, "$1[x]");
+  } else {
+    checkedLine = line.replace(/^(\s*[-*•]\s+)/, "$1[x] ");
+  }
+
+  const cleanNote = input.resolutionNote
+    ? sanitizeInlineFragment(input.resolutionNote, options)
+    : "";
+  if (cleanNote) {
+    const tagPos = checkedLine.lastIndexOf(tag);
+    if (tagPos !== -1) {
+      const beforeTag = checkedLine.slice(0, tagPos).trimEnd();
+      const afterTag = checkedLine.slice(tagPos);
+      checkedLine = `${beforeTag} — Resolved: ${cleanNote} ${afterTag}`;
+    } else {
+      checkedLine = `${checkedLine} — Resolved: ${cleanNote}`;
+    }
+  }
+
+  const nextLines = [...lines];
+  nextLines[matchIdx] = checkedLine;
+  const nextMarkdown = `${bom}${nextLines.join(eol)}${hasTrailingNewline ? eol : ""}`;
+  return {
+    changed: true,
+    alreadyResolved: false,
+    markdown: nextMarkdown,
+    updatedLine: checkedLine,
+  };
 }
 
 /**
@@ -375,12 +624,11 @@ class NowFollowupWriter {
     directory?.[Symbol.dispose]();
   }
 
-  async #appendOnce(
+  async #transformOnce<T>(
     systemDir: ContainedDirectory,
-    section: NowFollowupSection,
-    bullet: string,
+    transform: (existingText: string) => { changed: boolean; nextText: string; meta: T },
     current: () => boolean,
-  ): Promise<"ok" | "retry" | "fail"> {
+  ): Promise<{ outcome: "ok"; meta: T } | { outcome: "retry" } | { outcome: "fail" }> {
     let existingText = "";
     let existingStat:
       | { dev: bigint; ino: bigint; size: bigint; mtimeNs: bigint; ctimeNs: bigint; mode: bigint }
@@ -388,7 +636,7 @@ class NowFollowupWriter {
 
     try {
       await using file = await systemDir.openFile(NOW_FOLLOWUP_FILENAME);
-      if (!current()) return "fail";
+      if (!current()) return { outcome: "fail" };
       const before = await file.stat({ bigint: true });
       if (
         !current() ||
@@ -396,24 +644,24 @@ class NowFollowupWriter {
         before.nlink !== 1n ||
         before.size > BigInt(MAX_NOW_BYTES)
       ) {
-        return "fail";
+        return { outcome: "fail" };
       }
       const byteLen = Number(before.size);
       const bytes = Buffer.alloc(byteLen);
       let offset = 0;
       while (offset < bytes.length) {
         const { bytesRead } = await file.read(bytes, offset, bytes.length - offset, offset);
-        if (!current() || bytesRead === 0) return "fail";
+        if (!current() || bytesRead === 0) return { outcome: "fail" };
         offset += bytesRead;
       }
       const after = await file.stat({ bigint: true });
-      if (!current() || after.nlink !== 1n) return "fail";
+      if (!current() || after.nlink !== 1n) return { outcome: "fail" };
       if (
         after.size !== before.size ||
         after.mtimeNs !== before.mtimeNs ||
         after.ctimeNs !== before.ctimeNs
       ) {
-        return "retry";
+        return { outcome: "retry" };
       }
       existingText = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes);
       existingStat = {
@@ -427,12 +675,16 @@ class NowFollowupWriter {
     } catch (error) {
       // Only treat ENOENT as a fresh Now.md; symlinks, hardlinks, directories, and I/O errors fail closed.
       const code = (error as { code?: unknown })?.code;
-      if (code !== "ENOENT") return "fail";
+      if (code !== "ENOENT") return { outcome: "fail" };
     }
 
-    const nextText = insertBulletUnderSection(existingText, section, bullet);
+    const { changed, nextText, meta } = transform(existingText);
+    if (!changed) {
+      return { outcome: "ok", meta };
+    }
+
     const nextBytes = Buffer.from(nextText, "utf-8");
-    if (nextBytes.byteLength > MAX_NOW_BYTES) return "fail";
+    if (nextBytes.byteLength > MAX_NOW_BYTES) return { outcome: "fail" };
 
     const tempName = `.overseer-now-${randomUUID()}.tmp`;
     const fileMode = existingStat ? Number(existingStat.mode & 0o777n) : 0o600;
@@ -447,7 +699,7 @@ class NowFollowupWriter {
         await tmpHandle.writeFile(nextBytes);
         await tmpHandle.datasync();
         const stat = await tmpHandle.stat({ bigint: true });
-        if (!stat.isFile() || stat.nlink !== 1n) return "fail";
+        if (!stat.isFile() || stat.nlink !== 1n) return { outcome: "fail" };
         tmpStat = { dev: stat.dev, ino: stat.ino };
       } finally {
         await tmpHandle.close();
@@ -455,13 +707,15 @@ class NowFollowupWriter {
 
       // Verify the staging file we wrote is genuinely inside the pinned `00 System` fd.
       const pinnedTmp = systemDir.statRegularFile(tempName);
-      if (pinnedTmp.dev !== tmpStat.dev || pinnedTmp.ino !== tmpStat.ino) return "fail";
+      if (pinnedTmp.dev !== tmpStat.dev || pinnedTmp.ino !== tmpStat.ino) {
+        return { outcome: "fail" };
+      }
 
-      if (!(await this.#rootIsCurrent()) || !current()) return "fail";
+      if (!(await this.#rootIsCurrent()) || !current()) return { outcome: "fail" };
 
       if (existingStat) {
         const currentTarget = systemDir.statRegularFile(NOW_FOLLOWUP_FILENAME);
-        if (currentTarget.nlink !== 1n) return "fail";
+        if (currentTarget.nlink !== 1n) return { outcome: "fail" };
         if (
           currentTarget.dev !== existingStat.dev ||
           currentTarget.ino !== existingStat.ino ||
@@ -470,19 +724,19 @@ class NowFollowupWriter {
           currentTarget.ctimeNs !== existingStat.ctimeNs
         ) {
           // Concurrent external modification detected: discard staging file and retry on latest content.
-          return "retry";
+          return { outcome: "retry" };
         }
         systemDir.replaceFile(tempName, NOW_FOLLOWUP_FILENAME);
       } else {
         try {
           systemDir.publish(tempName, NOW_FOLLOWUP_FILENAME);
         } catch (error) {
-          if ((error as { code?: unknown })?.code === "EEXIST") return "retry";
+          if ((error as { code?: unknown })?.code === "EEXIST") return { outcome: "retry" };
           throw error;
         }
       }
       committed = true;
-      return "ok";
+      return { outcome: "ok", meta };
     } finally {
       if (tempCreated && !committed) {
         try {
@@ -494,33 +748,32 @@ class NowFollowupWriter {
     }
   }
 
-  async #append(
-    section: NowFollowupSection,
-    bullet: string,
+  async #transform<T>(
+    transform: (existingText: string) => { changed: boolean; nextText: string; meta: T },
     current: () => boolean,
-  ): Promise<boolean> {
-    // Serialize in-process appends so concurrent calls never race on Now.md.
+  ): Promise<{ ok: true; meta: T } | { ok: false }> {
+    // Serialize in-process updates so concurrent calls never race on Now.md.
     const previous = this.#writeLock;
     const release = Promise.withResolvers<void>();
     this.#writeLock = previous.then(() => release.promise);
     await previous;
 
     try {
-      if (!(await this.#rootIsCurrent()) || !this.#directory || !current()) return false;
+      if (!(await this.#rootIsCurrent()) || !this.#directory || !current()) return { ok: false };
       using systemDir = this.#directory.openDirectory(NOW_FOLLOWUP_DIRECTORY);
 
       // Acquire a contained cross-process exclusive lockfile inside the pinned `00 System` dir.
       const locked = await acquireContainedLock(systemDir, current);
-      if (!locked) return false;
+      if (!locked) return { ok: false };
 
       try {
         for (let attempt = 0; attempt < MAX_CONCURRENT_MODIFY_RETRIES; attempt++) {
-          const outcome = await this.#appendOnce(systemDir, section, bullet, current);
-          if (outcome === "ok") return true;
-          if (outcome === "fail") return false;
+          const result = await this.#transformOnce(systemDir, transform, current);
+          if (result.outcome === "ok") return { ok: true, meta: result.meta };
+          if (result.outcome === "fail") return { ok: false };
           // External modification detected between read and commit — re-read and retry cleanly.
         }
-        return false;
+        return { ok: false };
       } finally {
         try {
           systemDir.unlinkFile(NOW_LOCK_FILENAME);
@@ -529,10 +782,110 @@ class NowFollowupWriter {
         }
       }
     } catch {
-      return false;
+      return { ok: false };
     } finally {
       release.resolve();
     }
+  }
+
+  /**
+   * Appends a follow-up bullet, or updates an existing open bullet in place when `trackingId` is
+   * provided (preventing duplicate bullets for the same errand while preserving manual edits).
+   */
+  async upsertFollowup(
+    rawInput: NowFollowupUpsertInput,
+    isCurrent: () => boolean = () => true,
+  ): Promise<NowFollowupUpsertResult> {
+    if (!this.#directory || !isCurrent()) {
+      return { ok: false, reason: "Now.md writer is not active" };
+    }
+    const parsed = inputSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      return { ok: false, reason: "Invalid Now.md follow-up request" };
+    }
+    if (sanitizeInlineFragment(parsed.data.entry, this.options).length === 0) {
+      return { ok: false, reason: "Invalid Now.md follow-up request" };
+    }
+    const formattedBullet = formatNowFollowupBullet(parsed.data, this.options);
+    const bullet = this.options.asyncScrubber
+      ? await applyAsyncScrubber(formattedBullet, this.options.asyncScrubber)
+      : formattedBullet;
+    if (!isCurrent()) {
+      return { ok: false, reason: "Now.md writer is not active" };
+    }
+    const result = await this.#transform((existingText) => {
+      const nextText = parsed.data.trackingId
+        ? upsertTrackedBulletUnderSection(
+            existingText,
+            parsed.data.section,
+            bullet,
+            parsed.data.trackingId,
+          )
+        : insertBulletUnderSection(existingText, parsed.data.section, bullet);
+      return { changed: nextText !== existingText, nextText, meta: undefined };
+    }, isCurrent);
+    if (!this.#directory || !result.ok) {
+      return { ok: false, reason: "The Now.md follow-up note could not be updated" };
+    }
+    return {
+      ok: true,
+      path: NOW_FOLLOWUP_NOTE_PATH,
+      section: parsed.data.section,
+      bullet,
+    };
+  }
+
+  /**
+   * Idempotently resolves a tracked `Now.md` bullet by `trackingId` (default `"check_off"` -> `- [x]`
+   * so `summarizeNowFollowups` no longer treats it as open, or `"remove"`).
+   * Preserves all unrelated lines and manual edits verbatim.
+   */
+  async resolveFollowup(
+    input: NowFollowupResolveInput,
+    isCurrent: () => boolean = () => true,
+  ): Promise<NowFollowupResolveResult> {
+    if (!this.#directory || !isCurrent()) {
+      return { ok: false, reason: "Now.md writer is not active" };
+    }
+    const parsedId = safeTrackingIdSchema.safeParse(input.trackingId);
+    if (!parsedId.success) {
+      return { ok: false, reason: "Invalid Now.md trackingId" };
+    }
+    let resolutionNote = input.resolutionNote;
+    if (resolutionNote && this.options.asyncScrubber) {
+      resolutionNote = await applyAsyncScrubber(resolutionNote, this.options.asyncScrubber);
+    }
+    if (!isCurrent()) {
+      return { ok: false, reason: "Now.md writer is not active" };
+    }
+    const result = await this.#transform((existingText) => {
+      const resolved = resolveTrackedBulletInMarkdown(
+        existingText,
+        {
+          trackingId: parsedId.data,
+          ...(resolutionNote ? { resolutionNote } : {}),
+          targetMode: input.targetMode ?? "check_off",
+        },
+        this.options,
+      );
+      return {
+        changed: resolved.changed,
+        nextText: resolved.markdown,
+        meta: {
+          alreadyResolved: resolved.alreadyResolved,
+          ...(resolved.updatedLine ? { updatedLine: resolved.updatedLine } : {}),
+        },
+      };
+    }, isCurrent);
+    if (!this.#directory || !result.ok) {
+      return { ok: false, reason: "The Now.md follow-up note could not be updated" };
+    }
+    return {
+      ok: true,
+      alreadyResolved: result.meta.alreadyResolved,
+      path: NOW_FOLLOWUP_NOTE_PATH,
+      ...(result.meta.updatedLine ? { updatedLine: result.meta.updatedLine } : {}),
+    };
   }
 
   bind(isCurrent: () => boolean): OperatorToolBinding | undefined {
@@ -544,7 +897,7 @@ class NowFollowupWriter {
           description:
             "Append a single follow-up bullet to Bex's `00 System/Now.md` note under `Needs review`, `Assistant Tasks`, or `Waiting`. " +
             "Append-only: never modifies or deletes existing notes. Accidental sensitive tokens are scrubbed automatically before writing.",
-          inputSchema,
+          inputSchema: inputSchema.omit({ trackingId: true }),
           validateRawArguments: true as const,
         },
       ],
@@ -552,20 +905,24 @@ class NowFollowupWriter {
         const current = () => !signal?.aborted && isCurrent() === true;
         if (!current()) return stale;
         if (name !== appendNowFollowupToolName) return invalid;
-        const parsed = inputSchema.safeParse(args);
+        const parsed = inputSchema.omit({ trackingId: true }).safeParse(args);
         if (!parsed.success) return invalid;
 
         if (sanitizeInlineFragment(parsed.data.entry, this.options).length === 0) {
           return invalid;
         }
         const formattedBullet = formatNowFollowupBullet(parsed.data, this.options);
+        if (/\[id:/iu.test(formattedBullet)) return invalid;
         const bullet = this.options.asyncScrubber
           ? await applyAsyncScrubber(formattedBullet, this.options.asyncScrubber)
           : formattedBullet;
         if (!current()) return stale;
-        const ok = await this.#append(parsed.data.section, bullet, current);
+        const result = await this.#transform((existingText) => {
+          const nextText = insertBulletUnderSection(existingText, parsed.data.section, bullet);
+          return { changed: nextText !== existingText, nextText, meta: undefined };
+        }, current);
         if (!current()) return stale;
-        if (!this.#directory || !ok) return unavailable;
+        if (!this.#directory || !result.ok) return unavailable;
         return {
           kind: "untrusted",
           source: "now_followup",
@@ -596,4 +953,5 @@ export async function configureNowFollowupWrite(
   }
 }
 
-export type NowFollowupWriteBinding = Pick<NowFollowupWriter, "bind">;
+export type NowFollowupWriteBinding = Pick<NowFollowupWriter, "bind"> &
+  Partial<Pick<NowFollowupWriter, "upsertFollowup" | "resolveFollowup">>;

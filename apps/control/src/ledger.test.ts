@@ -5021,3 +5021,66 @@ test("reopening a pre-FTS5 v67 ledger creates context_pointers_fts and backfills
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("schema 68 migrates a v67 ledger cleanly to add SkyPhone errand, inbox, decision card, and auth throttle tables", () => {
+  const dir = mkdtempSync(join(tmpdir(), "overseer-ledger-v68-"));
+  const dbPath = join(dir, "ledger.sqlite");
+  try {
+    const initial = new Ledger(dbPath);
+    try {
+      // Simulate a v67 database prior to SkyPhone v68 tables.
+      initial.database.exec(`
+        DROP TABLE IF EXISTS phone_auth_throttle;
+        DROP TABLE IF EXISTS phone_decision_cards;
+        DROP TABLE IF EXISTS phone_inbox_items;
+        DROP TABLE IF EXISTS phone_errand_effects;
+        DROP TABLE IF EXISTS phone_errand_attempts;
+        DROP TABLE IF EXISTS phone_errands;
+        PRAGMA user_version = 67;
+      `);
+    } finally {
+      initial.close();
+    }
+
+    const migrated = new Ledger(dbPath);
+    try {
+      const version = migrated.database
+        .query<{ user_version: number }, []>("PRAGMA user_version")
+        .get();
+      expect(version).toEqual({ user_version: SCHEMA_VERSION });
+      expect(SCHEMA_VERSION).toBe(68);
+
+      const tables = migrated.database
+        .query<{ name: string }, []>(
+          `SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'phone_%' ORDER BY name`,
+        )
+        .all()
+        .map((row) => row.name);
+      expect(tables).toEqual(
+        expect.arrayContaining([
+          "phone_auth_throttle",
+          "phone_decision_cards",
+          "phone_errand_attempts",
+          "phone_errand_effects",
+          "phone_errands",
+          "phone_inbox_items",
+        ]),
+      );
+
+      const errand = migrated.phoneErrands.createErrand({
+        errandId: "errand_v68_test",
+        originatingSessionId: "voice-v68",
+        venueName: "Taller Prueba",
+        normalizedPhone: "+34900111222",
+        goal: "Check quote",
+        state: "awaiting_venue_callback",
+        createdAt: "2026-12-19T10:00:00.000Z",
+      });
+      expect(errand.errandId).toBe("errand_v68_test");
+    } finally {
+      migrated.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
