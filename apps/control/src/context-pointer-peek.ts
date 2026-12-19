@@ -5,11 +5,14 @@ import type { T3ReadOnlyInspector } from "@overseer/t3-operator";
 import { z } from "zod";
 import type { BrainSubagentRecord, BrainSubagentStore } from "./brain-subagent-store.ts";
 import {
+  buildPointerRelationshipContext,
   computePointerSalience,
   containsWordBoundaryToken,
   contextPointerKindSchema,
   foldPointerSearchText,
   isUntrustedPointerTrust,
+  scorePointerRelationshipBoost,
+  scoreRecentTurnsAgainstPointer,
   scrubOwnerPointerText,
   scrubPointerText,
   sliceUtf16Safe,
@@ -84,6 +87,12 @@ export type FastPeekInput = {
   phoneCallOnlyPlugins?: ReadonlySet<string> | readonly string[];
   /** Optional synchronous subagent metadata resolver for fast peeks. */
   inspectSubagent?: (pointer: ContextPointer) => PeekSubagentMetadata | undefined;
+  /** Optional recent conversation turns used to resolve indirect utterances (e.g. "that thing from yesterday"). */
+  recentTurns?: readonly string[];
+  /** Optional active pointer IDs used to boost parent/child and sibling relationships. */
+  activePointerIds?: readonly string[];
+  /** Optional active ref IDs (threads, episodes, tasks) used to boost shared-reference pointers. */
+  activeRefIds?: readonly string[];
 };
 
 export type FastPeekHit = {
@@ -399,20 +408,40 @@ export function fastPeekPointers(input: FastPeekInput): FastPeekResult {
     };
   }
 
-  const candidates = input.store.listPointers(input.parentSessionId, { limit: 150 });
+  const { candidates, anchorPointers } = input.store.retrieveSearchCandidates(
+    input.parentSessionId,
+    {
+      query: utterance,
+      recentTurns: input.recentTurns,
+      activePointerIds: input.activePointerIds,
+      activeRefIds: input.activeRefIds,
+    },
+  );
+  const directTokenSet = new Set(tokenizePointerSearchText(utterance));
+  const relContext = buildPointerRelationshipContext({
+    recentTurns: input.recentTurns,
+    activePointerIds: input.activePointerIds,
+    activeRefIds: input.activeRefIds,
+    anchorPointers,
+  });
+
   const phoneCallOnlySet = new Set(BUILTIN_PHONE_CALL_ONLY_PLUGINS);
   if (input.phoneCallOnlyPlugins) {
     for (const pluginName of input.phoneCallOnlyPlugins) {
       phoneCallOnlySet.add(pluginName);
     }
   }
-  const scored: Array<{
+
+  // Pass 1: trust checks + direct utterance & recentTurns scoring.
+  const pass1: Array<{
     pointer: ContextPointer;
     trust: ContextPointerTrust;
     tier: PointerSalienceTier;
-    score: number;
-    matchedFields: string[];
+    baseScore: number;
+    matchedFields: Set<string>;
+    exactIdHit: boolean;
   }> = [];
+  const matchedCandidateScores = new Map<string, number>();
 
   for (const pointer of candidates) {
     let trust = effectiveTrustOf(pointer);
@@ -448,22 +477,75 @@ export function fastPeekPointers(input: FastPeekInput): FastPeekResult {
     if (!allowUntrusted && isUntrustedPointerTrust(trust)) continue;
     const salience = computePointerSalience(pointer, nowMs, input.salienceConfig);
     const match = scoreUtteranceAgainstPointer(utterance, pointer, salience.tier);
-    const threshold = salience.tier === "faded" ? fadedExactMinScore : minScore;
-    if (match.score < threshold) continue;
+    const matchedFields = new Set(match.matchedFields);
+    let baseScore = match.score;
+
+    const recent = scoreRecentTurnsAgainstPointer(
+      pointer,
+      relContext.recentTurnTokens,
+      directTokenSet,
+    );
+    if (recent.matched) {
+      baseScore = Number((baseScore + recent.boost).toFixed(3));
+      matchedFields.add("recentTurns");
+    }
+
+    if (baseScore > 0) {
+      matchedCandidateScores.set(pointer.pointerId, baseScore);
+    }
+    pass1.push({
+      pointer,
+      trust,
+      tier: salience.tier,
+      baseScore,
+      matchedFields,
+      exactIdHit: match.exactIdHit,
+    });
+  }
+
+  // Pass 2: relationship & pending open-loop boosts + salience thresholds.
+  const scored: Array<{
+    pointer: ContextPointer;
+    trust: ContextPointerTrust;
+    tier: PointerSalienceTier;
+    score: number;
+    matchedFields: string[];
+  }> = [];
+
+  for (const item of pass1) {
+    const rel = scorePointerRelationshipBoost(
+      item.pointer,
+      item.baseScore,
+      relContext,
+      matchedCandidateScores,
+    );
+    if (rel.matchedRelationship) item.matchedFields.add("relationship");
+    if (rel.boostedOpenLoops) item.matchedFields.add("openLoops");
+
+    let totalScore = item.baseScore + rel.boost;
+    if (item.baseScore === 0 && totalScore > 0) {
+      if (item.tier === "hot") totalScore += 1;
+      else if (item.tier === "warm") totalScore += 0.5;
+    }
+    totalScore = Number(totalScore.toFixed(3));
+
+    const matchedFields = [...item.matchedFields];
+    const threshold = item.tier === "faded" ? fadedExactMinScore : minScore;
+    if (totalScore < threshold) continue;
     if (
-      salience.tier === "faded" &&
-      !match.exactIdHit &&
-      match.matchedFields.length < 2 &&
-      match.score < fadedExactMinScore + 1
+      item.tier === "faded" &&
+      !item.exactIdHit &&
+      matchedFields.length < 2 &&
+      totalScore < fadedExactMinScore + 1
     ) {
       continue;
     }
     scored.push({
-      pointer,
-      trust,
-      tier: salience.tier,
-      score: match.score,
-      matchedFields: match.matchedFields,
+      pointer: item.pointer,
+      trust: item.trust,
+      tier: item.tier,
+      score: totalScore,
+      matchedFields,
     });
   }
 
@@ -760,6 +842,64 @@ function extractTextFromPiPayload(
   return undefined;
 }
 
+function escapeLike(value: string): string {
+  return value.replaceAll(/[\\%_]/g, "\\$&");
+}
+
+function selectFocusedTurns<T extends { text: string }>(
+  allTurns: readonly T[],
+  focus: string | undefined,
+  maxTurns: number,
+): T[] {
+  if (allTurns.length <= maxTurns) return [...allTurns];
+  const trimmedFocus = focus?.trim();
+  if (!trimmedFocus) return allTurns.slice(-maxTurns);
+
+  const foldedFocus = foldPointerSearchText(trimmedFocus);
+  const focusTokens = tokenizePointerSearchText(trimmedFocus);
+  const effectiveTokens =
+    focusTokens.length > 0 ? focusTokens : foldedFocus.length >= 2 ? [foldedFocus] : [];
+  if (effectiveTokens.length === 0) return allTurns.slice(-maxTurns);
+
+  const scoredIndices: Array<{ index: number; score: number }> = [];
+  for (let i = 0; i < allTurns.length; i += 1) {
+    const foldedText = foldPointerSearchText(allTurns[i]!.text);
+    let score = 0;
+    if (foldedFocus.length >= 3 && foldedText.includes(foldedFocus)) {
+      score += 5;
+    }
+    for (const token of effectiveTokens) {
+      if (
+        token.length >= 3
+          ? foldedText.includes(token)
+          : containsWordBoundaryToken(foldedText, token)
+      ) {
+        score += 2;
+      }
+    }
+    if (score > 0) {
+      scoredIndices.push({ index: i, score });
+    }
+  }
+
+  if (scoredIndices.length === 0) return allTurns.slice(-maxTurns);
+
+  scoredIndices.sort((a, b) => b.score - a.score || b.index - a.index);
+  const reservedRecent = Math.min(8, Math.floor(maxTurns / 4));
+  const maxFocusSlots = Math.max(1, maxTurns - reservedRecent);
+  const selected = new Set<number>();
+
+  for (const item of scoredIndices.slice(0, maxFocusSlots)) {
+    selected.add(item.index);
+  }
+  // Fill remaining budget with newest turns for recent surrounding context.
+  for (let i = allTurns.length - 1; i >= 0 && selected.size < maxTurns; i -= 1) {
+    selected.add(i);
+  }
+
+  return [...selected].toSorted((a, b) => a - b).map((idx) => allTurns[idx]!);
+}
+
 async function resolvePluginNameSet(
   source: PhoneCallOnlyPluginsSource | undefined,
 ): Promise<{ ok: true; plugins: ReadonlySet<string> } | { ok: false }> {
@@ -869,80 +1009,199 @@ export function createSqliteContextPointerResolvers(options: {
   const readSessionTurnsAndTasks = (
     sessionId: string,
     window?: { startedAt?: string | null; endedAt?: string | null },
+    readOptions?: { focus?: string; providerSessionId?: string | null },
   ): {
     turns: Array<{ role: "user" | "assistant"; text: string; createdAt?: string }>;
     taskOutcomes: Array<{ status: string; title?: string; summary?: string }>;
   } => {
-    const turns: Array<{ role: "user" | "assistant"; text: string; createdAt?: string }> = [];
+    let turns: Array<{ role: "user" | "assistant"; text: string; createdAt?: string }> = [];
     const taskOutcomes: Array<{ status: string; title?: string; summary?: string }> = [];
+    const focus = readOptions?.focus?.trim() || undefined;
+    const providerSessionId = readOptions?.providerSessionId?.trim() || undefined;
+    let hasProviderScopedEvents = false;
 
     if (tableExists("session_events")) {
-      const clauses = ["session_id = ?"];
-      const params: string[] = [sessionId];
-      if (window?.startedAt) {
-        clauses.push("created_at >= ?");
-        params.push(window.startedAt);
-      }
-      if (window?.endedAt) {
-        clauses.push("created_at <= ?");
-        params.push(window.endedAt);
-      }
-      const rows = options.database
-        .query<{ event_type: string; envelope_json: string; created_at: string }, string[]>(
-          `SELECT event_type, envelope_json, created_at
+      // Collect every taskId tainted by ANY excluded event in this session so partial task outcomes never leak.
+      const excludedTaskIds = new Set<string>();
+      const taintedTaskRows = options.database
+        .query<{ task_id: string | null }, [string]>(
+          `SELECT DISTINCT json_extract(envelope_json, '$.taskId') AS task_id
            FROM session_events
-           WHERE ${clauses.join(" AND ")}
-           ORDER BY sequence DESC
-           LIMIT 40`,
+           WHERE session_id = ?
+             AND COALESCE(json_extract(envelope_json, '$.ingestionPolicy'), 'eligible') = 'exclude'
+             AND json_extract(envelope_json, '$.taskId') IS NOT NULL`,
         )
-        .all(...params)
-        .toReversed();
-      for (const row of rows) {
+        .all(sessionId);
+      for (const row of taintedTaskRows) {
+        if (typeof row.task_id === "string" && row.task_id) {
+          excludedTaskIds.add(row.task_id);
+        }
+      }
+
+      // Isolate episode/live_fork turns by `voice:${providerSessionId}:` prefix when events exist for it.
+      const voicePrefixPattern = providerSessionId
+        ? `voice:${escapeLike(providerSessionId)}:%`
+        : undefined;
+      if (voicePrefixPattern) {
+        hasProviderScopedEvents = Boolean(
+          options.database
+            .query<{ found: number }, [string, string]>(
+              `SELECT 1 AS found
+               FROM session_events
+               WHERE session_id = ? AND event_id LIKE ? ESCAPE '\\'
+               LIMIT 1`,
+            )
+            .get(sessionId, voicePrefixPattern),
+        );
+      }
+
+      // 1. Read eligible voice turns (filtered in SQL by event_type & ingestionPolicy BEFORE any row cap).
+      const turnClauses = [
+        "session_id = ?",
+        "event_type IN ('UserTurnFinal', 'AssistantTurnFinal')",
+        "COALESCE(json_extract(envelope_json, '$.ingestionPolicy'), 'eligible') != 'exclude'",
+      ];
+      const turnParams: string[] = [sessionId];
+      if (hasProviderScopedEvents && voicePrefixPattern) {
+        turnClauses.push("event_id LIKE ? ESCAPE '\\'");
+        turnParams.push(voicePrefixPattern);
+      } else {
+        if (window?.startedAt) {
+          turnClauses.push("created_at >= ?");
+          turnParams.push(window.startedAt);
+        }
+        if (window?.endedAt) {
+          turnClauses.push("created_at <= ?");
+          turnParams.push(window.endedAt);
+        }
+      }
+
+      const turnRows = focus
+        ? options.database
+            .query<{ event_type: string; envelope_json: string; created_at: string }, string[]>(
+              `SELECT event_type, envelope_json, created_at
+               FROM session_events
+               WHERE ${turnClauses.join(" AND ")}
+               ORDER BY sequence ASC`,
+            )
+            .all(...turnParams)
+        : options.database
+            .query<{ event_type: string; envelope_json: string; created_at: string }, string[]>(
+              `SELECT event_type, envelope_json, created_at
+               FROM session_events
+               WHERE ${turnClauses.join(" AND ")}
+               ORDER BY sequence DESC
+               LIMIT 40`,
+            )
+            .all(...turnParams)
+            .toReversed();
+
+      const allEligibleTurns: Array<{
+        role: "user" | "assistant";
+        text: string;
+        createdAt?: string;
+      }> = [];
+      for (const row of turnRows) {
         try {
           const envelope = JSON.parse(row.envelope_json) as {
             type?: string;
+            ingestionPolicy?: string;
             payload?: Record<string, unknown>;
           };
+          if (envelope.ingestionPolicy === "exclude") continue;
           const payload = envelope.payload;
           if (!payload || typeof payload !== "object") continue;
-          if (
-            (row.event_type === "UserTurnFinal" || row.event_type === "AssistantTurnFinal") &&
-            typeof payload.text === "string" &&
-            payload.text.trim()
-          ) {
-            turns.push({
+          if (typeof payload.text === "string" && payload.text.trim()) {
+            allEligibleTurns.push({
               role: row.event_type === "UserTurnFinal" ? "user" : "assistant",
               text: payload.text.trim(),
               createdAt: row.created_at,
-            });
-          } else if (
-            row.event_type === "TaskCompleted" ||
-            row.event_type === "TaskFailed" ||
-            row.event_type === "TaskAccepted"
-          ) {
-            taskOutcomes.push({
-              status:
-                row.event_type === "TaskCompleted"
-                  ? "completed"
-                  : row.event_type === "TaskFailed"
-                    ? "failed"
-                    : "accepted",
-              ...(typeof payload.title === "string" ? { title: payload.title } : {}),
-              ...(typeof payload.summary === "string"
-                ? { summary: payload.summary }
-                : typeof payload.message === "string"
-                  ? { summary: payload.message }
-                  : {}),
             });
           }
         } catch {
           // Skip unparseable event payloads.
         }
       }
+      turns = selectFocusedTurns(allEligibleTurns, focus, 40);
+
+      // 2. Read eligible task outcomes in the window, excluding any tainted taskId entirely.
+      const taskClauses = [
+        "session_id = ?",
+        "event_type IN ('TaskAccepted', 'TaskCompleted', 'TaskFailed', 'TaskCancelled')",
+        "COALESCE(json_extract(envelope_json, '$.ingestionPolicy'), 'eligible') != 'exclude'",
+      ];
+      const taskParams: string[] = [sessionId];
+      if (window?.startedAt) {
+        taskClauses.push("created_at >= ?");
+        taskParams.push(window.startedAt);
+      }
+      if (window?.endedAt) {
+        taskClauses.push("created_at <= ?");
+        taskParams.push(window.endedAt);
+      }
+      const taskRows = focus
+        ? options.database
+            .query<{ event_type: string; envelope_json: string; created_at: string }, string[]>(
+              `SELECT event_type, envelope_json, created_at
+               FROM session_events
+               WHERE ${taskClauses.join(" AND ")}
+               ORDER BY sequence ASC`,
+            )
+            .all(...taskParams)
+        : options.database
+            .query<{ event_type: string; envelope_json: string; created_at: string }, string[]>(
+              `SELECT event_type, envelope_json, created_at
+               FROM session_events
+               WHERE ${taskClauses.join(" AND ")}
+               ORDER BY sequence DESC
+               LIMIT 40`,
+            )
+            .all(...taskParams)
+            .toReversed();
+
+      for (const row of taskRows) {
+        try {
+          const envelope = JSON.parse(row.envelope_json) as {
+            type?: string;
+            taskId?: string;
+            ingestionPolicy?: string;
+            payload?: Record<string, unknown>;
+          };
+          if (envelope.ingestionPolicy === "exclude") continue;
+          if (typeof envelope.taskId === "string" && excludedTaskIds.has(envelope.taskId)) continue;
+          const payload = envelope.payload;
+          if (!payload || typeof payload !== "object") continue;
+          taskOutcomes.push({
+            status:
+              row.event_type === "TaskCompleted"
+                ? "completed"
+                : row.event_type === "TaskFailed"
+                  ? "failed"
+                  : row.event_type === "TaskCancelled"
+                    ? "cancelled"
+                    : "accepted",
+            ...(typeof payload.title === "string" ? { title: payload.title } : {}),
+            ...(typeof payload.summary === "string"
+              ? { summary: payload.summary }
+              : typeof payload.message === "string"
+                ? { summary: payload.message }
+                : {}),
+          });
+        } catch {
+          // Skip unparseable event payloads.
+        }
+      }
     }
 
-    if (turns.length === 0 && tableExists("brain_transcript_entries")) {
-      const clauses = ["voice_session_id = ?", "kind = 'message'"];
+    // 3. Brain transcript fallback: strictly read rows with non-null capture_role & capture_text;
+    // NEVER reconstruct excluded/private messages from raw `payload`!
+    if (turns.length === 0 && !hasProviderScopedEvents && tableExists("brain_transcript_entries")) {
+      const clauses = [
+        "voice_session_id = ?",
+        "kind = 'message'",
+        "capture_role IS NOT NULL",
+        "capture_text IS NOT NULL",
+      ];
       const params: string[] = [sessionId];
       if (window?.startedAt) {
         clauses.push("committed_at >= ?");
@@ -952,38 +1211,52 @@ export function createSqliteContextPointerResolvers(options: {
         clauses.push("committed_at <= ?");
         params.push(window.endedAt);
       }
-      const rows = options.database
-        .query<
-          {
-            payload: string;
-            capture_role: "user" | "assistant" | null;
-            capture_text: string | null;
-            committed_at: string;
-          },
-          string[]
-        >(
-          `SELECT payload, capture_role, capture_text, committed_at
-           FROM brain_transcript_entries
-           WHERE ${clauses.join(" AND ")}
-           ORDER BY thread_generation DESC, sequence DESC
-           LIMIT 30`,
-        )
-        .all(...params)
-        .toReversed();
+      const rows = focus
+        ? options.database
+            .query<
+              {
+                capture_role: "user" | "assistant";
+                capture_text: string;
+                committed_at: string;
+              },
+              string[]
+            >(
+              `SELECT capture_role, capture_text, committed_at
+               FROM brain_transcript_entries
+               WHERE ${clauses.join(" AND ")}
+               ORDER BY thread_generation ASC, sequence ASC`,
+            )
+            .all(...params)
+        : options.database
+            .query<
+              {
+                capture_role: "user" | "assistant";
+                capture_text: string;
+                committed_at: string;
+              },
+              string[]
+            >(
+              `SELECT capture_role, capture_text, committed_at
+               FROM brain_transcript_entries
+               WHERE ${clauses.join(" AND ")}
+               ORDER BY thread_generation DESC, sequence DESC
+               LIMIT 30`,
+            )
+            .all(...params)
+            .toReversed();
+
+      const brainTurns: Array<{ role: "user" | "assistant"; text: string; createdAt?: string }> =
+        [];
       for (const row of rows) {
-        if (row.capture_role && row.capture_text) {
-          turns.push({
+        if (row.capture_role && row.capture_text && row.capture_text.trim()) {
+          brainTurns.push({
             role: row.capture_role,
-            text: row.capture_text,
+            text: row.capture_text.trim(),
             createdAt: row.committed_at,
           });
-        } else {
-          const extracted = extractTextFromPiPayload(row.payload);
-          if (extracted) {
-            turns.push({ ...extracted, createdAt: row.committed_at });
-          }
         }
       }
+      turns = selectFocusedTurns(brainTurns, focus, 30);
     }
 
     return { turns, taskOutcomes };
@@ -1025,11 +1298,14 @@ export function createSqliteContextPointerResolvers(options: {
   };
 
   return {
-    readEpisode: (pointer) => {
-      // Always stay strictly scoped to pointer.parentSessionId bounded by the episode/fork window
-      // (never read an arbitrary refId as an unscoped foreign session_id).
+    readEpisode: (pointer, peekOptions) => {
+      // Always stay strictly scoped to pointer.parentSessionId bounded by providerSessionId prefix
+      // (when voice:${providerSessionId}: events exist) or the episode/fork time window.
       const window = resolveEpisodeWindow(pointer);
-      return readSessionTurnsAndTasks(pointer.parentSessionId, window);
+      return readSessionTurnsAndTasks(pointer.parentSessionId, window, {
+        focus: peekOptions?.focus,
+        providerSessionId: pointer.providerSessionId,
+      });
     },
     inspectSubagent: async (pointer) => {
       if (!options.subagents) return undefined;
@@ -1065,7 +1341,7 @@ export function createSqliteContextPointerResolvers(options: {
       };
     },
     ...(options.t3Inspector ? { t3Inspector: options.t3Inspector } : {}),
-    readPhoneCall: (pointer) => {
+    readPhoneCall: (pointer, peekOptions) => {
       // Only read turns from an explicitly authorized phone-call session (or the parent session
       // bounded to the pointer's window); never read an arbitrary foreign standard session_id.
       const isOwnParent = pointer.refId === pointer.parentSessionId;
@@ -1075,7 +1351,9 @@ export function createSqliteContextPointerResolvers(options: {
       const window = isOwnParent
         ? { startedAt: pointer.createdAt, endedAt: pointer.completedAt }
         : undefined;
-      const { turns } = readSessionTurnsAndTasks(pointer.refId, window);
+      const { turns } = readSessionTurnsAndTasks(pointer.refId, window, {
+        focus: peekOptions?.focus,
+      });
       if (turns.length === 0) return undefined;
       return {
         turns: turns.map((turn) => ({

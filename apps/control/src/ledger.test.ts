@@ -4840,7 +4840,7 @@ test("schema 55 adds learning evidence to a schema 54 ledger and deletes it with
   }
 });
 
-test("schema 67 adds context_pointers to a schema 66 ledger and purges them on session deletion", () => {
+test("schema 67 adds context_pointers + FTS5 to a schema 66 ledger and purges parent & cross-session references on deletion", () => {
   const directory = mkdtempSync(join(tmpdir(), "overseer-ledger-context-pointers-"));
   temporaryDirectories.push(directory);
   const path = join(directory, "ledger.sqlite");
@@ -4849,14 +4849,25 @@ test("schema 67 adds context_pointers to a schema 66 ledger and purges them on s
   const schema = () =>
     ledger.database
       .query(
-        "SELECT name, sql FROM sqlite_schema WHERE tbl_name = 'context_pointers' AND sql IS NOT NULL ORDER BY name",
+        "SELECT name, sql FROM sqlite_schema WHERE tbl_name IN ('context_pointers', 'context_pointers_fts') AND sql IS NOT NULL ORDER BY name",
       )
       .all();
   const fresh = schema();
-  expect(fresh).toHaveLength(4); // table + 3 indexes
+  expect(fresh.map((row) => (row as { name: string }).name)).toEqual([
+    "context_pointers",
+    "context_pointers_fts",
+    "idx_context_pointers_kind_ref",
+    "idx_context_pointers_parent_pointer",
+    "idx_context_pointers_parent_touched",
+    "idx_context_pointers_provider_session",
+    "idx_context_pointers_ref",
+    "trg_context_pointers_fts_ad",
+    "trg_context_pointers_fts_ai",
+    "trg_context_pointers_fts_au",
+  ]);
   expect(version()).toEqual({ user_version: SCHEMA_VERSION });
 
-  for (const sessionId of ["voice-1", "voice-2"]) {
+  for (const sessionId of ["voice-1", "voice-2", "phone-child-1"]) {
     startBoundSession(
       ledger,
       sessionId,
@@ -4865,7 +4876,9 @@ test("schema 67 adds context_pointers to a schema 66 ledger and purges them on s
       operatorBinding(sessionId, `thread-${sessionId}`),
     );
   }
-  ledger.database.exec("DROP TABLE context_pointers; PRAGMA user_version = 66");
+  ledger.database.exec(
+    "DROP TABLE IF EXISTS context_pointers_fts; DROP TABLE context_pointers; PRAGMA user_version = 66",
+  );
   ledger.close();
 
   ledger = new Ledger(path);
@@ -4893,31 +4906,67 @@ test("schema 67 adds context_pointers to a schema 66 ledger and purges them on s
       summary: "Checked calendar availability.",
       state: "active",
     });
+    const referencedPhonePtr = ledger.contextPointers.upsertPointer({
+      parentSessionId: "voice-2",
+      kind: "phone_call",
+      refId: "phone-child-1",
+      title: "Courier callback phone session",
+      summary: "Referenced phone session stored under voice-2.",
+      topics: ["courier", "callback"],
+      state: "completed",
+    });
 
     expect(ledger.contextPointers.getPointer(p1.pointerId)?.refId).toBe("ep-1");
     expect(ledger.contextPointers.getLatestForkableEpisode("voice-1")?.pointerId).toBe(
       p1.pointerId,
     );
 
-    const epoch = ledger.resumeSessionConnection("voice-1", "openai", "desktop");
-    const preview = ledger.createDeletionPreview("desktop-client", {
-      scope: { kind: "session", sessionId: "voice-1" },
-    });
-    const { operation } = ledger.prepareDeletion(
-      deletionCommand(epoch, preview.confirmationToken, { sessionId: "voice-1" }),
-      "desktop-client",
-    );
-    ledger.recordDeletionTargetResult(operation.deletionOperationId, "thread-voice-1", {
-      state: "verified-absent",
-    });
-    ledger.finalizeDeletion(operation.deletionOperationId);
+    const deleteSession = (sessionId: string, index: number) => {
+      const epoch = ledger.resumeSessionConnection(sessionId, "openai", "desktop");
+      const preview = ledger.createDeletionPreview("desktop-client", {
+        scope: { kind: "session", sessionId },
+      });
+      const { operation } = ledger.prepareDeletion(
+        deletionCommand(epoch, preview.confirmationToken, {
+          eventId: `delete-event-${index}`,
+          commandId: `delete-command-${index}`,
+          sessionId,
+          payload: { targetSessionId: sessionId, confirmationToken: preview.confirmationToken },
+        }),
+        "desktop-client",
+      );
+      ledger.recordDeletionTargetResult(operation.deletionOperationId, `thread-${sessionId}`, {
+        state: "verified-absent",
+      });
+      ledger.finalizeDeletion(operation.deletionOperationId);
+    };
 
-    // Zero orphans for deleted session; sibling session pointers remain intact.
+    deleteSession("voice-1", 1);
+
+    // Zero orphans for deleted parent session; sibling session pointers remain intact.
     expect(ledger.contextPointers.listPointers("voice-1")).toHaveLength(0);
     expect(ledger.contextPointers.getPointer(p1.pointerId)).toBeUndefined();
+    expect(
+      ledger.contextPointers
+        .listPointers("voice-2")
+        .map((p) => p.pointerId)
+        .toSorted(),
+    ).toEqual([p2.pointerId, referencedPhonePtr.pointerId].toSorted());
+
+    // Deleting the referenced child phone session purges its pointer from voice-2 AND FTS5,
+    // while keeping unrelated pointers in voice-2 intact.
+    deleteSession("phone-child-1", 2);
+    expect(ledger.contextPointers.getPointer(referencedPhonePtr.pointerId)).toBeUndefined();
+    expect(ledger.contextPointers.searchPointers("voice-2", "courier callback")).toHaveLength(0);
     expect(ledger.contextPointers.listPointers("voice-2").map((p) => p.pointerId)).toEqual([
       p2.pointerId,
     ]);
+    const ftsCount = ledger.database
+      .query<{ count: number }, [string]>(
+        "SELECT COUNT(*) AS count FROM context_pointers_fts WHERE pointer_id = ?",
+      )
+      .get(referencedPhonePtr.pointerId)?.count;
+    expect(ftsCount).toBe(0);
   } finally {
     ledger.close();
   }

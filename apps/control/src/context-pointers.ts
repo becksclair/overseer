@@ -385,6 +385,35 @@ export type SearchContextPointersOptions = {
   limit?: number;
   nowMs?: number;
   salienceConfig?: PointerSalienceConfig;
+  /** Optional recent conversation turns used to resolve indirect queries (e.g. "that thing from yesterday"). */
+  recentTurns?: readonly string[];
+  /** Optional active pointer IDs used to boost parent/child and sibling relationships. */
+  activePointerIds?: readonly string[];
+  /** Optional active ref IDs (threads, episodes, tasks) used to boost shared-reference pointers. */
+  activeRefIds?: readonly string[];
+};
+
+export type RetrieveSearchCandidatesOptions = {
+  query: string;
+  kinds?: readonly ContextPointerKind[];
+  recentTurns?: readonly string[];
+  activePointerIds?: readonly string[];
+  activeRefIds?: readonly string[];
+  ftsLimit?: number;
+};
+
+export type RetrievedSearchCandidates = {
+  candidates: ContextPointer[];
+  anchorPointers: ContextPointer[];
+  ftsRanks: Map<string, number>;
+};
+
+export type PointerRelationshipContext = {
+  recentTurnTokens: string[];
+  activePointerIdSet: Set<string>;
+  activeParentIdSet: Set<string>;
+  activeRefIdSet: Set<string>;
+  activeAnchorTokens: Set<string>;
 };
 
 export type PointerIndexSnapshotEntry = {
@@ -495,6 +524,255 @@ export function tokenizePointerSearchText(value: string): string[] {
     tokens.push(token);
   }
   return tokens;
+}
+
+const POINTER_ID_MENTION_RE = /\bptr_[A-Za-z0-9_-]{4,124}\b/gi;
+
+function extractPointerIdMentions(texts: readonly string[]): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const text of texts) {
+    for (const match of text.matchAll(POINTER_ID_MENTION_RE)) {
+      const normalized = match[0].toLowerCase();
+      if (seen.has(normalized)) continue;
+      seen.add(normalized);
+      out.push(normalized);
+    }
+  }
+  return out;
+}
+
+function extractFtsTerms(
+  text: string,
+  options: { keepStopWordsIfEmpty?: boolean; maxTerms?: number } = {},
+): string[] {
+  const maxTerms = options.maxTerms ?? 24;
+  const folded = foldPointerSearchText(text);
+  const parts = folded.split(/[^a-z0-9]+/u).filter((part) => part.length >= 2);
+  const filtered: string[] = [];
+  const all: string[] = [];
+  const seenFiltered = new Set<string>();
+  const seenAll = new Set<string>();
+  for (const part of parts) {
+    if (!seenAll.has(part)) {
+      seenAll.add(part);
+      all.push(part);
+    }
+    if (SEARCH_STOP_WORDS.has(part)) continue;
+    if (seenFiltered.has(part)) continue;
+    seenFiltered.add(part);
+    filtered.push(part);
+    if (filtered.length >= maxTerms) break;
+  }
+  if (filtered.length > 0) return filtered;
+  return options.keepStopWordsIfEmpty ? all.slice(0, Math.min(12, maxTerms)) : [];
+}
+
+/**
+ * Builds an injection-safe SQLite FTS5 `MATCH` expression from arbitrary user text or tokens.
+ * Every term is stripped to ASCII alphanumerics and double-quoted so punctuation, quotes,
+ * wildcards, and FTS5 boolean operators (`AND`, `OR`, `NOT`, `NEAR`) never raise syntax errors.
+ */
+export function buildFtsMatchQuery(tokens: readonly string[]): string | undefined {
+  const clauses: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of tokens) {
+    const sanitized = foldPointerSearchText(raw)
+      .replaceAll(/[^a-z0-9]+/gu, " ")
+      .trim();
+    if (!sanitized) continue;
+    for (const word of sanitized.split(/\s+/)) {
+      if (word.length < 2 || seen.has(word)) continue;
+      seen.add(word);
+      const escaped = word.replaceAll('"', '""');
+      // Prefix wildcard for >=3-char terms so stems match; exact token for 2-char acronyms (t3, PR, CI).
+      clauses.push(word.length >= 3 ? `"${escaped}"*` : `"${escaped}"`);
+      if (clauses.length >= 24) break;
+    }
+    if (clauses.length >= 24) break;
+  }
+  return clauses.length > 0 ? clauses.join(" OR ") : undefined;
+}
+
+/** Builds normalized relationship & recent-turn anchor sets shared by search and fast peek. */
+export function buildPointerRelationshipContext(options: {
+  recentTurns?: readonly string[];
+  activePointerIds?: readonly string[];
+  activeRefIds?: readonly string[];
+  anchorPointers?: readonly ContextPointer[];
+}): PointerRelationshipContext {
+  const recentText = (options.recentTurns ?? []).slice(-6).join(" ");
+  const recentTurnTokens = tokenizePointerSearchText(recentText).slice(0, 24);
+
+  const activePointerIdSet = new Set<string>();
+  for (const id of options.activePointerIds ?? []) {
+    const trimmed = id.trim();
+    if (trimmed) activePointerIdSet.add(trimmed);
+  }
+
+  const activeParentIdSet = new Set<string>();
+  const activeRefIdSet = new Set<string>();
+  const activeAnchorTokens = new Set<string>();
+
+  for (const refId of options.activeRefIds ?? []) {
+    const trimmed = refId.trim().toLowerCase();
+    if (!trimmed) continue;
+    activeRefIdSet.add(trimmed);
+    for (const tok of tokenizePointerSearchText(trimmed)) {
+      if (tok.length >= 3) activeAnchorTokens.add(tok);
+    }
+  }
+
+  for (const anchor of options.anchorPointers ?? []) {
+    if (anchor.parentPointerId) {
+      activeParentIdSet.add(anchor.parentPointerId);
+    }
+    const refLower = anchor.refId.toLowerCase();
+    activeRefIdSet.add(refLower);
+    for (const tok of tokenizePointerSearchText(anchor.refId)) {
+      if (tok.length >= 3) activeAnchorTokens.add(tok);
+    }
+    for (const topic of anchor.topics) {
+      for (const tok of tokenizePointerSearchText(topic)) {
+        if (tok.length >= 3) activeAnchorTokens.add(tok);
+      }
+    }
+  }
+
+  return {
+    recentTurnTokens,
+    activePointerIdSet,
+    activeParentIdSet,
+    activeRefIdSet,
+    activeAnchorTokens,
+  };
+}
+
+/** Scores how strongly a pointer matches keywords echoed in recent conversation turns. */
+export function scoreRecentTurnsAgainstPointer(
+  pointer: ContextPointer,
+  recentTurnTokens: readonly string[],
+  directTokens: ReadonlySet<string> = new Set(),
+): { boost: number; matched: boolean } {
+  if (recentTurnTokens.length === 0) return { boost: 0, matched: false };
+
+  const titleFolded = foldPointerSearchText(pointer.title);
+  const summaryFolded = foldPointerSearchText(pointer.summary);
+  const topicsFolded = pointer.topics.map(foldPointerSearchText);
+  const loopsFolded = pointer.openLoops.map(foldPointerSearchText);
+
+  let boost = 0;
+  let tokenHits = 0;
+  for (const token of recentTurnTokens) {
+    if (directTokens.has(token)) continue;
+    let hit = false;
+    const matchesField = (field: string): boolean =>
+      token.length >= 3 ? field.includes(token) : containsWordBoundaryToken(field, token);
+    if (matchesField(titleFolded)) {
+      boost += 2.2;
+      hit = true;
+    }
+    if (
+      topicsFolded.some(
+        (t) =>
+          t === token ||
+          (token.length >= 4 ? t.includes(token) : containsWordBoundaryToken(t, token)),
+      )
+    ) {
+      boost += 2.0;
+      hit = true;
+    }
+    if (loopsFolded.some(matchesField)) {
+      boost += 1.5;
+      hit = true;
+    }
+    if (token.length >= 4 && summaryFolded.includes(token)) {
+      boost += 0.9;
+      hit = true;
+    }
+    if (hit) tokenHits += 1;
+  }
+
+  if (tokenHits >= 2) {
+    boost += 1.0;
+  }
+
+  return { boost: Number(Math.min(12, boost).toFixed(3)), matched: tokenHits > 0 };
+}
+
+/**
+ * Computes lightweight relationship and pending-open-loop boosts for a candidate pointer
+ * without invoking an LLM. Only applies pending `openLoops` boost when the pointer already
+ * has a positive query, recent-turn, or relationship signal.
+ */
+export function scorePointerRelationshipBoost(
+  pointer: ContextPointer,
+  baseScore: number,
+  context: PointerRelationshipContext,
+  matchedCandidateScores: ReadonlyMap<string, number>,
+): { boost: number; matchedRelationship: boolean; boostedOpenLoops: boolean } {
+  let boost = 0;
+  let matchedRelationship = false;
+
+  if (pointer.parentPointerId && context.activePointerIdSet.has(pointer.parentPointerId)) {
+    boost += 4.5;
+    matchedRelationship = true;
+  } else if (context.activeParentIdSet.has(pointer.pointerId)) {
+    boost += 3.5;
+    matchedRelationship = true;
+  } else if (
+    pointer.parentPointerId &&
+    (matchedCandidateScores.get(pointer.parentPointerId) ?? 0) > 0
+  ) {
+    boost += 3.0;
+    matchedRelationship = true;
+  }
+
+  if (
+    context.activeRefIdSet.has(pointer.refId.toLowerCase()) &&
+    !context.activePointerIdSet.has(pointer.pointerId)
+  ) {
+    boost += 3.0;
+    matchedRelationship = true;
+  }
+
+  if (context.activeAnchorTokens.size > 0 && !context.activePointerIdSet.has(pointer.pointerId)) {
+    const pointerTokens = new Set<string>();
+    for (const tok of tokenizePointerSearchText(pointer.refId)) {
+      if (tok.length >= 3) pointerTokens.add(tok);
+    }
+    for (const topic of pointer.topics) {
+      for (const tok of tokenizePointerSearchText(topic)) {
+        if (tok.length >= 3) pointerTokens.add(tok);
+      }
+    }
+    let shared = 0;
+    for (const tok of pointerTokens) {
+      if (context.activeAnchorTokens.has(tok)) {
+        shared += 1;
+        if (shared >= 2) break;
+      }
+    }
+    if (shared > 0) {
+      boost += shared * 1.0;
+      matchedRelationship = true;
+    }
+  }
+
+  let boostedOpenLoops = false;
+  if (baseScore + boost > 0 && pointer.openLoops.length > 0 && pointer.state !== "cancelled") {
+    boost +=
+      pointer.state === "active" || pointer.state === "waiting" || pointer.state === "parked"
+        ? 1.5
+        : 0.75;
+    boostedOpenLoops = true;
+  }
+
+  return {
+    boost: Number(boost.toFixed(3)),
+    matchedRelationship,
+    boostedOpenLoops,
+  };
 }
 
 /** Slices a JS string without splitting a UTF-16 surrogate pair across the boundary. */
@@ -647,7 +925,10 @@ export function generateContextPointerId(): string {
   return `ptr_${randomBytes(6).toString("hex")}`;
 }
 
-/** Schema v67 migration: creates the unified `context_pointers` table and indexes idempotently. */
+/**
+ * Schema v67 migration: creates the unified `context_pointers` table, indexes, synchronized
+ * FTS5 virtual table `context_pointers_fts`, and sync triggers idempotently.
+ */
 export function migrateContextPointers(database: Database): void {
   database.exec(`
     CREATE TABLE IF NOT EXISTS context_pointers (
@@ -679,10 +960,90 @@ export function migrateContextPointers(database: Database): void {
     CREATE INDEX IF NOT EXISTS idx_context_pointers_provider_session
       ON context_pointers (provider_session_id)
       WHERE provider_session_id IS NOT NULL;
+
+    CREATE INDEX IF NOT EXISTS idx_context_pointers_kind_ref
+      ON context_pointers (kind, ref_id);
+
+    CREATE INDEX IF NOT EXISTS idx_context_pointers_parent_pointer
+      ON context_pointers (parent_session_id, parent_pointer_id)
+      WHERE parent_pointer_id IS NOT NULL;
+
+    CREATE VIRTUAL TABLE IF NOT EXISTS context_pointers_fts USING fts5(
+      pointer_id UNINDEXED,
+      parent_session_id UNINDEXED,
+      title,
+      summary,
+      open_loops_text,
+      topics_text,
+      ref_id,
+      tokenize = 'unicode61 remove_diacritics 2'
+    );
+
+    CREATE TRIGGER IF NOT EXISTS trg_context_pointers_fts_ai
+    AFTER INSERT ON context_pointers
+    BEGIN
+      INSERT INTO context_pointers_fts (
+        rowid, pointer_id, parent_session_id, title, summary, open_loops_text, topics_text, ref_id
+      ) VALUES (
+        NEW.rowid,
+        NEW.pointer_id,
+        NEW.parent_session_id,
+        NEW.title,
+        NEW.summary,
+        COALESCE((SELECT group_concat(value, ' ') FROM json_each(NEW.open_loops_json)), ''),
+        COALESCE((SELECT group_concat(value, ' ') FROM json_each(NEW.topics_json)), ''),
+        NEW.ref_id
+      );
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_context_pointers_fts_au
+    AFTER UPDATE OF parent_session_id, title, summary, open_loops_json, topics_json, ref_id ON context_pointers
+    BEGIN
+      DELETE FROM context_pointers_fts WHERE rowid = OLD.rowid;
+      INSERT INTO context_pointers_fts (
+        rowid, pointer_id, parent_session_id, title, summary, open_loops_text, topics_text, ref_id
+      ) VALUES (
+        NEW.rowid,
+        NEW.pointer_id,
+        NEW.parent_session_id,
+        NEW.title,
+        NEW.summary,
+        COALESCE((SELECT group_concat(value, ' ') FROM json_each(NEW.open_loops_json)), ''),
+        COALESCE((SELECT group_concat(value, ' ') FROM json_each(NEW.topics_json)), ''),
+        NEW.ref_id
+      );
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_context_pointers_fts_ad
+    AFTER DELETE ON context_pointers
+    BEGIN
+      DELETE FROM context_pointers_fts WHERE rowid = OLD.rowid;
+    END;
+
+    INSERT INTO context_pointers_fts (
+      rowid, pointer_id, parent_session_id, title, summary, open_loops_text, topics_text, ref_id
+    )
+    SELECT
+      cp.rowid,
+      cp.pointer_id,
+      cp.parent_session_id,
+      cp.title,
+      cp.summary,
+      COALESCE((SELECT group_concat(value, ' ') FROM json_each(cp.open_loops_json)), ''),
+      COALESCE((SELECT group_concat(value, ' ') FROM json_each(cp.topics_json)), ''),
+      cp.ref_id
+    FROM context_pointers cp
+    WHERE NOT EXISTS (
+      SELECT 1 FROM context_pointers_fts f WHERE f.rowid = cp.rowid
+    );
   `);
 }
 
-/** Removes all persisted context pointers anchored to a deleted parent session. Safe before migration. */
+/**
+ * Removes all persisted context pointers anchored to a deleted session OR referencing that
+ * deleted session as a session-backed `phone_call`, `episode`, or `live_fork` target.
+ * Syncs `context_pointers_fts` automatically via `AFTER DELETE` trigger. Safe before migration.
+ */
 export function purgeContextPointers(database: Database, sessionId: string): number {
   const exists = database
     .query<{ name: string }, []>(
@@ -690,8 +1051,13 @@ export function purgeContextPointers(database: Database, sessionId: string): num
     )
     .get();
   if (!exists) return 0;
-  return database.query("DELETE FROM context_pointers WHERE parent_session_id = ?").run(sessionId)
-    .changes;
+  return database
+    .query(
+      `DELETE FROM context_pointers
+       WHERE parent_session_id = ?
+          OR (kind IN ('phone_call', 'episode', 'live_fork') AND ref_id = ?)`,
+    )
+    .run(sessionId, sessionId).changes;
 }
 
 function rowToContextPointer(row: ContextPointerRow): ContextPointer | undefined {
@@ -725,7 +1091,15 @@ function rowToContextPointer(row: ContextPointerRow): ContextPointer | undefined
   return parsed.success ? parsed.data : undefined;
 }
 
-function defaultTrustForKind(kind: ContextPointerKind): ContextPointerTrust {
+/**
+ * Provenance-safe default trust tier per pointer kind:
+ * - `phone_call` always uses `fenced_phone_caller` (external caller boundary).
+ * - Owner-created `t3_thread` work and ordinary first-party context (`episode`, `live_fork`,
+ *   ordinary non-plugin `subagent`, ordinary `routine_run`) stay on the fast `owner_memory` path;
+ *   genuinely external/connector material is tagged `untrusted_external` (and plugin subagents
+ *   are enforced as `untrusted_external` at peek/search time).
+ */
+export function defaultTrustForKind(kind: ContextPointerKind): ContextPointerTrust {
   if (kind === "phone_call") return "fenced_phone_caller";
   return "owner_memory";
 }
@@ -1327,9 +1701,25 @@ export class ContextPointerStore {
     const input = upsertContextPointerInputSchema.parse(rawInput);
     const now = input.now ?? input.updatedAt ?? new Date().toISOString();
     const existing = this.getByRef(input.parentSessionId, input.kind, input.refId);
-    const trust = input.trust ?? existing?.trust ?? defaultTrustForKind(input.kind);
-    if (input.kind === "phone_call" && trust === "owner_memory") {
-      throw new Error("phone_call pointers cannot use owner_memory trust");
+    let trust: ContextPointerTrust;
+    if (input.kind === "phone_call") {
+      if (input.trust === "owner_memory") {
+        throw new Error("phone_call pointers cannot use owner_memory trust");
+      }
+      trust = "fenced_phone_caller";
+    } else if (existing) {
+      if (input.trust === undefined) {
+        trust = existing.trust;
+      } else if (isUntrustedPointerTrust(existing.trust) && input.trust === "owner_memory") {
+        // Never silently promote an existing untrusted/fenced pointer back to owner_memory.
+        trust = existing.trust;
+      } else if (existing.trust === "fenced_phone_caller" && input.trust === "untrusted_external") {
+        trust = existing.trust;
+      } else {
+        trust = input.trust;
+      }
+    } else {
+      trust = input.trust ?? defaultTrustForKind(input.kind);
     }
     const untrusted = isUntrustedPointerTrust(trust);
 
@@ -1572,23 +1962,17 @@ export class ContextPointerStore {
     return purgeContextPointers(this.#database, parentSessionId);
   }
 
-  #listAllPointersForSearch(
-    parentSessionId: string,
-    kinds?: readonly ContextPointerKind[],
-  ): ContextPointer[] {
-    const clauses = ["parent_session_id = ?"];
-    const params: string[] = [parentSessionId];
-    if (kinds && kinds.length > 0) {
-      clauses.push(`kind IN (${kinds.map(() => "?").join(", ")})`);
-      params.push(...kinds);
-    }
-    const rows = this.#database
-      .query<ContextPointerRow, string[]>(
-        `SELECT * FROM context_pointers
-         WHERE ${clauses.join(" AND ")}
-         ORDER BY last_touched_at DESC, updated_at DESC`,
-      )
-      .all(...params);
+  #hasFtsTable(): boolean {
+    return Boolean(
+      this.#database
+        .query<{ name: string }, []>(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'context_pointers_fts'",
+        )
+        .get(),
+    );
+  }
+
+  #parseRows(rows: readonly ContextPointerRow[]): ContextPointer[] {
     const results: ContextPointer[] = [];
     for (const row of rows) {
       const parsed = rowToContextPointer(row);
@@ -1597,9 +1981,248 @@ export class ContextPointerStore {
     return results;
   }
 
+  #queryFtsCandidates(
+    parentSessionId: string,
+    matchExpr: string,
+    kinds: readonly ContextPointerKind[] | undefined,
+    limit: number,
+  ): ContextPointer[] {
+    if (!this.#hasFtsTable()) return [];
+    const clauses = ["context_pointers_fts MATCH ?", "cp.parent_session_id = ?"];
+    const params: (string | number)[] = [matchExpr, parentSessionId];
+    if (kinds && kinds.length > 0) {
+      clauses.push(`cp.kind IN (${kinds.map(() => "?").join(", ")})`);
+      params.push(...kinds);
+    }
+    params.push(limit);
+    try {
+      const rows = this.#database
+        .query<ContextPointerRow, (string | number)[]>(
+          `SELECT cp.*
+           FROM context_pointers_fts f
+           JOIN context_pointers cp ON cp.rowid = f.rowid
+           WHERE ${clauses.join(" AND ")}
+           ORDER BY bm25(context_pointers_fts, 0.0, 0.0, 4.0, 1.5, 2.5, 3.5, 2.0),
+                    cp.last_touched_at DESC
+           LIMIT ?`,
+        )
+        .all(...params);
+      return this.#parseRows(rows);
+    } catch {
+      return [];
+    }
+  }
+
   /**
-   * Searches ALL pointers for `parentSessionId` in SQLite (including Faded ones by default)
-   * without row caps so historical context is never silently discarded.
+   * Retrieves candidate pointers across 100% of `parentSessionId`'s rows using SQLite FTS5
+   * indexed lookup combined with exact `pointer_id`/`ref_id`, relationship (`parent_pointer_id`),
+   * and pinned `active`/`waiting` queries — eliminating 150/500 row preselection cliffs.
+   */
+  retrieveSearchCandidates(
+    parentSessionId: string,
+    options: RetrieveSearchCandidatesOptions,
+  ): RetrievedSearchCandidates {
+    const candidateMap = new Map<string, ContextPointer>();
+    const anchorMap = new Map<string, ContextPointer>();
+    const ftsRanks = new Map<string, number>();
+    const kinds = options.kinds && options.kinds.length > 0 ? options.kinds : undefined;
+    const ftsLimit = Math.max(20, Math.min(250, Math.floor(options.ftsLimit ?? 120)));
+
+    const addCandidate = (pointer: ContextPointer): void => {
+      if (kinds && !kinds.includes(pointer.kind)) return;
+      if (!candidateMap.has(pointer.pointerId)) {
+        candidateMap.set(pointer.pointerId, pointer);
+      }
+    };
+
+    const trimmedQuery = options.query.trim();
+    const foldedQuery = foldPointerSearchText(trimmedQuery);
+    const recentTurns = (options.recentTurns ?? []).slice(-6);
+    const mentionedIds = extractPointerIdMentions([trimmedQuery, ...recentTurns]);
+
+    const exactIds = new Set<string>(mentionedIds);
+    const exactRefs = new Set<string>();
+    if (foldedQuery) {
+      exactIds.add(foldedQuery);
+      exactRefs.add(foldedQuery);
+    }
+    for (const id of options.activePointerIds ?? []) {
+      const t = id.trim().toLowerCase();
+      if (t) exactIds.add(t);
+    }
+    for (const refId of options.activeRefIds ?? []) {
+      const t = refId.trim().toLowerCase();
+      if (t) exactRefs.add(t);
+    }
+
+    // 1. Exact pointer_id / ref_id lookups (also populate anchorPointers for relationship ranking).
+    if (exactIds.size > 0 || exactRefs.size > 0) {
+      const orClauses: string[] = [];
+      const params: string[] = [parentSessionId];
+      if (exactIds.size > 0) {
+        orClauses.push(`LOWER(pointer_id) IN (${[...exactIds].map(() => "?").join(", ")})`);
+        params.push(...exactIds);
+      }
+      if (exactRefs.size > 0) {
+        orClauses.push(`LOWER(ref_id) IN (${[...exactRefs].map(() => "?").join(", ")})`);
+        params.push(...exactRefs);
+      }
+      const rows = this.#database
+        .query<ContextPointerRow, string[]>(
+          `SELECT * FROM context_pointers
+           WHERE parent_session_id = ? AND (${orClauses.join(" OR ")})`,
+        )
+        .all(...params);
+      const activeIdSetLower = new Set(
+        (options.activePointerIds ?? []).map((id) => id.trim().toLowerCase()).filter(Boolean),
+      );
+      const activeRefSetLower = new Set(
+        (options.activeRefIds ?? []).map((id) => id.trim().toLowerCase()).filter(Boolean),
+      );
+      for (const pointer of this.#parseRows(rows)) {
+        addCandidate(pointer);
+        if (
+          activeIdSetLower.has(pointer.pointerId.toLowerCase()) ||
+          activeRefSetLower.has(pointer.refId.toLowerCase())
+        ) {
+          anchorMap.set(pointer.pointerId, pointer);
+        }
+      }
+    }
+
+    // 2. Direct FTS5 query on the user query/utterance across 100% of rows.
+    const queryTerms = extractFtsTerms(trimmedQuery);
+    const queryFtsExpr = buildFtsMatchQuery(queryTerms);
+    const ftsMatchedParentIds: string[] = [];
+    if (queryFtsExpr) {
+      const ftsHits = this.#queryFtsCandidates(parentSessionId, queryFtsExpr, kinds, ftsLimit);
+      for (const [idx, pointer] of ftsHits.entries()) {
+        addCandidate(pointer);
+        if (!ftsRanks.has(pointer.pointerId)) {
+          ftsRanks.set(pointer.pointerId, idx);
+        }
+        if (ftsMatchedParentIds.length < 24) {
+          ftsMatchedParentIds.push(pointer.pointerId);
+        }
+      }
+    }
+
+    // 3. FTS5 query on recentTurns anchor keywords (resolves indirect queries like "that thing from yesterday").
+    if (recentTurns.length > 0) {
+      const recentTerms = extractFtsTerms(recentTurns.join(" "));
+      const recentFtsExpr = buildFtsMatchQuery(recentTerms);
+      if (recentFtsExpr) {
+        const recentHits = this.#queryFtsCandidates(
+          parentSessionId,
+          recentFtsExpr,
+          undefined,
+          Math.min(80, ftsLimit),
+        );
+        for (const pointer of recentHits) {
+          addCandidate(pointer);
+          if (ftsMatchedParentIds.length < 40) {
+            ftsMatchedParentIds.push(pointer.pointerId);
+          }
+        }
+      }
+    }
+
+    // 4. Relationship lookups: children/parents of active pointers and top FTS anchors.
+    const parentLookupIds = new Set<string>(ftsMatchedParentIds);
+    const targetParentIds = new Set<string>();
+    for (const id of options.activePointerIds ?? []) {
+      const trimmed = id.trim();
+      if (trimmed) parentLookupIds.add(trimmed);
+    }
+    for (const anchor of anchorMap.values()) {
+      parentLookupIds.add(anchor.pointerId);
+      if (anchor.parentPointerId) targetParentIds.add(anchor.parentPointerId);
+    }
+    if (parentLookupIds.size > 0) {
+      const ids = [...parentLookupIds].slice(0, 48);
+      const childRows = this.#database
+        .query<ContextPointerRow, string[]>(
+          `SELECT * FROM context_pointers
+           WHERE parent_session_id = ?
+             AND parent_pointer_id IN (${ids.map(() => "?").join(", ")})
+           ORDER BY last_touched_at DESC
+           LIMIT 60`,
+        )
+        .all(parentSessionId, ...ids);
+      for (const pointer of this.#parseRows(childRows)) {
+        addCandidate(pointer);
+      }
+    }
+    if (targetParentIds.size > 0) {
+      const ids = [...targetParentIds].slice(0, 24);
+      const parentRows = this.#database
+        .query<ContextPointerRow, string[]>(
+          `SELECT * FROM context_pointers
+           WHERE parent_session_id = ?
+             AND pointer_id IN (${ids.map(() => "?").join(", ")})`,
+        )
+        .all(parentSessionId, ...ids);
+      for (const pointer of this.#parseRows(parentRows)) {
+        addCandidate(pointer);
+      }
+    }
+
+    // 5. Partial ID/refId fallback when query had a >=4-char substring that FTS5 didn't prefix-match.
+    if (foldedQuery.length >= 4 && !foldedQuery.includes(" ")) {
+      const escapedLike = foldedQuery.replaceAll(/[\\%_]/g, "\\$&");
+      const likePattern = `%${escapedLike}%`;
+      const likeClauses = [
+        "parent_session_id = ?",
+        "(LOWER(pointer_id) LIKE ? ESCAPE '\\' OR LOWER(ref_id) LIKE ? ESCAPE '\\')",
+      ];
+      const likeParams: string[] = [parentSessionId, likePattern, likePattern];
+      if (kinds) {
+        likeClauses.push(`kind IN (${kinds.map(() => "?").join(", ")})`);
+        likeParams.push(...kinds);
+      }
+      const likeRows = this.#database
+        .query<ContextPointerRow, string[]>(
+          `SELECT * FROM context_pointers
+           WHERE ${likeClauses.join(" AND ")}
+           ORDER BY last_touched_at DESC
+           LIMIT 25`,
+        )
+        .all(...likeParams);
+      for (const pointer of this.#parseRows(likeRows)) {
+        addCandidate(pointer);
+      }
+    }
+
+    // 6. Always include pinned active/waiting pointers so live work is never missed.
+    const pinnedClauses = ["parent_session_id = ?", "state IN ('active', 'waiting')"];
+    const pinnedParams: string[] = [parentSessionId];
+    if (kinds) {
+      pinnedClauses.push(`kind IN (${kinds.map(() => "?").join(", ")})`);
+      pinnedParams.push(...kinds);
+    }
+    const pinnedRows = this.#database
+      .query<ContextPointerRow, string[]>(
+        `SELECT * FROM context_pointers
+         WHERE ${pinnedClauses.join(" AND ")}
+         ORDER BY last_touched_at DESC, updated_at DESC
+         LIMIT 60`,
+      )
+      .all(...pinnedParams);
+    for (const pointer of this.#parseRows(pinnedRows)) {
+      addCandidate(pointer);
+    }
+
+    return {
+      candidates: [...candidateMap.values()],
+      anchorPointers: [...anchorMap.values()],
+      ftsRanks,
+    };
+  }
+
+  /**
+   * Searches ALL pointers for `parentSessionId` in SQLite via FTS5 indexed retrieval
+   * (including Faded ones by default) with lightweight relationship and recent-turn boosting,
+   * eliminating 150/500 row cliffs while preserving historical recall.
    */
   searchPointers(
     parentSessionId: string,
@@ -1612,11 +2235,35 @@ export class ContextPointerStore {
     const limit = Math.max(1, Math.min(25, Math.floor(options.limit ?? 8)));
     const nowMs = options.nowMs ?? Date.now();
 
-    const candidates = this.#listAllPointersForSearch(parentSessionId, options.kinds);
+    const { candidates, anchorPointers, ftsRanks } = this.retrieveSearchCandidates(
+      parentSessionId,
+      {
+        query: trimmedQuery,
+        kinds: options.kinds,
+        recentTurns: options.recentTurns,
+        activePointerIds: options.activePointerIds,
+        activeRefIds: options.activeRefIds,
+      },
+    );
 
     const foldedQuery = foldPointerSearchText(trimmedQuery);
     const tokens = tokenizePointerSearchText(trimmedQuery);
-    const matches: ContextPointerSearchMatch[] = [];
+    const directTokenSet = new Set(tokens);
+    const relContext = buildPointerRelationshipContext({
+      recentTurns: options.recentTurns,
+      activePointerIds: options.activePointerIds,
+      activeRefIds: options.activeRefIds,
+      anchorPointers,
+    });
+
+    // Pass 1: direct query + recentTurns scoring so parent-child links can propagate in Pass 2.
+    const pass1: Array<{
+      pointer: ContextPointer;
+      salience: PointerSalience;
+      baseScore: number;
+      matchedFields: Set<string>;
+    }> = [];
+    const matchedCandidateScores = new Map<string, number>();
 
     for (const pointer of candidates) {
       const salience = computePointerSalience(pointer, nowMs, options.salienceConfig);
@@ -1694,15 +2341,47 @@ export class ContextPointerStore {
         }
       }
 
-      if (score <= 0) continue;
-
-      // Subtle tie-breaking preference for warmer/hotter pointers without hiding faded matches.
-      const tierTieBreak = salience.tier === "hot" ? 0.4 : salience.tier === "warm" ? 0.2 : 0;
-      matches.push({
+      const recent = scoreRecentTurnsAgainstPointer(
         pointer,
-        score: Number((score + tierTieBreak).toFixed(3)),
-        tier: salience.tier,
-        matchedFields: [...matchedFields],
+        relContext.recentTurnTokens,
+        directTokenSet,
+      );
+      if (recent.matched) {
+        score += recent.boost;
+        matchedFields.add("recentTurns");
+      }
+
+      if (score > 0) {
+        matchedCandidateScores.set(pointer.pointerId, score);
+      }
+      pass1.push({ pointer, salience, baseScore: score, matchedFields });
+    }
+
+    // Pass 2: relationship & pending open-loop boosts.
+    const matches: ContextPointerSearchMatch[] = [];
+    for (const item of pass1) {
+      const rel = scorePointerRelationshipBoost(
+        item.pointer,
+        item.baseScore,
+        relContext,
+        matchedCandidateScores,
+      );
+      if (rel.matchedRelationship) item.matchedFields.add("relationship");
+      if (rel.boostedOpenLoops) item.matchedFields.add("openLoops");
+
+      const total = item.baseScore + rel.boost;
+      if (total <= 0) continue;
+
+      // Subtle tie-breaking preference for warmer/hotter pointers and FTS5 bm25 rank without hiding faded matches.
+      const tierTieBreak =
+        item.salience.tier === "hot" ? 0.4 : item.salience.tier === "warm" ? 0.2 : 0;
+      const ftsRank = ftsRanks.get(item.pointer.pointerId);
+      const ftsTieBreak = ftsRank !== undefined ? Math.max(0, 0.25 - ftsRank * 0.005) : 0;
+      matches.push({
+        pointer: item.pointer,
+        score: Number((total + tierTieBreak + ftsTieBreak).toFixed(3)),
+        tier: item.salience.tier,
+        matchedFields: [...item.matchedFields],
       });
     }
 

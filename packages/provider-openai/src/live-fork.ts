@@ -1,8 +1,4 @@
-import {
-  formatOpenAiLiveVoice,
-  type OPENAI_WEBRTC_DATA_CHANNEL_ID,
-  type OpenAiSpeechEagerness,
-} from "@overseer/protocol";
+import type { OPENAI_WEBRTC_DATA_CHANNEL_ID, OpenAiSpeechEagerness } from "@overseer/protocol";
 import {
   OPENAI_INSTANT_CONNECT_DEFAULT_BASE_URL,
   buildInstantConnectSidebandUrl,
@@ -13,6 +9,7 @@ import {
 } from "./instant-connect.ts";
 
 export const SESSION_ID_PATTERN = /^[A-Za-z0-9_-]{1,256}$/;
+export const OPENAI_LIVE_FORK_RETENTION_MS = 30 * 24 * 60 * 60 * 1_000;
 export const DEFAULT_DROP_RECOVERY_MAX_AGE_MS = 30 * 60 * 1_000;
 export const DEFAULT_DROP_RECOVERY_MAX_CHAIN_DEPTH = 3;
 
@@ -81,18 +78,32 @@ export interface OpenAiLiveForkClientOptions {
   fetch?: InstantConnectFetcher;
 }
 
-export interface LiveForkRequestInput {
+export interface OpenAiLiveForkDataChannelConfig {
+  allowed_client_events?: readonly string[];
+  allowed_server_events?: readonly string[];
+}
+
+export interface OpenAiLiveForkClientConfig {
+  data_channel?: OpenAiLiveForkDataChannelConfig;
+}
+
+/**
+ * Official `session` override fields supported by `POST /v1/live/sessions/{id}/fork`.
+ * Model, voice, instructions, speech_eagerness, wake_policy, idle_timeout_s, and
+ * include_input_audio are inherited from the stored source session and cannot be overridden on fork.
+ */
+export interface OpenAiLiveForkSessionOverrides {
+  store?: boolean;
+  client?: OpenAiLiveForkClientConfig;
+  delegation?: InstantConnectSessionConfig["delegation"];
+}
+
+export interface LiveForkRequestInput extends OpenAiLiveForkSessionOverrides {
   sourceProviderSessionId: string;
   sdp: string;
   dcid?: typeof OPENAI_WEBRTC_DATA_CHANNEL_ID | number;
-  model?: string;
-  voice?: string;
-  instructions?: string;
-  speech_eagerness?: OpenAiSpeechEagerness;
-  store?: boolean;
-  delegation?: InstantConnectSessionConfig["delegation"];
-  wake_policy?: InstantConnectSessionConfig["wake_policy"];
-  idle_timeout_s?: number;
+  /** Optional nested official session overrides (`store`, `client`, `delegation`). */
+  session?: OpenAiLiveForkSessionOverrides;
   signal?: AbortSignal;
 }
 
@@ -163,6 +174,77 @@ export type DropRecoveryForkDenyReason =
 export type DropRecoveryForkDecision =
   | { allow: true; nextChainDepth: number; ageMs: number }
   | { allow: false; reason: DropRecoveryForkDenyReason };
+
+export type ForkIneligibilityReason =
+  | "missing_source_session"
+  | "invalid_source_session_id"
+  | "store_disabled"
+  | "zdr_ineligible"
+  | "external_phone_disallowed"
+  | "unfinalized"
+  | "missing_completed_timestamp"
+  | "expired_retention"
+  | "window_expired"
+  | "chain_depth_exceeded"
+  | "persona_changed"
+  | "policy_changed"
+  | "permissions_changed"
+  | "config_drifted";
+
+export interface ForkSessionConfigFingerprint {
+  /** Identity / persona identifier (e.g. `"kate"`). */
+  personaId?: string | null;
+  /** Persona revision / prompt version identifier. */
+  personaRevision?: string | null;
+  /** Model identifier (e.g. `"gpt-live-1.2"`). */
+  model?: string | null;
+  /** Voice identifier or preset name. */
+  voice?: string | null;
+  /** Turn-taking pacing setting (`low` | `medium` | `high`). */
+  speechEagerness?: OpenAiSpeechEagerness | null;
+  /** Instructions revision / hash. */
+  instructionsRevision?: string | null;
+  /** Policy revision / hash. */
+  policyRevision?: string | null;
+  /** Trust tier (e.g. `"owner"`, `"external_phone"`). */
+  trustTier?: string | null;
+  /** Effective permission scope / capability fingerprint. */
+  permissions?: string | readonly string[] | null;
+}
+
+export interface ForkEligibilityInput {
+  sourceProviderSessionId?: string | null;
+  /** Whether the source session was created with `store: true`. */
+  storeEnabled?: boolean;
+  /** Whether Zero Data Retention (ZDR) is active (disallows stored session forks). */
+  zdrEnabled?: boolean;
+  /** Whether this is an external phone session (disallowed unless `allowExternalPhone: true`). */
+  isExternalPhone?: boolean;
+  /** Explicit opt-in required before forking an external phone session. */
+  allowExternalPhone?: boolean;
+  /** Lifecycle status of the source session; must be `"completed"` (finalized). */
+  sourceStatus?: string | null;
+  /** Timestamp (ms since epoch) when the source session finalized/completed. */
+  completedAtMs?: number | null;
+  /** Current wall-clock timestamp in ms (defaults to `Date.now()`). */
+  nowMs?: number;
+  /** Maximum OpenAI stored-session retention age in ms (defaults to 30 days). */
+  retentionMaxAgeMs?: number;
+  /** Optional shorter drop-recovery window in ms (enforces bounded drop-recovery window & chain depth). */
+  maxAgeMs?: number;
+  /** Existing fork depth of `sourceProviderSessionId` (`0` for an original session). */
+  chainDepth?: number;
+  /** Maximum allowed fork chain depth (defaults to `DEFAULT_DROP_RECOVERY_MAX_CHAIN_DEPTH` = 3). */
+  maxChainDepth?: number;
+  /** Stored source session config/persona/policy/permissions fingerprint. */
+  sourceConfig?: ForkSessionConfigFingerprint;
+  /** Desired new session config/persona/policy/permissions fingerprint. */
+  desiredConfig?: ForkSessionConfigFingerprint;
+}
+
+export type ForkEligibilityDecision =
+  | { allow: true; ageMs: number; nextChainDepth: number }
+  | { allow: false; reason: ForkIneligibilityReason; detail?: string };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -328,35 +410,290 @@ export function shouldAllowDropRecoveryFork(input: DropRecoveryForkCheckInput): 
   return evaluateDropRecoveryFork(input).allow;
 }
 
-function buildForkRequestBody(input: LiveForkRequestInput): Record<string, unknown> {
-  const session: Record<string, unknown> = {};
-  if (input.model !== undefined) {
-    session.model = input.model.trim();
+function normalizeOptionalString(value: string | null | undefined): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function normalizePermissionsFingerprint(
+  value: string | readonly string[] | null | undefined,
+): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value === "string") {
+    return normalizeOptionalString(value);
   }
-  if (input.voice !== undefined && input.voice.trim().length > 0) {
-    session.audio = {
-      output: {
-        voice: formatOpenAiLiveVoice(input.voice.trim()),
-      },
+  const normalized = [
+    ...new Set(value.map((item) => item.trim()).filter((item) => item.length > 0)),
+  ].toSorted();
+  return normalized.length > 0 ? normalized.join(",") : undefined;
+}
+
+/**
+ * Evaluates whether a stored GPT-Live session is eligible to be forked via
+ * `POST /v1/live/sessions/{id}/fork`. Because forked sessions inherit the source session's
+ * model, voice, instructions, pacing, persona, and policy, any drift or policy/storage
+ * mismatch returns `{ allow: false, reason }` so callers fall back to fresh/warm startup
+ * plus local context pointers.
+ */
+export function evaluateForkEligibility(input: ForkEligibilityInput): ForkEligibilityDecision {
+  if (!input.sourceProviderSessionId || !input.sourceProviderSessionId.trim()) {
+    return { allow: false, reason: "missing_source_session" };
+  }
+  if (!SESSION_ID_PATTERN.test(input.sourceProviderSessionId)) {
+    return { allow: false, reason: "invalid_source_session_id" };
+  }
+  if (input.zdrEnabled === true) {
+    return { allow: false, reason: "zdr_ineligible" };
+  }
+  if (input.storeEnabled !== true) {
+    return { allow: false, reason: "store_disabled" };
+  }
+
+  const isExternalPhone =
+    input.isExternalPhone === true ||
+    normalizeOptionalString(input.sourceConfig?.trustTier) === "external_phone" ||
+    normalizeOptionalString(input.desiredConfig?.trustTier) === "external_phone";
+  if (isExternalPhone && input.allowExternalPhone !== true) {
+    return { allow: false, reason: "external_phone_disallowed" };
+  }
+
+  if (normalizeOptionalString(input.sourceStatus) !== "completed") {
+    return { allow: false, reason: "unfinalized" };
+  }
+  if (
+    typeof input.completedAtMs !== "number" ||
+    !Number.isFinite(input.completedAtMs) ||
+    input.completedAtMs <= 0
+  ) {
+    return { allow: false, reason: "missing_completed_timestamp" };
+  }
+
+  const nowMs = input.nowMs ?? Date.now();
+  const retentionMaxAgeMs = input.retentionMaxAgeMs ?? OPENAI_LIVE_FORK_RETENTION_MS;
+  if (
+    !Number.isFinite(nowMs) ||
+    nowMs <= 0 ||
+    !Number.isFinite(retentionMaxAgeMs) ||
+    retentionMaxAgeMs < 0
+  ) {
+    return { allow: false, reason: "expired_retention" };
+  }
+  if (input.completedAtMs > nowMs + 60_000) {
+    return { allow: false, reason: "expired_retention" };
+  }
+
+  const ageMs = Math.max(0, nowMs - input.completedAtMs);
+  if (ageMs > retentionMaxAgeMs) {
+    return { allow: false, reason: "expired_retention" };
+  }
+
+  const maxChainDepth = input.maxChainDepth ?? DEFAULT_DROP_RECOVERY_MAX_CHAIN_DEPTH;
+  const chainDepth = input.chainDepth ?? 0;
+
+  if (input.maxAgeMs !== undefined) {
+    const dropCheck = evaluateDropRecoveryFork({
+      sourceProviderSessionId: input.sourceProviderSessionId,
+      closedAtMs: input.completedAtMs,
+      nowMs,
+      chainDepth,
+      storeEnabled: input.storeEnabled,
+      maxAgeMs: input.maxAgeMs,
+      maxChainDepth,
+    });
+    if (!dropCheck.allow) {
+      return {
+        allow: false,
+        reason:
+          dropCheck.reason === "missing_closed_timestamp"
+            ? "missing_completed_timestamp"
+            : dropCheck.reason,
+      };
+    }
+  } else if (
+    !Number.isInteger(chainDepth) ||
+    chainDepth < 0 ||
+    !Number.isInteger(maxChainDepth) ||
+    maxChainDepth < 1 ||
+    chainDepth >= maxChainDepth
+  ) {
+    return { allow: false, reason: "chain_depth_exceeded" };
+  }
+
+  const hasSource = input.sourceConfig !== undefined;
+  const hasDesired = input.desiredConfig !== undefined;
+  if (hasSource !== hasDesired) {
+    return {
+      allow: false,
+      reason: "config_drifted",
+      detail: "Both sourceConfig and desiredConfig are required to verify config parity.",
     };
   }
-  if (input.instructions !== undefined) {
-    session.instructions = input.instructions;
+
+  if (input.sourceConfig && input.desiredConfig) {
+    const src = input.sourceConfig;
+    const dst = input.desiredConfig;
+
+    if (
+      normalizeOptionalString(src.personaId) !== normalizeOptionalString(dst.personaId) ||
+      normalizeOptionalString(src.personaRevision) !== normalizeOptionalString(dst.personaRevision)
+    ) {
+      return {
+        allow: false,
+        reason: "persona_changed",
+        detail: "Persona identity or revision differs from the stored source session.",
+      };
+    }
+
+    if (
+      normalizeOptionalString(src.instructionsRevision) !==
+        normalizeOptionalString(dst.instructionsRevision) ||
+      normalizeOptionalString(src.policyRevision) !== normalizeOptionalString(dst.policyRevision)
+    ) {
+      return {
+        allow: false,
+        reason: "policy_changed",
+        detail: "Instructions or policy revision differs from the stored source session.",
+      };
+    }
+
+    if (
+      normalizeOptionalString(src.trustTier) !== normalizeOptionalString(dst.trustTier) ||
+      normalizePermissionsFingerprint(src.permissions) !==
+        normalizePermissionsFingerprint(dst.permissions)
+    ) {
+      return {
+        allow: false,
+        reason: "permissions_changed",
+        detail: "Trust tier or permission scope differs from the stored source session.",
+      };
+    }
+
+    if (
+      normalizeOptionalString(src.model) !== normalizeOptionalString(dst.model) ||
+      normalizeOptionalString(src.voice) !== normalizeOptionalString(dst.voice) ||
+      normalizeOptionalString(src.speechEagerness) !== normalizeOptionalString(dst.speechEagerness)
+    ) {
+      return {
+        allow: false,
+        reason: "config_drifted",
+        detail: "Model, voice, or speech_eagerness differs from the stored source session.",
+      };
+    }
   }
-  if (input.speech_eagerness !== undefined) {
-    session.speech_eagerness = input.speech_eagerness;
+
+  return {
+    allow: true,
+    ageMs,
+    nextChainDepth: chainDepth + 1,
+  };
+}
+
+function isStringArray(value: unknown): value is readonly string[] {
+  return (
+    Array.isArray(value) &&
+    value.every((item) => typeof item === "string" && item.trim().length > 0)
+  );
+}
+
+function sanitizeForkClientConfig(client: unknown, endpoint: string): OpenAiLiveForkClientConfig {
+  if (!isRecord(client)) {
+    throw new LiveForkError("Live fork client override must be an object", {
+      code: "invalid_input",
+      fallbackReason: "unsupported",
+      retryable: false,
+      endpoint,
+    });
   }
-  if (input.store !== undefined) {
-    session.store = input.store;
+  const out: OpenAiLiveForkClientConfig = {};
+  if (client.data_channel !== undefined) {
+    if (!isRecord(client.data_channel)) {
+      throw new LiveForkError("Live fork client.data_channel override must be an object", {
+        code: "invalid_input",
+        fallbackReason: "unsupported",
+        retryable: false,
+        endpoint,
+      });
+    }
+    const dc: OpenAiLiveForkDataChannelConfig = {};
+    if (client.data_channel.allowed_client_events !== undefined) {
+      if (!isStringArray(client.data_channel.allowed_client_events)) {
+        throw new LiveForkError(
+          "Live fork client.data_channel.allowed_client_events must be an array of non-empty strings",
+          {
+            code: "invalid_input",
+            fallbackReason: "unsupported",
+            retryable: false,
+            endpoint,
+          },
+        );
+      }
+      dc.allowed_client_events = [...client.data_channel.allowed_client_events];
+    }
+    if (client.data_channel.allowed_server_events !== undefined) {
+      if (!isStringArray(client.data_channel.allowed_server_events)) {
+        throw new LiveForkError(
+          "Live fork client.data_channel.allowed_server_events must be an array of non-empty strings",
+          {
+            code: "invalid_input",
+            fallbackReason: "unsupported",
+            retryable: false,
+            endpoint,
+          },
+        );
+      }
+      dc.allowed_server_events = [...client.data_channel.allowed_server_events];
+    }
+    out.data_channel = dc;
   }
-  if (input.delegation !== undefined) {
-    session.delegation = input.delegation;
+  return out;
+}
+
+function buildForkRequestBody(
+  input: LiveForkRequestInput,
+  endpoint: string,
+): Record<string, unknown> {
+  const overrides = input.session;
+  if (overrides !== undefined && !isRecord(overrides)) {
+    throw new LiveForkError("Live fork session overrides must be an object", {
+      code: "invalid_input",
+      fallbackReason: "unsupported",
+      retryable: false,
+      endpoint,
+    });
   }
-  if (input.wake_policy !== undefined) {
-    session.wake_policy = input.wake_policy;
+
+  const store = overrides?.store !== undefined ? overrides.store : input.store;
+  const client = overrides?.client !== undefined ? overrides.client : input.client;
+  const delegation = overrides?.delegation !== undefined ? overrides.delegation : input.delegation;
+
+  // Strictly serialize ONLY official POST /v1/live/sessions/{id}/fork overrides:
+  // `store`, `client`, and `delegation`.
+  const session: Record<string, unknown> = {};
+  if (store !== undefined) {
+    if (typeof store !== "boolean") {
+      throw new LiveForkError("Live fork store override must be a boolean", {
+        code: "invalid_input",
+        fallbackReason: "unsupported",
+        retryable: false,
+        endpoint,
+      });
+    }
+    session.store = store;
   }
-  if (input.idle_timeout_s !== undefined) {
-    session.idle_timeout_s = input.idle_timeout_s;
+  if (client !== undefined) {
+    session.client = sanitizeForkClientConfig(client, endpoint);
+  }
+  if (delegation !== undefined) {
+    if (delegation !== null && !isRecord(delegation)) {
+      throw new LiveForkError("Live fork delegation override must be an object or null", {
+        code: "invalid_input",
+        fallbackReason: "unsupported",
+        retryable: false,
+        endpoint,
+      });
+    }
+    session.delegation = delegation;
   }
 
   const payload: Record<string, unknown> = {
@@ -536,14 +873,6 @@ export class OpenAiLiveForkClient {
         endpoint,
       });
     }
-    if (input.model !== undefined && !input.model.trim()) {
-      throw new LiveForkError("Live fork model override must not be empty", {
-        code: "invalid_input",
-        fallbackReason: "unsupported",
-        retryable: false,
-        endpoint,
-      });
-    }
     if (input.dcid !== undefined && (!Number.isSafeInteger(input.dcid) || input.dcid < 0)) {
       throw new LiveForkError("Live fork dcid must be a non-negative integer", {
         code: "invalid_input",
@@ -552,19 +881,8 @@ export class OpenAiLiveForkClient {
         endpoint,
       });
     }
-    if (
-      input.idle_timeout_s !== undefined &&
-      (!Number.isFinite(input.idle_timeout_s) || input.idle_timeout_s <= 0)
-    ) {
-      throw new LiveForkError("Live fork idle_timeout_s must be a positive number", {
-        code: "invalid_input",
-        fallbackReason: "unsupported",
-        retryable: false,
-        endpoint,
-      });
-    }
 
-    const body = JSON.stringify(buildForkRequestBody(input));
+    const body = JSON.stringify(buildForkRequestBody(input, endpoint));
     const response = await this.#performRequest(endpoint, {
       method: "POST",
       headers: this.#authHeaders(true),

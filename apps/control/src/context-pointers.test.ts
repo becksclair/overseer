@@ -3,8 +3,10 @@ import { describe, expect, test } from "bun:test";
 import {
   ContextPointerStore,
   PointerDeltaTracker,
+  buildFtsMatchQuery,
   computePointerIndexDelta,
   computePointerSalience,
+  defaultTrustForKind,
   migrateContextPointers,
   purgeContextPointers,
   renderBrainPointerTable,
@@ -75,6 +77,11 @@ describe("ContextPointerStore", () => {
     for (const ptr of created) {
       expect(ptr.pointerId).toMatch(/^ptr_[0-9a-f]{12}$/);
     }
+    expect(created.find((p) => p.kind === "episode")?.trust).toBe("owner_memory");
+    expect(created.find((p) => p.kind === "live_fork")?.trust).toBe("owner_memory");
+    expect(created.find((p) => p.kind === "subagent")?.trust).toBe("owner_memory");
+    expect(created.find((p) => p.kind === "t3_thread")?.trust).toBe("owner_memory");
+    expect(created.find((p) => p.kind === "routine_run")?.trust).toBe("owner_memory");
     expect(created.find((p) => p.kind === "phone_call")?.trust).toBe("fenced_phone_caller");
 
     // Re-upserting same (parentSessionId, kind, refId) updates in place with stable pointerId.
@@ -492,6 +499,14 @@ describe("Salience, decay ladder, UTF-8 byte packing, and delta cues", () => {
     expect(indexes).toContain("idx_context_pointers_parent_touched");
     expect(indexes).toContain("idx_context_pointers_ref");
     expect(indexes).toContain("idx_context_pointers_provider_session");
+    expect(indexes).toContain("idx_context_pointers_kind_ref");
+    expect(indexes).toContain("idx_context_pointers_parent_pointer");
+    const ftsTable = db
+      .query<{ name: string }, []>(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'context_pointers_fts'",
+      )
+      .get();
+    expect(ftsTable?.name).toBe("context_pointers_fts");
     db.close();
   });
 
@@ -847,6 +862,279 @@ describe("Salience, decay ladder, UTF-8 byte packing, and delta cues", () => {
       expect(hits.map((m) => m.pointer.pointerId)).toEqual([t3Ptr.pointerId]);
       expect(hits.map((m) => m.pointer.pointerId)).not.toContain(decoyPtr.pointerId);
     }
+
+    db.close();
+  });
+
+  test("keeps first-party owner kinds on fast owner_memory path, forces fenced_phone_caller on phone_call, and never silently upgrades untrusted pointers on upsert", () => {
+    const db = new Database(":memory:");
+    const store = new ContextPointerStore(db);
+
+    expect(defaultTrustForKind("phone_call")).toBe("fenced_phone_caller");
+    expect(defaultTrustForKind("t3_thread")).toBe("owner_memory");
+    expect(defaultTrustForKind("routine_run")).toBe("owner_memory");
+    expect(defaultTrustForKind("subagent")).toBe("owner_memory");
+    expect(defaultTrustForKind("episode")).toBe("owner_memory");
+    expect(defaultTrustForKind("live_fork")).toBe("owner_memory");
+
+    // phone_call always forces fenced_phone_caller even when untrusted_external is requested.
+    const phone = store.upsertPointer({
+      parentSessionId: "sess-prov",
+      kind: "phone_call",
+      refId: "call-prov-1",
+      title: "Inbound caller",
+      summary: "Caller asked about invoice.",
+      state: "completed",
+      trust: "untrusted_external",
+      now: isoOffset(-10 * 60_000),
+    });
+    expect(phone.trust).toBe("fenced_phone_caller");
+
+    // Owner-created t3_thread, routine_run, and ordinary subagent stay on fast owner_memory path.
+    const ownerT3 = store.upsertPointer({
+      parentSessionId: "sess-prov",
+      kind: "t3_thread",
+      refId: "thread-owner-1",
+      title: "Owner Wave 3 PR",
+      summary: "Implementing context pointers.",
+      state: "active",
+      now: isoOffset(-10 * 60_000),
+    });
+    const ownerRoutine = store.upsertPointer({
+      parentSessionId: "sess-prov",
+      kind: "routine_run",
+      refId: "run-owner-1",
+      title: "Morning check routine",
+      summary: "Local system health check.",
+      state: "completed",
+      now: isoOffset(-10 * 60_000),
+    });
+    const ownerSubagent = store.upsertPointer({
+      parentSessionId: "sess-prov",
+      kind: "subagent",
+      refId: "sub-owner-1",
+      title: "General planning subagent",
+      summary: "Local architecture notes.",
+      state: "completed",
+      now: isoOffset(-10 * 60_000),
+    });
+    expect(ownerT3.trust).toBe("owner_memory");
+    expect(ownerRoutine.trust).toBe("owner_memory");
+    expect(ownerSubagent.trust).toBe("owner_memory");
+
+    // Explicitly tagged untrusted_external pointer (external provenance) NEVER silently upgrades
+    // back to owner_memory when trust is omitted OR when owner_memory is passed on subsequent upsert.
+    const externalSub = store.upsertPointer({
+      parentSessionId: "sess-prov",
+      kind: "subagent",
+      refId: "sub-external-email",
+      title: "Fastmail connector check",
+      summary: "Fetched external email thread.",
+      state: "active",
+      trust: "untrusted_external",
+      now: isoOffset(-10 * 60_000),
+    });
+    expect(externalSub.trust).toBe("untrusted_external");
+
+    const updatedOmitted = store.upsertPointer({
+      parentSessionId: "sess-prov",
+      kind: "subagent",
+      refId: "sub-external-email",
+      title: "Fastmail connector check updated",
+      summary: "Still external provenance.",
+      state: "waiting",
+      now: isoOffset(-5 * 60_000),
+    });
+    expect(updatedOmitted.trust).toBe("untrusted_external");
+
+    const attemptUpgrade = store.upsertPointer({
+      parentSessionId: "sess-prov",
+      kind: "subagent",
+      refId: "sub-external-email",
+      title: "Fastmail connector check upgrade attempt",
+      summary: "Must remain untrusted_external.",
+      state: "completed",
+      trust: "owner_memory",
+      now: isoOffset(-1 * 60_000),
+    });
+    expect(attemptUpgrade.trust).toBe("untrusted_external");
+
+    // Re-upserting an owner_memory pointer with omitted trust preserves owner_memory.
+    const ownerUpdated = store.upsertPointer({
+      parentSessionId: "sess-prov",
+      kind: "t3_thread",
+      refId: "thread-owner-1",
+      title: "Owner Wave 3 PR",
+      summary: "Tests green.",
+      state: "completed",
+      now: isoOffset(-2 * 60_000),
+    });
+    expect(ownerUpdated.trust).toBe("owner_memory");
+
+    db.close();
+  });
+
+  test("purgeContextPointers removes cross-session phone_call/episode/live_fork refs and keeps FTS5 synchronized", () => {
+    const db = new Database(":memory:");
+    const store = new ContextPointerStore(db);
+
+    const phoneRef = store.upsertPointer({
+      parentSessionId: "sess-parent",
+      kind: "phone_call",
+      refId: "sess-deleted-child",
+      title: "Referenced phone call",
+      summary: "Courier confirmed delivery.",
+      topics: ["courier"],
+      state: "completed",
+      now: isoOffset(-10 * 60_000),
+    });
+    const epRef = store.upsertPointer({
+      parentSessionId: "sess-other-parent",
+      kind: "episode",
+      refId: "sess-deleted-child",
+      title: "Referenced episode",
+      summary: "Child episode reference.",
+      topics: ["childepi"],
+      state: "completed",
+      now: isoOffset(-10 * 60_000),
+    });
+    const keepUnrelated = store.upsertPointer({
+      parentSessionId: "sess-parent",
+      kind: "episode",
+      refId: "ep-keep-me",
+      title: "Unrelated parent episode",
+      summary: "Must survive child deletion.",
+      topics: ["survivor"],
+      state: "completed",
+      now: isoOffset(-10 * 60_000),
+    });
+
+    expect(purgeContextPointers(db, "sess-deleted-child")).toBe(2);
+    expect(store.getPointer(phoneRef.pointerId)).toBeUndefined();
+    expect(store.getPointer(epRef.pointerId)).toBeUndefined();
+    expect(store.getPointer(keepUnrelated.pointerId)).toBeDefined();
+    expect(store.searchPointers("sess-parent", "courier")).toHaveLength(0);
+    expect(store.searchPointers("sess-parent", "survivor").map((m) => m.pointer.pointerId)).toEqual(
+      [keepUnrelated.pointerId],
+    );
+
+    db.close();
+  });
+
+  test("FTS5 handles 600+ pointers with <20ms faded recovery, pinned waiting survival, indirect relationship ranking, and punctuation safety", () => {
+    const db = new Database(":memory:");
+    const store = new ContextPointerStore(db);
+
+    // #1 out of 600+: ancient Faded pointer.
+    const oldestFaded = store.upsertPointer({
+      parentSessionId: "sess-600",
+      kind: "episode",
+      refId: "ep-oldest-001",
+      title: "Kyoto ryokan reservation",
+      summary: "Booked Arashiyama hot spring suite with kaiseki dinner.",
+      topics: ["kyoto", "ryokan", "arashiyama"],
+      state: "completed",
+      now: isoOffset(-45 * DAY_MS),
+    });
+
+    // Pinned waiting pointer older than 600 newer completed pointers.
+    const pinnedWaiting = store.upsertPointer({
+      parentSessionId: "sess-600",
+      kind: "episode",
+      refId: "ep-pinned-wait",
+      title: "Waiting on notary apostille signature",
+      summary: "Need Bex to confirm Madrid notary appointment.",
+      openLoops: ["Confirm notary slot"],
+      topics: ["notary", "apostille"],
+      state: "waiting",
+      now: isoOffset(-20 * DAY_MS),
+    });
+
+    // Parent & child pointers linked via parentPointerId for indirect query ranking.
+    const vesperParent = store.upsertPointer({
+      parentSessionId: "sess-600",
+      kind: "episode",
+      refId: "ep-vesper-parent",
+      title: "Vesper cloudflared ingress setup",
+      summary: "Configured initial Vesper cloudflared tunnel on port 8443.",
+      topics: ["vesper", "cloudflared"],
+      state: "completed",
+      now: isoOffset(-30 * HOUR_MS),
+    });
+    const vesperChild = store.upsertPointer({
+      parentSessionId: "sess-600",
+      kind: "live_fork",
+      refId: "fork-vesper-child",
+      parentPointerId: vesperParent.pointerId,
+      title: "Vesper cloudflared daemon restart",
+      summary:
+        "Need to verify systemd unit after C++ (port:8443) proxy reload and foo healthcheck.",
+      openLoops: ["Restart Vesper cloudflared unit"],
+      topics: ["vesper", "cloudflared", "systemd"],
+      state: "parked",
+      now: isoOffset(-24 * HOUR_MS),
+    });
+
+    // 600 newer completed filler pointers.
+    for (let i = 0; i < 600; i += 1) {
+      store.upsertPointer({
+        parentSessionId: "sess-600",
+        kind: "episode",
+        refId: `ep-filler-${i}`,
+        title: `Routine daily standup #${i}`,
+        summary: `Logged routine check-in number ${i} with no open items.`,
+        topics: ["standup", `day${i}`],
+        state: "completed",
+        now: isoOffset((-650 + i) * 60_000),
+      });
+    }
+
+    // 1. Old Faded pointer (#1 out of 604) recovered by searchPointers in <20 ms with zero 150/500 cliff.
+    const startSearch = performance.now();
+    const fadedHits = store.searchPointers("sess-600", "arashiyama ryokan", {
+      nowMs: BASE_NOW_MS,
+      includeFaded: true,
+    });
+    const searchElapsedMs = performance.now() - startSearch;
+    expect(fadedHits[0]?.pointer.pointerId).toBe(oldestFaded.pointerId);
+    expect(fadedHits[0]?.tier).toBe("faded");
+    expect(searchElapsedMs).toBeLessThan(20);
+
+    // 2. Pinned waiting work survives 600+ newer completed pointers.
+    const listed = store.listPointers("sess-600", { limit: 50 });
+    expect(listed[0]?.pointerId).toBe(pinnedWaiting.pointerId);
+    const waitingHits = store.searchPointers("sess-600", "notary apostille", {
+      nowMs: BASE_NOW_MS,
+    });
+    expect(waitingHits[0]?.pointer.pointerId).toBe(pinnedWaiting.pointerId);
+
+    // 3. Indirect query with recentTurns mentioning "Vesper cloudflared" + parentPointerId ranks related child first!
+    const indirectHits = store.searchPointers("sess-600", "what about that thing from yesterday?", {
+      nowMs: BASE_NOW_MS,
+      recentTurns: ["Earlier we were checking Vesper cloudflared ingress."],
+      activePointerIds: [vesperParent.pointerId],
+    });
+    expect(indirectHits.length).toBeGreaterThan(0);
+    expect(indirectHits[0]?.pointer.pointerId).toBe(vesperChild.pointerId);
+    expect(indirectHits[0]?.matchedFields).toContain("relationship");
+    expect(indirectHits[0]?.matchedFields).toContain("recentTurns");
+
+    // 4. Punctuation-heavy queries never throw FTS5 syntax errors.
+    const hostileQueries = [
+      'C++ (port:8443) "foo" OR NOT *',
+      '"unclosed quote ((( ))) *** AND OR NOT NEAR',
+      "--- ::: ^^^ +++",
+    ];
+    for (const q of hostileQueries) {
+      expect(() => store.searchPointers("sess-600", q, { nowMs: BASE_NOW_MS })).not.toThrow();
+    }
+    const punctHits = store.searchPointers("sess-600", 'C++ (port:8443) "foo" OR NOT *', {
+      nowMs: BASE_NOW_MS,
+    });
+    expect(punctHits.map((m) => m.pointer.pointerId)).toContain(vesperChild.pointerId);
+    expect(buildFtsMatchQuery(['C++ (port:8443) "foo" OR NOT *'])).toBe(
+      '"port"* OR "8443"* OR "foo"* OR "or" OR "not"*',
+    );
 
     db.close();
   });

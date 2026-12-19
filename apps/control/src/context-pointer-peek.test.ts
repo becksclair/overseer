@@ -1159,4 +1159,416 @@ describe("Speed 2: createContextPointerToolBinding (peek_context & search_pointe
       ledger.close();
     }
   });
+
+  test("enforces ingestionPolicy exclusion, tainted task exclusion, and never reconstructs null-capture brain_transcript_entries", async () => {
+    const ledger = new Ledger(":memory:");
+    try {
+      const sessionId = "voice-privacy-guard";
+      const epoch = ledger.startSessionConnection(sessionId, "openai", "desktop");
+
+      const epStart = isoOffset(-2 * HOUR_MS);
+      const epEnd = isoOffset(-1 * HOUR_MS);
+
+      // 1. Eligible turn + excluded turn (`EXCLUDED_CANARY`).
+      ledger.appendEvent(sessionId, epoch, {
+        eventId: "ev-priv-ok",
+        source: "desktop",
+        ingestionPolicy: "eligible",
+        createdAt: isoOffset(-110 * 60_000),
+        type: "UserTurnFinal",
+        payload: { turnId: "t-ok", text: "Schedule dentist appointment for Tuesday." },
+      });
+      ledger.appendEvent(sessionId, epoch, {
+        eventId: "ev-priv-excl",
+        source: "desktop",
+        ingestionPolicy: "exclude",
+        createdAt: isoOffset(-105 * 60_000),
+        type: "UserTurnFinal",
+        payload: { turnId: "t-excl", text: "EXCLUDED_CANARY private medical detail" },
+      });
+
+      // 2. Tainted task: TaskAccepted is excluded, TaskCompleted is eligible -> ENTIRE task excluded!
+      ledger.appendEvent(sessionId, epoch, {
+        eventId: "ev-task-tainted-accept",
+        taskId: "task-tainted-1",
+        source: "operator",
+        ingestionPolicy: "exclude",
+        createdAt: isoOffset(-100 * 60_000),
+        type: "TaskAccepted",
+        payload: { title: "TAINTED_TASK_TITLE secret password lookup" },
+      });
+      ledger.appendEvent(sessionId, epoch, {
+        eventId: "ev-task-tainted-done",
+        taskId: "task-tainted-1",
+        source: "operator",
+        ingestionPolicy: "eligible",
+        createdAt: isoOffset(-95 * 60_000),
+        type: "TaskCompleted",
+        payload: { summary: "TAINTED_TASK_SUMMARY_MUST_NOT_LEAK" },
+      });
+
+      // Clean eligible task for control.
+      ledger.appendEvent(sessionId, epoch, {
+        eventId: "ev-task-clean-done",
+        taskId: "task-clean-1",
+        source: "operator",
+        ingestionPolicy: "eligible",
+        createdAt: isoOffset(-90 * 60_000),
+        type: "TaskCompleted",
+        payload: { summary: "CLEAN_TASK_SUMMARY confirmed dentist slot." },
+      });
+
+      const epPtr = ledger.contextPointers.upsertPointer({
+        parentSessionId: sessionId,
+        kind: "episode",
+        refId: "ep-privacy-1",
+        title: "Dentist planning",
+        summary: "Booked dentist appointment.",
+        state: "completed",
+        createdAt: epStart,
+        completedAt: epEnd,
+        now: epEnd,
+      });
+
+      const resolvers = createSqliteContextPointerResolvers({ database: ledger.database });
+      const slice = await resolvers.readEpisode!(epPtr, { maxChars: 2400 });
+      expect(slice?.turns?.map((t) => t.text)).toEqual([
+        "Schedule dentist appointment for Tuesday.",
+      ]);
+      expect(JSON.stringify(slice)).not.toContain("EXCLUDED_CANARY");
+      expect(JSON.stringify(slice)).not.toContain("TAINTED_TASK_TITLE");
+      expect(JSON.stringify(slice)).not.toContain("TAINTED_TASK_SUMMARY_MUST_NOT_LEAK");
+      expect(JSON.stringify(slice)).toContain("CLEAN_TASK_SUMMARY");
+
+      const binding = createContextPointerToolBinding({
+        store: ledger.contextPointers,
+        currentSessionId: sessionId,
+        trustTier: "owner",
+        now: () => BASE_NOW_MS,
+        resolvers,
+      });
+      const peekRes = (await binding.invoke(
+        PEEK_CONTEXT_TOOL_NAME,
+        { pointerId: epPtr.pointerId },
+        { toolCallId: "tc-privacy-1" },
+      )) as PeekContextOwnerResult;
+      expect(peekRes.kind).toBe("ok");
+      expect(peekRes.excerpt).toContain("Schedule dentist appointment");
+      expect(peekRes.excerpt).not.toContain("EXCLUDED_CANARY");
+      expect(peekRes.excerpt).not.toContain("TAINTED_TASK_SUMMARY_MUST_NOT_LEAK");
+
+      // 3. Brain transcript fallback: null capture_role/capture_text rows MUST NEVER be reconstructed from raw payload!
+      const brainOnlySession = "voice-brain-fallback-priv";
+      ledger.startSessionConnection(brainOnlySession, "openai", "desktop");
+      ledger.brainTranscripts.transcripts.commit(`${brainOnlySession}/1`, {
+        kind: "message",
+        payload: JSON.stringify({
+          message: { role: "user", content: "BRAIN_EXCLUDED_PAYLOAD_SECRET_DO_NOT_RECONSTRUCT" },
+        }),
+      });
+      ledger.brainTranscripts.transcripts.commit(`${brainOnlySession}/1`, {
+        kind: "message",
+        payload: JSON.stringify({
+          message: { role: "assistant", content: "Visible captured brain turn." },
+        }),
+        capture: { role: "assistant", text: "Visible captured brain turn." },
+      });
+      const brainPtr = ledger.contextPointers.upsertPointer({
+        parentSessionId: brainOnlySession,
+        kind: "episode",
+        refId: "ep-brain-only",
+        title: "Brain fallback episode",
+        summary: "Fallback test.",
+        state: "completed",
+        createdAt: isoOffset(-4 * HOUR_MS),
+        completedAt: isoOffset(4 * HOUR_MS),
+        now: isoOffset(-5 * 60_000),
+      });
+      const brainSlice = await resolvers.readEpisode!(brainPtr, { maxChars: 2400 });
+      expect(brainSlice?.turns?.map((t) => t.text)).toEqual(["Visible captured brain turn."]);
+      expect(JSON.stringify(brainSlice)).not.toContain(
+        "BRAIN_EXCLUDED_PAYLOAD_SECRET_DO_NOT_RECONSTRUCT",
+      );
+    } finally {
+      ledger.close();
+    }
+  });
+
+  test("filters unrelated events before row caps, supports full-episode focus retrieval across 60 turns, and isolates overlapping providerSessionId legs", async () => {
+    const ledger = new Ledger(":memory:");
+    try {
+      // 1. One eligible UserTurnFinal followed by 50 unrelated events still returns the turn.
+      const noisySession = "voice-noisy-events";
+      const noisyEpoch = ledger.startSessionConnection(noisySession, "openai", "desktop");
+      const noisyStart = isoOffset(-3 * HOUR_MS);
+      const noisyEnd = isoOffset(-2 * HOUR_MS);
+      ledger.appendEvent(noisySession, noisyEpoch, {
+        eventId: "ev-noisy-turn-1",
+        source: "desktop",
+        ingestionPolicy: "eligible",
+        createdAt: isoOffset(-175 * 60_000),
+        type: "UserTurnFinal",
+        payload: { turnId: "t-noisy-1", text: "SURVIVED_50_UNRELATED_EVENTS_FACT" },
+      });
+      for (let i = 0; i < 50; i += 1) {
+        ledger.appendEvent(noisySession, noisyEpoch, {
+          eventId: `ev-noisy-progress-${i}`,
+          taskId: "task-noisy",
+          source: "operator",
+          ingestionPolicy: "eligible",
+          createdAt: isoOffset((-170 + i) * 60_000),
+          type: "TaskProgress",
+          payload: { message: `Progress tick ${i}` },
+        });
+      }
+      const noisyPtr = ledger.contextPointers.upsertPointer({
+        parentSessionId: noisySession,
+        kind: "episode",
+        refId: "ep-noisy",
+        title: "Noisy episode",
+        summary: "Lots of progress events.",
+        state: "completed",
+        createdAt: noisyStart,
+        completedAt: noisyEnd,
+        now: noisyEnd,
+      });
+
+      const resolvers = createSqliteContextPointerResolvers({ database: ledger.database });
+      const noisySlice = await resolvers.readEpisode!(noisyPtr, { maxChars: 2400 });
+      expect(noisySlice?.turns?.map((t) => t.text)).toEqual(["SURVIVED_50_UNRELATED_EVENTS_FACT"]);
+
+      // 2. Focus retrieves a matching turn from the very beginning of a 60-turn episode.
+      const longSession = "voice-60-turns";
+      const longEpoch = ledger.startSessionConnection(longSession, "openai", "desktop");
+      const longStart = isoOffset(-4 * HOUR_MS);
+      const longEnd = isoOffset(-1 * HOUR_MS);
+      ledger.appendEvent(longSession, longEpoch, {
+        eventId: "ev-long-0",
+        source: "desktop",
+        ingestionPolicy: "eligible",
+        createdAt: isoOffset(-230 * 60_000),
+        type: "UserTurnFinal",
+        payload: {
+          turnId: "t-long-0",
+          text: "Early episode anchor: Reykjavik flight confirmation is KEF-9921.",
+        },
+      });
+      for (let i = 1; i < 60; i += 1) {
+        ledger.appendEvent(longSession, longEpoch, {
+          eventId: `ev-long-${i}`,
+          source: i % 2 === 0 ? "desktop" : "openai",
+          ingestionPolicy: "eligible",
+          createdAt: isoOffset((-229 + i * 2) * 60_000),
+          type: i % 2 === 0 ? "UserTurnFinal" : "AssistantTurnFinal",
+          payload: { turnId: `t-long-${i}`, text: `Routine discussion turn number ${i}.` },
+        });
+      }
+      const longPtr = ledger.contextPointers.upsertPointer({
+        parentSessionId: longSession,
+        kind: "episode",
+        refId: "ep-long-60",
+        title: "Long 60-turn call",
+        summary: "Covered travel and many other topics.",
+        state: "completed",
+        createdAt: longStart,
+        completedAt: longEnd,
+        now: longEnd,
+      });
+
+      // Without focus, tail cap returns newest turns; WITH focus, turn #0 is retrieved cleanly!
+      const focusedSlice = await resolvers.readEpisode!(longPtr, {
+        focus: "Reykjavik KEF-9921",
+        maxChars: 2400,
+      });
+      expect(focusedSlice?.turns?.length).toBeLessThanOrEqual(40);
+      expect(focusedSlice?.turns?.[0]?.text).toContain("KEF-9921");
+      expect(focusedSlice?.turns?.at(-1)?.text).toContain("turn number 59");
+
+      const longBinding = createContextPointerToolBinding({
+        store: ledger.contextPointers,
+        currentSessionId: longSession,
+        trustTier: "owner",
+        now: () => BASE_NOW_MS,
+        resolvers,
+      });
+      const focusedPeek = (await longBinding.invoke(
+        PEEK_CONTEXT_TOOL_NAME,
+        { pointerId: longPtr.pointerId, focus: "Reykjavik" },
+        { toolCallId: "tc-focus-60" },
+      )) as PeekContextOwnerResult;
+      expect(focusedPeek.kind).toBe("ok");
+      expect(focusedPeek.excerpt).toContain("KEF-9921");
+
+      // 3. Overlapping live_fork vs parent providerSessionId turns stay strictly isolated!
+      const forkSession = "voice-overlap-legs";
+      const forkEpoch = ledger.startSessionConnection(forkSession, "openai", "desktop");
+      const overlapStart = isoOffset(-1 * HOUR_MS);
+      const overlapEnd = isoOffset(-10 * 60_000);
+
+      ledger.appendEvent(forkSession, forkEpoch, {
+        eventId: "voice:live_parent:u1",
+        source: "desktop",
+        ingestionPolicy: "eligible",
+        createdAt: isoOffset(-40 * 60_000),
+        type: "UserTurnFinal",
+        payload: { turnId: "tp-1", text: "PARENT_LEG_ONLY_DISCUSSION" },
+      });
+      ledger.appendEvent(forkSession, forkEpoch, {
+        eventId: "voice:live_fork_a:u1",
+        source: "desktop",
+        ingestionPolicy: "eligible",
+        createdAt: isoOffset(-39 * 60_000),
+        type: "UserTurnFinal",
+        payload: { turnId: "tf-1", text: "FORK_A_LEG_ONLY_DISCUSSION" },
+      });
+      ledger.appendEvent(forkSession, forkEpoch, {
+        eventId: "voice:live_fork_excluded:u1",
+        source: "desktop",
+        ingestionPolicy: "exclude",
+        createdAt: isoOffset(-38 * 60_000),
+        type: "UserTurnFinal",
+        payload: { turnId: "tfe-1", text: "EXCLUDED_FORK_SECRET" },
+      });
+
+      const parentPtr = ledger.contextPointers.upsertPointer({
+        parentSessionId: forkSession,
+        kind: "episode",
+        refId: "ep-parent-leg",
+        providerSessionId: "live_parent",
+        title: "Parent voice leg",
+        summary: "Main leg.",
+        state: "completed",
+        createdAt: overlapStart,
+        completedAt: overlapEnd,
+        now: overlapEnd,
+      });
+      const forkPtr = ledger.contextPointers.upsertPointer({
+        parentSessionId: forkSession,
+        kind: "live_fork",
+        refId: "fork-leg-a",
+        providerSessionId: "live_fork_a",
+        parentPointerId: parentPtr.pointerId,
+        title: "Fork A leg",
+        summary: "Fork leg.",
+        state: "completed",
+        createdAt: overlapStart,
+        completedAt: overlapEnd,
+        now: overlapEnd,
+      });
+      const excludedForkPtr = ledger.contextPointers.upsertPointer({
+        parentSessionId: forkSession,
+        kind: "live_fork",
+        refId: "fork-leg-excluded",
+        providerSessionId: "live_fork_excluded",
+        title: "All-excluded fork leg",
+        summary: "Excluded leg.",
+        state: "completed",
+        createdAt: overlapStart,
+        completedAt: overlapEnd,
+        now: overlapEnd,
+      });
+
+      const parentSlice = await resolvers.readEpisode!(parentPtr, { maxChars: 2400 });
+      expect(parentSlice?.turns?.map((t) => t.text)).toEqual(["PARENT_LEG_ONLY_DISCUSSION"]);
+
+      const forkSlice = await resolvers.readEpisode!(forkPtr, { maxChars: 2400 });
+      expect(forkSlice?.turns?.map((t) => t.text)).toEqual(["FORK_A_LEG_ONLY_DISCUSSION"]);
+
+      // An all-excluded provider-scoped fork MUST return zero turns (never fall back and leak live_parent!).
+      const excludedForkSlice = await resolvers.readEpisode!(excludedForkPtr, { maxChars: 2400 });
+      expect(excludedForkSlice?.turns).toEqual([]);
+    } finally {
+      ledger.close();
+    }
+  });
+
+  test("fastPeekPointers recovers old Faded pointer #1 out of 600+ in <20ms, boosts indirect recentTurns + parentPointerId queries, and survives hostile punctuation", () => {
+    const db = new Database(":memory:");
+    const store = new ContextPointerStore(db);
+
+    const oldestFaded = store.upsertPointer({
+      parentSessionId: "sess-fast-600",
+      kind: "episode",
+      refId: "ep-fast-oldest",
+      title: "Zermatt Matterhorn chalet booking",
+      summary: "Confirmed Matterhorn ski chalet deposit in Zermatt.",
+      topics: ["zermatt", "matterhorn", "chalet"],
+      state: "completed",
+      now: isoOffset(-40 * DAY_MS),
+    });
+
+    const vesperParent = store.upsertPointer({
+      parentSessionId: "sess-fast-600",
+      kind: "episode",
+      refId: "ep-fast-vesper-parent",
+      title: "Vesper cloudflared ingress",
+      summary: "Set up Vesper cloudflared reverse proxy.",
+      topics: ["vesper", "cloudflared"],
+      state: "completed",
+      now: isoOffset(-28 * HOUR_MS),
+    });
+    const vesperChild = store.upsertPointer({
+      parentSessionId: "sess-fast-600",
+      kind: "live_fork",
+      refId: "fork-fast-vesper-child",
+      parentPointerId: vesperParent.pointerId,
+      title: "Vesper cloudflared restart follow-up",
+      summary: "Verify systemd service healthcheck on port 8443 after proxy update.",
+      openLoops: ["Restart Vesper cloudflared daemon"],
+      topics: ["vesper", "cloudflared", "systemd"],
+      state: "parked",
+      now: isoOffset(-20 * HOUR_MS),
+    });
+
+    for (let i = 0; i < 600; i += 1) {
+      store.upsertPointer({
+        parentSessionId: "sess-fast-600",
+        kind: "episode",
+        refId: `ep-fast-filler-${i}`,
+        title: `Quick status check #${i}`,
+        summary: `Routine update number ${i}.`,
+        topics: ["status", `item${i}`],
+        state: "completed",
+        now: isoOffset((-650 + i) * 60_000),
+      });
+    }
+
+    // 1. Old Faded pointer #1 out of 603 recovered by fastPeekPointers on strong keyword match in <20ms!
+    const strongKeyword = fastPeekPointers({
+      store,
+      parentSessionId: "sess-fast-600",
+      utterance: "Check our Zermatt Matterhorn chalet booking details",
+      nowMs: BASE_NOW_MS,
+    });
+    expect(strongKeyword.hits).toHaveLength(1);
+    expect(strongKeyword.hits[0]?.pointer.pointerId).toBe(oldestFaded.pointerId);
+    expect(strongKeyword.hits[0]?.previousTier).toBe("faded");
+    expect(strongKeyword.durationMs).toBeLessThan(20);
+
+    // 2. Indirect query with recentTurns + parentPointerId ranks the related child pointer first!
+    const indirect = fastPeekPointers({
+      store,
+      parentSessionId: "sess-fast-600",
+      utterance: "what about that thing from yesterday?",
+      recentTurns: ["We were checking the Vesper cloudflared setup earlier"],
+      activePointerIds: [vesperParent.pointerId],
+      nowMs: BASE_NOW_MS,
+    });
+    expect(indirect.hits.length).toBeGreaterThan(0);
+    expect(indirect.hits[0]?.pointer.pointerId).toBe(vesperChild.pointerId);
+    expect(indirect.hits[0]?.matchedFields).toContain("relationship");
+    expect(indirect.hits[0]?.matchedFields).toContain("recentTurns");
+
+    // 3. Punctuation-heavy utterance never throws an FTS5 error.
+    expect(() =>
+      fastPeekPointers({
+        store,
+        parentSessionId: "sess-fast-600",
+        utterance: 'C++ (port:8443) "foo" OR NOT *',
+        nowMs: BASE_NOW_MS,
+      }),
+    ).not.toThrow();
+
+    db.close();
+  });
 });

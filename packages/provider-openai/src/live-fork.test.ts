@@ -3,13 +3,17 @@ import {
   DEFAULT_DROP_RECOVERY_MAX_AGE_MS,
   DEFAULT_DROP_RECOVERY_MAX_CHAIN_DEPTH,
   LiveForkError,
+  OPENAI_LIVE_FORK_RETENTION_MS,
   OpenAiLiveForkClient,
   SESSION_ID_PATTERN,
   classifyLiveForkFailure,
   evaluateDropRecoveryFork,
+  evaluateForkEligibility,
   redactLiveForkResultForLog,
   shouldAllowDropRecoveryFork,
+  type ForkEligibilityInput,
   type LiveForkFallbackReason,
+  type LiveForkRequestInput,
 } from "./live-fork.ts";
 
 const SAMPLE_OFFER_SDP = [
@@ -33,7 +37,7 @@ const SAMPLE_ANSWER_SDP = [
 ].join("\r\n");
 
 describe("OpenAiLiveForkClient", () => {
-  test("forks a stored GPT-Live 1.2 session (nested probe-12 response shape) and sends all session overrides", async () => {
+  test("forks a stored GPT-Live 1.2 session and serializes ONLY official store/client/delegation overrides", async () => {
     const calls: Array<{ url: string; method?: string; headers: Headers; body: unknown }> = [];
     const client = new OpenAiLiveForkClient({
       apiKey: "sk-live-test-secret-123456",
@@ -71,14 +75,14 @@ describe("OpenAiLiveForkClient", () => {
       sourceProviderSessionId: "live_u1_Ewowhp3oMXCjqb1Rn78GuqbEn1BmyjDE",
       sdp: SAMPLE_OFFER_SDP,
       dcid: 4,
-      model: "gpt-live-1.2",
-      voice: "voice_custom_kate",
-      instructions: "Continue naturally from the forked call.",
-      speech_eagerness: "low",
       store: false,
-      delegation: { type: "client" },
-      wake_policy: { type: "speech", vad_threshold: 0.5 },
-      idle_timeout_s: 15,
+      client: {
+        data_channel: {
+          allowed_client_events: ["session.thinking.append"],
+          allowed_server_events: ["conversation.item.created"],
+        },
+      },
+      delegation: { type: "client", acknowledgement_delay_ms: 400 },
     });
 
     expect(calls).toHaveLength(1);
@@ -92,14 +96,14 @@ describe("OpenAiLiveForkClient", () => {
     expect(calls[0]!.body).toEqual({
       transport: { type: "webrtc", sdp: SAMPLE_OFFER_SDP, dcid: 4 },
       session: {
-        model: "gpt-live-1.2",
-        audio: { output: { voice: { id: "voice_custom_kate" } } },
-        instructions: "Continue naturally from the forked call.",
-        speech_eagerness: "low",
         store: false,
-        delegation: { type: "client" },
-        wake_policy: { type: "speech", vad_threshold: 0.5 },
-        idle_timeout_s: 15,
+        client: {
+          data_channel: {
+            allowed_client_events: ["session.thinking.append"],
+            allowed_server_events: ["conversation.item.created"],
+          },
+        },
+        delegation: { type: "client", acknowledgement_delay_ms: 400 },
       },
     });
 
@@ -125,6 +129,78 @@ describe("OpenAiLiveForkClient", () => {
     const redacted = redactLiveForkResultForLog(result);
     expect(redacted.answerSdpChars).toBe(SAMPLE_ANSWER_SDP.length);
     expect(JSON.stringify(redacted)).not.toContain("servericepassword987654");
+  });
+
+  test("never serializes unsupported override fields onto POST /v1/live/sessions/{id}/fork", async () => {
+    let capturedBody: Record<string, unknown> | undefined;
+    const client = new OpenAiLiveForkClient({
+      apiKey: "sk-live-test-strict-123456",
+      fetch: async (_input, init) => {
+        capturedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        return new Response(
+          JSON.stringify({
+            session: { id: "live_u2_strict123", model: "gpt-live-1.2", store: true },
+            transport: { type: "webrtc", sdp: SAMPLE_ANSWER_SDP },
+          }),
+          { status: 201, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+
+    const taintedInput = {
+      sourceProviderSessionId: "live_u1_source123",
+      sdp: SAMPLE_OFFER_SDP,
+      store: true,
+      // Unsupported fields injected dynamically must never be serialized:
+      model: "gpt-live-1.2",
+      voice: "voice_custom_kate",
+      instructions: "Should never be sent on fork",
+      speechEagerness: "low",
+      speech_eagerness: "low",
+      wakePolicy: { type: "speech" },
+      wake_policy: { type: "speech" },
+      idleTimeoutS: 30,
+      idle_timeout_s: 30,
+      includeInputAudio: true,
+      include_input_audio: true,
+      session: {
+        store: true,
+        delegation: { type: "client" },
+        model: "gpt-live-1.2",
+        audio: { output: { voice: "ash" } },
+        instructions: "Should never be sent on fork",
+        speech_eagerness: "high",
+        wake_policy: { type: "speech" },
+        idle_timeout_s: 20,
+        include_input_audio: false,
+      },
+    } as unknown as LiveForkRequestInput;
+
+    await client.forkSession(taintedInput);
+    expect(capturedBody).toEqual({
+      transport: { type: "webrtc", sdp: SAMPLE_OFFER_SDP },
+      session: {
+        store: true,
+        delegation: { type: "client" },
+      },
+    });
+    const sessionKeys = Object.keys((capturedBody?.session as Record<string, unknown>) ?? {});
+    for (const forbidden of [
+      "model",
+      "voice",
+      "audio",
+      "speechEagerness",
+      "speech_eagerness",
+      "instructions",
+      "wakePolicy",
+      "wake_policy",
+      "idleTimeoutS",
+      "idle_timeout_s",
+      "includeInputAudio",
+      "include_input_audio",
+    ]) {
+      expect(sessionKeys).not.toContain(forbidden);
+    }
   });
 
   test("parses flat 201 Created response payloads as well as nested session payloads", async () => {
@@ -490,5 +566,178 @@ describe("shouldAllowDropRecoveryFork & evaluateDropRecoveryFork", () => {
         }),
       ).toEqual({ allow: false, reason: "window_expired" });
     }
+  });
+});
+
+describe("evaluateForkEligibility", () => {
+  const nowMs = Date.parse("2026-12-19T18:00:00.000Z");
+
+  const baseConfig = {
+    personaId: "kate",
+    personaRevision: "rev-14",
+    model: "gpt-live-1.2",
+    voice: "voice_custom_kate",
+    speechEagerness: "medium" as const,
+    instructionsRevision: "inst-sha-abc",
+    policyRevision: "pol-v3",
+    trustTier: "owner",
+    permissions: ["memory:read", "tools:owner"],
+  };
+
+  const baseInput = (): ForkEligibilityInput => ({
+    sourceProviderSessionId: "live_u1_stored_ok",
+    storeEnabled: true,
+    zdrEnabled: false,
+    isExternalPhone: false,
+    sourceStatus: "completed",
+    completedAtMs: nowMs - 10 * 60_000,
+    nowMs,
+    chainDepth: 0,
+    sourceConfig: { ...baseConfig },
+    desiredConfig: { ...baseConfig, permissions: ["tools:owner", "memory:read"] },
+  });
+
+  test("allows fork when identity, config, policy, permissions, storage, finalized state, and retention all match", () => {
+    const decision = evaluateForkEligibility(baseInput());
+    expect(decision).toEqual({
+      allow: true,
+      ageMs: 10 * 60_000,
+      nextChainDepth: 1,
+    });
+
+    // Still eligible up to 30-day OpenAI retention window when no shorter drop-recovery window is requested.
+    const day29 = evaluateForkEligibility({
+      ...baseInput(),
+      completedAtMs: nowMs - (OPENAI_LIVE_FORK_RETENTION_MS - 60_000),
+    });
+    expect(day29.allow).toBe(true);
+  });
+
+  test("rejects persona, policy, permissions, and model/voice/pacing drift", () => {
+    const personaIdDrift = evaluateForkEligibility({
+      ...baseInput(),
+      desiredConfig: { ...baseConfig, personaId: "other-persona" },
+    });
+    expect(personaIdDrift.allow).toBe(false);
+    if (!personaIdDrift.allow) expect(personaIdDrift.reason).toBe("persona_changed");
+
+    const personaRevDrift = evaluateForkEligibility({
+      ...baseInput(),
+      desiredConfig: { ...baseConfig, personaRevision: "rev-15" },
+    });
+    expect(personaRevDrift.allow).toBe(false);
+    if (!personaRevDrift.allow) expect(personaRevDrift.reason).toBe("persona_changed");
+
+    const instructionsDrift = evaluateForkEligibility({
+      ...baseInput(),
+      desiredConfig: { ...baseConfig, instructionsRevision: "inst-sha-xyz" },
+    });
+    expect(instructionsDrift.allow).toBe(false);
+    if (!instructionsDrift.allow) expect(instructionsDrift.reason).toBe("policy_changed");
+
+    const policyDrift = evaluateForkEligibility({
+      ...baseInput(),
+      desiredConfig: { ...baseConfig, policyRevision: "pol-v4" },
+    });
+    expect(policyDrift.allow).toBe(false);
+    if (!policyDrift.allow) expect(policyDrift.reason).toBe("policy_changed");
+
+    const permissionsDrift = evaluateForkEligibility({
+      ...baseInput(),
+      desiredConfig: { ...baseConfig, permissions: ["memory:read"] },
+    });
+    expect(permissionsDrift.allow).toBe(false);
+    if (!permissionsDrift.allow) expect(permissionsDrift.reason).toBe("permissions_changed");
+
+    const modelDrift = evaluateForkEligibility({
+      ...baseInput(),
+      desiredConfig: { ...baseConfig, model: "gpt-live-1.3" },
+    });
+    expect(modelDrift.allow).toBe(false);
+    if (!modelDrift.allow) expect(modelDrift.reason).toBe("config_drifted");
+
+    const voiceDrift = evaluateForkEligibility({
+      ...baseInput(),
+      desiredConfig: { ...baseConfig, voice: "ash" },
+    });
+    expect(voiceDrift.allow).toBe(false);
+    if (!voiceDrift.allow) expect(voiceDrift.reason).toBe("config_drifted");
+
+    const pacingDrift = evaluateForkEligibility({
+      ...baseInput(),
+      desiredConfig: { ...baseConfig, speechEagerness: "low" },
+    });
+    expect(pacingDrift.allow).toBe(false);
+    if (!pacingDrift.allow) expect(pacingDrift.reason).toBe("config_drifted");
+  });
+
+  test("rejects ZDR, store_disabled, external_phone without opt-in, unfinalized, expired retention, drop window, and chain depth", () => {
+    expect(evaluateForkEligibility({ ...baseInput(), zdrEnabled: true })).toEqual({
+      allow: false,
+      reason: "zdr_ineligible",
+    });
+
+    expect(evaluateForkEligibility({ ...baseInput(), storeEnabled: false })).toEqual({
+      allow: false,
+      reason: "store_disabled",
+    });
+
+    expect(evaluateForkEligibility({ ...baseInput(), isExternalPhone: true })).toEqual({
+      allow: false,
+      reason: "external_phone_disallowed",
+    });
+
+    // External phone succeeds ONLY when explicitly opted in.
+    expect(
+      evaluateForkEligibility({
+        ...baseInput(),
+        isExternalPhone: true,
+        allowExternalPhone: true,
+        sourceConfig: { ...baseConfig, trustTier: "external_phone" },
+        desiredConfig: { ...baseConfig, trustTier: "external_phone" },
+      }).allow,
+    ).toBe(true);
+
+    expect(evaluateForkEligibility({ ...baseInput(), sourceStatus: "active" })).toEqual({
+      allow: false,
+      reason: "unfinalized",
+    });
+
+    expect(evaluateForkEligibility({ ...baseInput(), completedAtMs: null })).toEqual({
+      allow: false,
+      reason: "missing_completed_timestamp",
+    });
+
+    expect(
+      evaluateForkEligibility({
+        ...baseInput(),
+        completedAtMs: nowMs - (OPENAI_LIVE_FORK_RETENTION_MS + 1_000),
+      }),
+    ).toEqual({
+      allow: false,
+      reason: "expired_retention",
+    });
+
+    // Optional shorter drop-recovery window rejects older sessions even within 30d retention.
+    expect(
+      evaluateForkEligibility({
+        ...baseInput(),
+        completedAtMs: nowMs - (DEFAULT_DROP_RECOVERY_MAX_AGE_MS + 60_000),
+        maxAgeMs: DEFAULT_DROP_RECOVERY_MAX_AGE_MS,
+      }),
+    ).toEqual({
+      allow: false,
+      reason: "window_expired",
+    });
+
+    expect(
+      evaluateForkEligibility({
+        ...baseInput(),
+        chainDepth: DEFAULT_DROP_RECOVERY_MAX_CHAIN_DEPTH,
+      }),
+    ).toEqual({
+      allow: false,
+      reason: "chain_depth_exceeded",
+    });
   });
 });
