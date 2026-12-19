@@ -134,6 +134,33 @@ describe("createMobileOwnerIdentityMatcher", () => {
     await matcher.dispose();
   });
 
+  test("a failed profile read skips the group hint and retries on the next frame", async () => {
+    let attempts = 0;
+    const sent: NativeIdentityHintPost[] = [];
+    const matcher = createMobileOwnerIdentityMatcher({
+      loadOwnerProfile: async () => {
+        if (++attempts === 1) throw new Error("Profile unavailable");
+        return makeOwnerEmbedding([1, 0, 0, 0]);
+      },
+      createEmbedder: () => makeFakeSfaceEmbedder({ 200: [1, 0, 0, 0] }).embedder,
+      sendIdentityHint: async ({ hint }) => {
+        sent.push(hint);
+        return { accepted: true };
+      },
+    });
+    const group = {
+      cameraId: "cam",
+      faceCount: 2,
+      boxes: [LEFT_BOX, RIGHT_BOX],
+      cropsRgb112: [encodeSolidCrop112(10, 0, 0), encodeSolidCrop112(200, 0, 0)],
+    };
+    expect(await matcher.handleEvent({ ...group, atMs: 0 })).toBeNull();
+    expect(sent).toHaveLength(0);
+    expect((await matcher.handleEvent({ ...group, atMs: 500 }))?.ownerFaceIndex).toBe(1);
+    expect(sent).toHaveLength(1);
+    await matcher.dispose();
+  });
+
   test("retries undelivered hints and stops using a cleared enrollment during a call", async () => {
     let now = 0;
     let enrolled = true;

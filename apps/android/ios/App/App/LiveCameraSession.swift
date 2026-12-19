@@ -1394,7 +1394,10 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
   /// Profile reads and coarse hint posts are each single-flight and bound to this camera leg.
   private func performIdentityRequest(_ endpoint: IdentityEndpoint, body: Data? = nil) async -> Data? {
     let task: Task<Data?, Never>? = stateLock.withLock {
-      guard !closed, !terminalCallbackSent, identityTasks[endpoint] == nil else { return nil }
+      guard !closed, !terminalCallbackSent else { return nil }
+      if let pending = identityTasks[endpoint] {
+        return endpoint == .profile ? pending : nil
+      }
       let created = Task<Data?, Never> { [device, sessionId, connectionEpoch, cameraId] in
         do {
           let encodedSession = try DeviceAPI.component(sessionId)
@@ -1424,8 +1427,8 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
     guard let task else { return nil }
     let data = await task.value
     return stateLock.withLock {
-      guard !closed, !terminalCallbackSent, identityTasks[endpoint] == task else { return nil }
-      identityTasks[endpoint] = nil
+      guard !closed, !terminalCallbackSent else { return nil }
+      if identityTasks[endpoint] == task { identityTasks[endpoint] = nil }
       return data
     }
   }

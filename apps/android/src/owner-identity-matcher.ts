@@ -166,7 +166,7 @@ export function createMobileOwnerIdentityMatcher(
     lastSentAtMs = Number.NEGATIVE_INFINITY;
   };
 
-  const ensureOwnerProfile = async (token: number): Promise<OwnerEmbedding | null> => {
+  const ensureOwnerProfile = async (token: number): Promise<OwnerEmbedding | null | undefined> => {
     if (disposed || token !== generation) return null;
     if (now() < profileExpiresAt) return cachedProfile;
     cachedProfile = null;
@@ -179,7 +179,7 @@ export function createMobileOwnerIdentityMatcher(
       profileExpiresAt = now() + IDENTITY_HINT_COOLDOWN_MS;
       return cachedProfile;
     } catch {
-      return null;
+      return undefined;
     }
   };
 
@@ -313,7 +313,7 @@ export function createMobileOwnerIdentityMatcher(
         );
         if (hasEncodedCrops) {
           const profile = await ensureOwnerProfile(token);
-          if (disposed || token !== generation) return null;
+          if (disposed || token !== generation || profile === undefined) return null;
 
           if (profile) {
             const activeEmbedder = await ensureEmbedder(token);
