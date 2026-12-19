@@ -85,7 +85,7 @@ public class SecureCredentialPlugin extends Plugin {
     private static final Set<String> COMMAND_TYPES = Set.of(
         "ClientAck", "TaskSteer", "TaskCancel", "ApprovalRespond", "DraftRespond", "DraftEdit", "QuestionRespond",
         "SessionRelease", "SessionReset", "HistoryDeleteSession", "HistoryDeleteAll",
-        "analysis-mode.set", "analysis-mode.select",
+        "analysis-mode.set", "analysis-mode.select", "phone_inbox.request",
         "btw.ask", "btw.cancel",
         "client.delivery.read", "client.delivery.ack", "client.late_outcome.retrieve", "client.command.lookup",
         "gemini.transport.started", "gemini.transport.ended", "gemini.tool.call"
