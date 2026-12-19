@@ -679,14 +679,49 @@ test("createMobileOwnerIdentitySync handles enrolled, unenrolled, revision chang
   expect(decodeOwnerModelBase64(undefined)).toBeNull();
 });
 
+test("missed opt-out pushes cannot extend biometric consent across a timeout or camera restart", async () => {
+  let now = 0;
+  let failure: Error | undefined;
+  let profile = makeOwnerProfile(0);
+  const sync = createMobileOwnerIdentitySync({
+    now: () => now,
+    native: {
+      async getCameraOwnerProfile() {
+        if (failure) throw failure;
+        return { status: 200, enrolled: true, profile, revision: "current" };
+      },
+    },
+  });
+  expect(await sync.loadOwnerProfile()).toEqual(profile);
+  now += 31_000;
+  failure = new Error("network timeout");
+  expect(await sync.loadOwnerProfile()).toBeNull();
+  now += 600_000;
+  expect(await sync.loadOwnerProfile()).toBeNull();
+  failure = undefined;
+  now += 31_000;
+  profile = makeOwnerProfile(1);
+  expect(await sync.loadOwnerProfile()).toEqual(profile);
+  sync.invalidateProfile();
+  failure = Object.assign(new Error("unavailable"), { code: "HTTP_503" });
+  expect(await sync.loadOwnerProfile()).toBeNull();
+  failure = undefined;
+  now += 31_000;
+  profile = makeOwnerProfile(2);
+  expect(await sync.loadOwnerProfile()).toEqual(profile);
+});
+
 test("mobile owner identity matcher + sync stays idle on 0-1 faces and matches 2+ faces with stripped crops", async () => {
   let profileCalls = 0;
   let modelCalls = 0;
   const ownerProfile = makeOwnerProfile(0);
+  let now = 10_000;
   const sync = createMobileOwnerIdentitySync({
+    now: () => now,
     native: {
       async getCameraOwnerProfile() {
         profileCalls += 1;
+        if (profileCalls === 2) throw new Error("timeout");
         return {
           status: 200,
           enrolled: true,
@@ -709,6 +744,7 @@ test("mobile owner identity matcher + sync stays idle on 0-1 faces and matches 2
 
   const sentHints: Array<{ cameraId: string; hint: Record<string, unknown> }> = [];
   const matcher = createMobileOwnerIdentityMatcher({
+    profileFreshnessMs: 0,
     loadOwnerProfile: () => sync.loadOwnerProfile(),
     loadEmbedderModel: () => sync.loadEmbedderModel(),
     createEmbedder: async () => ({
@@ -726,7 +762,7 @@ test("mobile owner identity matcher + sync stays idle on 0-1 faces and matches 2
       sentHints.push({ cameraId, hint: hint as unknown as Record<string, unknown> });
       return { accepted: true };
     },
-    now: () => 10_000,
+    now: () => now,
   });
 
   // Strict 0-1 face idle invariant: zero profile load, zero model load, zero posts.
@@ -739,7 +775,7 @@ test("mobile owner identity matcher + sync stays idle on 0-1 faces and matches 2
   // 2+ faces triggers lazy profile + model load, matches face 1 as owner, and strips cropsRgb112/boxes.
   const strangerCrop = new Uint8Array(FACE_CROP_RGB_BYTES).fill(200);
   const ownerCrop = new Uint8Array(FACE_CROP_RGB_BYTES).fill(10);
-  const emitted = await matcher.handleEvent({
+  const frame = {
     cameraId: "cam-1",
     faceCount: 2,
     boxes: [
@@ -751,7 +787,8 @@ test("mobile owner identity matcher + sync stays idle on 0-1 faces and matches 2
       Buffer.from(ownerCrop).toString("base64"),
     ],
     atMs: 500,
-  });
+  };
+  const emitted = await matcher.handleEvent(frame);
   expect(profileCalls).toBe(1);
   expect(modelCalls).toBe(1);
   expect(emitted).toEqual({
@@ -764,6 +801,13 @@ test("mobile owner identity matcher + sync stays idle on 0-1 faces and matches 2
   expect(sentHints[0]!.hint).not.toHaveProperty("cropsRgb112");
   expect(sentHints[0]!.hint).not.toHaveProperty("boxes");
 
+  now += 29_000;
+  await matcher.handleEvent({ ...frame, atMs: now });
+  expect(profileCalls).toBe(1);
+  now += 2_000;
+  expect(await matcher.handleEvent({ ...frame, atMs: now })).toEqual({ faceCount: 2, atMs: now });
+  now += 31_000;
+  expect((await matcher.handleEvent({ ...frame, atMs: now }))?.ownerFaceIndex).toBe(1);
   await matcher.dispose();
 });
 

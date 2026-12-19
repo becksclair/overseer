@@ -207,8 +207,7 @@ export function createMobileOwnerIdentitySync(options: {
 
   const invalidateProfile = () => {
     profileGeneration += 1;
-    profileFetched = false;
-    profileFetchedAtMs = Number.NEGATIVE_INFINITY;
+    clearCachedProfile();
     pendingProfile = undefined;
     options.onInvalidated?.("profile_stale");
   };
@@ -268,15 +267,16 @@ export function createMobileOwnerIdentitySync(options: {
       } catch (error) {
         if (generation !== cacheGeneration || myProfileGeneration !== profileGeneration)
           return null;
-        if (isUnimplementedPluginError(error)) {
-          profileUnsupported = true;
-          return null;
+        // A missed opt-out notification must not extend the last grant offline.
+        if (isUnimplementedPluginError(error)) profileUnsupported = true;
+        if (isUnauthorizedHttpError(error)) invalidateUnauthorized();
+        else {
+          clearCachedProfile();
+          // Cache only the anonymous outcome, not a stale grant, during an outage.
+          profileFetched = true;
+          profileFetchedAtMs = now();
         }
-        if (isUnauthorizedHttpError(error)) {
-          invalidateUnauthorized();
-          return null;
-        }
-        return cachedProfile;
+        return null;
       } finally {
         if (pendingProfile === request) {
           pendingProfile = undefined;
