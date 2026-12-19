@@ -3,7 +3,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { parseEnv } from "node:util";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { timingSafeEqual } from "node:crypto";
+import { controlAdmin } from "./control-auth.ts";
 import { personaLanguage } from "@overseer/personas";
 import {
   DEFAULT_VOICE_LOCALE,
@@ -161,13 +161,6 @@ function codingJobStateToGraphStatus(state: string): WorkGraphCodingThreadStatus
     default:
       return "completed";
   }
-}
-
-function bearerMatches(request: Request, expected: string): boolean {
-  const supplied = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "") ?? "";
-  const actualBytes = Buffer.from(supplied);
-  const expectedBytes = Buffer.from(expected);
-  return actualBytes.length === expectedBytes.length && timingSafeEqual(actualBytes, expectedBytes);
 }
 
 /** Applies `~/.overseer/daemon.env` under any variable the environment already sets. */
@@ -1660,11 +1653,8 @@ async function startDaemon(
       ? fcmPhoneLineWakePush(process.env.OVERSEER_FCM_PROJECT_ID)
       : undefined,
     authenticate: (request): boolean | AuthPrincipal => {
-      if (bearerMatches(request, token)) {
-        if (localDesktop && request.headers.get("X-Overseer-Desktop-Instance") === desktopInstance)
-          return { kind: "admin", ownedDesktop: true };
-        return { kind: "admin" };
-      }
+      const admin = controlAdmin(request, token, localDesktop ? desktopInstance : undefined);
+      if (admin) return admin;
       const supplied = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "") ?? "";
       const device = ledger.authenticateAndroidDevice(supplied);
       return device ? { kind: "device", deviceId: device.deviceId } : false;

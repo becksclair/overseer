@@ -101,6 +101,7 @@ import {
   readBoundedResponseText,
   resolveDesktopControlRoute,
 } from "./control-routing.ts";
+import { recordedTopicIpc } from "./recorded-topic-ipc.ts";
 import {
   connectionPreferenceView,
   nextConnectionPreference,
@@ -287,6 +288,7 @@ const bubbleByWindow = new Map<number, VoiceBubbleController>();
 const snapshotUiByWindow = new Map<
   number,
   {
+    fromDesktopPage(event: IpcMainInvokeEvent): boolean;
     reset(): void;
     generation(): number;
     nextCapture(): number;
@@ -1086,6 +1088,7 @@ function createWindow() {
   };
   const nextCapture = () => ++snapshotCaptureSequence;
   snapshotUiByWindow.set(ownerWebContentsId, {
+    fromDesktopPage,
     reset: resetWindowSnapshotUi,
     generation: () => snapshotGeneration,
     nextCapture,
@@ -2526,14 +2529,17 @@ ipcMain.handle("history-catalog-page", (_event, options) => {
     return { available: false, reason: error instanceof Error ? error.message : "invalid options" };
   }
 });
-ipcMain.handle("history-catalog-status", () => controlHttpRequest("/v1/sessions/status?topics=1"));
-ipcMain.handle("history-recorded-topics", (_event, sessionId) => {
-  if (typeof sessionId !== "string" || !sessionId)
-    return { available: false, reason: "invalid session id" };
-  return controlHttpRequest(
-    "/v1/openai/recorded-topics?sessionId=" + encodeURIComponent(sessionId),
-  );
-});
+const topicIpc = recordedTopicIpc(
+  (event: IpcMainInvokeEvent) => ({
+    trustedPage: snapshotUiByWindow.get(event.sender.id)?.fromDesktopPage(event) === true,
+    instance: ownsDaemon ? daemon?.desktopInstance : undefined,
+    ownedRoute,
+    route: ownsDaemon && ownedRoute ? controlRoute() : undefined,
+  }),
+  controlHttpRequest,
+);
+ipcMain.handle("history-catalog-status", topicIpc.status);
+ipcMain.handle("history-recorded-topics", topicIpc.list);
 ipcMain.handle("history-catalog-item", (_event, sessionId) => {
   if (typeof sessionId !== "string" || !sessionId)
     return { available: false, reason: "invalid session id" };
@@ -2697,6 +2703,7 @@ ipcMain.handle("openai-create-call", async (event, sdp, dcid, options) => {
     response = await fetch(controlHttpUrl(), {
       method: "POST",
       headers: {
+        ...topicIpc.offerHeaders(event, swapBody.forkPointerId),
         Authorization: `Bearer ${token}`,
         "Content-Type": "application/json",
       },
