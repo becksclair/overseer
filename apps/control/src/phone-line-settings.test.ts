@@ -1,10 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Ledger, SCHEMA_VERSION } from "./ledger.ts";
 import { sanitize } from "./diagnostic-sanitize.ts";
 import { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
+import { migratePhoneLineSettings, readPhoneLineSettings } from "./phone-line-settings.ts";
 import { createControlService } from "./service.ts";
 
 const closers: Array<() => Promise<void> | void> = [];
@@ -108,6 +110,7 @@ describe("phone line settings migration and storage", () => {
       paCalendarName: "PA Calendar",
       paCalendarId: null,
       answerRingDelay: 2,
+      audioBackend: "auto",
     });
 
     const columns = upgraded.database
@@ -166,8 +169,65 @@ describe("phone line settings HTTP routes", () => {
       paCalendarName: "PA Calendar",
       paCalendarId: null,
       answerRingDelay: 2,
+      audioBackend: "auto",
       hasOwnerPassphrase: false,
     });
+  });
+
+  test("persists audioBackend updates and migrates legacy phone_line_settings tables", async () => {
+    const { get, put } = makeService();
+    const updated = await put(
+      updateBody({
+        expectedRevision: 1,
+        audioBackend: "native",
+      }),
+    );
+    expect(updated.status).toBe(200);
+    expect(await updated.json()).toMatchObject({ revision: 2, audioBackend: "native" });
+
+    const switched = await put(
+      updateBody({
+        expectedRevision: 2,
+        audioBackend: "vocalis",
+      }),
+    );
+    expect(switched.status).toBe(200);
+    expect(await switched.json()).toMatchObject({ revision: 3, audioBackend: "vocalis" });
+    expect(await (await get()).json()).toMatchObject({ revision: 3, audioBackend: "vocalis" });
+
+    // Simulate an existing Vesper database created before audio_backend existed.
+    const dir = mkdtempSync(join(tmpdir(), "overseer-phone-line-legacy-col-"));
+    const legacyPath = join(dir, "ledger.sqlite");
+    const raw = new Database(legacyPath);
+    raw.exec(`
+      CREATE TABLE phone_line_settings (
+        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+        inbound_persona_id TEXT NOT NULL,
+        inbound_voice TEXT,
+        outbound_persona_id TEXT NOT NULL,
+        outbound_voice TEXT,
+        marta_surname TEXT NOT NULL,
+        kate_surname TEXT NOT NULL,
+        owner_phone_numbers_json TEXT NOT NULL CHECK (json_valid(owner_phone_numbers_json)),
+        owner_number_test_bypass INTEGER NOT NULL CHECK (owner_number_test_bypass IN (0, 1)),
+        pa_calendar_name TEXT NOT NULL,
+        pa_calendar_id TEXT,
+        answer_ring_delay INTEGER NOT NULL CHECK (answer_ring_delay BETWEEN 0 AND 10),
+        revision INTEGER NOT NULL CHECK (revision >= 1),
+        updated_at TEXT NOT NULL
+      ) STRICT;
+      INSERT INTO phone_line_settings VALUES (
+        1, 'marta-public', NULL, 'marta-public', NULL, 'Serrano', 'Vance',
+        '["+34669910242"]', 0, 'PA Calendar', NULL, 2, 4, '2026-12-19T00:00:00.000Z'
+      );
+    `);
+    migratePhoneLineSettings(raw);
+    expect(readPhoneLineSettings(raw)).toMatchObject({
+      revision: 4,
+      audioBackend: "auto",
+    });
+    raw.close();
+    rmSync(dir, { recursive: true, force: true });
   });
 
   test("PUT stores settings and encrypted passphrase without leaking plaintext", async () => {

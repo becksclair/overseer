@@ -24,6 +24,7 @@ type PhoneLineSettingsRow = {
   pa_calendar_name: string;
   pa_calendar_id: string | null;
   answer_ring_delay: number;
+  audio_backend: string;
   revision: number;
 };
 
@@ -42,10 +43,19 @@ export function migratePhoneLineSettings(database: Database): void {
       pa_calendar_name TEXT NOT NULL,
       pa_calendar_id TEXT,
       answer_ring_delay INTEGER NOT NULL CHECK (answer_ring_delay BETWEEN 0 AND 10),
+      audio_backend TEXT NOT NULL DEFAULT 'auto' CHECK (audio_backend IN ('auto', 'native', 'vocalis')),
       revision INTEGER NOT NULL CHECK (revision >= 1),
       updated_at TEXT NOT NULL
     ) STRICT;
   `);
+  const existingColumns = database
+    .query<{ name: string }, []>(`PRAGMA table_info(phone_line_settings)`)
+    .all();
+  if (!existingColumns.some((column) => column.name === "audio_backend")) {
+    database.exec(
+      `ALTER TABLE phone_line_settings ADD COLUMN audio_backend TEXT NOT NULL DEFAULT 'auto' CHECK (audio_backend IN ('auto', 'native', 'vocalis'))`,
+    );
+  }
   database
     .query(
       `INSERT OR IGNORE INTO phone_line_settings (
@@ -61,9 +71,10 @@ export function migratePhoneLineSettings(database: Database): void {
         pa_calendar_name,
         pa_calendar_id,
         answer_ring_delay,
+        audio_backend,
         revision,
         updated_at
-      ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
+      ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
     )
     .run(
       DEFAULT_PHONE_LINE_SETTINGS.inboundPersonaId,
@@ -77,6 +88,7 @@ export function migratePhoneLineSettings(database: Database): void {
       DEFAULT_PHONE_LINE_SETTINGS.paCalendarName,
       DEFAULT_PHONE_LINE_SETTINGS.paCalendarId,
       DEFAULT_PHONE_LINE_SETTINGS.answerRingDelay,
+      DEFAULT_PHONE_LINE_SETTINGS.audioBackend,
       new Date().toISOString(),
     );
 }
@@ -96,6 +108,7 @@ export function readPhoneLineSettings(database: Database): PhoneLineSettingsReco
         pa_calendar_name,
         pa_calendar_id,
         answer_ring_delay,
+        audio_backend,
         revision
       FROM phone_line_settings
       WHERE singleton = 1`,
@@ -115,6 +128,7 @@ export function readPhoneLineSettings(database: Database): PhoneLineSettingsReco
     paCalendarName: row.pa_calendar_name,
     paCalendarId: row.pa_calendar_id,
     answerRingDelay: row.answer_ring_delay,
+    audioBackend: row.audio_backend,
     hasOwnerPassphrase: false,
   });
   const { hasOwnerPassphrase: _ignored, ...record } = parsed;
@@ -152,6 +166,7 @@ export function writePhoneLineSettings(
            pa_calendar_name = ?,
            pa_calendar_id = ?,
            answer_ring_delay = ?,
+           audio_backend = ?,
            revision = revision + 1,
            updated_at = ?
        WHERE singleton = 1 AND revision = ?`,
@@ -168,6 +183,7 @@ export function writePhoneLineSettings(
       next.paCalendarName,
       next.paCalendarId,
       next.answerRingDelay,
+      next.audioBackend ?? DEFAULT_PHONE_LINE_SETTINGS.audioBackend,
       new Date().toISOString(),
       expectedRevision,
     );
@@ -178,6 +194,7 @@ export function writePhoneLineSettings(
   }
   return {
     ...next,
+    audioBackend: next.audioBackend ?? DEFAULT_PHONE_LINE_SETTINGS.audioBackend,
     ownerPhoneNumbers: dedupedNumbers,
     revision: expectedRevision + 1,
   };
@@ -207,6 +224,7 @@ export function restorePhoneLineSettings(
            pa_calendar_name = ?,
            pa_calendar_id = ?,
            answer_ring_delay = ?,
+           audio_backend = ?,
            revision = revision + 1,
            updated_at = ?
        WHERE singleton = 1 AND revision = ?`,
@@ -223,6 +241,7 @@ export function restorePhoneLineSettings(
       previous.paCalendarName,
       previous.paCalendarId,
       previous.answerRingDelay,
+      previous.audioBackend ?? DEFAULT_PHONE_LINE_SETTINGS.audioBackend,
       new Date().toISOString(),
       committedRevision,
     );

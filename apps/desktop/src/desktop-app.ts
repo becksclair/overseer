@@ -395,6 +395,7 @@ const phonePassphraseClearButton = element<HTMLButtonElement>("#settings-phone-p
 const phoneTestBypassInput = element<HTMLInputElement>("#settings-phone-test-bypass");
 const phonePaCalendarNameInput = element<HTMLInputElement>("#settings-phone-pa-calendar-name");
 const phoneRingDelayInput = element<HTMLInputElement>("#settings-phone-ring-delay");
+const phoneAudioBackendSelect = element<HTMLSelectElement>("#settings-phone-audio-backend");
 const phoneLineNote = element<HTMLElement>("#settings-phone-line-note");
 const phoneLineSaveButton = element<HTMLButtonElement>("#save-phone-line-settings");
 const learningStatus = element<HTMLUListElement>("#learning-status");
@@ -870,6 +871,10 @@ function readPhoneLineDraft(): PhoneLineDraft {
     paCalendarName: phonePaCalendarNameInput.value,
     paCalendarId: phoneLinePaCalendarId,
     answerRingDelay: Number.isNaN(parsedDelay) ? -1 : parsedDelay,
+    audioBackend:
+      phoneAudioBackendSelect.value === "native" || phoneAudioBackendSelect.value === "vocalis"
+        ? phoneAudioBackendSelect.value
+        : "auto",
     passphraseInput: phonePassphraseInput.value,
   };
 }
@@ -895,6 +900,7 @@ function setPhoneLineBusy(busy: boolean) {
     phoneTestBypassInput,
     phonePaCalendarNameInput,
     phoneRingDelayInput,
+    phoneAudioBackendSelect,
     phoneLineSaveButton,
   ]) {
     control.disabled = busy;
@@ -927,6 +933,8 @@ const phoneLineSettings = phoneLineSettingsForm({
     phoneTestBypassInput.checked = setting.ownerNumberTestBypass;
     phonePaCalendarNameInput.value = setting.paCalendarName;
     phoneRingDelayInput.value = String(setting.answerRingDelay);
+    phoneAudioBackendSelect.value = setting.audioBackend;
+    refreshEnhancedSelect(phoneAudioBackendSelect);
     phonePassphraseInput.placeholder = view.passphrasePlaceholder;
     phonePassphraseClearButton.hidden = !view.showClearPassphrase;
     setPhoneLineBusy(busy);

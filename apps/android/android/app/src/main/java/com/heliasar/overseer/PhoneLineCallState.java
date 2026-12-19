@@ -55,6 +55,7 @@ final class PhoneLineCallState {
         String audioRoute,
         boolean hasDialerRole,
         boolean usbHeadsetConnected,
+        PhoneLineNativeAudioCapability.Status nativeAudio,
         long connectTimeMillis,
         String disconnectCauseLabel,
         long sequence,
@@ -72,6 +73,9 @@ final class PhoneLineCallState {
             }
             obj.put("hasDialerRole", hasDialerRole);
             obj.put("usbHeadsetConnected", usbHeadsetConnected);
+            if (nativeAudio != null) {
+                obj.put("nativeAudio", nativeAudio.toProtocolJson());
+            }
             obj.put("sequence", sequence);
             obj.put("timestamp", Instant.ofEpochMilli(timestampMs).toString());
             return obj;
@@ -85,7 +89,8 @@ final class PhoneLineCallState {
                 + "|" + callerNumber
                 + "|" + audioRoute
                 + "|" + hasDialerRole
-                + "|" + usbHeadsetConnected;
+                + "|" + usbHeadsetConnected
+                + "|" + (nativeAudio != null ? nativeAudio.protocolContentKey() : "null");
         }
     }
 
@@ -159,6 +164,7 @@ final class PhoneLineCallState {
         private String audioRoute;
         private boolean hasDialerRole;
         private boolean usbHeadsetConnected;
+        private PhoneLineNativeAudioCapability.Status nativeAudio;
         private long connectTimeMillis;
         private String disconnectCauseLabel;
         private long sequence = 0L;
@@ -178,6 +184,7 @@ final class PhoneLineCallState {
                 audioRoute,
                 hasDialerRole,
                 usbHeadsetConnected,
+                nativeAudio,
                 connectTimeMillis,
                 disconnectCauseLabel,
                 sequence,
@@ -349,6 +356,23 @@ final class PhoneLineCallState {
             this.audioRoute = nextAudioRoute;
             this.usbHeadsetConnected = nextUsbHeadsetConnected;
             this.hasDialerRole = nextHasDialerRole;
+            this.sequence++;
+            this.timestampMs = nowMs;
+            return true;
+        }
+
+        /**
+         * Updates native cellular duplex audio metadata ONLY.
+         * Never transitions cellular call state, callId, direction, or callerNumber.
+         */
+        synchronized boolean updateNativeAudioMetadata(
+            PhoneLineNativeAudioCapability.Status nextNativeAudio,
+            long nowMs
+        ) {
+            String prevKey = this.nativeAudio != null ? this.nativeAudio.protocolContentKey() : "null";
+            String nextKey = nextNativeAudio != null ? nextNativeAudio.protocolContentKey() : "null";
+            if (prevKey.equals(nextKey)) return false;
+            this.nativeAudio = nextNativeAudio;
             this.sequence++;
             this.timestampMs = nowMs;
             return true;

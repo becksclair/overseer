@@ -20,6 +20,7 @@ import {
   type PhoneLineLiveEndpoint,
   type RuntimePhoneLineLiveDeps,
 } from "./phone-line-live-routes.ts";
+import { PhoneLineControlBridge } from "./phone-line-control.ts";
 import { createControlService } from "./service.ts";
 
 const ACTIVE_CALL_PATH = "/v1/phone-line/active-call";
@@ -1561,5 +1562,179 @@ describe("createRuntimePhoneLineLiveEndpoint", () => {
     expect(readSnapshot(runtimeHarness().endpoint).vocalis).toEqual({
       status: "disconnected",
     });
+  });
+
+  test("includes nativeAudio status and audioBackend in active-call snapshots", () => {
+    const endpoint = createRuntimePhoneLineLiveEndpoint({
+      getActiveRecord: () => record(),
+      getAuthState: () => "external_public",
+      getPersona: () => ({ id: "marta-public", displayName: "Marta" }),
+      getPhoneLineSettings: () => ({
+        martaSurname: "Serrano",
+        kateSurname: "Vance",
+        audioBackend: "auto",
+      }),
+      getNativeAudio: () => ({
+        mode: "shizuku",
+        available: true,
+        active: true,
+        txStrategy: "usage_media_incall_music",
+      }),
+      readSessionEvents: () => [],
+      deliverWhisper: () => true,
+      hangupCall: async () => ({ ok: true, ended: true }),
+    });
+
+    const snapshot = readSnapshot(endpoint);
+    expect(snapshot.nativeAudio).toEqual({
+      mode: "shizuku",
+      available: true,
+      active: true,
+      txStrategy: "usage_media_incall_music",
+    });
+    expect(snapshot.audioBackend).toBe("auto");
+    expect(snapshot.recordCalls).toBe(false);
+  });
+});
+
+describe("enrolled Android phone-line device phone_call sessions", () => {
+  test("allows pinned phone-line device to start/end phone_call with recordCalls:false and rejects other devices", async () => {
+    const bridge = new PhoneLineControlBridge({ authorizedDeviceId: "dev-redmi" });
+    const createdCalls: Array<{
+      sessionId: string;
+      sessionChannel?: string;
+      recordCalls?: boolean;
+      callerNumber?: string | null;
+      callDirection?: string;
+    }> = [];
+    const endedCalls: Array<{ sessionId: string; connectionEpoch: number }> = [];
+
+    const service = createControlService({
+      port: 0,
+      authenticate: (request) => {
+        const auth = request.headers.get("authorization");
+        if (auth === "Bearer redmi-cred") return { kind: "device", deviceId: "dev-redmi" };
+        if (auth === "Bearer other-cred") return { kind: "device", deviceId: "dev-other" };
+        return false;
+      },
+      phoneLineControl: bridge,
+      prepareSession: async () => ({
+        commit: async () => undefined,
+        rollback: async () => undefined,
+      }),
+      createOpenAiCall: async (req) => {
+        createdCalls.push({
+          sessionId: req.sessionId,
+          sessionChannel: req.sessionChannel,
+          recordCalls: req.recordCalls,
+          callerNumber: req.callerNumber,
+          callDirection: req.callDirection,
+        });
+        return { answerSdp: "v=0\r\ns=answer\r\n", outputGainDb: 5.5 };
+      },
+      endOpenAiCall: async (req) => {
+        endedCalls.push({
+          sessionId: req.sessionId,
+          connectionEpoch: req.connectionEpoch,
+        });
+        return { closed: true };
+      },
+    });
+    closers.push(async () => {
+      await service.close();
+      bridge.close();
+    });
+    const base = `http://127.0.0.1:${service.port}`;
+    const wsBase = `ws://127.0.0.1:${service.port}`;
+
+    const openControlStart = (credential: string, deviceId: string, sessionId: string) =>
+      new Promise<{ ok: boolean; epoch?: number; error?: string }>((resolve) => {
+        const ws = new WebSocket(`${wsBase}/v1/control`, {
+          headers: {
+            Authorization: `Bearer ${credential}`,
+            "X-Client-Id": `android:${deviceId}`,
+          },
+        } as unknown as string[]);
+        ws.addEventListener("open", () => {
+          ws.send(
+            JSON.stringify({
+              type: "start",
+              sessionId,
+              provider: "openai",
+              owner: "android",
+              sessionChannel: "phone_call",
+              callerNumber: "+34669910242",
+              callDirection: "inbound",
+            }),
+          );
+        });
+        ws.addEventListener("message", (event) => {
+          const msg = JSON.parse(String(event.data)) as Record<string, unknown>;
+          if (msg.type === "session") {
+            ws.close();
+            resolve({ ok: true, epoch: Number(msg.connectionEpoch) });
+          } else if (msg.type === "error") {
+            ws.close();
+            const nested =
+              typeof msg.error === "object" && msg.error !== null
+                ? (msg.error as { message?: unknown }).message
+                : undefined;
+            resolve({ ok: false, error: String(nested ?? msg.message ?? "") });
+          }
+        });
+      });
+
+    // Non-pinned device is rejected on /v1/control phone_call start.
+    const rejected = await openControlStart("other-cred", "dev-other", "phone-native-bad");
+    expect(rejected.ok).toBe(false);
+    expect(rejected.error).toContain("not authorized for phone-line sessions");
+
+    // Pinned phone-line device starts /v1/control session and signals /v1/openai/calls.
+    const started = await openControlStart("redmi-cred", "dev-redmi", "phone-native-ok");
+    expect(started.ok).toBe(true);
+    expect(started.epoch).toBe(1);
+
+    const callRes = await fetch(`${base}/v1/openai/calls`, {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer redmi-cred",
+        "X-Client-Id": "android:dev-redmi",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        sessionId: "phone-native-ok",
+        connectionEpoch: started.epoch,
+        sdp: "v=0\r\ns=offer\r\n",
+        sessionChannel: "phone_call",
+        callerNumber: "+34669910242",
+        callDirection: "inbound",
+        recordCalls: true, // Even if a client attempts true, server enforces false.
+      }),
+    });
+    expect(callRes.status).toBe(200);
+    expect(createdCalls).toEqual([
+      {
+        sessionId: "phone-native-ok",
+        sessionChannel: "phone_call",
+        recordCalls: false,
+        callerNumber: "+34669910242",
+        callDirection: "inbound",
+      },
+    ]);
+
+    const endRes = await fetch(`${base}/v1/openai/calls`, {
+      method: "DELETE",
+      headers: {
+        Authorization: "Bearer redmi-cred",
+        "X-Client-Id": "android:dev-redmi",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        sessionId: "phone-native-ok",
+        connectionEpoch: started.epoch,
+      }),
+    });
+    expect(endRes.status).toBe(200);
+    expect(endedCalls).toEqual([{ sessionId: "phone-native-ok", connectionEpoch: 1 }]);
   });
 });

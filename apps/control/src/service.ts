@@ -3694,6 +3694,19 @@ export function createControlService(options: ControlServiceOptions = {}) {
           }
           const toolContext = daemonToolContext(body.sessionId, undefined, authenticated);
           const sessionChannel = parseSessionChannel(body.sessionChannel);
+          if (sessionChannel === "phone_call" && authenticated.kind === "device") {
+            const authorizedPhoneLineDeviceId = phoneLineControl.authorizedDeviceId();
+            if (
+              authorizedPhoneLineDeviceId &&
+              authenticated.deviceId !== authorizedPhoneLineDeviceId
+            ) {
+              return errorResponse(
+                "forbidden",
+                "This Android device is not authorized for phone-line sessions",
+                403,
+              );
+            }
+          }
           const callerNumber = parseOptionalCallerNumber(body.callerNumber);
           const callDirection = parsePhoneCallDirection(body.callDirection);
           const outboundBrief = parseOptionalOutboundBrief(body.outboundBrief);
@@ -3868,6 +3881,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
             mark("start-frame-accepted");
             if (data.principal.kind === "device" && init.owner !== "android")
               throw new Error("Enrolled Android devices must use the Android owner");
+            if (init.sessionChannel === "phone_call" && data.principal.kind === "device") {
+              const authorizedPhoneLineDeviceId = phoneLineControl.authorizedDeviceId();
+              if (
+                authorizedPhoneLineDeviceId &&
+                data.principal.deviceId !== authorizedPhoneLineDeviceId
+              ) {
+                throw new Error("This Android device is not authorized for phone-line sessions");
+              }
+            }
             // Refuse another device's session before consulting its operator binding.
             if (init.mode === "resume" && options.prepareSession)
               ledger.assertSessionAuthorized(

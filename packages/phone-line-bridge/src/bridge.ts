@@ -381,6 +381,15 @@ export class PhoneLineBridge {
       return;
     }
 
+    // Native on-device duplex audio (Shizuku / Root priv-app) owns this cellular call: yield
+    // cleanly so Vocalis never opens a duplicate OpenAI session.
+    if (event.nativeAudio?.active === true) {
+      if (this.activeCall) {
+        await this.teardownActiveCall("yielded_to_native_audio");
+      }
+      return;
+    }
+
     // event.state === "active"
     if (this.activeCall) {
       // Already bridging this active cellular call.

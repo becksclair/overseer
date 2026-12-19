@@ -1251,6 +1251,80 @@ describe("PhoneLineBridge outputGainDb, session release, and shutdown health flu
     expect(Date.now() - startedAt).toBeLessThan(500);
     await gateway.stop();
   });
+
+  it("yields cleanly and never opens a duplicate OpenAI session when nativeAudio.active is true", async () => {
+    let allocatedCount = 0;
+    let createCallCount = 0;
+    let endCallCount = 0;
+
+    const fixture = await startBridge({
+      allocateSession: () => {
+        allocatedCount += 1;
+        return { ...SIGNALING_SESSION };
+      },
+      signaling: {
+        async createCall() {
+          createCallCount += 1;
+          return { answerSdp: ANSWER_SDP };
+        },
+        async endCall() {
+          endCallCount += 1;
+          return { closed: true };
+        },
+      },
+    });
+
+    // 1. Active call already owned by native Shizuku audio -> Vocalis yields without signaling.
+    await fixture.bridge.handleCellularCallState({
+      state: "active",
+      callId: "native-call-1",
+      callerNumber: "+34669910242",
+      direction: "inbound",
+      nativeAudio: {
+        mode: "shizuku",
+        available: true,
+        active: true,
+        txStrategy: "usage_media_incall_music",
+      },
+    });
+    expect(allocatedCount).toBe(0);
+    expect(createCallCount).toBe(0);
+    expect(fixture.bridge.currentCall).toBeNull();
+
+    // 2. Call starts on Vocalis (nativeAudio.active: false), then native takes over -> tears down Vocalis cleanly.
+    await fixture.bridge.handleCellularCallState({
+      state: "active",
+      callId: "vocalis-call-1",
+      callerNumber: "+34669910242",
+      direction: "inbound",
+      nativeAudio: {
+        mode: "shizuku",
+        available: true,
+        active: false,
+      },
+    });
+    expect(allocatedCount).toBe(1);
+    expect(createCallCount).toBe(1);
+    expect(fixture.bridge.currentCall?.callId).toBe("vocalis-call-1");
+
+    await fixture.bridge.handleCellularCallState({
+      state: "active",
+      callId: "vocalis-call-1",
+      callerNumber: "+34669910242",
+      direction: "inbound",
+      nativeAudio: {
+        mode: "priv_app",
+        available: true,
+        active: true,
+        txStrategy: "usage_call_assistant",
+      },
+    });
+    expect(endCallCount).toBe(1);
+    expect(fixture.ended.map((entry) => entry.reason)).toEqual(["yielded_to_native_audio"]);
+    expect(fixture.bridge.currentCall).toBeNull();
+
+    await fixture.bridge.stop();
+  });
 });
 
 describe("parseBridgeCliEnv", () => {

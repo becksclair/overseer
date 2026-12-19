@@ -103,11 +103,21 @@ export type CellularCallState = z.infer<typeof cellularCallStateSchema>;
 export const cellularCallDirectionSchema = z.enum(["inbound", "outbound"]);
 export type CellularCallDirection = z.infer<typeof cellularCallDirectionSchema>;
 
+export const cellularNativeAudioStatusSchema = z.object({
+  mode: z.enum(["priv_app", "shizuku", "unavailable"]),
+  available: z.boolean(),
+  active: z.boolean(),
+  reason: z.string().trim().max(240).nullable().optional(),
+  txStrategy: z.enum(["usage_media_incall_music", "usage_call_assistant"]).nullable().optional(),
+});
+export type CellularNativeAudioStatus = z.infer<typeof cellularNativeAudioStatusSchema>;
+
 export const cellularCallStateEventSchema = z.object({
   state: cellularCallStateSchema,
   callId: z.string().trim().min(1).max(128).optional(),
   callerNumber: z.string().trim().min(1).max(64).nullable().optional(),
   direction: cellularCallDirectionSchema.optional(),
+  nativeAudio: cellularNativeAudioStatusSchema.nullable().optional(),
   timestamp: z.string().optional(),
 });
 

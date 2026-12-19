@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { e164PhoneNumberSchema } from "./phone-line.ts";
+import { e164PhoneNumberSchema, phoneLineNativeAudioStatusSchema } from "./phone-line.ts";
 
 export const PHONE_LINE_CALL_STATES = ["idle", "ringing", "dialing", "active", "ended"] as const;
 export const PHONE_LINE_CALL_DIRECTIONS = ["inbound", "outbound"] as const;
@@ -67,6 +67,7 @@ export const phoneLineCallStateEventSchema = z
     audioRoute: phoneLineAudioRouteFieldSchema.optional(),
     hasDialerRole: z.boolean(),
     usbHeadsetConnected: z.boolean(),
+    nativeAudio: phoneLineNativeAudioStatusSchema.nullable().optional(),
     /** Optional monotonic per-device sequence number used to discard out-of-order uploads. */
     sequence: z.number().int().nonnegative().optional(),
     timestamp: z.iso.datetime({ offset: true }),

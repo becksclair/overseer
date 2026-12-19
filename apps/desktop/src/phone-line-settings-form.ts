@@ -1,10 +1,12 @@
 import {
+  DEFAULT_PHONE_LINE_SETTINGS,
   E164_PHONE_NUMBER_PATTERN,
   PHONE_LINE_MAX_OWNER_NUMBERS,
   phoneLinePassphraseInputSchema,
   phoneLineSettingsSchema,
   phoneLineSettingsUpdateSchema,
   type PersonaVoiceOption,
+  type PhoneLineAudioBackend,
   type PhoneLineSettings,
   type PhoneLineSettingsUpdate,
 } from "@overseer/protocol";
@@ -33,6 +35,7 @@ export type PhoneLineDraft = {
   paCalendarName: string;
   paCalendarId: string | null;
   answerRingDelay: number;
+  audioBackend?: PhoneLineAudioBackend;
   passphraseInput: string;
 };
 
@@ -150,6 +153,7 @@ export function buildPhoneLineUpdatePayload(
     paCalendarName: draft.paCalendarName,
     paCalendarId: draft.paCalendarId,
     answerRingDelay: draft.answerRingDelay,
+    audioBackend: draft.audioBackend ?? DEFAULT_PHONE_LINE_SETTINGS.audioBackend,
     ...(ownerPassphrase !== undefined ? { ownerPassphrase } : {}),
   });
 }

@@ -469,3 +469,49 @@ describe("phoneLineAutoAnswerDelayMs", () => {
     expect(phoneLineAutoAnswerDelayMs(Number.POSITIVE_INFINITY)).toBe(0);
   });
 });
+
+describe("phoneLineCallStateEventSchema nativeAudio", () => {
+  test("accepts optional nativeAudio status and rejects invalid modes or strategies", () => {
+    const parsed = phoneLineCallStateEventSchema.parse({
+      callId: "call-native-1",
+      state: "active",
+      direction: "inbound",
+      callerNumber: "+34669910242",
+      hasDialerRole: true,
+      usbHeadsetConnected: false,
+      nativeAudio: {
+        mode: "shizuku",
+        available: true,
+        active: true,
+        reason: null,
+        txStrategy: "usage_media_incall_music",
+      },
+      sequence: 5,
+      timestamp: TIMESTAMP,
+    });
+    expect(parsed.nativeAudio).toEqual({
+      mode: "shizuku",
+      available: true,
+      active: true,
+      reason: null,
+      txStrategy: "usage_media_incall_music",
+    });
+
+    expect(
+      phoneLineCallStateEventSchema.safeParse({
+        callId: "call-native-1",
+        state: "active",
+        direction: "inbound",
+        callerNumber: "+34669910242",
+        hasDialerRole: true,
+        usbHeadsetConnected: false,
+        nativeAudio: {
+          mode: "invalid_mode",
+          available: true,
+          active: true,
+        },
+        timestamp: TIMESTAMP,
+      }).success,
+    ).toBe(false);
+  });
+});

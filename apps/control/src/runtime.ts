@@ -4892,6 +4892,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           }
         },
         getPhoneLineSettings: () => ledger.phoneLineSettings(),
+        getNativeAudio: () =>
+          (options.phoneLineControl ?? service?.phoneLineControl)?.currentCallState()
+            ?.nativeAudio ?? null,
         readSessionEvents: (sessionId) => {
           try {
             return ledger.replay(sessionId, 0).events;

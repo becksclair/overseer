@@ -54,8 +54,13 @@ mock.module("react-dom/client", () => ({
 }));
 
 // Imported after the mock is registered so `mountPhoneCallPanel` picks up the fake root.
-const { PhoneCallPanel, describePhoneCallStatus, describeVocalisHealth, mountPhoneCallPanel } =
-  await import("./phone-call-panel.tsx");
+const {
+  PhoneCallPanel,
+  describePhoneCallStatus,
+  describePhoneLineAudioTransport,
+  describeVocalisHealth,
+  mountPhoneCallPanel,
+} = await import("./phone-call-panel.tsx");
 
 afterAll(() => {
   mock.restore();
@@ -202,6 +207,70 @@ describe("describeVocalisHealth", () => {
       label: "Vocalis offline",
       healthy: false,
     });
+  });
+
+  test("prefers active native audio labels over Vocalis offline", () => {
+    expect(
+      describePhoneLineAudioTransport(
+        liveCall({
+          vocalis: { status: "disconnected" },
+          nativeAudio: {
+            mode: "shizuku",
+            available: true,
+            active: true,
+            txStrategy: "usage_media_incall_music",
+          },
+        }),
+      ),
+    ).toEqual({
+      label: "Native audio (Shizuku)",
+      healthy: true,
+    });
+
+    expect(
+      describePhoneLineAudioTransport(
+        liveCall({
+          vocalis: { status: "disconnected" },
+          nativeAudio: {
+            mode: "priv_app",
+            available: true,
+            active: true,
+            txStrategy: "usage_call_assistant",
+          },
+        }),
+      ),
+    ).toEqual({
+      label: "Native audio (Root)",
+      healthy: true,
+    });
+
+    const shizukuHtml = renderPanel(
+      liveCall({
+        vocalis: { status: "disconnected" },
+        nativeAudio: {
+          mode: "shizuku",
+          available: true,
+          active: true,
+          txStrategy: "usage_media_incall_music",
+        },
+      }),
+    );
+    expect(shizukuHtml).toContain("Native audio (Shizuku)");
+    expect(shizukuHtml).toContain('data-healthy="true"');
+    expect(shizukuHtml).not.toContain("Vocalis offline");
+
+    const rootHtml = renderPanel(
+      liveCall({
+        vocalis: { status: "disconnected" },
+        nativeAudio: {
+          mode: "priv_app",
+          available: true,
+          active: true,
+        },
+      }),
+    );
+    expect(rootHtml).toContain("Native audio (Root)");
+    expect(rootHtml).toContain('data-healthy="true"');
   });
 });
 

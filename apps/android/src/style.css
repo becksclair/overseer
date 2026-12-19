@@ -372,6 +372,42 @@ summary {
   flex: 0 0 auto;
   accent-color: var(--t3-primary);
 }
+.phone-audio-status {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  padding: 0.65rem 0.75rem;
+  border: 1px solid var(--t3-border);
+  border-radius: var(--radius-control);
+  background: var(--t3-card);
+  color: var(--t3-foreground);
+}
+.phone-audio-status[data-tone="ready"] {
+  border-color: color-mix(in srgb, var(--t3-audio-accent) 44%, var(--t3-border));
+  background: color-mix(in srgb, var(--t3-audio-accent) 11%, var(--t3-card));
+}
+.phone-audio-status[data-tone="action"] {
+  border-color: color-mix(in srgb, var(--t3-primary) 45%, var(--t3-border));
+  background: color-mix(in srgb, var(--t3-primary) 10%, var(--t3-card));
+}
+.phone-audio-status[data-tone="fallback"] {
+  border-color: var(--t3-danger-border);
+  background: color-mix(in srgb, var(--t3-danger) 55%, var(--t3-card));
+}
+.phone-audio-status__title {
+  font-size: 0.85rem;
+  color: var(--t3-foreground);
+}
+.phone-audio-status__detail {
+  margin: 0;
+  font-size: 0.78rem;
+  line-height: 1.4;
+  color: var(--t3-foreground-secondary);
+}
+.phone-audio-status__action {
+  align-self: flex-start;
+  margin-top: 0.15rem;
+}
 #phone-line-settings-result {
   display: block;
   min-height: 1.1rem;

@@ -11,11 +11,13 @@ import {
   vocalisHealthSummarySchema,
   type ActivePhoneCallSnapshot,
   type EventEnvelope,
+  type PhoneLineAudioBackend,
   type PhoneLineAuthState,
   type PhoneLineCallDirection,
   type PhoneLineCallPhase,
   type PhoneLineHangupResponse,
   type PhoneLineLiveWsResponseEvent,
+  type PhoneLineNativeAudioStatus,
   type PhoneLineTranscriptEntry,
   type PhoneLineWhisperResponse,
   type VocalisHealthSummary,
@@ -45,6 +47,10 @@ export type PhoneLineLiveEndpoint = {
 
 export function createIdleActivePhoneCallSnapshot(
   vocalis?: VocalisHealthSummary,
+  options: {
+    nativeAudio?: PhoneLineNativeAudioStatus | null;
+    audioBackend?: PhoneLineAudioBackend;
+  } = {},
 ): ActivePhoneCallSnapshot {
   return {
     active: false,
@@ -58,6 +64,8 @@ export function createIdleActivePhoneCallSnapshot(
     startedAt: null,
     transcript: [],
     vocalis: vocalis ?? { status: "disconnected" },
+    ...(options.nativeAudio !== undefined ? { nativeAudio: options.nativeAudio } : {}),
+    ...(options.audioBackend !== undefined ? { audioBackend: options.audioBackend } : {}),
     recordCalls: false,
   };
 }
@@ -500,7 +508,12 @@ export type RuntimePhoneLineLiveDeps = {
   getActiveRecord: () => ActivePhoneCallRuntimeRecord | undefined;
   getAuthState: (sessionId: string) => PhoneLineAuthState | undefined;
   getPersona: (sessionId: string) => { id: string; displayName: string } | undefined;
-  getPhoneLineSettings: () => { martaSurname: string; kateSurname: string };
+  getPhoneLineSettings: () => {
+    martaSurname: string;
+    kateSurname: string;
+    audioBackend?: PhoneLineAudioBackend;
+  };
+  getNativeAudio?: () => PhoneLineNativeAudioStatus | null | undefined;
   readSessionEvents: (sessionId: string) => readonly EventEnvelope[];
   deliverWhisper: (sessionId: string, instruction: string) => boolean | Promise<boolean>;
   hangupCall: (
@@ -527,12 +540,16 @@ export function createRuntimePhoneLineLiveEndpoint(
     },
 
     getActiveCall(): ActivePhoneCallSnapshot {
+      const settings = deps.getPhoneLineSettings();
+      const nativeAudio = deps.getNativeAudio?.();
       const active = deps.getActiveRecord();
       if (!active) {
-        return createIdleActivePhoneCallSnapshot(vocalisHealth);
+        return createIdleActivePhoneCallSnapshot(vocalisHealth, {
+          ...(nativeAudio !== undefined ? { nativeAudio } : {}),
+          ...(settings.audioBackend !== undefined ? { audioBackend: settings.audioBackend } : {}),
+        });
       }
       const persona = deps.getPersona(active.sessionId);
-      const settings = deps.getPhoneLineSettings();
       const events = deps.readSessionEvents(active.sessionId);
       return activePhoneCallSnapshotSchema.parse({
         active: active.phase !== "idle",
@@ -551,6 +568,8 @@ export function createRuntimePhoneLineLiveEndpoint(
         startedAt: active.startedAt,
         transcript: extractPhoneCallTranscript(events, active.whispers),
         vocalis: vocalisHealth,
+        ...(nativeAudio !== undefined ? { nativeAudio } : {}),
+        ...(settings.audioBackend !== undefined ? { audioBackend: settings.audioBackend } : {}),
         recordCalls: false,
       });
     },

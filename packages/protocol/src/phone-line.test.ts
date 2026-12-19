@@ -6,9 +6,11 @@ import {
   PHONE_LINE_MAX_OWNER_NUMBERS,
   PHONE_LINE_MIN_ANSWER_RING_DELAY,
   e164PhoneNumberSchema,
+  phoneLineNativeAudioStatusSchema,
   phoneLinePassphraseInputSchema,
   phoneLineSettingsSchema,
   phoneLineSettingsUpdateSchema,
+  activePhoneCallSnapshotSchema,
 } from "./phone-line.ts";
 
 const baseSnapshot = {
@@ -46,8 +48,64 @@ describe("phoneLineSettingsSchema", () => {
       paCalendarName: "PA Calendar",
       paCalendarId: null,
       answerRingDelay: 2,
+      audioBackend: "auto",
       hasOwnerPassphrase: false,
     });
+  });
+
+  test("validates audioBackend values and nativeAudio status schema", () => {
+    for (const backend of ["auto", "native", "vocalis"] as const) {
+      expect(
+        phoneLineSettingsSchema.parse({ ...baseSnapshot, audioBackend: backend }).audioBackend,
+      ).toBe(backend);
+      expect(
+        phoneLineSettingsUpdateSchema.parse({
+          ...baseUpdate,
+          audioBackend: backend,
+        }).audioBackend,
+      ).toBe(backend);
+    }
+    expect(
+      phoneLineSettingsSchema.safeParse({ ...baseSnapshot, audioBackend: "bluetooth" }).success,
+    ).toBe(false);
+    expect(
+      phoneLineNativeAudioStatusSchema.parse({
+        mode: "shizuku",
+        available: true,
+        active: true,
+        reason: null,
+        txStrategy: "usage_media_incall_music",
+      }),
+    ).toEqual({
+      mode: "shizuku",
+      available: true,
+      active: true,
+      reason: null,
+      txStrategy: "usage_media_incall_music",
+    });
+    expect(
+      activePhoneCallSnapshotSchema.parse({
+        active: true,
+        sessionId: "sess-native",
+        phase: "active",
+        callerNumber: "+34669910242",
+        callDirection: "inbound",
+        personaId: "marta-public",
+        personaDisplayName: "Marta Serrano",
+        authState: "external_public",
+        startedAt: "2026-12-19T10:00:00.000Z",
+        transcript: [],
+        vocalis: { status: "disconnected" },
+        nativeAudio: {
+          mode: "priv_app",
+          available: true,
+          active: true,
+          txStrategy: "usage_call_assistant",
+        },
+        audioBackend: "auto",
+        recordCalls: false,
+      }).nativeAudio?.mode,
+    ).toBe("priv_app");
   });
 
   test("accepts strict E.164 numbers and rejects malformed numbers", () => {

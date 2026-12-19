@@ -52,6 +52,21 @@ export function describePhoneCallStatus(snapshot: ActivePhoneCallSnapshot): {
   return { label: "Live Call", tone: "live" };
 }
 
+export function describePhoneLineAudioTransport(snapshot: ActivePhoneCallSnapshot): {
+  label: string;
+  healthy: boolean;
+} {
+  if (snapshot.nativeAudio?.active) {
+    if (snapshot.nativeAudio.mode === "priv_app") {
+      return { label: "Native audio (Root)", healthy: true };
+    }
+    if (snapshot.nativeAudio.mode === "shizuku") {
+      return { label: "Native audio (Shizuku)", healthy: true };
+    }
+  }
+  return describeVocalisHealth(snapshot.vocalis);
+}
+
 export function describeVocalisHealth(vocalis: ActivePhoneCallSnapshot["vocalis"]): {
   label: string;
   healthy: boolean;
@@ -108,7 +123,7 @@ export function PhoneCallPanel({
   }
 
   const status = describePhoneCallStatus(snapshot);
-  const vocalis = describeVocalisHealth(snapshot.vocalis);
+  const vocalis = describePhoneLineAudioTransport(snapshot);
   const personaLabel = snapshot.personaDisplayName ?? "Marta Serrano";
   const callerLabel = snapshot.callerNumber?.trim() || "Unknown caller";
   const directionLabel =

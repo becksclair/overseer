@@ -3718,6 +3718,10 @@ async function loadSettings() {
       void phoneLineController?.syncSettings(settings).catch(() => undefined);
       return settings;
     },
+    getNativeAudioStatus: () =>
+      phoneLineController ? phoneLineController.getNativeAudioStatus() : Promise.resolve(null),
+    requestShizukuPermission: () =>
+      phoneLineController ? phoneLineController.requestShizukuPermission() : Promise.resolve(null),
   });
   if (!thread.identity && voiceCall.phase === "idle")
     setActiveAssistantName(personaName(defaults.settings.persona_id));
