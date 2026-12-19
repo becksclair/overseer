@@ -7238,6 +7238,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         }
         if (session.provider === "openai") {
           const intent = androidCallIntents.get(session.sessionId);
+          const connection = openAiConnections.get(session.sessionId);
           if (!session.voiceCallId) androidCallIntents.delete(session.sessionId);
           else if (intent?.voiceCallId !== session.voiceCallId)
             androidCallIntents.set(session.sessionId, {
@@ -7251,6 +7252,20 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 : {}),
             });
           else {
+            if (
+              !intent.ended &&
+              connection?.state === "ready" &&
+              connection.voiceCallId === session.voiceCallId &&
+              connection.sessionChannel === "standard" &&
+              sessionTrustTier(session.sessionId) === "owner" &&
+              connection.toolContext?.connectionEpoch === intent.connectionEpoch
+            ) {
+              const resumed = {
+                ...connection.toolContext,
+                connectionEpoch: session.connectionEpoch,
+              };
+              if (service.ownsOpenAiCall(resumed)) connection.toolContext = resumed;
+            }
             // A lost final hangup acknowledgement may be retried across a same-call resume.
             intent.connectionEpoch = session.connectionEpoch;
             // A result can become durable while control is offline, before there is a delivery to replay.
@@ -7266,7 +7281,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   });
               }
           }
-          const connection = openAiConnections.get(session.sessionId);
           if (
             connection?.voiceCallId &&
             session.voiceCallId &&

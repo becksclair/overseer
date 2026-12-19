@@ -2010,7 +2010,10 @@ class BrainOperator implements OperatorContract {
         if (message.role === "toolResult" && !FROM_ADAPTER.has(message.content)) {
           // Pi's own results (an unknown tool, invalid arguments, an abort) can echo what the model
           // sent, unfenced. Pi sends this same object once this event settles.
-          Object.assign(message, toolText(TOOL_FAILED, true));
+          const reason = this.#agent.state.tools.length
+            ? TOOL_FAILED
+            : "No tools are available for this request. Do not retry tool calls.";
+          Object.assign(message, toolText(reason, true));
         }
         if (message.role === "assistant" && !syntheticFailure) {
           if (
