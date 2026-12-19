@@ -988,7 +988,20 @@ describe("desktop live video and screen share page wiring", () => {
     );
     expect(app).toContain("const videoSwap = await liveVideo.beginSwap();");
     expect(app).toContain("await videoSwap.commit(nextPeer, nextVideo);");
-    expect(app).toContain("await videoSwap.restore();");
+    // A failed enter can be a re-entry from a private readout. Never reconnect
+    // its microphone, playback or screen share after the replacement fails.
+    const swap = app.slice(
+      app.indexOf("const analysisSwapQueue ="),
+      app.indexOf("async function startMedia("),
+    );
+    const close = swap.indexOf("oldPeer?.close()");
+    expect(close).toBeGreaterThan(0);
+    expect(close).toBeLessThan(swap.indexOf("await window.overseer.createCall("));
+    expect(swap).not.toContain("restoreOutgoing");
+    expect(swap).not.toContain("videoSwap.restore()");
+    expect(swap).not.toContain("oldAudio.muted = false");
+    expect(swap).not.toMatch(/replaceTrack\((?!null\))/u);
+    expect(swap).toContain("handleDesktopPeerDisconnected()");
     expect(app).toContain("createLiveVideoStatsPublisher");
     expect(app).toContain("liveVideoStats.onStateChange(state)");
     expect(app).toContain("liveVideoStats.stop()");

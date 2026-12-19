@@ -3754,12 +3754,10 @@ export class OpenAiLiveGateway {
         (pendingPhrase &&
           (pendingPhrase.kind === "enter" ||
             (call.analysis && pendingPhrase.kind === "exit" && pendingPhrase.forget))) ||
-        (!call.analysis &&
-          (isAssistantAddressOnly(call.open.user.text, call.assistantName) ||
-            (call.exitSwapTakeaway && requestsAnalysisRecall(call.open.user.text))))
+        (!call.analysis && isAssistantAddressOnly(call.open.user.text, call.assistantName))
       ) {
         this.finishTurn(call, "user");
-        // The very delta which flushed a forget or recall command is still from
+        // The very delta which flushed a forget command is still from
         // the outgoing provider. It must never open an ordinary assistant turn.
         if (call.privateExit) return;
       }
@@ -3948,17 +3946,24 @@ export class OpenAiLiveGateway {
     const route = flush === undefined;
     const turn = call.open[role];
     if (!turn) return;
+    const recall =
+      role === "user" &&
+      !call.analysis &&
+      call.exitSwapTakeaway &&
+      requestsAnalysisRecall(turn.text);
+    // A backchannel or a native delegation does not end a still-open utterance.
+    // Let speech_stopped rearm the quiet period if the prefix is still a match.
+    if (route && recall && call.userSpeechStopped === false) {
+      clearTimeout(turn.timer);
+      turn.endsAt = undefined;
+      return;
+    }
     call.open[role] = undefined;
     if (role === "user") call.userSpeechStopped = undefined;
     clearTimeout(turn.timer);
     const text = turn.text.trim();
     if (!text) return;
-    if (
-      role === "user" &&
-      !call.analysis &&
-      call.exitSwapTakeaway &&
-      requestsAnalysisRecall(text)
-    ) {
+    if (recall) {
       call.ordinary?.discard();
       if (!route || call.privateExit) return;
       if (call.desktopSpeech) this.endDesktopSpeech(call, "cancel");
@@ -7205,6 +7210,18 @@ export class OpenAiLiveGateway {
       }
       this.clearPrivateExit(call);
       const already = call.analysis === true;
+      if (already && call.supportsAnalysisSwap) {
+        // The coordinator resets the epoch synchronously below. Never allow
+        // pending turns or late words on this peer to bind to its successor.
+        call.privateExit = "sealed";
+        const { user, assistant } = call.open;
+        clearTimeout(user?.timer);
+        clearTimeout(assistant?.timer);
+        call.open = {};
+        call.userSpeechStopped = undefined;
+        for (const id of [user?.delegationId, ...(user?.folded ?? [])])
+          if (id) this.tell(call, id, openAiPrompts(call.locale).folded, "conclude", true);
+      }
       // Flush pre-Analysis open turns BEFORE entering Analysis Mode so a normal assistant reply
       // started prior to entry commits cleanly to dialogue and enters the pre-Analysis snapshot.
       if (!already) {

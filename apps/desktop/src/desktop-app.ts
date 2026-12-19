@@ -4116,78 +4116,28 @@ const analysisSwapQueue = createAnalysisModeSwapQueue({
     const oldAnalyser = outputAnalyser;
     const oldNodes = remoteAudioNodes;
     const micTracks = microphone.getAudioTracks();
-    const detachedSenders: Array<{ sender: RTCRtpSender; track: MediaStreamTrack }> = [];
-
-    // Silence the outgoing session immediately and fence its close/message events while swapping.
-    swappingOutgoingEvents = oldEvents;
+    // Both an active Analysis peer and a private readout can be superseded by
+    // "enter". Direction is not proof that it is safe to restore microphone or
+    // playback. Retire the transport before offering, as on single-peer mobile.
     if (oldAudio) oldAudio.muted = true;
-    if (oldPeer) {
-      for (const sender of oldPeer.getSenders()) {
-        if (sender.track && sender.track.kind === "audio") {
-          detachedSenders.push({ sender, track: sender.track });
-          await sender.replaceTrack(null).catch(() => {});
-        }
-      }
-    }
+    peer = undefined;
+    eventChannel = undefined;
+    swappingOutgoingEvents = undefined;
+    oldPeer?.close();
+    oldEvents?.channel.close();
+    remoteAudio = undefined;
+    remoteAudioSource = undefined;
+    remoteAudioGateGain = undefined;
+    remoteAudioNodes = [];
+    outputAnalyser = undefined;
+    playbackIsAudible = undefined;
+    disposeRemoteAudio(oldAudio, oldSource, oldAnalyser, oldNodes);
+
     const videoSwap = await liveVideo.beginSwap();
-
-    const closeOutgoingPeer = () => {
-      if (peer === oldPeer) peer = undefined;
-      if (eventChannel === oldEvents) eventChannel = undefined;
-      if (swappingOutgoingEvents === oldEvents) swappingOutgoingEvents = undefined;
-      oldEvents?.channel.close();
-      oldPeer?.close();
-      if (remoteAudio === oldAudio) {
-        remoteAudio = undefined;
-        remoteAudioSource = undefined;
-        remoteAudioGateGain = undefined;
-        remoteAudioNodes = [];
-        outputAnalyser = undefined;
-        playbackIsAudible = undefined;
-        disposeRemoteAudio(oldAudio, oldSource, oldAnalyser, oldNodes);
-      }
-    };
-
-    const restoreOutgoing = async () => {
-      if (!running) return;
-      if (swappingOutgoingEvents === oldEvents) swappingOutgoingEvents = undefined;
-      // Never silently restore a bare Dolores peer on Exit failure or a peer whose channel already died.
-      if (ctx.mode === "exit" || !oldEvents || oldEvents.channel.readyState !== "open") {
-        closeOutgoingPeer();
-        handleDesktopPeerDisconnected();
-        return;
-      }
-      peer = oldPeer;
-      eventChannel = oldEvents;
-      const primaryMic = micTracks.find((track) => track.readyState === "live");
-      if (oldPeer && primaryMic) {
-        for (const transceiver of oldPeer.getTransceivers()) {
-          if (transceiver.receiver.track.kind === "audio" && !transceiver.sender.track) {
-            await transceiver.sender.replaceTrack(primaryMic).catch(() => {});
-          }
-        }
-      }
-      for (const { sender, track } of detachedSenders) {
-        if (track.readyState === "live" && !sender.track) {
-          await sender.replaceTrack(track).catch(() => {});
-        }
-      }
-      if (oldAudio && remoteAudio === oldAudio) oldAudio.muted = false;
-      analysisAudioGate.reset();
-      installLiveSpeaking(oldEvents.channel);
-      if (identity) {
-        await window.overseer.control
-          .send({
-            type: "client.analysis_swap.cancelled",
-            sessionId: identity.sessionId,
-            connectionEpoch: identity.connectionEpoch,
-            swapGeneration: ctx.generation,
-          })
-          .catch(() => {});
-      }
-      await videoSwap.restore();
-    };
-
+    if (!running || !ctx.isCurrent()) {
+      videoSwap.abandon();
+      return;
+    }
     const maxAttempts = ctx.mode === "exit" ? 3 : 2;
     let lastError: Error | undefined;
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
@@ -4222,8 +4172,6 @@ const analysisSwapQueue = createAnalysisModeSwapQueue({
           continue;
         }
         serverSwapped = true;
-        // Once the server accepts the swap, it has already retired oldPeer — close oldPeer unconditionally.
-        closeOutgoingPeer();
         if (!running || !ctx.isCurrent()) {
           videoSwap.abandon();
           swappingOutgoingEvents = nextEvents;
@@ -4271,7 +4219,8 @@ const analysisSwapQueue = createAnalysisModeSwapQueue({
         if (!running || !ctx.isCurrent()) return;
       }
     }
-    if (running && ctx.isCurrent()) await restoreOutgoing();
+    videoSwap.abandon();
+    if (running && ctx.isCurrent()) handleDesktopPeerDisconnected();
     throw lastError ?? new Error("Analysis mode swap failed");
   },
   onError(error) {

@@ -957,6 +957,8 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
     "forget-hangup",
     "stale",
     "stale-failed",
+    "active-reset",
+    "active-reset-failed",
     "closed",
     "recovery",
     "parked",
@@ -1212,6 +1214,28 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
         ),
       ).not.toMatch(privateData);
     };
+    if (mode.startsWith("active-reset")) {
+      speak("input", 240, "STALE-CANARY before reset");
+      expect((await toggle(true)).ok).toBe(true);
+      expect(runtime.analysisScratchpad!.listPins(sessionId)).toEqual([]);
+      if (mode === "active-reset-failed") {
+        failNext = true;
+        expect((await offer("enter", 2)).ok).toBe(false);
+      }
+      await Bun.sleep(60);
+      expect(readoutSignals).toHaveLength(1);
+      speak("input", 270, "STALE-CANARY delayed input");
+      await Bun.sleep(60);
+      expect(readoutSignals).toHaveLength(1);
+      expect(runtime.getAnalysisExitTakeaway(sessionId)).toBeUndefined();
+      expect((await offer("enter", 2)).ok).toBe(true);
+      speak("input", 300, "fresh question");
+      await Bun.sleep(65);
+      expect(readoutSignals).toHaveLength(2);
+      expect(runtime.getAnalysisExitTakeaway(sessionId)).toContain("fresh question");
+      assertClean();
+      return;
+    }
     if (mode === "recovery") {
       const response = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
         method: "DELETE",

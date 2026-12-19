@@ -2283,11 +2283,13 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
     gateway.closeCall("sess-swap-ctrl");
   });
 
+  const ordinaryRequests = ["work", "cancel", "notes-en", "notes-es", "prefix", "pinned-prefix"];
+  const providerTransitions = ["enter", "interrupt", "silent", "disconnect", "replacement"];
   for (const takeaway of [
     "Q: private-source | A: private-result",
     "[confirmed] private-source: private-result",
   ]) {
-    test.each(["work", "cancel", "enter", "interrupt", "silent", "disconnect", "replacement"])(
+    test.each([...ordinaryRequests, ...providerTransitions])(
       "clean first %s after " + takeaway,
       async (action) => {
         const sockets: FakeSocket[] = [];
@@ -2300,8 +2302,10 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
           onFunctionCall: (call) => {
             tasks.push(call.name);
           },
-          activeTask: () => (action === "cancel" ? "existing task" : undefined),
-          classify: async () => (action === "cancel" ? "cancel" : "delegate"),
+          activeTask: () =>
+            action === "cancel" || action.endsWith("prefix") ? "existing task" : undefined,
+          classify: async () =>
+            action === "cancel" || action.endsWith("prefix") ? "cancel" : "delegate",
           onTurn: (turn) => turns.push(turn),
           onAnalysisModeChanged: (change) => {
             changes.push(change);
@@ -2359,6 +2363,43 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
               type: "session.delegation.created",
               delegation: { id: "del-first", target: "client" },
             });
+          if (action.startsWith("notes-")) {
+            const request =
+              action === "notes-en" ? "Read my saved notes" : "Léeme las notas guardadas";
+            say(request);
+            delegate();
+            await Bun.sleep(45);
+            expect(changes).toHaveLength(2);
+            expect(tasks).toEqual(["delegate_to_operator"]);
+            expect(turns.map((t) => t.text)).toEqual([request]);
+            expect(offers.join("")).not.toContain("private-source");
+            return;
+          }
+          if (action.endsWith("prefix")) {
+            const socket = sockets.at(-1)!;
+            const prefix =
+              action === "prefix" ? "What did we pin" : "What labeled finding did we keep";
+            const rest = " to the project board? Cancel my current task.";
+            socket.emit({ type: "session.input_audio.speech_started" });
+            say(prefix);
+            socket.emit({
+              type: "session.output_transcript.delta",
+              delta: "Hmm",
+              start_ms: 22,
+              end_ms: 25,
+            });
+            if (action === "pinned-prefix") await Bun.sleep(35);
+            say(rest);
+            socket.emit({ type: "session.input_audio.speech_stopped" });
+            delegate();
+            await Bun.sleep(50);
+            expect(changes).toHaveLength(2);
+            expect(turns.filter((t) => t.role === "user").map((t) => t.text)).toEqual([
+              prefix + rest,
+            ]);
+            expect(tasks).toEqual(["cancel_operator_task"]);
+            return;
+          }
           if (action === "disconnect" || action === "replacement") {
             const old = sockets.at(-1)!;
             if (action === "disconnect") {
@@ -2370,10 +2411,10 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
               await offer();
             }
             expect(sockets.at(-1)).not.toBe(old);
-            say("What did we pin?");
+            say("Read my pinned findings.");
             await Bun.sleep(45);
             expect(changes).toHaveLength(2);
-            expect(turns.map((t) => t.text)).toEqual(["What did we pin?"]);
+            expect(turns.map((t) => t.text)).toEqual(["Read my pinned findings."]);
             expect(offers.join("")).not.toContain("private-source");
             return;
           }
@@ -2385,8 +2426,17 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
                 : action === "work"
                   ? "Kate, remind me to check the mail tomorrow."
                   : "¿Qué hallazgo etiquetado conservamos? Dame solo la etiqueta y el dato.";
+          if (action === "silent")
+            sockets.at(-1)!.emit({ type: "session.input_audio.speech_started" });
           say(phrase);
           if (action !== "enter") delegate();
+          if (action === "silent") {
+            // Even a delegated, complete match waits for the caller to stop, then
+            // the provider's stop edge re-arms the expired quiet timer.
+            await Bun.sleep(35);
+            expect(changes).toHaveLength(2);
+            sockets.at(-1)!.emit({ type: "session.input_audio.speech_stopped" });
+          }
           await Bun.sleep(50);
           if (action === "work" || action === "cancel") {
             expect(tasks).toEqual([
@@ -2491,7 +2541,7 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
     const requestReadout = async () => {
       sockets.at(-1)!.emit({
         type: "session.input_transcript.delta",
-        delta: "What did we pin?",
+        delta: "Read my pinned findings.",
         start_ms: 1,
         end_ms: 2,
       });
