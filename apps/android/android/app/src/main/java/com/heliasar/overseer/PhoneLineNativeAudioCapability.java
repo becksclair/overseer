@@ -60,6 +60,9 @@ final class PhoneLineNativeAudioCapability {
             obj.put("mode", mode);
             obj.put("available", available);
             obj.put("active", active);
+            if (audioBackend != null && !audioBackend.isBlank()) {
+                obj.put("audioBackend", audioBackend);
+            }
             if (reason != null && !reason.isBlank()) {
                 obj.put("reason", reason);
             }
@@ -85,7 +88,7 @@ final class PhoneLineNativeAudioCapability {
         }
 
         String protocolContentKey() {
-            return mode + "|" + available + "|" + active + "|" + reason + "|" + txStrategy;
+            return mode + "|" + available + "|" + active + "|" + audioBackend + "|" + reason + "|" + txStrategy;
         }
     }
 
@@ -173,10 +176,12 @@ final class PhoneLineNativeAudioCapability {
 
     /**
      * Skips automatic USB headset routing whenever native on-device audio is going to handle (or
-     * is currently handling) the cellular call.
+     * is currently handling) the cellular call, or when the user explicitly pinned Native-only.
      */
     static boolean shouldSkipUsbAutoRoute(String rawAudioBackend, Status capability) {
-        if (BACKEND_VOCALIS.equals(normalizeBackend(rawAudioBackend))) return false;
+        String backend = normalizeBackend(rawAudioBackend);
+        if (BACKEND_VOCALIS.equals(backend)) return false;
+        if (BACKEND_NATIVE.equals(backend)) return true;
         return capability != null && (capability.available() || capability.active());
     }
 

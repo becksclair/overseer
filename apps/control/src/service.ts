@@ -1077,6 +1077,18 @@ export function createControlService(options: ControlServiceOptions = {}) {
   const ownsPhoneLineControl = !options.phoneLineControl;
   const phoneLineControl =
     options.phoneLineControl ?? new PhoneLineControlBridge({ onError: options.onError });
+  phoneLineControl.setLiveSettingsProvider(() => {
+    try {
+      const current = ledger.phoneLineSettings();
+      return {
+        revision: current.revision,
+        answerRingDelay: current.answerRingDelay,
+        audioBackend: current.audioBackend,
+      };
+    } catch {
+      return null;
+    }
+  });
   const attachments = new AttachmentStore(attachmentRoot, ledger, options.displayAssetRoots);
   const snapshots = options.snapshots ?? new SnapshotStore({ maxPerSession: 3 });
   /** Per-session/epoch clear fence preventing delayed pre-Clear uploads from overwriting or deleting newer captures. */
@@ -3143,6 +3155,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
             } else if (typeof ownerPassphrase === "string") {
               await phoneLinePassphrase.setPassphrase(ownerPassphrase);
             }
+            phoneLineControl.notifySettingsUpdated({
+              revision: saved.revision,
+              answerRingDelay: saved.answerRingDelay,
+              audioBackend: saved.audioBackend,
+            });
             return json(await snapshot(saved));
           } catch (error) {
             try {
@@ -3694,22 +3711,29 @@ export function createControlService(options: ControlServiceOptions = {}) {
           }
           const toolContext = daemonToolContext(body.sessionId, undefined, authenticated);
           const sessionChannel = parseSessionChannel(body.sessionChannel);
-          if (sessionChannel === "phone_call" && authenticated.kind === "device") {
+          const callerNumber = parseOptionalCallerNumber(body.callerNumber);
+          const callDirection = parsePhoneCallDirection(body.callDirection);
+          const outboundBrief = parseOptionalOutboundBrief(body.outboundBrief);
+          const requestsPhoneCall =
+            sessionChannel === "phone_call" ||
+            callerNumber !== undefined ||
+            callDirection !== undefined ||
+            outboundBrief !== undefined;
+          if (requestsPhoneCall && authenticated.kind === "device") {
             const authorizedPhoneLineDeviceId = phoneLineControl.authorizedDeviceId();
             if (
-              authorizedPhoneLineDeviceId &&
+              !authorizedPhoneLineDeviceId ||
               authenticated.deviceId !== authorizedPhoneLineDeviceId
             ) {
               return errorResponse(
                 "forbidden",
-                "This Android device is not authorized for phone-line sessions",
+                !authorizedPhoneLineDeviceId
+                  ? "Phone-line sessions require an explicitly pinned authorizedDeviceId (OVERSEER_PHONE_LINE_DEVICE_ID)"
+                  : "This Android device is not authorized for phone-line sessions",
                 403,
               );
             }
           }
-          const callerNumber = parseOptionalCallerNumber(body.callerNumber);
-          const callDirection = parsePhoneCallDirection(body.callDirection);
-          const outboundBrief = parseOptionalOutboundBrief(body.outboundBrief);
           const allowPhoneCallRecording =
             process.env.OVERSEER_VOICE_SELFTEST_ALLOW_PHONE_RECORDING === "1";
           const recordCalls =
@@ -3881,13 +3905,22 @@ export function createControlService(options: ControlServiceOptions = {}) {
             mark("start-frame-accepted");
             if (data.principal.kind === "device" && init.owner !== "android")
               throw new Error("Enrolled Android devices must use the Android owner");
-            if (init.sessionChannel === "phone_call" && data.principal.kind === "device") {
+            const requestsPhoneCall =
+              init.sessionChannel === "phone_call" ||
+              init.callerNumber !== undefined ||
+              init.callDirection !== undefined ||
+              init.outboundBrief !== undefined;
+            if (requestsPhoneCall && data.principal.kind === "device") {
               const authorizedPhoneLineDeviceId = phoneLineControl.authorizedDeviceId();
               if (
-                authorizedPhoneLineDeviceId &&
+                !authorizedPhoneLineDeviceId ||
                 data.principal.deviceId !== authorizedPhoneLineDeviceId
               ) {
-                throw new Error("This Android device is not authorized for phone-line sessions");
+                throw new Error(
+                  !authorizedPhoneLineDeviceId
+                    ? "Phone-line sessions require an explicitly pinned authorizedDeviceId (OVERSEER_PHONE_LINE_DEVICE_ID)"
+                    : "This Android device is not authorized for phone-line sessions",
+                );
               }
             }
             // Refuse another device's session before consulting its operator binding.

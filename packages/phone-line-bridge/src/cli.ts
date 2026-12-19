@@ -182,7 +182,7 @@ export function createOverseerCallStateSubscriber(
       }
 
       const nativeKey = stateEvent.nativeAudio
-        ? `${stateEvent.nativeAudio.mode}:${stateEvent.nativeAudio.active}:${stateEvent.nativeAudio.txStrategy ?? ""}`
+        ? `${stateEvent.nativeAudio.mode}:${stateEvent.nativeAudio.active}:${stateEvent.nativeAudio.audioBackend ?? ""}:${stateEvent.nativeAudio.txStrategy ?? ""}`
         : "";
       const key = `${stateEvent.state}|${stateEvent.callId ?? ""}|${stateEvent.sequence ?? ""}|${nativeKey}|${stateEvent.timestamp}`;
       if (key === lastEventKey) return;

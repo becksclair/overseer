@@ -232,7 +232,7 @@ describe("phoneLineSettingsForm", () => {
           paCalendarName: body.paCalendarName,
           paCalendarId: body.paCalendarId,
           answerRingDelay: body.answerRingDelay,
-          audioBackend: body.audioBackend,
+          audioBackend: body.audioBackend ?? current.audioBackend,
           hasOwnerPassphrase,
         };
         return { available: true, body: current };

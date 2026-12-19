@@ -585,8 +585,13 @@ describe("runPhoneLineBridgeCli", () => {
     expect(Array.isArray(errors)).toBe(true);
   });
 
-  it("forwards nativeAudio from GET /v1/phone-line/call-state and emits transitions when nativeAudio.active changes", async () => {
-    const received: Array<{ state: string; nativeActive?: boolean; mode?: string }> = [];
+  it("forwards nativeAudio from GET /v1/phone-line/call-state and emits transitions when nativeAudio.active or audioBackend changes", async () => {
+    const received: Array<{
+      state: string;
+      nativeActive?: boolean;
+      mode?: string;
+      audioBackend?: string;
+    }> = [];
     let pollIdx = 0;
     const snapshots = [
       {
@@ -603,6 +608,7 @@ describe("runPhoneLineBridgeCli", () => {
             mode: "shizuku",
             available: true,
             active: true,
+            audioBackend: "auto",
             txStrategy: "usage_media_incall_music",
           },
           sequence: 1,
@@ -624,11 +630,33 @@ describe("runPhoneLineBridgeCli", () => {
             mode: "shizuku",
             available: true,
             active: false,
+            audioBackend: "auto",
           },
           sequence: 1,
           timestamp: "2026-12-19T10:00:00.000Z",
         },
         updatedAt: "2026-12-19T10:00:01.000Z",
+      },
+      {
+        connected: true,
+        deviceId: "redmi-1",
+        callState: {
+          callId: "call-1",
+          state: "active",
+          direction: "inbound",
+          callerNumber: "+34669910242",
+          hasDialerRole: true,
+          usbHeadsetConnected: false,
+          nativeAudio: {
+            mode: "shizuku",
+            available: true,
+            active: false,
+            audioBackend: "native",
+          },
+          sequence: 1,
+          timestamp: "2026-12-19T10:00:00.000Z",
+        },
+        updatedAt: "2026-12-19T10:00:02.000Z",
       },
     ];
 
@@ -643,15 +671,18 @@ describe("runPhoneLineBridgeCli", () => {
           state: event.state,
           nativeActive: event.nativeAudio?.active,
           mode: event.nativeAudio?.mode,
+          audioBackend: event.nativeAudio?.audioBackend,
         });
       },
     });
 
     await subscriber.pollOnce();
     await subscriber.pollOnce();
+    await subscriber.pollOnce();
     expect(received).toEqual([
-      { state: "active", nativeActive: true, mode: "shizuku" },
-      { state: "active", nativeActive: false, mode: "shizuku" },
+      { state: "active", nativeActive: true, mode: "shizuku", audioBackend: "auto" },
+      { state: "active", nativeActive: false, mode: "shizuku", audioBackend: "auto" },
+      { state: "active", nativeActive: false, mode: "shizuku", audioBackend: "native" },
     ]);
   });
 });

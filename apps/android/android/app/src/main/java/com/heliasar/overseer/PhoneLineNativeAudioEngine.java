@@ -49,14 +49,20 @@ final class PhoneLineNativeAudioEngine {
     static final String TX_STRATEGY_MEDIA_INCALL_MUSIC = "usage_media_incall_music";
     static final String TX_STRATEGY_CALL_ASSISTANT = "usage_call_assistant";
 
-    // Mirrors of Android AudioDeviceInfo / AudioFormat constants for pure JVM unit tests.
+    // Mirrors of Android AudioDeviceInfo / AudioFormat / Process constants for pure JVM unit tests.
     static final int AUDIO_DEVICE_TYPE_TELEPHONY = 18;
     static final int CHANNEL_OUT_MONO_MASK = 4;
     static final int CHANNEL_OUT_STEREO_MASK = 12;
+    static final int UID_ROOT = 0;
+    static final int UID_SHELL = 2000;
 
     private static final double SOFT_LIMIT_KNEE = 0.85;
     private static final double INT16_SCALE = 32_768.0;
     private static final int USAGE_CALL_ASSISTANT_FALLBACK = 17;
+
+    interface RxReader {
+        int read(byte[] buffer, int offset, int length);
+    }
 
     interface TxCandidate {
         int routedDeviceType();
@@ -283,6 +289,17 @@ final class PhoneLineNativeAudioEngine {
             if (fallback == null) {
                 throw new IllegalStateException("Fallback USAGE_CALL_ASSISTANT returned null track");
             }
+            int routedType = fallback.routedDeviceType();
+            if (routedType != AUDIO_DEVICE_TYPE_TELEPHONY) {
+                try {
+                    fallback.release();
+                } catch (Throwable ignored) {
+                    // Best-effort cleanup of misrouted fallback track.
+                }
+                throw new IllegalStateException(
+                    "Fallback USAGE_CALL_ASSISTANT did not route to TYPE_TELEPHONY (got " + routedType + ")"
+                );
+            }
             return new TxSelection<>(TX_STRATEGY_CALL_ASSISTANT, fallback);
         } catch (Exception fallbackError) {
             if (primaryError != null) {
@@ -293,12 +310,26 @@ final class PhoneLineNativeAudioEngine {
     }
 
     /**
+     * Maps privileged Shizuku UIDs to their Android attribution package name:
+     * {@code uid 2000} (ADB shell) -> {@code "com.android.shell"},
+     * {@code uid 0} (Root Shizuku) -> {@code "android"},
+     * normal app UIDs ({@code priv-app}) -> {@code null} (use app's own {@link Context}).
+     */
+    static String attributionPackageForUid(int uid) {
+        if (uid == UID_SHELL) return "com.android.shell";
+        if (uid == UID_ROOT) return "android";
+        return null;
+    }
+
+    /**
      * Creates an attribution-fixed {@link Context} for AudioFlinger when running under
-     * {@code uid 2000} (Shizuku {@code UserService}); returns the supplied app context directly
-     * when running under the app's own UID ({@code priv-app} mode).
+     * {@code uid 2000} (Shizuku ADB shell) or {@code uid 0} (Shizuku Root); returns the supplied
+     * app context directly when running under the app's own UID ({@code priv-app} mode).
      */
     static Context resolveAudioContext(Context baseContext) throws Exception {
-        if (Process.myUid() != Process.SHELL_UID) {
+        int uid = Process.myUid();
+        String targetPackage = attributionPackageForUid(uid);
+        if (targetPackage == null) {
             if (baseContext == null) {
                 throw new IllegalStateException("Context is required for priv-app native audio");
             }
@@ -307,40 +338,43 @@ final class PhoneLineNativeAudioEngine {
         Context anchor = baseContext;
         if (anchor == null) {
             Class<?> atClass = Class.forName("android.app.ActivityThread");
-            Object at = atClass.getMethod("systemMain").invoke(null);
+            Object at = atClass.getMethod("currentActivityThread").invoke(null);
+            if (at == null) {
+                at = atClass.getMethod("systemMain").invoke(null);
+            }
             anchor = (Context) atClass.getMethod("getSystemContext").invoke(at);
         }
-        Context pkgCtx = anchor.createPackageContext("com.android.shell", Context.CONTEXT_IGNORE_SECURITY);
+        Context pkgCtx = anchor.createPackageContext(targetPackage, Context.CONTEXT_IGNORE_SECURITY);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            final AttributionSource shellAttr = new AttributionSource.Builder(Process.myUid())
-                .setPackageName("com.android.shell")
+            final AttributionSource attributed = new AttributionSource.Builder(uid)
+                .setPackageName(targetPackage)
                 .build();
             return new ContextWrapper(pkgCtx) {
                 @Override
                 public String getPackageName() {
-                    return "com.android.shell";
+                    return targetPackage;
                 }
 
                 @Override
                 public String getOpPackageName() {
-                    return "com.android.shell";
+                    return targetPackage;
                 }
 
                 @Override
                 public AttributionSource getAttributionSource() {
-                    return shellAttr;
+                    return attributed;
                 }
             };
         }
         return new ContextWrapper(pkgCtx) {
             @Override
             public String getPackageName() {
-                return "com.android.shell";
+                return targetPackage;
             }
 
             @Override
             public String getOpPackageName() {
-                return "com.android.shell";
+                return targetPackage;
             }
         };
     }
@@ -406,25 +440,37 @@ final class PhoneLineNativeAudioEngine {
             try {
                 TxSelection<AndroidTxCandidate> selection = openTxWithFallback(strategy -> {
                     AudioTrack candidate = buildTxTrack(audioCtx, strategy, resolvedOut, rate, txChannelMask);
-                    candidate.play();
-                    // Prime with 20ms of silence so AudioFlinger commits routing before reading getRoutedDevice().
-                    byte[] silence = new byte[(rate / 50) * 2 * txChannels];
-                    candidate.write(silence, 0, silence.length);
-                    AudioDeviceInfo routed = awaitRoutedDevice(candidate, 60L);
-                    int routedType = routed != null ? routed.getType() : AudioDeviceInfo.TYPE_UNKNOWN;
-                    return new AndroidTxCandidate(candidate, routedType);
+                    try {
+                        candidate.play();
+                        // Prime with 20ms of silence so AudioFlinger commits routing before reading getRoutedDevice().
+                        byte[] silence = new byte[(rate / 50) * 2 * txChannels];
+                        int written = candidate.write(silence, 0, silence.length);
+                        if (written < 0) {
+                            throw new IllegalStateException("AudioTrack priming write failed: " + written);
+                        }
+                        AudioDeviceInfo routed = awaitRoutedDevice(candidate, 60L);
+                        int routedType = routed != null ? routed.getType() : AudioDeviceInfo.TYPE_UNKNOWN;
+                        return new AndroidTxCandidate(candidate, routedType);
+                    } catch (Throwable err) {
+                        releaseTrackQuietly(candidate);
+                        if (err instanceof Exception ex) throw ex;
+                        throw err;
+                    }
                 });
                 txTrack = selection.track().track;
                 chosenStrategy = selection.strategy();
 
                 rxRecord = buildRxRecord(audioCtx, telephonyIn, rate);
                 rxRecord.startRecording();
-            } catch (Exception err) {
+            } catch (Throwable err) {
                 if (txTrack != null) releaseTrackQuietly(txTrack);
                 if (rxRecord != null) releaseRecordQuietly(rxRecord);
                 restoreMicrophoneMute();
                 closeQuietly(rxOut);
                 closeQuietly(txIn);
+                if (err instanceof Error error) {
+                    throw error;
+                }
                 return StartResult.failure("Failed to start cellular duplex audio: " + err.getMessage());
             }
 
@@ -468,27 +514,77 @@ final class PhoneLineNativeAudioEngine {
         running.set(false);
         activeTxStrategy = null;
 
+        AudioRecord rec = activeRxRecord;
+        activeRxRecord = null;
+        AudioTrack track = activeTxTrack;
+        activeTxTrack = null;
+
+        // 1. Stop native AudioRecord/AudioTrack first so blocking read()/write() calls unblock.
+        if (rec != null) stopRecordQuietly(rec);
+        if (track != null) stopTrackQuietly(track);
+
+        // 2. Close pipes to unblock pending pipe I/O in rxThread/txThread.
         closeQuietly(activeRxOut);
         activeRxOut = null;
         closeQuietly(activeTxIn);
         activeTxIn = null;
 
-        AudioRecord rec = activeRxRecord;
-        activeRxRecord = null;
-        if (rec != null) releaseRecordQuietly(rec);
-
-        AudioTrack track = activeTxTrack;
-        activeTxTrack = null;
-        if (track != null) releaseTrackQuietly(track);
-
-        restoreMicrophoneMute();
-
+        // 3. Join I/O threads BEFORE releasing native handles to prevent JNI use-after-free.
         Thread rx = rxThread;
         rxThread = null;
         Thread tx = txThread;
         txThread = null;
+        if (rx != null) rx.interrupt();
+        if (tx != null) tx.interrupt();
         joinQuietly(rx, 1_500L);
         joinQuietly(tx, 1_500L);
+
+        // 4. Release native handles only after worker threads have exited.
+        if (rec != null) releaseRecordOnlyQuietly(rec);
+        if (track != null) releaseTrackOnlyQuietly(track);
+
+        restoreMicrophoneMute();
+    }
+
+    private void triggerAsyncStop(String reason) {
+        if (!running.get()) return;
+        Thread stopper = new Thread(() -> {
+            Log.i(TAG, "Auto-stopping cellular duplex engine (" + reason + ")");
+            stop();
+        }, "overseer-native-duplex-autostop");
+        stopper.setDaemon(true);
+        stopper.start();
+    }
+
+    /**
+     * Pure-Java RX pump loop shared with JVM unit tests.
+     * Exits immediately on negative {@code AudioRecord.read} errors (no CPU busy-spin on
+     * {@code ERROR_DEAD_OBJECT}) and sleeps briefly when {@code read == 0}.
+     */
+    static int runRxPump(
+        RxReader reader,
+        OutputStream out,
+        int chunkBytes,
+        AtomicBoolean runningFlag,
+        Runnable sleepOnZero
+    ) throws IOException {
+        byte[] buf = new byte[chunkBytes];
+        int lastError = 0;
+        while (runningFlag.get()) {
+            int read = reader.read(buf, 0, buf.length);
+            if (read < 0) {
+                lastError = read;
+                break;
+            }
+            if (read == 0) {
+                if (!runningFlag.get()) break;
+                if (sleepOnZero != null) sleepOnZero.run();
+                continue;
+            }
+            out.write(buf, 0, read);
+            out.flush();
+        }
+        return lastError;
     }
 
     private void restoreMicrophoneMute() {
@@ -504,25 +600,28 @@ final class PhoneLineNativeAudioEngine {
     }
 
     private void runRxLoop(AudioRecord record, OutputStream out, int chunkBytes) {
-        byte[] buf = new byte[chunkBytes];
         try {
-            while (running.get()) {
-                int read = record.read(buf, 0, buf.length);
-                if (read <= 0) {
-                    if (!running.get()) break;
-                    continue;
-                }
-                out.write(buf, 0, read);
-                out.flush();
+            int errCode = runRxPump(
+                (buf, off, len) -> record.read(buf, off, len),
+                out,
+                chunkBytes,
+                running,
+                () -> sleepQuietly(5L)
+            );
+            if (errCode < 0 && running.get()) {
+                Log.w(TAG, "Cellular RX AudioRecord.read failed with error=" + errCode);
             }
         } catch (IOException ignored) {
-            // Pipe closed cleanly on teardown.
+            // Pipe closed cleanly on teardown or client died.
         } catch (Throwable err) {
             if (running.get()) {
                 Log.w(TAG, "Cellular RX loop exited: " + err.getMessage());
             }
         } finally {
             closeQuietly(out);
+            if (running.get()) {
+                triggerAsyncStop("rx_loop_exited");
+            }
         }
     }
 
@@ -535,23 +634,32 @@ final class PhoneLineNativeAudioEngine {
                 if (read <= 0) break;
                 int aligned = read & ~1;
                 if (aligned <= 0) continue;
+                int written;
                 if (txChannels == 2 && stereoBuf != null) {
                     int stereoBytes = upmixMonoToStereoPcm16(monoBuf, aligned, stereoBuf);
-                    if (stereoBytes > 0) {
-                        track.write(stereoBuf, 0, stereoBytes, AudioTrack.WRITE_BLOCKING);
-                    }
+                    if (stereoBytes <= 0) continue;
+                    written = track.write(stereoBuf, 0, stereoBytes, AudioTrack.WRITE_BLOCKING);
                 } else {
-                    track.write(monoBuf, 0, aligned, AudioTrack.WRITE_BLOCKING);
+                    written = track.write(monoBuf, 0, aligned, AudioTrack.WRITE_BLOCKING);
+                }
+                if (written < 0) {
+                    if (running.get()) {
+                        Log.w(TAG, "Cellular TX AudioTrack.write failed with error=" + written);
+                    }
+                    break;
                 }
             }
         } catch (IOException ignored) {
-            // Pipe closed cleanly on teardown.
+            // Pipe closed cleanly on teardown or client died.
         } catch (Throwable err) {
             if (running.get()) {
                 Log.w(TAG, "Cellular TX loop exited: " + err.getMessage());
             }
         } finally {
             closeQuietly(in);
+            if (running.get()) {
+                triggerAsyncStop("tx_loop_exited");
+            }
         }
     }
 
@@ -667,12 +775,25 @@ final class PhoneLineNativeAudioEngine {
         }
     }
 
-    private static void releaseTrackQuietly(AudioTrack track) {
+    private static void stopTrackQuietly(AudioTrack track) {
+        try {
+            track.pause();
+        } catch (Throwable ignored) {
+            // Ignore pause state races.
+        }
+        try {
+            track.flush();
+        } catch (Throwable ignored) {
+            // Ignore flush state races.
+        }
         try {
             track.stop();
         } catch (Throwable ignored) {
             // Ignore stop state races.
         }
+    }
+
+    private static void releaseTrackOnlyQuietly(AudioTrack track) {
         try {
             track.release();
         } catch (Throwable ignored) {
@@ -680,16 +801,37 @@ final class PhoneLineNativeAudioEngine {
         }
     }
 
-    private static void releaseRecordQuietly(AudioRecord record) {
+    private static void releaseTrackQuietly(AudioTrack track) {
+        stopTrackQuietly(track);
+        releaseTrackOnlyQuietly(track);
+    }
+
+    private static void stopRecordQuietly(AudioRecord record) {
         try {
             record.stop();
         } catch (Throwable ignored) {
             // Ignore stop state races.
         }
+    }
+
+    private static void releaseRecordOnlyQuietly(AudioRecord record) {
         try {
             record.release();
         } catch (Throwable ignored) {
             // Ignore release errors.
+        }
+    }
+
+    private static void releaseRecordQuietly(AudioRecord record) {
+        stopRecordQuietly(record);
+        releaseRecordOnlyQuietly(record);
+    }
+
+    private static void sleepQuietly(long ms) {
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
         }
     }
 

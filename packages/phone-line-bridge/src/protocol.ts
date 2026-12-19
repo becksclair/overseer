@@ -107,6 +107,7 @@ export const cellularNativeAudioStatusSchema = z.object({
   mode: z.enum(["priv_app", "shizuku", "unavailable"]),
   available: z.boolean(),
   active: z.boolean(),
+  audioBackend: z.enum(["auto", "native", "vocalis"]).optional(),
   reason: z.string().trim().max(240).nullable().optional(),
   txStrategy: z.enum(["usage_media_incall_music", "usage_call_assistant"]).nullable().optional(),
 });
@@ -117,6 +118,7 @@ export const cellularCallStateEventSchema = z.object({
   callId: z.string().trim().min(1).max(128).optional(),
   callerNumber: z.string().trim().min(1).max(64).nullable().optional(),
   direction: cellularCallDirectionSchema.optional(),
+  audioBackend: z.enum(["auto", "native", "vocalis"]).optional(),
   nativeAudio: cellularNativeAudioStatusSchema.nullable().optional(),
   timestamp: z.string().optional(),
 });

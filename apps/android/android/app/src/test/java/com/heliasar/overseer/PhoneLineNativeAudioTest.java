@@ -7,9 +7,11 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
+import java.io.ByteArrayOutputStream;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.json.JSONObject;
 import org.junit.Test;
 
@@ -118,6 +120,7 @@ public final class PhoneLineNativeAudioTest {
 
         assertTrue(PhoneLineNativeAudioCapability.shouldSkipUsbAutoRoute("auto", ready));
         assertTrue(PhoneLineNativeAudioCapability.shouldSkipUsbAutoRoute("native", ready));
+        assertTrue(PhoneLineNativeAudioCapability.shouldSkipUsbAutoRoute("native", unavailable));
         assertFalse(PhoneLineNativeAudioCapability.shouldSkipUsbAutoRoute("vocalis", ready));
         assertFalse(PhoneLineNativeAudioCapability.shouldSkipUsbAutoRoute("auto", unavailable));
     }
@@ -291,7 +294,179 @@ public final class PhoneLineNativeAudioTest {
         assertEquals("shizuku", nativeJson.getString("mode"));
         assertTrue(nativeJson.getBoolean("available"));
         assertTrue(nativeJson.getBoolean("active"));
+        assertEquals("auto", nativeJson.getString("audioBackend"));
         assertEquals("usage_media_incall_music", nativeJson.getString("txStrategy"));
+
+        // Changing audioBackend must bump metadata sequence so Vocalis bridge observes native-only.
+        var nativeOnlyStatus = PhoneLineNativeAudioCapability.evaluate(
+            new PhoneLineNativeAudioCapability.ProbeInputs(false, false, true, true, true, true, true),
+            "native",
+            true,
+            PhoneLineNativeAudioEngine.TX_STRATEGY_MEDIA_INCALL_MUSIC
+        );
+        assertTrue(tracker.updateNativeAudioMetadata(nativeOnlyStatus, 5_000L));
+        assertEquals("native", tracker.snapshot().toProtocolJson().getJSONObject("nativeAudio").getString("audioBackend"));
+    }
+
+    @Test
+    public void txFallbackRejectsAndReleasesTrackWhenBothStrategiesRouteAwayFromTelephony() {
+        AtomicBoolean primaryReleased = new AtomicBoolean(false);
+        AtomicBoolean fallbackReleased = new AtomicBoolean(false);
+
+        try {
+            PhoneLineNativeAudioEngine.openTxWithFallback(strategy -> {
+                if (PhoneLineNativeAudioEngine.TX_STRATEGY_MEDIA_INCALL_MUSIC.equals(strategy)) {
+                    return new FakeTxCandidate(2, primaryReleased);
+                }
+                return new FakeTxCandidate(2, fallbackReleased);
+            });
+            fail("Expected exception when fallback TX also routes away from TYPE_TELEPHONY");
+        } catch (Exception expected) {
+            assertTrue(expected.getMessage().contains("TYPE_TELEPHONY"));
+        }
+        assertTrue("Primary non-telephony track must be released", primaryReleased.get());
+        assertTrue("Fallback non-telephony track must be released", fallbackReleased.get());
+    }
+
+    @Test
+    public void rxPumpExitsImmediatelyOnNegativeErrorAndSleepsOnZeroRead() throws Exception {
+        AtomicBoolean running = new AtomicBoolean(true);
+        AtomicInteger zeroSleeps = new AtomicInteger(0);
+        AtomicInteger calls = new AtomicInteger(0);
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+
+        int errorCode = PhoneLineNativeAudioEngine.runRxPump(
+            (buf, off, len) -> {
+                int step = calls.getAndIncrement();
+                if (step == 0) {
+                    buf[0] = 0x11;
+                    buf[1] = 0x22;
+                    return 2;
+                }
+                if (step == 1) {
+                    return 0;
+                }
+                // Simulate AudioRecord.ERROR_DEAD_OBJECT (-6 / -32).
+                return -32;
+            },
+            out,
+            16,
+            running,
+            zeroSleeps::incrementAndGet
+        );
+
+        assertEquals(-32, errorCode);
+        assertEquals(3, calls.get());
+        assertEquals(1, zeroSleeps.get());
+        assertArrayEquals(new byte[] { 0x11, 0x22 }, out.toByteArray());
+    }
+
+    @Test
+    public void attributionPackageHandlesRootShellAndAppUids() {
+        assertEquals("android", PhoneLineNativeAudioEngine.attributionPackageForUid(0));
+        assertEquals("com.android.shell", PhoneLineNativeAudioEngine.attributionPackageForUid(2000));
+        assertNull(PhoneLineNativeAudioEngine.attributionPackageForUid(10234));
+    }
+
+    @Test
+    public void primaryCallTransitionStopsPreviousSessionOnMultiCallSwapAndPreventsFailureHotLoop() {
+        // 1. Multi-call / call-waiting swap: ACTIVE call-1 -> ACTIVE call-2 stops call-1 and starts call-2.
+        var swap = PhoneLineCallController.planPrimaryCallTransition(
+            PhoneLineCallState.STATE_ACTIVE,
+            "call-1",
+            PhoneLineCallState.STATE_ACTIVE,
+            "call-2",
+            "call-1",
+            null,
+            null
+        );
+        assertTrue(swap.stopExisting());
+        assertEquals("replaced_by_new_call", swap.stopReason());
+        assertTrue(swap.startNative());
+        assertTrue(swap.autoRouteUsb());
+
+        // 2. Metadata refresh on same ACTIVE call after native failure does NOT hot-loop.
+        var metadataRefreshAfterFailure = PhoneLineCallController.planPrimaryCallTransition(
+            PhoneLineCallState.STATE_ACTIVE,
+            "call-1",
+            PhoneLineCallState.STATE_ACTIVE,
+            "call-1",
+            null,
+            "call-1",
+            null
+        );
+        assertFalse(metadataRefreshAfterFailure.stopExisting());
+        assertFalse(metadataRefreshAfterFailure.startNative());
+        assertFalse(metadataRefreshAfterFailure.clearFailedCallId());
+
+        // 3. Switching to call-2 clears call-1's failed guard and starts native for call-2.
+        var newCallAfterFailure = PhoneLineCallController.planPrimaryCallTransition(
+            PhoneLineCallState.STATE_ACTIVE,
+            "call-1",
+            PhoneLineCallState.STATE_ACTIVE,
+            "call-2",
+            null,
+            "call-1",
+            null
+        );
+        assertTrue(newCallAfterFailure.clearFailedCallId());
+        assertTrue(newCallAfterFailure.startNative());
+
+        // 4. Leaving STATE_ACTIVE (e.g., to DIALING or ENDED) stops active native session.
+        var leftActive = PhoneLineCallController.planPrimaryCallTransition(
+            PhoneLineCallState.STATE_ACTIVE,
+            "call-2",
+            PhoneLineCallState.STATE_RINGING,
+            "call-3",
+            "call-2",
+            null,
+            null
+        );
+        assertTrue(leftActive.stopExisting());
+        assertEquals("cellular_ringing", leftActive.stopReason());
+        assertFalse(leftActive.startNative());
+
+        var ended = PhoneLineCallController.planPrimaryCallTransition(
+            PhoneLineCallState.STATE_ACTIVE,
+            "call-2",
+            PhoneLineCallState.STATE_ENDED,
+            "call-2",
+            "call-2",
+            "call-2",
+            null
+        );
+        assertTrue(ended.stopExisting());
+        assertTrue(ended.clearFailedCallId());
+
+        // 5. Vocalis USB fallback triggers on native failure only when still ACTIVE, same callId, auto backend, and not manually routed.
+        assertTrue(PhoneLineCallController.shouldRetryUsbFallbackOnNativeFailure(
+            "call-1",
+            PhoneLineCallState.STATE_ACTIVE,
+            "call-1",
+            "auto",
+            null
+        ));
+        assertFalse(PhoneLineCallController.shouldRetryUsbFallbackOnNativeFailure(
+            "call-1",
+            PhoneLineCallState.STATE_ACTIVE,
+            "call-1",
+            "native",
+            null
+        ));
+        assertFalse(PhoneLineCallController.shouldRetryUsbFallbackOnNativeFailure(
+            "call-1",
+            PhoneLineCallState.STATE_ENDED,
+            "call-1",
+            "auto",
+            null
+        ));
+        assertFalse(PhoneLineCallController.shouldRetryUsbFallbackOnNativeFailure(
+            "call-1",
+            PhoneLineCallState.STATE_ACTIVE,
+            "call-1",
+            "auto",
+            "call-1"
+        ));
     }
 
     private record FakeTxCandidate(int routedType, AtomicBoolean released)

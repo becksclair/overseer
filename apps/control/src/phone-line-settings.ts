@@ -10,7 +10,9 @@ import {
  * The owner spoken passphrase is NEVER stored here — it lives encrypted in `PhoneLinePassphraseStore`.
  */
 export type PhoneLineSettingsRecord = Omit<PhoneLineSettings, "hasOwnerPassphrase">;
-export type PhoneLineSettingsWrite = Omit<PhoneLineSettingsRecord, "revision">;
+export type PhoneLineSettingsWrite = Omit<PhoneLineSettingsRecord, "revision" | "audioBackend"> & {
+  audioBackend?: PhoneLineSettingsRecord["audioBackend"];
+};
 
 type PhoneLineSettingsRow = {
   inbound_persona_id: string;
@@ -144,14 +146,15 @@ export function writePhoneLineSettings(
   expectedRevision: number,
   next: PhoneLineSettingsWrite,
 ): PhoneLineSettingsRecord {
-  const { revision } = readPhoneLineSettings(database);
-  if (revision !== expectedRevision) {
+  const current = readPhoneLineSettings(database);
+  if (current.revision !== expectedRevision) {
     throw Object.assign(
-      new Error(`Phone line settings revision is ${revision}, not ${expectedRevision}`),
+      new Error(`Phone line settings revision is ${current.revision}, not ${expectedRevision}`),
       { code: "revision_conflict" },
     );
   }
   const dedupedNumbers = [...new Set(next.ownerPhoneNumbers)];
+  const nextAudioBackend = next.audioBackend ?? current.audioBackend;
   const updated = database
     .query(
       `UPDATE phone_line_settings
@@ -183,7 +186,7 @@ export function writePhoneLineSettings(
       next.paCalendarName,
       next.paCalendarId,
       next.answerRingDelay,
-      next.audioBackend ?? DEFAULT_PHONE_LINE_SETTINGS.audioBackend,
+      nextAudioBackend,
       new Date().toISOString(),
       expectedRevision,
     );
@@ -194,7 +197,7 @@ export function writePhoneLineSettings(
   }
   return {
     ...next,
-    audioBackend: next.audioBackend ?? DEFAULT_PHONE_LINE_SETTINGS.audioBackend,
+    audioBackend: nextAudioBackend,
     ownerPhoneNumbers: dedupedNumbers,
     revision: expectedRevision + 1,
   };

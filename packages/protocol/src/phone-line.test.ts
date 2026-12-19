@@ -73,6 +73,7 @@ describe("phoneLineSettingsSchema", () => {
         mode: "shizuku",
         available: true,
         active: true,
+        audioBackend: "native",
         reason: null,
         txStrategy: "usage_media_incall_music",
       }),
@@ -80,6 +81,7 @@ describe("phoneLineSettingsSchema", () => {
       mode: "shizuku",
       available: true,
       active: true,
+      audioBackend: "native",
       reason: null,
       txStrategy: "usage_media_incall_music",
     });
@@ -224,10 +226,12 @@ describe("phoneLineSettingsSchema", () => {
 });
 
 describe("phoneLineSettingsUpdateSchema", () => {
-  test("keeps the existing passphrase when ownerPassphrase is omitted", () => {
+  test("keeps the existing passphrase and audioBackend when omitted from update payload", () => {
     const parsed = phoneLineSettingsUpdateSchema.parse(baseUpdate);
     expect(parsed.ownerPassphrase).toBeUndefined();
     expect("ownerPassphrase" in parsed).toBe(false);
+    expect(parsed.audioBackend).toBeUndefined();
+    expect("audioBackend" in parsed).toBe(false);
   });
 
   test("clears the passphrase when ownerPassphrase is null", () => {

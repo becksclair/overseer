@@ -80,16 +80,20 @@ public final class PhoneLineShizukuAudioService extends IPhoneLineNativeAudioSer
         int sampleRate
     ) {
         JSONObject out = new JSONObject();
+        ParcelFileDescriptor.AutoCloseOutputStream rxOut = null;
+        ParcelFileDescriptor.AutoCloseInputStream txIn = null;
+        boolean ownershipTransferred = false;
         try {
             if (rxWriteFd == null || txReadFd == null) {
+                closeQuietly(rxWriteFd);
+                closeQuietly(txReadFd);
                 out.put("ok", false);
                 out.put("error", "Missing RX or TX pipe file descriptor");
                 return out.toString();
             }
-            ParcelFileDescriptor.AutoCloseOutputStream rxOut =
-                new ParcelFileDescriptor.AutoCloseOutputStream(rxWriteFd);
-            ParcelFileDescriptor.AutoCloseInputStream txIn =
-                new ParcelFileDescriptor.AutoCloseInputStream(txReadFd);
+            rxOut = new ParcelFileDescriptor.AutoCloseOutputStream(rxWriteFd);
+            txIn = new ParcelFileDescriptor.AutoCloseInputStream(txReadFd);
+            ownershipTransferred = true;
             PhoneLineNativeAudioEngine.StartResult result =
                 engine.start(baseContext, rxOut, txIn, sampleRate);
             out.put("ok", result.ok());
@@ -99,6 +103,18 @@ public final class PhoneLineShizukuAudioService extends IPhoneLineNativeAudioSer
                 out.put("error", result.error());
             }
         } catch (Exception err) {
+            if (!ownershipTransferred) {
+                if (rxOut != null) {
+                    closeQuietly(rxOut);
+                } else {
+                    closeQuietly(rxWriteFd);
+                }
+                if (txIn != null) {
+                    closeQuietly(txIn);
+                } else {
+                    closeQuietly(txReadFd);
+                }
+            }
             try {
                 out.put("ok", false);
                 out.put("error", err.getMessage() != null ? err.getMessage() : err.toString());
@@ -107,6 +123,15 @@ public final class PhoneLineShizukuAudioService extends IPhoneLineNativeAudioSer
             }
         }
         return out.toString();
+    }
+
+    private static void closeQuietly(java.io.Closeable closeable) {
+        if (closeable == null) return;
+        try {
+            closeable.close();
+        } catch (Throwable ignored) {
+            // Best-effort cleanup of leaked file descriptors.
+        }
     }
 
     @Override

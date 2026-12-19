@@ -955,4 +955,33 @@ describe("PhoneLineControlBridge security & revocation hardening", () => {
     });
     expect(response?.status).toBe(400);
   });
+
+  test("pushes settings_updated SSE events on connect and notifySettingsUpdated", async () => {
+    const { bridge } = makeBridge({
+      getLiveSettings: () => ({ revision: 3, answerRingDelay: 5, audioBackend: "native" }),
+    });
+    const { sse } = await openStream(bridge);
+
+    const connected = await sse.nextEvent();
+    expect(connected?.event).toBe("connected");
+
+    const initial = await sse.nextEvent();
+    expect(initial?.event).toBe("settings_updated");
+    expect(initial?.data).toMatchObject({
+      revision: 3,
+      answerRingDelay: 5,
+      audioBackend: "native",
+    });
+
+    bridge.notifySettingsUpdated({ revision: 4, answerRingDelay: 1, audioBackend: "vocalis" });
+    const updated = await sse.nextEvent();
+    expect(updated?.event).toBe("settings_updated");
+    expect(updated?.data).toMatchObject({
+      revision: 4,
+      answerRingDelay: 1,
+      audioBackend: "vocalis",
+    });
+
+    await sse.cancel();
+  });
 });

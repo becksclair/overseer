@@ -14,13 +14,16 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.ByteBuffer;
-import java.util.HashSet;
-import java.util.Set;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -60,8 +63,16 @@ final class PhoneLineNativeWebRtcSession {
     private static final int OPENAI_DATA_CHANNEL_ID = 4;
     private static final int MAX_SIGNALLING_RESPONSE_BYTES = 256 * 1024;
     private static final int TX_QUEUE_CAPACITY = 24;
+    // 40 ms @ 48 kHz mono PCM16 = 3840 bytes; drain any excess queued bytes on first RX callback.
+    private static final int MAX_INITIAL_RX_BACKLOG_BYTES = (SAMPLE_RATE / 25) * 2;
     private static final long CONTROL_ACK_TIMEOUT_MS = 10_000L;
     private static final long SHIZUKU_BIND_TIMEOUT_MS = 5_000L;
+
+    private static final ExecutorService TEARDOWN_EXECUTOR = Executors.newCachedThreadPool(r -> {
+        Thread t = new Thread(r, "overseer-native-call-teardown");
+        t.setDaemon(true);
+        return t;
+    });
 
     interface Listener {
         void onDuplexActive(String callId, String mode, String txStrategy);
@@ -93,8 +104,10 @@ final class PhoneLineNativeWebRtcSession {
         t.setDaemon(true);
         return t;
     });
+    private final Object stateLock = new Object();
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private final AtomicBoolean endedNotified = new AtomicBoolean(false);
+    private final AtomicBoolean drainedInitialRxBacklog = new AtomicBoolean(false);
     private final ArrayBlockingQueue<byte[]> txQueue = new ArrayBlockingQueue<>(TX_QUEUE_CAPACITY);
 
     private volatile double outputGainDb = 0.0;
@@ -141,64 +154,93 @@ final class PhoneLineNativeWebRtcSession {
     }
 
     void start() {
-        workerExecutor.execute(this::runStartSequence);
+        if (closed.get() || workerExecutor.isShutdown()) return;
+        try {
+            workerExecutor.execute(this::runStartSequence);
+        } catch (RejectedExecutionException ignored) {
+            // Session was stopped concurrently before start executed.
+        }
     }
 
+    /**
+     * Non-blocking session teardown safe to invoke on Android's {@code InCallService} main looper.
+     * Closes local pipe FDs and WebSocket immediately, schedules WebRTC disposal on main looper,
+     * and offloads all blocking native engine / Shizuku Binder / HTTP teardown to
+     * {@link #TEARDOWN_EXECUTOR}.
+     */
     void stop(String reason) {
         if (!closed.compareAndSet(false, true)) return;
         String finalReason = (reason == null || reason.isBlank()) ? "stopped" : reason;
 
-        // 1. Immediately unblock RX AudioBufferCallback and TX writer thread.
-        closeQuietly(rxInputStream);
-        rxInputStream = null;
-        closeQuietly(txOutputStream);
-        txOutputStream = null;
+        final InputStream rxIn;
+        final OutputStream txOut;
+        final Thread writer;
+        final PhoneLineNativeAudioEngine engine;
+        final IPhoneLineNativeAudioService svc;
+        final Shizuku.UserServiceArgs args;
+        final ServiceConnection conn;
+        final NativePhoneRtcPeer peer;
+        final WebSocket ws;
+        final String sid;
+        final int epoch;
+        final boolean shouldDeleteCall;
+
+        synchronized (stateLock) {
+            rxIn = this.rxInputStream;
+            this.rxInputStream = null;
+            txOut = this.txOutputStream;
+            this.txOutputStream = null;
+            writer = this.txWriterThread;
+            this.txWriterThread = null;
+            engine = this.localEngine;
+            this.localEngine = null;
+            svc = this.shizukuService;
+            this.shizukuService = null;
+            args = this.shizukuArgs;
+            this.shizukuArgs = null;
+            conn = this.shizukuConnection;
+            this.shizukuConnection = null;
+            peer = this.rtcPeer;
+            this.rtcPeer = null;
+            ws = this.controlSocket;
+            this.controlSocket = null;
+            sid = this.sessionId;
+            epoch = this.connectionEpoch;
+            shouldDeleteCall = this.openAiCallCreated && sid != null && epoch > 0;
+            this.openAiCallCreated = false;
+        }
+
+        // 1. Immediately unblock RX AudioBufferCallback and TX writer thread without blocking caller.
+        closeQuietly(rxIn);
+        closeQuietly(txOut);
         txQueue.clear();
-        Thread writer = txWriterThread;
-        txWriterThread = null;
         if (writer != null) {
             writer.interrupt();
         }
-
-        // 2. Stop cellular duplex engine (restores physical mic mute immediately).
-        PhoneLineNativeAudioEngine engine = localEngine;
-        localEngine = null;
-        if (engine != null) {
-            try {
-                engine.stop();
-            } catch (Throwable ignored) {
-                // Best-effort cleanup.
-            }
+        if (ws != null) {
+            closeWebSocketQuietly(ws);
         }
-        teardownShizukuService();
 
-        // 3. Dispose WebRTC peer on main looper.
-        NativePhoneRtcPeer peer = rtcPeer;
-        rtcPeer = null;
+        // 2. Dispose WebRTC peer on main looper.
         if (peer != null) {
             mainHandler.post(peer::closeCleanly);
         }
 
-        // 4. Close control socket and send best-effort DELETE /v1/openai/calls.
-        final String sid = sessionId;
-        final int epoch = connectionEpoch;
-        final boolean shouldDeleteCall = openAiCallCreated && sid != null && epoch > 0;
-        openAiCallCreated = false;
-
-        WebSocket ws = controlSocket;
-        controlSocket = null;
-        if (ws != null) {
-            try {
-                ws.close(1000, "call_ended");
-            } catch (Throwable ignored) {
-                // Ignore close errors.
-            }
-        }
-
-        if (shouldDeleteCall) {
-            Thread cleanup = new Thread(() -> deleteOpenAiCallQuietly(sid, epoch), "overseer-native-call-cleanup");
-            cleanup.setDaemon(true);
-            cleanup.start();
+        // 3. Offload all blocking teardown (engine thread joins, Binder IPC, HTTP DELETE) to background.
+        if (engine != null || svc != null || (args != null && conn != null) || shouldDeleteCall) {
+            TEARDOWN_EXECUTOR.execute(() -> {
+                if (engine != null) {
+                    try {
+                        engine.stop();
+                    } catch (Throwable ignored) {
+                        // Best-effort cleanup.
+                    }
+                }
+                teardownShizukuResources(svc, args, conn);
+                if (shouldDeleteCall) {
+                    deleteOpenAiCallQuietly(sid, epoch);
+                }
+            });
         }
 
         workerExecutor.shutdownNow();
@@ -214,31 +256,22 @@ final class PhoneLineNativeWebRtcSession {
             }
             SecureCredentialPlugin.DeviceConfig config = SecureCredentialPlugin.config(appContext);
 
-            // 1. Start native cellular audio duplex first so we know TX strategy & hold pipes ready.
-            String txStrategy = startDuplexPipes();
-            if (closed.get() || txStrategy == null) {
-                stop("duplex_start_failed");
-                return;
-            }
-
-            // 2. Notify controller right away so Vocalis yields and Desktop shows native audio pill.
-            if (listener != null && !closed.get()) {
-                listener.onDuplexActive(callId, mode, txStrategy);
-            }
-
-            // 3. Allocate a phone_call session over /v1/control WS.
+            // 1. Open /v1/control WS and allocate the phone_call session BEFORE starting cellular
+            //    VOICE_DOWNLINK pumping so pipes never accumulate ~680 ms of stale audio during
+            //    WS/ICE/OpenAI signaling setup.
             SessionAck ack = openControlSession(config);
             if (closed.get() || ack == null) {
                 stop("control_session_failed");
                 return;
             }
-            this.sessionId = ack.sessionId;
-            this.connectionEpoch = ack.connectionEpoch;
+            synchronized (stateLock) {
+                if (closed.get()) return;
+                this.sessionId = ack.sessionId;
+                this.connectionEpoch = ack.connectionEpoch;
+            }
 
-            // 4. Start TX writer thread before WebRTC answer arrives.
-            startTxWriterThread();
-
-            // 5. Open OpenAiRtcPeer on main looper and exchange SDP via POST /v1/openai/calls.
+            // 2. Create OpenAiRtcPeer on main looper and gather ICE offer; once POST /v1/openai/calls
+            //    succeeds, start duplex pipes right before applying the remote answer SDP.
             mainHandler.post(() -> startWebRtcPeer(config, ack.sessionId, ack.connectionEpoch));
         } catch (Throwable err) {
             Log.w(TAG, "Native phone-line session start failed: " + err.getMessage());
@@ -246,7 +279,14 @@ final class PhoneLineNativeWebRtcSession {
         }
     }
 
+    private record BoundShizuku(
+        IPhoneLineNativeAudioService service,
+        Shizuku.UserServiceArgs args,
+        ServiceConnection connection
+    ) {}
+
     private String startDuplexPipes() throws Exception {
+        if (closed.get()) return null;
         ParcelFileDescriptor[] rxPipe = ParcelFileDescriptor.createPipe();
         ParcelFileDescriptor[] txPipe = ParcelFileDescriptor.createPipe();
         ParcelFileDescriptor rxRead = rxPipe[0];
@@ -254,13 +294,14 @@ final class PhoneLineNativeWebRtcSession {
         ParcelFileDescriptor txRead = txPipe[0];
         ParcelFileDescriptor txWrite = txPipe[1];
 
+        InputStream rxIn = null;
+        OutputStream txOut = null;
         try {
-            this.rxInputStream = new ParcelFileDescriptor.AutoCloseInputStream(rxRead);
-            this.txOutputStream = new ParcelFileDescriptor.AutoCloseOutputStream(txWrite);
+            rxIn = new ParcelFileDescriptor.AutoCloseInputStream(rxRead);
+            txOut = new ParcelFileDescriptor.AutoCloseOutputStream(txWrite);
 
             if (PhoneLineNativeAudioCapability.MODE_PRIV_APP.equals(mode)) {
                 PhoneLineNativeAudioEngine engine = new PhoneLineNativeAudioEngine();
-                this.localEngine = engine;
                 PhoneLineNativeAudioEngine.StartResult result = engine.start(
                     appContext,
                     new ParcelFileDescriptor.AutoCloseOutputStream(rxWrite),
@@ -272,14 +313,43 @@ final class PhoneLineNativeWebRtcSession {
                         result.error() != null ? result.error() : "priv_app duplex start failed"
                     );
                 }
+                boolean alreadyClosed;
+                synchronized (stateLock) {
+                    alreadyClosed = closed.get();
+                    if (!alreadyClosed) {
+                        this.localEngine = engine;
+                        this.rxInputStream = rxIn;
+                        this.txOutputStream = txOut;
+                    }
+                }
+                if (alreadyClosed) {
+                    try {
+                        engine.stop();
+                    } catch (Throwable ignored) {
+                        // Best-effort cleanup after concurrent stop().
+                    }
+                    closeQuietly(rxIn);
+                    closeQuietly(txOut);
+                    return null;
+                }
                 return result.txStrategy();
             }
 
             if (PhoneLineNativeAudioCapability.MODE_SHIZUKU.equals(mode)) {
-                IPhoneLineNativeAudioService service = bindShizukuService();
+                BoundShizuku bound = bindShizukuService();
+                if (bound == null || closed.get()) {
+                    closeQuietly(rxWrite);
+                    closeQuietly(txRead);
+                    closeQuietly(rxIn);
+                    closeQuietly(txOut);
+                    if (bound != null) {
+                        teardownShizukuResources(bound.service(), bound.args(), bound.connection());
+                    }
+                    return null;
+                }
                 String rawJson;
                 try {
-                    rawJson = service.startDuplex(rxWrite, txRead, SAMPLE_RATE);
+                    rawJson = bound.service().startDuplex(rxWrite, txRead, SAMPLE_RATE);
                 } finally {
                     // Binder duplicated the remote FDs; close our local copies of the remote ends.
                     closeQuietly(rxWrite);
@@ -288,6 +358,20 @@ final class PhoneLineNativeWebRtcSession {
                 JSONObject res = new JSONObject(rawJson);
                 if (!res.optBoolean("ok", false)) {
                     throw new IllegalStateException(res.optString("error", "Shizuku duplex start failed"));
+                }
+                boolean alreadyClosed;
+                synchronized (stateLock) {
+                    alreadyClosed = closed.get();
+                    if (!alreadyClosed) {
+                        this.rxInputStream = rxIn;
+                        this.txOutputStream = txOut;
+                    }
+                }
+                if (alreadyClosed) {
+                    teardownShizukuResources(bound.service(), bound.args(), bound.connection());
+                    closeQuietly(rxIn);
+                    closeQuietly(txOut);
+                    return null;
                 }
                 String strategy = res.optString("txStrategy", "");
                 return strategy.isEmpty()
@@ -301,15 +385,16 @@ final class PhoneLineNativeWebRtcSession {
         } catch (Exception err) {
             closeQuietly(rxWrite);
             closeQuietly(txRead);
-            closeQuietly(rxInputStream);
-            closeQuietly(txOutputStream);
-            rxInputStream = null;
-            txOutputStream = null;
+            if (rxIn != null) closeQuietly(rxIn);
+            else closeQuietly(rxRead);
+            if (txOut != null) closeQuietly(txOut);
+            else closeQuietly(txWrite);
             throw err;
         }
     }
 
-    private IPhoneLineNativeAudioService bindShizukuService() throws Exception {
+    private BoundShizuku bindShizukuService() throws Exception {
+        if (closed.get()) return null;
         if (!Shizuku.pingBinder()) {
             throw new IllegalStateException("Shizuku binder is not running");
         }
@@ -327,39 +412,61 @@ final class PhoneLineNativeWebRtcSession {
         ServiceConnection connection = new ServiceConnection() {
             @Override
             public void onServiceConnected(ComponentName name, IBinder binder) {
-                if (binder != null && binder.pingBinder()) {
-                    ref.set(IPhoneLineNativeAudioService.Stub.asInterface(binder));
+                IPhoneLineNativeAudioService svc =
+                    (binder != null && binder.pingBinder())
+                        ? IPhoneLineNativeAudioService.Stub.asInterface(binder)
+                        : null;
+                boolean alreadyClosed;
+                synchronized (stateLock) {
+                    alreadyClosed = closed.get();
+                    if (!alreadyClosed && svc != null) {
+                        shizukuService = svc;
+                    }
+                }
+                if (alreadyClosed) {
+                    if (svc != null) {
+                        TEARDOWN_EXECUTOR.execute(() -> teardownShizukuResources(svc, args, this));
+                    }
+                } else if (svc != null) {
+                    ref.set(svc);
                 }
                 latch.countDown();
             }
 
             @Override
             public void onServiceDisconnected(ComponentName name) {
-                shizukuService = null;
+                synchronized (stateLock) {
+                    shizukuService = null;
+                }
                 if (!closed.get()) {
                     stop("shizuku_service_disconnected");
                 }
             }
         };
 
-        this.shizukuArgs = args;
-        this.shizukuConnection = connection;
+        synchronized (stateLock) {
+            if (closed.get()) return null;
+            this.shizukuArgs = args;
+            this.shizukuConnection = connection;
+        }
         Shizuku.bindUserService(args, connection);
 
         if (!latch.await(SHIZUKU_BIND_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
             throw new IllegalStateException("Timed out binding Shizuku native audio UserService");
         }
+        if (closed.get()) return null;
         IPhoneLineNativeAudioService bound = ref.get();
         if (bound == null) {
             throw new IllegalStateException("Shizuku native audio UserService binder unavailable");
         }
-        this.shizukuService = bound;
-        return bound;
+        return new BoundShizuku(bound, args, connection);
     }
 
-    private void teardownShizukuService() {
-        IPhoneLineNativeAudioService service = shizukuService;
-        shizukuService = null;
+    private static void teardownShizukuResources(
+        IPhoneLineNativeAudioService service,
+        Shizuku.UserServiceArgs args,
+        ServiceConnection conn
+    ) {
         if (service != null) {
             try {
                 service.stopDuplex();
@@ -367,10 +474,6 @@ final class PhoneLineNativeWebRtcSession {
                 // Service may already be gone.
             }
         }
-        Shizuku.UserServiceArgs args = shizukuArgs;
-        ServiceConnection conn = shizukuConnection;
-        shizukuArgs = null;
-        shizukuConnection = null;
         if (args != null && conn != null) {
             try {
                 Shizuku.unbindUserService(args, conn, true);
@@ -383,6 +486,7 @@ final class PhoneLineNativeWebRtcSession {
     private record SessionAck(String sessionId, int connectionEpoch) {}
 
     private SessionAck openControlSession(SecureCredentialPlugin.DeviceConfig config) throws Exception {
+        if (closed.get()) return null;
         String allocatedSessionId = "phone-line-native-" + UUID.randomUUID();
         String httpUrl = SecureCredentialPlugin.endpointFor(config, "/v1/control");
         String wsUrl = httpUrl
@@ -403,6 +507,11 @@ final class PhoneLineNativeWebRtcSession {
         WebSocket socket = Clients.WS.newWebSocket(request, new WebSocketListener() {
             @Override
             public void onOpen(@NonNull WebSocket ws, @NonNull Response response) {
+                if (closed.get()) {
+                    closeWebSocketQuietly(ws);
+                    ackLatch.countDown();
+                    return;
+                }
                 try {
                     JSONObject start = new JSONObject();
                     start.put("type", "start");
@@ -468,11 +577,23 @@ final class PhoneLineNativeWebRtcSession {
                 }
             }
         });
-        this.controlSocket = socket;
+
+        boolean alreadyClosed;
+        synchronized (stateLock) {
+            alreadyClosed = closed.get();
+            if (!alreadyClosed) {
+                this.controlSocket = socket;
+            }
+        }
+        if (alreadyClosed) {
+            closeWebSocketQuietly(socket);
+            return null;
+        }
 
         if (!ackLatch.await(CONTROL_ACK_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
             throw new IllegalStateException("Timed out waiting for control session ack");
         }
+        if (closed.get()) return null;
         if (errorRef.get() != null) {
             throw new IllegalStateException(errorRef.get());
         }
@@ -496,7 +617,10 @@ final class PhoneLineNativeWebRtcSession {
             }
         }, "overseer-native-call-tx-writer");
         writer.setDaemon(true);
-        txWriterThread = writer;
+        synchronized (stateLock) {
+            if (closed.get()) return;
+            this.txWriterThread = writer;
+        }
         writer.start();
     }
 
@@ -522,15 +646,32 @@ final class PhoneLineNativeWebRtcSession {
             adm.setSpeakerMute(true);
 
             NativePhoneRtcPeer peer = new NativePhoneRtcPeer(mainHandler, adm);
-            this.rtcPeer = peer;
-            peer.startOffer(offerSdp -> workerExecutor.execute(() -> exchangeSdp(config, sid, epoch, offerSdp, peer)));
+            boolean alreadyClosed;
+            synchronized (stateLock) {
+                alreadyClosed = closed.get();
+                if (!alreadyClosed) {
+                    this.rtcPeer = peer;
+                }
+            }
+            if (alreadyClosed) {
+                peer.closeCleanly();
+                return;
+            }
+            peer.startOffer(offerSdp -> {
+                if (closed.get() || workerExecutor.isShutdown()) return;
+                try {
+                    workerExecutor.execute(() -> exchangeSdpAndStartDuplex(config, sid, epoch, offerSdp, peer));
+                } catch (RejectedExecutionException ignored) {
+                    // Session stopped concurrently before SDP exchange could be scheduled.
+                }
+            });
         } catch (Throwable err) {
             Log.w(TAG, "Failed creating native WebRTC peer: " + err.getMessage());
             stop("webrtc_init_failed");
         }
     }
 
-    private void exchangeSdp(
+    private void exchangeSdpAndStartDuplex(
         SecureCredentialPlugin.DeviceConfig config,
         String sid,
         int epoch,
@@ -560,7 +701,18 @@ final class PhoneLineNativeWebRtcSession {
                 body,
                 MAX_SIGNALLING_RESPONSE_BYTES
             );
-            openAiCallCreated = true;
+
+            boolean alreadyClosed;
+            synchronized (stateLock) {
+                alreadyClosed = closed.get();
+                if (!alreadyClosed) {
+                    this.openAiCallCreated = true;
+                }
+            }
+            if (alreadyClosed) {
+                TEARDOWN_EXECUTOR.execute(() -> deleteOpenAiCallQuietly(sid, epoch));
+                return;
+            }
 
             String answerSdp = response.optString("answerSdp", "");
             if (answerSdp.isEmpty() || !answerSdp.startsWith("v=0")) {
@@ -572,11 +724,28 @@ final class PhoneLineNativeWebRtcSession {
                     outputGainDb = gainDb;
                 }
             }
+
+            // Start native cellular duplex pipes NOW (after OpenAI call creation succeeded) so
+            // VOICE_DOWNLINK audio flows fresh into WebRTC without 680 ms of stale queued bytes.
+            String txStrategy = startDuplexPipes();
+            if (closed.get() || txStrategy == null) {
+                stop("duplex_start_failed");
+                return;
+            }
+
+            startTxWriterThread();
+            if (listener != null && !closed.get()) {
+                listener.onDuplexActive(callId, mode, txStrategy);
+            }
             if (!closed.get()) {
-                mainHandler.post(() -> peer.applyRemoteAnswer(answerSdp));
+                mainHandler.post(() -> {
+                    if (!closed.get()) {
+                        peer.applyRemoteAnswer(answerSdp);
+                    }
+                });
             }
         } catch (Throwable err) {
-            Log.w(TAG, "Native phone-line SDP exchange failed: " + err.getMessage());
+            Log.w(TAG, "Native phone-line SDP/duplex setup failed: " + err.getMessage());
             stop("sdp_exchange_failed");
         }
     }
@@ -606,6 +775,10 @@ final class PhoneLineNativeWebRtcSession {
             return System.nanoTime();
         }
 
+        if (drainedInitialRxBacklog.compareAndSet(false, true)) {
+            drainStalePipeBytes(in, MAX_INITIAL_RX_BACKLOG_BYTES);
+        }
+
         byte[] chunk = new byte[capacity];
         int offset = 0;
         try {
@@ -631,6 +804,23 @@ final class PhoneLineNativeWebRtcSession {
             sleepQuietly(10L);
         }
         return System.nanoTime();
+    }
+
+    private void drainStalePipeBytes(InputStream in, int maxKeepBytes) {
+        try {
+            int available = in.available();
+            int toDrain = (available - maxKeepBytes) & ~1;
+            if (toDrain <= 0) return;
+            byte[] discard = new byte[Math.min(toDrain, 4096)];
+            int remaining = toDrain;
+            while (remaining > 0 && !closed.get()) {
+                int n = in.read(discard, 0, Math.min(remaining, discard.length));
+                if (n <= 0) break;
+                remaining -= n;
+            }
+        } catch (IOException ignored) {
+            // Non-fatal: pipe may not report available bytes or may have closed.
+        }
     }
 
     /**
@@ -713,6 +903,15 @@ final class PhoneLineNativeWebRtcSession {
         }
     }
 
+    private static void closeWebSocketQuietly(WebSocket ws) {
+        if (ws == null) return;
+        try {
+            ws.close(1000, "call_ended");
+        } catch (Throwable ignored) {
+            // Ignore close errors.
+        }
+    }
+
     private static void closeQuietly(java.io.Closeable closeable) {
         if (closeable == null) return;
         try {
@@ -724,11 +923,21 @@ final class PhoneLineNativeWebRtcSession {
 
     private final class NativePhoneRtcPeer extends OpenAiRtcPeer {
         private final JavaAudioDeviceModule adm;
-        private final Set<AudioTrack> attachedTracks = new HashSet<>();
+        // Retain strong references to remote AudioTrack wrappers by track ID until closeCleanly(),
+        // and NEVER call peer.getReceivers() (which disposes prior wrappers and removes sinks in
+        // libwebrtc 150.x).
+        private final Map<String, AudioTrack> attachedTracksById = new HashMap<>();
 
         NativePhoneRtcPeer(Handler main, JavaAudioDeviceModule adm) {
             super(main, true);
             this.adm = adm;
+        }
+
+        @Override
+        protected boolean useNativeRemoteTrackVolume() {
+            // Output gain is applied with soft-limiting in Java inside remoteAudioSink while the
+            // physical speaker stays muted; opting out avoids peer.getReceivers() sink disposal.
+            return false;
         }
 
         void startOffer(java.util.function.Consumer<String> onOffer) {
@@ -739,49 +948,57 @@ final class PhoneLineNativeWebRtcSession {
         }
 
         void applyRemoteAnswer(String answerSdp) {
-            acceptAnswer(answerSdp, remoteSdp -> {
-                adm.setSpeakerMute(true);
-                attachRemoteSinks();
-            });
+            if (closed.get() || peer == null) return;
+            acceptAnswer(answerSdp, remoteSdp -> adm.setSpeakerMute(true));
         }
 
         void closeCleanly() {
-            for (AudioTrack track : attachedTracks) {
+            for (AudioTrack track : attachedTracksById.values()) {
                 try {
                     track.removeSink(remoteAudioSink);
                 } catch (Throwable ignored) {
                     // Ignore sink removal failures on teardown.
                 }
             }
-            attachedTracks.clear();
+            attachedTracksById.clear();
             dispose();
         }
 
-        private void attachRemoteSinks() {
-            if (closed.get() || peer == null) return;
-            for (RtpReceiver receiver : peer.getReceivers()) {
-                MediaStreamTrack track = receiver.track();
-                if (track instanceof AudioTrack audioTrack && attachedTracks.add(audioTrack)) {
-                    audioTrack.addSink(remoteAudioSink);
-                }
-            }
+        private void attachAudioTrack(MediaStreamTrack track) {
+            if (closed.get() || !(track instanceof AudioTrack audioTrack)) return;
+            String id = audioTrack.id();
+            String key = (id != null && !id.isEmpty())
+                ? id
+                : ("track-" + System.identityHashCode(audioTrack));
+            if (attachedTracksById.containsKey(key)) return;
+            attachedTracksById.put(key, audioTrack);
+            audioTrack.addSink(remoteAudioSink);
         }
 
         @Override
         public void onAddStream(MediaStream stream) {
             super.onAddStream(stream);
+            List<AudioTrack> tracks =
+                (stream != null && stream.audioTracks != null)
+                    ? new ArrayList<>(stream.audioTracks)
+                    : List.of();
             post(() -> {
                 adm.setSpeakerMute(true);
-                attachRemoteSinks();
+                for (AudioTrack track : tracks) {
+                    attachAudioTrack(track);
+                }
             });
         }
 
         @Override
         public void onTrack(RtpTransceiver incoming) {
             super.onTrack(incoming);
+            if (incoming == null) return;
+            RtpReceiver receiver = incoming.getReceiver();
+            MediaStreamTrack track = receiver != null ? receiver.track() : null;
             post(() -> {
                 adm.setSpeakerMute(true);
-                attachRemoteSinks();
+                attachAudioTrack(track);
             });
         }
 

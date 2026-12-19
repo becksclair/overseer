@@ -28,6 +28,7 @@ export const phoneLineNativeAudioStatusSchema = z
     mode: phoneLineNativeAudioModeSchema,
     available: z.boolean(),
     active: z.boolean(),
+    audioBackend: phoneLineAudioBackendSchema.optional(),
     reason: z.string().trim().max(240).nullable().optional(),
     txStrategy: phoneLineNativeAudioTxStrategySchema.nullable().optional(),
   })
@@ -170,7 +171,7 @@ export const phoneLineSettingsUpdateSchema = z
       .int()
       .min(PHONE_LINE_MIN_ANSWER_RING_DELAY)
       .max(PHONE_LINE_MAX_ANSWER_RING_DELAY),
-    audioBackend: phoneLineAudioBackendSchema.default(DEFAULT_PHONE_LINE_SETTINGS.audioBackend),
+    audioBackend: phoneLineAudioBackendSchema.optional(),
     ownerPassphrase: z.union([phoneLinePassphraseInputSchema, z.null()]).optional(),
   })
   .strict();
