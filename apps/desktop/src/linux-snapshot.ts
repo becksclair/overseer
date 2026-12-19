@@ -856,13 +856,28 @@ export type LinuxBrowserUrlVerdict =
 const CANONICAL_DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u;
 const IPV4_MAPPED_IPV6_HEX_RE = /^\[::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})\]$/i;
 const IPV4_MAPPED_IPV6_QUAD_RE = /^\[::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})\]$/i;
+const IPV4_COMPAT_IPV6_HEX_RE = /^\[::([0-9a-f]{1,4}):([0-9a-f]{1,4})\]$/i;
+const SAFE_ABOUT_PAGES = new Set(["blank", "newtab", "home", "preferences", "settings", "about"]);
+const SAFE_INTERNAL_BROWSER_HOSTS = new Set([
+  "newtab",
+  "settings",
+  "extensions",
+  "flags",
+  "version",
+  "about",
+  "help",
+  "components",
+  "gpu",
+  "system",
+]);
 
 function normalizeLinuxParsedHost(hostname: string): string {
   const lower = hostname.trim().toLowerCase().replace(/\.$/u, "");
-  const hexMatch = IPV4_MAPPED_IPV6_HEX_RE.exec(lower);
-  if (hexMatch) {
-    const hi = Number.parseInt(hexMatch[1]!, 16);
-    const lo = Number.parseInt(hexMatch[2]!, 16);
+  const mappedOrCompatHex =
+    IPV4_MAPPED_IPV6_HEX_RE.exec(lower) ?? IPV4_COMPAT_IPV6_HEX_RE.exec(lower);
+  if (mappedOrCompatHex) {
+    const hi = Number.parseInt(mappedOrCompatHex[1]!, 16);
+    const lo = Number.parseInt(mappedOrCompatHex[2]!, 16);
     return `${(hi >>> 8) & 0xff}.${hi & 0xff}.${(lo >>> 8) & 0xff}.${lo & 0xff}`;
   }
   const quadMatch = IPV4_MAPPED_IPV6_QUAD_RE.exec(lower);
@@ -997,13 +1012,19 @@ export function evaluateLinuxBrowserUrl(
 
   if (parsed.protocol === "about:") {
     const page = parsed.pathname.toLowerCase();
-    if (!page) return { status: "unverified" };
+    if (!SAFE_ABOUT_PAGES.has(page) || parsed.search !== "") {
+      return { status: "unverified" };
+    }
     return { status: "allowed", originKey: `about:${page}` };
   }
 
   if (parsed.protocol === "chrome:" || parsed.protocol === "edge:") {
     const host = parsed.hostname.toLowerCase();
-    if (!trimmed.toLowerCase().startsWith(`${parsed.protocol}//`) || !host) {
+    if (
+      !trimmed.toLowerCase().startsWith(`${parsed.protocol}//`) ||
+      !SAFE_INTERNAL_BROWSER_HOSTS.has(host) ||
+      parsed.search !== ""
+    ) {
       return { status: "unverified" };
     }
     return { status: "allowed", originKey: `${parsed.protocol}//${host}` };

@@ -3231,6 +3231,11 @@ describe("Linux browser URL policy (linux.browser_url.v1 + linux.window_state.v1
       "chrome:settings",
       "edge:settings",
       "about:",
+      "about:reader?url=https://bank.example/login",
+      "about:srcdoc",
+      "about:neterror?u=https://bank.example/",
+      "chrome://history",
+      "chrome://settings?url=https://bank.example/",
       "file://",
       "file:relative/path",
       "file:////bank.example/share",
@@ -3242,7 +3247,7 @@ describe("Linux browser URL policy (linux.browser_url.v1 + linux.window_state.v1
     expect(parseLinuxDeniedDomains(["..bank.example.."]).malformed).toBe(true);
     expect(parseLinuxDeniedDomains(["bank%20.example"]).malformed).toBe(true);
 
-    // IPv4-mapped IPv6 addresses canonicalize to their embedded IPv4 address symmetrically.
+    // IPv4-mapped and IPv4-compatible IPv6 addresses canonicalize to their embedded IPv4 address symmetrically (leaving ::1 untouched).
     const ipv4Policy = parseLinuxDeniedDomains(["127.0.0.1", "::ffff:192.168.0.1"]);
     expect(ipv4Policy.malformed).toBe(false);
     expect(evaluateLinuxBrowserUrl("http://[::ffff:127.0.0.1]/secret", ipv4Policy)).toEqual({
@@ -3253,9 +3258,21 @@ describe("Linux browser URL policy (linux.browser_url.v1 + linux.window_state.v1
       status: "denied",
       host: "127.0.0.1",
     });
+    expect(evaluateLinuxBrowserUrl("http://[::127.0.0.1]/secret", ipv4Policy)).toEqual({
+      status: "denied",
+      host: "127.0.0.1",
+    });
+    expect(evaluateLinuxBrowserUrl("http://[0:0:0:0:0:0:7f00:1]/secret", ipv4Policy)).toEqual({
+      status: "denied",
+      host: "127.0.0.1",
+    });
     expect(evaluateLinuxBrowserUrl("http://192.168.0.1/admin", ipv4Policy)).toEqual({
       status: "denied",
       host: "192.168.0.1",
+    });
+    expect(evaluateLinuxBrowserUrl("http://[::1]/local", ipv4Policy)).toEqual({
+      status: "allowed",
+      originKey: "http://[::1]",
     });
   });
 
