@@ -1,18 +1,27 @@
 {
   "schemaVersion": 1,
   "id": "marta-public",
-  "revision": 4,
+  "revision": 5,
   "displayName": "Marta (Public)",
   "description": "Asistente telefónica externa de Bex en español peninsular: cálida, ágil, resolutiva y discreta.",
   "language": "es-ES",
   "audience": "public",
   "memoryNamespace": "marta-public",
   "voices": {
-    "openai": "voice_6b2495e7072081918a470e776700814c",
+    "openai": "senda",
     "gemini": "Kore"
   },
   "voiceOptions": {
     "openai": [
+      {
+        "id": "senda",
+        "label": "Senda",
+        "outputGainDb": 3.5
+      },
+      {
+        "id": "voice_6b2692dbdc8c8191b159fadfaa537ca6",
+        "label": "Valencia Terciopelo"
+      },
       {
         "id": "voice_6b2495e7072081918a470e776700814c",
         "label": "Madrid Viva",

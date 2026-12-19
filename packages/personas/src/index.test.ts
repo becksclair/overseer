@@ -59,10 +59,10 @@ describe("persona packages", () => {
         .toSorted((a, b) => a.id.localeCompare(b.id)),
     ).toEqual([
       { id: "base", revision: 5 },
-      { id: "kate-public", revision: 4, audience: "public" },
-      { id: "marta", revision: 3 },
-      { id: "marta-public", revision: 4, audience: "public" },
-      { id: "sky", revision: 11 },
+      { id: "kate-public", revision: 5, audience: "public" },
+      { id: "marta", revision: 4 },
+      { id: "marta-public", revision: 5, audience: "public" },
+      { id: "sky", revision: 12 },
     ]);
     const base = registry.get("base");
     const marta = registry.get("marta");
@@ -83,33 +83,54 @@ describe("persona packages", () => {
     expect(isPublicPersona(marta)).toBe(false);
     expect(isPublicPersona(katePublic)).toBe(true);
     expect(isPublicPersona(martaPublic)).toBe(true);
-    expect(marta.voiceOptions?.openai?.map((v) => v.label)).toEqual(["Madrid Viva", "Norte Clara"]);
-    expect(martaPublic.voiceOptions?.openai?.map((v) => v.label)).toEqual([
+    expect(marta.voiceOptions?.openai?.map((v) => v.label)).toEqual([
+      "Senda",
+      "Valencia Terciopelo",
       "Madrid Viva",
       "Norte Clara",
     ]);
-    expect(resolvePersonaVoice(martaPublic, "openai")).toBe(
-      "voice_6b2495e7072081918a470e776700814c",
-    );
-    expect(resolvePersonaVoiceOutputGainDb(marta, "openai")).toBe(5.5);
-    expect(resolvePersonaVoiceOutputGainDb(martaPublic, "openai")).toBe(5.5);
+    expect(martaPublic.voiceOptions?.openai?.map((v) => v.label)).toEqual([
+      "Senda",
+      "Valencia Terciopelo",
+      "Madrid Viva",
+      "Norte Clara",
+    ]);
+    expect(sky.voiceOptions?.openai?.map((v) => v.label)).toEqual(["Velvet Alto", "Marin"]);
+    expect(katePublic.voiceOptions?.openai?.map((v) => v.label)).toEqual(["Velvet Alto", "Marin"]);
+    expect(resolvePersonaVoice(martaPublic, "openai")).toBe("senda");
+    expect(resolvePersonaVoiceOutputGainDb(marta, "openai")).toBe(3.5);
+    expect(resolvePersonaVoiceOutputGainDb(martaPublic, "openai")).toBe(3.5);
+    expect(
+      resolvePersonaVoiceOutputGainDb(marta, "openai", "voice_6b2692dbdc8c8191b159fadfaa537ca6"),
+    ).toBe(0);
+    expect(
+      resolvePersonaVoiceOutputGainDb(marta, "openai", "voice_6b2495e7072081918a470e776700814c"),
+    ).toBe(5.5);
     expect(
       resolvePersonaVoiceOutputGainDb(marta, "openai", "voice_6b249545b0e881918315b31f2c7ba90b"),
     ).toBe(0);
-    expect(resolvePersonaVoiceOutputGainDb(katePublic, "openai")).toBe(0);
+    expect(resolvePersonaVoiceOutputGainDb(katePublic, "openai")).toBe(6);
+    expect(resolvePersonaVoiceOutputGainDb(sky, "openai")).toBe(6);
+    expect(resolvePersonaVoiceOutputGainDb(katePublic, "openai", "marin")).toBe(0);
     expect(
       resolvePersonaVoice(martaPublic, "openai", "voice_6b249545b0e881918315b31f2c7ba90b"),
     ).toBe("voice_6b249545b0e881918315b31f2c7ba90b");
+    expect(
+      resolvePersonaVoice(martaPublic, "openai", "voice_6b2692dbdc8c8191b159fadfaa537ca6"),
+    ).toBe("voice_6b2692dbdc8c8191b159fadfaa537ca6");
     expect(resolvePersonaVoice(martaPublic, "gemini")).toBe("Kore");
-    expect(resolvePersonaVoice(katePublic, "openai")).toBe("marin");
+    expect(resolvePersonaVoice(katePublic, "openai")).toBe(
+      "voice_6b268b111f54819186c1060a73ff5165",
+    );
+    expect(resolvePersonaVoice(katePublic, "openai", "marin")).toBe("marin");
     expect(resolvePersonaVoice(katePublic, "gemini")).toBe("Kore");
-    expect(resolvePersonaVoice(marta, "openai")).toBe("voice_6b2495e7072081918a470e776700814c");
+    expect(resolvePersonaVoice(marta, "openai")).toBe("senda");
     expect(resolvePersonaVoice(marta, "openai", "voice_6b249545b0e881918315b31f2c7ba90b")).toBe(
       "voice_6b249545b0e881918315b31f2c7ba90b",
     );
     expect(() => resolvePersonaVoice(marta, "openai", "marin")).toThrow("not allowed");
     expect(resolvePersonaVoice(marta, "openai", "marin", { fallbackToDefault: true })).toBe(
-      "voice_6b2495e7072081918a470e776700814c",
+      "senda",
     );
     expect(sky.effective.live.startsWith(sky.raw.live)).toBeTrue();
     expect(sky.effective.operator.startsWith(sky.raw.operator)).toBeTrue();

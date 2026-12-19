@@ -478,15 +478,28 @@ describe("control service", () => {
         expect.objectContaining({ id: "base", revision: 5 }),
         expect.objectContaining({
           id: "kate-public",
-          revision: 4,
+          revision: 5,
           language: "en",
           audience: "public",
+          voices: [
+            {
+              id: "voice_6b268b111f54819186c1060a73ff5165",
+              label: "Velvet Alto",
+              outputGainDb: 6,
+            },
+            { id: "marin", label: "Marin" },
+          ],
         }),
         expect.objectContaining({
           id: "marta",
-          revision: 3,
+          revision: 4,
           language: "es-ES",
           voices: [
+            { id: "senda", label: "Senda", outputGainDb: 3.5 },
+            {
+              id: "voice_6b2692dbdc8c8191b159fadfaa537ca6",
+              label: "Valencia Terciopelo",
+            },
             {
               id: "voice_6b2495e7072081918a470e776700814c",
               label: "Madrid Viva",
@@ -497,10 +510,15 @@ describe("control service", () => {
         }),
         expect.objectContaining({
           id: "marta-public",
-          revision: 4,
+          revision: 5,
           language: "es-ES",
           audience: "public",
           voices: [
+            { id: "senda", label: "Senda", outputGainDb: 3.5 },
+            {
+              id: "voice_6b2692dbdc8c8191b159fadfaa537ca6",
+              label: "Valencia Terciopelo",
+            },
             {
               id: "voice_6b2495e7072081918a470e776700814c",
               label: "Madrid Viva",
@@ -509,7 +527,18 @@ describe("control service", () => {
             { id: "voice_6b249545b0e881918315b31f2c7ba90b", label: "Norte Clara" },
           ],
         }),
-        expect.objectContaining({ id: "sky", revision: 11 }),
+        expect.objectContaining({
+          id: "sky",
+          revision: 12,
+          voices: [
+            {
+              id: "voice_6b268b111f54819186c1060a73ff5165",
+              label: "Velvet Alto",
+              outputGainDb: 6,
+            },
+            { id: "marin", label: "Marin" },
+          ],
+        }),
       ]);
       const defaults = await fetch(`${base}/settings/defaults`, { headers });
       expect(await defaults.json()).toEqual({ revision: 1, settings: DEFAULT_VOICE_SETTINGS });
@@ -2417,7 +2446,7 @@ describe("control service", () => {
           owner: scenario.owner,
           threadGeneration: 1,
           contextEpoch: 1,
-          persona: { id: "sky", revision: 11, displayName: "Kate" },
+          persona: { id: "sky", revision: 12, displayName: "Kate" },
         });
         if (scenario.provider === "gemini") {
           const instructions = session.livePersona.systemInstruction;
@@ -2432,7 +2461,11 @@ describe("control service", () => {
             systemInstruction: instructions,
             promptHash: createHash("sha256").update(instructions).digest("hex"),
           });
-        } else expect(session.livePersona).toEqual({ provider: "openai", voice: "marin" });
+        } else
+          expect(session.livePersona).toEqual({
+            provider: "openai",
+            voice: "voice_6b268b111f54819186c1060a73ff5165",
+          });
         expect(JSON.stringify(session)).not.toContain(persona.effective.operator);
         await inbox.next("event");
         const epoch = session.connectionEpoch as number;

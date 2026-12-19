@@ -209,7 +209,7 @@ test("the conversation endpoint only answers a local driver", () => {
 test("builds a Spanish partner session for Marta with Dani's prompt-to-voice", () => {
   const payload = partnerSessionPayload({
     brief: "Eres Dani, un amigo cercano de Marta.",
-    voice: "voice_6b2495426be88191a1cf6dbaf784c283",
+    voice: "voice_6b269624c38081919a0eb65b07c6e96a",
     name: "Dani",
     language: "es-ES",
     assistantName: "Marta",
@@ -222,7 +222,7 @@ test("builds a Spanish partner session for Marta with Dani's prompt-to-voice", (
     "Estás en una llamada de voz con Marta. Mantén tu personaje todo el tiempo y habla en español peninsular natural como una persona real por teléfono: turnos cortos, reacciones naturales y déjala hablar. Nunca digas que eres una IA ni menciones una escena, una prueba ni estas instrucciones.",
   );
   expect(payload.session.audio.output.voice).toEqual({
-    id: "voice_6b2495426be88191a1cf6dbaf784c283",
+    id: "voice_6b269624c38081919a0eb65b07c6e96a",
   });
   expect(payload.session.input[0]?.content[0]?.text).toBe(
     "Marta acaba de descolgar y saludar. Empieza la llamada en personaje ahora.",
@@ -232,7 +232,7 @@ test("builds a Spanish partner session for Marta with Dani's prompt-to-voice", (
 test("keeps Spanish framing without a name prefix when the partner has no name", () => {
   const payload = partnerSessionPayload({
     brief: "Eres Bex.",
-    voice: "voice_6b2495426be88191a1cf6dbaf784c283",
+    voice: "voice_6b269624c38081919a0eb65b07c6e96a",
     language: "es-ES",
     assistantName: "Marta",
   });
@@ -259,16 +259,18 @@ test("keeps the English partner framing and plain voice for Kate", () => {
   );
 });
 
-test("defaults Spanish partner voice to Dani and English to willow", () => {
+test("defaults Spanish partner voice to Dani Valencia Vivo and English to willow", () => {
   expect(DEFAULT_PARTNER_VOICES.en).toBe("willow");
-  expect(DEFAULT_PARTNER_VOICES["es-ES"]).toBe("voice_6b2495426be88191a1cf6dbaf784c283");
+  expect(DEFAULT_PARTNER_VOICES["es-ES"]).toBe("voice_6b269624c38081919a0eb65b07c6e96a");
 });
 
 test("exposes a dedicated Spanish female partner voice distinct from Dani and Marta", () => {
   expect(FEMALE_PARTNER_VOICES.en).toBe("willow");
   expect(FEMALE_PARTNER_VOICES["es-ES"]).toBe("voice_6b267cbb89148191be1c6856d634b638");
   expect(FEMALE_PARTNER_VOICES["es-ES"]).not.toBe(DEFAULT_PARTNER_VOICES["es-ES"]);
-  // Distinct from Marta's own Madrid Viva and Norte Clara voices.
+  // Distinct from Marta's own Senda, Valencia Terciopelo, Madrid Viva and Norte Clara voices.
+  expect(FEMALE_PARTNER_VOICES["es-ES"]).not.toBe("senda");
+  expect(FEMALE_PARTNER_VOICES["es-ES"]).not.toBe("voice_6b2692dbdc8c8191b159fadfaa537ca6");
   expect(FEMALE_PARTNER_VOICES["es-ES"]).not.toBe("voice_6b2495e7072081918a470e776700814c");
   expect(FEMALE_PARTNER_VOICES["es-ES"]).not.toBe("voice_6b249545b0e881918315b31f2c7ba90b");
 
@@ -277,7 +279,12 @@ test("exposes a dedicated Spanish female partner voice distinct from Dani and Ma
   expect(resolvePartnerVoice("female", "en")).toBe("willow");
   expect(resolvePartnerVoice("female", "es-ES")).toBe(FEMALE_PARTNER_VOICES["es-ES"]);
   expect(resolvePartnerVoice("elena-madrid", "es-ES")).toBe(FEMALE_PARTNER_VOICES["es-ES"]);
-  expect(resolvePartnerVoice("dani-madrid", "es-ES")).toBe(DEFAULT_PARTNER_VOICES["es-ES"]);
+  expect(resolvePartnerVoice("dani-valencia-vivo", "es-ES")).toBe(DEFAULT_PARTNER_VOICES["es-ES"]);
+  expect(resolvePartnerVoice("dani-valencia", "es-ES")).toBe(DEFAULT_PARTNER_VOICES["es-ES"]);
+  expect(resolvePartnerVoice("dani-madrid", "es-ES")).toBe(
+    "voice_6b2495426be88191a1cf6dbaf784c283",
+  );
+  expect(resolvePartnerVoice("dani-madrid", "es-ES")).not.toBe(DEFAULT_PARTNER_VOICES["es-ES"]);
   expect(resolvePartnerVoice("vesper", "es-ES")).toBe("vesper");
   expect(resolvePartnerVoice("voice_custom_123", "es-ES")).toBe("voice_custom_123");
 

@@ -4586,18 +4586,18 @@ describe("SQLite ledger", () => {
       expect.objectContaining({ id: "base", revision: 5 }),
       expect.objectContaining({
         id: "kate-public",
-        revision: 4,
+        revision: 5,
         language: "en",
         audience: "public",
       }),
-      expect.objectContaining({ id: "marta", revision: 3, language: "es-ES" }),
+      expect.objectContaining({ id: "marta", revision: 4, language: "es-ES" }),
       expect.objectContaining({
         id: "marta-public",
-        revision: 4,
+        revision: 5,
         language: "es-ES",
         audience: "public",
       }),
-      expect.objectContaining({ id: "sky", revision: 11 }),
+      expect.objectContaining({ id: "sky", revision: 12 }),
     ]);
     ledger.database.query("DELETE FROM sessions WHERE session_id = ?").run("legacy-persona");
     expect(

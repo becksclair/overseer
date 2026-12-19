@@ -91,13 +91,14 @@ bun run voice:selftest --partner .agents/skills/verify-overseer-voice/scenes/fli
   - English (Kate): Mary is `--partner-voice willow --partner-name Mary` and Joe is
     `--partner-voice vesper --partner-name Joe`.
   - Peninsular Spanish (Marta):
-    - Dani (male) is `--persona marta --partner-name Dani` (defaults to the custom Castilian
-      Prompt-to-Voice `dani-madrid`, `voice_6b2495426be88191a1cf6dbaf784c283`).
+    - Dani (male) is `--persona marta --partner-name Dani` (defaults to the custom Valencian
+      Prompt-to-Voice `dani-valencia-vivo`, `voice_6b269624c38081919a0eb65b07c6e96a`; aliases
+      `dani-valencia-vivo`, `dani-valencia`, and legacy `dani-madrid`).
     - Elena (female; also use for Bex in Spanish without `--partner-name`) is
       `--persona marta --partner-voice female` (or `--partner-voice elena-madrid` /
       `--partner-voice voice_6b267cbb89148191be1c6856d634b638`, custom Castilian Prompt-to-Voice
       `elena-madrid`, warm/crisp/slightly dry Madrid female voice distinct from Marta's
-      `Madrid Viva` and `Norte Clara`).
+      `Senda`, `Valencia Terciopelo`, `Madrid Viva`, and `Norte Clara`).
     - Any built-in or Prompt-to-Voice `voice_*` ID works.
 - `scenes/`:
   - `thanksgiving.md`: a friend who borrowed the phone, planning Thanksgiving. Warm and teasing,
