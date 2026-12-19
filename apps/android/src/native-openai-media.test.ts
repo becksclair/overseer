@@ -1,5 +1,5 @@
 import { expect, jest, mock, spyOn, test } from "bun:test";
-import { createMobilePrewarmController } from "./instant-connect-lifecycle.ts";
+import { createMobilePrewarmController, finalMobileHangup } from "./instant-connect-lifecycle.ts";
 import {
   AndroidOpenAiMedia,
   createSafeNativeInstantConnectHooks,
@@ -794,7 +794,20 @@ for (const outcome of [
         ].includes(outcome)
       ) {
         // No direct signal yet: cancellation or a failed offer must still have a hangup fence.
-        expect(retained).toHaveBeenCalledWith({ sessionId: "thread", connectionEpoch: 5 });
+        const claim = retained.mock.calls[0]?.[0];
+        const failedOffer = {
+          signalingStarted: false,
+          signalingIdentity: session,
+          callId: "voice0",
+        };
+        for (const media of [undefined, failedOffer]) {
+          expect(finalMobileHangup(media, claim, "voice0", undefined, session)).toEqual({
+            sessionId: "thread",
+            connectionEpoch: 5,
+            voiceCallId: "voice0",
+          });
+          expect(finalMobileHangup(media, undefined, "voice0", undefined, session)).toBeUndefined();
+        }
         expect(endRemoteCall.mock.calls).toEqual([
           [
             {

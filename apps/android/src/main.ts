@@ -144,7 +144,7 @@ import {
   type AssistantScreenStatus,
   type ScreenControl,
 } from "./assistant-screen.ts";
-import { createMobilePrewarmController } from "./instant-connect-lifecycle.ts";
+import { createMobilePrewarmController, finalMobileHangup } from "./instant-connect-lifecycle.ts";
 import {
   AndroidOpenAiMedia,
   createSafeNativeInstantConnectHooks,
@@ -3471,23 +3471,15 @@ async function releaseVoice(
   delete window.overseerAndroidOpenAiAcceptance;
   // Keep observing confirmed control epochs until the authenticated hangup is dispatched.
   openAiMedia = undefined;
-  const endingIdentity = endingMedia?.signalingStarted ? endingMedia.signalingIdentity : undefined;
-  const hangup =
-    repair && thread.identity?.sessionId === repair.sessionId
-      ? thread.identity
-      : endingIdentity &&
-          fallbackSignalingIdentity &&
-          endingIdentity.sessionId === fallbackSignalingIdentity.sessionId
-        ? endingIdentity.connectionEpoch >= fallbackSignalingIdentity.connectionEpoch
-          ? endingIdentity
-          : fallbackSignalingIdentity
-        : (endingIdentity ?? fallbackSignalingIdentity ?? endingMedia?.signalingIdentity);
-  if (signal && hangup && (repair || fallbackSignalingIdentity || endingMedia?.signalingStarted))
-    await Native.endOpenAiCall({
-      sessionId: hangup.sessionId,
-      connectionEpoch: hangup.connectionEpoch,
-      voiceCallId: repair?.callId ?? endingMedia?.callId ?? fallbackCallId,
-    }).catch((error) => {
+  const hangup = finalMobileHangup(
+    endingMedia,
+    fallbackSignalingIdentity,
+    fallbackCallId,
+    repair,
+    thread.identity,
+  );
+  if (signal && hangup)
+    await Native.endOpenAiCall(hangup).catch((error) => {
       endError ??= error;
     });
   try {

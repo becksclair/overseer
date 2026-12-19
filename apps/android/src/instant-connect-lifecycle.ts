@@ -11,6 +11,34 @@ export type PrewarmSession = Pick<
   "sessionId" | "connectionEpoch" | "openaiDataChannelId" | "provider"
 >;
 
+type SignalingIdentity = AndroidOpenAiMedia["signalingIdentity"];
+
+/** A recovery DELETE leaves a logical claim even if the next peer never reaches signaling. */
+export function finalMobileHangup(
+  media: Pick<AndroidOpenAiMedia, "signalingStarted" | "signalingIdentity" | "callId"> | undefined,
+  retained: SignalingIdentity | undefined,
+  callId: string | undefined,
+  repair: { sessionId: string; callId: string } | undefined,
+  control: SignalingIdentity | undefined,
+) {
+  const posted = media?.signalingStarted ? media.signalingIdentity : undefined;
+  if (!repair && !posted && !retained) return;
+  let target = posted ?? retained ?? media?.signalingIdentity;
+  if (repair && control?.sessionId === repair.sessionId) target = control;
+  else if (
+    target &&
+    retained?.sessionId === target.sessionId &&
+    retained.connectionEpoch > target.connectionEpoch
+  )
+    target = retained;
+  if (!target) return;
+  return {
+    sessionId: target.sessionId,
+    connectionEpoch: target.connectionEpoch,
+    voiceCallId: repair?.callId ?? media?.callId ?? callId,
+  };
+}
+
 export type MobilePrewarmActivationOutcome =
   | {
       status: "activated";
@@ -57,7 +85,7 @@ export interface MobileWarmAdoptOptions {
     candidate: AndroidOpenAiMedia,
     signalingIdentity: { sessionId: string; connectionEpoch: number },
   ) => void;
-  onRecoveryClaim: (identity: { sessionId: string; connectionEpoch: number }) => void;
+  onRecoveryClaim: (identity: SignalingIdentity) => void;
   onRollbackCommitFailure: (candidate: AndroidOpenAiMedia) => void;
   endRemoteCall: (options: {
     sessionId: string;
