@@ -61,7 +61,7 @@ describe("persona packages", () => {
       { id: "base", revision: 6 },
       { id: "kate-public", revision: 6, audience: "public" },
       { id: "marta", revision: 5 },
-      { id: "marta-public", revision: 6, audience: "public" },
+      { id: "marta-public", revision: 7, audience: "public" },
       { id: "sky", revision: 13 },
     ]);
     const base = registry.get("base");
@@ -273,6 +273,28 @@ describe("persona packages", () => {
     expect(martaPublic.raw.live).toMatch(/Nunca respondas «Sí»/i);
     expect(martaPublic.raw.live).toMatch(/títulos de eventos del calendario/i);
     expect(martaPublic.raw.live).toMatch(/dirección de entrega/i);
+    for (const cue of [
+      "«a ver…»",
+      "«mmm»",
+      "«espera un segundito»",
+      "«uy, genial»",
+      "risita ligera",
+    ]) {
+      expect(martaPublic.raw.live).toContain(cue);
+    }
+    expect(martaPublic.raw.live).toContain("El silencio por sí solo no indica una espera");
+    expect(martaPublic.raw.live).not.toMatch(/Si salta un buzón[^\n]*Rebecca/i);
+    expect(martaPublic.raw.live).toContain("Claro, espero");
+    expect(martaPublic.raw.live).toContain("Perfecto, gracias");
+    expect(martaPublic.raw.live).toContain("send_dtmf");
+    expect(martaPublic.raw.live).toContain("buzón de voz");
+    expect(martaPublic.raw.live).toContain("cuelga enseguida con `end_phone_call`");
+    expect(martaPublic.raw.live).toContain("treinta y ocho con cuarenta");
+    expect(martaPublic.raw.live).toContain("2.º A");
+    expect(martaPublic.raw.live).toContain("cambia al inglés");
+    expect(martaPublic.raw.live).toContain("llamadas de vuelta entrantes");
+    expect(martaPublic.raw.live).toContain("portería");
+    expect(martaPublic.raw.live).toContain("anotar el recado para Rebecca");
     expect(martaPublic.raw.live).not.toMatch(/\b(fuck|shit|bullshit|filthy|joder|mierda)\b/i);
 
     expect(DEFAULT_PUBLIC_SURNAMES).toEqual({
