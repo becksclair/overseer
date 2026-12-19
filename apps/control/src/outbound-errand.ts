@@ -62,6 +62,7 @@ import type { PhoneLineSettingsRecord } from "./phone-line-settings.ts";
 import {
   extractSpeakerAttributedOutcome,
   confirmedInterval,
+  jobTickets,
   mergeAcceptedTerms,
   type PhoneOutcomeExtraction,
 } from "./phone-outcome-extractor.ts";
@@ -217,6 +218,7 @@ export type OutboundCallBrief = Readonly<{
 }>;
 
 export type PendingOutboundCallContext = Readonly<{
+  dialEffectKey?: string;
   errandId: string;
   attemptToken: string;
   kind: "errand" | "owner_callback";
@@ -240,6 +242,7 @@ export type PendingOutboundCallContext = Readonly<{
 export type ActiveOutboundErrandSession = PendingOutboundCallContext & {
   phoneSessionId: string;
   connectedAt: string;
+  ending?: boolean;
   escalated: boolean;
   escalationCount: number;
   lastEscalation?: OwnerPhoneEscalation;
@@ -341,6 +344,7 @@ export type OutboundErrandOrchestratorOptions = {
   retainHindsight?: (input: OwnerHindsightRetainInput) => Promise<boolean>;
   readSessionEvents?: (sessionId: string) => readonly EventEnvelope[];
   readSessionThreadGeneration?: (sessionId: string) => number;
+  isSessionExcludedFromHindsight?: (sessionId: string, generation: number) => boolean;
   injectLiveCallContext?: (input: {
     phoneSessionId: string;
     brief: string;
@@ -1115,10 +1119,10 @@ function buildFallbackConstraints(
   const checkStatusRule = options?.checkStatusFirst
     ? targetLanguage === "es-ES"
       ? [
-          "COMPRUEBA EL ESTADO PRIMERO — NO HAGAS UN PEDIDO DUPLICADO. La llamada anterior se interrumpió sin confirmación clara; verifica primero con el local si el pedido o reserva ya quedó registrado antes de confirmar nada nuevo.",
+          "COMPRUEBA EL ESTADO PRIMERO — NO HAGAS UN PEDIDO DUPLICADO. Solo consulta el estado. No hagas ni cambies ningún pedido, reserva o compromiso, aunque no encuentren el anterior.",
         ]
       : [
-          "CHECK STATUS FIRST — DO NOT PLACE A DUPLICATE ORDER. The prior call ended without clear confirmation; verify with the venue whether the previous order or booking already went through before confirming anything new.",
+          "CHECK STATUS FIRST — DO NOT PLACE A DUPLICATE ORDER. Status inquiry only. Never create or change an order, booking or commitment, even if the venue cannot find the original.",
         ]
     : [];
 
@@ -1429,14 +1433,6 @@ function normalizeStoredCode(code: string): string {
     .toLowerCase();
 }
 
-const tickets = (text: string) =>
-  Array.from(
-    text.matchAll(
-      /\b(?:ticket|expediente|job|parte|orden de reparación)\s*(?:number|no\.?|número|id)?\s*[:#-]?\s*((?=[a-z0-9-]*\d)[a-z0-9-]+)\b/giu,
-    ),
-    (m) => normalizeStoredCode(m[1]!),
-  );
-
 function extractMatterStems(text: string): Set<string> {
   const stems = new Set<string>();
   const tokens = text
@@ -1504,8 +1500,9 @@ function evaluateCallbackCorroboration(
   // A different job identifier vetoes even a strong topic match. A newly
   // issued confirmation code is distinct from the existing job ticket.
 
-  const jobs = tickets(errand.goal);
-  const reported = tickets(clues.transcriptText ?? "");
+  const jobs = jobTickets(errand.goal).map(normalizeStoredCode);
+  const reported = jobTickets(clues.transcriptText ?? "").map(normalizeStoredCode);
+  for (const job of jobs) storedCodes.add(job);
   if (
     (storedCodes.size || jobs.length) &&
     reported.some((code) => !(jobs.length ? jobs.includes(code) : storedCodes.has(code)))
@@ -1961,6 +1958,15 @@ export class OutboundErrandOrchestrator {
     }
   }
 
+  #excludedFromMemory(sessionId: string) {
+    return (
+      this.#options.isSessionExcludedFromHindsight?.(
+        sessionId,
+        this.#options.readSessionThreadGeneration?.(sessionId) ?? 1,
+      ) === true
+    );
+  }
+
   /** Underlying durable SQLite errand, inbox, and decision card store. */
   get store(): PhoneErrandStore {
     return this.#store;
@@ -2045,6 +2051,11 @@ export class OutboundErrandOrchestrator {
   }
 
   /** Returns the active bound outbound errand for a live `phone_call` session, if any. */
+  markCallEnding(phoneSessionId: string): void {
+    const active = this.#activeByPhoneSessionId.get(phoneSessionId);
+    if (active) active.ending = true;
+  }
+
   activeCallForSession(phoneSessionId: string): ActiveOutboundErrandSession | undefined {
     return this.#activeByPhoneSessionId.get(phoneSessionId);
   }
@@ -2476,7 +2487,8 @@ export class OutboundErrandOrchestrator {
       if (!errand || ["confirmed", "declined", "cancelled", "failed"].includes(errand.state))
         return { ok: true, status: "stale" };
       const live = Array.from(this.#activeByPhoneSessionId.values()).some(
-        (active) => active.errandId === pending.errandId && active.kind === "errand",
+        (active) =>
+          !active.ending && active.errandId === pending.errandId && active.kind === "errand",
       );
       if (
         !answerText ||
@@ -2768,6 +2780,8 @@ export class OutboundErrandOrchestrator {
     this.#activeByPhoneSessionId.set(input.phoneSessionId, active);
     if (active.kind === "errand") {
       this.#ensureErrandPersisted(active, "active");
+      if (active.dialEffectKey)
+        this.#store.completeEffect(active.dialEffectKey, input.phoneSessionId, connectedAt);
       this.#store.updateErrand(active.errandId, {
         state: "active",
         outcomeClassification: null,
@@ -3687,7 +3701,10 @@ export class OutboundErrandOrchestrator {
       errandId: activeErrand.errandId,
       sessionId: activeErrand.originatingSessionId,
       title: truncateChars(`Decision needed — ${activeErrand.brief.venueName}`, 160),
-      question: truncateChars(cleanEscalation.question, 600),
+      question:
+        cleanEscalation.summary === cleanEscalation.question
+          ? cleanEscalation.question
+          : cleanEscalation.summary + " — " + cleanEscalation.question,
       lockScreenPrompt: "Phone errand needs your decision",
       urgency: cleanEscalation.urgency,
       options: [
@@ -3985,7 +4002,7 @@ export class OutboundErrandOrchestrator {
     // Dialing an enrolled number proves neither identity nor intent. Outbound calls
     // remain external_public: only the private, targeted decision may resume the job.
     if (active.kind === "owner_callback") {
-      if (active.parentErrandId) {
+      if (active.parentErrandId && this.#store.getErrand(active.parentErrandId)) {
         const nowIso = this.#now().toISOString();
         this.#store.recordAttemptIfAbsent({
           errandId: active.parentErrandId,
@@ -3996,7 +4013,6 @@ export class OutboundErrandOrchestrator {
           startedAt: active.connectedAt,
           endedAt: nowIso,
           connected,
-          outcomeClassification: "unanswered",
           scrubbedSummary: "Owner notification call ended; awaiting private decision.",
           createdAt: nowIso,
         });
@@ -4059,9 +4075,10 @@ export class OutboundErrandOrchestrator {
         ? collapseWhitespace(await scrubStrict(rawOutcome.openQuestion, scrubOpts))
         : undefined;
 
-      const cleanLearnedMemory = rawOutcome.learnedMemory
-        ? await sanitizeMemoryForHindsightRetention(rawOutcome.learnedMemory, scrubOpts)
-        : undefined;
+      const cleanLearnedMemory =
+        rawOutcome.learnedMemory && !this.#excludedFromMemory(active.originatingSessionId)
+          ? await sanitizeMemoryForHindsightRetention(rawOutcome.learnedMemory, scrubOpts)
+          : undefined;
 
       const outcome: OutboundCallOutcome = this.#store.pendingOutcome(active.phoneSessionId) ?? {
         ...rawOutcome,
@@ -4223,17 +4240,13 @@ export class OutboundErrandOrchestrator {
       // 2. Tracked `00 System/Now.md` upsert (deduplicated by errandId) or exact closure when resolved.
       let nowFollowupAppended = false;
       let nowFollowupSection: NowFollowupSection | undefined;
-      if (
-        (attemptRecord.created || persistedErrand.state === outcome.errandState) &&
-        outcome.followupNeeded &&
-        outcome.followupSection &&
-        outcome.followupEntry
-      ) {
+      if (outcome.followupNeeded && outcome.followupSection && outcome.followupEntry) {
         const written = await this.#upsertNowFollowupIdempotent(
           persistedErrand,
           attemptKey,
           outcome.followupSection,
           outcome.followupEntry,
+          active.phoneSessionId,
         );
         if (written.executed) {
           nowFollowupAppended = true;
@@ -4512,9 +4525,10 @@ export class OutboundErrandOrchestrator {
       const scrubbedOpenQuestion = rawOutcome.openQuestion
         ? collapseWhitespace(await scrubStrict(rawOutcome.openQuestion, scrubOpts))
         : undefined;
-      const cleanLearnedMemory = rawOutcome.learnedMemory
-        ? await sanitizeMemoryForHindsightRetention(rawOutcome.learnedMemory, scrubOpts)
-        : undefined;
+      const cleanLearnedMemory =
+        rawOutcome.learnedMemory && !this.#excludedFromMemory(matchedErrand.originatingSessionId)
+          ? await sanitizeMemoryForHindsightRetention(rawOutcome.learnedMemory, scrubOpts)
+          : undefined;
 
       const savedOutcome = this.#store.pendingOutcome(input.phoneSessionId);
       const outcome: OutboundCallOutcome = savedOutcome ?? {
@@ -4602,16 +4616,13 @@ export class OutboundErrandOrchestrator {
         );
         nowFollowupClosed = closed.executed;
         if (!closed.complete) allEffectsComplete = false;
-      } else if (
-        updatedErrand.state === outcome.errandState &&
-        outcome.followupSection &&
-        outcome.followupEntry
-      ) {
+      } else if (outcome.followupSection && outcome.followupEntry) {
         const updated = await this.#upsertNowFollowupIdempotent(
           updatedErrand,
           effectSuffix,
           outcome.followupSection,
           outcome.followupEntry,
+          input.phoneSessionId,
         );
         nowFollowupUpdated = updated.executed;
         if (!updated.complete) allEffectsComplete = false;
@@ -4833,6 +4844,7 @@ export class OutboundErrandOrchestrator {
     for (const errand of overdueCallbacks) {
       if (
         this.#callbackQueues.has(errand.errandId) ||
+        this.#inboundCallbacksBySessionId.size > 0 ||
         this.#store.getErrand(errand.errandId)?.state !== "awaiting_venue_callback"
       )
         continue;
@@ -5214,7 +5226,47 @@ export class OutboundErrandOrchestrator {
     return this.#store.findByActivePhoneSessionId(phoneSessionId)?.errandId;
   }
 
-  async #upsertNowFollowupIdempotent(
+  readonly #noteWrites = new Map<string, Promise<unknown>>();
+  async #serializeNote<T>(id: string, write: () => Promise<T>): Promise<T> {
+    const previous = this.#noteWrites.get(id) ?? Promise.resolve();
+    const next = previous.then(write, write);
+    this.#noteWrites.set(id, next);
+    try {
+      return await next;
+    } finally {
+      if (this.#noteWrites.get(id) === next) this.#noteWrites.delete(id);
+    }
+  }
+
+  #upsertNowFollowupIdempotent(
+    errand: PhoneErrandRecord,
+    effectSuffix: string,
+    section: NowFollowupSection,
+    entry: string,
+    sessionId?: string,
+  ) {
+    return this.#serializeNote(errand.errandId, async () => {
+      const latest = this.#store.getErrand(errand.errandId);
+      if (
+        !latest ||
+        latest.state === "cancelled" ||
+        (sessionId && !this.#store.isLatestVenueAttempt(errand.errandId, sessionId))
+      )
+        return { executed: false, complete: true };
+      return this.#writeOpenNote(latest, effectSuffix, section, entry);
+    });
+  }
+
+  #closeNowFollowupIdempotent(
+    errand: PhoneErrandRecord,
+    effectSuffix: string,
+    resolutionNote?: string,
+  ) {
+    return this.#serializeNote(errand.errandId, () =>
+      this.#writeClosedNote(errand, effectSuffix, resolutionNote),
+    );
+  }
+  async #writeOpenNote(
     errand: PhoneErrandRecord,
     effectSuffix: string,
     section: NowFollowupSection,
@@ -5287,7 +5339,7 @@ export class OutboundErrandOrchestrator {
     }
   }
 
-  async #closeNowFollowupIdempotent(
+  async #writeClosedNote(
     errand: PhoneErrandRecord,
     effectSuffix: string,
     resolutionNote?: string,
@@ -5461,7 +5513,9 @@ export class OutboundErrandOrchestrator {
 
       const briefBase: Omit<OutboundCallBrief, "renderedPrompt"> = {
         errandId: errand.errandId,
-        goal: sanitizeClientNameForExternalParty(errand.goal, officialBusiness),
+        goal: options.checkStatusFirst
+          ? "Check existing status only; no new commitments."
+          : sanitizeClientNameForExternalParty(errand.goal, officialBusiness),
         venueName: sanitizeClientNameForExternalParty(errand.venueName, officialBusiness),
         phoneNumber: errand.normalizedPhone,
         targetLanguage: target.targetLanguage,
@@ -5469,10 +5523,20 @@ export class OutboundErrandOrchestrator {
         personaDisplayName: target.personaDisplayName,
         voice: target.voice,
         orderOrDetails: sanitizeClientNameForExternalParty(
-          renderedOrderOrDetails,
+          options.checkStatusFirst
+            ? [
+                "Verify the existing request only.",
+                errand.acceptedTerms?.confirmationReference,
+                ...ownerNotes.map((instruction) => "Reference only: " + instruction),
+              ]
+                .filter(Boolean)
+                .join(" — ")
+            : renderedOrderOrDetails,
           officialBusiness,
         ),
-        ...(errand.brief?.theUsual ? { theUsual: errand.brief.theUsual } : {}),
+        ...(!options.checkStatusFirst && errand.brief?.theUsual
+          ? { theUsual: errand.brief.theUsual }
+          : {}),
         ...(errand.brief?.preferredTime ? { preferredTime: errand.brief.preferredTime } : {}),
         ...(errand.brief?.openingHours ? { openingHours: errand.brief.openingHours } : {}),
         ...(errand.brief?.venueAddress ? { venueAddress: errand.brief.venueAddress } : {}),
@@ -5508,7 +5572,8 @@ export class OutboundErrandOrchestrator {
         !current ||
         current.state !== errand.state ||
         current.updatedAt !== errand.updatedAt ||
-        this.#callbackQueues.has(errand.errandId)
+        this.#callbackQueues.has(errand.errandId) ||
+        this.#inboundCallbacksBySessionId.size > 0
       ) {
         this.#store.failEffect(options.effectKey);
         return "superseded";
@@ -5531,6 +5596,7 @@ export class OutboundErrandOrchestrator {
         updatedAt: nowIso,
       });
       this.registerPendingOutboundCall({
+        dialEffectKey: options.effectKey,
         errandId: errand.errandId,
         kind: "errand",
         originatingSessionId: errand.originatingSessionId,
@@ -5646,7 +5712,7 @@ export class OutboundErrandOrchestrator {
             venueAddress: undefined,
             theUsual: undefined,
             ownerInstructions: undefined,
-            orderOrDetails: errand.goal,
+            orderOrDetails: errand.brief.orderOrDetails,
             phoneNumber: altPhone,
             checkStatusFirst: false,
             pendingDialReason: "alternate_venue",

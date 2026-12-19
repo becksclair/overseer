@@ -141,6 +141,43 @@ describe("extractSpeakerAttributedOutcome", () => {
     }
   });
 
+  test("transaction acceptance, pickup corrections and calendar dates are field-specific", () => {
+    const booking = extract(
+      "Your reservation is confirmed for Saturday at 18:00. We are closed on Sunday",
+      "Book dinner",
+    );
+    expect(booking.date).toBe("Saturday");
+    expect(booking.facts.some((f) => f.field === "decline_reason")).toBe(false);
+    expect(
+      extract("Payment confirmed at 09:00. Price is 52 euros. Pickup still unknown.").etaOrTime,
+    ).toBeUndefined();
+    expect(
+      extract("The price is 52 euros. Pickup confirmed tomorrow from 18:00 to 18:30.")
+        .classification,
+    ).toBe("confirmed");
+    const corrected = extractSpeakerAttributedOutcome(
+      [
+        turn("UserTurnFinal", "It will be ready at 18:00. Price is 52 euros."),
+        turn("UserTurnFinal", "Correction: at 19:00."),
+      ],
+      true,
+      baseContext,
+    );
+    expect(corrected.etaOrTime).toContain("19:00");
+    expect(
+      extract(
+        "We could have it ready at 18:00 for 20 euros. Do you want us to place the order?",
+        "Order a pizza",
+      ).commitmentEvidence,
+    ).toBe(false);
+    expect(
+      extractSpeakerAttributedOutcome(
+        [turn("AssistantTurnFinal", "Price is 20 euros?"), turn("UserTurnFinal", "Yes.")],
+        true,
+        { ...baseContext, goal: "Order a pizza" },
+      ).classification,
+    ).not.toBe("confirmed");
+  });
   test("only affirmative requested facts complete a callback; quotes do not place orders", () => {
     for (const text of [
       "It will not be ready at 18:00. The price is 52 euros.",
@@ -356,7 +393,7 @@ describe("extractSpeakerAttributedOutcome", () => {
       turn("AssistantTurnFinal", "¿Tienen orgánicas? Si sí, póngalas por favor."),
       turn(
         "UserTurnFinal",
-        "Sí, ponemos sustitución por pastillas orgánicas, confirmado para hoy a las 18:00 por 49 €.",
+        "Sí, ponemos sustitución por pastillas orgánicas, recogida confirmada para hoy a las 18:00 por 49 €.",
       ),
     ];
     const outcome = extractSpeakerAttributedOutcome(events, true, baseContext);
@@ -415,6 +452,9 @@ describe("extractSpeakerAttributedOutcome", () => {
     ).toBeUndefined();
     for (const summary of [
       "68 € plus a 5 € delivery fee.",
+      "68 plus 5 euros for delivery.",
+      "The quote is 45 €. They want to keep my card on file.",
+      "Oat milk is unavailable; shop can do whole milk for 4 €.",
       "68 € plus 5 € delivery.",
       "The order is 68 euros plus 5 euros for delivery.",
       "68 € más un suplemento de 5 €.",
@@ -440,6 +480,15 @@ describe("extractSpeakerAttributedOutcome", () => {
         ),
       ).toBeUndefined();
     }
+    expect(
+      tryResolveEscalationByStandingPolicy(
+        { maxBudgetEur: 70, maxFeeEur: 10, approvedSubstitutions: ["organic pads"] },
+        {
+          summary: "The repair is 65 € plus 10 € for organic pads.",
+          question: "Substitute with organic pads?",
+        },
+      ),
+    ).toBeUndefined();
     // Fee within maxFeeEur AND total within maxBudgetEur IS authorized!
     expect(
       tryResolveEscalationByStandingPolicy(

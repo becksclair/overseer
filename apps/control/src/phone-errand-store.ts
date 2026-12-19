@@ -1048,6 +1048,15 @@ export class PhoneErrandStore {
     return row ? (JSON.parse(row.pending_outcome_json) as OutboundCallOutcome) : undefined;
   }
 
+  isLatestVenueAttempt(errandId: string, sessionId: string) {
+    const row = this.#database
+      .query<{ id: string }, [string]>(
+        "SELECT phone_session_id AS id FROM phone_errand_attempts WHERE errand_id=? AND outcome_classification IS NOT NULL ORDER BY rowid DESC LIMIT 1",
+      )
+      .get(errandId);
+    return !row || row.id === sessionId;
+  }
+
   pendingWrapups() {
     return this.#database
       .query<{ sessionId: string; direction: string }, []>(

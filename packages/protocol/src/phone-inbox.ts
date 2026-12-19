@@ -127,7 +127,7 @@ export const phoneDecisionCardSchema = z
     sessionId: boundedSafeString(160),
     revision: z.number().int().positive(),
     title: boundedSafeString(160),
-    question: boundedSafeString(600),
+    question: boundedSafeString(1_003),
     lockScreenPrompt: lockScreenSafeString(160),
     urgency: phoneDecisionCardUrgencySchema,
     state: phoneDecisionCardStateSchema,

@@ -2075,6 +2075,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       if (connection?.sessionChannel === "phone_call") connection.sessionChannel = "standard";
       service.broadcastPhoneCallEnded(event.sessionId, event.reason ?? "Call ended");
       if (outboundErrands?.activeCallForSession(event.sessionId)) {
+        outboundErrands.markCallEnding(event.sessionId);
         const pendingTurns = phoneTurnQueues.get(event.sessionId);
         void Promise.resolve(pendingTurns)
           .catch(() => undefined)
@@ -3431,6 +3432,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       clearAutoPhoneTrustGate(sessionId);
     }
     if (endedPhoneErrandSession) {
+      outboundErrands?.markCallEnding(endedPhoneErrandSession);
       void Promise.resolve(pendingTurns)
         .catch(() => undefined)
         .then(() =>
@@ -7844,6 +7846,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           trust,
         });
       },
+      isSessionExcludedFromHindsight: options.isSessionExcludedFromHindsight,
       retainHindsight: options.hindsight?.retainLearnedFact
         ? async (input) => {
             if (

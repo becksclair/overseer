@@ -300,12 +300,6 @@ const EUR_AMOUNT_RE = new RegExp(
   "giu",
 );
 
-const FEE_CUE_RE =
-  /\b(?:fee|surcharge|extra\s+charge|deposit|delivery\s+fee|recargo|suplemento|comisi[oó]n|fianza|gastos\s+de\s+env[ií]o|cargo\s+adicional)\b/iu;
-
-const SUBSTITUTION_CUE_RE =
-  /\b(?:substitut\w*|instead|alternative|swap|replace\s+with|out\s+of\s+stock|sold\s+out|en\s+vez\s+de|en\s+lugar\s+de|alternativa|sustitu|cambio\s+por|agotad[oa]s?|sin\s+stock)\b/iu;
-
 /** Parses an ES/EN localized currency amount string (`1.250,50`, `1,250.00`, `1.250`, `52,50`). */
 export function parseLocalizedEurAmount(raw: string): number {
   const trimmed = raw.trim();
@@ -342,176 +336,73 @@ function extractEurAmountMatches(text: string): ExtractedEurAmount[] {
   return results;
 }
 
-function extractFeeScopedAmounts(text: string, matches: readonly ExtractedEurAmount[]): number[] {
-  const feeScoped: number[] = [];
-  for (let i = 0; i < matches.length; i += 1) {
-    const item = matches[i]!;
-    const prevEnd = i > 0 ? matches[i - 1]!.endIndex : 0;
-    const nextStart = i + 1 < matches.length ? matches[i + 1]!.index : text.length;
-    let windowStart = Math.max(prevEnd, item.index - 28);
-    let windowEnd = Math.min(nextStart, item.endIndex + 32);
-    // Do not cross sentence boundaries so a fee mentioned in an earlier/later sentence does not
-    // misclassify a total amount in the adjacent sentence.
-    const before = text.slice(windowStart, item.index);
-    const lastSentenceBreak = Math.max(
-      before.lastIndexOf("."),
-      before.lastIndexOf("!"),
-      before.lastIndexOf("?"),
-      before.lastIndexOf(";"),
-    );
-    if (lastSentenceBreak >= 0) {
-      windowStart = windowStart + lastSentenceBreak + 1;
-    }
-    const after = text.slice(item.endIndex, windowEnd);
-    const firstSentenceBreak = after.search(/[.!?;]/u);
-    if (firstSentenceBreak >= 0) {
-      windowEnd = item.endIndex + firstSentenceBreak;
-    }
-    const slice = text.slice(windowStart, windowEnd);
-    if (FEE_CUE_RE.test(slice)) {
-      feeScoped.push(item.amount);
-    }
-  }
-  return feeScoped;
-}
-
-/**
- * Checks whether a mid-call escalation question is already authorized by the errand's standing
- * `PhoneErrandPolicy`, avoiding unnecessary owner approval cards for in-policy choices.
- * Fails closed whenever any quoted cost exceeds budget/fee caps or any substitution is unapproved.
- */
+/** Only a complete, single-purpose proposal can spend standing authority.
+ * Free-form or compound requests always go to the private decision card. */
 export function tryResolveEscalationByStandingPolicy(
   policy: PhoneErrandPolicy | null | undefined,
   escalation: { summary: string; question: string },
 ): PolicyActionDecision | undefined {
   if (!policy) return undefined;
-  const combined = `${escalation.summary} ${escalation.question}`;
-  const amountMatches = extractEurAmountMatches(combined);
-  const amounts = amountMatches.map((m) => m.amount);
-  const isFeeQuestion =
-    FEE_CUE_RE.test(combined) || /\b(?:delivery|envío|envio|entrega)\b/iu.test(combined);
-  const isSubQuestion = SUBSTITUTION_CUE_RE.test(combined);
-
-  // Authorization is for a single proposal, not every action mentioned
-  // alongside an affordable quote. Unknown wording goes back to the owner.
+  const summary = escalation.summary.trim();
   const question = escalation.question.trim();
   const replacement =
-    /^(?:substitute with|replace with|swap (?:it )?for|sustituir por|cambiar por)\s+([^?!.;]+)[?!.]?$/iu
-      .exec(question)?.[1]
-      ?.trim();
-  if (isSubQuestion) {
+    /^(?:substitute with|replace with|sustituir por|cambiar por) ([\p{L} -]+)[?]?$/iu.exec(
+      question,
+    )?.[1];
+  if (replacement) {
+    const offered =
+      /^[\p{L} -]+ (?:is|are) out of stock; they offer ([\p{L} -]+) instead\.?$/iu.exec(
+        summary,
+      )?.[1];
     if (
-      !replacement ||
+      !offered ||
       policy.allowSubstitutions === false ||
-      /\b(?:and|or|plus|except|y|o|salvo|instead|excepto)\b/iu.test(replacement)
-    )
-      return undefined;
-  } else if (amounts.length) {
-    const words = question.replace(EUR_AMOUNT_RE, "#").trim();
-    if (
-      !/^(?:approve|accept|confirm|¿?aprobar|¿?aceptar|¿?confirmar)(?: (?:the |el )?(?:total |price |precio )?#(?: (?:with|including|con) # (?:delivery fee|fee|recargo))?)?[?!.]?$/iu.test(
-        words,
+      normalizeText(offered) !== normalizeText(replacement) ||
+      !policy.approvedSubstitutions?.some(
+        (item) => normalizeText(item) === normalizeText(replacement),
       )
     )
       return undefined;
-    if (
-      /\b(?:share|send|disclose|address|details|permission|access|sign|datos|dirección|compartir|enviar|autorizar)\b/iu.test(
-        escalation.summary,
-      )
-    )
-      return undefined;
-    if (
-      !isFeeQuestion &&
-      (new Set(amounts).size > 1 ||
-        extractEurAmountMatches(escalation.summary).length > 1 ||
-        /(?:\+|\b(?:plus|extra|más|adicional)\b)/iu.test(combined))
-    )
-      return undefined;
+    return { authorized: true, reason: "Approved replacement." };
   }
-
-  // Hard ceiling checks first: if any quoted price/fee exceeds policy, NEVER auto-approve.
-  if (amounts.length > 0) {
-    const maxAmount = Math.max(...amounts);
-    if (isFeeQuestion) {
-      if (policy.maxFeeEur === undefined) {
-        return undefined;
-      }
-      // Fee wording MUST NEVER bypass maxBudgetEur! Whenever maxBudgetEur is configured, EVERY
-      // quoted amount (total or fee) must stay <= maxBudgetEur. When multiple amounts appear
-      // (e.g. total + fee) and no maxBudgetEur is configured, fail closed.
-      if (policy.maxBudgetEur !== undefined && maxAmount > policy.maxBudgetEur) {
-        return undefined;
-      }
-      if (amounts.length >= 2) {
-        if (policy.maxBudgetEur === undefined) {
-          return undefined;
-        }
-        // A fee is additional unless the venue explicitly said the total includes
-        // it. The question may repeat the summary; count each charge once per quote.
-        const quoted = extractEurAmountMatches(escalation.summary);
-        const asked = extractEurAmountMatches(escalation.question);
-        const distinct = new Set(amounts);
-        if (distinct.size > 2 || quoted.length > 2 || asked.length > 2) return undefined;
-        const inclusive =
-          quoted.length === 2 &&
-          quoted[0]?.amount === maxAmount &&
-          /\btotal\b.*\b(?:including|includes|incluye|incluyendo|incluid[oa]s?)\b/iu.test(
-            escalation.summary,
-          ) &&
-          !/(?:\+|\b(?:plus|before|excluding|not|without|m[aá]s|sin|aparte|no)\b)/iu.test(combined);
-        const repeatedSingle = distinct.size === 1 && quoted.length === 1 && asked.length === 1;
-        const additional = inclusive || repeatedSingle ? 0 : Math.min(...amounts);
-        if (
-          Math.round(maxAmount * 100) + Math.round(additional * 100) >
-          Math.round(policy.maxBudgetEur * 100)
-        )
-          return undefined;
-        const feeScoped = extractFeeScopedAmounts(combined, amountMatches);
-        const maxFeeCandidate = feeScoped.length > 0 ? Math.max(...feeScoped) : maxAmount;
-        if (maxFeeCandidate > policy.maxFeeEur) {
-          return undefined;
-        }
-        if (!isSubQuestion) {
-          return {
-            authorized: true,
-            reason: `Total up to ${(maxAmount + additional).toFixed(2)} € is within standing budget cap (${policy.maxBudgetEur} €) and fee ${maxFeeCandidate} € is within standing fee cap (${policy.maxFeeEur} €).`,
-          };
-        }
-      } else {
-        if (maxAmount > policy.maxFeeEur) {
-          return undefined;
-        }
-        if (!isSubQuestion) {
-          return evaluateErrandPolicyAction(policy, { kind: "fee", amountEur: maxAmount });
-        }
-      }
-    } else {
-      if (policy.maxBudgetEur === undefined || maxAmount > policy.maxBudgetEur) {
-        return undefined;
-      }
-      if (!isSubQuestion) {
-        return evaluateErrandPolicyAction(policy, { kind: "price", amountEur: maxAmount });
-      }
-    }
-  }
-
-  if (isSubQuestion) {
-    const subDecision = evaluateErrandPolicyAction(policy, {
-      kind: "substitution",
-      item: replacement!,
-      ...(amounts.length > 0 ? { amountEur: Math.max(...amounts) } : {}),
+  if (policy.standingPreferences?.some((p) => p === summary && p === question)) {
+    const decision = evaluateErrandPolicyAction(policy, {
+      kind: "preference",
+      description: summary,
     });
-    return subDecision.authorized ? subDecision : undefined;
+    return decision.authorized ? decision : undefined;
   }
-
-  const prefDecision = evaluateErrandPolicyAction(policy, {
-    kind: "preference",
-    description: question,
-  });
-  return prefDecision.authorized &&
-    policy.standingPreferences?.some((pref) => normalizeText(pref) === normalizeText(question))
-    ? prefDecision
-    : undefined;
+  // Consume the entire quote and question, including the currency of each
+  // operand. Do not infer a missing unit or ignore a second sentence.
+  const amounts = extractEurAmountMatches(summary).map((m) => Math.round(m.amount * 100));
+  const asked = extractEurAmountMatches(question).map((m) => Math.round(m.amount * 100));
+  if (!amounts.length || policy.maxBudgetEur === undefined || /#/u.test(summary + question))
+    return undefined;
+  const quote =
+    /^(?:(?:the )?(?:total(?: quote)?|quote|price|presupuesto|precio)(?: is| es|:)? )?#(?: (including|plus|más|incluye) (?:a )?# (?:delivery fee|fee|recargo|suplemento))?\.?$/iu.exec(
+      summary.replace(EUR_AMOUNT_RE, "#"),
+    );
+  if (
+    !quote ||
+    !/^(?:approve|accept|¿?aprobar|¿?aceptar)(?: #(?: with # (?:delivery fee|fee|recargo))?)?\??$/iu.test(
+      question.replace(EUR_AMOUNT_RE, "#"),
+    )
+  )
+    return undefined;
+  if (asked.length && (asked.length !== amounts.length || asked.some((v, i) => v !== amounts[i])))
+    return undefined;
+  const [base, fee] = amounts;
+  if (base === undefined || amounts.length !== (quote[1] ? 2 : 1)) return undefined;
+  const inclusive = /^(?:including|incluye)$/iu.test(quote[1] ?? "");
+  if (
+    fee !== undefined &&
+    (policy.maxFeeEur === undefined ||
+      fee > Math.round(policy.maxFeeEur * 100) ||
+      (inclusive && fee > base))
+  )
+    return undefined;
+  if (base + (inclusive ? 0 : (fee ?? 0)) > Math.round(policy.maxBudgetEur * 100)) return undefined;
+  return { authorized: true, reason: "Approved quote." };
 }
 
 /** Formats standing policy guardrails as concise prompt instructions for the outbound voice agent. */

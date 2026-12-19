@@ -118,8 +118,32 @@ function normalizeFactValue(value: string): string {
 }
 
 // Explicit confirmation / booking / order / ticket reference containing at least one digit.
+export function jobTickets(text: string) {
+  return extractMatches(
+    /\b(?:ticket|expediente|job|parte|orden de reparación)\b\s*(?:number|no\.?|número|id|ref(?:erence)?)?\s*(?:is|es)?\s*[:#-]?\s*((?=[a-z0-9-]*\d)[a-z0-9-]+)\b/giu,
+    text,
+    1,
+  );
+}
+
+const GENERAL_CLOSURE = /\b(?:closed|cerrad[oa]s?)\s+(?:on|los|el)\s+\p{L}+/giu;
+const TRANSACTION_GOAL =
+  /\b(?:order|book|reserve|purchase|buy|place|encarga[r]?|reserva[r]?|compra[r]?|pide|pedir)\b/iu;
+function acceptedTransaction(text: string) {
+  return text
+    .split(/(?<=[.!?;])\s+/u)
+    .some(
+      (clause) =>
+        !/[?¿]|\b(?:could|might|would|can|if|not|no|maybe|quizás|podríamos|si|sin confirmar)\b/iu.test(
+          clause,
+        ) &&
+        /^(?:(?:yes|sí|perfecto|okay|ok)[,!.]?\s*)?(?:(?:(?:your|the|la|el|su|tu)\s+)?(?:order|table|reservation|booking|appointment|pedido|mesa|reserva|cita)\s+(?:is\s+|está\s+|queda\s+)?(?:confirmed|booked|placed|reserved|confirmad[oa]|reservad[oa]|anotad[oa]|marchando)|we(?:'ve| have) (?:booked|confirmed|reserved|placed)|(?:confirmed|confirmad[oa]|reservad[oa]|todo listo|all set)(?=[.,!]|$))/iu.test(
+          clause.trim(),
+        ),
+    );
+}
 const CONFIRMATION_REF_RE =
-  /\b(?:confirmation\s+(?:code|number|ref(?:erence)?|#)|booking\s+(?:ref(?:erence)?|code|number|#)|order\s+(?:number|ref(?:erence)?|#)|ticket\s*(?:number|ref(?:erence)?|#|n[uú]mero|:)?|reference\s*(?:number|code|#|:)?|confirmaci[oó]n\s*(?:#|:|n[uú]mero|c[oó]digo)|referencia\s*(?:#|:|n[uú]mero|c[oó]digo)?|c[oó]digo\s*(?:de\s+(?:confirmaci[oó]n|reserva|pedido)\s*)?(?:#|:)?|n[uú]mero\s+de\s+(?:pedido|reserva|orden|parte)|pedido\s*(?:#|:|n[uú]mero)|reserva\s*(?:#|:|n[uú]mero))\s*(?:is|es|:|#)?\s*((?=[A-Z0-9-]*\d)[A-Z0-9][A-Z0-9-]{1,20})\b/giu;
+  /\b(?:confirmation\s+(?:code|number|ref(?:erence)?|#)|booking\s+(?:ref(?:erence)?|code|number|#)|order\s+(?:number|ref(?:erence)?|#)|reference\s*(?:number|code|#|:)?|confirmaci[oó]n\s*(?:#|:|n[uú]mero|c[oó]digo)|referencia\s*(?:#|:|n[uú]mero|c[oó]digo)?|c[oó]digo\s*(?:de\s+(?:confirmaci[oó]n|reserva|pedido)\s*)?(?:#|:)?|n[uú]mero\s+de\s+(?:pedido|reserva|orden|parte)|pedido\s*(?:#|:|n[uú]mero)|reserva\s*(?:#|:|n[uú]mero))\s*(?:is|es|:|#)?\s*((?=[A-Z0-9-]*\d)[A-Z0-9][A-Z0-9-]{1,20})\b/giu;
 
 const PART_NUMBER_RE =
   /\b(?:part\s*(?:number|no\.?|#|code)|referencia\s+de\s+pieza|pieza\s*(?:ref(?:erencia)?|n[uú]mero|#|:)|sku)\s*(?:is|es|:|#)?\s*((?=[A-Z0-9-]*\d)[A-Z0-9][A-Z0-9-]{1,24})\b/giu;
@@ -272,6 +296,7 @@ function extractFactsFromTurn(
   turn: TranscriptTurn,
   sourceSessionId: string,
   pickupRequired: boolean,
+  pickupContext: boolean,
 ): Array<{ field: SpeakerAttributedFactField; value: string }> {
   const found: Array<{ field: SpeakerAttributedFactField; value: string }> = [];
   const pushAll = (field: SpeakerAttributedFactField, values: string[]) => {
@@ -280,6 +305,7 @@ function extractFactsFromTurn(
     }
   };
 
+  pushAll("confirmation_ref", jobTickets(turn.text));
   pushAll("confirmation_ref", extractMatches(CONFIRMATION_REF_RE, turn.text, 1));
   pushAll("part_number", extractMatches(PART_NUMBER_RE, turn.text, 1));
   const affirmativeClauses = turn.text
@@ -298,33 +324,39 @@ function extractFactsFromTurn(
   );
   pushAll("price", extractMatches(PRICE_RE, prices.join(" "), 0));
   // "We'll call you back in two hours" is a watchdog deadline, not pickup.
-  const schedule = affirmativeClauses
-    .filter(
-      (sentence) =>
-        !CALLBACK_PROMISE_RE.test(sentence) &&
-        !/\b(?:open|opens|close|closes|abrimos|cerramos|horario|opening hours|closing time)\b/iu.test(
-          sentence,
-        ),
-    )
-    .join(" ");
-  const interval = confirmedInterval(turn.text);
-  const pickupSchedule = affirmativeClauses
-    .filter(
-      (text) =>
-        /\b(?:ready|pickup|pick up|collect|recogida|recoger\w*|list[oa]s?|reservad[oa]|confirmed|confirmad[oa]|estar[ií]a|mejor el|entrega|delivery)\b/iu.test(
-          text,
-        ) &&
-        !/\b(?:mechanic|mecánico|opens?|closes?|abrimos|cerramos|horario)\b/iu.test(text) &&
-        !CALLBACK_PROMISE_RE.test(text),
-    )
-    .join(" ");
-  pushAll(
-    "eta_or_time",
-    interval
-      ? [interval[2] + " – " + interval[3]]
-      : extractMatches(ETA_TIME_RE, pickupRequired ? pickupSchedule : schedule, 0),
+  const schedule = affirmativeClauses.filter(
+    (sentence) =>
+      !CALLBACK_PROMISE_RE.test(sentence) &&
+      !/\b(?:open|opens|close|closed|closes|cerrad[oa]s?|abrimos|cerramos|horario|opening hours|closing time)\b/iu.test(
+        sentence,
+      ),
   );
-  pushAll("date", extractMatches(DATE_RE, schedule, 0));
+  for (const sentence of schedule) {
+    const interval = confirmedInterval(sentence);
+    if (pickupRequired) {
+      const pickup =
+        /\b(?:ready|pickup|pick up|collect|recogida|recoger\w*|list[oa]s?|estar[ií]a|mejor el)\b/iu.test(
+          sentence,
+        );
+      const correction =
+        pickupContext &&
+        /^(?:correction[,:]? |perdón[,:]? |actually[,:]? )?(?:at|a las|by) \d{1,2}:\d{2}[.!]?$/iu.test(
+          sentence,
+        );
+      const readback =
+        turn.speaker === "assistant" && /\b(?:reservado|confirmado)\b/iu.test(sentence);
+      if (
+        (!pickup && !correction && !readback) ||
+        /\b(?:payment|pago|mechanic|mecánico|doctor|transfer|invoice|factura)\b/iu.test(sentence)
+      )
+        continue;
+    }
+    pushAll(
+      "eta_or_time",
+      interval ? [interval[2] + " – " + interval[3]] : extractMatches(ETA_TIME_RE, sentence, 0),
+    );
+    pushAll("date", extractMatches(DATE_RE, sentence, 0));
+  }
   pushAll("terms", extractMatches(TERMS_RE, turn.text, 0));
   pushAll("address", extractMatches(ADDRESS_RE, turn.text, 0));
   pushAll("substitution", extractMatches(SUBSTITUTION_RE, turn.text, 0));
@@ -337,7 +369,7 @@ function extractFactsFromTurn(
         value: truncateChars(collapseWhitespace(turn.text), 360),
       });
     }
-    const decMatch = DECLINE_RE.exec(turn.text);
+    const decMatch = DECLINE_RE.exec(turn.text.replace(GENERAL_CLOSURE, ""));
     if (decMatch && !PARTIAL_CAVEAT_RE.test(turn.text)) {
       found.push({
         field: "decline_reason",
@@ -411,6 +443,7 @@ export function extractSpeakerAttributedOutcome(
   const turns = extractTranscriptTurns(events, observedAt);
 
   const requested = requestedAnswers(context.goal);
+  const transactional = TRANSACTION_GOAL.test(context.goal);
   const knownCodes = new Set(context.goal.toLowerCase().split(/[^a-z0-9-]+/u));
   const facts: SpeakerAttributedFact[] = [];
   const lastAcceptedValueByField = new Map<SpeakerAttributedFactField, string>();
@@ -428,7 +461,17 @@ export function extractSpeakerAttributedOutcome(
   let latestPartialText: string | undefined;
 
   for (const turn of turns) {
-    const rawFacts = extractFactsFromTurn(turn, sessionTag, requested.includes("etaOrTime"));
+    const prior = turns[turn.turnIndex - 1];
+    const rawFacts = extractFactsFromTurn(
+      turn,
+      sessionTag,
+      requested.includes("etaOrTime"),
+      lastAcceptedValueByField.has("eta_or_time") ||
+        Boolean(context.previousTerms?.etaOrTime) ||
+        Boolean(
+          prior?.speaker === "assistant" && requestedAnswers(prior.text).includes("etaOrTime"),
+        ),
+    );
 
     if (turn.speaker === "assistant") {
       // Assistant proposals start unconfirmed (`acceptedByVenue: false`); only a subsequent
@@ -468,7 +511,7 @@ export function extractSpeakerAttributedOutcome(
     // AND does not immediately override the same field with a corrected value in the same turn.
     const venueFieldsInThisTurn = new Set(rawFacts.map((item) => item.field));
     if (turnAffirmsReadback) {
-      venueAffirmedReadbackTurn = turn.turnIndex;
+      if (!transactional) venueAffirmedReadbackTurn = turn.turnIndex;
       for (const idx of pendingAssistantReadbackIndices) {
         const existing = facts[idx]!;
         if (venueFieldsInThisTurn.has(existing.field)) {
@@ -500,17 +543,14 @@ export function extractSpeakerAttributedOutcome(
     const bareQuestion = isBareQuestion(turn.text);
     const hasCallbackPromise = CALLBACK_PROMISE_RE.test(turn.text);
     const hasPartialCaveat = PARTIAL_CAVEAT_RE.test(turn.text);
-    const hasDecline =
-      DECLINE_RE.test(
-        turn.text.replace(/\b(?:closed|cerrados?)\s+(?:on|los|el)\s+\p{L}+/giu, ""),
-      ) && !hasPartialCaveat;
+    const hasDecline = DECLINE_RE.test(turn.text.replace(GENERAL_CLOSURE, "")) && !hasPartialCaveat;
     const hasHoldOrCheck = HOLD_OR_CHECK_RE.test(turn.text);
     const hasExplicitConfirmation =
       !bareQuestion &&
       !hasDecline &&
       !hasHoldOrCheck &&
       !/\b(?:not|never|isn['’]t|won['’]t|no está|no estará|sin confirmar)\b/iu.test(turn.text) &&
-      VENUE_CONFIRMATION_RE.test(turn.text);
+      (transactional ? acceptedTransaction(turn.text) : VENUE_CONFIRMATION_RE.test(turn.text));
 
     // Record venue-spoken facts. Even if the venue ends with "¿le parece bien?", a venue-stated
     // price/ETA/date/partNumber/ref is still a venue claim (not assistant-invented).
@@ -667,10 +707,7 @@ export function extractSpeakerAttributedOutcome(
         return "partial";
       }
       // Answering an information request is not authority to infer an order.
-      const informationOnly =
-        !/\b(?:order|book|reserve|purchase|buy|place|encarga|reserva|compra|pide)\b/iu.test(
-          context.goal,
-        );
+      const informationOnly = !transactional;
       if (
         lastPositiveVenueTurn >= 0 ||
         (informationOnly && (hasVenueConfirmation || (suppliedAnswer && !missing.length)))

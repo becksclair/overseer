@@ -1547,6 +1547,16 @@ describe("production escalation decision cards after call disconnect", () => {
     const card = orchestrator.store.getPendingDecisionCardForErrand(dialed.errandId);
     expect(card).toBeDefined();
 
+    orchestrator.markCallEnding("phone-paused-wrapup");
+    const endingAnswer = await orchestrator.answerDecisionCard({
+      cardId: card!.cardId,
+      revision: card!.revision,
+      singleUseNonce: card!.singleUseNonce,
+      selectedOptionId: "no",
+      clientRequestId: "while-draining",
+    });
+    expect(endingAnswer.status).not.toBe("accepted");
+    expect(orchestrator.store.getDecisionCard(card!.cardId)?.state).toBe("pending");
     const wrapUpPromise = orchestrator.handlePhoneCallEnded({
       phoneSessionId: "phone-paused-wrapup",
       events: [transcriptEvent("UserTurnFinal", "¿Quieren añadir bebida a la mesa?")],
@@ -1706,8 +1716,8 @@ describe("production escalation decision cards after call disconnect", () => {
     await orchestrator.handleOwnerEscalation(
       makeEscalation({
         sessionId: "phone-yes-proceed",
-        summary: "Venue only has 21:30 instead of 20:30.",
-        question: "Approve 21:30?",
+        summary: "Venue only has 21:30 instead of 20:30 with a 15 € deposit.",
+        question: "Approve the change?",
       }),
     );
     const card = orchestrator.store.getPendingDecisionCardForErrand(dialed.errandId);
@@ -1734,7 +1744,8 @@ describe("production escalation decision cards after call disconnect", () => {
       .pendingCalls()
       .find((pending) => pending.errandId === dialed.errandId);
     expect(followup).toBeDefined();
-    expect(followup!.brief.renderedPrompt).toContain("Approve 21:30?");
+    expect(followup!.brief.renderedPrompt).toContain("Approve the change?");
+    expect(followup!.brief.renderedPrompt).toContain("21:30 instead of 20:30 with a 15 € deposit");
     expect(followup!.brief.renderedPrompt).toContain("Yes, proceed");
   });
 });

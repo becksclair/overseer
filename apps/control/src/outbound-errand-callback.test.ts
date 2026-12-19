@@ -1197,11 +1197,16 @@ describe("Autonomous guardrails: business hours, retry cap, alternate venues + s
         phoneSessionId: "phone-late-pickup-business-hours",
         connected: true,
         events: [
-          makeTurnEvent("UserTurnFinal", "Your order is confirmed.", "2026-12-21T09:05:10.000Z"),
+          makeTurnEvent(
+            "UserTurnFinal",
+            "Your order is confirmed. We will call you back in two hours.",
+            "2026-12-21T09:05:10.000Z",
+          ),
         ],
       });
     }
 
+    orch.store.recoverOnStartup(now.toISOString());
     expect({
       placeCalls: control.placeCalls,
       pendingAfterFirstTimeout,
@@ -1211,7 +1216,7 @@ describe("Autonomous guardrails: business hours, retry cap, alternate venues + s
       placeCalls: [REPAIR_SHOP_NUMBER],
       pendingAfterFirstTimeout: [scheduled.errandId],
       latePickupErrandId: scheduled.errandId,
-      latePickupState: "confirmed",
+      latePickupState: "awaiting_venue_callback",
     });
   });
 
@@ -1272,6 +1277,8 @@ describe("Autonomous guardrails: business hours, retry cap, alternate venues + s
     now = new Date("2026-12-21T09:05:00.000Z");
     const openTick = await orch.processScheduledWork(now);
     const checkbackCall = orch.pendingCalls().find((call) => call.errandId === dialed.errandId);
+    expect(checkbackCall?.brief.renderedPrompt).not.toContain("Order bike tube");
+    expect(checkbackCall?.brief.renderedPrompt).toContain("Never create or change");
     const checkbackCheckStatusFirst = checkbackCall?.checkStatusFirst;
     const checkbackPromptHasStatusGuard =
       checkbackCall?.brief.renderedPrompt.includes("CHECK STATUS FIRST") ?? false;
@@ -1332,6 +1339,7 @@ describe("Autonomous guardrails: business hours, retry cap, alternate venues + s
 
     // Case 1: Primary declines (closed) + allowAlternateVenues: true + unlocked -> switches to alternate!
     const d1 = await orch.executeOutboundErrand("owner-1", {
+      contextNotes: "For four, wheelchair accessible only, no deposit",
       goal: "Book dinner table",
       venueName: "Restaurante A",
       phoneNumber: REPAIR_SHOP_NUMBER,
@@ -1354,6 +1362,9 @@ describe("Autonomous guardrails: business hours, retry cap, alternate venues + s
       events: [makeTurnEvent("UserTurnFinal", "Lo siento, estamos completamente cerrados hoy.")],
     });
     expect(wrap1?.alternateVenueDialed).toBe(ALT_VENUE_NUMBER);
+    expect(orch.pendingCalls()[0]?.brief.renderedPrompt).toContain(
+      "wheelchair accessible only, no deposit",
+    );
     expect(control.placeCalls).toEqual([REPAIR_SHOP_NUMBER, ALT_VENUE_NUMBER]);
 
     // Finish alternate venue call to free phone line.
@@ -1837,6 +1848,60 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
     );
   });
 
+  test("an older partial replay cannot replace the latest outstanding question or retain excluded memory", async () => {
+    const vault = await createIsolatedVault("# Now\n\n## Waiting\n");
+    const errandId = "revision-guard";
+    let writes = 0;
+    let excluded = true;
+    let retained = 0;
+    const orch = new OutboundErrandOrchestrator({
+      getPhoneLineSettings: () => makeSettings(),
+      schedulerIntervalMs: 0,
+      nowFollowup: () => ({
+        bind: vault.writer.bind.bind(vault.writer),
+        upsertFollowup: async (input) => {
+          if (++writes === 1) throw new Error("synthetic first failure");
+          return vault.writer.upsertFollowup(input);
+        },
+        resolveFollowup: vault.writer.resolveFollowup.bind(vault.writer),
+      }),
+      isSessionExcludedFromHindsight: () => excluded,
+      retainHindsight: async () => {
+        retained++;
+        return true;
+      },
+      deliverOwnerChat: async () => {
+        throw new Error("synthetic delivery failure");
+      },
+    });
+    cleanups.push(() => orch.close());
+    orch.store.createErrand({
+      errandId,
+      originatingSessionId: "owner",
+      venueName: "Bike North",
+      normalizedPhone: REPAIR_SHOP_NUMBER,
+      goal: "Ask price and pickup time for ticket BK-4821",
+      state: "awaiting_venue_callback",
+      createdAt: new Date().toISOString(),
+    });
+    const callback = (id: string, text: string) =>
+      orch.handleInboundCallEnded({
+        phoneSessionId: id,
+        events: [makeTurnEvent("UserTurnFinal", "Ticket BK-4821. " + text)],
+      });
+    await callback("older", "Checking.");
+    await callback("newer", "The price is 52 euros.");
+    expect(writes).toBe(2);
+    await orch.processScheduledWork();
+    expect(writes).toBe(2);
+    const resolution = await callback("final", "Ready at 18:00.");
+    expect(resolution?.outcome.classification).toBe("confirmed");
+    expect(orch.store.pendingOutcome("final")?.learnedMemory).toBeUndefined();
+    excluded = false;
+    await orch.processScheduledWork();
+    expect(retained).toBe(0);
+  });
+
   test("concurrent valid inbound callback and due deadline watchdog never dials a check-back when callback starts first", async () => {
     const control = new FakePhoneLineControl();
     const now = new Date("2026-12-19T14:00:00.000Z");
@@ -1878,6 +1943,12 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
       ),
     ];
 
+    orch.matchInboundCallbackContext({
+      phoneSessionId: "phone-337-race-callback",
+      callerNumber: REPAIR_SHOP_NUMBER,
+    });
+    await orch.processScheduledWork(now);
+    expect(orch.getErrand(errandId)?.state).toBe("awaiting_venue_callback");
     const callbackPromise = orch.handleInboundCallEnded({
       phoneSessionId: "phone-337-race-callback",
       callerNumber: REPAIR_SHOP_NUMBER,
@@ -2115,7 +2186,7 @@ describe("Round 1 Review, Security & Crash-Reconciliation Regressions (S1-S18 + 
         events: [
           makeTurnEvent(
             "UserTurnFinal",
-            "Ticket BK-9999. Bike brake pads pickup confirmed at 16:30 for 40 euros.",
+            "The ticket number is BK-9999. Bike brake pads pickup confirmed at 16:30 for 40 euros.",
           ),
         ],
       }),
