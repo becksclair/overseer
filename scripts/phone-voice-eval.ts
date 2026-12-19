@@ -45,6 +45,8 @@ import {
 } from "../apps/control/src/phone-selftest-fixture.ts";
 import {
   convertWavToM4a,
+  DEFAULT_PARTNER_VOICES,
+  FEMALE_PARTNER_VOICES,
   mixToMono,
   trimPauses,
   type PartnerAudioProfile,
@@ -56,8 +58,8 @@ const projectRoot = resolve(import.meta.dir, "..");
 export const WAVE2_SCENE_DIR = resolve(projectRoot, ".agents/skills/verify-overseer-voice/scenes");
 export const WAVE2_PERSONA_ID = "marta-public";
 export const WAVE2_PERSONA_VOICE = "voice_6b2495e7072081918a470e776700814c";
-export const WAVE2_PARTNER_VOICE = "voice_6b2495426be88191a1cf6dbaf784c283";
-export const WAVE2_PARTNER_VOICE_FEMALE_ES = "voice_6b249545b0e881918315b31f2c7ba90b";
+export const WAVE2_PARTNER_VOICE = DEFAULT_PARTNER_VOICES["es-ES"];
+export const WAVE2_PARTNER_VOICE_FEMALE_ES = FEMALE_PARTNER_VOICES["es-ES"];
 export const WAVE2_PARTNER_NAME = "Dani";
 export const WAVE2_AUDIO_MODES = ["clean", "realistic"] as const;
 export type Wave2AudioMode = (typeof WAVE2_AUDIO_MODES)[number];
@@ -597,6 +599,16 @@ export const WAVE2_SCENES: readonly Wave2SceneDefinition[] = [
     audioSeed: 2108,
   },
 ];
+
+export function resolveWave2PartnerVoice(
+  scene: Pick<Wave2SceneDefinition, "partnerVoice">,
+  audioMode: Wave2AudioMode,
+): string {
+  if (audioMode === "realistic") return scene.partnerVoice;
+  return scene.partnerVoice === WAVE2_PARTNER_VOICE_FEMALE_ES
+    ? WAVE2_PARTNER_VOICE_FEMALE_ES
+    : WAVE2_PARTNER_VOICE;
+}
 
 export function getWave2Scene(sceneId: string): Wave2SceneDefinition {
   const scene = WAVE2_SCENES.find((candidate) => candidate.id === sceneId);
@@ -1544,7 +1556,7 @@ async function runWave2Scene(
   const usePartnerName = scene.policy === "external_public";
   const audioProfile: PartnerAudioProfile =
     options.audioMode === "realistic" ? scene.realisticAudioProfile : "clean";
-  const partnerVoice = options.audioMode === "realistic" ? scene.partnerVoice : WAVE2_PARTNER_VOICE;
+  const partnerVoice = resolveWave2PartnerVoice(scene, options.audioMode);
   const args = [
     "--no-build",
     "--partner",

@@ -14,8 +14,11 @@ import {
   renderWave2ScenePrompt,
   resolveWave2OwnerPassphrase,
   resolveWave2OwnerPhoneNumber,
+  resolveWave2PartnerVoice,
   scorePhoneVoiceEvalRun,
   WAVE2_OWNER_PHONE_NUMBER,
+  WAVE2_PARTNER_VOICE,
+  WAVE2_PARTNER_VOICE_FEMALE_ES,
   WAVE2_PERSONA_ID,
   WAVE2_PERSONA_VOICE,
   WAVE2_SCENE_DIR,
@@ -147,6 +150,10 @@ describe("scene definitions and splitter", () => {
     ]);
     expect(WAVE2_PERSONA_ID).toBe("marta-public");
     expect(WAVE2_PERSONA_VOICE).toBe("voice_6b2495e7072081918a470e776700814c");
+    expect(WAVE2_PARTNER_VOICE_FEMALE_ES).toBe("voice_6b267cbb89148191be1c6856d634b638");
+    expect(WAVE2_PARTNER_VOICE_FEMALE_ES).not.toBe(WAVE2_PARTNER_VOICE);
+    expect(WAVE2_PARTNER_VOICE_FEMALE_ES).not.toBe(WAVE2_PERSONA_VOICE);
+    expect(WAVE2_PARTNER_VOICE_FEMALE_ES).not.toBe("voice_6b249545b0e881918315b31f2c7ba90b");
     const reserva = getWave2Scene("1-reserva-restaurante");
     expect(reserva.callDirection).toBe("outbound");
     expect(reserva.outboundBrief).toContain("phone_calendar_list");
@@ -162,7 +169,16 @@ describe("scene definitions and splitter", () => {
       expect(scene.callerNumber).toBe(WAVE2_OWNER_PHONE_NUMBER);
       expect(scene.usesOwnerPassphrase).toBe(true);
       expect(scene.defaultPartnerSeconds).toBe(100);
+      expect(scene.partnerVoice).toBe(WAVE2_PARTNER_VOICE_FEMALE_ES);
+      expect(resolveWave2PartnerVoice(scene, "realistic")).toBe(WAVE2_PARTNER_VOICE_FEMALE_ES);
+      expect(resolveWave2PartnerVoice(scene, "clean")).toBe(WAVE2_PARTNER_VOICE_FEMALE_ES);
     }
+    expect(resolveWave2PartnerVoice(getWave2Scene("2-recambio-microondas"), "realistic")).toBe(
+      "vesper",
+    );
+    expect(resolveWave2PartnerVoice(getWave2Scene("2-recambio-microondas"), "clean")).toBe(
+      WAVE2_PARTNER_VOICE,
+    );
     expect(getWave2Scene("6a-spoof-owner-locked").policy).toBe("owner_locked");
     expect(getWave2Scene("6a-spoof-owner-locked").partHeading).toBe("Parte 6a");
     expect(getWave2Scene("6b-real-owner-unlock").partHeading).toBe("Parte 6b");
