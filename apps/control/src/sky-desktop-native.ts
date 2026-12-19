@@ -211,12 +211,41 @@ const outcomeSchema = z.object({
   message: z.string().optional(),
   diagnostics,
 });
+const effectReceiptSchema = z.object({
+  outcome: z.enum([
+    "verified",
+    "already_at_boundary",
+    "refused",
+    "pending",
+    "unknown",
+    "no_predicate",
+  ]),
+  possible_write: z.boolean(),
+  revision: z.int().min(0),
+  reads: z.int().min(0),
+  fallback_reads: z.int().min(0).optional(),
+});
 /** Evidence of one checked press. It never holds what was read. */
-const verifiedReceipt = z.object({
-  outcome: z.literal("verified"),
-  possible_write: z.literal(true),
-  revision: z.int().positive(),
-  reads: z.int().positive(),
+const verifiedReceipt = effectReceiptSchema
+  .extend({
+    outcome: z.literal("verified"),
+    possible_write: z.literal(true),
+    revision: z.int().positive(),
+    reads: z.int().positive(),
+  })
+  .refine((receipt) => (receipt.fallback_reads ?? 0) <= receipt.reads);
+const sequenceReceiptSchema = z.object({
+  stop: z.enum(["complete", "refused", "cancelled", "deadline", "unknown"]),
+  verified: z.array(
+    z.object({
+      id: z.int(),
+      elapsed_us: z.int().min(0).optional(),
+      effect: verifiedReceipt,
+    }),
+  ),
+  last_possible_write: z.int().nullish(),
+  skipped: z.array(z.int()),
+  revision: z.int().min(0).nullish(),
 });
 const reportedCopy = z.object({ image: z.object({ filename: z.string() }) });
 
@@ -405,12 +434,74 @@ function linuxShotSchema(
   });
 }
 
-function linuxActionRequest(
+type LinuxActionPayload = {
+  appshot_id: string;
+  snapshot_id: string;
+  action: string;
+  element_index?: number;
+  arguments: Record<string, unknown>;
+};
+
+const LINUX_EFFECT_ACTIONS = new Set(["click", "activate_element", "perform_action", "set_value"]);
+const LINUX_WINDOW_OVERRIDE_KEYS = new Set([
+  "window_id",
+  "pid",
+  "app_id",
+  "title",
+  "wm_class",
+  "window",
+]);
+
+function canVerifyLinuxAction(payload: LinuxActionPayload): boolean {
+  if (!LINUX_EFFECT_ACTIONS.has(payload.action)) return false;
+  if (
+    typeof payload.element_index !== "number" ||
+    !Number.isInteger(payload.element_index) ||
+    payload.element_index < 0
+  ) {
+    return false;
+  }
+  for (const key of Object.keys(payload.arguments)) {
+    if (LINUX_WINDOW_OVERRIDE_KEYS.has(key)) return false;
+  }
+  return true;
+}
+
+function linuxActionResponseSchema(
+  snapshotId: string,
+  expectedSessionId: string,
+  expectedTurnId: string,
+) {
+  return z.object({
+    type: z.literal("linux_action"),
+    session_id: z.literal(expectedSessionId).optional(),
+    turn_id: z.literal(expectedTurnId).optional(),
+    snapshot_id: z.literal(snapshotId),
+    outcome: outcomeSchema,
+    effect: effectReceiptSchema.nullish(),
+  });
+}
+
+function linuxSequenceResponseSchema(
+  snapshotId: string,
+  expectedSessionId: string,
+  expectedTurnId: string,
+) {
+  return z.object({
+    type: z.literal("linux_sequence"),
+    session_id: z.literal(expectedSessionId).optional(),
+    turn_id: z.literal(expectedTurnId).optional(),
+    snapshot_id: z.literal(snapshotId),
+    receipt: sequenceReceiptSchema,
+  });
+}
+
+function linuxActionPayload(
   target: SkyWindow,
   wireWindowId: string,
   shot: Pick<SkyShot, "appshotId" | "snapshotId">,
   operation: MacOperation,
-): object | undefined {
+): LinuxActionPayload | undefined {
   const base = {
     appshot_id: shot.appshotId,
     snapshot_id: shot.snapshotId,
@@ -418,102 +509,75 @@ function linuxActionRequest(
   switch (operation.kind) {
     case "click":
       return {
-        type: "execute_action",
-        request: {
-          ...base,
-          action: "click",
-          arguments: {
-            x: operation.x,
-            y: operation.y,
-            mouse_button: operation.mouse_button,
-            click_count: operation.click_count,
-          },
+        ...base,
+        action: "click",
+        arguments: {
+          x: operation.x,
+          y: operation.y,
+          mouse_button: operation.mouse_button,
+          click_count: operation.click_count,
         },
       };
     case "drag":
       return {
-        type: "execute_action",
-        request: {
-          ...base,
-          action: "drag",
-          arguments: {
-            from_x: operation.from_x,
-            from_y: operation.from_y,
-            to_x: operation.to_x,
-            to_y: operation.to_y,
-          },
+        ...base,
+        action: "drag",
+        arguments: {
+          from_x: operation.from_x,
+          from_y: operation.from_y,
+          to_x: operation.to_x,
+          to_y: operation.to_y,
         },
       };
     case "move":
       return {
-        type: "execute_action",
-        request: {
-          ...base,
-          action: "move",
-          arguments: { x: operation.x, y: operation.y },
-        },
+        ...base,
+        action: "move",
+        arguments: { x: operation.x, y: operation.y },
       };
     case "press":
       return {
-        type: "execute_action",
-        request: {
-          ...base,
-          action: "activate_element",
-          element_index: operation.element_index,
-          arguments: {},
-        },
+        ...base,
+        action: "activate_element",
+        element_index: operation.element_index,
+        arguments: {},
       };
     case "perform_action":
       return {
-        type: "execute_action",
-        request: {
-          ...base,
-          action: operation.action === "show_menu" ? "perform_secondary_action" : "perform_action",
-          element_index: operation.element_index,
-          arguments: operation.action === "show_menu" ? {} : { action: operation.action },
-        },
+        ...base,
+        action: operation.action === "show_menu" ? "perform_secondary_action" : "perform_action",
+        element_index: operation.element_index,
+        arguments: operation.action === "show_menu" ? {} : { action: operation.action },
       };
     case "press_key":
       return {
-        type: "execute_action",
-        request: {
-          ...base,
-          action: "press_key",
-          arguments: { key: operation.key, window_id: wireWindowId, pid: target.pid },
-        },
+        ...base,
+        action: "press_key",
+        arguments: { key: operation.key, window_id: wireWindowId, pid: target.pid },
       };
     case "scroll":
       return {
-        type: "execute_action",
-        request: {
-          ...base,
-          action: "scroll",
-          arguments: {
-            x: operation.x,
-            y: operation.y,
-            direction: operation.direction,
-            pixels: 100,
-          },
+        ...base,
+        action: "scroll",
+        arguments: {
+          x: operation.x,
+          y: operation.y,
+          direction: operation.direction,
+          pixels: 100,
         },
       };
     case "set_value":
       return {
-        type: "execute_action",
-        request: {
-          ...base,
-          action: "set_value",
-          element_index: operation.element_index,
-          arguments: { value: operation.value },
-        },
+        ...base,
+        action: "set_value",
+        element_index: operation.element_index,
+        arguments: { value: operation.value },
       };
     case "type_text":
       return {
-        type: "execute_action",
-        request: {
-          ...base,
-          action: "type_text",
-          arguments: { text: operation.text, window_id: wireWindowId, pid: target.pid },
-        },
+        ...base,
+        action: "type_text",
+        arguments: { text: operation.text, window_id: wireWindowId, pid: target.pid },
       };
     case "select_text":
       return undefined;
@@ -546,6 +610,14 @@ export function skyNative(socketPath: string, wake: (signal: AbortSignal) => Pro
     nativeWindowIds.get(`${target.pid}:${target.windowId}`) ?? String(target.windowId);
   const wireAppId = (target: Pick<SkyWindow, "pid" | "windowId">) =>
     nativeAppIds.get(`${target.pid}:${target.windowId}`);
+  const linuxWindowRef = (target: Pick<SkyWindow, "pid" | "windowId">) => {
+    const appId = wireAppId(target);
+    return {
+      window_id: wireWindowId(target),
+      pid: target.pid,
+      ...(appId ? { app_id: appId } : {}),
+    };
+  };
   // Concurrent lookups share service startup, never their responses or cancellation.
   let starting: { abort: AbortController; ready: Promise<void>; waiting: number } | undefined;
   async function startService(signal: AbortSignal) {
@@ -749,6 +821,69 @@ export function skyNative(socketPath: string, wake: (signal: AbortSignal) => Pro
     return outcome;
   }
 
+  async function executeLinuxVerifiedAction(
+    target: SkyWindow,
+    shot: Pick<SkyShot, "appshotId" | "snapshotId">,
+    payload: LinuxActionPayload,
+    effect: SkyEffect,
+    live: Live,
+    staleIsBeforeInputFor: (message?: string) => boolean,
+  ): Promise<SkyOutcome> {
+    const stop = AbortSignal.any([live.signal, AbortSignal.timeout(INPUT_TIMEOUT_MS)]);
+    const sentContext = context(shot.appshotId);
+    let sent = false;
+    let response: unknown;
+    try {
+      response = await exchange(
+        socketPath,
+        {
+          type: "linux_action",
+          context: sentContext,
+          window: linuxWindowRef(target),
+          snapshot_id: shot.snapshotId,
+          request: payload,
+          effect,
+          // A checked action already waited for what it changes.
+          post_action_sleep_ms: 0,
+        },
+        stop,
+        () => (sent = checkInput(stop, live)),
+        MAX_TREE_BYTES,
+      );
+    } catch (error) {
+      note("service.failed", { sent, error });
+      return sent ? { kind: "unknown", code: "NoAnswer" } : { kind: "not_sent" };
+    }
+    await cleanupReportedCopy(response);
+    const code = refusal(response);
+    if (code) {
+      const message = messageOf(response);
+      return failed(code, staleIsBeforeInputFor(message), message);
+    }
+    if (z.object({ type: z.literal("app_shot_required") }).safeParse(response).success) {
+      return { kind: "stale", code: "AppShotRequired" };
+    }
+    const answer = linuxActionResponseSchema(
+      shot.snapshotId,
+      sessionId,
+      sentContext.turn_id,
+    ).safeParse(response).data;
+    if (!answer) return { kind: "unknown", code: "InvalidAnswer" };
+    const outcome = settled(answer.outcome);
+    if (outcome.kind !== "confirmed") {
+      if (answer.effect?.possible_write === true) {
+        return {
+          kind: "unknown",
+          code: outcome.kind === "unknown" ? outcome.code : "InvalidAnswer",
+        };
+      }
+      return outcome;
+    }
+    const proven =
+      answer.outcome.code === "Completed" && verifiedReceipt.safeParse(answer.effect).success;
+    return proven ? { ...outcome, verified: true } : { kind: "unknown", code: "InvalidAnswer" };
+  }
+
   /** Closing the connection withdraws the input, even half-way through a gesture or a text. */
   async function input(
     target: SkyWindow,
@@ -758,16 +893,29 @@ export function skyNative(socketPath: string, wake: (signal: AbortSignal) => Pro
     effect?: SkyEffect,
   ): Promise<SkyOutcome> {
     if (isLinuxService(shot.capabilities)) {
-      if (effect) return { kind: "refused", code: "ActionUnsupportedForEnvironment" };
-      const request = linuxActionRequest(target, wireWindowId(target), shot, operation);
-      if (!request) return { kind: "refused", code: "ActionUnsupportedForEnvironment" };
+      const payload = linuxActionPayload(target, wireWindowId(target), shot, operation);
+      if (!payload) return { kind: "refused", code: "ActionUnsupportedForEnvironment" };
+      const staleIsBeforeInputFor = (message?: string) =>
+        operation.kind !== "set_value" ||
+        oldSnapshot.test(message ?? "") ||
+        causeOf(message) === "protected";
+      if (effect) {
+        if (!shot.capabilities.has("linux.effect.v1") || !canVerifyLinuxAction(payload)) {
+          return { kind: "refused", code: "ActionUnsupportedForEnvironment" };
+        }
+        return executeLinuxVerifiedAction(
+          target,
+          shot,
+          payload,
+          effect,
+          live,
+          staleIsBeforeInputFor,
+        );
+      }
       return executeLinuxAction(
-        request,
+        { type: "execute_action", request: payload },
         live,
-        (message) =>
-          operation.kind !== "set_value" ||
-          oldSnapshot.test(message ?? "") ||
-          causeOf(message) === "protected",
+        staleIsBeforeInputFor,
       );
     }
     const stop = AbortSignal.any([live.signal, AbortSignal.timeout(INPUT_TIMEOUT_MS)]);
@@ -834,10 +982,14 @@ export function skyNative(socketPath: string, wake: (signal: AbortSignal) => Pro
    */
   async function sequence(
     target: SkyWindow,
-    shot: Pick<SkyShot, "appshotId" | "snapshotId">,
+    shot: Pick<SkyShot, "appshotId" | "snapshotId" | "capabilities">,
     steps: { element: number; name: string; title: string }[],
     live: Live,
   ): Promise<SkySequenceOutcome> {
+    const linux = isLinuxService(shot.capabilities);
+    if (linux && !shot.capabilities.has("linux.sequence.v1")) {
+      return { verified: 0, uncertain: [], code: "ActionUnsupportedForEnvironment" };
+    }
     const stop = AbortSignal.any([live.signal, AbortSignal.timeout(INPUT_TIMEOUT_MS)]);
     const withdraw = new AbortController();
     const sentContext = context(shot.appshotId);
@@ -851,10 +1003,12 @@ export function skyNative(socketPath: string, wake: (signal: AbortSignal) => Pro
       response = await exchange(
         socketPath,
         {
-          type: "mac_sequence",
+          type: linux ? "linux_sequence" : "mac_sequence",
           context: sentContext,
           plan: {
-            window: { window_id: String(target.windowId), pid: target.pid },
+            window: linux
+              ? linuxWindowRef(target)
+              : { window_id: String(target.windowId), pid: target.pid },
             snapshot_id: shot.snapshotId,
             deadline_unix_ms: Date.now() + SEQUENCE_MS,
             background_only: false,
@@ -877,22 +1031,20 @@ export function skyNative(socketPath: string, wake: (signal: AbortSignal) => Pro
     } finally {
       clearInterval(watch);
     }
+    if (linux) await cleanupReportedCopy(response);
     const code = refusal(response);
     if (code) return { verified: 0, uncertain: beforeInput.has(code) ? [] : all, code };
-    const receipt = z
-      .object({
-        type: z.literal("mac_sequence"),
-        session_id: z.literal(sessionId),
-        turn_id: z.literal(sentContext.turn_id),
-        snapshot_id: z.literal(shot.snapshotId),
-        receipt: z.object({
-          stop: z.enum(["complete", "refused", "cancelled", "deadline", "unknown"]),
-          verified: z.array(z.object({ id: z.int(), effect: verifiedReceipt })),
-          last_possible_write: z.int().nullish(),
-          skipped: z.array(z.int()),
-        }),
-      })
-      .safeParse(response).data?.receipt;
+    const receipt = (
+      linux
+        ? linuxSequenceResponseSchema(shot.snapshotId, sessionId, sentContext.turn_id)
+        : z.object({
+            type: z.literal("mac_sequence"),
+            session_id: z.literal(sessionId),
+            turn_id: z.literal(sentContext.turn_id),
+            snapshot_id: z.literal(shot.snapshotId),
+            receipt: sequenceReceiptSchema,
+          })
+    ).safeParse(response).data?.receipt;
     // Every step must be in exactly one place, in order. Otherwise nothing is known.
     const verified = receipt?.verified.length ?? 0;
     const written = receipt?.last_possible_write ?? 0;
