@@ -44,6 +44,7 @@ export type AnalysisModeTurnDeps = {
   turnLedger?: TurnCausalInspector;
   companion?: AnalysisCompanionToolBridge;
   simulate?: AnalysisReplay;
+  onPinsChanged?: () => void;
   spatialTrace?: Pick<SpatialTraceRing, "query">;
   liveVideoInspector?: LiveVideoInspector;
   contextLedger?: ContextAtTurnInspector;
@@ -285,6 +286,7 @@ export class AnalysisModeCoordinator {
           turnLedger: deps.turnLedger,
           companion: deps.companion,
           simulate: deps.simulate,
+          onPinsChanged: deps.onPinsChanged,
           querySignal: abort.signal,
           spatialTrace: deps.spatialTrace,
           liveVideoInspector: deps.liveVideoInspector,

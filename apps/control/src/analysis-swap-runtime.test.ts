@@ -144,6 +144,7 @@ test.each(["exit", "forget", "reconnect"])(
     const started = Promise.withResolvers<void>();
     const input: string[] = [];
     const results: unknown[] = [];
+    const scratchpadResults: unknown[] = [];
     let observe: CausalObserver | undefined;
     let actions = 0;
     const runtime = await createOperatorRuntime({
@@ -189,6 +190,24 @@ test.each(["exit", "forget", "reconnect"])(
                     turn: { turnId: string; decisions: { evidenceId: string }[] };
                   };
                   const target = { turnId: turn.turnId, decisionId: turn.decisions[0]!.evidenceId };
+                  if (results.length === 0) {
+                    const pinned = await context.tools.invoke(
+                      "pin_analysis_finding",
+                      { label: "Temporary", summary: "Private probe" },
+                      call,
+                    );
+                    const selected = await context.tools.invoke(
+                      "select_analysis_turn",
+                      { turnId: turn.turnId, view: "inspector" },
+                      call,
+                    );
+                    const discarded = await context.tools.invoke(
+                      "discard_analysis_finding",
+                      { discardAll: true },
+                      call,
+                    );
+                    scratchpadResults.push(pinned, selected, discarded);
+                  }
                   results.push(
                     await context.tools.invoke(
                       "replay_decision",
@@ -286,6 +305,7 @@ test.each(["exit", "forget", "reconnect"])(
         text: "Compare the intent and gate for: What does the word branch mean?",
       });
     expect(await ask()).toBe("Done.");
+    expect(scratchpadResults).toMatchObject([{ ok: true }, { ok: true }, { ok: true }]);
     expect(results).toMatchObject([
       {
         ok: true,

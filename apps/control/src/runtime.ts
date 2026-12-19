@@ -1555,10 +1555,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   };
   const creatingOpenAiCalls = new Map<string, OpenAiCreation>();
   const analysisCoordinator = options.analysisMode
-    ? new AnalysisModeCoordinator(options.analysisMode.brain, (sessionId) => {
-        refreshCompanion(sessionId, analysisEpochBySession.get(sessionId));
-        options.analysisMode?.onPinsChanged?.(sessionId);
-      })
+    ? new AnalysisModeCoordinator(options.analysisMode.brain, options.analysisMode.onPinsChanged)
     : undefined;
   const turnLedger = analysisCoordinator ? new AnalysisTurnLedger() : undefined;
   const analysisSelfDiagnostics = options.analysisMode
@@ -7617,6 +7614,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               action.kind === "pin"
                 ? pad.pin(sessionId, { turnId, label: action.label, summary: action.summary })
                 : pad.discard(sessionId, { findingId: action.findingId });
+            if (result.ok) refreshCompanion(sessionId, analysisEpoch);
             return result.ok ? { ok: true } : { ok: false, reason: result.reason };
           }
           const replay = bindAnalysisReplay(sessionId, {
@@ -10493,7 +10491,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       const publishSimulation =
         selection &&
         analysisCompanion.simulationPublisher(sessionId, selection.connectionEpoch, analysisEpoch);
-      let simulationPublished = false;
+      let companionChanged = false;
       let snapshotPluginInventoryCaptured = false;
       const buildSessionBinding = () => buildAnalysisReplayBinding(sessionId, connection);
       const getSessionState = () =>
@@ -10519,6 +10517,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           locale: sessionLocale(sessionId),
           turnLedger,
           contextLedger,
+          onPinsChanged: () => {
+            companionChanged = true;
+          },
           simulate: bindAnalysisReplay(sessionId, {
             callerQuestion: question.text,
             selectedTurnId: () => (selection?.selectionExpired ? null : selection?.selectedTurnId),
@@ -10526,7 +10527,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               !selection ||
               analysisCompanion.getSelection(sessionId)?.revision === selection.revision,
             publish: (result) => {
-              if (publishSimulation?.(result)) simulationPublished = true;
+              if (publishSimulation?.(result)) companionChanged = true;
             },
           }),
           companion: selection
@@ -10643,7 +10644,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         });
         throw error;
       } finally {
-        if (simulationPublished) refreshCompanion(sessionId, analysisEpoch);
+        if (companionChanged) refreshCompanion(sessionId, analysisEpoch);
       }
     },
     /** Attach a per-call PhoneTrustGate to a voice session so routing, scrubbing, and sandboxing enforce its state. */

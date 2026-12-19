@@ -200,7 +200,8 @@ export function createAnalysisReplay(
       if (!current()) return stale;
       const retained = read();
       if (
-        retained?.token !== source.token ||
+        !retained ||
+        retained.token !== source.token ||
         retained.choice !== originalChoice ||
         retained.outcome !== outcome
       )

@@ -337,7 +337,7 @@ test("missing score, non-observations, mismatched session/turn, private task and
   expect(published).toEqual([]);
 });
 
-for (const change of ["abort", "selection", "epoch", "clear"] as const)
+for (const change of ["abort", "selection", "epoch", "clear", "eviction"] as const)
   test(`delayed estimate cannot publish after ${change}, even when IDs are reused`, async () => {
     const gate = Promise.withResolvers<void>();
     const { run, scope, replay, turnId, published, policy, record } = setup(
@@ -353,6 +353,7 @@ for (const change of ["abort", "selection", "epoch", "clear"] as const)
     if (change === "abort") controller.abort();
     if (change === "selection") scope.selected = ledger.startTurn(sessionId)!;
     if (change === "epoch") scope.current = false;
+    if (change === "eviction") ledger.clearSession(sessionId);
     if (change === "clear") {
       ledger.clearSession(sessionId);
       expect(ledger.startTurn(sessionId)).toBe(turnId);

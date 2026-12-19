@@ -254,6 +254,7 @@ export type AnalysisCompanionToolBridge = {
 
 export type AnalysisToolDeps = {
   getScratchpad?: () => AnalysisScratchpad | undefined;
+  onPinsChanged?: () => void;
   turnLedger?: TurnCausalInspector;
   simulate?: AnalysisReplay;
   querySignal?: AbortSignal;
@@ -1835,13 +1836,17 @@ export function createAnalysisToolBinding(deps: AnalysisToolDeps): OperatorToolB
           const parsed = pinFindingTool.inputSchema.safeParse(rawArgs);
           if (!parsed.success)
             return denied("INVALID_ARGUMENTS", invalidArguments(name, parsed.error));
-          return pad.pin(deps.sessionId, parsed.data, activeSecrets);
+          const result = pad.pin(deps.sessionId, parsed.data, activeSecrets);
+          if (result.ok) deps.onPinsChanged?.();
+          return result;
         }
         if (name === discardFindingTool.name) {
           const parsed = discardFindingTool.inputSchema.safeParse(rawArgs);
           if (!parsed.success)
             return denied("INVALID_ARGUMENTS", invalidArguments(name, parsed.error));
-          return pad.discard(deps.sessionId, parsed.data);
+          const result = pad.discard(deps.sessionId, parsed.data);
+          if (result.ok) deps.onPinsChanged?.();
+          return result;
         }
         const parsed = summarizeFindingsTool.inputSchema.safeParse(rawArgs);
         if (!parsed.success)
