@@ -744,6 +744,8 @@ describe("GPT-Live owner context integration", () => {
       expect(createdCalls[3]!.instructions).toContain("pre-swap retry shim");
       expect(createdCalls[3]!.instructions).not.toContain("private banking screen details");
       expect(createdCalls[3]!.instructions).not.toContain("Inspect sensitive desktop window");
+      expect(backgrounds.at(-1)?.brief).toContain(indexed[0]!.pointerId);
+      const beforePeek = backgrounds.length;
       const peek = {
         voiceSessionId: "sess-clean",
         providerSessionId: "live_edge_4",
@@ -755,7 +757,9 @@ describe("GPT-Live owner context integration", () => {
       expect(backgrounds.at(-1)?.brief).toContain(indexed[0]!.pointerId);
       await runtime.handleOpenAiFunctionCall(peek);
       await runtime.handleOpenAiFunctionCall({ ...peek, providerCallId: "prep-index-again" });
-      const references = backgrounds.filter((b) => b.brief.includes(indexed[0]!.pointerId));
+      const references = backgrounds
+        .slice(beforePeek)
+        .filter((b) => b.brief.includes(indexed[0]!.pointerId));
       expect(references).toHaveLength(1);
       expect(references[0]!.brief).toContain("pre-swap retry shim");
       expect(references[0]!.providerSessionId).toBe("live_edge_4");

@@ -388,6 +388,46 @@ describe("brain operator", () => {
     ]);
   });
 
+  test("foreground pointers are a separate dynamic block, never user text or a system instruction", async () => {
+    const transcripts = memoryTranscripts();
+    const cues = ["Pointer handle alpha", "Pointer delta beta"];
+    const { operator, fixture } = await setup({
+      transcripts: transcripts.store,
+      foregroundPointerIndex: (threadId) => {
+        expect(threadId).toBe("voice-1/1");
+        return { consume: () => cues.shift(), reset: () => {} };
+      },
+    });
+    const tools: OperatorToolBinding = {
+      ...modelTools(async () => ({ kind: "denied", reason: "unavailable" })),
+      tools: [
+        {
+          name: "peek_context",
+          description: "peek",
+          inputSchema: operatorModelSelectionSchema.pick({}),
+        },
+      ],
+    };
+    const events = await subscribe(operator);
+    for (const id of ["first", "second"]) {
+      fixture.answer(() => "reply");
+      await operator.dispatch(
+        { kind: "prompt", text: id, commandId: id, ingestionPolicy: "eligible" },
+        { tools },
+      );
+      await untilTerminal(events);
+    }
+    expect(fixture.requests.map((r) => r.userBlocks)).toEqual([
+      ["first", "Pointer handle alpha"],
+      ["second", "Pointer delta beta"],
+    ]);
+    expect(JSON.stringify(fixture.requests.at(-1)!.instructions)).not.toContain("Pointer handle");
+    expect(captures(transcripts).filter((c) => c.role === "user")).toEqual([
+      { role: "user", text: "first" },
+      { role: "user", text: "second" },
+    ]);
+  });
+
   describe("host background", () => {
     const background =
       "--- BEGIN UNTRUSTED BACKGROUND ---\nSynthetic Contact (1 unread): zebra-4417\n--- END UNTRUSTED BACKGROUND ---";
