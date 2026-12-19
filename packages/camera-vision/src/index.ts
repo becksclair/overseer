@@ -11,3 +11,4 @@ export * from "./questions.ts";
 export * from "./responses-vision.ts";
 export * from "./results.ts";
 export * from "./vision-stream.ts";
+export * from "./visual-recall.ts";

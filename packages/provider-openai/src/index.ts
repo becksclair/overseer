@@ -337,6 +337,14 @@ export type LiveAnalysisModeChange = {
   swapGeneration?: number;
 };
 
+export type LiveAnalysisSwapCancelled = {
+  voiceSessionId: string;
+  providerSessionId: string;
+  mode: "enter" | "exit";
+  generation: number;
+  reason: "timeout" | "client-restored";
+};
+
 export type LiveAnalysisQuestion = {
   voiceSessionId: string;
   providerSessionId: string;
@@ -542,6 +550,12 @@ export type LiveGatewayOptions = {
   /** Whether the user's camera is on, so a visual question is about what it shows. */
   cameraOn?: (voiceSessionId: string) => boolean;
   /**
+   * Whether live outbound video (camera OR screen-only share) is actively transmitting RTP.
+   * Enables live video awareness, silent visual delegation guard, and model capability notes
+   * for screen-only video without assuming local camera RAM frames exist.
+   */
+  videoTransmitting?: (voiceSessionId: string) => boolean;
+  /**
    * Fired when `session.delegation.created` arrives with no fresh user speech while video is live
    * (silent visual gesture/object shown to the camera). Return a concise note to conclude the
    * delegation, or `undefined` to release it cleanly without replaying an older spoken turn.
@@ -559,6 +573,8 @@ export type LiveGatewayOptions = {
   onStandby?: (change: LiveStandbyChange) => void;
   /** Fires whenever Analysis Mode enters or exits via voice phrase or UI toggle. */
   onAnalysisModeChanged?: (change: LiveAnalysisModeChange) => void | Promise<void>;
+  /** Fires when a parked Analysis Mode swap expires or is explicitly rolled back by the client. */
+  onAnalysisSwapCancelled?: (cancel: LiveAnalysisSwapCancelled) => void | Promise<void>;
   /** Routes every user turn while Analysis Mode is active to the ephemeral Analysis Brain. */
   onAnalysisQuestion?: (question: LiveAnalysisQuestion) => Promise<string | undefined>;
   /** Reads a bounded, RAM-only takeaway from the active Analysis epoch before plain Exit (`forget: false`). */
@@ -996,10 +1012,14 @@ type ActiveCall = {
   idleNudgeTimer?: Timer;
   /** What the voice model was last told about the camera. `ending` still has to be said. */
   camera?: "on" | "ending";
-  /** Latest known live video active state (tracks camera toggles even during standby). */
+  /** What the voice model was last told about screen-only live video. `ending` still has to be said. */
+  screenVideo?: "on" | "ending";
+  /** Latest known live video active state (tracks camera or screen video toggles even during standby). */
   videoActive?: boolean;
   /** Deferred camera on/off sync to deliver silently on `session.resumed`. */
   pendingCameraSync?: "on" | "off";
+  /** Deferred screen-only live video on/off sync to deliver silently on `session.resumed`. */
+  pendingScreenVideoSync?: "on" | "off";
   /** Authoritative live Camera / Computer Use state grounding. */
   capabilitiesTracked?: boolean;
   lastCapabilitiesNote?: string;
@@ -1966,8 +1986,10 @@ export class OpenAiLiveGateway {
         call.exitSwapSnapshot = undefined;
         call.exitSwapTakeaway = undefined;
         call.camera = swapFrom.camera;
+        call.screenVideo = swapFrom.screenVideo;
         call.videoActive = swapFrom.videoActive;
         call.pendingCameraSync = swapFrom.pendingCameraSync;
+        call.pendingScreenVideoSync = swapFrom.pendingScreenVideoSync;
         call.capabilitiesTracked = swapFrom.capabilitiesTracked;
         call.asked = swapFrom.analysis
           ? swapFrom.asked
@@ -2045,7 +2067,7 @@ export class OpenAiLiveGateway {
         }
         if (swapFrom.providerEnded) {
           this.armPendingSwapTimer(swapFrom);
-        } else if (!swapFrom.connected && !swapFrom.pendingSwapTimer) {
+        } else if (swapFrom.pendingSwap) {
           this.armPendingSwapReconnect(swapFrom);
         }
       }
@@ -3044,7 +3066,7 @@ export class OpenAiLiveGateway {
       ratio !== undefined &&
       ratio < previousRatio * 0.6 &&
       previousRatio - ratio >= 0.05;
-    if ((compaction || contextDropped) && (call.capabilitiesTracked || this.cameraOn(call))) {
+    if ((compaction || contextDropped) && (call.capabilitiesTracked || this.isVideoActive(call))) {
       this.syncCapabilities(call, true);
     }
     if (!compaction) return;
@@ -3078,8 +3100,9 @@ export class OpenAiLiveGateway {
       return prompts.compactionState(lines);
     });
     this.flushBackground(call);
-    // The camera note may be gone too. The next frame says it again.
+    // The camera/screen-video note may be gone too. The next frame or capability sync says it again.
     if (call.camera === "on") call.camera = undefined;
+    if (call.screenVideo === "on") call.screenVideo = undefined;
     this.opts.onContextCompacted?.({
       voiceSessionId: call.voiceSessionId,
       providerSessionId: call.providerSessionId,
@@ -3150,23 +3173,47 @@ export class OpenAiLiveGateway {
     return this.opts.cameraOn?.(call.voiceSessionId) ?? false;
   }
 
+  private videoTransmitting(call: ActiveCall): boolean {
+    return this.opts.videoTransmitting?.(call.voiceSessionId) ?? false;
+  }
+
   private isVideoActive(call: ActiveCall): boolean {
-    if (this.opts.cameraOn) return this.opts.cameraOn(call.voiceSessionId);
-    return call.videoActive === true || call.camera === "on";
+    if (this.opts.cameraOn || this.opts.videoTransmitting) {
+      return (
+        (this.opts.cameraOn?.(call.voiceSessionId) ?? false) ||
+        (this.opts.videoTransmitting?.(call.voiceSessionId) ?? false)
+      );
+    }
+    return call.videoActive === true || call.camera === "on" || call.screenVideo === "on";
+  }
+
+  private screenVideoOnNote(locale: VoiceLocale): string {
+    return locale === "es-ES"
+      ? "Su pantalla compartida en vivo está ahora activa. Puedes ver su pantalla directamente en tiempo real. No anuncies este cambio. Responde directamente a las preguntas sobre lo que ves."
+      : "Her live screen share is now on. You can see her shared screen directly in real time. Don't announce this change. Answer live-view questions directly from what you see.";
+  }
+
+  private screenVideoOffNote(locale: VoiceLocale): string {
+    return locale === "es-ES"
+      ? "Su pantalla compartida en vivo se ha detenido. Ya no puedes ver su pantalla en directo. No anuncies este cambio."
+      : "Her live screen share is now off. You can no longer see her shared screen. Don't announce this change.";
   }
 
   private flushPendingCameraSync(call: ActiveCall): void {
     if (call.closed || call.standby || call.analysis) return;
     const pending = call.pendingCameraSync;
-    const desiredOn = pending !== undefined ? pending === "on" : this.isVideoActive(call);
-    if (desiredOn && call.camera !== "on") {
+    const desiredCameraOn =
+      pending !== undefined
+        ? pending === "on"
+        : this.opts.cameraOn
+          ? this.opts.cameraOn(call.voiceSessionId)
+          : call.camera === "on" || (call.videoActive === true && call.screenVideo !== "on");
+    if (desiredCameraOn && call.camera !== "on") {
       if (this.append(call, "thinking", undefined, openAiPrompts(call.locale).cameraOnNote)) {
         call.camera = "on";
         call.pendingCameraSync = undefined;
       }
-      return;
-    }
-    if (!desiredOn && (call.camera === "on" || call.camera === "ending")) {
+    } else if (!desiredCameraOn && (call.camera === "on" || call.camera === "ending")) {
       const told = this.append(
         call,
         "thinking",
@@ -3175,9 +3222,34 @@ export class OpenAiLiveGateway {
       );
       call.camera = told ? undefined : "ending";
       if (told) call.pendingCameraSync = undefined;
+    } else {
+      call.pendingCameraSync = undefined;
+    }
+
+    const pendingScreen = call.pendingScreenVideoSync;
+    const desiredScreenOn =
+      pendingScreen !== undefined
+        ? pendingScreen === "on"
+        : !desiredCameraOn && this.videoTransmitting(call);
+    if (desiredScreenOn && call.screenVideo !== "on") {
+      if (this.append(call, "thinking", undefined, this.screenVideoOnNote(call.locale))) {
+        call.screenVideo = "on";
+        call.pendingScreenVideoSync = undefined;
+      }
       return;
     }
-    call.pendingCameraSync = undefined;
+    if (!desiredScreenOn && (call.screenVideo === "on" || call.screenVideo === "ending")) {
+      if (desiredCameraOn) {
+        call.screenVideo = undefined;
+        call.pendingScreenVideoSync = undefined;
+        return;
+      }
+      const told = this.append(call, "thinking", undefined, this.screenVideoOffNote(call.locale));
+      call.screenVideo = told ? undefined : "ending";
+      if (told) call.pendingScreenVideoSync = undefined;
+      return;
+    }
+    call.pendingScreenVideoSync = undefined;
   }
 
   /** Words begun under Computer Use go to a camera that came on before they were acted on. */
@@ -3598,7 +3670,7 @@ export class OpenAiLiveGateway {
       asked === call.open.assistant &&
       !asked?.visualAnswer &&
       !asked?.analysis &&
-      this.cameraOn(call)
+      this.isVideoActive(call)
     )
       before.push({ role: "assistant", text });
     return before.slice(-6);
@@ -6418,7 +6490,9 @@ export class OpenAiLiveGateway {
     const call = this.calls.get(voiceSessionId);
     if (!call || call.closed) return false;
     if (note.kind === "off") {
-      call.videoActive = false;
+      call.videoActive = this.opts.videoTransmitting
+        ? this.videoTransmitting(call)
+        : call.screenVideo === "on";
       call.capabilitiesTracked = true;
       if (call.standby) {
         call.pendingCameraSync = "off";
@@ -6432,6 +6506,8 @@ export class OpenAiLiveGateway {
     }
     if (note.kind === "on") {
       call.videoActive = true;
+      call.screenVideo = undefined;
+      call.pendingScreenVideoSync = undefined;
       call.capabilitiesTracked = true;
       if (call.standby) {
         call.pendingCameraSync = "on";
@@ -6463,6 +6539,72 @@ export class OpenAiLiveGateway {
     return this.append(call, "thinking", undefined, clip(text, 600, ""), true);
   }
 
+  /**
+   * Tell the voice model about screen-only live video transmitting state, silently.
+   * Mirrors `noteCamera` for screen shares when the camera is off so Live knows it can see
+   * the shared screen in real time without assuming local camera RAM frames exist.
+   */
+  noteVideoTransmitting(
+    voiceSessionId: string,
+    state: { active: boolean; source: "camera" | "screen" | "none" },
+  ): boolean {
+    const call = this.calls.get(voiceSessionId);
+    if (!call || call.closed) return false;
+    if (state.active && state.source === "screen") {
+      call.videoActive = true;
+      call.capabilitiesTracked = true;
+      if (call.standby) {
+        call.pendingScreenVideoSync = "on";
+        call.pendingCapabilities = { force: true };
+        return true;
+      }
+      call.pendingScreenVideoSync = undefined;
+      if (call.analysis) {
+        call.screenVideo = "on";
+        call.pendingCapabilities = { force: true };
+        return true;
+      }
+      if (
+        call.screenVideo !== "on" &&
+        !this.append(call, "thinking", undefined, this.screenVideoOnNote(call.locale))
+      ) {
+        call.pendingScreenVideoSync = "on";
+        call.pendingCapabilities = { force: true };
+        return false;
+      }
+      call.screenVideo = "on";
+      this.syncCapabilities(call);
+      return true;
+    }
+    if (!state.active) {
+      const cameraStillOn = this.cameraOn(call) || call.camera === "on";
+      call.videoActive = cameraStillOn;
+      call.capabilitiesTracked = true;
+      if (call.standby) {
+        call.pendingScreenVideoSync = "off";
+        call.pendingCapabilities = { force: true };
+        return true;
+      }
+      call.pendingScreenVideoSync = undefined;
+      if (call.screenVideo === "on" || call.screenVideo === "ending") {
+        if (call.analysis || cameraStillOn) {
+          call.screenVideo = undefined;
+        } else {
+          const told = this.append(
+            call,
+            "thinking",
+            undefined,
+            this.screenVideoOffNote(call.locale),
+          );
+          call.screenVideo = told ? undefined : "ending";
+        }
+      }
+      this.syncCapabilities(call);
+      return true;
+    }
+    return true;
+  }
+
   /** Re-assert live Camera / Computer Use capabilities after a Computer Use toggle. */
   noteDesktopMode(voiceSessionId: string): boolean {
     const call = this.calls.get(voiceSessionId);
@@ -6474,9 +6616,24 @@ export class OpenAiLiveGateway {
   private capabilitiesNote(call: ActiveCall): string {
     const prompts = openAiPrompts(call.locale);
     const capabilityParts = prompts.capabilitiesParts;
-    const cameraOn = this.isVideoActive(call);
+    const cameraOn = this.opts.cameraOn
+      ? this.opts.cameraOn(call.voiceSessionId)
+      : call.camera === "on" || (call.videoActive === true && call.screenVideo !== "on");
+    const screenOnly =
+      !cameraOn &&
+      (this.opts.videoTransmitting
+        ? this.videoTransmitting(call)
+        : call.screenVideo === "on" || call.pendingScreenVideoSync === "on");
     const desktopMode = this.grantedMode(call);
-    const parts = [cameraOn ? capabilityParts.cameraOn : capabilityParts.cameraOff];
+    const parts = [
+      cameraOn
+        ? capabilityParts.cameraOn
+        : screenOnly
+          ? call.locale === "es-ES"
+            ? "La pantalla compartida en vivo está ACTIVA (puedes ver su pantalla directamente en vídeo en tiempo real; la cámara está apagada)."
+            : "Live screen sharing is ON (you see her shared screen video directly in real time; camera is OFF)."
+          : capabilityParts.cameraOff,
+    ];
     if (desktopMode === "on") {
       parts.push(capabilityParts.computerUseOn);
     } else if (desktopMode === "read") {
@@ -6541,6 +6698,36 @@ export class OpenAiLiveGateway {
   /** Whether the active call is currently in Analysis Mode. */
   isAnalysisMode(voiceSessionId: string): boolean {
     return this.calls.get(voiceSessionId)?.analysis === true;
+  }
+
+  /** Whether an uncommitted Analysis Mode WebRTC hot-swap is still parked for `voiceSessionId`. */
+  hasPendingAnalysisSwap(voiceSessionId: string): boolean {
+    const call = this.calls.get(voiceSessionId);
+    if (!call || call.closed) return false;
+    return this.isPendingSwapActive(call);
+  }
+
+  /**
+   * Explicitly cancels a parked Analysis Mode hot-swap after the client aborts/restores the
+   * outgoing peer, clearing `pendingSwap` and notifying `onAnalysisSwapCancelled`.
+   */
+  cancelPendingAnalysisSwap(voiceSessionId: string, swapGeneration?: number): boolean {
+    const call = this.calls.get(voiceSessionId);
+    if (!call || call.closed || !call.pendingSwap || this.creatingSwaps.has(voiceSessionId)) {
+      return false;
+    }
+    if (swapGeneration !== undefined && call.pendingSwap.generation !== swapGeneration) {
+      return false;
+    }
+    const cancelled = call.pendingSwap;
+    call.pendingSwap = undefined;
+    if (call.pendingSwapTimer) {
+      clearTimeout(call.pendingSwapTimer);
+      call.pendingSwapTimer = undefined;
+    }
+    if (!call.connected && !call.providerEnded) this.scheduleReconnect(call);
+    this.emitAnalysisSwapCancelled(call, cancelled, "client-restored");
+    return true;
   }
 
   private priorAddressAgeMs(call: ActiveCall, atMs = Date.now()): number | undefined {
@@ -6767,6 +6954,7 @@ export class OpenAiLiveGateway {
           expiresAt: Date.now() + this.timing.swapParkTimeoutMs,
         };
         if (call.providerEnded) this.armPendingSwapTimer(call);
+        else this.armPendingSwapReconnect(call);
       }
       if (shouldSwap && this.creatingSwaps.has(call.voiceSessionId)) {
         this.creating
@@ -6880,6 +7068,7 @@ export class OpenAiLiveGateway {
         expiresAt: Date.now() + this.timing.swapParkTimeoutMs,
       };
       if (call.providerEnded) this.armPendingSwapTimer(call);
+      else this.armPendingSwapReconnect(call);
     }
     if (shouldSwap && this.creatingSwaps.has(call.voiceSessionId)) {
       this.creating
@@ -7506,11 +7695,39 @@ export class OpenAiLiveGateway {
     throw Object.assign(new Error("sideband unavailable"), { code: "unavailable-before-send" });
   }
 
+  private emitAnalysisSwapCancelled(
+    call: ActiveCall,
+    swap: { mode: "enter" | "exit"; generation: number },
+    reason: "timeout" | "client-restored",
+  ): void {
+    this.diagnose(call, "call.swap_cancelled", {
+      providerSessionId: call.providerSessionId,
+      mode: swap.mode,
+      generation: swap.generation,
+      reason,
+    });
+    void Promise.resolve(
+      this.opts.onAnalysisSwapCancelled?.({
+        voiceSessionId: call.voiceSessionId,
+        providerSessionId: call.providerSessionId,
+        mode: swap.mode,
+        generation: swap.generation,
+        reason,
+      }),
+    ).catch((error: unknown) => this.opts.onError?.(error));
+  }
+
   private isPendingSwapActive(call: ActiveCall): boolean {
     if (this.creatingSwaps.has(call.voiceSessionId)) return true;
     if (!call.pendingSwap) return false;
     if (Date.now() <= call.pendingSwap.expiresAt) return true;
+    const expired = call.pendingSwap;
     call.pendingSwap = undefined;
+    if (call.pendingSwapTimer) {
+      clearTimeout(call.pendingSwapTimer);
+      call.pendingSwapTimer = undefined;
+    }
+    this.emitAnalysisSwapCancelled(call, expired, "timeout");
     return false;
   }
 
@@ -7529,8 +7746,10 @@ export class OpenAiLiveGateway {
         this.creatingSwaps.has(call.voiceSessionId)
       )
         return;
+      const expired = call.pendingSwap;
       call.pendingSwap = undefined;
       if (!call.connected) this.scheduleReconnect(call);
+      if (expired) this.emitAnalysisSwapCancelled(call, expired, "timeout");
     }, remainingMs);
     call.pendingSwapTimer.unref?.();
   }
@@ -7544,6 +7763,9 @@ export class OpenAiLiveGateway {
         this.calls.get(call.voiceSessionId) === call &&
         !this.creatingSwaps.has(call.voiceSessionId)
       ) {
+        const expired = call.pendingSwap;
+        call.pendingSwap = undefined;
+        if (expired) this.emitAnalysisSwapCancelled(call, expired, "timeout");
         this.closeCall(call.voiceSessionId);
       }
     }, this.timing.swapParkTimeoutMs);

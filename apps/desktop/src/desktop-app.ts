@@ -2115,9 +2115,14 @@ window.overseer.screenShare?.onStopRequested(({ reason }) => {
   void liveVideo.stopScreenShare(reason === "window-closed" ? "window-closed" : "ended");
 });
 
+let activeSwapGeneration = 0;
+
 const liveVideoStats = createLiveVideoStatsPublisher({
   getIdentity: () => (running && voiceProvider === "openai" ? identity : undefined),
   getSource: () => liveVideo.state().source,
+  getPeerGeneration: () => liveVideo.getPeerGeneration(),
+  getSwapGeneration: () => activeSwapGeneration,
+  isSwapping: () => liveVideo.isSwapping(),
   readStats: () => liveVideo.readStats(),
   send: (payload) => window.overseer.control.send(payload),
 });
@@ -3313,6 +3318,7 @@ window.overseer.control.onStatus(() => {
   if (lookDialog.open) lookPicker.cancel();
   computerUse.reset(true);
   void camera.stop("connection-changed");
+  activeSwapGeneration = 0;
   liveVideoStats.stop();
   void liveVideo.stopScreenShare("call-ended");
   stagedActionApproval = undefined;
@@ -3894,6 +3900,7 @@ function disposeRemoteAudio(
 function handleDesktopPeerDisconnected() {
   void camera.stop("call-failed");
   attachedCameraTrack = undefined;
+  activeSwapGeneration = 0;
   liveVideoStats.stop();
   void liveVideo.reset();
   closeFarewell();
@@ -4113,6 +4120,16 @@ const analysisSwapQueue = createAnalysisModeSwapQueue({
       if (oldAudio && remoteAudio === oldAudio) oldAudio.muted = false;
       analysisAudioGate.reset();
       installLiveSpeaking(oldEvents.channel);
+      if (identity) {
+        await window.overseer.control
+          .send({
+            type: "client.analysis_swap.cancelled",
+            sessionId: identity.sessionId,
+            connectionEpoch: identity.connectionEpoch,
+            swapGeneration: ctx.generation,
+          })
+          .catch(() => {});
+      }
       await videoSwap.restore();
     };
 
@@ -4180,6 +4197,7 @@ const analysisSwapQueue = createAnalysisModeSwapQueue({
           if (swappingOutgoingEvents === nextEvents) swappingOutgoingEvents = undefined;
           return;
         }
+        activeSwapGeneration = ctx.generation;
         await videoSwap.commit(nextPeer, nextVideo);
         return;
       } catch (error) {
@@ -4214,6 +4232,7 @@ async function startMedia(
   if (!identity) throw new Error("Control session is not ready");
   const currentSessionId = identity.sessionId;
   analysisSwapQueue.reset();
+  activeSwapGeneration = 0;
   swappingOutgoingEvents = undefined;
   activeCallLatency = undefined;
   microphone = await openMicrophone();
@@ -4360,6 +4379,7 @@ async function stopSession() {
   clearDesktopCallLatencyTimers(activeCallLatency);
   activeCallLatency = undefined;
   analysisSwapQueue.reset();
+  activeSwapGeneration = 0;
   swappingOutgoingEvents = undefined;
   pendingDesktopOutcomeCommentary.length = 0;
   analysisMode.setCallRunning(false);

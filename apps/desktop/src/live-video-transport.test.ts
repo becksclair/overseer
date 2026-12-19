@@ -1296,4 +1296,344 @@ describe("swap error safety, async transceiver races, and stats publishing", () 
     expect(scheduled[1]?.cleared).toBe(true);
     expect(sent).toHaveLength(countBeforeStop);
   });
+
+  test("drops delayed in-flight readStats after same-epoch Analysis swap or camera <-> screen switch without relabeling", async () => {
+    const transport = createLiveVideoTransport();
+    const peerA = new FakeVideoPeer();
+    const prepA = transport.preparePeer(peerA);
+    (prepA.transceiver as FakeVideoTransceiver).currentDirection = "sendonly";
+    expect(transport.getPeerGeneration()).toBe(0);
+    await transport.bindPeer(peerA, prepA);
+    const afterBindGen = transport.getPeerGeneration();
+    expect(afterBindGen).toBe(1);
+
+    const camTrack = new FakeVideoTrack("cam-live", "FaceTime HD");
+    await transport.attachCameraTrack(camTrack);
+
+    let swapGeneration = 0;
+    const sent: LiveVideoStatsPayload[] = [];
+    const deferredReads: Array<{
+      resolve: (
+        stats: {
+          bytesSent: number;
+          framesEncoded: number;
+          framesSent: number;
+          fps: number | null;
+          codec: string | null;
+          currentDirection: RTCRtpTransceiverDirection | null;
+          timestampMs: number;
+        } | null,
+      ) => void;
+    }> = [];
+
+    const publisher = createLiveVideoStatsPublisher({
+      getIdentity: () => ({ sessionId: "sess-swap-fence", connectionEpoch: 1 }),
+      getSource: () => transport.state().source,
+      getPeerGeneration: () => transport.getPeerGeneration(),
+      getSwapGeneration: () => swapGeneration,
+      readStats: () =>
+        new Promise((resolve) => {
+          deferredReads.push({ resolve });
+        }),
+      send: (payload) => {
+        sent.push(payload);
+      },
+      intervalMs: 60_000,
+    });
+
+    // 1) Start a stats read while on peerA (camera, swapGeneration 0).
+    const staleSwapRead = publisher.publishNow();
+    expect(deferredReads).toHaveLength(1);
+
+    // Same-epoch Analysis swap begins and commits onto peerB at swapGeneration 1 BEFORE old getStats resolves.
+    const swap = await transport.beginSwap();
+    expect(transport.getPeerGeneration()).toBeGreaterThan(afterBindGen);
+    const peerB = new FakeVideoPeer();
+    const prepB = transport.preparePeer(peerB);
+    (prepB.transceiver as FakeVideoTransceiver).currentDirection = "sendonly";
+    swapGeneration = 1;
+    await swap.commit(peerB, prepB);
+    expect(transport.getPeerGeneration()).toBe(afterBindGen + 2);
+
+    // Old peerA getStats resolves late with high pre-swap counters -> MUST be dropped cleanly.
+    deferredReads[0]!.resolve({
+      bytesSent: 900_000,
+      framesEncoded: 180,
+      framesSent: 180,
+      fps: 15,
+      codec: "video/H264",
+      currentDirection: "sendonly",
+      timestampMs: 5_000,
+    });
+    await staleSwapRead;
+    expect(sent).toHaveLength(0);
+
+    // Fresh post-swap read on peerB succeeds with swapGeneration: 1 and lower fresh counters.
+    const freshSwapRead = publisher.publishNow();
+    expect(deferredReads).toHaveLength(2);
+    deferredReads[1]!.resolve({
+      bytesSent: 42_000,
+      framesEncoded: 8,
+      framesSent: 8,
+      fps: 15,
+      codec: "video/H264",
+      currentDirection: "sendonly",
+      timestampMs: 6_000,
+    });
+    await freshSwapRead;
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({
+      sessionId: "sess-swap-fence",
+      connectionEpoch: 1,
+      swapGeneration: 1,
+      activeSource: "camera",
+      stats: { bytesSent: 42_000, framesSent: 8 },
+    });
+
+    // 2) Source switch fence: start a read while activeSource is "camera", then switch to "screen"
+    //    before readStats() resolves -> old camera counters MUST NOT be relabeled as "screen"!
+    let currentSource: "camera" | "screen" | "none" = "camera";
+    const switchSent: LiveVideoStatsPayload[] = [];
+    const switchReads: Array<{
+      resolve: (
+        stats: {
+          bytesSent: number;
+          framesEncoded: number;
+          framesSent: number;
+          fps: number | null;
+          codec: string | null;
+          currentDirection: RTCRtpTransceiverDirection | null;
+          timestampMs: number;
+        } | null,
+      ) => void;
+    }> = [];
+    const switchPublisher = createLiveVideoStatsPublisher({
+      getIdentity: () => ({ sessionId: "sess-source-fence", connectionEpoch: 1 }),
+      getSource: () => currentSource,
+      getPeerGeneration: () => 3,
+      getSwapGeneration: () => 1,
+      readStats: () =>
+        new Promise((resolve) => {
+          switchReads.push({ resolve });
+        }),
+      send: (payload) => {
+        switchSent.push(payload);
+      },
+      intervalMs: 60_000,
+    });
+
+    const staleCameraRead = switchPublisher.publishNow();
+    expect(switchReads).toHaveLength(1);
+    currentSource = "screen";
+    switchReads[0]!.resolve({
+      bytesSent: 777_000,
+      framesEncoded: 99,
+      framesSent: 99,
+      fps: 15,
+      codec: "video/H264",
+      currentDirection: "sendonly",
+      timestampMs: 7_000,
+    });
+    await staleCameraRead;
+    expect(switchSent).toHaveLength(0);
+
+    // 3) Verify restore() and reset() also advance peerGeneration monotonically, and desktop-app wires both getters.
+    const beforeRestoreSwap = transport.getPeerGeneration();
+    const restoreSwap = await transport.beginSwap();
+    await restoreSwap.restore();
+    expect(transport.getPeerGeneration()).toBe(beforeRestoreSwap + 2);
+    await transport.reset();
+    expect(transport.getPeerGeneration()).toBe(beforeRestoreSwap + 3);
+
+    publisher.stop();
+    switchPublisher.stop();
+
+    const app = await Bun.file(new URL("./desktop-app.ts", import.meta.url)).text();
+    expect(app).toContain("getPeerGeneration: () => liveVideo.getPeerGeneration()");
+    expect(app).toContain("getSwapGeneration: () => activeSwapGeneration");
+    expect(app).toContain("isSwapping: () => liveVideo.isSwapping()");
+    expect(app).toContain('type: "client.analysis_swap.cancelled"');
+  });
+
+  test("P1 #5 & P2 #7: stats publisher suppresses publishes while swapping and readStats fences sourceEpoch + resets lastStats across switchScreenShare", async () => {
+    // 1) Suppress stats publishing during Analysis Mode swaps (both onStateChange and interval ticks),
+    //    then resume immediately upon commit() or restore().
+    let swapGen = 0;
+    let tickFn: (() => void) | undefined;
+    const sent: LiveVideoStatsPayload[] = [];
+    let readCalls = 0;
+    let publisherRef: ReturnType<typeof createLiveVideoStatsPublisher> | undefined;
+    const transport = createLiveVideoTransport({
+      getCapabilities: () => ({ codecs: SAMPLE_CODECS }),
+      getDisplayMedia: async () => new FakeVideoStream(new FakeVideoTrack("screen-1")),
+      onStateChange: (state) => publisherRef?.onStateChange(state),
+    });
+    const publisher = createLiveVideoStatsPublisher({
+      getIdentity: () => ({ sessionId: "sess-suppress", connectionEpoch: 1 }),
+      getSource: () => transport.state().source,
+      getPeerGeneration: () => transport.getPeerGeneration(),
+      getSwapGeneration: () => swapGen,
+      isSwapping: () => transport.isSwapping(),
+      readStats: async () => {
+        readCalls += 1;
+        return {
+          bytesSent: readCalls * 10_000,
+          framesEncoded: readCalls * 5,
+          framesSent: readCalls * 5,
+          fps: 10,
+          codec: "video/H264",
+          currentDirection: "sendonly",
+          timestampMs: readCalls * 1_000,
+        };
+      },
+      send: (payload) => {
+        sent.push(payload);
+      },
+      setIntervalFn: (fn) => {
+        tickFn = fn;
+        return 1 as unknown as ReturnType<typeof setInterval>;
+      },
+      clearIntervalFn: () => {
+        tickFn = undefined;
+      },
+    });
+    publisherRef = publisher;
+    const peer1 = new FakeVideoPeer();
+    const prep1 = transport.preparePeer(peer1);
+    (prep1.transceiver as FakeVideoTransceiver).currentDirection = "sendonly";
+    await transport.bindPeer(peer1, prep1);
+    expect(await transport.startScreenShare()).toEqual({ started: true });
+    await Bun.sleep(10);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.swapGeneration).toBe(0);
+    expect(transport.isSwapping()).toBe(false);
+
+    // Begin swap -> isSwapping() is true, timer stops, and neither onStateChange nor publishNow sends anything!
+    const swap = await transport.beginSwap();
+    expect(transport.isSwapping()).toBe(true);
+    expect(tickFn).toBeUndefined();
+    await publisher.publishNow();
+    await Bun.sleep(10);
+    expect(sent).toHaveLength(1);
+
+    // Restore outgoing peer -> isSwapping() returns false and stats publishing resumes at swapGen 0!
+    await swap.restore();
+    await Bun.sleep(10);
+    expect(transport.isSwapping()).toBe(false);
+    expect(tickFn).toBeDefined();
+    expect(sent).toHaveLength(2);
+    expect(sent[1]?.swapGeneration).toBe(0);
+    expect(sent[1]?.stats?.bytesSent).toBeGreaterThan(0);
+
+    // Begin swap again and commit to nextPeer at swapGen 1 -> no mid-swap send, fresh publish at swapGen 1!
+    const swap2 = await transport.beginSwap();
+    expect(transport.isSwapping()).toBe(true);
+    await publisher.publishNow();
+    await Bun.sleep(10);
+    expect(sent).toHaveLength(2);
+
+    const peer2 = new FakeVideoPeer();
+    const prep2 = transport.preparePeer(peer2);
+    (prep2.transceiver as FakeVideoTransceiver).currentDirection = "sendonly";
+    swapGen = 1;
+    await swap2.commit(peer2, prep2);
+    await Bun.sleep(10);
+    expect(transport.isSwapping()).toBe(false);
+    expect(sent).toHaveLength(3);
+    expect(sent[2]?.swapGeneration).toBe(1);
+
+    publisher.stop();
+
+    // 2) P2 #7: readStats() fences sourceEpoch across switchScreenShare() and resets lastStats so
+    //    no cross-track fps delta is ever computed on window-to-window screen switches.
+    let nowMs = 1_000;
+    let screenSeq = 0;
+    const switchTransport = createLiveVideoTransport({
+      now: () => nowMs,
+      getCapabilities: () => ({ codecs: SAMPLE_CODECS }),
+      getDisplayMedia: async () =>
+        new FakeVideoStream(new FakeVideoTrack(`screen-win-${++screenSeq}`)),
+    });
+    const statsPeer = new FakeVideoPeer();
+    const statsPrep = switchTransport.preparePeer(statsPeer);
+    const statsTx = statsPrep.transceiver as FakeVideoTransceiver;
+    statsTx.currentDirection = "sendonly";
+    await switchTransport.bindPeer(statsPeer, statsPrep);
+    expect(await switchTransport.startScreenShare()).toEqual({ started: true });
+
+    let statsCall = 0;
+    const holdRead = Promise.withResolvers<void>();
+    statsPeer.getStats = async () => {
+      statsCall += 1;
+      if (statsCall === 1) {
+        return new Map([
+          [
+            "out-1",
+            {
+              type: "outbound-rtp",
+              kind: "video",
+              bytesSent: 50_000,
+              framesEncoded: 100,
+              framesSent: 100,
+              codecId: "codec-1",
+            },
+          ],
+          ["codec-1", { type: "codec", mimeType: "video/H264" }],
+        ]);
+      }
+      if (statsCall === 2) {
+        await holdRead.promise;
+        return new Map([
+          [
+            "out-1",
+            {
+              type: "outbound-rtp",
+              kind: "video",
+              bytesSent: 90_000,
+              framesEncoded: 130,
+              framesSent: 130,
+              codecId: "codec-1",
+            },
+          ],
+          ["codec-1", { type: "codec", mimeType: "video/H264" }],
+        ]);
+      }
+      // After switchScreenShare(), fresh stats without framesPerSecond must NOT compute a delta
+      // against pre-switch framesEncoded=100!
+      return new Map([
+        [
+          "out-2",
+          {
+            type: "outbound-rtp",
+            kind: "video",
+            bytesSent: 55_000,
+            framesEncoded: 160,
+            framesSent: 160,
+            codecId: "codec-1",
+          },
+        ],
+        ["codec-1", { type: "codec", mimeType: "video/H264" }],
+      ]);
+    };
+
+    const first = await switchTransport.readStats();
+    expect(first?.framesEncoded).toBe(100);
+
+    // Start in-flight readStats(), switch screen window before it resolves -> MUST drop stale read!
+    nowMs = 2_000;
+    const staleReadPromise = switchTransport.readStats();
+    expect(await switchTransport.switchScreenShare()).toEqual({ switched: true });
+    holdRead.resolve();
+    expect(await staleReadPromise).toBeNull();
+
+    // Next readStats() after switchScreenShare() MUST have fps === null (no cross-track delta against 100)!
+    nowMs = 3_000;
+    const afterSwitch = await switchTransport.readStats();
+    expect(afterSwitch).not.toBeNull();
+    expect(afterSwitch?.framesEncoded).toBe(160);
+    expect(afterSwitch?.fps).toBeNull();
+
+    await switchTransport.reset();
+    await transport.reset();
+  });
 });

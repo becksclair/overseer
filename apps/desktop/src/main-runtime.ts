@@ -108,10 +108,12 @@ import {
   writeConnectionPreference,
 } from "./connection-preference.ts";
 import {
+  CLIENT_ANALYSIS_SWAP_CANCELLED_TYPE,
   CLIENT_COMPUTER_USE_TYPE,
   CLIENT_DESKTOP_SPEECH_TYPE,
   CLIENT_LIVE_VIDEO_STATS_TYPE,
   resolveBubbleCompactFromControlMessage,
+  validateClientAnalysisSwapCancelledMessage,
   validateClientComputerUseMessage,
   validateClientDesktopSpeechMessage,
   validateClientLiveVideoStatsMessage,
@@ -1953,6 +1955,11 @@ ipcMain.handle("control-send", (event, message) => {
   }
   if (message?.type === CLIENT_LIVE_VIDEO_STATS_TYPE) {
     const validated = validateClientLiveVideoStatsMessage(message, record.identity);
+    if (!validated.ok) return { sent: false, reason: validated.reason };
+    return sendControlFrame(record.socket, validated.payload);
+  }
+  if (message?.type === CLIENT_ANALYSIS_SWAP_CANCELLED_TYPE) {
+    const validated = validateClientAnalysisSwapCancelledMessage(message, record.identity);
     if (!validated.ok) return { sent: false, reason: validated.reason };
     return sendControlFrame(record.socket, validated.payload);
   }

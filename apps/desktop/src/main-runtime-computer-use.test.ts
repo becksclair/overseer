@@ -1,10 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import { computerUseControlSchema, desktopSpeechSchema } from "@overseer/protocol";
 import {
+  CLIENT_ANALYSIS_SWAP_CANCELLED_TYPE,
   CLIENT_COMPUTER_USE_TYPE,
   CLIENT_DESKTOP_SPEECH_TYPE,
   CLIENT_LIVE_VIDEO_STATS_TYPE,
   resolveBubbleCompactFromControlMessage,
+  validateClientAnalysisSwapCancelledMessage,
   validateClientComputerUseMessage,
   validateClientDesktopSpeechMessage,
   validateClientLiveVideoStatsMessage,
@@ -382,10 +384,147 @@ describe("main-runtime control bridge validation", () => {
       ).toBe(false);
     });
 
+    test("validates swapGeneration strictly: accepts non-negative integers and rejects negative/float/NaN/string/null", () => {
+      const base = {
+        type: CLIENT_LIVE_VIDEO_STATS_TYPE,
+        sessionId: identity.sessionId,
+        connectionEpoch: identity.connectionEpoch,
+        activeSource: "camera" as const,
+        stats: validStats,
+      };
+
+      for (const swapGeneration of [0, 1, 7]) {
+        const res = validateClientLiveVideoStatsMessage({ ...base, swapGeneration }, identity);
+        expect(res).toEqual({
+          ok: true,
+          payload: {
+            type: "client.live_video.stats",
+            sessionId: identity.sessionId,
+            connectionEpoch: identity.connectionEpoch,
+            swapGeneration,
+            activeSource: "camera",
+            stats: validStats,
+          },
+        });
+      }
+
+      const stopWithGen = validateClientLiveVideoStatsMessage(
+        { ...base, swapGeneration: 2, activeSource: "none", stats: null },
+        identity,
+      );
+      expect(stopWithGen).toEqual({
+        ok: true,
+        payload: {
+          type: "client.live_video.stats",
+          sessionId: identity.sessionId,
+          connectionEpoch: identity.connectionEpoch,
+          swapGeneration: 2,
+          activeSource: null,
+          stats: null,
+        },
+      });
+
+      for (const badSwapGeneration of [
+        -1,
+        -100,
+        1.5,
+        Number.NaN,
+        Number.POSITIVE_INFINITY,
+        "1",
+        null,
+      ]) {
+        expect(
+          validateClientLiveVideoStatsMessage(
+            { ...base, swapGeneration: badSwapGeneration },
+            identity,
+          ),
+        ).toEqual({ ok: false, reason: "invalid live video swapGeneration" });
+      }
+    });
+
     test("main-runtime wires validated client.live_video.stats pass-through in control-send", async () => {
       const main = await Bun.file(new URL("./main-runtime.ts", import.meta.url)).text();
       expect(main).toContain("if (message?.type === CLIENT_LIVE_VIDEO_STATS_TYPE)");
       expect(main).toContain("validateClientLiveVideoStatsMessage(message, record.identity)");
+    });
+  });
+
+  describe("client.analysis_swap.cancelled", () => {
+    test("accepts valid cancellation payloads with/without swapGeneration and strips extra keys", () => {
+      expect(
+        validateClientAnalysisSwapCancelledMessage(
+          {
+            type: CLIENT_ANALYSIS_SWAP_CANCELLED_TYPE,
+            sessionId: identity.sessionId,
+            connectionEpoch: identity.connectionEpoch,
+            swapGeneration: 2,
+            extraField: "strip-me",
+          },
+          identity,
+        ),
+      ).toEqual({
+        ok: true,
+        payload: {
+          type: CLIENT_ANALYSIS_SWAP_CANCELLED_TYPE,
+          sessionId: identity.sessionId,
+          connectionEpoch: identity.connectionEpoch,
+          swapGeneration: 2,
+        },
+      });
+
+      expect(
+        validateClientAnalysisSwapCancelledMessage(
+          {
+            type: CLIENT_ANALYSIS_SWAP_CANCELLED_TYPE,
+            sessionId: identity.sessionId,
+            connectionEpoch: identity.connectionEpoch,
+          },
+          identity,
+        ),
+      ).toEqual({
+        ok: true,
+        payload: {
+          type: CLIENT_ANALYSIS_SWAP_CANCELLED_TYPE,
+          sessionId: identity.sessionId,
+          connectionEpoch: identity.connectionEpoch,
+        },
+      });
+    });
+
+    test("rejects stale identity and invalid swapGeneration", () => {
+      expect(
+        validateClientAnalysisSwapCancelledMessage(
+          {
+            type: CLIENT_ANALYSIS_SWAP_CANCELLED_TYPE,
+            sessionId: identity.sessionId,
+            connectionEpoch: identity.connectionEpoch - 1,
+            swapGeneration: 1,
+          },
+          identity,
+        ),
+      ).toEqual({ ok: false, reason: "analysis swap cancellation session is stale" });
+
+      for (const badSwapGeneration of [-1, 1.5, Number.NaN, "2", null]) {
+        expect(
+          validateClientAnalysisSwapCancelledMessage(
+            {
+              type: CLIENT_ANALYSIS_SWAP_CANCELLED_TYPE,
+              sessionId: identity.sessionId,
+              connectionEpoch: identity.connectionEpoch,
+              swapGeneration: badSwapGeneration,
+            },
+            identity,
+          ),
+        ).toEqual({ ok: false, reason: "invalid analysis swap cancellation swapGeneration" });
+      }
+    });
+
+    test("main-runtime wires validated client.analysis_swap.cancelled pass-through in control-send", async () => {
+      const main = await Bun.file(new URL("./main-runtime.ts", import.meta.url)).text();
+      expect(main).toContain("if (message?.type === CLIENT_ANALYSIS_SWAP_CANCELLED_TYPE)");
+      expect(main).toContain(
+        "validateClientAnalysisSwapCancelledMessage(message, record.identity)",
+      );
     });
   });
 });
