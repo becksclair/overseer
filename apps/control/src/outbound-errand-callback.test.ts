@@ -1133,6 +1133,188 @@ describe("Autonomous guardrails: business hours, retry cap, alternate venues + s
     expect(orch.getErrand(zeroRetry.errandId)?.state).toBe("unanswered");
   });
 
+  test("delayed business-hours first dial records command_timeout after dispatch without redialing across three scheduler ticks and keeps late-pickup correlation", async () => {
+    const control = new FakePhoneLineControl();
+    let now = new Date("2026-12-19T20:30:00.000Z"); // Saturday 20:30 UTC (closed)
+    const orch = new OutboundErrandOrchestrator({
+      getPhoneLineSettings: () => makeSettings(),
+      phoneLineControl: control,
+      schedulerIntervalMs: 0,
+      now: () => now,
+    });
+    cleanups.push(() => orch.close());
+
+    const scheduled = await orch.executeOutboundErrand("owner-1", {
+      goal: "Order bike tube",
+      venueName: "Taller Norte",
+      phoneNumber: REPAIR_SHOP_NUMBER,
+      targetLanguage: "en",
+      policy: {
+        businessHoursWindow: {
+          timezone: "UTC",
+          openMinuteOfDay: 9 * 60,
+          closeMinuteOfDay: 18 * 60,
+          daysOfWeek: [1, 2, 3, 4, 5],
+        },
+        maxRetryAttempts: 0,
+      },
+    });
+    expect(scheduled.status).toBe("scheduled_retry");
+    if (scheduled.status !== "scheduled_retry") throw new Error("Expected scheduled_retry");
+    expect(control.placeCalls).toEqual([]);
+
+    // The first dial is delayed until Monday business hours, and its place_call command times out
+    // after the Android bridge may already have dispatched the call.
+    const timeoutError = Object.assign(new Error("place_call command_timeout"), {
+      code: "command_timeout",
+    });
+    control.placeCall = async (phoneNumber: string) => {
+      control.placeCalls.push(phoneNumber);
+      throw timeoutError;
+    };
+
+    now = new Date("2026-12-21T09:05:00.000Z");
+    await orch.processScheduledWork(now);
+    const pendingAfterFirstTimeout = orch.pendingCalls().map((call) => call.errandId);
+    now = new Date("2026-12-21T09:05:05.000Z");
+    await orch.processScheduledWork(now);
+    now = new Date("2026-12-21T09:05:10.000Z");
+    await orch.processScheduledWork(now);
+
+    const lateSession = orch.claimPendingOutboundCall({
+      phoneSessionId: "phone-late-pickup-business-hours",
+      dialedNumber: REPAIR_SHOP_NUMBER,
+      callDirection: "outbound",
+    });
+    if (lateSession) {
+      await orch.handlePhoneCallEnded({
+        phoneSessionId: "phone-late-pickup-business-hours",
+        connected: true,
+        events: [
+          makeTurnEvent("UserTurnFinal", "Your order is confirmed.", "2026-12-21T09:05:10.000Z"),
+        ],
+      });
+    }
+
+    expect({
+      placeCalls: control.placeCalls,
+      pendingAfterFirstTimeout,
+      latePickupErrandId: lateSession?.errandId,
+      latePickupState: orch.getErrand(scheduled.errandId)?.state,
+    }).toEqual({
+      placeCalls: [REPAIR_SHOP_NUMBER],
+      pendingAfterFirstTimeout: [scheduled.errandId],
+      latePickupErrandId: scheduled.errandId,
+      latePickupState: "confirmed",
+    });
+  });
+
+  test("confirmed order with promised callback stays commitment-locked: watchdog defers outside business hours, check-back is status-only, and unanswered never dials an authorized alternate", async () => {
+    const control = new FakePhoneLineControl();
+    let now = new Date("2026-12-18T16:30:00.000Z"); // Friday 16:30 UTC (open)
+    const orch = new OutboundErrandOrchestrator({
+      getPhoneLineSettings: () => makeSettings(),
+      phoneLineControl: control,
+      schedulerIntervalMs: 0,
+      now: () => now,
+    });
+    cleanups.push(() => orch.close());
+
+    const dialed = await orch.executeOutboundErrand("owner-1", {
+      goal: "Order bike tube",
+      venueName: "Taller Norte",
+      phoneNumber: REPAIR_SHOP_NUMBER,
+      targetLanguage: "en",
+      policy: {
+        businessHoursWindow: {
+          timezone: "UTC",
+          openMinuteOfDay: 9 * 60,
+          closeMinuteOfDay: 18 * 60,
+          daysOfWeek: [1, 2, 3, 4, 5],
+        },
+        maxRetryAttempts: 1,
+        allowAlternateVenues: true,
+        alternateVenues: [{ venueName: "Taller Sur", phoneNumber: ALT_VENUE_NUMBER, priority: 1 }],
+      },
+    });
+    if (dialed.status !== "dialing") throw new Error("Expected dialing");
+    orch.claimPendingOutboundCall({
+      phoneSessionId: "phone-confirmed-callback",
+      dialedNumber: REPAIR_SHOP_NUMBER,
+      callDirection: "outbound",
+    });
+    const firstWrap = await orch.handlePhoneCallEnded({
+      phoneSessionId: "phone-confirmed-callback",
+      connected: true,
+      events: [
+        makeTurnEvent(
+          "UserTurnFinal",
+          "Your order is confirmed. We'll call you back in 2 hours.",
+          "2026-12-18T16:30:00.000Z",
+        ),
+      ],
+    });
+    const firstErrand = orch.getErrand(dialed.errandId);
+
+    // Promised callback expires at 18:30, after Friday close -> watchdog defers to Monday 09:00.
+    now = new Date("2026-12-18T18:35:00.000Z");
+    const watchdogTick = await orch.processScheduledWork(now);
+    const afterWatchdog = orch.getErrand(dialed.errandId);
+    const callsAfterWatchdog = [...control.placeCalls];
+
+    // Monday check-back must carry the status-only guard and must not redial an alternate when unanswered.
+    now = new Date("2026-12-21T09:05:00.000Z");
+    const openTick = await orch.processScheduledWork(now);
+    const checkbackCall = orch.pendingCalls().find((call) => call.errandId === dialed.errandId);
+    const checkbackCheckStatusFirst = checkbackCall?.checkStatusFirst;
+    const checkbackPromptHasStatusGuard =
+      checkbackCall?.brief.renderedPrompt.includes("CHECK STATUS FIRST") ?? false;
+    orch.claimPendingOutboundCall({
+      phoneSessionId: "phone-confirmed-callback-checkback",
+      dialedNumber: REPAIR_SHOP_NUMBER,
+      callDirection: "outbound",
+    });
+    const checkbackWrap = await orch.handlePhoneCallEnded({
+      phoneSessionId: "phone-confirmed-callback-checkback",
+      connected: false,
+    });
+    const finalErrand = orch.getErrand(dialed.errandId);
+
+    expect({
+      initialClassification: firstWrap?.outcome.classification,
+      initialCommitmentLocked: firstErrand?.commitmentLocked,
+      initialCallbackExpectedUntil: firstErrand?.callbackExpectedUntil,
+      watchdogRetriedIds: watchdogTick.retriedErrandIds,
+      watchdogRescheduledIds: watchdogTick.rescheduledErrandIds,
+      watchdogState: afterWatchdog?.state,
+      watchdogNextRetryAt: afterWatchdog?.nextRetryAt,
+      callsAfterWatchdog,
+      openTickRetriedIds: openTick.retriedErrandIds,
+      checkbackCheckStatusFirst,
+      checkbackPromptHasStatusGuard,
+      checkbackClassification: checkbackWrap?.outcome.classification,
+      finalPlaceCalls: control.placeCalls,
+      finalVenueName: finalErrand?.venueName,
+      finalPhone: finalErrand?.normalizedPhone,
+    }).toEqual({
+      initialClassification: "pending_callback",
+      initialCommitmentLocked: true,
+      initialCallbackExpectedUntil: "2026-12-18T18:30:00.000Z",
+      watchdogRetriedIds: [],
+      watchdogRescheduledIds: [dialed.errandId],
+      watchdogState: "scheduled_retry",
+      watchdogNextRetryAt: "2026-12-21T09:00:00.000Z",
+      callsAfterWatchdog: [REPAIR_SHOP_NUMBER],
+      openTickRetriedIds: [dialed.errandId],
+      checkbackCheckStatusFirst: true,
+      checkbackPromptHasStatusGuard: true,
+      checkbackClassification: "unanswered",
+      finalPlaceCalls: [REPAIR_SHOP_NUMBER, REPAIR_SHOP_NUMBER],
+      finalVenueName: "Taller Norte",
+      finalPhone: REPAIR_SHOP_NUMBER,
+    });
+  });
+
   test("alternate venue triggers ONLY when authorized + primary definitively unavailable + commitment_locked === false", async () => {
     const control = new FakePhoneLineControl();
     const orch = new OutboundErrandOrchestrator({
