@@ -928,7 +928,7 @@ describe("SQLite ledger", () => {
     ledger.close();
   });
 
-  test("upgrades stored gpt-live-1.1 voice settings on a v64 ledger to gpt-live-1.2", () => {
+  test("upgrades stored gpt-live-1.1 voice settings on a v10.25.0 (v64) ledger to v66 gpt-live-1.2", () => {
     const path = databasePath();
     let ledger = t3Ledger(path);
     startBoundSession(
@@ -952,6 +952,10 @@ describe("SQLite ledger", () => {
     ledger.close();
 
     ledger = t3Ledger(path);
+    const userVersion = ledger.database
+      .query<{ user_version: number }, []>("PRAGMA user_version")
+      .get()?.user_version;
+    expect(userVersion).toBe(66);
     expect(ledger.defaultSettings().settings).toEqual(DEFAULT_VOICE_SETTINGS);
     expect(ledger.sessionSettings("live-1-1-voice")).toMatchObject({
       desired: DEFAULT_VOICE_SETTINGS,

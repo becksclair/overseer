@@ -844,8 +844,8 @@ test("migrates pre-video_active_seconds voice_call_usage tables without losing r
   }
 });
 
-test("Ledger migrates existing v63 DB lacking video_active_seconds to v64", () => {
-  const path = `/tmp/overseer-v63-upgrade-${crypto.randomUUID()}.sqlite`;
+test("Ledger migrates existing v10.25.0 (v64) DB lacking video_active_seconds to current schema", () => {
+  const path = `/tmp/overseer-v64-upgrade-${crypto.randomUUID()}.sqlite`;
   try {
     const seeded = new Ledger(path);
     seeded.database.exec(`
@@ -868,10 +868,10 @@ test("Ledger migrates existing v63 DB lacking video_active_seconds to v64", () =
         voice_session_id, provider_session_id, provider, model, pricing_version, seconds,
         active_seconds, paused_seconds, cost_usd, first_seen_at, updated_at
       ) VALUES (
-        'v63-session', 'v63-engine', 'openai', 'gpt-live-1.1', '2026-12-v2', 60,
+        'v64-session', 'v64-engine', 'openai', 'gpt-live-1.1', '2026-12-v2', 60,
         60, 0, 0.05, '2026-12-18T10:00:00.000Z', '2026-12-18T10:01:00.000Z'
       );
-      PRAGMA user_version = 63;
+      PRAGMA user_version = 64;
     `);
     seeded.close();
 
@@ -882,8 +882,8 @@ test("Ledger migrates existing v63 DB lacking video_active_seconds to v64", () =
         .get()?.user_version;
       expect(version).toBe(SCHEMA_VERSION);
       const record = upgraded.usage.recordVoiceVideoSeconds({
-        voiceSessionId: "v63-session",
-        providerSessionId: "v63-engine",
+        voiceSessionId: "v64-session",
+        providerSessionId: "v64-engine",
         videoActiveSeconds: 30,
         updatedAt: "2026-12-18T10:01:30.000Z",
       });

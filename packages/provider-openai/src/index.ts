@@ -1482,6 +1482,7 @@ export class OpenAiLiveGateway {
     const hangup = async () => {
       if (call) {
         call.farewell?.close();
+        call.reflectedAudio.clear();
         call.closed = true;
         if (call.providerEnded) {
           call.socket?.close();
@@ -1700,6 +1701,14 @@ export class OpenAiLiveGateway {
         call.visualArm = swapFrom.visualArm;
         call.androidScreenOffer = swapFrom.androidScreenOffer;
         call.lastTranscriptAt = Date.now();
+        const nextCall = call;
+        if (nextCall.muteController.desiredMuted !== swapFrom.muteController.desiredMuted) {
+          nextCall.muteController.requestMute(
+            swapFrom.muteController.desiredMuted,
+            (event) => this.sendRawSidebandEvent(nextCall, event),
+            { force: true },
+          );
+        }
         this.calls.set(input.voiceSessionId, call);
         this.retireSwappedCall(swapFrom);
         this.diagnose(call, "call.ready", {
@@ -6696,6 +6705,7 @@ export class OpenAiLiveGateway {
   ): boolean {
     const call = this.calls.get(voiceSessionId);
     if (!call) return false;
+    call.reflectedAudio.clear();
     let updated = false;
     for (const turn of call.dialogue) {
       if ((role === undefined || turn.role === role) && turn.startMs === startMs) {
@@ -6737,6 +6747,9 @@ export class OpenAiLiveGateway {
   reflectedAudioStats(voiceSessionId: string): ReflectedAudioStats | undefined {
     const call = this.calls.get(voiceSessionId);
     if (!call || call.closed) return undefined;
+    if (this.opts.isPhoneAuthLocked?.(call.voiceSessionId) === true) {
+      call.reflectedAudio.clear();
+    }
     return call.reflectedAudio.stats();
   }
 

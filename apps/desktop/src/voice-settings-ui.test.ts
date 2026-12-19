@@ -49,7 +49,8 @@ describe("Voice settings UI", () => {
     expect(desktopSource).toContain("function syncVoiceOptions(");
     expect(desktopSource).toContain('personaSelect.addEventListener("change"');
     expect(desktopSource).toContain("voiceField.hidden");
-    expect(desktopSource).toContain("const { voice: _drop, ...restRealtime }");
+    expect(desktopSource).toContain("voice: _drop");
+    expect(desktopSource).toContain("speech_eagerness: _dropSpeechEagerness");
     expect(desktopSource).toContain("setActiveAssistantName(");
     expect(desktopSource).toContain("questionEyebrow.textContent = `${name} has a question`");
     expect(desktopSource).toContain("liveInterruptInstruction(identity?.persona.language)");
@@ -60,7 +61,8 @@ describe("Voice settings UI", () => {
 
     expect(androidMain).toContain('labelled("Voice", voiceSelect)');
     expect(androidMain).toContain("voiceField.hidden");
-    expect(androidMain).toContain("const { voice: _drop, ...restRealtime }");
+    expect(androidMain).toContain("voice: _drop");
+    expect(androidMain).toContain("speech_eagerness: _dropSpeechEagerness");
     expect(androidMain).toContain(
       "setActiveAssistantName(next.persona.displayName, next.persona.id)",
     );
@@ -78,10 +80,16 @@ describe("Voice settings UI", () => {
     expect(html).toContain("realtime.speech_eagerness");
     expect(desktopSource).toContain("speechEagernessSelect");
     expect(desktopSource).toContain("capabilities.realtime.speech_eagerness");
-    expect(desktopSource).toMatch(/speech_eagerness:\s*\n?\s*speechEagernessSelect\.value/);
+    expect(desktopSource).toContain("speechEagernessSelect.value !== speechEagernessDefault");
+    expect(desktopSource).toContain("selectedSpeechEagerness");
+    expect(desktopSource).toContain("speechEagernessChanged");
     expect(androidMain).toContain('labelled("Reply pacing", speechEagerness)');
     expect(androidMain).toContain("capabilities.realtime.speech_eagerness");
-    expect(androidMain).toMatch(/speech_eagerness:\s*\n?\s*speechEagerness\.value/);
+    expect(androidMain).toContain(
+      "speechEagerness.value !== capabilities.realtime.speech_eagerness.default",
+    );
+    expect(androidMain).toContain("selectedSpeechEagerness");
+    expect(androidMain).toContain("speechEagernessChanged");
   });
 
   test("ChatTimeline exposes a live assistant-name setter", () => {

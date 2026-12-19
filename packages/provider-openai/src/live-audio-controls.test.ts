@@ -724,4 +724,60 @@ describe("ReflectedAudioTap", () => {
       ),
     ).toBe(true);
   });
+
+  test("handles error.event_id rejection, maxMs <= 0 empty output range, and non-finite bounds", () => {
+    const controller = new LiveServerMuteController({ enabled: true });
+    const sent: Record<string, unknown>[] = [];
+    const send = (event: Record<string, unknown>) => {
+      sent.push(event);
+      return true;
+    };
+    const pending = controller.requestMute(true, send);
+    expect(pending).not.toBe(false);
+    const eventId = lastEventId(sent[0]!);
+    const rejected = controller.handleServerEvent({
+      type: "error",
+      event_id: "srv-err-99",
+      error: { event_id: eventId, message: "mute rejected" },
+    });
+    expect(rejected).toEqual({
+      handled: true,
+      rejected: true,
+      needsResync: false,
+      snapshot: { enabled: true, desiredMuted: false, confirmedMuted: false, pending: false },
+    });
+    // Subsequent request is not wedged.
+    expect(controller.requestMute(true, send)).not.toBe(false);
+
+    // Non-finite constructor bounds fall back cleanly to bounded defaults instead of disabling eviction.
+    const tap = new ReflectedAudioTap({
+      enabled: true,
+      maxWindowMs: Number.NaN,
+      maxBytesPerChannel: Number.NaN,
+    });
+    const oversize = makeChunk(REFLECTED_AUDIO_MAX_BYTES_PER_CHANNEL + 2, 1);
+    expect(tap.observe({ type: "session.input_audio.append", audio: oversize.base64 })).toBe(false);
+
+    const out = makeChunk(960, 4);
+    expect(
+      tap.observe({
+        type: "session.output_audio.delta",
+        delta: out.base64,
+        start_ms: 100,
+        end_ms: 120,
+      }),
+    ).toBe(true);
+    const zeroClip = tap.snapshotOutputPcm({ maxMs: 0 });
+    expect(zeroClip.pcm.byteLength).toBe(0);
+    expect(zeroClip.durationMs).toBe(0);
+    expect(zeroClip.startMs).toBeUndefined();
+    expect(zeroClip.endMs).toBeUndefined();
+    expect(zeroClip.truncated).toBe(true);
+
+    // Non-finite maxMs does not bypass snapshot bounds or throw.
+    const nanClip = tap.snapshotOutputPcm({ maxMs: Number.NaN });
+    expect(nanClip.pcm.byteLength).toBe(960);
+    expect(nanClip.startMs).toBe(100);
+    expect(nanClip.endMs).toBe(120);
+  });
 });

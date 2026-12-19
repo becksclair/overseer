@@ -5582,7 +5582,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 signal: creation.abort.signal,
                 voiceSessionId: sessionId,
                 sessionChannel: resolvedSessionChannel,
-                ...(settings.desired.realtime.speech_eagerness
+                ...(isOwnerSession && settings.desired.realtime.speech_eagerness
                   ? { speechEagerness: settings.desired.realtime.speech_eagerness }
                   : {}),
                 recordCalls:

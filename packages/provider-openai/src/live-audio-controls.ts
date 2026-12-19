@@ -57,6 +57,9 @@ function errorEventIdentifier(event: Record<string, unknown>): string | undefine
     return error.client_event_id;
   }
   if (typeof event.client_event_id === "string") return event.client_event_id;
+  if (isRecord(error) && typeof error.event_id === "string") {
+    return error.event_id;
+  }
   return undefined;
 }
 
@@ -255,6 +258,7 @@ function finiteNumber(value: unknown): number | undefined {
 }
 
 function evenByteLimit(maxMs: number): number {
+  if (!Number.isFinite(maxMs)) return 0;
   const bytes = Math.max(0, Math.floor(maxMs * REFLECTED_AUDIO_BYTES_PER_MS));
   return bytes - (bytes % 2);
 }
@@ -312,9 +316,15 @@ export class ReflectedAudioTap {
 
   constructor(options: ReflectedAudioTapOptions) {
     this.enabledValue = options.enabled;
-    const windowMs = options.maxWindowMs ?? DEFAULT_REFLECTED_AUDIO_WINDOW_MS;
+    const windowMs =
+      typeof options.maxWindowMs === "number" && Number.isFinite(options.maxWindowMs)
+        ? options.maxWindowMs
+        : DEFAULT_REFLECTED_AUDIO_WINDOW_MS;
     const windowBytes = Math.max(0, Math.floor(windowMs * REFLECTED_AUDIO_BYTES_PER_MS));
-    const requested = options.maxBytesPerChannel ?? REFLECTED_AUDIO_MAX_BYTES_PER_CHANNEL;
+    const requested =
+      typeof options.maxBytesPerChannel === "number" && Number.isFinite(options.maxBytesPerChannel)
+        ? options.maxBytesPerChannel
+        : REFLECTED_AUDIO_MAX_BYTES_PER_CHANNEL;
     this.maxBytesPerChannel = Math.max(
       0,
       Math.min(windowBytes, requested, REFLECTED_AUDIO_MAX_BYTES_PER_CHANNEL),
@@ -359,7 +369,10 @@ export class ReflectedAudioTap {
     const excluded = selected.length !== this.input.length;
     let pcm = concatPcm(selected);
     let clipped = false;
-    const maxBytes = options.maxMs === undefined ? undefined : evenByteLimit(options.maxMs);
+    const maxBytes =
+      typeof options.maxMs === "number" && Number.isFinite(options.maxMs)
+        ? evenByteLimit(options.maxMs)
+        : undefined;
     if (maxBytes !== undefined && pcm.byteLength > maxBytes) {
       pcm = pcm.slice(pcm.byteLength - maxBytes);
       clipped = true;
@@ -378,13 +391,16 @@ export class ReflectedAudioTap {
     let pcm = concatPcm(selected);
     let clipped = false;
     let cutBytes = 0;
-    const maxBytes = options.maxMs === undefined ? undefined : evenByteLimit(options.maxMs);
+    const maxBytes =
+      typeof options.maxMs === "number" && Number.isFinite(options.maxMs)
+        ? evenByteLimit(options.maxMs)
+        : undefined;
     if (maxBytes !== undefined && pcm.byteLength > maxBytes) {
       cutBytes = pcm.byteLength - maxBytes;
       pcm = pcm.slice(cutBytes);
       clipped = true;
     }
-    const range = outputRangeAfterClip(selected, cutBytes);
+    const range = pcm.byteLength === 0 ? {} : outputRangeAfterClip(selected, cutBytes);
     return {
       pcm,
       sampleRateHz: REFLECTED_AUDIO_SAMPLE_RATE_HZ,
