@@ -485,7 +485,7 @@ final class PhoneLineNativeAudioEngine {
         int rate = sampleRate > 0 ? sampleRate : DEFAULT_SAMPLE_RATE;
         synchronized (lifecycleLock) {
             if (running.get()) {
-                stopLocked();
+                stopLocked(false, null);
             }
             Context audioCtx;
             AudioManager am;
@@ -569,8 +569,8 @@ final class PhoneLineNativeAudioEngine {
             } catch (Throwable err) {
                 if (txTrack != null) releaseTrackQuietly(txTrack);
                 if (rxRecord != null) releaseRecordQuietly(rxRecord);
-                restoreCommunicationDevice();
-                restoreMicrophoneMute();
+                restoreCommunicationDevice(false, null);
+                restoreMicrophoneMute(false, null);
                 closeQuietly(rxOut);
                 closeQuietly(txIn);
                 if (err instanceof Error error) {
@@ -610,12 +610,20 @@ final class PhoneLineNativeAudioEngine {
     }
 
     void stop() {
+        stop(false, null);
+    }
+
+    void stop(boolean forceUnmute) {
+        stop(forceUnmute, null);
+    }
+
+    void stop(boolean forceUnmute, Context fallbackContext) {
         synchronized (lifecycleLock) {
-            stopLocked();
+            stopLocked(forceUnmute, fallbackContext);
         }
     }
 
-    private void stopLocked() {
+    private void stopLocked(boolean forceUnmute, Context fallbackContext) {
         running.set(false);
         activeTxStrategy = null;
 
@@ -648,8 +656,8 @@ final class PhoneLineNativeAudioEngine {
         if (rec != null) releaseRecordOnlyQuietly(rec);
         if (track != null) releaseTrackOnlyQuietly(track);
 
-        restoreCommunicationDevice();
-        restoreMicrophoneMute();
+        restoreCommunicationDevice(forceUnmute, fallbackContext);
+        restoreMicrophoneMute(forceUnmute, fallbackContext);
     }
 
     private void triggerAsyncStop(String reason) {
@@ -742,14 +750,28 @@ final class PhoneLineNativeAudioEngine {
         }
     }
 
-    private void restoreCommunicationDevice() {
-        if (!commRouteRestored.compareAndSet(false, true)) return;
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return;
+    private AudioManager resolveAudioManagerForRestore(Context fallbackContext) {
         AudioManager am = activeAudioManager;
+        if (am != null) return am;
+        try {
+            Context audioCtx = resolveAudioContext(fallbackContext);
+            return (AudioManager) audioCtx.getSystemService(Context.AUDIO_SERVICE);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private void restoreCommunicationDevice(boolean forceClear, Context fallbackContext) {
+        if (!forceClear && !commRouteRestored.compareAndSet(false, true)) return;
+        if (forceClear) {
+            commRouteRestored.set(true);
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return;
+        AudioManager am = forceClear ? resolveAudioManagerForRestore(fallbackContext) : activeAudioManager;
         boolean modified = commRouteModified;
         commRouteModified = false;
         prevCommDevice = null;
-        if (am != null && modified) {
+        if (am != null && (forceClear || modified)) {
             try {
                 am.clearCommunicationDevice();
             } catch (RuntimeException err) {
@@ -758,12 +780,15 @@ final class PhoneLineNativeAudioEngine {
         }
     }
 
-    private void restoreMicrophoneMute() {
-        if (!muteRestored.compareAndSet(false, true)) return;
-        AudioManager am = activeAudioManager;
+    private void restoreMicrophoneMute(boolean forceUnmute, Context fallbackContext) {
+        if (!forceUnmute && !muteRestored.compareAndSet(false, true)) return;
+        if (forceUnmute) {
+            muteRestored.set(true);
+        }
+        AudioManager am = forceUnmute ? resolveAudioManagerForRestore(fallbackContext) : activeAudioManager;
         if (am != null) {
             try {
-                am.setMicrophoneMute(prevMicMute);
+                am.setMicrophoneMute(forceUnmute ? false : prevMicMute);
             } catch (RuntimeException err) {
                 Log.w(TAG, "Unable to restore physical microphone mute: " + err.getMessage());
             }

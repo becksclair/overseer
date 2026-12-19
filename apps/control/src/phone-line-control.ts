@@ -210,6 +210,7 @@ export class PhoneLineControlBridge {
 
   readonly #subscribers = new Map<string, Subscriber>();
   readonly #deviceStates = new Map<string, { event: PhoneLineCallStateEvent; updatedAt: string }>();
+  readonly #sessionDevices = new Map<string, string>();
   readonly #pendingCommands = new Map<string, PendingCommand>();
   readonly #listeners = new Set<PhoneLineCallStateListener>();
   readonly #wakeWaiters = new Set<WakeWaiter>();
@@ -361,6 +362,28 @@ export class PhoneLineControlBridge {
     this.#activeDeviceId = null;
   }
 
+  /** Associates a `phone_call` session with the exact phone-line device that owns it. */
+  bindSessionDevice(sessionId: string, deviceId: string | null | undefined): void {
+    const trimmedSession = sessionId.trim();
+    if (!trimmedSession) return;
+    const trimmedDevice = deviceId?.trim() || null;
+    if (!trimmedDevice) {
+      this.#sessionDevices.delete(trimmedSession);
+      return;
+    }
+    this.#sessionDevices.set(trimmedSession, trimmedDevice);
+  }
+
+  /** Returns the pinned owning phone-line device ID for a `phone_call` session, if bound. */
+  sessionDeviceId(sessionId: string): string | null {
+    return this.#sessionDevices.get(sessionId) ?? null;
+  }
+
+  /** Clears a `phone_call` session's owning device binding once the session ends. */
+  unbindSessionDevice(sessionId: string): void {
+    this.#sessionDevices.delete(sessionId);
+  }
+
   /**
    * Strictly fail-closed device authorization check:
    * Rejects every `device` principal with HTTP 403 unless at least one authorized phone-line
@@ -392,16 +415,26 @@ export class PhoneLineControlBridge {
     return this.#deviceStates.get(resolved)?.event ?? null;
   }
 
-  /** True when cellular call state is `"dialing"` or `"active"` on any authorized device. */
-  isCellularCallActive(): boolean {
-    const state = this.currentCallState()?.state;
+  /** True when cellular call state is `"dialing"` or `"active"` on the target (or any authorized) device. */
+  isCellularCallActive(deviceId?: string): boolean {
+    const state = this.currentCallState(deviceId)?.state;
     return state === "active" || state === "dialing";
   }
 
-  /** True when cellular call state is `"ringing"`, `"dialing"`, or `"active"` on any authorized device. */
-  isCellularCallInProgress(): boolean {
-    const state = this.currentCallState()?.state;
+  /** True when cellular call state is `"ringing"`, `"dialing"`, or `"active"` on the target (or any authorized) device. */
+  isCellularCallInProgress(deviceId?: string): boolean {
+    const state = this.currentCallState(deviceId)?.state;
     return state === "ringing" || state === "dialing" || state === "active";
+  }
+
+  /** True when the phone-line device bound to `sessionId` currently has a dialing or active call. */
+  isSessionCallActive(sessionId: string): boolean {
+    const bound = this.#sessionDevices.get(sessionId);
+    if (bound) {
+      const state = this.#deviceStates.get(bound)?.event.state;
+      return state === "active" || state === "dialing";
+    }
+    return this.isCellularCallActive();
   }
 
   /** Snapshot returned by `GET /v1/phone-line/call-state`. */
@@ -460,21 +493,38 @@ export class PhoneLineControlBridge {
       );
     }
     const event = parsed.data;
+    if (
+      principal?.kind === "device" &&
+      this.deviceRole(principal.deviceId) === "outbound_companion" &&
+      (event.direction === "inbound" || event.state === "ringing")
+    ) {
+      throw new PhoneLineControlError(
+        "forbidden",
+        "Outbound companion devices cannot report inbound or ringing call states.",
+        403,
+      );
+    }
     const existingForDevice = this.#deviceStates.get(deviceId)?.event;
     if (isStaleEvent(event, existingForDevice)) {
       return existingForDevice!;
     }
 
     const updatedAt = this.#now().toISOString();
-    const previousActive = this.currentCallState();
+    const previousForDevice = existingForDevice ?? null;
     this.#deviceStates.set(deviceId, { event, updatedAt });
 
     const isAuthorizedDevice = deviceId === "admin" || this.deviceRole(deviceId) !== "disabled";
     if (isAuthorizedDevice) {
-      this.#activeDeviceId = deviceId;
+      if (callStatePriority(event.state) > 0) {
+        this.#activeDeviceId = deviceId;
+      } else {
+        const otherInProgress = this.#deviceIdWithInProgressCall();
+        this.#activeDeviceId =
+          otherInProgress && otherInProgress !== deviceId ? otherInProgress : deviceId;
+      }
       for (const listener of Array.from(this.#listeners)) {
         try {
-          listener(event, previousActive);
+          listener(event, previousForDevice);
         } catch (error) {
           this.#onError?.(error);
         }
@@ -696,12 +746,14 @@ export class PhoneLineControlBridge {
     }
     const reqData = parsedReq.data;
     let subscriber = this.#selectSubscriberForCommand(reqData, options);
+    let wokeViaFcm = false;
     if (!subscriber && reqData.type === "place_call") {
       const wakeCandidates = this.#resolvePlaceCallTargetIds(
         options.targetDeviceRole ?? reqData.targetDeviceRole ?? this.#defaultOutboundDeviceRole,
         options.targetDeviceId,
       ).filter((id) => id !== "admin");
       if (wakeCandidates.length > 0 && this.#wakeDevice) {
+        wokeViaFcm = true;
         subscriber = await this.#wakeAndAwaitSubscriber(wakeCandidates);
       }
     }
@@ -724,7 +776,45 @@ export class PhoneLineControlBridge {
     });
     const timeoutMs = options.timeoutMs ?? this.#defaultTimeoutFor(command);
 
-    return await new Promise<PhoneLineCallCommandAck>((resolve, reject) => {
+    try {
+      return await this.#sendAndAwaitAck(subscriber, command, timeoutMs);
+    } catch (error) {
+      const canRetryStaleSocket =
+        reqData.type === "place_call" &&
+        !wokeViaFcm &&
+        !this.#closed &&
+        subscriber.deviceId !== "admin" &&
+        this.#wakeDevice !== null &&
+        error instanceof PhoneLineControlError &&
+        (error.code === "command_timeout" || error.code === "device_offline");
+      if (!canRetryStaleSocket) {
+        throw error;
+      }
+
+      const staleDeviceId = subscriber.deviceId;
+      const current = this.#subscribers.get(staleDeviceId);
+      if (current?.id === subscriber.id) {
+        current.close();
+        this.#subscribers.delete(staleDeviceId);
+      }
+
+      // Wake the SAME target device and retry ONCE with the identical commandId
+      // (idempotent via Android PhoneLineDaemonTransport's seenCommands dedup).
+      const refreshed = await this.#wakeAndAwaitSubscriber([staleDeviceId]);
+      if (!refreshed) {
+        throw error;
+      }
+      return await this.#sendAndAwaitAck(refreshed, command, timeoutMs);
+    }
+  }
+
+  #sendAndAwaitAck(
+    subscriber: Subscriber,
+    command: PhoneLineCallCommand,
+    timeoutMs: number,
+  ): Promise<PhoneLineCallCommandAck> {
+    const commandId = command.commandId;
+    return new Promise<PhoneLineCallCommandAck>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.#pendingCommands.delete(commandId);
         reject(
@@ -770,25 +860,35 @@ export class PhoneLineControlBridge {
     );
   }
 
-  endCallCommand(options: { callId?: string; reason?: string; timeoutMs?: number } = {}) {
+  endCallCommand(
+    options: { callId?: string; reason?: string; timeoutMs?: number; targetDeviceId?: string } = {},
+  ) {
     return this.dispatchCommand(
       {
         type: "end_call",
         ...(options.callId ? { callId: options.callId } : {}),
         ...(options.reason ? { reason: options.reason } : {}),
       },
-      { timeoutMs: options.timeoutMs },
+      {
+        timeoutMs: options.timeoutMs,
+        ...(options.targetDeviceId ? { targetDeviceId: options.targetDeviceId } : {}),
+      },
     );
   }
 
-  takeOverCall(options: { callId?: string; reason?: string; timeoutMs?: number } = {}) {
+  takeOverCall(
+    options: { callId?: string; reason?: string; timeoutMs?: number; targetDeviceId?: string } = {},
+  ) {
     return this.dispatchCommand(
       {
         type: "take_over",
         ...(options.callId ? { callId: options.callId } : {}),
         ...(options.reason ? { reason: options.reason } : {}),
       },
-      { timeoutMs: options.timeoutMs },
+      {
+        timeoutMs: options.timeoutMs,
+        ...(options.targetDeviceId ? { targetDeviceId: options.targetDeviceId } : {}),
+      },
     );
   }
 
@@ -816,7 +916,12 @@ export class PhoneLineControlBridge {
 
   sendDtmfCommand(
     digits: string,
-    options: { callId?: string; pauseMs?: number; timeoutMs?: number } = {},
+    options: {
+      callId?: string;
+      pauseMs?: number;
+      timeoutMs?: number;
+      targetDeviceId?: string;
+    } = {},
   ) {
     return this.dispatchCommand(
       {
@@ -825,65 +930,106 @@ export class PhoneLineControlBridge {
         ...(options.callId ? { callId: options.callId } : {}),
         ...(options.pauseMs !== undefined ? { pauseMs: options.pauseMs } : {}),
       },
-      { timeoutMs: options.timeoutMs },
+      {
+        timeoutMs: options.timeoutMs,
+        ...(options.targetDeviceId ? { targetDeviceId: options.targetDeviceId } : {}),
+      },
     );
   }
 
   routeAudio(
     route: PhoneLineTargetAudioRoute = "usb_headset",
-    options: { timeoutMs?: number } = {},
+    options: { timeoutMs?: number; targetDeviceId?: string } = {},
   ) {
     return this.dispatchCommand(
       {
         type: "route_audio",
         route,
       },
-      { timeoutMs: options.timeoutMs },
+      {
+        timeoutMs: options.timeoutMs,
+        ...(options.targetDeviceId ? { targetDeviceId: options.targetDeviceId } : {}),
+      },
     );
   }
 
   /**
-   * Adapts this bridge to `PhoneCallControlAdapter` (from `phone-call-tools.ts`) so
-   * `end_phone_call` and `send_dtmf` forward directly to the active phone-line device and await acks.
+   * Returns a `PhoneCallControlAdapter` pinned to the device bound to `sessionId` (or dynamically
+   * resolving via `sessionDeviceId(sessionId)` if bound later).
    */
-  asPhoneCallControlAdapter(): PhoneCallControlAdapter {
+  forSession(sessionId: string): PhoneCallControlAdapter {
+    const pinned = this.#sessionDevices.get(sessionId);
+    return this.asPhoneCallControlAdapter(pinned ? { targetDeviceId: pinned } : {});
+  }
+
+  /**
+   * Adapts this bridge to `PhoneCallControlAdapter` (from `phone-call-tools.ts`) so
+   * `end_phone_call` and `send_dtmf` forward directly to the owning phone-line device and await acks.
+   *
+   * Security isolation: when `options.targetDeviceId` is set or `sessionId` has a bound device via
+   * `bindSessionDevice()`, commands NEVER fall back to another configured phone-line device.
+   */
+  asPhoneCallControlAdapter(options: { targetDeviceId?: string } = {}): PhoneCallControlAdapter {
+    const resolveTargetDevice = (
+      sessionId: string,
+    ): { deviceId: string | null; strict: boolean } => {
+      const pinned = options.targetDeviceId?.trim() || this.#sessionDevices.get(sessionId) || null;
+      if (pinned) {
+        return { deviceId: pinned, strict: true };
+      }
+      const fallback =
+        this.#deviceIdWithInProgressCall() ??
+        this.#selectSubscriber()?.deviceId ??
+        this.#resolvedLineDeviceId();
+      return { deviceId: fallback, strict: false };
+    };
     return {
-      endCall: async ({ reason }) => {
-        const targetDeviceId =
-          this.#deviceIdWithInProgressCall() ??
-          this.#selectSubscriber()?.deviceId ??
-          this.#resolvedLineDeviceId();
+      endCall: async ({ sessionId, reason }) => {
+        const { deviceId: targetDeviceId, strict } = resolveTargetDevice(sessionId);
         const current = targetDeviceId
           ? (this.#deviceStates.get(targetDeviceId)?.event ?? null)
           : null;
         if (current && (current.state === "idle" || current.state === "ended")) {
           return;
         }
+        if (strict && !current && (!targetDeviceId || !this.#subscribers.has(targetDeviceId))) {
+          throw new PhoneLineControlError(
+            "device_offline",
+            "No authorized phone-line Android device is connected to the command stream.",
+            503,
+          );
+        }
         const ack = await this.endCallCommand({
           callId: current?.callId ?? undefined,
           reason,
+          ...(targetDeviceId ? { targetDeviceId } : {}),
         });
         if (!ack.ok) {
           throw new Error(ack.error ?? "Phone-line end_call command was rejected.");
         }
       },
-      sendDtmf: async ({ digits, pauseMs }) => {
+      sendDtmf: async ({ sessionId, digits, pauseMs }) => {
         if (!PHONE_LINE_DTMF_PATTERN.test(digits)) {
           throw new Error("Invalid DTMF digit sequence.");
         }
-        const targetDeviceId =
-          this.#deviceIdWithInProgressCall() ??
-          this.#selectSubscriber()?.deviceId ??
-          this.#resolvedLineDeviceId();
+        const { deviceId: targetDeviceId, strict } = resolveTargetDevice(sessionId);
         const current = targetDeviceId
           ? (this.#deviceStates.get(targetDeviceId)?.event ?? null)
           : null;
         if (current && current.state !== "active" && current.state !== "dialing") {
           throw new Error(`Cannot send DTMF while cellular call state is ${current.state}.`);
         }
+        if (strict && !current && (!targetDeviceId || !this.#subscribers.has(targetDeviceId))) {
+          throw new PhoneLineControlError(
+            "device_offline",
+            "No authorized phone-line Android device is connected to the command stream.",
+            503,
+          );
+        }
         const ack = await this.sendDtmfCommand(digits, {
           callId: current?.callId ?? undefined,
           pauseMs,
+          ...(targetDeviceId ? { targetDeviceId } : {}),
         });
         if (!ack.ok) {
           throw new Error(ack.error ?? "Phone-line send_dtmf command was rejected.");
@@ -896,6 +1042,7 @@ export class PhoneLineControlBridge {
   close(): void {
     if (this.#closed) return;
     this.#closed = true;
+    this.#sessionDevices.clear();
     for (const waiter of Array.from(this.#wakeWaiters)) {
       clearTimeout(waiter.timer);
       this.#wakeWaiters.delete(waiter);

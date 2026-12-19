@@ -105,13 +105,91 @@ final class PhoneLineNativeWebRtcSession {
         t.setDaemon(true);
         return t;
     });
+    /**
+     * Serializes in-band DTMF synthesis and atomically gates remote TTS enqueueing so ZERO TTS
+     * frames can slip in after {@code queue.clear()} or evict a queued DTMF frame.
+     */
+    static final class TxFrameGate {
+        private final Object dtmfLock = new Object();
+        private final Object txQueueLock = new Object();
+        private final ArrayBlockingQueue<byte[]> queue;
+        private int activeDtmfCount = 0;
+
+        TxFrameGate(int capacity) {
+            this.queue = new ArrayBlockingQueue<>(capacity);
+        }
+
+        boolean isDtmfActive() {
+            synchronized (txQueueLock) {
+                return activeDtmfCount > 0;
+            }
+        }
+
+        void offerTtsFrame(byte[] frame, AtomicBoolean closed) {
+            if (frame == null || frame.length == 0 || closed.get()) return;
+            synchronized (txQueueLock) {
+                if (closed.get() || activeDtmfCount > 0) return;
+                while (!queue.offer(frame)) {
+                    if (closed.get() || activeDtmfCount > 0) return;
+                    queue.poll();
+                }
+            }
+        }
+
+        boolean offerDtmfFrame(
+            byte[] frame,
+            long timeoutMs,
+            AtomicBoolean closed,
+            java.util.function.BooleanSupplier aborted
+        ) throws InterruptedException {
+            if (closed.get() || aborted.getAsBoolean()) return false;
+            while (!queue.offer(frame, timeoutMs, TimeUnit.MILLISECONDS)) {
+                if (closed.get() || aborted.getAsBoolean()) return false;
+            }
+            return true;
+        }
+
+        byte[] take() throws InterruptedException {
+            return queue.take();
+        }
+
+        void clear() {
+            synchronized (txQueueLock) {
+                queue.clear();
+            }
+        }
+
+        PhoneLineDtmfPlayer.Result runSerializedDtmf(
+            java.util.function.Supplier<String> preflightError,
+            java.util.function.Supplier<PhoneLineDtmfPlayer.Result> action
+        ) {
+            synchronized (dtmfLock) {
+                String err = preflightError != null ? preflightError.get() : null;
+                if (err != null) {
+                    return PhoneLineDtmfPlayer.Result.failure("", err);
+                }
+                synchronized (txQueueLock) {
+                    activeDtmfCount++;
+                    // Drain any stale queued TTS frames atomically while remoteAudioSink is locked out.
+                    queue.clear();
+                }
+                try {
+                    return action.get();
+                } finally {
+                    synchronized (txQueueLock) {
+                        activeDtmfCount--;
+                    }
+                }
+            }
+        }
+    }
+
     private final Object stateLock = new Object();
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private final AtomicBoolean endedNotified = new AtomicBoolean(false);
     private final AtomicBoolean drainedInitialRxBacklog = new AtomicBoolean(false);
-    private final java.util.concurrent.atomic.AtomicInteger activeDtmfCount =
-        new java.util.concurrent.atomic.AtomicInteger(0);
-    private final ArrayBlockingQueue<byte[]> txQueue = new ArrayBlockingQueue<>(TX_QUEUE_CAPACITY);
+    private final CountDownLatch audioTeardownDone = new CountDownLatch(1);
+    private final TxFrameGate txGate = new TxFrameGate(TX_QUEUE_CAPACITY);
 
     private volatile double outputGainDb = 0.0;
     private volatile String sessionId;
@@ -166,45 +244,37 @@ final class PhoneLineNativeWebRtcSession {
      * uplink stream while temporarily suppressing AI TTS frames so IVR receivers decode cleanly.
      */
     PhoneLineDtmfPlayer.Result sendInBandDtmf(String digits, int toneDurationMs, int pauseMs) {
-        if (closed.get()) {
-            return PhoneLineDtmfPlayer.Result.failure("", "Native cellular duplex session is closed");
-        }
-        if (txOutputStream == null) {
-            return PhoneLineDtmfPlayer.Result.failure(
-                "",
-                "Native cellular TX uplink is not active yet"
-            );
-        }
-        activeDtmfCount.incrementAndGet();
-        try {
-            // Drain any stale queued TTS frames so the first tone reaches the IVR cleanly.
-            txQueue.clear();
-            final long frameNs = TimeUnit.MILLISECONDS.toNanos(PhoneLineInBandDtmfSynthesizer.FRAME_MS);
-            final long[] nextFrameDeadlineNs = { System.nanoTime() };
-            return PhoneLineInBandDtmfSynthesizer.streamSequence(
-                digits,
-                SAMPLE_RATE,
-                toneDurationMs,
-                pauseMs,
-                () -> closed.get() || txOutputStream == null,
-                frame -> {
-                    if (closed.get() || txOutputStream == null) return false;
-                    while (!txQueue.offer(frame, 50L, TimeUnit.MILLISECONDS)) {
-                        if (closed.get() || txOutputStream == null) return false;
+        return txGate.runSerializedDtmf(
+            () -> {
+                if (closed.get()) return "Native cellular duplex session is closed";
+                if (txOutputStream == null) return "Native cellular TX uplink is not active yet";
+                return null;
+            },
+            () -> {
+                final long frameNs = TimeUnit.MILLISECONDS.toNanos(PhoneLineInBandDtmfSynthesizer.FRAME_MS);
+                final long[] nextFrameDeadlineNs = { System.nanoTime() };
+                return PhoneLineInBandDtmfSynthesizer.streamSequence(
+                    digits,
+                    SAMPLE_RATE,
+                    toneDurationMs,
+                    pauseMs,
+                    () -> closed.get() || txOutputStream == null,
+                    frame -> {
+                        if (!txGate.offerDtmfFrame(frame, 50L, closed, () -> txOutputStream == null)) {
+                            return false;
+                        }
+                        nextFrameDeadlineNs[0] += frameNs;
+                        long remainingNs = nextFrameDeadlineNs[0] - System.nanoTime();
+                        if (remainingNs > 0L) {
+                            long ms = remainingNs / 1_000_000L;
+                            int nanos = (int) (remainingNs % 1_000_000L);
+                            Thread.sleep(ms, nanos);
+                        }
+                        return !closed.get();
                     }
-                    nextFrameDeadlineNs[0] += frameNs;
-                    long remainingNs = nextFrameDeadlineNs[0] - System.nanoTime();
-                    if (remainingNs > 0L) {
-                        long ms = remainingNs / 1_000_000L;
-                        int nanos = (int) (remainingNs % 1_000_000L);
-                        Thread.sleep(ms, nanos);
-                    }
-                    return !closed.get();
-                }
-            );
-        } finally {
-            activeDtmfCount.decrementAndGet();
-        }
+                );
+            }
+        );
     }
 
     String callId() {
@@ -231,82 +301,110 @@ final class PhoneLineNativeWebRtcSession {
      * {@link #TEARDOWN_EXECUTOR}.
      */
     void stop(String reason) {
-        if (!closed.compareAndSet(false, true)) return;
-        String finalReason = (reason == null || reason.isBlank()) ? "stopped" : reason;
+        stopInternal(reason, false, 0L);
+    }
 
-        final InputStream rxIn;
-        final OutputStream txOut;
-        final Thread writer;
-        final PhoneLineNativeAudioEngine engine;
-        final IPhoneLineNativeAudioService svc;
-        final Shizuku.UserServiceArgs args;
-        final ServiceConnection conn;
-        final NativePhoneRtcPeer peer;
-        final WebSocket ws;
-        final String sid;
-        final int epoch;
-        final boolean shouldDeleteCall;
+    /**
+     * Take-over session teardown: forces physical mic unmute and {@code clearCommunicationDevice()}
+     * inside the owning audio process ({@code uid 2000}/{@code uid 0} Shizuku or {@code priv_app})
+     * and synchronously awaits audio/Shizuku teardown completion (bounded by {@code awaitTimeoutMs}).
+     */
+    void stopForTakeOver(String reason, long awaitTimeoutMs) {
+        stopInternal(reason, true, Math.max(0L, awaitTimeoutMs));
+    }
 
-        synchronized (stateLock) {
-            rxIn = this.rxInputStream;
-            this.rxInputStream = null;
-            txOut = this.txOutputStream;
-            this.txOutputStream = null;
-            writer = this.txWriterThread;
-            this.txWriterThread = null;
-            engine = this.localEngine;
-            this.localEngine = null;
-            svc = this.shizukuService;
-            this.shizukuService = null;
-            args = this.shizukuArgs;
-            this.shizukuArgs = null;
-            conn = this.shizukuConnection;
-            this.shizukuConnection = null;
-            peer = this.rtcPeer;
-            this.rtcPeer = null;
-            ws = this.controlSocket;
-            this.controlSocket = null;
-            sid = this.sessionId;
-            epoch = this.connectionEpoch;
-            shouldDeleteCall = this.openAiCallCreated && sid != null && epoch > 0;
-            this.openAiCallCreated = false;
-        }
+    private void stopInternal(String reason, boolean forceUnmute, long awaitTimeoutMs) {
+        if (closed.compareAndSet(false, true)) {
+            String finalReason = (reason == null || reason.isBlank()) ? "stopped" : reason;
 
-        // 1. Immediately unblock RX AudioBufferCallback and TX writer thread without blocking caller.
-        closeQuietly(rxIn);
-        closeQuietly(txOut);
-        txQueue.clear();
-        if (writer != null) {
-            writer.interrupt();
-        }
-        if (ws != null) {
-            closeWebSocketQuietly(ws);
-        }
+            final InputStream rxIn;
+            final OutputStream txOut;
+            final Thread writer;
+            final PhoneLineNativeAudioEngine engine;
+            final IPhoneLineNativeAudioService svc;
+            final Shizuku.UserServiceArgs args;
+            final ServiceConnection conn;
+            final NativePhoneRtcPeer peer;
+            final WebSocket ws;
+            final String sid;
+            final int epoch;
+            final boolean shouldDeleteCall;
 
-        // 2. Dispose WebRTC peer on main looper.
-        if (peer != null) {
-            mainHandler.post(peer::closeCleanly);
-        }
+            synchronized (stateLock) {
+                rxIn = this.rxInputStream;
+                this.rxInputStream = null;
+                txOut = this.txOutputStream;
+                this.txOutputStream = null;
+                writer = this.txWriterThread;
+                this.txWriterThread = null;
+                engine = this.localEngine;
+                this.localEngine = null;
+                svc = this.shizukuService;
+                this.shizukuService = null;
+                args = this.shizukuArgs;
+                this.shizukuArgs = null;
+                conn = this.shizukuConnection;
+                this.shizukuConnection = null;
+                peer = this.rtcPeer;
+                this.rtcPeer = null;
+                ws = this.controlSocket;
+                this.controlSocket = null;
+                sid = this.sessionId;
+                epoch = this.connectionEpoch;
+                shouldDeleteCall = this.openAiCallCreated && sid != null && epoch > 0;
+                this.openAiCallCreated = false;
+            }
 
-        // 3. Offload all blocking teardown (engine thread joins, Binder IPC, HTTP DELETE) to background.
-        if (engine != null || svc != null || (args != null && conn != null) || shouldDeleteCall) {
-            TEARDOWN_EXECUTOR.execute(() -> {
-                if (engine != null) {
+            // 1. Immediately unblock RX AudioBufferCallback and TX writer thread without blocking caller.
+            closeQuietly(rxIn);
+            closeQuietly(txOut);
+            txGate.clear();
+            if (writer != null) {
+                writer.interrupt();
+            }
+            if (ws != null) {
+                closeWebSocketQuietly(ws);
+            }
+
+            // 2. Dispose WebRTC peer on main looper.
+            if (peer != null) {
+                mainHandler.post(peer::closeCleanly);
+            }
+
+            // 3. Offload all blocking teardown (engine thread joins, Binder IPC, HTTP DELETE) to background.
+            if (engine != null || svc != null || (args != null && conn != null) || shouldDeleteCall) {
+                TEARDOWN_EXECUTOR.execute(() -> {
                     try {
-                        engine.stop();
-                    } catch (Throwable ignored) {
-                        // Best-effort cleanup.
+                        if (engine != null) {
+                            try {
+                                engine.stop(forceUnmute, appContext);
+                            } catch (Throwable ignored) {
+                                // Best-effort cleanup.
+                            }
+                        }
+                        teardownShizukuResources(svc, args, conn, forceUnmute);
+                    } finally {
+                        audioTeardownDone.countDown();
                     }
-                }
-                teardownShizukuResources(svc, args, conn);
-                if (shouldDeleteCall) {
-                    deleteOpenAiCallQuietly(sid, epoch);
-                }
-            });
+                    if (shouldDeleteCall) {
+                        deleteOpenAiCallQuietly(sid, epoch);
+                    }
+                });
+            } else {
+                audioTeardownDone.countDown();
+            }
+
+            workerExecutor.shutdownNow();
+            notifyEndedOnce(finalReason);
         }
 
-        workerExecutor.shutdownNow();
-        notifyEndedOnce(finalReason);
+        if (awaitTimeoutMs > 0L) {
+            try {
+                audioTeardownDone.await(awaitTimeoutMs, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+        }
     }
 
     private void runStartSequence() {
@@ -406,7 +504,7 @@ final class PhoneLineNativeWebRtcSession {
                     closeQuietly(rxIn);
                     closeQuietly(txOut);
                     if (bound != null) {
-                        teardownShizukuResources(bound.service(), bound.args(), bound.connection());
+                        teardownShizukuResources(bound.service(), bound.args(), bound.connection(), false);
                     }
                     return null;
                 }
@@ -436,7 +534,7 @@ final class PhoneLineNativeWebRtcSession {
                     }
                 }
                 if (alreadyClosed) {
-                    teardownShizukuResources(bound.service(), bound.args(), bound.connection());
+                    teardownShizukuResources(bound.service(), bound.args(), bound.connection(), false);
                     closeQuietly(rxIn);
                     closeQuietly(txOut);
                     return null;
@@ -493,7 +591,7 @@ final class PhoneLineNativeWebRtcSession {
                 }
                 if (alreadyClosed) {
                     if (svc != null) {
-                        TEARDOWN_EXECUTOR.execute(() -> teardownShizukuResources(svc, args, this));
+                        TEARDOWN_EXECUTOR.execute(() -> teardownShizukuResources(svc, args, this, false));
                     }
                 } else if (svc != null) {
                     ref.set(svc);
@@ -533,11 +631,16 @@ final class PhoneLineNativeWebRtcSession {
     private static void teardownShizukuResources(
         IPhoneLineNativeAudioService service,
         Shizuku.UserServiceArgs args,
-        ServiceConnection conn
+        ServiceConnection conn,
+        boolean forceUnmute
     ) {
         if (service != null) {
             try {
-                service.stopDuplex();
+                if (forceUnmute) {
+                    service.stopDuplexForTakeOver();
+                } else {
+                    service.stopDuplex();
+                }
             } catch (Throwable ignored) {
                 // Service may already be gone.
             }
@@ -672,7 +775,7 @@ final class PhoneLineNativeWebRtcSession {
         Thread writer = new Thread(() -> {
             try {
                 while (!closed.get()) {
-                    byte[] frame = txQueue.take();
+                    byte[] frame = txGate.take();
                     OutputStream out = txOutputStream;
                     if (closed.get() || out == null) break;
                     out.write(frame);
@@ -897,7 +1000,7 @@ final class PhoneLineNativeWebRtcSession {
      */
     private final AudioTrackSink remoteAudioSink =
         (audioData, bitsPerSample, sampleRate, numberOfChannels, numberOfFrames, absoluteCaptureTimestampMs) -> {
-            if (closed.get() || activeDtmfCount.get() > 0 || bitsPerSample != 16 || numberOfFrames <= 0 || numberOfChannels <= 0) {
+            if (closed.get() || txGate.isDtmfActive() || bitsPerSample != 16 || numberOfFrames <= 0 || numberOfChannels <= 0) {
                 return;
             }
             int totalBytes = numberOfFrames * numberOfChannels * 2;
@@ -925,10 +1028,7 @@ final class PhoneLineNativeWebRtcSession {
             byte[] pcm48kBytes = PhoneLineNativeAudioEngine.shortsToPcm16LeBytes(gained, gained.length);
             if (pcm48kBytes.length == 0) return;
 
-            while (!txQueue.offer(pcm48kBytes)) {
-                if (closed.get()) return;
-                txQueue.poll();
-            }
+            txGate.offerTtsFrame(pcm48kBytes, closed);
         };
 
     private void deleteOpenAiCallQuietly(String sid, int epoch) {

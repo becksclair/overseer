@@ -166,7 +166,7 @@ public final class PhoneLineOutboundCompanionTest {
         );
         assertFalse(guard.isOverseerOwnedActive());
 
-        // 2. Unarmed inbound ringing & answered call -> IGNORED.
+        // 2. Unarmed inbound ringing & answered call -> IGNORED, and live personal call blocks arming!
         assertEquals(
             PhoneLineCompanionGuard.ActionType.IGNORE,
             guard.onPreciseCallState(PhoneLineCompanionGuard.PRECISE_INCOMING, 0, 0, 4_000L).action()
@@ -175,29 +175,60 @@ public final class PhoneLineOutboundCompanionTest {
             PhoneLineCompanionGuard.ActionType.IGNORE,
             guard.onPreciseCallState(0, PhoneLineCompanionGuard.PRECISE_ACTIVE, 0, 5_000L).action()
         );
+        assertTrue(guard.isCellularCallCurrentlyLive());
+        assertFalse(guard.armOutboundCall("companion-blocked", "+34912345678", 5_500L));
+        assertEquals(PhoneLineCompanionGuard.Phase.IDLE, guard.phase());
 
-        // 3. Even if armed, an inbound ringing event does NOT attach Marta.
-        guard.armOutboundCall("companion-1", "+34912345678", 10_000L);
+        // End personal call cleanly back to IDLE before arming.
+        guard.onPreciseCallState(0, PhoneLineCompanionGuard.PRECISE_IDLE, 0, 6_000L);
+        assertFalse(guard.isCellularCallCurrentlyLive());
+
+        // 3. Even if armed, inbound ringing immediately disarms (ARMED -> IDLE) and NEVER attaches Marta.
+        assertTrue(guard.armOutboundCall("companion-1", "+34912345678", 10_000L));
         assertEquals(
             PhoneLineCompanionGuard.ActionType.IGNORE,
             guard.onPreciseCallState(PhoneLineCompanionGuard.PRECISE_INCOMING, 0, 0, 10_500L).action()
         );
+        assertEquals(PhoneLineCompanionGuard.Phase.IDLE, guard.phase());
         assertEquals(
             PhoneLineCompanionGuard.ActionType.IGNORE,
             guard.onPreciseCallState(
-                PhoneLineCompanionGuard.PRECISE_INCOMING,
+                0,
                 PhoneLineCompanionGuard.PRECISE_ACTIVE,
                 0,
                 11_000L
             ).action()
         );
+        assertFalse(guard.isOverseerOwnedActive());
 
-        // 4. Stale expired arming token fails closed.
+        // Clear call and verify direct ARMED -> ACTIVE without DIALING/ALERTING is strictly disallowed!
+        guard.onPreciseCallState(0, PhoneLineCompanionGuard.PRECISE_IDLE, 0, 12_000L);
+        assertTrue(guard.armOutboundCall("companion-2", "+34912345678", 12_500L));
         assertEquals(
             PhoneLineCompanionGuard.ActionType.IGNORE,
-            guard.onPreciseCallState(0, PhoneLineCompanionGuard.PRECISE_ACTIVE, 0, 80_000L).action()
+            guard.onPreciseCallState(0, PhoneLineCompanionGuard.PRECISE_ACTIVE, 0, 13_000L).action()
         );
         assertEquals(PhoneLineCompanionGuard.Phase.IDLE, guard.phase());
+        assertFalse(guard.isOverseerOwnedActive());
+
+        // 4. DISCONNECTED while ARMED disarms immediately!
+        guard.onPreciseCallState(0, PhoneLineCompanionGuard.PRECISE_IDLE, 0, 14_000L);
+        assertTrue(guard.armOutboundCall("companion-3", "+34912345678", 14_500L));
+        assertEquals(
+            PhoneLineCompanionGuard.ActionType.IGNORE,
+            guard.onPreciseCallState(0, PhoneLineCompanionGuard.PRECISE_DISCONNECTED, 0, 15_000L).action()
+        );
+        assertEquals(PhoneLineCompanionGuard.Phase.IDLE, guard.phase());
+
+        // 5. Default arm window is 15s and stale expired arming token fails closed.
+        assertEquals(15_000L, PhoneLineCompanionGuard.DEFAULT_ARM_WINDOW_MS);
+        PhoneLineCompanionGuard defaultGuard = new PhoneLineCompanionGuard();
+        assertTrue(defaultGuard.armOutboundCall("companion-4", "+34912345678", 10_000L));
+        assertEquals(
+            PhoneLineCompanionGuard.ActionType.IGNORE,
+            defaultGuard.onPreciseCallState(0, PhoneLineCompanionGuard.PRECISE_DIALING, 0, 26_000L).action()
+        );
+        assertEquals(PhoneLineCompanionGuard.Phase.IDLE, defaultGuard.phase());
     }
 
     @Test
@@ -256,8 +287,14 @@ public final class PhoneLineOutboundCompanionTest {
         assertEquals(PhoneLineCompanionGuard.Phase.TAKEN_OVER, outcome.phase());
         assertFalse(guard.hasOverseerOwnedCall());
         assertFalse(guard.isOverseerOwnedActive());
+        assertTrue(guard.hasActiveOrTakenOverCall());
 
-        // Continued ACTIVE / HOLDING events while owner talks directly MUST NOT re-attach Marta!
+        // Re-arming / new place_call is strictly blocked while TAKEN_OVER!
+        assertFalse(guard.armOutboundCall("companion-10", "+34919999999", 4_000L));
+        assertEquals(PhoneLineCompanionGuard.Phase.TAKEN_OVER, guard.phase());
+
+        // Continued ACTIVE / HOLDING / DISCONNECTING events while owner talks directly MUST NOT
+        // re-attach Marta OR clear TAKEN_OVER!
         assertEquals(
             PhoneLineCompanionGuard.ActionType.IGNORE,
             guard.onPreciseCallState(0, PhoneLineCompanionGuard.PRECISE_ACTIVE, 0, 5_000L).action()
@@ -266,14 +303,22 @@ public final class PhoneLineOutboundCompanionTest {
             PhoneLineCompanionGuard.ActionType.IGNORE,
             guard.onPreciseCallState(0, PhoneLineCompanionGuard.PRECISE_HOLDING, 0, 6_000L).action()
         );
-        assertEquals(PhoneLineCompanionGuard.Phase.TAKEN_OVER, guard.phase());
-
-        // When the owner finally hangs up natively, guard returns to IDLE cleanly.
         assertEquals(
             PhoneLineCompanionGuard.ActionType.IGNORE,
-            guard.onPreciseCallState(0, PhoneLineCompanionGuard.PRECISE_IDLE, 0, 12_000L).action()
+            guard.onPreciseCallState(0, PhoneLineCompanionGuard.PRECISE_DISCONNECTING, 0, 7_000L).action()
+        );
+        assertEquals(PhoneLineCompanionGuard.Phase.TAKEN_OVER, guard.phase());
+        assertTrue(guard.hasActiveOrTakenOverCall());
+        assertFalse(guard.armOutboundCall("companion-11", "+34919999999", 7_500L));
+
+        // When the owner finally hangs up natively, guard returns to IDLE cleanly and allows new dials.
+        assertEquals(
+            PhoneLineCompanionGuard.ActionType.IGNORE,
+            guard.onPreciseCallState(0, PhoneLineCompanionGuard.PRECISE_DISCONNECTED, 0, 12_000L).action()
         );
         assertEquals(PhoneLineCompanionGuard.Phase.IDLE, guard.phase());
+        assertFalse(guard.hasActiveOrTakenOverCall());
+        assertTrue(guard.armOutboundCall("companion-12", "+34919999999", 12_500L));
     }
 
     @Test
@@ -391,5 +436,107 @@ public final class PhoneLineOutboundCompanionTest {
                 PhoneLineCallState.STATE_DIALING
             )
         );
+    }
+
+    @Test
+    public void nativeDtmfCallIdValidationRejectsMismatchedAndAcceptsBlankOrMatching() {
+        assertTrue(PhoneLineCallController.matchesNativeCallId(null, "companion-1"));
+        assertTrue(PhoneLineCallController.matchesNativeCallId("   ", "companion-1"));
+        assertTrue(PhoneLineCallController.matchesNativeCallId("companion-1", "companion-1"));
+        assertFalse(PhoneLineCallController.matchesNativeCallId("companion-stale", "companion-1"));
+        assertFalse(PhoneLineCallController.matchesNativeCallId("companion-1", null));
+    }
+
+    @Test
+    public void txFrameGateSerializesDtmfAndBlocksConcurrentTtsEviction() throws Exception {
+        PhoneLineNativeWebRtcSession.TxFrameGate gate =
+            new PhoneLineNativeWebRtcSession.TxFrameGate(4);
+        java.util.concurrent.atomic.AtomicBoolean closed =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+        byte[] ttsMarker = new byte[] { 1, 1 };
+        byte[] dtmfMarkerA = new byte[] { 2, 2 };
+        byte[] dtmfMarkerB = new byte[] { 3, 3 };
+
+        // Fill queue with stale TTS frames before DTMF starts.
+        for (int i = 0; i < 6; i++) {
+            gate.offerTtsFrame(ttsMarker, closed);
+        }
+
+        List<Byte> observedOrder = java.util.Collections.synchronizedList(new ArrayList<>());
+        java.util.concurrent.CountDownLatch dtmfAEntered = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch allowDtmfAFinish = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch dtmfBEntered = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch allowDtmfBFinish = new java.util.concurrent.CountDownLatch(1);
+
+        // Concurrent TTS spam thread trying to push TTS frames during DTMF.
+        Thread ttsSpammer = new Thread(() -> {
+            while (!closed.get()) {
+                gate.offerTtsFrame(ttsMarker, closed);
+                Thread.yield();
+            }
+        });
+        ttsSpammer.start();
+
+        // First DTMF sequence holds dtmfLock while pushing 4 dtmfMarkerA frames (filling capacity).
+        Thread dtmfA = new Thread(() -> gate.runSerializedDtmf(
+            () -> null,
+            () -> {
+                dtmfAEntered.countDown();
+                try {
+                    for (int i = 0; i < 4; i++) {
+                        assertTrue(gate.offerDtmfFrame(dtmfMarkerA, 200L, closed, () -> false));
+                    }
+                    allowDtmfAFinish.await(2, java.util.concurrent.TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                return PhoneLineDtmfPlayer.Result.success("1");
+            }
+        ));
+        dtmfA.start();
+        assertTrue(dtmfAEntered.await(2, java.util.concurrent.TimeUnit.SECONDS));
+
+        // Second overlapping DTMF sequence MUST block on dtmfLock until dtmfA completes!
+        Thread dtmfB = new Thread(() -> gate.runSerializedDtmf(
+            () -> null,
+            () -> {
+                dtmfBEntered.countDown();
+                try {
+                    for (int i = 0; i < 2; i++) {
+                        assertTrue(gate.offerDtmfFrame(dtmfMarkerB, 200L, closed, () -> false));
+                    }
+                    allowDtmfBFinish.await(2, java.util.concurrent.TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                return PhoneLineDtmfPlayer.Result.success("2");
+            }
+        ));
+        dtmfB.start();
+
+        // Drain the 4 frames from dtmfA — ZERO TTS frames may slip in or evict any dtmfA frame,
+        // and dtmfB must remain blocked on dtmfLock!
+        for (int i = 0; i < 4; i++) {
+            byte[] frame = gate.take();
+            observedOrder.add(frame[0]);
+        }
+        assertEquals(1L, dtmfBEntered.getCount());
+        allowDtmfAFinish.countDown();
+        dtmfA.join(2_000L);
+
+        // Wait until dtmfB enters runSerializedDtmf (atomically incrementing activeDtmfCount and
+        // clearing any TTS frames enqueued in the gap), then drain dtmfB's 2 frames.
+        assertTrue(dtmfBEntered.await(2, java.util.concurrent.TimeUnit.SECONDS));
+        for (int i = 0; i < 2; i++) {
+            byte[] frame = gate.take();
+            observedOrder.add(frame[0]);
+        }
+        allowDtmfBFinish.countDown();
+        dtmfB.join(2_000L);
+        closed.set(true);
+        ttsSpammer.join(2_000L);
+
+        // Verify strict serialization: 4x dtmfA followed by 2x dtmfB, zero TTS contamination!
+        assertEquals(List.of((byte) 2, (byte) 2, (byte) 2, (byte) 2, (byte) 3, (byte) 3), observedOrder);
     }
 }

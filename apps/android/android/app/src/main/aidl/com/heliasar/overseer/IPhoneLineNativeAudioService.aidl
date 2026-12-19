@@ -12,6 +12,7 @@ interface IPhoneLineNativeAudioService {
         boolean allowBluetoothListenIn
     );
     void stopDuplex();
+    void stopDuplexForTakeOver();
     String registerPreciseCallCallback(IPhoneLinePreciseCallCallback callback);
     void unregisterPreciseCallCallback();
     String placeCallPrivileged(String e164PhoneNumber);

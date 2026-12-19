@@ -15,7 +15,7 @@ package com.heliasar.overseer;
  *    unmutes, and subsequent {@code ACTIVE} events for the same live cellular call never re-attach.
  */
 final class PhoneLineCompanionGuard {
-    static final long DEFAULT_ARM_WINDOW_MS = 60_000L;
+    static final long DEFAULT_ARM_WINDOW_MS = 15_000L;
 
     // Mirrors of android.telephony.PreciseCallState.PRECISE_CALL_STATE_* constants for pure JVM tests.
     static final int PRECISE_NOT_VALID = -1;
@@ -68,6 +68,9 @@ final class PhoneLineCompanionGuard {
     private String callId;
     private String phoneNumber;
     private long armExpiresAtMs;
+    private int lastRinging = PRECISE_IDLE;
+    private int lastForeground = PRECISE_IDLE;
+    private int lastBackground = PRECISE_IDLE;
 
     PhoneLineCompanionGuard() {
         this(DEFAULT_ARM_WINDOW_MS);
@@ -113,12 +116,37 @@ final class PhoneLineCompanionGuard {
             && callId != null;
     }
 
-    /** Arms an Overseer-initiated outbound companion call immediately before Telecom dialing. */
-    synchronized void armOutboundCall(String nextCallId, String normalizedE164, long nowMs) {
+    /** True while an Overseer companion call is armed/live OR taken over and still live. */
+    synchronized boolean hasActiveOrTakenOverCall() {
+        return hasOverseerOwnedCall() || phase == Phase.TAKEN_OVER;
+    }
+
+    /** True if the last observed cellular PreciseCallState indicates any live/ringing/held call. */
+    synchronized boolean isCellularCallCurrentlyLive() {
+        return !isAllIdleOrDisconnected(lastRinging, lastForeground, lastBackground);
+    }
+
+    /** Resets cached PreciseCallState when the companion observer is torn down. */
+    synchronized void resetObservedCallState() {
+        this.lastRinging = PRECISE_IDLE;
+        this.lastForeground = PRECISE_IDLE;
+        this.lastBackground = PRECISE_IDLE;
+    }
+
+    /**
+     * Arms an Overseer-initiated outbound companion call immediately before Telecom dialing.
+     * Fails closed (returns {@code false}) if a companion call is already active/taken over or if
+     * any cellular call is currently non-idle.
+     */
+    synchronized boolean armOutboundCall(String nextCallId, String normalizedE164, long nowMs) {
+        if (hasActiveOrTakenOverCall() || isCellularCallCurrentlyLive()) {
+            return false;
+        }
         this.phase = Phase.ARMED;
         this.callId = nextCallId;
         this.phoneNumber = normalizedE164;
         this.armExpiresAtMs = nowMs + armWindowMs;
+        return true;
     }
 
     /** Clears an armed token if Telecom dialing itself failed synchronously. */
@@ -146,7 +174,8 @@ final class PhoneLineCompanionGuard {
 
     /**
      * Evaluates an authoritative {@code PreciseCallState} transition from Shizuku / priv-app.
-     * Enforces strict personal-call isolation and never starts Marta before {@code ACTIVE}.
+     * Enforces strict personal-call isolation and never starts Marta without observing
+     * {@code DIALING}/{@code ALERTING} followed by {@code ACTIVE}.
      */
     synchronized Transition onPreciseCallState(
         int ringingState,
@@ -154,33 +183,42 @@ final class PhoneLineCompanionGuard {
         int backgroundState,
         long nowMs
     ) {
+        this.lastRinging = ringingState;
+        this.lastForeground = foregroundState;
+        this.lastBackground = backgroundState;
+
         if (phase == Phase.IDLE) {
             // Unarmed: manual personal outbound calls and inbound calls are strictly ignored.
             return Transition.ignore(Phase.IDLE);
         }
 
         if (phase == Phase.TAKEN_OVER) {
-            // Owner took over the call; keep Marta detached until the cellular call fully ends.
-            if (isTerminalForeground(foregroundState) && isIdleRinging(ringingState)
-                    && isTerminalBackground(backgroundState)) {
+            // Owner took over the call; keep Marta detached and block new dials until all-idle/disconnected.
+            if (isAllIdleOrDisconnected(ringingState, foregroundState, backgroundState)) {
                 resetLocked();
             }
             return Transition.ignore(phase);
         }
 
-        // Expire stale ARMED tokens that never saw DIALING/ALERTING/ACTIVE.
+        // Expire stale ARMED tokens that never saw DIALING/ALERTING.
         if (phase == Phase.ARMED && nowMs > armExpiresAtMs) {
             resetLocked();
             return Transition.ignore(Phase.IDLE);
         }
 
-        // Inbound ringing while ARMED must never hijack an incoming call.
+        // Inbound ringing while ARMED immediately disarms so an incoming call can NEVER be adopted.
         boolean ringingIncoming =
             ringingState == PRECISE_INCOMING || ringingState == PRECISE_WAITING;
-        if (phase == Phase.ARMED && ringingIncoming
-                && foregroundState != PRECISE_DIALING
-                && foregroundState != PRECISE_ALERTING) {
-            return Transition.ignore(phase);
+        if (phase == Phase.ARMED && ringingIncoming) {
+            resetLocked();
+            return Transition.ignore(Phase.IDLE);
+        }
+
+        // Disconnected/disconnecting while ARMED (e.g. failed dial or unrelated call ending) immediately disarms.
+        if (phase == Phase.ARMED
+                && (foregroundState == PRECISE_DISCONNECTED || foregroundState == PRECISE_DISCONNECTING)) {
+            resetLocked();
+            return Transition.ignore(Phase.IDLE);
         }
 
         if (foregroundState == PRECISE_DIALING || foregroundState == PRECISE_ALERTING) {
@@ -198,13 +236,13 @@ final class PhoneLineCompanionGuard {
         }
 
         if (foregroundState == PRECISE_ACTIVE) {
-            if (phase == Phase.ARMED || phase == Phase.DIALING) {
-                // Reject if an inbound call just answered before we ever saw outbound DIALING/ALERTING
-                // AND the arming window was invalid; while ARMED for an Overseer place_call, some
-                // fast carriers jump straight to ACTIVE, so allow ARMED -> ACTIVE when not ringing.
-                if (phase == Phase.ARMED && ringingIncoming) {
-                    return Transition.ignore(phase);
-                }
+            if (phase == Phase.ARMED) {
+                // Disallow direct ARMED -> ACTIVE: an already-active personal call or newly answered
+                // personal inbound call must NEVER trigger START_NATIVE_DUPLEX. Disarm immediately.
+                resetLocked();
+                return Transition.ignore(Phase.IDLE);
+            }
+            if (phase == Phase.DIALING) {
                 phase = Phase.ACTIVE;
                 return new Transition(
                     ActionType.START_NATIVE_DUPLEX,
@@ -237,7 +275,7 @@ final class PhoneLineCompanionGuard {
                     Phase.IDLE
                 );
             }
-            // Still ARMED waiting for dialer to start dialing: ignore initial IDLE callback.
+            // Still ARMED waiting for dialer to start dialing: ignore initial IDLE/NOT_VALID callback.
             return Transition.ignore(phase);
         }
 
@@ -251,23 +289,22 @@ final class PhoneLineCompanionGuard {
         this.armExpiresAtMs = 0L;
     }
 
+    private static boolean isAllIdleOrDisconnected(int ringingState, int foregroundState, int backgroundState) {
+        return isIdleOrDisconnected(ringingState)
+            && isIdleOrDisconnected(foregroundState)
+            && isIdleOrDisconnected(backgroundState);
+    }
+
+    private static boolean isIdleOrDisconnected(int state) {
+        return state == PRECISE_IDLE
+            || state == PRECISE_DISCONNECTED
+            || state == PRECISE_NOT_VALID;
+    }
+
     private static boolean isTerminalForeground(int state) {
         return state == PRECISE_IDLE
             || state == PRECISE_DISCONNECTED
             || state == PRECISE_DISCONNECTING
-            || state == PRECISE_NOT_VALID;
-    }
-
-    private static boolean isTerminalBackground(int state) {
-        return state == PRECISE_IDLE
-            || state == PRECISE_DISCONNECTED
-            || state == PRECISE_DISCONNECTING
-            || state == PRECISE_NOT_VALID;
-    }
-
-    private static boolean isIdleRinging(int state) {
-        return state == PRECISE_IDLE
-            || state == PRECISE_DISCONNECTED
             || state == PRECISE_NOT_VALID;
     }
 }

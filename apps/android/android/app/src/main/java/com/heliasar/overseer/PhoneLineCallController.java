@@ -3,10 +3,6 @@ package com.heliasar.overseer;
 import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
-import android.app.Notification;
-import android.app.NotificationChannel;
-import android.app.NotificationManager;
-import android.app.PendingIntent;
 import android.app.role.RoleManager;
 import android.content.ActivityNotFoundException;
 import android.content.ComponentName;
@@ -24,6 +20,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.provider.Settings;
 import android.telecom.PhoneAccountHandle;
 import android.telecom.TelecomManager;
@@ -31,7 +28,6 @@ import android.telephony.TelephonyCallback;
 import android.telephony.TelephonyManager;
 import android.util.Log;
 import androidx.annotation.RequiresApi;
-import androidx.core.app.NotificationCompat;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -69,9 +65,9 @@ final class PhoneLineCallController {
     private static final String PREF_COMPANION_MODE_ENABLED = "companion_mode_enabled";
     private static final String PREF_DEVICE_ROLE = "device_role";
     private static final int SHIZUKU_PERMISSION_REQUEST_CODE = 4817;
-    private static final String COMPANION_NOTIFICATION_CHANNEL_ID = "overseer_phone_companion_call";
-    private static final int COMPANION_NOTIFICATION_ID = 4912;
     private static final long COMPANION_SHIZUKU_BIND_TIMEOUT_MS = 5_000L;
+    private static final long FCM_WAKE_LOCK_TIMEOUT_MS = 20_000L;
+    private static final long TAKE_OVER_TEARDOWN_TIMEOUT_MS = 2_000L;
     private static final String PERMISSION_READ_PRECISE_PHONE_STATE =
         "android.permission.READ_PRECISE_PHONE_STATE";
 
@@ -302,7 +298,10 @@ final class PhoneLineCallController {
     private IPhoneLineNativeAudioService companionShizukuService;
     private Shizuku.UserServiceArgs companionShizukuArgs;
     private ServiceConnection companionShizukuConnection;
+    private boolean shizukuPreciseCallbackRegistered;
     private Object privAppPreciseCallback;
+    private final Object wakeLockSync = new Object();
+    private PowerManager.WakeLock companionWakeLock;
     private final IPhoneLinePreciseCallCallback.Stub preciseCallbackStub =
         new IPhoneLinePreciseCallCallback.Stub() {
             @Override
@@ -319,12 +318,19 @@ final class PhoneLineCallController {
 
     private final Shizuku.OnBinderReceivedListener shizukuBinderReceivedListener = () -> {
         Log.i(TAG, "Shizuku binder received; refreshing native audio status");
+        if (isOutboundCompanionActive()) {
+            controlExecutor.execute(this::ensureCompanionPreciseCallObserver);
+        }
         refreshAudioAndRoleMetadata();
         notifyListeners(true);
     };
 
     private final Shizuku.OnBinderDeadListener shizukuBinderDeadListener = () -> {
         Log.i(TAG, "Shizuku binder dead; refreshing native audio status");
+        synchronized (companionObserverLock) {
+            companionShizukuService = null;
+            shizukuPreciseCallbackRegistered = false;
+        }
         refreshAudioAndRoleMetadata();
         notifyListeners(true);
     };
@@ -355,6 +361,9 @@ final class PhoneLineCallController {
         }
         if (isPhoneLineTransportEligible()) {
             daemonTransport.start();
+            if (isOutboundCompanionActive()) {
+                controlExecutor.execute(this::ensureCompanionPreciseCallObserver);
+            }
         }
     }
 
@@ -502,6 +511,8 @@ final class PhoneLineCallController {
             autoAnswerScheduler.cancelForCall(null, "dialer_role_revoked");
             if (!isOutboundCompanionActive()) {
                 stopNativeAudioSession("dialer_role_revoked");
+                PhoneLineCompanionService.stop(appContext);
+                releaseWakeLock();
                 daemonTransport.stop();
             }
         }
@@ -510,8 +521,7 @@ final class PhoneLineCallController {
     }
 
     boolean isOutboundCompanionActive() {
-        return !isDialerRoleHeld(appContext)
-            && (companionModeEnabled || DEVICE_ROLE_OUTBOUND_COMPANION.equals(remoteDeviceRole));
+        return !isDialerRoleHeld(appContext) && companionModeEnabled;
     }
 
     boolean isPhoneLineTransportEligible() {
@@ -537,16 +547,25 @@ final class PhoneLineCallController {
 
     CompanionStatus configureCompanionMode(boolean enabled) {
         companionModeEnabled = enabled;
-        appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        SharedPreferences.Editor editor = appContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
-            .putBoolean(PREF_COMPANION_MODE_ENABLED, enabled)
-            .apply();
+            .putBoolean(PREF_COMPANION_MODE_ENABLED, enabled);
+        if (!enabled) {
+            remoteDeviceRole = DEVICE_ROLE_DISABLED;
+            editor.putString(PREF_DEVICE_ROLE, DEVICE_ROLE_DISABLED);
+        }
+        editor.apply();
         if (isPhoneLineTransportEligible()) {
             daemonTransport.start();
+            if (isOutboundCompanionActive()) {
+                controlExecutor.execute(this::ensureCompanionPreciseCallObserver);
+            }
         } else if (!isDialerRoleHeld(appContext)) {
             stopNativeAudioSession("companion_mode_disabled");
             companionGuard.disarmIfCallMatches(null);
-            cancelCompanionCallNotification();
+            PhoneLineCompanionService.stop(appContext);
+            releaseWakeLock();
             teardownCompanionPreciseCallObserver();
             daemonTransport.stop();
         }
@@ -585,10 +604,14 @@ final class PhoneLineCallController {
             .apply();
         if (isPhoneLineTransportEligible()) {
             daemonTransport.start();
+            if (isOutboundCompanionActive()) {
+                controlExecutor.execute(this::ensureCompanionPreciseCallObserver);
+            }
         } else if (!isDialerRoleHeld(appContext)) {
             stopNativeAudioSession("device_role_disabled");
             companionGuard.disarmIfCallMatches(null);
-            cancelCompanionCallNotification();
+            PhoneLineCompanionService.stop(appContext);
+            releaseWakeLock();
             teardownCompanionPreciseCallObserver();
             daemonTransport.stop();
         }
@@ -602,8 +625,47 @@ final class PhoneLineCallController {
      */
     void onFcmWakeReceived() {
         if (!SecureCredentialPlugin.hasStoredEnrollment(appContext)) return;
+        if (!isPhoneLineTransportEligible()) {
+            Log.i(TAG, "Ignoring FCM phoneLineWake on unassigned device");
+            return;
+        }
+        acquireWakeLockBounded(FCM_WAKE_LOCK_TIMEOUT_MS);
         Log.i(TAG, "FCM phoneLineWake received; nudging daemon transport immediately");
         daemonTransport.nudgeForWake();
+    }
+
+    private void acquireWakeLockBounded(long timeoutMs) {
+        if (timeoutMs <= 0L) return;
+        try {
+            PowerManager pm = appContext.getSystemService(PowerManager.class);
+            if (pm == null) return;
+            synchronized (wakeLockSync) {
+                if (companionWakeLock == null) {
+                    companionWakeLock = pm.newWakeLock(
+                        PowerManager.PARTIAL_WAKE_LOCK,
+                        "Overseer:PhoneLineCompanionWake"
+                    );
+                    companionWakeLock.setReferenceCounted(false);
+                }
+                companionWakeLock.acquire(timeoutMs);
+            }
+        } catch (RuntimeException err) {
+            Log.w(TAG, "Unable to acquire bounded phone-line wake lock: " + err.getMessage());
+        }
+    }
+
+    private void releaseWakeLock() {
+        synchronized (wakeLockSync) {
+            if (companionWakeLock != null) {
+                try {
+                    if (companionWakeLock.isHeld()) {
+                        companionWakeLock.release();
+                    }
+                } catch (RuntimeException ignored) {
+                    // Already released or timed out.
+                }
+            }
+        }
     }
 
     PhoneLineNativeAudioCapability.Status configureAudioBackend(String rawBackend) {
@@ -808,6 +870,21 @@ final class PhoneLineCallController {
         }
         if (stopped != null) {
             stopped.stop(reason);
+        }
+        if (changed) {
+            refreshAudioAndRoleMetadata();
+        }
+    }
+
+    private void stopNativeAudioSessionForTakeOver(String reason, long awaitTimeoutMs) {
+        PhoneLineNativeWebRtcSession stopped;
+        boolean changed;
+        synchronized (nativeAudioLock) {
+            changed = activeNativeDuplex || activeNativeSession != null || activeNativeCallId != null;
+            stopped = detachNativeAudioSessionLocked();
+        }
+        if (stopped != null) {
+            stopped.stopForTakeOver(reason, awaitTimeoutMs);
         }
         if (changed) {
             refreshAudioAndRoleMetadata();
@@ -1276,20 +1353,67 @@ final class PhoneLineCallController {
         if (!manual && !roleHeld && !companionGuard.hasOverseerOwnedCall()) {
             return CommandOutcome.failure("No Overseer-initiated outbound companion call to end");
         }
-        cancelActiveDtmf(callId);
         autoAnswerScheduler.cancelForCall(callId, manual ? "manual_hangup" : "remote_hangup");
         PhoneLineInCallService service = boundService;
         if (service != null) {
+            cancelActiveDtmf(callId);
             return service.endCall(callId);
         }
-        stopNativeAudioSession(manual ? "manual_hangup" : "remote_hangup");
-        cancelCompanionCallNotification();
-        companionGuard.disarmIfCallMatches(callId);
-        CommandOutcome fallbackOutcome = endViaTelecomFallback();
-        if (fallbackOutcome.ok()) {
-            return fallbackOutcome;
+        String ownedCallId = companionGuard.activeCallId();
+        if (!manual && !roleHeld && callId != null && !callId.isBlank()
+                && ownedCallId != null && !callId.equals(ownedCallId)) {
+            return CommandOutcome.failure("Requested callId does not match the active Overseer companion call");
         }
-        return endCallViaShizuku();
+
+        // Execute Telecom / Shizuku hangup FIRST while keeping companion guard armed if hangup fails.
+        CommandOutcome hangupOutcome = endViaTelecomFallback();
+        if (!hangupOutcome.ok()) {
+            hangupOutcome = endCallViaShizuku();
+        }
+        if (!hangupOutcome.ok()) {
+            return hangupOutcome;
+        }
+
+        // Only after hangup succeeds: tear down native audio, disarm guard, and transition to ENDED.
+        String endedCallId =
+            (callId != null && !callId.isBlank())
+                ? callId
+                : (ownedCallId != null ? ownedCallId : stateTracker.snapshot().callId());
+        String endedNumber = companionGuard.activePhoneNumber() != null
+            ? companionGuard.activePhoneNumber()
+            : stateTracker.snapshot().callerNumber();
+        cancelActiveDtmf(endedCallId);
+        stopNativeAudioSession(manual ? "manual_hangup" : "remote_hangup");
+        PhoneLineCompanionService.stop(appContext);
+        releaseWakeLock();
+        companionGuard.disarmIfCallMatches(endedCallId);
+        long now = System.currentTimeMillis();
+        if (endedCallId != null) {
+            stateTracker.updateFromCompanionOutbound(
+                endedCallId,
+                PhoneLineCallState.STATE_ENDED,
+                endedNumber,
+                now
+            );
+            refreshAudioAndRoleMetadata();
+            notifyListeners(true);
+            final String scheduledEndedCallId = endedCallId;
+            mainHandler.postDelayed(() -> {
+                PhoneLineCallState.Snapshot latest = stateTracker.snapshot();
+                if (boundService == null
+                        && scheduledEndedCallId.equals(latest.callId())
+                        && PhoneLineCallState.STATE_ENDED.equals(latest.state())) {
+                    stateTracker.clearToIdle(System.currentTimeMillis());
+                    refreshAudioAndRoleMetadata();
+                    notifyListeners(true);
+                }
+            }, 350L);
+        } else {
+            stateTracker.clearToIdle(now);
+            refreshAudioAndRoleMetadata();
+            notifyListeners(true);
+        }
+        return CommandOutcome.success(endedCallId);
     }
 
     @SuppressLint("MissingPermission")
@@ -1342,13 +1466,16 @@ final class PhoneLineCallController {
         }
         cancelActiveDtmf(targetCallId);
         autoAnswerScheduler.cancelForCall(targetCallId, "owner_take_over");
-        stopNativeAudioSession("owner_take_over");
+        // Stop duplex with forceUnmute=true inside the owning audio process and wait (bounded 2s)
+        // BEFORE local AudioManager restore so Shizuku/priv-app clears its route client & mic mute first.
+        stopNativeAudioSessionForTakeOver("owner_take_over", TAKE_OVER_TEARDOWN_TIMEOUT_MS);
         PhoneLineNativeAudioEngine.restoreForOwnerTakeOver(appContext);
         PhoneLineInCallService service = boundService;
         if (service != null) {
             service.setCallMuted(false);
         }
-        cancelCompanionCallNotification();
+        PhoneLineCompanionService.stop(appContext);
+        releaseWakeLock();
         if (boundService == null) {
             stateTracker.clearToIdle(System.currentTimeMillis());
         }
@@ -1396,9 +1523,31 @@ final class PhoneLineCallController {
     }
 
     @SuppressLint("MissingPermission")
+    private boolean isCellularCallLiveForCompanion() {
+        if (companionGuard.isCellularCallCurrentlyLive()) {
+            return true;
+        }
+        if (appContext.checkSelfPermission(Manifest.permission.READ_PHONE_STATE)
+                == PackageManager.PERMISSION_GRANTED) {
+            try {
+                TelecomManager telecom = appContext.getSystemService(TelecomManager.class);
+                if (telecom != null && telecom.isInCall()) {
+                    return true;
+                }
+            } catch (RuntimeException ignored) {
+                // Fall back to PreciseCallState guard tracking.
+            }
+        }
+        return false;
+    }
+
+    @SuppressLint("MissingPermission")
     private CommandOutcome placeCompanionOutboundCall(String normalizedE164) {
-        if (companionGuard.hasOverseerOwnedCall()) {
-            return CommandOutcome.failure("An Overseer companion outbound call is already in progress");
+        if (companionGuard.hasActiveOrTakenOverCall()) {
+            return CommandOutcome.failure("An Overseer companion outbound call is already active or taken over");
+        }
+        if (isCellularCallLiveForCompanion()) {
+            return CommandOutcome.failure("Cannot place companion outbound call while another cellular call is active");
         }
         String observerError = ensureCompanionPreciseCallObserver();
         if (observerError != null) {
@@ -1407,7 +1556,9 @@ final class PhoneLineCallController {
 
         String callId = "companion-" + companionCallSeq.incrementAndGet();
         long now = System.currentTimeMillis();
-        companionGuard.armOutboundCall(callId, normalizedE164, now);
+        if (!companionGuard.armOutboundCall(callId, normalizedE164, now)) {
+            return CommandOutcome.failure("Cannot place companion outbound call while a cellular call is active or taken over");
+        }
 
         boolean dialed = false;
         String dialError = null;
@@ -1441,6 +1592,7 @@ final class PhoneLineCallController {
             );
         }
 
+        PhoneLineCompanionService.startOrUpdate(appContext, callId, normalizedE164, false);
         stateTracker.updateFromCompanionOutbound(
             callId,
             PhoneLineCallState.STATE_DIALING,
@@ -1489,7 +1641,12 @@ final class PhoneLineCallController {
                 refreshAudioAndRoleMetadata();
                 boolean started = maybeStartNativeAudioForActiveCall(snap, true);
                 if (started) {
-                    postCompanionCallNotification(transition.callId(), transition.phoneNumber());
+                    PhoneLineCompanionService.startOrUpdate(
+                        appContext,
+                        transition.callId(),
+                        transition.phoneNumber(),
+                        true
+                    );
                 }
                 notifyListeners(true);
             }
@@ -1497,7 +1654,8 @@ final class PhoneLineCallController {
                 String endedCallId = transition.callId();
                 cancelActiveDtmf(endedCallId);
                 stopNativeAudioSession("companion_call_" + transition.mappedCallState());
-                cancelCompanionCallNotification();
+                PhoneLineCompanionService.stop(appContext);
+                releaseWakeLock();
                 stateTracker.updateFromCompanionOutbound(
                     endedCallId,
                     PhoneLineCallState.STATE_ENDED,
@@ -1539,7 +1697,9 @@ final class PhoneLineCallController {
                     }
                 }
             }
-            if (companionShizukuService != null && companionShizukuService.asBinder().pingBinder()) {
+            if (shizukuPreciseCallbackRegistered
+                    && companionShizukuService != null
+                    && companionShizukuService.asBinder().pingBinder()) {
                 return null;
             }
         }
@@ -1551,10 +1711,21 @@ final class PhoneLineCallController {
             String raw = svc.registerPreciseCallCallback(preciseCallbackStub);
             JSONObject res = new JSONObject(raw);
             if (!res.optBoolean("ok", false)) {
+                synchronized (companionObserverLock) {
+                    shizukuPreciseCallbackRegistered = false;
+                }
                 return res.optString("error", "Failed registering PreciseCallState callback via Shizuku");
+            }
+            synchronized (companionObserverLock) {
+                if (companionShizukuService == svc) {
+                    shizukuPreciseCallbackRegistered = true;
+                }
             }
             return null;
         } catch (Throwable err) {
+            synchronized (companionObserverLock) {
+                shizukuPreciseCallbackRegistered = false;
+            }
             return "Failed registering companion PreciseCallState observer: " + err.getMessage();
         }
     }
@@ -1569,9 +1740,24 @@ final class PhoneLineCallController {
     }
 
     private IPhoneLineNativeAudioService bindCompanionShizukuService() throws Exception {
+        Shizuku.UserServiceArgs staleArgs = null;
+        ServiceConnection staleConn = null;
         synchronized (companionObserverLock) {
             if (companionShizukuService != null && companionShizukuService.asBinder().pingBinder()) {
                 return companionShizukuService;
+            }
+            staleArgs = companionShizukuArgs;
+            staleConn = companionShizukuConnection;
+            companionShizukuService = null;
+            companionShizukuArgs = null;
+            companionShizukuConnection = null;
+            shizukuPreciseCallbackRegistered = false;
+        }
+        if (staleArgs != null && staleConn != null) {
+            try {
+                Shizuku.unbindUserService(staleArgs, staleConn, true);
+            } catch (Throwable ignored) {
+                // Best-effort cleanup of prior dead connection.
             }
         }
         if (!Shizuku.pingBinder()) {
@@ -1582,6 +1768,7 @@ final class PhoneLineCallController {
         }
         CountDownLatch latch = new CountDownLatch(1);
         AtomicReference<IPhoneLineNativeAudioService> ref = new AtomicReference<>();
+        AtomicBoolean timedOut = new AtomicBoolean(false);
         Shizuku.UserServiceArgs args = new Shizuku.UserServiceArgs(
             new ComponentName(appContext, PhoneLineShizukuAudioService.class)
         )
@@ -1597,8 +1784,22 @@ final class PhoneLineCallController {
                     (binder != null && binder.pingBinder())
                         ? IPhoneLineNativeAudioService.Stub.asInterface(binder)
                         : null;
+                boolean abandoned;
                 synchronized (companionObserverLock) {
-                    companionShizukuService = svc;
+                    abandoned = timedOut.get() || companionShizukuConnection != this;
+                    if (!abandoned) {
+                        companionShizukuService = svc;
+                        shizukuPreciseCallbackRegistered = false;
+                    }
+                }
+                if (abandoned) {
+                    try {
+                        Shizuku.unbindUserService(args, this, true);
+                    } catch (Throwable ignored) {
+                        // Best-effort cleanup of late connection.
+                    }
+                    latch.countDown();
+                    return;
                 }
                 if (svc != null) ref.set(svc);
                 latch.countDown();
@@ -1607,7 +1808,10 @@ final class PhoneLineCallController {
             @Override
             public void onServiceDisconnected(ComponentName name) {
                 synchronized (companionObserverLock) {
-                    companionShizukuService = null;
+                    if (companionShizukuConnection == this) {
+                        companionShizukuService = null;
+                        shizukuPreciseCallbackRegistered = false;
+                    }
                 }
             }
         };
@@ -1618,6 +1822,20 @@ final class PhoneLineCallController {
         }
         Shizuku.bindUserService(args, conn);
         if (!latch.await(COMPANION_SHIZUKU_BIND_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+            timedOut.set(true);
+            synchronized (companionObserverLock) {
+                if (companionShizukuConnection == conn) {
+                    companionShizukuService = null;
+                    companionShizukuArgs = null;
+                    companionShizukuConnection = null;
+                    shizukuPreciseCallbackRegistered = false;
+                }
+            }
+            try {
+                Shizuku.unbindUserService(args, conn, true);
+            } catch (Throwable ignored) {
+                // Best-effort cleanup of timed-out bind.
+            }
             throw new IllegalStateException("Timed out binding Shizuku companion service");
         }
         return ref.get();
@@ -1635,9 +1853,11 @@ final class PhoneLineCallController {
             companionShizukuArgs = null;
             conn = companionShizukuConnection;
             companionShizukuConnection = null;
+            shizukuPreciseCallbackRegistered = false;
             privCb = privAppPreciseCallback;
             privAppPreciseCallback = null;
         }
+        companionGuard.resetObservedCallState();
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && privCb != null) {
             TelephonyManager tm = appContext.getSystemService(TelephonyManager.class);
             try {
@@ -1698,65 +1918,9 @@ final class PhoneLineCallController {
         }
     }
 
-    @SuppressLint("MissingPermission")
-    private void postCompanionCallNotification(String callId, String phoneNumber) {
-        NotificationManager nm = appContext.getSystemService(NotificationManager.class);
-        if (nm == null) return;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            NotificationChannel channel = new NotificationChannel(
-                COMPANION_NOTIFICATION_CHANNEL_ID,
-                "Overseer Assistant Call",
-                NotificationManager.IMPORTANCE_HIGH
-            );
-            channel.setDescription("Ongoing assistant phone call with quick Take Over and Hang Up actions");
-            nm.createNotificationChannel(channel);
-        }
-        Intent takeOverIntent = new Intent(appContext, PhoneLineCallNotificationReceiver.class)
-            .setAction(PhoneLineCallNotificationReceiver.ACTION_TAKE_OVER)
-            .putExtra(PhoneLineCallNotificationReceiver.EXTRA_CALL_ID, callId);
-        PendingIntent takeOverPi = PendingIntent.getBroadcast(
-            appContext,
-            COMPANION_NOTIFICATION_ID + 1,
-            takeOverIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
-        );
-        Intent hangupIntent = new Intent(appContext, PhoneLineCallNotificationReceiver.class)
-            .setAction(PhoneLineCallNotificationReceiver.ACTION_HANGUP)
-            .putExtra(PhoneLineCallNotificationReceiver.EXTRA_CALL_ID, callId);
-        PendingIntent hangupPi = PendingIntent.getBroadcast(
-            appContext,
-            COMPANION_NOTIFICATION_ID + 2,
-            hangupIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
-        );
-
-        String targetLabel = (phoneNumber != null && !phoneNumber.isBlank()) ? phoneNumber : "Active call";
-        Notification notification = new NotificationCompat.Builder(appContext, COMPANION_NOTIFICATION_CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_voice_call)
-            .setContentTitle("Marta handling outbound call")
-            .setContentText(targetLabel + " · Tap Take Over to speak directly")
-            .setOngoing(true)
-            .setCategory(NotificationCompat.CATEGORY_CALL)
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .addAction(0, "Take Over", takeOverPi)
-            .addAction(0, "Hang Up", hangupPi)
-            .build();
-        try {
-            nm.notify(COMPANION_NOTIFICATION_ID, notification);
-        } catch (SecurityException err) {
-            Log.w(TAG, "Unable to post companion call notification: " + err.getMessage());
-        }
-    }
-
-    private void cancelCompanionCallNotification() {
-        NotificationManager nm = appContext.getSystemService(NotificationManager.class);
-        if (nm != null) {
-            try {
-                nm.cancel(COMPANION_NOTIFICATION_ID);
-            } catch (RuntimeException ignored) {
-                // Best-effort notification cleanup.
-            }
-        }
+    static boolean matchesNativeCallId(String requestedCallId, String activeCallId) {
+        if (requestedCallId == null || requestedCallId.isBlank()) return true;
+        return activeCallId != null && requestedCallId.equals(activeCallId);
     }
 
     PhoneLineDtmfPlayer.Result sendDtmf(String callId, String digits, int pauseMs) {
@@ -1770,8 +1934,19 @@ final class PhoneLineCallController {
         if (service != null) {
             return service.playDtmf(callId, digits, PhoneLineDtmfPlayer.DEFAULT_TONE_DURATION_MS, pauseMs);
         }
-        PhoneLineNativeWebRtcSession nativeSession = activeNativeSession;
+        PhoneLineNativeWebRtcSession nativeSession;
+        String nativeCallId;
+        synchronized (nativeAudioLock) {
+            nativeSession = activeNativeSession;
+            nativeCallId = activeNativeCallId;
+        }
         if (nativeSession != null) {
+            if (!matchesNativeCallId(callId, nativeCallId)) {
+                return PhoneLineDtmfPlayer.Result.failure(
+                    "",
+                    "Requested callId does not match the active native cellular call"
+                );
+            }
             return nativeSession.sendInBandDtmf(
                 digits,
                 PhoneLineInBandDtmfSynthesizer.DEFAULT_TONE_DURATION_MS,

@@ -149,6 +149,11 @@ public final class PhoneLineShizukuAudioService extends IPhoneLineNativeAudioSer
     }
 
     @Override
+    public void stopDuplexForTakeOver() {
+        engine.stop(true, baseContext);
+    }
+
+    @Override
     public String registerPreciseCallCallback(IPhoneLinePreciseCallCallback callback) {
         JSONObject out = new JSONObject();
         try {
@@ -187,11 +192,17 @@ public final class PhoneLineShizukuAudioService extends IPhoneLineNativeAudioSer
     ) throws Exception {
         PreciseCallback cb = new PreciseCallback(callback);
         tm.registerTelephonyCallback(preciseExecutor, cb);
-        IBinder.DeathRecipient deathRecipient = () -> unregisterPreciseCallCallback();
+        IBinder.DeathRecipient deathRecipient = this::unregisterPreciseCallCallback;
         try {
             callback.asBinder().linkToDeath(deathRecipient, 0);
-        } catch (Throwable ignored) {
-            deathRecipient = null;
+        } catch (Throwable err) {
+            try {
+                tm.unregisterTelephonyCallback(cb);
+            } catch (Throwable ignored) {
+                // Best-effort rollback of registered TelephonyCallback.
+            }
+            if (err instanceof Exception ex) throw ex;
+            throw new IllegalStateException("Failed linking PreciseCallState death recipient", err);
         }
         registeredTelephonyManager = tm;
         registeredPreciseCallback = cb;

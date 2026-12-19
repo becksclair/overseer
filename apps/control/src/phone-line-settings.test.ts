@@ -952,4 +952,121 @@ describe("phone-line fail-closed device authorization and live settings SSE", ()
     expect(createdCalls).toHaveLength(1);
     expect(createdCalls[0]?.recordCalls).toBe(false);
   });
+
+  test("rejects device principals modifying device pinning on PUT /v1/settings/phone-line while allowing non-pinning updates", async () => {
+    const { dir, ledgerPath } = makeTempState();
+    const store = new PhoneLinePassphraseStore(dir);
+    const bridge = new PhoneLineControlBridge({
+      keepaliveIntervalMs: 0,
+      authorizedDeviceId: "redmi-full",
+    });
+    const service = createControlService({
+      port: 0,
+      ledgerPath,
+      phoneLinePassphrase: store,
+      phoneLineControl: bridge,
+      authenticate: (request) => {
+        const auth = request.headers.get("authorization");
+        if (auth === "Bearer admin") return { kind: "admin" };
+        if (auth === "Bearer redmi") return { kind: "device", deviceId: "redmi-full" };
+        if (auth === "Bearer rogue") return { kind: "device", deviceId: "rogue-phone" };
+        return false;
+      },
+    });
+    closers.push(() => {
+      bridge.close();
+      return service.close();
+    });
+
+    const putAs = (token: string, body: Record<string, unknown>) =>
+      fetch(`http://127.0.0.1:${service.port}/v1/settings/phone-line`, {
+        method: "PUT",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+
+    // Admin sets initial device pinning.
+    const adminPin = await putAs(
+      "admin",
+      updateBody({
+        expectedRevision: 1,
+        fullLineDeviceId: "redmi-full",
+        outboundCompanionDeviceId: "s26-companion",
+        defaultOutboundDeviceRole: "outbound_companion",
+      }),
+    );
+    expect(adminPin.status).toBe(200);
+
+    // Device attempting to change fullLineDeviceId -> 403 forbidden.
+    const hijackFullLine = await putAs(
+      "rogue",
+      updateBody({
+        expectedRevision: 2,
+        fullLineDeviceId: "rogue-phone",
+      }),
+    );
+    expect(hijackFullLine.status).toBe(403);
+    expect(await hijackFullLine.json()).toMatchObject({ error: { code: "forbidden" } });
+
+    // Device attempting to change outboundCompanionDeviceId -> 403 forbidden.
+    const hijackCompanion = await putAs(
+      "rogue",
+      updateBody({
+        expectedRevision: 2,
+        outboundCompanionDeviceId: "rogue-phone",
+      }),
+    );
+    expect(hijackCompanion.status).toBe(403);
+    expect(await hijackCompanion.json()).toMatchObject({ error: { code: "forbidden" } });
+
+    // Device attempting to change defaultOutboundDeviceRole -> 403 forbidden.
+    const hijackDefaultRole = await putAs(
+      "redmi",
+      updateBody({
+        expectedRevision: 2,
+        defaultOutboundDeviceRole: "full_line",
+      }),
+    );
+    expect(hijackDefaultRole.status).toBe(403);
+    expect(await hijackDefaultRole.json()).toMatchObject({ error: { code: "forbidden" } });
+
+    // Device omitting pinning fields can still update other settings (e.g. answerRingDelay / BT listen-in).
+    const omittedPinning = await putAs(
+      "redmi",
+      updateBody({
+        expectedRevision: 2,
+        answerRingDelay: 4,
+        allowBluetoothListenIn: true,
+      }),
+    );
+    expect(omittedPinning.status).toBe(200);
+    expect(await omittedPinning.json()).toMatchObject({
+      revision: 3,
+      answerRingDelay: 4,
+      allowBluetoothListenIn: true,
+      fullLineDeviceId: "redmi-full",
+      outboundCompanionDeviceId: "s26-companion",
+      defaultOutboundDeviceRole: "outbound_companion",
+    });
+
+    // Device echoing identical pinning fields can also update other settings.
+    const identicalPinning = await putAs(
+      "redmi",
+      updateBody({
+        expectedRevision: 3,
+        answerRingDelay: 5,
+        fullLineDeviceId: "redmi-full",
+        outboundCompanionDeviceId: "s26-companion",
+        defaultOutboundDeviceRole: "outbound_companion",
+      }),
+    );
+    expect(identicalPinning.status).toBe(200);
+    expect(await identicalPinning.json()).toMatchObject({
+      revision: 4,
+      answerRingDelay: 5,
+      fullLineDeviceId: "redmi-full",
+      outboundCompanionDeviceId: "s26-companion",
+      defaultOutboundDeviceRole: "outbound_companion",
+    });
+  });
 });

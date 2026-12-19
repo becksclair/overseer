@@ -1431,6 +1431,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       // per-connection binding still answers a repeated end_phone_call idempotently.
       phoneCallSessions.delete(event.sessionId);
       activePhoneCalls.delete(event.sessionId);
+      (options.phoneLineControl ?? service?.phoneLineControl)?.unbindSessionDevice(event.sessionId);
       const connection = openAiConnections.get(event.sessionId);
       if (connection?.sessionChannel === "phone_call") connection.sessionChannel = "standard";
       service.broadcastPhoneCallEnded(event.sessionId, event.reason ?? "Call ended");
@@ -1533,6 +1534,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     callerNumber?: string | null;
     callDirection?: PhoneCallDirection;
     outboundBrief?: string;
+    phoneLineDeviceId?: string;
     allowOwnerEscalation?: boolean;
     personaIdOverride?: string;
     voiceOverride?: string;
@@ -1554,6 +1556,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       ...(meta?.callerNumber !== undefined ? { callerNumber: meta.callerNumber } : {}),
       ...(meta?.callDirection !== undefined ? { callDirection: meta.callDirection } : {}),
       ...(meta?.outboundBrief !== undefined ? { outboundBrief: meta.outboundBrief } : {}),
+      ...(meta?.phoneLineDeviceId !== undefined
+        ? { phoneLineDeviceId: meta.phoneLineDeviceId }
+        : {}),
       ...(meta?.allowOwnerEscalation !== undefined
         ? { allowOwnerEscalation: meta.allowOwnerEscalation }
         : {}),
@@ -2701,6 +2706,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const pendingTurns = endedPhoneErrandSession ? phoneTurnQueues.get(sessionId) : undefined;
     if (!recovering) {
       phoneCallSessions.delete(sessionId);
+      (options.phoneLineControl ?? service?.phoneLineControl)?.unbindSessionDevice(sessionId);
       clearAutoPhoneTrustGate(sessionId);
     }
     if (endedPhoneErrandSession) {
@@ -4962,11 +4968,18 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               reason: "Phone-line control bridge is unavailable for take over.",
             };
           }
-          const currentCallId = bridge.currentCallState()?.callId ?? undefined;
+          const targetDeviceId =
+            bridge.sessionDeviceId(sessionId) ??
+            phoneCallMeta.get(sessionId)?.phoneLineDeviceId ??
+            undefined;
+          const currentCallId =
+            (targetDeviceId ? bridge.currentCallState(targetDeviceId) : bridge.currentCallState())
+              ?.callId ?? undefined;
           let ack;
           try {
             ack = await bridge.takeOverCall({
               ...(currentCallId ? { callId: currentCallId } : {}),
+              ...(targetDeviceId ? { targetDeviceId } : {}),
               reason,
             });
           } catch (error) {
@@ -4990,6 +5003,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           closeOpenAiConnection(sessionId, conn, false);
           activePhoneCalls.delete(sessionId);
           phoneCallSessions.delete(sessionId);
+          bridge.unbindSessionDevice(sessionId);
           return { ok: true, takenOver: true };
         },
       }),
@@ -5039,6 +5053,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             sessionChannel,
             callerNumber,
             callDirection,
+            phoneLineDeviceId,
             outboundBrief,
             recordCalls,
             toolContext,
@@ -5142,6 +5157,18 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 if (resolvedSessionChannel === "phone_call") {
                   phoneCallSessions.add(sessionId);
                   const existingMeta = phoneCallMeta.get(sessionId);
+                  const bridge = options.phoneLineControl ?? service?.phoneLineControl;
+                  const resolvedPhoneLineDeviceId =
+                    phoneLineDeviceId ??
+                    existingMeta?.phoneLineDeviceId ??
+                    bridge?.fullLineDeviceId() ??
+                    undefined;
+                  if (resolvedPhoneLineDeviceId) {
+                    mergePhoneCallMeta(sessionId, {
+                      phoneLineDeviceId: resolvedPhoneLineDeviceId,
+                    });
+                    bridge?.bindSessionDevice(sessionId, resolvedPhoneLineDeviceId);
+                  }
                   const hadActiveErrandBefore = Boolean(
                     outboundErrands?.activeCallForSession(sessionId),
                   );
@@ -5621,15 +5648,25 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       onSession: (session) => {
         if (session.sessionChannel === "phone_call") {
           phoneCallSessions.add(session.sessionId);
+          const bridge = options.phoneLineControl ?? service?.phoneLineControl;
+          const resolvedPhoneLineDeviceId =
+            session.phoneLineDeviceId ?? bridge?.fullLineDeviceId() ?? undefined;
           mergePhoneCallMeta(session.sessionId, {
             ...(session.callerNumber !== undefined ? { callerNumber: session.callerNumber } : {}),
             ...(session.callDirection ? { callDirection: session.callDirection } : {}),
             ...(session.outboundBrief ? { outboundBrief: session.outboundBrief } : {}),
+            ...(resolvedPhoneLineDeviceId ? { phoneLineDeviceId: resolvedPhoneLineDeviceId } : {}),
           });
+          if (resolvedPhoneLineDeviceId) {
+            bridge?.bindSessionDevice(session.sessionId, resolvedPhoneLineDeviceId);
+          }
         } else if (session.sessionChannel === "standard") {
           const connection = openAiConnections.get(session.sessionId);
           phoneCallSessions.delete(session.sessionId);
           activePhoneCalls.delete(session.sessionId);
+          (options.phoneLineControl ?? service?.phoneLineControl)?.unbindSessionDevice(
+            session.sessionId,
+          );
           if (connection?.state === "ready" && connection.sessionChannel === "phone_call") {
             // Explicit standard resume disables live phone-call controls (`send_dtmf`),
             // while keeping any active `PhoneTrustGate` sandbox latched until the call closes.
