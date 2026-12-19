@@ -1512,6 +1512,251 @@ describe("Autonomous guardrails: business hours, retry cap, alternate venues + s
   });
 });
 
+describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and duplicate-session races", () => {
+  test("reconstructing over the same SQLite store reconciles a failed callback closure and owner notification exactly once via scheduled work", async () => {
+    const dbDir = makeTempDir("overseer-337-recover-db-");
+    const dbPath = join(dbDir, "ledger.sqlite");
+    const vault = await createIsolatedVault("# Now\n\n## Waiting\n- Manual keep\n");
+    const ownerDeliveries: OwnerChatDeliveryInput[] = [];
+    let failNowClosure = true;
+    let failOwnerDelivery = true;
+    let closureCalls = 0;
+    const realResolveFollowup = vault.writer.resolveFollowup.bind(vault.writer);
+    vault.writer.resolveFollowup = async (input, isCurrent) => {
+      if (failNowClosure) return { ok: false, reason: "Simulated Now.md outage" };
+      closureCalls += 1;
+      return realResolveFollowup(input, isCurrent);
+    };
+    const deliverOwnerChat = async (input: OwnerChatDeliveryInput) => {
+      if (failOwnerDelivery) throw new Error("Simulated owner chat outage");
+      ownerDeliveries.push(input);
+      return deliveredChat({ sessionId: input.sessionId ?? "owner-session-1" });
+    };
+
+    const errandId = "errand_337_recover";
+    const phoneSessionId = "phone-337-recover-1";
+    const ledger1 = new Ledger(dbPath);
+    ledger1.phoneErrands.createErrand({
+      errandId,
+      originatingSessionId: "owner-1",
+      venueName: "Taller Ciclos Norte",
+      normalizedPhone: REPAIR_SHOP_NUMBER,
+      goal: "Bike brake repair quote ticket BK-4821",
+      state: "awaiting_venue_callback",
+      nowFollowupId: errandId,
+      createdAt: "2026-12-19T09:00:00.000Z",
+    });
+    await vault.writer.upsertFollowup({
+      section: "Waiting",
+      entry: "Taller Ciclos Norte · awaiting brake quote",
+      caller: "Taller Ciclos Norte",
+      phoneNumber: REPAIR_SHOP_NUMBER,
+      trackingId: errandId,
+    });
+
+    const orch1 = new OutboundErrandOrchestrator({
+      store: ledger1.phoneErrands,
+      getPhoneLineSettings: () => makeSettings(),
+      phoneLineControl: new FakePhoneLineControl(),
+      nowFollowup: () => vault.writer,
+      deliverOwnerChat,
+      schedulerIntervalMs: 0,
+      onError: () => {},
+      now: () => new Date("2026-12-19T11:00:00.000Z"),
+    });
+    const callback = await orch1.handleInboundCallEnded({
+      phoneSessionId,
+      callerNumber: REPAIR_SHOP_NUMBER,
+      events: [
+        makeTurnEvent(
+          "UserTurnFinal",
+          "Hola, de Taller Ciclos Norte sobre los frenos de la bicicleta: 52,50 € confirmado hoy a las 18:00.",
+        ),
+      ],
+    });
+    expect(callback?.errandId).toBe(errandId);
+    expect(callback?.outcome.classification).toBe("confirmed");
+    expect(callback?.nowFollowupClosed).toBe(false);
+    expect(callback?.ownerChatPosted).toBe(false);
+    expect(ownerDeliveries).toHaveLength(0);
+    expect(ledger1.phoneErrands.getAttemptByPhoneSession(phoneSessionId)?.wrapupCompleted).toBe(
+      false,
+    );
+
+    orch1.close();
+    ledger1.close();
+    failNowClosure = false;
+    failOwnerDelivery = false;
+
+    const ledger2 = new Ledger(dbPath);
+    cleanups.push(() => ledger2.close());
+    const orch2 = new OutboundErrandOrchestrator({
+      store: ledger2.phoneErrands,
+      getPhoneLineSettings: () => makeSettings(),
+      phoneLineControl: new FakePhoneLineControl(),
+      nowFollowup: () => vault.writer,
+      deliverOwnerChat,
+      schedulerIntervalMs: 0,
+      onError: () => {},
+      now: () => new Date("2026-12-19T11:05:00.000Z"),
+    });
+    cleanups.push(() => orch2.close());
+
+    await orch2.processScheduledWork(new Date("2026-12-19T11:05:00.000Z"));
+    expect({
+      closureCalls,
+      ownerDeliveries: ownerDeliveries.length,
+      wrapupCompleted:
+        ledger2.phoneErrands.getAttemptByPhoneSession(phoneSessionId)?.wrapupCompleted,
+    }).toEqual({
+      closureCalls: 1,
+      ownerDeliveries: 1,
+      wrapupCompleted: true,
+    });
+
+    await orch2.processScheduledWork(new Date("2026-12-19T11:10:00.000Z"));
+    await orch2.processScheduledWork(new Date("2026-12-19T11:15:00.000Z"));
+    expect(closureCalls).toBe(1);
+    expect(ownerDeliveries).toHaveLength(1);
+    expect(ownerDeliveries[0]?.text).toContain("Callback update — Taller Ciclos Norte (Confirmed)");
+    const nowAfterRecovery = vault.readNow();
+    expect(nowAfterRecovery).toContain("- [x]");
+    expect(
+      summarizeNowFollowups(nowAfterRecovery).some((line) => line.includes("Taller Ciclos Norte")),
+    ).toBe(false);
+    expect(ledger2.phoneErrands.getAttemptByPhoneSession(phoneSessionId)?.wrapupCompleted).toBe(
+      true,
+    );
+  });
+
+  test("concurrent valid inbound callback and due deadline watchdog never dials a check-back when callback starts first", async () => {
+    const control = new FakePhoneLineControl();
+    const now = new Date("2026-12-19T14:00:00.000Z");
+    let firstScrub = true;
+    const orch = new OutboundErrandOrchestrator({
+      getPhoneLineSettings: () => makeSettings(),
+      phoneLineControl: control,
+      schedulerIntervalMs: 0,
+      asyncScrubber: async (text) => {
+        if (firstScrub) {
+          firstScrub = false;
+          await Bun.sleep(20);
+        }
+        return text;
+      },
+      deliverOwnerChat: async (input) =>
+        deliveredChat({ sessionId: input.sessionId ?? "owner-session-1" }),
+      now: () => now,
+    });
+    cleanups.push(() => orch.close());
+
+    const errandId = "errand_337_watchdog";
+    orch.store.createErrand({
+      errandId,
+      originatingSessionId: "owner-1",
+      venueName: "Taller Ciclos Norte",
+      normalizedPhone: REPAIR_SHOP_NUMBER,
+      goal: "Bike brake repair quote",
+      state: "awaiting_venue_callback",
+      callbackExpectedUntil: "2026-12-19T12:00:00.000Z",
+      retryCount: 0,
+      policy: { maxRetryAttempts: 2 },
+      createdAt: "2026-12-19T10:00:00.000Z",
+    });
+    const events = [
+      makeTurnEvent(
+        "UserTurnFinal",
+        "Hola, de Taller Ciclos Norte sobre los frenos de la bicicleta: 52,50 € confirmado hoy a las 18:00.",
+      ),
+    ];
+
+    const callbackPromise = orch.handleInboundCallEnded({
+      phoneSessionId: "phone-337-race-callback",
+      callerNumber: REPAIR_SHOP_NUMBER,
+      events,
+    });
+    const watchdogPromise = orch.processScheduledWork(now);
+    const [callback, tick] = await Promise.all([callbackPromise, watchdogPromise]);
+
+    expect(callback?.errandId).toBe(errandId);
+    expect(callback?.outcome.classification).toBe("confirmed");
+    expect(control.placeCalls).toEqual([]);
+    expect(tick.retriedErrandIds).toEqual([]);
+    expect(orch.getErrand(errandId)?.state).toBe("confirmed");
+  });
+
+  test("two corroborated inbound callback sessions completing the same errand concurrently close Now.md and notify the owner exactly once", async () => {
+    const vault = await createIsolatedVault("# Now\n\n## Waiting\n- Manual keep\n");
+    const chats: OwnerChatDeliveryInput[] = [];
+    let closureCalls = 0;
+    const realResolveFollowup = vault.writer.resolveFollowup.bind(vault.writer);
+    vault.writer.resolveFollowup = async (input, isCurrent) => {
+      closureCalls += 1;
+      return realResolveFollowup(input, isCurrent);
+    };
+    const orch = new OutboundErrandOrchestrator({
+      getPhoneLineSettings: () => makeSettings(),
+      phoneLineControl: new FakePhoneLineControl(),
+      nowFollowup: () => vault.writer,
+      deliverOwnerChat: async (input) => {
+        chats.push(input);
+        return deliveredChat({ sessionId: input.sessionId ?? "owner-session-1" });
+      },
+      schedulerIntervalMs: 0,
+      now: () => new Date("2026-12-19T11:00:00.000Z"),
+    });
+    cleanups.push(() => orch.close());
+
+    const errandId = "errand_337_duplicate_sessions";
+    orch.store.createErrand({
+      errandId,
+      originatingSessionId: "owner-1",
+      venueName: "Taller Ciclos Norte",
+      normalizedPhone: REPAIR_SHOP_NUMBER,
+      goal: "Bike brake repair quote",
+      state: "awaiting_venue_callback",
+      nowFollowupId: errandId,
+      createdAt: "2026-12-19T09:00:00.000Z",
+    });
+    await vault.writer.upsertFollowup({
+      section: "Waiting",
+      entry: "Taller Ciclos Norte · awaiting brake quote",
+      caller: "Taller Ciclos Norte",
+      phoneNumber: REPAIR_SHOP_NUMBER,
+      trackingId: errandId,
+    });
+    const events = [
+      makeTurnEvent(
+        "UserTurnFinal",
+        "Hola, de Taller Ciclos Norte sobre los frenos de la bicicleta: 52,50 € confirmado hoy a las 18:00.",
+      ),
+    ];
+
+    await Promise.all([
+      orch.handleInboundCallEnded({
+        phoneSessionId: "phone-337-dup-a",
+        callerNumber: REPAIR_SHOP_NUMBER,
+        events,
+      }),
+      orch.handleInboundCallEnded({
+        phoneSessionId: "phone-337-dup-b",
+        callerNumber: REPAIR_SHOP_NUMBER,
+        events,
+      }),
+    ]);
+
+    expect(orch.getErrand(errandId)?.state).toBe("confirmed");
+    expect({
+      closureCalls,
+      ownerNotifications: chats.length,
+    }).toEqual({
+      closureCalls: 1,
+      ownerNotifications: 1,
+    });
+    expect(vault.readNow()).toContain("- [x]");
+  });
+});
+
 describe("Round 1 Review, Security & Crash-Reconciliation Regressions (S1-S18 + Bugbot #1-#4)", () => {
   test("S6 + Bugbot #3 + S11: strict callback corroboration rejects spoofed caller ID, shop name alone, weak 3-char refs, awaiting_owner_input, and strips all private terms from tool output", async () => {
     const chats: OwnerChatDeliveryInput[] = [];
