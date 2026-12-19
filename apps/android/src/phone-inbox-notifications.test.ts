@@ -35,11 +35,9 @@ test("Android notification bridge syncs authorized snapshots and clears in memor
   expect(main).toContain("phoneInboxHost.openNotificationTarget(target)");
   expect(main).toContain('addListener("phoneInboxAction"');
   expect(main).toContain(
-    'phoneInboxHost?.deactivate("Control suspended.", { clearNotifications: false })',
+    'deactivatePhoneInbox("Control suspended.", { clearNotifications: false })',
   );
-  expect(main).toContain(
-    'phoneInboxHost?.deactivate("Device resumed.", { clearNotifications: false })',
-  );
+  expect(main).toContain('deactivatePhoneInbox("Device resumed.", { clearNotifications: false })');
 });
 
 test("ACTION_PHONE_INBOX is consumed once from a resumed activity without direct actions", async () => {

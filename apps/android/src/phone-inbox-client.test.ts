@@ -434,12 +434,22 @@ describe("Android private phone inbox wiring", () => {
     expect(main).toContain('role === "outbound_companion"');
     expect(main).toContain('thread.identity.owner !== "android"');
     expect(main).toContain("if (isIPad || !enrolled || suspended || !thread.ready");
-    expect(main).toContain('phoneInboxHost?.deactivate("Control disconnected.")');
-    expect(main).toContain('phoneInboxHost?.deactivate("Control session changed.")');
-    expect(main).toContain('phoneInboxHost?.deactivate("Phone inbox authorization lost.")');
+    expect(main).toContain('deactivatePhoneInbox("Control disconnected.")');
+    expect(main).toContain('deactivatePhoneInbox("Phone inbox authorization lost.")');
     expect(main).toContain(
-      'phoneInboxHost?.deactivate("Control suspended.", { clearNotifications: false })',
+      'deactivatePhoneInbox("Control suspended.", { clearNotifications: false })',
     );
+    expect(main).toContain("capturePhoneInboxBackgroundSession({");
+    const sessionBranch = main.slice(
+      main.indexOf('if (message.type === "session")'),
+      main.indexOf('if (message.type === "action.approval")'),
+    );
+    expect(sessionBranch).toContain(
+      "const preserveBackgroundResume = isVerifiedPhoneInboxBackgroundResume({",
+    );
+    expect(sessionBranch).toContain("phoneInboxBackgroundSession = undefined;");
+    expect(sessionBranch).toContain('deactivatePhoneInbox("Control session changed.", {');
+    expect(sessionBranch).toContain("clearNotifications: !preserveBackgroundResume,");
     const setup = main.slice(
       main.indexOf("let phoneInboxHost"),
       main.indexOf("function renderConnectionBadge"),

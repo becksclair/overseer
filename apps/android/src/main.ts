@@ -166,7 +166,11 @@ import { createAndroidVoiceOrb } from "./voice-orb.ts";
 import { createAndroidPhoneCallLiveClient } from "./phone-call-live-client.ts";
 import { createAndroidPhoneInboxClient } from "./phone-inbox-client.ts";
 import {
+  capturePhoneInboxBackgroundSession,
   createAndroidPhoneInboxHost,
+  isVerifiedPhoneInboxBackgroundResume,
+  type AndroidPhoneInboxBackgroundSession,
+  type AndroidPhoneInboxDeactivateOptions,
   type AndroidPhoneInboxHost,
   type AndroidPhoneInboxNotificationTarget,
 } from "./phone-inbox-host.ts";
@@ -533,6 +537,11 @@ unlockPhoneButton.addEventListener("click", () => {
     void approve().catch(showError);
 });
 let phoneInboxHost: AndroidPhoneInboxHost | undefined;
+let phoneInboxBackgroundSession: AndroidPhoneInboxBackgroundSession | undefined;
+function deactivatePhoneInbox(reason?: string, options?: AndroidPhoneInboxDeactivateOptions): void {
+  phoneInboxHost?.deactivate(reason, options);
+  if (options?.clearNotifications !== false) phoneInboxBackgroundSession = undefined;
+}
 const phoneInboxClient = createAndroidPhoneInboxClient({
   onUnlockOffer: (approve) => {
     approvePhoneCall = approve;
@@ -543,7 +552,7 @@ const phoneInboxClient = createAndroidPhoneInboxClient({
     return { sent };
   },
   onRejected: () => {
-    phoneInboxHost?.deactivate("Phone inbox authorization lost.");
+    deactivatePhoneInbox("Phone inbox authorization lost.");
   },
 });
 async function phoneInboxEligible(): Promise<boolean> {
@@ -1448,7 +1457,7 @@ const planChecklist = mountPlanChecklistPanel(planChecklistHost, {
 });
 
 function clearChat(keepComposer = false) {
-  phoneInboxHost?.deactivate("Conversation changed.");
+  deactivatePhoneInbox("Conversation changed.");
   if (!keepComposer) composerAttachments.reset();
   if (!keepComposer && selectedFiles.size) {
     selectedFiles.clear();
@@ -2199,6 +2208,14 @@ async function onControlMessage(raw: string) {
     if (acceptanceStartupEvents.length < 64) acceptanceStartupEvents.push("session");
     const next = owningClientSessionSchema.parse(message);
     if (!thread.acceptSession(next)) return;
+    const preserveBackgroundResume = isVerifiedPhoneInboxBackgroundResume({
+      background: phoneInboxBackgroundSession,
+      next,
+      enrolled,
+      isIPad,
+      androidDeviceId,
+    });
+    phoneInboxBackgroundSession = undefined;
     setActiveAssistantName(next.persona.displayName, next.persona.id);
     planChecklist.setSession(next.sessionId, null, String(next.connectionEpoch));
     openAiMedia?.resumeControl(next);
@@ -2219,7 +2236,9 @@ async function onControlMessage(raw: string) {
     clearVoiceNative();
     clearWorkStatus();
     void readWorkStatus().catch(showError);
-    phoneInboxHost?.deactivate("Control session changed.");
+    deactivatePhoneInbox("Control session changed.", {
+      clearNotifications: !preserveBackgroundResume,
+    });
     if (thread.ready) void phoneInboxHost?.sync().then(consumePendingPhoneInboxAction);
     void phoneCallPanel.refresh();
     void flushGeminiControl();
@@ -2231,7 +2250,7 @@ async function onControlMessage(raw: string) {
           pendingGeminiSessionIdentity.connectionEpoch === next.connectionEpoch
         ) {
           thread.disconnect(error instanceof Error ? error.message : "Context read failed");
-          phoneInboxHost?.deactivate("Control disconnected.");
+          deactivatePhoneInbox("Control disconnected.");
         }
       });
     }
@@ -2342,7 +2361,7 @@ async function onControlMessage(raw: string) {
     // An error before the session frame is the daemon refusing the start or resume itself.
     if (thread.opening) {
       thread.disconnect(failure.message);
-      phoneInboxHost?.deactivate("Control disconnected.");
+      deactivatePhoneInbox("Control disconnected.");
     }
     const error = message.error as { message?: string } | undefined;
     const errorMessage = error?.message ?? "Request failed";
@@ -3319,7 +3338,7 @@ async function openThread(item?: AndroidThread) {
   } catch (error) {
     if (!thread.ready) {
       thread.forget();
-      phoneInboxHost?.deactivate("Control disconnected.");
+      deactivatePhoneInbox("Control disconnected.");
       await Native.disconnectControl();
       setSessionConnection("Disconnected");
     }
@@ -3424,7 +3443,7 @@ async function startVoice(options?: { assistant?: boolean; captureId?: string })
     if (options?.captureId) screenShare.clearId(options.captureId);
     if (!target && !thread.ready && voiceCall.phase === "idle") {
       thread.forget();
-      phoneInboxHost?.deactivate("Control disconnected.");
+      deactivatePhoneInbox("Control disconnected.");
     } else await reconnectThread().catch(showError);
     throw error;
   }
@@ -3568,7 +3587,7 @@ async function releaseVoice(
     const { closed } = await Native.disconnectControl({ afterVoice: true });
     if (closed) {
       thread.disconnect();
-      phoneInboxHost?.deactivate("Control disconnected.", {
+      deactivatePhoneInbox("Control disconnected.", {
         clearNotifications: !nativeBackgroundFence,
       });
     }
@@ -4095,7 +4114,7 @@ async function loadSettings() {
     put: async (body) => {
       const settings = await Native.putPhoneLineSettings(body);
       latestPhoneLineSettings = settings;
-      phoneInboxHost?.deactivate("Phone line settings changed.");
+      deactivatePhoneInbox("Phone line settings changed.");
       void phoneInboxHost?.sync().then(consumePendingPhoneInboxAction);
       void phoneLineController?.syncSettings(settings).catch(() => undefined);
       return settings;
@@ -4111,7 +4130,7 @@ async function loadSettings() {
       const status = phoneLineController
         ? await phoneLineController.configureCompanionMode(enabled)
         : null;
-      phoneInboxHost?.deactivate("Phone line role changed.");
+      deactivatePhoneInbox("Phone line role changed.");
       void phoneInboxHost?.sync().then(consumePendingPhoneInboxAction);
       return status;
     },
@@ -4331,7 +4350,7 @@ async function displayApp(status: EnrollmentStatus) {
   enrollment.hidden = status.enrolled;
   $("#app-chrome-root").hidden = !status.enrolled;
   if (!status.enrolled) delete document.documentElement.dataset.panel;
-  if (!status.enrolled || isIPad) phoneInboxHost?.deactivate("Phone inbox unavailable.");
+  if (!status.enrolled || isIPad) deactivatePhoneInbox("Phone inbox unavailable.");
   voice.hidden = !status.enrolled;
   sessionsPanel.hidden = !status.enrolled;
   conversationPanel.hidden = !status.enrolled;
@@ -4636,7 +4655,7 @@ revokeButton.addEventListener("click", () => {
     return;
   }
   if (!confirm("Revoke this device? A new one-time QR will be required.")) return;
-  phoneInboxHost?.deactivate("This phone was revoked.");
+  deactivatePhoneInbox("This phone was revoked.");
   void (
     voiceCall.phase === "active" || voiceCall.phase === "connecting"
       ? stopVoice()
@@ -4725,7 +4744,7 @@ void Native.addListener("controlStatus", (event) => {
   analysisModeControl.rejectPending("Control disconnected before analysis mode updated");
   btwClient.rejectPending("Control disconnected before side question answered");
   phoneCallLiveClient.rejectPending("Control disconnected before phone-line request completed");
-  phoneInboxHost?.deactivate("Control disconnected.");
+  deactivatePhoneInbox("Control disconnected.");
   phoneCallPanel.setSnapshot(null);
   btwDrawer.dismiss();
   analysisCompanion.clear({ resetConnection: true });
@@ -4759,7 +4778,13 @@ void Native.addListener("phoneInboxAction", () => {
 void Native.addListener("foregroundLost", () => {
   actionApprovalCard.show(null);
   draftCard.show(null);
-  phoneInboxHost?.deactivate("Control suspended.", { clearNotifications: false });
+  phoneInboxBackgroundSession = capturePhoneInboxBackgroundSession({
+    identity: thread.identity,
+    enrolled,
+    isIPad,
+    androidDeviceId,
+  });
+  deactivatePhoneInbox("Control suspended.", { clearNotifications: false });
   screenShare.clear();
   void liveCamera.onForegroundLost();
   foregroundEpoch.abort();
@@ -4782,7 +4807,7 @@ void Native.addListener("foregroundReady", (event) => {
   const signal = foregroundEpoch.signal;
   suspended = false;
   reminderStrip.refresh();
-  phoneInboxHost?.deactivate("Device resumed.", { clearNotifications: false });
+  deactivatePhoneInbox("Device resumed.", { clearNotifications: false });
   if (enrolled && !isIPad && thread.ready)
     void phoneInboxHost?.sync().then(consumePendingPhoneInboxAction);
   if (enrolled) document.dispatchEvent(new CustomEvent("overseer-plugins-changed"));

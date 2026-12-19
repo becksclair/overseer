@@ -1,5 +1,5 @@
 import type { PhoneInboxApi, PhoneInboxController } from "@overseer/ui";
-import type { PhoneInboxSnapshot } from "@overseer/protocol";
+import type { OwningClientSession, PhoneInboxSnapshot } from "@overseer/protocol";
 import type { AndroidPhoneInboxClient } from "./phone-inbox-client.ts";
 
 export type AndroidPhoneInboxNotificationTarget = {
@@ -28,6 +28,50 @@ export type AndroidPhoneInboxDeactivateOptions = {
   /** Background suspension clears private DOM content but keeps posted notifications. */
   clearNotifications?: boolean;
 };
+
+export type AndroidPhoneInboxBackgroundSession = {
+  deviceId: string;
+  sessionId: string;
+  provider: OwningClientSession["provider"];
+  recipientId: string;
+};
+
+export function capturePhoneInboxBackgroundSession(options: {
+  identity?: OwningClientSession;
+  enrolled: boolean;
+  isIPad: boolean;
+  androidDeviceId?: string;
+}): AndroidPhoneInboxBackgroundSession | undefined {
+  const { identity, enrolled, isIPad, androidDeviceId } = options;
+  if (!enrolled || isIPad || !identity || !androidDeviceId) return undefined;
+  if (identity.owner !== "android" || identity.recipientId !== `android:${androidDeviceId}`)
+    return undefined;
+  return {
+    deviceId: androidDeviceId,
+    sessionId: identity.sessionId,
+    provider: identity.provider,
+    recipientId: identity.recipientId,
+  };
+}
+
+export function isVerifiedPhoneInboxBackgroundResume(options: {
+  background?: AndroidPhoneInboxBackgroundSession;
+  next: OwningClientSession;
+  enrolled: boolean;
+  isIPad: boolean;
+  androidDeviceId?: string;
+}): boolean {
+  const { background, next, enrolled, isIPad, androidDeviceId } = options;
+  if (!background || !enrolled || isIPad || !androidDeviceId) return false;
+  if (androidDeviceId !== background.deviceId) return false;
+  return (
+    next.owner === "android" &&
+    next.sessionId === background.sessionId &&
+    next.provider === background.provider &&
+    next.recipientId === background.recipientId &&
+    next.recipientId === `android:${androidDeviceId}`
+  );
+}
 
 export type AndroidPhoneInboxHost = {
   /** Re-check eligibility, then mount/refresh or tear down and clear cached content. */

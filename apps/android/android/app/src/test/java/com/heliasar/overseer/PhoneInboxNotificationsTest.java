@@ -168,6 +168,47 @@ public class PhoneInboxNotificationsTest {
     }
 
     @Test
+    public void linkedDecisionItemsNeverDuplicateOrOutliveTheAuthoritativeCard() throws Exception {
+        JSONArray pendingItems = new JSONArray()
+            .put(item("linked-pending", "high", "unread", FUTURE, kinds("yes", "no"))
+                .put("decisionCardId", "card-1"))
+            .put(item("unlinked-pending", "high", "unread", FUTURE, kinds("yes")));
+        JSONArray pendingDecisions = new JSONArray()
+            .put(card("card-1", 2, "pending", "high", FUTURE, kinds("yes", "no")));
+        assertEquals(
+            List.of("item:unlinked-pending", "card:card-1:2"),
+            PhoneInboxNotifications.select(snapshot(pendingItems, pendingDecisions), NOW)
+                .stream().map(candidate -> candidate.key).toList()
+        );
+
+        JSONArray answeredItems = new JSONArray()
+            .put(item("linked-answered", "critical", "unread", FUTURE, kinds("yes", "no"))
+                .put("decisionCardId", "card-1"))
+            .put(item("unlinked-answered", "critical", "unread", FUTURE, kinds("yes")));
+        JSONArray answeredDecisions = new JSONArray()
+            .put(card("card-1", 3, "answered", "high", FUTURE, kinds("yes")));
+        assertEquals(
+            List.of("item:unlinked-answered"),
+            PhoneInboxNotifications.select(snapshot(answeredItems, answeredDecisions), NOW)
+                .stream().map(candidate -> candidate.key).toList()
+        );
+
+        JSONArray staleItems = new JSONArray()
+            .put(item("linked-expired", "high", "unread", FUTURE, kinds("yes"))
+                .put("decisionCardId", "card-two"))
+            .put(item("linked-orphan", "high", "unread", FUTURE, kinds("yes"))
+                .put("decisionCardId", "card-missing"))
+            .put(item("unlinked-stale", "high", "unread", FUTURE, kinds("yes")));
+        JSONArray expiredDecisions = new JSONArray()
+            .put(card("card-two", 1, "expired", "high", FUTURE, kinds("yes")));
+        assertEquals(
+            List.of("item:unlinked-stale"),
+            PhoneInboxNotifications.select(snapshot(staleItems, expiredDecisions), NOW)
+                .stream().map(candidate -> candidate.key).toList()
+        );
+    }
+
+    @Test
     public void extractsOnlyGenericYesNoOtherActionsAndNeverRetainsPrivateCopy() throws Exception {
         JSONArray itemActions = kinds("other", "open", "yes", "callback", "yes", "cancel", "no");
         JSONArray cardOptions = kinds("other", "no", "yes", "no");

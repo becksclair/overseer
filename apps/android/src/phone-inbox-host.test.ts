@@ -1,12 +1,14 @@
 import { describe, expect, it, mock } from "bun:test";
-import type { PhoneInboxSnapshot } from "@overseer/protocol";
+import type { OwningClientSession, PhoneInboxSnapshot } from "@overseer/protocol";
 import type { PhoneInboxApi, PhoneInboxController } from "@overseer/ui";
 import {
   createAndroidPhoneInboxClient,
   type AndroidPhoneInboxClient,
 } from "./phone-inbox-client.ts";
 import {
+  capturePhoneInboxBackgroundSession,
   createAndroidPhoneInboxHost,
+  isVerifiedPhoneInboxBackgroundResume,
   normalizePhoneInboxNotificationTarget,
   phoneInboxNotificationTargetMatches,
 } from "./phone-inbox-host.ts";
@@ -131,6 +133,107 @@ function makeMount(options: { callGet?: boolean } = {}) {
   });
   return { mount, mounts };
 }
+
+function ownerSession(overrides: Partial<OwningClientSession> = {}): OwningClientSession {
+  const provider = overrides.provider ?? "openai";
+  return {
+    type: "session",
+    owner: "android",
+    recipientId: "android:device-1",
+    sessionId: "session-1",
+    connectionEpoch: 1,
+    provider,
+    threadGeneration: 1,
+    contextEpoch: 1,
+    persona: { id: "sky", displayName: "Sky", revision: 1 },
+    livePersona:
+      provider === "openai"
+        ? { provider, voice: "alloy" }
+        : { provider, voice: "Kore", systemInstruction: "Test", promptHash: "a".repeat(64) },
+    ...overrides,
+  };
+}
+
+describe("Android phone inbox background resume verification", () => {
+  it("preserves notification actions only for the same enrolled device, session, and provider", () => {
+    const session = ownerSession();
+    const background = capturePhoneInboxBackgroundSession({
+      identity: session,
+      enrolled: true,
+      isIPad: false,
+      androidDeviceId: "device-1",
+    });
+    expect(background).toEqual({
+      deviceId: "device-1",
+      sessionId: "session-1",
+      provider: "openai",
+      recipientId: "android:device-1",
+    });
+    const verified = (
+      next: OwningClientSession = session,
+      options: { enrolled?: boolean; isIPad?: boolean; androidDeviceId?: string } = {},
+    ) =>
+      isVerifiedPhoneInboxBackgroundResume({
+        background,
+        next,
+        enrolled: options.enrolled ?? true,
+        isIPad: options.isIPad ?? false,
+        androidDeviceId: options.androidDeviceId ?? "device-1",
+      });
+
+    expect(verified()).toBe(true);
+    expect(verified(ownerSession({ connectionEpoch: 2 }))).toBe(true);
+    expect(verified(ownerSession({ sessionId: "session-2" }))).toBe(false);
+    expect(verified(ownerSession({ provider: "gemini" }))).toBe(false);
+    expect(verified(ownerSession({ recipientId: "android:device-2" }))).toBe(false);
+    expect(verified(ownerSession({ owner: "desktop" }))).toBe(false);
+    expect(verified(session, { androidDeviceId: "device-2" })).toBe(false);
+    expect(verified(session, { enrolled: false })).toBe(false);
+    expect(verified(session, { isIPad: true })).toBe(false);
+    expect(
+      isVerifiedPhoneInboxBackgroundResume({
+        background: undefined,
+        next: session,
+        enrolled: true,
+        isIPad: false,
+        androidDeviceId: "device-1",
+      }),
+    ).toBe(false);
+
+    expect(
+      capturePhoneInboxBackgroundSession({
+        identity: undefined,
+        enrolled: true,
+        isIPad: false,
+        androidDeviceId: "device-1",
+      }),
+    ).toBeUndefined();
+    expect(
+      capturePhoneInboxBackgroundSession({
+        identity: session,
+        enrolled: false,
+        isIPad: false,
+        androidDeviceId: "device-1",
+      }),
+    ).toBeUndefined();
+    expect(
+      capturePhoneInboxBackgroundSession({
+        identity: session,
+        enrolled: true,
+        isIPad: true,
+        androidDeviceId: "device-1",
+      }),
+    ).toBeUndefined();
+    expect(
+      capturePhoneInboxBackgroundSession({
+        identity: ownerSession({ recipientId: "android:device-2" }),
+        enrolled: true,
+        isIPad: false,
+        androidDeviceId: "device-1",
+      }),
+    ).toBeUndefined();
+  });
+});
 
 describe("createAndroidPhoneInboxHost", () => {
   it("stays hidden until a snapshot is authorized, refreshes on readiness/open, and never auto-opens", async () => {
