@@ -63,6 +63,7 @@ import {
 import { installCloseToTray, showDesktopWindow } from "./desktop-window-lifecycle.ts";
 import { ownedControlTokenPath, startOwnedDaemon, type OwnedDaemon } from "./owned-daemon.ts";
 import { installMacReleaseUpdater } from "./mac-release-updater.ts";
+import { installLinuxReleaseUpdater } from "./linux-release-updater.ts";
 import { resolveMicrophoneAccess } from "./microphone-access.ts";
 import { resolveCameraAccess } from "./camera-access.ts";
 import {
@@ -808,6 +809,7 @@ function createWindow() {
   if (packagedDesktop) app.on("second-instance", () => showDesktopWindow(window));
   const allowClose = installCloseToTray(app, window);
   installMacReleaseUpdater(window, allowClose, stopDaemon);
+  installLinuxReleaseUpdater(window, allowClose, stopDaemon, { app, ipcMain });
   window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   session.defaultSession.setPermissionCheckHandler((webContents, permission, requestingOrigin) =>
     permitsDesktopMedia(ownerWebContentsId, webContents?.id, permission, requestingOrigin),

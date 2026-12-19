@@ -20,6 +20,10 @@ const RULES = {
 const OPTIONAL_RULES = {
   OVERSEER_ARCORE_API_KEY: /^[A-Za-z0-9_-]{16,128}$/,
   OVERSEER_ARCORE_IOS_API_KEY: /^[A-Za-z0-9_-]{16,128}$/,
+  OVERSEER_LINUX_BUILD_SSH_HOST: /^[A-Za-z0-9][A-Za-z0-9._-]*$/,
+  OVERSEER_LINUX_BUILD_REPO:
+    /^(?:~\/[A-Za-z0-9_][A-Za-z0-9._-]*|\/[A-Za-z0-9_][A-Za-z0-9._-]*)(?:\/[A-Za-z0-9_][A-Za-z0-9._-]*)*$/,
+  OVERSEER_LINUX_ARCH: /^(?:x64|arm64)$/,
 } as const;
 
 export type ReleaseKey = keyof typeof RULES;

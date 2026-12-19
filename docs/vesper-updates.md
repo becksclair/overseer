@@ -1,6 +1,6 @@
 # Publishing Overseer to Vesper
 
-The release Mac signs both clients. Vesper serves the Mac ZIP, Android APK and update feeds under its tailnet HTTPS path `/overseer/updates/`. The publisher's SSH account on Vesper needs write access to the release root. The static server needs read access to that directory and its `stable` symlink. Vesper needs rsync and Python 3.11 or newer.
+The release Mac signs the Mac and Android clients, and can build the Linux desktop tarball on a configured Linux host (such as Asgard) from the same tagged commit. Vesper serves the Mac ZIP, Android APK, Linux tarball, and update feeds under its tailnet HTTPS path `/overseer/updates/`. The publisher's SSH account on Vesper needs write access to the release root. The static server needs read access to that directory and its `stable` symlink. Vesper needs rsync and Python 3.11 or newer.
 
 ## Configure the release Mac
 
@@ -17,8 +17,11 @@ OVERSEER_UPDATES_REMOTE_ROOT=/srv/<path>/overseer-updates
 - `OVERSEER_UPDATES_REMOTE_ROOT` is the absolute release directory on Vesper.
 - `OVERSEER_ARCORE_API_KEY` (optional) is an Android-restricted ARCore Geospatial API key embedded into the Android APK (`com.google.android.ar.API_KEY`) to enable outdoor sub-meter VPS bursts; omitting it leaves Android on fused GPS+IMU fallback.
 - `OVERSEER_ARCORE_IOS_API_KEY` (optional) is an iOS bundle-ID-restricted ARCore Geospatial API key embedded into the iPad app (`OverseerARCoreAPIKey` via `scripts/ipad.sh`) to enable outdoor sub-meter VPS bursts; omitting it leaves iPadOS on CoreLocation+CoreMotion fallback.
+- `OVERSEER_LINUX_BUILD_SSH_HOST` (optional) is the SSH alias of the Linux x64 builder host (for example `asgard`). When set, `bun run release:publish vX.Y.Z` builds `Overseer-X.Y.Z-linux-x64.tar.gz` in a clean detached git worktree at the tagged commit on that host, pulls the verified archive back, and publishes `linux-x64.json` alongside macOS and Android in the same atomic Vesper release.
+- `OVERSEER_LINUX_BUILD_REPO` (optional, default `~/projects/overseer`) is the repository path on the Linux builder host.
+- `OVERSEER_LINUX_ARCH` (optional, default `x64`) is the Linux architecture (`x64` or `arm64`) expected on the Linux builder host.
 
-A non-empty environment variable with the same name overrides the file. The publisher fails before it does any work if a value is missing. A publishable Mac build (`bun run release:mac --publishable`) and an Android release build fail without `OVERSEER_UPDATES_ORIGIN`, so a release never ships without its update channel. Builds that are not releases leave the updater off.
+A non-empty environment variable with the same name overrides the file. The publisher fails before it does any work if a value is missing. A publishable Mac build (`bun run release:mac --publishable`), a publishable Linux build (`bun run release:linux --publishable`), and an Android release build fail without `OVERSEER_UPDATES_ORIGIN`, so a release never ships without its update channel. Builds that are not releases leave the updater off.
 
 ## Choose the version
 
@@ -32,7 +35,7 @@ Read the `tag` in Vesper’s stable release record at `https://<vesper-host>/ove
 
 ## Publish a version
 
-1. Set `version` in the root `package.json` to the chosen `X.Y.Z`. Commit that change and tag the exact commit `vX.Y.Z`. The publisher checks that the tag, HEAD and package version agree and that the checkout is clean.
+1. Set `version` in the root `package.json` to the chosen `X.Y.Z`. Commit that change and tag the exact commit `vX.Y.Z`. Push the commit and tag to `origin` when `OVERSEER_LINUX_BUILD_SSH_HOST` is configured so the Linux builder can fetch the exact tagged commit. The publisher checks that the tag, HEAD and package version agree and that the checkout is clean.
 2. On the configured Mac the publisher selects the dedicated `Overseer Personal Release` identity in `~/Library/Application Support/Overseer Release Signing/signing.keychain-db` and the owner-only `~/.config/overseer/releases/android-signing.properties`. Set `OVERSEER_MAC_SIGNING_IDENTITY` or `OVERSEER_ANDROID_SIGNING_PROPERTIES` to override those defaults. Keep both signing keys on the release Mac. Set `ANDROID_HOME` to the Android SDK and make the repository’s pinned mise tools available.
 3. From the repository root on Svartal, run the publisher with that tag. The configured shell supplies the pinned Bun, and the publisher invokes mise for the Android tools.
 
@@ -40,17 +43,17 @@ Read the `tag` in Vesper’s stable release record at `https://<vesper-host>/ove
 bun run release:publish vX.Y.Z
 ```
 
-The command builds both clients. Before any upload it extracts the Mac ZIP and starts the bundled `overseerd` twice, each time with a fresh temporary home. Both runs must start and resume a session with T3 offline and exit cleanly. The second selects the Brain and uses loopback Codex and Hindsight fixtures. The helper must return one labeled memory result to the model and cancel the task before any reply needs judging. It also checks the signed APK's package and version. It uploads into a temporary directory, checks all file digests, registers the immutable release and downloads the artifacts and feeds through the tailnet HTTPS endpoint to verify what clients will receive. Once those checks pass, it switches `stable` atomically. A failed transfer leaves the previous stable release available. Rerun the same command to resume. A registered release with matching source is reused. To ship a correction, publish a higher patch version.
+The command builds macOS and Android locally (and Linux x64 on `OVERSEER_LINUX_BUILD_SSH_HOST` when configured). Before any upload it extracts each desktop archive and starts its bundled `overseerd` twice, each time with a fresh temporary home. Both runs must start and resume a session with T3 offline and exit cleanly. The second selects the Brain and uses loopback Codex and Hindsight fixtures. The helper must return one labeled memory result to the model and cancel the task before any reply needs judging. It also checks the signed APK's package and version. It uploads into a temporary directory, checks all file digests, registers the immutable release and downloads the artifacts and feeds through the tailnet HTTPS endpoint to verify what clients will receive. Once those checks pass, it switches `stable` atomically. A failed transfer leaves the previous stable release available. Rerun the same command to resume. A registered release with matching source is reused. To ship a correction, publish a higher patch version.
 
 ## First installation and verification
 
-Install `dist/releases/vX.Y.Z/mac/Overseer.app` and the signed APK in `dist/releases/vX.Y.Z/channel/` once to bootstrap the release clients. If the artifacts are absent locally, download the Mac ZIP from `releases[0].updateTo.url` in `stable/mac-arm64.json` and the APK from `url` in `stable/android.json`. Extract the app from the ZIP before installing it.
+Install `dist/releases/vX.Y.Z/mac/Overseer.app` and the signed APK in `dist/releases/vX.Y.Z/channel/` once to bootstrap the release clients. On Linux, run `bun run release:linux --publishable --install` (or download `Overseer-X.Y.Z-linux-x64.tar.gz` from `stable/linux-x64.json`, extract `Overseer/` into `~/.local/opt/overseer`, symlink `~/.local/bin/overseer`, and install `com.heliasar.overseer.desktop`). If the artifacts are absent locally, download the Mac ZIP from `releases[0].updateTo.url` in `stable/mac-arm64.json`, the Linux tarball from `url` in `stable/linux-x64.json`, and the APK from `url` in `stable/android.json`. Extract the desktop archive before installing it.
 
-On later publishes, let the installed clients discover the new version over Tailscale. End any active call before accepting installation. Verify both installed versions, existing enrollment and microphone access after relaunch. Installing the second version by hand skips the updater and cannot verify the release channel.
+On later publishes, let the installed clients discover the new version over Tailscale. End any active call before accepting installation. Verify installed versions, existing enrollment, and microphone access after relaunch. Installing the second version by hand skips the updater and cannot verify the release channel.
 
 On Xiaomi phones, Overseer downloads and verifies the signed APK, then offers **Update**. Confirm in Android’s package installer. On other supported phones, Android can apply a self-update without an extra confirmation.
 
-The stable feeds are `stable/mac-arm64.json` on Apple silicon and `stable/android.json` on Android. Each download URL contains its immutable version under `releases/vX.Y.Z/`. Vesper remains a read-only HTTPS origin for clients.
+The stable feeds are `stable/mac-arm64.json` on Apple silicon, `stable/linux-x64.json` on Linux x64, and `stable/android.json` on Android. Each download URL contains its immutable version under `releases/vX.Y.Z/`. Vesper remains a read-only HTTPS origin for clients.
 
 ## iPad Wi-Fi auto-updater (Svartal)
 
