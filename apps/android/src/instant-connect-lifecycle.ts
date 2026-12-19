@@ -62,6 +62,7 @@ export interface MobileWarmAdoptOptions {
     sessionId: string;
     connectionEpoch: number;
     voiceCallId: string;
+    reason?: "media-recovery";
   }) => Promise<unknown>;
 }
 
@@ -192,8 +193,6 @@ export function createMobilePrewarmController(options: MobilePrewarmControllerOp
     const cleanup = () => candidate.close();
     adopt.installPendingCleanup(cleanup);
     activating = { sessionId: adopt.session.sessionId, media: candidate };
-    let remoteActivated = false;
-    let remoteEnded = false;
     let commitBound = false;
     let fallbackReason: string | undefined;
 
@@ -210,21 +209,8 @@ export function createMobilePrewarmController(options: MobilePrewarmControllerOp
       });
 
       if (activated.ok) {
-        remoteActivated = true;
+        adopt.assertCurrent();
         const signalingIdentity = candidate.signalingIdentity;
-        if (!adopt.isCurrent()) {
-          remoteEnded = true;
-          await adopt
-            .endRemoteCall({
-              sessionId: signalingIdentity.sessionId,
-              connectionEpoch: signalingIdentity.connectionEpoch,
-              voiceCallId: adopt.callId,
-            })
-            .catch(() => {});
-          await candidate.close().catch(() => {});
-          adopt.assertCurrent();
-          throw new Error("OpenAI voice startup was cancelled");
-        }
 
         // Bind live call ownership (openAiCallSignaled, openAiMedia) and rebind live callbacks
         // BEFORE promoting native audio and replaying buffered events (including session.started).
@@ -248,22 +234,29 @@ export function createMobilePrewarmController(options: MobilePrewarmControllerOp
 
       fallbackReason = sanitizeInstantConnectFallbackReason(activated.fallbackReason);
     } catch (error) {
-      if (remoteActivated && !remoteEnded) {
-        remoteEnded = true;
-        const signalingIdentity = candidate.signalingIdentity;
-        await adopt
-          .endRemoteCall({
-            sessionId: signalingIdentity.sessionId,
-            connectionEpoch: signalingIdentity.connectionEpoch,
+      if (commitBound) adopt.onRollbackCommitFailure(candidate);
+      if (candidate.signalingStarted) {
+        const end = (recover: boolean) =>
+          adopt.endRemoteCall({
+            ...candidate.signalingIdentity,
             voiceCallId: adopt.callId,
-          })
-          .catch(() => {});
-        if (commitBound) {
-          adopt.onRollbackCommitFailure(candidate);
+            ...(recover ? { reason: "media-recovery" as const } : {}),
+          });
+        // Only a successful recovery DELETE authorizes a direct POST under the same
+        // voice intent. A final DELETE ends the intent permanently.
+        try {
+          await candidate.close();
+          adopt.assertCurrent();
+          await end(true);
+          adopt.assertCurrent();
+        } catch (failure) {
+          await end(false);
+          throw failure;
         }
+        return { status: "fallback", fallbackReason: sanitizeInstantConnectFallbackReason(error) };
       }
       if (!adopt.isCurrent()) {
-        await candidate.close().catch(() => {});
+        await candidate.close();
         throw error;
       }
       fallbackReason = sanitizeInstantConnectFallbackReason(error);
@@ -274,7 +267,7 @@ export function createMobilePrewarmController(options: MobilePrewarmControllerOp
       adopt.clearPendingCleanup(cleanup);
     }
 
-    await candidate.close().catch(() => {});
+    await candidate.close();
     return { status: "fallback", fallbackReason };
   }
 

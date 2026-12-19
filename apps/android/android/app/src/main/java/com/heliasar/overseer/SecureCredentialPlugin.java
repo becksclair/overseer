@@ -1561,7 +1561,6 @@ public class SecureCredentialPlugin extends Plugin {
         }
         io.execute(() -> {
             boolean posted = false;
-            boolean activated = false;
             try {
                 JSONObject body = new JSONObject();
                 body.put("sessionId", sessionId);
@@ -1592,20 +1591,11 @@ public class SecureCredentialPlugin extends Plugin {
                 }
                 if (!mayFinishSignaling(owner, sessionId, epoch, voiceCallId))
                     throw new IllegalStateException("Voice call ended during Instant Connect activation");
-                activated = true;
                 call.resolve(JSObject.fromJSONObject(response));
             } catch (Exception error) {
-                if (!activated) {
-                    try {
-                        if (posted && !(error instanceof HttpStatusException)) {
-                            deleteOwnedCall(config(), owner, false);
-                        }
-                    } catch (Exception cleanupError) {
-                        error.addSuppressed(cleanupError);
-                    } finally {
-                        callbackState.releaseActiveCall(owner);
-                    }
-                }
+                // Once posted, keep ownership until the shared mobile controller reconciles
+                // the uncertain response with a recovery DELETE (or final END on cancellation).
+                if (!posted) callbackState.releaseActiveCall(owner);
                 call.reject("OpenAI Instant Connect activation failed", safeCode(error), error);
             }
         });

@@ -2555,7 +2555,9 @@ async function startOpenAiMedia(
       tapAtMs,
       supportsAnalysisSwap: true,
       isCurrent,
-      assertCurrent: () => voiceCall.assertCurrent(generation),
+      assertCurrent: () => {
+        if (!isCurrent()) throw new Error("OpenAI voice startup was cancelled");
+      },
       getInputEnabled: () => callAudio.inputEnabled,
       getOutputEnabled: () => !analysisAudioGate.isMuted(),
       installPendingCleanup: (cleanup) => pendingMedia.install(cleanup),

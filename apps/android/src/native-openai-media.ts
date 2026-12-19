@@ -693,6 +693,8 @@ export class AndroidOpenAiMedia {
 
     warm.consumed = true;
     const surface: CallConnectSurface = this.hooks.surface ?? "android";
+    // A lost POST response is indistinguishable from an attached provider leg.
+    this.signalingStarted = true;
     const activated = await this.hooks.activateConnection({
       sessionId: this.session.sessionId,
       connectionEpoch: this.#teardownEpoch,
@@ -706,11 +708,11 @@ export class AndroidOpenAiMedia {
         : {}),
     });
     if (!activated.ok) {
+      this.signalingStarted = false;
       this.#bufferedEvents = [];
       return activated;
     }
 
-    this.signalingStarted = true;
     this.#negotiated = true;
     this.#activatedTicketAgeMs = activated.ticketAgeMs;
     if (!options.deferCommit) {

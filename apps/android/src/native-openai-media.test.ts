@@ -621,7 +621,15 @@ function makeStandaloneBridge() {
   };
 }
 
-for (const outcome of ["success", "rejected", "cancelled", "exception"] as const) {
+for (const outcome of [
+  "success",
+  "rejected",
+  "cancelled",
+  "exception",
+  "promotion",
+  "cleanup-failed",
+  "hangup-during-cleanup",
+] as const) {
   test("warm activation keeps audio and pending speech gated: " + outcome, async () => {
     const { native, answered, emitEvent } = makeStandaloneBridge();
     const session = { sessionId: "thread", provider: "openai" as const, connectionEpoch: 5 };
@@ -632,9 +640,21 @@ for (const outcome of ["success", "rejected", "cancelled", "exception"] as const
     let bound: AndroidOpenAiMedia | undefined;
     let pending = true;
     let cleanup: (() => Promise<void>) | undefined;
-    const endRemoteCall = mock(async () => {});
+    const endRemoteCall = mock(
+      async (request: {
+        reason?: "media-recovery";
+        voiceCallId: string;
+        sessionId: string;
+        connectionEpoch: number;
+      }) => {
+        if (request.reason && outcome === "cleanup-failed") throw new Error("unconfirmed DELETE");
+        if (request.reason && outcome === "hangup-during-cleanup") current = false;
+        return { closed: true };
+      },
+    );
     const promote = mock(async () => {
       expect(bound?.sessionStarted).toBeTrue();
+      if (outcome === "promotion") throw new Error("audio unavailable");
     });
     const controller = createMobilePrewarmController({
       nativeBridge: { ...native, activatePrewarmed: promote },
@@ -654,7 +674,8 @@ for (const outcome of ["success", "rejected", "cancelled", "exception"] as const
       activateConnection: async () => {
         posted.resolve();
         await authorized.promise;
-        if (outcome === "exception") throw new Error("x".repeat(500));
+        if (["exception", "cleanup-failed", "hangup-during-cleanup"].includes(outcome))
+          throw new Error("x".repeat(500));
         if (outcome === "rejected")
           return { ok: false, connectMode: "instant_connect_fallback", fallbackReason: "" };
         return {
@@ -724,7 +745,15 @@ for (const outcome of ["success", "rejected", "cancelled", "exception"] as const
         await cleanup?.();
       }
       authorized.resolve();
-      if (outcome === "cancelled") {
+      if (outcome === "cleanup-failed" || outcome === "hangup-during-cleanup") {
+        await expect(activation).rejects.toThrow(
+          outcome === "cleanup-failed" ? "unconfirmed DELETE" : "cancelled",
+        );
+        expect(endRemoteCall.mock.calls.map(([request]) => request.reason)).toEqual([
+          "media-recovery",
+          undefined,
+        ]);
+      } else if (outcome === "cancelled") {
         await expect(activation).rejects.toThrow("cancelled");
         expect(endRemoteCall).toHaveBeenCalledWith({
           sessionId: "thread",
@@ -744,7 +773,21 @@ for (const outcome of ["success", "rejected", "cancelled", "exception"] as const
         expect(result.status).toBe("fallback");
         if (result.status === "fallback") expect(result.fallbackReason).toMatch(/^.{1,128}$/);
       }
-      expect(promote).not.toHaveBeenCalled();
+      if (outcome === "promotion" || outcome === "exception") {
+        expect(endRemoteCall.mock.calls).toEqual([
+          [
+            {
+              sessionId: "thread",
+              connectionEpoch: 5,
+              voiceCallId: "voice0",
+              reason: "media-recovery",
+            },
+          ],
+        ]);
+        expect(bound).toBeUndefined();
+      }
+      if (outcome === "rejected") expect(endRemoteCall).not.toHaveBeenCalled();
+      expect(promote).toHaveBeenCalledTimes(outcome === "promotion" ? 1 : 0);
       expect(native.setAudio).not.toHaveBeenCalled();
       expect(native.close).toHaveBeenCalled();
       expect(pending).toBeTrue();
