@@ -72,6 +72,12 @@ final class PhoneLineDaemonTransport {
         t.setDaemon(true);
         return t;
     });
+    // Dedicated telemetry executor so best-effort health/alert/metrics uploads never delay state or acks.
+    private final ExecutorService telemetryHttpExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "overseer-phone-telemetry-http");
+        t.setDaemon(true);
+        return t;
+    });
     private final ExecutorService streamExecutor = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "overseer-phone-sse");
         t.setDaemon(true);
@@ -86,6 +92,8 @@ final class PhoneLineDaemonTransport {
     private final Object streamLock = new Object();
     private long streamGeneration;
     private boolean running;
+    private volatile boolean streamConnected;
+    private volatile long lastDaemonActivityMs;
     private Call activeStreamCall;
     private ScheduledFuture<?> reconnectFuture;
     private int reconnectAttempt;
@@ -119,6 +127,14 @@ final class PhoneLineDaemonTransport {
         synchronized (streamLock) {
             return running;
         }
+    }
+
+    boolean isDaemonConnected() {
+        return streamConnected && isRunning();
+    }
+
+    long lastDaemonActivityMs() {
+        return lastDaemonActivityMs;
     }
 
     void start() {
@@ -155,6 +171,7 @@ final class PhoneLineDaemonTransport {
     void stop() {
         synchronized (streamLock) {
             running = false;
+            streamConnected = false;
             streamGeneration++;
             reconnectAttempt = 0;
             cancelActiveStreamLocked();
@@ -201,6 +218,7 @@ final class PhoneLineDaemonTransport {
             }
             try {
                 postCallStateSync(next.toProtocolJson());
+                lastDaemonActivityMs = System.currentTimeMillis();
                 synchronized (stateUploadLock) {
                     lastUploadedContentKey = next.protocolContentKey();
                     stateUploadRetryAttempt = 0;
@@ -279,6 +297,41 @@ final class PhoneLineDaemonTransport {
         });
     }
 
+    /** Best-effort per-device health upload (never blocks call state or command acks). */
+    void postDeviceHealthAsync(JSONObject deviceHealthJson) {
+        if (deviceHealthJson == null || !SecureCredentialPlugin.hasStoredEnrollment(appContext)) return;
+        telemetryHttpExecutor.execute(() -> postBestEffort("/v1/phone-line/device-health", deviceHealthJson));
+    }
+
+    /** Best-effort zero-audio call latency metrics upload. */
+    void postCallLatencyMetricsAsync(JSONObject metricsJson) {
+        if (metricsJson == null || !SecureCredentialPlugin.hasStoredEnrollment(appContext)) return;
+        telemetryHttpExecutor.execute(() -> postBestEffort("/v1/phone-line/call-metrics", metricsJson));
+    }
+
+    /** Best-effort actionable readiness / manual-fallback alert upload. */
+    void postReadinessAlertAsync(JSONObject alertEventJson) {
+        if (alertEventJson == null || !SecureCredentialPlugin.hasStoredEnrollment(appContext)) return;
+        telemetryHttpExecutor.execute(() -> postBestEffort("/v1/phone-line/alerts", alertEventJson));
+    }
+
+    private void postBestEffort(String path, JSONObject body) {
+        try {
+            SecureCredentialPlugin.DeviceConfig config = SecureCredentialPlugin.config(appContext);
+            SecureCredentialPlugin.executeRequest(
+                Clients.HTTP,
+                config,
+                path,
+                "POST",
+                body,
+                MAX_DAEMON_RESPONSE_BYTES
+            );
+            lastDaemonActivityMs = System.currentTimeMillis();
+        } catch (Exception error) {
+            Log.d(TAG, "Best-effort phone-line telemetry POST " + path + " failed: " + error.getMessage());
+        }
+    }
+
     private void cancelActiveStreamLocked() {
         if (reconnectFuture != null) {
             reconnectFuture.cancel(false);
@@ -323,31 +376,39 @@ final class PhoneLineDaemonTransport {
                 synchronized (streamLock) {
                     if (!running || streamGeneration != generation) return;
                     reconnectAttempt = 0;
+                    streamConnected = true;
+                    lastDaemonActivityMs = System.currentTimeMillis();
                 }
                 notifyObserver("connected", null);
                 queueCallStateUpload(controller.currentCallState(), true);
+                controller.publishDeviceHealthAsync();
 
                 ResponseBody body = response.body();
                 if (body == null) {
+                    streamConnected = false;
                     notifyObserver("closed", "empty_body");
                     return;
                 }
                 readSseStreamBounded(body.byteStream(), generation);
+                streamConnected = false;
                 if (isCurrentGeneration(generation)) {
                     notifyObserver("closed", null);
                 }
             }
         } catch (IllegalStateException error) {
             // Enrollment absent / key missing -> terminal until re-enrolled.
+            streamConnected = false;
             shouldReconnect = false;
             if (isCurrentGeneration(generation)) {
                 notifyObserver("error", sanitizeError(error.getMessage()));
             }
         } catch (Exception error) {
+            streamConnected = false;
             if (isCurrentGeneration(generation)) {
                 notifyObserver("error", sanitizeError(error.getMessage()));
             }
         } finally {
+            streamConnected = false;
             if (shouldReconnect) {
                 scheduleReconnectIfCurrent(generation);
             } else {
@@ -402,12 +463,15 @@ final class PhoneLineDaemonTransport {
 
             String line = lineBuf.toString(StandardCharsets.UTF_8);
             lineBuf.reset();
+            lastDaemonActivityMs = System.currentTimeMillis();
 
             if (line.isEmpty()) {
                 if ("command".equals(currentEvent) && dataBuf.length() > 0) {
                     handleInboundCommandJson(dataBuf.toString());
                 } else if ("settings_updated".equals(currentEvent) && dataBuf.length() > 0) {
                     handleSettingsUpdatedJson(dataBuf.toString());
+                } else if ("vocalis_health".equals(currentEvent) && dataBuf.length() > 0) {
+                    handleVocalisHealthJson(dataBuf.toString());
                 }
                 currentEvent = null;
                 dataBuf.setLength(0);
@@ -439,10 +503,22 @@ final class PhoneLineDaemonTransport {
         }
     }
 
+    private void handleVocalisHealthJson(String rawJson) {
+        try {
+            JSONObject payload = new JSONObject(rawJson);
+            String status = payload.optString("status", "").trim();
+            boolean healthy = "connected".equalsIgnoreCase(status) || payload.optBoolean("healthy", false);
+            controller.updateVocalisGatewayHealthy(healthy);
+        } catch (JSONException ignored) {
+            // Ignore malformed vocalis_health payloads.
+        }
+    }
+
     /**
      * Applies live phone-line settings pushed over the command SSE stream so {@code audioBackend},
-     * {@code answerRingDelay}, {@code allowBluetoothListenIn}, and {@code deviceRole} take effect
-     * immediately even when Capacitor WebView is asleep or after device reboot.
+     * {@code answerRingDelay}, {@code allowBluetoothListenIn}, {@code vocalisGatewayHealthy}, and
+     * {@code deviceRole} take effect immediately even when Capacitor WebView is asleep or after
+     * device reboot.
      */
     void applyRemoteSettings(JSONObject settings) {
         if (settings == null) return;
@@ -461,6 +537,9 @@ final class PhoneLineDaemonTransport {
         }
         if (settings.has("allowBluetoothListenIn") && !settings.isNull("allowBluetoothListenIn")) {
             controller.configureAllowBluetoothListenIn(settings.optBoolean("allowBluetoothListenIn", false));
+        }
+        if (settings.has("vocalisGatewayHealthy") && !settings.isNull("vocalisGatewayHealthy")) {
+            controller.updateVocalisGatewayHealthy(settings.optBoolean("vocalisGatewayHealthy", false));
         }
         if (settings.has("deviceRole") && !settings.isNull("deviceRole")) {
             String role = settings.optString("deviceRole", "").trim();

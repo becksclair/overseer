@@ -77,6 +77,394 @@ final class PhoneLineNativeWebRtcSession {
     interface Listener {
         void onDuplexActive(String callId, String mode, String txStrategy);
         void onSessionEnded(String callId, String reason);
+
+        default void onDuplexFailure(
+            String callId,
+            String reason,
+            PhoneLineReadinessGate.ActionableAlert alert,
+            PhoneLineDuplexMonitor.LatencyMetricsSnapshot metrics
+        ) {}
+
+        default void onLatencyMetrics(PhoneLineDuplexMonitor.LatencyMetricsSnapshot metrics) {}
+    }
+
+    /**
+     * Pure-Java strict ACTIVE media gate controlling local-only ringing/dialing prewarm vs
+     * active cellular OpenAI call creation and audio transfer.
+     *
+     * HARD INVARIANTS:
+     * 1. Local peer + SDP/ICE offer gathering may prewarm during {@code RINGING}/{@code DIALING},
+     *    but {@code POST /v1/openai/calls} is NEVER submitted before {@link #onCellularActiveRequested(long)}.
+     * 2. {@code txMuted == true} (capture -> model) and {@code rxMuted == true} (model -> telephony)
+     *    remain locked shut during {@code IDLE}, {@code PREWARMING_SIGNALING},
+     *    {@code PREWARMED_WAITING_ACTIVE}, and {@code ACTIVE_SIGNALING} until
+     *    {@link #openMediaOnActive(long, long)} is invoked strictly on cellular {@code ACTIVE}.
+     * 3. Aborting before {@code ACTIVE} guarantees {@code openAiCallSubmitted == false},
+     *    {@code telephonyAudioOpened == false}, and zero frames forwarded in either direction.
+     * 4. {@link #recordCalls()} is permanently {@code false} (zero audio retention).
+     */
+    static final class MediaGate {
+        enum Phase {
+            IDLE,
+            PREWARMING_SIGNALING,
+            PREWARMED_WAITING_ACTIVE,
+            ACTIVE_SIGNALING,
+            ACTIVE_MEDIA_OPEN,
+            ABORTED,
+            CLOSED,
+        }
+
+        private final Object gateLock = new Object();
+        private Phase phase = Phase.IDLE;
+        private boolean txMuted = true;
+        private boolean rxMuted = true;
+        private boolean mediaGateOpen = false;
+        private boolean openAiCallSubmitted = false;
+        private boolean telephonyAudioOpened = false;
+        private long prewarmStartedAtMs = -1L;
+        private long prewarmReadyAtMs = -1L;
+        private long activeAtMs = -1L;
+        private long mediaGateOpenedAtMs = -1L;
+        private long droppedPreActiveCaptureFrames = 0L;
+        private long droppedPreActivePlaybackFrames = 0L;
+        private long forwardedCaptureFrames = 0L;
+        private long forwardedPlaybackFrames = 0L;
+        private String abortReason;
+
+        boolean recordCalls() {
+            return false;
+        }
+
+        Phase phase() {
+            synchronized (gateLock) {
+                return phase;
+            }
+        }
+
+        boolean isTxMuted() {
+            synchronized (gateLock) {
+                return txMuted;
+            }
+        }
+
+        boolean isRxMuted() {
+            synchronized (gateLock) {
+                return rxMuted;
+            }
+        }
+
+        boolean isMediaGateOpen() {
+            synchronized (gateLock) {
+                return mediaGateOpen;
+            }
+        }
+
+        boolean openAiCallSubmitted() {
+            synchronized (gateLock) {
+                return openAiCallSubmitted;
+            }
+        }
+
+        boolean canSubmitOpenAiCall() {
+            synchronized (gateLock) {
+                return (phase == Phase.ACTIVE_SIGNALING || phase == Phase.ACTIVE_MEDIA_OPEN)
+                    && !openAiCallSubmitted;
+            }
+        }
+
+        boolean telephonyAudioOpened() {
+            synchronized (gateLock) {
+                return telephonyAudioOpened;
+            }
+        }
+
+        long droppedPreActiveCaptureFrames() {
+            synchronized (gateLock) {
+                return droppedPreActiveCaptureFrames;
+            }
+        }
+
+        long droppedPreActivePlaybackFrames() {
+            synchronized (gateLock) {
+                return droppedPreActivePlaybackFrames;
+            }
+        }
+
+        long forwardedCaptureFrames() {
+            synchronized (gateLock) {
+                return forwardedCaptureFrames;
+            }
+        }
+
+        long forwardedPlaybackFrames() {
+            synchronized (gateLock) {
+                return forwardedPlaybackFrames;
+            }
+        }
+
+        String abortReason() {
+            synchronized (gateLock) {
+                return abortReason;
+            }
+        }
+
+        Long ringToPrewarmReadyMs() {
+            synchronized (gateLock) {
+                if (prewarmStartedAtMs < 0L || prewarmReadyAtMs < prewarmStartedAtMs) return null;
+                return prewarmReadyAtMs - prewarmStartedAtMs;
+            }
+        }
+
+        Long activeToMediaGateOpenMs() {
+            synchronized (gateLock) {
+                if (activeAtMs < 0L || mediaGateOpenedAtMs < activeAtMs) return null;
+                return mediaGateOpenedAtMs - activeAtMs;
+            }
+        }
+
+        boolean beginPrewarm(long ringOrDialAtMs) {
+            synchronized (gateLock) {
+                if (phase != Phase.IDLE) return false;
+                phase = Phase.PREWARMING_SIGNALING;
+                txMuted = true;
+                rxMuted = true;
+                mediaGateOpen = false;
+                prewarmStartedAtMs = ringOrDialAtMs;
+                return true;
+            }
+        }
+
+        boolean markSignalingReady(long readyAtMs) {
+            synchronized (gateLock) {
+                if (phase == Phase.ABORTED || phase == Phase.CLOSED) return false;
+                if (prewarmReadyAtMs < 0L) {
+                    prewarmReadyAtMs = readyAtMs;
+                }
+                if (phase == Phase.PREWARMING_SIGNALING) {
+                    phase = Phase.PREWARMED_WAITING_ACTIVE;
+                }
+                return true;
+            }
+        }
+
+        /** Transitions strictly on cellular ACTIVE so POST /v1/openai/calls is now permitted. */
+        boolean onCellularActiveRequested(long cellularActiveAtMs) {
+            synchronized (gateLock) {
+                if (phase == Phase.ABORTED || phase == Phase.CLOSED) return false;
+                if (activeAtMs < 0L) {
+                    activeAtMs = cellularActiveAtMs;
+                }
+                if (phase != Phase.ACTIVE_MEDIA_OPEN) {
+                    phase = Phase.ACTIVE_SIGNALING;
+                }
+                return true;
+            }
+        }
+
+        boolean markOpenAiCallSubmitted() {
+            synchronized (gateLock) {
+                if (!canSubmitOpenAiCall()) return false;
+                openAiCallSubmitted = true;
+                return true;
+            }
+        }
+
+        boolean openMediaOnActive(long cellularActiveAtMs, long openedAtMs) {
+            synchronized (gateLock) {
+                if (phase == Phase.ABORTED || phase == Phase.CLOSED) return false;
+                if (activeAtMs < 0L) {
+                    activeAtMs = cellularActiveAtMs;
+                }
+                if (mediaGateOpenedAtMs < 0L) {
+                    mediaGateOpenedAtMs = Math.max(cellularActiveAtMs, openedAtMs);
+                }
+                phase = Phase.ACTIVE_MEDIA_OPEN;
+                mediaGateOpen = true;
+                txMuted = false;
+                rxMuted = false;
+                return true;
+            }
+        }
+
+        boolean openMediaOnActive(long nowMs) {
+            return openMediaOnActive(nowMs, nowMs);
+        }
+
+        boolean markTelephonyAudioOpened() {
+            synchronized (gateLock) {
+                if (!mediaGateOpen || phase != Phase.ACTIVE_MEDIA_OPEN) {
+                    return false;
+                }
+                telephonyAudioOpened = true;
+                return true;
+            }
+        }
+
+        /** Gate for cellular capture frames going to the model (returns false until ACTIVE). */
+        boolean allowCaptureToModel() {
+            synchronized (gateLock) {
+                if (mediaGateOpen && !txMuted && phase == Phase.ACTIVE_MEDIA_OPEN) {
+                    forwardedCaptureFrames++;
+                    return true;
+                }
+                if (phase == Phase.PREWARMING_SIGNALING
+                        || phase == Phase.PREWARMED_WAITING_ACTIVE
+                        || phase == Phase.ACTIVE_SIGNALING) {
+                    droppedPreActiveCaptureFrames++;
+                }
+                return false;
+            }
+        }
+
+        /** Gate for model playback frames going to telephony audio (returns false until ACTIVE). */
+        boolean allowPlaybackToTelephony() {
+            synchronized (gateLock) {
+                if (mediaGateOpen && !rxMuted && phase == Phase.ACTIVE_MEDIA_OPEN) {
+                    forwardedPlaybackFrames++;
+                    return true;
+                }
+                if (phase == Phase.PREWARMING_SIGNALING
+                        || phase == Phase.PREWARMED_WAITING_ACTIVE
+                        || phase == Phase.ACTIVE_SIGNALING) {
+                    droppedPreActivePlaybackFrames++;
+                }
+                return false;
+            }
+        }
+
+        boolean abortBeforeActive(String reason) {
+            synchronized (gateLock) {
+                if (phase == Phase.ACTIVE_MEDIA_OPEN
+                        || phase == Phase.ACTIVE_SIGNALING
+                        || phase == Phase.CLOSED) {
+                    return false;
+                }
+                phase = Phase.ABORTED;
+                txMuted = true;
+                rxMuted = true;
+                mediaGateOpen = false;
+                abortReason = (reason != null && !reason.isBlank()) ? reason : "aborted_before_active";
+                return true;
+            }
+        }
+
+        void close(String reason) {
+            synchronized (gateLock) {
+                if (phase == Phase.PREWARMING_SIGNALING || phase == Phase.PREWARMED_WAITING_ACTIVE) {
+                    abortReason = (reason != null && !reason.isBlank()) ? reason : "closed_before_active";
+                }
+                phase = Phase.CLOSED;
+                txMuted = true;
+                rxMuted = true;
+                mediaGateOpen = false;
+            }
+        }
+    }
+
+    /**
+     * Thread-safe handoff coordinating local prewarmed SDP offer completion with cellular
+     * {@code ACTIVE} activation under a single lock so {@link MediaGate#onCellularActiveRequested}
+     * ALWAYS happens-before {@code mediaActivationRequested = true} and {@code markOpenAiCallSubmitted()}
+     * can never observe a stale pre-active phase and silently strand the call.
+     */
+    static final class OfferActivationHandoff {
+        private final Object lock;
+        private final MediaGate mediaGate;
+        private boolean localOfferReady;
+        private boolean openAiSubmitStarted;
+        private boolean mediaActivationRequested;
+        private long activeRequestedAtMs = -1L;
+        private String prewarmedOfferSdp;
+
+        OfferActivationHandoff(Object lock, MediaGate mediaGate) {
+            this.lock = lock;
+            this.mediaGate = mediaGate;
+        }
+
+        boolean wasNeverActivated() {
+            synchronized (lock) {
+                return !mediaActivationRequested;
+            }
+        }
+
+        long activeRequestedAtMs() {
+            synchronized (lock) {
+                return activeRequestedAtMs;
+            }
+        }
+
+        boolean isMediaActivationRequested() {
+            synchronized (lock) {
+                return mediaActivationRequested;
+            }
+        }
+
+        /** Records local SDP offer completion; returns {@code true} iff this caller should submit now. */
+        boolean onLocalOfferReady(String offerSdp, long readyAtMs, AtomicBoolean closed) {
+            mediaGate.markSignalingReady(readyAtMs);
+            synchronized (lock) {
+                if (closed.get()) return false;
+                this.prewarmedOfferSdp = offerSdp;
+                this.localOfferReady = true;
+                if (this.mediaActivationRequested && !this.openAiSubmitStarted) {
+                    this.openAiSubmitStarted = true;
+                    return true;
+                }
+                return false;
+            }
+        }
+
+        /**
+         * Marks cellular ACTIVE strictly inside {@code lock} BEFORE publishing
+         * {@code mediaActivationRequested = true}; returns the prewarmed SDP offer iff this
+         * caller should submit {@code POST /v1/openai/calls} immediately.
+         */
+        String onCellularActive(long nowMs, AtomicBoolean closed) {
+            synchronized (lock) {
+                if (closed.get()) return null;
+                mediaGate.onCellularActiveRequested(nowMs);
+                if (!mediaActivationRequested) {
+                    mediaActivationRequested = true;
+                    activeRequestedAtMs = nowMs;
+                }
+                if (localOfferReady && !openAiSubmitStarted && prewarmedOfferSdp != null) {
+                    openAiSubmitStarted = true;
+                    return prewarmedOfferSdp;
+                }
+                return null;
+            }
+        }
+    }
+
+    /**
+     * Builds the strict wire payload for {@code POST /v1/openai/calls} with hard-coded
+     * {@code sessionChannel: "phone_call"} and {@code recordCalls: false}.
+     */
+    static JSONObject buildOpenAiCallCreatePayload(
+        String sid,
+        int epoch,
+        String offerSdp,
+        String callerNumber,
+        String callDirection
+    ) throws JSONException {
+        JSONObject body = new JSONObject();
+        body.put("sessionId", sid);
+        body.put("connectionEpoch", epoch);
+        body.put("sdp", offerSdp);
+        body.put("dcid", OPENAI_DATA_CHANNEL_ID);
+        body.put("sessionChannel", "phone_call");
+        if (callerNumber != null && !callerNumber.isBlank()) {
+            body.put("callerNumber", callerNumber);
+        }
+        body.put(
+            "callDirection",
+            PhoneLineCallState.DIRECTION_OUTBOUND.equals(callDirection)
+                ? PhoneLineCallState.DIRECTION_OUTBOUND
+                : PhoneLineCallState.DIRECTION_INBOUND
+        );
+        // Strict zero-audio retention invariant.
+        body.put("recordCalls", false);
+        return body;
     }
 
     private static final class Clients {
@@ -187,9 +575,18 @@ final class PhoneLineNativeWebRtcSession {
     private final Object stateLock = new Object();
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private final AtomicBoolean endedNotified = new AtomicBoolean(false);
+    private final AtomicBoolean metricsNotified = new AtomicBoolean(false);
     private final AtomicBoolean drainedInitialRxBacklog = new AtomicBoolean(false);
     private final CountDownLatch audioTeardownDone = new CountDownLatch(1);
     private final TxFrameGate txGate = new TxFrameGate(TX_QUEUE_CAPACITY);
+    private final MediaGate mediaGate = new MediaGate();
+    private final OfferActivationHandoff offerHandoff = new OfferActivationHandoff(stateLock, mediaGate);
+    private final PhoneLineDuplexMonitor duplexMonitor;
+
+    private volatile boolean duplexPipesStarted;
+
+    private volatile SecureCredentialPlugin.DeviceConfig prewarmedConfig;
+    private volatile NativePhoneRtcPeer prewarmedPeer;
 
     private volatile double outputGainDb = 0.0;
     private volatile String sessionId;
@@ -237,6 +634,27 @@ final class PhoneLineNativeWebRtcSession {
                 : PhoneLineCallState.DIRECTION_INBOUND;
         this.allowBluetoothListenIn = allowBluetoothListenIn;
         this.listener = listener;
+        String resolvedDeviceId = "android-device";
+        try {
+            if (SecureCredentialPlugin.hasStoredEnrollment(this.appContext)) {
+                resolvedDeviceId = SecureCredentialPlugin.config(this.appContext).deviceId();
+            }
+        } catch (Throwable ignored) {
+            // Fall back to generic device ID when enrollment config cannot be read.
+        }
+        this.duplexMonitor = new PhoneLineDuplexMonitor(
+            this.callId,
+            resolvedDeviceId,
+            PhoneLineDuplexMonitor.Config.defaults(),
+            System::currentTimeMillis,
+            (failedCallId, reason, alert, metrics) -> {
+                // S10: Claim metrics emission once so stopInternal never emits duplicate latency metrics.
+                metricsNotified.compareAndSet(false, true);
+                if (this.listener != null) {
+                    this.listener.onDuplexFailure(failedCallId, reason, alert, metrics);
+                }
+            }
+        );
     }
 
     /**
@@ -251,6 +669,7 @@ final class PhoneLineNativeWebRtcSession {
                 return null;
             },
             () -> {
+                duplexMonitor.onAssistantPlaybackStopped(System.currentTimeMillis());
                 final long frameNs = TimeUnit.MILLISECONDS.toNanos(PhoneLineInBandDtmfSynthesizer.FRAME_MS);
                 final long[] nextFrameDeadlineNs = { System.nanoTime() };
                 return PhoneLineInBandDtmfSynthesizer.streamSequence(
@@ -285,12 +704,108 @@ final class PhoneLineNativeWebRtcSession {
         return mode;
     }
 
+    MediaGate mediaGate() {
+        return mediaGate;
+    }
+
+    PhoneLineDuplexMonitor.LatencyMetricsSnapshot latencyMetricsSnapshot() {
+        return duplexMonitor.snapshotMetrics();
+    }
+
+    /** True while this session has never had cellular ACTIVE activation requested or pipes started. */
+    boolean wasNeverActivated() {
+        return offerHandoff.wasNeverActivated() && !duplexPipesStarted;
+    }
+
+    boolean isPrewarmedOnly() {
+        return wasNeverActivated() && !closed.get();
+    }
+
+    /**
+     * Starts an immediately active native session (cellular call is already strictly {@code ACTIVE}).
+     */
     void start() {
+        long now = System.currentTimeMillis();
+        offerHandoff.onCellularActive(now, closed);
+        duplexMonitor.markCellularActive(now);
         if (closed.get() || workerExecutor.isShutdown()) return;
         try {
             workerExecutor.execute(this::runStartSequence);
         } catch (RejectedExecutionException ignored) {
             // Session was stopped concurrently before start executed.
+        }
+    }
+
+    /**
+     * Starts local-only signaling prewarm during cellular {@code RINGING} or armed {@code DIALING}.
+     * Allocates control session, pre-binds Shizuku UserService (when in Shizuku mode), creates local
+     * WebRTC peer, and gathers local SDP offer/ICE — WITHOUT calling {@code POST /v1/openai/calls}
+     * and WITHOUT opening telephony audio pipes until {@link #activateMedia()} is called strictly on
+     * cellular {@code ACTIVE}.
+     */
+    void startPrewarm() {
+        long now = System.currentTimeMillis();
+        mediaGate.beginPrewarm(now);
+        duplexMonitor.markPrewarmStarted(now);
+        if (closed.get() || workerExecutor.isShutdown()) return;
+        try {
+            workerExecutor.execute(this::runStartSequence);
+        } catch (RejectedExecutionException ignored) {
+            // Session was stopped concurrently before prewarm executed.
+        }
+    }
+
+    /**
+     * Promotes a locally prewarmed session strictly when cellular call state transitions to
+     * {@code ACTIVE}: transitions {@link MediaGate} BEFORE publishing activation so concurrent
+     * offer completion never observes a pre-active gate, then submits the already-gathered SDP
+     * offer to {@code POST /v1/openai/calls}.
+     */
+    void activateMedia() {
+        long now = System.currentTimeMillis();
+        SecureCredentialPlugin.DeviceConfig cfg = null;
+        String sid = null;
+        int epoch = -1;
+        String offerSdp = null;
+        NativePhoneRtcPeer peer = null;
+        synchronized (stateLock) {
+            if (closed.get()) return;
+            duplexMonitor.markCellularActive(now);
+            offerSdp = offerHandoff.onCellularActive(now, closed);
+            if (offerSdp != null && prewarmedPeer != null) {
+                cfg = prewarmedConfig;
+                sid = sessionId;
+                epoch = connectionEpoch;
+                peer = prewarmedPeer;
+            }
+        }
+        if (offerSdp != null && peer != null && !workerExecutor.isShutdown()) {
+            final SecureCredentialPlugin.DeviceConfig finalCfg = cfg;
+            final String finalSid = sid;
+            final int finalEpoch = epoch;
+            final String finalOfferSdp = offerSdp;
+            final NativePhoneRtcPeer finalPeer = peer;
+            try {
+                workerExecutor.execute(() ->
+                    exchangeSdpAndStartDuplex(finalCfg, finalSid, finalEpoch, finalOfferSdp, finalPeer)
+                );
+            } catch (RejectedExecutionException ignored) {
+                // Session stopped concurrently.
+            }
+        }
+    }
+
+    /** Cleanly aborts a prewarmed session before cellular {@code ACTIVE} without opening media. */
+    void abortPrewarm(String reason) {
+        mediaGate.abortBeforeActive(reason);
+        stop(reason);
+    }
+
+    /** Notifies the active duplex monitor immediately when the Shizuku binder dies mid-call. */
+    void notifyShizukuBinderDead() {
+        if (closed.get()) return;
+        if (duplexPipesStarted && PhoneLineNativeAudioCapability.MODE_SHIZUKU.equals(mode)) {
+            duplexMonitor.onShizukuBinderDied(System.currentTimeMillis());
         }
     }
 
@@ -316,6 +831,10 @@ final class PhoneLineNativeWebRtcSession {
     private void stopInternal(String reason, boolean forceUnmute, long awaitTimeoutMs) {
         if (closed.compareAndSet(false, true)) {
             String finalReason = (reason == null || reason.isBlank()) ? "stopped" : reason;
+            mediaGate.close(finalReason);
+            PhoneLineDuplexMonitor.LatencyMetricsSnapshot finalMetrics =
+                duplexPipesStarted ? duplexMonitor.snapshotMetrics() : null;
+            duplexMonitor.stop();
 
             final InputStream rxIn;
             final OutputStream txOut;
@@ -395,6 +914,9 @@ final class PhoneLineNativeWebRtcSession {
             }
 
             workerExecutor.shutdownNow();
+            if (finalMetrics != null && metricsNotified.compareAndSet(false, true) && listener != null) {
+                listener.onLatencyMetrics(finalMetrics);
+            }
             notifyEndedOnce(finalReason);
         }
 
@@ -429,9 +951,20 @@ final class PhoneLineNativeWebRtcSession {
                 this.sessionId = ack.sessionId;
                 this.connectionEpoch = ack.connectionEpoch;
             }
+            duplexMonitor.setSessionId(ack.sessionId);
 
-            // 2. Create OpenAiRtcPeer on main looper and gather ICE offer; once POST /v1/openai/calls
-            //    succeeds, start duplex pipes right before applying the remote answer SDP.
+            // 2. When using Shizuku, pre-bind the UserService during local prewarm (without
+            //    starting telephony audio) so pickup skips Binder bind latency.
+            if (PhoneLineNativeAudioCapability.MODE_SHIZUKU.equals(mode) && !closed.get()) {
+                try {
+                    bindShizukuService();
+                } catch (Throwable bindErr) {
+                    Log.w(TAG, "Shizuku pre-bind failed; will retry on ACTIVE: " + bindErr.getMessage());
+                }
+            }
+
+            // 3. Create OpenAiRtcPeer on main looper and gather local SDP offer + ICE candidates.
+            //    POST /v1/openai/calls is deferred strictly until cellular ACTIVE!
             mainHandler.post(() -> startWebRtcPeer(config, ack.sessionId, ack.connectionEpoch));
         } catch (Throwable err) {
             Log.w(TAG, "Native phone-line session start failed: " + err.getMessage());
@@ -497,7 +1030,7 @@ final class PhoneLineNativeWebRtcSession {
             }
 
             if (PhoneLineNativeAudioCapability.MODE_SHIZUKU.equals(mode)) {
-                BoundShizuku bound = bindShizukuService();
+                BoundShizuku bound = getOrBindShizukuService();
                 if (bound == null || closed.get()) {
                     closeQuietly(rxWrite);
                     closeQuietly(txRead);
@@ -559,6 +1092,18 @@ final class PhoneLineNativeWebRtcSession {
         }
     }
 
+    private BoundShizuku getOrBindShizukuService() throws Exception {
+        synchronized (stateLock) {
+            if (shizukuService != null
+                    && shizukuService.asBinder().pingBinder()
+                    && shizukuArgs != null
+                    && shizukuConnection != null) {
+                return new BoundShizuku(shizukuService, shizukuArgs, shizukuConnection);
+            }
+        }
+        return bindShizukuService();
+    }
+
     private BoundShizuku bindShizukuService() throws Exception {
         if (closed.get()) return null;
         if (!Shizuku.pingBinder()) {
@@ -605,6 +1150,9 @@ final class PhoneLineNativeWebRtcSession {
                     shizukuService = null;
                 }
                 if (!closed.get()) {
+                    if (duplexPipesStarted) {
+                        duplexMonitor.onShizukuBinderDied(System.currentTimeMillis());
+                    }
                     stop("shizuku_service_disconnected");
                 }
             }
@@ -778,13 +1326,20 @@ final class PhoneLineNativeWebRtcSession {
                     byte[] frame = txGate.take();
                     OutputStream out = txOutputStream;
                     if (closed.get() || out == null) break;
+                    if (!mediaGate.isMediaGateOpen()) {
+                        continue;
+                    }
                     out.write(frame);
                     out.flush();
+                    double rms = PhoneLineDuplexMonitor.computePcm16Rms(frame, 0, frame.length);
+                    duplexMonitor.onTxFrameWritten(frame.length, rms, System.currentTimeMillis());
                 }
             } catch (InterruptedException ignored) {
                 Thread.currentThread().interrupt();
-            } catch (IOException ignored) {
-                // Pipe closed on teardown.
+            } catch (IOException err) {
+                if (!closed.get()) {
+                    duplexMonitor.onAudioTrackError(-32, System.currentTimeMillis());
+                }
             }
         }, "overseer-native-call-tx-writer");
         writer.setDaemon(true);
@@ -830,6 +1385,19 @@ final class PhoneLineNativeWebRtcSession {
             }
             peer.startOffer(offerSdp -> {
                 if (closed.get() || workerExecutor.isShutdown()) return;
+                long readyAtMs = System.currentTimeMillis();
+                duplexMonitor.markPrewarmReady(readyAtMs);
+                boolean submitNow;
+                synchronized (stateLock) {
+                    if (closed.get()) return;
+                    this.prewarmedConfig = config;
+                    this.prewarmedPeer = peer;
+                    submitNow = offerHandoff.onLocalOfferReady(offerSdp, readyAtMs, closed);
+                }
+                if (!submitNow) {
+                    // S1: Stay strictly prewarmed locally without calling POST /v1/openai/calls until ACTIVE!
+                    return;
+                }
                 try {
                     workerExecutor.execute(() -> exchangeSdpAndStartDuplex(config, sid, epoch, offerSdp, peer));
                 } catch (RejectedExecutionException ignored) {
@@ -849,20 +1417,18 @@ final class PhoneLineNativeWebRtcSession {
         String offerSdp,
         NativePhoneRtcPeer peer
     ) {
-        if (closed.get()) return;
+        if (closed.get() || !offerHandoff.isMediaActivationRequested()) return;
         try {
-            JSONObject body = new JSONObject();
-            body.put("sessionId", sid);
-            body.put("connectionEpoch", epoch);
-            body.put("sdp", offerSdp);
-            body.put("dcid", OPENAI_DATA_CHANNEL_ID);
-            body.put("sessionChannel", "phone_call");
-            if (callerNumber != null && !callerNumber.isBlank()) {
-                body.put("callerNumber", callerNumber);
+            if (!mediaGate.markOpenAiCallSubmitted()) {
+                return;
             }
-            body.put("callDirection", callDirection);
-            // Strict zero-audio retention invariant.
-            body.put("recordCalls", false);
+            JSONObject body = buildOpenAiCallCreatePayload(
+                sid,
+                epoch,
+                offerSdp,
+                callerNumber,
+                callDirection
+            );
 
             JSONObject response = SecureCredentialPlugin.executeRequest(
                 Clients.HTTP,
@@ -896,13 +1462,37 @@ final class PhoneLineNativeWebRtcSession {
                 }
             }
 
-            // Start native cellular duplex pipes NOW (after OpenAI call creation succeeded) so
-            // VOICE_DOWNLINK audio flows fresh into WebRTC without 680 ms of stale queued bytes.
+            attachDuplexPipesAndOpenGate(peer, answerSdp);
+        } catch (Throwable err) {
+            Log.w(TAG, "Native phone-line SDP/duplex setup failed: " + err.getMessage());
+            stop("sdp_exchange_failed");
+        }
+    }
+
+    private void attachDuplexPipesAndOpenGate(NativePhoneRtcPeer peer, String answerSdp) {
+        synchronized (stateLock) {
+            if (closed.get() || !offerHandoff.isMediaActivationRequested() || duplexPipesStarted) {
+                return;
+            }
+            duplexPipesStarted = true;
+        }
+        try {
+            // Start native cellular duplex pipes strictly on cellular ACTIVE so VOICE_DOWNLINK
+            // audio flows fresh into WebRTC without stale ringing bytes.
             String txStrategy = startDuplexPipes();
             if (closed.get() || txStrategy == null) {
+                duplexMonitor.onNativeAudioAttachFailed(System.currentTimeMillis());
                 stop("duplex_start_failed");
                 return;
             }
+
+            long openedAtMs = System.currentTimeMillis();
+            long requestedAt = offerHandoff.activeRequestedAtMs();
+            long activeAnchor = requestedAt > 0L ? requestedAt : openedAtMs;
+            mediaGate.openMediaOnActive(activeAnchor, openedAtMs);
+            mediaGate.markTelephonyAudioOpened();
+            duplexMonitor.markMediaGateOpened(openedAtMs);
+            duplexMonitor.startWatchdog(PhoneLineDuplexMonitor.DEFAULT_WATCHDOG_POLL_MS);
 
             startTxWriterThread();
             if (listener != null && !closed.get()) {
@@ -916,8 +1506,9 @@ final class PhoneLineNativeWebRtcSession {
                 });
             }
         } catch (Throwable err) {
-            Log.w(TAG, "Native phone-line SDP/duplex setup failed: " + err.getMessage());
-            stop("sdp_exchange_failed");
+            Log.w(TAG, "Failed attaching native duplex pipes on ACTIVE: " + err.getMessage());
+            duplexMonitor.onNativeAudioAttachFailed(System.currentTimeMillis());
+            stop("duplex_start_failed");
         }
     }
 
@@ -935,8 +1526,11 @@ final class PhoneLineNativeWebRtcSession {
         long captureTimeNs
     ) {
         int capacity = buffer.capacity();
-        if (closed.get()) {
+        if (closed.get() || !mediaGate.allowCaptureToModel()) {
             zeroBuffer(buffer, capacity);
+            if (!closed.get()) {
+                sleepQuietly(10L);
+            }
             return captureTimeNs;
         }
         InputStream in = rxInputStream;
@@ -956,12 +1550,21 @@ final class PhoneLineNativeWebRtcSession {
             while (!closed.get() && offset < capacity) {
                 int n = in.read(chunk, offset, capacity - offset);
                 if (n < 0) {
+                    if (!closed.get()) {
+                        duplexMonitor.onAudioRecordError(-32, System.currentTimeMillis());
+                    }
                     break;
                 }
                 offset += n;
             }
         } catch (IOException ignored) {
-            // Pipe closed cleanly on teardown.
+            if (!closed.get()) {
+                duplexMonitor.onAudioRecordError(-32, System.currentTimeMillis());
+            }
+        }
+        if (offset > 0) {
+            double rms = PhoneLineDuplexMonitor.computePcm16Rms(chunk, 0, offset);
+            duplexMonitor.onRxFrame(offset, rms, System.currentTimeMillis());
         }
         if (offset < capacity) {
             for (int i = offset; i < capacity; i++) {
@@ -998,38 +1601,52 @@ final class PhoneLineNativeWebRtcSession {
      * Remote OpenAI WebRTC audio sink: downmixes/resamples decoded PCM16 to 48 kHz mono,
      * applies soft-limited {@code outputGainDb}, and pushes onto the bounded TX pipe queue.
      */
-    private final AudioTrackSink remoteAudioSink =
-        (audioData, bitsPerSample, sampleRate, numberOfChannels, numberOfFrames, absoluteCaptureTimestampMs) -> {
-            if (closed.get() || txGate.isDtmfActive() || bitsPerSample != 16 || numberOfFrames <= 0 || numberOfChannels <= 0) {
-                return;
-            }
-            int totalBytes = numberOfFrames * numberOfChannels * 2;
-            ByteBuffer dup = audioData.duplicate();
-            if (dup.remaining() < totalBytes) {
-                totalBytes = Math.min(dup.remaining(), totalBytes) & ~1;
-            }
-            if (totalBytes <= 0) return;
-            byte[] raw = new byte[totalBytes];
-            dup.get(raw);
+    private final AudioTrackSink remoteAudioSink = this::onRemoteAudioData;
 
-            short[] mono = PhoneLineNativeAudioEngine.downmixToMonoPcm16(raw, totalBytes, numberOfChannels);
-            int effectiveRate = sampleRate > 0 ? sampleRate : SAMPLE_RATE;
-            short[] at48k = PhoneLineNativeAudioEngine.resampleMonoPcm16(
-                mono,
-                mono.length,
-                effectiveRate,
-                SAMPLE_RATE
-            );
-            short[] gained = PhoneLineNativeAudioEngine.applySoftLimitedOutputGain(
-                at48k,
-                at48k.length,
-                outputGainDb
-            );
-            byte[] pcm48kBytes = PhoneLineNativeAudioEngine.shortsToPcm16LeBytes(gained, gained.length);
-            if (pcm48kBytes.length == 0) return;
+    private void onRemoteAudioData(
+        ByteBuffer audioData,
+        int bitsPerSample,
+        int sampleRate,
+        int numberOfChannels,
+        int numberOfFrames,
+        long absoluteCaptureTimestampMs
+    ) {
+        if (closed.get()
+                || !mediaGate.allowPlaybackToTelephony()
+                || txGate.isDtmfActive()
+                || bitsPerSample != 16
+                || numberOfFrames <= 0
+                || numberOfChannels <= 0) {
+            return;
+        }
+        int totalBytes = numberOfFrames * numberOfChannels * 2;
+        ByteBuffer dup = audioData.duplicate();
+        if (dup.remaining() < totalBytes) {
+            totalBytes = Math.min(dup.remaining(), totalBytes) & ~1;
+        }
+        if (totalBytes <= 0) return;
+        byte[] raw = new byte[totalBytes];
+        dup.get(raw);
 
-            txGate.offerTtsFrame(pcm48kBytes, closed);
-        };
+        short[] mono = PhoneLineNativeAudioEngine.downmixToMonoPcm16(raw, totalBytes, numberOfChannels);
+        int effectiveRate = sampleRate > 0 ? sampleRate : SAMPLE_RATE;
+        short[] at48k = PhoneLineNativeAudioEngine.resampleMonoPcm16(
+            mono,
+            mono.length,
+            effectiveRate,
+            SAMPLE_RATE
+        );
+        short[] gained = PhoneLineNativeAudioEngine.applySoftLimitedOutputGain(
+            at48k,
+            at48k.length,
+            outputGainDb
+        );
+        byte[] pcm48kBytes = PhoneLineNativeAudioEngine.shortsToPcm16LeBytes(gained, gained.length);
+        if (pcm48kBytes.length == 0) return;
+
+        duplexMonitor.onTxFrameQueued(System.currentTimeMillis());
+        txGate.offerTtsFrame(pcm48kBytes, closed);
+    }
 
     private void deleteOpenAiCallQuietly(String sid, int epoch) {
         try {
@@ -1193,7 +1810,21 @@ final class PhoneLineNativeWebRtcSession {
 
         @Override
         protected void onText(String message) {
-            // Realtime control events are handled server-side by overseerd's sideband connection.
+            // Detect assistant playback interruption events on the OpenAI data channel for accurate
+            // barge-in latency metrics without retaining any audio or transcript content.
+            if (message == null || message.isEmpty()) return;
+            try {
+                JSONObject event = new JSONObject(message);
+                String type = event.optString("type", "");
+                if ("input_audio_buffer.speech_started".equals(type)
+                        || "response.cancelled".equals(type)
+                        || "output_audio_buffer.stopped".equals(type)
+                        || "output_audio_buffer.cleared".equals(type)) {
+                    duplexMonitor.onAssistantPlaybackStopped(System.currentTimeMillis());
+                }
+            } catch (JSONException ignored) {
+                // Ignore non-JSON control messages.
+            }
         }
     }
 }

@@ -3996,6 +3996,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           url,
           request,
           endpoint: options.phoneLineLive,
+          onVocalisHealthUpdated: (health) => phoneLineControl.updateVocalisHealth?.(health),
           readBody: readBoundedRequestBody,
         });
         if (phoneLineLiveResponse) return phoneLineLiveResponse;

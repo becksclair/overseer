@@ -985,6 +985,52 @@ describe("PhoneLineControlBridge security & revocation hardening", () => {
     await sse.cancel();
   });
 
+  test("forwards vocalisGatewayHealthy in settings_updated and emits vocalis_health SSE on health transitions", async () => {
+    const { bridge } = makeBridge({
+      getLiveSettings: () => ({ revision: 7, answerRingDelay: 2, audioBackend: "vocalis" }),
+    });
+    const { sse } = await openStream(bridge);
+
+    expect((await sse.nextEvent())?.event).toBe("connected");
+    const initialSettings = await sse.nextEvent();
+    expect(initialSettings?.event).toBe("settings_updated");
+    expect(initialSettings?.data).toMatchObject({
+      revision: 7,
+      audioBackend: "vocalis",
+      vocalisGatewayHealthy: false,
+    });
+
+    // Transition disconnected -> connected emits vocalis_health with healthy: true.
+    bridge.updateVocalisHealth({ status: "connected", usbAudioState: "idle" });
+    const becameHealthy = await sse.nextEvent();
+    expect(becameHealthy?.event).toBe("vocalis_health");
+    expect(becameHealthy?.data).toMatchObject({
+      status: "connected",
+      healthy: true,
+    });
+
+    // Subsequent settings_updated carries vocalisGatewayHealthy: true.
+    bridge.notifySettingsUpdated({ revision: 8, answerRingDelay: 2, audioBackend: "auto" });
+    const settingsHealthy = await sse.nextEvent();
+    expect(settingsHealthy?.event).toBe("settings_updated");
+    expect(settingsHealthy?.data).toMatchObject({
+      revision: 8,
+      audioBackend: "auto",
+      vocalisGatewayHealthy: true,
+    });
+
+    // Transition connected -> disconnected emits vocalis_health with healthy: false.
+    bridge.updateVocalisHealth({ status: "disconnected", lastError: "socket closed" });
+    const becameUnhealthy = await sse.nextEvent();
+    expect(becameUnhealthy?.event).toBe("vocalis_health");
+    expect(becameUnhealthy?.data).toMatchObject({
+      status: "disconnected",
+      healthy: false,
+    });
+
+    await sse.cancel();
+  });
+
   test("routes multi-device full_line and outbound_companion concurrently with role boundaries", async () => {
     const COMPANION_ID = "galaxy-s26-ultra";
     const UNASSIGNED_ID = "random-phone";
