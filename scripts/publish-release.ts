@@ -304,8 +304,10 @@ export async function verifyPublishedReleaseOverHttps(options: {
     if (name === linuxArchiveName) linuxArchiveSize = size;
   }
 
-  if (linuxArch && expectedLinuxPublicKeyBase64) {
+  if (expectedLinuxPublicKeyBase64 !== undefined || record.linuxSigner !== undefined) {
     if (
+      !linuxArch ||
+      !expectedLinuxPublicKeyBase64 ||
       !record.linuxSigner ||
       !linuxArchiveName ||
       !linuxSigName ||
@@ -367,26 +369,27 @@ async function build(config: PublishConfig, identity: AndroidReleaseIdentity) {
   const files = join(output, "channel");
   await mkdir(files, { recursive: true });
 
+  const sdk = process.env.ANDROID_HOME;
+  if (!sdk) throw new Error("Set ANDROID_HOME on the release Mac");
+  const properties =
+    process.env.OVERSEER_ANDROID_SIGNING_PROPERTIES ??
+    join(homedir(), ".config/overseer/releases/android-signing.properties");
+  if (!existsSync(properties)) throw new Error("Android release signing properties are missing");
+  const tools = (await readdir(join(sdk, "build-tools")))
+    .filter((x) => /^\d+\.\d+\.\d+$/.test(x))
+    .toSorted((a, b) => a.localeCompare(b, "en", { numeric: true }))
+    .at(-1);
+  if (!tools) throw new Error("Android SDK Build Tools are missing");
+  const tool = (name: string) => join(sdk, "build-tools", tools, name);
+  // Both builds embed the origin this publish verifies, whatever their own config says.
+  const optional = readOptionalReleaseConfig("OVERSEER_ARCORE_API_KEY");
+  const env = { ...process.env, OVERSEER_UPDATES_ORIGIN: baseUrl };
+
   const linuxPromise = config.linuxBuildHost
     ? buildRemoteLinuxArchive(config, identity, files, config.linuxSigning!.publicKeyBase64)
     : undefined;
 
   const { primary, background: linuxResult } = await runWithBackgroundTask(async () => {
-    const sdk = process.env.ANDROID_HOME;
-    if (!sdk) throw new Error("Set ANDROID_HOME on the release Mac");
-    const properties =
-      process.env.OVERSEER_ANDROID_SIGNING_PROPERTIES ??
-      join(homedir(), ".config/overseer/releases/android-signing.properties");
-    if (!existsSync(properties)) throw new Error("Android release signing properties are missing");
-    const tools = (await readdir(join(sdk, "build-tools")))
-      .filter((x) => /^\d+\.\d+\.\d+$/.test(x))
-      .toSorted((a, b) => a.localeCompare(b, "en", { numeric: true }))
-      .at(-1);
-    if (!tools) throw new Error("Android SDK Build Tools are missing");
-    const tool = (name: string) => join(sdk, "build-tools", tools, name);
-    // Both builds embed the origin this publish verifies, whatever their own config says.
-    const optional = readOptionalReleaseConfig("OVERSEER_ARCORE_API_KEY");
-    const env = { ...process.env, OVERSEER_UPDATES_ORIGIN: baseUrl };
     await $`bun run release:mac --publishable --output ${mac}`.cwd(root).env(env);
     const macRequirement = (await $`codesign -dr- ${join(mac, "Overseer.app")}`.quiet())
       .text()
@@ -524,6 +527,11 @@ async function publish(tag: string) {
   const args = ["--release-tag", tag, "--source-commit", head];
   const identity = await inspectAndroidReleaseIdentity(args);
   let record: ReleaseRecord | null = JSON.parse(await channel(config, "inspect", identity));
+  if (record && record.linuxSigner && !config.linuxSigning) {
+    throw new Error(
+      `Registered release ${tag} is signed (linuxSigner=${record.linuxSigner}) and requires a configured Linux signing key to verify`,
+    );
+  }
   if (record && config.linuxBuildHost) {
     const expectedLinuxArch = config.linuxArch ?? "x64";
     if (record.linuxArch !== expectedLinuxArch) {

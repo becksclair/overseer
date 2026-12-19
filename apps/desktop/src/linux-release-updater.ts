@@ -122,7 +122,7 @@ export function parseLinuxUpdateFeed(
     throw new Error("Linux update artifact URL is outside the configured release origin");
   }
 
-  if (pinnedPublicKey !== undefined && pinnedPublicKey.length > 0) {
+  if (pinnedPublicKey !== undefined) {
     fingerprintEd25519SpkiBase64(pinnedPublicKey);
     if (!signature || !signer) {
       throw new Error("Linux update feed is missing required signature or signer");
@@ -381,7 +381,8 @@ export async function stageLinuxUpdate(options: {
         maxDurationMs: options.downloadMaxDurationMs,
       },
     );
-    if (options.pinnedPublicKey !== undefined && options.pinnedPublicKey.length > 0) {
+    if (options.pinnedPublicKey !== undefined) {
+      fingerprintEd25519SpkiBase64(options.pinnedPublicKey);
       const targetArch = options.arch ?? process.arch;
       if (!options.feed.signature || !options.feed.signer) {
         throw new Error("Linux update is missing required signature or signer");
@@ -496,13 +497,16 @@ export function installLinuxReleaseUpdater(
     updatesOrigin?: string;
     pinnedPublicKey?: string;
     fetchImpl?: typeof fetch;
+    platform?: NodeJS.Platform;
   },
 ): void {
   const { app, ipcMain } = electron;
   const rawOrigin =
     overrides?.updatesOrigin ??
     (typeof OVERSEER_UPDATES_ORIGIN === "string" ? OVERSEER_UPDATES_ORIGIN : "");
-  if (process.platform !== "linux" || !app.isPackaged || !rawOrigin) return;
+  if ((overrides?.platform ?? process.platform) !== "linux" || !app.isPackaged || !rawOrigin) {
+    return;
+  }
 
   const pinnedPublicKey = (
     overrides?.pinnedPublicKey ??

@@ -568,6 +568,37 @@ describe("linux-release-updater", () => {
       return new Response("{}", { status: 200 });
     }) as unknown as typeof fetch;
 
+    // Explicitly empty pinnedPublicKey must fail closed (not silently bypass verification).
+    expect(() =>
+      parseLinuxUpdateFeed(
+        {
+          version: "10.24.0",
+          name: "Overseer 10.24.0",
+          url: `${origin}/releases/v10.24.0/Overseer-10.24.0-linux-x64.tar.gz`,
+          sha256,
+          size: bytes.byteLength,
+        },
+        origin,
+        "x64",
+        "",
+      ),
+    ).toThrow();
+    await expect(
+      stageLinuxUpdate({
+        feed: {
+          version: "10.24.0",
+          name: "Overseer 10.24.0",
+          url: `${origin}/releases/v10.24.0/Overseer-10.24.0-linux-x64.tar.gz`,
+          sha256,
+          size: bytes.byteLength,
+        },
+        installRoot,
+        arch: "x64",
+        pinnedPublicKey: "",
+        fetchImpl: (async () => new Response(bytes, { status: 200 })) as unknown as typeof fetch,
+      }),
+    ).rejects.toThrow();
+
     installLinuxReleaseUpdater(
       fakeWindow,
       () => {},
@@ -577,6 +608,7 @@ describe("linux-release-updater", () => {
         updatesOrigin: origin,
         pinnedPublicKey: "",
         fetchImpl: spyFetch,
+        platform: "linux",
       },
     );
     installLinuxReleaseUpdater(
@@ -588,6 +620,7 @@ describe("linux-release-updater", () => {
         updatesOrigin: origin,
         pinnedPublicKey: "not-a-valid-ed25519-key",
         fetchImpl: spyFetch,
+        platform: "linux",
       },
     );
     await Bun.sleep(20);
