@@ -25,7 +25,7 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseEnv } from "node:util";
 import { resolveAndroidReleaseIdentity } from "./android-release-version";
-import { readReleaseConfig } from "./release-config";
+import { readOptionalReleaseConfig, readReleaseConfig } from "./release-config";
 
 export const DAY_SEC = 86_400;
 export const RENEW_WINDOW_SEC = 2 * DAY_SEC;
@@ -236,7 +236,8 @@ export function decideIpadSyncAction(input: {
         targetVersion: input.stable.version,
         targetCommit: input.stable.commit,
         targetBuildNumber: input.stable.versionCode,
-        minExpirySec: input.nowSec + MIN_NEW_LIFE_SEC,
+        minExpirySec:
+          renewalDue || input.force ? minRenewalExpiry : input.nowSec + RENEW_WINDOW_SEC,
         knownExpirySec,
         reason: `newer stable release ${input.stable.version} (installed ${input.installed.version})`,
       };
@@ -352,6 +353,68 @@ export function profileMatchesTarget(
     profile.applicationIdentifier === `${target.teamId}.${target.bundleId}` &&
     profile.getTaskAllow === true
   );
+}
+
+export function isXcodeSigningAccountError(reason: string): boolean {
+  return /\b(?:no accounts|add a new account|session has expired|authentication failed|no signing certificate|sign in.*xcode)\b/i.test(
+    reason,
+  );
+}
+
+export function shouldNotifyIpadFailure(input: {
+  mode: UpdaterMode;
+  remainingSec: number;
+  reason: string;
+}): boolean {
+  if (input.mode !== "sync") return false;
+  if (input.remainingSec < ALERT_WINDOW_SEC) return true;
+  return isXcodeSigningAccountError(input.reason) && input.remainingSec <= RENEW_WINDOW_SEC;
+}
+
+export function formatIpadFailureNotification(deviceName: string, reason: string): string {
+  if (isXcodeSigningAccountError(reason)) {
+    return `Sign into your Apple account in Xcode Settings → Accounts so Svartal can renew Overseer on ${deviceName}. Retrying automatically.`;
+  }
+  if (reason.toLowerCase().includes("active")) {
+    return `Close Overseer on ${deviceName} so Svartal can update and renew it. Retrying automatically.`;
+  }
+  return `Keep ${deviceName} on home Wi-Fi near Svartal and check Xcode signing if needed. Retrying automatically.`;
+}
+
+export function formatXcodebuildFailure(
+  exitCode: number,
+  stdout: string,
+  stderr: string,
+  redactValues: string[] = [],
+): string {
+  let raw = `${stdout}\n${stderr}`;
+  for (const secret of redactValues) {
+    if (secret) raw = raw.replaceAll(secret, "[redacted]");
+  }
+  const combined = raw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const errorDetails: string[] = [];
+  const seen = new Set<string>();
+  for (const line of combined) {
+    const match = /\berror:\s*(.+)$/i.exec(line);
+    if (!match) continue;
+    const detail = match[1]!
+      .replace(/\s*\(in target '[^']+' from project '[^']+'\)\s*$/i, "")
+      .trim();
+    if (!detail || seen.has(detail)) continue;
+    seen.add(detail);
+    errorDetails.push(detail);
+    if (errorDetails.length >= 4) break;
+  }
+  if (errorDetails.length > 0) {
+    return `xcodebuild failed (${exitCode}): ${errorDetails.join(" | ").slice(0, 400)}`;
+  }
+  const fallback = combined.slice(-3).join(" | ").slice(0, 400);
+  return fallback
+    ? `xcodebuild failed (${exitCode}): ${fallback}`
+    : `xcodebuild failed (${exitCode})`;
 }
 
 export function isSingleDeviceLocalProfile(
@@ -1071,9 +1134,57 @@ async function buildCandidateApp(
 
     const derivedData = join(tempRoot, "derived");
     const configuration = "Release";
-    await $`xcodebuild -quiet -project apps/android/ios/App/App.xcodeproj -scheme App -configuration ${configuration} -destination ${`platform=iOS,id=${config.deviceId}`} -derivedDataPath ${derivedData} -allowProvisioningUpdates -allowProvisioningDeviceRegistration ${`DEVELOPMENT_TEAM=${config.teamId}`} ${`MARKETING_VERSION=${plan.targetVersion}`} ${`CURRENT_PROJECT_VERSION=${plan.targetBuildNumber}`} build`
-      .cwd(tempRoot)
-      .quiet();
+    const xcconfigArgs: string[] = [];
+    const arcoreIosKey = readOptionalReleaseConfig(
+      "OVERSEER_ARCORE_IOS_API_KEY",
+    ).OVERSEER_ARCORE_IOS_API_KEY;
+    if (arcoreIosKey) {
+      const xcconfigPath = join(tempRoot, "arcore.xcconfig");
+      await writeFile(xcconfigPath, `OVERSEER_ARCORE_IOS_API_KEY = ${arcoreIosKey}\n`, {
+        mode: 0o600,
+      });
+      xcconfigArgs.push("-xcconfig", xcconfigPath);
+    }
+
+    const xcodeProc = Bun.spawn(
+      [
+        "xcodebuild",
+        "-quiet",
+        "-project",
+        "apps/android/ios/App/App.xcodeproj",
+        "-scheme",
+        "App",
+        "-configuration",
+        configuration,
+        "-destination",
+        `platform=iOS,id=${config.deviceId}`,
+        "-derivedDataPath",
+        derivedData,
+        ...xcconfigArgs,
+        "-allowProvisioningUpdates",
+        "-allowProvisioningDeviceRegistration",
+        `DEVELOPMENT_TEAM=${config.teamId}`,
+        `MARKETING_VERSION=${plan.targetVersion}`,
+        `CURRENT_PROJECT_VERSION=${plan.targetBuildNumber}`,
+        "build",
+      ],
+      { cwd: tempRoot, stdout: "pipe", stderr: "pipe" },
+    );
+    const [xcodeStdout, xcodeStderr, xcodeExit] = await Promise.all([
+      new Response(xcodeProc.stdout).text(),
+      new Response(xcodeProc.stderr).text(),
+      xcodeProc.exited,
+    ]);
+    if (xcodeExit !== 0) {
+      throw new Error(
+        formatXcodebuildFailure(
+          xcodeExit,
+          xcodeStdout,
+          xcodeStderr,
+          arcoreIosKey ? [arcoreIosKey] : [],
+        ),
+      );
+    }
 
     const builtApp = join(derivedData, `Build/Products/${configuration}-iphoneos/App.app`);
     const expiresSec = await verifyBuiltApp(builtApp, config, {
@@ -1285,13 +1396,11 @@ async function runCli(argv: string[]): Promise<number> {
   }
 
   const maybeNotifyExpiring = async (remainingSec: number, reason: string) => {
-    if (mode !== "sync" || remainingSec >= ALERT_WINDOW_SEC) return;
+    if (!shouldNotifyIpadFailure({ mode, remainingSec, reason })) return;
     const now = Math.floor(Date.now() / 1000);
     const alertStat = await stat(alertPath).catch(() => null);
     if (alertStat && now - alertStat.mtimeMs / 1000 <= ALERT_COOLDOWN_SEC) return;
-    const msg = reason.toLowerCase().includes("active")
-      ? `Close Overseer on ${config.deviceName} so Svartal can update and renew it. Retrying automatically.`
-      : `Keep ${config.deviceName} on home Wi-Fi near Svartal and check Xcode signing if needed. Retrying automatically.`;
+    const msg = formatIpadFailureNotification(config.deviceName, reason);
     await $`osascript -e ${`display notification ${JSON.stringify(msg)} with title "Overseer iPad update needs attention"`}`
       .quiet()
       .nothrow();

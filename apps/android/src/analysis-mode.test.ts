@@ -119,4 +119,17 @@ describe("Android / iPadOS Analysis Mode UI wiring and CSS invariants", () => {
     expect(css).toContain("@media (forced-colors: active)");
     expect(css).toContain("outline: 3px solid var(--t3-focus)");
   });
+
+  test("iPadOS VoicePeer.swift enforces outputEnabled audio gate across setAudio, answer, and remote track callbacks", async () => {
+    const swift = await Bun.file(new URL("../ios/App/App/VoicePeer.swift", import.meta.url)).text();
+
+    expect(swift).toContain("private var outputEnabled = true");
+    expect(swift).toContain('outputEnabled = call.getBool("outputEnabled") ?? true');
+    expect(swift).toContain('microphone.isEnabled = call.getBool("inputEnabled") ?? true');
+    expect(swift).toContain("let targetVolume = outputEnabled ? outputGain : 0.0");
+    expect(swift).toContain("audioTrack.isEnabled = outputEnabled");
+    expect(swift).toContain("audioTrack.source.volume = targetVolume");
+    expect(swift).toContain("didStartReceivingOn transceiver: RTCRtpTransceiver");
+    expect(swift).not.toContain("guard let peer, outputGain != 1.0 else { return }");
+  });
 });
