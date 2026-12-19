@@ -6,6 +6,7 @@ import { createConnection } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import { deflateSync, inflateSync } from "node:zlib";
 import {
   linuxDesktopAppIdCandidates,
   normalizeDesktopAppId,
@@ -358,6 +359,156 @@ export function mapLogicalRectToPhysicalCrop(input: {
   return { x, y, width, height };
 }
 
+const PNG_CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i += 1) {
+    let c = i;
+    for (let k = 0; k < 8; k += 1) {
+      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function pngCrc32(buf: Buffer): number {
+  let crc = 0xffffffff;
+  for (let i = 0; i < buf.length; i += 1) {
+    crc = PNG_CRC32_TABLE[(crc ^ buf[i]!) & 0xff]! ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function makePngChunk(type: string, data: Buffer): Buffer {
+  const typeBuf = Buffer.from(type, "ascii");
+  const lenBuf = Buffer.alloc(4);
+  lenBuf.writeUInt32BE(data.length, 0);
+  const crcBuf = Buffer.alloc(4);
+  crcBuf.writeUInt32BE(pngCrc32(Buffer.concat([typeBuf, data])), 0);
+  return Buffer.concat([lenBuf, typeBuf, data, crcBuf]);
+}
+
+function paethPredictor(a: number, b: number, c: number): number {
+  const p = a + b - c;
+  const pa = Math.abs(p - a);
+  const pb = Math.abs(p - b);
+  const pc = Math.abs(p - c);
+  if (pa <= pb && pa <= pc) return a;
+  if (pb <= pc) return b;
+  return c;
+}
+
+function cropStandardPngInMemory(png: Buffer, rect: MacRegionRect): Buffer | undefined {
+  if (png.length < 33 || !png.subarray(0, 8).equals(PNG_SIGNATURE)) return undefined;
+  let offset = 8;
+  let width = 0;
+  let height = 0;
+  let bitDepth = 0;
+  let colorType = 0;
+  let sawIhdr = false;
+  let sawIend = false;
+  const idatParts: Buffer[] = [];
+  while (offset + 12 <= png.length) {
+    const length = png.readUInt32BE(offset);
+    const type = png.subarray(offset + 4, offset + 8).toString("ascii");
+    const dataStart = offset + 8;
+    const dataEnd = dataStart + length;
+    if (dataEnd + 4 > png.length) return undefined;
+    const data = png.subarray(dataStart, dataEnd);
+    if (type === "IHDR") {
+      if (length !== 13 || sawIhdr) return undefined;
+      width = data.readUInt32BE(0);
+      height = data.readUInt32BE(4);
+      bitDepth = data[8]!;
+      colorType = data[9]!;
+      const compression = data[10]!;
+      const filter = data[11]!;
+      const interlace = data[12]!;
+      if (
+        bitDepth !== 8 ||
+        (colorType !== 2 && colorType !== 6) ||
+        compression !== 0 ||
+        filter !== 0 ||
+        interlace !== 0
+      ) {
+        return undefined;
+      }
+      sawIhdr = true;
+    } else if (type === "IDAT") {
+      idatParts.push(data);
+    } else if (type === "IEND") {
+      sawIend = true;
+      break;
+    }
+    offset = dataEnd + 4;
+  }
+  if (!sawIhdr || !sawIend || idatParts.length === 0) return undefined;
+  const bpp = colorType === 6 ? 4 : 3;
+  const stride = width * bpp;
+  const expectedRawBytes = height * (1 + stride);
+  if (expectedRawBytes <= 0 || expectedRawBytes > 64 * 1024 * 1024) return undefined;
+
+  let inflated: Buffer | undefined;
+  let decoded: Buffer | undefined;
+  let outRaw: Buffer | undefined;
+  try {
+    inflated = inflateSync(Buffer.concat(idatParts), { maxOutputLength: expectedRawBytes });
+    if (inflated.length !== expectedRawBytes) return undefined;
+    decoded = Buffer.alloc(height * stride);
+    for (let y = 0; y < height; y += 1) {
+      const srcRowStart = y * (1 + stride);
+      const filterType = inflated[srcRowStart]!;
+      const dstRowStart = y * stride;
+      const prevRowStart = (y - 1) * stride;
+      for (let x = 0; x < stride; x += 1) {
+        const rawByte = inflated[srcRowStart + 1 + x]!;
+        const left = x >= bpp ? decoded[dstRowStart + x - bpp]! : 0;
+        const up = y > 0 ? decoded[prevRowStart + x]! : 0;
+        const upLeft = y > 0 && x >= bpp ? decoded[prevRowStart + x - bpp]! : 0;
+        let recon: number;
+        if (filterType === 0) recon = rawByte;
+        else if (filterType === 1) recon = (rawByte + left) & 0xff;
+        else if (filterType === 2) recon = (rawByte + up) & 0xff;
+        else if (filterType === 3) recon = (rawByte + ((left + up) >>> 1)) & 0xff;
+        else if (filterType === 4) recon = (rawByte + paethPredictor(left, up, upLeft)) & 0xff;
+        else return undefined;
+        decoded[dstRowStart + x] = recon;
+      }
+    }
+
+    const cropStride = rect.width * bpp;
+    outRaw = Buffer.alloc(rect.height * (1 + cropStride));
+    for (let row = 0; row < rect.height; row += 1) {
+      const dstStart = row * (1 + cropStride);
+      outRaw[dstStart] = 0;
+      const srcStart = (rect.y + row) * stride + rect.x * bpp;
+      decoded.copy(outRaw, dstStart + 1, srcStart, srcStart + cropStride);
+    }
+
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(rect.width, 0);
+    ihdr.writeUInt32BE(rect.height, 4);
+    ihdr[8] = 8;
+    ihdr[9] = colorType;
+    ihdr[10] = 0;
+    ihdr[11] = 0;
+    ihdr[12] = 0;
+    const compressed = deflateSync(outRaw);
+    return Buffer.concat([
+      PNG_SIGNATURE,
+      makePngChunk("IHDR", ihdr),
+      makePngChunk("IDAT", compressed),
+      makePngChunk("IEND", Buffer.alloc(0)),
+    ]);
+  } catch {
+    return undefined;
+  } finally {
+    inflated?.fill(0);
+    decoded?.fill(0);
+    outRaw?.fill(0);
+  }
+}
+
 export async function defaultCropPng(
   png: Buffer,
   rect: MacRegionRect,
@@ -392,6 +543,19 @@ export async function defaultCropPng(
     }
   } catch {
     // Outside Electron.
+  }
+
+  const inMemory = cropStandardPngInMemory(png, physicalRect);
+  if (inMemory) {
+    const croppedDims = parsePngDimensions(inMemory);
+    if (
+      croppedDims &&
+      croppedDims.width === physicalRect.width &&
+      croppedDims.height === physicalRect.height
+    ) {
+      return inMemory;
+    }
+    inMemory.fill(0);
   }
 
   const dir = await mkdtemp(path.join(tmpdir(), "overseer-crop-"));
