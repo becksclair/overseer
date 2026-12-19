@@ -177,6 +177,55 @@ function variantForAction(kind: PhoneInboxActionKind): "default" | "outline" | "
   return "default";
 }
 
+const TRANSCRIPT_REVEAL_BATCH = 30;
+
+function PhoneInboxTranscript({ entries }: { entries: readonly PhoneLineTranscriptEntry[] }) {
+  const [visibleCount, setVisibleCount] = useState(TRANSCRIPT_REVEAL_BATCH);
+  const transcriptId = useId();
+  const hiddenCount = Math.max(0, entries.length - visibleCount);
+  const visibleEntries = hiddenCount > 0 ? entries.slice(hiddenCount) : entries;
+
+  return (
+    <details className="phone-inbox__transcript" aria-controls={transcriptId}>
+      <summary className="phone-inbox__transcript-summary">
+        <ChevronDown size={14} aria-hidden="true" />
+        <span>Scrubbed transcript ({entries.length})</span>
+      </summary>
+      <p className="phone-inbox__transcript-note">
+        Passphrase-scrubbed. Call audio is not recorded.
+      </p>
+      {hiddenCount > 0 && (
+        <div className="phone-inbox__transcript-controls">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="phone-inbox__transcript-earlier"
+            onClick={() =>
+              setVisibleCount((count) => Math.min(entries.length, count + TRANSCRIPT_REVEAL_BATCH))
+            }
+          >
+            Show {Math.min(TRANSCRIPT_REVEAL_BATCH, hiddenCount)} earlier
+          </Button>
+          <span className="phone-inbox__transcript-window">
+            Showing latest {visibleEntries.length} of {entries.length}
+          </span>
+        </div>
+      )}
+      <ol id={transcriptId} className="phone-inbox__transcript-list">
+        {visibleEntries.map((entry) => (
+          <li key={entry.id} className="phone-inbox__turn" data-role={entry.role}>
+            <span className="phone-inbox__turn-role">{TRANSCRIPT_ROLE_LABELS[entry.role]}</span>
+            <span className="phone-inbox__turn-text" dir="auto">
+              {entry.text}
+            </span>
+          </li>
+        ))}
+      </ol>
+    </details>
+  );
+}
+
 export function PhoneInboxItemCard({
   item,
   focused = false,
@@ -194,7 +243,6 @@ export function PhoneInboxItemCard({
   const [status, setStatus] = useState("");
   const [expired, setExpired] = useState(() => item.state === "expired" || isPast(item.expiresAt));
   const inFlightRef = useRef(false);
-  const transcriptId = useId();
 
   useEffect(() => {
     if (item.state === "expired") return;
@@ -375,25 +423,7 @@ export function PhoneInboxItemCard({
       )}
 
       {item.scrubbedTranscript && item.scrubbedTranscript.length > 0 && (
-        <details className="phone-inbox__transcript" aria-controls={transcriptId}>
-          <summary className="phone-inbox__transcript-summary">
-            <ChevronDown size={14} aria-hidden="true" />
-            <span>Scrubbed transcript ({item.scrubbedTranscript.length})</span>
-          </summary>
-          <p className="phone-inbox__transcript-note">
-            Passphrase-scrubbed. Call audio is not recorded.
-          </p>
-          <ol id={transcriptId} className="phone-inbox__transcript-list">
-            {item.scrubbedTranscript.map((entry) => (
-              <li key={entry.id} className="phone-inbox__turn" data-role={entry.role}>
-                <span className="phone-inbox__turn-role">{TRANSCRIPT_ROLE_LABELS[entry.role]}</span>
-                <span className="phone-inbox__turn-text" dir="auto">
-                  {entry.text}
-                </span>
-              </li>
-            ))}
-          </ol>
-        </details>
+        <PhoneInboxTranscript entries={item.scrubbedTranscript} />
       )}
 
       {((item.linkedCalendarEventId && onOpenCalendarEvent) ||

@@ -1349,16 +1349,73 @@ function briefToSnapshot(
   };
 }
 
+// Matches `phoneLineTranscriptEntrySchema.text` max in @overseer/protocol.
+const MAX_SCRUBBED_TRANSCRIPT_ENTRY_CHARS = 8_000;
+
+function splitScrubbedTranscriptText(text: string, maxChars: number): string[] {
+  if (!text) return [];
+  if (text.length <= maxChars) return [text];
+  const chunks: string[] = [];
+  let current = "";
+  const flush = () => {
+    if (current) {
+      chunks.push(current);
+      current = "";
+    }
+  };
+  const appendCodePoints = (value: string) => {
+    for (const codePoint of value) {
+      if (current.length + codePoint.length > maxChars) flush();
+      current += codePoint;
+    }
+  };
+  const segmenter =
+    typeof Intl.Segmenter === "function"
+      ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
+      : null;
+  if (!segmenter) {
+    appendCodePoints(text);
+    flush();
+    return chunks;
+  }
+  for (const { segment } of segmenter.segment(text)) {
+    if (segment.length > maxChars) {
+      flush();
+      appendCodePoints(segment);
+      continue;
+    }
+    if (current.length + segment.length > maxChars) flush();
+    current += segment;
+  }
+  flush();
+  return chunks;
+}
+
+function buildTranscriptChunkId(baseId: string, part: number, total: number): string {
+  const suffix = `#${part}/${total}`;
+  const maxBaseChars = Math.max(1, 160 - suffix.length);
+  let clippedBase = "";
+  for (const char of baseId) {
+    if (clippedBase.length + char.length > maxBaseChars) break;
+    clippedBase += char;
+  }
+  return `${clippedBase || "evt"}${suffix}`;
+}
+
 function buildScrubbedTranscriptEntries(
   events: readonly EventEnvelope[],
   scrub: (text: string) => string,
   fallbackIso: string,
 ): PhoneLineTranscriptEntry[] {
   const entries: PhoneLineTranscriptEntry[] = [];
+  let includedTurns = 0;
   for (const event of events) {
     if (event.type !== "UserTurnFinal" && event.type !== "AssistantTurnFinal") continue;
-    const text = truncateChars(collapseWhitespace(scrub(event.payload.text)), 1_000);
+    if (typeof event.payload.text !== "string") continue;
+    // Scrub the complete turn before chunking so secrets spanning a chunk boundary are removed.
+    const text = collapseWhitespace(scrub(event.payload.text));
     if (!text) continue;
+    includedTurns += 1;
     const createdAt =
       typeof event.createdAt === "string" && Number.isFinite(Date.parse(event.createdAt))
         ? new Date(Date.parse(event.createdAt)).toISOString()
@@ -1366,15 +1423,19 @@ function buildScrubbedTranscriptEntries(
     const sequence =
       typeof event.sequence === "number" && Number.isInteger(event.sequence) && event.sequence >= 0
         ? event.sequence
-        : entries.length + 1;
-    entries.push({
-      id: event.eventId || `evt-${entries.length + 1}`,
-      role: event.type === "UserTurnFinal" ? "caller" : "assistant",
-      text,
-      createdAt,
-      sequence,
+        : includedTurns;
+    const baseId = event.eventId || `evt-${includedTurns}`;
+    const role = event.type === "UserTurnFinal" ? "caller" : "assistant";
+    const chunks = splitScrubbedTranscriptText(text, MAX_SCRUBBED_TRANSCRIPT_ENTRY_CHARS);
+    chunks.forEach((chunk, index) => {
+      entries.push({
+        id: chunks.length === 1 ? baseId : buildTranscriptChunkId(baseId, index + 1, chunks.length),
+        role,
+        text: chunk,
+        createdAt,
+        sequence,
+      });
     });
-    if (entries.length >= 100) break;
   }
   return entries;
 }

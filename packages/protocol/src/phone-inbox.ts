@@ -85,7 +85,7 @@ export const phoneInboxItemSchema = z
     lockScreenSummary: lockScreenSafeString(160),
     agreements: z.array(boundedSafeString(300)).max(16).optional(),
     openItems: z.array(boundedSafeString(300)).max(16).optional(),
-    scrubbedTranscript: z.array(phoneLineTranscriptEntrySchema).max(200).optional(),
+    scrubbedTranscript: z.array(phoneLineTranscriptEntrySchema).optional(),
     linkedCalendarEventId: boundedSafeString(200).optional(),
     linkedNowFollowupId: boundedSafeString(128).optional(),
     decisionCardId: boundedSafeString(128).optional(),
