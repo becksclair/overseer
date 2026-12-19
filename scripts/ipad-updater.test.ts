@@ -5,12 +5,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   ALERT_WINDOW_SEC,
+  candidateMetadataMatches,
   canSkipDevicePoll,
   compareSemver,
   computeIosBuildNumber,
   DAY_SEC,
   decideIpadSyncAction,
   evaluateDeviceIdle,
+  fingerprintArcoreKey,
   formatIpadFailureNotification,
   formatXcodebuildFailure,
   isSingleDeviceLocalProfile,
@@ -432,6 +434,43 @@ describe("ipad-updater pure logic", () => {
     ).toBe(false);
     expect(formatIpadFailureNotification("Skadi", formatted)).toContain(
       "Xcode Settings → Accounts",
+    );
+  });
+
+  test("invalidates cached candidate reuse when ARCore iOS key presence or value changes", () => {
+    const keyHashA = fingerprintArcoreKey("AIzaSyTestKeyA1234567890");
+    const keyHashB = fingerprintArcoreKey("AIzaSyTestKeyB1234567890");
+    expect(keyHashA).toMatch(/^[0-9a-f]{64}$/);
+    expect(keyHashA).not.toBe(keyHashB);
+    expect(fingerprintArcoreKey(undefined)).toBeNull();
+    expect(fingerprintArcoreKey("   ")).toBeNull();
+
+    const baseExpected = {
+      version: "10.27.0",
+      buildNumber: 10_027_001,
+      commit: COMMIT_B,
+      arcoreKeyHash: keyHashA,
+    };
+    const legacyMeta = {
+      version: "10.27.0",
+      buildNumber: 10_027_001,
+      commit: COMMIT_B,
+    };
+    expect(candidateMetadataMatches(legacyMeta, baseExpected)).toBe(false);
+    expect(candidateMetadataMatches({ ...legacyMeta, arcoreKeyHash: keyHashA }, baseExpected)).toBe(
+      true,
+    );
+    expect(candidateMetadataMatches({ ...legacyMeta, arcoreKeyHash: keyHashB }, baseExpected)).toBe(
+      false,
+    );
+    expect(
+      candidateMetadataMatches(
+        { ...legacyMeta, arcoreKeyHash: keyHashA },
+        { ...baseExpected, arcoreKeyHash: null },
+      ),
+    ).toBe(false);
+    expect(candidateMetadataMatches(legacyMeta, { ...baseExpected, arcoreKeyHash: null })).toBe(
+      true,
     );
   });
 });

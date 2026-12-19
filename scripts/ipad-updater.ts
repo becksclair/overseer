@@ -8,6 +8,7 @@
  * session/recent HTTP activity), and pushes the update wirelessly via `xcrun devicectl`.
  */
 import { $ } from "bun";
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import {
   copyFile,
@@ -352,6 +353,37 @@ export function profileMatchesTarget(
     profile.provisionedDevices.includes(target.deviceId) &&
     profile.applicationIdentifier === `${target.teamId}.${target.bundleId}` &&
     profile.getTaskAllow === true
+  );
+}
+
+export interface CandidateMeta {
+  version: string;
+  buildNumber: number;
+  commit: string;
+  arcoreKeyHash?: string | null;
+}
+
+export function fingerprintArcoreKey(key: string | undefined): string | null {
+  const trimmed = key?.trim();
+  if (!trimmed) return null;
+  return createHash("sha256").update(trimmed).digest("hex");
+}
+
+export function candidateMetadataMatches(
+  meta: Partial<CandidateMeta>,
+  expected: {
+    version: string;
+    buildNumber: number;
+    commit: string | null;
+    arcoreKeyHash: string | null;
+  },
+): meta is CandidateMeta {
+  return (
+    meta.version === expected.version &&
+    meta.buildNumber === expected.buildNumber &&
+    typeof meta.commit === "string" &&
+    (!expected.commit || meta.commit === expected.commit) &&
+    (meta.arcoreKeyHash ?? null) === expected.arcoreKeyHash
   );
 }
 
@@ -723,6 +755,7 @@ print(json.dumps({
     "CFBundleIdentifier": info.get("CFBundleIdentifier"),
     "CFBundleShortVersionString": info.get("CFBundleShortVersionString"),
     "CFBundleVersion": str(info.get("CFBundleVersion") or ""),
+    "OverseerARCoreAPIKey": str(info.get("OverseerARCoreAPIKey") or ""),
 }))
 `;
 
@@ -736,6 +769,7 @@ async function parseInfoPlist(path: string): Promise<{
   CFBundleIdentifier: string;
   CFBundleShortVersionString: string;
   CFBundleVersion: string;
+  OverseerARCoreAPIKey: string;
 }> {
   const raw = await readFile(path);
   const parsed = await $`python3 -c ${INFO_PLIST_PARSER_PY} < ${raw}`.quiet();
@@ -1012,15 +1046,17 @@ export async function resolveGitCommitForTarget(
 async function verifyBuiltApp(
   appPath: string,
   config: IpadUpdaterConfig,
-  expected: { version: string; buildNumber: number },
+  expected: { version: string; buildNumber: number; arcoreKeyHash: string | null },
 ): Promise<number> {
   await $`codesign --verify --deep --strict ${appPath}`.quiet();
   const info = await parseInfoPlist(join(appPath, "Info.plist"));
   const profile = await parseProvisioningProfile(join(appPath, "embedded.mobileprovision"));
+  const arcoreKeyMatch = fingerprintArcoreKey(info.OverseerARCoreAPIKey) === expected.arcoreKeyHash;
   if (
     info.CFBundleIdentifier !== config.bundleId ||
     info.CFBundleShortVersionString !== expected.version ||
     info.CFBundleVersion !== String(expected.buildNumber) ||
+    !arcoreKeyMatch ||
     !profileMatchesTarget(profile, {
       teamId: config.teamId,
       deviceId: config.deviceId,
@@ -1028,7 +1064,7 @@ async function verifyBuiltApp(
     })
   ) {
     throw new Error(
-      `Signed build mismatch: got ${info.CFBundleIdentifier} ${info.CFBundleShortVersionString} (${info.CFBundleVersion})`,
+      `Signed build mismatch: got ${info.CFBundleIdentifier} ${info.CFBundleShortVersionString} (${info.CFBundleVersion}, arcoreKeyMatch=${arcoreKeyMatch})`,
     );
   }
   return profile.expirationSec;
@@ -1039,26 +1075,28 @@ async function buildCandidateApp(
   plan: Extract<SyncDecision, { action: "upgrade" | "renew" }>,
   nowSec: number,
   log: (msg: string) => void,
+  arcoreIosKey: string | undefined,
 ): Promise<{ appPath: string; expiresSec: number; commit: string }> {
   const candidatePath = join(config.stateDir, "candidate.app");
   const candidateMetaPath = join(config.stateDir, "candidate.json");
   const profilesDir = provisioningProfilesDir();
+  const expectedArcoreKeyHash = fingerprintArcoreKey(arcoreIosKey);
 
   if (existsSync(candidatePath) && existsSync(candidateMetaPath)) {
     try {
-      const meta = JSON.parse(await readFile(candidateMetaPath, "utf8")) as {
-        version: string;
-        buildNumber: number;
-        commit: string;
-      };
+      const meta = JSON.parse(await readFile(candidateMetaPath, "utf8")) as Partial<CandidateMeta>;
       if (
-        meta.version === plan.targetVersion &&
-        meta.buildNumber === plan.targetBuildNumber &&
-        (!plan.targetCommit || meta.commit === plan.targetCommit)
+        candidateMetadataMatches(meta, {
+          version: plan.targetVersion,
+          buildNumber: plan.targetBuildNumber,
+          commit: plan.targetCommit,
+          arcoreKeyHash: expectedArcoreKeyHash,
+        })
       ) {
         const exp = await verifyBuiltApp(candidatePath, config, {
           version: plan.targetVersion,
           buildNumber: plan.targetBuildNumber,
+          arcoreKeyHash: expectedArcoreKeyHash,
         });
         if (exp > plan.minExpirySec) {
           log(
@@ -1135,9 +1173,6 @@ async function buildCandidateApp(
     const derivedData = join(tempRoot, "derived");
     const configuration = "Release";
     const xcconfigArgs: string[] = [];
-    const arcoreIosKey = readOptionalReleaseConfig(
-      "OVERSEER_ARCORE_IOS_API_KEY",
-    ).OVERSEER_ARCORE_IOS_API_KEY;
     if (arcoreIosKey) {
       const xcconfigPath = join(tempRoot, "arcore.xcconfig");
       await writeFile(xcconfigPath, `OVERSEER_ARCORE_IOS_API_KEY = ${arcoreIosKey}\n`, {
@@ -1190,6 +1225,7 @@ async function buildCandidateApp(
     const expiresSec = await verifyBuiltApp(builtApp, config, {
       version: plan.targetVersion,
       buildNumber: plan.targetBuildNumber,
+      arcoreKeyHash: expectedArcoreKeyHash,
     });
     if (expiresSec <= plan.minExpirySec) {
       throw new Error(
@@ -1220,6 +1256,7 @@ async function buildCandidateApp(
         buildNumber: plan.targetBuildNumber,
         commit,
         expires: expiresSec,
+        arcoreKeyHash: expectedArcoreKeyHash,
       })}\n`,
       { mode: 0o600 },
     );
@@ -1486,8 +1523,20 @@ async function runCli(argv: string[]): Promise<number> {
       return newest > 0 ? newest : null;
     },
     prepareCandidate: (plan) =>
-      buildCandidateApp(config, plan, Math.floor(Date.now() / 1000), timestampLog),
-    verifyCandidate: (appPath, expected) => verifyBuiltApp(appPath, config, expected),
+      buildCandidateApp(
+        config,
+        plan,
+        Math.floor(Date.now() / 1000),
+        timestampLog,
+        readOptionalReleaseConfig("OVERSEER_ARCORE_IOS_API_KEY").OVERSEER_ARCORE_IOS_API_KEY,
+      ),
+    verifyCandidate: (appPath, expected) =>
+      verifyBuiltApp(appPath, config, {
+        ...expected,
+        arcoreKeyHash: fingerprintArcoreKey(
+          readOptionalReleaseConfig("OVERSEER_ARCORE_IOS_API_KEY").OVERSEER_ARCORE_IOS_API_KEY,
+        ),
+      }),
     installApp: async (appPath) => {
       const result = await devicectlJson<{
         installedApplications: Array<{ bundleID: string; installationURL: string }>;
