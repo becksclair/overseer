@@ -10,6 +10,7 @@ import { describeComputerObservation, type OperatorToolBinding } from "@overseer
 import { z } from "zod";
 import type { SpatialPoseSummary, SpatialTraceRing } from "./analysis-spatial-trace.ts";
 import type { AnalysisTurnLedger } from "./analysis-turn-ledger.ts";
+import type { AnalysisContextLedger } from "./analysis-context-ledger.ts";
 import { protectText } from "./diagnostic-note.ts";
 import { environmentSecrets, errorDetail, sanitize } from "./diagnostic-sanitize.ts";
 import { withoutTypedText } from "./diagnostic-tools.ts";
@@ -206,6 +207,7 @@ export type LiveVideoInspectionSnapshot = {
   note?: string | null;
 };
 
+export type ContextAtTurnInspector = Pick<AnalysisContextLedger, "inspect">;
 export type LiveVideoInspector = {
   inspect(
     sessionId: string,
@@ -221,6 +223,7 @@ export type AnalysisToolDeps = {
   flightRecorder?: FlightRecorderReader;
   spatialTrace?: Pick<SpatialTraceRing, "query">;
   liveVideoInspector?: LiveVideoInspector;
+  contextLedger?: ContextAtTurnInspector;
   subagents?: SubagentsInspector;
   usage?: UsageCostInspector;
   workGraph?: WorkGraphInspector;
@@ -256,6 +259,19 @@ const spatialHistoryArgs = z.strictObject({
   kind: z.enum(["all", "pose", "blur_drop", "turn", "look_ray", "vps_state"]).optional(),
   limit: z.number().int().min(1).max(60).optional(),
 });
+const contextArgs = z.strictObject({
+  turnId: z.string().min(1).max(160).optional(),
+  turnSeq: z.number().int().positive().optional(),
+  offsetFromLatest: z.number().int().nonnegative().optional(),
+  compareWithNow: z.boolean().optional(),
+});
+const inspectContextTool = {
+  name: "inspect_context_at_turn",
+  description:
+    "What was available when an ordinary spoken answer started? Use at most one selector (default latest). Compare with now by default. Tools are normal operator bindings, not proof of use. Memory counts retained briefing areas/items; status is latest lookup. Positive task deltas are later deliveries, not evidence for that answer.",
+  inputSchema: contextArgs,
+  validateRawArguments: true as const,
+};
 const liveVideoArgs = z.strictObject({});
 const sessionStateArgs = z.strictObject({});
 const workGraphArgs = z.strictObject({});
@@ -353,6 +369,7 @@ const analysisToolNames = new Set([
   inspectFlightRecorderTool.name,
   inspectSpatialHistoryTool.name,
   inspectLiveVideoTool.name,
+  inspectContextTool.name,
   inspectSubagentsTool.name,
   inspectUsageCostTool.name,
   inspectWorkGraphTool.name,
@@ -1681,6 +1698,7 @@ export function createAnalysisToolBinding(deps: AnalysisToolDeps): OperatorToolB
       inspectFlightRecorderTool,
       inspectSpatialHistoryTool,
       inspectLiveVideoTool,
+      ...(deps.contextLedger ? [inspectContextTool] : []),
       inspectSubagentsTool,
       inspectUsageCostTool,
       inspectWorkGraphTool,
@@ -1770,6 +1788,55 @@ export function createAnalysisToolBinding(deps: AnalysisToolDeps): OperatorToolB
         );
       }
 
+      if (name === inspectContextTool.name) {
+        const parsed = contextArgs.safeParse(rawArgs);
+        if (!parsed.success)
+          return denied("INVALID_ARGUMENTS", invalidArguments(name, parsed.error));
+        const { turnId, turnSeq, offsetFromLatest } = parsed.data;
+        if ([turnId, turnSeq, offsetFromLatest].filter((v) => v !== undefined).length > 1)
+          return denied("INVALID_ARGUMENTS", "Select only one turn.");
+        const inspected = deps.contextLedger?.inspect(deps.sessionId, parsed.data);
+        if (!inspected?.atTurn)
+          return sanitize(
+            {
+              sessionId: deps.sessionId,
+              available: false,
+              atTurn: null,
+              unknowns: inspected?.unknowns ?? ["ledger_unavailable"],
+            },
+            secrets(),
+          );
+        const nowMs = deps.now?.() ?? Date.now();
+        const local = (ms?: number | null) =>
+          ms == null
+            ? null
+            : formatAnalysisLocalTime(ms, nowMs, resolvedTimeZone(deps.timeZone), deps.locale);
+        const enrich = (record: Omit<typeof inspected.atTurn, "turnId" | "turnSeq">) => ({
+          ...record,
+          localTime: local(record.capturedAtMs),
+          visual: {
+            ...record.visual,
+            lastFrameLocalTime: local(record.visual.lastFrameTimestampMs),
+          },
+          compaction: {
+            ...record.compaction,
+            lastCompactionLocalTime: local(record.compaction.lastCompactionAtMs),
+          },
+          taskResultsTiming: record.taskResultsTiming.map((r) => ({
+            ...r,
+            localTime: local(r.arrivedAtMs),
+          })),
+        });
+        return sanitize(
+          {
+            sessionId: deps.sessionId,
+            ...inspected,
+            atTurn: enrich(inspected.atTurn),
+            ...(inspected.now && { now: enrich(inspected.now) }),
+          },
+          secrets(),
+        );
+      }
       if (name === inspectLiveVideoTool.name) {
         const parsed = liveVideoArgs.safeParse(rawArgs);
         if (!parsed.success)

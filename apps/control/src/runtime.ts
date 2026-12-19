@@ -21,6 +21,7 @@ import { createDesktopPhrases } from "./desktop-phrases.ts";
 import type { CameraSessions } from "./camera-sessions.ts";
 import { summarizeFramePose, type SpatialTraceRing } from "./analysis-spatial-trace.ts";
 import { AnalysisTurnLedger } from "./analysis-turn-ledger.ts";
+import { AnalysisContextLedger } from "./analysis-context-ledger.ts";
 import type { SessionFlightRecorder } from "./analysis-flight-recorder.ts";
 import { AnalysisModeCoordinator, type AnalysisBrainFactory } from "./analysis-mode.ts";
 import {
@@ -702,6 +703,7 @@ export type OperatorRuntimeOptions = Omit<
     ): boolean;
     /** Silent background for the voice model; see `prepare_context`. */
     addBackground?(input: {
+      onSent?: () => void;
       voiceSessionId: string;
       providerSessionId: string;
       brief: string;
@@ -1755,6 +1757,63 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         .catch((error: unknown) => options.onError?.(error));
     }
   };
+  const inspectNormalSessionToolNames = (
+    sessionId: string,
+    connection: OpenAiConnection,
+  ): string[] => {
+    const ctx = connection.toolContext;
+    if (!ctx) return [];
+    const scope = {
+      ...ctx,
+      taskId: `analysis-inspect:${sessionId}`,
+      dispatchId: `analysis-inspect:${sessionId}`,
+    };
+    const normalTrigger: DaemonToolTrigger = service.ownsDesktopBrain(scope) ? "user" : "read-only";
+    const normalBinding = service.bindOperatorTools(
+      scope,
+      normalTrigger,
+      Promise.resolve(true),
+      () => !closing && openAiConnections.get(sessionId) === connection,
+      undefined,
+      undefined,
+      false,
+      true,
+      externalPhoneBindOptions(sessionId),
+      { skipDeferredWrap: true },
+    );
+    return [...new Set((normalBinding?.tools ?? []).map((t) => t.name))];
+  };
+  const contextLedger = options.analysisMode
+    ? new AnalysisContextLedger((sessionId) => {
+        const connection = openAiConnections.get(sessionId);
+        if (
+          closing ||
+          connection?.state !== "ready" ||
+          connection.sessionChannel === "phone_call" ||
+          sessionTrustTier(sessionId) !== "owner"
+        )
+          return;
+        const live = options.openAiRealtime?.callStateSnapshot?.(sessionId);
+        const ctx = connection.toolContext;
+        return {
+          personaId: ledger.personaSnapshot(sessionId).id,
+          analysis: live?.analysisMode || analysisCoordinator?.isActive(sessionId) === true,
+          standby: live?.standby ?? connection.standby === true,
+          register: live?.register,
+          usageRatio: live?.liveContextUsageRatio,
+          tools: ctx ? inspectNormalSessionToolNames(sessionId, connection) : undefined,
+          desktopAccessMode: (ctx && desktopAccess?.mode(ctx)) ?? "off",
+          briefing: connection.ownerBriefingCovers,
+          recallAvailable:
+            options.liveContextEnabled !== false &&
+            !!(
+              options.hindsight?.recallBackground ||
+              options.liveContextFixture?.hindsightRecallEntries?.length
+            ),
+          video: service.inspectLiveVideo(sessionId),
+        };
+      }, Date.now)
+    : undefined;
   const callEpisodes = new CallEpisodeStore(ledger.database);
   const sharedSessionPlans = options.sessionPlans ?? new SessionPlanStore(ledger.database);
   const episodeRefinerAbort = new AbortController();
@@ -2628,6 +2687,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         responseInstructions: controlPrompts(sessionLocale(claimed.sessionId))
           .terminalResultResponseInstructions,
       });
+      if (offered === undefined) {
+        contextLedger?.delivered(claimed.sessionId, claimed.taskId, event.type);
+      }
       ledger.completeDelegationCallback(
         claimed.delegationId,
         claimed.sessionId,
@@ -3030,7 +3092,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         .filter((task) => task.sessionId === sessionId)
         .map((task) => task.taskId);
       if (slot.task?.sessionId === sessionId) concurrent.push(slot.task.taskId);
-      return turnLedger.observe(start, concurrent);
+      const sink = turnLedger.observe(start, concurrent);
+      if (sink && start.replyId !== undefined) {
+        const turnId = turnLedger.listTurns(sessionId, 1)[0]?.turnId;
+        if (turnId) contextLedger?.bindTurnId(sessionId, start.replyId, turnId);
+      }
+      return sink;
     });
   const decide = (command: CommandEnvelope) =>
     decision(
@@ -3200,6 +3267,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       options.analysisMode?.spatialTrace?.clearSession(sessionId);
       options.analysisMode?.flightRecorder?.clearSession(sessionId);
       turnLedger?.clearSession(sessionId);
+      contextLedger?.clearSession(sessionId);
       void analysisCoordinator?.exit(sessionId).catch((error: unknown) => options.onError?.(error));
     } else {
       options.camera?.pauseProviderLeg?.(sessionId);
@@ -6931,7 +6999,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                       ...(effectiveOwnerBriefingBlock
                         ? { ownerBriefingBlock: effectiveOwnerBriefingBlock }
                         : {}),
-                      ...(effectiveOwnerBriefingCovers?.length
+                      ...(effectiveOwnerBriefingCovers
                         ? { ownerBriefingCovers: [...effectiveOwnerBriefingCovers] }
                         : {}),
                       privateStartup,
@@ -7053,6 +7121,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                           providerSessionId: connection.providerSessionId,
                           brief: item.brief,
                           trust: item.trust,
+                          onSent: contextLedger?.retrieval(sessionId, "late_briefing", 1),
                         });
                       }
                     })
@@ -8415,6 +8484,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       }
       kept.push(line);
     }
+    const onSent = contextLedger?.retrieval(
+      call.voiceSessionId,
+      "background_lookup",
+      kept.length,
+      brief.split(/\r?\n/u).filter((line) => line.trim()).length - kept.length,
+    );
     if (kept.length === 0) return;
     const filteredBrief = kept.join("\n");
     lane.briefs.push(filteredBrief);
@@ -8423,6 +8498,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       voiceSessionId: call.voiceSessionId,
       providerSessionId: call.providerSessionId,
       brief: filteredBrief,
+      onSent,
     });
   };
 
@@ -8604,15 +8680,23 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (!query || !current()) return;
     const signal = AbortSignal.timeout(3_000);
     const recalled: HindsightBackgroundItem[] = [];
+    let failed = false;
     if (options.liveContextFixture) {
       recalled.push(...matchFixtureHindsightRecall(options.liveContextFixture, query, 6));
     } else if (options.hindsight?.recallBackground) {
       const remote = await options.hindsight
         .recallBackground(query, { limit: 6, signal })
-        .catch(() => []);
+        .catch(() => {
+          failed = true;
+          return [];
+        });
       recalled.push(...remote);
     }
-    if (recalled.length === 0 || !current()) return;
+    if (!current()) return;
+    if (!recalled.length) {
+      contextLedger?.retrieval(call.voiceSessionId, "hindsight", 0, 0, failed ? "failed" : "empty");
+      return;
+    }
     const locale = sessionLocale(call.voiceSessionId);
     const connection = openAiConnections.get(call.voiceSessionId);
     const exclude = new Set<string>(connection?.briefedFingerprints);
@@ -8622,7 +8706,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       exclude,
       locale,
     });
-    if (formatted.length === 0 || !current()) return;
+    if (!current()) return;
+    const onSent = contextLedger?.retrieval(
+      call.voiceSessionId,
+      "hindsight",
+      formatted.length,
+      recalled.length - formatted.length,
+    );
+    if (!formatted.length) return;
     for (const line of formatted) {
       const fp = normalizeBriefFingerprint(line);
       if (fp) connection?.briefedFingerprints?.add(fp);
@@ -8638,6 +8729,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       voiceSessionId: call.voiceSessionId,
       providerSessionId: call.providerSessionId,
       brief,
+      onSent,
       trust: "owner_memory",
     });
   };
@@ -8770,6 +8862,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       );
       if (result.completed && result.brief) {
         deliverContextBrief(request.call, lane, request.current, result.brief);
+      } else if (request.current()) {
+        contextLedger?.retrieval(
+          request.call.voiceSessionId,
+          "background_lookup",
+          0,
+          0,
+          result.completed ? "empty" : "failed",
+        );
       }
       if (!lane.work && quietLanes.get(request.call.voiceSessionId) === lane) {
         next = takePendingQuietContext(lane);
@@ -8871,7 +8971,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const existing = quietLanes.get(sessionId);
     if (existing?.unread?.checked) {
       if (existing.unread.brief)
-        options.openAiRealtime.addBackground({ ...call, brief: existing.unread.brief });
+        options.openAiRealtime.addBackground({
+          ...call,
+          brief: existing.unread.brief,
+          onSent: contextLedger?.retrieval(sessionId, "background_lookup", 1),
+        });
       return;
     }
     const locale = sessionLocale(sessionId);
@@ -8890,7 +8994,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     }
     const brief = formatWhatsAppUnreadBrief(result.brief, Date.now(), locale);
     lane.unread = { checked: true, brief };
-    options.openAiRealtime.addBackground({ ...call, brief });
+    options.openAiRealtime.addBackground({
+      ...call,
+      brief,
+      onSent: contextLedger?.retrieval(sessionId, "background_lookup", 1),
+    });
   }
 
   async function enrichEnabledPlugins(sessionId: string, connection: OpenAiConnection) {
@@ -9766,32 +9874,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         );
       };
 
-      const inspectNormalSessionToolNames = (): string[] => {
-        const ctx = connection.toolContext;
-        if (!ctx) return [];
-        const scope = {
-          ...ctx,
-          taskId: `analysis-inspect:${sessionId}`,
-          dispatchId: `analysis-inspect:${sessionId}`,
-        };
-        const normalTrigger: DaemonToolTrigger = service.ownsDesktopBrain(scope)
-          ? "user"
-          : "read-only";
-        const normalBinding = service.bindOperatorTools(
-          scope,
-          normalTrigger,
-          Promise.resolve(true),
-          () => !closing && analysisCoordinator.isActive(sessionId),
-          undefined,
-          undefined,
-          false,
-          true,
-          externalPhoneBindOptions(sessionId),
-          { skipDeferredWrap: true },
-        );
-        return [...new Set((normalBinding?.tools ?? []).map((t) => t.name))];
-      };
-
       const getSessionState = async (): Promise<AnalysisSessionStateSnapshot> => {
         const live = options.openAiRealtime?.callStateSnapshot?.(sessionId);
         const mode = connection.toolContext
@@ -9809,7 +9891,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         const availableReplayTools = (binding?.tools ?? [])
           .map((t) => t.name)
           .filter((name) => !(/retain/iu.test(name) && /(?:hindsight|memory)/iu.test(name)));
-        const boundSessionTools = inspectNormalSessionToolNames();
+        const boundSessionTools = inspectNormalSessionToolNames(sessionId, connection);
         const voiceCallControls = {
           endVoiceCallBoundOnOperator: boundSessionTools.includes(endVoiceCallToolName),
           gatewayHangupRoutingEnabled: !isPhoneCallSessionId(sessionId),
@@ -9906,6 +9988,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         turnLedger,
         flightRecorder: cfg.flightRecorder,
         spatialTrace: cfg.spatialTrace,
+        contextLedger,
         liveVideoInspector: { inspect: (sid) => service.inspectLiveVideo(sid) },
         subagents: options.brainSubagents
           ? {
@@ -10394,6 +10477,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       await analysisCoordinator?.close().catch((error: unknown) => options.onError?.(error));
       await btwCoordinator?.close().catch((error: unknown) => options.onError?.(error));
       await options.brainSubagents?.close().catch((error: unknown) => options.onError?.(error));
+      contextLedger?.close();
       options.analysisMode?.spatialTrace?.clearAll();
       desktopAccess?.close();
       for (const choice of effortChoicesInFlight.values()) choice.abort();
