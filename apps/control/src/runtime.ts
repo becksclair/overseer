@@ -7907,6 +7907,17 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               const cancelled = cancelledDesktopAttempts.get(sessionId) ?? new Set<string>();
               cancelled.add(desktopAttemptId);
               cancelledDesktopAttempts.set(sessionId, cancelled);
+              // A refused callback can leave the previous call as the only leg.
+              // The new attempt is fenced and has nothing of its own to close.
+              if (
+                !creation &&
+                !providerSessionId &&
+                !voiceCallId &&
+                connection?.owner === "desktop" &&
+                connection.state === "closed" &&
+                !connection.pendingMediaReplacement
+              )
+                return { closed: false };
             }
             if (desktopAttemptId && leg && leg.desktopAttemptId !== desktopAttemptId)
               throw new Error("OpenAI cleanup does not match the desktop attempt");

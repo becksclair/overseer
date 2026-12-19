@@ -4,6 +4,7 @@ import { loadBundledPersonas, PersonaRegistry } from "@overseer/personas";
 import { DEFAULT_VOICE_SETTINGS } from "@overseer/protocol";
 import {
   formatInstantConnectBindingMarker,
+  LiveSessionRateLimit,
   OpenAiLiveGateway,
   type FunctionCall,
 } from "@overseer/provider-openai";
@@ -180,6 +181,7 @@ describe("Control daemon Instant Connect wiring", () => {
     "replacement",
     "late warm",
     "before admission",
+    "rate limited callback",
     "busy cancellation",
     "unconfirmed direct",
     "unconfirmed replacement",
@@ -198,6 +200,8 @@ describe("Control daemon Instant Connect wiring", () => {
         openAiRealtime: {
           createCall: async () => {
             creates++;
+            if (mode === "rate limited callback" && creates === 2)
+              throw new LiveSessionRateLimit("30");
             if (mode === "busy cancellation" || mode.startsWith("unconfirmed")) {
               throw Object.assign(new Error("provider cleanup pending"), {
                 code: "provider-hangup-unconfirmed",
@@ -313,6 +317,21 @@ describe("Control daemon Instant Connect wiring", () => {
       if (mode === "replacement") expect((await end(warm)).ok).toBe(false);
       expect(closed).toBe(0);
       expect(await (await end()).json()).toEqual({ closed: true });
+      if (mode === "rate limited callback") {
+        const callback = crypto.randomUUID();
+        const refused = await post("calls", {
+          sdp: offer.sdp,
+          dcid: 4,
+          desktopAttemptId: callback,
+        });
+        expect(refused.status).toBe(429);
+        const cleanup = await end({ desktopAttemptId: callback });
+        expect(cleanup.status).toBe(200);
+        expect(await cleanup.json()).toEqual({ closed: false });
+        expect(
+          (await end({ desktopAttemptId: callback, providerSessionId: "direct_leg" })).ok,
+        ).toBe(false);
+      }
       expect(closed).toBe(1);
       expect((await post("connections", offer)).status).toBe(201);
     });
