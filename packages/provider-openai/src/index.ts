@@ -2117,6 +2117,11 @@ export class OpenAiLiveGateway {
     priorDialogueAgeMs?: number;
     warmedBriefing?: InstantConnectBriefingInput;
     currentBriefing?: InstantConnectBriefingInput;
+    finishBriefing?: () => Promise<{
+      currentBriefing?: InstantConnectBriefingInput;
+      coveredAreas?: readonly OwnerBriefingArea[];
+      allowCleanStartupCapture: boolean;
+    }>;
     briefingDeltaOptions?: ComputeBriefingDeltaOptions;
     signal?: AbortSignal;
   }): Promise<{
@@ -2308,6 +2313,13 @@ export class OpenAiLiveGateway {
         await this.attach(call, signal);
       }
       signal.throwIfAborted();
+      // Binding is the deadline for opportunistic enrichment. Never wait here
+      // for an external source, or release buffered callbacks before verification.
+      const briefing = input.finishBriefing
+        ? await untilAborted(input.finishBriefing(), signal)
+        : undefined;
+      signal.throwIfAborted();
+      if (briefing?.coveredAreas) call.ownerBriefingCovers = briefing.coveredAreas;
       if (!call.connected || call.closed) throw new Error("Live call closed during startup");
       if (this.calls.has(input.voiceSessionId)) {
         throw new Error("voice session already has an active call");
@@ -2336,7 +2348,8 @@ export class OpenAiLiveGateway {
           );
         }
         const personaChunks = splitText(deferredPersona, MAX_APPEND_CHARS);
-        const preserveCleanStartup = input.allowCleanStartupCapture === true;
+        const preserveCleanStartup =
+          briefing?.allowCleanStartupCapture ?? input.allowCleanStartupCapture === true;
         for (let index = 0; index < personaChunks.length; index += 1) {
           const chunk = personaChunks[index]!;
           if (
@@ -2363,11 +2376,15 @@ export class OpenAiLiveGateway {
 
       // 2. Deliver prioritized fresh context delta via `session.thinking.append`, tracking ONLY
       //    events actually transmitted over the sideband socket.
-      const delta = computeBriefingDelta(input.warmedBriefing, input.currentBriefing, {
-        ...input.briefingDeltaOptions,
-        maxEvents:
-          input.briefingDeltaOptions?.maxEvents ?? DEFAULT_INSTANT_CONNECT_BRIEFING_MAX_EVENTS,
-      });
+      const delta = computeBriefingDelta(
+        input.warmedBriefing,
+        briefing?.currentBriefing ?? input.currentBriefing,
+        {
+          ...input.briefingDeltaOptions,
+          maxEvents:
+            input.briefingDeltaOptions?.maxEvents ?? DEFAULT_INSTANT_CONNECT_BRIEFING_MAX_EVENTS,
+        },
+      );
       let briefingDeltaSent = 0;
       const deliveredThinkingTexts: string[] = [];
       if (delta.hasDelta && !call.closed && call.connected && call.socket) {

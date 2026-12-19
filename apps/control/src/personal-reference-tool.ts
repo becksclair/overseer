@@ -75,6 +75,11 @@ class PersonalReferenceRead {
     return false;
   }
 
+  async briefingRevision() {
+    if (!(await this.#rootIsCurrent())) return undefined;
+    return this.#directory?.fileRevision(PERSONAL_REFERENCE_NOTE_PATH);
+  }
+
   [Symbol.dispose]() {
     const directory = this.#directory;
     this.#directory = undefined;
@@ -189,4 +194,5 @@ export async function configurePersonalReferenceRead(
   }
 }
 
-export type PersonalReferenceReadBinding = Pick<PersonalReferenceRead, "bind">;
+export type PersonalReferenceReadBinding = Pick<PersonalReferenceRead, "bind"> &
+  Partial<Pick<PersonalReferenceRead, "briefingRevision">>;

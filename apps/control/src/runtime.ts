@@ -649,6 +649,11 @@ export type OperatorRuntimeOptions = Omit<
       priorDialogueAgeMs?: number;
       warmedBriefing?: InstantConnectBriefingInput;
       currentBriefing?: InstantConnectBriefingInput;
+      finishBriefing?: () => Promise<{
+        currentBriefing?: InstantConnectBriefingInput;
+        coveredAreas?: readonly OwnerBriefingArea[];
+        allowCleanStartupCapture: boolean;
+      }>;
       briefingDeltaOptions?: ComputeBriefingDeltaOptions;
       signal?: AbortSignal;
     }): Promise<{
@@ -1673,6 +1678,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       .digest("hex");
   };
   const invalidateWarmTicketsForDevice = async (deviceId: string) => {
+    ownerBriefingBuilder.invalidateCaches();
     const principalKey = `device:${deviceId}`;
     const orphanedTicketIds: string[] = [];
     for (const [ticketId, meta] of warmTicketsById.entries()) {
@@ -2772,6 +2778,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
 
   /** A committed Reset leaves the superseded generation's in-process state behind. */
   const afterReset = (sessionId: string) => {
+    ownerBriefingBuilder.invalidateCaches();
     snapshots.clear(sessionId);
     clearVisualContext(sessionId);
     const connection = openAiConnections.get(sessionId);
@@ -5660,6 +5667,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         comparison: callConnectLatency.compareBeforeAfter(surface),
       }),
       onSettingsChanged: async (affectedSessionIds?: readonly string[]) => {
+        ownerBriefingBuilder.invalidateCaches();
         if (!affectedSessionIds) {
           warmTicketsById.clear();
         } else {
@@ -5669,6 +5677,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       },
       onAndroidDeviceRevoked: invalidateWarmTicketsForDevice,
       onDeletionPreviewCreated: async (scope) => {
+        ownerBriefingBuilder.invalidateCaches();
         if (scope.kind === "all") {
           warmTicketsById.clear();
           await options.instantConnect?.invalidateAll("session_reset");
@@ -5828,6 +5837,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 surface,
                 mediaProfile,
               });
+              if (options.liveContextEnabled !== false) {
+                void ownerBriefingBuilder
+                  .prefetchLocalNotes(sessionId)
+                  .catch((error: unknown) => options.onError?.(error));
+              }
               const ticket = await options.instantConnect!.warmSession({
                 sessionId,
                 principalKey,
@@ -6182,25 +6196,20 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   deliveredThinkingTexts?: string[];
                 };
                 try {
-                  currentBriefing =
+                  const ready = Promise.withResolvers<void>();
+                  const pendingBriefing =
                     options.liveContextEnabled !== false
-                      ? await ownerBriefingBuilder.prepareOwnerBriefing({
+                      ? ownerBriefingBuilder.prepareOwnerBriefing({
                           sessionId,
                           timeZone: callDevice?.timeZone,
                           locale,
                           signal: creation.abort.signal,
+                          sidebandReady: ready.promise,
                         })
                       : undefined;
-                  effectiveOwnerBriefingBlock = currentBriefing?.instructionsBlock;
-                  effectiveOwnerBriefingCovers = currentBriefing?.coveredAreas;
-                  privateStartup = Boolean(
-                    surroundings.location || currentBriefing?.hasUntrustedExternal,
-                  );
+                  // Attachment may fail before verification ever asks for the result.
+                  void pendingBriefing?.catch(() => {});
                   const ownerInstructionsBase = `${persona.raw.live}\n\n${contracts.openAiLiveCallRules}${desktopRules ? `\n\n${contracts.openAiLiveDesktopRules}` : ""}\n\n${contracts.spokenFarewellRule}\n\n${localDeviceContext(service.conversationDeviceContext(sessionId, undefined, callDevice), surroundings, locale)}`;
-                  const effectiveLiveInstructions = effectiveOwnerBriefingBlock
-                    ? `${ownerInstructionsBase}\n\n${effectiveOwnerBriefingBlock}`
-                    : ownerInstructionsBase;
-
                   // Priority order: Active tasks and newest Recent dialogue MUST precede long
                   // background Owner briefing so recent turns are never evicted by a large dossier.
                   const activationSections: Record<string, string | undefined> = {};
@@ -6221,23 +6230,37 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                       .map((turn) => `${turn.role === "user" ? "User" : "Assistant"}: ${turn.text}`)
                       .join("\n");
                   }
-                  if (currentBriefing?.greetingHint?.trim()) {
-                    activationSections["Greeting context"] = currentBriefing.greetingHint.trim();
-                  }
-                  if (surroundings.location || surroundings.weather || surroundings.motion) {
-                    activationSections["Local surroundings"] = localDeviceContext(
-                      service.conversationDeviceContext(sessionId, undefined, callDevice),
-                      surroundings,
-                      locale,
+                  const finishBriefing = async () => {
+                    ready.resolve();
+                    currentBriefing = await pendingBriefing;
+                    effectiveOwnerBriefingBlock = currentBriefing?.instructionsBlock;
+                    effectiveOwnerBriefingCovers = currentBriefing?.coveredAreas;
+                    privateStartup = Boolean(
+                      surroundings.location || currentBriefing?.hasUntrustedExternal,
                     );
-                  }
-                  if (currentBriefing?.instructionsBlock?.trim()) {
-                    activationSections["Owner briefing"] = currentBriefing.instructionsBlock;
-                  }
-                  const freshActivationBriefing: InstantConnectBriefingInput | undefined =
-                    Object.keys(activationSections).length > 0
-                      ? { sections: activationSections }
-                      : undefined;
+                    if (currentBriefing?.greetingHint?.trim()) {
+                      activationSections["Greeting context"] = currentBriefing.greetingHint.trim();
+                    }
+                    if (surroundings.location || surroundings.weather || surroundings.motion) {
+                      activationSections["Local surroundings"] = localDeviceContext(
+                        service.conversationDeviceContext(sessionId, undefined, callDevice),
+                        surroundings,
+                        locale,
+                      );
+                    }
+                    if (currentBriefing?.instructionsBlock?.trim()) {
+                      activationSections["Owner briefing"] = currentBriefing.instructionsBlock;
+                    }
+
+                    return {
+                      currentBriefing: { sections: activationSections },
+                      coveredAreas: effectiveOwnerBriefingCovers,
+                      allowCleanStartupCapture:
+                        !privateStartup &&
+                        !initialContext.tasks.length &&
+                        !initialContext.dialogue.length,
+                    };
+                  };
 
                   attached = await options.openAiRealtime!.attachInstantConnectCall!({
                     ...(capture &&
@@ -6278,27 +6301,18 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                     ...(supportsAnalysisSwap ? { supportsAnalysisSwap: true } : {}),
                     settings: settings.desired,
                     persona: {
-                      effectiveLiveInstructions,
+                      effectiveLiveInstructions: ownerInstructionsBase,
                       assistantName: persona.id === "base" ? "Overseer" : persona.displayName,
                       voice,
                       language: locale,
                     },
                     contextSnapshot: initialContext,
-                    ...(effectiveOwnerBriefingCovers?.length
-                      ? { ownerBriefingCovers: effectiveOwnerBriefingCovers }
-                      : {}),
-                    ...(!privateStartup &&
-                    !initialContext.tasks.length &&
-                    !initialContext.dialogue.length
-                      ? { allowCleanStartupCapture: true }
-                      : {}),
+                    finishBriefing,
                     ...(Number.isFinite(newestAt)
                       ? { priorDialogueAgeMs: Math.max(0, Date.now() - newestAt) }
                       : {}),
                     warmedBriefing: "",
-                    ...(freshActivationBriefing !== undefined
-                      ? { currentBriefing: freshActivationBriefing }
-                      : {}),
+
                     briefingDeltaOptions: {
                       header: "Fresh session context:",
                       maxEvents: DEFAULT_INSTANT_CONNECT_BRIEFING_MAX_EVENTS,
@@ -10381,6 +10395,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       for (const sessionId of quietLanes.keys()) closeQuietLane(sessionId);
       options.openAiRealtime?.closeAll();
       warmTicketsById.clear();
+      ownerBriefingBuilder.invalidateCaches();
       await options.instantConnect?.dispose().catch((error: unknown) => options.onError?.(error));
       openAiConnections.clear();
       androidCallIntents.clear();

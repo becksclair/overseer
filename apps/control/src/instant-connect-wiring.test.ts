@@ -1165,7 +1165,8 @@ describe("Control daemon Instant Connect wiring", () => {
           attachInputs.push({
             providerSessionId: input.providerSessionId,
             warmedBriefing: input.warmedBriefing,
-            currentBriefing: input.currentBriefing,
+            currentBriefing:
+              (await input.finishBriefing?.())?.currentBriefing ?? input.currentBriefing,
           });
           return {
             providerSessionId: input.providerSessionId,

@@ -1382,6 +1382,7 @@ async function startDaemon(
     personalReference: (sessionId) =>
       personalReference
         ? {
+            briefingRevision: () => personalReference!.briefingRevision(),
             bind: (isCurrent) => {
               const bound = personalReference?.bind(isCurrent);
               return bound && process.env.OVERSEER_SELFTEST_PHONE_TOOLS_LOG
