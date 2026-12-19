@@ -9,8 +9,11 @@ import {
   computeFreshness,
   configureObsidianBusinessStore,
   DEFAULT_AGENT_INFO_NOTE_PATH,
+  DEFAULT_ASSISTANT_KNOWLEDGE_INDEX_PATH,
+  DEFAULT_BUSINESS_DIRECTORY_FILENAME,
   DEFAULT_BUSINESSES_DIR,
   DEFAULT_PREFERENCES_DIR,
+  LEGACY_BUSINESS_INDEX_FILENAME,
   OBSIDIAN_WRITE_AUTHORITY,
   obsidianLookupBusinessToolName,
   obsidianReadBusinessContextToolName,
@@ -34,7 +37,7 @@ afterEach(async () => {
 });
 
 describe("ObsidianBusinessStore", () => {
-  test("resolves business via _Index.md O(1) fast path by name, alias, and normalized phone, and falls back to bounded scan on index miss", async () => {
+  test("resolves business via _Directory.md O(1) fast path (and tolerates legacy _Index.md), falling back to bounded scan on miss", async () => {
     const vault = await makeTempVault();
     const fixedNow = new Date("2026-12-19T12:00:00.000Z");
     const store = await configureObsidianBusinessStore(vault, () => {}, { now: () => fixedNow });
@@ -85,7 +88,7 @@ describe("ObsidianBusinessStore", () => {
         [
           "# Kebab Ejemplo",
           "- **Aliases**: Doner Ejemplo",
-          "- **Category**: Food & Delivery",
+          "- **Category**: Food, Dining & Delivery",
           "",
           "## Verified Details",
           "- **Phone**: +34900333444 [observed: 2026-12-10 | provenance: independent_verification | verified_by: owner_note]",
@@ -98,6 +101,23 @@ describe("ObsidianBusinessStore", () => {
       expect(scanHit?.matchedBy).toBe("alias");
       expect(scanHit?.entry.path).toBe(`${DEFAULT_BUSINESSES_DIR}/Kebab Ejemplo.md`);
       expect(scanHit?.entry.phoneNumber).toBe("+34900333444");
+
+      // Legacy `_Index.md` is also tolerated on read when a business is indexed there.
+      await writeFile(
+        join(vault, DEFAULT_BUSINESSES_DIR, LEGACY_BUSINESS_INDEX_FILENAME),
+        [
+          "# Businesses Index",
+          "",
+          "| Business | File | Phone | Aliases | Category | Updated |",
+          "| --- | --- | --- | --- | --- | --- |",
+          "| Pizzeria Legado | [[Pizzeria Legado]] | +34900555666 | Pizza Legado | Food, Dining & Delivery | 2026-12-10 |",
+          "",
+        ].join("\n"),
+      );
+      const legacyHit = await store!.lookupBusinessByNameOrPhone({ name: "Pizza Legado" });
+      expect(legacyHit?.resolvedVia).toBe("index");
+      expect(legacyHit?.matchedBy).toBe("alias");
+      expect(legacyHit?.entry.phoneNumber).toBe("+34900555666");
     } finally {
       store![Symbol.dispose]();
     }
@@ -115,15 +135,18 @@ describe("ObsidianBusinessStore", () => {
       ].join("\n"),
     );
     await writeFile(
-      join(vault, DEFAULT_PREFERENCES_DIR, "General Phone.md"),
+      join(vault, DEFAULT_PREFERENCES_DIR, "Standing Instructions.md"),
       [
-        "# General Phone",
+        "# Standing Instructions",
         "- Prefer morning appointments between 09:30 and 12:00. [observed: 2026-12-01 | provenance: owner_instruction | verified_by: owner]",
       ].join("\n"),
     );
     await writeFile(
-      join(vault, DEFAULT_PREFERENCES_DIR, "Food & Delivery.md"),
-      ["# Food & Delivery", "- UNRELATED_FOOD_RULE: Never order cilantro or raw onion."].join("\n"),
+      join(vault, DEFAULT_PREFERENCES_DIR, "Food, Dining & Delivery.md"),
+      [
+        "# Food, Dining & Delivery",
+        "- UNRELATED_FOOD_RULE: Never order cilantro or raw onion.",
+      ].join("\n"),
     );
 
     const bizNote = [
@@ -156,11 +179,11 @@ describe("ObsidianBusinessStore", () => {
       expect(ctx).toBeDefined();
       expect(ctx!.loadedPreferencePaths).toEqual([
         `${DEFAULT_PREFERENCES_DIR}/Repairs & Services.md`,
-        `${DEFAULT_PREFERENCES_DIR}/General Phone.md`,
+        `${DEFAULT_PREFERENCES_DIR}/Standing Instructions.md`,
       ]);
-      // Unrelated Food & Delivery preference file MUST NOT be pulled!
+      // Unrelated Food, Dining & Delivery preference file MUST NOT be pulled!
       expect(ctx!.loadedPreferencePaths).not.toContain(
-        `${DEFAULT_PREFERENCES_DIR}/Food & Delivery.md`,
+        `${DEFAULT_PREFERENCES_DIR}/Food, Dining & Delivery.md`,
       );
       expect(JSON.stringify(ctx)).not.toContain("UNRELATED_FOOD_RULE");
 
@@ -215,17 +238,17 @@ describe("ObsidianBusinessStore", () => {
     ].join("\n");
     await writeFile(join(vault, relPath), initialManualNote);
 
-    // Also seed `_Index.md` with custom manual intro & footer prose.
+    // Also seed `_Directory.md` with custom manual intro & footer prose.
     await writeFile(
-      join(vault, DEFAULT_BUSINESSES_DIR, "_Index.md"),
+      join(vault, DEFAULT_BUSINESSES_DIR, DEFAULT_BUSINESS_DIRECTORY_FILENAME),
       [
-        "# Businesses Index",
+        "# Business Directory",
         "",
         "Manual intro note for Bex.",
         "",
         "| Business | File | Phone | Aliases | Category | Updated |",
         "| --- | --- | --- | --- | --- | --- |",
-        "| Kebab Ejemplo | [[Kebab Ejemplo]] | +34900333444 | | Food & Delivery | 2026-11-01 |",
+        "| Kebab Ejemplo | [[Kebab Ejemplo]] | +34900333444 | | Food, Dining & Delivery | 2026-11-01 |",
         "",
         "Manual footer note to preserve.",
         "",
@@ -293,8 +316,11 @@ describe("ObsidianBusinessStore", () => {
       const occurrences = finalText.split("Ask for itemized parts vs labor breakdown.").length - 1;
       expect(occurrences).toBe(1);
 
-      // Index preserves manual prose & sibling business row
-      const indexText = await readFile(join(vault, DEFAULT_BUSINESSES_DIR, "_Index.md"), "utf8");
+      // Directory preserves manual prose & sibling business row
+      const indexText = await readFile(
+        join(vault, DEFAULT_BUSINESSES_DIR, DEFAULT_BUSINESS_DIRECTORY_FILENAME),
+        "utf8",
+      );
       expect(indexText).toContain("Manual intro note for Bex.");
       expect(indexText).toContain("Manual footer note to preserve.");
       expect(indexText).toContain("| Kebab Ejemplo | [[Kebab Ejemplo]] | +34900333444 |");
@@ -306,9 +332,11 @@ describe("ObsidianBusinessStore", () => {
     }
   });
 
-  test("ensureAgentInfoPointer adds a tiny 2-line pointer under Notes for Agents idempotently without touching forbidden sections", async () => {
+  test("full confirmed hierarchy chain: Agents - Personal Reference pointer -> Agents - Assistant Knowledge Index -> Preferences & Business Directory -> per-business note preserving manual edits everywhere", async () => {
     const vault = await makeTempVault();
+    const fixedNow = new Date("2026-12-19T12:00:00.000Z");
     const agentInfoAbs = join(vault, DEFAULT_AGENT_INFO_NOTE_PATH);
+    const knowledgeIndexAbs = join(vault, DEFAULT_ASSISTANT_KNOWLEDGE_INDEX_PATH);
     const originalAgentInfo = [
       "# Agents - Personal Reference",
       "",
@@ -330,50 +358,161 @@ describe("ObsidianBusinessStore", () => {
     ].join("\n");
     await writeFile(agentInfoAbs, originalAgentInfo);
 
-    const store = await configureObsidianBusinessStore(vault, () => {});
+    // Seed manual user edits inside `Agents - Assistant Knowledge Index.md` to prove non-destructive update.
+    await writeFile(
+      knowledgeIndexAbs,
+      [
+        "# Agents - Assistant Knowledge Index",
+        "<!-- keep-knowledge-index-comment -->",
+        "",
+        "Personal note: keep this index short and scannable.",
+        "",
+        "## Custom Owner Section",
+        "- Never overwrite my manual section.",
+        "",
+      ].join("\n"),
+    );
+
+    // Seed Standing Instructions, Food, Dining & Delivery, and unrelated Repairs & Services preferences.
+    await writeFile(
+      join(vault, DEFAULT_PREFERENCES_DIR, "Standing Instructions.md"),
+      [
+        "# Standing Instructions",
+        "- Always confirm ETA and total price before hanging up. [observed: 2026-12-01 | provenance: owner_instruction | verified_by: owner]",
+      ].join("\n"),
+    );
+    await writeFile(
+      join(vault, DEFAULT_PREFERENCES_DIR, "Food, Dining & Delivery.md"),
+      [
+        "# Food, Dining & Delivery",
+        "- No raw onion; yogurt sauce on the side. [observed: 2026-12-01 | provenance: owner_instruction | verified_by: owner]",
+      ].join("\n"),
+    );
+    await writeFile(
+      join(vault, DEFAULT_PREFERENCES_DIR, "Repairs & Services.md"),
+      "# Repairs & Services\n- UNRELATED_REPAIR_ONLY_RULE\n",
+    );
+
+    const store = await configureObsidianBusinessStore(vault, () => {}, { now: () => fixedNow });
     expect(store).toBeDefined();
 
     try {
-      const first = await store!.ensureAgentInfoPointer({
+      // 1. Tiny 1-line pointer in Agents - Personal Reference.md -> Agents - Assistant Knowledge Index.md ONLY!
+      const ptrFirst = await store!.ensureAgentInfoPointer({
         writeAuthority: OBSIDIAN_WRITE_AUTHORITY,
       });
-      expect(first.changed).toBe(true);
-      expect(first.pointerLines).toHaveLength(2);
+      expect(ptrFirst.changed).toBe(true);
+      expect(ptrFirst.pointerLines).toHaveLength(1);
+      expect(ptrFirst.pointerLines[0]).toContain("Agents - Assistant Knowledge Index");
+      expect(ptrFirst.pointerLines[0]).not.toContain("Businesses/_Directory");
 
-      const afterFirst = await readFile(agentInfoAbs, "utf8");
+      const afterPtrFirst = await readFile(agentInfoAbs, "utf8");
       // Forbidden sections remain byte-for-byte untouched on disk.
-      expect(afterFirst).toContain(
+      expect(afterPtrFirst).toContain(
         "## Banking\nSynthetic Bank IBAN: ES91 2100 0418 4502 0005 1332\n",
       );
-      expect(afterFirst).toContain(
+      expect(afterPtrFirst).toContain(
         "## Key Accounts\nSynthetic Vault Key: top-secret-account-marker\n",
       );
-      expect(afterFirst).toContain(
+      expect(afterPtrFirst).toContain(
         "## Additional Info in Vaultwarden\nStored in synthetic vault.\n",
       );
-      expect(afterFirst).toContain("## Documents\nSynthetic Passport: XAA123456\n");
-      // Existing note under Notes for Agents preserved + 2 tiny pointer lines added.
-      expect(afterFirst).toContain("- Keep replies concise.");
-      expect(afterFirst).toContain(first.pointerLines[0]);
-      expect(afterFirst).toContain(first.pointerLines[1]);
-      // Added lines count is strictly 2!
-      expect(afterFirst.split("\n").length - originalAgentInfo.split("\n").length).toBe(2);
+      expect(afterPtrFirst).toContain("## Documents\nSynthetic Passport: XAA123456\n");
+      // Existing note preserved + exactly 1 pointer line added!
+      expect(afterPtrFirst).toContain("- Keep replies concise.");
+      expect(afterPtrFirst).toContain(ptrFirst.pointerLines[0]!);
+      expect(afterPtrFirst.split("\n").length - originalAgentInfo.split("\n").length).toBe(1);
 
       // Idempotent second call makes zero edits.
-      const second = await store!.ensureAgentInfoPointer({
+      const ptrSecond = await store!.ensureAgentInfoPointer({
         writeAuthority: OBSIDIAN_WRITE_AUTHORITY,
       });
-      expect(second.changed).toBe(false);
-      expect(await readFile(agentInfoAbs, "utf8")).toBe(afterFirst);
+      expect(ptrSecond.changed).toBe(false);
+      expect(await readFile(agentInfoAbs, "utf8")).toBe(afterPtrFirst);
 
-      // Scrubbed read strips ALL 4 forbidden sections cleanly!
-      const scrubbedRead = await store!.readAgentInfoNoteScrubbed();
-      expect(scrubbedRead).toBeDefined();
-      expect(scrubbedRead).not.toContain("ES91");
-      expect(scrubbedRead).not.toContain("top-secret-account-marker");
-      expect(scrubbedRead).not.toContain("Stored in synthetic vault");
-      expect(scrubbedRead).not.toContain("XAA123456");
-      expect(scrubbedRead).toContain("Businesses/_Index.md");
+      // Scrubbed read strips ALL 4 forbidden sections cleanly while preserving pointer.
+      const scrubbedAgentInfo = await store!.readAgentInfoNoteScrubbed();
+      expect(scrubbedAgentInfo).toBeDefined();
+      expect(scrubbedAgentInfo).not.toContain("ES91");
+      expect(scrubbedAgentInfo).not.toContain("top-secret-account-marker");
+      expect(scrubbedAgentInfo).not.toContain("Stored in synthetic vault");
+      expect(scrubbedAgentInfo).not.toContain("XAA123456");
+      expect(scrubbedAgentInfo).toContain("Agents - Assistant Knowledge Index");
+
+      // 2. Agents - Assistant Knowledge Index.md links Standing Instructions, scoped prefs, and _Directory.md
+      //    while preserving ALL manual edits & comments!
+      const kiFirst = await store!.ensureAssistantKnowledgeIndex({
+        writeAuthority: OBSIDIAN_WRITE_AUTHORITY,
+      });
+      expect(kiFirst.changed).toBe(true);
+      expect(kiFirst.path).toBe(DEFAULT_ASSISTANT_KNOWLEDGE_INDEX_PATH);
+      expect(kiFirst.linkedPaths).toContain(`${DEFAULT_PREFERENCES_DIR}/Standing Instructions.md`);
+      expect(kiFirst.linkedPaths).toContain(
+        `${DEFAULT_PREFERENCES_DIR}/Food, Dining & Delivery.md`,
+      );
+      expect(kiFirst.linkedPaths).toContain(`${DEFAULT_PREFERENCES_DIR}/Repairs & Services.md`);
+      expect(kiFirst.linkedPaths).toContain(`${DEFAULT_PREFERENCES_DIR}/Appointments & Clinics.md`);
+      expect(kiFirst.linkedPaths).toContain(`${DEFAULT_PREFERENCES_DIR}/Couriers & Deliveries.md`);
+      expect(kiFirst.linkedPaths).toContain(
+        `${DEFAULT_BUSINESSES_DIR}/${DEFAULT_BUSINESS_DIRECTORY_FILENAME}`,
+      );
+
+      const kiDisk = await readFile(knowledgeIndexAbs, "utf8");
+      expect(kiDisk).toContain("<!-- keep-knowledge-index-comment -->");
+      expect(kiDisk).toContain("Personal note: keep this index short and scannable.");
+      expect(kiDisk).toContain("## Custom Owner Section");
+      expect(kiDisk).toContain("- Never overwrite my manual section.");
+      expect(kiDisk).toContain(
+        "[[30 Areas/Personal/Preferences/Standing Instructions|Standing Instructions]]",
+      );
+      expect(kiDisk).toContain(
+        "[[30 Areas/Personal/Preferences/Food, Dining & Delivery|Food, Dining & Delivery]]",
+      );
+      expect(kiDisk).toContain(
+        "[[30 Areas/Personal/Businesses/_Directory|Businesses/_Directory.md]]",
+      );
+
+      // Idempotent second call makes zero edits.
+      const kiSecond = await store!.ensureAssistantKnowledgeIndex({
+        writeAuthority: OBSIDIAN_WRITE_AUTHORITY,
+      });
+      expect(kiSecond.changed).toBe(false);
+      expect(await readFile(knowledgeIndexAbs, "utf8")).toBe(kiDisk);
+
+      // WriteAuthority gate applies to ensureAssistantKnowledgeIndex too.
+      await expect(
+        store!.ensureAssistantKnowledgeIndex({ writeAuthority: "external_public" as never }),
+      ).rejects.toThrow(/writeAuthority/);
+
+      // 3. Upsert per-business note -> updates Businesses/_Directory.md (never bloats Knowledge Index!)
+      const bizRes = await store!.upsertBusinessNote({
+        writeAuthority: OBSIDIAN_WRITE_AUTHORITY,
+        businessName: "Kebab Ejemplo",
+        category: "Food, Dining & Delivery",
+        verifiedDetails: {
+          phoneNumber: { value: "+34900333444", observedAt: "2026-12-15" },
+          usualOrder: { value: "1 chicken durum, no onion", observedAt: "2026-12-15" },
+        },
+      });
+      expect(bizRes.indexPath).toBe(
+        `${DEFAULT_BUSINESSES_DIR}/${DEFAULT_BUSINESS_DIRECTORY_FILENAME}`,
+      );
+      expect(await readFile(knowledgeIndexAbs, "utf8")).not.toContain("Kebab Ejemplo");
+
+      // 4. Lookup via _Directory.md -> readBusinessContext loads ONLY Food, Dining & Delivery + Standing Instructions!
+      const lookup = await store!.lookupBusinessByNameOrPhone({ name: "Kebab Ejemplo" });
+      expect(lookup?.resolvedVia).toBe("index");
+      const ctx = await store!.readBusinessContext(lookup!.entry.path);
+      expect(ctx).toBeDefined();
+      expect(ctx!.loadedPreferencePaths).toEqual([
+        `${DEFAULT_PREFERENCES_DIR}/Food, Dining & Delivery.md`,
+        `${DEFAULT_PREFERENCES_DIR}/Standing Instructions.md`,
+      ]);
+      expect(JSON.stringify(ctx)).not.toContain("UNRELATED_REPAIR_ONLY_RULE");
+      expect(ctx!.preferences.flatMap((p) => p.rules.map((r) => r.value))).toEqual([
+        "No raw onion; yogurt sauce on the side.",
+        "Always confirm ETA and total price before hanging up.",
+      ]);
     } finally {
       store![Symbol.dispose]();
     }

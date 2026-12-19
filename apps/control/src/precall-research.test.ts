@@ -127,12 +127,12 @@ describe("runFastPreCallResearch", () => {
     const fixedNow = new Date("2026-12-19T12:00:00.000Z");
 
     await writeFile(
-      join(vault, DEFAULT_PREFERENCES_DIR, "Food & Delivery.md"),
-      "# Food & Delivery\n- No raw onion on kebabs. [observed: 2026-12-01 | provenance: owner_instruction | verified_by: owner]\n",
+      join(vault, DEFAULT_PREFERENCES_DIR, "Food, Dining & Delivery.md"),
+      "# Food, Dining & Delivery\n- No raw onion on kebabs. [observed: 2026-12-01 | provenance: owner_instruction | verified_by: owner]\n",
     );
     await writeFile(
-      join(vault, DEFAULT_PREFERENCES_DIR, "General Phone.md"),
-      "# General Phone\n- Ask for ETA in minutes. [observed: 2026-12-01 | provenance: owner_instruction | verified_by: owner]\n",
+      join(vault, DEFAULT_PREFERENCES_DIR, "Standing Instructions.md"),
+      "# Standing Instructions\n- Ask for ETA in minutes. [observed: 2026-12-01 | provenance: owner_instruction | verified_by: owner]\n",
     );
     await writeFile(
       join(vault, DEFAULT_PREFERENCES_DIR, "Repairs & Services.md"),
@@ -146,7 +146,7 @@ describe("runFastPreCallResearch", () => {
       await store!.upsertBusinessNote({
         writeAuthority: OBSIDIAN_WRITE_AUTHORITY,
         businessName: "Kebab Ejemplo",
-        category: "Food & Delivery",
+        category: "Food, Dining & Delivery",
         verifiedDetails: {
           phoneNumber: {
             value: "+34900333444",
@@ -215,8 +215,8 @@ describe("runFastPreCallResearch", () => {
       expect(result.phoneNumber?.value).toBe("+34900333444");
       expect(result.usualOrder?.value).toBe("1 chicken durum without onion, yogurt sauce");
       expect(result.loadedPreferencePaths).toEqual([
-        `${DEFAULT_PREFERENCES_DIR}/Food & Delivery.md`,
-        `${DEFAULT_PREFERENCES_DIR}/General Phone.md`,
+        `${DEFAULT_PREFERENCES_DIR}/Food, Dining & Delivery.md`,
+        `${DEFAULT_PREFERENCES_DIR}/Standing Instructions.md`,
       ]);
       expect(JSON.stringify(result)).not.toContain("UNRELATED_REPAIR_RULE");
     } finally {
@@ -452,7 +452,7 @@ describe("runFastPreCallResearch", () => {
       await store!.upsertBusinessNote({
         writeAuthority: OBSIDIAN_WRITE_AUTHORITY,
         businessName: "Kebab Ejemplo",
-        category: "Food & Delivery",
+        category: "Food, Dining & Delivery",
         verifiedDetails: {
           phoneNumber: {
             value: "+34900111000",
@@ -552,7 +552,7 @@ describe("runFastPreCallResearch", () => {
       const created = await store!.upsertBusinessNote({
         writeAuthority: OBSIDIAN_WRITE_AUTHORITY,
         businessName: "Kebab Ejemplo",
-        category: "Food & Delivery",
+        category: "Food, Dining & Delivery",
         verifiedDetails: {
           phoneNumber: { value: "+34900333444", observedAt: "2026-12-15" },
           usualOrder: { value: "1 chicken durum, no onion", observedAt: "2026-12-15" },

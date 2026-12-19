@@ -966,9 +966,9 @@ async function ingestPublicWebHits(
 /**
  * Two-stage fast parallel pre-call research orchestrator:
  *
- * - **Stage 0 (Fast Path, <50ms)**: checks explicit owner input + canonical Obsidian `_Index.md` +
- *   single business note + matching scoped preferences FIRST. Short-circuits immediately when
- *   trusted fresh venue + phone (+ usual order if requested) are already satisfied.
+ * - **Stage 0 (Fast Path, <50ms)**: checks explicit owner input + canonical Obsidian `_Directory.md`
+ *   (or legacy `_Index.md`) + single business note + matching scoped preferences FIRST. Short-circuits
+ *   immediately when trusted fresh venue + phone (+ usual order if requested) are already satisfied.
  * - **Stage 1 (Concurrent Independent Lookups)**: resolves venue name fast (with tight 2s
  *   Hindsight budget if needed), then runs all independent sources concurrently via
  *   `Promise.allSettled` with per-source `AbortController` timeouts (4.5s) and a bounded total
@@ -1101,7 +1101,7 @@ export async function runFastPreCallResearch(
         category: input.category,
         venueName: scrubbedVenueName,
         goal: scrubbedGoal,
-        includeGeneralPhone: true,
+        includeStandingInstructions: true,
       });
       const prefs = await options.obsidianStore.readScopedPreferences(scopes);
       loadedPreferencePaths = prefs.map((p) => p.path);

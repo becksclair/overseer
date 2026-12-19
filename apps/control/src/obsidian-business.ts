@@ -219,17 +219,23 @@ export function isUntrustedOrDerivedProvenance(
 // ============================================================================
 
 export const DEFAULT_BUSINESSES_DIR = "30 Areas/Personal/Businesses";
-export const DEFAULT_BUSINESS_INDEX_FILENAME = "_Index.md";
+export const DEFAULT_BUSINESS_DIRECTORY_FILENAME = "_Directory.md";
+export const LEGACY_BUSINESS_INDEX_FILENAME = "_Index.md";
+/** Default business directory filename (`_Directory.md`; `_Index.md` is also tolerated on read). */
+export const DEFAULT_BUSINESS_INDEX_FILENAME = DEFAULT_BUSINESS_DIRECTORY_FILENAME;
 export const DEFAULT_PREFERENCES_DIR = "30 Areas/Personal/Preferences";
 export const DEFAULT_AGENT_INFO_NOTE_PATH = "30 Areas/Personal/Agents - Personal Reference.md";
+export const DEFAULT_ASSISTANT_KNOWLEDGE_INDEX_PATH =
+  "30 Areas/Personal/Agents - Assistant Knowledge Index.md";
 export const AGENT_INFO_NOTES_SECTION = "Notes for Agents";
+export const DEFAULT_STANDING_INSTRUCTIONS_SCOPE = "Standing Instructions" as const;
 
 export const PREFERENCE_SCOPES = [
-  "Food & Delivery",
+  "Food, Dining & Delivery",
   "Repairs & Services",
   "Appointments & Clinics",
   "Couriers & Deliveries",
-  "General Phone",
+  "Standing Instructions",
 ] as const;
 
 export type PreferenceScope = (typeof PREFERENCE_SCOPES)[number];
@@ -252,6 +258,7 @@ const MAX_INDEX_BYTES = 256 * 1024;
 const MAX_FALLBACK_SCAN_FILES = 64;
 const BUSINESS_LOCK_FILENAME = ".overseer-business.lock";
 const AGENT_INFO_LOCK_FILENAME = ".overseer-agent-info.lock";
+const KNOWLEDGE_INDEX_LOCK_FILENAME = ".overseer-knowledge-index.lock";
 const LOCK_STALE_MS = 30_000;
 const LOCK_ACQUIRE_ATTEMPTS = 20;
 const LOCK_RETRY_DELAY_MS = 25;
@@ -275,6 +282,7 @@ export type ObsidianBusinessStoreOptions = {
   indexFilename?: string;
   preferencesDir?: string;
   agentInfoNotePath?: string;
+  assistantKnowledgeIndexPath?: string;
   now?: () => Date;
   extraSecrets?: PersonalDataScrubOptions["extraSecrets"];
   extraScrubber?: PersonalDataScrubOptions["extraScrubber"];
@@ -330,7 +338,7 @@ export type BusinessNoteContext = Readonly<{
 
 export type ReadBusinessContextOptions = {
   includePreferencesScopes?: readonly PreferenceScope[];
-  includeGeneralPhoneScope?: boolean;
+  includeStandingInstructionsScope?: boolean;
 };
 
 export type BusinessDetailUpdate = {
@@ -382,7 +390,18 @@ export type EnsureAgentInfoPointerInput = {
 export type EnsureAgentInfoPointerResult = Readonly<{
   path: string;
   changed: boolean;
-  pointerLines: readonly [string, string];
+  pointerLines: readonly string[];
+}>;
+
+export type EnsureAssistantKnowledgeIndexInput = {
+  writeAuthority: ObsidianWriteAuthority;
+};
+
+export type EnsureAssistantKnowledgeIndexResult = Readonly<{
+  path: string;
+  created: boolean;
+  changed: boolean;
+  linkedPaths: readonly string[];
 }>;
 
 // ============================================================================
@@ -614,11 +633,11 @@ function findSection(
 function inferPreferenceScopeFromText(text: string): PreferenceScope | undefined {
   const lower = text.toLowerCase();
   if (
-    /\b(?:kebab|kebap|pizza|sushi|burger|restaurant|restaurante|food|delivery|comida|cena|panader|bakery|caf[eé]|takeaway)\b/i.test(
+    /\b(?:kebab|kebap|pizza|sushi|burger|restaurant|restaurante|dining|dinner|lunch|food|delivery|comida|cena|almuerzo|panader|bakery|caf[eé]|takeaway|domicilio|glovo|uber\s*eats|just\s*eat)\b/i.test(
       lower,
     )
   ) {
-    return "Food & Delivery";
+    return "Food, Dining & Delivery";
   }
   if (
     /\b(?:taller|repair|reparaci|mechanic|mec[aá]nic|plumber|fontaner|electric|service|servicio|garage|itv|cerrajer)\b/i.test(
@@ -648,7 +667,7 @@ export function inferPreferenceScopes(input: {
   category?: string;
   venueName?: string;
   goal?: string;
-  includeGeneralPhone?: boolean;
+  includeStandingInstructions?: boolean;
 }): PreferenceScope[] {
   const scopes = new Set<PreferenceScope>();
   if (input.category) {
@@ -667,8 +686,8 @@ export function inferPreferenceScopes(input: {
     const inferred = inferPreferenceScopeFromText(combined);
     if (inferred) scopes.add(inferred);
   }
-  if (input.includeGeneralPhone !== false) {
-    scopes.add("General Phone");
+  if (input.includeStandingInstructions !== false) {
+    scopes.add(DEFAULT_STANDING_INSTRUCTIONS_SCOPE);
   }
   return [...scopes];
 }
@@ -787,7 +806,7 @@ export function upsertBusinessIndexMarkdown(
 
   if (!content.trim()) {
     return (
-      `${bom}# Businesses Index${eol}${eol}` +
+      `${bom}# Business Directory${eol}${eol}` +
       `| Business | File | Phone | Aliases | Category | Updated |${eol}` +
       `| --- | --- | --- | --- | --- | --- |${eol}` +
       `${newRow}${eol}`
@@ -1086,24 +1105,23 @@ export function mergeBusinessNoteMarkdown(
 }
 
 export function buildAgentInfoPointerLines(
-  businessesDir: string = DEFAULT_BUSINESSES_DIR,
-  indexFilename: string = DEFAULT_BUSINESS_INDEX_FILENAME,
-  preferencesDir: string = DEFAULT_PREFERENCES_DIR,
-): readonly [string, string] {
-  const indexBase = indexFilename.replace(/\.md$/i, "");
-  return [
-    `- Business directory index: [[${businessesDir}/${indexBase}|Businesses/${indexFilename}]] (lookup by name/phone before external research)`,
-    `- Scoped owner preferences: \`${preferencesDir}/\` (load only matching scope per call)`,
-  ] as const;
+  assistantKnowledgeIndexPath: string = DEFAULT_ASSISTANT_KNOWLEDGE_INDEX_PATH,
+): readonly [string] {
+  const normalized = normalizeRelativeVaultPath(assistantKnowledgeIndexPath);
+  const indexBase = normalized.replace(/\.md$/i, "");
+  const displayTitle = splitDirAndFile(normalized).file.replace(/\.md$/i, "");
+  return [`- Assistant knowledge index: [[${indexBase}|${displayTitle}]]`] as const;
 }
 
 /**
- * Idempotently inserts at most 2 pointer lines under `## Notes for Agents` in
- * `Agents - Personal Reference.md` without modifying any other section (including forbidden sections).
+ * Idempotently inserts a tiny 1–2 line pointer under `## Notes for Agents` in
+ * `Agents - Personal Reference.md` pointing ONLY to `Agents - Assistant Knowledge Index.md`,
+ * without modifying any other section (including forbidden sections).
  */
 export function ensureAgentInfoPointerInMarkdown(
   existing: string,
-  pointerLines: readonly [string, string],
+  pointerLines: readonly string[],
+  expectedLinkTargetBase?: string,
 ): { text: string; changed: boolean } {
   const hasBom = existing.startsWith("\uFEFF");
   const bom = hasBom ? "\uFEFF" : "";
@@ -1112,7 +1130,7 @@ export function ensureAgentInfoPointerInMarkdown(
 
   if (!content.trim()) {
     return {
-      text: `${bom}## ${AGENT_INFO_NOTES_SECTION}${eol}${pointerLines[0]}${eol}${pointerLines[1]}${eol}`,
+      text: `${bom}## ${AGENT_INFO_NOTES_SECTION}${eol}${pointerLines.join(eol)}${eol}`,
       changed: true,
     };
   }
@@ -1133,12 +1151,20 @@ export function ensureAgentInfoPointerInMarkdown(
           ? eol
           : `${eol}${eol}`;
     return {
-      text: `${existing}${separator}## ${AGENT_INFO_NOTES_SECTION}${eol}${pointerLines[0]}${eol}${pointerLines[1]}${eol}`,
+      text: `${existing}${separator}## ${AGENT_INFO_NOTES_SECTION}${eol}${pointerLines.join(eol)}${eol}`,
       changed: true,
     };
   }
 
   const sectionBody = lines.slice(notesSection.headerEnd + 1, notesSection.endExclusive);
+  const normalizedLinkTarget = expectedLinkTargetBase?.toLowerCase();
+  const alreadyLinked =
+    normalizedLinkTarget !== undefined &&
+    sectionBody.some((line) => line.toLowerCase().includes(normalizedLinkTarget));
+  if (alreadyLinked) {
+    return { text: existing, changed: false };
+  }
+
   const missingLines = pointerLines.filter(
     (pointer) => !sectionBody.some((existingLine) => existingLine.trim() === pointer.trim()),
   );
@@ -1151,6 +1177,120 @@ export function ensureAgentInfoPointerInMarkdown(
   return {
     text: `${bom}${nextLines.join(eol)}${hasTrailingNewline ? eol : ""}`,
     changed: true,
+  };
+}
+
+export type AssistantKnowledgeIndexConfig = {
+  preferencesDir: string;
+  businessesDir: string;
+  indexFilename: string;
+};
+
+/**
+ * Idempotently builds or updates the compact `Agents - Assistant Knowledge Index.md` note,
+ * linking Standing Instructions, scoped preference notes, and the Business Directory while
+ * strictly preserving all manual user prose, comments, and custom sections.
+ */
+export function ensureAssistantKnowledgeIndexInMarkdown(
+  existing: string,
+  config: AssistantKnowledgeIndexConfig,
+): { text: string; changed: boolean; linkedPaths: readonly string[] } {
+  const hasBom = existing.startsWith("\uFEFF");
+  const bom = hasBom ? "\uFEFF" : "";
+  const content = hasBom ? existing.slice(1) : existing;
+  const eol = content.includes("\r\n") ? "\r\n" : "\n";
+
+  const standingPath = `${config.preferencesDir}/${DEFAULT_STANDING_INSTRUCTIONS_SCOPE}.md`;
+  const preferenceSpecs: { label: string; path: string }[] = [
+    { label: DEFAULT_STANDING_INSTRUCTIONS_SCOPE, path: standingPath },
+    ...PREFERENCE_SCOPES.filter((scope) => scope !== DEFAULT_STANDING_INSTRUCTIONS_SCOPE).map(
+      (scope) => ({
+        label: scope,
+        path: `${config.preferencesDir}/${scope}.md`,
+      }),
+    ),
+  ];
+  const directoryPath = `${config.businessesDir}/${config.indexFilename}`;
+  const directoryBase = directoryPath.replace(/\.md$/i, "");
+
+  const linkedPaths = [...preferenceSpecs.map((spec) => spec.path), directoryPath];
+  const prefEntries = preferenceSpecs.map((spec) => {
+    const base = spec.path.replace(/\.md$/i, "");
+    return {
+      matchTokens: [base.toLowerCase(), spec.path.toLowerCase()],
+      line: `- ${spec.label}: [[${base}|${spec.label}]]`,
+    };
+  });
+  const dirEntry = {
+    matchTokens: [directoryBase.toLowerCase(), directoryPath.toLowerCase()],
+    line: `- Business Directory: [[${directoryBase}|Businesses/${config.indexFilename}]]`,
+  };
+
+  if (!content.trim()) {
+    const freshLines = [
+      "# Agents - Assistant Knowledge Index",
+      "",
+      "Compact index for standing instructions, scoped preferences, and the business directory.",
+      "",
+      "## Standing Instructions & Preferences",
+      ...prefEntries.map((entry) => entry.line),
+      "",
+      "## Business Directory",
+      dirEntry.line,
+    ];
+    return { text: `${bom}${freshLines.join(eol)}${eol}`, changed: true, linkedPaths };
+  }
+
+  const hasTrailingNewline = content.endsWith("\n");
+  const rawBody = hasTrailingNewline
+    ? content.slice(0, content.endsWith("\r\n") ? -2 : -1)
+    : content;
+  const lines = rawBody.split(/\r?\n/);
+  const closedFences = findClosedFenceLineIndices(lines);
+  const nonFencedLower = lines
+    .filter((_, idx) => !closedFences.has(idx))
+    .join("\n")
+    .toLowerCase();
+
+  let changed = false;
+  const appendMissingLinksToSection = (
+    sectionTitle: string,
+    sectionAliases: readonly string[],
+    entries: readonly { matchTokens: readonly string[]; line: string }[],
+  ) => {
+    const missing = entries
+      .filter((entry) => !entry.matchTokens.some((token) => nonFencedLower.includes(token)))
+      .map((entry) => entry.line);
+    if (missing.length === 0) return;
+
+    changed = true;
+    const sections = scanMarkdownSections(lines);
+    const existingSection = findSection(sections, [sectionTitle, ...sectionAliases], 2);
+    if (!existingSection) {
+      if (lines.length > 0 && lines[lines.length - 1]!.trim() !== "") {
+        lines.push("");
+      }
+      lines.push(`## ${sectionTitle}`, ...missing);
+      return;
+    }
+    const insertAt = findInsertPointInSection(lines, existingSection);
+    lines.splice(insertAt, 0, ...missing);
+  };
+
+  appendMissingLinksToSection(
+    "Standing Instructions & Preferences",
+    ["Preferences", "Standing Instructions"],
+    prefEntries,
+  );
+  appendMissingLinksToSection("Business Directory", ["Businesses"], [dirEntry]);
+
+  if (!changed) {
+    return { text: existing, changed: false, linkedPaths };
+  }
+  return {
+    text: `${bom}${lines.join(eol)}${hasTrailingNewline ? eol : ""}`,
+    changed: true,
+    linkedPaths,
   };
 }
 
@@ -1472,8 +1612,10 @@ export class ObsidianBusinessStore {
   readonly businessesDir: string;
   readonly indexFilename: string;
   readonly indexPath: string;
+  readonly legacyIndexPath: string;
   readonly preferencesDir: string;
   readonly agentInfoNotePath: string;
+  readonly assistantKnowledgeIndexPath: string;
 
   constructor(
     private readonly configuredRoot: string,
@@ -1486,7 +1628,7 @@ export class ObsidianBusinessStore {
     this.businessesDir = normalizeRelativeVaultPath(
       options.businessesDir ?? DEFAULT_BUSINESSES_DIR,
     );
-    this.indexFilename = options.indexFilename ?? DEFAULT_BUSINESS_INDEX_FILENAME;
+    this.indexFilename = options.indexFilename ?? DEFAULT_BUSINESS_DIRECTORY_FILENAME;
     if (
       !this.indexFilename ||
       this.indexFilename.includes("/") ||
@@ -1497,11 +1639,15 @@ export class ObsidianBusinessStore {
       throw new Error(`Invalid index filename: ${this.indexFilename}`);
     }
     this.indexPath = `${this.businessesDir}/${this.indexFilename}`;
+    this.legacyIndexPath = `${this.businessesDir}/${LEGACY_BUSINESS_INDEX_FILENAME}`;
     this.preferencesDir = normalizeRelativeVaultPath(
       options.preferencesDir ?? DEFAULT_PREFERENCES_DIR,
     );
     this.agentInfoNotePath = normalizeRelativeVaultPath(
       options.agentInfoNotePath ?? DEFAULT_AGENT_INFO_NOTE_PATH,
+    );
+    this.assistantKnowledgeIndexPath = normalizeRelativeVaultPath(
+      options.assistantKnowledgeIndexPath ?? DEFAULT_ASSISTANT_KNOWLEDGE_INDEX_PATH,
     );
   }
 
@@ -1833,11 +1979,19 @@ export class ObsidianBusinessStore {
   // Read & Index Lookup API
   // --------------------------------------------------------------------------
 
-  async readIndex(): Promise<readonly BusinessIndexEntry[]> {
-    const raw = await this.#readContainedFile(this.indexPath, MAX_INDEX_BYTES);
+  async #readIndexFile(relativePath: string): Promise<readonly BusinessIndexEntry[]> {
+    const raw = await this.#readContainedFile(relativePath, MAX_INDEX_BYTES);
     if (!raw) return [];
     const scrubbed = await this.#scrubText(raw.text, true);
     return parseBusinessIndexMarkdown(scrubbed, this.businessesDir);
+  }
+
+  async readIndex(): Promise<readonly BusinessIndexEntry[]> {
+    const primary = await this.#readIndexFile(this.indexPath);
+    if (primary.length > 0 || this.indexPath === this.legacyIndexPath) {
+      return primary;
+    }
+    return this.#readIndexFile(this.legacyIndexPath);
   }
 
   #matchEntries(
@@ -1904,8 +2058,8 @@ export class ObsidianBusinessStore {
 
   /**
    * Resolves a business note by canonical name, alias, or normalized E.164 phone number.
-   * Reads `_Index.md` FIRST (O(1) fast path); falls back to a bounded direct folder scan ONLY
-   * when `_Index.md` is missing or misses the query.
+   * Reads `_Directory.md` (and tolerates legacy `_Index.md`) FIRST (O(1) fast path); falls back
+   * to a bounded direct folder scan ONLY when the directory index is missing or misses the query.
    */
   async lookupBusinessByNameOrPhone(
     rawQuery: string | BusinessLookupQuery,
@@ -1913,11 +2067,18 @@ export class ObsidianBusinessStore {
     const query: BusinessLookupQuery =
       typeof rawQuery === "string" ? { query: rawQuery } : rawQuery;
 
-    // Fast path: single O(1) read of `_Index.md`.
-    const indexEntries = await this.readIndex();
-    const indexHit = this.#matchEntries(indexEntries, query);
-    if (indexHit) {
-      return { ...indexHit, resolvedVia: "index" };
+    // Fast path: O(1) read of `_Directory.md` (with legacy `_Index.md` fallback if present).
+    const primaryEntries = await this.#readIndexFile(this.indexPath);
+    const primaryHit = this.#matchEntries(primaryEntries, query);
+    if (primaryHit) {
+      return { ...primaryHit, resolvedVia: "index" };
+    }
+    if (this.indexPath !== this.legacyIndexPath) {
+      const legacyEntries = await this.#readIndexFile(this.legacyIndexPath);
+      const legacyHit = this.#matchEntries(legacyEntries, query);
+      if (legacyHit) {
+        return { ...legacyHit, resolvedVia: "index" };
+      }
     }
 
     // Bounded fallback scan of `Businesses/` only on index miss.
@@ -1934,6 +2095,7 @@ export class ObsidianBusinessStore {
             name.endsWith(".md") &&
             !name.startsWith(".") &&
             name !== this.indexFilename &&
+            name !== LEGACY_BUSINESS_INDEX_FILENAME &&
             !name.includes("/"),
         )
         .toSorted()
@@ -2006,7 +2168,8 @@ export class ObsidianBusinessStore {
     if (
       !normalizedPath.startsWith(`${this.businessesDir}/`) ||
       !normalizedPath.endsWith(".md") ||
-      normalizedPath === this.indexPath
+      normalizedPath === this.indexPath ||
+      normalizedPath === this.legacyIndexPath
     ) {
       return undefined;
     }
@@ -2024,7 +2187,7 @@ export class ObsidianBusinessStore {
       : inferPreferenceScopes({
           category: parsed.category,
           venueName: parsed.businessName,
-          includeGeneralPhone: options.includeGeneralPhoneScope !== false,
+          includeStandingInstructions: options.includeStandingInstructionsScope !== false,
         });
 
     const preferences = await this.readScopedPreferences(scopes);
@@ -2038,6 +2201,13 @@ export class ObsidianBusinessStore {
   /** Reads `Agents - Personal Reference.md` strictly scrubbed with forbidden sections stripped. */
   async readAgentInfoNoteScrubbed(): Promise<string | undefined> {
     const raw = await this.#readContainedFile(this.agentInfoNotePath, MAX_NOTE_BYTES);
+    if (!raw) return undefined;
+    return this.#scrubText(raw.text, true);
+  }
+
+  /** Reads `Agents - Assistant Knowledge Index.md` strictly scrubbed with forbidden sections stripped. */
+  async readAssistantKnowledgeIndexScrubbed(): Promise<string | undefined> {
+    const raw = await this.#readContainedFile(this.assistantKnowledgeIndexPath, MAX_NOTE_BYTES);
     if (!raw) return undefined;
     return this.#scrubText(raw.text, true);
   }
@@ -2070,7 +2240,8 @@ export class ObsidianBusinessStore {
     if (
       !targetPath.startsWith(`${this.businessesDir}/`) ||
       !targetPath.endsWith(".md") ||
-      targetPath === this.indexPath
+      targetPath === this.indexPath ||
+      targetPath === this.legacyIndexPath
     ) {
       throw new Error(`Business note path must live inside ${this.businessesDir}/: ${targetPath}`);
     }
@@ -2260,24 +2431,21 @@ export class ObsidianBusinessStore {
   }
 
   /**
-   * Idempotently ensures a tiny 2-line pointer under `## Notes for Agents` in
-   * `Agents - Personal Reference.md` without modifying any other section or touching forbidden
-   * sections (`Banking`, `Key Accounts`, `Additional Info in Vaultwarden`, `Documents`).
+   * Idempotently ensures a tiny 1-line pointer under `## Notes for Agents` in
+   * `Agents - Personal Reference.md` pointing ONLY to `Agents - Assistant Knowledge Index.md`,
+   * without modifying any other section or touching forbidden sections
+   * (`Banking`, `Key Accounts`, `Additional Info in Vaultwarden`, `Documents`).
    */
   async ensureAgentInfoPointer(
     input: EnsureAgentInfoPointerInput,
   ): Promise<EnsureAgentInfoPointerResult> {
     assertWriteAuthority(input.writeAuthority);
 
-    const rawPointers = buildAgentInfoPointerLines(
-      this.businessesDir,
-      this.indexFilename,
-      this.preferencesDir,
+    const rawPointers = buildAgentInfoPointerLines(this.assistantKnowledgeIndexPath);
+    const scrubbedPointers: readonly string[] = await Promise.all(
+      rawPointers.map(async (line) => sanitizeInlineLine(await this.#scrubText(line, true))),
     );
-    const scrubbedPointers: readonly [string, string] = [
-      sanitizeInlineLine(await this.#scrubText(rawPointers[0], true)),
-      sanitizeInlineLine(await this.#scrubText(rawPointers[1], true)),
-    ];
+    const expectedLinkBase = this.assistantKnowledgeIndexPath.replace(/\.md$/i, "");
 
     const { dir, file } = splitDirAndFile(this.agentInfoNotePath);
     const result = await this.#atomicModifyContainedFile(
@@ -2286,7 +2454,11 @@ export class ObsidianBusinessStore {
       AGENT_INFO_LOCK_FILENAME,
       MAX_NOTE_BYTES,
       async (existingText) => {
-        const merged = ensureAgentInfoPointerInMarkdown(existingText, scrubbedPointers);
+        const merged = ensureAgentInfoPointerInMarkdown(
+          existingText,
+          scrubbedPointers,
+          expectedLinkBase,
+        );
         return { nextText: merged.text, changed: merged.changed };
       },
     );
@@ -2299,6 +2471,50 @@ export class ObsidianBusinessStore {
       path: this.agentInfoNotePath,
       changed: result.changed,
       pointerLines: scrubbedPointers,
+    };
+  }
+
+  /**
+   * Idempotently creates or updates `Agents - Assistant Knowledge Index.md` linking Standing
+   * Instructions, scoped preference notes, and the Business Directory (`_Directory.md`), while
+   * strictly preserving manual user edits, custom headings, and comments.
+   */
+  async ensureAssistantKnowledgeIndex(
+    input: EnsureAssistantKnowledgeIndexInput,
+  ): Promise<EnsureAssistantKnowledgeIndexResult> {
+    assertWriteAuthority(input.writeAuthority);
+
+    const config: AssistantKnowledgeIndexConfig = {
+      preferencesDir: this.preferencesDir,
+      businessesDir: this.businessesDir,
+      indexFilename: this.indexFilename,
+    };
+    const { dir, file } = splitDirAndFile(this.assistantKnowledgeIndexPath);
+    let linkedPaths: readonly string[] = [];
+
+    const result = await this.#atomicModifyContainedFile(
+      dir,
+      file,
+      KNOWLEDGE_INDEX_LOCK_FILENAME,
+      MAX_NOTE_BYTES,
+      async (existingText) => {
+        const merged = ensureAssistantKnowledgeIndexInMarkdown(existingText, config);
+        linkedPaths = merged.linkedPaths;
+        return { nextText: merged.text, changed: merged.changed };
+      },
+    );
+
+    if (!result.ok) {
+      throw new Error(
+        `Could not safely update assistant knowledge index in ${this.assistantKnowledgeIndexPath}`,
+      );
+    }
+
+    return {
+      path: this.assistantKnowledgeIndexPath,
+      created: result.created,
+      changed: result.changed,
+      linkedPaths,
     };
   }
 
@@ -2317,7 +2533,7 @@ export class ObsidianBusinessStore {
         {
           name: obsidianLookupBusinessToolName,
           description:
-            "Read-only lookup of a business note path by name, alias, or phone using the compact Obsidian _Index.md.",
+            "Read-only lookup of a business note path by name, alias, or phone using the compact Obsidian _Directory.md (or legacy _Index.md).",
           inputSchema: readOnlyLookupInputSchema,
         },
         {

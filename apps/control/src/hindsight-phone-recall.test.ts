@@ -178,7 +178,7 @@ describe("hindsight-phone-recall", () => {
       const created = await store!.upsertBusinessNote({
         writeAuthority: OBSIDIAN_WRITE_AUTHORITY,
         businessName: "Kebab Ejemplo",
-        category: "Food & Delivery",
+        category: "Food, Dining & Delivery",
         standingInstructions: [
           { text: "Never add spicy sauce without asking.", observedAt: "2026-10-01" },
         ],
