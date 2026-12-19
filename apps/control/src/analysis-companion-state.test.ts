@@ -82,6 +82,51 @@ const sampleContext: AnalysisContextAtTurnRecord = {
 };
 
 describe("AnalysisCompanionStateManager", () => {
+  test("publishes simulations only for their original turn and rejects publishers retained across teardown", async () => {
+    const manager = new AnalysisCompanionStateManager({
+      providers: {
+        listTurns: () => [sampleSummary, { ...sampleSummary, turnId: "other" }],
+        getTurn: (_, turnId) => ({ ...sampleTurn, turnId }),
+      },
+    });
+    const scope = { connectionEpoch: 1, analysisEpoch: 2 };
+    await manager.enter("s", scope);
+    const publish = manager.simulationPublisher("s", 1, 2);
+    const sim = {
+      simId: "latest",
+      kind: "simulate_policy" as const,
+      turnId: "turn-1",
+      decisionId: "d",
+      label: "Test",
+      originalChoice: "delegate",
+      simulatedChoice: "unsure",
+      threshold: 0.95,
+      gatePassed: false,
+      provenance: "simulated" as const,
+      method: "recorded_score" as const,
+      summary: "Below threshold.",
+    };
+    expect(manager.simulationPublisher("s", 2, 2)(sim)).toBeFalse();
+    expect(manager.simulationPublisher("s", 1, 1)(sim)).toBeFalse();
+    for (let i = 0; i < 25; i++) expect(publish({ ...sim, simId: String(i) })).toBeTrue();
+    expect((await manager.refresh("s"))?.simulations).toEqual([]);
+    const selected = await manager.selectFromClient("s", {
+      ...scope,
+      turnId: "turn-1",
+      isOwner: true,
+    });
+    if (!selected.ok) throw new Error(selected.reason);
+    expect(selected.message.simulations).toHaveLength(24);
+    expect(selected.message.simulations?.[0]?.simId).toBe("24");
+    expect(selected.message.omissions).toContainEqual({
+      field: "session simulations",
+      reason: "evicted",
+      omittedCount: 1,
+    });
+    manager.exit("s");
+    await manager.enter("s", scope);
+    expect(publish(sim)).toBeFalse();
+  });
   test("only one action can claim an observed decision from the current owning snapshot", async () => {
     let present = true;
     const manager = new AnalysisCompanionStateManager({

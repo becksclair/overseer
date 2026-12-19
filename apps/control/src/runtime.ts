@@ -1552,7 +1552,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   };
   const creatingOpenAiCalls = new Map<string, OpenAiCreation>();
   const analysisCoordinator = options.analysisMode
-    ? new AnalysisModeCoordinator(options.analysisMode.brain, options.analysisMode.onPinsChanged)
+    ? new AnalysisModeCoordinator(options.analysisMode.brain, (sessionId) => {
+        refreshCompanion(sessionId, analysisEpochBySession.get(sessionId));
+        options.analysisMode?.onPinsChanged?.(sessionId);
+      })
     : undefined;
   const turnLedger = analysisCoordinator ? new AnalysisTurnLedger() : undefined;
   const analysisSelfDiagnostics = options.analysisMode
@@ -7568,6 +7571,28 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             return { active: applied };
           }
         : undefined,
+      runAnalysisAction: async (request) => {
+        const { sessionId, connectionEpoch, analysisEpoch, action, turnId } = request;
+        const ownsEpoch = () =>
+          sessionTrustTier(sessionId) === "owner" &&
+          service.hasCompanionOwner(sessionId, connectionEpoch) &&
+          analysisEpochBySession.get(sessionId) === analysisEpoch &&
+          analysisCoordinator?.isActive(sessionId);
+        if (!analysisCoordinator || !ownsEpoch())
+          return { ok: false, reason: "No active analysis session." };
+        return analysisCompanion.runAction(request, () => {
+          if (!ownsEpoch()) return { ok: false, reason: "Analysis session changed." };
+          const pad = analysisCoordinator.scratchpad;
+          if (action.kind === "pin" || action.kind === "discard") {
+            const result =
+              action.kind === "pin"
+                ? pad.pin(sessionId, { turnId, label: action.label, summary: action.summary })
+                : pad.discard(sessionId, { findingId: action.findingId });
+            return result.ok ? { ok: true } : { ok: false, reason: result.reason };
+          }
+          return { ok: false, reason: "No replay provider available." };
+        });
+      },
       selectAnalysisCompanion: async ({
         sessionId,
         connectionEpoch,
@@ -7916,6 +7941,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   };
 
   t3Watcher?.start();
+  if (analysisCoordinator)
+    analysisCompanion.setProviders({
+      getPins: (sessionId) =>
+        analysisCoordinator.scratchpad
+          .listPins(sessionId)
+          .map(({ turnId, ...pin }) => (turnId ? Object.assign(pin, { turnId }) : pin)),
+    });
   analysisCompanion.setProviders(
     createLedgerCompanionProviders({
       getSessionState: (sessionId) => buildAnalysisSessionStateSnapshot(sessionId),

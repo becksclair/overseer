@@ -201,6 +201,10 @@ export type AnalysisSelfQueryTiming = z.infer<typeof analysisSelfQueryTimingSche
 /** Wave 2 Lane F hook for counterfactual replay/policy simulation results. */
 export const analysisSimulationViewSchema = z.strictObject({
   simId: z.string().min(1).max(128),
+  turnId: z.string().min(1).max(128),
+  decisionId: z.string().min(1).max(128),
+  method: z.enum(["recorded_score", "alternative_wording", "recorded_wording"]),
+  gatePassed: z.boolean().optional(),
   kind: z.enum(["replay_decision", "simulate_policy"]),
   label: z.string().min(1).max(200),
   originalChoice: z.string().min(1).max(160),
