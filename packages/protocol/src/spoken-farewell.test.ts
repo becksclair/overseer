@@ -501,6 +501,27 @@ test("assistant names localize hangup requests without hardcoding Kate", () => {
       assistantName: "Marta",
     }),
   ).toBe(true);
+  expect(
+    isSpokenHangupRequest("eh, cuelga, pero cuelga mujer", {
+      locale: "es-ES",
+      assistantName: "Marta",
+    }),
+  ).toBe(true);
+  expect(
+    isSpokenHangupRequest("Oye, cierra la llamada ya, porfa.", {
+      locale: "es-ES",
+      assistantName: "Marta",
+    }),
+  ).toBe(true);
+  expect(
+    isSpokenHangupRequest(
+      "¿Qué pasa, Dios mío? Tapaba. ¿No tienes la herramienta para colgar la llamada",
+      {
+        locale: "es-ES",
+        assistantName: "Marta",
+      },
+    ),
+  ).toBe(false);
 });
 
 test("es-ES explicit hangup works in silence and can still be interrupted", () => {
@@ -587,6 +608,10 @@ test("es-ES closes after multi-clause goodbyes with muchísimas gracias and wrap
       "Nada. Hasta luego. Chao. Adiós.",
     ],
     ["Nos vemos mañana entonces. Muchísimas gracias, Marta. Hasta luego.", "Un beso, hasta luego."],
+    [
+      "Sí, me voy a dormir, que estoy muertita. Venga. Besito. Adiós",
+      "Claro. [laugh] Venga, un besito. Adiós.",
+    ],
   ] as const) {
     let ended = 0;
     const call = new SpokenFarewell(

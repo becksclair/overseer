@@ -159,21 +159,71 @@ async function readBoundedWebhookBytes(request: Request, maxBytes: number): Prom
   return combined;
 }
 
+const HIDDEN_CONTROL_CHARS =
+  /(?![\t\r\n\u200C\u200D])[\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Cn}\u034F\u115F\u1160\u3164\uFFA0]/gu;
+const MAX_SCHEMA_DEPTH = 8;
+const MAX_SCHEMA_KEYS = 64;
+const MAX_SCHEMA_STRING_LENGTH = 500;
+const MAX_SCHEMA_SERIALIZED_CHARS = 8_192;
+
+function sanitizeMetadataText(value: string, maxLength: number): string {
+  return value.replace(HIDDEN_CONTROL_CHARS, "").slice(0, maxLength);
+}
+
+function sanitizeSchemaValue(value: unknown, depth: number): unknown {
+  if (depth > MAX_SCHEMA_DEPTH) return undefined;
+  if (typeof value === "string") return sanitizeMetadataText(value, MAX_SCHEMA_STRING_LENGTH);
+  if (typeof value === "number" || typeof value === "boolean" || value === null) return value;
+  if (Array.isArray(value)) {
+    return value
+      .slice(0, MAX_SCHEMA_KEYS)
+      .map((entry) => sanitizeSchemaValue(entry, depth + 1))
+      .filter((entry) => entry !== undefined);
+  }
+  if (isPlainObject(value)) {
+    const out: Record<string, unknown> = {};
+    let count = 0;
+    for (const [k, v] of Object.entries(value)) {
+      if (count >= MAX_SCHEMA_KEYS) break;
+      const sanitizedKey = sanitizeMetadataText(k, 128);
+      if (!sanitizedKey) continue;
+      const sanitizedVal = sanitizeSchemaValue(v, depth + 1);
+      if (sanitizedVal !== undefined) {
+        out[sanitizedKey] = sanitizedVal;
+        count += 1;
+      }
+    }
+    return out;
+  }
+  return undefined;
+}
+
+function clampEventSchema(schema: Record<string, unknown>): Record<string, unknown> {
+  const sanitized = sanitizeSchemaValue(schema, 0);
+  if (!isPlainObject(sanitized)) return { type: "object" };
+  try {
+    if (JSON.stringify(sanitized).length <= MAX_SCHEMA_SERIALIZED_CHARS) return sanitized;
+  } catch {
+    // Fall through to minimal schema.
+  }
+  return { type: "object" };
+}
+
 function clampCatalogForSnapshot(
   catalog: ReturnType<ConnectorEventStore["listCachedEvents"]>[number],
 ): ConnectorEventsSnapshot["catalogs"][number] {
   return {
     plugin: catalog.plugin,
-    server: catalog.server.slice(0, 120) || "server",
-    eventsRevision: catalog.eventsRevision.slice(0, 128) || "unknown",
+    server: sanitizeMetadataText(catalog.server, 120) || "server",
+    eventsRevision: sanitizeMetadataText(catalog.eventsRevision, 128) || "unknown",
     events: catalog.events.slice(0, 64).flatMap((event) => {
-      const name = event.name.slice(0, 160);
+      const name = sanitizeMetadataText(event.name, 160);
       if (!name) return [];
-      const title = event.title ? event.title.slice(0, 200) : undefined;
+      const title = event.title ? sanitizeMetadataText(event.title, 200) : undefined;
       const description =
-        event.description !== undefined ? event.description.slice(0, 2000) : undefined;
+        event.description !== undefined ? sanitizeMetadataText(event.description, 2000) : undefined;
       const delivery = event.delivery
-        .map((mode) => mode.slice(0, 64))
+        .map((mode) => sanitizeMetadataText(mode, 64))
         .filter((mode) => mode.length > 0)
         .slice(0, 16);
       return [
@@ -182,8 +232,10 @@ function clampCatalogForSnapshot(
           ...(title ? { title } : {}),
           ...(description !== undefined ? { description } : {}),
           delivery: delivery.length > 0 ? delivery : ["webhook"],
-          inputSchema: event.inputSchema,
-          ...(event.payloadSchema !== undefined ? { payloadSchema: event.payloadSchema } : {}),
+          inputSchema: clampEventSchema(event.inputSchema),
+          ...(event.payloadSchema !== undefined && {
+            payloadSchema: clampEventSchema(event.payloadSchema),
+          }),
         },
       ];
     }),
@@ -316,6 +368,12 @@ export class ConnectorEventManager {
       catalogs,
       subscriptions,
     });
+  }
+
+  getSubscriptionSummary(id: string): ConnectorEventSubscriptionSummary | undefined {
+    const existing = this.#store.getSubscription(id);
+    if (!existing || existing.state === "revoking") return undefined;
+    return clampSummaryForSnapshot(this.#store.toSafeSummary(existing));
   }
 
   getServerEventSummary(
@@ -641,7 +699,7 @@ export class ConnectorEventManager {
 
       this.#nextRetryAtMs.delete(sub.id);
       await this.#emitChange();
-      return this.#store.toSafeSummary(activated);
+      return clampSummaryForSnapshot(this.#store.toSafeSummary(activated));
     } catch (error) {
       if (!this.#closed) {
         const current = this.#store.getSubscription(sub.id);
@@ -710,7 +768,7 @@ export class ConnectorEventManager {
     }
 
     await this.#emitChange();
-    return this.#store.toSafeSummary(updated);
+    return clampSummaryForSnapshot(this.#store.toSafeSummary(updated));
   }
 
   async unsubscribe(id: string, options?: { signal?: AbortSignal }): Promise<{ removed: boolean }> {
@@ -851,11 +909,11 @@ export class ConnectorEventManager {
         }
         this.#nextRetryAtMs.delete(id);
         await this.#emitChange();
-        return this.#store.toSafeSummary(fresh);
+        return clampSummaryForSnapshot(this.#store.toSafeSummary(fresh));
       }
       this.#nextRetryAtMs.delete(id);
       await this.#emitChange();
-      return this.#store.toSafeSummary(activated);
+      return clampSummaryForSnapshot(this.#store.toSafeSummary(activated));
     } catch (error) {
       if (!this.#closed && rotationStarted && !remoteRotated) {
         this.#store.rollbackSecretRotation(id, new Date(this.#now()).toISOString());

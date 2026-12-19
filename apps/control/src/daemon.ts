@@ -1149,8 +1149,8 @@ async function startDaemon(
     // isolated voice-selftest evals opt in explicitly via OVERSEER_VOICE_SELFTEST_ALLOW_PHONE_RECORDING=1.
     recordCalls: recordingsDirectory !== undefined,
     allowPhoneCallRecording: process.env.OVERSEER_VOICE_SELFTEST_ALLOW_PHONE_RECORDING === "1",
-    onRecording({ voiceSessionId, wav }) {
-      const path = join(recordingsDirectory!, `${voiceSessionId}-${Date.now()}.wav`);
+    onRecording({ voiceSessionId, startedAt, wav }) {
+      const path = join(recordingsDirectory!, `${voiceSessionId}-${startedAt}.wav`);
       void mkdir(recordingsDirectory!, { recursive: true, mode: 0o700 })
         .then(() => writeFile(path, wav, { mode: 0o600 }))
         .then(() => console.log(`Call recording saved to ${path}`))

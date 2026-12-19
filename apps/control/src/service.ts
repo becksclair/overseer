@@ -117,6 +117,7 @@ import {
   ConnectorEventManagerError,
   type ConnectorEventManager,
 } from "./connector-event-manager.ts";
+import { bindConnectorEventTools, connectorEventToolNames } from "./connector-event-tools.ts";
 import { handleOnePasswordRoute } from "./onepassword-routes.ts";
 import {
   createOnePasswordToolBinding,
@@ -362,6 +363,20 @@ export type GeminiEphemeralTokenRequest = {
 };
 export type OwningClientDeliveryRequest = Omit<ClientDeliveryEnqueue, "recipientId" | "owner">;
 class SnapshotBindingRefused extends Error {}
+
+function isUntrustedToolResult(value: unknown): boolean {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    (value as { kind?: unknown }).kind === "untrusted"
+  );
+}
+
+function isDeniedToolResult(value: unknown): boolean {
+  return (
+    value !== null && typeof value === "object" && (value as { kind?: unknown }).kind === "denied"
+  );
+}
 
 type PortableReadBinding = Pick<OperatorToolBinding, "tools"> & {
   invoke(
@@ -4720,6 +4735,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       ephemeralReplay = false,
       allowVoicePlugins = false,
       phoneTrust?: ExternalPhoneBindOptions,
+      bindOptions?: { skipDeferredWrap?: boolean },
     ): OperatorToolBinding | undefined {
       const { sessionId, dispatchId } = expected;
       const scopeKey = daemonToolScopeKey(expected);
@@ -4869,6 +4885,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
         });
       }
       const initialTrustTier: TrustTier = initialPhoneContext?.trustTier ?? "owner";
+      const isOwnerCurrent = () =>
+        isCurrent() && (!readPhoneContext || !isSandboxedPhoneContext(readPhoneContext()));
       // Neither desktop lane has coding, memory or connector tools.
       if (lookup?.kind === "desktop") {
         if (!options.desktopAccess?.mode(expected) || !hasDesktopBrainOwner(sessionId, true))
@@ -5016,6 +5034,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                       () =>
                         targetFor(ledger.actionSession(sessionId), false)?.socket?.data
                           .codingApprovalCards === true &&
+                        !pluginApprovals.currentCard(expected) &&
                         daemonTools.currentCard(expected, expected)?.state !== "pending",
                       refreshCards,
                     ),
@@ -5031,6 +5050,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           hindsightToolNames.includes(name) ||
           workerLaneToolNames.includes(name) ||
           (brainSubagentToolNames as readonly string[]).includes(name) ||
+          (connectorEventToolNames as readonly string[]).includes(name) ||
           (onePasswordToolNames as readonly string[]).includes(name) ||
           (nodeReplToolNames as readonly string[]).includes(name) ||
           name === TOOL_SEARCH_TOOL_NAME ||
@@ -5115,6 +5135,19 @@ export function createControlService(options: ControlServiceOptions = {}) {
             onEvent: options.onVoiceCallToolEvent,
           })
         : undefined;
+      const authorizePluginCall = !ephemeralReplay
+        ? pluginApprovals.bind(
+            expected,
+            isOwnerCurrent,
+            () =>
+              targetFor(ledger.actionSession(sessionId), false)?.socket?.data
+                .pluginApprovalCards === true &&
+              !codingApprovals.currentCard(expected) &&
+              daemonTools.currentCard(expected, expected)?.state !== "pending",
+            refreshCards,
+          )
+        : undefined;
+      let turnTainted = false;
       // Plugin subagents bind on typed user turns, live voice calls (explicitly opted in via
       // allowVoicePlugins, never attachment-downgraded turns or generic read-only wakes), and
       // Analysis Mode read-only replay.
@@ -5130,18 +5163,25 @@ export function createControlService(options: ControlServiceOptions = {}) {
               isPhoneCallSession: phoneCallSession,
               ...(phoneCallSession && { sessionChannel: "phone_call" as const }),
               trustTier: initialTrustTier,
-              authorizePluginCall: !ephemeralReplay
-                ? pluginApprovals.bind(
-                    expected,
-                    isCurrent,
-                    () =>
-                      targetFor(ledger.actionSession(sessionId), false)?.socket?.data
-                        .pluginApprovalCards === true &&
-                      !codingApprovals.currentCard(expected) &&
-                      daemonTools.currentCard(expected, expected)?.state !== "pending",
-                    refreshCards,
-                  )
-                : undefined,
+              authorizePluginCall,
+            })
+          : undefined;
+      // Connector event tools bind strictly on owner user turns or voice plugin turns, never on
+      // lookups, Analysis Mode replays, non-owner/phone tiers, or routine/event/cron wakes.
+      const connectorEventBinding =
+        options.connectorEvents &&
+        !lookup &&
+        !ephemeralReplay &&
+        initialTrustTier === "owner" &&
+        (trigger === "user" || allowVoicePlugins)
+          ? bindConnectorEventTools({
+              connectorEvents: options.connectorEvents,
+              getPermissionTier: (plugin) =>
+                ledger.plugins.getInstallation(plugin)?.permissionTier ?? "ask",
+              isPluginEnabled: (plugin) => ledger.plugins.getInstallation(plugin)?.enabled === true,
+              isCurrent: isOwnerCurrent,
+              isTurnTainted: () => turnTainted,
+              authorizePluginCall,
             })
           : undefined;
       const sessionPlanBinding =
@@ -5196,6 +5236,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...(memory?.tools ?? []),
           ...desktopBrainTools.flatMap((group) => group?.tools ?? []),
           ...(subagentBinding?.tools ?? []),
+          ...(connectorEventBinding?.tools ?? []),
           ...(phoneCallBinding?.tools ?? []),
           ...(outboundErrandBinding?.tools ?? []),
           ...(voiceCallBinding?.tools ?? []),
@@ -5210,6 +5251,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (!weather || !desktopBrainCurrent() || !weather.isCurrent()) return denied;
             if (!getCallWeather.inputSchema.safeParse(args).success)
               return { kind: "denied", reason: "Invalid weather arguments" };
+            turnTainted = true;
             return { kind: "untrusted", source: "weather", data: weather.read() };
           }
           if (draftTool && name === draftTool.name) {
@@ -5326,12 +5368,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (!isCurrent()) return denied;
             const result = await memory.invoke(name, args, call.toolCallId, call.signal);
             if (call.signal?.aborted || !isCurrent()) return denied;
-            if (result.kind === "recall")
+            if (result.kind === "recall") {
+              turnTainted = true;
               return {
                 kind: "untrusted",
                 source: "hindsight",
                 data: { results: result.value.results, ...result.value.page },
               };
+            }
+            if (isUntrustedToolResult(result)) turnTainted = true;
             return result.kind === "retain" ? denied : result;
           }
           const desktopTool = desktopBrainTools.find((group) =>
@@ -5340,12 +5385,23 @@ export function createControlService(options: ControlServiceOptions = {}) {
           if (desktopTool) {
             if (!desktopBrainCurrent()) return denied;
             const result = await desktopTool.invoke(name, args, call);
-            return call.signal?.aborted || !desktopBrainCurrent() ? denied : result;
+            if (call.signal?.aborted || !desktopBrainCurrent()) return denied;
+            if (isUntrustedToolResult(result)) turnTainted = true;
+            return result;
           }
           if (subagentBinding?.tools.some((tool) => tool.name === name)) {
             if (!isCurrent()) return denied;
             const result = await subagentBinding.invoke(name, args, call);
-            return call.signal?.aborted || !isCurrent() ? denied : result;
+            if (call.signal?.aborted || !isCurrent()) return denied;
+            if (!isDeniedToolResult(result)) turnTainted = true;
+            return result;
+          }
+          if (connectorEventBinding?.tools.some((tool) => tool.name === name)) {
+            if (call.signal?.aborted || !isOwnerCurrent()) return denied;
+            const result = await connectorEventBinding.invoke(name, args, call);
+            if (call.signal?.aborted || !isOwnerCurrent()) return denied;
+            if (isUntrustedToolResult(result)) turnTainted = true;
+            return result;
           }
           if (phoneCallBinding?.tools.some((tool) => tool.name === name)) {
             if (!isCurrent()) return denied;
@@ -5360,7 +5416,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
             ) {
               return result;
             }
-            return !isCurrent() ? denied : result;
+            if (!isCurrent()) return denied;
+            if (isUntrustedToolResult(result)) turnTainted = true;
+            return result;
           }
           if (outboundErrandBinding?.tools.some((tool) => tool.name === name)) {
             if (!isCurrent()) return denied;
@@ -5386,20 +5444,27 @@ export function createControlService(options: ControlServiceOptions = {}) {
           if (nodeReplBinding?.tools.some((tool) => tool.name === name)) {
             if (!desktopBrainCurrent()) return denied;
             const result = await nodeReplBinding.invoke(name, args, call);
-            return call.signal?.aborted || !desktopBrainCurrent() ? denied : result;
+            if (call.signal?.aborted || !desktopBrainCurrent()) return denied;
+            if (isUntrustedToolResult(result)) turnTainted = true;
+            return result;
           }
           if (sessionPlanBinding?.tools.some((tool) => tool.name === name)) {
             if (!isCurrent()) return denied;
             const result = await sessionPlanBinding.invoke(name, args, call);
-            return call.signal?.aborted || !isCurrent() ? denied : result;
+            if (call.signal?.aborted || !isCurrent()) return denied;
+            if (isUntrustedToolResult(result)) turnTainted = true;
+            return result;
           }
           if (portable?.tools.some((tool) => tool.name === name)) {
             if (!isCurrent()) return denied;
             const result = await portable.invoke(name, args, call);
             if (call.signal?.aborted || !isCurrent()) return denied;
-            return result.kind === "result"
-              ? { kind: "untrusted", source: "portable-mcp", data: result.value.data }
-              : result;
+            if (result.kind === "result") {
+              turnTainted = true;
+              return { kind: "untrusted", source: "portable-mcp", data: result.value.data };
+            }
+            if (isUntrustedToolResult(result)) turnTainted = true;
+            return result;
           }
           if (
             name === "remove_watch_rule" &&
@@ -5407,6 +5472,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           )
             return denied;
           const result = binding.invoke(name, args);
+          if (isUntrustedToolResult(result)) turnTainted = true;
           if (result.kind !== "approval-required") return result;
           options.workGraph?.markDirty(sessionId);
           // The call stays open until the owner decides, so the model reports the actual outcome.
@@ -5426,7 +5492,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ? bindBrainEvidence(ledger.database, expected, registry, localBrainCurrent)
           : registry;
       const wrappedBinding =
-        options.deferredTools && !ephemeralReplay && !lookup
+        options.deferredTools && !ephemeralReplay && !lookup && !bindOptions?.skipDeferredWrap
           ? options.deferredTools.wrap(finalBinding, {
               sessionId,
               threadGeneration: expected.threadGeneration,
@@ -5442,11 +5508,26 @@ export function createControlService(options: ControlServiceOptions = {}) {
               }),
             })
           : finalBinding;
+      // Latch per-turn taint across outer wrappers too (such as `tool_search` matching untrusted
+      // portable MCP schemas outside `registry.invoke`).
+      const taintTrackingBinding: OperatorToolBinding = {
+        get tools() {
+          return wrappedBinding.tools;
+        },
+        ...(wrappedBinding.getSkillOverride
+          ? { getSkillOverride: () => wrappedBinding.getSkillOverride?.() }
+          : {}),
+        async invoke(name, args, call) {
+          const result = await wrappedBinding.invoke(name, args, call);
+          if (isUntrustedToolResult(result)) turnTainted = true;
+          return result;
+        },
+      };
       // Even when phoneTrust starts as owner, wrap with dynamic enforcement so a downgrade
       // to external_phone / owner_locked immediately denies all owner tools.
       return readPhoneContext
-        ? externalPhoneToolPolicy.wrapBinding(wrappedBinding, readPhoneContext)
-        : wrappedBinding;
+        ? externalPhoneToolPolicy.wrapBinding(taintTrackingBinding, readPhoneContext)
+        : taintTrackingBinding;
     },
     hasDesktopSnapshotCapability(sessionId: string): boolean {
       const current = ledger.currentSessionConnection(sessionId);

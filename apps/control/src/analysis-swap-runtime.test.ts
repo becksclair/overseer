@@ -654,6 +654,26 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
       ?.callCost;
     expect(callCost?.callCostFormatted).toBe("0 cents");
     expect(callCost?.callDurationFormatted).toBe("0 seconds");
+    const replayTools = (capturedSessionState as { availableReplayTools?: string[] } | undefined)
+      ?.availableReplayTools;
+    const boundSessionTools = (capturedSessionState as { boundSessionTools?: string[] } | undefined)
+      ?.boundSessionTools;
+    const voiceCallControls = (
+      capturedSessionState as {
+        voiceCallControls?: {
+          endVoiceCallBoundOnOperator: boolean;
+          gatewayHangupRoutingEnabled: boolean;
+          spokenFarewellClientActive: boolean;
+        };
+      }
+    )?.voiceCallControls;
+    expect(replayTools).not.toContain("end_voice_call");
+    expect(boundSessionTools).toContain("end_voice_call");
+    expect(voiceCallControls).toEqual({
+      endVoiceCallBoundOnOperator: true,
+      gatewayHangupRoutingEnabled: true,
+      spokenFarewellClientActive: true,
+    });
 
     analysisSocket.emit({
       type: "session.output_transcript.delta",

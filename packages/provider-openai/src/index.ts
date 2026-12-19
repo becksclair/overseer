@@ -533,6 +533,8 @@ export type LiveGatewayOptions = {
   onRecording?: (recording: {
     voiceSessionId: string;
     providerSessionId: string;
+    /** Monotonic session start epoch ms (strictly ordered across hot-swap segments). */
+    startedAt: number;
     wav: Uint8Array;
   }) => void;
   onError?: (error: unknown) => void;
@@ -682,6 +684,8 @@ type OpenTurn = {
   analysis?: true;
   /** True when Analysis Mode exited with `forget: true` while this turn was still open. */
   analysisForgotten?: true;
+  /** True once a silent Analysis Mode restraint note was sent for this open user turn. */
+  analysisSilentThinkingSent?: true;
 };
 /** What was judged of a turn before it ended. It counts only if nothing was said since. */
 type Glance = {
@@ -708,6 +712,7 @@ type PreAnalysisSnapshot = {
 type ActiveCall = {
   voiceSessionId: string;
   providerSessionId: string;
+  startedAt: number;
   mobile: boolean;
   /** Session channel (`phone_call` for SkyPhone calls, `standard` otherwise). */
   sessionChannel: "standard" | "phone_call";
@@ -1472,6 +1477,7 @@ export class OpenAiLiveGateway {
       call = {
         voiceSessionId: input.voiceSessionId,
         providerSessionId,
+        startedAt: Math.max(Date.now(), (swapFrom?.startedAt ?? 0) + 1),
         sessionChannel: effectiveSessionChannel,
         recordCall,
         locale,
@@ -2488,6 +2494,17 @@ export class OpenAiLiveGateway {
       else if (turn.delegationId) (turn.folded ??= []).push(orphan.delegationId);
       else turn.delegationId = orphan.delegationId;
     }
+    if (role === "user" && call.analysis && !turn.analysisSilentThinkingSent) {
+      const priorAddress = this.hasFreshAddress(call, turn.startedAt);
+      const pendingExit = analysisModePhrase(turn.text, call.assistantName, { priorAddress });
+      if (
+        turn.delegationId !== undefined ||
+        (pendingExit?.kind === "exit" && !pendingExit.forget) ||
+        isAnalysisExitPrefix(turn.text, call.assistantName, { priorAddress })
+      ) {
+        this.noteAnalysisSilentPending(call, turn, turn.delegationId);
+      }
+    }
     this.armTurn(call, role, turn);
   }
 
@@ -2547,6 +2564,7 @@ export class OpenAiLiveGateway {
     const intent = this.classify({
       dialogue: [...context, { role: "user", text }],
       allowVisual: true,
+      ...(call.sessionChannel !== "phone_call" ? { allowHangup: true } : {}),
       cameraOn: true,
     });
     const glance: Glance = { text, context: JSON.stringify(context), intent };
@@ -2874,6 +2892,7 @@ export class OpenAiLiveGateway {
         for (const id of [turn.delegationId, ...(turn.folded ?? [])]) {
           if (id) this.append(call, "thinking", id, note);
         }
+        this.emitHangupCall(call, finished, turn.delegationId);
         return;
       }
       if (desktopSpeech) this.endDesktopSpeech(call, "cancel");
@@ -2881,14 +2900,7 @@ export class OpenAiLiveGateway {
       call.ordinary?.privateContext();
       call.ordinary?.discard();
       for (const id of turn.folded ?? []) this.tell(call, id, openAiPrompts(call.locale).folded);
-      if (!turn.delegationId) {
-        this.append(
-          call,
-          "thinking",
-          undefined,
-          openAiPrompts(call.locale).analysisMode.pendingThinking,
-        );
-      }
+      this.noteAnalysisSilentPending(call, turn, turn.delegationId);
       const querySeq = (call.analysisQuerySeq = (call.analysisQuerySeq ?? 0) + 1);
       void this.routeAnalysisQuestion(call, text, querySeq, turn.delegationId);
       return;
@@ -2923,6 +2935,7 @@ export class OpenAiLiveGateway {
         for (const id of [turn.delegationId, ...(turn.folded ?? [])]) {
           if (id) this.append(call, "thinking", id, note);
         }
+        this.emitHangupCall(call, finished, turn.delegationId);
         return;
       }
       const routed = this.route(call, { turn: finished, context }, turn.delegationId, turn.folded);
@@ -3030,14 +3043,18 @@ export class OpenAiLiveGateway {
     if (this.awaitingDesktopOnset(call))
       return this.tell(call, delegationId, openAiPrompts(call.locale).desktopRetired);
     if (call.standby) this.setStandby(call, false, eventId);
-    call.ackDueUntil = Date.now() + this.timing.ackWindowMs;
+    if (!call.analysis) call.ackDueUntil = Date.now() + this.timing.ackWindowMs;
     const speaking = call.open.user;
     const speech = call.desktopSpeech;
     if (speech && !speech.finished && (!speech.resumedAt || speech.endedAt !== undefined))
       speech.handedOff = true;
     if (speaking) {
+      const firstDelegation = !speaking.delegationId;
       if (speaking.delegationId) (speaking.folded ??= []).push(delegationId);
       else speaking.delegationId = delegationId;
+      if (call.analysis && firstDelegation) {
+        this.noteAnalysisSilentPending(call, speaking, delegationId);
+      }
       // An ID supplies no words. It can only bring the end of an enabled desktop turn closer,
       // and only once the microphone has closed.
       const sooner = Date.now() + this.userQuietMs(call, speaking);
@@ -3242,6 +3259,7 @@ export class OpenAiLiveGateway {
         ? [...prior, turn.text].map((text) => ({ role: "user" as const, text }))
         : dialogue,
       allowVisual: turn.provisionalVisual === true,
+      ...(call.sessionChannel !== "phone_call" ? { allowHangup: true } : {}),
       ...(turn.camera ? { cameraOn: true } : {}),
       ...(turn.androidScreen ? { screenOffered: true } : {}),
       ...(desktop
@@ -3532,6 +3550,11 @@ export class OpenAiLiveGateway {
         folded.push(...ids);
         if (call.closed) return;
         const work = call.desktopWork;
+        if (previous === "hangup") {
+          speech.judgment?.verdict.resolve("hangup");
+          this.routeHangup(call, request.turn, delegationId, folded, prior);
+          return;
+        }
         if (
           work?.turnId !== workId ||
           !this.currentDesktopOwner(call, speech) ||
@@ -3624,6 +3647,10 @@ export class OpenAiLiveGateway {
         const { intent } = judged;
         delegationId = judged.delegationId;
         if (superseded()) return;
+        if (intent === "hangup") {
+          this.routeHangup(call, request.turn, delegationId, folded);
+          return;
+        }
         // A foreground completion cannot give a Mac turn a second authorization vote.
         const running =
           inspection.desktopActive || this.opts.activeTask?.(call.voiceSessionId) !== undefined;
@@ -3679,6 +3706,10 @@ export class OpenAiLiveGateway {
         );
         if (call.closed) return;
         this.passOffer(call, intent, waiting);
+        if (intent === "hangup") {
+          this.routeHangup(call, request.turn, delegationId, folded);
+          return;
+        }
         if (this.routeScreenIntent(call, request.turn, intent, delegationId, folded)) return;
         if (await this.routeWaiting(call, request.turn, intent, waiting, delegationId, folded))
           return;
@@ -3787,6 +3818,48 @@ export class OpenAiLiveGateway {
     if (allowDesktopPhrase({ voiceSessionId, providerSessionId, phrase })) return phrase;
   }
 
+  /** Emit `end_voice_call` for standard sessions so the daemon schedules a graceful hangup. */
+  private emitHangupCall(
+    call: ActiveCall,
+    turn: DialogueTurn,
+    delegationId?: string,
+    reasonOverride?: string,
+  ): void {
+    if (call.closed || call.sessionChannel === "phone_call") return;
+    call.claimed.add(turn);
+    const providerCallId =
+      delegationId ?? `overseer_hangup_${crypto.randomUUID().replaceAll("-", "")}`;
+    void Promise.resolve(
+      this.opts.onFunctionCall({
+        voiceSessionId: call.voiceSessionId,
+        providerSessionId: call.providerSessionId,
+        providerCallId,
+        name: "end_voice_call",
+        reason: reasonOverride?.trim() || turn.text.trim() || "Caller asked to end the voice call",
+      }),
+    ).catch((error) => this.opts.onError?.(error));
+  }
+
+  private routeHangup(
+    call: ActiveCall,
+    turn: DialogueTurn,
+    delegationId: string | undefined,
+    folded: string[],
+    reasonOverride?: string,
+  ): void {
+    if (call.closed || call.sessionChannel === "phone_call") return;
+    if (turn.desktopSpeech && call.desktopSpeech === turn.desktopSpeech) {
+      this.endDesktopSpeech(call, "cancel");
+    }
+    call.ordinary?.discard();
+    this.promoteNonVisualTurn(call, turn);
+    const note = openAiPrompts(call.locale).endingCallNote;
+    for (const id of [delegationId, ...folded]) {
+      if (id) this.append(call, "thinking", id, note);
+    }
+    this.emitHangupCall(call, turn, delegationId, reasonOverride);
+  }
+
   /** Start work (or tool-free visual inspection) for a turn the voice model did not delegate. */
   private async recover(call: ActiveCall, request: Request, dialogue: Dialogue): Promise<void> {
     let ordinary = false;
@@ -3805,6 +3878,10 @@ export class OpenAiLiveGateway {
       // A late delegation may have acted on her words meanwhile.
       if (call.closed || call.claimed.has(request.turn)) return;
       this.passOffer(call, intent, waiting);
+      if (intent === "hangup") {
+        this.routeHangup(call, request.turn, delegationId, folded);
+        return;
+      }
       if (this.routeScreenIntent(call, request.turn, intent, delegationId, folded)) return;
       if (await this.routeWaiting(call, request.turn, intent, waiting, delegationId, folded))
         return;
@@ -5650,6 +5727,27 @@ export class OpenAiLiveGateway {
     return true;
   }
 
+  /** Remind Live silently once per open Analysis Mode turn to stay quiet while waiting or pausing on exit. */
+  private noteAnalysisSilentPending(
+    call: ActiveCall,
+    turn: OpenTurn,
+    delegationId: string | undefined,
+  ): void {
+    if (turn.analysisSilentThinkingSent) return;
+    if (
+      this.append(
+        call,
+        "thinking",
+        delegationId,
+        openAiPrompts(call.locale).analysisMode.pendingThinking,
+        false,
+        true,
+      )
+    ) {
+      turn.analysisSilentThinkingSent = true;
+    }
+  }
+
   private async routeAnalysisQuestion(
     call: ActiveCall,
     text: string,
@@ -6466,6 +6564,7 @@ export class OpenAiLiveGateway {
         this.opts.onRecording?.({
           voiceSessionId: call.voiceSessionId,
           providerSessionId: call.providerSessionId,
+          startedAt: call.startedAt,
           wav: new Uint8Array(await response.arrayBuffer()),
         });
         return;
