@@ -154,6 +154,11 @@ import {
 import { migrateQuietPrepFailovers, purgeQuietPrepFailovers } from "./quiet-prep-failover.ts";
 import { purgeSessionPlans } from "./session-plan-store.ts";
 import { purgeCallEpisodes } from "./call-episodes.ts";
+import {
+  ContextPointerStore,
+  migrateContextPointers,
+  purgeContextPointers,
+} from "./context-pointers.ts";
 import { migrateTaskEffortChoices } from "./task-effort-choice.ts";
 import { BrainTranscriptStore, migrateBrainSchema } from "./brain-transcript-store.ts";
 import { migrateHindsightReceipts } from "./hindsight-receipts.ts";
@@ -891,6 +896,7 @@ export class Ledger {
   readonly connectorEvents: ConnectorEventStore;
   readonly subagents: BrainSubagentStore;
   readonly usage: UsageStore;
+  readonly contextPointers: ContextPointerStore;
   /** The driver new generations are created on (always "brain" in production). */
   operatorDriver: OperatorDriverName = "brain";
 
@@ -918,6 +924,7 @@ export class Ledger {
     this.connectorEvents = new ConnectorEventStore(this.database);
     this.subagents = new BrainSubagentStore(this.database);
     this.usage = new UsageStore(this.database);
+    this.contextPointers = new ContextPointerStore(this.database, { ensureSchema: false });
     this.configure();
     this.migrate();
     this.assertPersonaRevisions();
@@ -1255,6 +1262,11 @@ export class Ledger {
         this.database.exec("PRAGMA user_version = 65");
       });
     if (version < 66) this.migrateLiveVoiceModel(66);
+    if (version < 67)
+      this.transaction(() => {
+        migrateContextPointers(this.database);
+        this.database.exec("PRAGMA user_version = 67");
+      });
   }
 
   /** A request held until T3 Code answers waits as `queued`, outside the one-task slot. */
@@ -7979,6 +7991,7 @@ export class Ledger {
       purgeDaemonReminderCreates(this.database, expected.session_id);
       purgeSessionPlans(this.database, expected.session_id);
       purgeCallEpisodes(this.database, expected.session_id);
+      purgeContextPointers(this.database, expected.session_id);
       this.database
         .query(`
           INSERT INTO deletion_tombstones (

@@ -1,0 +1,410 @@
+import { describe, expect, test } from "bun:test";
+import {
+  DEFAULT_DROP_RECOVERY_MAX_AGE_MS,
+  DEFAULT_DROP_RECOVERY_MAX_CHAIN_DEPTH,
+  LiveForkError,
+  OpenAiLiveForkClient,
+  SESSION_ID_PATTERN,
+  classifyLiveForkFailure,
+  evaluateDropRecoveryFork,
+  redactLiveForkResultForLog,
+  shouldAllowDropRecoveryFork,
+  type LiveForkFallbackReason,
+} from "./live-fork.ts";
+
+const SAMPLE_OFFER_SDP = [
+  "v=0",
+  "o=- 12345 2 IN IP4 127.0.0.1",
+  "s=-",
+  "t=0 0",
+  "m=audio 9 UDP/TLS/RTP/SAVPF 111",
+  "a=ice-ufrag:abcd",
+  "a=ice-pwd:supersecreticepassword123456",
+  "a=fingerprint:sha-256 AA:BB:CC:DD",
+].join("\r\n");
+
+const SAMPLE_ANSWER_SDP = [
+  "v=0",
+  "o=- 67890 2 IN IP4 10.0.0.1",
+  "s=-",
+  "t=0 0",
+  "m=audio 9 UDP/TLS/RTP/SAVPF 111",
+  "a=ice-pwd:servericepassword987654",
+].join("\r\n");
+
+describe("OpenAiLiveForkClient", () => {
+  test("forks a stored GPT-Live 1.2 session (nested probe-12 response shape) and sends all session overrides", async () => {
+    const calls: Array<{ url: string; method?: string; headers: Headers; body: unknown }> = [];
+    const client = new OpenAiLiveForkClient({
+      apiKey: "sk-live-test-secret-123456",
+      organization: "org_test",
+      project: "proj_test",
+      fetch: async (input, init) => {
+        calls.push({
+          url: String(input),
+          method: init?.method,
+          headers: new Headers(init?.headers),
+          body: init?.body ? JSON.parse(String(init.body)) : undefined,
+        });
+        return new Response(
+          JSON.stringify({
+            session: {
+              id: "live_u2_Ewox0p3oMZfcczxgtUhoS3NmOxfFzcyb",
+              object: "live.session",
+              model: "gpt-live-1.2",
+              store: false,
+              speech_eagerness: "low",
+              expires_at: 1_797_694_786,
+              status: "active",
+            },
+            transport: {
+              type: "webrtc",
+              sdp: SAMPLE_ANSWER_SDP,
+            },
+          }),
+          { status: 201, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+
+    const result = await client.forkSession({
+      sourceProviderSessionId: "live_u1_Ewowhp3oMXCjqb1Rn78GuqbEn1BmyjDE",
+      sdp: SAMPLE_OFFER_SDP,
+      dcid: 4,
+      model: "gpt-live-1.2",
+      voice: "voice_custom_kate",
+      instructions: "Continue naturally from the forked call.",
+      speech_eagerness: "low",
+      store: false,
+      delegation: { type: "client" },
+      wake_policy: { type: "speech", vad_threshold: 0.5 },
+      idle_timeout_s: 15,
+    });
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.url).toBe(
+      "https://api.openai.com/v1/live/sessions/live_u1_Ewowhp3oMXCjqb1Rn78GuqbEn1BmyjDE/fork",
+    );
+    expect(calls[0]!.method).toBe("POST");
+    expect(calls[0]!.headers.get("authorization")).toBe("Bearer sk-live-test-secret-123456");
+    expect(calls[0]!.headers.get("openai-organization")).toBe("org_test");
+    expect(calls[0]!.headers.get("openai-project")).toBe("proj_test");
+    expect(calls[0]!.body).toEqual({
+      transport: { type: "webrtc", sdp: SAMPLE_OFFER_SDP, dcid: 4 },
+      session: {
+        model: "gpt-live-1.2",
+        audio: { output: { voice: { id: "voice_custom_kate" } } },
+        instructions: "Continue naturally from the forked call.",
+        speech_eagerness: "low",
+        store: false,
+        delegation: { type: "client" },
+        wake_policy: { type: "speech", vad_threshold: 0.5 },
+        idle_timeout_s: 15,
+      },
+    });
+
+    expect(result).toEqual({
+      id: "live_u2_Ewox0p3oMZfcczxgtUhoS3NmOxfFzcyb",
+      sourceProviderSessionId: "live_u1_Ewowhp3oMXCjqb1Rn78GuqbEn1BmyjDE",
+      object: "live.session",
+      model: "gpt-live-1.2",
+      transport: {
+        type: "webrtc",
+        sdp: SAMPLE_ANSWER_SDP,
+        dcid: 4,
+      },
+      store: false,
+      speechEagerness: "low",
+      expiresAtSeconds: 1_797_694_786,
+      expiresAtMs: 1_797_694_786_000,
+      status: "active",
+      sidebandUrl:
+        "wss://api.openai.com/v1/live/sessions/live_u2_Ewox0p3oMZfcczxgtUhoS3NmOxfFzcyb/attach",
+    });
+
+    const redacted = redactLiveForkResultForLog(result);
+    expect(redacted.answerSdpChars).toBe(SAMPLE_ANSWER_SDP.length);
+    expect(JSON.stringify(redacted)).not.toContain("servericepassword987654");
+  });
+
+  test("parses flat 201 Created response payloads as well as nested session payloads", async () => {
+    const client = new OpenAiLiveForkClient({
+      apiKey: "sk-live-test-flat-123456",
+      fetch: async () =>
+        new Response(
+          JSON.stringify({
+            id: "live_u2_flatFork123",
+            object: "live.session",
+            model: "gpt-live-1.2",
+            store: true,
+            speech_eagerness: "medium",
+            transport: { type: "webrtc", sdp: SAMPLE_ANSWER_SDP },
+          }),
+          { status: 201, headers: { "content-type": "application/json" } },
+        ),
+    });
+
+    const result = await client.forkSession({
+      sourceProviderSessionId: "live_u1_source123",
+      sdp: SAMPLE_OFFER_SDP,
+    });
+    expect(result.id).toBe("live_u2_flatFork123");
+    expect(result.object).toBe("live.session");
+    expect(result.model).toBe("gpt-live-1.2");
+    expect(result.store).toBe(true);
+    expect(result.speechEagerness).toBe("medium");
+    expect(result.transport.sdp).toBe(SAMPLE_ANSWER_SDP);
+  });
+
+  test("enforces strict SESSION_ID_PATTERN with no path traversal", async () => {
+    let fetchCalled = false;
+    const client = new OpenAiLiveForkClient({
+      apiKey: "sk-live-test-validation-123456",
+      fetch: async () => {
+        fetchCalled = true;
+        return new Response("{}", { status: 201 });
+      },
+    });
+
+    const badIds = [
+      "",
+      "   ",
+      "../other",
+      "live_u1_abc/../../admin",
+      "live_u1_abc?foo=bar",
+      "live_u1_abc#frag",
+      "live_u1_with spaces",
+      "a".repeat(257),
+    ];
+
+    for (const badId of badIds) {
+      expect(SESSION_ID_PATTERN.test(badId)).toBe(false);
+      await expect(
+        client.forkSession({ sourceProviderSessionId: badId, sdp: SAMPLE_OFFER_SDP }),
+      ).rejects.toThrow(LiveForkError);
+    }
+    expect(fetchCalled).toBe(false);
+  });
+
+  test("redacts secrets and raw/escaped/inline SDP in all error messages", async () => {
+    const apiKey = "sk-very-secret-live-fork-key-987654321";
+    const client = new OpenAiLiveForkClient({
+      apiKey,
+      fetch: async () =>
+        new Response(
+          JSON.stringify({
+            error: {
+              message: `Failed for Bearer ${apiKey} and sk-othersecret999999 with sdp v=0\\r\\na=ice-pwd:leakme12345\\r\\nc=IN IP4 192.168.1.9`,
+            },
+          }),
+          { status: 500, headers: { "content-type": "application/json" } },
+        ),
+    });
+
+    let caught: unknown;
+    try {
+      await client.forkSession({
+        sourceProviderSessionId: "live_u1_source123",
+        sdp: SAMPLE_OFFER_SDP,
+      });
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(LiveForkError);
+    const err = caught as LiveForkError;
+    expect(err.fallbackReason).toBe("transient_http");
+    expect(err.retryable).toBe(true);
+    const serialized = `${err.message} ${JSON.stringify(err.toJSON())}`;
+    expect(serialized).not.toContain(apiKey);
+    expect(serialized).not.toContain("sk-othersecret999999");
+    expect(serialized).not.toContain("leakme12345");
+    expect(serialized).not.toContain("192.168.1.9");
+  });
+
+  test("classifies all typed fork fallback reasons cleanly via forkSession and tryForkSession", async () => {
+    expect(classifyLiveForkFailure({ status: 404, errorMessage: "Session not found" })).toBe(
+      "not_found",
+    );
+    expect(classifyLiveForkFailure({ status: 409, errorMessage: "Session is still active" })).toBe(
+      "unfinalized",
+    );
+    expect(
+      classifyLiveForkFailure({ status: 400, errorMessage: "Cannot fork an unfinalized session" }),
+    ).toBe("unfinalized");
+    expect(classifyLiveForkFailure({ status: 410, errorMessage: "Session expired" })).toBe(
+      "expired",
+    );
+    expect(
+      classifyLiveForkFailure({
+        status: 400,
+        errorMessage: "Session was created with store=false and is not forkable",
+      }),
+    ).toBe("unsupported");
+    expect(classifyLiveForkFailure({ status: 501, errorMessage: "Not implemented" })).toBe(
+      "unsupported",
+    );
+    expect(classifyLiveForkFailure({ status: 429, errorMessage: "Rate limited" })).toBe(
+      "transient_http",
+    );
+    expect(classifyLiveForkFailure({ status: 503, errorMessage: "Upstream unavailable" })).toBe(
+      "transient_http",
+    );
+    expect(classifyLiveForkFailure({ kind: "invalid_response" })).toBe("invalid_response");
+
+    const cases: Array<{ status: number; body: string; expected: LiveForkFallbackReason }> = [
+      {
+        status: 404,
+        body: JSON.stringify({ error: { code: "session_not_found", message: "No such session" } }),
+        expected: "not_found",
+      },
+      {
+        status: 409,
+        body: JSON.stringify({ error: { message: "Session is still active and not closed yet" } }),
+        expected: "unfinalized",
+      },
+      {
+        status: 410,
+        body: JSON.stringify({ error: { message: "Session retention TTL expired" } }),
+        expected: "expired",
+      },
+      {
+        status: 400,
+        body: JSON.stringify({ error: { message: "Forking unsupported because store is false" } }),
+        expected: "unsupported",
+      },
+      {
+        status: 503,
+        body: JSON.stringify({ error: { message: "Service temporarily overloaded" } }),
+        expected: "transient_http",
+      },
+      {
+        status: 201,
+        body: JSON.stringify({
+          session: { id: "live_u2_ok" },
+          transport: { type: "webrtc", sdp: "bad-sdp" },
+        }),
+        expected: "invalid_response",
+      },
+    ];
+
+    for (const c of cases) {
+      const client = new OpenAiLiveForkClient({
+        apiKey: "sk-live-test-classify-123456",
+        fetch: async () => new Response(c.body, { status: c.status }),
+      });
+      const res = await client.tryForkSession({
+        sourceProviderSessionId: "live_u1_source123",
+        sdp: SAMPLE_OFFER_SDP,
+      });
+      expect(res.ok).toBe(false);
+      if (!res.ok) {
+        expect(res.fallbackReason).toBe(c.expected);
+      }
+    }
+  });
+});
+
+describe("shouldAllowDropRecoveryFork & evaluateDropRecoveryFork", () => {
+  const nowMs = Date.parse("2026-12-19T18:00:00.000Z");
+
+  test("allows bounded same-episode drop recovery with store=true, age <= 30m, and chainDepth < 3", () => {
+    for (const chainDepth of [0, 1, 2]) {
+      expect(
+        shouldAllowDropRecoveryFork({
+          sourceProviderSessionId: "live_u1_abc123",
+          closedAtMs: nowMs - 10 * 60_000,
+          nowMs,
+          chainDepth,
+          storeEnabled: true,
+        }),
+      ).toBe(true);
+    }
+
+    const decision = evaluateDropRecoveryFork({
+      sourceProviderSessionId: "live_u1_abc123",
+      closedAtMs: nowMs - DEFAULT_DROP_RECOVERY_MAX_AGE_MS,
+      nowMs,
+      chainDepth: 1,
+      storeEnabled: true,
+    });
+    expect(decision).toEqual({
+      allow: true,
+      nextChainDepth: 2,
+      ageMs: DEFAULT_DROP_RECOVERY_MAX_AGE_MS,
+    });
+  });
+
+  test("rejects multi-day boundaries, excessive chain depth, disabled store, and invalid IDs", () => {
+    expect(
+      evaluateDropRecoveryFork({
+        sourceProviderSessionId: "live_u1_abc123",
+        closedAtMs: nowMs - 5 * 60_000,
+        nowMs,
+        chainDepth: 0,
+        storeEnabled: false,
+      }),
+    ).toEqual({ allow: false, reason: "store_disabled" });
+
+    expect(
+      evaluateDropRecoveryFork({
+        sourceProviderSessionId: "live_u1_abc123",
+        closedAtMs: nowMs - 5 * 60_000,
+        nowMs,
+        chainDepth: DEFAULT_DROP_RECOVERY_MAX_CHAIN_DEPTH,
+        storeEnabled: true,
+      }),
+    ).toEqual({ allow: false, reason: "chain_depth_exceeded" });
+
+    expect(
+      shouldAllowDropRecoveryFork({
+        sourceProviderSessionId: "live_u1_abc123",
+        closedAtMs: nowMs - (DEFAULT_DROP_RECOVERY_MAX_AGE_MS + 1_000),
+        nowMs,
+        chainDepth: 0,
+        storeEnabled: true,
+      }),
+    ).toBe(false);
+
+    // Multi-day episode boundary must never chain forks.
+    expect(
+      evaluateDropRecoveryFork({
+        sourceProviderSessionId: "live_u1_abc123",
+        closedAtMs: nowMs - 2 * 24 * 60 * 60_000,
+        nowMs,
+        chainDepth: 0,
+        storeEnabled: true,
+      }),
+    ).toEqual({ allow: false, reason: "window_expired" });
+
+    expect(
+      evaluateDropRecoveryFork({
+        sourceProviderSessionId: "../bad-id",
+        closedAtMs: nowMs - 60_000,
+        nowMs,
+        chainDepth: 0,
+        storeEnabled: true,
+      }),
+    ).toEqual({ allow: false, reason: "invalid_source_session_id" });
+
+    expect(
+      evaluateDropRecoveryFork({
+        sourceProviderSessionId: null,
+        closedAtMs: nowMs - 60_000,
+        nowMs,
+        chainDepth: 0,
+        storeEnabled: true,
+      }),
+    ).toEqual({ allow: false, reason: "missing_source_session" });
+
+    expect(
+      evaluateDropRecoveryFork({
+        sourceProviderSessionId: "live_u1_abc123",
+        closedAtMs: undefined,
+        nowMs,
+        chainDepth: 0,
+        storeEnabled: true,
+      }),
+    ).toEqual({ allow: false, reason: "missing_closed_timestamp" });
+  });
+});

@@ -955,7 +955,7 @@ describe("SQLite ledger", () => {
     const userVersion = ledger.database
       .query<{ user_version: number }, []>("PRAGMA user_version")
       .get()?.user_version;
-    expect(userVersion).toBe(66);
+    expect(userVersion).toBe(SCHEMA_VERSION);
     expect(ledger.defaultSettings().settings).toEqual(DEFAULT_VOICE_SETTINGS);
     expect(ledger.sessionSettings("live-1-1-voice")).toMatchObject({
       desired: DEFAULT_VOICE_SETTINGS,
@@ -4834,6 +4834,89 @@ test("schema 55 adds learning evidence to a schema 54 ledger and deletes it with
     ledger.finalizeDeletion(operation.deletionOperationId);
     expect(ledger.database.query("SELECT session_id FROM brain_learning_actions").all()).toEqual([
       { session_id: "voice-2" },
+    ]);
+  } finally {
+    ledger.close();
+  }
+});
+
+test("schema 67 adds context_pointers to a schema 66 ledger and purges them on session deletion", () => {
+  const directory = mkdtempSync(join(tmpdir(), "overseer-ledger-context-pointers-"));
+  temporaryDirectories.push(directory);
+  const path = join(directory, "ledger.sqlite");
+  let ledger = t3Ledger(path);
+  const version = () => ledger.database.query("PRAGMA user_version").get();
+  const schema = () =>
+    ledger.database
+      .query(
+        "SELECT name, sql FROM sqlite_schema WHERE tbl_name = 'context_pointers' AND sql IS NOT NULL ORDER BY name",
+      )
+      .all();
+  const fresh = schema();
+  expect(fresh).toHaveLength(4); // table + 3 indexes
+  expect(version()).toEqual({ user_version: SCHEMA_VERSION });
+
+  for (const sessionId of ["voice-1", "voice-2"]) {
+    startBoundSession(
+      ledger,
+      sessionId,
+      "openai",
+      "desktop",
+      operatorBinding(sessionId, `thread-${sessionId}`),
+    );
+  }
+  ledger.database.exec("DROP TABLE context_pointers; PRAGMA user_version = 66");
+  ledger.close();
+
+  ledger = new Ledger(path);
+  try {
+    expect(version()).toEqual({ user_version: SCHEMA_VERSION });
+    expect(schema()).toEqual(fresh);
+
+    const p1 = ledger.contextPointers.upsertPointer({
+      parentSessionId: "voice-1",
+      kind: "episode",
+      refId: "ep-1",
+      providerSessionId: "live_u1_voice1",
+      title: "Session 1 episode",
+      summary: "Discussed Wave 3 pointers.",
+      openLoops: ["Merge PR"],
+      topics: ["wave3"],
+      state: "completed",
+      forkable: true,
+    });
+    const p2 = ledger.contextPointers.upsertPointer({
+      parentSessionId: "voice-2",
+      kind: "subagent",
+      refId: "agent-2",
+      title: "Session 2 subagent",
+      summary: "Checked calendar availability.",
+      state: "active",
+    });
+
+    expect(ledger.contextPointers.getPointer(p1.pointerId)?.refId).toBe("ep-1");
+    expect(ledger.contextPointers.getLatestForkableEpisode("voice-1")?.pointerId).toBe(
+      p1.pointerId,
+    );
+
+    const epoch = ledger.resumeSessionConnection("voice-1", "openai", "desktop");
+    const preview = ledger.createDeletionPreview("desktop-client", {
+      scope: { kind: "session", sessionId: "voice-1" },
+    });
+    const { operation } = ledger.prepareDeletion(
+      deletionCommand(epoch, preview.confirmationToken, { sessionId: "voice-1" }),
+      "desktop-client",
+    );
+    ledger.recordDeletionTargetResult(operation.deletionOperationId, "thread-voice-1", {
+      state: "verified-absent",
+    });
+    ledger.finalizeDeletion(operation.deletionOperationId);
+
+    // Zero orphans for deleted session; sibling session pointers remain intact.
+    expect(ledger.contextPointers.listPointers("voice-1")).toHaveLength(0);
+    expect(ledger.contextPointers.getPointer(p1.pointerId)).toBeUndefined();
+    expect(ledger.contextPointers.listPointers("voice-2").map((p) => p.pointerId)).toEqual([
+      p2.pointerId,
     ]);
   } finally {
     ledger.close();
