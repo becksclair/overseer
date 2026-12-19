@@ -74,6 +74,7 @@ export function captureDesktopRegionSnapshot(options: {
   const platform = options.platform ?? process.platform;
   if (platform === "linux") {
     return captureLinuxRegionSnapshot({
+      bundleRoot: options.bundleRoot,
       excludePid: options.excludePid,
       rect: options.rect,
       allowMessaging: options.allowMessaging,
@@ -91,6 +92,7 @@ export function readDesktopSelectedText(options: {
   preferredPid?: number;
   policy?: MacSnapshotPolicy;
   timeoutMs?: number;
+  allowPrimarySelectionFallback?: boolean;
   platform?: NodeJS.Platform;
   linuxRuntime?: LinuxSnapshotRuntime;
 }): Promise<MacSelectionResult> {
@@ -101,6 +103,7 @@ export function readDesktopSelectedText(options: {
       preferredPid: options.preferredPid,
       policy: options.policy,
       timeoutMs: options.timeoutMs,
+      allowPrimarySelectionFallback: options.allowPrimarySelectionFallback,
       runtime: options.linuxRuntime,
     });
   }

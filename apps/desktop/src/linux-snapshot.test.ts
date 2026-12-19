@@ -786,6 +786,205 @@ describe("captureLinuxRegionSnapshot", () => {
       expect(boundlessDenied).toMatchObject({ status: "unavailable", reason: "denied_app" });
     }
   });
+
+  test("overlay region capture succeeds when 1Password is open on another monitor outside the selected rect", async () => {
+    const dir = await makeTempDir("overseer-sky-overlay-ok-");
+    const stub = await startSkyCuaStub(dir, () => ({
+      type: "list_windows",
+      windows: [
+        linuxWindow({
+          window_id: "0x700",
+          pid: 700,
+          app_id: "org.kde.kate.desktop",
+          wm_class: "kate",
+          title: "notes.txt",
+          bounds: { x: 0, y: 0, width: 1200, height: 800 },
+        }),
+        linuxWindow({
+          window_id: "0x701",
+          pid: 701,
+          app_id: "1password",
+          wm_class: "1Password",
+          title: "Vault",
+          bounds: { x: 1920, y: 0, width: 900, height: 700 },
+        }),
+      ],
+    }));
+
+    const selectedRect = { x: 50, y: 60, width: 400, height: 300 };
+    const execCalls: ExecCall[] = [];
+    const croppedPng = Buffer.from(TINY_PNG);
+    let fullBufferSeen: Buffer | undefined;
+
+    const result = await captureLinuxRegionSnapshot({
+      excludePid: 999,
+      allowMessaging: false,
+      runtime: {
+        env: { XDG_CURRENT_DESKTOP: "KDE" },
+        resolveSocket: () => stub.socketPath,
+        selectRegionRect: async () => selectedRect,
+        execCommand: async (command, args, options) => {
+          execCalls.push({ command, args, options });
+          if (command === "grim") {
+            throw Object.assign(new Error("grim unsupported on KDE"), { code: "ENOENT" });
+          }
+          if (command === "spectacle") {
+            const outputPath = args[args.length - 1]!;
+            await writeFile(outputPath, TINY_PNG, { mode: 0o600 });
+            return { stdout: "", stderr: "" };
+          }
+          throw new Error(`unexpected command ${command}`);
+        },
+        cropPng: async (full, rect) => {
+          expect(rect).toEqual(selectedRect);
+          fullBufferSeen = full;
+          return croppedPng;
+        },
+        now: () => "2026-12-19T03:00:00.000Z",
+      },
+    });
+
+    expect(execCalls.map((c) => c.command)).toEqual(["grim", "spectacle"]);
+    expect(execCalls[1]?.args.slice(0, 4)).toEqual(["-b", "-n", "-f", "-o"]);
+    expect(fullBufferSeen?.every((byte) => byte === 0)).toBe(true);
+    expect(result).toMatchObject({
+      status: "captured",
+      imageWidth: 1,
+      imageHeight: 1,
+      capturedAt: "2026-12-19T03:00:00.000Z",
+      window: {
+        id: 1,
+        title: "Selected region",
+        ownerName: "Screen Region",
+        pid: 0,
+        bounds: selectedRect,
+      },
+    });
+  });
+
+  test("overlay region capture fails closed when 1Password intersects rect pre-capture or moves in post-capture (TOCTOU)", async () => {
+    const dir = await makeTempDir("overseer-sky-overlay-deny-");
+    let listCalls = 0;
+    let mode: "pre-overlap" | "post-overlap" = "pre-overlap";
+
+    const stub = await startSkyCuaStub(dir, () => {
+      listCalls += 1;
+      const vaultOverlaps = mode === "pre-overlap" || listCalls > 1;
+      return {
+        type: "list_windows",
+        windows: [
+          linuxWindow({
+            window_id: "0x710",
+            pid: 710,
+            app_id: "org.kde.kate.desktop",
+            wm_class: "kate",
+            title: "notes.txt",
+            bounds: { x: 0, y: 0, width: 1200, height: 800 },
+          }),
+          linuxWindow({
+            window_id: "0x711",
+            pid: 711,
+            app_id: "1password",
+            wm_class: "1Password",
+            title: "Vault",
+            bounds: vaultOverlaps
+              ? { x: 100, y: 100, width: 600, height: 500 }
+              : { x: 2000, y: 0, width: 600, height: 500 },
+          }),
+        ],
+      };
+    });
+
+    const selectedRect = { x: 50, y: 50, width: 300, height: 200 };
+    let execCalls = 0;
+
+    const preResult = await captureLinuxRegionSnapshot({
+      excludePid: 999,
+      allowMessaging: true,
+      runtime: {
+        resolveSocket: () => stub.socketPath,
+        selectRegionRect: async () => selectedRect,
+        execCommand: async () => {
+          execCalls += 1;
+          return { stdout: "", stderr: "" };
+        },
+      },
+    });
+    expect(preResult).toMatchObject({ status: "unavailable", reason: "denied_app" });
+    expect(execCalls).toBe(0);
+
+    mode = "post-overlap";
+    listCalls = 0;
+    const croppedPng = Buffer.from(TINY_PNG);
+    const postResult = await captureLinuxRegionSnapshot({
+      excludePid: 999,
+      allowMessaging: true,
+      runtime: {
+        resolveSocket: () => stub.socketPath,
+        selectRegionRect: async () => selectedRect,
+        execCommand: async (command, args) => {
+          execCalls += 1;
+          if (command === "grim") {
+            throw Object.assign(new Error("no grim"), { code: "ENOENT" });
+          }
+          await writeFile(args[args.length - 1]!, TINY_PNG, { mode: 0o600 });
+          return { stdout: "", stderr: "" };
+        },
+        cropPng: async () => croppedPng,
+      },
+    });
+    expect(postResult).toMatchObject({ status: "unavailable", reason: "denied_app" });
+    expect(execCalls).toBe(2);
+    // TOCTOU denial must zero the captured PNG buffer in memory.
+    expect(croppedPng.every((byte) => byte === 0)).toBe(true);
+  });
+
+  test("overlay region capture handles cancel (null) immediately and falls back only on unavailable (undefined)", async () => {
+    const execCalls: ExecCall[] = [];
+    const cancelled = await captureLinuxRegionSnapshot({
+      excludePid: 999,
+      allowMessaging: true,
+      runtime: {
+        selectRegionRect: async () => null,
+        execCommand: async (command, args, options) => {
+          execCalls.push({ command, args, options });
+          return { stdout: "", stderr: "" };
+        },
+      },
+    });
+    expect(cancelled).toMatchObject({ status: "unavailable", reason: "cancelled" });
+    expect(execCalls).toHaveLength(0);
+
+    // When overlay returns undefined and all external tools are missing (ENOENT), report helper_missing.
+    const dir = await makeTempDir("overseer-sky-overlay-fallback-");
+    const stub = await startSkyCuaStub(dir, () => ({
+      type: "list_windows",
+      windows: [
+        linuxWindow({
+          window_id: "0x720",
+          pid: 720,
+          app_id: "org.kde.kate.desktop",
+          wm_class: "kate",
+          title: "notes.txt",
+        }),
+      ],
+    }));
+    const missingTools = await captureLinuxRegionSnapshot({
+      excludePid: 999,
+      allowMessaging: true,
+      runtime: {
+        env: { XDG_CURRENT_DESKTOP: "GNOME" },
+        resolveSocket: () => stub.socketPath,
+        selectRegionRect: async () => undefined,
+        execCommand: async (command, args, options) => {
+          execCalls.push({ command, args, options });
+          throw Object.assign(new Error(`${command} ENOENT`), { code: "ENOENT" });
+        },
+      },
+    });
+    expect(execCalls.map((c) => c.command)).toEqual(["slurp", "spectacle", "gnome-screenshot"]);
+    expect(missingTools).toMatchObject({ status: "unavailable", reason: "helper_missing" });
+  });
 });
 
 describe("readLinuxSelectedText", () => {
@@ -1375,6 +1574,320 @@ describe("readLinuxSelectedText", () => {
     await expect(
       readLinuxSelectedText({ excludePid: 999, runtime: gnomeRuntime }),
     ).resolves.toMatchObject({ status: "unavailable", reason: "denied_app" });
+  });
+
+  test("keeps primary-selection fallback OFF by default for GPU terminals like Kitty", async () => {
+    const dir = await makeTempDir("overseer-sky-primary-off-");
+    const kitty = linuxWindow({
+      window_id: "kwin:{kitty-default-off}",
+      pid: 800,
+      app_id: "kitty.desktop",
+      wm_class: "kitty",
+      title: "bex@host: ~",
+      focused: true,
+    });
+    const stub = await startSkyCuaStub(dir, (request) => {
+      if (request.type === "focused_window") return focusedResponse(kitty);
+      if (request.type === "get_app_state") {
+        return {
+          type: "get_app_state",
+          snapshot: {
+            focused_app: {
+              pid: 800,
+              app_id: "kitty.desktop",
+              name: "kitty",
+              window_handle: kitty.window_id,
+            },
+            elements: [],
+          },
+        };
+      }
+      return { type: "unexpected" };
+    });
+
+    let primaryReads = 0;
+    const result = await readLinuxSelectedText({
+      excludePid: 999,
+      runtime: {
+        env: { WAYLAND_DISPLAY: "wayland-0" },
+        resolveSocket: () => stub.socketPath,
+        readPrimarySelection: async () => {
+          primaryReads += 1;
+          return "should not be read by default";
+        },
+      },
+    });
+
+    expect(result).toMatchObject({ status: "unavailable", reason: "no_selection" });
+    expect(primaryReads).toBe(0);
+  });
+
+  test("reads primary selection for opted-in GPU terminals when AT-SPI is empty and focus stays stable", async () => {
+    for (const [appId, wmClass, viaEnv] of [
+      ["kitty.desktop", "kitty", false],
+      ["Alacritty", "Alacritty", false],
+      ["com.mitchellh.ghostty.desktop", "ghostty", true],
+      ["org.wezfurlong.wezterm.desktop", "org.wezfurlong.wezterm", false],
+      ["codeberg.dnkl.foot.desktop", "foot", false],
+      ["rio", "rio", false],
+    ] as const) {
+      const dir = await makeTempDir("overseer-sky-primary-gpu-");
+      const termWin = linuxWindow({
+        window_id: `kwin:{term-${wmClass}}`,
+        pid: 810,
+        app_id: appId,
+        wm_class: wmClass,
+        title: "shell",
+        focused: true,
+      });
+      const stub = await startSkyCuaStub(dir, (request) => {
+        if (request.type === "focused_window") return focusedResponse(termWin);
+        if (request.type === "get_app_state") {
+          return {
+            type: "get_app_state",
+            snapshot: {
+              focused_app: {
+                pid: 810,
+                app_id: appId,
+                name: wmClass,
+                window_handle: termWin.window_id,
+              },
+              elements: [],
+            },
+          };
+        }
+        return { type: "unexpected" };
+      });
+
+      const result = await readLinuxSelectedText({
+        excludePid: 999,
+        ...(viaEnv ? {} : { allowPrimarySelectionFallback: true }),
+        runtime: {
+          env: viaEnv
+            ? { WAYLAND_DISPLAY: "wayland-0", OVERSEER_LINUX_PRIMARY_SELECTION_FALLBACK: "1" }
+            : { WAYLAND_DISPLAY: "wayland-0" },
+          resolveSocket: () => stub.socketPath,
+          readPrimarySelection: async () => "  git status\r\n\u0000bun test  ",
+        },
+      });
+
+      expect(result).toEqual({
+        status: "selected_text",
+        text: "git status\nbun test",
+        appName: wmClass,
+        windowTitle: "shell",
+      });
+    }
+  });
+
+  test("default primary-selection reader picks wl-paste on Wayland and xclip on X11 with bounded limits", async () => {
+    const dir = await makeTempDir("overseer-sky-primary-cmd-");
+    const kitty = linuxWindow({
+      window_id: "kwin:{kitty-cmd}",
+      pid: 815,
+      app_id: "kitty",
+      wm_class: "kitty",
+      title: "logs",
+      focused: true,
+    });
+    const stub = await startSkyCuaStub(dir, (request) => {
+      if (request.type === "focused_window") return focusedResponse(kitty);
+      if (request.type === "get_app_state") {
+        return {
+          type: "get_app_state",
+          snapshot: {
+            focused_app: {
+              pid: 815,
+              app_id: "kitty",
+              name: "kitty",
+              window_handle: kitty.window_id,
+            },
+            elements: [],
+          },
+        };
+      }
+      return { type: "unexpected" };
+    });
+
+    const waylandCalls: ExecCall[] = [];
+    const waylandRes = await readLinuxSelectedText({
+      excludePid: 999,
+      allowPrimarySelectionFallback: true,
+      runtime: {
+        env: { WAYLAND_DISPLAY: "wayland-0" },
+        resolveSocket: () => stub.socketPath,
+        execCommand: async (command, args, options) => {
+          waylandCalls.push({ command, args, options });
+          return { stdout: "a".repeat(9_000), stderr: "" };
+        },
+      },
+    });
+    expect(waylandCalls).toEqual([
+      {
+        command: "wl-paste",
+        args: ["--primary", "--no-newline"],
+        options: { timeoutMs: 1_500, maxBuffer: 64 * 1024 },
+      },
+    ]);
+    expect(waylandRes.status).toBe("selected_text");
+    if (waylandRes.status === "selected_text") {
+      expect(waylandRes.text.length).toBe(8_000);
+    }
+
+    const x11Calls: ExecCall[] = [];
+    const x11Res = await readLinuxSelectedText({
+      excludePid: 999,
+      allowPrimarySelectionFallback: true,
+      runtime: {
+        env: { DISPLAY: ":0" },
+        resolveSocket: () => stub.socketPath,
+        execCommand: async (command, args, options) => {
+          x11Calls.push({ command, args, options });
+          return { stdout: "x11 terminal selection", stderr: "" };
+        },
+      },
+    });
+    expect(x11Calls).toEqual([
+      {
+        command: "xclip",
+        args: ["-o", "-selection", "primary"],
+        options: { timeoutMs: 1_500, maxBuffer: 64 * 1024 },
+      },
+    ]);
+    expect(x11Res).toEqual({
+      status: "selected_text",
+      text: "x11 terminal selection",
+      appName: "kitty",
+      windowTitle: "logs",
+    });
+  });
+
+  test("refuses primary-selection fallback for browsers, password managers, non-terminal apps, protected AT-SPI fields, and focus/title changes", async () => {
+    const dir = await makeTempDir("overseer-sky-primary-refuse-");
+    let currentFocused = linuxWindow({
+      window_id: "0x820",
+      pid: 820,
+      app_id: "google-chrome",
+      wm_class: "Google-chrome",
+      title: "Docs",
+      focused: true,
+    });
+    let nextFocused: Array<Record<string, unknown>> = [];
+    let elements: unknown[] = [];
+
+    const stub = await startSkyCuaStub(dir, (request) => {
+      if (request.type === "focused_window") {
+        return nextFocused.length ? nextFocused.shift()! : focusedResponse(currentFocused);
+      }
+      if (request.type === "get_app_state") {
+        return {
+          type: "get_app_state",
+          snapshot: {
+            focused_app: {
+              pid: currentFocused.pid,
+              app_id: currentFocused.app_id,
+              name: currentFocused.wm_class,
+              window_handle: currentFocused.window_id,
+            },
+            elements,
+          },
+        };
+      }
+      return { type: "unexpected" };
+    });
+
+    // 1. Non-terminal apps (Chrome, Kate, 1Password) must NEVER read primary selection even when opted in.
+    for (const [appId, wmClass, expectedReason] of [
+      ["google-chrome", "Google-chrome", "no_selection"],
+      ["org.kde.kate.desktop", "kate", "no_selection"],
+      ["1password", "1Password", "denied_app"],
+    ] as const) {
+      currentFocused = linuxWindow({
+        window_id: `0x820-${wmClass}`,
+        pid: 821,
+        app_id: appId,
+        wm_class: wmClass,
+        title: "Window",
+        focused: true,
+      });
+      nextFocused = [];
+      elements = [];
+      let primaryReads = 0;
+      const res = await readLinuxSelectedText({
+        excludePid: 999,
+        allowPrimarySelectionFallback: true,
+        runtime: {
+          resolveSocket: () => stub.socketPath,
+          readPrimarySelection: async () => {
+            primaryReads += 1;
+            return "stale secret";
+          },
+        },
+      });
+      expect(res).toMatchObject({ status: "unavailable", reason: expectedReason });
+      expect(primaryReads).toBe(0);
+    }
+
+    // 2. Protected/password AT-SPI field inside Kitty must fail closed without touching primary selection.
+    const kitty = linuxWindow({
+      window_id: "kwin:{kitty-protected}",
+      pid: 825,
+      app_id: "kitty",
+      wm_class: "kitty",
+      title: "sudo prompt",
+      focused: true,
+    });
+    currentFocused = kitty;
+    nextFocused = [];
+    elements = [
+      {
+        role: "password_text",
+        state_flags: ["focused"],
+        text: { content: null, content_suppressed: true, selections: [] },
+      },
+    ];
+    let primaryReads = 0;
+    const protectedRes = await readLinuxSelectedText({
+      excludePid: 999,
+      allowPrimarySelectionFallback: true,
+      runtime: {
+        resolveSocket: () => stub.socketPath,
+        readPrimarySelection: async () => {
+          primaryReads += 1;
+          return "password-from-primary";
+        },
+      },
+    });
+    expect(protectedRes).toMatchObject({ status: "unavailable", reason: "protected_field" });
+    expect(primaryReads).toBe(0);
+
+    // 3. Focus or title changing mid-read during primary selection must discard the text fail-closed.
+    elements = [];
+    for (const postWindow of [
+      focusedResponse({ ...kitty, title: "ssh prod-secret" }),
+      focusedResponse({
+        ...kitty,
+        window_id: "kwin:{1password}",
+        pid: 9991,
+        app_id: "1password",
+        wm_class: "1Password",
+        title: "Vault",
+      }),
+    ]) {
+      nextFocused = [focusedResponse(kitty), postWindow];
+      const toctouRes = await readLinuxSelectedText({
+        excludePid: 999,
+        allowPrimarySelectionFallback: true,
+        runtime: {
+          resolveSocket: () => stub.socketPath,
+          readPrimarySelection: async () => "sensitive text",
+        },
+      });
+      expect(toctouRes).toMatchObject({
+        status: "unavailable",
+        reason: "window_changed_during_capture",
+      });
+    }
   });
 });
 

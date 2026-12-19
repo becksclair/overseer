@@ -12,6 +12,7 @@ import {
   resolveLinuxDesktopAppId,
   stableDesktopWindowId,
 } from "@overseer/protocol";
+import { selectLinuxRegionWithOverlay } from "./linux-region-overlay.ts";
 import {
   evaluateRegionEligibility,
   evaluateSnapshotEligibility,
@@ -36,6 +37,20 @@ const MAX_SOCKET_RESPONSE_BYTES = 4 * 1024 * 1024;
 const MAX_IMAGE_BYTES = 16 * 1024 * 1024;
 const MAX_SELECTION_CHARS = 8_000;
 const MAX_AX_CHARS = 8_000;
+const MAX_PRIMARY_SELECTION_BYTES = 64 * 1024;
+const PRIMARY_SELECTION_TIMEOUT_MS = 1_500;
+
+export const PRIMARY_SELECTION_GPU_TERMINALS = new Set([
+  "kitty",
+  "alacritty",
+  "foot",
+  "ghostty",
+  "wezterm",
+  "rio",
+  "org.wezfurlong.wezterm",
+  "com.mitchellh.ghostty",
+  "codeberg.dnkl.foot",
+]);
 
 export interface LinuxSkyCuaWindow {
   nativeWindowId: string;
@@ -66,7 +81,18 @@ export interface LinuxSnapshotRuntime {
   decodeToPng?: (bytes: Buffer, mimeType: string) => Promise<Buffer>;
   cropPng?: (png: Buffer, rect: MacRegionRect) => Promise<Buffer>;
   readPrivateCopy?: (filePath: string, expectedSha256?: string) => Promise<Buffer>;
+  selectRegionRect?: () => Promise<MacRegionRect | null | undefined>;
+  readPrimarySelection?: (env: NodeJS.ProcessEnv) => Promise<string | null>;
   now?: () => string;
+}
+
+export interface LinuxSelectionOptions {
+  excludePid: number;
+  preferredPid?: number;
+  policy?: MacSnapshotPolicy;
+  timeoutMs?: number;
+  allowPrimarySelectionFallback?: boolean;
+  runtime?: LinuxSnapshotRuntime;
 }
 
 function cleanText(raw: string, maxLength: number): string {
@@ -325,6 +351,42 @@ async function defaultExecCommand(
     maxBuffer: options.maxBuffer ?? 2 * 1024 * 1024,
   });
   return { stdout, stderr };
+}
+
+async function defaultReadPrimarySelection(
+  env: NodeJS.ProcessEnv,
+  execCommand?: LinuxSnapshotRuntime["execCommand"],
+): Promise<string | null> {
+  const isWayland = Boolean(env.WAYLAND_DISPLAY);
+  const command = isWayland ? "wl-paste" : "xclip";
+  const args = isWayland ? ["--primary", "--no-newline"] : ["-o", "-selection", "primary"];
+  try {
+    const { stdout } = execCommand
+      ? await execCommand(command, args, {
+          timeoutMs: PRIMARY_SELECTION_TIMEOUT_MS,
+          maxBuffer: MAX_PRIMARY_SELECTION_BYTES,
+        })
+      : await execFileAsync(command, args, {
+          timeout: PRIMARY_SELECTION_TIMEOUT_MS,
+          maxBuffer: MAX_PRIMARY_SELECTION_BYTES,
+          env,
+        });
+    return stdout.trim() ? stdout : null;
+  } catch {
+    return null;
+  }
+}
+
+export function isPrimarySelectionGpuTerminal(win: Pick<LinuxSkyCuaWindow, "bundleId">): boolean {
+  return PRIMARY_SELECTION_GPU_TERMINALS.has(win.bundleId.trim().toLowerCase());
+}
+
+function sanitizePrimarySelectionText(raw: string): string {
+  return raw
+    .replace(/\r\n?/g, "\n")
+    .replace(/(?![\n\t])\p{Cc}/gu, "")
+    .trim()
+    .slice(0, MAX_SELECTION_CHARS);
 }
 
 export function parseLinuxSkyCuaWindow(raw: unknown): LinuxSkyCuaWindow | undefined {
@@ -800,6 +862,7 @@ export function parseSlurpGeometry(stdout: string): MacRegionRect | undefined {
 }
 
 export async function captureLinuxRegionSnapshot(options: {
+  bundleRoot?: string;
   excludePid: number;
   rect?: MacRegionRect;
   allowMessaging: boolean;
@@ -934,157 +997,213 @@ export async function captureLinuxRegionSnapshot(options: {
 
   const tempDir = await mkdtemp(path.join(tmpdir(), "overseer-region-"));
   const outputPath = path.join(tempDir, "region.png");
+  let png: Buffer | undefined;
   try {
     let capturedRect = options.rect;
-    let png: Buffer | undefined;
     let usedOpaqueRegionSelector = false;
 
-    if (options.rect) {
-      const geometry = `${Math.round(options.rect.x)},${Math.round(options.rect.y)} ${Math.round(options.rect.width)}x${Math.round(options.rect.height)}`;
+    const captureExplicitRect = async (rect: MacRegionRect): Promise<Buffer | undefined> => {
+      const geometry = `${Math.round(rect.x)},${Math.round(rect.y)} ${Math.round(rect.width)}x${Math.round(rect.height)}`;
       try {
         await exec("grim", ["-g", geometry, outputPath], { timeoutMs });
-        if (existsSync(outputPath)) png = await readFile(outputPath);
+        if (existsSync(outputPath)) return await readFile(outputPath);
       } catch {
         // Not a wlroots compositor or grim unavailable; fall back to full-screen Spectacle + crop.
       }
+      await exec("spectacle", ["-b", "-n", "-f", "-o", outputPath], { timeoutMs });
+      if (!existsSync(outputPath)) return undefined;
+      const full = await readFile(outputPath);
+      let cropped: Buffer | undefined;
+      try {
+        cropped = await (runtime.cropPng ?? defaultCropPng)(full, rect);
+        return cropped;
+      } finally {
+        if (cropped !== full) full.fill(0);
+      }
+    };
+
+    if (options.rect) {
+      png = await captureExplicitRect(options.rect);
       if (!png) {
-        await exec("spectacle", ["-b", "-n", "-f", "-o", outputPath], { timeoutMs });
-        if (!existsSync(outputPath)) {
+        return {
+          status: "unavailable",
+          reason: "capture_failed",
+          message: "Could not capture the selected screen region.",
+        };
+      }
+    } else {
+      // First try the in-app transparent Electron overlay so we know the exact rect before capture
+      // and only enforce policy against windows intersecting that rect.
+      const selectRegionRect =
+        runtime.selectRegionRect ??
+        (() =>
+          selectLinuxRegionWithOverlay({
+            bundleRoot: options.bundleRoot,
+            timeoutMs,
+          }));
+      let overlaySelection: MacRegionRect | null | undefined;
+      try {
+        overlaySelection = await selectRegionRect();
+      } catch {
+        overlaySelection = undefined;
+      }
+
+      if (overlaySelection === null) {
+        return {
+          status: "unavailable",
+          reason: "cancelled",
+          message: "Region capture was cancelled.",
+        };
+      }
+
+      if (overlaySelection !== undefined) {
+        const verdict = await checkRegionPolicy(overlaySelection);
+        if (!verdict.allowed) {
+          return {
+            status: "unavailable",
+            reason: verdict.reason,
+            message: verdict.message,
+          };
+        }
+        capturedRect = overlaySelection;
+        usedOpaqueRegionSelector = false;
+        png = await captureExplicitRect(overlaySelection);
+        if (!png) {
           return {
             status: "unavailable",
             reason: "capture_failed",
             message: "Could not capture the selected screen region.",
           };
         }
-        const full = await readFile(outputPath);
-        try {
-          png = await (runtime.cropPng ?? defaultCropPng)(full, options.rect);
-        } finally {
-          if (png !== full) full.fill(0);
-        }
-      }
-    } else {
-      // Interactive region selection: prefer KDE Spectacle on Plasma, slurp+grim on wlroots,
-      // then gnome-screenshot. Geometry-less selectors fail closed if any visible window is denied.
-      const env = runtime.env ?? process.env;
-      const isKde = (env.XDG_CURRENT_DESKTOP ?? "").toUpperCase().includes("KDE");
-      let attempted = false;
-      let cancelled = false;
+      } else {
+        // Overlay selector unavailable (headless or non-Electron): fall back to external selectors.
+        // Geometry-less selectors fail closed if any visible window is denied.
+        const env = runtime.env ?? process.env;
+        const isKde = (env.XDG_CURRENT_DESKTOP ?? "").toUpperCase().includes("KDE");
+        let attempted = false;
+        let cancelled = false;
 
-      if (isKde) {
-        const preVerdict = await checkAllVisibleWindowsEligible();
-        if (!preVerdict.allowed) {
-          return {
-            status: "unavailable",
-            reason: preVerdict.reason,
-            message: preVerdict.message,
-          };
-        }
-        attempted = true;
-        usedOpaqueRegionSelector = true;
-        try {
-          await exec("spectacle", ["-b", "-n", "-r", "-o", outputPath], { timeoutMs });
-          if (existsSync(outputPath)) png = await readFile(outputPath);
-          else cancelled = true;
-        } catch (error) {
-          const code = (error as NodeJS.ErrnoException).code;
-          if (code !== "ENOENT") cancelled = true;
-        }
-      }
-
-      if (!png && !cancelled) {
-        try {
-          const { stdout } = await exec("slurp", [], { timeoutMs });
-          attempted = true;
-          const rect = parseSlurpGeometry(stdout);
-          if (!rect) {
-            cancelled = true;
-          } else {
-            const verdict = await checkRegionPolicy(rect);
-            if (!verdict.allowed) {
-              return {
-                status: "unavailable",
-                reason: verdict.reason,
-                message: verdict.message,
-              };
+        const runOpaqueRegionTool = async (command: string, args: string[]) => {
+          const preVerdict = await checkAllVisibleWindowsEligible();
+          if (!preVerdict.allowed) {
+            return { blocked: preVerdict } as const;
+          }
+          let ran = false;
+          try {
+            await exec(command, args, { timeoutMs });
+            ran = true;
+          } catch (error) {
+            const code = (error as NodeJS.ErrnoException | undefined)?.code;
+            if (code !== "ENOENT") {
+              attempted = true;
+              usedOpaqueRegionSelector = true;
+              cancelled = true;
             }
-            capturedRect = rect;
-            usedOpaqueRegionSelector = false;
-            const geometry = `${rect.x},${rect.y} ${rect.width}x${rect.height}`;
-            await exec("grim", ["-g", geometry, outputPath], { timeoutMs });
+          }
+          if (ran) {
+            attempted = true;
+            usedOpaqueRegionSelector = true;
             if (existsSync(outputPath)) png = await readFile(outputPath);
+            else cancelled = true;
           }
-        } catch (error) {
-          const code = (error as NodeJS.ErrnoException).code;
-          if (code !== "ENOENT") {
-            attempted = true;
-            cancelled = true;
-          }
-        }
-      }
+          return { blocked: undefined } as const;
+        };
 
-      if (!png && !cancelled && !isKde) {
-        const preVerdict = await checkAllVisibleWindowsEligible();
-        if (!preVerdict.allowed) {
-          return {
-            status: "unavailable",
-            reason: preVerdict.reason,
-            message: preVerdict.message,
-          };
-        }
-        try {
-          await exec("spectacle", ["-b", "-n", "-r", "-o", outputPath], { timeoutMs });
-          attempted = true;
-          usedOpaqueRegionSelector = true;
-          if (existsSync(outputPath)) png = await readFile(outputPath);
-          else cancelled = true;
-        } catch (error) {
-          const code = (error as NodeJS.ErrnoException).code;
-          if (code !== "ENOENT") {
-            attempted = true;
-            cancelled = true;
-          }
-        }
-      }
-
-      if (!png && !cancelled) {
-        const preVerdict = await checkAllVisibleWindowsEligible();
-        if (!preVerdict.allowed) {
-          return {
-            status: "unavailable",
-            reason: preVerdict.reason,
-            message: preVerdict.message,
-          };
-        }
-        try {
-          await exec("gnome-screenshot", ["-a", "-f", outputPath], { timeoutMs });
-          attempted = true;
-          usedOpaqueRegionSelector = true;
-          if (existsSync(outputPath)) png = await readFile(outputPath);
-          else cancelled = true;
-        } catch (error) {
-          const code = (error as NodeJS.ErrnoException).code;
-          if (code !== "ENOENT") {
-            attempted = true;
-            cancelled = true;
-          }
-        }
-      }
-
-      if (!png) {
-        return cancelled
-          ? {
+        if (isKde) {
+          const { blocked } = await runOpaqueRegionTool("spectacle", [
+            "-b",
+            "-n",
+            "-r",
+            "-o",
+            outputPath,
+          ]);
+          if (blocked) {
+            return {
               status: "unavailable",
-              reason: "cancelled",
-              message: "Region capture was cancelled.",
-            }
-          : {
-              status: "unavailable",
-              reason: attempted ? "capture_failed" : "helper_missing",
-              message: attempted
-                ? "Could not capture the selected screen region."
-                : "Region capture requires Spectacle, slurp+grim, or gnome-screenshot on Linux.",
+              reason: blocked.reason,
+              message: blocked.message,
             };
+          }
+        }
+
+        if (!png && !cancelled) {
+          try {
+            const { stdout } = await exec("slurp", [], { timeoutMs });
+            attempted = true;
+            const rect = parseSlurpGeometry(stdout);
+            if (!rect) {
+              cancelled = true;
+            } else {
+              const verdict = await checkRegionPolicy(rect);
+              if (!verdict.allowed) {
+                return {
+                  status: "unavailable",
+                  reason: verdict.reason,
+                  message: verdict.message,
+                };
+              }
+              capturedRect = rect;
+              usedOpaqueRegionSelector = false;
+              const geometry = `${rect.x},${rect.y} ${rect.width}x${rect.height}`;
+              await exec("grim", ["-g", geometry, outputPath], { timeoutMs });
+              if (existsSync(outputPath)) png = await readFile(outputPath);
+            }
+          } catch (error) {
+            const code = (error as NodeJS.ErrnoException | undefined)?.code;
+            if (code !== "ENOENT") {
+              attempted = true;
+              cancelled = true;
+            }
+          }
+        }
+
+        if (!png && !cancelled && !isKde) {
+          const { blocked } = await runOpaqueRegionTool("spectacle", [
+            "-b",
+            "-n",
+            "-r",
+            "-o",
+            outputPath,
+          ]);
+          if (blocked) {
+            return {
+              status: "unavailable",
+              reason: blocked.reason,
+              message: blocked.message,
+            };
+          }
+        }
+
+        if (!png && !cancelled) {
+          const { blocked } = await runOpaqueRegionTool("gnome-screenshot", [
+            "-a",
+            "-f",
+            outputPath,
+          ]);
+          if (blocked) {
+            return {
+              status: "unavailable",
+              reason: blocked.reason,
+              message: blocked.message,
+            };
+          }
+        }
+
+        if (!png) {
+          return cancelled
+            ? {
+                status: "unavailable",
+                reason: "cancelled",
+                message: "Region capture was cancelled.",
+              }
+            : {
+                status: "unavailable",
+                reason: attempted ? "capture_failed" : "helper_missing",
+                message: attempted
+                  ? "Could not capture the selected screen region."
+                  : "Region capture requires Spectacle, slurp+grim, or gnome-screenshot on Linux.",
+              };
+        }
       }
     }
 
@@ -1126,6 +1245,7 @@ export async function captureLinuxRegionSnapshot(options: {
       capturedAt: now(),
     };
   } catch {
+    png?.fill(0);
     return {
       status: "unavailable",
       reason: "capture_failed",
@@ -1221,15 +1341,14 @@ function extractSelectionFromAtspiElements(
   return { status: "empty" };
 }
 
-export async function readLinuxSelectedText(options: {
-  excludePid: number;
-  preferredPid?: number;
-  policy?: MacSnapshotPolicy;
-  timeoutMs?: number;
-  runtime?: LinuxSnapshotRuntime;
-}): Promise<MacSelectionResult> {
+export async function readLinuxSelectedText(
+  options: LinuxSelectionOptions,
+): Promise<MacSelectionResult> {
   const runtime = options.runtime ?? {};
+  const env = runtime.env ?? process.env;
   const timeoutMs = options.timeoutMs ?? 6_000;
+  const allowPrimarySelectionFallback =
+    options.allowPrimarySelectionFallback ?? env.OVERSEER_LINUX_PRIMARY_SELECTION_FALLBACK === "1";
 
   let beforeQuery: { window: LinuxSkyCuaWindow; socketPath: string } | undefined;
   try {
@@ -1277,7 +1396,8 @@ export async function readLinuxSelectedText(options: {
   }
 
   // Read window-bound AT-SPI text selection through sky-cua (`capture_screen: "never"`).
-  // Never read the session-global PRIMARY clipboard, which can hold stale text from a denied app.
+  // PRIMARY selection is off by default and only read when explicitly opted in for allowlisted GPU
+  // terminals after AT-SPI returns empty and window identity + policy are verified before & after.
   let stateResponse: unknown;
   try {
     stateResponse = await (runtime.exchange ?? exchangeLinuxSkyCua)(
@@ -1359,7 +1479,28 @@ export async function readLinuxSelectedText(options: {
       message: "Protected text fields cannot be read.",
     };
   }
-  if (extracted.status === "empty") {
+
+  let selectedText: string | undefined;
+  if (extracted.status === "ok") {
+    selectedText = extracted.text;
+  } else if (allowPrimarySelectionFallback && isPrimarySelectionGpuTerminal(before)) {
+    // Explicit opt-in fallback for GPU terminals that do not expose AT-SPI selection ranges.
+    const readPrimary =
+      runtime.readPrimarySelection ??
+      ((procEnv: NodeJS.ProcessEnv) => defaultReadPrimarySelection(procEnv, runtime.execCommand));
+    let rawPrimary: string | null = null;
+    try {
+      rawPrimary = await readPrimary(env);
+    } catch {
+      rawPrimary = null;
+    }
+    if (typeof rawPrimary === "string") {
+      const sanitized = sanitizePrimarySelectionText(rawPrimary);
+      if (sanitized) selectedText = sanitized;
+    }
+  }
+
+  if (!selectedText) {
     return {
       status: "unavailable",
       reason: "no_selection",
@@ -1398,7 +1539,7 @@ export async function readLinuxSelectedText(options: {
 
   return {
     status: "selected_text",
-    text: extracted.text,
+    text: selectedText,
     appName: before.ownerName,
     windowTitle: before.title,
   };
