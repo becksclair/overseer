@@ -707,6 +707,13 @@ export class AndroidOpenAiMedia {
         ? { supportsAnalysisSwap: options.supportsAnalysisSwap }
         : {}),
     });
+    // Both Capacitor bridges return untrusted JSON. Keep the teardown fence on ambiguity.
+    if (
+      typeof activated?.ok !== "boolean" ||
+      (activated.ok && activated.providerSessionId !== providerSessionId)
+    ) {
+      throw new Error("Invalid OpenAI activation reply");
+    }
     if (!activated.ok) {
       this.signalingStarted = false;
       this.#bufferedEvents = [];

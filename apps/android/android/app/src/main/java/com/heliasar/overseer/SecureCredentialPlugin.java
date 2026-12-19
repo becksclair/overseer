@@ -26,6 +26,7 @@ import android.speech.tts.UtteranceProgressListener;
 import android.util.Base64;
 import androidx.annotation.NonNull;
 import androidx.activity.result.ActivityResult;
+import com.heliasar.overseer.media.ActivationResult;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
@@ -1584,7 +1585,9 @@ public class SecureCredentialPlugin extends Plugin {
                     body,
                     MAX_OPENAI_CALL_RESPONSE_BYTES
                 );
-                if (!response.optBoolean("ok", false)) {
+                ActivationResult result = ActivationResult.parse(response, providerSessionId);
+                if (result == ActivationResult.UNKNOWN) throw new IOException("Invalid activation reply");
+                if (result == ActivationResult.REJECTED) {
                     callbackState.releaseActiveCall(owner);
                     call.resolve(JSObject.fromJSONObject(response));
                     return;

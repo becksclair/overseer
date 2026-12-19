@@ -626,6 +626,10 @@ for (const outcome of [
   "rejected",
   "cancelled",
   "exception",
+  "empty",
+  "string-ok",
+  "missing-provider",
+  "wrong-provider",
   "promotion",
   "cleanup-failed",
   "hangup-during-cleanup",
@@ -677,12 +681,16 @@ for (const outcome of [
         await authorized.promise;
         if (["exception", "cleanup-failed", "hangup-during-cleanup"].includes(outcome))
           throw new Error("x".repeat(500));
+        // Simulate untyped bridge JSON, not the declared result union.
+        if (outcome === "empty") return {} as never;
+        if (outcome === "string-ok") return { ok: "true", providerSessionId: "live" } as never;
+        if (outcome === "missing-provider") return { ok: true } as never;
         if (outcome === "rejected")
           return { ok: false, connectMode: "instant_connect_fallback", fallbackReason: "" };
         return {
           ok: true,
           connectMode: "instant_connect",
-          providerSessionId: "live",
+          providerSessionId: outcome === "wrong-provider" ? "other" : "live",
           ticketAgeMs: 100,
           refreshedCount: 0,
         };
@@ -775,7 +783,16 @@ for (const outcome of [
         expect(result.status).toBe("fallback");
         if (result.status === "fallback") expect(result.fallbackReason).toMatch(/^.{1,128}$/);
       }
-      if (outcome === "promotion" || outcome === "exception") {
+      if (
+        [
+          "promotion",
+          "exception",
+          "empty",
+          "string-ok",
+          "missing-provider",
+          "wrong-provider",
+        ].includes(outcome)
+      ) {
         // No direct signal yet: cancellation or a failed offer must still have a hangup fence.
         expect(retained).toHaveBeenCalledWith({ sessionId: "thread", connectionEpoch: 5 });
         expect(endRemoteCall.mock.calls).toEqual([

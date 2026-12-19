@@ -10,6 +10,7 @@ import com.google.android.gms.tasks.Tasks;
 import com.google.android.gms.wearable.Node;
 import com.google.android.gms.wearable.Wearable;
 import com.google.android.gms.wearable.WearableListenerService;
+import com.heliasar.overseer.media.ActivationResult;
 import com.heliasar.overseer.wear.WearProtocol;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -556,7 +557,7 @@ public final class WearPhoneService extends WearableListenerService {
         String ticketId,
         JSONObject daemonReply
     ) throws JSONException {
-        boolean ok = daemonReply != null && daemonReply.optBoolean("ok", false);
+        boolean ok = Boolean.TRUE.equals(daemonReply.opt("ok"));
         JSONObject out = new JSONObject()
             .put("sessionId", session)
             .put("callId", call)
@@ -632,7 +633,9 @@ public final class WearPhoneService extends WearableListenerService {
             } finally {
                 untrackWarmTicketIfMatches(node, session, call, ticketId);
             }
-            if (daemonReply == null || !daemonReply.optBoolean("ok", false)) {
+            ActivationResult result = ActivationResult.parse(daemonReply, providerSessionId);
+            if (result == ActivationResult.UNKNOWN) throw new java.io.IOException("Invalid activation reply");
+            if (result == ActivationResult.REJECTED) {
                 ops.clearUnactivatedCall();
                 return buildWarmActivatedWatchReply(session, call, ticketId, daemonReply);
             }

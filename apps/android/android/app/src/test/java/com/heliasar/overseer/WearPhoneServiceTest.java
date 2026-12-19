@@ -289,7 +289,22 @@ public class WearPhoneServiceTest {
         }
     }
 
+    @Test public void invalidActivationReplyRetainsBindingUntilReconciled() throws Exception {
+        for (JSONObject reply : List.of(new JSONObject(),
+            new JSONObject().put("providerSessionId", "sess_provider_1"),
+            new JSONObject().put("ok", "true").put("providerSessionId", "sess_provider_1"),
+            new JSONObject().put("ok", "false"),
+            new JSONObject().put("ok", true),
+            new JSONObject().put("ok", true).put("providerSessionId", "wrong"))) {
+            assertAmbiguousActivation(null, reply);
+        }
+    }
+
     private void assertAmbiguousActivation(java.io.IOException error) throws Exception {
+        assertAmbiguousActivation(error, null);
+    }
+
+    private void assertAmbiguousActivation(java.io.IOException error, JSONObject reply) throws Exception {
         WearPhoneService.clearTrackedWarmTicketsForTest();
         List<Integer> monitored = new ArrayList<>();
         try {
@@ -297,7 +312,8 @@ public class WearPhoneServiceTest {
                 "sess_provider_1", new WearPhoneService.WarmActivateDaemon() {
                     @Override public int establishControl() { return 9; }
                     @Override public JSONObject activateOnDaemon(String path, JSONObject body) throws Exception {
-                        throw error;
+                        if (error != null) throw error;
+                        return reply;
                     }
                     @Override public void finishActivatedCall(int epoch) throws Exception {
                         throw new java.io.IOException("offline");
@@ -307,7 +323,8 @@ public class WearPhoneServiceTest {
                 });
             throw new AssertionError("Expected activation failure");
         } catch (java.io.IOException failure) {
-            assertEquals(error, failure);
+            if (error != null) assertEquals(error, failure);
+            else assertEquals("Invalid activation reply", failure.getMessage());
             assertEquals(1, failure.getSuppressed().length);
         }
         assertEquals(List.of(9), monitored);

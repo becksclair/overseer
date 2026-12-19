@@ -5,6 +5,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Log;
+import com.heliasar.overseer.media.ActivationResult;
 import com.heliasar.overseer.media.OpenAiRtcPeer;
 import java.util.Locale;
 import java.util.function.BiConsumer;
@@ -551,18 +552,13 @@ final class WristPeer extends OpenAiRtcPeer {
         JSONObject body = buildWarmActivateRequest(binding.sessionId, binding.callId, ticketId, providerSessionId);
         phoneRequest(WearProtocol.WARM_ACTIVATE, body, 20, (reply, error) -> {
             warmActivateInFlight = false;
-            boolean activatedOk = error == null
-                && reply != null
-                && binding.matches(binding.nodeId, reply)
-                && reply.optBoolean("ok", false);
+            ActivationResult result = error == null && reply != null && binding.matches(binding.nodeId, reply)
+                ? ActivationResult.parse(reply, providerSessionId) : ActivationResult.UNKNOWN;
             if (ended) {
-                // If END raced in before daemon activation returned ok:true, retire the live call cleanly.
-                if (activatedOk) {
-                    endOnPhone(ticketId, false);
-                }
+                if (result != ActivationResult.REJECTED) endOnPhone(ticketId, false);
                 return;
             }
-            if (activatedOk) {
+            if (result == ActivationResult.ACTIVE) {
                 warmActivated = true;
                 warmAnswerApplied = false;
                 offerSent = true;
@@ -584,8 +580,8 @@ final class WristPeer extends OpenAiRtcPeer {
             } else {
                 reason = "invalid_warm_activate_reply";
             }
-            // A timeout is ambiguous: the phone may already have activated the old binding.
-            if (error != null) endOnPhone(ticketId, false);
+            // A timeout or malformed response may hide an already activated binding.
+            if (result == ActivationResult.UNKNOWN) endOnPhone(ticketId, false);
             handleWarmActivateFallback(reason);
         });
     }
