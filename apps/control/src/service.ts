@@ -219,6 +219,8 @@ import {
   cameraSettingsUpdateSchema,
   phoneLineSettingsSchema,
   phoneDecisionReplyRequestSchema,
+  phoneInboxWsRequestSchema,
+  type PhoneInboxWsResponse,
   phoneDecisionReplyResponseSchema,
   type PhoneDecisionReplyRequest,
   type PhoneDecisionReplyResponse,
@@ -638,7 +640,10 @@ export type ControlServiceOptions = {
   personalLookup?: (sessionId: string) => PersonalLookupSubagentBinding | undefined;
   /** Outbound errand escalation handler for `escalate_to_owner` (Wave 2 evals & Wave 4). */
   onOwnerEscalation?: OwnerPhoneEscalationHandler;
-  answerPhoneDecision?: (reply: PhoneDecisionReplyRequest) => Promise<PhoneDecisionReplyResponse>;
+  answerPhoneDecision?: (
+    reply: PhoneDecisionReplyRequest,
+    isCurrent?: () => boolean,
+  ) => Promise<PhoneDecisionReplyResponse>;
   /** Safe inbound callback corroboration tool (`match_pending_callback`), bound only when open callbacks exist. */
   phoneCallbackMatchTool?: (
     sessionId: string,
@@ -5379,6 +5384,82 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 reason:
                   error instanceof Error ? error.message : "Analysis companion selection failed",
               });
+            }
+            return;
+          }
+          if (value?.type === "phone_inbox.request") {
+            const request = phoneInboxWsRequestSchema.safeParse(value);
+            const envelope = {
+              type: "phone_inbox.response" as const,
+              requestId: request.success ? request.data.requestId : "invalid",
+            };
+            const send = (message: PhoneInboxWsResponse) => {
+              if (!closed && clients.has(socket)) socket.send(JSON.stringify(message));
+            };
+            const deny = () => send({ ...envelope, ok: false, reason: "Phone inbox unavailable." });
+            if (!request.success) {
+              if (typeof value.requestId === "string" && value.requestId.length <= 128) {
+                send({
+                  ...envelope,
+                  requestId: value.requestId,
+                  ok: false,
+                  reason: "Invalid inbox request.",
+                });
+              }
+              return;
+            }
+            const isCurrent = () => {
+              if (
+                closed ||
+                !clients.has(socket) ||
+                !data.sessionId ||
+                !data.epoch ||
+                data.principal.kind !== "device" ||
+                data.sessionChannel === "phone_call" ||
+                !isEligibleOwnerChatSession(data.sessionId)
+              )
+                return false;
+              const { deviceId } = data.principal;
+              if (
+                phoneLineControl.deviceRole(deviceId) !== "outbound_companion" ||
+                !ledger
+                  .androidDevices()
+                  .some((device) => device.deviceId === deviceId && device.status === "active")
+              )
+                return false;
+              try {
+                ledger.assertSessionAuthorized(data.sessionId, deviceId);
+              } catch {
+                return false;
+              }
+              const current = ledger.currentSessionConnection(data.sessionId);
+              return current?.connectionEpoch === data.epoch && current.owner === "android";
+            };
+            try {
+              if (!isCurrent()) return deny();
+              const store = ledger.phoneErrands;
+              const command = request.data;
+              const { action } = command;
+              if (action === "get") {
+                send({ ...envelope, ok: true, action, snapshot: store.getInboxSnapshot() });
+              } else if (action === "reply") {
+                const { reply } = command;
+                if (
+                  !options.answerPhoneDecision ||
+                  !reply.singleUseNonce ||
+                  store.getDecisionCard(reply.cardId)?.singleUseNonce !== reply.singleUseNonce
+                )
+                  return deny();
+                const result = await options.answerPhoneDecision(reply, isCurrent);
+                if (!isCurrent()) return deny();
+                send({ ...envelope, ok: true, action, result });
+              } else {
+                if (action === "remove") store.removeInboxItem(command.itemId);
+                else if (!store.markInboxItemReviewed(command.itemId, "read")) return deny();
+                send({ ...envelope, ok: true, action });
+              }
+            } catch {
+              deny();
             }
             return;
           }

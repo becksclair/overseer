@@ -7,6 +7,7 @@ import { describe, expect, test } from "bun:test";
 import { SPOKEN_FAREWELL_RULE } from "@overseer/personas";
 import { createControlService } from "./service.ts";
 import { Ledger } from "./ledger.ts";
+import { PhoneLineControlBridge } from "./phone-line-control.ts";
 import { resetBoundSession, startBoundSession, t3Ledger } from "./test-support.ts";
 import {
   DEFAULT_VOICE_SETTINGS,
@@ -3448,6 +3449,90 @@ describe("control service", () => {
       expect(rejectedNoncanonical.status).toBe(400);
     } finally {
       await service.close();
+      ledger.close();
+    }
+  });
+
+  test("private inbox socket requires the active enrolled companion in a current owner chat", async () => {
+    const ledger = new Ledger(":memory:");
+    const deviceId = "11111111-1111-4111-8111-111111111111";
+    const credential = "a".repeat(43);
+    enrollTestDevice(ledger, deviceId, credential, "Companion");
+    const settings = ledger.phoneLineSettings();
+    ledger.setPhoneLineSettings(settings.revision, {
+      ...settings,
+      outboundCompanionDeviceId: deviceId,
+    });
+    const card = ledger.phoneErrands.createDecisionCard({
+      sessionId: "private",
+      title: "Private offer",
+      question: "Approve?",
+      lockScreenPrompt: "Decision needed",
+      urgency: "high",
+      options: [{ id: "yes", kind: "yes", label: "Yes" }],
+      allowFreeText: false,
+    });
+    let external = false;
+    const phoneLineControl = new PhoneLineControlBridge({});
+    const service = createControlService({
+      ledger,
+      phoneLineControl,
+      authenticate: () => ({ kind: "device", deviceId }),
+      prepareSession: async () => ({ commit() {}, rollback() {} }),
+      sessionTrustTier: () => (external ? "external_phone" : "owner"),
+      answerPhoneDecision: async (reply) => ledger.phoneErrands.answerDecisionCard(reply),
+    });
+    const inbox = await SocketInbox.open(`ws://127.0.0.1:${service.port}/v1/control`);
+    try {
+      const sessionId = "companion-inbox";
+      inbox.socket.send(
+        JSON.stringify({ type: "start", sessionId, provider: "openai", owner: "android" }),
+      );
+      await inbox.next("session");
+      const send = async (action: string, params: Record<string, unknown> = {}) => {
+        inbox.socket.send(
+          JSON.stringify({ type: "phone_inbox.request", requestId: "test", action, ...params }),
+        );
+        return inbox.next("phone_inbox.response");
+      };
+      const deny = async (action: string, params: Record<string, unknown> = {}) => {
+        const response = await send(action, params);
+        expect(response.ok).toBe(false);
+        expect(JSON.stringify(response)).not.toContain(card.singleUseNonce);
+        expect(JSON.stringify(response)).not.toContain("Private offer");
+      };
+      phoneLineControl.configureDevices({
+        fullLineDeviceId: deviceId,
+        outboundCompanionDeviceId: null,
+      });
+      await deny("get");
+      phoneLineControl.configureDevices({ fullLineDeviceId: null });
+      await deny("get");
+      phoneLineControl.configureDevices({ outboundCompanionDeviceId: deviceId });
+      external = true;
+      await deny("get");
+      external = false;
+      expect((await send("get")).snapshot.pendingDecisions).toEqual([card]);
+      const reply = {
+        cardId: card.cardId,
+        revision: card.revision,
+        clientRequestId: "choice",
+        selectedOptionId: "yes",
+      };
+      await deny("reply", { reply });
+      await deny("reply", { reply: { ...reply, singleUseNonce: "wrong" } });
+      expect(
+        (await send("reply", { reply: { ...reply, singleUseNonce: card.singleUseNonce } })).result
+          .status,
+      ).toBe("accepted");
+      expect((await send("get")).snapshot.pendingDecisions).toHaveLength(0);
+      expect(JSON.stringify(ledger.replay(sessionId, 0))).not.toContain(card.singleUseNonce);
+      ledger.revokeAndroidDevice(deviceId);
+      await deny("get");
+    } finally {
+      inbox.socket.close();
+      await service.close();
+      phoneLineControl.close();
       ledger.close();
     }
   });

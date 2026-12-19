@@ -2449,6 +2449,21 @@ describe("Round 1 Review, Security & Crash-Reconciliation Regressions (S1-S18 + 
       allowFreeText: true,
       createdAt: "2026-12-19T10:02:00.000Z",
     });
+    let current = true;
+    const revokedReply = orch.answerDecisionCard(
+      {
+        cardId: card2.cardId,
+        revision: card2.revision,
+        singleUseNonce: card2.singleUseNonce,
+        clientRequestId: "revoked",
+        freeTextReply: "Not authorized",
+      },
+      () => current,
+    );
+    current = false;
+    expect((await revokedReply).status).toBe("invalid");
+    expect(orch.store.getDecisionCard(card2.cardId)?.state).toBe("pending");
+    expect(liveInjections).toHaveLength(1);
     const ansRes = await orch.answerDecisionCard({
       cardId: card2.cardId,
       revision: card2.revision,
