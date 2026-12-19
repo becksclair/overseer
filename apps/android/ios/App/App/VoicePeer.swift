@@ -1,22 +1,182 @@
 import Capacitor
+import CoreVideo
+import Foundation
 import WebRTC
 
-/// Native audio and the event channel survive WebKit suspension during a call.
+/// Thread-safe coordinator between `VoicePeer` (main-queue WebRTC lifecycle) and
+/// `LiveCameraSession` (background-queue AVFoundation frame capture).
+///
+/// Ensures zero video frames flow unless a peer has a negotiated `sendonly` video transceiver,
+/// has completed SDP answer negotiation, and has video attached (either via `LiveCameraSession`
+/// or an explicit `setVideoEnabled` call).
+final class VoicePeerVideoBridge: @unchecked Sendable {
+  static let shared = VoicePeerVideoBridge()
+
+  private let lock = NSLock()
+  private weak var peerOwner: VoicePeer?
+  private var peerId: String?
+  private var peerReady = false
+  private var videoSource: RTCVideoSource?
+  private var videoCapturer: RTCVideoCapturer?
+  private var attachedCameraToken: UUID?
+  private var explicitlyEnabled: Bool?
+  private var lastTimeStampNs: Int64 = 0
+
+  private init() {}
+
+  /// Fast check used by `LiveCameraSession` to skip pixel buffer extraction when video streaming
+  /// is not active.
+  var isAcceptingFrames: Bool {
+    lock.withLock {
+      peerReady
+        && isAttachmentRequestedLocked()
+        && videoSource != nil
+        && videoCapturer != nil
+    }
+  }
+
+  func registerPeer(
+    peerId: String,
+    owner: VoicePeer,
+    source: RTCVideoSource,
+    capturer: RTCVideoCapturer
+  ) {
+    lock.withLock {
+      self.peerOwner = owner
+      self.peerId = peerId
+      self.peerReady = false
+      self.videoSource = source
+      self.videoCapturer = capturer
+      self.explicitlyEnabled = nil
+      self.lastTimeStampNs = 0
+    }
+  }
+
+  func markPeerReady(peerId: String) -> Bool {
+    lock.withLock {
+      guard self.peerId == peerId else { return false }
+      self.peerReady = true
+      return isAttachmentRequestedLocked()
+    }
+  }
+
+  func setExplicitVideoEnabled(peerId: String, enabled: Bool) -> Bool {
+    lock.withLock {
+      guard self.peerId == peerId else { return false }
+      self.explicitlyEnabled = enabled
+      return self.peerReady && enabled
+    }
+  }
+
+  func shouldAttachTrack(for peerId: String) -> Bool {
+    lock.withLock {
+      guard self.peerId == peerId, self.peerReady else { return false }
+      return isAttachmentRequestedLocked()
+    }
+  }
+
+  func unregisterPeer(peerId: String?, owner: VoicePeer) {
+    lock.withLock {
+      let ownerMatches = (self.peerOwner === owner)
+      let idMatches = (peerId != nil && self.peerId == peerId)
+      guard ownerMatches || idMatches else { return }
+      self.peerOwner = nil
+      self.peerId = nil
+      self.peerReady = false
+      self.videoSource = nil
+      self.videoCapturer = nil
+      self.explicitlyEnabled = nil
+      self.lastTimeStampNs = 0
+    }
+  }
+
+  /// Called by `LiveCameraSession` when capture starts. Attaches the pre-negotiated `RTCVideoTrack`
+  /// on the active `VoicePeer` if video was negotiated and not explicitly disabled by JS.
+  func attachCamera(token: UUID) {
+    let target: (VoicePeer, String)? = lock.withLock {
+      attachedCameraToken = token
+      guard peerReady, let owner = peerOwner, let id = peerId else { return nil }
+      return (owner, id)
+    }
+    if let (owner, id) = target {
+      owner.syncVideoTrackAttachment(peerId: id)
+    }
+  }
+
+  /// Called immediately by `LiveCameraSession` when capture stops or pauses so
+  /// `videoSender.track = nil` and `isEnabled = false` take effect right away and stop video
+  /// billing. Preserves an explicit `setVideoEnabled(false)` choice across camera restarts.
+  func detachCamera(token: UUID) {
+    let target: (VoicePeer, String)? = lock.withLock {
+      guard attachedCameraToken == token else { return nil }
+      attachedCameraToken = nil
+      if explicitlyEnabled == true {
+        explicitlyEnabled = nil
+      }
+      guard let owner = peerOwner, let id = peerId else { return nil }
+      return (owner, id)
+    }
+    if let (owner, id) = target {
+      owner.syncVideoTrackAttachment(peerId: id)
+    }
+  }
+
+  /// Feeds a captured `CVPixelBuffer` into WebRTC's `RTCVideoSource` via `RTCCVPixelBuffer`.
+  /// Safe to call directly from AVFoundation's capture queue.
+  @discardableResult
+  func pushFrame(
+    pixelBuffer: CVPixelBuffer,
+    rotation: RTCVideoRotation = ._0,
+    timeStampNs: Int64
+  ) -> Bool {
+    let target: (RTCVideoSource, RTCVideoCapturer, Int64)? = lock.withLock {
+      guard peerReady,
+        isAttachmentRequestedLocked(),
+        let source = videoSource,
+        let capturer = videoCapturer
+      else { return nil }
+      let ts = timeStampNs > lastTimeStampNs ? timeStampNs : lastTimeStampNs + 1_000_000
+      lastTimeStampNs = ts
+      return (source, capturer, ts)
+    }
+    guard let (source, capturer, ts) = target else { return false }
+    let rtcBuffer = RTCCVPixelBuffer(pixelBuffer: pixelBuffer)
+    let frame = RTCVideoFrame(buffer: rtcBuffer, rotation: rotation, timeStampNs: ts)
+    source.capturer(capturer, didCapture: frame)
+    return true
+  }
+
+  private func isAttachmentRequestedLocked() -> Bool {
+    explicitlyEnabled ?? (attachedCameraToken != nil)
+  }
+}
+
+/// Native audio, opt-in H.264 video, and the event channel survive WebKit suspension during a call.
 @objc(VoicePeer)
 final class VoicePeer: CAPPlugin, CAPBridgedPlugin, RTCPeerConnectionDelegate,
   RTCDataChannelDelegate
 {
   let identifier = "VoicePeer"
   let jsName = "NativeOpenAiMedia"
-  let pluginMethods = methods(["offer", "answer", "send", "setAudio", "stats", "close"])
+  let pluginMethods = methods([
+    "offer", "answer", "send", "setAudio", "setVideoEnabled", "stats", "close",
+  ])
   weak var audio: CallAudio?
   private lazy var factory: RTCPeerConnectionFactory = {
     RTCInitializeSSL()
-    return RTCPeerConnectionFactory()
+    return RTCPeerConnectionFactory(
+      encoderFactory: RTCDefaultVideoEncoderFactory(),
+      decoderFactory: RTCDefaultVideoDecoderFactory()
+    )
   }()
   private var peer: RTCPeerConnection?
   private var channel: RTCDataChannel?
   private var microphone: RTCAudioTrack?
+  private var videoTransceiver: RTCRtpTransceiver?
+  private var videoSender: RTCRtpSender?
+  private var videoSource: RTCVideoSource?
+  private var videoCapturer: RTCVideoCapturer?
+  private var videoTrack: RTCVideoTrack?
   private var outputGain: Double = 1.0
   private var id: String?
   private var pending: CAPPluginCall?
@@ -59,9 +219,36 @@ final class VoicePeer: CAPPlugin, CAPBridgedPlugin, RTCPeerConnectionDelegate,
         options.isNegotiated = true
         options.channelId = 4
       }
-      guard connection.addTransceiver(with: track, init: transceiver) != nil,
-        let events = connection.dataChannel(forLabel: "oai-events", configuration: options)
-      else {
+      guard connection.addTransceiver(with: track, init: transceiver) != nil else {
+        shutdown()
+        return
+      }
+      let videoEnabled = call.getBool("videoEnabled") ?? false
+      if videoEnabled {
+        let sendOnlyInit = RTCRtpTransceiverInit()
+        sendOnlyInit.direction = .sendOnly
+        guard let vTransceiver = connection.addTransceiver(of: .video, init: sendOnlyInit) else {
+          shutdown()
+          return
+        }
+        let source = factory.videoSource()
+        let capturer = RTCVideoCapturer(delegate: source)
+        let vTrack = factory.videoTrack(with: source, trackId: "camera")
+        vTrack.isEnabled = false
+        vTransceiver.sender.track = nil
+        videoTransceiver = vTransceiver
+        videoSender = vTransceiver.sender
+        videoSource = source
+        videoCapturer = capturer
+        videoTrack = vTrack
+        VoicePeerVideoBridge.shared.registerPeer(
+          peerId: next,
+          owner: self,
+          source: source,
+          capturer: capturer
+        )
+      }
+      guard let events = connection.dataChannel(forLabel: "oai-events", configuration: options) else {
         shutdown()
         return
       }
@@ -110,6 +297,20 @@ final class VoicePeer: CAPPlugin, CAPBridgedPlugin, RTCPeerConnectionDelegate,
         DispatchQueue.main.async {
           if peer === self.peer && error == nil {
             self.applyRemoteOutputGain()
+            if let currentId = self.id, let transceiver = self.videoTransceiver, self.videoSender != nil {
+              var direction = RTCRtpTransceiverDirection.inactive
+              let videoAccepted =
+                !transceiver.isStopped
+                && transceiver.currentDirection(&direction)
+                && (direction == .sendOnly || direction == .sendRecv)
+              if videoAccepted {
+                let shouldAttach = VoicePeerVideoBridge.shared.markPeerReady(peerId: currentId)
+                self.applyVideoTrackAttachment(shouldAttach)
+              } else {
+                VoicePeerVideoBridge.shared.unregisterPeer(peerId: currentId, owner: self)
+                self.applyVideoTrackAttachment(false)
+              }
+            }
             call.resolve()
           } else {
             call.reject("Could not connect voice")
@@ -143,6 +344,30 @@ final class VoicePeer: CAPPlugin, CAPBridgedPlugin, RTCPeerConnectionDelegate,
     }
   }
 
+  @objc func setVideoEnabled(_ call: CAPPluginCall) {
+    DispatchQueue.main.async { [self] in
+      guard peer != nil, let currentId = id, currentId == call.getString("id") else {
+        call.reject("Call ended")
+        return
+      }
+      let enabled = call.getBool("enabled") ?? call.getBool("videoEnabled") ?? false
+      guard videoSender != nil, videoTrack != nil else {
+        if enabled {
+          call.reject("Video not negotiated for this call")
+        } else {
+          call.resolve(["enabled": false])
+        }
+        return
+      }
+      let attached = VoicePeerVideoBridge.shared.setExplicitVideoEnabled(
+        peerId: currentId,
+        enabled: enabled
+      )
+      applyVideoTrackAttachment(attached)
+      call.resolve(["enabled": attached])
+    }
+  }
+
   @objc func stats(_ call: CAPPluginCall) {
     DispatchQueue.main.async { [self] in
       guard let peer, id == call.getString("id") else {
@@ -152,12 +377,38 @@ final class VoicePeer: CAPPlugin, CAPBridgedPlugin, RTCPeerConnectionDelegate,
       peer.statistics { report in
         var input = 0.0
         var output = 0.0
+        var videoBytesSent: Int64 = 0
+        var videoFramesEncoded: Int64 = 0
+        var videoFramesSent: Int64 = 0
         for item in report.statistics.values {
-          guard let level = item.values["audioLevel"] as? NSNumber else { continue }
-          if item.type == "media-source" { input = level.doubleValue }
-          if item.type == "inbound-rtp" { output = level.doubleValue }
+          if let level = item.values["audioLevel"] as? NSNumber {
+            if item.type == "media-source" { input = level.doubleValue }
+            if item.type == "inbound-rtp" { output = level.doubleValue }
+          }
+          if item.type == "outbound-rtp" {
+            let kind = (item.values["kind"] as? String) ?? (item.values["mediaType"] as? String)
+            if kind == "video" {
+              if let bytes = item.values["bytesSent"] as? NSNumber {
+                videoBytesSent += bytes.int64Value
+              }
+              if let encoded = item.values["framesEncoded"] as? NSNumber {
+                videoFramesEncoded += encoded.int64Value
+              }
+              if let sent = item.values["framesSent"] as? NSNumber {
+                videoFramesSent += sent.int64Value
+              }
+            }
+          }
         }
-        call.resolve(["inputLevel": input, "outputLevel": output])
+        call.resolve([
+          "inputLevel": input,
+          "outputLevel": output,
+          "video": [
+            "bytesSent": videoBytesSent,
+            "framesEncoded": videoFramesEncoded,
+            "framesSent": videoFramesSent,
+          ],
+        ])
       }
     }
   }
@@ -166,6 +417,29 @@ final class VoicePeer: CAPPlugin, CAPBridgedPlugin, RTCPeerConnectionDelegate,
     DispatchQueue.main.async { [self] in
       if id == call.getString("id") { shutdown() }
       call.resolve()
+    }
+  }
+
+  func syncVideoTrackAttachment(peerId: String) {
+    DispatchQueue.main.async { [weak self] in
+      guard let self, self.id == peerId, self.peer != nil else { return }
+      let attached = VoicePeerVideoBridge.shared.shouldAttachTrack(for: peerId)
+      self.applyVideoTrackAttachment(attached)
+    }
+  }
+
+  private func applyVideoTrackAttachment(_ attached: Bool) {
+    guard let sender = videoSender, let track = videoTrack else { return }
+    if attached {
+      track.isEnabled = true
+      if sender.track !== track {
+        sender.track = track
+      }
+    } else {
+      if sender.track != nil {
+        sender.track = nil
+      }
+      track.isEnabled = false
     }
   }
 
@@ -179,10 +453,19 @@ final class VoicePeer: CAPPlugin, CAPBridgedPlugin, RTCPeerConnectionDelegate,
   }
 
   private func shutdown() {
+    let closingId = id
     pending?.reject("Could not prepare microphone and WebRTC")
     pending = nil
     id = nil
     outputGain = 1.0
+    VoicePeerVideoBridge.shared.unregisterPeer(peerId: closingId, owner: self)
+    videoSender?.track = nil
+    videoTrack?.isEnabled = false
+    videoSender = nil
+    videoTrack = nil
+    videoCapturer = nil
+    videoSource = nil
+    videoTransceiver = nil
     microphone?.isEnabled = false
     microphone = nil
     channel?.delegate = nil

@@ -24,8 +24,10 @@ final class OpenAiMediaPeer extends OpenAiRtcPeer {
     private final long startedAt;
     private final Set<PluginCall> pendingStats = new HashSet<>();
     private boolean sessionStarted;
+    private boolean answerApplied;
     boolean inputEnabled = true;
     boolean outputEnabled = true;
+    boolean videoAllowed;
     private PluginCall pendingOffer;
     private PluginCall pendingAnswer;
 
@@ -43,6 +45,8 @@ final class OpenAiMediaPeer extends OpenAiRtcPeer {
     void offer(Context context, PluginCall call, boolean sendOnly) {
         pendingOffer = call;
         inputEnabled = call.getBoolean("inputEnabled", true);
+        boolean enableVideo = call.getBoolean("videoEnabled", false);
+        videoAllowed = enableVideo;
         Double outputGain = call.getDouble("outputGain");
         if (outputGain != null) setOutputGain(outputGain);
         JavaAudioDeviceModule.Builder audio = JavaAudioDeviceModule.builder(context)
@@ -50,11 +54,12 @@ final class OpenAiMediaPeer extends OpenAiRtcPeer {
         if (BuildConfig.DEBUG && call.getBoolean("measurePlayback", false))
             audio.setPlaybackSamplesReadyCallback(metrics::measurePlayout);
         boolean focus = !CallAudioPlugin.isInterrupted(callId);
-        open(audio.createAudioDeviceModule(), sendOnly, focus && inputEnabled, focus && outputEnabled, sdp -> {
-            metrics.local = new OpenAiMediaStats.Description(sdp);
-            pendingOffer.resolve(new JSObject().put("sdp", sdp));
-            pendingOffer = null;
-        });
+        open(audio.createAudioDeviceModule(), sendOnly, focus && inputEnabled, focus && outputEnabled,
+            enableVideo, sdp -> {
+                metrics.local = new OpenAiMediaStats.Description(sdp);
+                pendingOffer.resolve(new JSObject().put("sdp", sdp));
+                pendingOffer = null;
+            });
     }
 
     void answer(PluginCall call) {
@@ -66,6 +71,8 @@ final class OpenAiMediaPeer extends OpenAiRtcPeer {
         pendingAnswer = call;
         acceptAnswer(sdp, remote -> {
             metrics.remote = new OpenAiMediaStats.Description(remote);
+            answerApplied = true;
+            applyVideo(NativeOpenAiMediaPlugin.isCameraAttached());
             pendingAnswer.resolve();
             pendingAnswer = null;
         });
@@ -74,6 +81,11 @@ final class OpenAiMediaPeer extends OpenAiRtcPeer {
     void applyAudio() {
         boolean focus = !CallAudioPlugin.isInterrupted(callId);
         setAudio(focus && inputEnabled, focus && outputEnabled);
+    }
+
+    void applyVideo(boolean cameraAttached) {
+        if (!hasVideoTransceiver()) return;
+        setVideoSending(answerApplied && videoAllowed && cameraAttached);
     }
 
     void send(PluginCall call) {
@@ -121,6 +133,20 @@ final class OpenAiMediaPeer extends OpenAiRtcPeer {
             RtpTransceiver.RtpTransceiverDirection direction = transceiver.getCurrentDirection();
             result.put("transceiver", new JSObject().put("direction", OpenAiMediaStats.name(transceiver.getDirection()))
                 .put("currentDirection", direction == null ? JSONObject.NULL : OpenAiMediaStats.name(direction)));
+            VideoStats videoStats = extractVideoStats(report);
+            JSObject video = new JSObject()
+                .put("enabled", hasVideoTransceiver())
+                .put("sending", isVideoSending())
+                .put("bytesSent", videoStats.bytesSent())
+                .put("framesEncoded", videoStats.framesEncoded())
+                .put("framesSent", videoStats.framesSent())
+                .put("packetsSent", videoStats.packetsSent());
+            if (videoTransceiver != null) {
+                RtpTransceiver.RtpTransceiverDirection videoDirection = videoTransceiver.getCurrentDirection();
+                video.put("direction", OpenAiMediaStats.name(videoTransceiver.getDirection()))
+                    .put("currentDirection", videoDirection == null ? JSONObject.NULL : OpenAiMediaStats.name(videoDirection));
+            }
+            result.put("video", video);
             call.resolve(result);
         }));
     }

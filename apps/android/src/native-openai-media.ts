@@ -6,6 +6,16 @@ type Session = Pick<
   OwningClientSession,
   "sessionId" | "connectionEpoch" | "openaiDataChannelId" | "provider"
 >;
+export type NativeMediaVideoStats = {
+  enabled: boolean;
+  sending: boolean;
+  bytesSent: number;
+  framesEncoded: number;
+  framesSent: number;
+  packetsSent: number;
+  direction?: RTCRtpTransceiverDirection;
+  currentDirection?: string | null;
+};
 export type NativeMediaStats = {
   startupMs?: Record<string, number>;
   connectionState: RTCPeerConnectionState;
@@ -25,6 +35,7 @@ export type NativeMediaStats = {
   answerSnap: boolean;
   localAudioDirection: string | null;
   remoteAudioDirection: string | null;
+  video?: NativeMediaVideoStats;
 };
 type NativeState = "open" | "closed" | "failed";
 export interface NativeOpenAiBridge {
@@ -36,11 +47,13 @@ export interface NativeOpenAiBridge {
       inputEnabled?: boolean;
       measurePlayback?: boolean;
       outputGain?: number;
+      videoEnabled?: boolean;
     },
   ): Promise<{ sdp: string }>;
   answer(options: CallId & { sdp: string }): Promise<void>;
   send(options: CallId & { message: string }): Promise<void>;
   setAudio(options: CallId & { inputEnabled: boolean; outputEnabled: boolean }): Promise<void>;
+  setVideoEnabled?(options: CallId & { enabled: boolean }): Promise<void>;
   stats(options: CallId): Promise<NativeMediaStats>;
   close(options: CallId & { callId?: string }): Promise<void>;
   addListener(
@@ -173,6 +186,7 @@ export class AndroidOpenAiMedia {
     inputEnabled = true,
     measurePlayback = false,
     outputGain?: number,
+    videoEnabled = false,
   ) {
     this.#inputEnabled = inputEnabled;
     this.#outputEnabled = true;
@@ -190,6 +204,7 @@ export class AndroidOpenAiMedia {
       ...(typeof outputGain === "number" && Number.isFinite(outputGain) && outputGain !== 1
         ? { outputGain }
         : {}),
+      ...(videoEnabled ? { videoEnabled: true } : {}),
     });
     this.assertCurrent();
     if (this.hooks.stage) {
@@ -245,6 +260,10 @@ export class AndroidOpenAiMedia {
       inputEnabled: this.#inputEnabled,
       outputEnabled: this.#outputEnabled,
     });
+  }
+
+  setVideoEnabled(enabled: boolean) {
+    return this.native.setVideoEnabled?.({ id: this.id, enabled }) ?? Promise.resolve();
   }
 
   get playbackActive() {

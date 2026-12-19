@@ -5,6 +5,10 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+import org.json.JSONArray;
 import org.json.JSONObject;
 import org.junit.Test;
 
@@ -301,5 +305,208 @@ public class CameraPoseMathTest {
         assertEquals(1.23, pose.getDouble("rollDeg"), 0.0);
         assertEquals(2.5, pose.getDouble("angularVelDegPerSec"), 0.0);
         assertFalse(pose.has("location"));
+        assertFalse(pose.has("world"));
+        assertFalse(pose.has("planes"));
+        assertFalse(pose.has("anchors"));
+        assertFalse(pose.has("depth"));
+    }
+
+    @Test
+    public void serializesOptionalArExtensionsMatchingFramePoseSchema() throws Exception {
+        CameraPoseMath.WorldPose world = CameraPoseMath.WorldPose.fromArCorePose(
+            new float[] {0.12346f, 1.4567f, -0.8912f},
+            new float[] {0.0f, 0.0f, 0.0f, 2.0f},
+            "normal",
+            "arcore-geospatial"
+        );
+        CameraPoseMath.SpatialPlane table = new CameraPoseMath.SpatialPlane(
+            "  plane-1\u202E\t\n ",
+            "horizontal",
+            new CameraPoseMath.Vec3(0.0, -0.75, -1.25),
+            new CameraPoseMath.Quat(0.0, 0.0, 0.0, 1.0),
+            new CameraPoseMath.HalfExtents2D(0.6, 0.4),
+            "normal",
+            42_100L
+        );
+        CameraPoseMath.SpatialPlane wall = new CameraPoseMath.SpatialPlane(
+            "plane-2",
+            "vertical",
+            new CameraPoseMath.Vec3(1.5, 0.2, -2.0),
+            null,
+            "limited"
+        );
+        CameraPoseMath.SpatialAnchor mug = new CameraPoseMath.SpatialAnchor(
+            "anchor-1",
+            "coffee\u0007\nmug ",
+            new CameraPoseMath.Vec3(0.25, -0.7, -1.1),
+            new CameraPoseMath.Quat(0.0, 0.0, 0.0, 1.0),
+            "normal",
+            42_200L
+        );
+        CameraPoseMath.SpatialAnchor simple = new CameraPoseMath.SpatialAnchor(
+            "anchor-2",
+            null,
+            new CameraPoseMath.Vec3(-0.5, 0.1, -2.0),
+            "limited"
+        );
+        CameraPoseMath.DepthSummary depth = new CameraPoseMath.DepthSummary(
+            true, 0.451, 4.2, 0.875
+        );
+
+        CameraPoseMath.FramePoseSnapshot snapshot = new CameraPoseMath.FramePoseSnapshot(
+            "environment",
+            90.0,
+            -10.0,
+            0.0,
+            1.5,
+            null,
+            world,
+            Arrays.asList(table, wall),
+            Arrays.asList(mug, simple),
+            depth
+        );
+
+        JSONObject json = CameraPoseMath.toPoseJson(snapshot);
+        assertEquals("environment", json.getString("facing"));
+        assertFalse(json.has("worldPose"));
+
+        JSONObject wp = json.getJSONObject("world");
+        assertEquals("world", wp.getString("frame"));
+        assertEquals("arcore-geospatial", wp.getString("source"));
+        assertEquals("normal", wp.getString("tracking"));
+        assertEquals(0.1235, wp.getJSONObject("positionM").getDouble("x"), EPS);
+        assertEquals(1.4567, wp.getJSONObject("positionM").getDouble("y"), EPS);
+        assertEquals(-0.8912, wp.getJSONObject("positionM").getDouble("z"), EPS);
+        assertEquals(0.0, wp.getJSONObject("rotation").getDouble("x"), EPS);
+        assertEquals(1.0, wp.getJSONObject("rotation").getDouble("w"), EPS);
+
+        JSONArray planes = json.getJSONArray("planes");
+        assertEquals(2, planes.length());
+        JSONObject p0 = planes.getJSONObject(0);
+        assertEquals("plane-1", p0.getString("id"));
+        assertEquals("horizontal", p0.getString("type"));
+        assertEquals(-0.75, p0.getJSONObject("positionM").getDouble("y"), EPS);
+        assertEquals(1.0, p0.getJSONObject("rotation").getDouble("w"), EPS);
+        assertEquals(0.6, p0.getJSONObject("halfExtentsM").getDouble("x"), EPS);
+        assertEquals(0.4, p0.getJSONObject("halfExtentsM").getDouble("z"), EPS);
+        assertEquals("normal", p0.getString("tracking"));
+        assertEquals(42_100L, p0.getLong("updatedAtMs"));
+        JSONObject p1 = planes.getJSONObject(1);
+        assertEquals("plane-2", p1.getString("id"));
+        assertEquals("vertical", p1.getString("type"));
+        assertEquals("limited", p1.getString("tracking"));
+        assertFalse(p1.has("rotation"));
+        assertFalse(p1.has("halfExtentsM"));
+
+        JSONArray anchors = json.getJSONArray("anchors");
+        assertEquals(2, anchors.length());
+        JSONObject a0 = anchors.getJSONObject(0);
+        assertEquals("anchor-1", a0.getString("id"));
+        assertEquals("coffee mug", a0.getString("label"));
+        assertEquals(0.25, a0.getJSONObject("positionM").getDouble("x"), EPS);
+        assertEquals(1.0, a0.getJSONObject("rotation").getDouble("w"), EPS);
+        assertEquals("normal", a0.getString("tracking"));
+        assertEquals(42_200L, a0.getLong("updatedAtMs"));
+        JSONObject a1 = anchors.getJSONObject(1);
+        assertEquals("anchor-2", a1.getString("id"));
+        assertEquals("limited", a1.getString("tracking"));
+        assertFalse(a1.has("label"));
+        assertFalse(a1.has("rotation"));
+
+        JSONObject d = json.getJSONObject("depth");
+        assertTrue(d.getBoolean("available"));
+        assertEquals(0.451, d.getDouble("nearM"), EPS);
+        assertEquals(4.2, d.getDouble("farM"), EPS);
+        assertEquals(0.875, d.getDouble("confidence"), EPS);
+    }
+
+    @Test
+    public void capsPlanesAndAnchorsAt32BoundsTextAndAllowsUnavailableDepth() throws Exception {
+        java.util.List<CameraPoseMath.SpatialPlane> manyPlanes = new java.util.ArrayList<>();
+        java.util.List<CameraPoseMath.SpatialAnchor> manyAnchors = new java.util.ArrayList<>();
+        String longSuffix = "x".repeat(80);
+        for (int i = 0; i < 40; i++) {
+            manyPlanes.add(new CameraPoseMath.SpatialPlane(
+                "plane-" + i + "-" + longSuffix,
+                "other",
+                new CameraPoseMath.Vec3(i, 0, 0),
+                null,
+                "normal"
+            ));
+            manyAnchors.add(new CameraPoseMath.SpatialAnchor(
+                "anchor-" + i,
+                "label-" + i + "-" + longSuffix,
+                new CameraPoseMath.Vec3(0, i, 0),
+                "normal"
+            ));
+        }
+
+        CameraPoseMath.FramePoseSnapshot snapshot = new CameraPoseMath.FramePoseSnapshot(
+            "environment", 0.0, 0.0, 0.0, 0.0, null, null,
+            manyPlanes, manyAnchors, new CameraPoseMath.DepthSummary(false, null, null, null)
+        );
+        JSONObject json = CameraPoseMath.toPoseJson(snapshot);
+        JSONArray planes = json.getJSONArray("planes");
+        JSONArray anchors = json.getJSONArray("anchors");
+        assertEquals(32, planes.length());
+        assertEquals(64, planes.getJSONObject(0).getString("id").length());
+        assertEquals(32, anchors.length());
+        assertEquals(64, anchors.getJSONObject(0).getString("label").length());
+        JSONObject depth = json.getJSONObject("depth");
+        assertFalse(depth.getBoolean("available"));
+        assertFalse(depth.has("nearM"));
+        assertFalse(depth.has("farM"));
+    }
+
+    @Test
+    public void omitsInvalidOrEmptyArFieldsWithoutBreakingBasePose() throws Exception {
+        CameraPoseMath.WorldPose badPose = new CameraPoseMath.WorldPose(
+            "world",
+            new CameraPoseMath.Vec3(0.0, 0.0, 0.0),
+            new CameraPoseMath.Quat(0.0, 0.0, 0.0, 0.0),
+            "normal",
+            "arcore-geospatial",
+            null,
+            null
+        );
+        List<CameraPoseMath.SpatialPlane> badPlanes = Arrays.asList(
+            new CameraPoseMath.SpatialPlane("p1", "diagonal", new CameraPoseMath.Vec3(0, 0, 0), null, "normal"),
+            new CameraPoseMath.SpatialPlane(
+                "p2", "horizontal", new CameraPoseMath.Vec3(0, 0, 0),
+                new CameraPoseMath.HalfExtents2D(-1, 1), "normal"),
+            new CameraPoseMath.SpatialPlane(" ", "vertical", new CameraPoseMath.Vec3(0, 0, 0), null, "normal")
+        );
+        List<CameraPoseMath.SpatialAnchor> badAnchors = Arrays.asList(
+            new CameraPoseMath.SpatialAnchor(" ", "blank", new CameraPoseMath.Vec3(0, 0, 0), "normal"),
+            new CameraPoseMath.SpatialAnchor("a1", "nan", new CameraPoseMath.Vec3(Double.NaN, 0, 0), "normal"),
+            new CameraPoseMath.SpatialAnchor("a2", "bad-track", new CameraPoseMath.Vec3(0, 0, 0), "unknown")
+        );
+        CameraPoseMath.DepthSummary badDepth = new CameraPoseMath.DepthSummary(
+            true, 5.0, 1.0, 0.5
+        );
+
+        CameraPoseMath.FramePoseSnapshot snapshot = new CameraPoseMath.FramePoseSnapshot(
+            "environment", 45.0, 0.0, 0.0, 0.0, null, badPose, badPlanes, badAnchors, badDepth
+        );
+        JSONObject json = CameraPoseMath.toPoseJson(snapshot);
+        assertEquals(45.0, json.getDouble("headingDeg"), EPS);
+        assertFalse(json.has("world"));
+        assertFalse(json.has("planes"));
+        assertFalse(json.has("anchors"));
+        assertFalse(json.has("depth"));
+
+        // Empty lists are omitted too.
+        CameraPoseMath.FramePoseSnapshot emptyLists = new CameraPoseMath.FramePoseSnapshot(
+            "user", null, null, null, null, null, null,
+            Collections.emptyList(), Collections.emptyList(), null
+        );
+        JSONObject emptyJson = CameraPoseMath.toPoseJson(emptyLists);
+        assertFalse(emptyJson.has("planes"));
+        assertFalse(emptyJson.has("anchors"));
+
+        assertThrows(IllegalArgumentException.class,
+            () -> CameraPoseMath.WorldPose.fromArCorePose(new float[2], new float[4], "normal"));
+        assertThrows(IllegalArgumentException.class,
+            () -> CameraPoseMath.WorldPose.fromArCorePose(new float[3], new float[3], "normal"));
     }
 }
