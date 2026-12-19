@@ -1245,6 +1245,8 @@ describe("readLinuxSelectedText", () => {
       ],
       ["gcr-prompter", "gcr-prompter", undefined, true, "denied_app"],
       ["pinentry-qt5", "pinentry-qt5", undefined, true, "denied_app"],
+      ["org.gnupg.pinentry-qt", "org.gnupg.pinentry-qt", undefined, true, "denied_app"],
+      ["org.gnupg.pinentry-qt5", "org.gnupg.pinentry-qt5", undefined, true, "denied_app"],
       ["com.bitwarden.Bitwarden", "Bitwarden", undefined, true, "denied_app"],
       ["com.1password.1password.helper", "1PasswordHelper", undefined, true, "denied_app"],
       [

@@ -135,6 +135,7 @@ describe("resolveLinuxDesktopAppId", () => {
       "kwalletmanager",
       "kwalletd",
       "pinentry",
+      "org.gnupg.pinentry",
       "polkit-kde-authentication-agent",
     ]);
     for (const id of [
@@ -153,6 +154,8 @@ describe("resolveLinuxDesktopAppId", () => {
       "kwalletd6",
       "pinentry-qt5",
       "pinentry-gnome3",
+      "org.gnupg.pinentry-qt",
+      "org.gnupg.pinentry-qt5",
       "polkit-kde-authentication-agent-1",
     ]) {
       expect(matchesDesktopBundle(id, secrets)).toBe(true);

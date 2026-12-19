@@ -359,6 +359,7 @@ test("resolves Linux password manager wm_class even when app_id is generic elect
     ],
     ["gcr-prompter", "gcr-prompter", "gcr-prompter"],
     ["pinentry-qt5", "pinentry-qt5", "pinentry-qt5"],
+    ["org.gnupg.pinentry-qt", "org.gnupg.pinentry-qt", "org.gnupg.pinentry-qt"],
     ["org.gnome.Shell", "org.gnome.Shell", "org.gnome.Shell"],
   ] as const) {
     preview = createDesktopPreview({

@@ -250,6 +250,7 @@ const refusalCases: [string, { bundleId?: string; env?: NodeJS.ProcessEnv }][] =
   ["Polkit KDE agent", { bundleId: "polkit-kde-authentication-agent-1" }],
   ["GCR prompter", { bundleId: "gcr-prompter" }],
   ["Pinentry", { bundleId: "pinentry-gnome3" }],
+  ["Pinentry Wayland Qt", { bundleId: "org.gnupg.pinentry-qt" }],
   ["GNOME Shell", { bundleId: "org.gnome.Shell" }],
   ["Seahorse", { bundleId: "org.gnome.seahorse.application" }],
   ["Signal", { bundleId: "org.whispersystems.signal-desktop" }],
