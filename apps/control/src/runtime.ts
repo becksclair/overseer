@@ -1518,6 +1518,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   };
   const androidCallIntents = new Map<string, AndroidCallIntent>();
   type OpenAiCreation = {
+    providerSessionId?: string;
     owner: { connectionEpoch: number; voiceCallId?: string };
     ended: boolean;
     analysisSwap?: "enter" | "exit";
@@ -2385,6 +2386,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const key = weatherKey(fix);
     const cached = weatherByLocality.get(key);
     return cached && isFreshWeather(cached) ? cached : undefined;
+  };
+  const warmSlotOccupied = (sessionId: string) => {
+    const previous = openAiConnections.get(sessionId);
+    return (
+      creatingOpenAiCalls.has(sessionId) ||
+      previous?.state === "ready" ||
+      previous?.pendingMediaReplacement
+    );
   };
   const currentVoice = (sessionId: string) => {
     const connection = openAiConnections.get(sessionId);
@@ -5804,7 +5813,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   code: "conflict",
                 });
               }
-              if (openAiConnections.has(sessionId) || creatingOpenAiCalls.has(sessionId)) {
+              if (warmSlotOccupied(sessionId)) {
                 throw Object.assign(new Error("Session already has an active OpenAI voice call"), {
                   status: 409,
                   code: "conflict",
@@ -6064,7 +6073,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 return intent;
               };
               const owner = assertOwner();
-              if (openAiConnections.has(sessionId) || creatingOpenAiCalls.has(sessionId)) {
+              if (warmSlotOccupied(sessionId)) {
                 throw Object.assign(
                   new Error("Voice call is already active or starting for this session"),
                   { status: 409, code: "conflict" },
@@ -6208,6 +6217,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               const drained = Promise.withResolvers<void>();
               const creation: OpenAiCreation = {
                 owner,
+                providerSessionId,
                 ended: false,
                 abort: new AbortController(),
                 drained: drained.promise,
@@ -6301,6 +6311,19 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   const finishBriefing = async () => {
                     ready.resolve();
                     currentBriefing = await pendingBriefing;
+                    creation.abort.signal.throwIfAborted();
+                    assertOwner();
+                    const current = ledger.operatorGeneration(sessionId);
+                    if (
+                      creation.ended ||
+                      sessionTrustTier(sessionId) !== "owner" ||
+                      isPhoneCallSessionId(sessionId) ||
+                      current?.threadGeneration !== binding?.threadGeneration ||
+                      current?.contextEpoch !== binding?.contextEpoch ||
+                      latestSessionOwnerEventId(ledger.database, sessionId) !== ownerEventId ||
+                      (toolContext && !service.ownsOpenAiCall(toolContext))
+                    )
+                      throw new Error("Owner changed during Instant Connect activation");
                     effectiveOwnerBriefingBlock = currentBriefing?.instructionsBlock;
                     effectiveOwnerBriefingCovers = currentBriefing?.coveredAreas;
                     privateStartup = Boolean(
@@ -6351,7 +6374,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                           )
                             return;
                           const ids = [voiceTurnId(sid, "user", userStartMs)];
-                          if (!privateStartup && assistantStartMs !== undefined)
+                          if (!connection.privateStartup && assistantStartMs !== undefined)
                             ids.push(voiceTurnId(sid, "assistant", assistantStartMs));
                           connection.capture(ids);
                         },
@@ -6506,6 +6529,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                         const fp = normalizeBriefFingerprint(item.brief);
                         if (!fp || connection.briefedFingerprints?.has(fp)) continue;
                         connection.briefedFingerprints?.add(fp);
+                        if (item.trust !== "owner_memory") connection.privateStartup = true;
                         options.openAiRealtime?.addBackground?.({
                           voiceSessionId: sessionId,
                           providerSessionId: connection.providerSessionId,
@@ -6804,6 +6828,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 surroundings.location ||
                 ownerBriefing?.hasUntrustedExternal ||
                 existingConnection?.privateStartup ||
+                recoveringMediaConnection?.privateStartup ||
                 analysisSwap !== undefined,
               );
               const effectiveToolContext = existingConnection?.toolContext ?? toolContext;
@@ -6833,7 +6858,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                       )
                         return;
                       const ids = [voiceTurnId(providerSessionId, "user", userStartMs)];
-                      if (!privateStartup && assistantStartMs !== undefined)
+                      if (!connection.privateStartup && assistantStartMs !== undefined)
                         ids.push(voiceTurnId(providerSessionId, "assistant", assistantStartMs));
                       connection.capture(ids);
                     },
@@ -7116,6 +7141,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                           const fp = normalizeBriefFingerprint(line);
                           if (fp) connection.briefedFingerprints?.add(fp);
                         }
+                        if (item.trust !== "owner_memory") connection.privateStartup = true;
                         options.openAiRealtime?.addBackground?.({
                           voiceSessionId: sessionId,
                           providerSessionId: connection.providerSessionId,
@@ -7180,9 +7206,16 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           }
         : undefined,
       endOpenAiCall: options.openAiRealtime
-        ? async ({ sessionId, connectionEpoch, reason, voiceCallId }) => {
+        ? async ({ sessionId, connectionEpoch, reason, voiceCallId, providerSessionId }) => {
             const creation = creatingOpenAiCalls.get(sessionId);
             const connection = openAiConnections.get(sessionId);
+            if (
+              providerSessionId &&
+              (creation || connection) &&
+              (creation ? creation.providerSessionId : connection?.providerSessionId) !==
+                providerSessionId
+            )
+              throw new Error("OpenAI cleanup does not match the attempted provider leg");
             const intent = androidCallIntents.get(sessionId);
             const target = creation?.owner ?? connection;
             // A phone can retry its saved final hangup after the daemon has restarted.

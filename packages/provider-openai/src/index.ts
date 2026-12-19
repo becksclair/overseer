@@ -2428,12 +2428,23 @@ export class OpenAiLiveGateway {
           throw new Error("Instant Connect failed to deliver essential tasks or recent dialogue");
         }
       }
-      if (call.closed || !call.connected || this.calls.get(input.voiceSessionId) !== call) {
-        throw new Error("Live call closed during context delivery");
-      }
+      const ensureLive = () => {
+        if (
+          !call ||
+          call.closed ||
+          call.providerEnded ||
+          !call.connected ||
+          !call.socket ||
+          (call.socket.readyState !== undefined && call.socket.readyState !== 1) ||
+          this.calls.get(input.voiceSessionId) !== call
+        )
+          throw new Error("Live call closed during context delivery");
+      };
+      ensureLive();
       if (briefingDeltaTruncated) delete call.ownerBriefingCovers;
       else if (briefing?.coveredAreas) call.ownerBriefingCovers = briefing.coveredAreas;
       releaseBufferedMessages?.();
+      ensureLive();
 
       return {
         providerSessionId,
@@ -7474,7 +7485,11 @@ export class OpenAiLiveGateway {
         sent,
         error,
       });
-    if (!call.connected || !call.socket) {
+    if (
+      !call.connected ||
+      !call.socket ||
+      (call.socket.readyState !== undefined && call.socket.readyState !== 1)
+    ) {
       told(false);
       return false;
     }
@@ -7977,7 +7992,14 @@ export class OpenAiLiveGateway {
   }
 
   private sendRawSidebandEvent(call: ActiveCall, event: Record<string, unknown>): boolean {
-    if (call.closed || call.providerEnded || !call.connected || !call.socket) return false;
+    if (
+      call.closed ||
+      call.providerEnded ||
+      !call.connected ||
+      !call.socket ||
+      (call.socket.readyState !== undefined && call.socket.readyState !== 1)
+    )
+      return false;
     try {
       call.socket.send(JSON.stringify(event));
       return true;
