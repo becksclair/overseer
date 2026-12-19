@@ -1204,64 +1204,89 @@ describe("external phone runtime integration", () => {
   });
 
   describe("production phone_call fail-closed & auto PhoneTrustGate wiring", () => {
-    test("failed takeover survives media replacement without recording caller or bridge text", async () => {
-      const store = new PhoneCallLearningStore({ dbPath: ":memory:" });
-      const bridge = new PhoneLineControlBridge();
-      const takeOver = spyOn(bridge, "takeOverCall").mockRejectedValue(
-        new Error("PRIVATE_BRIDGE_RESPONSE"),
+    for (const abandon of [true, false])
+      test(
+        "failed takeover survives " +
+          (abandon ? "abandoned" : "completed") +
+          " media replacement without recording caller or bridge text",
+        async () => {
+          const store = new PhoneCallLearningStore({ dbPath: ":memory:" });
+          const bridge = new PhoneLineControlBridge();
+          const takeOver = spyOn(bridge, "takeOverCall").mockRejectedValue(
+            new Error("PRIVATE_BRIDGE_RESPONSE"),
+          );
+          const fixture = await createRuntimeFixture({
+            phoneCallLearning: store,
+            phoneLineControl: bridge,
+          });
+          const { runtime } = fixture;
+          const base = `http://127.0.0.1:${runtime.port!}`;
+          const socket = await ControlSocket.open(`ws://127.0.0.1:${runtime.port!}/v1/control`);
+          const sessionId = "transfer-recovery";
+          try {
+            const connectionEpoch = await socket.start(sessionId, {
+              sessionChannel: "phone_call",
+              callDirection: "outbound",
+            });
+            const connect = () =>
+              openCall(runtime, sessionId, connectionEpoch, {
+                sessionChannel: "phone_call",
+                callDirection: "outbound",
+              });
+            const end = (reason?: string) =>
+              fetch(base + "/v1/openai/calls", {
+                method: "DELETE",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ sessionId, connectionEpoch, reason }),
+              });
+            await connect();
+            await fetch(base + "/v1/phone-line/active-call/take-over", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ sessionId, reason: "PRIVATE_TAKEOVER_REQUEST" }),
+            });
+            expect(takeOver).toHaveBeenCalledTimes(1);
+            expect((await end("media-recovery")).ok).toBe(true);
+            expect(store.listEpisodes()).toHaveLength(0);
+            if (abandon) {
+              const started = Promise.withResolvers<void>();
+              spyOn(fixture.realtime, "createCall").mockImplementationOnce(async ({ signal }) => {
+                started.resolve();
+                return new Promise((_, reject) =>
+                  signal!.addEventListener("abort", () => reject(new Error("aborted")), {
+                    once: true,
+                  }),
+                );
+              });
+              const pending = connect().then(
+                () => false,
+                () => true,
+              );
+              await started.promise;
+              expect((await end()).ok).toBe(true);
+              expect(await pending).toBe(true);
+            } else {
+              await connect();
+              expect((await end()).ok).toBe(true);
+            }
+            expect(store.listEpisodes()).toMatchObject([
+              { direction: "outbound", outcome: "transfer_failed" },
+            ]);
+            expect(store.listCandidates()).toMatchObject([
+              { category: "transfer_procedure", status: "pending_owner_validation" },
+            ]);
+            expect(JSON.stringify([store.listCandidates(), store.listEpisodes()])).not.toContain(
+              "PRIVATE_",
+            );
+          } finally {
+            takeOver.mockRestore();
+            socket.close();
+            await fixture.close();
+            bridge.close();
+            store.close();
+          }
+        },
       );
-      const fixture = await createRuntimeFixture({
-        phoneCallLearning: store,
-        phoneLineControl: bridge,
-      });
-      const { runtime } = fixture;
-      const base = `http://127.0.0.1:${runtime.port!}`;
-      const socket = await ControlSocket.open(`ws://127.0.0.1:${runtime.port!}/v1/control`);
-      const sessionId = "transfer-recovery";
-      try {
-        const connectionEpoch = await socket.start(sessionId, {
-          sessionChannel: "phone_call",
-          callDirection: "outbound",
-        });
-        const connect = () =>
-          openCall(runtime, sessionId, connectionEpoch, {
-            sessionChannel: "phone_call",
-            callDirection: "outbound",
-          });
-        const end = (reason?: string) =>
-          fetch(base + "/v1/openai/calls", {
-            method: "DELETE",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ sessionId, connectionEpoch, reason }),
-          });
-        await connect();
-        await fetch(base + "/v1/phone-line/active-call/take-over", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ sessionId, reason: "PRIVATE_TAKEOVER_REQUEST" }),
-        });
-        expect(takeOver).toHaveBeenCalledTimes(1);
-        expect((await end("media-recovery")).ok).toBe(true);
-        expect(store.listEpisodes()).toHaveLength(0);
-        await connect();
-        expect((await end()).ok).toBe(true);
-        expect(store.listEpisodes()).toMatchObject([
-          { direction: "outbound", outcome: "transfer_failed" },
-        ]);
-        expect(store.listCandidates()).toMatchObject([
-          { category: "transfer_procedure", status: "pending_owner_validation" },
-        ]);
-        expect(JSON.stringify([store.listCandidates(), store.listEpisodes()])).not.toContain(
-          "PRIVATE_",
-        );
-      } finally {
-        takeOver.mockRestore();
-        socket.close();
-        await fixture.close();
-        bridge.close();
-        store.close();
-      }
-    });
 
     test("a failed phone operation learns only after owner approval, scoped to subsequent public calls and revocable", async () => {
       const profileRoot = mkdtempSync(join(tmpdir(), "phone-lessons-"));

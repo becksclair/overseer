@@ -4546,18 +4546,15 @@ async function startMedia(
   directTracker.marks.offerReadyAtMs = performance.now();
   // The daemon can commit before IPC returns (or loses) the answer. Own the
   // attempt, not the retired warm leg, before starting the direct POST.
-  const previousHangup = openAiHangup;
+  // Even HTTP 400 can leave a retryable provider hangup in the daemon.
+  // Attempt-scoped DELETE cannot close a conflicting call.
   openAiHangup = { desktopAttemptId };
   const call = await window.overseer.createCall(currentPeer.localDescription?.sdp ?? "", dcid, {
     desktopAttemptId,
     ...(forkPointerId && { forkPointerId }),
     supportsAnalysisSwap: true,
   });
-  if (!call.available) {
-    if (call.status !== undefined && call.status >= 400 && call.status < 500 && call.status !== 408)
-      openAiHangup = previousHangup;
-    throw new Error(call.reason);
-  }
+  if (!call.available) throw new Error(call.reason);
   signal.throwIfAborted();
   await currentPeer.setRemoteDescription({
     type: "answer",

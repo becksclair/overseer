@@ -7718,16 +7718,16 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             const creation = creatingOpenAiCalls.get(sessionId);
             const connection = openAiConnections.get(sessionId);
             const leg = creation ?? connection;
+            // A different leg may still be draining. Fence this cancelled POST
+            // before rejecting its authority to touch the current leg.
             if (
               desktopAttemptId &&
               !reason &&
-              !creation &&
-              (!connection ||
-                (connection.state === "closed" &&
-                  connection.connectionEpoch === connectionEpoch &&
-                  (!connection.pendingMediaReplacement ||
-                    !providerSessionId ||
-                    providerSessionId === connection.providerSessionId)))
+              (desktopAttemptId !== leg?.desktopAttemptId ||
+                (!creation &&
+                  connection?.pendingMediaReplacement &&
+                  !providerSessionId &&
+                  connection.connectionEpoch === connectionEpoch))
             ) {
               ledger.assertCurrentConnection(sessionId, "openai", connectionEpoch);
               const cancelled = cancelledDesktopAttempts.get(sessionId) ?? new Set<string>();
@@ -7796,6 +7796,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               if (!reason && !creation.ended) {
                 creation.ended = true;
                 if (connection?.pendingMediaReplacement) {
+                  finishPhoneObservation(connection, "disconnected");
                   connection.pendingMediaReplacement = false;
                   if (
                     connection.state === "closed" &&

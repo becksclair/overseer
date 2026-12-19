@@ -175,18 +175,39 @@ async function connectSession(
 }
 
 describe("Control daemon Instant Connect wiring", () => {
-  for (const mode of ["direct", "replacement", "late warm", "before admission"])
+  for (const mode of [
+    "direct",
+    "replacement",
+    "late warm",
+    "before admission",
+    "busy cancellation",
+    "unconfirmed direct",
+    "unconfirmed replacement",
+  ])
     test("desktop attempt cleanup: " + mode, async () => {
       const ledger = new Ledger(":memory:");
       const fake = fakeInstantConnectClient();
       let closed = 0;
+      let retried = 0;
+      let creates = 0;
       const runtime = await createOperatorRuntime({
         port: 0,
         ledger,
         operators: fakeOperators(),
         instantConnect: new InstantConnectManager({ client: fake.client }),
         openAiRealtime: {
-          createCall: async () => ({ answerSdp: "v=0\r\nanswer", providerSessionId: "direct_leg" }),
+          createCall: async () => {
+            creates++;
+            if (mode === "busy cancellation" || mode.startsWith("unconfirmed")) {
+              throw Object.assign(new Error("provider cleanup pending"), {
+                code: "provider-hangup-unconfirmed",
+                retryHangup: async () => {
+                  retried++;
+                },
+              });
+            }
+            return { answerSdp: "v=0\r\nanswer", providerSessionId: "direct_leg" };
+          },
           attachInstantConnectCall: async (input) => ({
             providerSessionId: input.providerSessionId,
             sidebandUrl: "wss://fixture",
@@ -233,7 +254,7 @@ describe("Control daemon Instant Connect wiring", () => {
         ).toBe(true);
         return;
       }
-      if (mode !== "direct") {
+      if (mode === "late warm" || mode.endsWith("replacement")) {
         const ticket = await post("connections", offer);
         expect(ticket.status).toBe(201);
         const activated = await post("connections/activate", {
@@ -242,7 +263,7 @@ describe("Control daemon Instant Connect wiring", () => {
           surface: "desktop",
         });
         expect(activated.ok).toBe(true);
-        if (mode === "replacement") {
+        if (mode.endsWith("replacement")) {
           expect(await (await end({ ...warm, reason: "media-recovery" })).json()).toEqual({
             closed: true,
           });
@@ -270,6 +291,22 @@ describe("Control daemon Instant Connect wiring", () => {
       }
       // Lose the successful answer: teardown only has the pre-POST attempt, not the provider ID.
       const created = await post("calls", { sdp: offer.sdp, dcid: 4, desktopAttemptId });
+      if (mode === "busy cancellation" || mode.startsWith("unconfirmed")) {
+        expect(created.status).toBe(400);
+        const cancelled = crypto.randomUUID();
+        if (mode === "busy cancellation") {
+          expect((await end({ desktopAttemptId: cancelled })).ok).toBe(false);
+          expect(retried).toBe(0);
+        }
+        expect((await end()).ok).toBe(true);
+        expect(retried).toBe(1);
+        if (mode === "busy cancellation") {
+          await post("calls", { sdp: offer.sdp, dcid: 4, desktopAttemptId: cancelled });
+          expect(creates).toBe(1);
+        }
+        expect((await post("connections", offer)).status).toBe(201);
+        return;
+      }
       expect(created.ok).toBe(true);
       await created.body?.cancel();
       expect((await end({ desktopAttemptId: crypto.randomUUID() })).ok).toBe(false);

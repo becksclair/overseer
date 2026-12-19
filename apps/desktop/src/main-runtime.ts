@@ -2742,7 +2742,6 @@ ipcMain.handle("openai-create-call", async (event, sdp, dcid, options) => {
     return {
       available: false,
       reason: `call creation HTTP ${response.status}`,
-      status: response.status,
     };
   let payload;
   try {
