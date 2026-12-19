@@ -295,10 +295,11 @@ final class VoicePeer: CAPPlugin, CAPBridgedPlugin, RTCPeerConnectionDelegate,
           if peer === self.peer && error == nil {
             self.applyRemoteOutputGain()
             if let currentId = self.id, let transceiver = self.videoTransceiver, self.videoSender != nil {
+              var direction = RTCRtpTransceiverDirection.inactive
               let videoAccepted =
                 !transceiver.isStopped
-                && (transceiver.currentDirection == .sendOnly
-                  || transceiver.currentDirection == .sendRecv)
+                && transceiver.currentDirection(&direction)
+                && (direction == .sendOnly || direction == .sendRecv)
               if videoAccepted {
                 let shouldAttach = VoicePeerVideoBridge.shared.markPeerReady(peerId: currentId)
                 self.applyVideoTrackAttachment(shouldAttach)
