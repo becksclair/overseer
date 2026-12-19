@@ -146,6 +146,7 @@ export function resolvePartnerVoice(voice: string | undefined, locale: VoiceLoca
 
 type TimelineEntry = { label: string; text: string; kind: string };
 type Snapshot = {
+  waitingForAnalysisPeer: boolean;
   lastResponseAt: number;
   farewellEnded: boolean;
   activity: string;
@@ -1280,6 +1281,7 @@ export async function attach(debugPort: number) {
 
 const FAREWELL_ENDED = `!!window.overseerSyntheticMic?.trace.some(event => event.type === "overseer.farewell.ended" || event.type === "overseer.phone_call.ended" || event.type === "overseer.voice_call.ended")`;
 const SNAPSHOT = `({
+  waitingForAnalysisPeer: window.__waitingForAnalysisPeer?.() ?? false,
   lastResponseAt: window.overseerSyntheticMic?.trace.some(event => event.type === "overseer.analysis.audio_gate")
     ? window.overseerSyntheticMic.trace.findLast(event =>
         event.type === "session.output_transcript.delta" || event.type === "session.started")?.at ?? 0
@@ -2449,6 +2451,7 @@ export async function placeCall(
         // response or a silent swap is also evidence that the synthetic input was consumed.
         const idle =
           now.activity === "listening" &&
+          !now.waitingForAnalysisPeer &&
           !now.working &&
           (now.entries.length >= minimumEntries || now.lastResponseAt >= since);
         quietSince = idle ? (quietSince ?? Date.now()) : undefined;
@@ -2468,8 +2471,17 @@ export async function placeCall(
     if (selected.analysisEvidence) {
       await page.evaluate(`(() => {
         window.__analysisEvidence = [];
+        let exits = 0;
+        let swapAt = 0;
+        // The second exit starts private recall. Don't speak over it or the clean return.
+        window.__waitingForAnalysisPeer = () => exits === 2 || (swapAt > 0 &&
+          !window.overseerSyntheticMic?.trace.some(e => e.type === "session.started" && e.at >= swapAt));
         window.overseer.control.onMessage(raw => {
           const message = JSON.parse(raw);
+          if (message.type === "event" && !message.replay && message.event.type === "VoiceAnalysisModeChanged" && message.event.payload.swap) {
+            exits = message.event.payload.swap === "enter" ? 0 : exits + 1;
+            swapAt = Date.now();
+          }
           if (message.type !== 'analysis-mode.companion') return;
           window.__analysisEvidence.push({
             active: message.active,
