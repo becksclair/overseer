@@ -140,14 +140,15 @@ export function buildOwnerIdentityHint(input: OwnerIdentityInput): OwnerIdentity
     input.ownerFaceIndex < faceCount
       ? Math.trunc(input.ownerFaceIndex)
       : undefined;
-  const ownerBox = isValidFaceBox(input.ownerBox)
-    ? {
-        xMin: clamp01(Math.min(input.ownerBox.xMin, input.ownerBox.xMax)),
-        yMin: clamp01(Math.min(input.ownerBox.yMin, input.ownerBox.yMax)),
-        xMax: clamp01(Math.max(input.ownerBox.xMin, input.ownerBox.xMax)),
-        yMax: clamp01(Math.max(input.ownerBox.yMin, input.ownerBox.yMax)),
-      }
-    : undefined;
+  const ownerBox =
+    ownerFaceIndex !== undefined && isValidFaceBox(input.ownerBox)
+      ? {
+          xMin: clamp01(Math.min(input.ownerBox.xMin, input.ownerBox.xMax)),
+          yMin: clamp01(Math.min(input.ownerBox.yMin, input.ownerBox.yMax)),
+          xMax: clamp01(Math.max(input.ownerBox.xMin, input.ownerBox.xMax)),
+          yMax: clamp01(Math.max(input.ownerBox.yMin, input.ownerBox.yMax)),
+        }
+      : undefined;
   const label =
     ownerFaceIndex !== undefined && ownerBox !== undefined
       ? ownerFaceLabelFromBox(ownerBox)

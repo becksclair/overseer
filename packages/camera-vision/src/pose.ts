@@ -157,12 +157,33 @@ export const Vec3Schema = z.object({
   z: finite,
 });
 
-export const QuatSchema = z.object({
-  x: finite,
-  y: finite,
-  z: finite,
-  w: finite,
-});
+function normalizeZero(value: number): number {
+  return Object.is(value, -0) ? 0 : value;
+}
+
+export const QuatSchema = z
+  .object({
+    x: finite,
+    y: finite,
+    z: finite,
+    w: finite,
+  })
+  .refine(
+    (q) => {
+      const norm = Math.hypot(q.x, q.y, q.z, q.w);
+      return Number.isFinite(norm) && norm > 1e-6;
+    },
+    { message: "Quaternion must have non-zero norm" },
+  )
+  .transform((q) => {
+    const norm = Math.hypot(q.x, q.y, q.z, q.w);
+    return {
+      x: normalizeZero(q.x / norm),
+      y: normalizeZero(q.y / norm),
+      z: normalizeZero(q.z / norm),
+      w: normalizeZero(q.w / norm),
+    };
+  });
 
 export const EulerRotationSchema = z.object({
   headingDeg: finite.min(-360).max(720),
@@ -188,13 +209,7 @@ export const FrameRelativePositionSchema = z.object({
 });
 
 function sanitizeBoundedText(value: string): string {
-  let cleaned = "";
-  for (const char of value) {
-    const code = char.codePointAt(0) ?? 0;
-    const isControl = code <= 0x1f || code === 0x7f;
-    cleaned += isControl ? " " : char;
-  }
-  return cleaned.replace(/\s+/gu, " ").trim();
+  return value.replace(/[\p{Cc}\p{Cf}\s]+/gu, " ").trim();
 }
 
 const boundedId = z
@@ -243,12 +258,16 @@ export const SpatialAnchorSchema = z.object({
   updatedAtMs: finite.min(0).optional(),
 });
 
-export const FrameDepthSummarySchema = z.object({
-  available: z.boolean(),
-  nearM: finite.min(0).max(10_000).optional(),
-  farM: finite.min(0).max(10_000).optional(),
-  confidence: finite.min(0).max(1).optional(),
-});
+export const FrameDepthSummarySchema = z
+  .object({
+    available: z.boolean(),
+    nearM: finite.min(0).max(10_000).optional(),
+    farM: finite.min(0).max(10_000).optional(),
+    confidence: finite.min(0).max(1).optional(),
+  })
+  .refine((d) => d.nearM === undefined || d.farM === undefined || d.nearM <= d.farM, {
+    message: "Depth nearM must be less than or equal to farM",
+  });
 
 export const FramePoseSchema = z.object({
   facing: z.enum(["user", "environment"]).optional(),

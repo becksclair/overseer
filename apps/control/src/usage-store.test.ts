@@ -775,21 +775,128 @@ test("migrates pre-video_active_seconds voice_call_usage tables without losing r
       cost_usd: 0.05,
     });
 
-    // Existing legacy row upgrades cleanly and accepts video seconds while keeping its model pricing.
+    // Existing legacy row preserves its gpt-live-1.1 model & $0 video surcharge when model is omitted.
+    const preserved = store.upsertVoiceUsage({
+      voiceSessionId: "legacy-session",
+      providerSessionId: "legacy-engine",
+      activeSeconds: 60,
+      videoActiveSeconds: 30,
+      updatedAt: "2026-12-01T10:01:30.000Z",
+    });
+    expect(preserved.model).toBe("gpt-live-1.1");
+    expect(preserved.videoActiveSeconds).toBe(30);
+    expect(preserved.activeSeconds).toBe(60);
+    expect(preserved.costUsd).toBe(0.05);
+
+    // Explicitly upgrading a row to gpt-live-1.2 prices its active video surcharge.
     const updated = store.upsertVoiceUsage({
       voiceSessionId: "legacy-session",
       providerSessionId: "legacy-engine",
       model: "gpt-live-1.2",
       activeSeconds: 60,
       videoActiveSeconds: 30,
-      updatedAt: "2026-12-01T10:01:30.000Z",
+      updatedAt: "2026-12-01T10:01:45.000Z",
     });
+    expect(updated.model).toBe("gpt-live-1.2");
     expect(updated.videoActiveSeconds).toBe(30);
     expect(updated.activeSeconds).toBe(60);
     expect(updated.costUsd).toBe(0.06);
     expect(store.callRollup("legacy-session").voice.videoActiveSeconds).toBe(30);
+
+    // Calling recordVoiceVideoSeconds before upsertVoiceUsage works and clamps non-finite values.
+    const preVideo = store.recordVoiceVideoSeconds({
+      voiceSessionId: "pre-video-session",
+      providerSessionId: "pre-video-engine",
+      videoActiveSeconds: 30,
+      updatedAt: "2026-12-01T10:02:00.000Z",
+    });
+    expect(preVideo.model).toBe("gpt-live-1.2");
+    expect(preVideo.videoActiveSeconds).toBe(30);
+    expect(preVideo.costUsd).toBe(0.01);
+
+    const afterUpsert = store.upsertVoiceUsage({
+      voiceSessionId: "pre-video-session",
+      providerSessionId: "pre-video-engine",
+      activeSeconds: 60,
+      updatedAt: "2026-12-01T10:03:00.000Z",
+    });
+    expect(afterUpsert.videoActiveSeconds).toBe(30);
+    expect(afterUpsert.costUsd).toBe(0.06);
+
+    const clamped = store.recordVoiceVideoSeconds({
+      voiceSessionId: "pre-video-session",
+      providerSessionId: "pre-video-engine",
+      videoActiveSeconds: Number.NaN,
+      updatedAt: "2026-12-01T10:03:05.000Z",
+    });
+    expect(clamped.videoActiveSeconds).toBe(30);
+    expect(
+      priceVoiceUsage({
+        provider: "openai",
+        model: "gpt-live-1.2",
+        activeSeconds: Number.POSITIVE_INFINITY,
+        pausedSeconds: Number.NEGATIVE_INFINITY,
+        videoActiveSeconds: Number.NaN,
+      }).costUsd,
+    ).toBe(0);
   } finally {
     database.close();
+  }
+});
+
+test("Ledger migrates existing v63 DB lacking video_active_seconds to v64", () => {
+  const path = `/tmp/overseer-v63-upgrade-${crypto.randomUUID()}.sqlite`;
+  try {
+    const seeded = new Ledger(path);
+    seeded.database.exec(`
+      DROP TABLE voice_call_usage;
+      CREATE TABLE voice_call_usage (
+        voice_session_id TEXT NOT NULL,
+        provider_session_id TEXT NOT NULL,
+        provider TEXT NOT NULL DEFAULT 'openai',
+        model TEXT NOT NULL DEFAULT 'gpt-live-1.1',
+        pricing_version TEXT NOT NULL,
+        seconds REAL NOT NULL DEFAULT 0 CHECK (seconds >= 0),
+        active_seconds REAL NOT NULL DEFAULT 0 CHECK (active_seconds >= 0),
+        paused_seconds REAL NOT NULL DEFAULT 0 CHECK (paused_seconds >= 0),
+        cost_usd REAL NOT NULL DEFAULT 0 CHECK (cost_usd >= 0),
+        first_seen_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (voice_session_id, provider_session_id)
+      ) STRICT;
+      INSERT INTO voice_call_usage (
+        voice_session_id, provider_session_id, provider, model, pricing_version, seconds,
+        active_seconds, paused_seconds, cost_usd, first_seen_at, updated_at
+      ) VALUES (
+        'v63-session', 'v63-engine', 'openai', 'gpt-live-1.1', '2026-12-v2', 60,
+        60, 0, 0.05, '2026-12-18T10:00:00.000Z', '2026-12-18T10:01:00.000Z'
+      );
+      PRAGMA user_version = 63;
+    `);
+    seeded.close();
+
+    const upgraded = new Ledger(path);
+    try {
+      const version = upgraded.database
+        .query<{ user_version: number }, []>("PRAGMA user_version")
+        .get()?.user_version;
+      expect(version).toBe(SCHEMA_VERSION);
+      const record = upgraded.usage.recordVoiceVideoSeconds({
+        voiceSessionId: "v63-session",
+        providerSessionId: "v63-engine",
+        videoActiveSeconds: 30,
+        updatedAt: "2026-12-18T10:01:30.000Z",
+      });
+      expect(record.model).toBe("gpt-live-1.1");
+      expect(record.videoActiveSeconds).toBe(30);
+      expect(record.costUsd).toBe(0.05);
+    } finally {
+      upgraded.close();
+    }
+  } finally {
+    Bun.file(path)
+      .delete()
+      .catch(() => {});
   }
 });
 

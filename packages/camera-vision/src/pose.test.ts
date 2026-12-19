@@ -290,6 +290,41 @@ describe("parseFramePose", () => {
       }).ok,
     ).toBe(false);
     expect(parseFramePose({ depth: { available: true, nearM: -1 } }).ok).toBe(false);
+    expect(parseFramePose({ depth: { available: true, nearM: 10, farM: 2 } }).ok).toBe(false);
+    expect(
+      parseFramePose({
+        world: {
+          frame: "world",
+          positionM: { x: 0, y: 0, z: 0 },
+          rotation: { x: 0, y: 0, z: 0, w: 0 },
+          tracking: "normal",
+          source: "arkit-world",
+        },
+      }).ok,
+    ).toBe(false);
+
+    const normalizedQuat = parseFramePose({
+      world: {
+        frame: "world",
+        positionM: { x: 0, y: 0, z: 0 },
+        rotation: { x: 0, y: 3, z: 0, w: 4 },
+        tracking: "normal",
+        source: "arkit-world",
+      },
+      anchors: [
+        {
+          id: "a\u00851",
+          label: "desk\u202e\u009f lamp",
+          positionM: { x: 0, y: 0, z: 0 },
+          tracking: "normal",
+        },
+      ],
+    });
+    expect(normalizedQuat.ok).toBe(true);
+    if (normalizedQuat.ok) {
+      expect(normalizedQuat.pose.world?.rotation).toEqual({ x: 0, y: 0.6, z: 0, w: 0.8 });
+      expect(normalizedQuat.pose.anchors?.[0]).toMatchObject({ id: "a 1", label: "desk lamp" });
+    }
 
     const tooManyPlanes = Array.from({ length: MAX_SPATIAL_PLANES + 1 }, (_, index) => ({
       id: `p${index}`,

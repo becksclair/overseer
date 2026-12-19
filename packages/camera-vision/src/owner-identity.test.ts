@@ -103,7 +103,17 @@ describe("buildOwnerIdentityHint", () => {
       atMs: 70,
     });
     expect(outOfRangeIndex?.ownerFaceIndex).toBeUndefined();
+    expect(outOfRangeIndex?.ownerBox).toBeUndefined();
     expect(outOfRangeIndex?.label).toBeUndefined();
+
+    const missingIndexWithBox = buildOwnerIdentityHint({
+      faceCount: 2,
+      ownerBox: LEFT_BOX,
+      atMs: 75,
+    });
+    expect(missingIndexWithBox?.ownerFaceIndex).toBeUndefined();
+    expect(missingIndexWithBox?.ownerBox).toBeUndefined();
+    expect(missingIndexWithBox?.label).toBeUndefined();
   });
 
   test("normalizes out-of-bounds boxes before emitting them", () => {
