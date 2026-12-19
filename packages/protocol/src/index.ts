@@ -117,13 +117,46 @@ export function formatOpenAiLiveVoice(voice: string): string | { id: string } {
   return voice.startsWith("voice_") ? { id: voice } : voice;
 }
 
+export const MAX_PERSONA_VOICE_OUTPUT_GAIN_DB = 12;
+
 export const personaVoiceOptionSchema = z
   .object({
     id: z.string().regex(/^[a-z][a-z0-9_-]{0,63}$/),
     label: z.string().min(1).max(128),
+    outputGainDb: z
+      .number()
+      .finite()
+      .min(-MAX_PERSONA_VOICE_OUTPUT_GAIN_DB)
+      .max(MAX_PERSONA_VOICE_OUTPUT_GAIN_DB)
+      .optional(),
   })
   .strict();
 export type PersonaVoiceOption = z.infer<typeof personaVoiceOptionSchema>;
+
+/** Resolves the configured playback gain in dB for a voice option (defaults to 0 dB). */
+export function resolveVoiceOptionOutputGainDb(
+  voices: readonly PersonaVoiceOption[] | undefined,
+  voiceId?: string,
+): number {
+  if (!voices || voices.length === 0) return 0;
+  const matched = voiceId ? voices.find((option) => option.id === voiceId) : voices[0];
+  const gainDb = (matched ?? voices[0])?.outputGainDb;
+  if (typeof gainDb !== "number" || !Number.isFinite(gainDb)) return 0;
+  return Math.max(
+    -MAX_PERSONA_VOICE_OUTPUT_GAIN_DB,
+    Math.min(MAX_PERSONA_VOICE_OUTPUT_GAIN_DB, gainDb),
+  );
+}
+
+/** Converts a finite dB gain into a linear amplitude multiplier (1.0 for 0 dB). */
+export function dbToLinearGain(db: number): number {
+  if (!Number.isFinite(db) || db === 0) return 1;
+  const clamped = Math.max(
+    -MAX_PERSONA_VOICE_OUTPUT_GAIN_DB,
+    Math.min(MAX_PERSONA_VOICE_OUTPUT_GAIN_DB, db),
+  );
+  return 10 ** (clamped / 20);
+}
 
 export const personaAudienceSchema = z.enum(["private", "public"]);
 export type PersonaAudience = z.infer<typeof personaAudienceSchema>;

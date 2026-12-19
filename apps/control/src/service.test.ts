@@ -468,26 +468,34 @@ describe("control service", () => {
         expect.objectContaining({ id: "base", revision: 5 }),
         expect.objectContaining({
           id: "kate-public",
-          revision: 2,
+          revision: 3,
           language: "en",
           audience: "public",
         }),
         expect.objectContaining({
           id: "marta",
-          revision: 2,
+          revision: 3,
           language: "es-ES",
           voices: [
-            { id: "voice_6b2495e7072081918a470e776700814c", label: "Madrid Viva" },
+            {
+              id: "voice_6b2495e7072081918a470e776700814c",
+              label: "Madrid Viva",
+              outputGainDb: 5.5,
+            },
             { id: "voice_6b249545b0e881918315b31f2c7ba90b", label: "Norte Clara" },
           ],
         }),
         expect.objectContaining({
           id: "marta-public",
-          revision: 2,
+          revision: 3,
           language: "es-ES",
           audience: "public",
           voices: [
-            { id: "voice_6b2495e7072081918a470e776700814c", label: "Madrid Viva" },
+            {
+              id: "voice_6b2495e7072081918a470e776700814c",
+              label: "Madrid Viva",
+              outputGainDb: 5.5,
+            },
             { id: "voice_6b249545b0e881918315b31f2c7ba90b", label: "Norte Clara" },
           ],
         }),

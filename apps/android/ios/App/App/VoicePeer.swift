@@ -17,6 +17,7 @@ final class VoicePeer: CAPPlugin, CAPBridgedPlugin, RTCPeerConnectionDelegate,
   private var peer: RTCPeerConnection?
   private var channel: RTCDataChannel?
   private var microphone: RTCAudioTrack?
+  private var outputGain: Double = 1.0
   private var id: String?
   private var pending: CAPPluginCall?
   private let constraints = RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil)
@@ -43,6 +44,11 @@ final class VoicePeer: CAPPlugin, CAPBridgedPlugin, RTCPeerConnectionDelegate,
       peer = connection
       id = next
       pending = call
+      if let rawGain = call.getDouble("outputGain"), rawGain.isFinite {
+        outputGain = min(4.0, max(0.25, rawGain))
+      } else {
+        outputGain = 1.0
+      }
       let track = factory.audioTrack(withTrackId: "microphone")
       microphone = track
       track.isEnabled = call.getBool("inputEnabled") ?? true
@@ -103,6 +109,7 @@ final class VoicePeer: CAPPlugin, CAPBridgedPlugin, RTCPeerConnectionDelegate,
       peer.setRemoteDescription(RTCSessionDescription(type: .answer, sdp: sdp)) { error in
         DispatchQueue.main.async {
           if peer === self.peer && error == nil {
+            self.applyRemoteOutputGain()
             call.resolve()
           } else {
             call.reject("Could not connect voice")
@@ -162,10 +169,20 @@ final class VoicePeer: CAPPlugin, CAPBridgedPlugin, RTCPeerConnectionDelegate,
     }
   }
 
+  private func applyRemoteOutputGain() {
+    guard let peer, outputGain != 1.0 else { return }
+    for receiver in peer.receivers {
+      if let audioTrack = receiver.track as? RTCAudioTrack {
+        audioTrack.source.volume = outputGain
+      }
+    }
+  }
+
   private func shutdown() {
     pending?.reject("Could not prepare microphone and WebRTC")
     pending = nil
     id = nil
+    outputGain = 1.0
     microphone?.isEnabled = false
     microphone = nil
     channel?.delegate = nil
@@ -207,7 +224,19 @@ final class VoicePeer: CAPPlugin, CAPBridgedPlugin, RTCPeerConnectionDelegate,
   }
 
   func peerConnection(_ connection: RTCPeerConnection, didChange state: RTCSignalingState) {}
-  func peerConnection(_ connection: RTCPeerConnection, didAdd stream: RTCMediaStream) {}
+  func peerConnection(_ connection: RTCPeerConnection, didAdd stream: RTCMediaStream) {
+    DispatchQueue.main.async {
+      if self.peer === connection { self.applyRemoteOutputGain() }
+    }
+  }
+  func peerConnection(
+    _ connection: RTCPeerConnection, didAdd rtpReceiver: RTCRtpReceiver,
+    streams mediaStreams: [RTCMediaStream]
+  ) {
+    DispatchQueue.main.async {
+      if self.peer === connection { self.applyRemoteOutputGain() }
+    }
+  }
   func peerConnection(_ connection: RTCPeerConnection, didRemove stream: RTCMediaStream) {}
   func peerConnectionShouldNegotiate(_ connection: RTCPeerConnection) {}
   func peerConnection(_ connection: RTCPeerConnection, didGenerate candidate: RTCIceCandidate) {}

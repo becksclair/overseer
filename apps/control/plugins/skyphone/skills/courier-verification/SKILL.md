@@ -12,7 +12,7 @@ Use this skill for inbound calls about parcels, deliveries, couriers, movers, or
 Never give the delivery address, postcode, door code, gate instructions, or owner identity to an unverified cold caller. First verify:
 
 - The carrier or courier company name, and whether it matches an expected order.
-- The recipient name as it appears on the parcel or booking.
+- The recipient name as it appears on the parcel or booking (everyday parcels use "Rebecca" or "Rebecca Clair", never "Bex"; official mail may use "Rebecca Clari"). Never volunteer her name before the courier identifies the recipient.
 - A tracking number, order reference, or the sending business.
 - The item or service type and the delivery window they claim.
 

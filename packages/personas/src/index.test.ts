@@ -18,6 +18,7 @@ import {
   personaContracts,
   personaLanguage,
   resolvePersonaVoice,
+  resolvePersonaVoiceOutputGainDb,
 } from "./index.ts";
 import { legacyBaseV1Snapshot } from "./migration.ts";
 
@@ -58,9 +59,9 @@ describe("persona packages", () => {
         .toSorted((a, b) => a.id.localeCompare(b.id)),
     ).toEqual([
       { id: "base", revision: 5 },
-      { id: "kate-public", revision: 2, audience: "public" },
-      { id: "marta", revision: 2 },
-      { id: "marta-public", revision: 2, audience: "public" },
+      { id: "kate-public", revision: 3, audience: "public" },
+      { id: "marta", revision: 3 },
+      { id: "marta-public", revision: 3, audience: "public" },
       { id: "sky", revision: 11 },
     ]);
     const base = registry.get("base");
@@ -90,6 +91,12 @@ describe("persona packages", () => {
     expect(resolvePersonaVoice(martaPublic, "openai")).toBe(
       "voice_6b2495e7072081918a470e776700814c",
     );
+    expect(resolvePersonaVoiceOutputGainDb(marta, "openai")).toBe(5.5);
+    expect(resolvePersonaVoiceOutputGainDb(martaPublic, "openai")).toBe(5.5);
+    expect(
+      resolvePersonaVoiceOutputGainDb(marta, "openai", "voice_6b249545b0e881918315b31f2c7ba90b"),
+    ).toBe(0);
+    expect(resolvePersonaVoiceOutputGainDb(katePublic, "openai")).toBe(0);
     expect(
       resolvePersonaVoice(martaPublic, "openai", "voice_6b249545b0e881918315b31f2c7ba90b"),
     ).toBe("voice_6b249545b0e881918315b31f2c7ba90b");
@@ -408,6 +415,15 @@ describe("persona packages", () => {
         }),
       ),
     ).toThrow("Default openai voice marin must be listed first in voiceOptions");
+    expect(() =>
+      loadPersonaPackage(
+        fixture({
+          voiceOptions: {
+            openai: [{ id: "marin", label: "Marin", outputGainDb: 20 }],
+          },
+        }),
+      ),
+    ).toThrow("Invalid openai voice option outputGainDb");
   });
 
   test("rejects oversized, invalid UTF-8, NUL, and duplicate packages", () => {

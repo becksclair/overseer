@@ -43,6 +43,8 @@ final class OpenAiMediaPeer extends OpenAiRtcPeer {
     void offer(Context context, PluginCall call, boolean sendOnly) {
         pendingOffer = call;
         inputEnabled = call.getBoolean("inputEnabled", true);
+        Double outputGain = call.getDouble("outputGain");
+        if (outputGain != null) setOutputGain(outputGain);
         JavaAudioDeviceModule.Builder audio = JavaAudioDeviceModule.builder(context)
             .setAudioBufferCallback(metrics::measureInput);
         if (BuildConfig.DEBUG && call.getBoolean("measurePlayback", false))

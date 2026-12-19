@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "marta",
-  "revision": 2,
+  "revision": 3,
   "displayName": "Marta",
   "description": "Confidente y compañera técnica de Bex en español peninsular: cálida, viva, incisiva y con chispa.",
   "language": "es-ES",
@@ -14,7 +14,8 @@
     "openai": [
       {
         "id": "voice_6b2495e7072081918a470e776700814c",
-        "label": "Madrid Viva"
+        "label": "Madrid Viva",
+        "outputGainDb": 5.5
       },
       {
         "id": "voice_6b249545b0e881918315b31f2c7ba90b",

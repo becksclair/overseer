@@ -1044,6 +1044,10 @@ async function startDaemon(
       (voice?.hasDesktopSnapshotCapability(voiceSessionId) ?? false),
     isPhoneAuthLocked: (voiceSessionId) =>
       voice?.sessionAuthState(voiceSessionId) === "owner_locked",
+    isPhoneAuthLockedOut: (voiceSessionId) =>
+      voice?.phoneTrustGate(voiceSessionId)?.snapshot().lockedOut === true,
+    isExternalPhoneSession: (voiceSessionId) =>
+      voice?.sessionTrustTier(voiceSessionId) === "external_phone",
     cameraOn: (voiceSessionId) => camera?.isOn(voiceSessionId) ?? false,
     onCameraGlance: async ({ voiceSessionId, question }) =>
       camera?.glance(voiceSessionId, question),

@@ -26,6 +26,13 @@
  *   --partner-voice <v>    the partner's gpt-live voice (default willow, or Dani for es-ES)
  *   --partner-name <name>  the partner's name in the scene (default: none given)
  *   --partner-lang <locale> partner framing language: en or es-ES (default: the persona's)
+ *   --partner-audio-profile <profile> phone/ambient audio impairment for the partner's voice:
+ *                          clean (default), restaurant, workshop, street, callcenter, kitchen,
+ *                          commute
+ *   --partner-noise-level <0..1> override the profile's ambient noise floor
+ *   --partner-glitch-rate <0..1> override the profile's cellular dropout/glitch rate
+ *   --partner-audio-seed <n> deterministic non-negative uint32 seed for noise and glitches
+ *                          (default 1337)
  *   --persona <id>         persona to select on the disposable daemon before calling (e.g. marta)
  *   --persona-voice <voice> optional OpenAI voice override for the selected persona
  *   --voice <name|id>      voice for the user's lines: a `say -v` name; a voice identifier for
@@ -41,7 +48,7 @@
  *   --no-record            do not record the call (by default OpenAI stores the call for 30
  *                          days and its audio is saved next to the report as recording.m4a)
  *   --session-channel <c>  optional session channel: standard (default) or phone_call
- *   --caller-number <e164> optional E.164 caller ID hint for phone_call evals (e.g. +34669910242)
+ *   --caller-number <e164> optional E.164 caller ID hint for phone_call evals (e.g. +34600000101)
  *   --call-direction <dir> optional phone_call direction: inbound (default) or outbound
  *   --owner-passphrase <s> optional spoken passphrase seeded into the disposable daemon's encrypted
  *                          PhoneLinePassphraseStore (never logged to daemon.log, report.json, or stdout)
@@ -60,6 +67,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
   SUPPORTED_VOICE_LOCALES,
+  dbToLinearGain,
   defineLocaleCatalog,
   e164PhoneNumberSchema,
   formatOpenAiLiveVoice,
@@ -67,6 +75,8 @@ import {
   phoneCallDirectionSchema,
   phoneLinePassphraseInputSchema,
   resolveVoiceLocale,
+  resolveVoiceOptionOutputGainDb,
+  type PersonaVoiceOption,
   type PhoneCallDirection,
   type PhoneLineSettings,
   type VoiceLocale,
@@ -94,6 +104,69 @@ type Snapshot = {
   errors: string[];
 };
 
+export const PARTNER_AUDIO_PROFILES = [
+  "clean",
+  "restaurant",
+  "workshop",
+  "street",
+  "callcenter",
+  "kitchen",
+  "commute",
+] as const;
+export type PartnerAudioProfile = (typeof PARTNER_AUDIO_PROFILES)[number];
+
+export type PartnerAudioConfig = {
+  profile: PartnerAudioProfile;
+  /** Ambient noise floor, 0..1 (profile default when omitted). */
+  noiseLevel: number;
+  /** Cellular dropout/glitch rate, 0..1 (profile default when omitted). */
+  glitchRate: number;
+  /** Deterministic uint32 seed for noise synthesis and glitch timing. */
+  seed: number;
+};
+
+const DEFAULT_PARTNER_AUDIO_SEED = 1337;
+
+const PARTNER_AUDIO_DEFAULTS: Readonly<
+  Record<PartnerAudioProfile, { noiseLevel: number; glitchRate: number }>
+> = {
+  clean: { noiseLevel: 0, glitchRate: 0 },
+  restaurant: { noiseLevel: 0.8, glitchRate: 0.45 },
+  workshop: { noiseLevel: 0.72, glitchRate: 0.58 },
+  street: { noiseLevel: 0.85, glitchRate: 0.55 },
+  callcenter: { noiseLevel: 0.75, glitchRate: 0.65 },
+  kitchen: { noiseLevel: 0.88, glitchRate: 0.45 },
+  commute: { noiseLevel: 0.82, glitchRate: 0.65 },
+};
+
+export function resolvePartnerAudioConfig(input?: {
+  profile?: PartnerAudioProfile;
+  noiseLevel?: number;
+  glitchRate?: number;
+  seed?: number;
+}): PartnerAudioConfig {
+  const profile = input?.profile ?? "clean";
+  if (!(PARTNER_AUDIO_PROFILES as readonly string[]).includes(profile)) {
+    throw new Error(
+      `Unsupported partner audio profile "${profile}". Expected one of: ${PARTNER_AUDIO_PROFILES.join(", ")}`,
+    );
+  }
+  const defaults = PARTNER_AUDIO_DEFAULTS[profile];
+  const noiseLevel = input?.noiseLevel ?? defaults.noiseLevel;
+  const glitchRate = input?.glitchRate ?? defaults.glitchRate;
+  const seed = input?.seed ?? DEFAULT_PARTNER_AUDIO_SEED;
+  if (!Number.isFinite(noiseLevel) || noiseLevel < 0 || noiseLevel > 1) {
+    throw new Error("Partner noise level must be a number between 0 and 1");
+  }
+  if (!Number.isFinite(glitchRate) || glitchRate < 0 || glitchRate > 1) {
+    throw new Error("Partner glitch rate must be a number between 0 and 1");
+  }
+  if (!Number.isFinite(seed) || !Number.isInteger(seed) || seed < 0) {
+    throw new Error("Partner audio seed must be a non-negative integer");
+  }
+  return { profile, noiseLevel, glitchRate, seed };
+}
+
 export type VoiceSelftestOptions = {
   says: string[];
   voice: string | undefined;
@@ -110,6 +183,7 @@ export type VoiceSelftestOptions = {
         voice: string | undefined;
         name: string | undefined;
         seconds: number;
+        audio: PartnerAudioConfig;
       }
     | undefined;
   seedPluginsFrom: string | undefined;
@@ -171,7 +245,7 @@ export function parseVoiceSelftestOptions(argv: string[]): VoiceSelftestOptions 
     const parsed = e164PhoneNumberSchema.safeParse(rawCaller);
     if (!parsed.success) {
       throw new Error(
-        `Invalid --caller-number "${rawCaller}". Expected strict E.164 (e.g. +34669910242)`,
+        `Invalid --caller-number "${rawCaller}". Expected strict E.164 (e.g. +34600000101)`,
       );
     }
     callerNumber = parsed.data;
@@ -199,6 +273,40 @@ export function parseVoiceSelftestOptions(argv: string[]): VoiceSelftestOptions 
   const outboundBrief = values.get("--outbound-brief")?.trim() || undefined;
   const fixtureVault = values.get("--fixture-vault")?.trim() || undefined;
   const fixturePhoneTools = values.get("--fixture-phone-tools")?.trim() || undefined;
+  const rawAudioProfile = values.get("--partner-audio-profile") ?? "clean";
+  if (!(PARTNER_AUDIO_PROFILES as readonly string[]).includes(rawAudioProfile)) {
+    throw new Error(
+      `Unsupported --partner-audio-profile "${rawAudioProfile}". Expected one of: ${PARTNER_AUDIO_PROFILES.join(", ")}`,
+    );
+  }
+  const unitInterval = (name: string): number | undefined => {
+    const raw = values.get(name);
+    if (raw === undefined) return undefined;
+    const value = Number(raw);
+    if (raw.trim() === "" || !Number.isFinite(value) || value < 0 || value > 1) {
+      throw new Error(`${name} needs a number between 0 and 1`);
+    }
+    return value;
+  };
+  const rawAudioSeed = values.get("--partner-audio-seed");
+  let audioSeed: number | undefined;
+  if (rawAudioSeed !== undefined) {
+    audioSeed = Number(rawAudioSeed);
+    if (
+      rawAudioSeed.trim() === "" ||
+      !Number.isFinite(audioSeed) ||
+      !Number.isInteger(audioSeed) ||
+      audioSeed < 0
+    ) {
+      throw new Error("--partner-audio-seed needs a non-negative integer");
+    }
+  }
+  const audio = resolvePartnerAudioConfig({
+    profile: rawAudioProfile as PartnerAudioProfile,
+    noiseLevel: unitInterval("--partner-noise-level"),
+    glitchRate: unitInterval("--partner-glitch-rate"),
+    seed: audioSeed,
+  });
   return {
     says,
     voice: values.get("--voice"),
@@ -224,6 +332,7 @@ export function parseVoiceSelftestOptions(argv: string[]): VoiceSelftestOptions 
           voice: values.get("--partner-voice"),
           name: values.get("--partner-name"),
           seconds: numeric("--partner-s", 180),
+          audio,
         }
       : undefined,
     seedPluginsFrom: values.get("--seed-plugins-from"),
@@ -677,8 +786,20 @@ export function concatStereoWavs(segments: readonly Uint8Array[], gapMs = 240): 
   return out;
 }
 
-/** Mix a stereo 16-bit WAV down to one channel, so both voices play in both ears. */
-export function mixToMono(wav: Uint8Array): Uint8Array {
+function softLimitInt16(sample: number): number {
+  const normalized = sample / 32_768;
+  const limited =
+    Math.abs(normalized) <= 0.85
+      ? normalized
+      : Math.sign(normalized) * (0.85 + 0.15 * Math.tanh((Math.abs(normalized) - 0.85) / 0.15));
+  return Math.max(-32_768, Math.min(32_767, Math.round(limited * 32_768)));
+}
+
+/**
+ * Mix a stereo 16-bit WAV down to one channel, so both voices play in both ears. Optional
+ * `rightGainDb` boosts or trims the assistant channel (channel 1) with gentle soft limiting.
+ */
+export function mixToMono(wav: Uint8Array, options?: { rightGainDb?: number }): Uint8Array {
   const view = new DataView(wav.buffer, wav.byteOffset, wav.byteLength);
   let offset = 12;
   while (String.fromCharCode(...wav.subarray(offset, offset + 4)) !== "data")
@@ -700,9 +821,16 @@ export function mixToMono(wav: Uint8Array): Uint8Array {
   out.setUint16(34, 16, true);
   mono.set(new TextEncoder().encode("data"), 36);
   out.setUint32(40, frames * 2, true);
+  const rightGain = options?.rightGainDb ? dbToLinearGain(options.rightGainDb) : 1;
   for (let frame = 0; frame < frames; frame += 1) {
-    const sum = view.getInt16(data + frame * 4, true) + view.getInt16(data + frame * 4 + 2, true);
-    out.setInt16(44 + frame * 2, Math.max(-32_768, Math.min(32_767, sum)), true);
+    const left = view.getInt16(data + frame * 4, true);
+    const right = view.getInt16(data + frame * 4 + 2, true) * rightGain;
+    const sum = left + right;
+    out.setInt16(
+      44 + frame * 2,
+      rightGain === 1 ? Math.max(-32_768, Math.min(32_767, sum)) : softLimitInt16(sum),
+      true,
+    );
   }
   return mono;
 }
@@ -878,12 +1006,638 @@ const PARTNER_OFFER = `(async () => {
   return peer.localDescription.sdp;
 })()`;
 
+/**
+ * In-page script for the partner WebRTC connection. `"clean"` keeps the direct passthrough;
+ * noisy profiles route the incoming partner voice + loud near-voice-level ambient noise through
+ * an in-page Web Audio telephony chain (electret mic clipping, post-mix AGC pumping, steep
+ * 380–2400 Hz narrowband passband, boxy handset resonance, 6.4–7.4 kHz sample-rate crushing,
+ * μ-law quantization, and seeded cellular dropouts / 20 ms PLC freeze-frame stutters / static
+ * bursts) before joining it into the scripted microphone.
+ */
+export function buildPartnerOfferExpression(audioConfig?: PartnerAudioConfig): string {
+  const config = audioConfig ?? resolvePartnerAudioConfig();
+  if (config.profile === "clean") return PARTNER_OFFER;
+  const embedded = JSON.stringify(config);
+  return `(async () => {
+  const mic = window.overseerSyntheticMic;
+  const audioConfig = ${embedded};
+  window.__partnerAudioCleanup?.();
+  const peer = (window.__partner = new RTCPeerConnection());
+  for (const track of mic.heard.getAudioTracks()) peer.addTrack(track, mic.heard);
+  peer.addEventListener("track", (event) => {
+    window.__partnerAudioCleanup?.();
+    const incomingStream = event.streams[0] ?? new MediaStream([event.track]);
+    const mulberry32 = (seed) => {
+      let state = seed >>> 0;
+      return () => {
+        state = (state + 0x6d2b79f5) >>> 0;
+        let t = state;
+        t = Math.imul(t ^ (t >>> 15), t | 1);
+        t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+    };
+    const ctx = new AudioContext();
+    if (ctx.state === "suspended") void ctx.resume().catch(() => {});
+    // Chrome feeds a remote WebRTC stream into Web Audio only while a media element plays it.
+    const rawEl = new Audio();
+    rawEl.srcObject = incomingStream;
+    rawEl.muted = true;
+    void rawEl.play().catch(() => {});
+    const source = ctx.createMediaStreamSource(incomingStream);
+    const dest = ctx.createMediaStreamDestination();
+    const sr = ctx.sampleRate;
+    const twoPi = Math.PI * 2;
+    const profile = audioConfig.profile;
+    const buildAmbientBuffer = () => {
+      const durationSec = 10;
+      const length = Math.floor(sr * durationSec);
+      const buffer = ctx.createBuffer(2, length, sr);
+      const left = buffer.getChannelData(0);
+      const right = buffer.getChannelData(1);
+      const eventRand = mulberry32((audioConfig.seed ^ 0x51ed2704) >>> 0);
+      const eventRange = (a, b) => a + (b - a) * eventRand();
+      const coef = (cutoff) => 1 - Math.exp(-twoPi * cutoff / sr);
+      for (let ch = 0; ch < 2; ch += 1) {
+        const data = ch === 0 ? left : right;
+        const rnd = mulberry32((audioConfig.seed + (ch + 1) * 0x9e3779b9) >>> 0);
+        const noise = () => rnd() * 2 - 1;
+        let pink0 = 0;
+        let pink1 = 0;
+        let pink2 = 0;
+        const pink = () => {
+          const w = noise();
+          pink0 = 0.99765 * pink0 + w * 0.099046;
+          pink1 = 0.963 * pink1 + w * 0.2965164;
+          pink2 = 0.57 * pink2 + w * 1.0526913;
+          return (pink0 + pink1 + pink2 + w * 0.1848) * 0.22;
+        };
+        const c80 = coef(80);
+        const c220 = coef(220);
+        const c380 = coef(380);
+        const c850 = coef(850);
+        const c1350 = coef(1350);
+        const c2100 = coef(2100);
+        const c2800 = coef(2800);
+        let lp80 = 0;
+        let lp220 = 0;
+        let lp380 = 0;
+        let lp850 = 0;
+        let lp1350 = 0;
+        let lp2100 = 0;
+        let hissState = 0;
+        let brown = 0;
+        let crackleEnv = 0;
+        for (let i = 0; i < length; i += 1) {
+          const t = i / sr;
+          let sample = 0;
+          if (profile === "restaurant") {
+            // Dense overlapping dining-room babble across multiple vocal formants.
+            const p1 = pink();
+            lp2100 += c2100 * (p1 - lp2100);
+            lp380 += c380 * (p1 - lp380);
+            const babbleA = lp2100 - lp380;
+            const envA = Math.max(
+              0.08,
+              0.52 +
+                0.32 * Math.sin(twoPi * 0.85 * t + ch * 0.9) +
+                0.28 * Math.sin(twoPi * 2.15 * t + 1.7 + ch) +
+                0.22 * Math.sin(twoPi * 4.3 * t + ch * 2.1),
+            );
+            const p2 = pink();
+            lp1350 += c1350 * (p2 - lp1350);
+            lp220 += c220 * (p2 - lp220);
+            const babbleB = lp1350 - lp220;
+            const envB = Math.max(
+              0.08,
+              0.48 +
+                0.34 * Math.sin(twoPi * 1.37 * t + 2.3 + ch) +
+                0.26 * Math.sin(twoPi * 3.45 * t + 0.5 + ch * 1.4),
+            );
+            const p3 = pink();
+            lp850 += c850 * (p3 - lp850);
+            const babbleC = lp850 - lp220;
+            const envC = Math.max(
+              0.1,
+              0.45 + 0.36 * Math.sin(twoPi * 1.92 * t + 0.8) + 0.2 * Math.sin(twoPi * 5.1 * t),
+            );
+            sample += babbleA * envA * 1.25 + babbleB * envB * 1.0 + babbleC * envC * 0.7;
+            lp80 += c80 * (pink() - lp80);
+            sample += lp80 * 0.55;
+          } else if (profile === "workshop") {
+            // Harsh 50 Hz fluorescent ballast hum + scratchy old-landline static/crackle + shop murmur.
+            sample +=
+              0.11 * Math.sin(twoPi * 50 * t) +
+              0.08 * Math.sin(twoPi * 100 * t + ch * 0.6) +
+              0.075 * Math.sin(twoPi * 150 * t + ch * 0.2) +
+              0.055 * Math.sin(twoPi * 300 * t + ch * 0.4) +
+              0.045 * Math.sin(twoPi * 450 * t);
+            const p = pink();
+            lp1350 += c1350 * (p - lp1350);
+            lp380 += c380 * (p - lp380);
+            sample += (lp1350 - lp380) * 0.75;
+            if (rnd() < 0.0045) crackleEnv = Math.max(crackleEnv, 0.45 + rnd() * 0.85);
+            crackleEnv *= 0.986;
+            if (crackleEnv > 0.002) sample += noise() * crackleEnv * 1.35;
+          } else if (profile === "street") {
+            // Heavy Madrid street traffic, passing scooters, and loud wind buffeting the mic.
+            brown = 0.993 * brown + 0.08 * noise();
+            const trafficA = 0.48 + 0.52 * Math.max(0, Math.sin(twoPi * 0.19 * t + ch * 0.7));
+            const trafficB = 0.42 + 0.58 * Math.max(0, Math.sin(twoPi * 0.11 * t + 1.5 + ch * 0.4));
+            sample += brown * trafficA * 1.9;
+            const p1 = pink();
+            lp1350 += c1350 * (p1 - lp1350);
+            lp380 += c380 * (p1 - lp380);
+            sample += (lp1350 - lp380) * trafficB * 1.35;
+            const p2 = pink();
+            lp2100 += c2100 * (p2 - lp2100);
+            const windBand = lp2100 - lp380;
+            const gust = Math.max(
+              0.12,
+              0.42 +
+                0.38 * Math.sin(twoPi * 0.43 * t + ch) +
+                0.32 * Math.sin(twoPi * 1.15 * t + 1.7) +
+                0.18 * Math.sin(twoPi * 2.4 * t),
+            );
+            sample += windBand * gust * 1.45;
+          } else if (profile === "callcenter") {
+            // Loud open-floor multi-talker call-center babble + compressed VoIP line hiss/buzz.
+            const p1 = pink();
+            lp2100 += c2100 * (p1 - lp2100);
+            lp380 += c380 * (p1 - lp380);
+            const band1 = lp2100 - lp380;
+            const env1 = Math.max(
+              0.12,
+              0.5 +
+                0.34 * Math.sin(twoPi * 1.15 * t + ch) +
+                0.28 * Math.sin(twoPi * 2.6 * t + 1.1 + ch * 1.3) +
+                0.18 * Math.sin(twoPi * 4.4 * t + ch * 2.1),
+            );
+            const p2 = pink();
+            lp1350 += c1350 * (p2 - lp1350);
+            lp220 += c220 * (p2 - lp220);
+            const band2 = lp1350 - lp220;
+            const env2 = Math.max(
+              0.12,
+              0.46 +
+                0.36 * Math.sin(twoPi * 1.75 * t + 0.6 + ch) +
+                0.26 * Math.sin(twoPi * 3.8 * t + ch * 1.7),
+            );
+            sample += band1 * env1 * 1.35 + band2 * env2 * 1.05;
+            const w = noise();
+            hissState += c2800 * (w - hissState);
+            sample += (w - hissState) * (0.16 + 0.05 * Math.sin(twoPi * 6.1 * t + ch));
+            sample += 0.04 * Math.sin(twoPi * 50 * t) + 0.03 * Math.sin(twoPi * 150 * t);
+          } else if (profile === "kitchen") {
+            // Loud kebab grill/fryer sizzle (in-band 850-2100 Hz so it punches through the phone
+            // passband), grease pops, strong extractor hood hum, and busy counter babble.
+            sample +=
+              0.08 * Math.sin(twoPi * 100 * t) +
+              0.075 * Math.sin(twoPi * 200 * t + ch * 0.4) +
+              0.07 * Math.sin(twoPi * 380 * t + ch * 0.5) +
+              0.055 * Math.sin(twoPi * 520 * t);
+            const p1 = pink();
+            lp850 += c850 * (p1 - lp850);
+            lp380 += c380 * (p1 - lp380);
+            sample += (lp850 - lp380) * 1.25;
+            const w = noise();
+            lp2100 += c2100 * (w - lp2100);
+            hissState += c850 * (w - hissState);
+            const sizzBand = lp2100 - hissState;
+            const crackle = rnd() > 0.55 ? 1.05 + rnd() * 1.25 : 0.48;
+            sample += sizzBand * crackle * 1.35;
+            const p2 = pink();
+            lp1350 += c1350 * (p2 - lp1350);
+            const env = Math.max(
+              0.12,
+              0.5 +
+                0.32 * Math.sin(twoPi * 1.25 * t + ch) +
+                0.24 * Math.sin(twoPi * 2.85 * t + 0.9 + ch * 1.2),
+            );
+            sample += (lp1350 - lp380) * env * 1.2;
+          } else if (profile === "commute") {
+            // Loud transit/street commute rumble + wind buffeting + uneven mobile antenna flutter.
+            brown = 0.995 * brown + 0.07 * noise();
+            const p1 = pink();
+            lp1350 += c1350 * (p1 - lp1350);
+            lp380 += c380 * (p1 - lp380);
+            const bump =
+              0.62 +
+              0.26 * Math.sin(twoPi * 0.72 * t + ch) +
+              0.18 * Math.sin(twoPi * 1.85 * t + 1.2);
+            sample += brown * 1.45 + (lp1350 - lp380) * bump * 1.7;
+            const p2 = pink();
+            lp2100 += c2100 * (p2 - lp2100);
+            const gust = Math.max(
+              0.12,
+              0.42 +
+                0.34 * Math.sin(twoPi * 0.52 * t + ch * 0.7) +
+                0.26 * Math.sin(twoPi * 1.28 * t + 2.2),
+            );
+            sample += (lp2100 - lp380) * gust * 1.15;
+            sample *= 0.72 + 0.28 * Math.sin(twoPi * 0.24 * t + ch * 0.9);
+          }
+          data[i] = sample;
+        }
+      }
+      const addPing = (start, freq, amp, decay) => {
+        const startIdx = Math.floor(start * sr);
+        const total = Math.min(length, Math.floor(decay * 8 * sr));
+        const pan = eventRange(0.3, 0.7);
+        for (let k = 0; k < total; k += 1) {
+          const idx = (startIdx + k) % length;
+          const tt = k / sr;
+          const env = Math.exp(-tt / decay);
+          const v =
+            (Math.sin(twoPi * freq * tt) + 0.45 * Math.sin(twoPi * freq * 1.87 * tt)) * amp * env;
+          left[idx] += v * (1.25 - pan);
+          right[idx] += v * pan;
+        }
+      };
+      const addBurst = (start, duration, bandLo, bandHi, amp, attack) => {
+        const rnd = mulberry32(Math.floor(eventRand() * 4294967296));
+        const total = Math.max(1, Math.floor(duration * sr));
+        const startIdx = Math.floor(start * sr);
+        const cLo = 1 - Math.exp(-twoPi * bandLo / sr);
+        const cHi = 1 - Math.exp(-twoPi * bandHi / sr);
+        let lo = 0;
+        let hi = 0;
+        const pan = eventRange(0.25, 0.75);
+        for (let k = 0; k < total; k += 1) {
+          const idx = (startIdx + k) % length;
+          const x = rnd() * 2 - 1;
+          hi += cHi * (x - hi);
+          lo += cLo * (x - lo);
+          const frac = k / total;
+          let env;
+          if (attack > 0) {
+            if (frac < attack) env = Math.sin((frac / attack) * Math.PI * 0.5);
+            else env = Math.exp(-((frac - attack) / (1 - attack)) * 3.5);
+          } else {
+            env = (1 - frac) * (1 - frac);
+          }
+          const v = (hi - lo) * env * amp;
+          left[idx] += v * (1.25 - pan);
+          right[idx] += v * pan;
+        }
+      };
+      if (profile === "restaurant") {
+        // Loud in-band plate/cutlery clinks and espresso steam bursts that pump the phone AGC.
+        for (let k = 0; k < 14; k += 1)
+          addPing(
+            eventRange(0, durationSec),
+            eventRange(1100, 2350),
+            eventRange(0.26, 0.55),
+            eventRange(0.03, 0.09),
+          );
+        for (let k = 0; k < 4; k += 1)
+          addBurst(eventRange(0, durationSec), eventRange(0.5, 1.1), 900, 2400, 0.42, 0.2);
+      } else if (profile === "workshop") {
+        for (let k = 0; k < 10; k += 1)
+          addBurst(
+            eventRange(0, durationSec),
+            eventRange(0.05, 0.18),
+            400,
+            1900,
+            eventRange(0.32, 0.65),
+            0,
+          );
+      } else if (profile === "street") {
+        // Close-passing scooters/cars and wind gusts strong enough to duck the voice via AGC.
+        for (let k = 0; k < 5; k += 1)
+          addBurst(
+            eventRange(0, durationSec),
+            eventRange(0.9, 1.9),
+            380,
+            1900,
+            eventRange(0.45, 0.85),
+            0.35,
+          );
+      } else if (profile === "callcenter") {
+        for (let k = 0; k < 6; k += 1) {
+          const start = eventRange(0, durationSec);
+          const freq = eventRange(1500, 2250);
+          addPing(start, freq, 0.22, 0.1);
+          if (eventRand() < 0.7) addPing(start + 0.18, freq * 1.12, 0.18, 0.09);
+        }
+      } else if (profile === "kitchen") {
+        // Frequent loud grease pops & metal skewer/pan bangs on the grill.
+        for (let k = 0; k < 14; k += 1)
+          addBurst(
+            eventRange(0, durationSec),
+            eventRange(0.04, 0.14),
+            650,
+            2350,
+            eventRange(0.3, 0.62),
+            0,
+          );
+        for (let k = 0; k < 5; k += 1)
+          addPing(
+            eventRange(0, durationSec),
+            eventRange(900, 2100),
+            eventRange(0.24, 0.48),
+            eventRange(0.025, 0.07),
+          );
+      } else if (profile === "commute") {
+        for (let k = 0; k < 5; k += 1)
+          addBurst(
+            eventRange(0, durationSec),
+            eventRange(0.5, 1.1),
+            380,
+            1800,
+            eventRange(0.38, 0.72),
+            0.3,
+          );
+      }
+      let energy = 0;
+      for (let ch = 0; ch < 2; ch += 1) {
+        const data = buffer.getChannelData(ch);
+        for (let i = 0; i < length; i += 1) energy += data[i] * data[i];
+      }
+      const rawRms = Math.sqrt(energy / (length * 2));
+      const preNorm = rawRms > 0.00001 ? 0.65 / rawRms : 1;
+      let shapedEnergy = 0;
+      for (let ch = 0; ch < 2; ch += 1) {
+        const data = buffer.getChannelData(ch);
+        for (let i = 0; i < length; i += 1) {
+          const s = Math.tanh(data[i] * preNorm);
+          data[i] = s;
+          shapedEnergy += s * s;
+        }
+      }
+      // Calibrate exact post-saturation RMS to 0.095 so ambient gain matches ~-2 dB to +2 dB SNR
+      // against GPT-Live's typical ~0.062 RMS (-24 dBFS) partner speech.
+      const postRms = Math.sqrt(shapedEnergy / (length * 2));
+      const calGain = postRms > 0.00001 ? 0.095 / postRms : 1;
+      for (let ch = 0; ch < 2; ch += 1) {
+        const data = buffer.getChannelData(ch);
+        for (let i = 0; i < length; i += 1) data[i] *= calGain;
+      }
+      return buffer;
+    };
+    // 1. Mix caller voice + loud ambient noise BEFORE mic distortion, AGC pumping, and codec.
+    const voicePreGain = ctx.createGain();
+    voicePreGain.gain.value = 1.15;
+    const ambientSource = ctx.createBufferSource();
+    ambientSource.buffer = buildAmbientBuffer();
+    ambientSource.loop = true;
+    const ambientGain = ctx.createGain();
+    ambientGain.gain.value =
+      audioConfig.noiseLevel <= 0 ? 0 : 0.24 + 0.62 * audioConfig.noiseLevel;
+    const mixBus = ctx.createGain();
+    mixBus.gain.value = 1;
+    source.connect(voicePreGain);
+    voicePreGain.connect(mixBus);
+    ambientSource.connect(ambientGain);
+    ambientGain.connect(mixBus);
+    ambientSource.start(0);
+    // 2. Harsh cheap electret mic saturation + aggressive post-mix AGC pumping.
+    const micShaper = ctx.createWaveShaper();
+    const micCurve = new Float32Array(1024);
+    const micDrive = profile === "workshop" || profile === "callcenter" ? 3.2 : 2.7;
+    const micNorm = Math.tanh(micDrive);
+    for (let i = 0; i < micCurve.length; i += 1) {
+      const x = (i / (micCurve.length - 1)) * 2 - 1;
+      const asym = x + 0.1 * x * x - 0.03;
+      micCurve[i] = Math.tanh(asym * micDrive) * (0.94 / micNorm);
+    }
+    micShaper.curve = micCurve;
+    micShaper.oversample = "none";
+    const agcCompressor = ctx.createDynamicsCompressor();
+    agcCompressor.threshold.value = -24;
+    agcCompressor.knee.value = 6;
+    agcCompressor.ratio.value = 8;
+    agcCompressor.attack.value = 0.004;
+    agcCompressor.release.value = 0.12;
+    // 3. Steep cascaded narrowband GSM/PSTN passband (380-2400 Hz) + boxy/nasal resonance.
+    const hpFreq = profile === "workshop" || profile === "callcenter" ? 420 : 380;
+    const lpFreq =
+      profile === "workshop" || profile === "callcenter"
+        ? 2150
+        : profile === "street" || profile === "commute"
+          ? 2250
+          : 2380;
+    const hp1 = ctx.createBiquadFilter();
+    hp1.type = "highpass";
+    hp1.frequency.value = hpFreq;
+    hp1.Q.value = 0.95;
+    const hp2 = ctx.createBiquadFilter();
+    hp2.type = "highpass";
+    hp2.frequency.value = hpFreq;
+    hp2.Q.value = 0.95;
+    const lp1 = ctx.createBiquadFilter();
+    lp1.type = "lowpass";
+    lp1.frequency.value = lpFreq;
+    lp1.Q.value = 1.05;
+    const lp2 = ctx.createBiquadFilter();
+    lp2.type = "lowpass";
+    lp2.frequency.value = lpFreq;
+    lp2.Q.value = 1.05;
+    const boxyPeak = ctx.createBiquadFilter();
+    boxyPeak.type = "peaking";
+    boxyPeak.frequency.value =
+      profile === "workshop" ? 920 : profile === "callcenter" ? 1220 : 1060;
+    boxyPeak.Q.value = 1.75;
+    boxyPeak.gain.value = 5;
+    // Track raw partner speech energy so cellular glitches preferentially hit spoken phrases.
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 512;
+    source.connect(analyser);
+    const timeData = new Float32Array(analyser.fftSize);
+    let voiceSpeaking = false;
+    const poll = setInterval(() => {
+      analyser.getFloatTimeDomainData(timeData);
+      let sum = 0;
+      for (let i = 0; i < timeData.length; i += 1) sum += timeData[i] * timeData[i];
+      voiceSpeaking = Math.sqrt(sum / timeData.length) > 0.015;
+    }, 50);
+    // 4. Real 6.4-7.4 kHz sample-rate crushing + 7-bit mu-law companding + PLC stutters/dropouts.
+    const codec = ctx.createScriptProcessor(512, 1, 1);
+    const targetRate =
+      profile === "workshop" || profile === "callcenter"
+        ? 6400
+        : profile === "street" || profile === "commute"
+          ? 6800
+          : 7400;
+    const holdSamples = Math.max(1, Math.round(sr / targetRate));
+    const mu = 255;
+    const log1pMu = Math.log(1 + mu);
+    const quantLevels = profile === "workshop" || profile === "callcenter" ? 56 : 72;
+    const plcLen = Math.max(128, Math.round(sr * 0.02));
+    const ring = new Float32Array(plcLen);
+    const freezeBuf = new Float32Array(plcLen);
+    let ringPos = 0;
+    let holdCounter = 0;
+    let heldSample = 0;
+    const rng = mulberry32(audioConfig.seed);
+    const nextGlitchSamples = () =>
+      audioConfig.glitchRate > 0
+        ? Math.floor(((2.8 + rng() * 5.2) / audioConfig.glitchRate) * sr)
+        : Number.MAX_SAFE_INTEGER;
+    let samplesUntilGlitch = nextGlitchSamples();
+    let waitingSamples = 0;
+    // Glitch state: 0 = none, 1 = PLC freeze-frame stutter, 2 = dropout/chop, 3 = RF static burst.
+    let glitchMode = 0;
+    let glitchRemaining = 0;
+    let glitchTotal = 0;
+    let freezeCursor = 0;
+    let freezeRepeat = 0;
+    let doubleChop = false;
+    codec.onaudioprocess = (procEvent) => {
+      const input = procEvent.inputBuffer.getChannelData(0);
+      const output = procEvent.outputBuffer.getChannelData(0);
+      for (let i = 0; i < input.length; i += 1) {
+        if (holdCounter <= 0) {
+          const clamped = Math.max(-1, Math.min(1, input[i]));
+          const absX = Math.abs(clamped);
+          const comp = (Math.log(1 + mu * absX) / log1pMu) * (clamped < 0 ? -1 : 1);
+          const quant = Math.round(comp * quantLevels) / quantLevels;
+          const expanded =
+            ((Math.pow(1 + mu, Math.abs(quant)) - 1) / mu) * (quant < 0 ? -1 : 1);
+          heldSample = expanded;
+          holdCounter = holdSamples;
+        }
+        holdCounter -= 1;
+        let outSample = heldSample;
+        if (glitchMode === 0) {
+          ring[ringPos] = outSample;
+          ringPos = (ringPos + 1) % plcLen;
+          if (audioConfig.glitchRate > 0) {
+            if (samplesUntilGlitch > 0) {
+              samplesUntilGlitch -= 1;
+            } else if (voiceSpeaking || waitingSamples >= sr * 1.8) {
+              waitingSamples = 0;
+              const roll = rng();
+              if (roll < 0.4) {
+                glitchMode = 1;
+                const repeats = 3 + Math.floor(rng() * 3);
+                for (let k = 0; k < plcLen; k += 1) freezeBuf[k] = ring[(ringPos + k) % plcLen];
+                glitchTotal = plcLen * repeats;
+                glitchRemaining = glitchTotal;
+                freezeCursor = 0;
+                freezeRepeat = 0;
+              } else if (roll < 0.8) {
+                glitchMode = 2;
+                glitchTotal = Math.floor((0.06 + rng() * 0.16) * sr);
+                glitchRemaining = glitchTotal;
+                doubleChop = rng() < 0.4;
+              } else {
+                glitchMode = 3;
+                glitchTotal = Math.floor((0.055 + rng() * 0.085) * sr);
+                glitchRemaining = glitchTotal;
+              }
+            } else {
+              waitingSamples += 1;
+            }
+          }
+        } else {
+          const elapsed = glitchTotal - glitchRemaining;
+          if (glitchMode === 1) {
+            const decay = Math.pow(0.93, freezeRepeat);
+            const click = freezeCursor < 8 ? (rng() * 2 - 1) * 0.12 : 0;
+            outSample = freezeBuf[freezeCursor] * decay + click;
+            freezeCursor += 1;
+            if (freezeCursor >= plcLen) {
+              freezeCursor = 0;
+              freezeRepeat += 1;
+            }
+          } else if (glitchMode === 2) {
+            const frac = elapsed / Math.max(1, glitchTotal);
+            const inBridge = doubleChop && frac > 0.42 && frac < 0.58;
+            const click = elapsed < 16 || glitchRemaining < 16 ? (rng() * 2 - 1) * 0.09 : 0;
+            outSample = (inBridge ? outSample * 0.7 : outSample * 0.015) + click;
+          } else {
+            const burst = (rng() * 2 - 1) * 0.34;
+            outSample = outSample * 0.25 + Math.round(burst * 16) / 16;
+          }
+          glitchRemaining -= 1;
+          if (glitchRemaining <= 0) {
+            glitchMode = 0;
+            samplesUntilGlitch = nextGlitchSamples();
+          }
+        }
+        output[i] = outSample;
+      }
+    };
+    // 5. Post-codec smoothing + ceiling soft-limiter -> WebRTC destination + silent sink.
+    const postLp = ctx.createBiquadFilter();
+    postLp.type = "lowpass";
+    postLp.frequency.value = 2500;
+    postLp.Q.value = 0.7;
+    const outLimiter = ctx.createWaveShaper();
+    const limCurve = new Float32Array(512);
+    for (let i = 0; i < limCurve.length; i += 1) {
+      const x = (i / (limCurve.length - 1)) * 2 - 1;
+      limCurve[i] = Math.tanh(x * 1.45) * 0.92;
+    }
+    outLimiter.curve = limCurve;
+    const masterGain = ctx.createGain();
+    masterGain.gain.value = 1;
+    const silentSink = ctx.createGain();
+    silentSink.gain.value = 0;
+    mixBus.connect(micShaper);
+    micShaper.connect(agcCompressor);
+    agcCompressor.connect(hp1);
+    hp1.connect(hp2);
+    hp2.connect(lp1);
+    lp1.connect(lp2);
+    lp2.connect(boxyPeak);
+    boxyPeak.connect(codec);
+    codec.connect(postLp);
+    postLp.connect(outLimiter);
+    outLimiter.connect(masterGain);
+    masterGain.connect(dest);
+    // Keep ScriptProcessorNode clocked reliably in Chromium without audible local playback.
+    masterGain.connect(silentSink);
+    silentSink.connect(ctx.destination);
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      clearInterval(poll);
+      try {
+        codec.onaudioprocess = null;
+        codec.disconnect();
+      } catch {}
+      try {
+        ambientSource.stop();
+      } catch {}
+      try {
+        rawEl.pause();
+        rawEl.srcObject = null;
+      } catch {}
+      try {
+        void ctx.close().catch(() => {});
+      } catch {}
+      if (window.__partnerAudioCleanup === cleanup) window.__partnerAudioCleanup = undefined;
+    };
+    window.__partnerAudioCleanup = cleanup;
+    mic.join(dest.stream);
+  });
+  const channel = (window.__partnerEvents = peer.createDataChannel("oai-events"));
+  channel.addEventListener("message", (message) => {
+    try {
+      const event = JSON.parse(message.data);
+      mic.trace.push({
+        at: Date.now(),
+        type: "partner." + event.type,
+        ...(typeof event.delta === "string" ? { transcript: event.delta } : {}),
+        ...(event.usage ? { usage: event.usage } : {}),
+      });
+    } catch {}
+  });
+  await peer.setLocalDescription(await peer.createOffer());
+  return peer.localDescription.sdp;
+})()`;
+}
+
 export type PartnerSessionInput = {
   brief: string;
   voice: string;
   name?: string;
   language?: VoiceLocale;
   assistantName?: string;
+  audio?: PartnerAudioConfig;
 };
 
 const PARTNER_FRAMING = defineLocaleCatalog({
@@ -936,7 +1690,7 @@ export async function startPartner(
   apiKey = process.env.OPENAI_API_KEY ?? "",
 ) {
   const payload = partnerSessionPayload(partner);
-  const sdp = await page.evaluate<string>(PARTNER_OFFER);
+  const sdp = await page.evaluate<string>(buildPartnerOfferExpression(partner.audio));
   const response = await fetch("https://api.openai.com/v1/live/sessions", {
     method: "POST",
     headers: {
@@ -1110,7 +1864,12 @@ export async function placeCall(
     if (!capabilitiesRes.ok)
       throw new Error(`GET /v1/settings/capabilities failed: HTTP ${capabilitiesRes.status}`);
     const capabilities = (await capabilitiesRes.json()) as {
-      personas: Array<{ id: string; displayName: string; language?: VoiceLocale }>;
+      personas: Array<{
+        id: string;
+        displayName: string;
+        language?: VoiceLocale;
+        voices?: PersonaVoiceOption[];
+      }>;
     };
     const defaultsRes = await fetch(`http://127.0.0.1:${controlPort}/v1/settings/defaults`, {
       headers: controlHeaders,
@@ -1151,11 +1910,18 @@ export async function placeCall(
           `PATCH /v1/settings/defaults failed: HTTP ${patchRes.status} ${await patchRes.text()}`,
         );
     }
+    const targetVoice =
+      selected.personaVoice ??
+      (typeof defaults.settings.realtime.voice === "string"
+        ? defaults.settings.realtime.voice
+        : undefined);
+    const personaOutputGainDb = resolveVoiceOptionOutputGainDb(personaMeta.voices, targetVoice);
     report.persona = {
       id: targetPersonaId,
       displayName: personaMeta.displayName,
       language: personaLocale,
       ...(selected.personaVoice ? { voice: selected.personaVoice } : {}),
+      ...(personaOutputGainDb !== 0 ? { outputGainDb: personaOutputGainDb } : {}),
     };
     const assistantName = personaMeta.displayName.trim() || "Kate";
     const partnerLocale = selected.partnerLang ?? personaLocale;
@@ -1173,10 +1939,12 @@ export async function placeCall(
         voice: partnerConfig.voice,
         ...(partnerConfig.name ? { name: partnerConfig.name } : {}),
         language: partnerLocale,
+        audio: partnerConfig.audio,
       };
     }
 
-    if (selected.ownerBypass) {
+    const enrollCallerAsOwner = Boolean(selected.ownerPassphrase && selected.callerNumber);
+    if (selected.ownerBypass || enrollCallerAsOwner) {
       const phoneRes = await fetch(`http://127.0.0.1:${controlPort}/v1/settings/phone-line`, {
         headers: controlHeaders,
       });
@@ -1185,13 +1953,18 @@ export async function placeCall(
       }
       const currentPhone = (await phoneRes.json()) as PhoneLineSettings;
       const { revision: phoneRevision, hasOwnerPassphrase: _ignored, ...restPhone } = currentPhone;
+      const ownerPhoneNumbers =
+        enrollCallerAsOwner && selected.callerNumber
+          ? [...new Set([...restPhone.ownerPhoneNumbers, selected.callerNumber])]
+          : restPhone.ownerPhoneNumbers;
       const putPhoneRes = await fetch(`http://127.0.0.1:${controlPort}/v1/settings/phone-line`, {
         method: "PUT",
         headers: controlHeaders,
         body: JSON.stringify({
           expectedRevision: phoneRevision,
           ...restPhone,
-          ownerNumberTestBypass: true,
+          ownerPhoneNumbers,
+          ...(selected.ownerBypass ? { ownerNumberTestBypass: true } : {}),
         }),
       });
       if (!putPhoneRes.ok) {
@@ -1338,6 +2111,7 @@ export async function placeCall(
         name: partnerConfig.name,
         language: partnerConfig.language,
         assistantName: partnerConfig.assistantName,
+        audio: partnerConfig.audio,
       });
       console.log(`The partner (${partnerConfig.voice}) joined the call`);
     }
@@ -1429,7 +2203,9 @@ export async function placeCall(
       const deadline = Date.now() + selected.partner.seconds * 1_000;
       if (direct) await direct({ page, report, controlPort, controlToken: token });
       else while (Date.now() < deadline && !(await snapshot()).farewellEnded) await Bun.sleep(250);
-      await page.evaluate("window.__partner?.close()");
+      await page
+        .evaluate("window.__partnerAudioCleanup?.(); window.__partner?.close()")
+        .catch(() => undefined);
       // Let her finish whatever she was saying before hanging up.
       await Bun.sleep(2_000);
     }
@@ -1472,6 +2248,9 @@ export async function placeCall(
   } catch (error) {
     failure = error;
     report.error = error instanceof Error ? error.message : String(error);
+    await page
+      ?.evaluate("window.__partnerAudioCleanup?.(); window.__partner?.close()")
+      .catch(() => undefined);
     report.lastSnapshot = await page?.evaluate<Snapshot>(SNAPSHOT).catch(() => undefined);
     report.voiceEvents ??= await page?.evaluate(TRACE).catch(() => undefined);
     // Hang up anyway, so the daemon can settle the operator thread before it is stopped.
@@ -1500,8 +2279,11 @@ export async function placeCall(
       const segmentPaths = wavs.map((file) => join(evidence, file));
       const stereoSegments = await Promise.all(segmentPaths.map((file) => readFile(file)));
       const stereo = concatStereoWavs(stereoSegments);
+      const reportPersona = report.persona as { outputGainDb?: number } | undefined;
+      const rightGainDb =
+        typeof reportPersona?.outputGainDb === "number" ? reportPersona.outputGainDb : 0;
       const mono = join(scratch, "recording-mono.wav");
-      await writeFile(mono, mixToMono(stereo));
+      await writeFile(mono, mixToMono(stereo, { rightGainDb }));
       const recording = join(evidence, "recording.m4a");
       const converted = convertWavToM4a(mono, recording);
       if (converted) {
@@ -1516,7 +2298,7 @@ export async function placeCall(
       if (segmentPaths.length > 1) report.recordingSegments = segmentPaths;
       if (selected.conversePort !== undefined) {
         const tight = join(evidence, "recording-tight.m4a");
-        await writeFile(mono, trimPauses(mixToMono(stereo), 700));
+        await writeFile(mono, trimPauses(mixToMono(stereo, { rightGainDb }), 700));
         if (convertWavToM4a(mono, tight)) report.recordingTight = tight;
       }
       report.recordingAnalysis = analyzeRecording(stereo);
@@ -1602,6 +2384,9 @@ export async function placeCall(
     report.ledgerError = error instanceof Error ? error.message : String(error);
   } finally {
     for (const signal of ["SIGINT", "SIGTERM"] as const) process.off(signal, onSignal);
+    await page
+      ?.evaluate("window.__partnerAudioCleanup?.(); window.__partner?.close()")
+      .catch(() => undefined);
     page?.close();
     await stopChildren();
     if (phoneToolsLogPath) {

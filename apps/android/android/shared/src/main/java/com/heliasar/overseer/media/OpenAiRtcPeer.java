@@ -13,8 +13,10 @@ import livekit.org.webrtc.DataChannel;
 import livekit.org.webrtc.IceCandidate;
 import livekit.org.webrtc.MediaConstraints;
 import livekit.org.webrtc.MediaStream;
+import livekit.org.webrtc.MediaStreamTrack;
 import livekit.org.webrtc.PeerConnection;
 import livekit.org.webrtc.PeerConnectionFactory;
+import livekit.org.webrtc.RtpReceiver;
 import livekit.org.webrtc.RtpTransceiver;
 import livekit.org.webrtc.SdpObserver;
 import livekit.org.webrtc.SessionDescription;
@@ -36,6 +38,7 @@ public abstract class OpenAiRtcPeer implements PeerConnection.Observer, DataChan
     protected final boolean negotiated;
     private boolean terminal;
     private boolean closed;
+    private double outputGain = 1.0;
     private Consumer<String> pendingOffer;
 
     protected OpenAiRtcPeer(Handler main, boolean negotiated) {
@@ -84,6 +87,20 @@ public abstract class OpenAiRtcPeer implements PeerConnection.Observer, DataChan
         peer.setLocalDescription(new DescriptionObserver(this::finishOffer, "Unable to create native OpenAI offer"));
     }
 
+    public final void setOutputGain(double gain) {
+        if (!Double.isFinite(gain)) return;
+        outputGain = Math.max(0.25, Math.min(4.0, gain));
+        applyRemoteOutputGain();
+    }
+
+    private void applyRemoteOutputGain() {
+        if (closed || peer == null) return;
+        for (RtpReceiver receiver : peer.getReceivers()) {
+            MediaStreamTrack track = receiver.track();
+            if (track instanceof AudioTrack) ((AudioTrack) track).setVolume(outputGain);
+        }
+    }
+
     public final void setAudio(boolean input, boolean output) {
         if (closed || microphone == null) return;
         devices.setMicrophoneMute(!input);
@@ -123,6 +140,7 @@ public abstract class OpenAiRtcPeer implements PeerConnection.Observer, DataChan
         mark("answerReceived");
         peer.setRemoteDescription(new DescriptionObserver(() -> {
             mark("answerApplied");
+            applyRemoteOutputGain();
             applied.accept(peer.getRemoteDescription().description);
         }, "Unable to apply native OpenAI answer"), new SessionDescription(SessionDescription.Type.ANSWER, sdp));
     }
@@ -205,7 +223,14 @@ public abstract class OpenAiRtcPeer implements PeerConnection.Observer, DataChan
     @Override public void onIceConnectionReceivingChange(boolean receiving) {}
     @Override public void onIceCandidate(IceCandidate candidate) { mark("firstCandidate"); }
     @Override public void onIceCandidatesRemoved(IceCandidate[] candidates) {}
-    @Override public void onAddStream(MediaStream stream) {}
+    @Override public void onAddStream(MediaStream stream) {
+        if (stream != null && stream.audioTracks != null) {
+            post(this::applyRemoteOutputGain);
+        }
+    }
+    @Override public void onTrack(RtpTransceiver incoming) {
+        if (incoming != null) post(this::applyRemoteOutputGain);
+    }
     @Override public void onRemoveStream(MediaStream stream) {}
     @Override public void onDataChannel(DataChannel incoming) {}
     @Override public void onRenegotiationNeeded() {}

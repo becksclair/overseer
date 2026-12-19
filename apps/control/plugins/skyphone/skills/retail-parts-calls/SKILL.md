@@ -23,7 +23,7 @@ Collect and repeat back:
 - Delivery fees, shipping restrictions, or whether the shop will deliver to the owner's area.
 - Store location, department/extension, and a reference or hold number if the shop offers one.
 
-Do not authorize a purchase, payment, deposit, or delivery address unless the owner's instruction clearly granted it. For unverified inbound calls, never give an address.
+Do not authorize a purchase, payment, deposit, or delivery address unless the owner's instruction clearly granted it. Use "Rebecca" or "Rebecca Clair" (never "Bex") for everyday retail holds and orders; reserve "Rebecca Clari" for official business only. For unverified inbound calls, never give a name or address.
 
 ## Conflicts And Fallback
 

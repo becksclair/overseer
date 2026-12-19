@@ -24,10 +24,12 @@ import {
   isDaemonApprovalId,
   createOwningClientDeliveryController,
   defaultSettingsRecordSchema,
+  dbToLinearGain,
   deletionPreviewResponseSchema,
   MAX_ATTACHMENT_FILES,
   owningClientSessionSchema,
   pluginsChangedControlMessageSchema,
+  resolveVoiceOptionOutputGainDb,
   sessionCatalogItemSchema,
   sessionCatalogPageSchema,
   sessionCatalogStatusSchema,
@@ -486,6 +488,7 @@ let swappingOutgoingEvents: ReturnType<typeof createOpenAiEventChannel> | undefi
 let microphone: MediaStream | undefined;
 let remoteAudio: HTMLAudioElement | undefined;
 let remoteAudioSource: MediaElementAudioSourceNode | undefined;
+let remoteAudioNodes: AudioNode[] = [];
 let playbackIsAudible: (() => boolean) | undefined;
 let audioContext: AudioContext | undefined;
 let micAnalyser: AnalyserNode | undefined;
@@ -3015,15 +3018,33 @@ function watchDesktopSpeech(source: AudioNode, sink: AudioNode, sessionId: strin
   desktopSpeech.ready.catch(() => entry("error", "Computer Use can't hear when you start talking"));
 }
 
+function activeOutputGainDb(): number {
+  const personaId = identity?.persona.id ?? defaultsSettings?.persona_id;
+  if (!personaId) return 0;
+  const persona = settingsPersonas.find((item) => item.id === personaId);
+  return resolveVoiceOptionOutputGainDb(
+    persona?.voices,
+    identity?.livePersona.voice ?? defaultsSettings?.realtime.voice,
+  );
+}
+
 function disposeRemoteAudio(
   audio: HTMLAudioElement | undefined,
   source: MediaElementAudioSourceNode | undefined,
   analyser: AnalyserNode | undefined,
+  extraNodes: readonly AudioNode[] = [],
 ) {
   try {
     source?.disconnect();
   } catch {
     // Already disconnected.
+  }
+  for (const node of extraNodes) {
+    try {
+      node.disconnect();
+    } catch {
+      // Already disconnected.
+    }
   }
   try {
     analyser?.disconnect();
@@ -3068,6 +3089,7 @@ function bindOpenAiPeerHandlers(
     const prevAudio = remoteAudio;
     const prevSource = remoteAudioSource;
     const prevAnalyser = outputAnalyser;
+    const prevNodes = remoteAudioNodes;
     const stream = event.streams[0] ?? new MediaStream([event.track]);
     const nextAudio = document.createElement("audio");
     nextAudio.autoplay = true;
@@ -3076,13 +3098,36 @@ function bindOpenAiPeerHandlers(
     const nextAnalyser = audioContext.createAnalyser();
     nextAnalyser.fftSize = 512;
     const nextSource = audioContext.createMediaElementSource(nextAudio);
-    nextSource.connect(nextAnalyser);
+    const gainDb = activeOutputGainDb();
+    const nextNodes: AudioNode[] = [];
+    if (gainDb !== 0) {
+      const nextGain = audioContext.createGain();
+      nextGain.gain.value = dbToLinearGain(gainDb);
+      nextNodes.push(nextGain);
+      nextSource.connect(nextGain);
+      if (gainDb > 0) {
+        const nextLimiter = audioContext.createDynamicsCompressor();
+        nextLimiter.threshold.value = -2;
+        nextLimiter.knee.value = 6;
+        nextLimiter.ratio.value = 12;
+        nextLimiter.attack.value = 0.002;
+        nextLimiter.release.value = 0.05;
+        nextNodes.push(nextLimiter);
+        nextGain.connect(nextLimiter);
+        nextLimiter.connect(nextAnalyser);
+      } else {
+        nextGain.connect(nextAnalyser);
+      }
+    } else {
+      nextSource.connect(nextAnalyser);
+    }
     nextAnalyser.connect(audioContext.destination);
     remoteAudio = nextAudio;
     remoteAudioSource = nextSource;
+    remoteAudioNodes = nextNodes;
     outputAnalyser = nextAnalyser;
     playbackIsAudible = createSpeechPlaybackProbe(nextAnalyser);
-    disposeRemoteAudio(prevAudio, prevSource, prevAnalyser);
+    disposeRemoteAudio(prevAudio, prevSource, prevAnalyser, prevNodes);
     void nextAudio.play().catch(showError);
   });
 }
@@ -3122,6 +3167,7 @@ const analysisSwapQueue = createAnalysisModeSwapQueue({
     const oldAudio = remoteAudio;
     const oldSource = remoteAudioSource;
     const oldAnalyser = outputAnalyser;
+    const oldNodes = remoteAudioNodes;
     const micTracks = microphone.getAudioTracks();
     const detachedSenders: Array<{ sender: RTCRtpSender; track: MediaStreamTrack }> = [];
 
@@ -3146,9 +3192,10 @@ const analysisSwapQueue = createAnalysisModeSwapQueue({
       if (remoteAudio === oldAudio) {
         remoteAudio = undefined;
         remoteAudioSource = undefined;
+        remoteAudioNodes = [];
         outputAnalyser = undefined;
         playbackIsAudible = undefined;
-        disposeRemoteAudio(oldAudio, oldSource, oldAnalyser);
+        disposeRemoteAudio(oldAudio, oldSource, oldAnalyser, oldNodes);
       }
     };
 
@@ -3340,13 +3387,14 @@ async function stopSession() {
   geminiCapture = undefined;
   geminiAudioGate.rotate();
   microphone?.getTracks().forEach((track) => track.stop());
-  disposeRemoteAudio(remoteAudio, remoteAudioSource, outputAnalyser);
+  disposeRemoteAudio(remoteAudio, remoteAudioSource, outputAnalyser, remoteAudioNodes);
   await audioContext?.close();
   peer = undefined;
   eventChannel = undefined;
   microphone = undefined;
   remoteAudio = undefined;
   remoteAudioSource = undefined;
+  remoteAudioNodes = [];
   playbackIsAudible = undefined;
   audioContext = undefined;
   micAnalyser = undefined;
