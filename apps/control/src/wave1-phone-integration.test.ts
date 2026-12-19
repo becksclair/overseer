@@ -483,6 +483,7 @@ function makePhoneToolsFixture(): PhoneToolsFixture {
 }
 
 type Wave1FixtureOptions = {
+  ledgerPath?: string;
   personaId?: string;
   extraRuntime?: Partial<OperatorRuntimeOptions>;
 };
@@ -606,7 +607,7 @@ async function createWave1Fixture(options: Wave1FixtureOptions = {}) {
     }) as unknown as typeof globalThis.fetch,
   });
 
-  const ledger = new Ledger(":memory:", {
+  const ledger = new Ledger(options.ledgerPath ?? ":memory:", {
     ...DEFAULT_VOICE_SETTINGS,
     persona_id: options.personaId ?? "sky",
   });
@@ -1454,6 +1455,75 @@ describe("Wave 1 phone end-to-end integration", () => {
     }
   });
 
+  test("alert rollback preserves the lockout and concurrent calls after restart deliver one private item", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "overseer-alert-recovery-"));
+    const ledgerPath = join(dir, "control.sqlite");
+    const incoming = {
+      sessionChannel: "phone_call",
+      callerNumber: OWNER_NUMBER,
+      callDirection: "inbound",
+    } as const;
+    const settings = {
+      ownerPhoneNumbers: [OWNER_NUMBER],
+      ownerNumberTestBypass: false,
+      ownerPassphrase: PASSPHRASE,
+    };
+    try {
+      const first = await createWave1Fixture({ ledgerPath });
+      try {
+        await putPhoneLineSettings(first.runtime, settings);
+        // Fail after the inbox write, before its delivery marker can commit.
+        first.ledger.database.exec(`CREATE TEMP TRIGGER reject_alert_marker
+          BEFORE UPDATE ON phone_auth_throttle WHEN NEW.last_alert_at IS NOT NULL
+          BEGIN SELECT RAISE(ABORT, 'injected marker fault'); END`);
+        for (const [index, attempts] of [3, 2].entries()) {
+          const id = "pre-restart-" + index;
+          const call = await openPhoneSession(first, id, incoming);
+          try {
+            for (let i = 0; i < attempts; i++) {
+              await first.runtime
+                .phoneTrustGate(id)!
+                .handleCallerUtterance("incorrect phrase " + i);
+            }
+          } finally {
+            call.socket.close();
+          }
+        }
+        expect(first.ledger.phoneErrands.getInboxSnapshot().items).toHaveLength(0);
+      } finally {
+        await first.close();
+      }
+      for (const boot of [1, 2]) {
+        const next = await createWave1Fixture({ ledgerPath });
+        try {
+          await putPhoneLineSettings(next.runtime, settings);
+          await Promise.all(
+            [1, 2].map(async (n) => {
+              const id = `restarted-${boot}-${n}`;
+              const call = await openPhoneSession(next, id, incoming);
+              try {
+                expect(next.runtime.phoneTrustGate(id)?.snapshot().routeReason).toBe(
+                  "owner_auth_cooldown",
+                );
+              } finally {
+                call.socket.close();
+              }
+            }),
+          );
+          const response = await fetch(`http://127.0.0.1:${next.runtime.port}/v1/phone-inbox`);
+          expect(await response.json()).toMatchObject({
+            unreadCount: 1,
+            items: [{ kind: "auth_alert", state: "unread" }],
+          });
+        } finally {
+          await next.close();
+        }
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("production gates share the failed-attempt budget across distinct incoming calls", async () => {
     const fixture = await createWave1Fixture({ personaId: "kate-public" });
     try {
@@ -1462,7 +1532,7 @@ describe("Wave 1 phone end-to-end integration", () => {
         ownerNumberTestBypass: false,
         ownerPassphrase: PASSPHRASE,
       });
-      for (const [index, attempts] of [3, 2, 0].entries()) {
+      for (const [index, attempts] of [3, 2, 0, 0].entries()) {
         const sessionId = `wave1-rolling-${index}`;
         const session = await openPhoneSession(fixture, sessionId, {
           sessionChannel: "phone_call",
@@ -1490,6 +1560,23 @@ describe("Wave 1 phone end-to-end integration", () => {
         } finally {
           session.socket.close();
         }
+      }
+      const inbox = await fetch(`http://127.0.0.1:${fixture.runtime.port}/v1/phone-inbox`);
+      expect(inbox.status).toBe(200);
+      expect(inbox.headers.get("cache-control")).toContain("no-store");
+      const snapshot = (await inbox.json()) as {
+        items: Array<{ kind: string; lockScreenSummary: string }>;
+      };
+      const alerts = snapshot.items.filter((item) => item.kind === "auth_alert");
+      expect(alerts).toHaveLength(1);
+      expect(alerts[0]?.lockScreenSummary).toBe("Open Overseer to review a security alert.");
+      for (const sensitive of [
+        OWNER_NUMBER,
+        PASSPHRASE,
+        "incorrect spoken phrase",
+        "wave1-rolling-",
+      ]) {
+        expect(JSON.stringify(alerts)).not.toContain(sensitive);
       }
     } finally {
       await fixture.close();

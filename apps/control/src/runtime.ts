@@ -116,6 +116,7 @@ import type {
 import {
   DEFAULT_TRUST_TIER,
   GEMINI_CONTROL_LIMITS,
+  PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS,
   REDACTED_PASSPHRASE_MARKER,
   type OPENAI_WEBRTC_DATA_CHANNEL_ID,
   type CallConnectLatencySample,
@@ -2371,7 +2372,28 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   };
   // Serialize verification across calls, not just within a single caller's gate.
   const phoneAuthThrottle = new PhoneAuthThrottle({
-    store: new SqlitePhoneAuthThrottleStore(ledger.database),
+    store: new SqlitePhoneAuthThrottleStore(ledger.database, { ensureSchema: false }),
+    onSecurityAlert: ({ occurredAt, summary }) => {
+      const itemId = crypto.randomUUID();
+      ledger.phoneErrands.upsertInboxItem({
+        itemId,
+        kind: "auth_alert",
+        priority: "high",
+        state: "unread",
+        title: "Phone verification warning",
+        summary,
+        lockScreenSummary: "Open Overseer to review a security alert.",
+        actions: [],
+        deepLink: `overseer://phone-inbox/${itemId}`,
+        createdAt: occurredAt,
+        updatedAt: occurredAt,
+        expiresAt: new Date(
+          Date.parse(occurredAt) + PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS,
+        ).toISOString(),
+        dedupeKey: `auth-alert:${itemId}`,
+      });
+      return true;
+    },
   });
   const buildAutoPhoneTrustGate = async (
     sessionId: string,

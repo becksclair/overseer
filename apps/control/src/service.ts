@@ -3482,6 +3482,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
           }
         }
       }
+      if (url.pathname === "/v1/phone-inbox" && request.method === "GET") {
+        if (authenticated.kind !== "admin")
+          return errorResponse("forbidden", "Owner access required", 403);
+        return Response.json(ledger.phoneErrands.getInboxSnapshot(), {
+          headers: { "cache-control": "private, no-store" },
+        });
+      }
       if (url.pathname === "/v1/settings/phone-line") {
         const snapshot = async (record = ledger.phoneLineSettings()): Promise<PhoneLineSettings> =>
           phoneLineSettingsSchema.parse({

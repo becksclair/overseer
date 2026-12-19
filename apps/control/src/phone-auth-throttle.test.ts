@@ -27,6 +27,35 @@ describe("PhoneAuthThrottle", () => {
     expect(maskCallerIdForAlert(null)).toBeUndefined();
   });
 
+  test("missing and failed alert sinks never acknowledge delivery or weaken lockout", () => {
+    for (const onSecurityAlert of [
+      undefined,
+      () => false,
+      () => {
+        throw new Error("inbox unavailable");
+      },
+    ]) {
+      const store = new InMemoryPhoneAuthThrottleStore();
+      const config = { store, now: () => BASE_MS, maxFailedAttempts: 1, alertThresholdAttempts: 1 };
+      const failed = new PhoneAuthThrottle({ ...config, onSecurityAlert });
+      const result = failed.recordFailedAttempt(OWNER_A, "failed");
+      expect(result.inCooldown).toBe(true);
+      expect(result.alertEmitted).toBe(false);
+      const alerts: PhoneAuthSecurityAlert[] = [];
+      const recovered = new PhoneAuthThrottle({
+        ...config,
+        onSecurityAlert: (alert) => {
+          alerts.push(alert);
+          return true;
+        },
+      });
+      for (const callId of ["next", "duplicate"]) {
+        expect(recovered.checkStatus(OWNER_A, { callId, emitAlert: true }).inCooldown).toBe(true);
+      }
+      expect(alerts).toHaveLength(1);
+    }
+  });
+
   test("tracks rolling cross-call failed attempts, activates escalating cooldowns, and expires cleanly", () => {
     let now = BASE_MS;
     const alerts: PhoneAuthSecurityAlert[] = [];
@@ -37,7 +66,10 @@ describe("PhoneAuthThrottle", () => {
       alertThresholdAttempts: 3,
       alertCooldownMs: 5 * 60_000,
       now: () => now,
-      onSecurityAlert: (alert) => alerts.push(alert),
+      onSecurityAlert: (alert) => {
+        alerts.push(alert);
+        return true;
+      },
     });
 
     // Call 1: 3 failed attempts -> warning alert fires once at attempt 3, not in cooldown yet.
@@ -169,7 +201,10 @@ describe("PhoneAuthThrottle", () => {
       alertCooldownMs: 10 * 60_000,
       cooldownScheduleMs: [5 * 60_000],
       now: () => now,
-      onSecurityAlert: (alert) => alerts.push(alert),
+      onSecurityAlert: (alert) => {
+        alerts.push(alert);
+        return true;
+      },
     });
 
     throttle.recordFailedAttempt(OWNER_A, "call-1");

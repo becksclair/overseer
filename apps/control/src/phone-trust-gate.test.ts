@@ -923,7 +923,10 @@ describe("phone trust gate", () => {
       alertThresholdAttempts: 3,
       alertCooldownMs: 60_000,
       now: () => now,
-      onSecurityAlert: (alert) => alerts.push(alert),
+      onSecurityAlert: (alert) => {
+        alerts.push(alert);
+        return true;
+      },
     });
     const fmt = makeVerifier();
 
