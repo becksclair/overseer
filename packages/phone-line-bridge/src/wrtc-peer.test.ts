@@ -344,13 +344,13 @@ describe("createWrtcAudioPeerFactory", () => {
       const wrtc = require("@roamhq/wrtc");
       const { RTCPeerConnection, MediaStream, nonstandard: { RTCAudioSource, RTCAudioSink } } = wrtc;
 
-      async function main() {
+      async function runCall() {
         const pc1 = new RTCPeerConnection();
         const pc2 = new RTCPeerConnection();
         const src = new RTCAudioSource();
         const track = src.createTrack();
         pc1.addTrack(track, new MediaStream([track]));
-        pc1.createDataChannel("oai-events");
+        const dc = pc1.createDataChannel("oai-events");
 
         let rxFrames = 0;
         let maxAbs = 0;
@@ -369,6 +369,37 @@ describe("createWrtcAudioPeerFactory", () => {
         pc1.onicecandidate = (e) => { if (e.candidate) pc2.addIceCandidate(e.candidate).catch(() => {}); };
         pc2.onicecandidate = (e) => { if (e.candidate) pc1.addIceCandidate(e.candidate).catch(() => {}); };
 
+        const waitConnected = (pc, label) =>
+          new Promise((resolve, reject) => {
+            const isReady = () =>
+              pc.connectionState === "connected" ||
+              pc.iceConnectionState === "connected" ||
+              pc.iceConnectionState === "completed";
+            if (isReady()) return resolve();
+            const timer = setTimeout(
+              () =>
+                reject(
+                  new Error(
+                    label +
+                      " connect timeout (conn=" +
+                      pc.connectionState +
+                      ", ice=" +
+                      pc.iceConnectionState +
+                      ")",
+                  ),
+                ),
+              10_000,
+            );
+            const check = () => {
+              if (isReady()) {
+                clearTimeout(timer);
+                resolve();
+              }
+            };
+            pc.onconnectionstatechange = check;
+            pc.oniceconnectionstatechange = check;
+          });
+
         const offer = await pc1.createOffer();
         await pc1.setLocalDescription(offer);
         await pc2.setRemoteDescription(offer);
@@ -376,25 +407,47 @@ describe("createWrtcAudioPeerFactory", () => {
         await pc2.setLocalDescription(answer);
         await pc1.setRemoteDescription(answer);
 
+        await Promise.all([waitConnected(pc1, "pc1"), waitConnected(pc2, "pc2")]);
+
         const tone = new Int16Array(480);
         for (let i = 0; i < 480; i += 1) {
           tone[i] = Math.round(Math.sin((2 * Math.PI * 440 * i) / 48000) * 14000);
         }
-        for (let f = 0; f < 40; f += 1) {
+        const deadline = Date.now() + 6_000;
+        while (Date.now() < deadline && (rxFrames < 10 || maxAbs < 500)) {
           src.onData({ samples: new Int16Array(tone), sampleRate: 48000, bitsPerSample: 16, channelCount: 1, numberOfFrames: 480 });
           await new Promise((r) => setTimeout(r, 10));
         }
-        await new Promise((r) => setTimeout(r, 200));
 
-        if (sink) sink.stop();
+        if (sink) {
+          sink.ondata = null;
+          sink.stop();
+        }
+        dc.close();
         track.stop();
         pc1.close();
         pc2.close();
         if (rxFrames < 10 || maxAbs < 500) {
-          console.error(JSON.stringify({ rxFrames, maxAbs }));
+          console.error(
+            JSON.stringify({
+              rxFrames,
+              maxAbs,
+              pc1: pc1.connectionState,
+              pc2: pc2.connectionState,
+            }),
+          );
           process.exit(2);
         }
-        console.log(JSON.stringify({ ok: true, rxFrames, maxAbs }));
+        return { rxFrames, maxAbs };
+      }
+
+      async function main() {
+        // Run two back-to-back calls to prove clean peer reuse in one long-lived Node process.
+        const first = await runCall();
+        const second = await runCall();
+        console.log(JSON.stringify({ ok: true, rxFrames: first.rxFrames + second.rxFrames, maxAbs: Math.min(first.maxAbs, second.maxAbs) }));
+        // Explicit exit matches the bridge CLI and avoids @roamhq/wrtc's Linux V8 env-teardown finalizer crash.
+        process.exit(0);
       }
       main().catch((err) => { console.error(err); process.exit(1); });
     `;
@@ -402,16 +455,22 @@ describe("createWrtcAudioPeerFactory", () => {
     const result = spawnSync(nodeBin, ["-e", script], {
       cwd: pkgRoot,
       encoding: "utf8",
-      timeout: 15_000,
+      timeout: 20_000,
     });
-    expect(result.status).toBe(0);
+    expect({
+      status: result.status,
+      stderr: result.stderr,
+    }).toEqual({
+      status: 0,
+      stderr: "",
+    });
     const parsed = JSON.parse(result.stdout.trim()) as {
       ok: boolean;
       rxFrames: number;
       maxAbs: number;
     };
     expect(parsed.ok).toBe(true);
-    expect(parsed.rxFrames).toBeGreaterThanOrEqual(10);
+    expect(parsed.rxFrames).toBeGreaterThanOrEqual(20);
     expect(parsed.maxAbs).toBeGreaterThanOrEqual(500);
-  });
+  }, 25_000);
 });
