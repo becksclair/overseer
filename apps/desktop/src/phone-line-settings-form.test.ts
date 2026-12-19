@@ -499,6 +499,10 @@ describe("phone line desktop wiring", () => {
     expect(source).toContain("if (!phoneLineSettings.current()) setPhoneLineBusy(true);");
     expect(source).toContain("phonePassphraseInput.placeholder = view.passphrasePlaceholder");
     expect(source).toContain("phonePassphraseClearButton.hidden = !view.showClearPassphrase");
+    const shell = await read("./desktop-shell.tsx");
+    expect(shell).toContain("if (!(target instanceof Element)) return;");
+    expect(shell).toContain('target.closest("[data-back-to-settings]")');
+    expect(shell).toContain('target.closest("[data-open-phone-line]")');
   });
 
   test("main-runtime handles both phone line channels only from the desktop page", async () => {

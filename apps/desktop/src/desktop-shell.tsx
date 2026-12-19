@@ -769,7 +769,7 @@ createRoot(root).render(
 
 document.addEventListener("click", (event) => {
   const target = event.target;
-  if (!(target instanceof HTMLElement)) return;
+  if (!(target instanceof Element)) return;
   if (target.closest("[data-close-panel]")) setPanel();
   else if (target.closest("[data-back-to-settings]")) setPanel("settings");
   else if (target.closest("[data-open-phone-line]")) setPanel("phone-line");

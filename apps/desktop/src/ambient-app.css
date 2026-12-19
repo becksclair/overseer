@@ -938,6 +938,7 @@ select {
 .device-row .ui-button svg {
   width: 1rem;
   height: 1rem;
+  pointer-events: none;
 }
 .enrollment-card {
   display: grid;

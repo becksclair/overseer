@@ -639,6 +639,11 @@ try {
         await visiblePanel.evaluate((node) => {
           node.scrollTop = 0;
         });
+        await visiblePanel.locator("[data-back-to-settings]").click();
+        await page.locator(".settings-panel:visible .panel-close").waitFor();
+        await page.locator(".settings-panel:visible .panel-close").click();
+        await delay(300);
+        continue;
       } else {
         await page.screenshot({ path: `test-results/${panel}.png` });
       }
