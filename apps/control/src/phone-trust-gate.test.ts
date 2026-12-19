@@ -1313,4 +1313,221 @@ describe("phone trust gate", () => {
       "reveal ZERO personal data, tools, or lockout/cooldown details",
     );
   });
+
+  test("concurrent separate PhoneTrustGate instances cannot bypass shared cross-call throttle budget (S4)", async () => {
+    const releaseFirst = deferred<void>();
+    let verifyCount = 0;
+    const fmt = makeVerifier({
+      onVerify: async () => {
+        verifyCount += 1;
+        if (verifyCount === 1) await releaseFirst.promise;
+      },
+    });
+    const syntheticOwner = "+34600000111";
+    const throttle = new PhoneAuthThrottle({
+      maxFailedAttempts: 2,
+      cooldownScheduleMs: [5 * 60_000],
+      now: () => START_MS,
+    });
+
+    const gates = await Promise.all(
+      ["conc-1", "conc-2", "conc-3", "conc-4"].map((callId) =>
+        createPhoneTrustGate({
+          callId,
+          callerId: syntheticOwner,
+          ownerPhoneNumbers: [syntheticOwner],
+          verifier: fmt.verifier,
+          throttle,
+          now: () => START_MS,
+        }),
+      ),
+    );
+
+    const attempts = gates.map((gate, i) => gate.handleCallerUtterance(`wrong guess ${i}`));
+    releaseFirst.resolve();
+    const results = await Promise.all(attempts);
+
+    // Only 2 attempts may ever reach verifySpokenUtterance; attempts 3 & 4 fail closed on cooldown!
+    expect(fmt.verifiedTexts).toHaveLength(2);
+    expect(results[0]?.outcome).toBe("failed");
+    expect(results[1]).toMatchObject({ outcome: "locked_out", lockoutReason: "cooldown" });
+    expect(results[2]).toMatchObject({ outcome: "locked_out", lockoutReason: "cooldown" });
+    expect(results[3]).toMatchObject({ outcome: "locked_out", lockoutReason: "cooldown" });
+    expect(throttle.checkStatus(syntheticOwner).inCooldown).toBe(true);
+  });
+
+  test("markCallEnded invoked during async scrubPassphrase prevents unlock and preserves throttle state", async () => {
+    const scrubPending = deferred<void>();
+    const fmt = makeVerifier({
+      onScrub: () => scrubPending.promise,
+    });
+    const syntheticOwner = "+34600000111";
+    const throttle = new PhoneAuthThrottle({
+      maxFailedAttempts: 5,
+      now: () => START_MS,
+    });
+    throttle.recordFailedAttempt(syntheticOwner, "prior-call");
+
+    const upgrades: PhoneAuthUpgradeEvent[] = [];
+    const gate = await createPhoneTrustGate({
+      callId: "end-mid-scrub",
+      callerId: syntheticOwner,
+      ownerPhoneNumbers: [syntheticOwner],
+      verifier: fmt.verifier,
+      throttle,
+      now: () => START_MS,
+      onAuthUpgrade: (event) => upgrades.push(event),
+    });
+
+    const inFlight = gate.handleCallerUtterance(PASSPHRASE);
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    // End the call while scrubPassphrase is still awaiting.
+    gate.markCallEnded();
+    scrubPending.resolve();
+
+    const result = await inFlight;
+    expect(result).toMatchObject({
+      outcome: "locked_out",
+      authState: "owner_locked",
+      trustTier: "external_phone",
+      lockedOut: true,
+      sanitizedText: REDACTED_PASSPHRASE_MARKER,
+    });
+    expect(gate.authState).toBe("owner_locked");
+    expect(gate.trustTier).toBe("external_phone");
+    expect(gate.verificationCue).toBeUndefined();
+    expect(upgrades).toEqual([]);
+    // Prior failed attempt must NOT be wiped by an aborted unlock!
+    expect(throttle.checkStatus(syntheticOwner).failedAttemptsInWindow).toBe(1);
+  });
+
+  test("late wrong guess after timeout or markCallEnded mid-await still consumes cross-call throttle budget", async () => {
+    let now = START_MS;
+    const verifyPending = deferred<void>();
+    const fmt = makeVerifier({
+      onVerify: () => verifyPending.promise,
+    });
+    const syntheticOwner = "+34600000111";
+    const throttle = new PhoneAuthThrottle({
+      maxFailedAttempts: 2,
+      cooldownScheduleMs: [5 * 60_000],
+      now: () => now,
+    });
+    throttle.recordFailedAttempt(syntheticOwner, "earlier-call");
+
+    const gate = await createPhoneTrustGate({
+      callId: "late-wrong-guess",
+      callerId: syntheticOwner,
+      ownerPhoneNumbers: [syntheticOwner],
+      verifier: fmt.verifier,
+      throttle,
+      verificationWindowMs: 60_000,
+      now: () => now,
+    });
+
+    const inFlight = gate.handleCallerUtterance("definitely wrong");
+    await Promise.resolve();
+    await Promise.resolve();
+    // Both time out AND end the call before verifySpokenUtterance resolves false.
+    now += 60_000;
+    gate.markCallEnded();
+    verifyPending.resolve();
+
+    const result = await inFlight;
+    expect(result.outcome).toBe("locked_out");
+    expect(gate.authState).toBe("owner_locked");
+    // The late wrong guess MUST still be recorded and activate cross-call cooldown (2/2)!
+    expect(throttle.checkStatus(syntheticOwner).inCooldown).toBe(true);
+    expect(throttle.checkStatus(syntheticOwner).totalLockouts).toBe(1);
+  });
+
+  test("sibling call triggering cooldown mid-await blocks both valid unlock and failing call", async () => {
+    const syntheticOwner = "+34600000111";
+
+    // Subcase A: valid passphrase paused in scrubPassphrase while sibling call activates cooldown
+    const scrubPending = deferred<void>();
+    const fmtA = makeVerifier({ onScrub: () => scrubPending.promise });
+    const throttleA = new PhoneAuthThrottle({
+      maxFailedAttempts: 2,
+      cooldownScheduleMs: [5 * 60_000],
+      now: () => START_MS,
+    });
+    const upgradesA: PhoneAuthUpgradeEvent[] = [];
+    const gateA = await createPhoneTrustGate({
+      callId: "mid-await-unlock",
+      callerId: syntheticOwner,
+      ownerPhoneNumbers: [syntheticOwner],
+      verifier: fmtA.verifier,
+      throttle: throttleA,
+      now: () => START_MS,
+      onAuthUpgrade: (event) => upgradesA.push(event),
+    });
+
+    const unlockInFlight = gateA.handleCallerUtterance(PASSPHRASE);
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    throttleA.recordFailedAttempt(syntheticOwner, "sibling-1");
+    throttleA.recordFailedAttempt(syntheticOwner, "sibling-2");
+    expect(throttleA.checkStatus(syntheticOwner).inCooldown).toBe(true);
+    scrubPending.resolve();
+
+    const resA = await unlockInFlight;
+    expect(resA).toMatchObject({
+      outcome: "locked_out",
+      lockoutReason: "cooldown",
+      authState: "owner_locked",
+      trustTier: "external_phone",
+    });
+    expect(gateA.authState).toBe("owner_locked");
+    expect(gateA.verificationCue).toBeUndefined();
+    expect(upgradesA).toEqual([]);
+    expect(throttleA.checkStatus(syntheticOwner).inCooldown).toBe(true);
+
+    // Subcase B: wrong passphrase paused in verifySpokenUtterance while sibling call activates cooldown
+    const verifyPending = deferred<void>();
+    const fmtB = makeVerifier({ onVerify: () => verifyPending.promise });
+    const throttleB = new PhoneAuthThrottle({
+      maxFailedAttempts: 2,
+      cooldownScheduleMs: [5 * 60_000],
+      now: () => START_MS,
+    });
+    const coordinatorB = new PhoneEnrolledDeviceUnlockCoordinator({ now: () => START_MS });
+    const gateB = await createPhoneTrustGate({
+      callId: "mid-await-fail",
+      callerId: syntheticOwner,
+      ownerPhoneNumbers: [syntheticOwner],
+      verifier: fmtB.verifier,
+      throttle: throttleB,
+      enrolledDeviceUnlock: coordinatorB,
+      now: () => START_MS,
+    });
+    const challengeB = gateB.issueEnrolledDeviceUnlockChallenge("mac-owner-1")!;
+
+    const failInFlight = gateB.handleCallerUtterance("wrong attempt");
+    await Promise.resolve();
+    await Promise.resolve();
+    throttleB.recordFailedAttempt(syntheticOwner, "sibling-3");
+    throttleB.recordFailedAttempt(syntheticOwner, "sibling-4");
+    verifyPending.resolve();
+
+    const resB = await failInFlight;
+    expect(resB).toMatchObject({
+      outcome: "locked_out",
+      lockoutReason: "cooldown",
+      authState: "owner_locked",
+    });
+    expect(gateB.lockedOut).toBe(true);
+    // Outstanding enrolled-device challenge must also be revoked by cooldown lockout.
+    expect(
+      await gateB.unlockViaEnrolledDevice({
+        callId: "mid-await-fail",
+        enrolledDeviceId: "mac-owner-1",
+        oneTimeChallengeNonce: challengeB.oneTimeChallengeNonce,
+        deviceAuthenticated: true,
+      }),
+    ).toMatchObject({ outcome: "locked_out", lockoutReason: "cooldown" });
+  });
 });

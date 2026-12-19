@@ -343,6 +343,7 @@ export class PhoneAuthThrottle {
   readonly #alertCooldownMs: number;
   readonly #now: () => number;
   readonly #onSecurityAlert: ((alert: PhoneAuthSecurityAlert) => void) | undefined;
+  #attemptSerial: Promise<unknown> = Promise.resolve();
 
   constructor(config: PhoneAuthThrottleConfig = {}) {
     this.#store = config.store ?? new InMemoryPhoneAuthThrottleStore();
@@ -604,6 +605,17 @@ export class PhoneAuthThrottle {
   /** Explicitly clears a throttle scope record (admin/test reset). */
   resetScope(scopeKey: string): void {
     this.#store.delete(scopeKey);
+  }
+
+  /**
+   * Serializes an async owner-auth verification or unlock step across concurrent calls sharing
+   * this throttle instance so parallel calls cannot bypass the rolling attempt budget or active
+   * cooldown before earlier attempts finish recording.
+   */
+  serializeAttempt<T>(work: () => Promise<T>): Promise<T> {
+    const run = this.#attemptSerial.then(work);
+    this.#attemptSerial = run.catch(() => undefined);
+    return run;
   }
 
   #limitForScope(scopeKey: string): number {

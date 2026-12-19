@@ -63,6 +63,7 @@ describe("courier delivery matcher (verify_expected_delivery)", () => {
 
   test("requires additional corroboration when caller only matches a scheduled order without corroborating details", async () => {
     const matcher = createCourierDeliveryMatcher({
+      now: () => Date.parse("2026-12-19T09:00:00.000Z"),
       sources: {
         searchEmailReceipts: async () => [
           {
@@ -105,10 +106,12 @@ describe("courier delivery matcher (verify_expected_delivery)", () => {
     expect(singleCue.matchedWindow).toBeUndefined();
     expect(singleCue.guidance).toContain("NEVER alone authorizes revealing private details");
 
-    // Cold caller with zero cues cannot fish for carrier, merchant, or schedule!
+    // Cold caller with zero cues cannot fish for carrier, merchant, schedule, OR parcel count!
     const zeroCues = expectUntrustedMatch(
       await binding.invoke(VERIFY_EXPECTED_DELIVERY_TOOL_NAME, {}, call),
     );
+    expect(zeroCues.matchStatus).toBe("no_expected_match");
+    expect(zeroCues.candidateCount).toBe(0);
     expect(zeroCues.requiresAdditionalCorroboration).toBe(true);
     expect(zeroCues.matchedCarrier).toBeUndefined();
     expect(zeroCues.matchedMerchant).toBeUndefined();
@@ -383,5 +386,487 @@ describe("courier delivery matcher (verify_expected_delivery)", () => {
     ).toMatchObject({
       kind: "unavailable",
     });
+  });
+
+  test("S1: generic package/paquete itemHint never bypasses anti-fishing gate or corroborates", async () => {
+    const matcher = createCourierDeliveryMatcher({
+      now: () => Date.parse("2026-12-19T09:00:00.000Z"),
+      sources: {
+        searchEmailReceipts: async () => [
+          {
+            subject: "SEUR: Tu paquete de Amazon llega hoy",
+            receivedAt: "2026-12-19T07:00:00.000Z",
+          },
+        ],
+        listCalendarDeliveries: async () => [
+          {
+            title: "SEUR Amazon package delivery",
+            start: "2026-12-19T10:00:00+01:00",
+            end: "2026-12-19T14:00:00+01:00",
+          },
+        ],
+      },
+      recipientNames: ["Rebecca", "Rebecca Clair"],
+    });
+    const binding = matcher.bind({ callId: "call-s1", isAuthorized: () => true });
+
+    for (const genericHint of ["package", "paquete", "parcel", "box", "caja"]) {
+      const res = expectUntrustedMatch(
+        await binding.invoke(
+          VERIFY_EXPECTED_DELIVERY_TOOL_NAME,
+          { recipientName: "Rebecca", itemHint: genericHint },
+          call,
+        ),
+      );
+      expect(res.requiresAdditionalCorroboration).toBe(true);
+      expect(res.matchedCarrier).toBeUndefined();
+      expect(res.matchedMerchant).toBeUndefined();
+      expect(res.matchedWindow).toBeUndefined();
+      expect(res.candidateCount).toBe(0);
+    }
+  });
+
+  test("S2/S5/S9 + Bugbot #6-#9: structured window matching, colons, Spanish esta mañana, options.now, and slot withholding", async () => {
+    const nowMs = Date.parse("2026-12-19T08:30:00.000Z");
+    const matcher = createCourierDeliveryMatcher({
+      now: () => nowMs,
+      maxInvocationsPerCall: 12,
+      sources: {
+        listCalendarDeliveries: async () => [
+          {
+            title: "SEUR Amazon delivery",
+            start: "2026-12-19T10:00:00+01:00",
+            end: "2026-12-19T12:00:00+01:00",
+          },
+          {
+            title: "DHL IKEA delivery",
+            start: "2026-12-20T15:00:00+01:00",
+            end: "2026-12-20T18:00:00+01:00",
+          },
+        ],
+      },
+    });
+    const binding = matcher.bind({ callId: "call-windows", isAuthorized: () => true });
+
+    // 1. "today" resolves via options.now to 2026-12-19, matches today's slot, and WITHHOLDS narrow 10:00-12:00 clock!
+    const todayOnly = expectUntrustedMatch(
+      await binding.invoke(
+        VERIFY_EXPECTED_DELIVERY_TOOL_NAME,
+        { deliveryWindowHint: "today" },
+        call,
+      ),
+    );
+    expect(todayOnly.matchStatus).toBe("matched_expected");
+    expect(todayOnly.requiresAdditionalCorroboration).toBe(true);
+    expect(todayOnly.matchedWindow).toBeUndefined();
+    expect(todayOnly.matchedCarrier).toBeUndefined();
+
+    // 2. Garbage/single-char window hints ("-", "2", "a") NEVER match via raw substring!
+    for (const badHint of ["-", "2", "a"]) {
+      const bad = expectUntrustedMatch(
+        await binding.invoke(
+          VERIFY_EXPECTED_DELIVERY_TOOL_NAME,
+          { deliveryWindowHint: badHint },
+          call,
+        ),
+      );
+      expect(bad.matchStatus).toBe("no_expected_match");
+    }
+
+    // 3. Explicit ISO date & colon-bearing clock hints ("2026-12-19", "today 10:30") are preserved and match accurately.
+    const explicitDateOnly = expectUntrustedMatch(
+      await binding.invoke(
+        VERIFY_EXPECTED_DELIVERY_TOOL_NAME,
+        { deliveryWindowHint: "2026-12-19" },
+        call,
+      ),
+    );
+    expect(explicitDateOnly.matchStatus).toBe("matched_expected");
+    expect(explicitDateOnly.matchedWindow).toBeUndefined();
+
+    const exactClock = expectUntrustedMatch(
+      await binding.invoke(
+        VERIFY_EXPECTED_DELIVERY_TOOL_NAME,
+        { deliveryWindowHint: "today 10:30" },
+        call,
+      ),
+    );
+    expect(exactClock.matchStatus).toBe("matched_expected");
+    expect(exactClock.matchedWindow).toBe("2026-12-19 10:00-12:00");
+
+    const nonOverlappingClock = expectUntrustedMatch(
+      await binding.invoke(
+        VERIFY_EXPECTED_DELIVERY_TOOL_NAME,
+        { deliveryWindowHint: "today 16:00-18:00" },
+        call,
+      ),
+    );
+    expect(nonOverlappingClock.matchStatus).toBe("no_expected_match");
+
+    // 4. Spanish "esta mañana" / "hoy por la mañana" mean today morning (NOT tomorrow)!
+    const estaManana = expectUntrustedMatch(
+      await binding.invoke(
+        VERIFY_EXPECTED_DELIVERY_TOOL_NAME,
+        { carrier: "SEUR", deliveryWindowHint: "esta mañana" },
+        call,
+      ),
+    );
+    expect(estaManana.matchStatus).toBe("matched_expected");
+    expect(estaManana.matchedCarrier).toBe("SEUR");
+    // Uncorroborated coarse part-of-day still withholds exact 10:00-12:00 clock!
+    expect(estaManana.matchedWindow).toBeUndefined();
+
+    // "esta mañana" must NOT match tomorrow's DHL slot!
+    const estaMananaWrong = expectUntrustedMatch(
+      await binding.invoke(
+        VERIFY_EXPECTED_DELIVERY_TOOL_NAME,
+        { carrier: "DHL", deliveryWindowHint: "esta mañana" },
+        call,
+      ),
+    );
+    expect(estaMananaWrong.matchStatus).toBe("unexpected_possible");
+
+    // 5. Spanish "mañana por la tarde" / "para mañana" mean tomorrow afternoon (matches DHL 2026-12-20 15:00-18:00)!
+    const mananaTarde = expectUntrustedMatch(
+      await binding.invoke(
+        VERIFY_EXPECTED_DELIVERY_TOOL_NAME,
+        { carrier: "DHL", deliveryWindowHint: "mañana por la tarde" },
+        call,
+      ),
+    );
+    expect(mananaTarde.matchStatus).toBe("matched_expected");
+    expect(mananaTarde.matchedCarrier).toBe("DHL");
+
+    const mananaTardeWrongCarrier = expectUntrustedMatch(
+      await binding.invoke(
+        VERIFY_EXPECTED_DELIVERY_TOOL_NAME,
+        { carrier: "SEUR", deliveryWindowHint: "mañana por la tarde" },
+        call,
+      ),
+    );
+    expect(mananaTardeWrongCarrier.matchStatus).toBe("unexpected_possible");
+  });
+
+  test("S3: blocks arbitrary Fastmail inbox subject oracle and undefined carrier/merchant window matches", async () => {
+    const subjectsQueried: string[] = [];
+    const fakeFastmail: FastmailReadBinding = {
+      bind: () => ({
+        tools: [
+          {
+            name: fastmailReadToolName,
+            description: "fake fastmail",
+            inputSchema: z.strictObject({ subject: z.string() }),
+          },
+        ],
+        async invoke(_name, args) {
+          subjectsQueried.push((args as { subject: string }).subject);
+          return {
+            kind: "untrusted",
+            source: "fastmail",
+            data: { matches: [], incomplete: false },
+          };
+        },
+      }),
+    };
+
+    const matcher = createCourierDeliveryMatcher({
+      now: () => Date.parse("2026-12-19T09:00:00.000Z"),
+      sources: {
+        searchEmailReceipts: createFastmailCourierEmailSource(fakeFastmail, () => true),
+        // Generic delivery event with NO merchant/carrier specified:
+        listCalendarDeliveries: async () => [
+          {
+            title: "Parcel delivery",
+            start: "2026-12-19T10:00:00+01:00",
+            end: "2026-12-19T12:00:00+01:00",
+          },
+        ],
+      },
+    });
+    const binding = matcher.bind({ callId: "call-s3", isAuthorized: () => true });
+
+    const bankProbe = expectUntrustedMatch(
+      await binding.invoke(
+        VERIFY_EXPECTED_DELIVERY_TOOL_NAME,
+        { merchant: "Santander", deliveryWindowHint: "today" },
+        call,
+      ),
+    );
+    expect(bankProbe.matchStatus).toBe("no_expected_match");
+    // Fastmail MUST NOT have queried arbitrary caller terms like "Santander"!
+    expect(subjectsQueried).not.toContain("Santander");
+    expect(subjectsQueried).toEqual(["Amazon", "delivery", "entrega"]);
+
+    const taxProbe = expectUntrustedMatch(
+      await binding.invoke(
+        VERIFY_EXPECTED_DELIVERY_TOOL_NAME,
+        { carrier: "Hacienda", deliveryWindowHint: "today" },
+        call,
+      ),
+    );
+    expect(taxProbe.matchStatus).toBe("unexpected_possible");
+    expect(subjectsQueried).not.toContain("Hacienda");
+  });
+
+  test("S6 + Bugbot #11: Fastmail outage/denial returns unavailable and truncated pages propagate incomplete", async () => {
+    const failingFastmail: FastmailReadBinding = {
+      bind: () => ({
+        tools: [
+          {
+            name: fastmailReadToolName,
+            description: "failing fastmail",
+            inputSchema: z.strictObject({ subject: z.string() }),
+          },
+        ],
+        async invoke() {
+          return { kind: "unavailable", reason: "Fastmail timeout" };
+        },
+      }),
+    };
+
+    const onlyEmailMatcher = createCourierDeliveryMatcher({
+      sources: {
+        searchEmailReceipts: createFastmailCourierEmailSource(failingFastmail, () => true),
+      },
+    });
+    const emailBinding = onlyEmailMatcher.bind({ callId: "call-outage", isAuthorized: () => true });
+    expect(
+      await emailBinding.invoke(VERIFY_EXPECTED_DELIVERY_TOOL_NAME, { carrier: "SEUR" }, call),
+    ).toMatchObject({ kind: "unavailable" });
+
+    // Mixed sources: Fastmail fails while calendar succeeds -> "email" is omitted from sourcesChecked!
+    const mixedMatcher = createCourierDeliveryMatcher({
+      sources: {
+        searchEmailReceipts: createFastmailCourierEmailSource(failingFastmail, () => true),
+        listCalendarDeliveries: async () => [],
+      },
+    });
+    const mixedBinding = mixedMatcher.bind({ callId: "call-mixed", isAuthorized: () => true });
+    const mixed = expectUntrustedMatch(
+      await mixedBinding.invoke(VERIFY_EXPECTED_DELIVERY_TOOL_NAME, { carrier: "SEUR" }, call),
+    );
+    expect(mixed.sourcesChecked).toEqual(["calendar"]);
+
+    // Truncated Fastmail page propagates `incomplete: true` and notes truncation in guidance!
+    const truncatedFastmail: FastmailReadBinding = {
+      bind: () => ({
+        tools: [
+          {
+            name: fastmailReadToolName,
+            description: "truncated fastmail",
+            inputSchema: z.strictObject({ subject: z.string() }),
+          },
+        ],
+        async invoke() {
+          return {
+            kind: "untrusted",
+            source: "fastmail",
+            data: { matches: [], incomplete: true },
+          };
+        },
+      }),
+    };
+    const truncatedMatcher = createCourierDeliveryMatcher({
+      sources: {
+        searchEmailReceipts: createFastmailCourierEmailSource(truncatedFastmail, () => true),
+      },
+    });
+    const truncBinding = truncatedMatcher.bind({ callId: "call-trunc", isAuthorized: () => true });
+    const truncData = expectUntrustedMatch(
+      await truncBinding.invoke(VERIFY_EXPECTED_DELIVERY_TOOL_NAME, { merchant: "Amazon" }, call),
+    );
+    expect(truncData.incomplete).toBe(true);
+    expect(truncData.guidance).toContain("truncated/incomplete");
+  });
+
+  test("S7: personal non-delivery calendar events and pointers with merchant names are ignored", async () => {
+    const matcher = createCourierDeliveryMatcher({
+      now: () => Date.parse("2026-12-19T09:00:00.000Z"),
+      sources: {
+        listCalendarDeliveries: async () => [
+          {
+            title: "IKEA with Alex",
+            start: "2026-12-19T11:00:00+01:00",
+            end: "2026-12-19T13:00:00+01:00",
+          },
+          {
+            title: "Mercadona run",
+            start: "2026-12-19T16:00:00+01:00",
+            end: "2026-12-19T17:00:00+01:00",
+          },
+          {
+            title: "Dinner near El Corte Inglés",
+            start: "2026-12-19T20:00:00+01:00",
+            end: "2026-12-19T22:00:00+01:00",
+          },
+        ],
+        searchDeliveryPointers: async () => [
+          { source: "obsidian", snippet: "Mercadona shopping list: oat milk and coffee" },
+          { source: "hindsight", snippet: "Visited IKEA with Alex last weekend" },
+        ],
+      },
+    });
+    const binding = matcher.bind({ callId: "call-s7", isAuthorized: () => true });
+
+    for (const merchant of ["IKEA", "Mercadona", "El Corte Inglés"]) {
+      const res = expectUntrustedMatch(
+        await binding.invoke(VERIFY_EXPECTED_DELIVERY_TOOL_NAME, { merchant }, call),
+      );
+      expect(res.matchStatus).toBe("no_expected_match");
+      expect(res.candidateCount).toBe(0);
+    }
+  });
+
+  test("S8 + Bugbot #4/#5: post-scrub authorization recheck blocks cached return and concurrent calls honor cap", async () => {
+    let authorized = true;
+    let scrubGate: (() => void) | undefined;
+    let sourceCalls = 0;
+
+    const matcher = createCourierDeliveryMatcher({
+      maxInvocationsPerCall: 2,
+      asyncScrubber: async (text) => {
+        if (scrubGate) {
+          await new Promise<void>((resolve) => {
+            const release = scrubGate;
+            scrubGate = undefined;
+            setTimeout(() => {
+              release?.();
+              resolve();
+            }, 5);
+          });
+        }
+        return text;
+      },
+      sources: {
+        searchEmailReceipts: async () => {
+          sourceCalls += 1;
+          return [{ subject: "UPS delivery today", receivedAt: "2026-12-19T09:00:00Z" }];
+        },
+      },
+    });
+
+    const binding = matcher.bind({ callId: "call-s8-auth", isAuthorized: () => authorized });
+    // Populate cache while authorized
+    expectUntrustedMatch(
+      await binding.invoke(VERIFY_EXPECTED_DELIVERY_TOOL_NAME, { carrier: "UPS" }, call),
+    );
+    expect(sourceCalls).toBe(1);
+
+    // Revoke authorization mid-scrub -> cached result MUST NOT be returned!
+    scrubGate = () => {
+      authorized = false;
+    };
+    const revokedReply = await binding.invoke(
+      VERIFY_EXPECTED_DELIVERY_TOOL_NAME,
+      { carrier: "UPS" },
+      call,
+    );
+    expect(revokedReply).toMatchObject({ kind: "denied" });
+
+    // Concurrent calls racing past maxInvocationsPerCall (cap = 2) with distinct queries
+    let concurrentSources = 0;
+    const concMatcher = createCourierDeliveryMatcher({
+      maxInvocationsPerCall: 2,
+      asyncScrubber: async (text) => {
+        await Bun.sleep(5);
+        return text;
+      },
+      sources: {
+        searchEmailReceipts: async () => {
+          concurrentSources += 1;
+          return [];
+        },
+      },
+    });
+    const concBinding = concMatcher.bind({ callId: "call-s8-conc", isAuthorized: () => true });
+    const replies = await Promise.all(
+      ["SEUR", "DHL", "UPS", "GLS", "MRW"].map((carrier) =>
+        concBinding.invoke(VERIFY_EXPECTED_DELIVERY_TOOL_NAME, { carrier }, call),
+      ),
+    );
+    expect(concurrentSources).toBe(2);
+    expect(replies.filter((r) => (r as { kind?: string }).kind === "denied")).toHaveLength(3);
+  });
+
+  test("S10: explicit candidate recipientHint takes precedence over fallback allowedRecipientNames", async () => {
+    const matcher = createCourierDeliveryMatcher({
+      recipientNames: ["Rebecca", "Rebecca Clair"],
+      sources: {
+        searchEmailReceipts: async () => [
+          {
+            subject: "Amazon.es delivery via SEUR",
+            merchant: "Amazon",
+            carrier: "SEUR",
+            recipientHint: "Alex",
+          },
+        ],
+      },
+    });
+    const binding = matcher.bind({ callId: "call-s10", isAuthorized: () => true });
+
+    // Caller says Rebecca, but parcel is explicitly addressed to Alex -> NOT corroborated!
+    const wrongRecipient = expectUntrustedMatch(
+      await binding.invoke(
+        VERIFY_EXPECTED_DELIVERY_TOOL_NAME,
+        { merchant: "Amazon", recipientName: "Rebecca" },
+        call,
+      ),
+    );
+    expect(wrongRecipient.requiresAdditionalCorroboration).toBe(true);
+
+    // Caller says Alex -> matches explicit recipientHint and corroborates!
+    const rightRecipient = expectUntrustedMatch(
+      await binding.invoke(
+        VERIFY_EXPECTED_DELIVERY_TOOL_NAME,
+        { merchant: "Amazon", recipientName: "Alex" },
+        call,
+      ),
+    );
+    expect(rightRecipient.requiresAdditionalCorroboration).toBe(false);
+  });
+
+  test("Bugbot #10 & #12: distinct same-carrier email parcels stay ambiguous_multiple and uncued queries hide candidateCount", async () => {
+    const matcher = createCourierDeliveryMatcher({
+      now: () => Date.parse("2026-12-19T09:00:00.000Z"),
+      sources: {
+        searchEmailReceipts: async () => [
+          {
+            subject: "SEUR: Pedido de Amazon en reparto hoy",
+            receivedAt: "2026-12-19T07:00:00Z",
+          },
+          {
+            subject: "SEUR: Tu paquete de Amazon #408-0000000-1122334 en reparto hoy",
+            receivedAt: "2026-12-19T08:00:00Z",
+          },
+        ],
+      },
+    });
+    const binding = matcher.bind({ callId: "call-bugbot-10-12", isAuthorized: () => true });
+
+    // Two distinct same-carrier/same-merchant emails (one missing orderRef) MUST NOT collapse!
+    const multi = expectUntrustedMatch(
+      await binding.invoke(
+        VERIFY_EXPECTED_DELIVERY_TOOL_NAME,
+        { carrier: "SEUR", merchant: "Amazon" },
+        call,
+      ),
+    );
+    expect(multi.matchStatus).toBe("ambiguous_multiple");
+    expect(multi.candidateCount).toBe(2);
+    expect(multi.requiresAdditionalCorroboration).toBe(true);
+
+    // Uncued query (downstairs only) MUST NOT reveal candidateCount = 2!
+    const uncued = expectUntrustedMatch(
+      await binding.invoke(
+        VERIFY_EXPECTED_DELIVERY_TOOL_NAME,
+        { callerLocationHint: "downstairs" },
+        call,
+      ),
+    );
+    expect(uncued.matchStatus).toBe("unexpected_possible");
+    expect(uncued.candidateCount).toBe(0);
+    expect(uncued.requiresAdditionalCorroboration).toBe(true);
+    expect(uncued.matchedCarrier).toBeUndefined();
+    expect(uncued.matchedMerchant).toBeUndefined();
   });
 });
