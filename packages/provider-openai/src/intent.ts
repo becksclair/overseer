@@ -147,11 +147,11 @@ const IDLE_CHOICES = [
   },
 ];
 
-/** Replaces the screen wording while her camera is on. */
+/** Replaces the screen wording while her camera is on. Live-view questions stay `none` (native video). */
 const CAMERA_CHOICE = {
   value: "visual",
   description:
-    "Asks about something the camera shows or has shown: what or who is there, where something is or went, what she or someone else is holding, doing or just did, how many, what colour, what a label says, or simply to look (such as 'where did I put the spoon?', 'is the tap still running?' or 'what do you think of this?')",
+    "Asks for historical camera lookback from earlier in the call (such as 'where did I put the spoon earlier?', 'did I already add the salt?', or 'what was on the counter a few minutes ago?'), fine-text OCR / tiny labels / receipts / serial numbers, or an outdoor place / building / landmark lookup. Excludes live-view questions about what is currently visible right now (choose none for those, since the voice model sees live video directly).",
 };
 
 const HANGUP_MIN_CONFIDENCE = 0.7;
@@ -408,8 +408,18 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
     ];
     let choices: Choice[] = activeTask ? activeChoices : idleChoices;
     const askCamera = cameraOn && allowVisual && !desktopMode;
-    if (askCamera)
-      choices = choices.map((choice) => (choice.value === "visual" ? CAMERA_CHOICE : choice));
+    if (askCamera) {
+      choices = choices.map((choice) => {
+        if (choice.value === "visual") return CAMERA_CHOICE;
+        if (choice.value === "none") {
+          return {
+            value: "none",
+            description: `${choice.description}, or a live-view question about what is currently visible in her live camera right now (such as 'what am I holding?', 'what colour is this?', 'who is here?', or 'what do you think of this?')`,
+          };
+        }
+        return choice;
+      });
+    }
     const ordinaryContext =
       desktopMode === "read" &&
       !desktopActive &&
@@ -563,7 +573,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
             ? [
                 {
                   role: "developer" as const,
-                  text: "Her camera is on, and the assistant can see what it shows and look back over the last several minutes. Anything she asks about the things, places, people or events around her is visual.",
+                  text: "Her live camera video is on and the voice model sees the live view directly. Questions about what is currently visible right now stay none so the voice model answers directly. Choose visual ONLY for historical lookback from earlier in the call, fine-text OCR (tiny labels, receipts, serial numbers, dense text), or outdoor place/landmark lookups.",
                 },
               ]
             : []),

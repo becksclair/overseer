@@ -166,7 +166,7 @@ test("Analysis Mode inspect_usage_cost reports call and monthly rollups and reje
         analysisMode: true,
         standby: false,
         desktopAccess: { mode: "off", expired: false, held: false },
-        camera: { active: false, affectEnabled: false },
+        camera: { active: false },
         tasks: {},
         availableReplayTools: [],
       }),

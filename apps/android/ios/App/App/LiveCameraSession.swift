@@ -122,6 +122,7 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
   private var desiredFacingDuringBurst: String?
   private var pendingSwitchCompletions: [@MainActor (Result<String, Error>) -> Void] = []
   private var activeBurst: GeospatialBurstLocalizer?
+  private var identityHintPostTask: Task<Bool, Never>?
 
   // CoreMotion + CoreLocation state protected by `sensorLock`.
   private let sensorLock = NSLock()
@@ -344,14 +345,17 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
     bindGeneration += 1
     pendingUpload = nil
     let burstToCancel = activeBurst
+    let identityHintToCancel = identityHintPostTask
     let pendingSwitches = pendingSwitchCompletions
     activeBurst = nil
+    identityHintPostTask = nil
     pendingSwitchCompletions.removeAll()
     desiredFacingDuringBurst = nil
     VoicePeerVideoBridge.shared.detachCamera(token: videoSessionToken)
     stateLock.unlock()
 
     burstToCancel?.cancel()
+    identityHintToCancel?.cancel()
     if !pendingSwitches.isEmpty {
       DispatchQueue.main.async {
         let err = DeviceError("Camera is closed", "CANCELLED")
@@ -1369,6 +1373,41 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
       width: max(1, Int(finalExtent.width)),
       height: max(1, Int(finalExtent.height))
     )
+  }
+
+  func postIdentityHint(hintData: Data) async -> Bool {
+    guard hintData.count <= 4 * 1024 else { return false }
+    let task: Task<Bool, Never>? = stateLock.withLock {
+      if closed || terminalCallbackSent || identityHintPostTask != nil {
+        return nil
+      }
+      let created = Task<Bool, Never> { [device, sessionId, connectionEpoch, cameraId] in
+        do {
+          let encodedSession = try DeviceAPI.component(sessionId)
+          var request = try device.request("/v1/sessions/\(encodedSession)/camera/identity-hint")
+          request.httpMethod = "POST"
+          request.timeoutInterval = 8
+          request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+          request.setValue(String(connectionEpoch), forHTTPHeaderField: "X-Connection-Epoch")
+          request.setValue(cameraId, forHTTPHeaderField: "X-Camera-Id")
+          request.httpBody = hintData
+          let (_, response) = try await DeviceAPI.session.data(for: request)
+          guard !Task.isCancelled, let http = response as? HTTPURLResponse else { return false }
+          return (200..<300).contains(http.statusCode)
+        } catch {
+          return false
+        }
+      }
+      identityHintPostTask = created
+      return created
+    }
+    guard let task else { return false }
+    let ok = await task.value
+    let stillOpen = stateLock.withLock {
+      if identityHintPostTask == task { identityHintPostTask = nil }
+      return !closed && !terminalCallbackSent
+    }
+    return ok && stillOpen
   }
 
   private func uploadFrame(_ item: PendingUpload) async -> Bool {

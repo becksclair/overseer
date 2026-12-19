@@ -2,8 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { mkdtemp, stat, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { OwnerEmbedding } from "@overseer/camera-affect";
-import type { FaceLandmark } from "./camera-affect-visual.ts";
+import type { OwnerEmbedding } from "@overseer/camera-vision";
+import type { FaceLandmark } from "./face-detection.ts";
 import {
   ARCFACE_112_TEMPLATE,
   FACE_CROP_PIXELS,

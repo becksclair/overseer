@@ -367,7 +367,7 @@ test("BrainSubagentCoordinator handles list_plugins, delta cues, warm follow-up 
         analysisMode: true,
         standby: false,
         desktopAccess: { mode: "off", expired: false, held: false },
-        camera: { active: false, affectEnabled: false },
+        camera: { active: false },
         tasks: {},
         availableReplayTools: ["list_plugins", "list_agents", "read_agent"],
       }),

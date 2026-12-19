@@ -499,7 +499,7 @@ describe("Control WebSocket client.live_video.stats fencing, schema, and lifecyc
     const disableRes = await fetch(`${base}/settings/camera`, {
       method: "PUT",
       headers: adminHeaders,
-      body: JSON.stringify({ expectedRevision: 1, camera_enabled: false, affect_enabled: false }),
+      body: JSON.stringify({ expectedRevision: 1, camera_enabled: false }),
     });
     expect(disableRes.status).toBe(200);
     expect(cameraClosed).toBe(1);

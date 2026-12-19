@@ -1,19 +1,15 @@
 /**
- * Local opt-in owner-only face gate for the camera affect-awareness pipeline.
+ * Local opt-in owner-only face gate for multi-person owner-identity hinting.
  *
- * Only the enrolled owner's face may produce facial features. Faces are aligned to a 112x112
- * similarity crop, embedded locally (ONNX ArcFace/SFace-style model or an injected embedder), and
- * compared by cosine similarity against the locally stored owner embedding. Embeddings are
- * re-verified at ~2 Hz while in-between frames track the matched face by bounding-box IoU at
- * 15 fps. Embedding vectors are never logged.
+ * Faces are aligned to a 112x112 similarity crop, embedded locally (ONNX ArcFace/SFace-style model
+ * or an injected embedder), and compared by cosine similarity against the locally stored owner
+ * embedding. Embeddings are re-verified at ~2 Hz while in-between frames track the matched face by
+ * bounding-box IoU. Embedding vectors are never logged.
  */
-import {
-  AFFECT_DEFAULTS,
-  type OwnerEmbedding,
-  type OwnerGateResult,
-  type SceneMs,
-} from "@overseer/camera-affect";
-import type { FaceBox, FaceLandmark } from "./camera-affect-visual.ts";
+import type { OwnerEmbedding, OwnerGateResult, SceneMs } from "@overseer/camera-vision";
+import type { FaceBox, FaceLandmark } from "./face-detection.ts";
+
+export const DEFAULT_OWNER_MATCH_THRESHOLD = 0.42;
 
 export interface Point2 {
   x: number;
@@ -365,6 +361,7 @@ export interface OwnerGateFrame {
 
 export interface OwnerFaceGate {
   evaluate(frame: OwnerGateFrame): OwnerGateResult;
+  whenIdle(): Promise<void>;
   needsPixels(atMs: number): boolean;
   setEmbedding(embedding: OwnerEmbedding | null): void;
   setEnabled(enabled: boolean): void;
@@ -404,7 +401,7 @@ function isThenable<T>(value: T | Promise<T>): value is Promise<T> {
 
 export function createOwnerFaceGate(options: OwnerFaceGateOptions = {}): OwnerFaceGate {
   const embedder = options.embedder;
-  const threshold = options.threshold ?? AFFECT_DEFAULTS.ownerMatchThreshold;
+  const threshold = options.threshold ?? DEFAULT_OWNER_MATCH_THRESHOLD;
   const margin = options.margin ?? 0.05;
   const reverifyIntervalMs = Math.max(0, options.reverifyIntervalMs ?? 500);
   const trackingIouThreshold = clamp01(options.trackingIouThreshold ?? 0.45);
@@ -419,7 +416,7 @@ export function createOwnerFaceGate(options: OwnerFaceGateOptions = {}): OwnerFa
   let verification:
     | { token: number; atMs: SceneMs; boxes: FaceBox[]; similarities: number[] }
     | undefined;
-  let pending: { token: number; boxes: FaceBox[] } | undefined;
+  let pending: { token: number; boxes: FaceBox[]; promise: Promise<void> } | undefined;
   let tokenSeq = 0;
   let generation = 0;
   let matchedTrack:
@@ -485,8 +482,7 @@ export function createOwnerFaceGate(options: OwnerFaceGateOptions = {}): OwnerFa
       return;
     }
 
-    pending = { token, boxes };
-    Promise.all(results.map((result) => Promise.resolve(result)))
+    const promise = Promise.all(results.map((result) => Promise.resolve(result)))
       .then((vectors) => vectors.map((vector) => similarityFor(vector)))
       .then(
         (similarities) => {
@@ -504,6 +500,7 @@ export function createOwnerFaceGate(options: OwnerFaceGateOptions = {}): OwnerFa
           lastVerifyAtMs = undefined;
         },
       );
+    pending = { token, boxes, promise };
   };
 
   const findTrackedFace = (
@@ -667,6 +664,10 @@ export function createOwnerFaceGate(options: OwnerFaceGateOptions = {}): OwnerFa
         ...(bestSimilarity !== undefined ? { similarity: bestSimilarity } : {}),
         faceCount,
       };
+    },
+
+    whenIdle(): Promise<void> {
+      return pending?.promise ?? Promise.resolve();
     },
 
     needsPixels(atMs: SceneMs): boolean {

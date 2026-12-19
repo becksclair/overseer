@@ -7,35 +7,25 @@ type ControlResponse =
 export interface CameraSettingsView {
   cameraChecked: boolean;
   cameraDisabled: boolean;
-  affectChecked: boolean;
-  affectDisabled: boolean;
   note: string;
 }
 
 export function cameraSettingsView(setting: CameraSettings, busy = false): CameraSettingsView {
   const cameraActive = setting.camera_capable && setting.camera_enabled;
-  const affectActive = cameraActive && setting.affect_capable && setting.affect_enabled;
   let note = "Applies immediately to voice calls.";
   if (!setting.camera_capable) {
-    note = "Unavailable — configure a Fireworks key in daemon.env (or remove OVERSEER_CAMERA=0).";
+    note = "Unavailable — remove OVERSEER_CAMERA=0 in daemon.env to enable live camera.";
   } else if (!setting.camera_enabled) {
-    note = "Camera and affect awareness are off.";
-  } else if (!setting.affect_capable) {
-    note = "Camera is on; affect awareness is unavailable (disabled via OVERSEER_CAMERA_AFFECT=0).";
-  } else if (!setting.affect_enabled) {
-    note = "Camera is on; affect awareness is off.";
+    note = "Camera is off.";
   }
   return {
     cameraChecked: cameraActive,
     cameraDisabled: busy || !setting.camera_capable,
-    affectChecked: affectActive,
-    affectDisabled:
-      busy || !setting.camera_capable || !setting.affect_capable || !setting.camera_enabled,
     note,
   };
 }
 
-/** Loads and toggles the daemon's camera and affect-awareness settings immediately on change. */
+/** Loads and toggles the daemon's live camera setting immediately on change. */
 export function cameraSettingsForm(io: {
   get(): Promise<ControlResponse>;
   put(body: unknown): Promise<ControlResponse>;
@@ -70,10 +60,9 @@ export function cameraSettingsForm(io: {
     return loadInternal(false);
   }
 
-  async function update(next: { cameraEnabled?: boolean; affectEnabled?: boolean }): Promise<void> {
+  async function update(next: { cameraEnabled?: boolean }): Promise<void> {
     if (!current || saving) return;
     const cameraEnabled = next.cameraEnabled ?? current.camera_enabled;
-    const affectEnabled = next.affectEnabled ?? current.affect_enabled;
     epoch += 1;
     saving = true;
     io.render(cameraSettingsView(current, true));
@@ -82,7 +71,6 @@ export function cameraSettingsForm(io: {
       const result = await io.put({
         expectedRevision: current.revision,
         camera_enabled: cameraEnabled,
-        affect_enabled: affectEnabled,
       });
       if (result.available) {
         const saved = show(result.body, false);

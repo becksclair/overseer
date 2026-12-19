@@ -899,7 +899,7 @@ describe("OpenAiLiveGateway", () => {
     },
   );
 
-  test("Decisions hangup verdict emits end_voice_call via early camera glance when camera is on", async () => {
+  test("Decisions hangup verdict emits end_voice_call when camera is on", async () => {
     const live = harness({ intent: "hangup" });
     await live.start();
     live.gateway.noteCamera("voice-1", { kind: "on" });

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { cameraSettingsSchema } from "@overseer/protocol";
 import { Ledger, SCHEMA_VERSION } from "./ledger.ts";
 import { createControlService } from "./service.ts";
 
@@ -18,7 +19,7 @@ function makeTempLedgerPath() {
 }
 
 describe("camera settings persistence and HTTP routes", () => {
-  test("migrates from schema 56 with camera and affect enabled by default", () => {
+  test("migrates from schema 56 with camera enabled by default", () => {
     const dbPath = makeTempLedgerPath();
     const first = new Ledger(dbPath);
     first.database.exec("DROP TABLE camera_settings; PRAGMA user_version = 56");
@@ -32,13 +33,55 @@ describe("camera settings persistence and HTTP routes", () => {
     expect(upgraded.cameraSettings()).toEqual({
       revision: 1,
       cameraEnabled: true,
-      affectEnabled: true,
     });
   });
 
-  test("toggles camera and affect live via /v1/settings/camera and closes active sessions when turned off", async () => {
+  test("reads, initializes, and updates a legacy SQLite camera_settings table with affect_enabled NOT NULL", () => {
+    const dbPath = makeTempLedgerPath();
+    const first = new Ledger(dbPath);
+    first.database.exec(`
+      DROP TABLE camera_settings;
+      CREATE TABLE camera_settings (
+        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+        camera_enabled INTEGER NOT NULL CHECK (camera_enabled IN (0, 1)),
+        affect_enabled INTEGER NOT NULL CHECK (affect_enabled IN (0, 1)),
+        revision INTEGER NOT NULL CHECK (revision >= 1),
+        updated_at TEXT NOT NULL
+      ) STRICT;
+      PRAGMA user_version = 56;
+    `);
+    first.close();
+
+    // Empty legacy table with affect_enabled NOT NULL initializes cleanly during migration.
+    const emptyOpened = new Ledger(dbPath);
+    expect(emptyOpened.cameraSettings()).toEqual({
+      revision: 1,
+      cameraEnabled: true,
+    });
+    // Existing row with affect_enabled = 1 reads and updates without violating NOT NULL.
+    emptyOpened.database
+      .query("UPDATE camera_settings SET affect_enabled = 1, revision = 3 WHERE singleton = 1")
+      .run();
+    emptyOpened.close();
+
+    const reopened = new Ledger(dbPath);
+    closers.push(() => reopened.close());
+    expect(reopened.cameraSettings()).toEqual({
+      revision: 3,
+      cameraEnabled: true,
+    });
+    expect(reopened.setCameraSettings(3, { cameraEnabled: false })).toEqual({
+      revision: 4,
+      cameraEnabled: false,
+    });
+    expect(reopened.cameraSettings()).toEqual({
+      revision: 4,
+      cameraEnabled: false,
+    });
+  });
+
+  test("toggles camera live via /v1/settings/camera and closes active sessions when turned off", async () => {
     let cameraClosed = 0;
-    let affectClosed = 0;
     const ledger = new Ledger(makeTempLedgerPath());
     closers.push(() => ledger.close());
     const service = createControlService({
@@ -58,13 +101,6 @@ describe("camera settings persistence and HTTP routes", () => {
           cameraClosed += 1;
         },
       },
-      cameraAffect: {
-        handleTrigger: async () => ({ accepted: true }),
-        closeSession: () => {},
-        closeAll: () => {
-          affectClosed += 1;
-        },
-      },
       canStartCamera: () => true,
     });
     closers.push(() => service.close());
@@ -82,70 +118,86 @@ describe("camera settings persistence and HTTP routes", () => {
     expect(initial).toEqual({
       revision: 1,
       camera_enabled: true,
-      affect_enabled: true,
       camera_capable: true,
-      affect_capable: true,
     });
     expect(await (await fetch(`${base}/camera`, { headers: adminHeaders })).json()).toEqual({
       available: true,
-      affectAvailable: true,
     });
 
-    // Turn affect off while keeping camera on -> closes affect sessions only.
-    const affectOff = await fetch(`${base}/settings/camera`, {
+    // Turn camera off -> closes active camera sessions and hides /v1/camera.
+    const cameraOff = await fetch(`${base}/settings/camera`, {
       method: "PUT",
       headers: adminHeaders,
-      body: JSON.stringify({ expectedRevision: 1, camera_enabled: true, affect_enabled: false }),
+      body: JSON.stringify({ expectedRevision: 1, camera_enabled: false }),
     });
-    expect(affectOff.status).toBe(200);
-    expect(await affectOff.json()).toEqual({
+    expect(cameraOff.status).toBe(200);
+    expect(await cameraOff.json()).toEqual({
       revision: 2,
-      camera_enabled: true,
-      affect_enabled: false,
+      camera_enabled: false,
       camera_capable: true,
-      affect_capable: true,
     });
-    expect(cameraClosed).toBe(0);
-    expect(affectClosed).toBe(1);
+    expect(cameraClosed).toBe(1);
     expect(await (await fetch(`${base}/camera`, { headers: adminHeaders })).json()).toEqual({
-      available: true,
+      available: false,
     });
 
     // Stale revision fails cleanly with 409 and current state.
     const conflict = await fetch(`${base}/settings/camera`, {
       method: "PUT",
       headers: adminHeaders,
-      body: JSON.stringify({ expectedRevision: 1, camera_enabled: false, affect_enabled: false }),
+      body: JSON.stringify({ expectedRevision: 1, camera_enabled: true }),
     });
     expect(conflict.status).toBe(409);
     expect(await conflict.json()).toMatchObject({
       error: { code: "revision_conflict" },
-      current: { revision: 2, camera_enabled: true, affect_enabled: false },
+      current: { revision: 2, camera_enabled: false },
     });
 
-    // Turn camera off -> closes both camera and affect sessions and hides /v1/camera.
-    const cameraOff = await fetch(`${base}/settings/camera`, {
-      method: "PUT",
-      headers: adminHeaders,
-      body: JSON.stringify({ expectedRevision: 2, camera_enabled: false, affect_enabled: false }),
-    });
-    expect(cameraOff.status).toBe(200);
-    expect(cameraClosed).toBe(1);
-    expect(affectClosed).toBe(2);
-    expect(await (await fetch(`${base}/camera`, { headers: adminHeaders })).json()).toEqual({
-      available: false,
-    });
-
-    // Re-enable both -> available again immediately with no daemon restart.
+    // Re-enable -> available again immediately with no daemon restart.
     const reenabled = await fetch(`${base}/settings/camera`, {
       method: "PUT",
       headers: adminHeaders,
-      body: JSON.stringify({ expectedRevision: 3, camera_enabled: true, affect_enabled: true }),
+      body: JSON.stringify({ expectedRevision: 2, camera_enabled: true }),
     });
     expect(reenabled.status).toBe(200);
     expect(await (await fetch(`${base}/camera`, { headers: adminHeaders })).json()).toEqual({
       available: true,
-      affectAvailable: true,
+    });
+
+    // Mixed-version rollout safety: legacy `affect_enabled` on PUT is accepted and stripped; response stays clean.
+    const legacyPut = await fetch(`${base}/settings/camera`, {
+      method: "PUT",
+      headers: adminHeaders,
+      body: JSON.stringify({ expectedRevision: 3, camera_enabled: false, affect_enabled: true }),
+    });
+    expect(legacyPut.status).toBe(200);
+    expect(await legacyPut.json()).toEqual({
+      revision: 4,
+      camera_enabled: false,
+      camera_capable: true,
+    });
+
+    // Unknown fields still fail strictly with 400.
+    const unknownPut = await fetch(`${base}/settings/camera`, {
+      method: "PUT",
+      headers: adminHeaders,
+      body: JSON.stringify({ expectedRevision: 4, camera_enabled: true, unknown_flag: true }),
+    });
+    expect(unknownPut.status).toBe(400);
+
+    // Client schema strips legacy affect_* fields if an older daemon returns them.
+    expect(
+      cameraSettingsSchema.parse({
+        revision: 4,
+        camera_enabled: false,
+        camera_capable: true,
+        affect_enabled: true,
+        affect_capable: false,
+      }),
+    ).toEqual({
+      revision: 4,
+      camera_enabled: false,
+      camera_capable: true,
     });
   });
 });

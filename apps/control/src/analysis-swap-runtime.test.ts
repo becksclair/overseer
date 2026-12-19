@@ -11,7 +11,6 @@ import type {
   OperatorThreadMode,
 } from "@overseer/operator-contract";
 import { OpenAiLiveGateway } from "@overseer/provider-openai";
-import { AffectTraceRing } from "./analysis-affect-trace.ts";
 import { SessionFlightRecorder } from "./analysis-flight-recorder.ts";
 import { SpatialTraceRing } from "./analysis-spatial-trace.ts";
 import { Ledger } from "./ledger.ts";
@@ -136,14 +135,12 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
   test("executes Enter and Exit hot-swaps via /v1/openai/calls while preserving camera, traces, and coordinator, and validates invalid swap requests", async () => {
     const ledger = new Ledger(":memory:");
     const manager = new FakeOperatorManager(new FakeOperator());
-    const affectTrace = new AffectTraceRing();
     const spatialTrace = new SpatialTraceRing();
     const flightRecorder = new SessionFlightRecorder();
     closers.push(async () => {
       flightRecorder.close();
     });
     const cameraClosedSessions: string[] = [];
-    const cameraAffectClosedSessions: string[] = [];
     const sockets: FakeSocket[] = [];
     let providerSeq = 0;
     let holdNextOffer: ReturnType<typeof Promise.withResolvers<void>> | undefined;
@@ -204,18 +201,13 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
         },
         closeConnection: () => {},
         closeAll: () => {},
+        activateProviderLeg: () => {},
+        pauseProviderLeg: () => {},
+        setStandby: () => {},
         isActive: () => true,
-      } as never,
-      cameraAffect: {
-        closeSession: (sessionId: string) => {
-          cameraAffectClosedSessions.push(sessionId);
-        },
-        closeAll: () => {},
-        sessionStatus: () => ({ active: false }),
       } as never,
       analysisMode: {
         model: OPERATOR_MODEL,
-        affectTrace,
         spatialTrace,
         flightRecorder,
         brain: {
@@ -288,7 +280,6 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
     });
 
     // Seed RAM-only telemetry that must survive across Enter & Exit hot-swaps.
-    affectTrace.record(sessionId, { triggerReason: "frame_tick", baselineReady: true });
     spatialTrace.record(sessionId, { kind: "pose", pose: { headingDeg: 90 } });
     flightRecorder.record("turn", { session: sessionId, role: "user", text: "hi" });
 
@@ -349,8 +340,6 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
       outputGainDb: 6,
     });
     expect(cameraClosedSessions).toEqual([]);
-    expect(cameraAffectClosedSessions).toEqual([]);
-    expect(affectTrace.query(sessionId, {}).retained).toBe(1);
     expect(spatialTrace.query(sessionId, {}).retained).toBe(1);
     expect(flightRecorder.query(sessionId, {}).retained).toBeGreaterThanOrEqual(1);
     expect(flightRecorder.query(sessionId, {}).events.some((event) => event.type === "turn")).toBe(
@@ -389,8 +378,6 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
       outputGainDb: 6,
     });
     expect(cameraClosedSessions).toEqual([]);
-    expect(cameraAffectClosedSessions).toEqual([]);
-    expect(affectTrace.query(sessionId, {}).retained).toBe(1);
     expect(spatialTrace.query(sessionId, {}).retained).toBe(1);
     expect(flightRecorder.query(sessionId, {}).retained).toBeGreaterThanOrEqual(1);
     expect(flightRecorder.query(sessionId, {}).events.some((event) => event.type === "turn")).toBe(
@@ -431,8 +418,7 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
     const swapAfterHangup = await pendingSwap;
     expect(swapAfterHangup.ok).toBe(false);
     expect(cameraClosedSessions).toEqual([sessionId]);
-    expect(cameraAffectClosedSessions).toEqual([sessionId]);
-    expect(affectTrace.query(sessionId, {}).retained).toBe(0);
+    expect(spatialTrace.query(sessionId, {}).retained).toBe(0);
     expect(
       gateway.isCallActive({ voiceSessionId: sessionId, providerSessionId: "live_rt_3" }),
     ).toBe(false);

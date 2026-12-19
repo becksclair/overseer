@@ -245,37 +245,18 @@ describe("camera host", () => {
     expect(host.active()).toBe(false);
   });
 
-  test("affect posts use an 8 s timeout and abort cleanly when the session stops", async () => {
+  test("identityHint posts to /camera/identity-hint and aborts cleanly on stop", async () => {
     const { host, posts, log, state } = fixture();
     state.holdPosts = true;
     host.begin({ cameraId: ID, sessionId: "s 1", connectionEpoch: 3 });
 
-    const pending = host.affect({
+    const pending = host.identityHint({
       cameraId: ID,
-      snapshot: { atMs: 1_000, trigger: "sustained_delta" },
+      hint: { faceCount: 2, ownerFaceIndex: 0, atMs: 1_000 },
     });
     await Promise.resolve();
     expect(posts).toHaveLength(1);
-    expect(posts[0]!.endpoint).toBe("/v1/sessions/s%201/camera/affect");
-    expect(posts[0]!.timeoutMs).toBe(8_000);
-
-    await host.stop("user");
-    expect(await pending).toEqual({ accepted: false });
-    expect(log).toContain("post aborted");
-  });
-
-  test("affectStatus posts to /camera/affect/status and aborts cleanly on stop", async () => {
-    const { host, posts, log, state } = fixture();
-    state.holdPosts = true;
-    host.begin({ cameraId: ID, sessionId: "s 1", connectionEpoch: 3 });
-
-    const pending = host.affectStatus({
-      cameraId: ID,
-      status: { active: true, baselineReady: true, ownerGateStatus: "disabled" },
-    });
-    await Promise.resolve();
-    expect(posts).toHaveLength(1);
-    expect(posts[0]!.endpoint).toBe("/v1/sessions/s%201/camera/affect/status");
+    expect(posts[0]!.endpoint).toBe("/v1/sessions/s%201/camera/identity-hint");
     expect(posts[0]!.timeoutMs).toBe(3_000);
 
     await host.stop("user");

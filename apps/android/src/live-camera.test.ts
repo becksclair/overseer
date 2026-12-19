@@ -11,7 +11,6 @@ type StartRequest = {
   sessionId: string;
   connectionEpoch: number;
   facing: CameraFacing;
-  affectEnabled?: boolean;
   recordTrace?: boolean;
 };
 
@@ -434,20 +433,20 @@ test("treats UNIMPLEMENTED plugin errors silently as unavailable", async () => {
   expect(errors).toEqual([]);
 });
 
-test("passes affectEnabled when daemon reports affectAvailable and forwards affectSample events", async () => {
+test("forwards multi-face identityHint events only when faceCount >= 2 and posts identity hints", async () => {
   const toggleButton = element();
   const indicator = element();
   const facingLabel = element();
   const flipButton = element();
   const stopButton = element();
   const starts: StartRequest[] = [];
-  const receivedSamples: unknown[] = [];
-  const postedStatuses: unknown[] = [];
-  let onAffectSample: ((sample: unknown) => void) | undefined;
-  let affectListenerRemoved = false;
+  const receivedHints: unknown[] = [];
+  const postedHints: unknown[] = [];
+  let onIdentityHint: ((hint: unknown) => void) | undefined;
+  let identityListenerRemoved = false;
 
   const native: NativeLiveCamera = {
-    availability: async () => ({ available: true, affectAvailable: true }),
+    availability: async () => ({ available: true }),
     start: async (request) => {
       starts.push(request);
       return { active: true, cameraId: "cam-11111111", facing: request.facing };
@@ -458,16 +457,15 @@ test("passes affectEnabled when daemon reports affectAvailable and forwards affe
       facing: request.facing,
     }),
     stop: async () => ({ stopped: true }),
-    postAffect: async () => ({ accepted: true }),
-    postAffectStatus: async (payload) => {
-      postedStatuses.push(payload);
+    postIdentityHint: async (payload) => {
+      postedHints.push(payload);
       return { accepted: true };
     },
     addListener: (async (event: string, listener: (value: unknown) => void) => {
-      if (event === "affectSample") onAffectSample = listener;
+      if (event === "identityHint") onIdentityHint = listener;
       return {
         async remove() {
-          if (event === "affectSample") affectListenerRemoved = true;
+          if (event === "identityHint") identityListenerRemoved = true;
         },
       };
     }) as NativeLiveCamera["addListener"],
@@ -483,7 +481,7 @@ test("passes affectEnabled when daemon reports affectAvailable and forwards affe
       defaultFacing: "user",
       activeSession: () => ({ sessionId: "sess-1", connectionEpoch: 2 }),
       canCapture: () => true,
-      onAffectSample: (sample) => receivedSamples.push(sample),
+      onIdentityHint: (hint) => receivedHints.push(hint),
       onError: () => {},
     },
     native,
@@ -491,7 +489,6 @@ test("passes affectEnabled when daemon reports affectAvailable and forwards affe
 
   await tick();
   await controls.syncAvailability();
-  expect(controls.affectAvailable()).toBe(true);
 
   await click(toggleButton);
   expect(starts).toEqual([
@@ -499,31 +496,43 @@ test("passes affectEnabled when daemon reports affectAvailable and forwards affe
       sessionId: "sess-1",
       connectionEpoch: 2,
       facing: "user",
-      affectEnabled: true,
       recordTrace: false,
     },
   ]);
 
-  onAffectSample?.({
-    cameraId: "cam-11111111",
-    sample: {
-      atMs: 100,
-      facePresent: true,
-      confidence: 0.9,
-      ownerGate: { status: "disabled", faceCount: 1 },
-    },
+  // 0 or 1 faces stay completely idle
+  onIdentityHint?.({ cameraId: "cam-11111111", faceCount: 0, boxes: [], atMs: 50 });
+  onIdentityHint?.({ cameraId: "cam-11111111", faceCount: 1, atMs: 100 });
+  expect(receivedHints).toHaveLength(0);
+  expect(await controls.postIdentityHint("cam-11111111", { faceCount: 0, atMs: 50 })).toEqual({
+    accepted: false,
   });
-  expect(receivedSamples).toHaveLength(1);
+  expect(await controls.postIdentityHint("cam-11111111", { faceCount: 1, atMs: 100 })).toEqual({
+    accepted: false,
+  });
+  expect(postedHints).toHaveLength(0);
 
-  const statusRes = await controls.postAffectStatus("cam-11111111", {
-    active: true,
-    baselineReady: true,
-    ownerGateStatus: "disabled",
+  // 2+ faces (including iOS OwnerFaceCounter events with `boxes`) forward cleanly
+  onIdentityHint?.({
+    cameraId: "cam-11111111",
+    faceCount: 2,
+    boxes: [
+      { x: 0.1, y: 0.2, width: 0.2, height: 0.25 },
+      { x: 0.6, y: 0.2, width: 0.18, height: 0.22 },
+    ],
+    atMs: 200,
   });
-  expect(statusRes).toEqual({ accepted: true });
-  expect(postedStatuses).toHaveLength(1);
+  expect(receivedHints).toHaveLength(1);
+
+  const hintRes = await controls.postIdentityHint("cam-11111111", {
+    faceCount: 2,
+    ownerFaceIndex: 0,
+    atMs: 200,
+  });
+  expect(hintRes).toEqual({ accepted: true });
+  expect(postedHints).toHaveLength(1);
 
   controls.dispose();
   await tick();
-  expect(affectListenerRemoved).toBe(true);
+  expect(identityListenerRemoved).toBe(true);
 });

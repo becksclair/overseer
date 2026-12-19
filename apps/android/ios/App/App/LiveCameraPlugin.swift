@@ -13,7 +13,7 @@ final class LiveCameraPlugin: CAPPlugin, CAPBridgedPlugin {
   let identifier = "LiveCameraPlugin"
   let jsName = "LiveCamera"
   let pluginMethods = methods([
-    "availability", "start", "switchFacing", "stop",
+    "availability", "start", "switchFacing", "stop", "postIdentityHint",
   ])
 
   weak var audio: CallAudio?
@@ -299,6 +299,24 @@ final class LiveCameraPlugin: CAPPlugin, CAPBridgedPlugin {
       var result: [String: Any] = ["stopped": true]
       if let traceDir { result["traceDir"] = traceDir }
       call.resolve(result)
+    }
+  }
+
+  @objc func postIdentityHint(_ call: CAPPluginCall) {
+    Task { @MainActor [weak self] in
+      guard let self,
+        let cameraId = call.getString("cameraId"),
+        let session = self.activeSession,
+        session.cameraId == cameraId,
+        let hint = call.getObject("hint"),
+        JSONSerialization.isValidJSONObject(hint),
+        let body = try? JSONSerialization.data(withJSONObject: hint)
+      else {
+        call.resolve(["accepted": false])
+        return
+      }
+      let accepted = await session.postIdentityHint(hintData: body)
+      call.resolve(["accepted": accepted])
     }
   }
 

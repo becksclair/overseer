@@ -639,6 +639,9 @@ async function createWave1Fixture(options: Wave1FixtureOptions = {}) {
     stop() {},
     closeSession() {},
     closeConnection() {},
+    pauseProviderLeg() {},
+    activateProviderLeg() {},
+    setStandby() {},
     recentLog() {
       return undefined;
     },

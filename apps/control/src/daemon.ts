@@ -4,7 +4,6 @@ import { parseEnv } from "node:util";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { timingSafeEqual } from "node:crypto";
-import { affectStandingInstruction } from "@overseer/camera-affect";
 import { personaLanguage } from "@overseer/personas";
 import {
   DEFAULT_VOICE_LOCALE,
@@ -82,11 +81,9 @@ import type { QuietPrepBrain, QuietPrepFallback } from "./quiet-prep.ts";
 import { QuietPrepFailovers } from "./quiet-prep-failover.ts";
 import { subagentsConfigFromEnvironment } from "./subagents-config.ts";
 import { createVisionLane } from "./vision-lane.ts";
-import { CameraAffectSessions, createOpenAiAffectJudgeFactory } from "./camera-affect-sessions.ts";
-import { CameraSessions, createCameraWatcher } from "./camera-sessions.ts";
+import { CameraSessions, createCameraExaminer } from "./camera-sessions.ts";
 import { LookRayPlacesResolver } from "./look-ray-places.ts";
 import { googlePlaceSearch, photonPlaceSearch } from "./phone-places.ts";
-import { AffectTraceRing } from "./analysis-affect-trace.ts";
 import { SpatialTraceRing } from "./analysis-spatial-trace.ts";
 import { SessionFlightRecorder } from "./analysis-flight-recorder.ts";
 import { createSkyDesktop } from "./sky-desktop.ts";
@@ -493,7 +490,6 @@ async function startDaemon(
     environment: process.env,
     resolveUnscopedSession: () => voice?.singleActiveOpenAiSessionId(),
   });
-  const affectTrace = new AffectTraceRing();
   const spatialTrace = new SpatialTraceRing();
   if (memoryProfile === "production" && liveContextFixture) {
     throw new StartupError(
@@ -949,6 +945,8 @@ async function startDaemon(
         | "handleAnalysisQuestion"
         | "getAnalysisExitTakeaway"
         | "notifyAnalysisReadoutReady"
+        | "handleSilentVisualDelegation"
+        | "activeOpenAiProviderSessionId"
         | "singleActiveOpenAiSessionId"
         | "broadcastCallCostUpdated"
         | "foregroundTaskSnapshot"
@@ -975,11 +973,12 @@ async function startDaemon(
     console.log(
       "Coding intent checks send eligible typed Brain requests and action metadata to the metered OpenAI Decisions API",
     );
-  // Enabled by default whenever a Fireworks key is available unless OVERSEER_CAMERA=0 disables it;
-  // live camera and affect awareness can also be toggled from app settings (/v1/settings/camera).
-  const cameraKeyFile = process.env.OVERSEER_CAMERA === "0" ? undefined : validatedFireworksKeyFile;
-  let cameraAffect: CameraAffectSessions | undefined;
-  const lookRayPlaces = cameraKeyFile
+  // Enabled by default unless OVERSEER_CAMERA=0 disables it; live camera can also be toggled from
+  // app settings (/v1/settings/camera). Local RAM frame ring is $0-idle; Fireworks examiner runs
+  // strictly on demand for post-compaction lookback & fine-OCR when a key is configured.
+  const cameraEnabledByEnv = process.env.OVERSEER_CAMERA !== "0";
+  const cameraKeyFile = cameraEnabledByEnv ? validatedFireworksKeyFile : undefined;
+  const lookRayPlaces = cameraEnabledByEnv
     ? new LookRayPlacesResolver({
         search: process.env.OVERSEER_GOOGLE_PLACES_API_KEY
           ? googlePlaceSearch(process.env.OVERSEER_GOOGLE_PLACES_API_KEY)
@@ -994,62 +993,41 @@ async function startDaemon(
       return DEFAULT_VOICE_LOCALE;
     }
   };
-  const camera = cameraKeyFile
+  const camera = cameraEnabledByEnv
     ? new CameraSessions({
-        createWatcher: createCameraWatcher(
-          fireworksKeyReader(
-            cameraKeyFile,
-            process.env.OVERSEER_BRAIN_CREDENTIALS ? [process.env.OVERSEER_BRAIN_CREDENTIALS] : [],
-          ),
-        ),
+        ...(cameraKeyFile
+          ? {
+              examiner: createCameraExaminer(
+                fireworksKeyReader(
+                  cameraKeyFile,
+                  process.env.OVERSEER_BRAIN_CREDENTIALS
+                    ? [process.env.OVERSEER_BRAIN_CREDENTIALS]
+                    : [],
+                ),
+              ),
+            }
+          : {}),
         note: (sessionId, text) => openAiRealtime.noteCamera(sessionId, text),
-        onEnded: (sessionId) => cameraAffect?.closeSession(sessionId),
         personaLanguage: sessionLocale,
         spatialTrace,
         lookRayPlaces,
+        providerSessionId: (sessionId) => voice?.activeOpenAiProviderSessionId(sessionId),
+        onVideoSeconds({ sessionId, providerSessionId, videoActiveSeconds }) {
+          try {
+            ledger.usage.recordVoiceVideoSeconds({
+              voiceSessionId: sessionId,
+              providerSessionId,
+              model: OPENAI_LIVE_MODEL,
+              videoActiveSeconds,
+            });
+            voice?.broadcastCallCostUpdated(sessionId, ledger.usage.callRollup(sessionId));
+          } catch (error) {
+            console.error("Voice video usage could not be recorded", errorMessage(error));
+          }
+        },
         log: (message) => console.log(message),
       })
     : undefined;
-  if (camera && process.env.OVERSEER_CAMERA_AFFECT !== "0") {
-    cameraAffect = new CameraAffectSessions({
-      createJudge: createOpenAiAffectJudgeFactory(openAiApiKey),
-      recentFrames: (sessionId) => camera.recentFrames(sessionId, 2),
-      recentDialogue: (sessionId) => openAiRealtime.recentDialogue(sessionId, 6),
-      isStandby: (sessionId) => openAiRealtime.isCallInStandby(sessionId),
-      isAnalysisMode: (sessionId) => openAiRealtime.isAnalysisMode(sessionId),
-      personaLanguage: sessionLocale,
-      affectTrace,
-      spatialTrace,
-      latestPose: (sessionId) => camera.latestPose(sessionId),
-      noteAffect: (sessionId, affectNote) => openAiRealtime.noteCameraAffect(sessionId, affectNote),
-      onCleared: (sessionId) => openAiRealtime.clearCameraAffect(sessionId),
-      onDiagnostic: (sessionId, event) =>
-        note("camera.affect", {
-          session: sessionId,
-          kind: event.kind,
-          reason: event.reason,
-          mode: event.mode,
-          tier: event.tier,
-          effectiveTier: event.effectiveTier,
-          suppressedReason: event.suppressedReason,
-          ownerGateStatus: event.ownerGateStatus,
-          latencyMs: event.latencyMs,
-          costUsd: event.costUsd,
-        }),
-    });
-    const savedCameraSettings = ledger.cameraSettings();
-    console.log(
-      savedCameraSettings.cameraEnabled && savedCameraSettings.affectEnabled
-        ? "Camera affect awareness is enabled. Triggered snapshots use the metered OpenAI Decisions API"
-        : "Camera affect awareness is available and currently toggled off in settings",
-    );
-  }
-  if (camera)
-    console.log(
-      ledger.cameraSettings().cameraEnabled
-        ? "The desktop app can switch on a camera. While it is on, frames go to Fireworks to be described"
-        : "Live camera support is available and currently toggled off in settings",
-    );
   const openAiRealtime = new OpenAiLiveGateway({
     apiKey: openAiApiKey,
     audioControlFlags: resolveLiveAudioControlFlags(process.env),
@@ -1086,8 +1064,7 @@ async function startDaemon(
     isExternalPhoneSession: (voiceSessionId) =>
       voice?.sessionTrustTier(voiceSessionId) === "external_phone",
     cameraOn: (voiceSessionId) => camera?.isOn(voiceSessionId) ?? false,
-    onCameraGlance: async ({ voiceSessionId, question }) =>
-      camera?.glance(voiceSessionId, question),
+    onSilentVisualDelegation: (delegation) => voice?.handleSilentVisualDelegation(delegation),
     activeTask: (voiceSessionId) => voice?.activeTaskInstruction(voiceSessionId),
     waitingTask: (voiceSessionId) => voice?.waitingTask(voiceSessionId),
     offerPassed: (voiceSessionId, offerId) => voice?.offerPassed(voiceSessionId, offerId),
@@ -1151,6 +1128,7 @@ async function startDaemon(
       );
     },
     onStandby(change) {
+      camera?.setStandby(change.voiceSessionId, change.standby);
       try {
         voice?.recordVoiceStandby(change);
       } catch (error) {
@@ -1177,16 +1155,6 @@ async function startDaemon(
       } catch (error) {
         console.error("Analysis readout ready notification failed", errorMessage(error));
       }
-    },
-    cameraAffectStandingInstruction(voiceSessionId) {
-      const settings = ledger.cameraSettings();
-      return cameraAffect &&
-        settings.cameraEnabled &&
-        settings.affectEnabled &&
-        camera?.isOn(voiceSessionId) &&
-        cameraAffect.sessionStatus(voiceSessionId).active
-        ? affectStandingInstruction(sessionLocale(voiceSessionId))
-        : undefined;
     },
     onTurn(turn) {
       try {
@@ -1264,7 +1232,6 @@ async function startDaemon(
     openAiRealtime,
     visionLane,
     camera,
-    cameraAffect,
     analysisMode: {
       brain: brain.manager,
       model: brain.foreground
@@ -1275,7 +1242,6 @@ async function startDaemon(
           }
         : { instanceId: BRAIN_PROVIDER, model: brain.model, options: [] },
       flightRecorder,
-      affectTrace,
       spatialTrace,
     },
     btwMode: {
@@ -1721,6 +1687,12 @@ async function startDaemon(
       )
     : () => hindsight?.close();
   console.log(`overseerd listening on ${runtime.server.hostname}:${runtime.port}`);
+  if (camera)
+    console.log(
+      ledger.cameraSettings().cameraEnabled
+        ? "Live camera support is enabled ($0-idle local frame ring; on-demand lookback only)"
+        : "Live camera support is available and currently toggled off in settings",
+    );
   return async () => {
     closing = true;
     shutdown.abort();
@@ -1749,7 +1721,6 @@ async function startDaemon(
             await closeQuietPrepRoutes();
           } finally {
             flightRecorder.close();
-            affectTrace.clearAll();
             spatialTrace.clearAll();
             lookRayPlaces?.clearAll();
             ledger.close();

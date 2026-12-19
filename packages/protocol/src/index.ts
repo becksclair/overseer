@@ -1219,26 +1219,36 @@ export const defaultSettingsRecordSchema = z
     settings: voiceSettingsSchema,
   })
   .strict();
-/** Daemon-persisted live camera and camera affect-awareness toggles (both default to on). */
+/** Daemon-persisted live camera toggle (defaults to on). */
 export const cameraSettingsSchema = z
   .object({
     revision: z.number().int().positive(),
     camera_enabled: z.boolean(),
-    affect_enabled: z.boolean(),
-    /** Whether the daemon has credentials and runtime wiring for live camera descriptions. */
+    /** Whether the daemon has runtime wiring for live camera sessions. */
     camera_capable: z.boolean(),
-    /** Whether the daemon has credentials and runtime wiring for camera affect awareness. */
-    affect_capable: z.boolean(),
+    /** Legacy Wave-1 fields accepted and stripped during mixed-version rollouts. */
+    affect_enabled: z.boolean().optional(),
+    affect_capable: z.boolean().optional(),
   })
-  .strict();
+  .strict()
+  .transform(({ revision, camera_enabled, camera_capable }) => ({
+    revision,
+    camera_enabled,
+    camera_capable,
+  }));
 export type CameraSettings = z.infer<typeof cameraSettingsSchema>;
 export const cameraSettingsUpdateSchema = z
   .object({
     expectedRevision: z.number().int().positive(),
     camera_enabled: z.boolean(),
-    affect_enabled: z.boolean(),
+    /** Legacy Wave-1 field accepted and stripped during mixed-version rollouts. */
+    affect_enabled: z.boolean().optional(),
   })
-  .strict();
+  .strict()
+  .transform(({ expectedRevision, camera_enabled }) => ({
+    expectedRevision,
+    camera_enabled,
+  }));
 export type CameraSettingsUpdate = z.infer<typeof cameraSettingsUpdateSchema>;
 export const settingsApplyStateSchema = z.enum(["applied", "pending", "failed"]);
 export const sessionSettingsRecordSchema = z

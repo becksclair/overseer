@@ -76,7 +76,6 @@ interface Window {
     };
     camera: {
       available(): Promise<boolean>;
-      affectAvailable(): Promise<boolean>;
       access(): Promise<
         { granted: true; synthetic?: boolean } | { granted: false; reason: string }
       >;
@@ -88,27 +87,18 @@ interface Window {
       frame(
         frame: import("./camera-frame.ts").CameraFramePayload,
       ): Promise<"accepted" | "refused" | "failed" | "ended">;
-      affect(input: {
+      identityHint(input: {
         cameraId: string;
-        snapshot: import("@overseer/camera-affect").AffectTriggerSnapshot;
+        hint: import("./camera-identity-runtime.ts").CameraIdentityHintPayload;
       }): Promise<{ accepted: boolean }>;
-      affectStatus(input: {
-        cameraId: string;
-        status: {
-          active: boolean;
-          baselineReady: boolean;
-          baselineSampleCount?: number;
-          ownerGateStatus?: import("@overseer/camera-affect").OwnerGateStatus;
-        };
-      }): Promise<{ accepted: boolean }>;
-      affectModels(): Promise<{
+      identityModels(): Promise<{
         landmarkerBytes?: Uint8Array;
         embedderBytes?: Uint8Array;
         embedderModelName?: string;
       }>;
-      ownerProfile(): Promise<import("@overseer/camera-affect").OwnerEmbedding | null>;
+      ownerProfile(): Promise<import("@overseer/camera-vision").OwnerEmbedding | null>;
       saveOwnerProfile(
-        embedding: import("@overseer/camera-affect").OwnerEmbedding,
+        embedding: import("@overseer/camera-vision").OwnerEmbedding,
       ): Promise<{ ok: boolean }>;
       clearOwnerProfile(): Promise<{ ok: boolean }>;
       end(cameraId: string): Promise<void>;
