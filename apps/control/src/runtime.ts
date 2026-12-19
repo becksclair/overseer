@@ -71,6 +71,7 @@ import type {
   FunctionCall,
   LiveAnalysisModeChange,
   LiveAnalysisQuestion,
+  LiveAnalysisReadoutReady,
   LiveCallStateSnapshot,
   LiveStandbyChange,
   NarrationJudge,
@@ -8457,6 +8458,21 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         },
         service.publish,
       );
+    },
+    /** Read bounded RAM-only Analysis Mode Q&A takeaway before plain Exit discards the ephemeral epoch. */
+    getAnalysisExitTakeaway(sessionId: string): string | undefined {
+      if (sessionTrustTier(sessionId) !== "owner") return undefined;
+      return analysisCoordinator?.takeaway(sessionId);
+    },
+    /** Signal active session clients right before sending an authorized Analysis Mode readout so client audio gates open cleanly. */
+    notifyAnalysisReadoutReady(ready: LiveAnalysisReadoutReady): void {
+      if (sessionTrustTier(ready.voiceSessionId) !== "owner") return;
+      const connection = openAiConnections.get(ready.voiceSessionId);
+      if (!connection || connection.providerSessionId !== ready.providerSessionId) return;
+      service.broadcastAnalysisReadoutReady(ready.voiceSessionId, {
+        connectionEpoch: connection.connectionEpoch,
+        querySeq: ready.querySeq,
+      });
     },
     /** Route a spoken Analysis Mode question to the session's ephemeral Analysis Brain. */
     async handleAnalysisQuestion(question: LiveAnalysisQuestion): Promise<string | undefined> {

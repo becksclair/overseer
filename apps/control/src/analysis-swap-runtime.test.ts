@@ -943,4 +943,216 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
     await Bun.sleep(40);
     expect(lateDeliveries.length).toBeGreaterThanOrEqual(1);
   });
+
+  test("broadcasts analysis-mode.readout over control WS before readout commentary and wires plain Exit takeaway", async () => {
+    const ledger = new Ledger(":memory:");
+    ledger.operatorDriver = "t3";
+    const operator = new FakeOperator();
+    const manager = new FakeOperatorManager(operator);
+    const sockets: FakeSocket[] = [];
+    const createBodies: Array<{ session?: { input?: Array<Record<string, unknown>> } }> = [];
+    let providerSeq = 0;
+    let runtimeRef: Awaited<ReturnType<typeof createOperatorRuntime>> | undefined;
+
+    const gateway = new OpenAiLiveGateway({
+      apiKey: "test-key",
+      onFunctionCall: () => {},
+      timing: {
+        userTurnGapMs: 15,
+        analysisPhraseGapMs: 15,
+        analysisQuestionGapMs: 15,
+        assistantTurnGapMs: 15,
+        reconnectMinMs: 10,
+        reconnectMaxMs: 20,
+      },
+      onAnalysisModeChanged: (change) => runtimeRef?.recordVoiceAnalysisMode(change),
+      onAnalysisQuestion: async (q) => await runtimeRef?.handleAnalysisQuestion(q),
+      getAnalysisExitTakeaway: (sessionId) => runtimeRef?.getAnalysisExitTakeaway(sessionId),
+      onAnalysisReadoutReady: (ready) => runtimeRef?.notifyAnalysisReadoutReady(ready),
+      onTurn: (turn) => runtimeRef?.recordVoiceTurn(turn),
+      fetch: async (_url, init) => {
+        if (init?.body && typeof init.body === "string") {
+          createBodies.push(JSON.parse(init.body));
+        }
+        const id = `live_rt_readout_${++providerSeq}`;
+        return new Response(
+          JSON.stringify({ session: { id }, transport: { sdp: `v=0\r\ns=${id}\r\n` } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+      socketFactory: async () => {
+        const socket = new FakeSocket();
+        sockets.push(socket);
+        setTimeout(() => socket.onopen?.(), 0);
+        return socket;
+      },
+    });
+
+    const ephemeralBrain = {
+      target: { threadId: "ephemeral-readout" },
+      async dispatch(action: { kind: string; commandId: string }) {
+        return { kind: "accepted" as const, commandId: action.commandId };
+      },
+      async events() {
+        return {
+          async *[Symbol.asyncIterator]() {
+            yield {
+              kind: "assistant-text" as const,
+              text: "Camera was off, so I saw nothing.",
+            };
+            yield { kind: "completed" as const };
+          },
+        };
+      },
+    };
+    const runtime = await createOperatorRuntime({
+      port: 0,
+      ledger,
+      operators: manager,
+      openAiRealtime: gateway,
+      authenticate: (request) =>
+        request.headers.get("authorization") === "Bearer local-token" ? { kind: "admin" } : false,
+      analysisMode: {
+        model: OPERATOR_MODEL,
+        brain: {
+          createEphemeral: async () => ephemeralBrain as unknown as OperatorContract,
+          discard: async () => {},
+        },
+      },
+    });
+    runtimeRef = runtime;
+    closers.push(async () => {
+      gateway.closeAll();
+      await runtime.close();
+      ledger.close();
+    });
+
+    const ws = new WebSocket(`ws://127.0.0.1:${runtime.port}/v1/control`, {
+      headers: { Authorization: "Bearer local-token", "x-client-id": "desktop-4" },
+    } as never);
+    closers.push(async () => {
+      ws.close();
+    });
+    const sessionReady = Promise.withResolvers<{ sessionId: string; connectionEpoch: number }>();
+    const readoutSignals: Array<Record<string, unknown>> = [];
+    ws.addEventListener("message", ({ data }) => {
+      const msg = JSON.parse(String(data)) as Record<string, unknown>;
+      if (msg.type === "session") {
+        sessionReady.resolve({
+          sessionId: String(msg.sessionId),
+          connectionEpoch: Number(msg.connectionEpoch),
+        });
+      } else if (msg.type === "analysis-mode.readout") {
+        readoutSignals.push(msg);
+      }
+    });
+    await new Promise((resolve) => ws.addEventListener("open", resolve, { once: true }));
+    ws.send(
+      JSON.stringify({
+        type: "start",
+        sessionId: "sess-rt-readout",
+        provider: "openai",
+        owner: "desktop",
+      }),
+    );
+    const { sessionId, connectionEpoch } = await sessionReady.promise;
+    const authHeaders = {
+      Authorization: "Bearer local-token",
+      "Content-Type": "application/json",
+    };
+
+    expect(
+      (
+        await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            sessionId,
+            connectionEpoch,
+            sdp: "v=0\r\n",
+            supportsAnalysisSwap: true,
+          }),
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await fetch(
+          `http://127.0.0.1:${runtime.port}/v1/sessions/${encodeURIComponent(sessionId)}/analysis-mode`,
+          {
+            method: "POST",
+            headers: authHeaders,
+            body: JSON.stringify({ connectionEpoch, active: true }),
+          },
+        )
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            sessionId,
+            connectionEpoch,
+            sdp: "v=0\r\n",
+            supportsAnalysisSwap: true,
+            analysisSwap: "enter",
+            swapGeneration: 1,
+          }),
+        })
+      ).status,
+    ).toBe(200);
+    await Bun.sleep(20);
+
+    const analysisSocket = sockets.at(-1)!;
+    analysisSocket.emit({
+      type: "session.input_transcript.delta",
+      event_id: "rt-u1",
+      start_ms: 100,
+      end_ms: 200,
+      delta: "Why did you say that?",
+    });
+    analysisSocket.emit({ type: "session.input_audio.speech_stopped" });
+    await Bun.sleep(80);
+
+    expect(readoutSignals).toHaveLength(1);
+    expect(readoutSignals[0]).toMatchObject({
+      type: "analysis-mode.readout",
+      sessionId,
+      connectionEpoch,
+    });
+
+    expect(
+      (
+        await fetch(
+          `http://127.0.0.1:${runtime.port}/v1/sessions/${encodeURIComponent(sessionId)}/analysis-mode`,
+          {
+            method: "POST",
+            headers: authHeaders,
+            body: JSON.stringify({ connectionEpoch, active: false, forget: false }),
+          },
+        )
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            sessionId,
+            connectionEpoch,
+            sdp: "v=0\r\n",
+            supportsAnalysisSwap: true,
+            analysisSwap: "exit",
+            swapGeneration: 2,
+          }),
+        })
+      ).status,
+    ).toBe(200);
+    const exitPayload = JSON.stringify(createBodies.at(-1)?.session?.input ?? []);
+    expect(exitPayload).toContain("<<<takeaway");
+    expect(exitPayload).toContain("Camera was off, so I saw nothing.");
+  });
 });

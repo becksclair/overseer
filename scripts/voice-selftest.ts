@@ -50,6 +50,10 @@
  *   --no-record            do not record the call (by default OpenAI stores the call for 30
  *                          days and its audio is saved next to the report as recording.m4a)
  *   --speech-eagerness <v> GPT-Live reply pacing: low, medium, or high
+ *   --with-brain           load allowlisted Brain/Fireworks/OpenAI credentials from
+ *                          ~/.overseer/daemon.env into the isolated selftest daemon (never DB,
+ *                          Hindsight, public origin, or tokens) so Analysis Brain queries work
+ *                          in one command
  *   --session-channel <c>  optional session channel: standard (default) or phone_call
  *   --caller-number <e164> optional E.164 caller ID hint for phone_call evals (e.g. +34600000101)
  *   --call-direction <dir> optional phone_call direction: inbound (default) or outbound
@@ -68,7 +72,7 @@
 import { Database } from "bun:sqlite";
 import { cp, mkdir, mkdtemp, open, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
   SUPPORTED_VOICE_LOCALES,
@@ -222,6 +226,7 @@ export type VoiceSelftestOptions = {
   build: boolean;
   record: boolean;
   speechEagerness: OpenAiSpeechEagerness | undefined;
+  withBrain: boolean;
   sessionChannel: SessionChannel | undefined;
   callerNumber: string | undefined;
   callDirection: PhoneCallDirection | undefined;
@@ -245,7 +250,8 @@ export function parseVoiceSelftestOptions(argv: string[]): VoiceSelftestOptions 
       argument === "--no-build" ||
       argument === "--no-record" ||
       argument === "--owner-bypass" ||
-      argument === "--no-live-context"
+      argument === "--no-live-context" ||
+      argument === "--with-brain"
     )
       flags.add(argument);
     else if (argument === "--say") says.push(argv[++index] ?? "");
@@ -391,6 +397,7 @@ export function parseVoiceSelftestOptions(argv: string[]): VoiceSelftestOptions 
     build: !flags.has("--no-build"),
     record: !flags.has("--no-record"),
     speechEagerness,
+    withBrain: flags.has("--with-brain"),
     sessionChannel,
     callerNumber,
     callDirection,
@@ -405,6 +412,73 @@ export function parseVoiceSelftestOptions(argv: string[]): VoiceSelftestOptions 
 }
 
 const MAX_OUTBOUND_BRIEF_FILE_BYTES = 64 * 1024;
+
+/** Allowlist of Brain/Fireworks/OpenAI env keys `--with-brain` may read from `~/.overseer/daemon.env`. */
+export const SELFTEST_BRAIN_ENV_ALLOWLIST = new Set([
+  "OPENAI_API_KEY",
+  "OVERSEER_OPERATOR_DRIVER",
+  "OVERSEER_BRAIN_MODEL",
+  "OVERSEER_BRAIN_CREDENTIALS",
+  "OVERSEER_BRAIN_BASE_URL",
+  "OVERSEER_FIREWORKS_KEY_FILE",
+  "OVERSEER_FIREWORKS_API_KEY",
+  "OVERSEER_ANALYSIS_BRAIN_MODEL",
+]);
+
+function parseEnvFileLine(rawLine: string): { key: string; value: string } | undefined {
+  const line = rawLine.trim();
+  if (!line || line.startsWith("#")) return undefined;
+  const withoutExport = line.startsWith("export ") ? line.slice("export ".length).trim() : line;
+  const equals = withoutExport.indexOf("=");
+  if (equals <= 0) return undefined;
+  const key = withoutExport.slice(0, equals).trim();
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/u.test(key)) return undefined;
+  let value = withoutExport.slice(equals + 1).trim();
+  if (
+    value.length >= 2 &&
+    ((value.startsWith('"') && value.endsWith('"')) ||
+      (value.startsWith("'") && value.endsWith("'")))
+  ) {
+    const quote = value[0];
+    value = value.slice(1, -1);
+    if (quote === '"') {
+      value = value.replace(/\\(["\\])/gu, "$1");
+    }
+  }
+  return { key, value };
+}
+
+/**
+ * Loads only allowlisted Brain/Fireworks/OpenAI credentials from `~/.overseer/daemon.env` so
+ * `--with-brain` enables Analysis Mode & Brain testing without leaking production database paths,
+ * Hindsight endpoints, public origins, or tokens into the isolated selftest daemon.
+ * Explicit values already present in `currentEnv` always take precedence.
+ */
+export async function loadSelftestBrainEnv(
+  options: { envPath?: string; currentEnv?: NodeJS.ProcessEnv } = {},
+): Promise<Record<string, string>> {
+  const envPath = options.envPath ?? join(homedir(), ".overseer", "daemon.env");
+  const currentEnv = options.currentEnv ?? process.env;
+  let content: string;
+  try {
+    content = await readFile(envPath, "utf8");
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT") {
+      throw new Error(`--with-brain requested, but ${envPath} was not found`, { cause: error });
+    }
+    throw error;
+  }
+  const loaded: Record<string, string> = {};
+  for (const rawLine of content.split(/\r?\n/u)) {
+    const parsed = parseEnvFileLine(rawLine);
+    if (!parsed || !SELFTEST_BRAIN_ENV_ALLOWLIST.has(parsed.key)) continue;
+    const existing = currentEnv[parsed.key];
+    if (typeof existing === "string" && existing.length > 0) continue;
+    if (parsed.value.length > 0) loaded[parsed.key] = parsed.value;
+  }
+  return loaded;
+}
 
 /** Resolves `--outbound-brief` as a UTF-8 file when it points to an existing regular file, else inline text. */
 export async function resolveOutboundBrief(input: string | undefined): Promise<string | undefined> {
@@ -1798,6 +1872,8 @@ export async function placeCall(
   direct?: (scene: PartnerScene) => Promise<void>,
 ): Promise<{ evidence: string; report: Record<string, unknown> }> {
   const selected = parseVoiceSelftestOptions(argv);
+  const brainEnv = selected.withBrain ? await loadSelftestBrainEnv() : {};
+  const mergedEnv: NodeJS.ProcessEnv = { ...process.env, ...brainEnv };
   const resolvedOutboundBrief = await resolveOutboundBrief(selected.outboundBrief);
   const resolvedFixtureVault = selected.fixtureVault ? resolve(selected.fixtureVault) : undefined;
   if (resolvedFixtureVault) {
@@ -1891,8 +1967,8 @@ export async function placeCall(
       Bun.spawn(["bun", "run", "apps/control/src/main.ts"], {
         cwd: projectRoot,
         env: {
-          ...process.env,
-          OVERSEER_OPERATOR_DRIVER: process.env.OVERSEER_OPERATOR_DRIVER || "t3",
+          ...mergedEnv,
+          OVERSEER_OPERATOR_DRIVER: mergedEnv.OVERSEER_OPERATOR_DRIVER || "t3",
           OVERSEER_PORT: String(controlPort),
           OVERSEER_DATABASE: database,
           OVERSEER_CONTROL_TOKEN: token,
@@ -2180,14 +2256,18 @@ export async function placeCall(
           ? true
           : undefined,
       );
-      await startPartner(page, {
-        brief: await readFile(partnerConfig.scene, "utf8"),
-        voice: partnerConfig.voice,
-        name: partnerConfig.name,
-        language: partnerConfig.language,
-        assistantName: partnerConfig.assistantName,
-        audio: partnerConfig.audio,
-      });
+      await startPartner(
+        page,
+        {
+          brief: await readFile(partnerConfig.scene, "utf8"),
+          voice: partnerConfig.voice,
+          name: partnerConfig.name,
+          language: partnerConfig.language,
+          assistantName: partnerConfig.assistantName,
+          audio: partnerConfig.audio,
+        },
+        mergedEnv.OPENAI_API_KEY ?? "",
+      );
       console.log(`The partner (${partnerConfig.voice}) joined the call`);
       // If the assistant finished a very brief greeting ("Hiii.") before the partner WebRTC leg
       // connected, GPT-Live can occasionally wait silently for incoming audio. Nudge the partner

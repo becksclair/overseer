@@ -2290,4 +2290,132 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
 
     gateway.closeCall("sess-swap-ctrl");
   });
+
+  test("Tier-2 plain Exit carries silent RAM-only takeaway while Exit & forget carries zero takeaway, and onAnalysisReadoutReady precedes commentary append", async () => {
+    const sockets: FakeSocket[] = [];
+    const createBodies: Array<{ session?: { input?: Array<Record<string, unknown>> } }> = [];
+    const order: string[] = [];
+    let callSeq = 0;
+    let currentTakeaway: string | undefined =
+      "Q: Why did you react to cobalt? | A: The camera was off and I only replied to your tone.";
+
+    const gateway = new OpenAiLiveGateway({
+      apiKey: "test-key",
+      onFunctionCall: () => {},
+      timing: {
+        userTurnGapMs: 25,
+        analysisPhraseGapMs: 25,
+        analysisQuestionGapMs: 25,
+        assistantTurnGapMs: 20,
+      },
+      fetch: (async (_url: string | URL | Request, init?: RequestInit) => {
+        if (init?.body && typeof init.body === "string") {
+          createBodies.push(JSON.parse(init.body));
+        }
+        const id = `live_takeaway_${++callSeq}`;
+        return new Response(
+          JSON.stringify({ session: { id }, transport: { sdp: `v=0\r\ns=${id}\r\n` } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }) as typeof fetch,
+      socketFactory: async () => {
+        const socket = new FakeSocket();
+        const origSend = socket.send.bind(socket);
+        socket.send = (data: string) => {
+          const parsed = JSON.parse(data) as { type?: string };
+          if (parsed.type === "session.commentary.append") order.push("commentary.append");
+          origSend(data);
+        };
+        sockets.push(socket);
+        setTimeout(() => socket.onopen?.(), 0);
+        return socket;
+      },
+      onAnalysisQuestion: async () => "The camera was off.",
+      getAnalysisExitTakeaway: () => currentTakeaway,
+      onAnalysisReadoutReady: (ready) => {
+        order.push(`readout.ready:${ready.querySeq}`);
+      },
+      onAnalysisModeChanged: (change) => {
+        if (!change.active) currentTakeaway = undefined;
+      },
+    });
+
+    const persona = {
+      assistantName: "Kate",
+      effectiveLiveInstructions: "You are Kate.",
+      voice: "alloy",
+      language: "en" as const,
+    };
+
+    await gateway.createCall({
+      voiceSessionId: "sess-takeaway-gw",
+      sdp: "v=0\r\n",
+      supportsAnalysisSwap: true,
+      persona,
+    });
+    await Bun.sleep(10);
+    gateway.setAnalysisMode("sess-takeaway-gw", true, { source: "ui" });
+    await gateway.createCall({
+      voiceSessionId: "sess-takeaway-gw",
+      sdp: "v=0\r\n",
+      supportsAnalysisSwap: true,
+      analysisSwap: "enter",
+      swapGeneration: 1,
+      persona,
+    });
+    await Bun.sleep(10);
+    const analysisSocket = sockets.at(-1)!;
+    analysisSocket.emit({
+      type: "session.input_transcript.delta",
+      event_id: "tk-u1",
+      start_ms: 100,
+      end_ms: 200,
+      delta: "Why did you react to cobalt?",
+    });
+    analysisSocket.emit({ type: "session.input_audio.speech_stopped" });
+    await Bun.sleep(80);
+    expect(order.length).toBe(2);
+    expect(order[0]).toMatch(/^readout\.ready:/);
+    expect(order[1]).toBe("commentary.append");
+
+    gateway.setAnalysisMode("sess-takeaway-gw", false, { forget: false, source: "ui" });
+    expect(currentTakeaway).toBeUndefined();
+    await gateway.createCall({
+      voiceSessionId: "sess-takeaway-gw",
+      sdp: "v=0\r\n",
+      supportsAnalysisSwap: true,
+      analysisSwap: "exit",
+      swapGeneration: 2,
+      persona,
+    });
+    const plainExitInput = JSON.stringify(createBodies.at(-1)?.session?.input ?? []);
+    expect(plainExitInput).toContain("<<<takeaway");
+    expect(plainExitInput).toContain("camera was off");
+    expect(plainExitInput).toContain("Never mention analysis mode");
+
+    currentTakeaway = "Q: Secret check? | A: Should never survive forget.";
+    gateway.setAnalysisMode("sess-takeaway-gw", true, { source: "ui" });
+    await gateway.createCall({
+      voiceSessionId: "sess-takeaway-gw",
+      sdp: "v=0\r\n",
+      supportsAnalysisSwap: true,
+      analysisSwap: "enter",
+      swapGeneration: 3,
+      persona,
+    });
+    gateway.setAnalysisMode("sess-takeaway-gw", false, { forget: true, source: "ui" });
+    await gateway.createCall({
+      voiceSessionId: "sess-takeaway-gw",
+      sdp: "v=0\r\n",
+      supportsAnalysisSwap: true,
+      analysisSwap: "exit",
+      swapGeneration: 4,
+      persona,
+    });
+    const forgetExitInput = JSON.stringify(createBodies.at(-1)?.session?.input ?? []);
+    expect(forgetExitInput).not.toContain("<<<takeaway");
+    expect(forgetExitInput).not.toContain("Should never survive forget");
+
+    gateway.closeCall("sess-takeaway-gw");
+  });
 });

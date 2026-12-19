@@ -2153,6 +2153,17 @@ export const voiceCallEndedControlMessageSchema = z
 
 export type VoiceCallEndedControlMessage = z.infer<typeof voiceCallEndedControlMessageSchema>;
 
+export const analysisReadoutControlMessageSchema = z
+  .object({
+    type: z.literal("analysis-mode.readout"),
+    sessionId: z.string().min(1),
+    connectionEpoch: z.number().int().positive().optional(),
+    querySeq: z.number().int().nonnegative(),
+  })
+  .strict();
+
+export type AnalysisReadoutControlMessage = z.infer<typeof analysisReadoutControlMessageSchema>;
+
 export function parseGeminiControlClientMessage(input: unknown): GeminiControlClientMessage {
   return geminiControlClientMessageSchema.parse(input);
 }

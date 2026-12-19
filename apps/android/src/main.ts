@@ -1,6 +1,7 @@
 import { Capacitor, registerPlugin, type PluginListenerHandle } from "@capacitor/core";
 import {
   actionApprovalControlMessageSchema,
+  analysisReadoutControlMessageSchema,
   callCostUpdatedControlMessageSchema,
   draftCardControlMessageSchema,
   isDaemonApprovalId,
@@ -153,6 +154,8 @@ import {
 import { createAndroidVoiceOrb } from "./voice-orb.ts";
 import { createAndroidPhoneCallLiveClient } from "./phone-call-live-client.ts";
 import { createAnalysisModeController } from "@overseer/ui/analysis-mode-ui";
+import { createAnalysisModeAudioGate } from "@overseer/ui/analysis-mode-audio-gate";
+import { playAnalysisTransitionTone } from "@overseer/ui/analysis-mode-sound";
 import { createAnalysisModeSwapQueue } from "@overseer/ui/analysis-mode-swap";
 import { createAnalysisModeControl } from "./analysis-mode-control.ts";
 import { enhanceNativeSelects } from "@overseer/ui/select-enhancer";
@@ -575,6 +578,15 @@ let voiceCallMinSequence = 0;
 const analysisModeControl = createAnalysisModeControl(async (message) => {
   const { sent } = await Native.sendControl({ message });
   if (!sent) throw new Error("Control connection is not ready");
+});
+let lastAnalysisToneActive = false;
+let outgoingSwapMedia: AndroidOpenAiMedia | undefined;
+const analysisAudioGate = createAnalysisModeAudioGate({
+  onMutedChange(muted) {
+    if (openAiMedia && openAiMedia !== outgoingSwapMedia) {
+      void openAiMedia.setOutputEnabled(!muted).catch(() => undefined);
+    }
+  },
 });
 let voiceCall!: AndroidVoiceLifecycle;
 
@@ -1813,7 +1825,7 @@ function handleEvent(event: EventEnvelope, replay: boolean) {
     updateComposer();
   }
   switch (event.type) {
-    case "VoiceAnalysisModeChanged":
+    case "VoiceAnalysisModeChanged": {
       if (
         voiceCall.phase !== "active" ||
         activeProvider !== "openai" ||
@@ -1825,8 +1837,19 @@ function handleEvent(event: EventEnvelope, replay: boolean) {
         event.sequence <= voiceCallMinSequence
       )
         return;
-      analysisMode.setActive(event.payload.active);
-      syncVoiceOrb(event.payload.active);
+      const nextActive = event.payload.active;
+      if (!replay && event.payload.swap) {
+        outgoingSwapMedia = openAiMedia;
+        void openAiMedia?.setOutputEnabled(false).catch(() => undefined);
+      }
+      analysisMode.setActive(nextActive);
+      syncVoiceOrb(nextActive);
+      if (replay) {
+        lastAnalysisToneActive = nextActive;
+      } else if (nextActive !== lastAnalysisToneActive) {
+        lastAnalysisToneActive = nextActive;
+        playAnalysisTransitionTone(nextActive ? "enter" : "exit", { audioContext });
+      }
       if (event.payload.swap && event.payload.swapGeneration !== undefined) {
         if (replay) {
           if (
@@ -1842,10 +1865,12 @@ function handleEvent(event: EventEnvelope, replay: boolean) {
           pendingReplayAnalysisSwap = undefined;
           analysisSwapQueue.schedule(event.payload.swap, event.payload.swapGeneration);
         }
-      } else if (!event.payload.active && !event.payload.swap) {
+      } else if (!nextActive && !event.payload.swap) {
         void speakPendingOpenAiResults().catch(showError);
       }
+      analysisAudioGate.setActive(nextActive);
       return;
+    }
     case "UserTurnFinal":
       if (
         !replay &&
@@ -2043,6 +2068,20 @@ async function onControlMessage(raw: string) {
   if (message.type === "CallCostUpdated") {
     const parsed = callCostUpdatedControlMessageSchema.parse(message);
     document.dispatchEvent(new CustomEvent("overseer-usage-updated", { detail: parsed }));
+    return;
+  }
+  if (message.type === "analysis-mode.readout") {
+    const parsed = analysisReadoutControlMessageSchema.parse(message);
+    const activeSessionId = thread.identity?.sessionId ?? thread.target?.sessionId;
+    if (
+      activeSessionId &&
+      parsed.sessionId === activeSessionId &&
+      (parsed.connectionEpoch === undefined ||
+        !thread.identity ||
+        parsed.connectionEpoch === thread.identity.connectionEpoch)
+    ) {
+      analysisAudioGate.allowReadout();
+    }
     return;
   }
   if (message.type === "voice_call_ended") {
@@ -2283,6 +2322,7 @@ async function startOpenAiMedia(
   let wasStandby = false;
   const speaking = new LiveSpeakingState((next) => {
     if (!isCurrent() || liveSpeaking !== speaking) return;
+    analysisAudioGate.handleSpeakingChanged(next);
     interruptButton.disabled = next === "standby";
     if (next === "standby") {
       wasStandby = true;
@@ -2349,6 +2389,7 @@ async function startOpenAiMedia(
         }
         if (media.sessionStarted) {
           speaking.handle(value);
+          analysisAudioGate.handleRealtimeEvent(value);
           if (!analysisMode.getState().active) {
             mobileAffect.noteRealtimeEvent(value);
             if (typeof value.delta === "string") {
@@ -2374,6 +2415,9 @@ async function startOpenAiMedia(
           !analysisSwapQueue.isSwapping()
         ) {
           setSessionConnection("Reconnecting voice");
+          analysisAudioGate.reset();
+          outgoingSwapMedia = undefined;
+          lastAnalysisToneActive = false;
           analysisModeControl.rejectPending("Voice call is reconnecting");
           analysisMode.setCallRunning(false);
           syncVoiceOrb(false);
@@ -2411,6 +2455,7 @@ async function startOpenAiMedia(
       ? undefined
       : startSpokenFarewell(generation, () => media.playbackActive);
   openAiMedia = media;
+  outgoingSwapMedia = undefined;
   const cleanup = () => {
     farewell?.close();
     return media.close();
@@ -2429,6 +2474,7 @@ async function startOpenAiMedia(
       activeAndroidOutputGain(current),
     );
     if (enabled !== callAudio.inputEnabled) await media.setInputEnabled(callAudio.inputEnabled);
+    if (analysisAudioGate.isMuted()) await media.setOutputEnabled(false);
     voiceCall.assertCurrent(generation);
     if (acceptance) {
       delete window.overseerAndroidAcceptanceTeardown;
@@ -2584,6 +2630,9 @@ async function recoverOpenAiMedia() {
     return;
   repair.busy = true;
   analysisSwapQueue.reset();
+  analysisAudioGate.reset();
+  outgoingSwapMedia = undefined;
+  lastAnalysisToneActive = false;
   pendingReplayAnalysisSwap = undefined;
   clearTimeout(repair.retry);
   analysisModeControl.rejectPending("Voice call is reconnecting");
@@ -3127,6 +3176,9 @@ async function releaseVoice(
   openAiSignalingIdentity = undefined;
   pendingReplayAnalysisSwap = undefined;
   analysisSwapQueue.reset();
+  analysisAudioGate.reset();
+  outgoingSwapMedia = undefined;
+  lastAnalysisToneActive = false;
   analysisModeControl.rejectPending("Voice call ended");
   analysisMode.setCallRunning(false);
   syncVoiceOrb(false);
@@ -4351,6 +4403,8 @@ void Native.addListener("controlStatus", (event) => {
         ) {
           const replaySwap = pendingReplayAnalysisSwap;
           pendingReplayAnalysisSwap = undefined;
+          outgoingSwapMedia = openAiMedia;
+          void openAiMedia?.setOutputEnabled(false).catch(() => undefined);
           analysisSwapQueue.schedule(replaySwap.mode, replaySwap.generation);
         }
         if (voiceCall.phase === "active" && !mediaRecovery) void liveCamera.syncAvailability();

@@ -8,6 +8,7 @@ import {
   ANALYSIS_BRAIN_SYSTEM_PROMPT,
   analysisBrainSystemPrompt,
   buildAnalysisLocalClock,
+  buildAnalysisTurnSnapshot,
   type AnalysisSessionStateSnapshot,
   type AnalysisToolDeps,
   createAnalysisToolBinding,
@@ -856,4 +857,72 @@ test("analysis tools enrich timed telemetry with local clock formatting and huma
   expect(formatAnalysisCost(1.42, "es-ES")).toBe("1,42 dólares");
   expect(formatAnalysisCost(2, "en")).toBe("$2");
   expect(formatAnalysisCost(2, "es-ES")).toBe("2 dólares");
+});
+
+test("buildAnalysisTurnSnapshot pre-hydrates grounded state, scrubs secrets, trims oversized history, and survives state errors", async () => {
+  const secret = "sk-live-super-secret-value-999";
+  const affect = new AffectTraceRing();
+  affect.record("session-a", {
+    triggerReason: "blendshape_delta",
+    baselineReady: true,
+    perceivedState: { focused: 0.85, neutral: 0.15 },
+    topState: "focused",
+    socialAction: "soft_inquire",
+    effectiveAction: "none",
+    suppressedReason: "analysis_mode",
+    cueText: `keep voice gentle ${secret}`,
+    ownerGateStatus: "owner",
+  });
+
+  const hugeEvents = Array.from({ length: 10 }, (_, index) => ({
+    at: "2026-12-19T11:00:00.000Z",
+    category: "gateway",
+    type: `event.${index}`,
+    detail: `payload-${index}-${"x".repeat(600)}-${secret}`,
+  }));
+
+  const text = await buildAnalysisTurnSnapshot(
+    depsWith({
+      timeZone: "Europe/Madrid",
+      locale: "en",
+      now: () => Date.parse("2026-12-19T11:05:00.000Z"),
+      getSecrets: () => [secret],
+      affectTrace: affect,
+      flightRecorder: {
+        query: () => ({
+          sessionId: "session-a",
+          events: hugeEvents,
+        }),
+      },
+      getSessionState: () => ({
+        ...snapshot,
+        clock: buildAnalysisLocalClock(
+          Date.parse("2026-12-19T11:05:00.000Z"),
+          "Europe/Madrid",
+          "en",
+        ),
+        register: `warm ${secret}`,
+      }),
+    }),
+  );
+
+  expect(text).toContain("<<<snapshot");
+  expect(text).toContain("snapshot>>>");
+  expect(text).not.toContain(secret);
+  expect(text).toContain("12:05 PM");
+  expect(text).toContain('"focused":0.85');
+  expect(text).toContain("keep voice gentle");
+  expect(text.length).toBeLessThan(5_600);
+  expect(text).toContain('"sessionState"');
+
+  const errorSnapshot = await buildAnalysisTurnSnapshot(
+    depsWith({
+      getSessionState: () => {
+        throw new Error(`state failed ${secret}`);
+      },
+      getSecrets: () => [secret],
+    }),
+  );
+  expect(errorSnapshot).toContain('"available":false');
+  expect(errorSnapshot).not.toContain(secret);
 });

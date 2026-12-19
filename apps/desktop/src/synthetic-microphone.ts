@@ -21,6 +21,8 @@ export interface SyntheticMicrophone {
     trustTier?: string;
     personaId?: string;
     reason?: string;
+    muted?: boolean;
+    phase?: string;
   }>;
   record(event: Record<string, unknown>): void;
   /** Listen to the other side of the call, so a driver can tell when she stops speaking. */
@@ -102,6 +104,10 @@ export function createSyntheticMicrophone(): SyntheticMicrophone {
           ...(typeof event.trustTier === "string" ? { trustTier: event.trustTier } : {}),
           ...(typeof event.personaId === "string" ? { personaId: event.personaId } : {}),
           ...(typeof event.reason === "string" ? { reason: event.reason } : {}),
+        }),
+        ...(event.type === "overseer.analysis.audio_gate" && {
+          ...(typeof event.muted === "boolean" ? { muted: event.muted } : {}),
+          ...(typeof event.phase === "string" ? { phase: event.phase } : {}),
         }),
       });
     },

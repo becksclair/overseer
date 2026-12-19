@@ -210,13 +210,32 @@ describe("AnalysisModeCoordinator", () => {
       text: "Sad 0.94 detected with cueText keep voice gentle.",
     } as Parameters<typeof noteBrain>[0]);
 
-    // Disk sink receives length metadata only, never raw readout text.
+    noteBrain({
+      type: "brain.action",
+      threadId: "ephemeral:analysis-sess-privacy-1",
+      commandId: "analysis-1-2",
+      kind: "prompt",
+      text: "Why did you soften your voice?",
+      background:
+        '<<<snapshot\n{"recentAffect":{"entries":[{"perceivedState":{"sad":0.94},"cueText":"keep voice gentle"}]}}\nsnapshot>>>',
+    } as Parameters<typeof noteBrain>[0]);
+
+    // Disk sink receives length metadata only, never raw readout text or pre-hydrated snapshot background.
     const rawEvent = recorded.find((e) => e.type === "model.end");
     expect(rawEvent).toBeDefined();
     expect(rawEvent!.fields.analysis).toBe(true);
     expect(rawEvent!.fields.text).toBeUndefined();
     expect(rawEvent!.fields.textLength).toBe(49);
     expect(JSON.stringify(rawEvent!.fields)).not.toContain("Sad 0.94");
+
+    const actionEvent = recorded.find((e) => e.type === "brain.action");
+    expect(actionEvent).toBeDefined();
+    expect(actionEvent!.fields.analysis).toBe(true);
+    expect(actionEvent!.fields.text).toBeUndefined();
+    expect(actionEvent!.fields.background).toBeUndefined();
+    expect(actionEvent!.fields.backgroundLength).toBeGreaterThan(0);
+    expect(JSON.stringify(actionEvent!.fields)).not.toContain("perceivedState");
+    expect(JSON.stringify(actionEvent!.fields)).not.toContain("keep voice gentle");
 
     // FlightRecorder skips ephemeral Analysis Brain events so queries don't loop back into telemetry.
     expect(recorder.query("sess-privacy").events).toHaveLength(0);
@@ -334,5 +353,86 @@ describe("AnalysisModeCoordinator", () => {
     expect(r1).toMatchObject({ ok: false, cancelled: true });
     expect(r2).toEqual({ ok: true, text: "Answer: Q2" });
     expect(trace).toEqual(["prompt:Q1", "abort", "cancelled", "prompt:Q2"]);
+  });
+
+  test("attaches pre-hydrated snapshot background on ask() and tracks bounded scrubbed RAM-only takeaway until exit or reset", async () => {
+    const dispatched: Array<{ text: string; background?: string }> = [];
+    let replySeq = 0;
+    const replies = [
+      "Camera was off, so I never saw cobalt blue; secret sk-secret-token-123.",
+      "I currently have system health and reminder readouts available.",
+      "Third answer kept alongside the second.",
+      "Fourth answer that pushes out the oldest exchange cleanly.",
+    ];
+    const fakeOperator = {
+      events() {
+        return Promise.resolve({
+          async *[Symbol.asyncIterator]() {
+            yield { kind: "assistant-text", text: replies[replySeq++]! };
+            yield { kind: "completed" };
+          },
+        });
+      },
+      async dispatch(action: {
+        kind: string;
+        text?: string;
+        background?: string;
+        commandId: string;
+      }) {
+        if (action.kind === "prompt") {
+          dispatched.push({ text: action.text ?? "", background: action.background });
+        }
+        return { kind: "accepted" as const, commandId: action.commandId };
+      },
+    };
+
+    const coordinator = new AnalysisModeCoordinator({
+      createEphemeral: async () => fakeOperator as never,
+      discard: async () => undefined,
+    });
+    cleanups.push(() => coordinator.close());
+
+    const deps = {
+      model: MODEL,
+      getSecrets: () => ["sk-secret-token-123"],
+      getSessionState: () => ({
+        sessionId: "sess-takeaway",
+        analysisMode: true,
+        standby: false,
+        desktopAccess: { mode: "off", expired: false, held: false },
+        camera: { active: false, affectEnabled: false },
+        tasks: { active: null, waiting: null },
+        availableReplayTools: ["get_daemon_health"],
+      }),
+    };
+
+    coordinator.enter("sess-takeaway", MODEL);
+    expect(coordinator.takeaway("sess-takeaway")).toBeUndefined();
+
+    const a1 = await coordinator.ask("sess-takeaway", "Why did you react to cobalt?", deps);
+    expect(a1.ok).toBe(true);
+    expect(dispatched[0]?.text).toBe("Why did you react to cobalt?");
+    expect(dispatched[0]?.background).toContain("<<<snapshot");
+    expect(dispatched[0]?.background).toContain("get_daemon_health");
+
+    const t1 = coordinator.takeaway("sess-takeaway");
+    expect(t1).toBeDefined();
+    expect(t1).toContain("Camera was off");
+    expect(t1).not.toContain("sk-secret-token-123");
+
+    await coordinator.ask("sess-takeaway", "What tools can you use?", deps);
+    await coordinator.ask("sess-takeaway", "Third check?", deps);
+    await coordinator.ask("sess-takeaway", "Fourth check?", deps);
+    const t4 = coordinator.takeaway("sess-takeaway")!;
+    expect(t4.length).toBeLessThanOrEqual(1_100);
+    expect(t4).toContain("Fourth answer");
+    expect(t4).toContain("What tools can you use?");
+    expect(t4).not.toContain("Camera was off");
+
+    coordinator.enter("sess-takeaway", MODEL, undefined, { reset: true });
+    expect(coordinator.takeaway("sess-takeaway")).toBeUndefined();
+
+    await coordinator.exit("sess-takeaway");
+    expect(coordinator.takeaway("sess-takeaway")).toBeUndefined();
   });
 });

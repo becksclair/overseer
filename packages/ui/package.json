@@ -13,6 +13,8 @@
     "./voice-orb.css": "./src/voice-orb.css",
     "./analysis-mode-ui": "./src/analysis-mode-ui.ts",
     "./analysis-mode-swap": "./src/analysis-mode-swap.ts",
+    "./analysis-mode-sound": "./src/analysis-mode-sound.ts",
+    "./analysis-mode-audio-gate": "./src/analysis-mode-audio-gate.ts",
     "./operator-picker": "./src/operator-picker.ts",
     "./chat": "./src/chat/timeline.tsx",
     "./web-link": "./src/chat/web-link.ts",
