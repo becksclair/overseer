@@ -230,6 +230,7 @@ export type AnalysisPerformanceInspector = {
   ): AnalysisSelfDiagnosticsQueryResult;
 };
 export type AnalysisCompanionToolBridge = {
+  selectedTurnId?: string | null;
   selectTurn(input: { turnId: string | null; view?: AnalysisCompanionView }):
     | Promise<{
         ok: boolean;
@@ -247,23 +248,6 @@ export type AnalysisCompanionToolBridge = {
       };
 };
 
-const sessionCompanionBridges = new Map<string, AnalysisCompanionToolBridge>();
-
-export function registerAnalysisCompanionBridge(
-  sessionId: string,
-  bridge: AnalysisCompanionToolBridge,
-): void {
-  sessionCompanionBridges.set(sessionId, bridge);
-}
-
-export function unregisterAnalysisCompanionBridge(
-  sessionId: string,
-  bridge?: AnalysisCompanionToolBridge,
-): void {
-  if (!bridge || sessionCompanionBridges.get(sessionId) === bridge) {
-    sessionCompanionBridges.delete(sessionId);
-  }
-}
 export type AnalysisToolDeps = {
   turnLedger?: TurnCausalInspector;
   sessionId: string;
@@ -320,7 +304,7 @@ const contextArgs = z.strictObject({
 const inspectContextTool = {
   name: "inspect_context_at_turn",
   description:
-    "What was available when an ordinary spoken answer started? Use at most one selector (default latest). Compare with now by default. Tools are normal operator bindings, not proof of use. Memory counts retained briefing areas/items; status is latest lookup. Positive task deltas are later deliveries, not evidence for that answer.",
+    "What was available when an ordinary spoken answer started? Use at most one selector (default selected companion turn, otherwise latest). Compare with now by default. Tools are normal operator bindings, not proof of use. Memory counts retained briefing areas/items; status is latest lookup. Positive task deltas are later deliveries, not evidence for that answer.",
   inputSchema: contextArgs,
   validateRawArguments: true as const,
 };
@@ -406,7 +390,7 @@ const turnArgs = z
 const inspectTurnTool = {
   name: "inspect_turn",
   description:
-    "Why did I do or not do something? Inspect observed ordinary voice turn transcript, decisions, gates and delivery. Defaults to latest; select by turnId, turnSeq or offsetFromLatest (0 newest). includeList adds recent summaries.",
+    "Why did I do or not do something? Inspect observed ordinary voice turn transcript, decisions, gates and delivery. Defaults to the selected companion turn, otherwise latest; select by turnId, turnSeq or offsetFromLatest (0 newest). includeList adds recent summaries.",
   inputSchema: turnArgs,
   validateRawArguments: true as const,
 };
@@ -434,7 +418,7 @@ const replayTool = {
 const selectAnalysisTurnTool = {
   name: "select_analysis_turn",
   description:
-    "Highlight a specific turn or view in the user's visual Analysis Mode companion panel (Desktop, Android, or iPad) so both voice and screen inspect the exact same turn.",
+    "When asked to show a decision, use inspect_turn with includeList to find the exact matching observed turn (including non-delegations); never infer a negative from an unknown route. Highlight that turn or view in the user's visual Analysis Mode companion panel (Desktop, Android, or iPad) so both voice and screen inspect the exact same turn.",
   inputSchema: selectAnalysisTurnArgs,
   validateRawArguments: true as const,
 };
@@ -1769,6 +1753,17 @@ export function createAnalysisToolBinding(deps: AnalysisToolDeps): OperatorToolB
     return sanitize(payload, secrets(...protectedTexts));
   };
 
+  function selected<T extends { turnId?: string; turnSeq?: number; offsetFromLatest?: number }>(
+    query: T,
+  ) {
+    const turnId = deps.companion?.selectedTurnId;
+    return turnId &&
+      query.turnId === undefined &&
+      query.turnSeq === undefined &&
+      query.offsetFromLatest === undefined
+      ? { ...query, turnId }
+      : query;
+  }
   const binding: OperatorToolBinding = {
     tools: [
       inspectFlightRecorderTool,
@@ -1790,7 +1785,7 @@ export function createAnalysisToolBinding(deps: AnalysisToolDeps): OperatorToolB
         if (!parsed.success)
           return denied("INVALID_ARGUMENTS", invalidArguments(name, parsed.error));
         const { sessionId, turnLedger, locale } = deps;
-        const turn = turnLedger?.inspectTurn(sessionId, parsed.data);
+        const turn = turnLedger?.inspectTurn(sessionId, selected(parsed.data));
         const now = deps.now?.() ?? Date.now(),
           tz = resolvedTimeZone(deps.timeZone);
         const local = (ms: number) => formatAnalysisLocalTime(ms, now, tz, locale);
@@ -1873,7 +1868,7 @@ export function createAnalysisToolBinding(deps: AnalysisToolDeps): OperatorToolB
         const { turnId, turnSeq, offsetFromLatest } = parsed.data;
         if ([turnId, turnSeq, offsetFromLatest].filter((v) => v !== undefined).length > 1)
           return denied("INVALID_ARGUMENTS", "Select only one turn.");
-        const inspected = deps.contextLedger?.inspect(deps.sessionId, parsed.data);
+        const inspected = deps.contextLedger?.inspect(deps.sessionId, selected(parsed.data));
         if (!inspected?.atTurn)
           return sanitize(
             {
@@ -2182,7 +2177,7 @@ export function createAnalysisToolBinding(deps: AnalysisToolDeps): OperatorToolB
         const parsed = selectAnalysisTurnArgs.safeParse(rawArgs);
         if (!parsed.success)
           return denied("INVALID_ARGUMENTS", invalidArguments(name, parsed.error));
-        const bridge = deps.companion ?? sessionCompanionBridges.get(deps.sessionId);
+        const bridge = deps.companion;
         if (!bridge) {
           return {
             ok: false,

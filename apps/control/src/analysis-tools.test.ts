@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { expect, test } from "bun:test";
 import { desktopObservation, type OperatorToolBinding } from "@overseer/operator-contract";
 import { z } from "zod";
+import { AnalysisTurnLedger } from "./analysis-turn-ledger.ts";
 import { SpatialTraceRing } from "./analysis-spatial-trace.ts";
 import {
   ANALYSIS_BRAIN_SYSTEM_PROMPT,
@@ -1621,6 +1622,38 @@ test("runtime wires service.inspectLiveVideo into analysisCoordinator.ask", asyn
   expect(runtimeSource).toContain(
     "liveVideoInspector: { inspect: (sid) => service.inspectLiveVideo(sid) }",
   );
+});
+
+test("spoken inspectors follow a tapped turn unless the question explicitly selects another", async () => {
+  const ledger = new AnalysisTurnLedger();
+  try {
+    const older = ledger.startTurn("session-a", { heardTranscript: "Older" })!;
+    const latest = ledger.startTurn("session-a", { heardTranscript: "Latest" })!;
+    const selectors: unknown[] = [];
+    const binding = createAnalysisToolBinding(
+      depsWith({
+        turnLedger: ledger,
+        companion: { selectedTurnId: older, selectTurn: () => ({ ok: true }) },
+        contextLedger: {
+          inspect(_id, selection) {
+            selectors.push(selection);
+            return { available: false, atTurn: null, unknowns: [] };
+          },
+        },
+      }),
+    );
+    expect(await binding.invoke("inspect_turn", {}, call)).toMatchObject({
+      turn: { turnId: older },
+    });
+    expect(await binding.invoke("inspect_turn", { offsetFromLatest: 0 }, call)).toMatchObject({
+      turn: { turnId: latest },
+    });
+    await binding.invoke("inspect_context_at_turn", {}, call);
+    await binding.invoke("inspect_context_at_turn", { turnId: latest }, call);
+    expect(selectors).toEqual([{ turnId: older }, { turnId: latest }]);
+  } finally {
+    ledger.close();
+  }
 });
 
 test("select_analysis_turn syncs assistant highlight, blocks recursive replay, and exposes selectedTurnId in snapshot", async () => {

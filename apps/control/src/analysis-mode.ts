@@ -13,6 +13,7 @@ import {
   collectAnalysisSecrets,
   createAnalysisToolBinding,
   type AnalysisPerformanceInspector,
+  type AnalysisCompanionToolBridge,
   type AnalysisSessionStateSnapshot,
   type FlightRecorderReader,
   type TurnCausalInspector,
@@ -39,6 +40,7 @@ export type AnalysisModeTurnDeps = {
   timeZone?: string;
   flightRecorder?: FlightRecorderReader;
   turnLedger?: TurnCausalInspector;
+  companion?: AnalysisCompanionToolBridge;
   spatialTrace?: Pick<SpatialTraceRing, "query">;
   liveVideoInspector?: LiveVideoInspector;
   contextLedger?: ContextAtTurnInspector;
@@ -303,6 +305,7 @@ export class AnalysisModeCoordinator {
           timeZone: deps.timeZone,
           flightRecorder: deps.flightRecorder,
           turnLedger: deps.turnLedger,
+          companion: deps.companion,
           spatialTrace: deps.spatialTrace,
           liveVideoInspector: deps.liveVideoInspector,
           contextLedger: deps.contextLedger,

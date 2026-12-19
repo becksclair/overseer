@@ -7,9 +7,10 @@ import {
 } from "@overseer/protocol";
 import {
   AnalysisCompanionStateManager,
-  createFlightRecorderCompanionProviders,
+  createLedgerCompanionProviders,
 } from "./analysis-companion-state.ts";
-import { SessionFlightRecorder } from "./analysis-flight-recorder.ts";
+import { AnalysisContextLedger } from "./analysis-context-ledger.ts";
+import { AnalysisTurnLedger } from "./analysis-turn-ledger.ts";
 
 const sampleSummary: AnalysisTurnSummary = {
   turnId: "turn-1",
@@ -89,6 +90,14 @@ describe("AnalysisCompanionStateManager", () => {
           register: "focused",
           desktopAccessMode: "read",
           boundToolCount: 12,
+          latestQueryTiming: {
+            querySeq: 1,
+            totalMs: 420,
+            stages: [
+              { stage: "snapshot", durationMs: 20 },
+              { stage: "brain", durationMs: 400 },
+            ],
+          },
         }),
         listTurns: () => [
           sampleSummary,
@@ -194,17 +203,6 @@ describe("AnalysisCompanionStateManager", () => {
       expect(assistantSelected.message.revision).toBe(3);
     }
 
-    // Routine telemetry refresh resets sticky "assistant" source to "auto" (S8).
-    expect(
-      manager.recordQueryTiming("sess-1", {
-        querySeq: 1,
-        totalMs: 420,
-        stages: [
-          { stage: "snapshot", durationMs: 20 },
-          { stage: "brain", durationMs: 400 },
-        ],
-      }),
-    ).toBe(true);
     const refreshed = await manager.refresh("sess-1");
     expect(refreshed?.live.latestQueryTiming?.totalMs).toBe(420);
     expect(refreshed?.revision).toBe(4);
@@ -337,55 +335,43 @@ describe("AnalysisCompanionStateManager", () => {
     expect(JSON.stringify(msg)).not.toContain(secret);
   });
 
-  test("flight-recorder adapter consumes real SessionFlightRecorder events (type + fields) and keeps live telemetry out of historical context (S2, S9)", async () => {
-    let clock = 1_760_000_000_000;
-    const recorder = new SessionFlightRecorder({ now: () => clock });
+  test("a timeline selection inspects the same overlapping turns and evidence as speech", async () => {
+    const clock = Date.now();
+    const ledger = new AnalysisTurnLedger({ now: () => clock });
+    const session = "sess-real-fr";
+    const contextLedger = new AnalysisContextLedger(() => ({
+      personaId: "kate",
+      standby: false,
+      analysis: false,
+      register: "focused",
+      usageRatio: 0.34,
+      tools: ["desktop_observe"],
+      desktopAccessMode: "read",
+      recallAvailable: true,
+      video: { activeSource: "none", cameraActive: false },
+    }));
     try {
-      recorder.record("turn", {
-        session: "sess-real-fr",
-        role: "user",
-        text: "Click the submit button",
+      const older = ledger.startTurn(session, { heardTranscript: "Click the submit button" })!;
+      const newer = ledger.startTurn(session, { heardTranscript: "What did you hear?" })!;
+      ledger.updateTurn(newer, { route: "direct_reply" });
+      ledger.updateTurn(older, { route: "delegation" });
+      ledger.recordDecision(older, {
+        kind: "register",
+        choice: "focused",
+        confidence: 0.85,
+        alternatives: [{ choice: "social", probability: 0.15 }],
       });
-      clock += 100;
-      recorder.record("route.selected", {
-        session: "sess-real-fr",
-        route: "delegation",
+      ledger.recordToolExecution(older, { toolName: "desktop_observe", gateStatus: "allowed" });
+      ledger.recordToolExecution(older, {
+        toolName: "desktop_click",
+        gateStatus: "denied",
+        gateReason: "read-only",
       });
-      clock += 150;
-      recorder.record("judge", {
-        session: "sess-real-fr",
-        questions: ["register"],
-        answer: { answers: [{ choice: "focused", confidence: 0.85 }] },
-      });
-      clock += 100;
-      recorder.record("tool.start", {
-        session: "sess-real-fr",
-        name: "desktop_observe",
-      });
-      clock += 50;
-      recorder.record("tool", {
-        session: "sess-real-fr",
-        name: "desktop_observe",
-        outcome: "action",
-        durationMs: 50,
-      });
-      clock += 50;
-      recorder.record("desktop.click", {
-        session: "sess-real-fr",
-        name: "desktop_click",
-        outcome: "denied",
-        code: "READ_ONLY",
-        reason: "Desktop access is read-only",
-        durationMs: 4,
-      });
-      clock += 50;
-      recorder.record("turn", {
-        session: "sess-real-fr",
-        role: "assistant",
-        text: "Desktop access is currently read-only.",
-      });
-
-      const providers = createFlightRecorderCompanionProviders({
+      ledger.recordDelivery(older, { spokenResponse: "Desktop access is currently read-only." });
+      contextLedger.capture(session, older);
+      ledger.completeTurn(newer);
+      ledger.completeTurn(older);
+      const providers = createLedgerCompanionProviders({
         getSessionState: () => ({
           sessionId: "sess-real-fr",
           analysisMode: true,
@@ -416,7 +402,8 @@ describe("AnalysisCompanionStateManager", () => {
           recentCompaction: { beforeRatio: 0.82, afterRatio: 0.35 },
           latestFrame: { timestampMs: clock - 450, ageMs: 450, width: 640, height: 480 },
         }),
-        flightRecorder: recorder,
+        turnLedger: ledger,
+        contextLedger,
         now: () => clock,
         timeZone: "UTC",
       });
@@ -429,154 +416,45 @@ describe("AnalysisCompanionStateManager", () => {
       expect(live.videoSource).toBe("camera");
       expect(live.latestFrameAgeMs).toBe(450);
 
-      // Timeline parses real SessionFlightRecorder events (not empty []).
-      const timeline = await providers.listTurns("sess-real-fr");
-      expect(timeline).toHaveLength(1);
-      expect(timeline[0]?.heardExcerpt).toBe("Click the submit button");
-      expect(timeline[0]?.route).toBe("delegation");
-      expect(timeline[0]?.decisionConfidence).toBe(0.85);
-      expect(timeline[0]?.toolCount).toBe(2); // tool.start skipped; desktop_observe + desktop_click counted
-      expect(timeline[0]?.hasDeniedTool).toBe(true);
-
-      const turnId = timeline[0]!.turnId;
-      const turn = await providers.getTurn("sess-real-fr", turnId);
-      expect(turn?.responseExcerpt).toBe("Desktop access is currently read-only.");
-      expect(turn?.decisions[0]).toMatchObject({
-        kind: "register",
-        chosen: "focused",
-        confidence: 0.85,
+      const manager = new AnalysisCompanionStateManager({ providers });
+      const initial = await manager.enter(session, { connectionEpoch: 1, analysisEpoch: 2 });
+      expect(initial?.selectedTurnId).toBe(newer);
+      expect(initial?.timeline.map((t) => t.turnId)).toEqual([older, newer]);
+      const selected = await manager.selectFromClient(session, {
+        connectionEpoch: 1,
+        analysisEpoch: 2,
+        isOwner: true,
+        turnId: older,
+        view: "inspector",
       });
-      expect(turn?.toolExecutions.map((t) => [t.toolName, t.gateStatus])).toEqual([
-        ["desktop_observe", "allowed"],
-        ["desktop_click", "denied"],
-      ]);
-
-      // S9: Historical context must NOT stamp current live camera or recent compaction onto turns.
-      const ctx = await providers.getContextAtTurn("sess-real-fr", turnId);
-      expect(ctx?.visual).toBeNull();
-      expect(ctx?.compactionBeforeTurn).toBeNull();
-      expect(ctx?.memory).toBeNull();
-      expect(ctx?.grounding).toBe("unknown");
-      expect(ctx?.omissions?.map((o) => o.field)).toEqual(
-        expect.arrayContaining([
-          "inspectedContext.memory",
-          "inspectedContext.visual",
-          "inspectedContext.compactionBeforeTurn",
-          "inspectedContext.instructionCategories",
-        ]),
+      if (!selected.ok) throw new Error(selected.reason);
+      const spoken = ledger.inspectTurn(session, { turnId: older })!;
+      const turn = selected.message.inspectedTurn!;
+      expect(turn.turnId).toBe(spoken.turnId);
+      expect(turn.decisions[0]?.decisionId).toBe(spoken.decisions[0]?.evidenceId);
+      expect(turn.decisions[0]?.alternatives[0]?.probability).toBe(0.15);
+      expect(turn.toolExecutions.map((t) => t.executionId)).toEqual(
+        spoken.tools.map((t) => t.evidenceId),
       );
+      expect(turn.responseExcerpt).toBe(spoken.delivery?.spokenResponse ?? undefined);
+      expect(turn.omissions?.map((o) => o.field)).toContain("No numeric threshold recorded");
+      const observed = contextLedger.inspect(session, {
+        turnId: older,
+        compareWithNow: false,
+      }).atTurn!;
+      expect(selected.message.inspectedContext?.turnId).toBe(observed.turnId);
+      expect(selected.message.inspectedContext?.visual?.source).toBe("none");
+      expect(selected.message.inspectedContext?.instructionCategories).toEqual(
+        observed.instructionCategories,
+      );
+      expect(initial?.inspectedContext).toBeNull();
+      const back = await manager.selectFromAssistant(session, { turnId: newer });
+      expect(back.ok && back.message.inspectedTurn?.route).toBe("direct_reply");
+      manager.exit(session);
+      expect(manager.getSelection(session)).toBeFalsy();
     } finally {
-      recorder.close();
-    }
-  });
-
-  test("correlates production provider-openai turn.start, turn.verdict, turn.routed, turn, and ignores assistant turn.start into a single turn record (S2)", async () => {
-    let clock = 1_760_000_000_000;
-    const startMs = clock;
-    const recorder = new SessionFlightRecorder({ now: () => clock });
-    try {
-      // Exact production sequence emitted by packages/provider-openai/src/index.ts for one utterance:
-      recorder.record("turn.start", {
-        session: "sess-prod-seq",
-        role: "user",
-        startMs,
-      });
-      clock += 240;
-      recorder.record("turn.verdict", {
-        session: "sess-prod-seq",
-        startMs,
-        text: "Open Safari and check Vesper",
-        intent: "delegate",
-        choice: "delegate",
-        confidence: 0.89,
-        probabilities: { delegate: 0.89, direct: 0.11 },
-        latencyMs: 92,
-      });
-      clock += 180;
-      recorder.record("turn.routed", {
-        session: "sess-prod-seq",
-        startMs,
-        text: "Open Safari and check Vesper",
-        acted: true,
-        handedOff: true,
-      });
-      clock += 200;
-      recorder.record("turn", {
-        session: "sess-prod-seq",
-        role: "user",
-        text: "Open Safari and check Vesper",
-        startMs,
-        endMs: clock,
-        handedOff: true,
-      });
-      clock += 80;
-      // Assistant turn.start + assistant turn must NOT spawn a phantom user timeline entry!
-      recorder.record("turn.start", {
-        session: "sess-prod-seq",
-        role: "assistant",
-        startMs: clock,
-      });
-      clock += 120;
-      recorder.record("tool", {
-        session: "sess-prod-seq",
-        name: "desktop_observe",
-        outcome: "action",
-        durationMs: 45,
-      });
-      clock += 100;
-      recorder.record("turn", {
-        session: "sess-prod-seq",
-        role: "assistant",
-        text: "Checking Vesper in Safari now.",
-        startMs: clock - 220,
-        endMs: clock,
-      });
-
-      const providers = createFlightRecorderCompanionProviders({
-        getSessionState: () => ({
-          sessionId: "sess-prod-seq",
-          analysisMode: true,
-          standby: false,
-          desktopAccess: { mode: "read", expired: false, held: false },
-          camera: { active: false },
-          tasks: {},
-          availableReplayTools: [],
-        }),
-        flightRecorder: recorder,
-        now: () => clock,
-        timeZone: "UTC",
-      });
-
-      const timeline = await providers.listTurns("sess-prod-seq");
-      expect(timeline).toHaveLength(1);
-      expect(timeline[0]).toMatchObject({
-        turnId: `turn-${startMs}`,
-        turnSeq: 1,
-        heardExcerpt: "Open Safari and check Vesper",
-        route: "delegation",
-        status: "completed",
-        decisionConfidence: 0.89,
-        durationMs: 620,
-        toolCount: 1,
-      });
-
-      const inspected = await providers.getTurn("sess-prod-seq", `turn-${startMs}`);
-      expect(inspected?.heardTranscript).toBe("Open Safari and check Vesper");
-      expect(inspected?.responseExcerpt).toBe("Checking Vesper in Safari now.");
-      expect(inspected?.decisions).toHaveLength(1);
-      expect(inspected?.decisions[0]).toMatchObject({
-        kind: "turn_verdict",
-        chosen: "delegate",
-        confidence: 0.89,
-      });
-      expect(inspected?.decisions[0]?.alternatives).toEqual([
-        { choice: "delegate", probability: 0.89, selected: true },
-        { choice: "direct", probability: 0.11, selected: false },
-      ]);
-      expect(inspected?.toolExecutions).toHaveLength(1);
-      expect(inspected?.toolExecutions[0]?.toolName).toBe("desktop_observe");
-    } finally {
-      recorder.close();
+      ledger.close();
+      contextLedger.close();
     }
   });
 });

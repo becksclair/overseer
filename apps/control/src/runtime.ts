@@ -33,14 +33,12 @@ import {
 } from "./btw-mode.ts";
 import {
   AnalysisCompanionStateManager,
-  createFlightRecorderCompanionProviders,
+  createLedgerCompanionProviders,
 } from "./analysis-companion-state.ts";
 import {
   buildAnalysisLocalClock,
   formatAnalysisCost,
   formatAnalysisDuration,
-  registerAnalysisCompanionBridge,
-  unregisterAnalysisCompanionBridge,
   type AnalysisSessionStateSnapshot,
 } from "./analysis-tools.ts";
 import {
@@ -1548,6 +1546,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           analysisEpoch: event.analysisEpoch,
           atMs: event.atMs,
         });
+        refreshCompanion(event.voiceSessionId, event.analysisEpoch);
       } else if (event.kind === "swap_outcome") {
         analysisSelfDiagnostics.recordSwapOutcome(event.voiceSessionId, event.outcome, {
           analysisEpoch: event.analysisEpoch,
@@ -1568,27 +1567,22 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   let fallbackAnalysisEpoch = 0;
 
   const analysisCompanion = new AnalysisCompanionStateManager();
+  function refreshCompanion(sessionId: string, analysisEpoch?: number) {
+    if (analysisEpoch === undefined || analysisEpochBySession.get(sessionId) !== analysisEpoch)
+      return;
+    void analysisCompanion
+      .refresh(sessionId)
+      .then((message) => {
+        if (message) service.broadcastAnalysisCompanion(sessionId, message);
+      })
+      .catch((error: unknown) => options.onError?.(error));
+  }
   const activateAnalysisCompanion = (
     sessionId: string,
     connectionEpoch: number,
     analysisEpoch: number,
   ) => {
     analysisEpochBySession.set(sessionId, analysisEpoch);
-    registerAnalysisCompanionBridge(sessionId, {
-      async selectTurn(input) {
-        const selected = await analysisCompanion.selectFromAssistant(sessionId, input);
-        if (!selected.ok) {
-          return { ok: false, reason: selected.reason };
-        }
-        service?.broadcastAnalysisCompanion(sessionId, selected.message);
-        return {
-          ok: true,
-          selectedTurnId: selected.message.selectedTurnId,
-          selectedView: selected.message.selectedView,
-          revision: selected.message.revision,
-        };
-      },
-    });
     void analysisCompanion
       .enter(sessionId, {
         connectionEpoch,
@@ -3341,7 +3335,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       analysisSelfDiagnostics?.clearSession(sessionId);
       analysisEpochBySession.delete(sessionId);
       analysisFallbackQuerySeqBySession.delete(sessionId);
-      unregisterAnalysisCompanionBridge(sessionId);
       const companionTeardown = analysisCompanion.exit(sessionId);
       if (companionTeardown) service?.broadcastAnalysisCompanion(sessionId, companionTeardown);
       void analysisCoordinator?.exit(sessionId).catch((error: unknown) => options.onError?.(error));
@@ -7380,10 +7373,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         });
       },
       onAnalysisCompanionDisconnect: ({ sessionId, connectionEpoch }) => {
-        const teardown = analysisCompanion.exit(sessionId, {
+        analysisCompanion.exit(sessionId, {
           expectedConnectionEpoch: connectionEpoch,
         });
-        if (teardown) unregisterAnalysisCompanionBridge(sessionId);
       },
       decide,
       onSession: (session) => {
@@ -7592,7 +7584,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   const buildAnalysisSessionStateSnapshot = async (
     sessionId: string,
     connection = openAiConnections.get(sessionId),
-    onInventory?: (ms: number) => void,
+    inventory: "skip" | ((ms: number) => void) = "skip",
   ): Promise<AnalysisSessionStateSnapshot> => {
     const live = options.openAiRealtime?.callStateSnapshot?.(sessionId);
     const mode = connection?.toolContext ? desktopAccess?.mode(connection.toolContext) : undefined;
@@ -7604,7 +7596,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             const held = queuedTask(sessionId);
             return held ? { state: "queued", instruction: held.instruction } : null;
           })();
-    const binding = buildAnalysisReplayBinding(sessionId, connection);
+    const binding =
+      inventory === "skip" ? undefined : buildAnalysisReplayBinding(sessionId, connection);
     const availableReplayTools = (binding?.tools ?? [])
       .map((t) => t.name)
       .filter((name) => !(/retain/iu.test(name) && /(?:hindsight|memory)/iu.test(name)));
@@ -7615,11 +7608,15 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       spokenFarewellClientActive: true,
     };
     const startedAt = performance.now();
-    const plugins = await options.brainSubagents?.listPlugins(sessionId, undefined, {
-      includeDisabled: false,
-      isPhoneCallSession: isPhoneCallSessionId(sessionId),
-    });
-    if (plugins) onInventory?.(Math.max(0, Math.round(performance.now() - startedAt)));
+    const plugins =
+      inventory === "skip"
+        ? undefined
+        : await options.brainSubagents?.listPlugins(sessionId, undefined, {
+            includeDisabled: false,
+            isPhoneCallSession: isPhoneCallSessionId(sessionId),
+          });
+    if (plugins && inventory !== "skip")
+      inventory(Math.max(0, Math.round(performance.now() - startedAt)));
     const pluginSnapshot =
       plugins && options.brainSubagents
         ? {
@@ -7701,10 +7698,28 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
 
   t3Watcher?.start();
   analysisCompanion.setProviders(
-    createFlightRecorderCompanionProviders({
+    createLedgerCompanionProviders({
       getSessionState: (sessionId) => buildAnalysisSessionStateSnapshot(sessionId),
       inspectLiveVideo: (sessionId) => service.inspectLiveVideo(sessionId),
-      flightRecorder: options.analysisMode?.flightRecorder,
+      turnLedger,
+      contextLedger,
+      timing(sessionId) {
+        const analysisEpoch = analysisEpochBySession.get(sessionId);
+        if (analysisEpoch === undefined) return null;
+        const query = analysisSelfDiagnostics?.query(sessionId, { analysisEpoch }).summary
+          .latestCompleted;
+        if (!query) return null;
+        const totalMs = query.stagesMs.totalToAudioOnsetMs ?? query.stagesMs.totalToReadoutAuthMs;
+        if (totalMs == null) return null;
+        return {
+          querySeq: query.querySeq,
+          totalMs,
+          recordedAtMs: query.startedAtMs,
+          stages: Object.entries(query.stagesMs).flatMap(([stage, durationMs]) =>
+            durationMs == null || stage.startsWith("total") ? [] : [{ stage, durationMs }],
+          ),
+        };
+      },
       getLocale: (sessionId) => sessionLocale(sessionId),
     }),
   );
@@ -10062,7 +10077,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           });
         }
         analysisEpochBySession.delete(change.voiceSessionId);
-        unregisterAnalysisCompanionBridge(change.voiceSessionId);
         const companionTeardown = analysisCompanion.exit(change.voiceSessionId);
         if (companionTeardown) {
           service.broadcastAnalysisCompanion(change.voiceSessionId, companionTeardown);
@@ -10129,6 +10143,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         analysisSelfDiagnostics?.recordReadoutAuthorized(ready.voiceSessionId, ready.querySeq, {
           analysisEpoch,
         });
+        refreshCompanion(ready.voiceSessionId, analysisEpoch);
       } else if (action === "cancel") {
         analysisSelfDiagnostics?.recordAudioGateEvent(ready.voiceSessionId, {
           phase: "muted",
@@ -10175,6 +10190,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         swapOutcome: question.swapOutcome,
       });
 
+      const selection = analysisCompanion.getSelection(sessionId);
       let snapshotPluginInventoryCaptured = false;
       const buildSessionBinding = () => buildAnalysisReplayBinding(sessionId, connection);
       const getSessionState = () =>
@@ -10195,6 +10211,32 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           locale: sessionLocale(sessionId),
           turnLedger,
           contextLedger,
+          companion: selection
+            ? {
+                selectedTurnId: selection.selectedTurnId,
+                async selectTurn(input) {
+                  if (
+                    analysisCompanion.getSelection(sessionId)?.revision !== selection.revision ||
+                    analysisCompanion.getSelection(sessionId)?.connectionEpoch !==
+                      selection.connectionEpoch ||
+                    analysisEpochBySession.get(sessionId) !== analysisEpoch ||
+                    openAiConnections.get(sessionId) !== connection
+                  )
+                    return { ok: false, reason: "Selection is no longer current." };
+                  const selected = await analysisCompanion.selectFromAssistant(sessionId, input);
+                  if (!selected.ok) {
+                    return { ok: false, reason: selected.reason };
+                  }
+                  service?.broadcastAnalysisCompanion(sessionId, selected.message);
+                  return {
+                    ok: true,
+                    selectedTurnId: selected.message.selectedTurnId,
+                    selectedView: selected.message.selectedView,
+                    revision: selected.message.revision,
+                  };
+                },
+              }
+            : undefined,
           flightRecorder: cfg.flightRecorder,
           spatialTrace: cfg.spatialTrace,
           liveVideoInspector: { inspect: (sid) => service.inspectLiveVideo(sid) },
@@ -10269,14 +10311,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             analysisEpoch,
             note: "brain_failed",
           });
-        }
-        if (analysisEpochBySession.get(sessionId) === analysisEpoch) {
-          void analysisCompanion
-            .refresh(sessionId)
-            .then((refreshed) => {
-              if (refreshed) service.broadcastAnalysisCompanion(sessionId, refreshed);
-            })
-            .catch((error: unknown) => options.onError?.(error));
         }
         return answer.ok ? answer.text : answer.reason;
       } catch (error) {
@@ -10751,9 +10785,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       await analysisCoordinator?.close().catch((error: unknown) => options.onError?.(error));
       analysisSelfDiagnostics?.close();
       analysisFallbackQuerySeqBySession.clear();
-      for (const sessionId of analysisEpochBySession.keys()) {
-        unregisterAnalysisCompanionBridge(sessionId);
-      }
       analysisEpochBySession.clear();
       analysisCompanion.clearAll();
       await btwCoordinator?.close().catch((error: unknown) => options.onError?.(error));

@@ -55,6 +55,7 @@ export const analysisToolGateStatusSchema = z.enum([
   "denied",
   "withheld",
   "approval",
+  "cancelled",
   "failed",
   "unknown",
 ]);
@@ -76,6 +77,8 @@ export type AnalysisToolExecutionRecord = z.infer<typeof analysisToolExecutionRe
 export const analysisTurnStatusSchema = z.enum([
   "completed",
   "interrupted",
+  "superseded",
+  "swapped",
   "failed",
   "in_progress",
   "cancelled",
@@ -115,7 +118,7 @@ export const analysisTurnRecordSchema = z.strictObject({
   decisions: z.array(analysisDecisionRecordSchema).max(24),
   toolExecutions: z.array(analysisToolExecutionRecordSchema).max(48),
   provenance: analysisProvenanceSchema.optional(),
-  omissions: z.array(analysisOmissionSchema).max(24).optional(),
+  omissions: z.array(analysisOmissionSchema).optional(),
 });
 export type AnalysisTurnRecord = z.infer<typeof analysisTurnRecordSchema>;
 
