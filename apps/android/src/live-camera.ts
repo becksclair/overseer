@@ -1,5 +1,9 @@
 import { Capacitor, registerPlugin, type PluginListenerHandle } from "@capacitor/core";
-import type { OwnerFaceBox } from "@overseer/camera-vision";
+import type { OwnerEmbedding, OwnerFaceBox } from "@overseer/camera-vision";
+import {
+  createMobileOwnerIdentityMatcher,
+  type MobileOwnerIdentityMatcher,
+} from "./owner-identity-matcher.ts";
 
 export type CameraFacing = "user" | "environment";
 export type LiveCameraAvailability = {
@@ -15,18 +19,18 @@ export type LiveCameraState = {
   error?: string;
 };
 export type NativeIdentityHintEvent = {
-  cameraId?: string;
+  cameraId: string;
   faceCount: number;
   boxes?: readonly OwnerFaceBox[];
   cropsRgb112?: readonly string[];
+  atMs: number;
+};
+export type NativeIdentityHintPost = {
+  faceCount: number;
   ownerFaceIndex?: number;
   ownerBox?: OwnerFaceBox;
   atMs: number;
 };
-export type NativeIdentityHintPost = Omit<
-  NativeIdentityHintEvent,
-  "cameraId" | "boxes" | "cropsRgb112"
->;
 export type NativeLiveCamera = {
   availability(): Promise<LiveCameraAvailability>;
   start(options: {
@@ -37,7 +41,8 @@ export type NativeLiveCamera = {
   }): Promise<LiveCameraState>;
   switchFacing(options: { facing: CameraFacing }): Promise<LiveCameraState>;
   stop(options?: { reason?: string }): Promise<{ stopped: boolean; traceDir?: string }>;
-  postIdentityHint?(options: {
+  loadOwnerProfile(options: { cameraId: string }): Promise<{ profile: OwnerEmbedding | null }>;
+  postIdentityHint(options: {
     cameraId: string;
     hint: NativeIdentityHintPost;
   }): Promise<{ accepted: boolean }>;
@@ -72,7 +77,6 @@ export function createLiveCameraControls(
     canCapture: () => boolean;
     onStateChange?: (state: LiveCameraState) => void;
     onAvailabilityChange?: (availability: { available: boolean }) => void;
-    onIdentityHint?: (hint: NativeIdentityHintEvent) => void;
     onError: (error: unknown) => void;
   },
   native: NativeLiveCamera = bridge,
@@ -93,6 +97,46 @@ export function createLiveCameraControls(
   let listenerHandle: PluginListenerHandle | undefined;
   let identityListenerHandle: PluginListenerHandle | undefined;
 
+  let captureSession: ReturnType<typeof options.activeSession>;
+  let matcher: MobileOwnerIdentityMatcher | undefined;
+
+  function disposeMatcher() {
+    void matcher?.dispose();
+    matcher = undefined;
+  }
+
+  function canMatch(cameraId: string): boolean {
+    const current = options.activeSession();
+    return (
+      !disposed &&
+      active &&
+      !busy &&
+      !!cameraId &&
+      cameraId === state.cameraId &&
+      options.canCapture() &&
+      !!current &&
+      current.sessionId === captureSession?.sessionId &&
+      current.connectionEpoch === captureSession.connectionEpoch
+    );
+  }
+
+  function handleIdentityHint(event: NativeIdentityHintEvent) {
+    const { cameraId } = event;
+    if (!canMatch(cameraId)) return;
+    matcher ??= createMobileOwnerIdentityMatcher({
+      loadOwnerProfile: async () => {
+        const { profile } = await native.loadOwnerProfile({ cameraId });
+        if (!canMatch(cameraId)) throw new Error("Camera changed while loading owner profile");
+        return profile;
+      },
+      sendIdentityHint: async ({ hint }) => {
+        if (!canMatch(cameraId)) return { accepted: false };
+        return native.postIdentityHint({ cameraId, hint });
+      },
+    });
+    void matcher.handleEvent(event).catch(() => {});
+  }
+
   function render() {
     options.indicator.hidden = !active;
     options.indicator.textContent = "Camera on";
@@ -107,6 +151,10 @@ export function createLiveCameraControls(
   }
 
   function applyState(next: LiveCameraState) {
+    if (!next.active || next.cameraId !== state.cameraId || next.facing !== state.facing) {
+      disposeMatcher();
+    }
+    if (!next.active) captureSession = undefined;
     state = {
       ...next,
       facing: next.facing ?? defaultFacing,
@@ -135,6 +183,7 @@ export function createLiveCameraControls(
     busy = true;
     busyToken = token;
     starting = true;
+    captureSession = session;
     pendingStopReason = undefined;
     const facing = state.facing ?? defaultFacing;
     const recordTrace = options.recordTraceEnabled?.() === true;
@@ -168,10 +217,7 @@ export function createLiveCameraControls(
     } catch (error) {
       if (!disposed && token === operationToken) {
         starting = false;
-        active = false;
-        state = { ...state, active: false, recordingTrace: false };
-        render();
-        options.onStateChange?.(state);
+        applyState({ ...state, active: false, recordingTrace: false });
         report(error);
       }
     } finally {
@@ -181,6 +227,7 @@ export function createLiveCameraControls(
 
   async function flipFacing() {
     if (disposed || busy || !active) return;
+    disposeMatcher();
     const facing: CameraFacing = state.facing === "environment" ? "user" : "environment";
     const token = ++operationToken;
     busy = true;
@@ -202,6 +249,8 @@ export function createLiveCameraControls(
     const wasStarting = starting;
     const token = ++operationToken;
     pendingStopReason = reason;
+    disposeMatcher();
+    captureSession = undefined;
     active = false;
     starting = false;
     state = {
@@ -254,16 +303,12 @@ export function createLiveCameraControls(
         return;
       }
       listenerHandle = handle;
-      if (options.onIdentityHint) {
-        const identityHandle = await native.addListener("identityHint", (hint) => {
-          if (!disposed && hint.faceCount >= 2) options.onIdentityHint?.(hint);
-        });
-        if (disposed) {
-          await identityHandle.remove();
-          return;
-        }
-        identityListenerHandle = identityHandle;
+      const identityHandle = await native.addListener("identityHint", handleIdentityHint);
+      if (disposed) {
+        await identityHandle.remove();
+        return;
       }
+      identityListenerHandle = identityHandle;
     } catch (error) {
       if (!isUnimplementedPluginError(error)) report(error);
     }
@@ -323,25 +368,6 @@ export function createLiveCameraControls(
     syncAvailability,
     stop,
     currentState: () => state,
-    async postIdentityHint(
-      cameraId: string,
-      hint: NativeIdentityHintPost,
-    ): Promise<{ accepted: boolean }> {
-      if (disposed || !pluginSupported || !native.postIdentityHint || hint.faceCount < 2) {
-        return { accepted: false };
-      }
-      const safeHint: NativeIdentityHintPost = {
-        faceCount: Math.trunc(hint.faceCount),
-        ...(hint.ownerFaceIndex !== undefined ? { ownerFaceIndex: hint.ownerFaceIndex } : {}),
-        ...(hint.ownerBox !== undefined ? { ownerBox: hint.ownerBox } : {}),
-        atMs: Math.max(0, hint.atMs),
-      };
-      try {
-        return await native.postIdentityHint({ cameraId, hint: safeHint });
-      } catch {
-        return { accepted: false };
-      }
-    },
     async onCallEnded() {
       if (disposed) return;
       suppressed = true;
@@ -365,6 +391,7 @@ export function createLiveCameraControls(
     dispose() {
       if (disposed) return;
       disposed = true;
+      disposeMatcher();
       operationToken++;
       active = false;
       options.indicator.hidden = true;

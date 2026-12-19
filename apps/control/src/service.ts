@@ -112,7 +112,13 @@ import {
 import { ProblemReports, ReportRequestError, type LaunchReport } from "./problem-reports.ts";
 import { AttachmentStore } from "./attachments.ts";
 import { AndroidScreenCapture } from "./android-screen.ts";
-import { parseFramePose, type FramePose, type OwnerFaceBox } from "@overseer/camera-vision";
+import {
+  DEFAULT_SFACE_MODEL_NAME,
+  validateOwnerEmbedding,
+  parseFramePose,
+  type FramePose,
+  type OwnerFaceBox,
+} from "@overseer/camera-vision";
 import { summarizeFramePose } from "./analysis-spatial-trace.ts";
 import type {
   LiveVideoInspectionSnapshot,
@@ -197,7 +203,7 @@ import { PlaceBookmarkStore, formatPlaceRecall } from "./place-bookmarks.ts";
 import type { DisplayAssetRoots } from "./display-assets.ts";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { rm } from "node:fs/promises";
+import { readFile, rm } from "node:fs/promises";
 import {
   androidEnrollmentExchangeSchema,
   androidEnrollmentQrResponseSchema,
@@ -548,6 +554,8 @@ export type ControlServiceOptions = {
    * stay unavailable while `options.camera` can still meter and track screen-only live video.
    */
   cameraCapable?: boolean;
+  /** Desktop enrollment, readable only by the paired device holding the active camera. */
+  ownerProfilePath?: string;
   /** Receives every validated `client.live_video.stats` report (including `activeSource: "none"` stops). */
   onLiveVideoStats?: (report: LiveVideoStatsReport) => void;
   /** Fired when a screen-only outbound video sender stops via disconnect or call teardown. */
@@ -932,15 +940,27 @@ const ownerFaceBoxSchema = z
     message: "ownerBox bounds must satisfy xMin <= xMax and yMin <= yMax",
   });
 
+async function readOwnerProfile(path: string) {
+  try {
+    const profile = validateOwnerEmbedding(JSON.parse(await readFile(path, "utf8")));
+    return profile?.model === DEFAULT_SFACE_MODEL_NAME && profile.dims === 128 ? profile : null;
+  } catch {
+    return null;
+  }
+}
+
 const cameraIdentityHintSchema = z
   .strictObject({
-    faceCount: z.number().int().min(2).max(32),
+    faceCount: z.number().int().min(1).max(32),
     ownerFaceIndex: z.number().int().min(0).optional(),
     ownerBox: ownerFaceBoxSchema.optional(),
     atMs: z.number().finite().min(0).max(MAX_IDENTITY_HINT_AT_MS),
   })
   .superRefine((hint, ctx) => {
-    if (hint.ownerFaceIndex !== undefined && hint.ownerFaceIndex >= hint.faceCount) {
+    if (
+      (hint.faceCount === 1 && hint.ownerFaceIndex !== 0) ||
+      (hint.ownerFaceIndex !== undefined && hint.ownerFaceIndex >= hint.faceCount)
+    ) {
       ctx.addIssue({
         code: "custom",
         path: ["ownerFaceIndex"],
@@ -2250,10 +2270,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
           (authenticated.kind === "admin" || authenticated.kind === "device");
         return json({ available });
       }
-      const cameraIdentityHintMatch = url.pathname.match(
-        /^\/v1\/sessions\/([^/]+)\/camera\/identity-hint$/,
+      const cameraIdentityMatch = url.pathname.match(
+        /^\/v1\/sessions\/([^/]+)\/camera\/(identity-hint|owner-profile)$/,
       );
-      if (cameraIdentityHintMatch && request.method === "POST") {
+      const wantsProfile = cameraIdentityMatch?.[2] === "owner-profile";
+      if (cameraIdentityMatch && request.method === (wantsProfile ? "GET" : "POST")) {
         if (authenticated.kind !== "admin" && authenticated.kind !== "device")
           return errorResponse("forbidden", "Authorized camera connection required", 403);
         const { camera } = options;
@@ -2261,7 +2282,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           return errorResponse("unavailable", "The camera is not available", 404);
         let sessionId: string;
         try {
-          sessionId = decodeURIComponent(cameraIdentityHintMatch[1]!);
+          sessionId = decodeURIComponent(cameraIdentityMatch[1]!);
         } catch {
           return errorResponse("invalid_request", "Invalid session ID", 400);
         }
@@ -2286,6 +2307,28 @@ export function createControlService(options: ControlServiceOptions = {}) {
           (!camera.isActiveCamera || camera.isActiveCamera(sessionId, cameraId, epoch));
         if (!matchesCameraFence())
           return errorResponse("conflict", "The camera is not active for this session", 409);
+        if (wantsProfile) {
+          if (
+            authenticated.kind !== "device" ||
+            !camera.isActiveCamera ||
+            !options.canStartCamera?.(sessionId, "android")
+          )
+            return errorResponse("forbidden", "Active mobile camera call required", 403);
+          const profile = options.ownerProfilePath
+            ? await readOwnerProfile(options.ownerProfilePath)
+            : null;
+          const current = principal(await authenticate(request));
+          if (
+            current?.kind !== "device" ||
+            current.deviceId !== authenticated.deviceId ||
+            !ledger.cameraSettings().cameraEnabled ||
+            !isActiveCameraConnection(sessionId, clientId, epoch, current) ||
+            !matchesCameraFence() ||
+            !options.canStartCamera(sessionId, "android")
+          )
+            return errorResponse("forbidden", "Active mobile camera call required", 403);
+          return Response.json({ profile }, { headers: { "Cache-Control": "private, no-store" } });
+        }
         let payload: unknown;
         try {
           const rawBytes = await readBoundedRequestBytes(request, 4 * 1024);
@@ -2305,11 +2348,22 @@ export function createControlService(options: ControlServiceOptions = {}) {
           return errorResponse("forbidden", "This is not an active camera connection", 403);
         if (!matchesCameraFence())
           return errorResponse("conflict", "The camera is not active for this session", 409);
+        const mobile = authenticated.kind === "device";
+        if (!mobile && parsedHint.hint.faceCount === 1)
+          return errorResponse(
+            "invalid_request",
+            "Solo identity hints require a mobile camera",
+            400,
+          );
         const delivered =
-          camera.noteIdentityHint?.(sessionId, parsedHint.hint, {
-            cameraId,
-            connectionEpoch: epoch,
-          }) ?? false;
+          camera.noteIdentityHint?.(
+            sessionId,
+            { ...parsedHint.hint, mobile },
+            {
+              cameraId,
+              connectionEpoch: epoch,
+            },
+          ) ?? false;
         return json({ delivered }, 200);
       }
       const cameraMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/camera$/);

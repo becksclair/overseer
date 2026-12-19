@@ -1,5 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { createFakeVision } from "@overseer/camera-vision";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createFakeVision, DEFAULT_SFACE_MODEL_NAME } from "@overseer/camera-vision";
 import type { OperatorContract, OperatorManagerContract } from "@overseer/operator-contract";
 import { CameraSessions, type CameraNote, type CameraUpload } from "./camera-sessions.ts";
 import { Ledger } from "./ledger.ts";
@@ -318,7 +321,9 @@ describe("camera route", () => {
     };
     const eyes = createFakeVision(() => "SEEN f-000001\nA person smiling at an iPad.");
     const cameraNotes: Array<{ sessionId: string; note: CameraNote }> = [];
+    let now = 0;
     const camera = new CameraSessions({
+      now: () => now,
       examiner: eyes,
       note: (sessionId, note) => {
         cameraNotes.push({ sessionId, note });
@@ -327,14 +332,19 @@ describe("camera route", () => {
     });
     const ledger = new Ledger(":memory:");
     ledger.operatorDriver = "t3";
+    const dir = await mkdtemp(join(tmpdir(), "camera-profile-"));
+    closers.push(() => rm(dir, { recursive: true, force: true }));
+    const ownerProfilePath = join(dir, "camera-owner-embedding.json");
     const runtime = await createOperatorRuntime({
       port: 0,
       ledger,
       operators,
       camera,
+      ownerProfilePath,
       authenticate: (request) => {
         const token = request.headers.get("authorization");
         if (token === "Bearer admin") return { kind: "admin" };
+        if (token === "Bearer other") return { kind: "device", deviceId: "other" };
         return token === "Bearer ipad" ? { kind: "device", deviceId: "ipad-skadi" } : false;
       },
       openAiRealtime: {
@@ -408,6 +418,17 @@ describe("camera route", () => {
         body: frameBody,
       });
 
+    const loadProfile = (overrides: Record<string, string> = {}) =>
+      fetch(`http://127.0.0.1:${runtime.port}/v1/sessions/ipad-sess-1/camera/owner-profile`, {
+        headers: {
+          Authorization: "Bearer ipad",
+          "x-connection-epoch": String(epoch),
+          "x-camera-id": "skadi-cam-01",
+          ...overrides,
+        },
+      });
+    expect((await loadProfile()).status).toBe(409);
+
     // Before the voice call is established, camera frames are rejected with 503.
     expect((await uploadFrame(0)).status).toBe(503);
     expect(camera.isOn("ipad-sess-1")).toBe(false);
@@ -434,7 +455,47 @@ describe("camera route", () => {
     expect(camera.isOn("ipad-sess-1")).toBe(true);
     expect(camera.latestPose("ipad-sess-1")).toMatchObject({ facing: "user", pitchDeg: 10 });
 
-    // iPad can send a coarse multi-face owner-identity hint (strictly faceCount >= 2).
+    expect(await (await loadProfile()).json()).toEqual({ profile: null });
+    await writeFile(ownerProfilePath, "invalid");
+    expect(await (await loadProfile()).json()).toEqual({ profile: null });
+    const profile = {
+      version: 1,
+      model: DEFAULT_SFACE_MODEL_NAME,
+      dims: 128,
+      vector: [1, ...Array(127).fill(0)],
+      enrolledAt: "2026-12-01T00:00:00Z",
+    };
+    await writeFile(ownerProfilePath, JSON.stringify({ ...profile, unexpected: "private" }));
+    expect((await loadProfile({ Authorization: "Bearer other" })).status).toBe(403);
+    expect(
+      (await loadProfile({ Authorization: "Bearer admin", "x-client-id": "desktop-1" })).status,
+    ).toBe(403);
+    expect((await loadProfile({ "x-connection-epoch": String(epoch + 1) })).status).toBe(403);
+    expect((await loadProfile({ "x-camera-id": "stale-camera" })).status).toBe(409);
+    const loaded = await loadProfile();
+    expect(loaded.headers.get("cache-control")).toContain("no-store");
+    expect(await loaded.json()).toEqual({ profile });
+
+    const solo = await fetch(
+      `http://127.0.0.1:${runtime.port}/v1/sessions/ipad-sess-1/camera/identity-hint`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer ipad",
+          "Content-Type": "application/json",
+          "x-connection-epoch": String(epoch),
+          "x-camera-id": "skadi-cam-01",
+        },
+        body: JSON.stringify({ faceCount: 1, ownerFaceIndex: 0, atMs: 260 }),
+      },
+    );
+    expect(await solo.json()).toEqual({ delivered: true });
+    expect(cameraNotes.at(-1)?.note).toMatchObject({
+      kind: "identity",
+      text: expect.stringContaining("Bex"),
+    });
+    now += 2100;
+
     const hintResp = await fetch(
       `http://127.0.0.1:${runtime.port}/v1/sessions/ipad-sess-1/camera/identity-hint`,
       {
@@ -455,11 +516,16 @@ describe("camera route", () => {
     );
     expect(hintResp.status).toBe(200);
     expect(await hintResp.json()).toEqual({ delivered: true });
-    expect(cameraNotes.some((entry) => entry.note.kind === "identity")).toBe(true);
+    expect(cameraNotes.at(-1)?.note).toMatchObject({
+      kind: "identity",
+      text: expect.stringMatching(/if asked.*later frames/i),
+    });
 
-    // 0 or 1 faces and invalid payloads (out-of-range/inverted ownerBox, box without index, extra fields, unbounded atMs) are rejected with 400.
     const invalidPayloads: unknown[] = [
+      { faceCount: 0, atMs: 350 },
       { faceCount: 1, atMs: 350 },
+      { faceCount: 1, ownerFaceIndex: 1, atMs: 350 },
+      { faceCount: 1, ownerFaceIndex: 0, cropsRgb112: ["private"], atMs: 350 },
       { faceCount: 2, ownerFaceIndex: 2, atMs: 350 },
       {
         faceCount: 2,
@@ -545,6 +611,7 @@ describe("camera route", () => {
     expect(endCall.status).toBe(200);
     expect(camera.isOn("ipad-sess-1")).toBe(false);
     expect((await uploadFrame(750)).status).toBe(503);
+    expect((await loadProfile()).status).toBe(409);
 
     // Desktop OpenAI voice calls continue to start the camera normally.
     const desktopSocket = new WebSocket(`ws://127.0.0.1:${runtime.port}/v1/control`, {

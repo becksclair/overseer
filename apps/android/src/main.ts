@@ -1002,16 +1002,6 @@ const liveCamera = createLiveCameraControls({
   onStateChange: (next) => {
     liveCameraBar.hidden = !next.active;
   },
-  onIdentityHint: (hint) => {
-    const cameraId = hint.cameraId ?? liveCamera.currentState().cameraId;
-    if (!cameraId || hint.faceCount < 2) return;
-    void liveCamera.postIdentityHint(cameraId, {
-      faceCount: hint.faceCount,
-      ...(hint.ownerFaceIndex !== undefined ? { ownerFaceIndex: hint.ownerFaceIndex } : {}),
-      ...(hint.ownerBox ? { ownerBox: hint.ownerBox } : {}),
-      atMs: hint.atMs,
-    });
-  },
   onError: showError,
 });
 const renderedLateOutcomeDeliveries = new Set<string>();

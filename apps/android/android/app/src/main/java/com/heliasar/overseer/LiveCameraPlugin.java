@@ -47,6 +47,10 @@ public final class LiveCameraPlugin extends Plugin {
         .retryOnConnectionFailure(false)
         .build();
 
+    private static final OkHttpClient PROFILE_CLIENT = CHECK_CLIENT.newBuilder()
+        .followRedirects(false)
+        .build();
+
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService io = Executors.newSingleThreadExecutor();
     private LiveCameraSession activeSession;
@@ -226,7 +230,7 @@ public final class LiveCameraPlugin extends Plugin {
                 @Override public void onIdentityHint(JSONObject payload) {
                     if (payload == null) return;
                     main.post(() -> {
-                        if (activeSession == null || !cameraId.equals(activeSession.cameraId())) return;
+                        if (activeSession == null || !activeSession.isActiveCamera(cameraId)) return;
                         try {
                             notifyListeners("identityHint", JSObject.fromJSONObject(payload));
                         } catch (Exception ignored) {}
@@ -278,12 +282,37 @@ public final class LiveCameraPlugin extends Plugin {
         });
     }
 
+    @PluginMethod public void loadOwnerProfile(PluginCall call) {
+        main.post(() -> {
+            String cameraId = call.getString("cameraId");
+            LiveCameraSession session = activeSession;
+            if (session == null || !session.isActiveCamera(cameraId)) {
+                call.resolve(new JSObject().put("profile", JSONObject.NULL));
+                return;
+            }
+            io.execute(() -> {
+                JSONObject profile;
+                try {
+                    profile = session.loadOwnerProfile(PROFILE_CLIENT, cameraId);
+                } catch (Exception ignored) {
+                    call.reject("Owner profile unavailable", "PROFILE_UNAVAILABLE");
+                    return;
+                }
+                main.post(() -> {
+                    boolean stillActive = activeSession == session && session.isActiveCamera(cameraId);
+                    Object value = stillActive && profile != null ? profile : JSONObject.NULL;
+                    call.resolve(new JSObject().put("profile", value));
+                });
+            });
+        });
+    }
+
     @PluginMethod public void postIdentityHint(PluginCall call) {
         main.post(() -> {
             String cameraId = call.getString("cameraId");
             JSObject hint = call.getObject("hint");
             LiveCameraSession session = activeSession;
-            if (cameraId == null || hint == null || session == null || !cameraId.equals(session.cameraId())) {
+            if (hint == null || session == null || !session.isActiveCamera(cameraId)) {
                 JSObject out = new JSObject();
                 out.put("accepted", false);
                 call.resolve(out);
@@ -318,7 +347,7 @@ public final class LiveCameraPlugin extends Plugin {
         double faceCountD = ((Number) rawFaceCount).doubleValue();
         if (!Double.isFinite(faceCountD) || Math.rint(faceCountD) != faceCountD) return null;
         int faceCount = (int) faceCountD;
-        if (faceCount < 2 || faceCount > MAX_WIRE_FACE_COUNT) return null;
+        if (faceCount < 1 || faceCount > MAX_WIRE_FACE_COUNT) return null;
 
         long atMs = 0L;
         if (hint.has("atMs") && !hint.isNull("atMs")) {
@@ -351,6 +380,7 @@ public final class LiveCameraPlugin extends Plugin {
                     }
                 }
             }
+            if (faceCount == 1 && !wire.has("ownerFaceIndex")) return null;
             return wire;
         } catch (Exception ignored) {
             return null;

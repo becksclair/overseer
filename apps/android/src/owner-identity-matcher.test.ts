@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, statSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -66,7 +67,7 @@ const CENTER_BOX: OwnerFaceBox = { xMin: 0.38, yMin: 0.2, xMax: 0.62, yMax: 0.65
 const RIGHT_BOX: OwnerFaceBox = { xMin: 0.72, yMin: 0.2, xMax: 0.95, yMax: 0.65 };
 
 describe("createMobileOwnerIdentityMatcher", () => {
-  test("scenario 3: 0 or 1 face stays completely idle (zero embedder init, zero decode, zero network)", async () => {
+  test("zero faces stay idle and only a verified solo owner is posted", async () => {
     let profileLoads = 0;
     let modelLoads = 0;
     let embedderCreates = 0;
@@ -99,6 +100,23 @@ describe("createMobileOwnerIdentityMatcher", () => {
       cropsRgb112: [],
       atMs: 100,
     });
+    expect(zeroRes).toBeNull();
+    expect(profileLoads).toBe(0);
+    expect(modelLoads).toBe(0);
+    expect(embedderCreates).toBe(0);
+    expect(fake.embedCalls()).toBe(0);
+    expect(matcher.isEmbedderLoaded()).toBe(false);
+    expect(sent).toHaveLength(0);
+
+    const solo = { cameraId: "cam-mobile-1", faceCount: 1, boxes: [CENTER_BOX], atMs: 110 };
+    const unverified = { ...solo, ownerFaceIndex: 0, ownerBox: CENTER_BOX };
+    expect(await matcher.handleEvent(unverified)).toBeNull();
+    expect(await matcher.handleEvent({ ...solo, cropsRgb112: ["bad"] })).toBeNull();
+    expect(
+      await matcher.handleEvent({ ...solo, cropsRgb112: [encodeSolidCrop112(10, 0, 0)] }),
+    ).toBeNull();
+    expect(sent).toHaveLength(0);
+
     const oneRes = await matcher.handleEvent({
       cameraId: "cam-mobile-1",
       faceCount: 1,
@@ -107,14 +125,41 @@ describe("createMobileOwnerIdentityMatcher", () => {
       atMs: 250,
     });
 
-    expect(zeroRes).toBeNull();
-    expect(oneRes).toBeNull();
-    expect(profileLoads).toBe(0);
-    expect(modelLoads).toBe(0);
-    expect(embedderCreates).toBe(0);
-    expect(fake.embedCalls()).toBe(0);
-    expect(matcher.isEmbedderLoaded()).toBe(false);
-    expect(sent).toHaveLength(0);
+    expect(oneRes).toEqual({ faceCount: 1, ownerFaceIndex: 0, ownerBox: CENTER_BOX, atMs: 250 });
+    expect(sent).toEqual([{ cameraId: "cam-mobile-1", hint: oneRes! }]);
+    expect(profileLoads).toBe(1);
+    expect(modelLoads).toBe(1);
+    expect(embedderCreates).toBe(1);
+    expect(fake.embedCalls()).toBe(2);
+    await matcher.dispose();
+  });
+
+  test("retries undelivered hints and stops using a cleared enrollment during a call", async () => {
+    let now = 0;
+    let enrolled = true;
+    const fake = makeFakeSfaceEmbedder({ 200: [1, 0, 0, 0] });
+    const matcher = createMobileOwnerIdentityMatcher({
+      now: () => now,
+      loadOwnerProfile: () => (enrolled ? makeOwnerEmbedding([1, 0, 0, 0]) : null),
+      createEmbedder: () => fake.embedder,
+      sendIdentityHint: async () => ({ accepted: now > 0 }),
+    });
+    const frame = () =>
+      matcher.handleEvent({
+        cameraId: "cam",
+        faceCount: 1,
+        atMs: now,
+        boxes: [CENTER_BOX],
+        cropsRgb112: [encodeSolidCrop112(200, 0, 0)],
+      });
+    expect(await frame()).toBeNull();
+    now += 500;
+    expect((await frame())?.ownerFaceIndex).toBe(0);
+    enrolled = false;
+    now += 15_000;
+    expect(await frame()).toBeNull();
+    expect(fake.embedCalls()).toBe(2);
+    await matcher.dispose();
   });
 
   test("scenario 1: matches known Bex among 3 faces, emits exact ownerFaceIndex + ownerBox (left/center/right) and strips crops", async () => {
@@ -190,7 +235,6 @@ describe("createMobileOwnerIdentityMatcher", () => {
     expect(fake.embedCalls()).toBe(3); // Tracked via box IoU without re-embedding!
     expect(sent).toHaveLength(1);
 
-    // Same key within 5s cooldown (at +2500ms) is still suppressed even after re-verification.
     clockMs += 2_300;
     const sameKeyCooldown = await matcher.handleEvent({
       cameraId: "cam-mobile-1",
@@ -225,8 +269,7 @@ describe("createMobileOwnerIdentityMatcher", () => {
     expect(ownerFaceLabelFromBox(movedLeft!.ownerBox)).toBe("left");
     expect(sent).toHaveLength(2);
 
-    // Same key again after >= 5s cooldown -> emits refresh!
-    clockMs += 5_100;
+    clockMs += 15_100;
     const afterCooldown = await matcher.handleEvent({
       cameraId: "cam-mobile-1",
       faceCount: 2,
@@ -320,13 +363,6 @@ describe("createMobileOwnerIdentityMatcher", () => {
   });
 
   test("configures Capacitor-local ort-wasm paths instead of Electron's overseer-onnx://wasm/", async () => {
-    expect(defaultMobileOnnxWasmPaths("https://localhost/")).toBe("https://localhost/ort-wasm/");
-    expect(defaultMobileOnnxWasmPaths("capacitor://localhost/index.html")).toBe(
-      "capacitor://localhost/ort-wasm/",
-    );
-    expect(defaultMobileOnnxWasmPaths(undefined)).toBe("https://localhost/ort-wasm/");
-    expect(defaultMobileOnnxWasmPaths("about:blank")).toBe("./ort-wasm/");
-
     const wasmEnv: { wasmPaths?: string | Record<string, string>; numThreads?: number } = {};
     let sessionReleased = false;
     const fakeRuntime = {
@@ -379,9 +415,9 @@ describe("createMobileOwnerIdentityMatcher", () => {
       atMs: 500,
     });
 
-    expect(wasmEnv.wasmPaths).toBe(defaultMobileOnnxWasmPaths());
+    expect(wasmEnv.wasmPaths).toEqual(defaultMobileOnnxWasmPaths());
     expect(wasmEnv.wasmPaths).not.toBe("overseer-onnx://wasm/");
-    expect(String(wasmEnv.wasmPaths)).toContain("/ort-wasm/");
+    expect(defaultMobileOnnxWasmPaths().wasm).toEndWith(".wasm");
     expect(result).toEqual({
       faceCount: 2,
       ownerFaceIndex: 0,
@@ -394,22 +430,78 @@ describe("createMobileOwnerIdentityMatcher", () => {
     expect(sessionReleased).toBe(true);
   });
 
-  test("bun run --cwd apps/android build emits dist/ort-wasm/ort-wasm-simd-threaded.{wasm,mjs}", () => {
+  test("runs solo and group matching with the packaged SFace model and WASM binary", async () => {
     const androidDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-    const build = Bun.spawnSync(["bun", "run", "build"], {
-      cwd: androidDir,
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    expect(build.exitCode).toBe(0);
+    const dist = mkdtempSync(path.join(tmpdir(), "overseer-sface-"));
+    try {
+      const build = Bun.spawnSync(["bun", "run", "build", "--outDir", dist], {
+        cwd: androidDir,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      if (build.exitCode !== 0) throw new Error(build.stderr.toString());
 
-    const wasmPath = path.join(androidDir, "dist", "ort-wasm", "ort-wasm-simd-threaded.wasm");
-    const mjsPath = path.join(androidDir, "dist", "ort-wasm", "ort-wasm-simd-threaded.mjs");
-    expect(existsSync(wasmPath)).toBe(true);
-    expect(existsSync(mjsPath)).toBe(true);
-    expect(statSync(wasmPath).size).toBeGreaterThan(0);
-    expect(statSync(mjsPath).size).toBeGreaterThan(0);
-  });
+      const assets = readdirSync(path.join(dist, "assets"));
+      const wasm = assets.filter((name) => name.endsWith(".wasm"));
+      expect(wasm).toHaveLength(1);
+      expect(
+        assets.some((name) => name.startsWith("ort.wasm.bundle") && name.endsWith(".js")),
+      ).toBe(true);
+      const ort = await import("onnxruntime-web/wasm");
+      ort.env.wasm.numThreads = 1;
+      ort.env.wasm.wasmBinary = await Bun.file(path.join(dist, "assets", wasm[0]!)).arrayBuffer();
+      const embedderBytes = await Bun.file(
+        path.join(dist, "models", DEFAULT_SFACE_MODEL_NAME),
+      ).bytes();
+
+      const rgb = Uint8Array.from({ length: FACE_CROP_RGB_BYTES }, (_, i) => (37 * i + 11) % 256);
+      const tensor = Float32Array.from(
+        rgb,
+        (_, i) => rgb[(i % FACE_CROP_PIXELS) * 3 + Math.floor(i / FACE_CROP_PIXELS)]!,
+      );
+      const session = await ort.InferenceSession.create(embedderBytes, { logSeverityLevel: 3 });
+      const { fc1 } = await session.run({
+        data: new ort.Tensor("float32", tensor, [1, 3, 112, 112]),
+      });
+      await session.release();
+      const owner = makeOwnerEmbedding(Array.from(fc1!.data as Float32Array));
+      expect(owner.dims).toBe(128);
+      expect(owner.vector[0]).toBeCloseTo(-0.093186, 4);
+
+      const matcher = createMobileOwnerIdentityMatcher({
+        loadOwnerProfile: () => owner,
+        loadEmbedderModel: () => ({ embedderBytes }),
+        sendIdentityHint: async () => ({ accepted: true }),
+        minHintIntervalMs: 0,
+      });
+      try {
+        const cameraId = "test-camera";
+        const match = Buffer.from(rgb).toString("base64");
+        const other = encodeSolidCrop112(0, 0, 0);
+        const solo = { cameraId, faceCount: 1, boxes: [CENTER_BOX] };
+        expect(await matcher.handleEvent({ ...solo, atMs: 0, cropsRgb112: [other] })).toBeNull();
+        expect(await matcher.handleEvent({ ...solo, atMs: 500, cropsRgb112: [match] })).toEqual({
+          atMs: 500,
+          faceCount: 1,
+          ownerFaceIndex: 0,
+          ownerBox: CENTER_BOX,
+        });
+        expect(
+          await matcher.handleEvent({
+            cameraId,
+            atMs: 1000,
+            faceCount: 2,
+            boxes: [LEFT_BOX, RIGHT_BOX],
+            cropsRgb112: [other, match],
+          }),
+        ).toEqual({ atMs: 1000, faceCount: 2, ownerFaceIndex: 1, ownerBox: RIGHT_BOX });
+      } finally {
+        await matcher.dispose();
+      }
+    } finally {
+      rmSync(dist, { recursive: true, force: true });
+    }
+  }, 60_000);
 
   test("dispose() mid-loadEmbedderModel() aborts cleanly without creating an embedder or sending a hint", async () => {
     let resolveModel!: (value: { embedderBytes: Uint8Array }) => void;

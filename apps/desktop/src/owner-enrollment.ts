@@ -221,7 +221,7 @@ function buildStatusView(input: {
     return {
       status: "not-enrolled",
       badge: "Not enrolled",
-      summary: "When multiple people are in view, Overseer won't know which face is yours.",
+      summary: "Enroll to recognize your face on this Mac and paired mobile devices.",
       note: input.note,
       noteIsError: input.noteIsError,
       canEnroll: !input.busy,
@@ -233,7 +233,7 @@ function buildStatusView(input: {
   return {
     status: "enrolled",
     badge: "Enrolled",
-    summary: `${formatOwnerEnrolledAt(input.profile.enrolledAt, input.now)} · Identifies your face locally when multiple people are in view.`,
+    summary: `${formatOwnerEnrolledAt(input.profile.enrolledAt, input.now)} · Paired mobile devices receive your face profile in memory during camera calls.`,
     note: input.note,
     noteIsError: input.noteIsError,
     canEnroll: !input.busy,
@@ -658,7 +658,7 @@ export function createOwnerFaceController(
 
         loaded = true;
         profile = embedding;
-        statusNote = "Owner face enrolled locally. Used only when multiple people are in frame.";
+        statusNote = "Owner face enrolled on this Mac.";
         statusNoteIsError = false;
         if (activeRun?.token === token) {
           activeRun = undefined;

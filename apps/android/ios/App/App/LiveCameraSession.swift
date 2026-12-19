@@ -8,7 +8,7 @@ import WebRTC
 
 /// Owns iPadOS `AVCaptureSession` (~15 fps WebRTC H.264 stream + ~4 fps luma-gated scene upload,
 /// front Center Stage / rear wide — no LiDAR/TrueDepth), `CMMotionManager` attitude/gravity/gyroscope,
-/// optional foreground `CLLocationManager`, on-device `CameraFrameFilter`, low-cadence multi-face
+/// optional foreground `CLLocationManager`, on-device `CameraFrameFilter`, low-cadence face detection with
 /// `OwnerFaceCounter`, optional local dev trace recording, and single-flight uploads to
 /// `/v1/sessions/:id/camera` with `X-Camera-Pose`.
 final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked Sendable {
@@ -66,7 +66,7 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
 
   private static let minFrameIntervalMs: Int64 = 230 // ~4 fps scene upload target
   private static let videoFrameIntervalMs: Int64 = 66 // ~15 fps WebRTC H.264 stream target
-  private static let faceCountIntervalMs: Int64 = 500 // ~2 Hz multi-face identity hint cadence
+  private static let faceCountIntervalMs: Int64 = 500 // ~2 Hz identity hint cadence
   private static let keepaliveIntervalMs: Int64 = 2_000 // Stay below server FROZEN_AFTER_MS (3s)
   private static let maxCachedLocationAgeSec: TimeInterval = 15 * 60
   private static let lumaTargetWidth = 160
@@ -122,7 +122,7 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
   private var desiredFacingDuringBurst: String?
   private var pendingSwitchCompletions: [@MainActor (Result<String, Error>) -> Void] = []
   private var activeBurst: GeospatialBurstLocalizer?
-  private var identityHintPostTask: Task<Bool, Never>?
+  private var identityTasks: [IdentityEndpoint: Task<Data?, Never>] = [:]
 
   // CoreMotion + CoreLocation state protected by `sensorLock`.
   private let sensorLock = NSLock()
@@ -345,17 +345,17 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
     bindGeneration += 1
     pendingUpload = nil
     let burstToCancel = activeBurst
-    let identityHintToCancel = identityHintPostTask
+    let identityToCancel = identityTasks.values
     let pendingSwitches = pendingSwitchCompletions
     activeBurst = nil
-    identityHintPostTask = nil
+    identityTasks.removeAll()
     pendingSwitchCompletions.removeAll()
     desiredFacingDuringBurst = nil
     VoicePeerVideoBridge.shared.detachCamera(token: videoSessionToken)
     stateLock.unlock()
 
     burstToCancel?.cancel()
-    identityHintToCancel?.cancel()
+    for task in identityToCancel { task.cancel() }
     if !pendingSwitches.isEmpty {
       DispatchQueue.main.async {
         let err = DeviceError("Camera is closed", "CANCELLED")
@@ -1375,39 +1375,59 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
     )
   }
 
+  private enum IdentityEndpoint: String {
+    case profile = "owner-profile"
+    case hint = "identity-hint"
+  }
+
+  func loadOwnerProfile() async -> Data? {
+    await performIdentityRequest(.profile)
+  }
+
   func postIdentityHint(hintData: Data) async -> Bool {
     guard hintData.count <= 4 * 1024 else { return false }
-    let task: Task<Bool, Never>? = stateLock.withLock {
-      if closed || terminalCallbackSent || identityHintPostTask != nil {
-        return nil
-      }
-      let created = Task<Bool, Never> { [device, sessionId, connectionEpoch, cameraId] in
+    guard let data = await performIdentityRequest(.hint, body: hintData) else { return false }
+    struct Receipt: Decodable { let delivered: Bool }
+    return (try? JSONDecoder().decode(Receipt.self, from: data))?.delivered == true
+  }
+
+  /// Profile reads and coarse hint posts are each single-flight and bound to this camera leg.
+  private func performIdentityRequest(_ endpoint: IdentityEndpoint, body: Data? = nil) async -> Data? {
+    let task: Task<Data?, Never>? = stateLock.withLock {
+      guard !closed, !terminalCallbackSent, identityTasks[endpoint] == nil else { return nil }
+      let created = Task<Data?, Never> { [device, sessionId, connectionEpoch, cameraId] in
         do {
           let encodedSession = try DeviceAPI.component(sessionId)
-          var request = try device.request("/v1/sessions/\(encodedSession)/camera/identity-hint")
-          request.httpMethod = "POST"
+          var request = try device.request("/v1/sessions/\(encodedSession)/camera/\(endpoint.rawValue)")
           request.timeoutInterval = 8
-          request.setValue("application/json", forHTTPHeaderField: "Content-Type")
           request.setValue(String(connectionEpoch), forHTTPHeaderField: "X-Connection-Epoch")
           request.setValue(cameraId, forHTTPHeaderField: "X-Camera-Id")
-          request.httpBody = hintData
-          let (_, response) = try await DeviceAPI.session.data(for: request)
-          guard !Task.isCancelled, let http = response as? HTTPURLResponse else { return false }
-          return (200..<300).contains(http.statusCode)
+          switch endpoint {
+          case .profile:
+            request.httpMethod = "GET"
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+          case .hint:
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = body
+          }
+          let (data, _) = try await DeviceAPI.perform(request)
+          return Task.isCancelled ? nil : data
         } catch {
-          return false
+          return nil
         }
       }
-      identityHintPostTask = created
+      identityTasks[endpoint] = created
       return created
     }
-    guard let task else { return false }
-    let ok = await task.value
-    let stillOpen = stateLock.withLock {
-      if identityHintPostTask == task { identityHintPostTask = nil }
-      return !closed && !terminalCallbackSent
+    guard let task else { return nil }
+    let data = await task.value
+    return stateLock.withLock {
+      guard !closed, !terminalCallbackSent, identityTasks[endpoint] == task else { return nil }
+      identityTasks[endpoint] = nil
+      return data
     }
-    return ok && stillOpen
   }
 
   private func uploadFrame(_ item: PendingUpload) async -> Bool {

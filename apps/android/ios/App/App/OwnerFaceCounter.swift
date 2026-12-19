@@ -9,17 +9,8 @@ import CoreVideo
 import Vision
 #endif
 
-/// Two-stage Apple Vision multi-face detector and 112x112 ArcFace/SFace similarity aligner for
-/// on-device owner-identity matching.
-///
-/// Strict 0–1 face idle invariant:
-/// - Stage 1 runs fast `VNDetectFaceRectanglesRequest` (Revision 3). If fewer than 2 faces are
-///   detected, returns `nil` immediately (zero landmark detection, zero pixel buffer lock, zero
-///   112x112 crops, zero JS bridge events).
-/// - Stage 2 runs ONLY when 2 or more faces are present: executes `VNDetectFaceLandmarksRequest`
-///   (Revision 3) on those face observations, aligns each face to the shared 112x112 ArcFace/SFace
-///   5-keypoint template, and returns canonical `{ xMin, yMin, xMax, yMax }` boxes plus base64
-///   112x112x3 RGB crops strictly in transient memory.
+/// Detects faces with Apple Vision and aligns each to the 112x112 ArcFace/SFace template.
+/// Crops stay in transient memory for on-device owner matching.
 public enum OwnerFaceCounter {
   public static let faceCropSize = 112
   public static let faceCropPixels = faceCropSize * faceCropSize
@@ -102,7 +93,7 @@ public enum OwnerFaceCounter {
     }
   }
 
-  /// Lightweight multi-face hint emitted only when `faceCount >= 2`.
+  /// Local bridge event. Only a coarse match or an unknown group may go on the wire.
   public struct IdentityHint: Equatable, Sendable {
     public let faceCount: Int
     public let boxes: [NormalizedBox]
@@ -137,11 +128,10 @@ public enum OwnerFaceCounter {
     }
   }
 
-  /// Evaluates normalized face boxes and returns an `IdentityHint` only when 2 or more valid faces
-  /// are present. Returns `nil` for 0 or 1 faces so single-person / empty frames emit nothing.
+  /// Preserves the detected boxes when pixel data is unavailable for alignment.
   public static func evaluate(boxes: [NormalizedBox], atMs: Int64) -> IdentityHint? {
     let valid = clampAndSortBoxes(boxes)
-    guard valid.count >= 2 else { return nil }
+    guard !valid.isEmpty else { return nil }
     let capped = Array(valid.prefix(maxWireFaceCount))
     return IdentityHint(faceCount: capped.count, boxes: capped, atMs: max(Int64(0), atMs))
   }
@@ -152,7 +142,7 @@ public enum OwnerFaceCounter {
   /// dropping an otherwise valid hint.
   public static func sanitizeIdentityHintWirePayload(_ hint: [String: Any]) -> [String: Any]? {
     guard let faceCount = parseExactInt(hint["faceCount"]),
-      faceCount >= 2,
+      faceCount >= 1,
       faceCount <= maxWireFaceCount
     else {
       return nil
@@ -185,6 +175,7 @@ public enum OwnerFaceCounter {
       }
     }
 
+    guard faceCount > 1 || wire["ownerFaceIndex"] != nil else { return nil }
     return wire
   }
 
@@ -230,7 +221,7 @@ public enum OwnerFaceCounter {
       guard let clamped = clampBox(entry.box) else { return nil }
       return (box: clamped, keypoints: entry.keypoints)
     }
-    guard valid.count >= 2 else { return nil }
+    guard !valid.isEmpty else { return nil }
 
     let sorted = valid.sorted { lhs, rhs in
       if lhs.box.area != rhs.box.area { return lhs.box.area > rhs.box.area }
@@ -536,13 +527,8 @@ public enum OwnerFaceCounter {
   }
 
   #if canImport(Vision) && canImport(CoreVideo)
-  /// Two-stage multi-face detection + 112x112 RGB alignment on an upright `CVPixelBuffer`.
-  ///
-  /// Stage 1 runs fast `VNDetectFaceRectanglesRequest` (Revision 3). Returns `nil` immediately for
-  /// 0–1 faces (zero landmark detection, zero pixel buffer lock, zero crops).
-  /// Stage 2 runs `VNDetectFaceLandmarksRequest` (Revision 3) ONLY when `>= 2` faces are present,
-  /// aligns each face to `arcFace112Template`, and returns canonical boxes + base64 112x112 RGB
-  /// crops.
+  /// AVFoundation delivers upright, unmirrored buffers. Skip landmarks and pixel reads
+  /// only when Vision detects no valid face.
   public static func detect(in pixelBuffer: CVPixelBuffer, atMs: Int64) -> IdentityHint? {
     let width = CVPixelBufferGetWidth(pixelBuffer)
     let height = CVPixelBufferGetHeight(pixelBuffer)
@@ -556,8 +542,7 @@ public enum OwnerFaceCounter {
     } catch {
       return nil
     }
-    // Strict 0–1 face idle invariant: return immediately with zero landmark work or pixel reads.
-    guard let rectResults = rectRequest.results, rectResults.count >= 2 else {
+    guard let rectResults = rectRequest.results, !rectResults.isEmpty else {
       return nil
     }
 
@@ -573,7 +558,7 @@ public enum OwnerFaceCounter {
       guard let clamped = clampBox(raw) else { return nil }
       return (box: clamped, value: observation)
     }
-    guard stage1Candidates.count >= 2 else { return nil }
+    guard !stage1Candidates.isEmpty else { return nil }
 
     // Stage 2: run landmarks ONLY on the detected faces from Stage 1, preserving every Stage 1
     // face even if Stage 2 omits one or fails.
