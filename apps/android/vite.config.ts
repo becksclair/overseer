@@ -5,7 +5,7 @@ import { defineConfig, type Plugin } from "vite";
 
 const require = createRequire(import.meta.url);
 
-const ORT_WASM_FILES = ["ort-wasm-simd-threaded.mjs", "ort-wasm-simd-threaded.wasm"] as const;
+const ORT_WASM_FILES = ["ort-wasm-simd-threaded.wasm"] as const;
 
 function copyOnnxWasmAssets(): Plugin {
   let outDir = "";
@@ -27,6 +27,15 @@ function copyOnnxWasmAssets(): Plugin {
   };
 }
 
+const ORT_DIST_DIR = path.dirname(require.resolve("onnxruntime-web/ort-wasm-simd-threaded.wasm"));
+
 export default defineConfig({
+  resolve: {
+    alias: {
+      // Bundle the Emscripten WASM loader directly into Vite `.js` chunks so iOS Capacitor
+      // WKWebView never dynamically imports `.mjs` (which lacks a MIME mapping).
+      "onnxruntime-web/wasm": path.join(ORT_DIST_DIR, "ort.wasm.bundle.min.mjs"),
+    },
+  },
   plugins: [copyOnnxWasmAssets()],
 });

@@ -241,10 +241,21 @@ class WearActivity : ComponentActivity() {
             refresh()
         }
         maybeStartAssistantCall(requireLifecycleResumed = false)
+        syncWarmPeer()
+    }
+
+    private fun syncWarmPeer() {
+        val target = currentTarget()
+        if (!resumed || target == null || !hasPermission(Manifest.permission.RECORD_AUDIO)) {
+            WearCallService.clearIdlePeer()
+            return
+        }
+        WearCallService.prepare(this, target.nodeId, target.id, target.title)
     }
 
     override fun onPause() {
         resumed = false
+        WearCallService.clearIdlePeer()
         assistantLaunch.clear()
         super.onPause()
     }
@@ -310,6 +321,7 @@ class WearActivity : ComponentActivity() {
                 }
             }
             if (resumed) maybeStartAssistantCall(requireLifecycleResumed = true)
+            syncWarmPeer()
         }
     }
 
@@ -352,6 +364,7 @@ class WearActivity : ComponentActivity() {
         preferences.edit().putString(node, thread.id).apply()
         if (selected?.id != thread.id) resetChat()
         selected = thread
+        syncWarmPeer()
         choosing = false
         notice = null
         showPermissionSettings = false

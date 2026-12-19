@@ -281,4 +281,207 @@ public class WearPhoneServiceTest {
         assertTrue(WearPhoneService.shouldFinishCallOnEnd(false, liveBinding, "node-1", "sess-1", "call-1"));
         assertFalse(WearPhoneService.shouldFinishCallOnEnd(false, liveBinding, "node-1", "sess-1", "call-2"));
     }
+
+    @Test public void lostActivationAndCleanupResponsesKeepBindingMonitored() throws Exception {
+        assertAmbiguousActivation(new java.io.IOException("lost response"));
+        for (int code : new int[] {502, 503, 504}) {
+            assertAmbiguousActivation(new SecureCredentialPlugin.HttpStatusException(code));
+        }
+    }
+
+    @Test public void invalidActivationReplyRetainsBindingUntilReconciled() throws Exception {
+        for (JSONObject reply : List.of(new JSONObject(),
+            new JSONObject().put("providerSessionId", "sess_provider_1"),
+            new JSONObject().put("ok", "true").put("providerSessionId", "sess_provider_1"),
+            new JSONObject().put("ok", "false"),
+            new JSONObject().put("ok", true),
+            new JSONObject().put("ok", true).put("providerSessionId", "wrong"))) {
+            assertAmbiguousActivation(null, reply);
+        }
+    }
+
+    private void assertAmbiguousActivation(java.io.IOException error) throws Exception {
+        assertAmbiguousActivation(error, null);
+    }
+
+    private void assertAmbiguousActivation(java.io.IOException error, JSONObject reply) throws Exception {
+        WearPhoneService.clearTrackedWarmTicketsForTest();
+        List<Integer> monitored = new ArrayList<>();
+        try {
+            WearPhoneService.executeWarmActivate("node-1", "sess-1", "call-1", "tkt_watch_1",
+                "sess_provider_1", new WearPhoneService.WarmActivateDaemon() {
+                    @Override public int establishControl() { return 9; }
+                    @Override public JSONObject activateOnDaemon(String path, JSONObject body) throws Exception {
+                        if (error != null) throw error;
+                        return reply;
+                    }
+                    @Override public void finishActivatedCall(int epoch) throws Exception {
+                        throw new java.io.IOException("offline");
+                    }
+                    @Override public void clearUnactivatedCall() { throw new AssertionError(); }
+                    @Override public void startMonitoring(int epoch) { monitored.add(epoch); }
+                });
+            throw new AssertionError("Expected activation failure");
+        } catch (java.io.IOException failure) {
+            if (error != null) assertEquals(error, failure);
+            else assertEquals("Invalid activation reply", failure.getMessage());
+            assertEquals(1, failure.getSuppressed().length);
+        }
+        assertEquals(List.of(9), monitored);
+    }
+
+    @Test public void warmActivateSucceedsPostsAudioOnlyWatchPayloadAndMonitorsCall() throws Exception {
+        WearPhoneService.clearTrackedWarmTicketsForTest();
+        WearPhoneService.trackWarmTicket("node-1", "sess-1", "call-1", "tkt_watch_1");
+
+        List<String> daemonPaths = new ArrayList<>();
+        List<JSONObject> daemonBodies = new ArrayList<>();
+        List<Integer> monitoredEpochs = new ArrayList<>();
+        List<String> cleanupEvents = new ArrayList<>();
+
+        JSONObject reply = WearPhoneService.executeWarmActivate(
+            "node-1",
+            "sess-1",
+            "call-1",
+            "tkt_watch_1",
+            "sess_provider_1",
+            new WearPhoneService.WarmActivateDaemon() {
+                @Override public int establishControl() { return 9; }
+                @Override public JSONObject activateOnDaemon(String path, JSONObject body) throws Exception {
+                    daemonPaths.add(path);
+                    daemonBodies.add(body);
+                    return new JSONObject()
+                        .put("ok", true)
+                        .put("providerSessionId", "sess_provider_1")
+                        .put("connectMode", "instant_connect")
+                        .put("ticketAgeMs", 2500L)
+                        .put("refreshedCount", 1);
+                }
+                @Override public void finishActivatedCall(int epoch) { cleanupEvents.add("finish:" + epoch); }
+                @Override public void clearUnactivatedCall() { cleanupEvents.add("clear"); }
+                @Override public void startMonitoring(int epoch) { monitoredEpochs.add(epoch); }
+            }
+        );
+
+        assertEquals(List.of("/v1/openai/connections/activate"), daemonPaths);
+        JSONObject sent = daemonBodies.get(0);
+        assertEquals("sess-1", sent.getString("sessionId"));
+        assertEquals(9, sent.getInt("connectionEpoch"));
+        assertEquals("tkt_watch_1", sent.getString("ticketId"));
+        assertEquals("sess_provider_1", sent.getString("providerSessionId"));
+        assertEquals("watch", sent.getString("surface"));
+        assertEquals("call-1", sent.getString("voiceCallId"));
+        assertTrue(sent.getBoolean("audioOnly"));
+        assertFalse(sent.has("videoEnabled"));
+
+        assertTrue(reply.getBoolean("ok"));
+        assertEquals("WARM_ACTIVATED", reply.getString("type"));
+        assertEquals("instant_connect", reply.getString("connectMode"));
+        assertEquals(2500L, reply.getLong("ticketAgeMs"));
+        assertEquals(1, reply.getInt("refreshedCount"));
+        assertEquals(List.of(9), monitoredEpochs);
+        assertEquals(List.of(), cleanupEvents);
+        // Consumed warm ticket is untracked cleanly.
+        assertEquals(List.of(), WearPhoneService.collectWarmTicketsForEnd("node-1", "sess-1", "call-1", "", false));
+    }
+
+    @Test public void warmActivateFallbackClearsUnactivatedBindingWithoutDeletingCall() throws Exception {
+        WearPhoneService.clearTrackedWarmTicketsForTest();
+        WearPhoneService.trackWarmTicket("node-1", "sess-1", "call-fb", "tkt_fb_1");
+
+        List<String> events = new ArrayList<>();
+        JSONObject reply = WearPhoneService.executeWarmActivate(
+            "node-1",
+            "sess-1",
+            "call-fb",
+            "tkt_fb_1",
+            "sess_provider_fb",
+            new WearPhoneService.WarmActivateDaemon() {
+                @Override public int establishControl() { return 5; }
+                @Override public JSONObject activateOnDaemon(String path, JSONObject body) throws Exception {
+                    return new JSONObject()
+                        .put("ok", false)
+                        .put("connectMode", "instant_connect_fallback")
+                        .put("fallbackReason", "expired");
+                }
+                @Override public void finishActivatedCall(int epoch) { events.add("finish:" + epoch); }
+                @Override public void clearUnactivatedCall() { events.add("clear"); }
+                @Override public void startMonitoring(int epoch) { events.add("monitor:" + epoch); }
+            }
+        );
+
+        assertFalse(reply.getBoolean("ok"));
+        assertEquals("instant_connect_fallback", reply.getString("connectMode"));
+        assertEquals("expired", reply.getString("fallbackReason"));
+        assertEquals(List.of("clear"), events);
+        assertEquals(List.of(), WearPhoneService.collectWarmTicketsForEnd("node-1", "sess-1", "call-fb", "", false));
+    }
+
+    @Test public void warmActivateHandlesConcurrentEndRaceBeforeAndDuringDaemonActivation() throws Exception {
+        WearPhoneService.clearTrackedWarmTicketsForTest();
+
+        // 1. END already arrived before WARM_ACTIVATE -> skips control & daemon completely.
+        WearPhoneService.markWarmCallEnded("node-1", "sess-1", "call-ended-before");
+        List<String> beforeEvents = new ArrayList<>();
+        JSONObject beforeReply = WearPhoneService.executeWarmActivate(
+            "node-1",
+            "sess-1",
+            "call-ended-before",
+            "tkt_before",
+            "sess_before",
+            new WearPhoneService.WarmActivateDaemon() {
+                @Override public int establishControl() { beforeEvents.add("control"); return 1; }
+                @Override public JSONObject activateOnDaemon(String path, JSONObject body) { beforeEvents.add("daemon"); return new JSONObject(); }
+                @Override public void finishActivatedCall(int epoch) { beforeEvents.add("finish"); }
+                @Override public void clearUnactivatedCall() { beforeEvents.add("clear"); }
+                @Override public void startMonitoring(int epoch) { beforeEvents.add("monitor"); }
+            }
+        );
+        assertFalse(beforeReply.getBoolean("ok"));
+        assertEquals("ended", beforeReply.getString("fallbackReason"));
+        assertEquals(List.of(), beforeEvents);
+
+        // 2. END races in while daemon /v1/openai/connections/activate is in flight and returns ok:true -> finishes activated call cleanly.
+        List<String> duringEvents = new ArrayList<>();
+        JSONObject duringReply = WearPhoneService.executeWarmActivate(
+            "node-1",
+            "sess-1",
+            "call-ended-during",
+            "tkt_during",
+            "sess_during",
+            new WearPhoneService.WarmActivateDaemon() {
+                @Override public int establishControl() { duringEvents.add("control"); return 12; }
+                @Override public JSONObject activateOnDaemon(String path, JSONObject body) throws Exception {
+                    duringEvents.add("daemon");
+                    // Simulate concurrent END arriving during the HTTP call.
+                    WearPhoneService.markWarmCallEnded("node-1", "sess-1", "call-ended-during");
+                    return new JSONObject().put("ok", true).put("providerSessionId", "sess_during");
+                }
+                @Override public void finishActivatedCall(int epoch) { duringEvents.add("finish:" + epoch); }
+                @Override public void clearUnactivatedCall() { duringEvents.add("clear"); }
+                @Override public void startMonitoring(int epoch) { duringEvents.add("monitor:" + epoch); }
+            }
+        );
+        assertFalse(duringReply.getBoolean("ok"));
+        assertEquals("ended", duringReply.getString("fallbackReason"));
+        assertEquals(List.of("control", "daemon", "finish:12"), duringEvents);
+
+        // 3. Invalid/path-traversal ticketId or providerSessionId returns structured fallback without hitting daemon.
+        JSONObject invalidReply = WearPhoneService.executeWarmActivate(
+            "node-1",
+            "sess-1",
+            "call-bad",
+            "../escape",
+            "sess_ok",
+            new WearPhoneService.WarmActivateDaemon() {
+                @Override public int establishControl() { fail("Must not establish control"); return 0; }
+                @Override public JSONObject activateOnDaemon(String path, JSONObject body) { fail("Must not call daemon"); return null; }
+                @Override public void finishActivatedCall(int epoch) {}
+                @Override public void clearUnactivatedCall() {}
+                @Override public void startMonitoring(int epoch) {}
+            }
+        );
+        assertFalse(invalidReply.getBoolean("ok"));
+        assertEquals("invalid_activate_args", invalidReply.getString("fallbackReason"));
+    }
 }

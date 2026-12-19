@@ -111,6 +111,84 @@ public final class WearCallService extends Service {
         for (Listener listener : new ArrayList<>(observers)) listener.onState(next);
     }
 
+    // Main-looper only. No Service, audio focus or microphone until the tap starts the service.
+    static final class WarmSlot {
+        private State target;
+        private WristPeer candidate;
+        private Runnable cancelExpiry;
+
+        void put(State next, WristPeer peer, Runnable cancel) {
+            clear();
+            target = next;
+            candidate = peer;
+            cancelExpiry = cancel;
+        }
+
+        boolean matches(String node, String session) {
+            return target != null && target.nodeId.equals(node) && target.sessionId.equals(session);
+        }
+
+        void clear() {
+            WristPeer previous = detach();
+            if (previous != null) previous.end();
+        }
+
+        private WristPeer detach() {
+            WristPeer previous = candidate;
+            target = null;
+            candidate = null;
+            if (cancelExpiry != null) cancelExpiry.run();
+            cancelExpiry = null;
+            return previous;
+        }
+
+        String readyId(String node, String session) {
+            if (matches(node, session) && candidate.hasUsableWarmTicket()) return target.callId;
+            clear();
+            return null;
+        }
+
+        WristPeer take(State call, WristPeer.Listener listener) {
+            if (!matches(call.nodeId, call.sessionId) || !target.callId.equals(call.callId)) return null;
+            WristPeer adopted = detach();
+            adopted.bindListener(listener);
+            return adopted;
+        }
+    }
+
+    private static final WarmSlot warm = new WarmSlot();
+
+    static void clearIdlePeer() {
+        if (state.phase == Phase.IDLE) warm.clear();
+    }
+
+    static void prepare(Context context, String node, String session, String title) {
+        if (state.phase != Phase.IDLE || warm.matches(node, session)) return;
+        Handler handler = new Handler(Looper.getMainLooper());
+        State target = new State(Phase.CONNECTING, node, session, title, UUID.randomUUID().toString(),
+            false, false, "");
+        Runnable expire = () -> {
+            if (warm.target == target) warm.clear();
+        };
+        try {
+            WristPeer idle = new WristPeer(context.getApplicationContext(), handler, target, new WristPeer.Listener() {
+                @Override public void connected() { expire.run(); }
+                @Override public void finished(String error) { expire.run(); }
+                @Override public void onWarmFailed(String reason) { expire.run(); }
+                @Override public void onWarmReady(String ticket, long expiresAtMs) {
+                    handler.removeCallbacks(expire);
+                    handler.postDelayed(expire, Math.max(0L, expiresAtMs - System.currentTimeMillis()
+                        - WristPeer.WARM_EXPIRY_SAFETY_MARGIN_MS));
+                }
+            });
+            warm.put(target, idle, () -> handler.removeCallbacks(expire));
+            handler.postDelayed(expire, 30000);
+            idle.prewarm();
+        } catch (RuntimeException | UnsatisfiedLinkError unavailable) {
+            warm.clear();
+        }
+    }
+
     public static void start(Context context, String nodeId, String sessionId, String title) {
         if (state.phase != Phase.IDLE) return;
         if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -121,12 +199,14 @@ public final class WearCallService extends Service {
             publish(State.idle("Select a thread from your phone."));
             return;
         }
-        String callId = UUID.randomUUID().toString();
+        String callId = warm.readyId(nodeId, sessionId);
+        if (callId == null) callId = UUID.randomUUID().toString();
         publish(new State(Phase.CONNECTING, nodeId, sessionId, title, callId, false, false, ""));
         try {
             context.startForegroundService(new Intent(context, WearCallService.class)
                 .setAction(START).putExtra("callId", callId));
         } catch (RuntimeException denied) {
+            warm.clear();
             publish(State.idle("Open Overseer on your watch to start a call."));
         }
     }
@@ -139,7 +219,10 @@ public final class WearCallService extends Service {
     public static void end() {
         if (state.phase == Phase.IDLE) return;
         if (current != null && current.ownedCallId.equals(state.callId)) current.finishCall("");
-        else publish(State.idle(""));
+        else {
+            warm.clear();
+            publish(State.idle(""));
+        }
     }
 
     static WristPeer.LatencySnapshot lastConnectLatency() {
@@ -198,13 +281,13 @@ public final class WearCallService extends Service {
     }
 
     private void begin() {
-        String callId = ownedCallId;
+        peer = warm.take(state, createPeerListener());
         main.postDelayed(timeout, 70000);
         focus = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
             .setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
                 .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
             .setOnAudioFocusChangeListener(change -> {
-                if (callId.equals(ownedCallId)) onFocus(change);
+                if (current == this && focus != null && ownedCallId.equals(state.callId)) onFocus(change);
             }, main).build();
         if (audio.requestAudioFocus(focus) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
             finishCall("Watch audio is in use.");
@@ -220,17 +303,45 @@ public final class WearCallService extends Service {
                 }
             }
         } else audio.setSpeakerphoneOn(true);
-        peer = new WristPeer(getApplicationContext(), main, state, new WristPeer.Listener() {
+        if (peer == null) {
+            peer = new WristPeer(getApplicationContext(), main, state, createPeerListener());
+            peer.start();
+        } else if (!peer.activateWarm()) {
+            startDirectFallback("expired");
+        }
+    }
+
+    static State fallbackBinding(State previous) {
+        return new State(Phase.CONNECTING, previous.nodeId, previous.sessionId, previous.title,
+            UUID.randomUUID().toString(), previous.muted, previous.interrupted, "");
+    }
+
+    private void startDirectFallback(String reason) {
+        long tap = peer.currentLatency().tapAtMs;
+        peer.end();
+        State next = fallbackBinding(state);
+        ownedCallId = next.callId;
+        peer = new WristPeer(getApplicationContext(), main, next, createPeerListener());
+        publish(next);
+        getSystemService(NotificationManager.class).notify(NOTIFICATION_ID, notification());
+        peer.startFallback(tap, reason);
+    }
+
+    private WristPeer.Listener createPeerListener() {
+        return new WristPeer.Listener() {
             @Override public void connected() {
                 main.removeCallbacks(timeout);
                 update(state.update(Phase.ACTIVE, state.muted, state.interrupted));
             }
             @Override public void finished(String error) { finishCall(error); }
+            @Override public boolean onWarmActivateFallback(String reason) {
+                if (state.phase == Phase.CONNECTING && peer != null) startDirectFallback(reason);
+                return true;
+            }
             @Override public void onLatencyUpdated(WristPeer.LatencySnapshot latency) {
                 lastConnectLatency = latency;
             }
-        });
-        peer.start();
+        };
     }
 
     private void onFocus(int change) {
@@ -240,7 +351,7 @@ public final class WearCallService extends Service {
     }
 
     private void update(State next) {
-        if (peer != null) peer.setAudio(next.microphoneEnabled(), !next.interrupted);
+        if (peer != null) peer.setAudio(next.microphoneEnabled(), next.phase == Phase.ACTIVE && !next.interrupted);
         publish(next);
         getSystemService(NotificationManager.class).notify(NOTIFICATION_ID, notification());
     }

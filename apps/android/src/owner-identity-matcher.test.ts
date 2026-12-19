@@ -320,12 +320,15 @@ describe("createMobileOwnerIdentityMatcher", () => {
   });
 
   test("configures Capacitor-local ort-wasm paths instead of Electron's overseer-onnx://wasm/", async () => {
-    expect(defaultMobileOnnxWasmPaths("https://localhost/")).toBe("https://localhost/ort-wasm/");
-    expect(defaultMobileOnnxWasmPaths("capacitor://localhost/index.html")).toBe(
-      "capacitor://localhost/ort-wasm/",
-    );
-    expect(defaultMobileOnnxWasmPaths(undefined)).toBe("https://localhost/ort-wasm/");
-    expect(defaultMobileOnnxWasmPaths("about:blank")).toBe("./ort-wasm/");
+    const wasm = "ort-wasm/ort-wasm-simd-threaded.wasm";
+    expect(defaultMobileOnnxWasmPaths("https://localhost/")).toEqual({
+      wasm: "https://localhost/" + wasm,
+    });
+    expect(defaultMobileOnnxWasmPaths("capacitor://localhost/index.html")).toEqual({
+      wasm: "capacitor://localhost/" + wasm,
+    });
+    expect(defaultMobileOnnxWasmPaths(undefined)).toEqual({ wasm: "https://localhost/" + wasm });
+    expect(defaultMobileOnnxWasmPaths("about:blank")).toEqual({ wasm: "./" + wasm });
 
     const wasmEnv: { wasmPaths?: string | Record<string, string>; numThreads?: number } = {};
     let sessionReleased = false;
@@ -379,9 +382,7 @@ describe("createMobileOwnerIdentityMatcher", () => {
       atMs: 500,
     });
 
-    expect(wasmEnv.wasmPaths).toBe(defaultMobileOnnxWasmPaths());
-    expect(wasmEnv.wasmPaths).not.toBe("overseer-onnx://wasm/");
-    expect(String(wasmEnv.wasmPaths)).toContain("/ort-wasm/");
+    expect(wasmEnv.wasmPaths).toEqual(defaultMobileOnnxWasmPaths());
     expect(result).toEqual({
       faceCount: 2,
       ownerFaceIndex: 0,
@@ -394,7 +395,7 @@ describe("createMobileOwnerIdentityMatcher", () => {
     expect(sessionReleased).toBe(true);
   });
 
-  test("bun run --cwd apps/android build emits dist/ort-wasm/ort-wasm-simd-threaded.{wasm,mjs}", () => {
+  test("bun run --cwd apps/android build emits dist/ort-wasm/ort-wasm-simd-threaded.wasm without an external mjs loader", () => {
     const androidDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
     const build = Bun.spawnSync(["bun", "run", "build"], {
       cwd: androidDir,
@@ -406,9 +407,8 @@ describe("createMobileOwnerIdentityMatcher", () => {
     const wasmPath = path.join(androidDir, "dist", "ort-wasm", "ort-wasm-simd-threaded.wasm");
     const mjsPath = path.join(androidDir, "dist", "ort-wasm", "ort-wasm-simd-threaded.mjs");
     expect(existsSync(wasmPath)).toBe(true);
-    expect(existsSync(mjsPath)).toBe(true);
+    expect(existsSync(mjsPath)).toBe(false);
     expect(statSync(wasmPath).size).toBeGreaterThan(0);
-    expect(statSync(mjsPath).size).toBeGreaterThan(0);
   });
 
   test("dispose() mid-loadEmbedderModel() aborts cleanly without creating an embedder or sending a hint", async () => {

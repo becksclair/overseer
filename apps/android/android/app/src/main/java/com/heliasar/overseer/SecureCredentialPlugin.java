@@ -26,6 +26,7 @@ import android.speech.tts.UtteranceProgressListener;
 import android.util.Base64;
 import androidx.annotation.NonNull;
 import androidx.activity.result.ActivityResult;
+import com.heliasar.overseer.media.ActivationResult;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
@@ -82,12 +83,18 @@ public class SecureCredentialPlugin extends Plugin {
     private static final int MAX_OPENAI_SDP_CHARS = 1_000_000;
     private static final int OPENAI_WEBRTC_DATA_CHANNEL_ID = 4;
     private static final int MAX_OPENAI_CALL_RESPONSE_BYTES = 1_000_000;
+    private static final int MAX_CALL_LATENCY_BYTES = 16 * 1024;
+    private static final int MAX_OWNER_PROFILE_RESPONSE_BYTES = 256 * 1024;
+    private static final int MAX_OWNER_MODEL_RESPONSE_BYTES = 64 * 1024 * 1024;
+    private static final java.util.regex.Pattern INSTANT_CONNECT_ID_PATTERN =
+        java.util.regex.Pattern.compile("^[A-Za-z0-9_-]{1,256}$");
     private static final Set<String> COMMAND_TYPES = Set.of(
         "ClientAck", "TaskSteer", "TaskCancel", "ApprovalRespond", "DraftRespond", "DraftEdit", "QuestionRespond",
         "SessionRelease", "SessionReset", "HistoryDeleteSession", "HistoryDeleteAll",
         "analysis-mode.set", "analysis-mode.select",
         "btw.ask", "btw.cancel",
         "client.delivery.read", "client.delivery.ack", "client.late_outcome.retrieve", "client.command.lookup",
+        "client.live_video.stats",
         "gemini.transport.started", "gemini.transport.ended", "gemini.tool.call"
     );
     private static volatile SecureCredentialPlugin current;
@@ -102,6 +109,8 @@ public class SecureCredentialPlugin extends Plugin {
     }
 
     private final ExecutorService io = Executors.newSingleThreadExecutor();
+    // Instant Connect idle warmup, revocation, and call-latency telemetry never block voice signaling.
+    private final ExecutorService instantConnectIo = Executors.newFixedThreadPool(2);
     // Reminder polls must never queue ahead of voice signaling on the io thread.
     private final ExecutorService reminderIo = Executors.newSingleThreadExecutor();
     // Plugin installs and marketplace refreshes can take up to a minute and must not block voice signaling.
@@ -180,7 +189,13 @@ public class SecureCredentialPlugin extends Plugin {
         foregroundChanged(active, false, 0L);
     }
 
+    static boolean canPrewarm() {
+        SecureCredentialPlugin plugin = current;
+        return plugin != null && plugin.foreground;
+    }
+
     public static void foregroundChanged(boolean active, boolean assistantLaunch, long assistantLaunchId) {
+        if (!active) NativeOpenAiMediaPlugin.closePrewarmedIfIdle();
         SecureCredentialPlugin plugin = current;
         if (plugin == null) return;
         plugin.foreground = active;
@@ -428,6 +443,12 @@ public class SecureCredentialPlugin extends Plugin {
     /** Reads a response incrementally, rejecting a declared or observed body over the limit. */
     static String readBoundedResponse(InputStream input, long declaredLength, int maxBytes)
         throws IOException {
+        return new String(readBoundedBytes(input, declaredLength, maxBytes), StandardCharsets.UTF_8);
+    }
+
+    /** Reads raw response bytes incrementally, rejecting a declared or observed body over the limit. */
+    static byte[] readBoundedBytes(InputStream input, long declaredLength, int maxBytes)
+        throws IOException {
         if (maxBytes < 0) throw new IllegalArgumentException("maxBytes must not be negative");
         if (declaredLength > maxBytes) {
             input.close();
@@ -443,12 +464,34 @@ public class SecureCredentialPlugin extends Plugin {
                 output.write(buffer, 0, count);
                 total += count;
             }
-            return new String(output.toByteArray(), StandardCharsets.UTF_8);
+            return output.toByteArray();
         }
     }
 
     static boolean isValidOpenAiSdp(String sdp) {
         return sdp != null && sdp.startsWith("v=0") && sdp.length() <= MAX_OPENAI_SDP_CHARS;
+    }
+
+    static boolean isValidInstantConnectId(String value) {
+        return value != null && INSTANT_CONNECT_ID_PATTERN.matcher(value).matches();
+    }
+
+    static String instantConnectRevokePath(String ticketId) {
+        if (ticketId == null) return null;
+        String trimmed = ticketId.trim();
+        if (!isValidInstantConnectId(trimmed)) return null;
+        return "/v1/openai/connections/" + encodePathComponent(trimmed);
+    }
+
+    static String sanitizeIfNoneMatchHeader(String raw) {
+        if (raw == null) return null;
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty() || trimmed.length() > 256) return null;
+        for (int i = 0; i < trimmed.length(); i++) {
+            char c = trimmed.charAt(i);
+            if (c <= 0x1f || c == 0x7f) return null;
+        }
+        return trimmed;
     }
 
     private void runHttp(PluginCall call, String path, String method, JSONObject body) {
@@ -829,6 +872,7 @@ public class SecureCredentialPlugin extends Plugin {
 
     @PluginMethod
     public void revoke(PluginCall call) {
+        NativeOpenAiMediaPlugin.closePrewarmedIfIdle();
         io.execute(() -> {
             try {
                 DeviceConfig value = config();
@@ -1442,6 +1486,279 @@ public class SecureCredentialPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void warmOpenAiConnection(PluginCall call) {
+        String rawSessionId = call.getString("sessionId");
+        String sessionId = rawSessionId == null ? "" : rawSessionId.trim();
+        String sdp = call.getString("sdp");
+        String surface = call.getString("surface", "android");
+        String rawVoiceCallId = call.getString("voiceCallId");
+        String voiceCallId = rawVoiceCallId == null ? null : rawVoiceCallId.trim();
+        Object dcid = call.getData().opt("dcid");
+        Boolean audioOnly = call.getData().has("audioOnly") ? call.getBoolean("audioOnly") : null;
+        Boolean videoEnabled = call.getData().has("videoEnabled") ? call.getBoolean("videoEnabled") : null;
+        Integer epoch = call.getInt("connectionEpoch");
+        if (sessionId.isEmpty() || sessionId.length() > 128 || !isValidOpenAiSdp(sdp) ||
+            !("android".equals(surface) || "ios".equals(surface)) ||
+            (dcid != null && !Integer.valueOf(OPENAI_WEBRTC_DATA_CHANNEL_ID).equals(dcid)) ||
+            (voiceCallId != null && (voiceCallId.isEmpty() || voiceCallId.length() > 128)) ||
+            (epoch != null && epoch < 1)) {
+            call.reject("Invalid OpenAI Instant Connect warmup request", "INVALID_ARGUMENT");
+            return;
+        }
+        runHttp(call, instantConnectIo, () -> {
+            if (!foreground) throw new IllegalStateException("Android voice is foreground-only");
+            JSONObject body = new JSONObject();
+            body.put("sessionId", sessionId);
+            body.put("sdp", sdp);
+            body.put("surface", surface);
+            if (dcid != null) body.put("dcid", dcid);
+            if (voiceCallId != null) body.put("voiceCallId", voiceCallId);
+            if (audioOnly != null) body.put("audioOnly", audioOnly);
+            if (videoEnabled != null) body.put("videoEnabled", videoEnabled);
+            if (epoch != null) body.put("connectionEpoch", epoch);
+            return executeRequest(
+                Clients.REQUEST,
+                config(),
+                "/v1/openai/connections",
+                "POST",
+                body,
+                MAX_OPENAI_CALL_RESPONSE_BYTES
+            );
+        });
+    }
+
+    @PluginMethod
+    public void activateOpenAiConnection(PluginCall call) {
+        String rawSessionId = call.getString("sessionId");
+        String sessionId = rawSessionId == null ? "" : rawSessionId.trim();
+        Integer epoch = call.getInt("connectionEpoch");
+        String rawTicketId = call.getString("ticketId");
+        String ticketId = rawTicketId == null ? "" : rawTicketId.trim();
+        String rawProviderSessionId = call.getString("providerSessionId");
+        String providerSessionId = rawProviderSessionId == null ? "" : rawProviderSessionId.trim();
+        String surface = call.getString("surface", "android");
+        String voiceCallId = call.getString("voiceCallId");
+        Boolean audioOnly = call.getData().has("audioOnly") ? call.getBoolean("audioOnly") : null;
+        Boolean videoEnabled = call.getData().has("videoEnabled") ? call.getBoolean("videoEnabled") : null;
+        Boolean supportsAnalysisSwap = call.getData().has("supportsAnalysisSwap")
+            ? call.getBoolean("supportsAnalysisSwap")
+            : null;
+        if (sessionId.isEmpty() || sessionId.length() > 128 || epoch == null || epoch < 1 ||
+            !isValidInstantConnectId(ticketId) || !isValidInstantConnectId(providerSessionId) ||
+            !("android".equals(surface) || "ios".equals(surface))) {
+            call.reject("Invalid OpenAI Instant Connect activation request", "INVALID_ARGUMENT");
+            return;
+        }
+        final NativeCallbackState.Owner owner;
+        synchronized (this) {
+            boolean ownsService = voiceCallId != null && ownsMedia(sessionId, epoch, voiceCallId);
+            owner = (foreground && (voiceCallId == null || ownsService))
+                ? callbackState.claimActiveCall(sessionId, epoch, voiceCallId)
+                : null;
+            if (owner == null) {
+                call.reject("OpenAI call is unavailable", "CALL_UNAVAILABLE");
+                return;
+            }
+        }
+        io.execute(() -> {
+            boolean posted = false;
+            try {
+                JSONObject body = new JSONObject();
+                body.put("sessionId", sessionId);
+                body.put("connectionEpoch", epoch);
+                body.put("ticketId", ticketId);
+                body.put("providerSessionId", providerSessionId);
+                body.put("surface", surface);
+                if (voiceCallId != null) body.put("voiceCallId", voiceCallId);
+                if (audioOnly != null) body.put("audioOnly", audioOnly);
+                if (videoEnabled != null) body.put("videoEnabled", videoEnabled);
+                if (supportsAnalysisSwap != null) body.put("supportsAnalysisSwap", supportsAnalysisSwap);
+                DeviceConfig value = config();
+                if (!mayStartSignaling(owner, sessionId, epoch, voiceCallId, false))
+                    throw new IllegalStateException("Voice call ended before Instant Connect activation");
+                posted = true;
+                JSONObject response = executeRequest(
+                    Clients.REQUEST,
+                    value,
+                    "/v1/openai/connections/activate",
+                    "POST",
+                    body,
+                    MAX_OPENAI_CALL_RESPONSE_BYTES
+                );
+                ActivationResult result = ActivationResult.parse(response, providerSessionId);
+                if (result == ActivationResult.UNKNOWN) throw new IOException("Invalid activation reply");
+                if (result == ActivationResult.REJECTED) {
+                    callbackState.releaseActiveCall(owner);
+                    call.resolve(JSObject.fromJSONObject(response));
+                    return;
+                }
+                if (!mayFinishSignaling(owner, sessionId, epoch, voiceCallId))
+                    throw new IllegalStateException("Voice call ended during Instant Connect activation");
+                call.resolve(JSObject.fromJSONObject(response));
+            } catch (Exception error) {
+                // Once posted, keep ownership until the shared mobile controller reconciles
+                // the uncertain response with a recovery DELETE (or final END on cancellation).
+                if (!posted) callbackState.releaseActiveCall(owner);
+                call.reject("OpenAI Instant Connect activation failed", safeCode(error), error);
+            }
+        });
+    }
+
+    @PluginMethod
+    public void revokeOpenAiConnection(PluginCall call) {
+        String path = instantConnectRevokePath(call.getString("ticketId"));
+        if (path == null) {
+            call.reject("Invalid ticket ID", "INVALID_ARGUMENT");
+            return;
+        }
+        runHttp(call, instantConnectIo, () -> {
+            DeviceConfig device = config();
+            Request request = new Request.Builder()
+                .url(endpoint(device, path))
+                .header("Authorization", "Bearer " + device.credential())
+                .header("X-Client-Id", "android:" + device.deviceId())
+                .delete()
+                .build();
+            try (Response response = Clients.REQUEST.newCall(request).execute()) {
+                ResponseBody responseBodyValue = response.body();
+                String text = responseBodyValue == null
+                    ? "{}"
+                    : readBoundedResponse(responseBodyValue.byteStream(), responseBodyValue.contentLength(), 64 * 1024);
+                if (response.isSuccessful() || response.code() == 404) {
+                    return text.isEmpty() ? new JSONObject() : new JSONObject(text);
+                }
+                throw new HttpStatusException(response.code());
+            }
+        });
+    }
+
+    @PluginMethod
+    public void reportCallLatency(PluginCall call) {
+        JSObject data = call.getData();
+        String serialized = data == null ? "" : data.toString();
+        String surface = data == null ? null : data.getString("surface");
+        String connectMode = data == null ? null : data.getString("connectMode");
+        String recordedAt = data == null ? null : data.getString("recordedAt");
+        if (serialized.getBytes(StandardCharsets.UTF_8).length > MAX_CALL_LATENCY_BYTES ||
+            surface == null || "desktop".equals(surface) ||
+            connectMode == null || connectMode.isEmpty() ||
+            recordedAt == null || recordedAt.isEmpty()) {
+            call.reject("Invalid call connect latency sample", "INVALID_ARGUMENT");
+            return;
+        }
+        runHttp(call, instantConnectIo, () -> executeRequest(
+            Clients.REQUEST,
+            config(),
+            "/v1/telemetry/call-latency",
+            "POST",
+            new JSONObject(serialized),
+            16 * 1024
+        ));
+    }
+
+    @PluginMethod
+    public void getCameraOwnerProfile(PluginCall call) {
+        runHttp(call, pluginIo, () -> {
+            DeviceConfig device = config();
+            Request request = new Request.Builder()
+                .url(endpoint(device, "/v1/camera/owner-profile"))
+                .header("Authorization", "Bearer " + device.credential())
+                .header("X-Client-Id", "android:" + device.deviceId())
+                .header("Cache-Control", "no-store")
+                .get()
+                .build();
+            try (Response response = Clients.REQUEST.newCall(request).execute()) {
+                int code = response.code();
+                if (code == 401 || code == 403) {
+                    return new JSONObject()
+                        .put("status", code)
+                        .put("enrolled", false)
+                        .put("profile", JSONObject.NULL)
+                        .put("revision", JSONObject.NULL)
+                        .put("revoked", true);
+                }
+                if (code == 404 || code == 501) {
+                    return new JSONObject()
+                        .put("status", code)
+                        .put("enrolled", false)
+                        .put("profile", JSONObject.NULL)
+                        .put("revision", JSONObject.NULL);
+                }
+                if (!response.isSuccessful()) throw new HttpStatusException(code);
+                ResponseBody responseBodyValue = response.body();
+                String text = responseBodyValue == null
+                    ? "{}"
+                    : readBoundedResponse(
+                        responseBodyValue.byteStream(),
+                        responseBodyValue.contentLength(),
+                        MAX_OWNER_PROFILE_RESPONSE_BYTES
+                    );
+                JSONObject parsed = text.isEmpty() ? new JSONObject() : new JSONObject(text);
+                parsed.put("status", code);
+                return parsed;
+            }
+        });
+    }
+
+    @PluginMethod
+    public void getCameraOwnerModel(PluginCall call) {
+        String ifNoneMatch = sanitizeIfNoneMatchHeader(call.getString("etag"));
+        runHttp(call, pluginIo, () -> {
+            DeviceConfig device = config();
+            Request.Builder request = new Request.Builder()
+                .url(endpoint(device, "/v1/camera/owner-model"))
+                .header("Authorization", "Bearer " + device.credential())
+                .header("X-Client-Id", "android:" + device.deviceId())
+                .get();
+            if (ifNoneMatch != null) {
+                request.header("If-None-Match", ifNoneMatch);
+            }
+            try (Response response = Clients.REPORT.newCall(request.build()).execute()) {
+                int code = response.code();
+                String etag = response.header("ETag");
+                String modelName = response.header("X-Overseer-Model-Name");
+                if (code == 304) {
+                    JSONObject out = new JSONObject()
+                        .put("status", 304)
+                        .put("notModified", true);
+                    if (etag != null && !etag.isEmpty()) out.put("etag", etag);
+                    else if (ifNoneMatch != null) out.put("etag", ifNoneMatch);
+                    if (modelName != null && !modelName.isEmpty()) out.put("modelName", modelName);
+                    return out;
+                }
+                if (code == 401 || code == 403) {
+                    return new JSONObject()
+                        .put("status", code)
+                        .put("available", false)
+                        .put("revoked", true);
+                }
+                if (code == 404 || code == 501) {
+                    return new JSONObject()
+                        .put("status", code)
+                        .put("available", false)
+                        .put("reason", "owner_model_missing");
+                }
+                if (!response.isSuccessful() || response.body() == null) {
+                    throw new HttpStatusException(code);
+                }
+                ResponseBody responseBodyValue = response.body();
+                byte[] modelBytes = readBoundedBytes(
+                    responseBodyValue.byteStream(),
+                    responseBodyValue.contentLength(),
+                    MAX_OWNER_MODEL_RESPONSE_BYTES
+                );
+                JSONObject out = new JSONObject()
+                    .put("status", code)
+                    .put("available", true)
+                    .put("base64", Base64.encodeToString(modelBytes, Base64.NO_WRAP));
+                if (etag != null && !etag.isEmpty()) out.put("etag", etag);
+                if (modelName != null && !modelName.isEmpty()) out.put("modelName", modelName);
+                return out;
+            }
+        });
+    }
+
+    @PluginMethod
     public void getAudioDiagnostics(PluginCall call) {
         AudioManager manager = (AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE);
         JSObject result = new JSObject();
@@ -2020,6 +2337,7 @@ public class SecureCredentialPlugin extends Plugin {
         endActiveCallBestEffort();
         closeControl();
         io.shutdown(); // allow the fenced provider DELETE to finish after the WebView is gone
+        instantConnectIo.shutdown(); // allow pending warm ticket revocation / latency telemetry to finish
         reminderIo.shutdownNow();
         pluginIo.shutdownNow();
         if (current == this) current = null;

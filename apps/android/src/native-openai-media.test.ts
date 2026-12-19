@@ -1,4 +1,5 @@
 import { expect, jest, mock, spyOn, test } from "bun:test";
+import { createMobilePrewarmController, finalMobileHangup } from "./instant-connect-lifecycle.ts";
 import {
   AndroidOpenAiMedia,
   createSafeNativeInstantConnectHooks,
@@ -469,6 +470,8 @@ test("prewarm + activate runs Instant Connect flow, unmutes audio, and reports l
     callId: "ic-service-1",
     dcid: 4,
     sendOnly: true,
+    prewarm: true,
+    startMuted: true,
     inputEnabled: false,
     outputEnabled: false,
   });
@@ -498,6 +501,7 @@ test("prewarm + activate runs Instant Connect flow, unmutes audio, and reports l
   expect(native.answer).toHaveBeenCalledWith({ id: "call", sdp: "v=0\r\nwarm-answer" });
   expect(native.setAudio).toHaveBeenCalledWith({
     id: "call",
+    callId: "ic-service-1",
     inputEnabled: true,
     outputEnabled: true,
   });
@@ -617,6 +621,213 @@ function makeStandaloneBridge() {
   };
 }
 
+for (const outcome of [
+  "success",
+  "rejected",
+  "cancelled",
+  "exception",
+  "empty",
+  "string-ok",
+  "missing-provider",
+  "wrong-provider",
+  "promotion",
+  "cleanup-failed",
+  "hangup-during-cleanup",
+] as const) {
+  test("warm activation keeps audio and pending speech gated: " + outcome, async () => {
+    const { native, answered, emitEvent } = makeStandaloneBridge();
+    const session = { sessionId: "thread", provider: "openai" as const, connectionEpoch: 5 };
+    const posted = Promise.withResolvers<void>();
+    const authorized = Promise.withResolvers<void>();
+    let current = true;
+    let eligible = false;
+    const retained = mock((_identity: { sessionId: string; connectionEpoch: number }) => {});
+    let bound: AndroidOpenAiMedia | undefined;
+    let pending = true;
+    let cleanup: (() => Promise<void>) | undefined;
+    const endRemoteCall = mock(
+      async (request: {
+        reason?: "media-recovery";
+        voiceCallId: string;
+        sessionId: string;
+        connectionEpoch: number;
+      }) => {
+        if (request.reason && outcome === "cleanup-failed") throw new Error("unconfirmed DELETE");
+        if (request.reason && outcome === "hangup-during-cleanup") current = false;
+        return { closed: true };
+      },
+    );
+    const promote = mock(async () => {
+      expect(bound?.sessionStarted).toBeTrue();
+      if (outcome === "promotion") throw new Error("audio unavailable");
+    });
+    const controller = createMobilePrewarmController({
+      nativeBridge: { ...native, activatePrewarmed: promote },
+      surface: "ios",
+      createPeerId: () => "peer",
+      controlSession: () => session,
+      isEligible: () => eligible,
+      isInstantConnectUnsupported: () => false,
+      isLatencyTelemetryUnsupported: () => true,
+      warmConnection: async () => ({
+        ticketId: "ticket",
+        answerSdp: "answer",
+        expiresAtMs: Date.now() + 60000,
+        surface: "ios",
+        dcid: 4,
+      }),
+      activateConnection: async () => {
+        posted.resolve();
+        await authorized.promise;
+        if (["exception", "cleanup-failed", "hangup-during-cleanup"].includes(outcome))
+          throw new Error("x".repeat(500));
+        // Simulate untyped bridge JSON, not the declared result union.
+        if (outcome === "empty") return {} as never;
+        if (outcome === "string-ok") return { ok: "true", providerSessionId: "live" } as never;
+        if (outcome === "missing-provider") return { ok: true } as never;
+        if (outcome === "rejected")
+          return { ok: false, connectMode: "instant_connect_fallback", fallbackReason: "" };
+        return {
+          ok: true,
+          connectMode: "instant_connect",
+          providerSessionId: outcome === "wrong-provider" ? "other" : "live",
+          ticketAgeMs: 100,
+          refreshedCount: 0,
+        };
+      },
+      revokeConnection: async () => {},
+      reportLatency: () => {},
+      prewarmOptions: () => ({ videoEnabled: true }),
+    });
+    controller.schedule(session);
+    expect(native.offer).not.toHaveBeenCalled();
+    for (let i = 0; i < (outcome === "success" ? 2 : 1); i++) {
+      eligible = true;
+      controller.schedule(session);
+      await Bun.sleep(0);
+      expect(controller.hasWarmedPeer()).toBeTrue();
+      eligible = false;
+      pending = true;
+      const activation = controller.tryActivateWarmed({
+        session,
+        callId: "voice" + i,
+        tapAtMs: performance.now(),
+        supportsAnalysisSwap: true,
+        isCurrent: () => current,
+        assertCurrent: () => {
+          if (!current) throw new Error("cancelled");
+        },
+        getInputEnabled: () => true,
+        getOutputEnabled: () => true,
+        installPendingCleanup: (fn) => {
+          cleanup = fn;
+        },
+        clearPendingCleanup: () => {
+          cleanup = undefined;
+        },
+        onBeforeCommit: (media) => {
+          bound = media;
+          media.rebindActiveHooks({
+            current: () => current,
+            disconnected: () => {},
+            event: (e) => {
+              if (e.type === "session.started" && bound?.sessionStarted) pending = false;
+            },
+          });
+        },
+        onRecoveryClaim: retained,
+        onRollbackCommitFailure: () => {
+          bound = undefined;
+        },
+        endRemoteCall,
+      });
+      await answered.promise;
+      emitEvent({
+        id: "peer",
+        message: JSON.stringify({ type: "session.started", session: { id: "live" } }),
+      });
+      await posted.promise;
+      expect(promote).toHaveBeenCalledTimes(i);
+      expect(bound).toBeUndefined();
+      expect(pending).toBeTrue();
+      if (outcome === "cancelled") {
+        current = false;
+        await cleanup?.();
+      }
+      authorized.resolve();
+      if (outcome === "cleanup-failed" || outcome === "hangup-during-cleanup") {
+        await expect(activation).rejects.toThrow(
+          outcome === "cleanup-failed" ? "unconfirmed DELETE" : "cancelled",
+        );
+        expect(endRemoteCall.mock.calls.map(([request]) => request.reason)).toEqual([
+          "media-recovery",
+          undefined,
+        ]);
+      } else if (outcome === "cancelled") {
+        await expect(activation).rejects.toThrow("cancelled");
+        expect(endRemoteCall).toHaveBeenCalledWith({
+          sessionId: "thread",
+          connectionEpoch: 5,
+          voiceCallId: "voice0",
+        });
+      } else {
+        const result = await activation;
+        if (outcome === "success") {
+          expect(result.status).toBe("activated");
+          expect(pending).toBeFalse();
+          expect(promote).toHaveBeenCalledTimes(i + 1);
+          if (result.status === "activated") await result.media.close();
+          bound = undefined;
+          continue;
+        }
+        expect(result.status).toBe("fallback");
+        if (result.status === "fallback") expect(result.fallbackReason).toMatch(/^.{1,128}$/);
+      }
+      if (
+        [
+          "promotion",
+          "exception",
+          "empty",
+          "string-ok",
+          "missing-provider",
+          "wrong-provider",
+        ].includes(outcome)
+      ) {
+        // No direct signal yet: cancellation or a failed offer must still have a hangup fence.
+        const claim = retained.mock.calls[0]?.[0];
+        const failedOffer = {
+          signalingStarted: false,
+          signalingIdentity: session,
+          callId: "voice0",
+        };
+        for (const media of [undefined, failedOffer]) {
+          expect(finalMobileHangup(media, claim, "voice0", undefined, session)).toEqual({
+            sessionId: "thread",
+            connectionEpoch: 5,
+            voiceCallId: "voice0",
+          });
+          expect(finalMobileHangup(media, undefined, "voice0", undefined, session)).toBeUndefined();
+        }
+        expect(endRemoteCall.mock.calls).toEqual([
+          [
+            {
+              sessionId: "thread",
+              connectionEpoch: 5,
+              voiceCallId: "voice0",
+              reason: "media-recovery",
+            },
+          ],
+        ]);
+        expect(bound).toBeUndefined();
+      } else expect(retained).not.toHaveBeenCalled();
+      if (outcome === "rejected") expect(endRemoteCall).not.toHaveBeenCalled();
+      expect(promote).toHaveBeenCalledTimes(outcome === "promotion" ? 1 : 0);
+      expect(native.setAudio).not.toHaveBeenCalled();
+      expect(native.close).toHaveBeenCalled();
+      expect(pending).toBeTrue();
+    }
+  });
+}
 test("resumeControl updates warmed session epoch before signalingStarted and suppresses disconnect until activated (P1 #12)", async () => {
   const { native, answered, emitState, emitEvent } = makeStandaloneBridge();
   const session = {
@@ -828,4 +1039,124 @@ test("createSafeNativeInstantConnectHooks caches Capacitor Proxy UNIMPLEMENTED r
     recordedAt: new Date().toISOString(),
   });
   expect(telemetryCalls).toBe(1);
+});
+
+test("idle prewarm with videoEnabled binds callId via activatePrewarmed and rebinds live hooks cleanly", async () => {
+  const { native, answered, emitEvent, emitState } = makeStandaloneBridge();
+  const activatePrewarmed = mock(async () => {});
+  const bridgeWithActivate: NativeOpenAiBridge = {
+    ...native,
+    activatePrewarmed,
+  };
+  const session = {
+    sessionId: "thread-video",
+    connectionEpoch: 11,
+    openaiDataChannelId: 4 as const,
+    provider: "openai" as const,
+  };
+  const warmConnection = mock(async () => ({
+    ticketId: "tkt_video_1",
+    answerSdp: "v=0\r\nwarm-video-answer",
+    expiresAtMs: Date.now() + 600_000,
+    surface: "android" as const,
+    dcid: 4,
+  }));
+  const activateConnection = mock(async () => ({
+    ok: true as const,
+    providerSessionId: "sess_video_live_1",
+    connectMode: "instant_connect" as const,
+    ticketAgeMs: 900,
+    refreshedCount: 0,
+  }));
+  const idleEvent = mock(() => {});
+  const idleDisconnected = mock(() => {});
+  const liveEvent = mock(() => {});
+  const liveDisconnected = mock(() => {});
+
+  const media = new AndroidOpenAiMedia(
+    "peer-prewarm-1",
+    session,
+    {
+      current: () => true,
+      controlSession: () => session,
+      surface: "android",
+      event: idleEvent,
+      disconnected: idleDisconnected,
+      signal: mock(async () => ({ answerSdp: "unused" })),
+      warmConnection,
+      activateConnection,
+    },
+    bridgeWithActivate,
+  );
+
+  await media.prewarm({ sendOnly: false, videoEnabled: true });
+  expect(bridgeWithActivate.offer).toHaveBeenCalledWith({
+    id: "peer-prewarm-1",
+    dcid: 4,
+    sendOnly: false,
+    prewarm: true,
+    startMuted: true,
+    inputEnabled: false,
+    outputEnabled: false,
+    videoEnabled: true,
+  });
+  expect(warmConnection).toHaveBeenCalledWith({
+    sessionId: "thread-video",
+    sdp: "offer",
+    dcid: 4,
+    surface: "android",
+    audioOnly: false,
+    videoEnabled: true,
+  });
+  expect(media.callId).toBeUndefined();
+
+  // Adopt into a live voice call with a newly allocated callId and live hooks.
+  media.rebindActiveHooks({
+    current: () => true,
+    event: liveEvent,
+    disconnected: liveDisconnected,
+  });
+  const activating = media.activate({
+    callId: "call-live-99",
+    inputEnabled: true,
+    supportsAnalysisSwap: true,
+  });
+  await answered.promise;
+  emitEvent({
+    id: "peer-prewarm-1",
+    message: JSON.stringify({ type: "session.started", session: { id: "sess_video_live_1" } }),
+  });
+  const result = await activating;
+  expect(result.ok).toBe(true);
+  expect(media.callId).toBe("call-live-99");
+  expect(activatePrewarmed).toHaveBeenCalledWith({
+    id: "peer-prewarm-1",
+    callId: "call-live-99",
+    inputEnabled: true,
+    outputEnabled: true,
+  });
+  expect(bridgeWithActivate.setAudio).not.toHaveBeenCalled();
+  expect(activateConnection).toHaveBeenCalledWith({
+    sessionId: "thread-video",
+    connectionEpoch: 11,
+    ticketId: "tkt_video_1",
+    providerSessionId: "sess_video_live_1",
+    surface: "android",
+    voiceCallId: "call-live-99",
+    audioOnly: false,
+    videoEnabled: true,
+    supportsAnalysisSwap: true,
+  });
+  expect(idleEvent).not.toHaveBeenCalled();
+  expect(liveEvent).toHaveBeenCalledTimes(1);
+
+  emitState({ id: "peer-prewarm-1", state: "failed" });
+  expect(idleDisconnected).not.toHaveBeenCalled();
+  expect(liveDisconnected).toHaveBeenCalledTimes(1);
+
+  await media.close();
+  expect(bridgeWithActivate.close).toHaveBeenCalledWith({
+    id: "peer-prewarm-1",
+    callId: "call-live-99",
+  });
 });
