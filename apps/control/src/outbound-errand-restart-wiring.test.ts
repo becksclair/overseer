@@ -697,7 +697,7 @@ describe("Callback recovery through the control runtime", () => {
       data: { matched: false, matchStatus: "insufficient_corroboration" },
     });
 
-    // 3b. Corroborated call succeeds AND returned tool payload contains ZERO private terms!
+    // Model-proposed topics without caller evidence must not reveal whether they match.
     const matchedRes = await boundTools.invoke(
       matchPendingCallbackToolName,
       { venueName: "Taller Ciclos Norte", topic: "bicicleta frenos" },
@@ -707,8 +707,8 @@ describe("Callback recovery through the control runtime", () => {
       kind: "untrusted",
       source: "callback_match",
       data: {
-        matched: true,
-        matchStatus: "corroborated",
+        matched: false,
+        matchStatus: "insufficient_corroboration",
       },
     });
     const toolPayloadJson = JSON.stringify(matchedRes);

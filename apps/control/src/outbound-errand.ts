@@ -1474,10 +1474,32 @@ function evaluateCallbackCorroboration(
     const c = normalizeStoredCode(errand.acceptedTerms.partNumber);
     if (c.length >= 3) storedCodes.add(c);
   }
-  for (const code of extractExplicitCodeTokens(
-    `${errand.goal} ${errand.brief?.orderOrDetails ?? ""}`,
-  )) {
+  for (const code of extractExplicitCodeTokens(errand.goal)) {
     storedCodes.add(code);
+  }
+
+  // A different job identifier vetoes even a strong topic match. A newly
+  // issued confirmation code is distinct from the existing job ticket.
+  const tickets = (text: string) =>
+    Array.from(
+      text.matchAll(
+        /\b(?:ticket|expediente|job|parte|orden de reparación)\s*(?:number|no\.?|número|id)?\s*[:#-]?\s*((?=[a-z0-9-]*\d)[a-z0-9-]+)\b/giu,
+      ),
+      (m) => normalizeStoredCode(m[1]!),
+    );
+  const jobs = tickets(errand.goal);
+  const reported = tickets(clues.transcriptText ?? "");
+  if (
+    storedCodes.size &&
+    reported.some((code) => !(jobs.length ? jobs.includes(code) : storedCodes.has(code)))
+  ) {
+    return {
+      corroborated: false,
+      hasExactRef: false,
+      venueMatched: false,
+      partialVenueOverlap: false,
+      topicOverlap: 0,
+    };
   }
 
   // 1. Exact stored reference / part / digit-bearing ticket code match ONLY.
@@ -1528,9 +1550,7 @@ function evaluateCallbackCorroboration(
   const partialVenueOverlap = venueOverlap >= 1;
 
   // 3. Matter / topic corroboration (venue name text stripped so repeating the shop name alone gives 0).
-  const errandMatterStems = extractMatterStems(
-    `${errand.goal} ${errand.brief?.orderOrDetails ?? ""}`,
-  );
+  const errandMatterStems = extractMatterStems(errand.goal);
   const topicClueText = [
     clues.topic ? stripVenueNameFromText(clues.topic, errand.venueName) : undefined,
     clues.transcriptText
@@ -1854,6 +1874,7 @@ type InboundCallbackSessionState = {
   candidateErrandIds: string[];
   /** Model-supplied hint only. Never authorizes an effect. */
   suggestedErrandId?: string;
+  attemptedMatch?: boolean;
   startedAt: string;
 };
 
@@ -2051,6 +2072,7 @@ export class OutboundErrandOrchestrator {
         }
         const inbound = this.#inboundCallbacksBySessionId.get(phoneSessionId);
         let errandId: string | undefined;
+        let calendarStillAuthorized: (() => boolean) | undefined;
         if (boundCallback && boundCallback !== inbound) {
           return { kind: "denied", reason: "Callback session is no longer active." };
         }
@@ -2077,7 +2099,15 @@ export class OutboundErrandOrchestrator {
           );
           const matches = callerMatches(candidates.allOpenCallbackErrands, turns.join(" "));
           // Never let a failed callback check fall through to an untracked create.
-          if (inbound.suggestedErrandId || matches.length) {
+          const attempted = inbound.attemptedMatch;
+          const suggestion = inbound.suggestedErrandId;
+          calendarStillAuthorized = () =>
+            inbound === this.#inboundCallbacksBySessionId.get(phoneSessionId) &&
+            attempted === inbound.attemptedMatch &&
+            suggestion === inbound.suggestedErrandId &&
+            (!live || (live.isCurrent() && pending === live.pendingTurns())) &&
+            (!errandId || this.#store.getErrand(errandId)?.state === "awaiting_venue_callback");
+          if (attempted || matches.length) {
             const verified = matches.length === 1 ? matches[0]?.errand : undefined;
             if (
               !verified ||
@@ -2096,7 +2126,7 @@ export class OutboundErrandOrchestrator {
           errandId = this.#resolveErrandIdForPhoneSession(phoneSessionId);
         }
         if (!errandId) {
-          return binding.invoke(name, args, call);
+          return binding.invoke(name, args, { ...call, calendarStillAuthorized });
         }
 
         const existingErrand = this.#store.getErrand(errandId);
@@ -2138,6 +2168,7 @@ export class OutboundErrandOrchestrator {
           const result = await binding.invoke(name, args, {
             ...call,
             calendarEventId: hashPayload(effectKey),
+            calendarStillAuthorized,
           });
           const createdEventId =
             result &&
@@ -2252,6 +2283,8 @@ export class OutboundErrandOrchestrator {
         const current = () => !signal?.aborted && input.isCurrent() === true;
         if (!current()) return stale;
         if (name !== matchPendingCallbackToolName) return invalid;
+        state.attemptedMatch = true;
+        state.suggestedErrandId = undefined;
         const parsed = matchPendingCallbackArgsSchema.safeParse(rawArgs);
         if (!parsed.success) return invalid;
         const pending = input.pendingTurns?.();
@@ -2284,9 +2317,11 @@ export class OutboundErrandOrchestrator {
           } as const;
         }
 
+        const events = this.#options.readSessionEvents?.(input.sessionId) ?? [];
+        const transcriptText = callerTurns(events).join(" ");
         const evaluated = pool.map((errand) => ({
           errand,
-          evaluation: evaluateCallbackCorroboration(errand, parsed.data),
+          evaluation: evaluateCallbackCorroboration(errand, { transcriptText }),
         }));
         const corroborated = corroboratedCallbacks(evaluated);
 
@@ -2324,10 +2359,9 @@ export class OutboundErrandOrchestrator {
 
         const matched = corroborated[0]!.errand;
         state.suggestedErrandId = matched.errandId;
-        const events = this.#options.readSessionEvents?.(input.sessionId) ?? [];
-        const spoken = callerMatches(pool, callerTurns(events).join(" "));
+
         let cue = "Ask the caller for their update without volunteering any private details.";
-        if (spoken.length === 1 && spoken[0]!.errand.errandId === matched.errandId) {
+        {
           const { extraction } = callbackAnswers(matched, events, input.sessionId, nowIso);
           const missing = extraction.missingAnswers;
           if (missing.length)

@@ -897,7 +897,7 @@ class NowFollowupWriter {
           description:
             "Append a single follow-up bullet to Bex's `00 System/Now.md` note under `Needs review`, `Assistant Tasks`, or `Waiting`. " +
             "Append-only: never modifies or deletes existing notes. Accidental sensitive tokens are scrubbed automatically before writing.",
-          inputSchema,
+          inputSchema: inputSchema.omit({ trackingId: true }),
           validateRawArguments: true as const,
         },
       ],
@@ -905,26 +905,20 @@ class NowFollowupWriter {
         const current = () => !signal?.aborted && isCurrent() === true;
         if (!current()) return stale;
         if (name !== appendNowFollowupToolName) return invalid;
-        const parsed = inputSchema.safeParse(args);
+        const parsed = inputSchema.omit({ trackingId: true }).safeParse(args);
         if (!parsed.success) return invalid;
 
         if (sanitizeInlineFragment(parsed.data.entry, this.options).length === 0) {
           return invalid;
         }
         const formattedBullet = formatNowFollowupBullet(parsed.data, this.options);
+        if (/\[id:/iu.test(formattedBullet)) return invalid;
         const bullet = this.options.asyncScrubber
           ? await applyAsyncScrubber(formattedBullet, this.options.asyncScrubber)
           : formattedBullet;
         if (!current()) return stale;
         const result = await this.#transform((existingText) => {
-          const nextText = parsed.data.trackingId
-            ? upsertTrackedBulletUnderSection(
-                existingText,
-                parsed.data.section,
-                bullet,
-                parsed.data.trackingId,
-              )
-            : insertBulletUnderSection(existingText, parsed.data.section, bullet);
+          const nextText = insertBulletUnderSection(existingText, parsed.data.section, bullet);
           return { changed: nextText !== existingText, nextText, meta: undefined };
         }, current);
         if (!current()) return stale;

@@ -863,8 +863,9 @@ export function paCalendarCreateEvent(
             validateRawArguments: true as const,
           },
         ],
-        async invoke(name, args, { signal, calendarEventId }) {
-          const current = () => !signal?.aborted && isAuthorized() === true;
+        async invoke(name, args, { signal, calendarEventId, calendarStillAuthorized }) {
+          const current = () =>
+            !signal?.aborted && isAuthorized() === true && (calendarStillAuthorized?.() ?? true);
           if (!current()) return createStale;
           if (calendarEventId !== undefined && !/^[a-f0-9]{32}$/.test(calendarEventId))
             return createInvalid;
@@ -970,6 +971,12 @@ export function paCalendarCreateEvent(
                 .extend({
                   id: z.literal(calendarEventId),
                   status: z.enum(["confirmed", "tentative"]),
+                  start: z.object({
+                    dateTime: z.string().refine((value) => Date.parse(value) === Date.parse(start)),
+                  }),
+                  end: z.object({
+                    dateTime: z.string().refine((value) => Date.parse(value) === Date.parse(end)),
+                  }),
                 })
                 .parse(raw);
             }

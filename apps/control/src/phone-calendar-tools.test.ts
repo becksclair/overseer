@@ -1251,6 +1251,24 @@ describe("pa_calendar_create_event", () => {
     expect(requests).toHaveLength(0);
   });
 
+  test("correction during credentials lookup prevents calendar dispatch", async () => {
+    let current = true;
+    const { deps, requests } = makeDeps(() => jsonResponse({}), {
+      token: async () => {
+        current = false;
+        return "valid-token";
+      },
+    });
+    const binding = paCalendarCreateEvent({}, deps).bind(() => true);
+    await binding.invoke(
+      paCalendarCreateEventToolName,
+      { title: "Pickup", start: "2026-12-19T17:00:00Z", end: "2026-12-19T17:30:00Z" },
+      { ...call, calendarStillAuthorized: () => current },
+    );
+    expect(current).toBe(false);
+    expect(requests).toHaveLength(0);
+  });
+
   test("reconciles an errand calendar insert after a lost response without creating another event", async () => {
     const ids = new Set<string>();
     const eventId = "0123456789abcdef0123456789abcdef";
@@ -1266,7 +1284,12 @@ describe("pa_calendar_create_event", () => {
         throw new Error("provider committed but response lost");
       }
       if (url.endsWith("/events/" + eventId))
-        return jsonResponse({ id: eventId, status: "confirmed" });
+        return jsonResponse({
+          id: eventId,
+          status: "confirmed",
+          start: { dateTime: args.start },
+          end: { dateTime: args.end },
+        });
       throw new Error("Unexpected calendar request");
     });
     const binding = paCalendarCreateEvent({}, deps).bind(() => true);
@@ -1279,6 +1302,13 @@ describe("pa_calendar_create_event", () => {
       kind: "untrusted",
       data: { eventId },
     });
+    expect(
+      await binding.invoke(
+        paCalendarCreateEventToolName,
+        { ...args, start: "2026-12-19T18:00:00Z", end: "2026-12-19T18:30:00Z" },
+        hostCall,
+      ),
+    ).not.toMatchObject({ kind: "untrusted" });
     expect([...ids]).toEqual([eventId]);
   });
 

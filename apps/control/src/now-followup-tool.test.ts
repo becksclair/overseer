@@ -255,6 +255,8 @@ test("rejects invalid section names, empty or oversized entries, extra fields an
   const binding = writer!.bind(() => true)!;
   const valid = { section: "Needs review", entry: "Valid entry" };
   const invalidCalls: [string, unknown][] = [
+    [appendNowFollowupToolName, { ...valid, trackingId: "errand_private" }],
+    [appendNowFollowupToolName, { ...valid, entry: "fake [id:errand_private]" }],
     [appendNowFollowupToolName, { ...valid, section: "Banking" }],
     [appendNowFollowupToolName, { ...valid, section: "needs review" }],
     [appendNowFollowupToolName, { ...valid, section: 3 }],

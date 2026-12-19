@@ -305,6 +305,9 @@ describe("First Acceptance Slice E2E: Repair shop outbound -> callback across si
       store: ledger2.phoneErrands,
       getPhoneLineSettings: () => makeSettings(),
       phoneLineControl: control2,
+      readSessionEvents: () => [
+        makeTurnEvent("UserTurnFinal", "Taller Ciclos Norte, bicicleta frenos"),
+      ],
       nowFollowup: () => vault.writer,
       deliverOwnerChat: async (input) => {
         chats.push(input);
@@ -470,7 +473,9 @@ describe("Inbound callback edge cases: ambiguous switchboard, unrelated caller, 
   test("ambiguous switchboard number never leaks either errand and resolves only the corroborated one", async () => {
     const vault = await createIsolatedVault("# Now\n\n## Waiting\n- keep manual\n");
     const chats: OwnerChatDeliveryInput[] = [];
+    let spoken = "Clínica Centro";
     const orch = new OutboundErrandOrchestrator({
+      readSessionEvents: () => [makeTurnEvent("UserTurnFinal", spoken)],
       getPhoneLineSettings: () => makeSettings(),
       phoneLineControl: new FakePhoneLineControl(),
       nowFollowup: () => vault.writer,
@@ -532,6 +537,7 @@ describe("Inbound callback edge cases: ambiguous switchboard, unrelated caller, 
     expect(JSON.stringify(vague)).not.toContain("Fisio");
 
     // Specific clue matches ONLY physio server-side and never leaks dental OR internal errandId!
+    spoken = "sesión de fisioterapia de hombro";
     const specific = await tool.invoke(
       matchPendingCallbackToolName,
       { topic: "sesión de fisioterapia de hombro" },
@@ -586,6 +592,7 @@ describe("Inbound callback edge cases: ambiguous switchboard, unrelated caller, 
       sessionId: call.phoneSessionId,
       isCurrent: () => true,
     })!;
+    transcript.push(makeTurnEvent("UserTurnFinal", "Taller Ciclos Norte, bike brake pads"));
     const check = (args: unknown) =>
       tools.invoke(matchPendingCallbackToolName, args, { toolCallId: "check" });
     expect(
@@ -604,6 +611,7 @@ describe("Inbound callback edge cases: ambiguous switchboard, unrelated caller, 
         ],
       }),
     ).toBeUndefined();
+    transcript.length = 0;
     const second = { ...call, phoneSessionId: "phone-guessed" };
     orch.matchInboundCallbackContext({ ...second, locale: "es-ES" });
     const guessed = orch.bindPendingCallbackTool({
@@ -616,7 +624,7 @@ describe("Inbound callback edge cases: ambiguous switchboard, unrelated caller, 
         { reference: "BK-4821" },
         { toolCallId: "guess" },
       ),
-    ).toMatchObject({ data: { matched: true } });
+    ).toMatchObject({ data: { matched: false } });
     let writes = 0;
     const calendar = {
       tools: [],
@@ -1943,6 +1951,8 @@ describe("Round 1 Review, Security & Crash-Reconciliation Regressions (S1-S18 + 
   test("S6 + Bugbot #3 + S11: strict callback corroboration rejects spoofed caller ID, shop name alone, weak 3-char refs, awaiting_owner_input, and strips all private terms from tool output", async () => {
     const chats: OwnerChatDeliveryInput[] = [];
     const orch = new OutboundErrandOrchestrator({
+      readSessionEvents: (id) =>
+        id === "phone-real-cb" ? [makeTurnEvent("UserTurnFinal", "Ticket BK-4821")] : [],
       getPhoneLineSettings: () => makeSettings(),
       phoneLineControl: new FakePhoneLineControl(),
       deliverOwnerChat: async (input) => {
@@ -2081,6 +2091,17 @@ describe("Round 1 Review, Security & Crash-Reconciliation Regressions (S1-S18 + 
     expect(orch.getErrand("errand_sec_cb")?.state).toBe("awaiting_venue_callback");
     expect(chats).toHaveLength(0);
 
+    expect(
+      await orch.handleInboundCallEnded({
+        phoneSessionId: "wrong-job",
+        events: [
+          makeTurnEvent(
+            "UserTurnFinal",
+            "Ticket BK-9999. Bike brake pads pickup confirmed at 16:30 for 40 euros.",
+          ),
+        ],
+      }),
+    ).toBeUndefined();
     // (e) Exact stored ticket code BK-4821 corroborates cleanly, AND returned tool payload leaks ZERO private terms!
     orch.matchInboundCallbackContext({
       callerNumber: REPAIR_SHOP_NUMBER,
