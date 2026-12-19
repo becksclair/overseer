@@ -1568,6 +1568,15 @@ async function startDaemon(
               openAiRealtime.closeCall(sessionId);
             },
             sendDtmf({ sessionId, digits, pauseMs }) {
+              if (phoneToolsFixture?.failKeypad) {
+                phoneToolsTelemetry.record({
+                  kind: "tool_call",
+                  sessionId,
+                  toolName: "send_dtmf",
+                  outcome: "failed",
+                });
+                throw new Error("Synthetic keypad command failed");
+              }
               phoneToolsTelemetry.record({
                 kind: "dtmf_sent",
                 sessionId,

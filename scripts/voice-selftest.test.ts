@@ -978,8 +978,10 @@ test("loadPhoneToolsFixture loads a validated fixture file and rejects relative 
     );
 
     const minimal = join(dir, "minimal.json");
-    await writeFile(minimal, JSON.stringify({ lookup: {} }), "utf8");
+    expect(fixture.failKeypad).toBeUndefined();
+    await writeFile(minimal, JSON.stringify({ lookup: {}, failKeypad: true }), "utf8");
     const parsed = await loadPhoneToolsFixture(minimal);
+    expect(parsed.failKeypad).toBe(true);
     expect(parsed.lookup?.emailMessages).toEqual([]);
     expect(parsed.lookup?.whatsappMessages).toEqual([]);
     expect(parsed.lookup?.hindsightFacts).toEqual([]);
