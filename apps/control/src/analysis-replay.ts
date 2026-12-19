@@ -168,6 +168,12 @@ export function createAnalysisReplay(
     } else {
       if (!source.settings || !deps.classify)
         return unavailable("Classifier or safe idle-turn settings unavailable; no estimate made.");
+      // A quote can omit the prefix that identifies a credential.
+      if (
+        deps.callerQuestion !== undefined &&
+        !deps.ledger.acceptsReplayWording(deps.callerQuestion)
+      )
+        return unavailable("Use alternative wording without protected data.");
       const text =
         deps.callerQuestion === undefined
           ? action.wording

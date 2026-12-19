@@ -374,7 +374,7 @@ export class AnalysisCompanionStateManager {
         return {
           ok: false,
           code: "TURN_NOT_FOUND",
-          reason: `Turn "${input.turnId}" is not available in this session.`,
+          reason: "That turn is not available in this session.",
         };
       }
     }

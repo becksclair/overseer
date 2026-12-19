@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  analysisSelectResultControlMessageSchema,
   emptyAnalysisCompanionLiveSnapshot,
   type AnalysisContextAtTurnRecord,
   type AnalysisTurnRecord,
@@ -273,10 +274,19 @@ describe("AnalysisCompanionStateManager", () => {
     const missingTurn = await manager.selectFromClient("sess-1", {
       connectionEpoch: 2,
       analysisEpoch: 3,
-      turnId: "turn-999",
+      turnId: `turn:${"x".repeat(512)}:999`,
       isOwner: true,
     });
     expect(missingTurn).toMatchObject({ ok: false, code: "TURN_NOT_FOUND" });
+    if (!missingTurn.ok)
+      expect(
+        analysisSelectResultControlMessageSchema.safeParse({
+          type: "analysis-mode.select.result",
+          requestId: "expired-pin",
+          ok: false,
+          reason: missingTurn.reason,
+        }).success,
+      ).toBe(true);
 
     const userSelected = await manager.selectFromClient("sess-1", {
       connectionEpoch: 2,

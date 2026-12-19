@@ -99,6 +99,14 @@ test("speech can only replay a contiguous quote from the current question, never
   expect(
     await speech("").invoke("replay_decision", { ...args, wording: replay.wording }, call),
   ).toMatchObject({ ok: false });
+  const wording = "SyntheticCanary98765";
+  for (const prefix of ["Bearer ", "password=", "sk-"]) {
+    const question = "Compare this: " + prefix + wording;
+    expect(ledger.acceptsReplayWording(question)).toBe(false);
+    expect(
+      await speech(question).invoke("replay_decision", { ...args, wording }, call),
+    ).toMatchObject({ ok: false });
+  }
   expect(sent).toEqual([]);
   expect(
     await binding.invoke(
