@@ -708,6 +708,68 @@ describe("external phone runtime integration", () => {
       }
     });
 
+    test("owner pointer tools require live scope at admission and delivery, including after a phone handoff", async () => {
+      let allowed = true;
+      let phone = false;
+      const fixture = await createServiceFixture({
+        canPeekContext: () => allowed,
+        isPhoneCallSession: () => phone,
+      });
+      const { ledger, sessionId, scope, service } = fixture;
+      try {
+        const pointer = ledger.contextPointers.upsertPointer({
+          kind: "episode",
+          parentSessionId: sessionId,
+          refId: "ep_test",
+          providerSessionId: "provider_1",
+          title: "Release handoff",
+          summary: "Canary violet.",
+          state: "completed",
+        });
+        const bind = () =>
+          service.bindOperatorTools(
+            scope,
+            "user",
+            Promise.resolve(true),
+            () => true,
+            undefined,
+            undefined,
+            false,
+            false,
+            undefined,
+            { skipDeferredWrap: true },
+          )!;
+        const binding = bind();
+        expect(toolNames(binding)).toContain("search_pointers");
+        expect(toolNames(binding)).toContain("peek_context");
+        const peek = () =>
+          binding.invoke(
+            "peek_context",
+            { pointerId: pointer.pointerId },
+            { toolCallId: crypto.randomUUID() },
+          );
+        expect(await peek()).toMatchObject({ kind: "ok", summary: "Canary violet." });
+        const search = await binding.invoke(
+          "search_pointers",
+          { query: "violet" },
+          { toolCallId: "search" },
+        );
+        expect(JSON.stringify(search)).toContain(pointer.pointerId);
+        allowed = false;
+        expect(await peek()).toMatchObject({ kind: "denied" });
+        expect(toolNames(bind())).not.toContain("peek_context");
+        allowed = true;
+        const pending = peek();
+        await Promise.resolve();
+        phone = true;
+        expect(await pending).toMatchObject({ kind: "denied" });
+        expect(await peek()).toMatchObject({ kind: "denied" });
+        expect(toolNames(bind())).not.toContain("search_pointers");
+      } finally {
+        await fixture.close();
+      }
+    });
+
     test("owner start downgrades dynamically and preserves withToolDiagnostics tools getter", async () => {
       const detach = addDiagnosticSink({ record() {}, protect() {} });
       let portableInvocations = 0;

@@ -257,6 +257,10 @@ import {
   SESSION_PLAN_UPDATE_TOOL_NAME,
   SessionPlanStore,
 } from "./session-plan-store.ts";
+import {
+  createContextPointerToolBinding,
+  createSqliteContextPointerResolvers,
+} from "./context-pointer-peek.ts";
 import { handleSessionPlanRoute, matchSessionPlanRoute } from "./session-plan-routes.ts";
 import {
   parseOptionalCallerNumber,
@@ -638,6 +642,7 @@ export type ControlServiceOptions = {
   excludeSessionFromHindsight?: (sessionId: string, threadGeneration: number) => boolean;
   /** Revision-checked shared plan checklist; defaults to a store on the ledger database. */
   sessionPlans?: SessionPlanStore;
+  canPeekContext?: (sessionId: string) => boolean;
   /**
    * The enabled learning library's saved procedures, for the local desktop owner's typed tasks.
    * Without it no procedure is offered, and no task is recorded as evidence to learn from.
@@ -6111,6 +6116,23 @@ export function createControlService(options: ControlServiceOptions = {}) {
               authorizePluginCall,
             })
           : undefined;
+      const pointerAccess = () =>
+        isOwnerCurrent() &&
+        !options.isPhoneCallSession?.(sessionId) &&
+        options.canPeekContext?.(sessionId) === true;
+      const pointers =
+        !lookup &&
+        !ephemeralReplay &&
+        !effectivePhoneTrust &&
+        (trigger === "user" || allowVoicePlugins) &&
+        pointerAccess()
+          ? createContextPointerToolBinding({
+              store: ledger.contextPointers,
+              currentSessionId: sessionId,
+              trustTier: "owner",
+              resolvers: createSqliteContextPointerResolvers({ database: ledger.database }),
+            })
+          : undefined;
       const sessionPlanBinding =
         !lookup && (trigger === "user" || ephemeralReplay)
           ? createSessionPlanToolBinding({
@@ -6169,6 +6191,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...(voiceCallBinding?.tools ?? []),
           ...(nodeReplBinding?.tools ?? []),
           ...(sessionPlanBinding?.tools ?? []),
+          ...(pointers?.tools ?? []),
           ...(portable?.tools ?? []),
         ],
         async invoke(name, args, call) {
@@ -6344,6 +6367,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
               return result;
             }
             if (!isCurrent()) return denied;
+            if (isUntrustedToolResult(result)) turnTainted = true;
+            return result;
+          }
+          if (pointers?.tools.some((tool) => tool.name === name)) {
+            if (!pointerAccess()) return denied;
+            const result = await pointers.invoke(name, args, call);
+            if (call.signal?.aborted || !pointerAccess()) return denied;
             if (isUntrustedToolResult(result)) turnTainted = true;
             return result;
           }

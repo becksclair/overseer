@@ -723,6 +723,13 @@ describe("GPT-Live owner context integration", () => {
         body: JSON.stringify({ sessionId: "sess-clean", connectionEpoch: s1.epoch }),
       });
 
+      const indexed = ledger.contextPointers.listPointers("sess-clean");
+      expect(indexed).toHaveLength(1);
+      expect(indexed[0]).toMatchObject({ kind: "episode", state: "completed", forkable: false });
+      expect(indexed[0]!.summary).toContain("pre-swap retry shim");
+      expect(JSON.stringify(indexed)).not.toContain("private banking screen details");
+      expect(JSON.stringify(indexed)).not.toContain("Inspect sensitive desktop window");
+
       // Second call on the same session without Reset has prior dialogue -> no allowCleanStartupCapture.
       await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
         method: "POST",
@@ -737,6 +744,29 @@ describe("GPT-Live owner context integration", () => {
       expect(createdCalls[3]!.instructions).toContain("pre-swap retry shim");
       expect(createdCalls[3]!.instructions).not.toContain("private banking screen details");
       expect(createdCalls[3]!.instructions).not.toContain("Inspect sensitive desktop window");
+      const peek = {
+        voiceSessionId: "sess-clean",
+        providerSessionId: "live_edge_4",
+        providerCallId: "prep-index",
+        name: "prepare_context" as const,
+        instruction: `Recall the retry shim from ${indexed[0]!.pointerId}`,
+      };
+      runtime.handleOpenAiMemoryRecall({ ...peek, conversation: peek.instruction });
+      expect(backgrounds.at(-1)?.brief).toContain(indexed[0]!.pointerId);
+      await runtime.handleOpenAiFunctionCall(peek);
+      await runtime.handleOpenAiFunctionCall({ ...peek, providerCallId: "prep-index-again" });
+      const references = backgrounds.filter((b) => b.brief.includes(indexed[0]!.pointerId));
+      expect(references).toHaveLength(1);
+      expect(references[0]!.brief).toContain("pre-swap retry shim");
+      expect(references[0]!.providerSessionId).toBe("live_edge_4");
+      const beforeCompaction = backgrounds.length;
+      runtime.handleOpenAiContextCompacted({ ...peek, providerSessionId: "live_edge_1" });
+      expect(backgrounds).toHaveLength(beforeCompaction);
+      runtime.handleOpenAiContextCompacted(peek);
+      expect(backgrounds).toHaveLength(beforeCompaction + 1);
+      expect(backgrounds.at(-1)?.brief).toContain(indexed[0]!.pointerId);
+      runtime.handleOpenAiMemoryRecall({ ...peek, conversation: peek.instruction });
+      expect(backgrounds).toHaveLength(beforeCompaction + 2);
       s1.close();
 
       // 2. Session excluded from Hindsight (e.g. 1Password secret turn) must NOT persist an episode.
@@ -780,6 +810,7 @@ describe("GPT-Live owner context integration", () => {
         .query("SELECT * FROM call_episode_summaries WHERE voice_session_id = ?")
         .all("sess-secret");
       expect(secretRows).toEqual([]);
+      expect(ledger.contextPointers.listPointers("sess-secret")).toEqual([]);
 
       // 3. Unrecovered media-recovery disconnect followed by permanent hangup MUST still persist episode.
       const sDrop = await openSocket(runtime.port!, {
@@ -822,6 +853,7 @@ describe("GPT-Live owner context integration", () => {
         }),
       });
       // Still recovering -> no episode saved yet.
+      expect(ledger.contextPointers.listPointers("sess-drop")).toEqual([]);
       expect(
         ledger.database
           .query("SELECT * FROM call_episode_summaries WHERE voice_session_id = ?")
@@ -841,6 +873,7 @@ describe("GPT-Live owner context integration", () => {
         .all("sess-drop");
       expect(dropRows).toHaveLength(1);
       expect(dropRows[0]!.summary).toContain("tunnel disconnect logs");
+      expect(ledger.contextPointers.listPointers("sess-drop")).toHaveLength(1);
     } finally {
       await runtime.close();
       ledger.close();

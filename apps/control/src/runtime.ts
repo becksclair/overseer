@@ -45,10 +45,13 @@ import {
   buildDeterministicCallEpisode,
   CallEpisodeStore,
   refineCallEpisodeWithBrain,
+  type CallEpisodeSummary,
   type CallEpisodeTaskInput,
   type CallEpisodeTurnInput,
   type EpisodeRefinerBrain,
 } from "./call-episodes.ts";
+import { fastPeekPointers } from "./context-pointer-peek.ts";
+import { renderLivePointerIndex } from "./context-pointers.ts";
 import {
   formatHindsightMemories,
   LiveContextBriefingBuilder,
@@ -1549,6 +1552,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     state: "ready" | "closed";
     startedAtIso?: string;
     briefedFingerprints?: Set<string>;
+    deliveredPeeks?: Set<string>;
     ownerBriefingBlock?: string;
     ownerBriefingCovers?: readonly OwnerBriefingArea[];
     privateStartup?: boolean;
@@ -1784,6 +1788,29 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       : {}),
   });
 
+  const saveIndexedEpisode = (episode: CallEpisodeSummary, privateStartup: boolean) => {
+    callEpisodes.save(episode);
+    // An indexing failure must not discard the episode or block hangup. Fork eligibility
+    // needs separate provider storage/finalization evidence, not just a provider ID.
+    try {
+      ledger.contextPointers.upsertPointer({
+        parentSessionId: episode.voiceSessionId,
+        kind: "episode",
+        refId: episode.episodeId,
+        providerSessionId: episode.providerSessionId,
+        title: episode.topics.join(", ") || episode.endedAt,
+        summary: episode.summary,
+        topics: episode.topics,
+        openLoops: episode.openLoops,
+        state: "completed",
+        trust: privateStartup ? "untrusted_external" : "owner_memory",
+        createdAt: episode.startedAt,
+        completedAt: episode.endedAt,
+      });
+    } catch (error) {
+      options.onError?.(error);
+    }
+  };
   const recordClosedCallEpisode = (
     sessionId: string,
     connection: OpenAiConnection,
@@ -1869,8 +1896,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     });
     if (!baseline) return;
     try {
-      callEpisodes.save(baseline, endedAt);
-    } catch {
+      saveIndexedEpisode(baseline, Boolean(connection.privateStartup));
+    } catch (error) {
+      options.onError?.(error);
       return;
     }
     const refiner = options.episodeRefiner;
@@ -1888,10 +1916,18 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     })
       .then((refined) => {
         if (!refined || closing) return;
-        // Confirm session was not deleted before persisting the refined summary.
-        if (!ledger.database.query("SELECT 1 FROM sessions WHERE session_id = ?").get(sessionId))
+        // Never recreate a deleted episode, even if a session ID was reused during refinement.
+        if (
+          !ledger.database
+            .query(
+              "SELECT 1 FROM call_episode_summaries WHERE voice_session_id = ? AND episode_id = ?",
+            )
+            .get(sessionId, baseline.episodeId)
+        )
           return;
-        callEpisodes.save(refined);
+        if (gen && options.isSessionExcludedFromHindsight?.(sessionId, gen.threadGeneration))
+          return;
+        saveIndexedEpisode(refined, Boolean(connection.privateStartup));
       })
       .catch(() => undefined);
     pendingEpisodeRefines.add(job);
@@ -2314,6 +2350,20 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       };
     }
     return undefined;
+  };
+  const canPeekContext = (sessionId: string) => {
+    if (
+      options.liveContextEnabled === false ||
+      phoneTrustSessions.has(sessionId) ||
+      isPhoneCallSessionId(sessionId) ||
+      sessionTrustTier(sessionId) !== "owner"
+    )
+      return false;
+    const generation = ledger.operatorGeneration(sessionId);
+    return Boolean(
+      generation &&
+      !options.isSessionExcludedFromHindsight?.(sessionId, generation.threadGeneration),
+    );
   };
   const weatherByLocality = new Map<string, WeatherBrief>();
   const recentWeather = (fix: CallLocality) => {
@@ -5278,6 +5328,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           }
           return outboundErrands.handleOwnerEscalation(escalation);
         }),
+      canPeekContext,
       isPhoneCallSession: (sessionId) => isPhoneCallSessionId(sessionId),
       sessionTrustTier: (sessionId) => sessionTrustTier(sessionId),
       isPhoneCallActive: (sessionId) => {
@@ -8628,6 +8679,75 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     });
   };
 
+  const pointerConnection = ({ voiceSessionId, providerSessionId }: CallIdentity) => {
+    const connection = currentVoice(voiceSessionId);
+    if (
+      !connection ||
+      connection.providerSessionId !== providerSessionId ||
+      connection.ownerEventId !== latestSessionOwnerEventId(ledger.database, voiceSessionId) ||
+      options.openAiRealtime?.isAnalysisMode?.(voiceSessionId) ||
+      analysisCoordinator?.isActive(voiceSessionId) ||
+      !canPeekContext(voiceSessionId)
+    )
+      return;
+    return connection;
+  };
+  const handleOpenAiContextCompacted = (call: CallIdentity) => {
+    if (
+      closing ||
+      !options.openAiRealtime?.addBackground ||
+      options.backgroundChecksEnabled === false
+    )
+      return;
+    try {
+      const connection = pointerConnection(call);
+      if (!connection) return;
+      connection.deliveredPeeks?.clear();
+      const recent = ledger.contextPointers.listPointers(call.voiceSessionId, {
+        kinds: ["episode", "live_fork"],
+      });
+      const index = renderLivePointerIndex(recent, { locale: sessionLocale(call.voiceSessionId) });
+      if (index.text)
+        options.openAiRealtime.addBackground({
+          voiceSessionId: call.voiceSessionId,
+          providerSessionId: call.providerSessionId,
+          brief: index.text,
+          trust: index.hasUntrusted ? "untrusted" : "owner_memory",
+        });
+    } catch (error) {
+      options.onError?.(error);
+    }
+  };
+
+  // Both spoken-only recall and prepare_context can fire for the same utterance.
+  // Keep immediate SQLite references independent from the slower memory and Brain lanes.
+  const peekOwnerContext = (call: CallIdentity, utterance: string) => {
+    if (!options.openAiRealtime?.addBackground) return;
+    try {
+      const connection = pointerConnection(call);
+      if (!connection) return;
+      const peek = fastPeekPointers({
+        store: ledger.contextPointers,
+        parentSessionId: call.voiceSessionId,
+        utterance,
+      });
+      if (!peek.thinkingAppendText) return;
+      const key = JSON.stringify(
+        peek.hits.map(({ pointer }) => [pointer.pointerId, pointer.updatedAt]),
+      );
+      if (connection.deliveredPeeks?.has(key)) return;
+      options.openAiRealtime.addBackground({
+        voiceSessionId: call.voiceSessionId,
+        providerSessionId: call.providerSessionId,
+        brief: peek.thinkingAppendText,
+        trust: peek.preserveCapture ? "owner_memory" : "untrusted",
+      });
+      (connection.deliveredPeeks ??= new Set()).add(key);
+    } catch (error) {
+      options.onError?.(error);
+    }
+  };
+
   const handleOpenAiMemoryRecall = (input: {
     voiceSessionId: string;
     providerSessionId: string;
@@ -8654,6 +8774,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     };
     const current = quietCallCurrent(call, lane);
     if (!current()) return;
+    peekOwnerContext(call, conversation);
     void recallMidCallMemory(call, conversation, lane, current).catch((error: unknown) =>
       options.onError?.(error),
     );
@@ -8667,6 +8788,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const lane = quietLaneFor(call.voiceSessionId);
     const initialCurrent = quietCallCurrent(call, lane);
     if (!initialCurrent()) return;
+    peekOwnerContext(call, initialConversation);
     const hasMemoryRecall =
       options.liveContextEnabled !== false &&
       Boolean(
@@ -10317,6 +10439,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     },
     handleOpenAiFunctionCall,
     handleOpenAiMemoryRecall,
+    handleOpenAiContextCompacted,
     /**
      * Direct live/bridge phone-call control invocation. The OpenAI Live model has no native tool
      * channel in this gateway, so Wave 3's bridge (and the voice self-test harness) can call this

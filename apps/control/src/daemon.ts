@@ -929,6 +929,7 @@ async function startDaemon(
         Awaited<ReturnType<typeof createOperatorRuntime>>,
         | "handleOpenAiFunctionCall"
         | "handleOpenAiMemoryRecall"
+        | "handleOpenAiContextCompacted"
         | "handleOpenAiSidebandReconnected"
         | "handleVisualQuestion"
         | "desktopMode"
@@ -1131,7 +1132,8 @@ async function startDaemon(
         }
       }
     },
-    onContextCompacted({ voiceSessionId: session, before, after }) {
+    onContextCompacted({ voiceSessionId: session, providerSessionId, before, after }) {
+      voice?.handleOpenAiContextCompacted({ voiceSessionId: session, providerSessionId });
       note("call.compacted", { session, before, after });
       console.log(
         `Live context compacted: ${(before * 100).toFixed(1)}% -> ${(after * 100).toFixed(1)}%; work and recent results restated`,
