@@ -682,6 +682,17 @@ test.each([
   ["bracketed IPv6 blocking expanded URL", "[::1]", "http://[0:0:0:0:0:0:0:1]/secret"],
   ["expanded IPv6 blocking compressed URL", "0:0:0:0:0:0:0:1", "http://[::1]/secret"],
   ["expanded IPv6 blocking expanded URL", "0:0:0:0:0:0:0:1", "http://[0:0:0:0:0:0:0:1]/secret"],
+  [
+    "IPv4 deny entry blocking IPv4-mapped IPv6 dotted URL",
+    "127.0.0.1",
+    "http://[::ffff:127.0.0.1]/secret",
+  ],
+  [
+    "IPv4 deny entry blocking IPv4-mapped IPv6 hex URL",
+    "192.168.0.1",
+    "http://[::ffff:c0a8:1]/secret",
+  ],
+  ["IPv4-mapped IPv6 deny entry blocking IPv4 URL", "::ffff:127.0.0.1", "http://127.0.0.1/secret"],
   ["malformed denied domain fails closed", "not a host!!", "https://docs.example.com/guide"],
   [
     "malformed entry mixed with valid domain fails closed",
