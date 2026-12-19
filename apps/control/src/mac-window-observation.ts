@@ -123,6 +123,9 @@ const LINUX_SYSTEM_CHROME_OWNERS = new Set([
   "kaccess",
 ]);
 
+const MAX_WINDOW_STATE_BYTES = 16 * 1024 * 1024;
+const ALLOWED_LOCAL_BROWSER_SCHEMES = new Set(["file:", "about:", "chrome:", "edge:"]);
+
 const linuxWindowsSchema = z.object({
   type: z.literal("list_windows"),
   windows: z.array(
@@ -137,6 +140,13 @@ const linuxWindowsSchema = z.object({
   ),
 });
 
+const linuxWindowStateSchema = z.object({
+  type: z.literal("get_app_state_for_window"),
+  snapshot: z.object({
+    browser_url: z.string().nullish(),
+  }),
+});
+
 function parsePolicyCsv(raw: string | undefined): string[] {
   if (!raw) return [];
   return raw
@@ -147,6 +157,43 @@ function parsePolicyCsv(raw: string | undefined): string[] {
 
 function matchesBundle(bundleLower: string, set: ReadonlySet<string>): boolean {
   return matchesDesktopBundle(bundleLower, set);
+}
+
+function matchesDeniedDomain(host: string, deniedDomains: readonly string[]): boolean {
+  const lower = host.trim().toLowerCase().replace(/\.+$/, "");
+  if (!lower) return false;
+  return deniedDomains.some((entry) => {
+    const domain = entry
+      .trim()
+      .toLowerCase()
+      .replace(/^\.+|\.+$/g, "");
+    return Boolean(domain) && (lower === domain || lower.endsWith(`.${domain}`));
+  });
+}
+
+function verifyLinuxBrowserUrl(
+  rawUrl: string | null | undefined,
+  deniedDomains: readonly string[],
+): string {
+  const trimmed = rawUrl?.trim();
+  if (!trimmed) throw new Error("Selected window unavailable");
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error("Selected window unavailable");
+  }
+  if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+    const host = parsed.hostname.trim().toLowerCase().replace(/\.+$/, "");
+    if (!host || matchesDeniedDomain(host, deniedDomains)) {
+      throw new Error("Selected window unavailable");
+    }
+    return parsed.href;
+  }
+  if (ALLOWED_LOCAL_BROWSER_SCHEMES.has(parsed.protocol)) {
+    return parsed.href;
+  }
+  throw new Error("Selected window unavailable");
 }
 
 /** Recheck the picker policy at the Linux capture boundary through the local sky-cua service. */
@@ -189,6 +236,7 @@ export function linuxWindowObservation(
     target: WindowLookup,
     signal: AbortSignal,
     isCurrent: () => boolean,
+    canVerifyBrowserUrl: boolean,
   ) {
     const raw = listWindows
       ? await listWindows(socketPath, signal, isCurrent)
@@ -232,12 +280,6 @@ export function linuxWindowObservation(
       ) {
         throw new Error("Selected window unavailable");
       }
-      if (
-        deniedDomains.length > 0 &&
-        candidateLowers.some((candidate) => matchesBundle(candidate, LINUX_BROWSER_BUNDLES))
-      ) {
-        throw new Error("Selected window unavailable");
-      }
       const title = (entry.title ?? "").trim();
       if (deniedTitles.length > 0) {
         const titleLower = title.toLowerCase();
@@ -249,7 +291,33 @@ export function linuxWindowObservation(
         typeof entry.app_id === "string" && entry.app_id.trim() ? entry.app_id.trim() : undefined;
       const nativeAppId =
         rawAppId && normalizeDesktopAppId(rawAppId) !== bundleId ? rawAppId : undefined;
-      return { nativeWindowId: entry.window_id, nativeAppId, title };
+      let browserUrl: string | undefined;
+      if (
+        deniedDomains.length > 0 &&
+        candidateLowers.some((candidate) => matchesBundle(candidate, LINUX_BROWSER_BUNDLES))
+      ) {
+        if (!canVerifyBrowserUrl) {
+          throw new Error("Selected window unavailable");
+        }
+        const rawState = await exchange(
+          socketPath,
+          {
+            type: "get_app_state_for_window",
+            target: {
+              window_id: entry.window_id,
+              pid: target.pid,
+              ...(nativeAppId ? { app_id: nativeAppId } : {}),
+            },
+            capture_screen: "never",
+          },
+          signal,
+          () => !signal.aborted && isCurrent(),
+          MAX_WINDOW_STATE_BYTES,
+        );
+        const state = linuxWindowStateSchema.parse(rawState);
+        browserUrl = verifyLinuxBrowserUrl(state.snapshot.browser_url, deniedDomains);
+      }
+      return { nativeWindowId: entry.window_id, nativeAppId, title, browserUrl };
     }
     throw new Error("Selected window unavailable");
   }
@@ -259,8 +327,15 @@ export function linuxWindowObservation(
     try {
       const health = await query(["health"], signal, 25_000);
       if (health?.ok !== true || health.service_socket !== expectedSocket) throw new Error();
+      const capabilities = new Set(
+        Array.isArray(health.capabilities)
+          ? health.capabilities.filter((cap: unknown): cap is string => typeof cap === "string")
+          : [],
+      );
+      const canVerifyBrowserUrl =
+        capabilities.has("linux.browser_url.v1") && capabilities.has("linux.window_state.v1");
       if (!isCurrent()) throw new Error();
-      const before = await check(expectedSocket, target, signal, isCurrent);
+      const before = await check(expectedSocket, target, signal, isCurrent, canVerifyBrowserUrl);
       if (!isCurrent()) throw new Error();
       png = await capture(
         expectedSocket,
@@ -274,16 +349,21 @@ export function linuxWindowObservation(
       );
       const verify = async () => {
         if (!isCurrent()) return false;
-        const [after, status] = await Promise.all([
-          check(expectedSocket, target, signal, isCurrent),
-          query(["doctor"], signal),
-        ]);
-        return (
-          isCurrent() &&
-          after.nativeWindowId === before.nativeWindowId &&
-          after.title === before.title &&
-          status?.readiness?.can_capture_screen === true
-        );
+        try {
+          const [after, status] = await Promise.all([
+            check(expectedSocket, target, signal, isCurrent, canVerifyBrowserUrl),
+            query(["doctor"], signal),
+          ]);
+          return (
+            isCurrent() &&
+            after.nativeWindowId === before.nativeWindowId &&
+            after.title === before.title &&
+            after.browserUrl === before.browserUrl &&
+            status?.readiness?.can_capture_screen === true
+          );
+        } catch {
+          return false;
+        }
       };
       if (!(await verify())) throw new Error();
       return { png, verify };

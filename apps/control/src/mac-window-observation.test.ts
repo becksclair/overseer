@@ -1,7 +1,10 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
+import { once } from "node:events";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
 import { stableDesktopWindowId } from "@overseer/protocol";
 import { linuxWindowObservation, macWindowObservation } from "./mac-window-observation.ts";
 
@@ -135,7 +138,7 @@ function setupLinux(
   options: {
     env?: NodeJS.ProcessEnv;
     rows?: Record<string, unknown>[];
-    health?: { ok: boolean; service_socket: string };
+    health?: { ok: boolean; service_socket: string; capabilities?: string[] };
   } = {},
 ) {
   linuxRuntime = join(home, "xdg-runtime");
@@ -385,5 +388,257 @@ test.each([
     expect(error).toBeInstanceOf(Error);
     expect((error as Error).message).toBe("Window observation unavailable");
     expect(captures).toBe(0);
+  },
+);
+
+async function startLinuxObservationSocket(
+  socketPath: string,
+  state: {
+    rows: () => Record<string, unknown>[];
+    windowState: (request: Record<string, unknown>) => Record<string, unknown>;
+  },
+) {
+  const socketDir = join(socketPath, "..");
+  mkdirSync(socketDir, { recursive: true, mode: 0o700 });
+  chmodSync(socketDir, 0o700);
+  const requests: Record<string, unknown>[] = [];
+  const server = createServer({ allowHalfOpen: true }, (socket) => {
+    socket.on("error", () => undefined);
+    createInterface({ input: socket }).on("line", (line) => {
+      const request = JSON.parse(line) as Record<string, unknown>;
+      requests.push(request);
+      const response =
+        request.type === "list_windows"
+          ? { type: "list_windows", windows: state.rows() }
+          : request.type === "get_app_state_for_window"
+            ? state.windowState(request)
+            : { type: "error", code: "InvalidRequest" };
+      socket.write(`${JSON.stringify(response)}\n`);
+    });
+  });
+  await once(server.listen(socketPath), "listening");
+  chmodSync(socketPath, 0o600);
+  return {
+    requests,
+    stop: () => void server.close(),
+  };
+}
+
+const browserTarget = {
+  pid: 321,
+  windowId: stableDesktopWindowId(linuxNativeId)!,
+  bundleId: "brave-browser",
+};
+
+const browserRow = (overrides: Record<string, unknown> = {}) => ({
+  window_id: linuxNativeId,
+  pid: browserTarget.pid,
+  app_id: "brave-browser.desktop",
+  wm_class: "Brave-browser",
+  title: "Docs",
+  hidden: false,
+  ...overrides,
+});
+
+const browserCapabilities = ["appshot_capture.v1", "linux.window_state.v1", "linux.browser_url.v1"];
+
+test("linux observation verifies non-denied browser URLs and local schemes over Unix socket", async () => {
+  for (const allowedUrl of [
+    "https://docs.example.com/guide",
+    "http://notbank.example/page",
+    "file:///home/bex/notes.html",
+    "about:blank",
+    "chrome://settings",
+    "edge://settings",
+  ]) {
+    let currentUrl: string | null | undefined = allowedUrl;
+    const fixture = setupLinux({
+      env: { OVERSEER_SNAPSHOT_DENIED_DOMAINS: "bank.example,secret.test" },
+      rows: [browserRow()],
+      health: {
+        ok: true,
+        service_socket: join(home, "xdg-runtime", "sky-cua", "service.sock"),
+        capabilities: browserCapabilities,
+      },
+    });
+    const fake = await startLinuxObservationSocket(fixture.socket, {
+      rows: () => linuxRows,
+      windowState: () => ({
+        type: "get_app_state_for_window",
+        snapshot: { browser_url: currentUrl },
+      }),
+    });
+    try {
+      const png = new Uint8Array([7, 8, 9]);
+      let captures = 0;
+      const capture = linuxWindowObservation(fixture.env, home, async (socketPath, selected) => {
+        captures++;
+        expect(socketPath).toBe(fixture.socket);
+        expect(selected).toEqual({ ...browserTarget, nativeWindowId: linuxNativeId });
+        return png;
+      })!;
+      const result = await capture(browserTarget, new AbortController().signal, () => true);
+      expect(result.png).toBe(png);
+      expect(captures).toBe(1);
+
+      const stateRequests = fake.requests.filter((req) => req.type === "get_app_state_for_window");
+      expect(stateRequests).toHaveLength(2);
+      expect(stateRequests[0]).toEqual({
+        type: "get_app_state_for_window",
+        target: { window_id: linuxNativeId, pid: browserTarget.pid },
+        capture_screen: "never",
+      });
+
+      expect(await result.verify()).toBe(true);
+      currentUrl = "https://other.example.com/navigated";
+      expect(await result.verify()).toBe(false);
+      currentUrl = "https://app.bank.example/accounts";
+      expect(await result.verify()).toBe(false);
+    } finally {
+      fake.stop();
+      rmSync(join(home, "xdg-runtime"), { recursive: true, force: true });
+    }
+  }
+});
+
+test.each([
+  ["exact denied domain", "https://bank.example/login"],
+  ["denied subdomain", "https://app.bank.example/accounts"],
+  ["uppercase denied subdomain with trailing dot", "https://APP.BANK.EXAMPLE./vault"],
+  ["missing browser_url", undefined],
+  ["null browser_url", null],
+  ["empty browser_url", "   "],
+  ["malformed browser_url", "not a url"],
+  ["scheme-less host", "docs.example.com"],
+  ["javascript scheme", "javascript:alert(1)"],
+  ["data scheme", "data:text/html,secret"],
+  ["view-source scheme", "view-source:https://docs.example.com"],
+  ["ftp scheme", "ftp://docs.example.com/file"],
+] as const)(
+  "linux observation rejects browser window with %s fail-closed",
+  async (_label, browserUrl) => {
+    const fixture = setupLinux({
+      env: { OVERSEER_SNAPSHOT_DENIED_DOMAINS: "bank.example" },
+      rows: [browserRow()],
+      health: {
+        ok: true,
+        service_socket: join(home, "xdg-runtime", "sky-cua", "service.sock"),
+        capabilities: browserCapabilities,
+      },
+    });
+    const fake = await startLinuxObservationSocket(fixture.socket, {
+      rows: () => linuxRows,
+      windowState: () => ({
+        type: "get_app_state_for_window",
+        snapshot: browserUrl === undefined ? {} : { browser_url: browserUrl },
+      }),
+    });
+    try {
+      let captures = 0;
+      const capture = linuxWindowObservation(fixture.env, home, async () => {
+        captures++;
+        return new Uint8Array([1, 2, 3]);
+      })!;
+      const error = await capture(browserTarget, new AbortController().signal, () => true).catch(
+        (reason: unknown) => reason,
+      );
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).message).toBe("Window observation unavailable");
+      expect(captures).toBe(0);
+      expect(fake.requests.filter((req) => req.type === "get_app_state_for_window")).toHaveLength(
+        1,
+      );
+    } finally {
+      fake.stop();
+    }
+  },
+);
+
+test.each([
+  ["navigates to denied domain", "https://app.bank.example/secret"],
+  ["navigates to another allowed domain", "https://other.example.com/page"],
+  ["loses browser_url", undefined],
+] as const)(
+  "linux observation rejects post-capture URL TOCTOU (%s) and zeroes PNG",
+  async (_label, postUrl) => {
+    let currentUrl: string | undefined = "https://docs.example.com/start";
+    const fixture = setupLinux({
+      env: { OVERSEER_SNAPSHOT_DENIED_DOMAINS: "bank.example" },
+      rows: [browserRow()],
+      health: {
+        ok: true,
+        service_socket: join(home, "xdg-runtime", "sky-cua", "service.sock"),
+        capabilities: browserCapabilities,
+      },
+    });
+    const fake = await startLinuxObservationSocket(fixture.socket, {
+      rows: () => linuxRows,
+      windowState: () => ({
+        type: "get_app_state_for_window",
+        snapshot: currentUrl === undefined ? {} : { browser_url: currentUrl },
+      }),
+    });
+    try {
+      const png = new Uint8Array([9, 8, 7]);
+      let captures = 0;
+      const capture = linuxWindowObservation(fixture.env, home, async () => {
+        captures++;
+        currentUrl = postUrl;
+        return png;
+      })!;
+      const error = await capture(browserTarget, new AbortController().signal, () => true).catch(
+        (reason: unknown) => reason,
+      );
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).message).toBe("Window observation unavailable");
+      expect(captures).toBe(1);
+      expect([...png]).toEqual([0, 0, 0]);
+    } finally {
+      fake.stop();
+    }
+  },
+);
+
+test.each([
+  ["no Linux browser capabilities", ["appshot_capture.v1"]],
+  ["only linux.window_state.v1", ["appshot_capture.v1", "linux.window_state.v1"]],
+  ["only linux.browser_url.v1", ["appshot_capture.v1", "linux.browser_url.v1"]],
+] as const)(
+  "linux observation stays fail-closed on legacy daemons with %s",
+  async (_label, capabilities) => {
+    const fixture = setupLinux({
+      env: { OVERSEER_SNAPSHOT_DENIED_DOMAINS: "bank.example" },
+      rows: [browserRow()],
+      health: {
+        ok: true,
+        service_socket: join(home, "xdg-runtime", "sky-cua", "service.sock"),
+        capabilities: [...capabilities],
+      },
+    });
+    const fake = await startLinuxObservationSocket(fixture.socket, {
+      rows: () => linuxRows,
+      windowState: () => ({
+        type: "get_app_state_for_window",
+        snapshot: { browser_url: "https://docs.example.com" },
+      }),
+    });
+    try {
+      let captures = 0;
+      const capture = linuxWindowObservation(fixture.env, home, async () => {
+        captures++;
+        return new Uint8Array([1, 2, 3]);
+      })!;
+      const error = await capture(browserTarget, new AbortController().signal, () => true).catch(
+        (reason: unknown) => reason,
+      );
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).message).toBe("Window observation unavailable");
+      expect(captures).toBe(0);
+      expect(fake.requests.filter((req) => req.type === "get_app_state_for_window")).toHaveLength(
+        0,
+      );
+    } finally {
+      fake.stop();
+    }
   },
 );

@@ -1335,7 +1335,11 @@ function controlOperation(
     case "press":
     case "click":
     case "activate":
-      if (!capabilities.has("mac.press") || !offers("click")) return;
+      if (
+        (!capabilities.has("mac.press") && !capabilities.has("linux.effect.v1")) ||
+        !offers("click")
+      )
+        return;
       return { kind: "press", element_index: element };
     case "show_menu":
     case "showmenu":
@@ -1503,8 +1507,8 @@ function pressOf({ element, expect }: PlannedPress, { id }: Observed): ObservedA
 /** The service checks a press only in a focused window without a dialog or menu. */
 function canCheck({ window, shot }: Observed) {
   return (
-    shot.capabilities.has("mac.effect.v1") &&
-    shot.capabilities.has("mac.press") &&
+    ((shot.capabilities.has("mac.effect.v1") && shot.capabilities.has("mac.press")) ||
+      shot.capabilities.has("linux.effect.v1")) &&
     window.focused &&
     !window.hidden &&
     !shot.elements.some(({ role }) => role !== "window" && layerRoles.has(role))
@@ -1601,7 +1605,7 @@ function planDenied(steps: PlannedPress[], observed: Observed) {
 function sequenceOf(steps: PlannedPress[], { shot }: Observed) {
   const { elements } = shot;
   if (
-    !shot.capabilities.has("mac.sequence.v1") ||
+    (!shot.capabilities.has("mac.sequence.v1") && !shot.capabilities.has("linux.sequence.v1")) ||
     shot.accessibility !== "complete" ||
     elements.length > MAX_SEQUENCE_ELEMENTS ||
     elements.some(

@@ -20,8 +20,8 @@ import { stableDesktopWindowId } from "@overseer/protocol";
 import { createDesktopPhrases } from "./desktop-phrases.ts";
 import { overseerLedgerPath } from "./project-directory.ts";
 import { captureSkyCuaWindow } from "./sky-cua-client.ts";
-import { skyNative, type MacOperation } from "./sky-desktop-native.ts";
-import type { SkyDesktopObservation, SkyDesktopResult } from "./sky-desktop.ts";
+import { skyNative, type MacOperation, type SkyEffect } from "./sky-desktop-native.ts";
+import { skyDesktop, type SkyDesktopObservation, type SkyDesktopResult } from "./sky-desktop.ts";
 
 type Json = Record<string, any>;
 
@@ -111,12 +111,23 @@ async function startService(serviceSocket: string, copiesDir: string, runtimeDir
       ok: true,
       service_socket: serviceSocket,
       protocol_version: 1,
-      capabilities: linuxCapabilities,
+      capabilities: [...linuxCapabilities],
       desktop_env: { XDG_RUNTIME_DIR: runtimeDir },
       browser_env: {
         SKY_CUA_CODEX_BROWSER_SOCKET_PATH: join(runtimeDir, "sky-cua/codex-browser.sock"),
       },
     },
+    elements: [
+      {
+        element_index: 0,
+        role: "button",
+        name: "Send",
+        state_flags: ["enabled"],
+        semantic_actions: ["click"],
+      },
+    ] as Json[],
+    onLinuxAction: undefined as ((request: Json) => Json) | undefined,
+    onLinuxSequence: undefined as ((request: Json) => Json) | undefined,
     stop: () => void server.close(),
   };
 
@@ -155,15 +166,7 @@ async function startService(serviceSocket: string, copiesDir: string, runtimeDir
               title: window.title,
               bounds: { x: 10, y: 20, width: 200, height: 100 },
               semantic_projection: {
-                elements: [
-                  {
-                    element_index: 0,
-                    role: "button",
-                    name: "Send",
-                    state_flags: ["enabled"],
-                    semantic_actions: ["click"],
-                  },
-                ],
+                elements: fake.elements,
                 accessibility: "available",
               },
               action_snapshot: { snapshot_id: "snap-1" },
@@ -178,6 +181,43 @@ async function startService(serviceSocket: string, copiesDir: string, runtimeDir
         return {
           type: request.type,
           outcome: { success: true, code: "Completed", message: "Private", diagnostics: [] },
+        };
+      case "linux_action":
+        if (fake.onLinuxAction) return fake.onLinuxAction(request);
+        return {
+          type: "linux_action",
+          snapshot_id: request.snapshot_id,
+          effect: {
+            outcome: "verified",
+            possible_write: true,
+            revision: 1,
+            reads: 1,
+            fallback_reads: 0,
+          },
+          outcome: { success: true, code: "Completed", diagnostics: [] },
+        };
+      case "linux_sequence":
+        if (fake.onLinuxSequence) return fake.onLinuxSequence(request);
+        return {
+          type: "linux_sequence",
+          snapshot_id: request.plan.snapshot_id,
+          receipt: {
+            stop: "complete",
+            verified: request.plan.steps.map((step: Json, index: number) => ({
+              id: step.id,
+              elapsed_us: 15_000,
+              effect: {
+                outcome: "verified",
+                possible_write: true,
+                revision: index + 1,
+                reads: 1,
+                fallback_reads: 0,
+              },
+            })),
+            last_possible_write: request.plan.steps.length,
+            skipped: [],
+            revision: request.plan.steps.length,
+          },
         };
     }
     return { type: "error", code: "InvalidRequest", message: "Private" };
@@ -706,5 +746,464 @@ test("captureSkyCuaWindow accepts wm_class-only Linux windows with null or empty
     } finally {
       capServer.close();
     }
+  }
+});
+
+test("linux verified input sends linux_action for window_title, value, and selected effects and skips settle sleep", async () => {
+  service.health.capabilities = [...linuxCapabilities, "linux.effect.v1"];
+  const [window, wmOnlyWindow] = await native.listWindows(live);
+  const shot = await native.capture(window!, live);
+  service.requests.length = 0;
+
+  const cases: [MacOperation, SkyEffect, string, Record<string, unknown>, number][] = [
+    [
+      { kind: "press", element_index: 0 },
+      { kind: "window_title", expected: "Next Title" },
+      "activate_element",
+      {},
+      0,
+    ],
+    [
+      { kind: "perform_action", element_index: 2, action: "pick" },
+      { kind: "selected", element_index: 2, expected: true },
+      "perform_action",
+      { action: "pick" },
+      2,
+    ],
+    [
+      { kind: "set_value", element_index: 3, value: "42" },
+      { kind: "value", element_index: 3, expected: "42" },
+      "set_value",
+      { value: "42" },
+      3,
+    ],
+  ];
+
+  for (const [operation, effect, expectedAction, expectedArgs, elementIndex] of cases) {
+    const start = performance.now();
+    const outcome = await native.input(window!, shot, operation, live, effect);
+    const elapsed = performance.now() - start;
+    expect(outcome).toEqual({ kind: "confirmed", codes: [], verified: true });
+    // Verified linux_action must skip the 80ms unverified SETTLE_MS sleep.
+    expect(elapsed).toBeLessThan(70);
+
+    const sent = service.requests.at(-1)!;
+    expect(sent).toEqual({
+      type: "linux_action",
+      context: {
+        session_id: expect.any(String),
+        turn_id: expect.any(String),
+        appshot_id: shot.appshotId,
+        deadline_ms: 30_000,
+      },
+      window: {
+        window_id: nativeId,
+        pid: window!.pid,
+        app_id: "org.kde.konsole.desktop",
+      },
+      snapshot_id: shot.snapshotId,
+      request: {
+        appshot_id: shot.appshotId,
+        snapshot_id: shot.snapshotId,
+        action: expectedAction,
+        element_index: elementIndex,
+        arguments: expectedArgs,
+      },
+      effect,
+      post_action_sleep_ms: 0,
+    });
+  }
+
+  // A wm_class-only window omits app_id in linux_action.window.
+  const wmShot = await native.capture(wmOnlyWindow!, live);
+  service.requests.length = 0;
+  expect(
+    await native.input(wmOnlyWindow!, wmShot, { kind: "press", element_index: 0 }, live, {
+      kind: "window_title",
+      expected: "Updated",
+    }),
+  ).toEqual({ kind: "confirmed", codes: [], verified: true });
+  expect(service.requests[0]!.window).toEqual({
+    window_id: "0x2a00007",
+    pid: wmOnlyWindow!.pid,
+  });
+});
+
+test("linux verified input fails closed on unverified or malformed receipts", async () => {
+  service.health.capabilities = [...linuxCapabilities, "linux.effect.v1"];
+  const [window] = await native.listWindows(live);
+  const shot = await native.capture(window!, live);
+  const effect: SkyEffect = { kind: "window_title", expected: "Next" };
+
+  const badResponses: [string, (req: Json) => Json][] = [
+    [
+      "unknown receipt outcome",
+      (req) => ({
+        type: "linux_action",
+        snapshot_id: req.snapshot_id,
+        effect: {
+          outcome: "unknown",
+          possible_write: true,
+          revision: 1,
+          reads: 2,
+          fallback_reads: 0,
+        },
+        outcome: { success: true, code: "Completed", diagnostics: [] },
+      }),
+    ],
+    [
+      "pending receipt outcome",
+      (req) => ({
+        type: "linux_action",
+        snapshot_id: req.snapshot_id,
+        effect: {
+          outcome: "pending",
+          possible_write: true,
+          revision: 1,
+          reads: 1,
+          fallback_reads: 0,
+        },
+        outcome: { success: true, code: "Completed", diagnostics: [] },
+      }),
+    ],
+    [
+      "verified without possible_write",
+      (req) => ({
+        type: "linux_action",
+        snapshot_id: req.snapshot_id,
+        effect: {
+          outcome: "verified",
+          possible_write: false,
+          revision: 1,
+          reads: 1,
+          fallback_reads: 0,
+        },
+        outcome: { success: true, code: "Completed", diagnostics: [] },
+      }),
+    ],
+    [
+      "verified without reads",
+      (req) => ({
+        type: "linux_action",
+        snapshot_id: req.snapshot_id,
+        effect: {
+          outcome: "verified",
+          possible_write: true,
+          revision: 1,
+          reads: 0,
+          fallback_reads: 0,
+        },
+        outcome: { success: true, code: "Completed", diagnostics: [] },
+      }),
+    ],
+    [
+      "missing effect receipt",
+      (req) => ({
+        type: "linux_action",
+        snapshot_id: req.snapshot_id,
+        outcome: { success: true, code: "Completed", diagnostics: [] },
+      }),
+    ],
+    [
+      "mismatched snapshot_id",
+      () => ({
+        type: "linux_action",
+        snapshot_id: "snap-wrong",
+        effect: {
+          outcome: "verified",
+          possible_write: true,
+          revision: 1,
+          reads: 1,
+          fallback_reads: 0,
+        },
+        outcome: { success: true, code: "Completed", diagnostics: [] },
+      }),
+    ],
+  ];
+
+  for (const [_label, build] of badResponses) {
+    service.onLinuxAction = build;
+    expect(
+      await native.input(window!, shot, { kind: "press", element_index: 0 }, live, effect),
+    ).toEqual({ kind: "unknown", code: "InvalidAnswer" });
+  }
+});
+
+test("linux verified input refuses without downgrading when linux.effect.v1 is absent or action is unindexed", async () => {
+  const [window] = await native.listWindows(live);
+  // Default capabilities lack linux.effect.v1.
+  const legacyShot = await native.capture(window!, live);
+  service.requests.length = 0;
+
+  expect(
+    await native.input(window!, legacyShot, { kind: "press", element_index: 0 }, live, {
+      kind: "window_title",
+      expected: "Next",
+    }),
+  ).toEqual({ kind: "refused", code: "ActionUnsupportedForEnvironment" });
+  expect(service.requests).toHaveLength(0);
+
+  // Even with linux.effect.v1, disallowed / unindexed operations must refuse without sending.
+  service.health.capabilities = [...linuxCapabilities, "linux.effect.v1"];
+  const effectShot = await native.capture(window!, live);
+  service.requests.length = 0;
+
+  const disallowedOps: MacOperation[] = [
+    { kind: "click", x: 10, y: 10, mouse_button: "left", click_count: 1 },
+    { kind: "drag", from_x: 1, from_y: 1, to_x: 5, to_y: 5 },
+    { kind: "move", x: 10, y: 10 },
+    { kind: "press_key", key: "Enter" },
+    { kind: "scroll", x: 10, y: 10, direction: "down" },
+    { kind: "type_text", text: "abc" },
+    { kind: "perform_action", element_index: 0, action: "show_menu" },
+  ];
+  for (const op of disallowedOps) {
+    expect(
+      await native.input(window!, effectShot, op, live, {
+        kind: "window_title",
+        expected: "Next",
+      }),
+    ).toEqual({ kind: "refused", code: "ActionUnsupportedForEnvironment" });
+  }
+  expect(service.requests).toHaveLength(0);
+});
+
+test("linux sequence sends linux_sequence, validates complete/partial/refused receipts, and refuses when unsupported", async () => {
+  const [window] = await native.listWindows(live);
+  const steps = [
+    { element: 0, name: "North", title: "North" },
+    { element: 1, name: "South", title: "South" },
+    { element: 2, name: "East", title: "East" },
+  ];
+
+  // Without linux.sequence.v1 -> refuses without sending.
+  const legacyShot = await native.capture(window!, live);
+  service.requests.length = 0;
+  expect(await native.sequence(window!, legacyShot, steps, live)).toEqual({
+    verified: 0,
+    uncertain: [],
+    code: "ActionUnsupportedForEnvironment",
+  });
+  expect(service.requests).toHaveLength(0);
+
+  // With linux.sequence.v1 -> sends linux_sequence and validates complete receipt.
+  service.health.capabilities = [...linuxCapabilities, "linux.effect.v1", "linux.sequence.v1"];
+  const seqShot = await native.capture(window!, live);
+  service.requests.length = 0;
+
+  expect(await native.sequence(window!, seqShot, steps, live)).toEqual({
+    verified: 3,
+    uncertain: [],
+  });
+  expect(service.requests).toHaveLength(1);
+  expect(service.requests[0]).toEqual({
+    type: "linux_sequence",
+    context: {
+      session_id: expect.any(String),
+      turn_id: expect.any(String),
+      appshot_id: seqShot.appshotId,
+      deadline_ms: 30_000,
+    },
+    plan: {
+      window: {
+        window_id: nativeId,
+        pid: window!.pid,
+        app_id: "org.kde.konsole.desktop",
+      },
+      snapshot_id: seqShot.snapshotId,
+      deadline_unix_ms: expect.any(Number),
+      background_only: false,
+      reversible_presses: ["North", "South", "East"],
+      steps: [
+        { id: 1, element_index: 0, effect: { kind: "window_title", expected: "North" } },
+        { id: 2, element_index: 1, effect: { kind: "window_title", expected: "South" } },
+        { id: 3, element_index: 2, effect: { kind: "window_title", expected: "East" } },
+      ],
+    },
+  });
+
+  // Partial unknown receipt marks only the uncertain step.
+  service.onLinuxSequence = (req) => ({
+    type: "linux_sequence",
+    snapshot_id: req.plan.snapshot_id,
+    receipt: {
+      stop: "unknown",
+      verified: [
+        {
+          id: 1,
+          elapsed_us: 12_000,
+          effect: {
+            outcome: "verified",
+            possible_write: true,
+            revision: 1,
+            reads: 1,
+            fallback_reads: 0,
+          },
+        },
+      ],
+      last_possible_write: 2,
+      skipped: [3],
+      revision: 1,
+    },
+  });
+  expect(await native.sequence(window!, seqShot, steps, live)).toEqual({
+    verified: 1,
+    uncertain: [1],
+  });
+
+  // Refused receipt leaves nothing uncertain.
+  service.onLinuxSequence = (req) => ({
+    type: "linux_sequence",
+    snapshot_id: req.plan.snapshot_id,
+    receipt: {
+      stop: "refused",
+      verified: [],
+      last_possible_write: null,
+      skipped: [1, 2, 3],
+      revision: null,
+    },
+  });
+  expect(await native.sequence(window!, seqShot, steps, live)).toEqual({
+    verified: 0,
+    uncertain: [],
+  });
+
+  // Malformed receipt fails closed leaving all steps uncertain.
+  service.onLinuxSequence = (req) => ({
+    type: "linux_sequence",
+    snapshot_id: req.plan.snapshot_id,
+    receipt: {
+      stop: "complete",
+      verified: [],
+      last_possible_write: null,
+      skipped: [1, 2, 3],
+      revision: 0,
+    },
+  });
+  expect(await native.sequence(window!, seqShot, steps, live)).toEqual({
+    verified: 0,
+    uncertain: [0, 1, 2],
+    code: "InvalidAnswer",
+  });
+});
+
+test("skyDesktop negotiates linux.effect.v1 and linux.sequence.v1 end-to-end", async () => {
+  service.health.capabilities = [...linuxCapabilities, "linux.effect.v1", "linux.sequence.v1"];
+  service.elements = [
+    {
+      element_index: 0,
+      role: "button",
+      name: "North",
+      state_flags: ["enabled"],
+      semantic_actions: ["click"],
+      bounds: { x: 0, y: 0, width: 2, height: 2, space: "stream_pixels" },
+    },
+    {
+      element_index: 1,
+      role: "button",
+      name: "South",
+      state_flags: ["enabled"],
+      semantic_actions: ["click"],
+      bounds: { x: 0, y: 0, width: 2, height: 2, space: "stream_pixels" },
+    },
+  ];
+  service.onLinuxAction = (req) => {
+    service.windows[0]!.title = req.effect.expected;
+    return {
+      type: "linux_action",
+      snapshot_id: req.snapshot_id,
+      effect: {
+        outcome: "verified",
+        possible_write: true,
+        revision: 1,
+        reads: 1,
+        fallback_reads: 0,
+      },
+      outcome: { success: true, code: "Completed", diagnostics: [] },
+    };
+  };
+  service.onLinuxSequence = (req) => {
+    const lastStep = req.plan.steps.at(-1);
+    service.windows[0]!.title = lastStep.effect.expected;
+    return {
+      type: "linux_sequence",
+      snapshot_id: req.plan.snapshot_id,
+      receipt: {
+        stop: "complete",
+        verified: req.plan.steps.map((step: Json, index: number) => ({
+          id: step.id,
+          elapsed_us: 10_000,
+          effect: {
+            outcome: "verified",
+            possible_write: true,
+            revision: index + 1,
+            reads: 1,
+            fallback_reads: 0,
+          },
+        })),
+        last_possible_write: req.plan.steps.length,
+        skipped: [],
+        revision: req.plan.steps.length,
+      },
+    };
+  };
+
+  const desktop = skyDesktop(native);
+  try {
+    const call = { isCurrent: () => true };
+    const obs = await desktop.invoke("desktop_observe", { app: "Konsole" }, call);
+    expect(obs.kind).toBe("observation");
+    if (obs.kind !== "observation") return;
+    expect(obs.observation.canPlan).toBe(true);
+
+    // Checked press routes through linux_action with a single readback capture.
+    service.requests.length = 0;
+    const pressed = await desktop.invoke(
+      "desktop_element",
+      {
+        observation: obs.observation.id,
+        element: 0,
+        operation: "activate",
+        expect: { title: "North" },
+      },
+      call,
+    );
+    expect(pressed).toMatchObject({
+      kind: "action",
+      completed: true,
+      effect: "verified",
+      proof: { kind: "state", observed: "window title" },
+      observation: { window: { title: "North" } },
+    });
+    expect(service.requests.filter((req) => req.type === "linux_action")).toHaveLength(1);
+    expect(service.requests.filter((req) => req.type === "execute_action")).toHaveLength(0);
+    expect(service.requests.filter((req) => req.type === "appshot_capture")).toHaveLength(1);
+
+    if (pressed.kind !== "action" || !pressed.observation) return;
+
+    // Multi-step press plan routes through linux_sequence in one request.
+    service.requests.length = 0;
+    const planned = await desktop.invoke(
+      "desktop_press_plan",
+      {
+        observation: pressed.observation.id,
+        steps: [
+          { element: 1, expect: { title: "South" } },
+          { element: 0, expect: { title: "North" } },
+        ],
+      },
+      call,
+    );
+    expect(planned).toMatchObject({
+      kind: "action",
+      completed: true,
+      effect: "verified",
+      plan: { verified: [1, 2] },
+      observation: { window: { title: "North" } },
+    });
+    expect(service.requests.filter((req) => req.type === "linux_sequence")).toHaveLength(1);
+    expect(service.requests.filter((req) => req.type === "linux_action")).toHaveLength(0);
+  } finally {
+    desktop.dispose();
   }
 });
