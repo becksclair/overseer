@@ -42,6 +42,7 @@ export type VoiceCallUsageRecord = {
   seconds: number;
   activeSeconds: number;
   pausedSeconds: number;
+  videoActiveSeconds: number;
   costUsd: number;
   firstSeenAt: string;
   updatedAt: string;
@@ -76,8 +77,13 @@ export type UpsertVoiceUsageInput = {
   seconds?: number;
   activeSeconds?: number;
   pausedSeconds?: number;
+  videoActiveSeconds?: number;
   firstSeenAt?: string;
   updatedAt?: string;
+};
+
+export type RecordVoiceVideoSecondsInput = Omit<UpsertVoiceUsageInput, "videoActiveSeconds"> & {
+  videoActiveSeconds: number;
 };
 
 export type SurfaceUsageSummary = {
@@ -111,6 +117,7 @@ export type CallUsageRollup = {
   voice: {
     activeSeconds: number;
     pausedSeconds: number;
+    videoActiveSeconds: number;
     totalSeconds: number;
     costUsd: number;
     providerSessionCount: number;
@@ -139,6 +146,7 @@ export type MonthlyUsageRollup = {
   subscriptionTokens: number;
   voiceActiveSeconds: number;
   voicePausedSeconds: number;
+  voiceVideoActiveSeconds: number;
   callCount: number;
   surfaces: {
     voice: SurfaceUsageSummary;
@@ -184,6 +192,7 @@ type VoiceCallUsageRow = {
   seconds: number;
   active_seconds: number;
   paused_seconds: number;
+  video_active_seconds: number;
   cost_usd: number;
   first_seen_at: string;
   updated_at: string;
@@ -222,11 +231,12 @@ export function migrateUsageLedger(database: Database): void {
       voice_session_id TEXT NOT NULL,
       provider_session_id TEXT NOT NULL,
       provider TEXT NOT NULL DEFAULT 'openai',
-      model TEXT NOT NULL DEFAULT 'gpt-live-1.1',
+      model TEXT NOT NULL DEFAULT 'gpt-live-1.2',
       pricing_version TEXT NOT NULL,
       seconds REAL NOT NULL DEFAULT 0 CHECK (seconds >= 0),
       active_seconds REAL NOT NULL DEFAULT 0 CHECK (active_seconds >= 0),
       paused_seconds REAL NOT NULL DEFAULT 0 CHECK (paused_seconds >= 0),
+      video_active_seconds REAL NOT NULL DEFAULT 0 CHECK (video_active_seconds >= 0),
       cost_usd REAL NOT NULL DEFAULT 0 CHECK (cost_usd >= 0),
       first_seen_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
@@ -235,6 +245,16 @@ export function migrateUsageLedger(database: Database): void {
     CREATE INDEX IF NOT EXISTS voice_call_usage_updated ON voice_call_usage (updated_at);
     CREATE INDEX IF NOT EXISTS voice_call_usage_first_seen ON voice_call_usage (first_seen_at);
   `);
+
+  const voiceColumns = database
+    .query<{ name: string }, []>("PRAGMA table_info(voice_call_usage)")
+    .all();
+  if (!voiceColumns.some((column) => column.name === "video_active_seconds")) {
+    database.exec(`
+      ALTER TABLE voice_call_usage
+      ADD COLUMN video_active_seconds REAL NOT NULL DEFAULT 0 CHECK (video_active_seconds >= 0)
+    `);
+  }
 }
 
 function clampCount(value: number | undefined): number {
@@ -325,6 +345,7 @@ function toVoiceRecord(row: VoiceCallUsageRow): VoiceCallUsageRecord {
     seconds: row.seconds,
     activeSeconds: row.active_seconds,
     pausedSeconds: row.paused_seconds,
+    videoActiveSeconds: row.video_active_seconds ?? 0,
     costUsd: row.cost_usd,
     firstSeenAt: row.first_seen_at,
     updatedAt: row.updated_at,
@@ -419,6 +440,10 @@ export class UsageStore {
     return toEventRecord(row);
   }
 
+  recordVoiceVideoSeconds(input: RecordVoiceVideoSecondsInput): VoiceCallUsageRecord {
+    return this.upsertVoiceUsage(input);
+  }
+
   upsertVoiceUsage(input: UpsertVoiceUsageInput): VoiceCallUsageRecord {
     const now = new Date().toISOString();
     const suppliedPaused = clampSeconds(input.pausedSeconds);
@@ -433,6 +458,7 @@ export class UsageStore {
         ? input.seconds
         : suppliedActive + suppliedPaused,
     );
+    const suppliedVideo = clampSeconds(input.videoActiveSeconds);
 
     const record = this.database.transaction(() => {
       const existing = this.database
@@ -443,14 +469,16 @@ export class UsageStore {
 
       const activeSeconds = Math.max(existing?.active_seconds ?? 0, suppliedActive);
       const pausedSeconds = Math.max(existing?.paused_seconds ?? 0, suppliedPaused);
+      const videoActiveSeconds = Math.max(existing?.video_active_seconds ?? 0, suppliedVideo);
       const seconds = Math.max(existing?.seconds ?? 0, suppliedSeconds);
       const provider = input.provider ?? existing?.provider ?? "openai";
-      const model = input.model ?? existing?.model ?? "gpt-live-1.1";
+      const model = input.model ?? existing?.model ?? "gpt-live-1.2";
       const priced = priceVoiceUsage({
         provider,
         model,
         activeSeconds,
         pausedSeconds,
+        videoActiveSeconds,
       });
       const firstSeenAt = existing
         ? input.firstSeenAt && input.firstSeenAt < existing.first_seen_at
@@ -466,8 +494,8 @@ export class UsageStore {
       this.database.run(
         `INSERT INTO voice_call_usage (
           voice_session_id, provider_session_id, provider, model, pricing_version, seconds,
-          active_seconds, paused_seconds, cost_usd, first_seen_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          active_seconds, paused_seconds, video_active_seconds, cost_usd, first_seen_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(voice_session_id, provider_session_id) DO UPDATE SET
           provider = excluded.provider,
           model = excluded.model,
@@ -475,6 +503,7 @@ export class UsageStore {
           seconds = excluded.seconds,
           active_seconds = excluded.active_seconds,
           paused_seconds = excluded.paused_seconds,
+          video_active_seconds = excluded.video_active_seconds,
           cost_usd = excluded.cost_usd,
           first_seen_at = excluded.first_seen_at,
           updated_at = excluded.updated_at`,
@@ -487,6 +516,7 @@ export class UsageStore {
           seconds,
           activeSeconds,
           pausedSeconds,
+          videoActiveSeconds,
           priced.costUsd,
           firstSeenAt,
           updatedAt,
@@ -528,6 +558,7 @@ export class UsageStore {
 
     let voiceActiveSeconds = 0;
     let voicePausedSeconds = 0;
+    let voiceVideoActiveSeconds = 0;
     let voiceTotalSeconds = 0;
     let voiceCostUsd = 0;
     let latestAt = "";
@@ -535,6 +566,7 @@ export class UsageStore {
     for (const row of voiceRows) {
       voiceActiveSeconds += row.active_seconds;
       voicePausedSeconds += row.paused_seconds;
+      voiceVideoActiveSeconds += row.video_active_seconds ?? 0;
       voiceTotalSeconds += row.seconds;
       voiceCostUsd = roundUsd(voiceCostUsd + row.cost_usd);
       if (row.updated_at > latestAt) latestAt = row.updated_at;
@@ -543,6 +575,7 @@ export class UsageStore {
     }
     voiceActiveSeconds = Math.round(voiceActiveSeconds * 1e8) / 1e8;
     voicePausedSeconds = Math.round(voicePausedSeconds * 1e8) / 1e8;
+    voiceVideoActiveSeconds = Math.round(voiceVideoActiveSeconds * 1e8) / 1e8;
     voiceTotalSeconds = Math.round(voiceTotalSeconds * 1e8) / 1e8;
 
     let llmCostUsd = 0;
@@ -633,6 +666,7 @@ export class UsageStore {
       voice: {
         activeSeconds: voiceActiveSeconds,
         pausedSeconds: voicePausedSeconds,
+        videoActiveSeconds: voiceVideoActiveSeconds,
         totalSeconds: voiceTotalSeconds,
         costUsd: voiceCostUsd,
         providerSessionCount: voiceRows.length,
@@ -722,11 +756,13 @@ export class UsageStore {
     let voiceCostUsd = 0;
     let voiceActiveSeconds = 0;
     let voicePausedSeconds = 0;
+    let voiceVideoActiveSeconds = 0;
     const voiceSessions = new Set<string>();
     for (const row of voiceRows) {
       voiceCostUsd = roundUsd(voiceCostUsd + row.cost_usd);
       voiceActiveSeconds += row.active_seconds;
       voicePausedSeconds += row.paused_seconds;
+      voiceVideoActiveSeconds += row.video_active_seconds ?? 0;
       voiceSessions.add(row.voice_session_id);
       detailedSurfaces.voice.calls += 1;
       detailedSurfaces.voice.costUsd = roundUsd(detailedSurfaces.voice.costUsd + row.cost_usd);
@@ -740,6 +776,7 @@ export class UsageStore {
     }
     voiceActiveSeconds = Math.round(voiceActiveSeconds * 1e8) / 1e8;
     voicePausedSeconds = Math.round(voicePausedSeconds * 1e8) / 1e8;
+    voiceVideoActiveSeconds = Math.round(voiceVideoActiveSeconds * 1e8) / 1e8;
 
     let llmCostUsd = 0;
     let totalTokens = 0;
@@ -800,6 +837,7 @@ export class UsageStore {
       subscriptionTokens,
       voiceActiveSeconds,
       voicePausedSeconds,
+      voiceVideoActiveSeconds,
       callCount: voiceSessions.size,
       surfaces,
       detailedSurfaces,

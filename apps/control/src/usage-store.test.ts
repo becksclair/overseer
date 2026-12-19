@@ -17,15 +17,73 @@ function withStore() {
   };
 }
 
-test("prices gpt-live-1.1 voice audio by active and standby minutes", () => {
+test("prices gpt-live-1.2 voice audio, video surcharge, and standby minutes", () => {
+  // Default voice model is gpt-live-1.2: $0.05/min active, $0.02/min standby, +$0.02/min active video.
   const priced = priceVoiceUsage({ activeSeconds: 60, pausedSeconds: 60 });
   expect(priced.activeCostUsd).toBe(0.05);
   expect(priced.standbyCostUsd).toBe(0.02);
+  expect(priced.videoCostUsd).toBe(0);
   expect(priced.costUsd).toBe(0.07);
   expect(priced.pricingVersion).toBe(PRICING_VERSION);
 
   // Per-second precision without floating-point noise.
   expect(priceVoiceUsage({ activeSeconds: 30, pausedSeconds: 15 }).costUsd).toBe(0.03);
+
+  // Active video adds $0.02/min on top of active audio ($0.05 + $0.02 = $0.07/min combined).
+  const video = priceVoiceUsage({
+    provider: "openai",
+    model: "gpt-live-1.2",
+    activeSeconds: 60,
+    pausedSeconds: 60,
+    videoActiveSeconds: 60,
+  });
+  expect(video.activeCostUsd).toBe(0.05);
+  expect(video.standbyCostUsd).toBe(0.02);
+  expect(video.videoCostUsd).toBe(0.02);
+  expect(video.costUsd).toBe(0.09);
+
+  const audioAndVideoOnly = priceVoiceUsage({
+    provider: "openai",
+    model: "gpt-live-1.2",
+    activeSeconds: 60,
+    pausedSeconds: 0,
+    videoActiveSeconds: 60,
+  });
+  expect(audioAndVideoOnly.costUsd).toBe(0.07);
+
+  // Standby-only call charges only standby rate.
+  const standbyOnly = priceVoiceUsage({
+    model: "gpt-live-1.2",
+    activeSeconds: 0,
+    pausedSeconds: 60,
+    videoActiveSeconds: 0,
+  });
+  expect(standbyOnly.costUsd).toBe(0.02);
+  expect(standbyOnly.standbyCostUsd).toBe(0.02);
+
+  // Per-second video precision.
+  expect(
+    priceVoiceUsage({
+      model: "gpt-live-1.2",
+      activeSeconds: 30,
+      pausedSeconds: 15,
+      videoActiveSeconds: 30,
+    }).costUsd,
+  ).toBe(0.04);
+});
+
+test("keeps historical gpt-live-1.1 active/standby pricing and ignores video surcharge", () => {
+  const legacy = priceVoiceUsage({
+    provider: "openai",
+    model: "gpt-live-1.1",
+    activeSeconds: 60,
+    pausedSeconds: 60,
+    videoActiveSeconds: 60,
+  });
+  expect(legacy.activeCostUsd).toBe(0.05);
+  expect(legacy.standbyCostUsd).toBe(0.02);
+  expect(legacy.videoCostUsd).toBe(0);
+  expect(legacy.costUsd).toBe(0.07);
 });
 
 test("tracks cumulative voice ticks with MAX and sums replacement engine sessions", () => {
@@ -87,6 +145,7 @@ test("tracks cumulative voice ticks with MAX and sums replacement engine session
   expect(rollup.voice.providerSessionCount).toBe(2);
   expect(rollup.voice.activeSeconds).toBe(120);
   expect(rollup.voice.pausedSeconds).toBe(10);
+  expect(rollup.voice.videoActiveSeconds).toBe(0);
   expect(rollup.voice.totalSeconds).toBe(120);
   expect(rollup.voiceCostUsd).toBe(0.10333333);
   expect(rollup.bySurface.voice.calls).toBe(2);
@@ -327,7 +386,7 @@ test("callRollup combines voice, main brain, subagents, and compaction", () => {
 
   expect(rollup.byProviderModel.map((entry) => [entry.provider, entry.model])).toEqual([
     ["anthropic", "claude-sonnet-5-5"],
-    ["openai", "gpt-live-1.1"],
+    ["openai", "gpt-live-1.2"],
     ["fireworks", "deepseek-v4p1-flash-1214"],
     ["openai-codex", "gpt-6.1-terra"],
   ]);
@@ -537,16 +596,18 @@ test("clamps negative and NaN token counts to zero", () => {
   });
   expect(priced.costUsd).toBe(0);
 
-  // Unknown voice provider/model prices at $0 instead of inheriting gpt-live-1.1 rates.
+  // Unknown voice provider/model prices at $0 instead of inheriting gpt-live-1.2 rates.
   const unknownVoice = priceVoiceUsage({
     provider: "gemini",
     model: "gemini-live-future",
     activeSeconds: 120,
     pausedSeconds: 60,
+    videoActiveSeconds: 60,
   });
   expect(unknownVoice.costUsd).toBe(0);
   expect(unknownVoice.activeCostUsd).toBe(0);
   expect(unknownVoice.standbyCostUsd).toBe(0);
+  expect(unknownVoice.videoCostUsd).toBe(0);
 });
 
 test("recordLlmUsage never undercounts totalTokens when caller passes 0 alongside component tokens", () => {
@@ -589,6 +650,147 @@ test("prices seconds-only voice ticks as active seconds and resolves Brain threa
   expect(resolveUsageVoiceSessionId("ephemeral:analysis-sess-abc-3")).toBe("sess-abc");
   expect(resolveUsageVoiceSessionId("ephemeral:quiet-prep-uuid")).toBeNull();
   expect(resolveUsageVoiceSessionId("routine:learning/1")).toBeNull();
+});
+
+test("tracks cumulative video active seconds with monotonic MAX and prices the video surcharge", () => {
+  using ctx = withStore();
+  const sessionId = "voice-video-1";
+
+  const first = ctx.store.upsertVoiceUsage({
+    voiceSessionId: sessionId,
+    providerSessionId: "engine-1",
+    activeSeconds: 60,
+    pausedSeconds: 0,
+    videoActiveSeconds: 30,
+    firstSeenAt: "2026-12-18T10:00:00.000Z",
+    updatedAt: "2026-12-18T10:01:00.000Z",
+  });
+  expect(first.model).toBe("gpt-live-1.2");
+  expect(first.videoActiveSeconds).toBe(30);
+  // 60s active * $0.05/min + 30s video * $0.02/min = 0.05 + 0.01 = $0.06.
+  expect(first.costUsd).toBe(0.06);
+
+  const advanced = ctx.store.upsertVoiceUsage({
+    voiceSessionId: sessionId,
+    providerSessionId: "engine-1",
+    activeSeconds: 90,
+    pausedSeconds: 0,
+    videoActiveSeconds: 45,
+    updatedAt: "2026-12-18T10:01:30.000Z",
+  });
+  expect(advanced.videoActiveSeconds).toBe(45);
+  // 90s active = $0.075; 45s video = $0.015; total $0.09.
+  expect(advanced.costUsd).toBe(0.09);
+
+  // Lower / negative video ticks never reduce accumulated video seconds.
+  const stale = ctx.store.upsertVoiceUsage({
+    voiceSessionId: sessionId,
+    providerSessionId: "engine-1",
+    activeSeconds: 90,
+    pausedSeconds: 0,
+    videoActiveSeconds: 10,
+    updatedAt: "2026-12-18T10:01:20.000Z",
+  });
+  expect(stale.videoActiveSeconds).toBe(45);
+  expect(stale.costUsd).toBe(0.09);
+
+  const clamped = ctx.store.upsertVoiceUsage({
+    voiceSessionId: sessionId,
+    providerSessionId: "engine-1",
+    videoActiveSeconds: -5,
+    updatedAt: "2026-12-18T10:01:10.000Z",
+  });
+  expect(clamped.videoActiveSeconds).toBe(45);
+  expect(clamped.activeSeconds).toBe(90);
+
+  // Helper records video seconds while preserving existing active/standby/seconds totals.
+  const helper = ctx.store.recordVoiceVideoSeconds({
+    voiceSessionId: sessionId,
+    providerSessionId: "engine-1",
+    videoActiveSeconds: 60,
+    updatedAt: "2026-12-18T10:02:00.000Z",
+  });
+  expect(helper.videoActiveSeconds).toBe(60);
+  expect(helper.activeSeconds).toBe(90);
+  expect(helper.pausedSeconds).toBe(0);
+  // 90s active = $0.075; 60s video = $0.02; total $0.095.
+  expect(helper.costUsd).toBe(0.095);
+
+  const rollup = ctx.store.callRollup(sessionId);
+  expect(rollup.voice.videoActiveSeconds).toBe(60);
+  expect(rollup.voiceCostUsd).toBe(0.095);
+  expect(ctx.store.monthlyRollup("2026-12").voiceVideoActiveSeconds).toBe(60);
+});
+
+test("migrates pre-video_active_seconds voice_call_usage tables without losing rows", () => {
+  const database = new Database(":memory:");
+  try {
+    database.exec(`
+      CREATE TABLE voice_call_usage (
+        voice_session_id TEXT NOT NULL,
+        provider_session_id TEXT NOT NULL,
+        provider TEXT NOT NULL DEFAULT 'openai',
+        model TEXT NOT NULL DEFAULT 'gpt-live-1.1',
+        pricing_version TEXT NOT NULL,
+        seconds REAL NOT NULL DEFAULT 0 CHECK (seconds >= 0),
+        active_seconds REAL NOT NULL DEFAULT 0 CHECK (active_seconds >= 0),
+        paused_seconds REAL NOT NULL DEFAULT 0 CHECK (paused_seconds >= 0),
+        cost_usd REAL NOT NULL DEFAULT 0 CHECK (cost_usd >= 0),
+        first_seen_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (voice_session_id, provider_session_id)
+      ) STRICT;
+      INSERT INTO voice_call_usage (
+        voice_session_id, provider_session_id, provider, model, pricing_version, seconds,
+        active_seconds, paused_seconds, cost_usd, first_seen_at, updated_at
+      ) VALUES (
+        'legacy-session', 'legacy-engine', 'openai', 'gpt-live-1.1', '2026-12-v2', 60,
+        60, 0, 0.05, '2026-12-01T10:00:00.000Z', '2026-12-01T10:01:00.000Z'
+      );
+    `);
+
+    // Migration is idempotent and adds the missing column.
+    migrateUsageLedger(database);
+    migrateUsageLedger(database);
+
+    const columns = database
+      .query<{ name: string }, []>("PRAGMA table_info(voice_call_usage)")
+      .all()
+      .map((column) => column.name);
+    expect(columns).toContain("video_active_seconds");
+
+    const store = new UsageStore(database);
+    const legacy = database
+      .query<
+        { model: string; active_seconds: number; video_active_seconds: number; cost_usd: number },
+        []
+      >(
+        "SELECT model, active_seconds, video_active_seconds, cost_usd FROM voice_call_usage WHERE voice_session_id = 'legacy-session'",
+      )
+      .get();
+    expect(legacy).toEqual({
+      model: "gpt-live-1.1",
+      active_seconds: 60,
+      video_active_seconds: 0,
+      cost_usd: 0.05,
+    });
+
+    // Existing legacy row upgrades cleanly and accepts video seconds while keeping its model pricing.
+    const updated = store.upsertVoiceUsage({
+      voiceSessionId: "legacy-session",
+      providerSessionId: "legacy-engine",
+      model: "gpt-live-1.2",
+      activeSeconds: 60,
+      videoActiveSeconds: 30,
+      updatedAt: "2026-12-01T10:01:30.000Z",
+    });
+    expect(updated.videoActiveSeconds).toBe(30);
+    expect(updated.activeSeconds).toBe(60);
+    expect(updated.costUsd).toBe(0.06);
+    expect(store.callRollup("legacy-session").voice.videoActiveSeconds).toBe(30);
+  } finally {
+    database.close();
+  }
 });
 
 test("Ledger migrates to Schema v62 and exposes usage store", () => {

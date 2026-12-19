@@ -46,6 +46,7 @@ export const callUsageRollupSchema = z.object({
   voice: z.object({
     activeSeconds: z.number(),
     pausedSeconds: z.number(),
+    videoActiveSeconds: z.number().optional(),
     totalSeconds: z.number(),
     costUsd: z.number(),
     providerSessionCount: z.number(),
@@ -70,6 +71,7 @@ export const monthlyUsageRollupSchema = z.object({
   subscriptionTokens: z.number(),
   voiceActiveSeconds: z.number(),
   voicePausedSeconds: z.number(),
+  voiceVideoActiveSeconds: z.number().optional(),
   callCount: z.number(),
   surfaces: z.object({
     voice: surfaceUsageSummarySchema,

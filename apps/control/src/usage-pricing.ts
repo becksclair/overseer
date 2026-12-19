@@ -1,4 +1,4 @@
-export const PRICING_VERSION = "2026-12-v2";
+export const PRICING_VERSION = "2026-12-v3";
 
 export const CONTEXT_TIER_272K = 272_000;
 
@@ -40,6 +40,7 @@ export type VoicePriceEntry = {
   modelMatch: string;
   activePerMinuteUsd: number;
   standbyPerMinuteUsd: number;
+  videoPerMinuteUsd?: number;
   effectiveFrom: string;
 };
 
@@ -66,8 +67,17 @@ function tiered272k(
   ];
 }
 
-function voiceEntry(entry: Omit<VoicePriceEntry, "version" | "effectiveFrom">): VoicePriceEntry {
-  return { version: PRICING_VERSION, effectiveFrom: EFFECTIVE_FROM, ...entry };
+function voiceEntry(
+  entry: Omit<VoicePriceEntry, "version" | "effectiveFrom" | "videoPerMinuteUsd"> & {
+    videoPerMinuteUsd?: number;
+  },
+): VoicePriceEntry {
+  return {
+    version: PRICING_VERSION,
+    effectiveFrom: EFFECTIVE_FROM,
+    videoPerMinuteUsd: 0,
+    ...entry,
+  };
 }
 
 /**
@@ -440,9 +450,17 @@ export const TOKEN_PRICES: readonly TokenPriceEntry[] = [
 export const VOICE_PRICES: readonly VoicePriceEntry[] = [
   voiceEntry({
     provider: "openai",
+    modelMatch: "gpt-live-1.2",
+    activePerMinuteUsd: 0.05,
+    standbyPerMinuteUsd: 0.02,
+    videoPerMinuteUsd: 0.02,
+  }),
+  voiceEntry({
+    provider: "openai",
     modelMatch: "gpt-live-1.1",
     activePerMinuteUsd: 0.05,
     standbyPerMinuteUsd: 0.02,
+    videoPerMinuteUsd: 0,
   }),
 ];
 
@@ -637,6 +655,7 @@ function resolveVoicePrice(provider: string, model: string): VoicePriceEntry {
     modelMatch: normalizedModel || "*",
     activePerMinuteUsd: 0,
     standbyPerMinuteUsd: 0,
+    videoPerMinuteUsd: 0,
   });
 }
 
@@ -645,23 +664,31 @@ export function priceVoiceUsage(input: {
   model?: string;
   activeSeconds: number;
   pausedSeconds: number;
+  videoActiveSeconds?: number;
 }): {
   costUsd: number;
   activeCostUsd: number;
   standbyCostUsd: number;
+  videoCostUsd: number;
   pricingVersion: string;
 } {
-  const entry = resolveVoicePrice(input.provider ?? "openai", input.model ?? "gpt-live-1.1");
+  const entry = resolveVoicePrice(input.provider ?? "openai", input.model ?? "gpt-live-1.2");
   const activeSeconds = Number.isFinite(input.activeSeconds) ? Math.max(0, input.activeSeconds) : 0;
   const pausedSeconds = Number.isFinite(input.pausedSeconds) ? Math.max(0, input.pausedSeconds) : 0;
+  const videoActiveSeconds =
+    input.videoActiveSeconds !== undefined && Number.isFinite(input.videoActiveSeconds)
+      ? Math.max(0, input.videoActiveSeconds)
+      : 0;
 
   const activeCostUsd = roundUsd((activeSeconds * entry.activePerMinuteUsd) / 60);
   const standbyCostUsd = roundUsd((pausedSeconds * entry.standbyPerMinuteUsd) / 60);
+  const videoCostUsd = roundUsd((videoActiveSeconds * (entry.videoPerMinuteUsd ?? 0)) / 60);
 
   return {
-    costUsd: roundUsd(activeCostUsd + standbyCostUsd),
+    costUsd: roundUsd(activeCostUsd + standbyCostUsd + videoCostUsd),
     activeCostUsd,
     standbyCostUsd,
+    videoCostUsd,
     pricingVersion: entry.version,
   };
 }
