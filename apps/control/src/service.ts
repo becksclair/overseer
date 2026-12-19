@@ -58,7 +58,7 @@ import type {
 import type { ServerWebSocket } from "bun";
 import { SQLiteError } from "bun:sqlite";
 import { PhoneActions, parseCallMotion } from "./phone-actions.ts";
-import { AndroidHandoffs, type HandoffPush } from "./android-handoffs.ts";
+import { AndroidHandoffs, type HandoffPush, type PhoneLineWakePush } from "./android-handoffs.ts";
 import {
   ReminderClock,
   ReminderConflictError,
@@ -522,6 +522,7 @@ export type ControlServiceOptions = {
   procedureDiscovery?: ReturnType<typeof procedureDiscovery>;
   judgeToolIntent?: ToolIntentJudge;
   handoffPush?: HandoffPush;
+  phoneLineWakePush?: PhoneLineWakePush;
   decide?: CommandHandler;
   afterCommit?: (
     command: CommandEnvelope,
@@ -1077,6 +1078,28 @@ export function createControlService(options: ControlServiceOptions = {}) {
   const ownsPhoneLineControl = !options.phoneLineControl;
   const phoneLineControl =
     options.phoneLineControl ?? new PhoneLineControlBridge({ onError: options.onError });
+  try {
+    const initialPhoneLine = ledger.phoneLineSettings();
+    if (
+      initialPhoneLine.fullLineDeviceId !== null ||
+      initialPhoneLine.outboundCompanionDeviceId !== null ||
+      initialPhoneLine.defaultOutboundDeviceRole !== "auto"
+    ) {
+      phoneLineControl.configureDevices?.({
+        ...(initialPhoneLine.fullLineDeviceId !== null
+          ? { fullLineDeviceId: initialPhoneLine.fullLineDeviceId }
+          : {}),
+        ...(initialPhoneLine.outboundCompanionDeviceId !== null
+          ? { outboundCompanionDeviceId: initialPhoneLine.outboundCompanionDeviceId }
+          : {}),
+        ...(initialPhoneLine.defaultOutboundDeviceRole !== "auto"
+          ? { defaultOutboundDeviceRole: initialPhoneLine.defaultOutboundDeviceRole }
+          : {}),
+      });
+    }
+  } catch {
+    // Ignore when isolated test doubles omit phone-line settings.
+  }
   phoneLineControl.setLiveSettingsProvider?.(() => {
     try {
       const current = ledger.phoneLineSettings();
@@ -1084,6 +1107,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
         revision: current.revision,
         answerRingDelay: current.answerRingDelay,
         audioBackend: current.audioBackend,
+        allowBluetoothListenIn: current.allowBluetoothListenIn,
+        fullLineDeviceId: current.fullLineDeviceId,
+        outboundCompanionDeviceId: current.outboundCompanionDeviceId,
+        defaultOutboundDeviceRole: current.defaultOutboundDeviceRole,
       };
     } catch {
       return null;
@@ -1138,7 +1165,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
     }
   });
   const phoneActions = new PhoneActions();
-  const handoffs = new AndroidHandoffs(ledger.database, options.handoffPush);
+  const handoffs = new AndroidHandoffs(
+    ledger.database,
+    options.handoffPush,
+    options.phoneLineWakePush,
+  );
+  if (options.phoneLineWakePush) {
+    phoneLineControl.setWakeDevice?.((deviceId) => handoffs.sendPhoneLineWake(deviceId));
+  }
   const routines = ledger.reminders.routineRunner(options.routineExecutors ?? {}, {
     ...(options.routineOwner && { owner: options.routineOwner }),
     onReconcile: (now) => ledger.routineTranscripts.prune(now),
@@ -3155,10 +3189,19 @@ export function createControlService(options: ControlServiceOptions = {}) {
             } else if (typeof ownerPassphrase === "string") {
               await phoneLinePassphrase.setPassphrase(ownerPassphrase);
             }
+            phoneLineControl.configureDevices?.({
+              fullLineDeviceId: saved.fullLineDeviceId,
+              outboundCompanionDeviceId: saved.outboundCompanionDeviceId,
+              defaultOutboundDeviceRole: saved.defaultOutboundDeviceRole,
+            });
             phoneLineControl.notifySettingsUpdated?.({
               revision: saved.revision,
               answerRingDelay: saved.answerRingDelay,
               audioBackend: saved.audioBackend,
+              allowBluetoothListenIn: saved.allowBluetoothListenIn,
+              fullLineDeviceId: saved.fullLineDeviceId,
+              outboundCompanionDeviceId: saved.outboundCompanionDeviceId,
+              defaultOutboundDeviceRole: saved.defaultOutboundDeviceRole,
             });
             return json(await snapshot(saved));
           } catch (error) {
@@ -3603,6 +3646,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         url.pathname === "/v1/phone-line/active-call" ||
         url.pathname === "/v1/phone-line/active-call/whisper" ||
         url.pathname === "/v1/phone-line/active-call/hangup" ||
+        url.pathname === "/v1/phone-line/active-call/take-over" ||
         url.pathname === "/v1/phone-line/bridge-health"
       ) {
         if (authenticated.kind !== "admin") {
@@ -3720,16 +3764,23 @@ export function createControlService(options: ControlServiceOptions = {}) {
             callDirection !== undefined ||
             outboundBrief !== undefined;
           if (requestsPhoneCall && authenticated.kind === "device") {
-            const authorizedPhoneLineDeviceId = phoneLineControl.authorizedDeviceId();
+            const role = phoneLineControl.deviceRole(authenticated.deviceId);
+            if (role === "disabled") {
+              return errorResponse(
+                "forbidden",
+                !phoneLineControl.hasAnyAuthorizedDevice()
+                  ? "Phone-line sessions require an explicitly pinned authorizedDeviceId (OVERSEER_PHONE_LINE_DEVICE_ID)"
+                  : "This Android device is not authorized for phone-line sessions",
+                403,
+              );
+            }
             if (
-              !authorizedPhoneLineDeviceId ||
-              authenticated.deviceId !== authorizedPhoneLineDeviceId
+              role === "outbound_companion" &&
+              (sessionChannel !== "phone_call" || callDirection !== "outbound")
             ) {
               return errorResponse(
                 "forbidden",
-                !authorizedPhoneLineDeviceId
-                  ? "Phone-line sessions require an explicitly pinned authorizedDeviceId (OVERSEER_PHONE_LINE_DEVICE_ID)"
-                  : "This Android device is not authorized for phone-line sessions",
+                "Outbound companion devices may only start outbound phone_call sessions",
                 403,
               );
             }
@@ -3911,15 +3962,20 @@ export function createControlService(options: ControlServiceOptions = {}) {
               init.callDirection !== undefined ||
               init.outboundBrief !== undefined;
             if (requestsPhoneCall && data.principal.kind === "device") {
-              const authorizedPhoneLineDeviceId = phoneLineControl.authorizedDeviceId();
-              if (
-                !authorizedPhoneLineDeviceId ||
-                data.principal.deviceId !== authorizedPhoneLineDeviceId
-              ) {
+              const role = phoneLineControl.deviceRole(data.principal.deviceId);
+              if (role === "disabled") {
                 throw new Error(
-                  !authorizedPhoneLineDeviceId
+                  !phoneLineControl.hasAnyAuthorizedDevice()
                     ? "Phone-line sessions require an explicitly pinned authorizedDeviceId (OVERSEER_PHONE_LINE_DEVICE_ID)"
                     : "This Android device is not authorized for phone-line sessions",
+                );
+              }
+              if (
+                role === "outbound_companion" &&
+                (init.sessionChannel !== "phone_call" || init.callDirection !== "outbound")
+              ) {
+                throw new Error(
+                  "Outbound companion devices may only start outbound phone_call sessions",
                 );
               }
             }

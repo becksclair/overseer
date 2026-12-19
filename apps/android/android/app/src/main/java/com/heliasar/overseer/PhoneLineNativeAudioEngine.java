@@ -50,11 +50,92 @@ final class PhoneLineNativeAudioEngine {
     static final String TX_STRATEGY_CALL_ASSISTANT = "usage_call_assistant";
 
     // Mirrors of Android AudioDeviceInfo / AudioFormat / Process constants for pure JVM unit tests.
+    static final int AUDIO_DEVICE_TYPE_BUILTIN_EARPIECE = 1;
+    static final int AUDIO_DEVICE_TYPE_BLUETOOTH_SCO = 7;
     static final int AUDIO_DEVICE_TYPE_TELEPHONY = 18;
+    static final int AUDIO_DEVICE_TYPE_BLE_HEADSET = 26;
     static final int CHANNEL_OUT_MONO_MASK = 4;
     static final int CHANNEL_OUT_STEREO_MASK = 12;
     static final int UID_ROOT = 0;
     static final int UID_SHELL = 2000;
+
+    record CommunicationDeviceCandidate(int id, int type, String productName) {}
+
+    record BluetoothRoutingDecision(
+        boolean shouldSwitch,
+        int targetDeviceId,
+        int targetDeviceType,
+        String reason
+    ) {
+        static BluetoothRoutingDecision keep(String reason) {
+            return new BluetoothRoutingDecision(false, -1, 0, reason);
+        }
+
+        static BluetoothRoutingDecision switchTo(int id, int type, String reason) {
+            return new BluetoothRoutingDecision(true, id, type, reason);
+        }
+    }
+
+    static boolean isBluetoothCommunicationDeviceType(int deviceType) {
+        return deviceType == AUDIO_DEVICE_TYPE_BLUETOOTH_SCO
+            || deviceType == AUDIO_DEVICE_TYPE_BLE_HEADSET;
+    }
+
+    /**
+     * Pure-Java Bluetooth listen-in communication routing policy:
+     * - {@code allowBluetoothListenIn == false} (default): explicitly routes communication audio
+     *   to {@code TYPE_BUILTIN_EARPIECE} so Galaxy Buds / Wear OS watch are not hijacked.
+     * - {@code allowBluetoothListenIn == true}: preserves an active Bluetooth route or selects a
+     *   connected Bluetooth SCO / BLE headset so the owner can passively listen in.
+     */
+    static BluetoothRoutingDecision planCommunicationDeviceRoute(
+        boolean allowBluetoothListenIn,
+        CommunicationDeviceCandidate currentDevice,
+        java.util.List<CommunicationDeviceCandidate> availableDevices
+    ) {
+        java.util.List<CommunicationDeviceCandidate> devices =
+            availableDevices != null ? availableDevices : java.util.List.of();
+
+        if (!allowBluetoothListenIn) {
+            if (currentDevice != null
+                    && currentDevice.type() == AUDIO_DEVICE_TYPE_BUILTIN_EARPIECE) {
+                return BluetoothRoutingDecision.keep("already_earpiece");
+            }
+            for (CommunicationDeviceCandidate candidate : devices) {
+                if (candidate != null && candidate.type() == AUDIO_DEVICE_TYPE_BUILTIN_EARPIECE) {
+                    return BluetoothRoutingDecision.switchTo(
+                        candidate.id(),
+                        candidate.type(),
+                        "block_bluetooth_route_to_earpiece"
+                    );
+                }
+            }
+            return BluetoothRoutingDecision.keep("earpiece_unavailable");
+        }
+
+        if (currentDevice != null && isBluetoothCommunicationDeviceType(currentDevice.type())) {
+            return BluetoothRoutingDecision.keep("keep_bluetooth_route");
+        }
+        CommunicationDeviceCandidate bleHeadset = null;
+        CommunicationDeviceCandidate scoHeadset = null;
+        for (CommunicationDeviceCandidate candidate : devices) {
+            if (candidate == null) continue;
+            if (candidate.type() == AUDIO_DEVICE_TYPE_BLE_HEADSET && bleHeadset == null) {
+                bleHeadset = candidate;
+            } else if (candidate.type() == AUDIO_DEVICE_TYPE_BLUETOOTH_SCO && scoHeadset == null) {
+                scoHeadset = candidate;
+            }
+        }
+        CommunicationDeviceCandidate preferredBt = bleHeadset != null ? bleHeadset : scoHeadset;
+        if (preferredBt != null) {
+            return BluetoothRoutingDecision.switchTo(
+                preferredBt.id(),
+                preferredBt.type(),
+                "select_bluetooth_listen_in"
+            );
+        }
+        return BluetoothRoutingDecision.keep("no_bluetooth_device");
+    }
 
     private static final double SOFT_LIMIT_KNEE = 0.85;
     private static final double INT16_SCALE = 32_768.0;
@@ -88,9 +169,12 @@ final class PhoneLineNativeAudioEngine {
     private final Object lifecycleLock = new Object();
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final AtomicBoolean muteRestored = new AtomicBoolean(true);
+    private final AtomicBoolean commRouteRestored = new AtomicBoolean(true);
 
     private AudioManager activeAudioManager;
     private boolean prevMicMute;
+    private boolean commRouteModified;
+    private AudioDeviceInfo prevCommDevice;
     private AudioTrack activeTxTrack;
     private AudioRecord activeRxRecord;
     private OutputStream activeRxOut;
@@ -382,6 +466,22 @@ final class PhoneLineNativeAudioEngine {
     /** Starts cellular RX ({@code VOICE_DOWNLINK}) and TX ({@code incall_music_uplink} / fallback) duplex. */
     @SuppressLint("MissingPermission")
     StartResult start(Context baseContext, OutputStream rxOut, InputStream txIn, int sampleRate) {
+        return start(baseContext, rxOut, txIn, sampleRate, false);
+    }
+
+    /**
+     * Starts cellular RX/TX duplex and applies the {@code allowBluetoothListenIn} communication
+     * audio routing policy (blocking Bluetooth hijack when {@code false}, preserving/selecting
+     * Bluetooth passive listen-in when {@code true}), always restoring on stop or failure.
+     */
+    @SuppressLint("MissingPermission")
+    StartResult start(
+        Context baseContext,
+        OutputStream rxOut,
+        InputStream txIn,
+        int sampleRate,
+        boolean allowBluetoothListenIn
+    ) {
         int rate = sampleRate > 0 ? sampleRate : DEFAULT_SAMPLE_RATE;
         synchronized (lifecycleLock) {
             if (running.get()) {
@@ -428,6 +528,10 @@ final class PhoneLineNativeAudioEngine {
             activeAudioManager = am;
             prevMicMute = am.isMicrophoneMute();
             muteRestored.set(false);
+            commRouteModified = false;
+            prevCommDevice = null;
+            commRouteRestored.set(false);
+            applyCommunicationDevicePolicy(am, allowBluetoothListenIn);
             try {
                 am.setMicrophoneMute(true);
             } catch (RuntimeException err) {
@@ -465,6 +569,7 @@ final class PhoneLineNativeAudioEngine {
             } catch (Throwable err) {
                 if (txTrack != null) releaseTrackQuietly(txTrack);
                 if (rxRecord != null) releaseRecordQuietly(rxRecord);
+                restoreCommunicationDevice();
                 restoreMicrophoneMute();
                 closeQuietly(rxOut);
                 closeQuietly(txIn);
@@ -543,6 +648,7 @@ final class PhoneLineNativeAudioEngine {
         if (rec != null) releaseRecordOnlyQuietly(rec);
         if (track != null) releaseTrackOnlyQuietly(track);
 
+        restoreCommunicationDevice();
         restoreMicrophoneMute();
     }
 
@@ -587,6 +693,71 @@ final class PhoneLineNativeAudioEngine {
         return lastError;
     }
 
+    private void applyCommunicationDevicePolicy(AudioManager am, boolean allowBluetoothListenIn) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || am == null) return;
+        try {
+            prevCommDevice = am.getCommunicationDevice();
+            CommunicationDeviceCandidate current = prevCommDevice != null
+                ? new CommunicationDeviceCandidate(
+                    prevCommDevice.getId(),
+                    prevCommDevice.getType(),
+                    prevCommDevice.getProductName() != null
+                        ? prevCommDevice.getProductName().toString()
+                        : ""
+                )
+                : null;
+            java.util.List<AudioDeviceInfo> available = am.getAvailableCommunicationDevices();
+            java.util.List<CommunicationDeviceCandidate> candidates = new java.util.ArrayList<>();
+            if (available != null) {
+                for (AudioDeviceInfo dev : available) {
+                    if (dev == null) continue;
+                    candidates.add(new CommunicationDeviceCandidate(
+                        dev.getId(),
+                        dev.getType(),
+                        dev.getProductName() != null ? dev.getProductName().toString() : ""
+                    ));
+                }
+            }
+            BluetoothRoutingDecision decision =
+                planCommunicationDeviceRoute(allowBluetoothListenIn, current, candidates);
+            if (!decision.shouldSwitch() || available == null) {
+                Log.i(TAG, "Communication audio route kept: " + decision.reason());
+                return;
+            }
+            for (AudioDeviceInfo dev : available) {
+                if (dev != null && dev.getId() == decision.targetDeviceId()) {
+                    boolean applied = am.setCommunicationDevice(dev);
+                    commRouteModified = applied;
+                    Log.i(
+                        TAG,
+                        "Communication audio route decision=" + decision.reason()
+                            + " type=" + dev.getType()
+                            + " applied=" + applied
+                    );
+                    return;
+                }
+            }
+        } catch (Throwable err) {
+            Log.w(TAG, "Unable to apply communication audio route policy: " + err.getMessage());
+        }
+    }
+
+    private void restoreCommunicationDevice() {
+        if (!commRouteRestored.compareAndSet(false, true)) return;
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return;
+        AudioManager am = activeAudioManager;
+        boolean modified = commRouteModified;
+        commRouteModified = false;
+        prevCommDevice = null;
+        if (am != null && modified) {
+            try {
+                am.clearCommunicationDevice();
+            } catch (RuntimeException err) {
+                Log.w(TAG, "Unable to clear communication device override: " + err.getMessage());
+            }
+        }
+    }
+
     private void restoreMicrophoneMute() {
         if (!muteRestored.compareAndSet(false, true)) return;
         AudioManager am = activeAudioManager;
@@ -596,6 +767,30 @@ final class PhoneLineNativeAudioEngine {
             } catch (RuntimeException err) {
                 Log.w(TAG, "Unable to restore physical microphone mute: " + err.getMessage());
             }
+        }
+    }
+
+    /** Explicitly unmutes the physical mic and clears any communication device override on Take Over. */
+    static void restoreForOwnerTakeOver(Context context) {
+        if (context == null) return;
+        try {
+            AudioManager am = context.getSystemService(AudioManager.class);
+            if (am != null) {
+                try {
+                    am.setMicrophoneMute(false);
+                } catch (RuntimeException err) {
+                    Log.w(TAG, "Unable to unmute mic on Take Over: " + err.getMessage());
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    try {
+                        am.clearCommunicationDevice();
+                    } catch (RuntimeException err) {
+                        Log.w(TAG, "Unable to clear communication device on Take Over: " + err.getMessage());
+                    }
+                }
+            }
+        } catch (Throwable err) {
+            Log.w(TAG, "Audio restore on Take Over failed: " + err.getMessage());
         }
     }
 

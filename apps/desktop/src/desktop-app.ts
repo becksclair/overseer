@@ -396,6 +396,16 @@ const phoneTestBypassInput = element<HTMLInputElement>("#settings-phone-test-byp
 const phonePaCalendarNameInput = element<HTMLInputElement>("#settings-phone-pa-calendar-name");
 const phoneRingDelayInput = element<HTMLInputElement>("#settings-phone-ring-delay");
 const phoneAudioBackendSelect = element<HTMLSelectElement>("#settings-phone-audio-backend");
+const phoneFullLineDeviceSelect = element<HTMLSelectElement>("#settings-phone-full-line-device");
+const phoneOutboundCompanionDeviceSelect = element<HTMLSelectElement>(
+  "#settings-phone-outbound-companion-device",
+);
+const phoneDefaultOutboundRoleSelect = element<HTMLSelectElement>(
+  "#settings-phone-default-outbound-role",
+);
+const phoneAllowBluetoothListenInInput = element<HTMLInputElement>(
+  "#settings-phone-allow-bluetooth-listen-in",
+);
 const phoneLineNote = element<HTMLElement>("#settings-phone-line-note");
 const phoneLineSaveButton = element<HTMLButtonElement>("#save-phone-line-settings");
 const learningStatus = element<HTMLUListElement>("#learning-status");
@@ -519,6 +529,7 @@ let defaultsSettings: VoiceSettings | undefined;
 let settingsPersonas: PhoneLinePersonaOption[] = [];
 let phoneLineOwnerNumbers: string[] = [];
 let phoneLinePaCalendarId: string | null = null;
+let phoneLineEnrolledDevices: Array<{ deviceId: string; displayName: string; status: string }> = [];
 /** The selected operator model's reasoning option id, when T3 describes one. */
 let reasoningOptionId: string | undefined;
 const desktopClientId = localStorage.getItem("overseer.desktop.clientId") ?? crypto.randomUUID();
@@ -847,8 +858,35 @@ function renderPhoneLineOwnerNumbers(disabled = false) {
   }
 }
 
+function populatePhoneLineDeviceSelect(
+  selectElement: HTMLSelectElement,
+  selectedId: string | null,
+  emptyLabel: string,
+) {
+  selectElement.replaceChildren();
+  option(selectElement, "", emptyLabel);
+  const activeDevices = phoneLineEnrolledDevices.filter((device) => device.status === "active");
+  for (const device of activeDevices) {
+    option(
+      selectElement,
+      device.deviceId,
+      `${device.displayName} (${device.deviceId.slice(0, 8)})`,
+    );
+  }
+  if (selectedId && !activeDevices.some((device) => device.deviceId === selectedId)) {
+    option(selectElement, selectedId, `${selectedId} (saved)`);
+  }
+  selectElement.value = selectedId ?? "";
+  refreshEnhancedSelect(selectElement);
+}
+
 function readPhoneLineDraft(): PhoneLineDraft {
   const parsedDelay = Number.parseInt(phoneRingDelayInput.value, 10);
+  const defaultOutboundDeviceRole =
+    phoneDefaultOutboundRoleSelect.value === "full_line" ||
+    phoneDefaultOutboundRoleSelect.value === "outbound_companion"
+      ? phoneDefaultOutboundRoleSelect.value
+      : "auto";
   return {
     inboundPersonaId: phoneInboundPersonaSelect.value,
     inboundVoice:
@@ -871,6 +909,10 @@ function readPhoneLineDraft(): PhoneLineDraft {
       phoneAudioBackendSelect.value === "native" || phoneAudioBackendSelect.value === "vocalis"
         ? phoneAudioBackendSelect.value
         : "auto",
+    fullLineDeviceId: phoneFullLineDeviceSelect.value.trim() || null,
+    outboundCompanionDeviceId: phoneOutboundCompanionDeviceSelect.value.trim() || null,
+    defaultOutboundDeviceRole,
+    allowBluetoothListenIn: phoneAllowBluetoothListenInInput.checked,
     passphraseInput: phonePassphraseInput.value,
   };
 }
@@ -897,6 +939,10 @@ function setPhoneLineBusy(busy: boolean) {
     phonePaCalendarNameInput,
     phoneRingDelayInput,
     phoneAudioBackendSelect,
+    phoneFullLineDeviceSelect,
+    phoneOutboundCompanionDeviceSelect,
+    phoneDefaultOutboundRoleSelect,
+    phoneAllowBluetoothListenInInput,
     phoneLineSaveButton,
   ]) {
     control.disabled = busy;
@@ -931,6 +977,19 @@ const phoneLineSettings = phoneLineSettingsForm({
     phoneRingDelayInput.value = String(setting.answerRingDelay);
     phoneAudioBackendSelect.value = setting.audioBackend;
     refreshEnhancedSelect(phoneAudioBackendSelect);
+    populatePhoneLineDeviceSelect(
+      phoneFullLineDeviceSelect,
+      setting.fullLineDeviceId,
+      "None (environment default)",
+    );
+    populatePhoneLineDeviceSelect(
+      phoneOutboundCompanionDeviceSelect,
+      setting.outboundCompanionDeviceId,
+      "None",
+    );
+    phoneDefaultOutboundRoleSelect.value = setting.defaultOutboundDeviceRole;
+    refreshEnhancedSelect(phoneDefaultOutboundRoleSelect);
+    phoneAllowBluetoothListenInInput.checked = setting.allowBluetoothListenIn;
     phonePassphraseInput.placeholder = view.passphrasePlaceholder;
     phonePassphraseClearButton.hidden = !view.showClearPassphrase;
     setPhoneLineBusy(busy);
@@ -4128,15 +4187,36 @@ const refreshCameraSettings = () =>
   cameraSettings.load().catch((error) => {
     cameraSettingsNote.textContent = `Unavailable: ${error instanceof Error ? error.message : "camera settings request failed"}`;
   });
+const refreshPhoneLineEnrolledDevices = async () => {
+  try {
+    const result = await window.overseer.devices.list();
+    if (
+      result.available &&
+      typeof result.body === "object" &&
+      result.body !== null &&
+      Array.isArray((result.body as { devices?: unknown }).devices)
+    ) {
+      phoneLineEnrolledDevices = (
+        result.body as {
+          devices: Array<{ deviceId: string; displayName: string; status: string }>;
+        }
+      ).devices;
+    }
+  } catch {
+    // Device list is best-effort; saved device IDs remain preserved in the selects.
+  }
+};
 const refreshPhoneLineSettings = () =>
-  phoneLineSettings.load().catch((error) => {
-    setPhoneLineNote(
-      `Unavailable: ${error instanceof Error ? error.message : "phone line settings request failed"}`,
-      true,
-    );
-    if (!phoneLineSettings.current()) setPhoneLineBusy(true);
-    phoneLineSection.hidden = false;
-  });
+  refreshPhoneLineEnrolledDevices()
+    .then(() => phoneLineSettings.load())
+    .catch((error) => {
+      setPhoneLineNote(
+        `Unavailable: ${error instanceof Error ? error.message : "phone line settings request failed"}`,
+        true,
+      );
+      if (!phoneLineSettings.current()) setPhoneLineBusy(true);
+      phoneLineSection.hidden = false;
+    });
 const refreshDefaultsSettings = () =>
   loadSettings().catch((error) => {
     setSettingsStatus(

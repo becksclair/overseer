@@ -984,4 +984,171 @@ describe("PhoneLineControlBridge security & revocation hardening", () => {
 
     await sse.cancel();
   });
+
+  test("routes multi-device full_line and outbound_companion concurrently with role boundaries", async () => {
+    const COMPANION_ID = "galaxy-s26-ultra";
+    const UNASSIGNED_ID = "random-phone";
+    const { bridge } = makeBridge({
+      authorizedDeviceId: DEVICE_ID,
+      outboundCompanionDeviceId: COMPANION_ID,
+      defaultOutboundDeviceRole: "outbound_companion",
+      createCommandId: (() => {
+        let i = 0;
+        return () => `cmd-multi-${++i}`;
+      })(),
+      getLiveSettings: () => ({
+        revision: 7,
+        answerRingDelay: 2,
+        audioBackend: "native",
+        allowBluetoothListenIn: true,
+        fullLineDeviceId: DEVICE_ID,
+        outboundCompanionDeviceId: COMPANION_ID,
+        defaultOutboundDeviceRole: "outbound_companion",
+      }),
+    });
+
+    // Unassigned device remains strictly fail-closed (403).
+    const denied = await callRoute(bridge, "/v1/phone-line/commands/stream", {
+      principal: { kind: "device", deviceId: UNASSIGNED_ID },
+    });
+    expect(denied.status).toBe(403);
+
+    // Connect both full_line and outbound_companion concurrently.
+    const fullStream = await openStream(bridge, DEVICE_ID);
+    const compStream = await openStream(bridge, COMPANION_ID);
+
+    expect((await fullStream.sse.nextEvent())?.data).toMatchObject({
+      deviceId: DEVICE_ID,
+    });
+    expect((await fullStream.sse.nextEvent())?.data).toMatchObject({
+      deviceRole: "full_line",
+      allowBluetoothListenIn: true,
+    });
+    expect((await compStream.sse.nextEvent())?.data).toMatchObject({
+      deviceId: COMPANION_ID,
+    });
+    expect((await compStream.sse.nextEvent())?.data).toMatchObject({
+      deviceRole: "outbound_companion",
+      allowBluetoothListenIn: true,
+    });
+
+    // Default outbound role is outbound_companion -> place_call goes to companion!
+    const placePending = bridge.placeCall("+34912345678");
+    const compPlaceCmd = await readCommandEvent(compStream.sse);
+    expect(compPlaceCmd).toMatchObject({
+      type: "place_call",
+      phoneNumber: "+34912345678",
+    });
+    await callRoute(bridge, "/v1/phone-line/commands/ack", {
+      principal: { kind: "device", deviceId: COMPANION_ID },
+      body: ackBody(String(compPlaceCmd.commandId)),
+    });
+    expect((await placePending).ok).toBe(true);
+
+    // Companion reports active call -> send_dtmf & take_over route to companion automatically!
+    bridge.recordCallState(
+      callState({
+        callId: "companion-1",
+        state: "active",
+        direction: "outbound",
+        callerNumber: "+34912345678",
+        hasDialerRole: false,
+      }),
+      COMPANION_ID,
+      { kind: "device", deviceId: COMPANION_ID },
+    );
+    expect(bridge.currentCallState()?.callId).toBe("companion-1");
+
+    const takeOverPending = bridge.takeOverCall({ reason: "Owner picked up" });
+    const takeOverCmd = await readCommandEvent(compStream.sse);
+    expect(takeOverCmd).toMatchObject({
+      type: "take_over",
+      reason: "Owner picked up",
+    });
+    await callRoute(bridge, "/v1/phone-line/commands/ack", {
+      principal: { kind: "device", deviceId: COMPANION_ID },
+      body: ackBody(String(takeOverCmd.commandId)),
+    });
+    expect((await takeOverPending).ok).toBe(true);
+
+    // answer NEVER routes to outbound_companion; goes strictly to full_line!
+    const answerPending = bridge.answerCall({ callId: "inbound-1" });
+    const fullAnswerCmd = await readCommandEvent(fullStream.sse);
+    expect(fullAnswerCmd).toMatchObject({ type: "answer", callId: "inbound-1" });
+    await callRoute(bridge, "/v1/phone-line/commands/ack", {
+      principal: { kind: "device", deviceId: DEVICE_ID },
+      body: ackBody(String(fullAnswerCmd.commandId)),
+    });
+    expect((await answerPending).ok).toBe(true);
+
+    // Disabling companion via notifySettingsUpdated sends deviceRole: "disabled" and closes stream.
+    bridge.notifySettingsUpdated({
+      revision: 8,
+      answerRingDelay: 2,
+      audioBackend: "native",
+      allowBluetoothListenIn: false,
+      fullLineDeviceId: DEVICE_ID,
+      outboundCompanionDeviceId: null,
+      defaultOutboundDeviceRole: "full_line",
+    });
+    expect((await compStream.sse.nextEvent())?.data).toMatchObject({
+      deviceRole: "disabled",
+      allowBluetoothListenIn: false,
+    });
+    expect(await compStream.sse.nextEvent()).toBeNull();
+
+    await fullStream.sse.cancel();
+  });
+
+  test("wakes an offline sleeping device via FCM before dispatching place_call and times out if unreachable", async () => {
+    const COMPANION_ID = "sleeping-s26";
+    const wokenDevices: string[] = [];
+    const streamReady = Promise.withResolvers<Awaited<ReturnType<typeof openStream>>>();
+
+    const { bridge } = makeBridge({
+      authorizedDeviceId: undefined,
+      outboundCompanionDeviceId: COMPANION_ID,
+      defaultOutboundDeviceRole: "outbound_companion",
+      wakeWaitMs: 400,
+      createCommandId: () => "cmd-wake-1",
+      wakeDevice: async (deviceId) => {
+        wokenDevices.push(deviceId);
+        // Simulate phone waking from Doze and reconnecting SSE 25ms later.
+        setTimeout(() => {
+          void openStream(bridge, COMPANION_ID).then((handle) => {
+            streamReady.resolve(handle);
+          });
+        }, 25);
+        return true;
+      },
+    });
+
+    const placePromise = bridge.placeCall("+34912345678");
+    const streamHandle = await streamReady.promise;
+    expect(wokenDevices).toEqual([COMPANION_ID]);
+    const connected = await streamHandle.sse.nextEvent();
+    expect(connected?.event).toBe("connected");
+    const cmd = await readCommandEvent(streamHandle.sse);
+    expect(cmd).toMatchObject({ type: "place_call", phoneNumber: "+34912345678" });
+
+    await callRoute(bridge, "/v1/phone-line/commands/ack", {
+      principal: { kind: "device", deviceId: COMPANION_ID },
+      body: ackBody("cmd-wake-1"),
+    });
+    expect((await placePromise).ok).toBe(true);
+    await streamHandle.sse.cancel();
+
+    // Unreachable sleeping phone times out cleanly with device_offline.
+    const { bridge: offlineBridge } = makeBridge({
+      authorizedDeviceId: undefined,
+      outboundCompanionDeviceId: COMPANION_ID,
+      defaultOutboundDeviceRole: "outbound_companion",
+      wakeWaitMs: 60,
+      wakeDevice: async () => true,
+    });
+    await expect(offlineBridge.placeCall("+34912345678")).rejects.toMatchObject({
+      code: "device_offline",
+      status: 503,
+    });
+  });
 });

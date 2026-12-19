@@ -284,6 +284,35 @@ final class PhoneLineCallState {
         }
 
         /**
+         * Updates cellular call state strictly for an Overseer-initiated outbound companion call
+         * driven by {@code PreciseCallState} (never invoked for inbound or manual personal calls).
+         */
+        synchronized Snapshot updateFromCompanionOutbound(
+            String nextCallId,
+            String nextState,
+            String e164PhoneNumber,
+            long nowMs
+        ) {
+            if (STATE_IDLE.equals(nextState)) {
+                return clearToIdle(nowMs);
+            }
+            this.callId = nextCallId;
+            this.state = nextState;
+            this.direction = DIRECTION_OUTBOUND;
+            this.callerNumber = PhoneLineNumberNormalizer.normalizeE164(e164PhoneNumber, null);
+            this.callerDisplayName = null;
+            if (STATE_ACTIVE.equals(nextState) && this.connectTimeMillis == 0L) {
+                this.connectTimeMillis = nowMs;
+            } else if (STATE_DIALING.equals(nextState)) {
+                this.connectTimeMillis = 0L;
+            }
+            this.disconnectCauseLabel = null;
+            this.sequence++;
+            this.timestampMs = nowMs;
+            return snapshot();
+        }
+
+        /**
          * Updates cellular call state from {@code TelephonyCallback} fallback when
          * {@code InCallService} is not bound.
          */

@@ -3722,6 +3722,17 @@ async function loadSettings() {
       phoneLineController ? phoneLineController.getNativeAudioStatus() : Promise.resolve(null),
     requestShizukuPermission: () =>
       phoneLineController ? phoneLineController.requestShizukuPermission() : Promise.resolve(null),
+    currentDeviceId: androidDeviceId,
+    getCompanionStatus: () =>
+      phoneLineController ? phoneLineController.getCompanionStatus() : Promise.resolve(null),
+    configureCompanionMode: (enabled) =>
+      phoneLineController
+        ? phoneLineController.configureCompanionMode(enabled)
+        : Promise.resolve(null),
+    configureAllowBluetoothListenIn: (allow) =>
+      phoneLineController
+        ? phoneLineController.configureAllowBluetoothListenIn(allow)
+        : Promise.resolve(null),
   });
   if (!thread.identity && voiceCall.phase === "idle")
     setActiveAssistantName(personaName(defaults.settings.persona_id));

@@ -4948,6 +4948,50 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           }
           return { ok: true, ended: true };
         },
+        takeOverCall: async (sessionId, reason) => {
+          const conn = openAiConnections.get(sessionId);
+          if (!conn || conn.state !== "ready") {
+            activePhoneCalls.delete(sessionId);
+            return { ok: false, takenOver: false, reason: "No active phone call to take over." };
+          }
+          const bridge = options.phoneLineControl ?? service?.phoneLineControl;
+          if (!bridge) {
+            return {
+              ok: false,
+              takenOver: false,
+              reason: "Phone-line control bridge is unavailable for take over.",
+            };
+          }
+          const currentCallId = bridge.currentCallState()?.callId ?? undefined;
+          let ack;
+          try {
+            ack = await bridge.takeOverCall({
+              ...(currentCallId ? { callId: currentCallId } : {}),
+              reason,
+            });
+          } catch (error) {
+            return {
+              ok: false,
+              takenOver: false,
+              reason:
+                error instanceof Error && error.message
+                  ? error.message
+                  : "Could not send take over command to phone-line device.",
+            };
+          }
+          if (!ack.ok) {
+            return {
+              ok: false,
+              takenOver: false,
+              reason: ack.error ?? "Phone-line take over command was rejected.",
+            };
+          }
+          // Drop Marta's Realtime session while keeping the cellular call alive on the phone.
+          closeOpenAiConnection(sessionId, conn, false);
+          activePhoneCalls.delete(sessionId);
+          phoneCallSessions.delete(sessionId);
+          return { ok: true, takenOver: true };
+        },
       }),
       executeDeletion,
       retryDeletion,

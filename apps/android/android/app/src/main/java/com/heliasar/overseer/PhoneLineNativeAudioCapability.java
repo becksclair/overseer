@@ -156,9 +156,10 @@ final class PhoneLineNativeAudioCapability {
     }
 
     /**
-     * Native duplex audio activates ONLY when {@code ROLE_DIALER} is held, the cellular call has
-     * reached {@code STATE_ACTIVE}, the configured audio backend allows native ({@code auto} or
-     * {@code native}), and native capability is ready ({@code priv_app} or {@code shizuku}).
+     * Native duplex audio activates ONLY when either {@code ROLE_DIALER} is held OR an armed
+     * Overseer outbound companion call is active, the cellular call has reached {@code STATE_ACTIVE},
+     * the configured audio backend allows native ({@code auto} or {@code native}), and native
+     * capability is ready ({@code priv_app} or {@code shizuku}).
      */
     static boolean shouldActivateNative(
         String rawAudioBackend,
@@ -166,7 +167,17 @@ final class PhoneLineNativeAudioCapability {
         boolean hasDialerRole,
         String callState
     ) {
-        if (!hasDialerRole) return false;
+        return shouldActivateNative(rawAudioBackend, capability, hasDialerRole, false, callState);
+    }
+
+    static boolean shouldActivateNative(
+        String rawAudioBackend,
+        Status capability,
+        boolean hasDialerRole,
+        boolean companionOutboundArmedActive,
+        String callState
+    ) {
+        if (!hasDialerRole && !companionOutboundArmedActive) return false;
         if (!PhoneLineCallState.STATE_ACTIVE.equals(callState)) return false;
         if (BACKEND_VOCALIS.equals(normalizeBackend(rawAudioBackend))) return false;
         return capability != null

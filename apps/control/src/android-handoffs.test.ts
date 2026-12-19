@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { GoogleAuth } from "google-auth-library";
 import { AndroidHandoffs, HANDOFF_TTL_MS } from "./android-handoffs.ts";
-import { fcmHandoffPush } from "./handoff-push.ts";
+import { fcmHandoffPush, fcmPhoneLineWakePush } from "./handoff-push.ts";
 import { Ledger } from "./ledger.ts";
 import { createControlService } from "./service.ts";
 
@@ -175,6 +175,39 @@ describe("Android walking directions handoff", () => {
         android: { priority: "HIGH", ttl: expect.stringMatching(/^(599|600)s$/) },
       });
     } finally {
+      transport.mockRestore();
+      auth.mockRestore();
+    }
+  });
+
+  test("sendPhoneLineWake posts strictly zero-PII { phoneLineWake: uuid } at high priority", async () => {
+    const auth = spyOn(GoogleAuth.prototype, "getAccessToken").mockResolvedValue(
+      "test-access-token",
+    );
+    const transport = spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ name: "sent" }));
+    const ledger = new Ledger(":memory:");
+    try {
+      const phone = enroll(ledger, "Galaxy S26 Ultra");
+      const queue = new AndroidHandoffs(
+        ledger.database,
+        undefined,
+        fcmPhoneLineWakePush("test-project"),
+      );
+      expect(await queue.sendPhoneLineWake(phone)).toBe(false);
+      expect(queue.register(phone, "fcm-s26-token")).toBe(true);
+      expect(await queue.sendPhoneLineWake(phone)).toBe(true);
+
+      const [url, init] = transport.mock.calls[0]!;
+      expect(url).toBe("https://fcm.googleapis.com/v1/projects/test-project/messages:send");
+      const { message } = JSON.parse(String(init?.body));
+      expect(Object.keys(message.data)).toEqual(["phoneLineWake"]);
+      expect(message.data.phoneLineWake).toMatch(
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
+      );
+      expect(message.token).toBe("fcm-s26-token");
+      expect(message.android).toEqual({ priority: "HIGH", ttl: "60s" });
+    } finally {
+      ledger.close();
       transport.mockRestore();
       auth.mockRestore();
     }

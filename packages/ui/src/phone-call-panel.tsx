@@ -1,9 +1,18 @@
 import type {
   ActivePhoneCallSnapshot,
   PhoneLineHangupResponse,
+  PhoneLineTakeOverResponse,
   PhoneLineWhisperResponse,
 } from "@overseer/protocol";
-import { Phone, PhoneOff, Send, ShieldAlert, ShieldCheck, Radio } from "lucide-react";
+import {
+  Phone,
+  PhoneForwarded,
+  PhoneOff,
+  Send,
+  ShieldAlert,
+  ShieldCheck,
+  Radio,
+} from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { Button } from "./button.tsx";
@@ -12,12 +21,14 @@ export type PhoneCallPanelApi = {
   getActiveCall(): Promise<ActivePhoneCallSnapshot>;
   whisper(input: { instruction: string; sessionId?: string }): Promise<PhoneLineWhisperResponse>;
   hangup(input?: { reason?: string; sessionId?: string }): Promise<PhoneLineHangupResponse>;
+  takeOver?(input?: { reason?: string; sessionId?: string }): Promise<PhoneLineTakeOverResponse>;
 };
 
 export type PhoneCallPanelProps = {
   snapshot: ActivePhoneCallSnapshot | null;
   onWhisper: (instruction: string) => Promise<PhoneLineWhisperResponse>;
   onHangup: () => Promise<PhoneLineHangupResponse>;
+  onTakeOver?: () => Promise<PhoneLineTakeOverResponse>;
   showWhenIdle?: boolean;
 };
 
@@ -92,15 +103,18 @@ export function PhoneCallPanel({
   snapshot,
   onWhisper,
   onHangup,
+  onTakeOver,
   showWhenIdle = false,
 }: PhoneCallPanelProps) {
   const [whisperText, setWhisperText] = useState("");
   const [whisperBusy, setWhisperBusy] = useState(false);
   const [hangupBusy, setHangupBusy] = useState(false);
+  const [takeOverBusy, setTakeOverBusy] = useState(false);
   const [feedback, setFeedback] = useState<{ text: string; isError: boolean } | null>(null);
   const transcriptRef = useRef<HTMLDivElement | null>(null);
   const whisperInFlightRef = useRef(false);
   const hangupInFlightRef = useRef(false);
+  const takeOverInFlightRef = useRef(false);
   const inputId = useId();
 
   const snapshotSessionId = snapshot?.sessionId ?? null;
@@ -134,6 +148,7 @@ export function PhoneCallPanel({
         : null;
   const controlsDisabled =
     !snapshot.active || snapshot.phase === "ending" || snapshot.phase === "idle";
+  const showTakeOver = Boolean(onTakeOver && snapshot.nativeAudio?.active);
 
   const handleWhisperSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -142,8 +157,10 @@ export function PhoneCallPanel({
       !trimmed ||
       whisperBusy ||
       hangupBusy ||
+      takeOverBusy ||
       whisperInFlightRef.current ||
       hangupInFlightRef.current ||
+      takeOverInFlightRef.current ||
       controlsDisabled
     ) {
       return;
@@ -174,7 +191,14 @@ export function PhoneCallPanel({
   };
 
   const handleHangupClick = async () => {
-    if (hangupBusy || hangupInFlightRef.current || controlsDisabled) return;
+    if (
+      hangupBusy ||
+      takeOverBusy ||
+      hangupInFlightRef.current ||
+      takeOverInFlightRef.current ||
+      controlsDisabled
+    )
+      return;
     hangupInFlightRef.current = true;
     setHangupBusy(true);
     setFeedback(null);
@@ -196,6 +220,41 @@ export function PhoneCallPanel({
     } finally {
       hangupInFlightRef.current = false;
       setHangupBusy(false);
+    }
+  };
+
+  const handleTakeOverClick = async () => {
+    if (
+      !onTakeOver ||
+      takeOverBusy ||
+      hangupBusy ||
+      takeOverInFlightRef.current ||
+      hangupInFlightRef.current ||
+      controlsDisabled
+    ) {
+      return;
+    }
+    takeOverInFlightRef.current = true;
+    setTakeOverBusy(true);
+    setFeedback(null);
+    try {
+      const result = await onTakeOver();
+      if (result.ok) {
+        setFeedback({ text: "Call handed off to your phone.", isError: false });
+      } else {
+        setFeedback({
+          text: result.reason ?? "Could not take over call.",
+          isError: true,
+        });
+      }
+    } catch (error) {
+      setFeedback({
+        text: error instanceof Error ? error.message : "Could not take over call.",
+        isError: true,
+      });
+    } finally {
+      takeOverInFlightRef.current = false;
+      setTakeOverBusy(false);
     }
   };
 
@@ -226,17 +285,32 @@ export function PhoneCallPanel({
           </span>
         </div>
 
-        <Button
-          type="button"
-          variant="destructive"
-          size="sm"
-          className="phone-call-panel__hangup"
-          disabled={hangupBusy || controlsDisabled}
-          onClick={() => void handleHangupClick()}
-        >
-          <PhoneOff size={14} aria-hidden="true" />
-          <span>{hangupBusy ? "Ending…" : "Hang up"}</span>
-        </Button>
+        <div className="phone-call-panel__actions">
+          {showTakeOver && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="phone-call-panel__take-over"
+              disabled={takeOverBusy || hangupBusy || controlsDisabled}
+              onClick={() => void handleTakeOverClick()}
+            >
+              <PhoneForwarded size={14} aria-hidden="true" />
+              <span>{takeOverBusy ? "Handing off…" : "Take Over"}</span>
+            </Button>
+          )}
+          <Button
+            type="button"
+            variant="destructive"
+            size="sm"
+            className="phone-call-panel__hangup"
+            disabled={hangupBusy || takeOverBusy || controlsDisabled}
+            onClick={() => void handleHangupClick()}
+          >
+            <PhoneOff size={14} aria-hidden="true" />
+            <span>{hangupBusy ? "Ending…" : "Hang up"}</span>
+          </Button>
+        </div>
       </header>
 
       <div className="phone-call-panel__meta">
@@ -294,7 +368,7 @@ export function PhoneCallPanel({
           onChange={(event) => setWhisperText(event.target.value)}
           placeholder={`Whisper silently to ${personaLabel}…`}
           maxLength={1000}
-          disabled={whisperBusy || hangupBusy || controlsDisabled}
+          disabled={whisperBusy || hangupBusy || takeOverBusy || controlsDisabled}
           autoComplete="off"
         />
         <Button
@@ -303,7 +377,11 @@ export function PhoneCallPanel({
           size="sm"
           className="phone-call-panel__whisper-send"
           disabled={
-            whisperBusy || hangupBusy || controlsDisabled || whisperText.trim().length === 0
+            whisperBusy ||
+            hangupBusy ||
+            takeOverBusy ||
+            controlsDisabled ||
+            whisperText.trim().length === 0
           }
         >
           <Send size={14} aria-hidden="true" />
@@ -363,6 +441,17 @@ export function mountPhoneCallPanel(
           void refresh();
           return result;
         }}
+        {...(api.takeOver
+          ? {
+              onTakeOver: async () => {
+                const result = await api.takeOver!(
+                  snapshot?.sessionId ? { sessionId: snapshot.sessionId } : undefined,
+                );
+                void refresh();
+                return result;
+              },
+            }
+          : {})}
       />,
     );
   };

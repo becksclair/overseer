@@ -117,6 +117,10 @@ function makeSettings(overrides: Partial<PhoneLineSettingsRecord> = {}): PhoneLi
     paCalendarId: null,
     answerRingDelay: 2,
     audioBackend: "auto",
+    fullLineDeviceId: null,
+    outboundCompanionDeviceId: null,
+    defaultOutboundDeviceRole: "auto",
+    allowBluetoothListenIn: false,
     ...overrides,
   };
 }
@@ -135,7 +139,11 @@ class FakePhoneLineControl {
 
   async placeCall(
     phoneNumber: string,
-    _options?: { timeoutMs?: number },
+    _options?: {
+      timeoutMs?: number;
+      targetDeviceRole?: "auto" | "full_line" | "outbound_companion";
+      targetDeviceId?: string;
+    },
   ): Promise<PhoneLineCallCommandAck> {
     this.placeCalls.push(phoneNumber);
     if (!this.ackOk) {

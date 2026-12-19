@@ -10,8 +10,20 @@ import {
  * The owner spoken passphrase is NEVER stored here — it lives encrypted in `PhoneLinePassphraseStore`.
  */
 export type PhoneLineSettingsRecord = Omit<PhoneLineSettings, "hasOwnerPassphrase">;
-export type PhoneLineSettingsWrite = Omit<PhoneLineSettingsRecord, "revision" | "audioBackend"> & {
+export type PhoneLineSettingsWrite = Omit<
+  PhoneLineSettingsRecord,
+  | "revision"
+  | "audioBackend"
+  | "fullLineDeviceId"
+  | "outboundCompanionDeviceId"
+  | "defaultOutboundDeviceRole"
+  | "allowBluetoothListenIn"
+> & {
   audioBackend?: PhoneLineSettingsRecord["audioBackend"];
+  fullLineDeviceId?: PhoneLineSettingsRecord["fullLineDeviceId"];
+  outboundCompanionDeviceId?: PhoneLineSettingsRecord["outboundCompanionDeviceId"];
+  defaultOutboundDeviceRole?: PhoneLineSettingsRecord["defaultOutboundDeviceRole"];
+  allowBluetoothListenIn?: PhoneLineSettingsRecord["allowBluetoothListenIn"];
 };
 
 type PhoneLineSettingsRow = {
@@ -27,6 +39,10 @@ type PhoneLineSettingsRow = {
   pa_calendar_id: string | null;
   answer_ring_delay: number;
   audio_backend: string;
+  full_line_device_id: string | null;
+  outbound_companion_device_id: string | null;
+  default_outbound_device_role: string;
+  allow_bluetooth_listen_in: number;
   revision: number;
 };
 
@@ -46,6 +62,10 @@ export function migratePhoneLineSettings(database: Database): void {
       pa_calendar_id TEXT,
       answer_ring_delay INTEGER NOT NULL CHECK (answer_ring_delay BETWEEN 0 AND 10),
       audio_backend TEXT NOT NULL DEFAULT 'auto' CHECK (audio_backend IN ('auto', 'native', 'vocalis')),
+      full_line_device_id TEXT,
+      outbound_companion_device_id TEXT,
+      default_outbound_device_role TEXT NOT NULL DEFAULT 'auto' CHECK (default_outbound_device_role IN ('auto', 'full_line', 'outbound_companion')),
+      allow_bluetooth_listen_in INTEGER NOT NULL DEFAULT 0 CHECK (allow_bluetooth_listen_in IN (0, 1)),
       revision INTEGER NOT NULL CHECK (revision >= 1),
       updated_at TEXT NOT NULL
     ) STRICT;
@@ -53,9 +73,26 @@ export function migratePhoneLineSettings(database: Database): void {
   const existingColumns = database
     .query<{ name: string }, []>(`PRAGMA table_info(phone_line_settings)`)
     .all();
-  if (!existingColumns.some((column) => column.name === "audio_backend")) {
+  const hasColumn = (name: string) => existingColumns.some((column) => column.name === name);
+  if (!hasColumn("audio_backend")) {
     database.exec(
       `ALTER TABLE phone_line_settings ADD COLUMN audio_backend TEXT NOT NULL DEFAULT 'auto' CHECK (audio_backend IN ('auto', 'native', 'vocalis'))`,
+    );
+  }
+  if (!hasColumn("full_line_device_id")) {
+    database.exec(`ALTER TABLE phone_line_settings ADD COLUMN full_line_device_id TEXT`);
+  }
+  if (!hasColumn("outbound_companion_device_id")) {
+    database.exec(`ALTER TABLE phone_line_settings ADD COLUMN outbound_companion_device_id TEXT`);
+  }
+  if (!hasColumn("default_outbound_device_role")) {
+    database.exec(
+      `ALTER TABLE phone_line_settings ADD COLUMN default_outbound_device_role TEXT NOT NULL DEFAULT 'auto' CHECK (default_outbound_device_role IN ('auto', 'full_line', 'outbound_companion'))`,
+    );
+  }
+  if (!hasColumn("allow_bluetooth_listen_in")) {
+    database.exec(
+      `ALTER TABLE phone_line_settings ADD COLUMN allow_bluetooth_listen_in INTEGER NOT NULL DEFAULT 0 CHECK (allow_bluetooth_listen_in IN (0, 1))`,
     );
   }
   database
@@ -74,9 +111,13 @@ export function migratePhoneLineSettings(database: Database): void {
         pa_calendar_id,
         answer_ring_delay,
         audio_backend,
+        full_line_device_id,
+        outbound_companion_device_id,
+        default_outbound_device_role,
+        allow_bluetooth_listen_in,
         revision,
         updated_at
-      ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
+      ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
     )
     .run(
       DEFAULT_PHONE_LINE_SETTINGS.inboundPersonaId,
@@ -91,6 +132,10 @@ export function migratePhoneLineSettings(database: Database): void {
       DEFAULT_PHONE_LINE_SETTINGS.paCalendarId,
       DEFAULT_PHONE_LINE_SETTINGS.answerRingDelay,
       DEFAULT_PHONE_LINE_SETTINGS.audioBackend,
+      DEFAULT_PHONE_LINE_SETTINGS.fullLineDeviceId,
+      DEFAULT_PHONE_LINE_SETTINGS.outboundCompanionDeviceId,
+      DEFAULT_PHONE_LINE_SETTINGS.defaultOutboundDeviceRole,
+      DEFAULT_PHONE_LINE_SETTINGS.allowBluetoothListenIn ? 1 : 0,
       new Date().toISOString(),
     );
 }
@@ -111,6 +156,10 @@ export function readPhoneLineSettings(database: Database): PhoneLineSettingsReco
         pa_calendar_id,
         answer_ring_delay,
         audio_backend,
+        full_line_device_id,
+        outbound_companion_device_id,
+        default_outbound_device_role,
+        allow_bluetooth_listen_in,
         revision
       FROM phone_line_settings
       WHERE singleton = 1`,
@@ -131,6 +180,10 @@ export function readPhoneLineSettings(database: Database): PhoneLineSettingsReco
     paCalendarId: row.pa_calendar_id,
     answerRingDelay: row.answer_ring_delay,
     audioBackend: row.audio_backend,
+    fullLineDeviceId: row.full_line_device_id,
+    outboundCompanionDeviceId: row.outbound_companion_device_id,
+    defaultOutboundDeviceRole: row.default_outbound_device_role,
+    allowBluetoothListenIn: row.allow_bluetooth_listen_in === 1,
     hasOwnerPassphrase: false,
   });
   const { hasOwnerPassphrase: _ignored, ...record } = parsed;
@@ -155,6 +208,18 @@ export function writePhoneLineSettings(
   }
   const dedupedNumbers = [...new Set(next.ownerPhoneNumbers)];
   const nextAudioBackend = next.audioBackend ?? current.audioBackend;
+  const nextFullLineDeviceId =
+    next.fullLineDeviceId !== undefined ? next.fullLineDeviceId : current.fullLineDeviceId;
+  const nextOutboundCompanionDeviceId =
+    next.outboundCompanionDeviceId !== undefined
+      ? next.outboundCompanionDeviceId
+      : current.outboundCompanionDeviceId;
+  const nextDefaultOutboundDeviceRole =
+    next.defaultOutboundDeviceRole ?? current.defaultOutboundDeviceRole;
+  const nextAllowBluetoothListenIn =
+    next.allowBluetoothListenIn !== undefined
+      ? next.allowBluetoothListenIn
+      : current.allowBluetoothListenIn;
   const updated = database
     .query(
       `UPDATE phone_line_settings
@@ -170,6 +235,10 @@ export function writePhoneLineSettings(
            pa_calendar_id = ?,
            answer_ring_delay = ?,
            audio_backend = ?,
+           full_line_device_id = ?,
+           outbound_companion_device_id = ?,
+           default_outbound_device_role = ?,
+           allow_bluetooth_listen_in = ?,
            revision = revision + 1,
            updated_at = ?
        WHERE singleton = 1 AND revision = ?`,
@@ -187,6 +256,10 @@ export function writePhoneLineSettings(
       next.paCalendarId,
       next.answerRingDelay,
       nextAudioBackend,
+      nextFullLineDeviceId,
+      nextOutboundCompanionDeviceId,
+      nextDefaultOutboundDeviceRole,
+      nextAllowBluetoothListenIn ? 1 : 0,
       new Date().toISOString(),
       expectedRevision,
     );
@@ -198,6 +271,10 @@ export function writePhoneLineSettings(
   return {
     ...next,
     audioBackend: nextAudioBackend,
+    fullLineDeviceId: nextFullLineDeviceId,
+    outboundCompanionDeviceId: nextOutboundCompanionDeviceId,
+    defaultOutboundDeviceRole: nextDefaultOutboundDeviceRole,
+    allowBluetoothListenIn: nextAllowBluetoothListenIn,
     ownerPhoneNumbers: dedupedNumbers,
     revision: expectedRevision + 1,
   };
@@ -228,6 +305,10 @@ export function restorePhoneLineSettings(
            pa_calendar_id = ?,
            answer_ring_delay = ?,
            audio_backend = ?,
+           full_line_device_id = ?,
+           outbound_companion_device_id = ?,
+           default_outbound_device_role = ?,
+           allow_bluetooth_listen_in = ?,
            revision = revision + 1,
            updated_at = ?
        WHERE singleton = 1 AND revision = ?`,
@@ -245,6 +326,12 @@ export function restorePhoneLineSettings(
       previous.paCalendarId,
       previous.answerRingDelay,
       previous.audioBackend ?? DEFAULT_PHONE_LINE_SETTINGS.audioBackend,
+      previous.fullLineDeviceId ?? DEFAULT_PHONE_LINE_SETTINGS.fullLineDeviceId,
+      previous.outboundCompanionDeviceId ?? DEFAULT_PHONE_LINE_SETTINGS.outboundCompanionDeviceId,
+      previous.defaultOutboundDeviceRole ?? DEFAULT_PHONE_LINE_SETTINGS.defaultOutboundDeviceRole,
+      (previous.allowBluetoothListenIn ?? DEFAULT_PHONE_LINE_SETTINGS.allowBluetoothListenIn)
+        ? 1
+        : 0,
       new Date().toISOString(),
       committedRevision,
     );

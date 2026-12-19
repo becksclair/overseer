@@ -3,13 +3,33 @@ package com.heliasar.overseer;
 import androidx.annotation.NonNull;
 import com.google.firebase.messaging.FirebaseMessagingService;
 import com.google.firebase.messaging.RemoteMessage;
+import java.util.Map;
 
 public final class HandoffMessagingService extends FirebaseMessagingService {
+    static final String KEY_HANDOFF_ID = "handoffId";
+    static final String KEY_PHONE_LINE_WAKE = "phoneLineWake";
+
+    /**
+     * Strict zero-PII gate for phone-line Doze wake pushes:
+     * requires {@code data.size() == 1}, key {@code phoneLineWake}, and a valid opaque UUID value.
+     */
+    static String extractPhoneLineWakeId(Map<String, String> data) {
+        if (data == null || data.size() != 1) return null;
+        String wakeId = data.get(KEY_PHONE_LINE_WAKE);
+        return PhoneAction.validId(wakeId) ? wakeId : null;
+    }
+
     @Override public void onMessageReceived(@NonNull RemoteMessage message) {
-        if (message.getData().size() == 1) {
-            HandoffWorker.fetch(this, message.getData().get("handoffId"),
-                message.getPriority() == RemoteMessage.PRIORITY_HIGH);
+        Map<String, String> data = message.getData();
+        if (data.size() != 1) return;
+        if (data.containsKey(KEY_PHONE_LINE_WAKE)) {
+            if (extractPhoneLineWakeId(data) != null) {
+                PhoneLineCallController.getInstance(getApplicationContext()).onFcmWakeReceived();
+            }
+            return;
         }
+        HandoffWorker.fetch(this, data.get(KEY_HANDOFF_ID),
+            message.getPriority() == RemoteMessage.PRIORITY_HIGH);
     }
 
     @Override public void onNewToken(@NonNull String token) {

@@ -97,6 +97,7 @@ final class PhoneLineNativeWebRtcSession {
     private final String mode;
     private final String callerNumber;
     private final String callDirection;
+    private final boolean allowBluetoothListenIn;
     private final Listener listener;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService workerExecutor = Executors.newSingleThreadExecutor(r -> {
@@ -108,6 +109,8 @@ final class PhoneLineNativeWebRtcSession {
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private final AtomicBoolean endedNotified = new AtomicBoolean(false);
     private final AtomicBoolean drainedInitialRxBacklog = new AtomicBoolean(false);
+    private final java.util.concurrent.atomic.AtomicInteger activeDtmfCount =
+        new java.util.concurrent.atomic.AtomicInteger(0);
     private final ArrayBlockingQueue<byte[]> txQueue = new ArrayBlockingQueue<>(TX_QUEUE_CAPACITY);
 
     private volatile double outputGainDb = 0.0;
@@ -134,6 +137,18 @@ final class PhoneLineNativeWebRtcSession {
         String callDirection,
         Listener listener
     ) {
+        this(appContext, callId, mode, callerNumber, callDirection, false, listener);
+    }
+
+    PhoneLineNativeWebRtcSession(
+        Context appContext,
+        String callId,
+        String mode,
+        String callerNumber,
+        String callDirection,
+        boolean allowBluetoothListenIn,
+        Listener listener
+    ) {
         this.appContext = appContext.getApplicationContext();
         this.callId = callId;
         this.mode = mode;
@@ -142,7 +157,54 @@ final class PhoneLineNativeWebRtcSession {
             PhoneLineCallState.DIRECTION_OUTBOUND.equals(callDirection)
                 ? PhoneLineCallState.DIRECTION_OUTBOUND
                 : PhoneLineCallState.DIRECTION_INBOUND;
+        this.allowBluetoothListenIn = allowBluetoothListenIn;
         this.listener = listener;
+    }
+
+    /**
+     * Synthesizes ITU-T Q.23 dual-tone DTMF PCM16 frames directly into the native cellular TX
+     * uplink stream while temporarily suppressing AI TTS frames so IVR receivers decode cleanly.
+     */
+    PhoneLineDtmfPlayer.Result sendInBandDtmf(String digits, int toneDurationMs, int pauseMs) {
+        if (closed.get()) {
+            return PhoneLineDtmfPlayer.Result.failure("", "Native cellular duplex session is closed");
+        }
+        if (txOutputStream == null) {
+            return PhoneLineDtmfPlayer.Result.failure(
+                "",
+                "Native cellular TX uplink is not active yet"
+            );
+        }
+        activeDtmfCount.incrementAndGet();
+        try {
+            // Drain any stale queued TTS frames so the first tone reaches the IVR cleanly.
+            txQueue.clear();
+            final long frameNs = TimeUnit.MILLISECONDS.toNanos(PhoneLineInBandDtmfSynthesizer.FRAME_MS);
+            final long[] nextFrameDeadlineNs = { System.nanoTime() };
+            return PhoneLineInBandDtmfSynthesizer.streamSequence(
+                digits,
+                SAMPLE_RATE,
+                toneDurationMs,
+                pauseMs,
+                () -> closed.get() || txOutputStream == null,
+                frame -> {
+                    if (closed.get() || txOutputStream == null) return false;
+                    while (!txQueue.offer(frame, 50L, TimeUnit.MILLISECONDS)) {
+                        if (closed.get() || txOutputStream == null) return false;
+                    }
+                    nextFrameDeadlineNs[0] += frameNs;
+                    long remainingNs = nextFrameDeadlineNs[0] - System.nanoTime();
+                    if (remainingNs > 0L) {
+                        long ms = remainingNs / 1_000_000L;
+                        int nanos = (int) (remainingNs % 1_000_000L);
+                        Thread.sleep(ms, nanos);
+                    }
+                    return !closed.get();
+                }
+            );
+        } finally {
+            activeDtmfCount.decrementAndGet();
+        }
     }
 
     String callId() {
@@ -306,7 +368,8 @@ final class PhoneLineNativeWebRtcSession {
                     appContext,
                     new ParcelFileDescriptor.AutoCloseOutputStream(rxWrite),
                     new ParcelFileDescriptor.AutoCloseInputStream(txRead),
-                    SAMPLE_RATE
+                    SAMPLE_RATE,
+                    allowBluetoothListenIn
                 );
                 if (!result.ok()) {
                     throw new IllegalStateException(
@@ -349,7 +412,12 @@ final class PhoneLineNativeWebRtcSession {
                 }
                 String rawJson;
                 try {
-                    rawJson = bound.service().startDuplex(rxWrite, txRead, SAMPLE_RATE);
+                    rawJson = bound.service().startDuplex(
+                        rxWrite,
+                        txRead,
+                        SAMPLE_RATE,
+                        allowBluetoothListenIn
+                    );
                 } finally {
                     // Binder duplicated the remote FDs; close our local copies of the remote ends.
                     closeQuietly(rxWrite);
@@ -829,7 +897,7 @@ final class PhoneLineNativeWebRtcSession {
      */
     private final AudioTrackSink remoteAudioSink =
         (audioData, bitsPerSample, sampleRate, numberOfChannels, numberOfFrames, absoluteCaptureTimestampMs) -> {
-            if (closed.get() || bitsPerSample != 16 || numberOfFrames <= 0 || numberOfChannels <= 0) {
+            if (closed.get() || activeDtmfCount.get() > 0 || bitsPerSample != 16 || numberOfFrames <= 0 || numberOfChannels <= 0) {
                 return;
             }
             int totalBytes = numberOfFrames * numberOfChannels * 2;

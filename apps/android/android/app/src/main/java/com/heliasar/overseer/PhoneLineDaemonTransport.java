@@ -135,6 +135,23 @@ final class PhoneLineDaemonTransport {
         streamExecutor.execute(() -> runCommandStream(generation));
     }
 
+    /**
+     * Immediately starts or forces a fresh reconnect of the SSE command stream when woken from
+     * Android Doze by a high-priority FCM {@code phoneLineWake} push.
+     */
+    void nudgeForWake() {
+        if (!SecureCredentialPlugin.hasStoredEnrollment(appContext)) return;
+        long generation;
+        synchronized (streamLock) {
+            running = true;
+            reconnectAttempt = 0;
+            generation = ++streamGeneration;
+            cancelActiveStreamLocked();
+        }
+        queueCallStateUpload(controller.currentCallState(), true);
+        streamExecutor.execute(() -> runCommandStream(generation));
+    }
+
     void stop() {
         synchronized (streamLock) {
             running = false;
@@ -423,9 +440,9 @@ final class PhoneLineDaemonTransport {
     }
 
     /**
-     * Applies live phone-line settings pushed over the command SSE stream so {@code audioBackend}
-     * and {@code answerRingDelay} take effect immediately even when Capacitor WebView is asleep
-     * or after device reboot.
+     * Applies live phone-line settings pushed over the command SSE stream so {@code audioBackend},
+     * {@code answerRingDelay}, {@code allowBluetoothListenIn}, and {@code deviceRole} take effect
+     * immediately even when Capacitor WebView is asleep or after device reboot.
      */
     void applyRemoteSettings(JSONObject settings) {
         if (settings == null) return;
@@ -440,6 +457,15 @@ final class PhoneLineDaemonTransport {
             String backend = settings.optString("audioBackend", "").trim();
             if (!backend.isEmpty()) {
                 controller.configureAudioBackend(backend);
+            }
+        }
+        if (settings.has("allowBluetoothListenIn") && !settings.isNull("allowBluetoothListenIn")) {
+            controller.configureAllowBluetoothListenIn(settings.optBoolean("allowBluetoothListenIn", false));
+        }
+        if (settings.has("deviceRole") && !settings.isNull("deviceRole")) {
+            String role = settings.optString("deviceRole", "").trim();
+            if (!role.isEmpty()) {
+                controller.applyRemoteDeviceRole(role);
             }
         }
     }
@@ -493,6 +519,10 @@ final class PhoneLineDaemonTransport {
                     optNullableString(cmd, "callId"),
                     optNullableString(cmd, "reason"),
                     false
+                );
+                case "take_over" -> controller.takeOverCall(
+                    optNullableString(cmd, "callId"),
+                    optNullableString(cmd, "reason")
                 );
                 case "place_call" -> controller.placeCall(cmd.optString("phoneNumber", ""), false);
                 default -> PhoneLineCallController.CommandOutcome.failure("Unsupported command type: " + type);

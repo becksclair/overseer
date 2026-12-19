@@ -7,6 +7,7 @@ import {
   type PhoneLineCallCommand,
   type PhoneLineCallCommandAck,
   type PhoneLineCallStateEvent,
+  type PhoneLineDeviceRole,
   type PhoneLineNativeAudioMode,
   type PhoneLineNativeAudioTxStrategy,
   type PhoneLineSettings,
@@ -46,6 +47,14 @@ export type NativeAudioStatus = {
   audioBackend: PhoneLineAudioBackend;
 };
 
+export type CompanionModeStatus = {
+  companionModeEnabled: boolean;
+  deviceRole: PhoneLineDeviceRole;
+  allowBluetoothListenIn: boolean;
+  activeCompanionCall: boolean;
+  activeCompanionCallId: string | null;
+};
+
 export type NativePhoneLineCommandOutcome = {
   ok: boolean;
   callId?: string;
@@ -73,6 +82,15 @@ export type NativePhoneLineControlPlugin = {
   getNativeAudioStatus?(): Promise<NativeAudioStatus>;
   requestShizukuPermission?(): Promise<NativeAudioStatus>;
   configureAudioBackend?(options: { backend: PhoneLineAudioBackend }): Promise<NativeAudioStatus>;
+  getCompanionStatus?(): Promise<CompanionModeStatus>;
+  configureCompanionMode?(options: { enabled: boolean }): Promise<CompanionModeStatus>;
+  configureAllowBluetoothListenIn?(options: {
+    allow: boolean;
+  }): Promise<{ allowBluetoothListenIn: boolean }>;
+  takeOverCall?(options?: {
+    callId?: string;
+    reason?: string;
+  }): Promise<NativePhoneLineCommandOutcome>;
   answer(options?: { callId?: string }): Promise<NativePhoneLineCommandOutcome>;
   endCall(options?: { callId?: string; reason?: string }): Promise<NativePhoneLineCommandOutcome>;
   placeCall(options: { phoneNumber: string }): Promise<NativePhoneLineCommandOutcome>;
@@ -187,7 +205,7 @@ export class PhoneLineController {
   #lastCallState: PhoneLineCallStateEvent | null = null;
   #lastSyncedSettings:
     | (Pick<PhoneLineSettings, "answerRingDelay"> &
-        Partial<Pick<PhoneLineSettings, "audioBackend">>)
+        Partial<Pick<PhoneLineSettings, "audioBackend" | "allowBluetoothListenIn">>)
     | null = null;
   #reconnectAttempt = 0;
   #reconnectTimer: ReturnType<typeof setTimeout> | undefined;
@@ -253,43 +271,107 @@ export class PhoneLineController {
     return this.#plugin.configureAudioBackend({ backend });
   }
 
+  getCompanionStatus(): Promise<CompanionModeStatus | null> {
+    if (!this.#plugin.getCompanionStatus) return Promise.resolve(null);
+    return this.#plugin.getCompanionStatus();
+  }
+
+  async configureCompanionMode(enabled: boolean): Promise<CompanionModeStatus | null> {
+    if (!this.#plugin.configureCompanionMode) return null;
+    const status = await this.#plugin.configureCompanionMode({ enabled });
+    const role = await this.#plugin.getDialerRoleStatus().catch(() => ({
+      available: false,
+      held: false,
+      inCallServiceBound: false,
+    }));
+    await this.#applyDialerRoleChange(role, status);
+    return status;
+  }
+
+  configureAllowBluetoothListenIn(
+    allow: boolean,
+  ): Promise<{ allowBluetoothListenIn: boolean } | null> {
+    if (!this.#plugin.configureAllowBluetoothListenIn) return Promise.resolve(null);
+    return this.#plugin.configureAllowBluetoothListenIn({ allow });
+  }
+
+  takeOverCall(options?: {
+    callId?: string;
+    reason?: string;
+  }): Promise<NativePhoneLineCommandOutcome> {
+    if (!this.#plugin.takeOverCall) {
+      return Promise.resolve({
+        ok: false,
+        error: "Take over is not supported on this Android plugin version.",
+      });
+    }
+    return this.#plugin.takeOverCall(options);
+  }
+
   /**
-   * Re-checks `ROLE_DIALER` status (e.g. after returning from Android Default Apps settings or
-   * role prompt), starts/stops the bridge accordingly, and immediately re-syncs auto-answer
-   * settings so granting `ROLE_DIALER` activates auto-answer without another manual save.
+   * Re-checks `ROLE_DIALER` and Outbound Companion status (e.g. after returning from Android
+   * Default Apps settings or role prompt), starts/stops the bridge accordingly, and immediately
+   * re-syncs auto-answer and Bluetooth listen-in settings.
    */
   async refreshRoleAndSync(
     settings?: Pick<PhoneLineSettings, "answerRingDelay"> &
-      Partial<Pick<PhoneLineSettings, "audioBackend">>,
+      Partial<Pick<PhoneLineSettings, "audioBackend" | "allowBluetoothListenIn">>,
   ): Promise<DialerRoleStatus> {
     if (settings) {
       this.#lastSyncedSettings = {
         answerRingDelay: settings.answerRingDelay,
         ...(settings.audioBackend ? { audioBackend: settings.audioBackend } : {}),
+        ...(settings.allowBluetoothListenIn !== undefined
+          ? { allowBluetoothListenIn: settings.allowBluetoothListenIn }
+          : {}),
       };
       if (settings.audioBackend && this.#plugin.configureAudioBackend) {
         await this.#plugin
           .configureAudioBackend({ backend: settings.audioBackend })
           .catch((error) => this.#onError?.(error));
       }
+      if (
+        settings.allowBluetoothListenIn !== undefined &&
+        this.#plugin.configureAllowBluetoothListenIn
+      ) {
+        await this.#plugin
+          .configureAllowBluetoothListenIn({ allow: settings.allowBluetoothListenIn })
+          .catch((error) => this.#onError?.(error));
+      }
     }
-    const role = await this.#plugin.getDialerRoleStatus();
-    await this.#applyDialerRoleChange(role);
+    const [role, companion] = await Promise.all([
+      this.#plugin.getDialerRoleStatus(),
+      this.#plugin.getCompanionStatus
+        ? this.#plugin.getCompanionStatus().catch(() => null)
+        : Promise.resolve(null),
+    ]);
+    await this.#applyDialerRoleChange(role, companion);
     return role;
   }
 
   async syncSettings(
     settings: Pick<PhoneLineSettings, "answerRingDelay"> &
-      Partial<Pick<PhoneLineSettings, "audioBackend">>,
+      Partial<Pick<PhoneLineSettings, "audioBackend" | "allowBluetoothListenIn">>,
     options: { enabled?: boolean } = {},
   ): Promise<AutoAnswerStatus> {
     this.#lastSyncedSettings = {
       answerRingDelay: settings.answerRingDelay,
       ...(settings.audioBackend ? { audioBackend: settings.audioBackend } : {}),
+      ...(settings.allowBluetoothListenIn !== undefined
+        ? { allowBluetoothListenIn: settings.allowBluetoothListenIn }
+        : {}),
     };
     if (settings.audioBackend && this.#plugin.configureAudioBackend) {
       await this.#plugin
         .configureAudioBackend({ backend: settings.audioBackend })
+        .catch((error) => this.#onError?.(error));
+    }
+    if (
+      settings.allowBluetoothListenIn !== undefined &&
+      this.#plugin.configureAllowBluetoothListenIn
+    ) {
+      await this.#plugin
+        .configureAllowBluetoothListenIn({ allow: settings.allowBluetoothListenIn })
         .catch((error) => this.#onError?.(error));
     }
     const role = await this.#plugin.getDialerRoleStatus().catch(() => ({
@@ -366,9 +448,15 @@ export class PhoneLineController {
     this.#setStatus("stopped", null);
   }
 
-  async #applyDialerRoleChange(role: DialerRoleStatus): Promise<void> {
-    if (role.held) {
-      if (this.#lastSyncedSettings) {
+  async #applyDialerRoleChange(
+    role: DialerRoleStatus,
+    companion?: CompanionModeStatus | null,
+  ): Promise<void> {
+    const companionEligible = Boolean(
+      companion?.companionModeEnabled || companion?.deviceRole === "outbound_companion",
+    );
+    if (role.held || companionEligible) {
+      if (role.held && this.#lastSyncedSettings) {
         await this.#plugin
           .configureAutoAnswer({
             enabled: this.#lastSyncedSettings.answerRingDelay > 0,
@@ -537,6 +625,14 @@ export class PhoneLineController {
           break;
         case "route_audio":
           outcome = await this.#plugin.routeAudioToUsbHeadset({ route: command.route });
+          break;
+        case "take_over":
+          outcome = this.#plugin.takeOverCall
+            ? await this.#plugin.takeOverCall({
+                ...(command.callId ? { callId: command.callId } : {}),
+                ...(command.reason ? { reason: command.reason } : {}),
+              })
+            : { ok: false, error: "Take over is not supported on this Android build." };
           break;
       }
 

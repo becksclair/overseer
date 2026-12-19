@@ -112,6 +112,10 @@ describe("phone line settings migration and storage", () => {
       paCalendarId: null,
       answerRingDelay: 2,
       audioBackend: "auto",
+      fullLineDeviceId: null,
+      outboundCompanionDeviceId: null,
+      defaultOutboundDeviceRole: "auto",
+      allowBluetoothListenIn: false,
     });
 
     const columns = upgraded.database
@@ -171,6 +175,10 @@ describe("phone line settings HTTP routes", () => {
       paCalendarId: null,
       answerRingDelay: 2,
       audioBackend: "auto",
+      fullLineDeviceId: null,
+      outboundCompanionDeviceId: null,
+      defaultOutboundDeviceRole: "auto",
+      allowBluetoothListenIn: false,
       hasOwnerPassphrase: false,
     });
   });
@@ -791,5 +799,157 @@ describe("phone-line fail-closed device authorization and live settings SSE", ()
 
     abort.abort();
     await reader.cancel().catch(() => undefined);
+  });
+
+  test("persists multi-device & Bluetooth listen-in settings and preserves omitted fields on legacy PUT", async () => {
+    const { get, put } = makeService();
+    const firstPut = await put(
+      updateBody({
+        expectedRevision: 1,
+        fullLineDeviceId: "redmi-full",
+        outboundCompanionDeviceId: "s26-companion",
+        defaultOutboundDeviceRole: "outbound_companion",
+        allowBluetoothListenIn: true,
+      }),
+    );
+    expect(firstPut.status).toBe(200);
+    expect(await firstPut.json()).toMatchObject({
+      revision: 2,
+      fullLineDeviceId: "redmi-full",
+      outboundCompanionDeviceId: "s26-companion",
+      defaultOutboundDeviceRole: "outbound_companion",
+      allowBluetoothListenIn: true,
+    });
+
+    // Legacy client PUT omitting the 4 new optional fields MUST preserve stored values.
+    const legacyPut = await put(
+      updateBody({
+        expectedRevision: 2,
+        answerRingDelay: 3,
+      }),
+    );
+    expect(legacyPut.status).toBe(200);
+    expect(await legacyPut.json()).toMatchObject({
+      revision: 3,
+      answerRingDelay: 3,
+      fullLineDeviceId: "redmi-full",
+      outboundCompanionDeviceId: "s26-companion",
+      defaultOutboundDeviceRole: "outbound_companion",
+      allowBluetoothListenIn: true,
+    });
+    expect(await (await get()).json()).toMatchObject({
+      revision: 3,
+      fullLineDeviceId: "redmi-full",
+      outboundCompanionDeviceId: "s26-companion",
+      defaultOutboundDeviceRole: "outbound_companion",
+      allowBluetoothListenIn: true,
+    });
+  });
+
+  test("enforces outbound-only role boundary for outbound_companion devices on /v1/control and /v1/openai/calls", async () => {
+    const { dir, ledgerPath } = makeTempState();
+    const store = new PhoneLinePassphraseStore(dir);
+    const bridge = new PhoneLineControlBridge({
+      keepaliveIntervalMs: 0,
+      outboundCompanionDeviceId: "s26-companion",
+    });
+    const createdCalls: Array<Record<string, unknown>> = [];
+    const service = createControlService({
+      port: 0,
+      ledgerPath,
+      phoneLinePassphrase: store,
+      phoneLineControl: bridge,
+      authenticate: (request) => {
+        const auth = request.headers.get("authorization");
+        if (auth === "Bearer companion") return { kind: "device", deviceId: "s26-companion" };
+        if (auth === "Bearer other") return { kind: "device", deviceId: "other-phone" };
+        return false;
+      },
+      prepareSession: async () => ({
+        commit: () => undefined,
+        rollback: () => undefined,
+      }),
+      createOpenAiCall: async (input) => {
+        createdCalls.push(input as unknown as Record<string, unknown>);
+        return { answerSdp: "v=0\r\n" };
+      },
+    });
+    closers.push(() => {
+      bridge.close();
+      return service.close();
+    });
+
+    const openWs = (token: string, startFrame: Record<string, unknown>) =>
+      new Promise<Record<string, unknown>>((resolve, reject) => {
+        const ws = new WebSocket(`ws://127.0.0.1:${service.port}/v1/control`, {
+          headers: { Authorization: `Bearer ${token}` },
+        } as never);
+        ws.addEventListener("open", () => ws.send(JSON.stringify(startFrame)), { once: true });
+        ws.addEventListener(
+          "message",
+          ({ data }) => {
+            ws.close();
+            resolve(JSON.parse(String(data)) as Record<string, unknown>);
+          },
+          { once: true },
+        );
+        ws.addEventListener("error", (err) => reject(err), { once: true });
+      });
+
+    // Inbound phone_call on outbound_companion -> REJECTED on /v1/control!
+    const inboundWs = await openWs("companion", {
+      type: "start",
+      sessionId: "sess-comp-inbound",
+      provider: "openai",
+      owner: "android",
+      sessionChannel: "phone_call",
+      callDirection: "inbound",
+      callerNumber: "+34669910242",
+    });
+    expect(inboundWs.type).toBe("error");
+
+    // Outbound phone_call on outbound_companion -> ALLOWED on /v1/control!
+    const outboundWs = await openWs("companion", {
+      type: "start",
+      sessionId: "sess-comp-outbound",
+      provider: "openai",
+      owner: "android",
+      sessionChannel: "phone_call",
+      callDirection: "outbound",
+      callerNumber: "+34912345678",
+    });
+    expect(outboundWs.type).toBe("session");
+
+    // Inbound POST /v1/openai/calls on outbound_companion -> 403!
+    const inboundCall = await fetch(`http://127.0.0.1:${service.port}/v1/openai/calls`, {
+      method: "POST",
+      headers: { Authorization: "Bearer companion", "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sessionId: "sess-comp-outbound",
+        connectionEpoch: 1,
+        sdp: "v=0\r\n",
+        sessionChannel: "phone_call",
+        callDirection: "inbound",
+      }),
+    });
+    expect(inboundCall.status).toBe(403);
+
+    // Outbound POST /v1/openai/calls on outbound_companion -> 200 with recordCalls: false enforced!
+    const outboundCall = await fetch(`http://127.0.0.1:${service.port}/v1/openai/calls`, {
+      method: "POST",
+      headers: { Authorization: "Bearer companion", "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sessionId: "sess-comp-outbound",
+        connectionEpoch: 1,
+        sdp: "v=0\r\n",
+        sessionChannel: "phone_call",
+        callDirection: "outbound",
+        callerNumber: "+34912345678",
+        recordCalls: true,
+      }),
+    });
+    expect(outboundCall.status).toBe(200);
+    expect(createdCalls).toHaveLength(1);
+    expect(createdCalls[0]?.recordCalls).toBe(false);
   });
 });

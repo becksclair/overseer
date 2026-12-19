@@ -678,6 +678,7 @@ describe("isPhoneLineLiveWsMessage", () => {
     expect(isPhoneLineLiveWsMessage({ type: "phone_line.active_call.get" })).toBe(true);
     expect(isPhoneLineLiveWsMessage({ type: "phone_line.active_call.whisper" })).toBe(true);
     expect(isPhoneLineLiveWsMessage({ type: "phone_line.active_call.hangup" })).toBe(true);
+    expect(isPhoneLineLiveWsMessage({ type: "phone_line.active_call.take_over" })).toBe(true);
     for (const value of [
       null,
       undefined,
@@ -1736,5 +1737,67 @@ describe("enrolled Android phone-line device phone_call sessions", () => {
     });
     expect(endRes.status).toBe(200);
     expect(endedCalls).toEqual([{ sessionId: "phone-native-ok", connectionEpoch: 1 }]);
+  });
+
+  test("POST /v1/phone-line/active-call/take-over is admin-only and supports HTTP + WS take over", async () => {
+    const takeOvers: Array<{ reason: string; sessionId?: string }> = [];
+    const endpoint: PhoneLineLiveEndpoint = {
+      ...endpointHarness(),
+      takeOver: async (input) => {
+        takeOvers.push(input);
+        return { ok: true, sessionId: input.sessionId ?? "sess-call", takenOver: true };
+      },
+    };
+    const service = createControlService({
+      port: 0,
+      authenticate: (request) => {
+        const auth = request.headers.get("authorization");
+        if (auth === "Bearer admin") return { kind: "admin" };
+        if (auth === "Bearer device") return { kind: "device", deviceId: "dev-1" };
+        return false;
+      },
+      phoneLineLive: endpoint,
+    });
+    closers.push(() => service.close());
+    const base = `http://127.0.0.1:${service.port}`;
+
+    // Non-admin device rejected with 403.
+    const forbidden = await fetch(`${base}/v1/phone-line/active-call/take-over`, {
+      method: "POST",
+      headers: { Authorization: "Bearer device", "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    expect(forbidden.status).toBe(403);
+
+    // Admin succeeds with 200.
+    const okRes = await fetch(`${base}/v1/phone-line/active-call/take-over`, {
+      method: "POST",
+      headers: { Authorization: "Bearer admin", "Content-Type": "application/json" },
+      body: JSON.stringify({ sessionId: "sess-call", reason: "Owner picked up" }),
+    });
+    expect(okRes.status).toBe(200);
+    expect(await okRes.json()).toEqual({
+      ok: true,
+      sessionId: "sess-call",
+      takenOver: true,
+    });
+    expect(takeOvers).toEqual([{ sessionId: "sess-call", reason: "Owner picked up" }]);
+
+    // WS take_over RPC works cleanly.
+    const { events, handle } = wsHarness(endpoint);
+    expect(
+      await handle({
+        type: "phone_line.active_call.take_over",
+        requestId: "req-take-over",
+        sessionId: "sess-call",
+      }),
+    ).toBe(true);
+    expect(events[0]).toMatchObject({
+      type: "phone_line.active_call.response",
+      requestId: "req-take-over",
+      action: "take_over",
+      ok: true,
+      takeOver: { ok: true, sessionId: "sess-call", takenOver: true },
+    });
   });
 });
