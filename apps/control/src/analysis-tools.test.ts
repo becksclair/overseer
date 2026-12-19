@@ -834,17 +834,11 @@ test("analysis tools enrich timed telemetry with local clock formatting and huma
 
 test("buildAnalysisTurnSnapshot pre-hydrates grounded state, scrubs secrets, trims oversized history, and survives state errors", async () => {
   const secret = "sk-live-super-secret-value-999";
-  const affect = new AffectTraceRing();
-  affect.record("session-a", {
-    triggerReason: "blendshape_delta",
-    baselineReady: true,
-    perceivedState: { focused: 0.85, neutral: 0.15 },
-    topState: "focused",
-    socialAction: "soft_inquire",
-    effectiveAction: "none",
-    suppressedReason: "analysis_mode",
-    cueText: `keep voice gentle ${secret}`,
-    ownerGateStatus: "owner",
+  const spatial = new SpatialTraceRing();
+  spatial.record("session-a", {
+    timestampMs: Date.parse("2026-12-19T11:04:00.000Z"),
+    kind: "turn",
+    turnDescription: `looked east toward harbor ${secret}`,
   });
 
   const hugeEvents = Array.from({ length: 10 }, (_, index) => ({
@@ -860,7 +854,7 @@ test("buildAnalysisTurnSnapshot pre-hydrates grounded state, scrubs secrets, tri
       locale: "en",
       now: () => Date.parse("2026-12-19T11:05:00.000Z"),
       getSecrets: () => [secret],
-      affectTrace: affect,
+      spatialTrace: spatial,
       flightRecorder: {
         query: () => ({
           sessionId: "session-a",
@@ -883,8 +877,8 @@ test("buildAnalysisTurnSnapshot pre-hydrates grounded state, scrubs secrets, tri
   expect(text).toContain("snapshot>>>");
   expect(text).not.toContain(secret);
   expect(text).toContain("12:05 PM");
-  expect(text).toContain('"focused":0.85');
-  expect(text).toContain("keep voice gentle");
+  expect(text).toContain("looked east toward harbor");
+  expect(text).toContain('"recentSpatial"');
   expect(text.length).toBeLessThan(5_600);
   expect(text).toContain('"sessionState"');
 

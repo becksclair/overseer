@@ -201,6 +201,9 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
         },
         closeConnection: () => {},
         closeAll: () => {},
+        activateProviderLeg: () => {},
+        pauseProviderLeg: () => {},
+        setStandby: () => {},
         isActive: () => true,
       } as never,
       analysisMode: {

@@ -11,7 +11,6 @@ type StartRequest = {
   sessionId: string;
   connectionEpoch: number;
   facing: CameraFacing;
-  affectEnabled?: boolean;
   recordTrace?: boolean;
 };
 
@@ -502,15 +501,27 @@ test("forwards multi-face identityHint events only when faceCount >= 2 and posts
   ]);
 
   // 0 or 1 faces stay completely idle
+  onIdentityHint?.({ cameraId: "cam-11111111", faceCount: 0, boxes: [], atMs: 50 });
   onIdentityHint?.({ cameraId: "cam-11111111", faceCount: 1, atMs: 100 });
   expect(receivedHints).toHaveLength(0);
+  expect(await controls.postIdentityHint("cam-11111111", { faceCount: 0, atMs: 50 })).toEqual({
+    accepted: false,
+  });
   expect(await controls.postIdentityHint("cam-11111111", { faceCount: 1, atMs: 100 })).toEqual({
     accepted: false,
   });
   expect(postedHints).toHaveLength(0);
 
-  // 2+ faces forward cleanly
-  onIdentityHint?.({ cameraId: "cam-11111111", faceCount: 2, ownerFaceIndex: 0, atMs: 200 });
+  // 2+ faces (including iOS OwnerFaceCounter events with `boxes`) forward cleanly
+  onIdentityHint?.({
+    cameraId: "cam-11111111",
+    faceCount: 2,
+    boxes: [
+      { x: 0.1, y: 0.2, width: 0.2, height: 0.25 },
+      { x: 0.6, y: 0.2, width: 0.18, height: 0.22 },
+    ],
+    atMs: 200,
+  });
   expect(receivedHints).toHaveLength(1);
 
   const hintRes = await controls.postIdentityHint("cam-11111111", {

@@ -17,10 +17,12 @@ export type LiveCameraState = {
 export type NativeIdentityHintEvent = {
   cameraId?: string;
   faceCount: number;
+  boxes?: readonly OwnerFaceBox[];
   ownerFaceIndex?: number;
   ownerBox?: OwnerFaceBox;
   atMs: number;
 };
+export type NativeIdentityHintPost = Omit<NativeIdentityHintEvent, "cameraId" | "boxes">;
 export type NativeLiveCamera = {
   availability(): Promise<LiveCameraAvailability>;
   start(options: {
@@ -33,7 +35,7 @@ export type NativeLiveCamera = {
   stop(options?: { reason?: string }): Promise<{ stopped: boolean; traceDir?: string }>;
   postIdentityHint?(options: {
     cameraId: string;
-    hint: Omit<NativeIdentityHintEvent, "cameraId">;
+    hint: NativeIdentityHintPost;
   }): Promise<{ accepted: boolean }>;
   addListener(
     event: "state",
@@ -319,7 +321,7 @@ export function createLiveCameraControls(
     currentState: () => state,
     async postIdentityHint(
       cameraId: string,
-      hint: Omit<NativeIdentityHintEvent, "cameraId">,
+      hint: NativeIdentityHintPost,
     ): Promise<{ accepted: boolean }> {
       if (disposed || !pluginSupported || !native.postIdentityHint || hint.faceCount < 2) {
         return { accepted: false };

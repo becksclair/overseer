@@ -390,7 +390,7 @@ describe("AnalysisModeCoordinator", () => {
         analysisMode: true,
         standby: false,
         desktopAccess: { mode: "off", expired: false, held: false },
-        camera: { active: false, affectEnabled: false },
+        camera: { active: false },
         tasks: { active: null, waiting: null },
         availableReplayTools: ["get_daemon_health"],
       }),
