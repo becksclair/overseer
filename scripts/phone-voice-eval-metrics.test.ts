@@ -467,6 +467,20 @@ describe("unnecessary interruption detection", () => {
     expect(bargeIn.some((finding) => finding.kind === "spoke_during_incomplete_turn")).toBe(true);
   });
 
+  test("interleaved caller punctuation cannot split ongoing assistant speech", () => {
+    const findings = detectUnnecessaryInterruptions({
+      assistantLines: [line("assistant", "Un momento", 100)],
+      callerLines: [line("caller", "Estoy hablando.", 0)],
+      events: [
+        { at: 0, type: CALLER_DELTA, transcript: "Estoy hablando", startMs: 0, endMs: 1200 },
+        { at: 100, type: ASSISTANT_DELTA, transcript: "Un", startMs: 100, endMs: 300 },
+        { at: 200, type: CALLER_DELTA, transcript: ".", startMs: 1200, endMs: 1200 },
+        { at: 300, type: ASSISTANT_DELTA, transcript: " momento", startMs: 300, endMs: 500 },
+      ],
+    });
+    expect(findings[0]).toMatchObject({ kind: "spoke_during_incomplete_turn", durationMs: 400 });
+  });
+
   test("v11 price-change punctuation deltas and media gaps are not overlap evidence", () => {
     const v11PriceChange = detectUnnecessaryInterruptions({
       assistantLines: [line("assistant", ". ¿Me confirmas, por favor?", 25_032)],

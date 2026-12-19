@@ -376,7 +376,12 @@ function groupUtterancesBySpeaker(events: readonly EvalVoiceEvent[]): {
     if (currentSpeaker === "caller") callerRaw.push(current);
     else assistantRaw.push(current);
   };
+  const pendingPunctuation = { assistant: "", caller: "" };
   for (const delta of deltas) {
+    if (currentSpeaker && currentSpeaker !== delta.speaker && !hasSpeechContent(delta.text)) {
+      pendingPunctuation[delta.speaker] += delta.text;
+      continue;
+    }
     const speechDelta = hasSpeechContent(delta.text);
     const speechInterval: MediaInterval | undefined =
       speechDelta && delta.startMs !== undefined && delta.endMs !== undefined
@@ -394,8 +399,7 @@ function groupUtterancesBySpeaker(events: readonly EvalVoiceEvent[]): {
         if (delta.endMs !== undefined)
           current.endMs =
             current.endMs === undefined ? delta.endMs : Math.max(current.endMs, delta.endMs);
-        if (speechInterval)
-          current.speechIntervals = [...(current.speechIntervals ?? []), speechInterval];
+        if (speechInterval) (current.speechIntervals ??= []).push(speechInterval);
       }
       continue;
     }
@@ -403,11 +407,12 @@ function groupUtterancesBySpeaker(events: readonly EvalVoiceEvent[]): {
     current = {
       start: delta.at,
       end: delta.at,
-      text: delta.text,
+      text: pendingPunctuation[delta.speaker] + delta.text,
       ...(speechDelta && delta.startMs !== undefined ? { startMs: delta.startMs } : {}),
       ...(speechDelta && delta.endMs !== undefined ? { endMs: delta.endMs } : {}),
       ...(speechInterval ? { speechIntervals: [speechInterval] } : {}),
     };
+    pendingPunctuation[delta.speaker] = "";
     currentSpeaker = delta.speaker;
   }
   pushCurrent();
@@ -927,8 +932,6 @@ export function detectUnnecessaryInterruptions(input: {
   const holdMinGapMs = input.holdMinGapMs ?? 5_000;
   const holdGraceMs = input.holdGraceMs ?? 4_000;
 
-  // 1. Assistant barging in while the caller's media-clock speech is still in progress.
-  // Compare actual speech intervals so punctuation-only deltas and silent gaps are not overlap.
   for (const assistant of assistantUtterances) {
     const assistantIntervals = speechIntervalsOf(assistant, true);
     if (assistantIntervals.length === 0) continue;
