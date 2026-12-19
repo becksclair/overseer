@@ -67,7 +67,10 @@ function syntheticReport(
         text: "The overseer project is on bex/analysis-v2-coordinator.",
       });
     const text = answer(step);
-    if (text) heard.push({ label: scene.persona.displayName, text });
+    const privateExchange =
+      step.kind.startsWith("analysis-") ||
+      (step.kind === "restored-recall" && scene.variant === "plain");
+    if (text && !privateExchange) heard.push({ label: scene.persona.displayName, text });
     const companion = {
       active: step.kind !== "analysis-exit",
       selectedTurnId: "turn:s:2",
@@ -85,7 +88,13 @@ function syntheticReport(
       simulations: step.id === "analysis-policy" ? 1 : 0,
       pins: step.kind === "analysis-pin" ? 1 : 0,
     };
-    return { said: step.say, tookMs: 4_000, heard, analysisEvidence: [companion] };
+    return {
+      said: step.say,
+      tookMs: 4_000,
+      heard,
+      analysisEvidence: [companion],
+      outputTranscript: text,
+    };
   });
   report.turns = turns;
 
@@ -112,7 +121,10 @@ function syntheticReport(
       mode = step.kind === "analysis-enter" ? "analysis" : "restored";
       continue;
     }
-    const privateTurn = mode === "analysis" || step.kind === "restored-recall";
+    const privateTurn =
+      mode === "analysis" || (step.kind === "restored-recall" && scene.variant === "plain");
+    if (step.kind === "restored-recall" && scene.variant === "plain")
+      events.push({ type: "VoiceAnalysisModeChanged", payload: { active: false, swap: "exit" } });
     if (!privateTurn)
       events.push({
         type: "UserTurnFinal",

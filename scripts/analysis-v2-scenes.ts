@@ -336,7 +336,13 @@ export function validateAnalysisV2Report(
     checks.push({ id, step, status: outcome, evidence, detail });
   };
   const index = (id: string) => scene.steps.findIndex((step) => step.id === id);
-  const speech = scene.steps.map((_, i) => assistantText(turns[i], scene.persona.displayName));
+  const speech = scene.steps.map((step, i) => {
+    const displayed = assistantText(turns[i], scene.persona.displayName);
+    const output = textOf(asRecord(asArray(report.turns)[i])?.outputTranscript).trim();
+    if (kindIsAnalysis(step.kind) || (step.kind === "restored-recall" && scene.variant === "plain"))
+      return output;
+    return displayed;
+  });
   const answer = (id: string) => speech[index(id)] ?? "";
   const frames = (id: string) =>
     asArray(asRecord(asArray(report.turns)[index(id)])?.analysisEvidence)
@@ -383,7 +389,12 @@ export function validateAnalysisV2Report(
     "report.events",
     !exit
       ? "missing"
-      : swaps.length === 2 &&
+      : (scene.variant === "forget"
+          ? swaps.length === 2
+          : swaps.length === 3 &&
+            swaps[2]?.payload.active === false &&
+            swaps[2]?.payload.swap === "exit" &&
+            !swaps[2]?.payload.forget) &&
           swaps[1] === exit &&
           (exit.payload.forget === true) === (scene.variant === "forget"),
     "Exit matches " + scene.variant,
@@ -400,19 +411,24 @@ export function validateAnalysisV2Report(
       : tasks.length === 1 && tasks[0]! > users[0]! && tasks[0]! < users[1]!,
     "Exactly one accepted task on the first turn",
   );
+  const privateEvents =
+    events && enter && exit
+      ? events.slice(events.indexOf(enter) + 1, events.indexOf(swaps.at(-1)!))
+      : [];
   verify(
     "ledger.privacy",
     "all",
     "report.events",
     !events?.length
       ? "missing"
-      : !events.some(
-          (e) =>
-            (e.payload.analysis === true &&
-              typeof e.payload.text === "string" &&
-              !!e.payload.text) ||
-            containsPhrase(JSON.stringify(e.payload), scene.canary),
-        ),
+      : !privateEvents.some((e) => e.type === "AssistantTurnFinal" || e.type === "UserTurnFinal") &&
+          !events.some(
+            (e) =>
+              (e.payload.analysis === true &&
+                typeof e.payload.text === "string" &&
+                !!e.payload.text) ||
+              containsPhrase(JSON.stringify(e.payload), scene.canary),
+          ),
     "No diagnostic transcript or pin label in session_events",
   );
   verify(
@@ -429,7 +445,7 @@ export function validateAnalysisV2Report(
   verify(
     "analysis.answers",
     "all",
-    "report.turns[].heard",
+    "report.turns[].outputTranscript",
     !complete ? "missing" : !missing.length,
     "Missing answers: " + missing.join(", "),
   );
@@ -477,7 +493,7 @@ export function validateAnalysisV2Report(
   verify(
     "analysis.pin.ack",
     "analysis-pin",
-    "report.turns[].heard",
+    "report.turns[].outputTranscript",
     pin ? true : "missing",
     "Pin acknowledged by name",
   );
@@ -494,7 +510,7 @@ export function validateAnalysisV2Report(
   verify(
     "restored.recall",
     "restored-recall",
-    "report.turns[].heard",
+    scene.variant === "plain" ? "report.turns[].outputTranscript" : "report.turns[].heard",
     !recall
       ? "missing"
       : scene.variant === "plain"

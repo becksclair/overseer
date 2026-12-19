@@ -2799,6 +2799,9 @@ export async function placeCall(
         heard: after.entries.slice(seen.length),
         ...(selected.analysisEvidence && {
           analysisEvidence: await page.evaluate(`window.__analysisEvidence.splice(0)`),
+          outputTranscript: await page.evaluate(`(window.overseerSyntheticMic?.trace ?? [])
+            .filter(event => event.at >= ${startedAt} && event.type === "session.output_transcript.delta")
+            .map(event => event.transcript ?? "").join("")`),
         }),
       });
       said = [];
