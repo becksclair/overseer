@@ -1200,6 +1200,64 @@ test("adversarial numeric payloads compact structurally instead of slicing the J
   expect(fields.has("recentSpatial.entries")).toBe(true);
 });
 
+test("paired plugin and tool compaction omits only fields that were actually trimmed", async () => {
+  const text = await buildAnalysisTurnSnapshot(
+    depsWith({
+      now: () => Date.parse("2026-12-19T11:05:00.000Z"),
+      getSessionState: () => ({
+        ...snapshot,
+        plugins: {
+          enabled: Array.from({ length: 40 }, (_, index) => ({
+            name: `plugin-${index}-${"x".repeat(40)}`,
+            displayName: `Plugin ${index}`,
+            permissionTier: "allow_low_risk",
+            oauthStatus: "connected",
+          })),
+          activeSubagents: [],
+        },
+        boundSessionTools: Array.from({ length: 120 }, (_, index) => `tool_bound_${index}`),
+        availableReplayTools: [],
+      }),
+    }),
+  );
+
+  const payload = snapshotPayload(text);
+  expect(payload.length).toBeLessThanOrEqual(4_800);
+  const parsed = JSON.parse(payload) as {
+    omissions?: Array<{ field: string; omittedCount?: number; totalCount?: number }>;
+  };
+  const fields = new Set((parsed.omissions ?? []).map((item) => item.field));
+  expect(fields.has("sessionState.plugins.enabled")).toBe(true);
+  expect(fields.has("sessionState.plugins.activeSubagents")).toBe(false);
+  expect(fields.has("sessionState.availableReplayTools")).toBe(false);
+});
+
+test("oversized getSessionState failure preserves available:false instead of fabricating mode flags", async () => {
+  const oversized = {
+    message: "snapshot fetch failed",
+    samples: numericPayload(4_000, 1),
+  };
+  const text = await buildAnalysisTurnSnapshot(
+    depsWith({
+      now: () => Date.parse("2026-12-19T11:05:00.000Z"),
+      getSessionState: () => {
+        throw oversized;
+      },
+    }),
+  );
+
+  const payload = snapshotPayload(text);
+  expect(payload.length).toBeLessThanOrEqual(4_800);
+  const parsed = JSON.parse(payload) as {
+    sessionState: { available?: boolean; error?: unknown; analysisMode?: boolean };
+    omissions?: Array<{ field: string }>;
+  };
+  expect(parsed.sessionState.available).toBe(false);
+  expect(parsed.sessionState.analysisMode).toBeUndefined();
+  expect(JSON.stringify(parsed.sessionState.error)).toContain("snapshot fetch failed");
+  expect((parsed.omissions ?? []).some((item) => item.field === "sessionState.error")).toBe(true);
+});
+
 test("inspect_live_video returns grounded video/frame/WebRTC stats, scrubs secrets & coordinates, and degrades gracefully", async () => {
   const nowMs = Date.parse("2026-12-19T14:30:10.000Z");
   const frameMs = Date.parse("2026-12-19T14:30:08.500Z");

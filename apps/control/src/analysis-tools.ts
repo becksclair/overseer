@@ -958,26 +958,31 @@ function serializeBoundedSnapshot(snapshot: {
           );
         return clipped;
       });
-    const changed =
-      JSON.stringify(enabledPreview) !== JSON.stringify(enabledAll) ||
-      JSON.stringify(subagentPreview) !== JSON.stringify(subagentsAll);
-    if (changed) {
+    const enabledChanged = JSON.stringify(enabledPreview) !== JSON.stringify(enabledAll);
+    const subagentsChanged = JSON.stringify(subagentPreview) !== JSON.stringify(subagentsAll);
+    if (enabledChanged || subagentsChanged) {
       replaceSessionState({
         ...state,
-        plugins: { ...plugins, enabled: enabledPreview, activeSubagents: subagentPreview },
+        plugins: {
+          ...plugins,
+          ...(enabledChanged ? { enabled: enabledPreview } : {}),
+          ...(subagentsChanged ? { activeSubagents: subagentPreview } : {}),
+        },
       });
-      recordTrim(
-        "sessionState.plugins.enabled",
-        totals.enabledPlugins,
-        enabledPreview.length,
-        "inspect_session_state",
-      );
-      recordTrim(
-        "sessionState.plugins.activeSubagents",
-        totals.activeSubagents,
-        subagentPreview.length,
-        "inspect_subagents",
-      );
+      if (enabledChanged)
+        recordTrim(
+          "sessionState.plugins.enabled",
+          totals.enabledPlugins,
+          enabledPreview.length,
+          "inspect_session_state",
+        );
+      if (subagentsChanged)
+        recordTrim(
+          "sessionState.plugins.activeSubagents",
+          totals.activeSubagents,
+          subagentPreview.length,
+          "inspect_subagents",
+        );
       if (attempt()) return serialized;
     }
   }
@@ -1027,22 +1032,30 @@ function serializeBoundedSnapshot(snapshot: {
   }
   state = sessionState();
   if (state) {
-    const bound = asSnapshotArray(state.boundSessionTools) ?? [];
-    const replay = asSnapshotArray(state.availableReplayTools) ?? [];
-    if (bound.length > 0 || replay.length > 0) {
-      replaceSessionState({ ...state, boundSessionTools: [], availableReplayTools: [] });
-      recordTrim(
-        "sessionState.boundSessionTools",
-        totals.boundSessionTools,
-        0,
-        "inspect_session_state",
-      );
-      recordTrim(
-        "sessionState.availableReplayTools",
-        totals.availableReplayTools,
-        0,
-        "inspect_session_state",
-      );
+    const bound = asSnapshotArray(state.boundSessionTools);
+    const replay = asSnapshotArray(state.availableReplayTools);
+    const clearBound = bound !== undefined && bound.length > 0;
+    const clearReplay = replay !== undefined && replay.length > 0;
+    if (clearBound || clearReplay) {
+      replaceSessionState({
+        ...state,
+        ...(clearBound ? { boundSessionTools: [] } : {}),
+        ...(clearReplay ? { availableReplayTools: [] } : {}),
+      });
+      if (clearBound)
+        recordTrim(
+          "sessionState.boundSessionTools",
+          totals.boundSessionTools,
+          0,
+          "inspect_session_state",
+        );
+      if (clearReplay)
+        recordTrim(
+          "sessionState.availableReplayTools",
+          totals.availableReplayTools,
+          0,
+          "inspect_session_state",
+        );
       if (attempt()) return serialized;
     }
   }
@@ -1131,98 +1144,153 @@ function serializeBoundedSnapshot(snapshot: {
   // other field is dropped with an explicit omission instead of being cut mid-JSON.
   state = sessionState();
   if (state) {
-    const clip = (value: unknown, max: number) =>
-      typeof value === "string" ? clipSnapshotString(value, max) : value;
-    const boundedTask = (value: unknown) => {
-      const entry = asSnapshotRecord(value);
-      if (!entry) return null;
-      return {
-        ...(entry.taskId !== undefined ? { taskId: clip(entry.taskId, 80) } : {}),
-        ...(entry.commandId !== undefined ? { commandId: clip(entry.commandId, 80) } : {}),
-        ...(entry.state !== undefined ? { state: clip(entry.state, 40) } : {}),
-        ...(entry.instruction !== undefined
-          ? { instruction: clip(entry.instruction, SNAPSHOT_PREVIEW.coreInstructionChars) }
+    if (state.available === false) {
+      const compactError: SnapshotRecord = {
+        available: false,
+        ...(state.error !== undefined
+          ? {
+              error:
+                typeof state.error === "string"
+                  ? clipSnapshotString(state.error, SNAPSHOT_PREVIEW.coreInstructionChars)
+                  : clipSnapshotString(
+                      encodeSnapshotPayload(state.error),
+                      SNAPSHOT_PREVIEW.coreInstructionChars,
+                    ),
+            }
           : {}),
       };
-    };
-    const core: SnapshotRecord = {
-      sessionId: clip(state.sessionId, SNAPSHOT_PREVIEW.coreStringChars) ?? "unknown",
-      analysisMode: state.analysisMode === true,
-      standby: state.standby === true,
-    };
-    if (typeof state.register === "string")
-      core.register = clipSnapshotString(state.register, SNAPSHOT_PREVIEW.coreStringChars);
-    const desktop = asSnapshotRecord(state.desktopAccess);
-    if (desktop)
-      core.desktopAccess = {
-        mode: clip(desktop.mode, 40),
-        expired: desktop.expired === true,
-        held: desktop.held === true,
-        ...(desktop.appName !== undefined ? { appName: clip(desktop.appName, 80) } : {}),
-        ...(desktop.reason !== undefined ? { reason: clip(desktop.reason, 80) } : {}),
-      };
-    const camera = asSnapshotRecord(state.camera);
-    if (camera) {
-      const spatialSummary = camera.spatial;
-      const spatialFits =
-        spatialSummary !== undefined && encodeSnapshotPayload(spatialSummary).length <= 300;
-      core.camera = {
-        active: camera.active === true,
-        ...(spatialFits ? { spatial: spatialSummary } : {}),
-      };
-      if (spatialSummary !== undefined && !spatialFits)
-        mergeOmission(omissions, {
-          field: "sessionState.camera.spatial",
-          reason: "budget",
-          retrieveWith: "inspect_live_video",
-        });
-    }
-    const tasks = asSnapshotRecord(state.tasks);
-    if (tasks)
-      core.tasks = { active: boundedTask(tasks.active), waiting: boundedTask(tasks.waiting) };
-    const clock = asSnapshotRecord(state.clock);
-    if (clock)
-      core.clock = {
-        ...(clock.timeZone !== undefined ? { timeZone: clip(clock.timeZone, 80) } : {}),
-        ...(clock.localNow !== undefined ? { localNow: clip(clock.localNow, 80) } : {}),
-        ...(clock.localDate !== undefined ? { localDate: clip(clock.localDate, 40) } : {}),
-      };
-    const controls = asSnapshotRecord(state.voiceCallControls);
-    if (controls)
-      core.voiceCallControls = {
-        endVoiceCallBoundOnOperator: controls.endVoiceCallBoundOnOperator === true,
-        gatewayHangupRoutingEnabled: controls.gatewayHangupRoutingEnabled === true,
-        spokenFarewellClientActive: controls.spokenFarewellClientActive === true,
-      };
-    for (const key of Object.keys(state)) {
-      if (key in core) continue;
-      if (omissions.some((item) => item.field === `sessionState.${key}`)) continue;
+      replaceSessionState(compactError);
       mergeOmission(omissions, {
-        field: `sessionState.${key}`,
+        field: "sessionState.error",
         reason: "budget",
         retrieveWith: "inspect_session_state",
       });
+      if (attempt()) return serialized;
+    } else {
+      const clip = (value: unknown, max: number) =>
+        typeof value === "string" ? clipSnapshotString(value, max) : value;
+      const boundedTask = (value: unknown) => {
+        const entry = asSnapshotRecord(value);
+        if (!entry) return null;
+        return {
+          ...(entry.taskId !== undefined ? { taskId: clip(entry.taskId, 80) } : {}),
+          ...(entry.commandId !== undefined ? { commandId: clip(entry.commandId, 80) } : {}),
+          ...(entry.state !== undefined ? { state: clip(entry.state, 40) } : {}),
+          ...(entry.instruction !== undefined
+            ? { instruction: clip(entry.instruction, SNAPSHOT_PREVIEW.coreInstructionChars) }
+            : {}),
+        };
+      };
+      const core: SnapshotRecord = {
+        sessionId: clip(state.sessionId, SNAPSHOT_PREVIEW.coreStringChars) ?? "unknown",
+        analysisMode: state.analysisMode === true,
+        standby: state.standby === true,
+      };
+      if (typeof state.register === "string")
+        core.register = clipSnapshotString(state.register, SNAPSHOT_PREVIEW.coreStringChars);
+      const desktop = asSnapshotRecord(state.desktopAccess);
+      if (desktop)
+        core.desktopAccess = {
+          mode: clip(desktop.mode, 40),
+          expired: desktop.expired === true,
+          held: desktop.held === true,
+          ...(desktop.appName !== undefined ? { appName: clip(desktop.appName, 80) } : {}),
+          ...(desktop.reason !== undefined ? { reason: clip(desktop.reason, 80) } : {}),
+        };
+      const camera = asSnapshotRecord(state.camera);
+      if (camera) {
+        const spatialSummary = camera.spatial;
+        const spatialFits =
+          spatialSummary !== undefined && encodeSnapshotPayload(spatialSummary).length <= 300;
+        core.camera = {
+          active: camera.active === true,
+          ...(spatialFits ? { spatial: spatialSummary } : {}),
+        };
+        if (spatialSummary !== undefined && !spatialFits)
+          mergeOmission(omissions, {
+            field: "sessionState.camera.spatial",
+            reason: "budget",
+            retrieveWith: "inspect_live_video",
+          });
+      }
+      const tasks = asSnapshotRecord(state.tasks);
+      if (tasks)
+        core.tasks = { active: boundedTask(tasks.active), waiting: boundedTask(tasks.waiting) };
+      const clock = asSnapshotRecord(state.clock);
+      if (clock)
+        core.clock = {
+          ...(clock.timeZone !== undefined ? { timeZone: clip(clock.timeZone, 80) } : {}),
+          ...(clock.localNow !== undefined ? { localNow: clip(clock.localNow, 80) } : {}),
+          ...(clock.localDate !== undefined ? { localDate: clip(clock.localDate, 40) } : {}),
+        };
+      const controls = asSnapshotRecord(state.voiceCallControls);
+      if (controls)
+        core.voiceCallControls = {
+          endVoiceCallBoundOnOperator: controls.endVoiceCallBoundOnOperator === true,
+          gatewayHangupRoutingEnabled: controls.gatewayHangupRoutingEnabled === true,
+          spokenFarewellClientActive: controls.spokenFarewellClientActive === true,
+        };
+      for (const key of Object.keys(state)) {
+        if (key in core) continue;
+        const prefix = `sessionState.${key}.`;
+        let hadChildOmission = false;
+        for (const item of omissions) {
+          if (item.field.startsWith(prefix)) {
+            hadChildOmission = true;
+            if (item.totalCount !== undefined) item.omittedCount = item.totalCount;
+          }
+        }
+        if (hadChildOmission) continue;
+        if (omissions.some((item) => item.field === `sessionState.${key}`)) continue;
+        mergeOmission(omissions, {
+          field: `sessionState.${key}`,
+          reason: "budget",
+          retrieveWith: "inspect_session_state",
+        });
+      }
+      replaceSessionState(core);
+      if (attempt()) return serialized;
     }
-    replaceSessionState(core);
-    if (attempt()) return serialized;
   }
 
   // 8. Absolute floor for pathological inputs: bounded identity plus mode flags. It is always far
-  // below the budget, and the omission below points at the inspector for everything else.
+  // below the budget, and the collapsed omissions point at the inspectors for everything else.
   state = sessionState();
   payload = {
-    sessionState: {
-      sessionId:
-        typeof state?.sessionId === "string" ? clipSnapshotString(state.sessionId, 64) : "unknown",
-      analysisMode: state?.analysisMode === true,
-      standby: state?.standby === true,
-    },
+    sessionState:
+      state?.available === false
+        ? {
+            available: false,
+            ...(state.error !== undefined
+              ? {
+                  error:
+                    typeof state.error === "string"
+                      ? clipSnapshotString(state.error, 120)
+                      : clipSnapshotString(encodeSnapshotPayload(state.error), 120),
+                }
+              : {}),
+          }
+        : {
+            sessionId:
+              typeof state?.sessionId === "string"
+                ? clipSnapshotString(state.sessionId, 64)
+                : "unknown",
+            analysisMode: state?.analysisMode === true,
+            standby: state?.standby === true,
+          },
   };
-  mergeOmission(omissions, {
-    field: "sessionState",
-    reason: "budget",
-    retrieveWith: "inspect_session_state",
-  });
+  const topLevelOmissions: AnalysisOmission[] = [
+    {
+      field: "sessionState",
+      reason: "budget",
+      retrieveWith: "inspect_session_state",
+    },
+  ];
+  for (const field of ["recentFlightEvents.events", "recentSpatial.entries"] as const) {
+    const existing = omissions.find((item) => item.field === field);
+    if (existing) topLevelOmissions.push(existing);
+  }
+  omissions.splice(0, omissions.length, ...topLevelOmissions);
   attempt();
   while (serialized.length > MAX_PREHYDRATED_SNAPSHOT_CHARS && omissions.length > 0) {
     omissions.pop();
