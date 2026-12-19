@@ -184,9 +184,16 @@ describe("Desktop phone inbox UI wiring", () => {
     );
     expect(app).toContain("mountPhoneInbox");
     expect(app).toContain("createDesktopPhoneInboxApi(window.overseer.phoneInbox)");
-    expect(app).toMatch(
-      /if \(open\) \{\s*phoneInbox\.open\(\);\s*void phoneInbox\.refresh\(\)\.catch\(\(\) => undefined\);\s*\} else \{\s*phoneInbox\.close\(\);/,
+    const drawer = app.slice(
+      app.indexOf("function setChatDrawer("),
+      app.indexOf("setChatDrawer(false);"),
     );
+    expect(drawer).toContain("phoneInbox.refresh()");
+    expect(drawer).toContain("phoneInbox.close()");
+    expect(drawer).not.toContain("phoneInbox.open()");
+    const styles = readFileSync(resolve(desktopRoot, "../../packages/ui/src/styles.css"), "utf8");
+    expect(styles).toContain('@import "./phone-decision-card.css"');
+    expect(styles).toContain('@import "./phone-inbox.css"');
     expect(css).toContain("#phone-inbox-root:empty");
     expect(css).toContain('.chat-drawer[data-open="false"] #phone-inbox-root');
   });

@@ -491,7 +491,11 @@ select {
 .chat-drawer[data-open="false"] #phone-inbox-root {
   display: none;
 }
-#phone-inbox-root > * {
+#phone-inbox-root .phone-inbox-drawer-mount {
+  justify-items: end;
+}
+#phone-inbox-root .phone-inbox-drawer__trigger,
+#phone-inbox-root .phone-inbox-drawer {
   pointer-events: auto;
 }
 

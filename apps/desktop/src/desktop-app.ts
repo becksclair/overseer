@@ -1667,8 +1667,7 @@ function setChatDrawer(open: boolean, focus = false) {
   conversationContainer.inert = !open;
   conversationContainer.setAttribute("aria-hidden", String(!open));
   if (open) {
-    phoneInbox.open();
-    void phoneInbox.refresh().catch(() => undefined);
+    void phoneInbox.refresh();
   } else {
     phoneInbox.close();
   }
