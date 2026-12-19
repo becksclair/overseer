@@ -530,12 +530,17 @@ export class AndroidOpenAiMedia {
       };
     }
 
-    warm.consumed = true;
     this.assertCurrent();
     this.signalingStarted = true;
     const desiredInput = options.inputEnabled ?? true;
     this.#inputEnabled = desiredInput;
     this.#outputEnabled = true;
+
+    const revokeBeforeActivate = async () => {
+      if (warm.consumed) return;
+      warm.consumed = true;
+      await this.hooks.revokeConnection?.(warm.ticketId)?.catch?.(() => {});
+    };
 
     if (!warm.answerApplied) {
       await this.native.answer({ id: this.id, sdp: warm.answerSdp });
@@ -559,6 +564,7 @@ export class AndroidOpenAiMedia {
     try {
       await this.#ready;
       if (timedOut) {
+        await revokeBeforeActivate();
         return {
           ok: false,
           connectMode: "instant_connect_fallback",
@@ -573,6 +579,7 @@ export class AndroidOpenAiMedia {
 
     const providerSessionId = this.#providerSessionId;
     if (!providerSessionId) {
+      await revokeBeforeActivate();
       return {
         ok: false,
         connectMode: "instant_connect_fallback",
@@ -581,6 +588,7 @@ export class AndroidOpenAiMedia {
       };
     }
 
+    warm.consumed = true;
     const surface: CallConnectSurface = this.hooks.surface ?? "android";
     const activated = await this.hooks.activateConnection({
       sessionId: this.session.sessionId,

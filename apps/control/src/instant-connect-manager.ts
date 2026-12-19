@@ -57,7 +57,7 @@ export function buildInstantConnectSlotKey(input: InstantConnectSlotDescriptor):
   const principalKey = normalizeInstantConnectPrincipalKey(input.principalKey);
   const surface = input.surface;
   const mediaProfile: InstantConnectMediaProfile =
-    input.mediaProfile ?? (surface === "watch" ? "audio" : "video");
+    input.mediaProfile ?? resolveInstantConnectMediaProfile({ surface });
   return JSON.stringify([sessionId, principalKey, surface, mediaProfile]);
 }
 
@@ -848,7 +848,7 @@ export class InstantConnectManager {
     }
     const principalKey = normalizeInstantConnectPrincipalKey(input.principalKey);
     const mediaProfile: InstantConnectMediaProfile =
-      input.mediaProfile ?? (input.surface === "watch" ? "audio" : "video");
+      input.mediaProfile ?? resolveInstantConnectMediaProfile({ surface: input.surface });
     const slotKey = buildInstantConnectSlotKey({
       sessionId,
       principalKey,
