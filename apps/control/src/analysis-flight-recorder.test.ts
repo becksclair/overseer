@@ -63,6 +63,12 @@ test.each([
   ["phone_call.tool", "tool"],
   ["desktop.click", "desktop"],
   ["DESKTOP_EXPIRED", "desktop"],
+  ["computer_use.state", "desktop"],
+  ["computer_use.closed", "desktop"],
+  ["computer_use.speech", "desktop"],
+  ["computer_use.finished", "desktop"],
+  ["computer_use.stopped", "desktop"],
+  ["computer_use.run", "desktop"],
   ["brain.run_start", "brain"],
   ["report.withheld", "brain"],
   ["report.allowed", "brain"],
@@ -84,6 +90,19 @@ test.each([
   ["log.error", "other"],
 ] as [string, FlightRecorderCategory][])("categorizes %s as %s", (type, category) => {
   expect(categorizeFlightEvent(type)).toBe(category);
+});
+
+test("desktop category queries return the computer_use events desktop access records", () => {
+  const recorder = createRecorder();
+  note("computer_use.state", { session: "voice", enabled: true, available: true });
+  note("computer_use.run", { session: "voice", task: "cu", mode: "on" });
+  note("brain.run_start", { session: "voice" });
+  const desktop = recorder.query("voice", { category: "desktop" });
+  expect(desktop.events.map((event) => event.type)).toEqual([
+    "computer_use.state",
+    "computer_use.run",
+  ]);
+  expect(desktop.events.map((event) => event.category)).toEqual(["desktop", "desktop"]);
 });
 
 test("records judge, brain, tool and desktop events with structured payloads", async () => {
