@@ -188,7 +188,13 @@ public class SecureCredentialPlugin extends Plugin {
         foregroundChanged(active, false, 0L);
     }
 
+    static boolean canPrewarm() {
+        SecureCredentialPlugin plugin = current;
+        return plugin != null && plugin.foreground;
+    }
+
     public static void foregroundChanged(boolean active, boolean assistantLaunch, long assistantLaunchId) {
+        if (!active) NativeOpenAiMediaPlugin.closePrewarmedIfIdle();
         SecureCredentialPlugin plugin = current;
         if (plugin == null) return;
         plugin.foreground = active;
@@ -865,6 +871,7 @@ public class SecureCredentialPlugin extends Plugin {
 
     @PluginMethod
     public void revoke(PluginCall call) {
+        NativeOpenAiMediaPlugin.closePrewarmedIfIdle();
         io.execute(() -> {
             try {
                 DeviceConfig value = config();

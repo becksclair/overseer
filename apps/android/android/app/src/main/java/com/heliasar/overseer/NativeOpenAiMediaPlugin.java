@@ -99,7 +99,7 @@ public final class NativeOpenAiMediaPlugin extends Plugin {
                 return;
             }
             if (isPrewarm) {
-                if (active != null || CallAudioPlugin.callInProgress()) {
+                if (!SecureCredentialPlugin.canPrewarm() || active != null || CallAudioPlugin.callInProgress()) {
                     call.reject("Cannot prewarm while a voice call is active");
                     return;
                 }
@@ -248,6 +248,15 @@ public final class NativeOpenAiMediaPlugin extends Plugin {
     }
 
     void emit(String event, JSObject data) { notifyListeners(event, data); }
+
+    static void closePrewarmedIfIdle() {
+        runOnMain(() -> {
+            NativeOpenAiMediaPlugin plugin = current;
+            if (plugin != null && plugin.prewarmed != null) {
+                plugin.end(plugin.prewarmed.id, "Idle voice connection released");
+            }
+        });
+    }
 
     static void focusChanged(String id) {
         if (current != null && current.active != null && id != null && id.equals(current.active.callId))

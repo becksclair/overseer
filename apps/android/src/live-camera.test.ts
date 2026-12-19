@@ -774,7 +774,9 @@ test("main.ts wires Wave 2D-Native videoEnabled, live video stats publisher, pre
   expect(main).toContain("videoEnabled: true");
   expect(main).toContain("createMobileOwnerIdentitySync");
   expect(main).toContain("createMobileOwnerIdentityMatcher");
-  expect(main).toContain("ownerIdentitySync.refreshOwnerProfile()");
+  expect(main).not.toContain("ownerIdentitySync.refreshOwnerProfile()");
+  expect(main).toContain("ownerIdentitySync.invalidateProfile()");
+  expect(main).toContain('ownerIdentitySync.clearAll("unauthorized")');
   expect(main).toContain("liveVideoStatsPublisher.onCallEnded");
   expect(main).toContain("candidate.rebindActiveHooks");
 });

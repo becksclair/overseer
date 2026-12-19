@@ -647,6 +647,8 @@ public final class WearPhoneService extends WearableListenerService {
                     ops.finishActivatedCall(epoch);
                 } catch (Exception cleanup) {
                     failure.addSuppressed(cleanup);
+                    // The POST may have succeeded despite a lost response. Keep the saved binding watched.
+                    ops.startMonitoring(epoch);
                 }
             } else {
                 ops.clearUnactivatedCall();

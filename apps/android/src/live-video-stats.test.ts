@@ -62,6 +62,10 @@ function assertMatchesDaemonStatsPayload(raw: unknown): MobileLiveVideoOutboundS
   return record as unknown as MobileLiveVideoOutboundStats;
 }
 
+const video = (n: number) => ({
+  video: { framesSent: n, framesEncoded: n, bytesSent: n * 100 },
+});
+
 function assertMatchesDaemonSchema(payload: MobileLiveVideoStatsMessage) {
   const serialized = JSON.stringify(payload);
   expect(Buffer.byteLength(serialized, "utf8")).toBeLessThanOrEqual(
@@ -73,6 +77,7 @@ function assertMatchesDaemonSchema(payload: MobileLiveVideoStatsMessage) {
     "connectionEpoch",
     "sessionId",
     "stats",
+    "swapGeneration",
     "type",
   ]);
   expect(parsed.type).toBe("client.live_video.stats");
@@ -279,6 +284,7 @@ describe("createMobileLiveVideoStatsPublisher", () => {
       type: "client.live_video.stats",
       sessionId: "sess-mobile-1",
       connectionEpoch: 3,
+      swapGeneration: 0,
       activeSource: "camera",
       stats: {
         bytesSent: 10_000,
@@ -313,6 +319,7 @@ describe("createMobileLiveVideoStatsPublisher", () => {
       type: "client.live_video.stats",
       sessionId: "sess-mobile-1",
       connectionEpoch: 3,
+      swapGeneration: 0,
       activeSource: "none",
       stats: null,
     });
@@ -322,6 +329,43 @@ describe("createMobileLiveVideoStatsPublisher", () => {
     await flushMicrotasks();
     expect(sent).toHaveLength(3);
 
+    publisher.dispose();
+  });
+
+  test("swap fences delayed counters and immediately resamples the new leg, including stop and reconnect", async () => {
+    const late = Promise.withResolvers<{ video: Record<string, number> }>();
+    const sent: MobileLiveVideoStatsMessage[] = [];
+    let reads = 0;
+
+    const publisher = createMobileLiveVideoStatsPublisher({
+      getIdentity: () => ({ sessionId: "same", connectionEpoch: 2 }),
+      getActiveSource: () => "camera",
+      getPeerGeneration: () => 1,
+      readStats: async () => (++reads === 2 ? late.promise : video(reads === 1 ? 100 : 2)),
+      send: (p) => {
+        sent.push(p);
+      },
+      setIntervalFn: () => 1 as unknown as ReturnType<typeof setInterval>,
+      clearIntervalFn: () => {},
+    });
+    await publisher.publishNow();
+    const stale = publisher.publishNow();
+    publisher.beginSwap();
+    await publisher.publishNow();
+    expect(reads).toBe(2);
+    publisher.onPeerChanged(7);
+    late.resolve(video(101));
+    await stale;
+    await flushMicrotasks();
+    expect(sent.map((p) => [p.swapGeneration, p.stats?.framesSent])).toEqual([
+      [0, 100],
+      [7, 2],
+    ]);
+    publisher.onCallEnded();
+    publisher.onPeerChanged();
+    await flushMicrotasks();
+    expect(sent.map((p) => p.swapGeneration)).toEqual([0, 7, 7, 0]);
+    expect(sent[2]?.activeSource).toBe("none");
     publisher.dispose();
   });
 
@@ -384,6 +428,7 @@ describe("createMobileLiveVideoStatsPublisher", () => {
       type: "client.live_video.stats",
       sessionId: "sess-race",
       connectionEpoch: 5,
+      swapGeneration: 0,
       activeSource: "none",
       stats: null,
     });
@@ -432,6 +477,7 @@ describe("createMobileLiveVideoStatsPublisher", () => {
       type: "client.live_video.stats",
       sessionId: "sess-race",
       connectionEpoch: 6,
+      swapGeneration: 0,
       activeSource: "none",
       stats: null,
     });

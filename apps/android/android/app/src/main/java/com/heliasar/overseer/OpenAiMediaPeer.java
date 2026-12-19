@@ -166,6 +166,10 @@ final class OpenAiMediaPeer extends OpenAiRtcPeer {
             result.put("transceiver", new JSObject()
                 .put("direction", transceiver == null ? JSONObject.NULL : OpenAiMediaStats.name(transceiver.getDirection()))
                 .put("currentDirection", direction == null ? JSONObject.NULL : OpenAiMediaStats.name(direction)));
+            if (!call.getBoolean("includeVideoStats", true)) {
+                call.resolve(result);
+                return;
+            }
             long nowMs = SystemClock.elapsedRealtime();
             VideoStats videoStats = extractVideoStats(report);
             Double fps = computeVideoFps(
@@ -177,7 +181,7 @@ final class OpenAiMediaPeer extends OpenAiRtcPeer {
             );
             lastVideoFramesSent = videoStats.framesSent();
             lastVideoStatsAtMs = nowMs;
-            String currentVideoDirection = videoTransceiver != null
+            String currentVideoDirection = videoTransceiver != null && !videoTransceiver.isStopped()
                 ? normalizeTransceiverDirection(videoTransceiver.getCurrentDirection())
                 : null;
             JSObject video = new JSObject()

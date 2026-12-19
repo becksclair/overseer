@@ -1,4 +1,5 @@
 import { expect, jest, mock, spyOn, test } from "bun:test";
+import { createMobilePrewarmController } from "./instant-connect-lifecycle.ts";
 import {
   AndroidOpenAiMedia,
   createSafeNativeInstantConnectHooks,
@@ -500,6 +501,7 @@ test("prewarm + activate runs Instant Connect flow, unmutes audio, and reports l
   expect(native.answer).toHaveBeenCalledWith({ id: "call", sdp: "v=0\r\nwarm-answer" });
   expect(native.setAudio).toHaveBeenCalledWith({
     id: "call",
+    callId: "ic-service-1",
     inputEnabled: true,
     outputEnabled: true,
   });
@@ -619,6 +621,136 @@ function makeStandaloneBridge() {
   };
 }
 
+for (const outcome of ["success", "rejected", "cancelled", "exception"] as const) {
+  test("warm activation keeps audio and pending speech gated: " + outcome, async () => {
+    const { native, answered, emitEvent } = makeStandaloneBridge();
+    const session = { sessionId: "thread", provider: "openai" as const, connectionEpoch: 5 };
+    const posted = Promise.withResolvers<void>();
+    const authorized = Promise.withResolvers<void>();
+    let current = true;
+    let eligible = false;
+    let bound: AndroidOpenAiMedia | undefined;
+    let pending = true;
+    let cleanup: (() => Promise<void>) | undefined;
+    const endRemoteCall = mock(async () => {});
+    const promote = mock(async () => {
+      expect(bound?.sessionStarted).toBeTrue();
+    });
+    const controller = createMobilePrewarmController({
+      nativeBridge: { ...native, activatePrewarmed: promote },
+      surface: "ios",
+      createPeerId: () => "peer",
+      controlSession: () => session,
+      isEligible: () => eligible,
+      isInstantConnectUnsupported: () => false,
+      isLatencyTelemetryUnsupported: () => true,
+      warmConnection: async () => ({
+        ticketId: "ticket",
+        answerSdp: "answer",
+        expiresAtMs: Date.now() + 60000,
+        surface: "ios",
+        dcid: 4,
+      }),
+      activateConnection: async () => {
+        posted.resolve();
+        await authorized.promise;
+        if (outcome === "exception") throw new Error("x".repeat(500));
+        if (outcome === "rejected")
+          return { ok: false, connectMode: "instant_connect_fallback", fallbackReason: "" };
+        return {
+          ok: true,
+          connectMode: "instant_connect",
+          providerSessionId: "live",
+          ticketAgeMs: 100,
+          refreshedCount: 0,
+        };
+      },
+      revokeConnection: async () => {},
+      reportLatency: () => {},
+      prewarmOptions: () => ({ videoEnabled: true }),
+    });
+    controller.schedule(session);
+    expect(native.offer).not.toHaveBeenCalled();
+    for (let i = 0; i < (outcome === "success" ? 2 : 1); i++) {
+      eligible = true;
+      controller.schedule(session);
+      await Bun.sleep(0);
+      expect(controller.hasWarmedPeer()).toBeTrue();
+      eligible = false;
+      pending = true;
+      const activation = controller.tryActivateWarmed({
+        session,
+        callId: "voice" + i,
+        tapAtMs: performance.now(),
+        supportsAnalysisSwap: true,
+        isCurrent: () => current,
+        assertCurrent: () => {
+          if (!current) throw new Error("cancelled");
+        },
+        getInputEnabled: () => true,
+        getOutputEnabled: () => true,
+        installPendingCleanup: (fn) => {
+          cleanup = fn;
+        },
+        clearPendingCleanup: () => {
+          cleanup = undefined;
+        },
+        onBeforeCommit: (media) => {
+          bound = media;
+          media.rebindActiveHooks({
+            current: () => current,
+            disconnected: () => {},
+            event: (e) => {
+              if (e.type === "session.started" && bound?.sessionStarted) pending = false;
+            },
+          });
+        },
+        onRollbackCommitFailure: () => {
+          bound = undefined;
+        },
+        endRemoteCall,
+      });
+      await answered.promise;
+      emitEvent({
+        id: "peer",
+        message: JSON.stringify({ type: "session.started", session: { id: "live" } }),
+      });
+      await posted.promise;
+      expect(promote).toHaveBeenCalledTimes(i);
+      expect(bound).toBeUndefined();
+      expect(pending).toBeTrue();
+      if (outcome === "cancelled") {
+        current = false;
+        await cleanup?.();
+      }
+      authorized.resolve();
+      if (outcome === "cancelled") {
+        await expect(activation).rejects.toThrow("cancelled");
+        expect(endRemoteCall).toHaveBeenCalledWith({
+          sessionId: "thread",
+          connectionEpoch: 5,
+          voiceCallId: "voice0",
+        });
+      } else {
+        const result = await activation;
+        if (outcome === "success") {
+          expect(result.status).toBe("activated");
+          expect(pending).toBeFalse();
+          expect(promote).toHaveBeenCalledTimes(i + 1);
+          if (result.status === "activated") await result.media.close();
+          bound = undefined;
+          continue;
+        }
+        expect(result.status).toBe("fallback");
+        if (result.status === "fallback") expect(result.fallbackReason).toMatch(/^.{1,128}$/);
+      }
+      expect(promote).not.toHaveBeenCalled();
+      expect(native.setAudio).not.toHaveBeenCalled();
+      expect(native.close).toHaveBeenCalled();
+      expect(pending).toBeTrue();
+    }
+  });
+}
 test("resumeControl updates warmed session epoch before signalingStarted and suppresses disconnect until activated (P1 #12)", async () => {
   const { native, answered, emitState, emitEvent } = makeStandaloneBridge();
   const session = {

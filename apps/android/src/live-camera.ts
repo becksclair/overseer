@@ -78,10 +78,13 @@ export type NativeCameraOwnerModelResponse = {
 };
 
 export type OwnerIdentityInvalidationReason =
+  | "profile_stale"
   | "unenrolled"
   | "revision_changed"
   | "unauthorized"
   | "logout";
+
+const DEFAULT_OWNER_PROFILE_FRESHNESS_MS = 30_000;
 
 export interface MobileOwnerIdentitySyncNative {
   getCameraOwnerProfile?(): Promise<NativeCameraOwnerProfileResponse>;
@@ -91,6 +94,8 @@ export interface MobileOwnerIdentitySyncNative {
 export interface MobileOwnerIdentitySync {
   /** Refreshes `GET /v1/camera/owner-profile` (no-store) and invalidates caches on removal/revision change/401/403. */
   refreshOwnerProfile(): Promise<OwnerEmbedding | null>;
+  /** Marks the cached profile stale with zero network I/O so the next `faceCount >= 2` event refreshes lazily. */
+  invalidateProfile(): void;
   /** Returns the cached enrolled profile or fetches it on demand; returns `null` when unavailable. */
   loadOwnerProfile(): Promise<OwnerEmbedding | null>;
   /** Fetches `GET /v1/camera/owner-model` with `If-None-Match` (`304 Not Modified` reuses cached bytes). */
@@ -155,11 +160,20 @@ export function decodeOwnerModelBase64(encoded: string | undefined): Uint8Array 
 export function createMobileOwnerIdentitySync(options: {
   native: MobileOwnerIdentitySyncNative;
   onInvalidated?: (reason: OwnerIdentityInvalidationReason) => void;
+  profileFreshnessMs?: number;
+  now?: () => number;
 }): MobileOwnerIdentitySync {
+  const now = options.now ?? (() => Date.now());
+  const profileFreshnessMs = Math.max(
+    0,
+    options.profileFreshnessMs ?? DEFAULT_OWNER_PROFILE_FRESHNESS_MS,
+  );
   let profileUnsupported = false;
   let modelUnsupported = false;
   let cacheGeneration = 0;
+  let profileGeneration = 0;
   let profileFetched = false;
+  let profileFetchedAtMs = Number.NEGATIVE_INFINITY;
   let cachedProfile: OwnerEmbedding | null = null;
   let cachedRevision: string | null = null;
   let cachedModel:
@@ -174,6 +188,7 @@ export function createMobileOwnerIdentitySync(options: {
 
   const clearCachedProfile = () => {
     profileFetched = false;
+    profileFetchedAtMs = Number.NEGATIVE_INFINITY;
     cachedProfile = null;
     cachedRevision = null;
   };
@@ -184,30 +199,44 @@ export function createMobileOwnerIdentitySync(options: {
 
   const invalidateUnauthorized = () => {
     cacheGeneration += 1;
+    profileGeneration += 1;
     clearCachedProfile();
     clearCachedModel();
     options.onInvalidated?.("unauthorized");
+  };
+
+  const invalidateProfile = () => {
+    profileGeneration += 1;
+    profileFetched = false;
+    profileFetchedAtMs = Number.NEGATIVE_INFINITY;
+    pendingProfile = undefined;
+    options.onInvalidated?.("profile_stale");
   };
 
   const refreshOwnerProfile = async (): Promise<OwnerEmbedding | null> => {
     if (profileUnsupported || !options.native.getCameraOwnerProfile) return null;
     if (pendingProfile) return pendingProfile;
     const generation = cacheGeneration;
+    const myProfileGeneration = profileGeneration;
     let request: Promise<OwnerEmbedding | null> | undefined;
     request = (async (): Promise<OwnerEmbedding | null> => {
       try {
         const response = await options.native.getCameraOwnerProfile!();
-        if (generation !== cacheGeneration) return null;
+        if (generation !== cacheGeneration || myProfileGeneration !== profileGeneration)
+          return null;
         if (response.revoked === true || response.status === 401 || response.status === 403) {
           invalidateUnauthorized();
           return null;
         }
         if (response.enrolled !== true || response.profile === null) {
           const hadProfile = cachedProfile !== null || cachedRevision !== null;
+          const hadModel = cachedModel !== undefined;
           profileFetched = true;
+          profileFetchedAtMs = now();
           cachedProfile = null;
           cachedRevision = null;
-          if (hadProfile || response.enrolled === false) {
+          clearCachedModel();
+          if (hadProfile || hadModel || response.enrolled === false) {
             options.onInvalidated?.("unenrolled");
           }
           return null;
@@ -219,14 +248,17 @@ export function createMobileOwnerIdentitySync(options: {
             : null;
         if (!validated) {
           profileFetched = true;
+          profileFetchedAtMs = now();
           cachedProfile = null;
           cachedRevision = null;
+          clearCachedModel();
           options.onInvalidated?.("unenrolled");
           return null;
         }
         const revisionChanged = cachedProfile !== null && cachedRevision !== nextRevision;
         const profileBecameEnrolled = cachedProfile === null && profileFetched;
         profileFetched = true;
+        profileFetchedAtMs = now();
         cachedProfile = validated;
         cachedRevision = nextRevision;
         if (revisionChanged || profileBecameEnrolled) {
@@ -234,7 +266,8 @@ export function createMobileOwnerIdentitySync(options: {
         }
         return cachedProfile;
       } catch (error) {
-        if (generation !== cacheGeneration) return null;
+        if (generation !== cacheGeneration || myProfileGeneration !== profileGeneration)
+          return null;
         if (isUnimplementedPluginError(error)) {
           profileUnsupported = true;
           return null;
@@ -256,7 +289,9 @@ export function createMobileOwnerIdentitySync(options: {
 
   const loadOwnerProfile = async (): Promise<OwnerEmbedding | null> => {
     if (pendingProfile) return pendingProfile;
-    if (profileFetched) return cachedProfile;
+    if (profileFetched && now() - profileFetchedAtMs < profileFreshnessMs) {
+      return cachedProfile;
+    }
     return refreshOwnerProfile();
   };
 
@@ -332,10 +367,14 @@ export function createMobileOwnerIdentitySync(options: {
 
   return {
     refreshOwnerProfile,
+    invalidateProfile,
     loadOwnerProfile,
     loadEmbedderModel,
     clearAll(reason: OwnerIdentityInvalidationReason = "logout") {
       cacheGeneration += 1;
+      profileGeneration += 1;
+      pendingProfile = undefined;
+      pendingModel = undefined;
       clearCachedProfile();
       clearCachedModel();
       options.onInvalidated?.(reason);

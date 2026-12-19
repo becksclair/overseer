@@ -2,7 +2,7 @@
  * Normalized mobile `client.live_video.stats` publisher for Android & iOS WebRTC video calls.
  *
  * Matches `apps/control/src/service.ts`'s strict 5-key `clientLiveVideoStatsMessageSchema`
- * (`type`, `sessionId`, `connectionEpoch`, `activeSource`, `stats`), normalizes both Android
+ * (`type`, `sessionId`, `connectionEpoch`, `swapGeneration`, `activeSource`, `stats`), normalizes both Android
  * (`OpenAiMediaPeer.java`) and iOS (`VoicePeer.swift`) native `stats()` shapes, drops in-flight
  * samples whose `{ sessionId, connectionEpoch, activeSource, peerGeneration }` changed during
  * `await readStats()`, and runs completely independently of orb visibility / `document.hidden`.
@@ -44,6 +44,7 @@ export interface MobileLiveVideoStatsMessage {
   type: "client.live_video.stats";
   sessionId: string;
   connectionEpoch: number;
+  swapGeneration: number;
   activeSource: MobileLiveVideoSource | null;
   stats: MobileLiveVideoOutboundStats | null;
 }
@@ -78,7 +79,8 @@ export interface MobileLiveVideoStatsPublisherOptions {
 export interface MobileLiveVideoStatsPublisher {
   sync(): void;
   onSourceChange(source?: MobileLiveVideoSource): void;
-  onPeerChanged(): void;
+  onPeerChanged(swapGeneration?: number): void;
+  beginSwap(): void;
   onCallEnded(fallbackIdentity?: MobileLiveVideoIdentity): void;
   publishNow(): Promise<void>;
   dispose(): void;
@@ -173,6 +175,9 @@ export function createMobileLiveVideoStatsPublisher(
   let timer: ReturnType<typeof setInterval> | undefined;
   let disposed = false;
   let inFlight = false;
+  let pendingPublish = false;
+  let swapping = false;
+  let swapGeneration = 0;
   let transitionGeneration = 0;
   let lastActive = false;
   let lastIdentity: MobileLiveVideoIdentity | undefined;
@@ -214,13 +219,18 @@ export function createMobileLiveVideoStatsPublisher(
       type: "client.live_video.stats",
       sessionId: rawIdentity.sessionId,
       connectionEpoch: rawIdentity.connectionEpoch,
+      swapGeneration,
       activeSource: "none",
       stats: null,
     });
   };
 
   const publishSample = async (): Promise<void> => {
-    if (disposed || inFlight) return;
+    if (disposed || swapping) return;
+    if (inFlight) {
+      pendingPublish = true;
+      return;
+    }
 
     const beforeIdentity = options.getIdentity();
     const beforeSource = options.getActiveSource();
@@ -238,6 +248,10 @@ export function createMobileLiveVideoStatsPublisher(
       raw = await options.readStats().catch(() => null);
     } finally {
       inFlight = false;
+      if (pendingPublish) {
+        pendingPublish = false;
+        queueMicrotask(() => void publishSample());
+      }
     }
 
     if (disposed || transitionGeneration !== beforeTransitionGeneration) return;
@@ -285,6 +299,7 @@ export function createMobileLiveVideoStatsPublisher(
       type: "client.live_video.stats",
       sessionId: afterIdentity.sessionId,
       connectionEpoch: afterIdentity.connectionEpoch,
+      swapGeneration,
       activeSource: afterSource,
       stats: normalized,
     });
@@ -338,7 +353,16 @@ export function createMobileLiveVideoStatsPublisher(
       handleSourceTransition(source);
     },
 
-    onPeerChanged() {
+    beginSwap() {
+      swapping = true;
+      transitionGeneration += 1;
+      pendingPublish = false;
+      stopTimer();
+    },
+
+    onPeerChanged(generation = 0) {
+      swapping = false;
+      swapGeneration = generation;
       if (disposed) return;
       transitionGeneration += 1;
       lastDelta = undefined;
@@ -351,6 +375,8 @@ export function createMobileLiveVideoStatsPublisher(
     onCallEnded(fallbackIdentity?: MobileLiveVideoIdentity) {
       if (disposed) return;
       stopTimer();
+      pendingPublish = false;
+      swapping = false;
       transitionGeneration += 1;
       if (lastActive) {
         void emitStopReport(fallbackIdentity);
@@ -358,6 +384,7 @@ export function createMobileLiveVideoStatsPublisher(
         lastIdentity = undefined;
         lastDelta = undefined;
       }
+      swapGeneration = 0;
     },
 
     async publishNow() {

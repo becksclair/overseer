@@ -438,8 +438,8 @@ final class VoicePeer: CAPPlugin, CAPBridgedPlugin, RTCPeerConnectionDelegate,
     self.outputEnabled = outputEnabled
     isPrewarmed = false
     let rtcAudio = RTCAudioSession.sharedInstance()
-    rtcAudio.useManualAudio = true
     rtcAudio.isAudioEnabled = true
+    rtcAudio.useManualAudio = false
     applyRemoteOutputAudio()
     if videoAnswerAccepted {
       let shouldAttach = VoicePeerVideoBridge.shared.markPeerReady(peerId: peerId)
@@ -582,12 +582,16 @@ final class VoicePeer: CAPPlugin, CAPBridgedPlugin, RTCPeerConnectionDelegate,
           }
         }
         DispatchQueue.main.async {
+          guard peer === self.peer else {
+            call.reject("Call ended")
+            return
+          }
           let nowMs = ProcessInfo.processInfo.systemUptime * 1000.0
           var resolvedFps: Double? =
             hasReportedFps && reportedFpsSum.isFinite && reportedFpsSum >= 0.0
             ? (reportedFpsSum * 10.0).rounded() / 10.0
             : nil
-          if peer === self.peer {
+          if call.getBool("includeVideoStats") != false {
             if resolvedFps == nil,
               let prevFrames = self.lastVideoFramesSent,
               let prevAtMs = self.lastVideoStatsAtMs,

@@ -36,25 +36,28 @@ import type { NativeIdentityHintEvent, NativeIdentityHintPost } from "./live-cam
 
 const DEFAULT_HINT_COOLDOWN_MS = 5_000;
 const DEFAULT_MIN_HINT_INTERVAL_MS = 2_000;
+const DEFAULT_PROFILE_FRESHNESS_MS = 30_000;
 const MAX_WIRE_FACE_COUNT = 32;
 
 type ClosableFaceEmbedder = FaceEmbedder & { close?(): Promise<void> | void };
 
 /**
- * Resolves the Capacitor-local ONNX Runtime WASM directory (`./ort-wasm/`) against the WebView's
- * `'self'` origin so mobile WebViews never fall back to Electron's `overseer-onnx://wasm/` scheme.
+ * Resolves the Capacitor-local ONNX Runtime WASM binary (`./ort-wasm/ort-wasm-simd-threaded.wasm`)
+ * against the WebView's `'self'` origin. Returning `{ wasm }` (without an external `.mjs` path)
+ * ensures `ort.wasm.bundle.min.mjs` uses its Vite-bundled JS loader so iOS WKWebView never
+ * dynamically imports `.mjs` (which `@capacitor/ios` lacks a MIME mapping for).
  */
 export function defaultMobileOnnxWasmPaths(
   locationHref: string | undefined = globalThis.location?.href,
-): string {
+): { wasm: string } {
   const base =
     typeof locationHref === "string" && locationHref.length > 0
       ? locationHref
       : "https://localhost/";
   try {
-    return new URL("./ort-wasm/", base).href;
+    return { wasm: new URL("./ort-wasm/ort-wasm-simd-threaded.wasm", base).href };
   } catch {
-    return "./ort-wasm/";
+    return { wasm: "./ort-wasm/ort-wasm-simd-threaded.wasm" };
   }
 }
 
@@ -85,6 +88,7 @@ export interface MobileOwnerIdentityMatcherPorts {
   trackingIouThreshold?: number;
   hintCooldownMs?: number;
   minHintIntervalMs?: number;
+  profileFreshnessMs?: number;
   now?: () => number;
 }
 
@@ -96,6 +100,8 @@ export interface MobileOwnerIdentityMatcher {
   ): Promise<NativeIdentityHintPost | null>;
   /** Clears tracking, cooldowns, and cached owner profile (e.g. on camera stop or re-enrollment). */
   reset(): void;
+  /** Releases the loaded ONNX embedder session from RAM while keeping the matcher reusable. */
+  releaseEmbedder(): Promise<void>;
   /** Releases the ONNX embedder session and clears all transient state. */
   dispose(): Promise<void>;
   /** True once the SFace ONNX embedder has been lazily initialized. */
@@ -149,6 +155,24 @@ export function decodeBase64CropRgb112(encoded: string | undefined): Uint8Array 
   }
 }
 
+const sameOwnerProfile = (a: OwnerEmbedding | null, b: OwnerEmbedding | null): boolean => {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  if (
+    a.version !== b.version ||
+    a.model !== b.model ||
+    a.dims !== b.dims ||
+    a.enrolledAt !== b.enrolledAt ||
+    a.vector.length !== b.vector.length
+  ) {
+    return false;
+  }
+  for (let i = 0; i < a.vector.length; i += 1) {
+    if (a.vector[i] !== b.vector[i]) return false;
+  }
+  return true;
+};
+
 export function createMobileOwnerIdentityMatcher(
   ports: MobileOwnerIdentityMatcherPorts,
 ): MobileOwnerIdentityMatcher {
@@ -162,6 +186,7 @@ export function createMobileOwnerIdentityMatcher(
   const trackingIouThreshold = ports.trackingIouThreshold ?? DEFAULT_OWNER_TRACKING_IOU_THRESHOLD;
   const hintCooldownMs = Math.max(0, ports.hintCooldownMs ?? DEFAULT_HINT_COOLDOWN_MS);
   const minHintIntervalMs = Math.max(0, ports.minHintIntervalMs ?? DEFAULT_MIN_HINT_INTERVAL_MS);
+  const profileFreshnessMs = Math.max(0, ports.profileFreshnessMs ?? DEFAULT_PROFILE_FRESHNESS_MS);
 
   let matchState = createAlignedOwnerMatchState();
   let generation = 0;
@@ -172,6 +197,8 @@ export function createMobileOwnerIdentityMatcher(
   let lastSentAtMs = Number.NEGATIVE_INFINITY;
 
   let profileLoaded = false;
+  let lastProfileLoadedAtMs = Number.NEGATIVE_INFINITY;
+  let sawIdleFaces = false;
   let cachedProfile: OwnerEmbedding | null = null;
   let embedder: ClosableFaceEmbedder | undefined;
   let embedderPromise: Promise<ClosableFaceEmbedder | undefined> | undefined;
@@ -186,6 +213,13 @@ export function createMobileOwnerIdentityMatcher(
     }
   };
 
+  const releaseCurrentEmbedder = async (): Promise<void> => {
+    const oldEmbedder = embedder;
+    embedder = undefined;
+    embedderInitFailed = false;
+    await closeEmbedder(oldEmbedder);
+  };
+
   const resetTrackingAndCooldown = () => {
     resetAlignedOwnerMatchState(matchState);
     matchState = createAlignedOwnerMatchState();
@@ -195,12 +229,27 @@ export function createMobileOwnerIdentityMatcher(
 
   const ensureOwnerProfile = async (token: number): Promise<OwnerEmbedding | null> => {
     if (disposed || token !== generation) return null;
-    if (profileLoaded) return cachedProfile;
+    const currentNow = now();
+    const needsRefresh =
+      !profileLoaded || sawIdleFaces || currentNow - lastProfileLoadedAtMs >= profileFreshnessMs;
+    if (!needsRefresh) return cachedProfile;
     try {
       const loaded = await ports.loadOwnerProfile();
       if (disposed || token !== generation) return null;
-      cachedProfile = validateOwnerEmbedding(loaded);
+      const validated = validateOwnerEmbedding(loaded);
+      const changed = !sameOwnerProfile(cachedProfile, validated);
+      cachedProfile = validated;
       profileLoaded = true;
+      lastProfileLoadedAtMs = now();
+      sawIdleFaces = false;
+      if (changed) {
+        resetAlignedOwnerMatchState(matchState);
+        lastSentKey = undefined;
+        lastSentAtMs = Number.NEGATIVE_INFINITY;
+      }
+      if (!validated && embedder) {
+        await releaseCurrentEmbedder();
+      }
       return cachedProfile;
     } catch {
       return null;
@@ -292,6 +341,9 @@ export function createMobileOwnerIdentityMatcher(
     ): Promise<NativeIdentityHintPost | null> {
       // Strict 0–1 face idle invariant: zero profile load, zero ONNX init, zero decode, zero network.
       if (disposed || !Number.isFinite(event.faceCount) || event.faceCount < 2) {
+        if (profileLoaded) {
+          sawIdleFaces = true;
+        }
         if (matchState.matchedTrack || matchState.verification) {
           resetAlignedOwnerMatchState(matchState);
         }
@@ -427,9 +479,22 @@ export function createMobileOwnerIdentityMatcher(
       inFlight = false;
       activeCameraId = undefined;
       profileLoaded = false;
+      lastProfileLoadedAtMs = Number.NEGATIVE_INFINITY;
+      sawIdleFaces = false;
       cachedProfile = null;
       embedderInitFailed = false;
       resetTrackingAndCooldown();
+    },
+
+    async releaseEmbedder() {
+      generation += 1;
+      inFlight = false;
+      profileLoaded = false;
+      lastProfileLoadedAtMs = Number.NEGATIVE_INFINITY;
+      sawIdleFaces = false;
+      cachedProfile = null;
+      resetTrackingAndCooldown();
+      await releaseCurrentEmbedder();
     },
 
     async dispose() {
@@ -438,11 +503,11 @@ export function createMobileOwnerIdentityMatcher(
       inFlight = false;
       activeCameraId = undefined;
       profileLoaded = false;
+      lastProfileLoadedAtMs = Number.NEGATIVE_INFINITY;
+      sawIdleFaces = false;
       cachedProfile = null;
       resetTrackingAndCooldown();
-      const oldEmbedder = embedder;
-      embedder = undefined;
-      await closeEmbedder(oldEmbedder);
+      await releaseCurrentEmbedder();
     },
 
     isEmbedderLoaded() {

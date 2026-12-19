@@ -303,6 +303,9 @@ final class DevicePlugin: CAPPlugin, CAPBridgedPlugin {
         guard let device = try Enrollment.load() else {
           throw DeviceError("Enroll this iPad first")
         }
+        if call.methodName == "warmOpenAiConnection", !foreground {
+          throw DeviceError("Open Overseer to prepare voice")
+        }
         if [
           "createOpenAiCall", "activateOpenAiConnection", "createGeminiEphemeralToken",
           "uploadChatAttachment",
@@ -478,7 +481,7 @@ final class DevicePlugin: CAPPlugin, CAPBridgedPlugin {
         var out: [String: Any] = [
           "status": code,
           "available": true,
-          "base64": data.base64EncodedString(),
+          "base64": await Task.detached(priority: .utility) { data.base64EncodedString() }.value,
         ]
         if let etag, !etag.isEmpty { out["etag"] = etag }
         if let modelName, !modelName.isEmpty { out["modelName"] = modelName }

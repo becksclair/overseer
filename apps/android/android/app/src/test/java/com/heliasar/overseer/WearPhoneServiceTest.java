@@ -282,6 +282,30 @@ public class WearPhoneServiceTest {
         assertFalse(WearPhoneService.shouldFinishCallOnEnd(false, liveBinding, "node-1", "sess-1", "call-2"));
     }
 
+    @Test public void lostActivationAndCleanupResponsesKeepBindingMonitored() throws Exception {
+        WearPhoneService.clearTrackedWarmTicketsForTest();
+        List<Integer> monitored = new ArrayList<>();
+        try {
+            WearPhoneService.executeWarmActivate("node-1", "sess-1", "call-1", "tkt_watch_1",
+                "sess_provider_1", new WearPhoneService.WarmActivateDaemon() {
+                    @Override public int establishControl() { return 9; }
+                    @Override public JSONObject activateOnDaemon(String path, JSONObject body) throws Exception {
+                        throw new java.io.IOException("lost response");
+                    }
+                    @Override public void finishActivatedCall(int epoch) throws Exception {
+                        throw new java.io.IOException("offline");
+                    }
+                    @Override public void clearUnactivatedCall() { throw new AssertionError(); }
+                    @Override public void startMonitoring(int epoch) { monitored.add(epoch); }
+                });
+            throw new AssertionError("Expected activation failure");
+        } catch (java.io.IOException failure) {
+            assertEquals("lost response", failure.getMessage());
+            assertEquals(1, failure.getSuppressed().length);
+        }
+        assertEquals(List.of(9), monitored);
+    }
+
     @Test public void warmActivateSucceedsPostsAudioOnlyWatchPayloadAndMonitorsCall() throws Exception {
         WearPhoneService.clearTrackedWarmTicketsForTest();
         WearPhoneService.trackWarmTicket("node-1", "sess-1", "call-1", "tkt_watch_1");
