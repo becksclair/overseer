@@ -126,6 +126,7 @@ SOFTWARE.
 :root[data-panel="sessions"] .app-chrome button[aria-label="Open session history"],
 :root:is(
     [data-panel="settings"],
+    [data-panel="phone-line"],
     [data-panel="devices"],
     [data-panel="connection"],
     [data-panel="plugins"],
@@ -180,6 +181,7 @@ SOFTWARE.
 
 :is(.session-library, #sessions-panel) #new-session,
 .settings-panel button#save-defaults,
+.phone-line-panel button#save-phone-line-settings,
 .problem-report-dialog .report-actions .report-send {
   background: var(--glass-rose);
   color: var(--glass-accent);
@@ -306,10 +308,11 @@ button[data-glass-host]:focus-visible {
   margin: 0;
   padding: 0;
 }
-.settings-panel .settings-form .ui-select-trigger {
+.settings-panel .settings-form .ui-select-trigger,
+.phone-line-panel .ui-select-trigger {
   background: var(--glass-field);
   font-weight: 500;
-  height: 32px;
+  height: 34px;
 }
 .settings-panel .settings-form .settings-note {
   line-height: 1.45;
@@ -442,7 +445,7 @@ button[data-glass-host]:focus-visible {
   }
 }
 
-:is(.session-library, .settings-panel) button[hidden] {
+:is(.session-library, .settings-panel, .devices-panel, .phone-line-panel) button[hidden] {
   display: none;
 }
 .session-library .session-list {
@@ -479,8 +482,8 @@ button[data-glass-host]:focus-visible {
   background-color: var(--glass-field);
   transform: none;
 }
-:is(.settings-panel, #settings-panel)
-  :is(.chat-preferences, .call-location-setting)
+:is(.settings-panel, .phone-line-panel, #settings-panel)
+  :is(.chat-preferences, .call-location-setting, .phone-line-toggle)
   input[type="checkbox"] {
   appearance: none;
   flex: none;
@@ -494,9 +497,10 @@ button[data-glass-host]:focus-visible {
   border-radius: 999px;
   background: #716578;
   box-shadow: var(--glass-shadow);
+  cursor: pointer;
 }
-:is(.settings-panel, #settings-panel)
-  :is(.chat-preferences, .call-location-setting)
+:is(.settings-panel, .phone-line-panel, #settings-panel)
+  :is(.chat-preferences, .call-location-setting, .phone-line-toggle)
   input[type="checkbox"]::before {
   content: "";
   position: absolute;
@@ -507,17 +511,24 @@ button[data-glass-host]:focus-visible {
   border-radius: 50%;
   background: white;
   box-shadow: 0 1px 3px rgb(23 15 34 / 22%);
+  transition: inset-inline-start 140ms ease;
 }
-:is(.settings-panel, #settings-panel)
-  :is(.chat-preferences, .call-location-setting)
+:is(.settings-panel, .phone-line-panel, #settings-panel)
+  :is(.chat-preferences, .call-location-setting, .phone-line-toggle)
   input[type="checkbox"]:checked {
   background: var(--glass-berry);
 }
-:is(.settings-panel, #settings-panel)
-  :is(.chat-preferences, .call-location-setting)
+:is(.settings-panel, .phone-line-panel, #settings-panel)
+  :is(.chat-preferences, .call-location-setting, .phone-line-toggle)
   input[type="checkbox"]:checked::before {
   inset-inline-start: 18px;
   transform: none;
+}
+:is(.settings-panel, .phone-line-panel, #settings-panel)
+  :is(.chat-preferences, .call-location-setting, .phone-line-toggle)
+  input[type="checkbox"]:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 .problem-report-dialog .report-send {
   flex: none;

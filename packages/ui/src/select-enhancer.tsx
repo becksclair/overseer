@@ -3,20 +3,31 @@ import { createRoot } from "react-dom/client";
 import { Select, SelectContent, SelectItem, SelectTrigger } from "./select.tsx";
 
 const REFRESH_EVENT = "overseer-select-refresh";
+export const EMPTY_SELECT_OPTION_VALUE = "\u0000__overseer_empty_option__";
 let generatedSelectId = 0;
 
 type SelectOption = { value: string; label: string; disabled: boolean };
 type SelectState = { value?: string; disabled: boolean; options: SelectOption[] };
 
+export function encodeRadixSelectValue(value: string): string {
+  return value === "" ? EMPTY_SELECT_OPTION_VALUE : value;
+}
+
+export function decodeRadixSelectValue(value: string): string {
+  return value === EMPTY_SELECT_OPTION_VALUE ? "" : value;
+}
+
 export function readNativeSelectState(select: HTMLSelectElement): SelectState {
+  const options = Array.from(select.options, (option) => ({
+    value: option.value,
+    label: option.label,
+    disabled: option.disabled,
+  }));
+  const hasSelected = options.some((option) => option.value === select.value);
   return {
-    value: select.value || undefined,
+    value: hasSelected ? select.value : undefined,
     disabled: select.disabled,
-    options: Array.from(select.options, (option) => ({
-      value: option.value,
-      label: option.label,
-      disabled: option.disabled,
-    })),
+    options,
   };
 }
 
@@ -50,17 +61,20 @@ export function observeNativeSelect(
 
 function EnhancedSelect({ source, triggerId }: { source: HTMLSelectElement; triggerId: string }) {
   const [state, setState] = useState(() => readNativeSelectState(source));
-  const selectedValue = source.value || state.value;
+  const selectedValue = state.options.some((option) => option.value === source.value)
+    ? source.value
+    : state.value;
+  const radixValue = selectedValue !== undefined ? encodeRadixSelectValue(selectedValue) : "";
 
   useEffect(() => observeNativeSelect(source, setState), [source]);
 
   return (
     <Select
-      key={`${selectedValue ?? ""}:${state.options.map((option) => option.value).join("\u0000")}`}
-      value={selectedValue ?? ""}
+      key={`${radixValue}:${state.options.map((option) => encodeRadixSelectValue(option.value)).join("\u0000")}`}
+      value={radixValue}
       disabled={state.disabled || state.options.length === 0}
       onValueChange={(nextValue) => {
-        source.value = nextValue;
+        source.value = decodeRadixSelectValue(nextValue);
         source.dispatchEvent(new Event("change", { bubbles: true }));
       }}
     >
@@ -71,11 +85,14 @@ function EnhancedSelect({ source, triggerId }: { source: HTMLSelectElement; trig
         </span>
       </SelectTrigger>
       <SelectContent>
-        {state.options.map((option) => (
-          <SelectItem key={option.value} value={option.value} disabled={option.disabled}>
-            {option.label}
-          </SelectItem>
-        ))}
+        {state.options.map((option) => {
+          const itemValue = encodeRadixSelectValue(option.value);
+          return (
+            <SelectItem key={itemValue} value={itemValue} disabled={option.disabled}>
+              {option.label}
+            </SelectItem>
+          );
+        })}
       </SelectContent>
     </Select>
   );

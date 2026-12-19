@@ -1244,6 +1244,11 @@ export class Ledger {
         migrateConnectorEventStore(this.database);
         this.database.exec("PRAGMA user_version = 63");
       });
+    if (version < 64)
+      this.transaction(() => {
+        migratePhoneLineSettings(this.database);
+        this.database.exec("PRAGMA user_version = 64");
+      });
   }
 
   /** A request held until T3 Code answers waits as `queued`, outside the one-task slot. */
