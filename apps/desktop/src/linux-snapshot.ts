@@ -16,6 +16,7 @@ import {
   evaluateRegionEligibility,
   evaluateSnapshotEligibility,
   evaluateWindowListEligibility,
+  matchesBundleOrSubBundle,
   MAX_LISTED_WINDOWS,
   OWN_APP_BUNDLES,
   SYSTEM_CHROME_BUNDLES,
@@ -451,7 +452,11 @@ function isOwnOrChromeWindow(
   policy?: MacSnapshotPolicy,
 ): boolean {
   if (excludePid !== undefined && win.pid === excludePid) return true;
-  if (win.candidateBundleIds.some((id) => OWN_APP_BUNDLES.has(id.toLowerCase()))) return true;
+  if (
+    win.candidateBundleIds.some((id) => matchesBundleOrSubBundle(id.toLowerCase(), OWN_APP_BUNDLES))
+  ) {
+    return true;
+  }
   const looksLikeChrome =
     win.candidateBundleIds.some((id) => SYSTEM_CHROME_BUNDLES.has(id.toLowerCase())) ||
     SYSTEM_CHROME_OWNERS.has(win.ownerName);
@@ -734,10 +739,7 @@ export async function captureLinuxWindowSnapshot(options: {
         win.bundleId === target.bundleId,
     );
     const afterVerdict = after
-      ? evaluateSnapshotEligibility({
-          bundleId: after.bundleId,
-          ownerName: after.ownerName,
-          title: after.title,
+      ? evaluateLinuxSnapshotEligibility(after, {
           allowMessaging: options.allowMessaging,
           policy: options.policy,
         })
@@ -1365,12 +1367,19 @@ export async function readLinuxSelectedText(options: {
     afterQuery = undefined;
   }
   const after = afterQuery?.window;
+  const afterVerdict = after
+    ? evaluateLinuxSnapshotEligibility(after, {
+        allowMessaging: false,
+        policy: options.policy,
+      })
+    : undefined;
   if (
     !after ||
     after.pid !== before.pid ||
     after.nativeWindowId !== before.nativeWindowId ||
     after.bundleId !== before.bundleId ||
-    after.title !== before.title
+    after.title !== before.title ||
+    !afterVerdict?.allowed
   ) {
     return {
       status: "unavailable",

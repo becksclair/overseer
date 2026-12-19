@@ -3,7 +3,12 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { stableDesktopWindowId } from "@overseer/protocol";
-import { createDesktopPreview, isOverseerApp, SECRET_APPS } from "./desktop-preview.ts";
+import {
+  createDesktopPreview,
+  isOverseerApp,
+  isSecretApp,
+  SECRET_APPS,
+} from "./desktop-preview.ts";
 
 const row = {
   backend: "macos-coregraphics",
@@ -335,17 +340,18 @@ test("recognizes both Overseer app ids and Linux password managers", () => {
 
 test("resolves Linux password manager wm_class even when app_id is generic electron or a wrapper", async () => {
   jest.useFakeTimers();
-  for (const [appId, wmClass] of [
-    ["electron", "Bitwarden"],
-    ["com.custom.wrapper", "1Password"],
+  for (const [appId, wmClass, expected] of [
+    ["electron", "Bitwarden", "Bitwarden"],
+    ["com.custom.wrapper", "1Password", "1Password"],
+    ["com.bitwarden.Bitwarden", "electron", "com.bitwarden.Bitwarden"],
   ] as const) {
     preview = createDesktopPreview({
       query: async () => reply(linuxRow({ app_id: appId, wm_class: wmClass, title: "Vault" })),
     });
     preview.start(current);
     await advance(0);
-    expect(preview.latest()?.appId).toBe(wmClass);
-    expect(SECRET_APPS.has(preview.latest()!.appId.toLowerCase())).toBe(true);
+    expect(preview.latest()?.appId).toBe(expected);
+    expect(isSecretApp(preview.latest()!.appId)).toBe(true);
     preview.stop();
   }
 });

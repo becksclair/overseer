@@ -185,7 +185,10 @@ export interface MacWindowListEligibilityOptions {
   policy?: MacSnapshotPolicy;
 }
 
-function matchesBundleOrSubBundle(bundleLower: string, excluded: ReadonlySet<string>): boolean {
+export function matchesBundleOrSubBundle(
+  bundleLower: string,
+  excluded: ReadonlySet<string>,
+): boolean {
   for (const prefix of excluded) {
     if (bundleLower === prefix || bundleLower.startsWith(`${prefix}.`)) return true;
   }
@@ -376,14 +379,22 @@ export function evaluateSnapshotEligibility(
   const extraDenied = new Set(
     (input.policy?.deniedBundles ?? []).map((b) => b.trim().toLowerCase()).filter(Boolean),
   );
-  if (bundleLower && (DEFAULT_DENIED_BUNDLES.has(bundleLower) || extraDenied.has(bundleLower))) {
+  if (
+    bundleLower &&
+    (matchesBundleOrSubBundle(bundleLower, DEFAULT_DENIED_BUNDLES) ||
+      matchesBundleOrSubBundle(bundleLower, extraDenied))
+  ) {
     return {
       allowed: false,
       reason: "denied_app",
       message: `Capture is blocked for ${input.ownerName}.`,
     };
   }
-  if (!input.allowMessaging && bundleLower && MESSAGING_BUNDLES.has(bundleLower)) {
+  if (
+    !input.allowMessaging &&
+    bundleLower &&
+    matchesBundleOrSubBundle(bundleLower, MESSAGING_BUNDLES)
+  ) {
     return {
       allowed: false,
       reason: "denied_messaging",

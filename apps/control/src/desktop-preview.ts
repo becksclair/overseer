@@ -19,8 +19,17 @@ export const OVERSEER_APPS: ReadonlySet<string> = new Set([
   "overseer",
 ]);
 
+function matchesBundlePrefix(appId: string, prefixes: ReadonlySet<string>): boolean {
+  const lower = appId.toLowerCase();
+  if (prefixes.has(lower)) return true;
+  for (const prefix of prefixes) {
+    if (lower.startsWith(`${prefix}.`)) return true;
+  }
+  return false;
+}
+
 export function isOverseerApp(appId: string): boolean {
-  return OVERSEER_APPS.has(appId.toLowerCase());
+  return matchesBundlePrefix(appId, OVERSEER_APPS);
 }
 
 /** Password managers. Their windows are only ever read when the request calls for it. */
@@ -42,6 +51,10 @@ export const SECRET_APPS: ReadonlySet<string> = new Set([
 const SECRET_APPS_LOWER: ReadonlySet<string> = new Set(
   [...SECRET_APPS].map((entry) => entry.toLowerCase()),
 );
+
+export function isSecretApp(appId: string): boolean {
+  return matchesBundlePrefix(appId, SECRET_APPS_LOWER);
+}
 const pollMs = 1000;
 const timeoutMs = 2000;
 
@@ -99,7 +112,7 @@ const linuxFocusedWindow = z
       window.window_id,
     );
     const appId =
-      candidates.find((candidate) => SECRET_APPS_LOWER.has(candidate.toLowerCase())) ??
+      candidates.find((candidate) => isSecretApp(candidate)) ??
       candidates.find((candidate) => isOverseerApp(candidate)) ??
       resolveLinuxDesktopAppId(window.app_id, window.wm_class, window.window_id);
     if (!windowId || !appId) {

@@ -1207,6 +1207,61 @@ describe("readLinuxSelectedText", () => {
       });
     }
   });
+
+  test("prefix-matches sub-bundle denied and messaging identities consistently across listing, capture, region, and selection", async () => {
+    for (const [appId, wmClass, policy, allowMessaging, expectedReason] of [
+      ["com.bitwarden.Bitwarden", "Bitwarden", undefined, true, "denied_app"],
+      ["com.1password.1password.helper", "1PasswordHelper", undefined, true, "denied_app"],
+      [
+        "com.example.vault.sub",
+        "VaultSub",
+        { deniedBundles: ["com.example.vault"] },
+        true,
+        "denied_app",
+      ],
+      ["org.signal.Signal.beta", "SignalBeta", undefined, false, "denied_messaging"],
+    ] as const) {
+      const dir = await makeTempDir("overseer-sky-prefix-deny-");
+      const row = linuxWindow({
+        window_id: "0x602",
+        pid: 602,
+        app_id: appId,
+        wm_class: wmClass,
+        title: "Window",
+        focused: true,
+        bounds: { x: 0, y: 0, width: 600, height: 500 },
+      });
+      const stub = await startSkyCuaStub(dir, (request) => {
+        if (request.type === "focused_window") return { type: "focused_window", window: row };
+        return { type: "list_windows", windows: [row] };
+      });
+      const runtime = { resolveSocket: () => stub.socketPath };
+
+      await expect(listEligibleLinuxWindows({ excludePid: 999, policy, runtime })).resolves.toEqual(
+        { status: "ok", windows: [] },
+      );
+      await expect(
+        captureLinuxWindowSnapshot({
+          excludePid: 999,
+          allowMessaging,
+          policy,
+          runtime,
+        }),
+      ).resolves.toMatchObject({ status: "unavailable", reason: expectedReason });
+      await expect(
+        captureLinuxRegionSnapshot({
+          excludePid: 999,
+          rect: { x: 10, y: 10, width: 100, height: 100 },
+          allowMessaging,
+          policy,
+          runtime,
+        }),
+      ).resolves.toMatchObject({ status: "unavailable", reason: expectedReason });
+      await expect(
+        readLinuxSelectedText({ excludePid: 999, policy, runtime }),
+      ).resolves.toMatchObject({ status: "unavailable", reason: expectedReason });
+    }
+  });
 });
 
 describe("desktop-snapshot Linux dispatch", () => {
