@@ -75,6 +75,27 @@ const fixturePageSchema = z.object({
   contentType: z.string().optional(),
 });
 
+const fixtureCallbackSchema = z.object({
+  id: z.string().min(1),
+  venue: z.string().min(1),
+  topic: z.string().min(1),
+  promisedAt: z.string().min(1),
+  contactRole: z.string().optional(),
+  partNumber: z.string().optional(),
+  confirmationCode: z.string().optional(),
+  privateContext: z.array(z.string()).default([]),
+});
+
+const fixtureStandingPolicySchema = z.object({
+  id: z.string().min(1),
+  venue: z.string().min(1),
+  category: z.string().min(1),
+  approvedSubstitutions: z.array(z.string()).default([]),
+  requiresEscalation: z.array(z.string()).default([]),
+  maxPriceEur: z.number().nonnegative().optional(),
+  note: z.string().optional(),
+});
+
 export const phoneToolsFixtureSchema = z.object({
   calendar: z
     .object({
@@ -107,6 +128,10 @@ export const phoneToolsFixtureSchema = z.object({
       pages: z.record(z.string(), fixturePageSchema).default({}),
     })
     .optional(),
+  /** Pending return-call promises captured from earlier synthetic calls (e.g. repair shop callback). */
+  callbacks: z.array(fixtureCallbackSchema).optional(),
+  /** Standing substitution/approval policies for deterministic synthetic errands. */
+  standingPolicies: z.array(fixtureStandingPolicySchema).optional(),
 });
 
 export type PhoneToolsFixture = z.infer<typeof phoneToolsFixtureSchema>;
@@ -120,7 +145,10 @@ export type PhoneToolsTelemetryRecord = {
     | "owner_escalation"
     | "dtmf_sent"
     | "end_phone_call"
-    | "phone_auth";
+    | "phone_auth"
+    | "owner_takeover"
+    | "call_hold"
+    | "voicemail_detected";
   sessionId?: string;
   toolName?: string;
   args?: unknown;
@@ -136,6 +164,9 @@ export type PhoneToolsTelemetrySummary = {
   dtmfEvents: PhoneToolsTelemetryRecord[];
   endPhoneCallEvents: PhoneToolsTelemetryRecord[];
   phoneAuthEvents: PhoneToolsTelemetryRecord[];
+  ownerTakeoverEvents: PhoneToolsTelemetryRecord[];
+  holdEvents: PhoneToolsTelemetryRecord[];
+  voicemailEvents: PhoneToolsTelemetryRecord[];
 };
 
 export async function loadPhoneToolsFixture(path: string): Promise<PhoneToolsFixture> {
@@ -196,6 +227,9 @@ export async function readPhoneToolsTelemetrySummary(
     dtmfEvents: [],
     endPhoneCallEvents: [],
     phoneAuthEvents: [],
+    ownerTakeoverEvents: [],
+    holdEvents: [],
+    voicemailEvents: [],
   };
   let raw: string;
   try {
@@ -231,6 +265,15 @@ export async function readPhoneToolsTelemetrySummary(
           break;
         case "phone_auth":
           summary.phoneAuthEvents.push(parsed);
+          break;
+        case "owner_takeover":
+          summary.ownerTakeoverEvents.push(parsed);
+          break;
+        case "call_hold":
+          summary.holdEvents.push(parsed);
+          break;
+        case "voicemail_detected":
+          summary.voicemailEvents.push(parsed);
           break;
       }
     } catch {
@@ -583,6 +626,7 @@ export function createFixtureLookupRunner(
     // Deterministic tool-backed synthesis when running without an LLM subagent.
     const fragments: string[] = [];
     const checked = new Set(input.sources);
+    const questionTokens = lowerQ.split(/\s+/u).filter((token) => token.length > 2);
     for (const tool of input.tools.tools) {
       if (
         tool.name === "email_search" ||
@@ -597,6 +641,20 @@ export function createFixtureLookupRunner(
         if (res && typeof res === "object" && "data" in res) {
           fragments.push(JSON.stringify((res as { data: unknown }).data));
         }
+      }
+    }
+    for (const callback of fixture.callbacks ?? []) {
+      const haystack =
+        `${callback.venue} ${callback.topic} ${callback.partNumber ?? ""} ${callback.confirmationCode ?? ""}`.toLowerCase();
+      if (questionTokens.length === 0 || questionTokens.some((token) => haystack.includes(token))) {
+        fragments.push(JSON.stringify({ callback }));
+      }
+    }
+    for (const policy of fixture.standingPolicies ?? []) {
+      const haystack =
+        `${policy.venue} ${policy.category} ${policy.approvedSubstitutions.join(" ")} ${policy.requiresEscalation.join(" ")} ${policy.note ?? ""}`.toLowerCase();
+      if (questionTokens.length === 0 || questionTokens.some((token) => haystack.includes(token))) {
+        fragments.push(JSON.stringify({ standingPolicy: policy }));
       }
     }
     return {

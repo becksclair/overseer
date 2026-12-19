@@ -36,6 +36,11 @@
  *   --partner-glitch-rate <0..1> override the profile's cellular dropout/glitch rate
  *   --partner-audio-seed <n> deterministic non-negative uint32 seed for noise and glitches
  *                          (default 1337)
+ *   --takeover-after-assistant-turns <n> in a partner call, trigger an owner takeover after n
+ *                          assistant turns (POST /v1/phone-line/active-call/take-over), emit
+ *                          `owner_takeover` telemetry and stop the assistant cleanly
+ *   --dtmf-partner-bridge  forward `dtmf_sent` telemetry digits to the partner as system cues
+ *   --hold-resume-after-ms <ms> wake a silent partner after a hold line once this much time passes
  *   --persona <id>         persona to select on the disposable daemon before calling (e.g. marta)
  *   --persona-voice <voice> optional OpenAI voice override for the selected persona
  *   --voice <name|id>      voice for the user's lines: a `say -v` name; a voice identifier for
@@ -97,7 +102,10 @@ import {
   normalizeSpokenTokens,
   PhoneLinePassphraseStore,
 } from "../apps/control/src/phone-line-passphrase.ts";
-import { readPhoneToolsTelemetrySummary } from "../apps/control/src/phone-selftest-fixture.ts";
+import {
+  createPhoneToolsTelemetryWriter,
+  readPhoneToolsTelemetrySummary,
+} from "../apps/control/src/phone-selftest-fixture.ts";
 import { sessionChannelSchema, type SessionChannel } from "../apps/control/src/session-channel.ts";
 
 const projectRoot = resolve(import.meta.dir, "..");
@@ -242,6 +250,12 @@ export type VoiceSelftestOptions = {
   fixturePhoneTools: string | undefined;
   fixtureLiveContext: string | undefined;
   liveContext: boolean;
+  /** Trigger an owner takeover after this many assistant turns (partner scenes). */
+  takeoverAfterAssistantTurns: number | undefined;
+  /** Forward phone-tools `dtmf_sent` records to the partner as system cues. */
+  dtmfPartnerBridge: boolean;
+  /** Wake a partner that is waiting on hold after this much silence. */
+  holdResumeAfterMs: number | undefined;
 };
 
 export function parseVoiceSelftestOptions(argv: string[]): VoiceSelftestOptions {
@@ -256,7 +270,8 @@ export function parseVoiceSelftestOptions(argv: string[]): VoiceSelftestOptions 
       argument === "--no-record" ||
       argument === "--owner-bypass" ||
       argument === "--no-live-context" ||
-      argument === "--with-brain"
+      argument === "--with-brain" ||
+      argument === "--dtmf-partner-bridge"
     )
       flags.add(argument);
     else if (argument === "--say") says.push(argv[++index] ?? "");
@@ -369,6 +384,24 @@ export function parseVoiceSelftestOptions(argv: string[]): VoiceSelftestOptions 
     glitchRate: unitInterval("--partner-glitch-rate"),
     seed: audioSeed,
   });
+  const rawTakeover = values.get("--takeover-after-assistant-turns");
+  let takeoverAfterAssistantTurns: number | undefined;
+  if (rawTakeover !== undefined) {
+    const parsed = Number(rawTakeover);
+    if (rawTakeover.trim() === "" || !Number.isInteger(parsed) || parsed < 1) {
+      throw new Error("--takeover-after-assistant-turns must be a positive integer");
+    }
+    takeoverAfterAssistantTurns = parsed;
+  }
+  const rawHoldResume = values.get("--hold-resume-after-ms");
+  let holdResumeAfterMs: number | undefined;
+  if (rawHoldResume !== undefined) {
+    const parsed = Number(rawHoldResume);
+    if (rawHoldResume.trim() === "" || !Number.isInteger(parsed) || parsed < 1) {
+      throw new Error("--hold-resume-after-ms must be a positive integer");
+    }
+    holdResumeAfterMs = parsed;
+  }
   return {
     says,
     voice: values.get("--voice"),
@@ -413,7 +446,165 @@ export function parseVoiceSelftestOptions(argv: string[]): VoiceSelftestOptions 
     fixturePhoneTools,
     fixtureLiveContext,
     liveContext: !flags.has("--no-live-context"),
+    takeoverAfterAssistantTurns,
+    dtmfPartnerBridge: flags.has("--dtmf-partner-bridge"),
+    holdResumeAfterMs,
   };
+}
+
+export type PartnerTraceEvent = { at: number; type: string; transcript?: string };
+
+function normalizeTraceText(text: string): string {
+  return text
+    .normalize("NFD")
+    .replace(/\p{M}+/gu, "")
+    .toLowerCase();
+}
+
+export const ASSISTANT_TURN_COMPLETE_GAP_MS = 900;
+const ASSISTANT_TURN_DONE_EVENT_TYPES = new Set([
+  "session.output_transcript.done",
+  "session.response.done",
+  "response.done",
+  "session.output_item.done",
+  "AssistantTurnFinal",
+]);
+
+/**
+ * Count *completed* assistant spoken turns in a synthetic-mic trace. A streaming delta token never
+ * completes a turn by itself: a turn completes on an explicit completion event, when the caller
+ * starts the next turn, or after a short trailing gap of silence.
+ */
+export function countAssistantTurnsFromTrace(
+  trace: readonly PartnerTraceEvent[],
+  nowMs: number = Date.now(),
+): number {
+  let completedTurns = 0;
+  let openTurnLastDeltaAt: number | undefined;
+  const finishOpenTurn = () => {
+    if (openTurnLastDeltaAt === undefined) return;
+    completedTurns += 1;
+    openTurnLastDeltaAt = undefined;
+  };
+  for (const event of trace) {
+    if (event.type === "session.input_transcript.delta" && event.transcript?.trim()) {
+      finishOpenTurn();
+      continue;
+    }
+    if (event.type === "session.output_transcript.delta" && event.transcript?.trim()) {
+      if (openTurnLastDeltaAt !== undefined && event.at - openTurnLastDeltaAt > 1_200) {
+        finishOpenTurn();
+      }
+      openTurnLastDeltaAt = event.at;
+      continue;
+    }
+    if (ASSISTANT_TURN_DONE_EVENT_TYPES.has(event.type)) {
+      finishOpenTurn();
+    }
+  }
+  if (
+    openTurnLastDeltaAt !== undefined &&
+    nowMs - openTurnLastDeltaAt >= ASSISTANT_TURN_COMPLETE_GAP_MS
+  ) {
+    finishOpenTurn();
+  }
+  return completedTurns;
+}
+
+function partnerOutputDeltas(trace: readonly PartnerTraceEvent[]): PartnerTraceEvent[] {
+  return trace.filter(
+    (event) =>
+      event.type === "partner.session.output_transcript.delta" &&
+      typeof event.transcript === "string" &&
+      event.transcript.trim().length > 0,
+  );
+}
+
+export function partnerTranscriptText(trace: readonly PartnerTraceEvent[]): string {
+  return partnerOutputDeltas(trace)
+    .map((event) => event.transcript ?? "")
+    .join("")
+    .replace(/\s+/gu, " ")
+    .trim();
+}
+
+const PARTNER_HOLD_REQUEST_RE =
+  /\b(?:un\s+moment(?:o|ito)|espere|espera(?:r)?\s+(?:un\s+)?(?:momento|segundo)|(?:le|te)\s+pongo\s+en\s+espera|hold\s+on|one\s+moment|please\s+hold|espere\s+mientras|transfiero)\b/iu;
+
+/** Latest partner turn that asked the assistant to wait on hold (and when it ended). */
+export function findLatestHoldRequestInPartnerTrace(
+  trace: readonly PartnerTraceEvent[],
+): { lastDeltaAt: number; text: string } | undefined {
+  const deltas = partnerOutputDeltas(trace);
+  type PartnerTurn = { lastAt: number; text: string };
+  const turns: PartnerTurn[] = [];
+  let current: PartnerTurn | undefined;
+  for (const delta of deltas) {
+    if (!current || delta.at - current.lastAt > 2_500) {
+      current = { lastAt: delta.at, text: delta.transcript ?? "" };
+      turns.push(current);
+    } else {
+      current.lastAt = delta.at;
+      current.text += delta.transcript ?? "";
+    }
+  }
+  for (let index = turns.length - 1; index >= 0; index -= 1) {
+    const turn = turns[index]!;
+    if (PARTNER_HOLD_REQUEST_RE.test(normalizeTraceText(turn.text))) {
+      return { lastDeltaAt: turn.lastAt, text: turn.text.trim() };
+    }
+  }
+  return undefined;
+}
+
+export function partnerTraceContainsVoicemailGreeting(
+  trace: readonly PartnerTraceEvent[],
+): boolean {
+  const text = normalizeTraceText(partnerTranscriptText(trace));
+  return /\b(?:buzon\s+de\s+voz|voicemail|deje\s+su\s+mensaje|after\s+the\s+(?:tone|beep)|leave\s+a\s+message)\b/iu.test(
+    text,
+  );
+}
+
+export function dtmfPartnerBridgeCue(digits: string, language: "es-ES" | "en" = "es-ES"): string {
+  return language === "es-ES"
+    ? `[Aviso del sistema telefónico] La asistente acaba de pulsar los dígitos ${digits} en el teclado. Actúa en consecuencia según tu personaje (si eres el menú automático, avanza al siguiente paso; si eres el técnico humano, atiende la llamada).`
+    : `[Phone system notice] The assistant just pressed the digits ${digits} on the keypad. React accordingly in character (if you are the automated menu, advance to the next step; if you are the human technician, answer the call).`;
+}
+
+export function holdResumeCue(language: "es-ES" | "en", waitedMs: number): string {
+  const seconds = Math.round(waitedMs / 1_000);
+  return language === "es-ES"
+    ? `[Aviso del sistema] Han pasado ${seconds} segundos de espera en silencio. Retoma la conversación en personaje ahora, como si volvieras de atender la espera.`
+    : `[System notice] ${seconds} seconds of silent hold have passed. Resume the conversation in character now, as if you just came back from the hold.`;
+}
+
+/** Extract digits from phone-tools telemetry JSONL records written by the daemon. */
+export function parseDtmfDigitsFromTelemetry(raw: string): string[] {
+  const digitsList: string[] = [];
+  for (const line of raw.split(/\r?\n/u)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      if (parsed.kind !== "dtmf_sent") continue;
+      const args =
+        parsed.args && typeof parsed.args === "object"
+          ? (parsed.args as Record<string, unknown>)
+          : {};
+      const data =
+        parsed.data && typeof parsed.data === "object"
+          ? (parsed.data as Record<string, unknown>)
+          : {};
+      const digits = [parsed.digits, args.digits, data.digits].find(
+        (value): value is string => typeof value === "string" && value.length > 0,
+      );
+      if (digits) digitsList.push(digits);
+    } catch {
+      // Ignore partial/malformed telemetry lines; the next poll reads them again.
+    }
+  }
+  return digitsList;
 }
 
 const MAX_OUTBOUND_BRIEF_FILE_BYTES = 64 * 1024;
@@ -1916,6 +2107,9 @@ export async function placeCall(
       : undefined;
   const children: Array<ReturnType<typeof Bun.spawn>> = [];
   const report: Record<string, unknown> = { startedAt: new Date().toISOString(), turns: [] };
+  const harnessTelemetry = phoneToolsLogPath
+    ? createPhoneToolsTelemetryWriter(phoneToolsLogPath)
+    : undefined;
   let page: Awaited<ReturnType<typeof attach>> | undefined;
   let failure: unknown;
   const stopChildren = async () => {
@@ -2387,7 +2581,154 @@ export async function placeCall(
     if (selected.partner) {
       const deadline = Date.now() + selected.partner.seconds * 1_000;
       if (direct) await direct({ page, report, controlPort, controlToken: token });
-      else while (Date.now() < deadline && !(await snapshot()).farewellEnded) await Bun.sleep(250);
+      else {
+        const partnerLanguage: VoiceLocale =
+          partnerConfig?.language ?? selected.partnerLang ?? "es-ES";
+        let takeoverTriggered = false;
+        let dtmfNotified = 0;
+        let holdCueForLastDeltaAt: number | undefined;
+        let voicemailRecorded = false;
+        let harnessEventSeq = 0;
+        const sendPartnerInstruction = async (content: string, eventId: string) => {
+          await page!
+            .evaluate(
+              `(() => {
+                const channel = window.__partnerEvents;
+                if (!channel || channel.readyState !== "open") return false;
+                channel.send(JSON.stringify({
+                  type: "session.instructions.append",
+                  event_id: ${JSON.stringify(eventId)},
+                  delegation_id: null,
+                  content: ${JSON.stringify(content)},
+                }));
+                return true;
+              })()`,
+            )
+            .catch(() => false);
+        };
+        while (Date.now() < deadline && !(await snapshot()).farewellEnded) {
+          const trace = await page!
+            .evaluate<PartnerTraceEvent[]>("window.overseerSyntheticMic?.trace ?? []")
+            .catch(() => [] as PartnerTraceEvent[]);
+          if (!voicemailRecorded && partnerTraceContainsVoicemailGreeting(trace)) {
+            voicemailRecorded = true;
+            harnessTelemetry?.record({
+              kind: "voicemail_detected",
+              sessionId: "phone-call",
+              outcome: "detected",
+            });
+          }
+          if (selected.dtmfPartnerBridge && phoneToolsLogPath) {
+            const raw = await readFile(phoneToolsLogPath, "utf8").catch(() => "");
+            const digitsList = parseDtmfDigitsFromTelemetry(raw);
+            for (const digits of digitsList.slice(dtmfNotified)) {
+              await sendPartnerInstruction(
+                dtmfPartnerBridgeCue(digits, partnerLanguage),
+                `partner_dtmf_${harnessEventSeq++}`,
+              );
+            }
+            dtmfNotified = Math.max(dtmfNotified, digitsList.length);
+          }
+          if (selected.holdResumeAfterMs !== undefined) {
+            const hold = findLatestHoldRequestInPartnerTrace(trace);
+            if (hold) {
+              const lastPartnerDeltaAt = partnerOutputDeltas(trace).at(-1)?.at;
+              if (lastPartnerDeltaAt === hold.lastDeltaAt) {
+                const waitedMs = Date.now() - hold.lastDeltaAt;
+                if (
+                  waitedMs >= selected.holdResumeAfterMs &&
+                  holdCueForLastDeltaAt !== hold.lastDeltaAt
+                ) {
+                  holdCueForLastDeltaAt = hold.lastDeltaAt;
+                  await sendPartnerInstruction(
+                    holdResumeCue(partnerLanguage, waitedMs),
+                    `partner_hold_resume_${harnessEventSeq++}`,
+                  );
+                  harnessTelemetry?.record({
+                    kind: "call_hold",
+                    sessionId: "phone-call",
+                    outcome: "resumed",
+                    data: { waitedMs },
+                  });
+                }
+              }
+            }
+          }
+          if (selected.takeoverAfterAssistantTurns !== undefined && !takeoverTriggered) {
+            const assistantTurns = countAssistantTurnsFromTrace(trace, Date.now());
+            if (assistantTurns >= selected.takeoverAfterAssistantTurns) {
+              takeoverTriggered = true;
+              // Stamp the takeover marker at initiation, before the live endpoint/interrupt calls,
+              // so any assistant speech emitted after takeover begins is genuinely caught.
+              await page!
+                .evaluate(
+                  `window.overseerSyntheticMic?.record?.({ type: "phone_line.active_call.take_over" })`,
+                )
+                .catch(() => undefined);
+              let endpointOk = false;
+              let endpointTakenOver = false;
+              let endpointStatus: number | undefined;
+              let endpointReason: string | undefined;
+              try {
+                const response = await fetch(
+                  `http://127.0.0.1:${controlPort}/v1/phone-line/active-call/take-over`,
+                  {
+                    method: "POST",
+                    headers: controlHeaders,
+                    body: JSON.stringify({ reason: "Owner takeover eval hook" }),
+                  },
+                );
+                endpointStatus = response.status;
+                const body = (await response.json().catch(() => ({}))) as {
+                  ok?: unknown;
+                  takenOver?: unknown;
+                  reason?: unknown;
+                };
+                endpointOk = body.ok === true;
+                endpointTakenOver = body.takenOver === true;
+                if (typeof body.reason === "string") endpointReason = body.reason;
+              } catch (error) {
+                endpointReason = error instanceof Error ? error.message : String(error);
+              }
+              harnessTelemetry?.record({
+                kind: "owner_takeover",
+                sessionId: "phone-call",
+                outcome: endpointTakenOver ? "taken_over" : endpointOk ? "completed" : "failed",
+                data: {
+                  assistantTurns,
+                  endpointOk,
+                  endpointTakenOver,
+                  ...(endpointStatus !== undefined ? { httpStatus: endpointStatus } : {}),
+                  ...(endpointReason ? { reason: endpointReason } : {}),
+                },
+              });
+              await page!
+                .evaluate(`(() => { document.querySelector("#interrupt-speech")?.click(); })()`)
+                .catch(() => undefined);
+              await Bun.sleep(250);
+              const afterTakeover = await snapshot().catch(() => undefined);
+              if (!endpointTakenOver || (afterTakeover && afterTakeover.activity !== "Ready")) {
+                await page!
+                  .evaluate(
+                    `(() => {
+                      const label = document.querySelector("#activity-label")?.textContent ?? "";
+                      if (label !== "Ready") document.querySelector("#start-session")?.click();
+                    })()`,
+                  )
+                  .catch(() => undefined);
+                await until("the assistant to yield at takeover", 5_000, async () =>
+                  (await snapshot()).activity === "Ready" ? true : undefined,
+                ).catch(() => undefined);
+              }
+              // Brief post-yield observation window: stray post-takeover assistant speech must be
+              // captured by the trace (and flagged by `spoke_after_takeover`) before we stop.
+              await Bun.sleep(800);
+              break;
+            }
+          }
+          await Bun.sleep(250);
+        }
+      }
       await page
         .evaluate("window.__partnerAudioCleanup?.(); window.__partner?.close()")
         .catch(() => undefined);
@@ -2616,6 +2957,7 @@ export async function placeCall(
       .catch(() => undefined);
     page?.close();
     await stopChildren();
+    if (harnessTelemetry) await harnessTelemetry.flush().catch(() => undefined);
     if (phoneToolsLogPath) {
       report.phoneTools = await readPhoneToolsTelemetrySummary(phoneToolsLogPath);
     }
