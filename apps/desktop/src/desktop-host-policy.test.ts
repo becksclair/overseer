@@ -2,13 +2,16 @@ import { describe, expect, test } from "bun:test";
 import { geminiEnabled, SETTINGS_CAPABILITIES_BASE } from "@overseer/protocol";
 import {
   createDesktopDisplayMediaHandler,
+  hasScreenRecordingAccess,
   installDesktopDisplayMediaHandler,
   isCurrentControlRecord,
   isDesktopRendererUrl,
+  MACOS_SCREEN_RECORDING_DENIED_REASON,
   normalizeDisplayMediaPickerSources,
   permitsDesktopMedia,
   requireDaemonGemini,
   resolveGeminiProviderConfiguration,
+  resolveIntendedDisplayMediaOutcome,
   resolveIntendedDisplayMediaSource,
   type DisplayMediaFrameLike,
   type DisplayMediaPickerSource,
@@ -350,6 +353,35 @@ describe("desktop host policy", () => {
         video: { id: "screen:9:0", name: "External Studio Display", display_id: "202" },
       });
 
+      // 2b. Monitor reindexing collision: another monitor now has screen:2:0 (display_id "303")
+      // while the remembered display ("202") moved to screen:3:0 -> display_id MUST win over stale sourceId.
+      availableSources = [
+        { id: "screen:1:0", name: "Built-in Retina Display", display_id: "101" },
+        { id: "screen:2:0", name: "Conference TV", display_id: "303" },
+        { id: "screen:3:0", name: "External Studio Display", display_id: "202" },
+      ];
+      expect(
+        await new Promise<DisplayMediaStreamsGrant>((resolve) =>
+          handler({ frame: mainFrame, videoRequested: true }, resolve),
+        ),
+      ).toEqual({
+        video: { id: "screen:3:0", name: "External Studio Display", display_id: "202" },
+      });
+
+      // 2c. Preferred display ("202") disconnected while a different monitor took screen:2:0 ("303"):
+      // MUST NOT match the disagreeing display_id; falls back cleanly to focused display ("101").
+      availableSources = [
+        { id: "screen:1:0", name: "Built-in Retina Display", display_id: "101" },
+        { id: "screen:2:0", name: "Conference TV", display_id: "303" },
+      ];
+      expect(
+        await new Promise<DisplayMediaStreamsGrant>((resolve) =>
+          handler({ frame: mainFrame, videoRequested: true }, resolve),
+        ),
+      ).toEqual({
+        video: { id: "screen:1:0", name: "Built-in Retina Display", display_id: "101" },
+      });
+
       // 3. External display disconnected -> falls back cleanly to focused display ("101").
       availableSources = [
         { id: "window:10:0", name: "Editor — main.ts" },
@@ -613,16 +645,149 @@ describe("desktop host policy", () => {
       ).toBe(false);
     });
 
-    test("main-runtime wires deterministic focused-display selection, remembered preference, and fenced switch IPC", async () => {
+    test("enforces macOS Screen Recording OS consent before calling getSources and reports System Settings guidance", async () => {
+      const mainFrame: DisplayMediaFrameLike = {
+        url: rendererUrl,
+        isDestroyed: () => false,
+      };
+      let getSourcesCalls = 0;
+      const deniedNotices: string[] = [];
+
+      for (const deniedStatus of ["denied", "not-determined", "restricted", "unknown"]) {
+        const deniedHandler = createDesktopDisplayMediaHandler({
+          getMainFrame: () => mainFrame,
+          expectedRendererUrl: rendererUrl,
+          platform: "darwin",
+          getScreenAccessStatus: () => deniedStatus,
+          getSources: async () => {
+            getSourcesCalls += 1;
+            return multiDisplaySources;
+          },
+          getFocusedDisplayId: () => "202",
+          onPermissionDenied: (reason) => deniedNotices.push(reason),
+        });
+
+        expect(
+          await new Promise<DisplayMediaStreamsGrant>((resolve) =>
+            deniedHandler({ frame: mainFrame, videoRequested: true }, resolve),
+          ),
+        ).toEqual({});
+      }
+
+      expect(getSourcesCalls).toBe(0);
+      expect(deniedNotices).toHaveLength(4);
+      expect(deniedNotices[0]).toBe(MACOS_SCREEN_RECORDING_DENIED_REASON);
+      expect(deniedNotices[0]).toContain("Screen Recording");
+      expect(deniedNotices[0]).toContain("System Settings");
+
+      // Missing probe on explicit darwin fails closed; Linux ignores macOS Screen Recording status.
+      expect(hasScreenRecordingAccess({ platform: "darwin" })).toBe(false);
+      expect(
+        hasScreenRecordingAccess({
+          platform: "darwin",
+          getScreenAccessStatus: () => {
+            throw new Error("TCC unavailable");
+          },
+        }),
+      ).toBe(false);
+      expect(
+        hasScreenRecordingAccess({
+          platform: "linux",
+          getScreenAccessStatus: () => "denied",
+        }),
+      ).toBe(true);
+
+      // Granted on macOS proceeds normally.
+      const grantedHandler = createDesktopDisplayMediaHandler({
+        getMainFrame: () => mainFrame,
+        expectedRendererUrl: rendererUrl,
+        platform: "darwin",
+        getScreenAccessStatus: () => "granted",
+        getSources: async () => multiDisplaySources,
+        getFocusedDisplayId: () => "202",
+        getPrimaryDisplayId: () => "101",
+      });
+      expect(
+        await new Promise<DisplayMediaStreamsGrant>((resolve) =>
+          grantedHandler({ frame: mainFrame, videoRequested: true }, resolve),
+        ),
+      ).toEqual({
+        video: { id: "screen:2:0", name: "External Studio Display", display_id: "202" },
+      });
+    });
+
+    test("surfaces onNeedsSourceChoice on multi-display Linux with empty display_id instead of deadlocking", async () => {
+      const mainFrame: DisplayMediaFrameLike = {
+        url: rendererUrl,
+        isDestroyed: () => false,
+      };
+      const linuxMultiDisplay: DisplayMediaSourceLike[] = [
+        { id: "window:10:0", name: "Editor", display_id: "" },
+        { id: "screen:0:0", name: "Screen 1 (DP-1)", display_id: "" },
+        { id: "screen:1:0", name: "Screen 2 (HDMI-1)", display_id: "" },
+      ];
+
+      expect(
+        resolveIntendedDisplayMediaOutcome(linuxMultiDisplay, {
+          focusedDisplayId: "101",
+          primaryDisplayId: "101",
+        }),
+      ).toEqual({ ok: false, reason: "ambiguous-displays" });
+
+      const choicePrompts: Array<readonly DisplayMediaPickerSource[]> = [];
+      const handler = createDesktopDisplayMediaHandler({
+        getMainFrame: () => mainFrame,
+        expectedRendererUrl: rendererUrl,
+        platform: "linux",
+        getSources: async () => linuxMultiDisplay,
+        getFocusedDisplayId: () => "101",
+        getPrimaryDisplayId: () => "101",
+        onNeedsSourceChoice: (sources) => choicePrompts.push(sources),
+      });
+
+      expect(
+        await new Promise<DisplayMediaStreamsGrant>((resolve) =>
+          handler({ frame: mainFrame, videoRequested: true }, resolve),
+        ),
+      ).toEqual({});
+      expect(choicePrompts).toEqual([
+        [
+          { id: "screen:0:0", name: "Screen 1 (DP-1)", kind: "screen" },
+          { id: "screen:1:0", name: "Screen 2 (HDMI-1)", kind: "screen" },
+          { id: "window:10:0", name: "Editor", kind: "window" },
+        ],
+      ]);
+
+      // Windows-only refusal must NOT falsely report ambiguous displays.
+      const windowsOnlyChoices: Array<readonly DisplayMediaPickerSource[]> = [];
+      const windowsOnlyHandler = createDesktopDisplayMediaHandler({
+        getMainFrame: () => mainFrame,
+        expectedRendererUrl: rendererUrl,
+        getSources: async () => [{ id: "window:10:0", name: "Private Mail" }],
+        onNeedsSourceChoice: (sources) => windowsOnlyChoices.push(sources),
+      });
+      expect(
+        await new Promise<DisplayMediaStreamsGrant>((resolve) =>
+          windowsOnlyHandler({ frame: mainFrame, videoRequested: true }, resolve),
+        ),
+      ).toEqual({});
+      expect(windowsOnlyChoices).toEqual([]);
+    });
+
+    test("main-runtime wires deterministic focused-display selection, macOS Screen Recording check, remembered preference, and fenced switch IPC", async () => {
       const main = await Bun.file(new URL("./main-runtime.ts", import.meta.url)).text();
       expect(main).toContain("installDesktopDisplayMediaHandler(session.defaultSession");
       expect(main).toContain("desktopCapturer.getSources(opts)");
+      expect(main).toContain('systemPreferences.getMediaAccessStatus("screen")');
       expect(main).toContain("screen.getDisplayNearestPoint(screen.getCursorScreenPoint())");
       expect(main).toContain("screen.getPrimaryDisplay()");
       expect(main).toContain("consumeRequestedSourceId:");
       expect(main).toContain("getPreferredSource:");
+      expect(main).toContain("onPermissionDenied:");
+      expect(main).toContain("onNeedsSourceChoice:");
       expect(main).toContain('window.webContents.ipc.handle("screen-share-list-sources"');
       expect(main).toContain('window.webContents.ipc.handle("screen-share-select-source"');
+      expect(main).toContain('window.webContents.ipc.handle("screen-share-stopped"');
       expect(main).toContain("isWindowDestroyed:");
     });
   });

@@ -149,6 +149,7 @@ import {
   type LiveVideoViewState,
 } from "./live-video-transport.ts";
 import {
+  confirmDisplayMediaSelection,
   createRendererDisplayMediaSwitcher,
   displayMediaSourceKindLabel,
   formatScreenShareBadge,
@@ -1742,6 +1743,7 @@ const screenShareStop = element<HTMLButtonElement>("#screen-share-stop");
 const screenShareNotice = element<HTMLElement>("#screen-share-notice");
 const screenShareLive = element<HTMLElement>("#screen-share-live");
 const screenSharePickerDialog = element<HTMLDialogElement>("#screen-share-picker-dialog");
+const screenSharePickerTitle = element<HTMLElement>("#screen-share-picker-title");
 const screenSharePickerStatus = element<HTMLElement>("#screen-share-picker-status");
 const screenSharePickerList = element<HTMLElement>("#screen-share-picker-list");
 const screenSharePickerCancel = element<HTMLButtonElement>("#screen-share-picker-cancel");
@@ -1753,6 +1755,18 @@ let lastScreenShareAnnouncement = "";
 let attachedCameraTrack: MediaStreamTrack | undefined;
 let pendingChosenScreenSourceName: string | null = null;
 let screenShareSwitching = false;
+let screenShareWasActive = false;
+let screenSharePickerTrigger: HTMLElement | null = null;
+
+function canStartLiveScreenShare(state: LiveVideoViewState = liveVideo.state()): boolean {
+  return (
+    running &&
+    voiceProvider === "openai" &&
+    identity !== undefined &&
+    activity !== "standby" &&
+    (state.canSendVideo || analysisSwapQueue.isSwapping())
+  );
+}
 
 function renderScreenSharePickerOptions(
   sources: ReadonlyArray<{ id: string; name: string; kind: "screen" | "window" }>,
@@ -1815,16 +1829,21 @@ function renderScreenSharePickerOptions(
 
 const screenSharePicker = createRendererDisplayMediaSwitcher({
   view: {
-    show(sources, activeSourceId) {
+    show(sources, activeSourceId, mode) {
       renderScreenSharePickerOptions(sources, activeSourceId);
+      screenSharePickerTitle.textContent =
+        mode === "start" ? "Choose screen to share" : "Switch shared source";
       screenSharePickerConfirm.disabled = true;
-      screenSharePickerStatus.textContent = "Choose a display or window to share.";
+      screenSharePickerStatus.textContent =
+        mode === "start"
+          ? "Multiple displays detected. Choose a display or window to share."
+          : "Choose a display or window to share.";
       screenSharePickerDialog.returnValue = "";
       if (screenSharePickerDialog.open) screenSharePickerDialog.close();
       screenSharePickerDialog.showModal();
       screenSharePickerCancel.focus();
     },
-    renderSelection(selectedId, selected) {
+    renderSelection(selectedId, selected, mode) {
       for (const item of screenSharePickerList.querySelectorAll<HTMLButtonElement>(
         ".screen-share-picker__option",
       )) {
@@ -1833,28 +1852,55 @@ const screenSharePicker = createRendererDisplayMediaSwitcher({
       screenSharePickerConfirm.disabled = !selected;
       screenSharePickerStatus.textContent = selected
         ? `Selected ${displayMediaSourceKindLabel(selected.kind).toLowerCase()}: ${selected.name}.`
-        : "Choose a display or window to share.";
+        : mode === "start"
+          ? "Multiple displays detected. Choose a display or window to share."
+          : "Choose a display or window to share.";
     },
-    close() {
+    close({ reason, mode }) {
       screenSharePickerList.replaceChildren();
       screenSharePickerList.hidden = true;
       screenSharePickerStatus.textContent = "";
       screenSharePickerConfirm.disabled = true;
       if (screenSharePickerDialog.open) screenSharePickerDialog.close();
+      const trigger =
+        screenSharePickerTrigger ?? (mode === "start" ? screenShareToggle : screenShareSwitch);
+      screenSharePickerTrigger = null;
+      if (reason === "cancel") {
+        if (
+          trigger.isConnected &&
+          !trigger.hidden &&
+          !(trigger instanceof HTMLButtonElement && trigger.disabled)
+        ) {
+          trigger.focus();
+        } else if (
+          screenShareToggle.isConnected &&
+          !screenShareToggle.hidden &&
+          !screenShareToggle.disabled
+        ) {
+          screenShareToggle.focus();
+        }
+      }
     },
   },
-  onConfirmSource: async (source) => {
+  onConfirmSource: async (source, mode) => {
     if (screenShareSwitching) return;
     screenShareSwitching = true;
     screenShareSwitch.disabled = true;
     try {
-      const selected = await window.overseer.screenShare.selectSource({ sourceId: source.id });
-      if (!selected.ok) {
-        showScreenShareNotice(selected.reason);
-        return;
-      }
-      pendingChosenScreenSourceName = selected.source.name;
-      await liveVideo.switchScreenShare();
+      await confirmDisplayMediaSelection({
+        source,
+        mode,
+        selectSource: (payload) => window.overseer.screenShare.selectSource(payload),
+        cancelSwitch: () => window.overseer.screenShare?.cancelSwitch() ?? Promise.resolve(false),
+        getScreenSharePhase: () => liveVideo.state().screenSharePhase,
+        canStartScreenShare: () => canStartLiveScreenShare(),
+        setPendingSourceName: (name) => {
+          pendingChosenScreenSourceName = name;
+        },
+        switchScreenShare: () => liveVideo.switchScreenShare(),
+        startScreenShare: () => liveVideo.startScreenShare(),
+        showNotice: (message) => showScreenShareNotice(message),
+      });
     } finally {
       screenShareSwitching = false;
       renderLiveVideo();
@@ -1878,7 +1924,9 @@ async function openScreenShareSwitcher() {
       showScreenShareNotice(listed.reason ?? "No shareable screens or windows were found.");
       return;
     }
-    screenSharePicker.open(listed.sources, listed.activeSourceId);
+    if (liveVideo.state().screenSharePhase !== "on") return;
+    screenSharePickerTrigger = screenShareSwitch;
+    screenSharePicker.open(listed.sources, listed.activeSourceId, "switch");
   } catch {
     showScreenShareNotice("Could not list available screens and windows.");
   } finally {
@@ -1941,14 +1989,14 @@ function renderLiveVideo(state: LiveVideoViewState = liveVideo.state()) {
   const visible = running && voiceProvider === "openai";
   const phase = state.screenSharePhase;
   const pressed = phase === "on";
-  const canStart =
-    visible &&
-    identity !== undefined &&
-    activity !== "standby" &&
-    (state.canSendVideo || analysisSwapQueue.isSwapping());
+  const canStart = canStartLiveScreenShare(state);
   const badge = formatScreenShareBadge(phase, state.screenShareSourceName, { visible, canStart });
 
-  if (phase === "off" && screenSharePicker.isOpen()) {
+  const pickerMode = screenSharePicker.mode();
+  if (
+    (pickerMode === "switch" && phase === "off") ||
+    (pickerMode === "start" && (!canStart || phase === "on"))
+  ) {
     screenSharePicker.cancel();
   }
 
@@ -1993,14 +2041,28 @@ const liveVideo = createLiveVideoTransport({
   },
   onStopCamera: () => camera.stop("user"),
   onStateChange: (state) => {
+    const isSharing = state.screenSharePhase === "on";
+    if (screenShareWasActive && state.screenSharePhase === "off") {
+      void window.overseer.screenShare?.notifyStopped().catch(() => {});
+    }
+    screenShareWasActive = isSharing;
     renderLiveVideo(state);
     liveVideoStats.onStateChange(state);
   },
 });
 
 window.overseer.screenShare?.onSourceGranted((source) => {
-  pendingChosenScreenSourceName = source.name;
   liveVideo.setScreenShareSourceName(source.name);
+});
+window.overseer.screenShare?.onPermissionDenied(({ reason }) => {
+  liveVideo.reportScreenShareBlocked({ kind: "permission-denied", reason });
+});
+window.overseer.screenShare?.onNeedsSourceChoice(({ sources }) => {
+  if (!canStartLiveScreenShare() || sources.length === 0) return;
+  if (!liveVideo.reportScreenShareBlocked({ kind: "needs-choice" })) return;
+  if (screenShareSwitching || screenSharePicker.isOpen()) return;
+  screenSharePickerTrigger = screenShareToggle;
+  screenSharePicker.open(sources, null, "start");
 });
 window.overseer.screenShare?.onStopRequested(({ reason }) => {
   screenSharePicker.cancel();

@@ -202,24 +202,65 @@ export interface DisplayMediaSessionLike {
   ) => void;
 }
 
+export const MACOS_SCREEN_RECORDING_DENIED_REASON =
+  "Overseer needs Screen Recording permission. Enable Screen Recording for Overseer in macOS System Settings › Privacy & Security › Screen Recording, then try again.";
+
+/**
+ * On macOS (`darwin`), display capture requires explicit Screen Recording OS consent before
+ * querying or granting `desktopCapturer` sources. Other platforms do not use macOS TCC.
+ */
+export function hasScreenRecordingAccess(options: {
+  platform?: NodeJS.Platform;
+  getScreenAccessStatus?: () => string;
+}): boolean {
+  const platform = options.platform ?? process.platform;
+  if (platform !== "darwin") return true;
+  if (typeof options.getScreenAccessStatus !== "function") {
+    return options.platform !== "darwin";
+  }
+  try {
+    return options.getScreenAccessStatus() === "granted";
+  } catch {
+    return false;
+  }
+}
+
 export interface DisplayMediaResolutionResult {
   readonly source: DisplayMediaSourceLike;
   readonly explicitSwitch: boolean;
 }
 
+export type DisplayMediaResolutionFailureReason =
+  | "no-sources"
+  | "requested-source-unavailable"
+  | "no-screen-sources"
+  | "ambiguous-displays";
+
+export type DisplayMediaResolutionOutcome =
+  | {
+      readonly ok: true;
+      readonly source: DisplayMediaSourceLike;
+      readonly explicitSwitch: boolean;
+    }
+  | {
+      readonly ok: false;
+      readonly reason: DisplayMediaResolutionFailureReason;
+    };
+
 /**
  * Deterministically selects the intended display-capture source from a fresh `desktopCapturer`
- * list:
+ * list and reports why resolution failed when no unambiguous source can be chosen:
  * 1. Explicit one-shot switch target (from the optional "Switch source" picker) — must match a
- *    fresh source ID or fail closed (`null`).
- * 2. Remembered user preference (matched by exact `sourceId`, or by `displayId` for displays),
- *    falling through if the remembered display/window is no longer present.
+ *    fresh source ID or fail closed (`requested-source-unavailable`).
+ * 2. Remembered user preference: for screens with a `displayId`, match `display_id` first (and
+ *    never match an exact `sourceId` whose non-empty `display_id` disagrees); fall through if the
+ *    remembered display/window is no longer present.
  * 3. Display currently in focus (cursor display `display_id`), screen sources only.
  * 4. Primary display (`display_id`), screen sources only.
  * 5. Sole screen source when only one screen exists and lacks `display_id`.
  * Never falls back to an arbitrary window `sources[0]` or an unmatched multi-display `sources[0]`.
  */
-export function resolveIntendedDisplayMediaSource(
+export function resolveIntendedDisplayMediaOutcome(
   sources: readonly DisplayMediaSourceLike[],
   options: {
     requestedSourceId?: string | null;
@@ -227,7 +268,7 @@ export function resolveIntendedDisplayMediaSource(
     focusedDisplayId?: string | null;
     primaryDisplayId?: string | null;
   } = {},
-): DisplayMediaResolutionResult | null {
+): DisplayMediaResolutionOutcome {
   const sourceById = new Map<string, DisplayMediaSourceLike>();
   const screenSources: DisplayMediaSourceLike[] = [];
   for (const source of sources) {
@@ -237,7 +278,7 @@ export function resolveIntendedDisplayMediaSource(
       screenSources.push(source);
     }
   }
-  if (sourceById.size === 0) return null;
+  if (sourceById.size === 0) return { ok: false, reason: "no-sources" };
 
   // 1. Explicit switch request: strictly validate against fresh sources (fail closed if spoofed/stale).
   if (options.requestedSourceId !== undefined && options.requestedSourceId !== null) {
@@ -245,29 +286,39 @@ export function resolveIntendedDisplayMediaSource(
       typeof options.requestedSourceId === "string" && options.requestedSourceId.length > 0
         ? sourceById.get(options.requestedSourceId)
         : undefined;
-    return requested ? { source: requested, explicitSwitch: true } : null;
+    return requested
+      ? { ok: true, source: requested, explicitSwitch: true }
+      : { ok: false, reason: "requested-source-unavailable" };
   }
 
   // 2. Remembered user preference when still present in fresh sources.
   const preferred = options.preferredSource;
   if (preferred) {
-    const exactPreferred = sourceById.get(preferred.sourceId);
-    if (exactPreferred) {
-      return { source: exactPreferred, explicitSwitch: false };
-    }
     const preferredDisplayId = normalizedDisplayId(preferred.displayId);
     if (preferred.kind === "screen" && preferredDisplayId) {
       const displayMatch = screenSources.find(
         (candidate) => normalizedDisplayId(candidate.display_id) === preferredDisplayId,
       );
       if (displayMatch) {
-        return { source: displayMatch, explicitSwitch: false };
+        return { ok: true, source: displayMatch, explicitSwitch: false };
+      }
+    }
+    const exactPreferred = sourceById.get(preferred.sourceId);
+    if (exactPreferred) {
+      const exactDisplayId = normalizedDisplayId(exactPreferred.display_id);
+      const displayIdDisagrees =
+        preferred.kind === "screen" &&
+        preferredDisplayId !== undefined &&
+        exactDisplayId !== undefined &&
+        exactDisplayId !== preferredDisplayId;
+      if (!displayIdDisagrees) {
+        return { ok: true, source: exactPreferred, explicitSwitch: false };
       }
     }
   }
 
   // No screen sources available: refuse safely rather than silently sharing an arbitrary window.
-  if (screenSources.length === 0) return null;
+  if (screenSources.length === 0) return { ok: false, reason: "no-screen-sources" };
 
   // 3. Display currently in focus (cursor display).
   const focusedId = normalizedDisplayId(options.focusedDisplayId ?? undefined);
@@ -276,7 +327,7 @@ export function resolveIntendedDisplayMediaSource(
       (candidate) => normalizedDisplayId(candidate.display_id) === focusedId,
     );
     if (focusedMatch) {
-      return { source: focusedMatch, explicitSwitch: false };
+      return { ok: true, source: focusedMatch, explicitSwitch: false };
     }
   }
 
@@ -287,22 +338,38 @@ export function resolveIntendedDisplayMediaSource(
       (candidate) => normalizedDisplayId(candidate.display_id) === primaryId,
     );
     if (primaryMatch) {
-      return { source: primaryMatch, explicitSwitch: false };
+      return { ok: true, source: primaryMatch, explicitSwitch: false };
     }
   }
 
   // 5. Sole screen source when only one display exists (e.g. single-monitor Linux without display_id).
   if (screenSources.length === 1) {
-    return { source: screenSources[0]!, explicitSwitch: false };
+    return { ok: true, source: screenSources[0]!, explicitSwitch: false };
   }
 
-  return null;
+  return { ok: false, reason: "ambiguous-displays" };
+}
+
+export function resolveIntendedDisplayMediaSource(
+  sources: readonly DisplayMediaSourceLike[],
+  options: {
+    requestedSourceId?: string | null;
+    preferredSource?: DisplayMediaSourcePreference | null;
+    focusedDisplayId?: string | null;
+    primaryDisplayId?: string | null;
+  } = {},
+): DisplayMediaResolutionResult | null {
+  const outcome = resolveIntendedDisplayMediaOutcome(sources, options);
+  return outcome.ok ? { source: outcome.source, explicitSwitch: outcome.explicitSwitch } : null;
 }
 
 export interface DesktopDisplayMediaHandlerOptions {
   getMainFrame: () => DisplayMediaFrameLike | null | undefined;
   expectedRendererUrl?: string;
   isWindowDestroyed?: () => boolean;
+  platform?: NodeJS.Platform;
+  /** Returns `systemPreferences.getMediaAccessStatus("screen")` on macOS. */
+  getScreenAccessStatus?: () => string;
   getSources?: (options: {
     types: Array<"screen" | "window">;
   }) => Promise<readonly DisplayMediaSourceLike[]>;
@@ -319,13 +386,18 @@ export interface DesktopDisplayMediaHandlerOptions {
     source: DisplayMediaPickerSource,
     details: { explicitSwitch: boolean },
   ) => void;
+  /** Invoked when macOS Screen Recording OS consent is not granted. */
+  onPermissionDenied?: (reason: string) => void;
+  /** Invoked when ambient selection cannot disambiguate multiple screens (e.g. Linux empty display_id). */
+  onNeedsSourceChoice?: (sources: readonly DisplayMediaPickerSource[]) => void;
 }
 
 /**
  * Builds the Electron `setDisplayMediaRequestHandler` callback fenced strictly to the desktop
- * window's main frame and renderer URL. Resolves one-step ambient sharing deterministically to the
- * remembered preference, focused display, or primary display (never arbitrary `sources[0]`), and
- * always grants view-only video (never audio).
+ * window's main frame and renderer URL. Enforces macOS Screen Recording OS consent, resolves
+ * one-step ambient sharing deterministically to the remembered preference, focused display, or
+ * primary display (never arbitrary `sources[0]`), prompts the in-app chooser on multi-display
+ * ambiguity, and always grants view-only video (never audio).
  */
 export function createDesktopDisplayMediaHandler(options: DesktopDisplayMediaHandlerOptions) {
   return (
@@ -368,6 +440,22 @@ export function createDesktopDisplayMediaHandler(options: DesktopDisplayMediaHan
       return;
     }
 
+    if (
+      !hasScreenRecordingAccess({
+        platform: options.platform,
+        getScreenAccessStatus: options.getScreenAccessStatus,
+      })
+    ) {
+      options.consumeRequestedSourceId?.();
+      try {
+        options.onPermissionDenied?.(MACOS_SCREEN_RECORDING_DENIED_REASON);
+      } catch {
+        // Observer failure must not prevent failing closed.
+      }
+      respond({});
+      return;
+    }
+
     const requestedSourceId = options.consumeRequestedSourceId?.();
     const preferredSource = options.getPreferredSource?.();
 
@@ -378,13 +466,23 @@ export function createDesktopDisplayMediaHandler(options: DesktopDisplayMediaHan
           respond({});
           return;
         }
-        const resolved = resolveIntendedDisplayMediaSource(sources, {
+        const resolved = resolveIntendedDisplayMediaOutcome(sources, {
           requestedSourceId,
           preferredSource,
           focusedDisplayId: options.getFocusedDisplayId?.(),
           primaryDisplayId: options.getPrimaryDisplayId?.(),
         });
-        if (!resolved) {
+        if (!resolved.ok) {
+          if (resolved.reason === "ambiguous-displays" && isAuthorizedFrame(frame)) {
+            const normalized = normalizeDisplayMediaPickerSources(sources);
+            if (normalized.length > 0) {
+              try {
+                options.onNeedsSourceChoice?.(normalized);
+              } catch {
+                // Observer failure must not prevent failing closed.
+              }
+            }
+          }
           respond({});
           return;
         }

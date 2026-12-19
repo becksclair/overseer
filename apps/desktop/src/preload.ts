@@ -103,6 +103,7 @@ if (regionOverlay) {
       selectSource: (payload: import("./display-media-picker.ts").ScreenShareSelectSourcePayload) =>
         ipcRenderer.invoke("screen-share-select-source", payload),
       cancelSwitch: () => ipcRenderer.invoke("screen-share-cancel-switch"),
+      notifyStopped: () => ipcRenderer.invoke("screen-share-stopped"),
       onSourceGranted: (
         listener: (source: import("./desktop-host-policy.ts").DisplayMediaPickerSource) => void,
       ) => {
@@ -112,6 +113,26 @@ if (regionOverlay) {
         ) => listener(source);
         ipcRenderer.on("screen-share-source-granted", handler);
         return () => ipcRenderer.removeListener("screen-share-source-granted", handler);
+      },
+      onPermissionDenied: (listener: (payload: { reason: string }) => void) => {
+        const handler = (_event: Electron.IpcRendererEvent, payload: { reason: string }) =>
+          listener(payload);
+        ipcRenderer.on("screen-share-permission-denied", handler);
+        return () => ipcRenderer.removeListener("screen-share-permission-denied", handler);
+      },
+      onNeedsSourceChoice: (
+        listener: (payload: {
+          sources: readonly import("./desktop-host-policy.ts").DisplayMediaPickerSource[];
+        }) => void,
+      ) => {
+        const handler = (
+          _event: Electron.IpcRendererEvent,
+          payload: {
+            sources: readonly import("./desktop-host-policy.ts").DisplayMediaPickerSource[];
+          },
+        ) => listener(payload);
+        ipcRenderer.on("screen-share-needs-choice", handler);
+        return () => ipcRenderer.removeListener("screen-share-needs-choice", handler);
       },
       onStopRequested: (listener: (payload: { reason: string }) => void) => {
         const handler = (_event: Electron.IpcRendererEvent, payload: { reason: string }) =>

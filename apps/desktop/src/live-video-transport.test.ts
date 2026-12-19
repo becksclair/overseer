@@ -500,6 +500,195 @@ describe("zero-restart camera toggle and screen share switching", () => {
       screenShareStream: null,
       screenShareSourceName: null,
     });
+
+    // 5. switchScreenShare when already stopped refuses cleanly and NEVER restarts sharing.
+    nextStream = new FakeVideoStream(new FakeVideoTrack("screen-should-not-start"));
+    expect(await transport.switchScreenShare()).toEqual({
+      switched: false,
+      reason: "not-sharing",
+    });
+    expect(transport.state().screenSharePhase).toBe("off");
+    expect(transceiver.sender.track).toBeNull();
+  });
+
+  test("caches granted source name during starting/onStopCamera and during switchScreenShare without overwriting active badge on failed switch", async () => {
+    const peer = new FakeVideoPeer();
+    const stopCameraGate = Promise.withResolvers<void>();
+    let displayGate: ReturnType<typeof Promise.withResolvers<VideoStreamLike>> | undefined;
+    const screenTrack1 = new FakeVideoTrack("screen-1", "screen:1:0");
+    const screenTrack2 = new FakeVideoTrack("screen-2", "window:22:0");
+    let chosenName: string | null = null;
+
+    const transport = createLiveVideoTransport({
+      getCapabilities: () => ({ codecs: SAMPLE_CODECS }),
+      consumeChosenScreenSourceName: () => {
+        const next = chosenName;
+        chosenName = null;
+        return next;
+      },
+      onStopCamera: async () => {
+        await stopCameraGate.promise;
+      },
+      getDisplayMedia: () => {
+        displayGate = Promise.withResolvers<VideoStreamLike>();
+        return displayGate.promise;
+      },
+    });
+    const prep = transport.preparePeer(peer);
+    (prep.transceiver as FakeVideoTransceiver).currentDirection = "sendonly";
+    await transport.bindPeer(peer, prep);
+
+    // 1. onSourceGranted arrives while onStopCamera() is still awaiting (phase === "starting"):
+    //    MUST be cached and applied when startScreenShare() becomes active (never dropped).
+    const startPromise = transport.startScreenShare();
+    displayGate!.resolve(new FakeVideoStream(screenTrack1));
+    await Promise.resolve();
+    expect(transport.state().screenSharePhase).toBe("starting");
+    transport.setScreenShareSourceName("Built-in Retina Display");
+    stopCameraGate.resolve();
+    expect(await startPromise).toEqual({ started: true });
+    expect(transport.state().screenShareSourceName).toBe("Built-in Retina Display");
+
+    // 2. During switchScreenShare(), onSourceGranted arrives before getDisplayMedia fails:
+    //    MUST NOT overwrite active badge while switching or after failure.
+    const failedSwitch = transport.switchScreenShare();
+    transport.setScreenShareSourceName("Stale Failed Target");
+    expect(transport.state().screenShareSourceName).toBe("Built-in Retina Display");
+    displayGate!.reject(Object.assign(new Error("cancelled"), { name: "AbortError" }));
+    expect(await failedSwitch).toEqual({
+      switched: false,
+      reason: "Screen sharing was cancelled.",
+    });
+    expect(transport.state().screenShareSourceName).toBe("Built-in Retina Display");
+
+    // 3. During a successful switchScreenShare(), cached onSourceGranted applies only on commit.
+    const goodSwitch = transport.switchScreenShare();
+    transport.setScreenShareSourceName("Editor — main.ts");
+    expect(transport.state().screenShareSourceName).toBe("Built-in Retina Display");
+    displayGate!.resolve(new FakeVideoStream(screenTrack2));
+    expect(await goodSwitch).toEqual({ switched: true });
+    expect(transport.state().screenShareSourceName).toBe("Editor — main.ts");
+  });
+
+  test("concurrent stop/reset during attachTrackToActiveSender stops tracks cleanly without false error notice", async () => {
+    const peer = new FakeVideoPeer();
+    const screenTrack1 = new FakeVideoTrack("screen-start-race", "Display 1");
+    const screenTrack2 = new FakeVideoTrack("screen-switch-race", "Display 2");
+    let nextStream = new FakeVideoStream(screenTrack1);
+
+    const transport = createLiveVideoTransport({
+      getCapabilities: () => ({ codecs: SAMPLE_CODECS }),
+      getDisplayMedia: async () => nextStream,
+    });
+    const prep = transport.preparePeer(peer);
+    const tx = prep.transceiver as FakeVideoTransceiver;
+    tx.currentDirection = "sendonly";
+    await transport.bindPeer(peer, prep);
+
+    // 1. Stop during startScreenShare()'s replaceTrack -> no false "Live video is not available" notice.
+    const replaceGate1 = Promise.withResolvers<void>();
+    const origReplace = tx.sender.replaceTrack.bind(tx.sender);
+    let intercepted1 = false;
+    tx.sender.replaceTrack = async (track) => {
+      if (!intercepted1 && track === screenTrack1) {
+        intercepted1 = true;
+        await replaceGate1.promise;
+        return origReplace(track);
+      }
+      return origReplace(track);
+    };
+
+    const startPromise = transport.startScreenShare();
+    await Promise.resolve();
+    await Promise.resolve();
+    const stopPromise = transport.stopScreenShare("user");
+    replaceGate1.resolve();
+    expect(await startPromise).toEqual({ started: false, reason: "cancelled" });
+    await stopPromise;
+    expect(screenTrack1.stopCalls).toBeGreaterThanOrEqual(1);
+    expect(transport.state().notice).toBeUndefined();
+    expect(transport.state().screenSharePhase).toBe("off");
+
+    // 2. Stop during switchScreenShare()'s replaceTrack -> stops both tracks, no false notice.
+    const liveTrack = new FakeVideoTrack("screen-live", "Display 1");
+    nextStream = new FakeVideoStream(liveTrack);
+    expect(await transport.startScreenShare()).toEqual({ started: true });
+
+    const replaceGate2 = Promise.withResolvers<void>();
+    let intercepted2 = false;
+    tx.sender.replaceTrack = async (track) => {
+      if (!intercepted2 && track === screenTrack2) {
+        intercepted2 = true;
+        await replaceGate2.promise;
+        return origReplace(track);
+      }
+      return origReplace(track);
+    };
+
+    nextStream = new FakeVideoStream(screenTrack2);
+    const switchPromise = transport.switchScreenShare();
+    await Promise.resolve();
+    await Promise.resolve();
+    const stop2 = transport.stopScreenShare("user");
+    replaceGate2.resolve();
+    expect(await switchPromise).toEqual({ switched: false, reason: "cancelled" });
+    await stop2;
+    expect(liveTrack.stopCalls).toBeGreaterThanOrEqual(1);
+    expect(screenTrack2.stopCalls).toBeGreaterThanOrEqual(1);
+    expect(transport.state().notice).toBeUndefined();
+    expect(transport.state().screenSharePhase).toBe("off");
+  });
+
+  test("reportScreenShareBlocked surfaces macOS Screen Recording notice and suppresses ambiguous-choice error regardless of IPC arrival order", async () => {
+    const peer = new FakeVideoPeer();
+    let rejectDisplay!: (error: Error) => void;
+    const transport = createLiveVideoTransport({
+      getCapabilities: () => ({ codecs: SAMPLE_CODECS }),
+      getDisplayMedia: () =>
+        new Promise<VideoStreamLike>((_resolve, reject) => {
+          rejectDisplay = reject;
+        }),
+    });
+    const prep = transport.preparePeer(peer);
+    (prep.transceiver as FakeVideoTransceiver).currentDirection = "sendonly";
+    await transport.bindPeer(peer, prep);
+
+    const macNotice = "Enable Screen Recording for Overseer in macOS System Settings.";
+
+    // Order 1: permission-denied IPC arrives BEFORE getDisplayMedia rejects.
+    const attempt1 = transport.startScreenShare();
+    expect(
+      transport.reportScreenShareBlocked({ kind: "permission-denied", reason: macNotice }),
+    ).toBe(true);
+    rejectDisplay(Object.assign(new Error("Permission denied"), { name: "NotAllowedError" }));
+    expect(await attempt1).toEqual({ started: false, reason: macNotice });
+    expect(transport.state().notice).toBe(macNotice);
+
+    // Order 2: getDisplayMedia rejects BEFORE permission-denied IPC arrives.
+    const attempt2 = transport.startScreenShare();
+    rejectDisplay(Object.assign(new Error("Permission denied"), { name: "NotAllowedError" }));
+    await attempt2;
+    expect(
+      transport.reportScreenShareBlocked({ kind: "permission-denied", reason: macNotice }),
+    ).toBe(true);
+    expect(transport.state().notice).toBe(macNotice);
+
+    // Order 3: needs-choice IPC arrives BEFORE getDisplayMedia rejects -> clears error notice.
+    const attempt3 = transport.startScreenShare();
+    expect(transport.reportScreenShareBlocked({ kind: "needs-choice" })).toBe(true);
+    rejectDisplay(Object.assign(new Error("Permission denied"), { name: "NotAllowedError" }));
+    expect(await attempt3).toEqual({ started: false, reason: "needs-choice" });
+    expect(transport.state().notice).toBeUndefined();
+
+    // Order 4: getDisplayMedia rejects BEFORE needs-choice IPC arrives -> clears generic notice.
+    const attempt4 = transport.startScreenShare();
+    rejectDisplay(Object.assign(new Error("Permission denied"), { name: "NotAllowedError" }));
+    await attempt4;
+    expect(transport.state().notice).toContain("denied");
+    expect(transport.reportScreenShareBlocked({ kind: "needs-choice" })).toBe(true);
+    expect(transport.state().notice).toBeUndefined();
+    // Stale duplicate needs-choice does not re-trigger.
+    expect(transport.reportScreenShareBlocked({ kind: "needs-choice" })).toBe(false);
   });
 });
 

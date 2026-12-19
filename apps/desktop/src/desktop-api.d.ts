@@ -110,8 +110,15 @@ interface Window {
         payload: import("./display-media-picker.ts").ScreenShareSelectSourcePayload,
       ): Promise<import("./display-media-picker.ts").ScreenShareSelectSourceResult>;
       cancelSwitch(): Promise<boolean>;
+      notifyStopped(): Promise<boolean>;
       onSourceGranted(
         listener: (source: import("./desktop-host-policy.ts").DisplayMediaPickerSource) => void,
+      ): () => void;
+      onPermissionDenied(listener: (payload: { reason: string }) => void): () => void;
+      onNeedsSourceChoice(
+        listener: (payload: {
+          sources: readonly import("./desktop-host-policy.ts").DisplayMediaPickerSource[];
+        }) => void,
       ): () => void;
       onStopRequested(listener: (payload: { reason: string }) => void): () => void;
     };

@@ -1632,7 +1632,70 @@ select {
   background: var(--t3-card);
 }
 
-.screen-share-panel__bar {
+.camera-panel__bar {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.3rem 0.35rem 0.3rem 0.55rem;
+  font-size: 0.78rem;
+}
+
+.camera-panel__bar strong {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.camera-panel__dot {
+  flex: none;
+  width: 0.55rem;
+  height: 0.55rem;
+  border-radius: 50%;
+  background: var(--t3-live);
+  box-shadow: 0 0 0 0.18rem color-mix(in srgb, var(--t3-live) 28%, transparent);
+  animation: camera-live-pulse 1.6s ease-in-out infinite;
+}
+
+.camera-panel[data-state="starting"] .camera-panel__dot {
+  background: var(--t3-placeholder);
+  box-shadow: none;
+  animation: none;
+}
+
+.camera-panel__stop {
+  min-width: 3rem;
+  min-height: 1.9rem;
+  border: 1px solid var(--t3-input-border);
+  border-radius: 999px;
+  padding: 0 0.7rem;
+  color: var(--t3-foreground);
+  background: transparent;
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.camera-panel__stop:hover {
+  background: var(--t3-row-hover);
+}
+
+.camera-panel__stop:focus-visible {
+  outline: 3px solid var(--t3-focus);
+  outline-offset: 2px;
+}
+
+.camera-notice {
+  margin: 0;
+  padding: 0.5rem 0.65rem;
+  border-radius: 0.75rem;
+  font-size: 0.78rem;
+  line-height: 1.35;
+}
+
+.camera-panel__bar.screen-share-panel__bar {
   display: grid;
   gap: 0.35rem;
   padding: 0.4rem 0.5rem 0.45rem;
@@ -1673,7 +1736,7 @@ select {
   gap: 0.35rem;
 }
 
-.screen-share-panel__switch {
+.camera-panel__stop.screen-share-panel__switch {
   flex: 1;
   min-width: 0;
   padding: 0 0.55rem;
@@ -1681,15 +1744,9 @@ select {
   white-space: nowrap;
 }
 
-.screen-share-panel__switch:disabled {
+.camera-panel__stop.screen-share-panel__switch:disabled {
   opacity: 0.55;
   cursor: default;
-}
-
-.screen-share-picker__active {
-  color: var(--t3-primary-text);
-  font-size: 0.72rem;
-  font-weight: 600;
 }
 
 .screen-share-picker-dialog .lifecycle-dialog__content {
@@ -1794,69 +1851,6 @@ select {
   border-color: var(--t3-primary);
   color: var(--t3-primary-text);
   background: var(--t3-secondary);
-}
-
-.camera-panel__bar {
-  display: flex;
-  align-items: center;
-  gap: 0.4rem;
-  padding: 0.3rem 0.35rem 0.3rem 0.55rem;
-  font-size: 0.78rem;
-}
-
-.camera-panel__bar strong {
-  min-width: 0;
-  flex: 1;
-  overflow: hidden;
-  font-weight: 600;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.camera-panel__dot {
-  flex: none;
-  width: 0.55rem;
-  height: 0.55rem;
-  border-radius: 50%;
-  background: var(--t3-live);
-  box-shadow: 0 0 0 0.18rem color-mix(in srgb, var(--t3-live) 28%, transparent);
-  animation: camera-live-pulse 1.6s ease-in-out infinite;
-}
-
-.camera-panel[data-state="starting"] .camera-panel__dot {
-  background: var(--t3-placeholder);
-  box-shadow: none;
-  animation: none;
-}
-
-.camera-panel__stop {
-  min-width: 3rem;
-  min-height: 1.9rem;
-  border: 1px solid var(--t3-input-border);
-  border-radius: 999px;
-  padding: 0 0.7rem;
-  color: var(--t3-foreground);
-  background: transparent;
-  font-size: 0.78rem;
-  font-weight: 600;
-  cursor: pointer;
-}
-
-.camera-panel__stop:hover {
-  background: var(--t3-row-hover);
-}
-
-.camera-panel__stop:focus-visible {
-  outline: 3px solid var(--t3-focus);
-  outline-offset: 2px;
-}
-
-.camera-notice {
-  margin: 0;
-  padding: 0.5rem 0.65rem;
-  border-radius: 0.75rem;
-  font-size: 0.78rem;
-  line-height: 1.35;
 }
 
 @keyframes camera-live-pulse {

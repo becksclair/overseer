@@ -919,11 +919,17 @@ function createWindow() {
   );
   const displayMediaCoordinator = createMainDisplayMediaCoordinator({
     isWindowDestroyed: () => window.isDestroyed() || window.webContents.isDestroyed(),
+    platform: process.platform,
+    getScreenAccessStatus: () => systemPreferences.getMediaAccessStatus("screen"),
     getSources: (opts) => desktopCapturer.getSources(opts),
     readPreference: () => readScreenSharePreference(daemonDirectory),
     writePreference: (preference) => writeScreenSharePreference(daemonDirectory, preference),
     clearPreference: () => clearScreenSharePreference(daemonDirectory),
     notifySourceGranted: (source) => window.webContents.send("screen-share-source-granted", source),
+    notifyPermissionDenied: (reason) =>
+      window.webContents.send("screen-share-permission-denied", { reason }),
+    notifyNeedsSourceChoice: (sources) =>
+      window.webContents.send("screen-share-needs-choice", { sources }),
   });
   const stopScreenShareForWindow = (reason: "window-closed" | "system") => {
     displayMediaCoordinator.clearActiveSource();
@@ -956,6 +962,11 @@ function createWindow() {
     displayMediaCoordinator.cancelPendingSwitch();
     return true;
   });
+  window.webContents.ipc.handle("screen-share-stopped", (event) => {
+    if (!fromDesktopPage(event)) return false;
+    displayMediaCoordinator.clearActiveSource();
+    return true;
+  });
   window.on("close", (event) => {
     if (event.defaultPrevented) {
       displayMediaCoordinator.cancelPendingSwitch();
@@ -976,6 +987,8 @@ function createWindow() {
     getMainFrame: () => (window.isDestroyed() ? null : window.webContents.mainFrame),
     expectedRendererUrl: rendererPage,
     isWindowDestroyed: () => window.isDestroyed() || window.webContents.isDestroyed(),
+    platform: process.platform,
+    getScreenAccessStatus: () => systemPreferences.getMediaAccessStatus("screen"),
     getSources: (opts) => desktopCapturer.getSources(opts),
     consumeRequestedSourceId: () => displayMediaCoordinator.consumeRequestedSourceId(),
     getPreferredSource: () => displayMediaCoordinator.getPreferredSource(),
@@ -995,6 +1008,8 @@ function createWindow() {
     },
     onSourceGranted: (source, details) =>
       displayMediaCoordinator.recordSourceGranted(source, details),
+    onPermissionDenied: (reason) => displayMediaCoordinator.reportPermissionDenied(reason),
+    onNeedsSourceChoice: (sources) => displayMediaCoordinator.reportNeedsSourceChoice(sources),
   });
   let bubbleController: VoiceBubbleController | undefined;
   let snapshotClearTimer: ReturnType<typeof setTimeout> | undefined;

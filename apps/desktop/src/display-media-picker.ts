@@ -1,4 +1,6 @@
 import {
+  hasScreenRecordingAccess,
+  MACOS_SCREEN_RECORDING_DENIED_REASON,
   normalizeDisplayMediaPickerSources,
   toDisplayMediaPickerSource,
   type DisplayMediaPickerSource,
@@ -7,6 +9,10 @@ import {
   type DisplayMediaSourcePreference,
 } from "./desktop-host-policy.ts";
 import type { ScreenSharePhase } from "./live-video-transport.ts";
+
+export const DEFAULT_PENDING_SWITCH_TTL_MS = 15_000;
+
+export type DisplayMediaSwitcherMode = "switch" | "start";
 
 export interface ScreenShareListSourcesResult {
   readonly available: boolean;
@@ -41,27 +47,49 @@ export function parseScreenShareSelectSourcePayload(
 
 export interface MainDisplayMediaCoordinatorHost {
   isWindowDestroyed(): boolean;
+  platform?: NodeJS.Platform;
+  /** Returns Electron `systemPreferences.getMediaAccessStatus("screen")` on macOS. */
+  getScreenAccessStatus?: () => string;
   getSources(options: {
     types: Array<"screen" | "window">;
   }): Promise<readonly DisplayMediaSourceLike[]>;
+  now?: () => number;
+  pendingSwitchTtlMs?: number;
   readPreference?: () => DisplayMediaSourcePreference | null;
   writePreference?: (preference: DisplayMediaSourcePreference) => void;
   clearPreference?: () => void;
   notifySourceGranted?: (source: DisplayMediaPickerSource) => void;
+  notifyPermissionDenied?: (reason: string) => void;
+  notifyNeedsSourceChoice?: (sources: readonly DisplayMediaPickerSource[]) => void;
 }
 
 /**
  * Coordinates one-step ambient screen sharing and the optional "Switch source" picker in the
  * Electron main process:
+ * - Enforces macOS Screen Recording OS consent before listing or staging sources.
  * - Tracks the user's remembered preferred display/window (persisted via optional store callbacks).
- * - Stages a strictly validated, one-shot `requestedSourceId` when the user picks a source via
- *   "Switch source", and remembers that choice once granted.
+ * - Stages a strictly validated, one-shot `requestedSourceId` with a short TTL when the user picks
+ *   a source, so abandoned switches expire and never hijack a later one-step share.
  * - Never allows a spoofed source ID to bypass fresh `desktopCapturer.getSources` validation.
  */
 export function createMainDisplayMediaCoordinator(host: MainDisplayMediaCoordinatorHost) {
+  const now = host.now ?? Date.now;
+  const pendingSwitchTtlMs = host.pendingSwitchTtlMs ?? DEFAULT_PENDING_SWITCH_TTL_MS;
   let preferredSource: DisplayMediaSourcePreference | null = host.readPreference?.() ?? null;
   let pendingRequestedSourceId: string | null = null;
+  let pendingRequestedAtMs: number | null = null;
   let activeSource: DisplayMediaPickerSource | null = null;
+
+  const clearPendingSwitch = () => {
+    pendingRequestedSourceId = null;
+    pendingRequestedAtMs = null;
+  };
+
+  const isScreenRecordingAllowed = () =>
+    hasScreenRecordingAccess({
+      platform: host.platform,
+      getScreenAccessStatus: host.getScreenAccessStatus,
+    });
 
   return {
     getPreferredSource(): DisplayMediaSourcePreference | null {
@@ -74,17 +102,20 @@ export function createMainDisplayMediaCoordinator(host: MainDisplayMediaCoordina
 
     consumeRequestedSourceId(): string | null {
       const requested = pendingRequestedSourceId;
-      pendingRequestedSourceId = null;
+      const stagedAt = pendingRequestedAtMs;
+      clearPendingSwitch();
+      if (!requested || stagedAt === null) return null;
+      if (now() - stagedAt >= pendingSwitchTtlMs) return null;
       return requested;
     },
 
     cancelPendingSwitch(): void {
-      pendingRequestedSourceId = null;
+      clearPendingSwitch();
     },
 
     clearActiveSource(): void {
       activeSource = null;
-      pendingRequestedSourceId = null;
+      clearPendingSwitch();
     },
 
     async listSources(): Promise<ScreenShareListSourcesResult> {
@@ -95,6 +126,15 @@ export function createMainDisplayMediaCoordinator(host: MainDisplayMediaCoordina
           activeSourceId: null,
           preferredSource,
           reason: "Window is no longer available.",
+        };
+      }
+      if (!isScreenRecordingAllowed()) {
+        return {
+          available: false,
+          sources: [],
+          activeSourceId: activeSource?.id ?? null,
+          preferredSource,
+          reason: MACOS_SCREEN_RECORDING_DENIED_REASON,
         };
       }
       try {
@@ -133,6 +173,10 @@ export function createMainDisplayMediaCoordinator(host: MainDisplayMediaCoordina
       if (!payload) {
         return { ok: false, reason: "Invalid screen share source." };
       }
+      if (!isScreenRecordingAllowed()) {
+        clearPendingSwitch();
+        return { ok: false, reason: MACOS_SCREEN_RECORDING_DENIED_REASON };
+      }
       let rawSources: readonly DisplayMediaSourceLike[];
       try {
         rawSources = await host.getSources({ types: ["screen", "window"] });
@@ -144,21 +188,44 @@ export function createMainDisplayMediaCoordinator(host: MainDisplayMediaCoordina
       }
       const matched = rawSources.find((candidate) => candidate.id === payload.sourceId);
       if (!matched) {
-        pendingRequestedSourceId = null;
+        clearPendingSwitch();
         return { ok: false, reason: "Selected screen or window is no longer available." };
       }
       const normalized = toDisplayMediaPickerSource(matched);
       pendingRequestedSourceId = normalized.id;
+      pendingRequestedAtMs = now();
       return { ok: true, source: normalized };
     },
 
     resetPreference(): void {
       preferredSource = null;
-      pendingRequestedSourceId = null;
+      clearPendingSwitch();
       try {
         host.clearPreference?.();
       } catch {
         // Persistence errors must not break screen sharing.
+      }
+    },
+
+    reportPermissionDenied(reason: string): void {
+      clearPendingSwitch();
+      if (!host.isWindowDestroyed()) {
+        try {
+          host.notifyPermissionDenied?.(reason);
+        } catch {
+          // Renderer may be tearing down.
+        }
+      }
+    },
+
+    reportNeedsSourceChoice(sources: readonly DisplayMediaPickerSource[]): void {
+      clearPendingSwitch();
+      if (!host.isWindowDestroyed()) {
+        try {
+          host.notifyNeedsSourceChoice?.(sources);
+        } catch {
+          // Renderer may be tearing down.
+        }
       }
     },
 
@@ -192,28 +259,45 @@ export function createMainDisplayMediaCoordinator(host: MainDisplayMediaCoordina
   };
 }
 
+export interface RendererDisplayMediaSwitcherCloseDetails {
+  readonly reason: "confirm" | "cancel";
+  readonly mode: DisplayMediaSwitcherMode;
+}
+
 export interface RendererDisplayMediaSwitcherView {
-  show(sources: readonly DisplayMediaPickerSource[], activeSourceId: string | null): void;
-  renderSelection(selectedId: string | null, selected: DisplayMediaPickerSource | null): void;
-  close(): void;
+  show(
+    sources: readonly DisplayMediaPickerSource[],
+    activeSourceId: string | null,
+    mode: DisplayMediaSwitcherMode,
+  ): void;
+  renderSelection(
+    selectedId: string | null,
+    selected: DisplayMediaPickerSource | null,
+    mode: DisplayMediaSwitcherMode,
+  ): void;
+  close(details: RendererDisplayMediaSwitcherCloseDetails): void;
 }
 
 export interface RendererDisplayMediaSwitcherOptions {
   view: RendererDisplayMediaSwitcherView;
-  onConfirmSource: (source: DisplayMediaPickerSource) => Promise<void> | void;
-  onCancel?: () => void;
+  onConfirmSource: (
+    source: DisplayMediaPickerSource,
+    mode: DisplayMediaSwitcherMode,
+  ) => Promise<void> | void;
+  onCancel?: (mode: DisplayMediaSwitcherMode) => void;
 }
 
 interface ActiveRendererSwitcherState {
   sources: readonly DisplayMediaPickerSource[];
   activeSourceId: string | null;
   selectedId: string | null;
+  mode: DisplayMediaSwitcherMode;
 }
 
 /**
- * Pure state machine for the optional in-app "Switch source" dialog.
- * Cancelling closes cleanly and leaves any active screen share unchanged; confirming switches to
- * the explicitly selected display or window.
+ * Pure state machine for the optional in-app "Switch source" / initial-choice dialog.
+ * Cancelling closes cleanly and leaves sharing unchanged (or off in `"start"` mode); confirming
+ * switches or starts capture with the explicitly selected display or window.
  */
 export function createRendererDisplayMediaSwitcher(options: RendererDisplayMediaSwitcherOptions) {
   let active: ActiveRendererSwitcherState | null = null;
@@ -222,15 +306,17 @@ export function createRendererDisplayMediaSwitcher(options: RendererDisplayMedia
     open(
       sources: readonly DisplayMediaPickerSource[],
       activeSourceId: string | null = null,
+      mode: DisplayMediaSwitcherMode = "switch",
     ): boolean {
       if (sources.length === 0) return false;
       active = {
         sources,
         activeSourceId,
         selectedId: null,
+        mode,
       };
-      options.view.show(sources, activeSourceId);
-      options.view.renderSelection(null, null);
+      options.view.show(sources, activeSourceId, mode);
+      options.view.renderSelection(null, null, mode);
       return true;
     },
 
@@ -239,7 +325,7 @@ export function createRendererDisplayMediaSwitcher(options: RendererDisplayMedia
       const chosen = active.sources.find((candidate) => candidate.id === sourceId) ?? null;
       if (!chosen) return null;
       active.selectedId = chosen.id;
-      options.view.renderSelection(chosen.id, chosen);
+      options.view.renderSelection(chosen.id, chosen, active.mode);
       return chosen;
     },
 
@@ -248,10 +334,11 @@ export function createRendererDisplayMediaSwitcher(options: RendererDisplayMedia
       const chosen =
         active.sources.find((candidate) => candidate.id === active?.selectedId) ?? null;
       if (!chosen) return null;
+      const mode = active.mode;
       active = null;
-      options.view.close();
+      options.view.close({ reason: "confirm", mode });
       try {
-        void Promise.resolve(options.onConfirmSource(chosen)).catch(() => {});
+        void Promise.resolve(options.onConfirmSource(chosen, mode)).catch(() => {});
       } catch {
         // Confirm handler errors are handled inside the caller's live-video flow.
       }
@@ -260,9 +347,10 @@ export function createRendererDisplayMediaSwitcher(options: RendererDisplayMedia
 
     cancel(): boolean {
       if (!active) return false;
+      const mode = active.mode;
       active = null;
-      options.view.close();
-      options.onCancel?.();
+      options.view.close({ reason: "cancel", mode });
+      options.onCancel?.(mode);
       return true;
     },
 
@@ -270,11 +358,68 @@ export function createRendererDisplayMediaSwitcher(options: RendererDisplayMedia
       return active !== null;
     },
 
+    mode(): DisplayMediaSwitcherMode | null {
+      return active?.mode ?? null;
+    },
+
     selectedSource(): DisplayMediaPickerSource | null {
       if (!active || !active.selectedId) return null;
       return active.sources.find((candidate) => candidate.id === active?.selectedId) ?? null;
     },
   };
+}
+
+export interface ConfirmDisplayMediaSelectionOptions {
+  source: DisplayMediaPickerSource;
+  mode: DisplayMediaSwitcherMode;
+  selectSource: (payload: ScreenShareSelectSourcePayload) => Promise<ScreenShareSelectSourceResult>;
+  cancelSwitch: () => Promise<unknown>;
+  getScreenSharePhase: () => ScreenSharePhase;
+  canStartScreenShare: () => boolean;
+  setPendingSourceName: (name: string | null) => void;
+  switchScreenShare: () => Promise<{ switched: boolean; reason?: string }>;
+  startScreenShare: () => Promise<{ started: boolean; reason?: string }>;
+  showNotice: (message: string) => void;
+}
+
+/**
+ * Executes a confirmed source pick from the in-app dialog while guarding against stop-mid-switch
+ * restart races and clearing any unconsumed main-process switch target in `finally`.
+ */
+export async function confirmDisplayMediaSelection(
+  options: ConfirmDisplayMediaSelectionOptions,
+): Promise<boolean> {
+  let succeeded = false;
+  try {
+    const selected = await options.selectSource({ sourceId: options.source.id });
+    if (!selected.ok) {
+      options.showNotice(selected.reason);
+      return false;
+    }
+
+    if (options.mode === "switch") {
+      if (options.getScreenSharePhase() !== "on") {
+        return false;
+      }
+      options.setPendingSourceName(selected.source.name);
+      const result = await options.switchScreenShare();
+      succeeded = result.switched;
+      return succeeded;
+    }
+
+    if (options.getScreenSharePhase() !== "off" || !options.canStartScreenShare()) {
+      return false;
+    }
+    options.setPendingSourceName(selected.source.name);
+    const result = await options.startScreenShare();
+    succeeded = result.started;
+    return succeeded;
+  } finally {
+    if (!succeeded) {
+      options.setPendingSourceName(null);
+      await Promise.resolve(options.cancelSwitch()).catch(() => {});
+    }
+  }
 }
 
 export interface ScreenShareBadgeCopy {

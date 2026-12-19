@@ -2,17 +2,22 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type {
-  DisplayMediaPickerSource,
-  DisplayMediaSourceLike,
-  DisplayMediaSourcePreference,
+import {
+  MACOS_SCREEN_RECORDING_DENIED_REASON,
+  type DisplayMediaPickerSource,
+  type DisplayMediaSourceLike,
+  type DisplayMediaSourcePreference,
 } from "./desktop-host-policy.ts";
 import {
+  confirmDisplayMediaSelection,
   createMainDisplayMediaCoordinator,
   createRendererDisplayMediaSwitcher,
+  DEFAULT_PENDING_SWITCH_TTL_MS,
   displayMediaSourceKindLabel,
   formatScreenShareBadge,
   parseScreenShareSelectSourcePayload,
+  type DisplayMediaSwitcherMode,
+  type RendererDisplayMediaSwitcherCloseDetails,
 } from "./display-media-picker.ts";
 import {
   clearScreenSharePreference,
@@ -109,10 +114,78 @@ describe("main display-media coordinator and preference persistence", () => {
     expect(coordinator.getActiveSource()?.id).toBe("screen:1:0");
     expect(coordinator.getPreferredSource()?.sourceId).toBe("screen:2:0");
 
+    // 5b. Clearing active source resets activeSourceId while keeping remembered preference intact.
+    coordinator.clearActiveSource();
+    expect(coordinator.getActiveSource()).toBeNull();
+    expect((await coordinator.listSources()).activeSourceId).toBeNull();
+    expect(coordinator.getPreferredSource()?.sourceId).toBe("screen:2:0");
+
     // 6. Destroyed window refuses listSources and selectSource cleanly.
     destroyed = true;
     expect(await coordinator.listSources()).toMatchObject({ available: false, sources: [] });
     expect(await coordinator.selectSource({ sourceId: "screen:1:0" })).toMatchObject({ ok: false });
+  });
+
+  test("expires abandoned pendingRequestedSourceId after TTL so it never hijacks a later 1-step share", async () => {
+    let clock = 10_000;
+    const coordinator = createMainDisplayMediaCoordinator({
+      isWindowDestroyed: () => false,
+      getSources: async () => RAW_SOURCES,
+      now: () => clock,
+    });
+
+    // Staged switch consumed just before TTL succeeds.
+    expect((await coordinator.selectSource({ sourceId: "window:10:0" })).ok).toBe(true);
+    clock += DEFAULT_PENDING_SWITCH_TTL_MS - 1;
+    expect(coordinator.consumeRequestedSourceId()).toBe("window:10:0");
+
+    // Staged switch abandoned until TTL elapses expires cleanly to null.
+    expect((await coordinator.selectSource({ sourceId: "window:20:0" })).ok).toBe(true);
+    clock += DEFAULT_PENDING_SWITCH_TTL_MS;
+    expect(coordinator.consumeRequestedSourceId()).toBeNull();
+  });
+
+  test("enforces macOS Screen Recording OS consent in listSources and selectSource", async () => {
+    let accessStatus = "denied";
+    let getSourcesCalls = 0;
+    const deniedEvents: string[] = [];
+    const choiceEvents: Array<readonly DisplayMediaPickerSource[]> = [];
+
+    const coordinator = createMainDisplayMediaCoordinator({
+      isWindowDestroyed: () => false,
+      platform: "darwin",
+      getScreenAccessStatus: () => accessStatus,
+      getSources: async () => {
+        getSourcesCalls += 1;
+        return RAW_SOURCES;
+      },
+      notifyPermissionDenied: (reason) => deniedEvents.push(reason),
+      notifyNeedsSourceChoice: (sources) => choiceEvents.push(sources),
+    });
+
+    expect(await coordinator.listSources()).toEqual({
+      available: false,
+      sources: [],
+      activeSourceId: null,
+      preferredSource: null,
+      reason: MACOS_SCREEN_RECORDING_DENIED_REASON,
+    });
+    expect(await coordinator.selectSource({ sourceId: "screen:1:0" })).toEqual({
+      ok: false,
+      reason: MACOS_SCREEN_RECORDING_DENIED_REASON,
+    });
+    expect(getSourcesCalls).toBe(0);
+
+    coordinator.reportPermissionDenied(MACOS_SCREEN_RECORDING_DENIED_REASON);
+    coordinator.reportNeedsSourceChoice(PICKER_SOURCES);
+    expect(deniedEvents).toEqual([MACOS_SCREEN_RECORDING_DENIED_REASON]);
+    expect(choiceEvents).toEqual([PICKER_SOURCES]);
+
+    // Once granted on macOS, listSources and selectSource succeed.
+    accessStatus = "granted";
+    expect((await coordinator.listSources()).available).toBe(true);
+    expect((await coordinator.selectSource({ sourceId: "screen:1:0" })).ok).toBe(true);
+    expect(getSourcesCalls).toBe(2);
   });
 
   test("validates selectSource payloads strictly", () => {
@@ -216,6 +289,162 @@ describe("renderer optional Switch source dialog state machine", () => {
     expect(cancelledCount).toBe(1);
   });
 
+  test("supports start mode for ambiguous multi-display Linux: cancelling leaves sharing off, confirming starts sharing", async () => {
+    const closeDetails: RendererDisplayMediaSwitcherCloseDetails[] = [];
+    const confirmed: Array<{ source: DisplayMediaPickerSource; mode: DisplayMediaSwitcherMode }> =
+      [];
+    const cancelledModes: DisplayMediaSwitcherMode[] = [];
+
+    const switcher = createRendererDisplayMediaSwitcher({
+      view: {
+        show() {},
+        renderSelection() {},
+        close(details) {
+          closeDetails.push(details);
+        },
+      },
+      onConfirmSource: (source, mode) => {
+        confirmed.push({ source, mode });
+      },
+      onCancel: (mode) => {
+        cancelledModes.push(mode);
+      },
+    });
+
+    const linuxDisplays: DisplayMediaPickerSource[] = [
+      { id: "screen:0:0", name: "Screen 1 (DP-1)", kind: "screen" },
+      { id: "screen:1:0", name: "Screen 2 (HDMI-1)", kind: "screen" },
+    ];
+
+    // Cancelling in start mode closes cleanly and leaves sharing off.
+    expect(switcher.open(linuxDisplays, null, "start")).toBe(true);
+    expect(switcher.mode()).toBe("start");
+    expect(switcher.cancel()).toBe(true);
+    expect(switcher.mode()).toBeNull();
+    expect(cancelledModes).toEqual(["start"]);
+    expect(closeDetails).toEqual([{ reason: "cancel", mode: "start" }]);
+    expect(confirmed).toEqual([]);
+
+    // Confirming in start mode invokes onConfirmSource with mode "start".
+    expect(switcher.open(linuxDisplays, null, "start")).toBe(true);
+    switcher.select("screen:1:0");
+    expect(switcher.confirm()).toEqual(linuxDisplays[1]!);
+    expect(confirmed).toEqual([{ source: linuxDisplays[1]!, mode: "start" }]);
+    expect(closeDetails).toEqual([
+      { reason: "cancel", mode: "start" },
+      { reason: "confirm", mode: "start" },
+    ]);
+
+    // confirmDisplayMediaSelection in start mode calls startScreenShare (not switchScreenShare).
+    let pendingName = null as string | null;
+    let startCalls = 0;
+    let switchCalls = 0;
+    let cancelSwitchCalls = 0;
+    const started = await confirmDisplayMediaSelection({
+      source: linuxDisplays[1]!,
+      mode: "start",
+      selectSource: async () => ({ ok: true, source: linuxDisplays[1]! }),
+      cancelSwitch: async () => {
+        cancelSwitchCalls += 1;
+      },
+      getScreenSharePhase: () => "off",
+      canStartScreenShare: () => true,
+      setPendingSourceName: (name) => {
+        pendingName = name;
+      },
+      switchScreenShare: async () => {
+        switchCalls += 1;
+        return { switched: true };
+      },
+      startScreenShare: async () => {
+        startCalls += 1;
+        return { started: true };
+      },
+      showNotice: () => {},
+    });
+    expect(started).toBe(true);
+    expect(startCalls).toBe(1);
+    expect(switchCalls).toBe(0);
+    expect(cancelSwitchCalls).toBe(0);
+    expect(pendingName).toBe("Screen 2 (HDMI-1)");
+  });
+
+  test("confirmDisplayMediaSelection prevents mid-stop restart race and cancels unconsumed switches on failure", async () => {
+    let phase: "off" | "starting" | "on" = "on";
+    let pendingName: string | null = "stale";
+    let switchCalls = 0;
+    let startCalls = 0;
+    let cancelSwitchCalls = 0;
+    const notices: string[] = [];
+
+    // 1. User stops screen sharing while selectSource() is awaiting -> MUST NOT restart sharing,
+    //    MUST clear pendingName, and MUST call cancelSwitch().
+    const selectGate = Promise.withResolvers<void>();
+    const racePromise = confirmDisplayMediaSelection({
+      source: PICKER_SOURCES[1]!,
+      mode: "switch",
+      selectSource: async () => {
+        await selectGate.promise;
+        return { ok: true, source: PICKER_SOURCES[1]! };
+      },
+      cancelSwitch: async () => {
+        cancelSwitchCalls += 1;
+      },
+      getScreenSharePhase: () => phase,
+      canStartScreenShare: () => true,
+      setPendingSourceName: (name) => {
+        pendingName = name;
+      },
+      switchScreenShare: async () => {
+        switchCalls += 1;
+        return { switched: true };
+      },
+      startScreenShare: async () => {
+        startCalls += 1;
+        return { started: true };
+      },
+      showNotice: (msg) => notices.push(msg),
+    });
+
+    phase = "off";
+    selectGate.resolve();
+    expect(await racePromise).toBe(false);
+    expect(switchCalls).toBe(0);
+    expect(startCalls).toBe(0);
+    expect(pendingName).toBeNull();
+    expect(cancelSwitchCalls).toBe(1);
+    expect(notices).toEqual([]);
+
+    // 2. Failed switchScreenShare() clears pendingName and calls cancelSwitch().
+    phase = "on";
+    const failedSwitch = await confirmDisplayMediaSelection({
+      source: PICKER_SOURCES[2]!,
+      mode: "switch",
+      selectSource: async () => ({ ok: true, source: PICKER_SOURCES[2]! }),
+      cancelSwitch: async () => {
+        cancelSwitchCalls += 1;
+      },
+      getScreenSharePhase: () => phase,
+      canStartScreenShare: () => true,
+      setPendingSourceName: (name) => {
+        pendingName = name;
+      },
+      switchScreenShare: async () => {
+        switchCalls += 1;
+        return { switched: false, reason: "cancelled" };
+      },
+      startScreenShare: async () => {
+        startCalls += 1;
+        return { started: true };
+      },
+      showNotice: (msg) => notices.push(msg),
+    });
+    expect(failedSwitch).toBe(false);
+    expect(switchCalls).toBe(1);
+    expect(pendingName).toBeNull();
+    expect(cancelSwitchCalls).toBe(2);
+  });
+
   test("formats visible active source badges and Screen/Window kind labels cleanly", () => {
     expect(displayMediaSourceKindLabel("screen")).toBe("Screen");
     expect(displayMediaSourceKindLabel("window")).toBe("Window");
@@ -276,7 +505,7 @@ describe("theme-aware screen share switcher markup and styles", () => {
     expect(confirmButton).toMatch(/\bdisabled\b/);
   });
 
-  test("switcher and source-badge CSS uses only packages/ui/src/theme.css tokens with no hardcoded colors", async () => {
+  test("switcher and source-badge CSS wins cascade over camera-panel rules and uses only theme.css tokens", async () => {
     const css = await Bun.file(new URL("./ambient-app.css", import.meta.url)).text();
     const theme = await Bun.file(
       new URL("../../../packages/ui/src/theme.css", import.meta.url),
@@ -285,9 +514,16 @@ describe("theme-aware screen share switcher markup and styles", () => {
     const themeTokens = new Set(
       [...theme.matchAll(/(--t3-[a-z0-9-]+)\s*:/g)].map((match) => match[1]!),
     );
-    const start = css.indexOf(".screen-share-panel__bar {");
-    const end = css.indexOf(".camera-panel__bar {", start);
-    expect(start).toBeGreaterThan(-1);
+    const cameraBarIndex = css.indexOf(".camera-panel__bar {");
+    const cameraStopIndex = css.indexOf(".camera-panel__stop {");
+    const start = css.indexOf(".camera-panel__bar.screen-share-panel__bar {");
+    const switchRuleIndex = css.indexOf(".camera-panel__stop.screen-share-panel__switch {");
+    const end = css.indexOf("@keyframes camera-live-pulse", start);
+    expect(cameraBarIndex).toBeGreaterThan(-1);
+    expect(cameraStopIndex).toBeGreaterThan(-1);
+    expect(start).toBeGreaterThan(cameraBarIndex);
+    expect(start).toBeGreaterThan(cameraStopIndex);
+    expect(switchRuleIndex).toBeGreaterThan(cameraStopIndex);
     expect(end).toBeGreaterThan(start);
 
     const pickerCss = css.slice(start, end);
@@ -303,7 +539,11 @@ describe("theme-aware screen share switcher markup and styles", () => {
     expect(pickerCss).not.toMatch(/#[0-9a-f]{3,8}\b/i);
     expect(pickerCss).not.toMatch(/\b(?:rgb|rgba|hsl|hsla)\s*\(/i);
 
+    // Unused .screen-share-picker__active rule is removed.
+    expect(css).not.toContain(".screen-share-picker__active");
+
     // Keyboard focus and high-contrast modes are styled cleanly.
+    expect(pickerCss).toContain("display: grid;");
     expect(pickerCss).toContain(".screen-share-picker__option:focus-visible");
     expect(pickerCss).toContain("var(--t3-focus)");
     expect(css).toContain('.screen-share-picker__option[aria-selected="true"]');
