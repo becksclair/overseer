@@ -1,8 +1,9 @@
 import { expect, test } from "bun:test";
 import { OpenAiLiveGateway, openAiPrompts, type LiveDiagnostic } from "./index.ts";
 
-function fixture(response?: () => Response) {
+function fixture(response?: (signal?: AbortSignal | null) => Response) {
   const offers: string[] = [];
+  const hangups: string[] = [];
   const sent: string[] = [];
   const diagnostics: LiveDiagnostic[] = [];
   const gateway = new OpenAiLiveGateway({
@@ -12,14 +13,14 @@ function fixture(response?: () => Response) {
     onDiagnostic(d) {
       diagnostics.push(d);
     },
-    fetch: async (url) => {
+    fetch: async (url, init) => {
       const endpoint = String(url);
       if (endpoint.endsWith("/content"))
         return new Response(new Uint8Array([82, 73, 70, 70]), {
           headers: { "content-type": "audio/wav" },
         });
       offers.push(endpoint);
-      if (response && endpoint.endsWith("/fork")) return response();
+      if (response && endpoint.endsWith("/fork")) return response(init?.signal);
       return Response.json(
         {
           session: { id: "child", store: true },
@@ -28,12 +29,14 @@ function fixture(response?: () => Response) {
         { status: 201 },
       );
     },
-    socketFactory: async () => ({
+    socketFactory: async (url) => ({
       on(event, cb) {
         if (event === "open") queueMicrotask(cb);
       },
       send(raw) {
         sent.push(raw);
+        if (JSON.parse(raw).type === "session.close")
+          hangups.push(new URL(url).pathname.split("/").at(-2)!);
       },
       close() {},
     }),
@@ -45,7 +48,7 @@ function fixture(response?: () => Response) {
     forkFrom: { providerSessionId: "parent", required: false, briefing: "BRIEFING_TANGERINE" },
     greetingHint: "GREETING_VIOLET",
   } as const;
-  return { gateway, offers, sent, diagnostics, input };
+  return { gateway, offers, sent, hangups, diagnostics, input };
 }
 
 for (const recovering of [false, true]) {
@@ -73,6 +76,63 @@ for (const recovering of [false, true]) {
     },
   );
 }
+
+for (const transport of [{ type: "websocket" }, { type: "webrtc", sdp: "bad" }]) {
+  test(`rejected 201 closes only the child once: ${transport.type}`, async () => {
+    const f = fixture(() =>
+      Response.json({ session: { id: "child" }, transport }, { status: 201 }),
+    );
+    try {
+      await expect(f.gateway.createCall(f.input)).rejects.toThrow();
+      expect(f.offers).toHaveLength(1);
+      expect(f.hangups).toEqual(["child"]);
+    } finally {
+      f.gateway.closeAll();
+    }
+  });
+}
+
+test("aborting during fork JSON releases the slot but drains and closes the late child once", async () => {
+  const decoding = Promise.withResolvers<AbortSignal>();
+  const body = Promise.withResolvers<unknown>();
+  const controller = new AbortController();
+  const f = fixture((signal) =>
+    Object.assign(new Response(null, { status: 201 }), {
+      json: () => {
+        decoding.resolve(signal!);
+        return body.promise;
+      },
+    }),
+  );
+  try {
+    const attempt = f.gateway.createCall({ ...f.input, signal: controller.signal });
+    const transport = await decoding.promise;
+    controller.abort(new Error("cancelled"));
+    await expect(attempt).rejects.toThrow("cancelled");
+    expect(transport.aborted).toBeFalse();
+    body.resolve({ session: { id: "late" }, transport: { type: "webrtc", sdp: "v=0\r\n" } });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(f.offers).toHaveLength(1);
+    expect(f.hangups).toEqual(["late"]);
+  } finally {
+    body.resolve({});
+    f.gateway.closeAll();
+  }
+});
+
+test("a rejected fork cannot close its parent or another active session", async () => {
+  for (const id of ["parent", "child"]) {
+    const f = fixture(() => Response.json({ session: { id } }, { status: 201 }));
+    try {
+      await f.gateway.createCall({ ...f.input, voiceSessionId: "other", forkFrom: undefined });
+      await expect(f.gateway.createCall(f.input)).rejects.toThrow();
+      expect(f.offers).toHaveLength(2);
+      expect(f.hangups).toEqual([]);
+    } finally {
+      f.gateway.closeAll();
+    }
+  }
+});
 
 for (const status of [404, 410, 502, 200]) {
   test("automatic fork retries only definitive refusal: " + status, async () => {

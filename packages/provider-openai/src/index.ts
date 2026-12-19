@@ -1948,6 +1948,29 @@ export class OpenAiLiveGateway {
       input.recordCalls !== false &&
       (effectiveSessionChannel !== "phone_call" || this.opts.allowPhoneCallRecording === true) &&
       ((swapMode !== "enter" && !recall) || this.opts.allowAnalysisRecording === true);
+    const trackProviderId = (id: string) => {
+      if (input.forkFrom) {
+        if (
+          id === input.forkFrom.providerSessionId ||
+          this.creatingProviderSessions.has(id) ||
+          this.pendingHangups.has(id)
+        )
+          throw new Error("Live fork returned an unavailable session");
+        for (const active of this.calls.values()) {
+          if (!active.closed && active.providerSessionId === id)
+            throw new Error("Live fork returned an active session");
+        }
+      }
+      // An aborted POST may still deliver a provider ID after the slot has been released.
+      if (abandoned) {
+        if (generation === this.shutdownGeneration)
+          this.queueProviderHangup(input.voiceSessionId, id);
+        else void this.closeProviderSession(id).catch((error) => this.opts.onError?.(error));
+        return;
+      }
+      providerId = id;
+      if (input.forkFrom) this.creatingProviderSessions.add(id);
+    };
     let forkedFrom: string | undefined;
     const postFork = async () => {
       const source = input.forkFrom;
@@ -1963,8 +1986,9 @@ export class OpenAiLiveGateway {
           store: true,
           delegation: { type: "client" },
           signal,
+          answerDrainMs: this.timing.answerDrainMs,
+          onChildSessionId: trackProviderId,
         });
-        if (fork.id === source.providerSessionId) throw new Error("Live fork returned its parent");
         forkedFrom = source.providerSessionId;
         return {
           session: { id: fork.id },
@@ -2019,13 +2043,7 @@ export class OpenAiLiveGateway {
       const id = created.session?.id;
       if (typeof id !== "string" || !idPattern.test(id))
         throw new Error("Live session creation returned no session or answer");
-      providerId = id;
-      // An aborted POST may still deliver a provider ID after the slot has been released.
-      if (abandoned) {
-        if (generation === this.shutdownGeneration)
-          this.queueProviderHangup(input.voiceSessionId, id);
-        else void this.closeProviderSession(id).catch((error) => this.opts.onError?.(error));
-      }
+      if (!fork) trackProviderId(id);
       signal.throwIfAborted();
       if (fork?.invalidConfig) throw new Error("Unexpected fork model or storage settings");
       const answerSdp = created.transport?.sdp;
@@ -2301,6 +2319,7 @@ export class OpenAiLiveGateway {
       throw failure;
     } finally {
       clearTimeout(timeout);
+      if (input.forkFrom && providerId) this.creatingProviderSessions.delete(providerId);
       if (this.creating.get(input.voiceSessionId) === creation) {
         this.creating.delete(input.voiceSessionId);
         this.creatingSwaps.delete(input.voiceSessionId);
