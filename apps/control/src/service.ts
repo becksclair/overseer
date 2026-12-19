@@ -3192,6 +3192,17 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 403,
               );
             }
+            const changesBluetoothListenIn =
+              settingsWrite.allowBluetoothListenIn !== undefined &&
+              settingsWrite.allowBluetoothListenIn !== previous.allowBluetoothListenIn;
+            const callerRole = phoneLineControl.deviceRole?.(authenticated.deviceId) ?? "disabled";
+            if (changesBluetoothListenIn && callerRole === "disabled") {
+              return settingsErrorResponse(
+                "forbidden",
+                "Changing Bluetooth listen-in requires admin or an assigned phone-line device.",
+                403,
+              );
+            }
           }
           try {
             saved = ledger.setPhoneLineSettings(expectedRevision, settingsWrite);
@@ -4425,6 +4436,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
                   throw new Error(
                     "Live phone-call controls are unavailable from a phone-call session",
                   );
+                }
+                if (
+                  value.type === "phone_line.active_call.take_over" &&
+                  data.principal.kind !== "admin"
+                ) {
+                  throw new Error("Live phone-call take over requires admin access");
                 }
                 if (data.principal.kind === "device") {
                   ledger.assertSessionAuthorized(data.sessionId, data.principal.deviceId);

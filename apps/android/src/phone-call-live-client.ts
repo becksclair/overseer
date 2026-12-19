@@ -11,6 +11,10 @@ import type { PhoneCallPanelApi } from "@overseer/ui";
 
 export type AndroidPhoneCallLiveTransport = {
   send(message: PhoneLineLiveWsCommand): Promise<{ sent: boolean; reason?: string }>;
+  localTakeOver?: (input?: {
+    reason?: string;
+    sessionId?: string;
+  }) => Promise<PhoneLineTakeOverResponse>;
   timeoutMs?: number;
   createId?: () => string;
 };
@@ -159,6 +163,9 @@ export function createAndroidPhoneCallLiveClient(
     },
 
     async takeOver(input): Promise<PhoneLineTakeOverResponse> {
+      if (transport.localTakeOver) {
+        return transport.localTakeOver(input);
+      }
       const event = await request("take_over", (requestId) => ({
         type: "phone_line.active_call.take_over",
         requestId,

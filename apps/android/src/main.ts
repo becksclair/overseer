@@ -403,6 +403,21 @@ const phoneCallLiveClient = createAndroidPhoneCallLiveClient({
     const { sent } = await Native.sendControl({ message: JSON.stringify(message) });
     return { sent };
   },
+  ...(phoneLineController
+    ? {
+        localTakeOver: async (input) => {
+          const outcome = await phoneLineController.takeOverCall(
+            input?.reason ? { reason: input.reason } : {},
+          );
+          return {
+            ok: outcome.ok,
+            takenOver: outcome.ok,
+            ...(input?.sessionId ? { sessionId: input.sessionId } : {}),
+            ...(outcome.error ? { reason: outcome.error } : {}),
+          };
+        },
+      }
+    : {}),
 });
 const phoneCallPanel = mountPhoneCallPanel($("#phone-call-panel-root"), phoneCallLiveClient);
 let phoneCallLivePollBusy = false;

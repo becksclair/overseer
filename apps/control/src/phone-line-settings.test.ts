@@ -969,6 +969,7 @@ describe("phone-line fail-closed device authorization and live settings SSE", ()
         const auth = request.headers.get("authorization");
         if (auth === "Bearer admin") return { kind: "admin" };
         if (auth === "Bearer redmi") return { kind: "device", deviceId: "redmi-full" };
+        if (auth === "Bearer s26") return { kind: "device", deviceId: "s26-companion" };
         if (auth === "Bearer rogue") return { kind: "device", deviceId: "rogue-phone" };
         return false;
       },
@@ -1030,18 +1031,45 @@ describe("phone-line fail-closed device authorization and live settings SSE", ()
     expect(hijackDefaultRole.status).toBe(403);
     expect(await hijackDefaultRole.json()).toMatchObject({ error: { code: "forbidden" } });
 
-    // Device omitting pinning fields can still update other settings (e.g. answerRingDelay / BT listen-in).
+    // Unassigned enrolled device attempting to change allowBluetoothListenIn -> 403 forbidden.
+    const hijackBluetooth = await putAs(
+      "rogue",
+      updateBody({
+        expectedRevision: 2,
+        allowBluetoothListenIn: true,
+      }),
+    );
+    expect(hijackBluetooth.status).toBe(403);
+    expect(await hijackBluetooth.json()).toMatchObject({ error: { code: "forbidden" } });
+
+    // Unassigned enrolled device echoing unchanged allowBluetoothListenIn succeeds on non-restricted fields.
+    const unchangedBluetooth = await putAs(
+      "rogue",
+      updateBody({
+        expectedRevision: 2,
+        answerRingDelay: 3,
+        allowBluetoothListenIn: false,
+      }),
+    );
+    expect(unchangedBluetooth.status).toBe(200);
+    expect(await unchangedBluetooth.json()).toMatchObject({
+      revision: 3,
+      answerRingDelay: 3,
+      allowBluetoothListenIn: false,
+    });
+
+    // Assigned full_line device omitting pinning fields can update answerRingDelay and allowBluetoothListenIn.
     const omittedPinning = await putAs(
       "redmi",
       updateBody({
-        expectedRevision: 2,
+        expectedRevision: 3,
         answerRingDelay: 4,
         allowBluetoothListenIn: true,
       }),
     );
     expect(omittedPinning.status).toBe(200);
     expect(await omittedPinning.json()).toMatchObject({
-      revision: 3,
+      revision: 4,
       answerRingDelay: 4,
       allowBluetoothListenIn: true,
       fullLineDeviceId: "redmi-full",
@@ -1049,11 +1077,25 @@ describe("phone-line fail-closed device authorization and live settings SSE", ()
       defaultOutboundDeviceRole: "outbound_companion",
     });
 
-    // Device echoing identical pinning fields can also update other settings.
+    // Assigned outbound_companion device can also toggle allowBluetoothListenIn.
+    const companionToggle = await putAs(
+      "s26",
+      updateBody({
+        expectedRevision: 4,
+        allowBluetoothListenIn: false,
+      }),
+    );
+    expect(companionToggle.status).toBe(200);
+    expect(await companionToggle.json()).toMatchObject({
+      revision: 5,
+      allowBluetoothListenIn: false,
+    });
+
+    // Assigned device echoing identical pinning fields can also update other settings.
     const identicalPinning = await putAs(
       "redmi",
       updateBody({
-        expectedRevision: 3,
+        expectedRevision: 5,
         answerRingDelay: 5,
         fullLineDeviceId: "redmi-full",
         outboundCompanionDeviceId: "s26-companion",
@@ -1062,7 +1104,7 @@ describe("phone-line fail-closed device authorization and live settings SSE", ()
     );
     expect(identicalPinning.status).toBe(200);
     expect(await identicalPinning.json()).toMatchObject({
-      revision: 4,
+      revision: 6,
       answerRingDelay: 5,
       fullLineDeviceId: "redmi-full",
       outboundCompanionDeviceId: "s26-companion",

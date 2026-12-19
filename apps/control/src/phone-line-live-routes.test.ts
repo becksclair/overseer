@@ -1757,6 +1757,10 @@ describe("enrolled Android phone-line device phone_call sessions", () => {
         return false;
       },
       phoneLineLive: endpoint,
+      prepareSession: async () => ({
+        commit: async () => undefined,
+        rollback: async () => undefined,
+      }),
     });
     closers.push(() => service.close());
     const base = `http://127.0.0.1:${service.port}`;
@@ -1783,7 +1787,7 @@ describe("enrolled Android phone-line device phone_call sessions", () => {
     });
     expect(takeOvers).toEqual([{ sessionId: "sess-call", reason: "Owner picked up" }]);
 
-    // WS take_over RPC works cleanly.
+    // WS take_over RPC works cleanly for direct handler calls.
     const { events, handle } = wsHarness(endpoint);
     expect(
       await handle({
@@ -1799,5 +1803,71 @@ describe("enrolled Android phone-line device phone_call sessions", () => {
       ok: true,
       takeOver: { ok: true, sessionId: "sess-call", takenOver: true },
     });
+
+    // Live /v1/control WS take_over enforces admin-only authorization (matches HTTP gate).
+    const wsBase = `ws://127.0.0.1:${service.port}`;
+    const sendWsTakeOver = (token: string, sessionId: string, requestId: string) =>
+      new Promise<Record<string, unknown>>((resolve, reject) => {
+        const ws = new WebSocket(`${wsBase}/v1/control`, {
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "X-Client-Id": `client-${token}`,
+          },
+        } as unknown as string[]);
+        ws.addEventListener("open", () => {
+          ws.send(
+            JSON.stringify({
+              type: "start",
+              sessionId,
+              provider: "openai",
+              owner: token === "admin" ? "desktop" : "android",
+            }),
+          );
+        });
+        ws.addEventListener("message", (event) => {
+          const msg = JSON.parse(String(event.data)) as Record<string, unknown>;
+          if (msg.type === "session") {
+            ws.send(
+              JSON.stringify({
+                type: "phone_line.active_call.take_over",
+                requestId,
+                sessionId: "sess-call",
+                reason: "WS take over",
+              }),
+            );
+          } else if (
+            msg.type === "phone_line.active_call.response" &&
+            msg.requestId === requestId
+          ) {
+            ws.close();
+            resolve(msg);
+          } else if (msg.type === "error") {
+            ws.close();
+            reject(new Error(JSON.stringify(msg)));
+          }
+        });
+        ws.addEventListener("error", () => reject(new Error("WebSocket error")));
+      });
+
+    const beforeDeviceCount = takeOvers.length;
+    const deviceWsResponse = await sendWsTakeOver("device", "sess-ws-device", "req-ws-dev");
+    expect(deviceWsResponse).toMatchObject({
+      type: "phone_line.active_call.response",
+      requestId: "req-ws-dev",
+      action: "take_over",
+      ok: false,
+      reason: "Live phone-call take over requires admin access",
+    });
+    expect(takeOvers).toHaveLength(beforeDeviceCount);
+
+    const adminWsResponse = await sendWsTakeOver("admin", "sess-ws-admin", "req-ws-admin");
+    expect(adminWsResponse).toMatchObject({
+      type: "phone_line.active_call.response",
+      requestId: "req-ws-admin",
+      action: "take_over",
+      ok: true,
+      takeOver: { ok: true, sessionId: "sess-call", takenOver: true },
+    });
+    expect(takeOvers).toHaveLength(beforeDeviceCount + 1);
   });
 });
