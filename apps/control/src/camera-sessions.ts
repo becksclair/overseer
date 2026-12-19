@@ -726,10 +726,55 @@ export class CameraSessions {
       );
     }
 
+    // Validate finite counters BEFORE mutating connectionEpoch, active leg, or RTP state so a
+    // malformed packet from a newer epoch cannot wipe sender progress.
+    if (
+      input.activeSource !== "none" &&
+      input.stats &&
+      (typeof input.stats.bytesSent !== "number" ||
+        !Number.isFinite(input.stats.bytesSent) ||
+        typeof input.stats.framesEncoded !== "number" ||
+        !Number.isFinite(input.stats.framesEncoded) ||
+        typeof input.stats.framesSent !== "number" ||
+        !Number.isFinite(input.stats.framesSent))
+    ) {
+      const existing = this.#getActiveLeg(sessionId);
+      return this.#snapshotLeg(
+        sessionId,
+        existing ?? createEmptyLeg(sessionId, undefined, now),
+        now,
+      );
+    }
+
     const epochAdvanced =
       input.connectionEpoch !== undefined &&
       ctx.connectionEpoch !== undefined &&
       input.connectionEpoch > ctx.connectionEpoch;
+    const incomingReportedAt =
+      input.stats &&
+      typeof input.stats.reportedAtMs === "number" &&
+      Number.isFinite(input.stats.reportedAtMs)
+        ? Math.round(input.stats.reportedAtMs)
+        : undefined;
+
+    // Ignore out-of-order stats packets on the same provider leg & connection epoch regardless of
+    // activeSource, so a delayed camera report arriving after a switch to screen cannot revert it.
+    if (!epochAdvanced && incomingReportedAt !== undefined) {
+      const currentLeg = this.#getActiveLeg(sessionId);
+      const sameProviderLeg =
+        currentLeg !== undefined &&
+        (!resolvedProviderId ||
+          currentLeg.providerSessionId === undefined ||
+          currentLeg.providerSessionId === resolvedProviderId);
+      if (
+        sameProviderLeg &&
+        currentLeg.lastReportedAtMs !== undefined &&
+        incomingReportedAt < currentLeg.lastReportedAtMs
+      ) {
+        return this.#snapshotLeg(sessionId, currentLeg, now);
+      }
+    }
+
     if (input.connectionEpoch !== undefined) {
       ctx.connectionEpoch = input.connectionEpoch;
     }
@@ -744,40 +789,13 @@ export class CameraSessions {
       leg.connectionEpoch = input.connectionEpoch;
     }
 
-    // Ignore out-of-order stats packets on the same source & connection epoch.
-    const incomingReportedAt =
-      input.stats &&
-      typeof input.stats.reportedAtMs === "number" &&
-      Number.isFinite(input.stats.reportedAtMs)
-        ? Math.round(input.stats.reportedAtMs)
-        : undefined;
-    if (
-      incomingReportedAt !== undefined &&
-      leg.lastReportedAtMs !== undefined &&
-      incomingReportedAt < leg.lastReportedAtMs &&
-      input.activeSource === leg.source &&
-      !epochAdvanced
-    ) {
-      return this.#snapshotLeg(sessionId, leg, now);
-    }
-
     if (input.activeSource === "none" || !input.stats) {
       this.#accrueLeg(leg, ctx, now, true);
       leg.source = "none";
       leg.cameraId = undefined;
       this.#resetLegRtpCounters(leg);
       leg.lastStatsAtMs = now;
-      return this.#snapshotLeg(sessionId, leg, now);
-    }
-
-    if (
-      typeof input.stats.bytesSent !== "number" ||
-      !Number.isFinite(input.stats.bytesSent) ||
-      typeof input.stats.framesEncoded !== "number" ||
-      !Number.isFinite(input.stats.framesEncoded) ||
-      typeof input.stats.framesSent !== "number" ||
-      !Number.isFinite(input.stats.framesSent)
-    ) {
+      if (incomingReportedAt !== undefined) leg.lastReportedAtMs = incomingReportedAt;
       return this.#snapshotLeg(sessionId, leg, now);
     }
 
@@ -806,15 +824,18 @@ export class CameraSessions {
       leg.cameraId !== undefined &&
       nextCameraId !== undefined &&
       nextCameraId !== leg.cameraId;
-    const countersStrictlyDropped =
+    const sampleChronologicallyNewer =
+      incomingReportedAt !== undefined && leg.lastReportedAtMs !== undefined
+        ? incomingReportedAt > leg.lastReportedAtMs
+        : incomingReportedAt === undefined &&
+          leg.lastStatsAtMs !== undefined &&
+          now > leg.lastStatsAtMs;
+    const countersReset =
       hasPositiveCounters &&
-      incomingReportedAt !== undefined &&
-      leg.lastReportedAtMs !== undefined &&
-      incomingReportedAt > leg.lastReportedAtMs &&
-      bytesSent < leg.bytesSent &&
-      framesSent < leg.framesSent;
+      sampleChronologicallyNewer &&
+      (bytesSent < leg.bytesSent || framesSent < leg.framesSent);
 
-    if (sourceChanged || cameraIdChanged || countersStrictlyDropped) {
+    if (sourceChanged || cameraIdChanged || countersReset) {
       // Flush outgoing track up to `now` cleanly, then reset stream RTP counters for the new track
       // so camera <-> screen switches, front <-> back flips, and replaceTrack/ICE restarts accept
       // fresh positive counters without double-counting.
@@ -1028,15 +1049,17 @@ export class CameraSessions {
       previousLeg.meterCursorMs = undefined;
     }
 
+    const activeSwapSnapshot = ctx.swapInProgress ? ctx.preSwapSnapshot : undefined;
     ctx.standby = false;
     ctx.paused = false;
     ctx.swapInProgress = false;
+    ctx.preSwapSnapshot = undefined;
     this.#retiredProviderIds.get(sessionId)?.delete(normalized);
 
-    const preservedSource = ctx.preSwapSnapshot?.source ?? previousLeg?.source ?? "none";
+    const preservedSource = activeSwapSnapshot?.source ?? previousLeg?.source ?? "none";
     const preservedCameraId =
       preservedSource === "camera"
-        ? (ctx.preSwapSnapshot?.cameraId ??
+        ? (activeSwapSnapshot?.cameraId ??
           previousLeg?.cameraId ??
           this.#cameras.get(sessionId)?.cameraId)
         : undefined;
@@ -1046,7 +1069,7 @@ export class CameraSessions {
     nextLeg.source = preservedSource;
     nextLeg.cameraId = preservedCameraId;
     nextLeg.connectionEpoch = preservedEpoch;
-    nextLeg.preSwapSnapshot = ctx.preSwapSnapshot;
+    nextLeg.preSwapSnapshot = activeSwapSnapshot;
     return this.#snapshotLeg(sessionId, nextLeg, now);
   }
 
@@ -1232,11 +1255,13 @@ export class CameraSessions {
         summary = `Pre-swap frames captured before the Analysis swap have expired past the ${Math.round(retentionMs / 60_000)}-minute in-memory frame buffer retention and are no longer available for historical lookback.`;
       } else if (hasCurrentOutboundRtp) {
         diagnosis = "transmitted_unverified_perception";
-        historyStatus = framesBuffered > 0 ? "available" : "empty";
+        historyStatus =
+          framesBuffered === 0 ? "empty" : (temporalAnchor?.historyStatus ?? "available");
         summary = `Outbound WebRTC video progressed on the current leg (${bytesSent} bytes, ${framesSent} frames sent), confirming frames left the client to the edge without verifying that the live model noticed or perceived the specific detail.`;
       } else {
         diagnosis = "never_transmitted";
-        historyStatus = framesBuffered > 0 ? "available" : "empty";
+        historyStatus =
+          framesBuffered === 0 ? "empty" : (temporalAnchor?.historyStatus ?? "available");
         summary =
           framesBuffered > 0
             ? `Outbound WebRTC video is inactive or transmitted 0 bytes and 0 frames on the current leg (no video left the client), though ${framesBuffered} local frames are buffered in RAM.`
@@ -1249,7 +1274,8 @@ export class CameraSessions {
       summary = `Outbound WebRTC video progressed on the current leg (${bytesSent} bytes, ${framesSent} frames sent), so frames were transmitted to the edge; RTP counters do NOT verify that the live model noticed or perceived a specific object or detail${framesBuffered > 0 ? ` (${framesBuffered} local buffered frames are available for on-demand inspection)` : ""}.`;
     } else {
       diagnosis = "never_transmitted";
-      historyStatus = framesBuffered > 0 ? "available" : "empty";
+      historyStatus =
+        framesBuffered === 0 ? "empty" : (temporalAnchor?.historyStatus ?? "available");
       summary =
         framesBuffered > 0
           ? `Outbound WebRTC video is inactive or transmitted 0 bytes and 0 frames (no video left the client), even though ${framesBuffered} local camera frames are buffered in RAM.`
@@ -1651,6 +1677,11 @@ export class CameraSessions {
     }
     const combinedContext = extraNotes.length > 0 ? extraNotes.join("\n") : undefined;
 
+    const askAffectedByExpiredHistory =
+      camera.buffer.forgot ||
+      recall.historyStatus === "partial" ||
+      (recall.temporalAnchor.kind === "earlier_general" && camera.buffer.hasExpiredKeyWindow);
+
     const reply = await examiner.look({
       purpose: "examine",
       instructions: localizedVisionInstructions(ON_DEMAND_EXAMINE_INSTRUCTIONS, locale),
@@ -1658,7 +1689,7 @@ export class CameraSessions {
         question,
         askedAtMs,
         undefined,
-        camera.buffer.forgot || camera.buffer.hasExpiredKeyWindow,
+        askAffectedByExpiredHistory,
         combinedContext,
       ),
       frames,
@@ -2158,21 +2189,24 @@ export class CameraSessions {
     }
 
     // Auto mode: explicitly separate Unix-epoch wall timestamps (>= 1e12 ms) from scene-relative
-    // timestamps (< 1e12 ms). Also detect a monotonic `now()` batch when non-epoch anchors extend
-    // past `sceneNow` into `[camera.startedAt, now]`.
+    // timestamps (< 1e12 ms). Only treat a non-epoch batch as monotonic `now()` when:
+    // 1. `camera.startedAt >= 5_000` (sufficient separation from scene origin 0),
+    // 2. EVERY non-epoch anchor lies within `[camera.startedAt, now + 5_000]`, and
+    // 3. At least one anchor exceeds `sceneNow` by a clear margin so lagging scene clocks never
+    //    misclassify valid scene-relative anchors as monotonic.
     const now = this.#now();
     const sceneNow = camera.clock.now();
-    const retentionMs = camera.buffer.retentionMs();
     const nonEpochAnchors = anchors.filter(
       (anchor) => Number.isFinite(anchor.atMs) && anchor.atMs < UNIX_EPOCH_MS_THRESHOLD,
     );
+    const monotonicLeadMarginMs = Math.max(5_000, Math.min(camera.startedAt * 0.5, 30_000));
     const nonEpochLooksMonotonic =
-      camera.startedAt > 0 &&
+      camera.startedAt >= 5_000 &&
       nonEpochAnchors.length > 0 &&
-      nonEpochAnchors.every((anchor) => anchor.atMs >= camera.startedAt - retentionMs) &&
-      nonEpochAnchors.some(
-        (anchor) => anchor.atMs > sceneNow + 1_000 && anchor.atMs <= now + 5_000,
-      );
+      nonEpochAnchors.every(
+        (anchor) => anchor.atMs >= camera.startedAt && anchor.atMs <= now + 5_000,
+      ) &&
+      nonEpochAnchors.some((anchor) => anchor.atMs > sceneNow + monotonicLeadMarginMs);
 
     return anchors.map((anchor) => {
       if (!Number.isFinite(anchor.atMs)) return anchor;

@@ -1528,18 +1528,33 @@ export async function recallFramesFromBuffer(
     }
 
     // No frames captured inside the narrow targeted window (e.g. gap between keyframes); expand
-    // gently around the anchor within retained history rather than jumping to unrelated times.
-    const anchor = temporalAnchor.anchorAtMs ?? clampedEnd;
-    const expanded = buffer.between(
-      Math.max(oldestRetainedAtMs!, anchor - 60_000),
-      Math.min(
+    // gently WITHOUT crossing directional anchors:
+    // - `just_now`: never pull in 60s-old frames when the user asked about right now.
+    // - `transcript_before`: expand only earlier (<= anchor/clampedEnd), never past the event.
+    // - `transcript_after`: expand only later (>= anchor/clampedStart), never before the event.
+    // - `relative_time` / `transcript_during`: expand symmetrically around the anchor.
+    if (temporalAnchor.kind !== "just_now") {
+      const safeNow =
         Number.isFinite(options.nowMs) && options.nowMs >= 0
           ? options.nowMs
-          : (buffer.latest()?.atMs ?? anchor),
-        anchor + 60_000,
-      ),
-    );
-    rawFrames = expanded;
+          : (buffer.latest()?.atMs ?? clampedEnd);
+      const anchor = temporalAnchor.anchorAtMs ?? clampedEnd;
+      let expandStart: number;
+      let expandEnd: number;
+      if (temporalAnchor.kind === "transcript_before") {
+        expandStart = Math.max(oldestRetainedAtMs!, clampedStart - 60_000);
+        expandEnd = Math.min(safeNow, clampedEnd);
+      } else if (temporalAnchor.kind === "transcript_after") {
+        expandStart = Math.max(oldestRetainedAtMs!, clampedStart);
+        expandEnd = Math.min(safeNow, clampedEnd + 60_000);
+      } else {
+        expandStart = Math.max(oldestRetainedAtMs!, anchor - 60_000);
+        expandEnd = Math.min(safeNow, anchor + 60_000);
+      }
+      if (expandEnd >= expandStart) {
+        rawFrames = buffer.between(expandStart, expandEnd);
+      }
+    }
   }
 
   if (rawFrames.length === 0) {

@@ -1690,4 +1690,137 @@ describe("CameraSessions ($0-idle ring, unified sender state, metering, swap con
     expect(diag.outboundWebRtc?.bytesSent).toBe(90_000);
     expect(cameras.videoActiveSeconds("call-1", "ps-hygiene")).toBe(5);
   });
+
+  test("Bugbot catches: late stats cannot undo source switch, single-counter/no-timestamp reset recovers, invalid newer-epoch stats do not reset counters, and stale swap snapshot is not reused", () => {
+    let clock = 0;
+    const cameras = new CameraSessions({
+      note: () => true,
+      providerSessionId: () => "ps-1",
+      now: () => clock,
+    });
+
+    // 1) Late camera report arriving AFTER a switch to screen MUST be ignored (cannot revert source).
+    cameras.recordLiveVideoStats({
+      sessionId: "call-1",
+      connectionEpoch: 1,
+      activeSource: "camera",
+      cameraId: "cam-1",
+      stats: { bytesSent: 50_000, framesEncoded: 20, framesSent: 20, reportedAtMs: 1_000 },
+    });
+    clock = 3_000;
+    cameras.recordLiveVideoStats({
+      sessionId: "call-1",
+      connectionEpoch: 1,
+      activeSource: "screen",
+      stats: { bytesSent: 80_000, framesEncoded: 30, framesSent: 30, reportedAtMs: 4_000 },
+    });
+    clock = 4_000;
+    const afterLateCam = cameras.recordLiveVideoStats({
+      sessionId: "call-1",
+      connectionEpoch: 1,
+      activeSource: "camera",
+      cameraId: "cam-1",
+      stats: { bytesSent: 60_000, framesEncoded: 25, framesSent: 25, reportedAtMs: 2_000 },
+    });
+    expect(afterLateCam.source).toBe("screen");
+    expect(afterLateCam.bytesSent).toBe(80_000);
+    expect(afterLateCam.lastReportedAtMs).toBe(4_000);
+
+    // 2) Malformed packet from a NEWER connectionEpoch MUST NOT wipe RTP counters or advance epoch.
+    clock = 5_000;
+    const afterBadEpoch = cameras.recordLiveVideoStats({
+      sessionId: "call-1",
+      connectionEpoch: 2,
+      activeSource: "screen",
+      stats: { bytesSent: Number.NaN, framesEncoded: 10, framesSent: 10, reportedAtMs: 5_000 },
+    });
+    expect(afterBadEpoch.bytesSent).toBe(80_000);
+    expect(afterBadEpoch.connectionEpoch).toBe(1);
+    expect(afterBadEpoch.outboundProgressing).toBe(true);
+
+    // 3) Same-source sender restart when ONLY one counter drops (or reportedAtMs omitted) still resets cleanly.
+    clock = 7_000;
+    const singleDrop = cameras.recordLiveVideoStats({
+      sessionId: "call-1",
+      connectionEpoch: 1,
+      activeSource: "screen",
+      stats: { bytesSent: 100_000, framesEncoded: 3, framesSent: 3, reportedAtMs: 7_000 },
+    });
+    expect(singleDrop.framesSent).toBe(3);
+    expect(singleDrop.outboundProgressing).toBe(true);
+
+    clock = 9_000;
+    const noTsReset = cameras.recordLiveVideoStats({
+      sessionId: "call-1",
+      connectionEpoch: 1,
+      activeSource: "screen",
+      stats: { bytesSent: 15_000, framesEncoded: 2, framesSent: 2 },
+    });
+    expect(noTsReset.bytesSent).toBe(15_000);
+    expect(noTsReset.outboundProgressing).toBe(true);
+
+    // 4) completeAnalysisSwap() without a fresh beginAnalysisSwap() MUST NOT reuse a stale snapshot from an earlier swap.
+    cameras.beginAnalysisSwap("call-1", { reason: "first-swap" });
+    const leg2 = cameras.completeAnalysisSwap("call-1", "ps-2");
+    expect(leg2?.source).toBe("screen");
+    expect(leg2?.preSwapSnapshot?.source).toBe("screen");
+
+    // Switch back to camera on leg 2, then complete a second swap directly without beginAnalysisSwap().
+    clock = 12_000;
+    cameras.recordLiveVideoStats({
+      sessionId: "call-1",
+      providerSessionId: "ps-2",
+      connectionEpoch: 1,
+      activeSource: "camera",
+      cameraId: "cam-2",
+      stats: { bytesSent: 30_000, framesEncoded: 10, framesSent: 10, reportedAtMs: 12_000 },
+    });
+    clock = 14_000;
+    const leg3 = cameras.completeAnalysisSwap("call-1", "ps-3");
+    expect(leg3?.source).toBe("camera");
+    expect(leg3?.cameraId).toBe("cam-2");
+    expect(leg3?.preSwapSnapshot).toBeUndefined();
+  });
+
+  test("Bugbot catches: lagging scene clock does not misclassify scene anchors as monotonic, and expired history flag does not stick on recent asks", async () => {
+    // 1) Lagging scene clock: camera.startedAt=10_000, sceneNow lags slightly behind a valid scene
+    //    anchor at 25_000 (sceneNow=23_000, now=33_000). Auto mode MUST keep 25_000 as scene time,
+    //    NOT shift it by -10_000 to 15_000!
+    let monoClock = 10_000;
+    const cameras = new CameraSessions({
+      note: () => true,
+      now: () => monoClock,
+    });
+    cameras.frame(upload(0, { luma: sharpCheckeredLuma("tl") }));
+    monoClock = 33_000;
+    cameras.frame(upload(23_000, { luma: sharpCheckeredLuma("br") }));
+
+    const sceneRecall = await cameras.recallHistory("call-1", {
+      question: "What did I show before the router config?",
+      transcriptAnchors: [{ atMs: 25_000, text: "router config" }],
+    });
+    expect(sceneRecall.temporalAnchor.anchorAtMs).toBe(25_000);
+
+    // 2) Expired keyframe past 10m retention does NOT mark recent asks as partial/expired.
+    const seenContexts: string[] = [];
+    let clock2 = 0;
+    const cameras2 = new CameraSessions({
+      note: () => true,
+      now: () => clock2,
+      examiner: createFakeVision((req) => {
+        seenContexts.push(req.context);
+        return "SEEN: f\nBlue mug.";
+      }),
+    });
+    cameras2.frame(upload(0, { luma: sharpCheckeredLuma("tl") }));
+    clock2 = 700_000;
+    cameras2.frame(upload(700_000, { luma: sharpCheckeredLuma("br") }));
+    // First keyframe expired past 600s retention, so hasExpiredKeyWindow is true.
+    const recentReply = await cameras2.ask("call-1", "What am I holding right now?");
+    expect(recentReply).toBe("Blue mug.");
+    expect(seenContexts[0]).not.toContain("History note:");
+    expect(seenContexts[0]).not.toContain("anything earlier has been forgotten");
+    cameras.closeAll();
+    cameras2.closeAll();
+  });
 });

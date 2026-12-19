@@ -622,4 +622,47 @@ describe("non-finite and truncated-buffer defensive guards in visual-recall", ()
     expect(Number.isFinite(badAnchorResult.windowStartMs)).toBe(true);
     expect(Number.isFinite(badAnchorResult.windowEndMs)).toBe(true);
   });
+
+  test("directional recall expansion never crosses before, after, or just_now temporal anchors", async () => {
+    const buffer = new FrameBuffer({ denseMs: 600_000, keyMs: 600_000 });
+    // Frames exist ONLY at t=10_000 (far before anchor) and t=250_000 (after anchor), with a gap
+    // around the anchor at t=200_000.
+    buffer.add(makeFrame("early", 10_000));
+    buffer.add(makeFrame("after-event", 250_000));
+
+    const anchor = [{ atMs: 200_000, text: "Let's review the router config." }];
+
+    // 1) "before the router config" with zero frames in [155s, 200s] MUST NOT cross past 200s
+    //    and return `after-event` (250s).
+    const beforeRecall = await recallFramesFromBuffer(buffer, {
+      question: "What did I show before the router config?",
+      nowMs: 300_000,
+      transcriptAnchors: anchor,
+    });
+    expect(beforeRecall.temporalAnchor.kind).toBe("transcript_before");
+    expect(beforeRecall.frames.every((f) => f.atMs <= 200_000)).toBe(true);
+    expect(beforeRecall.frames.map((f) => f.id)).not.toContain("after-event");
+
+    // 2) "after the router config" when only frames BEFORE 200s exist MUST NOT cross before 200s.
+    const beforeOnlyBuffer = new FrameBuffer({ denseMs: 600_000, keyMs: 600_000 });
+    beforeOnlyBuffer.add(makeFrame("before-event", 180_000));
+    const afterRecall = await recallFramesFromBuffer(beforeOnlyBuffer, {
+      question: "What did I show after the router config?",
+      nowMs: 300_000,
+      transcriptAnchors: anchor,
+    });
+    expect(afterRecall.temporalAnchor.kind).toBe("transcript_after");
+    expect(afterRecall.frames).toEqual([]);
+    expect(afterRecall.historyStatus).toBe("empty");
+
+    // 3) "just now" at t=300_000 when newest frame is at t=250_000 (50s old) MUST NOT expand 60s
+    //    backward and serve stale 50s-old frames as "just now".
+    const justNowRecall = await recallFramesFromBuffer(buffer, {
+      question: "What did I hold up just now?",
+      nowMs: 300_000,
+    });
+    expect(justNowRecall.temporalAnchor.kind).toBe("just_now");
+    expect(justNowRecall.frames).toEqual([]);
+    expect(justNowRecall.historyStatus).toBe("empty");
+  });
 });
