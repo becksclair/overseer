@@ -18,6 +18,8 @@ const SHA256_RE = /^[0-9a-f]{64}$/;
 const TAR_NUMERIC_LINE_RE =
   /^([-dl][rwxstST-]{9}[.+]?)\s+\d+\/\d+\s+\d+\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2} (.*)$/u;
 const MAX_ARCHIVE_BYTES = 1024 * 1024 * 1024;
+const DOWNLOAD_STALL_TIMEOUT_MS = 60_000;
+const DOWNLOAD_MAX_DURATION_MS = 20 * 60 * 1000;
 const STAGING_PREFIX = ".overseer-update-";
 
 export type LinuxUpdateFeed = {
@@ -226,36 +228,57 @@ async function downloadAndVerifyTarball(
   feed: LinuxUpdateFeed,
   archivePath: string,
   fetchImpl: typeof fetch,
+  timeouts: { stallMs?: number; maxDurationMs?: number } = {},
 ): Promise<void> {
-  const response = await fetchImpl(feed.url, {
-    redirect: "error",
-    cache: "no-store",
-    signal: AbortSignal.timeout(120_000),
-  });
-  if (response.status !== 200 || !response.body) {
-    throw new Error(`Update download returned HTTP ${response.status}`);
-  }
+  const stallMs = timeouts.stallMs ?? DOWNLOAD_STALL_TIMEOUT_MS;
+  const maxDurationMs = timeouts.maxDurationMs ?? DOWNLOAD_MAX_DURATION_MS;
+  const controller = new AbortController();
+  let stallTimer: ReturnType<typeof setTimeout> | undefined;
+  const resetStallTimer = () => {
+    if (stallTimer) clearTimeout(stallTimer);
+    stallTimer = setTimeout(() => {
+      controller.abort(new Error("Update download stalled"));
+    }, stallMs);
+  };
+  const overallTimer = setTimeout(() => {
+    controller.abort(new Error("Update download timed out"));
+  }, maxDurationMs);
+  resetStallTimer();
+
   const hash = createHash("sha256");
   let totalBytes = 0;
-  const meter = new Transform({
-    transform(chunk, _encoding, callback) {
-      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
-      totalBytes += buf.byteLength;
-      if (totalBytes > feed.size) {
-        callback(new Error("Update archive exceeded advertised size"));
-        return;
-      }
-      hash.update(buf);
-      callback(null, buf);
-    },
-  });
-  const writer = createWriteStream(archivePath, { mode: 0o600 });
   try {
+    const response = await fetchImpl(feed.url, {
+      redirect: "error",
+      cache: "no-store",
+      signal: controller.signal,
+    });
+    if (response.status !== 200 || !response.body) {
+      throw new Error(`Update download returned HTTP ${response.status}`);
+    }
+    resetStallTimer();
+    const meter = new Transform({
+      transform(chunk, _encoding, callback) {
+        resetStallTimer();
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
+        totalBytes += buf.byteLength;
+        if (totalBytes > feed.size) {
+          callback(new Error("Update archive exceeded advertised size"));
+          return;
+        }
+        hash.update(buf);
+        callback(null, buf);
+      },
+    });
+    const writer = createWriteStream(archivePath, { mode: 0o600 });
     const source = Readable.fromWeb(response.body as never);
-    await pipeline(source, meter, writer);
+    await pipeline(source, meter, writer, { signal: controller.signal });
   } catch (error) {
     await rm(archivePath, { force: true }).catch(() => undefined);
     throw error;
+  } finally {
+    if (stallTimer) clearTimeout(stallTimer);
+    clearTimeout(overallTimer);
   }
   const digest = hash.digest("hex");
   if (totalBytes !== feed.size || digest !== feed.sha256) {
@@ -268,6 +291,8 @@ export async function stageLinuxUpdate(options: {
   feed: LinuxUpdateFeed;
   installRoot: string;
   fetchImpl?: typeof fetch;
+  downloadStallTimeoutMs?: number;
+  downloadMaxDurationMs?: number;
 }): Promise<{ stageRoot: string; stagedAppDir: string }> {
   const parentDir = dirname(options.installRoot);
   const stageRoot = await mkdtemp(join(parentDir, STAGING_PREFIX));
@@ -275,7 +300,10 @@ export async function stageLinuxUpdate(options: {
   const extractDir = join(stageRoot, "extracted");
   const tarEnv = { ...process.env, LC_ALL: "C", TZ: "UTC" };
   try {
-    await downloadAndVerifyTarball(options.feed, archivePath, options.fetchImpl ?? fetch);
+    await downloadAndVerifyTarball(options.feed, archivePath, options.fetchImpl ?? fetch, {
+      stallMs: options.downloadStallTimeoutMs,
+      maxDurationMs: options.downloadMaxDurationMs,
+    });
     const { stdout } = await execFileAsync("tar", ["-tvzf", archivePath, "--numeric-owner"], {
       env: tarEnv,
       maxBuffer: 16 * 1024 * 1024,
@@ -370,6 +398,7 @@ export function installLinuxReleaseUpdater(
 
   const updatesOrigin = OVERSEER_UPDATES_ORIGIN.replace(/\/+$/, "");
   let state: MacUpdateState;
+  let checkInFlight = false;
   let installing = false;
   let installingExecPath: string | undefined;
   let readyUpdate:
@@ -392,11 +421,20 @@ export function installLinuxReleaseUpdater(
   }
 
   async function check() {
-    if (installing || state === "checking" || state === "downloading" || state === "ready") return;
-    const installRoot = await resolveWritableLinuxInstallRoot(process.execPath);
-    if (!installRoot) return;
-    publish("checking");
+    if (
+      checkInFlight ||
+      installing ||
+      state === "checking" ||
+      state === "downloading" ||
+      state === "ready"
+    ) {
+      return;
+    }
+    checkInFlight = true;
     try {
+      const installRoot = await resolveWritableLinuxInstallRoot(process.execPath);
+      if (!installRoot) return;
+      publish("checking");
       await sweepStaleLinuxUpdateStages(installRoot);
       const feedUrl = `${updatesOrigin}/stable/linux-${process.arch}.json`;
       const response = await fetch(feedUrl, {
@@ -418,6 +456,8 @@ export function installLinuxReleaseUpdater(
       publish("ready");
     } catch (error) {
       failed(error);
+    } finally {
+      checkInFlight = false;
     }
   }
 

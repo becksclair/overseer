@@ -236,5 +236,50 @@ describe("linux-release-updater", () => {
 
     expect(await readFile(join(installRoot, "overseer"), "utf8")).toBe("new-version");
     expect(await readFile(join(installRoot, "Helpers/overseerd"), "utf8")).toBe("new-daemon");
+
+    // Active slow stream that keeps sending chunks past stall timeout succeeds.
+    const third = Math.floor(bytes.byteLength / 3);
+    const activeSlowFetch = (async () =>
+      new Response(
+        new ReadableStream({
+          async start(controller) {
+            controller.enqueue(bytes.subarray(0, third));
+            await Bun.sleep(45);
+            controller.enqueue(bytes.subarray(third, third * 2));
+            await Bun.sleep(45);
+            controller.enqueue(bytes.subarray(third * 2));
+            controller.close();
+          },
+        }),
+        { status: 200 },
+      )) as unknown as typeof fetch;
+    const slowStaged = await stageLinuxUpdate({
+      feed,
+      installRoot,
+      fetchImpl: activeSlowFetch,
+      downloadStallTimeoutMs: 75,
+      downloadMaxDurationMs: 2_000,
+    });
+    await rm(slowStaged.stageRoot, { recursive: true, force: true });
+
+    // Stalled stream that stops delivering chunks aborts at the stall timeout.
+    const stalledFetch = (async () =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(bytes.subarray(0, 16));
+          },
+        }),
+        { status: 200 },
+      )) as unknown as typeof fetch;
+    await expect(
+      stageLinuxUpdate({
+        feed,
+        installRoot,
+        fetchImpl: stalledFetch,
+        downloadStallTimeoutMs: 50,
+        downloadMaxDurationMs: 2_000,
+      }),
+    ).rejects.toThrow();
   });
 });
