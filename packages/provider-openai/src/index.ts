@@ -853,6 +853,8 @@ type CausalReply = {
   status?: "interrupted" | "superseded";
 };
 type OpenTurn = {
+  /** Assistant overlap held until we know whether this caller turn requests private recall. */
+  pendingOutput?: Record<string, any>[];
   reply?: CausalReply;
   text: string;
   startMs: number;
@@ -3762,6 +3764,21 @@ export class OpenAiLiveGateway {
         if (call.privateExit) return;
       }
     }
+    // The transcript may still be a prefix. Don't publish a backchannel or
+    // diagnose its interrupted text until the caller's full request settles.
+    if (role === "assistant" && call.open.user && !call.analysis && call.exitSwapTakeaway) {
+      (call.open.user.pendingOutput ??= []).push(event);
+      return;
+    }
+    this.appendTranscript(call, role, event, speech);
+  }
+
+  private appendTranscript(
+    call: ActiveCall,
+    role: "user" | "assistant",
+    event: Record<string, any>,
+    speech?: DesktopSpeech,
+  ) {
     let turn = call.open[role];
     call.ordinary?.hear(
       role,
@@ -4199,6 +4216,10 @@ export class OpenAiLiveGateway {
         ...(finished.visual ? { visual: true } : {}),
         ...(isAnalysisTurn ? { analysis: true } : {}),
       });
+    if (turn.pendingOutput && !isAnalysisTurn && !call.privateExit && !turn.analysisForgotten) {
+      for (const event of turn.pendingOutput) this.appendTranscript(call, "assistant", event);
+      turn.pendingOutput = undefined;
+    }
     if (call.ordinary && route) {
       if (
         isAnalysisTurn ||

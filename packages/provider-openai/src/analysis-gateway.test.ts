@@ -2284,7 +2284,14 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
   });
 
   const ordinaryRequests = ["work", "cancel", "notes-en", "notes-es", "prefix", "pinned-prefix"];
-  const providerTransitions = ["enter", "interrupt", "silent", "disconnect", "replacement"];
+  const providerTransitions = [
+    "backchannel",
+    "enter",
+    "interrupt",
+    "silent",
+    "disconnect",
+    "replacement",
+  ];
   for (const takeaway of [
     "Q: private-source | A: private-result",
     "[confirmed] private-source: private-result",
@@ -2297,8 +2304,10 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
         const turns: LiveTurn[] = [];
         const tasks: string[] = [];
         const changes: LiveAnalysisModeChange[] = [];
+        const diagnostics: unknown[] = [];
         const gateway = new OpenAiLiveGateway({
           apiKey: "fake",
+          onDiagnostic: (event) => diagnostics.push(event),
           onFunctionCall: (call) => {
             tasks.push(call.name);
           },
@@ -2375,6 +2384,27 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
             expect(offers.join("")).not.toContain("private-source");
             return;
           }
+          if (action === "backchannel") {
+            const socket = sockets.at(-1)!;
+            socket.emit({ type: "session.input_audio.speech_started" });
+            const request = "What labeled findings did we keep?";
+            say(request);
+            socket.emit({
+              type: "session.output_transcript.delta",
+              delta: "Hmm, labeled findings",
+              start_ms: 22,
+              end_ms: 25,
+            });
+            await Bun.sleep(35);
+            socket.emit({ type: "session.input_audio.speech_stopped" });
+            await Bun.sleep(40);
+            expect(changes.at(-1)?.swapGeneration).toBe(3);
+            expect(
+              JSON.stringify({ diagnostics, turns, recent: gateway.recentDialogue(sid, 12) }),
+            ).not.toContain("labeled findings");
+            expect(turns).toEqual([]);
+            return;
+          }
           if (action.endsWith("prefix")) {
             const socket = sockets.at(-1)!;
             const prefix =
@@ -2398,6 +2428,7 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
               prefix + rest,
             ]);
             expect(tasks).toEqual(["cancel_operator_task"]);
+            expect(turns.filter((t) => t.role === "assistant").map((t) => t.text)).toEqual(["Hmm"]);
             return;
           }
           if (action === "disconnect" || action === "replacement") {
