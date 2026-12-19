@@ -247,7 +247,16 @@ async function proveWindowSelection() {
   }
   await confirm.click();
   await page.waitForFunction(() => !document.querySelector("#look-dialog").open);
-  await page.waitForFunction(() => document.querySelector("#task-input").disabled);
+  await page.waitForFunction(() => {
+    const field = document.querySelector("#task-input");
+    const thinking = document.querySelector(".chat-thinking-label");
+    return (
+      field instanceof HTMLTextAreaElement &&
+      !field.disabled &&
+      field.value === "" &&
+      thinking?.textContent === "Thinking"
+    );
+  });
   const sent = await submissions();
   assert.equal(sent.length, 1);
   assert.equal(sent[0].ingestionPolicy, "exclude");
