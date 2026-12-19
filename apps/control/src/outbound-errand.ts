@@ -29,6 +29,7 @@ import {
 } from "./external-phone-policy.ts";
 import type { FastmailReadBinding } from "./fastmail-read.ts";
 import type { HindsightIntegration } from "./hindsight-capture.ts";
+import type { HindsightRecallBackend, HindsightRecallHitRaw } from "./hindsight-phone-recall.ts";
 import {
   appendNowFollowupToolName,
   type NowFollowupSection,
@@ -69,6 +70,11 @@ import {
 import { paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
 import type { Coordinates, PlaceSearch } from "./phone-places.ts";
 import { isEnrolledOwnerNumber, normalizeE164PhoneNumber } from "./phone-trust-gate.ts";
+import type {
+  PreCallLookupQuery,
+  PreCallRawHit,
+  PreCallResearchSources,
+} from "./precall-research.ts";
 import { checkExfiltrationRisk, PUBLIC_WEB_SEARCH_TOOL_NAME } from "./public-web-verify.ts";
 
 export const placeOutboundPhoneErrandToolName = "place_outbound_phone_errand" as const;
@@ -6526,6 +6532,338 @@ export function createDaemonOutboundResearchSources(
           }
         : {}),
     });
+  }
+
+  return sources;
+}
+
+const MAX_PRECALL_VENUE_QUERY_BYTES = 128;
+const PRECALL_GOAL_LIKE_QUERY_RE =
+  /\b(?:order|orders|ordering|pedido|pedir|usual|call|llamar|book|reserve|reservar|buy|ask|preguntar|tell|decir|find|search|buscar|check|comprobar|secret|private)\b/iu;
+
+function boundedPreCallVenueText(raw: string | undefined): string {
+  if (!raw) return "";
+  const scrubbed = scrubPersonalData(raw, { stripForbiddenSections: true });
+  return truncateUtf8Bytes(collapseWhitespace(scrubbed), MAX_PRECALL_VENUE_QUERY_BYTES);
+}
+
+function boundedPreCallVenueQuery(query: PreCallLookupQuery): string {
+  return boundedPreCallVenueText(query.venueName);
+}
+
+function boundedPreCallRecallVenueQuery(raw: string): string {
+  const separator = /\s+[—–]\s+/u.exec(raw);
+  if (separator && separator.index > 0) {
+    return boundedPreCallVenueText(raw.slice(0, separator.index));
+  }
+  const trimmed = raw.trim();
+  if (!trimmed || PRECALL_GOAL_LIKE_QUERY_RE.test(trimmed)) return "";
+  return boundedPreCallVenueText(trimmed);
+}
+
+async function safePreCallVenueText(
+  boundedVenueText: string,
+  ownerPhoneNumbers: readonly string[],
+): Promise<string> {
+  if (!boundedVenueText) return "";
+  const exfiltration = await checkExfiltrationRisk(boundedVenueText, {
+    mode: "query",
+    ownerPhoneNumbers,
+  });
+  return exfiltration.safe ? boundedVenueText : "";
+}
+
+function toPreCallOutboundQuery(
+  venueQuery: string,
+  referencesTheUsual: boolean,
+): OutboundResearchQuery {
+  return {
+    goal: venueQuery,
+    venueName: venueQuery,
+    referencesTheUsual,
+    emailReceiptKeywords: EMAIL_RECEIPT_KEYWORDS,
+  };
+}
+
+function toPreCallRawHit(hit: OutboundResearchHit): PreCallRawHit {
+  return {
+    ...(hit.title ? { title: hit.title } : {}),
+    ...(hit.url ? { url: hit.url } : {}),
+    snippet: hit.snippet,
+    ...(hit.venueName ? { venueName: hit.venueName } : {}),
+    ...(hit.phoneNumber ? { phoneNumber: hit.phoneNumber } : {}),
+    ...(hit.orderDetails ? { orderDetails: hit.orderDetails } : {}),
+    ...(hit.openingHours ? { openingHours: hit.openingHours } : {}),
+    ...(hit.address ? { address: hit.address } : {}),
+  };
+}
+
+function readHindsightToolHits(data: unknown): HindsightRecallHitRaw[] {
+  if (!data || typeof data !== "object") return [];
+  const record = data as { results?: unknown; facts?: unknown };
+  const items = Array.isArray(record.results)
+    ? record.results
+    : Array.isArray(record.facts)
+      ? record.facts
+      : [];
+  const hits: HindsightRecallHitRaw[] = [];
+  for (const item of items) {
+    if (!item || typeof item !== "object") continue;
+    const entry = item as Record<string, unknown>;
+    if (typeof entry.text !== "string" || !entry.text.trim()) continue;
+    hits.push({
+      ...(typeof entry.id === "string" ? { id: entry.id } : {}),
+      text: entry.text,
+      ...(typeof entry.context === "string" ? { context: entry.context } : {}),
+      ...(typeof entry.eventTime === "string" ? { eventTime: entry.eventTime } : {}),
+      ...(typeof entry.observedAt === "string" ? { observedAt: entry.observedAt } : {}),
+      ...(entry.sourceRole === "user" || entry.sourceRole === "assistant"
+        ? { sourceRole: entry.sourceRole }
+        : {}),
+      ...(typeof entry.sourceAuthor === "string" ? { sourceAuthor: entry.sourceAuthor } : {}),
+    });
+  }
+  return hits;
+}
+
+function scrubPreCallHindsightHits(
+  rawHits: readonly HindsightRecallHitRaw[],
+): HindsightRecallHitRaw[] {
+  const hits: HindsightRecallHitRaw[] = [];
+  for (const hit of rawHits) {
+    if (typeof hit.text !== "string") continue;
+    const text = scrubPersonalData(hit.text, { stripForbiddenSections: true }).trim();
+    if (!text) continue;
+    const context = hit.context
+      ? scrubPersonalData(hit.context, { stripForbiddenSections: true }).trim()
+      : undefined;
+    hits.push({
+      ...(hit.id ? { id: hit.id } : {}),
+      text,
+      ...(context ? { context } : {}),
+      ...(hit.eventTime ? { eventTime: hit.eventTime } : {}),
+      ...(hit.observedAt ? { observedAt: hit.observedAt } : {}),
+      ...(hit.sourceRole ? { sourceRole: hit.sourceRole } : {}),
+      ...(hit.sourceAuthor ? { sourceAuthor: hit.sourceAuthor } : {}),
+    });
+  }
+  return hits;
+}
+
+/**
+ * Narrow daemon source adapter for `runFastPreCallResearch`.
+ *
+ * - Reuses the daemon's existing email/WhatsApp/Hindsight fixtures and read-only bindings.
+ * - Splits structured Google Places / `placeSearch` results from public web verification so
+ *   `places` never returns public-web fallback and `public_web` preserves independent URLs.
+ * - Sends every external source only bounded, scrubbed venue tokens (never private goal/order
+ *   details, context notes, preferred time, or owner numbers).
+ * - Hindsight is exposed only as a scrubbed recall backend; no retain/mutation path is exposed.
+ */
+export function createDaemonPreCallSources(
+  deps: DaemonOutboundResearchDeps,
+): PreCallResearchSources {
+  const sources: PreCallResearchSources = {};
+  const ownerPhoneNumbers = () => deps.getOwnerPhoneNumbers?.() ?? [];
+
+  if (deps.hindsightToolBinding || deps.hindsight) {
+    const hindsight: HindsightRecallBackend = {
+      recall: async (rawQuery, signal) => {
+        if (signal?.aborted) return [];
+        const boundedVenue = boundedPreCallRecallVenueQuery(rawQuery);
+        const venueQuery = await safePreCallVenueText(boundedVenue, ownerPhoneNumbers());
+        if (!venueQuery || signal?.aborted) return [];
+        const active = () => !signal?.aborted;
+        let rawHits: readonly HindsightRecallHitRaw[] = [];
+
+        if (deps.hindsightToolBinding) {
+          // Fixture tool binding is authoritative when present: never fall through to production
+          // Hindsight if the fixture binding is inactive, missing, or returns no hits.
+          const binding = deps.hindsightToolBinding(active);
+          if (!binding) return [];
+          const tool =
+            binding.tools.find((candidate) => candidate.name === "memory_recall") ??
+            binding.tools.find((candidate) => candidate.name === "hindsight_recall") ??
+            binding.tools[0];
+          if (!tool) return [];
+          const res = await binding.invoke(
+            tool.name,
+            { query: venueQuery },
+            {
+              toolCallId: `outbound-hindsight:${randomUUID()}`,
+              ...(signal ? { signal } : {}),
+            },
+          );
+          if (signal?.aborted) return [];
+          const data =
+            res && typeof res === "object" && "data" in res
+              ? (res as { data?: unknown }).data
+              : undefined;
+          rawHits = readHindsightToolHits(data);
+        } else if (deps.hindsight) {
+          const bound = deps.hindsight.bind({
+            scope: { sessionId: "outbound-errand-research", threadGeneration: 1 },
+            trigger: "read-only",
+            isCurrent: active,
+            claimRetain: () => false,
+          });
+          const res = await bound.invoke(
+            "memory_recall",
+            { query: venueQuery },
+            `outbound-hindsight:${randomUUID()}`,
+            signal,
+          );
+          if (signal?.aborted) return [];
+          if (res.kind === "recall") {
+            rawHits = res.value.results.flatMap((claim) => {
+              if (!claim || typeof claim.text !== "string") return [];
+              return [
+                {
+                  text: claim.text,
+                  ...(typeof claim.context === "string" ? { context: claim.context } : {}),
+                  ...(claim.sourceRole === "user" || claim.sourceRole === "assistant"
+                    ? { sourceRole: claim.sourceRole }
+                    : {}),
+                  ...(typeof claim.sourceAuthor === "string"
+                    ? { sourceAuthor: claim.sourceAuthor }
+                    : {}),
+                  ...(typeof claim.eventTime === "string" ? { eventTime: claim.eventTime } : {}),
+                },
+              ];
+            });
+          }
+        }
+
+        if (signal?.aborted) return [];
+        return scrubPreCallHindsightHits(rawHits);
+      },
+    };
+    sources.hindsight = hindsight;
+  }
+
+  if (deps.emailToolBinding || deps.fastmailRead || deps.whatsappToolBinding) {
+    const legacySources = createDaemonOutboundResearchSources({
+      ...(deps.emailToolBinding ? { emailToolBinding: deps.emailToolBinding } : {}),
+      ...(deps.fastmailRead ? { fastmailRead: deps.fastmailRead } : {}),
+      ...(deps.whatsappToolBinding ? { whatsappToolBinding: deps.whatsappToolBinding } : {}),
+    });
+
+    if (legacySources.email) {
+      const legacyEmail = legacySources.email;
+      sources.email = async (query, signal) => {
+        if (signal.aborted) return [];
+        const boundedVenue = boundedPreCallVenueQuery(query);
+        const venueQuery = await safePreCallVenueText(boundedVenue, ownerPhoneNumbers());
+        if (!venueQuery || signal.aborted) return [];
+        const hits = await legacyEmail(
+          toPreCallOutboundQuery(venueQuery, query.referencesTheUsual),
+          signal,
+        );
+        if (signal.aborted) return [];
+        return hits.map(toPreCallRawHit);
+      };
+    }
+
+    if (legacySources.whatsapp) {
+      const legacyWhatsApp = legacySources.whatsapp;
+      sources.whatsapp = async (query, signal) => {
+        if (signal.aborted) return [];
+        const boundedVenue = boundedPreCallVenueQuery(query);
+        const venueQuery = await safePreCallVenueText(boundedVenue, ownerPhoneNumbers());
+        if (!venueQuery || signal.aborted) return [];
+        const hits = await legacyWhatsApp(
+          toPreCallOutboundQuery(venueQuery, query.referencesTheUsual),
+          signal,
+        );
+        if (signal.aborted) return [];
+        return hits.map(toPreCallRawHit);
+      };
+    }
+  }
+
+  if (deps.googlePlacesApiKey || deps.placeSearch) {
+    const structuredPlaces = createPlacesWebResearchSource({
+      googlePlacesApiKey: deps.googlePlacesApiKey,
+      placeSearch: deps.placeSearch,
+      defaultCenter: deps.defaultCenter,
+      getOwnerPhoneNumbers: deps.getOwnerPhoneNumbers,
+      fetchImpl: deps.fetchImpl,
+    });
+    sources.places = async (query, signal) => {
+      if (signal.aborted) return [];
+      const boundedVenue = boundedPreCallVenueQuery(query);
+      const venueQuery = await safePreCallVenueText(boundedVenue, ownerPhoneNumbers());
+      if (!venueQuery || signal.aborted) return [];
+      const hits = await structuredPlaces(toPreCallOutboundQuery(venueQuery, false), signal);
+      if (signal.aborted) return [];
+      return hits.flatMap((hit) => {
+        const isStructuredPlace =
+          hit.tags?.includes("google_places") || hit.tags?.includes("phone_places");
+        if (!isStructuredPlace || hit.tags?.includes("public_web")) return [];
+        return [
+          {
+            ...(hit.venueName ? { venueName: hit.venueName } : {}),
+            ...(hit.phoneNumber ? { phoneNumber: hit.phoneNumber } : {}),
+            ...(hit.openingHours ? { openingHours: hit.openingHours } : {}),
+            ...(hit.address ? { address: hit.address } : {}),
+            snippet: hit.snippet,
+          },
+        ];
+      });
+    };
+  }
+
+  if (deps.publicWebBinding) {
+    const publicWebBinding = deps.publicWebBinding;
+    const publicWeb = createPlacesWebResearchSource({
+      getOwnerPhoneNumbers: deps.getOwnerPhoneNumbers,
+      publicWebSearch: async (searchQuery, signal) => {
+        if (signal.aborted) return [];
+        const binding = publicWebBinding();
+        if (!binding) return [];
+        const res = await binding.invoke(
+          PUBLIC_WEB_SEARCH_TOOL_NAME,
+          { query: searchQuery, maxResults: 4 },
+          { toolCallId: `outbound-web:${randomUUID()}`, signal },
+        );
+        if (signal.aborted) return [];
+        const results =
+          res && typeof res === "object" && "data" in res
+            ? ((
+                res as {
+                  data?: {
+                    results?: Array<{ title?: unknown; url?: unknown; snippet?: unknown }>;
+                  };
+                }
+              ).data?.results ?? [])
+            : [];
+        return results.flatMap((item) =>
+          typeof item.title === "string" &&
+          typeof item.url === "string" &&
+          typeof item.snippet === "string"
+            ? [{ title: item.title, url: item.url, snippet: item.snippet }]
+            : [],
+        );
+      },
+    });
+    sources.public_web = async (query, signal) => {
+      if (signal.aborted) return [];
+      const boundedVenue = boundedPreCallVenueQuery(query);
+      const venueQuery = await safePreCallVenueText(boundedVenue, ownerPhoneNumbers());
+      if (!venueQuery || signal.aborted) return [];
+      const hits = await publicWeb(toPreCallOutboundQuery(venueQuery, false), signal);
+      if (signal.aborted) return [];
+      return hits.flatMap((hit) => {
+        if (!hit.tags?.includes("public_web")) return [];
+        return [
+          {
+            ...(hit.title ? { title: hit.title } : {}),
+            ...(hit.url ? { url: hit.url } : {}),
+            snippet: hit.snippet,
+          },
+        ];
+      });
+    };
   }
 
   return sources;
