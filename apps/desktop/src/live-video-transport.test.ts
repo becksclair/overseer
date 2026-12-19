@@ -1,11 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import {
   canSendVideoOnTransceiver,
+  createLiveVideoStatsPublisher,
   createLiveVideoTransport,
   friendlyScreenShareError,
   prepareVideoTransceiver,
   prioritizeH264Codecs,
   readOutboundVideoStats,
+  type LiveVideoStatsPayload,
   type LiveVideoViewState,
   type RTCStatsReportLike,
   type VideoCodecCapabilityLike,
@@ -609,7 +611,13 @@ describe("desktop live video and screen share page wiring", () => {
     expect(html).toContain('id="screen-share-panel"');
     expect(html).toContain('id="screen-share-stop"');
     expect(css).toContain('.icon-button--screen-share[aria-pressed="true"]::after');
-    expect(css).toContain(".screen-share-panel__video");
+    expect(css).toContain(".camera-panel__video.screen-share-panel__video");
+    expect(css.indexOf(".camera-panel__video.screen-share-panel__video")).toBeGreaterThan(
+      css.indexOf(".camera-panel__video {"),
+    );
+    expect(css).toMatch(
+      /\.camera-panel__video\.screen-share-panel__video\s*\{[^}]*object-fit:\s*contain;/s,
+    );
 
     // Pre-negotiates video transceiver before createOffer in both startMedia and analysisSwapQueue.
     expect(app).toContain("const preparedVideo = liveVideo.preparePeer(currentPeer);");
@@ -623,5 +631,310 @@ describe("desktop live video and screen share page wiring", () => {
     expect(app).toContain("const videoSwap = await liveVideo.beginSwap();");
     expect(app).toContain("await videoSwap.commit(nextPeer, nextVideo);");
     expect(app).toContain("await videoSwap.restore();");
+    expect(app).toContain("createLiveVideoStatsPublisher");
+    expect(app).toContain("liveVideoStats.onStateChange(state)");
+    expect(app).toContain("liveVideoStats.stop()");
+  });
+});
+
+function makeViewState(
+  source: "none" | "camera" | "screen",
+  trackAttached: boolean,
+): LiveVideoViewState {
+  return {
+    source,
+    screenSharePhase: source === "screen" ? "on" : "off",
+    screenShareStream: null,
+    canSendVideo: true,
+    h264Preferred: true,
+    currentDirection: "sendonly",
+    trackAttached,
+    notice: undefined,
+    announcement: "",
+  };
+}
+
+describe("swap error safety, async transceiver races, and stats publishing", () => {
+  test("commit() and restore() catch replaceTrack rejections without throwing and preserve voice call", async () => {
+    const peer1 = new FakeVideoPeer();
+    const transport = createLiveVideoTransport({
+      getCapabilities: () => ({ codecs: SAMPLE_CODECS }),
+    });
+    const prep1 = transport.preparePeer(peer1);
+    const tx1 = prep1.transceiver as FakeVideoTransceiver;
+    tx1.currentDirection = "sendonly";
+    await transport.bindPeer(peer1, prep1);
+
+    const cameraTrack = new FakeVideoTrack("cam-swap-err");
+    expect(await transport.attachCameraTrack(cameraTrack)).toEqual({ attached: true });
+
+    // commit() encounters a replaceTrack rejection on nextPeer: must resolve cleanly (no throw).
+    const swap1 = await transport.beginSwap();
+    const peer2 = new FakeVideoPeer();
+    const prep2 = transport.preparePeer(peer2);
+    const tx2 = prep2.transceiver as FakeVideoTransceiver;
+    tx2.currentDirection = "sendonly";
+    tx2.sender.replaceTrack = async () => {
+      throw new Error("track revoked mid-swap");
+    };
+    await expect(swap1.commit(peer2, prep2)).resolves.toEqual({ attached: false });
+    expect(transport.snapshot().trackAttached).toBe(false);
+
+    // restore() encounters a replaceTrack rejection on previousPeer: must also resolve cleanly.
+    const swap2 = await transport.beginSwap();
+    tx2.sender.replaceTrack = async () => {
+      throw new Error("restore failed");
+    };
+    await expect(swap2.restore()).resolves.toEqual({ restored: false });
+    expect(transport.snapshot().trackAttached).toBe(false);
+  });
+
+  test("commit() stops active screen share cleanly if nextPeer remote SDP rejects video", async () => {
+    const screenTrack = new FakeVideoTrack("screen-rejected");
+    const screenStream = new FakeVideoStream(screenTrack);
+    const transport = createLiveVideoTransport({
+      getCapabilities: () => ({ codecs: SAMPLE_CODECS }),
+      getDisplayMedia: async () => screenStream,
+    });
+
+    const peer1 = new FakeVideoPeer();
+    const prep1 = transport.preparePeer(peer1);
+    (prep1.transceiver as FakeVideoTransceiver).currentDirection = "sendonly";
+    await transport.bindPeer(peer1, prep1);
+    expect(await transport.startScreenShare()).toEqual({ started: true });
+    expect(transport.state().screenSharePhase).toBe("on");
+
+    const swap = await transport.beginSwap();
+    const peer2 = new FakeVideoPeer();
+    const prep2 = transport.preparePeer(peer2);
+    (prep2.transceiver as FakeVideoTransceiver).currentDirection = "inactive";
+
+    expect(await swap.commit(peer2, prep2)).toEqual({ attached: false });
+    expect(transport.state().source).toBe("none");
+    expect(transport.state().screenSharePhase).toBe("off");
+    expect(transport.state().screenShareStream).toBeNull();
+    expect(transport.state().notice).toBe("Live video is not available on this call.");
+    expect(screenTrack.stopCalls).toBe(1);
+  });
+
+  test("reset() or detachCamera() while replaceTrack is pending does not throw TypeError and detaches cleanly", async () => {
+    const peer = new FakeVideoPeer();
+    const transport = createLiveVideoTransport({
+      getCapabilities: () => ({ codecs: SAMPLE_CODECS }),
+    });
+    const prep = transport.preparePeer(peer);
+    const tx = prep.transceiver as FakeVideoTransceiver;
+    tx.currentDirection = "sendonly";
+    await transport.bindPeer(peer, prep);
+
+    const pendingAttach = Promise.withResolvers<void>();
+    const originalReplace = tx.sender.replaceTrack.bind(tx.sender);
+    let intercepted = false;
+    tx.sender.replaceTrack = async (track) => {
+      if (!intercepted && track !== null) {
+        intercepted = true;
+        await pendingAttach.promise;
+        tx.sender.track = track;
+        tx.sender.replaceHistory.push(track);
+        return;
+      }
+      return originalReplace(track);
+    };
+
+    const camTrack = new FakeVideoTrack("cam-pending-reset");
+    const attachPromise = transport.attachCameraTrack(camTrack);
+
+    // Call reset() while replaceTrack(camTrack) is still awaiting.
+    const resetPromise = transport.reset();
+    pendingAttach.resolve();
+
+    const attachResult = await attachPromise;
+    await resetPromise;
+
+    expect(attachResult.attached).toBe(false);
+    expect(tx.sender.track).toBeNull();
+    expect(transport.snapshot()).toMatchObject({
+      source: "none",
+      trackAttached: false,
+    });
+  });
+
+  test("attachCameraTrack aborts without mutating state when detachCamera or reset runs across stopScreenShareInternal", async () => {
+    const screenTrack = new FakeVideoTrack("screen-race");
+    const screenStream = new FakeVideoStream(screenTrack);
+    const transport = createLiveVideoTransport({
+      getCapabilities: () => ({ codecs: SAMPLE_CODECS }),
+      getDisplayMedia: async () => screenStream,
+    });
+
+    const peer = new FakeVideoPeer();
+    const prep = transport.preparePeer(peer);
+    const tx = prep.transceiver as FakeVideoTransceiver;
+    tx.currentDirection = "sendonly";
+    await transport.bindPeer(peer, prep);
+    expect(await transport.startScreenShare()).toEqual({ started: true });
+
+    // Hold replaceTrack(null) inside stopScreenShareInternal while attachCameraTrack awaits it.
+    const releaseDetach = Promise.withResolvers<void>();
+    const originalReplace = tx.sender.replaceTrack.bind(tx.sender);
+    let held = false;
+    tx.sender.replaceTrack = async (track) => {
+      if (!held && track === null) {
+        held = true;
+        await releaseDetach.promise;
+      }
+      return originalReplace(track);
+    };
+
+    const camTrack = new FakeVideoTrack("cam-aborted");
+    const attachPromise = transport.attachCameraTrack(camTrack);
+
+    // detachCamera() arrives while attachCameraTrack is suspended in stopScreenShareInternal.
+    await transport.detachCamera();
+    releaseDetach.resolve();
+
+    expect(await attachPromise).toEqual({ attached: false, reason: "cancelled" });
+    expect(transport.snapshot().source).toBe("none");
+    expect(transport.snapshot().trackAttached).toBe(false);
+    expect(tx.sender.track).toBeNull();
+
+    // Verify reset() across the same await does not leak activeTrack into the next bindPeer().
+    const screenTrack2 = new FakeVideoTrack("screen-race-2");
+    const transport2 = createLiveVideoTransport({
+      getCapabilities: () => ({ codecs: SAMPLE_CODECS }),
+      getDisplayMedia: async () => new FakeVideoStream(screenTrack2),
+    });
+    const peerA = new FakeVideoPeer();
+    const prepA = transport2.preparePeer(peerA);
+    const txA = prepA.transceiver as FakeVideoTransceiver;
+    txA.currentDirection = "sendonly";
+    await transport2.bindPeer(peerA, prepA);
+    expect(await transport2.startScreenShare()).toEqual({ started: true });
+
+    const releaseDetach2 = Promise.withResolvers<void>();
+    const origA = txA.sender.replaceTrack.bind(txA.sender);
+    let held2 = false;
+    txA.sender.replaceTrack = async (track) => {
+      if (!held2 && track === null) {
+        held2 = true;
+        await releaseDetach2.promise;
+      }
+      return origA(track);
+    };
+    const leakedCam = new FakeVideoTrack("cam-must-not-leak");
+    const attach2 = transport2.attachCameraTrack(leakedCam);
+    const reset2 = transport2.reset();
+    releaseDetach2.resolve();
+    expect(await attach2).toEqual({ attached: false, reason: "cancelled" });
+    await reset2;
+
+    const peerB = new FakeVideoPeer();
+    const prepB = transport2.preparePeer(peerB);
+    (prepB.transceiver as FakeVideoTransceiver).currentDirection = "sendonly";
+    await transport2.bindPeer(peerB, prepB);
+    expect((prepB.transceiver as FakeVideoTransceiver).sender.track).toBeNull();
+    expect(transport2.snapshot().source).toBe("none");
+  });
+
+  test("createLiveVideoStatsPublisher publishes on transitions, polls periodically while active, and stops on idle/stop", async () => {
+    let currentIdentity: { sessionId: string; connectionEpoch: number } | undefined = {
+      sessionId: "sess-stats",
+      connectionEpoch: 2,
+    };
+    let currentSource: "none" | "camera" | "screen" = "none";
+    const sent: LiveVideoStatsPayload[] = [];
+    const scheduled: Array<{ fn: () => void; ms: number; cleared: boolean }> = [];
+    let bytes = 1000;
+
+    const publisher = createLiveVideoStatsPublisher({
+      getIdentity: () => currentIdentity,
+      getSource: () => currentSource,
+      readStats: async () => {
+        bytes += 500;
+        return {
+          bytesSent: bytes,
+          framesEncoded: 10,
+          framesSent: 10,
+          fps: 15,
+          codec: "video/H264",
+          currentDirection: "sendonly",
+          timestampMs: 1000,
+        };
+      },
+      send: (payload) => {
+        sent.push(payload);
+      },
+      intervalMs: 2500,
+      setIntervalFn: (fn, ms) => {
+        const entry = { fn, ms, cleared: false };
+        scheduled.push(entry);
+        return entry as unknown as ReturnType<typeof setInterval>;
+      },
+      clearIntervalFn: (timer) => {
+        (timer as unknown as { cleared: boolean }).cleared = true;
+      },
+    });
+
+    // Transition none -> camera publishes immediately and starts periodic timer.
+    currentSource = "camera";
+    publisher.onStateChange(makeViewState("camera", true));
+    await Bun.sleep(0);
+    expect(scheduled).toHaveLength(1);
+    expect(scheduled[0]?.ms).toBe(2500);
+    expect(scheduled[0]?.cleared).toBe(false);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toEqual({
+      type: "client.live_video.stats",
+      sessionId: "sess-stats",
+      connectionEpoch: 2,
+      activeSource: "camera",
+      stats: {
+        bytesSent: 1500,
+        framesEncoded: 10,
+        framesSent: 10,
+        fps: 15,
+        codec: "video/H264",
+        currentDirection: "sendonly",
+      },
+    });
+
+    // Periodic tick publishes updated stats.
+    scheduled[0]!.fn();
+    await Bun.sleep(0);
+    expect(sent).toHaveLength(2);
+    expect(sent[1]?.stats?.bytesSent).toBe(2000);
+
+    // Transition camera -> screen publishes immediately.
+    currentSource = "screen";
+    publisher.onStateChange(makeViewState("screen", true));
+    await Bun.sleep(0);
+    expect(sent).toHaveLength(3);
+    expect(sent[2]?.activeSource).toBe("screen");
+
+    // Transition screen -> none stops the timer immediately and publishes activeSource: null.
+    currentSource = "none";
+    publisher.onStateChange(makeViewState("none", false));
+    await Bun.sleep(0);
+    expect(scheduled[0]?.cleared).toBe(true);
+    expect(sent).toHaveLength(4);
+    expect(sent[3]).toEqual({
+      type: "client.live_video.stats",
+      sessionId: "sess-stats",
+      connectionEpoch: 2,
+      activeSource: null,
+      stats: null,
+    });
+
+    // Starting again and calling stop() (call end) clears the interval immediately without sending.
+    currentSource = "camera";
+    publisher.onStateChange(makeViewState("camera", true));
+    await Bun.sleep(0);
+    expect(scheduled).toHaveLength(2);
+    expect(scheduled[1]?.cleared).toBe(false);
+    const countBeforeStop = sent.length;
+    currentIdentity = undefined;
+    publisher.stop();
+    expect(scheduled[1]?.cleared).toBe(true);
+    expect(sent).toHaveLength(countBeforeStop);
   });
 });

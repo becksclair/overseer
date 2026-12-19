@@ -1581,11 +1581,6 @@ select {
   background: var(--t3-live);
 }
 
-.screen-share-panel__video {
-  object-fit: contain;
-  background: var(--t3-card);
-}
-
 .camera-dock {
   position: fixed;
   top: calc(var(--titlebar-height) + 0.5rem);
@@ -1625,6 +1620,11 @@ select {
   width: 100%;
   aspect-ratio: 16 / 9;
   object-fit: cover;
+  background: var(--t3-card);
+}
+
+.camera-panel__video.screen-share-panel__video {
+  object-fit: contain;
   background: var(--t3-card);
 }
 

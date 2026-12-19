@@ -362,6 +362,7 @@ export function createLiveVideoTransport(options: LiveVideoTransportOptions = {}
   let swapping = false;
   let swapEpoch = 0;
   let screenStartEpoch = 0;
+  let sourceEpoch = 0;
   let notice: string | undefined;
   let announcement = "";
   let lastStats: LiveVideoOutboundStats | null = null;
@@ -404,7 +405,8 @@ export function createLiveVideoTransport(options: LiveVideoTransportOptions = {}
       trackAttached = false;
       return { attached: false, reason: "swap-in-progress" };
     }
-    if (!activeTransceiver || !canSendVideoOnTransceiver(activeTransceiver)) {
+    const transceiver = activeTransceiver;
+    if (!transceiver || !canSendVideoOnTransceiver(transceiver)) {
       trackAttached = false;
       return { attached: false, reason: "negotiated-direction-disallows-send" };
     }
@@ -412,8 +414,17 @@ export function createLiveVideoTransport(options: LiveVideoTransportOptions = {}
       trackAttached = false;
       return { attached: false, reason: "track-ended" };
     }
-    await activeTransceiver.sender.replaceTrack(track);
-    trackAttached = activeTransceiver.sender.track === track;
+    await transceiver.sender.replaceTrack(track);
+    if (transceiver !== activeTransceiver || activeTrack !== track || swapping) {
+      if (transceiver.sender.track === track) {
+        await transceiver.sender.replaceTrack(null).catch(() => {});
+        if (transceiver === activeTransceiver) trackAttached = false;
+      } else if (transceiver === activeTransceiver && (!activeTrack || swapping)) {
+        trackAttached = false;
+      }
+      return { attached: false, reason: "state-changed" };
+    }
+    trackAttached = transceiver.sender.track === track;
     return { attached: trackAttached };
   };
 
@@ -498,8 +509,12 @@ export function createLiveVideoTransport(options: LiveVideoTransportOptions = {}
     async attachCameraTrack(
       track: VideoTrackLike,
     ): Promise<{ attached: boolean; reason?: string }> {
+      const epoch = ++sourceEpoch;
       if (source === "screen" || screenSharePhase !== "off" || activeScreenStream) {
         await stopScreenShareInternal("user", { clearNotice: true, emitState: false });
+      }
+      if (epoch !== sourceEpoch) {
+        return { attached: false, reason: "cancelled" };
       }
       clearEndedListener();
       source = "camera";
@@ -510,6 +525,9 @@ export function createLiveVideoTransport(options: LiveVideoTransportOptions = {}
         }
       });
       const result = await attachTrackToActiveSender(track);
+      if (epoch !== sourceEpoch) {
+        return { attached: false, reason: "cancelled" };
+      }
       emit();
       return result;
     },
@@ -532,6 +550,7 @@ export function createLiveVideoTransport(options: LiveVideoTransportOptions = {}
       }
 
       const epoch = ++screenStartEpoch;
+      sourceEpoch += 1;
       screenSharePhase = "starting";
       notice = undefined;
       announcement = "Starting screen share";
@@ -663,10 +682,35 @@ export function createLiveVideoTransport(options: LiveVideoTransportOptions = {}
           lastStats = null;
           trackAttached = false;
 
-          if (activeTrack && activeTrack.readyState !== "ended") {
-            const result = await attachTrackToActiveSender(activeTrack);
+          const track = activeTrack;
+          if (track && track.readyState !== "ended") {
+            let attached = false;
+            try {
+              const result = await attachTrackToActiveSender(track);
+              attached = result.attached;
+            } catch {
+              trackAttached = false;
+              attached = false;
+            }
+            if (
+              !attached &&
+              token === swapEpoch &&
+              source === "screen" &&
+              !canSendVideoOnTransceiver(activeTransceiver)
+            ) {
+              await stopScreenShareInternal("call-ended", { clearNotice: false, emitState: false });
+              notice = "Live video is not available on this call.";
+              announcement = notice;
+            }
             emit();
-            return { attached: result.attached };
+            return { attached };
+          }
+          if (source === "screen" && !canSendVideoOnTransceiver(activeTransceiver)) {
+            await stopScreenShareInternal("call-ended", { clearNotice: false, emitState: false });
+            notice = "Live video is not available on this call.";
+            announcement = notice;
+          } else if (source === "screen" && track?.readyState === "ended") {
+            await stopScreenShareInternal("ended", { clearNotice: false, emitState: false });
           }
           emit();
           return { attached: false };
@@ -679,10 +723,18 @@ export function createLiveVideoTransport(options: LiveVideoTransportOptions = {}
           h264Preferred = previousH264Preferred;
           trackAttached = false;
 
-          if (activeTrack && activeTrack.readyState !== "ended") {
-            const result = await attachTrackToActiveSender(activeTrack);
+          const track = activeTrack;
+          if (track && track.readyState !== "ended") {
+            let restored = false;
+            try {
+              const result = await attachTrackToActiveSender(track);
+              restored = result.attached;
+            } catch {
+              trackAttached = false;
+              restored = false;
+            }
             emit();
-            return { restored: result.attached };
+            return { restored };
           }
           emit();
           return { restored: false };
@@ -712,6 +764,7 @@ export function createLiveVideoTransport(options: LiveVideoTransportOptions = {}
     async reset(): Promise<void> {
       swapEpoch += 1;
       screenStartEpoch += 1;
+      sourceEpoch += 1;
       swapping = false;
       clearEndedListener();
 
@@ -738,6 +791,7 @@ export function createLiveVideoTransport(options: LiveVideoTransportOptions = {}
   };
 
   async function detachCamera(optionsArg: { stopTrack?: boolean } = {}): Promise<void> {
+    sourceEpoch += 1;
     if (source !== "camera") return;
     const track = activeTrack;
     clearEndedListener();
@@ -748,6 +802,184 @@ export function createLiveVideoTransport(options: LiveVideoTransportOptions = {}
     if (optionsArg.stopTrack !== false) stopSingleTrack(track);
     emit();
   }
+}
+
+const LIVE_VIDEO_STATS_MIME_REGEX =
+  /^[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,20}\/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,40}$/u;
+
+export interface LiveVideoStatsPayload {
+  type: "client.live_video.stats";
+  sessionId: string;
+  connectionEpoch: number;
+  activeSource: "camera" | "screen" | null;
+  stats: {
+    bytesSent: number;
+    framesEncoded: number;
+    framesSent: number;
+    fps: number | null;
+    codec: string | null;
+    currentDirection: RTCRtpTransceiverDirection | null;
+  } | null;
+}
+
+export interface LiveVideoStatsPublisherOptions {
+  getIdentity: () => { sessionId: string; connectionEpoch: number } | undefined;
+  getSource: () => LiveVideoSource;
+  readStats: () => Promise<LiveVideoOutboundStats | null>;
+  send: (payload: LiveVideoStatsPayload) => Promise<unknown> | unknown;
+  intervalMs?: number;
+  setIntervalFn?: (fn: () => void, ms: number) => ReturnType<typeof setInterval>;
+  clearIntervalFn?: (timer: ReturnType<typeof setInterval>) => void;
+}
+
+function sanitizeStatsCodec(codec: string | null): string | null {
+  if (typeof codec !== "string") return null;
+  const trimmed = codec.trim();
+  if (trimmed.length < 3 || trimmed.length > 64 || !LIVE_VIDEO_STATS_MIME_REGEX.test(trimmed)) {
+    return null;
+  }
+  return trimmed;
+}
+
+/**
+ * Publishes `client.live_video.stats` telemetry on activeSource transitions and periodically while
+ * live video is active, stopping its interval immediately when video stops or the call ends.
+ */
+export function createLiveVideoStatsPublisher(options: LiveVideoStatsPublisherOptions) {
+  const intervalMs = options.intervalMs ?? 2_500;
+  const setIntervalFn = options.setIntervalFn ?? ((fn, ms) => setInterval(fn, ms));
+  const clearIntervalFn = options.clearIntervalFn ?? ((timer) => clearInterval(timer));
+
+  let timer: ReturnType<typeof setInterval> | undefined;
+  let lastSource: LiveVideoSource = "none";
+  let lastTrackAttached = false;
+  let lastPublishedIdentityKey: string | undefined;
+  let generation = 0;
+  let inFlight = false;
+
+  const stopTimer = () => {
+    if (timer !== undefined) {
+      clearIntervalFn(timer);
+      timer = undefined;
+    }
+  };
+
+  const ensureTimer = () => {
+    if (timer !== undefined) return;
+    timer = setIntervalFn(() => {
+      void publish();
+    }, intervalMs);
+  };
+
+  const sendPayload = (payload: LiveVideoStatsPayload): Promise<void> =>
+    Promise.resolve()
+      .then(() => options.send(payload))
+      .then(() => undefined)
+      .catch(() => undefined);
+
+  const publish = async (forcedSource?: LiveVideoSource): Promise<void> => {
+    const currentIdentity = options.getIdentity();
+    if (!currentIdentity) {
+      stopTimer();
+      return;
+    }
+    const currentSource = forcedSource ?? options.getSource();
+    if (currentSource === "none") {
+      await sendPayload({
+        type: "client.live_video.stats",
+        sessionId: currentIdentity.sessionId,
+        connectionEpoch: currentIdentity.connectionEpoch,
+        activeSource: null,
+        stats: null,
+      });
+      return;
+    }
+    if (inFlight) return;
+    const publishGeneration = generation;
+    inFlight = true;
+    let rawStats: LiveVideoOutboundStats | null = null;
+    try {
+      rawStats = await options.readStats().catch(() => null);
+    } finally {
+      inFlight = false;
+    }
+    if (publishGeneration !== generation) return;
+    const latestIdentity = options.getIdentity();
+    if (
+      !latestIdentity ||
+      latestIdentity.sessionId !== currentIdentity.sessionId ||
+      latestIdentity.connectionEpoch !== currentIdentity.connectionEpoch
+    ) {
+      stopTimer();
+      return;
+    }
+    const latestSource = options.getSource();
+    if (latestSource === "none") return;
+
+    await sendPayload({
+      type: "client.live_video.stats",
+      sessionId: latestIdentity.sessionId,
+      connectionEpoch: latestIdentity.connectionEpoch,
+      activeSource: latestSource,
+      stats: rawStats
+        ? {
+            bytesSent: rawStats.bytesSent,
+            framesEncoded: rawStats.framesEncoded,
+            framesSent: rawStats.framesSent,
+            fps: rawStats.fps,
+            codec: sanitizeStatsCodec(rawStats.codec),
+            currentDirection: rawStats.currentDirection,
+          }
+        : null,
+    });
+  };
+
+  return {
+    onStateChange(state: LiveVideoViewState): void {
+      if (state.source === "none") {
+        stopTimer();
+        generation += 1;
+        const wasActive = lastSource !== "none";
+        lastSource = "none";
+        lastTrackAttached = false;
+        lastPublishedIdentityKey = undefined;
+        if (wasActive) void publish("none");
+        return;
+      }
+      const currentIdentity = options.getIdentity();
+      if (!currentIdentity) {
+        stopTimer();
+        lastSource = state.source;
+        lastTrackAttached = state.trackAttached;
+        lastPublishedIdentityKey = undefined;
+        return;
+      }
+      ensureTimer();
+      const identityKey = `${currentIdentity.sessionId}:${currentIdentity.connectionEpoch}`;
+      if (
+        state.source !== lastSource ||
+        state.trackAttached !== lastTrackAttached ||
+        identityKey !== lastPublishedIdentityKey
+      ) {
+        lastSource = state.source;
+        lastTrackAttached = state.trackAttached;
+        lastPublishedIdentityKey = identityKey;
+        void publish();
+      }
+    },
+
+    publishNow(): Promise<void> {
+      return publish();
+    },
+
+    stop(): void {
+      stopTimer();
+      generation += 1;
+      lastSource = "none";
+      lastTrackAttached = false;
+      lastPublishedIdentityKey = undefined;
+    },
+  };
 }
 
 export type LiveVideoTransport = ReturnType<typeof createLiveVideoTransport>;

@@ -8658,6 +8658,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         flightRecorder: cfg.flightRecorder,
         affectTrace: cfg.affectTrace,
         spatialTrace: cfg.spatialTrace,
+        liveVideoInspector: { inspect: (sid) => service.inspectLiveVideo(sid) },
         subagents: options.brainSubagents
           ? {
               list: (sid, opts) =>

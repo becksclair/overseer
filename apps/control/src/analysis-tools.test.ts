@@ -1119,3 +1119,10 @@ test("inspect_live_video returns grounded video/frame/WebRTC stats, scrubs secre
     code: "ANALYSIS_TOOL_BLOCKED",
   });
 });
+
+test("runtime wires service.inspectLiveVideo into analysisCoordinator.ask", async () => {
+  const runtimeSource = await Bun.file(new URL("./runtime.ts", import.meta.url)).text();
+  expect(runtimeSource).toContain(
+    "liveVideoInspector: { inspect: (sid) => service.inspectLiveVideo(sid) }",
+  );
+});

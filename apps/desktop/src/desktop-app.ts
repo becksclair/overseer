@@ -143,7 +143,11 @@ import { createAnalysisModeAudioGate } from "@overseer/ui/analysis-mode-audio-ga
 import { playAnalysisTransitionTone } from "@overseer/ui/analysis-mode-sound";
 import { createAnalysisModeSwapQueue } from "@overseer/ui/analysis-mode-swap";
 import { bindCamera } from "./camera-ui.ts";
-import { createLiveVideoTransport, type LiveVideoViewState } from "./live-video-transport.ts";
+import {
+  createLiveVideoStatsPublisher,
+  createLiveVideoTransport,
+  type LiveVideoViewState,
+} from "./live-video-transport.ts";
 import {
   bindComputerUseButton,
   createComputerUseController,
@@ -1810,7 +1814,17 @@ function renderLiveVideo(state: LiveVideoViewState = liveVideo.state()) {
 
 const liveVideo = createLiveVideoTransport({
   onStopCamera: () => camera.stop("user"),
-  onStateChange: (state) => renderLiveVideo(state),
+  onStateChange: (state) => {
+    renderLiveVideo(state);
+    liveVideoStats.onStateChange(state);
+  },
+});
+
+const liveVideoStats = createLiveVideoStatsPublisher({
+  getIdentity: () => (running && voiceProvider === "openai" ? identity : undefined),
+  getSource: () => liveVideo.state().source,
+  readStats: () => liveVideo.readStats(),
+  send: (payload) => window.overseer.control.send(payload),
 });
 
 function syncCameraTrackToLiveVideo() {
@@ -1845,6 +1859,7 @@ screenShareStop.addEventListener("click", () => {
 });
 window.addEventListener("pagehide", () => {
   attachedCameraTrack = undefined;
+  liveVideoStats.stop();
   void liveVideo.reset();
 });
 
@@ -2888,6 +2903,7 @@ window.overseer.control.onStatus(() => {
   if (lookDialog.open) lookPicker.cancel();
   computerUse.reset(true);
   void camera.stop("connection-changed");
+  liveVideoStats.stop();
   void liveVideo.stopScreenShare("call-ended");
   stagedActionApproval = undefined;
   stagedDraftCard = undefined;
@@ -3464,6 +3480,7 @@ function disposeRemoteAudio(
 function handleDesktopPeerDisconnected() {
   void camera.stop("call-failed");
   attachedCameraTrack = undefined;
+  liveVideoStats.stop();
   void liveVideo.reset();
   closeFarewell();
   analysisAudioGate.reset();
@@ -3814,6 +3831,7 @@ async function stopSession() {
   // First, so the camera and live screen share are released before anything else is torn down.
   syncCamera();
   attachedCameraTrack = undefined;
+  liveVideoStats.stop();
   await liveVideo.reset();
   desktopSpeech?.close();
   desktopSpeech = undefined;

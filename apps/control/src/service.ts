@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { personaContracts, personaLanguage, resolvePersonaVoice } from "@overseer/personas";
 import {
   computerUseControlSchema,
@@ -1029,6 +1030,27 @@ export function reserveControlListener(address: { hostname: string; port: number
     fetch: () => new Response("overseerd is starting", { status: 503 }),
   });
 }
+
+const LIVE_VIDEO_STATS_MAX_BYTES = 4096;
+const LIVE_VIDEO_MIME_REGEX =
+  /^[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,20}\/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,40}$/u;
+
+const liveVideoOutboundStatsPayloadSchema = z.strictObject({
+  bytesSent: z.number().finite().min(0),
+  framesEncoded: z.number().finite().min(0),
+  framesSent: z.number().finite().min(0),
+  fps: z.number().finite().min(0).nullable(),
+  codec: z.string().min(3).max(64).regex(LIVE_VIDEO_MIME_REGEX).nullable(),
+  currentDirection: z.enum(["sendonly", "sendrecv", "recvonly", "inactive", "stopped"]).nullable(),
+});
+
+const clientLiveVideoStatsMessageSchema = z.strictObject({
+  type: z.literal("client.live_video.stats"),
+  sessionId: z.string().min(1).max(128),
+  connectionEpoch: z.number().int().positive(),
+  activeSource: z.enum(["camera", "screen", "none"]).nullable(),
+  stats: liveVideoOutboundStatsPayloadSchema.nullable(),
+});
 
 export function createControlService(options: ControlServiceOptions = {}) {
   const traceControl = process.env.OVERSEER_ACCEPTANCE_TRACE_CONTROL === "1";
@@ -3173,6 +3195,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (!saved.cameraEnabled) {
               options.camera?.closeAll();
               options.cameraAffect?.closeAll();
+              for (const [sessionId, entry] of liveVideoTelemetry) {
+                if (entry.activeSource === "camera") {
+                  liveVideoTelemetry.delete(sessionId);
+                } else if (entry.latestFrame) {
+                  delete entry.latestFrame;
+                }
+              }
             } else if (!saved.affectEnabled) {
               options.cameraAffect?.closeAll();
             }
@@ -3936,14 +3965,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
           if (authenticated.kind === "device")
             ledger.assertSessionAuthorized(body.sessionId, authenticated.deviceId);
           const voiceCallId = androidVoiceCallId(body.voiceCallId, authenticated);
-          return json(
-            await options.endOpenAiCall({
-              ...(voiceCallId ? { voiceCallId } : {}),
-              sessionId: body.sessionId,
-              connectionEpoch: body.connectionEpoch,
-              ...(body.reason === "media-recovery" ? { reason: body.reason } : {}),
-            }),
-          );
+          const result = await options.endOpenAiCall({
+            ...(voiceCallId ? { voiceCallId } : {}),
+            sessionId: body.sessionId,
+            connectionEpoch: body.connectionEpoch,
+            ...(body.reason === "media-recovery" ? { reason: body.reason } : {}),
+          });
+          clearLiveVideoConnection(body.sessionId, body.connectionEpoch);
+          return json(result);
         } catch (error) {
           if (error instanceof SessionAuthorizationError)
             return errorResponse("forbidden", "This session is unavailable", 403);
@@ -4406,60 +4435,49 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return;
           }
           if (value?.type === "client.live_video.stats") {
+            const rawSize = typeof raw === "string" ? Buffer.byteLength(raw) : raw.byteLength;
+            if (rawSize > LIVE_VIDEO_STATS_MAX_BYTES) return;
             if (
               !data.sessionId ||
               !data.epoch ||
-              value.sessionId !== data.sessionId ||
-              value.connectionEpoch !== data.epoch
+              !(data.principal.kind === "device"
+                ? data.owner === "android"
+                : data.principal.kind === "admin" && data.owner === "desktop")
             )
               return;
+            const current = ledger.currentSessionConnection(data.sessionId);
+            if (!current || current.connectionEpoch !== data.epoch || current.owner !== data.owner)
+              return;
             if (data.principal.kind === "device") {
-              ledger.assertSessionAuthorized(data.sessionId, data.principal.deviceId);
+              try {
+                ledger.assertSessionAuthorized(data.sessionId, data.principal.deviceId);
+              } catch {
+                return;
+              }
             }
+            const parsed = clientLiveVideoStatsMessageSchema.safeParse(value);
+            if (
+              !parsed.success ||
+              parsed.data.sessionId !== data.sessionId ||
+              parsed.data.connectionEpoch !== data.epoch
+            )
+              return;
             const activeSource: LiveVideoSourceKind =
-              value.activeSource === "camera" || value.activeSource === "screen"
-                ? value.activeSource
+              parsed.data.activeSource === "camera" || parsed.data.activeSource === "screen"
+                ? parsed.data.activeSource
                 : "none";
-            const rawStats =
-              value.stats && typeof value.stats === "object" && !Array.isArray(value.stats)
-                ? (value.stats as Record<string, unknown>)
-                : null;
             const reportedAtMs = Date.now();
-            const outboundWebRtc: LiveVideoOutboundWebRtcStats | null = rawStats
+            const outboundWebRtc: LiveVideoOutboundWebRtcStats | null = parsed.data.stats
               ? {
-                  bytesSent:
-                    typeof rawStats.bytesSent === "number" &&
-                    Number.isFinite(rawStats.bytesSent) &&
-                    rawStats.bytesSent >= 0
-                      ? Math.round(rawStats.bytesSent)
-                      : 0,
-                  framesEncoded:
-                    typeof rawStats.framesEncoded === "number" &&
-                    Number.isFinite(rawStats.framesEncoded) &&
-                    rawStats.framesEncoded >= 0
-                      ? Math.round(rawStats.framesEncoded)
-                      : 0,
-                  framesSent:
-                    typeof rawStats.framesSent === "number" &&
-                    Number.isFinite(rawStats.framesSent) &&
-                    rawStats.framesSent >= 0
-                      ? Math.round(rawStats.framesSent)
-                      : 0,
+                  bytesSent: Math.round(parsed.data.stats.bytesSent),
+                  framesEncoded: Math.round(parsed.data.stats.framesEncoded),
+                  framesSent: Math.round(parsed.data.stats.framesSent),
                   fps:
-                    typeof rawStats.fps === "number" &&
-                    Number.isFinite(rawStats.fps) &&
-                    rawStats.fps >= 0
-                      ? Math.round(rawStats.fps * 10) / 10
-                      : null,
-                  codec:
-                    typeof rawStats.codec === "string" && rawStats.codec.length <= 64
-                      ? rawStats.codec.trim() || null
-                      : null,
-                  currentDirection:
-                    typeof rawStats.currentDirection === "string" &&
-                    rawStats.currentDirection.length <= 32
-                      ? rawStats.currentDirection.trim() || null
-                      : null,
+                    parsed.data.stats.fps === null
+                      ? null
+                      : Math.round(parsed.data.stats.fps * 10) / 10,
+                  codec: parsed.data.stats.codec,
+                  currentDirection: parsed.data.stats.currentDirection,
                   reportedAtMs,
                   reportedAt: new Date(reportedAtMs).toISOString(),
                 }

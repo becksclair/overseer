@@ -3,6 +3,7 @@
 import {
   app,
   BrowserWindow,
+  desktopCapturer,
   dialog,
   globalShortcut,
   ipcMain,
@@ -46,6 +47,7 @@ import {
   type DesktopControlIdentity,
 } from "./gemini-main-coordinator.ts";
 import {
+  installDesktopDisplayMediaHandler,
   isCurrentControlRecord,
   permitsDesktopMedia,
   requireDaemonGemini,
@@ -101,9 +103,11 @@ import {
 import {
   CLIENT_COMPUTER_USE_TYPE,
   CLIENT_DESKTOP_SPEECH_TYPE,
+  CLIENT_LIVE_VIDEO_STATS_TYPE,
   resolveBubbleCompactFromControlMessage,
   validateClientComputerUseMessage,
   validateClientDesktopSpeechMessage,
+  validateClientLiveVideoStatsMessage,
 } from "./main-runtime-computer-use.ts";
 import {
   btwAskCommandSchema,
@@ -906,6 +910,11 @@ function createWindow() {
       ),
     ),
   );
+  installDesktopDisplayMediaHandler(session.defaultSession, {
+    getMainFrame: () => (window.isDestroyed() ? null : window.webContents.mainFrame),
+    expectedRendererUrl: rendererPage,
+    getSources: (opts) => desktopCapturer.getSources(opts),
+  });
   let bubbleController: VoiceBubbleController | undefined;
   let snapshotClearTimer: ReturnType<typeof setTimeout> | undefined;
   let retainedSnapshotAppName: string | undefined;
@@ -1835,6 +1844,11 @@ ipcMain.handle("control-send", (event, message) => {
         event.senderFrame === event.sender.mainFrame && snapshotUiByWindow.has(event.sender.id),
       identity: record.identity,
     });
+    if (!validated.ok) return { sent: false, reason: validated.reason };
+    return sendControlFrame(record.socket, validated.payload);
+  }
+  if (message?.type === CLIENT_LIVE_VIDEO_STATS_TYPE) {
+    const validated = validateClientLiveVideoStatsMessage(message, record.identity);
     if (!validated.ok) return { sent: false, reason: validated.reason };
     return sendControlFrame(record.socket, validated.payload);
   }

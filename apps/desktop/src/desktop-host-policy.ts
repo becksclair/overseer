@@ -59,6 +59,22 @@ export function requireDaemonGemini(
 }
 
 /**
+ * Checks whether a frame or requesting URL belongs to the desktop renderer page.
+ * When `expectedRendererUrl` is provided, requires an exact page match (ignoring query/hash);
+ * otherwise accepts only `file://` URLs.
+ */
+export function isDesktopRendererUrl(
+  requestingUrl: string | undefined,
+  expectedRendererUrl?: string,
+): boolean {
+  if (typeof requestingUrl !== "string" || !requestingUrl) return false;
+  if (expectedRendererUrl !== undefined) {
+    return requestingUrl.split(/[?#]/, 1)[0] === expectedRendererUrl.split(/[?#]/, 1)[0];
+  }
+  return requestingUrl.startsWith("file://");
+}
+
+/**
  * Microphone and camera access go to the desktop window's own page and nowhere else. A request
  * that says which devices it wants (`mediaTypes`) may ask only for audio and video.
  */
@@ -72,11 +88,124 @@ export function permitsDesktopMedia(
   return (
     requesterWebContentsId === windowWebContentsId &&
     permission === "media" &&
-    requestingUrl.startsWith("file://") &&
+    isDesktopRendererUrl(requestingUrl) &&
     (mediaTypes === undefined ||
       (mediaTypes.length > 0 &&
         mediaTypes.every((mediaType) => mediaType === "audio" || mediaType === "video")))
   );
+}
+
+export interface DisplayMediaFrameLike {
+  readonly url: string;
+  readonly isDestroyed?: () => boolean;
+}
+
+export interface DisplayMediaRequestLike {
+  readonly frame: DisplayMediaFrameLike | null;
+  readonly securityOrigin?: string;
+  readonly videoRequested?: boolean;
+  readonly audioRequested?: boolean;
+  readonly userGesture?: boolean;
+}
+
+export interface DisplayMediaSourceLike {
+  readonly id: string;
+  readonly name: string;
+}
+
+export interface DisplayMediaStreamsGrant {
+  video?: DisplayMediaSourceLike;
+}
+
+export interface DisplayMediaSessionLike {
+  setDisplayMediaRequestHandler?: (
+    handler:
+      | ((
+          request: DisplayMediaRequestLike,
+          callback: (streams: DisplayMediaStreamsGrant) => void,
+        ) => void)
+      | null,
+    opts?: { useSystemPicker: boolean },
+  ) => void;
+}
+
+export interface DesktopDisplayMediaHandlerOptions {
+  getMainFrame: () => DisplayMediaFrameLike | null | undefined;
+  expectedRendererUrl?: string;
+  getSources?: (options: {
+    types: Array<"screen" | "window">;
+  }) => Promise<readonly DisplayMediaSourceLike[]>;
+}
+
+/**
+ * Builds the Electron `setDisplayMediaRequestHandler` fallback callback fenced strictly to the
+ * desktop window's main frame and renderer URL. Always grants view-only video (never audio).
+ */
+export function createDesktopDisplayMediaHandler(options: DesktopDisplayMediaHandlerOptions) {
+  return (
+    request: DisplayMediaRequestLike,
+    callback: (streams: DisplayMediaStreamsGrant) => void,
+  ): void => {
+    const respond = (streams: DisplayMediaStreamsGrant) => {
+      try {
+        callback(streams);
+      } catch {
+        // Electron throws if the requesting frame was destroyed before the callback ran.
+      }
+    };
+
+    const mainFrame = options.getMainFrame();
+    const frame = request.frame;
+    if (
+      !frame ||
+      !mainFrame ||
+      frame !== mainFrame ||
+      frame.isDestroyed?.() === true ||
+      !isDesktopRendererUrl(frame.url, options.expectedRendererUrl) ||
+      request.videoRequested === false
+    ) {
+      respond({});
+      return;
+    }
+
+    if (typeof options.getSources !== "function") {
+      respond({});
+      return;
+    }
+
+    void options
+      .getSources({ types: ["screen", "window"] })
+      .then((sources) => {
+        if (frame.isDestroyed?.() === true || options.getMainFrame() !== frame) {
+          respond({});
+          return;
+        }
+        const chosen = sources.find((source) => source.id.startsWith("screen:")) ?? sources[0];
+        if (!chosen) {
+          respond({});
+          return;
+        }
+        // View-only screen share: omit audio unconditionally (never loopback audio).
+        respond({ video: chosen });
+      })
+      .catch(() => {
+        respond({});
+      });
+  };
+}
+
+/**
+ * Installs `setDisplayMediaRequestHandler(..., { useSystemPicker: true })` when supported by the
+ * Electron session, degrading gracefully in mocks or runtimes without display-media support.
+ */
+export function installDesktopDisplayMediaHandler(
+  targetSession: DisplayMediaSessionLike | null | undefined,
+  options: DesktopDisplayMediaHandlerOptions,
+): boolean {
+  if (typeof targetSession?.setDisplayMediaRequestHandler !== "function") return false;
+  const handler = createDesktopDisplayMediaHandler(options);
+  targetSession.setDisplayMediaRequestHandler(handler, { useSystemPicker: true });
+  return true;
 }
 
 export function isCurrentControlRecord<T>(current: T | undefined, closing: T): boolean {
