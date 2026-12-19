@@ -579,10 +579,12 @@ const analysisModeControl = createAnalysisModeControl(async (message) => {
   if (!sent) throw new Error("Control connection is not ready");
 });
 let lastAnalysisToneActive = false;
+let outgoingSwapMedia: AndroidOpenAiMedia | undefined;
 const analysisAudioGate = createAnalysisModeAudioGate({
   onMutedChange(muted) {
-    if (analysisSwapQueue.isSwapping()) return;
-    void openAiMedia?.setOutputEnabled(!muted).catch(() => undefined);
+    if (openAiMedia && openAiMedia !== outgoingSwapMedia) {
+      void openAiMedia.setOutputEnabled(!muted).catch(() => undefined);
+    }
   },
 });
 let voiceCall!: AndroidVoiceLifecycle;
@@ -1836,6 +1838,7 @@ function handleEvent(event: EventEnvelope, replay: boolean) {
         return;
       const nextActive = event.payload.active;
       if (!replay && event.payload.swap) {
+        outgoingSwapMedia = openAiMedia;
         void openAiMedia?.setOutputEnabled(false).catch(() => undefined);
       }
       analysisMode.setActive(nextActive);
@@ -2412,6 +2415,7 @@ async function startOpenAiMedia(
         ) {
           setSessionConnection("Reconnecting voice");
           analysisAudioGate.reset();
+          outgoingSwapMedia = undefined;
           lastAnalysisToneActive = false;
           analysisModeControl.rejectPending("Voice call is reconnecting");
           analysisMode.setCallRunning(false);
@@ -2450,6 +2454,7 @@ async function startOpenAiMedia(
       ? undefined
       : startSpokenFarewell(generation, () => media.playbackActive);
   openAiMedia = media;
+  outgoingSwapMedia = undefined;
   const cleanup = () => {
     farewell?.close();
     return media.close();
@@ -2468,6 +2473,7 @@ async function startOpenAiMedia(
       activeAndroidOutputGain(current),
     );
     if (enabled !== callAudio.inputEnabled) await media.setInputEnabled(callAudio.inputEnabled);
+    if (analysisAudioGate.isMuted()) await media.setOutputEnabled(false);
     voiceCall.assertCurrent(generation);
     if (acceptance) {
       delete window.overseerAndroidAcceptanceTeardown;
@@ -2624,6 +2630,7 @@ async function recoverOpenAiMedia() {
   repair.busy = true;
   analysisSwapQueue.reset();
   analysisAudioGate.reset();
+  outgoingSwapMedia = undefined;
   lastAnalysisToneActive = false;
   pendingReplayAnalysisSwap = undefined;
   clearTimeout(repair.retry);
@@ -3169,6 +3176,7 @@ async function releaseVoice(
   pendingReplayAnalysisSwap = undefined;
   analysisSwapQueue.reset();
   analysisAudioGate.reset();
+  outgoingSwapMedia = undefined;
   lastAnalysisToneActive = false;
   analysisModeControl.rejectPending("Voice call ended");
   analysisMode.setCallRunning(false);
@@ -4378,6 +4386,8 @@ void Native.addListener("controlStatus", (event) => {
         ) {
           const replaySwap = pendingReplayAnalysisSwap;
           pendingReplayAnalysisSwap = undefined;
+          outgoingSwapMedia = openAiMedia;
+          void openAiMedia?.setOutputEnabled(false).catch(() => undefined);
           analysisSwapQueue.schedule(replaySwap.mode, replaySwap.generation);
         }
         if (voiceCall.phase === "active" && !mediaRecovery) void liveCamera.syncAvailability();
