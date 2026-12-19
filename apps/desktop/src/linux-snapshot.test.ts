@@ -1212,6 +1212,8 @@ describe("readLinuxSelectedText", () => {
     for (const [appId, wmClass, policy, allowMessaging, expectedReason] of [
       ["com.onepassword.OnePassword", "com.onepassword.OnePassword", undefined, true, "denied_app"],
       ["1password_1password", "1password_1password", undefined, true, "denied_app"],
+      ["snap.1password.1password", "snap.1password.1password", undefined, true, "denied_app"],
+      ["snap.bitwarden.bitwarden", "snap.bitwarden.bitwarden", undefined, true, "denied_app"],
       ["com.bitwarden.Bitwarden", "Bitwarden", undefined, true, "denied_app"],
       ["com.1password.1password.helper", "1PasswordHelper", undefined, true, "denied_app"],
       [
@@ -1225,6 +1227,27 @@ describe("readLinuxSelectedText", () => {
       [
         "firefox_firefox",
         "firefox_firefox",
+        { deniedDomains: ["bank.example"] },
+        true,
+        "unverified_browser_origin",
+      ],
+      [
+        "snap.firefox.firefox",
+        "snap.firefox.firefox",
+        { deniedDomains: ["bank.example"] },
+        true,
+        "unverified_browser_origin",
+      ],
+      [
+        "google-chrome-stable",
+        "google-chrome-stable",
+        { deniedDomains: ["bank.example"] },
+        true,
+        "unverified_browser_origin",
+      ],
+      [
+        "microsoft-edge-stable",
+        "microsoft-edge-stable",
         { deniedDomains: ["bank.example"] },
         true,
         "unverified_browser_origin",

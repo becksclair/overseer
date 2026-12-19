@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import path from "node:path";
-import { windowLookupSchema } from "@overseer/protocol";
+import { matchesDesktopBundle, windowLookupSchema } from "@overseer/protocol";
 
 export interface MacSnapshotWindow {
   id: number;
@@ -104,11 +104,13 @@ export const BROWSER_BUNDLES = new Set([
   "com.microsoft.edgemac",
   "com.microsoft.edge",
   "com.vivaldi.vivaldi",
+  "brave",
   "brave-browser",
   "brave-browser-beta",
   "brave-browser-nightly",
   "brave_brave",
   "google-chrome",
+  "google-chrome-stable",
   "google-chrome-beta",
   "google-chrome-unstable",
   "chromium",
@@ -126,6 +128,9 @@ export const BROWSER_BUNDLES = new Set([
   "org.gnome.epiphany",
   "epiphany",
   "microsoft-edge",
+  "microsoft-edge-stable",
+  "microsoft-edge-beta",
+  "microsoft-edge-dev",
   "zen",
   "zen-browser",
   "app.zen_browser.zen",
@@ -204,16 +209,7 @@ export function matchesBundleOrSubBundle(
   bundleLower: string,
   excluded: ReadonlySet<string>,
 ): boolean {
-  for (const prefix of excluded) {
-    if (
-      bundleLower === prefix ||
-      bundleLower.startsWith(`${prefix}.`) ||
-      bundleLower.startsWith(`${prefix}_`)
-    ) {
-      return true;
-    }
-  }
-  return false;
+  return matchesDesktopBundle(bundleLower, excluded);
 }
 
 function cleanMetadataText(raw: string, maxLength: number): string {

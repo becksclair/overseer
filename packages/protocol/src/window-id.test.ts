@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   linuxDesktopAppIdCandidates,
+  matchesDesktopBundle,
   normalizeDesktopAppId,
   resolveLinuxDesktopAppId,
   stableDesktopWindowId,
@@ -123,5 +124,35 @@ describe("resolveLinuxDesktopAppId", () => {
     expect(linuxDesktopAppIdCandidates("kwin:{abc}", "plasmashell", "kwin:{abc}")).toEqual([
       "plasmashell",
     ]);
+  });
+
+  test("matchesDesktopBundle covers dotted, underscore, hyphenated, and sandboxed Linux prefixes", () => {
+    const secrets = new Set(["1password", "bitwarden", "com.onepassword.onepassword"]);
+    for (const id of [
+      "1password",
+      "1password-beta",
+      "1password_1password",
+      "snap.1password.1password",
+      "snap.bitwarden",
+      "snap.bitwarden.bitwarden",
+      "flatpak.com.onepassword.OnePassword",
+      "appimagekit_8f9a1b2c-bitwarden",
+    ]) {
+      expect(matchesDesktopBundle(id, secrets)).toBe(true);
+    }
+    expect(matchesDesktopBundle("org.kde.kate", secrets)).toBe(false);
+
+    const browsers = new Set(["google-chrome", "microsoft-edge", "firefox", "brave"]);
+    for (const id of [
+      "google-chrome-stable",
+      "microsoft-edge-stable",
+      "microsoft-edge-beta",
+      "firefox_firefox",
+      "snap.firefox.firefox",
+      "snap.brave.brave",
+    ]) {
+      expect(matchesDesktopBundle(id, browsers)).toBe(true);
+    }
+    expect(matchesDesktopBundle("google-cloud-cli", browsers)).toBe(false);
   });
 });

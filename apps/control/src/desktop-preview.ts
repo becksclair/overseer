@@ -5,6 +5,7 @@ import { promisify } from "node:util";
 import { z } from "zod";
 import {
   linuxDesktopAppIdCandidates,
+  matchesDesktopBundle,
   resolveLinuxDesktopAppId,
   stableDesktopWindowId,
 } from "@overseer/protocol";
@@ -19,17 +20,8 @@ export const OVERSEER_APPS: ReadonlySet<string> = new Set([
   "overseer",
 ]);
 
-function matchesBundlePrefix(appId: string, prefixes: ReadonlySet<string>): boolean {
-  const lower = appId.toLowerCase();
-  if (prefixes.has(lower)) return true;
-  for (const prefix of prefixes) {
-    if (lower.startsWith(`${prefix}.`) || lower.startsWith(`${prefix}_`)) return true;
-  }
-  return false;
-}
-
 export function isOverseerApp(appId: string): boolean {
-  return matchesBundlePrefix(appId, OVERSEER_APPS);
+  return matchesDesktopBundle(appId, OVERSEER_APPS);
 }
 
 /** Password managers. Their windows are only ever read when the request calls for it. */
@@ -61,7 +53,7 @@ const SECRET_APPS_LOWER: ReadonlySet<string> = new Set(
 );
 
 export function isSecretApp(appId: string): boolean {
-  return matchesBundlePrefix(appId, SECRET_APPS_LOWER);
+  return matchesDesktopBundle(appId, SECRET_APPS_LOWER);
 }
 const pollMs = 1000;
 const timeoutMs = 2000;

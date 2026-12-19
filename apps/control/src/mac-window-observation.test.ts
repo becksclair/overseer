@@ -238,6 +238,8 @@ const refusalCases: [string, { bundleId?: string; env?: NodeJS.ProcessEnv }][] =
   ["1Password", { bundleId: "com.1password.1password" }],
   ["1Password Wayland", { bundleId: "com.onepassword.OnePassword" }],
   ["1Password Snap", { bundleId: "1password_1password" }],
+  ["1Password GNOME Snap", { bundleId: "snap.1password.1password" }],
+  ["Bitwarden GNOME Snap", { bundleId: "snap.bitwarden.bitwarden" }],
   ["Bitwarden (normalized)", { bundleId: "com.bitwarden" }],
   ["Bitwarden", { bundleId: "com.bitwarden.desktop" }],
   ["KeePassXC", { bundleId: "org.keepassxc.keepassxc" }],
@@ -252,6 +254,17 @@ const refusalCases: [string, { bundleId?: string; env?: NodeJS.ProcessEnv }][] =
   [
     "Ubuntu Snap Firefox when domains are denied",
     { bundleId: "firefox_firefox", env: { OVERSEER_SNAPSHOT_DENIED_DOMAINS: "example.test" } },
+  ],
+  [
+    "Google Chrome Stable when domains are denied",
+    { bundleId: "google-chrome-stable", env: { OVERSEER_SNAPSHOT_DENIED_DOMAINS: "example.test" } },
+  ],
+  [
+    "Microsoft Edge Stable when domains are denied",
+    {
+      bundleId: "microsoft-edge-stable",
+      env: { OVERSEER_SNAPSHOT_DENIED_DOMAINS: "example.test" },
+    },
   ],
   [
     "Chromium Flatpak when domains are denied",

@@ -28,6 +28,7 @@ export type {
 } from "./btw.ts";
 export {
   linuxDesktopAppIdCandidates,
+  matchesDesktopBundle,
   normalizeDesktopAppId,
   resolveLinuxDesktopAppId,
   stableDesktopWindowId,

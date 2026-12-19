@@ -130,3 +130,40 @@ export function linuxDesktopAppIdCandidates(
   }
   return result;
 }
+
+const APPIMAGE_PREFIX = /^appimagekit[_-][0-9a-f]+[-_](.+)$/u;
+
+/**
+ * Matches a desktop bundle/app ID against a lowercase policy set, covering exact matches, dotted
+ * sub-bundles (`prefix.foo`), Ubuntu Snap underscore IDs (`prefix_foo`), hyphenated channel IDs
+ * (`prefix-stable`, `prefix-beta`), and sandboxed Linux prefixes (`snap.<name>`, `flatpak.<id>`,
+ * `appimagekit_<hash>-<name>`).
+ */
+export function matchesDesktopBundle(bundleId: string, prefixes: ReadonlySet<string>): boolean {
+  const lower = bundleId.trim().toLowerCase();
+  if (!lower) return false;
+  const forms = [lower];
+  if (lower.startsWith("snap.")) {
+    const rest = lower.slice("snap.".length);
+    if (rest) forms.push(rest);
+  } else if (lower.startsWith("flatpak.")) {
+    const rest = lower.slice("flatpak.".length);
+    if (rest) forms.push(rest);
+  }
+  const appImageMatch = APPIMAGE_PREFIX.exec(lower);
+  if (appImageMatch?.[1]) forms.push(appImageMatch[1]);
+
+  for (const form of forms) {
+    if (prefixes.has(form)) return true;
+    for (const prefix of prefixes) {
+      if (
+        form.startsWith(`${prefix}.`) ||
+        form.startsWith(`${prefix}_`) ||
+        form.startsWith(`${prefix}-`)
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}

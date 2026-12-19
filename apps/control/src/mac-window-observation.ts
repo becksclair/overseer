@@ -6,6 +6,7 @@ import { promisify } from "node:util";
 import { z } from "zod";
 import {
   linuxDesktopAppIdCandidates,
+  matchesDesktopBundle,
   normalizeDesktopAppId,
   resolveLinuxDesktopAppId,
   stableDesktopWindowId,
@@ -153,11 +154,13 @@ const LINUX_BROWSER_BUNDLES = new Set([
   "com.microsoft.edgemac",
   "com.microsoft.edge",
   "com.vivaldi.vivaldi",
+  "brave",
   "brave-browser",
   "brave-browser-beta",
   "brave-browser-nightly",
   "brave_brave",
   "google-chrome",
+  "google-chrome-stable",
   "google-chrome-beta",
   "google-chrome-unstable",
   "chromium",
@@ -175,6 +178,9 @@ const LINUX_BROWSER_BUNDLES = new Set([
   "org.gnome.epiphany",
   "epiphany",
   "microsoft-edge",
+  "microsoft-edge-stable",
+  "microsoft-edge-beta",
+  "microsoft-edge-dev",
   "zen",
   "zen-browser",
   "app.zen_browser.zen",
@@ -229,16 +235,7 @@ function parsePolicyCsv(raw: string | undefined): string[] {
 }
 
 function matchesBundle(bundleLower: string, set: ReadonlySet<string>): boolean {
-  for (const prefix of set) {
-    if (
-      bundleLower === prefix ||
-      bundleLower.startsWith(`${prefix}.`) ||
-      bundleLower.startsWith(`${prefix}_`)
-    ) {
-      return true;
-    }
-  }
-  return false;
+  return matchesDesktopBundle(bundleLower, set);
 }
 
 /** Recheck the picker policy at the Linux capture boundary through the local sky-cua service. */

@@ -346,6 +346,8 @@ test("resolves Linux password manager wm_class even when app_id is generic elect
     ["com.bitwarden.Bitwarden", "electron", "com.bitwarden.Bitwarden"],
     ["com.onepassword.OnePassword", "com.onepassword.OnePassword", "com.onepassword.OnePassword"],
     ["1password_1password", "1password_1password", "1password_1password"],
+    ["snap.1password.1password", "snap.1password.1password", "snap.1password.1password"],
+    ["snap.bitwarden.bitwarden", "snap.bitwarden.bitwarden", "snap.bitwarden.bitwarden"],
   ] as const) {
     preview = createDesktopPreview({
       query: async () => reply(linuxRow({ app_id: appId, wm_class: wmClass, title: "Vault" })),
