@@ -21,9 +21,9 @@ const TURN_RECORDS: Record<string, AnalysisTurnRecord> = {
     durationMs: 740,
     decisions: [
       {
-        decisionId: "dec-1-route",
-        kind: "route",
-        label: "Turn routing",
+        decisionId: "dec-1-intent",
+        kind: "intent",
+        label: "Intent classification",
         chosen: "memory_lookup",
         confidence: 0.79,
         threshold: 0.65,

@@ -30,11 +30,13 @@ export function TurnActions({
   const [threshold, setThreshold] = useState("");
   const [selected, setSelected] = useState("");
   const candidates = turn.decisions.filter(
-    (d) => d.decisionId && d.provenance === "observed" && typeof d.confidence === "number",
+    (d) =>
+      d.kind === "intent" &&
+      d.decisionId &&
+      d.provenance === "observed" &&
+      typeof d.confidence === "number",
   );
-  const decision = selected
-    ? candidates.find((d) => d.decisionId === selected)
-    : (candidates.find((d) => d.kind === "intent") ?? candidates[0]);
+  const decision = selected ? candidates.find((d) => d.decisionId === selected) : candidates[0];
   const decisionId = decision?.decisionId;
   const percent = Number(threshold);
   return (
@@ -80,7 +82,7 @@ export function TurnActions({
         <details className="ac-section">
           <summary>Compare decisions</summary>
           {candidates.length === 0 ? (
-            <p>No recorded scores for this turn.</p>
+            <p>No recorded intent scores for this turn.</p>
           ) : (
             <>
               <p>Read-only. Nothing is executed or changed.</p>

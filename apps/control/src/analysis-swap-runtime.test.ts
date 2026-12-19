@@ -137,7 +137,7 @@ test.each(["exit", "forget", "reconnect"])(
   "Analysis questions replay an observed intent without dispatching work and reject results after %s",
   async (change) => {
     const ledger = new Ledger(":memory:");
-    const sessionId = "replay-owner";
+    const sessionId = "replay-owner".padEnd(160, "x");
     const providerSessionId = "replay-provider";
     const primary = new FakeOperator();
     const stop = Promise.withResolvers<void>();

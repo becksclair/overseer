@@ -10520,6 +10520,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           turnLedger,
           contextLedger,
           simulate: bindAnalysisReplay(sessionId, {
+            callerQuestion: question.text,
             selectedTurnId: () => (selection?.selectionExpired ? null : selection?.selectedTurnId),
             isCurrent: () =>
               !selection ||
