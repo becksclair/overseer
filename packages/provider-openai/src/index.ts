@@ -3301,7 +3301,14 @@ export class OpenAiLiveGateway {
             if (clean) {
               call.expectVisualAssistantTurn = "visual";
               if (call.open.assistant) call.open.assistant.visualAnswer = "visual";
-              this.tell(call, delegationId, clean, "conclude", false, true);
+              this.tell(
+                call,
+                delegationId,
+                openAiPrompts(call.locale).silentVisualObservationNote(clean),
+                "conclude",
+                false,
+                true,
+              );
               return;
             }
             this.tell(

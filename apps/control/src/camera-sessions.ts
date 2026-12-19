@@ -669,8 +669,8 @@ export class CameraSessions {
 
   /**
    * On-demand inspection for a silent visual delegation (no fresh user speech while video is live).
-   * Examines the latest RAM frame + pose when an examiner is configured, or returns cached spatial
-   * context if available; returns `undefined` when nothing actionable can be reported.
+   * Examines the latest RAM frame + pose when an examiner is configured; returns `undefined` if no
+   * examiner is available or examination fails so stale cached Places/log text is never replayed.
    */
   async inspectSilentVisual(sessionId: string, signal?: AbortSignal): Promise<string | undefined> {
     const camera = this.#cameras.get(sessionId);
@@ -679,7 +679,7 @@ export class CameraSessions {
     if (!latest) return undefined;
 
     const examiner = this.#options.examiner;
-    if (!examiner) return this.recentLog(sessionId);
+    if (!examiner) return undefined;
 
     const locale = this.#options.personaLanguage?.(sessionId);
     const askedAtMs = camera.clock.now();
@@ -717,7 +717,7 @@ export class CameraSessions {
       maxOutputTokens: 120,
       signal,
     });
-    if (!reply.ok || this.#cameras.get(sessionId) !== camera) return this.recentLog(sessionId);
+    if (!reply.ok || this.#cameras.get(sessionId) !== camera) return undefined;
     const parsed = parseAnswer(reply.text);
     const text = (parsed?.text ?? reply.text).trim();
     return text || undefined;
