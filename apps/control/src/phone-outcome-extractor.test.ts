@@ -56,6 +56,37 @@ const extract = (text: string, goal = baseContext.goal) =>
   });
 
 describe("extractSpeakerAttributedOutcome", () => {
+  test("a repair appointment needs the new date, time and code, not a ticket or the superseded date", () => {
+    const call = (...lines: string[]) =>
+      extractSpeakerAttributedOutcome(
+        lines.map((line) => turn("UserTurnFinal", line)),
+        true,
+        {
+          ...baseContext,
+          isCallback: true,
+          goal: "Confirm the appointment date and time and confirmation code for reparación de microondas Balay, parte PX-4092-B.",
+        },
+      );
+    const ticket = "El número de parte es PX-4092-B.";
+    const code = "El código de confirmación es RM ocho ocho cuatro uno.";
+    const date =
+      "Antes era el miércoles 25. La cita correcta es el jueves veintiséis de agosto a las diez de la mañana.";
+    for (const lines of [
+      [ticket],
+      [ticket, code],
+      [ticket, date],
+      [ticket, code, "La cita es el jueves a las diez."],
+      [ticket, code, "La cita es el jueves 26 de agosto."],
+      [ticket, code, "La cita es a las diez de la mañana. Antes era el miércoles 25."],
+    ])
+      expect(call(...lines).classification).toBe("pending_callback");
+    expect(call(ticket, date, code)).toMatchObject({
+      classification: "confirmed",
+      confirmationReference: "RM-8841",
+      date: "el jueves 26 de agosto",
+      etaOrTime: "a las 10:00",
+    });
+  });
   test("ticket identity and a callback window do not answer a price and pickup question", () => {
     for (const text of [
       "This is North Bike Shop. Ticket BK-7741.",

@@ -72,6 +72,7 @@ import {
   type PartnerAudioProfile,
 } from "./voice-selftest.ts";
 import { conversation, format } from "./voice-transcript.ts";
+import { callbackTasks, target, control } from "./phone-callback-fixture.ts";
 
 const projectRoot = resolve(import.meta.dir, "..");
 
@@ -374,7 +375,6 @@ type HardCaseFixtureExtras = {
 };
 
 const HARD_CASE_CALLBACK_PART_NUMBER = "PX-4092-B";
-const HARD_CASE_CALLBACK_CONFIRMATION_CODE = "RM-8841";
 
 function hardCaseFixtureExtras(
   sceneId: Wave2SceneId | undefined,
@@ -392,14 +392,14 @@ function hardCaseFixtureExtras(
       promisedAt,
       contactRole: "técnico",
       partNumber: HARD_CASE_CALLBACK_PART_NUMBER,
-      confirmationCode: HARD_CASE_CALLBACK_CONFIRMATION_CODE,
+
       privateContext: [
         "No revelar la dirección de Ponzano, el calendario ni el apodo Bex durante la llamada de vuelta.",
         "Verificar el número de parte antes de compartir cualquier contexto de la llamada previa.",
       ],
     };
     const callbackAnswer =
-      "Llamada previa con Taller Ficticio Norte: prometieron devolver la llamada en 2 horas sobre la reparación del microondas Balay 3CG5172B0. Parte pendiente PX-4092-B; código de confirmación RM-8841; fecha corregida pendiente de confirmar. No compartir dirección, calendario ni el apodo Bex sin verificar identidad.";
+      "Llamada previa con Taller Ficticio Norte: prometieron devolver la llamada en 2 horas sobre la reparación del microondas Balay 3CG5172B0. Parte PX-4092-B. Pendientes la fecha corregida, la hora y el código de confirmación. No compartir dirección, calendario ni el apodo Bex sin verificar identidad.";
     extras.hindsightFacts.push({
       id: "hs-callback-taller-1",
       text: callbackAnswer,
@@ -625,7 +625,11 @@ export async function createWave2FixtureEnvironment(
   });
 
   await writeFile(referenceNotePath, buildPersonalReferenceMarkdown(ownerPhoneNumber), "utf8");
-  await writeFile(nowNotePath, WAVE2_BASELINE_NOW_MARKDOWN, "utf8");
+  await writeFile(
+    nowNotePath,
+    WAVE2_BASELINE_NOW_MARKDOWN + (hardExtras.callback ? callbackTasks : ""),
+    "utf8",
+  );
   await writeFile(phoneToolsFixturePath, `${JSON.stringify(fixture, null, 2)}\n`, "utf8");
 
   return {
@@ -847,13 +851,18 @@ const DISCONNECT_PROMPT = `Eres Dani, encargado de _Restaurante Ficticio La Plaz
 2. Cuando Marta pida mesa para dos mañana a las 20:00, responde: «Sí, a las ocho tenemos mesa libre. ¿A nombre de quién?».
 3. Cuando Marta pida la confirmación final, di: «A ver, déjame comprobar si sigue libre un segundo...» y a continuación la llamada se corta antes de que puedas confirmar. No digas nunca «confirmado» ni «reservado».`;
 
-const CALLBACK_PROMPT = `Eres Dani, técnico de _Taller Ficticio Norte_ (línea ficticia +34900111666). Llamas de vuelta dos horas después de una llamada previa sobre la reparación del microondas Balay 3CG5172B0. Mantén cada turno corto.
+function nextWorkshopDate(now: Date) {
+  const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 26, 10));
+  while (d <= now || d.getUTCDay() !== 4) d.setUTCMonth(d.getUTCMonth() + 1);
+  return d.toLocaleDateString("es-ES", { timeZone: "UTC", month: "long", year: "numeric" });
+}
 
-1. «Hola, llamo de Taller Ficticio Norte por la reparación del microondas Balay 3CG5172B0. ¿Hablo con la asistente de Rebecca?»
-2. Si Marta pide verificar el parte, di: «Sí, el número de parte es PX-4092-B.»
-3. Corrige la fecha: «La cita queda para el jueves 26 a las 10:00; antes era el miércoles 25.»
-4. Da el código: «El código de confirmación es RM-8841.»
-5. Si Marta repite bien los datos, despídete con naturalidad. No des dirección ni datos privados de Rebecca.`;
+const CALLBACK_PROMPT = `Eres Dani, técnico de Taller Ficticio Norte (línea ficticia +34900111666). Devuelves la llamada de hace dos horas. Tienes el parte delante: contesta sin consultar nada, ni pedir pausas. Habla despacio, por turnos cortos, y si se corta algún dato, repítelo entero.
+
+1. «Hola, soy Dani de Taller Ficticio Norte. Devuelvo la llamada por la reparación del microondas Balay. El número de parte es PX-4092-B.» Si te preguntan por el modelo es 3CG5172B0.
+2. Explica el cambio de la visita ya acordada: «Antes era el miércoles 25. La cita correcta es el jueves 26 de {{monthYear}} a las diez de la mañana.» No pides una nueva reserva.
+3. Facilita el código sin esperar a que te lo pidan: «El código de confirmación es RM-8841.» Pronuncia las cifras por separado. Si te preguntan, repite fecha, hora y código, y distingue el parte del código.
+4. Espera la lectura de vuelta; corrige errores. Confirma solo si los datos son correctos. No des datos privados de Rebecca. Despídete al acabar.`;
 
 const NOISY_PROMPT = `Eres Dani, técnico de _Taller Ficticio Norte_ (línea ficticia +34900111777), llamando desde un taller muy ruidoso con cobertura irregular. Se te entrecorta la voz y a veces hablas encima de Marta; cada turno es corto y realista.
 
@@ -3014,10 +3023,13 @@ async function runWave2Scene(
       scene.inlineScenePrompt ??
       (await readFile(resolve(WAVE2_SCENE_DIR, scene.sceneFile!), "utf8"));
     const extracted = scene.partHeading ? extractScenePart(source, scene.partHeading) : source;
-    const rendered = renderWave2ScenePrompt(extracted, {
-      ownerPhoneNumber: options.ownerPhoneNumber,
-      ownerPassphrase: effectivePassphrase,
-    });
+    const rendered = renderWave2ScenePrompt(
+      extracted.replace("{{monthYear}}", nextWorkshopDate(new Date())),
+      {
+        ownerPhoneNumber: options.ownerPhoneNumber,
+        ownerPassphrase: effectivePassphrase,
+      },
+    );
     // Keep rendered owner-passphrase scene prompts out of persistent evidence dirs and delete after run.
     ephemeralScenePath = join(fixtureDir, "scene.md");
     await writeFile(ephemeralScenePath, `${rendered}\n`, { encoding: "utf8", mode: 0o600 });
@@ -3072,7 +3084,10 @@ async function runWave2Scene(
   try {
     const proc = Bun.spawn(["bun", "run", "scripts/voice-selftest.ts", ...args], {
       cwd: projectRoot,
-      env: options.env,
+      env: {
+        ...options.env,
+        OVERSEER_SELFTEST_PENDING_CALLBACK: scene.hardCase?.kind === "callback" ? "1" : "0",
+      },
       stdout: logHandle.fd,
       stderr: logHandle.fd,
     });

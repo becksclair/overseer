@@ -70,6 +70,7 @@ export type PhoneOutcomeExtraction = Readonly<{
 const answerLabels = {
   price: "price",
   etaOrTime: "pickup time",
+  date: "appointment date",
   confirmationReference: "reference number",
   partNumber: "part number",
 } as const;
@@ -77,6 +78,12 @@ type AnswerKey = keyof typeof answerLabels;
 
 function requestedAnswers(goal: string): AnswerKey[] {
   const fields: AnswerKey[] = [];
+  if (
+    /\b(?:appointment date|date (?:and time )?of (?:the )?(?:appointment|visit)|fecha (?:y hora )?de (?:la )?(?:cita|visita))\b/iu.test(
+      goal,
+    )
+  )
+    fields.push("date");
   if (/\b(?:price|cost|quote|how much|precio|presupuesto|cu[aá]nto cuesta)\b/iu.test(goal))
     fields.push("price");
   if (
@@ -85,6 +92,7 @@ function requestedAnswers(goal: string): AnswerKey[] {
     )
   )
     fields.push("etaOrTime");
+  else if (fields.includes("date") && /\b(?:time|hora)\b/iu.test(goal)) fields.push("etaOrTime");
   if (
     /\b(?:reference(?: number)?|ticket number|confirmation (?:code|number)|(?:n[uú]mero de )?referencia|c[oó]digo de confirmaci[oó]n)\b(?!\s*[:#]?\s*[a-z-]*\d)/iu.test(
       goal,
@@ -124,6 +132,63 @@ export function jobTickets(text: string) {
     text,
     1,
   );
+}
+
+const spanishNumbers =
+  "cero uno dos tres cuatro cinco seis siete ocho nueve diez once doce trece catorce quince dieciseis diecisiete dieciocho diecinueve veinte veintiuno veintidos veintitres veinticuatro veinticinco veintiseis veintisiete veintiocho veintinueve treinta".split(
+    " ",
+  );
+function appointmentUpdate(text: string) {
+  const facts: Array<{ field: SpeakerAttributedFactField; value: string }> = [];
+  const normalized = normalizeFactValue(text).replace(/\b[áéíóúña-z]+\b/giu, (word) => {
+    const index = spanishNumbers.indexOf(word);
+    return index < 0 ? word : String(index);
+  });
+  for (const clause of normalized.split(
+    /(?<=[.!?;])\s+|,\s+(?=(?:antes|ahora|no |la cita|anteriormente|el codigo)\b)/u,
+  )) {
+    if (
+      /\b(?:antes|anterior|anteriormente|horario|cerrado|previously|originally|old|was|not|no|quiza|puede|sin confirmar|pendiente)\b|[?¿]/u.test(
+        clause,
+      )
+    )
+      continue;
+    const code =
+      /\b(?:codigo(?: de confirmacion)?|confirmation code)\s*(?:es|is|:)?\s*([a-z]{1,5})?[- ]*((?:\d[ ,.-]*){2,12})(?!\d)/u.exec(
+        clause,
+      );
+    if (code) {
+      const digits = code[2]!.replace(/\D/g, "");
+      facts.push({
+        field: "confirmation_ref",
+        value: (code[1] ? code[1].toUpperCase() + "-" : "") + digits,
+      });
+    }
+    const date = extractMatches(DATE_RE, clause, 0).find(
+      (d) =>
+        /\d/.test(d) &&
+        /(?:\d{4}-\d\d-\d\d|\d+ de [a-z]+|[a-z]{3,} \d+)/.test(d) &&
+        !/^.*(?:lunes|martes|miercoles|jueves|viernes|sabado|domingo) \d+$/.test(d),
+    );
+    if (date) facts.push({ field: "date", value: date });
+    const time =
+      /\b(?:a las|at)\s+([01]?\d|2[0-3])(?::([0-5]\d))?(?:\s+(de la (?:manana|tarde|noche)|am|pm))?(?=$|[,.!;]|\s+(?:y el|del|el |con |hora))/u.exec(
+        clause,
+      );
+    if (time) {
+      const hour = Number(time[1]);
+      const pm = /tarde|noche|pm/.test(time[3] ?? "");
+      facts.push({
+        field: "eta_or_time",
+        value:
+          "a las " +
+          String(hour + (pm && hour < 12 ? 12 : 0)).padStart(2, "0") +
+          ":" +
+          (time[2] ?? "00"),
+      });
+    }
+  }
+  return facts;
 }
 
 const GENERAL_CLOSURE = /\b(?:closed|cerrad[oa]s?)\s+(?:on|los|el)\s+\p{L}+/giu;
@@ -443,6 +508,7 @@ export function extractSpeakerAttributedOutcome(
   const turns = extractTranscriptTurns(events, observedAt);
 
   const requested = requestedAnswers(context.goal);
+  const appointment = requested.includes("date");
   const transactional = TRANSACTION_GOAL.test(context.goal);
   const knownCodes = new Set(context.goal.toLowerCase().split(/[^a-z0-9-]+/u));
   const facts: SpeakerAttributedFact[] = [];
@@ -465,13 +531,21 @@ export function extractSpeakerAttributedOutcome(
     const rawFacts = extractFactsFromTurn(
       turn,
       sessionTag,
-      requested.includes("etaOrTime"),
+      !appointment && requested.includes("etaOrTime"),
       lastAcceptedValueByField.has("eta_or_time") ||
         Boolean(context.previousTerms?.etaOrTime) ||
         Boolean(
           prior?.speaker === "assistant" && requestedAnswers(prior.text).includes("etaOrTime"),
         ),
     );
+
+    if (appointment) {
+      for (let i = rawFacts.length - 1; i >= 0; i--) {
+        if (["date", "eta_or_time", "confirmation_ref"].includes(rawFacts[i]!.field))
+          rawFacts.splice(i, 1);
+      }
+      rawFacts.push(...appointmentUpdate(turn.text));
+    }
 
     if (turn.speaker === "assistant") {
       // Assistant proposals start unconfirmed (`acceptedByVenue: false`); only a subsequent
@@ -641,6 +715,7 @@ export function extractSpeakerAttributedOutcome(
   ).length;
 
   const answers = {
+    date: dateFact?.value,
     price: priceFact?.value,
     etaOrTime: etaFact?.value,
     confirmationReference: confirmationRefFact?.value,
@@ -648,7 +723,13 @@ export function extractSpeakerAttributedOutcome(
   };
   const missing = requested
     .filter((key) => !answers[key] && !context.previousTerms?.[key])
-    .map((key) => answerLabels[key]);
+    .map((key) =>
+      appointment && key === "etaOrTime"
+        ? "appointment time"
+        : appointment && key === "confirmationReference"
+          ? "confirmation code"
+          : answerLabels[key],
+    );
   const suppliedAnswer = requested.some((key) => answers[key]);
   const lastPositiveVenueTurn = Math.max(lastVenueConfirmationTurn, venueAffirmedReadbackTurn);
   const hasVenueConfirmation =
