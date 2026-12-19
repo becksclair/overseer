@@ -1450,6 +1450,170 @@ test("inspect_live_video returns grounded video/frame/WebRTC stats, scrubs secre
   });
 });
 
+test("inspect_live_video passes rich sender/diagnosis/preSwapSnapshot fields through with full privacy scrubbing, including after turn snapshot compaction", async () => {
+  const nowMs = Date.parse("2026-12-19T14:35:00.000Z");
+  const capturedAtMs = Date.parse("2026-12-19T14:34:20.000Z");
+  const secretToken = "sk-preswap-secret-abcdef1234567890";
+  const dataUri = `data:image/jpeg;base64,${"A".repeat(120)}`;
+
+  const richDeps = depsWith({
+    locale: "en",
+    timeZone: "UTC",
+    now: () => nowMs,
+    getSecrets: () => [secretToken],
+    getSessionState: () => ({
+      ...snapshot,
+      camera: {
+        active: true,
+        spatial: { samples: numericPayload(4_000, 1) } as never,
+      },
+      boundSessionTools: longToolNames(220, "bound"),
+      availableReplayTools: longToolNames(220, "replay"),
+    }),
+    liveVideoInspector: {
+      inspect: () =>
+        ({
+          activeSource: "camera",
+          cameraActive: true,
+          videoTransmitting: false,
+          standby: false,
+          paused: false,
+          perceptionVerified: false,
+          diagnosis: "shown_before_swap",
+          localBuffer: {
+            framesBuffered: 14,
+            denseFrames: 8,
+            keyFrames: 6,
+            oldestFrameAtMs: 0,
+            newestFrameAtMs: 12_000,
+            lastLocalFrameAtMs: nowMs - 2_000,
+            retentionMs: 600_000,
+            forgot: false,
+            jpeg: dataUri,
+            latitude: 40.416775,
+          },
+          historyStatus: "available",
+          historicalLookbackAvailable: true,
+          preSwapFramesAvailable: true,
+          preSwapSnapshot: {
+            capturedAtMs,
+            previousProviderSessionId: "ps-pre-swap-1",
+            source: "camera",
+            cameraId: "cam-swap-1",
+            watchInstructions: `Watch router LED near lat=40.416775, lon=-3.70379 using ${secretToken}`,
+            recentVisualContext: `Saw label at 40.416775, -3.70379 with embedded ${dataUri}`,
+            outboundRtpProgressing: true,
+            bytesSent: 240_000,
+            framesEncoded: 72,
+            framesSent: 70,
+            fps: 14.44,
+            codec: "video/H264",
+            localFramesCount: 12,
+            lastLocalFrameAtMs: capturedAtMs - 300,
+            swapSceneAtMs: 10_000,
+            oldestLocalFrameAtMs: 0,
+            preSwapEstimatedVideoActiveSeconds: 18.25,
+            reason: "analysis-enter",
+            latitude: 40.416775,
+            longitude: -3.70379,
+            coords: { lat: 40.416775, lng: -3.70379 },
+            jpeg: dataUri,
+          },
+          estimatedVideoActiveSeconds: 18.25,
+          meteringLabel: "local_estimated_outbound_video_seconds",
+          outboundWebRtc: {
+            bytesSent: 0,
+            framesEncoded: 0,
+            framesSent: 0,
+            fps: null,
+            codec: "video/H264",
+            currentDirection: "sendonly",
+            reportedAtMs: nowMs - 400,
+            lastProgressAtMs: null,
+            outboundProgressing: false,
+          },
+          note: `Pre-swap frames retained near 40.416775, -3.70379 (${secretToken})`,
+        }) as never,
+    },
+  });
+
+  // 1) Under PR #332 snapshot compaction, pre-hydrated snapshot stays <= 4,800 chars and points at inspect_live_video.
+  const turnSnapshot = await buildAnalysisTurnSnapshot(richDeps);
+  const compactPayload = snapshotPayload(turnSnapshot);
+  expect(compactPayload.length).toBeLessThanOrEqual(4_800);
+  const parsedTurn = JSON.parse(compactPayload) as {
+    omissions: Array<{ field: string; retrieveWith?: string }>;
+  };
+  expect(
+    parsedTurn.omissions.find((item) => item.field === "sessionState.camera.spatial")?.retrieveWith,
+  ).toBe("inspect_live_video");
+
+  // 2) Invoking inspect_live_video returns all rich fields intact while scrubbing every secret, coordinate, and data URI.
+  const binding = createAnalysisToolBinding(richDeps);
+  const inspected = await binding.invoke("inspect_live_video", {}, call);
+  const serialized = JSON.stringify(inspected);
+
+  expect(inspected).toMatchObject({
+    sessionId: "session-a",
+    available: true,
+    activeSource: "camera",
+    cameraActive: true,
+    videoTransmitting: false,
+    standby: false,
+    paused: false,
+    perceptionVerified: false,
+    diagnosis: "shown_before_swap",
+    localBuffer: {
+      framesBuffered: 14,
+      denseFrames: 8,
+      keyFrames: 6,
+      oldestFrameAtMs: 0,
+      newestFrameAtMs: 12_000,
+      lastLocalFrameAtMs: nowMs - 2_000,
+      retentionMs: 600_000,
+      forgot: false,
+    },
+    historyStatus: "available",
+    historicalLookbackAvailable: true,
+    preSwapFramesAvailable: true,
+    preSwapSnapshot: {
+      capturedAtMs,
+      previousProviderSessionId: "ps-pre-swap-1",
+      source: "camera",
+      cameraId: "cam-swap-1",
+      outboundRtpProgressing: true,
+      bytesSent: 240_000,
+      framesEncoded: 72,
+      framesSent: 70,
+      fps: 14.4,
+      codec: "video/H264",
+      localFramesCount: 12,
+      swapSceneAtMs: 10_000,
+      oldestLocalFrameAtMs: 0,
+      preSwapEstimatedVideoActiveSeconds: 18.25,
+      reason: "analysis-enter",
+    },
+    estimatedVideoActiveSeconds: 18.25,
+    meteringLabel: "local_estimated_outbound_video_seconds",
+    outboundWebRtc: {
+      bytesSent: 0,
+      framesEncoded: 0,
+      framesSent: 0,
+      lastProgressAtMs: null,
+      outboundProgressing: false,
+    },
+  });
+
+  // Zero leakage of secrets, coordinates (labeled, pair, or object keys), or base64 data URIs.
+  expect(serialized).not.toContain(secretToken);
+  expect(serialized).not.toContain("40.416775");
+  expect(serialized).not.toContain("-3.70379");
+  expect(serialized).not.toContain("latitude");
+  expect(serialized).not.toContain("longitude");
+  expect(serialized).not.toContain("data:image/jpeg");
+  expect(serialized).not.toContain("AAAAAAAAAAAA");
+});
+
 test("runtime wires service.inspectLiveVideo into analysisCoordinator.ask", async () => {
   const runtimeSource = await Bun.file(new URL("./runtime.ts", import.meta.url)).text();
   expect(runtimeSource).toContain(
