@@ -3,9 +3,11 @@ import { computerUseControlSchema, desktopSpeechSchema } from "@overseer/protoco
 import {
   CLIENT_COMPUTER_USE_TYPE,
   CLIENT_DESKTOP_SPEECH_TYPE,
+  CLIENT_LIVE_VIDEO_STATS_TYPE,
   resolveBubbleCompactFromControlMessage,
   validateClientComputerUseMessage,
   validateClientDesktopSpeechMessage,
+  validateClientLiveVideoStatsMessage,
 } from "./main-runtime-computer-use.ts";
 
 describe("main-runtime control bridge validation", () => {
@@ -278,6 +280,112 @@ describe("main-runtime control bridge validation", () => {
       for (const { message, context } of ignored) {
         expect(resolveBubbleCompactFromControlMessage(message, context)).toBeUndefined();
       }
+    });
+  });
+
+  describe("client.live_video.stats", () => {
+    const validStats = {
+      bytesSent: 184320,
+      framesEncoded: 30,
+      framesSent: 30,
+      fps: 15.2,
+      codec: "video/H264",
+      currentDirection: "sendonly" as const,
+    };
+
+    test("accepts valid stats payloads, normalizes none to null, and strips extra keys", () => {
+      const withStats = validateClientLiveVideoStatsMessage(
+        {
+          type: CLIENT_LIVE_VIDEO_STATS_TYPE,
+          sessionId: identity.sessionId,
+          connectionEpoch: identity.connectionEpoch,
+          activeSource: "screen",
+          stats: { ...validStats, extraStat: "strip-me" },
+          extraOuter: "strip-me",
+        },
+        identity,
+      );
+      expect(withStats).toEqual({
+        ok: true,
+        payload: {
+          type: "client.live_video.stats",
+          sessionId: "session-1",
+          connectionEpoch: 3,
+          activeSource: "screen",
+          stats: validStats,
+        },
+      });
+
+      const cleared = validateClientLiveVideoStatsMessage(
+        {
+          type: CLIENT_LIVE_VIDEO_STATS_TYPE,
+          sessionId: identity.sessionId,
+          connectionEpoch: identity.connectionEpoch,
+          activeSource: "none",
+          stats: null,
+        },
+        identity,
+      );
+      expect(cleared).toEqual({
+        ok: true,
+        payload: {
+          type: "client.live_video.stats",
+          sessionId: "session-1",
+          connectionEpoch: 3,
+          activeSource: null,
+          stats: null,
+        },
+      });
+    });
+
+    test("rejects stale identity, invalid activeSource, and malformed outbound stats", () => {
+      const base = {
+        type: CLIENT_LIVE_VIDEO_STATS_TYPE,
+        sessionId: identity.sessionId,
+        connectionEpoch: identity.connectionEpoch,
+        activeSource: "camera",
+        stats: validStats,
+      };
+      expect(validateClientLiveVideoStatsMessage(base, undefined).ok).toBe(false);
+      expect(
+        validateClientLiveVideoStatsMessage({ ...base, sessionId: "session-other" }, identity).ok,
+      ).toBe(false);
+      expect(
+        validateClientLiveVideoStatsMessage({ ...base, connectionEpoch: 2 }, identity).ok,
+      ).toBe(false);
+      expect(
+        validateClientLiveVideoStatsMessage({ ...base, activeSource: "webcam" }, identity).ok,
+      ).toBe(false);
+      expect(
+        validateClientLiveVideoStatsMessage(
+          { ...base, stats: { ...validStats, bytesSent: -1 } },
+          identity,
+        ).ok,
+      ).toBe(false);
+      expect(
+        validateClientLiveVideoStatsMessage(
+          { ...base, stats: { ...validStats, fps: Number.NaN } },
+          identity,
+        ).ok,
+      ).toBe(false);
+      expect(
+        validateClientLiveVideoStatsMessage(
+          { ...base, stats: { ...validStats, currentDirection: "bogus" } },
+          identity,
+        ).ok,
+      ).toBe(false);
+      expect(
+        validateClientLiveVideoStatsMessage(
+          { ...base, stats: { ...validStats, codec: "not a mime" } },
+          identity,
+        ).ok,
+      ).toBe(false);
+    });
+
+    test("main-runtime wires validated client.live_video.stats pass-through in control-send", async () => {
+      const main = await Bun.file(new URL("./main-runtime.ts", import.meta.url)).text();
+      expect(main).toContain("if (message?.type === CLIENT_LIVE_VIDEO_STATS_TYPE)");
+      expect(main).toContain("validateClientLiveVideoStatsMessage(message, record.identity)");
     });
   });
 });

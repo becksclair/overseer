@@ -125,6 +125,7 @@ test("inspect tools return grounded JSON and reject extra or invalid arguments",
     "inspect_flight_recorder",
     "inspect_affect_history",
     "inspect_spatial_history",
+    "inspect_live_video",
     "inspect_subagents",
     "inspect_usage_cost",
     "inspect_work_graph",
@@ -925,4 +926,203 @@ test("buildAnalysisTurnSnapshot pre-hydrates grounded state, scrubs secrets, tri
   );
   expect(errorSnapshot).toContain('"available":false');
   expect(errorSnapshot).not.toContain(secret);
+});
+
+test("inspect_live_video returns grounded video/frame/WebRTC stats, scrubs secrets & coordinates, and degrades gracefully", async () => {
+  const nowMs = Date.parse("2026-12-19T14:30:10.000Z");
+  const frameMs = Date.parse("2026-12-19T14:30:08.500Z");
+  const compactionMs = Date.parse("2026-12-19T14:29:40.000Z");
+  const secretKey = "sk-livevideo-secret-9876543210abcdef";
+
+  // 1. Graceful unavailable fallback when liveVideoInspector is omitted.
+  const withoutInspector = createAnalysisToolBinding(depsWith());
+  expect(await withoutInspector.invoke("inspect_live_video", {}, call)).toEqual({
+    sessionId: "session-a",
+    available: false,
+    activeSource: "none",
+    cameraActive: false,
+    reason: "Live video telemetry is not configured for this daemon.",
+  });
+
+  // 2. Graceful unavailable fallback when inspector returns undefined.
+  const emptyInspector = createAnalysisToolBinding(
+    depsWith({
+      liveVideoInspector: { inspect: () => undefined },
+    }),
+  );
+  expect(await emptyInspector.invoke("inspect_live_video", {}, call)).toMatchObject({
+    sessionId: "session-a",
+    available: false,
+    activeSource: "none",
+    cameraActive: false,
+  });
+
+  // 3. Full grounded telemetry with privacy filtering (strips raw coords/image bytes) + secret scrubbing.
+  const binding = createAnalysisToolBinding(
+    depsWith({
+      locale: "en",
+      timeZone: "UTC",
+      now: () => nowMs,
+      liveVideoInspector: {
+        inspect: () =>
+          ({
+            activeSource: "camera",
+            cameraActive: true,
+            recentCompaction: {
+              timestampMs: compactionMs,
+              beforeRatio: 0.89,
+              afterRatio: 0.31,
+            },
+            latestFrame: {
+              timestampMs: frameMs,
+              width: 1280,
+              height: 720,
+              facing: "user",
+              jpeg: "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ==",
+              pose: {
+                facing: "user",
+                headingDeg: 182.4,
+                headingSector: "facing S (~182°)",
+                pitchDeg: -4.5,
+                motionStable: true,
+                locationSource: "gps",
+                accuracyM: 8.2,
+                latitude: 40.416775,
+                longitude: -3.70379,
+                coords: { lat: 40.416775, lng: -3.70379 },
+              },
+            },
+            outboundWebRtc: {
+              bytesSent: 512_000,
+              framesEncoded: 90,
+              framesSent: 88,
+              fps: 14.86,
+              codec: "video/H264",
+              currentDirection: "sendonly",
+              reportedAtMs: nowMs - 500,
+            },
+            note: `H.264 stream active with key ${secretKey}`,
+          }) as never,
+      },
+    }),
+  );
+
+  const result = await binding.invoke("inspect_live_video", {}, call);
+  const serialized = JSON.stringify(result);
+
+  expect(result).toMatchObject({
+    sessionId: "session-a",
+    available: true,
+    activeSource: "camera",
+    cameraActive: true,
+    // Inherited from getSessionState() when omitted by the inspector:
+    standby: false,
+    liveContextUsageRatio: 0.42,
+    recentCompaction: {
+      timestampMs: compactionMs,
+      beforeRatio: 0.89,
+      afterRatio: 0.31,
+      localTime: expect.any(String),
+    },
+    latestFrame: {
+      timestampMs: frameMs,
+      ageMs: 1500,
+      dimensions: { width: 1280, height: 720 },
+      facing: "user",
+      localTime: expect.any(String),
+      pose: {
+        facing: "user",
+        headingDeg: 182.4,
+        headingSector: "facing S (~182°)",
+        pitchDeg: -4.5,
+        motionStable: true,
+        locationSource: "gps",
+        accuracyM: 8.2,
+      },
+    },
+    outboundWebRtc: {
+      bytesSent: 512_000,
+      framesEncoded: 90,
+      framesSent: 88,
+      fps: 14.9,
+      codec: "video/H264",
+      currentDirection: "sendonly",
+      reportedAtMs: nowMs - 500,
+      localTime: expect.any(String),
+    },
+    note: "H.264 stream active with key [redacted key]",
+  });
+
+  // Never leaks raw coordinates, image bytes, or unredacted secrets.
+  expect(serialized).not.toContain("40.416775");
+  expect(serialized).not.toContain("-3.70379");
+  expect(serialized).not.toContain("latitude");
+  expect(serialized).not.toContain("longitude");
+  expect(serialized).not.toContain("data:image/jpeg");
+  expect(serialized).not.toContain(secretKey);
+
+  // 4. Screen share active with camera off & standby=true override.
+  const screenBinding = createAnalysisToolBinding(
+    depsWith({
+      now: () => nowMs,
+      liveVideoInspector: {
+        inspect: () => ({
+          activeSource: "screen",
+          cameraActive: false,
+          standby: true,
+          liveContextUsageRatio: 0.15,
+          latestFrame: null,
+          outboundWebRtc: {
+            bytesSent: 1024,
+            framesEncoded: 4,
+            framesSent: 4,
+            fps: 2,
+            codec: "video/H264",
+            currentDirection: "sendonly",
+          },
+        }),
+      },
+    }),
+  );
+  expect(await screenBinding.invoke("inspect_live_video", {}, call)).toMatchObject({
+    available: true,
+    activeSource: "screen",
+    cameraActive: false,
+    standby: true,
+    liveContextUsageRatio: 0.15,
+    latestFrame: null,
+    outboundWebRtc: {
+      bytesSent: 1024,
+      framesEncoded: 4,
+      framesSent: 4,
+      fps: 2,
+      codec: "video/H264",
+      currentDirection: "sendonly",
+    },
+  });
+
+  // 5. Rejects extra arguments and blocks recursive replay_tool invocation.
+  expect(await binding.invoke("inspect_live_video", { extra: true }, call)).toMatchObject({
+    ok: false,
+    outcome: "denied",
+    code: "INVALID_ARGUMENTS",
+  });
+  expect(
+    await binding.invoke(
+      "replay_tool",
+      { toolName: "inspect_live_video", reason: "recursive video check" },
+      call,
+    ),
+  ).toMatchObject({
+    ok: false,
+    outcome: "denied",
+    code: "ANALYSIS_TOOL_BLOCKED",
+  });
+});
+
+test("runtime wires service.inspectLiveVideo into analysisCoordinator.ask", async () => {
+  const runtimeSource = await Bun.file(new URL("./runtime.ts", import.meta.url)).text();
+  expect(runtimeSource).toContain(
+    "liveVideoInspector: { inspect: (sid) => service.inspectLiveVideo(sid) }",
+  );
 });

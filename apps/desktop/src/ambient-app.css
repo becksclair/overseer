@@ -1573,9 +1573,11 @@ select {
   }
 }
 
-/* Camera. The button reuses the Computer Use button; while the camera is on, the preview panel
-   stays in the window corner whichever panel or drawer is open. */
-.icon-button--camera[aria-pressed="true"]::after {
+/* Camera and view-only live screen share. Both buttons reuse the Computer Use icon-button
+   chrome; while active, their preview panel stays in the window corner whichever panel or
+   drawer is open. */
+.icon-button--camera[aria-pressed="true"]::after,
+.icon-button--screen-share[aria-pressed="true"]::after {
   background: var(--t3-live);
 }
 
@@ -1618,6 +1620,11 @@ select {
   width: 100%;
   aspect-ratio: 16 / 9;
   object-fit: cover;
+  background: var(--t3-card);
+}
+
+.camera-panel__video.screen-share-panel__video {
+  object-fit: contain;
   background: var(--t3-card);
 }
 

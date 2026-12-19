@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { personaContracts, personaLanguage, resolvePersonaVoice } from "@overseer/personas";
 import {
   computerUseControlSchema,
@@ -92,6 +93,12 @@ import { ProblemReports, ReportRequestError, type LaunchReport } from "./problem
 import { AttachmentStore } from "./attachments.ts";
 import { AndroidScreenCapture } from "./android-screen.ts";
 import { parseFramePose, type FramePose } from "@overseer/camera-vision";
+import { summarizeFramePose } from "./analysis-spatial-trace.ts";
+import type {
+  LiveVideoInspectionSnapshot,
+  LiveVideoOutboundWebRtcStats,
+  LiveVideoSourceKind,
+} from "./analysis-tools.ts";
 import {
   parseAffectSessionStatus,
   parseAffectTriggerSnapshot,
@@ -1024,6 +1031,27 @@ export function reserveControlListener(address: { hostname: string; port: number
   });
 }
 
+const LIVE_VIDEO_STATS_MAX_BYTES = 4096;
+const LIVE_VIDEO_MIME_REGEX =
+  /^[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,20}\/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,40}$/u;
+
+const liveVideoOutboundStatsPayloadSchema = z.strictObject({
+  bytesSent: z.number().finite().min(0),
+  framesEncoded: z.number().finite().min(0),
+  framesSent: z.number().finite().min(0),
+  fps: z.number().finite().min(0).nullable(),
+  codec: z.string().min(3).max(64).regex(LIVE_VIDEO_MIME_REGEX).nullable(),
+  currentDirection: z.enum(["sendonly", "sendrecv", "recvonly", "inactive", "stopped"]).nullable(),
+});
+
+const clientLiveVideoStatsMessageSchema = z.strictObject({
+  type: z.literal("client.live_video.stats"),
+  sessionId: z.string().min(1).max(128),
+  connectionEpoch: z.number().int().positive(),
+  activeSource: z.enum(["camera", "screen", "none"]).nullable(),
+  stats: liveVideoOutboundStatsPayloadSchema.nullable(),
+});
+
 export function createControlService(options: ControlServiceOptions = {}) {
   const traceControl = process.env.OVERSEER_ACCEPTANCE_TRACE_CONTROL === "1";
   let traceBudget = 64;
@@ -1122,6 +1150,26 @@ export function createControlService(options: ControlServiceOptions = {}) {
     string,
     { epoch: number; serverClearSeq: number; minClientGen: number; captureSequence: number }
   >();
+  /** RAM-only live video frame metadata and client-reported outbound WebRTC stats per session. */
+  const liveVideoTelemetry = new Map<
+    string,
+    {
+      epoch: number;
+      activeSource: LiveVideoSourceKind;
+      latestFrame?: {
+        timestampMs: number;
+        width: number;
+        height: number;
+        facing: "user" | "environment" | null;
+        pose: ReturnType<typeof summarizeFramePose> | null;
+      };
+      outboundWebRtc?: LiveVideoOutboundWebRtcStats | null;
+    }
+  >();
+  const clearLiveVideoConnection = (sessionId: string, epoch: number) => {
+    const entry = liveVideoTelemetry.get(sessionId);
+    if (entry?.epoch === epoch) liveVideoTelemetry.delete(sessionId);
+  };
   /** Whether this window still owns the session's current connection. */
   const isDesktopConnection = (sessionId: string, clientId: string, epoch: number) => {
     const current = ledger.currentSessionConnection(sessionId);
@@ -2016,6 +2064,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
         if (!isActiveCameraConnection(sessionId, clientId, epoch, authenticated)) return refused();
         if (request.method === "DELETE") {
           camera.stop(sessionId, cameraId);
+          const existingVideo = liveVideoTelemetry.get(sessionId);
+          if (existingVideo?.epoch === epoch) {
+            delete existingVideo.latestFrame;
+            if (existingVideo.activeSource === "camera") existingVideo.activeSource = "none";
+          }
           return new Response(null, { status: 204 });
         }
 
@@ -2070,6 +2123,27 @@ export function createControlService(options: ControlServiceOptions = {}) {
           luma: { ...lumaSize, data: bytes.subarray(0, lumaBytes) },
           ...(pose ? { pose } : {}),
         });
+        if (taken) {
+          const existingVideo = liveVideoTelemetry.get(sessionId);
+          const poseSummary = summarizeFramePose(pose) ?? null;
+          liveVideoTelemetry.set(sessionId, {
+            epoch,
+            activeSource:
+              existingVideo?.epoch === epoch && existingVideo.activeSource === "screen"
+                ? "screen"
+                : "camera",
+            latestFrame: {
+              timestampMs: Date.now(),
+              width: size.width,
+              height: size.height,
+              facing: pose?.facing ?? poseSummary?.facing ?? null,
+              pose: poseSummary,
+            },
+            ...(existingVideo?.epoch === epoch && existingVideo.outboundWebRtc !== undefined
+              ? { outboundWebRtc: existingVideo.outboundWebRtc }
+              : {}),
+          });
+        }
         return taken
           ? new Response(null, { status: 204 })
           : errorResponse("conflict", "This camera was switched off", 409);
@@ -3121,6 +3195,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (!saved.cameraEnabled) {
               options.camera?.closeAll();
               options.cameraAffect?.closeAll();
+              for (const [sessionId, entry] of liveVideoTelemetry) {
+                if (entry.activeSource === "camera") {
+                  liveVideoTelemetry.delete(sessionId);
+                } else if (entry.latestFrame) {
+                  delete entry.latestFrame;
+                }
+              }
             } else if (!saved.affectEnabled) {
               options.cameraAffect?.closeAll();
             }
@@ -3884,14 +3965,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
           if (authenticated.kind === "device")
             ledger.assertSessionAuthorized(body.sessionId, authenticated.deviceId);
           const voiceCallId = androidVoiceCallId(body.voiceCallId, authenticated);
-          return json(
-            await options.endOpenAiCall({
-              ...(voiceCallId ? { voiceCallId } : {}),
-              sessionId: body.sessionId,
-              connectionEpoch: body.connectionEpoch,
-              ...(body.reason === "media-recovery" ? { reason: body.reason } : {}),
-            }),
-          );
+          const result = await options.endOpenAiCall({
+            ...(voiceCallId ? { voiceCallId } : {}),
+            sessionId: body.sessionId,
+            connectionEpoch: body.connectionEpoch,
+            ...(body.reason === "media-recovery" ? { reason: body.reason } : {}),
+          });
+          clearLiveVideoConnection(body.sessionId, body.connectionEpoch);
+          return json(result);
         } catch (error) {
           if (error instanceof SessionAuthorizationError)
             return errorResponse("forbidden", "This session is unavailable", 403);
@@ -3964,6 +4045,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         if (closedData.sessionId && closedData.epoch) {
           options.desktopAccess?.close(closedData.sessionId, closedData.epoch);
           options.camera?.closeConnection(closedData.sessionId, closedData.epoch);
+          clearLiveVideoConnection(closedData.sessionId, closedData.epoch);
           notifyDecisionWaiters();
         }
         phoneActions.disconnect(socket);
@@ -4133,6 +4215,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 if (prior.epoch) {
                   options.desktopAccess?.close(init.sessionId, prior.epoch);
                   options.camera?.closeConnection(init.sessionId, prior.epoch);
+                  clearLiveVideoConnection(init.sessionId, prior.epoch);
                 }
                 phoneActions.disconnect(previous);
                 sendApprovalCards(previous);
@@ -4349,6 +4432,65 @@ export function createControlService(options: ControlServiceOptions = {}) {
             }
             const motion = parseCallMotion(value.motion);
             if (motion) options.onCallMotion?.(data.sessionId, data.epoch, motion);
+            return;
+          }
+          if (value?.type === "client.live_video.stats") {
+            const rawSize = typeof raw === "string" ? Buffer.byteLength(raw) : raw.byteLength;
+            if (rawSize > LIVE_VIDEO_STATS_MAX_BYTES) return;
+            if (
+              !data.sessionId ||
+              !data.epoch ||
+              !(data.principal.kind === "device"
+                ? data.owner === "android"
+                : data.principal.kind === "admin" && data.owner === "desktop")
+            )
+              return;
+            const current = ledger.currentSessionConnection(data.sessionId);
+            if (!current || current.connectionEpoch !== data.epoch || current.owner !== data.owner)
+              return;
+            if (data.principal.kind === "device") {
+              try {
+                ledger.assertSessionAuthorized(data.sessionId, data.principal.deviceId);
+              } catch {
+                return;
+              }
+            }
+            const parsed = clientLiveVideoStatsMessageSchema.safeParse(value);
+            if (
+              !parsed.success ||
+              parsed.data.sessionId !== data.sessionId ||
+              parsed.data.connectionEpoch !== data.epoch
+            )
+              return;
+            const activeSource: LiveVideoSourceKind =
+              parsed.data.activeSource === "camera" || parsed.data.activeSource === "screen"
+                ? parsed.data.activeSource
+                : "none";
+            const reportedAtMs = Date.now();
+            const outboundWebRtc: LiveVideoOutboundWebRtcStats | null = parsed.data.stats
+              ? {
+                  bytesSent: Math.round(parsed.data.stats.bytesSent),
+                  framesEncoded: Math.round(parsed.data.stats.framesEncoded),
+                  framesSent: Math.round(parsed.data.stats.framesSent),
+                  fps:
+                    parsed.data.stats.fps === null
+                      ? null
+                      : Math.round(parsed.data.stats.fps * 10) / 10,
+                  codec: parsed.data.stats.codec,
+                  currentDirection: parsed.data.stats.currentDirection,
+                  reportedAtMs,
+                  reportedAt: new Date(reportedAtMs).toISOString(),
+                }
+              : null;
+            const existingVideo = liveVideoTelemetry.get(data.sessionId);
+            liveVideoTelemetry.set(data.sessionId, {
+              epoch: data.epoch,
+              activeSource,
+              ...(existingVideo?.epoch === data.epoch && existingVideo.latestFrame
+                ? { latestFrame: existingVideo.latestFrame }
+                : {}),
+              outboundWebRtc,
+            });
             return;
           }
           if (
@@ -6177,10 +6319,40 @@ export function createControlService(options: ControlServiceOptions = {}) {
       }
       return false;
     },
+    inspectLiveVideo(sessionId: string): LiveVideoInspectionSnapshot {
+      const cameraActive = options.camera?.isOn(sessionId) ?? false;
+      const entry = liveVideoTelemetry.get(sessionId);
+      const currentConnection = ledger.currentSessionConnection(sessionId);
+      const validEntry =
+        entry && (!currentConnection || entry.epoch === currentConnection.connectionEpoch)
+          ? entry
+          : undefined;
+      const activeSource: LiveVideoSourceKind =
+        validEntry?.activeSource === "screen"
+          ? "screen"
+          : validEntry?.activeSource === "camera" || cameraActive
+            ? "camera"
+            : "none";
+      const latestFrame =
+        cameraActive && validEntry?.latestFrame
+          ? {
+              ...validEntry.latestFrame,
+              ageMs: Math.max(0, Date.now() - validEntry.latestFrame.timestampMs),
+            }
+          : null;
+      return {
+        sessionId,
+        activeSource,
+        cameraActive,
+        latestFrame,
+        outboundWebRtc: validEntry?.outboundWebRtc ?? null,
+      };
+    },
     phoneLineControl,
     async close() {
       if (closed) return;
       closed = true;
+      liveVideoTelemetry.clear();
       if (ownsPhoneLineControl) phoneLineControl.close();
       stopSessionPlanBroadcast();
       options.desktopAccess?.close();
