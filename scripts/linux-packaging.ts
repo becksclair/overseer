@@ -328,22 +328,31 @@ export async function buildLinuxDebPackage({
   const tempDir = await mkdtemp(join(tmpdir(), "overseer-deb-"));
   const rootfs = join(tempDir, "rootfs");
   try {
-    const optDir = join(rootfs, "opt");
-    await mkdir(optDir, { recursive: true });
-    const stagedAppDir = join(optDir, "overseer");
+    for (const dir of [
+      "opt",
+      "usr",
+      "usr/bin",
+      "usr/share",
+      "usr/share/icons",
+      "usr/share/icons/hicolor",
+      "usr/share/icons/hicolor/512x512",
+      "usr/share/icons/hicolor/512x512/apps",
+      "usr/share/applications",
+    ]) {
+      const full = join(rootfs, dir);
+      await mkdir(full, { recursive: true, mode: 0o755 });
+      await chmod(full, 0o755);
+    }
+    const stagedAppDir = join(rootfs, "opt/overseer");
     await cp(resolvedAppDir, stagedAppDir, { recursive: true, verbatimSymlinks: true });
 
-    const binDir = join(rootfs, "usr/bin");
-    await mkdir(binDir, { recursive: true });
-    await symlink("/opt/overseer/overseer", join(binDir, "overseer"));
+    await symlink("/opt/overseer/overseer", join(rootfs, "usr/bin/overseer"));
 
-    const iconDir = join(rootfs, "usr/share/icons/hicolor/512x512/apps");
-    await mkdir(iconDir, { recursive: true });
-    await copyFile(join(resolvedAppDir, "overseer.png"), join(iconDir, `${APP_ID}.png`));
+    const iconPath = join(rootfs, "usr/share/icons/hicolor/512x512/apps", `${APP_ID}.png`);
+    await copyFile(join(resolvedAppDir, "overseer.png"), iconPath);
+    await chmod(iconPath, 0o644);
 
-    const applicationsDir = join(rootfs, "usr/share/applications");
-    await mkdir(applicationsDir, { recursive: true });
-    const desktopEntry = join(applicationsDir, `${APP_ID}.desktop`);
+    const desktopEntry = join(rootfs, "usr/share/applications", `${APP_ID}.desktop`);
     await writeFile(desktopEntry, renderDesktopEntry(), { mode: 0o644 });
     await chmod(desktopEntry, 0o644);
 
