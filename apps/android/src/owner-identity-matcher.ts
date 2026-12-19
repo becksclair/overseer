@@ -39,7 +39,7 @@ const DEFAULT_MIN_HINT_INTERVAL_MS = 2_000;
 const DEFAULT_PROFILE_FRESHNESS_MS = 30_000;
 const MAX_WIRE_FACE_COUNT = 32;
 
-type ClosableFaceEmbedder = FaceEmbedder & { close?(): Promise<void> | void };
+type ClosableFaceEmbedder = FaceEmbedder & { ready?(): Promise<void> };
 
 /**
  * Resolves the Capacitor-local ONNX Runtime WASM binary (`./ort-wasm/ort-wasm-simd-threaded.wasm`)
@@ -70,6 +70,7 @@ export interface MobileOwnerIdentityModelAssets {
 
 export interface MobileOwnerIdentityMatcherPorts {
   loadOwnerProfile(): Promise<OwnerEmbedding | null> | OwnerEmbedding | null;
+  currentRevision?: () => string | null;
   loadEmbedderModel?: () =>
     | Promise<MobileOwnerIdentityModelAssets | null>
     | MobileOwnerIdentityModelAssets
@@ -304,10 +305,17 @@ export function createMobileOwnerIdentityMatcher(
               wasmPaths: resolvedAssets.wasmPaths ?? defaultMobileOnnxWasmPaths(),
               moduleLoader: ports.onnxModuleLoader ?? (() => import("onnxruntime-web/wasm")),
             });
-            if (disposed || token !== generation) {
-              await closeEmbedder(created);
-              return undefined;
-            }
+          }
+          // ONNX session creation is lazy. Finish it before checking permission to infer.
+          try {
+            await created.ready?.();
+          } catch (error) {
+            await closeEmbedder(created);
+            throw error;
+          }
+          if (disposed || token !== generation) {
+            await closeEmbedder(created);
+            return undefined;
           }
           if (embedder) {
             await closeEmbedder(created);
@@ -398,10 +406,21 @@ export function createMobileOwnerIdentityMatcher(
           if (disposed || token !== generation) return null;
 
           if (profile) {
+            const revision = ports.currentRevision?.();
+            const grantStillValid = async () => {
+              const current = await ensureOwnerProfile(token);
+              return (
+                sameOwnerProfile(profile, current) &&
+                revision !== null &&
+                revision === ports.currentRevision?.()
+              );
+            };
             const activeEmbedder = await ensureEmbedder(profile, token);
+            // Loading the model can outlast the sync's grant, even without an opt-out event.
+            const canInfer = activeEmbedder && (await grantStillValid());
             if (disposed || token !== generation) return null;
 
-            if (activeEmbedder) {
+            if (canInfer) {
               const needsDecode =
                 state.lastVerifyAtMs === undefined ||
                 atMs < state.lastVerifyAtMs ||
@@ -410,22 +429,37 @@ export function createMobileOwnerIdentityMatcher(
                 ? alignedEncodedCrops.map((encoded) => decodeBase64CropRgb112(encoded))
                 : undefined;
 
+              let expired = false;
               const match = await matchAlignedFaceCropsToOwner({
                 atMs,
                 faceCount,
                 boxes: alignedBoxes,
                 ...(decodedCrops ? { cropsRgb112: decodedCrops } : {}),
                 embedding: profile,
-                embedder: activeEmbedder,
+                embedder: {
+                  ...activeEmbedder,
+                  async embed(tensor) {
+                    // The previous crop may have spent the remaining grant in inference.
+                    if (expired || !(await grantStillValid()) || disposed || token !== generation) {
+                      expired = true;
+                      throw new Error("Owner profile expired");
+                    }
+                    return activeEmbedder.embed(tensor);
+                  },
+                },
                 threshold,
                 margin,
                 reverifyIntervalMs,
                 trackingIouThreshold,
                 state,
               });
+              const canPublish =
+                !expired && match.status === "matched" && (await grantStillValid());
+              if (!canPublish && (expired || match.status === "matched"))
+                resetAlignedOwnerMatchState(state);
               if (disposed || token !== generation) return null;
 
-              if (match.status === "matched" && match.ownerFaceIndex !== undefined) {
+              if (canPublish && match.ownerFaceIndex !== undefined) {
                 const mappedIndex =
                   alignedOriginalIndices[match.ownerFaceIndex] ?? match.ownerFaceIndex;
                 if (mappedIndex >= 0 && mappedIndex < faceCount) {

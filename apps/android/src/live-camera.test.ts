@@ -711,6 +711,88 @@ test("missed opt-out pushes cannot extend biometric consent across a timeout or 
   expect(await sync.loadOwnerProfile()).toEqual(profile);
 });
 
+for (const stage of ["model", "inference", "last-crop"]) {
+  for (const refresh of ["opt-out", "offline", "revision", "unchanged"]) {
+    test(`expired grant during ${stage} rechecks owner before use: ${refresh}`, async () => {
+      let now = 0;
+      let requests = 0;
+      let embeddings = 0;
+      const blocked = Promise.withResolvers<void>();
+      const resume = Promise.withResolvers<void>();
+      const wait = async () => {
+        blocked.resolve();
+        await resume.promise;
+      };
+      const profile = makeOwnerProfile(0);
+      const sync = createMobileOwnerIdentitySync({
+        now: () => now,
+        native: {
+          async getCameraOwnerProfile() {
+            requests++;
+            if (requests > 1 && refresh === "offline") throw new Error("timeout");
+            if (requests > 1 && refresh === "opt-out") {
+              return { status: 200, enrolled: false, profile: null, revision: null };
+            }
+            return {
+              status: 200,
+              enrolled: true,
+              profile,
+              revision: requests > 1 && refresh === "revision" ? "new" : "original",
+            };
+          },
+        },
+      });
+      const sent: unknown[] = [];
+      const matcher = createMobileOwnerIdentityMatcher({
+        now: () => now,
+        profileFreshnessMs: 0,
+        loadOwnerProfile: sync.loadOwnerProfile,
+        currentRevision: sync.currentRevision,
+        createEmbedder: async () => {
+          return {
+            async ready() {
+              if (stage === "model") await wait();
+            },
+            model: profile.model,
+            normalize: "raw",
+            async embed() {
+              embeddings++;
+              if (
+                (embeddings === 1 && stage === "inference") ||
+                (embeddings === 2 && stage === "last-crop")
+              )
+                await wait();
+              return makeOwnerProfile(embeddings === 1 ? 0 : 5).vector;
+            },
+          };
+        },
+        sendIdentityHint: async ({ hint }) => {
+          sent.push(hint);
+          return { accepted: true };
+        },
+      });
+      const crop = Buffer.alloc(FACE_CROP_RGB_BYTES, 10).toString("base64");
+      const pending = matcher.handleEvent({
+        cameraId: "camera",
+        faceCount: 2,
+        atMs: 1,
+        cropsRgb112: [crop, crop],
+      });
+      await blocked.promise;
+      now += 30_001;
+      resume.resolve();
+      await pending;
+      expect(requests).toBe(2);
+      if (refresh !== "unchanged")
+        expect(embeddings).toBe(stage === "model" ? 0 : stage === "inference" ? 1 : 2);
+      expect(sent).toEqual([
+        { faceCount: 2, atMs: 1, ...(refresh === "unchanged" ? { ownerFaceIndex: 0 } : {}) },
+      ]);
+      await matcher.dispose();
+    });
+  }
+}
+
 test("mobile owner identity matcher + sync stays idle on 0-1 faces and matches 2+ faces with stripped crops", async () => {
   let profileCalls = 0;
   let modelCalls = 0;
