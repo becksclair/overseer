@@ -85,7 +85,7 @@ export const phoneInboxItemSchema = z
     lockScreenSummary: lockScreenSafeString(160),
     agreements: z.array(boundedSafeString(300)).max(16).optional(),
     openItems: z.array(boundedSafeString(300)).max(16).optional(),
-    scrubbedTranscript: z.array(phoneLineTranscriptEntrySchema).max(200).optional(),
+    scrubbedTranscript: z.array(phoneLineTranscriptEntrySchema).optional(),
     linkedCalendarEventId: boundedSafeString(200).optional(),
     linkedNowFollowupId: boundedSafeString(128).optional(),
     decisionCardId: boundedSafeString(128).optional(),
@@ -205,4 +205,57 @@ export const phoneInboxSnapshotSchema = z
   .strict();
 
 export const PhoneInboxSnapshotSchema = phoneInboxSnapshotSchema;
+
+const inboxRequest = { type: z.literal("phone_inbox.request"), requestId: boundedSafeString(128) };
+export const phoneInboxWsRequestSchema = z.discriminatedUnion("action", [
+  z.strictObject({ ...inboxRequest, action: z.literal("get") }),
+  z.strictObject({
+    ...inboxRequest,
+    action: z.literal("unlock"),
+    nonce: z.string().regex(/^[a-f0-9]{64}$/),
+  }),
+  z.strictObject({
+    ...inboxRequest,
+    action: z.literal("reply"),
+    reply: phoneDecisionReplyRequestSchema.refine((value) => Boolean(value.singleUseNonce)),
+  }),
+  z.strictObject({
+    ...inboxRequest,
+    action: z.enum(["review", "remove"]),
+    itemId: phoneInboxItemSchema.shape.itemId,
+  }),
+]);
+export type PhoneInboxWsRequest = z.infer<typeof phoneInboxWsRequestSchema>;
+
+const inboxResponse = {
+  type: z.literal("phone_inbox.response"),
+  requestId: inboxRequest.requestId,
+};
+export const phoneInboxWsResponseSchema = z.union([
+  z.strictObject({ ...inboxResponse, ok: z.literal(false), reason: boundedSafeString(160) }),
+  z.strictObject({
+    ...inboxResponse,
+    ok: z.literal(true),
+    action: z.literal("get"),
+    snapshot: phoneInboxSnapshotSchema,
+    unlock: z
+      .strictObject({
+        nonce: z.string().regex(/^[a-f0-9]{64}$/),
+        expiresAt: z.iso.datetime({ offset: true }),
+      })
+      .optional(),
+  }),
+  z.strictObject({
+    ...inboxResponse,
+    ok: z.literal(true),
+    action: z.literal("reply"),
+    result: phoneDecisionReplyResponseSchema,
+  }),
+  z.strictObject({
+    ...inboxResponse,
+    ok: z.literal(true),
+    action: z.enum(["review", "remove", "unlock"]),
+  }),
+]);
+export type PhoneInboxWsResponse = z.infer<typeof phoneInboxWsResponseSchema>;
 export type PhoneInboxSnapshot = z.infer<typeof phoneInboxSnapshotSchema>;

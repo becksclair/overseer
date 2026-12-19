@@ -43,7 +43,58 @@ if (process.argv.includes("--glass")) {
   for (let i = 0; i < 24; i++) ledger.startSessionConnection(`history-${i}`, "openai", "desktop");
 }
 ledger.startSessionConnection(marker, "openai", "desktop");
+if (process.argv.includes("--phone-inbox")) {
+  const createdAt = new Date().toISOString();
+  const errandId = "qa-repair-errand";
+  ledger.phoneErrands.createErrand({
+    errandId,
+    originatingSessionId: marker,
+    venueName: "Repair shop",
+    normalizedPhone: "+34900111222",
+    goal: "Check pickup",
+    state: "awaiting_owner_input",
+    createdAt,
+  });
+  const card = ledger.phoneErrands.createDecisionCard({
+    errandId,
+    sessionId: marker,
+    title: "Repair shop",
+    question: "Is pickup at 18:30 okay?",
+    lockScreenPrompt: "Decision needed",
+    urgency: "high",
+    options: [
+      { id: "yes", label: "Yes, proceed", kind: "yes" },
+      { id: "no", label: "No, cancel", kind: "no" },
+      { id: "other", label: "Other instructions", kind: "other" },
+    ],
+    allowFreeText: true,
+  });
+  ledger.phoneErrands.upsertInboxItem({
+    itemId: "qa-repair",
+    kind: "call_summary",
+    priority: "normal",
+    state: "unread",
+    title: "Workshop update",
+    summary: "The shop quoted 52 euros.",
+    lockScreenSummary: "Update",
+    errandId,
+    decisionCardId: card.cardId,
+    linkedNowFollowupId: errandId,
+    linkedCalendarEventId: "fixture-calendar-event",
+    actions: [
+      { id: "correct", kind: "correct", label: "Correct live instructions" },
+      { id: "callback", kind: "callback", label: "Call back for status" },
+      { id: "cancel", kind: "cancel", label: "Cancel errand" },
+    ],
+    deepLink: "overseer://phone-inbox/qa-repair",
+    createdAt,
+    updatedAt: createdAt,
+    expiresAt: new Date(Date.now() + 3600000).toISOString(),
+    dedupeKey: "qa-repair",
+  });
+}
 const service = createControlService({
+  answerPhoneDecision: async (reply) => ledger.phoneErrands.answerDecisionCard(reply),
   hostname: "127.0.0.1",
   port: 0,
   ledger,

@@ -88,6 +88,7 @@ export interface PhoneAuthThrottleStore {
   upsert(record: PhoneAuthThrottleRecord): void;
   delete(scopeKey: string): void;
   listScopes?(): readonly string[];
+  withAlertTransaction?(deliver: () => boolean): boolean;
 }
 
 export class InMemoryPhoneAuthThrottleStore implements PhoneAuthThrottleStore {
@@ -174,6 +175,10 @@ export class SqlitePhoneAuthThrottleStore implements PhoneAuthThrottleStore {
     if (options?.ensureSchema !== false) {
       this.ensureSchema();
     }
+  }
+
+  withAlertTransaction(deliver: () => boolean): boolean {
+    return this.#db.transaction(deliver).immediate();
   }
 
   ensureSchema(): void {
@@ -286,8 +291,8 @@ export type PhoneAuthThrottleConfig = {
   alertCooldownMs?: number;
   /** Injectable wall-clock ms provider for deterministic tests (defaults to `Date.now`). */
   now?: () => number;
-  /** Discreet owner alert sink (private inbox/push). Never receives spoken text or passphrases. */
-  onSecurityAlert?: (alert: PhoneAuthSecurityAlert) => void;
+  /** Synchronously persist to the private inbox; only true acknowledges delivery. */
+  onSecurityAlert?: (alert: PhoneAuthSecurityAlert) => boolean;
 };
 
 export type PhoneAuthThrottleStatus = Readonly<{
@@ -350,7 +355,7 @@ export class PhoneAuthThrottle {
   readonly #alertThresholdAttempts: number;
   readonly #alertCooldownMs: number;
   readonly #now: () => number;
-  readonly #onSecurityAlert: ((alert: PhoneAuthSecurityAlert) => void) | undefined;
+  readonly #onSecurityAlert: PhoneAuthThrottleConfig["onSecurityAlert"];
   #attemptSerial: Promise<unknown> = Promise.resolve();
 
   constructor(config: PhoneAuthThrottleConfig = {}) {
@@ -680,29 +685,8 @@ export class PhoneAuthThrottle {
     cooldownMs: number;
   }): boolean {
     const { kind, record, callId, callerId, nowMs, cooldownMs } = params;
-    if (
-      record.lastAlertAt !== null &&
-      this.#alertCooldownMs > 0 &&
-      nowMs - record.lastAlertAt < this.#alertCooldownMs
-    ) {
-      return false;
-    }
-
-    // Persist updated lastAlertAt on the stored record (keeping stored failedAttempts intact).
-    const stored = this.#store.get(record.scopeKey);
-    if (stored) {
-      this.#store.upsert({
-        ...stored,
-        lastAlertAt: nowMs,
-        updatedAt: nowMs,
-      });
-    } else {
-      this.#store.upsert({
-        ...record,
-        lastAlertAt: nowMs,
-        updatedAt: nowMs,
-      });
-    }
+    const sink = this.#onSecurityAlert;
+    if (!sink) return false;
 
     const maskedCallerId = maskCallerIdForAlert(callerId);
     const callerLabel = maskedCallerId ?? "enrolled number";
@@ -727,21 +711,23 @@ export class PhoneAuthThrottle {
       summary,
     };
 
-    note("phone.trust.security_alert", {
-      kind: alert.kind,
-      scopeKey: alert.scopeKey,
-      callId: alert.callId,
-      maskedCallerId: alert.maskedCallerId,
-      failedAttemptsInWindow: alert.failedAttemptsInWindow,
-      totalLockouts: alert.totalLockouts,
-    });
-
+    const deliver = () => {
+      const stored = this.#store.get(record.scopeKey) ?? record;
+      if (stored.lastAlertAt !== null && nowMs - stored.lastAlertAt < this.#alertCooldownMs)
+        return false;
+      if (sink(alert) !== true) throw new Error("Security alert was not persisted");
+      this.#store.upsert({ ...stored, lastAlertAt: nowMs, updatedAt: nowMs });
+      return true;
+    };
     try {
-      this.#onSecurityAlert?.(alert);
+      const delivered = this.#store.withAlertTransaction?.(deliver) ?? deliver();
+      if (delivered)
+        note("phone.trust.security_alert", { kind, totalLockouts: record.totalLockouts });
+      return delivered;
     } catch {
-      // Alert sink failures must never weaken throttling or leak secrets.
+      note("phone.trust.security_alert_failed", { kind });
+      return false;
     }
-    return true;
   }
 }
 

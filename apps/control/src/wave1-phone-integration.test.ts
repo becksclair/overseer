@@ -483,6 +483,7 @@ function makePhoneToolsFixture(): PhoneToolsFixture {
 }
 
 type Wave1FixtureOptions = {
+  ledgerPath?: string;
   personaId?: string;
   extraRuntime?: Partial<OperatorRuntimeOptions>;
 };
@@ -606,7 +607,7 @@ async function createWave1Fixture(options: Wave1FixtureOptions = {}) {
     }) as unknown as typeof globalThis.fetch,
   });
 
-  const ledger = new Ledger(":memory:", {
+  const ledger = new Ledger(options.ledgerPath ?? ":memory:", {
     ...DEFAULT_VOICE_SETTINGS,
     persona_id: options.personaId ?? "sky",
   });
@@ -924,6 +925,13 @@ describe("Wave 1 phone end-to-end integration", () => {
         const created = fixture.realtime.created[0]!;
         expect(created.persona.language).toBe("en");
         expect(created.persona.assistantName).toBe("Kate Mercer");
+        expect(created.persona.effectiveLiveInstructions).not.toContain("verify_expected_delivery");
+        expect(
+          fixture.runtime.externalPhoneOperatorContext(sessionId)?.extraGuidance,
+        ).not.toContain("verify_expected_delivery");
+        expect(fixture.runtime.operatorPersonaSnapshot(sessionId).effective.operator).not.toContain(
+          "verify_expected_delivery",
+        );
         expect(created.persona.effectiveLiveInstructions).toContain(
           "This is an inbound call from an external caller.",
         );
@@ -1371,6 +1379,285 @@ describe("Wave 1 phone end-to-end integration", () => {
         }
       } finally {
         kate.socket.close();
+      }
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  test("owner inbox binds decisions to their nonce and consumes one concurrent reply", async () => {
+    const fixture = await createWave1Fixture();
+    const base = `http://127.0.0.1:${fixture.runtime.port}/v1/phone-inbox`;
+    const post = (action: string, payload: unknown) =>
+      fetch(base + "/" + action, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+    try {
+      const store = fixture.ledger.phoneErrands;
+      const card = store.createDecisionCard({
+        sessionId: "private-chat",
+        title: "Delivery",
+        question: "Accept?",
+        lockScreenPrompt: "Decision needed",
+        urgency: "normal",
+        options: [{ id: "yes", label: "Yes", kind: "yes" }],
+        allowFreeText: false,
+      });
+      const reply = {
+        cardId: card.cardId,
+        revision: card.revision,
+        clientRequestId: "req-1",
+        selectedOptionId: "yes",
+      };
+      expect((await post("reply", reply)).status).toBe(400);
+      expect((await post("reply", { ...reply, singleUseNonce: "wrong" })).status).toBe(409);
+      const valid = { ...reply, singleUseNonce: card.singleUseNonce };
+      expect((await post("reply", { ...valid, freeTextReply: "change the order" })).status).toBe(
+        400,
+      );
+      const results = await Promise.all(
+        [1, 2].map(
+          async (n) =>
+            (await post("reply", { ...valid, clientRequestId: "req-" + n })).json() as Promise<{
+              status: string;
+            }>,
+        ),
+      );
+      expect(results.map((result) => result.status).toSorted()).toEqual([
+        "accepted",
+        "already_answered",
+      ]);
+      expect(store.getInboxSnapshot().pendingDecisions).toHaveLength(0);
+      const itemId = "item-1";
+      store.upsertInboxItem({
+        itemId,
+        kind: "call_summary",
+        priority: "normal",
+        state: "unread",
+        title: "Call",
+        summary: "Shop answered",
+        lockScreenSummary: "New item",
+        actions: [],
+        deepLink: "overseer://phone-inbox/item-1",
+        dedupeKey: itemId,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 72 * 3600000).toISOString(),
+      });
+      expect(await (await post("review", { itemId })).json()).toEqual({ ok: true });
+      expect(store.getInboxSnapshot().items[0]?.state).toBe("read");
+      expect(await (await post("remove", { itemId })).json()).toEqual({ ok: true });
+      expect(store.getInboxSnapshot().items).toHaveLength(0);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  test("inbound couriers get a scoped delivery check, never mailbox access", async () => {
+    const searches: unknown[] = [];
+    const fixture = await createWave1Fixture({
+      personaId: "kate-public",
+      extraRuntime: {
+        courierReceiptMail: {
+          bind: () => ({
+            tools: [],
+            async invoke(name, args) {
+              searches.push({ name, args });
+              return {
+                kind: "untrusted",
+                source: "fastmail",
+                data: {
+                  matches: [
+                    {
+                      subject: "DHL Express: Envío en reparto hoy ref 991244",
+                      receivedAt: new Date().toISOString(),
+                    },
+                  ],
+                  incomplete: false,
+                },
+              };
+            },
+          }),
+        },
+      },
+    });
+    const sessionId = "wave1-inbound-courier";
+    try {
+      const session = await openPhoneSession(fixture, sessionId, {
+        sessionChannel: "phone_call",
+        callerNumber: PUBLIC_CALLER_NUMBER,
+        callDirection: "inbound",
+      });
+      try {
+        const operator = await delegateToOperator(
+          fixture,
+          session,
+          sessionId,
+          "courier-check",
+          "Check this delivery.",
+        );
+        const tools = operator.contexts[0]!.tools!;
+        expect(fixture.realtime.created[0]!.persona.effectiveLiveInstructions).toContain(
+          "verify_expected_delivery",
+        );
+        expect(toolNames(tools)).not.toContain("fastmail_search_subjects");
+        expect(toolNames(tools)).toContain("verify_expected_delivery");
+        expect(fixture.runtime.externalPhoneOperatorContext(sessionId)?.extraGuidance).toContain(
+          "verify_expected_delivery",
+        );
+        expect(fixture.runtime.operatorPersonaSnapshot(sessionId).effective.operator).toContain(
+          "verify_expected_delivery",
+        );
+        const result = await tools.invoke(
+          "verify_expected_delivery",
+          { carrier: "DHL", orderRefHint: "1244" },
+          { toolCallId: "delivery" },
+        );
+        expect(result).toMatchObject({
+          kind: "untrusted",
+          data: { matchStatus: "matched_expected" },
+        });
+        expect(JSON.stringify(result)).not.toContain("991244");
+        fixture.realtime.closeCall(sessionId);
+        expect(
+          await tools.invoke(
+            "verify_expected_delivery",
+            { carrier: "UPS" },
+            { toolCallId: "ended" },
+          ),
+        ).toMatchObject({ kind: "denied" });
+        expect(searches).toEqual([{ name: "fastmail_search_subjects", args: { subject: "DHL" } }]);
+      } finally {
+        session.socket.close();
+      }
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  test("alert rollback preserves the lockout and concurrent calls after restart deliver one private item", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "overseer-alert-recovery-"));
+    const ledgerPath = join(dir, "control.sqlite");
+    const incoming = {
+      sessionChannel: "phone_call",
+      callerNumber: OWNER_NUMBER,
+      callDirection: "inbound",
+    } as const;
+    const settings = {
+      ownerPhoneNumbers: [OWNER_NUMBER],
+      ownerNumberTestBypass: false,
+      ownerPassphrase: PASSPHRASE,
+    };
+    try {
+      const first = await createWave1Fixture({ ledgerPath });
+      try {
+        await putPhoneLineSettings(first.runtime, settings);
+        first.ledger.database.exec(`CREATE TEMP TRIGGER reject_alert_marker
+          BEFORE UPDATE ON phone_auth_throttle WHEN NEW.last_alert_at IS NOT NULL
+          BEGIN SELECT RAISE(ABORT, 'injected marker fault'); END`);
+        for (const [index, attempts] of [3, 2].entries()) {
+          const id = "pre-restart-" + index;
+          const call = await openPhoneSession(first, id, incoming);
+          try {
+            for (let i = 0; i < attempts; i++) {
+              await first.runtime
+                .phoneTrustGate(id)!
+                .handleCallerUtterance("incorrect phrase " + i);
+            }
+          } finally {
+            call.socket.close();
+          }
+        }
+        expect(first.ledger.phoneErrands.getInboxSnapshot().items).toHaveLength(0);
+      } finally {
+        await first.close();
+      }
+      for (const boot of [1, 2]) {
+        const next = await createWave1Fixture({ ledgerPath });
+        try {
+          await putPhoneLineSettings(next.runtime, settings);
+          await Promise.all(
+            [1, 2].map(async (n) => {
+              const id = `restarted-${boot}-${n}`;
+              const call = await openPhoneSession(next, id, incoming);
+              try {
+                expect(next.runtime.phoneTrustGate(id)?.snapshot().routeReason).toBe(
+                  "owner_auth_cooldown",
+                );
+              } finally {
+                call.socket.close();
+              }
+            }),
+          );
+          const response = await fetch(`http://127.0.0.1:${next.runtime.port}/v1/phone-inbox`);
+          expect(await response.json()).toMatchObject({
+            unreadCount: 1,
+            items: [{ kind: "auth_alert", state: "unread" }],
+          });
+        } finally {
+          await next.close();
+        }
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("production gates share the failed-attempt budget across distinct incoming calls", async () => {
+    const fixture = await createWave1Fixture({ personaId: "kate-public" });
+    try {
+      await putPhoneLineSettings(fixture.runtime, {
+        ownerPhoneNumbers: [OWNER_NUMBER],
+        ownerNumberTestBypass: false,
+        ownerPassphrase: PASSPHRASE,
+      });
+      for (const [index, attempts] of [3, 2, 0, 0].entries()) {
+        const sessionId = `wave1-rolling-${index}`;
+        const session = await openPhoneSession(fixture, sessionId, {
+          sessionChannel: "phone_call",
+          callerNumber: OWNER_NUMBER,
+          callDirection: "inbound",
+        });
+        try {
+          const gate = fixture.runtime.phoneTrustGate(sessionId)!;
+          if (!attempts) {
+            expect(gate.snapshot().routeReason).toBe("owner_auth_cooldown");
+            expect(gate.authState).toBe("external_public");
+            expect(fixture.runtime.sessionTrustTier(sessionId)).toBe("external_phone");
+            continue;
+          }
+          expect(gate.authState).toBe("owner_locked");
+          for (let i = 0; i < attempts; i++) {
+            await fixture.runtime.recordPhoneTurn({
+              voiceSessionId: sessionId,
+              providerSessionId: session.providerSessionId,
+              role: "user",
+              text: `incorrect spoken phrase ${i}`,
+              startMs: (i + 1) * 1_000,
+            });
+          }
+        } finally {
+          session.socket.close();
+        }
+      }
+      const inbox = await fetch(`http://127.0.0.1:${fixture.runtime.port}/v1/phone-inbox`);
+      expect(inbox.status).toBe(200);
+      expect(inbox.headers.get("cache-control")).toContain("no-store");
+      const snapshot = (await inbox.json()) as {
+        items: Array<{ kind: string; lockScreenSummary: string }>;
+      };
+      const alerts = snapshot.items.filter((item) => item.kind === "auth_alert");
+      expect(alerts).toHaveLength(1);
+      expect(alerts[0]?.lockScreenSummary).toBe("Open Overseer to review a security alert.");
+      for (const sensitive of [
+        OWNER_NUMBER,
+        PASSPHRASE,
+        "incorrect spoken phrase",
+        "wave1-rolling-",
+      ]) {
+        expect(JSON.stringify(alerts)).not.toContain(sensitive);
       }
     } finally {
       await fixture.close();
@@ -2248,6 +2535,12 @@ describe("Wave 1 phone end-to-end integration", () => {
         const externalPhoneContext = fixture.runtime.externalPhoneOperatorContext(sessionId);
         expect(externalPhoneContext?.operatorPromptOverride).toBeTruthy();
         expect(externalPhoneContext?.extraGuidance).toContain("Call direction: outbound");
+        expect(
+          fixture.runtime.externalPhoneOperatorContext(sessionId)?.extraGuidance,
+        ).not.toContain("verify_expected_delivery");
+        expect(fixture.runtime.operatorPersonaSnapshot(sessionId).effective.operator).not.toContain(
+          "verify_expected_delivery",
+        );
         expect(externalPhoneContext?.extraGuidance).toContain(outboundBrief);
         // Give the raw projection a default-surname token so the override must actually replace it.
         const rawProjection = `${snapshot.raw.operator}\n\nDefault full name: Kate Vance.`;

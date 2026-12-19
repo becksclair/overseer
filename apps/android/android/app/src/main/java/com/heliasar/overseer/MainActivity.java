@@ -25,6 +25,7 @@ import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
 import androidx.lifecycle.Lifecycle;
 import com.getcapacitor.BridgeActivity;
+import com.getcapacitor.JSObject;
 import com.getcapacitor.WebViewListener;
 
 public class MainActivity extends BridgeActivity {
@@ -38,6 +39,7 @@ public class MainActivity extends BridgeActivity {
     private final AssistantLaunchState assistantLaunch = new AssistantLaunchState();
     private String assistantTicket;
     private long acceptedScreenLaunchId;
+    private Intent pendingPhoneInboxAction;
     private final ActivityResultLauncher<Intent> screenAccess = registerForActivityResult(
         new ActivityResultContracts.StartActivityForResult(), result -> AssistantScreenPlugin.changed());
     private final ActivityResultLauncher<Intent> updateInstaller = registerForActivityResult(
@@ -122,12 +124,24 @@ public class MainActivity extends BridgeActivity {
     protected void onNewIntent(Intent intent) {
         String action = intent == null ? null : intent.getAction();
         boolean handoff = OverseerVoiceInteractionSession.HANDOFF.equals(action);
+        boolean phoneInboxAction = PhoneInboxNotifications.ACTION_PHONE_INBOX.equals(action);
         boolean fromHistory = intent != null
             && (intent.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0;
         long now = SystemClock.elapsedRealtime();
         if (assistantTicket != null) AssistantScreenPlugin.clearCapture(assistantTicket);
         assistantTicket = null;
         acceptedScreenLaunchId = 0;
+        if (phoneInboxAction) {
+            // Never let the bridge, assistant launch state, or history retain an inbox token.
+            Intent launcher = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+            super.onNewIntent(launcher);
+            setIntent(launcher);
+            if (!fromHistory && !creatingFromSavedState) {
+                pendingPhoneInboxAction = intent;
+                SecureCredentialPlugin.phoneInboxActionPending();
+            }
+            return;
+        }
         if (handoff && !fromHistory && !creatingFromSavedState) {
             String candidate = intent.getStringExtra(OverseerVoiceInteractionSession.TICKET);
             if (AssistantScreenPlugin.state.claimLaunch(candidate, now)) {
@@ -213,6 +227,21 @@ public class MainActivity extends BridgeActivity {
 
     String screenCaptureForLaunch(long outcomeId) {
         return outcomeId > 0 && outcomeId == acceptedScreenLaunchId ? assistantTicket : null;
+    }
+
+    JSObject consumePhoneInboxAction() {
+        Intent intent = pendingPhoneInboxAction;
+        if (intent == null) return null;
+        if (!phoneActions.resumed
+                || !getLifecycle().getCurrentState().isAtLeast(Lifecycle.State.RESUMED)
+                || isFinishing()
+                || isDestroyed()) return null;
+        pendingPhoneInboxAction = null;
+        return PhoneInboxNotifications.consume(this, intent);
+    }
+
+    void clearPendingPhoneInboxAction() {
+        pendingPhoneInboxAction = null;
     }
 
     void firstScreenReady() {
@@ -362,6 +391,7 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onDestroy() {
         LiveCameraPlugin.stopFromSystem("destroyed");
+        pendingPhoneInboxAction = null;
         if (assistantTicket != null) AssistantScreenPlugin.clearCapture(assistantTicket);
         cancelSystemSplashExit();
         if (launchFadeCover != null) {

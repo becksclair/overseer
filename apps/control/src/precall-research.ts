@@ -428,6 +428,8 @@ export type PreCallResearchResult = Readonly<{
   conflicts: readonly ResearchConflict[];
   staleWarnings: readonly StaleFactWarning[];
   obsidianBusinessPath?: string;
+  partialBusinessMatch?: boolean;
+  businessLookupBlocked?: "ambiguous" | "deadline";
   loadedPreferencePaths: readonly string[];
   sourcesConsulted: readonly string[];
   sourcesSkipped: readonly string[];
@@ -580,19 +582,18 @@ async function resolveMatchingObsidianContextFromHindsightPointers(
     });
     if (!ctx) continue;
 
-    if (options.explicitPhone) {
-      const ctxPhone = ctx.phoneNumber?.value
-        ? normalizeE164PhoneNumber(ctx.phoneNumber.value)
-        : undefined;
-      const phoneMatches = ctxPhone === options.explicitPhone;
-      const nameMatches =
-        hasVenueTokens &&
-        hitMatchesVenueTokens([ctx.businessName, ...ctx.aliases].join(" "), options.venueAnchor);
-      if (!phoneMatches && !nameMatches) continue;
-    } else if (hasVenueTokens) {
-      const nameHaystack = [ctx.businessName, ...ctx.aliases].join(" ");
-      if (!hitMatchesVenueTokens(nameHaystack, options.venueAnchor)) continue;
-    }
+    if (
+      options.explicitPhone &&
+      normalizeE164PhoneNumber(ctx.phoneNumber?.value) !== options.explicitPhone
+    )
+      continue;
+    if (
+      hasVenueTokens &&
+      ![ctx.businessName, ...ctx.aliases].some(
+        (name) => normalizeComparisonText(name) === normalizeComparisonText(options.venueAnchor!),
+      )
+    )
+      continue;
 
     return ctx;
   }
@@ -1086,6 +1087,9 @@ export async function runFastPreCallResearch(
 
   const ownerPhoneNumbers = options.ownerPhoneNumbers ?? [];
   const totalTimeoutMs = options.totalTimeoutMs ?? DEFAULT_PRECALL_TOTAL_TIMEOUT_MS;
+  const deadline = AbortSignal.timeout(totalTimeoutMs);
+  const canonicalSignal = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
+  const canonicalRead = <T>(read: () => Promise<T>) => runWithAbortRace(read, canonicalSignal);
   const perSourceTimeoutMs = options.perSourceTimeoutMs ?? DEFAULT_PRECALL_PER_SOURCE_TIMEOUT_MS;
   const hindsightVenueTimeoutMs =
     options.hindsightVenueTimeoutMs ?? DEFAULT_PRECALL_HINDSIGHT_VENUE_TIMEOUT_MS;
@@ -1183,40 +1187,70 @@ export async function runFastPreCallResearch(
   let loadedPreferencePaths: string[] = [];
   let obsidianLookupWasPartialTokenMatch = false;
 
-  if (options.obsidianStore) {
-    sourcesConsulted.push("obsidian");
-    const lookup = await options.obsidianStore.lookupBusinessByNameOrPhone({
-      ...(scrubbedVenueName ? { name: scrubbedVenueName } : {}),
-      ...(explicitPhone ? { phoneNumber: explicitPhone } : {}),
-      query: scrubbedVenueName || scrubbedGoal,
-    });
-    if (lookup) {
-      obsidianLookupWasPartialTokenMatch = lookup.matchedBy === "tokens";
-      const ctx = await options.obsidianStore.readBusinessContext(lookup.entry.path, {
-        fallbackCategory: input.category,
-        fallbackGoal: scrubbedGoal,
-      });
-      if (ctx) {
-        obsidianBusinessContext = ctx;
-        loadedPreferencePaths = [...ctx.loadedPreferencePaths];
-        ingestObsidianBusinessContext(ctx, buckets, ownerPhoneNumbers, now);
-      }
-    } else {
-      const scopes = inferPreferenceScopes({
-        category: input.category,
-        venueName: scrubbedVenueName,
-        goal: scrubbedGoal,
-        includeStandingInstructions: true,
-      });
-      const prefs = await options.obsidianStore.readScopedPreferences(scopes);
-      loadedPreferencePaths = prefs.map((p) => p.path);
-      for (const pref of prefs) {
-        for (const rule of pref.rules) {
-          buckets.standingInstructions.push(rule);
+  let businessLookupBlocked: PreCallResearchResult["businessLookupBlocked"];
+  const store = options.obsidianStore;
+  if (store) {
+    try {
+      sourcesConsulted.push("obsidian");
+      const lookup = await canonicalRead(() =>
+        store.lookupBusinessByNameOrPhone({
+          onAmbiguous: () => {
+            businessLookupBlocked = "ambiguous";
+          },
+          ...(scrubbedVenueName ? { name: scrubbedVenueName } : {}),
+          ...(explicitPhone ? { phoneNumber: explicitPhone } : {}),
+          query: scrubbedVenueName || scrubbedGoal,
+        }),
+      );
+      if (lookup) {
+        obsidianLookupWasPartialTokenMatch = lookup.matchedBy === "tokens";
+        const ctx = await canonicalRead(() =>
+          store.readBusinessContext(lookup.entry.path, {
+            fallbackCategory: input.category,
+            fallbackGoal: scrubbedGoal,
+          }),
+        );
+        const noteNames = ctx
+          ? [ctx.businessName, ...ctx.aliases].map(normalizeComparisonText)
+          : [];
+        const notePhone = normalizeE164PhoneNumber(ctx?.phoneNumber?.value);
+        if (
+          !ctx ||
+          !noteNames.includes(normalizeComparisonText(lookup.entry.businessName)) ||
+          (scrubbedVenueName &&
+            !obsidianLookupWasPartialTokenMatch &&
+            !noteNames.includes(normalizeComparisonText(scrubbedVenueName))) ||
+          (lookup.entry.phoneNumber && lookup.entry.phoneNumber !== notePhone) ||
+          (explicitPhone && notePhone && notePhone !== explicitPhone)
+        ) {
+          businessLookupBlocked = "ambiguous";
+        } else {
+          obsidianBusinessContext = ctx;
+          loadedPreferencePaths = [...ctx.loadedPreferencePaths];
+          ingestObsidianBusinessContext(ctx, buckets, ownerPhoneNumbers, now);
+        }
+      } else {
+        const scopes = inferPreferenceScopes({
+          category: input.category,
+          venueName: scrubbedVenueName,
+          goal: scrubbedGoal,
+          includeStandingInstructions: true,
+        });
+        const prefs = await canonicalRead(() => store.readScopedPreferences(scopes));
+        loadedPreferencePaths = prefs.map((p) => p.path);
+        for (const pref of prefs) {
+          for (const rule of pref.rules) {
+            buckets.standingInstructions.push(rule);
+          }
         }
       }
+    } catch (error) {
+      if (!canonicalSignal.aborted) throw error;
+      businessLookupBlocked = "deadline";
     }
   }
+  if (canonicalSignal.aborted || performance.now() - startedAtMs >= totalTimeoutMs)
+    businessLookupBlocked = "deadline";
 
   const isTrustedFreshEvidenceSatisfied = (
     candidateBuckets: readonly FieldBuckets[],
@@ -1369,6 +1403,12 @@ export async function runFastPreCallResearch(
       conflicts,
       staleWarnings,
       ...(obsidianBusinessContext ? { obsidianBusinessPath: obsidianBusinessContext.path } : {}),
+      ...(obsidianLookupWasPartialTokenMatch ? { partialBusinessMatch: true } : {}),
+      ...(canonicalSignal.aborted || performance.now() - startedAtMs >= totalTimeoutMs
+        ? { businessLookupBlocked: "deadline" as const }
+        : businessLookupBlocked
+          ? { businessLookupBlocked }
+          : {}),
       loadedPreferencePaths,
       sourcesConsulted,
       sourcesSkipped,
@@ -1380,7 +1420,7 @@ export async function runFastPreCallResearch(
   };
 
   // Stage 0 Short-Circuit: known fresh canonical venue & phone (+ usual if needed) skips all slow lookups!
-  if (!input.forceFreshLookup && hasTrustedFreshVenueAndPhone()) {
+  if (businessLookupBlocked || (!input.forceFreshLookup && hasTrustedFreshVenueAndPhone())) {
     sourcesSkipped.push(...configuredExternalIds);
     return finalize(0, true, [], false);
   }
@@ -1392,9 +1432,12 @@ export async function runFastPreCallResearch(
   const totalController = new AbortController();
   const unlinkParent = linkParentSignal(options.signal, totalController);
   const totalDeadlineMs = startedAtMs + totalTimeoutMs;
-  const totalTimer = setTimeout(() => {
-    totalController.abort(new SourceAbortError("Pre-call research total deadline exceeded"));
-  }, totalTimeoutMs);
+  const totalTimer = setTimeout(
+    () => {
+      totalController.abort(new SourceAbortError("Pre-call research total deadline exceeded"));
+    },
+    Math.max(0, totalDeadlineMs - performance.now()),
+  );
 
   const remainingMs = () => Math.max(0, Math.floor(totalDeadlineMs - performance.now()));
   const collectedHindsightItems: HindsightPhoneRecallItem[] = [];
@@ -1420,6 +1463,7 @@ export async function runFastPreCallResearch(
       const items = await runWithAbortRace(
         (sig) =>
           recallPhoneContext(backend, hsQuery, {
+            venueName: scrubbedVenueName,
             ...scrubOpts,
             signal: sig,
             now: nowFn,
@@ -1502,6 +1546,7 @@ export async function runFastPreCallResearch(
     };
 
     type Stage1TaskOutcome = {
+      ambiguousPlace?: boolean;
       buckets: FieldBuckets;
       hindsightItems: HindsightPhoneRecallItem[];
       obsidianContext?: BusinessNoteContext;
@@ -1525,6 +1570,7 @@ export async function runFastPreCallResearch(
           const localBuckets = createEmptyBuckets();
           const hsQuery = [resolvedVenueName, scrubbedGoal].filter(Boolean).join(" — ");
           const items = await recallPhoneContext(options.sources!.hindsight!, hsQuery, {
+            venueName: scrubbedVenueName,
             ...scrubOpts,
             signal: sig,
             now: nowFn,
@@ -1568,6 +1614,24 @@ export async function runFastPreCallResearch(
         run: async (sig) => {
           const localBuckets = createEmptyBuckets();
           const hits = await placesFn(query, sig);
+          const locations = new Set(
+            hits.flatMap((hit) => (hit.address ? [normalizeComparisonText(hit.address)] : [])),
+          );
+          const identities = new Set(hits.map((hit) => hit.id));
+          if (
+            locations.size > 1 ||
+            identities.size > 1 ||
+            (hits.length > 1 &&
+              !hits[0]?.id &&
+              hits.some((hit) => !hit.address) &&
+              hits.some((hit) => hit.address))
+          )
+            return {
+              ambiguousPlace: true,
+              buckets: localBuckets,
+              hindsightItems: [],
+              loadedPreferencePaths: [],
+            };
           for (const [idx, raw] of hits.slice(0, MAX_HITS_PER_SOURCE).entries()) {
             const observedAt = raw.observedAt?.trim() || todayIso;
             const sourceId = raw.id ? `places:${raw.id}` : `places:hit-${idx + 1}`;
@@ -1877,6 +1941,7 @@ export async function runFastPreCallResearch(
     for (const sourceId of DETERMINISTIC_STAGE1_ORDER) {
       const outcome = completedOutcomes.get(sourceId);
       if (!outcome) continue;
+      if (outcome.ambiguousPlace) businessLookupBlocked = "ambiguous";
       mergeBuckets(buckets, outcome.buckets);
       if (outcome.hindsightItems.length > 0) {
         collectedHindsightItems.push(...outcome.hindsightItems);

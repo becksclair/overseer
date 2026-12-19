@@ -870,6 +870,49 @@ describe("Inbound callback edge cases: ambiguous switchboard, unrelated caller, 
 });
 
 describe("Owner mid-call & post-disconnect resume (chat, decision card, owner phone callback)", () => {
+  test("a pending card cannot cancel or restart a completed errand", async () => {
+    const control = new FakePhoneLineControl();
+    const orch = new OutboundErrandOrchestrator({
+      getPhoneLineSettings: () => makeSettings(),
+      phoneLineControl: control,
+      schedulerIntervalMs: 0,
+    });
+    cleanups.push(() => orch.close());
+    const errandId = "already-done";
+    orch.store.createErrand({
+      errandId,
+      originatingSessionId: "owner",
+      venueName: "Repair shop",
+      normalizedPhone: REPAIR_SHOP_NUMBER,
+      goal: "Repair bike",
+      state: "confirmed",
+      createdAt: new Date().toISOString(),
+    });
+    const card = orch.store.createDecisionCard({
+      errandId,
+      sessionId: "owner",
+      title: "Quote",
+      question: "Proceed?",
+      lockScreenPrompt: "Review",
+      urgency: "normal",
+      options: [{ id: "no", label: "No", kind: "no" }],
+      allowFreeText: false,
+    });
+    expect(
+      (
+        await orch.answerDecisionCard({
+          cardId: card.cardId,
+          revision: card.revision,
+          singleUseNonce: card.singleUseNonce,
+          selectedOptionId: "no",
+          clientRequestId: "old",
+        })
+      ).status,
+    ).toBe("stale");
+    expect(orch.getErrand(errandId)?.state).toBe("confirmed");
+    expect(control.placeCalls).toEqual([]);
+  });
+
   test("mid-call owner chat reply injects live context; post-disconnect decision card reply resumes with check-status-first guard and rejects duplicate/stale replies harmlessly", async () => {
     const vault = await createIsolatedVault("# Now\n\n## Needs review\n\n## Waiting\n");
     const control = new FakePhoneLineControl();
@@ -977,78 +1020,111 @@ describe("Owner mid-call & post-disconnect resume (chat, decision card, owner ph
     expect(control.placeCalls).toHaveLength(2);
   });
 
-  test("unauthenticated owner notification cannot consume the card or resume the errand", async () => {
-    const control = new FakePhoneLineControl();
-    const orch = new OutboundErrandOrchestrator({
-      getPhoneLineSettings: () => makeSettings(),
-      phoneLineControl: control,
-      deliverOwnerChat: async () =>
-        deliveredChat({ delivered: false, persisted: false, liveClients: 0 }),
-      now: () => new Date("2026-12-19T10:00:00.000Z"),
-    });
-    cleanups.push(() => orch.close());
+  test.each(["public", "private", "ending"])(
+    "owner notification: %s answer requires a live, targeted companion decision",
+    async (mode) => {
+      let now = new Date("2026-12-19T10:00:00.000Z");
+      const control = new FakePhoneLineControl();
+      const orch = new OutboundErrandOrchestrator({
+        getPhoneLineSettings: () => makeSettings(),
+        phoneLineControl: control,
+        deliverOwnerChat: async () =>
+          deliveredChat({ delivered: false, persisted: false, liveClients: 0 }),
+        now: () => now,
+      });
+      cleanups.push(() => orch.close());
 
-    const dialed = await orch.executeOutboundErrand("owner-1", {
-      goal: "Book dinner table for two",
-      venueName: "Restaurante Sol",
-      phoneNumber: REPAIR_SHOP_NUMBER,
-    });
-    if (dialed.status !== "dialing") throw new Error("Expected dialing");
-    orch.claimPendingOutboundCall({
-      phoneSessionId: "phone-venue-1",
-      dialedNumber: REPAIR_SHOP_NUMBER,
-      callDirection: "outbound",
-    });
-    control.inProgress = true;
+      const dialed = await orch.executeOutboundErrand("owner-1", {
+        goal: "Book dinner table for two",
+        venueName: "Restaurante Sol",
+        phoneNumber: REPAIR_SHOP_NUMBER,
+      });
+      if (dialed.status !== "dialing") throw new Error("Expected dialing");
+      orch.claimPendingOutboundCall({
+        phoneSessionId: "phone-venue-1",
+        dialedNumber: REPAIR_SHOP_NUMBER,
+        callDirection: "outbound",
+      });
+      control.inProgress = true;
 
-    // Escalate with no live owner chat -> queues owner_callback while venue call is in progress.
-    const esc = await orch.handleOwnerEscalation({
-      escalationId: "esc-owner-cb",
-      sessionId: "phone-venue-1",
-      summary: "Restaurante Sol only has 21:30 instead of 20:30.",
-      question: "Is 21:30 okay?",
-      urgency: "high",
-      createdAt: "2026-12-19T10:02:00.000Z",
-    });
-    expect(esc.channel).toBe("owner_phone_callback");
-    expect(esc.status).toBe("queued");
+      const esc = await orch.handleOwnerEscalation({
+        escalationId: "esc-owner-cb",
+        sessionId: "phone-venue-1",
+        summary: "Restaurante Sol only has 21:30 instead of 20:30.",
+        question: "Is 21:30 okay?",
+        urgency: "high",
+        createdAt: "2026-12-19T10:02:00.000Z",
+      });
+      expect(esc.channel).toBe("owner_phone_callback");
+      expect(esc.status).toBe("queued");
 
-    // Venue call ends -> line becomes idle -> queued owner_callback dials OWNER_SYNTHETIC_NUMBER!
-    control.inProgress = false;
-    await orch.handlePhoneCallEnded({
-      phoneSessionId: "phone-venue-1",
-      connected: true,
-      events: [makeTurnEvent("UserTurnFinal", "Solo tenemos mesa a las 21:30, ¿les encaja?")],
-    });
-    await Bun.sleep(10);
+      control.inProgress = false;
+      await orch.handlePhoneCallEnded({
+        phoneSessionId: "phone-venue-1",
+        connected: true,
+        events: [makeTurnEvent("UserTurnFinal", "Solo tenemos mesa a las 21:30, ¿les encaja?")],
+      });
+      await Bun.sleep(10);
 
-    const ownerCbPending = orch.pendingCalls().find((p) => p.kind === "owner_callback")!;
-    expect(ownerCbPending).toBeDefined();
-    expect(ownerCbPending.parentErrandId).toBe(dialed.errandId);
+      const ownerCbPending = orch.pendingCalls().find((p) => p.kind === "owner_callback")!;
+      expect(ownerCbPending).toBeDefined();
+      expect(ownerCbPending.parentErrandId).toBe(dialed.errandId);
 
-    orch.claimPendingOutboundCall({
-      phoneSessionId: "phone-owner-cb-1",
-      dialedNumber: OWNER_SYNTHETIC_NUMBER,
-      callDirection: "outbound",
-    });
+      orch.claimPendingOutboundCall({
+        phoneSessionId: "phone-owner-cb-1",
+        dialedNumber: OWNER_SYNTHETIC_NUMBER,
+        callDirection: "outbound",
+      });
 
-    // Bex answers the owner callback verbally and approves 21:30!
-    await orch.handlePhoneCallEnded({
-      phoneSessionId: "phone-owner-cb-1",
-      connected: true,
-      events: [
-        makeTurnEvent(
-          "AssistantTurnFinal",
-          "Restaurante Sol only has 21:30 instead of 20:30. Okay?",
-        ),
-        makeTurnEvent("UserTurnFinal", "Yes, 21:30 is totally fine, go ahead and book it."),
-      ],
-    });
+      const card = orch.store.getPendingDecisionCardForErrand(dialed.errandId)!;
+      const reply = {
+        cardId: card.cardId,
+        revision: card.revision,
+        clientRequestId: "private-approve",
+        singleUseNonce: card.singleUseNonce,
+        selectedOptionId: "yes",
+      };
+      control.inProgress = true;
+      if (mode !== "public") {
+        expect((await orch.answerDecisionCard(reply, () => false)).ok).toBeFalse();
+        const answer = orch.answerDecisionCard(reply, () => true);
+        if (mode === "ending") orch.markCallEnding("phone-owner-cb-1");
+        expect((await answer).status).toBe(mode === "ending" ? "invalid" : "accepted");
+        expect(control.placeCalls).toHaveLength(2);
+      }
+      control.inProgress = false;
+      await orch.handlePhoneCallEnded({
+        phoneSessionId: "phone-owner-cb-1",
+        connected: true,
+        events: [
+          makeTurnEvent(
+            "AssistantTurnFinal",
+            "Restaurante Sol only has 21:30 instead of 20:30. Okay?",
+          ),
+          makeTurnEvent("UserTurnFinal", "Yes, 21:30 is totally fine, go ahead and book it."),
+        ],
+      });
 
-    expect(control.placeCalls).toEqual([REPAIR_SHOP_NUMBER, OWNER_SYNTHETIC_NUMBER]);
-    expect(orch.store.getPendingDecisionCardForErrand(dialed.errandId)?.state).toBe("pending");
-    expect(orch.pendingCalls()).toHaveLength(0);
-  });
+      expect(control.placeCalls).toEqual([REPAIR_SHOP_NUMBER, OWNER_SYNTHETIC_NUMBER]);
+      if (mode === "private") {
+        expect(orch.store.getDecisionCard(card.cardId)?.state).toBe("answered");
+        now = new Date(now.getTime() + 20000);
+        await orch.processScheduledWork();
+        await orch.answerDecisionCard(reply, () => true);
+        await orch.processScheduledWork();
+        expect(control.placeCalls).toEqual([
+          REPAIR_SHOP_NUMBER,
+          OWNER_SYNTHETIC_NUMBER,
+          REPAIR_SHOP_NUMBER,
+        ]);
+        expect(orch.pendingCalls().map((c) => c.errandId)).toEqual([dialed.errandId]);
+        expect(orch.pendingCalls()[0]?.brief.renderedPrompt).toContain("21:30");
+        return;
+      }
+      expect(orch.store.getPendingDecisionCardForErrand(dialed.errandId)?.state).toBe("pending");
+      expect(orch.pendingCalls()).toHaveLength(0);
+    },
+  );
 });
 
 describe("Autonomous guardrails: business hours, retry cap, alternate venues + single-commitment lock, standing policy, crash recovery", () => {
@@ -2449,6 +2525,21 @@ describe("Round 1 Review, Security & Crash-Reconciliation Regressions (S1-S18 + 
       allowFreeText: true,
       createdAt: "2026-12-19T10:02:00.000Z",
     });
+    let current = true;
+    const revokedReply = orch.answerDecisionCard(
+      {
+        cardId: card2.cardId,
+        revision: card2.revision,
+        singleUseNonce: card2.singleUseNonce,
+        clientRequestId: "revoked",
+        freeTextReply: "Not authorized",
+      },
+      () => current,
+    );
+    current = false;
+    expect((await revokedReply).status).toBe("invalid");
+    expect(orch.store.getDecisionCard(card2.cardId)?.state).toBe("pending");
+    expect(liveInjections).toHaveLength(1);
     const ansRes = await orch.answerDecisionCard({
       cardId: card2.cardId,
       revision: card2.revision,

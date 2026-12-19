@@ -131,7 +131,11 @@ export type HindsightRecallHitRaw = {
 };
 
 export type HindsightRecallBackend = {
-  recall: (query: string, signal?: AbortSignal) => Promise<readonly HindsightRecallHitRaw[]>;
+  recall: (
+    query: string,
+    signal?: AbortSignal,
+    venueName?: string,
+  ) => Promise<readonly HindsightRecallHitRaw[]>;
 };
 
 export type HindsightRetainBackend = {
@@ -412,6 +416,7 @@ export async function recallPhoneContext(
   options: HindsightPhoneScrubOptions & {
     signal?: AbortSignal;
     now?: () => Date;
+    venueName?: string;
     maxResults?: number;
   } = {},
 ): Promise<readonly HindsightPhoneRecallItem[]> {
@@ -421,7 +426,7 @@ export async function recallPhoneContext(
 
   const now = (options.now ?? (() => new Date()))();
   const maxResults = options.maxResults ?? 8;
-  const rawHits = await backend.recall(scrubbedQuery, options.signal);
+  const rawHits = await backend.recall(scrubbedQuery, options.signal, options.venueName);
   const items: HindsightPhoneRecallItem[] = [];
 
   for (const [idx, hit] of rawHits.slice(0, maxResults).entries()) {

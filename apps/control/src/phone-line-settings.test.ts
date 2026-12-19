@@ -174,6 +174,13 @@ describe("phone line settings migration and storage", () => {
 });
 
 describe("phone line settings HTTP routes", () => {
+  test("private phone inbox does not accept an ordinary phone device credential", async () => {
+    const { base, adminHeaders, deviceHeaders } = makeService();
+    const url = `${base}/phone-inbox`;
+    expect((await fetch(url)).status).toBe(401);
+    expect((await fetch(url, { headers: deviceHeaders })).status).toBe(403);
+    expect((await fetch(url, { headers: adminHeaders })).status).toBe(200);
+  });
   test("requires authentication and allows admin and enrolled device on GET and PUT", async () => {
     const { base, adminHeaders, deviceHeaders, get, put } = makeService();
 
