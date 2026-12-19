@@ -24,12 +24,17 @@ import { AnalysisTurnLedger } from "./analysis-turn-ledger.ts";
 import { AnalysisContextLedger } from "./analysis-context-ledger.ts";
 import type { SessionFlightRecorder } from "./analysis-flight-recorder.ts";
 import { AnalysisModeCoordinator, type AnalysisBrainFactory } from "./analysis-mode.ts";
+import { AnalysisSelfDiagnostics } from "./analysis-self-diagnostics.ts";
 import {
   BtwCoordinator,
   readBtwContextSnapshot,
   type BtwBrainFactory,
   type BtwContextSnapshot,
 } from "./btw-mode.ts";
+import {
+  AnalysisCompanionStateManager,
+  createLedgerCompanionProviders,
+} from "./analysis-companion-state.ts";
 import {
   buildAnalysisLocalClock,
   formatAnalysisCost,
@@ -96,6 +101,7 @@ import type {
   LiveAnalysisQuestion,
   LiveAnalysisReadoutReady,
   LiveAnalysisSwapCancelled,
+  LiveAnalysisTelemetryEvent,
   LiveCallStateSnapshot,
   LiveStandbyChange,
   NarrationJudge,
@@ -507,9 +513,11 @@ export type OperatorRuntimeOptions = Omit<
   camera?: CameraSessions;
   analysisMode?: {
     brain: AnalysisBrainFactory;
+    onPinsChanged?: (sessionId: string) => void;
     model: OperatorModelSelection;
     flightRecorder?: SessionFlightRecorder;
     spatialTrace?: SpatialTraceRing;
+    selfDiagnostics?: AnalysisSelfDiagnostics;
   };
   /** Ephemeral `/btw` side questions run on their own toolless, non-persisted Brain threads. */
   btwMode?: {
@@ -591,6 +599,9 @@ export type OperatorRuntimeOptions = Omit<
       expectedBindingToken: string,
     ): Promise<boolean>;
     setCausalObserver?: (observer?: CausalObserver) => void;
+    setCallClosedObserver?: (
+      observer?: (sessionId: string, providerSessionId: string) => void,
+    ) => void;
     createCall(input: {
       voiceSessionId: string;
       isMediaReconnect?: boolean;
@@ -764,12 +775,14 @@ export type OperatorRuntimeOptions = Omit<
     isAnalysisMode?(voiceSessionId: string): boolean;
     hasPendingAnalysisSwap?(voiceSessionId: string): boolean;
     cancelPendingAnalysisSwap?(voiceSessionId: string, swapGeneration?: number): boolean;
+    isPrivateHandoff?(voiceSessionId: string): boolean;
     setAnalysisMode?(
       voiceSessionId: string,
       active: boolean,
       options?: { forget?: boolean; source?: "voice" | "ui"; eventId?: string },
     ): boolean;
     callStateSnapshot?(voiceSessionId: string): LiveCallStateSnapshot | undefined;
+    subscribeAnalysisTelemetry?(listener: (event: LiveAnalysisTelemetryEvent) => void): () => void;
   };
   visionLane?: ReturnType<typeof createVisionLane>;
   snapshots?: SnapshotStore;
@@ -1522,9 +1535,76 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   };
   const creatingOpenAiCalls = new Map<string, OpenAiCreation>();
   const analysisCoordinator = options.analysisMode
-    ? new AnalysisModeCoordinator(options.analysisMode.brain)
+    ? new AnalysisModeCoordinator(options.analysisMode.brain, options.analysisMode.onPinsChanged)
     : undefined;
   const turnLedger = analysisCoordinator ? new AnalysisTurnLedger() : undefined;
+  const analysisSelfDiagnostics = options.analysisMode
+    ? (options.analysisMode.selfDiagnostics ?? new AnalysisSelfDiagnostics())
+    : undefined;
+  const analysisEpochBySession = new Map<string, number>();
+  const analysisFallbackQuerySeqBySession = new Map<string, number>();
+  const unsubscribeAnalysisTelemetry = options.openAiRealtime?.subscribeAnalysisTelemetry?.(
+    (event) => {
+      if (!analysisSelfDiagnostics) return;
+      if (event.kind === "audio_onset") {
+        analysisSelfDiagnostics.recordAudioOnset(event.voiceSessionId, event.querySeq, {
+          analysisEpoch: event.analysisEpoch,
+          atMs: event.atMs,
+        });
+        refreshCompanion(event.voiceSessionId, event.analysisEpoch);
+      } else if (event.kind === "swap_outcome") {
+        analysisSelfDiagnostics.recordSwapOutcome(event.voiceSessionId, event.outcome, {
+          analysisEpoch: event.analysisEpoch,
+        });
+      } else if (event.kind === "query_superseded") {
+        analysisSelfDiagnostics.finishQuery(event.voiceSessionId, event.querySeq, event.reason, {
+          analysisEpoch: event.analysisEpoch,
+          note: event.reason,
+        });
+      } else if (event.kind === "readout_failed") {
+        analysisSelfDiagnostics.finishQuery(event.voiceSessionId, event.querySeq, "failed", {
+          analysisEpoch: event.analysisEpoch,
+          note: event.reason,
+        });
+      }
+    },
+  );
+  let fallbackAnalysisEpoch = 0;
+
+  const analysisCompanion = new AnalysisCompanionStateManager();
+  function refreshCompanion(sessionId: string, analysisEpoch?: number) {
+    if (analysisEpoch === undefined || analysisEpochBySession.get(sessionId) !== analysisEpoch)
+      return;
+    void analysisCompanion
+      .refresh(sessionId)
+      .then((message) => {
+        if (message) service.broadcastAnalysisCompanion(sessionId, message);
+      })
+      .catch((error: unknown) => options.onError?.(error));
+  }
+  const activateAnalysisCompanion = (
+    sessionId: string,
+    connectionEpoch: number,
+    analysisEpoch: number,
+  ) => {
+    analysisEpochBySession.set(sessionId, analysisEpoch);
+    if (isPhoneCallSessionId(sessionId) || !service.hasCompanionOwner(sessionId, connectionEpoch)) {
+      analysisCompanion.exit(sessionId);
+      return;
+    }
+    void analysisCompanion
+      .enter(sessionId, {
+        connectionEpoch,
+        analysisEpoch,
+        isOwner: true,
+      })
+      .then((companionMsg) => {
+        if (companionMsg) {
+          service?.broadcastAnalysisCompanion(sessionId, companionMsg);
+        }
+      })
+      .catch((error: unknown) => options.onError?.(error));
+  };
   const btwConfig = options.btwMode;
   const btwCoordinator = btwConfig
     ? new BtwCoordinator(btwConfig.brain, {
@@ -1548,7 +1628,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     toolContext?: OpenAiCallRequest["toolContext"];
     ownerEventId: string | null;
     owner: "desktop" | "android";
-    state: "ready" | "closed";
+    state: "ready" | "provider-ended" | "closed";
     startedAtIso?: string;
     briefedFingerprints?: Set<string>;
     ownerBriefingBlock?: string;
@@ -1574,6 +1654,23 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     offerRevision?: number;
   };
   const openAiConnections = new Map<string, OpenAiConnection>();
+  const clearAnalysis = (sessionId: string) => {
+    analysisEpochBySession.delete(sessionId);
+    analysisFallbackQuerySeqBySession.delete(sessionId);
+    const companionTeardown = analysisCompanion.exit(sessionId);
+    if (companionTeardown) service?.broadcastAnalysisCompanion(sessionId, companionTeardown);
+    void analysisCoordinator?.exit(sessionId).catch((error: unknown) => options.onError?.(error));
+  };
+  options.openAiRealtime?.setCallClosedObserver?.((sessionId, providerSessionId) => {
+    const connection = openAiConnections.get(sessionId);
+    if (connection?.providerSessionId !== providerSessionId) return;
+    clearAnalysis(sessionId);
+    // Keep the logical owner for recovery or final hangup, not a live media leg.
+    if (connection.state === "ready" && connection.sessionChannel !== "phone_call") {
+      connection.state = "provider-ended";
+      options.camera?.pauseProviderLeg?.(sessionId);
+    }
+  });
   const callConnectLatency = options.instantConnect?.latency ?? new CallConnectLatencyStore();
   type WarmTicketMetadata = {
     sessionId: string;
@@ -1753,9 +1850,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   };
   const inspectNormalSessionToolNames = (
     sessionId: string,
-    connection: OpenAiConnection,
+    connection?: OpenAiConnection,
   ): string[] => {
-    const ctx = connection.toolContext;
+    const ctx = service.currentDaemonToolContext(sessionId) ?? connection?.toolContext;
     if (!ctx) return [];
     const scope = {
       ...ctx,
@@ -2463,13 +2560,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     return connection;
   };
 
+  const privateVoiceSession = (sessionId: string) =>
+    Boolean(
+      options.openAiRealtime?.isAnalysisMode?.(sessionId) ||
+      options.openAiRealtime?.isPrivateHandoff?.(sessionId) ||
+      analysisCoordinator?.isActive(sessionId),
+    );
   const tryReentry = (input: Parameters<typeof service.tryAutomaticLateOutcomeReentry>[0]) => {
-    // Never inject background task outcomes into an active Analysis Mode / bare Dolores session.
-    if (
-      options.openAiRealtime?.isAnalysisMode?.(input.voiceSessionId) === true ||
-      analysisCoordinator?.isActive(input.voiceSessionId) === true
-    )
-      return;
+    if (privateVoiceSession(input.voiceSessionId)) return;
     try {
       service.tryAutomaticLateOutcomeReentry(input);
     } catch (error) {
@@ -2631,13 +2729,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       materializeExpiredTerminal(event);
       return;
     }
-    if (
-      !realtime ||
-      openAi.standby ||
-      realtime.isAnalysisMode?.(event.sessionId) === true ||
-      analysisCoordinator?.isActive(event.sessionId) === true
-    )
-      return;
+    if (!realtime || openAi.standby || privateVoiceSession(event.sessionId)) return;
     const offerRevision = openAi.offerRevision;
     try {
       await realtime.waitUntilConnected(recipient);
@@ -2654,12 +2746,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     }
     // A missed native hand-off can leave only a local task. Live accepts commentary
     // in standby/analysis but must not speak it. Leave that callback eligible until normal mode resumes.
-    if (
-      openAi.standby ||
-      realtime.isAnalysisMode?.(event.sessionId) === true ||
-      analysisCoordinator?.isActive(event.sessionId) === true
-    )
-      return;
+    if (openAi.standby || privateVoiceSession(event.sessionId)) return;
     const claimed = ledger.claimDelegationCallback(
       delegation.delegationId,
       delegation.sessionId,
@@ -3252,6 +3339,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     recovering: boolean,
     transcriptEpoch = connection.connectionEpoch,
   ) => {
+    clearAnalysis(sessionId);
     // A call that is only replacing its media keeps its camera, but pauses video metering until
     // the replacement provider leg is ready so disconnected seconds are never billed to the old leg.
     if (!recovering) {
@@ -3261,7 +3349,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       options.analysisMode?.flightRecorder?.clearSession(sessionId);
       turnLedger?.clearSession(sessionId);
       contextLedger?.clearSession(sessionId);
-      void analysisCoordinator?.exit(sessionId).catch((error: unknown) => options.onError?.(error));
+      analysisSelfDiagnostics?.clearSession(sessionId);
     } else {
       options.camera?.pauseProviderLeg?.(sessionId);
     }
@@ -5469,6 +5557,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         options.onLiveVideoStats?.(report);
         if (!options.camera) return;
         const connection = openAiConnections.get(report.sessionId);
+        if (connection && connection.state !== "ready") return;
         const providerSessionId =
           connection?.state === "ready" ? connection.providerSessionId : undefined;
         if (
@@ -5518,7 +5607,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       onAnalysisSwapCancelled: ({ sessionId, swapGeneration }) => {
         const cancelledGateway =
           options.openAiRealtime?.cancelPendingAnalysisSwap?.(sessionId, swapGeneration) ?? false;
-        if (cancelledGateway || !options.openAiRealtime?.hasPendingAnalysisSwap?.(sessionId)) {
+        // A lazy expiry can synchronously retire the provider during the query.
+        if (
+          (cancelledGateway || !options.openAiRealtime?.hasPendingAnalysisSwap?.(sessionId)) &&
+          openAiConnections.get(sessionId)?.state === "ready"
+        ) {
           options.camera?.cancelAnalysisSwap?.(sessionId, swapGeneration);
         }
       },
@@ -6460,6 +6553,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   throw error;
                 }
                 if (intent) intent.recovering = false;
+                clearAnalysis(sessionId);
                 openAiConnections.set(sessionId, connection);
                 options.camera?.activateProviderLeg?.(sessionId, connection.providerSessionId);
                 service.resetLiveVideoSwapGeneration(sessionId);
@@ -7040,6 +7134,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 throw error;
               }
               if (intent && !analysisSwap) intent.recovering = false;
+              if (!analysisSwap) clearAnalysis(sessionId);
               openAiConnections.set(sessionId, connection);
               if (analysisSwap) {
                 if (!call.replacedProviderSessionId) {
@@ -7123,8 +7218,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 analysisSwap &&
                 existingConnection &&
                 openAiConnections.get(sessionId) === existingConnection &&
-                existingConnection.state === "ready" &&
-                !options.openAiRealtime?.hasPendingAnalysisSwap?.(sessionId)
+                !options.openAiRealtime?.hasPendingAnalysisSwap?.(sessionId) &&
+                existingConnection.state === "ready"
               ) {
                 options.camera?.cancelAnalysisSwap?.(sessionId);
               }
@@ -7267,13 +7362,46 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               throw new Error("No active OpenAI voice call for this session");
             if (connection.connectionEpoch !== connectionEpoch)
               throw new Error("OpenAI call does not match the current control connection");
-            options.openAiRealtime!.setAnalysisMode!(sessionId, active, {
+            const changed = options.openAiRealtime!.setAnalysisMode!(sessionId, active, {
               forget,
               source: "ui",
             });
-            return { active: options.openAiRealtime!.isAnalysisMode?.(sessionId) ?? active };
+            const applied =
+              options.openAiRealtime!.isAnalysisMode?.(sessionId) ?? (changed && active);
+            if (active && !applied)
+              throw new Error(
+                "Analysis Mode unavailable. Private analysis requires a live call with recording off.",
+              );
+            return { active: applied };
           }
         : undefined,
+      selectAnalysisCompanion: async ({
+        sessionId,
+        connectionEpoch,
+        analysisEpoch,
+        turnId,
+        view,
+        isOwner,
+      }) => {
+        if (!isOwner || sessionTrustTier(sessionId) !== "owner") {
+          return {
+            ok: false as const,
+            reason: "Analysis companion selection is restricted to the owning session principal.",
+          };
+        }
+        return analysisCompanion.selectFromClient(sessionId, {
+          connectionEpoch,
+          analysisEpoch,
+          turnId,
+          ...(view !== undefined ? { view } : {}),
+          isOwner: true,
+        });
+      },
+      onAnalysisCompanionDisconnect: ({ sessionId, connectionEpoch }) => {
+        analysisCompanion.exit(sessionId, {
+          expectedConnectionEpoch: connectionEpoch,
+        });
+      },
       decide,
       onSession: (session) => {
         if (session.sessionChannel === "phone_call") {
@@ -7356,7 +7484,19 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             connection.voiceCallId !== session.voiceCallId
           )
             closeOpenAiConnection(session.sessionId, connection, false, session.connectionEpoch);
-          else if (connection) connection.connectionEpoch = session.connectionEpoch;
+          else if (connection) {
+            connection.connectionEpoch = session.connectionEpoch;
+            const analysisStillActive =
+              sessionTrustTier(session.sessionId) === "owner" &&
+              (options.openAiRealtime?.isAnalysisMode?.(session.sessionId) === true ||
+                analysisCoordinator?.isActive(session.sessionId) === true ||
+                analysisEpochBySession.has(session.sessionId));
+            if (analysisStillActive) {
+              const epoch =
+                analysisEpochBySession.get(session.sessionId) ?? ++fallbackAnalysisEpoch;
+              activateAnalysisCompanion(session.sessionId, session.connectionEpoch, epoch);
+            }
+          }
         }
         if (session.provider === "gemini") {
           const connection = geminiConnections.get(session.sessionId);
@@ -7437,12 +7577,183 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     });
   } catch (error) {
     eventAbort?.abort();
+    options.openAiRealtime?.setCallClosedObserver?.(undefined);
     if (turnLedger) options.openAiRealtime?.setCausalObserver?.(undefined);
     turnLedger?.close();
+    await analysisCoordinator?.close();
     if (ownsLedger) ledger.close();
     throw error;
   }
+  const buildAnalysisReplayBinding = (sessionId: string, connection?: OpenAiConnection) => {
+    const ctx = service.currentDaemonToolContext(sessionId) ?? connection?.toolContext;
+    if (!ctx) return undefined;
+    const scope = {
+      ...ctx,
+      taskId: `analysis-replay:${sessionId}`,
+      dispatchId: `analysis-replay:${sessionId}`,
+    };
+    return service.bindOperatorTools(
+      scope,
+      "user",
+      Promise.resolve(true),
+      () =>
+        !closing &&
+        (analysisCoordinator?.isActive(sessionId) === true ||
+          options.openAiRealtime?.isAnalysisMode?.(sessionId) === true),
+      undefined,
+      undefined,
+      true,
+      false,
+      externalPhoneBindOptions(sessionId),
+    );
+  };
+
+  const buildAnalysisSessionStateSnapshot = async (
+    sessionId: string,
+    connection = openAiConnections.get(sessionId),
+    inventory: "skip" | ((ms: number) => void) = "skip",
+    selection = analysisCompanion.getSelection(sessionId),
+  ): Promise<AnalysisSessionStateSnapshot> => {
+    const live = options.openAiRealtime?.callStateSnapshot?.(sessionId);
+    const mode = connection?.toolContext ? desktopAccess?.mode(connection.toolContext) : undefined;
+    const activeTask = slot.task?.sessionId === sessionId ? slot.task : undefined;
+    const waiting =
+      connection?.state === "ready" && connection.offer
+        ? { state: "offered", instruction: connection.offer.instruction }
+        : (() => {
+            const held = queuedTask(sessionId);
+            return held ? { state: "queued", instruction: held.instruction } : null;
+          })();
+    const binding =
+      inventory === "skip" ? undefined : buildAnalysisReplayBinding(sessionId, connection);
+    const availableReplayTools = (binding?.tools ?? [])
+      .map((t) => t.name)
+      .filter((name) => !(/retain/iu.test(name) && /(?:hindsight|memory)/iu.test(name)));
+    const boundSessionTools = inspectNormalSessionToolNames(sessionId, connection);
+    const voiceCallControls = {
+      endVoiceCallBoundOnOperator: boundSessionTools.includes(endVoiceCallToolName),
+      gatewayHangupRoutingEnabled: !isPhoneCallSessionId(sessionId),
+      spokenFarewellClientActive: true,
+    };
+    const startedAt = performance.now();
+    const plugins =
+      inventory === "skip"
+        ? undefined
+        : await options.brainSubagents?.listPlugins(sessionId, undefined, {
+            includeDisabled: false,
+            isPhoneCallSession: isPhoneCallSessionId(sessionId),
+          });
+    if (plugins && inventory !== "skip")
+      inventory(Math.max(0, Math.round(performance.now() - startedAt)));
+    const pluginSnapshot =
+      plugins && options.brainSubagents
+        ? {
+            enabled: plugins.map((p) => ({
+              name: p.name,
+              displayName: p.displayName,
+              permissionTier: p.permissionTier,
+              oauthStatus: p.oauthStatus,
+            })),
+            activeSubagents: options.brainSubagents
+              .listSubagents(sessionId, {
+                includeClosed: false,
+                isPhoneCallSession: isPhoneCallSessionId(sessionId),
+              })
+              .map((a) => ({
+                agentId: a.agentId,
+                taskName: a.taskName,
+                agentType: a.agentType,
+                plugins: a.plugins,
+                status: a.status,
+              })),
+          }
+        : undefined;
+    const callRollup = ledger.usage.callRollup(sessionId);
+    const locale = sessionLocale(sessionId);
+    return {
+      sessionId,
+      analysisMode: live?.analysisMode ?? analysisCoordinator?.isActive(sessionId) ?? false,
+      standby: live?.standby ?? connection?.standby === true,
+      register: live?.register ?? null,
+      liveContextUsageRatio: live?.liveContextUsageRatio ?? null,
+      clock: buildAnalysisLocalClock(Date.now(), undefined, locale),
+      desktopAccess: {
+        mode: mode ?? "off",
+        expired: false,
+        held:
+          spokenDesktop !== undefined &&
+          activeTask?.commandId === spokenDesktop.run.id &&
+          !spokenDesktop.run.dispatchable(),
+      },
+      camera: {
+        active: options.camera?.isOn?.(sessionId) ?? false,
+        spatial: summarizeFramePose(options.camera?.latestPose?.(sessionId)) ?? null,
+      },
+      tasks: {
+        active: activeTask
+          ? {
+              taskId: activeTask.taskId,
+              commandId: activeTask.commandId,
+              instruction: activeTask.instruction,
+              state: activeTask.state,
+            }
+          : null,
+        waiting,
+      },
+      ...(pluginSnapshot && { plugins: pluginSnapshot }),
+      callCost: {
+        totalCostUsd: callRollup.totalCostUsd,
+        voiceCostUsd: callRollup.voiceCostUsd,
+        llmCostUsd: callRollup.llmCostUsd,
+        voiceActiveSeconds: callRollup.voice.activeSeconds,
+        voicePausedSeconds: callRollup.voice.pausedSeconds,
+        totalTokens: callRollup.totalTokens,
+        cachedInputTokens: callRollup.cachedInputTokens,
+        subscriptionTokens: callRollup.subscriptionTokens,
+        callCostFormatted: formatAnalysisCost(callRollup.totalCostUsd, locale),
+        callDurationFormatted: formatAnalysisDuration(callRollup.voice.activeSeconds, locale),
+      },
+      availableReplayTools,
+      boundSessionTools,
+      ...(selection
+        ? {
+            selectedTurnId: selection.selectedTurnId,
+            selectedView: selection.selectedView,
+            ...(selection.selectionExpired && { selectionExpired: true }),
+          }
+        : {}),
+      voiceCallControls,
+      ...(live?.voiceTriggers ? { voiceTriggers: live.voiceTriggers } : {}),
+    };
+  };
+
   t3Watcher?.start();
+  analysisCompanion.setProviders(
+    createLedgerCompanionProviders({
+      getSessionState: (sessionId) => buildAnalysisSessionStateSnapshot(sessionId),
+      inspectLiveVideo: (sessionId) => service.inspectLiveVideo(sessionId),
+      turnLedger,
+      contextLedger,
+      timing(sessionId) {
+        const analysisEpoch = analysisEpochBySession.get(sessionId);
+        if (analysisEpoch === undefined) return null;
+        const query = analysisSelfDiagnostics?.query(sessionId, { analysisEpoch }).summary
+          .latestCompleted;
+        if (!query) return null;
+        const totalMs = query.stagesMs.totalToAudioOnsetMs ?? query.stagesMs.totalToReadoutAuthMs;
+        if (totalMs == null) return null;
+        return {
+          querySeq: query.querySeq,
+          totalMs,
+          recordedAtMs: query.startedAtMs,
+          stages: Object.entries(query.stagesMs).flatMap(([stage, durationMs]) =>
+            durationMs == null || stage.startsWith("total") ? [] : [{ stage, durationMs }],
+          ),
+        };
+      },
+      getLocale: (sessionId) => sessionLocale(sessionId),
+    }),
+  );
   outboundErrands =
     options.outboundErrands ??
     new OutboundErrandOrchestrator({
@@ -9464,6 +9775,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       forceExclude?: boolean;
     },
   ) => {
+    // Ingestion policy is not a privacy boundary: even excluded events are durable.
+    if (turn.analysis) return;
     const preSanitized = optionsOverride?.preSanitized === true;
     const turnId = voiceTurnId(turn.providerSessionId, turn.role, turn.startMs);
     const phoneEntry =
@@ -9473,7 +9786,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         ? redactLockedPhoneTranscriptSync(turn.text, phoneEntry.gate.authState)
         : turn.text;
     const mustExclude =
-      Boolean(turn.visual || turn.analysis || optionsOverride?.forceExclude) ||
+      Boolean(turn.visual || optionsOverride?.forceExclude) ||
       sessionTrustTier(turn.voiceSessionId) !== "owner" ||
       text.includes(REDACTED_PASSPHRASE_MARKER) ||
       (phoneEntry !== undefined &&
@@ -9500,7 +9813,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         source: "openai",
         ingestionPolicy: mustExclude ? "exclude" : "eligible",
         type: turn.role === "user" ? "UserTurnFinal" : "AssistantTurnFinal",
-        payload: { turnId, text, ...(turn.analysis ? { analysis: true } : {}) },
+        payload: { turnId, text },
       },
       service.publish,
     );
@@ -9531,6 +9844,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     visual?: boolean;
     analysis?: boolean;
   }): Promise<void> => {
+    if (turn.analysis) return Promise.resolve();
     // Snapshot the gate and locked state synchronously at enqueue time so unregister or unlock
     // races before the async callback runs can NEVER leak raw passphrases or mark them eligible.
     const capturedEntry = phoneTrustSessions.get(turn.voiceSessionId);
@@ -9750,7 +10064,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     /** Rolls back paused/swapping video state when a parked Analysis Mode swap expires or cancels. */
     handleAnalysisSwapCancelled(cancel: LiveAnalysisSwapCancelled) {
       const connection = openAiConnections.get(cancel.voiceSessionId);
-      if (connection && connection.providerSessionId !== cancel.providerSessionId) return;
+      if (
+        connection?.state !== "ready" ||
+        connection.providerSessionId !== cancel.providerSessionId
+      )
+        return;
       options.camera?.cancelAnalysisSwap?.(cancel.voiceSessionId, cancel.generation);
     },
     /** Lifecycle sync when Analysis Mode enters or exits via voice phrase or UI toggle. */
@@ -9767,17 +10085,36 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         });
       }
       if (change.active) {
-        if (options.analysisMode)
-          analysisCoordinator?.enter(
+        if (options.analysisMode) {
+          const enteredEpoch = analysisCoordinator?.enter(
             change.voiceSessionId,
             options.analysisMode.model,
             sessionLocale(change.voiceSessionId),
             { reset: true },
           );
+          const resolvedEpoch = change.analysisEpoch ?? enteredEpoch;
+          if (resolvedEpoch !== undefined) {
+            analysisEpochBySession.set(change.voiceSessionId, resolvedEpoch);
+          }
+          if (!change.swap) {
+            analysisSelfDiagnostics?.recordSwapOutcome(change.voiceSessionId, "none", {
+              analysisEpoch: resolvedEpoch,
+            });
+          }
+        }
+        const analysisEpoch =
+          analysisEpochBySession.get(change.voiceSessionId) ?? ++fallbackAnalysisEpoch;
+        activateAnalysisCompanion(change.voiceSessionId, connection.connectionEpoch, analysisEpoch);
       } else {
-        void analysisCoordinator
-          ?.exit(change.voiceSessionId)
-          .catch((error: unknown) => options.onError?.(error));
+        if (change.forget) {
+          analysisSelfDiagnostics?.clearSession(change.voiceSessionId);
+        } else {
+          analysisSelfDiagnostics?.recordAudioGateEvent(change.voiceSessionId, {
+            phase: "open",
+            reason: "analysis_exit",
+          });
+        }
+        clearAnalysis(change.voiceSessionId);
         if (!change.swap) {
           drainHiddenLateOutcomesForActiveCall(change.voiceSessionId, connection.connectionEpoch);
           const eligible = ledger.eligibleDelegation(
@@ -9812,20 +10149,41 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         service.publish,
       );
     },
-    /** Read bounded RAM-only Analysis Mode Q&A takeaway before plain Exit discards the ephemeral epoch. */
+    analysisScratchpad: analysisCoordinator?.scratchpad,
+    /** Read bounded RAM-only Analysis Mode findings before plain Exit discards the ephemeral epoch. */
     getAnalysisExitTakeaway(sessionId: string): string | undefined {
       if (sessionTrustTier(sessionId) !== "owner") return undefined;
       return analysisCoordinator?.takeaway(sessionId);
     },
-    /** Signal active session clients right before sending an authorized Analysis Mode readout so client audio gates open cleanly. */
+    /** Signal active session clients right before sending an authorized Analysis Mode readout (or cancelling an idle pre-open) so client audio gates stay turn-synchronized. */
     notifyAnalysisReadoutReady(ready: LiveAnalysisReadoutReady): void {
       if (sessionTrustTier(ready.voiceSessionId) !== "owner") return;
       const connection = openAiConnections.get(ready.voiceSessionId);
       if (!connection || connection.providerSessionId !== ready.providerSessionId) return;
+      const analysisEpoch =
+        ready.analysisEpoch ??
+        analysisEpochBySession.get(ready.voiceSessionId) ??
+        analysisCoordinator?.epoch(ready.voiceSessionId);
+      const action = ready.action ?? "open";
       service.broadcastAnalysisReadoutReady(ready.voiceSessionId, {
         connectionEpoch: connection.connectionEpoch,
+        ...(analysisEpoch !== undefined ? { analysisEpoch } : {}),
         querySeq: ready.querySeq,
+        action,
       });
+      if (action === "open") {
+        analysisSelfDiagnostics?.recordReadoutAuthorized(ready.voiceSessionId, ready.querySeq, {
+          analysisEpoch,
+        });
+        refreshCompanion(ready.voiceSessionId, analysisEpoch);
+      } else if (action === "cancel") {
+        analysisSelfDiagnostics?.recordAudioGateEvent(ready.voiceSessionId, {
+          phase: "muted",
+          reason: "readout_cancelled",
+          querySeq: ready.querySeq,
+          analysisEpoch,
+        });
+      }
     },
     /** Route a spoken Analysis Mode question to the session's ephemeral Analysis Brain. */
     async handleAnalysisQuestion(question: LiveAnalysisQuestion): Promise<string | undefined> {
@@ -9839,168 +10197,171 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       if (!connection || connection.providerSessionId !== question.providerSessionId)
         return "No active call found for this session.";
 
-      const buildSessionBinding = () => {
-        const ctx = connection.toolContext;
-        if (!ctx) return undefined;
-        const scope = {
-          ...ctx,
-          taskId: `analysis-replay:${sessionId}`,
-          dispatchId: `analysis-replay:${sessionId}`,
-        };
-        return service.bindOperatorTools(
-          scope,
-          "user",
-          Promise.resolve(true),
-          () => !closing && analysisCoordinator.isActive(sessionId),
-          undefined,
-          undefined,
-          true,
-          false,
-          externalPhoneBindOptions(sessionId),
-        );
-      };
-
-      const getSessionState = async (): Promise<AnalysisSessionStateSnapshot> => {
-        const live = options.openAiRealtime?.callStateSnapshot?.(sessionId);
-        const mode = connection.toolContext
-          ? desktopAccess?.mode(connection.toolContext)
-          : undefined;
-        const activeTask = slot.task?.sessionId === sessionId ? slot.task : undefined;
-        const waiting =
-          connection.state === "ready" && connection.offer
-            ? { state: "offered", instruction: connection.offer.instruction }
-            : (() => {
-                const held = queuedTask(sessionId);
-                return held ? { state: "queued", instruction: held.instruction } : null;
-              })();
-        const binding = buildSessionBinding();
-        const availableReplayTools = (binding?.tools ?? [])
-          .map((t) => t.name)
-          .filter((name) => !(/retain/iu.test(name) && /(?:hindsight|memory)/iu.test(name)));
-        const boundSessionTools = inspectNormalSessionToolNames(sessionId, connection);
-        const voiceCallControls = {
-          endVoiceCallBoundOnOperator: boundSessionTools.includes(endVoiceCallToolName),
-          gatewayHangupRoutingEnabled: !isPhoneCallSessionId(sessionId),
-          spokenFarewellClientActive: true,
-        };
-        const pluginSnapshot = options.brainSubagents
-          ? {
-              enabled: (
-                await options.brainSubagents.listPlugins(sessionId, undefined, {
-                  includeDisabled: false,
-                  isPhoneCallSession: isPhoneCallSessionId(sessionId),
-                })
-              ).map((p) => ({
-                name: p.name,
-                displayName: p.displayName,
-                permissionTier: p.permissionTier,
-                oauthStatus: p.oauthStatus,
-              })),
-              activeSubagents: options.brainSubagents
-                .listSubagents(sessionId, {
-                  includeClosed: false,
-                  isPhoneCallSession: isPhoneCallSessionId(sessionId),
-                })
-                .map((a) => ({
-                  agentId: a.agentId,
-                  taskName: a.taskName,
-                  agentType: a.agentType,
-                  plugins: a.plugins,
-                  status: a.status,
-                })),
-            }
-          : undefined;
-        const callRollup = ledger.usage.callRollup(sessionId);
-        const locale = sessionLocale(sessionId);
-        return {
-          sessionId,
-          analysisMode: live?.analysisMode ?? analysisCoordinator.isActive(sessionId),
-          standby: live?.standby ?? connection.standby === true,
-          register: live?.register ?? null,
-          liveContextUsageRatio: live?.liveContextUsageRatio ?? null,
-          clock: buildAnalysisLocalClock(Date.now(), undefined, locale),
-          desktopAccess: {
-            mode: mode ?? "off",
-            expired: false,
-            held:
-              spokenDesktop !== undefined &&
-              activeTask?.commandId === spokenDesktop.run.id &&
-              !spokenDesktop.run.dispatchable(),
-          },
-          camera: {
-            active: options.camera?.isOn(sessionId) ?? false,
-            spatial: summarizeFramePose(options.camera?.latestPose(sessionId)) ?? null,
-          },
-          tasks: {
-            active: activeTask
-              ? {
-                  taskId: activeTask.taskId,
-                  commandId: activeTask.commandId,
-                  instruction: activeTask.instruction,
-                  state: activeTask.state,
-                }
-              : null,
-            waiting,
-          },
-          ...(pluginSnapshot && { plugins: pluginSnapshot }),
-          callCost: {
-            totalCostUsd: callRollup.totalCostUsd,
-            voiceCostUsd: callRollup.voiceCostUsd,
-            llmCostUsd: callRollup.llmCostUsd,
-            voiceActiveSeconds: callRollup.voice.activeSeconds,
-            voicePausedSeconds: callRollup.voice.pausedSeconds,
-            totalTokens: callRollup.totalTokens,
-            cachedInputTokens: callRollup.cachedInputTokens,
-            subscriptionTokens: callRollup.subscriptionTokens,
-            callCostFormatted: formatAnalysisCost(
-              callRollup.totalCostUsd,
-              sessionLocale(sessionId),
-            ),
-            callDurationFormatted: formatAnalysisDuration(
-              callRollup.voice.activeSeconds,
-              sessionLocale(sessionId),
-            ),
-          },
-          availableReplayTools,
-          boundSessionTools,
-          voiceCallControls,
-          ...(live?.voiceTriggers ? { voiceTriggers: live.voiceTriggers } : {}),
-        };
-      };
-
-      const answer = await analysisCoordinator.ask(sessionId, question.text, {
-        model: cfg.model,
-        locale: sessionLocale(sessionId),
-        turnLedger,
-        flightRecorder: cfg.flightRecorder,
-        spatialTrace: cfg.spatialTrace,
-        contextLedger,
-        liveVideoInspector: { inspect: (sid) => service.inspectLiveVideo(sid) },
-        subagents: options.brainSubagents
-          ? {
-              list: (sid, opts) =>
-                options.brainSubagents!.listSubagents(sid, {
-                  ...opts,
-                  isPhoneCallSession: isPhoneCallSessionId(sid),
-                }),
-              inspect: (sid, aid, opts) =>
-                options.brainSubagents!.inspectSubagent(sid, aid, {
-                  ...opts,
-                  isPhoneCallSession: isPhoneCallSessionId(sid),
-                }),
-            }
-          : undefined,
-        usage: {
-          callRollup: (sid) => ledger.usage.callRollup(sid),
-          monthlyRollup: (month) => ledger.usage.monthlyRollup(month),
-        },
-        workGraph: options.workGraph
-          ? { snapshot: (sid) => options.workGraph!.snapshot(sid) }
-          : undefined,
-        getSessionState,
-        getSessionToolBinding: buildSessionBinding,
+      const analysisEpoch =
+        question.analysisEpoch ??
+        analysisEpochBySession.get(sessionId) ??
+        analysisCoordinator.epoch(sessionId) ??
+        1;
+      const querySeq =
+        question.querySeq ??
+        (() => {
+          const next = (analysisFallbackQuerySeqBySession.get(sessionId) ?? 0) + 1;
+          analysisFallbackQuerySeqBySession.set(sessionId, next);
+          return next;
+        })();
+      const dispatchedAtMs = question.dispatchedAtMs ?? Date.now();
+      const recognitionToDispatchMs =
+        question.recognitionCompletedAtMs !== undefined
+          ? Math.max(0, Math.round(dispatchedAtMs - question.recognitionCompletedAtMs))
+          : null;
+      analysisSelfDiagnostics?.beginQuery(sessionId, {
+        analysisEpoch,
+        querySeq,
+        startedAtMs: dispatchedAtMs,
+        recognitionToDispatchMs,
+        swapOutcome: question.swapOutcome,
       });
-      return answer.ok ? answer.text : answer.reason;
+
+      const selection = analysisCompanion.getSelection(sessionId);
+      let snapshotPluginInventoryCaptured = false;
+      const buildSessionBinding = () => buildAnalysisReplayBinding(sessionId, connection);
+      const getSessionState = () =>
+        buildAnalysisSessionStateSnapshot(
+          sessionId,
+          connection,
+          (pluginInventoryMs) => {
+            if (snapshotPluginInventoryCaptured) return;
+            snapshotPluginInventoryCaptured = true;
+            analysisSelfDiagnostics?.recordStages(
+              sessionId,
+              querySeq,
+              { pluginInventoryMs },
+              { analysisEpoch },
+            );
+          },
+          selection,
+        );
+
+      try {
+        const answer = await analysisCoordinator.ask(sessionId, question.text, {
+          model: cfg.model,
+          locale: sessionLocale(sessionId),
+          turnLedger,
+          contextLedger,
+          companion: selection
+            ? {
+                selectedTurnId: selection.selectedTurnId,
+                selectionExpired: selection.selectionExpired,
+                async selectTurn(input) {
+                  if (
+                    analysisCompanion.getSelection(sessionId)?.revision !== selection.revision ||
+                    analysisCompanion.getSelection(sessionId)?.connectionEpoch !==
+                      selection.connectionEpoch ||
+                    analysisEpochBySession.get(sessionId) !== analysisEpoch ||
+                    openAiConnections.get(sessionId) !== connection
+                  )
+                    return { ok: false, reason: "Selection is no longer current." };
+                  const selected = await analysisCompanion.selectFromAssistant(sessionId, input);
+                  if (!selected.ok) {
+                    return { ok: false, reason: selected.reason };
+                  }
+                  selection.selectedTurnId = selected.message.selectedTurnId;
+                  if (selection.selectedTurnId !== null) delete selection.selectionExpired;
+                  selection.selectedView = selected.message.selectedView ?? selection.selectedView;
+                  selection.revision = selected.message.revision;
+                  service.broadcastAnalysisCompanion(sessionId, selected.message);
+                  return {
+                    ok: true,
+                    selectedTurnId: selected.message.selectedTurnId,
+                    selectedView: selected.message.selectedView,
+                    revision: selected.message.revision,
+                  };
+                },
+              }
+            : undefined,
+          flightRecorder: cfg.flightRecorder,
+          spatialTrace: cfg.spatialTrace,
+          liveVideoInspector: { inspect: (sid) => service.inspectLiveVideo(sid) },
+          subagents: options.brainSubagents
+            ? {
+                list: (sid, opts) =>
+                  options.brainSubagents!.listSubagents(sid, {
+                    ...opts,
+                    isPhoneCallSession: isPhoneCallSessionId(sid),
+                  }),
+                inspect: (sid, aid, opts) =>
+                  options.brainSubagents!.inspectSubagent(sid, aid, {
+                    ...opts,
+                    isPhoneCallSession: isPhoneCallSessionId(sid),
+                  }),
+              }
+            : undefined,
+          usage: {
+            callRollup: (sid) => ledger.usage.callRollup(sid),
+            monthlyRollup: (month) => ledger.usage.monthlyRollup(month),
+          },
+          workGraph: options.workGraph
+            ? { snapshot: (sid) => options.workGraph!.snapshot(sid) }
+            : undefined,
+          selfDiagnostics: analysisSelfDiagnostics,
+          timing: analysisSelfDiagnostics
+            ? {
+                onSnapshotBuilt: (snapshotBuildMs) => {
+                  snapshotPluginInventoryCaptured = true;
+                  analysisSelfDiagnostics.recordStages(
+                    sessionId,
+                    querySeq,
+                    { snapshotBuildMs },
+                    { analysisEpoch },
+                  );
+                },
+                onBrainFirstToken: (brainTimeToFirstTokenMs) => {
+                  analysisSelfDiagnostics.recordStages(
+                    sessionId,
+                    querySeq,
+                    { brainTimeToFirstTokenMs },
+                    { analysisEpoch },
+                  );
+                },
+                onBrainFinished: (brainTotalMs, brainCompletedAtMs) => {
+                  analysisSelfDiagnostics.recordStages(
+                    sessionId,
+                    querySeq,
+                    { brainTotalMs },
+                    { analysisEpoch, brainCompletedAtMs },
+                  );
+                },
+                onToolCall: (timing) => {
+                  analysisSelfDiagnostics.recordToolCall(sessionId, querySeq, timing, {
+                    analysisEpoch,
+                  });
+                },
+              }
+            : undefined,
+          getSessionState,
+          getSessionToolBinding: buildSessionBinding,
+        });
+        if (answer.ok) {
+          analysisSelfDiagnostics?.finishQuery(sessionId, querySeq, "completed", { analysisEpoch });
+        } else if (answer.cancelled) {
+          analysisSelfDiagnostics?.finishQuery(sessionId, querySeq, "cancelled", {
+            analysisEpoch,
+            note: "query_cancelled",
+          });
+        } else {
+          analysisSelfDiagnostics?.finishQuery(sessionId, querySeq, "failed", {
+            analysisEpoch,
+            note: "brain_failed",
+          });
+        }
+        return answer.ok ? answer.text : answer.reason;
+      } catch (error) {
+        analysisSelfDiagnostics?.finishQuery(sessionId, querySeq, "failed", {
+          analysisEpoch,
+          note: "ask_threw",
+        });
+        throw error;
+      }
     },
     /** Attach a per-call PhoneTrustGate to a voice session so routing, scrubbing, and sandboxing enforce its state. */
     registerPhoneTrustGate(
@@ -10445,12 +10806,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     handleOpenAiSidebandReconnected,
     broadcastCallCostUpdated: service.broadcastCallCostUpdated,
     broadcastWorkGraphChanged: service.broadcastWorkGraphChanged,
+    analysisCompanion,
     pendingApprovalNodes: service.pendingApprovalNodes,
     outboundErrands: outboundErrands!,
     watchRules,
     callEpisodes,
     handleInstantConnectTicketInvalidated,
     handleInstantConnectTicketReplaced,
+    analysisSelfDiagnostics,
     async close() {
       closing = true;
       episodeRefinerAbort.abort();
@@ -10458,9 +10821,15 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       if (ownsOutboundErrands) outboundErrands?.close();
       unsubscribeWorkGraph?.();
       unsubscribePlugins?.();
+      options.openAiRealtime?.setCallClosedObserver?.(undefined);
       if (turnLedger) options.openAiRealtime?.setCausalObserver?.(undefined);
       turnLedger?.close();
+      unsubscribeAnalysisTelemetry?.();
       await analysisCoordinator?.close().catch((error: unknown) => options.onError?.(error));
+      analysisSelfDiagnostics?.close();
+      analysisFallbackQuerySeqBySession.clear();
+      analysisEpochBySession.clear();
+      analysisCompanion.clearAll();
       await btwCoordinator?.close().catch((error: unknown) => options.onError?.(error));
       await options.brainSubagents?.close().catch((error: unknown) => options.onError?.(error));
       contextLedger?.close();

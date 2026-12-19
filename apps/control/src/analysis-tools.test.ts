@@ -2,6 +2,8 @@ import { createHash } from "node:crypto";
 import { expect, test } from "bun:test";
 import { desktopObservation, type OperatorToolBinding } from "@overseer/operator-contract";
 import { z } from "zod";
+import { AnalysisTurnLedger } from "./analysis-turn-ledger.ts";
+import { AnalysisScratchpad } from "./analysis-scratchpad.ts";
 import { SpatialTraceRing } from "./analysis-spatial-trace.ts";
 import {
   ANALYSIS_BRAIN_SYSTEM_PROMPT,
@@ -122,7 +124,9 @@ test("inspect tools return grounded JSON and reject extra or invalid arguments",
     "inspect_usage_cost",
     "inspect_work_graph",
     "inspect_session_state",
+    "inspect_analysis_performance",
     "replay_tool",
+    "select_analysis_turn",
   ]);
   for (const tool of binding.tools) expect(tool.validateRawArguments).toBe(true);
 
@@ -264,6 +268,38 @@ test("replay_tool invokes an allowed bound tool and returns a sanitized outcome 
   });
 });
 
+test("scratchpad tools validate arguments, scrub output, and reject aborted mutations", async () => {
+  const pad = new AnalysisScratchpad();
+  pad.resetEpoch(snapshot.sessionId, 1);
+  const binding = createAnalysisToolBinding(
+    depsWith({
+      getScratchpad: () => pad,
+      getSecrets: () => ["sensitive-value"],
+    }),
+  );
+  const input = { label: "camera", summary: "sensitive-value" };
+  expect(
+    await binding.invoke("pin_analysis_finding", { ...input, certainty: "likely" }, call),
+  ).toMatchObject({ ok: false, code: "INVALID_ARGUMENTS" });
+  expect(await binding.invoke("pin_analysis_finding", input, call)).toMatchObject({
+    ok: true,
+    pin: { summary: "[redacted]", certainty: "uncertain" },
+  });
+  expect(
+    await binding.invoke(
+      "discard_analysis_finding",
+      { discardAll: true },
+      { ...call, signal: AbortSignal.abort() },
+    ),
+  ).toMatchObject({ ok: false });
+  const result = await binding.invoke("summarize_analysis_findings", {}, call);
+  expect(result).toMatchObject({
+    confirmed: [],
+    uncertain: [{ label: "camera", summary: "[redacted]" }],
+  });
+  pad.close();
+});
+
 test("replay_tool blocks recursive analysis tools and Hindsight memory writes", async () => {
   let invoked = 0;
   const sessionBinding: OperatorToolBinding = {
@@ -287,6 +323,9 @@ test("replay_tool blocks recursive analysis tools and Hindsight memory writes", 
     "memory_retain",
     "hindsight_retain",
     "hindsight_memory_retain",
+    "pin_analysis_finding",
+    "discard_analysis_finding",
+    "summarize_analysis_findings",
     "inspect_flight_recorder",
     "inspect_spatial_history",
     "inspect_session_state",
@@ -1619,4 +1658,129 @@ test("runtime wires service.inspectLiveVideo into analysisCoordinator.ask", asyn
   expect(runtimeSource).toContain(
     "liveVideoInspector: { inspect: (sid) => service.inspectLiveVideo(sid) }",
   );
+});
+
+test("spoken inspectors follow a tapped turn unless the question explicitly selects another", async () => {
+  const ledger = new AnalysisTurnLedger();
+  try {
+    const older = ledger.startTurn("session-a", { heardTranscript: "Older" })!;
+    const latest = ledger.startTurn("session-a", { heardTranscript: "Latest" })!;
+    const selectors: unknown[] = [];
+    const binding = createAnalysisToolBinding(
+      depsWith({
+        turnLedger: ledger,
+        companion: {
+          selectedTurnId: latest,
+          selectTurn: ({ turnId }) => ({ ok: true, selectedTurnId: turnId }),
+        },
+        contextLedger: {
+          inspect(_id, selection) {
+            selectors.push(selection);
+            return { available: false, atTurn: null, unknowns: [] };
+          },
+        },
+      }),
+    );
+    expect(await binding.invoke("select_analysis_turn", { turnId: older }, call)).toMatchObject({
+      ok: true,
+    });
+    expect(await binding.invoke("inspect_turn", {}, call)).toMatchObject({
+      turn: { turnId: older },
+    });
+    expect(await binding.invoke("inspect_turn", { offsetFromLatest: 0 }, call)).toMatchObject({
+      turn: { turnId: latest },
+    });
+    await binding.invoke("inspect_context_at_turn", {}, call);
+    await binding.invoke("inspect_context_at_turn", { turnId: latest }, call);
+    expect(selectors).toEqual([{ turnId: older }, { turnId: latest }]);
+    const expired = createAnalysisToolBinding(
+      depsWith({
+        turnLedger: ledger,
+        companion: {
+          selectedTurnId: null,
+          selectionExpired: true,
+          selectTurn: () => ({ ok: false }),
+        },
+      }),
+    );
+    expect(await expired.invoke("inspect_turn", {}, call)).toMatchObject({
+      available: false,
+      turn: null,
+    });
+    expect(await expired.invoke("inspect_turn", { offsetFromLatest: 0 }, call)).toMatchObject({
+      turn: { turnId: latest },
+    });
+  } finally {
+    ledger.close();
+  }
+});
+
+test("select_analysis_turn syncs assistant highlight, blocks recursive replay, and exposes selectedTurnId in snapshot", async () => {
+  const calls: Array<{ turnId: string | null; view?: string }> = [];
+  const binding = createAnalysisToolBinding(
+    depsWith({
+      companion: {
+        selectTurn(input) {
+          calls.push(input);
+          return {
+            ok: true,
+            selectedTurnId: input.turnId,
+            selectedView: input.view ?? "inspector",
+            revision: 3,
+          };
+        },
+      },
+      getSessionState: () => ({
+        sessionId: "session-a",
+        analysisMode: true,
+        standby: false,
+        desktopAccess: { mode: "read", expired: false, held: false },
+        camera: { active: false },
+        tasks: {},
+        availableReplayTools: [],
+        selectedTurnId: "turn-42",
+        selectedView: "inspector",
+      }),
+    }),
+  );
+
+  expect(
+    await binding.invoke("select_analysis_turn", { turnId: "turn-42", view: "inspector" }, call),
+  ).toEqual({
+    ok: true,
+    selectedTurnId: "turn-42",
+    selectedView: "inspector",
+    revision: 3,
+  });
+  expect(calls).toEqual([{ turnId: "turn-42", view: "inspector" }]);
+
+  expect(
+    await binding.invoke(
+      "replay_tool",
+      { toolName: "select_analysis_turn", reason: "recursive test" },
+      call,
+    ),
+  ).toMatchObject({
+    ok: false,
+    outcome: "denied",
+    code: "ANALYSIS_TOOL_BLOCKED",
+  });
+
+  const turnSnapshot = await buildAnalysisTurnSnapshot(
+    depsWith({
+      getSessionState: () => ({
+        sessionId: "session-a",
+        analysisMode: true,
+        standby: false,
+        desktopAccess: { mode: "read", expired: false, held: false },
+        camera: { active: false },
+        tasks: {},
+        availableReplayTools: [],
+        selectedTurnId: "turn-42",
+        selectedView: "inspector",
+      }),
+    }),
+  );
+  expect(turnSnapshot).toContain('"selectedTurnId":"turn-42"');
+  expect(turnSnapshot).toContain('"selectedView":"inspector"');
 });

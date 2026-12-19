@@ -102,6 +102,7 @@ type ContextSnapshot = Omit<AnalysisContextAtTurnRecord, "turnId" | "turnSeq">;
 type Session = {
   seq: number;
   pendingResponse: boolean;
+  provisional?: { replyId: number; snapshot: ContextSnapshot; toolHash: string };
   turns: { record: AnalysisContextAtTurnRecord; toolHash: string; replyId?: number }[];
   replyTurns: Map<number, string>;
   retrievals: Retrieval[];
@@ -232,24 +233,40 @@ export class AnalysisContextLedger {
       this.#closed ||
       !id ||
       fields.analysis ||
-      (type !== "turn.start" && type !== "call.compacted" && type !== "call.analysis")
+      (type !== "turn.start" &&
+        type !== "turn.discard" &&
+        type !== "call.compacted" &&
+        type !== "call.analysis")
     )
       return;
     const session = this.#session(id);
+    if (type === "turn.discard" || type === "call.analysis" || fields.role === "user") {
+      session.provisional = undefined;
+      session.pendingResponse = type === "turn.start" && fields.role === "user";
+      return;
+    }
     if (type === "call.compacted") {
       session.compaction = {
         lastCompactionAtMs: this.clock(),
         beforeRatio: ratio(fields.before),
         afterRatio: ratio(fields.after),
       };
-    } else if (type === "call.analysis") session.pendingResponse = false;
-    else if (fields.role === "user") session.pendingResponse = true;
-    else if (fields.role === "assistant" && session.pendingResponse) {
+    } else if (fields.role === "assistant" && session.pendingResponse) {
       session.pendingResponse = false;
       const replyId =
         typeof fields.replyId === "number" && Number.isSafeInteger(fields.replyId)
           ? fields.replyId
           : undefined;
+      if (fields.provisional) {
+        const current = this.#snapshot(id, session);
+        if (
+          replyId !== undefined &&
+          current &&
+          !current.snapshot.instructionCategories.includes("analysis")
+        )
+          session.provisional = { replyId, ...current };
+        return;
+      }
       const boundTurnId = replyId !== undefined ? session.replyTurns.get(replyId) : undefined;
       this.capture(id, boundTurnId, { replyId, allowFollowUp: boundTurnId !== undefined });
     }
@@ -261,6 +278,16 @@ export class AnalysisContextLedger {
     const seq = Number(turnId.split(":").at(-1));
     if (!Number.isSafeInteger(seq) || seq < 1 || turnId !== `turn:${id}:${seq}`) return;
     const session = this.#session(id);
+    const held = session.provisional;
+    if (held?.replyId === replyId) {
+      session.provisional = undefined;
+      session.turns.push({
+        replyId,
+        toolHash: held.toolHash,
+        record: { ...held.snapshot, turnId, turnSeq: seq },
+      });
+      if (session.turns.length > maxItems) session.turns.shift();
+    }
     session.replyTurns.delete(replyId);
     session.replyTurns.set(replyId, turnId);
     if (session.replyTurns.size > maxItems)
@@ -317,14 +344,16 @@ export class AnalysisContextLedger {
     // A spoken result can follow an acknowledgement without another user turn.
     session.pendingResponse = true;
     session.results.push(delivery);
-    for (const { record } of session.turns) {
+    const appendTiming = (record: ContextSnapshot) => {
       if (record.taskResultsTiming.length < maxItems)
         record.taskResultsTiming.push(timing(delivery, record.capturedAtMs));
       else if (!record.unknowns.includes("later_results_omitted")) {
         record.unknowns.push("later_results_omitted");
         record.evidenceGrounding = grounding(record);
       }
-    }
+    };
+    for (const { record } of session.turns) appendTiming(record);
+    if (session.provisional) appendTiming(session.provisional.snapshot);
     if (session.results.length > maxItems) {
       session.results.shift();
       session.truncated = true;

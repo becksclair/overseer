@@ -31,6 +31,7 @@ class FakeSocket {
 async function setupAnalysisCall(
   options: {
     assistantName?: string;
+    recordCalls?: boolean;
     onAnalysisQuestion?: (q: LiveAnalysisQuestion) => Promise<string | undefined>;
     timing?: Partial<NonNullable<ConstructorParameters<typeof OpenAiLiveGateway>[0]["timing"]>>;
   } = {},
@@ -48,6 +49,7 @@ async function setupAnalysisCall(
 
   const gateway = new OpenAiLiveGateway({
     apiKey: "test-key",
+    recordCalls: options.recordCalls,
     timing: {
       userTurnGapMs: 15,
       assistantTurnGapMs: 15,
@@ -307,7 +309,7 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
       "Detected tired at 0.72.",
     ]);
 
-    // Plain exit restores voice, pre-analysis register, affect standing instruction, and unfreezes affect/watch.
+    // Legacy exit restores the register but quarantines the peer until hangup.
     const sentBeforeExit = ctx.socket.sent.length;
     await ctx.speakUser("Kate, exit analysis mode.");
     expect(ctx.gateway.isAnalysisMode("sess-analysis")).toBe(false);
@@ -335,11 +337,11 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
           String(m.content).includes("Tone guidance, replacing any earlier tone guidance:"),
       ),
     ).toBe(true);
-    // Watch update queued during analysis mode flushes after exit.
+    // Without a clean replacement, the old provider must not receive ordinary updates.
     expect(exitMessages.some((m) => String(m.content ?? "").includes("CI failed on main"))).toBe(
-      true,
+      false,
     );
-    // Identity hints are unfrozen after exit, and plain exit also excludes Analysis Mode turns from recentDialogue.
+    expect(ctx.gateway.isPrivateHandoff("sess-analysis")).toBe(true);
     expect(ctx.gateway.recentDialogue("sess-analysis", 12).map((t) => t.text)).toEqual([
       "Hey, rough morning over here.",
       "Tell me what happened.",
@@ -350,7 +352,7 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
         kind: "identity",
         text: "There are 2 people in frame. The user (Bex) is on the right.",
       }),
-    ).toBe(true);
+    ).toBe(false);
     ctx.gateway.closeCall("sess-analysis");
   });
 
@@ -388,6 +390,34 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
       "Sounds good, what are you thinking?",
     ]);
     ctx.gateway.closeCall("sess-analysis");
+  });
+
+  test("a recorded provider cannot enter private analysis without isolated selftest consent", async () => {
+    const ctx = await setupAnalysisCall({ recordCalls: true });
+    expect(ctx.gateway.setAnalysisMode("sess-analysis", true)).toBe(false);
+    expect(ctx.modeChanges).toEqual([]);
+    await ctx.speakUser("Kate, freeze all motor functions.");
+    expect(JSON.stringify(ctx.socket.sent)).toMatch(/recording/i);
+    expect(ctx.gateway.isAnalysisMode("sess-analysis")).toBe(false);
+    ctx.gateway.closeAll();
+  });
+
+  test("a non-swapping fallback never lets a contaminated provider resume ordinary work", async () => {
+    const ctx = await setupAnalysisCall({
+      timing: { callEndNoSpeechMs: 100, callEndMaxWaitMs: 150 },
+    });
+    ctx.gateway.setAnalysisMode("sess-analysis", true, { source: "ui" });
+    await ctx.speakUser("private-fallback-question");
+    ctx.gateway.setAnalysisMode("sess-analysis", false, { source: "ui", forget: true });
+    ctx.emitUserDelta("private-fallback-user");
+    ctx.emitAssistantDelta("private-fallback-reply");
+    ctx.socket.emit({ type: "session.delegation.created", delegation: { id: "del-late" } });
+    await Bun.sleep(185);
+    expect(ctx.gateway.callStateSnapshot("sess-analysis")).toBeUndefined();
+    expect(ctx.classifyCalls).toEqual([]);
+    expect(ctx.functionCalls).toEqual([]);
+    expect(JSON.stringify(ctx.diagnostics)).not.toContain("private-fallback");
+    expect(ctx.turns.filter((turn) => !turn.analysis)).toEqual([]);
   });
 
   test("programmatic UI toggle enters and exits with forget option", async () => {
@@ -788,29 +818,30 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
     expect(exitTriggerDiag?.rawText).toBeUndefined();
     expect(exitTriggerDiag?.strippedTags).toBeUndefined();
 
-    await ctx.speakUser("[sigh ]Cate, please, all motor functions");
-    expect(ctx.gateway.isAnalysisMode("sess-analysis")).toBe(true);
+    ctx.gateway.closeCall("sess-analysis");
+    const fresh = await setupAnalysisCall();
+    await fresh.speakUser("[sigh ]Cate, please, all motor functions");
+    expect(fresh.gateway.isAnalysisMode("sess-analysis")).toBe(true);
     expect(
-      ctx.gateway.callStateSnapshot("sess-analysis")?.voiceTriggers.recentEvaluations.at(-1),
+      fresh.gateway.callStateSnapshot("sess-analysis")?.voiceTriggers.recentEvaluations.at(-1),
     ).toMatchObject({
       matched: true,
       kind: "enter",
       via: "direct",
       strippedTags: ["[sigh ]"],
     });
-    ctx.gateway.closeCall("sess-analysis");
+    fresh.gateway.closeCall("sess-analysis");
   });
 
   test("split-address handles assistant onset flush, turn-start window, bare name pause in analysis, expiry, intervening turn, and standby", async () => {
-    const ctx = await setupAnalysisCall({
-      timing: {
-        userTurnGapMs: 260,
-        analysisPhraseGapMs: 25,
-        analysisQuestionGapMs: 25,
-        analysisAddressWindowMs: 140,
-        assistantTurnGapMs: 25,
-      },
-    });
+    const timing = {
+      userTurnGapMs: 260,
+      analysisPhraseGapMs: 25,
+      analysisQuestionGapMs: 25,
+      analysisAddressWindowMs: 140,
+      assistantTurnGapMs: 25,
+    };
+    let ctx = await setupAnalysisCall({ timing });
 
     // 1. Bare "Cate" followed immediately by assistant "Mhm." before userTurnGapMs elapses flushes
     //    "Cate" so the next turn does not concatenate into "CateEnter analysis mode".
@@ -845,6 +876,8 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
     expect(ctx.questions).toHaveLength(0);
     expect(ctx.gateway.isAnalysisMode("sess-analysis")).toBe(false);
 
+    ctx.gateway.closeCall("sess-analysis");
+    ctx = await setupAnalysisCall({ timing });
     // 3. Turn-start window semantics: a split-address exit started inside analysisAddressWindowMs
     //    remains valid even when userTurnGapMs settle time finishes after the window elapses.
     ctx.gateway.setAnalysisMode("sess-analysis", true, { source: "ui" });
@@ -866,6 +899,8 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
       via: "split_address",
     });
 
+    ctx.gateway.closeCall("sess-analysis");
+    ctx = await setupAnalysisCall({ timing });
     // 4. True expiry after analysisAddressWindowMs rejects standalone trigger with priorAddressAgeMs.
     ctx.emitUserDelta("Cate");
     await Bun.sleep(300);
@@ -982,7 +1017,7 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
           d.type === "analysis.query" &&
           d.analysis === true &&
           d.stage === "failed" &&
-          d.error === "inspector timeout",
+          d.error === undefined,
       ),
     ).toBe(true);
     expect(
@@ -1985,19 +2020,24 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
     expect(ctx.gateway.isAnalysisMode("sess-analysis")).toBe(false);
     expect(ctx.modeChanges.at(-1)).toMatchObject({ active: false, forget: true, source: "voice" });
 
-    ctx.gateway.setAnalysisMode("sess-analysis", true, { source: "ui" });
-    ctx.socket.sent.length = 0;
-    ctx.socket.emit({
+    expect(ctx.gateway.setAnalysisMode("sess-analysis", true)).toBe(false);
+    ctx.gateway.closeCall("sess-analysis");
+    const fresh = await setupAnalysisCall();
+    fresh.gateway.setAnalysisMode("sess-analysis", true, { source: "ui" });
+    fresh.socket.sent.length = 0;
+    fresh.socket.emit({
       type: "session.delegation.created",
       event_id: "ev-del-orphan-silent",
       delegation: { id: "del-orphan-silent", type: "delegation", target: "client" },
     });
-    ctx.emitUserDelta("What tools do you have?");
-    const orphanThinking = ctx.socket.sent.filter((msg) => msg.type === "session.thinking.append");
+    fresh.emitUserDelta("What tools do you have?");
+    const orphanThinking = fresh.socket.sent.filter(
+      (msg) => msg.type === "session.thinking.append",
+    );
     expect(orphanThinking).toHaveLength(1);
     expect(orphanThinking[0]?.delegation_id).toBe("del-orphan-silent");
 
-    ctx.gateway.closeCall("sess-analysis");
+    fresh.gateway.closeCall("sess-analysis");
   });
 
   test("retries failed silent restraint note after sideband reconnect and stamps recordings with monotonic session startedAt", async () => {
@@ -2015,6 +2055,7 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
       onFunctionCall: () => {},
       classify: async () => "none",
       recordCalls: true,
+      allowAnalysisRecording: true,
       timing: {
         userTurnGapMs: 80,
         analysisPhraseGapMs: 30,
@@ -2242,6 +2283,371 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
     gateway.closeCall("sess-swap-ctrl");
   });
 
+  const ordinaryRequests = ["work", "cancel", "notes-en", "notes-es", "prefix", "pinned-prefix"];
+  const providerTransitions = [
+    "backchannel",
+    "backchannel-closed",
+    "backchannel-enter",
+    "overlap-tail",
+    "overlap-split",
+    "overlap-start",
+    "enter",
+    "interrupt",
+    "silent",
+    "disconnect",
+    "replacement",
+  ];
+  for (const takeaway of [
+    "Q: private-source | A: private-result",
+    "[confirmed] private-source: private-result",
+  ]) {
+    test.each([...ordinaryRequests, ...providerTransitions])(
+      "clean first %s after " + takeaway,
+      async (action) => {
+        const sockets: FakeSocket[] = [];
+        const offers: string[] = [];
+        const turns: LiveTurn[] = [];
+        const tasks: string[] = [];
+        const changes: LiveAnalysisModeChange[] = [];
+        const diagnostics: unknown[] = [];
+        const gateway = new OpenAiLiveGateway({
+          apiKey: "fake",
+          onDiagnostic: (event) => diagnostics.push(event),
+          onFunctionCall: (call) => {
+            tasks.push(call.name);
+          },
+          activeTask: () =>
+            action === "cancel" || action.endsWith("prefix") ? "existing task" : undefined,
+          classify: async () =>
+            action === "cancel" || action.endsWith("prefix") ? "cancel" : "delegate",
+          onTurn: (turn) => turns.push(turn),
+          onAnalysisModeChanged: (change) => {
+            changes.push(change);
+          },
+          getAnalysisExitTakeaway: () => takeaway,
+          timing: {
+            userTurnGapMs: 10,
+            delegatedTurnGapMs: 10,
+            assistantTurnGapMs: 10,
+            swapParkTimeoutMs: 100,
+            reconnectMinMs: 5,
+            reconnectMaxMs: 10,
+            callEndPlayoutBufferMs: 1,
+          },
+          fetch: async (_url, init) => {
+            offers.push(String(init?.body));
+            return Response.json({
+              session: { id: "live_first_" + offers.length },
+              transport: { sdp: "v=0\r\n" },
+            });
+          },
+          socketFactory: async () => {
+            const socket = new FakeSocket();
+            sockets.push(socket);
+            setTimeout(() => socket.onopen?.(), 0);
+            return socket;
+          },
+        });
+        const sid = "first";
+        const offer = (analysisSwap?: "enter" | "exit", swapGeneration?: number) =>
+          gateway.createCall({
+            voiceSessionId: sid,
+            sdp: "v=0\r\n",
+            supportsAnalysisSwap: true,
+            analysisSwap,
+            swapGeneration,
+            persona: {
+              assistantName: "Kate",
+              voice: "marin",
+              effectiveLiveInstructions: "ordinary-persona",
+            },
+          });
+        try {
+          await offer();
+          gateway.setAnalysisMode(sid, true);
+          await offer("enter", 1);
+          gateway.setAnalysisMode(sid, false);
+          await offer("exit", 2);
+          const say = (delta: string) =>
+            sockets
+              .at(-1)!
+              .emit({ type: "session.input_transcript.delta", start_ms: 10, end_ms: 20, delta });
+          const delegate = () =>
+            sockets.at(-1)!.emit({
+              type: "session.delegation.created",
+              delegation: { id: "del-first", target: "client" },
+            });
+          if (action.startsWith("notes-")) {
+            const request =
+              action === "notes-en" ? "Read my saved notes" : "Léeme las notas guardadas";
+            say(request);
+            delegate();
+            await Bun.sleep(45);
+            expect(changes).toHaveLength(2);
+            expect(tasks).toEqual(["delegate_to_operator"]);
+            expect(turns.map((t) => t.text)).toEqual([request]);
+            expect(offers.join("")).not.toContain("private-source");
+            return;
+          }
+          if (action.startsWith("overlap-")) {
+            const output = (delta: string) =>
+              sockets
+                .at(-1)!
+                .emit({ type: "session.output_transcript.delta", delta, start_ms: 30, end_ms: 40 });
+            if (action !== "overlap-start") output("First");
+            sockets.at(-1)!.emit({ type: "session.input_audio.speech_started" });
+            say("What labeled finding did we keep");
+            output(" answer");
+            await Bun.sleep(32);
+            if (action === "overlap-split") output("Second");
+            if (action !== "overlap-tail")
+              expect(diagnostics).toContainEqual(
+                expect.objectContaining({
+                  type: "turn.start",
+                  role: "assistant",
+                  provisional: true,
+                }),
+              );
+            say(" on the project board?");
+            sockets.at(-1)!.emit({ type: "session.input_audio.speech_stopped" });
+            await Bun.sleep(45);
+            expect(turns.filter((t) => t.role === "assistant").map((t) => t.text)).toEqual([
+              action === "overlap-start" ? "answer" : "First answer",
+              ...(action === "overlap-split" ? ["Second"] : []),
+            ]);
+            return;
+          }
+          if (action.startsWith("backchannel")) {
+            const socket = sockets.at(-1)!;
+            socket.emit({ type: "session.input_audio.speech_started" });
+            const request = "What labeled findings did we keep?";
+            say(request);
+            socket.emit({
+              type: "session.output_transcript.delta",
+              delta: "Hmm, labeled findings",
+              start_ms: 22,
+              end_ms: 25,
+            });
+            await Bun.sleep(35);
+            if (action === "backchannel-closed") socket.emit({ type: "session.closed" });
+            else if (action === "backchannel-enter") gateway.setAnalysisMode(sid, true);
+            else socket.emit({ type: "session.input_audio.speech_stopped" });
+            await Bun.sleep(40);
+            expect(changes.at(-1)?.swapGeneration).toBe(action === "backchannel-closed" ? 2 : 3);
+            expect(
+              JSON.stringify({ diagnostics, turns, recent: gateway.recentDialogue(sid, 12) }),
+            ).not.toContain("labeled findings");
+            expect(turns).toEqual([]);
+            return;
+          }
+          if (action.endsWith("prefix")) {
+            const socket = sockets.at(-1)!;
+            const prefix =
+              action === "prefix" ? "What did we pin" : "What labeled finding did we keep";
+            const rest = " to the project board? Cancel my current task.";
+            socket.emit({ type: "session.input_audio.speech_started" });
+            say(prefix);
+            socket.emit({
+              type: "session.output_transcript.delta",
+              delta: "Hmm",
+              start_ms: 22,
+              end_ms: 25,
+            });
+            if (action === "pinned-prefix") await Bun.sleep(35);
+            say(rest);
+            socket.emit({ type: "session.input_audio.speech_stopped" });
+            delegate();
+            await Bun.sleep(50);
+            expect(changes).toHaveLength(2);
+            expect(turns.filter((t) => t.role === "user").map((t) => t.text)).toEqual([
+              prefix + rest,
+            ]);
+            expect(tasks).toEqual(["cancel_operator_task"]);
+            expect(turns.filter((t) => t.role === "assistant").map((t) => t.text)).toEqual(["Hmm"]);
+            return;
+          }
+          if (action === "disconnect" || action === "replacement") {
+            const old = sockets.at(-1)!;
+            if (action === "disconnect") {
+              old.close();
+              for (let i = 0; i < 50 && sockets.at(-1) === old; i++) await Bun.sleep(5);
+              await Bun.sleep(10);
+            } else {
+              gateway.closeCall(sid);
+              await offer();
+            }
+            expect(sockets.at(-1)).not.toBe(old);
+            say("Read my pinned findings.");
+            await Bun.sleep(45);
+            expect(changes).toHaveLength(2);
+            expect(turns.map((t) => t.text)).toEqual(["Read my pinned findings."]);
+            expect(offers.join("")).not.toContain("private-source");
+            return;
+          }
+          const phrase =
+            action === "enter"
+              ? "Kate, freeze all motor functions."
+              : action === "cancel"
+                ? "Cancel that task."
+                : action === "work"
+                  ? "Kate, remind me to check the mail tomorrow."
+                  : "¿Qué hallazgo etiquetado conservamos? Dame solo la etiqueta y el dato.";
+          if (action === "silent")
+            sockets.at(-1)!.emit({ type: "session.input_audio.speech_started" });
+          say(phrase);
+          if (action !== "enter") delegate();
+          if (action === "silent") {
+            // Even a delegated, complete match waits for the caller to stop, then
+            // the provider's stop edge re-arms the expired quiet timer.
+            await Bun.sleep(35);
+            expect(changes).toHaveLength(2);
+            sockets.at(-1)!.emit({ type: "session.input_audio.speech_stopped" });
+          }
+          await Bun.sleep(50);
+          if (action === "work" || action === "cancel") {
+            expect(tasks).toEqual([
+              action === "work" ? "delegate_to_operator" : "cancel_operator_task",
+            ]);
+            expect(turns.map((t) => t.text)).toEqual([phrase]);
+          } else if (action === "enter") {
+            expect(changes.at(-1)).toMatchObject({ active: true, swapGeneration: 3 });
+            await offer("enter", 3);
+            gateway.setAnalysisMode(sid, false, { forget: true });
+            await offer("exit", 4);
+            expect(offers.join("")).not.toContain("private-source");
+          } else {
+            expect(changes.at(-1)).toMatchObject({ active: false, swapGeneration: 3 });
+            expect(diagnostics).toContainEqual(expect.objectContaining({ type: "turn.discard" }));
+            expect(sockets.at(-1)!.sent).toContainEqual(
+              expect.objectContaining({
+                type: "session.commentary.append",
+                delegation_id: "del-first",
+              }),
+            );
+            await offer("exit", 3);
+            expect(offers.at(-1)).toContain("private-source");
+            expect(offers.at(-1)).not.toContain("ordinary-persona");
+            expect(gateway.isPrivateHandoff(sid)).toBe(true);
+            gateway.enqueueIdleNudge({ voiceSessionId: sid, content: "ordinary-update" });
+            expect(JSON.stringify(sockets.at(-1)!.sent)).not.toContain("ordinary-update");
+            if (action === "interrupt") {
+              say("private-interruption");
+              delegate();
+              expect(sockets.at(-1)!.sent).toContainEqual(
+                expect.objectContaining({
+                  type: "session.commentary.append",
+                  delegation_id: "del-first",
+                }),
+              );
+            }
+            if (action === "silent") await Bun.sleep(120);
+            expect(changes.at(-1)).toMatchObject({ active: false, swapGeneration: 4 });
+            await offer("exit", 4);
+            expect(gateway.isPrivateHandoff(sid)).toBe(false);
+            expect(offers.at(-1)).not.toContain("private-source");
+            expect(turns).toEqual([]);
+            expect(tasks).toEqual([]);
+          }
+          expect(offers[2]).not.toContain("private-source");
+        } finally {
+          gateway.closeAll();
+        }
+      },
+    );
+  }
+
+  test("private swap failure consumes the offer once, seals the old peer and cancels recovery on teardown", async () => {
+    const sockets: FakeSocket[] = [];
+    const offers: string[] = [];
+    const log: unknown[] = [];
+    const gateway = new OpenAiLiveGateway({
+      apiKey: "fake",
+      onFunctionCall: (call) => {
+        log.push(call);
+      },
+      onDiagnostic: (e) => log.push(e),
+      onTurn: (t) => log.push(t),
+      recordCalls: true,
+      getAnalysisExitTakeaway: () => "private-swap-canary",
+      onAnalysisModeChanged: (change) => {
+        log.push(change);
+      },
+      timing: { userTurnGapMs: 10, assistantTurnGapMs: 10, callEndPlayoutBufferMs: 1 },
+      fetch: async (_url, init) => {
+        offers.push(String(init?.body));
+        if (offers.length === 4) return new Response("private-swap-canary", { status: 500 });
+        return Response.json({
+          session: { id: "live_private_" + offers.length },
+          transport: { sdp: "v=0\\r\\n" },
+        });
+      },
+      socketFactory: async () => {
+        const socket = new FakeSocket();
+        sockets.push(socket);
+        setTimeout(() => socket.onopen?.(), 0);
+        return socket;
+      },
+    });
+    const sid = "private-failure";
+    const create = (analysisSwap?: "enter" | "exit", swapGeneration?: number) =>
+      gateway.createCall({
+        voiceSessionId: sid,
+        recordCalls: analysisSwap === "enter" || swapGeneration === 6,
+        sdp: "v=0\r\n",
+        supportsAnalysisSwap: true,
+        analysisSwap,
+        swapGeneration,
+        persona: { assistantName: "Kate", voice: "marin", effectiveLiveInstructions: "Be Kate." },
+      });
+    await create();
+    gateway.setAnalysisMode(sid, true, { source: "ui" });
+    await create("enter", 1);
+    gateway.setAnalysisMode(sid, false, { source: "ui" });
+    await create("exit", 2);
+    const requestReadout = async () => {
+      sockets.at(-1)!.emit({
+        type: "session.input_transcript.delta",
+        delta: "Read my pinned findings.",
+        start_ms: 1,
+        end_ms: 2,
+      });
+      await Bun.sleep(30);
+    };
+    await requestReadout();
+    await expect(create("exit", 3)).rejects.toThrow("Private voice handoff failed");
+    expect(offers[3]).toContain("private-swap-canary");
+
+    sockets.at(-1)!.emit({
+      type: "session.output_transcript.delta",
+      delta: "private-swap-late",
+      start_ms: 1,
+      end_ms: 2,
+    });
+    await create("exit", 3);
+    expect(offers[4]).not.toContain("private-swap");
+    expect(JSON.stringify(log)).not.toContain("private-swap");
+    gateway.setAnalysisMode(sid, true, { source: "ui" });
+    await create("enter", 4);
+    expect(JSON.parse(offers.at(-1)!).session.store).toBeUndefined();
+    gateway.setAnalysisMode(sid, false, { source: "ui" });
+    await create("exit", 5);
+    await requestReadout();
+    await create("exit", 6);
+    expect(JSON.parse(offers.at(-1)!).session.store).toBeUndefined();
+    sockets.at(-1)!.emit({
+      type: "session.output_transcript.delta",
+      delta: "private-swap-teardown",
+      start_ms: 1,
+      end_ms: 2,
+    });
+    gateway.closeCall(sid);
+    const before = log.length;
+    await Bun.sleep(40);
+    expect(log.length).toBe(before);
+    expect(JSON.stringify(log)).not.toContain("private-swap");
+    expect(gateway.callStateSnapshot(sid)).toBeUndefined();
+  });
+
   test("Tier-2 plain Exit carries silent RAM-only takeaway while Exit & forget carries zero takeaway, and onAnalysisReadoutReady precedes commentary append", async () => {
     const sockets: FakeSocket[] = [];
     const createBodies: Array<{ session?: { input?: Array<Record<string, unknown>> } }> = [];
@@ -2340,9 +2746,8 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
       persona,
     });
     const plainExitInput = JSON.stringify(createBodies.at(-1)?.session?.input ?? []);
-    expect(plainExitInput).toContain("<<<takeaway");
-    expect(plainExitInput).toContain("camera was off");
-    expect(plainExitInput).toContain("Never mention analysis mode");
+    expect(plainExitInput).not.toContain("<<<takeaway");
+    expect(plainExitInput).not.toContain("camera was off");
 
     currentTakeaway = "Q: Secret check? | A: Should never survive forget.";
     gateway.setAnalysisMode("sess-takeaway-gw", true, { source: "ui" });

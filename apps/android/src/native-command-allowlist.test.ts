@@ -19,11 +19,14 @@ test("Android native bridge admits only outbound Gemini control messages", async
   expect(commandTypes).toContain('"DraftRespond"');
   expect(commandTypes).toContain('"DraftEdit"');
   expect(commandTypes).toContain('"analysis-mode.set"');
+  expect(commandTypes).toContain('"analysis-mode.select"');
   expect(commandTypes).toContain('"btw.ask"');
   expect(commandTypes).toContain('"btw.cancel"');
   expect(commandTypes).not.toContain('"btw.result"');
   expect(commandTypes).not.toContain('"btw.error"');
   expect(commandTypes).not.toContain('"analysis-mode.result"');
+  expect(commandTypes).not.toContain('"analysis-mode.companion"');
+  expect(commandTypes).not.toContain('"analysis-mode.select.result"');
   expect(commandTypes).not.toContain('"gemini.tool.result"');
   expect(source).not.toContain('type.startsWith("gemini.")');
   expect(source).toContain("clearEnrollment(value, true)");
@@ -37,11 +40,14 @@ test("Android native bridge admits only outbound Gemini control messages", async
   )?.[1];
   expect(iosCommands).toBeDefined();
   expect(iosCommands).toContain('"analysis-mode.set"');
+  expect(iosCommands).toContain('"analysis-mode.select"');
   expect(iosCommands).toContain('"btw.ask"');
   expect(iosCommands).toContain('"btw.cancel"');
   expect(iosCommands).toContain('"client.live_video.stats"');
   expect(iosCommands).not.toContain('"btw.result"');
   expect(iosCommands).not.toContain('"analysis-mode.result"');
+  expect(iosCommands).not.toContain('"analysis-mode.companion"');
+  expect(iosCommands).not.toContain('"analysis-mode.select.result"');
 });
 
 test("Android speech acceptance fixture stays debug-only, fixed, and fileless", async () => {

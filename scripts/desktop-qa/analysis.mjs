@@ -3,7 +3,7 @@
  * keyboard shortcut (Cmd+Shift+A), and Exit / Exit & forget actions in light and dark themes.
  */
 import assert from "node:assert/strict";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 
 function installPageStandIns() {
@@ -20,6 +20,9 @@ function installPageStandIns() {
       return new Channel();
     }
     addTrack() {}
+    addTransceiver() {
+      return { currentDirection: "inactive", sender: { track: null, async replaceTrack() {} } };
+    }
     async createOffer() {
       return { type: "offer", sdp: "v=0\r\n" };
     }
@@ -30,22 +33,55 @@ function installPageStandIns() {
   window.RTCPeerConnection = Peer;
 }
 
-function installMainStandIns({ ipcMain }) {
+function installMainStandIns({ ipcMain }, fixtures) {
   const requests = (globalThis.analysisRequests = []);
   ipcMain.removeHandler("openai-create-call");
   ipcMain.handle("openai-create-call", () => ({ available: true, answerSdp: "v=0\r\n" }));
   ipcMain.removeHandler("openai-end-call");
   ipcMain.handle("openai-end-call", () => ({ available: true, body: { closed: true } }));
   ipcMain.removeHandler("openai-set-analysis-mode");
-  ipcMain.handle("openai-set-analysis-mode", (_event, request) => {
+  let epoch = 0;
+  let revision = 0;
+  const selections = (globalThis.analysisSelections = []);
+  ipcMain.handle("openai-set-analysis-mode", ({ sender }, request) => {
     requests.push(request);
+    if (request.active) {
+      epoch++;
+      const show = (id, view, source) => {
+        const turn = fixtures.find((item) => item.selectedTurnId === id);
+        sender.send(
+          "control-message",
+          JSON.stringify({
+            ...turn,
+            sessionId: request.sessionId,
+            connectionEpoch: request.connectionEpoch,
+            analysisEpoch: epoch,
+            revision: ++revision,
+            selectedView: view,
+            selectionSource: source,
+          }),
+        );
+      };
+      globalThis.highlightTurn = (id) => show(id, "inspector", "assistant");
+      sender.ipc.handle("control-send", (_event, command) => {
+        if (command.type === "analysis-mode.select") {
+          selections.push(command);
+          show(command.turnId, command.view, "user");
+        }
+        return { sent: true };
+      });
+      show("turn-4", "live", "auto");
+    } else {
+      sender.ipc.removeHandler("control-send");
+    }
     return { available: true, body: { active: Boolean(request?.active) } };
   });
 }
 
 export async function proveAnalysisMode({ app, page, selectQaSession, useTheme }) {
   await mkdir("test-results", { recursive: true });
-  await app.evaluate(installMainStandIns);
+  const fixtures = JSON.parse(await readFile("dist/desktop-qa/analysis-fixtures.json", "utf8"));
+  await app.evaluate(installMainStandIns, fixtures);
   await page.addInitScript(installPageStandIns);
   await page.reload();
   await page.waitForSelector("#start-session");
@@ -99,6 +135,31 @@ export async function proveAnalysisMode({ app, page, selectQaSession, useTheme }
     await page.screenshot({ path: `test-results/analysis-mode-${theme}.png` });
   }
 
+  const panel = page.locator("#analysis-companion-root");
+  await page.locator("#analysis-mode-inspect").click();
+  await panel.getByRole("tabpanel", { name: "Live telemetry" }).waitFor({ state: "visible" });
+  await panel.getByRole("tab", { name: /Timeline/ }).click();
+  await panel.getByRole("option", { name: /iPad split layout/ }).click();
+  const transcript = panel.locator('[aria-label="Heard transcript"]');
+  await transcript.filter({ hasText: "iPad split layout" }).waitFor({ state: "visible" });
+  const selection = await app.evaluate(() => globalThis.analysisSelections.at(-1));
+  assert.equal(selection.turnId, "turn-1");
+  assert.equal(selection.analysisEpoch, 1);
+  for (const theme of ["light", "dark"]) {
+    await useTheme(page, theme);
+    await delay(250);
+    assert.ok(
+      await panel.evaluate((node) => node.scrollWidth <= node.clientWidth + 1),
+      "Panel overflow",
+    );
+    await page.screenshot({ path: `test-results/analysis-companion-${theme}.png` });
+  }
+  const collapse = panel.getByRole("button", { name: "Collapse diagnostic console" });
+  await collapse.click();
+  await app.evaluate(() => globalThis.highlightTurn("turn-2"));
+  await transcript.filter({ hasText: "failing CI check" }).waitFor({ state: "visible" });
+  await collapse.click();
+
   // Exit via inline Exit button -> clears badge, root attribute, and restores normal orb.
   await page.locator("#analysis-mode-exit").click();
   await page.locator("#analysis-mode-banner").waitFor({ state: "hidden", timeout: 5_000 });
@@ -113,6 +174,8 @@ export async function proveAnalysisMode({ app, page, selectQaSession, useTheme }
   await page.locator("#analysis-mode-forget").click();
   await page.locator("#analysis-mode-banner").waitFor({ state: "hidden", timeout: 5_000 });
 
+  assert.equal(await panel.isVisible(), false);
+  assert.equal(await panel.textContent(), "");
   const recorded = await app.evaluate(() => globalThis.analysisRequests.slice());
   assert.equal(recorded.length, 4);
   assert.equal(recorded[0].active, true);
