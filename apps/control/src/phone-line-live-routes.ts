@@ -5,7 +5,10 @@ import {
   phoneLineLiveWsGetCommandSchema,
   phoneLineLiveWsHangupCommandSchema,
   phoneLineLiveWsResponseEventSchema,
+  phoneLineLiveWsTakeOverCommandSchema,
   phoneLineLiveWsWhisperCommandSchema,
+  phoneLineTakeOverRequestSchema,
+  phoneLineTakeOverResponseSchema,
   phoneLineWhisperRequestSchema,
   phoneLineWhisperResponseSchema,
   vocalisHealthSummarySchema,
@@ -18,6 +21,7 @@ import {
   type PhoneLineHangupResponse,
   type PhoneLineLiveWsResponseEvent,
   type PhoneLineNativeAudioStatus,
+  type PhoneLineTakeOverResponse,
   type PhoneLineTranscriptEntry,
   type PhoneLineWhisperResponse,
   type VocalisHealthSummary,
@@ -25,11 +29,13 @@ import {
 
 export const PHONE_LINE_LIVE_HTTP_BODY_MAX_BYTES = 16 * 1024;
 export const DEFAULT_OWNER_HANGUP_REASON = "Ended by owner from live call monitor";
+export const DEFAULT_OWNER_TAKE_OVER_REASON = "Owner took over live call";
 
 export const PHONE_LINE_LIVE_WS_MESSAGE_TYPES = [
   "phone_line.active_call.get",
   "phone_line.active_call.whisper",
   "phone_line.active_call.hangup",
+  "phone_line.active_call.take_over",
 ] as const;
 
 export type PhoneLineLiveEndpoint = {
@@ -42,6 +48,10 @@ export type PhoneLineLiveEndpoint = {
     reason: string;
     sessionId?: string;
   }): PhoneLineHangupResponse | Promise<PhoneLineHangupResponse>;
+  takeOver?(input: {
+    reason: string;
+    sessionId?: string;
+  }): PhoneLineTakeOverResponse | Promise<PhoneLineTakeOverResponse>;
   updateVocalisHealth?(health: VocalisHealthSummary): void;
 };
 
@@ -130,6 +140,7 @@ export async function handlePhoneLineLiveHttpRequest(input: {
     pathname !== "/v1/phone-line/active-call" &&
     pathname !== "/v1/phone-line/active-call/whisper" &&
     pathname !== "/v1/phone-line/active-call/hangup" &&
+    pathname !== "/v1/phone-line/active-call/take-over" &&
     pathname !== "/v1/phone-line/bridge-health"
   ) {
     return null;
@@ -257,6 +268,67 @@ export async function handlePhoneLineLiveHttpRequest(input: {
     }
   }
 
+  if (pathname === "/v1/phone-line/active-call/take-over") {
+    if (input.request.method !== "POST") {
+      return errorResponse(
+        "method_not_allowed",
+        "Use POST for /v1/phone-line/active-call/take-over",
+        405,
+      );
+    }
+    if (!input.endpoint?.takeOver) {
+      return errorResponse("unavailable", "Live phone-call take over is unavailable", 503);
+    }
+    let rawBody = "";
+    try {
+      rawBody = await (input.readBody ?? readBoundedText)(
+        input.request,
+        PHONE_LINE_LIVE_HTTP_BODY_MAX_BYTES,
+      );
+    } catch (error) {
+      if (
+        (error instanceof Error && error.name === "RequestBodyTooLarge") ||
+        (typeof error === "object" &&
+          error !== null &&
+          (error as { code?: unknown }).code === "body_too_large")
+      ) {
+        return errorResponse("invalid_request", "Take over request is too large", 413);
+      }
+      return errorResponse("invalid_request", "Could not read take over request body", 400);
+    }
+    let parsedJson: unknown = {};
+    if (rawBody.trim().length > 0) {
+      try {
+        parsedJson = JSON.parse(rawBody);
+      } catch {
+        return errorResponse("invalid_request", "Invalid take over JSON", 400);
+      }
+    }
+    const parsed = phoneLineTakeOverRequestSchema.safeParse(parsedJson);
+    if (!parsed.success) {
+      return errorResponse(
+        "invalid_request",
+        parsed.error.issues[0]?.message ?? "Invalid take over request",
+        400,
+      );
+    }
+    try {
+      const result = phoneLineTakeOverResponseSchema.parse(
+        await input.endpoint.takeOver({
+          reason: parsed.data.reason ?? DEFAULT_OWNER_TAKE_OVER_REASON,
+          ...(parsed.data.sessionId ? { sessionId: parsed.data.sessionId } : {}),
+        }),
+      );
+      return json(result, result.ok ? 200 : 409);
+    } catch (error) {
+      return errorResponse(
+        "internal_error",
+        error instanceof Error && error.message ? error.message : "Could not take over phone call",
+        500,
+      );
+    }
+  }
+
   // POST /v1/phone-line/active-call/hangup
   if (input.request.method !== "POST") {
     return errorResponse(
@@ -324,7 +396,8 @@ export function isPhoneLineLiveWsMessage(value: unknown): boolean {
   return (
     type === "phone_line.active_call.get" ||
     type === "phone_line.active_call.whisper" ||
-    type === "phone_line.active_call.hangup"
+    type === "phone_line.active_call.hangup" ||
+    type === "phone_line.active_call.take_over"
   );
 }
 
@@ -351,7 +424,9 @@ export async function handlePhoneLineLiveWsMessage(input: {
       ? "get"
       : type === "phone_line.active_call.whisper"
         ? "whisper"
-        : "hangup";
+        : type === "phone_line.active_call.take_over"
+          ? "take_over"
+          : "hangup";
 
   const sendResponse = (payload: PhoneLineLiveWsResponseEvent) => {
     input.send(phoneLineLiveWsResponseEventSchema.parse(payload));
@@ -396,6 +471,31 @@ export async function handlePhoneLineLiveWsMessage(input: {
         action: "whisper",
         ok: result.ok,
         whisper: result,
+        ...(result.reason ? { reason: result.reason } : {}),
+      });
+      return true;
+    }
+
+    if (type === "phone_line.active_call.take_over") {
+      if (!input.endpoint.takeOver) {
+        throw new Error("Live phone-call take over is unavailable on this daemon");
+      }
+      const parsed = phoneLineLiveWsTakeOverCommandSchema.safeParse(input.value);
+      if (!parsed.success) {
+        throw new Error(parsed.error.issues[0]?.message ?? "Invalid take over request");
+      }
+      const result = phoneLineTakeOverResponseSchema.parse(
+        await input.endpoint.takeOver({
+          reason: parsed.data.reason ?? DEFAULT_OWNER_TAKE_OVER_REASON,
+          ...(parsed.data.sessionId ? { sessionId: parsed.data.sessionId } : {}),
+        }),
+      );
+      sendResponse({
+        type: "phone_line.active_call.response",
+        requestId: parsed.data.requestId,
+        action: "take_over",
+        ok: result.ok,
+        takeOver: result,
         ...(result.reason ? { reason: result.reason } : {}),
       });
       return true;
@@ -520,6 +620,10 @@ export type RuntimePhoneLineLiveDeps = {
     sessionId: string,
     reason: string,
   ) => Promise<{ ok: boolean; ended?: boolean; reason?: string }>;
+  takeOverCall?: (
+    sessionId: string,
+    reason: string,
+  ) => Promise<{ ok: boolean; takenOver?: boolean; reason?: string }>;
   now?: () => Date;
 };
 
@@ -636,6 +740,48 @@ export function createRuntimePhoneLineLiveEndpoint(
           ok: outcome.ok,
           sessionId: active.sessionId,
           ended: outcome.ended ?? outcome.ok,
+          ...(outcome.reason ? { reason: outcome.reason } : {}),
+        };
+      } catch (error) {
+        if (deps.getActiveRecord()?.sessionId === active.sessionId) {
+          active.phase = previousPhase;
+        }
+        throw error;
+      }
+    },
+
+    async takeOver(input): Promise<PhoneLineTakeOverResponse> {
+      const active = deps.getActiveRecord();
+      if (!active || active.phase === "idle") {
+        return { ok: false, takenOver: false, reason: "No active phone call to take over." };
+      }
+      if (input.sessionId && input.sessionId !== active.sessionId) {
+        return {
+          ok: false,
+          sessionId: active.sessionId,
+          takenOver: false,
+          reason: "Requested session does not match the active phone call.",
+        };
+      }
+      if (!deps.takeOverCall) {
+        return {
+          ok: false,
+          sessionId: active.sessionId,
+          takenOver: false,
+          reason: "Take over is not configured on this daemon.",
+        };
+      }
+      const previousPhase = active.phase;
+      active.phase = "ending";
+      try {
+        const outcome = await deps.takeOverCall(active.sessionId, input.reason);
+        if (!outcome.ok && deps.getActiveRecord()?.sessionId === active.sessionId) {
+          active.phase = previousPhase;
+        }
+        return {
+          ok: outcome.ok,
+          sessionId: active.sessionId,
+          takenOver: outcome.takenOver ?? outcome.ok,
           ...(outcome.reason ? { reason: outcome.reason } : {}),
         };
       } catch (error) {

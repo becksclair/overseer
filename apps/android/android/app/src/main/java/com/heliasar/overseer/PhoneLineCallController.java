@@ -5,8 +5,10 @@ import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.role.RoleManager;
 import android.content.ActivityNotFoundException;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.ServiceConnection;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.media.AudioDeviceCallback;
@@ -16,7 +18,9 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
+import android.os.IBinder;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.provider.Settings;
 import android.telecom.PhoneAccountHandle;
 import android.telecom.TelecomManager;
@@ -27,16 +31,21 @@ import androidx.annotation.RequiresApi;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import org.json.JSONObject;
 import rikka.shizuku.Shizuku;
 
 /**
@@ -52,7 +61,27 @@ final class PhoneLineCallController {
     private static final String PREF_AUTO_ANSWER_DESIRED = "auto_answer_desired";
     private static final String PREF_ANSWER_RING_DELAY = "answer_ring_delay";
     private static final String PREF_AUDIO_BACKEND = "audio_backend";
+    private static final String PREF_ALLOW_BLUETOOTH_LISTEN_IN = "allow_bluetooth_listen_in";
+    private static final String PREF_COMPANION_MODE_ENABLED = "companion_mode_enabled";
+    private static final String PREF_DEVICE_ROLE = "device_role";
     private static final int SHIZUKU_PERMISSION_REQUEST_CODE = 4817;
+    private static final long COMPANION_SHIZUKU_BIND_TIMEOUT_MS = 5_000L;
+    private static final long FCM_WAKE_LOCK_TIMEOUT_MS = 20_000L;
+    private static final long TAKE_OVER_TEARDOWN_TIMEOUT_MS = 2_000L;
+    private static final String PERMISSION_READ_PRECISE_PHONE_STATE =
+        "android.permission.READ_PRECISE_PHONE_STATE";
+
+    static final String DEVICE_ROLE_FULL_LINE = "full_line";
+    static final String DEVICE_ROLE_OUTBOUND_COMPANION = "outbound_companion";
+    static final String DEVICE_ROLE_DISABLED = "disabled";
+
+    record CompanionStatus(
+        boolean companionModeEnabled,
+        String deviceRole,
+        boolean allowBluetoothListenIn,
+        boolean activeCompanionCall,
+        String activeCompanionCallId
+    ) {}
 
     interface StateListener {
         void onStateUpdated(
@@ -236,10 +265,12 @@ final class PhoneLineCallController {
     private final ConcurrentHashMap<String, Set<CancellableDtmfTask>> activeDtmfTasks =
         new ConcurrentHashMap<>();
     private final AtomicInteger fallbackCallSeq = new AtomicInteger(0);
+    private final AtomicInteger companionCallSeq = new AtomicInteger(0);
     private final CopyOnWriteArrayList<StateListener> listeners = new CopyOnWriteArrayList<>();
 
     private final PhoneLineCallState.Tracker stateTracker =
         new PhoneLineCallState.Tracker(System.currentTimeMillis());
+    private final PhoneLineCompanionGuard companionGuard = new PhoneLineCompanionGuard();
     private final PhoneLineAutoAnswerScheduler.SystemTimerScheduler timerScheduler =
         new PhoneLineAutoAnswerScheduler.SystemTimerScheduler();
     private final PhoneLineAutoAnswerScheduler autoAnswerScheduler;
@@ -250,23 +281,56 @@ final class PhoneLineCallController {
     private volatile List<PhoneLineAudioRouteSelector.EndpointInfo> availableEndpoints = List.of();
     private volatile PhoneLineAudioRouteSelector.EndpointInfo activeEndpoint;
     private volatile String manuallyRoutedCallId;
+    private volatile String takenOverFullLineCallId;
 
     private final Object nativeAudioLock = new Object();
     private volatile String audioBackendPreference = PhoneLineNativeAudioCapability.BACKEND_AUTO;
+    private volatile boolean allowBluetoothListenIn = false;
+    private volatile boolean companionModeEnabled = false;
+    private volatile String remoteDeviceRole = DEVICE_ROLE_DISABLED;
     private volatile PhoneLineNativeWebRtcSession activeNativeSession;
     private volatile String activeNativeCallId;
     private volatile String failedNativeCallId;
     private volatile String activeNativeTxStrategy;
     private volatile boolean activeNativeDuplex;
 
+    private final Object companionObserverLock = new Object();
+    private IPhoneLineNativeAudioService companionShizukuService;
+    private Shizuku.UserServiceArgs companionShizukuArgs;
+    private ServiceConnection companionShizukuConnection;
+    private boolean shizukuPreciseCallbackRegistered;
+    private Object privAppPreciseCallback;
+    private final Object wakeLockSync = new Object();
+    private PowerManager.WakeLock companionWakeLock;
+    private final IPhoneLinePreciseCallCallback.Stub preciseCallbackStub =
+        new IPhoneLinePreciseCallCallback.Stub() {
+            @Override
+            public void onPreciseCallStateChanged(
+                int ringingState,
+                int foregroundState,
+                int backgroundState
+            ) {
+                controlExecutor.execute(() ->
+                    onCompanionPreciseCallStateChanged(ringingState, foregroundState, backgroundState)
+                );
+            }
+        };
+
     private final Shizuku.OnBinderReceivedListener shizukuBinderReceivedListener = () -> {
         Log.i(TAG, "Shizuku binder received; refreshing native audio status");
+        if (isOutboundCompanionActive()) {
+            controlExecutor.execute(this::ensureCompanionPreciseCallObserver);
+        }
         refreshAudioAndRoleMetadata();
         notifyListeners(true);
     };
 
     private final Shizuku.OnBinderDeadListener shizukuBinderDeadListener = () -> {
         Log.i(TAG, "Shizuku binder dead; refreshing native audio status");
+        synchronized (companionObserverLock) {
+            companionShizukuService = null;
+            shizukuPreciseCallbackRegistered = false;
+        }
         refreshAudioAndRoleMetadata();
         notifyListeners(true);
     };
@@ -288,11 +352,18 @@ final class PhoneLineCallController {
 
         syncAutoAnswerFromPreferences();
         syncAudioBackendFromPreferences();
+        syncCompanionPreferences();
         refreshAudioAndRoleMetadata();
         registerAudioDeviceWatcher();
         registerShizukuBinderListeners();
         if (isDialerRoleHeld(appContext)) {
             ensureTelephonyFallbackRegistered();
+        }
+        if (isPhoneLineTransportEligible()) {
+            daemonTransport.start();
+            if (isOutboundCompanionActive()) {
+                controlExecutor.execute(this::ensureCompanionPreciseCallObserver);
+            }
         }
     }
 
@@ -437,12 +508,164 @@ final class PhoneLineCallController {
             ensureTelephonyFallbackRegistered();
             daemonTransport.start();
         } else {
-            stopNativeAudioSession("dialer_role_revoked");
             autoAnswerScheduler.cancelForCall(null, "dialer_role_revoked");
+            if (!isOutboundCompanionActive()) {
+                stopNativeAudioSession("dialer_role_revoked");
+                PhoneLineCompanionService.stop(appContext);
+                releaseWakeLock();
+                daemonTransport.stop();
+            }
+        }
+        refreshAudioAndRoleMetadata();
+        notifyListeners(true);
+    }
+
+    boolean isOutboundCompanionActive() {
+        return !isDialerRoleHeld(appContext) && companionModeEnabled;
+    }
+
+    boolean isPhoneLineTransportEligible() {
+        return isDialerRoleHeld(appContext) || isOutboundCompanionActive();
+    }
+
+    boolean isAllowBluetoothListenIn() {
+        return allowBluetoothListenIn;
+    }
+
+    CompanionStatus getCompanionStatus() {
+        String effectiveRole = isDialerRoleHeld(appContext)
+            ? DEVICE_ROLE_FULL_LINE
+            : (isOutboundCompanionActive() ? DEVICE_ROLE_OUTBOUND_COMPANION : DEVICE_ROLE_DISABLED);
+        return new CompanionStatus(
+            companionModeEnabled,
+            effectiveRole,
+            allowBluetoothListenIn,
+            companionGuard.hasOverseerOwnedCall(),
+            companionGuard.activeCallId()
+        );
+    }
+
+    CompanionStatus configureCompanionMode(boolean enabled) {
+        companionModeEnabled = enabled;
+        SharedPreferences.Editor editor = appContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(PREF_COMPANION_MODE_ENABLED, enabled);
+        if (!enabled) {
+            remoteDeviceRole = DEVICE_ROLE_DISABLED;
+            editor.putString(PREF_DEVICE_ROLE, DEVICE_ROLE_DISABLED);
+        }
+        editor.apply();
+        if (isPhoneLineTransportEligible()) {
+            daemonTransport.start();
+            if (isOutboundCompanionActive()) {
+                controlExecutor.execute(this::ensureCompanionPreciseCallObserver);
+            }
+        } else if (!isDialerRoleHeld(appContext)) {
+            stopNativeAudioSession("companion_mode_disabled");
+            companionGuard.disarmIfCallMatches(null);
+            PhoneLineCompanionService.stop(appContext);
+            releaseWakeLock();
+            teardownCompanionPreciseCallObserver();
             daemonTransport.stop();
         }
         refreshAudioAndRoleMetadata();
         notifyListeners(true);
+        return getCompanionStatus();
+    }
+
+    boolean configureAllowBluetoothListenIn(boolean allow) {
+        allowBluetoothListenIn = allow;
+        appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(PREF_ALLOW_BLUETOOTH_LISTEN_IN, allow)
+            .apply();
+        notifyListeners(false);
+        return allowBluetoothListenIn;
+    }
+
+    static String normalizeDeviceRole(String raw) {
+        if (raw == null || raw.isBlank()) return DEVICE_ROLE_DISABLED;
+        String lower = raw.trim().toLowerCase(Locale.ROOT);
+        if (DEVICE_ROLE_FULL_LINE.equals(lower)) return DEVICE_ROLE_FULL_LINE;
+        if (DEVICE_ROLE_OUTBOUND_COMPANION.equals(lower)) return DEVICE_ROLE_OUTBOUND_COMPANION;
+        return DEVICE_ROLE_DISABLED;
+    }
+
+    void applyRemoteDeviceRole(String rawRole) {
+        String normalized = normalizeDeviceRole(rawRole);
+        remoteDeviceRole = normalized;
+        boolean nextCompanion = DEVICE_ROLE_OUTBOUND_COMPANION.equals(normalized);
+        companionModeEnabled = nextCompanion;
+        appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(PREF_DEVICE_ROLE, normalized)
+            .putBoolean(PREF_COMPANION_MODE_ENABLED, nextCompanion)
+            .apply();
+        if (isPhoneLineTransportEligible()) {
+            daemonTransport.start();
+            if (isOutboundCompanionActive()) {
+                controlExecutor.execute(this::ensureCompanionPreciseCallObserver);
+            }
+        } else if (!isDialerRoleHeld(appContext)) {
+            stopNativeAudioSession("device_role_disabled");
+            companionGuard.disarmIfCallMatches(null);
+            PhoneLineCompanionService.stop(appContext);
+            releaseWakeLock();
+            teardownCompanionPreciseCallObserver();
+            daemonTransport.stop();
+        }
+        refreshAudioAndRoleMetadata();
+        notifyListeners(false);
+    }
+
+    /**
+     * Invoked by {@link HandoffMessagingService} on a strict zero-PII {@code phoneLineWake} FCM
+     * push to wake a Doze-sleeping phone and immediately reconnect the SSE command stream.
+     */
+    void onFcmWakeReceived() {
+        if (!SecureCredentialPlugin.hasStoredEnrollment(appContext)) return;
+        if (!isPhoneLineTransportEligible()) {
+            Log.i(TAG, "Ignoring FCM phoneLineWake on unassigned device");
+            return;
+        }
+        acquireWakeLockBounded(FCM_WAKE_LOCK_TIMEOUT_MS);
+        Log.i(TAG, "FCM phoneLineWake received; nudging daemon transport immediately");
+        daemonTransport.nudgeForWake();
+    }
+
+    private void acquireWakeLockBounded(long timeoutMs) {
+        if (timeoutMs <= 0L) return;
+        try {
+            PowerManager pm = appContext.getSystemService(PowerManager.class);
+            if (pm == null) return;
+            synchronized (wakeLockSync) {
+                if (companionWakeLock == null) {
+                    companionWakeLock = pm.newWakeLock(
+                        PowerManager.PARTIAL_WAKE_LOCK,
+                        "Overseer:PhoneLineCompanionWake"
+                    );
+                    companionWakeLock.setReferenceCounted(false);
+                }
+                companionWakeLock.acquire(timeoutMs);
+            }
+        } catch (RuntimeException err) {
+            Log.w(TAG, "Unable to acquire bounded phone-line wake lock: " + err.getMessage());
+        }
+    }
+
+    private void releaseWakeLock() {
+        synchronized (wakeLockSync) {
+            if (companionWakeLock != null) {
+                try {
+                    if (companionWakeLock.isHeld()) {
+                        companionWakeLock.release();
+                    }
+                } catch (RuntimeException ignored) {
+                    // Already released or timed out.
+                }
+            }
+        }
     }
 
     PhoneLineNativeAudioCapability.Status configureAudioBackend(String rawBackend) {
@@ -526,7 +749,21 @@ final class PhoneLineCallController {
         );
     }
 
+    private void syncCompanionPreferences() {
+        SharedPreferences prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        allowBluetoothListenIn = prefs.getBoolean(PREF_ALLOW_BLUETOOTH_LISTEN_IN, false);
+        companionModeEnabled = prefs.getBoolean(PREF_COMPANION_MODE_ENABLED, false);
+        remoteDeviceRole = normalizeDeviceRole(prefs.getString(PREF_DEVICE_ROLE, DEVICE_ROLE_DISABLED));
+    }
+
     private boolean maybeStartNativeAudioForActiveCall(PhoneLineCallState.Snapshot snap) {
+        return maybeStartNativeAudioForActiveCall(snap, false);
+    }
+
+    private boolean maybeStartNativeAudioForActiveCall(
+        PhoneLineCallState.Snapshot snap,
+        boolean companionOutboundArmedActive
+    ) {
         if (snap == null || snap.callId() == null) return false;
         boolean roleHeld = isDialerRoleHeld(appContext);
         PhoneLineNativeAudioCapability.Status capability = PhoneLineNativeAudioCapability.detect(
@@ -539,6 +776,7 @@ final class PhoneLineCallController {
                 audioBackendPreference,
                 capability,
                 roleHeld,
+                companionOutboundArmedActive,
                 snap.state()
             )) {
             return false;
@@ -560,6 +798,7 @@ final class PhoneLineCallController {
                 capability.mode(),
                 snap.callerNumber(),
                 snap.direction(),
+                allowBluetoothListenIn,
                 new PhoneLineNativeWebRtcSession.Listener() {
                     @Override
                     public void onDuplexActive(String activeCallId, String mode, String txStrategy) {
@@ -584,7 +823,8 @@ final class PhoneLineCallController {
                                 activeNativeCallId = null;
                                 activeNativeDuplex = false;
                                 activeNativeTxStrategy = null;
-                                if (!"daemon_phone_call_ended".equals(reason)) {
+                                if (!"daemon_phone_call_ended".equals(reason)
+                                        && !"owner_take_over".equals(reason)) {
                                     failedNativeCallId = endedCallId;
                                     failedUnexpectedly = true;
                                 }
@@ -592,7 +832,7 @@ final class PhoneLineCallController {
                         }
                         refreshAudioAndRoleMetadata();
                         notifyListeners(true);
-                        if (failedUnexpectedly) {
+                        if (failedUnexpectedly && roleHeld) {
                             PhoneLineCallState.Snapshot latest = stateTracker.snapshot();
                             if (shouldRetryUsbFallbackOnNativeFailure(
                                     endedCallId,
@@ -630,6 +870,21 @@ final class PhoneLineCallController {
         }
         if (stopped != null) {
             stopped.stop(reason);
+        }
+        if (changed) {
+            refreshAudioAndRoleMetadata();
+        }
+    }
+
+    private void stopNativeAudioSessionForTakeOver(String reason, long awaitTimeoutMs) {
+        PhoneLineNativeWebRtcSession stopped;
+        boolean changed;
+        synchronized (nativeAudioLock) {
+            changed = activeNativeDuplex || activeNativeSession != null || activeNativeCallId != null;
+            stopped = detachNativeAudioSessionLocked();
+        }
+        if (stopped != null) {
+            stopped.stopForTakeOver(reason, awaitTimeoutMs);
         }
         if (changed) {
             refreshAudioAndRoleMetadata();
@@ -747,8 +1002,8 @@ final class PhoneLineCallController {
             toStop.stop(action.stopReason());
             refreshAudioAndRoleMetadata();
         }
-        if (action.startNative()) {
-            nativeActiveForCall = maybeStartNativeAudioForActiveCall(snap);
+        if (action.startNative() && !Objects.equals(snap.callId(), takenOverFullLineCallId)) {
+            nativeActiveForCall = maybeStartNativeAudioForActiveCall(snap, false);
         }
         if (!nativeActiveForCall && action.autoRouteUsb()) {
             maybeAutoRouteUsbHeadsetAsync(action.forceUsbFallback());
@@ -837,7 +1092,11 @@ final class PhoneLineCallController {
         if (callId != null && callId.equals(manuallyRoutedCallId)) {
             manuallyRoutedCallId = null;
         }
+        if (callId != null && callId.equals(takenOverFullLineCallId)) {
+            takenOverFullLineCallId = null;
+        }
         if (!hasRemainingCalls) {
+            takenOverFullLineCallId = null;
             stateTracker.clearToIdle(System.currentTimeMillis());
         }
         refreshAudioAndRoleMetadata();
@@ -1086,16 +1345,75 @@ final class PhoneLineCallController {
     }
 
     CommandOutcome endCall(String callId, String reason, boolean manual) {
-        if (!manual && !isDialerRoleHeld(appContext)) {
-            return CommandOutcome.failure("ROLE_DIALER is required for remote call hangup");
+        boolean roleHeld = isDialerRoleHeld(appContext);
+        boolean companionActive = isOutboundCompanionActive();
+        if (!manual && !roleHeld && !companionActive) {
+            return CommandOutcome.failure("ROLE_DIALER or outbound companion mode is required for remote call hangup");
         }
-        cancelActiveDtmf(callId);
+        if (!manual && !roleHeld && !companionGuard.hasOverseerOwnedCall()) {
+            return CommandOutcome.failure("No Overseer-initiated outbound companion call to end");
+        }
         autoAnswerScheduler.cancelForCall(callId, manual ? "manual_hangup" : "remote_hangup");
         PhoneLineInCallService service = boundService;
         if (service != null) {
+            cancelActiveDtmf(callId);
             return service.endCall(callId);
         }
-        return endViaTelecomFallback();
+        String ownedCallId = companionGuard.activeCallId();
+        if (!manual && !roleHeld && callId != null && !callId.isBlank()
+                && ownedCallId != null && !callId.equals(ownedCallId)) {
+            return CommandOutcome.failure("Requested callId does not match the active Overseer companion call");
+        }
+
+        // Execute Telecom / Shizuku hangup FIRST while keeping companion guard armed if hangup fails.
+        CommandOutcome hangupOutcome = endViaTelecomFallback();
+        if (!hangupOutcome.ok()) {
+            hangupOutcome = endCallViaShizuku();
+        }
+        if (!hangupOutcome.ok()) {
+            return hangupOutcome;
+        }
+
+        // Only after hangup succeeds: tear down native audio, disarm guard, and transition to ENDED.
+        String endedCallId =
+            (callId != null && !callId.isBlank())
+                ? callId
+                : (ownedCallId != null ? ownedCallId : stateTracker.snapshot().callId());
+        String endedNumber = companionGuard.activePhoneNumber() != null
+            ? companionGuard.activePhoneNumber()
+            : stateTracker.snapshot().callerNumber();
+        cancelActiveDtmf(endedCallId);
+        stopNativeAudioSession(manual ? "manual_hangup" : "remote_hangup");
+        PhoneLineCompanionService.stop(appContext);
+        releaseWakeLock();
+        companionGuard.disarmIfCallMatches(endedCallId);
+        long now = System.currentTimeMillis();
+        if (endedCallId != null) {
+            stateTracker.updateFromCompanionOutbound(
+                endedCallId,
+                PhoneLineCallState.STATE_ENDED,
+                endedNumber,
+                now
+            );
+            refreshAudioAndRoleMetadata();
+            notifyListeners(true);
+            final String scheduledEndedCallId = endedCallId;
+            mainHandler.postDelayed(() -> {
+                PhoneLineCallState.Snapshot latest = stateTracker.snapshot();
+                if (boundService == null
+                        && scheduledEndedCallId.equals(latest.callId())
+                        && PhoneLineCallState.STATE_ENDED.equals(latest.state())) {
+                    stateTracker.clearToIdle(System.currentTimeMillis());
+                    refreshAudioAndRoleMetadata();
+                    notifyListeners(true);
+                }
+            }, 350L);
+        } else {
+            stateTracker.clearToIdle(now);
+            refreshAudioAndRoleMetadata();
+            notifyListeners(true);
+        }
+        return CommandOutcome.success(endedCallId);
     }
 
     @SuppressLint("MissingPermission")
@@ -1123,15 +1441,69 @@ final class PhoneLineCallController {
         }
     }
 
+    /**
+     * Immediately drops Marta (stops WebRTC + native audio engine), unmutes the physical mic,
+     * restores communication audio routing, clears Overseer call ownership so Marta will not
+     * re-attach, and keeps the live cellular call open so the owner can speak directly.
+     */
+    CommandOutcome takeOverCall(String callId, String reason) {
+        PhoneLineCallState.Snapshot current = stateTracker.snapshot();
+        String targetCallId = (callId != null && !callId.isBlank()) ? callId : current.callId();
+        boolean hadActiveNative;
+        synchronized (nativeAudioLock) {
+            hadActiveNative = activeNativeSession != null || activeNativeDuplex;
+        }
+        PhoneLineCompanionGuard.TakeOverOutcome companionOutcome = companionGuard.markTakenOver();
+        if (!hadActiveNative
+                && !companionOutcome.hadOwnedCall()
+                && !PhoneLineCallState.STATE_ACTIVE.equals(current.state())
+                && !PhoneLineCallState.STATE_DIALING.equals(current.state())) {
+            return CommandOutcome.failure("No active Overseer phone call to take over");
+        }
+
+        if (boundService != null && targetCallId != null) {
+            takenOverFullLineCallId = targetCallId;
+        }
+        cancelActiveDtmf(targetCallId);
+        autoAnswerScheduler.cancelForCall(targetCallId, "owner_take_over");
+        // Stop duplex with forceUnmute=true inside the owning audio process and wait (bounded 2s)
+        // BEFORE local AudioManager restore so Shizuku/priv-app clears its route client & mic mute first.
+        stopNativeAudioSessionForTakeOver("owner_take_over", TAKE_OVER_TEARDOWN_TIMEOUT_MS);
+        PhoneLineNativeAudioEngine.restoreForOwnerTakeOver(appContext);
+        PhoneLineInCallService service = boundService;
+        if (service != null) {
+            service.setCallMuted(false);
+        }
+        PhoneLineCompanionService.stop(appContext);
+        releaseWakeLock();
+        if (boundService == null) {
+            stateTracker.clearToIdle(System.currentTimeMillis());
+        }
+        refreshAudioAndRoleMetadata();
+        notifyListeners(true);
+        return CommandOutcome.success(
+            targetCallId != null ? targetCallId : companionOutcome.callId()
+        );
+    }
+
     @SuppressLint("MissingPermission")
     CommandOutcome placeCall(String rawPhoneNumber, boolean manual) {
-        if (!manual && !isDialerRoleHeld(appContext)) {
-            return CommandOutcome.failure("ROLE_DIALER is required to place remote outbound calls");
+        boolean roleHeld = isDialerRoleHeld(appContext);
+        boolean companionActive = isOutboundCompanionActive();
+        if (!manual && !roleHeld && !companionActive) {
+            return CommandOutcome.failure(
+                "ROLE_DIALER or outbound companion mode is required to place remote outbound calls"
+            );
         }
         String normalized = PhoneLineNumberNormalizer.normalizeDialableTarget(rawPhoneNumber);
         if (normalized == null) {
             return CommandOutcome.failure("Invalid outbound phone number: strict E.164 is required");
         }
+
+        if (!roleHeld && companionActive) {
+            return placeCompanionOutboundCall(normalized);
+        }
+
         if (appContext.checkSelfPermission(Manifest.permission.CALL_PHONE)
                 != PackageManager.PERMISSION_GRANTED) {
             return CommandOutcome.failure("CALL_PHONE permission is required to place outbound calls");
@@ -1150,6 +1522,407 @@ final class PhoneLineCallController {
         }
     }
 
+    @SuppressLint("MissingPermission")
+    private boolean isCellularCallLiveForCompanion() {
+        if (companionGuard.isCellularCallCurrentlyLive()) {
+            return true;
+        }
+        if (appContext.checkSelfPermission(Manifest.permission.READ_PHONE_STATE)
+                == PackageManager.PERMISSION_GRANTED) {
+            try {
+                TelecomManager telecom = appContext.getSystemService(TelecomManager.class);
+                if (telecom != null && telecom.isInCall()) {
+                    return true;
+                }
+            } catch (RuntimeException ignored) {
+                // Fall back to PreciseCallState guard tracking.
+            }
+        }
+        return false;
+    }
+
+    @SuppressLint("MissingPermission")
+    private CommandOutcome placeCompanionOutboundCall(String normalizedE164) {
+        if (companionGuard.hasActiveOrTakenOverCall()) {
+            return CommandOutcome.failure("An Overseer companion outbound call is already active or taken over");
+        }
+        if (isCellularCallLiveForCompanion()) {
+            return CommandOutcome.failure("Cannot place companion outbound call while another cellular call is active");
+        }
+        String observerError = ensureCompanionPreciseCallObserver();
+        if (observerError != null) {
+            return CommandOutcome.failure(observerError);
+        }
+
+        String callId = "companion-" + companionCallSeq.incrementAndGet();
+        long now = System.currentTimeMillis();
+        if (!companionGuard.armOutboundCall(callId, normalizedE164, now)) {
+            return CommandOutcome.failure("Cannot place companion outbound call while a cellular call is active or taken over");
+        }
+
+        boolean dialed = false;
+        String dialError = null;
+        if (appContext.checkSelfPermission(Manifest.permission.CALL_PHONE)
+                == PackageManager.PERMISSION_GRANTED) {
+            TelecomManager telecom = appContext.getSystemService(TelecomManager.class);
+            if (telecom != null) {
+                try {
+                    telecom.placeCall(Uri.fromParts("tel", normalizedE164, null), new Bundle());
+                    dialed = true;
+                } catch (RuntimeException err) {
+                    dialError = "TelecomManager.placeCall failed: " + err.getMessage();
+                }
+            }
+        }
+        if (!dialed) {
+            CommandOutcome shizukuDial = placeCallViaShizuku(normalizedE164);
+            if (shizukuDial.ok()) {
+                dialed = true;
+            } else {
+                dialError = dialError != null
+                    ? dialError + "; " + shizukuDial.error()
+                    : shizukuDial.error();
+            }
+        }
+
+        if (!dialed) {
+            companionGuard.disarmIfCallMatches(callId);
+            return CommandOutcome.failure(
+                dialError != null ? dialError : "Failed to dial outbound companion call"
+            );
+        }
+
+        PhoneLineCompanionService.startOrUpdate(appContext, callId, normalizedE164, false);
+        stateTracker.updateFromCompanionOutbound(
+            callId,
+            PhoneLineCallState.STATE_DIALING,
+            normalizedE164,
+            System.currentTimeMillis()
+        );
+        refreshAudioAndRoleMetadata();
+        notifyListeners(true);
+        return CommandOutcome.success(callId);
+    }
+
+    private void onCompanionPreciseCallStateChanged(
+        int ringingState,
+        int foregroundState,
+        int backgroundState
+    ) {
+        if (boundService != null || isDialerRoleHeld(appContext)) return;
+        long now = System.currentTimeMillis();
+        PhoneLineCompanionGuard.Transition transition = companionGuard.onPreciseCallState(
+            ringingState,
+            foregroundState,
+            backgroundState,
+            now
+        );
+        switch (transition.action()) {
+            case IGNORE -> {
+                // Unarmed personal calls and inbound calls are strictly untouched.
+            }
+            case REPORT_DIALING -> {
+                stateTracker.updateFromCompanionOutbound(
+                    transition.callId(),
+                    PhoneLineCallState.STATE_DIALING,
+                    transition.phoneNumber(),
+                    now
+                );
+                refreshAudioAndRoleMetadata();
+                notifyListeners(true);
+            }
+            case START_NATIVE_DUPLEX -> {
+                PhoneLineCallState.Snapshot snap = stateTracker.updateFromCompanionOutbound(
+                    transition.callId(),
+                    PhoneLineCallState.STATE_ACTIVE,
+                    transition.phoneNumber(),
+                    now
+                );
+                refreshAudioAndRoleMetadata();
+                boolean started = maybeStartNativeAudioForActiveCall(snap, true);
+                if (started) {
+                    PhoneLineCompanionService.startOrUpdate(
+                        appContext,
+                        transition.callId(),
+                        transition.phoneNumber(),
+                        true
+                    );
+                }
+                notifyListeners(true);
+            }
+            case STOP_AND_END -> {
+                String endedCallId = transition.callId();
+                cancelActiveDtmf(endedCallId);
+                stopNativeAudioSession("companion_call_" + transition.mappedCallState());
+                PhoneLineCompanionService.stop(appContext);
+                releaseWakeLock();
+                stateTracker.updateFromCompanionOutbound(
+                    endedCallId,
+                    PhoneLineCallState.STATE_ENDED,
+                    transition.phoneNumber(),
+                    now
+                );
+                refreshAudioAndRoleMetadata();
+                notifyListeners(true);
+                mainHandler.postDelayed(() -> {
+                    PhoneLineCallState.Snapshot latest = stateTracker.snapshot();
+                    if (boundService == null
+                            && endedCallId != null
+                            && endedCallId.equals(latest.callId())
+                            && PhoneLineCallState.STATE_ENDED.equals(latest.state())) {
+                        stateTracker.clearToIdle(System.currentTimeMillis());
+                        refreshAudioAndRoleMetadata();
+                        notifyListeners(true);
+                    }
+                }, 350L);
+            }
+        }
+    }
+
+    private String ensureCompanionPreciseCallObserver() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+            return "Outbound companion PreciseCallState requires Android 12 (API 31+)";
+        }
+        synchronized (companionObserverLock) {
+            if (privAppPreciseCallback != null) return null;
+            if (appContext.checkSelfPermission(PERMISSION_READ_PRECISE_PHONE_STATE)
+                    == PackageManager.PERMISSION_GRANTED) {
+                TelephonyManager tm = appContext.getSystemService(TelephonyManager.class);
+                if (tm != null) {
+                    try {
+                        registerPrivAppPreciseApi31Locked(tm);
+                        return null;
+                    } catch (Throwable err) {
+                        Log.w(TAG, "Direct priv-app PreciseCallState registration failed: " + err.getMessage());
+                    }
+                }
+            }
+            if (shizukuPreciseCallbackRegistered
+                    && companionShizukuService != null
+                    && companionShizukuService.asBinder().pingBinder()) {
+                return null;
+            }
+        }
+        try {
+            IPhoneLineNativeAudioService svc = bindCompanionShizukuService();
+            if (svc == null) {
+                return "Shizuku service is unavailable for outbound companion PreciseCallState";
+            }
+            String raw = svc.registerPreciseCallCallback(preciseCallbackStub);
+            JSONObject res = new JSONObject(raw);
+            if (!res.optBoolean("ok", false)) {
+                synchronized (companionObserverLock) {
+                    shizukuPreciseCallbackRegistered = false;
+                }
+                return res.optString("error", "Failed registering PreciseCallState callback via Shizuku");
+            }
+            synchronized (companionObserverLock) {
+                if (companionShizukuService == svc) {
+                    shizukuPreciseCallbackRegistered = true;
+                }
+            }
+            return null;
+        } catch (Throwable err) {
+            synchronized (companionObserverLock) {
+                shizukuPreciseCallbackRegistered = false;
+            }
+            return "Failed registering companion PreciseCallState observer: " + err.getMessage();
+        }
+    }
+
+    @RequiresApi(api = Build.VERSION_CODES.S)
+    private void registerPrivAppPreciseApi31Locked(TelephonyManager tm) {
+        privAppPreciseCallback = PhoneLinePreciseCallListener.register(
+            tm,
+            controlExecutor,
+            this::onCompanionPreciseCallStateChanged
+        );
+    }
+
+    private IPhoneLineNativeAudioService bindCompanionShizukuService() throws Exception {
+        Shizuku.UserServiceArgs staleArgs = null;
+        ServiceConnection staleConn = null;
+        synchronized (companionObserverLock) {
+            if (companionShizukuService != null && companionShizukuService.asBinder().pingBinder()) {
+                return companionShizukuService;
+            }
+            staleArgs = companionShizukuArgs;
+            staleConn = companionShizukuConnection;
+            companionShizukuService = null;
+            companionShizukuArgs = null;
+            companionShizukuConnection = null;
+            shizukuPreciseCallbackRegistered = false;
+        }
+        if (staleArgs != null && staleConn != null) {
+            try {
+                Shizuku.unbindUserService(staleArgs, staleConn, true);
+            } catch (Throwable ignored) {
+                // Best-effort cleanup of prior dead connection.
+            }
+        }
+        if (!Shizuku.pingBinder()) {
+            throw new IllegalStateException("Shizuku binder is not running");
+        }
+        if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
+            throw new IllegalStateException("Shizuku permission is required for outbound companion mode");
+        }
+        CountDownLatch latch = new CountDownLatch(1);
+        AtomicReference<IPhoneLineNativeAudioService> ref = new AtomicReference<>();
+        AtomicBoolean timedOut = new AtomicBoolean(false);
+        Shizuku.UserServiceArgs args = new Shizuku.UserServiceArgs(
+            new ComponentName(appContext, PhoneLineShizukuAudioService.class)
+        )
+            .daemon(false)
+            .processNameSuffix("phone_line_companion")
+            .debuggable(BuildConfig.DEBUG)
+            .version(BuildConfig.VERSION_CODE);
+
+        ServiceConnection conn = new ServiceConnection() {
+            @Override
+            public void onServiceConnected(ComponentName name, IBinder binder) {
+                IPhoneLineNativeAudioService svc =
+                    (binder != null && binder.pingBinder())
+                        ? IPhoneLineNativeAudioService.Stub.asInterface(binder)
+                        : null;
+                boolean abandoned;
+                synchronized (companionObserverLock) {
+                    abandoned = timedOut.get() || companionShizukuConnection != this;
+                    if (!abandoned) {
+                        companionShizukuService = svc;
+                        shizukuPreciseCallbackRegistered = false;
+                    }
+                }
+                if (abandoned) {
+                    try {
+                        Shizuku.unbindUserService(args, this, true);
+                    } catch (Throwable ignored) {
+                        // Best-effort cleanup of late connection.
+                    }
+                    latch.countDown();
+                    return;
+                }
+                if (svc != null) ref.set(svc);
+                latch.countDown();
+            }
+
+            @Override
+            public void onServiceDisconnected(ComponentName name) {
+                synchronized (companionObserverLock) {
+                    if (companionShizukuConnection == this) {
+                        companionShizukuService = null;
+                        shizukuPreciseCallbackRegistered = false;
+                    }
+                }
+            }
+        };
+
+        synchronized (companionObserverLock) {
+            companionShizukuArgs = args;
+            companionShizukuConnection = conn;
+        }
+        Shizuku.bindUserService(args, conn);
+        if (!latch.await(COMPANION_SHIZUKU_BIND_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+            timedOut.set(true);
+            synchronized (companionObserverLock) {
+                if (companionShizukuConnection == conn) {
+                    companionShizukuService = null;
+                    companionShizukuArgs = null;
+                    companionShizukuConnection = null;
+                    shizukuPreciseCallbackRegistered = false;
+                }
+            }
+            try {
+                Shizuku.unbindUserService(args, conn, true);
+            } catch (Throwable ignored) {
+                // Best-effort cleanup of timed-out bind.
+            }
+            throw new IllegalStateException("Timed out binding Shizuku companion service");
+        }
+        return ref.get();
+    }
+
+    private void teardownCompanionPreciseCallObserver() {
+        IPhoneLineNativeAudioService svc;
+        Shizuku.UserServiceArgs args;
+        ServiceConnection conn;
+        Object privCb;
+        synchronized (companionObserverLock) {
+            svc = companionShizukuService;
+            companionShizukuService = null;
+            args = companionShizukuArgs;
+            companionShizukuArgs = null;
+            conn = companionShizukuConnection;
+            companionShizukuConnection = null;
+            shizukuPreciseCallbackRegistered = false;
+            privCb = privAppPreciseCallback;
+            privAppPreciseCallback = null;
+        }
+        companionGuard.resetObservedCallState();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && privCb != null) {
+            TelephonyManager tm = appContext.getSystemService(TelephonyManager.class);
+            try {
+                PhoneLinePreciseCallListener.unregister(tm, privCb);
+            } catch (Throwable ignored) {
+                // Best-effort cleanup.
+            }
+        }
+        if (svc != null) {
+            try {
+                svc.unregisterPreciseCallCallback();
+            } catch (Throwable ignored) {
+                // Best-effort cleanup.
+            }
+        }
+        if (args != null && conn != null) {
+            try {
+                Shizuku.unbindUserService(args, conn, true);
+            } catch (Throwable ignored) {
+                // Best-effort cleanup.
+            }
+        }
+    }
+
+    private CommandOutcome placeCallViaShizuku(String normalizedE164) {
+        try {
+            IPhoneLineNativeAudioService svc = bindCompanionShizukuService();
+            if (svc == null) {
+                return CommandOutcome.failure("Shizuku service unavailable for privileged dialing");
+            }
+            JSONObject res = new JSONObject(svc.placeCallPrivileged(normalizedE164));
+            if (res.optBoolean("ok", false)) {
+                return CommandOutcome.success(null);
+            }
+            return CommandOutcome.failure(
+                res.optString("error", "Shizuku placeCallPrivileged failed")
+            );
+        } catch (Throwable err) {
+            return CommandOutcome.failure("Shizuku placeCallPrivileged failed: " + err.getMessage());
+        }
+    }
+
+    private CommandOutcome endCallViaShizuku() {
+        try {
+            IPhoneLineNativeAudioService svc = bindCompanionShizukuService();
+            if (svc == null) {
+                return CommandOutcome.failure("Shizuku service unavailable for privileged hangup");
+            }
+            JSONObject res = new JSONObject(svc.endCallPrivileged());
+            if (res.optBoolean("ok", false)) {
+                return CommandOutcome.success(stateTracker.snapshot().callId());
+            }
+            return CommandOutcome.failure(
+                res.optString("error", "Shizuku endCallPrivileged failed")
+            );
+        } catch (Throwable err) {
+            return CommandOutcome.failure("Shizuku endCallPrivileged failed: " + err.getMessage());
+        }
+    }
+
+    static boolean matchesNativeCallId(String requestedCallId, String activeCallId) {
+        if (requestedCallId == null || requestedCallId.isBlank()) return true;
+        return activeCallId != null && requestedCallId.equals(activeCallId);
+    }
+
     PhoneLineDtmfPlayer.Result sendDtmf(String callId, String digits, int pauseMs) {
         if (!PhoneLineNumberNormalizer.isValidDtmfSequence(digits)) {
             return PhoneLineDtmfPlayer.Result.failure(
@@ -1158,13 +1931,32 @@ final class PhoneLineCallController {
             );
         }
         PhoneLineInCallService service = boundService;
-        if (service == null) {
-            return PhoneLineDtmfPlayer.Result.failure(
-                "",
-                "ROLE_DIALER (InCallService) is required for mid-call DTMF"
+        if (service != null) {
+            return service.playDtmf(callId, digits, PhoneLineDtmfPlayer.DEFAULT_TONE_DURATION_MS, pauseMs);
+        }
+        PhoneLineNativeWebRtcSession nativeSession;
+        String nativeCallId;
+        synchronized (nativeAudioLock) {
+            nativeSession = activeNativeSession;
+            nativeCallId = activeNativeCallId;
+        }
+        if (nativeSession != null) {
+            if (!matchesNativeCallId(callId, nativeCallId)) {
+                return PhoneLineDtmfPlayer.Result.failure(
+                    "",
+                    "Requested callId does not match the active native cellular call"
+                );
+            }
+            return nativeSession.sendInBandDtmf(
+                digits,
+                PhoneLineInBandDtmfSynthesizer.DEFAULT_TONE_DURATION_MS,
+                pauseMs
             );
         }
-        return service.playDtmf(callId, digits, PhoneLineDtmfPlayer.DEFAULT_TONE_DURATION_MS, pauseMs);
+        return PhoneLineDtmfPlayer.Result.failure(
+            "",
+            "Active InCallService or native cellular duplex session is required for mid-call DTMF"
+        );
     }
 
     CommandOutcome routeAudio(String targetRoute, boolean manual) {

@@ -1,0 +1,310 @@
+package com.heliasar.overseer;
+
+/**
+ * Pure-Java personal-call safety guard and {@code PreciseCallState} state machine for
+ * {@code outbound_companion} mode (no {@code ROLE_DIALER}).
+ *
+ * Critical personal-call safety invariants:
+ * 1. NEVER intercepts or attaches Marta to inbound calls ({@code INCOMING}/{@code WAITING}).
+ * 2. NEVER intercepts or attaches Marta to manual personal outbound calls placed by the user.
+ * 3. Arms an explicit Overseer-owned outbound token ONLY when {@code place_call} is dispatched by
+ *    Overseer, with a bounded arming window.
+ * 4. Keeps Marta silent during {@code DIALING}/{@code ALERTING} ringback and triggers native
+ *    duplex ONLY when {@code PreciseCallState} foreground transitions to {@code ACTIVE} (1).
+ * 5. On owner {@code takeOver()}, immediately drops ownership so Marta disconnects, the mic
+ *    unmutes, and subsequent {@code ACTIVE} events for the same live cellular call never re-attach.
+ */
+final class PhoneLineCompanionGuard {
+    static final long DEFAULT_ARM_WINDOW_MS = 15_000L;
+
+    // Mirrors of android.telephony.PreciseCallState.PRECISE_CALL_STATE_* constants for pure JVM tests.
+    static final int PRECISE_NOT_VALID = -1;
+    static final int PRECISE_IDLE = 0;
+    static final int PRECISE_ACTIVE = 1;
+    static final int PRECISE_HOLDING = 2;
+    static final int PRECISE_DIALING = 3;
+    static final int PRECISE_ALERTING = 4;
+    static final int PRECISE_INCOMING = 5;
+    static final int PRECISE_WAITING = 6;
+    static final int PRECISE_DISCONNECTED = 7;
+    static final int PRECISE_DISCONNECTING = 8;
+
+    enum Phase {
+        IDLE,
+        ARMED,
+        DIALING,
+        ACTIVE,
+        TAKEN_OVER,
+    }
+
+    enum ActionType {
+        IGNORE,
+        REPORT_DIALING,
+        START_NATIVE_DUPLEX,
+        STOP_AND_END,
+    }
+
+    record Transition(
+        ActionType action,
+        String callId,
+        String phoneNumber,
+        String mappedCallState,
+        Phase phase
+    ) {
+        static Transition ignore(Phase phase) {
+            return new Transition(ActionType.IGNORE, null, null, null, phase);
+        }
+    }
+
+    record TakeOverOutcome(
+        boolean hadOwnedCall,
+        String callId,
+        String phoneNumber,
+        Phase phase
+    ) {}
+
+    private final long armWindowMs;
+    private Phase phase = Phase.IDLE;
+    private String callId;
+    private String phoneNumber;
+    private long armExpiresAtMs;
+    private int lastRinging = PRECISE_IDLE;
+    private int lastForeground = PRECISE_IDLE;
+    private int lastBackground = PRECISE_IDLE;
+
+    PhoneLineCompanionGuard() {
+        this(DEFAULT_ARM_WINDOW_MS);
+    }
+
+    PhoneLineCompanionGuard(long armWindowMs) {
+        this.armWindowMs = Math.max(1_000L, armWindowMs);
+    }
+
+    /** Maps a {@code PreciseCallState} foreground integer to canonical protocol call state. */
+    static String mapPreciseForegroundState(int foregroundState) {
+        return switch (foregroundState) {
+            case PRECISE_DIALING, PRECISE_ALERTING -> PhoneLineCallState.STATE_DIALING;
+            case PRECISE_ACTIVE, PRECISE_HOLDING -> PhoneLineCallState.STATE_ACTIVE;
+            case PRECISE_DISCONNECTING, PRECISE_DISCONNECTED -> PhoneLineCallState.STATE_ENDED;
+            default -> PhoneLineCallState.STATE_IDLE;
+        };
+    }
+
+    synchronized Phase phase() {
+        return phase;
+    }
+
+    synchronized String activeCallId() {
+        return (phase == Phase.ARMED || phase == Phase.DIALING || phase == Phase.ACTIVE)
+            ? callId
+            : null;
+    }
+
+    synchronized String activePhoneNumber() {
+        return (phase == Phase.ARMED || phase == Phase.DIALING || phase == Phase.ACTIVE)
+            ? phoneNumber
+            : null;
+    }
+
+    /** True only while an Overseer-initiated outbound companion call is live and owned by Marta. */
+    synchronized boolean isOverseerOwnedActive() {
+        return phase == Phase.ACTIVE && callId != null;
+    }
+
+    synchronized boolean hasOverseerOwnedCall() {
+        return (phase == Phase.ARMED || phase == Phase.DIALING || phase == Phase.ACTIVE)
+            && callId != null;
+    }
+
+    /** True while an Overseer companion call is armed/live OR taken over and still live. */
+    synchronized boolean hasActiveOrTakenOverCall() {
+        return hasOverseerOwnedCall() || phase == Phase.TAKEN_OVER;
+    }
+
+    /** True if the last observed cellular PreciseCallState indicates any live/ringing/held call. */
+    synchronized boolean isCellularCallCurrentlyLive() {
+        return !isAllIdleOrDisconnected(lastRinging, lastForeground, lastBackground);
+    }
+
+    /** Resets cached PreciseCallState when the companion observer is torn down. */
+    synchronized void resetObservedCallState() {
+        this.lastRinging = PRECISE_IDLE;
+        this.lastForeground = PRECISE_IDLE;
+        this.lastBackground = PRECISE_IDLE;
+    }
+
+    /**
+     * Arms an Overseer-initiated outbound companion call immediately before Telecom dialing.
+     * Fails closed (returns {@code false}) if a companion call is already active/taken over or if
+     * any cellular call is currently non-idle.
+     */
+    synchronized boolean armOutboundCall(String nextCallId, String normalizedE164, long nowMs) {
+        if (hasActiveOrTakenOverCall() || isCellularCallCurrentlyLive()) {
+            return false;
+        }
+        this.phase = Phase.ARMED;
+        this.callId = nextCallId;
+        this.phoneNumber = normalizedE164;
+        this.armExpiresAtMs = nowMs + armWindowMs;
+        return true;
+    }
+
+    /** Clears an armed token if Telecom dialing itself failed synchronously. */
+    synchronized void disarmIfCallMatches(String targetCallId) {
+        if (targetCallId == null || targetCallId.equals(this.callId)) {
+            resetLocked();
+        }
+    }
+
+    /**
+     * Releases Overseer ownership immediately on Take Over so Marta drops off while the cellular
+     * call remains alive and subsequent {@code ACTIVE} events never re-attach.
+     */
+    synchronized TakeOverOutcome markTakenOver() {
+        boolean owned = hasOverseerOwnedCall();
+        String prevCallId = this.callId;
+        String prevNumber = this.phoneNumber;
+        if (owned) {
+            this.phase = Phase.TAKEN_OVER;
+        } else {
+            resetLocked();
+        }
+        return new TakeOverOutcome(owned, prevCallId, prevNumber, this.phase);
+    }
+
+    /**
+     * Evaluates an authoritative {@code PreciseCallState} transition from Shizuku / priv-app.
+     * Enforces strict personal-call isolation and never starts Marta without observing
+     * {@code DIALING}/{@code ALERTING} followed by {@code ACTIVE}.
+     */
+    synchronized Transition onPreciseCallState(
+        int ringingState,
+        int foregroundState,
+        int backgroundState,
+        long nowMs
+    ) {
+        this.lastRinging = ringingState;
+        this.lastForeground = foregroundState;
+        this.lastBackground = backgroundState;
+
+        if (phase == Phase.IDLE) {
+            // Unarmed: manual personal outbound calls and inbound calls are strictly ignored.
+            return Transition.ignore(Phase.IDLE);
+        }
+
+        if (phase == Phase.TAKEN_OVER) {
+            // Owner took over the call; keep Marta detached and block new dials until all-idle/disconnected.
+            if (isAllIdleOrDisconnected(ringingState, foregroundState, backgroundState)) {
+                resetLocked();
+            }
+            return Transition.ignore(phase);
+        }
+
+        // Expire stale ARMED tokens that never saw DIALING/ALERTING.
+        if (phase == Phase.ARMED && nowMs > armExpiresAtMs) {
+            resetLocked();
+            return Transition.ignore(Phase.IDLE);
+        }
+
+        // Inbound ringing while ARMED immediately disarms so an incoming call can NEVER be adopted.
+        boolean ringingIncoming =
+            ringingState == PRECISE_INCOMING || ringingState == PRECISE_WAITING;
+        if (phase == Phase.ARMED && ringingIncoming) {
+            resetLocked();
+            return Transition.ignore(Phase.IDLE);
+        }
+
+        // Disconnected/disconnecting while ARMED (e.g. failed dial or unrelated call ending) immediately disarms.
+        if (phase == Phase.ARMED
+                && (foregroundState == PRECISE_DISCONNECTED || foregroundState == PRECISE_DISCONNECTING)) {
+            resetLocked();
+            return Transition.ignore(Phase.IDLE);
+        }
+
+        if (foregroundState == PRECISE_DIALING || foregroundState == PRECISE_ALERTING) {
+            if (phase == Phase.ARMED || phase == Phase.DIALING) {
+                phase = Phase.DIALING;
+                return new Transition(
+                    ActionType.REPORT_DIALING,
+                    callId,
+                    phoneNumber,
+                    PhoneLineCallState.STATE_DIALING,
+                    phase
+                );
+            }
+            return Transition.ignore(phase);
+        }
+
+        if (foregroundState == PRECISE_ACTIVE) {
+            if (phase == Phase.ARMED) {
+                // Disallow direct ARMED -> ACTIVE: an already-active personal call or newly answered
+                // personal inbound call must NEVER trigger START_NATIVE_DUPLEX. Disarm immediately.
+                resetLocked();
+                return Transition.ignore(Phase.IDLE);
+            }
+            if (phase == Phase.DIALING) {
+                phase = Phase.ACTIVE;
+                return new Transition(
+                    ActionType.START_NATIVE_DUPLEX,
+                    callId,
+                    phoneNumber,
+                    PhoneLineCallState.STATE_ACTIVE,
+                    phase
+                );
+            }
+            // Already ACTIVE: ignore duplicate ACTIVE notifications.
+            return Transition.ignore(phase);
+        }
+
+        if (foregroundState == PRECISE_HOLDING) {
+            // Keep ownership without restarting duplex while held.
+            return Transition.ignore(phase);
+        }
+
+        if (isTerminalForeground(foregroundState)) {
+            if (phase == Phase.DIALING || phase == Phase.ACTIVE) {
+                String endedCallId = this.callId;
+                String endedNumber = this.phoneNumber;
+                String mapped = mapPreciseForegroundState(foregroundState);
+                resetLocked();
+                return new Transition(
+                    ActionType.STOP_AND_END,
+                    endedCallId,
+                    endedNumber,
+                    mapped,
+                    Phase.IDLE
+                );
+            }
+            // Still ARMED waiting for dialer to start dialing: ignore initial IDLE/NOT_VALID callback.
+            return Transition.ignore(phase);
+        }
+
+        return Transition.ignore(phase);
+    }
+
+    private void resetLocked() {
+        this.phase = Phase.IDLE;
+        this.callId = null;
+        this.phoneNumber = null;
+        this.armExpiresAtMs = 0L;
+    }
+
+    private static boolean isAllIdleOrDisconnected(int ringingState, int foregroundState, int backgroundState) {
+        return isIdleOrDisconnected(ringingState)
+            && isIdleOrDisconnected(foregroundState)
+            && isIdleOrDisconnected(backgroundState);
+    }
+
+    private static boolean isIdleOrDisconnected(int state) {
+        return state == PRECISE_IDLE
+            || state == PRECISE_DISCONNECTED
+            || state == PRECISE_NOT_VALID;
+    }
+
+    private static boolean isTerminalForeground(int state) {
+        return state == PRECISE_IDLE
+            || state == PRECISE_DISCONNECTED
+            || state == PRECISE_DISCONNECTING
+            || state == PRECISE_NOT_VALID;
+    }
+}

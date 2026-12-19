@@ -103,9 +103,9 @@ public final class PhoneLineControlPlugin extends Plugin {
         if (controller != null) {
             controller.removeListener(stateListener);
             controller.daemonTransport().setObserver(null);
-            // Keep native daemon transport alive if ROLE_DIALER is held on a locked Redmi;
-            // only stop it when this device does not hold ROLE_DIALER.
-            if (!PhoneLineCallController.isDialerRoleHeld(getContext())) {
+            // Keep native daemon transport alive if ROLE_DIALER is held OR outbound companion mode
+            // is enabled; only stop it when neither mode is active.
+            if (!controller.isPhoneLineTransportEligible()) {
                 controller.daemonTransport().stop();
             }
         }
@@ -240,6 +240,36 @@ public final class PhoneLineControlPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void getCompanionStatus(PluginCall call) {
+        call.resolve(companionStatusObject(controller.getCompanionStatus()));
+    }
+
+    @PluginMethod
+    public void configureCompanionMode(PluginCall call) {
+        Boolean enabled = call.getBoolean("enabled", false);
+        PhoneLineCallController.CompanionStatus status =
+            controller.configureCompanionMode(Boolean.TRUE.equals(enabled));
+        call.resolve(companionStatusObject(status));
+    }
+
+    @PluginMethod
+    public void configureAllowBluetoothListenIn(PluginCall call) {
+        Boolean allow = call.getBoolean("allow", false);
+        boolean applied = controller.configureAllowBluetoothListenIn(Boolean.TRUE.equals(allow));
+        call.resolve(new JSObject().put("allowBluetoothListenIn", applied));
+    }
+
+    @PluginMethod
+    public void takeOverCall(PluginCall call) {
+        String callId = call.getString("callId");
+        String reason = call.getString("reason");
+        controller.executeControlAsync(() -> {
+            PhoneLineCallController.CommandOutcome outcome = controller.takeOverCall(callId, reason);
+            resolveOutcome(call, outcome);
+        });
+    }
+
+    @PluginMethod
     public void answer(PluginCall call) {
         String callId = call.getString("callId");
         controller.executeControlAsync(() -> {
@@ -325,8 +355,11 @@ public final class PhoneLineControlPlugin extends Plugin {
 
     @PluginMethod
     public void connectCommandStream(PluginCall call) {
-        if (!PhoneLineCallController.isDialerRoleHeld(getContext())) {
-            call.reject("ROLE_DIALER is required to connect the phone-line command stream.", "DIALER_ROLE_REQUIRED");
+        if (!controller.isPhoneLineTransportEligible()) {
+            call.reject(
+                "ROLE_DIALER or Outbound Companion mode is required to connect the phone-line command stream.",
+                "DIALER_ROLE_REQUIRED"
+            );
             return;
         }
         controller.daemonTransport().start();
@@ -357,6 +390,20 @@ public final class PhoneLineControlPlugin extends Plugin {
         out.put("held", status.held());
         out.put("inCallServiceBound", status.inCallServiceBound());
         out.put("defaultDialerPackage", status.defaultDialerPackage());
+        return out;
+    }
+
+    private JSObject companionStatusObject(PhoneLineCallController.CompanionStatus status) {
+        JSObject out = new JSObject();
+        out.put("companionModeEnabled", status.companionModeEnabled());
+        out.put("deviceRole", status.deviceRole());
+        out.put("allowBluetoothListenIn", status.allowBluetoothListenIn());
+        out.put("activeCompanionCall", status.activeCompanionCall());
+        if (status.activeCompanionCallId() != null) {
+            out.put("activeCompanionCallId", status.activeCompanionCallId());
+        } else {
+            out.put("activeCompanionCallId", JSONObject.NULL);
+        }
         return out;
     }
 

@@ -49,6 +49,10 @@ describe("phoneLineSettingsSchema", () => {
       paCalendarId: null,
       answerRingDelay: 2,
       audioBackend: "auto",
+      fullLineDeviceId: null,
+      outboundCompanionDeviceId: null,
+      defaultOutboundDeviceRole: "auto",
+      allowBluetoothListenIn: false,
       hasOwnerPassphrase: false,
     });
   });

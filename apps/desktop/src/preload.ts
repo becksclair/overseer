@@ -127,6 +127,7 @@ contextBridge.exposeInMainWorld("overseer", {
     getActiveCall: () => ipcRenderer.invoke("phone-line-active-call-get"),
     whisper: (body: unknown) => ipcRenderer.invoke("phone-line-active-call-whisper", body),
     hangup: (body?: unknown) => ipcRenderer.invoke("phone-line-active-call-hangup", body),
+    takeOver: (body?: unknown) => ipcRenderer.invoke("phone-line-active-call-take-over", body),
   },
   devices: {
     issueEnrollment: () => ipcRenderer.invoke("devices-enrollment-qr"),

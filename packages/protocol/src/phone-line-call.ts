@@ -1,5 +1,9 @@
 import { z } from "zod";
-import { e164PhoneNumberSchema, phoneLineNativeAudioStatusSchema } from "./phone-line.ts";
+import {
+  e164PhoneNumberSchema,
+  phoneLineNativeAudioStatusSchema,
+  phoneLineOutboundDeviceRoleSchema,
+} from "./phone-line.ts";
 
 export const PHONE_LINE_CALL_STATES = ["idle", "ringing", "dialing", "active", "ended"] as const;
 export const PHONE_LINE_CALL_DIRECTIONS = ["inbound", "outbound"] as const;
@@ -136,12 +140,22 @@ export const phoneLineRouteAudioCommandSchema = z
   })
   .strict();
 
+export const phoneLineTakeOverCommandSchema = z
+  .object({
+    ...phoneLineCommandBaseFields,
+    type: z.literal("take_over"),
+    callId: phoneLineIdSchema.optional(),
+    reason: phoneLineReasonSchema.optional(),
+  })
+  .strict();
+
 export const phoneLineCallCommandSchema = z.discriminatedUnion("type", [
   phoneLineAnswerCommandSchema,
   phoneLineEndCallCommandSchema,
   phoneLinePlaceCallCommandSchema,
   phoneLineSendDtmfCommandSchema,
   phoneLineRouteAudioCommandSchema,
+  phoneLineTakeOverCommandSchema,
 ]);
 
 export type PhoneLineCallCommand = z.infer<typeof phoneLineCallCommandSchema>;
@@ -164,6 +178,7 @@ export const phoneLineCallCommandRequestSchema = z.discriminatedUnion("type", [
     .object({
       type: z.literal("place_call"),
       phoneNumber: e164PhoneNumberSchema,
+      targetDeviceRole: phoneLineOutboundDeviceRoleSchema.optional(),
     })
     .strict(),
   z
@@ -183,6 +198,13 @@ export const phoneLineCallCommandRequestSchema = z.discriminatedUnion("type", [
     .object({
       type: z.literal("route_audio"),
       route: phoneLineTargetAudioRouteSchema.default("usb_headset"),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("take_over"),
+      callId: phoneLineIdSchema.optional(),
+      reason: phoneLineReasonSchema.optional(),
     })
     .strict(),
 ]);

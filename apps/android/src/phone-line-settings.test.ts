@@ -4,6 +4,7 @@ import {
   androidPrivatePersonasForPicker,
   buildAndroidPhoneLineUpdate,
   describeAndroidNativeAudioStatus,
+  describeAndroidPhoneLineDeviceMode,
   isPhoneLineConflictError,
   phoneLinePassphrasePlaceholder,
   validateAndroidOwnerPhoneNumber,
@@ -243,6 +244,42 @@ describe("describeAndroidNativeAudioStatus", () => {
     expect(fallback.title).toContain("SkyPhone via Vocalis");
     expect(fallback.tone).toBe("fallback");
     expect(fallback.showGrantShizuku).toBe(false);
+  });
+
+  test("describes full_line, outbound_companion, and disabled device modes", () => {
+    const baseSettings = { fullLineDeviceId: "redmi-1", outboundCompanionDeviceId: "s26-1" };
+    expect(
+      describeAndroidPhoneLineDeviceMode({
+        companionStatus: null,
+        currentDeviceId: "redmi-1",
+        settings: baseSettings,
+      }),
+    ).toMatchObject({ role: "full_line", title: "Full Line (ROLE_DIALER)" });
+
+    expect(
+      describeAndroidPhoneLineDeviceMode({
+        companionStatus: {
+          companionModeEnabled: true,
+          deviceRole: "outbound_companion",
+          allowBluetoothListenIn: false,
+          activeCompanionCall: false,
+          activeCompanionCallId: null,
+        },
+        currentDeviceId: "s26-1",
+        settings: baseSettings,
+      }),
+    ).toMatchObject({
+      role: "outbound_companion",
+      title: "Outbound-Only Companion (Shizuku / Root)",
+    });
+
+    expect(
+      describeAndroidPhoneLineDeviceMode({
+        companionStatus: null,
+        currentDeviceId: "other-device",
+        settings: baseSettings,
+      }),
+    ).toMatchObject({ role: "disabled" });
   });
 });
 

@@ -403,6 +403,21 @@ const phoneCallLiveClient = createAndroidPhoneCallLiveClient({
     const { sent } = await Native.sendControl({ message: JSON.stringify(message) });
     return { sent };
   },
+  ...(phoneLineController
+    ? {
+        localTakeOver: async (input) => {
+          const outcome = await phoneLineController.takeOverCall(
+            input?.reason ? { reason: input.reason } : {},
+          );
+          return {
+            ok: outcome.ok,
+            takenOver: outcome.ok,
+            ...(input?.sessionId ? { sessionId: input.sessionId } : {}),
+            ...(outcome.error ? { reason: outcome.error } : {}),
+          };
+        },
+      }
+    : {}),
 });
 const phoneCallPanel = mountPhoneCallPanel($("#phone-call-panel-root"), phoneCallLiveClient);
 let phoneCallLivePollBusy = false;
@@ -3722,6 +3737,17 @@ async function loadSettings() {
       phoneLineController ? phoneLineController.getNativeAudioStatus() : Promise.resolve(null),
     requestShizukuPermission: () =>
       phoneLineController ? phoneLineController.requestShizukuPermission() : Promise.resolve(null),
+    currentDeviceId: androidDeviceId,
+    getCompanionStatus: () =>
+      phoneLineController ? phoneLineController.getCompanionStatus() : Promise.resolve(null),
+    configureCompanionMode: (enabled) =>
+      phoneLineController
+        ? phoneLineController.configureCompanionMode(enabled)
+        : Promise.resolve(null),
+    configureAllowBluetoothListenIn: (allow) =>
+      phoneLineController
+        ? phoneLineController.configureAllowBluetoothListenIn(allow)
+        : Promise.resolve(null),
   });
   if (!thread.identity && voiceCall.phase === "idle")
     setActiveAssistantName(personaName(defaults.settings.persona_id));

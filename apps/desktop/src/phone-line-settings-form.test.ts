@@ -45,6 +45,10 @@ const baseSetting = (overrides: Partial<PhoneLineSettings> = {}): PhoneLineSetti
   paCalendarId: null,
   answerRingDelay: 2,
   audioBackend: "auto",
+  fullLineDeviceId: null,
+  outboundCompanionDeviceId: null,
+  defaultOutboundDeviceRole: "auto",
+  allowBluetoothListenIn: false,
   hasOwnerPassphrase: false,
   ...overrides,
 });
@@ -233,6 +237,18 @@ describe("phoneLineSettingsForm", () => {
           paCalendarId: body.paCalendarId,
           answerRingDelay: body.answerRingDelay,
           audioBackend: body.audioBackend ?? current.audioBackend,
+          fullLineDeviceId:
+            body.fullLineDeviceId !== undefined ? body.fullLineDeviceId : current.fullLineDeviceId,
+          outboundCompanionDeviceId:
+            body.outboundCompanionDeviceId !== undefined
+              ? body.outboundCompanionDeviceId
+              : current.outboundCompanionDeviceId,
+          defaultOutboundDeviceRole:
+            body.defaultOutboundDeviceRole ?? current.defaultOutboundDeviceRole,
+          allowBluetoothListenIn:
+            body.allowBluetoothListenIn !== undefined
+              ? body.allowBluetoothListenIn
+              : current.allowBluetoothListenIn,
           hasOwnerPassphrase,
         };
         return { available: true, body: current };

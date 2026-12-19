@@ -1,9 +1,11 @@
 import {
   activePhoneCallSnapshotSchema,
   phoneLineHangupResponseSchema,
+  phoneLineTakeOverResponseSchema,
   phoneLineWhisperResponseSchema,
   type ActivePhoneCallSnapshot,
   type PhoneLineHangupResponse,
+  type PhoneLineTakeOverResponse,
   type PhoneLineWhisperResponse,
 } from "@overseer/protocol";
 import type { PhoneCallPanelApi } from "@overseer/ui";
@@ -16,6 +18,7 @@ export type DesktopPhoneLineLiveBridge = {
   getActiveCall(): Promise<ControlResult>;
   whisper(body: { instruction: string; sessionId?: string }): Promise<ControlResult>;
   hangup(body?: { reason?: string; sessionId?: string }): Promise<ControlResult>;
+  takeOver?(body?: { reason?: string; sessionId?: string }): Promise<ControlResult>;
 };
 
 export function createDesktopPhoneCallLiveApi(
@@ -61,6 +64,28 @@ export function createDesktopPhoneCallLiveApi(
       if (parsed.success) return parsed.data;
       return { ok: false, ended: false, reason: "Invalid hangup response from daemon." };
     },
+
+    ...(bridge.takeOver
+      ? {
+          async takeOver(input): Promise<PhoneLineTakeOverResponse> {
+            const response = await bridge.takeOver!(input);
+            if (!response.available) {
+              if ("body" in response && response.body !== undefined) {
+                const structured = phoneLineTakeOverResponseSchema.safeParse(response.body);
+                if (structured.success) return structured.data;
+              }
+              return { ok: false, takenOver: false, reason: response.reason };
+            }
+            const parsed = phoneLineTakeOverResponseSchema.safeParse(response.body);
+            if (parsed.success) return parsed.data;
+            return {
+              ok: false,
+              takenOver: false,
+              reason: "Invalid take over response from daemon.",
+            };
+          },
+        }
+      : {}),
   };
 }
 

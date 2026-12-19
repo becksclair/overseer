@@ -92,6 +92,7 @@ export const placeOutboundPhoneErrandArgsSchema = z.strictObject({
   venueName: boundedText(200).optional(),
   phoneNumber: boundedText(40).optional(),
   targetLanguage: z.enum(["es-ES", "en", "auto"]).optional(),
+  targetDeviceRole: z.enum(["auto", "full_line", "outbound_companion"]).optional(),
   contextNotes: boundedText(1_000).optional(),
   confirmedOrderDetails: boundedText(600).optional(),
   preferredTime: boundedText(160).optional(),
@@ -2025,7 +2026,9 @@ export class OutboundErrandOrchestrator {
     });
 
     try {
-      const ack = await control.placeCall(brief.phoneNumber);
+      const targetDeviceRole =
+        rawInput.targetDeviceRole ?? phoneLineSettings.defaultOutboundDeviceRole;
+      const ack = await control.placeCall(brief.phoneNumber, { targetDeviceRole });
       if (!ack.ok) {
         this.#pendingByErrandId.delete(errandId);
         return {
@@ -2698,7 +2701,9 @@ export class OutboundErrandOrchestrator {
     });
 
     try {
-      const ack = await control.placeCall(callback.ownerNumber);
+      const ack = await control.placeCall(callback.ownerNumber, {
+        targetDeviceRole: settings.defaultOutboundDeviceRole,
+      });
       if (!ack.ok) {
         this.#pendingByErrandId.delete(errandId);
         return {

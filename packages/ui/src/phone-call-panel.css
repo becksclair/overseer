@@ -74,6 +74,14 @@
   color: var(--t3-audio-accent);
 }
 
+.phone-call-panel__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  flex-shrink: 0;
+}
+
+.phone-call-panel__take-over,
 .phone-call-panel__hangup {
   display: inline-flex;
   align-items: center;
@@ -191,6 +199,7 @@
 }
 
 .phone-call-panel__whisper-input:focus-visible,
+.phone-call-panel__take-over:focus-visible,
 .phone-call-panel__hangup:focus-visible,
 .phone-call-panel__whisper-send:focus-visible {
   outline: 2px solid var(--t3-focus);

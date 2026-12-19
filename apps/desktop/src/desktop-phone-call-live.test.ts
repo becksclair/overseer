@@ -100,9 +100,11 @@ describe("Desktop live phone-call UI wiring", () => {
     expect(preload).toContain('ipcRenderer.invoke("phone-line-active-call-get")');
     expect(preload).toContain('ipcRenderer.invoke("phone-line-active-call-whisper", body)');
     expect(preload).toContain('ipcRenderer.invoke("phone-line-active-call-hangup", body)');
+    expect(preload).toContain('ipcRenderer.invoke("phone-line-active-call-take-over", body)');
     expect(main).toContain('"/v1/phone-line/active-call"');
     expect(main).toContain('"/v1/phone-line/active-call/whisper"');
     expect(main).toContain('"/v1/phone-line/active-call/hangup"');
+    expect(main).toContain('"/v1/phone-line/active-call/take-over"');
     expect(app).toContain("mountPhoneCallPanel");
   });
 

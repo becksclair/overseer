@@ -108,7 +108,7 @@ import {
   ollamaCloudFromEnvironment,
 } from "./operator-drivers.ts";
 import { phoneOperatorAccess } from "./phone-access.ts";
-import { fcmHandoffPush } from "./handoff-push.ts";
+import { fcmHandoffPush, fcmPhoneLineWakePush } from "./handoff-push.ts";
 import { resolveControlToken } from "./control-token.ts";
 import {
   ANTHROPIC_PROVIDER,
@@ -1521,6 +1521,9 @@ async function startDaemon(
     routineOwner,
     handoffPush: process.env.OVERSEER_FCM_PROJECT_ID
       ? fcmHandoffPush(process.env.OVERSEER_FCM_PROJECT_ID)
+      : undefined,
+    phoneLineWakePush: process.env.OVERSEER_FCM_PROJECT_ID
+      ? fcmPhoneLineWakePush(process.env.OVERSEER_FCM_PROJECT_ID)
       : undefined,
     authenticate: (request): boolean | AuthPrincipal => {
       if (bearerMatches(request, token)) {

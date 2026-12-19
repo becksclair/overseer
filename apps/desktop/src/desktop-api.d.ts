@@ -163,6 +163,7 @@ interface Window {
       getActiveCall(): Promise<SettingsResponse>;
       whisper(body: { instruction: string; sessionId?: string }): Promise<SettingsResponse>;
       hangup(body?: { reason?: string; sessionId?: string }): Promise<SettingsResponse>;
+      takeOver(body?: { reason?: string; sessionId?: string }): Promise<SettingsResponse>;
     };
     devices: {
       issueEnrollment(): Promise<SettingsResponse>;

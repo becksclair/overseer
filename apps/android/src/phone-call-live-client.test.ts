@@ -104,6 +104,26 @@ describe("createAndroidPhoneCallLiveClient", () => {
     });
     expect(client.pendingCount()).toBe(0);
   });
+
+  it("uses localTakeOver directly on the phone handset without sending a WS RPC", async () => {
+    const sent: PhoneLineLiveWsCommand[] = [];
+    const localCalls: Array<{ reason?: string; sessionId?: string } | undefined> = [];
+    const client = createAndroidPhoneCallLiveClient({
+      send: async (message) => {
+        sent.push(message);
+        return { sent: true };
+      },
+      localTakeOver: async (input) => {
+        localCalls.push(input);
+        return { ok: true, takenOver: true, sessionId: input?.sessionId };
+      },
+    });
+
+    const result = await client.takeOver!({ reason: "Owner tapped Take Over", sessionId: "s-1" });
+    expect(result).toEqual({ ok: true, takenOver: true, sessionId: "s-1" });
+    expect(localCalls).toEqual([{ reason: "Owner tapped Take Over", sessionId: "s-1" }]);
+    expect(sent).toEqual([]);
+  });
 });
 
 describe("Android live phone-call UI wiring", () => {

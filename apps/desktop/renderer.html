@@ -425,6 +425,40 @@
                   ready on the paired phone. When native audio is unavailable on the paired phone,
                   SkyPhone via Vocalis (USB-C / Bluetooth bridge) is recommended.
                 </div>
+                <label
+                  >Full-line device
+                  <select id="settings-phone-full-line-device">
+                    <option value="">None (environment default)</option>
+                  </select>
+                </label>
+                <label
+                  >Outbound companion device
+                  <select id="settings-phone-outbound-companion-device">
+                    <option value="">None</option>
+                  </select>
+                </label>
+                <label
+                  >Default outbound device
+                  <select id="settings-phone-default-outbound-role">
+                    <option value="auto">Auto (prefer connected device)</option>
+                    <option value="full_line">Full-line device</option>
+                    <option value="outbound_companion">Outbound companion device</option>
+                  </select>
+                </label>
+                <label class="phone-line-toggle">
+                  <span>Allow Bluetooth listen-in</span>
+                  <input
+                    id="settings-phone-allow-bluetooth-listen-in"
+                    type="checkbox"
+                    role="switch"
+                    aria-describedby="settings-phone-allow-bluetooth-listen-in-note"
+                  />
+                </label>
+                <div class="settings-note" id="settings-phone-allow-bluetooth-listen-in-note">
+                  When off, assistant calls route away from Bluetooth so earbuds and watches are not
+                  hijacked. When on, Bluetooth headsets can passively listen in while your mic stays
+                  muted.
+                </div>
                 <div
                   class="settings-note phone-line-section__note"
                   id="settings-phone-line-note"

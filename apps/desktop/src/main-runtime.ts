@@ -1207,6 +1207,18 @@ function createWindow() {
           reason: "Live phone-call hangup is only available from the desktop window.",
         },
   );
+  window.webContents.ipc.handle("phone-line-active-call-take-over", (event, body) =>
+    fromDesktopPage(event)
+      ? controlHttpRequest("/v1/phone-line/active-call/take-over", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body ?? {}),
+        })
+      : {
+          available: false,
+          reason: "Live phone-call take over is only available from the desktop window.",
+        },
+  );
   // A reload or navigation leaves the old page's camera behind unless it is ended here.
   window.webContents.on("did-start-navigation", (navigation) => {
     if (navigation.isMainFrame && !navigation.isSameDocument) void cameraHost.stop("window-closed");

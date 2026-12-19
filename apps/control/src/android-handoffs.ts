@@ -2,9 +2,15 @@ import type { Database } from "bun:sqlite";
 import type { PhoneAction } from "./phone-mcp.ts";
 
 export const HANDOFF_TTL_MS = 10 * 60_000;
+export const PHONE_LINE_WAKE_TTL_SECONDS = 60;
 type WalkAction = Extract<PhoneAction, { kind: "walk_to" }>;
 type HandoffResult = { status: "queued" | "awaiting_tap" | "unavailable"; message: string };
 export type HandoffPush = (token: string, id: string, expiresAt: number) => Promise<void>;
+export type PhoneLineWakePush = (
+  token: string,
+  wakeId: string,
+  ttlSeconds?: number,
+) => Promise<void>;
 
 export class AndroidHandoffs {
   readonly #receipts = new Map<string, () => void>();
@@ -12,6 +18,7 @@ export class AndroidHandoffs {
   constructor(
     private readonly database: Database,
     private readonly push?: HandoffPush,
+    private readonly phoneLineWakePush?: PhoneLineWakePush,
   ) {
     this.purgeExpired();
   }
@@ -24,6 +31,31 @@ export class AndroidHandoffs {
     return !!this.database
       .query("SELECT 1 FROM android_devices WHERE device_id = ? AND status = 'active'")
       .get(deviceId);
+  }
+
+  tokenForDevice(deviceId: string): string | null {
+    const row = this.database
+      .query<{ token: string }, [string]>(
+        `SELECT t.token
+           FROM android_handoff_tokens t
+           JOIN android_devices d USING (device_id)
+          WHERE t.device_id = ? AND d.status = 'active'`,
+      )
+      .get(deviceId);
+    return row?.token ?? null;
+  }
+
+  /**
+   * Sends a zero-PII high-priority FCM data-only wake push (`{ phoneLineWake: "<uuid>" }`)
+   * to nudge a Doze-sleeping phone-line device to reconnect its SSE command stream.
+   */
+  async sendPhoneLineWake(deviceId: string): Promise<boolean> {
+    if (!this.phoneLineWakePush) return false;
+    const token = this.tokenForDevice(deviceId);
+    if (!token) return false;
+    const wakeId = crypto.randomUUID();
+    await this.phoneLineWakePush(token, wakeId, PHONE_LINE_WAKE_TTL_SECONDS);
+    return true;
   }
 
   register(deviceId: string, token: string | null) {

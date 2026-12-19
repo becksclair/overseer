@@ -709,6 +709,41 @@ describe("PhoneCallPanel one-tap hang up", () => {
 
     expect(hangup).toHaveBeenCalledTimes(1);
   });
+
+  test("renders Take Over alongside Hang up only when native audio is active and invokes onTakeOver", async () => {
+    const takeOver = mock(async () => ({ ok: true, takenOver: true }));
+
+    // Non-native call hides Take Over.
+    const vocalisHtml = renderPanel(liveCall({ nativeAudio: null }), { onTakeOver: takeOver });
+    expect(vocalisHtml).not.toContain("Take Over");
+
+    // Active native call shows Take Over alongside Hang up.
+    const panel = createPanelHarness({
+      snapshot: liveCall({
+        nativeAudio: {
+          mode: "shizuku",
+          available: true,
+          active: true,
+          txStrategy: "usage_media_incall_music",
+        },
+      }),
+      onWhisper: okWhisper,
+      onHangup: okHangup,
+      onTakeOver: takeOver,
+    });
+    expect(panel.markup()).toContain("Take Over");
+    expect(panel.markup()).toContain("Hang up");
+
+    panel.element("phone-call-panel__take-over").props.onClick();
+    panel.render();
+    expect(takeOver).toHaveBeenCalledTimes(1);
+    expect(panel.markup()).toContain("Handing off…");
+
+    await panel.settle();
+    panel.render();
+    expect(panel.markup()).toContain("Call handed off to your phone.");
+    expect(panel.markup()).toContain('role="status"');
+  });
 });
 
 const createMountApi = (initial: ActivePhoneCallSnapshot) => {

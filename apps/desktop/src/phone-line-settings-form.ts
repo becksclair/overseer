@@ -7,6 +7,7 @@ import {
   phoneLineSettingsUpdateSchema,
   type PersonaVoiceOption,
   type PhoneLineAudioBackend,
+  type PhoneLineOutboundDeviceRole,
   type PhoneLineSettings,
   type PhoneLineSettingsUpdate,
 } from "@overseer/protocol";
@@ -36,6 +37,10 @@ export type PhoneLineDraft = {
   paCalendarId: string | null;
   answerRingDelay: number;
   audioBackend?: PhoneLineAudioBackend;
+  fullLineDeviceId?: string | null;
+  outboundCompanionDeviceId?: string | null;
+  defaultOutboundDeviceRole?: PhoneLineOutboundDeviceRole;
+  allowBluetoothListenIn?: boolean;
   passphraseInput: string;
 };
 
@@ -154,6 +159,16 @@ export function buildPhoneLineUpdatePayload(
     paCalendarId: draft.paCalendarId,
     answerRingDelay: draft.answerRingDelay,
     audioBackend: draft.audioBackend ?? DEFAULT_PHONE_LINE_SETTINGS.audioBackend,
+    ...(draft.fullLineDeviceId !== undefined ? { fullLineDeviceId: draft.fullLineDeviceId } : {}),
+    ...(draft.outboundCompanionDeviceId !== undefined
+      ? { outboundCompanionDeviceId: draft.outboundCompanionDeviceId }
+      : {}),
+    ...(draft.defaultOutboundDeviceRole !== undefined
+      ? { defaultOutboundDeviceRole: draft.defaultOutboundDeviceRole }
+      : {}),
+    ...(draft.allowBluetoothListenIn !== undefined
+      ? { allowBluetoothListenIn: draft.allowBluetoothListenIn }
+      : {}),
     ...(ownerPassphrase !== undefined ? { ownerPassphrase } : {}),
   });
 }

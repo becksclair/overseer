@@ -133,6 +133,29 @@ dependencies {
 
 apply from: 'capacitor.build.gradle'
 
+// Compile-time @SystemApi stubs (TelephonyCallback.PreciseCallStateListener / PreciseCallState).
+// Prepended to javac bootclasspath only; never packaged into APK/DEX.
+def systemStubsClassesDir = layout.buildDirectory.dir("generated/system-stubs/classes")
+def compileSystemApiStubs = tasks.register("compileSystemApiStubs", JavaCompile) {
+    source = fileTree("src/systemStubs/java")
+    destinationDirectory.set(systemStubsClassesDir)
+    classpath = files()
+    sourceCompatibility = JavaVersion.VERSION_17.toString()
+    targetCompatibility = JavaVersion.VERSION_17.toString()
+}
+tasks.withType(JavaCompile).configureEach { task ->
+    if (task.name == "compileSystemApiStubs" || task.name.contains("UnitTest")) return
+    task.dependsOn(compileSystemApiStubs)
+    task.doFirst {
+        def existingBoot = task.options.bootstrapClasspath
+        if (existingBoot != null) {
+            task.options.bootstrapClasspath = files(systemStubsClassesDir, existingBoot)
+        } else {
+            task.classpath = files(systemStubsClassesDir, task.classpath)
+        }
+    }
+}
+
 // Standard app/ or variant-specific src/<variant>/ files, or an explicitly supplied build input.
 def externalGoogleServices = providers.environmentVariable('OVERSEER_ANDROID_GOOGLE_SERVICES_JSON').orNull
 if (externalGoogleServices || file('google-services.json').isFile() ||

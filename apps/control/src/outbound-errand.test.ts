@@ -36,6 +36,7 @@ import {
 } from "./external-phone-policy.ts";
 import { Ledger } from "./ledger.ts";
 import { configureNowFollowupWrite, NOW_FOLLOWUP_NOTE_PATH } from "./now-followup-tool.ts";
+import { PhoneLineControlBridge } from "./phone-line-control.ts";
 import {
   createDaemonOutboundResearchSources,
   createPlacesWebResearchSource,
@@ -117,6 +118,10 @@ function makeSettings(overrides: Partial<PhoneLineSettingsRecord> = {}): PhoneLi
     paCalendarId: null,
     answerRingDelay: 2,
     audioBackend: "auto",
+    fullLineDeviceId: null,
+    outboundCompanionDeviceId: null,
+    defaultOutboundDeviceRole: "auto",
+    allowBluetoothListenIn: false,
     ...overrides,
   };
 }
@@ -135,7 +140,11 @@ class FakePhoneLineControl {
 
   async placeCall(
     phoneNumber: string,
-    _options?: { timeoutMs?: number },
+    _options?: {
+      timeoutMs?: number;
+      targetDeviceRole?: "auto" | "full_line" | "outbound_companion";
+      targetDeviceId?: string;
+    },
   ): Promise<PhoneLineCallCommandAck> {
     this.placeCalls.push(phoneNumber);
     if (!this.ackOk) {
@@ -4379,5 +4388,106 @@ describe("Wave 4A security and correctness regressions", () => {
     });
     expect(retained.some((entry) => entry.content.includes("1x Falafel wrap"))).toBe(true);
     expect(retained.map((entry) => entry.content).join(" ")).not.toContain(poisonedOrder);
+  });
+
+  test("Redmi posting idle while S26 Ultra is dialing never aborts S26 Ultra pending outbound errand", async () => {
+    const bridge = new PhoneLineControlBridge({
+      authorizedDeviceId: "redmi-full",
+      outboundCompanionDeviceId: "s26-ultra",
+      defaultOutboundDeviceRole: "outbound_companion",
+      keepaliveIntervalMs: 0,
+      createCommandId: () => "cmd-s26-errand-1",
+    });
+    const delivered: Array<{ text: string }> = [];
+    const orchestrator = createOrchestrator({
+      getPhoneLineSettings: () => makeSettings(),
+      phoneLineControl: bridge,
+      deliverOwnerChat: async (input) => {
+        delivered.push({ text: input.text });
+        return makeChatDelivery({ sessionId: input.sessionId });
+      },
+    });
+
+    // Open SSE stream for S26 Ultra and ack the outbound place_call command.
+    const abort = new AbortController();
+    const streamRes = bridge.openCommandStream("s26-ultra", abort.signal, {
+      kind: "device",
+      deviceId: "s26-ultra",
+    });
+    const reader = streamRes.body!.getReader();
+    const decoder = new TextDecoder();
+    const waitForPlaceCall = (async () => {
+      let buf = "";
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        if (buf.includes("cmd-s26-errand-1")) {
+          bridge.recordCommandAck(
+            {
+              commandId: "cmd-s26-errand-1",
+              ok: true,
+              timestamp: new Date().toISOString(),
+            },
+            { kind: "device", deviceId: "s26-ultra" },
+          );
+          break;
+        }
+      }
+    })();
+
+    const dialed = await executeDialing(orchestrator, "owner-origin", {
+      goal: "Ask when they close tonight",
+      venueName: "Kebab El Sol",
+      phoneNumber: KEBAB_NUMBER,
+    });
+    await waitForPlaceCall;
+    expect(orchestrator.pendingCalls()).toHaveLength(1);
+    expect(orchestrator.pendingCalls()[0]?.errandId).toBe(dialed.errandId);
+
+    // S26 Ultra reports outbound dialing.
+    bridge.recordCallState(
+      {
+        callId: "companion-1",
+        state: "dialing",
+        direction: "outbound",
+        callerNumber: KEBAB_NUMBER,
+        audioRoute: "unknown",
+        usbHeadsetConnected: false,
+        hasDialerRole: false,
+        timestamp: new Date().toISOString(),
+        sequence: 1,
+      },
+      "s26-ultra",
+      { kind: "device", deviceId: "s26-ultra" },
+    );
+
+    // Redmi posts idle heartbeat: MUST NOT abort S26 Ultra's pending errand or clobber currentCallState()!
+    bridge.recordCallState(
+      {
+        callId: null,
+        state: "idle",
+        direction: null,
+        callerNumber: null,
+        audioRoute: "earpiece",
+        usbHeadsetConnected: false,
+        hasDialerRole: true,
+        timestamp: new Date().toISOString(),
+        sequence: 1,
+      },
+      "redmi-full",
+      { kind: "device", deviceId: "redmi-full" },
+    );
+
+    await Promise.resolve();
+    expect(orchestrator.pendingCalls()).toHaveLength(1);
+    expect(orchestrator.pendingCalls()[0]?.errandId).toBe(dialed.errandId);
+    expect(bridge.currentCallState()?.callId).toBe("companion-1");
+    expect(bridge.currentCallState()?.state).toBe("dialing");
+    expect(delivered).toHaveLength(0);
+
+    abort.abort();
+    await reader.cancel().catch(() => undefined);
+    bridge.close();
   });
 });

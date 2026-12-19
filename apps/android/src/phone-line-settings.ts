@@ -6,10 +6,12 @@ import {
   phoneLineSettingsSchema,
   phoneLineSettingsUpdateSchema,
   type PhoneLineAudioBackend,
+  type PhoneLineDeviceRole,
+  type PhoneLineOutboundDeviceRole,
   type PhoneLineSettings,
   type PhoneLineSettingsUpdate,
 } from "@overseer/protocol";
-import type { NativeAudioStatus } from "./phone-line-controller.ts";
+import type { CompanionModeStatus, NativeAudioStatus } from "./phone-line-controller.ts";
 
 export const PHONE_LINE_AUDIO_BACKEND_OPTIONS: ReadonlyArray<{
   value: PhoneLineAudioBackend;
@@ -75,6 +77,51 @@ export function describeAndroidNativeAudioStatus(
   };
 }
 
+export type AndroidDeviceModePresentation = {
+  title: string;
+  detail: string;
+  role: PhoneLineDeviceRole;
+};
+
+export function describeAndroidPhoneLineDeviceMode(input: {
+  companionStatus: CompanionModeStatus | null;
+  currentDeviceId?: string;
+  settings: Pick<PhoneLineSettings, "fullLineDeviceId" | "outboundCompanionDeviceId">;
+}): AndroidDeviceModePresentation {
+  const { companionStatus, currentDeviceId, settings } = input;
+  const configuredRole: PhoneLineDeviceRole =
+    companionStatus?.deviceRole === "full_line" ||
+    (currentDeviceId && settings.fullLineDeviceId === currentDeviceId)
+      ? "full_line"
+      : companionStatus?.deviceRole === "outbound_companion" ||
+          companionStatus?.companionModeEnabled ||
+          (currentDeviceId && settings.outboundCompanionDeviceId === currentDeviceId)
+        ? "outbound_companion"
+        : "disabled";
+  if (configuredRole === "full_line") {
+    return {
+      role: "full_line",
+      title: "Full Line (ROLE_DIALER)",
+      detail:
+        "Handles inbound and outbound assistant calls with Overseer as the default phone app.",
+    };
+  }
+  if (configuredRole === "outbound_companion") {
+    return {
+      role: "outbound_companion",
+      title: "Outbound-Only Companion (Shizuku / Root)",
+      detail:
+        "Keeps your stock Phone app untouched. Handles only Overseer-initiated outbound calls and never intercepts inbound or personal calls.",
+    };
+  }
+  return {
+    role: "disabled",
+    title: "Not assigned to Phone Line",
+    detail:
+      "Enable Outbound-Only Companion mode below (Shizuku / Root) or assign this phone in Desktop Phone Line settings.",
+  };
+}
+
 export type AndroidPhoneLinePersonaOption = {
   id: string;
   displayName: string;
@@ -96,6 +143,10 @@ export type AndroidPhoneLineDraft = {
   paCalendarId: string | null;
   answerRingDelay: number;
   audioBackend?: PhoneLineAudioBackend;
+  fullLineDeviceId?: string | null;
+  outboundCompanionDeviceId?: string | null;
+  defaultOutboundDeviceRole?: PhoneLineOutboundDeviceRole;
+  allowBluetoothListenIn?: boolean;
   passphraseInput: string;
 };
 
@@ -170,6 +221,16 @@ export function buildAndroidPhoneLineUpdate(
     paCalendarId: draft.paCalendarId,
     answerRingDelay: draft.answerRingDelay,
     audioBackend: draft.audioBackend ?? DEFAULT_PHONE_LINE_SETTINGS.audioBackend,
+    ...(draft.fullLineDeviceId !== undefined ? { fullLineDeviceId: draft.fullLineDeviceId } : {}),
+    ...(draft.outboundCompanionDeviceId !== undefined
+      ? { outboundCompanionDeviceId: draft.outboundCompanionDeviceId }
+      : {}),
+    ...(draft.defaultOutboundDeviceRole !== undefined
+      ? { defaultOutboundDeviceRole: draft.defaultOutboundDeviceRole }
+      : {}),
+    ...(draft.allowBluetoothListenIn !== undefined
+      ? { allowBluetoothListenIn: draft.allowBluetoothListenIn }
+      : {}),
     ...(ownerPassphrase !== undefined ? { ownerPassphrase } : {}),
   });
 }
@@ -199,14 +260,19 @@ export async function renderAndroidPhoneLineSettings(options: {
   root: HTMLElement;
   resultOutput: HTMLElement;
   personas: readonly AndroidPhoneLinePersonaOption[];
+  currentDeviceId?: string;
   get(): Promise<unknown>;
   put(body: PhoneLineSettingsUpdate): Promise<unknown>;
   getNativeAudioStatus?: () => Promise<NativeAudioStatus | null>;
   requestShizukuPermission?: () => Promise<NativeAudioStatus | null>;
+  getCompanionStatus?: () => Promise<CompanionModeStatus | null>;
+  configureCompanionMode?: (enabled: boolean) => Promise<CompanionModeStatus | null>;
+  configureAllowBluetoothListenIn?: (allow: boolean) => Promise<unknown>;
 }): Promise<void> {
   const { root, resultOutput, personas } = options;
   let current: PhoneLineSettings;
   let nativeAudioStatus: NativeAudioStatus | null = null;
+  let companionStatus: CompanionModeStatus | null = null;
   try {
     current = phoneLineSettingsSchema.parse(await options.get());
   } catch (error) {
@@ -219,6 +285,9 @@ export async function renderAndroidPhoneLineSettings(options: {
   }
   if (options.getNativeAudioStatus) {
     nativeAudioStatus = await options.getNativeAudioStatus().catch(() => null);
+  }
+  if (options.getCompanionStatus) {
+    companionStatus = await options.getCompanionStatus().catch(() => null);
   }
 
   let ownerNumbers = [...current.ownerPhoneNumbers];
@@ -421,6 +490,65 @@ export async function renderAndroidPhoneLineSettings(options: {
     ringDelay.required = true;
     ringDelay.value = String(current.answerRingDelay);
 
+    const deviceModeBox = document.createElement("div");
+    deviceModeBox.className = "phone-audio-status";
+    const deviceMode = describeAndroidPhoneLineDeviceMode({
+      companionStatus,
+      currentDeviceId: options.currentDeviceId,
+      settings: current,
+    });
+    deviceModeBox.dataset.role = deviceMode.role;
+    deviceModeBox.dataset.tone = deviceMode.role === "disabled" ? "fallback" : "ready";
+    const deviceModeHeading = document.createElement("span");
+    deviceModeHeading.className = "phone-line-field-label";
+    deviceModeHeading.textContent = "Device Mode";
+    const deviceModeTitle = document.createElement("strong");
+    deviceModeTitle.className = "phone-audio-status__title";
+    deviceModeTitle.textContent = deviceMode.title;
+    const deviceModeDetail = document.createElement("p");
+    deviceModeDetail.className = "phone-audio-status__detail";
+    deviceModeDetail.textContent = deviceMode.detail;
+    deviceModeBox.append(deviceModeHeading, deviceModeTitle, deviceModeDetail);
+
+    const companionToggleLabel = document.createElement("label");
+    companionToggleLabel.className = "phone-line-toggle";
+    const companionToggleText = document.createElement("span");
+    companionToggleText.textContent = "Outbound-Only Companion (Shizuku / Root)";
+    const companionToggleInput = document.createElement("input");
+    companionToggleInput.id = "android-phone-companion-mode";
+    companionToggleInput.type = "checkbox";
+    companionToggleInput.checked =
+      companionStatus?.companionModeEnabled === true || deviceMode.role === "outbound_companion";
+    companionToggleInput.disabled =
+      deviceMode.role === "full_line" || !options.configureCompanionMode;
+    companionToggleLabel.hidden = !options.configureCompanionMode;
+    companionToggleInput.addEventListener("change", () => {
+      if (!options.configureCompanionMode || busy) return;
+      const nextEnabled = companionToggleInput.checked;
+      companionToggleInput.disabled = true;
+      void options
+        .configureCompanionMode(nextEnabled)
+        .then((nextStatus) => {
+          companionStatus = nextStatus;
+          setResult(
+            nextEnabled
+              ? "Outbound-Only Companion mode enabled (stock dialer untouched)."
+              : "Outbound-Only Companion mode disabled.",
+          );
+          render();
+        })
+        .catch((error) => {
+          companionToggleInput.checked = !nextEnabled;
+          companionToggleInput.disabled = false;
+          setResult(
+            error instanceof Error ? error.message : "Could not update companion mode.",
+            true,
+          );
+        });
+    });
+    companionToggleLabel.append(companionToggleText, companionToggleInput);
+    deviceModeBox.append(companionToggleLabel);
+
     const audioStatusBox = document.createElement("div");
     audioStatusBox.className = "phone-audio-status";
     const presentation = describeAndroidNativeAudioStatus(nativeAudioStatus);
@@ -469,6 +597,20 @@ export async function renderAndroidPhoneLineSettings(options: {
       );
     }
 
+    const bluetoothListenInLabel = document.createElement("label");
+    bluetoothListenInLabel.className = "phone-line-toggle";
+    const bluetoothListenInText = document.createElement("span");
+    bluetoothListenInText.textContent = "Allow Bluetooth listen-in";
+    const bluetoothListenInInput = document.createElement("input");
+    bluetoothListenInInput.id = "android-phone-allow-bluetooth-listen-in";
+    bluetoothListenInInput.type = "checkbox";
+    bluetoothListenInInput.checked = current.allowBluetoothListenIn;
+    bluetoothListenInLabel.append(bluetoothListenInText, bluetoothListenInInput);
+    const bluetoothListenInHint = document.createElement("p");
+    bluetoothListenInHint.className = "phone-audio-status__detail";
+    bluetoothListenInHint.textContent =
+      "Off (default) keeps assistant calls off Bluetooth so earbuds and watch stay free. Turn on to passively listen in while your mic stays muted.";
+
     const saveButton = document.createElement("button");
     saveButton.type = "submit";
     saveButton.textContent = "Save phone line";
@@ -494,6 +636,10 @@ export async function renderAndroidPhoneLineSettings(options: {
         paCalendarId: current.paCalendarId,
         answerRingDelay: Number.isNaN(parsedDelay) ? -1 : parsedDelay,
         audioBackend: audioBackendSelect.value as PhoneLineAudioBackend,
+        fullLineDeviceId: current.fullLineDeviceId,
+        outboundCompanionDeviceId: current.outboundCompanionDeviceId,
+        defaultOutboundDeviceRole: current.defaultOutboundDeviceRole,
+        allowBluetoothListenIn: bluetoothListenInInput.checked,
         passphraseInput: passphraseInput.value,
       };
     };
@@ -514,11 +660,14 @@ export async function renderAndroidPhoneLineSettings(options: {
         paCalendarName,
         ringDelay,
         audioBackendSelect,
+        bluetoothListenInInput,
         grantShizukuButton,
         saveButton,
       ]) {
         control.disabled = disabled;
       }
+      companionToggleInput.disabled =
+        disabled || deviceMode.role === "full_line" || !options.configureCompanionMode;
       for (const removeButton of numbersList.querySelectorAll("button")) {
         removeButton.disabled = disabled;
       }
@@ -542,6 +691,11 @@ export async function renderAndroidPhoneLineSettings(options: {
       let shouldRerender = false;
       try {
         current = phoneLineSettingsSchema.parse(await options.put(payload));
+        if (options.configureAllowBluetoothListenIn) {
+          void options
+            .configureAllowBluetoothListenIn(current.allowBluetoothListenIn)
+            .catch(() => undefined);
+        }
         ownerNumbers = [...current.ownerPhoneNumbers];
         shouldRerender = true;
         setResult(
@@ -584,8 +738,11 @@ export async function renderAndroidPhoneLineSettings(options: {
     });
 
     form.append(
+      deviceModeBox,
       audioStatusBox,
       labelledControl("Call audio backend", audioBackendSelect),
+      bluetoothListenInLabel,
+      bluetoothListenInHint,
       inbound.personaField,
       inbound.voiceField,
       outbound.personaField,

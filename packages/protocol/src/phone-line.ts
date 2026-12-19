@@ -13,9 +13,21 @@ export const PHONE_LINE_NATIVE_AUDIO_TX_STRATEGIES = [
   "usage_media_incall_music",
   "usage_call_assistant",
 ] as const;
+export const PHONE_LINE_OUTBOUND_DEVICE_ROLES = [
+  "auto",
+  "full_line",
+  "outbound_companion",
+] as const;
+export const PHONE_LINE_DEVICE_ROLES = ["full_line", "outbound_companion", "disabled"] as const;
 
 export const phoneLineAudioBackendSchema = z.enum(PHONE_LINE_AUDIO_BACKENDS);
 export type PhoneLineAudioBackend = z.infer<typeof phoneLineAudioBackendSchema>;
+
+export const phoneLineOutboundDeviceRoleSchema = z.enum(PHONE_LINE_OUTBOUND_DEVICE_ROLES);
+export type PhoneLineOutboundDeviceRole = z.infer<typeof phoneLineOutboundDeviceRoleSchema>;
+
+export const phoneLineDeviceRoleSchema = z.enum(PHONE_LINE_DEVICE_ROLES);
+export type PhoneLineDeviceRole = z.infer<typeof phoneLineDeviceRoleSchema>;
 
 export const phoneLineNativeAudioModeSchema = z.enum(PHONE_LINE_NATIVE_AUDIO_MODES);
 export type PhoneLineNativeAudioMode = z.infer<typeof phoneLineNativeAudioModeSchema>;
@@ -61,6 +73,12 @@ const phoneLinePaCalendarIdSchema = z
   .regex(/^[^\s\p{Cc}/%]+$/u, "Calendar ID contains unsupported characters")
   .refine((value) => value !== "." && value !== "..", "Calendar ID must not be a path segment")
   .refine((value) => value.toLowerCase() !== "primary", "PA Calendar ID must never be primary");
+const phoneLineDeviceIdSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(128)
+  .refine((value) => !hasControlChars(value), "Device ID must not contain control characters");
 
 export const e164PhoneNumberSchema = z
   .string()
@@ -102,6 +120,10 @@ export const DEFAULT_PHONE_LINE_SETTINGS = {
   paCalendarId: null,
   answerRingDelay: 2,
   audioBackend: "auto",
+  fullLineDeviceId: null,
+  outboundCompanionDeviceId: null,
+  defaultOutboundDeviceRole: "auto",
+  allowBluetoothListenIn: false,
 } as const;
 
 /**
@@ -142,6 +164,16 @@ export const phoneLineSettingsSchema = z
       .max(PHONE_LINE_MAX_ANSWER_RING_DELAY)
       .default(DEFAULT_PHONE_LINE_SETTINGS.answerRingDelay),
     audioBackend: phoneLineAudioBackendSchema.default(DEFAULT_PHONE_LINE_SETTINGS.audioBackend),
+    fullLineDeviceId: phoneLineDeviceIdSchema
+      .nullable()
+      .default(DEFAULT_PHONE_LINE_SETTINGS.fullLineDeviceId),
+    outboundCompanionDeviceId: phoneLineDeviceIdSchema
+      .nullable()
+      .default(DEFAULT_PHONE_LINE_SETTINGS.outboundCompanionDeviceId),
+    defaultOutboundDeviceRole: phoneLineOutboundDeviceRoleSchema.default(
+      DEFAULT_PHONE_LINE_SETTINGS.defaultOutboundDeviceRole,
+    ),
+    allowBluetoothListenIn: z.boolean().default(DEFAULT_PHONE_LINE_SETTINGS.allowBluetoothListenIn),
     hasOwnerPassphrase: z.boolean(),
   })
   .strict();
@@ -172,6 +204,10 @@ export const phoneLineSettingsUpdateSchema = z
       .min(PHONE_LINE_MIN_ANSWER_RING_DELAY)
       .max(PHONE_LINE_MAX_ANSWER_RING_DELAY),
     audioBackend: phoneLineAudioBackendSchema.optional(),
+    fullLineDeviceId: phoneLineDeviceIdSchema.nullable().optional(),
+    outboundCompanionDeviceId: phoneLineDeviceIdSchema.nullable().optional(),
+    defaultOutboundDeviceRole: phoneLineOutboundDeviceRoleSchema.optional(),
+    allowBluetoothListenIn: z.boolean().optional(),
     ownerPassphrase: z.union([phoneLinePassphraseInputSchema, z.null()]).optional(),
   })
   .strict();
@@ -299,6 +335,33 @@ export const phoneLineHangupResponseSchema = z
   .strict();
 export type PhoneLineHangupResponse = z.infer<typeof phoneLineHangupResponseSchema>;
 
+export const phoneLineTakeOverRequestSchema = z
+  .object({
+    reason: z
+      .string()
+      .trim()
+      .min(1)
+      .max(PHONE_LINE_HANGUP_REASON_MAX_CHARS)
+      .refine(
+        (value) => !hasControlChars(value),
+        "Take over reason must not contain control characters",
+      )
+      .optional(),
+    sessionId: z.string().trim().min(1).max(160).optional(),
+  })
+  .strict();
+export type PhoneLineTakeOverRequest = z.infer<typeof phoneLineTakeOverRequestSchema>;
+
+export const phoneLineTakeOverResponseSchema = z
+  .object({
+    ok: z.boolean(),
+    sessionId: z.string().min(1).max(160).optional(),
+    takenOver: z.boolean().optional(),
+    reason: z.string().max(500).optional(),
+  })
+  .strict();
+export type PhoneLineTakeOverResponse = z.infer<typeof phoneLineTakeOverResponseSchema>;
+
 export const phoneLineLiveWsGetCommandSchema = z
   .object({
     type: z.literal("phone_line.active_call.get"),
@@ -327,20 +390,32 @@ export const phoneLineLiveWsHangupCommandSchema = z
   .strict();
 export type PhoneLineLiveWsHangupCommand = z.infer<typeof phoneLineLiveWsHangupCommandSchema>;
 
+export const phoneLineLiveWsTakeOverCommandSchema = z
+  .object({
+    type: z.literal("phone_line.active_call.take_over"),
+    requestId: z.string().trim().min(1).max(128),
+    reason: phoneLineTakeOverRequestSchema.shape.reason,
+    sessionId: z.string().trim().min(1).max(160).optional(),
+  })
+  .strict();
+export type PhoneLineLiveWsTakeOverCommand = z.infer<typeof phoneLineLiveWsTakeOverCommandSchema>;
+
 export type PhoneLineLiveWsCommand =
   | PhoneLineLiveWsGetCommand
   | PhoneLineLiveWsWhisperCommand
-  | PhoneLineLiveWsHangupCommand;
+  | PhoneLineLiveWsHangupCommand
+  | PhoneLineLiveWsTakeOverCommand;
 
 export const phoneLineLiveWsResponseEventSchema = z
   .object({
     type: z.literal("phone_line.active_call.response"),
     requestId: z.string().trim().min(1).max(128),
-    action: z.enum(["get", "whisper", "hangup"]),
+    action: z.enum(["get", "whisper", "hangup", "take_over"]),
     ok: z.boolean(),
     snapshot: activePhoneCallSnapshotSchema.optional(),
     whisper: phoneLineWhisperResponseSchema.optional(),
     hangup: phoneLineHangupResponseSchema.optional(),
+    takeOver: phoneLineTakeOverResponseSchema.optional(),
     reason: z.string().max(500).optional(),
   })
   .strict();
