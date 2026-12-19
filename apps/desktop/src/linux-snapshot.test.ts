@@ -1105,6 +1105,25 @@ describe("readLinuxSelectedText", () => {
     });
     expect(protectedRes).toMatchObject({ status: "unavailable", reason: "protected_field" });
 
+    // A focused `role: "text"` element flagged `password` in `state_flags` must also refuse fail-closed
+    // even when `text.content` is present and `content_suppressed` is false.
+    elements = [
+      {
+        role: "text",
+        state_flags: ["focused", "password"],
+        text: {
+          content: "super-secret-passphrase",
+          content_suppressed: false,
+          selections: [{ start_offset: 0, end_offset: 23 }],
+        },
+      },
+    ];
+    const flaggedPasswordRes = await readLinuxSelectedText({
+      excludePid: 999,
+      runtime: { resolveSocket: () => stub.socketPath },
+    });
+    expect(flaggedPasswordRes).toMatchObject({ status: "unavailable", reason: "protected_field" });
+
     // Selection on an unfocused element (e.g. another window of the same process) must be ignored.
     elements = [
       {
@@ -1320,7 +1339,7 @@ describe("readLinuxSelectedText", () => {
       ).resolves.toMatchObject({ status: "unavailable", reason: expectedReason });
     }
 
-    // GNOME Shell Wayland ID (`org.gnome.Shell`) is excluded as system chrome from listing, capture, and selection.
+    // GNOME Shell Wayland ID (`org.gnome.Shell`) is denied fail-closed across listing, capture, region, and selection.
     const gnomeDir = await makeTempDir("overseer-sky-gnome-shell-");
     const gnomeRow = linuxWindow({
       window_id: "0x603",
@@ -1329,6 +1348,7 @@ describe("readLinuxSelectedText", () => {
       wm_class: "org.gnome.Shell",
       title: "Authentication Required",
       focused: true,
+      bounds: { x: 0, y: 0, width: 500, height: 300 },
     });
     const gnomeStub = await startSkyCuaStub(gnomeDir, (request) =>
       request.type === "focused_window"
@@ -1341,10 +1361,18 @@ describe("readLinuxSelectedText", () => {
     ).resolves.toEqual({ status: "ok", windows: [] });
     await expect(
       captureLinuxWindowSnapshot({ excludePid: 999, allowMessaging: true, runtime: gnomeRuntime }),
-    ).resolves.toMatchObject({ status: "unavailable", reason: "no_window" });
+    ).resolves.toMatchObject({ status: "unavailable", reason: "denied_app" });
+    await expect(
+      captureLinuxRegionSnapshot({
+        excludePid: 999,
+        rect: { x: 10, y: 10, width: 100, height: 100 },
+        allowMessaging: true,
+        runtime: gnomeRuntime,
+      }),
+    ).resolves.toMatchObject({ status: "unavailable", reason: "denied_app" });
     await expect(
       readLinuxSelectedText({ excludePid: 999, runtime: gnomeRuntime }),
-    ).resolves.toMatchObject({ status: "unavailable", reason: "no_selection" });
+    ).resolves.toMatchObject({ status: "unavailable", reason: "denied_app" });
   });
 });
 

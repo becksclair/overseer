@@ -1152,7 +1152,14 @@ interface LinuxAtspiElement {
 function isProtectedAtspiElement(element: LinuxAtspiElement, text?: LinuxAtspiText): boolean {
   if (text?.content_suppressed === true) return true;
   const role = typeof element.role === "string" ? element.role.toLowerCase() : "";
-  return role.includes("password");
+  if (role.includes("password") || role.includes("secret")) return true;
+  const flags = Array.isArray(element.state_flags)
+    ? element.state_flags.filter((f): f is string => typeof f === "string")
+    : [];
+  return flags.some((flag) => {
+    const lower = flag.toLowerCase();
+    return lower === "password" || lower === "protected" || lower === "secret";
+  });
 }
 
 function extractSelectionFromAtspiElements(

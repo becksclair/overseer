@@ -359,6 +359,7 @@ test("resolves Linux password manager wm_class even when app_id is generic elect
     ],
     ["gcr-prompter", "gcr-prompter", "gcr-prompter"],
     ["pinentry-qt5", "pinentry-qt5", "pinentry-qt5"],
+    ["org.gnome.Shell", "org.gnome.Shell", "org.gnome.Shell"],
   ] as const) {
     preview = createDesktopPreview({
       query: async () => reply(linuxRow({ app_id: appId, wm_class: wmClass, title: "Vault" })),
@@ -369,6 +370,5 @@ test("resolves Linux password manager wm_class even when app_id is generic elect
     expect(isSecretApp(preview.latest()!.appId)).toBe(true);
     preview.stop();
   }
-  expect(isSystemChromeApp("org.gnome.Shell")).toBe(true);
   expect(isSystemChromeApp("org.kde.plasmashell")).toBe(true);
 });

@@ -232,6 +232,8 @@ export const DEFAULT_DENIED_DESKTOP_BUNDLES: ReadonlySet<string> = new Set([
   "hyprlock",
   "gtklock",
   "gnome-screensaver",
+  "gnome-shell",
+  "org.gnome.shell",
   "xscreensaver",
   "i3lock",
 ]);
@@ -319,8 +321,6 @@ export const DEFAULT_SYSTEM_CHROME_DESKTOP_BUNDLES: ReadonlySet<string> = new Se
   "waybar",
   "mako",
   "swaybg",
-  "gnome-shell",
-  "org.gnome.shell",
 ]);
 
 /** Shared lowercase bundle IDs belonging to Overseer itself. */
