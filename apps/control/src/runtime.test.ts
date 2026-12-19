@@ -2403,7 +2403,7 @@ describe("operator runtime", () => {
           effectiveLiveInstructions: expect.stringContaining(
             `${sky.raw.live}\n\n${OPENAI_LIVE_CALL_RULES}\n\n${SPOKEN_FAREWELL_RULE}\n\nOverseer conversation device: ${isMac ? "Mac (macOS)" : "desktop computer"}.`,
           ),
-          voice: "marin",
+          voice: "voice_6b268b111f54819186c1060a73ff5165",
         });
         expect(
           openAiRealtime.created[0]!.persona.effectiveLiveInstructions.includes("Apple Maps"),
@@ -3040,7 +3040,10 @@ describe("operator runtime", () => {
         }
         const retry = await call("POST");
         expect(retry.status).toBe(200);
-        expect(await retry.json()).toEqual({ answerSdp: "v=0\r\nanswer live_2" });
+        expect(await retry.json()).toEqual({
+          answerSdp: "v=0\r\nanswer live_2",
+          outputGainDb: 6,
+        });
         expect(
           gateway.isCallActive({ voiceSessionId: sessionId, providerSessionId: "live_2" }),
         ).toBeTrue();
@@ -4598,7 +4601,7 @@ describe("operator runtime", () => {
         }),
       });
       expect(response.status).toBe(200);
-      expect(await response.json()).toEqual({ answerSdp: "v=0\r\nanswer" });
+      expect(await response.json()).toEqual({ answerSdp: "v=0\r\nanswer", outputGainDb: 6 });
 
       await runtime.handleOpenAiFunctionCall({
         voiceSessionId: "voice-1",

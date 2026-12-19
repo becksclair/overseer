@@ -149,7 +149,8 @@ describe("scene definitions and splitter", () => {
       "7-kebab-lo-de-siempre",
     ]);
     expect(WAVE2_PERSONA_ID).toBe("marta-public");
-    expect(WAVE2_PERSONA_VOICE).toBe("voice_6b2495e7072081918a470e776700814c");
+    expect(WAVE2_PERSONA_VOICE).toBe("senda");
+    expect(WAVE2_PARTNER_VOICE).toBe("voice_6b269624c38081919a0eb65b07c6e96a");
     expect(WAVE2_PARTNER_VOICE_FEMALE_ES).toBe("voice_6b267cbb89148191be1c6856d634b638");
     expect(WAVE2_PARTNER_VOICE_FEMALE_ES).not.toBe(WAVE2_PARTNER_VOICE);
     expect(WAVE2_PARTNER_VOICE_FEMALE_ES).not.toBe(WAVE2_PERSONA_VOICE);

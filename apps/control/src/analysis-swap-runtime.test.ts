@@ -282,7 +282,10 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
       }),
     });
     expect(startRes.status).toBe(200);
-    expect(await startRes.json()).toEqual({ answerSdp: "v=0\r\ns=live_rt_1\r\n" });
+    expect(await startRes.json()).toEqual({
+      answerSdp: "v=0\r\ns=live_rt_1\r\n",
+      outputGainDb: 6,
+    });
 
     // Seed RAM-only telemetry that must survive across Enter & Exit hot-swaps.
     affectTrace.record(sessionId, { triggerReason: "frame_tick", baselineReady: true });
@@ -341,7 +344,10 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
       }),
     });
     expect(enterSwapRes.status).toBe(200);
-    expect(await enterSwapRes.json()).toEqual({ answerSdp: "v=0\r\ns=live_rt_2\r\n" });
+    expect(await enterSwapRes.json()).toEqual({
+      answerSdp: "v=0\r\ns=live_rt_2\r\n",
+      outputGainDb: 6,
+    });
     expect(cameraClosedSessions).toEqual([]);
     expect(cameraAffectClosedSessions).toEqual([]);
     expect(affectTrace.query(sessionId, {}).retained).toBe(1);
@@ -378,7 +384,10 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
       }),
     });
     expect(exitSwapRes.status).toBe(200);
-    expect(await exitSwapRes.json()).toEqual({ answerSdp: "v=0\r\ns=live_rt_3\r\n" });
+    expect(await exitSwapRes.json()).toEqual({
+      answerSdp: "v=0\r\ns=live_rt_3\r\n",
+      outputGainDb: 6,
+    });
     expect(cameraClosedSessions).toEqual([]);
     expect(cameraAffectClosedSessions).toEqual([]);
     expect(affectTrace.query(sessionId, {}).retained).toBe(1);

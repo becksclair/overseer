@@ -2446,7 +2446,7 @@ describe("Wave 1 phone end-to-end integration", () => {
         kateSurname: "Vance",
       });
 
-      // Inbound external call with private desktop persona ("sky") must resolve to inboundPersonaId ("marta-public") with +5.5 dB gain.
+      // Inbound external call with private desktop persona ("sky") must resolve to inboundPersonaId ("marta-public") with +3.5 dB gain.
       const inboundSessionId = "wave1-private-desktop-inbound";
       const inboundSocket = await ControlSocket.open(
         `ws://127.0.0.1:${fixture.runtime.port!}/v1/control`,
@@ -2489,7 +2489,7 @@ describe("Wave 1 phone end-to-end integration", () => {
         expect(inboundRes.status).toBe(200);
         const body = (await inboundRes.json()) as { answerSdp?: string; outputGainDb?: number };
         expect(body.answerSdp).toStartWith("v=0");
-        expect(body.outputGainDb).toBe(5.5);
+        expect(body.outputGainDb).toBe(3.5);
 
         const created = fixture.realtime.created.at(-1)!;
         expect(created.persona.assistantName).toBe("Marta Serrano");
@@ -2520,7 +2520,7 @@ describe("Wave 1 phone end-to-end integration", () => {
         inboundSocket.close();
       }
 
-      // Outbound external call with private desktop persona ("sky") resolves to outboundPersonaId ("kate-public") with 0 dB gain (omitted).
+      // Outbound external call with private desktop persona ("sky") resolves to outboundPersonaId ("kate-public") with +6 dB gain.
       const outboundSessionId = "wave1-private-desktop-outbound";
       const outboundSocket = await ControlSocket.open(
         `ws://127.0.0.1:${fixture.runtime.port!}/v1/control`,
@@ -2563,7 +2563,7 @@ describe("Wave 1 phone end-to-end integration", () => {
         expect(outboundRes.status).toBe(200);
         const body = (await outboundRes.json()) as { answerSdp?: string; outputGainDb?: number };
         expect(body.answerSdp).toStartWith("v=0");
-        expect(body.outputGainDb).toBeUndefined();
+        expect(body.outputGainDb).toBe(6);
 
         const created = fixture.realtime.created.at(-1)!;
         expect(created.persona.assistantName).toBe("Kate Vance");

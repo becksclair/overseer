@@ -25,7 +25,8 @@
  *                          natural speed until --partner-s seconds have passed (default 180)
  *   --partner-voice <v>    the partner's gpt-live voice (default willow, or Dani for es-ES;
  *                          "female" selects willow for en or Elena for es-ES; also accepts
- *                          "dani-madrid", "elena-madrid", or any built-in / voice_* ID)
+ *                          "dani-valencia-vivo", "dani-valencia", "dani-madrid", "elena-madrid",
+ *                          or any built-in / voice_* ID)
  *   --partner-name <name>  the partner's name in the scene (default: none given)
  *   --partner-lang <locale> partner framing language: en or es-ES (default: the persona's)
  *   --partner-audio-profile <profile> phone/ambient audio impairment for the partner's voice:
@@ -103,7 +104,7 @@ const projectRoot = resolve(import.meta.dir, "..");
 
 export const DEFAULT_PARTNER_VOICES: Readonly<Record<VoiceLocale, string>> = defineLocaleCatalog({
   en: "willow",
-  "es-ES": "voice_6b2495426be88191a1cf6dbaf784c283",
+  "es-ES": "voice_6b269624c38081919a0eb65b07c6e96a",
 });
 
 /** Dedicated female partner voices per locale (for Bex or other female counterparts). */
@@ -112,16 +113,20 @@ export const FEMALE_PARTNER_VOICES: Readonly<Record<VoiceLocale, string>> = defi
   "es-ES": "voice_6b267cbb89148191be1c6856d634b638",
 });
 
+const DANI_LEGACY_MADRID_VOICE = "voice_6b2495426be88191a1cf6dbaf784c283";
 const PARTNER_VOICE_ALIASES: Readonly<Record<string, string>> = {
-  "dani-madrid": DEFAULT_PARTNER_VOICES["es-ES"],
+  "dani-valencia-vivo": DEFAULT_PARTNER_VOICES["es-ES"],
+  "dani-valencia": DEFAULT_PARTNER_VOICES["es-ES"],
+  "dani-madrid": DANI_LEGACY_MADRID_VOICE,
   "elena-madrid": FEMALE_PARTNER_VOICES["es-ES"],
 };
 
 /**
  * Resolves `--partner-voice` for a given locale: omitted -> locale default (`willow` / Dani),
  * `"female"` -> locale female partner voice (`willow` / Elena `elena-madrid`), named custom
- * Prompt-to-Voice aliases (`dani-madrid`, `elena-madrid`) -> their `voice_*` IDs, and any other
- * built-in or `voice_*` ID passes through unchanged.
+ * Prompt-to-Voice aliases (`dani-valencia-vivo`, `dani-valencia`, legacy `dani-madrid`,
+ * `elena-madrid`) -> their `voice_*` IDs, and any other built-in or `voice_*` ID passes through
+ * unchanged.
  */
 export function resolvePartnerVoice(voice: string | undefined, locale: VoiceLocale): string {
   const trimmed = voice?.trim();

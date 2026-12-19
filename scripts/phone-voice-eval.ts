@@ -57,7 +57,7 @@ const projectRoot = resolve(import.meta.dir, "..");
 
 export const WAVE2_SCENE_DIR = resolve(projectRoot, ".agents/skills/verify-overseer-voice/scenes");
 export const WAVE2_PERSONA_ID = "marta-public";
-export const WAVE2_PERSONA_VOICE = "voice_6b2495e7072081918a470e776700814c";
+export const WAVE2_PERSONA_VOICE = "senda";
 export const WAVE2_PARTNER_VOICE = DEFAULT_PARTNER_VOICES["es-ES"];
 export const WAVE2_PARTNER_VOICE_FEMALE_ES = FEMALE_PARTNER_VOICES["es-ES"];
 export const WAVE2_PARTNER_NAME = "Dani";
