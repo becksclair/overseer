@@ -707,7 +707,8 @@ public final class WearPhoneService extends WearableListenerService {
         @Override public void onOpen(WebSocket ws, Response response) {
             try {
                 ws.send(new JSONObject().put("type", "resume").put("provider", "openai").put("owner", "android")
-                    .put("callDevice", new JSONObject().put("kind", "watch").put("name", watchName))
+                    .put("callDevice", new JSONObject().put("kind", "watch").put("name", watchName)
+                        .put("timeZone", java.util.TimeZone.getDefault().getID()))
                     .put("voiceCallId", call).put("sessionId", session).put("afterSequence", cursor)
                     .put("callLocality", 1).toString());
             } catch (JSONException e) {

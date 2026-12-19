@@ -58,6 +58,8 @@
  *   --outbound-brief <v>   optional outbound errand brief (file path or inline text)
  *   --fixture-vault <dir>  point the disposable daemon's Obsidian root at a synthetic fixture vault
  *   --fixture-phone-tools <json> deterministic mock backend for calendar / lookup / public web tools
+ *   --fixture-live-context <json> synthetic owner dossier, episodes, calendar, T3, and memory fixture
+ *   --no-live-context      disable the owner startup context briefing and episodic memory (A/B baseline)
  *
  * Needs T3 Code running and signed in (`bun run t3:sign-in`) and OPENAI_API_KEY (env or .env).
  * The operator runs with full access: keep prompts read-only.
@@ -224,6 +226,8 @@ export type VoiceSelftestOptions = {
   outboundBrief: string | undefined;
   fixtureVault: string | undefined;
   fixturePhoneTools: string | undefined;
+  fixtureLiveContext: string | undefined;
+  liveContext: boolean;
 };
 
 export function parseVoiceSelftestOptions(argv: string[]): VoiceSelftestOptions {
@@ -233,7 +237,12 @@ export function parseVoiceSelftestOptions(argv: string[]): VoiceSelftestOptions 
   const flags = new Set<string>();
   for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index]!;
-    if (argument === "--no-build" || argument === "--no-record" || argument === "--owner-bypass")
+    if (
+      argument === "--no-build" ||
+      argument === "--no-record" ||
+      argument === "--owner-bypass" ||
+      argument === "--no-live-context"
+    )
       flags.add(argument);
     else if (argument === "--say") says.push(argv[++index] ?? "");
     else if (argument === "--seed-plugin") seedPlugins.push(argv[++index] ?? "");
@@ -299,6 +308,7 @@ export function parseVoiceSelftestOptions(argv: string[]): VoiceSelftestOptions 
   const outboundBrief = values.get("--outbound-brief")?.trim() || undefined;
   const fixtureVault = values.get("--fixture-vault")?.trim() || undefined;
   const fixturePhoneTools = values.get("--fixture-phone-tools")?.trim() || undefined;
+  const fixtureLiveContext = values.get("--fixture-live-context")?.trim() || undefined;
   const rawAudioProfile = values.get("--partner-audio-profile") ?? "clean";
   if (!(PARTNER_AUDIO_PROFILES as readonly string[]).includes(rawAudioProfile)) {
     throw new Error(
@@ -373,6 +383,8 @@ export function parseVoiceSelftestOptions(argv: string[]): VoiceSelftestOptions 
     outboundBrief,
     fixtureVault,
     fixturePhoneTools,
+    fixtureLiveContext,
+    liveContext: !flags.has("--no-live-context"),
   };
 }
 
@@ -1787,6 +1799,15 @@ export async function placeCall(
       throw new Error(`--fixture-phone-tools "${selected.fixturePhoneTools}" must be a file`);
     }
   }
+  const resolvedFixtureLiveContext = selected.fixtureLiveContext
+    ? resolve(selected.fixtureLiveContext)
+    : undefined;
+  if (resolvedFixtureLiveContext) {
+    const info = await stat(resolvedFixtureLiveContext);
+    if (!info.isFile()) {
+      throw new Error(`--fixture-live-context "${selected.fixtureLiveContext}" must be a file`);
+    }
+  }
   // Runs started together get their own folders; the time comes first, so folders sort by it.
   const stamp = `${new Date().toISOString().replace(/[:.]/gu, "-")}-${crypto.randomUUID().slice(0, 8)}`;
   const evidence = join(projectRoot, ".overseer/voice-selftest", stamp);
@@ -1867,6 +1888,10 @@ export async function placeCall(
           ...(resolvedFixturePhoneTools
             ? { OVERSEER_SELFTEST_PHONE_TOOLS_FIXTURE: resolvedFixturePhoneTools }
             : {}),
+          ...(resolvedFixtureLiveContext
+            ? { OVERSEER_SELFTEST_LIVE_CONTEXT_FIXTURE: resolvedFixtureLiveContext }
+            : {}),
+          ...(!selected.liveContext ? { OVERSEER_LIVE_CONTEXT_BRIEFING: "0" } : {}),
           ...(phoneToolsLogPath ? { OVERSEER_SELFTEST_PHONE_TOOLS_LOG: phoneToolsLogPath } : {}),
         },
         stdout: daemonOutput.fd,
@@ -2142,6 +2167,31 @@ export async function placeCall(
         audio: partnerConfig.audio,
       });
       console.log(`The partner (${partnerConfig.voice}) joined the call`);
+      // If the assistant finished a very brief greeting ("Hiii.") before the partner WebRTC leg
+      // connected, GPT-Live can occasionally wait silently for incoming audio. Nudge the partner
+      // once after 4.5s if it has not emitted any speech yet.
+      await page.evaluate(`(() => {
+        const channel = window.__partnerEvents;
+        const mic = window.overseerSyntheticMic;
+        if (!channel || !mic) return;
+        const nudgeText = ${JSON.stringify(
+          resolveVoiceLocale(partnerConfig.language) === "es-ES"
+            ? `${partnerConfig.assistantName ?? "Kate"} ya ha descolgado y te ha saludado. Empieza la conversación en personaje ahora.`
+            : `${partnerConfig.assistantName ?? "Kate"} already picked up and said hello. Go ahead and open the call in character now.`,
+        )};
+        setTimeout(() => {
+          const spoke = mic.trace.some((e) => e.type === "partner.session.output_transcript.delta");
+          if (spoke || channel.readyState !== "open") return;
+          try {
+            channel.send(JSON.stringify({
+              type: "session.commentary.append",
+              event_id: "partner_opening_nudge",
+              delegation_id: null,
+              content: nudgeText,
+            }));
+          } catch {}
+        }, 4500);
+      })()`);
     }
     let seen = selected.partner ? [] : (await settle(0, 30_000)).entries;
     report.opening = seen;
@@ -2405,6 +2455,48 @@ export async function placeCall(
         }));
     } catch {
       // Older ledgers without subagent tables omit subagent diagnostics.
+    }
+    try {
+      report.callEpisodes = ledger
+        .query<
+          {
+            episode_id: string;
+            voice_session_id: string;
+            provider_session_id: string;
+            started_at: string;
+            ended_at: string;
+            device_kind: string | null;
+            register_arc: string;
+            summary: string;
+            open_loops_json: string;
+            topics_json: string;
+            turn_count: number;
+            source: string;
+          },
+          []
+        >(
+          "SELECT episode_id, voice_session_id, provider_session_id, started_at, ended_at, device_kind, register_arc, summary, open_loops_json, topics_json, turn_count, source FROM call_episode_summaries ORDER BY ended_at DESC",
+        )
+        .all()
+        .map((row) => {
+          const item: Record<string, unknown> = {
+            episodeId: row.episode_id,
+            voiceSessionId: row.voice_session_id,
+            providerSessionId: row.provider_session_id,
+            startedAt: row.started_at,
+            endedAt: row.ended_at,
+            registerArc: row.register_arc,
+            summary: row.summary,
+            openLoops: JSON.parse(row.open_loops_json) as string[],
+            topics: JSON.parse(row.topics_json) as string[],
+            turnCount: row.turn_count,
+            source: row.source,
+          };
+          if (row.device_kind) item.deviceKind = row.device_kind;
+          return item;
+        });
+    } catch {
+      // Older ledgers without call_episode_summaries omit episode diagnostics.
     }
     ledger.close();
   } catch (error) {

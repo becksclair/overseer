@@ -861,12 +861,7 @@ function readCallDevice(
     .slice(0, 96)
     .join("");
   const device: CallDevice = name ? { kind, name } : { kind };
-  if (
-    kind === "ipad" &&
-    "timeZone" in value &&
-    typeof value.timeZone === "string" &&
-    value.timeZone.length <= 64
-  ) {
+  if ("timeZone" in value && typeof value.timeZone === "string" && value.timeZone.length <= 64) {
     try {
       device.timeZone = new Intl.DateTimeFormat("en-US", {
         timeZone: value.timeZone,

@@ -25,6 +25,7 @@ import {
 import {
   createDecisionsClassifier,
   type BackgroundJudge,
+  type OwnerBriefingArea,
   type Register,
   type RegisterJudge,
   type TurnAnswer,
@@ -465,6 +466,15 @@ export type LiveGatewayOptions = {
   waitingTask?: (voiceSessionId: string) => WaitingTask | undefined;
   /** She talked past the offer `offerId`, so her later turns no longer answer it. */
   offerPassed?: (voiceSessionId: string, offerId: string) => void;
+  /**
+   * Fast read-only memory recall triggered immediately when an eligible owner user turn closes,
+   * without waiting for `judgeBackground` or `missedDelegationMs`. Only invoked on owner sessions.
+   */
+  onMemoryRecall?: (input: {
+    voiceSessionId: string;
+    providerSessionId: string;
+    conversation: string;
+  }) => void | Promise<void>;
   /** Judges user turns. Defaults to the Decisions API. */
   classify?: TurnClassifier;
   /**
@@ -722,6 +732,7 @@ type ActiveCall = {
   assistantName?: string;
   callDevice?: { kind: "desktop" | "phone" | "watch" | "ipad"; name?: string };
   initialTasks?: ContextSnapshot["tasks"];
+  ownerBriefingCovers?: readonly OwnerBriefingArea[];
   priorDialogueAgeMs?: number;
   supportsAnalysisSwap?: boolean;
   analysisSwapGeneration?: number;
@@ -833,7 +844,11 @@ type ActiveCall = {
    * Background found while she was speaking, waiting for her to finish. A function is built when
    * it is sent, so state restated after a compaction is current when she hears it.
    */
-  background: Array<string | (() => string) | { content: string; redactDiagnostic?: boolean }>;
+  background: Array<
+    | string
+    | (() => string)
+    | { content: string; redactDiagnostic?: boolean; preserveCapture?: boolean }
+  >;
   /** Watches context use, to notice when Live compacts the conversation. */
   meter: LiveContextMeter;
   /** Estimated tokens appended since Live last reported its context use. */
@@ -1237,6 +1252,15 @@ export class OpenAiLiveGateway {
       language?: VoiceLocale;
     };
     contextSnapshot?: ContextSnapshot;
+    /** Optional short situational cue (time of day, recency, open loops) to shape the connect greeting. */
+    greetingHint?: string;
+    /** Which owner briefing areas are embedded in initial `session.instructions` (prevents false delegations). */
+    ownerBriefingCovers?: readonly OwnerBriefingArea[];
+    /**
+     * When true, clean eligible prior dialogue in `contextSnapshot` does not taint assistant turns
+     * for Hindsight live capture (only prior tasks or explicit untrusted briefings taint).
+     */
+    allowCleanStartupCapture?: boolean;
     /** A settled exchange references only turns already reported through onTurn. */
     onOrdinaryDialogue?: (exchange: OrdinaryDialogue) => void;
     /** How long ago the snapshot's newest turn was spoken, when known. */
@@ -1373,7 +1397,9 @@ export class OpenAiLiveGateway {
               ? prompts.reconnectGreeting
               : input.sessionChannel === "phone_call"
                 ? prompts.phoneCallConnectGreeting
-                : prompts.connectGreeting(pickGreeting(prompts.greetingStyles))),
+                : `${prompts.connectGreeting(pickGreeting(prompts.greetingStyles))}${
+                    input.greetingHint?.trim() ? ` ${input.greetingHint.trim()}` : ""
+                  }`),
         ),
       ];
     }
@@ -1484,6 +1510,9 @@ export class OpenAiLiveGateway {
         assistantName: input.persona.assistantName,
         callDevice: effectiveCallDevice,
         initialTasks: effectiveTasks,
+        ...(input.ownerBriefingCovers?.length
+          ? { ownerBriefingCovers: [...input.ownerBriefingCovers] }
+          : {}),
         priorDialogueAgeMs: swapFrom ? swapFrom.priorDialogueAgeMs : input.priorDialogueAgeMs,
         supportsAnalysisSwap: Boolean(
           input.supportsAnalysisSwap || swapMode || swapFrom?.supportsAnalysisSwap,
@@ -1538,7 +1567,11 @@ export class OpenAiLiveGateway {
             this.opts.onError?.(error);
           }
         });
-        if (dialogue.length || effectiveTasks?.length) call.ordinary.privateContext();
+        if (
+          effectiveTasks?.length ||
+          (dialogue.length > 0 && input.allowCleanStartupCapture !== true)
+        )
+          call.ordinary.privateContext();
       }
       // Only the native wrist client needs the gateway to detect goodbyes.
       if (effectiveCallDevice?.kind === "watch" && swapMode !== "enter") {
@@ -2939,6 +2972,20 @@ export class OpenAiLiveGateway {
         return;
       }
       const routed = this.route(call, { turn: finished, context }, turn.delegationId, turn.folded);
+      if (
+        this.opts.onMemoryRecall &&
+        !call.analysis &&
+        !this.isExternalPhone(call) &&
+        !armedCapture
+      ) {
+        // Recall uses spoken text only (never screen/camera observations), so run immediately even
+        // when `provisionalVisual` is set on macOS or camera-on calls.
+        const spokenDialogue: Dialogue = [
+          ...context.filter((entry) => !entry.visual),
+          { role: "user", text: finished.text, startMs: finished.startMs, endMs: finished.endMs },
+        ];
+        this.recallMemory(call, spokenDialogue);
+      }
       const userTurn = ++call.register.userTurns;
       const judgeWhenEligible = () => {
         if (!call.closed && !finished.visual)
@@ -3260,6 +3307,9 @@ export class OpenAiLiveGateway {
         : dialogue,
       allowVisual: turn.provisionalVisual === true,
       ...(call.sessionChannel !== "phone_call" ? { allowHangup: true } : {}),
+      ...(call.ownerBriefingCovers?.length && !call.analysis && !this.isExternalPhone(call)
+        ? { ownerBriefingCovers: call.ownerBriefingCovers }
+        : {}),
       ...(turn.camera ? { cameraOn: true } : {}),
       ...(turn.androidScreen ? { screenOffered: true } : {}),
       ...(desktop
@@ -4413,15 +4463,32 @@ export class OpenAiLiveGateway {
         this.prepare(call, dialogue);
         return;
       }
-      const [wanted] = await Promise.all([
-        judge(dialogue.filter((entry) => !entry.visual).slice(-6)),
-        after?.routed,
-      ]);
+      const wantedPromise = judge(dialogue.filter((entry) => !entry.visual).slice(-6));
+      const [wanted] = await Promise.all([wantedPromise, after?.routed]);
       if (!wanted || call.closed || (after && call.claimed.has(after.turn))) return;
       this.prepare(call, dialogue);
     } catch (error) {
       this.opts.onError?.(error);
     }
+  }
+
+  /** Fast read-only memory recall that does not wait for `missedDelegationMs`. */
+  private recallMemory(call: ActiveCall, dialogue: Dialogue): void {
+    const recall = this.opts.onMemoryRecall;
+    if (!recall || call.closed || call.analysis || this.isExternalPhone(call)) return;
+    const conversation = dialogue
+      .filter((entry) => !entry.visual)
+      .slice(-6)
+      .map(({ role, text }) => `${role === "user" ? "Her" : "Assistant"}: ${text}`)
+      .join("\n");
+    if (!conversation) return;
+    void Promise.resolve(
+      recall({
+        voiceSessionId: call.voiceSessionId,
+        providerSessionId: call.providerSessionId,
+        conversation,
+      }),
+    ).catch((error) => this.opts.onError?.(error));
   }
 
   /** Ask, in the background, for what is worth knowing about what she just mentioned. */
@@ -4782,20 +4849,35 @@ export class OpenAiLiveGateway {
    * Give the voice model background it did not ask for: something found while she talked about
    * something else. It is silent and is used only if the conversation goes there.
    */
-  addBackground(input: { voiceSessionId: string; providerSessionId: string; brief: string }): void {
+  addBackground(input: {
+    voiceSessionId: string;
+    providerSessionId: string;
+    brief: string;
+    /**
+     * `"untrusted"` (default) marks the call as having received private/third-party external data
+     * so subsequent assistant replies are excluded from automatic Hindsight capture.
+     * `"owner_memory"` is reserved for facts already in the owner's own memory/dossier.
+     */
+    trust?: "untrusted" | "owner_memory";
+  }): void {
     const call = this.calls.get(input.voiceSessionId);
     if (!call || call.closed || call.providerSessionId !== input.providerSessionId) return;
     const brief = trimmed(input.brief);
     if (!brief) return;
-    call.ordinary?.privateContext();
+    if (input.trust !== "owner_memory") call.ordinary?.privateContext();
     // Bound each complete, independently fenced append. Queue every part for
     // this same call so a broken socket never drops the end of a finding.
     const prompts = openAiPrompts(call.locale);
-    const header = prompts.addBackgroundHeader;
-    const end = prompts.addBackgroundFooter;
+    const preserveCapture = input.trust === "owner_memory";
+    const header = preserveCapture ? prompts.addMemoryHeader : prompts.addBackgroundHeader;
+    const end = preserveCapture ? prompts.addMemoryFooter : prompts.addBackgroundFooter;
     const room = MAX_APPEND_CHARS - byteLength(header + end);
     for (const part of splitText(brief.replace(/>{3,}/gu, ">"), room)) {
-      call.background.push(header + part + end);
+      call.background.push(
+        preserveCapture
+          ? { content: header + part + end, preserveCapture: true }
+          : header + part + end,
+      );
     }
     this.flushBackground(call);
   }
@@ -4848,7 +4930,20 @@ export class OpenAiLiveGateway {
         typeof next === "function" ? next() : typeof next === "string" ? next : next.content;
       const redactDiagnostic =
         typeof next === "object" && next !== null && next.redactDiagnostic === true;
-      if (!this.append(call, "instructions", undefined, content, redactDiagnostic)) return;
+      const preserveCapture =
+        typeof next === "object" && next !== null && next.preserveCapture === true;
+      if (
+        !this.append(
+          call,
+          "instructions",
+          undefined,
+          content,
+          redactDiagnostic,
+          undefined,
+          preserveCapture,
+        )
+      )
+        return;
       call.background.shift();
     }
   }
@@ -6009,6 +6104,8 @@ export class OpenAiLiveGateway {
     /** Describes the room, so the log keeps only its length. */
     scene = false,
     analysis = call.analysis === true,
+    /** When true on an `instructions` append, trusted owner memory does not taint Hindsight capture. */
+    preserveCapture = false,
   ): boolean {
     const told = (sent: boolean, error?: unknown) =>
       this.diagnose(call, "told", {
@@ -6025,7 +6122,8 @@ export class OpenAiLiveGateway {
     }
     if (
       kind !== "instructions" ||
-      (!content.startsWith(openAiPrompts(call.locale).registerPrefix) &&
+      (!preserveCapture &&
+        !content.startsWith(openAiPrompts(call.locale).registerPrefix) &&
         !content.startsWith(openAiPrompts(call.locale).capabilitiesPrefix))
     ) {
       call.ordinary?.privateContext();

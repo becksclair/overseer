@@ -1444,11 +1444,12 @@ Delegated work uses the Brain capture path when applicable, so the same question
 not added again as Live speech. Interrupted, superseded, desktop and visual exchanges,
 tool results and uncertain replay are excluded.
 
-The caller's eligible new words can still be saved when Kate has private context.
-For example, the Mac and mobile apps normally provide a device name at startup. In
-that case automatic Live capture keeps only the caller's side. A location, a device time
-zone, prior dialogue or a private briefing also keeps Kate's replies out for that call.
-A clean call with no private context can retain both speakers.
+The caller's eligible new words can still be saved when Kate has untrusted private
+context. A device name, local clock/time zone, trusted Collective memory recalls, or clean
+call episodes preserve bidirectional capture of both speakers. Precise location,
+untrusted or personal-read briefings (such as WhatsApp unreads, calendar events, Obsidian
+notes, or coding-worker thread summaries), or visual/desktop observations keep Kate's
+replies out for the remainder of that call.
 
 After a personal read, **the answer and later assistant replies stay out of automatic
 memory until Reset**. This applies to results from Obsidian, Fastmail, Google Calendar,

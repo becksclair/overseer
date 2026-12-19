@@ -8,6 +8,7 @@ export async function desktopCallDevice(
   options: {
     platform?: NodeJS.Platform;
     fallbackHostname?: () => string;
+    resolveTimeZone?: () => string | undefined;
     exec?: (file: string, args: string[], opts: { timeout: number }) => Promise<{ stdout: string }>;
   } = {},
 ) {
@@ -31,5 +32,18 @@ export async function desktopCallDevice(
       // Fall back to os.hostname() when systemd-hostnamed is absent or pretty hostname is unset.
     }
   }
-  return { kind: "desktop", name: name || undefined } as const;
+  let timeZone: string | undefined;
+  try {
+    const resolved = options.resolveTimeZone
+      ? options.resolveTimeZone()
+      : Intl.DateTimeFormat().resolvedOptions().timeZone;
+    timeZone = resolved?.trim() || undefined;
+  } catch {
+    // Missing or unavailable host time zone must not prevent startup.
+  }
+  return {
+    kind: "desktop",
+    name: name || undefined,
+    ...(timeZone ? { timeZone } : {}),
+  } as const;
 }

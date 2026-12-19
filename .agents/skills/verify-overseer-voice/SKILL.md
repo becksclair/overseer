@@ -107,6 +107,13 @@ bun run voice:selftest --partner .agents/skills/verify-overseer-voice/scenes/fli
   - `inma-gift.md`: the tester plays Bex herself (run it without `--partner-name`) and mentions
     a birthday only in passing, then asks a question only her calendar and notes can answer. It
     checks background look-ups: the facts must reach her without being asked for.
+  - `bex-attuned.md`: Mary (`--partner-voice willow`, without `--partner-name`) plays Bex on a
+    morning call after a late debugging session. Exercises the owner startup context briefing,
+    cross-session call episode continuity, active work/schedule synthesis, mid-call Collective
+    memory recall, and live delegation without flattening Kate's voice. Run via
+    `bun run eval:bex-context` (supports `--mode enhanced | baseline | ab` and `--lang en | es-ES`).
+  - `bex-attuned-es.md`: Peninsular Spanish Bex talking with Marta (`--persona marta`) through the
+    same 5 attunement beats. Run via `bun run eval:bex-context --lang es-ES --mode ab`.
   - `cena-dani.md`: Dani (Spanish friend who borrowed Bex's phone) planning Friday dinner in
     Madrid with Marta. Warm and teasing, no flirting: checks Peninsular Spanish accent, default
     register, and natural Spanish `SpokenFarewell` hang-up.

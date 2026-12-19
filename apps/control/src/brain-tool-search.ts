@@ -51,7 +51,7 @@ const CATEGORY_NAMESPACES: readonly CodeModeDiscoveryNamespace[] = [
   {
     name: "coding",
     description:
-      "Coding workers and T3 coding threads: start jobs, inspect status, send follow-ups, and cancel work.",
+      "Coding workers and T3 coding threads: inspect git repositories, branches, codebases, and files, run shell commands, start coding jobs, inspect status, send follow-ups, and cancel work.",
   },
   {
     name: "daemon",
@@ -77,7 +77,7 @@ const toolSearchTool = {
   description:
     "Find and load deferred Overseer tools by capability. Categories: reminders and routines, " +
     "watch rules and connector event subscriptions, email and calendar (drafts, Fastmail, Gmail, Google Calendar), notes and memory " +
-    "(Obsidian, procedures), coding workers and T3 threads, daemon health/voice/model status, " +
+    "(Obsidian, procedures), coding workers and T3 threads (git repos, branches, files, shell commands), daemon health/voice/model status, " +
     "phone-call controls when in a phone-call session, weather, and node REPL helpers. Returns " +
     "matching tools with parameter schemas; loaded tools can be called directly.",
   inputSchema: toolSearchArgsSchema,

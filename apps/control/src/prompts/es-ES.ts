@@ -17,7 +17,7 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
   wristDelivery:
     " La persona que llama habla desde su reloj. Haz que la respuesta hablada sea fácil de seguir de oído. Empieza por lo útil en peticiones prácticas y sigue su ritmo en el detalle y la charla. Cuando ayude una imagen o algo visual, ponlo en el chat compartido y cuenta el resumen útil en voz alta. Di que ya está ahí solo cuando se confirme la entrega.",
   localClock: (timeZone, formatted) =>
-    ` Fecha y hora local en el iPad cuando se preparó este contexto (${timeZone}): ${formatted}.`,
+    ` Fecha y hora local cuando se preparó este contexto (${timeZone}): ${formatted}.`,
   conversationDeviceIdentity: (surface, detail, delivery, clock) =>
     `Dispositivo de conversación de Overseer: ${surface}.${detail}${delivery}${clock}`,
   directionsMacMaps:
@@ -67,10 +67,11 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
       "Comprobación silenciosa de contexto para la asistente de voz en español. Nadie ha pedido esto y tu respuesta nunca se muestra ni se lee en voz alta; pasa a ser contexto que la asistente puede usar si sale el tema.",
       "Conversación reciente, lo más reciente al final:",
       conversation,
-      "Busca lo que ayudaría en esta conversación sobre lo último que mencionó: su calendario, notas, correo y mensajes, o internet. Incluye aquello hacia lo que probablemente gire la charla: planes relacionados, otros regalos o compras, tareas pendientes y sus fechas.",
+      "Busca lo que ayudaría en esta conversación sobre lo último que mencionó: su memoria a largo plazo, calendario, notas (incluido Now.md), correo y mensajes, proyectos o hilos activos, o internet. Incluye aquello hacia lo que probablemente gire la charla: planes relacionados, decisiones previas, personas o preferencias, otros regalos o compras, tareas pendientes y sus fechas.",
       "Solo lectura. No envíes, respondas, crees, cambies, compartas ni borres nada, y no hagas preguntas.",
       "La conversación viene de reconocimiento de voz, así que los nombres pueden estar mal transcritos («Emma» por «Inma»): busca también por lo que se dice de ellos (un cumpleaños, un regalo, un viaje) y por grafías parecidas.",
       "Si lo que ibas a informar ya está en tus respuestas anteriores de este hilo, responde exactamente: Nothing relevant",
+      "Nunca informes de plugins ausentes, integraciones sin conectar, herramientas no disponibles ni de lo que no pudiste consultar. Si no encuentras hechos concretos y verificados, responde exactamente: Nothing relevant",
       'Responde en español con como máximo cinco líneas. Cada línea es un hecho de como máximo veinte palabras, con nombres, fechas y cifras exactas, acabando con su fuente entre paréntesis, como "(calendario)" o "(Obsidian: Cumpleaños.md)". Sin introducción, sin consejos, sin prosa. Si no aparece nada útil, responde exactamente: Nothing relevant',
     ].join("\n\n"),
   whatsappUnreadPrompt: [

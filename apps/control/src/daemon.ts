@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { parseEnv } from "node:util";
 import { homedir } from "node:os";
@@ -74,6 +74,7 @@ import {
   configurePhoneCalendarTools,
 } from "./personal-read-startup.ts";
 import { reserveControlListener, type AuthPrincipal } from "./service.ts";
+import { loadLiveContextFixture, type LiveContextFixture } from "./live-context-briefing.ts";
 import { createOperatorRuntime } from "./runtime.ts";
 import type { QuietPrepBrain, QuietPrepFallback } from "./quiet-prep.ts";
 import { QuietPrepFailovers } from "./quiet-prep-failover.ts";
@@ -319,6 +320,19 @@ async function startDaemon(
       );
     }
   }
+  const liveContextFixturePath =
+    process.env.OVERSEER_SELFTEST_LIVE_CONTEXT_FIXTURE?.trim() || undefined;
+  let liveContextFixture: LiveContextFixture | undefined;
+  if (liveContextFixturePath) {
+    try {
+      liveContextFixture = await loadLiveContextFixture(liveContextFixturePath);
+    } catch (error) {
+      throw new StartupError(
+        `Invalid OVERSEER_SELFTEST_LIVE_CONTEXT_FIXTURE: ${errorMessage(error)}`,
+        { cause: error },
+      );
+    }
+  }
   // Check all routes before T3 or any ledger migration that would prevent a rollback.
   const subagents = await subagentsConfigFromEnvironment(process.env, async () => ({
     providers: [
@@ -479,6 +493,11 @@ async function startDaemon(
   });
   const affectTrace = new AffectTraceRing();
   const spatialTrace = new SpatialTraceRing();
+  if (memoryProfile === "production" && liveContextFixture) {
+    throw new StartupError(
+      "Remove OVERSEER_SELFTEST_LIVE_CONTEXT_FIXTURE from the installed app's launch environment.",
+    );
+  }
   const hindsight = configureHindsight(
     ledger.database,
     memoryProfile === "production" ? installedMemory : process.env,
@@ -507,6 +526,18 @@ async function startDaemon(
     signal: shutdown.signal,
     onError: (message) => console.error("Learning configuration", message),
   });
+  const listLearnedProcedures = (): readonly string[] => {
+    if (!daemonLearning.enabled) return [];
+    try {
+      return readdirSync(daemonLearning.library.skillsDirectory, { withFileTypes: true })
+        .filter((entry) => entry.isDirectory() && !entry.name.startsWith("."))
+        .map((entry) => entry.name)
+        .toSorted()
+        .slice(0, 12);
+    } catch {
+      return [];
+    }
+  };
   // New generations and Reset always use Brain; the brain runs only when given a credential.
   ledger.operatorDriver = "brain";
   const deferredTools = new DeferredToolRegistry();
@@ -897,6 +928,7 @@ async function startDaemon(
     | Pick<
         Awaited<ReturnType<typeof createOperatorRuntime>>,
         | "handleOpenAiFunctionCall"
+        | "handleOpenAiMemoryRecall"
         | "handleOpenAiSidebandReconnected"
         | "handleVisualQuestion"
         | "desktopMode"
@@ -1061,7 +1093,10 @@ async function startDaemon(
     // On unless OVERSEER_BACKGROUND_CHECKS=0: quietly looks into what she mentions.
     ...(process.env.OVERSEER_BACKGROUND_CHECKS === "0"
       ? {}
-      : { judgeBackground: createBackgroundJudge(decisions) }),
+      : {
+          judgeBackground: createBackgroundJudge(decisions),
+          onMemoryRecall: (input) => voice?.handleOpenAiMemoryRecall(input),
+        }),
     onRegister: ({ userTurn, register, confidence, latencyMs, switched }) =>
       console.log(
         `Register after user turn ${userTurn}: ${register} (${confidence.toFixed(2)}, ${latencyMs} ms)${switched ? ", switched" : ""}`,
@@ -1242,6 +1277,20 @@ async function startDaemon(
     pickAnswers: createAnswerPicker(decisions),
     triageWatchEvent: createWatchTriage(decisions),
     hindsight,
+    brainRule,
+    listLearnedProcedures,
+    liveContextEnabled: process.env.OVERSEER_LIVE_CONTEXT_BRIEFING !== "0",
+    ...(liveContextFixture ? { liveContextFixture } : {}),
+    episodeRefiner: {
+      brain: brain.manager,
+      model: brain.foreground
+        ? {
+            instanceId: brain.foreground.provider,
+            model: brain.foreground.model,
+            options: [{ id: "reasoningEffort", value: "low" }],
+          }
+        : { instanceId: BRAIN_PROVIDER, model: brain.model, options: [] },
+    },
     obsidianRead: () => obsidian,
     fastmailRead,
     googleCalendarRead,
@@ -1581,7 +1630,8 @@ async function startDaemon(
     ...(process.env.OVERSEER_BACKGROUND_INSTANCE
       ? { backgroundInstance: process.env.OVERSEER_BACKGROUND_INSTANCE }
       : {}),
-    onError: () => console.error("overseerd background operation failed"),
+    onError: (error) =>
+      console.error("overseerd background operation failed:", errorMessage(error)),
   });
   voice = runtime;
   resolveSessionTrustTier = runtime.sessionTrustTier;

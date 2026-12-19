@@ -37,7 +37,13 @@ final class ControlResume {
         // The phone can join for text and actions while the same call still uses wrist audio.
         if (voiceCallId == null && wrist != null && wrist.session().equals(sessionId))
             return message.put("voiceCallId", wrist.call());
-        message.put("callDevice", new JSONObject().put("kind", "phone").put("name", phoneName));
+        message.put(
+            "callDevice",
+            new JSONObject()
+                .put("kind", "phone")
+                .put("name", phoneName)
+                .put("timeZone", java.util.TimeZone.getDefault().getID())
+        );
         if (voiceCallId != null) message.put("voiceCallId", voiceCallId);
         else if ("gemini".equals(provider)) message.put("voiceCallId", JSONObject.NULL);
         return message;
