@@ -2659,12 +2659,20 @@ async function startOpenAiMedia(
           sessionId: options.sessionId,
           connectionEpoch: options.connectionEpoch,
         };
-        return Native.createOpenAiCall({
-          ...options,
-          voiceCallId: callId,
-          supportsAnalysisSwap: true,
-          ...(swap ? { analysisSwap: swap.mode, swapGeneration: swap.generation } : {}),
-        });
+        const post = () =>
+          Native.createOpenAiCall({
+            ...options,
+            voiceCallId: callId,
+            supportsAnalysisSwap: true,
+            ...(swap ? { analysisSwap: swap.mode, swapGeneration: swap.generation } : {}),
+          });
+        return replacing
+          ? voiceCall.signalReplacement(generation, post, (reason) => {
+              void stopVoice()
+                .then(() => showError(reason))
+                .catch(showError);
+            })
+          : post();
       },
       event(value) {
         if (acceptance && typeof value.type === "string" && acceptanceProviderEvents.length < 256)
@@ -2971,7 +2979,12 @@ async function recoverOpenAiMedia() {
     }
     void liveCamera.syncAvailability();
   } catch (error) {
-    if (repair !== mediaRecovery || thread.identity !== session) return;
+    if (
+      repair !== mediaRecovery ||
+      thread.identity !== session ||
+      !voiceCall.isCurrent(repair.generation)
+    )
+      return;
     if (repair.attempts < 3) {
       repair.retry = setTimeout(
         () => void recoverOpenAiMedia().catch(showError),

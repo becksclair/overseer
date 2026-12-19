@@ -1178,8 +1178,13 @@ export class LiveSessionRateLimit extends Error {
   readonly retryAfterSeconds?: number;
   constructor(retryAfter: string | null) {
     super("OpenAI Live session creation rate limited");
-    if (retryAfter && /^\d+$/u.test(retryAfter) && Number.isSafeInteger(Number(retryAfter)))
-      this.retryAfterSeconds = Number(retryAfter);
+    if (!retryAfter) return;
+    const seconds = /^\d+$/u.test(retryAfter)
+      ? Number(retryAfter)
+      : retryAfter.endsWith(" GMT")
+        ? Math.max(0, Math.ceil((Date.parse(retryAfter) - Date.now()) / 1000))
+        : NaN;
+    if (Number.isSafeInteger(seconds * 1000)) this.retryAfterSeconds = seconds;
   }
 }
 
@@ -1534,6 +1539,7 @@ export class OpenAiLiveGateway {
   private readonly classify: TurnClassifier;
   private readonly calls = new Map<string, ActiveCall>();
   private readonly creating = new Map<string, AbortController>();
+  private liveRetryAt = 0;
   private readonly creatingProviderSessions = new Set<string>();
   private readonly creatingSwaps = new Set<string>();
   private nextAnalysisEpoch = 0;
@@ -1735,6 +1741,8 @@ export class OpenAiLiveGateway {
       input.sdp.length > MAX_OPENAI_SDP_CHARS
     )
       throw new Error("Invalid SDP offer");
+    const remaining = this.liveRetryAt - performance.now();
+    if (remaining > 0) throw new LiveSessionRateLimit(String(Math.ceil(remaining / 1000)));
     const swapMode = input.analysisSwap;
     const swapFrom = swapMode ? this.calls.get(input.voiceSessionId) : undefined;
     if (swapMode) {
@@ -2179,6 +2187,12 @@ export class OpenAiLiveGateway {
       this.diagnose(call, "call.ready", { providerSessionId });
       return { answerSdp, providerSessionId };
     } catch (error) {
+      if (error instanceof LiveSessionRateLimit && error.retryAfterSeconds !== undefined) {
+        this.liveRetryAt = Math.max(
+          this.liveRetryAt,
+          performance.now() + 1000 * error.retryAfterSeconds,
+        );
+      }
       if (swapMode === "enter" && swapFrom) {
         swapFrom.analysisSwapOutcome = "failed";
         this.emitAnalysisTelemetry({
