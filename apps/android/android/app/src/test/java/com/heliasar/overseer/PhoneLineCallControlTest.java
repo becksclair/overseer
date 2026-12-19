@@ -1908,4 +1908,146 @@ public class PhoneLineCallControlTest {
         assertTrue(PhoneLineAudioRouteSelector.isUsbHeadsetConnected(List.of(vocalisWired), false));
         assertTrue(PhoneLineAudioRouteSelector.isUsbHeadsetConnected(List.of(usbHeadset), false));
     }
+
+    // ---------------------------------------------------------------------
+    // Domestic carrier Caller ID E.164 normalization & CallStyle lifecycle
+    // ---------------------------------------------------------------------
+
+    @Test
+    public void normalizeCountryIsoParsesSingleAndDualSimValues() {
+        assertEquals("ES", PhoneLineNumberNormalizer.normalizeCountryIso("es"));
+        assertEquals("ES", PhoneLineNumberNormalizer.normalizeCountryIso(" ES "));
+        assertEquals("ES", PhoneLineNumberNormalizer.normalizeCountryIso("es,"));
+        assertEquals("GB", PhoneLineNumberNormalizer.normalizeCountryIso(",gb"));
+        assertEquals("ES", PhoneLineNumberNormalizer.normalizeCountryIso("es,us"));
+        assertNull(PhoneLineNumberNormalizer.normalizeCountryIso(""));
+        assertNull(PhoneLineNumberNormalizer.normalizeCountryIso(","));
+        assertNull(PhoneLineNumberNormalizer.normalizeCountryIso("esp"));
+        assertNull(PhoneLineNumberNormalizer.normalizeCountryIso("12"));
+        assertNull(PhoneLineNumberNormalizer.normalizeCountryIso(null));
+    }
+
+    @Test
+    public void normalizeE164ResolvesDomesticCarrierNumbersAndKeepsStrictGuards() {
+        List<String> formatterCalls = new ArrayList<>();
+        PhoneLineNumberNormalizer.DomesticE164Formatter spainAndUkFormatter = (digits, iso) -> {
+            formatterCalls.add(iso + ":" + digits);
+            if ("ES".equals(iso) && digits.length() == 9) {
+                return "+34" + digits;
+            }
+            if ("GB".equals(iso) && digits.startsWith("0") && digits.length() == 11) {
+                return "+44" + digits.substring(1);
+            }
+            return null;
+        };
+
+        // Spanish 9-digit domestic mobile (with tel: and RFC 3966 params + visual spacing)
+        assertEquals(
+            "+34612345678",
+            PhoneLineNumberNormalizer.normalizeE164("612345678", "es,", spainAndUkFormatter)
+        );
+        assertEquals(
+            "+34612345678",
+            PhoneLineNumberNormalizer.normalizeE164("tel:612 345 678;cpc=ordinary", "ES", spainAndUkFormatter)
+        );
+        // UK domestic trunk-prefix mobile
+        assertEquals(
+            "+447700900123",
+            PhoneLineNumberNormalizer.normalizeE164("07700 900123", "gb", spainAndUkFormatter)
+        );
+        assertEquals(3, formatterCalls.size());
+
+        // Already-international handles must bypass the domestic formatter completely.
+        assertEquals(
+            "+447700900123",
+            PhoneLineNumberNormalizer.normalizeE164("+44 7700 900123", "ES", spainAndUkFormatter)
+        );
+        assertEquals(
+            "+447700900123",
+            PhoneLineNumberNormalizer.normalizeE164("00447700900123", "ES", spainAndUkFormatter)
+        );
+        assertEquals(3, formatterCalls.size());
+
+        // Withheld, MMI/USSD, SIP, and short emergency codes must fail closed without invoking formatter.
+        assertNull(PhoneLineNumberNormalizer.normalizeE164("Private", "ES", spainAndUkFormatter));
+        assertNull(PhoneLineNumberNormalizer.normalizeE164("Restricted", "ES", spainAndUkFormatter));
+        assertNull(PhoneLineNumberNormalizer.normalizeE164("*#06#", "ES", spainAndUkFormatter));
+        assertNull(PhoneLineNumberNormalizer.normalizeE164("sip:alice@example.com", "ES", spainAndUkFormatter));
+        assertNull(PhoneLineNumberNormalizer.normalizeE164("112", "ES", spainAndUkFormatter));
+        assertEquals(3, formatterCalls.size());
+
+        // Shortcodes rejected by formatter stay null; invalid formatter output fails closed.
+        assertNull(PhoneLineNumberNormalizer.normalizeE164("1004", "ES", spainAndUkFormatter));
+        assertNull(PhoneLineNumberNormalizer.normalizeE164("612345678", "ES", (d, iso) -> "not-e164"));
+        assertNull(PhoneLineNumberNormalizer.normalizeE164("612345678", "ES", (d, iso) -> "34612345678"));
+
+        // Outbound dial target validation must NEVER accept domestic non-+ numbers.
+        assertNull(PhoneLineNumberNormalizer.normalizeDialableTarget("612345678"));
+        assertEquals("+34612345678", PhoneLineNumberNormalizer.normalizeDialableTarget("+34 612 345 678"));
+    }
+
+    @Test
+    public void stateTrackerNormalizesDomesticCallerIdUsingCountryIso() {
+        PhoneLineCallState.Tracker tracker = new PhoneLineCallState.Tracker(1_000L);
+        PhoneLineNumberNormalizer.DomesticE164Formatter esFormatter = (digits, iso) ->
+            "ES".equals(iso) && digits.length() == 9 ? "+34" + digits : null;
+
+        PhoneLineCallState.Snapshot snap = tracker.updateFromInCall(
+            "call-1",
+            PhoneLineCallState.TELECOM_STATE_RINGING,
+            PhoneLineCallState.DIRECTION_INBOUND,
+            "612345678",
+            null,
+            0L,
+            null,
+            2_000L,
+            "es,",
+            esFormatter
+        );
+        assertEquals("+34612345678", snap.callerNumber());
+        assertEquals(PhoneLineCallState.STATE_RINGING, snap.state());
+    }
+
+    @Test
+    public void callNotificationPlanCancelsIncomingBannerWhenCallBecomesActiveOrEnds() {
+        PhoneLineInCallService.CallNotificationPlan ringing =
+            PhoneLineInCallService.planCallNotification(PhoneLineCallState.TELECOM_STATE_RINGING);
+        assertFalse(ringing.cancelIncoming());
+        assertTrue(ringing.cancelOngoing());
+        assertTrue(ringing.postIncoming());
+        assertFalse(ringing.postOngoing());
+
+        PhoneLineInCallService.CallNotificationPlan simulated =
+            PhoneLineInCallService.planCallNotification(PhoneLineCallState.TELECOM_STATE_SIMULATED_RINGING);
+        assertFalse(simulated.cancelIncoming());
+        assertTrue(simulated.cancelOngoing());
+        assertTrue(simulated.postIncoming());
+        assertFalse(simulated.postOngoing());
+
+        for (int ongoingState : new int[] {
+            PhoneLineCallState.TELECOM_STATE_ACTIVE,
+            PhoneLineCallState.TELECOM_STATE_DIALING,
+            PhoneLineCallState.TELECOM_STATE_HOLDING,
+            PhoneLineCallState.TELECOM_STATE_CONNECTING,
+        }) {
+            PhoneLineInCallService.CallNotificationPlan active =
+                PhoneLineInCallService.planCallNotification(ongoingState);
+            assertTrue("state=" + ongoingState + " must cancel incoming heads-up", active.cancelIncoming());
+            assertFalse(active.cancelOngoing());
+            assertFalse(active.postIncoming());
+            assertTrue(active.postOngoing());
+        }
+
+        for (int endedState : new int[] {
+            PhoneLineCallState.TELECOM_STATE_DISCONNECTED,
+            PhoneLineCallState.TELECOM_STATE_DISCONNECTING,
+        }) {
+            PhoneLineInCallService.CallNotificationPlan ended =
+                PhoneLineInCallService.planCallNotification(endedState);
+            assertTrue(ended.cancelIncoming());
+            assertTrue(ended.cancelOngoing());
+            assertFalse(ended.postIncoming());
+            assertFalse(ended.postOngoing());
+        }
+    }
 }

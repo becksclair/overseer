@@ -468,7 +468,7 @@ describe("control service", () => {
         expect.objectContaining({ id: "base", revision: 5 }),
         expect.objectContaining({
           id: "kate-public",
-          revision: 3,
+          revision: 4,
           language: "en",
           audience: "public",
         }),
@@ -487,7 +487,7 @@ describe("control service", () => {
         }),
         expect.objectContaining({
           id: "marta-public",
-          revision: 3,
+          revision: 4,
           language: "es-ES",
           audience: "public",
           voices: [
