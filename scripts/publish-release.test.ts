@@ -14,6 +14,7 @@ import {
   parseRemoteLinuxOut,
   readApkSigner,
   runWithBackgroundTask,
+  triggerIpadUpdateAfterPublish,
   verifyPublishedReleaseOverHttps,
   type ReleaseRecord,
 } from "./publish-release";
@@ -535,4 +536,110 @@ test("runWithBackgroundTask runs work concurrently and settles background reject
       })(),
     ),
   ).rejects.toThrow("remote linux failed early");
+});
+
+test("triggerIpadUpdateAfterPublish prefers GUI LaunchAgent kickstart on macOS and falls back cleanly", async () => {
+  const origin = "https://updates.example.com/overseer/updates";
+  const logs: string[] = [];
+
+  // Skips when opted out or unconfigured.
+  expect(
+    await triggerIpadUpdateAfterPublish("v10.29.1", origin, {
+      skip: true,
+      configExists: () => true,
+      kickstartLaunchAgent: async () => {
+        throw new Error("should not run");
+      },
+    }),
+  ).toBe("skipped");
+  expect(
+    await triggerIpadUpdateAfterPublish("v10.29.1", origin, {
+      skip: false,
+      configExists: () => false,
+    }),
+  ).toBe("skipped");
+
+  // Kickstarts the GUI LaunchAgent on macOS without invoking direct sync.
+  const targets: string[] = [];
+  let directCalls = 0;
+  expect(
+    await triggerIpadUpdateAfterPublish("v10.29.1", origin, {
+      platform: "darwin",
+      uid: 501,
+      skip: false,
+      envOrigin: "",
+      configExists: () => true,
+      launchAgentOrigin: () => origin,
+      kickstartLaunchAgent: async (target) => {
+        targets.push(target);
+        return { exitCode: 0 };
+      },
+      runDirectSync: async () => {
+        directCalls += 1;
+        return { exitCode: 0 };
+      },
+      log: (m) => logs.push(m),
+    }),
+  ).toBe("kickstarted");
+  expect(targets).toEqual(["gui/501/com.heliasar.overseer.ipad-updater"]);
+  expect(directCalls).toBe(0);
+  expect(logs.at(-1)).toContain("com.heliasar.overseer.ipad-updater");
+
+  // Falls back to direct sync when the LaunchAgent is not loaded.
+  const directArgs: Array<[string, string]> = [];
+  expect(
+    await triggerIpadUpdateAfterPublish("v10.29.1", origin, {
+      platform: "darwin",
+      uid: 501,
+      skip: false,
+      envOrigin: "",
+      configExists: () => true,
+      launchAgentOrigin: () => origin,
+      kickstartLaunchAgent: async () => ({ exitCode: 113 }),
+      runDirectSync: async (tag, url) => {
+        directArgs.push([tag, url]);
+        return { exitCode: 0 };
+      },
+      log: (m) => logs.push(m),
+    }),
+  ).toBe("synced");
+  expect(directArgs).toEqual([["v10.29.1", origin]]);
+
+  // Bypasses the LaunchAgent when OVERSEER_UPDATES_ORIGIN targets a non-default origin.
+  let kickstartCalled = false;
+  expect(
+    await triggerIpadUpdateAfterPublish("v10.29.1", "https://staging.example.com/updates", {
+      platform: "darwin",
+      uid: 501,
+      skip: false,
+      envOrigin: "https://staging.example.com/updates",
+      configExists: () => true,
+      launchAgentOrigin: () => origin,
+      kickstartLaunchAgent: async () => {
+        kickstartCalled = true;
+        return { exitCode: 0 };
+      },
+      runDirectSync: async () => ({ exitCode: 0 }),
+      log: (m) => logs.push(m),
+    }),
+  ).toBe("synced");
+  expect(kickstartCalled).toBe(false);
+
+  // Never throws when both kickstart and direct sync fail after activation.
+  expect(
+    await triggerIpadUpdateAfterPublish("v10.29.1", origin, {
+      platform: "darwin",
+      uid: 501,
+      skip: false,
+      envOrigin: "",
+      configExists: () => true,
+      launchAgentOrigin: () => origin,
+      kickstartLaunchAgent: async () => {
+        throw new Error("launchctl missing");
+      },
+      runDirectSync: async () => ({ exitCode: 65 }),
+      log: (m) => logs.push(m),
+    }),
+  ).toBe("deferred");
+  expect(logs.at(-1)).toContain("deferred");
 });
