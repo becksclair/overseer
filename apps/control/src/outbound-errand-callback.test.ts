@@ -1848,6 +1848,58 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
     );
   });
 
+  test("a delayed outbound delivery cannot reopen a resolved callback", async () => {
+    const vault = await createIsolatedVault("# Now\n\n## Waiting\n");
+    const waiting = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const orch = new OutboundErrandOrchestrator({
+      getPhoneLineSettings: () => makeSettings(),
+      phoneLineControl: new FakePhoneLineControl(),
+      schedulerIntervalMs: 0,
+      nowFollowup: () => vault.writer,
+      deliverOwnerChat: async (input) => {
+        if (input.turnId?.startsWith("errand-summary:")) {
+          waiting.resolve();
+          await release.promise;
+        }
+        return deliveredChat();
+      },
+    });
+    cleanups.push(() => orch.close());
+    const first = await orch.executeOutboundErrand("owner", {
+      goal: "Ask for bike brake price ticket BK-4821",
+      venueName: "North Bike",
+      phoneNumber: REPAIR_SHOP_NUMBER,
+    });
+    if (first.status !== "dialing") throw new Error("not dialing");
+    orch.claimPendingOutboundCall({
+      phoneSessionId: "out-delayed",
+      callDirection: "outbound",
+      dialedNumber: REPAIR_SHOP_NUMBER,
+    });
+    const delayed = orch.handlePhoneCallEnded({
+      phoneSessionId: "out-delayed",
+      events: [makeTurnEvent("UserTurnFinal", "We'll call you back in two hours.")],
+    });
+    await waiting.promise;
+    try {
+      const cb = await orch.handleInboundCallEnded({
+        phoneSessionId: "return",
+        events: [makeTurnEvent("UserTurnFinal", "Ticket BK-4821. Price is 35 euros.")],
+      });
+      expect(cb?.outcome.classification).toBe("confirmed");
+    } finally {
+      release.resolve();
+      await delayed;
+    }
+    expect(
+      vault
+        .readNow()
+        .split("\n")
+        .filter((l) => l.includes(first.errandId) && l.includes("[ ]")),
+    ).toEqual([]);
+  });
+
   test("an older partial replay cannot replace the latest outstanding question or retain excluded memory", async () => {
     const vault = await createIsolatedVault("# Now\n\n## Waiting\n");
     const errandId = "revision-guard";

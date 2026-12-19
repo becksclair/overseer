@@ -981,6 +981,34 @@ function activateErrandForEscalation(
 }
 
 describe("missing-info escalation before and during calls", () => {
+  test("a notification for a missing venue number can hang up before an errand row exists", async () => {
+    const control = new FakePhoneLineControl();
+    const orch = createOrchestrator({
+      getPhoneLineSettings: () => makeSettings({ ownerPhoneNumbers: [OWNER_NUMBER] }),
+      phoneLineControl: control,
+      researchSources: {},
+      deliverOwnerChat: async () =>
+        makeChatDelivery({ delivered: false, persisted: false, liveClients: 0, pushSent: false }),
+    });
+    const result = await orch.executeOutboundErrand("owner-origin", {
+      goal: "Book dinner",
+      venueName: "Unknown venue",
+    });
+    expect(result.status).toBe("needs_owner_info");
+    expect(
+      orch.claimPendingOutboundCall({
+        phoneSessionId: "notify",
+        dialedNumber: OWNER_NUMBER,
+        callDirection: "outbound",
+      })?.kind,
+    ).toBe("owner_callback");
+    await orch.handlePhoneCallEnded({
+      phoneSessionId: "notify",
+      connected: true,
+      events: [transcriptEvent("UserTurnFinal", "Yes.")],
+    });
+    expect(control.placeCalls).toEqual([OWNER_NUMBER]);
+  });
   test("pre-call missing usual or venue phone escalates to owner chat without dialing blind", async () => {
     const control = new FakePhoneLineControl();
     const chats: OwnerChatDeliveryInput[] = [];
