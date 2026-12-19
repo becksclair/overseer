@@ -16,10 +16,21 @@ struct Enrollment: Codable {
     kSecAttrAccount as String: "device",
   ]
 
+  static var currentAppVersion: String {
+    if let raw = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String {
+      let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+      if !trimmed.isEmpty { return trimmed }
+    }
+    return "dev"
+  }
+
   var status: [String: Any] {
     [
-      "enrolled": true, "deviceId": deviceId, "displayName": displayName,
+      "enrolled": true,
+      "deviceId": deviceId,
+      "displayName": displayName,
       "origin": origin.absoluteString,
+      "appVersion": Self.currentAppVersion,
     ]
   }
 

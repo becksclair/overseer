@@ -171,7 +171,8 @@ final class DevicePlugin: CAPPlugin, CAPBridgedPlugin {
     Task { @MainActor in
       do {
         let device = try Enrollment.load()
-        call.resolve(device?.status ?? ["enrolled": false])
+        call.resolve(
+          device?.status ?? ["enrolled": false, "appVersion": Enrollment.currentAppVersion])
       } catch { call.fail(error) }
     }
   }
