@@ -245,13 +245,43 @@ function readRecordingAnalysis(raw: unknown): RecordingAnalysisFacts | undefined
   };
 }
 
+type MediaInterval = {
+  startMs: number;
+  endMs: number;
+};
+
 type Utterance = {
   start: number;
   end: number;
   text: string;
   startMs?: number;
   endMs?: number;
+  speechIntervals?: MediaInterval[];
 };
+
+function hasSpeechContent(text: string): boolean {
+  return /[\p{L}\p{N}]/u.test(text);
+}
+
+function mergeMediaIntervals(intervals: readonly MediaInterval[]): MediaInterval[] {
+  const sorted = intervals
+    .filter((interval) => Number.isFinite(interval.startMs) && Number.isFinite(interval.endMs))
+    .map((interval) => ({
+      startMs: Math.min(interval.startMs, interval.endMs),
+      endMs: Math.max(interval.startMs, interval.endMs),
+    }))
+    .toSorted((a, b) => a.startMs - b.startMs);
+  const merged: MediaInterval[] = [];
+  for (const interval of sorted) {
+    const previous = merged.at(-1);
+    if (previous && interval.startMs <= previous.endMs) {
+      previous.endMs = Math.max(previous.endMs, interval.endMs);
+      continue;
+    }
+    merged.push({ ...interval });
+  }
+  return merged;
+}
 
 function readVoiceEventsForMetrics(raw: unknown): EvalVoiceEvent[] {
   if (!Array.isArray(raw)) return [];
@@ -309,12 +339,16 @@ function trimUtterances(raw: readonly Utterance[]): Utterance[] {
   for (const utterance of raw) {
     const text = collapseWhitespace(utterance.text);
     if (text.length === 0) continue;
+    const speechIntervals = utterance.speechIntervals
+      ? mergeMediaIntervals(utterance.speechIntervals)
+      : [];
     trimmed.push({
       start: utterance.start,
       end: utterance.end,
       text,
       ...(utterance.startMs !== undefined ? { startMs: utterance.startMs } : {}),
       ...(utterance.endMs !== undefined ? { endMs: utterance.endMs } : {}),
+      ...(speechIntervals.length > 0 ? { speechIntervals } : {}),
     });
   }
   return trimmed;
@@ -343,15 +377,26 @@ function groupUtterancesBySpeaker(events: readonly EvalVoiceEvent[]): {
     else assistantRaw.push(current);
   };
   for (const delta of deltas) {
+    const speechDelta = hasSpeechContent(delta.text);
+    const speechInterval: MediaInterval | undefined =
+      speechDelta && delta.startMs !== undefined && delta.endMs !== undefined
+        ? { startMs: delta.startMs, endMs: delta.endMs }
+        : undefined;
     if (current && currentSpeaker === delta.speaker && delta.at - current.end <= PAUSE_MS) {
       current.end = delta.at;
       current.text += delta.text;
-      if (delta.startMs !== undefined)
-        current.startMs =
-          current.startMs === undefined ? delta.startMs : Math.min(current.startMs, delta.startMs);
-      if (delta.endMs !== undefined)
-        current.endMs =
-          current.endMs === undefined ? delta.endMs : Math.max(current.endMs, delta.endMs);
+      if (speechDelta) {
+        if (delta.startMs !== undefined)
+          current.startMs =
+            current.startMs === undefined
+              ? delta.startMs
+              : Math.min(current.startMs, delta.startMs);
+        if (delta.endMs !== undefined)
+          current.endMs =
+            current.endMs === undefined ? delta.endMs : Math.max(current.endMs, delta.endMs);
+        if (speechInterval)
+          current.speechIntervals = [...(current.speechIntervals ?? []), speechInterval];
+      }
       continue;
     }
     pushCurrent();
@@ -359,8 +404,9 @@ function groupUtterancesBySpeaker(events: readonly EvalVoiceEvent[]): {
       start: delta.at,
       end: delta.at,
       text: delta.text,
-      ...(delta.startMs !== undefined ? { startMs: delta.startMs } : {}),
-      ...(delta.endMs !== undefined ? { endMs: delta.endMs } : {}),
+      ...(speechDelta && delta.startMs !== undefined ? { startMs: delta.startMs } : {}),
+      ...(speechDelta && delta.endMs !== undefined ? { endMs: delta.endMs } : {}),
+      ...(speechInterval ? { speechIntervals: [speechInterval] } : {}),
     };
     currentSpeaker = delta.speaker;
   }
@@ -881,26 +927,33 @@ export function detectUnnecessaryInterruptions(input: {
   const holdMinGapMs = input.holdMinGapMs ?? 5_000;
   const holdGraceMs = input.holdGraceMs ?? 4_000;
 
-  // 1. Assistant barging in while the caller's media-clock turn is still in progress.
+  // 1. Assistant barging in while the caller's media-clock speech is still in progress.
+  // Compare actual speech intervals so punctuation-only deltas and silent gaps are not overlap.
   for (const assistant of assistantUtterances) {
+    const assistantIntervals = speechIntervalsOf(assistant, true);
+    if (assistantIntervals.length === 0) continue;
     for (const caller of callerUtterances) {
-      const callerStartMs = caller.startMs;
-      const callerEndMs = caller.endMs;
-      const assistantStartMs = assistant.startMs;
-      if (
-        callerStartMs === undefined ||
-        callerEndMs === undefined ||
-        assistantStartMs === undefined
-      ) {
-        continue;
+      const callerIntervals = speechIntervalsOf(caller, false);
+      if (callerIntervals.length === 0) continue;
+      let overlapMs = 0;
+      for (const assistantInterval of assistantIntervals) {
+        for (const callerInterval of callerIntervals) {
+          if (
+            assistantInterval.startMs < callerInterval.startMs ||
+            assistantInterval.startMs >= callerInterval.endMs
+          ) {
+            continue;
+          }
+          const endMs = Math.min(assistantInterval.endMs, callerInterval.endMs);
+          overlapMs = Math.max(overlapMs, endMs - assistantInterval.startMs);
+        }
       }
-      const overlapMs = callerEndMs - assistantStartMs;
-      if (assistantStartMs >= callerStartMs && overlapMs >= 250) {
+      if (overlapMs >= 250) {
         addFinding({
           kind: "spoke_during_incomplete_turn",
           at: assistant.start,
           excerpt: excerptOf(assistant.text),
-          reason: `assistant started speaking ${Math.round(overlapMs)}ms before the caller's media-clock turn finished`,
+          reason: `assistant overlapped the caller's media-clock speech for ${Math.round(overlapMs)}ms`,
           durationMs: Math.round(overlapMs),
         });
         break;
@@ -988,6 +1041,22 @@ export function detectUnnecessaryInterruptions(input: {
 
 function assistantUtterancesAfter(utterances: readonly Utterance[], markerAt: number): Utterance[] {
   return utterances.filter((utterance) => utterance.end > markerAt || utterance.start > markerAt);
+}
+
+function speechIntervalsOf(utterance: Utterance, assumeOpenEnd: boolean): MediaInterval[] {
+  if (utterance.speechIntervals && utterance.speechIntervals.length > 0) {
+    return utterance.speechIntervals;
+  }
+  if (utterance.startMs === undefined) return [];
+  if (utterance.endMs !== undefined) {
+    return [
+      {
+        startMs: Math.min(utterance.startMs, utterance.endMs),
+        endMs: Math.max(utterance.startMs, utterance.endMs),
+      },
+    ];
+  }
+  return assumeOpenEnd ? [{ startMs: utterance.startMs, endMs: Number.POSITIVE_INFINITY }] : [];
 }
 
 const COURIER_CORROBORATION_RE =
