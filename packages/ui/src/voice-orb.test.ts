@@ -674,6 +674,14 @@ describe("VoiceOrb", () => {
       .map(({ name }) => name);
     expect(renderEvents).toEqual(["disable", "drawArrays", "drawArrays", "enable", "drawArrays"]);
 
+    const stellarMixes = webgl.calls.filter(
+      ({ name, values }) =>
+        name === "uniform4f" && (values[0] as { name?: string })?.name === "u_stellarMix",
+    );
+    expect(stellarMixes).toHaveLength(2);
+    for (const { values } of stellarMixes)
+      expect(values.slice(1)).toEqual([0.55, 0.24, 0.21, 0.75]);
+    expect(uniform4fValue(webgl, "u_orbAnim")[2]).toBe(1);
     expect(uniform1fValue(webgl, "u_time")).toBe(0.75);
     expect(uniform4fValue(webgl, "u_orbGeom")[2]).toBe(1);
     const previewBlend = 1 - Math.exp(-0.016 / 2);
@@ -1076,6 +1084,7 @@ describe("VoiceOrb", () => {
     now += 32;
     harness.flush(now);
     expect(webgl.calls.filter(({ name }) => name === "drawArrays")).toHaveLength(1);
+    expect(uniform4fValue(webgl, "u_orbAnim")[2]).toBeCloseTo(0, 3);
     const settledRadius = uniform4fValue(webgl, "u_orbGeom")[0]!;
     expect(settledRadius / liveRadius).toBeGreaterThan(0.68);
     expect(settledRadius / liveRadius).toBeLessThan(0.86);
