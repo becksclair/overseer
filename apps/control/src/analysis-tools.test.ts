@@ -894,6 +894,312 @@ test("buildAnalysisTurnSnapshot pre-hydrates grounded state, scrubs secrets, tri
   expect(errorSnapshot).not.toContain(secret);
 });
 
+const snapshotPayload = (text: string) => {
+  const start = text.indexOf("<<<snapshot\n");
+  const end = text.lastIndexOf("\nsnapshot>>>");
+  expect(start).toBeGreaterThanOrEqual(0);
+  expect(end).toBeGreaterThan(start);
+  return text.slice(start + "<<<snapshot\n".length, end);
+};
+
+const longToolNames = (count: number, tag: string) =>
+  Array.from({ length: count }, (_, index) => `${tag}_tool_${index}_${"n".repeat(40)}`);
+
+const numericPayload = (length: number, offset: number) =>
+  Array.from({ length }, (_, index) => offset * 1_000 + index);
+
+test("a pre-hydrated snapshot with 220+ bound tools stays valid, parseable JSON inside the prompt budget", async () => {
+  const boundSessionTools = longToolNames(220, "bound");
+  const availableReplayTools = longToolNames(220, "replay");
+
+  const text = await buildAnalysisTurnSnapshot(
+    depsWith({
+      now: () => Date.parse("2026-12-19T11:05:00.000Z"),
+      getSessionState: () => ({ ...snapshot, boundSessionTools, availableReplayTools }),
+    }),
+  );
+
+  const payload = snapshotPayload(text);
+  expect(payload.length).toBeLessThanOrEqual(4_800);
+  const parsed = JSON.parse(payload) as {
+    sessionState: { sessionId: string; availableReplayTools: unknown };
+    omissions: Array<{
+      field: string;
+      reason: string;
+      omittedCount?: number;
+      totalCount?: number;
+      retrieveWith?: string;
+    }>;
+  };
+  expect(parsed.sessionState.sessionId).toBe("session-a");
+  expect(JSON.stringify(parsed.sessionState.availableReplayTools).length).toBeLessThanOrEqual(
+    1_200,
+  );
+
+  const byField = (field: string) => parsed.omissions.find((item) => item.field === field);
+  expect(byField("sessionState.boundSessionTools")).toMatchObject({
+    reason: "budget",
+    totalCount: 220,
+    retrieveWith: "inspect_session_state",
+  });
+  expect(byField("sessionState.boundSessionTools")!.omittedCount).toBeGreaterThan(0);
+  expect(byField("sessionState.availableReplayTools")).toMatchObject({
+    reason: "budget",
+    totalCount: 220,
+    retrieveWith: "inspect_session_state",
+  });
+  expect(byField("sessionState.availableReplayTools")!.omittedCount).toBeGreaterThan(0);
+});
+
+test("pathological telemetry still serializes as valid, budgeted JSON with accurate omissions", async () => {
+  const secret = "sk-pathological-secret-456";
+  const events = Array.from({ length: 300 }, (_, index) => ({
+    at: "2026-12-19T11:00:00.000Z",
+    category: "gateway",
+    type: `event.${index}`,
+    detail: `${"x".repeat(800)} ${secret}`,
+  }));
+  const plugins = Array.from({ length: 300 }, (_, index) => ({
+    name: `plugin_${index}_${"p".repeat(60)}`,
+    displayName: `Plugin number ${index} ${"d".repeat(60)}`,
+    permissionTier: "read",
+    oauthStatus: "connected",
+  }));
+  const subagents = Array.from({ length: 120 }, (_, index) => ({
+    agentId: `agent-${index}`,
+    taskName: `task ${index} ${"t".repeat(60)}`,
+    agentType: "scout",
+    plugins: Array.from(
+      { length: 20 },
+      (_unused, pluginIndex) => `plugin_${pluginIndex}_${"q".repeat(40)}`,
+    ),
+    status: "running",
+  }));
+
+  const text = await buildAnalysisTurnSnapshot(
+    depsWith({
+      now: () => Date.parse("2026-12-19T11:05:00.000Z"),
+      getSecrets: () => [secret],
+      flightRecorder: { query: () => ({ sessionId: "session-a", events }) },
+      spatialTrace: {
+        query: () =>
+          ({
+            sessionId: "session-a",
+            entries: Array.from({ length: 40 }, (_, index) => ({
+              seq: index,
+              at: "2026-12-19T11:00:00.000Z",
+              timestampMs: Date.parse("2026-12-19T11:00:00.000Z") + index,
+              kind: "pose",
+              turnDescription: `entry ${index} ${"s".repeat(400)}`,
+            })),
+          }) as never,
+      },
+      getSessionState: () => ({
+        ...snapshot,
+        register: `register ${"r".repeat(40_000)}`,
+        clock: buildAnalysisLocalClock(
+          Date.parse("2026-12-19T11:05:00.000Z"),
+          "Europe/Madrid",
+          "en",
+        ),
+        tasks: {
+          active: {
+            taskId: "task-1",
+            commandId: "cmd-1",
+            instruction: `do the thing ${"i".repeat(40_000)}`,
+            state: "running",
+          },
+          waiting: { state: "queued", instruction: `queued ${"w".repeat(40_000)}` },
+        },
+        boundSessionTools: longToolNames(500, "bound"),
+        availableReplayTools: longToolNames(500, "replay"),
+        plugins: { enabled: plugins, activeSubagents: subagents },
+        voiceCallControls: {
+          endVoiceCallBoundOnOperator: true,
+          gatewayHangupRoutingEnabled: true,
+          spokenFarewellClientActive: true,
+        },
+        voiceTriggers: {
+          assistantName: "Kate",
+          enterPhrases: ["enter analysis mode"],
+          exitPhrases: ["exit analysis mode"],
+          splitAddressWindowMs: 8_000,
+          priorAddressActive: false,
+          recentEvaluations: Array.from({ length: 30 }, (_, index) => ({
+            at: "2026-12-18T03:20:00.000Z",
+            startMs: index,
+            endMs: index + 1,
+            inAnalysisMode: true,
+            matched: true,
+            kind: "enter" as const,
+            via: "direct" as const,
+            rawText: "raw",
+            cleanedText: "cleaned",
+          })),
+        },
+      }),
+    }),
+  );
+
+  const payload = snapshotPayload(text);
+  expect(text).not.toContain(secret);
+  expect(payload.length).toBeLessThanOrEqual(4_800);
+
+  const parsed = JSON.parse(payload) as {
+    sessionState: {
+      sessionId: string;
+      analysisMode: boolean;
+      standby: boolean;
+      clock?: { localNow: string };
+      desktopAccess: { mode: string };
+      camera: { active: boolean };
+      tasks: { active: { taskId: string; instruction: string }; waiting: { state: string } };
+      voiceCallControls: { endVoiceCallBoundOnOperator: boolean };
+      plugins?: { enabled: unknown; activeSubagents: unknown };
+      boundSessionTools?: unknown;
+      availableReplayTools?: unknown;
+      voiceTriggers?: { recentEvaluations: unknown };
+      register?: string;
+    };
+    recentFlightEvents?: { events: unknown[] };
+    recentSpatial?: { entries: unknown[] };
+    omissions: Array<{
+      field: string;
+      reason: string;
+      omittedCount?: number;
+      totalCount?: number;
+      retrieveWith?: string;
+    }>;
+  };
+
+  // Core identity and control state survive compaction unchanged.
+  expect(parsed.sessionState).toMatchObject({
+    sessionId: "session-a",
+    analysisMode: true,
+    standby: false,
+    clock: { localNow: "12:05 PM" },
+    desktopAccess: { mode: "read" },
+    camera: { active: true },
+    tasks: { active: { taskId: "task-1" }, waiting: { state: "queued" } },
+    voiceCallControls: { endVoiceCallBoundOnOperator: true },
+  });
+  expect(parsed.sessionState.tasks.active.instruction.length).toBeLessThan(2_000);
+  expect(parsed.sessionState.register!.length).toBeLessThan(2_000);
+  expect(JSON.stringify(parsed.sessionState.plugins).length).toBeLessThan(1_500);
+  expect(JSON.stringify(parsed.sessionState.boundSessionTools).length).toBeLessThan(1_200);
+  expect(JSON.stringify(parsed.sessionState.availableReplayTools).length).toBeLessThan(1_200);
+  expect(JSON.stringify(parsed.sessionState.voiceTriggers!.recentEvaluations).length).toBeLessThan(
+    1_000,
+  );
+  expect(JSON.stringify(parsed.recentFlightEvents ?? { events: [] }).length).toBeLessThan(4_000);
+  expect(JSON.stringify(parsed.recentSpatial ?? { entries: [] }).length).toBeLessThan(1_500);
+
+  // Every compaction is named, counted, and points at the tool that can retrieve the full data.
+  const fields = new Map(parsed.omissions.map((item) => [item.field, item]));
+  const expectOmission = (field: string, retrieveWith: string) => {
+    const item = fields.get(field);
+    expect(item).toBeDefined();
+    expect(item!.reason).toBe("budget");
+    expect(item!.retrieveWith).toBe(retrieveWith);
+    expect(item!.omittedCount ?? 0).toBeGreaterThan(0);
+    expect(item!.totalCount ?? 0).toBeGreaterThanOrEqual(item!.omittedCount ?? 0);
+  };
+  expectOmission("recentFlightEvents.events", "inspect_flight_recorder");
+  expectOmission("recentSpatial.entries", "inspect_spatial_history");
+  expectOmission("sessionState.voiceTriggers.recentEvaluations", "inspect_session_state");
+  expectOmission("sessionState.plugins.enabled", "inspect_session_state");
+  expectOmission("sessionState.plugins.activeSubagents", "inspect_subagents");
+  expectOmission("sessionState.boundSessionTools", "inspect_session_state");
+  expectOmission("sessionState.availableReplayTools", "inspect_session_state");
+});
+
+test("adversarial numeric payloads compact structurally instead of slicing the JSON text", async () => {
+  const text = await buildAnalysisTurnSnapshot(
+    depsWith({
+      now: () => Date.parse("2026-12-19T11:05:00.000Z"),
+      flightRecorder: {
+        query: () => ({
+          sessionId: "session-a",
+          events: Array.from({ length: 80 }, (_, index) => ({
+            seq: index,
+            payload: numericPayload(200, index),
+          })),
+        }),
+      },
+      spatialTrace: {
+        query: () =>
+          ({
+            sessionId: "session-a",
+            entries: Array.from({ length: 20 }, (_, index) => ({
+              seq: index,
+              at: "2026-12-19T11:00:00.000Z",
+              timestampMs: Date.parse("2026-12-19T11:00:00.000Z") + index,
+              kind: "pose",
+              payload: numericPayload(400, index),
+            })),
+          }) as never,
+      },
+      getSessionState: () => ({
+        ...snapshot,
+        camera: { active: true, spatial: { samples: numericPayload(4_000, 1) } as never },
+        tasks: {
+          active: {
+            taskId: "task-1",
+            commandId: "cmd-1",
+            instruction: "Check state",
+            state: "running",
+          },
+          waiting: null,
+        },
+        boundSessionTools: [],
+        availableReplayTools: [],
+        voiceCallControls: {
+          endVoiceCallBoundOnOperator: false,
+          gatewayHangupRoutingEnabled: true,
+          spokenFarewellClientActive: true,
+        },
+      }),
+    }),
+  );
+
+  const payload = snapshotPayload(text);
+  expect(payload.length).toBeLessThanOrEqual(4_800);
+  const parsed = JSON.parse(payload) as {
+    sessionState: {
+      sessionId: string;
+      analysisMode: boolean;
+      standby: boolean;
+      register: string;
+      desktopAccess: { mode: string; appName: string };
+      camera: { active: boolean; spatial?: unknown };
+      tasks: { active: { taskId: string; state: string } };
+      clock?: { localNow: string };
+      voiceCallControls?: { gatewayHangupRoutingEnabled: boolean };
+    };
+    omissions: Array<{ field: string; reason: string; retrieveWith?: string }>;
+  };
+
+  // Core spoken-answer state is intact; only the oversized payloads were dropped.
+  expect(parsed.sessionState).toMatchObject({
+    sessionId: "session-a",
+    analysisMode: true,
+    standby: false,
+    register: "host-diagnostic",
+    desktopAccess: { mode: "read", appName: "Finder" },
+    camera: { active: true },
+    tasks: { active: { taskId: "task-1", state: "running" } },
+    voiceCallControls: { gatewayHangupRoutingEnabled: true },
+  });
+  expect(parsed.sessionState.camera.spatial).toBeUndefined();
+  const fields = new Set(parsed.omissions.map((item) => item.field));
+  expect(fields.has("sessionState.camera.spatial")).toBe(true);
+  expect(
+    parsed.omissions.find((item) => item.field === "sessionState.camera.spatial")!.retrieveWith,
+  ).toBe("inspect_live_video");
+  expect(fields.has("recentFlightEvents.events")).toBe(true);
+  expect(fields.has("recentSpatial.entries")).toBe(true);
+});
+
 test("inspect_live_video returns grounded video/frame/WebRTC stats, scrubs secrets & coordinates, and degrades gracefully", async () => {
   const nowMs = Date.parse("2026-12-19T14:30:10.000Z");
   const frameMs = Date.parse("2026-12-19T14:30:08.500Z");

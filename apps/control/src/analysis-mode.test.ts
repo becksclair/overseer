@@ -345,6 +345,187 @@ describe("AnalysisModeCoordinator", () => {
     expect(trace).toEqual(["prompt:Q1", "abort", "cancelled", "prompt:Q2"]);
   });
 
+  test("requires an explicit completed event: a stream that ends after partial text fails without a takeaway", async () => {
+    type Emitted = { kind: string; text?: string; message?: string };
+    let script: Emitted[] = [];
+    let dispatched = 0;
+    const fakeOperator = {
+      events() {
+        const events = script;
+        return Promise.resolve({
+          async *[Symbol.asyncIterator]() {
+            for (const event of events) yield event;
+          },
+        });
+      },
+      async dispatch(action: { kind: string; commandId: string }) {
+        if (action.kind === "prompt") dispatched += 1;
+        return { kind: "accepted" as const, commandId: action.commandId };
+      },
+    };
+
+    const coordinator = new AnalysisModeCoordinator({
+      createEphemeral: async () => fakeOperator as never,
+      discard: async () => undefined,
+    });
+    cleanups.push(() => coordinator.close());
+    const deps = {
+      model: MODEL,
+      getSessionState: () => ({
+        sessionId: "sess-eof",
+        analysisMode: true,
+        standby: false,
+        desktopAccess: { mode: "off", expired: false, held: false },
+        camera: { active: false },
+        tasks: { active: null, waiting: null },
+        availableReplayTools: [],
+      }),
+    };
+
+    coordinator.enter("sess-eof", MODEL);
+
+    // Brain streams a partial sentence then the stream ends with no terminal event at all.
+    script = [{ kind: "assistant-text", text: "Checking now." }];
+    expect(await coordinator.ask("sess-eof", "Is the camera on?", deps)).toEqual({
+      ok: false,
+      reason: "Analysis stream ended before completion.",
+      cancelled: false,
+    });
+    expect(coordinator.takeaway("sess-eof")).toBeUndefined();
+
+    // A completed event without diagnostic text is still not an answer.
+    script = [{ kind: "completed" }];
+    expect(await coordinator.ask("sess-eof", "Is the camera on?", deps)).toEqual({
+      ok: false,
+      reason: "Analysis brain returned no diagnostic text.",
+    });
+    expect(coordinator.takeaway("sess-eof")).toBeUndefined();
+
+    // Only an explicit completed event with text records the takeaway.
+    script = [{ kind: "assistant-text", text: "The camera is on." }, { kind: "completed" }];
+    expect(await coordinator.ask("sess-eof", "Is the camera on?", deps)).toEqual({
+      ok: true,
+      text: "The camera is on.",
+    });
+    expect(coordinator.takeaway("sess-eof")).toContain("The camera is on.");
+    expect(dispatched).toBe(3);
+  });
+
+  test("a superseded turn whose stream ends without completion never records a takeaway", async () => {
+    let eventsCalls = 0;
+    let resolveQ1Processed!: () => void;
+    const q1Processed = new Promise<void>((resolve) => {
+      resolveQ1Processed = resolve;
+    });
+    const fakeOperator = {
+      events(signal?: AbortSignal) {
+        const index = ++eventsCalls;
+        return Promise.resolve({
+          async *[Symbol.asyncIterator]() {
+            if (index === 1) {
+              yield { kind: "assistant-text", text: "Partial answer from Q1." };
+              // Resuming here means the coordinator already processed the event body, so the
+              // partial text is in hand before the turn is superseded.
+              resolveQ1Processed();
+              if (signal?.aborted) return;
+              await new Promise<void>((resolve) => {
+                signal?.addEventListener("abort", () => resolve(), { once: true });
+              });
+              // The superseded turn's stream ends here: no completed, failed, or cancelled event.
+              return;
+            }
+            if (index === 3) {
+              yield { kind: "assistant-text", text: "Desktop is held." };
+              yield { kind: "completed" };
+            }
+          },
+        });
+      },
+      async dispatch(action: { kind: string; commandId: string }) {
+        return { kind: "accepted" as const, commandId: action.commandId };
+      },
+    };
+
+    const coordinator = new AnalysisModeCoordinator({
+      createEphemeral: async () => fakeOperator as never,
+      discard: async () => undefined,
+    });
+    cleanups.push(() => coordinator.close());
+    const deps = {
+      model: MODEL,
+      getSessionState: () => ({
+        sessionId: "sess-superseded",
+        analysisMode: true,
+        standby: false,
+        desktopAccess: { mode: "off", expired: false, held: false },
+        camera: { active: false },
+        tasks: { active: null, waiting: null },
+        availableReplayTools: [],
+      }),
+    };
+
+    coordinator.enter("sess-superseded", MODEL);
+    const q1Promise = coordinator.ask("sess-superseded", "Q1", deps);
+    await q1Processed;
+    const q2Promise = coordinator.ask("sess-superseded", "Q2", deps);
+
+    const [q1, q2] = await Promise.all([q1Promise, q2Promise]);
+    expect(q1).toMatchObject({ ok: false, cancelled: true });
+    expect(q2).toEqual({ ok: true, text: "Desktop is held." });
+    const takeaway = coordinator.takeaway("sess-superseded");
+    expect(takeaway).toContain("Desktop is held.");
+    expect(takeaway).not.toContain("Partial answer from Q1.");
+  });
+
+  test("an answer that only arrives after the epoch was reset cannot be recorded as a takeaway", async () => {
+    let secretReads = 0;
+    const fakeOperator = {
+      events() {
+        return Promise.resolve({
+          async *[Symbol.asyncIterator]() {
+            yield { kind: "assistant-text", text: "Answer that raced a reset." };
+            yield { kind: "completed" };
+          },
+        });
+      },
+      async dispatch(action: { kind: string; commandId: string }) {
+        return { kind: "accepted" as const, commandId: action.commandId };
+      },
+    };
+
+    const coordinator = new AnalysisModeCoordinator({
+      createEphemeral: async () => fakeOperator as never,
+      discard: async () => undefined,
+    });
+    cleanups.push(() => coordinator.close());
+
+    const deps = {
+      model: MODEL,
+      // First read happens while building the turn snapshot; the second happens inside
+      // recordTakeaway's scrub, so resetting here reproduces a reset racing a completed answer.
+      getSecrets: () => {
+        secretReads += 1;
+        if (secretReads >= 2) coordinator.enter("sess-race", MODEL, undefined, { reset: true });
+        return [] as string[];
+      },
+      getSessionState: () => ({
+        sessionId: "sess-race",
+        analysisMode: true,
+        standby: false,
+        desktopAccess: { mode: "off", expired: false, held: false },
+        camera: { active: false },
+        tasks: { active: null, waiting: null },
+        availableReplayTools: [],
+      }),
+    };
+
+    coordinator.enter("sess-race", MODEL);
+    const answer = await coordinator.ask("sess-race", "Anything?", deps);
+    expect(answer).toEqual({ ok: true, text: "Answer that raced a reset." });
+    expect(secretReads).toBeGreaterThanOrEqual(2);
+    expect(coordinator.takeaway("sess-race")).toBeUndefined();
+  });
+
   test("attaches pre-hydrated snapshot background on ask() and tracks bounded scrubbed RAM-only takeaway until exit or reset", async () => {
     const dispatched: Array<{ text: string; background?: string }> = [];
     let replySeq = 0;
