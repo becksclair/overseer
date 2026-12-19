@@ -1866,11 +1866,12 @@ const screenSharePicker = createRendererDisplayMediaSwitcher({
         screenSharePickerTrigger ?? (mode === "start" ? screenShareToggle : screenShareSwitch);
       screenSharePickerTrigger = null;
       if (reason === "cancel") {
-        if (
+        const triggerVisible =
           trigger.isConnected &&
           !trigger.hidden &&
-          !(trigger instanceof HTMLButtonElement && trigger.disabled)
-        ) {
+          !(trigger === screenShareSwitch && screenSharePanel.hidden) &&
+          !(trigger instanceof HTMLButtonElement && trigger.disabled);
+        if (triggerVisible) {
           trigger.focus();
         } else if (
           screenShareToggle.isConnected &&
@@ -1899,7 +1900,7 @@ const screenSharePicker = createRendererDisplayMediaSwitcher({
         },
         switchScreenShare: () => liveVideo.switchScreenShare(),
         startScreenShare: () => liveVideo.startScreenShare(),
-        showNotice: (message) => showScreenShareNotice(message),
+        showNotice: (message) => setCoordinatorScreenShareNotice(message),
       });
     } finally {
       screenShareSwitching = false;
@@ -1914,21 +1915,23 @@ const screenSharePicker = createRendererDisplayMediaSwitcher({
 async function openScreenShareSwitcher() {
   if (screenShareSwitching || screenSharePicker.isOpen()) return;
   if (!window.overseer.screenShare) {
-    showScreenShareNotice("Source switching is not available in this desktop host.");
+    setCoordinatorScreenShareNotice("Source switching is not available in this desktop host.");
     return;
   }
   screenShareSwitch.disabled = true;
   try {
     const listed = await window.overseer.screenShare.listSources();
     if (!listed.available || listed.sources.length === 0) {
-      showScreenShareNotice(listed.reason ?? "No shareable screens or windows were found.");
+      setCoordinatorScreenShareNotice(
+        listed.reason ?? "No shareable screens or windows were found.",
+      );
       return;
     }
     if (liveVideo.state().screenSharePhase !== "on") return;
     screenSharePickerTrigger = screenShareSwitch;
     screenSharePicker.open(listed.sources, listed.activeSourceId, "switch");
   } catch {
-    showScreenShareNotice("Could not list available screens and windows.");
+    setCoordinatorScreenShareNotice("Could not list available screens and windows.");
   } finally {
     renderLiveVideo();
   }
@@ -1970,6 +1973,18 @@ screenSharePickerConfirm.addEventListener("click", () => {
   screenSharePicker.confirm();
 });
 
+let coordinatorScreenShareNotice: string | undefined;
+let lastLiveVideoNotice: string | undefined;
+
+function setCoordinatorScreenShareNotice(text: string | undefined) {
+  coordinatorScreenShareNotice = text;
+  if (text && shownScreenShareNotice === text) {
+    // Allow repeated failures with identical messages to re-trigger the 8s display timer.
+    shownScreenShareNotice = undefined;
+  }
+  showScreenShareNotice(text);
+}
+
 function showScreenShareNotice(text: string | undefined) {
   if (text === shownScreenShareNotice) return;
   shownScreenShareNotice = text;
@@ -1981,6 +1996,8 @@ function showScreenShareNotice(text: string | undefined) {
     screenShareNoticeTimer = setTimeout(() => {
       screenShareNotice.hidden = true;
       screenShareNotice.textContent = "";
+      if (shownScreenShareNotice === text) shownScreenShareNotice = undefined;
+      if (coordinatorScreenShareNotice === text) coordinatorScreenShareNotice = undefined;
     }, SCREEN_SHARE_NOTICE_MS);
   }
 }
@@ -1991,14 +2008,6 @@ function renderLiveVideo(state: LiveVideoViewState = liveVideo.state()) {
   const pressed = phase === "on";
   const canStart = canStartLiveScreenShare(state);
   const badge = formatScreenShareBadge(phase, state.screenShareSourceName, { visible, canStart });
-
-  const pickerMode = screenSharePicker.mode();
-  if (
-    (pickerMode === "switch" && phase === "off") ||
-    (pickerMode === "start" && (!canStart || phase === "on"))
-  ) {
-    screenSharePicker.cancel();
-  }
 
   screenShareToggle.hidden = !visible;
   screenShareToggle.disabled = !visible || (phase === "off" && !canStart);
@@ -2015,6 +2024,16 @@ function renderLiveVideo(state: LiveVideoViewState = liveVideo.state()) {
   screenShareSource.hidden = !badge.sourceLabel;
   screenShareSwitch.disabled = phase !== "on" || screenShareSwitching;
 
+  // Cancel the picker AFTER updating panel/button visibility so focus fallback sees the real
+  // disabled/hidden state of `#screen-share-switch` and falls back to `#screen-share-toggle`.
+  const pickerMode = screenSharePicker.mode();
+  if (
+    (pickerMode === "switch" && phase === "off") ||
+    (pickerMode === "start" && (!canStart || phase === "on"))
+  ) {
+    screenSharePicker.cancel();
+  }
+
   const previewStream =
     phase !== "off" && state.screenShareStream instanceof MediaStream
       ? state.screenShareStream
@@ -2026,7 +2045,16 @@ function renderLiveVideo(state: LiveVideoViewState = liveVideo.state()) {
     void screenSharePreview.play().catch(() => {});
   }
 
-  showScreenShareNotice(visible ? state.notice : undefined);
+  if (state.notice !== lastLiveVideoNotice) {
+    lastLiveVideoNotice = state.notice;
+    if (state.notice !== undefined) {
+      coordinatorScreenShareNotice = undefined;
+    }
+  }
+  if (!visible) {
+    coordinatorScreenShareNotice = undefined;
+  }
+  showScreenShareNotice(visible ? (coordinatorScreenShareNotice ?? state.notice) : undefined);
   if (state.announcement !== lastScreenShareAnnouncement) {
     lastScreenShareAnnouncement = state.announcement;
     screenShareLive.textContent = state.announcement;
@@ -2042,6 +2070,9 @@ const liveVideo = createLiveVideoTransport({
   onStopCamera: () => camera.stop("user"),
   onStateChange: (state) => {
     const isSharing = state.screenSharePhase === "on";
+    if (isSharing !== screenShareWasActive) {
+      coordinatorScreenShareNotice = undefined;
+    }
     if (screenShareWasActive && state.screenSharePhase === "off") {
       void window.overseer.screenShare?.notifyStopped().catch(() => {});
     }
