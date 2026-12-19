@@ -11,6 +11,8 @@
 // 3. Frame-constant math (radius, drift, breathing, palette colors, envelopes) is computed once
 //    per frame on CPU and passed as uniforms; fragment math runs at mediump with highp UVs/time.
 
+const INNER_CORONA_WIDTH = 2.2;
+
 export const VOICE_ORB_NOISE_SIZE = 128;
 export const VOICE_ORB_NOISE_SLICE_SHIFT_X = 37;
 export const VOICE_ORB_NOISE_SLICE_SHIFT_Y = 17;
@@ -112,12 +114,13 @@ void main() {
   float dist = radialLength - radius;
 
   // Coherent early exit inside the fully opaque orb interior and beyond outerLimit.
-  if (dist < -softRimWidth * 2.2 || radialLength > outerLimit) {
+  float innerLimit = -softRimWidth * ${INNER_CORONA_WIDTH};
+  if (dist < innerLimit || radialLength > outerLimit) {
     gl_FragColor = vec4(0.0);
     return;
   }
 
-  float rimOverlap = smoothstep(-softRimWidth * 2.2, softRimWidth * 0.35, dist);
+  float rimOverlap = smoothstep(innerLimit, softRimWidth * 0.35, dist);
   float radialDist = max(dist, 0.0);
   vec2 dir = v_lifted / max(radialLength, 0.0001);
   float energy = u_coronaParams.x;
@@ -428,7 +431,8 @@ void main() {
     color = mix(color, stellar, u_orbAnim.z);
     rim = (0.65 * cell + 0.56 * granule + 0.37 * fleck) * u_orbAnim.z;
   }
-  float edge = smoothstep(-0.7 - 0.72 * u_orbAnim.z + rim, 1.0, dist / softRimWidth);
+  float fadeStart = max(-${INNER_CORONA_WIDTH}, -0.7 - 0.72 * u_orbAnim.z + rim);
+  float edge = smoothstep(fadeStart, 1.0, dist / softRimWidth);
   float coreAlpha = (1.0 - edge) * coreOpacity;
   gl_FragColor = vec4(color * coreAlpha, coreAlpha);
 }
