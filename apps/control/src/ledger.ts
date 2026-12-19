@@ -7115,7 +7115,11 @@ export class Ledger {
     });
   }
 
-  captureContextSnapshot(input: unknown): { duplicate: boolean; snapshot: ContextSnapshot } {
+  captureContextSnapshot(input: unknown): {
+    duplicate: boolean;
+    snapshot: ContextSnapshot;
+    allTasksTerminal?: boolean;
+  } {
     const request = contextSnapshotRequestSchema.parse(input);
     const hash = snapshotRequestHash(request);
     return this.transaction(() => {
@@ -7215,20 +7219,26 @@ export class Ledger {
           session.last_event_sequence,
           CONTEXT_SNAPSHOT_LIMITS.tasks.maxItems,
         );
-      const taskCount = this.database
-        .query<{ count: number }, [string, number, number]>(`
-          ${eligibleTasks}
-          SELECT COUNT(DISTINCT task_id) AS count FROM task_events
+      // Fork admission needs the latest state of every eligible task, not
+      // just those that fit in the presentation budget.
+      const taskState = this.database
+        .query<{ count: number; outstanding: number }, [string, number, number]>(`
+          ${eligibleTasks}, latest AS (
+            SELECT MAX(sequence) AS sequence FROM task_events GROUP BY task_id
+          )
+          SELECT COUNT(*) AS count, COUNT(*) FILTER (
+            WHERE event_type NOT IN ('TaskCompleted','TaskFailed','TaskCancelled')
+          ) AS outstanding FROM task_events JOIN latest USING(sequence)
         `)
-        .get(request.voiceSessionId, boundary, session.last_event_sequence)?.count;
-      if (taskCount === undefined) throw new Error("Unable to count snapshot tasks");
+        .get(request.voiceSessionId, boundary, session.last_event_sequence);
+      if (!taskState) throw new Error("Unable to count snapshot tasks");
       const snapshot = this.buildContextSnapshot(
         request,
         session.last_event_sequence,
         dialogueRows,
         dialogueCount,
         taskRows,
-        taskCount,
+        taskState.count,
       );
       this.database
         .query(`
@@ -7247,7 +7257,7 @@ export class Ledger {
           JSON.stringify(snapshot),
           new Date().toISOString(),
         );
-      return { duplicate: false, snapshot };
+      return { duplicate: false, snapshot, allTasksTerminal: taskState.outstanding === 0 };
     });
   }
 

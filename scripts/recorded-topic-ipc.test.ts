@@ -12,6 +12,7 @@ test("only finalized recorded owner calls fork, with a child pointer back to the
   const requests: Record<string, unknown>[] = [];
   const sent: string[] = [];
   const finalized = Promise.withResolvers<void>();
+  const delayed = Promise.withResolvers<void>();
   const gw = new OpenAiLiveGateway({
     apiKey: "fixture",
     recordCalls: true,
@@ -21,6 +22,7 @@ test("only finalized recorded owner calls fork, with a child pointer back to the
       const endpoint = String(url);
       if (endpoint.endsWith("/content")) {
         if (endpoint.includes("parent")) await finalized.promise;
+        if (endpoint.includes("child_6")) await delayed.promise;
         return new Response(new Uint8Array([82, 73, 70, 70]), {
           headers: { "content-type": "audio/wav" },
         });
@@ -257,7 +259,50 @@ test("only finalized recorded owner calls fork, with a child pointer back to the
       kind: "live_fork",
       parentPointerId: recovered!.pointerId,
     });
+
+    // A late recording callback must not date the old leg after its replacement.
+    await call("POST", topic);
+    say("child_6", "Keep the next audio test independent of the fruit migration.");
+    await call("DELETE", { reason: "media-recovery" });
+    const cutoff = Date.now();
+    await call("POST");
+    expect(offers[6]).toEndWith("/sessions");
+    const task = (id: string, done = false) => {
+      const base = {
+        taskId: id,
+        eventId: id + (done ? "-end" : "-begin"),
+        source: "operator" as const,
+        ingestionPolicy: "eligible" as const,
+      };
+      ledger.appendEvent(
+        sessionId,
+        socket.epoch,
+        done
+          ? { ...base, type: "TaskCompleted", payload: { summary: "Settled " + id } }
+          : { ...base, type: "TaskAccepted", payload: { title: "Check " + id } },
+      );
+    };
+    task("replacement-only");
+    task("replacement-only", true);
+    await call("DELETE");
+    delayed.resolve();
+    for (let i = 0; i < 50 && !ledger.contextPointers.getByProviderSessionId("child_6"); i++)
+      await Bun.sleep(5);
+    const prior = ledger.contextPointers.getByProviderSessionId("child_6")!;
+    expect(prior.summary).not.toContain("replacement-only");
+    expect(Date.parse(prior.completedAt!)).toBeLessThanOrEqual(cutoff);
+
+    task("older-queued");
+    for (let i = 0; i < 8; i++) {
+      task("newer-" + i);
+      task("newer-" + i, true);
+    }
+    await expect(call("POST", topic)).rejects.toThrow("unavailable or incompatible");
+    task("older-queued", true);
+    await call("POST", topic);
+    expect(offers.at(-1)).toEndWith("/parent/fork");
   } finally {
+    delayed.resolve();
     finalized.resolve();
     socket.close();
     await runtime.close();

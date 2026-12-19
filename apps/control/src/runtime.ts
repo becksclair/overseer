@@ -331,11 +331,6 @@ type OperatorEventBase = {
   ingestionPolicy: "eligible" | "exclude";
 };
 
-const hasOnlyTerminalTasks = (snapshot: ContextSnapshot) =>
-  snapshot.tasks.every(
-    ({ status }) => status === "completed" || status === "failed" || status === "cancelled",
-  );
-
 /**
  * Wraps a quiet background request, so what comes back is a few facts, not a page of prose.
  * The request was never asked for: nothing may be changed or sent because of it.
@@ -1671,6 +1666,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     desktopAttemptId?: string;
     forkParent?: string;
     closedAtMs?: number;
+    closedThroughSequence?: number;
     callDevice?: CallDevice;
     connectionEpoch: number;
     providerSessionId: string;
@@ -2049,6 +2045,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const excludedTaskIds = new Set<string>();
     const startedAtMs = connection.startedAtIso ? Date.parse(connection.startedAtIso) : 0;
     for (const event of events) {
+      if (
+        connection.closedThroughSequence !== undefined &&
+        event.sequence > connection.closedThroughSequence
+      )
+        break;
       if (event.taskId && event.ingestionPolicy === "exclude") {
         excludedTaskIds.add(event.taskId);
         tasksById.delete(event.taskId);
@@ -2092,7 +2093,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         tasksById.set(event.taskId, existing);
       }
     }
-    const endedAt = new Date().toISOString();
+    const endedAt = new Date(connection.closedAtMs ?? Date.now()).toISOString();
     const episodeLocale = sessionLocale(sessionId);
     const episodeAssistantName = (() => {
       try {
@@ -3678,7 +3679,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         .catch((error: unknown) => options.onError?.(error));
     }
     // Buffered words flushed by closeCall still belong to the peer being replaced.
-    if (closed.recoveryIntent) closed.originEventSequence = ledger.sessionEventSequence(sessionId);
+    // Recording finalization can arrive after the next leg has already ended.
+    if (recovering) {
+      connection.closedThroughSequence = ledger.sessionEventSequence(sessionId);
+      if (closed.recoveryIntent) closed.originEventSequence = connection.closedThroughSequence;
+    }
     connection.pendingMediaReplacement = recovering;
     if (recovering) {
       const lane = quietLanes.get(sessionId);
@@ -6581,8 +6586,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 expectedContextEpoch: binding.contextEpoch,
               };
               let initialContext: ContextSnapshot;
+              let allTasksTerminal: boolean | undefined;
               try {
-                initialContext = ledger.captureContextSnapshot(snapshotRequest).snapshot;
+                ({ snapshot: initialContext, allTasksTerminal } =
+                  ledger.captureContextSnapshot(snapshotRequest));
               } catch (error) {
                 abandonActivatedProviderSession(providerSessionId, warmMeta.bindingToken);
                 throw error;
@@ -6648,10 +6655,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 let privateStartup = false;
                 let connection: OpenAiConnection;
                 const warmRevision =
-                  recordCall &&
-                  toolContext &&
-                  hasOnlyTerminalTasks(initialContext) &&
-                  canPeekContext(sessionId)
+                  recordCall && toolContext && allTasksTerminal && canPeekContext(sessionId)
                     ? forkConfigRevision(
                         sessionId,
                         persona,
@@ -7053,7 +7057,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               expectedThreadGeneration: binding.threadGeneration,
               expectedContextEpoch: binding.contextEpoch,
             };
-            const initialContext = ledger.captureContextSnapshot(snapshotRequest).snapshot;
+            const { snapshot: initialContext, allTasksTerminal } =
+              ledger.captureContextSnapshot(snapshotRequest);
             // The snapshot lists dialogue newest first; its age tells a reconnect from a new call.
             const newestTurn = initialContext.dialogue[0];
             const newestAt = newestTurn
@@ -7279,7 +7284,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 standardOwner &&
                 !evalSource &&
                 !privateStartup &&
-                hasOnlyTerminalTasks(initialContext) &&
+                allTasksTerminal &&
                 !!effectiveToolContext &&
                 canPeekContext(sessionId);
               const forkRevision = canStore
