@@ -179,20 +179,18 @@ public abstract class OpenAiRtcPeer implements PeerConnection.Observer, DataChan
      * renegotiation and applies the requested input/output audio gates.
      */
     protected final void ensureAudioTrackAttached(boolean input, boolean output) {
-        if (closed || peer == null || factory == null) return;
-        if (source == null) {
-            source = factory.createAudioSource(new MediaConstraints());
-        }
-        if (microphone == null) {
-            microphone = factory.createAudioTrack("microphone", source);
-        }
-        if (transceiver != null) {
-            RtpSender audioSender = transceiver.getSender();
-            if (audioSender != null && audioSender.track() == null) {
-                audioSender.setTrack(microphone, false);
-            }
-        }
+        if (!attachDeferredMicrophone()) throw new IllegalStateException("Microphone attachment failed");
         setAudio(input, output);
+    }
+
+    protected boolean attachDeferredMicrophone() {
+        if (closed || peer == null || factory == null || devices == null || transceiver == null) return false;
+        RtpSender audioSender = transceiver.getSender();
+        if (audioSender == null) return false;
+        if (source == null) source = factory.createAudioSource(new MediaConstraints());
+        if (source == null) return false;
+        if (microphone == null) microphone = factory.createAudioTrack("microphone", source);
+        return microphone != null && audioSender.setTrack(microphone, false);
     }
 
     private void preferH264Codec(RtpTransceiver target) {

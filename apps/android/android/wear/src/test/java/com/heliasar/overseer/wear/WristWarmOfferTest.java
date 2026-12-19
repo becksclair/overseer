@@ -474,7 +474,12 @@ public class WristWarmOfferTest {
             } else if (WearProtocol.WARM_ACTIVATE.equals(path)) {
                 pendingActivate.set(cb);
             }
-        }, null);
+        }, null) {
+            @Override protected boolean attachDeferredMicrophone() {
+                events.add("attached");
+                return true;
+            }
+        };
 
         WearCallService.WarmSlot slot = new WearCallService.WarmSlot();
         slot.put(binding, peer, () -> {});
@@ -520,7 +525,7 @@ public class WristWarmOfferTest {
             .put("ticketAgeMs", 4_000L)
             .put("refreshedCount", 0), null);
 
-        assertEquals(List.of("connected"), events);
+        assertEquals(List.of("attached", "connected"), events);
         WristPeer.LatencySnapshot latency = peer.currentLatency();
         assertEquals(WristPeer.ConnectMode.INSTANT_CONNECT, latency.connectMode);
         assertEquals(Long.valueOf(320L), latency.tapToSessionStartedMs());
@@ -734,6 +739,45 @@ public class WristWarmOfferTest {
         // Calling end() on an already-abandoned peer is a no-op (never sends END).
         peer.end();
         assertEquals(List.of(WearProtocol.WARM_OFFER, WearProtocol.WARM_ACTIVATE), paths);
+    }
+
+    @Test public void invalidAcknowledgmentOrUnavailableSenderEndsOriginalCallWithoutConnecting() throws Exception {
+        for (String outcome : List.of("missing", "string", "wrong", "no-peer", "sender-rejected")) {
+            WearCallService.State warm = new WearCallService.State(
+                WearCallService.Phase.CONNECTING, "phone", "thread", "Work", "old-call", false, false, "");
+            List<String> events = new ArrayList<>();
+            JSONObject reply = new JSONObject().put("sessionId", "thread").put("callId", "old-call")
+                .put("providerSessionId", outcome.equals("wrong") ? "wrong" : "sess_old");
+            if (!outcome.equals("missing")) reply.put("ok", outcome.equals("string") ? "true" : Boolean.TRUE);
+            WristPeer peer = new WristPeer(null, null, warm, new WristPeer.Listener() {
+                @Override public void connected() { fail("Cannot connect without confirmed audio"); }
+                @Override public void finished(String error) { events.add("finished"); }
+                @Override public boolean onWarmActivateFallback(String reason) {
+                    events.add("fallback");
+                    return true;
+                }
+            }, () -> 100L, () -> 1000L, (path, body, timeout, cb) -> {
+                if (WearProtocol.WARM_ACTIVATE.equals(path)) cb.accept(reply, null);
+                else {
+                    assertEquals(WearProtocol.END, path);
+                    assertEquals("old-call", body.optString("callId"));
+                    assertFalse(body.optBoolean("warmTicketOnly"));
+                    events.add("end");
+                }
+            }, null) {
+                @Override protected boolean attachDeferredMicrophone() {
+                    if (outcome.equals("no-peer")) return super.attachDeferredMicrophone();
+                    assertEquals("sender-rejected", outcome);
+                    return false;
+                }
+            };
+            peer.cacheWarmTicketForTest(new WristPeer.WarmTicket(AUDIO_ONLY_SDP, "ticket_1", 100000L));
+            assertTrue(peer.activateWarm());
+            peer.onText("{\"type\":\"session.started\",\"session\":{\"id\":\"sess_old\"}}");
+            peer.end();
+            boolean attachmentFailed = outcome.equals("no-peer") || outcome.equals("sender-rejected");
+            assertEquals(List.of("end", attachmentFailed ? "finished" : "fallback"), events);
+        }
     }
 
     @Test public void serviceTimeoutFallbackRetiresAmbiguousBindingBeforeDirectRetry() {

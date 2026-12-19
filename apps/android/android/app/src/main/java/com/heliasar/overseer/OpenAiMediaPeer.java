@@ -96,12 +96,12 @@ final class OpenAiMediaPeer extends OpenAiRtcPeer {
     }
 
     void activatePrewarmed(String activeCallId, boolean enableInput, boolean enableOutput) {
+        boolean focus = !CallAudioPlugin.isInterrupted(activeCallId);
+        ensureAudioTrackAttached(focus && enableInput, focus && enableOutput);
         callId = activeCallId;
         prewarmed = false;
         inputEnabled = enableInput;
         outputEnabled = enableOutput;
-        boolean focus = callId != null && !CallAudioPlugin.isInterrupted(callId);
-        ensureAudioTrackAttached(focus && inputEnabled, focus && outputEnabled);
         applyVideo(NativeOpenAiMediaPlugin.isCameraAttached());
     }
 
@@ -111,7 +111,7 @@ final class OpenAiMediaPeer extends OpenAiRtcPeer {
             return;
         }
         boolean focus = callId != null && !CallAudioPlugin.isInterrupted(callId);
-        ensureAudioTrackAttached(focus && inputEnabled, focus && outputEnabled);
+        setAudio(focus && inputEnabled, focus && outputEnabled);
     }
 
     void applyVideo(boolean cameraAttached) {

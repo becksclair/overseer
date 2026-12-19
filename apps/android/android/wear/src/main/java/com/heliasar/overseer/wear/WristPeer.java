@@ -21,7 +21,7 @@ import org.json.JSONObject;
  * Supports both direct cold calls ({@link WearProtocol#OFFER}) and pre-warmed Instant Connect
  * offers ({@link WearProtocol#WARM_OFFER}) with tap-to-session stage latency telemetry.
  */
-final class WristPeer extends OpenAiRtcPeer {
+class WristPeer extends OpenAiRtcPeer {
     static final long WARM_EXPIRY_SAFETY_MARGIN_MS = 30_000L;
     private static final Pattern SESSION_ID_PATTERN = Pattern.compile("^[A-Za-z0-9_-]{1,256}$");
 
@@ -559,6 +559,14 @@ final class WristPeer extends OpenAiRtcPeer {
                 return;
             }
             if (result == ActivationResult.ACTIVE) {
+                try {
+                    ensureAudioTrackAttached(false, false);
+                } catch (RuntimeException failure) {
+                    // The phone already has a live call. Retire it under the original binding.
+                    end();
+                    listener.finished("Unable to attach watch microphone.");
+                    return;
+                }
                 warmActivated = true;
                 warmAnswerApplied = false;
                 offerSent = true;
@@ -566,8 +574,6 @@ final class WristPeer extends OpenAiRtcPeer {
                     long age = reply.optLong("ticketAgeMs", -1L);
                     if (age >= 0L) ticketAgeMs = age;
                 }
-                // This is the first point where an idle peer is allowed to own a microphone track.
-                ensureAudioTrackAttached(false, false);
                 emitLatency();
                 listener.connected();
                 return;

@@ -161,17 +161,24 @@ public final class NativeOpenAiMediaPlugin extends Plugin {
                 call.reject("Android call audio is unavailable");
                 return;
             }
-            OpenAiMediaPeer promoted = prewarmed;
-            prewarmed = null;
-            active = promoted;
-            activeVideoPeer = promoted;
-            promoted.activatePrewarmed(
-                targetCallId,
-                call.getBoolean("inputEnabled", true),
-                call.getBoolean("outputEnabled", true)
-            );
-            call.resolve();
+            promote(call, prewarmed, targetCallId, call.getBoolean("inputEnabled", true),
+                call.getBoolean("outputEnabled", true));
         });
+    }
+
+    private void promote(PluginCall call, OpenAiMediaPeer peer, String callId, boolean input, boolean output) {
+        try {
+            peer.activatePrewarmed(callId, input, output);
+        } catch (RuntimeException failure) {
+            // Reject the commit so the controller reconciles the already attached provider leg.
+            end(peer.id, "Microphone attachment failed");
+            call.reject("Microphone attachment failed", "AUDIO_UNAVAILABLE", failure);
+            return;
+        }
+        prewarmed = null;
+        active = peer;
+        activeVideoPeer = peer;
+        call.resolve();
     }
 
     @PluginMethod public void answer(PluginCall call) { withPeer(call, peer -> peer.answer(call)); }
@@ -195,11 +202,7 @@ public final class NativeOpenAiMediaPlugin extends Plugin {
                     call.reject("Android call audio is unavailable");
                     return;
                 }
-                prewarmed = null;
-                active = peer;
-                activeVideoPeer = peer;
-                peer.activatePrewarmed(targetCallId, nextInput, nextOutput);
-                call.resolve();
+                promote(call, peer, targetCallId, nextInput, nextOutput);
                 return;
             }
             peer.inputEnabled = nextInput;
