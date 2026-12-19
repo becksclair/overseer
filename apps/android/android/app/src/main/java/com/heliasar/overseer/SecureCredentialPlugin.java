@@ -687,9 +687,19 @@ public class SecureCredentialPlugin extends Plugin {
         call.resolve();
     }
 
+    private static String currentAppVersion() {
+        String tag = BuildConfig.OVERSEER_RELEASE_TAG;
+        if (tag != null && !tag.isBlank() && !"development".equalsIgnoreCase(tag.trim())) {
+            return tag.trim();
+        }
+        String versionName = BuildConfig.VERSION_NAME;
+        return (versionName != null && !versionName.isBlank()) ? versionName.trim() : "dev";
+    }
+
     @PluginMethod
     public void status(PluginCall call) {
         JSObject result = new JSObject();
+        result.put("appVersion", currentAppVersion());
         try {
             DeviceConfig config = config();
             result.put("enrolled", true);

@@ -159,6 +159,7 @@ import {
 } from "./phone-line-settings-form.ts";
 import { bindOwnerFaceEnrollment } from "./owner-enrollment.ts";
 import { learningStatusRefresher } from "./learning-status.ts";
+import { formatAppVersionLabel, type DesktopIdleSnapshot } from "./auto-update-coordinator.ts";
 import {
   appendSessionCatalogPage,
   beginSessionCatalogLookup,
@@ -456,10 +457,19 @@ const btwDrawer = mountBtwDrawer(element("#btw-drawer-root"), {
   ask: (question) => btwClient.ask(question),
   cancel: () => btwClient.cancel(),
 });
-const phoneCallPanel = mountPhoneCallPanel(
-  element("#phone-call-panel-root"),
-  createDesktopPhoneCallLiveApi(window.overseer.phoneLineLive),
-);
+let phoneCallLiveActive = false;
+const desktopPhoneCallLiveApi = createDesktopPhoneCallLiveApi(window.overseer.phoneLineLive);
+const phoneCallPanel = mountPhoneCallPanel(element("#phone-call-panel-root"), {
+  ...desktopPhoneCallLiveApi,
+  async getActiveCall() {
+    const snapshot = await desktopPhoneCallLiveApi.getActiveCall();
+    if (phoneCallLiveActive !== snapshot.active) {
+      phoneCallLiveActive = snapshot.active;
+      reportDesktopIdleState();
+    }
+    return snapshot;
+  },
+});
 startPhoneCallLivePolling({
   refresh: () => phoneCallPanel.refresh(),
   isEnabled: () => !document.hidden,
@@ -478,15 +488,33 @@ let pendingQuestion:
 let questionSubmitting = false;
 let running = false;
 let callGeneration = 0;
+const appVersionLabel = element<HTMLElement>("#app-version");
+let formattedAppVersion: string | null = null;
 const updateButton = element<HTMLButtonElement>("#release-update");
 let updateState: import("./mac-release-updater.ts").MacUpdateState | undefined;
+function renderAppVersionBadge() {
+  if (!formattedAppVersion) {
+    appVersionLabel.hidden = true;
+    return;
+  }
+  appVersionLabel.textContent = formattedAppVersion;
+  appVersionLabel.hidden = false;
+  appVersionLabel.title =
+    updateState === "ready"
+      ? `Overseer ${formattedAppVersion} · update ready (restarts automatically when idle)`
+      : updateState === "downloading"
+        ? `Overseer ${formattedAppVersion} · downloading update…`
+        : `Overseer ${formattedAppVersion}`;
+}
 function renderUpdateButton() {
+  renderAppVersionBadge();
+  reportDesktopIdleState();
   if (!updateState) return;
   const labels = {
     checking: "Checking for updates…",
     current: "Up to date · Check again",
     downloading: "Downloading update…",
-    ready: running ? "Update ready after call" : "Restart to update",
+    ready: running ? "Update ready after call" : "Update ready · Restart now",
     failed: "Update check failed · Retry",
   };
   updateButton.hidden = false;
@@ -495,6 +523,42 @@ function renderUpdateButton() {
     updateState === "checking" ||
     updateState === "downloading" ||
     (updateState === "ready" && running);
+}
+let lastReportedIdleKey: string | undefined;
+let lastUserActivityPokeAt = 0;
+function currentDesktopIdleSnapshot(): DesktopIdleSnapshot {
+  const panelOpen = Boolean(document.documentElement.dataset.panel);
+  let busyReason: string | undefined;
+  if (running || reconnectingCall !== undefined || activity !== "idle") {
+    busyReason = "voice-call";
+  } else if (phoneCallLiveActive) {
+    busyReason = "phone-call";
+  } else if (
+    activeTaskId !== undefined ||
+    pendingApproval !== undefined ||
+    pendingQuestion !== undefined ||
+    stagedActionApproval !== undefined ||
+    stagedDraftCard !== undefined ||
+    questionSubmitting
+  ) {
+    busyReason = "operator-task";
+  } else if (taskInput.value.trim().length > 0) {
+    busyReason = "composer-draft";
+  } else if (document.querySelector("dialog[open]")) {
+    busyReason = "modal-dialog";
+  }
+  return {
+    idle: busyReason === undefined,
+    panelOpen,
+    ...(busyReason ? { busyReason } : {}),
+  };
+}
+function reportDesktopIdleState(force = false) {
+  const snapshot = currentDesktopIdleSnapshot();
+  const key = `${snapshot.idle}:${snapshot.panelOpen}:${snapshot.busyReason ?? ""}`;
+  if (!force && key === lastReportedIdleKey) return;
+  lastReportedIdleKey = key;
+  window.overseer.updates.reportIdleState(snapshot);
 }
 let bubbleRestoreFailure: Error | undefined;
 let activity: VoiceOrbActivity = "idle";
@@ -3704,7 +3768,26 @@ startButton.addEventListener("click", () => {
 window.overseer.updates.onState((state) => {
   updateState = state;
   renderUpdateButton();
+  reportDesktopIdleState(true);
 });
+void window.overseer.app
+  .version()
+  .then((version) => {
+    formattedAppVersion = formatAppVersionLabel(version);
+    renderAppVersionBadge();
+  })
+  .catch(() => undefined);
+const pokeUpdateUserActivity = () => {
+  if (updateState !== "ready") return;
+  const nowMs = Date.now();
+  if (nowMs - lastUserActivityPokeAt < 2_000) return;
+  lastUserActivityPokeAt = nowMs;
+  window.overseer.updates.noteUserActivity();
+};
+document.addEventListener("pointerdown", pokeUpdateUserActivity, { passive: true });
+document.addEventListener("keydown", pokeUpdateUserActivity, { passive: true });
+taskInput.addEventListener("input", () => reportDesktopIdleState());
+document.addEventListener("overseer-panel-change", () => reportDesktopIdleState());
 updateButton.addEventListener("click", () => {
   if (updateState !== "ready") {
     window.overseer.updates.check();
@@ -4335,4 +4418,8 @@ attachmentList.hidden = true;
 resizeTaskInput();
 updateComposerAvailability();
 void refreshServiceStatus();
-window.setInterval(() => void refreshServiceStatus(), 2_000);
+reportDesktopIdleState(true);
+window.setInterval(() => {
+  void refreshServiceStatus();
+  reportDesktopIdleState();
+}, 2_000);

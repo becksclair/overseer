@@ -14,6 +14,10 @@ import {
   verifyLinuxReleaseSignature,
 } from "./linux-release-signature.ts";
 import type { MacUpdateState } from "./mac-release-updater.ts";
+import {
+  RELEASE_UPDATE_POLL_INTERVAL_MS,
+  type ReleaseUpdaterController,
+} from "./auto-update-coordinator.ts";
 
 /** Set by scripts/build-desktop.ts. Only publishable builds carry an origin and pinned key. */
 declare const OVERSEER_UPDATES_ORIGIN: string;
@@ -586,14 +590,16 @@ export function installLinuxReleaseUpdater(
     execPath?: string;
     homeDir?: string;
     runDesktopRefreshCommand?: LinuxDesktopRefreshRunner;
+    onState?: (state: MacUpdateState) => void;
+    pollIntervalMs?: number;
   },
-): void {
+): ReleaseUpdaterController | undefined {
   const { app, ipcMain } = electron;
   const rawOrigin =
     overrides?.updatesOrigin ??
     (typeof OVERSEER_UPDATES_ORIGIN === "string" ? OVERSEER_UPDATES_ORIGIN : "");
   if ((overrides?.platform ?? process.platform) !== "linux" || !app.isPackaged || !rawOrigin) {
-    return;
+    return undefined;
   }
 
   const pinnedPublicKey = (
@@ -610,12 +616,12 @@ export function installLinuxReleaseUpdater(
       "Overseer Linux updater disabled (fail closed):",
       error instanceof Error ? error.message : String(error),
     );
-    return;
+    return undefined;
   }
 
   const fetchImpl = overrides?.fetchImpl ?? fetch;
   const updatesOrigin = rawOrigin.replace(/\/+$/, "");
-  let state: MacUpdateState;
+  let state: MacUpdateState | undefined;
   let checkInFlight = false;
   let installing = false;
   let installingExecPath: string | undefined;
@@ -627,6 +633,7 @@ export function installLinuxReleaseUpdater(
     state = next;
     console.info(`Overseer update (${app.getVersion()}): ${next}`);
     if (!window.webContents.isDestroyed()) window.webContents.send("release-update-state", state);
+    overrides?.onState?.(next);
   }
 
   function failed(error: unknown) {
@@ -692,16 +699,8 @@ export function installLinuxReleaseUpdater(
     }
   }
 
-  window.webContents.on("did-finish-load", () => {
-    if (state) window.webContents.send("release-update-state", state);
-  });
-  ipcMain.on("release-update-check", (event) => {
-    if (event.sender === window.webContents) void check();
-  });
-  ipcMain.on("release-update-install", async (event) => {
-    if (event.sender !== window.webContents || state !== "ready" || installing || !readyUpdate) {
-      return;
-    }
+  async function install() {
+    if (state !== "ready" || installing || !readyUpdate) return;
     installing = true;
     const pending = readyUpdate;
     installingExecPath = join(pending.installRoot, "overseer");
@@ -720,9 +719,28 @@ export function installLinuxReleaseUpdater(
     } catch (error) {
       failed(error);
     }
+  }
+
+  window.webContents.on("did-finish-load", () => {
+    if (state) window.webContents.send("release-update-state", state);
+  });
+  ipcMain.on("release-update-check", (event) => {
+    if (event.sender === window.webContents) void check();
+  });
+  ipcMain.on("release-update-install", (event) => {
+    if (event.sender !== window.webContents) return;
+    void install();
   });
 
   void check();
-  const interval = setInterval(() => void check(), 60 * 60 * 1000);
+  const interval = setInterval(
+    () => void check(),
+    overrides?.pollIntervalMs ?? RELEASE_UPDATE_POLL_INTERVAL_MS,
+  );
   app.once("will-quit", () => clearInterval(interval));
+  return {
+    check: () => void check(),
+    install,
+    getState: () => state,
+  };
 }

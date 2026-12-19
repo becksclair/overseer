@@ -163,6 +163,7 @@ type EnrollmentStatus = {
   deviceId?: string;
   displayName?: string;
   origin?: string;
+  appVersion?: string;
 };
 type CallLocationPreferences = { enabled: boolean; permission: "precise" | "approximate" | "off" };
 type CallMotionPreferences = { enabled: boolean; permission: "allowed" | "off" };
@@ -3938,7 +3939,23 @@ function startupBackgroundReads(includeCatalog: boolean) {
   ];
 }
 
+const appVersionBadge = $("#app-version");
+function renderAndroidAppVersion(raw?: string) {
+  const trimmed = raw?.trim();
+  if (!trimmed) {
+    appVersionBadge.hidden = true;
+    return;
+  }
+  const label =
+    trimmed.startsWith("v") || trimmed.startsWith("V") || trimmed === "dev"
+      ? trimmed
+      : `v${trimmed}`;
+  appVersionBadge.textContent = label;
+  appVersionBadge.hidden = false;
+}
+
 async function displayApp(status: EnrollmentStatus) {
+  renderAndroidAppVersion(status.appVersion);
   androidDeviceId = status.deviceId;
   enrolled = status.enrolled;
   enrollment.hidden = status.enrolled;
