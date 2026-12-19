@@ -371,6 +371,50 @@ function collectCommandOutput(
   });
 }
 
+export async function lookupIpv4WithBudget(
+  host: string,
+  timeoutMs: number,
+  signal?: AbortSignal,
+  lookupFn: (hostname: string, options: { family: 4 }) => Promise<{ address: string }> = dnsLookup,
+): Promise<string | undefined> {
+  if (signal?.aborted) {
+    throw new Error("Vocalis discovery aborted");
+  }
+  if (timeoutMs <= 0) return undefined;
+
+  return await new Promise<string | undefined>((resolve, reject) => {
+    let settled = false;
+    const finish = (err?: Error, value?: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      if (err) reject(err);
+      else resolve(value);
+    };
+    const onAbort = () => finish(new Error("Vocalis discovery aborted"));
+    signal?.addEventListener("abort", onAbort, { once: true });
+    const timer = setTimeout(() => finish(undefined, undefined), timeoutMs);
+    timer.unref?.();
+
+    lookupFn(host, { family: 4 })
+      .then((resolved) => {
+        if (
+          isValidIpv4(resolved.address) &&
+          resolved.address !== "0.0.0.0" &&
+          resolved.address !== "255.255.255.255"
+        ) {
+          finish(undefined, resolved.address);
+        } else {
+          finish(undefined, undefined);
+        }
+      })
+      .catch(() => {
+        finish(undefined, undefined);
+      });
+  });
+}
+
 export type SystemMdnsDiscoveryOptions = {
   platform?: NodeJS.Platform;
   timeoutMs?: number;
@@ -425,17 +469,9 @@ export function createSystemMdnsDiscoveryAdapter(
           );
           let ipv4 = parseDnsSdAddressOutput(addrOut);
           if (!ipv4) {
-            try {
-              const resolved = await dnsLookup(lookup.host, { family: 4 });
-              if (
-                isValidIpv4(resolved.address) &&
-                resolved.address !== "0.0.0.0" &&
-                resolved.address !== "255.255.255.255"
-              ) {
-                ipv4 = resolved.address;
-              }
-            } catch {
-              // Fall through to check remaining instances if host IPv4 resolution fails.
+            const fallbackBudgetMs = deadline - Date.now();
+            if (fallbackBudgetMs > 0) {
+              ipv4 = await lookupIpv4WithBudget(lookup.host, fallbackBudgetMs, signal);
             }
           }
           if (!ipv4) continue;

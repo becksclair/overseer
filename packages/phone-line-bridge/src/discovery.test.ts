@@ -6,6 +6,7 @@ import {
   DEFAULT_IPV4_CACHE_TTL_MS,
   Ipv4EndpointCache,
   isValidIpv4,
+  lookupIpv4WithBudget,
   parseAvahiBrowseOutput,
   parseDnsSdAddressOutput,
   parseDnsSdBrowseInstances,
@@ -619,5 +620,44 @@ describe("parseDnsSdAddressOutput", () => {
       parseDnsSdAddressOutput(` 7:31:06.100  Add  40000002  14  vocalis.local.  fe80::1  120\n`),
     ).toBeUndefined();
     expect(parseDnsSdAddressOutput("")).toBeUndefined();
+  });
+});
+
+describe("lookupIpv4WithBudget", () => {
+  it("returns undefined when timeout budget expires without hanging", async () => {
+    const startedAt = Date.now();
+    const result = await lookupIpv4WithBudget(
+      "vocalis.local",
+      30,
+      undefined,
+      () => new Promise<{ address: string }>(() => {}),
+    );
+    expect(result).toBeUndefined();
+    expect(Date.now() - startedAt).toBeLessThan(500);
+  });
+
+  it("rejects immediately when the discovery signal aborts", async () => {
+    const controller = new AbortController();
+    const promise = lookupIpv4WithBudget(
+      "vocalis.local",
+      5_000,
+      controller.signal,
+      () => new Promise<{ address: string }>(() => {}),
+    );
+    setTimeout(() => controller.abort(), 15);
+    await expect(promise).rejects.toThrow("Vocalis discovery aborted");
+  });
+
+  it("returns a valid IPv4 address and filters 0.0.0.0 / 255.255.255.255", async () => {
+    expect(
+      await lookupIpv4WithBudget("vocalis.local", 500, undefined, async () => ({
+        address: "192.168.1.140",
+      })),
+    ).toBe("192.168.1.140");
+    expect(
+      await lookupIpv4WithBudget("vocalis.local", 500, undefined, async () => ({
+        address: "0.0.0.0",
+      })),
+    ).toBeUndefined();
   });
 });
