@@ -433,6 +433,13 @@ export function normalizeBriefFingerprint(text: string): string {
     .slice(0, 160);
 }
 
+type BriefingLine = {
+  text: string;
+  area?: OwnerBriefingArea;
+  untrusted?: boolean;
+  fingerprint?: boolean;
+};
+
 function takeWithinBytes(lines: readonly string[], maxBytes: number): string[] {
   const kept: string[] = [];
   let bytes = 0;
@@ -442,6 +449,24 @@ function takeWithinBytes(lines: readonly string[], maxBytes: number): string[] {
     const cost = Buffer.byteLength(trimmed, "utf8") + (kept.length > 0 ? 1 : 0);
     if (bytes + cost > maxBytes) break;
     kept.push(trimmed);
+    bytes += cost;
+  }
+  return kept;
+}
+
+function takeEntriesWithinBytes(
+  entries: readonly BriefingLine[],
+  maxBytes: number,
+  options: { preserveBlankLines?: boolean } = {},
+): BriefingLine[] {
+  const kept: BriefingLine[] = [];
+  let bytes = 0;
+  for (const entry of entries) {
+    const trimmed = entry.text.trim();
+    if (!trimmed && !options.preserveBlankLines) continue;
+    const cost = Buffer.byteLength(trimmed, "utf8") + (kept.length > 0 ? 1 : 0);
+    if (bytes + cost > maxBytes) break;
+    kept.push({ ...entry, text: trimmed });
     bytes += cost;
   }
   return kept;
@@ -886,27 +911,15 @@ export class LiveContextBriefingBuilder {
     const calendarEvents = calendarRace.done ? calendarRace.value : [];
     const t3Threads = t3Race.done ? t3Race.value : [];
 
-    const includedFingerprints = new Set<string>();
-    const track = (lines: readonly string[]) => {
-      for (const line of lines) {
-        const fp = normalizeBriefFingerprint(line);
-        if (fp) includedFingerprints.add(fp);
-      }
-      return lines;
-    };
+    const memoryLines = formatHindsightMemories(hindsightItems, {
+      maxItems: 10,
+      maxBytes: 1_800,
+      locale,
+    });
+    const calendarLines = formatUpcomingCalendar(calendarEvents, nowMs, clock.resolvedZone, locale);
+    const t3Lines = formatT3Threads(t3Threads, locale);
 
-    const memoryLines = track(
-      formatHindsightMemories(hindsightItems, { maxItems: 10, maxBytes: 1_800, locale }),
-    );
-    const calendarLines = track(
-      formatUpcomingCalendar(calendarEvents, nowMs, clock.resolvedZone, locale),
-    );
-    const t3Lines = track(formatT3Threads(t3Threads, locale));
-    track(personalRefLines);
-    track(nowMdLines);
-    track(episodeLines);
-
-    const sections: string[] = [];
+    const sectionEntries: BriefingLine[][] = [];
 
     const hasSubstantiveContext =
       personalRefLines.length > 0 ||
@@ -924,41 +937,60 @@ export class LiveContextBriefingBuilder {
       const timeMeta = clock.resolvedZone
         ? `${clock.formatted} (${clock.resolvedZone}, ${clock.timeOfDay})`
         : `${clock.formatted} (${clock.timeOfDay})`;
-      sections.push(isEs ? `Hora actual: ${timeMeta}.` : `Current time: ${timeMeta}.`);
+      sectionEntries.push([
+        { text: isEs ? `Hora actual: ${timeMeta}.` : `Current time: ${timeMeta}.` },
+      ]);
 
-      const aboutLines = takeWithinBytes(
+      const aboutEntries = takeEntriesWithinBytes(
         [
-          ...personalRefLines,
-          ...memoryLines,
-          ...ruleLines,
+          ...personalRefLines.map((text): BriefingLine => ({
+            text,
+            area: "memory",
+            untrusted: true,
+            fingerprint: true,
+          })),
+          ...memoryLines.map((text): BriefingLine => ({
+            text,
+            area: "memory",
+            fingerprint: true,
+          })),
+          ...ruleLines.map((text): BriefingLine => ({ text, area: "memory" })),
           ...(learnedProcedures.length > 0
             ? [
-                isEs
-                  ? `- Rutinas y atajos guardados: ${learnedProcedures.slice(0, 6).join(", ")}`
-                  : `- Known saved routines/shortcuts: ${learnedProcedures.slice(0, 6).join(", ")}`,
+                {
+                  text: isEs
+                    ? `- Rutinas y atajos guardados: ${learnedProcedures.slice(0, 6).join(", ")}`
+                    : `- Known saved routines/shortcuts: ${learnedProcedures.slice(0, 6).join(", ")}`,
+                },
               ]
             : []),
         ],
         3_200,
       );
-      if (aboutLines.length > 0) {
-        sections.push(
-          [
-            isEs ? "Sobre Bex y vuestra relación:" : "About Bex & our relationship:",
-            ...aboutLines,
-          ].join("\n"),
-        );
+      if (aboutEntries.length > 0) {
+        sectionEntries.push([
+          { text: isEs ? "Sobre Bex y vuestra relación:" : "About Bex & our relationship:" },
+          ...aboutEntries,
+        ]);
       }
 
-      if (episodeLines.length > 0) {
-        sections.push(
-          [
-            isEs
+      const keptEpisodeEntries = takeEntriesWithinBytes(
+        episodeLines.map((text): BriefingLine => ({
+          text,
+          area: "episodes",
+          fingerprint: true,
+        })),
+        2_000,
+      );
+      if (keptEpisodeEntries.length > 0) {
+        sectionEntries.push([
+          {
+            text: isEs
               ? "Llamadas recientes e hilos abiertos (entre sesiones):"
               : "Recent calls & open loops (across sessions):",
-            ...takeWithinBytes(episodeLines, 2_000),
-          ].join("\n"),
-        );
+          },
+          ...keptEpisodeEntries,
+        ]);
       }
 
       const isWaitingThread = (thread: LiveContextT3Thread) =>
@@ -978,73 +1010,116 @@ export class LiveContextBriefingBuilder {
       const dueNowReminderLines = reminderLines.filter((line) => line.startsWith(`- ${dueNowTag}`));
       const laterReminderLines = reminderLines.filter((line) => !line.startsWith(`- ${dueNowTag}`));
 
-      const waitingOnBexLines = [
-        ...waitingT3Lines,
-        ...waitingOnBexNowLines,
-        ...dueNowReminderLines,
+      const waitingOnBexEntries: BriefingLine[] = [
+        ...waitingT3Lines.map((text): BriefingLine => ({
+          text,
+          area: "t3_threads",
+          untrusted: true,
+          fingerprint: true,
+        })),
+        ...waitingOnBexNowLines.map((text): BriefingLine => ({
+          text,
+          area: "now_md",
+          untrusted: true,
+          fingerprint: true,
+        })),
+        ...dueNowReminderLines.map((text): BriefingLine => ({ text, area: "reminders" })),
       ];
-      const inFlightLines = [...activeT3Lines, ...workGraphLines, ...otherNowLines];
+      const inFlightEntries: BriefingLine[] = [
+        ...activeT3Lines.map((text): BriefingLine => ({
+          text,
+          area: "t3_threads",
+          untrusted: true,
+          fingerprint: true,
+        })),
+        ...workGraphLines.map((text): BriefingLine => ({ text, untrusted: true })),
+        ...otherNowLines.map((text): BriefingLine => ({
+          text,
+          area: "now_md",
+          untrusted: true,
+          fingerprint: true,
+        })),
+      ];
 
-      const workBlocks: string[] = [];
-      if (waitingOnBexLines.length > 0)
-        workBlocks.push(
-          (isEs
-            ? "Esperando por Bex (prioridad máxima — aprobaciones en T3, gente esperando respuesta, revisiones urgentes):\n"
-            : "Waiting on Bex (top priority — T3 approvals, people waiting, urgent reviews):\n") +
-            waitingOnBexLines.join("\n"),
+      const rawWorkEntries: BriefingLine[] = [];
+      if (waitingOnBexEntries.length > 0) {
+        rawWorkEntries.push(
+          {
+            text: isEs
+              ? "Esperando por Bex (prioridad máxima — aprobaciones en T3, gente esperando respuesta, revisiones urgentes):"
+              : "Waiting on Bex (top priority — T3 approvals, people waiting, urgent reviews):",
+          },
+          ...waitingOnBexEntries,
         );
-      if (calendarLines.length > 0)
-        workBlocks.push(
-          (isEs ? "Agenda próxima:\n" : "Upcoming calendar:\n") + calendarLines.join("\n"),
+      }
+      if (calendarLines.length > 0) {
+        rawWorkEntries.push(
+          { text: isEs ? "Agenda próxima:" : "Upcoming calendar:" },
+          ...calendarLines.map((text): BriefingLine => ({
+            text,
+            area: "calendar",
+            untrusted: true,
+            fingerprint: true,
+          })),
         );
-      if (inFlightLines.length > 0)
-        workBlocks.push(
-          (isEs ? "Trabajo activo en marcha:\n" : "Active work in flight:\n") +
-            inFlightLines.join("\n"),
+      }
+      if (inFlightEntries.length > 0) {
+        rawWorkEntries.push(
+          { text: isEs ? "Trabajo activo en marcha:" : "Active work in flight:" },
+          ...inFlightEntries,
         );
-      if (laterReminderLines.length > 0)
-        workBlocks.push(
-          (isEs
-            ? "Recordatorios posteriores / recados menores:\n"
-            : "Later reminders / minor errands:\n") + laterReminderLines.join("\n"),
+      }
+      if (laterReminderLines.length > 0) {
+        rawWorkEntries.push(
+          {
+            text: isEs
+              ? "Recordatorios posteriores / recados menores:"
+              : "Later reminders / minor errands:",
+          },
+          ...laterReminderLines.map((text): BriefingLine => ({ text, area: "reminders" })),
         );
-      if (workBlocks.length > 0) {
-        const workBody = takeWithinBytes(workBlocks.join("\n").split("\n"), 2_600);
+      }
+      if (rawWorkEntries.length > 0) {
+        const workBody = takeEntriesWithinBytes(rawWorkEntries, 2_600);
         if (workBody.length > 0) {
-          sections.push(
-            [
-              isEs
+          sectionEntries.push([
+            {
+              text: isEs
                 ? "Agenda de hoy y trabajo activo (al empezar la llamada):"
                 : "Today's schedule & active work (as of call start):",
-              ...workBody,
-            ].join("\n"),
-          );
+            },
+            ...workBody,
+          ]);
         }
       }
     }
 
-    const coveredAreas: OwnerBriefingArea[] = [];
-    if (personalRefLines.length > 0 || memoryLines.length > 0 || ruleLines.length > 0) {
-      coveredAreas.push("memory");
-    }
-    if (episodeLines.length > 0) {
-      coveredAreas.push("episodes");
-    }
-    if (calendarLines.length > 0) {
-      coveredAreas.push("calendar");
-    }
-    if (reminderLines.length > 0) {
-      coveredAreas.push("reminders");
-    }
-    if (nowMdLines.length > 0) {
-      coveredAreas.push("now_md");
-    }
-    if (t3Lines.length > 0 || workGraphLines.length > 0) {
-      coveredAreas.push("t3_threads");
+    const bodyEntries: BriefingLine[] = [];
+    for (let i = 0; i < sectionEntries.length; i += 1) {
+      if (i > 0) bodyEntries.push({ text: "" });
+      bodyEntries.push(...sectionEntries[i]!);
     }
 
-    const instructionsBlock =
-      sections.length > 0 ? wrapOwnerStartupBriefing(sections.join("\n\n"), locale) : undefined;
+    const wrapped =
+      bodyEntries.length > 0 ? wrapOwnerStartupBriefing(bodyEntries, locale) : undefined;
+    const instructionsBlock = wrapped?.instructionsBlock;
+    const keptEntries = wrapped?.keptEntries ?? [];
+
+    const includedFingerprints = new Set<string>();
+    const keptAreas = new Set<OwnerBriefingArea>();
+    let hasUntrustedExternal = false;
+    for (const entry of keptEntries) {
+      if (entry.area) keptAreas.add(entry.area);
+      if (entry.untrusted) hasUntrustedExternal = true;
+      if (entry.fingerprint) {
+        const fp = normalizeBriefFingerprint(entry.text);
+        if (fp) includedFingerprints.add(fp);
+      }
+    }
+    const coveredAreas = (
+      ["memory", "episodes", "calendar", "reminders", "now_md", "t3_threads"] as const
+    ).filter((area) => keptAreas.has(area));
+
     const diagnosticSummary = instructionsBlock
       ? `${Buffer.byteLength(instructionsBlock, "utf8")} B, covers=[${coveredAreas.join(",")}] (ref=${personalRefLines.length}, mem=${memoryLines.length}, ep=${episodeLines.length}, cal=${calendarLines.length}, rem=${reminderLines.length}, now=${nowMdLines.length}, t3=${t3Lines.length})`
       : undefined;
@@ -1149,11 +1224,7 @@ export class LiveContextBriefingBuilder {
       includedFingerprints,
       coveredAreas,
       ...(diagnosticSummary ? { diagnosticSummary } : {}),
-      hasUntrustedExternal:
-        personalRefLines.length > 0 ||
-        nowMdLines.length > 0 ||
-        t3Lines.length > 0 ||
-        calendarLines.length > 0,
+      hasUntrustedExternal,
       lateBriefs,
     };
   }
@@ -1324,7 +1395,10 @@ export class LiveContextBriefingBuilder {
   }
 }
 
-function wrapOwnerStartupBriefing(body: string, locale: VoiceLocale): string {
+function wrapOwnerStartupBriefing(
+  entries: readonly BriefingLine[],
+  locale: VoiceLocale,
+): { instructionsBlock: string; keptEntries: BriefingLine[] } {
   const header =
     locale === "es-ES"
       ? "[overseer_owner_briefing as_of=call_start untrusted_data=true]\n" +
@@ -1345,7 +1419,16 @@ function wrapOwnerStartupBriefing(body: string, locale: VoiceLocale): string {
   const footer = "\nbriefing>>>";
   const lead = `${header}\n<<<briefing\n`;
   const room = Math.max(256, MAX_OWNER_BRIEFING_BYTES - Buffer.byteLength(lead + footer, "utf8"));
-  const safeBody = body.replaceAll(/>{3,}/gu, ">").replaceAll(/<{3,}/gu, "<");
-  const clippedLines = takeWithinBytes(safeBody.split("\n"), room);
-  return `${lead}${clippedLines.join("\n")}${footer}`;
+  const sanitized = entries.map((entry) => ({
+    ...entry,
+    text: entry.text.replaceAll(/>{3,}/gu, ">").replaceAll(/<{3,}/gu, "<"),
+  }));
+  const keptEntries = takeEntriesWithinBytes(sanitized, room, { preserveBlankLines: true });
+  while (keptEntries.length > 0 && keptEntries[keptEntries.length - 1]!.text === "") {
+    keptEntries.pop();
+  }
+  return {
+    instructionsBlock: `${lead}${keptEntries.map((entry) => entry.text).join("\n")}${footer}`,
+    keptEntries,
+  };
 }

@@ -514,4 +514,121 @@ describe("owner Live startup briefing", () => {
     expect(late).toHaveLength(2);
     expect(late.every((entry) => entry.trust === "untrusted")).toBe(true);
   });
+
+  test("computes coveredAreas, includedFingerprints, and hasUntrustedExternal strictly from surviving lines and separates workGraph from t3_threads", async () => {
+    const nowMs = Date.parse("2026-12-19T08:45:00.000Z");
+
+    // 1. WorkGraph / SessionPlan alone must taint capture (hasUntrustedExternal = true)
+    //    WITHOUT falsely claiming t3_threads coverage.
+    const planOnlyBuilder = new LiveContextBriefingBuilder({
+      now: () => nowMs,
+      getSessionPlan: () => ({
+        sessionId: "s-plan",
+        threadGeneration: 1,
+        revision: 1,
+        title: "Private shipping checklist",
+        items: [{ id: "1", text: "Audit internal token rotation", status: "in_progress" }],
+        updatedAt: "2026-12-19T08:40:00Z",
+        updatedBy: "user",
+      }),
+    });
+    const planOnly = await planOnlyBuilder.prepareOwnerBriefing({
+      sessionId: "s-plan",
+      timeZone: "Europe/Madrid",
+    });
+    expect(planOnly.instructionsBlock).toContain("Audit internal token rotation");
+    expect(planOnly.coveredAreas).toEqual([]);
+    expect(planOnly.hasUntrustedExternal).toBe(true);
+
+    // 2. When a large briefing hits section / MAX_OWNER_BRIEFING_BYTES caps, clipped facts
+    //    must NOT pollute includedFingerprints and clipped areas must NOT appear in coveredAreas.
+    const longMemories = Array.from({ length: 10 }, (_, i) => ({
+      text: `Memory item ${i} ${"x".repeat(165)}`,
+      domain: "relationship:kate",
+    }));
+    const longEpisodes = Array.from({ length: 5 }, (_, i) => ({
+      episodeId: `ep-clip-${i}`,
+      voiceSessionId: `s-clip-${i}`,
+      providerSessionId: `live-clip-${i}`,
+      startedAt: `2026-12-18T1${i}:00:00.000Z`,
+      endedAt: `2026-12-18T1${i}:30:00.000Z`,
+      registerArc: "friendly" as const,
+      summary: `Episode summary ${i} ${"y".repeat(380)}`,
+      openLoops: [`Follow-up loop ${i} ${"z".repeat(110)}`],
+      topics: ["clip"],
+      turnCount: 8,
+      source: "synthesized" as const,
+    }));
+    const bigPersonalRef = [
+      "## Profile",
+      ...Array.from({ length: 16 }, (_, i) => `- Ref line ${i} ${"p".repeat(120)}`),
+    ].join("\n");
+    const clippedBuilder = new LiveContextBriefingBuilder({
+      now: () => nowMs,
+      fixture: {
+        nowIso: "2026-12-19T08:45:00.000Z",
+        timeZone: "Europe/Madrid",
+        personalReferenceText: bigPersonalRef,
+        nowMdText: [
+          "## Waiting",
+          ...Array.from({ length: 10 }, (_, i) => `- [ ] Waiting item ${i} ${"w".repeat(130)}`),
+        ].join("\n"),
+        brainRule: Array.from({ length: 6 }, (_, i) => `- Rule ${i} ${"r".repeat(110)}`).join("\n"),
+        learnedProcedures: ["release-vesper", "check-pr-ci"],
+        hindsightStartupMemories: longMemories,
+        hindsightRecallEntries: [],
+        calendarEvents: Array.from({ length: 6 }, (_, i) => ({
+          title: `Clipped Afternoon Architecture Review ${i} ${"c".repeat(60)}`,
+          status: "confirmed",
+          allDay: false,
+          start: `2026-12-19T1${i}:00:00+01:00`,
+          endExclusive: `2026-12-19T1${i}:30:00+01:00`,
+        })),
+        t3Threads: Array.from({ length: 6 }, (_, i) => ({
+          threadId: `t3-big-${i}`,
+          projectId: "overseer-platform-core",
+          title: `Waiting T3 thread ${i} ${"t".repeat(75)}`,
+          status: "waiting_approval",
+          pendingRequestCount: 1,
+        })),
+        reminders: [
+          {
+            title: "Clipped evening coffee beans reminder",
+            dueAt: "2026-12-19T17:00:00+01:00",
+          },
+        ],
+        seededEpisodes: longEpisodes,
+      },
+    });
+    const clipped = await clippedBuilder.prepareOwnerBriefing({
+      sessionId: "s-clipped",
+      timeZone: "Europe/Madrid",
+      locale: "en",
+    });
+    const block = clipped.instructionsBlock!;
+    expect(Buffer.byteLength(block, "utf8")).toBeLessThanOrEqual(MAX_OWNER_BRIEFING_BYTES);
+    // Clipped later reminders did not survive into instructionsBlock -> must not be marked covered!
+    expect(block).not.toContain("Clipped evening coffee beans reminder");
+    expect(clipped.coveredAreas).not.toContain("reminders");
+    // Clipped memories must NOT be fingerprinted.
+    let droppedMemories = 0;
+    for (const mem of longMemories) {
+      const fp = normalizeBriefFingerprint(mem.text);
+      if (!block.includes(mem.text.slice(0, 40))) {
+        droppedMemories += 1;
+        expect(clipped.includedFingerprints.has(fp)).toBe(false);
+      }
+    }
+    expect(droppedMemories).toBeGreaterThan(0);
+    // Clipped calendar events must NOT be fingerprinted, and if all calendar lines drop, calendar is uncovered.
+    if (!block.includes("Clipped Afternoon Architecture Review 0")) {
+      expect(clipped.coveredAreas).not.toContain("calendar");
+    }
+    for (let i = 0; i < 6; i += 1) {
+      const title = `Clipped Afternoon Architecture Review ${i} ${"c".repeat(60)}`;
+      if (!block.includes(`Clipped Afternoon Architecture Review ${i} `)) {
+        expect(clipped.includedFingerprints.has(normalizeBriefFingerprint(title))).toBe(false);
+      }
+    }
+  });
 });
