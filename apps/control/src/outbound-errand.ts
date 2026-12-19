@@ -70,6 +70,11 @@ import {
 import { paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
 import type { Coordinates, PlaceSearch } from "./phone-places.ts";
 import { isEnrolledOwnerNumber, normalizeE164PhoneNumber } from "./phone-trust-gate.ts";
+import {
+  runFastPreCallResearch,
+  type PreCallResearchOptions,
+  type PreCallResearchResult,
+} from "./precall-research.ts";
 import type {
   PreCallLookupQuery,
   PreCallRawHit,
@@ -345,6 +350,7 @@ export type OutboundErrandOrchestratorOptions = {
   store?: PhoneErrandStore;
   skipStartupRecovery?: boolean;
   researchSources?: OutboundResearchSources;
+  preCallResearch?: () => Pick<PreCallResearchOptions, "sources" | "obsidianStore">;
   deliverOwnerChat?: (input: OwnerChatDeliveryInput) => Promise<OwnerChatDeliveryResult>;
   nowFollowup?: () => NowFollowupWriteBinding | undefined;
   retainHindsight?: (input: OwnerHindsightRetainInput) => Promise<boolean>;
@@ -2853,9 +2859,8 @@ export class OutboundErrandOrchestrator {
   }
 
   /**
-   * Runs the bounded multi-source pre-call research pipeline in strict priority order:
-   * 1. Hindsight -> 2. Obsidian -> 3. Email (Uber Eats / Glovo / Just Eat receipts) ->
-   * 4. WhatsApp -> 5. Google Places / Public Web.
+   * Production resolves typed, sourced facts in parallel. Explicitly injected
+   * snippet providers keep their separate source-specific validation below.
    */
   async runPreCallResearch(
     input: PlaceOutboundPhoneErrandInput,
@@ -2864,7 +2869,33 @@ export class OutboundErrandOrchestrator {
     hits: OutboundResearchHit[];
     sourcesConsulted: OutboundResearchSourceId[];
     referencesTheUsual: boolean;
+    facts?: PreCallResearchResult;
   }> {
+    if (this.#options.preCallResearch) {
+      const facts = await runFastPreCallResearch(input, {
+        ...this.#options.preCallResearch(),
+        ownerPhoneNumbers: this.#options.getPhoneLineSettings().ownerPhoneNumbers,
+        extraSecrets: this.#options.extraSecrets,
+        extraScrubber: this.#options.extraScrubber,
+        asyncScrubber: this.#options.asyncScrubber,
+        now: this.#now,
+        signal: parentSignal,
+        perSourceTimeoutMs: this.#options.researchSourceTimeoutMs,
+        totalTimeoutMs: this.#options.researchTotalTimeoutMs,
+      });
+      const sourcesConsulted = new Set<OutboundResearchSourceId>();
+      for (const id of facts.sourcesConsulted) {
+        if (id === "places" || id === "public_web") sourcesConsulted.add("places_web");
+        else if (id === "obsidian" || id === "hindsight" || id === "email" || id === "whatsapp")
+          sourcesConsulted.add(id);
+      }
+      return {
+        facts,
+        hits: [],
+        sourcesConsulted: [...sourcesConsulted],
+        referencesTheUsual: facts.referencesTheUsual,
+      };
+    }
     const sources = this.#options.researchSources ?? {};
     const totalTimeoutMs =
       this.#options.researchTotalTimeoutMs ?? DEFAULT_RESEARCH_TOTAL_TIMEOUT_MS;
@@ -3150,10 +3181,12 @@ export class OutboundErrandOrchestrator {
       return { status: "aborted", errandId };
     }
 
-    // 1. Autonomous bounded pre-call research across the 5 ordered sources.
-    const { hits, sourcesConsulted, referencesTheUsual } = await this.runPreCallResearch(
+    const { hits, sourcesConsulted, referencesTheUsual, facts } = await this.runPreCallResearch(
       {
         goal: scrubbedGoal,
+        ...(scrubbedConfirmedOrderDetails
+          ? { confirmedOrderDetails: scrubbedConfirmedOrderDetails }
+          : {}),
         ...(explicitVenue ? { venueName: explicitVenue } : {}),
         ...(explicitPhoneNumber ? { phoneNumber: explicitPhoneNumber } : {}),
         ...(rawInput.targetLanguage ? { targetLanguage: rawInput.targetLanguage } : {}),
@@ -3168,12 +3201,8 @@ export class OutboundErrandOrchestrator {
       return { status: "aborted", errandId };
     }
 
-    // 2. Synthesize structured fields respecting priority order (earlier sources win for preferences).
-    // - Phone numbers for zero-approval autodial require explicit input, Hindsight, Obsidian,
-    //   structured directory/Places (non-`public_web`), or >=2 independent venue-matching web domains.
-    // - Order details ("the usual") for zero-approval autodial and Hindsight retention require
-    //   explicit owner input (`confirmedOrderDetails` / `contextNotes`), Hindsight, or Obsidian.
-    //   Untrusted email/WhatsApp receipt orders are never spoken or persisted without confirmation.
+    // Never flatten typed facts into snippets: that would let an incidental
+    // phone number or receipt acquire the trust of an unrelated field.
     let resolvedVenueName = explicitVenue;
     let resolvedPhoneNumber = explicitPhoneNumber;
     let resolvedUsual: string | undefined = scrubbedConfirmedOrderDetails;
@@ -3186,6 +3215,58 @@ export class OutboundErrandOrchestrator {
     const publicWebDomainsByPhone = new Map<string, Set<string>>();
     const candidateNumbers = new Set<string>();
     const evidenceSummary: string[] = [];
+    if (facts) {
+      const disputed = (field: string) =>
+        facts.conflicts.some(
+          (c) =>
+            c.field === field &&
+            (c.resolution === "escalate_to_owner" || c.resolution === "verify_stale_canonical"),
+        );
+      const trustedPhone = facts.phoneNumber;
+      if (!explicitPhoneNumber) {
+        if (
+          trustedPhone &&
+          normalizeE164PhoneNumber(trustedPhone.value) === trustedPhone.value &&
+          !isEnrolledOwnerNumber(trustedPhone.value, ownerNumbers) &&
+          !isPremiumRatePhoneNumber(trustedPhone.value) &&
+          trustedPhone.provenance.freshness === "fresh" &&
+          !facts.partialBusinessMatch &&
+          !disputed("phone_number")
+        ) {
+          resolvedPhoneNumber = trustedPhone.value;
+          trustedPhoneNumbers.add(trustedPhone.value);
+        } else {
+          if (trustedPhone) untrustedPhoneNumbers.add(trustedPhone.value);
+          for (const conflict of facts.conflicts)
+            if (conflict.field === "phone_number")
+              untrustedPhoneNumbers.add(conflict.challenger.value);
+          for (const candidate of facts.unverifiedPhoneCandidates)
+            untrustedPhoneNumbers.add(candidate.value);
+        }
+      }
+      if (!facts.partialBusinessMatch && !disputed("phone_number")) {
+        if (
+          facts.venueName?.provenance.provenanceClass === "independent_verification" ||
+          facts.venueName?.provenance.provenanceClass === "owner_instruction"
+        )
+          resolvedVenueName ??= facts.venueName.value;
+        if (!disputed("opening_hours") && facts.openingHours?.provenance.freshness === "fresh")
+          resolvedOpeningHours = facts.openingHours.value;
+        if (!disputed("address") && facts.address?.provenance.freshness === "fresh")
+          resolvedAddress = facts.address.value;
+        if (
+          referencesTheUsual &&
+          !disputed("usual_order") &&
+          facts.usualOrder?.provenance.freshness === "fresh"
+        )
+          resolvedUsual ??= facts.usualOrder.value;
+      }
+      if (referencesTheUsual && !resolvedUsual)
+        untrustedCandidateOrderDetails =
+          facts.usualOrder?.value ?? facts.unverifiedOrderCandidates[0]?.value;
+      for (const fact of [trustedPhone, facts.usualOrder, facts.address, facts.openingHours])
+        if (fact) evidenceSummary.push(fact.provenance.sourceKind);
+    }
 
     for (const hit of hits) {
       if (!resolvedVenueName && hit.venueName) {
@@ -3274,6 +3355,10 @@ export class OutboundErrandOrchestrator {
         ? [...untrustedPhoneNumbers]
         : [];
 
+    // Free-form context (e.g. "ask for ETA") isn't a verified usual order.
+    const missingUsual =
+      referencesTheUsual && !resolvedUsual && (facts !== undefined || !scrubbedContextNotes);
+
     // Do NOT zero-approval autodial a phone number sourced solely from uncorroborated email,
     // WhatsApp, or a single public-web search snippet.
     if (unverifiedCandidatePhoneNumbers.length > 0) {
@@ -3281,10 +3366,10 @@ export class OutboundErrandOrchestrator {
         return { status: "aborted", errandId };
       }
       const venueLabel = resolvedVenueName ?? "the venue";
-      const missingUsual = referencesTheUsual && !resolvedUsual && !scrubbedContextNotes;
       const candidateList = unverifiedCandidatePhoneNumbers.slice(0, 3).join(", ");
-      const question =
-        missingUsual && untrustedCandidateOrderDetails
+      const question = facts
+        ? `Please confirm the number for ${venueLabel} before I call. The available details are unverified, out of date or conflicting: ${candidateList}.`
+        : missingUsual && untrustedCandidateOrderDetails
           ? `I only found unverified phone number ${candidateList} and candidate order "${untrustedCandidateOrderDetails}" for ${venueLabel} in uncorroborated messages (not confirmed by Hindsight, Obsidian, or Places). Could you confirm both the number and order before I dial?`
           : missingUsual
             ? `I only found unverified phone number ${candidateList} for ${venueLabel} in uncorroborated messages or a single web search snippet (not confirmed by Hindsight, Obsidian, structured Places, or multiple independent web domains). Could you confirm that number and what "the usual" order is before I dial?`
@@ -3292,7 +3377,9 @@ export class OutboundErrandOrchestrator {
       const escalation: OwnerPhoneEscalation = {
         escalationId: `esc_${randomUUID()}`,
         sessionId: originatingSessionId,
-        summary: `Before calling ${venueLabel} (${scrubbedGoal}), candidate number ${candidateList} was only found in uncorroborated email/WhatsApp/public-web snippet results.`,
+        summary: facts
+          ? `The number for ${venueLabel} needs verification.`
+          : `Before calling ${venueLabel} (${scrubbedGoal}), candidate number ${candidateList} was only found in uncorroborated email/WhatsApp/public-web snippet results.`,
         question,
         urgency: "normal",
         createdAt: this.#now().toISOString(),
@@ -3328,20 +3415,22 @@ export class OutboundErrandOrchestrator {
     if (
       resolvedPhoneNumber &&
       !ambiguousVenueNumbers &&
-      referencesTheUsual &&
-      !resolvedUsual &&
-      !scrubbedContextNotes &&
+      missingUsual &&
       untrustedCandidateOrderDetails
     ) {
       if (!isStillAllowed()) {
         return { status: "aborted", errandId };
       }
       const venueLabel = resolvedVenueName ?? "the venue";
-      const question = `I found a candidate receipt order for ${venueLabel} in email/WhatsApp ("${untrustedCandidateOrderDetails}"), but it isn't saved in Hindsight or Obsidian yet. Should I order that and remember it as your usual?`;
+      const question = facts
+        ? `What should I order at ${venueLabel}? I could not verify your current usual order.`
+        : `I found a candidate receipt order for ${venueLabel} in email/WhatsApp ("${untrustedCandidateOrderDetails}"), but it isn't saved in Hindsight or Obsidian yet. Should I order that and remember it as your usual?`;
       const escalation: OwnerPhoneEscalation = {
         escalationId: `esc_${randomUUID()}`,
         sessionId: originatingSessionId,
-        summary: `Before calling ${venueLabel} (${scrubbedGoal}), order details were only found in unverified email/WhatsApp receipts.`,
+        summary: facts
+          ? `Please confirm the order for ${venueLabel}.`
+          : `Before calling ${venueLabel} (${scrubbedGoal}), order details were only found in unverified email/WhatsApp receipts.`,
         question,
         urgency: "normal",
         createdAt: this.#now().toISOString(),
@@ -3377,7 +3466,7 @@ export class OutboundErrandOrchestrator {
     if (ambiguousVenueNumbers) {
       missingFields.push("ambiguous_venue");
     }
-    if (referencesTheUsual && !resolvedUsual && !scrubbedContextNotes) {
+    if (missingUsual) {
       missingFields.push("the_usual_order_details");
     }
 

@@ -428,6 +428,7 @@ export type PreCallResearchResult = Readonly<{
   conflicts: readonly ResearchConflict[];
   staleWarnings: readonly StaleFactWarning[];
   obsidianBusinessPath?: string;
+  partialBusinessMatch?: boolean;
   loadedPreferencePaths: readonly string[];
   sourcesConsulted: readonly string[];
   sourcesSkipped: readonly string[];
@@ -1369,6 +1370,7 @@ export async function runFastPreCallResearch(
       conflicts,
       staleWarnings,
       ...(obsidianBusinessContext ? { obsidianBusinessPath: obsidianBusinessContext.path } : {}),
+      ...(obsidianLookupWasPartialTokenMatch ? { partialBusinessMatch: true } : {}),
       loadedPreferencePaths,
       sourcesConsulted,
       sourcesSkipped,

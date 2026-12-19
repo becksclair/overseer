@@ -39,6 +39,7 @@ import { configureNowFollowupWrite, NOW_FOLLOWUP_NOTE_PATH } from "./now-followu
 import { PhoneLineControlBridge } from "./phone-line-control.ts";
 import {
   createDaemonOutboundResearchSources,
+  createDaemonPreCallSources,
   createPlacesWebResearchSource,
   extractOrderDetailsFromText,
   extractVenuePhoneNumber,
@@ -64,6 +65,12 @@ import type { PhoneLineCallStateListener } from "./phone-line-control.ts";
 import type { PhoneLineSettingsRecord } from "./phone-line-settings.ts";
 import { createOperatorRuntime, type OperatorRuntimeOptions } from "./runtime.ts";
 
+import {
+  DEFAULT_BUSINESSES_DIR,
+  DEFAULT_PREFERENCES_DIR,
+  OBSIDIAN_WRITE_AUTHORITY,
+  configureObsidianBusinessStore,
+} from "./obsidian-business.ts";
 const OWNER_NUMBER = DEFAULT_OWNER_PHONE_NUMBER;
 const PUBLIC_CALLER_NUMBER = "+34600111222";
 const KEBAB_NUMBER = "+34912345678";
@@ -259,6 +266,106 @@ function makeEscalation(
     ...overrides,
   };
 }
+
+const researchNow = () => new Date("2026-12-19T12:00:00Z");
+async function businessFixture() {
+  const root = createTempVault("# Now");
+  for (const dir of [DEFAULT_BUSINESSES_DIR, DEFAULT_PREFERENCES_DIR])
+    mkdirSync(join(root, dir), { recursive: true });
+  const now = researchNow;
+  const store = await configureObsidianBusinessStore(root, () => {}, { now });
+  if (!store) throw new Error("Business store unavailable");
+  registerCleanup(() => store[Symbol.dispose]());
+  return { now, store };
+}
+test("canonical business research dials only a fresh verified venue and the requested owner-authored usual", async () => {
+  const { now, store } = await businessFixture();
+  await store.upsertBusinessNote({
+    writeAuthority: OBSIDIAN_WRITE_AUTHORITY,
+    businessName: "Kebab Ejemplo",
+    category: "Food, Dining & Delivery",
+    verifiedDetails: {
+      phoneNumber: { value: KEBAB_NUMBER, observedAt: "2026-12-15", verifiedBy: "owner_note" },
+      usualOrder: {
+        value: "Chicken durum without onion",
+        observedAt: "2026-12-15",
+        verifiedBy: "owner",
+      },
+    },
+  });
+  let external = 0;
+  const control = new FakePhoneLineControl();
+  const make = () =>
+    createOrchestrator({
+      now,
+      getPhoneLineSettings: () => makeSettings(),
+      phoneLineControl: control,
+      deliverOwnerChat: async () => makeChatDelivery({ sessionId: "owner" }),
+      preCallResearch: () => ({
+        obsidianStore: store,
+        sources: createDaemonPreCallSources({
+          placeSearch: async () => {
+            external++;
+            return [];
+          },
+        }),
+      }),
+    });
+  const input = { goal: "Order the usual", venueName: "Kebab Ejemplo" };
+  const result = await executeDialing(make(), "owner", input);
+  expect(result.brief.theUsual).toBe("Chicken durum without onion");
+  expect(result.brief.sourcesConsulted).toEqual(["obsidian"]);
+  expect(external).toBe(0);
+  const query = await executeDialing(make(), "owner", {
+    ...input,
+    goal: "Ask about opening hours",
+  });
+  expect(query.brief.renderedPrompt).not.toContain("Chicken durum");
+  const wrong = await make().executeOutboundErrand("owner", {
+    ...input,
+    phoneNumber: LONDON_HOTEL_NUMBER,
+    contextNotes: "Ask for ETA",
+  });
+  expect(wrong.status).not.toBe("dialing");
+  expect(control.placeCalls).toEqual([KEBAB_NUMBER, KEBAB_NUMBER]);
+});
+test("stale business numbers and unverified orders never cause a production autodial", async () => {
+  const { now, store } = await businessFixture();
+  await store.upsertBusinessNote({
+    writeAuthority: OBSIDIAN_WRITE_AUTHORITY,
+    businessName: "Kebab Ejemplo",
+    verifiedDetails: {
+      phoneNumber: { value: KEBAB_NUMBER, observedAt: "2020-12-15", verifiedBy: "owner_note" },
+    },
+  });
+  const control = new FakePhoneLineControl();
+  const orch = createOrchestrator({
+    now,
+    getPhoneLineSettings: () => makeSettings(),
+    phoneLineControl: control,
+    deliverOwnerChat: async () => makeChatDelivery({ sessionId: "owner" }),
+    preCallResearch: () => ({
+      obsidianStore: store,
+      sources: {
+        email: async () => [
+          {
+            snippet: "Kebab Ejemplo receipt",
+            orderDetails: "unverified order",
+            venueName: "Kebab Ejemplo",
+          },
+        ],
+      },
+    }),
+  });
+  const input = { venueName: "Kebab Ejemplo", goal: "Order the usual" };
+  expect((await orch.executeOutboundErrand("owner", input)).status).toBe(
+    "needs_owner_confirmation",
+  );
+  expect(
+    (await orch.executeOutboundErrand("owner", { ...input, phoneNumber: KEBAB_NUMBER })).status,
+  ).not.toBe("dialing");
+  expect(control.placeCalls).toEqual([]);
+});
 
 function createTempVault(initialNow: string): string {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "overseer-outbound-errand-")));

@@ -45,7 +45,11 @@ import {
   createRuntimePhoneLineLiveEndpoint,
   type ActivePhoneCallRuntimeRecord,
 } from "./phone-line-live-routes.ts";
-import { OutboundErrandOrchestrator, type OutboundResearchSources } from "./outbound-errand.ts";
+import {
+  OutboundErrandOrchestrator,
+  type OutboundErrandOrchestratorOptions,
+  type OutboundResearchSources,
+} from "./outbound-errand.ts";
 import type { HindsightBackgroundItem, HindsightIntegration } from "./hindsight-capture.ts";
 import {
   buildDeterministicCallEpisode,
@@ -578,6 +582,7 @@ export type OperatorRuntimeOptions = Omit<
   outboundErrands?: OutboundErrandOrchestrator;
   /** Pre-call multi-source research providers for autonomous outbound errands. */
   outboundResearchSources?: OutboundResearchSources;
+  preCallResearch?: OutboundErrandOrchestratorOptions["preCallResearch"];
   /** Optional wait (ms) for an owner chat reply on high-urgency escalations before callback fallback. */
   urgentEscalationChatWaitMs?: number;
   /** Returns true when a session generation is excluded from Hindsight capture (e.g. after 1Password read). */
@@ -5414,7 +5419,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   let outboundErrands: OutboundErrandOrchestrator | undefined;
   const ownsOutboundErrands = !options.outboundErrands;
   const outboundErrandToolEnabled = Boolean(
-    options.outboundErrands || options.phoneLineControl || options.outboundResearchSources,
+    options.outboundErrands ||
+    options.phoneLineControl ||
+    options.outboundResearchSources ||
+    options.preCallResearch,
   );
   const isVoiceCallActive = (sessionId: string): boolean => {
     if (isPhoneCallSessionId(sessionId)) return false;
@@ -7940,6 +7948,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       getPhoneLineSettings: () => ledger.phoneLineSettings(),
       phoneLineControl: options.phoneLineControl ?? service.phoneLineControl,
       researchSources: options.outboundResearchSources,
+      preCallResearch: options.preCallResearch,
       deliverOwnerChat: (input) => service.deliverOwnerChatMessage(input),
       nowFollowup: () => options.nowFollowup?.(),
       injectLiveCallContext: ({ phoneSessionId, brief, trust }) => {
