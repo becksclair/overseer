@@ -2598,6 +2598,9 @@ ipcMain.handle("openai-end-call", (_event, identity) => {
     body: JSON.stringify({
       sessionId: identity.sessionId,
       connectionEpoch: identity.connectionEpoch,
+      ...(identity.providerSessionId !== undefined
+        ? { providerSessionId: identity.providerSessionId }
+        : {}),
       ...(identity.reason === "media-recovery" ? { reason: identity.reason } : {}),
     }),
   });
@@ -2808,7 +2811,7 @@ ipcMain.handle("openai-activate-connection", async (event, request) => {
     }),
     signal: AbortSignal.timeout(15_000),
   });
-  if (!result.available) return { available: false, reason: result.reason };
+  if (!result.available) return { available: false, reason: result.reason, status: result.status };
   const payload = result.body as Record<string, unknown> | undefined;
   if (!payload || typeof payload.ok !== "boolean") {
     return { available: false, reason: "invalid activate connection response" };

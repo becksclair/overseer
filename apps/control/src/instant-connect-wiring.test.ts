@@ -1923,6 +1923,40 @@ describe("Control daemon Instant Connect wiring", () => {
     });
     await Bun.sleep(40);
     expect(backgroundAdds.some((b) => b.brief.includes("TRUNCATED_MEMORY_CANARY"))).toBe(true);
+
+    const headers = {
+      Authorization: "Bearer admin",
+      "Content-Type": "application/json",
+      "x-client-id": "desktop-main",
+    };
+    const post = (path: string, body: object, method = "POST") =>
+      fetch(`http://127.0.0.1:${runtime.port}/v1/openai/${path}`, {
+        method,
+        headers,
+        body: JSON.stringify({ sessionId: "desktop-canary-wire", ...body }),
+      });
+    const end = (providerSessionId: string) =>
+      post("calls", { providerSessionId, connectionEpoch: desktopA.epoch }, "DELETE");
+    expect((await end("sess_different")).ok).toBe(false);
+    expect(socketA.closed).toBe(false);
+    expect((await end("sess_canary_wire_a")).ok).toBe(true);
+    const repeat = await post("connections", {
+      sdp: "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n",
+      dcid: 4,
+      surface: "desktop",
+    });
+    expect(repeat.status).toBe(201);
+    sessionInstructionsByProviderId.set(
+      "sess_repeat",
+      String(fakeClient.created.at(-1)?.session?.instructions),
+    );
+    const second = await post("connections/activate", {
+      connectionEpoch: desktopA.epoch,
+      ticketId: ((await repeat.json()) as { ticketId: string }).ticketId,
+      providerSessionId: "sess_repeat",
+      surface: "desktop",
+    });
+    expect(await second.json()).toMatchObject({ ok: true });
   });
 
   test("Finding 3 security end-to-end: valid ticket owner passing an unrelated providerSessionId gets fail-closed mismatch with ZERO appends, ZERO delegations, and ZERO session.close (including on config_mismatch)", async () => {

@@ -72,6 +72,48 @@ test("steady room noise does not delay later turns or cut the quiet lead-in to t
   expect(consonants).toEqual(Array.from({ length: 30 }, (_, i) => 390 + i));
 });
 
+for (const [hz, level] of [
+  [60, 0.004],
+  [100, 0.004],
+  [120, 0.004],
+  [500, 0.01],
+  [60, 0.01],
+] as const) {
+  test(`catches up after the opening over ${hz} Hz hum at ${level} with harmonics`, async () => {
+    const mic = await capture();
+    const heard: number[] = [];
+    for (let i = 0; i <= 3750; i++) {
+      if (i === 375) mic.send("open");
+      const room = Float32Array.from({ length: 128 }, (_, j) => {
+        const t = (2 * Math.PI * (128 * i + j)) / 48000;
+        return level * (Math.sin(hz * t) + 0.17 * Math.sin(2 * hz * t) + 0.2 * Math.cos(50 * t));
+      });
+      if (mic.tick(i === 188 || i === 1500 || i === 3750 ? 0.5 : room) === 0.5) heard.push(i);
+    }
+    expect(heard).toHaveLength(3);
+    expect(heard.slice(1)).toEqual([1500, 3750]);
+  });
+}
+
+for (const level of [0.0008, 0.004]) {
+  test(`standalone soft speech and sustained vowels at ${level} survive without a loud marker`, async () => {
+    const mic = await capture();
+    const expected: number[] = [];
+    for (let i = 0; i < 375; i++) {
+      const frame = Float32Array.from({ length: 128 }, (_, j) => {
+        const t = (2 * Math.PI * (128 * i + j)) / 48000;
+        return (
+          level * (1 + 0.25 * Math.sin(3 * t)) * (Math.sin(135 * t) + 0.35 * Math.cos(270 * t))
+        );
+      });
+      if (i < 125) expected.push(frame[0]!);
+      expect(mic.tick(i < 125 ? frame : 0)).toBe(0);
+    }
+    mic.send("open");
+    expect(Array.from({ length: 125 }, () => mic.tick(0))).toEqual(expected);
+  });
+}
+
 test("a quiet start needs no replay; cancellation discards buffered speech even on late success", async () => {
   const quiet = await capture();
   for (let i = 0; i < 500; i++) quiet.tick(0);

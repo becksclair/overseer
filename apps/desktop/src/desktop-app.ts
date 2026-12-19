@@ -133,6 +133,7 @@ import {
 } from "@overseer/provider-openai";
 import {
   activateDesktopWarmPeer,
+  untilCallEnds,
   DesktopInstantConnectPrewarmer,
   hasInboundAudioStarted,
 } from "./instant-connect-prewarm.ts";
@@ -2180,6 +2181,7 @@ type ActiveDesktopCallLatency = {
 
 let activeCallLatency: ActiveDesktopCallLatency | undefined;
 let callLifetime = new AbortController();
+let hasOpenAiLeg = false;
 
 function clearDesktopCallLatencyTimers(tracker: ActiveDesktopCallLatency | undefined) {
   if (!tracker) return;
@@ -4311,6 +4313,13 @@ async function startMedia(
   activeCallLatency = undefined;
   const signal = callLifetime.signal;
   signal.throwIfAborted();
+  // An unresolved system prompt can outlast the greeting. Only overlap answer
+  // application with capture when the browser already reports permission.
+  const permission = await untilCallEnds(
+    navigator.permissions.query({ name: "microphone" as PermissionName }).catch(() => undefined),
+    signal,
+  );
+  if (permission?.state !== "granted") await untilCallEnds(capture, signal);
   const warmCheck = desktopPrewarmer.takeReady(currentSessionId, dcid);
   let fallbackReason: string | undefined = warmCheck.ready
     ? undefined
@@ -4331,6 +4340,7 @@ async function startMedia(
     signal.addEventListener("abort", cancelPeer, { once: true });
     const activation = await activateDesktopWarmPeer({
       warm,
+      signal,
       micTracks: capture.then(({ stream }) => stream.getAudioTracks()),
       isStillActive: () =>
         running &&
@@ -4338,10 +4348,12 @@ async function startMedia(
         identity?.sessionId === currentSessionId &&
         identity.connectionEpoch === activationIdentity.connectionEpoch,
       activateConnection: (request) => window.overseer.activateConnection(request),
-      endCall: () => window.overseer.endCall(activationIdentity),
-      recoverCall: async () => {
+      endCall: (providerSessionId) =>
+        window.overseer.endCall({ ...activationIdentity, providerSessionId }),
+      recoverCall: async (providerSessionId) => {
         const result = await window.overseer.endCall({
           ...activationIdentity,
+          providerSessionId,
           reason: "media-recovery",
         });
         if (!result.available) throw new Error(result.reason);
@@ -4350,6 +4362,7 @@ async function startMedia(
     if (activation.outcome === "cancelled")
       throw new Error("Voice session changed during activation");
     if (activation.outcome === "activated") {
+      hasOpenAiLeg = true;
       (await capture).open(currentSessionId);
       const warmTracker: ActiveDesktopCallLatency = {
         voiceSessionId: currentSessionId,
@@ -4408,7 +4421,7 @@ async function startMedia(
     if (!running) return;
   }
 
-  const outgoing = await capture;
+  const outgoing = await untilCallEnds(capture, signal);
   signal.throwIfAborted();
   const directTracker: ActiveDesktopCallLatency = {
     voiceSessionId: currentSessionId,
@@ -4441,6 +4454,7 @@ async function startMedia(
   await currentPeer.setLocalDescription(await currentPeer.createOffer());
   signal.throwIfAborted();
   directTracker.marks.offerReadyAtMs = performance.now();
+  hasOpenAiLeg = true;
   const call = await window.overseer.createCall(currentPeer.localDescription?.sdp ?? "", dcid, {
     supportsAnalysisSwap: true,
   });
@@ -4515,7 +4529,8 @@ async function stopSession() {
   await discardComposerAttachments();
   if (voiceProvider === "gemini") {
     await window.overseer.gemini.close();
-  } else if (identity) {
+  } else if (identity && hasOpenAiLeg) {
+    hasOpenAiLeg = false;
     const result = await window.overseer.endCall(identity);
     if (!result.available) endCallError = new Error(result.reason);
   }

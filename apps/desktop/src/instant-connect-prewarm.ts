@@ -62,7 +62,7 @@ export type DesktopWarmActivateResponse =
       fallbackReason: string;
       ticketId?: string;
     }
-  | { available: false; reason: string };
+  | { available: false; reason: string; status?: number };
 
 export type DesktopWarmActivationResult =
   | {
@@ -321,6 +321,16 @@ function closeWarmPeerQuietly(warm: Pick<DesktopWarmPeer, "peer" | "events">): v
   }
 }
 
+export function untilCallEnds<T>(pending: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return pending;
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
+    pending.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+  });
+}
+
 /**
  * Activates a pre-warmed Desktop RTCPeerConnection in isolation BEFORE committing it to
  * live UI state, remote audio playback, or disconnect handlers:
@@ -329,16 +339,17 @@ function closeWarmPeerQuietly(warm: Pick<DesktopWarmPeer, "peer" | "events">): v
  * - Guards cancellation immediately after `activateConnection` and calls `endCall` if already live.
  */
 export async function activateDesktopWarmPeer(input: {
+  signal?: AbortSignal;
   warm: DesktopWarmPeer;
   micTracks: readonly MediaStreamTrack[] | Promise<readonly MediaStreamTrack[]>;
-  recoverCall: () => Promise<void>;
+  recoverCall: (providerSessionId: string) => Promise<void>;
   isStillActive: () => boolean;
   activateConnection: (request: {
     ticketId: string;
     providerSessionId: string;
     supportsAnalysisSwap: boolean;
   }) => Promise<DesktopWarmActivateResponse>;
-  endCall: () => Promise<unknown>;
+  endCall: (providerSessionId: string) => Promise<unknown>;
   nowMs?: () => number;
   timeoutMs?: number;
 }): Promise<DesktopWarmActivationResult> {
@@ -382,7 +393,15 @@ export async function activateDesktopWarmPeer(input: {
   };
 
   let fallbackReason = "instant_connect_failed";
-  let activationPending = false;
+  let activationPending: string | undefined;
+  let definitiveRejection = false;
+  const assertConnected = () => {
+    if (
+      warm.events.channel.readyState !== "open" ||
+      ["closed", "failed", "disconnected"].includes(warm.peer.connectionState)
+    )
+      throw new Error("instant_connect_channel_closed");
+  };
   let stopWaiting: (() => void) | undefined;
   try {
     const startedProviderSessionId = new Promise<string>((resolve, reject) => {
@@ -424,43 +443,58 @@ export async function activateDesktopWarmPeer(input: {
     });
 
     // Start transport with an empty sender while the OS opens the microphone.
-    const [providerSessionId, answerAppliedAtMs, micTracks] = await Promise.all([
-      startedProviderSessionId,
-      warm.peer.setRemoteDescription({ type: "answer", sdp: warm.answerSdp }).then(nowMs),
-      input.micTracks,
-    ]);
+    const [providerSessionId, answerAppliedAtMs, micTracks] = await untilCallEnds(
+      Promise.all([
+        startedProviderSessionId,
+        warm.peer.setRemoteDescription({ type: "answer", sdp: warm.answerSdp }).then(nowMs),
+        input.micTracks,
+      ]),
+      input.signal,
+    );
 
     if (!input.isStillActive()) {
       closeWarmPeerQuietly(warm);
       return { outcome: "cancelled", endedRemoteCall: false };
     }
 
-    activationPending = true;
-    const activated = await input.activateConnection({
-      ticketId: warm.ticketId,
-      providerSessionId,
-      supportsAnalysisSwap: true,
-    });
+    assertConnected();
+    activationPending = providerSessionId;
+    const activated = await untilCallEnds(
+      input.activateConnection({
+        ticketId: warm.ticketId,
+        providerSessionId,
+        supportsAnalysisSwap: true,
+      }),
+      input.signal,
+    );
 
-    activationPending = !activated.available || activated.ok;
+    if (
+      !activated.available &&
+      activated.status !== undefined &&
+      activated.status >= 400 &&
+      activated.status < 500 &&
+      activated.status !== 408
+    ) {
+      activationPending = undefined;
+      definitiveRejection = true;
+      throw new Error(activated.reason);
+    }
+    if (activated.available && !activated.ok) activationPending = undefined;
     if (input.isStillActive() && activated.available && activated.ok) {
       if (activated.providerSessionId !== providerSessionId)
         throw new Error("instant_connect_session_mismatch");
-      if (
-        warm.events.channel.readyState === "closed" ||
-        warm.events.channel.readyState === "closing"
-      )
-        throw new Error("instant_connect_channel_closed");
+      assertConnected();
       const primaryMic = micTracks.find((track) => track.readyState === "live");
       if (!primaryMic) throw new Error("instant_connect_microphone_ended");
-      await warm.audioTransceiver.sender.replaceTrack(primaryMic);
+      await untilCallEnds(warm.audioTransceiver.sender.replaceTrack(primaryMic), input.signal);
+      assertConnected();
     }
 
     if (!input.isStillActive()) {
       closeWarmPeerQuietly(warm);
-      const endedRemoteCall = activationPending;
-      if (endedRemoteCall) {
-        await input.endCall().catch(() => {});
+      const endedRemoteCall = activationPending !== undefined;
+      if (activationPending) {
+        await input.endCall(activationPending).catch(() => {});
       }
       return { outcome: "cancelled", endedRemoteCall };
     }
@@ -486,16 +520,18 @@ export async function activateDesktopWarmPeer(input: {
   }
 
   closeWarmPeerQuietly(warm);
+  if (definitiveRejection) throw new Error(fallbackReason);
   if (activationPending) {
-    if (!input.isStillActive()) {
-      await input.endCall().catch(() => {});
+    if (input.signal?.aborted || !input.isStillActive()) {
+      await input.endCall(activationPending).catch(() => {});
       return { outcome: "cancelled", endedRemoteCall: true };
     }
     // A lost POST response or a failed sender promotion can leave a bound call.
     // Never create a direct leg before the daemon confirms cleanup.
-    await input.recoverCall();
+    await input.recoverCall(activationPending);
   }
-  if (!input.isStillActive()) return { outcome: "cancelled", endedRemoteCall: false };
+  if (input.signal?.aborted || !input.isStillActive())
+    return { outcome: "cancelled", endedRemoteCall: false };
   return { outcome: "fallback", fallbackReason };
 }
 

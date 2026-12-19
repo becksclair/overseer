@@ -99,7 +99,7 @@ interface Window {
           fallbackReason: string;
           ticketId?: string;
         }
-      | { available: false; reason: string }
+      | { available: false; reason: string; status?: number }
     >;
     reportCallLatency(
       sample: import("@overseer/protocol").CallConnectLatencySample,
@@ -107,6 +107,7 @@ interface Window {
     endCall(identity: {
       sessionId: string;
       connectionEpoch: number;
+      providerSessionId?: string;
       reason?: "media-recovery";
     }): Promise<SettingsResponse>;
     setAnalysisMode(request: {

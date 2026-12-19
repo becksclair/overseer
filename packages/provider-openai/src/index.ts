@@ -796,7 +796,13 @@ type VisualArm = {
   snapshotId?: string;
   connectionEpoch?: number;
 };
-type CausalReply = { sink?: CausalSink; pending?: string; status?: "interrupted" | "superseded" };
+let nextCausalReplyId = 0;
+type CausalReply = {
+  id: number;
+  sink?: CausalSink;
+  pending?: string;
+  status?: "interrupted" | "superseded";
+};
 type OpenTurn = {
   reply?: CausalReply;
   text: string;
@@ -988,7 +994,12 @@ type ActiveCall = {
   background: Array<
     | string
     | (() => string)
-    | { content: string; redactDiagnostic?: boolean; preserveCapture?: boolean }
+    | {
+        content: string;
+        redactDiagnostic?: boolean;
+        preserveCapture?: boolean;
+        onSent?: () => void;
+      }
   >;
   /** Watches context use, to notice when Live compacts the conversation. */
   meter: LiveContextMeter;
@@ -2417,12 +2428,23 @@ export class OpenAiLiveGateway {
           throw new Error("Instant Connect failed to deliver essential tasks or recent dialogue");
         }
       }
-      if (call.closed || !call.connected || this.calls.get(input.voiceSessionId) !== call) {
-        throw new Error("Live call closed during context delivery");
-      }
+      const ensureLive = () => {
+        if (
+          !call ||
+          call.closed ||
+          call.providerEnded ||
+          !call.connected ||
+          !call.socket ||
+          (call.socket.readyState !== undefined && call.socket.readyState !== 1) ||
+          this.calls.get(input.voiceSessionId) !== call
+        )
+          throw new Error("Live call closed during context delivery");
+      };
+      ensureLive();
       if (briefingDeltaTruncated) delete call.ownerBriefingCovers;
       else if (briefing?.coveredAreas) call.ownerBriefingCovers = briefing.coveredAreas;
       releaseBufferedMessages?.();
+      ensureLive();
 
       return {
         providerSessionId,
@@ -3606,7 +3628,8 @@ export class OpenAiLiveGateway {
         call.sessionChannel !== "phone_call" &&
         (this.observer || this.opts.onCausalTurn)
       ) {
-        turn.reply = role === "user" ? {} : (call.open.user?.reply ?? call.reply);
+        turn.reply =
+          role === "user" ? { id: ++nextCausalReplyId } : (call.open.user?.reply ?? call.reply);
       }
       if (call.analysis) turn.analysis = true;
       call.open[role] = turn;
@@ -3617,6 +3640,7 @@ export class OpenAiLiveGateway {
       this.diagnose(call, "turn.start", {
         role,
         startMs: turn.startMs,
+        ...(turn.reply && { replyId: turn.reply.id }),
         ...(call.analysis && { analysis: true }),
         ...(other &&
           !other.analysis &&
@@ -3947,6 +3971,7 @@ export class OpenAiLiveGateway {
           sessionId: call.voiceSessionId,
           startedAtMs: turn.startedAt,
           heardTranscript: text,
+          replyId: reply.id,
         });
         if (sink) {
           reply.sink = sink;
@@ -6176,6 +6201,8 @@ export class OpenAiLiveGateway {
    * something else. It is silent and is used only if the conversation goes there.
    */
   addBackground(input: {
+    /** Fired after the final queued part actually reaches the socket. */
+    onSent?: () => void;
     voiceSessionId: string;
     providerSessionId: string;
     brief: string;
@@ -6198,12 +6225,13 @@ export class OpenAiLiveGateway {
     const header = preserveCapture ? prompts.addMemoryHeader : prompts.addBackgroundHeader;
     const end = preserveCapture ? prompts.addMemoryFooter : prompts.addBackgroundFooter;
     const room = MAX_APPEND_CHARS - byteLength(header + end);
-    for (const part of splitText(brief.replace(/>{3,}/gu, ">"), room)) {
-      call.background.push(
-        preserveCapture
-          ? { content: header + part + end, preserveCapture: true }
-          : header + part + end,
-      );
+    const parts = splitText(brief.replace(/>{3,}/gu, ">"), room);
+    for (const [index, part] of parts.entries()) {
+      call.background.push({
+        content: header + part + end,
+        preserveCapture,
+        ...(index === parts.length - 1 && input.onSent && { onSent: input.onSent }),
+      });
     }
     this.flushBackground(call);
   }
@@ -6271,6 +6299,7 @@ export class OpenAiLiveGateway {
       )
         return;
       call.background.shift();
+      if (typeof next === "object") next.onSent?.();
     }
   }
 
@@ -7456,7 +7485,11 @@ export class OpenAiLiveGateway {
         sent,
         error,
       });
-    if (!call.connected || !call.socket) {
+    if (
+      !call.connected ||
+      !call.socket ||
+      (call.socket.readyState !== undefined && call.socket.readyState !== 1)
+    ) {
       told(false);
       return false;
     }
@@ -7959,7 +7992,14 @@ export class OpenAiLiveGateway {
   }
 
   private sendRawSidebandEvent(call: ActiveCall, event: Record<string, unknown>): boolean {
-    if (call.closed || call.providerEnded || !call.connected || !call.socket) return false;
+    if (
+      call.closed ||
+      call.providerEnded ||
+      !call.connected ||
+      !call.socket ||
+      (call.socket.readyState !== undefined && call.socket.readyState !== 1)
+    )
+      return false;
     try {
       call.socket.send(JSON.stringify(event));
       return true;

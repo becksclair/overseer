@@ -24,6 +24,7 @@ export type CausalObserver = (start: {
   sessionId: string;
   startedAtMs: number;
   heardTranscript: string;
+  replyId?: number;
 }) => CausalSink | undefined;
 
 /** A passive observer must never veto, delay or retry a voice operation. */

@@ -377,6 +377,7 @@ export type OpenAiCallRequest = {
   swapGeneration?: number;
 };
 export type OpenAiCallEndRequest = {
+  providerSessionId?: string;
   voiceCallId?: string;
   sessionId: string;
   connectionEpoch: number;
@@ -4539,6 +4540,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
             typeof body.connectionEpoch !== "number" ||
             !Number.isInteger(body.connectionEpoch) ||
             body.connectionEpoch < 1 ||
+            (body.providerSessionId !== undefined &&
+              (typeof body.providerSessionId !== "string" ||
+                !/^[A-Za-z0-9_-]{1,256}$/.test(body.providerSessionId))) ||
             (body.reason !== undefined && body.reason !== "media-recovery")
           )
             throw new Error("Invalid OpenAI call teardown request");
@@ -4546,6 +4550,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
             ledger.assertSessionAuthorized(body.sessionId, authenticated.deviceId);
           const voiceCallId = androidVoiceCallId(body.voiceCallId, authenticated);
           const result = await options.endOpenAiCall({
+            ...(typeof body.providerSessionId === "string"
+              ? { providerSessionId: body.providerSessionId }
+              : {}),
             ...(voiceCallId ? { voiceCallId } : {}),
             sessionId: body.sessionId,
             connectionEpoch: body.connectionEpoch,

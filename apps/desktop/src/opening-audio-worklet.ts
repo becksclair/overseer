@@ -14,9 +14,14 @@ class OpeningAudio extends AudioWorkletProcessor {
   #read = 0;
   #firstSignal = -1;
   #lastSignal = -1;
-  #floorLow = Infinity;
-  #floorHigh = 0;
-  #stableFrames = 0;
+  // 100 ms holds whole cycles of both 50 and 60 Hz mains and their harmonics.
+  // Learn only from the opening room tone. Never adapt the floor upwards during speech.
+  #room = new Float32Array(Math.round(sampleRate / 10));
+  #samples = 0;
+  #roomEnergy = 0;
+  #residualEnergy = 0;
+  #nonMainsEnergy = 0;
+  #roomVerified = false;
 
   constructor() {
     super();
@@ -24,6 +29,7 @@ class OpeningAudio extends AudioWorkletProcessor {
       if (data === "open") this.#open = true;
       if (data === "close") {
         this.#closed = true;
+        this.#room.fill(0);
         this.#frames = [];
       }
     });
@@ -48,28 +54,47 @@ class OpeningAudio extends AudioWorkletProcessor {
       return false;
     }
     const frame = input?.slice() ?? new Float32Array(output.length);
-    let energy = 0;
-    for (const sample of frame) energy += sample * sample;
     const margin = Math.ceil((0.12 * sampleRate) / output.length);
-    // A fan can be louder than digital silence for the whole call. Recognize a stable
-    // low-level floor only after a full lead-in within 4 dB. A changing or voiced
-    // signal must never raise the floor just because the caller keeps talking.
-    const rms = Math.sqrt(energy / frame.length);
-    if (rms > 0.006 || rms > this.#floorLow * 1.58 || rms * 1.58 < this.#floorHigh) {
-      this.#floorLow = Infinity;
-      this.#floorHigh = 0;
-      this.#stableFrames = 0;
-    }
-    this.#floorLow = Math.min(this.#floorLow, rms);
-    this.#floorHigh = Math.max(this.#floorHigh, rms);
-    this.#stableFrames++;
-    if (this.#stableFrames >= margin) {
-      // If the recording began with just the room, don't replay it on activation.
-      if (!this.#open && this.#firstSignal > this.#frames.length - this.#stableFrames) {
-        this.#firstSignal = -1;
-        this.#lastSignal = -1;
+    let energy = 0;
+    let residual = 0;
+    const period = this.#room.length;
+    for (const sample of frame) {
+      const pos = this.#samples++ % period;
+      energy += sample * sample;
+      if (this.#samples <= period) {
+        this.#room[pos] = sample;
+        this.#roomEnergy += sample * sample;
+        // Reject periodic voiced audio that merely happens to repeat every 100 ms.
+        // Cascaded cycle differences cancel 50/60 Hz and their harmonics, even mixed.
+        const a = Math.round(sampleRate / 50);
+        const b = Math.round(sampleRate / 60);
+        if (pos >= a + b) {
+          const d = sample - this.#room[pos - a]! - this.#room[pos - b]! + this.#room[pos - a - b]!;
+          this.#nonMainsEnergy += d * d;
+        }
+      } else {
+        const difference = sample - this.#room[pos]!;
+        residual += difference * difference;
+        if (this.#samples <= 2 * period) this.#residualEnergy += difference * difference;
+        if (
+          this.#samples === 2 * period &&
+          !this.#open &&
+          this.#roomEnergy > 0 &&
+          this.#nonMainsEnergy < this.#roomEnergy * 0.001 &&
+          this.#roomEnergy < period * 0.02 ** 2 &&
+          this.#residualEnergy < this.#roomEnergy * 0.001
+        ) {
+          this.#roomVerified = true;
+          this.#firstSignal = -1;
+          this.#lastSignal = -1;
+        }
       }
-    } else if (rms >= 0.002) {
+    }
+    // Anything other than silence or the independently verified repeating floor
+    // is retained, including a quiet utterance with no louder syllable after it.
+    const roomOnly =
+      this.#roomVerified && residual * period <= this.#roomEnergy * frame.length * 0.002;
+    if (energy > 0 && !roomOnly) {
       this.#lastSignal = this.#frames.length;
       if (this.#firstSignal < 0) this.#firstSignal = this.#lastSignal;
     }
@@ -78,13 +103,16 @@ class OpeningAudio extends AudioWorkletProcessor {
 
     // Keep a lead-in for soft consonants. Play at original speed until the first quiet
     // gap long enough to catch up without cutting across another word.
-    if (this.#read === 0) this.#read = Math.max(0, this.#firstSignal - margin);
+    // The first deviation from a known floor includes soft consonants themselves.
+    const lead = this.#roomVerified ? Math.ceil((0.04 * sampleRate) / output.length) : margin;
+    if (this.#read === 0) this.#read = Math.max(0, this.#firstSignal - lead);
     if (
       this.#firstSignal < 0 ||
       this.#read > this.#lastSignal + margin ||
       this.#read === this.#frames.length - 1
     ) {
       this.#live = true;
+      this.#room.fill(0);
       this.#frames = [];
       output.set(frame);
       return true;

@@ -57,6 +57,60 @@ const basePersona = {
 };
 
 describe("OpenAiLiveGateway.attachInstantConnectCall", () => {
+  for (const phase of ["persona", "thinking", "buffered close"]) {
+    test(`rejects silent socket loss during ${phase}`, async () => {
+      const token = "ovw_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+      const socket = Object.assign(new FakeSidebandSocket(), { readyState: 1 });
+      const gateway = new OpenAiLiveGateway({
+        apiKey: "fixture",
+        onFunctionCall() {},
+        onError() {},
+        socketFactory: async () => {
+          setTimeout(() => {
+            socket.emit("message", {
+              data: JSON.stringify({
+                type: "session.started",
+                session: {
+                  id: "sess_probe",
+                  instructions: formatInstantConnectBindingMarker(token),
+                },
+              }),
+            });
+            if (phase === "buffered close")
+              socket.emit("message", {
+                data: JSON.stringify({ type: "session.closed", session_id: "sess_probe" }),
+              });
+            if (phase === "persona") socket.readyState = 2;
+          }, 0);
+          return socket;
+        },
+      });
+      const sent = socket.send.bind(socket);
+      socket.send = (data) => {
+        if (socket.readyState !== 1) return;
+        sent(data);
+        if (phase === "thinking" && JSON.parse(data).type === "session.instructions.append")
+          socket.readyState = 2;
+      };
+      try {
+        await expect(
+          gateway.attachInstantConnectCall({
+            voiceSessionId: "voice_probe",
+            providerSessionId: "sess_probe",
+            expectedBindingToken: token,
+            persona: basePersona,
+            deferredPersonaInstructions: "Persona",
+            currentBriefing: { sections: { "Recent dialogue": "essential" } },
+            warmedBriefing: "",
+          }),
+        ).rejects.toThrow();
+        if (phase !== "buffered close")
+          expect(socket.sent.some((e) => e.type === "session.thinking.append")).toBe(false);
+      } finally {
+        gateway.closeAll();
+      }
+    });
+  }
   test("attaches sideband via buildInstantConnectSidebandUrl, emits briefing delta, and runs full event lifecycle", async () => {
     const attachedUrls: string[] = [];
     const attachedHeaders: Array<Record<string, string> | undefined> = [];

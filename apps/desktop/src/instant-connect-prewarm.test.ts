@@ -55,11 +55,12 @@ function makeInteractiveWarm() {
   let channelClosed = false;
   let replacedTrack: MediaStreamTrack | null = null;
   const fakeChannel = Object.assign(channelTarget, {
-    readyState: "connecting",
+    readyState: "open",
     send() {},
     close() {
       if (channelClosed) return;
       channelClosed = true;
+      fakeChannel.readyState = "closed";
       channelTarget.dispatchEvent(new Event("close"));
     },
   });
@@ -513,6 +514,63 @@ describe("DesktopInstantConnectPrewarmer", () => {
       if (scenario === "cleanup failure") await expect(result).rejects.toThrow("unconfirmed");
       else expect((await result).outcome).toBe(active ? "fallback" : "cancelled");
       expect(recovered).toBe(1);
+    });
+  }
+
+  for (const scenario of ["permission", "promotion", "conflict", "abort POST"]) {
+    test(`warm activation: ${scenario} cannot commit or close a different provider leg`, async () => {
+      const f = makeInteractiveWarm();
+      const abort = new AbortController();
+      const pending = Promise.withResolvers<MediaStreamTrack[]>();
+      const cleaned: string[] = [];
+      f.warm.audioTransceiver.sender.replaceTrack = async () => f.warm.events.channel.close();
+      const result = activateDesktopWarmPeer({
+        warm: f.warm,
+        signal: abort.signal,
+        micTracks:
+          scenario === "permission"
+            ? pending.promise
+            : [{ readyState: "live" } as MediaStreamTrack],
+        isStillActive: () => !abort.signal.aborted,
+        activateConnection: async () => {
+          if (scenario === "conflict")
+            return { available: false, reason: "already active", status: 409 };
+          if (scenario === "abort POST") {
+            abort.abort();
+            return new Promise<never>(() => {});
+          }
+          return {
+            available: true,
+            ok: true,
+            providerSessionId: "sess_bound",
+            connectMode: "instant_connect",
+            ticketAgeMs: 1,
+            refreshedCount: 0,
+          };
+        },
+        endCall: async (id) => {
+          cleaned.push("end:" + id);
+        },
+        recoverCall: async (id) => {
+          cleaned.push("recover:" + id);
+        },
+      });
+      f.channelTarget.dispatchEvent(
+        new MessageEvent("message", {
+          data: JSON.stringify({ type: "session.started", session: { id: "sess_bound" } }),
+        }),
+      );
+      if (scenario === "permission") abort.abort();
+      if (scenario === "conflict") await expect(result).rejects.toThrow("already active");
+      else expect((await result).outcome).toBe(scenario === "promotion" ? "fallback" : "cancelled");
+      expect(cleaned).toEqual(
+        scenario === "promotion"
+          ? ["recover:sess_bound"]
+          : scenario === "abort POST"
+            ? ["end:sess_bound"]
+            : [],
+      );
+      expect(f.isClosed()).toBe(true);
     });
   }
 
