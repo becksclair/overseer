@@ -736,8 +736,19 @@ export class CameraSessions {
     if (camera) this.#end(camera);
     this.#standbySessions.delete(sessionId);
     this.#pausedProviderSessions.delete(sessionId);
-    this.#videoTotals.delete(sessionId);
     this.#pendingVideoSeconds.delete(sessionId);
+    const activeProviderId = this.#resolveProviderSessionId(sessionId);
+    if (!activeProviderId) {
+      this.#videoTotals.delete(sessionId);
+    } else {
+      const byProvider = this.#videoTotals.get(sessionId);
+      if (byProvider) {
+        for (const providerId of byProvider.keys()) {
+          if (providerId !== activeProviderId) byProvider.delete(providerId);
+        }
+        if (byProvider.size === 0) this.#videoTotals.delete(sessionId);
+      }
+    }
   }
 
   /** A window disconnected. A camera from a newer connection stays on. */
@@ -746,12 +757,9 @@ export class CameraSessions {
     if (camera?.connectionEpoch === connectionEpoch) this.#end(camera);
   }
 
+  /** Closes all active cameras (e.g., global camera disable) while preserving per-leg video totals and call standby state. */
   closeAll(): void {
     for (const camera of this.#cameras.values()) this.#end(camera);
-    this.#standbySessions.clear();
-    this.#pausedProviderSessions.clear();
-    this.#videoTotals.clear();
-    this.#pendingVideoSeconds.clear();
     this.#options.lookRayPlaces?.clearAll();
     this.#options.spatialTrace?.clearAll();
   }

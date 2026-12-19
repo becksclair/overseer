@@ -600,4 +600,41 @@ describe("CameraSessions ($0-idle ring, spatial trace, on-demand lookback, ident
     if (reply.ok) expect(reply.text).toBe("Fast second reply");
     expect(calls).toBe(2);
   });
+
+  test("closeAll preserves cumulative per-leg videoActiveSeconds when camera is re-enabled on the same leg", async () => {
+    let clock = 1_000;
+    const reports: Array<{
+      sessionId: string;
+      providerSessionId: string;
+      videoActiveSeconds: number;
+    }> = [];
+    const sessions = new CameraSessions({
+      note: () => true,
+      now: () => clock,
+      providerSessionId: () => "ps-same-leg",
+      onVideoSeconds: (report) => reports.push(report),
+    });
+
+    await sessions.frame(upload(0, { cameraId: "cam-a" }));
+    clock = 13_000;
+    await sessions.frame(upload(12_000, { cameraId: "cam-a" }));
+    // Global camera disable mid-call (e.g. PUT /v1/settings/camera with cameraEnabled=false).
+    sessions.closeAll();
+    expect(reports.at(-1)).toEqual({
+      sessionId: "call-1",
+      providerSessionId: "ps-same-leg",
+      videoActiveSeconds: 12,
+    });
+
+    // Camera re-enabled during the same provider leg must continue accumulating past 12s.
+    clock = 20_000;
+    await sessions.frame(upload(0, { cameraId: "cam-b" }));
+    clock = 26_000;
+    sessions.stop("call-1", "cam-b");
+    expect(reports.at(-1)).toEqual({
+      sessionId: "call-1",
+      providerSessionId: "ps-same-leg",
+      videoActiveSeconds: 18,
+    });
+  });
 });
