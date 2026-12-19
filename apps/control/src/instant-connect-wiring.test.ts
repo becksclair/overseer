@@ -273,7 +273,6 @@ describe("Control daemon Instant Connect wiring", () => {
           });
           closed = 0;
         } else {
-          // Activation was admitted, but the renderer does not see the response until after resume.
           first.socket.close();
           const other = await connectSession(runtime.port!, {
             ...desktop,
@@ -293,7 +292,6 @@ describe("Control daemon Instant Connect wiring", () => {
           return;
         }
       }
-      // Lose the successful answer: teardown only has the pre-POST attempt, not the provider ID.
       const created = await post("calls", { sdp: offer.sdp, dcid: 4, desktopAttemptId });
       if (mode === "busy cancellation" || mode.startsWith("unconfirmed")) {
         expect(created.status).toBe(400);
@@ -2118,7 +2116,6 @@ describe("Control daemon Instant Connect wiring", () => {
       surface: "desktop",
     });
     expect(occupied.status).toBe(409);
-    // End during recovery must retire the retained logical call even without a replacement POST.
     expect((await end("sess_canary_wire_a")).ok).toBe(true);
     const repeat = await post("connections", {
       sdp: "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n",

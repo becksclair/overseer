@@ -21,7 +21,6 @@ async function sharedEnrollment(directory: string) {
         return null;
       const raw = JSON.parse(await file.readFile("utf8"));
       if (typeof raw?.pairedRevision !== "string" || !raw.pairedRevision) return null;
-      // The desktop replaces the file atomically on consent changes.
       const current = await lstat(path);
       if (current.ino !== info.ino || current.dev !== info.dev) return null;
       const profile = validateOwnerEmbedding(raw);
@@ -62,8 +61,6 @@ export async function pairedOwnerResponse(
     );
   if (!shared) return denied();
 
-  // Use only the same trusted model locations as desktop. No request or
-  // enrollment field is ever used to select a file path.
   for (const path of files.modelPaths) {
     const bytes = await readModel(path).catch(() => null);
     if (!bytes) continue;

@@ -2730,7 +2730,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       !options.isSessionExcludedFromHindsight?.(sessionId, generation.threadGeneration),
     );
   };
-  // Warm and direct sources share the same identity/configuration boundary.
   const forkConfigRevision = (
     sessionId: string,
     persona: ReturnType<Ledger["personaSnapshot"]>,
@@ -6827,7 +6826,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                           sidebandReady: ready.promise,
                         })
                       : undefined;
-                  // Attachment may fail before verification ever asks for the result.
                   void pendingBriefing?.catch(() => {});
                   const ownerInstructionsBase = `${persona.raw.live}\n\n${contracts.openAiLiveCallRules}${desktopRules ? `\n\n${contracts.openAiLiveDesktopRules}` : ""}\n\n${contracts.spokenFarewellRule}\n\n${localDeviceContext(service.conversationDeviceContext(sessionId, undefined, callDevice), surroundings, locale)}`;
                   // Priority order: Active tasks and newest Recent dialogue MUST precede long
@@ -7907,8 +7905,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               const cancelled = cancelledDesktopAttempts.get(sessionId) ?? new Set<string>();
               cancelled.add(desktopAttemptId);
               cancelledDesktopAttempts.set(sessionId, cancelled);
-              // A refused callback can leave the previous call as the only leg.
-              // The new attempt is fenced and has nothing of its own to close.
               if (
                 !creation &&
                 !providerSessionId &&
@@ -8523,8 +8519,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             originatingGeneration !== ledger.operatorGeneration(id)?.threadGeneration
           )
             return;
-          // Only the errand's owner receives a handle. Never bind it to a caller transcript,
-          // phone number or a caller-supplied confirmation reference.
           ledger.contextPointers.upsertPointer({
             parentSessionId: id,
             kind: "phone_call",

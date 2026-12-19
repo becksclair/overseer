@@ -4804,10 +4804,8 @@ async function startSession() {
       voiceProvider = provider.provider;
     }
     callLifetime.signal.throwIfAborted();
-    // Local, tap-only capture can overlap history replay; nothing leaves the worklet yet.
     const capture =
       voiceProvider === "openai" ? prepareOpenAiMicrophone(callLifetime.signal) : undefined;
-    // Control may fail before startMedia consumes the microphone result.
     void capture?.capture.catch(() => {});
     syncCamera();
     const connected = identity?.sessionId === sessionSelection.sessionId ? identity : undefined;

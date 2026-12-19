@@ -734,7 +734,6 @@ describe("OpenAiLiveGateway.attachInstantConnectCall", () => {
       gateway.closeAll();
     }
 
-    // The same send failure is fatal inside essential dialogue, optional inside enrichment.
     const classifications: string[][] = [];
     let partialSocket!: FakeSidebandSocket;
     const partialGateway = new OpenAiLiveGateway({

@@ -751,7 +751,6 @@ function extractUntrustedObject(result: unknown): Record<string, unknown> | unde
 }
 
 export class LiveContextBriefingBuilder {
-  // One slot per local note. Never cache a rendered session, dialogue, tasks or persona.
   #localNotes = new Map<
     "reference" | "now",
     CacheEntry<string[]> & { sessionId: string; revision: string }

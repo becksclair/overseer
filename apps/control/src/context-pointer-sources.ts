@@ -97,7 +97,6 @@ export function refreshScopedPointers(ledger: Ledger, sessionId: string, generat
       workerStates[row.state],
     );
   }
-  // Only an approved creation receipt links a scheduled run to its originating session.
   for (const row of db
     .query<
       { run_id: string; claimed_at: number; completed_at: number | null },

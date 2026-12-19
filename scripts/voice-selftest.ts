@@ -2275,7 +2275,6 @@ export async function placeCall(
     const daemonLog = Bun.file(daemonPath);
     await using daemonOutput = await open(daemonPath, "w", 0o600);
     children.push(
-      // The parent already loaded .env. Do not reintroduce discarded selftest flags.
       Bun.spawn(["bun", "--no-env-file", "run", "apps/control/src/main.ts"], {
         cwd: projectRoot,
         env: {

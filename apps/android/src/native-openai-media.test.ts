@@ -681,7 +681,6 @@ for (const outcome of [
         await authorized.promise;
         if (["exception", "cleanup-failed", "hangup-during-cleanup"].includes(outcome))
           throw new Error("x".repeat(500));
-        // Simulate untyped bridge JSON, not the declared result union.
         if (outcome === "empty") return {} as never;
         if (outcome === "string-ok") return { ok: "true", providerSessionId: "live" } as never;
         if (outcome === "missing-provider") return { ok: true } as never;
@@ -793,7 +792,6 @@ for (const outcome of [
           "wrong-provider",
         ].includes(outcome)
       ) {
-        // No direct signal yet: cancellation or a failed offer must still have a hangup fence.
         const claim = retained.mock.calls[0]?.[0];
         const failedOffer = {
           signalingStarted: false,
@@ -1110,7 +1108,6 @@ test("idle prewarm with videoEnabled binds callId via activatePrewarmed and rebi
   });
   expect(media.callId).toBeUndefined();
 
-  // Adopt into a live voice call with a newly allocated callId and live hooks.
   media.rebindActiveHooks({
     current: () => true,
     event: liveEvent,

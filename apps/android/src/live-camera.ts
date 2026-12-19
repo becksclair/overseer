@@ -263,7 +263,6 @@ export function createMobileOwnerIdentitySync(options: {
         if (isUnauthorizedHttpError(error)) invalidateUnauthorized();
         else {
           clearCachedProfile();
-          // Cache only the anonymous outcome, not a stale grant, during an outage.
           freshness.markLoaded();
         }
         return null;

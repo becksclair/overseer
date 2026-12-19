@@ -503,7 +503,6 @@ public class WristWarmOfferTest {
         elapsed.set(5_320L);
         peer.onText("{\"type\":\"session.started\",\"session\":{\"id\":\"sess_oai_watch_1\"}}");
 
-        // Must NOT fire connected() until phone confirms WARM_ACTIVATED.
         assertEquals(List.of(), events);
         assertEquals(List.of(WearProtocol.WARM_OFFER, WearProtocol.WARM_ACTIVATE), paths);
         JSONObject activateReq = bodies.get(1);
@@ -513,7 +512,6 @@ public class WristWarmOfferTest {
         assertEquals("sess_oai_watch_1", activateReq.getString("providerSessionId"));
         assertTrue(activateReq.getBoolean("audioOnly"));
 
-        // Phone completes sideband handoff and replies WARM_ACTIVATED.
         pendingActivate.get().accept(new JSONObject()
             .put("type", "WARM_ACTIVATED")
             .put("ok", true)
@@ -532,7 +530,6 @@ public class WristWarmOfferTest {
         assertEquals(Long.valueOf(4_000L), latency.ticketAgeMs);
         assertEquals(4_000L, latency.toJson().getLong("ticketAgeMs"));
 
-        // Normal hangup after activation sends a single full END.
         peer.end();
         assertEquals(List.of(WearProtocol.WARM_OFFER, WearProtocol.WARM_ACTIVATE, WearProtocol.END), paths);
         assertFalse(bodies.get(2).optBoolean("warmTicketOnly", false));
@@ -578,7 +575,6 @@ public class WristWarmOfferTest {
         assertTrue(peer.activateWarm());
         peer.onText("{\"type\":\"session.started\",\"session\":{\"id\":\"sess_oai_fallback\"}}");
 
-        // Must fall back directly to audio-only OFFER with NO intermediate END (no double-end!).
         assertEquals(List.of(WearProtocol.WARM_OFFER, WearProtocol.WARM_ACTIVATE, WearProtocol.OFFER), paths);
         assertEquals(AUDIO_ONLY_SDP, bodies.get(2).getString("sdp"));
         assertTrue(WristPeer.isAudioOnlySdp(bodies.get(2).getString("sdp")));
@@ -586,11 +582,9 @@ public class WristWarmOfferTest {
         assertEquals("config_mismatch", peer.currentLatency().fallbackReason);
         assertEquals(List.of(), events);
 
-        // Subsequent session.started on direct OFFER connects normally.
         peer.onText("{\"type\":\"session.started\"}");
         assertEquals(List.of("connected"), events);
 
-        // Ending the active fallback call sends exactly one END.
         peer.end();
         assertEquals(List.of(
             WearProtocol.WARM_OFFER,
@@ -606,7 +600,6 @@ public class WristWarmOfferTest {
             WearCallService.Phase.CONNECTING, "phone-1", "sess-1", "Work", "call-1", false, false, "");
         long nowWall = 1_797_687_583_000L;
 
-        // Case 1: end() runs while WARM_ACTIVATE is in flight, then phone replies ok:true -> sends END to retire live call.
         List<String> pathsOkRace = new ArrayList<>();
         List<JSONObject> bodiesOkRace = new ArrayList<>();
         AtomicReference<BiConsumer<JSONObject, Exception>> pendingOk = new AtomicReference<>();
@@ -644,7 +637,6 @@ public class WristWarmOfferTest {
             .put("callId", "call-1")
             .put("ticketId", "ticket_race_ok")
             .put("providerSessionId", "sess_race_1"), null);
-        // Late ok:true after end() dispatches a compensating full END so the activated daemon call cannot leak.
         assertEquals(List.of(
             WearProtocol.WARM_OFFER,
             WearProtocol.WARM_ACTIVATE,
@@ -653,7 +645,6 @@ public class WristWarmOfferTest {
         ), pathsOkRace);
         assertFalse(bodiesOkRace.get(3).optBoolean("warmTicketOnly", false));
 
-        // Case 2: end() runs while WARM_ACTIVATE is in flight, then phone replies ok:false -> NO second END and NO fallback OFFER.
         List<String> pathsFallbackRace = new ArrayList<>();
         AtomicReference<BiConsumer<JSONObject, Exception>> pendingFallback = new AtomicReference<>();
         WristPeer peerFallbackRace = new WristPeer(null, null, binding, new WristPeer.Listener() {
@@ -736,7 +727,6 @@ public class WristWarmOfferTest {
 
         assertEquals(List.of("ticket_expired"), fallbacks);
         assertEquals(List.of(WearProtocol.WARM_OFFER, WearProtocol.WARM_ACTIVATE), paths);
-        // Calling end() on an already-abandoned peer is a no-op (never sends END).
         peer.end();
         assertEquals(List.of(WearProtocol.WARM_OFFER, WearProtocol.WARM_ACTIVATE), paths);
     }

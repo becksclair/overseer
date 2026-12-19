@@ -261,7 +261,6 @@ test("only finalized recorded owner calls fork, with a child pointer back to the
       parentPointerId: recovered!.pointerId,
     });
 
-    // A late recording callback must not date the old leg after its replacement.
     await call("POST", topic);
     say("child_6", "Keep the next audio test independent of the fruit migration.");
     await call("DELETE", { reason: "media-recovery" });

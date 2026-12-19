@@ -135,7 +135,6 @@ public class OpenAiRtcVideoTest {
         assertEquals("stopped", OpenAiRtcPeer.normalizeTransceiverDirection(RtpTransceiver.RtpTransceiverDirection.STOPPED));
         assertNull(OpenAiRtcPeer.normalizeTransceiverDirection(null));
 
-        // Prefers valid reported fps, otherwise computes delta fps cleanly, otherwise null.
         assertEquals(Double.valueOf(14.8), OpenAiRtcPeer.computeVideoFps(14.84, 50L, 2_000L, 20L, 1_000L));
         assertEquals(Double.valueOf(12.0), OpenAiRtcPeer.computeVideoFps(null, 40L, 3_500L, 10L, 1_000L));
         assertEquals(Double.valueOf(12.0), OpenAiRtcPeer.computeVideoFps(Double.NaN, 40L, 3_500L, 10L, 1_000L));

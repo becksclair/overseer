@@ -501,7 +501,6 @@ public class SecureCredentialPlugin extends Plugin {
     }
 
     static Executor requestExecutor(String path, Executor signaling, Executor phoneSettings) {
-        // Preserve GET/PUT order without queueing warm activation behind inbox eligibility.
         return "/v1/settings/phone-line".equals(path) ? phoneSettings : signaling;
     }
 

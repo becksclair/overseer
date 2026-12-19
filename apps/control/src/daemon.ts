@@ -1285,7 +1285,6 @@ async function startDaemon(
     try {
       phoneCallLearning = new PhoneCallLearningStore({ library: daemonLearning.library });
     } catch {
-      // An unreadable optional learning library must not take down the phone line.
       console.error("Phone-call learning unavailable; continuing without lessons");
     }
   }

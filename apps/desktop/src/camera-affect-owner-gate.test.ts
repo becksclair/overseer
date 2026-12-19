@@ -943,7 +943,6 @@ describe("owner embedding storage", () => {
       await saveOwnerEmbedding(path, embedding, { pairedRevision: "opt-in" });
       const shared = await loadOwnerEmbedding(path);
       expect(shared?.pairedRevision).toBe("opt-in");
-      // Re-enrollment or opt-out never inherits the previous consent, even with the same input.
       await saveOwnerEmbedding(path, shared!);
       expect((await loadOwnerEmbedding(path))?.pairedRevision).toBeUndefined();
       expect(await deleteOwnerEmbedding(path)).toBe(true);

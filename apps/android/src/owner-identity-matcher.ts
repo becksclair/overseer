@@ -460,7 +460,6 @@ export function createMobileOwnerIdentityMatcher(
                 embedder: {
                   ...activeEmbedder,
                   async embed(tensor) {
-                    // The previous crop may have spent the remaining grant in inference.
                     if (expired || !(await grantStillValid()) || disposed || token !== generation) {
                       expired = true;
                       throw new Error("Owner profile expired");

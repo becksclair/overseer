@@ -1711,7 +1711,6 @@ class BrainOperator implements OperatorContract {
           try {
             pointerCue = this.#deps.pointerIndex?.consume();
           } catch {
-            // Optional local recall must not prevent admission.
             this.#deps.pointerIndex?.reset();
           }
         }

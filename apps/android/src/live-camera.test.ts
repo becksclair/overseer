@@ -607,13 +607,11 @@ test("createMobileOwnerIdentitySync handles enrolled, unenrolled, revision chang
     onInvalidated: (reason) => invalidations.push(reason),
   });
 
-  // 1. Initial enrolled profile load ({ enrolled: true, profile, revision }).
   const loaded1 = await sync.refreshOwnerProfile();
   expect(loaded1).toEqual(profileRev1);
   expect(sync.currentRevision()).toBe("sha256-rev-1");
   expect(invalidations).toEqual([]);
 
-  // 2. Owner model 200 OK -> decodes bytes & caches ETag; subsequent call sends If-None-Match -> 304 reuses bytes.
   const assets1 = await sync.loadEmbedderModel();
   expect(assets1?.embedderModelName).toBe("face_recognition_sface_2021dec.onnx");
   expect(Array.from(assets1!.embedderBytes!)).toEqual(Array.from(modelBytes));
@@ -624,7 +622,6 @@ test("createMobileOwnerIdentitySync handles enrolled, unenrolled, revision chang
   expect(Array.from(assets2!.embedderBytes!)).toEqual(Array.from(modelBytes));
   expect(modelRequestEtags).toEqual([undefined, '"etag-sface-1"']);
 
-  // 3. Revision change -> replaces cached profile & triggers revision_changed invalidation.
   profileResponse = {
     status: 200,
     enrolled: true,
@@ -636,7 +633,6 @@ test("createMobileOwnerIdentitySync handles enrolled, unenrolled, revision chang
   expect(sync.currentRevision()).toBe("sha256-rev-2");
   expect(invalidations).toEqual(["revision_changed"]);
 
-  // 4. Enrollment cleared ({ enrolled: false, profile: null, revision: null }) -> clears profile & triggers unenrolled.
   profileResponse = {
     status: 200,
     enrolled: false,
@@ -648,7 +644,6 @@ test("createMobileOwnerIdentitySync handles enrolled, unenrolled, revision chang
   expect(sync.currentRevision()).toBeNull();
   expect(invalidations).toEqual(["revision_changed", "unenrolled"]);
 
-  // 5. 401/403 structured response clears BOTH cached profile AND cached ONNX model immediately.
   profileResponse = {
     status: 403,
     enrolled: false,
@@ -661,7 +656,6 @@ test("createMobileOwnerIdentitySync handles enrolled, unenrolled, revision chang
   expect(sync.currentRevision()).toBeNull();
   expect(invalidations).toEqual(["revision_changed", "unenrolled", "unauthorized"]);
 
-  // 6. 404 owner_model_missing degrades gracefully without crashing or revoking.
   modelHandler = async () => ({
     status: 404,
     available: false,
@@ -670,7 +664,6 @@ test("createMobileOwnerIdentitySync handles enrolled, unenrolled, revision chang
   expect(await sync.loadEmbedderModel()).toBeNull();
   expect(sync.hasCachedModel()).toBe(false);
 
-  // 7. Thrown HTTP_401 error also triggers unauthorized invalidation cleanly.
   profileError = Object.assign(new Error("Unauthorized"), { code: "HTTP_401" });
   expect(await sync.refreshOwnerProfile()).toBeNull();
   expect(invalidations).toEqual(["revision_changed", "unenrolled", "unauthorized", "unauthorized"]);
@@ -847,7 +840,6 @@ test("mobile owner identity matcher + sync stays idle on 0-1 faces and matches 2
       model: "face_recognition_sface_2021dec.onnx",
       normalize: "raw",
       async embed(tensor) {
-        // Owner crop has R=10 -> matches ownerProfile (seed 0); stranger crop has R=200 -> seed 5.
         const r = Math.round(tensor[0] ?? 0);
         const vec = Array.from({ length: 128 }, () => 0);
         vec[r === 10 ? 0 : 5] = 1;
@@ -861,14 +853,12 @@ test("mobile owner identity matcher + sync stays idle on 0-1 faces and matches 2
     now: () => now,
   });
 
-  // Strict 0-1 face idle invariant: zero profile load, zero model load, zero posts.
   expect(await matcher.handleEvent({ cameraId: "cam-1", faceCount: 0, atMs: 100 })).toBeNull();
   expect(await matcher.handleEvent({ cameraId: "cam-1", faceCount: 1, atMs: 200 })).toBeNull();
   expect(profileCalls).toBe(0);
   expect(modelCalls).toBe(0);
   expect(sentHints).toHaveLength(0);
 
-  // 2+ faces triggers lazy profile + model load, matches face 1 as owner, and strips cropsRgb112/boxes.
   const strangerCrop = new Uint8Array(FACE_CROP_RGB_BYTES).fill(200);
   const ownerCrop = new Uint8Array(FACE_CROP_RGB_BYTES).fill(10);
   const frame = {

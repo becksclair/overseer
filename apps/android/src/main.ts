@@ -1031,7 +1031,6 @@ const ownerIdentitySync = createMobileOwnerIdentitySync({
 });
 function ensureOwnerIdentityMatcher(): MobileOwnerIdentityMatcher {
   ownerIdentityMatcher ??= createMobileOwnerIdentityMatcher({
-    // Reuse the sync's grant deadline instead of renewing a cached grant in the matcher.
     profileFreshnessMs: 0,
     loadOwnerProfile: () => ownerIdentitySync.loadOwnerProfile(),
     currentRevision: ownerIdentitySync.currentRevision,

@@ -241,8 +241,6 @@ export function createMobilePrewarmController(options: MobilePrewarmControllerOp
         adopt.assertCurrent();
         const signalingIdentity = candidate.signalingIdentity;
 
-        // Bind live call ownership and rebind live callbacks
-        // BEFORE promoting native audio and replaying buffered events (including session.started).
         commitBound = true;
         adopt.onBeforeCommit(candidate, signalingIdentity);
         const committedInput = adopt.getInputEnabled();
@@ -278,7 +276,6 @@ export function createMobilePrewarmController(options: MobilePrewarmControllerOp
           adopt.assertCurrent();
           await end(true);
           adopt.assertCurrent();
-          // Transfer the retained native claim before yielding to direct offer creation.
           adopt.onRecoveryClaim(candidate.signalingIdentity);
         } catch (failure) {
           await end(false);

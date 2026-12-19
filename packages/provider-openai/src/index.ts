@@ -2329,7 +2329,6 @@ export class OpenAiLiveGateway {
       this.diagnose(call, "call.ready", { providerSessionId });
       return { answerSdp, providerSessionId, ...(forkedFrom && { forkedFrom }) };
     } catch (error) {
-      // Only a new provider response may extend the deadline.
       if (
         !blockedByCooldown &&
         error instanceof LiveSessionRateLimit &&

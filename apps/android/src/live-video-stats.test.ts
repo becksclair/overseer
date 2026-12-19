@@ -144,7 +144,6 @@ describe("normalizeMobileLiveVideoStats", () => {
     });
     expect(assertMatchesDaemonStatsPayload(iosFull)).toEqual(iosFull!);
 
-    // Legacy / minimal iOS stats without fps, codec, or currentDirection -> computes delta fps cleanly.
     const iosMinimal = normalizeMobileLiveVideoStats(
       {
         bytesSent: 51_200,
@@ -272,7 +271,6 @@ describe("createMobileLiveVideoStatsPublisher", () => {
       },
     });
 
-    // Camera starts -> immediate publish + interval started (no document.hidden / orb gate).
     activeSource = "camera";
     publisher.onSourceChange("camera");
     await flushMicrotasks();
@@ -296,7 +294,6 @@ describe("createMobileLiveVideoStatsPublisher", () => {
       },
     });
 
-    // Periodic tick 2.5s later computes delta fps = (35 - 10) / 2.5 = 10.0 fps.
     nowMs = 3_500;
     tickHandler!();
     await flushMicrotasks();
@@ -306,7 +303,6 @@ describe("createMobileLiveVideoStatsPublisher", () => {
     expect(second.stats?.fps).toBe(10);
     expect(second.stats?.bytesSent).toBe(42_000);
 
-    // Camera stops -> timer stops immediately & single final stop report emitted.
     activeSource = "none";
     publisher.onSourceChange("none");
     await flushMicrotasks();
@@ -324,7 +320,6 @@ describe("createMobileLiveVideoStatsPublisher", () => {
       stats: null,
     });
 
-    // Duplicate stop / call end does not emit a redundant stop report.
     publisher.onCallEnded();
     await flushMicrotasks();
     expect(sent).toHaveLength(3);
@@ -391,7 +386,6 @@ describe("createMobileLiveVideoStatsPublisher", () => {
       clearIntervalFn: () => {},
     });
 
-    // 1. Peer hot-swaps (Analysis Mode enter) while stats() is in flight -> stale sample dropped.
     const firstPublish = publisher.publishNow();
     peerGeneration = 2;
     pendingRead.resolve({
@@ -407,7 +401,6 @@ describe("createMobileLiveVideoStatsPublisher", () => {
     await firstPublish;
     expect(sent).toHaveLength(0);
 
-    // 2. Source turns off while stats() is in flight -> stale sample dropped, only stop report emitted.
     pendingRead = Promise.withResolvers<{ video: Record<string, unknown> }>();
     publisher.onSourceChange("camera");
     activeSource = "none";
@@ -433,7 +426,6 @@ describe("createMobileLiveVideoStatsPublisher", () => {
       stats: null,
     });
 
-    // 3. Connection epoch bumps while stats() is in flight -> stale epoch sample dropped.
     activeSource = "camera";
     pendingRead = Promise.withResolvers<{ video: Record<string, unknown> }>();
     const thirdPublish = publisher.publishNow();
@@ -451,7 +443,6 @@ describe("createMobileLiveVideoStatsPublisher", () => {
     await thirdPublish;
     expect(sent).toHaveLength(1);
 
-    // 4. Call ends while active -> emits final stop report using fallback identity if control already cleared.
     pendingRead = Promise.withResolvers<{ video: Record<string, unknown> }>();
     publisher.onSourceChange("camera");
     pendingRead.resolve({

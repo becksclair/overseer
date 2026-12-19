@@ -381,7 +381,6 @@ public class WearPhoneServiceTest {
         assertEquals(1, reply.getInt("refreshedCount"));
         assertEquals(List.of(9), monitoredEpochs);
         assertEquals(List.of(), cleanupEvents);
-        // Consumed warm ticket is untracked cleanly.
         assertEquals(List.of(), WearPhoneService.collectWarmTicketsForEnd("node-1", "sess-1", "call-1", "", false));
     }
 
@@ -420,7 +419,6 @@ public class WearPhoneServiceTest {
     @Test public void warmActivateHandlesConcurrentEndRaceBeforeAndDuringDaemonActivation() throws Exception {
         WearPhoneService.clearTrackedWarmTicketsForTest();
 
-        // 1. END already arrived before WARM_ACTIVATE -> skips control & daemon completely.
         WearPhoneService.markWarmCallEnded("node-1", "sess-1", "call-ended-before");
         List<String> beforeEvents = new ArrayList<>();
         JSONObject beforeReply = WearPhoneService.executeWarmActivate(
@@ -441,7 +439,6 @@ public class WearPhoneServiceTest {
         assertEquals("ended", beforeReply.getString("fallbackReason"));
         assertEquals(List.of(), beforeEvents);
 
-        // 2. END races in while daemon /v1/openai/connections/activate is in flight and returns ok:true -> finishes activated call cleanly.
         List<String> duringEvents = new ArrayList<>();
         JSONObject duringReply = WearPhoneService.executeWarmActivate(
             "node-1",
@@ -453,7 +450,6 @@ public class WearPhoneServiceTest {
                 @Override public int establishControl() { duringEvents.add("control"); return 12; }
                 @Override public JSONObject activateOnDaemon(String path, JSONObject body) throws Exception {
                     duringEvents.add("daemon");
-                    // Simulate concurrent END arriving during the HTTP call.
                     WearPhoneService.markWarmCallEnded("node-1", "sess-1", "call-ended-during");
                     return new JSONObject().put("ok", true).put("providerSessionId", "sess_during");
                 }
@@ -466,7 +462,6 @@ public class WearPhoneServiceTest {
         assertEquals("ended", duringReply.getString("fallbackReason"));
         assertEquals(List.of("control", "daemon", "finish:12"), duringEvents);
 
-        // 3. Invalid/path-traversal ticketId or providerSessionId returns structured fallback without hitting daemon.
         JSONObject invalidReply = WearPhoneService.executeWarmActivate(
             "node-1",
             "sess-1",

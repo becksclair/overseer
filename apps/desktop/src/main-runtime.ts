@@ -220,7 +220,6 @@ const primaryInstance = !packagedDesktop || app.requestSingleInstanceLock();
 const daemonDirectory = path.join(os.homedir(), ".overseer");
 let enrollmentWrite = Promise.resolve();
 function changeEnrollment(change: () => Promise<void>) {
-  // Serialize removal, sharing and re-enrollment across all desktop windows.
   const pending = enrollmentWrite.then(change);
   enrollmentWrite = pending.catch(() => {});
   return pending.then(

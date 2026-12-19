@@ -40,7 +40,6 @@ export class LiveForkRegistry {
       [providerId, sessionId],
     );
   }
-  // Candidate metadata only. Recheck ownership and full current configuration at call admission.
   topics(sessionId: string, now = Date.now()) {
     return this.ledger.database
       .query<
@@ -60,7 +59,6 @@ export class LiveForkRegistry {
         DEFAULT_DROP_RECOVERY_MAX_CHAIN_DEPTH,
       );
   }
-  // Routing hint only. A fork still requires a matching revision and current owner at POST.
   recent(sessionId: string, providerId: string, now = Date.now()) {
     const parent = this.ledger.contextPointers.getByProviderSessionId(providerId);
     if (

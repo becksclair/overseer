@@ -170,7 +170,6 @@ public final class NativeOpenAiMediaPlugin extends Plugin {
         try {
             peer.activatePrewarmed(callId, input, output);
         } catch (RuntimeException failure) {
-            // Reject the commit so the controller reconciles the already attached provider leg.
             end(peer.id, "Microphone attachment failed");
             call.reject("Microphone attachment failed", "AUDIO_UNAVAILABLE", failure);
             return;
