@@ -2792,6 +2792,7 @@ async function recoverOpenAiMedia() {
   clearTimeout(repair.retry);
   analysisModeControl.rejectPending("Voice call is reconnecting");
   analysisMode.setCallRunning(false);
+  analysisCompanion.clear();
   syncVoiceOrb(false);
   try {
     liveSpeaking?.close();

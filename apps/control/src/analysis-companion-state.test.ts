@@ -335,6 +335,84 @@ describe("AnalysisCompanionStateManager", () => {
     expect(JSON.stringify(msg)).not.toContain(secret);
   });
 
+  test("an intervening tap wins while the assistant is resolving its target", async () => {
+    const delayed = Promise.withResolvers<AnalysisTurnSummary[]>();
+    const turns = [sampleSummary, { ...sampleSummary, turnId: "new", turnSeq: 2 }];
+    let calls = 0;
+    const manager = new AnalysisCompanionStateManager({
+      providers: {
+        listTurns: () => (++calls === 2 ? delayed.promise : turns),
+        getTurn: (_, turnId) => ({ ...sampleTurn, turnId }),
+      },
+    });
+    const owner = { connectionEpoch: 1, analysisEpoch: 1, isOwner: true };
+    await manager.enter("tap", owner);
+    const voice = manager.selectFromAssistant("tap", { turnId: "new" });
+    const tap = await manager.selectFromClient("tap", { ...owner, turnId: sampleSummary.turnId });
+    delayed.resolve(turns);
+    expect(tap.ok).toBeTrue();
+    expect((await voice).ok).toBeFalse();
+    expect(manager.getSelection("tap")?.selectedTurnId).toBe(sampleSummary.turnId);
+  });
+
+  test("summary counts and scores precede projection limits", async () => {
+    const ledger = new AnalysisTurnLedger();
+    try {
+      const id = ledger.startTurn("s")!;
+      ledger.recordDecision(id, { kind: "voice_trigger", choice: "none" });
+      ledger.recordDecision(id, { kind: "intent", choice: "ask", confidence: 0.91 });
+      ledger.recordToolExecution(id, { toolName: "read", gateStatus: "failed" });
+      const providers = createLedgerCompanionProviders({
+        turnLedger: ledger,
+        getSessionState() {
+          throw Error("not used");
+        },
+      });
+      const first = await providers.listTurns("s");
+      for (let n = 1; n < 48; n++)
+        ledger.recordToolExecution(id, { toolName: "read", gateStatus: "allowed" });
+      ledger.recordToolExecution(id, { toolName: "write", gateStatus: "denied" });
+      expect([first[0], (await providers.listTurns("s"))[0]]).toMatchObject([
+        { decisionConfidence: 0.91, toolCount: 1, hasDeniedTool: false },
+        { decisionConfidence: 0.91, toolCount: 49, hasDeniedTool: true },
+      ]);
+      expect((await providers.getTurn("s", id))?.omissions).toContainEqual({
+        field: "tools",
+        reason: "budget",
+        omittedCount: 1,
+        totalCount: 49,
+        retrieveWith: "inspect_turn",
+      });
+    } finally {
+      ledger.close();
+    }
+  });
+
+  test("a selected turn expiring does not retarget implicit questions or trap view switches", async () => {
+    let timeline = [sampleSummary];
+    const manager = new AnalysisCompanionStateManager({
+      providers: {
+        listTurns: () => timeline,
+        getTurn: (_, id) =>
+          timeline.some((t) => t.turnId === id) ? { ...sampleTurn, turnId: id } : null,
+      },
+    });
+    const session = "eviction";
+    const owner = { analysisEpoch: 1, connectionEpoch: 1, isOwner: true };
+    await manager.enter(session, owner);
+    timeline = [{ ...sampleSummary, turnId: "new", turnSeq: 2 }];
+    const refreshed = await manager.refresh(session);
+    expect(refreshed?.selectedTurnId).toBeNull();
+    expect(refreshed?.omissions).toContainEqual({ field: "selectedTurn", reason: "evicted" });
+    expect((await manager.refresh(session))?.selectedTurnId).toBeNull();
+    expect(
+      (await manager.selectFromClient(session, { ...owner, turnId: null, view: "timeline" })).ok,
+    ).toBeTrue();
+    expect(
+      (await manager.selectFromClient(session, { ...owner, turnId: "new", view: "inspector" })).ok,
+    ).toBeTrue();
+  });
+
   test("a timeline selection inspects the same overlapping turns and evidence as speech", async () => {
     const clock = Date.now();
     const ledger = new AnalysisTurnLedger({ now: () => clock });

@@ -1199,12 +1199,17 @@ describe("Control WebSocket analysis-mode.select fencing and disconnect teardown
 
     // Non-owning principal mismatch (admin claiming owner: "android") is rejected.
     const mismatched = await openClient("admin-as-android", "android", "resume");
+    service.broadcastAnalysisCompanion("sess-comp-ws", {
+      ...entered!,
+      connectionEpoch: mismatched.epoch,
+    });
     const mismatchRes = await mismatched.sendSelect({
       type: "analysis-mode.select",
       requestId: "sel-mismatch",
       analysisEpoch: 2,
       turnId: "turn-2",
     });
+    expect(mismatched.companionMessages.map((frame) => frame.revision)).toEqual([]);
     expect(mismatchRes).toMatchObject({
       requestId: "sel-mismatch",
       ok: false,
@@ -1316,7 +1321,11 @@ describe("Control WebSocket analysis-mode.select fencing and disconnect teardown
       ledger.close();
     });
 
-    const connectControl = async (mode: "start" | "resume", clientId: string) => {
+    const connectControl = async (
+      mode: "start" | "resume",
+      clientId: string,
+      owner = "desktop",
+    ) => {
       const socket = new WebSocket(`ws://127.0.0.1:${runtime.port}/v1/control`, {
         headers: { Authorization: "Bearer admin-token", "x-client-id": clientId },
       } as never);
@@ -1348,7 +1357,7 @@ describe("Control WebSocket analysis-mode.select fencing and disconnect teardown
           type: mode,
           sessionId: "sess-reconnect-s5",
           provider: "openai",
-          owner: "desktop",
+          owner,
         }),
       );
       const epoch = await ready.promise;
@@ -1439,5 +1448,26 @@ describe("Control WebSocket analysis-mode.select fencing and disconnect teardown
       requestId: "req-after-reconnect",
       ok: true,
     });
+    conn2.socket.close();
+    await Bun.sleep(50);
+    const mismatch = await connectControl("resume", "admin-as-android", "android");
+    expect(
+      await mismatch.sendSelect({
+        type: "analysis-mode.select",
+        requestId: "denied",
+        analysisEpoch: resumedFrame!.analysisEpoch,
+        turnId: null,
+        view: "live",
+      }),
+    ).toMatchObject({ ok: false });
+    runtime.notifyAnalysisReadoutReady({
+      voiceSessionId: "sess-reconnect-s5",
+      providerSessionId: "live-sess-reconnect-s5",
+      querySeq: 1,
+      analysisEpoch: resumedFrame!.analysisEpoch,
+    });
+    await Bun.sleep(50);
+    expect(mismatch.companionFrames.map((frame) => frame.revision)).toEqual([]);
+    expect(runtime.analysisCompanion.isActive("sess-reconnect-s5")).toBe(false);
   });
 });

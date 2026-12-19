@@ -48,6 +48,7 @@ export interface AnalysisCompanionEvidenceProviders {
 }
 
 export interface AnalysisCompanionSelectionState {
+  selectionExpired?: boolean;
   sessionId: string;
   connectionEpoch: number;
   analysisEpoch: number;
@@ -69,6 +70,7 @@ export type AnalysisCompanionSelectResult =
   | { ok: false; code: AnalysisCompanionRejectCode; reason: string };
 
 type ActiveCompanionEntry = {
+  selectionExpired?: boolean;
   generation: number;
   sessionId: string;
   connectionEpoch: number;
@@ -145,6 +147,7 @@ export class AnalysisCompanionStateManager {
       connectionEpoch: entry.connectionEpoch,
       analysisEpoch: entry.analysisEpoch,
       revision: entry.revision,
+      ...(entry.selectionExpired && { selectionExpired: true }),
       selectedTurnId: entry.selectedTurnId,
       selectedView: entry.selectedView,
       selectionSource: entry.selectionSource,
@@ -266,8 +269,9 @@ export class AnalysisCompanionStateManager {
       source: AnalysisSelectionSource;
     },
   ): Promise<AnalysisCompanionSelectResult> {
+    const expected = input.source === "assistant" ? entry.revision : undefined;
     const timeline = (await this.#providers.listTurns(entry.sessionId)).slice(0, 64);
-    if (!this.#isCurrentEntry(entry)) {
+    if (!this.#isCurrentEntry(entry, expected)) {
       return {
         ok: false,
         code: "INACTIVE",
@@ -279,14 +283,22 @@ export class AnalysisCompanionStateManager {
       const inTimeline = timeline.some((item) => item.turnId === input.turnId);
       const exists =
         inTimeline || (await this.#providers.getTurn(entry.sessionId, input.turnId)) !== null;
-      if (!this.#isCurrentEntry(entry)) {
+      if (!this.#isCurrentEntry(entry, expected)) {
         return {
           ok: false,
           code: "INACTIVE",
           reason: "Analysis mode exited before selection completed.",
         };
       }
-      if (!exists) {
+      if (
+        !exists &&
+        input.source === "user" &&
+        input.turnId === entry.selectedTurnId &&
+        input.view
+      ) {
+        entry.selectionExpired = true;
+        input.turnId = null;
+      } else if (!exists) {
         return {
           ok: false,
           code: "TURN_NOT_FOUND",
@@ -295,6 +307,7 @@ export class AnalysisCompanionStateManager {
       }
     }
 
+    if (input.turnId !== null) entry.selectionExpired = false;
     entry.selectedTurnId = input.turnId;
     if (input.view) entry.selectedView = input.view;
     entry.selectionSource = input.source;
@@ -317,7 +330,15 @@ export class AnalysisCompanionStateManager {
     const startingRevision = entry.revision;
     const timeline = (await this.#providers.listTurns(sessionId)).slice(0, 64);
     if (!this.#isCurrentEntry(entry, startingRevision)) return null;
-    if (entry.selectedTurnId === null && timeline.length > 0) {
+    if (entry.selectedTurnId !== null && !timeline.some((t) => t.turnId === entry.selectedTurnId)) {
+      const retained = await this.#providers.getTurn(sessionId, entry.selectedTurnId);
+      if (!this.#isCurrentEntry(entry, startingRevision)) return null;
+      if (!retained) {
+        entry.selectedTurnId = null;
+        entry.selectionExpired = true;
+      }
+    }
+    if (!entry.selectionExpired && entry.selectedTurnId === null && timeline.length > 0) {
       entry.selectedTurnId = timeline.at(-1)!.turnId;
     }
     // Routine telemetry refreshes must not re-fire assistant auto-expand highlights.
@@ -412,7 +433,16 @@ export class AnalysisCompanionStateManager {
       inspectedContext: inspectedContext ?? null,
       ...(simulations !== undefined ? { simulations: simulations.slice(0, 24) } : {}),
       ...(pins !== undefined ? { pins: pins.slice(0, 32) } : {}),
-      ...(omissions !== undefined ? { omissions: omissions.slice(0, 32) } : {}),
+      ...(entry.selectionExpired
+        ? {
+            omissions: [
+              { field: "selectedTurn", reason: "evicted" as const },
+              ...(omissions ?? []),
+            ].slice(0, 32),
+          }
+        : omissions !== undefined
+          ? { omissions: omissions.slice(0, 32) }
+          : {}),
     };
     return sanitizeMessage(message, this.#getSecrets);
   }
@@ -548,31 +578,42 @@ export function createLedgerCompanionProviders(deps: {
         latestQueryTiming: deps.timing?.(sessionId) ?? null,
       };
     },
-    async listTurns(sessionId) {
-      const turns = (deps.turnLedger?.listTurns(sessionId, 64) ?? [])
+    listTurns(sessionId) {
+      const ledger = deps.turnLedger;
+      if (!ledger) return [];
+      return ledger
+        .listTurns(sessionId, 64)
         .toReversed()
-        .flatMap(({ turnId }) => projectTurn(sessionId, turnId) ?? []);
-      return turns.map((turn): AnalysisTurnSummary => {
-        const primaryDecision = turn.decisions[0];
-        const summary: AnalysisTurnSummary = {
-          turnId: turn.turnId,
-          turnSeq: turn.turnSeq,
-          localTime: turn.localTime,
-          heardExcerpt: clampText(turn.heardTranscript, 160),
-          route: turn.route ?? null,
-          status: turn.status,
-          decisionConfidence: primaryDecision?.confidence ?? null,
-          decisionProvenance: primaryDecision?.provenance ?? turn.provenance ?? "unknown",
-          durationMs: turn.durationMs ?? null,
-          toolCount: turn.toolExecutions.length,
-          hasDeniedTool: turn.toolExecutions.some(
-            (tool) => tool.gateStatus === "denied" || tool.gateStatus === "failed",
-          ),
-        };
-        if (turn.timestampMs !== undefined) summary.timestampMs = turn.timestampMs;
-        if (turn.interrupted) summary.interrupted = true;
-        return summary;
-      });
+        .flatMap(({ turnId }): AnalysisTurnSummary[] => {
+          const t = ledger.inspectTurn(sessionId, { turnId });
+          if (!t) return [];
+          const primary =
+            t.decisions.find((d) => d.kind === "intent" && d.confidence != null) ??
+            t.decisions.find((d) => d.confidence != null) ??
+            t.decisions[0];
+          return [
+            {
+              turnId: t.turnId,
+              turnSeq: t.turnSeq,
+              localTime: formatAnalysisLocalTime(
+                t.startedAtMs,
+                now(),
+                tz,
+                deps.getLocale?.(sessionId),
+              ),
+              timestampMs: t.startedAtMs,
+              heardExcerpt: clampText(t.heardTranscript ?? "", 160),
+              route: t.route ? clampText(t.route, 80) : null,
+              status: t.status,
+              interrupted: t.interrupted,
+              decisionConfidence: primary?.confidence ?? null,
+              decisionProvenance: primary?.provenance ?? "unknown",
+              durationMs: nonNegDuration(t.durationMs),
+              toolCount: t.tools.length,
+              hasDeniedTool: t.tools.some((tool) => tool.gateStatus === "denied"),
+            },
+          ];
+        });
     },
     getTurn: projectTurn,
     getContextAtTurn(sessionId, turnId) {

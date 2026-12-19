@@ -1560,6 +1560,31 @@ export function createControlService(options: ControlServiceOptions = {}) {
       ledger.operatorGeneration(sessionId)?.driver === "brain"
     );
   }
+  function ownsCompanion(data: SocketData): boolean {
+    if (!data.sessionId || !data.epoch || data.sessionChannel === "phone_call" || closed)
+      return false;
+    const principalOwnsSession =
+      data.principal.kind === "device"
+        ? data.owner === "android"
+        : data.principal.kind === "admin" && data.owner === "desktop";
+
+    if (!principalOwnsSession) return false;
+    try {
+      if (data.principal.kind === "device") {
+        ledger.assertSessionAuthorized(data.sessionId, data.principal.deviceId);
+      }
+      const current = ledger.currentSessionConnection(data.sessionId);
+      if (!current || current.connectionEpoch !== data.epoch || current.owner !== data.owner) {
+        throw new Error("Control session is stale");
+      }
+      ledger.assertCurrentConnection(data.sessionId, "openai", data.epoch);
+
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   function localDesktopOwner(socket: ServerWebSocket<SocketData>) {
     const { sessionId, epoch, owner, principal: auth } = socket.data;
     if (
@@ -5242,11 +5267,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               });
               return;
             }
-            const principalOwnsSession =
-              data.principal.kind === "device"
-                ? data.owner === "android"
-                : data.principal.kind === "admin" && data.owner === "desktop";
-            if (!principalOwnsSession) {
+            if (!ownsCompanion(data)) {
               replySelect({
                 requestId,
                 ok: false,
@@ -5263,18 +5284,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
               return;
             }
             try {
-              if (data.principal.kind === "device") {
-                ledger.assertSessionAuthorized(data.sessionId, data.principal.deviceId);
-              }
-              const current = ledger.currentSessionConnection(data.sessionId);
-              if (
-                !current ||
-                current.connectionEpoch !== data.epoch ||
-                current.owner !== data.owner
-              ) {
-                throw new Error("Control session is stale");
-              }
-              ledger.assertCurrentConnection(data.sessionId, "openai", data.epoch);
               const result = await options.selectAnalysisCompanion({
                 sessionId: data.sessionId,
                 connectionEpoch: data.epoch,
@@ -5285,6 +5294,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
               });
               if (!result.ok) {
                 replySelect({ requestId, ok: false, reason: result.reason });
+                return;
+              }
+              if (
+                !ownsCompanion(data) ||
+                result.message.sessionId !== data.sessionId ||
+                result.message.connectionEpoch !== data.epoch
+              ) {
+                replySelect({ requestId, ok: false, reason: "Control session is stale" });
                 return;
               }
               replySelect({ requestId, ok: true, revision: result.message.revision });
@@ -7061,13 +7078,19 @@ export function createControlService(options: ControlServiceOptions = {}) {
       return daemonToolContext(sessionId);
     },
     /** Push an Analysis Mode visual companion snapshot or teardown frame to the owning session client. */
+    hasCompanionOwner(sessionId: string, epoch: number): boolean {
+      for (const data of clients.values())
+        if (data.sessionId === sessionId && data.epoch === epoch && ownsCompanion(data))
+          return true;
+      return false;
+    },
     broadcastAnalysisCompanion(sessionId: string, message: AnalysisCompanionControlMessage): void {
+      if (message.sessionId !== sessionId) return;
       const encoded = JSON.stringify(message);
       for (const [socket, data] of clients) {
         if ((socket as any).readyState !== 1) continue;
         if (data.sessionId !== sessionId) continue;
-        if (message.connectionEpoch !== undefined && data.epoch !== message.connectionEpoch)
-          continue;
+        if (data.epoch !== message.connectionEpoch || !ownsCompanion(data)) continue;
         try {
           (socket as any).send(encoded);
         } catch {

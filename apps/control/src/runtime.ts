@@ -1583,6 +1583,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     analysisEpoch: number,
   ) => {
     analysisEpochBySession.set(sessionId, analysisEpoch);
+    if (isPhoneCallSessionId(sessionId) || !service.hasCompanionOwner(sessionId, connectionEpoch)) {
+      analysisCompanion.exit(sessionId);
+      return;
+    }
     void analysisCompanion
       .enter(sessionId, {
         connectionEpoch,
@@ -3333,14 +3337,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       turnLedger?.clearSession(sessionId);
       contextLedger?.clearSession(sessionId);
       analysisSelfDiagnostics?.clearSession(sessionId);
-      analysisEpochBySession.delete(sessionId);
-      analysisFallbackQuerySeqBySession.delete(sessionId);
-      const companionTeardown = analysisCompanion.exit(sessionId);
-      if (companionTeardown) service?.broadcastAnalysisCompanion(sessionId, companionTeardown);
-      void analysisCoordinator?.exit(sessionId).catch((error: unknown) => options.onError?.(error));
     } else {
       options.camera?.pauseProviderLeg?.(sessionId);
     }
+    analysisEpochBySession.delete(sessionId);
+    analysisFallbackQuerySeqBySession.delete(sessionId);
+    const companionTeardown = analysisCompanion.exit(sessionId);
+    if (companionTeardown) service?.broadcastAnalysisCompanion(sessionId, companionTeardown);
+    void analysisCoordinator?.exit(sessionId).catch((error: unknown) => options.onError?.(error));
     if (connection.state === "closed") {
       if (connection.pendingMediaReplacement && !recovering) {
         connection.pendingMediaReplacement = false;
@@ -7585,6 +7589,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     sessionId: string,
     connection = openAiConnections.get(sessionId),
     inventory: "skip" | ((ms: number) => void) = "skip",
+    selection = analysisCompanion.getSelection(sessionId),
   ): Promise<AnalysisSessionStateSnapshot> => {
     const live = options.openAiRealtime?.callStateSnapshot?.(sessionId);
     const mode = connection?.toolContext ? desktopAccess?.mode(connection.toolContext) : undefined;
@@ -7642,7 +7647,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         : undefined;
     const callRollup = ledger.usage.callRollup(sessionId);
     const locale = sessionLocale(sessionId);
-    const selection = analysisCompanion.getSelection(sessionId);
     return {
       sessionId,
       analysisMode: live?.analysisMode ?? analysisCoordinator?.isActive(sessionId) ?? false,
@@ -7689,7 +7693,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       availableReplayTools,
       boundSessionTools,
       ...(selection
-        ? { selectedTurnId: selection.selectedTurnId, selectedView: selection.selectedView }
+        ? {
+            selectedTurnId: selection.selectedTurnId,
+            selectedView: selection.selectedView,
+            ...(selection.selectionExpired && { selectionExpired: true }),
+          }
         : {}),
       voiceCallControls,
       ...(live?.voiceTriggers ? { voiceTriggers: live.voiceTriggers } : {}),
@@ -10194,16 +10202,21 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       let snapshotPluginInventoryCaptured = false;
       const buildSessionBinding = () => buildAnalysisReplayBinding(sessionId, connection);
       const getSessionState = () =>
-        buildAnalysisSessionStateSnapshot(sessionId, connection, (pluginInventoryMs) => {
-          if (snapshotPluginInventoryCaptured) return;
-          snapshotPluginInventoryCaptured = true;
-          analysisSelfDiagnostics?.recordStages(
-            sessionId,
-            querySeq,
-            { pluginInventoryMs },
-            { analysisEpoch },
-          );
-        });
+        buildAnalysisSessionStateSnapshot(
+          sessionId,
+          connection,
+          (pluginInventoryMs) => {
+            if (snapshotPluginInventoryCaptured) return;
+            snapshotPluginInventoryCaptured = true;
+            analysisSelfDiagnostics?.recordStages(
+              sessionId,
+              querySeq,
+              { pluginInventoryMs },
+              { analysisEpoch },
+            );
+          },
+          selection,
+        );
 
       try {
         const answer = await analysisCoordinator.ask(sessionId, question.text, {
@@ -10214,6 +10227,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           companion: selection
             ? {
                 selectedTurnId: selection.selectedTurnId,
+                selectionExpired: selection.selectionExpired,
                 async selectTurn(input) {
                   if (
                     analysisCompanion.getSelection(sessionId)?.revision !== selection.revision ||
@@ -10227,7 +10241,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   if (!selected.ok) {
                     return { ok: false, reason: selected.reason };
                   }
-                  service?.broadcastAnalysisCompanion(sessionId, selected.message);
+                  selection.selectedTurnId = selected.message.selectedTurnId;
+                  selection.selectedView = selected.message.selectedView ?? selection.selectedView;
+                  selection.revision = selected.message.revision;
+                  service.broadcastAnalysisCompanion(sessionId, selected.message);
                   return {
                     ok: true,
                     selectedTurnId: selected.message.selectedTurnId,

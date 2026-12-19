@@ -1633,7 +1633,10 @@ test("spoken inspectors follow a tapped turn unless the question explicitly sele
     const binding = createAnalysisToolBinding(
       depsWith({
         turnLedger: ledger,
-        companion: { selectedTurnId: older, selectTurn: () => ({ ok: true }) },
+        companion: {
+          selectedTurnId: latest,
+          selectTurn: ({ turnId }) => ({ ok: true, selectedTurnId: turnId }),
+        },
         contextLedger: {
           inspect(_id, selection) {
             selectors.push(selection);
@@ -1642,6 +1645,9 @@ test("spoken inspectors follow a tapped turn unless the question explicitly sele
         },
       }),
     );
+    expect(await binding.invoke("select_analysis_turn", { turnId: older }, call)).toMatchObject({
+      ok: true,
+    });
     expect(await binding.invoke("inspect_turn", {}, call)).toMatchObject({
       turn: { turnId: older },
     });
@@ -1651,6 +1657,23 @@ test("spoken inspectors follow a tapped turn unless the question explicitly sele
     await binding.invoke("inspect_context_at_turn", {}, call);
     await binding.invoke("inspect_context_at_turn", { turnId: latest }, call);
     expect(selectors).toEqual([{ turnId: older }, { turnId: latest }]);
+    const expired = createAnalysisToolBinding(
+      depsWith({
+        turnLedger: ledger,
+        companion: {
+          selectedTurnId: null,
+          selectionExpired: true,
+          selectTurn: () => ({ ok: false }),
+        },
+      }),
+    );
+    expect(await expired.invoke("inspect_turn", {}, call)).toMatchObject({
+      available: false,
+      turn: null,
+    });
+    expect(await expired.invoke("inspect_turn", { offsetFromLatest: 0 }, call)).toMatchObject({
+      turn: { turnId: latest },
+    });
   } finally {
     ledger.close();
   }

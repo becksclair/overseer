@@ -84,6 +84,7 @@ export type AnalysisSessionStateSnapshot = {
   boundSessionTools?: string[];
   selectedTurnId?: string | null;
   selectedView?: AnalysisCompanionView;
+  selectionExpired?: boolean;
   voiceCallControls?: {
     endVoiceCallBoundOnOperator: boolean;
     gatewayHangupRoutingEnabled: boolean;
@@ -230,6 +231,7 @@ export type AnalysisPerformanceInspector = {
   ): AnalysisSelfDiagnosticsQueryResult;
 };
 export type AnalysisCompanionToolBridge = {
+  selectionExpired?: boolean;
   selectedTurnId?: string | null;
   selectTurn(input: { turnId: string | null; view?: AnalysisCompanionView }):
     | Promise<{
@@ -1753,16 +1755,19 @@ export function createAnalysisToolBinding(deps: AnalysisToolDeps): OperatorToolB
     return sanitize(payload, secrets(...protectedTexts));
   };
 
+  let selectedTurnId = deps.companion?.selectedTurnId;
+  let selectionExpired = deps.companion?.selectionExpired;
   function selected<T extends { turnId?: string; turnSeq?: number; offsetFromLatest?: number }>(
     query: T,
   ) {
-    const turnId = deps.companion?.selectedTurnId;
-    return turnId &&
-      query.turnId === undefined &&
-      query.turnSeq === undefined &&
-      query.offsetFromLatest === undefined
-      ? { ...query, turnId }
-      : query;
+    if (
+      query.turnId !== undefined ||
+      query.turnSeq !== undefined ||
+      query.offsetFromLatest !== undefined
+    )
+      return query;
+    if (selectionExpired) return null;
+    return selectedTurnId ? { ...query, turnId: selectedTurnId } : query;
   }
   const binding: OperatorToolBinding = {
     tools: [
@@ -1785,7 +1790,8 @@ export function createAnalysisToolBinding(deps: AnalysisToolDeps): OperatorToolB
         if (!parsed.success)
           return denied("INVALID_ARGUMENTS", invalidArguments(name, parsed.error));
         const { sessionId, turnLedger, locale } = deps;
-        const turn = turnLedger?.inspectTurn(sessionId, selected(parsed.data));
+        const query = selected(parsed.data);
+        const turn = query && turnLedger?.inspectTurn(sessionId, query);
         const now = deps.now?.() ?? Date.now(),
           tz = resolvedTimeZone(deps.timeZone);
         const local = (ms: number) => formatAnalysisLocalTime(ms, now, tz, locale);
@@ -1868,7 +1874,8 @@ export function createAnalysisToolBinding(deps: AnalysisToolDeps): OperatorToolB
         const { turnId, turnSeq, offsetFromLatest } = parsed.data;
         if ([turnId, turnSeq, offsetFromLatest].filter((v) => v !== undefined).length > 1)
           return denied("INVALID_ARGUMENTS", "Select only one turn.");
-        const inspected = deps.contextLedger?.inspect(deps.sessionId, selected(parsed.data));
+        const query = selected(parsed.data);
+        const inspected = query && deps.contextLedger?.inspect(deps.sessionId, query);
         if (!inspected?.atTurn)
           return sanitize(
             {
@@ -2185,10 +2192,15 @@ export function createAnalysisToolBinding(deps: AnalysisToolDeps): OperatorToolB
             reason: "Analysis visual companion is not active for this session.",
           };
         }
-        return bridge.selectTurn({
+        const result = await bridge.selectTurn({
           turnId: parsed.data.turnId,
           ...(parsed.data.view !== undefined ? { view: parsed.data.view } : {}),
         });
+        if (result.ok && result.selectedTurnId !== undefined) {
+          selectedTurnId = result.selectedTurnId;
+          if (selectedTurnId !== null) selectionExpired = false;
+        }
+        return result;
       }
 
       return denied("TOOL_NOT_BOUND", `Tool "${name}" is not bound to this analysis session.`);

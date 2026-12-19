@@ -1506,7 +1506,7 @@ export class OpenAiLiveGateway {
   private readonly creating = new Map<string, AbortController>();
   private readonly creatingProviderSessions = new Set<string>();
   private readonly creatingSwaps = new Set<string>();
-  private readonly analysisEpochs = new Map<string, number>();
+  private nextAnalysisEpoch = 0;
   private readonly analysisTelemetryListeners = new Set<
     (event: LiveAnalysisTelemetryEvent) => void
   >();
@@ -7121,8 +7121,7 @@ export class OpenAiLiveGateway {
       call.activeAnalysisQuerySeq = undefined;
       const shouldSwap = Boolean(call.supportsAnalysisSwap);
       if (!already || shouldSwap) {
-        const nextEpoch = (this.analysisEpochs.get(call.voiceSessionId) ?? 0) + 1;
-        this.analysisEpochs.set(call.voiceSessionId, nextEpoch);
+        const nextEpoch = ++this.nextAnalysisEpoch;
         call.analysisEpoch = nextEpoch;
       }
       call.analysisSwapOutcome = shouldSwap ? undefined : "none";
@@ -8396,7 +8395,6 @@ export class OpenAiLiveGateway {
     call.pendingAnalysisAudioOnset = undefined;
     call.activeSpokenAnalysisReadout = undefined;
     call.activeAnalysisQuerySeq = undefined;
-    this.analysisEpochs.delete(voiceSessionId);
     for (const waiting of call.unclaimed ?? []) waiting.settle();
     const socket = call.socket;
     call.socket = undefined;
@@ -8454,7 +8452,6 @@ export class OpenAiLiveGateway {
     for (const socket of this.closeDrains.keys()) this.finishCloseDrain(socket);
     for (const pending of queued) void pending.retry().catch((error) => this.opts.onError?.(error));
     this.pendingHangups.clear();
-    this.analysisEpochs.clear();
     this.analysisTelemetryListeners.clear();
   }
 }

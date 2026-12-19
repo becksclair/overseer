@@ -777,6 +777,29 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
       record!.stagesMs.brainTotalMs! - 20,
     );
     expect(record?.stagesMs.pluginInventoryMs).toBeGreaterThanOrEqual(25);
+    const recover = async () => {
+      for (const method of ["DELETE", "POST"]) {
+        const response = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+          method,
+          headers: authHeaders,
+          body: JSON.stringify({
+            sessionId,
+            connectionEpoch,
+            ...(method === "DELETE" ? { reason: "media-recovery" } : { sdp: "v=0\r\n" }),
+          }),
+        });
+        expect(response.status, await response.text()).toBe(200);
+      }
+    };
+    const initial = runtime.analysisCompanion.getSelection(sessionId)!;
+    gateway.setAnalysisMode(sessionId, false, { source: "ui" });
+    await recover();
+    gateway.setAnalysisMode(sessionId, true, { source: "ui" });
+    const replacement = await runtime.analysisCompanion.refresh(sessionId);
+    expect(replacement?.analysisEpoch).toBeGreaterThan(initial.analysisEpoch);
+    expect(replacement?.live.latestQueryTiming).toBeNull();
+    await recover();
+    expect(runtime.analysisCompanion.isActive(sessionId)).toBeFalse();
   });
 
   test("S3 + S4: records mid-speech barge-in interruption, keeps completed ordinary follow-ups intact, and cancels + marks failed when append() returns false", async () => {
