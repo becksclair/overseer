@@ -71,12 +71,14 @@ public enum OwnerFaceCounter {
       guard box.x.isFinite, box.y.isFinite, box.width.isFinite, box.height.isFinite,
         box.width > 0.0, box.height > 0.0
       else { return nil }
-      let x = clamp01(box.x)
-      let y = clamp01(box.y)
-      let width = min(clamp01(box.width), max(0.0, 1.0 - x))
-      let height = min(clamp01(box.height), max(0.0, 1.0 - y))
+      let xMin = clamp01(box.x)
+      let yMin = clamp01(box.y)
+      let xMax = clamp01(box.x + box.width)
+      let yMax = clamp01(box.y + box.height)
+      let width = xMax - xMin
+      let height = yMax - yMin
       guard width > 0.0, height > 0.0 else { return nil }
-      return NormalizedBox(x: x, y: y, width: width, height: height)
+      return NormalizedBox(x: xMin, y: yMin, width: width, height: height)
     }
     guard valid.count >= 2 else { return nil }
 

@@ -59,11 +59,12 @@ private func testOwnerFaceCounter() {
   checkClose(hint?.boxes.first?.width, 0.35, "largest face ordered first")
   checkClose(hint?.boxes.last?.width, 0.15, "smaller face ordered second")
 
-  // 5. Out-of-bounds coordinates clamp cleanly to [0, 1] and JSON serializes cleanly.
+  // 5. Out-of-bounds coordinates clip edges cleanly to [0, 1] and discard fully off-screen boxes.
   let clamped = OwnerFaceCounter.evaluate(
     boxes: [
       OwnerFaceCounter.NormalizedBox(x: -0.1, y: 0.05, width: 0.4, height: 0.4),
       OwnerFaceCounter.NormalizedBox(x: 0.8, y: 0.7, width: 0.5, height: 0.5),
+      OwnerFaceCounter.NormalizedBox(x: -0.5, y: 0.2, width: 0.2, height: 0.2),
     ],
     atMs: -50
   )
@@ -73,13 +74,14 @@ private func testOwnerFaceCounter() {
     let dict = clamped.toDictionary(cameraId: "cam-1")
     check(JSONSerialization.isValidJSONObject(dict), "identityHint dictionary is valid JSON")
     check(dict["cameraId"] as? String == "cam-1", "cameraId included")
-    check(dict["faceCount"] as? Int == 2, "faceCount serialized")
+    check(dict["faceCount"] as? Int == 2, "fully off-screen box discarded, faceCount == 2")
     check((dict["atMs"] as? NSNumber)?.int64Value == 0, "atMs serialized")
     let boxes = dict["boxes"] as? [[String: Double]]
     check(boxes?.count == 2, "boxes array serialized")
-    checkClose(boxes?.first?["x"], 0.0, "negative x clamped to 0")
-    checkClose(boxes?.last?["width"], 0.2, "overflow width clamped to 1 - x")
-    checkClose(boxes?.last?["height"], 0.3, "overflow height clamped to 1 - y")
+    checkClose(boxes?.first?["x"], 0.0, "negative x clipped to 0")
+    checkClose(boxes?.first?["width"], 0.3, "negative-origin width clipped to right edge (0.3)")
+    checkClose(boxes?.last?["width"], 0.2, "overflow width clipped to 1 - x")
+    checkClose(boxes?.last?["height"], 0.3, "overflow height clipped to 1 - y")
   }
 }
 

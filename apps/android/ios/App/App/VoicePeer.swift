@@ -91,11 +91,10 @@ final class VoicePeerVideoBridge: @unchecked Sendable {
   }
 
   /// Called by `LiveCameraSession` when capture starts. Attaches the pre-negotiated `RTCVideoTrack`
-  /// on the active `VoicePeer` if video was negotiated.
+  /// on the active `VoicePeer` if video was negotiated and not explicitly disabled by JS.
   func attachCamera(token: UUID) {
     let target: (VoicePeer, String)? = lock.withLock {
       attachedCameraToken = token
-      explicitlyEnabled = nil
       guard peerReady, let owner = peerOwner, let id = peerId else { return nil }
       return (owner, id)
     }
@@ -295,9 +294,18 @@ final class VoicePeer: CAPPlugin, CAPBridgedPlugin, RTCPeerConnectionDelegate,
         DispatchQueue.main.async {
           if peer === self.peer && error == nil {
             self.applyRemoteOutputGain()
-            if let currentId = self.id, self.videoSender != nil {
-              let shouldAttach = VoicePeerVideoBridge.shared.markPeerReady(peerId: currentId)
-              self.applyVideoTrackAttachment(shouldAttach)
+            if let currentId = self.id, let transceiver = self.videoTransceiver, self.videoSender != nil {
+              let videoAccepted =
+                !transceiver.isStopped
+                && (transceiver.currentDirection == .sendOnly
+                  || transceiver.currentDirection == .sendRecv)
+              if videoAccepted {
+                let shouldAttach = VoicePeerVideoBridge.shared.markPeerReady(peerId: currentId)
+                self.applyVideoTrackAttachment(shouldAttach)
+              } else {
+                VoicePeerVideoBridge.shared.unregisterPeer(peerId: currentId, owner: self)
+                self.applyVideoTrackAttachment(false)
+              }
             }
             call.resolve()
           } else {

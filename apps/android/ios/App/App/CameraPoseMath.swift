@@ -9,6 +9,15 @@ public enum CameraPoseMath {
   private static let minHeadingHorizontal = 0.05
   private static let minRollProjection = 1e-4
   private static let maxLocationAgeMs: Int64 = 86_400_000
+  private static let maxSpatialPlanes = 32
+  private static let maxSpatialAnchors = 32
+  private static let maxBoundedTextLength = 64
+  private static let maxDepthMeters = 10_000.0
+  private static let validPoseFrames: Set<String> = ["enu", "ecef", "world", "anchor"]
+  private static let validPoseSources: Set<String> = [
+    "gps", "vps", "arcore-geospatial", "arkit-world", "imu",
+  ]
+  private static let validPlaneTypes: Set<String> = ["horizontal", "vertical", "other"]
 
   public struct RotationMatrix3x3: Sendable {
     public let m11, m12, m13: Double
@@ -98,11 +107,11 @@ public enum CameraPoseMath {
     }
   }
 
-  /// Optional 6DoF AR world-tracking pose (e.g., ARKit / ARCore VIO or VPS).
+  /// Optional 6DoF AR world-tracking pose (e.g., ARKit / ARCore VIO or VPS) matching `FrameWorldPoseSchema`.
   public struct WorldPose: Equatable, Sendable {
     public let frame: String
     public let positionM: Vector3
-    public let rotation: Quaternion
+    public let rotation: Quaternion?
     public let tracking: String
     public let source: String
     public let timestampMs: Int64?
@@ -111,7 +120,7 @@ public enum CameraPoseMath {
     public init(
       frame: String,
       positionM: Vector3,
-      rotation: Quaternion,
+      rotation: Quaternion? = nil,
       tracking: String,
       source: String,
       timestampMs: Int64? = nil,
@@ -127,91 +136,89 @@ public enum CameraPoseMath {
     }
   }
 
-  public struct Extent2D: Equatable, Sendable {
-    public let width: Double
-    public let height: Double
+  /// Half-extents along a detected plane's local X and Z axes (meters), matching `SpatialPlaneSchema.halfExtentsM`.
+  public struct HalfExtents2D: Equatable, Sendable {
+    public let x: Double
+    public let z: Double
 
-    public init(width: Double, height: Double) {
-      self.width = width
-      self.height = height
+    public init(x: Double, z: Double) {
+      self.x = x
+      self.z = z
     }
   }
 
-  /// Optional detected AR surface plane summary in world coordinates.
-  public struct DetectedPlane: Equatable, Sendable {
+  /// Optional detected AR surface plane summary matching `SpatialPlaneSchema`.
+  public struct SpatialPlane: Equatable, Sendable {
     public let id: String
-    public let alignment: String
-    public let classification: String?
-    public let centerM: Vector3
-    public let extentM: Extent2D
-    public let confidence: Double?
+    public let type: String
+    public let positionM: Vector3
+    public let rotation: Quaternion?
+    public let halfExtentsM: HalfExtents2D?
+    public let tracking: String
+    public let updatedAtMs: Int64?
 
     public init(
       id: String,
-      alignment: String,
-      classification: String? = nil,
-      centerM: Vector3,
-      extentM: Extent2D,
-      confidence: Double? = nil
+      type: String,
+      positionM: Vector3,
+      rotation: Quaternion? = nil,
+      halfExtentsM: HalfExtents2D? = nil,
+      tracking: String,
+      updatedAtMs: Int64? = nil
     ) {
       self.id = id
-      self.alignment = alignment
-      self.classification = classification
-      self.centerM = centerM
-      self.extentM = extentM
-      self.confidence = confidence
+      self.type = type
+      self.positionM = positionM
+      self.rotation = rotation
+      self.halfExtentsM = halfExtentsM
+      self.tracking = tracking
+      self.updatedAtMs = updatedAtMs
     }
   }
 
-  /// Optional persistent or session-scoped AR spatial anchor summary.
+  /// Optional persistent or session-scoped AR spatial anchor summary matching `SpatialAnchorSchema`.
   public struct SpatialAnchor: Equatable, Sendable {
     public let id: String
     public let label: String?
     public let positionM: Vector3
     public let rotation: Quaternion?
-    public let tracking: String?
-    public let confidence: Double?
+    public let tracking: String
+    public let updatedAtMs: Int64?
 
     public init(
       id: String,
       label: String? = nil,
       positionM: Vector3,
       rotation: Quaternion? = nil,
-      tracking: String? = nil,
-      confidence: Double? = nil
+      tracking: String,
+      updatedAtMs: Int64? = nil
     ) {
       self.id = id
       self.label = label
       self.positionM = positionM
       self.rotation = rotation
       self.tracking = tracking
-      self.confidence = confidence
+      self.updatedAtMs = updatedAtMs
     }
   }
 
-  /// Optional lightweight AR depth sensor summary (e.g., LiDAR or stereo depth statistics).
+  /// Optional lightweight AR depth sensor summary matching `FrameDepthSummarySchema`.
   public struct DepthSummary: Equatable, Sendable {
-    public let source: String
-    public let centerM: Double?
-    public let minM: Double?
-    public let maxM: Double?
+    public let available: Bool
+    public let nearM: Double?
+    public let farM: Double?
     public let confidence: Double?
-    public let timestampMs: Int64?
 
     public init(
-      source: String,
-      centerM: Double? = nil,
-      minM: Double? = nil,
-      maxM: Double? = nil,
-      confidence: Double? = nil,
-      timestampMs: Int64? = nil
+      available: Bool,
+      nearM: Double? = nil,
+      farM: Double? = nil,
+      confidence: Double? = nil
     ) {
-      self.source = source
-      self.centerM = centerM
-      self.minM = minM
-      self.maxM = maxM
+      self.available = available
+      self.nearM = nearM
+      self.farM = farM
       self.confidence = confidence
-      self.timestampMs = timestampMs
     }
   }
 
@@ -223,7 +230,7 @@ public enum CameraPoseMath {
     public let angularVelDegPerSec: Double?
     public let location: LocationFix?
     public let world: WorldPose?
-    public let planes: [DetectedPlane]?
+    public let planes: [SpatialPlane]?
     public let anchors: [SpatialAnchor]?
     public let depth: DepthSummary?
 
@@ -235,7 +242,7 @@ public enum CameraPoseMath {
       angularVelDegPerSec: Double?,
       location: LocationFix?,
       world: WorldPose? = nil,
-      planes: [DetectedPlane]? = nil,
+      planes: [SpatialPlane]? = nil,
       anchors: [SpatialAnchor]? = nil,
       depth: DepthSummary? = nil
     ) {
@@ -407,13 +414,13 @@ public enum CameraPoseMath {
       dict["world"] = worldDict
     }
     if let planes = pose.planes {
-      let serialized = planes.compactMap(planeToDictionary)
+      let serialized = Array(planes.compactMap(planeToDictionary).prefix(maxSpatialPlanes))
       if !serialized.isEmpty {
         dict["planes"] = serialized
       }
     }
     if let anchors = pose.anchors {
-      let serialized = anchors.compactMap(anchorToDictionary)
+      let serialized = Array(anchors.compactMap(anchorToDictionary).prefix(maxSpatialAnchors))
       if !serialized.isEmpty {
         dict["anchors"] = serialized
       }
@@ -489,10 +496,38 @@ public enum CameraPoseMath {
     ]
   }
 
+  private static func sanitizeBoundedText(_ raw: String, maxLength: Int = maxBoundedTextLength)
+    -> String?
+  {
+    var result = ""
+    result.reserveCapacity(min(raw.count, maxLength))
+    var pendingSpace = false
+    for scalar in raw.unicodeScalars {
+      let cat = scalar.properties.generalCategory
+      let isIgnoredOrSpace =
+        cat == .control || cat == .format || scalar.properties.isWhitespace
+      if isIgnoredOrSpace {
+        if !result.isEmpty {
+          pendingSpace = true
+        }
+        continue
+      }
+      if pendingSpace {
+        if result.count + 1 >= maxLength { break }
+        result.append(" ")
+        pendingSpace = false
+      }
+      if result.count >= maxLength { break }
+      result.unicodeScalars.append(scalar)
+    }
+    let trimmed = result.trimmingCharacters(in: .whitespaces)
+    return trimmed.isEmpty ? nil : trimmed
+  }
+
   private static func quaternionToDictionary(_ quat: Quaternion) -> [String: Double]? {
     guard quat.x.isFinite, quat.y.isFinite, quat.z.isFinite, quat.w.isFinite else { return nil }
     let norm = sqrt(quat.x * quat.x + quat.y * quat.y + quat.z * quat.z + quat.w * quat.w)
-    guard norm >= 1e-9 else { return nil }
+    guard norm > 1e-6 else { return nil }
     return [
       "x": round4(quat.x / norm),
       "y": round4(quat.y / norm),
@@ -502,106 +537,105 @@ public enum CameraPoseMath {
   }
 
   private static func worldPoseToDictionary(_ world: WorldPose) -> [String: Any]? {
-    let frame = world.frame.trimmingCharacters(in: .whitespacesAndNewlines)
-    let source = world.source.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !frame.isEmpty, !source.isEmpty,
+    guard validPoseFrames.contains(world.frame),
+      validPoseSources.contains(world.source),
       isValidTrackingState(world.tracking),
-      let pos = vector3ToDictionary(world.positionM),
-      let rot = quaternionToDictionary(world.rotation)
+      let pos = vector3ToDictionary(world.positionM)
     else { return nil }
 
     var dict: [String: Any] = [
-      "frame": frame,
+      "frame": world.frame,
       "positionM": pos,
-      "rotation": rot,
       "tracking": world.tracking,
-      "source": source,
+      "source": world.source,
     ]
+    if let rot = world.rotation {
+      guard let rotDict = quaternionToDictionary(rot) else { return nil }
+      dict["rotation"] = rotDict
+    }
     if let ts = world.timestampMs, ts >= 0 {
       dict["timestampMs"] = ts
     }
-    if let conf = world.confidence, conf.isFinite {
-      dict["confidence"] = round4(clamp(conf, min: 0.0, max: 1.0))
+    if let conf = world.confidence, conf.isFinite, conf >= 0.0, conf <= 1.0 {
+      dict["confidence"] = round4(conf)
     }
     return dict
   }
 
-  private static func planeToDictionary(_ plane: DetectedPlane) -> [String: Any]? {
-    let id = plane.id.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !id.isEmpty,
-      plane.alignment == "horizontal" || plane.alignment == "vertical" || plane.alignment == "unknown",
-      let center = vector3ToDictionary(plane.centerM),
-      plane.extentM.width.isFinite, plane.extentM.height.isFinite,
-      plane.extentM.width >= 0.0, plane.extentM.height >= 0.0
+  private static func planeToDictionary(_ plane: SpatialPlane) -> [String: Any]? {
+    guard let id = sanitizeBoundedText(plane.id),
+      validPlaneTypes.contains(plane.type),
+      isValidTrackingState(plane.tracking),
+      let pos = vector3ToDictionary(plane.positionM)
     else { return nil }
 
     var dict: [String: Any] = [
       "id": id,
-      "alignment": plane.alignment,
-      "centerM": center,
-      "extentM": [
-        "width": round4(plane.extentM.width),
-        "height": round4(plane.extentM.height),
-      ],
+      "type": plane.type,
+      "positionM": pos,
+      "tracking": plane.tracking,
     ]
-    if let classification = plane.classification?.trimmingCharacters(in: .whitespacesAndNewlines),
-      !classification.isEmpty
-    {
-      dict["classification"] = classification
+    if let rot = plane.rotation {
+      guard let rotDict = quaternionToDictionary(rot) else { return nil }
+      dict["rotation"] = rotDict
     }
-    if let conf = plane.confidence, conf.isFinite {
-      dict["confidence"] = round4(clamp(conf, min: 0.0, max: 1.0))
+    if let halfExtents = plane.halfExtentsM {
+      guard halfExtents.x.isFinite, halfExtents.z.isFinite,
+        halfExtents.x >= 0.0, halfExtents.z >= 0.0
+      else { return nil }
+      dict["halfExtentsM"] = [
+        "x": round4(halfExtents.x),
+        "z": round4(halfExtents.z),
+      ]
+    }
+    if let updatedAtMs = plane.updatedAtMs, updatedAtMs >= 0 {
+      dict["updatedAtMs"] = updatedAtMs
     }
     return dict
   }
 
   private static func anchorToDictionary(_ anchor: SpatialAnchor) -> [String: Any]? {
-    let id = anchor.id.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !id.isEmpty,
+    guard let id = sanitizeBoundedText(anchor.id),
+      isValidTrackingState(anchor.tracking),
       let pos = vector3ToDictionary(anchor.positionM)
     else { return nil }
 
     var dict: [String: Any] = [
       "id": id,
       "positionM": pos,
+      "tracking": anchor.tracking,
     ]
-    if let label = anchor.label?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
+    if let rawLabel = anchor.label, let label = sanitizeBoundedText(rawLabel) {
       dict["label"] = label
     }
-    if let rot = anchor.rotation, let rotDict = quaternionToDictionary(rot) {
+    if let rot = anchor.rotation {
+      guard let rotDict = quaternionToDictionary(rot) else { return nil }
       dict["rotation"] = rotDict
     }
-    if let tracking = anchor.tracking, isValidTrackingState(tracking) {
-      dict["tracking"] = tracking
-    }
-    if let conf = anchor.confidence, conf.isFinite {
-      dict["confidence"] = round4(clamp(conf, min: 0.0, max: 1.0))
+    if let updatedAtMs = anchor.updatedAtMs, updatedAtMs >= 0 {
+      dict["updatedAtMs"] = updatedAtMs
     }
     return dict
   }
 
   private static func depthToDictionary(_ depth: DepthSummary) -> [String: Any]? {
-    let source = depth.source.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !source.isEmpty else { return nil }
-
-    let validMin = depth.minM.flatMap { $0.isFinite && $0 >= 0.0 ? $0 : nil }
-    let validMax = depth.maxM.flatMap { $0.isFinite && $0 >= 0.0 ? $0 : nil }
-    if let lo = validMin, let hi = validMax, lo > hi {
+    if let near = depth.nearM {
+      guard near.isFinite, near >= 0.0, near <= maxDepthMeters else { return nil }
+    }
+    if let far = depth.farM {
+      guard far.isFinite, far >= 0.0, far <= maxDepthMeters else { return nil }
+    }
+    if let near = depth.nearM, let far = depth.farM, near > far {
       return nil
     }
-    let validCenter = depth.centerM.flatMap { $0.isFinite && $0 >= 0.0 ? $0 : nil }
-    guard validCenter != nil || validMin != nil || validMax != nil else { return nil }
+    if let conf = depth.confidence {
+      guard conf.isFinite, conf >= 0.0, conf <= 1.0 else { return nil }
+    }
 
-    var dict: [String: Any] = ["source": source]
-    if let center = validCenter { dict["centerM"] = round4(center) }
-    if let lo = validMin { dict["minM"] = round4(lo) }
-    if let hi = validMax { dict["maxM"] = round4(hi) }
-    if let conf = depth.confidence, conf.isFinite {
-      dict["confidence"] = round4(clamp(conf, min: 0.0, max: 1.0))
-    }
-    if let ts = depth.timestampMs, ts >= 0 {
-      dict["timestampMs"] = ts
-    }
+    var dict: [String: Any] = ["available": depth.available]
+    if let near = depth.nearM { dict["nearM"] = round4(near) }
+    if let far = depth.farM { dict["farM"] = round4(far) }
+    if let conf = depth.confidence { dict["confidence"] = round4(conf) }
     return dict
   }
 
