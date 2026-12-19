@@ -24,6 +24,7 @@ export const SECRET_APPS: ReadonlySet<string> = new Set([
   "com.1password.1password",
   "com.apple.Passwords",
   "com.apple.keychainaccess",
+  "com.bitwarden",
   "com.bitwarden.desktop",
   "1password",
   "bitwarden",

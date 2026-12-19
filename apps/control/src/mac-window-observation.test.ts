@@ -236,6 +236,7 @@ test.each(["title", "permission"] as const)(
 
 const refusalCases: [string, { bundleId?: string; env?: NodeJS.ProcessEnv }][] = [
   ["1Password", { bundleId: "com.1password.1password" }],
+  ["Bitwarden (normalized)", { bundleId: "com.bitwarden" }],
   ["Bitwarden", { bundleId: "com.bitwarden.desktop" }],
   ["KeePassXC", { bundleId: "org.keepassxc.keepassxc" }],
   ["KWallet", { bundleId: "org.kde.kwalletmanager" }],

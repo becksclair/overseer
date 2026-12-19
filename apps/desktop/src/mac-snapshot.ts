@@ -57,6 +57,7 @@ export const DEFAULT_DENIED_BUNDLES = new Set([
   "com.agilebits.onepassword7",
   "com.agilebits.onepassword-osx",
   "com.apple.keychainaccess",
+  "com.bitwarden",
   "com.bitwarden.desktop",
   "com.apple.securityagent",
   "com.apple.usernotificationcenter",

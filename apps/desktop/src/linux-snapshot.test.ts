@@ -762,6 +762,29 @@ describe("captureLinuxRegionSnapshot", () => {
       runtime: { resolveSocket: () => stub.socketPath },
     });
     expect(untitled).toMatchObject({ status: "unavailable", reason: "unverified_window_title" });
+
+    // Boundless or zero-size denied windows must still fail closed on region capture.
+    for (const badBounds of [undefined, { x: 0, y: 0, width: 0, height: 0 }]) {
+      windows = [
+        {
+          window_id: "0x222",
+          pid: 222,
+          app_id: "com.bitwarden.desktop",
+          wm_class: "Bitwarden",
+          title: "Bitwarden",
+          focused: false,
+          hidden: false,
+          ...(badBounds ? { bounds: badBounds } : {}),
+        },
+      ];
+      const boundlessDenied = await captureLinuxRegionSnapshot({
+        excludePid: 999,
+        rect: { x: 10, y: 10, width: 50, height: 50 },
+        allowMessaging: true,
+        runtime: { resolveSocket: () => stub.socketPath },
+      });
+      expect(boundlessDenied).toMatchObject({ status: "unavailable", reason: "denied_app" });
+    }
   });
 });
 
@@ -808,6 +831,17 @@ describe("readLinuxSelectedText", () => {
           app_id: "org.keepassxc.keepassxc.desktop",
           wm_class: "keepassxc",
           title: "Vault",
+          focused: true,
+        }),
+        reason: "denied_app",
+      },
+      {
+        window: linuxWindow({
+          window_id: "0x301b",
+          pid: 4011,
+          app_id: "com.bitwarden.desktop",
+          wm_class: "Bitwarden",
+          title: "Bitwarden",
           focused: true,
         }),
         reason: "denied_app",
@@ -881,7 +915,7 @@ describe("readLinuxSelectedText", () => {
     }
   });
 
-  test("discards selection when focus changes mid-read (TOCTOU)", async () => {
+  test("discards selection when focus changes mid-read or get_app_state belongs to another window", async () => {
     const dir = await makeTempDir("overseer-sky-read-toctou-");
     const original = linuxWindow({
       window_id: "0x310",
@@ -892,9 +926,34 @@ describe("readLinuxSelectedText", () => {
       focused: true,
     });
     let nextFocused: Array<Record<string, unknown>> = [];
+    let appStateReply: Record<string, unknown> = {
+      type: "get_app_state",
+      snapshot: {
+        focused_app: {
+          pid: 410,
+          app_id: "org.kde.kate.desktop",
+          name: "kate",
+          window_handle: "0x310",
+        },
+        elements: [
+          {
+            role: "text",
+            state_flags: ["focused"],
+            text: {
+              content: "private selection",
+              content_suppressed: false,
+              selections: [{ start_offset: 0, end_offset: 17 }],
+            },
+          },
+        ],
+      },
+    };
     const stub = await startSkyCuaStub(dir, (request) => {
-      if (request.type !== "focused_window") return { type: "unexpected" };
-      return nextFocused.shift() ?? { type: "focused_window" };
+      if (request.type === "focused_window") {
+        return nextFocused.shift() ?? { type: "focused_window" };
+      }
+      if (request.type === "get_app_state") return appStateReply;
+      return { type: "unexpected" };
     });
 
     for (const second of [
@@ -913,20 +972,44 @@ describe("readLinuxSelectedText", () => {
       nextFocused = [focusedResponse(original), second];
       const result = await readLinuxSelectedText({
         excludePid: 999,
-        runtime: {
-          resolveSocket: () => stub.socketPath,
-          env: { WAYLAND_DISPLAY: "wayland-0" },
-          execCommand: async () => ({ stdout: "private selection\n", stderr: "" }),
-        },
+        runtime: { resolveSocket: () => stub.socketPath },
       });
       expect(result).toMatchObject({
         status: "unavailable",
         reason: "window_changed_during_capture",
       });
     }
+
+    // Mismatched focused_app inside get_app_state (e.g. window switched between focused_window and get_app_state).
+    nextFocused = [focusedResponse(original), focusedResponse(original)];
+    appStateReply = {
+      type: "get_app_state",
+      snapshot: {
+        focused_app: { pid: 9999, app_id: "1password", name: "1Password", window_handle: "0x999" },
+        elements: [
+          {
+            role: "text",
+            state_flags: ["focused"],
+            text: {
+              content: "secret",
+              content_suppressed: false,
+              selections: [{ start_offset: 0, end_offset: 6 }],
+            },
+          },
+        ],
+      },
+    };
+    const mismatched = await readLinuxSelectedText({
+      excludePid: 999,
+      runtime: { resolveSocket: () => stub.socketPath },
+    });
+    expect(mismatched).toMatchObject({
+      status: "unavailable",
+      reason: "window_changed_during_capture",
+    });
   });
 
-  test("reads primary selection with wl-paste when focus identity is stable", async () => {
+  test("reads window-bound AT-SPI selection via sky-cua without touching the clipboard and refuses protected fields", async () => {
     const dir = await makeTempDir("overseer-sky-read-ok-");
     const window = linuxWindow({
       window_id: "kwin:{11111111-2222-3333-4444-555555555555}",
@@ -936,35 +1019,78 @@ describe("readLinuxSelectedText", () => {
       title: "notes.txt",
       focused: true,
     });
-    const stub = await startSkyCuaStub(dir, (request) =>
-      request.type === "focused_window" ? focusedResponse(window) : { type: "unexpected" },
-    );
-    const execCalls: ExecCall[] = [];
+    let elements: unknown[] = [
+      {
+        role: "text",
+        state_flags: ["focused"],
+        text: {
+          content: "prefix café highlighted text suffix",
+          content_suppressed: false,
+          selections: [{ start_offset: 7, end_offset: 28 }],
+        },
+      },
+    ];
+    const stub = await startSkyCuaStub(dir, (request) => {
+      if (request.type === "focused_window") return focusedResponse(window);
+      if (request.type === "get_app_state") {
+        return {
+          type: "get_app_state",
+          snapshot: {
+            focused_app: {
+              pid: 420,
+              app_id: "org.kde.kate.desktop",
+              name: "kate",
+              window_handle: window.window_id,
+            },
+            elements,
+          },
+        };
+      }
+      return { type: "unexpected" };
+    });
+    let execCalls = 0;
 
     const result = await readLinuxSelectedText({
       excludePid: 999,
       runtime: {
         resolveSocket: () => stub.socketPath,
-        env: { WAYLAND_DISPLAY: "wayland-0" },
-        execCommand: async (command, args, options) => {
-          execCalls.push({ command, args, options });
-          if (command !== "wl-paste") throw new Error(`unexpected command ${command}`);
-          return { stdout: "  highlighted text  \n", stderr: "" };
+        execCommand: async () => {
+          execCalls += 1;
+          return { stdout: "stale clipboard from password manager", stderr: "" };
         },
       },
     });
 
-    expect(stub.requests).toEqual([{ type: "focused_window" }, { type: "focused_window" }]);
-    expect(execCalls).toHaveLength(1);
-    expect(execCalls[0]?.command).toBe("wl-paste");
-    expect(execCalls[0]?.args).toEqual(["--primary", "--no-newline"]);
-    expect(execCalls[0]?.options).toEqual({ timeoutMs: 2_000, maxBuffer: 256 * 1024 });
+    expect(stub.requests).toEqual([
+      { type: "focused_window" },
+      { type: "get_app_state", capture_screen: "never" },
+      { type: "focused_window" },
+    ]);
+    expect(execCalls).toBe(0);
     expect(result).toEqual({
       status: "selected_text",
-      text: "highlighted text",
+      text: "café highlighted text",
       appName: "kate",
       windowTitle: "notes.txt",
     });
+
+    // Protected/suppressed text field must refuse fail-closed.
+    elements = [
+      {
+        role: "password_text",
+        state_flags: ["focused"],
+        text: {
+          content: null,
+          content_suppressed: true,
+          selections: [{ start_offset: 0, end_offset: 8 }],
+        },
+      },
+    ];
+    const protectedRes = await readLinuxSelectedText({
+      excludePid: 999,
+      runtime: { resolveSocket: () => stub.socketPath },
+    });
+    expect(protectedRes).toMatchObject({ status: "unavailable", reason: "protected_field" });
   });
 });
 

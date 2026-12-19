@@ -318,6 +318,7 @@ test("recognizes both Overseer app ids and Linux password managers", () => {
   expect(isOverseerApp("org.kde.konsole")).toBe(false);
   for (const app of [
     "com.1password.1password",
+    "com.bitwarden",
     "com.bitwarden.desktop",
     "1password",
     "bitwarden",

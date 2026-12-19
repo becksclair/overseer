@@ -45,6 +45,7 @@ export interface LinuxSkyCuaWindow {
   focused: boolean;
   hidden: boolean;
   bounds: { x: number; y: number; width: number; height: number };
+  hasVerifiedBounds: boolean;
 }
 
 export interface LinuxSnapshotRuntime {
@@ -340,24 +341,25 @@ export function parseLinuxSkyCuaWindow(raw: unknown): LinuxSkyCuaWindow | undefi
     item.bounds && typeof item.bounds === "object"
       ? (item.bounds as Record<string, unknown>)
       : undefined;
-  const bounds = {
-    x:
-      typeof rawBounds?.x === "number" && Number.isFinite(rawBounds.x)
-        ? Math.round(rawBounds.x)
-        : 0,
-    y:
-      typeof rawBounds?.y === "number" && Number.isFinite(rawBounds.y)
-        ? Math.round(rawBounds.y)
-        : 0,
-    width:
-      typeof rawBounds?.width === "number" && Number.isFinite(rawBounds.width)
-        ? Math.max(0, Math.round(rawBounds.width))
-        : 0,
-    height:
-      typeof rawBounds?.height === "number" && Number.isFinite(rawBounds.height)
-        ? Math.max(0, Math.round(rawBounds.height))
-        : 0,
-  };
+  const hasVerifiedBounds =
+    typeof rawBounds?.x === "number" &&
+    Number.isFinite(rawBounds.x) &&
+    typeof rawBounds?.y === "number" &&
+    Number.isFinite(rawBounds.y) &&
+    typeof rawBounds?.width === "number" &&
+    Number.isFinite(rawBounds.width) &&
+    rawBounds.width > 0 &&
+    typeof rawBounds?.height === "number" &&
+    Number.isFinite(rawBounds.height) &&
+    rawBounds.height > 0;
+  const bounds = hasVerifiedBounds
+    ? {
+        x: Math.round(rawBounds!.x as number),
+        y: Math.round(rawBounds!.y as number),
+        width: Math.max(1, Math.round(rawBounds!.width as number)),
+        height: Math.max(1, Math.round(rawBounds!.height as number)),
+      }
+    : { x: 0, y: 0, width: 0, height: 0 };
   return {
     nativeWindowId,
     id,
@@ -368,6 +370,7 @@ export function parseLinuxSkyCuaWindow(raw: unknown): LinuxSkyCuaWindow | undefi
     focused: item.focused === true,
     hidden: item.hidden === true,
     bounds,
+    hasVerifiedBounds,
   };
 }
 
@@ -445,7 +448,7 @@ async function queryLinuxWindows(
 async function queryFocusedLinuxWindow(
   runtime: LinuxSnapshotRuntime,
   timeoutMs: number,
-): Promise<LinuxSkyCuaWindow | undefined> {
+): Promise<{ window: LinuxSkyCuaWindow; socketPath: string } | undefined> {
   const socketPath = (
     runtime.resolveSocket ?? (() => resolveLinuxSkyCuaSocketPath(runtime.env, runtime.home))
   )();
@@ -458,7 +461,8 @@ async function queryFocusedLinuxWindow(
   if (!response || typeof response !== "object") return undefined;
   const record = response as { type?: unknown; window?: unknown };
   if (record.type !== "focused_window" || !record.window) return undefined;
-  return parseLinuxSkyCuaWindow(record.window);
+  const parsed = parseLinuxSkyCuaWindow(record.window);
+  return parsed ? { window: parsed, socketPath } : undefined;
 }
 
 export async function listEligibleLinuxWindows(options: {
@@ -776,18 +780,18 @@ export async function captureLinuxRegionSnapshot(options: {
         };
       }
     }
-    if (hasDeniedTitles) {
-      for (const win of listed.windows) {
-        if (isOwnOrChromeWindow(win, options.excludePid)) continue;
-        if (!rectsOverlap(rect, win.bounds)) continue;
-        if (!win.title.trim()) {
-          return {
-            allowed: false as const,
-            reason: "unverified_window_title",
-            message:
-              "Could not verify overlapping window title against your denylist; declined fail-closed.",
-          };
-        }
+    for (const win of listed.windows) {
+      if (isOwnOrChromeWindow(win, options.excludePid)) continue;
+      // Treat windows with missing/non-positive compositor bounds as potentially overlapping `rect`.
+      const overlaps = !win.hasVerifiedBounds || rectsOverlap(rect, win.bounds);
+      if (!overlaps) continue;
+      if (hasDeniedTitles && !win.title.trim()) {
+        return {
+          allowed: false as const,
+          reason: "unverified_window_title",
+          message:
+            "Could not verify overlapping window title against your denylist; declined fail-closed.",
+        };
       }
     }
     return evaluateRegionEligibility(
@@ -797,7 +801,7 @@ export async function captureLinuxRegionSnapshot(options: {
         bundleId: win.bundleId,
         ownerName: win.ownerName,
         title: win.title,
-        bounds: win.bounds,
+        bounds: win.hasVerifiedBounds ? win.bounds : rect,
       })),
       {
         excludePid: options.excludePid,
@@ -1071,6 +1075,84 @@ export async function captureLinuxRegionSnapshot(options: {
   }
 }
 
+interface LinuxAtspiText {
+  content?: unknown;
+  content_suppressed?: unknown;
+  truncated?: unknown;
+  selections?: unknown;
+}
+
+interface LinuxAtspiElement {
+  role?: unknown;
+  state_flags?: unknown;
+  text?: unknown;
+}
+
+function isProtectedAtspiElement(element: LinuxAtspiElement, text?: LinuxAtspiText): boolean {
+  if (text?.content_suppressed === true) return true;
+  const role = typeof element.role === "string" ? element.role.toLowerCase() : "";
+  return role.includes("password");
+}
+
+function extractSelectionFromAtspiElements(
+  elements: unknown[],
+): { status: "ok"; text: string } | { status: "protected" } | { status: "empty" } {
+  const ordered: LinuxAtspiElement[] = [];
+  const unfocused: LinuxAtspiElement[] = [];
+  for (const raw of elements) {
+    if (!raw || typeof raw !== "object") continue;
+    const element = raw as LinuxAtspiElement;
+    const flags = Array.isArray(element.state_flags)
+      ? element.state_flags.filter((f): f is string => typeof f === "string")
+      : [];
+    const focused = flags.some((flag) => flag.toLowerCase() === "focused");
+    if (focused) ordered.push(element);
+    else unfocused.push(element);
+  }
+  // Fail closed if the focused element is a protected/password field.
+  for (const element of ordered) {
+    const text =
+      element.text && typeof element.text === "object"
+        ? (element.text as LinuxAtspiText)
+        : undefined;
+    if (isProtectedAtspiElement(element, text)) return { status: "protected" };
+  }
+  const candidates = [...ordered, ...unfocused];
+  for (const element of candidates) {
+    const text =
+      element.text && typeof element.text === "object"
+        ? (element.text as LinuxAtspiText)
+        : undefined;
+    if (!text || isProtectedAtspiElement(element, text)) continue;
+    if (typeof text.content !== "string" || !Array.isArray(text.selections)) continue;
+    const chars = Array.from(text.content);
+    const pieces: string[] = [];
+    for (const rawSel of text.selections) {
+      if (!rawSel || typeof rawSel !== "object") continue;
+      const { start_offset: start, end_offset: end } = rawSel as {
+        start_offset?: unknown;
+        end_offset?: unknown;
+      };
+      if (
+        typeof start !== "number" ||
+        typeof end !== "number" ||
+        !Number.isInteger(start) ||
+        !Number.isInteger(end)
+      ) {
+        continue;
+      }
+      const from = Math.min(start, end);
+      const to = Math.max(start, end);
+      if (from < 0 || to <= from || to > chars.length) continue;
+      const snippet = chars.slice(from, to).join("").trim();
+      if (snippet) pieces.push(snippet);
+    }
+    const combined = pieces.join("\n").trim().slice(0, MAX_SELECTION_CHARS);
+    if (combined) return { status: "ok", text: combined };
+  }
+  return { status: "empty" };
+}
+
 export async function readLinuxSelectedText(options: {
   excludePid: number;
   preferredPid?: number;
@@ -1080,23 +1162,22 @@ export async function readLinuxSelectedText(options: {
 }): Promise<MacSelectionResult> {
   const runtime = options.runtime ?? {};
   const timeoutMs = options.timeoutMs ?? 6_000;
-  const exec = runtime.execCommand ?? defaultExecCommand;
-  const env = runtime.env ?? process.env;
 
-  let before: LinuxSkyCuaWindow | undefined;
+  let beforeQuery: { window: LinuxSkyCuaWindow; socketPath: string } | undefined;
   try {
-    before = await queryFocusedLinuxWindow(runtime, Math.min(timeoutMs, 3_000));
+    beforeQuery = await queryFocusedLinuxWindow(runtime, Math.min(timeoutMs, 3_000));
   } catch {
-    before = undefined;
+    beforeQuery = undefined;
   }
 
-  if (!before) {
+  if (!beforeQuery) {
     return {
       status: "unavailable",
       reason: "window_unverified",
       message: "Reading highlighted text on Linux requires sky-cua to verify the active window.",
     };
   }
+  const { window: before, socketPath } = beforeQuery;
 
   if (isOwnOrChromeWindow(before, options.excludePid)) {
     return {
@@ -1130,57 +1211,92 @@ export async function readLinuxSelectedText(options: {
     };
   }
 
-  const commands: Array<[string, string[]]> = env.WAYLAND_DISPLAY
-    ? [
-        ["wl-paste", ["--primary", "--no-newline"]],
-        ["xclip", ["-o", "-selection", "primary"]],
-        ["xsel", ["-o", "-p"]],
-      ]
-    : [
-        ["xclip", ["-o", "-selection", "primary"]],
-        ["xsel", ["-o", "-p"]],
-        ["wl-paste", ["--primary", "--no-newline"]],
-      ];
-
-  let text = "";
-  let toolAvailable = false;
-  for (const [cmd, args] of commands) {
-    try {
-      const { stdout } = await exec(cmd, args, {
-        timeoutMs: Math.min(timeoutMs, 2_000),
-        maxBuffer: 256 * 1024,
-      });
-      toolAvailable = true;
-      text = stdout.trim().slice(0, MAX_SELECTION_CHARS);
-      if (text) break;
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code !== "ENOENT") toolAvailable = true;
-    }
-  }
-
-  if (!toolAvailable) {
+  // Read window-bound AT-SPI text selection through sky-cua (`capture_screen: "never"`).
+  // Never read the session-global PRIMARY clipboard, which can hold stale text from a denied app.
+  let stateResponse: unknown;
+  try {
+    stateResponse = await (runtime.exchange ?? exchangeLinuxSkyCua)(
+      socketPath,
+      { type: "get_app_state", capture_screen: "never" },
+      Math.min(timeoutMs, 3_000),
+    );
+  } catch {
     return {
       status: "unavailable",
-      reason: "helper_missing",
-      message: "Reading highlighted text requires wl-clipboard (wl-paste), xclip, or xsel.",
+      reason: "selection_unavailable",
+      message: "Could not read highlighted text from the focused window.",
     };
   }
-  if (!text) {
+
+  const snapshot =
+    stateResponse &&
+    typeof stateResponse === "object" &&
+    (stateResponse as { type?: unknown }).type === "get_app_state" &&
+    (stateResponse as { snapshot?: unknown }).snapshot &&
+    typeof (stateResponse as { snapshot?: unknown }).snapshot === "object"
+      ? ((stateResponse as { snapshot: Record<string, unknown> }).snapshot as {
+          focused_app?: {
+            pid?: unknown;
+            app_id?: unknown;
+            name?: unknown;
+            window_handle?: unknown;
+          };
+          elements?: unknown;
+        })
+      : undefined;
+  const focusedApp = snapshot?.focused_app;
+  if (!snapshot || !focusedApp || !Array.isArray(snapshot.elements)) {
+    return {
+      status: "unavailable",
+      reason: "selection_unavailable",
+      message: "Could not read highlighted text from the focused window.",
+    };
+  }
+  const handleMatches =
+    focusedApp.window_handle === undefined ||
+    focusedApp.window_handle === null ||
+    focusedApp.window_handle === before.nativeWindowId;
+  const resolvedAppId = resolveLinuxDesktopAppId(
+    typeof focusedApp.app_id === "string" ? focusedApp.app_id : undefined,
+    typeof focusedApp.name === "string" ? focusedApp.name : undefined,
+    typeof focusedApp.window_handle === "string" ? focusedApp.window_handle : before.nativeWindowId,
+  );
+  const appMatches =
+    resolvedAppId === before.bundleId ||
+    focusedApp.app_id === before.bundleId ||
+    focusedApp.app_id === before.nativeWindowId;
+  if (focusedApp.pid !== before.pid || !handleMatches || !appMatches) {
+    return {
+      status: "unavailable",
+      reason: "window_changed_during_capture",
+      message: "The focused window changed while reading selection; discarded fail-closed.",
+    };
+  }
+
+  const extracted = extractSelectionFromAtspiElements(snapshot.elements);
+  if (extracted.status === "protected") {
+    return {
+      status: "unavailable",
+      reason: "protected_field",
+      message: "Protected text fields cannot be read.",
+    };
+  }
+  if (extracted.status === "empty") {
     return {
       status: "unavailable",
       reason: "no_selection",
-      message: "Nothing is highlighted right now.",
+      message: "Nothing is highlighted in the active window.",
     };
   }
 
-  // Re-verify focused window after reading primary selection so a window switch cannot leak text.
-  let after: LinuxSkyCuaWindow | undefined;
+  // Re-verify focused window after reading selection so a window switch cannot leak text.
+  let afterQuery: { window: LinuxSkyCuaWindow; socketPath: string } | undefined;
   try {
-    after = await queryFocusedLinuxWindow(runtime, Math.min(timeoutMs, 2_000));
+    afterQuery = await queryFocusedLinuxWindow(runtime, Math.min(timeoutMs, 2_000));
   } catch {
-    after = undefined;
+    afterQuery = undefined;
   }
+  const after = afterQuery?.window;
   if (
     !after ||
     after.pid !== before.pid ||
@@ -1197,7 +1313,7 @@ export async function readLinuxSelectedText(options: {
 
   return {
     status: "selected_text",
-    text,
+    text: extracted.text,
     appName: before.ownerName,
     windowTitle: before.title,
   };
