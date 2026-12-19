@@ -205,4 +205,43 @@ export const phoneInboxSnapshotSchema = z
   .strict();
 
 export const PhoneInboxSnapshotSchema = phoneInboxSnapshotSchema;
+
+// Private request/response only; never append these payloads to a session event stream.
+const inboxRequest = { type: z.literal("phone_inbox.request"), requestId: boundedSafeString(128) };
+export const phoneInboxWsRequestSchema = z.discriminatedUnion("action", [
+  z.strictObject({ ...inboxRequest, action: z.literal("get") }),
+  z.strictObject({
+    ...inboxRequest,
+    action: z.literal("reply"),
+    reply: phoneDecisionReplyRequestSchema.refine((value) => Boolean(value.singleUseNonce)),
+  }),
+  z.strictObject({
+    ...inboxRequest,
+    action: z.enum(["review", "remove"]),
+    itemId: phoneInboxItemSchema.shape.itemId,
+  }),
+]);
+export type PhoneInboxWsRequest = z.infer<typeof phoneInboxWsRequestSchema>;
+
+const inboxResponse = {
+  type: z.literal("phone_inbox.response"),
+  requestId: inboxRequest.requestId,
+};
+export const phoneInboxWsResponseSchema = z.union([
+  z.strictObject({ ...inboxResponse, ok: z.literal(false), reason: boundedSafeString(160) }),
+  z.strictObject({
+    ...inboxResponse,
+    ok: z.literal(true),
+    action: z.literal("get"),
+    snapshot: phoneInboxSnapshotSchema,
+  }),
+  z.strictObject({
+    ...inboxResponse,
+    ok: z.literal(true),
+    action: z.literal("reply"),
+    result: phoneDecisionReplyResponseSchema,
+  }),
+  z.strictObject({ ...inboxResponse, ok: z.literal(true), action: z.enum(["review", "remove"]) }),
+]);
+export type PhoneInboxWsResponse = z.infer<typeof phoneInboxWsResponseSchema>;
 export type PhoneInboxSnapshot = z.infer<typeof phoneInboxSnapshotSchema>;
