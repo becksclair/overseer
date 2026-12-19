@@ -61,6 +61,7 @@ if (regionOverlay) {
       dcid?: OwningClientSession["openaiDataChannelId"],
       options?: {
         supportsAnalysisSwap?: boolean;
+        forkPointerId?: string;
         analysisSwap?: "enter" | "exit";
         swapGeneration?: number;
       },
@@ -246,6 +247,8 @@ if (regionOverlay) {
       monthly: (month?: string) => ipcRenderer.invoke("usage-monthly", month),
     },
     history: {
+      recordedTopics: (sessionId: string) =>
+        ipcRenderer.invoke("history-recorded-topics", sessionId),
       page: (options?: { limit?: number; cursor?: string }) =>
         ipcRenderer.invoke("history-catalog-page", options),
       status: () => ipcRenderer.invoke("history-catalog-status"),

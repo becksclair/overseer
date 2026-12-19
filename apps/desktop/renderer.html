@@ -122,6 +122,18 @@
           role="listbox"
           aria-label="Voice sessions"
         ></div>
+        <div id="recorded-topics" hidden>
+          <button class="button" id="load-recorded-topics" type="button">
+            Browse recorded topics
+          </button>
+          <select
+            id="recorded-topic"
+            class="button"
+            aria-label="Topic for next voice call"
+            hidden
+          ></select>
+          <p class="session-library__status" id="recorded-topic-status" aria-live="polite"></p>
+        </div>
         <div class="session-library__paging">
           <button class="button" id="load-more-sessions" type="button" hidden>Load more</button>
           <button class="button button--danger" id="delete-all-sessions" type="button" disabled>

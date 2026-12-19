@@ -2539,10 +2539,62 @@ function selectedCatalogItem(): SessionCatalogItem | undefined {
   );
 }
 
+const topicPanel = element<HTMLElement>("#recorded-topics");
+const topicSelect = element<HTMLSelectElement>("#recorded-topic");
+const topicStatus = element<HTMLElement>("#recorded-topic-status");
+const loadTopics = element<HTMLButtonElement>("#load-recorded-topics");
+let hasRecordedTopics = false;
+let topicRequest = 0;
+function clearTopics() {
+  topicRequest++;
+  loadTopics.disabled = false;
+  topicSelect.replaceChildren();
+  topicSelect.hidden = true;
+  topicStatus.textContent = "";
+}
+loadTopics.addEventListener("click", async () => {
+  const selected = selectedCatalogItem();
+  if (!selected || running || topicPanel.hidden) return;
+  clearTopics();
+  const request = topicRequest;
+  loadTopics.disabled = true;
+  try {
+    const response = await window.overseer.history.recordedTopics(selected.sessionId);
+    if (request !== topicRequest || running || topicPanel.hidden) return;
+    if (!response.available || !Array.isArray(response.body))
+      throw new Error("Recorded topics unavailable");
+    const entries = response.body;
+    topicSelect.add(new Option("Normal call", ""));
+    for (const topic of entries) {
+      if (
+        !topic ||
+        typeof topic.title !== "string" ||
+        typeof topic.pointerId !== "string" ||
+        !Number.isFinite(topic.closedMs)
+      )
+        throw new Error("Invalid recorded topic");
+      topicSelect.add(
+        new Option(
+          new Date(topic.closedMs).toLocaleString() + " · " + topic.title,
+          topic.pointerId,
+        ),
+      );
+    }
+    topicSelect.hidden = entries.length === 0;
+    topicStatus.textContent = entries.length
+      ? "Choose a recording to continue on your next voice call."
+      : "No saved topics for this session.";
+  } catch {
+    if (request === topicRequest) topicStatus.textContent = "Recorded topics unavailable.";
+  } finally {
+    if (request === topicRequest) loadTopics.disabled = false;
+  }
+});
 function setSessionSelection(selection: SessionSelection) {
   if (commandDialog.open) chooser.cancel();
   if (lookDialog.open) lookPicker.cancel();
   if (selection.sessionId !== sessionSelection.sessionId) {
+    clearTopics();
     computerUse.reset(true);
     desktopPrewarmer.invalidate();
   }
@@ -2565,6 +2617,9 @@ function renderSessionCatalog(
   const rows = document.createDocumentFragment();
   let focusedRow: HTMLButtonElement | undefined;
   const selected = selectedCatalogItem();
+  topicPanel.hidden =
+    !hasRecordedTopics || running || selected?.provider !== "openai" || !!selected.deletion;
+  if (topicPanel.hidden) clearTopics();
   for (const item of sessionCatalog) {
     const button = document.createElement("button");
     button.type = "button";
@@ -2741,10 +2796,12 @@ async function refreshSessionCatalog() {
     if (!pageResult.available) throw new Error(pageResult.reason);
     if (!statusResult.available) throw new Error(statusResult.reason);
     const page = sessionCatalogPageSchema.parse(pageResult.body);
-    const status = sessionCatalogStatusSchema.parse(statusResult.body);
+    const { recordedTopics, ...catalogStatus } = statusResult.body as Record<string, unknown>;
+    const status = sessionCatalogStatusSchema.parse(catalogStatus);
     if (!canCommitSessionCatalogRefresh(sessionCatalogRequestFence, started.request)) return;
     sessionCatalogRequestFence = invalidateSessionCatalogPage(sessionCatalogRequestFence);
     sessionCatalogStatus = status;
+    hasRecordedTopics = recordedTopics === true;
     applyCatalogState(resetSessionCatalog(page));
     await resolveSelectedCatalogRecord();
     if (canCommitSessionCatalogRefresh(sessionCatalogRequestFence, started.request)) {
@@ -4319,6 +4376,7 @@ async function startMedia(
   dcid: OwningClientSession["openaiDataChannelId"],
   { nativeAccess, capture }: ReturnType<typeof prepareOpenAiMicrophone>,
   tapAtMs: number,
+  forkPointerId?: string,
 ) {
   if (!identity) throw new Error("Control session is not ready");
   const currentSessionId = identity.sessionId;
@@ -4335,6 +4393,8 @@ async function startMedia(
     signal,
   );
   signal.throwIfAborted();
+  // An already-created idle offer cannot be converted into a stored-session fork.
+  if (forkPointerId) desktopPrewarmer.invalidate();
   const warmCheck = desktopPrewarmer.takeReady(currentSessionId, dcid);
   let fallbackReason: string | undefined = warmCheck.ready
     ? undefined
@@ -4478,6 +4538,7 @@ async function startMedia(
   signal.throwIfAborted();
   directTracker.marks.offerReadyAtMs = performance.now();
   const call = await window.overseer.createCall(currentPeer.localDescription?.sdp ?? "", dcid, {
+    ...(forkPointerId && { forkPointerId }),
     supportsAnalysisSwap: true,
   });
   if (!call.available) throw new Error(call.reason);
@@ -4672,6 +4733,8 @@ function queueSessionStop(
 async function startSession() {
   if (running) return;
   const tapAtMs = performance.now();
+  const forkPointerId =
+    topicPanel.hidden || topicSelect.hidden ? undefined : topicSelect.value || undefined;
   running = true;
   callLifetime = new AbortController();
   callGeneration += 1;
@@ -4710,7 +4773,7 @@ async function startSession() {
       interruptButton.disabled = false;
       await startGeminiMedia(currentIdentity);
     } else {
-      await startMedia(currentIdentity.openaiDataChannelId, capture, tapAtMs);
+      await startMedia(currentIdentity.openaiDataChannelId, capture, tapAtMs, forkPointerId);
       callLifetime.signal.throwIfAborted();
       analysisMode.setCallRunning(true);
     }

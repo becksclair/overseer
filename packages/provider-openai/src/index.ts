@@ -80,6 +80,7 @@ import { OpenAiLiveForkClient, LiveForkError } from "./live-fork.ts";
 export {
   evaluateForkEligibility,
   DEFAULT_DROP_RECOVERY_MAX_AGE_MS,
+  DEFAULT_DROP_RECOVERY_MAX_CHAIN_DEPTH,
   OPENAI_LIVE_FORK_RETENTION_MS,
 } from "./live-fork.ts";
 export { createOpenAiEventChannel } from "./openai-event-channel.ts";

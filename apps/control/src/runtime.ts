@@ -5500,6 +5500,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           return outboundErrands.handleOwnerEscalation(escalation);
         }),
       canPeekContext,
+      recordedTopics: forkRegistry ? (id) => forkRegistry.topics(id) : undefined,
       ...(t3Inspector && { pointerInspector: t3Inspector }),
       isPhoneCallSession: (sessionId) => isPhoneCallSessionId(sessionId),
       sessionTrustTier: (sessionId) => sessionTrustTier(sessionId),

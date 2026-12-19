@@ -1102,7 +1102,15 @@ test("only finalized recorded owner calls fork, with a child pointer back to the
     ).toBe(true);
     await call("DELETE");
     const topic = { forkPointerId: parent.pointerId };
+    const topics = () =>
+      fetch(`http://127.0.0.1:${runtime.port}/v1/openai/recorded-topics?sessionId=${sessionId}`);
+    const response = await topics();
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    const choices = (await response.json()) as { pointerId: string }[];
+    expect(choices.map((item) => item.pointerId)).toContain(parent.pointerId);
+    expect(Object.keys(choices[0]!).toSorted()).toEqual(["closedMs", "pointerId", "title"]);
     owned = false;
+    expect((await topics()).status).toBe(403);
     await expect(call("POST", topic)).rejects.toThrow();
     owned = true;
     await expect(call("POST", { ...topic, recordCalls: false })).rejects.toThrow();

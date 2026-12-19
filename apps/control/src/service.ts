@@ -649,6 +649,9 @@ export type ControlServiceOptions = {
   /** Revision-checked shared plan checklist; defaults to a store on the ledger database. */
   sessionPlans?: SessionPlanStore;
   canPeekContext?: (sessionId: string) => boolean;
+  recordedTopics?: (
+    sessionId: string,
+  ) => readonly { pointerId: string; title: string; closedMs: number }[];
   pointerInspector?: ContextPointerPeekResolvers["t3Inspector"];
   /**
    * The enabled learning library's saved procedures, for the local desktop owner's typed tasks.
@@ -3250,8 +3253,29 @@ export function createControlService(options: ControlServiceOptions = {}) {
       }
       const catalogDeviceId = authenticated.kind === "device" ? authenticated.deviceId : undefined;
       const library = authenticated.kind === "device" && url.searchParams.get("view") === "library";
-      if (url.pathname === "/v1/sessions/status" && request.method === "GET")
-        return json(sessionCatalogStatusSchema.parse(ledger.sessionCatalogStatus(catalogDeviceId)));
+      const canListTopics =
+        authenticated.kind === "admin" &&
+        authenticated.ownedDesktop === true &&
+        !!options.recordedTopics;
+      if (url.pathname === "/v1/openai/recorded-topics" && request.method === "GET") {
+        if (!canListTopics) return errorResponse("forbidden", "Recorded topics unavailable", 403);
+        const id = url.searchParams.get("sessionId");
+        if (!id || !options.canPeekContext?.(id))
+          return errorResponse("forbidden", "Recorded topics unavailable", 403);
+        return Response.json(options.recordedTopics!(id), {
+          headers: { "Cache-Control": "no-store" },
+        });
+      }
+      if (url.pathname === "/v1/sessions/status" && request.method === "GET") {
+        const status = sessionCatalogStatusSchema.parse(
+          ledger.sessionCatalogStatus(catalogDeviceId),
+        );
+        return json(
+          canListTopics && url.searchParams.get("topics") === "1"
+            ? { ...status, recordedTopics: true }
+            : status,
+        );
+      }
       if (url.pathname === "/v1/sessions" && request.method === "GET") {
         try {
           const limit = sessionCatalogLimit(url);

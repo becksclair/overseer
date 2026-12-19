@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import {
   DEFAULT_DROP_RECOVERY_MAX_AGE_MS,
+  DEFAULT_DROP_RECOVERY_MAX_CHAIN_DEPTH,
   evaluateForkEligibility,
   OPENAI_LIVE_FORK_RETENTION_MS,
 } from "@overseer/provider-openai";
@@ -38,6 +39,26 @@ export class LiveForkRegistry {
       `UPDATE context_pointers SET forkable=1 WHERE provider_session_id=? AND parent_session_id=? AND trust='owner_memory' AND kind IN ('episode','live_fork') AND state='completed'`,
       [providerId, sessionId],
     );
+  }
+  // Candidate metadata only. Recheck ownership and full current configuration at call admission.
+  topics(sessionId: string, now = Date.now()) {
+    return this.ledger.database
+      .query<
+        { pointerId: string; title: string; closedMs: number },
+        [string, number, number, number]
+      >(
+        `SELECT p.pointer_id AS pointerId,p.title,c.closed_ms AS closedMs
+       FROM live_fork_checkpoints c JOIN context_pointers p ON p.provider_session_id=c.provider_id AND p.parent_session_id=c.session_id
+       WHERE c.session_id=? AND c.closed_ms BETWEEN ? AND ? AND c.depth<?
+       AND p.kind IN ('episode','live_fork') AND p.trust='owner_memory' AND p.state='completed' AND p.forkable=1
+       ORDER BY c.closed_ms DESC`,
+      )
+      .all(
+        sessionId,
+        now - OPENAI_LIVE_FORK_RETENTION_MS,
+        now,
+        DEFAULT_DROP_RECOVERY_MAX_CHAIN_DEPTH,
+      );
   }
   select(
     sessionId: string,

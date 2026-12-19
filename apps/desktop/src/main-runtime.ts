@@ -2520,7 +2520,14 @@ ipcMain.handle("history-catalog-page", (_event, options) => {
     return { available: false, reason: error instanceof Error ? error.message : "invalid options" };
   }
 });
-ipcMain.handle("history-catalog-status", () => controlHttpRequest("/v1/sessions/status"));
+ipcMain.handle("history-catalog-status", () => controlHttpRequest("/v1/sessions/status?topics=1"));
+ipcMain.handle("history-recorded-topics", (_event, sessionId) => {
+  if (typeof sessionId !== "string" || !sessionId)
+    return { available: false, reason: "invalid session id" };
+  return controlHttpRequest(
+    "/v1/openai/recorded-topics?sessionId=" + encodeURIComponent(sessionId),
+  );
+});
 ipcMain.handle("history-catalog-item", (_event, sessionId) => {
   if (typeof sessionId !== "string" || !sessionId)
     return { available: false, reason: "invalid session id" };
@@ -2665,6 +2672,15 @@ ipcMain.handle("openai-create-call", async (event, sdp, dcid, options) => {
         candidate.swapGeneration < 1)
     )
       return { available: false, reason: "invalid swapGeneration option" };
+    if (candidate.forkPointerId !== undefined) {
+      if (
+        typeof candidate.forkPointerId !== "string" ||
+        !/^[A-Za-z0-9_-]{1,128}$/.test(candidate.forkPointerId) ||
+        candidate.analysisSwap !== undefined
+      )
+        return { available: false, reason: "invalid recorded topic" };
+      swapBody.forkPointerId = candidate.forkPointerId;
+    }
     if (candidate.supportsAnalysisSwap !== undefined)
       swapBody.supportsAnalysisSwap = candidate.supportsAnalysisSwap;
     if (candidate.analysisSwap !== undefined) swapBody.analysisSwap = candidate.analysisSwap;
