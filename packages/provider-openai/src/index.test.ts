@@ -1,4 +1,5 @@
 import { describe, expect, jest, test } from "bun:test";
+import type { OpenAiSpeechEagerness } from "@overseer/protocol";
 import {
   AcknowledgementFailed,
   createAnswerPicker,
@@ -50,6 +51,7 @@ function harness(
   options: {
     recordCalls?: boolean;
     sessionChannel?: "standard" | "phone_call";
+    speechEagerness?: OpenAiSpeechEagerness;
     onDiagnostic?: (event: Record<string, unknown>) => void;
     isMediaReconnect?: boolean;
     callDevice?: { kind: "phone" | "watch" | "desktop"; name?: string };
@@ -185,6 +187,7 @@ function harness(
         voiceSessionId: "voice-1",
         sdp: SDP,
         ...(options.sessionChannel ? { sessionChannel: options.sessionChannel } : {}),
+        ...(options.speechEagerness ? { speechEagerness: options.speechEagerness } : {}),
         persona: { effectiveLiveInstructions: "Be Kate.", voice: "marin" },
         ...(options.callDevice && { callDevice: options.callDevice }),
         ...(options.onOrdinaryDialogue && { onOrdinaryDialogue: options.onOrdinaryDialogue }),
@@ -929,7 +932,7 @@ describe("OpenAiLiveGateway", () => {
     const { session, transport } = live.requests[0]!.body;
     expect(transport).toEqual({ type: "webrtc", sdp: SDP });
     expect(session).toMatchObject({
-      model: "gpt-live-1.1",
+      model: "gpt-live-1.2",
       wake_policy: { type: "speech", vad_threshold: 0.5 },
       idle_timeout_s: 12,
       instructions: "Be Kate.",
@@ -940,6 +943,33 @@ describe("OpenAiLiveGateway", () => {
     expect(session.input).toHaveLength(1);
     expect(session.input[0]).toMatchObject({ role: "developer" });
     expect(live.requests[1]!.url).toBe("wss://api.openai.com/v1/live/sessions/live_1/attach");
+  });
+
+  test("sends configured speech_eagerness and records the echoed session.started value", async () => {
+    const diagnostics: Array<Record<string, unknown>> = [];
+    const live = harness({
+      speechEagerness: "high",
+      onDiagnostic: (event) => diagnostics.push(event),
+    });
+    await live.start();
+    expect(live.requests[0]!.body.session.speech_eagerness).toBe("high");
+    live.push({ type: "session.started", session: { id: "live_1", speech_eagerness: "high" } });
+    expect(diagnostics.find((event) => event.type === "session.started")).toMatchObject({
+      speech_eagerness: "high",
+    });
+    live.gateway.closeCall("voice-1");
+  });
+
+  test("omits speech_eagerness on standard calls by default and defaults phone calls to low", async () => {
+    const standard = harness();
+    await standard.start();
+    expect(standard.requests[0]!.body.session).not.toHaveProperty("speech_eagerness");
+    standard.gateway.closeCall("voice-1");
+
+    const phone = harness({ sessionChannel: "phone_call" });
+    await phone.start();
+    expect(phone.requests[0]!.body.session.speech_eagerness).toBe("low");
+    phone.gateway.closeCall("voice-1");
   });
 
   test("starts work from the sideband when the client negotiates channel 4", async () => {

@@ -595,7 +595,7 @@ fallbackTandem = "quiet-backup"
 
 ## Voice configuration
 
-OpenAI voice runs on the GPT-Live API with `gpt-live-1.1`, a full-duplex model that listens while it speaks and decides turn-taking itself. The client carries the audio over WebRTC; `overseerd` creates the Live session, attaches to it server-side, and does everything else there:
+OpenAI voice runs on the GPT-Live API with `gpt-live-1.2`, a full-duplex voice and live video model that listens while it speaks and decides turn-taking itself. The client carries the audio over WebRTC; `overseerd` creates the Live session, attaches to it server-side, and does everything else there:
 
 - **Transcript.** Live sends transcripts of both sides unasked. The daemon groups them into turns and stores each as a `UserTurnFinal` or `AssistantTurnFinal` event (source `openai`) in the session ledger. That is what the clients show, and what a resumed session is seeded with.
 - **Delegation.** A Live session has no tools. The voice model raises a delegation with no text, so the request is the user's spoken turn; the daemon starts an operator task with it and the recent conversation. The operator's reply goes back as commentary, which the voice model says in its own words.
@@ -607,7 +607,7 @@ OpenAI voice runs on the GPT-Live API with `gpt-live-1.1`, a full-duplex model t
 
 Desktop and Android pre-negotiate WebRTC data channel 4 when the daemon advertises support. With an older client or daemon, the call opens its data channel in-band. Both updated clients wait for GPT-Live's `session.started` event before sending commands. Electron 45 negotiates DTLS 1.3 by default with a compatible peer. Overseer enables the Chromium trials for DTLS during the ICE handshake (SPED) and SCTP negotiation in SDP (SNAP). Android uses the app's bundled native WebRTC library for GPT-Live, with DTLS 1.3, SPED, and SNAP enabled. The phone's System WebView selection does not affect this connection. See [OpenAI's WebRTC WARP guide](https://developers.openai.com/api/docs/guides/realtime-webrtc-warp).
 
-**Standby.** After 12 seconds of quiet, GPT-Live can pause inference. The orb dims and shows **Standby** on desktop and Android. The call stays connected and the microphone stays on unless muted. Just speak to wake Kate. [Standby costs less than active time](https://developers.openai.com/api/docs/models/gpt-live-1.1) and still counts toward the bill.
+**Standby.** After 12 seconds of quiet, GPT-Live can pause inference. The orb dims and shows **Standby** on desktop and Android. The call stays connected and the microphone stays on unless muted. Just speak to wake Kate. [Standby costs less than active time](https://developers.openai.com/api/docs/models/gpt-live-1.2) and still counts toward the bill.
 
 Overseer sets speech wake at Live's default threshold of 0.5 when opening the call. These are fixed call settings, independent of turn detection and noise reduction. A handoff from Live keeps it awake for the operator's answer, including through long gaps between hums. If Overseer had to start work on its own and Live is already asleep, the answer waits for speech. See the [standby call measurements](docs/spikes/live-standby-2026-12-14.md).
 

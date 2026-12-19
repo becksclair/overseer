@@ -3,7 +3,7 @@
  * 1. Benchmarks tool-free OpenAI Responses multimodal models (`store: false`, `tools: []`) on
  *    representative synthetic Mac window fixtures (UI layout, terminal stack trace, code diff,
  *    dense dashboard), comparing pixels-only vs. pixels + visible-only AX text.
- * 2. Probes GPT-Live (`gpt-live-1.1`) `session.commentary.append` with both a real `delegation_id`
+ * 2. Probes GPT-Live (`gpt-live-1.2`) `session.commentary.append` with both a real `delegation_id`
  *    and unsolicited `delegation_id: null`.
  * 3. Verifies ephemeral temp-file purge guarantees (`0600` temp PNG unlinked in `try/finally`).
  *
@@ -584,7 +584,7 @@ async function probeLiveCommentary(apiKey: string): Promise<LiveCommentaryProbeR
       type: "session.start",
       event_id: "evt_probe_start",
       session: {
-        model: "gpt-live-1.1",
+        model: "gpt-live-1.2",
         instructions: [
           "You are a concise voice assistant for Bex.",
           "When she asks about what is on her screen or computer, always delegate to the backend and wait.",

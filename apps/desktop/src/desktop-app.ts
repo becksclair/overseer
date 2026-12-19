@@ -372,6 +372,7 @@ const personaSelect = element<HTMLSelectElement>("#settings-persona");
 const voiceField = element<HTMLElement>("#settings-voice-field");
 const voiceSelect = element<HTMLSelectElement>("#settings-voice");
 const modelSelect = element<HTMLSelectElement>("#settings-model");
+const speechEagernessSelect = element<HTMLSelectElement>("#settings-speech-eagerness");
 const effortSelect = element<HTMLSelectElement>("#settings-effort");
 const cameraSettingsFieldset = element<HTMLFieldSetElement>("#camera-settings-form");
 const cameraEnabledInput = element<HTMLInputElement>("#settings-camera-enabled");
@@ -1147,6 +1148,14 @@ async function loadSettings() {
   modelSelect.replaceChildren();
   for (const model of capabilities.realtime.models.filter((modelEntry) => modelEntry.selectable))
     option(modelSelect, model.id, `${model.label} (${model.id})`);
+  speechEagernessSelect.replaceChildren();
+  const speechEagerness = capabilities.realtime.speech_eagerness;
+  for (const pacing of speechEagerness.options)
+    option(
+      speechEagernessSelect,
+      pacing.id,
+      `${pacing.label}${pacing.id === speechEagerness.default ? " (default)" : ""}`,
+    );
   const reasoning = operatorReasoningChoice(
     defaults.settings.operator,
     capabilities.operator,
@@ -1157,10 +1166,13 @@ async function loadSettings() {
   for (const effort of reasoning?.values ?? []) option(effortSelect, effort, effortLabel(effort));
   effortSelect.disabled = !reasoning;
   modelSelect.value = defaults.settings.realtime.model;
+  speechEagernessSelect.value =
+    defaults.settings.realtime.speech_eagerness ?? speechEagerness.default;
   personaSelect.value = defaults.settings.persona_id;
   syncVoiceOptions(defaults.settings.persona_id, defaults.settings.realtime.voice);
   if (reasoning) effortSelect.value = reasoning.value;
-  for (const select of [personaSelect, modelSelect, effortSelect]) refreshEnhancedSelect(select);
+  for (const select of [personaSelect, modelSelect, speechEagernessSelect, effortSelect])
+    refreshEnhancedSelect(select);
   if (!identity && sessionSelection.mode === "new") setActiveAssistantName(defaultPersonaName());
   defaultsForm.hidden = false;
   setSettingsStatus("");
@@ -4195,6 +4207,8 @@ defaultsForm.addEventListener("submit", (event) => {
     realtime: {
       ...restRealtime,
       model: modelSelect.value as VoiceSettings["realtime"]["model"],
+      speech_eagerness:
+        speechEagernessSelect.value as VoiceSettings["realtime"]["speech_eagerness"],
       ...(selectedVoice ? { voice: selectedVoice } : {}),
     },
     operator: reasoningOptionId

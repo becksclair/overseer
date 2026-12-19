@@ -301,7 +301,7 @@ async function main(): Promise<void> {
       const run = `affect-live-${sequenceId}`;
       ledger.record({
         run,
-        model: "gpt-live-1.1",
+        model: "gpt-live-1.2",
         calls: 2,
         usd: spoken * 2 * USD_PER_VOICE_MINUTE,
         estimated: true,

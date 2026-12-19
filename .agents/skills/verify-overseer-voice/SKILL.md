@@ -5,7 +5,7 @@ description: Run a real Overseer voice call with no human and no microphone - sp
 
 # Verify Overseer voice
 
-`bun run voice:selftest` places a real call: real OpenAI GPT-Live session (`gpt-live-1.1`), real
+`bun run voice:selftest` places a real call: real OpenAI GPT-Live session (`gpt-live-1.2`), real
 T3 Code operator thread, real desktop app. Only the microphone is replaced. It is isolated from the user's own
 Overseer: its own daemon port, ledger and control token, and its own Electron profile.
 

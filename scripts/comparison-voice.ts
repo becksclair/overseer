@@ -192,7 +192,7 @@ export function voiceTrial(
       if (
         url === "https://api.openai.com/v1/live/sessions" &&
         !settle &&
-        body.session.model === "gpt-live-1.1" &&
+        body.session.model === "gpt-live-1.2" &&
         !body.session.store &&
         body.session.idle_timeout_s === 12 &&
         body.session.wake_policy?.type === "speech"

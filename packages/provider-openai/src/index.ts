@@ -1,5 +1,5 @@
 /**
- * OpenAI GPT-Live gateway (`gpt-live-1.1`).
+ * OpenAI GPT-Live gateway (`gpt-live-1.2`).
  *
  * The client carries the call's audio over WebRTC. This gateway creates the Live session for it,
  * attaches to the session server-side, and turns what happens in the call into the operator
@@ -19,6 +19,7 @@ import {
   SpokenFarewell,
   type OPENAI_WEBRTC_DATA_CHANNEL_ID,
   type ContextSnapshot,
+  type OpenAiSpeechEagerness,
   type VoiceLocale,
   type VoiceSettings,
 } from "@overseer/protocol";
@@ -108,7 +109,7 @@ export {
 } from "./client.ts";
 export { openAiPrompts, OPENAI_LIVE_PROMPTS, type OpenAiLivePrompts } from "./prompts/index.ts";
 
-export const OPENAI_LIVE_MODEL = "gpt-live-1.1";
+export const OPENAI_LIVE_MODEL = "gpt-live-1.2";
 export const MAX_OPENAI_SDP_CHARS = 1_000_000;
 /** Commentary and context appends take up to 500 tokens; stay well inside that. */
 const MAX_APPEND_CHARS = 1_600;
@@ -726,6 +727,8 @@ type ActiveCall = {
   mobile: boolean;
   /** Session channel (`phone_call` for SkyPhone calls, `standard` otherwise). */
   sessionChannel: "standard" | "phone_call";
+  /** Startup-only GPT-Live reply pacing configured for this session. */
+  speechEagerness?: OpenAiSpeechEagerness;
   /** Per-call audio recording flag; strictly false for production SkyPhone calls and explicit opt-outs. */
   recordCall: boolean;
   locale: VoiceLocale;
@@ -984,7 +987,10 @@ async function postLiveOffer(
       throw new Error(`Live session creation HTTP ${response.status}: ${detail.slice(0, 300)}`);
     }
     readingAnswer = true;
-    return (await response.json()) as { session?: { id?: unknown }; transport?: { sdp?: unknown } };
+    return (await response.json()) as {
+      session?: { id?: unknown; speech_eagerness?: unknown };
+      transport?: { sdp?: unknown };
+    };
   } finally {
     clearTimeout(drainTimeout);
     signal.removeEventListener("abort", abort);
@@ -1233,6 +1239,8 @@ export class OpenAiLiveGateway {
     dcid?: typeof OPENAI_WEBRTC_DATA_CHANNEL_ID;
     /** Present for SkyPhone calls; forces per-call audio recording off unless explicit selftest opt-in is enabled. */
     sessionChannel?: "standard" | "phone_call";
+    /** Startup-only GPT-Live reply pacing; defaults to `low` for phone calls and model default otherwise. */
+    speechEagerness?: OpenAiSpeechEagerness;
     /** Explicit per-call recording opt-out; `false` always disables OpenAI call audio storage & WAV fetch. */
     recordCalls?: boolean;
     /** Android identifies the logical call even when it calls right back on the same thread. */
@@ -1297,11 +1305,16 @@ export class OpenAiLiveGateway {
     } else if (this.calls.has(input.voiceSessionId) || this.creating.has(input.voiceSessionId)) {
       throw new Error("voice session already has an active call");
     }
+    const effectiveSpeechEagerness =
+      input.speechEagerness ??
+      swapFrom?.speechEagerness ??
+      ((input.sessionChannel ?? swapFrom?.sessionChannel) === "phone_call" ? "low" : undefined);
     this.diagnose(input, "call.start", {
       device: input.callDevice?.kind,
       voice: input.persona.voice,
       reconnect: !!input.isMediaReconnect,
       ...(swapMode ? { analysisSwap: swapMode } : {}),
+      ...(effectiveSpeechEagerness ? { speech_eagerness: effectiveSpeechEagerness } : {}),
     });
     let snapshot: ContextSnapshot | undefined;
     if (input.contextSnapshot !== undefined) {
@@ -1459,6 +1472,7 @@ export class OpenAiLiveGateway {
         JSON.stringify({
           session: {
             model: OPENAI_LIVE_MODEL,
+            ...(effectiveSpeechEagerness ? { speech_eagerness: effectiveSpeechEagerness } : {}),
             wake_policy: { type: "speech", vad_threshold: 0.5 },
             idle_timeout_s: 12,
             instructions,
@@ -1505,6 +1519,7 @@ export class OpenAiLiveGateway {
         providerSessionId,
         startedAt: Math.max(Date.now(), (swapFrom?.startedAt ?? 0) + 1),
         sessionChannel: effectiveSessionChannel,
+        ...(effectiveSpeechEagerness ? { speechEagerness: effectiveSpeechEagerness } : {}),
         recordCall,
         locale,
         assistantName: input.persona.assistantName,
@@ -2027,6 +2042,12 @@ export class OpenAiLiveGateway {
           ...(typeof args.pauseMs === "number" ? { pauseMs: args.pauseMs } : {}),
         }),
       ).catch((error) => this.opts.onError?.(error));
+    } else if (event.type === "session.started") {
+      if (typeof event.session?.speech_eagerness === "string")
+        this.diagnose(call, "session.started", {
+          speech_eagerness: event.session.speech_eagerness,
+        });
+      else this.diagnose(call, "session.started");
     } else if (event.type === "session.paused" || event.type === "session.resumed")
       this.setStandby(call, event.type === "session.paused", event.event_id);
     else if (event.type === "session.usage.updated") this.usage(call, event);

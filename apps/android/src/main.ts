@@ -3619,6 +3619,20 @@ async function loadSettings() {
           ),
         ),
       );
+    const speechEagerness = document.createElement("select");
+    const speechEagernessCapabilities = capabilities.realtime.speech_eagerness;
+    speechEagernessCapabilities.options.forEach((item) =>
+      speechEagerness.add(
+        new Option(
+          `${item.label}${item.id === speechEagernessCapabilities.default ? " (default)" : ""}`,
+          item.id,
+          item.id ===
+            (defaults.settings.realtime.speech_eagerness ?? speechEagernessCapabilities.default),
+          item.id ===
+            (defaults.settings.realtime.speech_eagerness ?? speechEagernessCapabilities.default),
+        ),
+      ),
+    );
     const effort = document.createElement("select");
     const reasoning = operatorReasoningChoice(
       defaults.settings.operator,
@@ -3640,6 +3654,7 @@ async function loadSettings() {
       labelled("Persona", persona),
       voiceField,
       labelled("Voice model", model),
+      labelled("Reply pacing", speechEagerness),
       labelled("Operator effort", effort),
     );
     const save = document.createElement("button");
@@ -3669,6 +3684,8 @@ async function loadSettings() {
             realtime: {
               ...restRealtime,
               model: model.value as VoiceSettings["realtime"]["model"],
+              speech_eagerness:
+                speechEagerness.value as VoiceSettings["realtime"]["speech_eagerness"],
               ...(selectedVoice ? { voice: selectedVoice } : {}),
             },
             operator: reasoning
@@ -3712,6 +3729,7 @@ async function loadSettings() {
       }
       render();
     });
+    enhanceNativeSelects(form);
     root.append(form);
   };
   render();

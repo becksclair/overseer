@@ -49,6 +49,7 @@
  *   --no-build             reuse apps/desktop/dist instead of rebuilding it
  *   --no-record            do not record the call (by default OpenAI stores the call for 30
  *                          days and its audio is saved next to the report as recording.m4a)
+ *   --speech-eagerness <v> GPT-Live reply pacing: low, medium, or high
  *   --session-channel <c>  optional session channel: standard (default) or phone_call
  *   --caller-number <e164> optional E.164 caller ID hint for phone_call evals (e.g. +34600000101)
  *   --call-direction <dir> optional phone_call direction: inbound (default) or outbound
@@ -76,10 +77,12 @@ import {
   e164PhoneNumberSchema,
   formatOpenAiLiveVoice,
   forLocale,
+  openAiSpeechEagernessSchema,
   phoneCallDirectionSchema,
   phoneLinePassphraseInputSchema,
   resolveVoiceLocale,
   resolveVoiceOptionOutputGainDb,
+  type OpenAiSpeechEagerness,
   type PersonaVoiceOption,
   type PhoneCallDirection,
   type PhoneLineSettings,
@@ -218,6 +221,7 @@ export type VoiceSelftestOptions = {
   seedPlugins: string[];
   build: boolean;
   record: boolean;
+  speechEagerness: OpenAiSpeechEagerness | undefined;
   sessionChannel: SessionChannel | undefined;
   callerNumber: string | undefined;
   callDirection: PhoneCallDirection | undefined;
@@ -273,6 +277,17 @@ export function parseVoiceSelftestOptions(argv: string[]): VoiceSelftestOptions 
       );
     }
     sessionChannel = parsed.data;
+  }
+  const rawSpeechEagerness = values.get("--speech-eagerness");
+  let speechEagerness: OpenAiSpeechEagerness | undefined;
+  if (rawSpeechEagerness !== undefined) {
+    const parsed = openAiSpeechEagernessSchema.safeParse(rawSpeechEagerness);
+    if (!parsed.success) {
+      throw new Error(
+        `Unsupported --speech-eagerness "${rawSpeechEagerness}". Expected one of: low, medium, high`,
+      );
+    }
+    speechEagerness = parsed.data;
   }
   const rawCaller = values.get("--caller-number");
   let callerNumber: string | undefined;
@@ -375,6 +390,7 @@ export function parseVoiceSelftestOptions(argv: string[]): VoiceSelftestOptions 
     seedPlugins: seedPlugins.filter((name) => name.trim().length > 0),
     build: !flags.has("--no-build"),
     record: !flags.has("--no-record"),
+    speechEagerness,
     sessionChannel,
     callerNumber,
     callDirection,
@@ -1707,7 +1723,7 @@ export function partnerSessionPayload(partner: PartnerSessionInput) {
   const resolvedVoice = resolvePartnerVoice(partner.voice, locale);
   return {
     session: {
-      model: "gpt-live-1.1",
+      model: "gpt-live-1.2",
       // Only the main call is recorded. It already has both voices.
       store: false,
       instructions: framing.instructions(scene, assistantName),
@@ -1941,7 +1957,11 @@ export async function placeCall(
     const personaMeta = capabilities.personas.find((persona) => persona.id === targetPersonaId);
     if (!personaMeta) throw new Error(`Unknown persona "${targetPersonaId}"`);
     const personaLocale = resolveVoiceLocale(personaMeta.language);
-    if (selected.persona !== undefined || selected.personaVoice !== undefined) {
+    if (
+      selected.persona !== undefined ||
+      selected.personaVoice !== undefined ||
+      selected.speechEagerness !== undefined
+    ) {
       const { voice: _drop, ...restRealtime } = defaults.settings.realtime;
       const patchRes = await fetch(`http://127.0.0.1:${controlPort}/v1/settings/defaults`, {
         method: "PATCH",
@@ -1954,6 +1974,7 @@ export async function placeCall(
             realtime: {
               ...restRealtime,
               ...(selected.personaVoice ? { voice: selected.personaVoice } : {}),
+              ...(selected.speechEagerness ? { speech_eagerness: selected.speechEagerness } : {}),
             },
           },
         }),
@@ -1976,6 +1997,7 @@ export async function placeCall(
       ...(selected.personaVoice ? { voice: selected.personaVoice } : {}),
       ...(personaOutputGainDb !== 0 ? { outputGainDb: personaOutputGainDb } : {}),
     };
+    if (selected.speechEagerness) report.speechEagerness = selected.speechEagerness;
     const assistantName = personaMeta.displayName.trim() || "Kate";
     const partnerLocale = selected.partnerLang ?? personaLocale;
     const partnerConfig = selected.partner

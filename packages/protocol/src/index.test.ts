@@ -7,6 +7,10 @@ import {
   DRIVE_LOOKUP_INSTRUCTION,
   WINDOW_LOOKUP_INSTRUCTION,
   DEFAULT_VOICE_SETTINGS,
+  OPENAI_REALTIME_MODELS,
+  LEGACY_OPENAI_REALTIME_MODELS,
+  OPENAI_SPEECH_EAGERNESS,
+  SETTINGS_CAPABILITIES_BASE,
   geminiEnabled,
   operatorReasoningChoice,
   contextSnapshotRequestSchema,
@@ -1550,6 +1554,59 @@ describe("voice settings contract", () => {
     expect(() => selectableVoiceSettingsSchema.parse(legacy)).toThrow(
       "Realtime model is not selectable",
     );
+  });
+
+  test("selects gpt-live-1.2 with optional speech_eagerness and keeps gpt-live-1.1 legacy-only", () => {
+    expect(OPENAI_REALTIME_MODELS).toEqual(["gpt-live-1.2"]);
+    expect(LEGACY_OPENAI_REALTIME_MODELS).toContain("gpt-live-1.1");
+    expect(OPENAI_SPEECH_EAGERNESS).toEqual(["low", "medium", "high"]);
+    expect(DEFAULT_VOICE_SETTINGS.realtime.model).toBe("gpt-live-1.2");
+    const parsedDefault = voiceSettingsSchema.parse(DEFAULT_VOICE_SETTINGS);
+    expect(parsedDefault.realtime.speech_eagerness).toBeUndefined();
+    expect(
+      voiceSettingsSchema.parse({
+        ...DEFAULT_VOICE_SETTINGS,
+        realtime: { ...DEFAULT_VOICE_SETTINGS.realtime, speech_eagerness: "high" },
+      }).realtime.speech_eagerness,
+    ).toBe("high");
+    expect(() =>
+      voiceSettingsSchema.parse({
+        ...DEFAULT_VOICE_SETTINGS,
+        realtime: { ...DEFAULT_VOICE_SETTINGS.realtime, speech_eagerness: "extreme" },
+      }),
+    ).toThrow();
+    const legacyLive = {
+      ...DEFAULT_VOICE_SETTINGS,
+      realtime: { ...DEFAULT_VOICE_SETTINGS.realtime, model: "gpt-live-1.1" },
+    };
+    expect(voiceSettingsSchema.parse(legacyLive).realtime.model).toBe("gpt-live-1.1");
+    expect(() => selectableVoiceSettingsSchema.parse(legacyLive)).toThrow(
+      "Realtime model is not selectable",
+    );
+    const capabilities = settingsCapabilitiesSchema.parse({
+      ...SETTINGS_CAPABILITIES_BASE,
+      personas: [{ id: "sky", displayName: "Sky", revision: 1, description: "Sky" }],
+      operator: {
+        runtime_modes: ["full-access", "auto-accept-edits"],
+        available: false,
+        providers: [],
+      },
+    });
+    expect(capabilities.realtime.models).toEqual([
+      {
+        id: "gpt-live-1.2",
+        label: "GPT-Live 1.2",
+        description: "Full-duplex voice and live video model.",
+        selectable: true,
+      },
+    ]);
+    expect(capabilities.realtime.speech_eagerness.default).toBe("medium");
+    expect(capabilities.realtime.speech_eagerness.options.map((option) => option.id)).toEqual([
+      "low",
+      "medium",
+      "high",
+    ]);
+    expect(capabilities.application.new_session).toContain("realtime.speech_eagerness");
   });
 
   test("validates the shared daemon response shape", () => {

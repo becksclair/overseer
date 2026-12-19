@@ -22,6 +22,7 @@ import {
   createRegisterJudge,
   createReplyJudge,
   createWatchTriage,
+  OPENAI_LIVE_MODEL,
   OpenAiLiveGateway,
 } from "@overseer/provider-openai";
 import projectPackage from "../../../package.json";
@@ -1128,6 +1129,7 @@ async function startDaemon(
           ledger.usage.upsertVoiceUsage({
             voiceSessionId: session,
             providerSessionId,
+            model: OPENAI_LIVE_MODEL,
             seconds,
             activeSeconds,
             pausedSeconds,

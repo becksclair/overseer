@@ -842,8 +842,9 @@ export const SETTINGS_SCHEMA_VERSION = 3 as const;
 export const OPENAI_WEBRTC_DATA_CHANNEL_ID = 4 as const;
 /** The voice model runs on OpenAI's GPT-Live API; the Realtime models are kept only so stored
  *  settings from before the move still parse. */
-export const OPENAI_REALTIME_MODELS = ["gpt-live-1.1"] as const;
+export const OPENAI_REALTIME_MODELS = ["gpt-live-1.2"] as const;
 export const LEGACY_OPENAI_REALTIME_MODELS = [
+  "gpt-live-1.1",
   "gpt-realtime-2.1",
   "gpt-realtime-2.1-mini",
   "gpt-realtime",
@@ -854,6 +855,10 @@ export const openAiRealtimeModelSchema = z.enum([
   ...LEGACY_OPENAI_REALTIME_MODELS,
 ]);
 export const selectableOpenAiRealtimeModelSchema = z.enum(OPENAI_REALTIME_MODELS);
+export const OPENAI_SPEECH_EAGERNESS = ["low", "medium", "high"] as const;
+export const openAiSpeechEagernessSchema = z.enum(OPENAI_SPEECH_EAGERNESS);
+export type OpenAiSpeechEagerness = z.infer<typeof openAiSpeechEagernessSchema>;
+export const DEFAULT_OPENAI_SPEECH_EAGERNESS: OpenAiSpeechEagerness = "medium";
 const operatorOptionValueSchema = z.union([z.string().min(1).max(256), z.number(), z.boolean()]);
 export const OPERATOR_RUNTIME_MODES = ["full-access", "auto-accept-edits"] as const;
 /** A model on a T3 Code provider instance, with that model's options (for example effort). */
@@ -888,6 +893,7 @@ export const voiceSettingsSchema = z
           .string()
           .regex(/^[a-z][a-z0-9_-]{0,63}$/)
           .optional(),
+        speech_eagerness: openAiSpeechEagernessSchema.optional(),
       })
       .strict(),
     operator: operatorSettingsSchema,
@@ -917,7 +923,7 @@ export const DEFAULT_VOICE_SETTINGS = {
   persona_id: "sky",
   realtime: {
     provider: "openai",
-    model: "gpt-live-1.1",
+    model: "gpt-live-1.2",
   },
   operator: DEFAULT_OPERATOR_SETTINGS,
 } as const satisfies VoiceSettings;
@@ -928,12 +934,32 @@ export const SETTINGS_CAPABILITIES_BASE = {
     providers: ["openai"],
     models: [
       {
-        id: "gpt-live-1.1",
-        label: "GPT-Live 1.1",
-        description: "Full-duplex voice model that listens while it speaks.",
+        id: "gpt-live-1.2",
+        label: "GPT-Live 1.2",
+        description: "Full-duplex voice and live video model.",
         selectable: true,
       },
     ],
+    speech_eagerness: {
+      default: DEFAULT_OPENAI_SPEECH_EAGERNESS,
+      options: [
+        {
+          id: "low",
+          label: "Patient",
+          description: "Waits longer before replying.",
+        },
+        {
+          id: "medium",
+          label: "Balanced",
+          description: "Natural conversational pacing.",
+        },
+        {
+          id: "high",
+          label: "Snappy",
+          description: "Replies sooner when you finish speaking.",
+        },
+      ],
+    },
   },
   application: {
     live: [],
@@ -942,6 +968,7 @@ export const SETTINGS_CAPABILITIES_BASE = {
       "realtime.provider",
       "realtime.model",
       "realtime.voice",
+      "realtime.speech_eagerness",
       "operator.provider_instance_id",
       "operator.model",
       "operator.options",
@@ -1005,6 +1032,22 @@ export const settingsCapabilitiesSchema = z
             })
             .strict(),
         ),
+        speech_eagerness: z
+          .object({
+            default: openAiSpeechEagernessSchema,
+            options: z
+              .array(
+                z
+                  .object({
+                    id: openAiSpeechEagernessSchema,
+                    label: z.string().min(1),
+                    description: z.string().min(1),
+                  })
+                  .strict(),
+              )
+              .min(1),
+          })
+          .strict(),
       })
       .strict(),
     /** Live T3 Code catalog; `available` is false when T3 could not be reached. */

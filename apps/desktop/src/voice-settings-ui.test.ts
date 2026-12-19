@@ -69,6 +69,21 @@ describe("Voice settings UI", () => {
     expect(androidMain).toContain("thread.identity?.persona.displayName");
   });
 
+  test("offers Reply pacing backed by realtime.speech_eagerness on desktop and Android", () => {
+    const html = readFileSync(join(desktopRoot, "renderer.html"), "utf8");
+    const desktopSource = readFileSync(join(desktopRoot, "src/desktop-app.ts"), "utf8");
+    const androidMain = readFileSync(join(androidRoot, "src/main.ts"), "utf8");
+
+    expect(html).toContain('id="settings-speech-eagerness"');
+    expect(html).toContain("realtime.speech_eagerness");
+    expect(desktopSource).toContain("speechEagernessSelect");
+    expect(desktopSource).toContain("capabilities.realtime.speech_eagerness");
+    expect(desktopSource).toMatch(/speech_eagerness:\s*\n?\s*speechEagernessSelect\.value/);
+    expect(androidMain).toContain('labelled("Reply pacing", speechEagerness)');
+    expect(androidMain).toContain("capabilities.realtime.speech_eagerness");
+    expect(androidMain).toMatch(/speech_eagerness:\s*\n?\s*speechEagerness\.value/);
+  });
+
   test("ChatTimeline exposes a live assistant-name setter", () => {
     const source = readFileSync(
       join(desktopRoot, "../../packages/ui/src/chat/timeline.tsx"),
