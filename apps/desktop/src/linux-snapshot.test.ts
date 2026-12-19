@@ -1130,6 +1130,52 @@ describe("readLinuxSelectedText", () => {
       });
     }
   });
+
+  test("blocks password managers even when compositor app_id is generic electron or a wrapper", async () => {
+    for (const [appId, wmClass] of [
+      ["electron", "Bitwarden"],
+      ["electron35", "1Password"],
+      ["com.custom.wrapper", "Bitwarden"],
+    ] as const) {
+      const dir = await makeTempDir("overseer-sky-electron-secret-");
+      const row = linuxWindow({
+        window_id: "0x601",
+        pid: 601,
+        app_id: appId,
+        wm_class: wmClass,
+        title: "Vault",
+        focused: true,
+        bounds: { x: 0, y: 0, width: 600, height: 500 },
+      });
+      const stub = await startSkyCuaStub(dir, (request) => {
+        if (request.type === "focused_window") {
+          return { type: "focused_window", window: row };
+        }
+        return { type: "list_windows", windows: [row] };
+      });
+      const runtime = { resolveSocket: () => stub.socketPath };
+
+      await expect(listEligibleLinuxWindows({ excludePid: 999, runtime })).resolves.toEqual({
+        status: "ok",
+        windows: [],
+      });
+      await expect(
+        captureLinuxWindowSnapshot({ excludePid: 999, allowMessaging: true, runtime }),
+      ).resolves.toMatchObject({ status: "unavailable", reason: "denied_app" });
+      await expect(
+        captureLinuxRegionSnapshot({
+          excludePid: 999,
+          rect: { x: 10, y: 10, width: 100, height: 100 },
+          allowMessaging: true,
+          runtime,
+        }),
+      ).resolves.toMatchObject({ status: "unavailable", reason: "denied_app" });
+      await expect(readLinuxSelectedText({ excludePid: 999, runtime })).resolves.toMatchObject({
+        status: "unavailable",
+        reason: "denied_app",
+      });
+    }
+  });
 });
 
 describe("desktop-snapshot Linux dispatch", () => {

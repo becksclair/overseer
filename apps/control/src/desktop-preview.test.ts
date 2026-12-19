@@ -332,3 +332,20 @@ test("recognizes both Overseer app ids and Linux password managers", () => {
     expect(SECRET_APPS.has(app)).toBe(true);
   }
 });
+
+test("resolves Linux password manager wm_class even when app_id is generic electron or a wrapper", async () => {
+  jest.useFakeTimers();
+  for (const [appId, wmClass] of [
+    ["electron", "Bitwarden"],
+    ["com.custom.wrapper", "1Password"],
+  ] as const) {
+    preview = createDesktopPreview({
+      query: async () => reply(linuxRow({ app_id: appId, wm_class: wmClass, title: "Vault" })),
+    });
+    preview.start(current);
+    await advance(0);
+    expect(preview.latest()?.appId).toBe(wmClass);
+    expect(SECRET_APPS.has(preview.latest()!.appId.toLowerCase())).toBe(true);
+    preview.stop();
+  }
+});

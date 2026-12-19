@@ -7,6 +7,7 @@ import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import {
+  linuxDesktopAppIdCandidates,
   normalizeDesktopAppId,
   resolveLinuxDesktopAppId,
   stableDesktopWindowId,
@@ -40,6 +41,9 @@ export interface LinuxSkyCuaWindow {
   id: number;
   pid: number;
   bundleId: string;
+  /** Every normalized identity candidate (`app_id` and `wm_class`) for fail-closed policy checks. */
+  candidateBundleIds: string[];
+  rawAppId?: string;
   ownerName: string;
   title: string;
   focused: boolean;
@@ -332,7 +336,8 @@ export function parseLinuxSkyCuaWindow(raw: unknown): LinuxSkyCuaWindow | undefi
   if (!nativeWindowId || !id || !pid) return undefined;
   const rawAppId = typeof item.app_id === "string" ? item.app_id : undefined;
   const rawWmClass = typeof item.wm_class === "string" ? item.wm_class : undefined;
-  const bundleId = resolveLinuxDesktopAppId(rawAppId, rawWmClass, nativeWindowId);
+  const candidateBundleIds = linuxDesktopAppIdCandidates(rawAppId, rawWmClass, nativeWindowId);
+  const bundleId = candidateBundleIds[0];
   if (!bundleId) return undefined;
   const ownerName = cleanText(rawWmClass || rawAppId || bundleId, 160);
   if (!ownerName) return undefined;
@@ -365,6 +370,8 @@ export function parseLinuxSkyCuaWindow(raw: unknown): LinuxSkyCuaWindow | undefi
     id,
     pid,
     bundleId,
+    candidateBundleIds,
+    ...(rawAppId?.trim() ? { rawAppId: rawAppId.trim() } : {}),
     ownerName,
     title,
     focused: item.focused === true,
@@ -401,12 +408,63 @@ function isTinyHelperWindow(win: LinuxSkyCuaWindow): boolean {
   );
 }
 
-function isOwnOrChromeWindow(win: LinuxSkyCuaWindow, excludePid?: number): boolean {
+function evaluateLinuxWindowListEligibility(
+  win: LinuxSkyCuaWindow,
+  options: { excludePid?: number; policy?: MacSnapshotPolicy },
+) {
+  for (const bundleId of win.candidateBundleIds) {
+    const verdict = evaluateWindowListEligibility(
+      {
+        pid: win.pid,
+        id: win.id,
+        bundleId,
+        ownerName: win.ownerName,
+        title: win.title,
+      },
+      options,
+    );
+    if (!verdict.allowed) return verdict;
+  }
+  return { allowed: true as const };
+}
+
+function evaluateLinuxSnapshotEligibility(
+  win: LinuxSkyCuaWindow,
+  options: { allowMessaging: boolean; policy?: MacSnapshotPolicy },
+) {
+  for (const bundleId of win.candidateBundleIds) {
+    const verdict = evaluateSnapshotEligibility({
+      bundleId,
+      ownerName: win.ownerName,
+      title: win.title,
+      allowMessaging: options.allowMessaging,
+      policy: options.policy,
+    });
+    if (!verdict.allowed) return verdict;
+  }
+  return { allowed: true as const };
+}
+
+function isOwnOrChromeWindow(
+  win: LinuxSkyCuaWindow,
+  excludePid?: number,
+  policy?: MacSnapshotPolicy,
+): boolean {
   if (excludePid !== undefined && win.pid === excludePid) return true;
-  const lower = win.bundleId.toLowerCase();
-  if (OWN_APP_BUNDLES.has(lower) || SYSTEM_CHROME_BUNDLES.has(lower)) return true;
-  if (SYSTEM_CHROME_OWNERS.has(win.ownerName)) return true;
-  return false;
+  if (win.candidateBundleIds.some((id) => OWN_APP_BUNDLES.has(id.toLowerCase()))) return true;
+  const looksLikeChrome =
+    win.candidateBundleIds.some((id) => SYSTEM_CHROME_BUNDLES.has(id.toLowerCase())) ||
+    SYSTEM_CHROME_OWNERS.has(win.ownerName);
+  if (!looksLikeChrome) return false;
+  // Never let a denied/messaging/browser `wm_class` hide behind a system-chrome `app_id`.
+  const restrictionCheck = evaluateLinuxSnapshotEligibility(win, {
+    allowMessaging: false,
+    policy: {
+      deniedBundles: policy?.deniedBundles,
+      deniedDomains: policy?.deniedDomains,
+    },
+  });
+  return restrictionCheck.allowed;
 }
 
 async function queryLinuxWindows(
@@ -493,16 +551,10 @@ export async function listEligibleLinuxWindows(options: {
   const seen = new Set<string>();
   for (const win of listed.windows) {
     if (eligible.length >= MAX_LISTED_WINDOWS) break;
-    const verdict = evaluateWindowListEligibility(
-      {
-        pid: win.pid,
-        id: win.id,
-        bundleId: win.bundleId,
-        ownerName: win.ownerName,
-        title: win.title,
-      },
-      { excludePid: options.excludePid, policy: options.policy },
-    );
+    const verdict = evaluateLinuxWindowListEligibility(win, {
+      excludePid: options.excludePid,
+      policy: options.policy,
+    });
     if (!verdict.allowed) continue;
     const key = `${win.pid}:${win.id}`;
     if (seen.has(key)) continue;
@@ -546,7 +598,9 @@ export async function captureLinuxWindowSnapshot(options: {
     };
   }
 
-  const candidates = listed.windows.filter((win) => !isOwnOrChromeWindow(win, options.excludePid));
+  const candidates = listed.windows.filter(
+    (win) => !isOwnOrChromeWindow(win, options.excludePid, options.policy),
+  );
   const target =
     (options.preferredPid !== undefined
       ? candidates.find((win) => win.pid === options.preferredPid)
@@ -571,10 +625,7 @@ export async function captureLinuxWindowSnapshot(options: {
     };
   }
 
-  const verdict = evaluateSnapshotEligibility({
-    bundleId: target.bundleId,
-    ownerName: target.ownerName,
-    title: target.title,
+  const verdict = evaluateLinuxSnapshotEligibility(target, {
     allowMessaging: options.allowMessaging,
     policy: options.policy,
   });
@@ -629,7 +680,12 @@ export async function captureLinuxWindowSnapshot(options: {
       application?.app_id === "" ||
       (typeof application.app_id === "string" &&
         (application.app_id === target.bundleId ||
-          normalizeDesktopAppId(application.app_id) === target.bundleId ||
+          (target.rawAppId !== undefined && application.app_id === target.rawAppId) ||
+          target.candidateBundleIds.some(
+            (candidate) =>
+              candidate.toLowerCase() ===
+              (normalizeDesktopAppId(application.app_id as string)?.toLowerCase() ?? ""),
+          ) ||
           application.app_id === target.nativeWindowId));
     if (
       (response as { type?: unknown })?.type !== "appshot_capture" ||
@@ -781,7 +837,7 @@ export async function captureLinuxRegionSnapshot(options: {
       }
     }
     for (const win of listed.windows) {
-      if (isOwnOrChromeWindow(win, options.excludePid)) continue;
+      if (isOwnOrChromeWindow(win, options.excludePid, options.policy)) continue;
       // Treat windows with missing/non-positive compositor bounds as potentially overlapping `rect`.
       const overlaps = !win.hasVerifiedBounds || rectsOverlap(rect, win.bounds);
       if (!overlaps) continue;
@@ -793,6 +849,11 @@ export async function captureLinuxRegionSnapshot(options: {
             "Could not verify overlapping window title against your denylist; declined fail-closed.",
         };
       }
+      const verdict = evaluateLinuxSnapshotEligibility(win, {
+        allowMessaging: options.allowMessaging,
+        policy: options.policy,
+      });
+      if (!verdict.allowed) return verdict;
     }
     return evaluateRegionEligibility(
       rect,
@@ -839,7 +900,7 @@ export async function captureLinuxRegionSnapshot(options: {
       };
     }
     for (const win of listed.windows) {
-      if (isOwnOrChromeWindow(win, options.excludePid)) continue;
+      if (isOwnOrChromeWindow(win, options.excludePid, options.policy)) continue;
       if (hasDeniedTitles && !win.title.trim()) {
         return {
           allowed: false as const,
@@ -848,10 +909,7 @@ export async function captureLinuxRegionSnapshot(options: {
             "Could not verify a visible window title against your denylist; declined fail-closed.",
         };
       }
-      const verdict = evaluateSnapshotEligibility({
-        bundleId: win.bundleId,
-        ownerName: win.ownerName,
-        title: win.title,
+      const verdict = evaluateLinuxSnapshotEligibility(win, {
         allowMessaging: options.allowMessaging,
         policy: options.policy,
       });
@@ -1179,7 +1237,7 @@ export async function readLinuxSelectedText(options: {
   }
   const { window: before, socketPath } = beforeQuery;
 
-  if (isOwnOrChromeWindow(before, options.excludePid)) {
+  if (isOwnOrChromeWindow(before, options.excludePid, options.policy)) {
     return {
       status: "unavailable",
       reason: "no_selection",
@@ -1196,10 +1254,7 @@ export async function readLinuxSelectedText(options: {
     };
   }
 
-  const preVerdict = evaluateSnapshotEligibility({
-    bundleId: before.bundleId,
-    ownerName: before.ownerName,
-    title: before.title,
+  const preVerdict = evaluateLinuxSnapshotEligibility(before, {
     allowMessaging: false,
     policy: options.policy,
   });
@@ -1264,6 +1319,13 @@ export async function readLinuxSelectedText(options: {
   const appMatches =
     resolvedAppId === before.bundleId ||
     focusedApp.app_id === before.bundleId ||
+    (before.rawAppId !== undefined && focusedApp.app_id === before.rawAppId) ||
+    (typeof focusedApp.app_id === "string" &&
+      before.candidateBundleIds.some(
+        (candidate) =>
+          candidate.toLowerCase() ===
+          (normalizeDesktopAppId(focusedApp.app_id as string)?.toLowerCase() ?? ""),
+      )) ||
     focusedApp.app_id === before.nativeWindowId;
   if (focusedApp.pid !== before.pid || !handleMatches || !appMatches) {
     return {

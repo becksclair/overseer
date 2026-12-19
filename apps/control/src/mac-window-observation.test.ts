@@ -325,3 +325,38 @@ test("linux observation refuses a health answer for another socket", async () =>
   expect((error as Error).message).toBe("Window observation unavailable");
   expect(calls).toBe(0);
 });
+
+test.each([
+  ["generic electron app_id with Bitwarden wm_class", "electron", "Bitwarden", "Bitwarden"],
+  [
+    "wrapper app_id with 1Password wm_class",
+    "com.custom.wrapper",
+    "1Password",
+    "com.custom.wrapper",
+  ],
+] as const)(
+  "linux observation refuses password manager disguised behind %s",
+  async (_label, appId, wmClass, targetBundleId) => {
+    const fixture = setupLinux({
+      rows: [{ ...baseLinuxRow(), app_id: appId, wm_class: wmClass }],
+    });
+    let captures = 0;
+    const capture = linuxWindowObservation(
+      fixture.env,
+      home,
+      async () => {
+        captures++;
+        return new Uint8Array([9]);
+      },
+      async () => ({ type: "list_windows", windows: linuxRows }),
+    )!;
+    const error = await capture(
+      { ...linuxTarget, bundleId: targetBundleId },
+      new AbortController().signal,
+      () => true,
+    ).catch((reason: unknown) => reason);
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toBe("Window observation unavailable");
+    expect(captures).toBe(0);
+  },
+);

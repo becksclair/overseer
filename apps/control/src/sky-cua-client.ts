@@ -25,6 +25,8 @@ export type SkyCuaWindowTarget = {
   bundleId: string;
   /** Optional native compositor window ID (e.g. `kwin:{uuid}` on Linux Wayland). */
   nativeWindowId?: string;
+  /** Raw compositor `app_id` observed in `list_windows` when `bundleId` resolved from `wm_class`. */
+  nativeAppId?: string;
 };
 
 /** Resolves the installed sky-cua daemon socket path for macOS or Linux. */
@@ -111,7 +113,7 @@ const CAPTURE_BACKENDS = new Set([
 /** The response for exactly this request and window; every mismatch is a failed capture. */
 function captureSchema(
   requestId: string,
-  { pid, windowId, bundleId, nativeWindowId }: SkyCuaWindowTarget,
+  { pid, windowId, bundleId, nativeWindowId, nativeAppId }: SkyCuaWindowTarget,
 ) {
   const request = z.literal(requestId);
   const wireWindow = nativeWindowId ?? String(windowId);
@@ -124,6 +126,7 @@ function captureSchema(
             value === "" ||
             value === bundleId ||
             normalizeDesktopAppId(value) === bundleId ||
+            (nativeAppId !== undefined && value === nativeAppId) ||
             value === wireWindow,
         )
         .nullish()

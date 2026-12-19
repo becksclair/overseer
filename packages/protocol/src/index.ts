@@ -27,6 +27,7 @@ export type {
   BtwServerEvent,
 } from "./btw.ts";
 export {
+  linuxDesktopAppIdCandidates,
   normalizeDesktopAppId,
   resolveLinuxDesktopAppId,
   stableDesktopWindowId,

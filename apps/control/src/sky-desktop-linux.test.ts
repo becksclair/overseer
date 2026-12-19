@@ -451,6 +451,44 @@ test("linux input destroys socket immediately on abort and removes reported reje
       ),
     ).toEqual({ kind: "stale", code: "SnapshotStale" });
     expect(existsSync(freshPath)).toBe(false);
+
+    // Linux accessibility() (used by desktop_element) also withdraws immediately on abort.
+    const axReceived = Promise.withResolvers<void>();
+    const axClosed = Promise.withResolvers<void>();
+    const axSocket = join(runtime, "sky-cua", `abort-ax-${randomUUID()}.sock`);
+    const axServer = createServer((socket) => {
+      socket.on("error", () => undefined);
+      socket.on("end", () => axClosed.resolve());
+      socket.on("close", () => axClosed.resolve());
+      createInterface({ input: socket }).on("line", (line) => {
+        const req = JSON.parse(line) as Json;
+        if (req.type === "execute_action") axReceived.resolve();
+      });
+    });
+    await once(axServer.listen(axSocket), "listening");
+    chmodSync(axSocket, 0o600);
+    try {
+      const axNative = skyNative(axSocket, async () => {
+        throw new Error("Unexpected service wake");
+      });
+      const axAbort = new AbortController();
+      const axPending = axNative.accessibility(
+        shot,
+        { action: "activate_element", elementIndex: 0, arguments: {} },
+        { signal: axAbort.signal, isCurrent: () => true },
+      );
+      await axReceived.promise;
+      axAbort.abort();
+      expect(await axPending).toEqual({ kind: "unknown", code: "NoAnswer" });
+      await Promise.race([
+        axClosed.promise,
+        Bun.sleep(1_000).then(() => {
+          throw new Error("Expected Linux accessibility execute_action socket to close on abort");
+        }),
+      ]);
+    } finally {
+      axServer.close();
+    }
   } finally {
     abortServer.close();
   }

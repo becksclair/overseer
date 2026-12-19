@@ -338,7 +338,12 @@ function isLinuxService(capabilities: ReadonlySet<string> | undefined): boolean 
   return false;
 }
 
-function linuxShotSchema(requestId: string, target: SkyWindow, wireWindowId: string) {
+function linuxShotSchema(
+  requestId: string,
+  target: SkyWindow,
+  wireWindowId: string,
+  wireAppId?: string,
+) {
   const windowId = z.literal(wireWindowId);
   const appId = z
     .string()
@@ -347,6 +352,7 @@ function linuxShotSchema(requestId: string, target: SkyWindow, wireWindowId: str
         value === "" ||
         value === target.appId ||
         normalizeDesktopAppId(value) === target.appId ||
+        (wireAppId !== undefined && value === wireAppId) ||
         value === wireWindowId,
     );
   const image = { mime_type: z.string(), size_bytes: z.int().min(1).max(MAX_TREE_BYTES) };
@@ -533,10 +539,13 @@ export type SkyNative = ReturnType<typeof skyNative>;
 export function skyNative(socketPath: string, wake: (signal: AbortSignal) => Promise<void>) {
   const sessionId = `overseer-${randomUUID()}`;
   const nativeWindowIds = new Map<string, string>();
+  const nativeAppIds = new Map<string, string>();
   let serviceInspected = false;
   let serviceXdgRuntimeDir: string | undefined;
   const wireWindowId = (target: Pick<SkyWindow, "pid" | "windowId">) =>
     nativeWindowIds.get(`${target.pid}:${target.windowId}`) ?? String(target.windowId);
+  const wireAppId = (target: Pick<SkyWindow, "pid" | "windowId">) =>
+    nativeAppIds.get(`${target.pid}:${target.windowId}`);
   // Concurrent lookups share service startup, never their responses or cancellation.
   let starting: { abort: AbortController; ready: Promise<void>; waiting: number } | undefined;
   async function startService(signal: AbortSignal) {
@@ -600,6 +609,8 @@ export function skyNative(socketPath: string, wake: (signal: AbortSignal) => Pro
         const appId = resolveLinuxDesktopAppId(window.app_id, window.wm_class, window.window_id);
         if (!window.pid || !windowId || !appId) return [];
         nativeWindowIds.set(`${window.pid}:${windowId}`, window.window_id);
+        if (window.app_id) nativeAppIds.set(`${window.pid}:${windowId}`, window.app_id);
+        else nativeAppIds.delete(`${window.pid}:${windowId}`);
         return {
           pid: window.pid,
           windowId,
@@ -638,6 +649,7 @@ export function skyNative(socketPath: string, wake: (signal: AbortSignal) => Pro
   /** Becomes the service's newest snapshot. Pixels and labels come from one exact window. */
   async function capture(target: SkyWindow, { signal, isCurrent }: Live): Promise<SkyShot> {
     const wireId = wireWindowId(target);
+    const rawAppId = wireAppId(target);
     const { png, answer, capabilities, xdgRuntimeDir } = await captureSkyCuaCopy(
       socketPath,
       {
@@ -662,7 +674,7 @@ export function skyNative(socketPath: string, wake: (signal: AbortSignal) => Pro
           if (code) throw new SkyRefusal(code);
           const { image, appshot } = (
             isLinuxService(serviceCapabilities)
-              ? linuxShotSchema(requestId, target, wireId)
+              ? linuxShotSchema(requestId, target, wireId, rawAppId)
               : shotSchema(requestId, sessionId, target)
           ).parse(response).result;
           return { image, copy: appshot.image, appshot };
@@ -696,6 +708,47 @@ export function skyNative(socketPath: string, wake: (signal: AbortSignal) => Pro
     };
   }
 
+  async function executeLinuxAction(
+    request: object,
+    live: Live,
+    staleIsBeforeInputFor: (message?: string) => boolean = () => true,
+  ): Promise<SkyOutcome> {
+    const stop = AbortSignal.any([live.signal, AbortSignal.timeout(INPUT_TIMEOUT_MS)]);
+    let sent = false;
+    let response: unknown;
+    try {
+      response = await exchange(
+        socketPath,
+        request,
+        stop,
+        () => (sent = checkInput(stop, live)),
+        MAX_TREE_BYTES,
+      );
+    } catch (error) {
+      note("service.failed", { sent, error });
+      return sent ? { kind: "unknown", code: "NoAnswer" } : { kind: "not_sent" };
+    }
+    await cleanupReportedCopy(response);
+    const code = refusal(response);
+    if (code) {
+      const message = messageOf(response);
+      return failed(code, staleIsBeforeInputFor(message), message);
+    }
+    const done = z
+      .union([
+        z.object({ type: z.literal("app_shot_required") }),
+        z.object({ type: z.literal("execute_action"), outcome: outcomeSchema }),
+      ])
+      .safeParse(response).data;
+    if (!done) return { kind: "unknown", code: "InvalidAnswer" };
+    const outcome: SkyOutcome =
+      "outcome" in done ? settled(done.outcome) : { kind: "stale", code: "AppShotRequired" };
+    if (outcome.kind === "confirmed" && SETTLE_MS > 0 && !stop.aborted && live.isCurrent()) {
+      await sleepUntilAbort(SETTLE_MS, stop);
+    }
+    return outcome;
+  }
+
   /** Closing the connection withdraws the input, even half-way through a gesture or a text. */
   async function input(
     target: SkyWindow,
@@ -708,44 +761,14 @@ export function skyNative(socketPath: string, wake: (signal: AbortSignal) => Pro
       if (effect) return { kind: "refused", code: "ActionUnsupportedForEnvironment" };
       const request = linuxActionRequest(target, wireWindowId(target), shot, operation);
       if (!request) return { kind: "refused", code: "ActionUnsupportedForEnvironment" };
-      const stop = AbortSignal.any([live.signal, AbortSignal.timeout(INPUT_TIMEOUT_MS)]);
-      let sent = false;
-      let response: unknown;
-      try {
-        response = await exchange(
-          socketPath,
-          request,
-          stop,
-          () => (sent = checkInput(stop, live)),
-          MAX_TREE_BYTES,
-        );
-      } catch (error) {
-        note("service.failed", { sent, error });
-        return sent ? { kind: "unknown", code: "NoAnswer" } : { kind: "not_sent" };
-      }
-      await cleanupReportedCopy(response);
-      const code = refusal(response);
-      if (code) {
-        const message = messageOf(response);
-        const staleIsBeforeInput =
+      return executeLinuxAction(
+        request,
+        live,
+        (message) =>
           operation.kind !== "set_value" ||
           oldSnapshot.test(message ?? "") ||
-          causeOf(message) === "protected";
-        return failed(code, staleIsBeforeInput, message);
-      }
-      const done = z
-        .union([
-          z.object({ type: z.literal("app_shot_required") }),
-          z.object({ type: z.literal("execute_action"), outcome: outcomeSchema }),
-        ])
-        .safeParse(response).data;
-      if (!done) return { kind: "unknown", code: "InvalidAnswer" };
-      const outcome: SkyOutcome =
-        "outcome" in done ? settled(done.outcome) : { kind: "stale", code: "AppShotRequired" };
-      if (outcome.kind === "confirmed" && SETTLE_MS > 0 && !stop.aborted && live.isCurrent()) {
-        await sleepUntilAbort(SETTLE_MS, stop);
-      }
-      return outcome;
+          causeOf(message) === "protected",
+      );
     }
     const stop = AbortSignal.any([live.signal, AbortSignal.timeout(INPUT_TIMEOUT_MS)]);
     const sentContext = context(shot.appshotId);
@@ -967,20 +990,25 @@ export function skyNative(socketPath: string, wake: (signal: AbortSignal) => Pro
     input,
     sequence,
     /** An Accessibility operation on one element of the snapshot. */
-    accessibility: (shot: Pick<SkyShot, "appshotId" | "snapshotId">, op: AxOperation, live: Live) =>
-      detached(
-        {
-          type: "execute_action",
-          request: {
-            action: op.action,
-            appshot_id: shot.appshotId,
-            snapshot_id: shot.snapshotId,
-            element_index: op.elementIndex,
-            arguments: op.arguments,
-          },
+    accessibility: (
+      shot: Pick<SkyShot, "appshotId" | "snapshotId"> & Partial<Pick<SkyShot, "capabilities">>,
+      op: AxOperation,
+      live: Live,
+    ) => {
+      const request = {
+        type: "execute_action",
+        request: {
+          action: op.action,
+          appshot_id: shot.appshotId,
+          snapshot_id: shot.snapshotId,
+          element_index: op.elementIndex,
+          arguments: op.arguments,
         },
-        live,
-      ),
+      };
+      return shot.capabilities && isLinuxService(shot.capabilities)
+        ? executeLinuxAction(request, live)
+        : detached(request, live);
+    },
     activate: ({ windowId, pid }: SkyWindow, live: Live) =>
       detached(
         {

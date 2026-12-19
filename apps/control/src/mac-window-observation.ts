@@ -5,6 +5,8 @@ import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
 import {
+  linuxDesktopAppIdCandidates,
+  normalizeDesktopAppId,
   resolveLinuxDesktopAppId,
   stableDesktopWindowId,
   type WindowLookup,
@@ -281,20 +283,30 @@ export function linuxWindowObservation(
         continue;
       }
       const ownerName = (entry.wm_class ?? bundleId).trim();
-      const bundleLower = bundleId.toLowerCase();
+      const candidateLowers = linuxDesktopAppIdCandidates(
+        entry.app_id,
+        entry.wm_class,
+        entry.window_id,
+      ).map((candidate) => candidate.toLowerCase());
       if (
         entry.pid === process.ppid ||
         entry.pid === process.pid ||
-        matchesBundle(bundleLower, LINUX_OWN_APPS) ||
-        LINUX_SYSTEM_CHROME_OWNERS.has(ownerName) ||
-        LINUX_SYSTEM_CHROME_BUNDLES.has(bundleLower) ||
-        matchesBundle(bundleLower, LINUX_DENIED_BUNDLES) ||
-        matchesBundle(bundleLower, extraDeniedBundles) ||
-        matchesBundle(bundleLower, LINUX_MESSAGING_BUNDLES)
+        candidateLowers.some(
+          (candidate) =>
+            matchesBundle(candidate, LINUX_OWN_APPS) ||
+            LINUX_SYSTEM_CHROME_BUNDLES.has(candidate) ||
+            matchesBundle(candidate, LINUX_DENIED_BUNDLES) ||
+            matchesBundle(candidate, extraDeniedBundles) ||
+            matchesBundle(candidate, LINUX_MESSAGING_BUNDLES),
+        ) ||
+        LINUX_SYSTEM_CHROME_OWNERS.has(ownerName)
       ) {
         throw new Error("Selected window unavailable");
       }
-      if (deniedDomains.length > 0 && matchesBundle(bundleLower, LINUX_BROWSER_BUNDLES)) {
+      if (
+        deniedDomains.length > 0 &&
+        candidateLowers.some((candidate) => matchesBundle(candidate, LINUX_BROWSER_BUNDLES))
+      ) {
         throw new Error("Selected window unavailable");
       }
       const title = (entry.title ?? "").trim();
@@ -304,7 +316,11 @@ export function linuxWindowObservation(
           throw new Error("Selected window unavailable");
         }
       }
-      return { nativeWindowId: entry.window_id, title };
+      const rawAppId =
+        typeof entry.app_id === "string" && entry.app_id.trim() ? entry.app_id.trim() : undefined;
+      const nativeAppId =
+        rawAppId && normalizeDesktopAppId(rawAppId) !== bundleId ? rawAppId : undefined;
+      return { nativeWindowId: entry.window_id, nativeAppId, title };
     }
     throw new Error("Selected window unavailable");
   }
@@ -319,7 +335,11 @@ export function linuxWindowObservation(
       if (!isCurrent()) throw new Error();
       png = await capture(
         expectedSocket,
-        { ...target, nativeWindowId: before.nativeWindowId },
+        {
+          ...target,
+          nativeWindowId: before.nativeWindowId,
+          ...(before.nativeAppId ? { nativeAppId: before.nativeAppId } : {}),
+        },
         signal,
         isCurrent,
       );

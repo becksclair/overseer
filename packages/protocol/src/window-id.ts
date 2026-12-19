@@ -47,10 +47,43 @@ export function normalizeDesktopAppId(raw: string | null | undefined): string | 
   return value;
 }
 
+const GENERIC_LINUX_APP_IDS = new Set([
+  "electron",
+  "electron-bin",
+  "java",
+  "javaw",
+  "python",
+  "python3",
+  "wine",
+  "wine64",
+  "node",
+  "nodejs",
+  "nw",
+  "nwjs",
+  "qt",
+  "gtk",
+  "appimage",
+  "appimagekit",
+  "flatpak",
+  "tauri",
+  "webkit",
+  "xdg-desktop-portal",
+]);
+
+function isGenericLinuxAppId(normalized: string): boolean {
+  const lower = normalized.toLowerCase();
+  return (
+    GENERIC_LINUX_APP_IDS.has(lower) ||
+    /^electron\d+$/u.test(lower) ||
+    /^python\d+(?:\.\d+)*$/u.test(lower)
+  );
+}
+
 /**
  * Picks the best normalized application ID for a Linux window.
  * Compositors such as KWin synthesize `app_id === window_id` when a window has no `.desktop`
- * entry; prefer `wm_class` in that case before falling back to `app_id`.
+ * entry, and generic toolkit runtimes (e.g. `electron`, `java`, `python3`) often mask the real
+ * application in `wm_class`; prefer `wm_class` in those cases before falling back to `app_id`.
  */
 export function resolveLinuxDesktopAppId(
   appId: string | null | undefined,
@@ -60,9 +93,40 @@ export function resolveLinuxDesktopAppId(
   const trimmedApp = typeof appId === "string" ? appId.trim() : "";
   const trimmedWindow = typeof windowId === "string" ? windowId.trim() : "";
   const syntheticAppId = Boolean(trimmedApp && trimmedWindow && trimmedApp === trimmedWindow);
-  if (!syntheticAppId) {
-    const primary = normalizeDesktopAppId(trimmedApp);
-    if (primary) return primary;
+  const primary = syntheticAppId ? undefined : normalizeDesktopAppId(trimmedApp);
+  const fallback = normalizeDesktopAppId(wmClass);
+  if (primary && !isGenericLinuxAppId(primary)) return primary;
+  return fallback ?? primary ?? normalizeDesktopAppId(trimmedApp);
+}
+
+/**
+ * Returns every distinct normalized identity candidate for a Linux window (`app_id` and
+ * `wm_class`), ordered with `resolveLinuxDesktopAppId()` first. Policy checks should inspect all
+ * candidates so a generic or wrapper compositor `app_id` cannot mask a denied `wm_class` (or vice
+ * versa).
+ */
+export function linuxDesktopAppIdCandidates(
+  appId: string | null | undefined,
+  wmClass: string | null | undefined,
+  windowId?: string | null,
+): string[] {
+  const trimmedApp = typeof appId === "string" ? appId.trim() : "";
+  const trimmedWindow = typeof windowId === "string" ? windowId.trim() : "";
+  const syntheticAppId = Boolean(trimmedApp && trimmedWindow && trimmedApp === trimmedWindow);
+  const resolved = resolveLinuxDesktopAppId(appId, wmClass, windowId);
+  const rawCandidates = [
+    resolved,
+    syntheticAppId ? undefined : normalizeDesktopAppId(trimmedApp),
+    normalizeDesktopAppId(wmClass),
+  ];
+  const result: string[] = [];
+  const seen = new Set<string>();
+  for (const candidate of rawCandidates) {
+    if (!candidate) continue;
+    const key = candidate.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(candidate);
   }
-  return normalizeDesktopAppId(wmClass) ?? normalizeDesktopAppId(trimmedApp);
+  return result;
 }

@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  linuxDesktopAppIdCandidates,
   normalizeDesktopAppId,
   resolveLinuxDesktopAppId,
   stableDesktopWindowId,
@@ -101,5 +102,26 @@ describe("resolveLinuxDesktopAppId", () => {
         "kwin:{11111111-2222-3333-4444-555555555555}",
       ),
     ).toBe("org.kde.konsole");
+  });
+
+  test("prefers wm_class over generic toolkit/runtime app_ids like electron", () => {
+    expect(resolveLinuxDesktopAppId("electron", "Bitwarden", "0x1")).toBe("Bitwarden");
+    expect(resolveLinuxDesktopAppId("electron35", "1Password", "0x2")).toBe("1Password");
+    expect(resolveLinuxDesktopAppId("python3", "KeePassXC", "0x3")).toBe("KeePassXC");
+    expect(resolveLinuxDesktopAppId("electron", undefined, "0x4")).toBe("electron");
+  });
+
+  test("linuxDesktopAppIdCandidates returns all distinct normalized identities", () => {
+    expect(linuxDesktopAppIdCandidates("electron", "Bitwarden", "0x1")).toEqual([
+      "Bitwarden",
+      "electron",
+    ]);
+    expect(linuxDesktopAppIdCandidates("com.custom.wrapper", "1Password", "0x2")).toEqual([
+      "com.custom.wrapper",
+      "1Password",
+    ]);
+    expect(linuxDesktopAppIdCandidates("kwin:{abc}", "plasmashell", "kwin:{abc}")).toEqual([
+      "plasmashell",
+    ]);
   });
 });

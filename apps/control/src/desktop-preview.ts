@@ -3,7 +3,11 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
-import { resolveLinuxDesktopAppId, stableDesktopWindowId } from "@overseer/protocol";
+import {
+  linuxDesktopAppIdCandidates,
+  resolveLinuxDesktopAppId,
+  stableDesktopWindowId,
+} from "@overseer/protocol";
 import { skyCuaClientEnv } from "./sky-cua-client.ts";
 
 const run = promisify(execFile);
@@ -35,6 +39,9 @@ export const SECRET_APPS: ReadonlySet<string> = new Set([
   "org.gnome.seahorse.application",
   "seahorse",
 ]);
+const SECRET_APPS_LOWER: ReadonlySet<string> = new Set(
+  [...SECRET_APPS].map((entry) => entry.toLowerCase()),
+);
 const pollMs = 1000;
 const timeoutMs = 2000;
 
@@ -86,7 +93,15 @@ const linuxFocusedWindow = z
   })
   .transform((window, ctx) => {
     const windowId = stableDesktopWindowId(window.window_id);
-    const appId = resolveLinuxDesktopAppId(window.app_id, window.wm_class, window.window_id);
+    const candidates = linuxDesktopAppIdCandidates(
+      window.app_id,
+      window.wm_class,
+      window.window_id,
+    );
+    const appId =
+      candidates.find((candidate) => SECRET_APPS_LOWER.has(candidate.toLowerCase())) ??
+      candidates.find((candidate) => isOverseerApp(candidate)) ??
+      resolveLinuxDesktopAppId(window.app_id, window.wm_class, window.window_id);
     if (!windowId || !appId) {
       ctx.addIssue({ code: "custom", message: "Invalid Linux window identity" });
       return z.NEVER;
