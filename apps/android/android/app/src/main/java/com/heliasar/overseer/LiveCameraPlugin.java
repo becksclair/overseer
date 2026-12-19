@@ -87,6 +87,9 @@ public final class LiveCameraPlugin extends Plugin {
                     JSONObject body = new JSONObject(response.body().string());
                     JSObject out = new JSObject();
                     out.put("available", body.optBoolean("available", false));
+                    if (body.has("affectAvailable")) {
+                        out.put("affectAvailable", body.optBoolean("affectAvailable", false));
+                    }
                     call.resolve(out);
                 }
             } catch (Exception error) {

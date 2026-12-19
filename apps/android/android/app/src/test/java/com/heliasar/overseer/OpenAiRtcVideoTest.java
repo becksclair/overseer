@@ -20,6 +20,7 @@ import java.util.function.Consumer;
 import livekit.org.webrtc.RTCStats;
 import livekit.org.webrtc.RTCStatsReport;
 import livekit.org.webrtc.RtpCapabilities;
+import livekit.org.webrtc.RtpTransceiver;
 import livekit.org.webrtc.audio.JavaAudioDeviceModule;
 import org.junit.Test;
 
@@ -231,5 +232,22 @@ public class OpenAiRtcVideoTest {
         assertEquals(270, LiveCameraSession.normalizeVideoRotation(-90));
         assertEquals(90, LiveCameraSession.normalizeVideoRotation(450));
         assertEquals(0, LiveCameraSession.normalizeVideoRotation(45));
+    }
+
+    @Test
+    public void isVideoDirectionAcceptedRejectsInactiveRecvOnlyNullAndStoppedTransceivers() {
+        assertTrue(OpenAiRtcPeer.isVideoDirectionAccepted(
+            RtpTransceiver.RtpTransceiverDirection.SEND_ONLY, false));
+        assertTrue(OpenAiRtcPeer.isVideoDirectionAccepted(
+            RtpTransceiver.RtpTransceiverDirection.SEND_RECV, false));
+        assertFalse(OpenAiRtcPeer.isVideoDirectionAccepted(
+            RtpTransceiver.RtpTransceiverDirection.SEND_ONLY, true));
+        assertFalse(OpenAiRtcPeer.isVideoDirectionAccepted(
+            RtpTransceiver.RtpTransceiverDirection.INACTIVE, false));
+        assertFalse(OpenAiRtcPeer.isVideoDirectionAccepted(
+            RtpTransceiver.RtpTransceiverDirection.RECV_ONLY, false));
+        assertFalse(OpenAiRtcPeer.isVideoDirectionAccepted(
+            RtpTransceiver.RtpTransceiverDirection.STOPPED, false));
+        assertFalse(OpenAiRtcPeer.isVideoDirectionAccepted(null, false));
     }
 }

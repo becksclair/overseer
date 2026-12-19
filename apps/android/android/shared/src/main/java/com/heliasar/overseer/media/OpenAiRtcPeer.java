@@ -209,18 +209,30 @@ public abstract class OpenAiRtcPeer implements PeerConnection.Observer, DataChan
         return !closed && videoSending;
     }
 
+    /** Returns true only when the negotiated video transceiver is active and able to send. */
+    public static boolean isVideoDirectionAccepted(
+            RtpTransceiver.RtpTransceiverDirection currentDirection, boolean stopped) {
+        return !stopped
+            && (currentDirection == RtpTransceiver.RtpTransceiverDirection.SEND_ONLY
+                || currentDirection == RtpTransceiver.RtpTransceiverDirection.SEND_RECV);
+    }
+
     /**
      * Attaches or detaches the local video track on the pre-negotiated {@code sendonly} sender
      * without SDP renegotiation. Must be called on the main looper.
      */
     public final boolean setVideoSending(boolean enabled) {
-        if (closed || !videoEnabled || videoSender == null || videoTrack == null || videoSource == null) {
+        if (closed || !videoEnabled || videoTransceiver == null || videoSender == null
+                || videoTrack == null || videoSource == null) {
             return false;
         }
         if (enabled == videoSending) {
             return videoSending;
         }
         if (enabled) {
+            if (!isVideoDirectionAccepted(videoTransceiver.getCurrentDirection(), videoTransceiver.isStopped())) {
+                return false;
+            }
             videoTrack.setEnabled(true);
             if (!videoSender.setTrack(videoTrack, false)) {
                 videoTrack.setEnabled(false);

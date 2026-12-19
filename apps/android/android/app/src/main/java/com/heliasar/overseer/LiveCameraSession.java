@@ -266,6 +266,7 @@ final class LiveCameraSession {
                 if (videoSink != null) videoSink.onCameraStarted(this);
                 if (onReady != null) onReady.run();
             } catch (Exception error) {
+                if (videoSink != null) videoSink.onCameraStopped(this);
                 callbacks.onError("Unable to open camera: " + error.getMessage());
             }
         }, ContextCompat.getMainExecutor(activity));
@@ -286,9 +287,12 @@ final class LiveCameraSession {
         // rebind once session.close() releases the Camera2 hardware instead of racing it.
         if (cameraPausedForBurst) return;
         if (cameraProvider != null) {
+            if (videoSink != null) videoSink.onCameraStopped(this);
             try {
                 bindUseCases();
+                if (!closed.get() && videoSink != null) videoSink.onCameraStarted(this);
             } catch (Exception error) {
+                if (videoSink != null) videoSink.onCameraStopped(this);
                 callbacks.onError("Unable to switch camera: " + error.getMessage());
             }
         }
@@ -609,6 +613,7 @@ final class LiveCameraSession {
         }
         bindGeneration++;
         cameraPausedForBurst = true;
+        if (videoSink != null) videoSink.onCameraStopped(this);
         try {
             cameraProvider.unbindAll();
         } catch (RuntimeException ignored) {}
@@ -641,7 +646,9 @@ final class LiveCameraSession {
                     cameraPausedForBurst = false;
                     try {
                         bindUseCases();
+                        if (!closed.get() && videoSink != null) videoSink.onCameraStarted(this);
                     } catch (Exception error) {
+                        if (videoSink != null) videoSink.onCameraStopped(this);
                         callbacks.onError("Unable to resume camera after VPS lock: " + error.getMessage());
                     }
                 }
@@ -1031,12 +1038,14 @@ final class LiveCameraSession {
             }
             if (code == 409 || code == 404 || code == 403 || code == 401) {
                 if (terminalCallbackSent.compareAndSet(false, true)) {
+                    if (videoSink != null) videoSink.onCameraStopped(this);
                     callbacks.onStoppedByServer("server_stopped");
                 }
                 return false;
             }
             if (++consecutiveUploadRejections >= MAX_CONSECUTIVE_UPLOAD_REJECTIONS) {
                 if (terminalCallbackSent.compareAndSet(false, true)) {
+                    if (videoSink != null) videoSink.onCameraStopped(this);
                     callbacks.onError("Camera upload rejected (HTTP " + code + ")");
                 }
                 return false;
