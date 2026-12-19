@@ -121,6 +121,7 @@ test("owner_locked permits only end_phone_call at both registration and invocati
     "pa_calendar_create_event",
     "append_now_followup",
     "lookup_personal_context",
+    "verify_expected_delivery",
     "public_web_search",
     "public_web_fetch",
     "escalate_to_owner",
@@ -540,4 +541,35 @@ test("latchRestricted clamps allowOwnerEscalation monotonically for external_pub
     "send_dtmf",
   ]);
   expect(await wrapped.invoke("escalate_to_owner", {}, call)).toMatchObject({ kind: "denied" });
+});
+
+test("verify_expected_delivery is allowlisted in external_public and strictly denied in owner_locked", async () => {
+  expect(EXTERNAL_PUBLIC_BASE_ALLOWED_TOOL_NAMES).toContain("verify_expected_delivery");
+  const policy = new ExternalPhoneToolPolicy();
+  const { binding, invoked } = makeBinding(["end_phone_call", "verify_expected_delivery"]);
+
+  const lockedWrapped = policy.wrapBinding(binding, () => ({
+    trustTier: "external_phone",
+    authState: "owner_locked",
+    allowOwnerEscalation: true,
+  }));
+  expect(lockedWrapped.tools.map((tool) => tool.name)).toEqual(["end_phone_call"]);
+  expect(await lockedWrapped.invoke("verify_expected_delivery", {}, call)).toMatchObject({
+    kind: "denied",
+  });
+  expect(invoked).toEqual([]);
+
+  const publicWrapped = policy.wrapBinding(binding, () => ({
+    trustTier: "external_phone",
+    authState: "external_public",
+  }));
+  expect(publicWrapped.tools.map((tool) => tool.name).toSorted()).toEqual([
+    "end_phone_call",
+    "verify_expected_delivery",
+  ]);
+  expect(await publicWrapped.invoke("verify_expected_delivery", {}, call)).toEqual({
+    kind: "result",
+    tool: "verify_expected_delivery",
+  });
+  expect(invoked).toEqual(["verify_expected_delivery"]);
 });

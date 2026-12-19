@@ -13,6 +13,7 @@ import {
   createAnalysisToolBinding,
   type AnalysisSessionStateSnapshot,
   type FlightRecorderReader,
+  type TurnCausalInspector,
   type LiveVideoInspector,
   type SubagentsInspector,
   type UsageCostInspector,
@@ -27,6 +28,7 @@ export type AnalysisModeTurnDeps = {
   locale?: VoiceLocale;
   timeZone?: string;
   flightRecorder?: FlightRecorderReader;
+  turnLedger?: TurnCausalInspector;
   spatialTrace?: Pick<SpatialTraceRing, "query">;
   liveVideoInspector?: LiveVideoInspector;
   subagents?: SubagentsInspector;
@@ -269,6 +271,7 @@ export class AnalysisModeCoordinator {
           locale: deps.locale,
           timeZone: deps.timeZone,
           flightRecorder: deps.flightRecorder,
+          turnLedger: deps.turnLedger,
           spatialTrace: deps.spatialTrace,
           liveVideoInspector: deps.liveVideoInspector,
           subagents: deps.subagents,
@@ -318,6 +321,10 @@ export class AnalysisModeCoordinator {
           const q = typeof scrubbed.question === "string" ? scrubbed.question.trim() : "";
           const a = typeof scrubbed.answer === "string" ? scrubbed.answer.trim() : "";
           if (!a) return;
+          // A re-entrant getSecrets() can reset or exit the session while the answer is being
+          // scrubbed, so confirm the turn is still current before keeping it.
+          if (this.#closed || abort.signal.aborted || this.#sessions.get(sessionId) !== liveSession)
+            return;
           liveSession.exchanges.push({ question: q, answer: a });
           while (liveSession.exchanges.length > MAX_RETAINED_EXCHANGES) {
             liveSession.exchanges.shift();
@@ -346,11 +353,13 @@ export class AnalysisModeCoordinator {
             return { ok: false, reason: "Analysis query was cancelled.", cancelled: true };
           }
         }
-        if (!answerText) {
-          return { ok: false, reason: "Analysis stream ended before completion.", cancelled: true };
-        }
-        recordTakeaway(answerText);
-        return { ok: true, text: answerText };
+        // Only an explicit terminal `completed` event proves the diagnostic answer is whole. A
+        // stream that merely reaches EOF may be truncated, so it never answers or records a takeaway.
+        return {
+          ok: false,
+          reason: "Analysis stream ended before completion.",
+          cancelled: abort.signal.aborted,
+        };
       } finally {
         if (active.activeAbort === abort) active.activeAbort = undefined;
         abort.abort();
