@@ -612,7 +612,7 @@ public final class WearPhoneService extends WearableListenerService {
             return buildWarmActivateFallbackReply(session, call, ticketId, "ended");
         }
         int epoch = 0;
-        boolean posted = false;
+        boolean mayBeActive = false;
         try {
             epoch = ops.establishControl();
             if (isWarmCallEnded(node, session, call)) {
@@ -621,9 +621,17 @@ public final class WearPhoneService extends WearableListenerService {
                 return buildWarmActivateFallbackReply(session, call, ticketId, "ended");
             }
             JSONObject body = buildWarmActivateDaemonBody(session, call, epoch, ticketId, providerSessionId);
-            posted = true;
-            JSONObject daemonReply = ops.activateOnDaemon(CONNECTIONS_ACTIVATE, body);
-            untrackWarmTicketIfMatches(node, session, call, ticketId);
+            mayBeActive = true;
+            JSONObject daemonReply;
+            try {
+                daemonReply = ops.activateOnDaemon(CONNECTIONS_ACTIVATE, body);
+            } catch (SecureCredentialPlugin.HttpStatusException status) {
+                // A gateway/server error can arrive after the daemon has attached the call.
+                mayBeActive = status.code < 400 || status.code >= 500;
+                throw status;
+            } finally {
+                untrackWarmTicketIfMatches(node, session, call, ticketId);
+            }
             if (daemonReply == null || !daemonReply.optBoolean("ok", false)) {
                 ops.clearUnactivatedCall();
                 return buildWarmActivatedWatchReply(session, call, ticketId, daemonReply);
@@ -634,15 +642,8 @@ public final class WearPhoneService extends WearableListenerService {
             }
             ops.startMonitoring(epoch);
             return buildWarmActivatedWatchReply(session, call, ticketId, daemonReply);
-        } catch (SecureCredentialPlugin.HttpStatusException status) {
-            untrackWarmTicketIfMatches(node, session, call, ticketId);
-            ops.clearUnactivatedCall();
-            if (status.code == 401 || status.code == 403) {
-                throw status;
-            }
-            return buildWarmActivateFallbackReply(session, call, ticketId, "http_" + status.code);
         } catch (Exception failure) {
-            if (posted && epoch > 0) {
+            if (mayBeActive && epoch > 0) {
                 try {
                     ops.finishActivatedCall(epoch);
                 } catch (Exception cleanup) {
@@ -652,6 +653,11 @@ public final class WearPhoneService extends WearableListenerService {
                 }
             } else {
                 ops.clearUnactivatedCall();
+                if (failure instanceof SecureCredentialPlugin.HttpStatusException status) {
+                    untrackWarmTicketIfMatches(node, session, call, ticketId);
+                    if (status.code != 401 && status.code != 403)
+                        return buildWarmActivateFallbackReply(session, call, ticketId, "http_" + status.code);
+                }
             }
             throw failure;
         }
