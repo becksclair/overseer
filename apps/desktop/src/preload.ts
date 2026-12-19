@@ -203,6 +203,12 @@ if (regionOverlay) {
       hangup: (body?: unknown) => ipcRenderer.invoke("phone-line-active-call-hangup", body),
       takeOver: (body?: unknown) => ipcRenderer.invoke("phone-line-active-call-take-over", body),
     },
+    phoneInbox: {
+      getSnapshot: () => ipcRenderer.invoke("phone-inbox-get"),
+      reply: (body: unknown) => ipcRenderer.invoke("phone-inbox-reply", body),
+      review: (itemId: string) => ipcRenderer.invoke("phone-inbox-review", { itemId }),
+      remove: (itemId: string) => ipcRenderer.invoke("phone-inbox-remove", { itemId }),
+    },
     devices: {
       issueEnrollment: () => ipcRenderer.invoke("devices-enrollment-qr"),
       list: () => ipcRenderer.invoke("devices-list"),

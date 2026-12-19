@@ -126,6 +126,8 @@ import {
   marketplaceIdSchema,
   OPENAI_WEBRTC_DATA_CHANNEL_ID,
   operatorModelChoiceSchema,
+  PhoneDecisionReplyRequestSchema,
+  PhoneInboxSnapshotSchema,
   problemReportRequestSchema,
   problemReportResultSchema,
   parseClientDeliveryControlServerMessage,
@@ -696,6 +698,16 @@ async function controlHttpRequest(
     };
   }
   return { available: true, body };
+}
+
+function parsePhoneInboxItemRequest(body: unknown) {
+  if (typeof body !== "object" || body === null || Array.isArray(body)) return undefined;
+  const keys = Object.keys(body);
+  if (keys.length !== 1 || keys[0] !== "itemId") return undefined;
+  const parsed = PhoneInboxSnapshotSchema.shape.items.element.shape.itemId.safeParse(
+    (body as { itemId?: unknown }).itemId,
+  );
+  return parsed.success ? { itemId: parsed.data } : undefined;
 }
 
 // Match the renderer canvas while its stylesheet loads.
@@ -1408,6 +1420,61 @@ function createWindow() {
           reason: "Live phone-call take over is only available from the desktop window.",
         },
   );
+  window.webContents.ipc.handle("phone-inbox-get", (event) =>
+    fromDesktopPage(event)
+      ? controlHttpRequest("/v1/phone-inbox")
+      : {
+          available: false,
+          reason: "Phone inbox is only available from the desktop window.",
+        },
+  );
+  window.webContents.ipc.handle("phone-inbox-reply", (event, body) => {
+    if (!fromDesktopPage(event)) {
+      return {
+        available: false,
+        reason: "Phone inbox reply is only available from the desktop window.",
+      };
+    }
+    const parsed = PhoneDecisionReplyRequestSchema.safeParse(body);
+    if (!parsed.success || !parsed.data.singleUseNonce) {
+      return { available: false, reason: "Invalid phone inbox reply request." };
+    }
+    return controlHttpRequest("/v1/phone-inbox/reply", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(parsed.data),
+    });
+  });
+  window.webContents.ipc.handle("phone-inbox-review", (event, body) => {
+    if (!fromDesktopPage(event)) {
+      return {
+        available: false,
+        reason: "Phone inbox review is only available from the desktop window.",
+      };
+    }
+    const request = parsePhoneInboxItemRequest(body);
+    if (!request) return { available: false, reason: "Invalid phone inbox item request." };
+    return controlHttpRequest("/v1/phone-inbox/review", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(request),
+    });
+  });
+  window.webContents.ipc.handle("phone-inbox-remove", (event, body) => {
+    if (!fromDesktopPage(event)) {
+      return {
+        available: false,
+        reason: "Phone inbox remove is only available from the desktop window.",
+      };
+    }
+    const request = parsePhoneInboxItemRequest(body);
+    if (!request) return { available: false, reason: "Invalid phone inbox item request." };
+    return controlHttpRequest("/v1/phone-inbox/remove", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(request),
+    });
+  });
   // A reload or navigation leaves the old page's camera or screen share behind unless ended here.
   window.webContents.on("did-start-navigation", (navigation) => {
     if (navigation.isMainFrame && !navigation.isSameDocument) {
