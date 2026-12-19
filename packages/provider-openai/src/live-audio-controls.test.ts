@@ -780,4 +780,59 @@ describe("ReflectedAudioTap", () => {
     expect(nanClip.startMs).toBe(100);
     expect(nanClip.endMs).toBe(120);
   });
+
+  test("deduplicates replayed reflected audio by event_id and monotonic output end_ms", () => {
+    const tap = new ReflectedAudioTap({ enabled: true });
+    const inChunk = makeChunk(960, 3);
+    const outChunk = makeChunk(960, 6);
+
+    expect(
+      tap.observe({
+        type: "session.input_audio.append",
+        event_id: "in-1",
+        audio: inChunk.base64,
+      }),
+    ).toBe(true);
+    expect(
+      tap.observe({
+        type: "session.input_audio.append",
+        event_id: "in-1",
+        audio: inChunk.base64,
+      }),
+    ).toBe(false);
+
+    expect(
+      tap.observe({
+        type: "session.output_audio.delta",
+        delta: outChunk.base64,
+        start_ms: 0,
+        end_ms: 200,
+      }),
+    ).toBe(true);
+    expect(
+      tap.observe({
+        type: "session.output_audio.delta",
+        delta: outChunk.base64,
+        start_ms: 0,
+        end_ms: 200,
+      }),
+    ).toBe(false);
+    expect(
+      tap.observe({
+        type: "session.output_audio.delta",
+        delta: outChunk.base64,
+        start_ms: 200,
+        end_ms: 400,
+      }),
+    ).toBe(true);
+
+    expect(tap.stats()).toEqual({
+      enabled: true,
+      inputChunks: 1,
+      outputChunks: 2,
+      inputBytes: 960,
+      outputBytes: 1920,
+      droppedChunks: 0,
+    });
+  });
 });

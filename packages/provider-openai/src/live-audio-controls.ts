@@ -203,6 +203,7 @@ export const REFLECTED_AUDIO_BYTES_PER_MS = 48;
 export const REFLECTED_AUDIO_CHUNK_MS = 200;
 export const DEFAULT_REFLECTED_AUDIO_WINDOW_MS = 15_000;
 export const REFLECTED_AUDIO_MAX_BYTES_PER_CHANNEL = 1_500_000;
+const MAX_REFLECTED_SEEN_EVENT_IDS = 512;
 
 export interface ReflectedAudioTapOptions {
   enabled: boolean;
@@ -313,6 +314,8 @@ export class ReflectedAudioTap {
   private droppedChunks = 0;
   private inputEvicted = false;
   private outputEvicted = false;
+  private readonly seenEventIds = new Set<string>();
+  private lastOutputEndMs: number | undefined;
 
   constructor(options: ReflectedAudioTapOptions) {
     this.enabledValue = options.enabled;
@@ -339,29 +342,43 @@ export class ReflectedAudioTap {
     if (!this.enabledValue) return false;
 
     const type = event.type;
+    if (type !== "session.input_audio.append" && type !== "session.output_audio.delta") {
+      return false;
+    }
+
+    const eventId =
+      typeof event.event_id === "string" && event.event_id.length > 0 ? event.event_id : undefined;
+    if (eventId && this.seenEventIds.has(eventId)) return false;
+
     if (type === "session.input_audio.append") {
       const pcm = decodePcm16Base64(event.audio);
       if (!pcm) {
         this.droppedChunks += 1;
         return false;
       }
-      return this.pushInput(pcm, muted === true);
+      if (!this.pushInput(pcm, muted === true)) return false;
+      if (eventId) this.rememberEventId(eventId);
+      return true;
     }
 
-    if (type === "session.output_audio.delta") {
-      const pcm = decodePcm16Base64(event.delta);
-      if (!pcm) {
-        this.droppedChunks += 1;
-        return false;
-      }
-      return this.pushOutput(
-        pcm,
-        finiteNumber(event.start_ms) ?? finiteNumber(event.startMs),
-        finiteNumber(event.end_ms) ?? finiteNumber(event.endMs),
-      );
+    const pcm = decodePcm16Base64(event.delta);
+    if (!pcm) {
+      this.droppedChunks += 1;
+      return false;
     }
-
-    return false;
+    const startMs = finiteNumber(event.start_ms) ?? finiteNumber(event.startMs);
+    const endMs = finiteNumber(event.end_ms) ?? finiteNumber(event.endMs);
+    if (
+      endMs !== undefined &&
+      this.lastOutputEndMs !== undefined &&
+      endMs <= this.lastOutputEndMs
+    ) {
+      return false;
+    }
+    if (!this.pushOutput(pcm, startMs, endMs)) return false;
+    if (endMs !== undefined) this.lastOutputEndMs = endMs;
+    if (eventId) this.rememberEventId(eventId);
+    return true;
   }
 
   snapshotInputPcm(options: { maxMs?: number; excludeMuted?: boolean } = {}): InputPcmSnapshot {
@@ -436,6 +453,16 @@ export class ReflectedAudioTap {
     this.droppedChunks = 0;
     this.inputEvicted = false;
     this.outputEvicted = false;
+    this.seenEventIds.clear();
+    this.lastOutputEndMs = undefined;
+  }
+
+  private rememberEventId(eventId: string): void {
+    this.seenEventIds.add(eventId);
+    if (this.seenEventIds.size > MAX_REFLECTED_SEEN_EVENT_IDS) {
+      const oldest = this.seenEventIds.values().next().value;
+      if (oldest !== undefined) this.seenEventIds.delete(oldest);
+    }
   }
 
   private pushInput(pcm: Uint8Array, muted: boolean): boolean {
