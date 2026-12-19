@@ -75,6 +75,15 @@
           <span class="analysis-mode-pill__dot" aria-hidden="true"></span>
           <span class="analysis-mode-pill__label">ANALYSIS MODE</span>
           <span class="analysis-mode-pill__actions">
+            <button
+              id="analysis-mode-inspect"
+              class="analysis-mode-pill__action analysis-mode-pill__action--inspect"
+              type="button"
+              aria-expanded="false"
+              aria-controls="analysis-companion-root"
+            >
+              Inspect
+            </button>
             <button id="analysis-mode-exit" class="analysis-mode-pill__action" type="button">
               Exit
             </button>
@@ -453,6 +462,7 @@
     </main>
     <div id="problem-reporter"></div>
     <div id="btw-drawer-root" hidden></div>
+    <div id="analysis-companion-root" hidden></div>
     <script type="module" src="/src/android-shell.tsx"></script>
     <script type="module" src="/src/main.ts"></script>
   </body>

@@ -25,9 +25,15 @@ export function noteBrain({ type, threadId, commandId, ...detail }: BrainDiagnos
     session,
     task: commandId,
     ...(!session && { thread: threadId }),
-    ...(isAnalysisThread && { analysis: true }),
-    ...rest,
-    // Ephemeral Analysis Brain prompts, snapshots, and readouts may carry RAM-only affect telemetry; never write them to disk logs.
+    // Provider errors and future diagnostic fields may echo the whole private prompt.
+    ...(isAnalysisThread
+      ? {
+          analysis: true,
+          ...(typeof rest.elapsedMs === "number" && { elapsedMs: rest.elapsedMs }),
+          ...(typeof rest.request === "number" && { request: rest.request }),
+          ...(typeof rest.status === "number" && { status: rest.status }),
+        }
+      : rest),
     ...(text !== undefined &&
       (isAnalysisThread ? { textLength: typeof text === "string" ? text.length : 0 } : { text })),
     ...(background !== undefined &&
@@ -35,11 +41,10 @@ export function noteBrain({ type, threadId, commandId, ...detail }: BrainDiagnos
         ? { backgroundLength: typeof background === "string" ? background.length : 0 }
         : { background })),
     ...(toolCalls && {
-      toolCalls: toolCalls.map(({ id, name, arguments: args }) => ({
-        id,
-        name,
-        arguments: withoutTypedText(name, args),
-      })),
+      // Analysis arguments can contain entire RAM-only findings.
+      toolCalls: toolCalls.map(({ id, name, arguments: args }) =>
+        isAnalysisThread ? { id, name } : { id, name, arguments: withoutTypedText(name, args) },
+      ),
     }),
   });
 }

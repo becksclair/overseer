@@ -1203,6 +1203,7 @@ async function startDaemon(
     // Hard retention policy (#20): production `phone_call` sessions NEVER record audio; only
     // isolated voice-selftest evals opt in explicitly via OVERSEER_VOICE_SELFTEST_ALLOW_PHONE_RECORDING=1.
     recordCalls: Boolean(recordingsDirectory) && !zdr,
+    allowAnalysisRecording: process.env.OVERSEER_VOICE_SELFTEST_ALLOW_ANALYSIS_RECORDING === "1",
     allowPhoneCallRecording: process.env.OVERSEER_VOICE_SELFTEST_ALLOW_PHONE_RECORDING === "1",
     onRecording({ voiceSessionId, startedAt, wav }) {
       const path = join(recordingsDirectory!, `${voiceSessionId}-${startedAt}.wav`);

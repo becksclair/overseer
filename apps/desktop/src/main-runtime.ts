@@ -118,6 +118,7 @@ import {
   validateClientDesktopSpeechMessage,
   validateClientLiveVideoStatsMessage,
 } from "./main-runtime-computer-use.ts";
+import { validateDesktopAnalysisSelectMessage } from "./analysis-mode-ui.ts";
 import {
   btwAskCommandSchema,
   btwCancelCommandSchema,
@@ -1957,6 +1958,11 @@ ipcMain.handle("control-send", (event, message) => {
     if (!record.identity || parsed.data.sessionId !== record.identity.sessionId)
       return { sent: false, reason: "side question session is stale" };
     return sendControlFrame(record.socket, parsed.data);
+  }
+  if (message?.type === "analysis-mode.select") {
+    const validated = validateDesktopAnalysisSelectMessage(message, record.identity);
+    if (!validated.ok) return { sent: false, reason: validated.reason };
+    return sendControlFrame(record.socket, validated.payload);
   }
   if (message?.type === CLIENT_DESKTOP_SPEECH_TYPE) {
     const validated = validateClientDesktopSpeechMessage(message, record.identity);

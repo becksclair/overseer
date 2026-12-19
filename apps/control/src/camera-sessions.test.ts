@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, jest, test } from "bun:test";
 import {
   createFakeVision,
   type FramePose,
@@ -2024,7 +2024,7 @@ describe("CameraSessions ($0-idle ring, unified sender state, metering, swap con
     cameras.closeSession("call-1");
   });
 
-  test("Neon review regressions (P0 #1, P0 #2, P1 #5, P2 #6): bounded swap timeout, activateProviderLeg swapGeneration reset, activeSource+null stats preservation, and untagged mid-swap fence", async () => {
+  test("Neon review regressions (P0 #1, P0 #2, P1 #5, P2 #6): gateway-authorized rollback, activateProviderLeg swapGeneration reset, activeSource+null stats preservation, and untagged mid-swap fence", async () => {
     let clock = 1_000;
     const usageUpdates: Array<{ providerSessionId: string; videoActiveSeconds: number }> = [];
     const stoppedEvents: Array<{ sessionId: string; previousSource: string }> = [];
@@ -2033,7 +2033,6 @@ describe("CameraSessions ($0-idle ring, unified sender state, metering, swap con
       providerSessionId: () => "ps-1",
       now: () => clock,
       videoMeterFlushMs: 1_000,
-      analysisSwapTimeoutMs: 40,
       onVideoSeconds: (update) => {
         usageUpdates.push({
           providerSessionId: update.providerSessionId,
@@ -2045,8 +2044,6 @@ describe("CameraSessions ($0-idle ring, unified sender state, metering, swap con
       },
     });
 
-    // 1) P0 #1: Standalone bounded analysisSwapTimeoutMs safety timer clears swapInProgress & paused
-    // if an uncommitted swap never completes or receives an explicit cancel.
     cameras.activateProviderLeg("call-1", "ps-1");
     cameras.recordLiveVideoStats({
       sessionId: "call-1",
@@ -2067,7 +2064,14 @@ describe("CameraSessions ($0-idle ring, unified sender state, metering, swap con
     expect(cameras.isVideoTransmitting("call-1")).toBe(true);
 
     clock = 4_000;
-    cameras.beginAnalysisSwap("call-1", { reason: "analysis-enter", swapGeneration: 1 });
+    jest.useFakeTimers();
+    try {
+      cameras.beginAnalysisSwap("call-1", { reason: "analysis-enter", swapGeneration: 1 });
+      // A slow failed offer can still be parked beyond the former camera deadline.
+      jest.advanceTimersByTime(21_000);
+    } finally {
+      jest.useRealTimers();
+    }
     expect(cameras.isAnalysisSwapInProgress("call-1")).toBe(true);
     expect(cameras.getVideoSenderState("call-1")?.paused).toBe(true);
 
@@ -2092,13 +2096,14 @@ describe("CameraSessions ($0-idle ring, unified sender state, metering, swap con
     expect(droppedUntagged.source).toBe("screen");
     expect(droppedUntagged.bytesSent).toBe(20_000);
 
-    // Wait for bounded safety timeout -> clears swapInProgress & paused so swapGeneration: 0 resumes cleanly!
-    await Bun.sleep(70);
+    expect(cameras.cancelAnalysisSwap("call-1", 0)).toBeFalse();
+    expect(cameras.getVideoSenderState("call-1")?.paused).toBeTrue();
+    expect(cameras.cancelAnalysisSwap("call-1", 1)).toBeTrue();
     expect(cameras.isAnalysisSwapInProgress("call-1")).toBe(false);
     expect(cameras.getVideoSenderState("call-1")?.paused).toBe(false);
 
     clock = 7_000;
-    const resumedAfterTimeout = cameras.recordLiveVideoStats({
+    const resumedAfterCancel = cameras.recordLiveVideoStats({
       sessionId: "call-1",
       providerSessionId: "ps-1",
       connectionEpoch: 1,
@@ -2114,7 +2119,7 @@ describe("CameraSessions ($0-idle ring, unified sender state, metering, swap con
         reportedAtMs: 7_000,
       },
     });
-    expect(resumedAfterTimeout.outboundProgressing).toBe(true);
+    expect(resumedAfterCancel.outboundProgressing).toBe(true);
     expect(cameras.isVideoTransmitting("call-1")).toBe(true);
 
     // 3) P1 #5: activeSource !== "none" && stats === null preserves declared leg.source while keeping billing at zero;

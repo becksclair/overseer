@@ -192,6 +192,8 @@ export type EphemeralOptions = {
   allowTools?: boolean;
   /** Optional per-run assistant turn limit override. */
   maxTurns?: number;
+  /** Metadata-only hook fired once per run when the first streaming text delta arrives. */
+  onFirstTextDelta?: (atPerfMs: number) => void;
 };
 
 const CHILD_NOT_ADMITTED = "the child is no longer wanted";
@@ -450,6 +452,7 @@ export class BrainOperatorManager implements OperatorManagerContract {
       {
         toolless: !options.allowTools,
         maxTurns: options.maxTurns ?? this.#options.maxTurns ?? DEFAULT_BRAIN_MAX_TURNS,
+        ...(options.onFirstTextDelta && { onFirstTextDelta: options.onFirstTextDelta }),
       },
       options.admit,
     );
@@ -539,6 +542,7 @@ export class BrainOperatorManager implements OperatorManagerContract {
       | "maxTurns"
       | "trustTier"
       | "gracefulTurnWrapUp"
+      | "onFirstTextDelta"
     > = {},
     admit?: () => boolean,
   ): Promise<BrainOperator> {
@@ -835,7 +839,7 @@ class ApiKeyChildManager {
     childId: string,
     selection: OperatorModelSelection,
     systemPrompt: string,
-    { admit, maxTurns }: EphemeralOptions = {},
+    { admit, maxTurns, onFirstTextDelta }: EphemeralOptions = {},
   ): Promise<OperatorContract> {
     if (this.#closed)
       throw new OperatorBackendError(`${this.#route.label} child manager is closed`);
@@ -844,7 +848,11 @@ class ApiKeyChildManager {
       throw new OperatorBackendError(`Invalid ephemeral thread ${childId}`);
     if (this.#operators.has(threadId))
       throw new OperatorBackendError(`Ephemeral thread ${childId} already exists`);
-    return this.openChild(threadId, selection, systemPrompt, { admit, maxTurns });
+    return this.openChild(threadId, selection, systemPrompt, {
+      admit,
+      maxTurns,
+      onFirstTextDelta,
+    });
   }
 
   /**
@@ -860,11 +868,13 @@ class ApiKeyChildManager {
       transcripts,
       budget,
       maxTurns,
+      onFirstTextDelta,
     }: {
       admit?: () => boolean;
       transcripts?: BrainTranscripts;
       budget?: RoutineBudget;
       maxTurns?: number;
+      onFirstTextDelta?: (atPerfMs: number) => void;
     },
   ): BrainOperator {
     const { providerId, label } = this.#route;
@@ -900,6 +910,7 @@ class ApiKeyChildManager {
         ...(this.#route.streamOptions && { streamOptions: this.#route.streamOptions }),
         transcripts,
         ...(this.#onUsage && { onUsage: this.#onUsage }),
+        ...(onFirstTextDelta && { onFirstTextDelta }),
         onClose: (closed) => {
           if (this.#operators.get(closed.target.threadId) === closed) {
             this.#operators.delete(closed.target.threadId);
@@ -1122,6 +1133,8 @@ type OperatorDeps = {
   resolveProviderSessionId?: (threadId: string) => string | undefined;
   compaction?: CompactionConfig;
   onCompacted?: (info: BrainCompactionEvent) => void | Promise<void>;
+  /** Metadata-only hook fired once per run on the first streaming assistant text delta. */
+  onFirstTextDelta?: (atPerfMs: number) => void;
   onClose: (operator: BrainOperator) => void;
 };
 
@@ -1158,6 +1171,7 @@ class BrainOperator implements OperatorContract {
   #turnLimitReached = false;
   #turnLimitWarned = false;
   #internalThrowInMessageEnd = false;
+  #sawFirstTextDelta = false;
   #closed = false;
   /**
    * True from the moment a run starts until Pi is idle again. Pi still reports streaming while
@@ -1994,6 +2008,19 @@ class BrainOperator implements OperatorContract {
         this.#turnLimitReached = false;
         this.#turnLimitWarned = false;
         this.#internalThrowInMessageEnd = false;
+        this.#sawFirstTextDelta = false;
+        return;
+      case "message_update":
+        if (
+          !this.#sawFirstTextDelta &&
+          event.assistantMessageEvent.type === "text_delta" &&
+          event.assistantMessageEvent.delta.length > 0
+        ) {
+          this.#sawFirstTextDelta = true;
+          try {
+            this.#deps.onFirstTextDelta?.(performance.now());
+          } catch {}
+        }
         return;
       case "tool_execution_start":
         this.#emit({

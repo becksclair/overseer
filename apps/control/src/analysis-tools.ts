@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type {
+  AnalysisCompanionView,
   CallUsageRollup,
   MonthlyUsageRollup,
   VoiceLocale,
@@ -8,7 +9,13 @@ import type {
 import type { LiveAnalysisVoiceTriggersSnapshot } from "@overseer/provider-openai";
 import { describeComputerObservation, type OperatorToolBinding } from "@overseer/operator-contract";
 import { z } from "zod";
+import {
+  emptyAnalysisSelfStages,
+  type AnalysisSelfDiagnosticsQueryResult,
+  type AnalysisSelfToolCallTiming,
+} from "./analysis-self-diagnostics.ts";
 import type { SpatialPoseSummary, SpatialTraceRing } from "./analysis-spatial-trace.ts";
+import type { AnalysisScratchpad } from "./analysis-scratchpad.ts";
 import type { AnalysisTurnLedger } from "./analysis-turn-ledger.ts";
 import type { AnalysisContextLedger } from "./analysis-context-ledger.ts";
 import { protectText } from "./diagnostic-note.ts";
@@ -76,6 +83,9 @@ export type AnalysisSessionStateSnapshot = {
   };
   availableReplayTools: string[];
   boundSessionTools?: string[];
+  selectedTurnId?: string | null;
+  selectedView?: AnalysisCompanionView;
+  selectionExpired?: boolean;
   voiceCallControls?: {
     endVoiceCallBoundOnOperator: boolean;
     gatewayHangupRoutingEnabled: boolean;
@@ -215,7 +225,34 @@ export type LiveVideoInspector = {
 };
 
 export type TurnCausalInspector = Pick<AnalysisTurnLedger, "listTurns" | "inspectTurn">;
+export type AnalysisPerformanceInspector = {
+  query(
+    sessionId: string,
+    options?: { limit?: number; analysisEpoch?: number },
+  ): AnalysisSelfDiagnosticsQueryResult;
+};
+export type AnalysisCompanionToolBridge = {
+  selectionExpired?: boolean;
+  selectedTurnId?: string | null;
+  selectTurn(input: { turnId: string | null; view?: AnalysisCompanionView }):
+    | Promise<{
+        ok: boolean;
+        selectedTurnId?: string | null;
+        selectedView?: AnalysisCompanionView;
+        revision?: number;
+        reason?: string;
+      }>
+    | {
+        ok: boolean;
+        selectedTurnId?: string | null;
+        selectedView?: AnalysisCompanionView;
+        revision?: number;
+        reason?: string;
+      };
+};
+
 export type AnalysisToolDeps = {
+  getScratchpad?: () => AnalysisScratchpad | undefined;
   turnLedger?: TurnCausalInspector;
   sessionId: string;
   locale?: VoiceLocale;
@@ -227,6 +264,9 @@ export type AnalysisToolDeps = {
   subagents?: SubagentsInspector;
   usage?: UsageCostInspector;
   workGraph?: WorkGraphInspector;
+  selfDiagnostics?: AnalysisPerformanceInspector;
+  onToolTiming?: (timing: AnalysisSelfToolCallTiming) => void;
+  companion?: AnalysisCompanionToolBridge;
   getSessionState: () => AnalysisSessionStateSnapshot | Promise<AnalysisSessionStateSnapshot>;
   /** Returns the active session's real bound toolset (which enforces desktop-access, daemon-tool-policy, approvals, ownership). */
   getSessionToolBinding?: () =>
@@ -268,7 +308,7 @@ const contextArgs = z.strictObject({
 const inspectContextTool = {
   name: "inspect_context_at_turn",
   description:
-    "What was available when an ordinary spoken answer started? Use at most one selector (default latest). Compare with now by default. Tools are normal operator bindings, not proof of use. Memory counts retained briefing areas/items; status is latest lookup. Positive task deltas are later deliveries, not evidence for that answer.",
+    "What was available when an ordinary spoken answer started? Use at most one selector (default selected companion turn, otherwise latest). Compare with now by default. Tools are normal operator bindings, not proof of use. Memory counts retained briefing areas/items; status is latest lookup. Positive task deltas are later deliveries, not evidence for that answer.",
   inputSchema: contextArgs,
   validateRawArguments: true as const,
 };
@@ -281,10 +321,18 @@ const usageCostArgs = z.strictObject({
     .regex(/^\d{4}-(0[1-9]|1[0-2])$/)
     .optional(),
 });
+const analysisPerformanceArgs = z.strictObject({
+  limit: z.number().int().min(1).max(40).optional(),
+  analysisEpoch: z.number().int().positive().optional(),
+});
 const replayArgs = z.strictObject({
   toolName: z.string().min(1).max(128),
   arguments: z.record(z.string(), z.unknown()).optional(),
   reason: z.string().min(1).max(500),
+});
+const selectAnalysisTurnArgs = z.strictObject({
+  turnId: z.string().min(1).max(128).nullable(),
+  view: z.enum(["live", "timeline", "inspector"]).optional(),
 });
 
 const inspectFlightRecorderTool = {
@@ -346,7 +394,7 @@ const turnArgs = z
 const inspectTurnTool = {
   name: "inspect_turn",
   description:
-    "Why did I do or not do something? Inspect observed ordinary voice turn transcript, decisions, gates and delivery. Defaults to latest; select by turnId, turnSeq or offsetFromLatest (0 newest). includeList adds recent summaries.",
+    "Why did I do or not do something? Inspect observed ordinary voice turn transcript, decisions, gates and delivery. Defaults to the selected companion turn, otherwise latest; select by turnId, turnSeq or offsetFromLatest (0 newest). includeList adds recent summaries.",
   inputSchema: turnArgs,
   validateRawArguments: true as const,
 };
@@ -357,6 +405,13 @@ const inspectSessionStateTool = {
   inputSchema: sessionStateArgs,
   validateRawArguments: true as const,
 };
+const inspectAnalysisPerformanceTool = {
+  name: "inspect_analysis_performance",
+  description:
+    "Read metadata-only latency and timing telemetry for recent Analysis Mode diagnostic queries in this session (stage durations in ms, p50 summary, tool call timings, audio gate transitions, and swap outcome; unmeasured stages are null, with zero transcripts or conversation payloads).",
+  inputSchema: analysisPerformanceArgs,
+  validateRawArguments: true as const,
+};
 const replayTool = {
   name: "replay_tool",
   description:
@@ -364,8 +419,48 @@ const replayTool = {
   inputSchema: replayArgs,
   validateRawArguments: true as const,
 };
+const selectAnalysisTurnTool = {
+  name: "select_analysis_turn",
+  description:
+    "When asked to show a decision, use inspect_turn with includeList to find the exact matching observed turn (including non-delegations); never infer a negative from an unknown route. Highlight that turn or view in the user's visual Analysis Mode companion panel (Desktop, Android, or iPad) so both voice and screen inspect the exact same turn.",
+  inputSchema: selectAnalysisTurnArgs,
+  validateRawArguments: true as const,
+};
+
+const pinFindingTool = {
+  name: "pin_analysis_finding",
+  description:
+    "Pin one diagnostic finding in RAM for plain exit. Pinning excludes all unpinned Q&A. discardRest also replaces prior pins. Only on explicit request.",
+  inputSchema: z.strictObject({
+    label: z.string().trim().min(1),
+    summary: z.string().trim().min(1),
+    certainty: z.enum(["confirmed", "uncertain"]).optional(),
+    turnId: z.string().min(1).max(256).optional(),
+    discardRest: z.boolean().optional(),
+  }),
+  validateRawArguments: true as const,
+};
+const summarizeFindingsTool = {
+  name: "summarize_analysis_findings",
+  description: "Read current pins with IDs, grouped by certainty, and recent unpinned exchanges.",
+  inputSchema: z.strictObject({}),
+  validateRawArguments: true as const,
+};
+const discardFindingTool = {
+  name: "discard_analysis_finding",
+  description:
+    "On request, discard exactly one finding by ID, all unpinned exchanges, or everything. The latter two exclude Q&A from plain exit.",
+  inputSchema: z.strictObject({
+    findingId: z.string().min(1).optional(),
+    discardUnpinned: z.boolean().optional(),
+    discardAll: z.boolean().optional(),
+  }),
+  validateRawArguments: true as const,
+};
+const scratchpadTools = [pinFindingTool, summarizeFindingsTool, discardFindingTool];
 
 const analysisToolNames = new Set([
+  ...scratchpadTools.map((tool) => tool.name),
   inspectFlightRecorderTool.name,
   inspectSpatialHistoryTool.name,
   inspectLiveVideoTool.name,
@@ -375,7 +470,9 @@ const analysisToolNames = new Set([
   inspectWorkGraphTool.name,
   inspectSessionStateTool.name,
   inspectTurnTool.name,
+  inspectAnalysisPerformanceTool.name,
   replayTool.name,
+  selectAnalysisTurnTool.name,
 ]);
 
 const denied = (code: string, reason: string) => ({
@@ -1693,7 +1790,21 @@ export function createAnalysisToolBinding(deps: AnalysisToolDeps): OperatorToolB
     return sanitize(payload, secrets(...protectedTexts));
   };
 
-  return {
+  let selectedTurnId = deps.companion?.selectedTurnId;
+  let selectionExpired = deps.companion?.selectionExpired;
+  function selected<T extends { turnId?: string; turnSeq?: number; offsetFromLatest?: number }>(
+    query: T,
+  ) {
+    if (
+      query.turnId !== undefined ||
+      query.turnSeq !== undefined ||
+      query.offsetFromLatest !== undefined
+    )
+      return query;
+    if (selectionExpired) return null;
+    return selectedTurnId ? { ...query, turnId: selectedTurnId } : query;
+  }
+  const binding: OperatorToolBinding = {
     tools: [
       inspectFlightRecorderTool,
       inspectSpatialHistoryTool,
@@ -1704,15 +1815,41 @@ export function createAnalysisToolBinding(deps: AnalysisToolDeps): OperatorToolB
       inspectWorkGraphTool,
       inspectSessionStateTool,
       ...(deps.turnLedger ? [inspectTurnTool] : []),
+      inspectAnalysisPerformanceTool,
+      ...(deps.getScratchpad ? scratchpadTools : []),
       replayTool,
+      selectAnalysisTurnTool,
     ],
     async invoke(name, rawArgs, call) {
+      if (scratchpadTools.some((tool) => tool.name === name)) {
+        const activeSecrets = secrets();
+        const pad = deps.getScratchpad?.();
+        if (!pad || call?.signal?.aborted)
+          return denied("ANALYSIS_INACTIVE", "Analysis turn is no longer active.");
+        if (name === pinFindingTool.name) {
+          const parsed = pinFindingTool.inputSchema.safeParse(rawArgs);
+          if (!parsed.success)
+            return denied("INVALID_ARGUMENTS", invalidArguments(name, parsed.error));
+          return pad.pin(deps.sessionId, parsed.data, activeSecrets);
+        }
+        if (name === discardFindingTool.name) {
+          const parsed = discardFindingTool.inputSchema.safeParse(rawArgs);
+          if (!parsed.success)
+            return denied("INVALID_ARGUMENTS", invalidArguments(name, parsed.error));
+          return pad.discard(deps.sessionId, parsed.data);
+        }
+        const parsed = summarizeFindingsTool.inputSchema.safeParse(rawArgs);
+        if (!parsed.success)
+          return denied("INVALID_ARGUMENTS", invalidArguments(name, parsed.error));
+        return sanitize(pad.summarize(deps.sessionId), activeSecrets);
+      }
       if (name === inspectTurnTool.name) {
         const parsed = turnArgs.safeParse(rawArgs);
         if (!parsed.success)
           return denied("INVALID_ARGUMENTS", invalidArguments(name, parsed.error));
         const { sessionId, turnLedger, locale } = deps;
-        const turn = turnLedger?.inspectTurn(sessionId, parsed.data);
+        const query = selected(parsed.data);
+        const turn = query && turnLedger?.inspectTurn(sessionId, query);
         const now = deps.now?.() ?? Date.now(),
           tz = resolvedTimeZone(deps.timeZone);
         const local = (ms: number) => formatAnalysisLocalTime(ms, now, tz, locale);
@@ -1795,7 +1932,8 @@ export function createAnalysisToolBinding(deps: AnalysisToolDeps): OperatorToolB
         const { turnId, turnSeq, offsetFromLatest } = parsed.data;
         if ([turnId, turnSeq, offsetFromLatest].filter((v) => v !== undefined).length > 1)
           return denied("INVALID_ARGUMENTS", "Select only one turn.");
-        const inspected = deps.contextLedger?.inspect(deps.sessionId, parsed.data);
+        const query = selected(parsed.data);
+        const inspected = query && deps.contextLedger?.inspect(deps.sessionId, query);
         if (!inspected?.atTurn)
           return sanitize(
             {
@@ -2068,6 +2206,31 @@ export function createAnalysisToolBinding(deps: AnalysisToolDeps): OperatorToolB
         return sanitize(enrichedState, secrets());
       }
 
+      if (name === inspectAnalysisPerformanceTool.name) {
+        const parsed = analysisPerformanceArgs.safeParse(rawArgs ?? {});
+        if (!parsed.success)
+          return denied("INVALID_ARGUMENTS", invalidArguments(name, parsed.error));
+        if (!deps.selfDiagnostics) {
+          return {
+            sessionId: deps.sessionId,
+            available: false,
+            totalRecorded: 0,
+            retained: 0,
+            evicted: 0,
+            summary: {
+              count: 0,
+              completedCount: 0,
+              p50Ms: emptyAnalysisSelfStages(),
+              latest: null,
+              latestCompleted: null,
+            },
+            queries: [],
+            reason: "Analysis performance self-diagnostics is not configured for this daemon.",
+          };
+        }
+        return deps.selfDiagnostics.query(deps.sessionId, parsed.data);
+      }
+
       if (name === replayTool.name) {
         const parsed = replayArgs.safeParse(rawArgs);
         if (!parsed.success)
@@ -2075,7 +2238,60 @@ export function createAnalysisToolBinding(deps: AnalysisToolDeps): OperatorToolB
         return replay(parsed.data, call);
       }
 
+      if (name === selectAnalysisTurnTool.name) {
+        const parsed = selectAnalysisTurnArgs.safeParse(rawArgs);
+        if (!parsed.success)
+          return denied("INVALID_ARGUMENTS", invalidArguments(name, parsed.error));
+        const bridge = deps.companion;
+        if (!bridge) {
+          return {
+            ok: false,
+            available: false,
+            reason: "Analysis visual companion is not active for this session.",
+          };
+        }
+        const result = await bridge.selectTurn({
+          turnId: parsed.data.turnId,
+          ...(parsed.data.view !== undefined ? { view: parsed.data.view } : {}),
+        });
+        if (result.ok && result.selectedTurnId !== undefined) {
+          selectedTurnId = result.selectedTurnId;
+          if (selectedTurnId !== null) selectionExpired = false;
+        }
+        return result;
+      }
+
       return denied("TOOL_NOT_BOUND", `Tool "${name}" is not bound to this analysis session.`);
+    },
+  };
+
+  if (!deps.onToolTiming) return binding;
+  return {
+    tools: binding.tools,
+    async invoke(name, rawArgs, call) {
+      const startedAt = performance.now();
+      try {
+        const result = await binding.invoke(name, rawArgs, call);
+        const ok = !(
+          result &&
+          typeof result === "object" &&
+          "ok" in result &&
+          (result as { ok?: unknown }).ok === false
+        );
+        deps.onToolTiming?.({
+          toolName: name,
+          durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
+          ok,
+        });
+        return result;
+      } catch (error) {
+        deps.onToolTiming?.({
+          toolName: name,
+          durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
+          ok: false,
+        });
+        throw error;
+      }
     },
   };
 }

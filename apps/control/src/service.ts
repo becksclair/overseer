@@ -3,11 +3,15 @@ import { personaContracts, personaLanguage, resolvePersonaVoice } from "@oversee
 import {
   callConnectLatencySampleSchema,
   callConnectSurfaceSchema,
+  analysisSelectClientMessageSchema,
   computerUseControlSchema,
   desktopSpeechSchema,
   type CallConnectLatencySample,
   type CallConnectLatencySummary,
   type CallConnectSurface,
+  type AnalysisCompanionControlMessage,
+  type AnalysisCompanionView,
+  type AnalysisSelectResultControlMessage,
   type VoiceLocale,
 } from "@overseer/protocol";
 import { isValidWebRtcSdp, sanitizeInstantConnectDetail } from "@overseer/provider-openai";
@@ -721,6 +725,20 @@ export type ControlServiceOptions = {
     active: boolean;
     forget?: boolean;
   }) => { active: boolean } | Promise<{ active: boolean }>;
+  selectAnalysisCompanion?: (request: {
+    sessionId: string;
+    connectionEpoch: number;
+    analysisEpoch: number;
+    turnId: string | null;
+    view?: AnalysisCompanionView;
+    isOwner: boolean;
+  }) =>
+    | { ok: true; message: AnalysisCompanionControlMessage }
+    | { ok: false; reason: string }
+    | Promise<
+        { ok: true; message: AnalysisCompanionControlMessage } | { ok: false; reason: string }
+      >;
+  onAnalysisCompanionDisconnect?: (info: { sessionId: string; connectionEpoch: number }) => void;
   /** Ephemeral `/btw` side questions: never persisted to the main session transcript. */
   btw?: BtwEndpoint;
   /** Live SkyPhone call monitor, silent whisper-steer, and one-tap hangup endpoint. */
@@ -1568,6 +1586,31 @@ export function createControlService(options: ControlServiceOptions = {}) {
       ledger.operatorGeneration(sessionId)?.driver === "brain"
     );
   }
+  function ownsCompanion(data: SocketData): boolean {
+    if (!data.sessionId || !data.epoch || data.sessionChannel === "phone_call" || closed)
+      return false;
+    const principalOwnsSession =
+      data.principal.kind === "device"
+        ? data.owner === "android"
+        : data.principal.kind === "admin" && data.owner === "desktop";
+
+    if (!principalOwnsSession) return false;
+    try {
+      if (data.principal.kind === "device") {
+        ledger.assertSessionAuthorized(data.sessionId, data.principal.deviceId);
+      }
+      const current = ledger.currentSessionConnection(data.sessionId);
+      if (!current || current.connectionEpoch !== data.epoch || current.owner !== data.owner) {
+        throw new Error("Control session is stale");
+      }
+      ledger.assertCurrentConnection(data.sessionId, "openai", data.epoch);
+
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   function localDesktopOwner(socket: ServerWebSocket<SocketData>) {
     const { sessionId, epoch, owner, principal: auth } = socket.data;
     if (
@@ -4688,6 +4731,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
           if (hadScreenOnEpoch && !(options.camera?.isOn(closedData.sessionId) ?? false)) {
             options.onVideoSenderStopped?.(closedData.sessionId);
           }
+          options.onAnalysisCompanionDisconnect?.({
+            sessionId: closedData.sessionId,
+            connectionEpoch: closedData.epoch,
+          });
           notifyDecisionWaiters();
         }
         phoneActions.disconnect(socket);
@@ -5287,6 +5334,111 @@ export function createControlService(options: ControlServiceOptions = {}) {
               reply({
                 ok: false,
                 reason: error instanceof Error ? error.message : "Analysis mode request failed",
+              });
+            }
+            return;
+          }
+          if (
+            typeof value === "object" &&
+            value !== null &&
+            (value as { type?: unknown }).type === "analysis-mode.select"
+          ) {
+            const rawRequestId =
+              typeof (value as { requestId?: unknown }).requestId === "string"
+                ? (value as { requestId: string }).requestId.trim()
+                : "";
+            const replySelect = (body: Omit<AnalysisSelectResultControlMessage, "type">) => {
+              if (closed || !clients.has(socket)) return;
+              try {
+                socket.send(
+                  JSON.stringify({
+                    type: "analysis-mode.select.result",
+                    ...body,
+                  }),
+                );
+              } catch {
+                // Socket closed between check and send.
+              }
+            };
+            const parsed = analysisSelectClientMessageSchema.safeParse(value);
+            if (!parsed.success) {
+              if (rawRequestId) {
+                replySelect({
+                  requestId: rawRequestId.slice(0, 128),
+                  ok: false,
+                  reason: "Invalid analysis companion selection request",
+                });
+              }
+              return;
+            }
+            const { requestId, analysisEpoch, turnId, view } = parsed.data;
+            if (!data.sessionId || !data.epoch) {
+              replySelect({
+                requestId,
+                ok: false,
+                reason: "Control session is incomplete",
+              });
+              return;
+            }
+            if (data.sessionChannel === "phone_call") {
+              replySelect({
+                requestId,
+                ok: false,
+                reason: "Analysis companion is unavailable in external phone sessions",
+              });
+              return;
+            }
+            if (!ownsCompanion(data)) {
+              replySelect({
+                requestId,
+                ok: false,
+                reason: "Analysis companion selection is restricted to the owning principal",
+              });
+              return;
+            }
+            if (!options.selectAnalysisCompanion) {
+              replySelect({
+                requestId,
+                ok: false,
+                reason: "Analysis companion is not available on this daemon",
+              });
+              return;
+            }
+            try {
+              const result = await options.selectAnalysisCompanion({
+                sessionId: data.sessionId,
+                connectionEpoch: data.epoch,
+                analysisEpoch,
+                turnId,
+                ...(view !== undefined ? { view } : {}),
+                isOwner: true,
+              });
+              if (!result.ok) {
+                replySelect({ requestId, ok: false, reason: result.reason });
+                return;
+              }
+              if (
+                !ownsCompanion(data) ||
+                result.message.sessionId !== data.sessionId ||
+                result.message.connectionEpoch !== data.epoch
+              ) {
+                replySelect({ requestId, ok: false, reason: "Control session is stale" });
+                return;
+              }
+              replySelect({ requestId, ok: true, revision: result.message.revision });
+              if (!closed && clients.has(socket) && (socket as any).readyState === 1) {
+                try {
+                  socket.send(JSON.stringify(result.message));
+                } catch {
+                  // Socket closed between check and send.
+                }
+              }
+            } catch (error) {
+              replySelect({
+                requestId,
+                ok: false,
+                reason:
+                  error instanceof Error ? error.message : "Analysis companion selection failed",
               });
             }
             return;
@@ -7047,22 +7199,54 @@ export function createControlService(options: ControlServiceOptions = {}) {
         }
       }
     },
-    /** Notify connected clients right before an authorized Analysis Mode readout is spoken so audio gates can unmute without clipping. */
+    /** Notify connected clients right before an authorized Analysis Mode readout is spoken (or cancelled) so audio gates stay turn-synchronized without clipping. */
     broadcastAnalysisReadoutReady(
       sessionId: string,
-      input: { connectionEpoch?: number; querySeq: number },
+      input: {
+        connectionEpoch?: number;
+        analysisEpoch?: number;
+        querySeq: number;
+        action?: "open" | "cancel";
+      },
     ): void {
       const message: AnalysisReadoutControlMessage = {
         type: "analysis-mode.readout",
         sessionId,
         ...(input.connectionEpoch !== undefined ? { connectionEpoch: input.connectionEpoch } : {}),
+        ...(input.analysisEpoch !== undefined ? { analysisEpoch: input.analysisEpoch } : {}),
         querySeq: input.querySeq,
+        ...(input.action !== undefined ? { action: input.action } : {}),
       };
       const encoded = JSON.stringify(message);
       for (const [socket, data] of clients) {
         if ((socket as any).readyState !== 1) continue;
         if (data.sessionId !== sessionId) continue;
         if (input.connectionEpoch !== undefined && data.epoch !== input.connectionEpoch) continue;
+        try {
+          (socket as any).send(encoded);
+        } catch {
+          // A socket closing concurrently must not interrupt remaining broadcasts.
+        }
+      }
+    },
+    /** Returns the current live daemon tool context for the active owning control connection. */
+    currentDaemonToolContext(sessionId: string): OpenAiCallRequest["toolContext"] {
+      return daemonToolContext(sessionId);
+    },
+    /** Push an Analysis Mode visual companion snapshot or teardown frame to the owning session client. */
+    hasCompanionOwner(sessionId: string, epoch: number): boolean {
+      for (const data of clients.values())
+        if (data.sessionId === sessionId && data.epoch === epoch && ownsCompanion(data))
+          return true;
+      return false;
+    },
+    broadcastAnalysisCompanion(sessionId: string, message: AnalysisCompanionControlMessage): void {
+      if (message.sessionId !== sessionId) return;
+      const encoded = JSON.stringify(message);
+      for (const [socket, data] of clients) {
+        if ((socket as any).readyState !== 1) continue;
+        if (data.sessionId !== sessionId) continue;
+        if (data.epoch !== message.connectionEpoch || !ownsCompanion(data)) continue;
         try {
           (socket as any).send(encoded);
         } catch {

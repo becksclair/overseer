@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { chmod, copyFile, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
+import { createAnalysisCompanionFixtureState } from "../../packages/ui/src/analysis-companion-fixtures.ts";
 import { buildDesktopArtifacts } from "../build-desktop";
 
 const root = resolve(import.meta.dir, "../..");
@@ -37,6 +38,13 @@ async function stageLinuxFfmpegWrapper(playwrightCoreDir: string) {
 }
 
 await mkdir(output, { recursive: true });
+const companion = createAnalysisCompanionFixtureState();
+await writeFile(
+  resolve(output, "analysis-fixtures.json"),
+  JSON.stringify(
+    companion.get().timeline.map((turn) => companion.select(turn.turnId, "inspector")),
+  ),
+);
 await copyTree(resolve(root, "packages/personas/personas"), resolve(output, "personas"));
 await buildDesktopArtifacts({ outputRoot: resolve(root, "apps/desktop/dist") });
 run(["node", resolve(dirname(appRequire.resolve("electron/package.json")), "install.js")]);

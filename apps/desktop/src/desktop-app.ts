@@ -16,7 +16,9 @@ import type {
 } from "@overseer/protocol";
 import {
   actionApprovalControlMessageSchema,
+  analysisCompanionControlMessageSchema,
   analysisReadoutControlMessageSchema,
+  analysisSelectResultControlMessageSchema,
   callCostUpdatedControlMessageSchema,
   computeCallConnectLatencyDeltas,
   draftCardControlMessageSchema,
@@ -75,6 +77,7 @@ import {
   X,
   createBtwControlClient,
   mountActionApprovalCard,
+  mountAnalysisCompanion,
   mountBtwDrawer,
   mountDraftCard,
   mountReminderPauseCard,
@@ -149,7 +152,7 @@ import {
   type SessionSelection,
 } from "./session-library.ts";
 import { commandChooser } from "./command-chooser.ts";
-import { createAnalysisModeController } from "./analysis-mode-ui.ts";
+import { createAnalysisModeController, requireAnalysisState } from "./analysis-mode-ui.ts";
 import { createAnalysisModeAudioGate } from "@overseer/ui/analysis-mode-audio-gate";
 import { playAnalysisTransitionTone } from "@overseer/ui/analysis-mode-sound";
 import { createAnalysisModeSwapQueue } from "@overseer/ui/analysis-mode-swap";
@@ -220,9 +223,11 @@ const cancelButton = element<HTMLButtonElement>("#cancel-task");
 const statusLabel = element<HTMLElement>("#connection-status");
 const analysisModeBanner = element<HTMLElement>("#analysis-mode-banner");
 const analysisModeToggle = element<HTMLButtonElement>("#analysis-mode-toggle");
+const analysisModeInspect = element<HTMLButtonElement>("#analysis-mode-inspect");
 const analysisModeExit = element<HTMLButtonElement>("#analysis-mode-exit");
 const analysisModeForget = element<HTMLButtonElement>("#analysis-mode-forget");
 const analysisModeLive = element<HTMLElement>("#analysis-mode-live");
+const analysisCompanionRoot = element<HTMLElement>("#analysis-companion-root");
 const activityLabel = element<HTMLElement>("#activity-label");
 const workStatusLabel = element<HTMLElement>("#work-status");
 const timeline = element<HTMLElement>("#timeline");
@@ -330,16 +335,39 @@ const draftCard = mountDraftCard(draftCardRoot, {
   },
 });
 const orb = new VoiceOrb({ size: 248, label: "Overseer voice activity" }).mount(orbHost);
+const analysisCompanion = mountAnalysisCompanion(analysisCompanionRoot, {
+  surface: "desktop",
+  onSelect: async ({ requestId, analysisEpoch, turnId, view }) => {
+    if (!running || !identity) throw new Error("No active voice session.");
+    const sent = await window.overseer.control.send({
+      type: "analysis-mode.select",
+      requestId,
+      analysisEpoch,
+      turnId,
+      ...(view !== undefined ? { view } : {}),
+    });
+    if (!sent.sent) {
+      throw new Error(sent.reason ?? "Could not send selection to daemon.");
+    }
+  },
+  onExpandedChange: (expanded) => {
+    analysisMode.setCompanionExpanded(expanded);
+  },
+});
 const analysisMode = createAnalysisModeController(
   {
     root: document.documentElement,
     pill: analysisModeBanner,
     toggleButton: analysisModeToggle,
+    inspectButton: analysisModeInspect,
     exitButton: analysisModeExit,
     forgetButton: analysisModeForget,
     liveRegion: analysisModeLive,
   },
   {
+    onInspectToggle() {
+      analysisCompanion.toggleExpanded();
+    },
     async onEnter() {
       if (!identity) throw new Error("No active voice session.");
       const { sessionId, connectionEpoch } = identity;
@@ -348,9 +376,12 @@ const analysisMode = createAnalysisModeController(
         connectionEpoch,
         active: true,
       });
-      if (!result.available) {
-        showError(new Error(result.reason));
-        throw new Error(result.reason);
+      try {
+        if (!result.available) throw new Error(result.reason);
+        requireAnalysisState(result.body, true);
+      } catch (error) {
+        showError(error);
+        throw error;
       }
       if (
         !running ||
@@ -363,6 +394,7 @@ const analysisMode = createAnalysisModeController(
       void bubbleClient.setAnalysisMode(true).catch(reportBubblePresentationError);
     },
     async onExit({ forget }) {
+      analysisCompanion.clear();
       if (!identity) throw new Error("No active voice session.");
       const result = await window.overseer.setAnalysisMode({
         sessionId: identity.sessionId,
@@ -370,9 +402,12 @@ const analysisMode = createAnalysisModeController(
         active: false,
         forget,
       });
-      if (!result.available) {
-        showError(new Error(result.reason));
-        throw new Error(result.reason);
+      try {
+        if (!result.available) throw new Error(result.reason);
+        requireAnalysisState(result.body, false);
+      } catch (error) {
+        showError(error);
+        throw error;
       }
       syncDesktopOrb(false);
       void bubbleClient.setAnalysisMode(false).catch(reportBubblePresentationError);
@@ -3116,6 +3151,7 @@ function handleControlEvent(event: EventEnvelope, replay = false) {
         remoteAudio.muted = true;
       }
       analysisMode.setActive(nextActive);
+      if (!nextActive) analysisCompanion.clear();
       analysisAudioGate.setActive(nextActive);
       syncDesktopOrb(nextActive);
       void bubbleClient.setAnalysisMode(nextActive).catch(reportBubblePresentationError);
@@ -3340,8 +3376,26 @@ window.overseer.control.onMessage((raw) => {
         (parsed.connectionEpoch === undefined ||
           parsed.connectionEpoch === identity.connectionEpoch)
       ) {
-        analysisAudioGate.allowReadout();
+        analysisAudioGate.allowReadout({
+          ...(parsed.analysisEpoch !== undefined ? { analysisEpoch: parsed.analysisEpoch } : {}),
+          querySeq: parsed.querySeq,
+          ...(parsed.action !== undefined ? { action: parsed.action } : {}),
+        });
       }
+    } else if (message.type === "analysis-mode.companion") {
+      const parsed = analysisCompanionControlMessageSchema.parse(message);
+      if (
+        running &&
+        identity &&
+        parsed.sessionId === identity.sessionId &&
+        (parsed.connectionEpoch === undefined ||
+          parsed.connectionEpoch === identity.connectionEpoch)
+      ) {
+        analysisCompanion.applyMessage(parsed);
+      }
+    } else if (message.type === "analysis-mode.select.result") {
+      const parsed = analysisSelectResultControlMessageSchema.safeParse(message);
+      if (parsed.success) analysisCompanion.handleSelectResult(parsed.data);
     } else if (message.type === "voice_call_ended") {
       const parsed = voiceCallEndedControlMessageSchema.parse(message);
       if (
@@ -3401,6 +3455,7 @@ window.overseer.control.onStatus(() => {
   );
   btwClient.rejectPending("Control disconnected before side question answered");
   btwDrawer.dismiss();
+  analysisCompanion.clear({ resetConnection: true });
   void refreshServiceStatus();
   controlLost = true;
   if (!running) {
@@ -4130,78 +4185,28 @@ const analysisSwapQueue = createAnalysisModeSwapQueue({
     const oldAnalyser = outputAnalyser;
     const oldNodes = remoteAudioNodes;
     const micTracks = microphone.getAudioTracks();
-    const detachedSenders: Array<{ sender: RTCRtpSender; track: MediaStreamTrack }> = [];
-
-    // Silence the outgoing session immediately and fence its close/message events while swapping.
-    swappingOutgoingEvents = oldEvents;
+    // Both an active Analysis peer and a private readout can be superseded by
+    // "enter". Direction is not proof that it is safe to restore microphone or
+    // playback. Retire the transport before offering, as on single-peer mobile.
     if (oldAudio) oldAudio.muted = true;
-    if (oldPeer) {
-      for (const sender of oldPeer.getSenders()) {
-        if (sender.track && sender.track.kind === "audio") {
-          detachedSenders.push({ sender, track: sender.track });
-          await sender.replaceTrack(null).catch(() => {});
-        }
-      }
-    }
+    peer = undefined;
+    eventChannel = undefined;
+    swappingOutgoingEvents = undefined;
+    oldPeer?.close();
+    oldEvents?.channel.close();
+    remoteAudio = undefined;
+    remoteAudioSource = undefined;
+    remoteAudioGateGain = undefined;
+    remoteAudioNodes = [];
+    outputAnalyser = undefined;
+    playbackIsAudible = undefined;
+    disposeRemoteAudio(oldAudio, oldSource, oldAnalyser, oldNodes);
+
     const videoSwap = await liveVideo.beginSwap();
-
-    const closeOutgoingPeer = () => {
-      if (peer === oldPeer) peer = undefined;
-      if (eventChannel === oldEvents) eventChannel = undefined;
-      if (swappingOutgoingEvents === oldEvents) swappingOutgoingEvents = undefined;
-      oldEvents?.channel.close();
-      oldPeer?.close();
-      if (remoteAudio === oldAudio) {
-        remoteAudio = undefined;
-        remoteAudioSource = undefined;
-        remoteAudioGateGain = undefined;
-        remoteAudioNodes = [];
-        outputAnalyser = undefined;
-        playbackIsAudible = undefined;
-        disposeRemoteAudio(oldAudio, oldSource, oldAnalyser, oldNodes);
-      }
-    };
-
-    const restoreOutgoing = async () => {
-      if (!running) return;
-      if (swappingOutgoingEvents === oldEvents) swappingOutgoingEvents = undefined;
-      // Never silently restore a bare Dolores peer on Exit failure or a peer whose channel already died.
-      if (ctx.mode === "exit" || !oldEvents || oldEvents.channel.readyState !== "open") {
-        closeOutgoingPeer();
-        handleDesktopPeerDisconnected();
-        return;
-      }
-      peer = oldPeer;
-      eventChannel = oldEvents;
-      const primaryMic = micTracks.find((track) => track.readyState === "live");
-      if (oldPeer && primaryMic) {
-        for (const transceiver of oldPeer.getTransceivers()) {
-          if (transceiver.receiver.track.kind === "audio" && !transceiver.sender.track) {
-            await transceiver.sender.replaceTrack(primaryMic).catch(() => {});
-          }
-        }
-      }
-      for (const { sender, track } of detachedSenders) {
-        if (track.readyState === "live" && !sender.track) {
-          await sender.replaceTrack(track).catch(() => {});
-        }
-      }
-      if (oldAudio && remoteAudio === oldAudio) oldAudio.muted = false;
-      analysisAudioGate.reset();
-      installLiveSpeaking(oldEvents.channel);
-      if (identity) {
-        await window.overseer.control
-          .send({
-            type: "client.analysis_swap.cancelled",
-            sessionId: identity.sessionId,
-            connectionEpoch: identity.connectionEpoch,
-            swapGeneration: ctx.generation,
-          })
-          .catch(() => {});
-      }
-      await videoSwap.restore();
-    };
-
+    if (!running || !ctx.isCurrent()) {
+      videoSwap.abandon();
+      return;
+    }
     const maxAttempts = ctx.mode === "exit" ? 3 : 2;
     let lastError: Error | undefined;
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
@@ -4236,8 +4241,6 @@ const analysisSwapQueue = createAnalysisModeSwapQueue({
           continue;
         }
         serverSwapped = true;
-        // Once the server accepts the swap, it has already retired oldPeer — close oldPeer unconditionally.
-        closeOutgoingPeer();
         if (!running || !ctx.isCurrent()) {
           videoSwap.abandon();
           swappingOutgoingEvents = nextEvents;
@@ -4285,7 +4288,8 @@ const analysisSwapQueue = createAnalysisModeSwapQueue({
         if (!running || !ctx.isCurrent()) return;
       }
     }
-    if (running && ctx.isCurrent()) await restoreOutgoing();
+    videoSwap.abandon();
+    if (running && ctx.isCurrent()) handleDesktopPeerDisconnected();
     throw lastError ?? new Error("Analysis mode swap failed");
   },
   onError(error) {
@@ -4567,6 +4571,7 @@ async function stopSession() {
   swappingOutgoingEvents = undefined;
   pendingDesktopOutcomeCommentary.length = 0;
   analysisMode.setCallRunning(false);
+  analysisCompanion.clear({ resetConnection: true });
   syncDesktopOrb(false);
   void bubbleClient.setAnalysisMode(false).catch(() => {});
   // First, so the camera and live screen share are released before anything else is torn down.

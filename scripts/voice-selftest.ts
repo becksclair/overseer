@@ -147,6 +147,7 @@ export function resolvePartnerVoice(voice: string | undefined, locale: VoiceLoca
 
 type TimelineEntry = { label: string; text: string; kind: string };
 type Snapshot = {
+  lastResponseAt: number;
   farewellEnded: boolean;
   activity: string;
   working: boolean;
@@ -1315,6 +1316,10 @@ export async function attach(debugPort: number) {
 
 const FAREWELL_ENDED = `!!window.overseerSyntheticMic?.trace.some(event => event.type === "overseer.farewell.ended" || event.type === "overseer.phone_call.ended" || event.type === "overseer.voice_call.ended")`;
 const SNAPSHOT = `({
+  lastResponseAt: window.overseerSyntheticMic?.trace.some(event => event.type === "overseer.analysis.audio_gate")
+    ? window.overseerSyntheticMic.trace.findLast(event =>
+        event.type === "session.output_transcript.delta" || event.type === "session.started")?.at ?? 0
+    : 0,
   farewellEnded: ${FAREWELL_ENDED},
   activity: document.querySelector("#activity-label")?.textContent ?? "",
   // The status line stays up showing the outcome after a task ends.
@@ -2107,6 +2112,7 @@ export function selftestEnvironment(inherited: NodeJS.ProcessEnv) {
   }
   delete env.OVERSEER_INSTANT_CONNECT;
   delete env.OVERSEER_RECORD_CALLS_DIR;
+  delete env.OVERSEER_VOICE_SELFTEST_ALLOW_ANALYSIS_RECORDING;
   delete env.OVERSEER_VOICE_SELFTEST_ALLOW_PHONE_RECORDING;
   delete env.OVERSEER_DESKTOP_INSTANCE;
   return env;
@@ -2116,6 +2122,7 @@ export function selftestCallEnv(selected: VoiceSelftestOptions, evidence: string
   if (!selected.record) return {};
   return {
     OVERSEER_RECORD_CALLS_DIR: evidence,
+    OVERSEER_VOICE_SELFTEST_ALLOW_ANALYSIS_RECORDING: "1",
     ...(selected.sessionChannel === "phone_call"
       ? { OVERSEER_VOICE_SELFTEST_ALLOW_PHONE_RECORDING: "1" }
       : { OVERSEER_DIAGNOSTICS: "1" }),
@@ -2512,13 +2519,17 @@ export async function placeCall(
     page = await attach(debugPort);
     const snapshot = () => page!.evaluate<Snapshot>(SNAPSHOT);
     /** Wait until the call has been idle (listening, no work) for the quiet period. */
-    const settle = async (minimumEntries: number, timeoutMs: number) => {
+    const settle = async (minimumEntries: number, timeoutMs: number, since = Infinity) => {
       let quietSince: number | undefined;
       return until("the conversation to settle", timeoutMs, async () => {
         const now = await snapshot();
         if (now.farewellEnded) return now;
+        // Private analysis speech intentionally has no durable timeline rows. A provider
+        // response or a silent swap is also evidence that the synthetic input was consumed.
         const idle =
-          now.activity === "listening" && !now.working && now.entries.length >= minimumEntries;
+          now.activity === "listening" &&
+          !now.working &&
+          (now.entries.length >= minimumEntries || now.lastResponseAt >= since);
         quietSince = idle ? (quietSince ?? Date.now()) : undefined;
         return quietSince !== undefined && Date.now() - quietSince >= selected.quietMs
           ? now
@@ -2844,7 +2855,7 @@ export async function placeCall(
       said.push(line.text);
       // A timed next line is spoken into this turn, so the turn is not over yet.
       if (lines[index + 1]?.afterMs !== undefined) continue;
-      const after = await settle(seen.length + 1, selected.turnTimeoutMs);
+      const after = await settle(seen.length + 1, selected.turnTimeoutMs, startedAt);
       if (after.farewellEnded && index + 1 < lines.length)
         throw new Error("Call ended before the remaining scripted turns");
       (report.turns as unknown[]).push({
