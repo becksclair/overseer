@@ -180,3 +180,19 @@ test("bounds Settings and sibling panels with a centered max-width and outside-t
   expect(shell).toContain("onClick={() => setPanel()}");
   expect(shell).toContain('event.key !== "Escape"');
 });
+
+test("anchors the running version badge beneath the Overseer wordmark while keeping Online next to the menu button", async () => {
+  const html = await Bun.file(new URL("../index.html", import.meta.url)).text();
+  const ambientCss = await Bun.file(new URL("./ambient-app.css", import.meta.url)).text();
+
+  expect(html).toMatch(
+    /<div class="brand-wordmark">\s*<p class="eyebrow">Overseer<\/p>\s*<span id="app-version" class="app-version"[^>]*><\/span>\s*<\/div>/s,
+  );
+  expect(html).toMatch(
+    /<div class="page-header__actions">\s*<span id="connection" class="status-pill" hidden><\/span>[\s\S]*?<div id="app-chrome-root"><\/div>\s*<\/div>/s,
+  );
+  expect(html).not.toContain("page-header__right");
+  expect(ambientCss).toMatch(/\.brand-wordmark\s*\{[^}]*position:\s*relative;/s);
+  expect(ambientCss).toMatch(/\.brand-wordmark\s+\.app-version\s*\{[^}]*position:\s*absolute;/s);
+  expect(ambientCss).not.toContain(".page-header__right");
+});

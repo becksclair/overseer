@@ -125,4 +125,14 @@ describe("desktop T3 Chat theme", () => {
     expect(lateOutcomeSource).toContain("overseer.lateOutcomeDelivery:");
     expect(source).toContain("lateOutcomeClient.rejectAll(");
   });
+
+  test("anchors the running version badge out-of-flow directly beneath the Overseer wordmark", async () => {
+    const html = await Bun.file(new URL("../renderer.html", import.meta.url)).text();
+    expect(html).toMatch(
+      /<div class="brand">\s*<div class="brand-wordmark">\s*<strong>Overseer<\/strong>\s*<span class="app-version" id="app-version"[^>]*><\/span>\s*<\/div>\s*<span class="status" id="connection-status">/s,
+    );
+    expect(ambientCss).toMatch(/\.brand-wordmark\s*\{[^}]*position:\s*relative;/s);
+    expect(ambientCss).toMatch(/\.brand-wordmark\s+\.app-version\s*\{[^}]*position:\s*absolute;/s);
+    expect(ambientCss).not.toContain(".brand-meta");
+  });
 });
