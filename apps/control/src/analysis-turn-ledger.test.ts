@@ -107,6 +107,56 @@ test("real diagnostic tool and report gates follow the originating request even 
   expect(ring.inspectTurn(sessionId)?.delivery).toBeUndefined();
 });
 
+test("delayed desktop reports and tools stay with the visual request across turns", async () => {
+  ring = ledger();
+  const observe = ring.observe({ sessionId, startedAtMs: now, heardTranscript: "Read it" }, [])!;
+  const question = {
+    voiceSessionId: sessionId,
+    providerSessionId: "provider",
+    turnId: "desktop-turn",
+    question: "Read it",
+    trigger: "voice",
+    desktopMode: "read",
+  } as const;
+  observe({ type: "request", request: question });
+  ring.startTurn(sessionId);
+  ring.linkRequest(question, "desktop-task", "desktop-command");
+  const scope = { session: sessionId, task: "desktop-command" };
+  const binding = withToolDiagnostics<OperatorToolBinding>(
+    { tools: [], invoke: async () => ({ kind: "result" }) },
+    { sessionId, commandId: scope.task, taskId: "desktop-task" },
+  );
+  await binding.invoke("desktop_look", {}, { toolCallId: "look" });
+  note("report.withheld", scope);
+  note("report.allowed", scope);
+  const first = ring.inspectTurn(sessionId, { turnSeq: 1 })!;
+  expect(first.tools.map((t) => [t.toolName, t.gateStatus, t.taskId])).toEqual([
+    ["desktop_look", "allowed", "desktop-task"],
+    ["desktop_report", "withheld", "desktop-task"],
+    ["desktop_report", "allowed", "desktop-task"],
+  ]);
+  expect(ring.inspectTurn(sessionId)?.tools).toEqual([]);
+});
+
+test("approved reminder edits and expired requests use the daemon receipt outcomes", () => {
+  ring = ledger();
+  ring.linkTaskToTurn(ring.startTurn(sessionId)!, "task");
+  for (const outcome of ["created", "paused", "moved", "elapsed", "stale"]) {
+    note("tool", {
+      session: sessionId,
+      task: "task",
+      name: "reminder",
+      result: { kind: "approval", outcome },
+    });
+  }
+  expect(ring.inspectTurn(sessionId)?.tools.map((t) => t.gateStatus)).toEqual(
+    (["allowed", "allowed", "allowed", "cancelled", "cancelled"] as const).flatMap((s) => [
+      "approval_required" as const,
+      s,
+    ]),
+  );
+});
+
 test("protect scrubs past and future records, desktop handles, sensitive config and detached reads", () => {
   ring = ledger();
   const secret = "typed-private-value";

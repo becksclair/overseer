@@ -1,4 +1,4 @@
-import type { CausalSink, FunctionCall } from "@overseer/provider-openai";
+import type { CausalSink, FunctionCall, VisualQuestion } from "@overseer/provider-openai";
 import { addDiagnosticSink, type DiagnosticFields } from "./diagnostic-note.ts";
 import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
 import { withoutTypedText } from "./diagnostic-tools.ts";
@@ -119,8 +119,19 @@ function gate(fields: DiagnosticFields): AnalysisToolExecutionRecord["gateStatus
   )
     return "approval_required";
   if (result?.kind === "approval") {
-    if (status === "removed" || status === "absent") return "allowed";
-    if (status === "expired" || status === "superseded") return "cancelled";
+    switch (status) {
+      case "removed":
+      case "absent":
+      case "created":
+      case "paused":
+      case "moved":
+        return "allowed";
+      case "expired":
+      case "superseded":
+      case "elapsed":
+      case "stale":
+        return "cancelled";
+    }
   }
   if (status === "denied" || status === "refused" || code === "PERMISSION_DENIED") return "denied";
   if (status === "withheld") return "withheld";
@@ -140,7 +151,7 @@ function gate(fields: DiagnosticFields): AnalysisToolExecutionRecord["gateStatus
 /** Session-local memory only. No transcript matching and no fallback to the newest turn for late events. */
 export class AnalysisTurnLedger {
   readonly #sessions = new Map<string, Ring>();
-  readonly #requests = new WeakMap<FunctionCall, { id: string; token: symbol }>();
+  readonly #requests = new WeakMap<FunctionCall | VisualQuestion, { id: string; token: symbol }>();
   readonly #secrets: Set<string>;
   readonly #now: () => number;
   readonly #detach: () => void;
@@ -327,7 +338,7 @@ export class AnalysisTurnLedger {
     tasks?.set(taskId, taskId);
     if (commandId) tasks?.set(commandId, taskId);
   }
-  linkRequest(request: FunctionCall, taskId: string, commandId: string) {
+  linkRequest(request: FunctionCall | VisualQuestion, taskId: string, commandId: string) {
     const ref = this.#requests.get(request);
     if (ref && this.#get(ref.id)?.token === ref.token)
       this.linkTaskToTurn(ref.id, taskId, commandId);

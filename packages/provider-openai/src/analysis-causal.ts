@@ -1,5 +1,5 @@
 import type { TurnAnswer, TurnIntentRequest } from "./intent.ts";
-import type { FunctionCall } from "./index.ts";
+import type { FunctionCall, VisualQuestion } from "./index.ts";
 
 export type CausalDecision = {
   kind: "intent" | "register" | "background" | "voice_trigger" | "route";
@@ -15,7 +15,7 @@ export type CausalDecision = {
 
 export type CausalEvent =
   | { type: "decision"; decision: CausalDecision }
-  | { type: "request"; request: FunctionCall }
+  | { type: "request"; request: FunctionCall | VisualQuestion }
   | { type: "delivery"; spokenResponse: string }
   | { type: "status"; status: "completed" | "interrupted" | "superseded" | "failed" | "swapped" };
 

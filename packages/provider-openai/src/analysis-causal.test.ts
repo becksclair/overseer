@@ -4,6 +4,8 @@ import {
   createDecisionsClassifier,
   createRegisterJudge,
   OpenAiLiveGateway,
+  type LiveGatewayOptions,
+  type VisualQuestion,
 } from "./index.ts";
 import type { CausalEvent } from "./analysis-causal.ts";
 
@@ -63,11 +65,17 @@ class Socket {
   }
 }
 
-async function scene(choice: string, assistantName = "Kate", registerConfidence = 0.92) {
+async function scene(
+  choice: string,
+  assistantName = "Kate",
+  registerConfidence = 0.92,
+  overrides: Partial<LiveGatewayOptions> = {},
+) {
   const socket = new Socket();
   const turns: { text: string; events: CausalEvent[] }[] = [];
   const gateway = new OpenAiLiveGateway({
     apiKey: "fixture",
+    ...overrides,
     timing: {
       userTurnGapMs: 10,
       assistantTurnGapMs: 10,
@@ -76,6 +84,7 @@ async function scene(choice: string, assistantName = "Kate", registerConfidence 
       analysisPhraseGapMs: 5,
       analysisQuestionGapMs: 5,
       workingNudgeMs: [],
+      ...overrides.timing,
     },
     fetch: async () =>
       Response.json({ session: { id: "provider" }, transport: { sdp: "v=0\r\n" } }),
@@ -83,7 +92,7 @@ async function scene(choice: string, assistantName = "Kate", registerConfidence 
       setTimeout(() => socket.onopen?.(), 0);
       return socket;
     },
-    classify: createDecisionsClassifier(decisions(choice, 0.85)),
+    classify: overrides.classify ?? createDecisionsClassifier(decisions(choice, 0.85)),
     judgeRegister: createRegisterJudge(decisions("task", registerConfidence)),
     judgeBackground: createBackgroundJudge(decisions("no", 0.9)),
     onCausalTurn: ({ heardTranscript }) => {
@@ -112,6 +121,130 @@ async function scene(choice: string, assistantName = "Kate", registerConfidence 
   }
   return { gateway, turns, speak, socket };
 }
+
+const routes = (events: CausalEvent[]) =>
+  events.flatMap((e) => (e.type === "decision" && e.decision.kind === "route" ? [e.decision] : []));
+const handoff = (socket: Socket) =>
+  socket.emit("session.delegation.created", {
+    delegation: { id: "late", type: "delegation", target: "client" },
+  });
+const desktop: Partial<LiveGatewayOptions> = {
+  desktopMode: () => "on",
+  snapshotConnectionEpoch: () => 1,
+  onDesktopRequest: () => {},
+};
+
+for (const [label, options, choice, outcome] of [
+  [
+    "screen availability is not a visual claim",
+    { onVisualQuestion: () => {} },
+    "no_handoff",
+    "conversation",
+  ],
+  ["desktop clarification is not a visual claim", desktop, "uncertain", "withheld"],
+  [
+    "unclear offer is held back",
+    { waitingTask: () => ({ state: "offered" as const, instruction: "Read", offerId: "offer" }) },
+    "OFFER_UNCLEAR",
+    "withheld",
+  ],
+] as const)
+  test(label, async () => {
+    const { gateway, speak, socket, turns } = await scene("unsure", "Kate", 0.92, {
+      ...options,
+      classify: async () => "unsure",
+    });
+    try {
+      speak("Could you perhaps?");
+      if (choice === "OFFER_UNCLEAR") handoff(socket);
+      await Bun.sleep(65);
+      expect(routes(turns[0]!.events)).toEqual([{ kind: "route", choice, outcome }]);
+    } finally {
+      gateway.closeAll();
+    }
+  });
+
+test("handoff during desktop recovery preserves the sole withheld route", async () => {
+  const { gateway, speak, socket, turns } = await scene("none", "Kate", 0.92, {
+    ...desktop,
+    classify: async () => {
+      handoff(socket);
+      return "none";
+    },
+  });
+  try {
+    speak("Just talking.");
+    await Bun.sleep(65);
+    expect(routes(turns[0]!.events)).toEqual([
+      { kind: "route", choice: "NOT_WORK", outcome: "withheld" },
+    ]);
+  } finally {
+    gateway.closeAll();
+  }
+});
+
+test("late delegation takes ownership of the route and completion exactly once", async () => {
+  const { gateway, speak, socket, turns } = await scene("none", "Kate", 0.92, {
+    timing: { missedDelegationMs: 1000 },
+  });
+  try {
+    speak("Just chatting.");
+    await Bun.sleep(40);
+    expect(turns).toHaveLength(1);
+    handoff(socket);
+    await Bun.sleep(35);
+    expect(routes(turns[0]!.events)).toEqual([
+      { kind: "route", choice: "NOT_WORK", outcome: "withheld" },
+    ]);
+    expect(turns[0]!.events.filter((e) => e.type === "status")).toEqual([
+      { type: "status", status: "completed" },
+    ]);
+  } finally {
+    gateway.closeAll();
+  }
+});
+
+test("desktop dispatch binds the exact visual question before the runtime handles it", async () => {
+  let linked: VisualQuestion | undefined;
+  const { gateway, speak, turns } = await scene("desktop", "Kate", 0.92, {
+    ...desktop,
+    classify: async () => "desktop",
+    onDesktopRequest: (q) => {
+      const request = turns[0]?.events.find((e) => e.type === "request");
+      if (request?.request === q) linked = q;
+    },
+  });
+  try {
+    speak("Open the notes app.");
+    await Bun.sleep(65);
+    expect(linked?.question).toBe("Open the notes app.");
+    expect(routes(turns[0]!.events)).toEqual([
+      { kind: "route", choice: "desktop", outcome: "desktop" },
+    ]);
+  } finally {
+    gateway.closeAll();
+  }
+});
+
+test("disconnect flush preserves both early assistant utterances and interrupts the user turn", async () => {
+  const { gateway, speak, turns } = await scene("none", "Kate", 0.92, {
+    timing: { userTurnGapMs: 1000 },
+  });
+  try {
+    speak("One question");
+    speak("Yes.", "output");
+    await Bun.sleep(35);
+    speak("Go on.", "output");
+    await Bun.sleep(35);
+    gateway.closeCall("session");
+    expect(turns[0]?.events.filter((e) => e.type === "status" || e.type === "delivery")).toEqual([
+      { type: "delivery", spokenResponse: "Yes. Go on." },
+      { type: "status", status: "interrupted" },
+    ]);
+  } finally {
+    gateway.closeAll();
+  }
+});
 
 for (const [choice, route, outcome] of [
   ["delegate", "delegate_to_operator", "delegated"],

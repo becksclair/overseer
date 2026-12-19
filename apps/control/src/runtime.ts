@@ -4875,6 +4875,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       ledger.commitCommand(command, decide, service.publish, undefined, undefined, {
         desktop: true,
       });
+      turnLedger?.linkRequest(q, desktopTaskId, id);
       const pending = ledger.taskDispatchForCommand(id);
       if (!pending) throw new Error("Missing desktop dispatch");
       spokenDesktop = {
