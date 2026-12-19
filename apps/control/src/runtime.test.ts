@@ -7128,10 +7128,19 @@ describe("sending work back to the operator", () => {
       outboundCompanionDeviceId: deviceId,
       ownerPhoneNumbers: [callerNumber],
     });
+    const entered = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
     const runtime = await createOperatorRuntime({
       ledger,
       operators: new FakeOperatorManager(new FakeOperator()),
       openAiRealtime: new FakeOpenAiRealtime(),
+      phoneCallControl: {
+        async endCall() {
+          entered.resolve();
+          await finish.promise;
+        },
+        async sendDtmf() {},
+      },
       authenticate: (req) =>
         req.headers.has("x-companion") ? { kind: "device", deviceId } : { kind: "admin" },
     });
@@ -7198,6 +7207,29 @@ describe("sending work back to the operator", () => {
       expect((await rpc(nonce)).ok).toBeFalse();
       expect((await rpc()).unlock).toBeUndefined();
       expect(JSON.stringify(ledger.replay("companion-private", 0))).not.toContain(nonce);
+      await signal("DELETE");
+      await signal("POST");
+      const ending = (await rpc()).unlock.nonce;
+      const hangup = fetch(
+        "http://127.0.0.1:" + runtime.port + "/v1/phone-line/active-call/hangup",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ sessionId }),
+        },
+      );
+      try {
+        await Promise.race([
+          entered.promise,
+          hangup.then((res) => {
+            throw new Error("unexpected hangup: " + res.status);
+          }),
+        ]);
+        expect((await rpc(ending)).ok).toBeFalse();
+      } finally {
+        finish.resolve();
+        await hangup;
+      }
     } finally {
       companion.socket.close();
       phone.socket.close();

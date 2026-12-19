@@ -3453,6 +3453,41 @@ describe("control service", () => {
     }
   });
 
+  test("Gemini desktop receives a content-free inbox change signal", async () => {
+    const ledger = new Ledger(":memory:");
+    const service = createControlService({
+      ledger,
+      authenticate: () => ({ kind: "admin" }),
+      geminiEnabled: true,
+      prepareSession: async () => ({ commit() {}, rollback() {} }),
+    });
+    const inbox = await SocketInbox.open("ws://127.0.0.1:" + service.port + "/v1/control");
+    try {
+      inbox.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "gemini-private",
+          provider: "gemini",
+          owner: "desktop",
+        }),
+      );
+      await inbox.next("session");
+      ledger.phoneErrands.createDecisionCard({
+        sessionId: "gemini-private",
+        title: "Private",
+        question: "Approve?",
+        lockScreenPrompt: "Decision needed",
+        urgency: "high",
+        options: [{ id: "no", kind: "no", label: "No" }],
+        allowFreeText: false,
+      });
+      expect(await inbox.next("phone_inbox.changed")).toEqual({ type: "phone_inbox.changed" });
+    } finally {
+      inbox.socket.close();
+      await service.close();
+      ledger.close();
+    }
+  });
   test("private inbox socket requires the active enrolled companion in a current owner chat", async () => {
     const ledger = new Ledger(":memory:");
     const deviceId = "11111111-1111-4111-8111-111111111111";

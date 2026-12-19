@@ -5545,6 +5545,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           !closing &&
           isCurrent() &&
           activePhoneCalls.size === 1 &&
+          call.phase === "active" &&
+          call.callDirection === "inbound" &&
+          openAiConnections.get(call.sessionId)?.state === "ready" &&
+          openAiConnections.get(call.sessionId)?.sessionChannel === "phone_call" &&
           activePhoneCalls.get(call.sessionId) === call &&
           phoneTrustSessions.get(call.sessionId)?.gate === gate;
         if (!gate) return;

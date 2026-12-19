@@ -5956,8 +5956,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
           data.principal.kind === "admin" &&
           data.owner === "desktop" &&
           data.sessionId &&
+          data.sessionChannel !== "phone_call" &&
           isEligibleOwnerChatSession(data.sessionId) &&
-          ownsCompanion(data);
+          ledger.currentSessionConnection(data.sessionId)?.owner === "desktop" &&
+          ledger.currentSessionConnection(data.sessionId)?.connectionEpoch === data.epoch;
         if (desktop || isPhoneInboxCompanion(data))
           socket.send(JSON.stringify({ type: "phone_inbox.changed" }));
       } catch {

@@ -278,6 +278,50 @@ async function businessFixture() {
   registerCleanup(() => store[Symbol.dispose]());
   return { now, store };
 }
+test.each(["shared alias", "inconsistent name", "late read"])(
+  "canonical authority rejects %s before dialing",
+  async (scenario) => {
+    const { now, store } = await businessFixture();
+    for (const [branch, value] of [
+      ["North", KEBAB_NUMBER],
+      ["South", LONDON_HOTEL_NUMBER],
+    ] as const) {
+      await store.upsertBusinessNote({
+        writeAuthority: OBSIDIAN_WRITE_AUTHORITY,
+        businessName: "Garden Cafe " + branch,
+        aliases: ["Garden Cafe"],
+        verifiedDetails: {
+          phoneNumber: { value, observedAt: "2026-12-15", verifiedBy: "owner" },
+          usualOrder: { value: branch + " special", observedAt: "2026-12-15", verifiedBy: "owner" },
+        },
+      });
+    }
+    if (scenario === "late read") {
+      const lookup = store.lookupBusinessByNameOrPhone.bind(store);
+      store.lookupBusinessByNameOrPhone = async (q) => {
+        await Bun.sleep(45);
+        return lookup(q);
+      };
+    }
+    const control = new FakePhoneLineControl();
+    const orch = createOrchestrator({
+      now,
+      getPhoneLineSettings: () => makeSettings(),
+      phoneLineControl: control,
+      deliverOwnerChat: async () => makeChatDelivery({ sessionId: "owner" }),
+      researchTotalTimeoutMs: scenario === "late read" ? 5 : 1000,
+      preCallResearch: () => ({ obsidianStore: store }),
+    });
+    const result = await orch.executeOutboundErrand("owner", {
+      goal: "Order the usual",
+      venueName: scenario === "shared alias" ? "Garden Cafe" : "Garden Cafe South",
+      ...(scenario === "inconsistent name" ? { phoneNumber: KEBAB_NUMBER } : {}),
+    });
+    expect(result.status).not.toBe("dialing");
+    expect(control.placeCalls).toEqual([]);
+  },
+);
+
 test("canonical business research dials only a fresh verified venue and the requested owner-authored usual", async () => {
   const { now, store } = await businessFixture();
   await store.upsertBusinessNote({

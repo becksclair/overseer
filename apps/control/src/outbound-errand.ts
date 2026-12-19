@@ -3215,6 +3215,15 @@ export class OutboundErrandOrchestrator {
     const publicWebDomainsByPhone = new Map<string, Set<string>>();
     const candidateNumbers = new Set<string>();
     const evidenceSummary: string[] = [];
+    if (facts?.businessLookupBlocked)
+      return {
+        status: "unavailable",
+        errandId,
+        reason:
+          facts.businessLookupBlocked === "deadline"
+            ? "Research deadline expired before the business could be verified."
+            : "Multiple businesses or inconsistent details. Confirm the exact venue and number before calling.",
+      };
     if (facts) {
       const disputed = (field: string) =>
         facts.conflicts.some(
@@ -6627,8 +6636,14 @@ export function createDaemonOutboundResearchSources(
 }
 
 const MAX_PRECALL_VENUE_QUERY_BYTES = 128;
-const PRECALL_GOAL_LIKE_QUERY_RE =
-  /\b(?:order|orders|ordering|pedido|pedir|usual|call|llamar|book|reserve|reservar|buy|ask|preguntar|tell|decir|find|search|buscar|check|comprobar|secret|private)\b/iu;
+function normalizeVenueIdentity(name: string) {
+  return name
+    .normalize("NFKD")
+    .replace(/\p{M}/gu, "")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim();
+}
 
 function boundedPreCallVenueText(raw: string | undefined): string {
   if (!raw) return "";
@@ -6638,16 +6653,6 @@ function boundedPreCallVenueText(raw: string | undefined): string {
 
 function boundedPreCallVenueQuery(query: PreCallLookupQuery): string {
   return boundedPreCallVenueText(query.venueName);
-}
-
-function boundedPreCallRecallVenueQuery(raw: string): string {
-  const separator = /\s+[—–]\s+/u.exec(raw);
-  if (separator && separator.index > 0) {
-    return boundedPreCallVenueText(raw.slice(0, separator.index));
-  }
-  const trimmed = raw.trim();
-  if (!trimmed || PRECALL_GOAL_LIKE_QUERY_RE.test(trimmed)) return "";
-  return boundedPreCallVenueText(trimmed);
 }
 
 async function safePreCallVenueText(
@@ -6757,9 +6762,9 @@ export function createDaemonPreCallSources(
 
   if (deps.hindsightToolBinding || deps.hindsight) {
     const hindsight: HindsightRecallBackend = {
-      recall: async (rawQuery, signal) => {
-        if (signal?.aborted) return [];
-        const boundedVenue = boundedPreCallRecallVenueQuery(rawQuery);
+      recall: async (_query, signal, venueName) => {
+        if (signal?.aborted || !venueName) return [];
+        const boundedVenue = boundedPreCallVenueText(venueName);
         const venueQuery = await safePreCallVenueText(boundedVenue, ownerPhoneNumbers());
         if (!venueQuery || signal?.aborted) return [];
         const active = () => !signal?.aborted;
@@ -6888,7 +6893,14 @@ export function createDaemonPreCallSources(
       return hits.flatMap((hit) => {
         const isStructuredPlace =
           hit.tags?.includes("google_places") || hit.tags?.includes("phone_places");
-        if (!isStructuredPlace || hit.tags?.includes("public_web")) return [];
+        if (
+          !isStructuredPlace ||
+          hit.tags?.includes("public_web") ||
+          !hit.venueName ||
+          !normalizeVenueIdentity(venueQuery) ||
+          normalizeVenueIdentity(hit.venueName) !== normalizeVenueIdentity(venueQuery)
+        )
+          return [];
         return [
           {
             ...(hit.venueName ? { venueName: hit.venueName } : {}),
@@ -6944,11 +6956,18 @@ export function createDaemonPreCallSources(
       if (signal.aborted) return [];
       return hits.flatMap((hit) => {
         if (!hit.tags?.includes("public_web")) return [];
+        const snippet = scrubPersonalData(hit.snippet, { stripForbiddenSections: true });
+        const venue = normalizeVenueIdentity(venueQuery);
+        const phoneNumber =
+          venue && (" " + normalizeVenueIdentity(snippet) + " ").includes(" " + venue + " ")
+            ? extractVenuePhoneNumber(snippet, ownerPhoneNumbers())
+            : undefined;
         return [
           {
             ...(hit.title ? { title: hit.title } : {}),
             ...(hit.url ? { url: hit.url } : {}),
-            snippet: hit.snippet,
+            ...(phoneNumber ? { phoneNumber } : {}),
+            snippet,
           },
         ];
       });

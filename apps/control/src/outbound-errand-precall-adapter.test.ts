@@ -251,7 +251,7 @@ describe("createDaemonPreCallSources", () => {
     });
 
     const signal = AbortSignal.timeout(2_000);
-    await sources.hindsight!.recall(`${VENUE} — ${PRIVATE_GOAL}`, signal);
+    await sources.hindsight!.recall(`${VENUE} — ${PRIVATE_GOAL}`, signal, VENUE);
     const emailHits = await sources.email!(makeQuery(), signal);
     const whatsappHits = await sources.whatsapp!(makeQuery(), signal);
     await sources.places!(makeQuery(), signal);
@@ -375,6 +375,7 @@ describe("createDaemonPreCallSources", () => {
     const recalled = await productionSources.hindsight!.recall(
       `${VENUE} — ${PRIVATE_GOAL}`,
       AbortSignal.timeout(2_000),
+      VENUE,
     );
     expect(invokedTools).toEqual(["memory_recall"]);
     expect(bindInputs).toHaveLength(1);
@@ -412,6 +413,7 @@ describe("createDaemonPreCallSources", () => {
     const fixtureRecalled = await fixtureSources.hindsight!.recall(
       `${VENUE} — ${PRIVATE_GOAL}`,
       AbortSignal.timeout(2_000),
+      VENUE,
     );
     expect(fixtureRecalled).toEqual([{ id: "fixture-1", text: `${VENUE} fixture fact` }]);
     expect(productionBindCalls).toBe(0);
@@ -430,6 +432,7 @@ describe("createDaemonPreCallSources", () => {
       await inactiveFixtureSources.hindsight!.recall(
         `${VENUE} — ${PRIVATE_GOAL}`,
         AbortSignal.timeout(2_000),
+        VENUE,
       ),
     ).toEqual([]);
     expect(productionBindCalls).toBe(0);
@@ -523,7 +526,7 @@ describe("createDaemonPreCallSources", () => {
     const preAborted = new AbortController();
     preAborted.abort();
     expect(
-      await sources.hindsight!.recall(`${VENUE} — ${PRIVATE_GOAL}`, preAborted.signal),
+      await sources.hindsight!.recall(`${VENUE} — ${PRIVATE_GOAL}`, preAborted.signal, VENUE),
     ).toEqual([]);
     expect(await sources.email!(makeQuery(), preAborted.signal)).toEqual([]);
     expect(await sources.whatsapp!(makeQuery(), preAborted.signal)).toEqual([]);
@@ -551,7 +554,7 @@ describe("createDaemonPreCallSources", () => {
               };
             }),
             getOwnerPhoneNumbers: () => [OWNER_PHONE],
-          }).hindsight!.recall(`${VENUE} — ${PRIVATE_GOAL}`, controller.signal);
+          }).hindsight!.recall(`${VENUE} — ${PRIVATE_GOAL}`, controller.signal, VENUE);
         case "email":
           return createDaemonPreCallSources({
             emailToolBinding: () =>
@@ -631,6 +634,67 @@ describe("createDaemonPreCallSources", () => {
     }
   });
 
+  test("goal-only research never sends private instructions to recall", async () => {
+    let calls = 0;
+    const sources = createDaemonPreCallSources({
+      hindsight: makeHindsightIntegration(async () => {
+        calls++;
+        return { kind: "recall", value: { source: "hindsight", trust: "untrusted", results: [] } };
+      }),
+    });
+    for (const goal of [
+      "Reschedule my fertility consultation on Tuesday",
+      "Two cheeseburgers without mustard",
+    ])
+      await runFastPreCallResearch({ goal }, { sources });
+    expect(calls).toBe(0);
+  });
+  test("production Places rejects unrelated search results", async () => {
+    const sources = createDaemonPreCallSources({
+      googlePlacesApiKey: "fixture",
+      fetchImpl: (async () =>
+        Response.json({
+          places: [
+            { displayName: { text: "Pizza Planet" }, internationalPhoneNumber: "+34 912 345 678" },
+          ],
+        })) as unknown as typeof fetch,
+    });
+    const result = await runFastPreCallResearch(
+      { venueName: "Garden Books", goal: "Ask about stock" },
+      { sources },
+    );
+    expect(result.phoneNumber).toBeUndefined();
+  });
+  test("independent web evidence conflicts with a different Places number", async () => {
+    const sources = createDaemonPreCallSources({
+      publicWebBinding: () =>
+        makeToolBinding("public_web_search", async () => ({
+          kind: "untrusted",
+          source: "public_web",
+          data: {
+            results: ["one.test", "two.test"].map((host) => ({
+              url: "https://" + host + "/listing",
+              title: VENUE,
+              snippet: VENUE + " phone +34912345678",
+            })),
+          },
+        })),
+    });
+    const result = await runFastPreCallResearch(
+      { venueName: VENUE, goal: "Ask about hours" },
+      {
+        sources: {
+          ...sources,
+          places: async () => [{ venueName: VENUE, snippet: VENUE, phoneNumber: "+34912345679" }],
+        },
+      },
+    );
+    expect(
+      result.conflicts.some(
+        (c) => c.field === "phone_number" && c.resolution === "escalate_to_owner",
+      ),
+    ).toBeTrue();
+  });
   test("works end-to-end with runFastPreCallResearch using deterministic mocks only", async () => {
     const captured: string[] = [];
     const sources = createDaemonPreCallSources({
