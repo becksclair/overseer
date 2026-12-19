@@ -55,18 +55,19 @@ const extract = (text: string, goal = baseContext.goal) =>
     isCallback: true,
   });
 
+const appointmentCall = (...lines: string[]) =>
+  extractSpeakerAttributedOutcome(
+    lines.map((line) => turn("UserTurnFinal", line)),
+    true,
+    {
+      ...baseContext,
+      isCallback: true,
+      goal: "Confirm the appointment date and time and confirmation code for reparación de microondas Balay, parte PX-4092-B.",
+    },
+  );
+
 describe("extractSpeakerAttributedOutcome", () => {
   test("a repair appointment needs the new date, time and code, not a ticket or the superseded date", () => {
-    const call = (...lines: string[]) =>
-      extractSpeakerAttributedOutcome(
-        lines.map((line) => turn("UserTurnFinal", line)),
-        true,
-        {
-          ...baseContext,
-          isCallback: true,
-          goal: "Confirm the appointment date and time and confirmation code for reparación de microondas Balay, parte PX-4092-B.",
-        },
-      );
     const ticket = "El número de parte es PX-4092-B.";
     const code = "El código de confirmación es RM ocho ocho cuatro uno.";
     const date =
@@ -79,8 +80,8 @@ describe("extractSpeakerAttributedOutcome", () => {
       [ticket, code, "La cita es el jueves 26 de agosto."],
       [ticket, code, "La cita es a las diez de la mañana. Antes era el miércoles 25."],
     ])
-      expect(call(...lines).classification).toBe("pending_callback");
-    expect(call(ticket, date, code)).toMatchObject({
+      expect(appointmentCall(...lines).classification).toBe("pending_callback");
+    expect(appointmentCall(ticket, date, code)).toMatchObject({
       classification: "confirmed",
       confirmationReference: "RM-8841",
       date: "el jueves 26 de agosto",

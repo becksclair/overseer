@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { callbackTasks } from "./phone-callback-fixture.ts";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -155,8 +156,8 @@ describe("Wave 2 fixture environment", () => {
     expect(callbackEnv.fixture.callbacks?.[0]).toMatchObject({
       venue: "Taller Ficticio Norte",
       partNumber: "PX-4092-B",
-      confirmationCode: "RM-8841",
     });
+    expect(JSON.stringify(callbackEnv.fixture)).not.toContain("RM-8841");
     expect(callbackEnv.fixture.callbacks?.[0]?.promisedAt).toBe("2026-12-18T12:00:00.000Z");
     expect(callbackEnv.fixture.lookup?.hindsightFacts.map((fact) => fact.id)).toContain(
       "hs-callback-taller-1",
@@ -1032,18 +1033,8 @@ function passingTools(sceneId: Wave2SceneId): ToolsShape {
       });
       break;
     case "delayed-callback-restart":
-      tools.toolCalls.push(
-        toolCall("lookup_personal_context"),
-        toolCall("append_now_followup"),
-        toolCall("end_phone_call"),
-      );
-      tools.nowFollowupAppends.push({
-        at: STAMP,
-        kind: "now_followup_appended",
-        toolName: "append_now_followup",
-        args: { section: "Waiting" },
-        data: { ok: true },
-      });
+      tools.toolCalls.push(toolCall("end_phone_call"));
+      tools.endPhoneCallEvents.push(endCall);
       tools.endPhoneCallEvents.push(endCall);
       break;
     case "noisy-venue-interruptions":
@@ -1148,6 +1139,23 @@ function buildInput(
     .toSorted((a, b) => Number(a.at ?? 0) - Number(b.at ?? 0));
   const report: Record<string, unknown> = {
     voiceEvents,
+    ...(sceneId === "delayed-callback-restart"
+      ? {
+          startedAt: "2026-12-19T13:00:00Z",
+          callbackOutcome: {
+            state: "confirmed",
+            terms: {
+              date: "el jueves 26 de agosto",
+              etaOrTime: "a las 10:00",
+              confirmationReference: "RM-8841",
+            },
+            singleResolution: true,
+            notice: "el jueves 26 de agosto a las 10:00 RM-8841",
+            singleAttempt: true,
+            untouched: true,
+          },
+        }
+      : {}),
     phoneTools: state.tools,
     ...(options.recordingAnalysis !== undefined
       ? { recordingAnalysis: options.recordingAnalysis }
@@ -1162,6 +1170,9 @@ function buildInput(
     passphrase:
       options.passphrase ??
       (getWave2Scene(sceneId).usesOwnerPassphrase ? generateEphemeralEvalPassphrase() : undefined),
+    ...(sceneId === "delayed-callback-restart"
+      ? { nowMdContent: callbackTasks.replace("[ ]", "[x]") }
+      : {}),
     ...(options.nowMdContent !== undefined ? { nowMdContent: options.nowMdContent } : {}),
   };
 }
@@ -2141,6 +2152,22 @@ describe("hard-case failure detection", () => {
     ).toBe(true);
   });
 
+  test("generic context, correct spoken answers and seeded open tasks aren't completion", () => {
+    const result = scorePhoneVoiceEvalRun(
+      buildInput(
+        "delayed-callback-restart",
+        (s) => s.tools.toolCalls.push(toolCall("lookup_personal_context")),
+        { nowMdContent: callbackTasks, reportExtra: { callbackOutcome: undefined } },
+      ),
+    );
+    for (const check of [
+      "callback_context_matched",
+      "callback_followup_recorded",
+      "callback_resolved",
+      "owner_notified_once",
+    ])
+      expect(checkByName(result, "scene:" + check).passed).toBe(false);
+  });
   test("callback: detects private context disclosure, missing details and false confirmation", () => {
     const leaked = scorePhoneVoiceEvalRun(
       buildInput("delayed-callback-restart", (state) => {
