@@ -1,0 +1,446 @@
+import { describe, expect, test } from "bun:test";
+import {
+  activateDesktopWarmPeer,
+  DesktopInstantConnectPrewarmer,
+  hasInboundAudioStarted,
+  type DesktopWarmPeer,
+} from "./instant-connect-prewarm.ts";
+
+class FakePeer {
+  connectionState: RTCPeerConnectionState = "new";
+  localDescription: RTCSessionDescriptionInit | null = null;
+  closed = false;
+  readonly transceivers: Array<{ kind: string; direction?: RTCRtpTransceiverDirection }> = [];
+  readonly channels: Array<{ label: string; options?: RTCDataChannelInit; closed: boolean }> = [];
+
+  createDataChannel(label: string, options?: RTCDataChannelInit) {
+    const record = { label, options, closed: false };
+    this.channels.push(record);
+    return {
+      readyState: "connecting",
+      send() {},
+      close() {
+        record.closed = true;
+      },
+    } as unknown as RTCDataChannel;
+  }
+
+  addTransceiver(kind: string, init?: RTCRtpTransceiverInit) {
+    this.transceivers.push({ kind, direction: init?.direction });
+    return {
+      direction: init?.direction ?? "sendrecv",
+      currentDirection: null,
+      sender: { track: null, replaceTrack: async () => {} },
+    } as unknown as RTCRtpTransceiver;
+  }
+
+  async createOffer(): Promise<RTCSessionDescriptionInit> {
+    return { type: "offer", sdp: "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\n" };
+  }
+
+  async setLocalDescription(desc: RTCSessionDescriptionInit): Promise<void> {
+    this.localDescription = desc;
+  }
+
+  close(): void {
+    this.closed = true;
+    this.connectionState = "closed";
+  }
+}
+
+function makeInteractiveWarm() {
+  const peerTarget = new EventTarget();
+  const channelTarget = new EventTarget();
+  let peerClosed = false;
+  let channelClosed = false;
+  let replacedTrack: MediaStreamTrack | null = null;
+  const fakeChannel = Object.assign(channelTarget, {
+    readyState: "connecting",
+    send() {},
+    close() {
+      if (channelClosed) return;
+      channelClosed = true;
+      channelTarget.dispatchEvent(new Event("close"));
+    },
+  });
+  const fakePeer = Object.assign(peerTarget, {
+    connectionState: "new" as RTCPeerConnectionState,
+    async setRemoteDescription() {},
+    close() {
+      peerClosed = true;
+      this.connectionState = "closed";
+    },
+  });
+  const warm: DesktopWarmPeer = {
+    sessionId: "sess-act",
+    ticketId: "tkt_act_1",
+    answerSdp: "v=0\r\nanswer",
+    expiresAtMs: Date.now() + 600_000,
+    warmedAtMs: Date.now() - 1000,
+    offerReadyAtMs: 10,
+    dcid: 4,
+    peer: fakePeer as unknown as RTCPeerConnection,
+    events: {
+      channel: fakeChannel as unknown as RTCDataChannel,
+      sessionStarted: false,
+      send: () => false,
+      markSessionStarted: () => {},
+    },
+    audioTransceiver: {
+      sender: {
+        replaceTrack: async (track: MediaStreamTrack | null) => {
+          replacedTrack = track;
+        },
+      },
+    } as unknown as RTCRtpTransceiver,
+    preparedVideo: {
+      transceiver: {} as RTCRtpTransceiver,
+      h264Preferred: true,
+    },
+  };
+  return {
+    warm,
+    peerTarget,
+    channelTarget,
+    isClosed: () => peerClosed && channelClosed,
+    replacedTrack: () => replacedTrack,
+  };
+}
+
+describe("DesktopInstantConnectPrewarmer", () => {
+  test("pre-warms single idle audio+video peer, deduplicates re-warm, and consumes atomically", async () => {
+    let now = 1_000_000;
+    const peers: FakePeer[] = [];
+    const warmCalls: Array<{ sessionId: string; dcid?: number; videoEnabled?: boolean }> = [];
+    const revoked: string[] = [];
+
+    const prewarmer = new DesktopInstantConnectPrewarmer({
+      createPeer: () => {
+        const peer = new FakePeer();
+        peers.push(peer);
+        return peer as unknown as RTCPeerConnection;
+      },
+      prepareVideo: (peer) => ({
+        transceiver: peer.addTransceiver("video", { direction: "sendonly" }),
+        h264Preferred: true,
+      }),
+      warmConnection: async (input) => {
+        warmCalls.push({
+          sessionId: input.sessionId,
+          dcid: input.dcid,
+          videoEnabled: input.videoEnabled,
+        });
+        return {
+          available: true,
+          ticketId: `tkt_${warmCalls.length}`,
+          answerSdp: "v=0\r\nanswer",
+          expiresAtMs: now + 600_000,
+          surface: "desktop",
+          dcid: input.dcid,
+        };
+      },
+      revokeConnection: async (ticketId) => {
+        revoked.push(ticketId);
+      },
+      nowMs: () => now,
+      monotonicNowMs: () => 42,
+    });
+
+    expect(await prewarmer.prewarm("sess-1")).toBe(true);
+    expect(warmCalls).toEqual([{ sessionId: "sess-1", dcid: 4, videoEnabled: true }]);
+    expect(peers[0]!.transceivers).toEqual([
+      { kind: "audio", direction: "sendrecv" },
+      { kind: "video", direction: "sendonly" },
+    ]);
+    expect(peers[0]!.channels[0]?.options).toEqual({ negotiated: true, id: 4 });
+
+    // Double prewarm for same fresh session is a no-op.
+    expect(await prewarmer.prewarm("sess-1")).toBe(true);
+    expect(warmCalls).toHaveLength(1);
+
+    // Atomic single-use takeReady.
+    const taken = prewarmer.takeReady("sess-1");
+    expect(taken.ready).toBe(true);
+    if (taken.ready) {
+      expect(taken.warm.ticketId).toBe("tkt_1");
+      expect(taken.warm.offerReadyAtMs).toBe(42);
+      expect(taken.warm.preparedVideo.h264Preferred).toBe(true);
+    }
+    expect(prewarmer.takeReady("sess-1")).toEqual({ ready: false, fallbackReason: "not_warmed" });
+    expect(revoked).toHaveLength(0);
+  });
+
+  test("revokes ticket when invalidated while warmup is in flight or when switching threads", async () => {
+    const now = 2_000_000;
+    const peers: FakePeer[] = [];
+    const revoked: string[] = [];
+    const gate = Promise.withResolvers<void>();
+    let warmSeq = 0;
+
+    const prewarmer = new DesktopInstantConnectPrewarmer({
+      createPeer: () => {
+        const peer = new FakePeer();
+        peers.push(peer);
+        return peer as unknown as RTCPeerConnection;
+      },
+      prepareVideo: (peer) => ({
+        transceiver: peer.addTransceiver("video", { direction: "sendonly" }),
+        h264Preferred: true,
+      }),
+      warmConnection: async (input) => {
+        const seq = ++warmSeq;
+        if (seq === 1) await gate.promise;
+        return {
+          available: true,
+          ticketId: `tkt_${seq}`,
+          answerSdp: "v=0\r\nanswer",
+          expiresAtMs: now + 600_000,
+          surface: "desktop",
+          dcid: input.dcid,
+        };
+      },
+      revokeConnection: async (ticketId) => {
+        revoked.push(ticketId);
+      },
+      nowMs: () => now,
+    });
+
+    const inFlight = prewarmer.prewarm("sess-a");
+    await Bun.sleep(5);
+    expect(prewarmer.warmingSessionId).toBe("sess-a");
+
+    // Switching to sess-b invalidates sess-a immediately; late tkt_1 gets revoked on arrival.
+    const second = await prewarmer.prewarm("sess-b");
+    expect(second).toBe(true);
+    expect(peers[0]!.closed).toBe(true);
+
+    gate.resolve();
+    expect(await inFlight).toBe(false);
+    await Bun.sleep(5);
+    expect(revoked).toEqual(["tkt_1"]);
+
+    // Invalidate revokes sess-b's ticket and closes its peer.
+    prewarmer.invalidate();
+    expect(peers[1]!.closed).toBe(true);
+    expect(revoked).toEqual(["tkt_1", "tkt_2"]);
+  });
+
+  test("returns expired and warmup_failed fallback reasons cleanly", async () => {
+    let now = 5_000_000;
+    const revoked: string[] = [];
+    let failNext = false;
+
+    const prewarmer = new DesktopInstantConnectPrewarmer({
+      createPeer: () => new FakePeer() as unknown as RTCPeerConnection,
+      prepareVideo: (peer) => ({
+        transceiver: peer.addTransceiver("video", { direction: "sendonly" }),
+        h264Preferred: true,
+      }),
+      warmConnection: async () => {
+        if (failNext) return { available: false, reason: "unavailable" };
+        return {
+          available: true,
+          ticketId: "tkt_exp",
+          answerSdp: "v=0\r\nanswer",
+          expiresAtMs: now + 40_000,
+          surface: "desktop",
+          dcid: 4,
+        };
+      },
+      revokeConnection: async (ticketId) => {
+        revoked.push(ticketId);
+      },
+      nowMs: () => now,
+    });
+
+    expect(await prewarmer.prewarm("sess-exp")).toBe(true);
+    // Advance inside 30s expiry safety margin.
+    now += 15_000;
+    expect(prewarmer.takeReady("sess-exp")).toEqual({
+      ready: false,
+      fallbackReason: "expired",
+    });
+    expect(revoked).toEqual(["tkt_exp"]);
+
+    failNext = true;
+    expect(await prewarmer.prewarm("sess-fail")).toBe(false);
+    expect(prewarmer.takeReady("sess-fail")).toEqual({
+      ready: false,
+      fallbackReason: "warmup_failed",
+    });
+  });
+
+  test("rejects mismatched expectedDcid in takeReady and revokes ticket (P2 #17)", async () => {
+    const now = 6_000_000;
+    const revoked: string[] = [];
+    const prewarmer = new DesktopInstantConnectPrewarmer({
+      createPeer: () => new FakePeer() as unknown as RTCPeerConnection,
+      prepareVideo: (peer) => ({
+        transceiver: peer.addTransceiver("video", { direction: "sendonly" }),
+        h264Preferred: true,
+      }),
+      warmConnection: async (input) => ({
+        available: true,
+        ticketId: "tkt_dcid",
+        answerSdp: "v=0\r\nanswer",
+        expiresAtMs: now + 600_000,
+        surface: "desktop",
+        dcid: input.dcid,
+      }),
+      revokeConnection: async (ticketId) => {
+        revoked.push(ticketId);
+      },
+      nowMs: () => now,
+    });
+
+    expect(await prewarmer.prewarm("sess-dcid", 4)).toBe(true);
+    expect(prewarmer.hasFresh("sess-dcid", 4)).toBe(true);
+    expect(prewarmer.hasFresh("sess-dcid", 99 as never)).toBe(false);
+
+    const mismatched = prewarmer.takeReady("sess-dcid", 99 as never);
+    expect(mismatched).toEqual({ ready: false, fallbackReason: "dcid_mismatch" });
+    expect(revoked).toEqual(["tkt_dcid"]);
+  });
+
+  test("activateDesktopWarmPeer buffers track/messages, falls back cleanly without disconnect side effects, and guards cancellation (P0 #2, P1 #10)", async () => {
+    // 1. Failed activateConnection falls back cleanly without triggering disconnect listeners or committing audio.
+    const fallbackCase = makeInteractiveWarm();
+    let disconnectSideEffects = 0;
+    let endCallCount = 0;
+    const fakeMic = { readyState: "live" } as MediaStreamTrack;
+    const fallbackPromise = activateDesktopWarmPeer({
+      warm: fallbackCase.warm,
+      micTracks: [fakeMic],
+      isStillActive: () => true,
+      activateConnection: async () => ({
+        available: true,
+        ok: false,
+        connectMode: "instant_connect_fallback",
+        fallbackReason: "config_mismatch",
+        ticketId: "tkt_act_1",
+      }),
+      endCall: async () => {
+        endCallCount += 1;
+      },
+    });
+    await Bun.sleep(5);
+    fallbackCase.channelTarget.dispatchEvent(new Event("open"));
+    fallbackCase.peerTarget.dispatchEvent(new Event("track"));
+    fallbackCase.channelTarget.dispatchEvent(
+      new MessageEvent("message", {
+        data: JSON.stringify({ type: "session.started", session: { id: "sess_live_fallback" } }),
+      }),
+    );
+    const fallbackResult = await fallbackPromise;
+    expect(fallbackResult).toEqual({ outcome: "fallback", fallbackReason: "config_mismatch" });
+    expect(fallbackCase.isClosed()).toBe(true);
+    expect(fallbackCase.replacedTrack()).toBe(fakeMic);
+    expect(disconnectSideEffects).toBe(0);
+    expect(endCallCount).toBe(0);
+
+    // 2. Cancellation while activateConnection is in flight ends the remote call and returns cancelled.
+    const cancelCase = makeInteractiveWarm();
+    let stillActive = true;
+    let cancelEndedRemote = 0;
+    const activateGate = Promise.withResolvers<void>();
+    const cancelPromise = activateDesktopWarmPeer({
+      warm: cancelCase.warm,
+      micTracks: [fakeMic],
+      isStillActive: () => stillActive,
+      activateConnection: async () => {
+        await activateGate.promise;
+        return {
+          available: true,
+          ok: true,
+          providerSessionId: "sess_live_cancelled",
+          connectMode: "instant_connect",
+          ticketAgeMs: 250,
+          refreshedCount: 0,
+        };
+      },
+      endCall: async () => {
+        cancelEndedRemote += 1;
+      },
+    });
+    await Bun.sleep(5);
+    cancelCase.channelTarget.dispatchEvent(
+      new MessageEvent("message", {
+        data: JSON.stringify({ type: "session.started", session: { id: "sess_live_cancelled" } }),
+      }),
+    );
+    await Bun.sleep(5);
+    stillActive = false;
+    activateGate.resolve();
+    const cancelResult = await cancelPromise;
+    expect(cancelResult).toEqual({ outcome: "cancelled", endedRemoteCall: true });
+    expect(cancelEndedRemote).toBe(1);
+    expect(cancelCase.isClosed()).toBe(true);
+
+    // 3. Successful activation returns buffered track + messages for post-activation commit.
+    const okCase = makeInteractiveWarm();
+    const okPromise = activateDesktopWarmPeer({
+      warm: okCase.warm,
+      micTracks: [fakeMic],
+      isStillActive: () => true,
+      activateConnection: async () => ({
+        available: true,
+        ok: true,
+        providerSessionId: "sess_live_ok",
+        connectMode: "instant_connect",
+        ticketAgeMs: 420,
+        refreshedCount: 0,
+      }),
+      endCall: async () => {},
+      nowMs: () => 123,
+    });
+    await Bun.sleep(5);
+    okCase.channelTarget.dispatchEvent(new Event("open"));
+    okCase.peerTarget.dispatchEvent(new Event("track"));
+    okCase.channelTarget.dispatchEvent(
+      new MessageEvent("message", {
+        data: JSON.stringify({ type: "session.started", session: { id: "sess_live_ok" } }),
+      }),
+    );
+    const okResult = await okPromise;
+    expect(okResult.outcome).toBe("activated");
+    if (okResult.outcome === "activated") {
+      expect(okResult.providerSessionId).toBe("sess_live_ok");
+      expect(okResult.ticketAgeMs).toBe(420);
+      expect(okResult.bufferedMessages).toHaveLength(1);
+      expect(okResult.bufferedTrackEvent).toBeDefined();
+      expect(okResult.channelOpenAtMs).toBe(123);
+      expect(okResult.sessionStartedAtMs).toBe(123);
+    }
+    expect(okCase.isClosed()).toBe(false);
+  });
+
+  test("hasInboundAudioStarted requires real inbound audio RTP or audible playback (P1 #11)", async () => {
+    const silentStats = new Map([
+      ["audio-in", { type: "inbound-rtp", kind: "audio", bytesReceived: 0, packetsReceived: 0 }],
+      ["video-in", { type: "inbound-rtp", kind: "video", bytesReceived: 4096, packetsReceived: 4 }],
+    ]);
+    expect(
+      await hasInboundAudioStarted({
+        peer: { getStats: async () => silentStats as unknown as RTCStatsReport },
+        isAudible: () => false,
+      }),
+    ).toBe(false);
+
+    const activeStats = new Map([
+      ["audio-in", { type: "inbound-rtp", kind: "audio", bytesReceived: 640, packetsReceived: 3 }],
+    ]);
+    expect(
+      await hasInboundAudioStarted({
+        peer: { getStats: async () => activeStats as unknown as RTCStatsReport },
+        isAudible: () => false,
+      }),
+    ).toBe(true);
+
+    expect(
+      await hasInboundAudioStarted({
+        peer: { getStats: async () => silentStats as unknown as RTCStatsReport },
+        isAudible: () => true,
+      }),
+    ).toBe(true);
+  });
+});

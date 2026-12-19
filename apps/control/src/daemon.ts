@@ -22,9 +22,11 @@ import {
   createReplyJudge,
   createWatchTriage,
   OPENAI_LIVE_MODEL,
+  OpenAiInstantConnectClient,
   OpenAiLiveGateway,
   resolveLiveAudioControlFlags,
 } from "@overseer/provider-openai";
+import { InstantConnectManager } from "./instant-connect-manager.ts";
 import projectPackage from "../../../package.json";
 import { Ledger } from "./ledger.ts";
 import { resolveUsageVoiceSessionId } from "./usage-store.ts";
@@ -1183,6 +1185,39 @@ async function startDaemon(
     },
     onDiagnostic: noteLive,
   });
+  let handleInstantConnectTicketInvalidated:
+    | ((event: { sessionId: string; ticketId: string; reason: string }) => void)
+    | undefined;
+  let handleInstantConnectTicketReplaced:
+    | ((event: { sessionId: string; previousTicketId: string; ticket: { id: string } }) => void)
+    | undefined;
+  const instantConnectClient =
+    process.env.OVERSEER_INSTANT_CONNECT !== "0" && openAiApiKey
+      ? new OpenAiInstantConnectClient({
+          apiKey: openAiApiKey,
+        })
+      : undefined;
+  const instantConnect = instantConnectClient
+    ? new InstantConnectManager({
+        client: instantConnectClient,
+        onTicketInvalidated(event) {
+          handleInstantConnectTicketInvalidated?.(event);
+        },
+        onTicketReplaced(event) {
+          handleInstantConnectTicketReplaced?.(event);
+        },
+        onBackgroundError(event) {
+          note("error", {
+            source: "instant_connect",
+            operation: event.operation,
+            sessionId: event.sessionId,
+            retryable: event.retryable,
+            attempt: event.attempt,
+            message: event.message,
+          });
+        },
+      })
+    : undefined;
   // Gemini is switched off unless OVERSEER_ENABLE_GEMINI=1; off, no token issuer is created.
   const gemini = geminiEnabled(process.env);
   const createGeminiEphemeralToken =
@@ -1230,6 +1265,13 @@ async function startDaemon(
     operators,
     t3Inspector: t3Operators.readOnlyInspector(),
     openAiRealtime,
+    ...(instantConnect ? { instantConnect } : {}),
+    ...(instantConnectClient
+      ? {
+          revokeInstantConnectTicket: (ticketId: string) =>
+            instantConnectClient.revokeTicket(ticketId),
+        }
+      : {}),
     visionLane,
     camera,
     analysisMode: {
@@ -1619,6 +1661,11 @@ async function startDaemon(
   resolveSessionTrustTier = runtime.sessionTrustTier;
   resolveSessionPersona = runtime.operatorPersonaSnapshot;
   resolveExternalPhoneContext = runtime.externalPhoneOperatorContext;
+  handleInstantConnectTicketInvalidated = (event) =>
+    runtime.handleInstantConnectTicketInvalidated(event);
+  handleInstantConnectTicketReplaced = (event) => {
+    void runtime.handleInstantConnectTicketReplaced(event);
+  };
   const connectorEventDispatcher = new ConnectorEventDispatcher({
     store: ledger.connectorEvents,
     pool: pluginMcpPool,

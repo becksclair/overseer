@@ -18,6 +18,7 @@ import {
   actionApprovalControlMessageSchema,
   analysisReadoutControlMessageSchema,
   callCostUpdatedControlMessageSchema,
+  computeCallConnectLatencyDeltas,
   draftCardControlMessageSchema,
   reminderPauseControlMessageSchema,
   reminderCreateControlMessageSchema,
@@ -54,6 +55,9 @@ import {
 } from "@overseer/protocol";
 import type {
   ActionApprovalControlMessage,
+  CallConnectLatencySample,
+  CallConnectMode,
+  CallConnectStageTimestamps,
   DraftCardControlMessage,
   ReminderPauseControlMessage,
   ReminderCreateControlMessage,
@@ -127,6 +131,11 @@ import {
   LiveSpeakingState,
   liveAppendEvent,
 } from "@overseer/provider-openai";
+import {
+  activateDesktopWarmPeer,
+  DesktopInstantConnectPrewarmer,
+  hasInboundAudioStarted,
+} from "./instant-connect-prewarm.ts";
 import {
   clearSessionCursor,
   createNewSessionSelection,
@@ -2146,7 +2155,110 @@ screenShareSwitch.addEventListener("click", () => {
 screenShareStop.addEventListener("click", () => {
   void liveVideo.stopScreenShare("user").catch(showError);
 });
+const desktopPrewarmer = new DesktopInstantConnectPrewarmer({
+  prepareVideo: (targetPeer) => liveVideo.preparePeer(targetPeer),
+  warmConnection: (input) => window.overseer.warmConnection(input),
+  revokeConnection: (ticketId) => window.overseer.revokeConnection(ticketId),
+});
+
+type ActiveDesktopCallLatency = {
+  voiceSessionId: string;
+  connectMode: CallConnectMode;
+  fallbackReason?: string;
+  ticketAgeMs?: number;
+  marks: CallConnectStageTimestamps;
+  activated: boolean;
+  reported: boolean;
+  fallbackTimer?: number;
+  audioProbeTimer?: number;
+};
+
+let activeCallLatency: ActiveDesktopCallLatency | undefined;
+let activatingWarmPeer: RTCPeerConnection | undefined;
+
+function clearDesktopCallLatencyTimers(tracker: ActiveDesktopCallLatency | undefined) {
+  if (!tracker) return;
+  if (tracker.fallbackTimer !== undefined) {
+    window.clearTimeout(tracker.fallbackTimer);
+    tracker.fallbackTimer = undefined;
+  }
+  if (tracker.audioProbeTimer !== undefined) {
+    window.clearInterval(tracker.audioProbeTimer);
+    tracker.audioProbeTimer = undefined;
+  }
+}
+
+function flushDesktopCallLatency(tracker: ActiveDesktopCallLatency | undefined) {
+  if (!tracker || tracker.reported || !tracker.activated) return;
+  tracker.reported = true;
+  clearDesktopCallLatencyTimers(tracker);
+  const deltas = computeCallConnectLatencyDeltas(tracker.marks);
+  const sample: CallConnectLatencySample = {
+    sampleId: crypto.randomUUID(),
+    voiceSessionId: tracker.voiceSessionId,
+    surface: "desktop",
+    connectMode: tracker.connectMode,
+    recordedAt: new Date().toISOString(),
+    ...(tracker.fallbackReason ? { fallbackReason: tracker.fallbackReason } : {}),
+    ...(tracker.ticketAgeMs !== undefined ? { ticketAgeMs: tracker.ticketAgeMs } : {}),
+    stageTimestampsMs: { ...tracker.marks },
+    ...deltas,
+  };
+  void window.overseer.reportCallLatency(sample).catch(() => {});
+}
+
+function armDesktopCallLatencyMonitor(
+  tracker: ActiveDesktopCallLatency | undefined,
+  currentPeer: RTCPeerConnection | undefined,
+) {
+  if (
+    !tracker ||
+    tracker.reported ||
+    !tracker.activated ||
+    tracker.marks.sessionStartedAtMs === undefined
+  ) {
+    return;
+  }
+  if (tracker.fallbackTimer === undefined) {
+    tracker.fallbackTimer = window.setTimeout(() => flushDesktopCallLatency(tracker), 5_000);
+  }
+  if (tracker.audioProbeTimer === undefined && tracker.marks.firstAudioAtMs === undefined) {
+    let probing = false;
+    tracker.audioProbeTimer = window.setInterval(() => {
+      if (probing || tracker.reported || activeCallLatency !== tracker) {
+        if (tracker.reported || activeCallLatency !== tracker) {
+          clearDesktopCallLatencyTimers(tracker);
+        }
+        return;
+      }
+      probing = true;
+      void hasInboundAudioStarted({
+        peer: currentPeer,
+        isAudible: () => playbackIsAudible?.() === true,
+      })
+        .then((started) => {
+          if (started && !tracker.reported && activeCallLatency === tracker) {
+            tracker.marks.firstAudioAtMs = performance.now();
+            flushDesktopCallLatency(tracker);
+          }
+        })
+        .finally(() => {
+          probing = false;
+        });
+    }, 40);
+  }
+}
+
+function maybePrewarmSelectedSession() {
+  if (running) return;
+  if (sessionSelection.mode !== "resume" || !sessionSelection.sessionId) return;
+  const selected = selectedCatalogItem();
+  if (!selected || selected.provider !== "openai" || selected.deletion) return;
+  void desktopPrewarmer.prewarm(selected.sessionId);
+}
+
 const stopLiveVideoForUnload = () => {
+  desktopPrewarmer.invalidate();
   screenSharePicker.cancel();
   attachedCameraTrack = undefined;
   liveVideoStats.stop();
@@ -2417,10 +2529,14 @@ function selectedCatalogItem(): SessionCatalogItem | undefined {
 function setSessionSelection(selection: SessionSelection) {
   if (commandDialog.open) chooser.cancel();
   if (lookDialog.open) lookPicker.cancel();
-  if (selection.sessionId !== sessionSelection.sessionId) computerUse.reset(true);
+  if (selection.sessionId !== sessionSelection.sessionId) {
+    computerUse.reset(true);
+    desktopPrewarmer.invalidate();
+  }
   sessionSelection = selection;
   persistSessionSelection(localStorage, selection);
   sessionCatalogRequestFence = invalidateSessionCatalogLookup(sessionCatalogRequestFence);
+  if (selection.mode === "resume") maybePrewarmSelectedSession();
 }
 
 function retryableDeletion(session: SessionCatalogItem | undefined) {
@@ -2618,8 +2734,10 @@ async function refreshSessionCatalog() {
     sessionCatalogStatus = status;
     applyCatalogState(resetSessionCatalog(page));
     await resolveSelectedCatalogRecord();
-    if (canCommitSessionCatalogRefresh(sessionCatalogRequestFence, started.request))
+    if (canCommitSessionCatalogRefresh(sessionCatalogRequestFence, started.request)) {
       renderSessionCatalog();
+      maybePrewarmSelectedSession();
+    }
   } catch (error) {
     if (canCommitSessionCatalogRefresh(sessionCatalogRequestFence, started.request)) throw error;
   }
@@ -3306,6 +3424,10 @@ function handleRealtime(raw: string) {
   }
   syntheticMicrophone?.record(event);
   if (event.type === "session.started") {
+    if (activeCallLatency && activeCallLatency.marks.sessionStartedAtMs === undefined) {
+      activeCallLatency.marks.sessionStartedAtMs = performance.now();
+    }
+    armDesktopCallLatencyMonitor(activeCallLatency, peer);
     eventChannel?.markSessionStarted();
     interruptButton.disabled = false;
     setVoiceStatus("Voice connected");
@@ -3783,12 +3905,76 @@ function handleDesktopPeerDisconnected() {
   if (bubbleClient.active()) void exitVoiceBubble().catch(showError);
 }
 
+function attachDesktopRemoteAudioTrack(currentPeer: RTCPeerConnection, event: RTCTrackEvent) {
+  if (!running || peer !== currentPeer || !audioContext) return false;
+  const prevAudio = remoteAudio;
+  const prevSource = remoteAudioSource;
+  const prevAnalyser = outputAnalyser;
+  const prevNodes = remoteAudioNodes;
+  const stream = event.streams[0] ?? new MediaStream([event.track]);
+  const nextAudio = document.createElement("audio");
+  nextAudio.autoplay = true;
+  nextAudio.srcObject = stream;
+  syntheticMicrophone?.hear(stream);
+  const nextAnalyser = audioContext.createAnalyser();
+  nextAnalyser.fftSize = 512;
+  const nextSource = audioContext.createMediaElementSource(nextAudio);
+  const nextGate = audioContext.createGain();
+  nextGate.gain.value = analysisAudioGate.isMuted() ? 0 : 1;
+  const gainDb = activeOutputGainDb();
+  const nextNodes: AudioNode[] = [nextGate];
+  nextSource.connect(nextGate);
+  if (gainDb !== 0) {
+    const nextGain = audioContext.createGain();
+    nextGain.gain.value = dbToLinearGain(gainDb);
+    nextNodes.push(nextGain);
+    nextGate.connect(nextGain);
+    if (gainDb > 0) {
+      const nextLimiter = audioContext.createDynamicsCompressor();
+      nextLimiter.threshold.value = -2;
+      nextLimiter.knee.value = 6;
+      nextLimiter.ratio.value = 12;
+      nextLimiter.attack.value = 0.002;
+      nextLimiter.release.value = 0.05;
+      nextNodes.push(nextLimiter);
+      nextGain.connect(nextLimiter);
+      nextLimiter.connect(nextAnalyser);
+    } else {
+      nextGain.connect(nextAnalyser);
+    }
+  } else {
+    nextGate.connect(nextAnalyser);
+  }
+  nextAnalyser.connect(audioContext.destination);
+  remoteAudio = nextAudio;
+  remoteAudioSource = nextSource;
+  remoteAudioGateGain = nextGate;
+  remoteAudioNodes = nextNodes;
+  outputAnalyser = nextAnalyser;
+  playbackIsAudible = createSpeechPlaybackProbe(nextAnalyser);
+  disposeRemoteAudio(prevAudio, prevSource, prevAnalyser, prevNodes);
+  void nextAudio.play().catch(showError);
+  return true;
+}
+
 function bindOpenAiPeerHandlers(
   currentPeer: RTCPeerConnection,
   currentEvents: ReturnType<typeof createOpenAiEventChannel>,
+  initialTrackBound = false,
 ) {
   const currentChannel = currentEvents.channel;
-  let trackBound = false;
+  let trackBound = initialTrackBound;
+  currentChannel.addEventListener("open", () => {
+    if (
+      running &&
+      eventChannel === currentEvents &&
+      currentEvents !== swappingOutgoingEvents &&
+      activeCallLatency &&
+      activeCallLatency.marks.channelOpenAtMs === undefined
+    ) {
+      activeCallLatency.marks.channelOpenAtMs = performance.now();
+    }
+  });
   currentChannel.addEventListener("message", (event) => {
     if (running && eventChannel === currentEvents && currentEvents !== swappingOutgoingEvents)
       handleRealtime(String(event.data));
@@ -3799,55 +3985,10 @@ function bindOpenAiPeerHandlers(
     }
   });
   currentPeer.addEventListener("track", (event) => {
-    if (!running || peer !== currentPeer || !audioContext || trackBound) return;
-    trackBound = true;
-    const prevAudio = remoteAudio;
-    const prevSource = remoteAudioSource;
-    const prevAnalyser = outputAnalyser;
-    const prevNodes = remoteAudioNodes;
-    const stream = event.streams[0] ?? new MediaStream([event.track]);
-    const nextAudio = document.createElement("audio");
-    nextAudio.autoplay = true;
-    nextAudio.srcObject = stream;
-    syntheticMicrophone?.hear(stream);
-    const nextAnalyser = audioContext.createAnalyser();
-    nextAnalyser.fftSize = 512;
-    const nextSource = audioContext.createMediaElementSource(nextAudio);
-    const nextGate = audioContext.createGain();
-    nextGate.gain.value = analysisAudioGate.isMuted() ? 0 : 1;
-    const gainDb = activeOutputGainDb();
-    const nextNodes: AudioNode[] = [nextGate];
-    nextSource.connect(nextGate);
-    if (gainDb !== 0) {
-      const nextGain = audioContext.createGain();
-      nextGain.gain.value = dbToLinearGain(gainDb);
-      nextNodes.push(nextGain);
-      nextGate.connect(nextGain);
-      if (gainDb > 0) {
-        const nextLimiter = audioContext.createDynamicsCompressor();
-        nextLimiter.threshold.value = -2;
-        nextLimiter.knee.value = 6;
-        nextLimiter.ratio.value = 12;
-        nextLimiter.attack.value = 0.002;
-        nextLimiter.release.value = 0.05;
-        nextNodes.push(nextLimiter);
-        nextGain.connect(nextLimiter);
-        nextLimiter.connect(nextAnalyser);
-      } else {
-        nextGain.connect(nextAnalyser);
-      }
-    } else {
-      nextGate.connect(nextAnalyser);
+    if (trackBound) return;
+    if (attachDesktopRemoteAudioTrack(currentPeer, event)) {
+      trackBound = true;
     }
-    nextAnalyser.connect(audioContext.destination);
-    remoteAudio = nextAudio;
-    remoteAudioSource = nextSource;
-    remoteAudioGateGain = nextGate;
-    remoteAudioNodes = nextNodes;
-    outputAnalyser = nextAnalyser;
-    playbackIsAudible = createSpeechPlaybackProbe(nextAnalyser);
-    disposeRemoteAudio(prevAudio, prevSource, prevAnalyser, prevNodes);
-    void nextAudio.play().catch(showError);
   });
 }
 
@@ -4066,10 +4207,15 @@ const analysisSwapQueue = createAnalysisModeSwapQueue({
   },
 });
 
-async function startMedia(dcid: OwningClientSession["openaiDataChannelId"]) {
+async function startMedia(
+  dcid: OwningClientSession["openaiDataChannelId"],
+  tapAtMs: number = performance.now(),
+) {
   if (!identity) throw new Error("Control session is not ready");
+  const currentSessionId = identity.sessionId;
   analysisSwapQueue.reset();
   swappingOutgoingEvents = undefined;
+  activeCallLatency = undefined;
   microphone = await openMicrophone();
   audioContext = new AudioContext();
   await audioContext.resume();
@@ -4083,8 +4229,101 @@ async function startMedia(dcid: OwningClientSession["openaiDataChannelId"]) {
   mutedMonitor.connect(audioContext.destination);
   // Computer Use needs the app's own daemon, so no other daemon is sent speech edges.
   if (window.overseer.localCommands)
-    watchDesktopSpeech(microphoneSource, mutedMonitor, identity.sessionId);
+    watchDesktopSpeech(microphoneSource, mutedMonitor, currentSessionId);
 
+  const micTracks = microphone.getAudioTracks();
+  const warmCheck = desktopPrewarmer.takeReady(currentSessionId, dcid);
+  let fallbackReason: string | undefined = warmCheck.ready
+    ? undefined
+    : warmCheck.fallbackReason === "not_warmed"
+      ? undefined
+      : warmCheck.fallbackReason;
+
+  if (warmCheck.ready) {
+    const warm = warmCheck.warm;
+    const activationIdentity = {
+      sessionId: identity.sessionId,
+      connectionEpoch: identity.connectionEpoch,
+    };
+    activatingWarmPeer = warm.peer;
+    const activation = await activateDesktopWarmPeer({
+      warm,
+      micTracks,
+      isStillActive: () => running && activatingWarmPeer === warm.peer,
+      activateConnection: (request) => window.overseer.activateConnection(request),
+      endCall: () => window.overseer.endCall(activationIdentity),
+    });
+    if (activatingWarmPeer === warm.peer) activatingWarmPeer = undefined;
+    if (activation.outcome === "cancelled") {
+      return;
+    }
+    if (activation.outcome === "activated") {
+      const warmTracker: ActiveDesktopCallLatency = {
+        voiceSessionId: currentSessionId,
+        connectMode: "instant_connect",
+        ticketAgeMs: activation.ticketAgeMs,
+        marks: {
+          tapAtMs,
+          offerReadyAtMs: warm.offerReadyAtMs,
+          answerAppliedAtMs: activation.answerAppliedAtMs,
+          ...(activation.channelOpenAtMs !== undefined
+            ? { channelOpenAtMs: activation.channelOpenAtMs }
+            : {}),
+          ...(activation.sessionStartedAtMs !== undefined
+            ? { sessionStartedAtMs: activation.sessionStartedAtMs }
+            : {}),
+        },
+        activated: true,
+        reported: false,
+      };
+      activeCallLatency = warmTracker;
+      peer = warm.peer;
+      eventChannel = warm.events;
+      playbackIsAudible = undefined;
+      watchForFarewell(() => playbackIsAudible?.() ?? true);
+      liveContext = new LiveContextMeter();
+      installLiveSpeaking(warm.events.channel);
+      const attachedBufferedTrack = activation.bufferedTrackEvent
+        ? attachDesktopRemoteAudioTrack(warm.peer, activation.bufferedTrackEvent)
+        : false;
+      bindOpenAiPeerHandlers(warm.peer, warm.events, attachedBufferedTrack);
+      for (const rawMessage of activation.bufferedMessages) {
+        if (!running || peer !== warm.peer) return;
+        handleRealtime(rawMessage);
+      }
+      armDesktopCallLatencyMonitor(warmTracker, warm.peer);
+      await liveVideo.bindPeer(warm.peer, warm.preparedVideo);
+      if (!running || peer !== warm.peer) return;
+      analyserFrame = requestAnimationFrame(updateOrbAudio);
+      return;
+    }
+    // Fallback path: ensure no stale peer/audio references exist before transparent direct call.
+    clearDesktopCallLatencyTimers(activeCallLatency);
+    activeCallLatency = undefined;
+    if (peer === warm.peer) peer = undefined;
+    if (eventChannel === warm.events) eventChannel = undefined;
+    if (remoteAudio) {
+      disposeRemoteAudio(remoteAudio, remoteAudioSource, outputAnalyser, remoteAudioNodes);
+      remoteAudio = undefined;
+      remoteAudioSource = undefined;
+      remoteAudioGateGain = undefined;
+      remoteAudioNodes = [];
+      outputAnalyser = undefined;
+      playbackIsAudible = undefined;
+    }
+    fallbackReason = activation.fallbackReason;
+    if (!running) return;
+  }
+
+  const directTracker: ActiveDesktopCallLatency = {
+    voiceSessionId: currentSessionId,
+    connectMode: fallbackReason ? "instant_connect_fallback" : "direct",
+    ...(fallbackReason ? { fallbackReason } : {}),
+    marks: { tapAtMs },
+    activated: true,
+    reported: false,
+  };
+  activeCallLatency = directTracker;
   const currentPeer = new RTCPeerConnection();
   const currentEvents = createOpenAiEventChannel(currentPeer, dcid);
   peer = currentPeer;
@@ -4094,9 +4333,10 @@ async function startMedia(dcid: OwningClientSession["openaiDataChannelId"]) {
   liveContext = new LiveContextMeter();
   installLiveSpeaking(currentEvents.channel);
   bindOpenAiPeerHandlers(currentPeer, currentEvents);
-  for (const track of microphone.getAudioTracks()) currentPeer.addTrack(track, microphone);
+  for (const track of micTracks) currentPeer.addTrack(track, microphone);
   const preparedVideo = liveVideo.preparePeer(currentPeer);
   await currentPeer.setLocalDescription(await currentPeer.createOffer());
+  directTracker.marks.offerReadyAtMs = performance.now();
   const call = await window.overseer.createCall(currentPeer.localDescription?.sdp ?? "", dcid, {
     supportsAnalysisSwap: true,
   });
@@ -4105,6 +4345,7 @@ async function startMedia(dcid: OwningClientSession["openaiDataChannelId"]) {
     type: "answer",
     sdp: call.answerSdp,
   });
+  directTracker.marks.answerAppliedAtMs = performance.now();
   await liveVideo.bindPeer(currentPeer, preparedVideo);
   analyserFrame = requestAnimationFrame(updateOrbAudio);
 }
@@ -4114,6 +4355,10 @@ async function stopSession() {
   let bubbleExitError = bubbleRestoreFailure;
   bubbleRestoreFailure = undefined;
   running = false;
+  activatingWarmPeer = undefined;
+  desktopPrewarmer.invalidate();
+  clearDesktopCallLatencyTimers(activeCallLatency);
+  activeCallLatency = undefined;
   analysisSwapQueue.reset();
   swappingOutgoingEvents = undefined;
   pendingDesktopOutcomeCommentary.length = 0;
@@ -4278,6 +4523,7 @@ function queueSessionStop(
 
 async function startSession() {
   if (running) return;
+  const tapAtMs = performance.now();
   running = true;
   callGeneration += 1;
   renderUpdateButton();
@@ -4308,7 +4554,7 @@ async function startSession() {
       interruptButton.disabled = false;
       await startGeminiMedia(currentIdentity);
     } else {
-      await startMedia(currentIdentity.openaiDataChannelId);
+      await startMedia(currentIdentity.openaiDataChannelId, tapAtMs);
       analysisMode.setCallRunning(true);
     }
     await refreshSessionCatalog();
@@ -4871,6 +5117,7 @@ defaultsForm.addEventListener("submit", (event) => {
       const body = defaultSettingsRecordSchema.parse(result.body);
       defaultsRevision = body.revision;
       defaultsSettings = body.settings;
+      desktopPrewarmer.invalidate();
       const personaChanged = body.settings.persona_id !== previousPersonaId;
       const voiceChanged = body.settings.realtime.voice !== previousVoice;
       const speechEagernessChanged =
@@ -4906,6 +5153,7 @@ defaultsForm.addEventListener("submit", (event) => {
     });
 });
 cameraEnabledInput.addEventListener("change", () => {
+  desktopPrewarmer.invalidate();
   void cameraSettings.update({ cameraEnabled: cameraEnabledInput.checked }).catch((error) => {
     cameraSettingsNote.textContent = `Error: ${error instanceof Error ? error.message : "camera setting update failed"}`;
     showError(error);

@@ -9,8 +9,11 @@ import {
   computeBriefingDelta,
   createInstantConnectActivationHandoff,
   extractInstantConnectStartedSession,
+  formatInstantConnectBindingMarker,
+  isValidInstantConnectBindingToken,
   redactInstantConnectTicketForLog,
   sanitizeInstantConnectDetail,
+  verifyInstantConnectStartedBinding,
 } from "./instant-connect.ts";
 
 const SAMPLE_OFFER_SDP = [
@@ -194,8 +197,8 @@ describe("OpenAiInstantConnectClient", () => {
     expect(replaced.ticket.expiresAtSeconds).toBe(1_797_723_583);
   });
 
-  test("revokes a ticket via DELETE and treats 404/410 as idempotently gone", async () => {
-    const statuses = [204, 404, 503];
+  test("revokes a ticket via DELETE with honest provider confirmation (200/204/410 vs 404/405/501 vs 503)", async () => {
+    const statuses = [200, 204, 410, 404, 503, 429, 401];
     let index = 0;
     const client = new OpenAiInstantConnectClient({
       apiKey: "sk-test-secret-1234567890",
@@ -210,13 +213,34 @@ describe("OpenAiInstantConnectClient", () => {
     expect(await client.revokeTicket("ticket_abc")).toEqual({
       ticketId: "ticket_abc",
       revoked: true,
+      confirmedAtProvider: true,
+      unsupportedByProvider: false,
+      alreadyGone: false,
+      status: 200,
+    });
+    expect(await client.revokeTicket("ticket_abc")).toEqual({
+      ticketId: "ticket_abc",
+      revoked: true,
+      confirmedAtProvider: true,
+      unsupportedByProvider: false,
       alreadyGone: false,
       status: 204,
     });
     expect(await client.revokeTicket("ticket_abc")).toEqual({
       ticketId: "ticket_abc",
       revoked: true,
+      confirmedAtProvider: true,
+      unsupportedByProvider: false,
       alreadyGone: true,
+      status: 410,
+    });
+    // Live OpenAI returns empty 404 while leaving tickets live; NEVER treat 404 as confirmed.
+    expect(await client.revokeTicket("ticket_abc")).toEqual({
+      ticketId: "ticket_abc",
+      revoked: false,
+      confirmedAtProvider: false,
+      unsupportedByProvider: true,
+      alreadyGone: false,
       status: 404,
     });
 
@@ -224,6 +248,16 @@ describe("OpenAiInstantConnectClient", () => {
       code: "http_error",
       status: 503,
       retryable: true,
+    });
+    await expect(client.revokeTicket("ticket_abc")).rejects.toMatchObject({
+      code: "http_error",
+      status: 429,
+      retryable: true,
+    });
+    await expect(client.revokeTicket("ticket_abc")).rejects.toMatchObject({
+      code: "http_error",
+      status: 401,
+      retryable: false,
     });
   });
 
@@ -517,25 +551,186 @@ describe("OpenAiInstantConnectClient", () => {
     expect(surrogateSafe.events.map((e) => e.content).join("")).toBe(emojiWall);
   });
 
-  test("revokeTicket handles HTTP 405 and 501 cleanly without throwing http_error", async () => {
-    const statuses = [405, 501];
+  test("revokeTicket handles HTTP 404, 405, and 501 as unsupportedByProvider without throwing", async () => {
+    const statuses = [404, 405, 501];
     let index = 0;
     const client = new OpenAiInstantConnectClient({
       apiKey: "sk-test-secret-1234567890",
       fetch: async () => new Response(null, { status: statuses[index++]! }),
     });
 
+    expect(await client.revokeTicket("ticket_404")).toEqual({
+      ticketId: "ticket_404",
+      revoked: false,
+      confirmedAtProvider: false,
+      unsupportedByProvider: true,
+      alreadyGone: false,
+      status: 404,
+    });
     expect(await client.revokeTicket("ticket_405")).toEqual({
       ticketId: "ticket_405",
       revoked: false,
+      confirmedAtProvider: false,
+      unsupportedByProvider: true,
       alreadyGone: false,
       status: 405,
     });
     expect(await client.revokeTicket("ticket_501")).toEqual({
       ticketId: "ticket_501",
       revoked: false,
+      confirmedAtProvider: false,
+      unsupportedByProvider: true,
       alreadyGone: false,
       status: 501,
     });
+  });
+
+  test("computeBriefingDelta prioritizes Active tasks and newest Recent dialogue over a 9k Owner briefing and preserves tail under tight maxEvents (Finding 1)", () => {
+    const ownerBriefing9k = Array.from(
+      { length: 45 },
+      (_, i) => `- Background dossier fact #${i}: ${"d".repeat(170)}`,
+    ).join("\n");
+    const activeTasks1200 = Array.from(
+      { length: 6 },
+      (_, i) => `- [active] Task #${i}: ${"t".repeat(180)}`,
+    ).join("\n");
+    const dialogueLines = Array.from({ length: 12 }, (_, i) => {
+      const suffix = i === 11 ? " LATEST_CANARY" : "";
+      return `User: Turn #${i} ${"m".repeat(360)}${suffix}`;
+    }).join("\n");
+
+    const result8 = computeBriefingDelta(
+      "",
+      {
+        sections: {
+          "Owner briefing": ownerBriefing9k,
+          "Active tasks": activeTasks1200,
+          "Recent dialogue": dialogueLines,
+        },
+      },
+      {
+        header: "Fresh session context:",
+        maxEvents: 8,
+        eventIdFactory: (i) => `canary_${i}`,
+      },
+    );
+
+    expect(result8.hasDelta).toBe(true);
+    expect(result8.events).toHaveLength(8);
+    expect(result8.truncated).toBe(true);
+    const joined8 = result8.events.map((e) => e.content).join("\n");
+    expect(joined8).toContain("Task #0");
+    expect(joined8).toContain("Task #5");
+    expect(joined8).toContain("LATEST_CANARY");
+    expect(joined8.indexOf("Active tasks:")).toBeLessThan(joined8.indexOf("Recent dialogue:"));
+    expect(joined8.indexOf("Recent dialogue:")).toBeLessThan(joined8.indexOf("Owner briefing:"));
+
+    // Even under an ultra-tight cap where Recent dialogue itself overflows, keepTailSections retains LATEST_CANARY!
+    const result3 = computeBriefingDelta(
+      "",
+      {
+        sections: {
+          "Owner briefing": ownerBriefing9k,
+          "Active tasks": activeTasks1200,
+          "Recent dialogue": dialogueLines,
+        },
+      },
+      {
+        header: "Fresh session context:",
+        maxEvents: 3,
+        eventIdFactory: (i) => `tight_${i}`,
+      },
+    );
+    expect(result3.events.length).toBeLessThanOrEqual(3);
+    expect(result3.truncated).toBe(true);
+    const joined3 = result3.events.map((e) => e.content).join("\n");
+    expect(joined3).toContain("Task #0");
+    expect(joined3).toContain("LATEST_CANARY");
+    expect(joined3).not.toContain("Background dossier fact #44");
+
+    // P2 #3: single long newest dialogue line after multiple newline-split task chunks under tight maxEvents
+    // MUST binary-search its tail slice into the remaining chunk instead of dropping Recent dialogue completely.
+    const fiveTaskChunks = Array.from(
+      { length: 20 },
+      (_, i) => `- [active] Task chunk item #${i}: ${"x".repeat(290)}`,
+    ).join("\n");
+    const singleLongDialogueLine = `${"conversation filler ".repeat(115)}LATEST_CANARY`;
+    const result6 = computeBriefingDelta(
+      "",
+      {
+        sections: {
+          "Active tasks": fiveTaskChunks,
+          "Recent dialogue": singleLongDialogueLine,
+        },
+      },
+      {
+        header: "Fresh session context:",
+        maxEvents: 6,
+        eventIdFactory: (i) => `tail_${i}`,
+      },
+    );
+    expect(result6.events.length).toBeLessThanOrEqual(6);
+    expect(result6.truncated).toBe(true);
+    const joined6 = result6.events.map((e) => e.content).join("\n");
+    expect(joined6).toContain("LATEST_CANARY");
+  });
+
+  test("validates, formats, verifies, and redacts 128-bit Instant Connect ticket binding tokens (Finding 3)", () => {
+    const tokenA = "ovw_0123456789abcdef0123456789abcdef";
+    const tokenB = "ovw_fedcba9876543210fedcba9876543210";
+    expect(isValidInstantConnectBindingToken(tokenA)).toBe(true);
+    expect(isValidInstantConnectBindingToken("ovw_short")).toBe(false);
+    expect(isValidInstantConnectBindingToken("bad_0123456789abcdef0123456789abcdef")).toBe(false);
+
+    const marker = formatInstantConnectBindingMarker(tokenA);
+    expect(marker).toBe(`[overseer-ticket-binding:${tokenA}]`);
+
+    expect(
+      verifyInstantConnectStartedBinding(
+        {
+          type: "session.started",
+          session: { id: "live_u1_abc", instructions: `Warm rules\n${marker}` },
+        },
+        "live_u1_abc",
+        tokenA,
+      ),
+    ).toBe("match");
+    expect(
+      verifyInstantConnectStartedBinding(
+        {
+          type: "session.started",
+          session: {
+            id: "live_u1_abc",
+            instructions: `Warm rules\n${formatInstantConnectBindingMarker(tokenB)}`,
+          },
+        },
+        "live_u1_abc",
+        tokenA,
+      ),
+    ).toBe("mismatch");
+    expect(
+      verifyInstantConnectStartedBinding(
+        {
+          type: "session.started",
+          session: { id: "live_u1_other", instructions: `Warm rules\n${marker}` },
+        },
+        "live_u1_abc",
+        tokenA,
+      ),
+    ).toBe("mismatch");
+    expect(
+      verifyInstantConnectStartedBinding(
+        { type: "session.started", session: { id: "live_u1_abc" } },
+        "live_u1_abc",
+        tokenA,
+      ),
+    ).toBe("mismatch");
+    expect(
+      verifyInstantConnectStartedBinding({ type: "session.paused" }, "live_u1_abc", tokenA),
+    ).toBe("not_started");
+
+    const sanitized = sanitizeInstantConnectDetail(`Failed binding ${tokenA}`);
+    expect(sanitized).not.toContain(tokenA);
+    expect(sanitized).toContain("[redacted-binding]");
   });
 });
