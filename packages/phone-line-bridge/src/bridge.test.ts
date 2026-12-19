@@ -1205,6 +1205,52 @@ describe("PhoneLineBridge outputGainDb, session release, and shutdown health flu
     ).rejects.toThrow("signaling failed");
     expect(released).toBe(true);
   });
+
+  it("does not hang stop() when a bridge-health report stalls indefinitely", async () => {
+    const gateway = new FakeVocalisGateway();
+    await gateway.start();
+    const bridge = new PhoneLineBridge({
+      vocalis: {
+        deviceId: DEVICE_ID,
+        pinnedSpkiSha256: gateway.pin,
+        bearerToken: BEARER_TOKEN,
+        discovery: {
+          discover: async (deviceId) => ({
+            deviceId,
+            ipv4: "127.0.0.1",
+            port: gateway.listenPort,
+            host: "vocalis.local",
+          }),
+        },
+        cache: new Ipv4EndpointCache(),
+        connectTimeoutMs: 4_000,
+        autoReconnect: false,
+      },
+      signaling: {
+        async createCall() {
+          return { answerSdp: ANSWER_SDP };
+        },
+        async endCall() {
+          return { closed: true };
+        },
+        reportBridgeHealth() {
+          return new Promise<void>(() => {
+            // Intentionally never resolves to simulate a wedged daemon socket.
+          });
+        },
+      },
+      peerFactory: {
+        createPeer: () => new FakePeer(),
+      },
+      allocateSession: () => ({ ...SIGNALING_SESSION }),
+      healthFlushTimeoutMs: 50,
+    });
+    await bridge.start();
+    const startedAt = Date.now();
+    await bridge.stop();
+    expect(Date.now() - startedAt).toBeLessThan(500);
+    await gateway.stop();
+  });
 });
 
 describe("parseBridgeCliEnv", () => {

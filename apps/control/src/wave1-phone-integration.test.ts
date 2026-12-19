@@ -2439,6 +2439,7 @@ describe("Wave 1 phone end-to-end integration", () => {
       await putPhoneLineSettings(fixture.runtime, {
         ownerPhoneNumbers: [OWNER_NUMBER],
         ownerNumberTestBypass: false,
+        ownerPassphrase: PASSPHRASE,
         inboundPersonaId: "marta-public",
         outboundPersonaId: "kate-public",
         martaSurname: "Serrano",
@@ -2450,6 +2451,7 @@ describe("Wave 1 phone end-to-end integration", () => {
       const inboundSocket = await ControlSocket.open(
         `ws://127.0.0.1:${fixture.runtime.port!}/v1/control`,
       );
+      let inboundEpoch: number | undefined;
       try {
         inboundSocket.send({
           type: "start",
@@ -2468,6 +2470,7 @@ describe("Wave 1 phone end-to-end integration", () => {
         const inboundSession = inboundSocket.messages.find(
           (message) => message.type === "session" && message.sessionId === inboundSessionId,
         ) as { connectionEpoch: number };
+        inboundEpoch = inboundSession.connectionEpoch;
         const inboundRes = await fetch(
           `http://127.0.0.1:${fixture.runtime.port!}/v1/openai/calls`,
           {
@@ -2504,6 +2507,16 @@ describe("Wave 1 phone end-to-end integration", () => {
         expect(snapshot.personaId).toBe("marta-public");
         expect(snapshot.personaDisplayName).toBe("Marta Serrano");
       } finally {
+        if (inboundEpoch !== undefined) {
+          await fetch(`http://127.0.0.1:${fixture.runtime.port!}/v1/openai/calls`, {
+            method: "DELETE",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              sessionId: inboundSessionId,
+              connectionEpoch: inboundEpoch,
+            }),
+          });
+        }
         inboundSocket.close();
       }
 
@@ -2512,6 +2525,7 @@ describe("Wave 1 phone end-to-end integration", () => {
       const outboundSocket = await ControlSocket.open(
         `ws://127.0.0.1:${fixture.runtime.port!}/v1/control`,
       );
+      let outboundEpoch: number | undefined;
       try {
         outboundSocket.send({
           type: "start",
@@ -2530,6 +2544,7 @@ describe("Wave 1 phone end-to-end integration", () => {
         const outboundSession = outboundSocket.messages.find(
           (message) => message.type === "session" && message.sessionId === outboundSessionId,
         ) as { connectionEpoch: number };
+        outboundEpoch = outboundSession.connectionEpoch;
         const outboundRes = await fetch(
           `http://127.0.0.1:${fixture.runtime.port!}/v1/openai/calls`,
           {
@@ -2554,7 +2569,86 @@ describe("Wave 1 phone end-to-end integration", () => {
         expect(created.persona.assistantName).toBe("Kate Vance");
         expect(created.persona.language).toBe("en");
       } finally {
+        if (outboundEpoch !== undefined) {
+          await fetch(`http://127.0.0.1:${fixture.runtime.port!}/v1/openai/calls`, {
+            method: "DELETE",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              sessionId: outboundSessionId,
+              connectionEpoch: outboundEpoch,
+            }),
+          });
+        }
         outboundSocket.close();
+      }
+
+      // Locked owner call with private desktop persona ("sky") starts with public inbound persona ("marta-public")
+      // and transitions live monitor getPersona to the unlocked owner persona ("marta") upon passphrase unlock.
+      const ownerSessionId = "wave1-private-desktop-owner-unlock";
+      const ownerSocket = await ControlSocket.open(
+        `ws://127.0.0.1:${fixture.runtime.port!}/v1/control`,
+      );
+      try {
+        ownerSocket.send({
+          type: "start",
+          sessionId: ownerSessionId,
+          provider: "openai",
+          owner: "desktop",
+          sessionChannel: "phone_call",
+          callerNumber: OWNER_NUMBER,
+          callDirection: "inbound",
+        });
+        await until(() =>
+          ownerSocket.messages.some(
+            (message) => message.type === "session" && message.sessionId === ownerSessionId,
+          ),
+        );
+        const ownerSession = ownerSocket.messages.find(
+          (message) => message.type === "session" && message.sessionId === ownerSessionId,
+        ) as { connectionEpoch: number };
+        const lockedRes = await fetch(`http://127.0.0.1:${fixture.runtime.port!}/v1/openai/calls`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            sessionId: ownerSessionId,
+            connectionEpoch: ownerSession.connectionEpoch,
+            sdp: "v=0\r\n",
+            sessionChannel: "phone_call",
+            callerNumber: OWNER_NUMBER,
+            callDirection: "inbound",
+          }),
+        });
+        expect(lockedRes.status).toBe(200);
+
+        const lockedSnapRes = await fetch(
+          `http://127.0.0.1:${fixture.runtime.port!}/v1/phone-line/active-call`,
+        );
+        const lockedSnap = (await lockedSnapRes.json()) as {
+          personaId?: string;
+          authState?: string;
+        };
+        expect(lockedSnap.authState).toBe("owner_locked");
+        expect(lockedSnap.personaId).toBe("marta-public");
+
+        await fixture.runtime.recordPhoneTurn({
+          voiceSessionId: ownerSessionId,
+          providerSessionId: `rtc_${ownerSessionId}`,
+          role: "user",
+          text: PASSPHRASE,
+          startMs: Date.now(),
+        });
+
+        const unlockedSnapRes = await fetch(
+          `http://127.0.0.1:${fixture.runtime.port!}/v1/phone-line/active-call`,
+        );
+        const unlockedSnap = (await unlockedSnapRes.json()) as {
+          personaId?: string;
+          authState?: string;
+        };
+        expect(unlockedSnap.authState).toBe("owner_unlocked");
+        expect(unlockedSnap.personaId).toBe("marta");
+      } finally {
+        ownerSocket.close();
       }
     } finally {
       await fixture.close();

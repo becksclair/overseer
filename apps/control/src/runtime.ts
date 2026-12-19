@@ -1597,6 +1597,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const locale = resolveSessionLocale(sessionId);
     const ownerPersona = resolveOwnerPersonaForLocale(locale);
     entry.unlockedPersonaId = ownerPersona.id;
+    const existingMeta = phoneCallMeta.get(sessionId);
+    if (existingMeta) {
+      delete existingMeta.personaIdOverride;
+      delete existingMeta.voiceOverride;
+    }
     // If a pre-unlock `external_phone` operator thread was already created while `owner_locked`,
     // rotate to a fresh unbound generation so post-unlock dispatches get a true `"owner"` thread.
     if (ledger.rotateOperatorThreadOnOwnerUnlock(sessionId)) {
@@ -1853,14 +1858,22 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         true;
     if (isCurrent()) return { isCurrent, read: () => callWeatherData(surroundings.measured) };
   };
+  const effectivePhonePersona = (
+    sessionId: string,
+    base: ReturnType<Ledger["personaSnapshot"]>,
+  ) => {
+    const trust = phoneTrustSessions.get(sessionId);
+    const unlockedPersonaId =
+      trust?.gate.authState === "owner_unlocked" ? trust.unlockedPersonaId : undefined;
+    return resolvePersonaOverride(
+      unlockedPersonaId ?? phoneCallMeta.get(sessionId)?.personaIdOverride,
+      base,
+    );
+  };
   const sessionLocale = (sessionId: string): VoiceLocale | undefined => {
     try {
       const base = ledger.personaSnapshot(sessionId);
-      const effective = resolvePersonaOverride(
-        phoneCallMeta.get(sessionId)?.personaIdOverride,
-        base,
-      );
-      return personaLanguage(effective);
+      return personaLanguage(effectivePhonePersona(sessionId, base));
     } catch {
       return undefined;
     }
@@ -4872,10 +4885,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         getPersona: (sessionId) => {
           try {
             const base = ledger.personaSnapshot(sessionId);
-            const snap = resolvePersonaOverride(
-              phoneCallMeta.get(sessionId)?.personaIdOverride,
-              base,
-            );
+            const snap = effectivePhonePersona(sessionId, base);
             return { id: snap.id, displayName: snap.displayName };
           } catch {
             return undefined;

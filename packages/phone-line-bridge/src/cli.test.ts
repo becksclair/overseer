@@ -534,4 +534,53 @@ describe("runPhoneLineBridgeCli", () => {
     ).rejects.toThrow("Simulated session rejection");
     expect(Date.now() - startedAt).toBeLessThan(1_000);
   });
+
+  it("keeps an error listener on control sockets after ack so post-ack socket resets never crash", async () => {
+    const errors: Error[] = [];
+    const sockets: Array<{ close: (code?: number) => void; terminate?: () => void }> = [];
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req, srv) {
+        if (srv.upgrade(req)) return undefined;
+        return new Response("Not found", { status: 404 });
+      },
+      websocket: {
+        open(ws) {
+          sockets.push(ws);
+        },
+        message(ws, message) {
+          const parsed = JSON.parse(String(message)) as { type?: string; sessionId?: string };
+          if (parsed.type === "start" && parsed.sessionId) {
+            ws.send(
+              JSON.stringify({
+                type: "session",
+                sessionId: parsed.sessionId,
+                connectionEpoch: 1,
+              }),
+            );
+          }
+        },
+      },
+    });
+    cleanups.push(() => server.stop(true));
+
+    const allocator = createOverseerControlSessionAllocator({
+      overseerUrl: `http://127.0.0.1:${server.port}`,
+      onError: (err) => errors.push(err),
+    });
+    cleanups.push(() => allocator.closeAll());
+
+    const allocated = await allocator.allocate({
+      state: "active",
+      callId: "call-reset",
+      callerNumber: "+34611222333",
+      direction: "inbound",
+    });
+    // Force an abrupt server shutdown while the control socket is open post-ack.
+    server.stop(true);
+    await Bun.sleep(50);
+    allocated.release();
+    expect(Array.isArray(errors)).toBe(true);
+  });
 });

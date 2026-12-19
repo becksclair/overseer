@@ -245,6 +245,7 @@ export function createOverseerControlSessionAllocator(options: {
   overseerUrl: string;
   overseerToken?: string;
   timeoutMs?: number;
+  onError?: (error: Error) => void;
 }): {
   allocate: (event: CellularCallStateEvent) => Promise<{
     sessionId: string;
@@ -319,10 +320,7 @@ export function createOverseerControlSessionAllocator(options: {
             // Ignore non-JSON control messages.
           }
         };
-        const onError = () => {
-          finish(new Error("Overseer control WebSocket failed during phone-call session start"));
-        };
-        const onClose = () => {
+        const onCloseBeforeAck = () => {
           finish(new Error("Overseer control WebSocket closed before session ack"));
         };
         const finish = (
@@ -336,8 +334,7 @@ export function createOverseerControlSessionAllocator(options: {
           settled = true;
           clearTimeout(timer);
           ws.off("message", onMessage);
-          ws.off("error", onError);
-          ws.off("close", onClose);
+          ws.off("close", onCloseBeforeAck);
           if (err) {
             release();
             reject(err);
@@ -351,8 +348,17 @@ export function createOverseerControlSessionAllocator(options: {
         }, timeoutMs);
         timer.unref?.();
 
-        ws.on("error", onError);
-        ws.on("close", onClose);
+        // Keep an error listener attached for the socket's full lifetime so post-ack or
+        // post-close transport resets never surface as unhandled ws EventEmitter errors.
+        ws.on("error", (err) => {
+          if (!settled) {
+            finish(new Error("Overseer control WebSocket failed during phone-call session start"));
+            return;
+          }
+          openSockets.delete(ws);
+          options.onError?.(err instanceof Error ? err : new Error(String(err)));
+        });
+        ws.on("close", onCloseBeforeAck);
         ws.on("message", onMessage);
         ws.once("open", () => {
           ws.send(
@@ -476,6 +482,7 @@ export async function createStandalonePhoneLineBridge(
     : createOverseerControlSessionAllocator({
         overseerUrl: config.overseerUrl,
         ...(config.overseerToken ? { overseerToken: config.overseerToken } : {}),
+        ...(options.onError ? { onError: options.onError } : {}),
       });
 
   const signaling =

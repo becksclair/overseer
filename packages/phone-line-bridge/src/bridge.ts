@@ -43,10 +43,13 @@ export interface OverseerCallSignalingClient {
   reportBridgeHealth?(health: VocalisConnectionHealth): void | Promise<void>;
 }
 
+export const DEFAULT_BRIDGE_HEALTH_TIMEOUT_MS = 2_000 as const;
+
 export type HttpOverseerSignalingOptions = {
   baseUrl: string;
   bearerToken?: string;
   fetchImpl?: typeof fetch;
+  healthReportTimeoutMs?: number;
 };
 
 /**
@@ -128,14 +131,21 @@ export function createHttpOverseerSignalingClient(
       if (health.usbAudioState === "idle" || health.usbAudioState === "active") {
         payload.usbAudioState = health.usbAudioState;
       }
+      const timeoutMs = options.healthReportTimeoutMs ?? DEFAULT_BRIDGE_HEALTH_TIMEOUT_MS;
+      const abort = new AbortController();
+      const timer = setTimeout(() => abort.abort(), timeoutMs);
+      timer.unref?.();
       try {
         await fetchFn(`${baseUrl}/v1/phone-line/bridge-health`, {
           method: "POST",
           headers: headers(),
           body: JSON.stringify(payload),
+          signal: abort.signal,
         });
       } catch {
-        // Health updates are best-effort so transient daemon restarts never disrupt calls.
+        // Health updates are best-effort so transient or stalled daemons never disrupt calls or shutdown.
+      } finally {
+        clearTimeout(timer);
       }
     },
   };
@@ -209,6 +219,8 @@ export type PhoneLineBridgeOptions = {
         outputGainDb?: number;
         release?: () => void;
       };
+  /** Max milliseconds `stop()` waits for queued bridge-health flushes before completing (default 2000 ms). */
+  healthFlushTimeoutMs?: number;
   onCallStarted?: (call: ActiveBridgedCall) => void;
   onCallEnded?: (call: ActiveBridgedCall, reason: string) => void;
   onHealthChange?: (health: VocalisConnectionHealth) => void;
@@ -234,6 +246,7 @@ export class PhoneLineBridge {
   private readonly onCallStarted?: (call: ActiveBridgedCall) => void;
   private readonly onCallEnded?: (call: ActiveBridgedCall, reason: string) => void;
   private readonly onError?: (error: Error) => void;
+  private readonly healthFlushTimeoutMs: number;
 
   private cellularState: CellularCallState = "idle";
   private activeCall: ActiveBridgedCall | null = null;
@@ -254,6 +267,7 @@ export class PhoneLineBridge {
     this.onCallStarted = options.onCallStarted;
     this.onCallEnded = options.onCallEnded;
     this.onError = options.onError;
+    this.healthFlushTimeoutMs = options.healthFlushTimeoutMs ?? DEFAULT_BRIDGE_HEALTH_TIMEOUT_MS;
 
     this.gateway = new VocalisGatewayClient({
       ...options.vocalis,
@@ -324,7 +338,18 @@ export class PhoneLineBridge {
   async stop(): Promise<void> {
     await this.handleCellularCallState({ state: "idle" });
     this.gateway.close();
-    await this.healthReportChain;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        this.healthReportChain,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, this.healthFlushTimeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   /**
