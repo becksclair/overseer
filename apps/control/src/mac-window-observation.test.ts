@@ -531,7 +531,10 @@ test.each([
   ["malformed http host with empty label", "https://bank..example/"],
   ["malformed http host with punctuation", "https://bank.example!foo/"],
   ["empty chrome URL", "chrome://"],
+  ["chrome history URL", "chrome://history"],
   ["empty about URL", "about:"],
+  ["Firefox reader mode URL", "about:reader?url=https://bank.example/login"],
+  ["about srcdoc URL", "about:srcdoc"],
 ] as const)(
   "linux observation rejects browser window with %s fail-closed",
   async (_label, browserUrl) => {
@@ -691,6 +694,16 @@ test.each([
     "IPv4 deny entry blocking IPv4-mapped IPv6 hex URL",
     "192.168.0.1",
     "http://[::ffff:c0a8:1]/secret",
+  ],
+  [
+    "IPv4 deny entry blocking IPv4-compatible IPv6 dotted URL",
+    "127.0.0.1",
+    "http://[::127.0.0.1]/secret",
+  ],
+  [
+    "IPv4 deny entry blocking IPv4-compatible IPv6 expanded URL",
+    "127.0.0.1",
+    "http://[0:0:0:0:0:0:7f00:1]/secret",
   ],
   ["IPv4-mapped IPv6 deny entry blocking IPv4 URL", "::ffff:127.0.0.1", "http://127.0.0.1/secret"],
   ["malformed denied domain fails closed", "not a host!!", "https://docs.example.com/guide"],

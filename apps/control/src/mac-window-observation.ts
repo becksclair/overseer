@@ -164,13 +164,28 @@ function parsePolicyCsv(raw: string | undefined): string[] {
 const DENIED_DOMAIN_LABEL_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const IPV4_MAPPED_IPV6_HEX_PATTERN = /^\[::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})\]$/i;
 const IPV4_MAPPED_IPV6_QUAD_PATTERN = /^\[::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})\]$/i;
+const IPV4_COMPAT_IPV6_HEX_PATTERN = /^\[::([0-9a-f]{1,4}):([0-9a-f]{1,4})\]$/i;
+const SAFE_ABOUT_PAGES = new Set(["blank", "newtab", "home", "preferences", "settings", "about"]);
+const SAFE_INTERNAL_BROWSER_HOSTS = new Set([
+  "newtab",
+  "settings",
+  "extensions",
+  "flags",
+  "version",
+  "about",
+  "help",
+  "components",
+  "gpu",
+  "system",
+]);
 
 function normalizeParsedHost(hostname: string): string {
   const lower = hostname.trim().toLowerCase().replace(/\.$/u, "");
-  const hexMatch = IPV4_MAPPED_IPV6_HEX_PATTERN.exec(lower);
-  if (hexMatch) {
-    const hi = Number.parseInt(hexMatch[1]!, 16);
-    const lo = Number.parseInt(hexMatch[2]!, 16);
+  const mappedOrCompatHex =
+    IPV4_MAPPED_IPV6_HEX_PATTERN.exec(lower) ?? IPV4_COMPAT_IPV6_HEX_PATTERN.exec(lower);
+  if (mappedOrCompatHex) {
+    const hi = Number.parseInt(mappedOrCompatHex[1]!, 16);
+    const lo = Number.parseInt(mappedOrCompatHex[2]!, 16);
     return `${(hi >>> 8) & 0xff}.${hi & 0xff}.${(lo >>> 8) & 0xff}.${lo & 0xff}`;
   }
   const quadMatch = IPV4_MAPPED_IPV6_QUAD_PATTERN.exec(lower);
@@ -289,11 +304,19 @@ function verifyLinuxBrowserUrl(
     throw new Error("Selected window unavailable");
   }
   if (parsed.protocol === "about:") {
-    if (!parsed.pathname) throw new Error("Selected window unavailable");
+    const page = parsed.pathname.toLowerCase();
+    if (!SAFE_ABOUT_PAGES.has(page) || parsed.search !== "") {
+      throw new Error("Selected window unavailable");
+    }
     return parsed.href;
   }
   if (ALLOWED_INTERNAL_BROWSER_SCHEMES.has(parsed.protocol)) {
-    if (!trimmed.toLowerCase().startsWith(`${parsed.protocol}//`) || !parsed.hostname) {
+    const host = parsed.hostname.toLowerCase();
+    if (
+      !trimmed.toLowerCase().startsWith(`${parsed.protocol}//`) ||
+      !SAFE_INTERNAL_BROWSER_HOSTS.has(host) ||
+      parsed.search !== ""
+    ) {
       throw new Error("Selected window unavailable");
     }
     return parsed.href;
