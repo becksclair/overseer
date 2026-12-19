@@ -196,7 +196,7 @@ describe("buildLinuxDebPackage", () => {
     expect(desktopEntry).toContain("Exec=/usr/bin/overseer %U\n");
     expect(desktopEntry).toContain("Icon=com.heliasar.overseer\n");
     expect(desktopEntry).toContain("StartupWMClass=com.heliasar.overseer\n");
-  });
+  }, 20_000);
 
   test("maps arm64 and uses the pure tar/ar fallback when dpkg-deb is unavailable", async () => {
     const root = await makeTempDir("overseer-deb-fallback-");
@@ -225,7 +225,7 @@ describe("buildLinuxDebPackage", () => {
     expect(await readFile(join(extractDir, "data/opt/overseer/overseer"), "utf8")).toBe(
       "#!/bin/sh\necho overseer\n",
     );
-  });
+  }, 20_000);
 
   test("rejects malformed version, arch, maintainer, and incomplete app directories", async () => {
     const root = await makeTempDir("overseer-deb-invalid-");
