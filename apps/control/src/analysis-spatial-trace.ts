@@ -1,20 +1,16 @@
 import {
   type CameraFacing,
   type FramePose,
+  type PoseCoordinateFrame,
   type PoseLocationSource,
+  type SpatialPoseSource,
   type TrackingState,
   headingSector,
 } from "@overseer/camera-vision";
 import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
 import { type LookRayQuality, type LookRayResult } from "./look-ray.ts";
 
-export type SpatialTraceKind =
-  | "pose"
-  | "blur_drop"
-  | "turn"
-  | "look_ray"
-  | "affect_pose_gate"
-  | "vps_state";
+export type SpatialTraceKind = "pose" | "blur_drop" | "turn" | "look_ray" | "vps_state";
 
 export interface SpatialPoseSummary {
   facing?: CameraFacing;
@@ -29,6 +25,13 @@ export interface SpatialPoseSummary {
   headingAccuracyDeg?: number;
   locationAgeMs?: number;
   tracking?: TrackingState;
+  worldFrame?: PoseCoordinateFrame;
+  worldSource?: SpatialPoseSource;
+  worldTracking?: TrackingState;
+  planeCount?: number;
+  anchorCount?: number;
+  anchorLabels?: string[];
+  depthAvailable?: boolean;
 }
 
 export interface SpatialLookRaySummary {
@@ -40,14 +43,6 @@ export interface SpatialLookRaySummary {
   reason?: string;
 }
 
-export interface SpatialAffectGateSummary {
-  allowInference: boolean;
-  pauseReason?: string;
-  shakeHold: boolean;
-  deltaWeight: number;
-  suppressedReason?: string;
-}
-
 export interface SpatialTraceEntry {
   seq: number;
   at: string;
@@ -56,7 +51,6 @@ export interface SpatialTraceEntry {
   pose?: SpatialPoseSummary;
   turnDescription?: string;
   lookRay?: SpatialLookRaySummary;
-  affectGate?: SpatialAffectGateSummary;
 }
 
 export type SpatialTraceInput = Omit<SpatialTraceEntry, "seq" | "at" | "timestampMs"> & {
@@ -76,8 +70,6 @@ export interface SpatialSessionCounters {
   vpsSamples: number;
   gpsSamples: number;
   lookRayQueries: number;
-  rearAffectPauses: number;
-  shakeHolds: number;
 }
 
 export interface SpatialTraceQueryResult {
@@ -121,6 +113,20 @@ function isTrackingState(value: unknown): value is TrackingState {
   return value === "normal" || value === "limited" || value === "none";
 }
 
+function isWorldFrame(value: unknown): value is PoseCoordinateFrame {
+  return value === "enu" || value === "ecef" || value === "world" || value === "anchor";
+}
+
+function isWorldSource(value: unknown): value is SpatialPoseSource {
+  return (
+    value === "gps" ||
+    value === "vps" ||
+    value === "arcore-geospatial" ||
+    value === "arkit-world" ||
+    value === "imu"
+  );
+}
+
 function isLookRayQuality(value: unknown): value is LookRayQuality {
   return value === "high" || value === "medium" || value === "coarse" || value === "unusable";
 }
@@ -159,6 +165,31 @@ function sanitizePose(pose: SpatialPoseSummary | undefined): SpatialPoseSummary 
   const locationAgeMs = finiteNumber(pose.locationAgeMs, 0);
   if (locationAgeMs !== undefined) summary.locationAgeMs = locationAgeMs;
   if (isTrackingState(pose.tracking)) summary.tracking = pose.tracking;
+  if (isWorldFrame(pose.worldFrame)) summary.worldFrame = pose.worldFrame;
+  if (isWorldSource(pose.worldSource)) summary.worldSource = pose.worldSource;
+  if (isTrackingState(pose.worldTracking)) summary.worldTracking = pose.worldTracking;
+  if (
+    typeof pose.planeCount === "number" &&
+    Number.isFinite(pose.planeCount) &&
+    pose.planeCount >= 0
+  ) {
+    summary.planeCount = Math.floor(pose.planeCount);
+  }
+  if (
+    typeof pose.anchorCount === "number" &&
+    Number.isFinite(pose.anchorCount) &&
+    pose.anchorCount >= 0
+  ) {
+    summary.anchorCount = Math.floor(pose.anchorCount);
+  }
+  if (Array.isArray(pose.anchorLabels)) {
+    const labels = pose.anchorLabels
+      .map((label) => safeText(label))
+      .filter((label): label is string => label !== undefined)
+      .slice(0, MAX_LOOK_RAY_CANDIDATES);
+    if (labels.length > 0) summary.anchorLabels = labels;
+  }
+  if (typeof pose.depthAvailable === "boolean") summary.depthAvailable = pose.depthAvailable;
   return Object.keys(summary).length > 0 ? summary : undefined;
 }
 
@@ -189,25 +220,7 @@ function sanitizeLookRay(
   };
 }
 
-function sanitizeAffectGate(
-  gate: SpatialAffectGateSummary | undefined,
-): SpatialAffectGateSummary | undefined {
-  if (!gate || typeof gate !== "object") return undefined;
-  if (typeof gate.allowInference !== "boolean") return undefined;
-  const deltaWeight = finiteNumber(gate.deltaWeight);
-  if (deltaWeight === undefined) return undefined;
-  const pauseReason = safeText(gate.pauseReason);
-  const suppressedReason = safeText(gate.suppressedReason);
-  return {
-    allowInference: gate.allowInference,
-    ...(pauseReason !== undefined ? { pauseReason } : {}),
-    shakeHold: gate.shakeHold === true,
-    deltaWeight,
-    ...(suppressedReason !== undefined ? { suppressedReason } : {}),
-  };
-}
-
-/** Extracts only privacy-safe orientation and location metadata from a frame pose. */
+/** Extracts only privacy-safe orientation, location, and AR summary metadata from a frame pose. */
 export function summarizeFramePose(
   pose: FramePose | undefined,
   motionStable?: boolean,
@@ -239,6 +252,21 @@ export function summarizeFramePose(
   }
   const tracking = pose.relativePosition?.tracking;
   if (isTrackingState(tracking)) summary.tracking = tracking;
+  if (pose.world) {
+    if (isWorldFrame(pose.world.frame)) summary.worldFrame = pose.world.frame;
+    if (isWorldSource(pose.world.source)) summary.worldSource = pose.world.source;
+    if (isTrackingState(pose.world.tracking)) summary.worldTracking = pose.world.tracking;
+  }
+  if (pose.planes && pose.planes.length > 0) summary.planeCount = pose.planes.length;
+  if (pose.anchors && pose.anchors.length > 0) {
+    summary.anchorCount = pose.anchors.length;
+    const labels = pose.anchors
+      .map((anchor) => safeText(anchor.label))
+      .filter((label): label is string => label !== undefined)
+      .slice(0, MAX_LOOK_RAY_CANDIDATES);
+    if (labels.length > 0) summary.anchorLabels = labels;
+  }
+  if (pose.depth) summary.depthAvailable = pose.depth.available;
   return Object.keys(summary).length > 0 ? summary : undefined;
 }
 
@@ -273,8 +301,6 @@ function emptyCounters(): SpatialSessionCounters {
     vpsSamples: 0,
     gpsSamples: 0,
     lookRayQueries: 0,
-    rearAffectPauses: 0,
-    shakeHolds: 0,
   };
 }
 
@@ -335,8 +361,6 @@ export class SpatialTraceRing {
         : this.now();
     const pose = input.pose !== undefined ? sanitizePose(input.pose) : undefined;
     const lookRay = input.lookRay !== undefined ? sanitizeLookRay(input.lookRay) : undefined;
-    const affectGate =
-      input.affectGate !== undefined ? sanitizeAffectGate(input.affectGate) : undefined;
     const turnDescription = safeText(input.turnDescription);
     const seq = ++state.seq;
     const entry: SpatialTraceEntry = {
@@ -347,7 +371,6 @@ export class SpatialTraceRing {
       ...(pose !== undefined ? { pose } : {}),
       ...(turnDescription !== undefined ? { turnDescription } : {}),
       ...(lookRay !== undefined ? { lookRay } : {}),
-      ...(affectGate !== undefined ? { affectGate } : {}),
     };
 
     state.entries.push(entry);
@@ -367,8 +390,6 @@ export class SpatialTraceRing {
       if (pose?.locationSource === "gps") state.counters.gpsSamples++;
     }
     if (entry.kind === "look_ray") state.counters.lookRayQueries++;
-    if (affectGate?.allowInference === false) state.counters.rearAffectPauses++;
-    if (affectGate?.shakeHold === true) state.counters.shakeHolds++;
 
     if (pose !== undefined) state.latestPose = structuredClone(pose);
 

@@ -53,10 +53,8 @@ export interface CameraHostPorts {
 export interface CameraHost {
   begin(input: unknown): { ok: true } | { ok: false; reason: string };
   frame(input: unknown): Promise<CameraFrameResult>;
-  /** Forwards one compact Layer 3 affect trigger snapshot to the daemon. */
-  affect(input: unknown): Promise<{ accepted: boolean }>;
-  /** Reports local affect readiness/baseline state to the daemon without invoking the judge. */
-  affectStatus(input: unknown): Promise<{ accepted: boolean }>;
+  /** Forwards a coarse multi-face owner-identity hint (`faceCount >= 2`) to the daemon. */
+  identityHint(input: unknown): Promise<{ accepted: boolean }>;
   /** The page ended the session. Does nothing when it already ended. */
   end(cameraId: unknown): Promise<void>;
   /** Ends the session on this side and tells the page. Does nothing when none is open. */
@@ -70,18 +68,15 @@ interface Session {
   cameraId: string;
   connection: CameraConnection;
   sending?: { abort: AbortController; done: Promise<void> };
-  affectSending?: { abort: AbortController; done: Promise<void> };
-  affectStatusSending?: { abort: AbortController; done: Promise<void> };
+  identityHintSending?: { abort: AbortController; done: Promise<void> };
 }
 
-const AFFECT_REQUEST_TIMEOUT_MS = 8_000;
-const AFFECT_STATUS_TIMEOUT_MS = 3_000;
+const IDENTITY_HINT_TIMEOUT_MS = 3_000;
 
 const sessionEndpoint = (session: Session) =>
   `/v1/sessions/${encodeURIComponent(session.connection.sessionId)}/camera`;
 
-const affectEndpoint = (session: Session) => `${sessionEndpoint(session)}/affect`;
-const affectStatusEndpoint = (session: Session) => `${affectEndpoint(session)}/status`;
+const identityHintEndpoint = (session: Session) => `${sessionEndpoint(session)}/identity-hint`;
 
 const identityOf = (session: Session): CameraRequestIdentity => ({
   clientId: session.connection.clientId,
@@ -106,15 +101,10 @@ export function createCameraHost(ports: CameraHostPorts): CameraHost {
       session = undefined;
       ports.onActive(false);
     }
-    // A frame or affect request already on its way must not reach the daemon after the DELETE.
+    // A frame or identity hint already on its way must not reach the daemon after the DELETE.
     closing.sending?.abort.abort();
-    closing.affectSending?.abort.abort();
-    closing.affectStatusSending?.abort.abort();
-    await Promise.all([
-      closing.sending?.done,
-      closing.affectSending?.done,
-      closing.affectStatusSending?.done,
-    ]);
+    closing.identityHintSending?.abort.abort();
+    await Promise.all([closing.sending?.done, closing.identityHintSending?.done]);
     await ports
       .remove({
         endpoint: sessionEndpoint(closing),
@@ -201,95 +191,47 @@ export function createCameraHost(ports: CameraHostPorts): CameraHost {
         : "failed";
     },
 
-    async affect(input) {
+    async identityHint(input) {
       const current = session;
       if (!current || !input || typeof input !== "object" || Array.isArray(input))
         return { accepted: false };
-      const payload = input as { cameraId?: unknown; snapshot?: unknown };
+      const payload = input as { cameraId?: unknown; hint?: unknown };
       if (!isCameraId(payload.cameraId) || payload.cameraId !== current.cameraId)
         return { accepted: false };
-      if (
-        !payload.snapshot ||
-        typeof payload.snapshot !== "object" ||
-        Array.isArray(payload.snapshot)
-      )
+      if (!payload.hint || typeof payload.hint !== "object" || Array.isArray(payload.hint))
         return { accepted: false };
       if (!sameConnection(ports.connection(), current.connection)) return { accepted: false };
       let body: Uint8Array<ArrayBuffer>;
       try {
-        body = new TextEncoder().encode(JSON.stringify(payload.snapshot));
-      } catch {
-        return { accepted: false };
-      }
-      if (body.byteLength > 64 * 1024) return { accepted: false };
-      if (current.affectSending) return { accepted: false };
-      const abort = new AbortController();
-      const request = ports.post({
-        endpoint: affectEndpoint(current),
-        headers: {
-          ...cameraRequestHeaders(identityOf(current)),
-          "Content-Type": "application/json",
-        },
-        body,
-        signal: abort.signal,
-        timeoutMs: AFFECT_REQUEST_TIMEOUT_MS,
-      });
-      const done = request.then(
-        () => {},
-        () => {},
-      );
-      current.affectSending = { abort, done };
-      try {
-        const outcome = await request;
-        return { accepted: session === current && outcome.ok };
-      } catch {
-        return { accepted: false };
-      } finally {
-        if (current.affectSending?.abort === abort) current.affectSending = undefined;
-      }
-    },
-
-    async affectStatus(input) {
-      const current = session;
-      if (!current || !input || typeof input !== "object" || Array.isArray(input))
-        return { accepted: false };
-      const payload = input as { cameraId?: unknown; status?: unknown };
-      if (!isCameraId(payload.cameraId) || payload.cameraId !== current.cameraId)
-        return { accepted: false };
-      if (!payload.status || typeof payload.status !== "object" || Array.isArray(payload.status))
-        return { accepted: false };
-      if (!sameConnection(ports.connection(), current.connection)) return { accepted: false };
-      let body: Uint8Array<ArrayBuffer>;
-      try {
-        body = new TextEncoder().encode(JSON.stringify(payload.status));
+        body = new TextEncoder().encode(JSON.stringify(payload.hint));
       } catch {
         return { accepted: false };
       }
       if (body.byteLength > 4 * 1024) return { accepted: false };
-      current.affectStatusSending?.abort.abort();
+      current.identityHintSending?.abort.abort();
       const abort = new AbortController();
       const request = ports.post({
-        endpoint: affectStatusEndpoint(current),
+        endpoint: identityHintEndpoint(current),
         headers: {
           ...cameraRequestHeaders(identityOf(current)),
           "Content-Type": "application/json",
         },
         body,
         signal: abort.signal,
-        timeoutMs: AFFECT_STATUS_TIMEOUT_MS,
+        timeoutMs: IDENTITY_HINT_TIMEOUT_MS,
       });
       const done = request.then(
         () => {},
         () => {},
       );
-      current.affectStatusSending = { abort, done };
+      current.identityHintSending = { abort, done };
       try {
         const outcome = await request;
         return { accepted: session === current && outcome.ok };
       } catch {
         return { accepted: false };
       } finally {
-        if (current.affectStatusSending?.abort === abort) current.affectStatusSending = undefined;
+        if (current.identityHintSending?.abort === abort) current.identityHintSending = undefined;
       }
     },
 

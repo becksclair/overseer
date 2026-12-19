@@ -426,4 +426,28 @@ describe("createDecisionsClassifier hangup routing", () => {
       }),
     ).toBe("delegate");
   });
+
+  test("with cameraOn, keeps live-view questions on none and reserves visual for lookback, fine-text OCR, and outdoor place lookups", async () => {
+    const liveView = answering([{ choice: "none", confidence: 0.92 }]);
+    expect(
+      await createDecisionsClassifier({ apiKey: "dummy-key", fetch: liveView.fetcher })({
+        dialogue: [{ role: "user", text: "What am I holding?" }],
+        cameraOn: true,
+        allowVisual: true,
+      }),
+    ).toBe("none");
+
+    const body = liveView.bodies[0] as {
+      input: Array<{ role: string; content: unknown }>;
+      questions: Array<{ choices: Array<{ value: string; description: string }> }>;
+    };
+    const visualChoice = body.questions[0]!.choices.find((c) => c.value === "visual");
+    const noneChoice = body.questions[0]!.choices.find((c) => c.value === "none");
+    expect(visualChoice?.description).toContain("historical camera lookback");
+    expect(visualChoice?.description).toContain("fine-text OCR");
+    expect(visualChoice?.description).toContain("outdoor place");
+    expect(visualChoice?.description).toContain("Excludes live-view questions");
+    expect(noneChoice?.description).toContain("live-view question");
+    expect(JSON.stringify(body.input)).toContain("sees the live view directly");
+  });
 });

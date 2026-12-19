@@ -5,7 +5,7 @@
  * memory with MediaPipe Face Landmarker + ONNX SFace, and persists only the averaged unit vector
  * via the main-process `0600` owner profile IPC. Never logs or stores frames, crops, or vectors.
  */
-import type { OwnerEmbedding } from "@overseer/camera-affect";
+import type { OwnerEmbedding } from "@overseer/camera-vision";
 import {
   computeSimilarityTransform112,
   createOwnerEnroller,
@@ -17,11 +17,11 @@ import {
   type FaceEmbedder,
 } from "./camera-affect-owner-gate.ts";
 import {
-  createVisualAffectExtractor,
+  createFaceDetector,
   loadMediaPipeFaceLandmarker,
+  type FaceDetector,
   type LandmarkerFrameSource,
-  type VisualAffectExtractor,
-} from "./camera-affect-visual.ts";
+} from "./face-detection.ts";
 
 export const OWNER_ENROLLMENT_MODEL_NAME = "face_recognition_sface_2021dec.onnx";
 export const OWNER_ENROLLMENT_MIN_SAMPLES = 5;
@@ -76,7 +76,7 @@ export interface OwnerFacePorts {
     synthetic?: boolean;
     signal?: AbortSignal;
   }): Promise<EnrollmentCameraSource>;
-  createExtractor(landmarkerBytes: Uint8Array): Promise<VisualAffectExtractor>;
+  createExtractor(landmarkerBytes: Uint8Array): Promise<FaceDetector>;
   createEmbedder(embedderBytes: Uint8Array): Promise<EnrollmentEmbedder>;
   onProfileChanged?(profile: OwnerEmbedding | null): void;
   now?: () => number;
@@ -221,7 +221,7 @@ function buildStatusView(input: {
     return {
       status: "not-enrolled",
       badge: "Not enrolled",
-      summary: "Camera affect responds to any face in view.",
+      summary: "When multiple people are in view, Overseer won't know which face is yours.",
       note: input.note,
       noteIsError: input.noteIsError,
       canEnroll: !input.busy,
@@ -233,7 +233,7 @@ function buildStatusView(input: {
   return {
     status: "enrolled",
     badge: "Enrolled",
-    summary: `${formatOwnerEnrolledAt(input.profile.enrolledAt, input.now)} · Filters affect awareness to your face locally.`,
+    summary: `${formatOwnerEnrolledAt(input.profile.enrolledAt, input.now)} · Identifies your face locally when multiple people are in view.`,
     note: input.note,
     noteIsError: input.noteIsError,
     canEnroll: !input.busy,
@@ -396,7 +396,7 @@ export function createOwnerFaceController(
         }
         loaded = true;
         profile = null;
-        statusNote = "Face profile removed. Camera affect now responds to any face in view.";
+        statusNote = "Face profile removed.";
         statusNoteIsError = false;
         ports.onProfileChanged?.(null);
         return true;
@@ -417,7 +417,7 @@ export function createOwnerFaceController(
       const abort = new AbortController();
       let camera: EnrollmentCameraSource | undefined;
       let stopTrackListener: (() => void) | undefined;
-      let extractor: VisualAffectExtractor | undefined;
+      let extractor: FaceDetector | undefined;
       let embedder: EnrollmentEmbedder | undefined;
       let cameraDisconnected = false;
 
@@ -535,11 +535,10 @@ export function createOwnerFaceController(
             continue;
           }
 
-          const analysis = extractor.extract({
+          const analysis = extractor.detect({
             source: frame.source,
             width: frame.width,
             height: frame.height,
-            rgba: frame.rgba,
             atMs: frame.atMs,
           });
 
@@ -659,7 +658,7 @@ export function createOwnerFaceController(
 
         loaded = true;
         profile = embedding;
-        statusNote = "Owner face enrolled locally. Only your face triggers affect awareness.";
+        statusNote = "Owner face enrolled locally. Used only when multiple people are in frame.";
         statusNoteIsError = false;
         if (activeRun?.token === token) {
           activeRun = undefined;
@@ -819,7 +818,7 @@ export function bindOwnerFaceEnrollment(elements: OwnerFaceElements): OwnerFaceC
       saveOwnerProfile: (embedding) => window.overseer.camera.saveOwnerProfile(embedding),
       clearOwnerProfile: () => window.overseer.camera.clearOwnerProfile(),
       requestCameraAccess: () => window.overseer.camera.access(),
-      loadModels: () => window.overseer.camera.affectModels(),
+      loadModels: () => window.overseer.camera.identityModels(),
       async openCamera(access) {
         const stream = await openEnrollmentStream(access.synthetic);
         if (access.signal?.aborted) {
@@ -834,7 +833,7 @@ export function bindOwnerFaceEnrollment(elements: OwnerFaceElements): OwnerFaceC
             modelAssetBuffer: landmarkerBytes,
             numFaces: 3,
           });
-          return createVisualAffectExtractor({ backend, maxFaces: 3 });
+          return createFaceDetector({ backend, maxFaces: 3 });
         } catch {
           throw new Error(
             "Could not load the local face landmarker model. Check ~/.overseer/models/face_landmarker.task and try again.",

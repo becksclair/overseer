@@ -2,7 +2,6 @@ import { createHash } from "node:crypto";
 import { expect, test } from "bun:test";
 import { desktopObservation, type OperatorToolBinding } from "@overseer/operator-contract";
 import { z } from "zod";
-import { AffectTraceRing } from "./analysis-affect-trace.ts";
 import { SpatialTraceRing } from "./analysis-spatial-trace.ts";
 import {
   ANALYSIS_BRAIN_SYSTEM_PROMPT,
@@ -34,7 +33,7 @@ const snapshot: AnalysisSessionStateSnapshot = {
     appName: "Finder",
     reason: null,
   },
-  camera: { active: true, affectEnabled: true, ownerGateStatus: "open", baselineReady: true },
+  camera: { active: true },
   tasks: {
     active: { taskId: "task-1", commandId: "cmd-1", instruction: "Check state", state: "running" },
     waiting: null,
@@ -62,7 +61,7 @@ test("the Analysis Brain prompt requires grounded, concise, deadpan diagnostic a
   expect(ANALYSIS_BRAIN_SYSTEM_PROMPT).toContain("Westworld host diagnostic");
   for (const tool of [
     "inspect_flight_recorder",
-    "inspect_affect_history",
+    "inspect_spatial_history",
     "inspect_session_state",
     "replay_tool",
   ])
@@ -99,12 +98,6 @@ test("inspect tools return grounded JSON and reject extra or invalid arguments",
       return recorderResult;
     },
   };
-  const affectRing = new AffectTraceRing({ now: () => 50_000 });
-  affectRing.record("session-a", {
-    triggerReason: "frame_tick",
-    baselineReady: true,
-    topState: "focused",
-  });
   const spatialRing = new SpatialTraceRing({ now: () => 50_000 });
   spatialRing.record("session-a", {
     kind: "vps_state",
@@ -118,12 +111,11 @@ test("inspect tools return grounded JSON and reject extra or invalid arguments",
     },
   });
   const binding = createAnalysisToolBinding(
-    depsWith({ flightRecorder: recorder, affectTrace: affectRing, spatialTrace: spatialRing }),
+    depsWith({ flightRecorder: recorder, spatialTrace: spatialRing }),
   );
 
   expect(binding.tools.map((tool) => tool.name)).toEqual([
     "inspect_flight_recorder",
-    "inspect_affect_history",
     "inspect_spatial_history",
     "inspect_live_video",
     "inspect_subagents",
@@ -206,26 +198,6 @@ test("inspect tools return grounded JSON and reject extra or invalid arguments",
     });
   expect(recorderCalls).toHaveLength(1);
 
-  const history = await binding.invoke(
-    "inspect_affect_history",
-    { sinceSeconds: 60, limit: 10 },
-    call,
-  );
-  expect(history).toMatchObject({
-    sessionId: "session-a",
-    totalRecorded: 1,
-    retained: 1,
-    evicted: 0,
-    entries: [{ seq: 1, triggerReason: "frame_tick", topState: "focused" }],
-  });
-
-  for (const badArgs of [{ extra: true }, { limit: 41 }, { sinceSeconds: 3601 }])
-    expect(await binding.invoke("inspect_affect_history", badArgs, call)).toMatchObject({
-      ok: false,
-      outcome: "denied",
-      code: "INVALID_ARGUMENTS",
-    });
-
   expect(await binding.invoke("inspect_session_state", {}, call)).toEqual(snapshot);
   expect(await binding.invoke("inspect_session_state", { extra: true }, call)).toMatchObject({
     ok: false,
@@ -238,7 +210,7 @@ test("inspect tools return grounded JSON and reject extra or invalid arguments",
     sessionId: "session-a",
     available: false,
   });
-  expect(await absent.invoke("inspect_affect_history", {}, call)).toMatchObject({
+  expect(await absent.invoke("inspect_spatial_history", {}, call)).toMatchObject({
     sessionId: "session-a",
     available: false,
     entries: [],
@@ -316,7 +288,7 @@ test("replay_tool blocks recursive analysis tools and Hindsight memory writes", 
     "hindsight_retain",
     "hindsight_memory_retain",
     "inspect_flight_recorder",
-    "inspect_affect_history",
+    "inspect_spatial_history",
     "inspect_session_state",
     "replay_tool",
   ]) {
@@ -794,8 +766,8 @@ test("analysis tools enrich timed telemetry with local clock formatting and huma
     "Mar 28, 7:00 PM",
   );
 
-  const affectRing = new AffectTraceRing({ now: () => sameDayMs });
-  affectRing.record("session-a", { triggerReason: "frame_tick", baselineReady: true });
+  const spatialRing = new SpatialTraceRing({ now: () => sameDayMs });
+  spatialRing.record("session-a", { kind: "pose", pose: { headingDeg: 90 } });
   const recorder: FlightRecorderReader = {
     query: () => ({
       sessionId: "session-a",
@@ -811,7 +783,7 @@ test("analysis tools enrich timed telemetry with local clock formatting and huma
       timeZone: "Europe/Madrid",
       now: () => nowMs,
       flightRecorder: recorder,
-      affectTrace: affectRing,
+      spatialTrace: spatialRing,
       usage: {
         callRollup: () =>
           ({
@@ -833,7 +805,7 @@ test("analysis tools enrich timed telemetry with local clock formatting and huma
     localNow: "06:15",
     events: [{ localTime: "ayer, 22:34" }],
   });
-  expect(await binding.invoke("inspect_affect_history", {}, call)).toMatchObject({
+  expect(await binding.invoke("inspect_spatial_history", {}, call)).toMatchObject({
     timeZone: "Europe/Madrid",
     localNow: "06:15",
     entries: [{ localTime: "05:05" }],

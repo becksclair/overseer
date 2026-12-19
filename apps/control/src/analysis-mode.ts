@@ -4,7 +4,6 @@ import type {
   OperatorModelSelection,
   OperatorToolBinding,
 } from "@overseer/operator-contract";
-import type { AffectTraceRing } from "./analysis-affect-trace.ts";
 import type { SpatialTraceRing } from "./analysis-spatial-trace.ts";
 import type { VoiceLocale } from "@overseer/protocol";
 import {
@@ -28,7 +27,6 @@ export type AnalysisModeTurnDeps = {
   locale?: VoiceLocale;
   timeZone?: string;
   flightRecorder?: FlightRecorderReader;
-  affectTrace?: Pick<AffectTraceRing, "query">;
   spatialTrace?: Pick<SpatialTraceRing, "query">;
   liveVideoInspector?: LiveVideoInspector;
   subagents?: SubagentsInspector;
@@ -103,7 +101,7 @@ const safeChildSegment = (sessionId: string) =>
  *
  * Each Analysis Mode entry spins up a fresh non-persisted Brain thread (`ephemeral:analysis-...`)
  * with its own diagnostic prompt and inspector tools (`inspect_flight_recorder`,
- * `inspect_affect_history`, `inspect_session_state`, `replay_tool`), leaving the session's main
+ * `inspect_spatial_history`, `inspect_session_state`, `replay_tool`), leaving the session's main
  * Brain thread, SQLite `brain_transcript_entries`, and Hindsight memory untouched.
  */
 export class AnalysisModeCoordinator {
@@ -271,7 +269,6 @@ export class AnalysisModeCoordinator {
           locale: deps.locale,
           timeZone: deps.timeZone,
           flightRecorder: deps.flightRecorder,
-          affectTrace: deps.affectTrace,
           spatialTrace: deps.spatialTrace,
           liveVideoInspector: deps.liveVideoInspector,
           subagents: deps.subagents,

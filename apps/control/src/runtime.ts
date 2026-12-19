@@ -18,9 +18,7 @@ import { openingReads, readAhead, type EarlyReads } from "./desktop-ahead.ts";
 import { bindDesktop } from "./desktop-binding.ts";
 import type { DesktopFiles } from "./desktop-files.ts";
 import { createDesktopPhrases } from "./desktop-phrases.ts";
-import type { CameraAffectSessions } from "./camera-affect-sessions.ts";
 import type { CameraSessions } from "./camera-sessions.ts";
-import type { AffectTraceRing } from "./analysis-affect-trace.ts";
 import { summarizeFramePose, type SpatialTraceRing } from "./analysis-spatial-trace.ts";
 import type { SessionFlightRecorder } from "./analysis-flight-recorder.ts";
 import { AnalysisModeCoordinator, type AnalysisBrainFactory } from "./analysis-mode.ts";
@@ -473,17 +471,14 @@ export type OperatorRuntimeOptions = Omit<
   | "desktopAccess"
   | "onDesktopEdge"
   | "camera"
-  | "cameraAffect"
   | "canStartCamera"
   | "setAnalysisMode"
 > & {
   camera?: CameraSessions;
-  cameraAffect?: CameraAffectSessions;
   analysisMode?: {
     brain: AnalysisBrainFactory;
     model: OperatorModelSelection;
     flightRecorder?: SessionFlightRecorder;
-    affectTrace?: AffectTraceRing;
     spatialTrace?: SpatialTraceRing;
   };
   /** Ephemeral `/btw` side questions run on their own toolless, non-persisted Brain threads. */
@@ -2892,8 +2887,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (!recovering) {
       activePhoneCalls.delete(sessionId);
       options.camera?.closeSession(sessionId);
-      options.cameraAffect?.closeSession(sessionId);
-      options.analysisMode?.affectTrace?.clearSession(sessionId);
       options.analysisMode?.spatialTrace?.clearSession(sessionId);
       options.analysisMode?.flightRecorder?.clearSession(sessionId);
       void analysisCoordinator?.exit(sessionId).catch((error: unknown) => options.onError?.(error));
@@ -5086,7 +5079,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       },
       onSnapshotCleared: clearVisualContext,
       camera: options.camera,
-      cameraAffect: options.cameraAffect,
       canStartCamera: (sessionId, owner) => {
         if (sessionTrustTier(sessionId) !== "owner") return false;
         const voice = openAiConnections.get(sessionId);
@@ -8381,6 +8373,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       const eventId = `standby:${change.providerSessionId}:${change.eventId}`;
       if (ledger.hasEvent(eventId)) return;
       connection.standby = change.standby;
+      options.camera?.setStandby(change.voiceSessionId, change.standby);
       if (!change.standby)
         void handleOpenAiSidebandReconnected(change).catch((error) => options.onError?.(error));
       ledger.appendEvent(
@@ -8546,7 +8539,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 const held = queuedTask(sessionId);
                 return held ? { state: "queued", instruction: held.instruction } : null;
               })();
-        const affectStatus = options.cameraAffect?.sessionStatus(sessionId);
         const binding = buildSessionBinding();
         const availableReplayTools = (binding?.tools ?? [])
           .map((t) => t.name)
@@ -8603,16 +8595,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           },
           camera: {
             active: options.camera?.isOn(sessionId) ?? false,
-            affectEnabled: (() => {
-              const saved = ledger.cameraSettings();
-              return (
-                options.cameraAffect !== undefined && saved.cameraEnabled && saved.affectEnabled
-              );
-            })(),
-            baselineReady: affectStatus?.baselineReady ?? false,
-            ...(affectStatus?.ownerGateStatus
-              ? { ownerGateStatus: affectStatus.ownerGateStatus }
-              : {}),
             spatial: summarizeFramePose(options.camera?.latestPose(sessionId)) ?? null,
           },
           tasks: {
@@ -8656,7 +8638,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         model: cfg.model,
         locale: sessionLocale(sessionId),
         flightRecorder: cfg.flightRecorder,
-        affectTrace: cfg.affectTrace,
         spatialTrace: cfg.spatialTrace,
         liveVideoInspector: { inspect: (sid) => service.inspectLiveVideo(sid) },
         subagents: options.brainSubagents
@@ -9109,6 +9090,22 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         `phone-call:${crypto.randomUUID()}`,
       );
     },
+    /** Handles a silent visual delegation while video is live without replaying stale speech. */
+    async handleSilentVisualDelegation(delegation: {
+      voiceSessionId: string;
+      providerSessionId: string;
+    }): Promise<string | undefined> {
+      if (sessionTrustTier(delegation.voiceSessionId) !== "owner") return undefined;
+      const voice = openAiConnections.get(delegation.voiceSessionId);
+      if (voice?.state !== "ready" || voice.providerSessionId !== delegation.providerSessionId)
+        return undefined;
+      if (!options.camera?.isOn(delegation.voiceSessionId)) return undefined;
+      return options.camera.inspectSilentVisual(delegation.voiceSessionId);
+    },
+    activeOpenAiProviderSessionId(sessionId: string): string | undefined {
+      const voice = openAiConnections.get(sessionId);
+      return voice?.state === "ready" ? voice.providerSessionId : undefined;
+    },
     handleOpenAiSidebandReconnected,
     broadcastCallCostUpdated: service.broadcastCallCostUpdated,
     broadcastWorkGraphChanged: service.broadcastWorkGraphChanged,
@@ -9126,7 +9123,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       await analysisCoordinator?.close().catch((error: unknown) => options.onError?.(error));
       await btwCoordinator?.close().catch((error: unknown) => options.onError?.(error));
       await options.brainSubagents?.close().catch((error: unknown) => options.onError?.(error));
-      options.analysisMode?.affectTrace?.clearAll();
       options.analysisMode?.spatialTrace?.clearAll();
       desktopAccess?.close();
       for (const choice of effortChoicesInFlight.values()) choice.abort();

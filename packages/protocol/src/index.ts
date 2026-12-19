@@ -1219,16 +1219,13 @@ export const defaultSettingsRecordSchema = z
     settings: voiceSettingsSchema,
   })
   .strict();
-/** Daemon-persisted live camera and camera affect-awareness toggles (both default to on). */
+/** Daemon-persisted live camera toggle (defaults to on). */
 export const cameraSettingsSchema = z
   .object({
     revision: z.number().int().positive(),
     camera_enabled: z.boolean(),
-    affect_enabled: z.boolean(),
-    /** Whether the daemon has credentials and runtime wiring for live camera descriptions. */
+    /** Whether the daemon has runtime wiring for live camera sessions. */
     camera_capable: z.boolean(),
-    /** Whether the daemon has credentials and runtime wiring for camera affect awareness. */
-    affect_capable: z.boolean(),
   })
   .strict();
 export type CameraSettings = z.infer<typeof cameraSettingsSchema>;
@@ -1236,7 +1233,6 @@ export const cameraSettingsUpdateSchema = z
   .object({
     expectedRevision: z.number().int().positive(),
     camera_enabled: z.boolean(),
-    affect_enabled: z.boolean(),
   })
   .strict();
 export type CameraSettingsUpdate = z.infer<typeof cameraSettingsUpdateSchema>;

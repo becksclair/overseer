@@ -2,8 +2,8 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { BRAIN_PROVIDER, BrainOperatorManager } from "@overseer/brain-operator";
 import { fixtureCredentials, startCodexSseFixture } from "@overseer/brain-operator/testing";
 import { z } from "zod";
-import { AffectTraceRing } from "./analysis-affect-trace.ts";
 import { SessionFlightRecorder } from "./analysis-flight-recorder.ts";
+import { SpatialTraceRing } from "./analysis-spatial-trace.ts";
 import { AnalysisModeCoordinator } from "./analysis-mode.ts";
 import { addDiagnosticSink, note, type DiagnosticFields } from "./diagnostic-note.ts";
 import { noteBrain } from "./diagnostic-sources.ts";
@@ -37,7 +37,7 @@ describe("AnalysisModeCoordinator", () => {
       transcripts: ledger.brainTranscripts.transcripts,
     });
     const recorder = new SessionFlightRecorder({ environment: {} });
-    const affect = new AffectTraceRing();
+    const spatial = new SpatialTraceRing();
     const coordinator = new AnalysisModeCoordinator(manager);
 
     cleanups.push(async () => {
@@ -73,15 +73,10 @@ describe("AnalysisModeCoordinator", () => {
 
     // Populate telemetry in RAM-only rings.
     note("told", { session: sessionId, kind: "register", summary: "register: warm" });
-    affect.record(sessionId, {
-      triggerReason: "blendshape_delta",
-      baselineReady: true,
-      perceivedState: { fatigued: 0.72, neutral: 0.28 },
-      topState: "fatigued",
-      socialAction: "soft_inquire",
-      effectiveAction: "none",
-      suppressedReason: "analysis_mode",
-      ownerGateStatus: "owner",
+    spatial.record(sessionId, {
+      kind: "turn",
+      turnDescription: "turned right toward north",
+      pose: { facing: "environment", headingDeg: 10, motionStable: true },
     });
 
     // 2. Enter Analysis Mode and ask diagnostic questions exercising inspector + replay tools.
@@ -92,7 +87,7 @@ describe("AnalysisModeCoordinator", () => {
     const deps = {
       model: MODEL,
       flightRecorder: recorder,
-      affectTrace: affect,
+      spatialTrace: spatial,
       getSessionState: () => ({
         sessionId,
         analysisMode: true,
@@ -102,9 +97,6 @@ describe("AnalysisModeCoordinator", () => {
         desktopAccess: { mode: "read", expired: false, held: false },
         camera: {
           active: true,
-          affectEnabled: true,
-          ownerGateStatus: "owner",
-          baselineReady: true,
         },
         tasks: { active: null, waiting: null },
         availableReplayTools: ["probe_health"],
@@ -125,9 +117,9 @@ describe("AnalysisModeCoordinator", () => {
       }),
     };
 
-    const r1 = await coordinator.ask(sessionId, 'call:inspect_affect_history {"limit":5}', deps);
+    const r1 = await coordinator.ask(sessionId, 'call:inspect_spatial_history {"limit":5}', deps);
     expect(r1.ok).toBe(true);
-    if (r1.ok) expect(r1.text).toContain("fatigued");
+    if (r1.ok) expect(r1.text).toContain("turned right toward north");
 
     const r2 = await coordinator.ask(
       sessionId,
@@ -327,18 +319,16 @@ describe("AnalysisModeCoordinator", () => {
     cleanups.push(() => coordinator.close());
 
     const flightRecorder = new SessionFlightRecorder();
-    const affectTrace = new AffectTraceRing();
     cleanups.push(() => flightRecorder.close());
     const deps = {
       model: MODEL,
       flightRecorder,
-      affectTrace,
       getSessionState: () => ({
         sessionId: "sess-overlap",
         analysisMode: true,
         standby: false,
         desktopAccess: { mode: "off", expired: false, held: false },
-        camera: { active: false, affectEnabled: false },
+        camera: { active: false },
         tasks: { active: null, waiting: null },
         availableReplayTools: [],
       }),

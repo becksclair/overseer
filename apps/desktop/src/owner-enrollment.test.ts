@@ -1,10 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import type { OwnerEmbedding } from "@overseer/camera-affect";
-import {
-  createVisualAffectExtractor,
-  type FaceLandmark,
-  type LandmarkerFrame,
-} from "./camera-affect-visual.ts";
+import type { OwnerEmbedding } from "@overseer/camera-vision";
+import { createFaceDetector, type FaceLandmark, type LandmarkerFrame } from "./face-detection.ts";
 import {
   createOwnerFaceController,
   formatOwnerEnrolledAt,
@@ -101,7 +97,7 @@ function createHarness(overrides: Partial<OwnerFacePorts> = {}, options = {}) {
       return defaultCamera;
     },
     createExtractor: async () =>
-      createVisualAffectExtractor({
+      createFaceDetector({
         backend: {
           detectForVideo: () => ({ faceLandmarks: [makeFaceLandmarks()] }),
           close: () => {
@@ -285,7 +281,7 @@ describe("createOwnerFaceController", () => {
     const h = createHarness(
       {
         createExtractor: async () =>
-          createVisualAffectExtractor({
+          createFaceDetector({
             backend: {
               detectForVideo: () => frames[Math.min(frameIndex++, frames.length - 1)]!,
             },

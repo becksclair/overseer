@@ -1,5 +1,4 @@
 import type { VisionClient, VisionRequest, VisionUsage } from "./contract.ts";
-import { pricedUsage } from "./vision-prices.ts";
 import {
   fenceContext,
   frameDataUrl,
@@ -36,13 +35,13 @@ interface ResponsesEvent {
   };
 }
 
-function usageFrom(model: string, usage: ResponsesUsage): VisionUsage {
-  return pricedUsage(model, {
+function usageFrom(usage: ResponsesUsage): VisionUsage {
+  return {
     inputTokens: usage.input_tokens ?? 0,
     cachedInputTokens: usage.input_tokens_details?.cached_tokens ?? 0,
-    cacheWriteTokens: usage.input_tokens_details?.cache_write_tokens ?? 0,
     outputTokens: usage.output_tokens ?? 0,
-  });
+    costUsd: null,
+  };
 }
 
 /** A vision client over the OpenAI Responses API: nothing stored, no tools, streamed. */
@@ -52,7 +51,7 @@ export function createResponsesVision(options: ResponsesVisionOptions): VisionCl
 
   const onEvent = (raw: Record<string, unknown>, state: StreamState) => {
     const event = raw as ResponsesEvent;
-    if (event.response?.usage) state.usage = usageFrom(model, event.response.usage);
+    if (event.response?.usage) state.usage = usageFrom(event.response.usage);
     switch (event.type) {
       case "response.output_text.delta":
         state.append(event.delta ?? "");

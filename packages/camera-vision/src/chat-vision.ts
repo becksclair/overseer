@@ -1,6 +1,5 @@
 import type { VisionClient, VisionRequest } from "./contract.ts";
 import type { VisionDetail } from "./responses-vision.ts";
-import { pricedUsage } from "./vision-prices.ts";
 import {
   fenceContext,
   frameDataUrl,
@@ -54,16 +53,16 @@ export function createChatVision(options: ChatVisionOptions): VisionClient {
     }
     if (event.usage) {
       const prompt = event.usage.prompt_tokens ?? 0;
-      state.usage = pricedUsage(options.serviceTier ? `${model}@${options.serviceTier}` : model, {
+      state.usage = {
         inputTokens: prompt,
         cachedInputTokens: event.usage.prompt_tokens_details?.cached_tokens ?? 0,
-        cacheWriteTokens: 0,
         // Some providers bill thinking tokens that only the total counts.
         outputTokens: Math.max(
           event.usage.completion_tokens ?? 0,
           (event.usage.total_tokens ?? 0) - prompt,
         ),
-      });
+        costUsd: null,
+      };
     }
     const choice = event.choices?.[0];
     if (!choice) return;

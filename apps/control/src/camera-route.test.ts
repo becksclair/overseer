@@ -1,9 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { createFakeAffectJudge } from "@overseer/camera-affect";
-import { createFakeVision, createSceneWatcher } from "@overseer/camera-vision";
+import { createFakeVision } from "@overseer/camera-vision";
 import type { OperatorContract, OperatorManagerContract } from "@overseer/operator-contract";
-import { CameraAffectSessions } from "./camera-affect-sessions.ts";
-import { CameraSessions, type CameraUpload } from "./camera-sessions.ts";
+import { CameraSessions, type CameraNote, type CameraUpload } from "./camera-sessions.ts";
 import { Ledger } from "./ledger.ts";
 import { createOperatorRuntime } from "./runtime.ts";
 import { createControlService } from "./service.ts";
@@ -318,24 +316,14 @@ describe("camera route", () => {
       settleWhenIdle: () => {},
       catalog: async () => ({ providers: [] }),
     };
-    const eyes = createFakeVision(() => "A person smiling at an iPad.");
+    const eyes = createFakeVision(() => "SEEN f-000001\nA person smiling at an iPad.");
+    const cameraNotes: Array<{ sessionId: string; note: CameraNote }> = [];
     const camera = new CameraSessions({
-      createWatcher: (clock, onError) =>
-        createSceneWatcher({
-          approach: "reexamine",
-          clock,
-          describer: eyes,
-          examiner: eyes,
-          confirmSightings: false,
-          onError,
-        }),
-      note: () => true,
-    });
-    const cameraAffect = new CameraAffectSessions({
-      createJudge: () => createFakeAffectJudge(),
-      recentFrames: (sessionId) => camera.recentFrames(sessionId),
-      latestPose: (sessionId) => camera.latestPose(sessionId),
-      noteAffect: () => true,
+      examiner: eyes,
+      note: (sessionId, note) => {
+        cameraNotes.push({ sessionId, note });
+        return true;
+      },
     });
     const ledger = new Ledger(":memory:");
     ledger.operatorDriver = "t3";
@@ -344,7 +332,6 @@ describe("camera route", () => {
       ledger,
       operators,
       camera,
-      cameraAffect,
       authenticate: (request) => {
         const token = request.headers.get("authorization");
         if (token === "Bearer admin") return { kind: "admin" };
@@ -447,13 +434,9 @@ describe("camera route", () => {
     expect(camera.isOn("ipad-sess-1")).toBe(true);
     expect(camera.latestPose("ipad-sess-1")).toMatchObject({ facing: "user", pitchDeg: 10 });
 
-    // iPad can report affect baseline readiness with device auth and zero LLM judge calls.
-    expect(cameraAffect.sessionStatus("ipad-sess-1")).toEqual({
-      active: false,
-      baselineReady: false,
-    });
-    const affectStatusResp = await fetch(
-      `http://127.0.0.1:${runtime.port}/v1/sessions/ipad-sess-1/camera/affect/status`,
+    // iPad can send a coarse multi-face owner-identity hint (strictly faceCount >= 2).
+    const hintResp = await fetch(
+      `http://127.0.0.1:${runtime.port}/v1/sessions/ipad-sess-1/camera/identity-hint`,
       {
         method: "POST",
         headers: {
@@ -463,23 +446,20 @@ describe("camera route", () => {
           "x-camera-id": "skadi-cam-01",
         },
         body: JSON.stringify({
-          active: true,
-          baselineReady: true,
-          baselineSampleCount: 160,
-          ownerGateStatus: "disabled",
+          faceCount: 2,
+          ownerFaceIndex: 0,
+          ownerBox: { xMin: 0.1, yMin: 0.2, xMax: 0.3, yMax: 0.6 },
+          atMs: 300,
         }),
       },
     );
-    expect(affectStatusResp.status).toBe(200);
-    expect(await affectStatusResp.json()).toEqual({ accepted: true });
-    expect(cameraAffect.sessionStatus("ipad-sess-1")).toEqual({
-      active: true,
-      baselineReady: true,
-      ownerGateStatus: "disabled",
-    });
+    expect(hintResp.status).toBe(200);
+    expect(await hintResp.json()).toEqual({ delivered: true });
+    expect(cameraNotes.some((entry) => entry.note.kind === "identity")).toBe(true);
 
-    const badStatusResp = await fetch(
-      `http://127.0.0.1:${runtime.port}/v1/sessions/ipad-sess-1/camera/affect/status`,
+    // 0 or 1 faces and invalid payloads are rejected with 400.
+    const singleFaceHintResp = await fetch(
+      `http://127.0.0.1:${runtime.port}/v1/sessions/ipad-sess-1/camera/identity-hint`,
       {
         method: "POST",
         headers: {
@@ -488,10 +468,10 @@ describe("camera route", () => {
           "x-connection-epoch": String(epoch),
           "x-camera-id": "skadi-cam-01",
         },
-        body: JSON.stringify({ active: "nope" }),
+        body: JSON.stringify({ faceCount: 1, atMs: 350 }),
       },
     );
-    expect(badStatusResp.status).toBe(400);
+    expect(singleFaceHintResp.status).toBe(400);
 
     // A desktop caller cannot hijack the mobile camera session.
     const desktopHijack = await uploadFrame(500, "Bearer admin", { "x-client-id": "desktop-1" });

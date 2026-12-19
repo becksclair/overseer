@@ -119,7 +119,6 @@ import { resumeThroughBridge } from "./reminder-resume.ts";
 import { watchServiceHealth } from "./service-health.ts";
 import { AndroidThreadConnection, type AndroidThread } from "./thread-connection.ts";
 import { createCallAudioControls } from "./call-audio.ts";
-import { createMobileCameraAffectRuntime } from "./camera-affect-mobile.ts";
 import { createLiveCameraControls } from "./live-camera.ts";
 import { mountCallOutputPicker } from "./call-output-picker.tsx";
 import { AndroidGeminiHost } from "./gemini-host.ts";
@@ -764,10 +763,6 @@ const callAudio = createCallAudioControls({
 const cameraTraceEnabled = $<HTMLInputElement>("#camera-trace-enabled");
 const liveCameraBar = $("#live-camera-bar");
 cameraTraceEnabled.checked = false;
-const mobileAffect = createMobileCameraAffectRuntime({
-  postAffect: (cameraId, snapshot) => liveCamera.postAffect(cameraId, snapshot),
-  postAffectStatus: (cameraId, status) => liveCamera.postAffectStatus(cameraId, status),
-});
 const liveCamera = createLiveCameraControls({
   toggleButton: $<HTMLButtonElement>("#live-camera-toggle"),
   indicator: $("#live-camera-indicator"),
@@ -789,31 +784,17 @@ const liveCamera = createLiveCameraControls({
     thread.identity !== undefined,
   onStateChange: (next) => {
     liveCameraBar.hidden = !next.active;
-    mobileAffect.syncCameraState({
-      active: next.active,
-      cameraId: next.cameraId,
-      facing: next.facing,
-      affectAvailable: isIPad && liveCamera.affectAvailable(),
+  },
+  onIdentityHint: (hint) => {
+    const cameraId = hint.cameraId ?? liveCamera.currentState().cameraId;
+    if (!cameraId || hint.faceCount < 2) return;
+    void liveCamera.postIdentityHint(cameraId, {
+      faceCount: hint.faceCount,
+      ...(hint.ownerFaceIndex !== undefined ? { ownerFaceIndex: hint.ownerFaceIndex } : {}),
+      ...(hint.ownerBox ? { ownerBox: hint.ownerBox } : {}),
+      atMs: hint.atMs,
     });
   },
-  onAvailabilityChange: ({ affectAvailable }) => {
-    const current = liveCamera.currentState();
-    if (current.active) {
-      mobileAffect.syncCameraState({
-        active: current.active,
-        cameraId: current.cameraId,
-        facing: current.facing,
-        affectAvailable: isIPad && affectAvailable,
-      });
-    }
-  },
-  ...(isIPad
-    ? {
-        onAffectSample: (sample) => {
-          mobileAffect.pushNativeSample(sample);
-        },
-      }
-    : {}),
   onError: showError,
 });
 const renderedLateOutcomeDeliveries = new Set<string>();
@@ -2161,20 +2142,12 @@ function syncGeminiMeter() {
 function startOpenAiMeter(media: AndroidOpenAiMedia, farewell?: SpokenFarewell) {
   let reading = false;
   openAiMeterTimer = window.setInterval(async () => {
-    if (
-      reading ||
-      !media.sessionStarted ||
-      (!voiceOrb.visible && !farewell?.pending && !mobileAffect.active())
-    )
-      return;
+    if (reading || !media.sessionStarted || (!voiceOrb.visible && !farewell?.pending)) return;
     reading = true;
     try {
       const stats = await media.stats();
       if (!media.sessionStarted) return;
       const assistantSpeaking = document.documentElement.dataset.activity === "speaking";
-      if (!analysisMode.getState().active) {
-        mobileAffect.noteAudioLevel(stats.inputLevel, assistantSpeaking, !callAudio.inputEnabled);
-      }
       if (!voiceOrb.visible) return;
       const level = assistantSpeaking ? stats.outputLevel : stats.inputLevel;
       voiceOrb.setAudioBands({ low: level, mid: level, high: level, overall: level });
@@ -2391,7 +2364,6 @@ async function startOpenAiMedia(
           speaking.handle(value);
           analysisAudioGate.handleRealtimeEvent(value);
           if (!analysisMode.getState().active) {
-            mobileAffect.noteRealtimeEvent(value);
             if (typeof value.delta === "string") {
               if (value.type === "session.input_transcript.delta")
                 farewell?.hear("user", value.delta, value.start_ms);

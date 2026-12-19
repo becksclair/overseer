@@ -78,14 +78,12 @@ if (regionOverlay) {
     },
     camera: {
       available: () => ipcRenderer.invoke("camera-available"),
-      affectAvailable: () => ipcRenderer.invoke("camera-affect-available"),
       access: () => ipcRenderer.invoke("camera-access"),
       begin: (input: { cameraId: string; sessionId: string; connectionEpoch: number }) =>
         ipcRenderer.invoke("camera-begin", input),
       frame: (frame: unknown) => ipcRenderer.invoke("camera-frame", frame),
-      affect: (input: unknown) => ipcRenderer.invoke("camera-affect", input),
-      affectStatus: (input: unknown) => ipcRenderer.invoke("camera-affect-status", input),
-      affectModels: () => ipcRenderer.invoke("camera-affect-models"),
+      identityHint: (input: unknown) => ipcRenderer.invoke("camera-identity-hint", input),
+      identityModels: () => ipcRenderer.invoke("camera-identity-models"),
       ownerProfile: () => ipcRenderer.invoke("camera-owner-profile-get"),
       saveOwnerProfile: (embedding: unknown) =>
         ipcRenderer.invoke("camera-owner-profile-save", embedding),

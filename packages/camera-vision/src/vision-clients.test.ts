@@ -2,7 +2,6 @@ import { describe, expect, test } from "bun:test";
 import {
   createChatVision,
   createResponsesVision,
-  pricedUsage,
   type CameraFrame,
   type VisionRequest,
 } from "./index.ts";
@@ -114,7 +113,7 @@ describe("Responses vision client", () => {
     );
   });
 
-  test("joins text split across chunks, including inside a character, and prices it", async () => {
+  test("joins text split across chunks, including inside a character, and records token usage", async () => {
     const bytes = new TextEncoder().encode(
       sse(delta("The lid is "), delta("on the café shelf."), completed),
     );
@@ -133,11 +132,11 @@ describe("Responses vision client", () => {
       inputTokens: 1_000,
       cachedInputTokens: 200,
       outputTokens: 100,
-      costUsd: (700 * 0.1 + 200 * 0.01 + 100 * 0.125 + 100 * 0.5) / 1_000_000,
+      costUsd: null,
     });
   });
 
-  test("an unknown model has an unknown cost", async () => {
+  test("leaves costUsd null without hardcoded model pricing", async () => {
     const client = responses(
       stub(() => streamed([sse(delta("ok"), completed)])),
       {
@@ -146,14 +145,6 @@ describe("Responses vision client", () => {
     );
     const reply = await client.look(request);
     expect(reply.ok && reply.usage.costUsd).toBeNull();
-    expect(
-      pricedUsage("toString", {
-        inputTokens: 1,
-        cachedInputTokens: 0,
-        cacheWriteTokens: 0,
-        outputTokens: 1,
-      }).costUsd,
-    ).toBeNull();
   });
 
   test("an HTTP error keeps its codes and drops its prose, the key and the image", async () => {
@@ -267,7 +258,7 @@ describe("chat-completions vision client", () => {
     expect(body.messages[1].content[1].image_url.detail).toBeUndefined();
     expect(reply).toMatchObject({ ok: true, text: "On the shelf." });
     expect(reply.usage?.outputTokens).toBe(25);
-    expect(reply.usage?.costUsd).toBeCloseTo((100 * 0.15 + 25 * 0.6) / 1_000_000, 12);
+    expect(reply.usage?.costUsd).toBeNull();
   });
 
   test("a finished answer does not wait for the server to close the connection", async () => {

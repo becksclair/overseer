@@ -92,18 +92,13 @@ import {
 import { ProblemReports, ReportRequestError, type LaunchReport } from "./problem-reports.ts";
 import { AttachmentStore } from "./attachments.ts";
 import { AndroidScreenCapture } from "./android-screen.ts";
-import { parseFramePose, type FramePose } from "@overseer/camera-vision";
+import { parseFramePose, type FramePose, type OwnerFaceBox } from "@overseer/camera-vision";
 import { summarizeFramePose } from "./analysis-spatial-trace.ts";
 import type {
   LiveVideoInspectionSnapshot,
   LiveVideoOutboundWebRtcStats,
   LiveVideoSourceKind,
 } from "./analysis-tools.ts";
-import {
-  parseAffectSessionStatus,
-  parseAffectTriggerSnapshot,
-  type CameraAffectSessions,
-} from "./camera-affect-sessions.ts";
 import type { CameraSessions } from "./camera-sessions.ts";
 import { SnapshotStore, type SnapshotMetadata } from "./snapshot-store.ts";
 import type { T3ThreadWatcher } from "./t3-thread-watcher.ts";
@@ -419,10 +414,8 @@ export type GoogleContactsReadBinding = {
 export type ControlServiceOptions = {
   desktopAccess?: DesktopAccess;
   /** Holds live camera frames in memory. Left out, the camera cannot be switched on. */
-  camera?: Pick<CameraSessions, "frame" | "isOn" | "stop" | "closeConnection" | "closeAll">;
-  /** Camera affect coordinator, gated dynamically by `/v1/settings/camera`. */
-  cameraAffect?: Pick<CameraAffectSessions, "handleTrigger" | "closeSession" | "closeAll"> & {
-    noteStatus?: CameraAffectSessions["noteStatus"];
+  camera?: Pick<CameraSessions, "frame" | "isOn" | "stop" | "closeConnection" | "closeAll"> & {
+    noteIdentityHint?: CameraSessions["noteIdentityHint"];
   };
   /** Whether a voice call is up on this session for a camera owned by `owner` to join. */
   canStartCamera?: (sessionId: string, owner: "desktop" | "android") => boolean;
@@ -735,6 +728,87 @@ function imageSize(value: string | null): { width: number; height: number } | un
   const match = /^(\d{1,4})x(\d{1,4})$/u.exec(value ?? "");
   const size = { width: Number(match?.[1]), height: Number(match?.[2]) };
   return size.width > 0 && size.height > 0 ? size : undefined;
+}
+
+function parseCameraIdentityHintPayload(payload: unknown):
+  | {
+      ok: true;
+      hint: {
+        faceCount: number;
+        ownerFaceIndex?: number;
+        ownerBox?: OwnerFaceBox;
+        atMs: number;
+      };
+    }
+  | { ok: false; reason: string } {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    return { ok: false, reason: "Identity hint payload must be a JSON object" };
+  }
+  const obj = payload as Record<string, unknown>;
+  const allowedKeys = new Set(["faceCount", "ownerFaceIndex", "ownerBox", "atMs"]);
+  for (const key of Object.keys(obj)) {
+    if (!allowedKeys.has(key)) {
+      return { ok: false, reason: `Unexpected identity hint field: ${key}` };
+    }
+  }
+  const { faceCount, ownerFaceIndex, ownerBox, atMs } = obj;
+  if (
+    typeof faceCount !== "number" ||
+    !Number.isInteger(faceCount) ||
+    faceCount < 2 ||
+    faceCount > 32
+  ) {
+    return { ok: false, reason: "faceCount must be an integer >= 2" };
+  }
+  if (typeof atMs !== "number" || !Number.isFinite(atMs) || atMs < 0) {
+    return { ok: false, reason: "atMs must be a non-negative finite number" };
+  }
+  let validIndex: number | undefined;
+  if (ownerFaceIndex !== undefined) {
+    if (
+      typeof ownerFaceIndex !== "number" ||
+      !Number.isInteger(ownerFaceIndex) ||
+      ownerFaceIndex < 0 ||
+      ownerFaceIndex >= faceCount
+    ) {
+      return { ok: false, reason: "ownerFaceIndex must be a valid face index" };
+    }
+    validIndex = ownerFaceIndex;
+  }
+  let validBox: OwnerFaceBox | undefined;
+  if (ownerBox !== undefined) {
+    if (!ownerBox || typeof ownerBox !== "object" || Array.isArray(ownerBox)) {
+      return { ok: false, reason: "ownerBox must be an object" };
+    }
+    const box = ownerBox as Record<string, unknown>;
+    const boxKeys = new Set(["xMin", "yMin", "xMax", "yMax"]);
+    for (const key of Object.keys(box)) {
+      if (!boxKeys.has(key)) return { ok: false, reason: `Unexpected ownerBox field: ${key}` };
+    }
+    const { xMin, yMin, xMax, yMax } = box;
+    if (
+      typeof xMin !== "number" ||
+      !Number.isFinite(xMin) ||
+      typeof yMin !== "number" ||
+      !Number.isFinite(yMin) ||
+      typeof xMax !== "number" ||
+      !Number.isFinite(xMax) ||
+      typeof yMax !== "number" ||
+      !Number.isFinite(yMax)
+    ) {
+      return { ok: false, reason: "ownerBox coordinates must be finite numbers" };
+    }
+    validBox = { xMin, yMin, xMax, yMax };
+  }
+  return {
+    ok: true,
+    hint: {
+      faceCount,
+      ...(validIndex !== undefined ? { ownerFaceIndex: validIndex } : {}),
+      ...(validBox !== undefined ? { ownerBox: validBox } : {}),
+      atMs,
+    },
+  };
 }
 
 function positiveLimitParam(url: URL, defaultLimit: number, maxLimit: number): number {
@@ -1942,37 +2016,20 @@ export function createControlService(options: ControlServiceOptions = {}) {
           options.camera !== undefined &&
           saved.cameraEnabled &&
           (authenticated.kind === "admin" || authenticated.kind === "device");
-        const affectAvailable =
-          available && options.cameraAffect !== undefined && saved.affectEnabled;
-        return json({
-          available,
-          ...(affectAvailable ? { affectAvailable: true } : {}),
-        });
+        return json({ available });
       }
-      const cameraAffectStatusMatch = url.pathname.match(
-        /^\/v1\/sessions\/([^/]+)\/camera\/affect\/status$/,
+      const cameraIdentityHintMatch = url.pathname.match(
+        /^\/v1\/sessions\/([^/]+)\/camera\/identity-hint$/,
       );
-      const cameraAffectMatch = cameraAffectStatusMatch
-        ? null
-        : url.pathname.match(/^\/v1\/sessions\/([^/]+)\/camera\/affect$/);
-      if ((cameraAffectStatusMatch || cameraAffectMatch) && request.method === "POST") {
-        const isStatus = cameraAffectStatusMatch !== null;
-        const rawSessionId = (cameraAffectStatusMatch ?? cameraAffectMatch)![1]!;
+      if (cameraIdentityHintMatch && request.method === "POST") {
         if (authenticated.kind !== "admin" && authenticated.kind !== "device")
           return errorResponse("forbidden", "Authorized camera connection required", 403);
-        const { camera, cameraAffect } = options;
-        const saved = ledger.cameraSettings();
-        if (
-          !camera ||
-          !cameraAffect ||
-          (isStatus && !cameraAffect.noteStatus) ||
-          !saved.cameraEnabled ||
-          !saved.affectEnabled
-        )
-          return errorResponse("unavailable", "Camera affect awareness is not enabled", 404);
+        const { camera } = options;
+        if (!camera || !ledger.cameraSettings().cameraEnabled)
+          return errorResponse("unavailable", "The camera is not available", 404);
         let sessionId: string;
         try {
-          sessionId = decodeURIComponent(rawSessionId);
+          sessionId = decodeURIComponent(cameraIdentityHintMatch[1]!);
         } catch {
           return errorResponse("invalid_request", "Invalid session ID", 400);
         }
@@ -1996,41 +2053,25 @@ export function createControlService(options: ControlServiceOptions = {}) {
           return errorResponse("conflict", "The camera is not active for this session", 409);
         let payload: unknown;
         try {
-          const rawBytes = await readBoundedRequestBytes(request, isStatus ? 4 * 1024 : 64 * 1024);
+          const rawBytes = await readBoundedRequestBytes(request, 4 * 1024);
           payload = JSON.parse(new TextDecoder().decode(rawBytes));
         } catch (error) {
           return errorResponse(
             "invalid_request",
-            isStatus ? "Invalid affect status JSON" : "Invalid affect trigger JSON",
+            "Invalid identity hint JSON",
             error instanceof RequestBodyTooLarge ? 413 : 400,
           );
         }
-        const checkedStatus = isStatus ? parseAffectSessionStatus(payload) : undefined;
-        const checkedTrigger = isStatus ? undefined : parseAffectTriggerSnapshot(payload);
-        if (checkedStatus && !checkedStatus.ok)
-          return errorResponse("invalid_request", checkedStatus.reason, 400);
-        if (checkedTrigger && !checkedTrigger.ok)
-          return errorResponse("invalid_request", checkedTrigger.reason, 400);
-        // Settings or the camera can turn off while the JSON body is arriving.
-        const currentSettings = ledger.cameraSettings();
-        if (!currentSettings.cameraEnabled || !currentSettings.affectEnabled)
-          return errorResponse("unavailable", "Camera affect awareness is not enabled", 404);
+        const parsedHint = parseCameraIdentityHintPayload(payload);
+        if (!parsedHint.ok) return errorResponse("invalid_request", parsedHint.reason, 400);
+        if (!ledger.cameraSettings().cameraEnabled)
+          return errorResponse("unavailable", "The camera is not available", 404);
         if (!isActiveCameraConnection(sessionId, clientId, epoch, authenticated))
           return errorResponse("forbidden", "This is not an active camera connection", 403);
         if (!camera.isOn(sessionId))
           return errorResponse("conflict", "The camera is not active for this session", 409);
-        if (checkedStatus && checkedStatus.ok) {
-          return json(cameraAffect.noteStatus!(sessionId, cameraId, checkedStatus.status), 200);
-        }
-        if (checkedTrigger && checkedTrigger.ok) {
-          const outcome = await cameraAffect.handleTrigger(
-            sessionId,
-            cameraId,
-            checkedTrigger.snapshot,
-          );
-          return json(outcome, 200);
-        }
-        return errorResponse("invalid_request", "Invalid affect payload", 400);
+        const delivered = camera.noteIdentityHint?.(sessionId, parsedHint.hint) ?? false;
+        return json({ delivered }, 200);
       }
       const cameraMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/camera$/);
       if (cameraMatch && (request.method === "POST" || request.method === "DELETE")) {
@@ -3168,9 +3209,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         const setting = (record: CameraSettingsRecord): CameraSettings => ({
           revision: record.revision,
           camera_enabled: record.cameraEnabled,
-          affect_enabled: record.affectEnabled,
           camera_capable: options.camera !== undefined,
-          affect_capable: options.camera !== undefined && options.cameraAffect !== undefined,
         });
         if (request.method === "GET")
           try {
@@ -3190,11 +3229,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
           try {
             const saved = ledger.setCameraSettings(update.expectedRevision, {
               cameraEnabled: update.camera_enabled,
-              affectEnabled: update.affect_enabled,
             });
             if (!saved.cameraEnabled) {
               options.camera?.closeAll();
-              options.cameraAffect?.closeAll();
               for (const [sessionId, entry] of liveVideoTelemetry) {
                 if (entry.activeSource === "camera") {
                   liveVideoTelemetry.delete(sessionId);
@@ -3202,8 +3239,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
                   delete entry.latestFrame;
                 }
               }
-            } else if (!saved.affectEnabled) {
-              options.cameraAffect?.closeAll();
             }
             return json(setting(saved));
           } catch (error) {
@@ -6357,7 +6392,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
       stopSessionPlanBroadcast();
       options.desktopAccess?.close();
       options.camera?.closeAll();
-      options.cameraAffect?.closeAll();
       codingApprovals.close();
       pluginApprovals.close();
       notifyDecisionWaiters();

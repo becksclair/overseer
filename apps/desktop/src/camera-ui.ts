@@ -5,7 +5,7 @@
  * The preview and the capture read the same stream. Nothing is kept: frames go to the main
  * process as typed arrays and no image is turned into a data URL, logged or stored.
  */
-import { createBrowserCameraAffectRuntime } from "./camera-affect-runtime.ts";
+import { createBrowserCameraIdentityRuntime } from "./camera-identity-runtime.ts";
 import { captureCamera } from "./camera-capture.ts";
 import {
   cameraFrameFromCandidate,
@@ -27,7 +27,7 @@ export interface CameraElements {
   stop: HTMLButtonElement;
   notice: HTMLElement;
   live: HTMLElement;
-  /** Optional live call microphone stream for Layer 2 local acoustic disambiguation. */
+  /** Optional legacy stream hook; unused by minimal owner-identity hints. */
   getAudioStream?: () => MediaStream | undefined;
 }
 
@@ -72,18 +72,15 @@ async function openStream(synthetic: boolean | undefined): Promise<MediaStream> 
 }
 
 export interface BoundCameraController extends CameraController {
-  /** Immediately stops or starts the live affect pipeline when toggled in settings. */
-  syncAffect(enabled: boolean): void;
-  /** Reloads the local owner face profile into an active affect pipeline without ending the call. */
+  /** Reloads the local owner face profile into an active camera session without ending the call. */
   refreshOwnerProfile(): void;
 }
 
 export function bindCamera(elements: CameraElements): BoundCameraController {
-  const { button, panel, preview, title, stop, notice, live, getAudioStream } = elements;
-  const affect = createBrowserCameraAffectRuntime();
+  const { button, panel, preview, title, stop, notice, live } = elements;
+  const identity = createBrowserCameraIdentityRuntime();
   let stream: MediaStream | undefined;
   let activeRun: { cameraId: string; synthetic: boolean } | undefined;
-  let affectAllowed: boolean | undefined;
   let noticeTimer: ReturnType<typeof setTimeout> | undefined;
   let shownNotice: string | undefined;
   let lastAnnouncement = "";
@@ -105,10 +102,9 @@ export function bindCamera(elements: CameraElements): BoundCameraController {
           });
           if (cameraId) {
             activeRun = { cameraId, synthetic: access.synthetic === true };
-            affect.start({
+            identity.start({
               cameraId,
               video: preview,
-              audioStream: getAudioStream?.() ?? null,
               synthetic: access.synthetic === true,
             });
           }
@@ -116,7 +112,7 @@ export function bindCamera(elements: CameraElements): BoundCameraController {
         stop() {
           released = true;
           activeRun = undefined;
-          affect.stop();
+          identity.stop();
           if (capture) capture.stop();
           else for (const track of opened.getTracks()) track.stop();
           if (stream === opened) stream = undefined;
@@ -125,7 +121,8 @@ export function bindCamera(elements: CameraElements): BoundCameraController {
         },
       } satisfies CameraSource;
     },
-    begin: (cameraId, identity) => window.overseer.camera.begin({ cameraId, ...identity }),
+    begin: (cameraId, sessionIdentity) =>
+      window.overseer.camera.begin({ cameraId, ...sessionIdentity }),
     sendFrame: (cameraId, frame) => window.overseer.camera.frame({ cameraId, ...frame }),
     end: (cameraId) => window.overseer.camera.end(cameraId),
     newId: () => crypto.randomUUID(),
@@ -182,27 +179,11 @@ export function bindCamera(elements: CameraElements): BoundCameraController {
   render(controller.view());
   return {
     ...controller,
-    syncAffect(enabled: boolean) {
-      affectAllowed = enabled;
-      if (!enabled) {
-        affect.stop();
-        return;
-      }
-      if (activeRun && !affect.active()) {
-        affect.start({
-          cameraId: activeRun.cameraId,
-          video: preview,
-          audioStream: getAudioStream?.() ?? null,
-          synthetic: activeRun.synthetic,
-        });
-      }
-    },
     refreshOwnerProfile() {
-      if (!activeRun || affectAllowed === false) return;
-      affect.start({
+      if (!activeRun) return;
+      identity.start({
         cameraId: activeRun.cameraId,
         video: preview,
-        audioStream: getAudioStream?.() ?? null,
         synthetic: activeRun.synthetic,
       });
     },

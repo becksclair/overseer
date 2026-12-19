@@ -381,7 +381,6 @@ const speechEagernessSelect = element<HTMLSelectElement>("#settings-speech-eager
 const effortSelect = element<HTMLSelectElement>("#settings-effort");
 const cameraSettingsFieldset = element<HTMLFieldSetElement>("#camera-settings-form");
 const cameraEnabledInput = element<HTMLInputElement>("#settings-camera-enabled");
-const cameraAffectEnabledInput = element<HTMLInputElement>("#settings-camera-affect-enabled");
 const cameraSettingsNote = element<HTMLElement>("#settings-camera-note");
 const phoneLineSection = element<HTMLElement>("#phone-line-settings-section");
 const phoneLineSummary = element<HTMLElement>("#settings-phone-line-summary");
@@ -1179,8 +1178,6 @@ const cameraSettings = cameraSettingsForm({
   render: (view) => {
     cameraEnabledInput.checked = view.cameraChecked;
     cameraEnabledInput.disabled = view.cameraDisabled;
-    cameraAffectEnabledInput.checked = view.affectChecked;
-    cameraAffectEnabledInput.disabled = view.affectDisabled;
     cameraSettingsFieldset.hidden = false;
   },
   note: (text) => {
@@ -1188,12 +1185,6 @@ const cameraSettings = cameraSettingsForm({
   },
   onSync: (setting) => {
     camera.setAvailable(setting.camera_capable && setting.camera_enabled);
-    camera.syncAffect(
-      setting.camera_capable &&
-        setting.affect_capable &&
-        setting.camera_enabled &&
-        setting.affect_enabled,
-    );
   },
 });
 async function loadSettings() {
@@ -4614,12 +4605,6 @@ defaultsForm.addEventListener("submit", (event) => {
 });
 cameraEnabledInput.addEventListener("change", () => {
   void cameraSettings.update({ cameraEnabled: cameraEnabledInput.checked }).catch((error) => {
-    cameraSettingsNote.textContent = `Error: ${error instanceof Error ? error.message : "camera setting update failed"}`;
-    showError(error);
-  });
-});
-cameraAffectEnabledInput.addEventListener("change", () => {
-  void cameraSettings.update({ affectEnabled: cameraAffectEnabledInput.checked }).catch((error) => {
     cameraSettingsNote.textContent = `Error: ${error instanceof Error ? error.message : "camera setting update failed"}`;
     showError(error);
   });

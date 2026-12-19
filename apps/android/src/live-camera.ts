@@ -1,11 +1,9 @@
 import { Capacitor, registerPlugin, type PluginListenerHandle } from "@capacitor/core";
-import type { AffectTriggerSnapshot } from "@overseer/camera-affect";
-import type { MobileAffectStatusPayload, NativeAffectSampleEvent } from "./camera-affect-mobile.ts";
+import type { OwnerFaceBox } from "@overseer/camera-vision";
 
 export type CameraFacing = "user" | "environment";
 export type LiveCameraAvailability = {
   available: boolean;
-  affectAvailable?: boolean;
   reason?: string;
 };
 export type LiveCameraState = {
@@ -16,32 +14,34 @@ export type LiveCameraState = {
   reason?: string;
   error?: string;
 };
+export type NativeIdentityHintEvent = {
+  cameraId?: string;
+  faceCount: number;
+  ownerFaceIndex?: number;
+  ownerBox?: OwnerFaceBox;
+  atMs: number;
+};
 export type NativeLiveCamera = {
   availability(): Promise<LiveCameraAvailability>;
   start(options: {
     sessionId: string;
     connectionEpoch: number;
     facing: CameraFacing;
-    affectEnabled?: boolean;
     recordTrace?: boolean;
   }): Promise<LiveCameraState>;
   switchFacing(options: { facing: CameraFacing }): Promise<LiveCameraState>;
   stop(options?: { reason?: string }): Promise<{ stopped: boolean; traceDir?: string }>;
-  postAffect?(options: {
+  postIdentityHint?(options: {
     cameraId: string;
-    snapshot: AffectTriggerSnapshot;
-  }): Promise<{ accepted: boolean }>;
-  postAffectStatus?(options: {
-    cameraId: string;
-    status: MobileAffectStatusPayload;
+    hint: Omit<NativeIdentityHintEvent, "cameraId">;
   }): Promise<{ accepted: boolean }>;
   addListener(
     event: "state",
     listener: (state: LiveCameraState) => void,
   ): Promise<PluginListenerHandle>;
   addListener(
-    event: "affectSample",
-    listener: (sample: NativeAffectSampleEvent) => void,
+    event: "identityHint",
+    listener: (hint: NativeIdentityHintEvent) => void,
   ): Promise<PluginListenerHandle>;
 };
 
@@ -65,8 +65,8 @@ export function createLiveCameraControls(
     activeSession: () => { sessionId: string; connectionEpoch: number } | undefined;
     canCapture: () => boolean;
     onStateChange?: (state: LiveCameraState) => void;
-    onAvailabilityChange?: (availability: { available: boolean; affectAvailable: boolean }) => void;
-    onAffectSample?: (sample: NativeAffectSampleEvent) => void;
+    onAvailabilityChange?: (availability: { available: boolean }) => void;
+    onIdentityHint?: (hint: NativeIdentityHintEvent) => void;
     onError: (error: unknown) => void;
   },
   native: NativeLiveCamera = bridge,
@@ -80,13 +80,12 @@ export function createLiveCameraControls(
   let starting = false;
   let disposed = false;
   let available = false;
-  let affectAvailable = false;
   let suppressed = false;
   let operationToken = 0;
   let availabilityToken = 0;
   let pendingStopReason: string | undefined;
   let listenerHandle: PluginListenerHandle | undefined;
-  let affectListenerHandle: PluginListenerHandle | undefined;
+  let identityListenerHandle: PluginListenerHandle | undefined;
 
   function render() {
     options.indicator.hidden = !active;
@@ -138,7 +137,6 @@ export function createLiveCameraControls(
         sessionId: session.sessionId,
         connectionEpoch: session.connectionEpoch,
         facing,
-        ...(affectAvailable ? { affectEnabled: true } : {}),
         recordTrace,
       });
       if (disposed) {
@@ -250,15 +248,15 @@ export function createLiveCameraControls(
         return;
       }
       listenerHandle = handle;
-      if (options.onAffectSample) {
-        const affectHandle = await native.addListener("affectSample", (sample) => {
-          if (!disposed) options.onAffectSample?.(sample);
+      if (options.onIdentityHint) {
+        const identityHandle = await native.addListener("identityHint", (hint) => {
+          if (!disposed && hint.faceCount >= 2) options.onIdentityHint?.(hint);
         });
         if (disposed) {
-          await affectHandle.remove();
+          await identityHandle.remove();
           return;
         }
-        affectListenerHandle = affectHandle;
+        identityListenerHandle = identityHandle;
       }
     } catch (error) {
       if (!isUnimplementedPluginError(error)) report(error);
@@ -269,10 +267,9 @@ export function createLiveCameraControls(
     if (disposed) return;
     if (!pluginSupported) {
       available = false;
-      affectAvailable = false;
       suppressed = false;
       render();
-      options.onAvailabilityChange?.({ available, affectAvailable });
+      options.onAvailabilityChange?.({ available });
       return;
     }
     const token = ++availabilityToken;
@@ -280,18 +277,16 @@ export function createLiveCameraControls(
       const result = await native.availability();
       if (disposed || token !== availabilityToken) return;
       available = result.available === true;
-      affectAvailable = available && result.affectAvailable === true;
       suppressed = false;
       render();
-      options.onAvailabilityChange?.({ available, affectAvailable });
+      options.onAvailabilityChange?.({ available });
       if (!available && (active || starting)) await stop("unavailable");
     } catch (error) {
       if (disposed || token !== availabilityToken) return;
       available = false;
-      affectAvailable = false;
       suppressed = false;
       render();
-      options.onAvailabilityChange?.({ available, affectAvailable });
+      options.onAvailabilityChange?.({ available });
       if (active || starting) await stop("unavailable");
       if (!isUnimplementedPluginError(error)) report(error);
     }
@@ -321,26 +316,16 @@ export function createLiveCameraControls(
   return {
     syncAvailability,
     stop,
-    affectAvailable: () => affectAvailable,
     currentState: () => state,
-    async postAffect(
+    async postIdentityHint(
       cameraId: string,
-      snapshot: AffectTriggerSnapshot,
+      hint: Omit<NativeIdentityHintEvent, "cameraId">,
     ): Promise<{ accepted: boolean }> {
-      if (disposed || !pluginSupported || !native.postAffect) return { accepted: false };
-      try {
-        return await native.postAffect({ cameraId, snapshot });
-      } catch {
+      if (disposed || !pluginSupported || !native.postIdentityHint || hint.faceCount < 2) {
         return { accepted: false };
       }
-    },
-    async postAffectStatus(
-      cameraId: string,
-      status: MobileAffectStatusPayload,
-    ): Promise<{ accepted: boolean }> {
-      if (disposed || !pluginSupported || !native.postAffectStatus) return { accepted: false };
       try {
-        return await native.postAffectStatus({ cameraId, status });
+        return await native.postIdentityHint({ cameraId, hint });
       } catch {
         return { accepted: false };
       }
@@ -379,9 +364,9 @@ export function createLiveCameraControls(
       const handle = listenerHandle;
       listenerHandle = undefined;
       if (handle) void handle.remove().catch(() => {});
-      const affectHandle = affectListenerHandle;
-      affectListenerHandle = undefined;
-      if (affectHandle) void affectHandle.remove().catch(() => {});
+      const identityHandle = identityListenerHandle;
+      identityListenerHandle = undefined;
+      if (identityHandle) void identityHandle.remove().catch(() => {});
     },
   };
 }

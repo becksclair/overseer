@@ -1144,16 +1144,6 @@ function createWindow() {
       offered.available && (offered.body as { available?: unknown } | undefined)?.available === true
     );
   });
-  window.webContents.ipc.handle("camera-affect-available", async (event) => {
-    if (!fromDesktopPage(event)) return false;
-    const offered = await controlHttpRequest("/v1/camera", {
-      signal: AbortSignal.timeout(CAMERA_REQUEST_TIMEOUT_MS),
-    });
-    return (
-      offered.available &&
-      (offered.body as { affectAvailable?: unknown } | undefined)?.affectAvailable === true
-    );
-  });
   window.webContents.ipc.handle("camera-access", (event) =>
     fromDesktopPage(event)
       ? resolveCameraAccess({
@@ -1170,29 +1160,25 @@ function createWindow() {
   window.webContents.ipc.handle("camera-frame", (event, frame) =>
     fromDesktopPage(event) ? cameraHost.frame(frame) : "ended",
   );
-  window.webContents.ipc.handle("camera-affect", (event, input) =>
-    fromDesktopPage(event) ? cameraHost.affect(input) : { accepted: false },
+  window.webContents.ipc.handle("camera-identity-hint", (event, input) =>
+    fromDesktopPage(event) ? cameraHost.identityHint(input) : { accepted: false },
   );
-  window.webContents.ipc.handle("camera-affect-status", (event, input) =>
-    fromDesktopPage(event) ? cameraHost.affectStatus(input) : { accepted: false },
-  );
-  window.webContents.ipc.handle("camera-affect-models", async (event) => {
+  window.webContents.ipc.handle("camera-identity-models", async (event) => {
     if (!fromDesktopPage(event)) return {};
     const userDataModels = path.join(app.getPath("userData"), "models");
     const homeModels = path.join(os.homedir(), ".overseer", "models");
-    const evalModels = path.join(os.homedir(), ".local", "share", "overseer-affect-eval", "models");
     const [landmarker, embedder] = await Promise.all([
       readFirstModelFile([
-        process.env.OVERSEER_AFFECT_FACE_LANDMARKER_PATH,
+        process.env.OVERSEER_IDENTITY_FACE_LANDMARKER_PATH ??
+          process.env.OVERSEER_AFFECT_FACE_LANDMARKER_PATH,
         path.join(userDataModels, "face_landmarker.task"),
         path.join(homeModels, "face_landmarker.task"),
-        path.join(evalModels, "face_landmarker.task"),
       ]),
       readFirstModelFile([
-        process.env.OVERSEER_AFFECT_FACE_EMBEDDER_PATH,
+        process.env.OVERSEER_IDENTITY_FACE_EMBEDDER_PATH ??
+          process.env.OVERSEER_AFFECT_FACE_EMBEDDER_PATH,
         path.join(userDataModels, "face_recognition_sface_2021dec.onnx"),
         path.join(homeModels, "face_recognition_sface_2021dec.onnx"),
-        path.join(evalModels, "face_recognition_sface_2021dec.onnx"),
       ]),
     ]);
     return {

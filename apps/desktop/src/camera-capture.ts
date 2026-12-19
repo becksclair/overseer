@@ -1,5 +1,5 @@
 /**
- * Turns a camera stream into `FrameCandidate`s for a `SceneWatcher`: a JPEG to show a model and a
+ * Turns a camera stream into `FrameCandidate`s for the local RAM frame buffer: a JPEG and a
  * small grayscale copy to compare frames with.
  *
  * The caller passes the stream in, from `getUserMedia` or a stand-in, so asking for permission and

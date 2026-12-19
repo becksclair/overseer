@@ -18,7 +18,7 @@ function makeTempLedgerPath() {
 }
 
 describe("camera settings persistence and HTTP routes", () => {
-  test("migrates from schema 56 with camera and affect enabled by default", () => {
+  test("migrates from schema 56 with camera enabled by default", () => {
     const dbPath = makeTempLedgerPath();
     const first = new Ledger(dbPath);
     first.database.exec("DROP TABLE camera_settings; PRAGMA user_version = 56");
@@ -32,13 +32,11 @@ describe("camera settings persistence and HTTP routes", () => {
     expect(upgraded.cameraSettings()).toEqual({
       revision: 1,
       cameraEnabled: true,
-      affectEnabled: true,
     });
   });
 
-  test("toggles camera and affect live via /v1/settings/camera and closes active sessions when turned off", async () => {
+  test("toggles camera live via /v1/settings/camera and closes active sessions when turned off", async () => {
     let cameraClosed = 0;
-    let affectClosed = 0;
     const ledger = new Ledger(makeTempLedgerPath());
     closers.push(() => ledger.close());
     const service = createControlService({
@@ -58,13 +56,6 @@ describe("camera settings persistence and HTTP routes", () => {
           cameraClosed += 1;
         },
       },
-      cameraAffect: {
-        handleTrigger: async () => ({ accepted: true }),
-        closeSession: () => {},
-        closeAll: () => {
-          affectClosed += 1;
-        },
-      },
       canStartCamera: () => true,
     });
     closers.push(() => service.close());
@@ -82,70 +73,50 @@ describe("camera settings persistence and HTTP routes", () => {
     expect(initial).toEqual({
       revision: 1,
       camera_enabled: true,
-      affect_enabled: true,
       camera_capable: true,
-      affect_capable: true,
     });
     expect(await (await fetch(`${base}/camera`, { headers: adminHeaders })).json()).toEqual({
       available: true,
-      affectAvailable: true,
     });
 
-    // Turn affect off while keeping camera on -> closes affect sessions only.
-    const affectOff = await fetch(`${base}/settings/camera`, {
+    // Turn camera off -> closes active camera sessions and hides /v1/camera.
+    const cameraOff = await fetch(`${base}/settings/camera`, {
       method: "PUT",
       headers: adminHeaders,
-      body: JSON.stringify({ expectedRevision: 1, camera_enabled: true, affect_enabled: false }),
+      body: JSON.stringify({ expectedRevision: 1, camera_enabled: false }),
     });
-    expect(affectOff.status).toBe(200);
-    expect(await affectOff.json()).toEqual({
+    expect(cameraOff.status).toBe(200);
+    expect(await cameraOff.json()).toEqual({
       revision: 2,
-      camera_enabled: true,
-      affect_enabled: false,
+      camera_enabled: false,
       camera_capable: true,
-      affect_capable: true,
     });
-    expect(cameraClosed).toBe(0);
-    expect(affectClosed).toBe(1);
+    expect(cameraClosed).toBe(1);
     expect(await (await fetch(`${base}/camera`, { headers: adminHeaders })).json()).toEqual({
-      available: true,
+      available: false,
     });
 
     // Stale revision fails cleanly with 409 and current state.
     const conflict = await fetch(`${base}/settings/camera`, {
       method: "PUT",
       headers: adminHeaders,
-      body: JSON.stringify({ expectedRevision: 1, camera_enabled: false, affect_enabled: false }),
+      body: JSON.stringify({ expectedRevision: 1, camera_enabled: true }),
     });
     expect(conflict.status).toBe(409);
     expect(await conflict.json()).toMatchObject({
       error: { code: "revision_conflict" },
-      current: { revision: 2, camera_enabled: true, affect_enabled: false },
+      current: { revision: 2, camera_enabled: false },
     });
 
-    // Turn camera off -> closes both camera and affect sessions and hides /v1/camera.
-    const cameraOff = await fetch(`${base}/settings/camera`, {
-      method: "PUT",
-      headers: adminHeaders,
-      body: JSON.stringify({ expectedRevision: 2, camera_enabled: false, affect_enabled: false }),
-    });
-    expect(cameraOff.status).toBe(200);
-    expect(cameraClosed).toBe(1);
-    expect(affectClosed).toBe(2);
-    expect(await (await fetch(`${base}/camera`, { headers: adminHeaders })).json()).toEqual({
-      available: false,
-    });
-
-    // Re-enable both -> available again immediately with no daemon restart.
+    // Re-enable -> available again immediately with no daemon restart.
     const reenabled = await fetch(`${base}/settings/camera`, {
       method: "PUT",
       headers: adminHeaders,
-      body: JSON.stringify({ expectedRevision: 3, camera_enabled: true, affect_enabled: true }),
+      body: JSON.stringify({ expectedRevision: 2, camera_enabled: true }),
     });
     expect(reenabled.status).toBe(200);
     expect(await (await fetch(`${base}/camera`, { headers: adminHeaders })).json()).toEqual({
       available: true,
-      affectAvailable: true,
     });
   });
 });

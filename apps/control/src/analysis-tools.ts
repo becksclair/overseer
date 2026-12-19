@@ -8,7 +8,6 @@ import type {
 import type { LiveAnalysisVoiceTriggersSnapshot } from "@overseer/provider-openai";
 import { describeComputerObservation, type OperatorToolBinding } from "@overseer/operator-contract";
 import { z } from "zod";
-import type { AffectTraceRing } from "./analysis-affect-trace.ts";
 import type { SpatialPoseSummary, SpatialTraceRing } from "./analysis-spatial-trace.ts";
 import { protectText } from "./diagnostic-note.ts";
 import { environmentSecrets, errorDetail, sanitize } from "./diagnostic-sanitize.ts";
@@ -45,9 +44,6 @@ export type AnalysisSessionStateSnapshot = {
   };
   camera: {
     active: boolean;
-    affectEnabled: boolean;
-    ownerGateStatus?: string | null;
-    baselineReady?: boolean;
     spatial?: SpatialPoseSummary | null;
   };
   tasks: {
@@ -167,7 +163,6 @@ export type AnalysisToolDeps = {
   locale?: VoiceLocale;
   timeZone?: string;
   flightRecorder?: FlightRecorderReader;
-  affectTrace?: Pick<AffectTraceRing, "query">;
   spatialTrace?: Pick<SpatialTraceRing, "query">;
   liveVideoInspector?: LiveVideoInspector;
   subagents?: SubagentsInspector;
@@ -200,15 +195,9 @@ const inspectSubagentsArgs = z.strictObject({
   includeEvents: z.boolean().optional(),
   limit: z.number().int().min(1).max(100).optional(),
 });
-const affectHistoryArgs = z.strictObject({
-  sinceSeconds: z.number().min(0).max(3600).optional(),
-  limit: z.number().int().min(1).max(40).optional(),
-});
 const spatialHistoryArgs = z.strictObject({
   sinceSeconds: z.number().min(0).max(3600).optional(),
-  kind: z
-    .enum(["all", "pose", "blur_drop", "turn", "look_ray", "affect_pose_gate", "vps_state"])
-    .optional(),
+  kind: z.enum(["all", "pose", "blur_drop", "turn", "look_ray", "vps_state"]).optional(),
   limit: z.number().int().min(1).max(60).optional(),
 });
 const liveVideoArgs = z.strictObject({});
@@ -233,17 +222,10 @@ const inspectFlightRecorderTool = {
   inputSchema: flightRecorderArgs,
   validateRawArguments: true as const,
 };
-const inspectAffectHistoryTool = {
-  name: "inspect_affect_history",
-  description:
-    "Read bounded recent affect trace entries for this session. Returns newest entries in chronological order.",
-  inputSchema: affectHistoryArgs,
-  validateRawArguments: true as const,
-};
 const inspectSpatialHistoryTool = {
   name: "inspect_spatial_history",
   description:
-    "Read bounded recent RAM-only mobile spatial telemetry (heading, tilt, IMU blur drops, turns, look-ray cone candidates, VPS/GPS source lock, and affect pose-gate decisions) with zero image bytes or raw coordinates.",
+    "Read bounded recent RAM-only mobile spatial telemetry (heading, tilt, IMU blur drops, turns, look-ray cone candidates, and VPS/GPS source lock) with zero image bytes or raw coordinates.",
   inputSchema: spatialHistoryArgs,
   validateRawArguments: true as const,
 };
@@ -292,7 +274,6 @@ const replayTool = {
 
 const analysisToolNames = new Set([
   inspectFlightRecorderTool.name,
-  inspectAffectHistoryTool.name,
   inspectSpatialHistoryTool.name,
   inspectLiveVideoTool.name,
   inspectSubagentsTool.name,
@@ -975,7 +956,6 @@ export function createAnalysisToolBinding(deps: AnalysisToolDeps): OperatorToolB
   return {
     tools: [
       inspectFlightRecorderTool,
-      inspectAffectHistoryTool,
       inspectSpatialHistoryTool,
       inspectLiveVideoTool,
       inspectSubagentsTool,
@@ -1000,30 +980,6 @@ export function createAnalysisToolBinding(deps: AnalysisToolDeps): OperatorToolB
         return enrichQueryWithLocalTime(
           result,
           "events",
-          nowMs,
-          resolvedTimeZone(deps.timeZone),
-          deps.locale,
-        );
-      }
-
-      if (name === inspectAffectHistoryTool.name) {
-        const parsed = affectHistoryArgs.safeParse(rawArgs);
-        if (!parsed.success)
-          return denied("INVALID_ARGUMENTS", invalidArguments(name, parsed.error));
-        if (!deps.affectTrace)
-          return {
-            sessionId: deps.sessionId,
-            available: false,
-            totalRecorded: 0,
-            retained: 0,
-            evicted: 0,
-            entries: [],
-            reason: "Affect trace is not available for this session.",
-          };
-        const nowMs = deps.now?.() ?? Date.now();
-        return enrichQueryWithLocalTime(
-          deps.affectTrace.query(deps.sessionId, parsed.data),
-          "entries",
           nowMs,
           resolvedTimeZone(deps.timeZone),
           deps.locale,

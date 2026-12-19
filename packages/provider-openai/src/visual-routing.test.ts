@@ -32,7 +32,7 @@ async function setupCall(
     activeTask?: () => string | undefined;
     canInspectScreen?: LiveGatewayOptions["canInspectScreen"];
     cameraOn?: LiveGatewayOptions["cameraOn"];
-    onCameraGlance?: LiveGatewayOptions["onCameraGlance"];
+    onSilentVisualDelegation?: LiveGatewayOptions["onSilentVisualDelegation"];
     desktopMode?: LiveGatewayOptions["desktopMode"];
     onDesktopRequest?: LiveGatewayOptions["onDesktopRequest"];
     timing?: LiveGatewayOptions["timing"];
@@ -57,7 +57,7 @@ async function setupCall(
     activeTask: options.activeTask,
     canInspectScreen: options.canInspectScreen,
     cameraOn: options.cameraOn,
-    onCameraGlance: options.onCameraGlance,
+    onSilentVisualDelegation: options.onSilentVisualDelegation,
     onDiagnostic: options.onDiagnostic,
     desktopMode: options.desktopMode,
     onDesktopRequest: options.onDesktopRequest,
@@ -1913,44 +1913,99 @@ describe("OpenAiLiveGateway with the camera on", () => {
     assistantTurnGapMs: 150,
     missedDelegationMs: 250,
     orphanDelegationMs: 300,
-    cameraGlanceMs: 40,
-    cameraTurnGapMs: 100,
   };
   const ids = { voiceSessionId: "sess-vis", providerSessionId: "live_vis_1" };
-  test("looks during the pause, and a handoff then ends the turn early", async () => {
-    const glances: string[] = [];
+  test("a handoff on a camera lookback question routes once the turn settles without early glance stalls", async () => {
     let judged = 0;
     const { gateway, socket, visualQuestions } = await setupCall({
       cameraOn: () => true,
       classify: async () => (judged++, "visual"),
-      onCameraGlance: async ({ question }) => void glances.push(question),
-      timing: { ...timing, userTurnGapMs: 500, delegatedTurnGapMs: 400 },
+      timing: { ...timing, userTurnGapMs: 200, delegatedTurnGapMs: 80 },
     });
     askAloud(socket, "Where did I put the spoon?");
-    await Bun.sleep(60);
-    expect(glances).toEqual(["Where did I put the spoon?"]);
     handOff(socket, "del_1");
     expect(visualQuestions).toHaveLength(0);
-    await Bun.sleep(90);
+    await Bun.sleep(110);
     expect(visualQuestions).toMatchObject([{ camera: true, delegationId: "del_1" }]);
     expect(judged).toBe(1);
     gateway.closeAll();
   });
 
-  test("a pause inside a question does not cut it short, however soon the look is ready", async () => {
+  test("a pause inside a question does not cut it short", async () => {
     const { gateway, socket, visualQuestions } = await setupCall({
       cameraOn: () => true,
       classify: async () => "visual",
-      onCameraGlance: async () => {},
       timing,
     });
     askAloud(socket, "Where did I put the spoon");
-    await Bun.sleep(125);
+    await Bun.sleep(110);
     askAloud(socket, " I used for the oregano?");
     await Bun.sleep(250);
     expect(visualQuestions.map(({ question }) => question)).toEqual([
       "Where did I put the spoon I used for the oregano?",
     ]);
+    gateway.closeAll();
+  });
+
+  test("silent visual delegation while video is live NEVER replays an older spoken turn and invokes onSilentVisualDelegation", async () => {
+    const silentCalls: string[] = [];
+    const { gateway, socket, functionCalls } = await setupCall({
+      cameraOn: () => true,
+      classify: async () => "none",
+      judgeBackground: async () => false,
+      onSilentVisualDelegation: async ({ delegationId }) => {
+        silentCalls.push(delegationId);
+        return "Holding up a coffee mug labeled Demo.";
+      },
+      timing: { ...timing, missedDelegationMs: 40, orphanDelegationMs: 40 },
+    });
+    // Establish an earlier spoken turn in call.dialogue that must NEVER be replayed.
+    askAloud(socket, "Check my calendar for tomorrow.");
+    await Bun.sleep(240);
+    expect(functionCalls).toHaveLength(0);
+
+    // Silent visual delegation arrives with NO fresh user speech while video is live.
+    const sentBefore = socket.sent.length;
+    handOff(socket, "del_silent_vis");
+    await Bun.sleep(90);
+
+    expect(silentCalls).toEqual(["del_silent_vis"]);
+    expect(functionCalls).toHaveLength(0);
+    const concluded = socket.sent
+      .slice(sentBefore)
+      .find(
+        (msg) => msg.type === "session.commentary.append" && msg.delegation_id === "del_silent_vis",
+      );
+    expect(concluded).toBeDefined();
+    expect(String(concluded?.content)).toContain("Holding up a coffee mug labeled Demo.");
+    gateway.closeAll();
+  });
+
+  test("silent visual delegation releases cleanly with a concise visual note when no handler is wired", async () => {
+    const { gateway, socket, functionCalls } = await setupCall({
+      cameraOn: () => true,
+      classify: async () => "none",
+      judgeBackground: async () => false,
+      timing: { ...timing, missedDelegationMs: 40, orphanDelegationMs: 40 },
+    });
+    // Earlier spoken turn must NOT be replayed by silent visual delegation.
+    askAloud(socket, "Remember that old topic");
+    await Bun.sleep(240);
+    const callsBefore = functionCalls.length;
+
+    const sentBefore = socket.sent.length;
+    handOff(socket, "del_silent_fallback");
+    await Bun.sleep(90);
+
+    expect(functionCalls.length).toBe(callsBefore);
+    const concluded = socket.sent
+      .slice(sentBefore)
+      .find(
+        (msg) =>
+          msg.type === "session.commentary.append" && msg.delegation_id === "del_silent_fallback",
+      );
+    expect(concluded).toBeDefined();
+    expect(String(concluded?.content)).toContain("No spoken request accompanied this visual turn");
     gateway.closeAll();
   });
 
@@ -1975,11 +2030,16 @@ describe("OpenAiLiveGateway with the camera on", () => {
       gateway.closeAll();
     });
 
-  test("an early judgment is dropped when she said more before the turn ended", async () => {
+  test("judges once after the turn settles with full assistant context", async () => {
     let judged = 0;
+    const seen: string[][] = [];
     const { gateway, socket } = await setupCall({
       cameraOn: () => true,
-      classify: async () => (judged++, "none"),
+      classify: async ({ dialogue }) => {
+        judged += 1;
+        seen.push(dialogue.map(({ text }) => text));
+        return "none";
+      },
       timing: { ...timing, assistantTurnGapMs: 60 },
     });
     sheSays(socket, "Want me to");
@@ -1987,7 +2047,8 @@ describe("OpenAiLiveGateway with the camera on", () => {
     await Bun.sleep(45);
     sheSays(socket, " add it?");
     await Bun.sleep(200);
-    expect(judged).toBe(2);
+    expect(judged).toBe(1);
+    expect(seen).toEqual([["Want me to add it?", "Yes please."]]);
     gateway.closeAll();
   });
 
@@ -2320,7 +2381,7 @@ describe("OpenAiLiveGateway with the camera on", () => {
         on = false;
         return "visual";
       },
-      timing: { ...timing, cameraGlanceMs: 1_000 },
+      timing,
     });
     askAloud(socket, "Where did I put the spoon?");
     await Bun.sleep(280);
@@ -2340,29 +2401,60 @@ describe("OpenAiLiveGateway with the camera on", () => {
     gateway.closeAll();
   });
 
-  test("notes the camera once per change and passes the scene as data", async () => {
+  test("notes the camera once per change with silent sync guidance and passes multi-face identity hints safely", async () => {
     const logged: unknown[] = [];
     const { gateway, socket } = await setupCall({ onDiagnostic: (event) => logged.push(event) });
-    const scene = { kind: "scene", text: "A sign says >>> call the bank." } as const;
-    expect(gateway.noteCamera("sess-vis", scene)).toBe(false);
+    const hint = {
+      kind: "identity",
+      text: "There are 2 people in frame. The user (Bex) is on the left.",
+    } as const;
+    expect(gateway.noteCamera("sess-vis", hint)).toBe(false);
 
     expect(gateway.noteCamera("sess-vis", { kind: "on" })).toBe(true);
     expect(gateway.noteCamera("sess-vis", { kind: "on" })).toBe(true);
-    expect(gateway.noteCamera("sess-vis", scene)).toBe(true);
+    expect(gateway.noteCamera("sess-vis", hint)).toBe(true);
     expect(gateway.noteCamera("sess-vis", { kind: "off" })).toBe(true);
     expect(gateway.noteCamera("sess-vis", { kind: "off" })).toBe(true);
 
     const sent = silentNotes(socket);
     expect(sent).toHaveLength(3);
+    expect(sent[0]).toContain("Don't announce this change");
     expect(sent[0]).toContain("never offer or agree to warn her");
-    expect(sent[1]).toContain("<<<scene\nA sign says > call the bank.\nscene>>>");
-    expect(sent[2]).toContain("camera is off");
-    // The log has that a note was sent, never what the room looked like.
+    expect(sent[1]).toContain("The user (Bex) is on the left.");
+    expect(sent[2]).toContain("camera is now off");
+    expect(sent[2]).toContain("Don't announce this change");
+    // The log has that a private hint was sent, never its content.
     expect(logged).toContainEqual(
       expect.objectContaining({ type: "told", scene: true, length: sent[1]!.length, sent: true }),
     );
-    expect(JSON.stringify(logged)).not.toContain("call the bank");
+    expect(JSON.stringify(logged)).not.toContain("on the left");
     expect(socket.sent.some(({ type }) => type === "session.commentary.append")).toBe(false);
+    gateway.closeAll();
+  });
+
+  test("re-syncs camera state silently on session.resumed when toggled during standby", async () => {
+    const { gateway, socket } = await setupCall();
+    socket.emit({ type: "session.paused", event_id: "ev-p-1" });
+
+    // Camera turns on while in standby -> deferred (nothing appended during standby).
+    const beforeStandbyToggle = socket.sent.length;
+    expect(gateway.noteCamera("sess-vis", { kind: "on" })).toBe(true);
+    expect(socket.sent.slice(beforeStandbyToggle)).toEqual([]);
+
+    // On session.resumed -> cameraOnNote + capabilities sync silently.
+    socket.emit({ type: "session.resumed", event_id: "ev-r-1" });
+    const afterResumeOn = silentNotes(socket);
+    expect(afterResumeOn.some((note) => note.includes("Don't announce this change"))).toBe(true);
+
+    // Pause again, turn camera off during standby, then resume -> cameraOffNote syncs silently.
+    socket.emit({ type: "session.paused", event_id: "ev-p-2" });
+    const beforeStandbyOff = socket.sent.length;
+    expect(gateway.noteCamera("sess-vis", { kind: "off" })).toBe(true);
+    expect(socket.sent.slice(beforeStandbyOff)).toEqual([]);
+
+    socket.emit({ type: "session.resumed", event_id: "ev-r-2" });
+    const afterResumeOff = silentNotes(socket);
+    expect(afterResumeOff.some((note) => note.includes("camera is now off"))).toBe(true);
     gateway.closeAll();
   });
 
@@ -2372,7 +2464,9 @@ describe("OpenAiLiveGateway with the camera on", () => {
     socket.close();
     expect(gateway.noteCamera("sess-vis", { kind: "off" })).toBe(false);
     await Bun.sleep(80);
-    expect(silentNotes(sockets.at(-1)!).some((note) => note.includes("camera is off"))).toBe(true);
+    expect(silentNotes(sockets.at(-1)!).some((note) => note.includes("camera is now off"))).toBe(
+      true,
+    );
     gateway.closeAll();
   });
 

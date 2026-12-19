@@ -411,13 +411,6 @@ export const DEFAULT_TIMING = {
   /** A Stop begun this soon after a Mac request finished was said before she could hear the result. */
   lateStopMs: 5_000,
   assistantTurnGapMs: 1_500,
-  /** With the camera on, a pause this long starts judging and looking before the turn is over. */
-  cameraGlanceMs: 400,
-  /**
-   * With that look ready and a delegation raised, quiet since the last word that ends the turn.
-   * Transcription often pauses this long inside a question, so quiet alone is never enough.
-   */
-  cameraTurnGapMs: 1_000,
   /** How long to wait for a delegation before judging a turn ourselves. */
   missedDelegationMs: 2_500,
   /** How long a delegation waits for its words before the last user turn is used. */
@@ -478,10 +471,16 @@ export type LiveGatewayOptions = {
   /** Whether the user's camera is on, so a visual question is about what it shows. */
   cameraOn?: (voiceSessionId: string) => boolean;
   /**
-   * The caller paused after what sounds like a question for the camera, which `onVisualQuestion`
-   * will follow with if she is done. Starts the look early and settles when it is ready.
+   * Fired when `session.delegation.created` arrives with no fresh user speech while video is live
+   * (silent visual gesture/object shown to the camera). Return a concise note to conclude the
+   * delegation, or `undefined` to release it cleanly without replaying an older spoken turn.
    */
-  onCameraGlance?: (glance: { voiceSessionId: string; question: string }) => Promise<void>;
+  onSilentVisualDelegation?: (delegation: {
+    voiceSessionId: string;
+    providerSessionId: string;
+    delegationId: string;
+    providerCallId: string;
+  }) => void | string | undefined | Promise<string | undefined>;
   snapshotConnectionEpoch?: (voiceSessionId: string) => number | undefined;
   /** Every finished turn of either speaker, for the session record. */
   onTurn?: (turn: LiveTurn) => void;
@@ -495,8 +494,6 @@ export type LiveGatewayOptions = {
   getAnalysisExitTakeaway?: (voiceSessionId: string) => string | undefined;
   /** Fired right before an authorized Analysis Mode readout commentary is sent to OpenAI so clients can unmute cleanly. */
   onAnalysisReadoutReady?: (ready: LiveAnalysisReadoutReady) => void | Promise<void>;
-  /** Returns the camera-affect standing instruction to re-apply on Analysis Mode exit, when enabled. */
-  cameraAffectStandingInstruction?: (voiceSessionId: string) => string | undefined;
   /**
    * How the voice model hears that work is still running: spoken-update `commentary` (the
    * default, which tends to draw a busy sound or a filler line), silent `thinking`, or `off`.
@@ -665,10 +662,8 @@ type DialogueTurn = {
   backgroundChecked?: true;
   /** Recorded during Analysis Mode (stripped on "forget this" exit and excluded from Hindsight). */
   analysis?: true;
-  glance?: Glance;
 };
 type Dialogue = DialogueTurn[];
-const said = (dialogue: Dialogue) => dialogue.map(({ role, text }) => ({ role, text }));
 const asksSomething = (text = "") => /[?\uFF1F]/u.test(text);
 /** The last question in what she was just told, which a plain yes answers. */
 const lastQuestion = (text = "") =>
@@ -735,8 +730,6 @@ type OpenTurn = {
   desktopSpeech?: DesktopSpeech;
   /** What she was still saying when the caller began. These words may answer it. */
   answering?: OpenTurn;
-  glanceTimer?: Timer;
-  glance?: Glance;
   /** True when the provider VAD reported speech_stopped for this open user turn. */
   speechStopped?: true;
   /** True when any part of this open turn occurred during Analysis Mode. */
@@ -745,14 +738,6 @@ type OpenTurn = {
   analysisForgotten?: true;
   /** True once a silent Analysis Mode restraint note was sent for this open user turn. */
   analysisSilentThinkingSent?: true;
-};
-/** What was judged of a turn before it ended. It counts only if nothing was said since. */
-type Glance = {
-  text: string;
-  context: string;
-  intent: Promise<TurnIntent>;
-  /** The look it called for is done. */
-  ready?: boolean;
 };
 /** A finished user turn with the conversation that led up to it. */
 type Request = { turn: DialogueTurn; context: Dialogue };
@@ -763,7 +748,6 @@ type PreAnalysisSnapshot = {
   register: Register;
   asked?: string;
   results: string[];
-  affectStanding?: string;
   priorDialogueAgeMs?: number;
   callDevice?: { kind: "desktop" | "phone" | "watch" | "ipad"; name?: string };
 };
@@ -824,7 +808,6 @@ type ActiveCall = {
   pendingAnalysisInstructions?: Array<{
     content: string;
     scene?: boolean;
-    markAffectStanding?: boolean;
     analysis?: boolean;
   }>;
   closed: boolean;
@@ -859,8 +842,17 @@ type ActiveCall = {
   asked?: string;
   /** Finished user turns that no delegation has claimed yet, oldest first. `settle` ends their routing. */
   unclaimed?: Array<{ request: Request; timer: Timer; settle(): void; recover(): void }>;
+  /** Monotonic counter incremented on every fresh non-empty user speech transcript delta. */
+  lastUserSpeechSeq: number;
   /** A delegation whose words have not arrived yet. */
-  orphan?: { delegationId: string; timer: Timer; analysis?: boolean };
+  orphan?: {
+    delegationId: string;
+    timer: Timer;
+    analysis?: boolean;
+    phoneLocked?: boolean;
+    speechSeqAtCreation: number;
+    videoActive: boolean;
+  };
   /** Delegation ids the Live session issued; only these may be named in an append. */
   delegations: Map<string, "open" | "released">;
   /** User turns already acted on, so a late delegation does not act on them again. */
@@ -928,27 +920,16 @@ type ActiveCall = {
   idleNudgeTimer?: Timer;
   /** What the voice model was last told about the camera. `ending` still has to be said. */
   camera?: "on" | "ending";
+  /** Latest known live video active state (tracks camera toggles even during standby). */
+  videoActive?: boolean;
+  /** Deferred camera on/off sync to deliver silently on `session.resumed`. */
+  pendingCameraSync?: "on" | "off";
   /** Authoritative live Camera / Computer Use state grounding. */
   capabilitiesTracked?: boolean;
   lastCapabilitiesNote?: string;
   pendingCapabilities?: { force: boolean };
   lastContextRatio?: number;
-  /** Whether the opt-in camera affect standing instruction has been appended on this call. */
-  cameraAffectStandingSent?: boolean;
-  /** Standing camera affect instruction text retained for Exit hot-swap restoration. */
-  cameraAffectStandingText?: string;
-  /** Affect cues waiting for her to finish speaking (all sent with `scene: true` privacy). */
-  pendingAffectStanding?: string;
-  pendingAffectAttune?: string;
-  pendingAffectSoftInquire?: string;
-  pendingAffectDirectInquire?: string;
 };
-
-export type CameraAffectVoiceNote =
-  | { kind: "enabled"; instruction: string }
-  | { kind: "attune"; text: string }
-  | { kind: "soft_inquire"; text: string }
-  | { kind: "direct_inquire"; text: string };
 
 const idPattern = /^[A-Za-z0-9_-]{1,256}$/;
 // A spoken listening sound leaves the Mac task alone, in either supported language.
@@ -1394,10 +1375,6 @@ export class OpenAiLiveGateway {
       swapMode === "exit"
         ? (preSnapshot?.register ?? swapFrom?.register.current ?? "friendly")
         : (swapFrom?.register.current ?? "friendly");
-    const exitAffectStanding =
-      swapMode === "exit"
-        ? this.resolveExitAffectStanding(input.voiceSessionId, swapFrom, preSnapshot)
-        : undefined;
     const exitCapabilitiesNote =
       swapMode === "exit" && swapFrom ? this.capabilitiesNote(swapFrom) : undefined;
     // The snapshot lists dialogue newest first; a Live session wants it oldest first.
@@ -1424,7 +1401,7 @@ export class OpenAiLiveGateway {
       instructions = prompts.analysisMode.bareSessionInstructions(input.persona.assistantName);
       sessionInput = [developerMessage(prompts.analysisMode.bareSessionEnterGreeting)];
     } else if (swapMode === "exit") {
-      // Clean pre-Analysis normal session: restored persona + tasks + register + capabilities + affect, zero Analysis turns.
+      // Clean pre-Analysis normal session: restored persona + tasks + register + capabilities, zero Analysis turns.
       const exitSections = [input.persona.effectiveLiveInstructions];
       if (effectiveTasks?.length) {
         exitSections.push(
@@ -1433,7 +1410,6 @@ export class OpenAiLiveGateway {
       }
       exitSections.push(`${prompts.registerPrefix} ${prompts.registerLines[restoredRegister]}`);
       if (exitCapabilitiesNote) exitSections.push(exitCapabilitiesNote);
-      if (exitAffectStanding) exitSections.push(exitAffectStanding);
       const exitTakeawayNote = swapFrom?.exitSwapTakeaway
         ? prompts.analysisMode.exitTakeawayNote(swapFrom.exitSwapTakeaway)
         : "";
@@ -1616,6 +1592,7 @@ export class OpenAiLiveGateway {
         watchFacts: new Map(),
         watchPending: new Set(),
         lastTranscriptAt: Date.now(),
+        lastUserSpeechSeq: 0,
         idleNudges: swapFrom ? [...swapFrom.idleNudges] : [],
         analysisTriggerTrace: swapFrom ? [...swapFrom.analysisTriggerTrace] : [],
         muteController: new LiveServerMuteController({
@@ -1695,6 +1672,8 @@ export class OpenAiLiveGateway {
         call.exitSwapSnapshot = undefined;
         call.exitSwapTakeaway = undefined;
         call.camera = swapFrom.camera;
+        call.videoActive = swapFrom.videoActive;
+        call.pendingCameraSync = swapFrom.pendingCameraSync;
         call.capabilitiesTracked = swapFrom.capabilitiesTracked;
         call.asked = swapFrom.analysis
           ? swapFrom.asked
@@ -1704,11 +1683,6 @@ export class OpenAiLiveGateway {
         call.results = swapFrom.analysis
           ? [...swapFrom.results]
           : [...(preSnapshot?.results ?? swapFrom.results)];
-        call.cameraAffectStandingSent = !swapFrom.analysis && Boolean(exitAffectStanding);
-        call.cameraAffectStandingText = swapFrom.analysis
-          ? swapFrom.cameraAffectStandingText
-          : exitAffectStanding;
-        call.pendingAffectStanding = swapFrom.analysis ? swapFrom.pendingAffectStanding : undefined;
         call.background = [...swapFrom.background];
         call.watchFacts = new Map(swapFrom.watchFacts);
         call.watchPending = new Set(swapFrom.watchPending);
@@ -2239,7 +2213,6 @@ export class OpenAiLiveGateway {
     this.flushBackground(call);
     // The camera note may be gone too. The next frame says it again.
     if (call.camera === "on") call.camera = undefined;
-    call.cameraAffectStandingSent = undefined;
     this.opts.onContextCompacted?.({
       voiceSessionId: call.voiceSessionId,
       providerSessionId: call.providerSessionId,
@@ -2261,7 +2234,8 @@ export class OpenAiLiveGateway {
       standby,
     });
     if (standby) return;
-    if (call.capabilitiesTracked || this.cameraOn(call)) this.syncCapabilities(call, true);
+    this.flushPendingCameraSync(call);
+    if (call.capabilitiesTracked || this.isVideoActive(call)) this.syncCapabilities(call, true);
     if (call.desktopSpeech || call.desktopWork) this.noteDesktopActivity(call);
     this.flushPendingVisualAnswers(call);
   }
@@ -2294,6 +2268,36 @@ export class OpenAiLiveGateway {
 
   private cameraOn(call: ActiveCall): boolean {
     return this.opts.cameraOn?.(call.voiceSessionId) ?? false;
+  }
+
+  private isVideoActive(call: ActiveCall): boolean {
+    if (this.opts.cameraOn) return this.opts.cameraOn(call.voiceSessionId);
+    return call.videoActive === true || call.camera === "on";
+  }
+
+  private flushPendingCameraSync(call: ActiveCall): void {
+    if (call.closed || call.standby || call.analysis) return;
+    const pending = call.pendingCameraSync;
+    const desiredOn = pending !== undefined ? pending === "on" : this.isVideoActive(call);
+    if (desiredOn && call.camera !== "on") {
+      if (this.append(call, "thinking", undefined, openAiPrompts(call.locale).cameraOnNote)) {
+        call.camera = "on";
+        call.pendingCameraSync = undefined;
+      }
+      return;
+    }
+    if (!desiredOn && (call.camera === "on" || call.camera === "ending")) {
+      const told = this.append(
+        call,
+        "thinking",
+        undefined,
+        openAiPrompts(call.locale).cameraOffNote,
+      );
+      call.camera = told ? undefined : "ending";
+      if (told) call.pendingCameraSync = undefined;
+      return;
+    }
+    call.pendingCameraSync = undefined;
   }
 
   /** Words begun under Computer Use go to a camera that came on before they were acted on. */
@@ -2657,6 +2661,7 @@ export class OpenAiLiveGateway {
       call.androidScreenOffer = undefined;
     }
     turn.text += event.delta;
+    if (role === "user" && event.delta.trim()) call.lastUserSpeechSeq += 1;
     turn.heardAt = Date.now();
     turn.endMs = Number(event.end_ms) || turn.endMs;
     if (role === "user" && call.userSpeechStopped) turn.speechStopped = true;
@@ -2693,12 +2698,6 @@ export class OpenAiLiveGateway {
       role === "assistant" ? this.timing.assistantTurnGapMs : this.userQuietMs(call, turn);
     turn.endsAt = Date.now() + quietMs;
     turn.timer = setTimeout(() => this.finishTurn(call, role), quietMs);
-    if (role !== "user" || call.analysis || !this.cameraOn(call)) return;
-    clearTimeout(turn.glanceTimer);
-    turn.glanceTimer = setTimeout(
-      () => void this.glance(call, turn).catch((error: unknown) => this.opts.onError?.(error)),
-      this.timing.cameraGlanceMs,
-    );
   }
 
   /** The conversation before a turn. With the camera on, also what she was still saying. */
@@ -2717,48 +2716,13 @@ export class OpenAiLiveGateway {
     return before.slice(-6);
   }
 
-  /** Judge and look during the pause that would end the turn, so an answer need not wait for it. */
-  private async glance(call: ActiveCall, turn: OpenTurn): Promise<void> {
-    const text = turn.text.trim();
-    const current = () =>
-      !call.closed &&
-      !call.analysis &&
-      call.open.user === turn &&
-      turn.text.trim() === text &&
-      this.cameraOn(call);
-    if (
-      !text ||
-      !current() ||
-      turn.glance?.text === text ||
-      turn.androidScreen ||
-      turn.armedCapture ||
-      turn.desktopSpeech ||
-      this.opts.activeTask?.(call.voiceSessionId) !== undefined ||
-      this.waiting(call).waitingTask
-    )
-      return;
-    const context = said(this.contextOf(call, turn));
-    const intent = this.classify({
-      dialogue: [...context, { role: "user", text }],
-      allowVisual: true,
-      ...(call.sessionChannel !== "phone_call" ? { allowHangup: true } : {}),
-      cameraOn: true,
-    });
-    const glance: Glance = { text, context: JSON.stringify(context), intent };
-    turn.glance = glance;
-    if ((await intent) !== "visual" || !current()) return;
-    await this.opts.onCameraGlance?.({ voiceSessionId: call.voiceSessionId, question: text });
-    glance.ready = true;
-    if (current() && turn.delegationId) this.armTurn(call, "user", turn);
-  }
-
   /**
    * A handoff after the microphone closed means the voice model also heard the end of the request.
    * A pause can still look like an end and words can still be arriving, so both need their quiet.
    * When she spoke again and none of it has arrived, words are certainly missing.
    */
   private userQuietMs(call: ActiveCall, turn: OpenTurn): number {
-    const { desktopSpeech: speech, delegationId, heardAt = 0, glance } = turn;
+    const { desktopSpeech: speech, delegationId, heardAt = 0 } = turn;
     const {
       userTurnGapMs,
       analysisPhraseGapMs,
@@ -2793,8 +2757,6 @@ export class OpenAiLiveGateway {
       const fastMs = delegatedReady ? Math.min(analysisQuestionGapMs, 200) : analysisQuestionGapMs;
       return Math.min(userTurnGapMs, fastMs);
     }
-    if (delegationId && glance?.ready && glance.text === turn.text.trim())
-      return Math.max(0, heardAt + this.timing.cameraTurnGapMs - Date.now());
     if (speech?.mode !== "on") return delegationId ? delegatedTurnGapMs : userTurnGapMs;
     const { handedOff, endedAt, resumedAt = 0 } = speech;
     if (!handedOff || endedAt === undefined || heardAt < resumedAt) return userTurnGapMs;
@@ -2808,7 +2770,6 @@ export class OpenAiLiveGateway {
     call.open[role] = undefined;
     if (role === "user") call.userSpeechStopped = undefined;
     clearTimeout(turn.timer);
-    clearTimeout(turn.glanceTimer);
     const text = turn.text.trim();
     if (!text) return;
     const context = this.contextOf(call, turn);
@@ -2973,9 +2934,6 @@ export class OpenAiLiveGateway {
       ...(screenConnectionEpoch !== undefined ? { screenConnectionEpoch } : {}),
       ...(turn.androidScreen ? { androidScreen: turn.androidScreen } : {}),
       ...(camera && !desktopSpeech ? { camera } : {}),
-      ...(turn.glance?.text === text && turn.glance.context === JSON.stringify(said(context))
-        ? { glance: turn.glance }
-        : {}),
     };
     if (turn.visualAnswer !== "desktop" && !isAnalysisTurn && !turn.analysisForgotten) {
       call.dialogue.push(finished);
@@ -3147,26 +3105,6 @@ export class OpenAiLiveGateway {
       if (this.append(call, "instructions", undefined, call.register.pending))
         call.register.pending = undefined;
     }
-    if (role === "assistant" && route && !call.analysis && call.camera === "on" && !call.standby) {
-      if (call.pendingAffectStanding && !call.cameraAffectStandingSent) {
-        if (this.append(call, "instructions", undefined, call.pendingAffectStanding)) {
-          call.cameraAffectStandingSent = true;
-          call.pendingAffectStanding = undefined;
-        }
-      }
-      if (call.pendingAffectAttune) {
-        if (this.append(call, "instructions", undefined, call.pendingAffectAttune, true))
-          call.pendingAffectAttune = undefined;
-      }
-      if (call.pendingAffectSoftInquire) {
-        if (this.append(call, "thinking", undefined, call.pendingAffectSoftInquire, true))
-          call.pendingAffectSoftInquire = undefined;
-      }
-      if (call.pendingAffectDirectInquire) {
-        if (this.append(call, "commentary", undefined, call.pendingAffectDirectInquire, true))
-          call.pendingAffectDirectInquire = undefined;
-      }
-    }
     // So is background found while she was speaking.
     if (role === "assistant" && route && !call.analysis) {
       this.flushBackground(call);
@@ -3293,6 +3231,8 @@ export class OpenAiLiveGateway {
       phoneLocked:
         call.sessionChannel === "phone_call" &&
         this.opts.isPhoneAuthLocked?.(call.voiceSessionId) === true,
+      speechSeqAtCreation: call.lastUserSpeechSeq,
+      videoActive: this.isVideoActive(call),
       timer: setTimeout(() => {
         if (call.orphan !== orphan) return;
         call.orphan = undefined;
@@ -3311,6 +3251,46 @@ export class OpenAiLiveGateway {
             this.opts.isPhoneAuthLocked?.(call.voiceSessionId) === true)
         ) {
           return this.tell(call, delegationId, openAiPrompts(call.locale).notWork);
+        }
+        // Silent visual delegation guard: when video is live and no fresh user speech arrived,
+        // never replay an older spoken turn from `call.dialogue`.
+        if (
+          (orphan.videoActive || this.isVideoActive(call)) &&
+          call.lastUserSpeechSeq === orphan.speechSeqAtCreation
+        ) {
+          this.diagnose(call, "delegation.silent_visual", { delegationId });
+          if (this.opts.onSilentVisualDelegation) {
+            void Promise.resolve(
+              this.opts.onSilentVisualDelegation({
+                voiceSessionId: call.voiceSessionId,
+                providerSessionId: call.providerSessionId,
+                delegationId,
+                providerCallId: delegationId,
+              }),
+            )
+              .then((note) => {
+                if (call.closed) return;
+                const clean = trimmed(note);
+                this.tell(
+                  call,
+                  delegationId,
+                  clean || openAiPrompts(call.locale).silentVisualDelegationNote,
+                );
+              })
+              .catch((error: unknown) => {
+                this.opts.onError?.(error);
+                if (!call.closed) {
+                  this.tell(
+                    call,
+                    delegationId,
+                    openAiPrompts(call.locale).silentVisualDelegationNote,
+                  );
+                }
+              });
+          } else {
+            this.tell(call, delegationId, openAiPrompts(call.locale).silentVisualDelegationNote);
+          }
+          return;
         }
         const index = call.dialogue.findLastIndex((turn) => turn.role === "user");
         const turn = call.dialogue[index];
@@ -3508,16 +3488,6 @@ export class OpenAiLiveGateway {
     folded: string[],
   ) {
     const speech = turn.desktopSpeech;
-    if (turn.glance && input.cameraOn && !input.activeTask && !input.waitingTask) {
-      const intent = await turn.glance.intent;
-      this.diagnose(call, "turn.verdict", {
-        text: turn.text,
-        startMs: turn.startMs,
-        intent,
-        early: true,
-      });
-      return { intent, delegationId };
-    }
     if (!speech || (call.desktopSpeech !== speech && !speech.judgment))
       return {
         intent: this.judgedForCamera(call, turn, input, await this.judge(call, turn, input)),
@@ -5304,24 +5274,39 @@ export class OpenAiLiveGateway {
 
   /**
    * Tell the voice model about the camera, silently. `on` and `off` are each said once per change,
-   * so they are safe to repeat. Returns false when the note did not go out.
+   * so they are safe to repeat. If toggled while in standby, the note is deferred and synced on
+   * `session.resumed`. Returns false when the note did not go out.
    */
   noteCamera(
     voiceSessionId: string,
-    note: { kind: "on" } | { kind: "off" } | { kind: "scene"; text: string },
+    note: { kind: "on" } | { kind: "off" } | { kind: "identity"; text: string },
   ): boolean {
     const call = this.calls.get(voiceSessionId);
     if (!call || call.closed) return false;
     if (note.kind === "off") {
-      const sent = this.endCamera(call);
+      call.videoActive = false;
       call.capabilitiesTracked = true;
+      if (call.standby) {
+        call.pendingCameraSync = "off";
+        call.pendingCapabilities = { force: true };
+        return true;
+      }
+      call.pendingCameraSync = undefined;
+      const sent = this.endCamera(call);
       this.syncCapabilities(call);
       return sent;
     }
     if (note.kind === "on") {
+      call.videoActive = true;
+      call.capabilitiesTracked = true;
+      if (call.standby) {
+        call.pendingCameraSync = "on";
+        call.pendingCapabilities = { force: true };
+        return true;
+      }
+      call.pendingCameraSync = undefined;
       if (call.analysis) {
         call.camera = "on";
-        call.capabilitiesTracked = true;
         call.pendingCapabilities = { force: true };
         return true;
       }
@@ -5331,22 +5316,14 @@ export class OpenAiLiveGateway {
       )
         return false;
       call.camera = "on";
-      call.capabilitiesTracked = true;
       this.syncCapabilities(call);
       return true;
     }
     const text = trimmed(note.text);
-    // A scene note is only worth having while it is fresh, so a missed one is not kept.
+    // Multi-face owner-identity hint: silent, transient, never sent during standby or analysis.
     if (!text || call.camera !== "on" || call.standby || call.analysis || call.open.assistant)
       return false;
-    const prompts = openAiPrompts(call.locale);
-    return this.append(
-      call,
-      "thinking",
-      undefined,
-      `${prompts.cameraSceneHeader}${clip(text.replace(/>{3,}/gu, ">"), 600, "")}${prompts.cameraSceneFooter}`,
-      true,
-    );
+    return this.append(call, "thinking", undefined, clip(text, 600, ""), true);
   }
 
   /** Re-assert live Camera / Computer Use capabilities after a Computer Use toggle. */
@@ -5403,98 +5380,7 @@ export class OpenAiLiveGateway {
     return true;
   }
 
-  /**
-   * Deliver an opt-in camera affect cue to the voice model using the four-tier reaction ladder:
-   * - `enabled`: appends the standing affect instruction once per call via `session.instructions.append`
-   * - `attune`: updates `Tone guidance` silently via `session.instructions.append` (integrated with `register`)
-   * - `soft_inquire`: appends an observable tentative cue silently via `session.thinking.append`
-   * - `direct_inquire`: proactive warm check-in via `session.commentary.append` (or idle nudge while speaking),
-   *   strictly suppressed during standby or when the camera is off
-   */
-  noteCameraAffect(voiceSessionId: string, note: CameraAffectVoiceNote): boolean {
-    const call = this.calls.get(voiceSessionId);
-    if (!call || call.closed) return false;
-    if (note.kind === "enabled") {
-      if (call.cameraAffectStandingSent) return true;
-      const instruction = trimmed(note.instruction);
-      if (!instruction) return false;
-      call.cameraAffectStandingText = instruction;
-      if (call.analysis || call.open.assistant) {
-        call.pendingAffectStanding = instruction;
-        return true;
-      }
-      const sent = this.append(call, "instructions", undefined, instruction);
-      if (sent) {
-        call.cameraAffectStandingSent = true;
-        call.pendingAffectStanding = undefined;
-      }
-      return sent;
-    }
-    if (call.camera !== "on" || call.standby || call.analysis) return false;
-    const text = trimmed(note.text);
-    if (!text) return false;
-    if (note.kind === "attune") {
-      const line = `${openAiPrompts(call.locale).registerPrefix} ${clip(text, 400, "")}`;
-      if (call.open.assistant) {
-        call.pendingAffectAttune = line;
-        return true;
-      }
-      if (this.append(call, "instructions", undefined, line, true)) {
-        call.pendingAffectAttune = undefined;
-        return true;
-      }
-      call.pendingAffectAttune = line;
-      return false;
-    }
-    if (note.kind === "soft_inquire") {
-      const clipped = clip(text, 700, "");
-      if (call.open.assistant) {
-        call.pendingAffectSoftInquire = clipped;
-        return true;
-      }
-      if (this.append(call, "thinking", undefined, clipped, true)) {
-        call.pendingAffectSoftInquire = undefined;
-        return true;
-      }
-      return false;
-    }
-    // direct_inquire — verified acute distress only; if she is mid-sentence, wait for her turn to finish.
-    const clipped = clip(text, 700, "");
-    if (call.open.assistant) {
-      call.pendingAffectDirectInquire = clipped;
-      return true;
-    }
-    return this.append(call, "commentary", undefined, clipped, true);
-  }
-
-  /**
-   * Clears any queued affect cues and standing-instruction state on one call (or all active calls
-   * when `voiceSessionId` is omitted), used when camera affect awareness is toggled off live.
-   */
-  clearCameraAffect(voiceSessionId?: string): void {
-    const targets =
-      voiceSessionId !== undefined ? [this.calls.get(voiceSessionId)] : this.calls.values();
-    for (const call of targets) {
-      if (!call) continue;
-      call.pendingAffectStanding = undefined;
-      call.pendingAffectAttune = undefined;
-      call.pendingAffectSoftInquire = undefined;
-      call.pendingAffectDirectInquire = undefined;
-      call.cameraAffectStandingSent = undefined;
-      call.cameraAffectStandingText = undefined;
-      if (call.preAnalysisSnapshot) call.preAnalysisSnapshot.affectStanding = undefined;
-      if (call.exitSwapSnapshot) call.exitSwapSnapshot.affectStanding = undefined;
-      if (call.pendingAnalysisInstructions?.length) {
-        call.pendingAnalysisInstructions = call.pendingAnalysisInstructions.filter(
-          (entry) => !entry.markAffectStanding,
-        );
-        if (call.pendingAnalysisInstructions.length === 0)
-          call.pendingAnalysisInstructions = undefined;
-      }
-    }
-  }
-
-  /** Bounded recent finished turns for opt-in affect contradiction checks. */
+  /** Bounded recent finished turns for call context inspection. */
   recentDialogue(
     voiceSessionId: string,
     limit = 6,
@@ -5606,7 +5492,7 @@ export class OpenAiLiveGateway {
   private sendOrQueueAnalysisInstruction(
     call: ActiveCall,
     content: string,
-    opts: { scene?: boolean; markAffectStanding?: boolean; analysis?: boolean } = {},
+    opts: { scene?: boolean; analysis?: boolean } = {},
   ): boolean {
     if (
       !call.pendingAnalysisInstructions?.length &&
@@ -5619,10 +5505,6 @@ export class OpenAiLiveGateway {
         opts.analysis ?? call.analysis === true,
       )
     ) {
-      if (opts.markAffectStanding) {
-        call.cameraAffectStandingSent = true;
-        call.pendingAffectStanding = undefined;
-      }
       return true;
     }
     (call.pendingAnalysisInstructions ??= []).push({ content, ...opts });
@@ -5634,10 +5516,6 @@ export class OpenAiLiveGateway {
     if (!pending || pending.length === 0) return;
     while (pending.length > 0) {
       const next = pending[0]!;
-      if (next.markAffectStanding && call.camera !== "on") {
-        pending.shift();
-        continue;
-      }
       if (
         !this.append(
           call,
@@ -5649,33 +5527,9 @@ export class OpenAiLiveGateway {
         )
       )
         break;
-      if (next.markAffectStanding) {
-        call.cameraAffectStandingSent = true;
-        call.pendingAffectStanding = undefined;
-      }
       pending.shift();
     }
     if (pending.length === 0) call.pendingAnalysisInstructions = undefined;
-  }
-
-  private resolveExitAffectStanding(
-    voiceSessionId: string,
-    call?: ActiveCall,
-    preSnapshot?: PreAnalysisSnapshot,
-  ): string | undefined {
-    if (this.opts.cameraAffectStandingInstruction) {
-      return trimmed(this.opts.cameraAffectStandingInstruction(voiceSessionId)) || undefined;
-    }
-    const cameraOn = this.opts.cameraOn
-      ? this.opts.cameraOn(voiceSessionId)
-      : call?.camera === "on";
-    if (!cameraOn) return undefined;
-    return (
-      trimmed(call?.pendingAffectStanding) ||
-      trimmed(call?.cameraAffectStandingText) ||
-      trimmed(preSnapshot?.affectStanding) ||
-      undefined
-    );
   }
 
   private clearOrphan(call: ActiveCall, forceAnalysis = false): void {
@@ -5740,7 +5594,6 @@ export class OpenAiLiveGateway {
           register: call.register.current,
           asked: call.asked,
           results: [...call.results],
-          affectStanding: this.resolveExitAffectStanding(call.voiceSessionId, call),
           priorDialogueAgeMs: call.priorDialogueAgeMs,
           callDevice: call.callDevice,
         };
@@ -5751,9 +5604,6 @@ export class OpenAiLiveGateway {
       call.lastAddressOnly = undefined;
       call.pendingAnalysisInstructions = undefined;
       call.register.pending = undefined;
-      call.pendingAffectAttune = undefined;
-      call.pendingAffectSoftInquire = undefined;
-      call.pendingAffectDirectInquire = undefined;
       if (call.idleNudgeTimer) {
         clearTimeout(call.idleNudgeTimer);
         call.idleNudgeTimer = undefined;
@@ -5874,9 +5724,6 @@ export class OpenAiLiveGateway {
     call.preAnalysisRegister = undefined;
     call.preAnalysisAsked = undefined;
     call.preAnalysisResults = undefined;
-    call.pendingAffectAttune = undefined;
-    call.pendingAffectSoftInquire = undefined;
-    call.pendingAffectDirectInquire = undefined;
     call.ordinary?.privateContext();
     call.ordinary?.discard();
     const shouldSwap = Boolean(call.supportsAnalysisSwap);
@@ -5935,18 +5782,6 @@ export class OpenAiLiveGateway {
         `${prompts.registerPrefix} ${prompts.registerLines[register]}`,
         { analysis: false },
       );
-      const affectStanding = this.resolveExitAffectStanding(
-        call.voiceSessionId,
-        call,
-        call.exitSwapSnapshot,
-      );
-      if (affectStanding) {
-        call.cameraAffectStandingSent = false;
-        this.sendOrQueueAnalysisInstruction(call, affectStanding, {
-          markAffectStanding: true,
-          analysis: false,
-        });
-      }
     }
     // Never push an unsolicited spoken exit commentary ("I'm back!") on UI exit or silent voice exit.
     // Still conclude any open voice delegation silently when the outgoing session is live.
@@ -6097,19 +5932,6 @@ export class OpenAiLiveGateway {
   }
 
   private endCamera(call: ActiveCall): boolean {
-    call.cameraAffectStandingSent = false;
-    call.cameraAffectStandingText = undefined;
-    call.pendingAffectStanding = undefined;
-    call.pendingAffectAttune = undefined;
-    call.pendingAffectSoftInquire = undefined;
-    call.pendingAffectDirectInquire = undefined;
-    if (call.pendingAnalysisInstructions?.length) {
-      call.pendingAnalysisInstructions = call.pendingAnalysisInstructions.filter(
-        (entry) => !entry.markAffectStanding,
-      );
-      if (call.pendingAnalysisInstructions.length === 0)
-        call.pendingAnalysisInstructions = undefined;
-    }
     if (!call.camera) return true;
     if (call.analysis) {
       call.camera = undefined;
@@ -6613,9 +6435,7 @@ export class OpenAiLiveGateway {
     for (const timer of [
       call.reconnectTimer,
       call.open.user?.timer,
-      call.open.user?.glanceTimer,
       call.open.assistant?.timer,
-      call.open.assistant?.glanceTimer,
       ...(call.unclaimed ?? []).map((waiting) => waiting.timer),
       call.orphan?.timer,
       call.work?.timer,
@@ -6655,9 +6475,7 @@ export class OpenAiLiveGateway {
     for (const timer of [
       call.reconnectTimer,
       call.open.user?.timer,
-      call.open.user?.glanceTimer,
       call.open.assistant?.timer,
-      call.open.assistant?.glanceTimer,
       ...(call.unclaimed ?? []).map((waiting) => waiting.timer),
       call.orphan?.timer,
       call.work?.timer,

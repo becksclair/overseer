@@ -152,23 +152,9 @@ describe("SpatialTraceRing", () => {
         topCandidates: [],
         reason: "token=sk-abcdefghijklmnopqrstuvwx",
       },
-      affectGate: {
-        allowInference: false,
-        pauseReason: "   rear\ncamera   ",
-        shakeHold: true,
-        deltaWeight: 0.25,
-        suppressedReason: "motion  blur",
-      },
     });
     expect(entry.turnDescription).toBe("turned left Bearer [redacted]");
     expect(entry.lookRay?.reason).not.toContain("sk-abcdefghijklmnopqrstuvwx");
-    expect(entry.affectGate).toEqual({
-      allowInference: false,
-      pauseReason: "rear camera",
-      shakeHold: true,
-      deltaWeight: 0.25,
-      suppressedReason: "motion blur",
-    });
   });
 
   test("tracks counters and latest pose", () => {
@@ -195,20 +181,10 @@ describe("SpatialTraceRing", () => {
       }),
       timestampMs: 3_000,
     });
-    ring.record("s1", {
-      kind: "affect_pose_gate",
-      affectGate: {
-        allowInference: false,
-        pauseReason: "rear camera",
-        shakeHold: true,
-        deltaWeight: 0.1,
-      },
-      timestampMs: 3_500,
-    });
 
     const result = ring.query("s1");
-    expect(result.totalRecorded).toBe(6);
-    expect(result.retained).toBe(6);
+    expect(result.totalRecorded).toBe(5);
+    expect(result.retained).toBe(5);
     expect(result.evicted).toBe(0);
     expect(result.counters).toEqual({
       framesWithPose: 1,
@@ -217,8 +193,6 @@ describe("SpatialTraceRing", () => {
       vpsSamples: 1,
       gpsSamples: 1,
       lookRayQueries: 1,
-      rearAffectPauses: 1,
-      shakeHolds: 1,
     });
     expect(result.latestPose).toEqual({
       locationSource: "gps",

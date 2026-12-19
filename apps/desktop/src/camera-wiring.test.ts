@@ -6,7 +6,9 @@ const cameraFiles = [
   "camera-control.ts",
   "camera-frame.ts",
   "camera-host.ts",
+  "camera-identity-runtime.ts",
   "camera-ui.ts",
+  "face-detection.ts",
   "owner-enrollment.ts",
 ];
 
@@ -54,12 +56,11 @@ describe("camera main process", () => {
     const main = await read("main-runtime.ts");
     for (const channel of [
       "camera-available",
-      "camera-affect-available",
       "camera-access",
       "camera-begin",
       "camera-frame",
-      "camera-affect",
-      "camera-affect-models",
+      "camera-identity-hint",
+      "camera-identity-models",
       "camera-owner-profile-get",
       "camera-owner-profile-save",
       "camera-owner-profile-clear",
@@ -124,9 +125,9 @@ describe("camera packaging and page", () => {
     expect(theme.match(/--t3-live:/g)).toHaveLength(2);
   });
 
-  test("MediaPipe and ONNX affect WASM run strictly offline on isolated schemes and CSP", async () => {
+  test("MediaPipe and ONNX identity WASM run strictly offline on isolated schemes and CSP", async () => {
     const html = await Bun.file(new URL("../renderer.html", import.meta.url)).text();
-    const visual = await read("camera-affect-visual.ts");
+    const detector = await read("face-detection.ts");
     const ownerGate = await read("camera-affect-owner-gate.ts");
     const main = await read("main-runtime.ts");
     const csp = html.match(/content="(default-src[^"]*)"/)?.[1] ?? "";
@@ -134,8 +135,10 @@ describe("camera packaging and page", () => {
       "script-src 'self' 'wasm-unsafe-eval' overseer-mediapipe://wasm/ overseer-onnx://wasm/;",
     );
     expect(csp).toContain("connect-src 'self' overseer-mediapipe://wasm/ overseer-onnx://wasm/;");
-    expect(visual).not.toContain("cdn.jsdelivr.net");
-    expect(visual).toContain('overseer-mediapipe://wasm"');
+    expect(detector).not.toContain("cdn.jsdelivr.net");
+    expect(detector).toContain('overseer-mediapipe://wasm"');
+    expect(detector).toContain("outputFaceBlendshapes: false");
+    expect(detector).toContain("outputFacialTransformationMatrixes: false");
     expect(ownerGate).toContain('overseer-onnx://wasm/"');
     // Keep chat asset scheme narrower (no CORS/FetchAPI widening).
     expect(main).toContain(

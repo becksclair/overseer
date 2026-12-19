@@ -193,7 +193,7 @@ test("/v1/work-graph, /v1/sessions/:id/work-graph, device auth boundary, and ses
         analysisMode: true,
         standby: false,
         desktopAccess: { mode: "off", expired: false, held: false },
-        camera: { active: false, affectEnabled: false },
+        camera: { active: false },
         tasks: {},
         availableReplayTools: [],
       }),

@@ -2537,14 +2537,14 @@ export class Ledger {
     };
   }
 
-  /** Daemon-persisted live camera and camera affect toggles (both default to on). */
+  /** Daemon-persisted live camera toggle (defaults to on). */
   cameraSettings(): CameraSettingsRecord {
     return readCameraSettings(this.database);
   }
 
   setCameraSettings(
     expectedRevision: number,
-    next: { cameraEnabled: boolean; affectEnabled: boolean },
+    next: { cameraEnabled: boolean },
   ): CameraSettingsRecord {
     return this.transaction(() => {
       this.assertNoGlobalDeletionFreezeInside();
