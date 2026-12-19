@@ -1,5 +1,6 @@
 export type Backend = "wayland-proxy" | "native-electron" | "none";
 export type BootstrapStatus = "ready" | "not-intercepted" | "unavailable" | "unsupported";
+export type CompatibilityTier = "verified" | "abi-probed";
 
 export interface NativeRectangle {
   x: number;
@@ -15,6 +16,7 @@ export interface NativeBridge {
     reason?: string;
     activeConnections?: number;
   } | null;
+  [key: string]: unknown;
 }
 
 export interface RuntimeState {
@@ -22,6 +24,7 @@ export interface RuntimeState {
   backend: Backend;
   native: NativeBridge | null;
   status: BootstrapStatus;
+  compatibilityTier: CompatibilityTier | null;
   reason: string | null;
   loadedFrom: string | null;
   attemptedPaths: string[];
@@ -35,6 +38,7 @@ function initialRuntime(): RuntimeState {
     backend: "none",
     native: null,
     status: "not-intercepted",
+    compatibilityTier: null,
     reason: "early bootstrap has not executed",
     loadedFrom: null,
     attemptedPaths: [],

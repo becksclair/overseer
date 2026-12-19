@@ -16,6 +16,7 @@ import {
   isNewerSemver,
   parseLinuxUpdateFeed,
   parseSemverTuple,
+  refreshLinuxDesktopAfterUpdate,
   resolveWritableLinuxInstallRoot,
   stageLinuxUpdate,
   swapLinuxInstallDirectory,
@@ -625,5 +626,195 @@ describe("linux-release-updater", () => {
     );
     await Bun.sleep(20);
     expect(fetched).toBe(0);
+  });
+
+  test("refreshes user icon only when already present and runs desktop cache commands best-effort with 3s timeout", async () => {
+    const root = await makeTempDir("overseer-linux-desktop-refresh-");
+    const homeDir = join(root, "home");
+    const installRoot = join(root, "opt/overseer");
+    await mkdir(installRoot, { recursive: true });
+    await writeFile(join(installRoot, "overseer.png"), "new-icon-bytes");
+
+    const userIconPath = join(
+      homeDir,
+      ".local/share/icons/hicolor/512x512/apps/com.heliasar.overseer.png",
+    );
+    const calls: Array<{ command: string[]; timeoutMs: number }> = [];
+
+    // When the user has no local icon file, do not create one.
+    const withoutIcon = await refreshLinuxDesktopAfterUpdate({
+      installRoot,
+      homeDir,
+      runCommand: (command, timeoutMs) => {
+        calls.push({ command, timeoutMs });
+        return true;
+      },
+    });
+    expect(withoutIcon).toEqual({
+      iconUpdated: false,
+      desktopDbUpdated: true,
+      iconCacheUpdated: true,
+    });
+    expect(await Bun.file(userIconPath).exists()).toBe(false);
+    expect(calls).toContainEqual({
+      command: ["update-desktop-database", join(homeDir, ".local/share/applications")],
+      timeoutMs: 3000,
+    });
+    expect(calls).toContainEqual({
+      command: ["gtk-update-icon-cache", "-f", "-t", join(homeDir, ".local/share/icons/hicolor")],
+      timeoutMs: 3000,
+    });
+
+    // When the user icon already exists, update it in place and never throw on command failure.
+    await mkdir(join(homeDir, ".local/share/icons/hicolor/512x512/apps"), { recursive: true });
+    await writeFile(userIconPath, "old-icon-bytes");
+    const withIconAndFailure = await refreshLinuxDesktopAfterUpdate({
+      installRoot,
+      homeDir,
+      runCommand: () => {
+        throw new Error("spawn ENOENT");
+      },
+    });
+    expect(withIconAndFailure).toEqual({
+      iconUpdated: true,
+      desktopDbUpdated: false,
+      iconCacheUpdated: false,
+    });
+    expect(await readFile(userIconPath, "utf8")).toBe("new-icon-bytes");
+  });
+
+  test("runs post-swap desktop refresh before relaunch without blocking or failing relaunch", async () => {
+    const keypair = generateKeyPairSync("ed25519");
+    const privateKeyPem = keypair.privateKey.export({ format: "pem", type: "pkcs8" }) as string;
+    const { publicKeyBase64 } = deriveEd25519PublicKeyFromPrivatePem(privateKeyPem);
+
+    const root = await makeTempDir("overseer-linux-relaunch-refresh-");
+    const homeDir = join(root, "home");
+    const installRoot = join(root, "overseer");
+    await mkdir(join(installRoot, "resources/app"), { recursive: true });
+    await mkdir(join(installRoot, "Helpers"), { recursive: true });
+    await writeFile(join(installRoot, "overseer"), "v10.23.0", { mode: 0o755 });
+    await writeFile(join(installRoot, "overseer.png"), "old-png");
+    await writeFile(join(installRoot, "resources/app/package.json"), "{}");
+    await writeFile(join(installRoot, "Helpers/overseerd"), "old-daemon", { mode: 0o755 });
+
+    const userIconPath = join(
+      homeDir,
+      ".local/share/icons/hicolor/512x512/apps/com.heliasar.overseer.png",
+    );
+    await mkdir(join(homeDir, ".local/share/icons/hicolor/512x512/apps"), { recursive: true });
+    await writeFile(userIconPath, "old-png");
+
+    const src = await makeTempDir("overseer-linux-relaunch-src-");
+    const app = join(src, "Overseer");
+    await mkdir(join(app, "Helpers"), { recursive: true });
+    await mkdir(join(app, "Resources/overseerd"), { recursive: true });
+    await mkdir(join(app, "resources/app"), { recursive: true });
+    await writeFile(join(app, "overseer"), "v10.24.0", { mode: 0o755 });
+    await writeFile(join(app, "overseer.png"), "new-png");
+    await writeFile(join(app, "Helpers/overseerd"), "new-daemon", { mode: 0o755 });
+    await writeFile(join(app, "resources/app/package.json"), '{"version":"10.24.0"}');
+    const archivePath = join(src, `Overseer-10.24.0-linux-${process.arch}.tar.gz`);
+    expect(Bun.spawnSync(["tar", "-czf", archivePath, "-C", src, "Overseer"]).exitCode).toBe(0);
+    const bytes = await readFile(archivePath);
+    const sha256 = createHash("sha256").update(bytes).digest("hex");
+
+    const origin = "https://vesper.example.ts.net/overseer/updates";
+    const filename = `Overseer-10.24.0-linux-${process.arch}.tar.gz`;
+    const payload = formatLinuxReleaseSigningPayload({
+      version: "10.24.0",
+      arch: process.arch,
+      filename,
+      size: bytes.byteLength,
+      sha256,
+    });
+    const signed = signLinuxReleasePayload(payload, privateKeyPem);
+    const feedJson = JSON.stringify({
+      version: "10.24.0",
+      name: "Overseer 10.24.0",
+      url: `${origin}/releases/v10.24.0/${filename}`,
+      sha256,
+      size: bytes.byteLength,
+      signature: signed.signature,
+      signer: signed.signer,
+    });
+
+    const events: string[] = [];
+    const handlers = new Map<string, (event: { sender: unknown }) => void | Promise<void>>();
+    let resolveReady!: () => void;
+    const readyPromise = new Promise<void>((resolve) => {
+      resolveReady = resolve;
+    });
+    let resolveQuit!: () => void;
+    const quitPromise = new Promise<void>((resolve) => {
+      resolveQuit = resolve;
+    });
+
+    const webContents = {
+      isDestroyed: () => false,
+      send: (_channel: string, state: string) => {
+        if (state === "ready") resolveReady();
+      },
+      on: () => {},
+    };
+    const fakeWindow = { webContents } as unknown as BrowserWindow;
+    let willQuitListener: (() => void) | undefined;
+    const fakeElectron = {
+      app: {
+        isPackaged: true,
+        getVersion: () => "10.23.0",
+        relaunch: () => {
+          events.push("relaunch");
+        },
+        quit: () => {
+          events.push("quit");
+          willQuitListener?.();
+          resolveQuit();
+        },
+        once: (name: string, listener: () => void) => {
+          if (name === "will-quit") willQuitListener = listener;
+        },
+      },
+      ipcMain: {
+        on: (channel: string, listener: (event: { sender: unknown }) => void | Promise<void>) => {
+          handlers.set(channel, listener);
+        },
+      },
+    } as unknown as Parameters<typeof installLinuxReleaseUpdater>[3];
+
+    installLinuxReleaseUpdater(
+      fakeWindow,
+      () => {},
+      async () => {},
+      fakeElectron,
+      {
+        updatesOrigin: origin,
+        pinnedPublicKey: publicKeyBase64,
+        platform: "linux",
+        execPath: join(installRoot, "overseer"),
+        homeDir,
+        runDesktopRefreshCommand: (command) => {
+          events.push(`refresh:${command[0]}`);
+          throw new Error("desktop tools missing");
+        },
+        fetchImpl: (async (url: string) => {
+          if (url.endsWith(".json")) return new Response(feedJson, { status: 200 });
+          return new Response(bytes, { status: 200 });
+        }) as unknown as typeof fetch,
+      },
+    );
+
+    await readyPromise;
+    await handlers.get("release-update-install")?.({ sender: webContents });
+    await quitPromise;
+
+    expect(await readFile(join(installRoot, "overseer"), "utf8")).toBe("v10.24.0");
+    expect(await readFile(userIconPath, "utf8")).toBe("new-png");
+    expect(events).toContain("refresh:update-desktop-database");
+    expect(events).toContain("refresh:gtk-update-icon-cache");
+    expect(events.indexOf("refresh:update-desktop-database")).toBeLessThan(
+      events.indexOf("relaunch"),
+    );
+    expect(events.indexOf("relaunch")).toBeLessThan(events.indexOf("quit"));
   });
 });

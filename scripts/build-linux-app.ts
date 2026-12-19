@@ -26,13 +26,18 @@ import {
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fingerprintEd25519SpkiBase64 } from "../apps/desktop/src/linux-release-signature.ts";
-import { buildDesktopArtifacts } from "./build-desktop.ts";
+import {
+  buildDesktopArtifacts,
+  EWC_NATIVE_NAME,
+  EWC_PREBUILT_REPO,
+  EWC_PREBUILT_TAG,
+} from "./build-desktop.ts";
 import { buildBundledDaemon } from "./build-mac-app.ts";
+import { refreshLinuxDesktopIntegration, type RefreshCommandRunner } from "./linux-packaging.ts";
 import { readOptionalReleaseConfig, readReleaseConfig, releaseEnvPath } from "./release-config.ts";
 
 const projectRoot = resolve(import.meta.dir, "..");
 const APP_ID = "com.heliasar.overseer";
-const EWC_NATIVE_NAME = "electron-wayland-clickthrough.linux-x64-gnu.node";
 
 function run(command: string[], options: { quiet?: boolean } = {}): string {
   const result = Bun.spawnSync(command, {
@@ -119,7 +124,17 @@ export async function installLinuxApp(
   sourceAppDir: string,
   installRoot?: string,
   home = homedir(),
-): Promise<{ installDir: string; binLink: string; desktopEntry: string; iconPath: string }> {
+  options: {
+    skipDesktopRefresh?: boolean;
+    runRefreshCommand?: RefreshCommandRunner;
+  } = {},
+): Promise<{
+  installDir: string;
+  binLink: string;
+  desktopEntry: string;
+  iconPath: string;
+  desktopIntegration: { desktopDbUpdated: boolean; iconCacheUpdated: boolean };
+}> {
   const targetDir = resolve(installRoot ?? join(home, ".local/opt/overseer"));
   const parentDir = dirname(targetDir);
   await mkdir(parentDir, { recursive: true });
@@ -177,7 +192,15 @@ export async function installLinuxApp(
   const desktopEntry = join(appDir, `${APP_ID}.desktop`);
   await writeFile(desktopEntry, renderLinuxDesktopEntry(binLink), { mode: 0o644 });
 
-  return { installDir: targetDir, binLink, desktopEntry, iconPath };
+  const desktopIntegration = options.skipDesktopRefresh
+    ? { desktopDbUpdated: false, iconCacheUpdated: false }
+    : await refreshLinuxDesktopIntegration({
+        applicationsDir: appDir,
+        iconThemeDir: join(home, ".local/share/icons/hicolor"),
+        ...(options.runRefreshCommand ? { runCommand: options.runRefreshCommand } : {}),
+      });
+
+  return { installDir: targetDir, binLink, desktopEntry, iconPath, desktopIntegration };
 }
 
 async function awaitBoth<A, B>(first: Promise<A>, second: Promise<B>): Promise<[A, B]> {
@@ -257,7 +280,7 @@ export async function buildLinuxApp(
     const clickthroughAddon = join(payload, "dist", EWC_NATIVE_NAME);
     if (!existsSync(clickthroughAddon)) {
       throw new Error(
-        `Publishable Linux x64 builds require ${EWC_NATIVE_NAME} (set EWC_NATIVE_PATH or build ~/projects/electron-wayland-clickthrough)`,
+        `Publishable Linux x64 builds require ${EWC_NATIVE_NAME} (set EWC_NATIVE_PATH, authenticate gh for ${EWC_PREBUILT_REPO} ${EWC_PREBUILT_TAG}, or build ~/projects/electron-wayland-clickthrough)`,
       );
     }
   }

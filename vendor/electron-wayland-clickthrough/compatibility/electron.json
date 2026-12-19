@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "platform": "linux",
+  "arch": "x64",
+  "session": "wayland",
+  "electronVersions": ["42.1.0", "45.4.1"],
+  "verifiedElectronVersions": ["42.1.0", "45.4.1"],
+  "minimumElectronMajor": 35,
+  "minimumNapiVersion": 9,
+  "minimumGlibc": null
+}

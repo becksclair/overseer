@@ -55,23 +55,54 @@ test("installLinuxApp installs app dir atomically with launcher symlink, icon, a
     await writeFile(join(dir, "overseer.png"), "png-bytes");
   }
 
-  const first = await installLinuxApp(sourceV1, undefined, home);
+  const refreshCalls: Array<{ command: string[]; timeoutMs: number }> = [];
+  const first = await installLinuxApp(sourceV1, undefined, home, {
+    runRefreshCommand: (command, timeoutMs) => {
+      refreshCalls.push({ command, timeoutMs });
+      return true;
+    },
+  });
   expect(await readFile(join(first.installDir, "overseer"), "utf8")).toBe("v1");
   expect(await readlink(first.binLink)).toBe(join(first.installDir, "overseer"));
   expect(await readFile(first.desktopEntry, "utf8")).toBe(renderLinuxDesktopEntry(first.binLink));
   expect(await readFile(first.desktopEntry, "utf8")).toContain(
     "StartupWMClass=com.heliasar.overseer",
   );
+  expect(first.desktopIntegration).toEqual({ desktopDbUpdated: true, iconCacheUpdated: true });
+  expect(refreshCalls).toContainEqual({
+    command: ["update-desktop-database", join(home, ".local/share/applications")],
+    timeoutMs: 5000,
+  });
+  expect(refreshCalls).toContainEqual({
+    command: ["gtk-update-icon-cache", "-f", "-t", join(home, ".local/share/icons/hicolor")],
+    timeoutMs: 5000,
+  });
 
-  const second = await installLinuxApp(sourceV2, undefined, home);
+  // Refresh failures are best-effort and never fail installation.
+  const second = await installLinuxApp(sourceV2, undefined, home, {
+    runRefreshCommand: () => {
+      throw new Error("spawn ENOENT");
+    },
+  });
   expect(await readFile(join(second.installDir, "overseer"), "utf8")).toBe("v2");
+  expect(second.desktopIntegration).toEqual({ desktopDbUpdated: false, iconCacheUpdated: false });
 
-  // Installing over a dangling symlink target succeeds instead of tripping existsSync().
+  // Installing over a dangling symlink target succeeds instead of tripping existsSync(),
+  // and skipDesktopRefresh bypasses desktop cache commands.
   const danglingTarget = join(home, "custom-install/overseer");
   await mkdir(join(home, "custom-install"), { recursive: true });
   await symlink(join(home, "missing-target"), danglingTarget);
-  const third = await installLinuxApp(sourceV2, danglingTarget, home);
+  let skippedRunnerCalled = false;
+  const third = await installLinuxApp(sourceV2, danglingTarget, home, {
+    skipDesktopRefresh: true,
+    runRefreshCommand: () => {
+      skippedRunnerCalled = true;
+      return true;
+    },
+  });
   expect(await readFile(join(third.installDir, "overseer"), "utf8")).toBe("v2");
+  expect(skippedRunnerCalled).toBe(false);
+  expect(third.desktopIntegration).toEqual({ desktopDbUpdated: false, iconCacheUpdated: false });
 });
 
 test("renderLinuxDesktopEntry quotes special characters and rejects newlines", () => {

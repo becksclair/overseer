@@ -1,7 +1,8 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { constants, createWriteStream, existsSync, realpathSync } from "node:fs";
-import { access, lstat, mkdir, mkdtemp, readdir, rename, rm } from "node:fs/promises";
+import { access, copyFile, lstat, mkdir, mkdtemp, readdir, rename, rm } from "node:fs/promises";
+import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, normalize, relative, resolve } from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -27,6 +28,13 @@ const MAX_ARCHIVE_BYTES = 1024 * 1024 * 1024;
 const DOWNLOAD_STALL_TIMEOUT_MS = 60_000;
 const DOWNLOAD_MAX_DURATION_MS = 20 * 60 * 1000;
 const STAGING_PREFIX = ".overseer-update-";
+const APP_ID = "com.heliasar.overseer";
+const DESKTOP_REFRESH_TIMEOUT_MS = 3_000;
+
+export type LinuxDesktopRefreshRunner = (
+  command: string[],
+  timeoutMs: number,
+) => boolean | Promise<boolean>;
 
 export type LinuxUpdateFeed = {
   version: string;
@@ -474,6 +482,83 @@ export async function swapLinuxInstallDirectory(
   await rm(backupRoot, { recursive: true, force: true }).catch(() => undefined);
 }
 
+function defaultDesktopRefreshRunner(command: string[], timeoutMs: number): Promise<boolean> {
+  const [program, ...args] = command;
+  if (!program) return Promise.resolve(false);
+  return new Promise((resolvePromise) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolvePromise(ok);
+    };
+    let child;
+    try {
+      child = spawn(program, args, { stdio: "ignore" });
+    } catch {
+      finish(false);
+      return;
+    }
+    timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      finish(false);
+    }, timeoutMs);
+    timer.unref?.();
+    child.once("error", () => finish(false));
+    child.once("close", (code, signal) => finish(signal === null && code === 0));
+  });
+}
+
+export async function refreshLinuxDesktopAfterUpdate(options: {
+  installRoot: string;
+  homeDir?: string;
+  timeoutMs?: number;
+  runCommand?: LinuxDesktopRefreshRunner;
+}): Promise<{ iconUpdated: boolean; desktopDbUpdated: boolean; iconCacheUpdated: boolean }> {
+  let homeDir: string;
+  try {
+    homeDir = options.homeDir ?? homedir();
+  } catch {
+    return { iconUpdated: false, desktopDbUpdated: false, iconCacheUpdated: false };
+  }
+  const timeoutMs = options.timeoutMs ?? DESKTOP_REFRESH_TIMEOUT_MS;
+  const runCommand = options.runCommand ?? defaultDesktopRefreshRunner;
+
+  let iconUpdated = false;
+  const sourceIcon = join(options.installRoot, "overseer.png");
+  const userIconPath = join(homeDir, ".local/share/icons/hicolor/512x512/apps", `${APP_ID}.png`);
+  try {
+    const [existingUserIcon, updatedAppIcon] = await Promise.all([
+      lstat(userIconPath).catch(() => undefined),
+      lstat(sourceIcon).catch(() => undefined),
+    ]);
+    if (existingUserIcon?.isFile() && updatedAppIcon?.isFile()) {
+      await copyFile(sourceIcon, userIconPath);
+      iconUpdated = true;
+    }
+  } catch {
+    iconUpdated = false;
+  }
+
+  const run = async (command: string[]): Promise<boolean> => {
+    try {
+      return (await runCommand(command, timeoutMs)) === true;
+    } catch {
+      return false;
+    }
+  };
+
+  const applicationsDir = join(homeDir, ".local/share/applications");
+  const iconThemeDir = join(homeDir, ".local/share/icons/hicolor");
+  const [desktopDbUpdated, iconCacheUpdated] = await Promise.all([
+    run(["update-desktop-database", applicationsDir]),
+    run(["gtk-update-icon-cache", "-f", "-t", iconThemeDir]),
+  ]);
+  return { iconUpdated, desktopDbUpdated, iconCacheUpdated };
+}
+
 async function sweepStaleLinuxUpdateStages(installRoot: string): Promise<void> {
   const parentDir = dirname(installRoot);
   const backupPrefix = `${basename(resolve(installRoot))}.prev-`;
@@ -498,6 +583,9 @@ export function installLinuxReleaseUpdater(
     pinnedPublicKey?: string;
     fetchImpl?: typeof fetch;
     platform?: NodeJS.Platform;
+    execPath?: string;
+    homeDir?: string;
+    runDesktopRefreshCommand?: LinuxDesktopRefreshRunner;
   },
 ): void {
   const { app, ipcMain } = electron;
@@ -562,7 +650,9 @@ export function installLinuxReleaseUpdater(
     }
     checkInFlight = true;
     try {
-      const installRoot = await resolveWritableLinuxInstallRoot(process.execPath);
+      const installRoot = await resolveWritableLinuxInstallRoot(
+        overrides?.execPath ?? process.execPath,
+      );
       if (!installRoot) return;
       publish("checking");
       await sweepStaleLinuxUpdateStages(installRoot);
@@ -620,6 +710,11 @@ export function installLinuxReleaseUpdater(
       await stopDaemon();
       await swapLinuxInstallDirectory(pending.installRoot, pending.stagedAppDir);
       await rm(pending.stageRoot, { recursive: true, force: true }).catch(() => undefined);
+      await refreshLinuxDesktopAfterUpdate({
+        installRoot: pending.installRoot,
+        homeDir: overrides?.homeDir,
+        runCommand: overrides?.runDesktopRefreshCommand,
+      }).catch(() => undefined);
       app.relaunch({ execPath: installingExecPath, args: [] });
       app.quit();
     } catch (error) {

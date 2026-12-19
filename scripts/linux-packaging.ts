@@ -310,12 +310,14 @@ export async function buildLinuxDebPackage({
   arch = "x64",
   outputPath,
   maintainer = DEFAULT_MAINTAINER,
+  allowDpkgDeb = true,
 }: {
   appDir: string;
   version: string;
   arch?: LinuxArch;
   outputPath: string;
   maintainer?: string;
+  allowDpkgDeb?: boolean;
 }): Promise<{ outputPath: string; architecture: DebianArchitecture; version: string }> {
   const checkedVersion = validateVersion(version);
   const architecture = debianArchitecture(arch);
@@ -379,7 +381,7 @@ export async function buildLinuxDebPackage({
     }
 
     await rm(resolvedOutput, { force: true });
-    if (hasDpkgDeb()) {
+    if (allowDpkgDeb && hasDpkgDeb()) {
       runCommandOrThrow("dpkg-deb", [
         "--build",
         "--root-owner-group",
