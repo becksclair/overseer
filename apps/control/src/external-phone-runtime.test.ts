@@ -1354,6 +1354,14 @@ describe("external phone runtime integration", () => {
       const fixture = await createRuntimeFixture({
         openAiRealtime: gateway,
         phoneCallLearning: store,
+        courierReceiptMail: {
+          bind: () => ({
+            tools: [],
+            async invoke() {
+              throw new Error("Unexpected mailbox lookup");
+            },
+          }),
+        },
         phoneCallControl: {
           async sendDtmf() {
             throw new Error(injected);
@@ -1362,6 +1370,16 @@ describe("external phone runtime integration", () => {
         },
       });
       const { runtime } = fixture;
+      const privateDecision = "PRIVATE_INBOX_BLUE_ORCHID";
+      const card = fixture.ledger.phoneErrands.createDecisionCard({
+        sessionId: "lesson-a",
+        title: privateDecision,
+        question: "Approve?",
+        lockScreenPrompt: "Decision needed",
+        urgency: "high",
+        options: [{ id: "yes", kind: "yes", label: "Yes" }],
+        allowFreeText: false,
+      });
       const place = async (
         sessionId: string,
         direction: "inbound" | "outbound",
@@ -1383,6 +1401,9 @@ describe("external phone runtime integration", () => {
           ];
           for (const prompt of prompts) {
             expect(prompt.includes(lesson)).toBe(approved);
+            expect(prompt.includes("verify_expected_delivery")).toBe(direction === "inbound");
+            expect(prompt).not.toContain(privateDecision);
+            expect(prompt).not.toContain(card.singleUseNonce);
             expect(prompt).not.toContain(injected);
           }
           if (sessionId === "lesson-a") {
@@ -1451,7 +1472,13 @@ describe("external phone runtime integration", () => {
         expect(candidates).toHaveLength(1);
         expect(candidates[0]!.status).toBe("pending_owner_validation");
         const stored = JSON.stringify([store.listEpisodes(), candidates]);
-        for (const privateText of [injected, "974913", "+34600111222"])
+        for (const privateText of [
+          injected,
+          "974913",
+          "+34600111222",
+          privateDecision,
+          card.singleUseNonce,
+        ])
           expect(stored).not.toContain(privateText);
         const candidateId = candidates[0]!.candidateId;
         expect(() =>
@@ -1462,10 +1489,22 @@ describe("external phone runtime integration", () => {
         expect(
           review("approve", candidateId, "--direction", "inbound", "--lesson", lesson),
         ).toEqual({ candidateId, status: "approved" });
+        expect(
+          fixture.ledger.phoneErrands.answerDecisionCard({
+            cardId: card.cardId,
+            revision: card.revision,
+            singleUseNonce: card.singleUseNonce,
+            clientRequestId: "approve-private",
+            selectedOptionId: "yes",
+          }).status,
+        ).toBe("accepted");
         await place("lesson-b", "inbound", true);
         await place("lesson-other-direction", "outbound", false);
         expect(review("revoke", candidateId)).toEqual({ candidateId, status: "rejected" });
         await place("lesson-revoked", "inbound", false);
+        const learned = JSON.stringify([store.listEpisodes(), store.listCandidates()]);
+        expect(learned).not.toContain(privateDecision);
+        expect(learned).not.toContain(card.singleUseNonce);
       } finally {
         await fixture.close();
         store.close();
