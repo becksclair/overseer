@@ -58,10 +58,13 @@ interface Window {
       options?: {
         supportsAnalysisSwap?: boolean;
         forkPointerId?: string;
+        desktopAttemptId?: string;
         analysisSwap?: "enter" | "exit";
         swapGeneration?: number;
       },
-    ): Promise<{ available: true; answerSdp: string } | { available: false; reason: string }>;
+    ): Promise<
+      { available: true; answerSdp: string } | { available: false; reason: string; status?: number }
+    >;
     warmConnection(request: {
       sessionId: string;
       sdp: string;
@@ -81,6 +84,7 @@ interface Window {
     revokeConnection(ticketId: string): Promise<SettingsResponse>;
     activateConnection(request: {
       ticketId: string;
+      desktopAttemptId?: string;
       providerSessionId: string;
       supportsAnalysisSwap?: boolean;
     }): Promise<
@@ -106,6 +110,7 @@ interface Window {
       sample: import("@overseer/protocol").CallConnectLatencySample,
     ): Promise<SettingsResponse>;
     endCall(identity: {
+      desktopAttemptId?: string;
       sessionId: string;
       connectionEpoch: number;
       providerSessionId?: string;

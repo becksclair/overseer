@@ -62,6 +62,7 @@ if (regionOverlay) {
       options?: {
         supportsAnalysisSwap?: boolean;
         forkPointerId?: string;
+        desktopAttemptId?: string;
         analysisSwap?: "enter" | "exit";
         swapGeneration?: number;
       },
@@ -76,6 +77,7 @@ if (regionOverlay) {
       ipcRenderer.invoke("openai-revoke-connection", ticketId),
     activateConnection: (request: {
       ticketId: string;
+      desktopAttemptId?: string;
       providerSessionId: string;
       supportsAnalysisSwap?: boolean;
     }) => ipcRenderer.invoke("openai-activate-connection", request),

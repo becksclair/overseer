@@ -1559,6 +1559,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   };
   const androidCallIntents = new Map<string, AndroidCallIntent>();
   type OpenAiCreation = {
+    desktopAttemptId?: string;
     providerSessionId?: string;
     owner: { connectionEpoch: number; voiceCallId?: string };
     ended: boolean;
@@ -1568,6 +1569,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     retryHangup?: () => Promise<void>;
   };
   const creatingOpenAiCalls = new Map<string, OpenAiCreation>();
+  // A final DELETE can overtake a POST whose body is still arriving. A resume
+  // advances the ledger epoch, at which point those POSTs fail the epoch check.
+  const cancelledDesktopAttempts = new Map<string, Set<string>>();
+  function assertDesktopAttempt(sessionId: string, id?: string) {
+    if (id && cancelledDesktopAttempts.get(sessionId)?.has(id))
+      throw new Error("Desktop voice attempt already ended");
+  }
   const analysisCoordinator = options.analysisMode
     ? new AnalysisModeCoordinator(options.analysisMode.brain, options.analysisMode.onPinsChanged)
     : undefined;
@@ -1654,6 +1662,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     }
   };
   type OpenAiConnection = {
+    desktopAttemptId?: string;
     forkParent?: string;
     closedAtMs?: number;
     callDevice?: CallDevice;
@@ -3230,6 +3239,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     for (const sessionId of sessionIds) {
       sessionOperators.delete(sessionId);
       openAiConnections.delete(sessionId);
+      cancelledDesktopAttempts.delete(sessionId);
       options.camera?.closeSession(sessionId);
       androidCallIntents.delete(sessionId);
       options.openAiRealtime?.closeCall(sessionId);
@@ -6334,6 +6344,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         options.instantConnect && options.openAiRealtime?.attachInstantConnectCall
           ? async ({
               sessionId,
+              desktopAttemptId,
               connectionEpoch,
               ticketId,
               providerSessionId,
@@ -6363,6 +6374,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 return intent;
               };
               const owner = assertOwner();
+              assertDesktopAttempt(sessionId, desktopAttemptId);
               if (warmSlotOccupied(sessionId)) {
                 throw Object.assign(
                   new Error("Voice call is already active or starting for this session"),
@@ -6507,6 +6519,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               const drained = Promise.withResolvers<void>();
               const creation: OpenAiCreation = {
                 owner,
+                desktopAttemptId,
                 providerSessionId,
                 ended: false,
                 abort: new AbortController(),
@@ -6772,6 +6785,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   capture,
                   callDevice,
                   connectionEpoch: owner.connectionEpoch,
+                  desktopAttemptId,
                   providerSessionId: attached.providerSessionId,
                   providerSessionIds: new Set([attached.providerSessionId]),
                   sessionChannel: "standard",
@@ -6868,6 +6882,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       createOpenAiCall: options.openAiRealtime
         ? async ({
             sessionId,
+            desktopAttemptId,
             forkPointerId,
             connectionEpoch,
             sdp,
@@ -6911,6 +6926,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               await previous.retryHangup();
             }
             const owner = assertOwner();
+            assertDesktopAttempt(sessionId, desktopAttemptId);
             const intent = androidCallIntents.get(sessionId);
             const existingConnection = analysisSwap ? openAiConnections.get(sessionId) : undefined;
             if (analysisSwap) {
@@ -6968,6 +6984,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             const drained = Promise.withResolvers<void>();
             const creation: OpenAiCreation = {
               owner,
+              desktopAttemptId: existingConnection?.desktopAttemptId ?? desktopAttemptId,
               ended: false,
               ...(analysisSwap ? { analysisSwap } : {}),
               abort: new AbortController(),
@@ -7394,6 +7411,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                       capture,
                       callDevice,
                       connectionEpoch: owner.connectionEpoch,
+                      desktopAttemptId,
                       providerSessionId: call.providerSessionId,
                       providerSessionIds: mergedProviderSessionIds,
                       sessionChannel: resolvedSessionChannel,
@@ -7611,9 +7629,35 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           }
         : undefined,
       endOpenAiCall: options.openAiRealtime
-        ? async ({ sessionId, connectionEpoch, reason, voiceCallId, providerSessionId }) => {
+        ? async ({
+            sessionId,
+            connectionEpoch,
+            reason,
+            voiceCallId,
+            providerSessionId,
+            desktopAttemptId,
+          }) => {
             const creation = creatingOpenAiCalls.get(sessionId);
             const connection = openAiConnections.get(sessionId);
+            const leg = creation ?? connection;
+            if (
+              desktopAttemptId &&
+              !reason &&
+              !creation &&
+              (!connection ||
+                (connection.state === "closed" &&
+                  connection.connectionEpoch === connectionEpoch &&
+                  (!connection.pendingMediaReplacement ||
+                    !providerSessionId ||
+                    providerSessionId === connection.providerSessionId)))
+            ) {
+              ledger.assertCurrentConnection(sessionId, "openai", connectionEpoch);
+              const cancelled = cancelledDesktopAttempts.get(sessionId) ?? new Set<string>();
+              cancelled.add(desktopAttemptId);
+              cancelledDesktopAttempts.set(sessionId, cancelled);
+            }
+            if (desktopAttemptId && leg && leg.desktopAttemptId !== desktopAttemptId)
+              throw new Error("OpenAI cleanup does not match the desktop attempt");
             if (
               providerSessionId &&
               (creation || connection) &&
@@ -7631,10 +7675,23 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             const ownsIntent = intent !== undefined && voiceCallId === intent.voiceCallId;
             if (!ownsTarget && !ownsIntent)
               throw new Error("OpenAI hangup does not match the Android voice call");
-            // Only an authenticated device's exact final hangup can cross a control resume.
+            // A late final DELETE can cross a resume only for the original attempt
+            // and client. Never promote a bare provider ID or a recovery request.
             const ownerEpoch = ownsIntent ? intent.connectionEpoch : target?.connectionEpoch;
+            const resumedDesktop =
+              desktopAttemptId &&
+              !creation &&
+              connection?.owner === "desktop" &&
+              connection.toolContext?.connectionEpoch === connectionEpoch &&
+              service.ownsOpenAiCall({
+                ...connection.toolContext,
+                connectionEpoch: connection.connectionEpoch,
+              });
             const epoch =
-              voiceCallId && !reason && ownerEpoch && connectionEpoch < ownerEpoch
+              (voiceCallId || resumedDesktop) &&
+              !reason &&
+              ownerEpoch &&
+              connectionEpoch < ownerEpoch
                 ? ownerEpoch
                 : connectionEpoch;
             ledger.assertCurrentConnection(sessionId, "openai", epoch);
@@ -7791,6 +7848,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           }
         }
         if (session.provider === "openai") {
+          cancelledDesktopAttempts.delete(session.sessionId);
           const intent = androidCallIntents.get(session.sessionId);
           const connection = openAiConnections.get(session.sessionId);
           if (!session.voiceCallId) androidCallIntents.delete(session.sessionId);

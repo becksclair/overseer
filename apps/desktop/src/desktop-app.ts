@@ -2219,7 +2219,7 @@ let activeCallLatency: ActiveDesktopCallLatency | undefined;
 let callLifetime = new AbortController();
 // Only a committed call owns session-wide hangup (including analysis swaps).
 // Between recovery and replacement we own just the retired warm provider ID.
-let openAiHangup: { providerSessionId?: string } | undefined;
+let openAiHangup: { desktopAttemptId: string; providerSessionId?: string } | undefined;
 
 function clearDesktopCallLatencyTimers(tracker: ActiveDesktopCallLatency | undefined) {
   if (!tracker) return;
@@ -4384,6 +4384,7 @@ async function startMedia(
 ) {
   if (!identity) throw new Error("Control session is not ready");
   const currentSessionId = identity.sessionId;
+  const desktopAttemptId = crypto.randomUUID();
   analysisSwapQueue.reset();
   activeSwapGeneration = 0;
   swappingOutgoingEvents = undefined;
@@ -4409,6 +4410,7 @@ async function startMedia(
   if (warmCheck.ready) {
     const warm = warmCheck.warm;
     const activationIdentity = {
+      desktopAttemptId,
       sessionId: identity.sessionId,
       connectionEpoch: identity.connectionEpoch,
     };
@@ -4426,7 +4428,8 @@ async function startMedia(
         !signal.aborted &&
         identity?.sessionId === currentSessionId &&
         identity.connectionEpoch === activationIdentity.connectionEpoch,
-      activateConnection: (request) => window.overseer.activateConnection(request),
+      activateConnection: (request) =>
+        window.overseer.activateConnection({ ...request, desktopAttemptId }),
       endCall: async (providerSessionId) => {
         const result = await window.overseer.endCall({ ...activationIdentity, providerSessionId });
         return (
@@ -4447,7 +4450,7 @@ async function startMedia(
     if (activation.outcome === "cancelled")
       throw new Error("Voice session changed during activation");
     if (activation.outcome === "activated") {
-      openAiHangup = {};
+      openAiHangup = { desktopAttemptId };
       (await capture).open(currentSessionId);
       const warmTracker: ActiveDesktopCallLatency = {
         voiceSessionId: currentSessionId,
@@ -4489,7 +4492,7 @@ async function startMedia(
       return;
     }
     if (activation.replacingProviderSessionId)
-      openAiHangup = { providerSessionId: activation.replacingProviderSessionId };
+      openAiHangup = { desktopAttemptId, providerSessionId: activation.replacingProviderSessionId };
     // Fallback path: ensure no stale peer/audio references exist before transparent direct call.
     clearDesktopCallLatencyTimers(activeCallLatency);
     activeCallLatency = undefined;
@@ -4541,12 +4544,20 @@ async function startMedia(
   await currentPeer.setLocalDescription(await currentPeer.createOffer());
   signal.throwIfAborted();
   directTracker.marks.offerReadyAtMs = performance.now();
+  // The daemon can commit before IPC returns (or loses) the answer. Own the
+  // attempt, not the retired warm leg, before starting the direct POST.
+  const previousHangup = openAiHangup;
+  openAiHangup = { desktopAttemptId };
   const call = await window.overseer.createCall(currentPeer.localDescription?.sdp ?? "", dcid, {
+    desktopAttemptId,
     ...(forkPointerId && { forkPointerId }),
     supportsAnalysisSwap: true,
   });
-  if (!call.available) throw new Error(call.reason);
-  openAiHangup = {};
+  if (!call.available) {
+    if (call.status !== undefined && call.status >= 400 && call.status < 500 && call.status !== 408)
+      openAiHangup = previousHangup;
+    throw new Error(call.reason);
+  }
   signal.throwIfAborted();
   await currentPeer.setRemoteDescription({
     type: "answer",

@@ -358,6 +358,7 @@ export type PreparedSession = {
   rollback(): void | Promise<void>;
 };
 export type OpenAiCallRequest = {
+  desktopAttemptId?: string;
   forkPointerId?: string;
   voiceCallId?: string;
   sessionId: string;
@@ -384,6 +385,7 @@ export type OpenAiCallRequest = {
   swapGeneration?: number;
 };
 export type OpenAiCallEndRequest = {
+  desktopAttemptId?: string;
   providerSessionId?: string;
   voiceCallId?: string;
   sessionId: string;
@@ -477,6 +479,7 @@ export type OpenAiRevokeConnectionResponse = {
 };
 
 export type OpenAiActivateConnectionRequest = {
+  desktopAttemptId?: string;
   sessionId: string;
   connectionEpoch: number;
   ticketId: string;
@@ -1165,6 +1168,17 @@ function describeConversationDevice(
 }
 
 // Only device-authenticated calls can bind a logical call to an Android call service.
+function desktopAttemptId(value: unknown, authenticated: AuthPrincipal) {
+  if (value === undefined) return;
+  if (
+    authenticated.kind !== "admin" ||
+    typeof value !== "string" ||
+    !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(value)
+  )
+    throw new Error("Invalid desktop attempt ID");
+  return value;
+}
+
 function androidVoiceCallId(value: unknown, authenticated: AuthPrincipal): string | undefined {
   if (value === undefined) return undefined;
   if (
@@ -4341,6 +4355,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           }
           const toolContext = daemonToolContext(sessionId, undefined, authenticated);
           const activated = await options.activateOpenAiConnection({
+            desktopAttemptId: desktopAttemptId(body.desktopAttemptId, authenticated),
             sessionId,
             connectionEpoch: body.connectionEpoch,
             ticketId: body.ticketId.trim(),
@@ -4586,6 +4601,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 : undefined;
           return json(
             await options.createOpenAiCall({
+              desktopAttemptId: desktopAttemptId(body.desktopAttemptId, authenticated),
               ...(typeof forkPointerId === "string" && { forkPointerId }),
               sessionId: body.sessionId,
               connectionEpoch: body.connectionEpoch,
@@ -4634,6 +4650,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             ledger.assertSessionAuthorized(body.sessionId, authenticated.deviceId);
           const voiceCallId = androidVoiceCallId(body.voiceCallId, authenticated);
           const result = await options.endOpenAiCall({
+            desktopAttemptId: desktopAttemptId(body.desktopAttemptId, authenticated),
             ...(typeof body.providerSessionId === "string"
               ? { providerSessionId: body.providerSessionId }
               : {}),

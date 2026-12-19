@@ -2617,6 +2617,7 @@ ipcMain.handle("openai-end-call", (_event, identity) => {
     body: JSON.stringify({
       sessionId: identity.sessionId,
       connectionEpoch: identity.connectionEpoch,
+      desktopAttemptId: identity.desktopAttemptId,
       ...(identity.providerSessionId !== undefined
         ? { providerSessionId: identity.providerSessionId }
         : {}),
@@ -2684,6 +2685,8 @@ ipcMain.handle("openai-create-call", async (event, sdp, dcid, options) => {
         candidate.swapGeneration < 1)
     )
       return { available: false, reason: "invalid swapGeneration option" };
+    if (candidate.desktopAttemptId !== undefined)
+      swapBody.desktopAttemptId = candidate.desktopAttemptId;
     if (candidate.forkPointerId !== undefined) {
       if (
         typeof candidate.forkPointerId !== "string" ||
@@ -2739,6 +2742,7 @@ ipcMain.handle("openai-create-call", async (event, sdp, dcid, options) => {
     return {
       available: false,
       reason: `call creation HTTP ${response.status}`,
+      status: response.status,
     };
   let payload;
   try {
@@ -2832,6 +2836,7 @@ ipcMain.handle("openai-activate-connection", async (event, request) => {
     body: JSON.stringify({
       ...record.identity,
       ticketId: request.ticketId.trim(),
+      desktopAttemptId: request.desktopAttemptId,
       providerSessionId: request.providerSessionId.trim(),
       surface: "desktop",
       ...(request.supportsAnalysisSwap !== undefined
