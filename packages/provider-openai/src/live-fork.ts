@@ -6,7 +6,6 @@ import {
   isValidWebRtcSdp,
   sanitizeInstantConnectDetail,
   type InstantConnectFetcher,
-  type InstantConnectSessionConfig,
 } from "./instant-connect.ts";
 
 export const SESSION_ID_PATTERN = /^[A-Za-z0-9_-]{1,256}$/;
@@ -96,7 +95,11 @@ export interface OpenAiLiveForkClientConfig {
 export interface OpenAiLiveForkSessionOverrides {
   store?: boolean;
   client?: OpenAiLiveForkClientConfig;
-  delegation?: InstantConnectSessionConfig["delegation"];
+  delegation?: {
+    type: "responses";
+    acknowledgement_delay_ms?: number;
+    responses?: Record<string, unknown>;
+  };
 }
 
 export interface LiveForkRequestInput extends OpenAiLiveForkSessionOverrides {
@@ -690,8 +693,8 @@ function buildForkRequestBody(
     session.client = sanitizeForkClientConfig(client, endpoint);
   }
   if (delegation !== undefined) {
-    if (delegation !== null && !isRecord(delegation)) {
-      throw new LiveForkError("Live fork delegation override must be an object or null", {
+    if (!isRecord(delegation) || delegation.type !== "responses") {
+      throw new LiveForkError("Live fork delegation updates require a Responses backend", {
         code: "invalid_input",
         fallbackReason: "unsupported",
         retryable: false,

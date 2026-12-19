@@ -1996,8 +1996,9 @@ export class OpenAiLiveGateway {
           sourceProviderSessionId: source.providerSessionId,
           sdp: input.sdp,
           dcid: input.dcid,
+          // Fork inherits client-owned delegation. Only Responses-owned
+          // sessions accept a delegation override on this endpoint.
           store: true,
-          delegation: { type: "client" },
           signal,
           answerDrainMs: this.timing.answerDrainMs,
           onChildSessionId: trackProviderId,

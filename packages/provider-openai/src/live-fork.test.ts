@@ -82,7 +82,7 @@ describe("OpenAiLiveForkClient", () => {
           allowed_server_events: ["conversation.item.created"],
         },
       },
-      delegation: { type: "client", acknowledgement_delay_ms: 400 },
+      delegation: { type: "responses", acknowledgement_delay_ms: 400 },
     });
 
     expect(calls).toHaveLength(1);
@@ -103,7 +103,7 @@ describe("OpenAiLiveForkClient", () => {
             allowed_server_events: ["conversation.item.created"],
           },
         },
-        delegation: { type: "client", acknowledgement_delay_ms: 400 },
+        delegation: { type: "responses", acknowledgement_delay_ms: 400 },
       },
     });
 
@@ -165,7 +165,7 @@ describe("OpenAiLiveForkClient", () => {
       include_input_audio: true,
       session: {
         store: true,
-        delegation: { type: "client" },
+        delegation: { type: "responses" },
         model: "gpt-live-1.2",
         audio: { output: { voice: "ash" } },
         instructions: "Should never be sent on fork",
@@ -181,7 +181,7 @@ describe("OpenAiLiveForkClient", () => {
       transport: { type: "webrtc", sdp: SAMPLE_OFFER_SDP },
       session: {
         store: true,
-        delegation: { type: "client" },
+        delegation: { type: "responses" },
       },
     });
     const sessionKeys = Object.keys((capturedBody?.session as Record<string, unknown>) ?? {});

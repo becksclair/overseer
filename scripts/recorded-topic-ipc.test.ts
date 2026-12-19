@@ -153,9 +153,10 @@ test("only finalized recorded owner calls fork, with a child pointer back to the
     expect(refresh).not.toContain("PARENT_CITRUS");
     expect(offers[1]).toEndWith("/parent/fork");
     expect(requests[1]).toMatchObject({
-      session: { store: true, delegation: { type: "client" } },
+      session: { store: true },
       transport: { type: "webrtc", sdp: "v=0\r\n" },
     });
+    expect(requests[1]).not.toHaveProperty("session.delegation");
     expect(JSON.stringify(requests[1])).not.toContain("violet");
     say("child_2", "Our new decision is to ship the heliotrope edition on Tuesday.");
     await call("DELETE");
