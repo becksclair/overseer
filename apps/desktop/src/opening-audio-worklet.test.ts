@@ -31,8 +31,8 @@ async function capture() {
   return {
     posted,
     send: (data: string) => port.dispatchEvent(new MessageEvent("message", { data })),
-    tick(value: number) {
-      const input = new Float32Array(128).fill(value);
+    tick(value: number | Float32Array) {
+      const input = typeof value === "number" ? new Float32Array(128).fill(value) : value;
       const output = new Float32Array(128);
       const running = processor.process([[input]], [[output]]);
       input.fill(0); // the browser reuses its buffers
@@ -50,6 +50,26 @@ test("speech at 0.5s stays local through delayed authorization, then plays once 
   expect(emitted).toEqual(opening);
   expect(mic.tick(0.75)).toBe(0.75);
   expect(mic.posted).toEqual([]);
+});
+
+test("steady room noise does not delay later turns or cut the quiet lead-in to the first word", async () => {
+  const mic = await capture();
+  const heard: number[] = [];
+  const soft = Math.fround(0.0015);
+  const consonants: number[] = [];
+  for (let i = 0; i <= 3800; i++) {
+    if (i === 375) mic.send("open");
+    const noise = Float32Array.from(
+      { length: 128 },
+      (_, j) => 0.004 * Math.sin((2 * Math.PI * 500 * (128 * i + j)) / 48000),
+    );
+    const marker = i === 188 || i === 1500 || i === 3750;
+    const sample = mic.tick(marker ? 0.5 : i >= 158 && i < 188 ? soft : noise);
+    if (sample === 0.5) heard.push(i);
+    if (sample === soft) consonants.push(i);
+  }
+  expect(heard).toEqual([420, 1500, 3750]);
+  expect(consonants).toEqual(Array.from({ length: 30 }, (_, i) => 390 + i));
 });
 
 test("a quiet start needs no replay; cancellation discards buffered speech even on late success", async () => {

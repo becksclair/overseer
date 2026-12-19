@@ -14,6 +14,9 @@ class OpeningAudio extends AudioWorkletProcessor {
   #read = 0;
   #firstSignal = -1;
   #lastSignal = -1;
+  #floorLow = Infinity;
+  #floorHigh = 0;
+  #stableFrames = 0;
 
   constructor() {
     super();
@@ -47,7 +50,26 @@ class OpeningAudio extends AudioWorkletProcessor {
     const frame = input?.slice() ?? new Float32Array(output.length);
     let energy = 0;
     for (const sample of frame) energy += sample * sample;
-    if (energy >= frame.length * 0.002 ** 2) {
+    const margin = Math.ceil((0.12 * sampleRate) / output.length);
+    // A fan can be louder than digital silence for the whole call. Recognize a stable
+    // low-level floor only after a full lead-in within 4 dB. A changing or voiced
+    // signal must never raise the floor just because the caller keeps talking.
+    const rms = Math.sqrt(energy / frame.length);
+    if (rms > 0.006 || rms > this.#floorLow * 1.58 || rms * 1.58 < this.#floorHigh) {
+      this.#floorLow = Infinity;
+      this.#floorHigh = 0;
+      this.#stableFrames = 0;
+    }
+    this.#floorLow = Math.min(this.#floorLow, rms);
+    this.#floorHigh = Math.max(this.#floorHigh, rms);
+    this.#stableFrames++;
+    if (this.#stableFrames >= margin) {
+      // If the recording began with just the room, don't replay it on activation.
+      if (!this.#open && this.#firstSignal > this.#frames.length - this.#stableFrames) {
+        this.#firstSignal = -1;
+        this.#lastSignal = -1;
+      }
+    } else if (rms >= 0.002) {
       this.#lastSignal = this.#frames.length;
       if (this.#firstSignal < 0) this.#firstSignal = this.#lastSignal;
     }
@@ -56,7 +78,6 @@ class OpeningAudio extends AudioWorkletProcessor {
 
     // Keep a lead-in for soft consonants. Play at original speed until the first quiet
     // gap long enough to catch up without cutting across another word.
-    const margin = Math.ceil((0.12 * sampleRate) / output.length);
     if (this.#read === 0) this.#read = Math.max(0, this.#firstSignal - margin);
     if (
       this.#firstSignal < 0 ||
