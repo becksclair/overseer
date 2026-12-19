@@ -60,9 +60,14 @@ SOFTWARE.
   ) {
     --overseer-aurora-opacity: var(--overseer-aurora-active);
   }
+  .voice-stage .voice-toggle {
+    anchor-name: --voice-toggle;
+  }
   .voice-stage::before,
   .voice-stage::after {
+    position: absolute;
     top: calc(50% + min(14dvh, 7rem));
+    top: anchor(--voice-toggle center);
     translate: 0 -50%;
     width: min(22rem, 64vw);
     height: min(14rem, 28dvh);

@@ -41,6 +41,8 @@ describe("Android T3 Chat theme", () => {
         expect(header).toBe(canvas);
         const [, darkGlass] = String(glass).split("@media (prefers-color-scheme: dark)");
         expect(darkGlass).toContain(`--glass-canvas: ${canvas};`);
+        expect(darkGlass).toMatch(/\.voice-toggle\s*\{[^}]*anchor-name: --voice-toggle;/);
+        expect(darkGlass).toContain("top: anchor(--voice-toggle center);");
         expect(dark).toContain("--t3-screen: #171018;");
       }
     },
