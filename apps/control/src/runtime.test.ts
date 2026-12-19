@@ -32,6 +32,7 @@ import {
   draftCardControlMessageSchema,
   geminiEnabled,
   type ContextSnapshot,
+  type OpenAiSpeechEagerness,
   type OperatorModelChoice,
   type VoiceLocale,
   type VoiceSettings,
@@ -543,6 +544,7 @@ class FakeOpenAiRealtime {
     voiceSessionId: string;
     sdp: string;
     settings?: VoiceSettings;
+    speechEagerness?: OpenAiSpeechEagerness;
     persona: {
       effectiveLiveInstructions: string;
       voice: string;
@@ -569,6 +571,7 @@ class FakeOpenAiRealtime {
     voiceSessionId: string;
     sdp: string;
     settings?: VoiceSettings;
+    speechEagerness?: OpenAiSpeechEagerness;
     persona: {
       effectiveLiveInstructions: string;
       voice: string;
@@ -652,6 +655,7 @@ class DeferredCreateOpenAiRealtime extends FakeOpenAiRealtime {
     voiceSessionId: string;
     sdp: string;
     settings?: VoiceSettings;
+    speechEagerness?: OpenAiSpeechEagerness;
     persona: {
       effectiveLiveInstructions: string;
       voice: string;
@@ -2423,7 +2427,7 @@ describe("operator runtime", () => {
     const settings: VoiceSettings = {
       ...DEFAULT_VOICE_SETTINGS,
       persona_id: "marta",
-      realtime: { ...DEFAULT_VOICE_SETTINGS.realtime, voice },
+      realtime: { ...DEFAULT_VOICE_SETTINGS.realtime, voice, speech_eagerness: "high" },
     };
     const ledger = t3Ledger(":memory:", settings);
     const openAiRealtime = new FakeOpenAiRealtime();
@@ -2461,6 +2465,7 @@ describe("operator runtime", () => {
       expect(response.status).toBe(200);
       expect(openAiRealtime.created).toHaveLength(1);
       const created = openAiRealtime.created[0]!;
+      expect(created.speechEagerness).toBe("high");
       expect(created.persona).toMatchObject({
         assistantName: "Marta",
         language: "es-ES",

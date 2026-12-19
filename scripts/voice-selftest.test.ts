@@ -213,6 +213,7 @@ test("builds a Spanish partner session for Marta with Dani's prompt-to-voice", (
     language: "es-ES",
     assistantName: "Marta",
   });
+  expect(payload.session.model).toBe("gpt-live-1.2");
   expect(payload.session.instructions).toStartWith(
     "Tu nombre es Dani. Preséntate con ese nombre.\n\nEres Dani, un amigo cercano de Marta.\n\n",
   );
@@ -370,6 +371,17 @@ test("parseVoiceSelftestOptions preserves backward compatibility for --say, --co
     audio: { profile: "clean", noiseLevel: 0, glitchRate: 0, seed: 1337 },
   });
   expect(partner.partnerLang).toBe("es-ES");
+});
+
+test("parseVoiceSelftestOptions parses and validates --speech-eagerness", () => {
+  expect(parseVoiceSelftestOptions(["--say", "Hello"]).speechEagerness).toBeUndefined();
+  for (const value of ["low", "medium", "high"] as const)
+    expect(
+      parseVoiceSelftestOptions(["--say", "Hello", "--speech-eagerness", value]).speechEagerness,
+    ).toBe(value);
+  expect(() =>
+    parseVoiceSelftestOptions(["--say", "Hello", "--speech-eagerness", "extreme"]),
+  ).toThrow('Unsupported --speech-eagerness "extreme". Expected one of: low, medium, high');
 });
 
 test("parseVoiceSelftestOptions parses partner audio impairment flags", () => {

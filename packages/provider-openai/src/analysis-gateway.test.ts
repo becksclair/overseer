@@ -2161,4 +2161,133 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
     const rec2 = recordings.find((r) => r.providerSessionId === "live_rec_2")!;
     expect(rec1.startedAt).toBeLessThan(rec2.startedAt);
   });
+
+  test("hot-swap preserves speech_eagerness, reconciles mid-attach mute/unmute toggles, and clears reflected PCM", async () => {
+    const sockets: FakeSocket[] = [];
+    const requests: Array<Record<string, any>> = [];
+    let callSeq = 0;
+    let holdAttachResolve: (() => void) | undefined;
+    let holdNextAttach = false;
+    let phoneAuthLocked = false;
+
+    const gateway = new OpenAiLiveGateway({
+      apiKey: "test-key",
+      audioControlFlags: { serverMuteEnabled: true, reflectedAudioEnabled: true },
+      isPhoneAuthLocked: () => phoneAuthLocked,
+      onFunctionCall: async () => {},
+      onError: () => {},
+      fetch: (async (_url, init) => {
+        if (init?.body) requests.push(JSON.parse(String(init.body)));
+        const id = `live_swap_ctrl_${++callSeq}`;
+        return new Response(
+          JSON.stringify({ session: { id }, transport: { type: "webrtc", sdp: "v=0\r\n" } }),
+          { status: 201, headers: { "content-type": "application/json" } },
+        );
+      }) as typeof fetch,
+      socketFactory: async () => {
+        const socket = new FakeSocket();
+        sockets.push(socket);
+        if (holdNextAttach) {
+          holdNextAttach = false;
+          void new Promise<void>((resolve) => {
+            holdAttachResolve = () => {
+              resolve();
+              socket.onopen?.();
+            };
+          });
+        } else {
+          setTimeout(() => socket.onopen?.(), 0);
+        }
+        return socket;
+      },
+      onAnalysisQuestion: async () => "Grounded readout.",
+    });
+
+    const persona = {
+      assistantName: "Kate",
+      effectiveLiveInstructions: "You are Kate.",
+      voice: "alloy",
+      language: "en" as const,
+    };
+
+    await gateway.createCall({
+      voiceSessionId: "sess-swap-ctrl",
+      sdp: "v=0\r\n",
+      speechEagerness: "high",
+      supportsAnalysisSwap: true,
+      persona,
+    });
+    await Bun.sleep(10);
+
+    // Seed reflected PCM on outgoing call, then verify scrubDialogueTurn & phone-lock stats clear it.
+    const pcmBase64 = Buffer.from(new Uint8Array(960).fill(5)).toString("base64");
+    sockets[0]!.emit({ type: "session.input_audio.append", audio: pcmBase64 });
+    expect(gateway.reflectedAudioStats("sess-swap-ctrl")?.inputBytes).toBe(960);
+    gateway.scrubDialogueTurn("sess-swap-ctrl", 0, "[redacted]");
+    expect(gateway.reflectedAudioStats("sess-swap-ctrl")?.inputBytes).toBe(0);
+
+    sockets[0]!.emit({ type: "session.input_audio.append", audio: pcmBase64 });
+    expect(gateway.reflectedAudioStats("sess-swap-ctrl")?.inputBytes).toBe(960);
+    phoneAuthLocked = true;
+    expect(gateway.reflectedAudioStats("sess-swap-ctrl")?.inputBytes).toBe(0);
+    phoneAuthLocked = false;
+
+    // Seed reflected PCM again before Analysis swap, and toggle mute WHILE swap attach() is in flight!
+    sockets[0]!.emit({ type: "session.input_audio.append", audio: pcmBase64 });
+    gateway.setAnalysisMode("sess-swap-ctrl", true, { source: "ui" });
+    holdNextAttach = true;
+    const enterPromise = gateway.createCall({
+      voiceSessionId: "sess-swap-ctrl",
+      sdp: "v=0\r\n",
+      supportsAnalysisSwap: true,
+      analysisSwap: "enter",
+      swapGeneration: 1,
+      persona,
+    });
+    await Bun.sleep(15);
+    // Mute toggled while replacement attach() is still pending -> updates swapFrom.muteController.
+    gateway.setInputAudioMuted("sess-swap-ctrl", true);
+    holdAttachResolve?.();
+    await enterPromise;
+
+    // Replacement session preserved speech_eagerness AND reconciled mid-attach mute onto the new socket!
+    expect(requests[0]?.session?.speech_eagerness).toBe("high");
+    expect(requests[1]?.session?.speech_eagerness).toBe("high");
+    expect(sockets[1]!.sent.some((m) => m.type === "session.input_audio.mute")).toBe(true);
+    expect(gateway.inputAudioMuteState("sess-swap-ctrl")?.desiredMuted).toBe(true);
+    // Outgoing PCM did not leak onto the replacement call.
+    expect(gateway.reflectedAudioStats("sess-swap-ctrl")?.inputBytes).toBe(0);
+
+    // Acknowledge mute on enter call, then unmute WHILE exit swap attach() is in flight!
+    const muteId = sockets[1]!.sent.find((m) => m.type === "session.input_audio.mute")?.event_id;
+    sockets[1]!.emit({
+      type: "session.input_audio.muted",
+      event_id: "ack-swap-mute",
+      client_event_id: muteId,
+    });
+    gateway.setAnalysisMode("sess-swap-ctrl", false, { source: "ui" });
+    holdNextAttach = true;
+    const exitPromise = gateway.createCall({
+      voiceSessionId: "sess-swap-ctrl",
+      sdp: "v=0\r\n",
+      supportsAnalysisSwap: true,
+      analysisSwap: "exit",
+      swapGeneration: 2,
+      persona,
+    });
+    await Bun.sleep(15);
+    // Unmute while exit attach() is pending -> must NOT leave the exit call server-muted!
+    gateway.setInputAudioMuted("sess-swap-ctrl", false);
+    holdAttachResolve?.();
+    await exitPromise;
+
+    expect(requests[2]?.session?.speech_eagerness).toBe("high");
+    const exitMuteEvents = sockets[2]!.sent.filter(
+      (m) => m.type === "session.input_audio.mute" || m.type === "session.input_audio.unmute",
+    );
+    expect(exitMuteEvents.at(-1)?.type).toBe("session.input_audio.unmute");
+    expect(gateway.inputAudioMuteState("sess-swap-ctrl")?.desiredMuted).toBe(false);
+
+    gateway.closeCall("sess-swap-ctrl");
+  });
 });

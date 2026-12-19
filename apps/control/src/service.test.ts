@@ -460,9 +460,19 @@ describe("control service", () => {
       const base = `http://127.0.0.1:${service.port}/v1`;
       const capabilities = await fetch(`${base}/settings/capabilities`, { headers });
       expect(capabilities.status).toBe(200);
-      expect((await capabilities.json()).realtime.models.map((model: any) => model.id)).toEqual([
-        "gpt-live-1.1",
+      const capabilitiesBody = await capabilities.json();
+      expect(capabilitiesBody.realtime.models.map((model: any) => model.id)).toEqual([
+        "gpt-live-1.2",
       ]);
+      expect(capabilitiesBody.realtime.speech_eagerness).toMatchObject({
+        default: "medium",
+        options: [
+          { id: "low", label: "Patient" },
+          { id: "medium", label: "Balanced" },
+          { id: "high", label: "Snappy" },
+        ],
+      });
+      expect(capabilitiesBody.application.new_session).toContain("realtime.speech_eagerness");
       const personaCapabilities = await fetch(`${base}/settings/capabilities`, { headers });
       expect((await personaCapabilities.json()).personas).toEqual([
         expect.objectContaining({ id: "base", revision: 5 }),

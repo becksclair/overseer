@@ -1050,7 +1050,7 @@ export class Ledger {
     if (version < 23) this.migrateLedgerProjections();
     if (version < 24) this.migrateSessionCatalogIndex();
     if (version < 25) this.migrateT3OperatorSettings();
-    if (version < 26) this.migrateLiveVoiceModel();
+    if (version < 26) this.migrateLiveVoiceModel(26);
     if (version < 27) this.migrateRemovedRealtimeAudio();
     if (version < 28) this.migrateChatAssets();
     if (version < 29)
@@ -1249,6 +1249,12 @@ export class Ledger {
         migratePhoneLineSettings(this.database);
         this.database.exec("PRAGMA user_version = 64");
       });
+    if (version < 65)
+      this.transaction(() => {
+        migrateUsageLedger(this.database);
+        this.database.exec("PRAGMA user_version = 65");
+      });
+    if (version < 66) this.migrateLiveVoiceModel(66);
   }
 
   /** A request held until T3 Code answers waits as `queued`, outside the one-task slot. */
@@ -1427,8 +1433,8 @@ export class Ledger {
     });
   }
 
-  /** Voice moved from the Realtime API to GPT-Live; stored settings name the model to use. */
-  private migrateLiveVoiceModel(): void {
+  /** Stored settings move to the current GPT-Live model on upgrade (Realtime → Live, 1.1 → 1.2). */
+  private migrateLiveVoiceModel(toVersion: 26 | 66): void {
     this.transaction(() => {
       const model = DEFAULT_VOICE_SETTINGS.realtime.model;
       const upgrade = (json: string): string => {
@@ -1456,7 +1462,7 @@ export class Ledger {
             "UPDATE voice_session_settings SET desired_json = ?, applied_json = ? WHERE session_id = ?",
           )
           .run(upgrade(row.desired_json), upgrade(row.applied_json), row.session_id);
-      this.database.exec("PRAGMA user_version = 26");
+      this.database.exec(`PRAGMA user_version = ${toVersion}`);
     });
   }
 

@@ -1,5 +1,5 @@
 /**
- * OpenAI GPT-Live gateway (`gpt-live-1.1`).
+ * OpenAI GPT-Live gateway (`gpt-live-1.2`).
  *
  * The client carries the call's audio over WebRTC. This gateway creates the Live session for it,
  * attaches to the session server-side, and turns what happens in the call into the operator
@@ -19,6 +19,7 @@ import {
   SpokenFarewell,
   type OPENAI_WEBRTC_DATA_CHANNEL_ID,
   type ContextSnapshot,
+  type OpenAiSpeechEagerness,
   type VoiceLocale,
   type VoiceSettings,
 } from "@overseer/protocol";
@@ -96,8 +97,39 @@ export {
   type WatchTriage,
 } from "./intent.ts";
 import { LiveContextMeter } from "./client.ts";
+import {
+  LiveServerMuteController,
+  ReflectedAudioTap,
+  type InputPcmSnapshot,
+  type LiveAudioControlFlags,
+  type LiveServerMuteSnapshot,
+  type OutputPcmSnapshot,
+  type ReflectedAudioStats,
+  type ReflectedAudioTapOptions,
+} from "./live-audio-controls.ts";
 import { OrdinaryDialogueTracker, type OrdinaryDialogue } from "./ordinary-dialogue.ts";
 export type { OrdinaryDialogue } from "./ordinary-dialogue.ts";
+export {
+  DEFAULT_REFLECTED_AUDIO_WINDOW_MS,
+  LiveServerMuteController,
+  REFLECTED_AUDIO_BYTES_PER_MS,
+  REFLECTED_AUDIO_CHANNELS,
+  REFLECTED_AUDIO_CHUNK_MS,
+  REFLECTED_AUDIO_MAX_BYTES_PER_CHANNEL,
+  REFLECTED_AUDIO_SAMPLE_RATE_HZ,
+  ReflectedAudioTap,
+  resolveLiveAudioControlFlags,
+  type InputPcmSnapshot,
+  type LiveAudioControlFlags,
+  type LiveServerMuteControllerOptions,
+  type LiveServerMuteEventResult,
+  type LiveServerMutePending,
+  type LiveServerMuteRequestResult,
+  type LiveServerMuteSnapshot,
+  type OutputPcmSnapshot,
+  type ReflectedAudioStats,
+  type ReflectedAudioTapOptions,
+} from "./live-audio-controls.ts";
 
 export {
   LIVE_INTERRUPT_INSTRUCTION,
@@ -108,7 +140,7 @@ export {
 } from "./client.ts";
 export { openAiPrompts, OPENAI_LIVE_PROMPTS, type OpenAiLivePrompts } from "./prompts/index.ts";
 
-export const OPENAI_LIVE_MODEL = "gpt-live-1.1";
+export const OPENAI_LIVE_MODEL = "gpt-live-1.2";
 export const MAX_OPENAI_SDP_CHARS = 1_000_000;
 /** Commentary and context appends take up to 500 tokens; stay well inside that. */
 const MAX_APPEND_CHARS = 1_600;
@@ -550,6 +582,13 @@ export type LiveGatewayOptions = {
   onError?: (error: unknown) => void;
   /** Receives every step of a call for a private, local log. Never send it to a service. */
   onDiagnostic?: (event: LiveDiagnostic) => void;
+  /**
+   * Feature flags for server-side input audio mute (`OVERSEER_LIVE_SERVER_MUTE=1`) and bounded
+   * sideband reflected PCM tapping (`OVERSEER_LIVE_REFLECTED_AUDIO=1`). Both default to off.
+   */
+  audioControlFlags?: Partial<LiveAudioControlFlags>;
+  /** Optional window/memory bounds when `audioControlFlags.reflectedAudioEnabled` is true. */
+  reflectedAudioOptions?: Pick<ReflectedAudioTapOptions, "maxWindowMs" | "maxBytesPerChannel">;
   fetch?: Fetcher;
   socketFactory?: SocketFactory;
   timing?: Partial<typeof DEFAULT_TIMING>;
@@ -726,6 +765,8 @@ type ActiveCall = {
   mobile: boolean;
   /** Session channel (`phone_call` for SkyPhone calls, `standard` otherwise). */
   sessionChannel: "standard" | "phone_call";
+  /** Startup-only GPT-Live reply pacing configured for this session. */
+  speechEagerness?: OpenAiSpeechEagerness;
   /** Per-call audio recording flag; strictly false for production SkyPhone calls and explicit opt-outs. */
   recordCall: boolean;
   locale: VoiceLocale;
@@ -792,6 +833,10 @@ type ActiveCall = {
   reconnectAttempt: number;
   reconnectTimer?: Timer;
   reconnectAbort: AbortController;
+  /** Flagged server-side input audio mute controller (off by default). */
+  muteController: LiveServerMuteController;
+  /** Flagged bounded sideband reflected 24 kHz PCM tap (off by default). */
+  reflectedAudio: ReflectedAudioTap;
   /** Event ids already handled; a re-attach replays the last few seconds. */
   seen: Set<string>;
   ordinary?: OrdinaryDialogueTracker;
@@ -984,7 +1029,10 @@ async function postLiveOffer(
       throw new Error(`Live session creation HTTP ${response.status}: ${detail.slice(0, 300)}`);
     }
     readingAnswer = true;
-    return (await response.json()) as { session?: { id?: unknown }; transport?: { sdp?: unknown } };
+    return (await response.json()) as {
+      session?: { id?: unknown; speech_eagerness?: unknown };
+      transport?: { sdp?: unknown };
+    };
   } finally {
     clearTimeout(drainTimeout);
     signal.removeEventListener("abort", abort);
@@ -1233,6 +1281,8 @@ export class OpenAiLiveGateway {
     dcid?: typeof OPENAI_WEBRTC_DATA_CHANNEL_ID;
     /** Present for SkyPhone calls; forces per-call audio recording off unless explicit selftest opt-in is enabled. */
     sessionChannel?: "standard" | "phone_call";
+    /** Startup-only GPT-Live reply pacing; defaults to `low` for phone calls and model default otherwise. */
+    speechEagerness?: OpenAiSpeechEagerness;
     /** Explicit per-call recording opt-out; `false` always disables OpenAI call audio storage & WAV fetch. */
     recordCalls?: boolean;
     /** Android identifies the logical call even when it calls right back on the same thread. */
@@ -1297,11 +1347,16 @@ export class OpenAiLiveGateway {
     } else if (this.calls.has(input.voiceSessionId) || this.creating.has(input.voiceSessionId)) {
       throw new Error("voice session already has an active call");
     }
+    const effectiveSpeechEagerness =
+      input.speechEagerness ??
+      swapFrom?.speechEagerness ??
+      ((input.sessionChannel ?? swapFrom?.sessionChannel) === "phone_call" ? "low" : undefined);
     this.diagnose(input, "call.start", {
       device: input.callDevice?.kind,
       voice: input.persona.voice,
       reconnect: !!input.isMediaReconnect,
       ...(swapMode ? { analysisSwap: swapMode } : {}),
+      ...(effectiveSpeechEagerness ? { speech_eagerness: effectiveSpeechEagerness } : {}),
     });
     let snapshot: ContextSnapshot | undefined;
     if (input.contextSnapshot !== undefined) {
@@ -1427,6 +1482,7 @@ export class OpenAiLiveGateway {
     const hangup = async () => {
       if (call) {
         call.farewell?.close();
+        call.reflectedAudio.clear();
         call.closed = true;
         if (call.providerEnded) {
           call.socket?.close();
@@ -1459,6 +1515,7 @@ export class OpenAiLiveGateway {
         JSON.stringify({
           session: {
             model: OPENAI_LIVE_MODEL,
+            ...(effectiveSpeechEagerness ? { speech_eagerness: effectiveSpeechEagerness } : {}),
             wake_policy: { type: "speech", vad_threshold: 0.5 },
             idle_timeout_s: 12,
             instructions,
@@ -1505,6 +1562,7 @@ export class OpenAiLiveGateway {
         providerSessionId,
         startedAt: Math.max(Date.now(), (swapFrom?.startedAt ?? 0) + 1),
         sessionChannel: effectiveSessionChannel,
+        ...(effectiveSpeechEagerness ? { speechEagerness: effectiveSpeechEagerness } : {}),
         recordCall,
         locale,
         assistantName: input.persona.assistantName,
@@ -1545,6 +1603,13 @@ export class OpenAiLiveGateway {
         lastTranscriptAt: Date.now(),
         idleNudges: swapFrom ? [...swapFrom.idleNudges] : [],
         analysisTriggerTrace: swapFrom ? [...swapFrom.analysisTriggerTrace] : [],
+        muteController: new LiveServerMuteController({
+          enabled: this.opts.audioControlFlags?.serverMuteEnabled === true,
+        }),
+        reflectedAudio: new ReflectedAudioTap({
+          enabled: this.opts.audioControlFlags?.reflectedAudioEnabled === true,
+          ...this.opts.reflectedAudioOptions,
+        }),
       };
       if (swapMode && swapFrom) {
         // Seed critical mode/capability/claim state BEFORE attach() so any early sideband
@@ -1553,6 +1618,9 @@ export class OpenAiLiveGateway {
         call.analysisSwapGeneration = swapFrom.analysisSwapGeneration;
         call.camera = swapFrom.camera;
         call.capabilitiesTracked = swapFrom.capabilitiesTracked;
+        if (swapFrom.muteController.desiredMuted) {
+          call.muteController.requestMute(true, () => false);
+        }
         if (exitCapabilitiesNote) call.lastCapabilitiesNote = exitCapabilitiesNote;
         for (const entry of dialogue) {
           if (entry.role === "user") call.claimed.add(entry);
@@ -1633,6 +1701,14 @@ export class OpenAiLiveGateway {
         call.visualArm = swapFrom.visualArm;
         call.androidScreenOffer = swapFrom.androidScreenOffer;
         call.lastTranscriptAt = Date.now();
+        const nextCall = call;
+        if (nextCall.muteController.desiredMuted !== swapFrom.muteController.desiredMuted) {
+          nextCall.muteController.requestMute(
+            swapFrom.muteController.desiredMuted,
+            (event) => this.sendRawSidebandEvent(nextCall, event),
+            { force: true },
+          );
+        }
         this.calls.set(input.voiceSessionId, call);
         this.retireSwappedCall(swapFrom);
         this.diagnose(call, "call.ready", {
@@ -1752,6 +1828,9 @@ export class OpenAiLiveGateway {
           call.connected = true;
           this.diagnose(call, "call.connected", { attempts: call.reconnectAttempt });
           call.reconnectAttempt = 0;
+          call.muteController.onSidebandReconnected((event) =>
+            this.sendRawSidebandEvent(call, event),
+          );
           const notice = call.androidScreenNotice;
           if (notice?.pending) this.sendAndroidScreenNotice(call, notice.signal, notice.pending);
           if (call.camera === "ending") this.endCamera(call);
@@ -1951,6 +2030,23 @@ export class OpenAiLiveGateway {
       if (event.type === "error") this.finishCloseDrain(socket);
       return;
     }
+    if (
+      event.type === "session.input_audio.append" ||
+      event.type === "session.output_audio.delta"
+    ) {
+      if (socket !== call.socket) return;
+      if (call.reflectedAudio.enabled) {
+        if (this.opts.isPhoneAuthLocked?.(call.voiceSessionId) === true) {
+          call.reflectedAudio.clear();
+        } else {
+          call.reflectedAudio.observe(
+            event,
+            call.muteController.confirmedMuted || call.muteController.desiredMuted,
+          );
+        }
+      }
+      return;
+    }
     if (typeof event.event_id === "string") {
       if (call.seen.has(event.event_id)) return;
       call.seen.add(event.event_id);
@@ -2027,10 +2123,42 @@ export class OpenAiLiveGateway {
           ...(typeof args.pauseMs === "number" ? { pauseMs: args.pauseMs } : {}),
         }),
       ).catch((error) => this.opts.onError?.(error));
+    } else if (
+      event.type === "session.input_audio.muted" ||
+      event.type === "session.input_audio.unmuted"
+    ) {
+      if (socket !== call.socket) return;
+      const muteResult = call.muteController.handleServerEvent(event);
+      if (muteResult.handled) {
+        this.diagnose(call, event.type, {
+          desiredMuted: muteResult.snapshot.desiredMuted,
+          confirmedMuted: muteResult.snapshot.confirmedMuted,
+        });
+        if (muteResult.needsResync) {
+          call.muteController.requestMute(muteResult.snapshot.desiredMuted, (nextEvent) =>
+            this.sendRawSidebandEvent(call, nextEvent),
+          );
+        }
+      }
+    } else if (event.type === "session.started") {
+      if (typeof event.session?.speech_eagerness === "string")
+        this.diagnose(call, "session.started", {
+          speech_eagerness: event.session.speech_eagerness,
+        });
+      else this.diagnose(call, "session.started");
     } else if (event.type === "session.paused" || event.type === "session.resumed")
       this.setStandby(call, event.type === "session.paused", event.event_id);
     else if (event.type === "session.usage.updated") this.usage(call, event);
     else if (event.type === "error") {
+      if (socket === call.socket) {
+        const muteResult = call.muteController.handleServerEvent(event);
+        if (muteResult.handled) {
+          this.diagnose(call, "call.server_mute_error", {
+            desiredMuted: muteResult.snapshot.desiredMuted,
+            confirmedMuted: muteResult.snapshot.confirmedMuted,
+          });
+        }
+      }
       const message = String(event.error?.message ?? event.error?.code ?? "unknown");
       if (this.isPendingSwapActive(call) && /session closed/iu.test(message)) return;
       this.opts.onError?.(new Error(`Live session error: ${message}`));
@@ -6445,6 +6573,7 @@ export class OpenAiLiveGateway {
     if (call.pendingEnd?.timer) clearTimeout(call.pendingEnd.timer);
     call.pendingEnd = undefined;
     call.ordinary = undefined;
+    call.reflectedAudio.clear();
     call.reconnectAbort.abort();
     for (const timer of [
       call.reconnectTimer,
@@ -6480,6 +6609,7 @@ export class OpenAiLiveGateway {
     if (call.pendingEnd?.timer) clearTimeout(call.pendingEnd.timer);
     call.pendingEnd = undefined;
     call.ordinary = undefined;
+    call.reflectedAudio.clear();
     call.closed = true;
     call.pendingSwap = undefined;
     if (call.pendingSwapTimer) {
@@ -6575,6 +6705,7 @@ export class OpenAiLiveGateway {
   ): boolean {
     const call = this.calls.get(voiceSessionId);
     if (!call) return false;
+    call.reflectedAudio.clear();
     let updated = false;
     for (const turn of call.dialogue) {
       if ((role === undefined || turn.role === role) && turn.startMs === startMs) {
@@ -6583,6 +6714,74 @@ export class OpenAiLiveGateway {
       }
     }
     return updated;
+  }
+
+  private sendRawSidebandEvent(call: ActiveCall, event: Record<string, unknown>): boolean {
+    if (call.closed || call.providerEnded || !call.connected || !call.socket) return false;
+    try {
+      call.socket.send(JSON.stringify(event));
+      return true;
+    } catch (error) {
+      this.opts.onError?.(error);
+      return false;
+    }
+  }
+
+  /**
+   * Requests server-side input audio mute/unmute when `audioControlFlags.serverMuteEnabled` is on.
+   * When disabled, this is a zero-side-effect no-op returning the disabled snapshot.
+   */
+  setInputAudioMuted(voiceSessionId: string, muted: boolean): LiveServerMuteSnapshot | undefined {
+    const call = this.calls.get(voiceSessionId);
+    if (!call || call.closed) return undefined;
+    call.muteController.requestMute(muted, (event) => this.sendRawSidebandEvent(call, event));
+    return call.muteController.snapshot();
+  }
+
+  inputAudioMuteState(voiceSessionId: string): LiveServerMuteSnapshot | undefined {
+    const call = this.calls.get(voiceSessionId);
+    if (!call || call.closed) return undefined;
+    return call.muteController.snapshot();
+  }
+
+  reflectedAudioStats(voiceSessionId: string): ReflectedAudioStats | undefined {
+    const call = this.calls.get(voiceSessionId);
+    if (!call || call.closed) return undefined;
+    if (this.opts.isPhoneAuthLocked?.(call.voiceSessionId) === true) {
+      call.reflectedAudio.clear();
+    }
+    return call.reflectedAudio.stats();
+  }
+
+  reflectedInputAudioSnapshot(
+    voiceSessionId: string,
+    options?: { maxMs?: number; excludeMuted?: boolean },
+  ): InputPcmSnapshot | undefined {
+    const call = this.calls.get(voiceSessionId);
+    if (!call || call.closed || !call.reflectedAudio.enabled) return undefined;
+    if (this.opts.isPhoneAuthLocked?.(call.voiceSessionId) === true) {
+      call.reflectedAudio.clear();
+      return undefined;
+    }
+    return call.reflectedAudio.snapshotInputPcm(options);
+  }
+
+  reflectedOutputAudioSnapshot(
+    voiceSessionId: string,
+    options?: { maxMs?: number },
+  ): OutputPcmSnapshot | undefined {
+    const call = this.calls.get(voiceSessionId);
+    if (!call || call.closed || !call.reflectedAudio.enabled) return undefined;
+    if (this.opts.isPhoneAuthLocked?.(call.voiceSessionId) === true) {
+      call.reflectedAudio.clear();
+      return undefined;
+    }
+    return call.reflectedAudio.snapshotOutputPcm(options);
+  }
+
+  clearReflectedAudio(voiceSessionId: string): void {
+    const call = this.calls.get(voiceSessionId);
+    call?.reflectedAudio.clear();
   }
 
   closeCall(voiceSessionId: string): void {
@@ -6601,6 +6800,7 @@ export class OpenAiLiveGateway {
     call.pendingEnd = undefined;
     if (call.ordinary && !this.captureBlocked(call)) call.ordinary.close(call.inputClockOrigin);
     call.ordinary = undefined;
+    call.reflectedAudio.clear();
     // Keep what was said up to the hang-up, without acting on it.
     this.finishTurn(call, "user", false);
     this.finishTurn(call, "assistant", false);

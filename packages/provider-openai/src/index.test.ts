@@ -1,4 +1,5 @@
 import { describe, expect, jest, test } from "bun:test";
+import type { OpenAiSpeechEagerness } from "@overseer/protocol";
 import {
   AcknowledgementFailed,
   createAnswerPicker,
@@ -50,6 +51,7 @@ function harness(
   options: {
     recordCalls?: boolean;
     sessionChannel?: "standard" | "phone_call";
+    speechEagerness?: OpenAiSpeechEagerness;
     onDiagnostic?: (event: Record<string, unknown>) => void;
     isMediaReconnect?: boolean;
     callDevice?: { kind: "phone" | "watch" | "desktop"; name?: string };
@@ -61,6 +63,8 @@ function harness(
     inspection?: boolean;
     /** Whether each user turn is worth a background check. */
     background?: boolean;
+    audioControlFlags?: LiveGatewayOptions["audioControlFlags"];
+    isPhoneAuthLocked?: LiveGatewayOptions["isPhoneAuthLocked"];
     timing?: LiveGatewayOptions["timing"];
   } = {},
 ) {
@@ -100,6 +104,8 @@ function harness(
     apiKey: "key",
     timing: { ...TIMING, ...options.timing },
     ...(options.recordCalls ? { recordCalls: true } : {}),
+    ...(options.audioControlFlags ? { audioControlFlags: options.audioControlFlags } : {}),
+    ...(options.isPhoneAuthLocked ? { isPhoneAuthLocked: options.isPhoneAuthLocked } : {}),
     fetch: async (input, init) => {
       const url = String(input);
       requests.push({ url, ...(init?.body ? { body: JSON.parse(String(init.body)) } : {}) });
@@ -185,6 +191,7 @@ function harness(
         voiceSessionId: "voice-1",
         sdp: SDP,
         ...(options.sessionChannel ? { sessionChannel: options.sessionChannel } : {}),
+        ...(options.speechEagerness ? { speechEagerness: options.speechEagerness } : {}),
         persona: { effectiveLiveInstructions: "Be Kate.", voice: "marin" },
         ...(options.callDevice && { callDevice: options.callDevice }),
         ...(options.onOrdinaryDialogue && { onOrdinaryDialogue: options.onOrdinaryDialogue }),
@@ -929,7 +936,7 @@ describe("OpenAiLiveGateway", () => {
     const { session, transport } = live.requests[0]!.body;
     expect(transport).toEqual({ type: "webrtc", sdp: SDP });
     expect(session).toMatchObject({
-      model: "gpt-live-1.1",
+      model: "gpt-live-1.2",
       wake_policy: { type: "speech", vad_threshold: 0.5 },
       idle_timeout_s: 12,
       instructions: "Be Kate.",
@@ -940,6 +947,33 @@ describe("OpenAiLiveGateway", () => {
     expect(session.input).toHaveLength(1);
     expect(session.input[0]).toMatchObject({ role: "developer" });
     expect(live.requests[1]!.url).toBe("wss://api.openai.com/v1/live/sessions/live_1/attach");
+  });
+
+  test("sends configured speech_eagerness and records the echoed session.started value", async () => {
+    const diagnostics: Array<Record<string, unknown>> = [];
+    const live = harness({
+      speechEagerness: "high",
+      onDiagnostic: (event) => diagnostics.push(event),
+    });
+    await live.start();
+    expect(live.requests[0]!.body.session.speech_eagerness).toBe("high");
+    live.push({ type: "session.started", session: { id: "live_1", speech_eagerness: "high" } });
+    expect(diagnostics.find((event) => event.type === "session.started")).toMatchObject({
+      speech_eagerness: "high",
+    });
+    live.gateway.closeCall("voice-1");
+  });
+
+  test("omits speech_eagerness on standard calls by default and defaults phone calls to low", async () => {
+    const standard = harness();
+    await standard.start();
+    expect(standard.requests[0]!.body.session).not.toHaveProperty("speech_eagerness");
+    standard.gateway.closeCall("voice-1");
+
+    const phone = harness({ sessionChannel: "phone_call" });
+    await phone.start();
+    expect(phone.requests[0]!.body.session.speech_eagerness).toBe("low");
+    phone.gateway.closeCall("voice-1");
   });
 
   test("starts work from the sideband when the client negotiates channel 4", async () => {
@@ -3026,5 +3060,191 @@ describe("Decisions judges", () => {
       }),
     );
     live.gateway.closeCall("voice-1");
+  });
+
+  test("server mute and reflected audio tap default off with zero sideband traffic or buffering", async () => {
+    const live = harness();
+    const created = await live.start();
+    await live.gateway.waitUntilConnected({
+      voiceSessionId: "voice-1",
+      providerSessionId: created.providerSessionId,
+    });
+
+    expect(live.gateway.setInputAudioMuted("voice-1", true)).toEqual({
+      enabled: false,
+      desiredMuted: false,
+      confirmedMuted: false,
+      pending: false,
+    });
+    expect(live.sent).toEqual([]);
+
+    const pcmBase64 = Buffer.from(new Uint8Array(960).fill(7)).toString("base64");
+    live.socket().onmessage({
+      data: JSON.stringify({ type: "session.input_audio.append", audio: pcmBase64 }),
+    });
+    live.socket().onmessage({
+      data: JSON.stringify({
+        type: "session.output_audio.delta",
+        delta: pcmBase64,
+        start_ms: 0,
+        end_ms: 20,
+      }),
+    });
+
+    expect(live.gateway.reflectedAudioStats("voice-1")).toEqual({
+      enabled: false,
+      inputChunks: 0,
+      outputChunks: 0,
+      inputBytes: 0,
+      outputBytes: 0,
+      droppedChunks: 0,
+    });
+    expect(live.gateway.reflectedInputAudioSnapshot("voice-1")).toBeUndefined();
+    expect(live.gateway.reflectedOutputAudioSnapshot("voice-1")).toBeUndefined();
+    live.gateway.closeCall("voice-1");
+  });
+
+  test("flagged server mute handles ack, mid-flight resync, error reconciliation, and sideband reconnect", async () => {
+    const live = harness({
+      audioControlFlags: { serverMuteEnabled: true },
+      timing: { reconnectMinMs: 10, reconnectMaxMs: 20 },
+    });
+    const created = await live.start();
+    await live.gateway.waitUntilConnected({
+      voiceSessionId: "voice-1",
+      providerSessionId: created.providerSessionId,
+    });
+
+    const firstSnap = live.gateway.setInputAudioMuted("voice-1", true);
+    expect(firstSnap).toEqual({
+      enabled: true,
+      desiredMuted: true,
+      confirmedMuted: false,
+      pending: true,
+    });
+    const muteMsg = live.sent.at(-1);
+    expect(muteMsg?.type).toBe("session.input_audio.mute");
+    expect(typeof muteMsg?.event_id).toBe("string");
+
+    // Flip desired state back to unmuted before the mute ack arrives -> triggers resync on ack.
+    expect(live.gateway.setInputAudioMuted("voice-1", false)).toEqual({
+      enabled: true,
+      desiredMuted: false,
+      confirmedMuted: false,
+      pending: true,
+    });
+    expect(live.sent).toHaveLength(1);
+
+    live.socket().onmessage({
+      data: JSON.stringify({
+        type: "session.input_audio.muted",
+        event_id: "srv-ack-1",
+        client_event_id: muteMsg?.event_id,
+      }),
+    });
+    expect(live.sent).toHaveLength(2);
+    const unmuteMsg = live.sent.at(-1);
+    expect(unmuteMsg?.type).toBe("session.input_audio.unmute");
+
+    // Server error for pending unmute restores desired to confirmed (true).
+    live.socket().onmessage({
+      data: JSON.stringify({
+        type: "error",
+        event_id: "srv-err-1",
+        error: { client_event_id: unmuteMsg?.event_id, message: "mute busy" },
+      }),
+    });
+    expect(live.errors).toHaveLength(1);
+    expect(live.gateway.inputAudioMuteState("voice-1")).toEqual({
+      enabled: true,
+      desiredMuted: true,
+      confirmedMuted: true,
+      pending: false,
+    });
+
+    // Sideband disconnect + reconnect re-sends session.input_audio.mute for the active desired mute.
+    live.socket().onclose?.();
+    await Bun.sleep(40);
+    await live.gateway.waitUntilConnected({
+      voiceSessionId: "voice-1",
+      providerSessionId: created.providerSessionId,
+    });
+    expect(live.sent.at(-1)?.type).toBe("session.input_audio.mute");
+    live.gateway.closeCall("voice-1");
+  });
+
+  test("flagged reflected PCM tap buffers input/output audio, tags muted input, and clears on phone auth lock or close", async () => {
+    let locked = false;
+    const live = harness({
+      audioControlFlags: { serverMuteEnabled: true, reflectedAudioEnabled: true },
+      isPhoneAuthLocked: () => locked,
+    });
+    const created = await live.start();
+    await live.gateway.waitUntilConnected({
+      voiceSessionId: "voice-1",
+      providerSessionId: created.providerSessionId,
+    });
+
+    const unmutedChunk = new Uint8Array(960).fill(1);
+    const mutedChunk = new Uint8Array(960).fill(2);
+    const outChunk = new Uint8Array(960).fill(3);
+
+    live.socket().onmessage({
+      data: JSON.stringify({
+        type: "session.input_audio.append",
+        audio: Buffer.from(unmutedChunk).toString("base64"),
+      }),
+    });
+    live.gateway.setInputAudioMuted("voice-1", true);
+    live.socket().onmessage({
+      data: JSON.stringify({
+        type: "session.input_audio.append",
+        audio: Buffer.from(mutedChunk).toString("base64"),
+      }),
+    });
+    live.socket().onmessage({
+      data: JSON.stringify({
+        type: "session.output_audio.delta",
+        delta: Buffer.from(outChunk).toString("base64"),
+        start_ms: 100,
+        end_ms: 120,
+      }),
+    });
+
+    const inputAll = live.gateway.reflectedInputAudioSnapshot("voice-1");
+    expect(inputAll?.pcm.byteLength).toBe(1920);
+    const inputUnmutedOnly = live.gateway.reflectedInputAudioSnapshot("voice-1", {
+      excludeMuted: true,
+    });
+    expect(inputUnmutedOnly?.pcm.byteLength).toBe(960);
+    expect(inputUnmutedOnly?.pcm[0]).toBe(1);
+    expect(inputUnmutedOnly?.truncated).toBe(true);
+
+    const output = live.gateway.reflectedOutputAudioSnapshot("voice-1");
+    expect(output?.pcm.byteLength).toBe(960);
+    expect(output?.startMs).toBe(100);
+    expect(output?.endMs).toBe(120);
+
+    // Phone auth lock clears buffered audio immediately and blocks reads.
+    locked = true;
+    live.socket().onmessage({
+      data: JSON.stringify({
+        type: "session.input_audio.append",
+        audio: Buffer.from(unmutedChunk).toString("base64"),
+      }),
+    });
+    expect(live.gateway.reflectedAudioStats("voice-1")).toEqual({
+      enabled: true,
+      inputChunks: 0,
+      outputChunks: 0,
+      inputBytes: 0,
+      outputBytes: 0,
+      droppedChunks: 0,
+    });
+    expect(live.gateway.reflectedInputAudioSnapshot("voice-1")).toBeUndefined();
+    expect(live.gateway.reflectedOutputAudioSnapshot("voice-1")).toBeUndefined();
+
+    live.gateway.closeCall("voice-1");
+    expect(live.gateway.reflectedAudioStats("voice-1")).toBeUndefined();
   });
 });

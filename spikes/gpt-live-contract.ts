@@ -1,5 +1,5 @@
 /**
- * Contract probe for the GPT-Live API (`gpt-live-1.1`) over its primary WebSocket.
+ * Contract probe for the GPT-Live API (`gpt-live-1.2`) over its primary WebSocket.
  *
  * Speaks scripted lines (macOS `say`) into a real Live session with client delegation and prints
  * every event with its time, so the behaviors Overseer depends on can be read off directly:
@@ -135,7 +135,7 @@ socket.send(
     type: "session.start",
     event_id: "evt_start",
     session: {
-      model: "gpt-live-1.1",
+      model: "gpt-live-1.2",
       instructions: [
         "You are a warm, concise voice assistant for one user, Bex.",
         "# Delegation policy",

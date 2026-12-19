@@ -372,6 +372,7 @@ const personaSelect = element<HTMLSelectElement>("#settings-persona");
 const voiceField = element<HTMLElement>("#settings-voice-field");
 const voiceSelect = element<HTMLSelectElement>("#settings-voice");
 const modelSelect = element<HTMLSelectElement>("#settings-model");
+const speechEagernessSelect = element<HTMLSelectElement>("#settings-speech-eagerness");
 const effortSelect = element<HTMLSelectElement>("#settings-effort");
 const cameraSettingsFieldset = element<HTMLFieldSetElement>("#camera-settings-form");
 const cameraEnabledInput = element<HTMLInputElement>("#settings-camera-enabled");
@@ -531,6 +532,7 @@ let voiceNativeState = emptyVoiceNativeState();
 let voiceNativeSpeechEpoch = 0;
 let defaultsRevision = 0;
 let defaultsSettings: VoiceSettings | undefined;
+let speechEagernessDefault: VoiceSettings["realtime"]["speech_eagerness"] = "medium";
 let settingsPersonas: PhoneLinePersonaOption[] = [];
 let phoneLineOwnerNumbers: string[] = [];
 let phoneLinePaCalendarId: string | null = null;
@@ -1147,6 +1149,15 @@ async function loadSettings() {
   modelSelect.replaceChildren();
   for (const model of capabilities.realtime.models.filter((modelEntry) => modelEntry.selectable))
     option(modelSelect, model.id, `${model.label} (${model.id})`);
+  speechEagernessSelect.replaceChildren();
+  const speechEagerness = capabilities.realtime.speech_eagerness;
+  speechEagernessDefault = speechEagerness.default;
+  for (const pacing of speechEagerness.options)
+    option(
+      speechEagernessSelect,
+      pacing.id,
+      `${pacing.label}${pacing.id === speechEagerness.default ? " (default)" : ""}`,
+    );
   const reasoning = operatorReasoningChoice(
     defaults.settings.operator,
     capabilities.operator,
@@ -1157,10 +1168,13 @@ async function loadSettings() {
   for (const effort of reasoning?.values ?? []) option(effortSelect, effort, effortLabel(effort));
   effortSelect.disabled = !reasoning;
   modelSelect.value = defaults.settings.realtime.model;
+  speechEagernessSelect.value =
+    defaults.settings.realtime.speech_eagerness ?? speechEagerness.default;
   personaSelect.value = defaults.settings.persona_id;
   syncVoiceOptions(defaults.settings.persona_id, defaults.settings.realtime.voice);
   if (reasoning) effortSelect.value = reasoning.value;
-  for (const select of [personaSelect, modelSelect, effortSelect]) refreshEnhancedSelect(select);
+  for (const select of [personaSelect, modelSelect, speechEagernessSelect, effortSelect])
+    refreshEnhancedSelect(select);
   if (!identity && sessionSelection.mode === "new") setActiveAssistantName(defaultPersonaName());
   defaultsForm.hidden = false;
   setSettingsStatus("");
@@ -4187,14 +4201,24 @@ defaultsForm.addEventListener("submit", (event) => {
   if (!defaultsSettings) return;
   const previousPersonaId = defaultsSettings.persona_id;
   const previousVoice = defaultsSettings.realtime.voice;
-  const { voice: _drop, ...restRealtime } = defaultsSettings.realtime;
+  const previousSpeechEagerness = defaultsSettings.realtime.speech_eagerness;
+  const {
+    voice: _drop,
+    speech_eagerness: _dropSpeechEagerness,
+    ...restRealtime
+  } = defaultsSettings.realtime;
   const selectedVoice = !voiceField.hidden && voiceSelect.value ? voiceSelect.value : undefined;
+  const selectedSpeechEagerness =
+    speechEagernessSelect.value && speechEagernessSelect.value !== speechEagernessDefault
+      ? (speechEagernessSelect.value as VoiceSettings["realtime"]["speech_eagerness"])
+      : undefined;
   const settings: VoiceSettings = {
     ...defaultsSettings,
     persona_id: personaSelect.value,
     realtime: {
       ...restRealtime,
       model: modelSelect.value as VoiceSettings["realtime"]["model"],
+      ...(selectedSpeechEagerness ? { speech_eagerness: selectedSpeechEagerness } : {}),
       ...(selectedVoice ? { voice: selectedVoice } : {}),
     },
     operator: reasoningOptionId
@@ -4216,11 +4240,13 @@ defaultsForm.addEventListener("submit", (event) => {
       defaultsSettings = body.settings;
       const personaChanged = body.settings.persona_id !== previousPersonaId;
       const voiceChanged = body.settings.realtime.voice !== previousVoice;
+      const speechEagernessChanged =
+        body.settings.realtime.speech_eagerness !== previousSpeechEagerness;
       const activePersonaId = identity?.persona.id ?? selectedCatalogItem()?.persona.id;
       const usesDifferentPersona =
         activePersonaId !== undefined && activePersonaId !== body.settings.persona_id;
       if (
-        (personaChanged || voiceChanged || usesDifferentPersona) &&
+        (personaChanged || voiceChanged || speechEagernessChanged || usesDifferentPersona) &&
         !running &&
         activeTaskId === undefined
       ) {

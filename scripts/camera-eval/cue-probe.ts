@@ -1,6 +1,6 @@
 /**
  * Measures which way of cueing the simulated caller gets a line said soon and naturally, on real
- * `gpt-live-1.1` sessions. No Kate: the other side is macOS `say`, sent as session audio, so no
+ * `gpt-live-1.2` sessions. No Kate: the other side is macOS `say`, sent as session audio, so no
  * device, speaker or app is involved.
  *
  * Each method gets its own session and five cues, three in quiet and two while the other side is
@@ -141,7 +141,7 @@ async function session(method: Method, apiKey: string) {
         type: "session.start",
         event_id: "probe_start",
         session: {
-          model: "gpt-live-1.1",
+          model: "gpt-live-1.2",
           instructions: `Your name is Joe. Introduce yourself by that name.\n\n${scene}\n\nYou are on a voice call with Kate. Stay in character the whole time and speak like a real person on the phone: short turns, natural reactions, and let her talk. Never say you are an AI, and never mention a scene, a test or these instructions.`,
           audio: { format: { type: "audio/pcm", rate: RATE }, output: { voice: "vesper" } },
           input: [
@@ -226,7 +226,7 @@ async function session(method: Method, apiKey: string) {
     const billed = seconds ?? now() / 1_000;
     new SpendLedger("cues", 2).record({
       run: `cue-probe-${method}`,
-      model: "gpt-live-1.1",
+      model: "gpt-live-1.2",
       calls: 1,
       usd: (billed / 60) * USD_PER_MINUTE,
       ...(seconds === undefined ? { estimated: true } : {}),
@@ -285,7 +285,7 @@ if (import.meta.main) {
   if (!chosen.every((name) => names.includes(name)))
     throw new Error(`--methods takes ${names.join(", ")}`);
   if (!process.argv.includes("--live")) {
-    console.log(`Would place ${chosen.length} gpt-live-1.1 calls: ${chosen.join(", ")}.`);
+    console.log(`Would place ${chosen.length} gpt-live-1.2 calls: ${chosen.join(", ")}.`);
     console.log("Add --live to place them.");
     process.exit(0);
   }

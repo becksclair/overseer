@@ -232,7 +232,7 @@ async function main(): Promise<void> {
       const spoken = (Date.now() - startedAt) / 60_000;
       const run = `live-${clipId}`;
       const usd = spoken * 2 * USD_PER_VOICE_MINUTE;
-      ledger.record({ run, model: "gpt-live-1.1", calls: 2, usd, estimated: true });
+      ledger.record({ run, model: "gpt-live-1.2", calls: 2, usd, estimated: true });
       ledger.record({
         run,
         model: "deepseek-v4p1-flash-1214-ultrafast",

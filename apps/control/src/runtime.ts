@@ -94,6 +94,7 @@ import {
   type DisplayAsset,
   type GeminiControlClientMessage,
   type GeminiControlServerMessage,
+  type OpenAiSpeechEagerness,
   type PhoneAuthState,
   type PhoneCallDirection,
   type TrustTier,
@@ -556,6 +557,8 @@ export type OperatorRuntimeOptions = Omit<
       callDevice?: CallDevice;
       /** Present for SkyPhone sessions; ordinary desktop/Android calls omit it. */
       sessionChannel?: SessionChannel;
+      /** Startup-only GPT-Live reply pacing from the session's realtime settings. */
+      speechEagerness?: OpenAiSpeechEagerness;
       /** Per-call recording opt-out; always `false` for SkyPhone sessions. */
       recordCalls?: boolean;
       signal?: AbortSignal;
@@ -5579,6 +5582,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 signal: creation.abort.signal,
                 voiceSessionId: sessionId,
                 sessionChannel: resolvedSessionChannel,
+                ...(isOwnerSession && settings.desired.realtime.speech_eagerness
+                  ? { speechEagerness: settings.desired.realtime.speech_eagerness }
+                  : {}),
                 recordCalls:
                   resolvedSessionChannel === "phone_call"
                     ? process.env.OVERSEER_VOICE_SELFTEST_ALLOW_PHONE_RECORDING === "1"

@@ -777,7 +777,7 @@ describe("SQLite ledger", () => {
       ...DEFAULT_VOICE_SETTINGS,
       realtime: {
         ...DEFAULT_VOICE_SETTINGS.realtime,
-        model: "gpt-live-1.1",
+        model: "gpt-live-1.2",
       },
       operator: {
         ...DEFAULT_VOICE_SETTINGS.operator,
@@ -885,11 +885,11 @@ describe("SQLite ledger", () => {
     ledger.close();
 
     ledger = t3Ledger(path);
-    expect(ledger.defaultSettings().settings.realtime.model).toBe("gpt-live-1.1");
+    expect(ledger.defaultSettings().settings.realtime.model).toBe("gpt-live-1.2");
     expect(ledger.sessionSettings("legacy-voice")).toMatchObject({
       state: "applied",
       desired: {
-        realtime: { model: "gpt-live-1.1" },
+        realtime: { model: "gpt-live-1.2" },
         operator: DEFAULT_VOICE_SETTINGS.operator,
       },
     });
@@ -922,6 +922,42 @@ describe("SQLite ledger", () => {
     ledger = t3Ledger(path);
     expect(ledger.defaultSettings().settings).toEqual(DEFAULT_VOICE_SETTINGS);
     expect(ledger.sessionSettings("realtime-voice")).toMatchObject({
+      desired: DEFAULT_VOICE_SETTINGS,
+      applied: DEFAULT_VOICE_SETTINGS,
+    });
+    ledger.close();
+  });
+
+  test("upgrades stored gpt-live-1.1 voice settings on a v10.25.0 (v64) ledger to v66 gpt-live-1.2", () => {
+    const path = databasePath();
+    let ledger = t3Ledger(path);
+    startBoundSession(
+      ledger,
+      "live-1-1-voice",
+      "openai",
+      "desktop",
+      operatorBinding("live-1-1-voice", "live-1-1-thread"),
+    );
+    const stored = JSON.stringify({
+      ...DEFAULT_VOICE_SETTINGS,
+      realtime: { ...DEFAULT_VOICE_SETTINGS.realtime, model: "gpt-live-1.1" },
+    });
+    ledger.database
+      .query("UPDATE voice_settings_defaults SET settings_json = ? WHERE singleton = 1")
+      .run(stored);
+    ledger.database
+      .query("UPDATE voice_session_settings SET desired_json = ?, applied_json = ?")
+      .run(stored, stored);
+    ledger.database.exec("PRAGMA user_version = 64");
+    ledger.close();
+
+    ledger = t3Ledger(path);
+    const userVersion = ledger.database
+      .query<{ user_version: number }, []>("PRAGMA user_version")
+      .get()?.user_version;
+    expect(userVersion).toBe(66);
+    expect(ledger.defaultSettings().settings).toEqual(DEFAULT_VOICE_SETTINGS);
+    expect(ledger.sessionSettings("live-1-1-voice")).toMatchObject({
       desired: DEFAULT_VOICE_SETTINGS,
       applied: DEFAULT_VOICE_SETTINGS,
     });
@@ -978,7 +1014,7 @@ describe("SQLite ledger", () => {
     const expected = {
       schema_version: 3,
       persona_id: "sky",
-      realtime: { provider: "openai", model: "gpt-live-1.1" },
+      realtime: { provider: "openai", model: "gpt-live-1.2" },
       operator,
     };
     expect(ledger.defaultSettings().settings).toEqual(expected as never);

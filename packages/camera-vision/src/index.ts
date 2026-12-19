@@ -4,6 +4,7 @@ export * from "./contract.ts";
 export * from "./fake-vision.ts";
 export * from "./frame-buffer.ts";
 export * from "./frame-picker.ts";
+export * from "./owner-identity.ts";
 export * from "./pose.ts";
 export * from "./prompts.ts";
 export * from "./questions.ts";

@@ -3619,6 +3619,20 @@ async function loadSettings() {
           ),
         ),
       );
+    const speechEagerness = document.createElement("select");
+    const speechEagernessCapabilities = capabilities.realtime.speech_eagerness;
+    speechEagernessCapabilities.options.forEach((item) =>
+      speechEagerness.add(
+        new Option(
+          `${item.label}${item.id === speechEagernessCapabilities.default ? " (default)" : ""}`,
+          item.id,
+          item.id ===
+            (defaults.settings.realtime.speech_eagerness ?? speechEagernessCapabilities.default),
+          item.id ===
+            (defaults.settings.realtime.speech_eagerness ?? speechEagernessCapabilities.default),
+        ),
+      ),
+    );
     const effort = document.createElement("select");
     const reasoning = operatorReasoningChoice(
       defaults.settings.operator,
@@ -3640,6 +3654,7 @@ async function loadSettings() {
       labelled("Persona", persona),
       voiceField,
       labelled("Voice model", model),
+      labelled("Reply pacing", speechEagerness),
       labelled("Operator effort", effort),
     );
     const save = document.createElement("button");
@@ -3653,13 +3668,23 @@ async function loadSettings() {
       event.preventDefault();
       const previousPersonaId = defaults.settings.persona_id;
       const previousVoice = defaults.settings.realtime.voice;
+      const previousSpeechEagerness = defaults.settings.realtime.speech_eagerness;
       const selectedPersona = capabilities.personas.find((item) => item.id === persona.value);
       const selectedVoices = selectedPersona?.voices;
       const selectedVoice =
         selectedVoices && selectedVoices.length > 1 && voiceSelect.value
           ? voiceSelect.value
           : undefined;
-      const { voice: _drop, ...restRealtime } = defaults.settings.realtime;
+      const selectedSpeechEagerness =
+        speechEagerness.value &&
+        speechEagerness.value !== capabilities.realtime.speech_eagerness.default
+          ? (speechEagerness.value as VoiceSettings["realtime"]["speech_eagerness"])
+          : undefined;
+      const {
+        voice: _drop,
+        speech_eagerness: _dropSpeechEagerness,
+        ...restRealtime
+      } = defaults.settings.realtime;
       defaults = defaultSettingsRecordSchema.parse(
         await Native.patchDefaultSettings({
           expectedRevision: defaults.revision,
@@ -3669,6 +3694,7 @@ async function loadSettings() {
             realtime: {
               ...restRealtime,
               model: model.value as VoiceSettings["realtime"]["model"],
+              ...(selectedSpeechEagerness ? { speech_eagerness: selectedSpeechEagerness } : {}),
               ...(selectedVoice ? { voice: selectedVoice } : {}),
             },
             operator: reasoning
@@ -3679,6 +3705,8 @@ async function loadSettings() {
       );
       const personaChanged = defaults.settings.persona_id !== previousPersonaId;
       const voiceChanged = defaults.settings.realtime.voice !== previousVoice;
+      const speechEagernessChanged =
+        defaults.settings.realtime.speech_eagerness !== previousSpeechEagerness;
       cachedDefaultPersonaId = defaults.settings.persona_id;
       cachedDefaultVoiceId = defaults.settings.realtime.voice;
       const activePersonaId = thread.identity?.persona.id ?? selectedCatalogRecord?.persona.id;
@@ -3686,7 +3714,7 @@ async function loadSettings() {
         activePersonaId !== undefined && activePersonaId !== defaults.settings.persona_id;
       const nextName = personaName(defaults.settings.persona_id) ?? "Kate";
       if (
-        (personaChanged || voiceChanged || usesDifferentPersona) &&
+        (personaChanged || voiceChanged || speechEagernessChanged || usesDifferentPersona) &&
         voiceCall.phase === "idle" &&
         activeTaskId === undefined &&
         !lifecycleBusy
@@ -3712,6 +3740,7 @@ async function loadSettings() {
       }
       render();
     });
+    enhanceNativeSelects(form);
     root.append(form);
   };
   render();
