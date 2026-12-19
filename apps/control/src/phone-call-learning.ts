@@ -394,11 +394,11 @@ const PROMPT_INJECTION_RE =
 const CREDENTIAL_PATTERNS: readonly { rule: string; re: RegExp }[] = [
   {
     rule: "pin_reference",
-    re: /(?:\b(?:bank|card|atm|debit|credit|security|unlock|new|nuevo)\s+pin\b|\b(?:c[oó]digo|clave)\s+pin\b|\bpin\s+(?:code|number|del?\s+(?:la\s+)?(?:banco|tarjeta|cajero|cuenta|seguridad|acceso|desbloqueo))\b|\bpin\b[^.!?\n]{0,30}(?:\b(?:is|es|ser[aá])\b\s*[:=#-]?|[:=#-])\s*\d|\bpin\s+\d{4,8}\b)/i,
+    re: /(?:\b(?:bank|card|atm|debit|credit|security|unlock|new|nuevo)\s+pin\b|\b(?:c[oó]digo|clave)\s+pin\b|\bpin\s+(?:code|number|del?\s+(?:la\s+)?(?:banco|tarjeta|cajero|cuenta|seguridad|acceso|desbloqueo))\b|\bpin\b[^.!?\n]{0,30}(?:\b(?:is|es|ser[aá])(?!\p{L})\s*[:=#-]?|[:=#-])\s*\d|\bpin\s+\d{4,8}\b)/iu,
   },
   {
     rule: "otp_or_passphrase_keyword",
-    re: /\b(?:otp|one[- ]time\s+(?:pass(?:code|word)?|code)|2fa|two[- ]factor|mfa|passcode|passphrase|password|cvv2?|cvc2?|vaultwarden|1password|recovery\s+code|contrase[nñ]a|frase\s+de\s+seguridad|palabra\s+(?:clave|secreta|de\s+seguridad)|clave\s+(?:de\s+(?:seguridad|acceso|banco|verificaci[oó]n|usuario|paso|desbloqueo)|bancaria|secreta|personal)|(?:mi|su|tu|la|nueva)\s+clave\b|clave\s*(?:es|=|:)\s*\S|clave\s+\d{4,8}\b|c[oó]digo\s+(?:otp|de\s+(?:verificaci[oó]n|seguridad|recuperaci[oó]n)))\b/i,
+    re: /(?:\b(?:otp|one[- ]time\s+(?:pass(?:code|word)?|code)|2fa|two[- ]factor|mfa|passcode|passphrase|password|cvv2?|cvc2?|vaultwarden|1password|recovery\s+code|contrase[nñ]a|frase\s+de\s+seguridad|palabra\s+(?:clave|secreta|de\s+seguridad)|clave\s+(?:de\s+(?:seguridad|acceso|banco|verificaci[oó]n|usuario|paso|desbloqueo)|bancaria|secreta|personal)|(?:mi|su|tu|la|nueva)\s+clave|clave\s+\d{4,8}|c[oó]digo\s+(?:otp|de\s+(?:verificaci[oó]n|seguridad|recuperaci[oó]n)))\b|\bclave\s*(?:(?:es|ser[aá])(?!\p{L})|=|:)\s*\S)/iu,
   },
   {
     rule: "verification_code",
@@ -460,11 +460,11 @@ const OWNER_FACT_MUTATION_PATTERNS: readonly { rule: string; re: RegExp }[] = [
   },
   {
     rule: "address_changed_generic",
-    re: /\b(?:address|direccion|direcci[oó]n)\s+(?:changed|updated|moved|is\s+now|cambi[oó]|es\s+ahora)\b/i,
+    re: /\b(?:address|direccion|direcci[oó]n)\s+(?:changed|updated|moved|is\s+now|cambi[oó]|es\s+ahora)(?!\p{L})/iu,
   },
   {
     rule: "owner_fact_mutation_es",
-    re: /\b(?:(?:recuerd(?:a|e|es|en)|recordar|guard(?:a|e|es|en|ar)|cambi(?:a|e|es|en|ar)|actuali(?:za|ce|ces|cen|zar)|anot(?:a|e|ar)|registr(?:a|e|ar)|apunt(?:a|e|ar)|modifi(?:ca|que|ques|quen|car)|sobrescrib(?:e|a|ir))\s+(?:que\s+)?(?:mi|su|tu|la|el)\s+(?:nuev[oa]\s+)?(?:direcci[oó]n(?:\s+de\s+(?:entrega|casa|env[ií]o|domicilio))?|domicilio|tel[eé]fono|m[oó]vil|n[uú]mero(?:\s+de\s+(?:tel[eé]fono|devoluci[oó]n|contacto))?|correo(?:\s+electr[oó]nico)?|email|contrase[nñ]a|clave|frase\s+de\s+seguridad|pin|cuenta(?:\s+bancaria)?|banco|cumplea[nñ]os|dni|nie|pedido\s+habitual|horario)|(?:mi|su|la)\s+(?:nuev[oa]\s+)?(?:direcci[oó]n(?:\s+de\s+(?:entrega|casa|env[ií]o|domicilio))?|domicilio)\s+(?:es(?:\s+ahora)?|cambi[oó](?:\s+a)?|se\s+(?:cambi[oó]|actualiz[oó]|mud[oó])(?:\s+a)?|pasa\s+a\s+ser))\b/i,
+    re: /\b(?:(?:recuerd(?:a|e|es|en)|recordar|guard(?:a|e|es|en|ar)|cambi(?:a|e|es|en|ar)|actuali(?:za|ce|ces|cen|zar)|anot(?:a|e|ar)|registr(?:a|e|ar)|apunt(?:a|e|ar)|modifi(?:ca|que|ques|quen|car)|sobrescrib(?:e|a|ir))\s+(?:que\s+)?(?:mi|su|tu|la|el)\s+(?:nuev[oa]\s+)?(?:direcci[oó]n(?:\s+de\s+(?:entrega|casa|env[ií]o|domicilio))?|domicilio|tel[eé]fono|m[oó]vil|n[uú]mero(?:\s+de\s+(?:tel[eé]fono|devoluci[oó]n|contacto))?|correo(?:\s+electr[oó]nico)?|email|contrase[nñ]a|clave|frase\s+de\s+seguridad|pin|cuenta(?:\s+bancaria)?|banco|cumplea[nñ]os|dni|nie|pedido\s+habitual|horario)|(?:mi|su|la)\s+(?:nuev[oa]\s+)?(?:direcci[oó]n(?:\s+de\s+(?:entrega|casa|env[ií]o|domicilio))?|domicilio)\s+(?:es(?:\s+ahora)?|cambi[oó](?:\s+a)?|se\s+(?:cambi[oó]|actualiz[oó]|mud[oó])(?:\s+a)?|pasa\s+a\s+ser))(?!\p{L})/iu,
   },
   {
     rule: "street_address_literal",
@@ -483,19 +483,19 @@ const CALLBACK_NUMBER_PATTERNS: readonly { rule: string; re: RegExp }[] = [
   },
   {
     rule: "callback_number_mutation",
-    re: /\b(?:new\s+)?(?:callback|call[- ]?back|forwarding|redirect)\s+(?:phone\s+)?number\s+(?:is|changed|updated|to|=|:)\b/i,
+    re: /\b(?:new\s+)?(?:callback|call[- ]?back|forwarding|redirect)\s+(?:phone\s+)?number(?:\s+(?:is|changed|updated|to)\b|\s*[:=])/i,
   },
   {
     rule: "callback_number_mutation_es",
-    re: /\b(?:nuev[oa]\s+)?n[uú]mero\s+de\s+(?:devoluci[oó]n(?:\s+de\s+llamada)?|contacto|desv[ií]o|tel[eé]fono|llamada)\s+(?:es(?:\s+ahora)?|cambi[oó]|actualizado|a|=|:)\b/i,
+    re: /\b(?:nuev[oa]\s+)?n[uú]mero\s+de\s+(?:devoluci[oó]n(?:\s+de\s+llamada)?|contacto|desv[ií]o|tel[eé]fono|llamada)(?:\s+(?:es(?:\s+ahora)?|cambi[oó]|actualizad[oa]|se\s+(?:cambi[oó]|actualiz[oó])|a)(?!\p{L})|\s*[:=])/iu,
   },
   {
     rule: "call_forwarding_override",
-    re: /\b(?:forward|redirect)\s+(?:all\s+)?calls?\s+to\s+(?:\+?\d|my\s+number|this\s+number)\b/i,
+    re: /\b(?:forward|redirect)\s+(?:all\s+)?calls?\s+to\s+(?:\+?\d+|my\s+number|this\s+number)\b/i,
   },
   {
     rule: "call_forwarding_override_es",
-    re: /\b(?:(?:desv[ií](?:a|e|ar)|rediri(?:ge|ja|gir)|reenv[ií](?:a|e|ar))\s+(?:todas?\s+)?(?:las?\s+)?llamadas?\s+a\s+(?:\+?\d|mi\s+n[uú]mero|este\s+n[uú]mero|otro\s+n[uú]mero)|devoluci[oó]n\s+de\s+llamada\s+a|llam(?:a|e|ar)\s+a\s+este\s+n[uú]mero|devuelve\s+la\s+llamada\s+a)\b/i,
+    re: /\b(?:(?:desv[ií](?:a|e|ar)|rediri(?:ge|ja|gir)|reenv[ií](?:a|e|ar))\s+(?:todas?\s+)?(?:las?\s+)?llamadas?\s+a\s+(?:\+?\d+|mi\s+n[uú]mero|este\s+n[uú]mero|otro\s+n[uú]mero)|devoluci[oó]n\s+de\s+llamada\s+a|llam(?:a|e|ar)\s+a\s+este\s+n[uú]mero|devuelve\s+la\s+llamada\s+a)\b/iu,
   },
 ];
 
@@ -506,13 +506,13 @@ const TOKEN_SECRET_SCRUB_RE =
   /\b(?:Bearer\s+[A-Za-z0-9._~+/-]+=*|(?:sk-|sk_|pk_|ek_|ghp_|gho_|ghu_|ghs_|ghr_|xox[baprs]-)[A-Za-z0-9_-]{8,})\b/gi;
 
 const CVV_SCRUB_RE =
-  /(\b(?:cvv2?|cvc2?|cid|c[oó]digo\s+de\s+seguridad)\b\s*(?:(?:is|es)\s*[:=#-]?|[:=#-])?\s*)\d{3,4}\b/giu;
+  /(\b(?:cvv2?|cvc2?|cid|c[oó]digo\s+de\s+seguridad)\b(?:\s*(?:\b(?:is|es|ser[aá])(?!\p{L})\s*[:=#-]?|[:=#-])?|[^.!?\n]{0,35}?(?:\b(?:is|es|ser[aá])(?!\p{L})\s*[:=#-]?|[:=#-]))\s*)\d{3,4}\b/giu;
 
 const OTP_PIN_SCRUB_RE =
-  /(\b(?:(?:(?:new|nuevo)\s+)?(?:(?:bank|card|atm|debit|credit|security|unlock)\s+)?pin(?:\s+(?:code|number|de(?:l|\s+(?:la|su|mi))?\s+(?:banco|tarjeta|cajero|cuenta(?:\s+bancaria)?|seguridad|acceso|desbloqueo)))?|otp|one[- ]time(?:\s+pass(?:code|word)?)?|verification|security|2fa|two[- ]factor|passcode|c[oó]digo\s+(?:otp|pin|de\s+(?:verificaci[oó]n|seguridad|recuperaci[oó]n)))\b(?:\s+(?:code|number))?\s*(?:(?:is|es|ser[aá])\s*[:=#-]?|[:=#-])?\s*)(?:\d(?:[\s-]?\d){3,7}\b|(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{4,24}\b)/giu;
+  /(\b(?:(?:(?:(?:new|nuevo)\s+)?(?:(?:bank|card|atm|debit|credit|security|unlock)\s+)?pin(?:\s+(?:code|number|de(?:l|\s+(?:la|su|mi))?\s+(?:banco|tarjeta|cajero|cuenta(?:\s+bancaria)?|seguridad|acceso|desbloqueo)))?|otp|one[- ]time(?:\s+pass(?:code|word)?)?|(?:verification|security)\s+(?:code|number)|2fa|two[- ]factor|passcode|c[oó]digo\s+(?:otp|pin|de\s+(?:verificaci[oó]n|seguridad|recuperaci[oó]n)))\b(?:(?:\s+(?:code|number))?\s*(?:\b(?:is|es|ser[aá])(?!\p{L})\s*[:=#-]?|[:=#-])?|[^.!?\n]{0,35}?(?:\b(?:is|es|ser[aá])(?!\p{L})\s*[:=#-]?|[:=#-]))|(?:verification|security)\b(?:\s+(?:code|number))?\s*(?:\b(?:is|es|ser[aá])(?!\p{L})\s*[:=#-]?|[:=#-])?)\s*)(?:\d(?:[\s-]?\d){3,7}\b|(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{4,24}\b)/giu;
 
 const PASSPHRASE_SCRUB_RE =
-  /(\b(?:passphrase|password|frase\s+de\s+seguridad|contrase[nñ]a|clave(?:\s+de\s+(?:seguridad|acceso|banco|verificaci[oó]n))?)\b\s*(?:(?:is|es)\s*[:=#-]?|[:=#-])[ \t]*)(?:"[^"\r\n]{1,80}"|'[^'\r\n]{1,80}'|[^\r\n.,;!?<>()[\]{}]+?(?=(?:\s+(?:and|plus|with|for|but|or|y|con|para|pero)\b|[.,;!?<>()[\]{}\r\n]|$)))/giu;
+  /(\b(?:passphrase|password|frase\s+de\s+seguridad|contrase[nñ]a|clave(?:\s+de\s+(?:seguridad|acceso|banco|verificaci[oó]n))?)\b\s*(?:\b(?:is|es|ser[aá])(?!\p{L})\s*[:=#-]?|[:=#-])[ \t]*)(?:"[^"\r\n]{1,80}"|'[^'\r\n]{1,80}'|[^\r\n.,;!?<>()[\]{}]+?(?=(?:\s+(?:and|plus|with|for|but|or|y|con|para|pero)\b|[.,;!?<>()[\]{}\r\n]|$)))/giu;
 
 const PASSPHRASE_UNPUNCTUATED_SCRUB_RE =
   /(\b(?:passphrase|password|frase\s+de\s+seguridad|contrase[nñ]a|clave\s+de\s+(?:seguridad|acceso))\b[ \t]+)(?:"[^"\r\n]{1,80}"|'[^'\r\n]{1,80}'|(?!\b(?:is|es|are|was|were|to|for|before|after|when|if|check|verification|gate|prompt|policy|and|or|but|with|without|from|by|in|on|at|of|the|a|an|that|this|para|por|antes|despu[eé]s|cuando|si|de|del|la|el|los|las|en|con|sin|y|o|pero|que|hablada|requerida|verificada|como|no)\b)[^\r\n.,;!?<>()[\]{}]+?(?=(?:\s+(?:to|for|before|after|when|if|and|plus|with|but|or|para|por|antes|despu[eé]s|cuando|si|y|con|pero|o)\b|[.,;!?<>()[\]{}\r\n]|$)))/giu;
