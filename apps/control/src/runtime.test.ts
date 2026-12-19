@@ -51,6 +51,7 @@ import {
 } from "@overseer/provider-openai";
 import { fetchLocalWeather, type WeatherObservation } from "./local-weather.ts";
 import { createOperatorRuntime } from "./runtime.ts";
+import { PhoneLineControlBridge } from "./phone-line-control.ts";
 import {
   BRAIN_PROJECT_ID,
   brainFromEnvironment,
@@ -846,6 +847,9 @@ async function localCallFixture(
     operators: manager,
     openAiRealtime: gateway,
     authenticate: () => ({ kind: "device", deviceId }),
+    ...(behavior.sessionChannel === "phone_call"
+      ? { phoneLineControl: new PhoneLineControlBridge({ authorizedDeviceId: deviceId }) }
+      : {}),
     ...options,
   });
   const { call } = androidCallTransport(runtime);

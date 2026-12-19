@@ -1077,7 +1077,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
   const ownsPhoneLineControl = !options.phoneLineControl;
   const phoneLineControl =
     options.phoneLineControl ?? new PhoneLineControlBridge({ onError: options.onError });
-  phoneLineControl.setLiveSettingsProvider(() => {
+  phoneLineControl.setLiveSettingsProvider?.(() => {
     try {
       const current = ledger.phoneLineSettings();
       return {
@@ -3155,7 +3155,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             } else if (typeof ownerPassphrase === "string") {
               await phoneLinePassphrase.setPassphrase(ownerPassphrase);
             }
-            phoneLineControl.notifySettingsUpdated({
+            phoneLineControl.notifySettingsUpdated?.({
               revision: saved.revision,
               answerRingDelay: saved.answerRingDelay,
               audioBackend: saved.audioBackend,
