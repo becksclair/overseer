@@ -1621,8 +1621,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     providerSessionId: string;
     /** All provider session IDs belonging to this logical call across Analysis swaps and media recoveries. */
     providerSessionIds?: Set<string>;
-    /** The restored assistant can paraphrase RAM-only pins on any turn of this provider session. */
-    hasPinnedContext?: boolean;
     toolContext?: OpenAiCallRequest["toolContext"];
     ownerEventId: string | null;
     owner: "desktop" | "android";
@@ -3330,6 +3328,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     recovering: boolean,
     transcriptEpoch = connection.connectionEpoch,
   ) => {
+    // A replacement media provider does not inherit the ephemeral Analysis Brain.
+    void analysisCoordinator?.exit(sessionId).catch((error: unknown) => options.onError?.(error));
     // A call that is only replacing its media keeps its camera, but pauses video metering until
     // the replacement provider leg is ready so disconnected seconds are never billed to the old leg.
     if (!recovering) {
@@ -9756,6 +9756,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       forceExclude?: boolean;
     },
   ) => {
+    // Ingestion policy is not a privacy boundary: even excluded events are durable.
+    if (turn.analysis) return;
     const preSanitized = optionsOverride?.preSanitized === true;
     const turnId = voiceTurnId(turn.providerSessionId, turn.role, turn.startMs);
     const phoneEntry =
@@ -9764,10 +9766,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       !preSanitized && phoneEntry
         ? redactLockedPhoneTranscriptSync(turn.text, phoneEntry.gate.authState)
         : turn.text;
-    const connection = openAiConnections.get(turn.voiceSessionId);
     const mustExclude =
-      (turn.role === "assistant" && connection?.hasPinnedContext === true) ||
-      Boolean(turn.visual || turn.analysis || optionsOverride?.forceExclude) ||
+      Boolean(turn.visual || optionsOverride?.forceExclude) ||
       sessionTrustTier(turn.voiceSessionId) !== "owner" ||
       text.includes(REDACTED_PASSPHRASE_MARKER) ||
       (phoneEntry !== undefined &&
@@ -9784,6 +9784,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       }
       return;
     }
+    const connection = openAiConnections.get(turn.voiceSessionId);
     if (!connection || connection.providerSessionId !== turn.providerSessionId) return;
     ledger.appendEvent(
       turn.voiceSessionId,
@@ -9793,7 +9794,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         source: "openai",
         ingestionPolicy: mustExclude ? "exclude" : "eligible",
         type: turn.role === "user" ? "UserTurnFinal" : "AssistantTurnFinal",
-        payload: { turnId, text, ...(turn.analysis ? { analysis: true } : {}) },
+        payload: { turnId, text },
       },
       service.publish,
     );
@@ -9824,6 +9825,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     visual?: boolean;
     analysis?: boolean;
   }): Promise<void> => {
+    if (turn.analysis) return Promise.resolve();
     // Snapshot the gate and locked state synchronously at enqueue time so unregister or unlock
     // races before the async callback runs can NEVER leak raw passphrases or mark them eligible.
     const capturedEntry = phoneTrustSessions.get(turn.voiceSessionId);
@@ -10059,12 +10061,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           ...(change.swapGeneration !== undefined ? { swapGeneration: change.swapGeneration } : {}),
         });
       }
-      // No finding text survives here. Keep restored replies out of call episodes and
-      // Hindsight when the gateway handed off pins; ordinary Q&A-only exits are unchanged.
-      connection.hasPinnedContext =
-        change.swap === "exit" &&
-        !change.forget &&
-        Boolean(analysisCoordinator?.scratchpad.listPins(change.voiceSessionId).length);
       if (change.active) {
         if (options.analysisMode) {
           const enteredEpoch = analysisCoordinator?.enter(

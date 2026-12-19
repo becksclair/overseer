@@ -15,6 +15,7 @@ import { SessionFlightRecorder } from "./analysis-flight-recorder.ts";
 import { SpatialTraceRing } from "./analysis-spatial-trace.ts";
 import { CameraSessions } from "./camera-sessions.ts";
 import { Ledger } from "./ledger.ts";
+import { configureHindsight } from "./hindsight-daemon.ts";
 import { createOperatorRuntime } from "./runtime.ts";
 
 const OPERATOR_MODEL: OperatorModelSelection = {
@@ -395,6 +396,12 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
       },
     );
     expect(reenterToggle.status).toBe(200);
+    expect(
+      runtime.analysisScratchpad!.pin(sessionId, {
+        label: "teardown-pin",
+        summary: "private-hangup",
+      }).ok,
+    ).toBe(true);
     holdNextOffer = Promise.withResolvers<void>();
     const pendingSwap = fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
       method: "POST",
@@ -418,6 +425,9 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
     expect(await hangupRes.json()).toEqual({ closed: true });
     const swapAfterHangup = await pendingSwap;
     expect(swapAfterHangup.ok).toBe(false);
+    expect(runtime.analysisScratchpad!.listPins(sessionId)).toEqual([]);
+    expect(runtime.getAnalysisExitTakeaway(sessionId)).toBeUndefined();
+    expect(ledger.database.serialize().toString()).not.toContain("private-hangup");
     expect(cameraClosedSessions).toEqual([sessionId]);
     expect(spatialTrace.query(sessionId, {}).retained).toBe(0);
     expect(
@@ -628,7 +638,7 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
     expect(enterSwap.status).toBe(200);
 
     // Emit realistic bare Dolores announcement + spoken Analysis Q&A turns on sockets[1]
-    // so session_events records real UserTurnFinal/AssistantTurnFinal (with analysis: true).
+    // Private turns must not advance the ordinary dialogue timeline.
     const analysisSocket = sockets[1]!;
     analysisSocket.emit({
       type: "session.output_transcript.delta",
@@ -951,14 +961,24 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
     let providerSeq = 0;
     let runtimeRef: Awaited<ReturnType<typeof createOperatorRuntime>> | undefined;
 
+    const diagnostics: unknown[] = [];
     const gateway = new OpenAiLiveGateway({
       apiKey: "test-key",
-      onFunctionCall: () => {},
+      onFunctionCall: (call) => {
+        diagnostics.push(call);
+      },
+      onDiagnostic: (event) => diagnostics.push(event),
+      classify: async (req) => {
+        diagnostics.push(req);
+        return "none";
+      },
       timing: {
         userTurnGapMs: 15,
         analysisPhraseGapMs: 15,
         analysisQuestionGapMs: 15,
         assistantTurnGapMs: 15,
+        callEndPlayoutBufferMs: 1,
+        missedDelegationMs: 5,
         reconnectMinMs: 10,
         reconnectMaxMs: 20,
       },
@@ -985,6 +1005,17 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
       },
     });
 
+    const memory = configureHindsight(
+      ledger.database,
+      {
+        OVERSEER_HINDSIGHT_MCP_URL: "http://127.0.0.1/mcp/fixture/",
+        OVERSEER_HINDSIGHT_CAPTURE: "1",
+        OVERSEER_HINDSIGHT_FIXTURE_BANK: "fixture",
+      },
+      (message) => {
+        throw new Error(message);
+      },
+    )!;
     const pinChanges: string[] = [];
     const ephemeralBrain = {
       target: { threadId: "ephemeral-readout" },
@@ -1010,6 +1041,13 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
       openAiRealtime: gateway,
       authenticate: (request) =>
         request.headers.get("authorization") === "Bearer local-token" ? { kind: "admin" } : false,
+      hindsight: {
+        bind: () => ({
+          tools: [],
+          invoke: async () => ({ kind: "unavailable" as const, reason: "fixture" }),
+        }),
+        beginLiveCapture: (id) => memory.beginLiveCapture(id),
+      },
       analysisMode: {
         model: OPERATOR_MODEL,
         onPinsChanged: (id) => pinChanges.push(id),
@@ -1110,11 +1148,18 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
       event_id: "rt-u1",
       start_ms: 100,
       end_ms: 200,
-      delta: "Why did you say that?",
+      delta: "Inspect private-query-41.",
     });
     analysisSocket.emit({ type: "session.input_audio.speech_stopped" });
     await Bun.sleep(80);
 
+    analysisSocket.emit({
+      type: "session.output_transcript.delta",
+      start_ms: 220,
+      end_ms: 221,
+      delta: "private-diagnosis-52",
+    });
+    await Bun.sleep(35);
     expect(readoutSignals).toHaveLength(1);
     expect(readoutSignals[0]).toMatchObject({
       type: "analysis-mode.readout",
@@ -1170,25 +1215,112 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
     expect(runtime.getAnalysisExitTakeaway(sessionId)).toBeUndefined();
     expect(pinChanges).toEqual(mode === "ordinary" ? [] : [sessionId, sessionId]);
 
-    runtime.recordVoiceTurn({
-      voiceSessionId: sessionId,
-      providerSessionId: `live_rt_readout_${providerSeq}`,
-      role: "assistant",
-      startMs: 300,
-      text: mode === "selected" ? "Blue Lantern passed." : "Hello.",
-    });
-    const reply = ledger
+    const speak = (direction: "input" | "output", start: number, delta: string) =>
+      sockets.at(-1)!.emit({
+        type: `session.${direction}_transcript.delta`,
+        start_ms: start,
+        end_ms: start + 1,
+        delta,
+      });
+    const privateData =
+      /private-query-41|private-diagnosis-52|Blue Lantern|Probe succeeded|private-recall-63|private-paraphrase-74|private-action-85|Camera was off/iu;
+    if (mode !== "forget") {
+      speak("input", 300, "private-recall-63");
+      sockets.at(-1)!.emit({
+        type: "session.function_call",
+        name: "end_voice_call",
+        arguments: { reason: "private-action-85" },
+      });
+      speak("output", 305, "private-paraphrase-74");
+      await Bun.sleep(55);
+      expect(ledger.replay(sessionId, 0).events.at(-1)?.payload).toMatchObject({
+        swap: "exit",
+        swapGeneration: 3,
+      });
+      expect(JSON.stringify(gateway.recentDialogue(sessionId, 12))).not.toMatch(privateData);
+      expect(
+        await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            sessionId,
+            connectionEpoch,
+            sdp: "v=0\r\n",
+            supportsAnalysisSwap: true,
+            analysisSwap: "exit",
+            swapGeneration: 3,
+          }),
+        }).then((response) => response.status),
+      ).toBe(200);
+      expect(JSON.stringify(createBodies.at(-1))).not.toMatch(privateData);
+    }
+    expect(JSON.stringify(diagnostics)).not.toMatch(privateData);
+    expect(
+      ledger.database.query("SELECT COUNT(*) AS n FROM brain_transcript_entries").get(),
+    ).toEqual({ n: 0 });
+    expect(ledger.database.query("SELECT * FROM hindsight_live_queue").all()).toEqual([]);
+    speak("input", 400, "ordinary-weather-96");
+    await Bun.sleep(45);
+    speak("output", 420, "ordinary-sunny-107");
+    await Bun.sleep(45);
+    const ordinary = ledger
       .replay(sessionId, 0)
-      .events.findLast((event) => event.type === "AssistantTurnFinal");
-    expect(reply?.ingestionPolicy).toBe(mode === "selected" ? "exclude" : "eligible");
-    runtime.recordVoiceTurn({
+      .events.filter(
+        (event) => event.type === "UserTurnFinal" || event.type === "AssistantTurnFinal",
+      );
+    expect(ordinary.map((event) => event.payload.text)).toEqual([
+      "ordinary-weather-96",
+      "ordinary-sunny-107",
+    ]);
+    // The existing post-swap policy allows only the caller into automatic Hindsight
+    // capture. Both ordinary turns still belong in the task tail and reconnect snapshot.
+    gateway.closeCall(sessionId);
+    expect(ledger.database.query("SELECT sequence FROM hindsight_live_queue").all()).toEqual([
+      { sequence: ordinary[0]!.sequence },
+    ]);
+    const binding = ledger.operatorGeneration(sessionId)!;
+    const { snapshot } = runtime.captureContextSnapshot({
+      snapshotId: "openai-reconnect:clean",
       voiceSessionId: sessionId,
-      providerSessionId: `live_rt_readout_${providerSeq}`,
-      role: "user",
-      startMs: 400,
-      text: "How's the weather?",
+      connectionEpoch,
+      expectedThreadGeneration: binding.threadGeneration,
+      expectedContextEpoch: binding.contextEpoch,
     });
-    expect(ledger.replay(sessionId, 0).events.at(-1)?.ingestionPolicy).toBe("eligible");
+    expect(snapshot.dialogue.map((turn) => turn.text)).toEqual([
+      "ordinary-sunny-107",
+      "ordinary-weather-96",
+    ]);
+    ws.send(
+      JSON.stringify({
+        protocolVersion: 1,
+        sessionId,
+        provider: "openai",
+        connectionEpoch,
+        eventId: "tail-steer-event",
+        commandId: "tail-steer-command",
+        taskId: "tail-task",
+        source: "desktop",
+        ingestionPolicy: "eligible",
+        createdAt: new Date().toISOString(),
+        type: "TaskSteer",
+        payload: { instruction: "Continue the plan", includeTranscriptTail: true },
+      }),
+    );
+    for (let i = 0; i < 100 && !operator.actions.length; i++) await Bun.sleep(10);
+    expect(operator.actions[0]).toMatchObject({
+      kind: "prompt",
+      transcriptTail: {
+        items: [
+          { role: "user", text: "ordinary-weather-96" },
+          { role: "assistant", text: "ordinary-sunny-107" },
+        ],
+      },
+    });
+    // Scan all SQLite pages including raw event envelopes, snapshots and dispatch tails.
+    const pages = ledger.database.serialize().toString();
+    expect(pages).toContain("ordinary-sunny-107");
+    expect(pages).not.toMatch(privateData);
+    expect(JSON.stringify([operator.actions, diagnostics])).not.toMatch(privateData);
   });
 
   test("Neon review regressions (P0 #1, P0 #2, P1 #4): swap failure/retry/restore rollback, media-recovery swapGeneration reset, and screen-only disconnect/compaction/camera->screen sync", async () => {

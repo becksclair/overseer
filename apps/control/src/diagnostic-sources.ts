@@ -25,9 +25,15 @@ export function noteBrain({ type, threadId, commandId, ...detail }: BrainDiagnos
     session,
     task: commandId,
     ...(!session && { thread: threadId }),
-    ...(isAnalysisThread && { analysis: true }),
-    ...rest,
-    // Ephemeral Analysis Brain prompts, snapshots, and readouts may carry RAM-only affect telemetry; never write them to disk logs.
+    // Provider errors and future diagnostic fields may echo the whole private prompt.
+    ...(isAnalysisThread
+      ? {
+          analysis: true,
+          ...(typeof rest.elapsedMs === "number" && { elapsedMs: rest.elapsedMs }),
+          ...(typeof rest.request === "number" && { request: rest.request }),
+          ...(typeof rest.status === "number" && { status: rest.status }),
+        }
+      : rest),
     ...(text !== undefined &&
       (isAnalysisThread ? { textLength: typeof text === "string" ? text.length : 0 } : { text })),
     ...(background !== undefined &&

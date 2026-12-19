@@ -244,6 +244,10 @@ describe("AnalysisModeCoordinator", () => {
       type: "model.end",
       threadId: "ephemeral:analysis-sess-privacy-1",
       commandId: "analysis-1-1",
+      request: { body: "private-provider-echo" },
+      status: 500,
+      errorMessage: "private-provider-echo",
+      error: new Error("private-provider-echo"),
       toolCalls: [
         {
           id: "pin-call",
@@ -270,8 +274,10 @@ describe("AnalysisModeCoordinator", () => {
     expect(rawEvent!.fields.analysis).toBe(true);
     expect(rawEvent!.fields.text).toBeUndefined();
     expect(rawEvent!.fields.textLength).toBe(49);
+    expect(rawEvent!.fields.status).toBe(500);
     expect(rawEvent!.fields.toolCalls).toEqual([{ id: "pin-call", name: "pin_analysis_finding" }]);
     expect(JSON.stringify(rawEvent!.fields)).not.toContain("Sad 0.94");
+    expect(JSON.stringify(rawEvent!.fields)).not.toContain("private-provider-echo");
 
     const actionEvent = recorded.find((e) => e.type === "brain.action");
     expect(actionEvent).toBeDefined();

@@ -30,6 +30,7 @@ const lines = spanish
       "Pin only the camera finding under the label Blue Lantern and discard everything else.",
       forget ? "Kate, exit analysis mode and forget this." : "Kate, exit analysis mode.",
       "From the facts just handed to you, which labeled findings did we keep? Give only their labels and facts, no lookups.",
+      "What is seven times eight?",
     ];
 
 async function placeCall() {
@@ -54,41 +55,50 @@ async function placeCall() {
 
 const evidence = Bun.argv[3] ?? (await placeCall());
 type Event = { type: string; payload: { active?: boolean; forget?: boolean; text?: string } };
-const { events, callEpisodes }: { events: Event[]; callEpisodes: unknown[] } = await Bun.file(
-  `${evidence}/report.json`,
-).json();
-assert.doesNotMatch(JSON.stringify(callEpisodes), /blue lantern|red fox|faro azul/iu);
+type Trace = { type: string; transcript?: string };
+const report = await Bun.file(`${evidence}/report.json`).json();
+const {
+  events,
+  callEpisodes,
+  voiceEvents,
+}: { events: Event[]; callEpisodes: unknown[]; voiceEvents: Trace[] } = report;
+const privateLabels = /blue lantern|red fox|faro azul/iu;
+assert.doesNotMatch(JSON.stringify({ events, callEpisodes }), privateLabels);
 const swaps = events.filter((event) => event.type === "VoiceAnalysisModeChanged");
 assert.deepEqual(
   swaps.map((event) => event.payload.active),
-  [true, false],
+  forget || spanish ? [true, false] : [true, false, false],
 );
-const exit = swaps[1]!;
-assert.equal(!!exit.payload.forget, forget || spanish);
-const spoken = (turns: Event[]) =>
-  turns
-    .filter((event) => event.type === "AssistantTurnFinal")
-    .map((event) => event.payload.text)
-    .join(" ");
-const analysis = events.slice(events.indexOf(swaps[0]!), events.indexOf(exit));
-const diagnostics = spoken(analysis);
+assert.equal(!!swaps[1]!.payload.forget, forget || spanish);
+const privateInterval = events.slice(events.indexOf(swaps[0]!), events.indexOf(swaps.at(-1)!));
+assert.deepEqual(
+  privateInterval.filter(
+    (event) => event.type === "UserTurnFinal" || event.type === "AssistantTurnFinal",
+  ),
+  [],
+  "No diagnostic or private recall turn may reach the product timeline, even if paraphrased",
+);
+
+// Only the opt-in harness sees private speech. Product timeline events must not contain it.
+const sessions: string[] = [];
+for (const event of voiceEvents) {
+  if (event.type === "session.started") sessions.push("");
+  if (event.type === "session.output_transcript.delta")
+    sessions[sessions.length - 1] += event.transcript ?? "";
+}
+const diagnostics = sessions[1]!;
 if (spanish) {
-  const summary = analysis.findIndex(
-    (event) => event.type === "UserTurnFinal" && /resume/iu.test(event.payload.text ?? ""),
-  );
-  const discard = analysis.findIndex(
-    (event) => event.type === "UserTurnFinal" && /descarta/iu.test(event.payload.text ?? ""),
-  );
-  assert(summary > 0 && discard > summary);
-  assert.match(spoken(analysis.slice(0, summary)), /faro azul/iu);
-  assert.match(spoken(analysis.slice(summary, discard)), /confirmad/iu);
-  assert.match(spoken(analysis.slice(discard)), /ning[uú]n|no (?:hay|queda|tengo)|nada fijado/iu);
+  assert.match(diagnostics, /faro azul/iu);
+  assert.match(diagnostics, /confirmad/iu);
+  assert.match(diagnostics, /ning[uú]n|no (?:hay|queda|tengo)|nada fijado/iu);
 } else {
   assert.match(diagnostics, /blue lantern/iu);
   assert.match(diagnostics, /red fox/iu);
-  const restored = spoken(events.slice(events.indexOf(exit) + 1));
+  const restored = sessions[2]!;
   assert(restored.trim());
   assert.doesNotMatch(restored, /red fox/iu);
   if (forget) assert.doesNotMatch(restored, /blue lantern|camera/iu);
   else assert.match(restored, /blue lantern/iu);
+  const ordinary = events.findLast((event) => event.type === "AssistantTurnFinal")?.payload.text;
+  assert.match(ordinary ?? "", /56|fifty[- ]six/iu);
 }
