@@ -367,4 +367,175 @@ describe("OpenAiInstantConnectClient", () => {
     expect(capped.events).toHaveLength(1);
     expect(capped.truncated).toBe(true);
   });
+
+  test("rejects path traversal and control characters in ticket and session identifiers", async () => {
+    const client = new OpenAiInstantConnectClient({
+      apiKey: "sk-test-secret-1234567890",
+      fetch: async () => {
+        throw new Error("fetch must not be called for invalid identifiers");
+      },
+    });
+
+    const invalidIds = [".", "..", "foo..bar", "id/sub", "id?q=1", "id#frag", "id\x00x", "id.txt"];
+    for (const badId of invalidIds) {
+      await expect(
+        client.refreshTicket({ ticketId: badId, sdp: SAMPLE_OFFER_SDP }),
+      ).rejects.toMatchObject({ code: "invalid_input" });
+      await expect(client.revokeTicket(badId)).rejects.toMatchObject({ code: "invalid_input" });
+      expect(() => buildInstantConnectSidebandUrl(badId)).toThrow(InstantConnectError);
+      expect(
+        extractInstantConnectStartedSession({
+          type: "session.started",
+          session: { id: badId },
+        }),
+      ).toBeNull();
+    }
+  });
+
+  test("refreshTicket validates session.model, preserves dcid on wire, and switches startupMode when session omitted", async () => {
+    const bodies: unknown[] = [];
+    const client = new OpenAiInstantConnectClient({
+      apiKey: "sk-test-secret-1234567890",
+      now: () => 1_797_700_000_000,
+      fetch: async (_input, init) => {
+        bodies.push(init?.body ? JSON.parse(String(init.body)) : undefined);
+        return new Response(
+          JSON.stringify({
+            id: "REPLACED_TICKET_201",
+            expires_at: 1_797_718_000,
+            transport: { type: "webrtc", sdp: REPLACEMENT_ANSWER_SDP },
+          }),
+          { status: 201, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+
+    await expect(
+      client.refreshTicket({
+        ticketId: "ticket_orig",
+        sdp: SAMPLE_OFFER_SDP,
+        session: { model: "   " },
+      }),
+    ).rejects.toMatchObject({ code: "invalid_input" });
+
+    const refreshed = await client.refreshTicket({
+      ticketId: "ticket_orig",
+      sdp: SAMPLE_OFFER_SDP,
+      existingTicket: {
+        id: "ticket_orig",
+        answerSdp: SAMPLE_ANSWER_SDP,
+        createdAtMs: 1_797_687_583_000,
+        dcid: 4,
+        startupMode: "auto",
+      },
+    });
+
+    expect(bodies).toEqual([
+      {
+        transport: {
+          type: "webrtc",
+          sdp: SAMPLE_OFFER_SDP,
+          dcid: 4,
+        },
+      },
+    ]);
+    expect(refreshed.outcome).toBe("replaced");
+    expect(refreshed.ticket.dcid).toBe(4);
+    expect(refreshed.ticket.startupMode).toBe("server");
+  });
+
+  test("redacts escaped/inline SDP fragments and Bearer tokens with base64 padding or trailing punctuation", async () => {
+    const rawJsonBody = JSON.stringify({
+      detail: `Auth Bearer tok+/abc== and Bearer key-end- rejected for offer: ${SAMPLE_OFFER_SDP}`,
+    });
+    const client = new OpenAiInstantConnectClient({
+      apiKey: "sk-test-secret-1234567890",
+      fetch: async () => new Response(rawJsonBody, { status: 400 }),
+    });
+
+    let caught: unknown;
+    try {
+      await client.createTicket({ sdp: SAMPLE_OFFER_SDP });
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(InstantConnectError);
+    const err = caught as InstantConnectError;
+    expect(err.message).not.toContain("tok+/abc==");
+    expect(err.message).not.toContain("==");
+    expect(err.message).not.toContain("key-end-");
+    expect(err.message).not.toContain("supersecreticepassword123456");
+    expect(err.message).not.toContain("AA:BB:CC:DD");
+    expect(err.message).not.toContain("192.168.1.10");
+    expect(err.message).not.toContain("v=0");
+
+    const inlineSanitized = sanitizeInstantConnectDetail(
+      "Inline failure Bearer base64Token+/== with v=0 and a=ice-pwd:secret999 a=ice-ufrag:ufrag1 a=fingerprint:sha-256 11:22:33 a=candidate:1 1 UDP 99 10.20.30.40 5000 typ host",
+    );
+    expect(inlineSanitized).not.toContain("base64Token");
+    expect(inlineSanitized).not.toContain("==");
+    expect(inlineSanitized).not.toContain("secret999");
+    expect(inlineSanitized).not.toContain("ufrag1");
+    expect(inlineSanitized).not.toContain("11:22:33");
+    expect(inlineSanitized).not.toContain("10.20.30.40");
+    expect(inlineSanitized).not.toContain("v=0");
+  });
+
+  test("computeBriefingDelta avoids mid-line prefix slicing, guards NaN maxCharsPerEvent, and preserves UTF-16 surrogate pairs", () => {
+    const midLine = computeBriefingDelta("PR 4", "PR 42 failed", {
+      eventIdFactory: (i) => `mid_${i}`,
+    });
+    expect(midLine.hasDelta).toBe(true);
+    expect(midLine.deltaText).toBe("PR 42 failed");
+    expect(midLine.events[0]!.content).toBe("PR 42 failed");
+
+    const longBody = Array.from({ length: 120 }, (_, i) => `Item ${i}: status changed`).join("\n");
+    const nanChunked = computeBriefingDelta("Start", `Start\n${longBody}`, {
+      maxCharsPerEvent: Number.NaN,
+      eventIdFactory: (i) => `nan_${i}`,
+    });
+    expect(nanChunked.events.length).toBeGreaterThan(1);
+    for (const ev of nanChunked.events) {
+      expect(ev.content.length).toBeLessThanOrEqual(MAX_INSTANT_CONNECT_THINKING_APPEND_CHARS);
+    }
+
+    // Build an unbroken string where index 64 falls right in the middle of a surrogate pair (63 ASCII + emoji pairs).
+    const emojiWall = `${"a".repeat(63)}${"🚀".repeat(40)}`;
+    const surrogateSafe = computeBriefingDelta(undefined, emojiWall, {
+      maxCharsPerEvent: 64,
+      eventIdFactory: (i) => `emoji_${i}`,
+    });
+    expect(surrogateSafe.events.length).toBeGreaterThan(1);
+    for (const ev of surrogateSafe.events) {
+      expect(ev.content.length).toBeLessThanOrEqual(64);
+      const last = ev.content.charCodeAt(ev.content.length - 1);
+      const first = ev.content.charCodeAt(0);
+      expect(last >= 0xd800 && last <= 0xdbff).toBe(false);
+      expect(first >= 0xdc00 && first <= 0xdfff).toBe(false);
+    }
+    expect(surrogateSafe.events.map((e) => e.content).join("")).toBe(emojiWall);
+  });
+
+  test("revokeTicket handles HTTP 405 and 501 cleanly without throwing http_error", async () => {
+    const statuses = [405, 501];
+    let index = 0;
+    const client = new OpenAiInstantConnectClient({
+      apiKey: "sk-test-secret-1234567890",
+      fetch: async () => new Response(null, { status: statuses[index++]! }),
+    });
+
+    expect(await client.revokeTicket("ticket_405")).toEqual({
+      ticketId: "ticket_405",
+      revoked: false,
+      alreadyGone: false,
+      status: 405,
+    });
+    expect(await client.revokeTicket("ticket_501")).toEqual({
+      ticketId: "ticket_501",
+      revoked: false,
+      alreadyGone: false,
+      status: 501,
+    });
+  });
 });

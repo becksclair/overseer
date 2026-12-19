@@ -16,10 +16,13 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.regex.Pattern;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CountDownLatch;
@@ -51,10 +54,22 @@ public final class WearPhoneService extends WearableListenerService {
     private static final int MAX_MESSAGES_HTTP_BYTES = 2 * 1024 * 1024;
     private static final String CALLS = "/v1/openai/calls";
     private static final String CONNECTIONS = "/v1/openai/connections";
+    private static final Pattern TICKET_ID_PATTERN = Pattern.compile("^[A-Za-z0-9_-]{1,256}$");
+    private static final int MAX_TRACKED_WARM_TICKETS = 64;
+    // Maps "node\0session\0call" -> ticketId; accessed on Network.IO.
+    private static final Map<String, String> warmTickets = new LinkedHashMap<>(16, 0.75f, true) {
+        @Override protected boolean removeEldestEntry(Map.Entry<String, String> eldest) {
+            return size() > MAX_TRACKED_WARM_TICKETS;
+        }
+    };
     // Access to the bootstrap socket and retries is serialized on io.
     private static Bootstrap control;
     private static String monitored;
     private static volatile String negotiatingSession;
+
+    interface WarmTicketDeleter {
+        void delete(String path) throws Exception;
+    }
 
     static boolean negotiating(String session) { return session.equals(negotiatingSession); }
 
@@ -85,6 +100,7 @@ public final class WearPhoneService extends WearableListenerService {
                     }
                 }
                 clearCredential.call();
+                warmTickets.clear();
                 WearCallBinding remaining = binding(c);
                 prefs(c).edit().clear().apply();
                 if (remaining != null) {
@@ -157,8 +173,8 @@ public final class WearPhoneService extends WearableListenerService {
                     response = WearProtocol.OFFER.equals(path)
                         ? offer(app, device, node, session, call, body.getString("sdp"))
                         : WearProtocol.WARM_OFFER.equals(path)
-                            ? warmOffer(device, session, call, body.getString("sdp"))
-                            : end(app, device, node, session, call);
+                            ? warmOffer(device, node, session, call, body.getString("sdp"))
+                            : end(app, device, node, session, call, body.optString("ticketId", ""));
                 }
             } catch (Exception e) {
                 String problem = e instanceof WristError ? e.getMessage() :
@@ -460,14 +476,60 @@ public final class WearPhoneService extends WearableListenerService {
     }
 
     static boolean isAudioOnlyWatchSdp(String sdp) {
-        if (sdp == null || !sdp.startsWith("v=0")) return false;
-        return !sdp.startsWith("m=video ")
-            && !sdp.contains("\nm=video ")
-            && !sdp.contains("\rm=video ");
+        if (sdp == null) return false;
+        String lower = sdp.toLowerCase(Locale.ROOT);
+        if (!(lower.startsWith("v=0\r\n") || lower.startsWith("v=0\n") || lower.startsWith("v=0\r"))) {
+            return false;
+        }
+        boolean hasAudio = lower.contains("\nm=audio ") || lower.contains("\rm=audio ");
+        boolean hasVideo = lower.startsWith("m=video ")
+            || lower.contains("\nm=video ")
+            || lower.contains("\rm=video ");
+        return hasAudio && !hasVideo;
+    }
+
+    static boolean isValidTicketId(String ticketId) {
+        return ticketId != null && TICKET_ID_PATTERN.matcher(ticketId).matches();
+    }
+
+    private static String warmTicketKey(String node, String session, String call) {
+        return node + "\0" + session + "\0" + call;
+    }
+
+    static void trackWarmTicket(String node, String session, String call, String ticketId) {
+        if (node == null || session == null || call == null || !isValidTicketId(ticketId)) return;
+        warmTickets.put(warmTicketKey(node, session, call), ticketId);
+    }
+
+    static void clearTrackedWarmTicketsForTest() {
+        warmTickets.clear();
+    }
+
+    static String resolveWarmTicketForEnd(String node, String session, String call, String requestTicketId) {
+        String tracked = (node != null && session != null && call != null)
+            ? warmTickets.remove(warmTicketKey(node, session, call))
+            : null;
+        if (isValidTicketId(requestTicketId)) return requestTicketId;
+        return isValidTicketId(tracked) ? tracked : null;
+    }
+
+    static boolean revokeWarmTicket(WarmTicketDeleter deleter, String ticketId) throws Exception {
+        if (!isValidTicketId(ticketId)) return false;
+        String path = CONNECTIONS + "/" + SecureCredentialPlugin.encodePathComponent(ticketId);
+        try {
+            deleter.delete(path);
+            return true;
+        } catch (SecureCredentialPlugin.HttpStatusException status) {
+            if (status.code == 401 || status.code == 403 || status.code == 404
+                || status.code == 405 || status.code == 410 || status.code == 501) {
+                return false;
+            }
+            throw status;
+        }
     }
 
     private static JSONObject warmOffer(SecureCredentialPlugin.DeviceConfig device,
-                                        String session, String call, String sdp) throws Exception {
+                                        String node, String session, String call, String sdp) throws Exception {
         if (!SecureCredentialPlugin.isValidOpenAiSdp(sdp) || !isAudioOnlyWatchSdp(sdp))
             throw new WristError("Invalid watch audio-only warm offer.");
         JSONObject item = request(device, "/v1/sessions/" + SecureCredentialPlugin.encodePathComponent(session), "GET", null);
@@ -495,12 +557,24 @@ public final class WearPhoneService extends WearableListenerService {
             .put("sessionId", session)
             .put("callId", call)
             .put("sdp", remote);
-        if (answer.has("ticketId") && !answer.isNull("ticketId"))
-            result.put("ticketId", answer.getString("ticketId"));
+        String ticketId = null;
+        if (answer.has("ticketId") && !answer.isNull("ticketId")) {
+            ticketId = answer.getString("ticketId");
+            result.put("ticketId", ticketId);
+        }
         if (answer.has("expiresAtMs") && !answer.isNull("expiresAtMs"))
             result.put("expiresAtMs", answer.getLong("expiresAtMs"));
-        if (bytes(result).length > MAX_WEAR_BYTES)
+        if (bytes(result).length > MAX_WEAR_BYTES) {
+            if (isValidTicketId(ticketId)) {
+                try {
+                    revokeWarmTicket(path -> request(device, path, "DELETE", null), ticketId);
+                } catch (Exception ignored) {}
+            }
             throw new WristError("Warm voice service answer is too large.");
+        }
+        if (isValidTicketId(ticketId)) {
+            trackWarmTicket(node, session, call, ticketId);
+        }
         return result;
     }
 
@@ -565,7 +639,8 @@ public final class WearPhoneService extends WearableListenerService {
     }
 
     private static JSONObject end(Context c, SecureCredentialPlugin.DeviceConfig device, String node,
-                                  String session, String call) throws Exception {
+                                  String session, String call, String requestTicketId) throws Exception {
+        String warmTicketId = resolveWarmTicketForEnd(node, session, call, requestTicketId);
         WearCallBinding saved = binding(c);
         if (saved != null && saved.matches(node, session, call)) {
             try {
@@ -574,6 +649,13 @@ public final class WearPhoneService extends WearableListenerService {
                 monitorIfNeeded(c, saved);
                 throw failure;
             }
+            if (warmTicketId != null) {
+                revokeWarmTicket(path -> request(device, path, "DELETE", null), warmTicketId);
+            }
+            return new JSONObject().put("closed", true);
+        }
+        if (warmTicketId != null) {
+            revokeWarmTicket(path -> request(device, path, "DELETE", null), warmTicketId);
         }
         return new JSONObject().put("closed", true);
     }

@@ -22,7 +22,8 @@ export const CALL_CONNECT_LATENCY_METRICS = [
 ] as const;
 export type CallConnectLatencyMetricKey = (typeof CALL_CONNECT_LATENCY_METRICS)[number];
 
-const nonNegativeMsSchema = z.number().finite().nonnegative();
+const MAX_NON_NEGATIVE_MS = Math.floor(Number.MAX_SAFE_INTEGER / 100);
+const nonNegativeMsSchema = z.number().finite().nonnegative().max(MAX_NON_NEGATIVE_MS);
 
 export const callConnectStageTimestampsSchema = z
   .object({
@@ -105,7 +106,9 @@ export interface CallConnectLatencyFilter {
 export type CallConnectLatencyDeltas = Pick<CallConnectLatencySample, CallConnectLatencyMetricKey>;
 
 function roundMs(value: number): number {
-  return Math.round(value * 100) / 100;
+  if (!Number.isFinite(value)) return value;
+  if (Math.abs(value) > MAX_NON_NEGATIVE_MS) return value + 0;
+  return Math.round(value * 100) / 100 + 0;
 }
 
 function isFiniteNonNegative(value: number | undefined): value is number {

@@ -191,4 +191,39 @@ describe("call-latency protocol contract", () => {
     expect(comparison.deltas.tapToSessionStartedMs.p50DeltaMs).toBe(-1250);
     expect(comparison.deltas.tapToSessionStartedMs.p50ReductionPct).toBe(65.79);
   });
+
+  test("caps extreme millisecond values against overflow and normalizes -0 to +0", () => {
+    expect(() =>
+      callConnectLatencySampleSchema.parse({
+        ...makeSample(),
+        tapToFirstAudioMs: 1e308,
+      }),
+    ).toThrow();
+
+    expect(() =>
+      callConnectLatencySampleSchema.parse({
+        ...makeSample(),
+        tapToFirstAudioMs: Number.MAX_SAFE_INTEGER,
+      }),
+    ).toThrow();
+
+    const zeroStats = calculateLatencyMetricStats([-0]);
+    expect(Object.is(zeroStats.minMs, 0)).toBe(true);
+    expect(Object.is(zeroStats.p50Ms, 0)).toBe(true);
+    expect(Object.is(zeroStats.p95Ms, 0)).toBe(true);
+    expect(Object.is(zeroStats.maxMs, 0)).toBe(true);
+
+    const hugeStats = calculateLatencyMetricStats([1e308]);
+    expect(Number.isFinite(hugeStats.minMs)).toBe(true);
+    expect(Number.isFinite(hugeStats.p50Ms)).toBe(true);
+    expect(Number.isFinite(hugeStats.maxMs)).toBe(true);
+
+    const deltas = computeCallConnectLatencyDeltas({
+      tapAtMs: -0,
+      offerReadyAtMs: -0,
+      answerAppliedAtMs: -0,
+    });
+    expect(Object.is(deltas.tapToOfferReadyMs, 0)).toBe(true);
+    expect(Object.is(deltas.offerToAnswerAppliedMs, 0)).toBe(true);
+  });
 });

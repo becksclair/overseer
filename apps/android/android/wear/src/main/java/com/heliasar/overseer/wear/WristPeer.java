@@ -2,9 +2,13 @@ package com.heliasar.overseer.wear;
 
 import android.content.Context;
 import android.os.Handler;
+import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Log;
 import com.heliasar.overseer.media.OpenAiRtcPeer;
+import java.util.Locale;
+import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 import livekit.org.webrtc.audio.JavaAudioDeviceModule;
 import org.json.JSONException;
@@ -44,7 +48,8 @@ final class WristPeer extends OpenAiRtcPeer {
 
         boolean isValidAt(long wallNowMs, long safetyMarginMs) {
             if (!isAudioOnlySdp(answerSdp)) return false;
-            return expiresAtMs <= 0L || wallNowMs < (expiresAtMs - Math.max(0L, safetyMarginMs));
+            if (expiresAtMs <= 0L) return false;
+            return wallNowMs < (expiresAtMs - Math.max(0L, safetyMarginMs));
         }
     }
 
@@ -132,11 +137,18 @@ final class WristPeer extends OpenAiRtcPeer {
         default void onLatencyUpdated(LatencySnapshot latency) {}
     }
 
+    interface PhoneTransport {
+        void request(String path, JSONObject body, int timeoutSeconds, BiConsumer<JSONObject, Exception> onComplete);
+    }
+
     private final Context app;
+    private final Handler mainHandler;
     private final WearCallService.State binding;
     private final Listener listener;
     private final LongSupplier elapsedClock;
     private final LongSupplier wallClock;
+    private final PhoneTransport phoneTransport;
+    private final Consumer<Runnable> mainDispatcher;
 
     private ConnectMode connectMode = ConnectMode.DIRECT;
     private String fallbackReason;
@@ -146,15 +158,18 @@ final class WristPeer extends OpenAiRtcPeer {
     private long channelOpenAtMs = -1L;
     private long sessionStartedAtMs = -1L;
 
+    private boolean opened;
     private boolean warmOfferInFlight;
     private boolean activateRequested;
     private String localOfferSdp;
     private WarmTicket warmTicket;
+    private String warmTicketId;
+    private boolean warmTicketIssued;
     private boolean offerSent;
     private boolean ended;
 
     WristPeer(Context app, Handler main, WearCallService.State binding, Listener listener) {
-        this(app, main, binding, listener, WristPeer::defaultElapsedRealtimeMs, System::currentTimeMillis);
+        this(app, main, binding, listener, WristPeer::defaultElapsedRealtimeMs, System::currentTimeMillis, null, null);
     }
 
     private static long defaultElapsedRealtimeMs() {
@@ -173,20 +188,54 @@ final class WristPeer extends OpenAiRtcPeer {
         LongSupplier elapsedClock,
         LongSupplier wallClock
     ) {
+        this(app, main, binding, listener, elapsedClock, wallClock, null, null);
+    }
+
+    WristPeer(
+        Context app,
+        Handler main,
+        WearCallService.State binding,
+        Listener listener,
+        LongSupplier elapsedClock,
+        LongSupplier wallClock,
+        PhoneTransport phoneTransport,
+        Consumer<Runnable> mainDispatcher
+    ) {
         super(main, true);
         this.app = app;
+        this.mainHandler = main;
         this.binding = binding;
         this.listener = listener;
         this.elapsedClock = elapsedClock;
         this.wallClock = wallClock;
+        this.phoneTransport = phoneTransport;
+        this.mainDispatcher = mainDispatcher;
     }
 
     /** Ensures watch offers and answers remain strictly audio-only. */
     static boolean isAudioOnlySdp(String sdp) {
-        if (sdp == null || !sdp.startsWith("v=0")) return false;
-        return !sdp.startsWith("m=video ")
-            && !sdp.contains("\nm=video ")
-            && !sdp.contains("\rm=video ");
+        if (sdp == null) return false;
+        String lower = sdp.toLowerCase(Locale.ROOT);
+        if (!(lower.startsWith("v=0\r\n") || lower.startsWith("v=0\n") || lower.startsWith("v=0\r"))) {
+            return false;
+        }
+        boolean hasAudio = lower.contains("\nm=audio ") || lower.contains("\rm=audio ");
+        boolean hasVideo = lower.startsWith("m=video ")
+            || lower.contains("\nm=video ")
+            || lower.contains("\rm=video ");
+        return hasAudio && !hasVideo;
+    }
+
+    static JSONObject buildEndRequest(String sessionId, String callId, String ticketId) {
+        JSONObject body = WearPhone.identity(sessionId, callId);
+        if (ticketId != null && !ticketId.isEmpty()) {
+            try {
+                body.put("ticketId", ticketId);
+            } catch (JSONException impossible) {
+                throw new IllegalStateException(impossible);
+            }
+        }
+        return body;
     }
 
     static JSONObject buildOfferRequest(String sessionId, String callId, String offerSdp, boolean warm) {
@@ -215,11 +264,14 @@ final class WristPeer extends OpenAiRtcPeer {
 
     /** Starts a standard direct audio-only call over {@link WearProtocol#OFFER}. */
     void start() {
+        if (ended || peer != null || opened) return;
+        opened = true;
         connectMode = ConnectMode.DIRECT;
         fallbackReason = null;
         activateRequested = true;
         tapAtMs = elapsedClock.getAsLong();
         emitLatency();
+        if (ended) return;
         initialize(app);
         // Wait for session.started on the negotiated channel before opening the microphone.
         open(JavaAudioDeviceModule.builder(app).createAudioDeviceModule(), false, false, true, this::sendOffer);
@@ -230,6 +282,8 @@ final class WristPeer extends OpenAiRtcPeer {
      * microphone and speaker muted until {@link #activateWarm()} is called on user tap.
      */
     void prewarm() {
+        if (ended || peer != null || opened) return;
+        opened = true;
         connectMode = ConnectMode.INSTANT_CONNECT;
         fallbackReason = null;
         warmOfferInFlight = true;
@@ -238,14 +292,16 @@ final class WristPeer extends OpenAiRtcPeer {
     }
 
     /**
-     * Activates a pre-warmed audio-only ticket on user tap without an extra phone/daemon round-trip,
-     * falling back cleanly to {@link WearProtocol#OFFER} if the ticket expired or failed.
+     * Activates a pre-warmed audio-only ticket on user tap without an extra phone/daemon round-trip.
+     * Returns {@code false} if the cached ticket has expired so the caller creates a fresh peer
+     * instead of re-sending stale ICE candidates over {@link WearProtocol#OFFER}.
      */
     boolean activateWarm() {
         if (ended) return false;
         tapAtMs = elapsedClock.getAsLong();
         activateRequested = true;
         emitLatency();
+        if (ended) return false;
 
         if (warmTicket != null) {
             WarmTicket candidate = warmTicket;
@@ -254,7 +310,10 @@ final class WristPeer extends OpenAiRtcPeer {
                 applyWarmAnswer(candidate.answerSdp);
                 return true;
             }
-            return fallbackToDirectOffer("expired");
+            connectMode = ConnectMode.INSTANT_CONNECT_FALLBACK;
+            fallbackReason = "expired";
+            emitLatency();
+            return false;
         }
 
         if (warmOfferInFlight) {
@@ -292,6 +351,8 @@ final class WristPeer extends OpenAiRtcPeer {
         fallbackReason = null;
         warmOfferInFlight = false;
         warmTicket = ticket;
+        warmTicketId = ticket != null ? ticket.ticketId : null;
+        warmTicketIssued = ticket != null;
     }
 
     boolean consumeWarmTicketForTest() {
@@ -317,38 +378,50 @@ final class WristPeer extends OpenAiRtcPeer {
         return false;
     }
 
-    private void sendWarmOffer(String offer) {
+    void sendWarmOffer(String offer) {
+        if (ended) return;
         localOfferSdp = offer;
         if (!isAudioOnlySdp(offer)) {
             warmOfferInFlight = false;
             fallbackReason = "non_audio_sdp";
             listener.onWarmFailed("Watch warm offer must be audio-only.");
-            if (activateRequested) listener.finished("Watch audio offer was invalid.");
+            if (!ended && activateRequested) listener.finished("Watch audio offer was invalid.");
             return;
         }
+        warmOfferInFlight = true;
         JSONObject body = buildOfferRequest(binding.sessionId, binding.callId, offer, true);
-        WearPhone.request(app, binding.nodeId, WearProtocol.WARM_OFFER, body, 20).addOnCompleteListener(task -> {
+        phoneRequest(WearProtocol.WARM_OFFER, body, 20, (reply, error) -> {
             warmOfferInFlight = false;
-            if (ended) return;
-            if (!task.isSuccessful()) {
-                Exception error = task.getException();
+            if (ended) {
+                if (error == null && reply != null && binding.matches(binding.nodeId, reply)) {
+                    endOnPhone(reply.optString("ticketId", ""));
+                }
+                return;
+            }
+            if (error != null) {
                 String detail = error instanceof WearPhone.PhoneError
                     ? error.getMessage() : "Warm offer unavailable.";
                 fallbackReason = "warm_offer_failed";
                 listener.onWarmFailed(detail);
-                if (activateRequested) fallbackToDirectOffer("warm_offer_failed");
+                if (!ended && activateRequested) fallbackToDirectOffer("warm_offer_failed");
                 return;
             }
-            WarmTicket parsed = parseWarmAnswer(binding, task.getResult(), wallClock.getAsLong());
+            WarmTicket parsed = parseWarmAnswer(binding, reply, wallClock.getAsLong());
             if (parsed == null) {
+                if (reply != null && binding.matches(binding.nodeId, reply)) {
+                    String rejectedTicketId = reply.optString("ticketId", "");
+                    if (!rejectedTicketId.isEmpty()) endOnPhone(rejectedTicketId);
+                }
                 fallbackReason = "invalid_warm_answer";
                 listener.onWarmFailed("The phone returned an invalid warm call answer.");
-                if (activateRequested) fallbackToDirectOffer("invalid_warm_answer");
+                if (!ended && activateRequested) fallbackToDirectOffer("invalid_warm_answer");
                 return;
             }
             warmTicket = parsed;
+            warmTicketId = parsed.ticketId;
+            warmTicketIssued = true;
             listener.onWarmReady(parsed.ticketId, parsed.expiresAtMs);
-            if (activateRequested) {
+            if (!ended && activateRequested && warmTicket != null) {
                 WarmTicket ready = warmTicket;
                 warmTicket = null;
                 applyWarmAnswer(ready.answerSdp);
@@ -357,6 +430,7 @@ final class WristPeer extends OpenAiRtcPeer {
     }
 
     private void applyWarmAnswer(String answerSdp) {
+        if (ended) return;
         connectMode = ConnectMode.INSTANT_CONNECT;
         fallbackReason = null;
         offerSent = true;
@@ -369,16 +443,20 @@ final class WristPeer extends OpenAiRtcPeer {
     }
 
     private boolean fallbackToDirectOffer(String reason) {
+        if (ended) return false;
         connectMode = ConnectMode.INSTANT_CONNECT_FALLBACK;
         fallbackReason = reason;
         emitLatency();
-        if (localOfferSdp == null || app == null || binding == null) return false;
+        if (ended || localOfferSdp == null || binding == null || (app == null && phoneTransport == null)) {
+            return false;
+        }
         setAudio(false, true);
         sendOffer(localOfferSdp);
         return true;
     }
 
     private void sendOffer(String offer) {
+        if (ended) return;
         localOfferSdp = offer;
         if (!isAudioOnlySdp(offer)) {
             listener.finished("Watch audio offer was invalid.");
@@ -386,32 +464,63 @@ final class WristPeer extends OpenAiRtcPeer {
         }
         JSONObject body = buildOfferRequest(binding.sessionId, binding.callId, offer, false);
         offerSent = true;
-        WearPhone.request(app, binding.nodeId, WearProtocol.OFFER, body, 60).addOnCompleteListener(task -> {
+        phoneRequest(WearProtocol.OFFER, body, 60, (answer, error) -> {
             if (ended) {
                 // END can reach the phone before OFFER. Retire a late answer against its original ids.
-                if (task.isSuccessful()) endOnPhone();
+                if (error == null) endOnPhone(null);
                 return;
             }
-            if (!task.isSuccessful()) {
-                Exception error = task.getException();
+            if (error != null) {
                 listener.finished(error instanceof WearPhone.PhoneError ? error.getMessage() : "The phone could not connect the call.");
                 return;
             }
-            JSONObject answer = task.getResult();
-            if (!binding.matches(binding.nodeId, answer) || !isAudioOnlySdp(answer.optString("sdp"))) {
+            if (answer == null || !binding.matches(binding.nodeId, answer) || !isAudioOnlySdp(answer.optString("sdp"))) {
                 listener.finished("The phone returned an invalid call answer.");
                 return;
             }
             try {
                 acceptAnswer(answer.optString("sdp"), unused -> {});
-            } catch (RuntimeException error) {
+            } catch (RuntimeException failure) {
                 listener.finished("Unable to connect watch audio.");
             }
         });
     }
 
     @Override protected void mark(String stage) {
-        long now = elapsedClock.getAsLong();
+        final long now = elapsedClock.getAsLong();
+        if (shouldPostStageToMain(stage)) {
+            dispatchToMain(() -> {
+                if (ended) return;
+                applyStageMark(stage, now);
+            });
+            return;
+        }
+        applyStageMark(stage, now);
+    }
+
+    private boolean shouldPostStageToMain(String stage) {
+        if (mainDispatcher != null) {
+            return "channelOpen".equals(stage);
+        }
+        if (mainHandler == null) return false;
+        if ("channelOpen".equals(stage)) return true;
+        try {
+            Looper target = mainHandler.getLooper();
+            return target != null && Looper.myLooper() != target;
+        } catch (RuntimeException unmocked) {
+            return false;
+        }
+    }
+
+    private void dispatchToMain(Runnable task) {
+        if (mainDispatcher != null) {
+            mainDispatcher.accept(task);
+            return;
+        }
+        post(task);
+    }
+
+    private void applyStageMark(String stage, long now) {
         switch (stage) {
             case "offerReady" -> {
                 offerReadyAtMs = now;
@@ -453,18 +562,52 @@ final class WristPeer extends OpenAiRtcPeer {
         if (ended) return;
         ended = true;
         warmOfferInFlight = false;
+        String ticketToRetire = warmTicket != null && !warmTicket.ticketId.isEmpty()
+            ? warmTicket.ticketId
+            : warmTicketId;
+        boolean shouldEndOnPhone = offerSent || warmTicket != null || warmTicketIssued;
         warmTicket = null;
-        dispose();
-        if (offerSent) endOnPhone();
+        warmTicketId = null;
+        warmTicketIssued = false;
+        if (mainHandler != null) dispose();
+        if (shouldEndOnPhone) endOnPhone(ticketToRetire);
     }
 
     private void emitLatency() {
         if (listener != null) listener.onLatencyUpdated(currentLatency());
     }
 
-    private void endOnPhone() {
-        WearPhone.request(app, binding.nodeId, WearProtocol.END,
-                WearPhone.identity(binding.sessionId, binding.callId), 15)
-            .addOnFailureListener(error -> Log.w("OverseerWear", "Phone hangup was not acknowledged"));
+    private void phoneRequest(
+        String path,
+        JSONObject body,
+        int timeoutSeconds,
+        BiConsumer<JSONObject, Exception> onComplete
+    ) {
+        if (phoneTransport != null) {
+            phoneTransport.request(path, body, timeoutSeconds, onComplete);
+            return;
+        }
+        if (app == null || binding == null) return;
+        WearPhone.request(app, binding.nodeId, path, body, timeoutSeconds).addOnCompleteListener(task -> {
+            if (task.isSuccessful()) {
+                onComplete.accept(task.getResult(), null);
+            } else {
+                onComplete.accept(null, task.getException());
+            }
+        });
+    }
+
+    private void endOnPhone(String ticketId) {
+        if (binding == null || (app == null && phoneTransport == null)) return;
+        JSONObject body = buildEndRequest(binding.sessionId, binding.callId, ticketId);
+        phoneRequest(WearProtocol.END, body, 15, (reply, error) -> {
+            if (error != null) {
+                try {
+                    Log.w("OverseerWear", "Phone hangup was not acknowledged");
+                } catch (RuntimeException ignored) {
+                    // android.util.Log is unmocked in pure JVM unit tests.
+                }
+            }
+        });
     }
 }

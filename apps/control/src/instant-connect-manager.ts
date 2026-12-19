@@ -20,6 +20,7 @@ export const DEFAULT_INSTANT_CONNECT_MAX_BACKOFF_MS = 300_000 as const;
 export const DEFAULT_INSTANT_CONNECT_MAX_REFRESH_RETRIES = 5 as const;
 export const DEFAULT_INSTANT_CONNECT_MAX_CACHED_SESSIONS = 64 as const;
 export const DEFAULT_LATENCY_RING_CAPACITY_PER_SURFACE = 200 as const;
+const MAX_TIMEOUT_DELAY_MS = 2_147_483_647;
 
 /** Structural view of `InstantConnectTicket` from `@overseer/provider-openai`. */
 export interface ManagedInstantConnectTicket {
@@ -356,6 +357,19 @@ function safeErrorSummary(error: unknown): string {
   return String(error);
 }
 
+function validateFiniteNumberOption(
+  value: number | undefined,
+  defaultValue: number,
+  minValue: number,
+  name: string,
+): number {
+  const resolved = value ?? defaultValue;
+  if (typeof resolved !== "number" || !Number.isFinite(resolved) || resolved < minValue) {
+    throw new RangeError(`${name} must be a finite number >= ${minValue}`);
+  }
+  return resolved;
+}
+
 /**
  * Manages per-session pre-warmed OpenAI Instant Connect tickets with:
  * - Bounded 1-ticket-per-session cache + global LRU cap
@@ -375,6 +389,7 @@ export class InstantConnectManager {
   readonly #maxBackoffMs: number;
   readonly #maxRefreshRetries: number;
   readonly #maxCachedSessions: number;
+  readonly #maxFallbackReasons: number;
   readonly #now: () => number;
   readonly #setTimer: (callback: () => void, delayMs: number) => InstantConnectTimerHandle;
   readonly #clearTimer: (handle: InstantConnectTimerHandle) => void;
@@ -384,41 +399,60 @@ export class InstantConnectManager {
   readonly #onBackgroundError?: InstantConnectManagerOptions["onBackgroundError"];
 
   readonly #entries = new Map<string, TicketEntry>();
-  readonly #generations = new Map<string, number>();
+  readonly #activeGenerations = new Map<string, number>();
   readonly #lastFallbackReason = new Map<string, InstantConnectFallbackReason>();
+  #nextGeneration = 0;
   #disposed = false;
 
   constructor(options: InstantConnectManagerOptions) {
     this.#client = options.client;
     const ratio = options.refreshRatio ?? DEFAULT_INSTANT_CONNECT_REFRESH_RATIO;
-    if (!Number.isFinite(ratio) || ratio <= 0 || ratio >= 1) {
+    if (typeof ratio !== "number" || !Number.isFinite(ratio) || ratio <= 0 || ratio >= 1) {
       throw new RangeError("refreshRatio must be strictly between 0 and 1");
     }
     this.#refreshRatio = ratio;
-    this.#expirySafetyMarginMs = Math.max(
+    this.#expirySafetyMarginMs = validateFiniteNumberOption(
+      options.expirySafetyMarginMs,
+      DEFAULT_INSTANT_CONNECT_EXPIRY_SAFETY_MARGIN_MS,
       0,
-      options.expirySafetyMarginMs ?? DEFAULT_INSTANT_CONNECT_EXPIRY_SAFETY_MARGIN_MS,
+      "expirySafetyMarginMs",
     );
-    this.#minRefreshDelayMs = Math.max(
+    this.#minRefreshDelayMs = validateFiniteNumberOption(
+      options.minRefreshDelayMs,
+      DEFAULT_INSTANT_CONNECT_MIN_REFRESH_DELAY_MS,
       1,
-      options.minRefreshDelayMs ?? DEFAULT_INSTANT_CONNECT_MIN_REFRESH_DELAY_MS,
+      "minRefreshDelayMs",
     );
-    this.#baseBackoffMs = Math.max(
+    this.#baseBackoffMs = validateFiniteNumberOption(
+      options.baseBackoffMs,
+      DEFAULT_INSTANT_CONNECT_BASE_BACKOFF_MS,
       1,
-      options.baseBackoffMs ?? DEFAULT_INSTANT_CONNECT_BASE_BACKOFF_MS,
+      "baseBackoffMs",
     );
-    this.#maxBackoffMs = Math.max(
-      this.#baseBackoffMs,
-      options.maxBackoffMs ?? DEFAULT_INSTANT_CONNECT_MAX_BACKOFF_MS,
-    );
-    this.#maxRefreshRetries = Math.max(
-      0,
-      Math.floor(options.maxRefreshRetries ?? DEFAULT_INSTANT_CONNECT_MAX_REFRESH_RETRIES),
-    );
-    this.#maxCachedSessions = Math.max(
+    const maxBackoffMs = validateFiniteNumberOption(
+      options.maxBackoffMs,
+      DEFAULT_INSTANT_CONNECT_MAX_BACKOFF_MS,
       1,
-      Math.floor(options.maxCachedSessions ?? DEFAULT_INSTANT_CONNECT_MAX_CACHED_SESSIONS),
+      "maxBackoffMs",
     );
+    this.#maxBackoffMs = Math.max(this.#baseBackoffMs, maxBackoffMs);
+    this.#maxRefreshRetries = Math.floor(
+      validateFiniteNumberOption(
+        options.maxRefreshRetries,
+        DEFAULT_INSTANT_CONNECT_MAX_REFRESH_RETRIES,
+        0,
+        "maxRefreshRetries",
+      ),
+    );
+    this.#maxCachedSessions = Math.floor(
+      validateFiniteNumberOption(
+        options.maxCachedSessions,
+        DEFAULT_INSTANT_CONNECT_MAX_CACHED_SESSIONS,
+        1,
+        "maxCachedSessions",
+      ),
+    );
+    this.#maxFallbackReasons = this.#maxCachedSessions * 4;
     this.#now = options.now ?? Date.now;
     this.#setTimer =
       options.setTimer ??
@@ -447,8 +481,11 @@ export class InstantConnectManager {
   }
 
   peek(sessionId: string): CachedTicketSnapshot | null {
-    const entry = this.#entries.get(sessionId);
+    const normalizedId = sessionId.trim();
+    if (!normalizedId) return null;
+    const entry = this.#entries.get(normalizedId);
     if (!entry) return null;
+    this.#touchEntry(entry);
     return {
       sessionId: entry.sessionId,
       ticketId: entry.ticket.id,
@@ -479,22 +516,28 @@ export class InstantConnectManager {
       throw new Error("sessionId is required to warm an Instant Connect ticket");
     }
 
-    const generation = this.#bumpGeneration(sessionId);
+    const generation = this.#allocateGeneration(sessionId);
     const existing = this.#entries.get(sessionId);
     if (existing) {
       this.#removeEntry(existing, "superseded", true);
     }
 
-    const ticket = await this.#client.createTicket({
-      sdp: input.sdp,
-      dcid: input.dcid,
-      session: input.session,
-      app: input.app,
-      signal: input.signal,
-    });
+    let ticket: ManagedInstantConnectTicket;
+    try {
+      ticket = await this.#client.createTicket({
+        sdp: input.sdp,
+        dcid: input.dcid,
+        session: input.session,
+        app: input.app,
+        signal: input.signal,
+      });
+    } catch (error) {
+      this.#releaseGenerationIfMatch(sessionId, generation);
+      throw error;
+    }
 
     // If invalidated, superseded, or disposed while createTicket was in flight, revoke immediately.
-    if (this.#disposed || this.#generations.get(sessionId) !== generation) {
+    if (this.#disposed || this.#activeGenerations.get(sessionId) !== generation) {
       this.#revokeInBackground(sessionId, ticket.id);
       throw new Error("Instant Connect warmup superseded before completion");
     }
@@ -536,29 +579,34 @@ export class InstantConnectManager {
       };
     }
 
-    const entry = this.#entries.get(sessionId);
+    const normalizedId = sessionId.trim();
+    if (!normalizedId) {
+      return {
+        ok: false,
+        connectMode: "instant_connect_fallback",
+        fallbackReason: "not_warmed",
+      };
+    }
+
+    const entry = this.#entries.get(normalizedId);
     if (!entry) {
       return {
         ok: false,
         connectMode: "instant_connect_fallback",
-        fallbackReason: this.#lastFallbackReason.get(sessionId) ?? "not_warmed",
+        fallbackReason: this.#lastFallbackReason.get(normalizedId) ?? "not_warmed",
       };
     }
 
-    // Consume atomically: clear timer, advance generation so any in-flight refresh drops.
-    this.#bumpGeneration(sessionId);
+    // Consume atomically: clear timer and release generation so any in-flight refresh drops.
+    this.#releaseGenerationIfMatch(normalizedId, entry.generation);
     this.#clearEntryTimer(entry);
-    this.#entries.delete(sessionId);
+    this.#entries.delete(normalizedId);
 
     const nowMs = this.#now();
     if (nowMs >= entry.ticket.expiresAtMs - this.#expirySafetyMarginMs) {
-      this.#lastFallbackReason.set(sessionId, "expired");
-      this.#onTicketInvalidated?.({
-        sessionId,
-        ticketId: entry.ticket.id,
-        reason: "expired",
-      });
-      this.#revokeInBackground(sessionId, entry.ticket.id);
+      this.#recordFallbackReason(normalizedId, "expired");
+      this.#notifyInvalidated(normalizedId, entry.ticket.id, "expired");
+      this.#revokeInBackground(normalizedId, entry.ticket.id);
       return {
         ok: false,
         connectMode: "instant_connect_fallback",
@@ -576,13 +624,9 @@ export class InstantConnectManager {
       entry.configFingerprint !== options.expectedConfigFingerprint;
 
     if (surfaceMismatch || dcidMismatch || fingerprintMismatch) {
-      this.#lastFallbackReason.set(sessionId, "config_mismatch");
-      this.#onTicketInvalidated?.({
-        sessionId,
-        ticketId: entry.ticket.id,
-        reason: "config_mismatch",
-      });
-      this.#revokeInBackground(sessionId, entry.ticket.id);
+      this.#recordFallbackReason(normalizedId, "config_mismatch");
+      this.#notifyInvalidated(normalizedId, entry.ticket.id, "config_mismatch");
+      this.#revokeInBackground(normalizedId, entry.ticket.id);
       return {
         ok: false,
         connectMode: "instant_connect_fallback",
@@ -591,7 +635,7 @@ export class InstantConnectManager {
       };
     }
 
-    this.#lastFallbackReason.set(sessionId, "already_consumed");
+    this.#recordFallbackReason(normalizedId, "already_consumed");
     return {
       ok: true,
       connectMode: "instant_connect",
@@ -611,25 +655,27 @@ export class InstantConnectManager {
     sessionId: string,
     reason: InstantConnectInvalidationReason,
   ): Promise<boolean> {
-    this.#bumpGeneration(sessionId);
-    this.#lastFallbackReason.set(sessionId, reason);
-    const entry = this.#entries.get(sessionId);
+    const normalizedId = sessionId.trim();
+    if (!normalizedId) return false;
+    this.#activeGenerations.delete(normalizedId);
+    this.#recordFallbackReason(normalizedId, reason);
+    const entry = this.#entries.get(normalizedId);
     if (!entry) return false;
     this.#removeEntry(entry, reason, false);
-    await this.#revokeSafe(sessionId, entry.ticket.id);
+    await this.#revokeSafe(normalizedId, entry.ticket.id);
     return true;
   }
 
   /** Invalidates all cached session tickets with the given reason. */
   async invalidateAll(reason: InstantConnectInvalidationReason): Promise<number> {
     const entries = Array.from(this.#entries.values());
-    const knownSessions = new Set<string>([
-      ...this.#generations.keys(),
+    const activeSessions = new Set<string>([
+      ...this.#activeGenerations.keys(),
       ...entries.map((entry) => entry.sessionId),
     ]);
-    for (const sessionId of knownSessions) {
-      this.#bumpGeneration(sessionId);
-      this.#lastFallbackReason.set(sessionId, reason);
+    this.#activeGenerations.clear();
+    for (const sessionId of activeSessions) {
+      this.#recordFallbackReason(sessionId, reason);
     }
     for (const entry of entries) {
       this.#removeEntry(entry, reason, false);
@@ -665,6 +711,8 @@ export class InstantConnectManager {
     if (this.#disposed) return;
     this.#disposed = true;
     await this.invalidateAll("shutdown");
+    this.#activeGenerations.clear();
+    this.#lastFallbackReason.clear();
   }
 
   async #invalidateMany(
@@ -677,10 +725,76 @@ export class InstantConnectManager {
     return results.filter(Boolean).length;
   }
 
-  #bumpGeneration(sessionId: string): number {
-    const next = (this.#generations.get(sessionId) ?? 0) + 1;
-    this.#generations.set(sessionId, next);
+  #allocateGeneration(sessionId: string): number {
+    const next = ++this.#nextGeneration;
+    this.#activeGenerations.set(sessionId, next);
     return next;
+  }
+
+  #releaseGenerationIfMatch(sessionId: string, generation: number): void {
+    if (this.#activeGenerations.get(sessionId) === generation) {
+      this.#activeGenerations.delete(sessionId);
+    }
+  }
+
+  #touchEntry(entry: TicketEntry): void {
+    if (this.#entries.get(entry.sessionId) === entry) {
+      this.#entries.delete(entry.sessionId);
+      this.#entries.set(entry.sessionId, entry);
+    }
+  }
+
+  #recordFallbackReason(sessionId: string, reason: InstantConnectFallbackReason): void {
+    if (this.#disposed) return;
+    this.#lastFallbackReason.delete(sessionId);
+    this.#lastFallbackReason.set(sessionId, reason);
+    while (this.#lastFallbackReason.size > this.#maxFallbackReasons) {
+      const oldest = this.#lastFallbackReason.keys().next().value;
+      if (oldest === undefined) break;
+      this.#lastFallbackReason.delete(oldest);
+    }
+  }
+
+  #notifyInvalidated(
+    sessionId: string,
+    ticketId: string,
+    reason: InstantConnectInvalidationReason,
+  ): void {
+    if (!this.#onTicketInvalidated) return;
+    try {
+      this.#onTicketInvalidated({ sessionId, ticketId, reason });
+    } catch {
+      // Isolate listener errors so eviction and revocation still complete.
+    }
+  }
+
+  #notifyTicketReplaced(
+    sessionId: string,
+    surface: CallConnectSurface,
+    previousTicketId: string,
+    ticket: ManagedInstantConnectTicket,
+  ): void {
+    if (!this.#onTicketReplaced) return;
+    try {
+      this.#onTicketReplaced({ sessionId, surface, previousTicketId, ticket });
+    } catch {
+      // Isolate listener errors so a valid replaced ticket is never revoked.
+    }
+  }
+
+  #notifyBackgroundError(event: {
+    sessionId: string;
+    operation: "refresh" | "revoke";
+    retryable: boolean;
+    attempt: number;
+    message: string;
+  }): void {
+    if (!this.#onBackgroundError) return;
+    try {
+      this.#onBackgroundError(event);
+    } catch {
+      // Isolate listener errors so retry/eviction scheduling still runs.
+    }
   }
 
   #clearEntryTimer(entry: TicketEntry): void {
@@ -699,11 +813,8 @@ export class InstantConnectManager {
     if (this.#entries.get(entry.sessionId) === entry) {
       this.#entries.delete(entry.sessionId);
     }
-    this.#onTicketInvalidated?.({
-      sessionId: entry.sessionId,
-      ticketId: entry.ticket.id,
-      reason,
-    });
+    this.#releaseGenerationIfMatch(entry.sessionId, entry.generation);
+    this.#notifyInvalidated(entry.sessionId, entry.ticket.id, reason);
     if (revokeAsync) {
       this.#revokeInBackground(entry.sessionId, entry.ticket.id);
     }
@@ -715,8 +826,7 @@ export class InstantConnectManager {
       if (oldestKey === undefined || oldestKey === incomingSessionId) break;
       const oldest = this.#entries.get(oldestKey);
       if (!oldest) break;
-      this.#bumpGeneration(oldestKey);
-      this.#lastFallbackReason.set(oldestKey, "evicted");
+      this.#recordFallbackReason(oldestKey, "evicted");
       this.#removeEntry(oldest, "evicted", true);
     }
   }
@@ -729,23 +839,29 @@ export class InstantConnectManager {
     const remainingMs = entry.ticket.expiresAtMs - nowMs;
     const latestSafeDelayMs = remainingMs - this.#expirySafetyMarginMs;
     if (latestSafeDelayMs <= 0) {
-      this.#bumpGeneration(entry.sessionId);
-      this.#lastFallbackReason.set(entry.sessionId, "expired");
+      this.#recordFallbackReason(entry.sessionId, "expired");
       this.#removeEntry(entry, "expired", true);
       return;
     }
 
     const targetDelayMs = Math.floor(remainingMs * this.#refreshRatio);
-    const delayMs = Math.max(this.#minRefreshDelayMs, Math.min(targetDelayMs, latestSafeDelayMs));
+    const delayMs = Math.max(
+      1,
+      Math.min(
+        MAX_TIMEOUT_DELAY_MS,
+        Math.min(latestSafeDelayMs, Math.max(this.#minRefreshDelayMs, targetDelayMs)),
+      ),
+    );
     this.#armRefreshTimer(entry, delayMs);
   }
 
   #armRefreshTimer(entry: TicketEntry, delayMs: number): void {
     this.#clearEntryTimer(entry);
+    const safeDelayMs = Math.max(1, Math.min(MAX_TIMEOUT_DELAY_MS, Math.floor(delayMs)));
     const handle = this.#setTimer(() => {
       entry.refreshTimer = undefined;
       void this.#runRefresh(entry);
-    }, delayMs);
+    }, safeDelayMs);
     handle.unref?.();
     entry.refreshTimer = handle;
   }
@@ -755,7 +871,7 @@ export class InstantConnectManager {
       this.#disposed ||
       entry.refreshInFlight ||
       this.#entries.get(entry.sessionId) !== entry ||
-      this.#generations.get(entry.sessionId) !== entry.generation
+      this.#activeGenerations.get(entry.sessionId) !== entry.generation
     ) {
       return;
     }
@@ -773,7 +889,7 @@ export class InstantConnectManager {
       if (
         this.#disposed ||
         this.#entries.get(entry.sessionId) !== entry ||
-        this.#generations.get(entry.sessionId) !== entry.generation
+        this.#activeGenerations.get(entry.sessionId) !== entry.generation
       ) {
         return;
       }
@@ -796,7 +912,7 @@ export class InstantConnectManager {
       if (
         this.#disposed ||
         this.#entries.get(entry.sessionId) !== entry ||
-        this.#generations.get(entry.sessionId) !== entry.generation
+        this.#activeGenerations.get(entry.sessionId) !== entry.generation
       ) {
         if (refreshed.outcome === "replaced") {
           this.#revokeInBackground(entry.sessionId, refreshed.ticket.id);
@@ -804,7 +920,9 @@ export class InstantConnectManager {
         return;
       }
 
-      entry.offerSdp = nextOfferSdp;
+      if (refreshed.outcome === "replaced") {
+        entry.offerSdp = nextOfferSdp;
+      }
       entry.sessionConfig = nextSessionConfig;
       entry.app = nextApp;
       if (overrides?.configFingerprint !== undefined) {
@@ -816,14 +934,15 @@ export class InstantConnectManager {
       entry.ticket = refreshed.ticket;
       entry.refreshedCount += 1;
       entry.consecutiveRefreshFailures = 0;
+      this.#touchEntry(entry);
 
       if (refreshed.outcome === "replaced") {
-        this.#onTicketReplaced?.({
-          sessionId: entry.sessionId,
-          surface: entry.surface,
-          previousTicketId: refreshed.previousTicketId,
-          ticket: refreshed.ticket,
-        });
+        this.#notifyTicketReplaced(
+          entry.sessionId,
+          entry.surface,
+          refreshed.previousTicketId,
+          refreshed.ticket,
+        );
       }
 
       this.#scheduleProactiveRefresh(entry);
@@ -831,7 +950,7 @@ export class InstantConnectManager {
       if (
         this.#disposed ||
         this.#entries.get(entry.sessionId) !== entry ||
-        this.#generations.get(entry.sessionId) !== entry.generation
+        this.#activeGenerations.get(entry.sessionId) !== entry.generation
       ) {
         return;
       }
@@ -839,7 +958,7 @@ export class InstantConnectManager {
       const retryable = isRetryableError(error);
       entry.consecutiveRefreshFailures += 1;
       const attempt = entry.consecutiveRefreshFailures;
-      this.#onBackgroundError?.({
+      this.#notifyBackgroundError({
         sessionId: entry.sessionId,
         operation: "refresh",
         retryable,
@@ -857,8 +976,7 @@ export class InstantConnectManager {
       if (canRetry) {
         this.#armRefreshTimer(entry, backoffMs);
       } else {
-        this.#bumpGeneration(entry.sessionId);
-        this.#lastFallbackReason.set(entry.sessionId, "refresh_failed");
+        this.#recordFallbackReason(entry.sessionId, "refresh_failed");
         this.#removeEntry(entry, "refresh_failed", true);
       }
     } finally {
@@ -874,7 +992,7 @@ export class InstantConnectManager {
     try {
       await this.#client.revokeTicket(ticketId);
     } catch (error) {
-      this.#onBackgroundError?.({
+      this.#notifyBackgroundError({
         sessionId,
         operation: "revoke",
         retryable: isRetryableError(error),

@@ -12,11 +12,14 @@ export const MAX_INSTANT_CONNECT_SDP_CHARS = 1_000_000 as const;
 /** OpenAI Live limits `session.thinking.append` to ~500 tokens per event. */
 export const MAX_INSTANT_CONNECT_THINKING_APPEND_CHARS = 1_600 as const;
 
-const TICKET_ID_PATTERN = /^[^\s/?#]{1,256}$/;
-const SESSION_ID_PATTERN = /^[^\s/?#]{1,256}$/;
+const TICKET_ID_PATTERN = /^[A-Za-z0-9_-]{1,256}$/;
+const SESSION_ID_PATTERN = /^[A-Za-z0-9_-]{1,256}$/;
+const ESCAPED_NEWLINE_PATTERN = /\\r\\n|\\n|\\r/g;
 const SDP_LINE_PATTERN = /^[a-z]=.*$/gim;
+const INLINE_SDP_PATTERN =
+  /(^|[\s"'`({[:;,])(?:v=0(?=$|[\s"'`,;)}\]])|c=IN\s+IP[46]\s+[^\s"'`,;)}\]]+|o=\S+\s+\d+\s+\d+\s+IN\s+IP[46]\s+[^\s"'`,;)}\]]+|a=(?:ice-pwd|ice-ufrag|fingerprint|candidate)[^\r\n"'`}\]]*)/gi;
 const SECRET_PATTERN =
-  /\b(?:Bearer\s+[A-Za-z0-9._~+/-]+=*|sk-[A-Za-z0-9_-]{8,}|ek_[A-Za-z0-9_-]{8,})\b/gi;
+  /\b(?:Bearer\s+[A-Za-z0-9._~+/-]+=*(?![A-Za-z0-9._~+/=-])|(?:sk-|ek_)[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-]))/gi;
 
 export type InstantConnectFetcher = (
   input: RequestInfo | URL,
@@ -244,14 +247,15 @@ export function sanitizeInstantConnectDetail(
   detail: string,
   extraSecrets: readonly string[] = [],
 ): string {
-  let sanitized = detail;
+  let sanitized = detail.replace(SECRET_PATTERN, "[redacted-secret]");
   for (const secret of extraSecrets) {
     if (secret.length >= 6) {
       sanitized = sanitized.split(secret).join("[redacted-secret]");
     }
   }
-  sanitized = sanitized.replace(SECRET_PATTERN, "[redacted-secret]");
+  sanitized = sanitized.replace(ESCAPED_NEWLINE_PATTERN, "\n");
   sanitized = sanitized.replace(SDP_LINE_PATTERN, "[redacted-sdp]");
+  sanitized = sanitized.replace(INLINE_SDP_PATTERN, "$1[redacted-sdp]");
   sanitized = sanitized.replace(/\s+/g, " ").trim();
   if (sanitized.length > 240) {
     sanitized = `${sanitized.slice(0, 237)}...`;
@@ -553,8 +557,16 @@ export class OpenAiInstantConnectClient {
         endpoint,
       });
     }
+    if (input.session !== undefined && !input.session.model.trim()) {
+      throw new InstantConnectError("Instant Connect session config requires a model", {
+        code: "invalid_input",
+        retryable: false,
+        endpoint,
+      });
+    }
 
-    const body = JSON.stringify(buildConnectionPayload(input));
+    const dcid = input.dcid ?? input.existingTicket?.dcid;
+    const body = JSON.stringify(buildConnectionPayload({ ...input, dcid }));
     const response = await this.#performRequest(endpoint, {
       method: "POST",
       headers: this.#authHeaders(true),
@@ -563,9 +575,7 @@ export class OpenAiInstantConnectClient {
     });
 
     const nowMs = this.#now();
-    const startupMode: "auto" | "server" =
-      input.session !== undefined ? "auto" : (input.existingTicket?.startupMode ?? "server");
-    const dcid = input.dcid ?? input.existingTicket?.dcid;
+    const startupMode: "auto" | "server" = input.session !== undefined ? "auto" : "server";
 
     if (response.status === 200) {
       const parsed = await this.#parseJson(response, endpoint);
@@ -643,6 +653,15 @@ export class OpenAiInstantConnectClient {
         ticketId: safeId,
         revoked: true,
         alreadyGone: true,
+        status: response.status,
+      };
+    }
+
+    if (response.status === 405 || response.status === 501) {
+      return {
+        ticketId: safeId,
+        revoked: false,
+        alreadyGone: false,
         status: response.status,
       };
     }
@@ -850,8 +869,8 @@ function diffTextLines(warmed: string, current: string): string {
   if (!normCurrent || normWarmed === normCurrent) return "";
   if (!normWarmed) return normCurrent;
 
-  if (normCurrent.startsWith(normWarmed)) {
-    return normCurrent.slice(normWarmed.length).trim();
+  if (normCurrent.startsWith(normWarmed) && normCurrent[normWarmed.length] === "\n") {
+    return normCurrent.slice(normWarmed.length + 1).trim();
   }
 
   const warmedLines = normalizeLines([normWarmed]);
@@ -906,6 +925,11 @@ function chunkTextForAppend(text: string, maxChars: number): string[] {
       splitAt = newlineSplit;
     } else if (spaceSplit >= Math.floor(maxChars * 0.4)) {
       splitAt = spaceSplit;
+    } else if (splitAt > 1) {
+      const lastCodeUnit = remaining.charCodeAt(splitAt - 1);
+      if (lastCodeUnit >= 0xd800 && lastCodeUnit <= 0xdbff) {
+        splitAt -= 1;
+      }
     }
     const piece = remaining.slice(0, splitAt).trim();
     if (piece.length > 0) chunks.push(piece);
@@ -968,12 +992,13 @@ export function computeBriefingDelta(
 
   const header = options.header?.trim();
   const fullDelta = header ? `${header}\n${bodyDelta}` : bodyDelta;
+  const rawMaxChars =
+    typeof options.maxCharsPerEvent === "number" && Number.isFinite(options.maxCharsPerEvent)
+      ? Math.floor(options.maxCharsPerEvent)
+      : MAX_INSTANT_CONNECT_THINKING_APPEND_CHARS;
   const maxCharsPerEvent = Math.max(
     64,
-    Math.min(
-      MAX_INSTANT_CONNECT_THINKING_APPEND_CHARS,
-      Math.floor(options.maxCharsPerEvent ?? MAX_INSTANT_CONNECT_THINKING_APPEND_CHARS),
-    ),
+    Math.min(MAX_INSTANT_CONNECT_THINKING_APPEND_CHARS, rawMaxChars),
   );
   const allChunks = chunkTextForAppend(fullDelta, maxCharsPerEvent);
   const hasCap =

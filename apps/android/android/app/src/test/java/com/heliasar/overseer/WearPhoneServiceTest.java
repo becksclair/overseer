@@ -1,6 +1,7 @@
 package com.heliasar.overseer;
 
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -152,9 +153,57 @@ public class WearPhoneServiceTest {
 
     @Test public void warmOfferEnforcesAudioOnlySdpOnPhoneBridge() {
         String audioOnly = "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n";
+        String upperAudioOnly = "V=0\r\nO=- 1 2 IN IP4 127.0.0.1\r\nM=AUDIO 9 UDP/TLS/RTP/SAVPF 111\r\n";
         String withVideo = audioOnly + "m=video 9 UDP/TLS/RTP/SAVPF 108\r\n";
+        String withUpperVideo = audioOnly + "M=VIDEO 9 UDP/TLS/RTP/SAVPF 108\r\n";
+        String dataOnly = "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n";
         assertTrue(WearPhoneService.isAudioOnlyWatchSdp(audioOnly));
+        assertTrue(WearPhoneService.isAudioOnlyWatchSdp(upperAudioOnly));
         assertFalse(WearPhoneService.isAudioOnlyWatchSdp(withVideo));
+        assertFalse(WearPhoneService.isAudioOnlyWatchSdp(withUpperVideo));
+        assertFalse(WearPhoneService.isAudioOnlyWatchSdp(dataOnly));
+        assertFalse(WearPhoneService.isAudioOnlyWatchSdp("v=0"));
         assertFalse(WearPhoneService.isAudioOnlyWatchSdp(null));
+    }
+
+    @Test public void endResolvesAndRevokesWarmTicketsGracefully() throws Exception {
+        WearPhoneService.clearTrackedWarmTicketsForTest();
+
+        WearPhoneService.trackWarmTicket("node-1", "sess-1", "call-1", "ticket_tracked_1");
+        assertEquals("ticket_tracked_1",
+            WearPhoneService.resolveWarmTicketForEnd("node-1", "sess-1", "call-1", ""));
+        // Removed once resolved.
+        assertNull(WearPhoneService.resolveWarmTicketForEnd("node-1", "sess-1", "call-1", ""));
+
+        // Explicit ticketId in END works even when no tracked binding exists.
+        assertEquals("ticket_from_end",
+            WearPhoneService.resolveWarmTicketForEnd("node-1", "sess-1", "call-2", "ticket_from_end"));
+
+        // Rejects path-traversal and invalid ticket IDs.
+        for (String bad : List.of(".", "..", "../secret", "a/b", "id?x=1", "")) {
+            assertFalse(WearPhoneService.isValidTicketId(bad));
+            assertNull(WearPhoneService.resolveWarmTicketForEnd("node-1", "sess-1", "call-3", bad));
+        }
+
+        List<String> deletedPaths = new ArrayList<>();
+        assertTrue(WearPhoneService.revokeWarmTicket(deletedPaths::add, "ticket_abc-123"));
+        assertEquals(List.of("/v1/openai/connections/ticket_abc-123"), deletedPaths);
+
+        // 404/405/410/501/401/403 are treated gracefully without throwing.
+        for (int code : new int[] { 401, 403, 404, 405, 410, 501 }) {
+            assertFalse(WearPhoneService.revokeWarmTicket(path -> {
+                throw new SecureCredentialPlugin.HttpStatusException(code);
+            }, "ticket_gone"));
+        }
+
+        // Transient 503 still propagates.
+        try {
+            WearPhoneService.revokeWarmTicket(path -> {
+                throw new SecureCredentialPlugin.HttpStatusException(503);
+            }, "ticket_retry");
+            fail("Expected 503 HttpStatusException to propagate");
+        } catch (SecureCredentialPlugin.HttpStatusException expected) {
+            assertEquals(503, expected.code);
+        }
     }
 }

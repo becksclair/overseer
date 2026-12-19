@@ -463,6 +463,270 @@ describe("InstantConnectManager", () => {
     expect(revoked).toEqual(["ticket_1"]);
     await manager.dispose();
   });
+
+  test("validates numeric constructor options against NaN/Infinity/negative values", () => {
+    const clock = createFakeClock();
+    const { client } = createMockClient(clock);
+
+    const badConfigs = [
+      { expirySafetyMarginMs: Number.NaN },
+      { expirySafetyMarginMs: -1 },
+      { minRefreshDelayMs: Number.NaN },
+      { minRefreshDelayMs: 0 },
+      { baseBackoffMs: Number.POSITIVE_INFINITY },
+      { baseBackoffMs: 0 },
+      { maxBackoffMs: Number.NaN },
+      { maxBackoffMs: -5 },
+      { maxRefreshRetries: Number.NaN },
+      { maxRefreshRetries: -1 },
+      { maxCachedSessions: Number.NaN },
+      { maxCachedSessions: 0 },
+    ];
+    for (const bad of badConfigs) {
+      expect(() => new InstantConnectManager({ client, ...bad })).toThrow(RangeError);
+    }
+  });
+
+  test("clamps proactive refresh delay inside expiry safety margin and 32-bit timer max", async () => {
+    const clock = createFakeClock();
+    let customTtlMs = 30_500;
+    const { client } = createMockClient(clock, {
+      createTicket: async () => {
+        const now = clock.now();
+        return {
+          id: `ticket_${customTtlMs}`,
+          expiresAtSeconds: Math.floor((now + customTtlMs) / 1000),
+          expiresAtMs: now + customTtlMs,
+          createdAtMs: now,
+          refreshedAtMs: now,
+          answerSdp: ANSWER_SDP,
+          transportType: "webrtc",
+          startupMode: "auto",
+        };
+      },
+    });
+
+    const manager = new InstantConnectManager({
+      client,
+      now: clock.now,
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+      expirySafetyMarginMs: 30_000,
+      minRefreshDelayMs: 5_000,
+    });
+
+    // latestSafeDelayMs = 500 < minRefreshDelayMs (5_000): must schedule at 500ms, never past safety margin.
+    await manager.warmSession({ sessionId: "short", surface: "desktop", sdp: OFFER_SDP });
+    expect(clock.activeTimers()).toHaveLength(1);
+    expect(clock.activeTimers()[0]!.delayMs).toBe(500);
+
+    // Huge TTL > 24.8 days: must clamp to 2_147_483_647 to avoid setTimeout 32-bit overflow.
+    customTtlMs = 5_000_000_000;
+    await manager.warmSession({ sessionId: "huge", surface: "desktop", sdp: OFFER_SDP });
+    const hugeTimer = clock.activeTimers().find((t) => t.delayMs > 500);
+    expect(hugeTimer?.delayMs).toBe(2_147_483_647);
+
+    await manager.dispose();
+  });
+
+  test("bounds fallback-reason LRU, prunes inactive generations, and trims sessionId consistently", async () => {
+    const clock = createFakeClock();
+    let resolveInFlight!: (ticket: ManagedInstantConnectTicket) => void;
+    let interceptInFlight = false;
+    const { client, revoked } = createMockClient(clock, {
+      createTicket: async (input) => {
+        if (interceptInFlight) {
+          interceptInFlight = false;
+          return await new Promise<ManagedInstantConnectTicket>((resolve) => {
+            resolveInFlight = resolve;
+          });
+        }
+        const now = clock.now();
+        return {
+          id: `ticket_${input.sdp.length}_${Math.random().toString(36).slice(2, 8)}`,
+          expiresAtSeconds: Math.floor((now + TTL_MS) / 1000),
+          expiresAtMs: now + TTL_MS,
+          createdAtMs: now,
+          refreshedAtMs: now,
+          answerSdp: ANSWER_SDP,
+          transportType: "webrtc",
+          startupMode: "auto",
+        };
+      },
+    });
+
+    const manager = new InstantConnectManager({
+      client,
+      maxCachedSessions: 2, // fallback reason cap = 2 * 4 = 8
+      now: clock.now,
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+    });
+
+    // Trimming across warmSession, peek, consumeTicket, and invalidateSession.
+    await manager.warmSession({ sessionId: "  sess-trim  ", surface: "desktop", sdp: OFFER_SDP });
+    expect(manager.peek("sess-trim")?.sessionId).toBe("sess-trim");
+    expect(manager.peek("  sess-trim  ")?.sessionId).toBe("sess-trim");
+    expect(manager.consumeTicket("  sess-trim  ").ok).toBe(true);
+
+    await manager.warmSession({ sessionId: "sess-inv", surface: "desktop", sdp: OFFER_SDP });
+    expect(await manager.invalidateSession("  sess-inv  ", "manual")).toBe(true);
+    expect(manager.consumeTicket("sess-inv")).toEqual({
+      ok: false,
+      connectMode: "instant_connect_fallback",
+      fallbackReason: "manual",
+    });
+
+    // Exceed fallback-reason LRU cap (8): oldest fallback reason gets evicted back to "not_warmed".
+    for (let i = 0; i < 10; i += 1) {
+      await manager.invalidateSession(`hist-${i}`, "manual");
+    }
+    expect(manager.consumeTicket("hist-0").ok).toBe(false);
+    expect((manager.consumeTicket("hist-0") as { fallbackReason: string }).fallbackReason).toBe(
+      "not_warmed",
+    );
+    expect((manager.consumeTicket("hist-9") as { fallbackReason: string }).fallbackReason).toBe(
+      "manual",
+    );
+
+    // Pruned generations: invalidateAll does NOT overwrite already-consumed session fallback reason,
+    // while still superseding an in-flight warmSession.
+    await manager.warmSession({ sessionId: "done-sess", surface: "desktop", sdp: OFFER_SDP });
+    expect(manager.consumeTicket("done-sess").ok).toBe(true);
+
+    interceptInFlight = true;
+    const inFlightPromise = manager.warmSession({
+      sessionId: "inflight-sess",
+      surface: "desktop",
+      sdp: OFFER_SDP,
+    });
+    await manager.invalidateAll("settings_changed");
+
+    // done-sess was pruned on consume -> keeps "already_consumed", not clobbered by "settings_changed".
+    expect(manager.consumeTicket("done-sess")).toEqual({
+      ok: false,
+      connectMode: "instant_connect_fallback",
+      fallbackReason: "already_consumed",
+    });
+
+    const now = clock.now();
+    resolveInFlight({
+      id: "ticket_late_superseded",
+      expiresAtSeconds: Math.floor((now + TTL_MS) / 1000),
+      expiresAtMs: now + TTL_MS,
+      createdAtMs: now,
+      refreshedAtMs: now,
+      answerSdp: ANSWER_SDP,
+      transportType: "webrtc",
+      startupMode: "auto",
+    });
+    await expect(inFlightPromise).rejects.toThrow("superseded");
+    await Promise.resolve();
+    expect(revoked).toContain("ticket_late_superseded");
+
+    await manager.dispose();
+  });
+
+  test("preserves offerSdp on 200 extend, isolates throwing callbacks, and uses true LRU on peek/refresh", async () => {
+    const clock = createFakeClock();
+    const refreshOffers: string[] = [];
+    let refreshStep = 0;
+    const updatedOfferSdp = `${OFFER_SDP}\r\na=mid:updated`;
+
+    const { client, revoked } = createMockClient(clock, {
+      refreshTicket: async (input) => {
+        refreshOffers.push(input.sdp);
+        refreshStep += 1;
+        const now = clock.now();
+        if (refreshStep === 1) {
+          // 200 OK extend ignores overrides.sdp on wire; entry must keep original offerSdp.
+          return {
+            outcome: "extended",
+            status: 200,
+            ticket: {
+              id: input.ticketId,
+              expiresAtSeconds: Math.floor((now + TTL_MS) / 1000),
+              expiresAtMs: now + TTL_MS,
+              createdAtMs: input.existingTicket?.createdAtMs ?? now,
+              refreshedAtMs: now,
+              answerSdp: ANSWER_SDP,
+              transportType: "webrtc",
+              startupMode: "auto",
+            },
+          };
+        }
+        if (refreshStep === 2) {
+          // 201 replaced adopts the new offerSdp and triggers throwing onTicketReplaced.
+          return {
+            outcome: "replaced",
+            status: 201,
+            previousTicketId: input.ticketId,
+            ticket: {
+              id: "ticket_201_kept",
+              expiresAtSeconds: Math.floor((now + TTL_MS) / 1000),
+              expiresAtMs: now + TTL_MS,
+              createdAtMs: now,
+              refreshedAtMs: now,
+              answerSdp: ANSWER_SDP,
+              transportType: "webrtc",
+              startupMode: "auto",
+            },
+          };
+        }
+        throw Object.assign(new Error("transient 503"), { retryable: true });
+      },
+    });
+
+    const manager = new InstantConnectManager({
+      client,
+      maxCachedSessions: 2,
+      now: clock.now,
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+      resolveRefreshInput: () => {
+        if (refreshStep === 0) return { sdp: updatedOfferSdp };
+        if (refreshStep === 1) return null; // verifies entry.offerSdp was NOT overwritten on 200 OK
+        return null;
+      },
+      onTicketReplaced: () => {
+        throw new Error("listener boom on replace");
+      },
+      onBackgroundError: () => {
+        throw new Error("listener boom on error");
+      },
+      onTicketInvalidated: () => {
+        throw new Error("listener boom on invalidate");
+      },
+    });
+
+    await manager.warmSession({ sessionId: "lru-a", surface: "desktop", sdp: OFFER_SDP });
+    await manager.warmSession({ sessionId: "lru-b", surface: "desktop", sdp: OFFER_SDP });
+    // Peek lru-a -> promotes lru-a to MRU, so inserting lru-c must evict lru-b (not lru-a)!
+    expect(manager.peek("lru-a")?.sessionId).toBe("lru-a");
+    await manager.warmSession({ sessionId: "lru-c", surface: "desktop", sdp: OFFER_SDP });
+    expect(manager.peek("lru-a")).not.toBeNull();
+    expect(manager.peek("lru-b")).toBeNull();
+    expect(manager.peek("lru-c")).not.toBeNull();
+
+    // Remove lru-c so only lru-a fires timers cleanly.
+    await manager.invalidateSession("lru-c", "manual");
+
+    // Step 1: 200 OK extend with override SDP -> offerSdp stays OFFER_SDP.
+    await clock.advanceBy(14_400_000);
+    // Step 2: 201 replaced with null override -> sends original OFFER_SDP (proving 200 OK didn't overwrite it),
+    // and throwing onTicketReplaced does NOT revoke ticket_201_kept!
+    await clock.advanceBy(14_400_000);
+    expect(refreshOffers).toEqual([updatedOfferSdp, OFFER_SDP]);
+    expect(manager.peek("lru-a")?.ticketId).toBe("ticket_201_kept");
+    expect(revoked).not.toContain("ticket_201_kept");
+
+    // Step 3: refresh fails with retryable error & throwing onBackgroundError -> retry timer still scheduled!
+    await clock.advanceBy(14_400_000);
+    expect(clock.activeTimers()).toHaveLength(1);
+    expect(clock.activeTimers()[0]!.delayMs).toBe(5_000);
+
+    await manager.dispose();
+  });
 });
 
 describe("CallConnectLatencyStore", () => {

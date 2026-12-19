@@ -2,7 +2,10 @@ package com.heliasar.overseer.wear;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
 import org.json.JSONObject;
 import org.junit.Test;
 
@@ -162,5 +165,241 @@ public class WristWarmOfferTest {
         assertEquals(WristPeer.ConnectMode.INSTANT_CONNECT_FALLBACK, expiredPeer.currentLatency().connectMode);
         assertEquals("expired", expiredPeer.currentLatency().fallbackReason);
         assertEquals("expired", expiredPeer.currentLatency().toJson().getString("fallbackReason"));
+    }
+
+    @Test public void audioOnlySdpCheckIsCaseInsensitiveAndRequiresAudioSection() {
+        assertTrue(WristPeer.isAudioOnlySdp("V=0\r\nO=- 1 2 IN IP4 127.0.0.1\r\nM=AUDIO 9 UDP/TLS/RTP/SAVPF 111\r\n"));
+        assertFalse(WristPeer.isAudioOnlySdp(AUDIO_ONLY_SDP + "M=VIDEO 9 UDP/TLS/RTP/SAVPF 108\r\n"));
+        assertFalse(WristPeer.isAudioOnlySdp("v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n"));
+        assertFalse(WristPeer.isAudioOnlySdp("v=0"));
+        assertFalse(WristPeer.isAudioOnlySdp("v=0\r\n"));
+    }
+
+    @Test public void zeroOrNegativeExpiryFailsClosedOnWarmTicket() throws Exception {
+        long nowWall = 1_797_687_583_000L;
+        assertFalse(new WristPeer.WarmTicket(AUDIO_ONLY_SDP, "t0", 0L).isValidAt(nowWall, WristPeer.WARM_EXPIRY_SAFETY_MARGIN_MS));
+        assertFalse(new WristPeer.WarmTicket(AUDIO_ONLY_SDP, "tneg", -5_000L).isValidAt(nowWall, WristPeer.WARM_EXPIRY_SAFETY_MARGIN_MS));
+
+        WearCallService.State binding = new WearCallService.State(
+            WearCallService.Phase.CONNECTING, "phone-1", "sess-1", "Work", "call-1", false, false, "");
+        JSONObject missingExpiry = new JSONObject()
+            .put("sessionId", "sess-1")
+            .put("callId", "call-1")
+            .put("sdp", AUDIO_ONLY_SDP)
+            .put("ticketId", "t_no_exp");
+        assertNull(WristPeer.parseWarmAnswer(binding, missingExpiry, nowWall));
+    }
+
+    @Test public void endRetiresCachedActiveAndLateWarmTicketsWithTicketId() throws Exception {
+        WearCallService.State binding = new WearCallService.State(
+            WearCallService.Phase.CONNECTING, "phone-1", "sess-1", "Work", "call-1", false, false, "");
+        long nowWall = 1_797_687_583_000L;
+
+        // Case A: end() while warmTicket is cached -> sends END with ticketId.
+        List<String> pathsA = new ArrayList<>();
+        List<JSONObject> bodiesA = new ArrayList<>();
+        WristPeer cachedPeer = new WristPeer(null, null, binding, new WristPeer.Listener() {
+            @Override public void connected() {}
+            @Override public void finished(String error) {}
+        }, () -> 1_000L, () -> nowWall, (path, body, timeout, cb) -> {
+            pathsA.add(path);
+            bodiesA.add(body);
+            if (WearProtocol.WARM_OFFER.equals(path)) {
+                try {
+                    cb.accept(new JSONObject()
+                        .put("sessionId", "sess-1")
+                        .put("callId", "call-1")
+                        .put("sdp", AUDIO_ONLY_SDP)
+                        .put("ticketId", "ticket_cached")
+                        .put("expiresAtMs", nowWall + 18_000_000L), null);
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            }
+        }, null);
+        cachedPeer.sendWarmOffer(AUDIO_ONLY_SDP);
+        assertTrue(cachedPeer.hasUsableWarmTicket());
+        cachedPeer.end();
+        assertEquals(List.of(WearProtocol.WARM_OFFER, WearProtocol.END), pathsA);
+        assertEquals("ticket_cached", bodiesA.get(1).getString("ticketId"));
+
+        // Case B: end() while WARM_OFFER is in flight -> retires late answer with END + ticketId.
+        List<String> pathsB = new ArrayList<>();
+        List<JSONObject> bodiesB = new ArrayList<>();
+        AtomicReference<BiConsumer<JSONObject, Exception>> pendingWarm = new AtomicReference<>();
+        WristPeer latePeer = new WristPeer(null, null, binding, new WristPeer.Listener() {
+            @Override public void connected() {}
+            @Override public void finished(String error) {}
+        }, () -> 1_000L, () -> nowWall, (path, body, timeout, cb) -> {
+            pathsB.add(path);
+            bodiesB.add(body);
+            if (WearProtocol.WARM_OFFER.equals(path)) {
+                pendingWarm.set(cb);
+            }
+        }, null);
+        latePeer.sendWarmOffer(AUDIO_ONLY_SDP);
+        latePeer.end();
+        assertEquals(List.of(WearProtocol.WARM_OFFER), pathsB);
+        pendingWarm.get().accept(new JSONObject()
+            .put("sessionId", "sess-1")
+            .put("callId", "call-1")
+            .put("sdp", AUDIO_ONLY_SDP)
+            .put("ticketId", "ticket_late")
+            .put("expiresAtMs", nowWall + 18_000_000L), null);
+        assertEquals(List.of(WearProtocol.WARM_OFFER, WearProtocol.END), pathsB);
+        assertEquals("ticket_late", bodiesB.get(1).getString("ticketId"));
+
+        // Case C: end() after activateWarm() -> still passes ticketId to END.
+        List<String> pathsC = new ArrayList<>();
+        List<JSONObject> bodiesC = new ArrayList<>();
+        WristPeer activePeer = new WristPeer(null, null, binding, new WristPeer.Listener() {
+            @Override public void connected() {}
+            @Override public void finished(String error) {}
+        }, () -> 1_000L, () -> nowWall, (path, body, timeout, cb) -> {
+            pathsC.add(path);
+            bodiesC.add(body);
+            if (WearProtocol.WARM_OFFER.equals(path)) {
+                try {
+                    cb.accept(new JSONObject()
+                        .put("sessionId", "sess-1")
+                        .put("callId", "call-1")
+                        .put("sdp", AUDIO_ONLY_SDP)
+                        .put("ticketId", "ticket_active")
+                        .put("expiresAtMs", nowWall + 18_000_000L), null);
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            }
+        }, null);
+        activePeer.sendWarmOffer(AUDIO_ONLY_SDP);
+        assertTrue(activePeer.activateWarm());
+        activePeer.end();
+        assertEquals(List.of(WearProtocol.WARM_OFFER, WearProtocol.END), pathsC);
+        assertEquals("ticket_active", bodiesC.get(1).getString("ticketId"));
+    }
+
+    @Test public void reentrantCallbacksAndExpiredActivateNeverThrowOrDispatchStaleOffers() throws Exception {
+        WearCallService.State binding = new WearCallService.State(
+            WearCallService.Phase.CONNECTING, "phone-1", "sess-1", "Work", "call-1", false, false, "");
+        AtomicLong wall = new AtomicLong(1_797_687_583_000L);
+
+        // 1. Re-entrant activateWarm() inside onWarmReady must not NPE.
+        AtomicReference<WristPeer> reentrantActivateRef = new AtomicReference<>();
+        WristPeer reentrantActivate = new WristPeer(null, null, binding, new WristPeer.Listener() {
+            @Override public void connected() {}
+            @Override public void finished(String error) {}
+            @Override public void onWarmReady(String ticketId, long expiresAtMs) {
+                assertTrue(reentrantActivateRef.get().activateWarm());
+            }
+        }, () -> 1_000L, wall::get, (path, body, timeout, cb) -> {
+            if (WearProtocol.WARM_OFFER.equals(path)) {
+                try {
+                    cb.accept(new JSONObject()
+                        .put("sessionId", "sess-1")
+                        .put("callId", "call-1")
+                        .put("sdp", AUDIO_ONLY_SDP)
+                        .put("ticketId", "ticket_reentrant")
+                        .put("expiresAtMs", wall.get() + 18_000_000L), null);
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            }
+        }, null);
+        reentrantActivateRef.set(reentrantActivate);
+        reentrantActivate.sendWarmOffer(AUDIO_ONLY_SDP);
+        assertFalse(reentrantActivate.hasUsableWarmTicket());
+
+        // 2. Re-entrant end() inside onWarmFailed must NOT dispatch fallback OFFER.
+        List<String> failedPaths = new ArrayList<>();
+        AtomicReference<WristPeer> reentrantEndOnFailRef = new AtomicReference<>();
+        AtomicReference<BiConsumer<JSONObject, Exception>> failCallback = new AtomicReference<>();
+        WristPeer reentrantEndOnFail = new WristPeer(null, null, binding, new WristPeer.Listener() {
+            @Override public void connected() {}
+            @Override public void finished(String error) {}
+            @Override public void onWarmFailed(String reason) {
+                reentrantEndOnFailRef.get().end();
+            }
+        }, () -> 1_000L, wall::get, (path, body, timeout, cb) -> {
+            failedPaths.add(path);
+            if (WearProtocol.WARM_OFFER.equals(path)) {
+                failCallback.set(cb);
+            }
+        }, null);
+        reentrantEndOnFailRef.set(reentrantEndOnFail);
+        reentrantEndOnFail.sendWarmOffer(AUDIO_ONLY_SDP);
+        assertTrue(reentrantEndOnFail.activateWarm());
+        failCallback.get().accept(null, new WearPhone.PhoneError("warm failed"));
+        assertEquals(List.of(WearProtocol.WARM_OFFER), failedPaths);
+
+        // 3. Expired ticket in activateWarm() returns false and does NOT send stale localOfferSdp over OFFER.
+        List<String> expiredPaths = new ArrayList<>();
+        List<JSONObject> expiredBodies = new ArrayList<>();
+        WristPeer expiredPeer = new WristPeer(null, null, binding, new WristPeer.Listener() {
+            @Override public void connected() {}
+            @Override public void finished(String error) {}
+        }, () -> 1_000L, wall::get, (path, body, timeout, cb) -> {
+            expiredPaths.add(path);
+            expiredBodies.add(body);
+            if (WearProtocol.WARM_OFFER.equals(path)) {
+                try {
+                    cb.accept(new JSONObject()
+                        .put("sessionId", "sess-1")
+                        .put("callId", "call-1")
+                        .put("sdp", AUDIO_ONLY_SDP)
+                        .put("ticketId", "ticket_expiring")
+                        .put("expiresAtMs", wall.get() + 60_000L), null);
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            }
+        }, null);
+        expiredPeer.sendWarmOffer(AUDIO_ONLY_SDP);
+        wall.addAndGet(45_000L); // Now within 30s expiry safety margin.
+        assertFalse(expiredPeer.activateWarm());
+        assertEquals(WristPeer.ConnectMode.INSTANT_CONNECT_FALLBACK, expiredPeer.currentLatency().connectMode);
+        assertEquals("expired", expiredPeer.currentLatency().fallbackReason);
+        assertEquals(List.of(WearProtocol.WARM_OFFER), expiredPaths);
+        // Disposing the expired peer still retires the expired ticket on the phone.
+        expiredPeer.end();
+        assertEquals(List.of(WearProtocol.WARM_OFFER, WearProtocol.END), expiredPaths);
+        assertEquals("ticket_expiring", expiredBodies.get(1).getString("ticketId"));
+
+        // 4. start() and prewarm() after end() return immediately without opening native resources.
+        expiredPeer.start();
+        expiredPeer.prewarm();
+        assertEquals(List.of(WearProtocol.WARM_OFFER, WearProtocol.END), expiredPaths);
+    }
+
+    @Test public void channelOpenMarkCapturesTimestampImmediatelyAndPostsToMainDispatcher() {
+        AtomicLong elapsed = new AtomicLong(2_210L);
+        List<Runnable> mainQueue = new ArrayList<>();
+        AtomicInteger latencyCallbacks = new AtomicInteger();
+        WristPeer peer = new WristPeer(null, null, null, new WristPeer.Listener() {
+            @Override public void connected() {}
+            @Override public void finished(String error) {}
+            @Override public void onLatencyUpdated(WristPeer.LatencySnapshot latency) {
+                latencyCallbacks.incrementAndGet();
+            }
+        }, elapsed::get, () -> 1_797_687_583_000L, null, mainQueue::add);
+
+        peer.mark("channelOpen");
+        // Must not mutate field or invoke listener synchronously before main dispatcher runs.
+        assertEquals(-1L, peer.currentLatency().channelOpenAtMs);
+        assertEquals(0, latencyCallbacks.get());
+        assertEquals(1, mainQueue.size());
+
+        // Advance clock before running main queue -> timestamp must reflect immediate capture (2210).
+        elapsed.set(9_999L);
+        mainQueue.remove(0).run();
+        assertEquals(2_210L, peer.currentLatency().channelOpenAtMs);
+        assertEquals(1, latencyCallbacks.get());
+
+        // If end() runs before a queued channelOpen task executes, the task is dropped cleanly.
+        elapsed.set(12_000L);
+        peer.mark("channelOpen");
+        peer.end();
+        mainQueue.remove(0).run();
+        assertEquals(2_210L, peer.currentLatency().channelOpenAtMs);
+        assertEquals(1, latencyCallbacks.get());
     }
 }
