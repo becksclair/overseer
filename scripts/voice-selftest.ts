@@ -56,6 +56,7 @@
  *   --no-record            do not record the call (by default OpenAI stores the call for 30
  *                          days and its audio is saved next to the report as recording.m4a)
  *   --speech-eagerness <v> GPT-Live reply pacing: low, medium, or high
+ *   --analysis-evidence    capture companion IDs, routes, counts and timing for scripted QA only
  *   --with-brain           load allowlisted Brain/Fireworks/OpenAI credentials from
  *                          ~/.overseer/daemon.env into the isolated selftest daemon (never DB,
  *                          Hindsight, public origin, or tokens) so Analysis Brain queries work
@@ -241,6 +242,7 @@ export type VoiceSelftestOptions = {
   record: boolean;
   speechEagerness: OpenAiSpeechEagerness | undefined;
   withBrain: boolean;
+  analysisEvidence: boolean;
   sessionChannel: SessionChannel | undefined;
   callerNumber: string | undefined;
   callDirection: PhoneCallDirection | undefined;
@@ -271,6 +273,7 @@ export function parseVoiceSelftestOptions(argv: string[]): VoiceSelftestOptions 
       argument === "--no-record" ||
       argument === "--owner-bypass" ||
       argument === "--no-live-context" ||
+      argument === "--analysis-evidence" ||
       argument === "--with-brain" ||
       argument === "--dtmf-partner-bridge"
     )
@@ -437,6 +440,7 @@ export function parseVoiceSelftestOptions(argv: string[]): VoiceSelftestOptions 
     record: !flags.has("--no-record"),
     speechEagerness,
     withBrain: flags.has("--with-brain"),
+    analysisEvidence: flags.has("--analysis-evidence"),
     sessionChannel,
     callerNumber,
     callDirection,
@@ -2453,6 +2457,28 @@ export async function placeCall(
         ? true
         : undefined,
     );
+    if (selected.analysisEvidence) {
+      await page.evaluate(`(() => {
+        window.__analysisEvidence = [];
+        window.overseer.control.onMessage(raw => {
+          const message = JSON.parse(raw);
+          if (message.type !== 'analysis-mode.companion') return;
+          window.__analysisEvidence.push({
+            active: message.active,
+            epoch: message.analysisEpoch,
+            revision: message.revision,
+            selectionSource: message.selectionSource,
+            selectedTurnId: message.selectedTurnId,
+            inspectedTurnId: message.inspectedTurn?.turnId,
+            contextTurnId: message.inspectedContext?.turnId,
+            timeline: message.timeline.map(({turnId,route}) => ({turnId,route})),
+            timing: message.live?.latestQueryTiming,
+            simulations: message.simulations?.length,
+            pins: message.pins?.length,
+          });
+        });
+      })()`);
+    }
     await page.evaluate(`(() => {
       window.__selftestErrors = [];
       window.addEventListener("error", (event) => window.__selftestErrors.push(String(event.error ?? event.message)));
@@ -2771,6 +2797,9 @@ export async function placeCall(
         said: said.join(" / "),
         tookMs: Date.now() - startedAt,
         heard: after.entries.slice(seen.length),
+        ...(selected.analysisEvidence && {
+          analysisEvidence: await page.evaluate(`window.__analysisEvidence.splice(0)`),
+        }),
       });
       said = [];
       seen = after.entries;
