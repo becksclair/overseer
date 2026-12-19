@@ -270,9 +270,44 @@ export const analysisSelectClientMessageSchema = z.strictObject({
 });
 export type AnalysisSelectClientMessage = z.infer<typeof analysisSelectClientMessageSchema>;
 
-/** Server -> owning client reply acknowledging or rejecting an analysis-mode.select request. */
+/** Closed set of ephemeral operations. Never forward a tool name or arbitrary arguments. */
+const decisionId = z.string().min(1).max(128);
+export const analysisActionClientMessageSchema = z.strictObject({
+  type: z.literal("analysis-mode.action"),
+  requestId: analysisSelectClientMessageSchema.shape.requestId,
+  sessionId: analysisCompanionControlMessageSchema.shape.sessionId,
+  connectionEpoch: z.number().int().positive(),
+  analysisEpoch: analysisSelectClientMessageSchema.shape.analysisEpoch,
+  revision: z.number().int().positive(),
+  turnId: analysisSelectClientMessageSchema.shape.turnId,
+  action: z.discriminatedUnion("kind", [
+    z.strictObject({
+      kind: z.literal("pin"),
+      label: z.string().trim().min(1).max(80),
+      summary: z.string().trim().min(1).max(360),
+    }),
+    z.strictObject({ kind: z.literal("discard"), findingId: z.string().min(1).max(128) }),
+    z.strictObject({
+      kind: z.literal("simulate_policy"),
+      decisionId,
+      threshold: unitIntervalSchema,
+    }),
+    z.strictObject({
+      kind: z.literal("replay_decision"),
+      decisionId,
+      wording: z.string().trim().min(1).max(2000),
+    }),
+  ]),
+});
+export type AnalysisActionClientMessage = z.infer<typeof analysisActionClientMessageSchema>;
+export const analysisCompanionRequestSchema = z.discriminatedUnion("type", [
+  analysisSelectClientMessageSchema,
+  analysisActionClientMessageSchema,
+]);
+
+/** Companion command acknowledgement; actions never enter the durable command stream. */
 export const analysisSelectResultControlMessageSchema = z.strictObject({
-  type: z.literal("analysis-mode.select.result"),
+  type: z.enum(["analysis-mode.select.result", "analysis-mode.action.result"]),
   requestId: z.string().trim().min(1).max(128),
   ok: z.boolean(),
   revision: z.number().int().nonnegative().optional(),

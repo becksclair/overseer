@@ -1080,12 +1080,17 @@ describe("Control WebSocket analysis-mode.select fencing and disconnect teardown
         }),
       },
     });
+    const actions: string[] = [];
     const disconnected: Array<{ sessionId: string; connectionEpoch: number }> = [];
 
     const service = createControlService({
       port: 0,
       authenticate: (request) =>
         request.headers.get("authorization") === "Bearer admin-token" ? { kind: "admin" } : false,
+      runAnalysisAction: async (request) => {
+        actions.push(request.action.kind);
+        return { ok: true };
+      },
       selectAnalysisCompanion: (request) =>
         companion.selectFromClient(request.sessionId, {
           connectionEpoch: request.connectionEpoch,
@@ -1122,7 +1127,10 @@ describe("Control WebSocket analysis-mode.select fencing and disconnect teardown
         const msg = JSON.parse(String(data)) as Record<string, unknown>;
         if (msg.type === "session") ready.resolve(Number(msg.connectionEpoch));
         else if (msg.type === "analysis-mode.companion") companionMessages.push(msg);
-        else if (msg.type === "analysis-mode.select.result") {
+        else if (
+          msg.type === "analysis-mode.select.result" ||
+          msg.type === "analysis-mode.action.result"
+        ) {
           const waiter = selectWaiters.get(String(msg.requestId ?? ""));
           if (waiter) {
             selectWaiters.delete(String(msg.requestId ?? ""));
@@ -1194,11 +1202,44 @@ describe("Control WebSocket analysis-mode.select fencing and disconnect teardown
       revision: 2,
     });
 
+    const action = {
+      type: "analysis-mode.action",
+      requestId: "act-1",
+      sessionId: "sess-comp-ws",
+      connectionEpoch: ownerConn.epoch,
+      turnId: "turn-1",
+      analysisEpoch: 2,
+      revision: 2,
+      action: { kind: "simulate_policy", decisionId: "decision-1", threshold: 0.9 },
+    };
+    for (const invalid of [
+      { sessionId: "other" },
+      { connectionEpoch: ownerConn.epoch + 1 },
+      { action: { kind: "execute" } },
+      { action: { ...action.action, threshold: 1.1 } },
+      { action: { ...action.action, tool: "shell" } },
+    ]) {
+      expect(await ownerConn.sendSelect({ ...action, ...invalid })).toMatchObject({
+        ok: false,
+        type: "analysis-mode.action.result",
+      });
+    }
+    expect(await ownerConn.sendSelect(action)).toMatchObject({
+      ok: true,
+      type: "analysis-mode.action.result",
+    });
+    expect(actions).toEqual(["simulate_policy"]);
+
+    // Non-owning principal mismatch (admin claiming owner: "android") is rejected.
     const mismatched = await openClient("admin-as-android", "android", "resume");
     service.broadcastAnalysisCompanion("sess-comp-ws", {
       ...entered!,
       connectionEpoch: mismatched.epoch,
     });
+    expect(
+      await mismatched.sendSelect({ ...action, connectionEpoch: mismatched.epoch }),
+    ).toMatchObject({ ok: false });
+    expect(actions).toEqual(["simulate_policy"]);
     const mismatchRes = await mismatched.sendSelect({
       type: "analysis-mode.select",
       requestId: "sel-mismatch",

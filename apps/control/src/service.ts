@@ -3,7 +3,8 @@ import { personaContracts, personaLanguage, resolvePersonaVoice } from "@oversee
 import {
   callConnectLatencySampleSchema,
   callConnectSurfaceSchema,
-  analysisSelectClientMessageSchema,
+  analysisCompanionRequestSchema,
+  type AnalysisActionClientMessage,
   computerUseControlSchema,
   desktopSpeechSchema,
   type CallConnectLatencySample,
@@ -731,6 +732,9 @@ export type ControlServiceOptions = {
     active: boolean;
     forget?: boolean;
   }) => { active: boolean } | Promise<{ active: boolean }>;
+  runAnalysisAction?: (
+    request: AnalysisActionClientMessage,
+  ) => Promise<{ ok: true } | { ok: false; reason: string }>;
   selectAnalysisCompanion?: (request: {
     sessionId: string;
     connectionEpoch: number;
@@ -5309,10 +5313,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
             }
             return;
           }
+          const companionType = (value as { type?: unknown } | null)?.type;
           if (
-            typeof value === "object" &&
-            value !== null &&
-            (value as { type?: unknown }).type === "analysis-mode.select"
+            companionType === "analysis-mode.select" ||
+            companionType === "analysis-mode.action"
           ) {
             const rawRequestId =
               typeof (value as { requestId?: unknown }).requestId === "string"
@@ -5323,7 +5327,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
               try {
                 socket.send(
                   JSON.stringify({
-                    type: "analysis-mode.select.result",
+                    type:
+                      companionType === "analysis-mode.action"
+                        ? "analysis-mode.action.result"
+                        : "analysis-mode.select.result",
                     ...body,
                   }),
                 );
@@ -5331,7 +5338,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 // Socket closed between check and send.
               }
             };
-            const parsed = analysisSelectClientMessageSchema.safeParse(value);
+            const parsed = analysisCompanionRequestSchema.safeParse(value);
             if (!parsed.success) {
               if (rawRequestId) {
                 replySelect({
@@ -5342,7 +5349,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               }
               return;
             }
-            const { requestId, analysisEpoch, turnId, view } = parsed.data;
+            const { requestId, analysisEpoch, turnId } = parsed.data;
             if (!data.sessionId || !data.epoch) {
               replySelect({
                 requestId,
@@ -5367,6 +5374,35 @@ export function createControlService(options: ControlServiceOptions = {}) {
               });
               return;
             }
+            if (parsed.data.type === "analysis-mode.action") {
+              const request = parsed.data;
+              if (
+                request.sessionId !== data.sessionId ||
+                request.connectionEpoch !== data.epoch ||
+                !options.runAnalysisAction
+              ) {
+                replySelect({
+                  requestId,
+                  ok: false,
+                  reason: "Analysis action unavailable for this connection.",
+                });
+                return;
+              }
+              try {
+                const result = await options.runAnalysisAction(request);
+                if (
+                  ownsCompanion(data) &&
+                  request.sessionId === data.sessionId &&
+                  request.connectionEpoch === data.epoch
+                ) {
+                  replySelect({ requestId, ...result });
+                }
+              } catch {
+                replySelect({ requestId, ok: false, reason: "Analysis action failed." });
+              }
+              return;
+            }
+            const { view } = parsed.data;
             if (!options.selectAnalysisCompanion) {
               replySelect({
                 requestId,

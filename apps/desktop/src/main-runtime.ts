@@ -2006,7 +2006,7 @@ ipcMain.handle("control-send", (event, message) => {
       return { sent: false, reason: "side question session is stale" };
     return sendControlFrame(record.socket, parsed.data);
   }
-  if (message?.type === "analysis-mode.select") {
+  if (message?.type === "analysis-mode.select" || message?.type === "analysis-mode.action") {
     const validated = validateDesktopAnalysisSelectMessage(message, record.identity);
     if (!validated.ok) return { sent: false, reason: validated.reason };
     return sendControlFrame(record.socket, validated.payload);
