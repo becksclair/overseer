@@ -91,12 +91,16 @@ main:has(.voice-stage:not([hidden])) {
   font-size: 1.08rem;
   text-shadow: 0 1px 10px rgb(28 10 42 / 35%);
 }
-.page-header__right {
+.brand-wordmark {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
   flex: none;
-  display: flex;
-  flex-direction: column;
-  align-items: flex-end;
-  gap: 2px;
+}
+.brand-wordmark .app-version {
+  position: absolute;
+  top: calc(100% - 2px);
+  left: 0;
 }
 .page-header__actions {
   flex: none;
