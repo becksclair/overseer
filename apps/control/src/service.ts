@@ -5096,7 +5096,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                   : {}),
               });
             } else {
-              options.camera?.cancelAnalysisSwap?.(data.sessionId);
+              options.camera?.cancelAnalysisSwap?.(data.sessionId, parsed.data.swapGeneration);
             }
             return;
           }

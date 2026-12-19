@@ -9,6 +9,14 @@ import {
 export const CLIENT_COMPUTER_USE_TYPE = "client.computer-use" as const;
 export const CLIENT_DESKTOP_SPEECH_TYPE = "client.desktop-speech" as const;
 export const CLIENT_LIVE_VIDEO_STATS_TYPE = "client.live_video.stats" as const;
+export const CLIENT_ANALYSIS_SWAP_CANCELLED_TYPE = "client.analysis_swap.cancelled" as const;
+
+export interface ClientAnalysisSwapCancelledMessage {
+  type: typeof CLIENT_ANALYSIS_SWAP_CANCELLED_TYPE;
+  sessionId: string;
+  connectionEpoch: number;
+  swapGeneration?: number;
+}
 
 const LIVE_VIDEO_DIRECTIONS = new Set(["sendonly", "sendrecv", "recvonly", "inactive", "stopped"]);
 const LIVE_VIDEO_MIME_REGEX =
@@ -189,6 +197,39 @@ export function validateClientLiveVideoStatsMessage(
             : never
           : never,
       },
+    },
+  };
+}
+
+export function validateClientAnalysisSwapCancelledMessage(
+  message: unknown,
+  identity: MainControlIdentity | undefined,
+): ValidationResult<ClientAnalysisSwapCancelledMessage> {
+  if (!isRecord(message) || message.type !== CLIENT_ANALYSIS_SWAP_CANCELLED_TYPE)
+    return { ok: false, reason: "invalid analysis swap cancellation" };
+  const { sessionId, connectionEpoch, swapGeneration } = message;
+  if (
+    typeof sessionId !== "string" ||
+    sessionId.length === 0 ||
+    typeof connectionEpoch !== "number" ||
+    !Number.isInteger(connectionEpoch) ||
+    connectionEpoch < 1
+  )
+    return { ok: false, reason: "analysis swap cancellation session is invalid" };
+  if (
+    swapGeneration !== undefined &&
+    (typeof swapGeneration !== "number" || !Number.isInteger(swapGeneration) || swapGeneration < 0)
+  )
+    return { ok: false, reason: "invalid analysis swap cancellation swapGeneration" };
+  if (!matchesIdentity({ sessionId, connectionEpoch }, identity))
+    return { ok: false, reason: "analysis swap cancellation session is stale" };
+  return {
+    ok: true,
+    payload: {
+      type: CLIENT_ANALYSIS_SWAP_CANCELLED_TYPE,
+      sessionId,
+      connectionEpoch,
+      ...(swapGeneration !== undefined ? { swapGeneration } : {}),
     },
   };
 }

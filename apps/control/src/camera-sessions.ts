@@ -1085,15 +1085,26 @@ export class CameraSessions {
   }
 
   /** Cancels an uncommitted Analysis swap (e.g. rollback to previous peer) and resumes metering. */
-  cancelAnalysisSwap(sessionId: string): void {
+  cancelAnalysisSwap(sessionId: string, swapGeneration?: number): boolean {
     const ctx = this.#sessionContext.get(sessionId);
-    if (!ctx) return;
+    if (!ctx) return false;
+    if (!ctx.swapInProgress) {
+      this.#clearSwapTimer(ctx);
+      return false;
+    }
+    if (
+      swapGeneration !== undefined &&
+      ctx.pendingSwapGeneration !== undefined &&
+      swapGeneration !== ctx.pendingSwapGeneration
+    ) {
+      return false;
+    }
     this.#clearSwapTimer(ctx);
-    if (!ctx.swapInProgress) return;
     ctx.paused = false;
     ctx.swapInProgress = false;
     ctx.pendingSwapGeneration = undefined;
     ctx.preSwapSnapshot = undefined;
+    return true;
   }
 
   /**
@@ -1139,10 +1150,11 @@ export class CameraSessions {
     ctx.paused = true;
     ctx.swapInProgress = true;
     this.#clearSwapTimer(ctx);
+    const expectedSwapGeneration = ctx.pendingSwapGeneration;
     const swapTimer = setTimeout(() => {
       if (ctx.swapTimeoutTimer === swapTimer) ctx.swapTimeoutTimer = undefined;
       if (this.#sessionContext.get(sessionId) === ctx && ctx.swapInProgress) {
-        this.cancelAnalysisSwap(sessionId);
+        this.cancelAnalysisSwap(sessionId, expectedSwapGeneration);
       }
     }, this.#analysisSwapTimeoutMs);
     swapTimer.unref?.();

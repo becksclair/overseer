@@ -5448,8 +5448,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         }
       },
       onAnalysisSwapCancelled: ({ sessionId, swapGeneration }) => {
-        options.openAiRealtime?.cancelPendingAnalysisSwap?.(sessionId, swapGeneration);
-        options.camera?.cancelAnalysisSwap?.(sessionId);
+        const cancelledGateway =
+          options.openAiRealtime?.cancelPendingAnalysisSwap?.(sessionId, swapGeneration) ?? false;
+        if (cancelledGateway || !options.openAiRealtime?.hasPendingAnalysisSwap?.(sessionId)) {
+          options.camera?.cancelAnalysisSwap?.(sessionId, swapGeneration);
+        }
       },
       canStartCamera: (sessionId, owner) => {
         if (sessionTrustTier(sessionId) !== "owner") return false;
@@ -9626,7 +9629,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     handleAnalysisSwapCancelled(cancel: LiveAnalysisSwapCancelled) {
       const connection = openAiConnections.get(cancel.voiceSessionId);
       if (connection && connection.providerSessionId !== cancel.providerSessionId) return;
-      options.camera?.cancelAnalysisSwap?.(cancel.voiceSessionId);
+      options.camera?.cancelAnalysisSwap?.(cancel.voiceSessionId, cancel.generation);
     },
     /** Lifecycle sync when Analysis Mode enters or exits via voice phrase or UI toggle. */
     recordVoiceAnalysisMode(change: LiveAnalysisModeChange) {

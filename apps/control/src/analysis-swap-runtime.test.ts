@@ -1415,6 +1415,21 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
     expect(cameras.isAnalysisSwapInProgress(sessionId)).toBe(true);
     expect(cameras.inspectLiveVideo(sessionId).preSwapSnapshot).not.toBeNull();
 
+    // A stale client.analysis_swap.cancelled for an earlier generation (1) MUST NOT cancel the
+    // active swapGeneration 3 in either the gateway or CameraSessions.
+    conn1.socket.send(
+      JSON.stringify({
+        type: "client.analysis_swap.cancelled",
+        sessionId,
+        connectionEpoch,
+        swapGeneration: 1,
+      }),
+    );
+    await Bun.sleep(25);
+    expect(gateway.hasPendingAnalysisSwap(sessionId)).toBe(true);
+    expect(cameras.isAnalysisSwapInProgress(sessionId)).toBe(true);
+    expect(cameras.inspectLiveVideo(sessionId).preSwapSnapshot).not.toBeNull();
+
     const retryAttempt = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
       method: "POST",
       headers: authHeaders,
