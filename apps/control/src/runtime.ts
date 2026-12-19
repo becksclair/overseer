@@ -331,6 +331,11 @@ type OperatorEventBase = {
   ingestionPolicy: "eligible" | "exclude";
 };
 
+const hasOnlyTerminalTasks = (snapshot: ContextSnapshot) =>
+  snapshot.tasks.every(
+    ({ status }) => status === "completed" || status === "failed" || status === "cancelled",
+  );
+
 /**
  * Wraps a quiet background request, so what comes back is a few facts, not a page of prose.
  * The request was never asked for: nothing may be changed or sent because of it.
@@ -742,6 +747,7 @@ export type OperatorRuntimeOptions = Omit<
     /** Silent background for the voice model; see `prepare_context`. */
     addBackground?(input: {
       volatile?: boolean;
+      isCurrent?: () => boolean;
       onSent?: () => void;
       voiceSessionId: string;
       providerSessionId: string;
@@ -1678,6 +1684,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     briefedFingerprints?: Set<string>;
     deliveredPeeks?: Set<string>;
     pointerSnapshot?: PointerIndexSnapshot;
+    pointerBinding?: Pick<ContextSnapshot, "threadGeneration" | "contextEpoch">;
+    episodeSaved?: boolean;
     ownerBriefingBlock?: string;
     ownerBriefingCovers?: readonly OwnerBriefingArea[];
     privateStartup?: boolean;
@@ -2022,7 +2030,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     connection: OpenAiConnection,
     endingRegister: "friendly" | "flirting" | "task" | "upset" | undefined,
   ) => {
-    if (options.liveContextEnabled === false || !connection.providerSessionId) return;
+    if (
+      options.liveContextEnabled === false ||
+      !connection.providerSessionId ||
+      connection.episodeSaved
+    )
+      return;
     const gen = ledger.operatorGeneration(sessionId);
     if (gen && options.isSessionExcludedFromHindsight?.(sessionId, gen.threadGeneration)) return;
     const prefixes = [
@@ -2103,6 +2116,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (!baseline) return;
     try {
       saveIndexedEpisode(baseline, connection);
+      connection.episodeSaved = true;
     } catch (error) {
       options.onError?.(error);
       return;
@@ -2675,6 +2689,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       !canPeekContext(sessionId)
     )
       return;
+    // A finalized recovery leg can become a fork parent before logical hangup.
+    // Materialize its episode first; recordings without a pointer cannot fork.
+    if (connection.pendingMediaReplacement)
+      recordClosedCallEpisode(sessionId, connection, connection.lastKnownRegister);
     forkRegistry?.stored(sessionId, id, revision, depth, connection.closedAtMs);
   };
   const weatherByLocality = new Map<string, WeatherBrief>();
@@ -3140,6 +3158,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     clearVisualContext(sessionId);
     const connection = openAiConnections.get(sessionId);
     connection?.screen?.finish();
+    if (connection) {
+      delete connection.pointerBinding;
+      delete connection.pointerSnapshot;
+      connection.deliveredPeeks?.clear();
+    }
     // An offer belongs to the conversation Reset left behind.
     if (connection) endOffer(connection);
     bookmarks.clear(sessionId);
@@ -6627,7 +6650,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 const warmRevision =
                   recordCall &&
                   toolContext &&
-                  !initialContext.tasks.length &&
+                  hasOnlyTerminalTasks(initialContext) &&
                   canPeekContext(sessionId)
                     ? forkConfigRevision(
                         sessionId,
@@ -6844,6 +6867,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   desktopAttemptId,
                   providerSessionId: attached.providerSessionId,
                   providerSessionIds: new Set([attached.providerSessionId]),
+                  pointerBinding: binding,
                   sessionChannel: "standard",
                   toolContext,
                   ownerEventId,
@@ -7255,7 +7279,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 standardOwner &&
                 !evalSource &&
                 !privateStartup &&
-                !initialContext.tasks.length &&
+                hasOnlyTerminalTasks(initialContext) &&
                 !!effectiveToolContext &&
                 canPeekContext(sessionId);
               const forkRevision = canStore
@@ -7485,6 +7509,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   : {
                       capture,
                       callDevice,
+                      pointerBinding: binding,
                       connectionEpoch: owner.connectionEpoch,
                       desktopAttemptId,
                       providerSessionId: call.providerSessionId,
@@ -9564,8 +9589,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
 
   const pointerConnection = ({ voiceSessionId, providerSessionId }: CallIdentity) => {
     const connection = currentVoice(voiceSessionId);
+    const generation = ledger.operatorGeneration(voiceSessionId);
     if (
-      !connection ||
+      closing ||
+      !connection?.pointerBinding ||
+      !generation ||
+      connection.pointerBinding.threadGeneration !== generation.threadGeneration ||
+      connection.pointerBinding.contextEpoch !== generation.contextEpoch ||
       connection.providerSessionId !== providerSessionId ||
       connection.ownerEventId !== latestSessionOwnerEventId(ledger.database, voiceSessionId) ||
       options.openAiRealtime?.isAnalysisMode?.(voiceSessionId) ||
@@ -9598,14 +9628,17 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           ? undefined
           : computePointerIndexDelta(connection.pointerSnapshot, index.snapshot);
       const brief = delta && !delta.truncated ? delta.text : index.text;
-      if (brief)
+      if (brief) {
+        if (index.hasUntrusted) connection.privateStartup = true;
         options.openAiRealtime.addBackground({
+          isCurrent: () => !closing && pointerConnection(call) === connection,
           voiceSessionId: call.voiceSessionId,
           providerSessionId: call.providerSessionId,
           brief,
           volatile: true,
           trust: index.hasUntrusted ? "untrusted" : "owner_memory",
         });
+      }
       connection.pointerSnapshot = index.snapshot;
     } catch (error) {
       options.onError?.(error);
@@ -9642,7 +9675,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         peek.hits.map(({ pointer }) => [pointer.pointerId, pointer.updatedAt]),
       );
       if (connection.deliveredPeeks?.has(key)) return;
+      if (!peek.preserveCapture) connection.privateStartup = true;
       options.openAiRealtime.addBackground({
+        isCurrent: () => !closing && pointerConnection(call) === connection,
         voiceSessionId: call.voiceSessionId,
         providerSessionId: call.providerSessionId,
         brief: peek.thinkingAppendText,

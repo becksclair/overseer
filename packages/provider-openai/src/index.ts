@@ -1075,6 +1075,7 @@ type ActiveCall = {
         content: string;
         redactDiagnostic?: boolean;
         volatile?: boolean;
+        isCurrent?: () => boolean;
         preserveCapture?: boolean;
         onSent?: () => void;
       }
@@ -6695,6 +6696,7 @@ export class OpenAiLiveGateway {
   addBackground(input: {
     /** Context pointers must decay with the conversation, not become standing instructions. */
     volatile?: boolean;
+    isCurrent?: () => boolean;
     /** Fired after the final queued part actually reaches the socket. */
     onSent?: () => void;
     voiceSessionId: string;
@@ -6722,11 +6724,20 @@ export class OpenAiLiveGateway {
     const header = preserveCapture ? prompts.addMemoryHeader : prompts.addBackgroundHeader;
     const end = preserveCapture ? prompts.addMemoryFooter : prompts.addBackgroundFooter;
     const room = MAX_APPEND_CHARS - byteLength(header + end);
-    const parts = splitText(brief.replace(/>{3,}/gu, ">"), room);
+    // Pointer payloads have already been scrubbed and nonce-fenced. Escape
+    // the outer wrapper only, not the inner opening and closing delimiters.
+    const safe = input.volatile
+      ? brief.replace(/(facts|memory)>{3,}/giu, "$1>")
+      : brief.replace(/>{3,}/gu, ">");
+    const parts = splitText(safe, room);
     for (const [index, part] of parts.entries()) {
       call.background.push({
         content: header + part + end,
-        ...(input.volatile && { volatile: true, redactDiagnostic: true }),
+        ...(input.volatile && {
+          volatile: true,
+          redactDiagnostic: true,
+          isCurrent: input.isCurrent,
+        }),
         preserveCapture,
         ...(index === parts.length - 1 && input.onSent && { onSent: input.onSent }),
       });
@@ -6780,6 +6791,10 @@ export class OpenAiLiveGateway {
     if (call.closed || call.open.assistant || call.analysis || call.privateExit) return;
     while (call.background.length > 0) {
       const next = call.background[0]!;
+      if (typeof next === "object" && next.isCurrent && !next.isCurrent()) {
+        call.background.shift();
+        continue;
+      }
       const content =
         typeof next === "function" ? next() : typeof next === "string" ? next : next.content;
       const redactDiagnostic =

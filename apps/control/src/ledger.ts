@@ -7160,19 +7160,30 @@ export class Ledger {
         `)
         .get(request.voiceSessionId, boundary, session.last_event_sequence)?.count;
       if (dialogueCount === undefined) throw new Error("Unable to count snapshot dialogue");
-      const taskRows = this.database
-        .query<TaskSnapshotRow, [string, number, number, number]>(`
-          WITH task_events AS (
+      // An excluded event taints the whole task, including an otherwise
+      // eligible title or terminal summary. Filter before counting or capping.
+      const eligibleTasks = `
+        WITH excluded_tasks AS (
+          SELECT DISTINCT json_extract(envelope_json, '$.taskId') AS task_id
+          FROM session_events
+          WHERE session_id = ?1 AND sequence > ?2 AND sequence <= ?3
+            AND json_type(envelope_json, '$.taskId') = 'text'
+            AND json_extract(envelope_json, '$.ingestionPolicy') = 'exclude'
+        ), task_events AS (
             SELECT sequence, event_type, envelope_json,
                    json_extract(envelope_json, '$.taskId') AS task_id
             FROM session_events
-            WHERE session_id = ? AND sequence > ? AND sequence <= ?
+            WHERE session_id = ?1 AND sequence > ?2 AND sequence <= ?3
               AND event_type IN (
                 'TaskAccepted', 'TaskProgress', 'TaskQuestion', 'TaskApprovalRequired',
                 'TaskCompleted', 'TaskFailed', 'TaskCancelled'
               )
               AND json_type(envelope_json, '$.taskId') = 'text'
-          ), latest_tasks AS (
+              AND json_extract(envelope_json, '$.taskId') NOT IN (SELECT task_id FROM excluded_tasks)
+          )`;
+      const taskRows = this.database
+        .query<TaskSnapshotRow, [string, number, number, number]>(`
+          ${eligibleTasks}, latest_tasks AS (
             SELECT task_id, MAX(sequence) AS latest_sequence
             FROM task_events
             GROUP BY task_id
@@ -7206,14 +7217,8 @@ export class Ledger {
         );
       const taskCount = this.database
         .query<{ count: number }, [string, number, number]>(`
-          SELECT COUNT(DISTINCT json_extract(envelope_json, '$.taskId')) AS count
-          FROM session_events
-          WHERE session_id = ? AND sequence > ? AND sequence <= ?
-            AND event_type IN (
-              'TaskAccepted', 'TaskProgress', 'TaskQuestion', 'TaskApprovalRequired',
-              'TaskCompleted', 'TaskFailed', 'TaskCancelled'
-            )
-            AND json_type(envelope_json, '$.taskId') = 'text'
+          ${eligibleTasks}
+          SELECT COUNT(DISTINCT task_id) AS count FROM task_events
         `)
         .get(request.voiceSessionId, boundary, session.last_event_sequence)?.count;
       if (taskCount === undefined) throw new Error("Unable to count snapshot tasks");

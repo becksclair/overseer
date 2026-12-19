@@ -886,6 +886,7 @@ describe("GPT-Live owner context integration", () => {
 test("a provider context-window drop re-seeds only current hot and warm pointers as volatile thinking", async () => {
   const ledger = new Ledger(":memory:");
   const sent: string[] = [];
+  let excluded = false;
   let receive!: (data: string) => void;
   const gw = new OpenAiLiveGateway({
     apiKey: "fixture",
@@ -911,6 +912,7 @@ test("a provider context-window drop re-seeds only current hot and warm pointers
     port: 0,
     openAiRealtime: gw,
     operators: new IdleOperatorManager(),
+    isSessionExcludedFromHindsight: () => excluded,
   });
   const sessionId = "sess-live-meter";
   const socket = await openSocket(runtime.port!, {
@@ -967,6 +969,55 @@ test("a provider context-window drop re-seeds only current hot and warm pointers
     expect(thinking).not.toContain(faded.pointerId);
     expect(sent.filter((s) => s.includes("session.instructions.append")).join("")).not.toContain(
       warm.pointerId,
+    );
+    const identity = { voiceSessionId: sessionId, providerSessionId: "meter" };
+    const untrusted = ledger.contextPointers.upsertPointer({
+      parentSessionId: sessionId,
+      kind: "phone_call",
+      refId: "quarantined",
+      title: "Shipping canary",
+      summary: "Caller requested a shipping quote",
+      state: "completed",
+      createdAt: new Date().toISOString(),
+    });
+    runtime.handleOpenAiMemoryRecall({
+      ...identity,
+      conversation: "Recall shipping quote from " + untrusted.pointerId,
+    });
+    const wire = sent.map((s) => JSON.parse(s).content).join("\n");
+    expect(wire).toMatch(
+      /<<<untrusted_pointer_([a-f0-9]{32}) [^\n]+>>>\n[\s\S]*<<<end_untrusted_pointer_\1>>>/u,
+    );
+    const leg = (gw as unknown as { calls: Map<string, { ackDueUntil: number }> }).calls.get(
+      sessionId,
+    )!;
+    leg.ackDueUntil = Date.now() + 35;
+    const blocked = pointer("PENDING_CANARY", true, 0);
+    runtime.handleOpenAiContextCompacted(identity);
+    excluded = true;
+    await Bun.sleep(65);
+    expect(sent.join("")).not.toContain(blocked.pointerId);
+    excluded = false;
+    runtime.recordVoiceTurn({
+      ...identity,
+      role: "user",
+      text: "Tell me about the shipping quote again.",
+      startMs: 120,
+    });
+    runtime.recordVoiceTurn({
+      ...identity,
+      role: "assistant",
+      text: "The caller requested a shipping quote.",
+      startMs: 240,
+    });
+    const end = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+      method: "DELETE",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ sessionId, connectionEpoch: socket.epoch }),
+    });
+    expect(end.ok).toBe(true);
+    expect(ledger.contextPointers.getByProviderSessionId("meter")?.trust).toBe(
+      "untrusted_external",
     );
   } finally {
     socket.close();

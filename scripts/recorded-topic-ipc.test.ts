@@ -211,10 +211,52 @@ test("only finalized recorded owner calls fork, with a child pointer back to the
     expect(offers.length).toBe(3);
     sent.length = 0;
     reminders.length = 0;
+    for (const taskId of ["visible", "hidden"]) {
+      ledger.appendEvent(sessionId, socket.epoch, {
+        taskId,
+        eventId: taskId + "-accepted",
+        source: "operator",
+        type: "TaskAccepted",
+        ingestionPolicy: taskId === "hidden" ? "exclude" : "eligible",
+        payload: { title: "TASK_" + taskId },
+      });
+      ledger.appendEvent(sessionId, socket.epoch, {
+        taskId,
+        eventId: taskId + "-completed",
+        source: "operator",
+        type: "TaskCompleted",
+        ingestionPolicy: "eligible",
+        payload: { summary: "SUMMARY_" + taskId },
+      });
+    }
     await call("POST", { forkPointerId: selected!.pointerId });
     expect(offers[3]).toEndWith("/parent/fork");
     expect(sent.join("")).toContain("Current call snapshot");
     expect(sent.join("")).not.toContain("CHILD_TANGERINE");
+    expect(sent.join("")).toContain("TASK_visible");
+    expect(sent.join("")).not.toContain("TASK_hidden");
+    expect(sent.join("")).not.toContain("SUMMARY_hidden");
+    say("child_4", "Keep the papaya migration together with next Tuesday's release.");
+    await call("DELETE", { reason: "media-recovery" });
+    for (
+      let i = 0;
+      i < 50 &&
+      !ledger.database
+        .query("SELECT 1 FROM live_fork_checkpoints WHERE provider_id='child_4'")
+        .get();
+      i++
+    )
+      await Bun.sleep(5);
+    await call("POST");
+    expect(offers[4]).toEndWith("/child_4/fork");
+    say("child_5", "The papaya migration is scheduled for next Tuesday.");
+    await call("DELETE");
+    const recovered = ledger.contextPointers.getByProviderSessionId("child_4");
+    expect(recovered?.forkable).toBe(true);
+    expect(ledger.contextPointers.getByProviderSessionId("child_5")).toMatchObject({
+      kind: "live_fork",
+      parentPointerId: recovered!.pointerId,
+    });
   } finally {
     finalized.resolve();
     socket.close();

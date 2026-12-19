@@ -7,7 +7,7 @@ import {
 } from "@overseer/provider-openai";
 import type { Ledger } from "./ledger.ts";
 
-export type ForkSource = { providerSessionId: string; pointerId?: string; depth: number };
+export type ForkSource = { providerSessionId: string; pointerId: string; depth: number };
 
 type Stored = { provider_id: string; revision: string; depth: number; closed_ms: number };
 
@@ -62,6 +62,14 @@ export class LiveForkRegistry {
   }
   // Routing hint only. A fork still requires a matching revision and current owner at POST.
   recent(sessionId: string, providerId: string, now = Date.now()) {
+    const parent = this.ledger.contextPointers.getByProviderSessionId(providerId);
+    if (
+      !parent?.forkable ||
+      parent.parentSessionId !== sessionId ||
+      parent.trust !== "owner_memory" ||
+      parent.state !== "completed"
+    )
+      return false;
     return !!this.ledger.database
       .query(
         "SELECT 1 FROM live_fork_checkpoints WHERE session_id=? AND provider_id=? AND closed_ms BETWEEN ? AND ? AND depth<?",
@@ -104,11 +112,12 @@ export class LiveForkRegistry {
     if (!row) return;
     const source = pointer ?? this.ledger.contextPointers.getByProviderSessionId(id);
     if (
-      source &&
-      (source.parentSessionId !== sessionId ||
-        source.trust !== "owner_memory" ||
-        source.state !== "completed" ||
-        !source.forkable)
+      !source ||
+      !["episode", "live_fork"].includes(source.kind) ||
+      source.parentSessionId !== sessionId ||
+      source.trust !== "owner_memory" ||
+      source.state !== "completed" ||
+      !source.forkable
     )
       return;
     const decision = evaluateForkEligibility({
@@ -123,6 +132,6 @@ export class LiveForkRegistry {
       desiredConfig: { instructionsRevision: revision, trustTier: "owner" },
     });
     if (!decision.allow) return;
-    return { providerSessionId: id, pointerId: source?.pointerId, depth: row.depth };
+    return { providerSessionId: id, pointerId: source.pointerId, depth: row.depth };
   }
 }
