@@ -174,11 +174,10 @@ export class AnalysisScratchpad {
     const fields = this.#fields(input, secrets);
     if (!fields.label || !fields.summary)
       return { ok: false as const, reason: "A label and summary are required." };
-    if (input.discardRest) {
-      state.pins = [];
-      state.pinsOnly = true;
-      state.exchanges = [];
-    }
+    // Once selected, never recover a discarded finding from its original Q&A.
+    if (input.discardRest) state.pins = [];
+    state.pinsOnly = true;
+    state.exchanges = [];
     const pin: AnalysisPinView = {
       findingId: `pin:${state.epoch}:${++state.sequence}`,
       ...fields,
@@ -206,9 +205,9 @@ export class AnalysisScratchpad {
       state.pins.splice(index, 1);
     } else {
       if (input.discardAll) state.pins = [];
-      state.pinsOnly = true;
-      state.exchanges = [];
     }
+    state.pinsOnly = true;
+    state.exchanges = [];
     this.#notify(sessionId);
     return { ok: true as const, pinsOnly: state.pinsOnly, remaining: state.pins.length };
   }
@@ -245,10 +244,6 @@ export class AnalysisScratchpad {
 
   takeaway(sessionId: string) {
     const pins = this.listPins(sessionId);
-    const exchanges = this.#recent(sessionId);
-    if (!pins.length) return formatExitTakeaway(exchanges);
-    const findings = formatPins(pins);
-    const recent = formatExitTakeaway(exchanges, MAX_EXIT_TAKEAWAY_CHARS - findings.length - 1);
-    return recent ? findings + "\n" + recent : findings;
+    return pins.length ? formatPins(pins) : formatExitTakeaway(this.#recent(sessionId));
   }
 }

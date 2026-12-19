@@ -599,6 +599,9 @@ export type OperatorRuntimeOptions = Omit<
       expectedBindingToken: string,
     ): Promise<boolean>;
     setCausalObserver?: (observer?: CausalObserver) => void;
+    setCallClosedObserver?: (
+      observer?: (sessionId: string, providerSessionId: string) => void,
+    ) => void;
     createCall(input: {
       voiceSessionId: string;
       isMediaReconnect?: boolean;
@@ -772,6 +775,7 @@ export type OperatorRuntimeOptions = Omit<
     isAnalysisMode?(voiceSessionId: string): boolean;
     hasPendingAnalysisSwap?(voiceSessionId: string): boolean;
     cancelPendingAnalysisSwap?(voiceSessionId: string, swapGeneration?: number): boolean;
+    isPrivateHandoff?(voiceSessionId: string): boolean;
     setAnalysisMode?(
       voiceSessionId: string,
       active: boolean,
@@ -1650,6 +1654,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     offerRevision?: number;
   };
   const openAiConnections = new Map<string, OpenAiConnection>();
+  const clearAnalysis = (sessionId: string) => {
+    void analysisCoordinator?.exit(sessionId).catch((error: unknown) => options.onError?.(error));
+  };
+  options.openAiRealtime?.setCallClosedObserver?.((sessionId, providerSessionId) => {
+    if (openAiConnections.get(sessionId)?.providerSessionId === providerSessionId)
+      clearAnalysis(sessionId);
+  });
   const callConnectLatency = options.instantConnect?.latency ?? new CallConnectLatencyStore();
   type WarmTicketMetadata = {
     sessionId: string;
@@ -2539,13 +2550,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     return connection;
   };
 
+  const privateVoiceSession = (sessionId: string) =>
+    Boolean(
+      options.openAiRealtime?.isAnalysisMode?.(sessionId) ||
+      options.openAiRealtime?.isPrivateHandoff?.(sessionId) ||
+      analysisCoordinator?.isActive(sessionId),
+    );
   const tryReentry = (input: Parameters<typeof service.tryAutomaticLateOutcomeReentry>[0]) => {
-    // Never inject background task outcomes into an active Analysis Mode / bare Dolores session.
-    if (
-      options.openAiRealtime?.isAnalysisMode?.(input.voiceSessionId) === true ||
-      analysisCoordinator?.isActive(input.voiceSessionId) === true
-    )
-      return;
+    if (privateVoiceSession(input.voiceSessionId)) return;
     try {
       service.tryAutomaticLateOutcomeReentry(input);
     } catch (error) {
@@ -2707,13 +2719,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       materializeExpiredTerminal(event);
       return;
     }
-    if (
-      !realtime ||
-      openAi.standby ||
-      realtime.isAnalysisMode?.(event.sessionId) === true ||
-      analysisCoordinator?.isActive(event.sessionId) === true
-    )
-      return;
+    if (!realtime || openAi.standby || privateVoiceSession(event.sessionId)) return;
     const offerRevision = openAi.offerRevision;
     try {
       await realtime.waitUntilConnected(recipient);
@@ -2730,12 +2736,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     }
     // A missed native hand-off can leave only a local task. Live accepts commentary
     // in standby/analysis but must not speak it. Leave that callback eligible until normal mode resumes.
-    if (
-      openAi.standby ||
-      realtime.isAnalysisMode?.(event.sessionId) === true ||
-      analysisCoordinator?.isActive(event.sessionId) === true
-    )
-      return;
+    if (openAi.standby || privateVoiceSession(event.sessionId)) return;
     const claimed = ledger.claimDelegationCallback(
       delegation.delegationId,
       delegation.sessionId,
@@ -3329,7 +3330,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     transcriptEpoch = connection.connectionEpoch,
   ) => {
     // A replacement media provider does not inherit the ephemeral Analysis Brain.
-    void analysisCoordinator?.exit(sessionId).catch((error: unknown) => options.onError?.(error));
+    clearAnalysis(sessionId);
     // A call that is only replacing its media keeps its camera, but pauses video metering until
     // the replacement provider leg is ready so disconnected seconds are never billed to the old leg.
     if (!recovering) {
@@ -6543,6 +6544,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   throw error;
                 }
                 if (intent) intent.recovering = false;
+                clearAnalysis(sessionId);
                 openAiConnections.set(sessionId, connection);
                 options.camera?.activateProviderLeg?.(sessionId, connection.providerSessionId);
                 service.resetLiveVideoSwapGeneration(sessionId);
@@ -7123,6 +7125,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 throw error;
               }
               if (intent && !analysisSwap) intent.recovering = false;
+              if (!analysisSwap) clearAnalysis(sessionId);
               openAiConnections.set(sessionId, connection);
               if (analysisSwap) {
                 if (!call.replacedProviderSessionId) {
@@ -7350,11 +7353,17 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               throw new Error("No active OpenAI voice call for this session");
             if (connection.connectionEpoch !== connectionEpoch)
               throw new Error("OpenAI call does not match the current control connection");
-            options.openAiRealtime!.setAnalysisMode!(sessionId, active, {
+            const changed = options.openAiRealtime!.setAnalysisMode!(sessionId, active, {
               forget,
               source: "ui",
             });
-            return { active: options.openAiRealtime!.isAnalysisMode?.(sessionId) ?? active };
+            const applied =
+              options.openAiRealtime!.isAnalysisMode?.(sessionId) ?? (changed && active);
+            if (active && !applied)
+              throw new Error(
+                "Analysis Mode unavailable. Private analysis requires a live call with recording off.",
+              );
+            return { active: applied };
           }
         : undefined,
       selectAnalysisCompanion: async ({
@@ -7559,6 +7568,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     });
   } catch (error) {
     eventAbort?.abort();
+    options.openAiRealtime?.setCallClosedObserver?.(undefined);
     if (turnLedger) options.openAiRealtime?.setCausalObserver?.(undefined);
     turnLedger?.close();
     await analysisCoordinator?.close();
@@ -10805,6 +10815,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       if (ownsOutboundErrands) outboundErrands?.close();
       unsubscribeWorkGraph?.();
       unsubscribePlugins?.();
+      options.openAiRealtime?.setCallClosedObserver?.(undefined);
       if (turnLedger) options.openAiRealtime?.setCausalObserver?.(undefined);
       turnLedger?.close();
       unsubscribeAnalysisTelemetry?.();

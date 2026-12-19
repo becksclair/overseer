@@ -150,7 +150,7 @@ import {
   type SessionSelection,
 } from "./session-library.ts";
 import { commandChooser } from "./command-chooser.ts";
-import { createAnalysisModeController } from "./analysis-mode-ui.ts";
+import { createAnalysisModeController, requireAnalysisState } from "./analysis-mode-ui.ts";
 import { createAnalysisModeAudioGate } from "@overseer/ui/analysis-mode-audio-gate";
 import { playAnalysisTransitionTone } from "@overseer/ui/analysis-mode-sound";
 import { createAnalysisModeSwapQueue } from "@overseer/ui/analysis-mode-swap";
@@ -374,9 +374,12 @@ const analysisMode = createAnalysisModeController(
         connectionEpoch,
         active: true,
       });
-      if (!result.available) {
-        showError(new Error(result.reason));
-        throw new Error(result.reason);
+      try {
+        if (!result.available) throw new Error(result.reason);
+        requireAnalysisState(result.body, true);
+      } catch (error) {
+        showError(error);
+        throw error;
       }
       if (
         !running ||
@@ -397,9 +400,12 @@ const analysisMode = createAnalysisModeController(
         active: false,
         forget,
       });
-      if (!result.available) {
-        showError(new Error(result.reason));
-        throw new Error(result.reason);
+      try {
+        if (!result.available) throw new Error(result.reason);
+        requireAnalysisState(result.body, false);
+      } catch (error) {
+        showError(error);
+        throw error;
       }
       syncDesktopOrb(false);
       void bubbleClient.setAnalysisMode(false).catch(reportBubblePresentationError);

@@ -29,10 +29,10 @@ test("the companion and tools share immutable pin views; summaries separate evid
   expect(pad.summarize("a")).toMatchObject({
     confirmed: [camera],
     uncertain: [{ ...latency, certainty: "uncertain" }],
-    recentExchanges: [exchange],
+    recentExchanges: [],
   });
   expect(pad.takeaway("a")).toBe(
-    "[confirmed turn:a:3] Camera: Not active\n[uncertain] Latency: Possibly network delay\nQ: Duration? | A: One minute.",
+    "[confirmed turn:a:3] Camera: Not active\n[uncertain] Latency: Possibly network delay",
   );
   expect(pad.discard("a", { findingId: "pin:7:2", discardAll: true }).ok).toBe(false);
   expect(pad.discard("a", { findingId: "pin:7:2" }).ok).toBe(true);
@@ -43,6 +43,22 @@ test("the companion and tools share immutable pin views; summaries separate evid
   expect(changes).toEqual(["a", "a", "a", "a"]);
   pad.close();
   expect(changes).toHaveLength(5);
+});
+
+test("removing a pin never resurrects its source exchange", () => {
+  const pad = new AnalysisScratchpad();
+  pad.resetEpoch("a", 1);
+  for (const label of ["Blue Lantern", "Red Fox"]) {
+    pad.recordExchange("a", { question: label, answer: label + " fact" }, []);
+  }
+  pad.pin("a", { label: "Blue Lantern", summary: "Blue Lantern fact" });
+  expect(pad.takeaway("a")).not.toContain("Red Fox");
+  pad.pin("a", { label: "Red Fox", summary: "Red Fox fact" });
+  pad.discard("a", { findingId: "pin:1:1" });
+  expect(pad.takeaway("a")).not.toContain("Blue Lantern");
+  pad.discard("a", { findingId: "pin:1:2" });
+  expect(pad.takeaway("a")).toBeUndefined();
+  pad.close();
 });
 
 test("pin only replaces prior pins atomically; discard all suppresses acknowledgments until a new epoch", () => {

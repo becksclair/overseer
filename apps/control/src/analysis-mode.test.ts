@@ -148,13 +148,13 @@ describe("AnalysisModeCoordinator", () => {
     ).toContain("pin:1:1");
     expect(pad.listPins(sessionId)).toHaveLength(1);
     expect(coordinator.takeaway(sessionId)).toStartWith("[confirmed");
-    expect(coordinator.takeaway(sessionId)).toContain("probe_health");
+    expect(coordinator.takeaway(sessionId)).not.toContain("probe_health");
     expect(await askTool("summarize_analysis_findings", {})).toContain("turned north");
     expect(await askTool("discard_analysis_finding", { findingId: "pin:1:1" })).toContain(
       "remaining",
     );
     expect(pad.listPins(sessionId)).toEqual([]);
-    expect(coordinator.takeaway(sessionId)).not.toContain("turned north");
+    expect(coordinator.takeaway(sessionId)).toBeUndefined();
     expect(
       await askTool("pin_analysis_finding", {
         label: "health",

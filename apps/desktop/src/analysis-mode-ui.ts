@@ -3,6 +3,16 @@ import {
   type AnalysisSelectClientMessage,
 } from "@overseer/protocol";
 
+/** An HTTP success alone does not establish a private voice session. */
+export function requireAnalysisState(body: unknown, active: boolean) {
+  if (!body || typeof body !== "object" || !("active" in body) || body.active !== active)
+    throw new Error(
+      active
+        ? "Analysis Mode did not start. Check that call recording is off."
+        : "Analysis Mode did not exit.",
+    );
+}
+
 export {
   createAnalysisModeController,
   isAnalysisModeShortcut,

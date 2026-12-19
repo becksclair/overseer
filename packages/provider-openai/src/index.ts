@@ -55,6 +55,7 @@ import {
   type AnalysisTriggerMatchVia,
   type AnalysisTriggerRejectReason,
 } from "./analysis-phrases.ts";
+import { requestsAnalysisRecall } from "./analysis-recall.ts";
 import {
   openAiPrompts,
   type DesktopHostLabelInput,
@@ -923,6 +924,7 @@ type ActiveCall = {
   exitSwapSnapshot?: PreAnalysisSnapshot;
   /** Bounded RAM-only takeaway carried across plain Tier-2 Exit (`forget: false`); always omitted on `forget: true`. */
   exitSwapTakeaway?: string;
+  recallRequested?: boolean;
   /** Only a fresh provider, never a prompt or transcript match, can restore ordinary routing. */
   privateExit?: "recall" | "sealed";
   recallTimer?: Timer;
@@ -1500,6 +1502,10 @@ export class OpenAiLiveGateway {
     DialogueTurn,
     { sink: CausalSink; attempt: number; routed: boolean }
   >();
+  private closedObserver?: (sessionId: string, providerSessionId: string) => void;
+  setCallClosedObserver(observer?: (sessionId: string, providerSessionId: string) => void) {
+    this.closedObserver = observer;
+  }
   private observer?: CausalObserver;
   setCausalObserver(observer?: CausalObserver) {
     this.observer = observer;
@@ -1751,7 +1757,13 @@ export class OpenAiLiveGateway {
       throw new Error("Invalid OpenAI persona voice");
     const locale = resolveVoiceLocale(input.persona.language);
     const prompts = openAiPrompts(locale);
-    const recall = swapMode === "exit" && Boolean(swapFrom?.exitSwapTakeaway);
+    // Exit always restores a clean ordinary provider. Only a subsequent explicit
+    // request can consume the local takeaway, on a separate readout-only peer.
+    const handoff =
+      swapMode === "exit" && swapFrom?.privateExit === "sealed"
+        ? swapFrom.exitSwapTakeaway
+        : undefined;
+    const recall = swapFrom?.recallRequested ? handoff : undefined;
     const preSnapshot = swapFrom
       ? (swapFrom.exitSwapSnapshot ?? swapFrom.preAnalysisSnapshot)
       : undefined;
@@ -1794,6 +1806,9 @@ export class OpenAiLiveGateway {
       // Pure Westworld host diagnostic partition: zero persona instructions, zero prior dialogue.
       instructions = prompts.analysisMode.bareSessionInstructions(input.persona.assistantName);
       sessionInput = [developerMessage(prompts.analysisMode.bareSessionEnterGreeting)];
+    } else if (recall) {
+      instructions = prompts.analysisMode.recallInstructions;
+      sessionInput = [developerMessage(prompts.analysisMode.exitTakeawayNote(recall))];
     } else if (swapMode === "exit") {
       // Clean pre-Analysis normal session: restored persona + tasks + register + capabilities, zero Analysis turns.
       const exitSections = [input.persona.effectiveLiveInstructions];
@@ -1804,9 +1819,7 @@ export class OpenAiLiveGateway {
       }
       exitSections.push(`${prompts.registerPrefix} ${prompts.registerLines[restoredRegister]}`);
       if (exitCapabilitiesNote) exitSections.push(exitCapabilitiesNote);
-      const exitTakeawayNote = swapFrom?.exitSwapTakeaway
-        ? prompts.analysisMode.exitTakeawayNote(swapFrom.exitSwapTakeaway)
-        : "";
+      if (handoff) exitSections.push(prompts.analysisMode.recallAvailable);
       instructions = exitSections.join("\n\n");
       sessionInput = [
         ...dialogue.map(({ role, text }) => ({
@@ -1814,7 +1827,7 @@ export class OpenAiLiveGateway {
           role,
           content: [{ type: role === "user" ? "input_text" : "output_text", text }],
         })),
-        developerMessage(deviceNote + exitTakeawayNote + prompts.analysisMode.silentResumeNote),
+        developerMessage(deviceNote + prompts.analysisMode.silentResumeNote),
       ];
     } else {
       instructions = snapshot?.tasks.length
@@ -1851,8 +1864,8 @@ export class OpenAiLiveGateway {
     signal.throwIfAborted();
     this.creating.set(input.voiceSessionId, creation);
     if (swapMode) {
-      // The offer above is the only consumer, even on failure or retry.
-      if (swapFrom) swapFrom.exitSwapTakeaway = undefined;
+      // A failed readout offer must never be replayed on retry.
+      if (recall && swapFrom) swapFrom.exitSwapTakeaway = undefined;
       this.creatingSwaps.add(input.voiceSessionId);
       if (swapFrom?.pendingSwapTimer) {
         clearTimeout(swapFrom.pendingSwapTimer);
@@ -2077,7 +2090,7 @@ export class OpenAiLiveGateway {
             ? [...swapFrom.preAnalysisResults]
             : undefined;
         call.exitSwapSnapshot = undefined;
-        call.exitSwapTakeaway = undefined;
+        if (handoff && !recall) call.exitSwapTakeaway = swapFrom.exitSwapTakeaway;
         call.camera = swapFrom.camera;
         call.screenVideo = swapFrom.screenVideo;
         call.videoActive = swapFrom.videoActive;
@@ -2110,6 +2123,7 @@ export class OpenAiLiveGateway {
         }
         this.calls.set(input.voiceSessionId, call);
         this.retireSwappedCall(swapFrom);
+        if (recall && !call.recallTimer) this.armRecallEnd(call, this.timing.swapParkTimeoutMs);
         this.diagnose(call, "call.ready", {
           providerSessionId,
           analysisSwap: swapMode,
@@ -2769,6 +2783,7 @@ export class OpenAiLiveGateway {
             this.diagnose(call, "call.disconnected", { ended: call.closed });
             if (call.socket === socket) {
               call.ordinary?.lostSideband();
+              if (!call.pendingSwap) call.exitSwapTakeaway = undefined;
               call.farewell?.reset();
               call.connected = false;
               call.socket = undefined;
@@ -2850,6 +2865,7 @@ export class OpenAiLiveGateway {
           this.diagnose(call, "call.disconnected", { ended: call.closed });
           if (call.socket === socket) {
             call.ordinary?.lostSideband();
+            if (!call.pendingSwap) call.exitSwapTakeaway = undefined;
             call.farewell?.reset();
             call.connected = false;
             call.socket = undefined;
@@ -3056,8 +3072,10 @@ export class OpenAiLiveGateway {
       // No private words reach the normal turn, tool, causal, diagnostic or memory paths.
       if (event.type === "session.delegation.created") {
         const id = event.delegation?.id;
-        if (typeof id === "string" && idPattern.test(id))
-          this.tell(call, id, openAiPrompts(call.locale).notWork, "conclude", true);
+        if (typeof id === "string" && idPattern.test(id) && !call.delegations.has(id)) {
+          call.delegations.set(id, "open");
+          this.tell(call, id, openAiPrompts(call.locale).folded, "conclude", true);
+        }
         return;
       }
       if (
@@ -3069,13 +3087,20 @@ export class OpenAiLiveGateway {
         event.type === "session.input_transcript.delta" ||
         event.type === "session.output_transcript.delta"
       ) {
-        if (call.privateExit === "recall" && event.delta)
-          this.privateRecall(
-            call,
-            event.type === "session.output_transcript.delta",
-            event.start_ms,
-            event.end_ms,
-          );
+        if (call.privateExit === "recall" && event.delta) {
+          if (event.type === "session.input_transcript.delta") this.requestRecallSwap(call);
+          else {
+            const now = Date.now();
+            this.trackPlayout(call, true, now, event.start_ms, event.end_ms);
+            this.armRecallEnd(
+              call,
+              Math.max(
+                this.timing.assistantTurnGapMs,
+                (call.outputPlayoutUntil ?? now) - now + this.timing.callEndPlayoutBufferMs,
+              ),
+            );
+          }
+        }
         return;
       }
     }
@@ -3729,9 +3754,14 @@ export class OpenAiLiveGateway {
         (pendingPhrase &&
           (pendingPhrase.kind === "enter" ||
             (call.analysis && pendingPhrase.kind === "exit" && pendingPhrase.forget))) ||
-        (!call.analysis && isAssistantAddressOnly(call.open.user.text, call.assistantName))
+        (!call.analysis &&
+          (isAssistantAddressOnly(call.open.user.text, call.assistantName) ||
+            (call.exitSwapTakeaway && requestsAnalysisRecall(call.open.user.text))))
       ) {
         this.finishTurn(call, "user");
+        // The very delta which flushed a forget or recall command is still from
+        // the outgoing provider. It must never open an ordinary assistant turn.
+        if (call.privateExit) return;
       }
     }
     let turn = call.open[role];
@@ -3923,6 +3953,21 @@ export class OpenAiLiveGateway {
     clearTimeout(turn.timer);
     const text = turn.text.trim();
     if (!text) return;
+    if (
+      role === "user" &&
+      !call.analysis &&
+      call.exitSwapTakeaway &&
+      requestsAnalysisRecall(text)
+    ) {
+      call.ordinary?.discard();
+      if (!route || call.privateExit) return;
+      if (call.desktopSpeech) this.endDesktopSpeech(call, "cancel");
+      for (const id of [turn.delegationId, ...(turn.folded ?? [])])
+        if (id) this.tell(call, id, openAiPrompts(call.locale).folded, "conclude", true);
+      call.recallRequested = true;
+      this.requestRecallSwap(call);
+      return;
+    }
     const context = this.contextOf(call, turn);
     // Screen answers never enter the dialogue, but their questions can be answered too.
     if (role === "assistant" && !turn.analysis && !turn.analysisForgotten)
@@ -4175,6 +4220,12 @@ export class OpenAiLiveGateway {
       for (const id of [turn.delegationId, ...(turn.folded ?? [])]) {
         if (id) this.tell(call, id, lockedNote);
       }
+      return;
+    }
+    if (role === "user" && call.privateExit) {
+      // A timer from the old epoch may fire after a superseding UI entry.
+      for (const id of [turn.delegationId, ...(turn.folded ?? [])])
+        if (id) this.tell(call, id, openAiPrompts(call.locale).folded, "conclude", true);
       return;
     }
     if (role === "user" && route && analysisPhrase) {
@@ -6464,7 +6515,7 @@ export class OpenAiLiveGateway {
    * it waits while she is speaking; what the sideband cannot take waits for the next chance.
    */
   private flushBackground(call: ActiveCall): void {
-    if (call.open.assistant || call.analysis) return;
+    if (call.open.assistant || call.analysis || call.privateExit) return;
     while (call.background.length > 0) {
       const next = call.background[0]!;
       const content =
@@ -6779,7 +6830,14 @@ export class OpenAiLiveGateway {
     }
     const text = trimmed(note.text);
     // Multi-face owner-identity hint: silent, transient, never sent during standby or analysis.
-    if (!text || call.camera !== "on" || call.standby || call.analysis || call.open.assistant)
+    if (
+      !text ||
+      call.camera !== "on" ||
+      call.standby ||
+      call.analysis ||
+      call.privateExit ||
+      call.open.assistant
+    )
       return false;
     return this.append(call, "thinking", undefined, clip(text, 600, ""), true);
   }
@@ -6938,6 +6996,11 @@ export class OpenAiLiveGateway {
   /** Whether the active call is currently in standby. */
   isCallInStandby(voiceSessionId: string): boolean {
     return this.calls.get(voiceSessionId)?.standby === true;
+  }
+
+  /** The mode banner is off during private readout and while awaiting a clean peer. */
+  isPrivateHandoff(voiceSessionId: string): boolean {
+    return Boolean(this.calls.get(voiceSessionId)?.privateExit);
   }
 
   /** Whether the active call is currently in Analysis Mode. */
@@ -7126,9 +7189,20 @@ export class OpenAiLiveGateway {
         this.tell(call, id, openAiPrompts(call.locale).folded, "conclude", true);
     };
     if (active) {
+      if (call.privateExit && !call.supportsAnalysisSwap) return false;
       // A recording provider cannot retroactively opt out of storage. In particular
       // a failed entry swap would leave that same peer answering diagnostic questions.
-      if (call.recordCall && !this.opts.allowAnalysisRecording) return false;
+      if (call.recordCall && !this.opts.allowAnalysisRecording) {
+        if (options.source === "voice")
+          this.append(
+            call,
+            "commentary",
+            options.delegationId,
+            openAiPrompts(call.locale).analysisMode.recordingRefusal,
+          );
+        closeExtra();
+        return false;
+      }
       this.clearPrivateExit(call);
       const already = call.analysis === true;
       // Flush pre-Analysis open turns BEFORE entering Analysis Mode so a normal assistant reply
@@ -7210,7 +7284,7 @@ export class OpenAiLiveGateway {
           generation: swapGeneration!,
           expiresAt: Date.now() + this.timing.swapParkTimeoutMs,
         };
-        if (call.providerEnded) this.armPendingSwapTimer(call);
+        if (call.providerEnded || call.privateExit) this.armPendingSwapTimer(call);
         else this.armPendingSwapReconnect(call);
       }
       if (shouldSwap && this.creatingSwaps.has(call.voiceSessionId)) {
@@ -7427,9 +7501,6 @@ export class OpenAiLiveGateway {
       closeExtra();
     }
     if (!shouldSwap) {
-      if (call.capabilitiesTracked) this.syncCapabilities(call);
-      this.flushWatch(call);
-      this.flushBackground(call);
       // Without swap support the provider still knows the diagnostic conversation.
       // End rather than accepting ordinary turns into a contaminated session.
       this.requestCallEnd(call, { reason: "analysis_requires_clean_session" });
@@ -7440,51 +7511,44 @@ export class OpenAiLiveGateway {
   private clearPrivateExit(call: ActiveCall) {
     if (call.recallTimer) clearTimeout(call.recallTimer);
     call.recallTimer = undefined;
-    call.privateExit = undefined;
     call.exitSwapTakeaway = undefined;
+    call.recallRequested = undefined;
+    // Re-entry must not unseal the previous epoch, even when its replacement fails.
+    if (call.privateExit) call.privateExit = "sealed";
   }
 
-  /** The takeaway provider is disposable. Observe timing only, then silently replace it. */
-  private privateRecall(call: ActiveCall, assistant: boolean, startMs: number, endMs: number) {
-    const now = Date.now();
+  private armRecallEnd(call: ActiveCall, delay: number) {
     if (call.recallTimer) clearTimeout(call.recallTimer);
-    this.trackPlayout(call, assistant, now, startMs, endMs);
-    const delay = assistant
-      ? Math.max(
-          this.timing.assistantTurnGapMs,
-          (call.outputPlayoutUntil ?? now) - now + this.timing.callEndPlayoutBufferMs,
-        )
-      : this.timing.swapParkTimeoutMs;
     call.recallTimer = setTimeout(() => {
-      if (
-        call.closed ||
-        call.privateExit !== "recall" ||
-        this.calls.get(call.voiceSessionId) !== call
-      )
-        return;
-      call.recallTimer = undefined;
-      call.privateExit = "sealed";
-      const generation = (call.analysisSwapGeneration = (call.analysisSwapGeneration ?? 0) + 1);
-      call.pendingSwap = {
-        mode: "exit",
-        generation,
-        expiresAt: Date.now() + this.timing.swapParkTimeoutMs,
-      };
-      this.armPendingSwapTimer(call);
-      void Promise.resolve(
-        this.opts.onAnalysisModeChanged?.({
-          voiceSessionId: call.voiceSessionId,
-          providerSessionId: call.providerSessionId,
-          eventId: crypto.randomUUID(),
-          active: false,
-          forget: false,
-          source: "voice",
-          swap: "exit",
-          swapGeneration: generation,
-        }),
-      ).catch((error) => this.opts.onError?.(error));
+      if (call.privateExit === "recall") this.requestRecallSwap(call);
     }, delay);
     call.recallTimer.unref?.();
+  }
+
+  private requestRecallSwap(call: ActiveCall) {
+    if (call.closed || this.calls.get(call.voiceSessionId) !== call) return;
+    if (call.recallTimer) clearTimeout(call.recallTimer);
+    call.recallTimer = undefined;
+    call.privateExit = "sealed";
+    const generation = (call.analysisSwapGeneration = (call.analysisSwapGeneration ?? 0) + 1);
+    call.pendingSwap = {
+      mode: "exit",
+      generation,
+      expiresAt: Date.now() + this.timing.swapParkTimeoutMs,
+    };
+    this.armPendingSwapTimer(call);
+    void Promise.resolve(
+      this.opts.onAnalysisModeChanged?.({
+        voiceSessionId: call.voiceSessionId,
+        providerSessionId: call.providerSessionId,
+        eventId: crypto.randomUUID(),
+        active: false,
+        forget: false,
+        source: "voice",
+        swap: "exit",
+        swapGeneration: generation,
+      }),
+    ).catch((error) => this.opts.onError?.(error));
   }
 
   /** Remind Live silently once per open Analysis Mode turn to stay quiet while waiting or pausing on exit. */
@@ -7723,7 +7787,7 @@ export class OpenAiLiveGateway {
   private flushWatch(call: ActiveCall): void {
     clearTimeout(call.watchTimer);
     call.watchTimer = undefined;
-    if (call.closed || call.analysis || call.watchPending.size === 0) return;
+    if (call.closed || call.analysis || call.privateExit || call.watchPending.size === 0) return;
     const ackDue = call.ackDueUntil !== undefined && Date.now() < call.ackDueUntil;
     if (!ackDue) {
       for (const key of call.watchPending) {
@@ -7799,7 +7863,14 @@ export class OpenAiLiveGateway {
   private scheduleIdleNudge(call: ActiveCall, minDelayMs = 0): void {
     if (call.idleNudgeTimer) clearTimeout(call.idleNudgeTimer);
     call.idleNudgeTimer = undefined;
-    if (call.closed || call.standby || call.analysis || call.idleNudges.length === 0) return;
+    if (
+      call.closed ||
+      call.standby ||
+      call.analysis ||
+      call.privateExit ||
+      call.idleNudges.length === 0
+    )
+      return;
     const quietRemaining = Math.max(
       0,
       this.timing.idleNudgeQuietMs - (Date.now() - call.lastTranscriptAt),
@@ -7816,7 +7887,7 @@ export class OpenAiLiveGateway {
   }
 
   private flushIdleNudge(call: ActiveCall): void {
-    if (call.closed || call.analysis || call.idleNudges.length === 0) return;
+    if (call.closed || call.analysis || call.privateExit || call.idleNudges.length === 0) return;
     const quietEnough = Date.now() - call.lastTranscriptAt >= this.timing.idleNudgeQuietMs;
     if (this.isIdleNudgeBlocked(call) || !quietEnough) {
       this.scheduleIdleNudge(call);
@@ -7864,6 +7935,9 @@ export class OpenAiLiveGateway {
     /** When true on an `instructions` append, trusted owner memory does not taint Hindsight capture. */
     preserveCapture = false,
   ): boolean {
+    // Never mix normal background/task content into a disposable readout. A native
+    // delegation still needs its own silent release before the peer is retired.
+    if (call.privateExit && call.supportsAnalysisSwap && kind !== "conclude") return false;
     const told = (sent: boolean, error?: unknown) =>
       this.diagnose(call, "told", {
         kind,
@@ -8493,6 +8567,7 @@ export class OpenAiLiveGateway {
     if (!call) return;
     this.calls.delete(voiceSessionId);
     this.clearPrivateExit(call);
+    this.closedObserver?.(voiceSessionId, call.providerSessionId);
     this.diagnose(call, "call.end", { providerEnded: !!call.providerEnded });
     if (call.desktopSpeech || call.desktopWork) this.endDesktopSpeech(call, "cancel");
     call.desktopRequest = undefined;

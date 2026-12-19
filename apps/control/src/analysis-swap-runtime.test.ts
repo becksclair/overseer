@@ -950,7 +950,20 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
     expect(lateDeliveries.length).toBeGreaterThanOrEqual(1);
   });
 
-  const exits = test.each(["ordinary", "selected", "forget"]);
+  const exits = test.each([
+    "ordinary",
+    "selected",
+    "forget",
+    "forget-hangup",
+    "stale",
+    "stale-failed",
+    "closed",
+    "recovery",
+    "parked",
+    "recorded",
+    "discard",
+    "discard-one",
+  ]);
   exits("broadcasts analysis-mode.readout before commentary and wires %s exit", async (mode) => {
     const ledger = new Ledger(":memory:");
     ledger.operatorDriver = "t3";
@@ -962,11 +975,13 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
     let runtimeRef: Awaited<ReturnType<typeof createOperatorRuntime>> | undefined;
 
     const diagnostics: unknown[] = [];
+    let failNext = false;
     const gateway = new OpenAiLiveGateway({
       apiKey: "test-key",
       onFunctionCall: (call) => {
         diagnostics.push(call);
       },
+      recordCalls: mode === "recorded",
       onDiagnostic: (event) => diagnostics.push(event),
       classify: async (req) => {
         diagnostics.push(req);
@@ -979,6 +994,7 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
         assistantTurnGapMs: 15,
         callEndPlayoutBufferMs: 1,
         missedDelegationMs: 5,
+        swapParkTimeoutMs: mode === "parked" ? 45 : 15000,
         reconnectMinMs: 10,
         reconnectMaxMs: 20,
       },
@@ -990,6 +1006,10 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
       fetch: async (_url, init) => {
         if (init?.body && typeof init.body === "string") {
           createBodies.push(JSON.parse(init.body));
+        }
+        if (failNext) {
+          failNext = false;
+          return new Response("", { status: 500 });
         }
         const id = `live_rt_readout_${++providerSeq}`;
         return new Response(
@@ -1098,48 +1118,31 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
       "Content-Type": "application/json",
     };
 
-    expect(
-      (
-        await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
-          method: "POST",
-          headers: authHeaders,
-          body: JSON.stringify({
-            sessionId,
-            connectionEpoch,
-            sdp: "v=0\r\n",
-            supportsAnalysisSwap: true,
-          }),
-        })
-      ).status,
-    ).toBe(200);
-    expect(
-      (
-        await fetch(
-          `http://127.0.0.1:${runtime.port}/v1/sessions/${encodeURIComponent(sessionId)}/analysis-mode`,
-          {
-            method: "POST",
-            headers: authHeaders,
-            body: JSON.stringify({ connectionEpoch, active: true }),
-          },
-        )
-      ).status,
-    ).toBe(200);
-    expect(
-      (
-        await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
-          method: "POST",
-          headers: authHeaders,
-          body: JSON.stringify({
-            sessionId,
-            connectionEpoch,
-            sdp: "v=0\r\n",
-            supportsAnalysisSwap: true,
-            analysisSwap: "enter",
-            swapGeneration: 1,
-          }),
-        })
-      ).status,
-    ).toBe(200);
+    const post = (path: string, body: object) =>
+      fetch(`http://127.0.0.1:${runtime.port}/v1/${path}`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ sessionId, connectionEpoch, ...body }),
+      });
+    const offer = (analysisSwap?: "enter" | "exit", swapGeneration?: number) =>
+      post("openai/calls", {
+        sdp: "v=0\r\n",
+        supportsAnalysisSwap: true,
+        analysisSwap,
+        swapGeneration,
+      });
+    const toggle = (active: boolean, forget = false) =>
+      post(`sessions/${encodeURIComponent(sessionId)}/analysis-mode`, { active, forget });
+    expect((await offer()).status).toBe(200);
+    const entry = await toggle(true);
+    if (mode === "recorded") {
+      expect(entry.ok).toBe(false);
+      expect(await entry.text()).toMatch(/record/i);
+      expect(gateway.isAnalysisMode(sessionId)).toBe(false);
+      return;
+    }
+    expect(entry.status).toBe(200);
+    expect((await offer("enter", 1)).status).toBe(200);
     await Bun.sleep(20);
 
     const analysisSocket = sockets.at(-1)!;
@@ -1166,54 +1169,21 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
       sessionId,
       connectionEpoch,
     });
-    if (mode !== "ordinary") {
+    if (mode.startsWith("discard")) {
+      const pad = runtime.analysisScratchpad!;
+      expect(
+        pad.pin(sessionId, { label: "Original", summary: "Camera was off, so I saw nothing." }).ok,
+      ).toBe(true);
+    }
+    if (mode !== "ordinary" && mode !== "discard") {
       expect(
         runtime.analysisScratchpad!.pin(sessionId, {
           label: "Blue Lantern",
           summary: "Probe succeeded",
           certainty: "confirmed",
-          discardRest: true,
         }).ok,
       ).toBe(true);
     }
-
-    expect(
-      (
-        await fetch(
-          `http://127.0.0.1:${runtime.port}/v1/sessions/${encodeURIComponent(sessionId)}/analysis-mode`,
-          {
-            method: "POST",
-            headers: authHeaders,
-            body: JSON.stringify({ connectionEpoch, active: false, forget: mode === "forget" }),
-          },
-        )
-      ).status,
-    ).toBe(200);
-    expect(
-      (
-        await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
-          method: "POST",
-          headers: authHeaders,
-          body: JSON.stringify({
-            sessionId,
-            connectionEpoch,
-            sdp: "v=0\r\n",
-            supportsAnalysisSwap: true,
-            analysisSwap: "exit",
-            swapGeneration: 2,
-          }),
-        })
-      ).status,
-    ).toBe(200);
-    const exitPayload = JSON.stringify(createBodies.at(-1)?.session?.input ?? []);
-    expect(exitPayload.includes("<<<takeaway")).toBe(mode !== "forget");
-    expect(exitPayload.includes("Camera was off, so I saw nothing.")).toBe(mode === "ordinary");
-    expect(exitPayload.includes("[confirmed] Blue Lantern: Probe succeeded")).toBe(
-      mode === "selected",
-    );
-    expect(runtime.analysisScratchpad!.listPins(sessionId)).toEqual([]);
-    expect(runtime.getAnalysisExitTakeaway(sessionId)).toBeUndefined();
-    expect(pinChanges).toEqual(mode === "ordinary" ? [] : [sessionId, sessionId]);
 
     const speak = (direction: "input" | "output", start: number, delta: string) =>
       sockets.at(-1)!.emit({
@@ -1223,9 +1193,115 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
         delta,
       });
     const privateData =
-      /private-query-41|private-diagnosis-52|Blue Lantern|Probe succeeded|private-recall-63|private-paraphrase-74|private-action-85|Camera was off/iu;
-    if (mode !== "forget") {
-      speak("input", 300, "private-recall-63");
+      /private-query-41|private-diagnosis-52|Blue Lantern|Probe succeeded|labeled findings|private-paraphrase-74|private-action-85|Camera was off|FORGET-CANARY|STALE-CANARY/iu;
+    const assertClean = () => {
+      expect(ledger.database.serialize().toString()).not.toMatch(privateData);
+      expect(JSON.stringify([diagnostics, gateway.recentDialogue(sessionId, 12)])).not.toMatch(
+        privateData,
+      );
+      const binding = ledger.operatorGeneration(sessionId)!;
+      expect(
+        JSON.stringify(
+          runtime.captureContextSnapshot({
+            snapshotId: "clean-check",
+            voiceSessionId: sessionId,
+            connectionEpoch,
+            expectedThreadGeneration: binding.threadGeneration,
+            expectedContextEpoch: binding.contextEpoch,
+          }).snapshot,
+        ),
+      ).not.toMatch(privateData);
+    };
+    if (mode === "recovery") {
+      const response = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+        method: "DELETE",
+        headers: authHeaders,
+        body: JSON.stringify({ sessionId, connectionEpoch, reason: "media-recovery" }),
+      });
+      expect(response.ok).toBe(true);
+      failNext = true;
+      expect((await offer()).ok).toBe(false);
+      expect(runtime.analysisScratchpad!.listPins(sessionId)).toEqual([]);
+      expect(runtime.getAnalysisExitTakeaway(sessionId)).toBeUndefined();
+      assertClean();
+      return;
+    }
+    if (mode === "closed" || mode === "parked") {
+      if (mode === "parked") {
+        expect((await toggle(false, true)).ok).toBe(true);
+        expect((await toggle(true)).ok).toBe(true);
+        runtime.analysisScratchpad!.pin(sessionId, {
+          label: "parked",
+          summary: "private-query-41",
+        });
+      }
+      analysisSocket.emit({ type: "session.closed" });
+      if (mode === "parked") await Bun.sleep(90);
+      expect(runtime.analysisScratchpad!.listPins(sessionId)).toEqual([]);
+      expect(runtime.getAnalysisExitTakeaway(sessionId)).toBeUndefined();
+      expect((await offer()).ok).toBe(true);
+      assertClean();
+      return;
+    }
+    if (mode.startsWith("forget")) {
+      speak("input", 240, "Kate, exit analysis mode and forget this.");
+      speak("output", 245, "FORGET-CANARY");
+      if (mode === "forget-hangup") gateway.closeCall(sessionId);
+      await Bun.sleep(50);
+      assertClean();
+      if (mode === "forget-hangup") return;
+    } else {
+      if (mode.startsWith("discard")) {
+        const pad = runtime.analysisScratchpad!;
+        pad.discard(sessionId, { findingId: pad.listPins(sessionId)[0]!.findingId });
+        if (mode === "discard") expect(runtime.getAnalysisExitTakeaway(sessionId)).toBeUndefined();
+        else
+          expect(runtime.getAnalysisExitTakeaway(sessionId)).toBe(
+            "[confirmed] Blue Lantern: Probe succeeded",
+          );
+      }
+      if (mode.startsWith("stale")) speak("input", 240, "STALE-CANARY already open");
+      expect((await toggle(false, mode.startsWith("stale"))).ok).toBe(true);
+    }
+    if (mode.startsWith("stale")) {
+      expect((await toggle(true)).ok).toBe(true);
+      if (mode === "stale-failed") {
+        failNext = true;
+        expect((await offer("enter", 3)).ok).toBe(false);
+      }
+      speak("input", 250, "STALE-CANARY");
+      await Bun.sleep(65);
+      expect(runtime.getAnalysisExitTakeaway(sessionId)).toBeUndefined();
+      expect(readoutSignals).toHaveLength(1);
+      expect((await offer("enter", 3)).ok).toBe(true);
+      expect(runtime.analysisScratchpad!.listPins(sessionId)).toEqual([]);
+      runtime.analysisScratchpad!.pin(sessionId, { label: "fresh", summary: "fresh pin" });
+      analysisSocket.emit({ type: "session.closed" });
+      expect(runtime.analysisScratchpad!.listPins(sessionId)).toHaveLength(1);
+      assertClean();
+      return;
+    }
+    expect((await offer("exit", 2)).ok).toBe(true);
+    expect(JSON.stringify(createBodies.at(-1))).not.toMatch(privateData);
+    expect(runtime.analysisScratchpad!.listPins(sessionId)).toEqual([]);
+    expect(runtime.getAnalysisExitTakeaway(sessionId)).toBeUndefined();
+    expect(pinChanges).toEqual(
+      Array(mode === "ordinary" ? 0 : mode === "discard-one" ? 4 : 2).fill(sessionId),
+    );
+
+    if (mode === "selected" || mode === "ordinary" || mode === "discard-one") {
+      speak("input", 300, "What labeled findings did we keep?");
+      await Bun.sleep(55);
+      expect(ledger.replay(sessionId, 0).events.at(-1)?.payload).toMatchObject({
+        swap: "exit",
+        swapGeneration: 3,
+      });
+      expect((await offer("exit", 3)).ok).toBe(true);
+      const readout = JSON.stringify(createBodies.at(-1));
+      expect(readout.includes("Camera was off, so I saw nothing.")).toBe(mode === "ordinary");
+      expect(readout.includes("[confirmed] Blue Lantern: Probe succeeded")).toBe(
+        mode !== "ordinary",
+      );
       sockets.at(-1)!.emit({
         type: "session.function_call",
         name: "end_voice_call",
@@ -1235,25 +1311,12 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
       await Bun.sleep(55);
       expect(ledger.replay(sessionId, 0).events.at(-1)?.payload).toMatchObject({
         swap: "exit",
-        swapGeneration: 3,
+        swapGeneration: 4,
       });
-      expect(JSON.stringify(gateway.recentDialogue(sessionId, 12))).not.toMatch(privateData);
-      expect(
-        await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
-          method: "POST",
-          headers: authHeaders,
-          body: JSON.stringify({
-            sessionId,
-            connectionEpoch,
-            sdp: "v=0\r\n",
-            supportsAnalysisSwap: true,
-            analysisSwap: "exit",
-            swapGeneration: 3,
-          }),
-        }).then((response) => response.status),
-      ).toBe(200);
+      expect((await offer("exit", 4)).ok).toBe(true);
       expect(JSON.stringify(createBodies.at(-1))).not.toMatch(privateData);
     }
+    assertClean();
     expect(JSON.stringify(diagnostics)).not.toMatch(privateData);
     expect(
       ledger.database.query("SELECT COUNT(*) AS n FROM brain_transcript_entries").get(),

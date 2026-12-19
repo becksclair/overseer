@@ -430,7 +430,7 @@ const selectAnalysisTurnTool = {
 const pinFindingTool = {
   name: "pin_analysis_finding",
   description:
-    "Pin one diagnostic finding in RAM for plain exit. discardRest replaces all prior pins and excludes all Q&A. Only on explicit request.",
+    "Pin one diagnostic finding in RAM for plain exit. Pinning excludes all unpinned Q&A. discardRest also replaces prior pins. Only on explicit request.",
   inputSchema: z.strictObject({
     label: z.string().trim().min(1),
     summary: z.string().trim().min(1),

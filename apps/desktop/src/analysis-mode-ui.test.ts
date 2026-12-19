@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   createAnalysisModeController,
+  requireAnalysisState,
   isAnalysisModeShortcut,
   validateDesktopAnalysisSelectMessage,
   type AnalysisModeCallbacks,
@@ -338,6 +339,17 @@ describe("createAnalysisModeController", () => {
     expect(root.dataset.analysisMode).toBe("true");
     expect(pill.hidden).toBe(false);
     expect(toggleButton.disabled).toBe(false);
+  });
+
+  test("a refused recording toggle cannot display the active banner", async () => {
+    const { controller } = createHarness({
+      onEnter: () => requireAnalysisState({ active: false }, true),
+    });
+    controller.setCallRunning(true);
+    await expect(controller.toggle()).rejects.toThrow(/recording/);
+    expect(controller.getState().active).toBe(false);
+    expect(() => requireAnalysisState(undefined, true)).toThrow();
+    requireAnalysisState({ active: true }, true);
   });
 
   test("busy resets in finally even when the callback rejects", async () => {
