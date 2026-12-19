@@ -982,6 +982,8 @@ async function startDaemon(
   // app settings (/v1/settings/camera). Local RAM frame ring is $0-idle; Fireworks examiner runs
   // strictly on demand for post-compaction lookback & fine-OCR when a key is configured.
   const cameraEnabledByEnv = process.env.OVERSEER_CAMERA !== "0";
+  const desktopDirectory = macAppOwned ? process.env.OVERSEER_OWNER_PROFILE_DIRECTORY : undefined;
+  delete process.env.OVERSEER_OWNER_PROFILE_DIRECTORY;
   const cameraKeyFile = cameraEnabledByEnv ? validatedFireworksKeyFile : undefined;
   const lookRayPlaces = cameraEnabledByEnv
     ? new LookRayPlacesResolver({
@@ -1303,6 +1305,17 @@ async function startDaemon(
     visionLane,
     camera,
     cameraCapable: cameraEnabledByEnv,
+    pairedOwnerFiles: desktopDirectory
+      ? {
+          desktopDirectory,
+          modelPaths: [
+            process.env.OVERSEER_IDENTITY_FACE_EMBEDDER_PATH ??
+              process.env.OVERSEER_AFFECT_FACE_EMBEDDER_PATH,
+            join(desktopDirectory, "models", "face_recognition_sface_2021dec.onnx"),
+            join(homedir(), ".overseer", "models", "face_recognition_sface_2021dec.onnx"),
+          ].filter((path): path is string => Boolean(path)),
+        }
+      : undefined,
     analysisMode: {
       brain: brain.manager,
       model: brain.foreground

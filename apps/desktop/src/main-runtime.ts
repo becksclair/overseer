@@ -214,6 +214,23 @@ const packagedDesktop = isSupportedDesktop && app.isPackaged;
 const ownedDaemonExecutable = resolveOwnedDaemonExecutable();
 const primaryInstance = !packagedDesktop || app.requestSingleInstanceLock();
 const daemonDirectory = path.join(os.homedir(), ".overseer");
+let enrollmentWrite = Promise.resolve();
+function changeEnrollment(change: () => Promise<void>) {
+  // Serialize removal, sharing and re-enrollment across all desktop windows.
+  const pending = enrollmentWrite.then(change);
+  enrollmentWrite = pending.catch(() => {});
+  return pending.then(
+    async () => {
+      if (!ownsDaemon) return { ok: true };
+      const result = await controlHttpRequest("/v1/camera/owner-profile/changed", {
+        method: "POST",
+        headers: daemon ? { "X-Overseer-Desktop-Instance": daemon.desktopInstance } : {},
+      });
+      return { ok: true, notificationFailed: !result.available };
+    },
+    () => ({ ok: false }),
+  );
+}
 // Chosen in settings and applied by relaunching. A source launch's OVERSEER_CONTROL_URL wins;
 // the packaged app ignores that variable, as it always has.
 const connectionPreference = readConnectionPreference(daemonDirectory);
@@ -1310,21 +1327,24 @@ function createWindow() {
     if (!fromDesktopPage(event)) return { ok: false };
     const validated = validateOwnerEmbedding(input);
     if (!validated) return { ok: false };
-    try {
-      await saveOwnerEmbedding(ownerEmbeddingPath, validated);
-      return { ok: true };
-    } catch {
+    return changeEnrollment(() => saveOwnerEmbedding(ownerEmbeddingPath, validated));
+  });
+  window.webContents.ipc.handle("camera-owner-profile-share", (event, enrolledAt, enabled) => {
+    if (!fromDesktopPage(event) || !ownsDaemon || typeof enabled !== "boolean")
       return { ok: false };
-    }
+    return changeEnrollment(async () => {
+      const profile = await loadOwnerEmbedding(ownerEmbeddingPath);
+      if (!profile || profile.enrolledAt !== enrolledAt) throw new Error("Enrollment changed");
+      await saveOwnerEmbedding(ownerEmbeddingPath, profile, {
+        pairedRevision: enabled ? crypto.randomUUID() : undefined,
+      });
+    });
   });
   window.webContents.ipc.handle("camera-owner-profile-clear", async (event) => {
     if (!fromDesktopPage(event)) return { ok: false };
-    try {
+    return changeEnrollment(async () => {
       await deleteOwnerEmbedding(ownerEmbeddingPath);
-      return { ok: true };
-    } catch {
-      return { ok: false };
-    }
+    });
   });
   window.webContents.ipc.handle("camera-end", async (event, cameraId) => {
     if (fromDesktopPage(event)) await cameraHost.end(cameraId);
@@ -2844,7 +2864,10 @@ if (!primaryInstance) {
         daemon = startOwnedDaemon({
           executable: ownedDaemonExecutable,
           directory: daemonDirectory,
-          environment,
+          environment: {
+            ...environment,
+            OVERSEER_OWNER_PROFILE_DIRECTORY: app.getPath("userData"),
+          },
           onUnexpectedExit: daemonFailed,
         });
         daemonEnvironment = undefined;

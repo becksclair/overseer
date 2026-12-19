@@ -103,6 +103,8 @@ if (regionOverlay) {
       saveOwnerProfile: (embedding: unknown) =>
         ipcRenderer.invoke("camera-owner-profile-save", embedding),
       clearOwnerProfile: () => ipcRenderer.invoke("camera-owner-profile-clear"),
+      shareOwnerProfile: (enrolledAt: string, enabled: boolean) =>
+        ipcRenderer.invoke("camera-owner-profile-share", enrolledAt, enabled),
       end: (cameraId: string) => ipcRenderer.invoke("camera-end", cameraId),
       onStopped: (listener: (stopped: { cameraId: string; reason: string }) => void) => {
         const handler = (
