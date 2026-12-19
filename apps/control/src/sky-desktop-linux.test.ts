@@ -361,6 +361,101 @@ test("linux input translates actions to execute_action and refuses select_text",
   expect(service.requests).toHaveLength(before);
 });
 
+test("linux input destroys socket immediately on abort and removes reported rejection copies", async () => {
+  const [window] = await native.listWindows(live);
+  const shot = await native.capture(window!, live);
+
+  const abortSocket = join(runtime, "sky-cua", `abort-${randomUUID()}.sock`);
+  const received = Promise.withResolvers<void>();
+  const closed = Promise.withResolvers<void>();
+  let holdRequests = 0;
+  let mode: "hold" | "fresh_copy" = "hold";
+  const freshFilename = `recovery-${randomUUID()}-${randomUUID()}.webp`;
+  const freshPath = join(copies, freshFilename);
+
+  const markClosed = () => {
+    if (mode === "hold") closed.resolve();
+  };
+  const abortServer = createServer((socket) => {
+    socket.on("error", () => undefined);
+    socket.on("end", markClosed);
+    socket.on("close", markClosed);
+    createInterface({ input: socket }).on("line", (line) => {
+      const req = JSON.parse(line) as Json;
+      if (req.type !== "execute_action") return;
+      if (mode === "hold") {
+        holdRequests++;
+        received.resolve();
+        // Deliberately withhold the answer so the client must destroy the socket on abort.
+        return;
+      }
+      writeFileSync(freshPath, webp, { mode: 0o600 });
+      socket.write(
+        `${JSON.stringify({
+          type: "error",
+          code: "SnapshotStale",
+          message: "Stale snapshot",
+          rejection: { fresh_appshot: { image: { filename: freshFilename } } },
+        })}\n`,
+      );
+    });
+  });
+  await once(abortServer.listen(abortSocket), "listening");
+  chmodSync(abortSocket, 0o600);
+
+  try {
+    const abortNative = skyNative(abortSocket, async () => {
+      throw new Error("Unexpected service wake");
+    });
+
+    // Already aborted before send -> never writes to the socket.
+    const preAborted = new AbortController();
+    preAborted.abort();
+    expect(
+      await abortNative.input(
+        window!,
+        shot,
+        { kind: "click", x: 5, y: 5, mouse_button: "left", click_count: 1 },
+        { signal: preAborted.signal, isCurrent: () => true },
+      ),
+    ).toEqual({ kind: "not_sent" });
+    expect(holdRequests).toBe(0);
+
+    // Abort mid-flight -> withdraws immediately by closing the client socket.
+    const inFlight = new AbortController();
+    const pending = abortNative.input(
+      window!,
+      shot,
+      { kind: "type_text", text: "secret" },
+      { signal: inFlight.signal, isCurrent: () => true },
+    );
+    await received.promise;
+    inFlight.abort();
+
+    expect(await pending).toEqual({ kind: "unknown", code: "NoAnswer" });
+    await Promise.race([
+      closed.promise,
+      Bun.sleep(1_000).then(() => {
+        throw new Error("Expected Linux execute_action socket to close immediately on abort");
+      }),
+    ]);
+
+    // Rejection naming a fresh_appshot cleans up the private copy under XDG_RUNTIME_DIR.
+    mode = "fresh_copy";
+    expect(
+      await abortNative.input(
+        window!,
+        shot,
+        { kind: "press_key", key: "Ctrl+R" },
+        { signal: new AbortController().signal, isCurrent: () => true },
+      ),
+    ).toEqual({ kind: "stale", code: "SnapshotStale" });
+    expect(existsSync(freshPath)).toBe(false);
+  } finally {
+    abortServer.close();
+  }
+});
+
 test("linux activate sends activate_window with the native id and pid", async () => {
   const [window] = await native.listWindows(live);
   service.requests.length = 0;

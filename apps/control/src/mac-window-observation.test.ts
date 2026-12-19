@@ -247,6 +247,24 @@ const refusalCases: [string, { bundleId?: string; env?: NodeJS.ProcessEnv }][] =
     "a browser when domains are denied",
     { bundleId: "brave-browser", env: { OVERSEER_SNAPSHOT_DENIED_DOMAINS: "example.test" } },
   ],
+  [
+    "Chromium Flatpak when domains are denied",
+    {
+      bundleId: "org.chromium.chromium",
+      env: { OVERSEER_SNAPSHOT_DENIED_DOMAINS: "example.test" },
+    },
+  ],
+  [
+    "Firefox Developer Edition when domains are denied",
+    {
+      bundleId: "firefox-developer-edition",
+      env: { OVERSEER_SNAPSHOT_DENIED_DOMAINS: "example.test" },
+    },
+  ],
+  [
+    "Zen Browser when domains are denied",
+    { bundleId: "zen-browser", env: { OVERSEER_SNAPSHOT_DENIED_DOMAINS: "example.test" } },
+  ],
 ];
 
 test.each(refusalCases)("linux observation refuses %s", async (_name, options) => {

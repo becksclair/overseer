@@ -1092,6 +1092,44 @@ describe("readLinuxSelectedText", () => {
     });
     expect(protectedRes).toMatchObject({ status: "unavailable", reason: "protected_field" });
   });
+
+  test("blocks Chromium, Firefox Developer Edition, and Zen Browser fail-closed when deniedDomains is set", async () => {
+    for (const browserId of ["org.chromium.chromium", "firefox-developer-edition", "zen-browser"]) {
+      const dir = await makeTempDir("overseer-sky-browser-deny-");
+      const stub = await startSkyCuaStub(dir, () => ({
+        type: "list_windows",
+        windows: [
+          linuxWindow({
+            window_id: "0x501",
+            pid: 501,
+            app_id: `${browserId}.desktop`,
+            wm_class: browserId,
+            title: "Docs",
+            focused: true,
+          }),
+        ],
+      }));
+
+      const policy = { deniedDomains: ["bank.example"] };
+      const listed = await listEligibleLinuxWindows({
+        excludePid: 999,
+        policy,
+        runtime: { resolveSocket: () => stub.socketPath },
+      });
+      expect(listed).toEqual({ status: "ok", windows: [] });
+
+      const captured = await captureLinuxWindowSnapshot({
+        excludePid: 999,
+        allowMessaging: true,
+        policy,
+        runtime: { resolveSocket: () => stub.socketPath },
+      });
+      expect(captured).toMatchObject({
+        status: "unavailable",
+        reason: "unverified_browser_origin",
+      });
+    }
+  });
 });
 
 describe("desktop-snapshot Linux dispatch", () => {

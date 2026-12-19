@@ -84,12 +84,17 @@ export const BROWSER_BUNDLES = new Set([
   "com.brave.browser.beta",
   "com.brave.browser.nightly",
   "com.google.chrome",
+  "com.google.chrome.beta",
+  "com.google.chrome.dev",
   "com.google.chrome.canary",
   "com.apple.safari",
   "com.apple.safaritechnologypreview",
   "company.thebrowser.browser",
   "org.mozilla.firefox",
+  "org.mozilla.firefoxdeveloperedition",
+  "org.mozilla.nightly",
   "com.microsoft.edgemac",
+  "com.microsoft.edge",
   "com.vivaldi.vivaldi",
   "brave-browser",
   "brave-browser-beta",
@@ -99,11 +104,15 @@ export const BROWSER_BUNDLES = new Set([
   "google-chrome-unstable",
   "chromium",
   "chromium-browser",
+  "org.chromium.chromium",
   "firefox",
   "firefox-esr",
+  "firefox-developer-edition",
+  "firefox-nightly",
   "vivaldi-stable",
   "microsoft-edge",
   "zen",
+  "zen-browser",
   "app.zen_browser.zen",
 ]);
 
@@ -395,7 +404,11 @@ export function evaluateSnapshotEligibility(
   const deniedDomains = (input.policy?.deniedDomains ?? [])
     .map((d) => d.trim().toLowerCase())
     .filter(Boolean);
-  if (bundleLower && BROWSER_BUNDLES.has(bundleLower) && deniedDomains.length > 0) {
+  if (
+    bundleLower &&
+    matchesBundleOrSubBundle(bundleLower, BROWSER_BUNDLES) &&
+    deniedDomains.length > 0
+  ) {
     const pre = input.preCaptureOriginHost?.trim().toLowerCase();
     if (!pre) {
       return {

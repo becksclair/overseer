@@ -708,9 +708,42 @@ export function skyNative(socketPath: string, wake: (signal: AbortSignal) => Pro
       if (effect) return { kind: "refused", code: "ActionUnsupportedForEnvironment" };
       const request = linuxActionRequest(target, wireWindowId(target), shot, operation);
       if (!request) return { kind: "refused", code: "ActionUnsupportedForEnvironment" };
-      const outcome = await detached(request, live);
-      if (outcome.kind === "confirmed" && SETTLE_MS > 0) {
-        await Bun.sleep(SETTLE_MS);
+      const stop = AbortSignal.any([live.signal, AbortSignal.timeout(INPUT_TIMEOUT_MS)]);
+      let sent = false;
+      let response: unknown;
+      try {
+        response = await exchange(
+          socketPath,
+          request,
+          stop,
+          () => (sent = checkInput(stop, live)),
+          MAX_TREE_BYTES,
+        );
+      } catch (error) {
+        note("service.failed", { sent, error });
+        return sent ? { kind: "unknown", code: "NoAnswer" } : { kind: "not_sent" };
+      }
+      await cleanupReportedCopy(response);
+      const code = refusal(response);
+      if (code) {
+        const message = messageOf(response);
+        const staleIsBeforeInput =
+          operation.kind !== "set_value" ||
+          oldSnapshot.test(message ?? "") ||
+          causeOf(message) === "protected";
+        return failed(code, staleIsBeforeInput, message);
+      }
+      const done = z
+        .union([
+          z.object({ type: z.literal("app_shot_required") }),
+          z.object({ type: z.literal("execute_action"), outcome: outcomeSchema }),
+        ])
+        .safeParse(response).data;
+      if (!done) return { kind: "unknown", code: "InvalidAnswer" };
+      const outcome: SkyOutcome =
+        "outcome" in done ? settled(done.outcome) : { kind: "stale", code: "AppShotRequired" };
+      if (outcome.kind === "confirmed" && SETTLE_MS > 0 && !stop.aborted && live.isCurrent()) {
+        await sleepUntilAbort(SETTLE_MS, stop);
       }
       return outcome;
     }
@@ -855,6 +888,26 @@ export function skyNative(socketPath: string, wake: (signal: AbortSignal) => Pro
     return sound ? { verified, uncertain } : { verified: 0, uncertain: all, code: "InvalidAnswer" };
   }
 
+  async function cleanupReportedCopy(response: unknown) {
+    const named = z
+      .object({
+        destination_appshot: reportedCopy.optional(),
+        rejection: z.object({ fresh_appshot: reportedCopy }).optional(),
+      })
+      .safeParse(response).data;
+    const copy = named?.destination_appshot ?? named?.rejection?.fresh_appshot;
+    if (!copy) return;
+    const cleanupXdg = serviceInspected
+      ? serviceXdgRuntimeDir
+      : process.platform === "linux" &&
+          process.env.XDG_RUNTIME_DIR &&
+          isAbsolute(process.env.XDG_RUNTIME_DIR) &&
+          socketPath.startsWith(`${process.env.XDG_RUNTIME_DIR}/`)
+        ? process.env.XDG_RUNTIME_DIR
+        : undefined;
+    await removeSkyCuaServiceCopy(copy.image.filename, cleanupXdg).catch(() => undefined);
+  }
+
   /**
    * Requests the service finishes even when its caller leaves. The caller still stops
    * waiting at once; the answer is read later, only to remove the copy it may name.
@@ -870,24 +923,7 @@ export function skyNative(socketPath: string, wake: (signal: AbortSignal) => Pro
       MAX_TREE_BYTES,
     );
     const cleaned = answer.then(async (response) => {
-      const named = z
-        .object({
-          destination_appshot: reportedCopy.optional(),
-          rejection: z.object({ fresh_appshot: reportedCopy }).optional(),
-        })
-        .safeParse(response).data;
-      const copy = named?.destination_appshot ?? named?.rejection?.fresh_appshot;
-      if (copy) {
-        const cleanupXdg = serviceInspected
-          ? serviceXdgRuntimeDir
-          : process.platform === "linux" &&
-              process.env.XDG_RUNTIME_DIR &&
-              isAbsolute(process.env.XDG_RUNTIME_DIR) &&
-              socketPath.startsWith(`${process.env.XDG_RUNTIME_DIR}/`)
-            ? process.env.XDG_RUNTIME_DIR
-            : undefined;
-        await removeSkyCuaServiceCopy(copy.image.filename, cleanupXdg).catch(() => undefined);
-      }
+      await cleanupReportedCopy(response);
       return response;
     });
     const stopped = Promise.withResolvers<never>();
@@ -957,6 +993,19 @@ export function skyNative(socketPath: string, wake: (signal: AbortSignal) => Pro
     launch: (bundleId: string, live: Live) =>
       detached({ type: "launch_installed_application", bundle_id: bundleId }, live),
   };
+}
+
+function sleepUntilAbort(ms: number, signal: AbortSignal) {
+  if (ms <= 0 || signal.aborted) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal.addEventListener("abort", done, { once: true });
+  });
 }
 
 function settled(outcome: z.infer<typeof outcomeSchema>): SkyOutcome {
