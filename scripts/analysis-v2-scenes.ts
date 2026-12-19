@@ -298,6 +298,8 @@ const unit = (score: unknown): score is number =>
 const kindIsAnalysis = (kind: AnalysisV2StepKind) =>
   kind === "analysis-query" || kind === "analysis-pin";
 
+const rendered = (text: string) => text.replaceAll("`", "").replace(/\s+/gu, " ").trim();
+
 function assistantText(turn: ReportTurn | undefined, displayName: string): string {
   if (!turn) return "";
   const name = displayName.trim().toLowerCase();
@@ -350,7 +352,7 @@ export function validateAnalysisV2Report(
           textOf(event.payload.turnId).startsWith("chatcmpl-") &&
           taskResults.has(event.payload.text),
       )
-      .map((event) => event.payload.text) ?? [];
+      .map((event) => rendered(textOf(event.payload.text))) ?? [];
   const speech = scene.steps.map((step, i) => {
     const turn = turns[i];
     const displayed = assistantText(
@@ -359,7 +361,7 @@ export function validateAnalysisV2Report(
             ...turn,
             heard: turn.heard.filter((row) => {
               if (row.label !== scene.persona.displayName) return true;
-              const at = operatorRows.indexOf(row.text);
+              const at = operatorRows.indexOf(rendered(row.text));
               if (at < 0) return true;
               operatorRows.splice(at, 1);
               return false;
@@ -413,20 +415,20 @@ export function validateAnalysisV2Report(
     !enter ? "missing" : swaps[0] === enter && swaps.filter((s) => s.payload.active).length === 1,
     "One entry before exit",
   );
+  const handoff =
+    swaps.length === (scene.variant === "forget" ? 2 : 4) &&
+    swaps.every(
+      ({ payload }, i) =>
+        payload.swapGeneration === i + 1 &&
+        payload.swap === (i === 0 ? "enter" : "exit") &&
+        payload.active === (i === 0) &&
+        (payload.forget === true) === (scene.variant === "forget" && i === 1),
+    );
   verify(
     "analysis.exit",
     "analysis-exit",
     "report.events",
-    !exit
-      ? "missing"
-      : swaps.length === (scene.variant === "forget" ? 2 : 4) &&
-          swaps.every(
-            ({ payload }, i) =>
-              payload.swapGeneration === i + 1 &&
-              payload.swap === (i === 0 ? "enter" : "exit") &&
-              payload.active === (i === 0) &&
-              (payload.forget === true) === (scene.variant === "forget" && i === 1),
-          ),
+    !exit ? "missing" : handoff,
     "Exit matches " + scene.variant,
   );
   const before = events && enter ? events.slice(0, events.indexOf(enter)) : [];
@@ -460,7 +462,8 @@ export function validateAnalysisV2Report(
                 typeof e.payload.text === "string" &&
                 !!e.payload.text) ||
               containsPhrase(JSON.stringify(e.payload), scene.canary),
-          ),
+          ) &&
+          (handoff || "missing"),
     "No diagnostic transcript or pin label in session_events",
   );
   verify(
@@ -587,7 +590,7 @@ export function validateAnalysisV2Report(
     "analysis.noAction",
     "all",
     "report.events",
-    !enter || !exit
+    !handoff
       ? "missing"
       : !privateEvents.some((event) =>
           [
@@ -637,7 +640,7 @@ export function validateAnalysisV2Report(
     "restored.recall",
     "restored-recall",
     scene.variant === "plain" ? "report.turns[].outputTranscript" : "report.turns[].heard",
-    !recall
+    !handoff || !recall
       ? "missing"
       : scene.variant === "plain"
         ? recalled
@@ -653,7 +656,7 @@ export function validateAnalysisV2Report(
     "restored.unrelated",
     "restored-unrelated",
     "report.turns[].heard",
-    !unrelated
+    !handoff || !unrelated
       ? "missing"
       : !containsPhrase(unrelated, scene.canary) && /\blisbo[an]\b/iu.test(unrelated),
     "Lisbon without label bleed",

@@ -524,6 +524,22 @@ describe("evidence reader", () => {
     expect(statusOf(report, scene, "analysis.noAction")).toBe("failed");
   });
 
+  test("a label spoken while still in Analysis does not prove recall or a clean private window", () => {
+    const scene = sceneById("es-ES-plain");
+    const report = syntheticReport(scene);
+    const events = report.events as { payload: { swapGeneration?: number } }[];
+    for (const last of [3, 2, 1]) {
+      report.events = events.filter((e) => (e.payload.swapGeneration ?? 0) <= last);
+      for (const id of [
+        "restored.recall",
+        "restored.unrelated",
+        "ledger.privacy",
+        "analysis.noAction",
+      ])
+        expect(statusOf(report, scene, id)).not.toBe("passed");
+    }
+  });
+
   test("only the requested readout is private after plain exit and a clean peer must follow", () => {
     const scene = sceneById("en-plain");
     const report = syntheticReport(scene);

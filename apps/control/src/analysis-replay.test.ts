@@ -108,6 +108,17 @@ test("speech can only replay a contiguous quote from the current question, never
     ),
   ).toMatchObject({ ok: true });
   expect(sent).toEqual(["¿Qué significa la palabra rama?"]);
+  const asr = speech(
+    "Repite la clasificación de esa intención con otras palabras: qué significa la palabra rama. Muéstrame una estimación nueva del clasificador y compárala con el original; no ejecutes nada.",
+  );
+  expect(
+    await asr.invoke(
+      "replay_decision",
+      { ...args, wording: "¿Qué significa la palabra rama?" },
+      call,
+    ),
+  ).toMatchObject({ ok: true });
+  expect(sent.at(-1)).toBe("qué significa la palabra rama");
 });
 
 test("desktop estimates preserve the original named addressee rule or decline without forwarding private names", async () => {
