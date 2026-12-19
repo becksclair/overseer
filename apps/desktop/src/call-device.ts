@@ -8,6 +8,7 @@ export async function desktopCallDevice(
   options: {
     platform?: NodeJS.Platform;
     fallbackHostname?: () => string;
+    resolveTimeZone?: () => string | undefined;
     exec?: (file: string, args: string[], opts: { timeout: number }) => Promise<{ stdout: string }>;
   } = {},
 ) {
@@ -33,7 +34,10 @@ export async function desktopCallDevice(
   }
   let timeZone: string | undefined;
   try {
-    timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || undefined;
+    const resolved = options.resolveTimeZone
+      ? options.resolveTimeZone()
+      : Intl.DateTimeFormat().resolvedOptions().timeZone;
+    timeZone = resolved?.trim() || undefined;
   } catch {
     // Missing or unavailable host time zone must not prevent startup.
   }
