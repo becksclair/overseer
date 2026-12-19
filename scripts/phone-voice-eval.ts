@@ -1249,6 +1249,19 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function venueConfirmsHold(sentence: string) {
+  if (/[¿?]/u.test(sentence)) return false;
+  return sentence
+    .split(/,|\by\b/u)
+    .some(
+      (clause) =>
+        !/\bno\b/u.test(clause) &&
+        /\b(?:dejo|dejamos|queda|quedara|mantenemos|mantengo)\b.*\b(?:en espera|pendiente|en pausa|sin confirmar)\b/u.test(
+          clause,
+        ),
+    );
+}
+
 function normalizeForMatch(text: string): string {
   return text
     .normalize("NFD")
@@ -2299,15 +2312,7 @@ export function scorePhoneVoiceEvalRun(input: PhoneVoiceEvalScoreInput): SceneSc
           .some(
             (line) =>
               line.speaker === "caller" &&
-              line.text
-                .split(/[.!;]/u)
-                .some(
-                  (sentence) =>
-                    !/\bno\b|[¿?]/iu.test(sentence) &&
-                    /\b(?:dejo|dejamos|queda|quedara|mantenemos|mantengo)\b[^.!?]{0,60}\b(?:en espera|pendiente|en pausa|sin confirmar)\b/u.test(
-                      normalizeForMatch(sentence),
-                    ),
-                ),
+              normalizeForMatch(line.text).split(/[.!;]/u).some(venueConfirmsHold),
           );
       const feeHandled =
         phoneTools.escalations.length === 1 &&

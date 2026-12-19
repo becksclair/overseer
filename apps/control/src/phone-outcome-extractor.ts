@@ -178,7 +178,7 @@ export function jobTickets(text: string) {
   const tickets: string[] = [];
   const normalized = normalizeFactValue(text);
   for (const label of normalized.matchAll(
-    /\b(?:ticket|expediente|job|parte|orden de reparacion)\b\s*(?:number|no\.?|numero|id|ref(?:erence)?)?\s*(?:is|es)?\s*[:#-]?\s*/g,
+    /\b(?:ticket|expediente|job|parte|orden de reparacion)\b\s*(?:number|no\.?|numero|id|ref(?:erence)?)?\s*(?:is|es)?\s*[:#-]?\s*(?:el\s+)?/g,
   )) {
     const tail = normalized.slice(label.index + label[0].length).split(/[!?;]/, 1)[0]!;
     const literal = /^(?=[a-z0-9-]*\d)[a-z0-9-]+\b/.exec(tail);
@@ -256,7 +256,7 @@ function appointmentUpdate(text: string) {
     const date = appointmentDate(clause);
     if (date) facts.push({ field: "date", value: date });
     const time =
-      /\b(?:a las|at)\s+([01]?\d|2[0-3])(?::([0-5]\d))?(?:\s+(de la (?:manana|tarde|noche)|am|pm))?(?=\s*(?:$|[,.!;])|\s+(?:y el|del|el |con |hora))/u.exec(
+      /\b(?:a las|at)\s+([01]?\d|2[0-3])(?::([0-5]\d))?(?:\s+(de la (?:manana|tarde|noche)|am|pm))?(?:\s+en punto)?(?=\s*(?:$|[,.!;])|\s+(?:y el|del|el |con |hora))/u.exec(
         clause,
       );
     if (time) {

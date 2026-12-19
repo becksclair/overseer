@@ -83,12 +83,26 @@ describe("extractSpeakerAttributedOutcome", () => {
     expect(jobTickets("El código de confirmación es RM-8841.")).toEqual([]);
   });
   test.each([
+    "el PX-4093-B",
+    "el pe equis cuatro cero nueve tres be",
     "PX 4093B",
     "P de Pamplona. X de xilófono, cuatro, cero, nueve, tres, B de Barcelona",
   ])("a conflicting spaced ticket cannot disappear: %s", (ticket) => {
     expect(jobTickets("El parte es " + ticket)).toEqual(["px-4093-b"]);
   });
   const visit = "La cita es el jueves 26 de agosto de 2027 a las diez.";
+  test.each([
+    ["diez en punto", "10:00"],
+    ["diez de la mañana en punto", "10:00"],
+    ["cinco de la tarde en punto", "17:00"],
+  ])("an exact appointment time survives the spoken qualifier: %s", (time, expected) => {
+    expect(
+      appointmentCall(
+        "La cita es el jueves 26 de agosto de 2027 a las " + time + ".",
+        "El código es RM-8841.",
+      ),
+    ).toMatchObject({ classification: "confirmed", etaOrTime: "a las " + expected });
+  });
   test("a split code survives across adjacent venue turns", () => {
     expect(
       appointmentCall(visit, "El código es RM ocho ocho", "cuatro uno").confirmationReference,

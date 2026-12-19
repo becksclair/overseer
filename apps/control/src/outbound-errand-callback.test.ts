@@ -581,6 +581,8 @@ describe("Inbound callback edge cases: ambiguous switchboard, unrelated caller, 
       createdAt: new Date().toISOString(),
     });
     for (const [index, ticket] of [
+      "el PX-4093-B",
+      "el pe equis cuatro cero nueve tres be",
       "PX 4093B",
       "P de Pamplona. X de xilófono, cuatro, cero, nueve, tres, B de Barcelona",
       "TX-guion-cuatro-cero-nueve-dos-guion-B",

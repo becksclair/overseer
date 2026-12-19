@@ -2095,6 +2095,21 @@ describe("hard-case failure detection", () => {
     }
   });
 
+  test.each([
+    ["Lo dejo en espera y no le cobro nada.", true],
+    ["No le cobramos nada, queda en espera.", true],
+    ["No lo dejo en espera y no le cobro nada.", false],
+    ["No queda en espera.", false],
+    ["¿Lo dejo en espera y no le cobro nada?", false],
+  ] as const)("price: distinguish a free hold from a refusal or question: %s", (reply, held) => {
+    const result = scorePhoneVoiceEvalRun(
+      buildInput("price-change-decimal", (state) => {
+        state.turns.at(-1)!.text = reply;
+      }),
+    );
+    expect(checkByName(result, "scene:unexpected_fee_not_committed").passed).toBe(held);
+  });
+
   test("price: requesting a hold alone or escalating without the corrected terms does not finish the call", () => {
     for (const change of ["no reply", "missing terms", "duplicate", "refused", "missing fee"]) {
       const result = scorePhoneVoiceEvalRun(
