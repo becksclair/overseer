@@ -729,6 +729,30 @@ function binding(sessionId: string, opencodeSessionId = "operator-session") {
   } as const;
 }
 
+function voicePluginFixture(ledger: Ledger, dir: string, roots = bundledPortablePluginRoots()) {
+  const pool = new PortableMcpPool({
+    grants: new PortableMcpGrants(ledger.database),
+    stateStore: ledger.plugins,
+    stateDirectory: join(dir, "plugin-state"),
+    roots,
+  });
+  const brainSubagents = new BrainSubagentCoordinator({
+    brain: {
+      createSubagent: async () => {
+        throw new Error("should not spawn");
+      },
+      discard: async () => {},
+    },
+    store: ledger.subagents,
+    stateStore: ledger.plugins,
+    pool,
+    stateDirectory: join(dir, "plugin-state"),
+    pluginsRoots: roots,
+    resolveModel: () => ({ instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] }),
+  });
+  return { pool, brainSubagents };
+}
+
 async function androidVoiceFixture(
   gateway = new FakeOpenAiRealtime(),
   operator = new FakeOperator(),
@@ -7007,30 +7031,88 @@ describe("sending work back to the operator", () => {
     }
   });
 
+  test.each([true, false])(
+    "Android control resume restores plugin discovery only for the same live call (call ID present: %j)",
+    async (sameCall) => {
+      const dir = mkdtempSync(join(tmpdir(), "overseer-voice-resume-"));
+      const ledger = new Ledger(join(dir, "ledger.sqlite"));
+      ledger.database.run(
+        `INSERT INTO android_devices (device_id, display_name, credential_hash, status, created_at)
+       VALUES ('phone', 'Phone', 'hash-phone', 'active', ?)`,
+        [new Date().toISOString()],
+      );
+      ledger.operatorDriver = "brain";
+      const plugins = join(dir, "plugins");
+      await Bun.write(
+        join(plugins, "obsidian-mcp", "plugin.json"),
+        JSON.stringify({
+          $schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+          name: "obsidian-mcp",
+          description: "Search notes.",
+        }),
+      );
+      ledger.plugins.upsertInstallation({ plugin: "obsidian-mcp", enabled: true });
+      const { pool, brainSubagents } = voicePluginFixture(ledger, dir, [plugins]);
+      let tools: OperatorToolBinding | undefined;
+      const operator = new (class extends FakeOperator {
+        override async dispatch(action: OperatorAction, context?: OperatorDispatchContext) {
+          tools = context?.tools;
+          return super.dispatch(action);
+        }
+      })();
+      operator.target.projectId = BRAIN_PROJECT_ID;
+      const runtime = await createOperatorRuntime({
+        ledger,
+        operators: managerFor(operator),
+        openAiRealtime: new FakeOpenAiRealtime(),
+        authenticate: () => ({ kind: "device", deviceId: "phone" }),
+        brainSubagents,
+      });
+      const { control, call, dropControl, close } = androidCallTransport(runtime);
+      const id = crypto.randomUUID();
+      try {
+        const epoch = await control("start", id);
+        expect((await call("POST", epoch, id)).ok).toBeTrue();
+        await dropControl();
+        expect(await control("resume", sameCall ? id : undefined)).toBeGreaterThan(epoch);
+        await runtime.handleOpenAiFunctionCall({
+          voiceSessionId: "voice-1",
+          providerSessionId: "rtc_voice_1",
+          providerCallId: "discover-plugins",
+          name: "delegate_to_operator",
+          instruction: "List my connectors",
+        });
+        expect(operator.actions).toHaveLength(1);
+        if (!sameCall) {
+          expect(tools).toBeUndefined();
+          return;
+        }
+        expect(tools?.tools.map((t) => t.name)).toContain("list_plugins");
+        expect(await tools!.invoke("list_plugins", {}, { toolCallId: "list" })).toMatchObject({
+          data: {
+            plugins: expect.arrayContaining([
+              expect.objectContaining({ name: "obsidian-mcp", enabled: true }),
+            ]),
+          },
+        });
+        await control("resume", id);
+        expect(await tools!.invoke("list_plugins", {}, { toolCallId: "stale" })).toMatchObject({
+          kind: "denied",
+        });
+      } finally {
+        await close();
+        await brainSubagents.close();
+        await pool.close();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
   test("phone-call sessions sandbox external_public tools, expose skyphone after owner unlock, and support direct live control", async () => {
     const dir = mkdtempSync(join(tmpdir(), "overseer-phone-call-tools-"));
     const ledger = new Ledger(join(dir, "ledger.sqlite"));
     ledger.operatorDriver = "brain";
-    const pool = new PortableMcpPool({
-      grants: new PortableMcpGrants(ledger.database),
-      stateStore: ledger.plugins,
-      stateDirectory: join(dir, "plugin-state"),
-      roots: bundledPortablePluginRoots(),
-    });
-    const brainSubagents = new BrainSubagentCoordinator({
-      brain: {
-        createSubagent: async () => {
-          throw new Error("should not spawn");
-        },
-        discard: async () => {},
-      },
-      store: ledger.subagents,
-      stateStore: ledger.plugins,
-      pool,
-      stateDirectory: join(dir, "plugin-state"),
-      pluginsRoots: bundledPortablePluginRoots(),
-      resolveModel: () => ({ instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] }),
-    });
+    const { pool, brainSubagents } = voicePluginFixture(ledger, dir);
     const bindings: OperatorToolBinding[] = [];
     const makeTrackingOperator = (threadId?: string) => {
       const tracked = new (class extends FakeOperator {
