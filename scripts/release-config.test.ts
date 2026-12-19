@@ -185,3 +185,35 @@ test("CLI --optional exits 0 with empty stdout when unset, prints valid values, 
     expect(runCli(badArgs).exitCode).toBe(2);
   }
 });
+
+test("readOptionalReleaseConfig validates optional Linux builder keys", async () => {
+  await writeReleaseEnv(
+    [
+      "OVERSEER_LINUX_BUILD_SSH_HOST=asgard",
+      "OVERSEER_LINUX_BUILD_REPO=~/projects/overseer",
+      "OVERSEER_LINUX_ARCH=x64",
+    ].join("\n"),
+  );
+  expect(
+    readOptional([
+      "OVERSEER_LINUX_BUILD_SSH_HOST",
+      "OVERSEER_LINUX_BUILD_REPO",
+      "OVERSEER_LINUX_ARCH",
+    ]),
+  ).toEqual({
+    config: {
+      OVERSEER_LINUX_BUILD_SSH_HOST: "asgard",
+      OVERSEER_LINUX_BUILD_REPO: "~/projects/overseer",
+      OVERSEER_LINUX_ARCH: "x64",
+    },
+  });
+
+  for (const [key, value] of [
+    ["OVERSEER_LINUX_BUILD_SSH_HOST", "-oProxyCommand=sh"],
+    ["OVERSEER_LINUX_BUILD_REPO", "~/projects/../etc"],
+    ["OVERSEER_LINUX_BUILD_REPO", "relative/repo"],
+    ["OVERSEER_LINUX_ARCH", "ppc64"],
+  ] as const) {
+    expect(readOptional([key], { [key]: value }).error).toStartWith(`${key} in `);
+  }
+});

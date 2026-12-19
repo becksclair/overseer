@@ -21,6 +21,12 @@ def verify(directory, tag, commit, arch):
         f"mac-{arch}.json",
         "android.json",
     }
+    linux_arch = record.get("linuxArch")
+    if linux_arch is not None:
+        if not isinstance(linux_arch, str) or linux_arch not in {"x64", "arm64"}:
+            raise ValueError(f"unsupported linuxArch {linux_arch!r}")
+        expected.add(f"Overseer-{version}-linux-{linux_arch}.tar.gz")
+        expected.add(f"linux-{linux_arch}.json")
     if set(record["files"]) != expected:
         raise ValueError("incomplete release")
     for name, digest in record["files"].items():
@@ -35,6 +41,8 @@ def check_signers(current, candidate):
         for key in ("arch", "macRequirement", "androidSigner"):
             if current[key] != candidate[key]:
                 raise ValueError(f"release cannot update the installed stable clients: {key} differs")
+        if current.get("linuxArch") is not None and candidate.get("linuxArch") != current.get("linuxArch"):
+            raise ValueError("release cannot update the installed stable clients: linuxArch differs")
 
 
 def publish(root, command, tag, commit, arch, stage=None):

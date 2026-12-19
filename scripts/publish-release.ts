@@ -1,7 +1,7 @@
 import { $ } from "bun";
 import { createHash } from "node:crypto";
 import { copyFile, mkdir, readdir, stat } from "node:fs/promises";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { existsSync } from "node:fs";
 import {
@@ -13,15 +13,126 @@ import { readOptionalReleaseConfig, readReleaseConfig } from "./release-config";
 
 const root = resolve(import.meta.dir, "..");
 const arch = process.arch;
-type PublishConfig = { baseUrl: string; sshHost: string; remoteRoot: string };
+type PublishConfig = {
+  baseUrl: string;
+  sshHost: string;
+  remoteRoot: string;
+  linuxBuildHost?: string;
+  linuxBuildRepo?: string;
+  linuxArch?: "x64" | "arm64";
+};
 type ReleaseRecord = {
   tag: string;
   commit: string;
   arch: string;
+  linuxArch?: "x64" | "arm64";
   macRequirement: string;
   androidSigner: string;
   files: Record<string, string>;
 };
+
+const REMOTE_LINUX_OUT_PREFIX = "OVERSEER_LINUX_OUT=";
+
+function shellQuote(value: string): string {
+  return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
+const REMOTE_LINUX_BUILD_SCRIPT = `
+set -euo pipefail
+repo="$1"
+tag="$2"
+commit="$3"
+base_url="$4"
+expected_arch="$5"
+case "$repo" in "~/"*) repo="$HOME/\${repo#~/}" ;; esac
+actual_arch="$(uname -m)"
+case "$actual_arch" in
+  x86_64) actual_arch="x64" ;;
+  aarch64|arm64) actual_arch="arm64" ;;
+esac
+if [ "$actual_arch" != "$expected_arch" ]; then
+  echo "Remote Linux builder arch $actual_arch != expected $expected_arch" >&2
+  exit 1
+fi
+git -C "$repo" fetch origin --tags >&2
+resolved="$(git -C "$repo" rev-parse --verify "\${tag}^{commit}")"
+if [ "$resolved" != "$commit" ]; then
+  echo "Remote tag $tag resolved to $resolved, expected $commit" >&2
+  exit 1
+fi
+work="$(mktemp -d "\${TMPDIR:-/tmp}/overseer-linux-release-XXXXXX")"
+wt="$work/repo"
+out="$work/out"
+cleanup() {
+  status=$?
+  git -C "$repo" worktree remove --force "$wt" >/dev/null 2>&1 || true
+  rm -rf "$wt"
+  if [ "$status" -ne 0 ]; then
+    rm -rf "$work"
+  fi
+}
+trap cleanup EXIT
+git -C "$repo" worktree add --detach "$wt" "$commit" >&2
+mkdir -p "$out"
+(cd "$wt" && bun install --frozen-lockfile >&2 && OVERSEER_UPDATES_ORIGIN="$base_url" bun run release:linux --publishable --output "$out" >&2)
+printf '${REMOTE_LINUX_OUT_PREFIX}%s\\n' "$out"
+`;
+
+export function parseRemoteLinuxOut(stdout: string): string {
+  const lines = stdout
+    .split(/\r?\n/u)
+    .map((line) => line.trim())
+    .filter((line) => line.startsWith(REMOTE_LINUX_OUT_PREFIX));
+  const remoteOut = lines.at(-1)?.slice(REMOTE_LINUX_OUT_PREFIX.length) ?? "";
+  if (
+    !/^\/(?:[A-Za-z0-9_][A-Za-z0-9._-]*\/)*overseer-linux-release-[A-Za-z0-9]{6,}\/out$/.test(
+      remoteOut,
+    )
+  ) {
+    throw new Error(`unexpected remote Linux build output directory: ${remoteOut}`);
+  }
+  return remoteOut;
+}
+
+async function buildRemoteLinuxArchive(
+  config: PublishConfig,
+  identity: AndroidReleaseIdentity,
+  destinationDir: string,
+): Promise<{ archiveName: string; linuxArch: "x64" | "arm64" }> {
+  const host = config.linuxBuildHost;
+  if (!host) throw new Error("OVERSEER_LINUX_BUILD_SSH_HOST is required for remote Linux builds");
+  const repo = config.linuxBuildRepo ?? "~/projects/overseer";
+  const linuxArch = config.linuxArch ?? "x64";
+  const archiveName = `Overseer-${identity.versionName}-linux-${linuxArch}.tar.gz`;
+  const remoteCmd = `bash -l -s -- ${[
+    repo,
+    identity.releaseTag,
+    identity.sourceCommit,
+    config.baseUrl,
+    linuxArch,
+  ]
+    .map(shellQuote)
+    .join(" ")}`;
+  const result =
+    await $`ssh -o BatchMode=yes -- ${host} ${remoteCmd} < ${new Response(REMOTE_LINUX_BUILD_SCRIPT)}`
+      .quiet()
+      .nothrow();
+  if (result.exitCode !== 0) {
+    const stderr = result.stderr.toString().trim();
+    throw new Error(
+      `Remote Linux build on ${host} failed (${result.exitCode})${stderr ? `:\n${stderr}` : ""}`,
+    );
+  }
+  const remoteOut = parseRemoteLinuxOut(result.stdout.toString());
+  const remoteWork = dirname(remoteOut);
+  try {
+    await $`rsync -rtp -s -e "ssh -o BatchMode=yes" -- ${`${host}:${remoteOut}/${archiveName}`} ${join(destinationDir, archiveName)}`;
+  } finally {
+    const cleanupCmd = `rm -rf -- ${shellQuote(remoteWork)}`;
+    await $`ssh -o BatchMode=yes -- ${host} ${cleanupCmd}`.nothrow();
+  }
+  return { archiveName, linuxArch };
+}
 
 async function channel(
   { sshHost, remoteRoot }: PublishConfig,
@@ -64,7 +175,8 @@ export function readApkSigner(output: string): string {
   return [...fingerprints][0]!;
 }
 
-async function build({ baseUrl }: PublishConfig, identity: AndroidReleaseIdentity) {
+async function build(config: PublishConfig, identity: AndroidReleaseIdentity) {
+  const { baseUrl } = config;
   const { versionName, versionCode, releaseTag, sourceCommit } = identity;
   const output = join(root, "dist/releases", releaseTag);
   const mac = join(output, "mac");
@@ -122,10 +234,16 @@ async function build({ baseUrl }: PublishConfig, identity: AndroidReleaseIdentit
   const zipName = `Overseer-${versionName}-mac-${arch}.zip`;
   await copyFile(join(mac, zipName), join(files, zipName));
 
+  let linuxResult: { archiveName: string; linuxArch: "x64" | "arm64" } | undefined;
+  if (config.linuxBuildHost) {
+    linuxResult = await buildRemoteLinuxArchive(config, identity, files);
+  }
+
   const record: ReleaseRecord = {
     tag: releaseTag,
     commit: sourceCommit,
     arch,
+    ...(linuxResult ? { linuxArch: linuxResult.linuxArch } : {}),
     macRequirement,
     androidSigner,
     files: {},
@@ -141,13 +259,24 @@ async function build({ baseUrl }: PublishConfig, identity: AndroidReleaseIdentit
     sha256: record.files[zipName],
     size: (await stat(join(files, zipName))).size,
   };
-  const feeds = {
+  const feeds: Record<string, unknown> = {
     [`mac-${arch}.json`]: {
       currentRelease: versionName,
       releases: [{ version: versionName, updateTo }],
     },
     "android.json": { versionName, versionCode, url: url(apkName), sha256: record.files[apkName] },
   };
+  if (linuxResult) {
+    const linuxSha = await digest(linuxResult.archiveName);
+    record.files[linuxResult.archiveName] = linuxSha;
+    feeds[`linux-${linuxResult.linuxArch}.json`] = {
+      version: versionName,
+      name: `Overseer ${versionName}`,
+      url: url(linuxResult.archiveName),
+      sha256: linuxSha,
+      size: (await stat(join(files, linuxResult.archiveName))).size,
+    };
+  }
   for (const [name, value] of Object.entries(feeds)) {
     await Bun.write(join(files, name), JSON.stringify(value) + "\n");
     record.files[name] = await digest(name);
@@ -166,11 +295,35 @@ async function publish(tag: string) {
     "OVERSEER_UPDATES_SSH_HOST",
     "OVERSEER_UPDATES_REMOTE_ROOT",
   );
-  const config: PublishConfig = { baseUrl, sshHost, remoteRoot };
+  const linuxOptions = readOptionalReleaseConfig(
+    "OVERSEER_LINUX_BUILD_SSH_HOST",
+    "OVERSEER_LINUX_BUILD_REPO",
+    "OVERSEER_LINUX_ARCH",
+  );
+  const config: PublishConfig = {
+    baseUrl,
+    sshHost,
+    remoteRoot,
+    ...(linuxOptions.OVERSEER_LINUX_BUILD_SSH_HOST
+      ? {
+          linuxBuildHost: linuxOptions.OVERSEER_LINUX_BUILD_SSH_HOST,
+          linuxBuildRepo: linuxOptions.OVERSEER_LINUX_BUILD_REPO,
+          linuxArch: (linuxOptions.OVERSEER_LINUX_ARCH as "x64" | "arm64" | undefined) ?? "x64",
+        }
+      : {}),
+  };
   const head = (await $`git rev-parse HEAD`.cwd(root).quiet()).text().trim();
   const args = ["--release-tag", tag, "--source-commit", head];
   const identity = await inspectAndroidReleaseIdentity(args);
   let record: ReleaseRecord | null = JSON.parse(await channel(config, "inspect", identity));
+  if (record && config.linuxBuildHost) {
+    const expectedLinuxArch = config.linuxArch ?? "x64";
+    if (record.linuxArch !== expectedLinuxArch) {
+      throw new Error(
+        `Registered release ${tag} has linuxArch=${record.linuxArch ?? "none"}, expected ${expectedLinuxArch}`,
+      );
+    }
+  }
   if (!record) {
     const built = await build(config, identity);
     await inspectAndroidReleaseIdentity(args);

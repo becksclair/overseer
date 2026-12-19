@@ -80,6 +80,16 @@ test("--helper takes only an executable overseerd in an app's Contents/Helpers",
   await writeFile(folder, "#!/bin/sh\n");
   await chmod(folder, 0o755);
   await expect(builtHelper(folder)).rejects.toThrow("Contents/Helpers");
+
+  const linuxHelper = join(directory, "Overseer/Helpers/overseerd");
+  await mkdir(join(directory, "Overseer/Helpers"), { recursive: true });
+  await writeFile(linuxHelper, "#!/bin/sh\n");
+  await chmod(linuxHelper, 0o755);
+  await expect(builtHelper(linuxHelper)).rejects.toThrow("Contents/Helpers");
+  await mkdir(join(directory, "Overseer/Resources/overseerd"), { recursive: true });
+  expect(await builtHelper(linuxHelper)).toBe(
+    await Bun.$`realpath ${linuxHelper}`.text().then((t) => t.trim()),
+  );
 });
 
 test("a helper that cannot start fails the check and leaves no temporary directory", async () => {

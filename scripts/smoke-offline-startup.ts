@@ -333,7 +333,8 @@ async function startAndResume(mode: string, command: string[], checkBrain: boole
 
 /**
  * The real path of a built helper given to `--helper`: an existing executable regular file named
- * overseerd in an app bundle's Contents/Helpers, beside the Resources it loads at startup.
+ * overseerd in an app bundle's Contents/Helpers (macOS) or Overseer/Helpers beside
+ * Resources/overseerd (Linux).
  */
 export async function builtHelper(path: string): Promise<string> {
   const helper = await realpath(resolve(path)).catch(() => {
@@ -344,8 +345,20 @@ export async function builtHelper(path: string): Promise<string> {
   await access(helper, constants.X_OK).catch(() => {
     throw new Error("--helper must be executable");
   });
-  if (basename(dirname(helper)) !== "Helpers" || basename(dirname(dirname(helper))) !== "Contents")
-    throw new Error("--helper must be the overseerd in an app's Contents/Helpers");
+  const helpersDir = dirname(helper);
+  const bundleRoot = dirname(helpersDir);
+  const isMacBundle = basename(helpersDir) === "Helpers" && basename(bundleRoot) === "Contents";
+  const isLinuxBundle =
+    basename(helpersDir) === "Helpers" &&
+    (basename(bundleRoot) === "Overseer" || basename(bundleRoot) === "overseer") &&
+    Boolean(
+      (await stat(join(bundleRoot, "Resources/overseerd")).catch(() => undefined))?.isDirectory(),
+    );
+  if (!isMacBundle && !isLinuxBundle) {
+    throw new Error(
+      "--helper must be the overseerd in an app bundle's Contents/Helpers or Overseer/Helpers beside Resources/overseerd",
+    );
+  }
   return helper;
 }
 
