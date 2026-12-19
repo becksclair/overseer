@@ -1137,7 +1137,7 @@ describe("missing-info escalation before and during calls", () => {
       personaId: "marta-public",
       targetLanguage: "es-ES",
     });
-    expect(callbacks[0]!.brief.renderedPrompt).toContain("Is vegetarian kebab acceptable?");
+    expect(callbacks[0]!.brief.renderedPrompt).not.toContain("Is vegetarian kebab acceptable?");
   });
 
   test("mid-call escalation queues owner callback while Redmi is busy and dials it automatically after the call ends", async () => {
@@ -1205,6 +1205,77 @@ describe("missing-info escalation before and during calls", () => {
     });
   });
 
+  test("answering from the inbox retires a queued owner phone question before dialing", async () => {
+    const control = new FakePhoneLineControl();
+    const orch = createOrchestrator({
+      getPhoneLineSettings: () => makeSettings({ ownerPhoneNumbers: [OWNER_NUMBER] }),
+      phoneLineControl: control,
+    });
+    activateErrandForEscalation(orch, "venue");
+    control.emitState("active", KEBAB_NUMBER, "outbound");
+    await orch.handleOwnerEscalation(makeEscalation({ sessionId: "venue" }));
+    expect(orch.queuedOwnerCallbacks()).toHaveLength(1);
+    const card = orch.store.getPendingDecisionCardForErrand("errand-venue")!;
+    expect(
+      (
+        await orch.answerDecisionCard({
+          cardId: card.cardId,
+          revision: card.revision,
+          selectedOptionId: "yes",
+          clientRequestId: "answered",
+          singleUseNonce: card.singleUseNonce,
+        })
+      ).status,
+    ).toBe("accepted");
+    control.emitState("ended", KEBAB_NUMBER, "outbound");
+    expect(orch.queuedOwnerCallbacks()).toHaveLength(0);
+    expect(control.placeCalls).toEqual([]);
+  });
+
+  test("a card reply only wakes its own urgent question in a shared owner session", async () => {
+    const chats: OwnerChatDeliveryInput[] = [];
+    const injections: string[] = [];
+    const orch = createOrchestrator({
+      getPhoneLineSettings: () => makeSettings(),
+      phoneLineControl: new FakePhoneLineControl(),
+      urgentEscalationChatWaitMs: 2_000,
+      deliverOwnerChat: async (input) => {
+        chats.push(input);
+        return makeChatDelivery({ sessionId: "owner-origin" });
+      },
+      injectLiveCallContext: (input) => {
+        injections.push(input.phoneSessionId);
+      },
+    });
+    const ask = (sessionId: string) => {
+      activateErrandForEscalation(orch, sessionId);
+      return orch.handleOwnerEscalation(
+        makeEscalation({ sessionId, escalationId: sessionId, urgency: "high" }),
+      );
+    };
+    const first = ask("shop-first");
+    const second = ask("shop-second");
+    await until(() => chats.length === 2, "both questions delivered");
+    const reply = async (id: string, option: string) => {
+      const card = orch.store.getPendingDecisionCardForErrand("errand-" + id)!;
+      return orch.answerDecisionCard({
+        cardId: card.cardId,
+        singleUseNonce: card.singleUseNonce,
+        revision: card.revision,
+        selectedOptionId: option,
+        clientRequestId: id,
+      });
+    };
+    expect(orch.recordOwnerChatReply("owner-origin", "yes")).toBe(false);
+    await reply("shop-first", "yes");
+    expect((await first).note).toContain("Yes, proceed");
+    expect(injections).toEqual(["shop-first"]);
+    await reply("shop-second", "no");
+    expect((await second).note).toContain("No, cancel");
+    expect(injections).toEqual(["shop-first", "shop-second"]);
+    expect(orch.recordOwnerChatReply("owner-origin", "unrelated follow-up")).toBe(false);
+  });
+
   test("high-urgency escalation wakes immediately when recordOwnerChatReply receives an owner reply", async () => {
     const control = new FakePhoneLineControl();
     const chats: OwnerChatDeliveryInput[] = [];
@@ -1238,6 +1309,10 @@ describe("missing-info escalation before and during calls", () => {
       recorded = orchestrator.recordOwnerChatReply(
         "owner-chat-urgent",
         `Yes, pay it. ${PASSPHRASE}`,
+        {
+          decisionCardId:
+            orchestrator.store.getPendingDecisionCardForErrand("errand-phone-active")!.cardId,
+        },
       );
       if (!recorded) await Bun.sleep(5);
     }
@@ -1352,6 +1427,315 @@ describe("missing-info escalation before and during calls", () => {
       channel: "unreached",
     });
     expect(disconnectedControl.placeCalls).toEqual([]);
+  });
+});
+
+describe("production escalation decision cards after call disconnect", () => {
+  test("a venue callback promise followed by disconnected No cancels and prevents watchdog redial", async () => {
+    let now = new Date("2026-12-19T10:00:00.000Z");
+    const control = new FakePhoneLineControl();
+    const orchestrator = createOrchestrator({
+      getPhoneLineSettings: () => makeSettings({ ownerPhoneNumbers: [OWNER_NUMBER] }),
+      phoneLineControl: control,
+      researchSources: {},
+      now: () => now,
+      deliverOwnerChat: async () => makeChatDelivery({ sessionId: "owner-origin" }),
+    });
+    const dialed = await executeDialing(orchestrator, "owner-origin", {
+      goal: "Book a table for two",
+      venueName: "Restaurante Sol",
+      phoneNumber: KEBAB_NUMBER,
+    });
+    orchestrator.claimPendingOutboundCall({
+      phoneSessionId: "venue-callback-promise",
+      dialedNumber: KEBAB_NUMBER,
+      callDirection: "outbound",
+    });
+    const escalation = await orchestrator.handleOwnerEscalation(
+      makeEscalation({
+        sessionId: "venue-callback-promise",
+        summary: "Venue needs to check the table.",
+        question: "Wait for the venue callback?",
+      }),
+    );
+    expect(escalation).toMatchObject({ delivered: true, channel: "overseer_owner_chat" });
+    const card = orchestrator.store.getPendingDecisionCardForErrand(dialed.errandId);
+    expect(card).toBeDefined();
+
+    const wrapUp = await orchestrator.handlePhoneCallEnded({
+      phoneSessionId: "venue-callback-promise",
+      events: [transcriptEvent("UserTurnFinal", "Lo reviso y te llamamos en un par de horas.")],
+    });
+    expect(wrapUp?.outcome.classification).toBe("pending_callback");
+    expect(orchestrator.getErrand(dialed.errandId)).toMatchObject({
+      state: "awaiting_venue_callback",
+      callbackExpectedUntil: "2026-12-19T12:00:00.000Z",
+    });
+
+    const answer = await orchestrator.answerDecisionCard({
+      cardId: card!.cardId,
+      revision: card!.revision,
+      singleUseNonce: card!.singleUseNonce,
+      selectedOptionId: "no",
+      clientRequestId: "no-after-callback-promise",
+    });
+    expect(answer).toMatchObject({ ok: true, status: "accepted", resumed: true });
+    expect(orchestrator.getErrand(dialed.errandId)?.state).toBe("cancelled");
+
+    now = new Date("2026-12-19T14:00:00.000Z");
+    const watchdog = await orchestrator.processScheduledWork(now);
+    expect(watchdog.retriedErrandIds).toEqual([]);
+    expect(watchdog.escalatedErrandIds).toEqual([]);
+    expect(control.placeCalls).toEqual([KEBAB_NUMBER]);
+  });
+
+  test("an answer is not consumed while async scrub pauses a wrap-up that cannot apply it", async () => {
+    const control = new FakePhoneLineControl();
+    let releaseWrapUpScrub!: () => void;
+    let markWrapUpScrubStarted!: () => void;
+    const wrapUpScrubGate = new Promise<void>((resolve) => {
+      releaseWrapUpScrub = resolve;
+    });
+    const wrapUpScrubStarted = new Promise<void>((resolve) => {
+      markWrapUpScrubStarted = resolve;
+    });
+    let releaseAnswerScrub!: () => void;
+    let markAnswerScrubStarted!: () => void;
+    const answerScrubGate = new Promise<void>((resolve) => {
+      releaseAnswerScrub = resolve;
+    });
+    const answerScrubStarted = new Promise<void>((resolve) => {
+      markAnswerScrubStarted = resolve;
+    });
+    const asyncScrubber = async (text: string): Promise<string> => {
+      if (text.includes("Pending owner decision:")) {
+        markWrapUpScrubStarted();
+        await wrapUpScrubGate;
+      }
+      if (text.includes("PAUSE_ANSWER")) {
+        markAnswerScrubStarted();
+        await answerScrubGate;
+        return text.replace("PAUSE_ANSWER", "").trim();
+      }
+      return text;
+    };
+    const orchestrator = createOrchestrator({
+      getPhoneLineSettings: () => makeSettings(),
+      phoneLineControl: control,
+      researchSources: {},
+      asyncScrubber,
+      now: () => new Date("2026-12-19T10:00:00.000Z"),
+      deliverOwnerChat: async () => makeChatDelivery({ sessionId: "owner-origin" }),
+    });
+    const dialed = await executeDialing(orchestrator, "owner-origin", {
+      goal: "Order dinner",
+      venueName: "Kebab El Sol",
+      phoneNumber: KEBAB_NUMBER,
+    });
+    orchestrator.claimPendingOutboundCall({
+      phoneSessionId: "phone-paused-wrapup",
+      dialedNumber: KEBAB_NUMBER,
+      callDirection: "outbound",
+    });
+    await orchestrator.handleOwnerEscalation(
+      makeEscalation({
+        sessionId: "phone-paused-wrapup",
+        summary: "Venue asks about drinks.",
+        question: "Add drinks?",
+      }),
+    );
+    const card = orchestrator.store.getPendingDecisionCardForErrand(dialed.errandId);
+    expect(card).toBeDefined();
+
+    const wrapUpPromise = orchestrator.handlePhoneCallEnded({
+      phoneSessionId: "phone-paused-wrapup",
+      events: [transcriptEvent("UserTurnFinal", "¿Quieren añadir bebida a la mesa?")],
+    });
+    await wrapUpScrubStarted;
+    expect(orchestrator.getErrand(dialed.errandId)?.state).toBe("active");
+
+    const earlyAnswerPromise = orchestrator.answerDecisionCard({
+      cardId: card!.cardId,
+      revision: card!.revision,
+      singleUseNonce: card!.singleUseNonce,
+      freeTextReply: "Yes, proceed PAUSE_ANSWER",
+      clientRequestId: "early-answer",
+    });
+    await answerScrubStarted;
+    releaseAnswerScrub();
+    const earlyAnswer = await earlyAnswerPromise;
+    await Bun.sleep(0);
+    expect(earlyAnswer.status).not.toBe("accepted");
+    expect(orchestrator.store.getDecisionCard(card!.cardId)?.state).toBe("pending");
+
+    releaseWrapUpScrub();
+    const wrapUp = await wrapUpPromise;
+    expect(wrapUp?.outcome.status).toBe("escalated");
+    expect(orchestrator.getErrand(dialed.errandId)?.state).toBe("awaiting_owner_input");
+    expect(orchestrator.store.getDecisionCard(card!.cardId)?.state).toBe("pending");
+
+    const accepted = await orchestrator.answerDecisionCard({
+      cardId: card!.cardId,
+      revision: card!.revision,
+      singleUseNonce: card!.singleUseNonce,
+      freeTextReply: "Yes, proceed",
+      clientRequestId: "after-wrapup",
+    });
+    expect(accepted).toMatchObject({ ok: true, status: "accepted", resumed: true });
+    expect(control.placeCalls).toEqual([KEBAB_NUMBER, KEBAB_NUMBER]);
+    const followup = orchestrator
+      .pendingCalls()
+      .find((pending) => pending.errandId === dialed.errandId);
+    expect(followup?.brief.renderedPrompt).toContain("Yes, proceed");
+  });
+
+  test("disconnected free-text No. cancels without dialing", async () => {
+    const control = new FakePhoneLineControl();
+    const orchestrator = createOrchestrator({
+      getPhoneLineSettings: () => makeSettings(),
+      phoneLineControl: control,
+      researchSources: {},
+      now: () => new Date("2026-12-19T10:00:00.000Z"),
+      deliverOwnerChat: async () => makeChatDelivery({ sessionId: "owner-origin" }),
+    });
+    const dialed = await executeDialing(orchestrator, "owner-origin", {
+      goal: "Order dinner",
+      venueName: "Kebab El Sol",
+      phoneNumber: KEBAB_NUMBER,
+    });
+    orchestrator.claimPendingOutboundCall({
+      phoneSessionId: "phone-free-no",
+      dialedNumber: KEBAB_NUMBER,
+      callDirection: "outbound",
+    });
+    await orchestrator.handleOwnerEscalation(
+      makeEscalation({
+        sessionId: "phone-free-no",
+        summary: "Venue asks whether to add drinks.",
+        question: "Should we add drinks?",
+      }),
+    );
+    const card = orchestrator.store.getPendingDecisionCardForErrand(dialed.errandId);
+    expect(card).toBeDefined();
+    const wrapUp = await orchestrator.handlePhoneCallEnded({
+      phoneSessionId: "phone-free-no",
+      events: [transcriptEvent("UserTurnFinal", "¿Quieren añadir bebida a la mesa?")],
+    });
+    expect(wrapUp?.outcome.status).toBe("escalated");
+
+    const answer = await orchestrator.answerDecisionCard({
+      cardId: card!.cardId,
+      revision: card!.revision,
+      singleUseNonce: card!.singleUseNonce,
+      freeTextReply: "No.",
+      clientRequestId: "free-text-no",
+    });
+    expect(answer).toMatchObject({ ok: true, status: "accepted", resumed: true });
+    expect(orchestrator.getErrand(dialed.errandId)?.state).toBe("cancelled");
+    expect(control.placeCalls).toEqual([KEBAB_NUMBER]);
+    expect(orchestrator.pendingCalls()).toEqual([]);
+  });
+
+  test("disconnected Other Do not call back. cancels without dialing", async () => {
+    const control = new FakePhoneLineControl();
+    const orchestrator = createOrchestrator({
+      getPhoneLineSettings: () => makeSettings(),
+      phoneLineControl: control,
+      researchSources: {},
+      now: () => new Date("2026-12-19T10:00:00.000Z"),
+      deliverOwnerChat: async () => makeChatDelivery({ sessionId: "owner-origin" }),
+    });
+    const dialed = await executeDialing(orchestrator, "owner-origin", {
+      goal: "Order dinner",
+      venueName: "Kebab El Sol",
+      phoneNumber: KEBAB_NUMBER,
+    });
+    orchestrator.claimPendingOutboundCall({
+      phoneSessionId: "phone-other-no-callback",
+      dialedNumber: KEBAB_NUMBER,
+      callDirection: "outbound",
+    });
+    await orchestrator.handleOwnerEscalation(
+      makeEscalation({
+        sessionId: "phone-other-no-callback",
+        summary: "Venue asks whether to add drinks.",
+        question: "Should we add drinks?",
+      }),
+    );
+    const card = orchestrator.store.getPendingDecisionCardForErrand(dialed.errandId);
+    expect(card).toBeDefined();
+    const wrapUp = await orchestrator.handlePhoneCallEnded({
+      phoneSessionId: "phone-other-no-callback",
+      events: [transcriptEvent("UserTurnFinal", "¿Quieren añadir bebida a la mesa?")],
+    });
+    expect(wrapUp?.outcome.status).toBe("escalated");
+
+    const answer = await orchestrator.answerDecisionCard({
+      cardId: card!.cardId,
+      revision: card!.revision,
+      singleUseNonce: card!.singleUseNonce,
+      selectedOptionId: "other",
+      freeTextReply: "Do not call back.",
+      clientRequestId: "other-do-not-call-back",
+    });
+    expect(answer).toMatchObject({ ok: true, status: "accepted", resumed: true });
+    expect(orchestrator.getErrand(dialed.errandId)?.state).toBe("cancelled");
+    expect(control.placeCalls).toEqual([KEBAB_NUMBER]);
+    expect(orchestrator.pendingCalls()).toEqual([]);
+  });
+
+  test("disconnected Yes, proceed carries the original escalation terms into the follow-up prompt", async () => {
+    const control = new FakePhoneLineControl();
+    const orchestrator = createOrchestrator({
+      getPhoneLineSettings: () => makeSettings(),
+      phoneLineControl: control,
+      researchSources: {},
+      now: () => new Date("2026-12-19T10:00:00.000Z"),
+      deliverOwnerChat: async () => makeChatDelivery({ sessionId: "owner-origin" }),
+    });
+    const dialed = await executeDialing(orchestrator, "owner-origin", {
+      goal: "Book a table for two",
+      venueName: "Restaurante Sol",
+      phoneNumber: KEBAB_NUMBER,
+    });
+    orchestrator.claimPendingOutboundCall({
+      phoneSessionId: "phone-yes-proceed",
+      dialedNumber: KEBAB_NUMBER,
+      callDirection: "outbound",
+    });
+    await orchestrator.handleOwnerEscalation(
+      makeEscalation({
+        sessionId: "phone-yes-proceed",
+        summary: "Venue only has 21:30 instead of 20:30.",
+        question: "Approve 21:30?",
+      }),
+    );
+    const card = orchestrator.store.getPendingDecisionCardForErrand(dialed.errandId);
+    expect(card).toBeDefined();
+    const wrapUp = await orchestrator.handlePhoneCallEnded({
+      phoneSessionId: "phone-yes-proceed",
+      events: [
+        transcriptEvent("UserTurnFinal", "Solo nos queda la mesa de las 21:30, ¿les encaja?"),
+      ],
+    });
+    expect(wrapUp?.outcome.status).toBe("escalated");
+    expect(orchestrator.getErrand(dialed.errandId)?.state).toBe("awaiting_owner_input");
+
+    const answer = await orchestrator.answerDecisionCard({
+      cardId: card!.cardId,
+      revision: card!.revision,
+      singleUseNonce: card!.singleUseNonce,
+      selectedOptionId: "yes",
+      clientRequestId: "yes-proceed",
+    });
+    expect(answer).toMatchObject({ ok: true, status: "accepted", resumed: true });
+    expect(control.placeCalls).toEqual([KEBAB_NUMBER, KEBAB_NUMBER]);
+    const followup = orchestrator
+      .pendingCalls()
+      .find((pending) => pending.errandId === dialed.errandId);
+    expect(followup).toBeDefined();
+    expect(followup!.brief.renderedPrompt).toContain("Approve 21:30?");
+    expect(followup!.brief.renderedPrompt).toContain("Yes, proceed");
   });
 });
 
@@ -3597,10 +3981,12 @@ describe("Wave 4A security and correctness regressions", () => {
         question: "First?",
       }),
     );
+    // Separate errand: a second question on the same errand supersedes the first.
+    activateErrandForEscalation(orchestrator, "phone-other");
     const second = await orchestrator.handleOwnerEscalation(
       makeEscalation({
         escalationId: "esc_drain_2",
-        sessionId: "phone-busy",
+        sessionId: "phone-other",
         summary: "Second question",
         question: "Second?",
       }),

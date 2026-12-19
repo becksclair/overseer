@@ -913,8 +913,12 @@ describe("Owner mid-call & post-disconnect resume (chat, decision card, owner ph
     expect(card).toBeDefined();
 
     // 1. Mid-call chat reply injects into live venue call immediately.
-    const injected = orch.recordOwnerChatReply("owner-1", "Yes, go ahead with 95 EUR.");
+    expect(orch.recordOwnerChatReply("owner-1", "Private unrelated instruction")).toBe(false);
+    const injected = orch.recordOwnerChatReply(card.sessionId, "Yes, go ahead with 95 EUR.", {
+      decisionCardId: card.cardId,
+    });
     expect(injected).toBe(true);
+    await orch.flushPendingOwnerReplies();
     expect(liveInjections).toHaveLength(1);
     expect(liveInjections[0]!.phoneSessionId).toBe("phone-live-esc");
     expect(liveInjections[0]!.brief).toContain("95 EUR");
@@ -973,7 +977,7 @@ describe("Owner mid-call & post-disconnect resume (chat, decision card, owner ph
     expect(control.placeCalls).toHaveLength(2);
   });
 
-  test("owner phone callback (kind: owner_callback) extracts Bex's spoken decision and resumes exact parent errand", async () => {
+  test("unauthenticated owner notification cannot consume the card or resume the errand", async () => {
     const control = new FakePhoneLineControl();
     const orch = new OutboundErrandOrchestrator({
       getPhoneLineSettings: () => makeSettings(),
@@ -1041,15 +1045,9 @@ describe("Owner mid-call & post-disconnect resume (chat, decision card, owner ph
       ],
     });
 
-    // Parent errand automatically resumed and dialed Restaurante Sol with Bex's spoken decision!
-    expect(control.placeCalls).toEqual([
-      REPAIR_SHOP_NUMBER,
-      OWNER_SYNTHETIC_NUMBER,
-      REPAIR_SHOP_NUMBER,
-    ]);
-    const resumed = orch.pendingCalls().find((p) => p.errandId === dialed.errandId)!;
-    expect(resumed).toBeDefined();
-    expect(resumed.brief.renderedPrompt).toContain("21:30 is totally fine");
+    expect(control.placeCalls).toEqual([REPAIR_SHOP_NUMBER, OWNER_SYNTHETIC_NUMBER]);
+    expect(orch.store.getPendingDecisionCardForErrand(dialed.errandId)?.state).toBe("pending");
+    expect(orch.pendingCalls()).toHaveLength(0);
   });
 });
 
@@ -1403,11 +1401,20 @@ describe("Autonomous guardrails: business hours, retry cap, alternate venues + s
     expect(control.placeCalls).toEqual([REPAIR_SHOP_NUMBER]);
   });
 
-  test("standing policy secrets are refused before persistence or dial",async()=>{
-    const control=new FakePhoneLineControl();
-    const orch=new OutboundErrandOrchestrator({getPhoneLineSettings:()=>makeSettings(),phoneLineControl:control,asyncScrubber:async text=>text.replaceAll("synthetic-secret","[redacted]"),schedulerIntervalMs:0});
-    cleanups.push(()=>orch.close());
-    const result=await orch.executeOutboundErrand("owner",{goal:"Check quote",phoneNumber:REPAIR_SHOP_NUMBER,policy:{standingPreferences:["synthetic-secret"]}});
+  test("standing policy secrets are refused before persistence or dial", async () => {
+    const control = new FakePhoneLineControl();
+    const orch = new OutboundErrandOrchestrator({
+      getPhoneLineSettings: () => makeSettings(),
+      phoneLineControl: control,
+      asyncScrubber: async (text) => text.replaceAll("synthetic-secret", "[redacted]"),
+      schedulerIntervalMs: 0,
+    });
+    cleanups.push(() => orch.close());
+    const result = await orch.executeOutboundErrand("owner", {
+      goal: "Check quote",
+      phoneNumber: REPAIR_SHOP_NUMBER,
+      policy: { standingPreferences: ["synthetic-secret"] },
+    });
     expect(result.status).toBe("unavailable");
     expect(orch.getErrand(result.errandId)).toBeUndefined();
     expect(control.placeCalls).toEqual([]);
@@ -2289,6 +2296,7 @@ describe("Round 1 Review, Security & Crash-Reconciliation Regressions (S1-S18 + 
     const handled = orch.recordOwnerChatReply(
       "owner-1",
       `Yes approve 95 EUR for Bex, passphrase ${PASSPHRASE}, IBAN ${TEST_IBAN}`,
+      { decisionCardId: card1.cardId },
     );
     expect(handled).toBe(true);
     await orch.flushPendingOwnerReplies();
@@ -2805,7 +2813,12 @@ describe("Round 1 Review, Security & Crash-Reconciliation Regressions (S1-S18 + 
     expect(card.sessionId).toBe("owner-fallback-live");
 
     // Bex replies from "owner-fallback-live" -> injects into the live venue call cleanly!
-    expect(orch.recordOwnerChatReply("owner-fallback-live", "Yes, approve 80 EUR")).toBe(true);
+    expect(
+      orch.recordOwnerChatReply("owner-fallback-live", "Yes, approve 80 EUR", {
+        decisionCardId: card.cardId,
+      }),
+    ).toBe(true);
+    await orch.flushPendingOwnerReplies();
     expect(liveInjections).toHaveLength(1);
     expect(liveInjections[0]!.phoneSessionId).toBe("phone-fallback-session");
     expect(liveInjections[0]!.brief).toContain("approve 80 EUR");

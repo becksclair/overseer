@@ -48,6 +48,13 @@ const baseContext: PhoneOutcomeExtractionContext = {
   phoneSessionId: "phone-session-1",
 };
 
+const extract = (text: string, goal = baseContext.goal) =>
+  extractSpeakerAttributedOutcome([turn("UserTurnFinal", text)], true, {
+    ...baseContext,
+    goal,
+    isCallback: true,
+  });
+
 describe("extractSpeakerAttributedOutcome", () => {
   test("ticket identity and a callback window do not answer a price and pickup question", () => {
     for (const text of [
@@ -135,12 +142,6 @@ describe("extractSpeakerAttributedOutcome", () => {
   });
 
   test("only affirmative requested facts complete a callback; quotes do not place orders", () => {
-    const extract = (text: string, goal = baseContext.goal) =>
-      extractSpeakerAttributedOutcome([turn("UserTurnFinal", text)], true, {
-        ...baseContext,
-        goal,
-        isCallback: true,
-      });
     for (const text of [
       "It will not be ready at 18:00. The price is 52 euros.",
       "It costs 52 euros. Our mechanic comes in at 11:00. The pickup time is still unknown.",

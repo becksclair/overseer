@@ -7626,12 +7626,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           return;
         }
         if (command.type === "TaskSteer") {
-          if (
-            !isPhoneCallSessionId(command.sessionId) &&
-            sessionTrustTier(command.sessionId) === "owner"
-          ) {
-            outboundErrands?.recordOwnerChatReply(command.sessionId, command.payload.instruction);
-          }
+          // TaskSteer contains private owner instructions, not a decision-card response.
           const pending = ledger.taskDispatchForCommand(command.commandId);
           if (!pending) throw new Error(`Missing task dispatch ${command.commandId}`);
           await dispatchPending(pending, {
