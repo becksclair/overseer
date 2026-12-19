@@ -169,44 +169,113 @@ public class WearPhoneServiceTest {
     @Test public void endResolvesAndRevokesWarmTicketsGracefully() throws Exception {
         WearPhoneService.clearTrackedWarmTicketsForTest();
 
+        // 1. Tracked ticket is retained until revocation succeeds (survives transient 503).
         WearPhoneService.trackWarmTicket("node-1", "sess-1", "call-1", "ticket_tracked_1");
-        assertEquals("ticket_tracked_1",
-            WearPhoneService.resolveWarmTicketForEnd("node-1", "sess-1", "call-1", ""));
-        // Removed once resolved.
-        assertNull(WearPhoneService.resolveWarmTicketForEnd("node-1", "sess-1", "call-1", ""));
+        assertEquals(
+            List.of("ticket_tracked_1"),
+            WearPhoneService.collectWarmTicketsForEnd("node-1", "sess-1", "call-1", "", false)
+        );
+        try {
+            WearPhoneService.revokeWarmTicketsForEnd(path -> {
+                throw new SecureCredentialPlugin.HttpStatusException(503);
+            }, "node-1", "sess-1", "call-1", "", false);
+            fail("Expected transient 503 to propagate");
+        } catch (SecureCredentialPlugin.HttpStatusException expected) {
+            assertEquals(503, expected.code);
+        }
+        // Still tracked for retry after failed revoke!
+        assertEquals(
+            List.of("ticket_tracked_1"),
+            WearPhoneService.collectWarmTicketsForEnd("node-1", "sess-1", "call-1", "", false)
+        );
+        List<String> retryDeleted = new ArrayList<>();
+        WearPhoneService.revokeWarmTicketsForEnd(retryDeleted::add, "node-1", "sess-1", "call-1", "", false);
+        assertEquals(List.of("/v1/openai/connections/ticket_tracked_1"), retryDeleted);
+        assertEquals(
+            List.of(),
+            WearPhoneService.collectWarmTicketsForEnd("node-1", "sess-1", "call-1", "", false)
+        );
 
-        // Explicit ticketId in END works even when no tracked binding exists.
-        assertEquals("ticket_from_end",
-            WearPhoneService.resolveWarmTicketForEnd("node-1", "sess-1", "call-2", "ticket_from_end"));
+        // 2. Mismatched request ticketId on full END revokes BOTH request ticket and tracked ticket.
+        WearPhoneService.trackWarmTicket("node-1", "sess-1", "call-mismatch", "ticket_tracked_2");
+        List<String> mismatchDeleted = new ArrayList<>();
+        WearPhoneService.revokeWarmTicketsForEnd(
+            mismatchDeleted::add, "node-1", "sess-1", "call-mismatch", "ticket_request_other", false
+        );
+        assertEquals(
+            List.of(
+                "/v1/openai/connections/ticket_request_other",
+                "/v1/openai/connections/ticket_tracked_2"
+            ),
+            mismatchDeleted
+        );
+        assertEquals(
+            List.of(),
+            WearPhoneService.collectWarmTicketsForEnd("node-1", "sess-1", "call-mismatch", "", false)
+        );
 
-        // Rejects path-traversal and invalid ticket IDs.
+        // 3. warmTicketOnly with a different request ticketId revokes only that ticket and keeps tracked ticket.
+        WearPhoneService.trackWarmTicket("node-1", "sess-1", "call-only", "ticket_keep");
+        List<String> onlyDeleted = new ArrayList<>();
+        WearPhoneService.revokeWarmTicketsForEnd(
+            onlyDeleted::add, "node-1", "sess-1", "call-only", "ticket_rejected_old", true
+        );
+        assertEquals(List.of("/v1/openai/connections/ticket_rejected_old"), onlyDeleted);
+        assertEquals(
+            List.of("ticket_keep"),
+            WearPhoneService.collectWarmTicketsForEnd("node-1", "sess-1", "call-only", "", false)
+        );
+
+        // 4. Explicit ticketId in END works even when no tracked binding exists.
+        assertEquals(
+            List.of("ticket_from_end"),
+            WearPhoneService.collectWarmTicketsForEnd("node-1", "sess-1", "call-2", "ticket_from_end", false)
+        );
+
+        // 5. Rejects path-traversal and invalid ticket IDs, and extracts ticketId safely from malformed JSON.
         for (String bad : List.of(".", "..", "../secret", "a/b", "id?x=1", "")) {
             assertFalse(WearPhoneService.isValidTicketId(bad));
-            assertNull(WearPhoneService.resolveWarmTicketForEnd("node-1", "sess-1", "call-3", bad));
+            assertEquals(
+                List.of(),
+                WearPhoneService.collectWarmTicketsForEnd("node-1", "sess-1", "call-3", bad, false)
+            );
         }
+        assertEquals("ticket_safe_1",
+            WearPhoneService.extractValidTicketId(new JSONObject().put("ticketId", "ticket_safe_1")));
+        assertNull(WearPhoneService.extractValidTicketId(new JSONObject().put("ticketId", 12345)));
+        assertNull(WearPhoneService.extractValidTicketId(new JSONObject().put("ticketId", "../escape")));
 
-        List<String> deletedPaths = new ArrayList<>();
-        assertTrue(WearPhoneService.revokeWarmTicket(deletedPaths::add, "ticket_abc-123"));
-        assertEquals(List.of("/v1/openai/connections/ticket_abc-123"), deletedPaths);
+        // 6. Late warm offer after full END is rejected by tryTrackWarmTicket so it self-revokes.
+        WearPhoneService.markWarmCallEnded("node-1", "sess-1", "call-ended");
+        assertTrue(WearPhoneService.isWarmCallEnded("node-1", "sess-1", "call-ended"));
+        assertFalse(WearPhoneService.tryTrackWarmTicket("node-1", "sess-1", "call-ended", "ticket_late_race"));
+        assertEquals(
+            List.of(),
+            WearPhoneService.collectWarmTicketsForEnd("node-1", "sess-1", "call-ended", "", false)
+        );
 
-        // 404/405/410/501/401/403 are treated gracefully without throwing.
+        // 7. Enrollment cleanup revokes all tracked warm tickets best-effort before clearing credentials.
+        WearPhoneService.clearTrackedWarmTicketsForTest();
+        WearPhoneService.trackWarmTicket("node-1", "sess-1", "call-a", "ticket_enroll_a");
+        WearPhoneService.trackWarmTicket("node-1", "sess-1", "call-b", "ticket_enroll_b");
+        List<String> enrollDeleted = new ArrayList<>();
+        WearPhoneService.revokeTrackedWarmTicketsBestEffort(enrollDeleted::add);
+        assertEquals(
+            List.of(
+                "/v1/openai/connections/ticket_enroll_a",
+                "/v1/openai/connections/ticket_enroll_b"
+            ),
+            enrollDeleted
+        );
+
+        // 8. 404/405/410/501/401/403 are treated gracefully without throwing.
         for (int code : new int[] { 401, 403, 404, 405, 410, 501 }) {
             assertFalse(WearPhoneService.revokeWarmTicket(path -> {
                 throw new SecureCredentialPlugin.HttpStatusException(code);
             }, "ticket_gone"));
         }
 
-        // Transient 503 still propagates.
-        try {
-            WearPhoneService.revokeWarmTicket(path -> {
-                throw new SecureCredentialPlugin.HttpStatusException(503);
-            }, "ticket_retry");
-            fail("Expected 503 HttpStatusException to propagate");
-        } catch (SecureCredentialPlugin.HttpStatusException expected) {
-            assertEquals(503, expected.code);
-        }
-
-        // warmTicketOnly END must never finish an active fallback WearCallBinding for the same call.
+        // 9. warmTicketOnly END must never finish an active fallback WearCallBinding for the same call.
         WearCallBinding liveBinding = new WearCallBinding("node-1", "sess-1", "call-1", 4);
         assertFalse(WearPhoneService.shouldFinishCallOnEnd(true, liveBinding, "node-1", "sess-1", "call-1"));
         assertTrue(WearPhoneService.shouldFinishCallOnEnd(false, liveBinding, "node-1", "sess-1", "call-1"));

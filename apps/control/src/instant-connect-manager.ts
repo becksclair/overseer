@@ -108,6 +108,7 @@ export type InstantConnectFallbackReason =
   | InstantConnectInvalidationReason
   | "not_warmed"
   | "already_consumed"
+  | "refresh_in_flight"
   | "disposed";
 
 export interface InstantConnectTimerHandle {
@@ -400,6 +401,7 @@ export class InstantConnectManager {
 
   readonly #entries = new Map<string, TicketEntry>();
   readonly #activeGenerations = new Map<string, number>();
+  readonly #pendingWarmGenerations = new Map<string, number>();
   readonly #lastFallbackReason = new Map<string, InstantConnectFallbackReason>();
   #nextGeneration = 0;
   #disposed = false;
@@ -504,8 +506,9 @@ export class InstantConnectManager {
 
   /**
    * Pre-warms an Instant Connect ticket for `sessionId`. Enforces max 1 active ticket per
-   * session by revoking any previous cached ticket for that session and guarding against
-   * concurrent invalidation or shutdown while the network call is in flight.
+   * session by replacing and revoking any previous cached ticket only after `createTicket`
+   * succeeds (preserving an existing valid ticket if replacement fails), while guarding against
+   * concurrent consumption, invalidation, or shutdown while the network call is in flight.
    */
   async warmSession(input: WarmSessionTicketInput): Promise<ManagedInstantConnectTicket> {
     if (this.#disposed) {
@@ -516,11 +519,8 @@ export class InstantConnectManager {
       throw new Error("sessionId is required to warm an Instant Connect ticket");
     }
 
-    const generation = this.#allocateGeneration(sessionId);
-    const existing = this.#entries.get(sessionId);
-    if (existing) {
-      this.#removeEntry(existing, "superseded", true);
-    }
+    const warmGeneration = ++this.#nextGeneration;
+    this.#pendingWarmGenerations.set(sessionId, warmGeneration);
 
     let ticket: ManagedInstantConnectTicket;
     try {
@@ -532,21 +532,31 @@ export class InstantConnectManager {
         signal: input.signal,
       });
     } catch (error) {
-      this.#releaseGenerationIfMatch(sessionId, generation);
+      if (this.#pendingWarmGenerations.get(sessionId) === warmGeneration) {
+        this.#pendingWarmGenerations.delete(sessionId);
+      }
       throw error;
     }
 
-    // If invalidated, superseded, or disposed while createTicket was in flight, revoke immediately.
-    if (this.#disposed || this.#activeGenerations.get(sessionId) !== generation) {
+    // If invalidated, consumed, superseded by a newer warm, or disposed while createTicket was in
+    // flight, revoke the newly created ticket immediately without touching any newer state.
+    if (this.#disposed || this.#pendingWarmGenerations.get(sessionId) !== warmGeneration) {
       this.#revokeInBackground(sessionId, ticket.id);
       throw new Error("Instant Connect warmup superseded before completion");
     }
+    this.#pendingWarmGenerations.delete(sessionId);
 
+    const existing = this.#entries.get(sessionId);
+    if (existing) {
+      this.#removeEntry(existing, "superseded", true);
+    }
+
+    this.#activeGenerations.set(sessionId, warmGeneration);
     this.#evictOverflowBeforeInsert(sessionId);
 
     const entry: TicketEntry = {
       sessionId,
-      generation,
+      generation: warmGeneration,
       surface: input.surface,
       offerSdp: input.sdp,
       sessionConfig: input.session,
@@ -590,6 +600,7 @@ export class InstantConnectManager {
 
     const entry = this.#entries.get(normalizedId);
     if (!entry) {
+      this.#pendingWarmGenerations.delete(normalizedId);
       return {
         ok: false,
         connectMode: "instant_connect_fallback",
@@ -597,10 +608,26 @@ export class InstantConnectManager {
       };
     }
 
-    // Consume atomically: clear timer and release generation so any in-flight refresh drops.
+    // Consume atomically: clear timer, drop pending warmups, and release generation so any
+    // in-flight refresh drops.
+    this.#pendingWarmGenerations.delete(normalizedId);
     this.#releaseGenerationIfMatch(normalizedId, entry.generation);
     this.#clearEntryTimer(entry);
     this.#entries.delete(normalizedId);
+
+    if (entry.refreshInFlight) {
+      // A proactive refresh is already in flight and may have replaced this ticket server-side;
+      // fall back cleanly instead of handing out a potentially superseded ticket.
+      this.#recordFallbackReason(normalizedId, "refresh_in_flight");
+      this.#notifyInvalidated(normalizedId, entry.ticket.id, "superseded");
+      this.#revokeInBackground(normalizedId, entry.ticket.id);
+      return {
+        ok: false,
+        connectMode: "instant_connect_fallback",
+        fallbackReason: "refresh_in_flight",
+        ticketId: entry.ticket.id,
+      };
+    }
 
     const nowMs = this.#now();
     if (nowMs >= entry.ticket.expiresAtMs - this.#expirySafetyMarginMs) {
@@ -658,6 +685,7 @@ export class InstantConnectManager {
     const normalizedId = sessionId.trim();
     if (!normalizedId) return false;
     this.#activeGenerations.delete(normalizedId);
+    this.#pendingWarmGenerations.delete(normalizedId);
     this.#recordFallbackReason(normalizedId, reason);
     const entry = this.#entries.get(normalizedId);
     if (!entry) return false;
@@ -671,9 +699,11 @@ export class InstantConnectManager {
     const entries = Array.from(this.#entries.values());
     const activeSessions = new Set<string>([
       ...this.#activeGenerations.keys(),
+      ...this.#pendingWarmGenerations.keys(),
       ...entries.map((entry) => entry.sessionId),
     ]);
     this.#activeGenerations.clear();
+    this.#pendingWarmGenerations.clear();
     for (const sessionId of activeSessions) {
       this.#recordFallbackReason(sessionId, reason);
     }
@@ -712,6 +742,7 @@ export class InstantConnectManager {
     this.#disposed = true;
     await this.invalidateAll("shutdown");
     this.#activeGenerations.clear();
+    this.#pendingWarmGenerations.clear();
     this.#lastFallbackReason.clear();
   }
 
@@ -723,12 +754,6 @@ export class InstantConnectManager {
       sessionIds.map((sessionId) => this.invalidateSession(sessionId, reason)),
     );
     return results.filter(Boolean).length;
-  }
-
-  #allocateGeneration(sessionId: string): number {
-    const next = ++this.#nextGeneration;
-    this.#activeGenerations.set(sessionId, next);
-    return next;
   }
 
   #releaseGenerationIfMatch(sessionId: string, generation: number): void {

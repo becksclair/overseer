@@ -727,6 +727,97 @@ describe("InstantConnectManager", () => {
 
     await manager.dispose();
   });
+
+  test("falls back on consume during in-flight refresh and preserves existing ticket if rewarm fails", async () => {
+    const clock = createFakeClock();
+    let createCalls = 0;
+    let resolveRefresh!: (value: {
+      outcome: "replaced";
+      status: 201;
+      previousTicketId: string;
+      ticket: ManagedInstantConnectTicket;
+    }) => void;
+
+    const { client, revoked } = createMockClient(clock, {
+      createTicket: async () => {
+        createCalls += 1;
+        if (createCalls === 2) {
+          throw new Error("503 temporary create failure");
+        }
+        const now = clock.now();
+        return {
+          id: `ticket_rewarm_${createCalls}`,
+          expiresAtSeconds: Math.floor((now + TTL_MS) / 1000),
+          expiresAtMs: now + TTL_MS,
+          createdAtMs: now,
+          refreshedAtMs: now,
+          answerSdp: ANSWER_SDP,
+          transportType: "webrtc",
+          startupMode: "auto",
+        };
+      },
+      refreshTicket: async () =>
+        await new Promise((resolve) => {
+          resolveRefresh = resolve;
+        }),
+    });
+
+    const manager = new InstantConnectManager({
+      client,
+      now: clock.now,
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+    });
+
+    // 1. Rewarm fails -> previous valid ticket is NOT revoked and stays consumable!
+    await manager.warmSession({ sessionId: "sess-keep", surface: "desktop", sdp: OFFER_SDP });
+    await expect(
+      manager.warmSession({ sessionId: "sess-keep", surface: "desktop", sdp: OFFER_SDP }),
+    ).rejects.toThrow("503 temporary create failure");
+    expect(revoked).toEqual([]);
+    expect(manager.peek("sess-keep")?.ticketId).toBe("ticket_rewarm_1");
+    const keptConsume = manager.consumeTicket("sess-keep");
+    expect(keptConsume.ok).toBe(true);
+    if (keptConsume.ok) {
+      expect(keptConsume.ticket.id).toBe("ticket_rewarm_1");
+    }
+
+    // 2. Consume while proactive refresh is in flight -> falls back with "refresh_in_flight",
+    // revokes old ticket AND revokes late 201 replacement without handing out a superseded ticket.
+    await manager.warmSession({ sessionId: "sess-race", surface: "desktop", sdp: OFFER_SDP });
+    // Advance to trigger #runRefresh (which blocks on resolveRefresh).
+    await clock.advanceBy(14_400_000);
+    const raceConsume = manager.consumeTicket("sess-race");
+    expect(raceConsume).toEqual({
+      ok: false,
+      connectMode: "instant_connect_fallback",
+      fallbackReason: "refresh_in_flight",
+      ticketId: "ticket_rewarm_3",
+    });
+
+    const now = clock.now();
+    resolveRefresh({
+      outcome: "replaced",
+      status: 201,
+      previousTicketId: "ticket_rewarm_3",
+      ticket: {
+        id: "ticket_replaced_late",
+        expiresAtSeconds: Math.floor((now + TTL_MS) / 1000),
+        expiresAtMs: now + TTL_MS,
+        createdAtMs: now,
+        refreshedAtMs: now,
+        answerSdp: ANSWER_SDP,
+        transportType: "webrtc",
+        startupMode: "auto",
+      },
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(revoked).toContain("ticket_rewarm_3");
+    expect(revoked).toContain("ticket_replaced_late");
+
+    await manager.dispose();
+  });
 });
 
 describe("CallConnectLatencyStore", () => {
