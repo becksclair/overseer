@@ -796,7 +796,13 @@ type VisualArm = {
   snapshotId?: string;
   connectionEpoch?: number;
 };
-type CausalReply = { sink?: CausalSink; pending?: string; status?: "interrupted" | "superseded" };
+let nextCausalReplyId = 0;
+type CausalReply = {
+  id: number;
+  sink?: CausalSink;
+  pending?: string;
+  status?: "interrupted" | "superseded";
+};
 type OpenTurn = {
   reply?: CausalReply;
   text: string;
@@ -3582,7 +3588,8 @@ export class OpenAiLiveGateway {
         call.sessionChannel !== "phone_call" &&
         (this.observer || this.opts.onCausalTurn)
       ) {
-        turn.reply = role === "user" ? {} : (call.open.user?.reply ?? call.reply);
+        turn.reply =
+          role === "user" ? { id: ++nextCausalReplyId } : (call.open.user?.reply ?? call.reply);
       }
       if (call.analysis) turn.analysis = true;
       call.open[role] = turn;
@@ -3593,6 +3600,7 @@ export class OpenAiLiveGateway {
       this.diagnose(call, "turn.start", {
         role,
         startMs: turn.startMs,
+        ...(turn.reply && { replyId: turn.reply.id }),
         ...(call.analysis && { analysis: true }),
         ...(other &&
           !other.analysis &&
@@ -3923,6 +3931,7 @@ export class OpenAiLiveGateway {
           sessionId: call.voiceSessionId,
           startedAtMs: turn.startedAt,
           heardTranscript: text,
+          replyId: reply.id,
         });
         if (sink) {
           reply.sink = sink;

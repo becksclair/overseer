@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { AnalysisContextLedger } from "./analysis-context-ledger.ts";
+import { AnalysisTurnLedger } from "./analysis-turn-ledger.ts";
 import { note, protectText } from "./diagnostic-note.ts";
 
 const live = {
@@ -169,5 +170,78 @@ test("project only metadata, detach copies, scrub protected values retroactively
     expect(result.atTurn?.memory.injectedCount).toBe(1);
     for (const forbidden of [...Object.values(privateFields), protectedText, secret, "mutation"])
       expect(JSON.stringify(result)).not.toContain(String(forbidden));
+  }
+});
+
+test("bindTurnId aligns context captures to canonical AnalysisTurnLedger turnIds across fast replies, silent turns, and delegated readouts", () => {
+  let now = 5_000;
+  const turnLedger = new AnalysisTurnLedger({ now: () => now });
+  ledger = new AnalysisContextLedger(
+    () => live,
+    () => now,
+  );
+  try {
+    // Turn 1: silent/unanswered user turn — AnalysisTurnLedger records turn:s:1, no assistant speech.
+    const t1 = turnLedger.startTurn("s", { heardTranscript: "uh..." })!;
+    expect(t1).toBe("turn:s:1");
+    ledger.bindTurnId("s", 101, t1);
+    expect(ledger.inspect("s", { turnId: t1 }).available).toBeFalse();
+
+    // Turn 2: fast reply — assistant turn.start fires BEFORE finishTurn creates turn:s:2.
+    now += 100;
+    note("turn.start", { session: "s", role: "user", replyId: 102 });
+    now += 50;
+    note("turn.start", { session: "s", role: "assistant", replyId: 102 });
+    now += 400;
+    const t2 = turnLedger.startTurn("s", { heardTranscript: "what time is it" })!;
+    expect(t2).toBe("turn:s:2");
+    ledger.bindTurnId("s", 102, t2);
+    expect(ledger.inspect("s", { turnId: t2 }).atTurn).toMatchObject({
+      turnId: "turn:s:2",
+      turnSeq: 2,
+    });
+
+    // Turn 3: delegated turn — finishTurn creates turn:s:3 BEFORE assistant ack, then follow-up readout arrives.
+    now += 200;
+    note("turn.start", { session: "s", role: "user", replyId: 103 });
+    const t3 = turnLedger.startTurn("s", { heardTranscript: "check my mail" })!;
+    expect(t3).toBe("turn:s:3");
+    ledger.bindTurnId("s", 103, t3);
+    now += 30;
+    note("turn.start", { session: "s", role: "assistant", replyId: 103 });
+    now += 250;
+    ledger.delivered("s", "task-mail", "TaskCompleted");
+    now += 40;
+    note("turn.start", { session: "s", role: "assistant", replyId: 103 });
+
+    // Looking up canonical turn:s:3 returns the grounded readout, while offsetFromLatest: 1 keeps the ack.
+    expect(ledger.inspect("s", { turnId: t3 }).atTurn).toMatchObject({
+      turnId: "turn:s:3",
+      turnSeq: 3,
+      taskResultsTiming: [
+        { taskId: "task-mail", arrivedBeforeSpeech: true, deltaFromSpeechStartMs: -40 },
+      ],
+      evidenceGrounding: "observed_evidence",
+    });
+    expect(ledger.inspect("s", { offsetFromLatest: 1 }).atTurn).toMatchObject({
+      turnId: "turn:s:3",
+      turnSeq: 3,
+      taskResultsTiming: [
+        { taskId: "task-mail", arrivedBeforeSpeech: false, deltaFromSpeechStartMs: 250 },
+      ],
+      evidenceGrounding: "no_supporting_evidence",
+    });
+
+    // Retroactive rebinding when a higher canonical seq arrives after capture.
+    now += 100;
+    note("turn.start", { session: "s", role: "user", replyId: 109 });
+    note("turn.start", { session: "s", role: "assistant", replyId: 109 });
+    ledger.bindTurnId("s", 109, "turn:s:7");
+    expect(ledger.inspect("s", { turnId: "turn:s:7" }).atTurn).toMatchObject({
+      turnId: "turn:s:7",
+      turnSeq: 7,
+    });
+  } finally {
+    turnLedger.close();
   }
 });

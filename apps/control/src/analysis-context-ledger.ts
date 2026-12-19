@@ -102,7 +102,8 @@ type ContextSnapshot = Omit<AnalysisContextAtTurnRecord, "turnId" | "turnSeq">;
 type Session = {
   seq: number;
   pendingResponse: boolean;
-  turns: { record: AnalysisContextAtTurnRecord; toolHash: string }[];
+  turns: { record: AnalysisContextAtTurnRecord; toolHash: string; replyId?: number }[];
+  replyTurns: Map<number, string>;
   retrievals: Retrieval[];
   results: Delivery[];
   compaction?: {
@@ -200,6 +201,7 @@ export class AnalysisContextLedger {
         seq: 0,
         pendingResponse: false,
         turns: [],
+        replyTurns: new Map(),
         retrievals: [],
         results: [],
         truncated: false,
@@ -244,7 +246,31 @@ export class AnalysisContextLedger {
     else if (fields.role === "user") session.pendingResponse = true;
     else if (fields.role === "assistant" && session.pendingResponse) {
       session.pendingResponse = false;
-      this.capture(id);
+      const replyId =
+        typeof fields.replyId === "number" && Number.isSafeInteger(fields.replyId)
+          ? fields.replyId
+          : undefined;
+      const boundTurnId = replyId !== undefined ? session.replyTurns.get(replyId) : undefined;
+      this.capture(id, boundTurnId, { replyId, allowFollowUp: boundTurnId !== undefined });
+    }
+  }
+
+  /** Associates a provider causal reply token with its canonical AnalysisTurnLedger turnId. */
+  bindTurnId(id: string, replyId: number, turnId: string) {
+    if (this.#closed || !Number.isSafeInteger(replyId)) return;
+    const seq = Number(turnId.split(":").at(-1));
+    if (!Number.isSafeInteger(seq) || seq < 1 || turnId !== `turn:${id}:${seq}`) return;
+    const session = this.#session(id);
+    session.replyTurns.delete(replyId);
+    session.replyTurns.set(replyId, turnId);
+    if (session.replyTurns.size > maxItems)
+      session.replyTurns.delete(session.replyTurns.keys().next().value!);
+    if (seq > session.seq) session.seq = seq;
+    for (const entry of session.turns) {
+      if (entry.replyId === replyId) {
+        entry.record.turnSeq = seq;
+        entry.record.turnId = `turn:${entry.record.sessionId}:${seq}`;
+      }
     }
   }
 
@@ -402,25 +428,31 @@ export class AnalysisContextLedger {
     return { snapshot: this.#safe(snapshot), toolHash: hash(JSON.stringify(tools)) };
   }
 
-  capture(id: string, turnId?: string) {
+  capture(id: string, turnId?: string, options?: { replyId?: number; allowFollowUp?: boolean }) {
     if (this.#closed) return;
     const session = this.#session(id);
     const current = this.#snapshot(id, session);
     if (!current || current.snapshot.instructionCategories.includes("analysis")) return;
     const seq = turnId === undefined ? session.seq + 1 : Number(turnId.split(":").at(-1));
+    const allowSame = options?.allowFollowUp === true && turnId !== undefined && seq >= 1;
     if (
       !Number.isSafeInteger(seq) ||
-      seq <= session.seq ||
+      seq < 1 ||
+      (seq <= session.seq && !allowSame) ||
       (turnId !== undefined && turnId !== `turn:${id}:${seq}`)
     )
       return;
-    session.seq = seq;
+    if (seq > session.seq) session.seq = seq;
     const record = {
       ...current.snapshot,
       turnSeq: seq,
       turnId: `turn:${current.snapshot.sessionId}:${seq}`,
     };
-    session.turns.push({ record, toolHash: current.toolHash });
+    session.turns.push({
+      record,
+      toolHash: current.toolHash,
+      ...(options?.replyId !== undefined ? { replyId: options.replyId } : {}),
+    });
     if (session.turns.length > maxItems) session.turns.shift();
     return record.turnId;
   }
@@ -440,9 +472,9 @@ export class AnalysisContextLedger {
     const turns = session?.turns;
     const turn =
       turnId !== undefined
-        ? turns?.find((t) => t.record.turnId === turnId)
+        ? turns?.findLast((t) => t.record.turnId === turnId)
         : turnSeq !== undefined
-          ? turns?.find((t) => t.record.turnSeq === turnSeq)
+          ? turns?.findLast((t) => t.record.turnSeq === turnSeq)
           : turns?.at(-1 - offsetFromLatest);
     if (!session || !turn)
       return { available: false as const, atTurn: null, unknowns: ["turn_unavailable"] };

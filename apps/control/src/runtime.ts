@@ -1806,7 +1806,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             ),
           video: service.inspectLiveVideo(sessionId),
         };
-      })
+      }, Date.now)
     : undefined;
   const callEpisodes = new CallEpisodeStore(ledger.database);
   const sharedSessionPlans = options.sessionPlans ?? new SessionPlanStore(ledger.database);
@@ -3083,7 +3083,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         .filter((task) => task.sessionId === sessionId)
         .map((task) => task.taskId);
       if (slot.task?.sessionId === sessionId) concurrent.push(slot.task.taskId);
-      return turnLedger.observe(start, concurrent);
+      const sink = turnLedger.observe(start, concurrent);
+      if (sink && start.replyId !== undefined) {
+        const turnId = turnLedger.listTurns(sessionId, 1)[0]?.turnId;
+        if (turnId) contextLedger?.bindTurnId(sessionId, start.replyId, turnId);
+      }
+      return sink;
     });
   const decide = (command: CommandEnvelope) =>
     decision(
