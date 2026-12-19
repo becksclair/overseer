@@ -19,7 +19,9 @@ describe("Android renderer CSP", () => {
     expect(content).toBeDefined();
     const policy = directives(content!);
     expect(policy["default-src"]).toEqual(["'self'"]);
-    expect(policy["script-src"]).toEqual(["'self'"]);
+    expect(policy["script-src"]).toEqual(["'self'", "'wasm-unsafe-eval'"]);
+    expect(policy["script-src"]).not.toContain("'unsafe-eval'");
+    expect(policy["script-src"]).not.toContain("'unsafe-inline'");
     expect(policy["connect-src"]).toEqual([
       "'self'",
       "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained",

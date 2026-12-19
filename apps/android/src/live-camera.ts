@@ -18,11 +18,15 @@ export type NativeIdentityHintEvent = {
   cameraId?: string;
   faceCount: number;
   boxes?: readonly OwnerFaceBox[];
+  cropsRgb112?: readonly string[];
   ownerFaceIndex?: number;
   ownerBox?: OwnerFaceBox;
   atMs: number;
 };
-export type NativeIdentityHintPost = Omit<NativeIdentityHintEvent, "cameraId" | "boxes">;
+export type NativeIdentityHintPost = Omit<
+  NativeIdentityHintEvent,
+  "cameraId" | "boxes" | "cropsRgb112"
+>;
 export type NativeLiveCamera = {
   availability(): Promise<LiveCameraAvailability>;
   start(options: {
@@ -326,8 +330,14 @@ export function createLiveCameraControls(
       if (disposed || !pluginSupported || !native.postIdentityHint || hint.faceCount < 2) {
         return { accepted: false };
       }
+      const safeHint: NativeIdentityHintPost = {
+        faceCount: Math.trunc(hint.faceCount),
+        ...(hint.ownerFaceIndex !== undefined ? { ownerFaceIndex: hint.ownerFaceIndex } : {}),
+        ...(hint.ownerBox !== undefined ? { ownerBox: hint.ownerBox } : {}),
+        atMs: Math.max(0, hint.atMs),
+      };
       try {
-        return await native.postIdentityHint({ cameraId, hint });
+        return await native.postIdentityHint({ cameraId, hint: safeHint });
       } catch {
         return { accepted: false };
       }
