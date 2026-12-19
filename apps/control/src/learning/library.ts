@@ -327,6 +327,7 @@ function assertProfileRootIsolation(
     paths.learningDirectory,
     paths.revisionsDirectory,
     paths.lockPath,
+    resolvePhoneCallLearningPath(paths),
   ];
   for (const target of isolatedTargets) {
     if (

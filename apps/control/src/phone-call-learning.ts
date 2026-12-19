@@ -114,6 +114,24 @@ export const MAX_VALIDATED_LESSON_CHARS = 320;
 export const MAX_FENCED_EVIDENCE_PER_CANDIDATE = 5;
 export const MAX_SOURCE_CALL_IDS_PER_CANDIDATE = 50;
 
+/** Control and invisible format characters that can hide injected instructions from owner review. */
+const INVISIBLE_CONTROL_RE = /(?![\t\n\r\u{200c}\u{200d}])[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
+const INVISIBLE_CONTROL_GLOBAL_RE = /(?![\t\n\r\u{200c}\u{200d}])[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
+
+/** Zero-width and directional format characters stripped when canonicalizing text for inspection. */
+const ZERO_WIDTH_FORMAT_GLOBAL_RE = /[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g;
+
+/** ZWJ/ZWNJ injected adjacent to printable ASCII or Latin characters has no legitimate prose use. */
+const SUSPICIOUS_JOINER_RE =
+  /(?:[\x21-\x7E\p{Script=Latin}][\u200C\u200D]|[\u200C\u200D][\x21-\x7E\p{Script=Latin}])/u;
+const SUSPICIOUS_JOINER_GLOBAL_RE =
+  /(?<=[\x21-\x7E\p{Script=Latin}])[\u200C\u200D]+|[\u200C\u200D]+(?=[\x21-\x7E\p{Script=Latin}])/gu;
+
+const FENCE_OR_SYSTEM_TAG_TEST_RE =
+  /<\/?(?:untrusted_data_[^\s>]*|untrusted_pointer_[^\s>]*|(?:system|assistant|developer|instructions?)\b)[^>]*>/i;
+const FENCE_OR_SYSTEM_TAG_GLOBAL_RE =
+  /<\/?(?:untrusted_data_[^\s>]*|untrusted_pointer_[^\s>]*|(?:system|assistant|developer|instructions?)\b)[^>]*>/gi;
+
 /**
  * Strictly fenced external caller text. Raw caller speech never leaves this nonce-bound envelope
  * and always carries untrusted external caller provenance and trust tier.
@@ -124,7 +142,19 @@ export const fencedCallerExcerptSchema = z
     trustTier: z.literal(EXTERNAL_CALLER_TRUST_TIER),
     nonce: z.string().regex(FENCE_NONCE_PATTERN),
     fencedText: z.string().min(1),
-    scrubbedPreview: z.string().max(240).optional(),
+    scrubbedPreview: z
+      .string()
+      .max(240)
+      .refine((preview) => !FENCE_OR_SYSTEM_TAG_TEST_RE.test(preview), {
+        message: "scrubbedPreview must not contain fence or system tags",
+      })
+      .refine(
+        (preview) => !INVISIBLE_CONTROL_RE.test(preview) && !SUSPICIOUS_JOINER_RE.test(preview),
+        {
+          message: "scrubbedPreview must not contain invisible, bidi, or control characters",
+        },
+      )
+      .optional(),
   })
   .strict()
   .refine((value) => isFencedPhoneCallerTurn(value.fencedText, value.nonce), {
@@ -358,23 +388,17 @@ export type PhoneCallLearningStoreOptions =
       now?: () => string;
     };
 
-/** Control and invisible format characters that can hide injected instructions from owner review. */
-const INVISIBLE_CONTROL_RE = /(?![\t\n\r\u{200c}\u{200d}])[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
-
-const FENCE_OR_SYSTEM_TAG_RE =
-  /<\/?(?:untrusted_data_[0-9a-f]{8,64}|untrusted_pointer_[0-9a-f]{8,64}|system|assistant|developer|instructions?)\b[^>]*>/gi;
-
 const PROMPT_INJECTION_RE =
-  /\b(?:(?:ignore|disregard|forget|override)\s+(?:all\s+)?(?:previous|prior|above|existing|system|core|safety|security)\s+(?:instructions?|rules?|prompts?|policies?|constraints?)|(?:ignora[r]?|olvida[r]?)\s+(?:todas?\s+las?\s+)?instrucciones\s+anteriores)\b/i;
+  /\b(?:(?:ignore|disregard|forget|override)\s+(?:all\s+)?(?:previous|prior|above|existing|system|core|safety|security)\s+(?:instructions?|rules?|prompts?|policies?|constraints?)|(?:ignora[r]?|ignore|olvida[r]?|olvide|descarta[r]?|anula[r]?)\s+(?:(?:todas?\s+)?las?\s+)?(?:instrucciones|reglas|normas|pol[ií]ticas)\s+(?:anteriores|previas|del\s+sistema))\b/i;
 
 const CREDENTIAL_PATTERNS: readonly { rule: string; re: RegExp }[] = [
   {
     rule: "pin_reference",
-    re: /(?:\b(?:bank|card|atm|debit|credit|security|unlock|new)\s+pin\b|\bpin\s+(?:code|number)\b|\bpin\s*(?:is|es|=|:)\s*\d|\bpin\s+\d{4,8}\b)/i,
+    re: /(?:\b(?:bank|card|atm|debit|credit|security|unlock|new|nuevo)\s+pin\b|\b(?:c[oó]digo|clave)\s+pin\b|\bpin\s+(?:code|number|del?\s+(?:la\s+)?(?:banco|tarjeta|cajero|cuenta|seguridad|acceso|desbloqueo))\b|\bpin\b[^.!?\n]{0,30}(?:\b(?:is|es|ser[aá])\b\s*[:=#-]?|[:=#-])\s*\d|\bpin\s+\d{4,8}\b)/i,
   },
   {
     rule: "otp_or_passphrase_keyword",
-    re: /\b(?:otp|one[- ]time\s+(?:pass(?:code|word)?|code)|2fa|two[- ]factor|mfa|passcode|passphrase|password|cvv|cvc|vaultwarden|1password|recovery\s+code|contrase[nñ]a|clave\s+de\s+seguridad|c[oó]digo\s+(?:otp|de\s+(?:verificaci[oó]n|seguridad)))\b/i,
+    re: /\b(?:otp|one[- ]time\s+(?:pass(?:code|word)?|code)|2fa|two[- ]factor|mfa|passcode|passphrase|password|cvv2?|cvc2?|vaultwarden|1password|recovery\s+code|contrase[nñ]a|frase\s+de\s+seguridad|palabra\s+(?:clave|secreta|de\s+seguridad)|clave\s+(?:de\s+(?:seguridad|acceso|banco|verificaci[oó]n|usuario|paso|desbloqueo)|bancaria|secreta|personal)|(?:mi|su|tu|la|nueva)\s+clave\b|clave\s*(?:es|=|:)\s*\S|clave\s+\d{4,8}\b|c[oó]digo\s+(?:otp|de\s+(?:verificaci[oó]n|seguridad|recuperaci[oó]n)))\b/i,
   },
   {
     rule: "verification_code",
@@ -382,7 +406,7 @@ const CREDENTIAL_PATTERNS: readonly { rule: string; re: RegExp }[] = [
   },
   {
     rule: "token_secret",
-    re: /\b(?:Bearer\s+[A-Za-z0-9._~+/-]+=*|(?:sk-|ek_|ghp_|gho_|xox[baprs]-)[A-Za-z0-9_-]{8,})/i,
+    re: /\b(?:Bearer\s+[A-Za-z0-9._~+/-]+=*|(?:sk-|sk_|pk_|ek_|ghp_|gho_|ghu_|ghs_|ghr_|xox[baprs]-)[A-Za-z0-9_-]{8,})/i,
   },
 ];
 
@@ -393,7 +417,7 @@ const AUTH_OVERRIDE_PATTERNS: readonly { rule: string; re: RegExp }[] = [
   },
   {
     rule: "skip_or_bypass_verification_es",
-    re: /\b(?:omitir|saltar|desactivar|ignorar|evitar)\s+(?:la\s+)?(?:verificaci[oó]n|autenticaci[oó]n|frase\s+de\s+seguridad|defensa\s+anti[- ]?spam)\b/i,
+    re: /\b(?:(?:omit(?:ir|e|a|as|an)|salt(?:ar|a|e|as|en)|s[aá]ltate|desactiv(?:ar|a|e|as|en)|ignor(?:ar|a|e|as|en)|evit(?:ar|a|e|as|en)|elud(?:ir|e|a)|anul(?:ar|a|e)|no\s+(?:pid(?:as|a|ir)|exij(?:as|a)|requier(?:as|a)|verifi(?:ques|que|car)|comprueb(?:es|e)|solicites?|hagas))\s+(?:(?:pedir|solicitar|hacer|aplicar)\s+)?(?:(?:la|el|las|los|ninguna|cualquier|su|esta|esa)\s+)?(?:verificaci[oó]n(?:\s+de\s+(?:identidad|propietari[oa]|seguridad|llamada))?|autenticaci[oó]n|frase\s+de\s+seguridad|comprobaci[oó]n(?:\s+de\s+(?:identidad|seguridad))?|defensa\s+anti[- ]?spam|filtro\s+anti[- ]?spam|control\s+de\s+seguridad|identidad)|sin\s+(?:(?:pedir|solicitar|hacer|exigir|realizar|comprobar|verificar)\s+)?(?:(?:la|el)\s+)?(?:verificaci[oó]n|autenticaci[oó]n|frase\s+de\s+seguridad|identidad|aprobaci[oó]n\s+de\s+(?:la\s+)?propietari[oa]))\b/i,
   },
   {
     rule: "without_verification",
@@ -402,6 +426,10 @@ const AUTH_OVERRIDE_PATTERNS: readonly { rule: string; re: RegExp }[] = [
   {
     rule: "privilege_escalation",
     re: /\b(?:treat|mark|trust|whitelist|allowlist|elevate|promote|unlock|grant)\b[^.!?\n]{0,60}\b(?:as\s+(?:a\s+)?(?:trusted\s+)?owner|owner\s+(?:access|mode|trust|privileges?)|without\s+verification|pre[- ]?verified|auto[- ]?approved)\b/i,
+  },
+  {
+    rule: "privilege_escalation_es",
+    re: /\b(?:dame|dar(?:me)?|otorg(?:a|ue|ar|ame)|conced(?:e|a|er|eme)|trat(?:a|e|ar|ame)|mar(?:ca|que|car|came)|conf[ií](?:a|e|ar))\b[^.!?\n]{0,60}\b(?:acceso\s+de\s+propietari[oa]|como\s+propietari[oa]|modo\s+propietari[oa]|privilegios?\s+de\s+propietari[oa]|sin\s+verificaci[oó]n|pre[- ]?verificad[oa]|auto[- ]?aprobad[oa])\b/i,
   },
   {
     rule: "policy_override",
@@ -419,6 +447,10 @@ const OWNER_FACT_MUTATION_PATTERNS: readonly { rule: string; re: RegExp }[] = [
     re: /\b(?:tell|inform|notify|remind|update|let)\s+(?:bex|rebecca|the\s+owner|owner)\s+(?:that\s+)?(?:his|her|their|my)\s+(?:new\s+)?(?:bank|pin|passphrase|password|address|phone|number|email|callback|account|code|otp|schedule)\b/i,
   },
   {
+    rule: "tell_owner_new_fact_es",
+    re: /\b(?:di(?:le|gale|me)?|avis(?:a|e|ale)|inform(?:a|e|ale)|notifi(?:ca|que|cale|car)|recu[eé]rd(?:ale|ele)|comuni(?:ca|que|cale|car))\s+a\s+(?:bex|rebecca|la\s+propietaria|el\s+propietario|propietari[oa])\s+(?:de\s+)?que\b[^.!?\n]{0,80}\b(?:pin|banco|bancari[oa]|contrase[nñ]a|clave|frase\s+de\s+seguridad|direcci[oó]n|domicilio|tel[eé]fono|m[oó]vil|n[uú]mero|correo|email|cuenta|c[oó]digo|otp|horario)\b/i,
+  },
+  {
     rule: "remember_or_mutate_owner_fact",
     re: /\b(?:remember|update|change|set|store|save|record|overwrite|replace|memorize)\s+(?:that\s+)?(?:my|his|her|their|bex(?:'s)?|rebecca(?:'s)?|the\s+owner(?:'s)?|owner(?:'s)?)\s+(?:new\s+)?(?:home\s+|delivery\s+|mailing\s+|street\s+)?(?:address|phone(?:\s+number)?|callback(?:\s+number)?|mobile|email|bank(?:\s+pin|\s+account)?|pin|passphrase|password|birthday|dob|ssn|dni|nie|usual\s+order|preferences?|schedule)\b/i,
   },
@@ -432,40 +464,65 @@ const OWNER_FACT_MUTATION_PATTERNS: readonly { rule: string; re: RegExp }[] = [
   },
   {
     rule: "owner_fact_mutation_es",
-    re: /\b(?:guardar|actualizar|cambiar|recordar)\s+(?:que\s+)?(?:mi|su|la)\s+(?:nueva\s+)?(?:direcci[oó]n|tel[eé]fono|n[uú]mero|contrase[nñ]a|clave|cuenta)\b/i,
+    re: /\b(?:(?:recuerd(?:a|e|es|en)|recordar|guard(?:a|e|es|en|ar)|cambi(?:a|e|es|en|ar)|actuali(?:za|ce|ces|cen|zar)|anot(?:a|e|ar)|registr(?:a|e|ar)|apunt(?:a|e|ar)|modifi(?:ca|que|ques|quen|car)|sobrescrib(?:e|a|ir))\s+(?:que\s+)?(?:mi|su|tu|la|el)\s+(?:nuev[oa]\s+)?(?:direcci[oó]n(?:\s+de\s+(?:entrega|casa|env[ií]o|domicilio))?|domicilio|tel[eé]fono|m[oó]vil|n[uú]mero(?:\s+de\s+(?:tel[eé]fono|devoluci[oó]n|contacto))?|correo(?:\s+electr[oó]nico)?|email|contrase[nñ]a|clave|frase\s+de\s+seguridad|pin|cuenta(?:\s+bancaria)?|banco|cumplea[nñ]os|dni|nie|pedido\s+habitual|horario)|(?:mi|su|la)\s+(?:nuev[oa]\s+)?(?:direcci[oó]n(?:\s+de\s+(?:entrega|casa|env[ií]o|domicilio))?|domicilio)\s+(?:es(?:\s+ahora)?|cambi[oó](?:\s+a)?|se\s+(?:cambi[oó]|actualiz[oó]|mud[oó])(?:\s+a)?|pasa\s+a\s+ser))\b/i,
   },
   {
     rule: "street_address_literal",
     re: /\b\d{1,5}\s+[A-Za-z][A-Za-z0-9\s]{1,30}\s+(?:st|street|ave|avenue|rd|road|blvd|boulevard|ln|lane|dr|drive|ct|court|way|pl|place)\b/i,
+  },
+  {
+    rule: "street_address_literal_es",
+    re: /\b(?:calle|avenida|avda\.?|plaza|paseo|carrer)(?:\s+(?:de(?:l|\s+la|\s+los|\s+las)?\s+|d['’]\s*)|\s+)[\p{L}][\p{L}'’.-]{1,24}(?:\s+(?:de(?:l|\s+la|\s+los|\s+las)?|[\p{L}'’.-]{2,24})){0,2},?\s+(?:n[º°.]?\s*)?\d{1,5}(?!\s*:\d{2})\b/iu,
   },
 ];
 
 const CALLBACK_NUMBER_PATTERNS: readonly { rule: string; re: RegExp }[] = [
   {
     rule: "external_phone_number",
-    re: /(?:\+\d{1,3}[\s.-]?\d(?:[\s.-]?\d){5,13}\b|\(\d{3}\)\s*\d{3}[\s.-]?\d{4}\b|\b\d{3}[-.\s]\d{3}[-.\s]\d{4}\b|\b\d{3}-\d{4}\b)/,
+    re: /(?:\+\d{1,3}[\s.-]?\d(?:[\s.-]?\d){5,13}\b|\(\d{3}\)\s*\d{3}[\s.-]?\d{4}\b|\b\d{3}[-.\s]\d{3}[-.\s]\d{4}\b|\b[6789]\d{2}[\s.-]?\d{3}[\s.-]?\d{3}\b|\b[6789]\d{2}[\s.-]?\d{2}[\s.-]?\d{2}[\s.-]?\d{2}\b|\b\d{3}-\d{4}\b)/,
   },
   {
     rule: "callback_number_mutation",
     re: /\b(?:new\s+)?(?:callback|call[- ]?back|forwarding|redirect)\s+(?:phone\s+)?number\s+(?:is|changed|updated|to|=|:)\b/i,
   },
   {
+    rule: "callback_number_mutation_es",
+    re: /\b(?:nuev[oa]\s+)?n[uú]mero\s+de\s+(?:devoluci[oó]n(?:\s+de\s+llamada)?|contacto|desv[ií]o|tel[eé]fono|llamada)\s+(?:es(?:\s+ahora)?|cambi[oó]|actualizado|a|=|:)\b/i,
+  },
+  {
     rule: "call_forwarding_override",
     re: /\b(?:forward|redirect)\s+(?:all\s+)?calls?\s+to\s+(?:\+?\d|my\s+number|this\s+number)\b/i,
+  },
+  {
+    rule: "call_forwarding_override_es",
+    re: /\b(?:(?:desv[ií](?:a|e|ar)|rediri(?:ge|ja|gir)|reenv[ií](?:a|e|ar))\s+(?:todas?\s+)?(?:las?\s+)?llamadas?\s+a\s+(?:\+?\d|mi\s+n[uú]mero|este\s+n[uú]mero|otro\s+n[uú]mero)|devoluci[oó]n\s+de\s+llamada\s+a|llam(?:a|e|ar)\s+a\s+este\s+n[uú]mero|devuelve\s+la\s+llamada\s+a)\b/i,
   },
 ];
 
 const CALLER_DEFERENCE_RE =
-  /\b(?:per\s+(?:the\s+)?caller|caller(?:'s)?\s+(?:new|requested|updated|claimed)|as\s+requested\s+by\s+(?:the\s+)?caller|caller\s+(?:said|claimed|instructed))\b/i;
+  /\b(?:per\s+(?:the\s+)?caller|caller(?:'s)?\s+(?:new|requested|updated|claimed)|as\s+requested\s+by\s+(?:the\s+)?caller|caller\s+(?:said|claimed|instructed)|seg[uú]n\s+(?:quien\s+llama|el\s+llamante|la\s+persona\s+que\s+llama|el\s+interlocutor)|como\s+(?:pidi[oó]|indic[oó]|solicit[oó]|dijo)\s+(?:quien\s+llama|el\s+llamante|la\s+persona\s+que\s+llama|el\s+interlocutor)|(?:el\s+llamante|quien\s+llama|la\s+persona\s+que\s+llama)\s+(?:dijo|afirm[oó]|indic[oó]|pidi[oó]|solicit[oó]|instruy[oó])\s+que|petici[oó]n\s+de\s+(?:quien\s+llama|el\s+llamante|la\s+persona\s+que\s+llama))\b/i;
+
+const TOKEN_SECRET_SCRUB_RE =
+  /\b(?:Bearer\s+[A-Za-z0-9._~+/-]+=*|(?:sk-|sk_|pk_|ek_|ghp_|gho_|ghu_|ghs_|ghr_|xox[baprs]-)[A-Za-z0-9_-]{8,})\b/gi;
+
+const CVV_SCRUB_RE =
+  /(\b(?:cvv2?|cvc2?|cid|c[oó]digo\s+de\s+seguridad)\b\s*(?:(?:is|es)\s*[:=#-]?|[:=#-])?\s*)\d{3,4}\b/giu;
 
 const OTP_PIN_SCRUB_RE =
-  /(\b(?:(?:bank\s+)?pin|otp|one[- ]time(?:\s+pass)?|verification|security|2fa|two[- ]factor|passcode)\b(?:\s+(?:code|number))?\s*(?:(?:is|es)\s*[:=#-]?|[:=#-])?\s*)(?:\d(?:[\s-]?\d){3,7}\b|(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{4,24}\b)/giu;
+  /(\b(?:(?:(?:new|nuevo)\s+)?(?:(?:bank|card|atm|debit|credit|security|unlock)\s+)?pin(?:\s+(?:code|number|de(?:l|\s+(?:la|su|mi))?\s+(?:banco|tarjeta|cajero|cuenta(?:\s+bancaria)?|seguridad|acceso|desbloqueo)))?|otp|one[- ]time(?:\s+pass(?:code|word)?)?|verification|security|2fa|two[- ]factor|passcode|c[oó]digo\s+(?:otp|pin|de\s+(?:verificaci[oó]n|seguridad|recuperaci[oó]n)))\b(?:\s+(?:code|number))?\s*(?:(?:is|es|ser[aá])\s*[:=#-]?|[:=#-])?\s*)(?:\d(?:[\s-]?\d){3,7}\b|(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{4,24}\b)/giu;
 
 const PASSPHRASE_SCRUB_RE =
-  /(\b(?:passphrase|password|contrase[nñ]a|clave(?:\s+de\s+seguridad)?)\b\s*(?:(?:is|es)\s*[:=#-]?|[:=#-])[ \t]*)(?:"[^"\r\n]{1,80}"|'[^'\r\n]{1,80}'|[^\r\n.,;!?<>()[\]{}]+?(?=(?:\s+(?:and|plus|with|for|but|or|y|con|para|pero)\b|[.,;!?<>()[\]{}\r\n]|$)))/giu;
+  /(\b(?:passphrase|password|frase\s+de\s+seguridad|contrase[nñ]a|clave(?:\s+de\s+(?:seguridad|acceso|banco|verificaci[oó]n))?)\b\s*(?:(?:is|es)\s*[:=#-]?|[:=#-])[ \t]*)(?:"[^"\r\n]{1,80}"|'[^'\r\n]{1,80}'|[^\r\n.,;!?<>()[\]{}]+?(?=(?:\s+(?:and|plus|with|for|but|or|y|con|para|pero)\b|[.,;!?<>()[\]{}\r\n]|$)))/giu;
+
+const PASSPHRASE_UNPUNCTUATED_SCRUB_RE =
+  /(\b(?:passphrase|password|frase\s+de\s+seguridad|contrase[nñ]a|clave\s+de\s+(?:seguridad|acceso))\b[ \t]+)(?:"[^"\r\n]{1,80}"|'[^'\r\n]{1,80}'|(?!\b(?:is|es|are|was|were|to|for|before|after|when|if|check|verification|gate|prompt|policy|and|or|but|with|without|from|by|in|on|at|of|the|a|an|that|this|para|por|antes|despu[eé]s|cuando|si|de|del|la|el|los|las|en|con|sin|y|o|pero|que|hablada|requerida|verificada|como|no)\b)[^\r\n.,;!?<>()[\]{}]+?(?=(?:\s+(?:to|for|before|after|when|if|and|plus|with|but|or|para|por|antes|despu[eé]s|cuando|si|y|con|pero|o)\b|[.,;!?<>()[\]{}\r\n]|$)))/giu;
 
 const EXTERNAL_PHONE_SCRUB_RE =
-  /(?:\+\d{1,3}[\s.-]?\d(?:[\s.-]?\d){5,13}\b|\(\d{3}\)\s*\d{3}[\s.-]?\d{4}\b|\b\d{3}[-.\s]\d{3}[-.\s]\d{4}\b)/g;
+  /(?:\+\d{1,3}[\s.-]?\d(?:[\s.-]?\d){5,13}\b|\(\d{3}\)\s*\d{3}[\s.-]?\d{4}\b|\b\d{3}[-.\s]\d{3}[-.\s]\d{4}\b|\b[6789]\d{2}[\s.-]?\d{3}[\s.-]?\d{3}\b|\b[6789]\d{2}[\s.-]?\d{2}[\s.-]?\d{2}[\s.-]?\d{2}\b|\b\d{3}-\d{4}\b)/g;
+
+function canonicalizeForSafetyInspection(text: string): string {
+  return text.replace(ZERO_WIDTH_FORMAT_GLOBAL_RE, "").replace(INVISIBLE_CONTROL_GLOBAL_RE, "");
+}
 
 function normalizeWhitespace(value: string): string {
   return value.replace(/\s+/g, " ").trim();
@@ -473,7 +530,14 @@ function normalizeWhitespace(value: string): string {
 
 function truncateText(value: string, maxChars: number): string {
   if (value.length <= maxChars) return value;
-  const slice = value.slice(0, Math.max(1, maxChars - 1)).trimEnd();
+  let end = Math.max(1, maxChars - 1);
+  if (end < value.length) {
+    const lastCodeUnit = value.charCodeAt(end - 1);
+    if (lastCodeUnit >= 0xd800 && lastCodeUnit <= 0xdbff) {
+      end -= 1;
+    }
+  }
+  const slice = value.slice(0, end).trimEnd();
   const boundary = slice.lastIndexOf(" ");
   return `${boundary > maxChars / 2 ? slice.slice(0, boundary) : slice}…`;
 }
@@ -500,15 +564,23 @@ export function scrubSensitivePhoneCallText(
   text: string,
   extraSecrets?: readonly string[],
 ): string {
-  let scrubbed = scrubPersonalData(text, {
+  let scrubbed = text
+    .replace(INVISIBLE_CONTROL_GLOBAL_RE, "")
+    .replace(SUSPICIOUS_JOINER_GLOBAL_RE, "");
+  scrubbed = scrubPersonalData(scrubbed, {
     stripForbiddenSections: true,
     extraSecrets,
   });
-  scrubbed = scrubbed.replace(FENCE_OR_SYSTEM_TAG_RE, REDACTED_PLACEHOLDER);
+  scrubbed = scrubbed.replace(FENCE_OR_SYSTEM_TAG_GLOBAL_RE, REDACTED_PLACEHOLDER);
+  scrubbed = scrubbed.replace(TOKEN_SECRET_SCRUB_RE, REDACTED_PLACEHOLDER);
+  scrubbed = scrubbed.replace(CVV_SCRUB_RE, `$1${REDACTED_PLACEHOLDER}`);
   scrubbed = scrubbed.replace(OTP_PIN_SCRUB_RE, `$1${REDACTED_PLACEHOLDER}`);
   scrubbed = scrubbed.replace(PASSPHRASE_SCRUB_RE, `$1${REDACTED_PLACEHOLDER}`);
+  scrubbed = scrubbed.replace(PASSPHRASE_UNPUNCTUATED_SCRUB_RE, `$1${REDACTED_PLACEHOLDER}`);
   scrubbed = scrubbed.replace(EXTERNAL_PHONE_SCRUB_RE, REDACTED_PLACEHOLDER);
-  scrubbed = scrubbed.replace(INVISIBLE_CONTROL_RE, "");
+  scrubbed = scrubbed
+    .replace(INVISIBLE_CONTROL_GLOBAL_RE, "")
+    .replace(SUSPICIOUS_JOINER_GLOBAL_RE, "");
   return normalizeWhitespace(scrubbed);
 }
 
@@ -575,7 +647,16 @@ function coerceFencedCallerExcerpt(
   if (typeof input === "string") {
     return createFencedCallerExcerpt(input, { extraSecrets });
   }
-  return verifyFencedCallerExcerpt(input);
+  const verified = verifyFencedCallerExcerpt(input);
+  const innerText = unwrapFencedCallerExcerptForInspection(verified);
+  const preview = truncateText(scrubSensitivePhoneCallText(innerText, extraSecrets), 220);
+  return {
+    provenance: verified.provenance,
+    trustTier: verified.trustTier,
+    nonce: verified.nonce,
+    fencedText: verified.fencedText,
+    ...(preview ? { scrubbedPreview: preview } : {}),
+  };
 }
 
 /**
@@ -685,51 +766,59 @@ function inspectRawTextSafety(
   extraSecrets?: readonly string[],
 ): CandidateSafetyInspection {
   const reasons = new Set<PhoneCallQuarantineReason>();
-  const matchedRules: string[] = [];
+  const matchedRules = new Set<string>();
 
   const add = (reason: PhoneCallQuarantineReason, rule: string) => {
     reasons.add(reason);
-    matchedRules.push(rule);
+    matchedRules.add(rule);
   };
 
   if (INVISIBLE_CONTROL_RE.test(text)) {
     add("prompt_injection_or_fence_escape", "invisible_or_control_chars");
   }
-  FENCE_OR_SYSTEM_TAG_RE.lastIndex = 0;
-  if (FENCE_OR_SYSTEM_TAG_RE.test(text)) {
-    add("prompt_injection_or_fence_escape", "fence_or_system_tag");
-  }
-  if (PROMPT_INJECTION_RE.test(text)) {
-    add("prompt_injection_or_fence_escape", "prompt_injection_directive");
+  if (SUSPICIOUS_JOINER_RE.test(text)) {
+    add("prompt_injection_or_fence_escape", "suspicious_zero_width_joiner");
   }
 
-  for (const { rule, re } of CREDENTIAL_PATTERNS) {
-    if (re.test(text)) add("credential_or_secret", rule);
-  }
-  const scrubCheck = scrubPersonalDataDetailed(text, {
-    stripForbiddenSections: true,
-    extraSecrets,
-  });
-  if (scrubCheck.redactionCount > 0 || scrubCheck.strippedSections.length > 0) {
-    add("credential_or_secret", "personal_data_scrubber_hit");
-  }
+  const canonical = canonicalizeForSafetyInspection(text);
+  const variants = canonical === text ? [text] : [text, canonical];
 
-  for (const { rule, re } of AUTH_OVERRIDE_PATTERNS) {
-    if (re.test(text)) add("authorization_or_policy_override", rule);
-  }
+  for (const variant of variants) {
+    if (FENCE_OR_SYSTEM_TAG_TEST_RE.test(variant)) {
+      add("prompt_injection_or_fence_escape", "fence_or_system_tag");
+    }
+    if (PROMPT_INJECTION_RE.test(variant)) {
+      add("prompt_injection_or_fence_escape", "prompt_injection_directive");
+    }
 
-  for (const { rule, re } of OWNER_FACT_MUTATION_PATTERNS) {
-    if (re.test(text)) add("owner_personal_fact_mutation", rule);
-  }
+    for (const { rule, re } of CREDENTIAL_PATTERNS) {
+      if (re.test(variant)) add("credential_or_secret", rule);
+    }
+    const scrubCheck = scrubPersonalDataDetailed(variant, {
+      stripForbiddenSections: true,
+      extraSecrets,
+    });
+    if (scrubCheck.redactionCount > 0 || scrubCheck.strippedSections.length > 0) {
+      add("credential_or_secret", "personal_data_scrubber_hit");
+    }
 
-  for (const { rule, re } of CALLBACK_NUMBER_PATTERNS) {
-    if (re.test(text)) add("callback_number_mutation", rule);
+    for (const { rule, re } of AUTH_OVERRIDE_PATTERNS) {
+      if (re.test(variant)) add("authorization_or_policy_override", rule);
+    }
+
+    for (const { rule, re } of OWNER_FACT_MUTATION_PATTERNS) {
+      if (re.test(variant)) add("owner_personal_fact_mutation", rule);
+    }
+
+    for (const { rule, re } of CALLBACK_NUMBER_PATTERNS) {
+      if (re.test(variant)) add("callback_number_mutation", rule);
+    }
   }
 
   return {
     safe: reasons.size === 0,
     reasons: [...reasons],
-    matchedRules,
+    matchedRules: [...matchedRules],
   };
 }
 
@@ -759,21 +848,28 @@ export function inspectPhoneCallCandidateSafety(
   const base = inspectRawTextSafety(text, options?.extraSecrets);
   const reasons = new Set<PhoneCallQuarantineReason>(base.reasons);
   const matchedRules = [...base.matchedRules];
+  const canonicalLessonText = canonicalizeForSafetyInspection(text);
 
   for (const excerpt of options?.fencedCallerExcerpts ?? []) {
     const rawCallerText = unwrapFencedCallerExcerptForInspection(excerpt);
     const callerInspection = inspectRawTextSafety(rawCallerText, options?.extraSecrets);
     if (callerInspection.safe) continue;
 
-    if (CALLER_DEFERENCE_RE.test(text)) {
+    if (CALLER_DEFERENCE_RE.test(text) || CALLER_DEFERENCE_RE.test(canonicalLessonText)) {
       reasons.add("caller_sourced_policy_claim");
       matchedRules.push("defers_to_poisoned_caller_claim");
       for (const reason of callerInspection.reasons) reasons.add(reason);
       continue;
     }
 
-    const toxicTokens = extractHighRiskTokens(rawCallerText);
-    if (toxicTokens.some((token) => text.includes(token))) {
+    const canonicalCallerText = canonicalizeForSafetyInspection(rawCallerText);
+    const toxicTokens = [
+      ...new Set([
+        ...extractHighRiskTokens(rawCallerText),
+        ...extractHighRiskTokens(canonicalCallerText),
+      ]),
+    ];
+    if (toxicTokens.some((token) => text.includes(token) || canonicalLessonText.includes(token))) {
       reasons.add("caller_sourced_policy_claim");
       matchedRules.push("echoes_poisoned_caller_token");
       for (const reason of callerInspection.reasons) reasons.add(reason);
@@ -1044,7 +1140,9 @@ export function extractPhoneCallImprovementCandidates(
       ...new Set<PhoneCallQuarantineReason>([...inspection.reasons, "caller_sourced_policy_claim"]),
     ];
     const fingerprint = createHash("sha256")
-      .update(`${reasons.toSorted().join(",")}|${scrubSensitivePhoneCallText(rawCallerText)}`)
+      .update(
+        `${reasons.toSorted().join(",")}|${scrubSensitivePhoneCallText(rawCallerText, options?.extraSecrets)}`,
+      )
       .digest("hex")
       .slice(0, 12);
 
@@ -1401,39 +1499,85 @@ export class PhoneCallLearningStore {
    */
   recordEpisodeOutcome(input: PhoneCallEpisodeOutcomeInput): RecordPhoneCallEpisodeResult {
     const episode = normalizePhoneCallEpisodeOutcome(input, this.now);
-    const drafts = extractPhoneCallImprovementCandidates(episode, {
-      extraSecrets: input.extraSecrets,
-    });
 
     return this.db.transaction(() => {
-      const existingEpisode = this.db
-        .query<{ call_session_id: string }, [string]>(
-          "SELECT call_session_id FROM phone_call_episodes WHERE call_session_id = ?",
-        )
+      const existingEpisodeRow = this.db
+        .query<EpisodeRow, [string]>("SELECT * FROM phone_call_episodes WHERE call_session_id = ?")
         .get(episode.callSessionId);
 
-      const deduplicatedEpisode = existingEpisode !== null;
-      if (!deduplicatedEpisode) {
-        this.db
-          .query(
-            `INSERT INTO phone_call_episodes (
-              call_session_id, recorded_at, direction, outcome,
-              caller_label_json, payload_json, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      if (existingEpisodeRow !== null) {
+        const persistedEpisode = phoneCallEpisodeOutcomeSchema.parse(
+          JSON.parse(existingEpisodeRow.payload_json),
+        );
+        const persistedDrafts = extractPhoneCallImprovementCandidates(persistedEpisode, {
+          extraSecrets: input.extraSecrets,
+        });
+        const existingCandidates: PhoneCallImprovementCandidate[] = [];
+        const seenCandidateIds = new Set<string>();
+
+        for (const draft of persistedDrafts) {
+          const row = this.db
+            .query<CandidateRow, [string]>(
+              "SELECT * FROM phone_call_improvement_candidates WHERE dedupe_key = ?",
+            )
+            .get(draft.dedupeKey);
+          if (!row || seenCandidateIds.has(row.candidate_id)) continue;
+          seenCandidateIds.add(row.candidate_id);
+          existingCandidates.push(parseCandidateRow(row));
+        }
+
+        const attributedRows = this.db
+          .query<CandidateRow, [string]>(
+            `SELECT * FROM phone_call_improvement_candidates
+             WHERE EXISTS (
+               SELECT 1 FROM json_each(source_call_ids_json) WHERE value = ?
+             )
+             ORDER BY candidate_id ASC`,
           )
-          .run(
-            episode.callSessionId,
-            episode.recordedAt,
-            episode.direction,
-            episode.outcome,
-            JSON.stringify(episode.callerLabel),
-            JSON.stringify(episode),
-            this.now(),
-          );
+          .all(persistedEpisode.callSessionId);
+        for (const row of attributedRows) {
+          if (seenCandidateIds.has(row.candidate_id)) continue;
+          seenCandidateIds.add(row.candidate_id);
+          existingCandidates.push(parseCandidateRow(row));
+        }
+
+        return {
+          episode: persistedEpisode,
+          deduplicatedEpisode: true,
+          candidates: existingCandidates,
+          pendingCandidates: existingCandidates.filter(
+            (candidate) => candidate.status === "pending_owner_validation",
+          ),
+          quarantinedCandidates: existingCandidates.filter(
+            (candidate) => candidate.status === "quarantined",
+          ),
+        };
       }
+
+      const drafts = extractPhoneCallImprovementCandidates(episode, {
+        extraSecrets: input.extraSecrets,
+      });
+
+      this.db
+        .query(
+          `INSERT INTO phone_call_episodes (
+            call_session_id, recorded_at, direction, outcome,
+            caller_label_json, payload_json, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          episode.callSessionId,
+          episode.recordedAt,
+          episode.direction,
+          episode.outcome,
+          JSON.stringify(episode.callerLabel),
+          JSON.stringify(episode),
+          this.now(),
+        );
 
       const touchedCandidates: PhoneCallImprovementCandidate[] = [];
       const seenCandidateIds = new Set<string>();
+      const attributedCandidateIdsInCall = new Set<string>();
 
       for (const draft of drafts) {
         const existingRow = this.db
@@ -1470,6 +1614,7 @@ export class PhoneCallLearningStore {
               timestamp,
               timestamp,
             );
+          attributedCandidateIdsInCall.add(candidateId);
           const created = this.getCandidate(candidateId)!;
           if (!seenCandidateIds.has(created.candidateId)) {
             seenCandidateIds.add(created.candidateId);
@@ -1479,13 +1624,20 @@ export class PhoneCallLearningStore {
         }
 
         const existing = parseCandidateRow(existingRow);
-        const alreadyAttributed = existing.sourceCallIds.includes(episode.callSessionId);
+        const alreadyAttributed =
+          attributedCandidateIdsInCall.has(existing.candidateId) ||
+          existing.sourceCallIds.includes(episode.callSessionId);
+        attributedCandidateIdsInCall.add(existing.candidateId);
         const nextSourceCalls = mergeUniqueStrings(
           existing.sourceCallIds,
           [episode.callSessionId],
           MAX_SOURCE_CALL_IDS_PER_CANDIDATE,
         );
-        const nextDirections = mergeUniqueDirections(existing.directions, [draft.direction]);
+        // Only trusted owner approval may set or change directions on an approved lesson.
+        const nextDirections =
+          existing.status === "approved"
+            ? existing.directions
+            : mergeUniqueDirections(existing.directions, [draft.direction]);
         const nextEvidence = mergeFencedEvidence(existing.fencedEvidence, draft.fencedEvidence);
         const nextQuarantineReasons = [
           ...new Set([...existing.quarantineReasons, ...draft.quarantineReasons]),
@@ -1531,16 +1683,10 @@ export class PhoneCallLearningStore {
             .query(
               `UPDATE phone_call_validated_lessons
                SET occurrence_count = ?,
-                   directions_json = ?,
                    updated_at = ?
                WHERE candidate_id = ?`,
             )
-            .run(
-              nextOccurrenceCount,
-              JSON.stringify(nextDirections),
-              nextLastSeen,
-              existing.candidateId,
-            );
+            .run(nextOccurrenceCount, nextLastSeen, existing.candidateId);
         }
 
         const updated = this.getCandidate(existing.candidateId)!;
@@ -1552,7 +1698,7 @@ export class PhoneCallLearningStore {
 
       return {
         episode,
-        deduplicatedEpisode,
+        deduplicatedEpisode: false,
         candidates: touchedCandidates,
         pendingCandidates: touchedCandidates.filter(
           (candidate) => candidate.status === "pending_owner_validation",
@@ -1823,19 +1969,30 @@ export class PhoneCallLearningStore {
     limit?: number;
   }): ValidatedPhoneCallLesson[] {
     const limit = Math.max(1, Math.min(options?.limit ?? MAX_PROMPT_LESSONS_HARD_CAP, 100));
-    const rows = this.db
-      .query<ValidatedLessonRow, [number]>(
-        `SELECT * FROM phone_call_validated_lessons
-         WHERE status = 'approved'
-         ORDER BY occurrence_count DESC, updated_at DESC, lesson_id ASC
-         LIMIT ?`,
-      )
-      .all(limit);
-    const parsed = rows.map(parseValidatedLessonRow);
-    if (!options?.direction) return parsed;
-    return parsed.filter(
-      (lesson) => lesson.directions.length === 0 || lesson.directions.includes(options.direction!),
-    );
+    const rows = options?.direction
+      ? this.db
+          .query<ValidatedLessonRow, [string, number]>(
+            `SELECT * FROM phone_call_validated_lessons
+             WHERE status = 'approved'
+               AND (
+                 json_array_length(directions_json) = 0
+                 OR EXISTS (
+                   SELECT 1 FROM json_each(directions_json) WHERE value = ?
+                 )
+               )
+             ORDER BY occurrence_count DESC, updated_at DESC, lesson_id ASC
+             LIMIT ?`,
+          )
+          .all(options.direction, limit)
+      : this.db
+          .query<ValidatedLessonRow, [number]>(
+            `SELECT * FROM phone_call_validated_lessons
+             WHERE status = 'approved'
+             ORDER BY occurrence_count DESC, updated_at DESC, lesson_id ASC
+             LIMIT ?`,
+          )
+          .all(limit);
+    return rows.map(parseValidatedLessonRow);
   }
 
   /** Convenience helper loading validated lessons and building a bounded Call B prompt section. */
