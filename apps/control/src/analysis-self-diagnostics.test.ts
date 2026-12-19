@@ -119,10 +119,8 @@ describe("AnalysisSelfDiagnostics", () => {
     diag.finishQuery("sess-1", 1, "completed", { analysisEpoch: 1 });
     diag.recordReadoutAuthorized("sess-1", 1, { analysisEpoch: 1, atMs: nowMs + 945 });
     diag.recordAudioOnset("sess-1", 1, { analysisEpoch: 1, atMs: nowMs + 1_195 });
-    // Second audio onset delta must NOT overwrite first onset.
     diag.recordAudioOnset("sess-1", 1, { analysisEpoch: 1, atMs: nowMs + 1_800 });
 
-    // Second query completes WITHOUT observed audio onset -> observedAudioOnsetMs stays honestly null.
     nowMs += 5_000;
     diag.beginQuery("sess-1", {
       analysisEpoch: 1,
@@ -197,7 +195,6 @@ describe("AnalysisSelfDiagnostics", () => {
       now: () => nowMs,
     });
 
-    // Query 1 stays in_progress when Query 2 starts -> Query 1 automatically becomes superseded.
     diag.beginQuery("sess-a", { analysisEpoch: 1, querySeq: 1, startedAtMs: nowMs });
     nowMs += 50;
     diag.beginQuery("sess-a", { analysisEpoch: 1, querySeq: 2, startedAtMs: nowMs });
@@ -228,7 +225,6 @@ describe("AnalysisSelfDiagnostics", () => {
     expect(sanitizeSelfDiagnosticsNote("quote'bad")).toBeNull();
     expect(sanitizeSelfDiagnosticsNote("a".repeat(120))).toHaveLength(80);
 
-    // Non-identifier tool names are rejected to "unknown_tool".
     diag.recordToolCall(
       "sess-a",
       4,
@@ -237,7 +233,6 @@ describe("AnalysisSelfDiagnostics", () => {
     );
     expect(diag.query("sess-a").queries.at(-1)?.toolCalls[0]?.toolName).toBe("unknown_tool");
 
-    // LRU session eviction when exceeding maxSessions=2.
     nowMs += 100;
     diag.beginQuery("sess-b", { analysisEpoch: 1, querySeq: 1, startedAtMs: nowMs });
     nowMs += 100;
@@ -251,7 +246,6 @@ describe("AnalysisSelfDiagnostics", () => {
 
     diag.close();
     expect(diag.query("sess-c").retained).toBe(0);
-    // Closed recorder ignores further writes.
     diag.beginQuery("sess-d", { analysisEpoch: 1, querySeq: 1, startedAtMs: nowMs });
     expect(diag.query("sess-d").retained).toBe(0);
   });
@@ -299,7 +293,6 @@ describe("AnalysisSelfDiagnostics", () => {
       expect(recordedToolCalls[0]?.toolName).toBe("inspect_analysis_performance");
       expect(recordedToolCalls[0]?.ok).toBe(true);
 
-      // Recursive replay of inspect_analysis_performance must be denied.
       const replayed = (await binding.invoke(
         "replay_tool",
         { toolName: "inspect_analysis_performance", reason: "test recursion guard" },
@@ -453,7 +446,6 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
       "Content-Type": "application/json",
     };
 
-    // Start normal call, then Tier-2 enter Analysis Mode swap.
     expect(
       (
         await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
@@ -500,7 +492,6 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
 
     const analysisSocket = sockets.at(-1)!;
 
-    // Query 1: completes, opens readout, and receives observed output transcript onset!
     analysisSocket.emit({
       type: "session.input_transcript.delta",
       event_id: "p-u1",
@@ -521,7 +512,6 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
     });
     const q1Seq = Number(readoutSignals[0]?.querySeq);
 
-    // Simulate realtime audio/transcript onset for Query 1.
     analysisSocket.emit({
       type: "session.output_transcript.delta",
       event_id: "p-a1",
@@ -531,7 +521,6 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
     });
     await Bun.sleep(25);
 
-    // Query 2: opens readout, then user interrupts BEFORE any audio onset -> emits cancel for Query 2!
     analysisSocket.emit({
       type: "session.input_transcript.delta",
       event_id: "p-u2",
@@ -545,7 +534,6 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
     const q2Seq = Number(readoutSignals[1]?.querySeq);
     expect(q2Seq).toBeGreaterThan(q1Seq);
 
-    // Query 3 arrives while Query 2's readout is still idle -> sends cancel for q2Seq, then open for q3Seq!
     analysisSocket.emit({
       type: "session.input_transcript.delta",
       event_id: "p-u3",
@@ -563,7 +551,6 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
 
     const perfSnap = selfDiagnostics.query(sessionId);
     const serialized = JSON.stringify(perfSnap);
-    // Strict metadata-only privacy check: zero user/assistant text stored anywhere!
     expect(serialized).not.toContain("Secret question");
     expect(serialized).not.toContain("password123");
     expect(serialized).not.toContain("Grounded answer");
@@ -574,7 +561,6 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
     expect(q1?.swapOutcome).toBe("succeeded");
     expect(q1?.stagesMs.recognitionToDispatchMs).not.toBeNull();
     expect(q1?.stagesMs.snapshotBuildMs).not.toBeNull();
-    // S1: fake operator only emits assistant-text (message_end) without onFirstTextDelta -> TTFT stays honestly null!
     expect(q1?.stagesMs.brainTimeToFirstTokenMs).toBeNull();
     expect(q1?.stagesMs.brainTotalMs).not.toBeNull();
     expect(q1?.stagesMs.readoutAuthMs).not.toBeNull();
@@ -586,14 +572,12 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
     expect(q2?.status).toBe("interrupted");
     expect(q2?.stagesMs.observedAudioOnsetMs).toBeNull();
 
-    // Query 3 inspected performance via tool and recorded the tool call metadata!
     expect(lastPerfInspection).toBeDefined();
     const q3 = perfSnap.queries.find((q) => q.querySeq > q2Seq);
     expect(q3?.toolCalls.some((t) => t.toolName === "inspect_analysis_performance" && t.ok)).toBe(
       true,
     );
 
-    // Exit with forget: true wipes self-diagnostics cleanly!
     expect(
       (
         await fetch(
@@ -653,7 +637,6 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
     const fakeSubagents = {
       async listPlugins() {
         listPluginsCalls += 1;
-        // First call simulates cold discovery (35 ms); later call simulates warm cache hit (0 ms).
         if (listPluginsCalls === 1) await Bun.sleep(35);
         return [];
       },
@@ -678,7 +661,6 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
       target: { threadId: "ephemeral-s1s6" },
       async dispatch(action: { kind: string; commandId: string }, ctx?: OperatorDispatchContext) {
         if (action.kind === "prompt" && ctx?.tools) {
-          // Simulate a subsequent inspect_session_state call during the Brain turn (warm 0ms cache hit).
           await ctx.tools.invoke("inspect_session_state", {}, { toolCallId: "state-warm-1" });
         }
         return { kind: "accepted" as const, commandId: action.commandId };
@@ -789,13 +771,11 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
     expect(listPluginsCalls).toBe(2);
     const record = selfDiagnostics.query(sessionId).queries[0];
     expect(record).toBeDefined();
-    // S1: TTFT fired ~45ms before message_end, so TTFT is strictly less than brainTotalMs.
     expect(record?.stagesMs.brainTimeToFirstTokenMs).not.toBeNull();
     expect(record?.stagesMs.brainTotalMs).not.toBeNull();
     expect(record!.stagesMs.brainTimeToFirstTokenMs!).toBeLessThan(
       record!.stagesMs.brainTotalMs! - 20,
     );
-    // S6: pluginInventoryMs kept the initial cold 35ms snapshot measurement (NOT overwritten by warm 0ms inspect_session_state).
     expect(record?.stagesMs.pluginInventoryMs).toBeGreaterThanOrEqual(25);
   });
 
@@ -845,7 +825,6 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
         if (action.kind === "prompt") {
           turnCount += 1;
           if (turnCount === 3 && disconnectBeforeTurn3) {
-            // Simulate sideband socket closing right before append() runs so append() returns false.
             sockets.at(-1)?.close();
           }
         }
@@ -943,7 +922,6 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
 
     const socket = sockets.at(-1)!;
 
-    // Query 1: speaks completely and assistant turn retires BEFORE Query 2 -> stays "completed"!
     socket.emit({
       type: "session.input_transcript.delta",
       event_id: "s3-u1",
@@ -961,10 +939,8 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
       end_ms: 400,
       delta: "Reply 1.",
     });
-    // Wait past assistantTurnGapMs (25ms) so Query 1's spoken readout retires cleanly.
     await Bun.sleep(60);
 
-    // Query 2: starts speaking, then user barges in MID-SPEECH via speech_started -> marked "interrupted"!
     socket.emit({
       type: "session.input_transcript.delta",
       event_id: "s3-u2",
@@ -982,11 +958,9 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
       end_ms: 800,
       delta: "Reply 2 starting...",
     });
-    // Immediate barge-in during active spoken readout (before assistantTurnGapMs retires it)!
     socket.emit({ type: "session.input_audio.speech_started" });
     await Bun.sleep(20);
 
-    // Query 3 (S4): sideband socket closes before append() -> append() returns false -> cancel emitted + failed!
     disconnectBeforeTurn3 = true;
     socket.emit({
       type: "session.input_transcript.delta",
@@ -1003,13 +977,11 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
     const q2 = queries.find((q) => q.querySeq === q2Seq);
     const q3 = queries.find((q) => q.querySeq > q2Seq);
 
-    // S3 assertions:
     expect(q1?.status).toBe("completed");
     expect(q1?.stagesMs.observedAudioOnsetMs).not.toBeNull();
     expect(q2?.status).toBe("interrupted");
     expect(q2?.stagesMs.observedAudioOnsetMs).not.toBeNull();
 
-    // S4 assertions:
     expect(q3).toBeDefined();
     expect(q3?.status).toBe("failed");
     expect(q3?.note).toBe("readout_append_failed");

@@ -523,8 +523,6 @@ export class BrainSubagentCoordinator {
     }
 
     const loadPromise = (async (): Promise<CachedPluginInventory> => {
-      // Capture pre-load fingerprint and input file stamps BEFORE scanning so concurrent edits
-      // during discovery cannot publish a stale load under a newer stamp (TOCTOU guard).
       let prePaths = [
         ...new Set([
           ...(cached?.trackedPaths ?? []),

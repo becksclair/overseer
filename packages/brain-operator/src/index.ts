@@ -1992,9 +1992,7 @@ class BrainOperator implements OperatorContract {
           this.#sawFirstTextDelta = true;
           try {
             this.#deps.onFirstTextDelta?.(performance.now());
-          } catch {
-            // Timing observers must never disrupt inference.
-          }
+          } catch {}
         }
         return;
       case "tool_execution_start":

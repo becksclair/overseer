@@ -265,7 +265,6 @@ describe("Analysis Mode plugin inventory benchmark & invalidation", () => {
       const plugin2 = "connector-02";
       const url2 = "https://connector-02-srv-1.example.test/mcp";
 
-      // Prime cache: connector-01 enabled (allow_low_risk), connector-02 disabled (ask).
       const enabledOnly = await fixture.coordinator.listPlugins(fixture.sessionId, undefined, {
         includeDisabled: false,
       });
@@ -279,21 +278,18 @@ describe("Analysis Mode plugin inventory benchmark & invalidation", () => {
         [plugin2, false, "ask"],
       ]);
 
-      // 1. Enable plugin -> immediate invalidation via stateFingerprint.
       fixture.ledger.plugins.setEnabled(plugin2, true);
       const afterEnable = await fixture.coordinator.listPlugins(fixture.sessionId, undefined, {
         includeDisabled: false,
       });
       expect(afterEnable.map((p) => p.name)).toEqual([plugin1, plugin2]);
 
-      // 2. Permission tier change -> immediate invalidation via stateFingerprint.
       fixture.ledger.plugins.setPermissionTier(plugin2, "full_access");
       const afterTier = await fixture.coordinator.listPlugins(fixture.sessionId, undefined, {
         includeDisabled: false,
       });
       expect(afterTier.find((p) => p.name === plugin2)?.permissionTier).toBe("full_access");
 
-      // 3. OAuth file mutation: overwrite expired token -> connected, then delete -> disconnected.
       const oauthPath = writeOAuthStateFile(fixture.stateDir, plugin2, "srv-1", url2, {
         accessToken: "fresh-token",
         refreshToken: "fresh-refresh",
@@ -316,7 +312,6 @@ describe("Analysis Mode plugin inventory benchmark & invalidation", () => {
         "disconnected",
       );
 
-      // 4. New plugin installed on disk -> immediate invalidation via root dir stamp.
       writePortablePlugin(fixture.pluginsRoot, "connector-03", {
         displayName: "Connector 3",
         servers: [{ name: "srv-1", url: "https://connector-03-srv-1.example.test/mcp" }],
@@ -331,8 +326,6 @@ describe("Analysis Mode plugin inventory benchmark & invalidation", () => {
       });
       expect(afterInstall.map((p) => p.name)).toEqual([plugin1, plugin2, "connector-03"]);
 
-      // 5. S5: In-place edits to plugin.json, mcp.json, and SKILL.md invalidate IMMEDIATELY
-      // without advancing clockMs and without explicit invalidatePluginInventory()!
       const manifestPath = join(fixture.pluginsRoot, "connector-03", "plugin.json");
       writeFileSync(
         manifestPath,
@@ -394,7 +387,6 @@ describe("Analysis Mode plugin inventory benchmark & invalidation", () => {
         afterMcpEdit.find((p) => p.name === "connector-03")?.mcpServers.map((s) => s.name),
       ).toEqual(["srv-1", "srv-2"]);
 
-      // Explicit invalidation and safety TTL expiry still work cleanly.
       fixture.coordinator.invalidatePluginInventory();
       clockMs += 5_500;
       const afterTtl = await fixture.coordinator.listPlugins(fixture.sessionId, undefined, {
@@ -404,7 +396,6 @@ describe("Analysis Mode plugin inventory benchmark & invalidation", () => {
         "Connector 3 In-Place",
       );
 
-      // 6. Active subagents are always read fresh even on inventory cache hit.
       fixture.ledger.subagents.create({
         agentId: "agent-fresh-1",
         voiceSessionId: fixture.sessionId,
@@ -435,13 +426,11 @@ describe("Analysis Mode plugin inventory benchmark & invalidation", () => {
       const plugin1 = "connector-01";
       fixture.ledger.plugins.setEnabled(plugin1, true);
 
-      // Warm inventory cache while plugin is enabled.
       const warmList = await fixture.coordinator.listPlugins(fixture.sessionId, 1, {
         includeDisabled: false,
       });
       expect(warmList.map((p) => p.name)).toEqual([plugin1]);
 
-      // Disable plugin in SQLite and attempt spawn_agent without calling listPlugins first.
       fixture.ledger.plugins.setEnabled(plugin1, false);
       const binding = fixture.coordinator.bind({
         sessionId: fixture.sessionId,
@@ -484,7 +473,6 @@ describe("Analysis Mode plugin inventory benchmark & invalidation", () => {
       let editedCold = false;
       nowCallCount = 0;
       onNow = (callIndex) => {
-        // Call 1 is at cache check entry; call 2 runs immediately after discovery and before post-stamp.
         if (callIndex === 2 && !editedCold) {
           editedCold = true;
           writeFileSync(
@@ -494,7 +482,6 @@ describe("Analysis Mode plugin inventory benchmark & invalidation", () => {
         }
       };
 
-      // Cold load reads the pre-edit SKILL.md, then onNow mutates it before post-load stamping.
       const firstCold = await fixture.coordinator.listPlugins(fixture.sessionId, undefined, {
         includeDisabled: true,
       });
@@ -504,8 +491,6 @@ describe("Analysis Mode plugin inventory benchmark & invalidation", () => {
       ).toBe("Skill 1 for connector-01.");
       expect(editedCold).toBe(true);
 
-      // Because cold pre-stamping included SKILL.md, the stale read was NOT cached; next call
-      // at the exact same clockMs immediately sees the edited description.
       onNow = undefined;
       const afterCold = await fixture.coordinator.listPlugins(fixture.sessionId, undefined, {
         includeDisabled: true,
@@ -515,8 +500,6 @@ describe("Analysis Mode plugin inventory benchmark & invalidation", () => {
           ?.description,
       ).toBe("Edited mid-cold-discovery!");
 
-      // Now add a brand-new package while a prior cache entry exists, and edit its SKILL.md
-      // mid-discovery before post-load stamping.
       writePortablePlugin(fixture.pluginsRoot, "connector-02", {
         displayName: "Connector 2",
         servers: [{ name: "srv-1", url: "https://connector-02.example.test/mcp" }],

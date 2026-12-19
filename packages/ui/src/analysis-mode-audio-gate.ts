@@ -187,8 +187,6 @@ export function createAnalysisModeAudioGate(
       }
       highestQuerySeq = highestQuerySeq === undefined ? seq : Math.max(highestQuerySeq, seq);
       suppressCommentaryFallback = false;
-      // If an unsequenced commentary fallback already opened (and may already be speaking),
-      // adopt this delayed control authorization without clearing `sawSpeech` or re-arming idle.
       if (phase === "readout" && activeReadoutQuerySeq === undefined) {
         activeReadoutQuerySeq = seq;
         return true;

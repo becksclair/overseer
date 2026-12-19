@@ -322,7 +322,6 @@ export class AnalysisSelfDiagnostics {
       record.swapOutcome = ring.lastSwapOutcome;
     }
 
-    // Any older still-in-progress query in this session was superseded by this query.
     for (const prev of ring.entries) {
       if (
         prev.record.status === "in_progress" &&
@@ -459,7 +458,6 @@ export class AnalysisSelfDiagnostics {
     if (!ring) return;
     const entry = this.#findEntry(ring, querySeq, options.analysisEpoch);
     if (!entry) return;
-    // First audible/transcript frame wins; never overwrite on later deltas.
     if (entry.record.stagesMs.observedAudioOnsetMs !== null) return;
     const atMs = Math.round(options.atMs ?? this.#now());
     ring.updatedAtMs = atMs;
@@ -488,8 +486,6 @@ export class AnalysisSelfDiagnostics {
     if (!entry) return;
     ring.updatedAtMs = this.#now();
 
-    // Preserve an earlier terminal status unless upgrading from `in_progress` or marking a
-    // completed query as superseded/interrupted/cancelled/failed during readout delivery or speech.
     if (
       entry.record.status === "in_progress" ||
       (entry.record.status === "completed" &&

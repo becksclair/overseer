@@ -7390,9 +7390,7 @@ export class OpenAiLiveGateway {
     for (const listener of this.analysisTelemetryListeners) {
       try {
         listener(event);
-      } catch {
-        // Metadata telemetry observers must never disrupt live voice calls.
-      }
+      } catch {}
     }
   }
 
