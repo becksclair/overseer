@@ -149,4 +149,12 @@ public class WearPhoneServiceTest {
         assertTrue(result.verifyWithServer);
         assertEquals("Finished pre-call task", result.message.getString("text"));
     }
+
+    @Test public void warmOfferEnforcesAudioOnlySdpOnPhoneBridge() {
+        String audioOnly = "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n";
+        String withVideo = audioOnly + "m=video 9 UDP/TLS/RTP/SAVPF 108\r\n";
+        assertTrue(WearPhoneService.isAudioOnlyWatchSdp(audioOnly));
+        assertFalse(WearPhoneService.isAudioOnlyWatchSdp(withVideo));
+        assertFalse(WearPhoneService.isAudioOnlyWatchSdp(null));
+    }
 }

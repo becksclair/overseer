@@ -2824,3 +2824,4 @@ export {
   type OwningClientDeliveryController,
   type OwningClientDeliveryControllerOptions,
 } from "./client-delivery-controller.ts";
+export * from "./call-latency.ts";

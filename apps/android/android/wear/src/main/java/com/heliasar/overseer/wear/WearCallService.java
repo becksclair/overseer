@@ -88,6 +88,7 @@ public final class WearCallService extends Service {
     private static final Set<MessageListener> messageObservers = new LinkedHashSet<>();
     // WearableListenerService may answer a status request on its binder looper.
     private static volatile State state = State.idle("");
+    private static volatile WristPeer.LatencySnapshot lastConnectLatency;
     private static WearCallService current;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Runnable timeout = () -> finishCall("The call did not connect in time.");
@@ -139,6 +140,10 @@ public final class WearCallService extends Service {
         if (state.phase == Phase.IDLE) return;
         if (current != null && current.ownedCallId.equals(state.callId)) current.finishCall("");
         else publish(State.idle(""));
+    }
+
+    static WristPeer.LatencySnapshot lastConnectLatency() {
+        return lastConnectLatency;
     }
 
     static boolean matches(String node, JSONObject body) { return state.matches(node, body); }
@@ -221,6 +226,9 @@ public final class WearCallService extends Service {
                 update(state.update(Phase.ACTIVE, state.muted, state.interrupted));
             }
             @Override public void finished(String error) { finishCall(error); }
+            @Override public void onLatencyUpdated(WristPeer.LatencySnapshot latency) {
+                lastConnectLatency = latency;
+            }
         });
         peer.start();
     }

@@ -50,6 +50,7 @@ public final class WearPhoneService extends WearableListenerService {
     private static final int MAX_WEAR_BYTES = 95_000;
     private static final int MAX_MESSAGES_HTTP_BYTES = 2 * 1024 * 1024;
     private static final String CALLS = "/v1/openai/calls";
+    private static final String CONNECTIONS = "/v1/openai/connections";
     // Access to the bootstrap socket and retries is serialized on io.
     private static Bootstrap control;
     private static String monitored;
@@ -126,7 +127,8 @@ public final class WearPhoneService extends WearableListenerService {
 
     @Override public Task<byte[]> onRequest(String node, String path, byte[] request) {
         if (!(WearProtocol.THREADS.equals(path) || WearProtocol.MESSAGES.equals(path)
-            || WearProtocol.OFFER.equals(path) || WearProtocol.END.equals(path)))
+            || WearProtocol.OFFER.equals(path) || WearProtocol.WARM_OFFER.equals(path)
+            || WearProtocol.END.equals(path)))
             return null;
         Context app = getApplicationContext();
         return Tasks.call(Network.IO, () -> {
@@ -154,7 +156,9 @@ public final class WearPhoneService extends WearableListenerService {
                     }
                     response = WearProtocol.OFFER.equals(path)
                         ? offer(app, device, node, session, call, body.getString("sdp"))
-                        : end(app, device, node, session, call);
+                        : WearProtocol.WARM_OFFER.equals(path)
+                            ? warmOffer(device, session, call, body.getString("sdp"))
+                            : end(app, device, node, session, call);
                 }
             } catch (Exception e) {
                 String problem = e instanceof WristError ? e.getMessage() :
@@ -453,6 +457,51 @@ public final class WearPhoneService extends WearableListenerService {
             .put("role", role)
             .put("text", text)
             .put("createdAt", createdAt);
+    }
+
+    static boolean isAudioOnlyWatchSdp(String sdp) {
+        if (sdp == null || !sdp.startsWith("v=0")) return false;
+        return !sdp.startsWith("m=video ")
+            && !sdp.contains("\nm=video ")
+            && !sdp.contains("\rm=video ");
+    }
+
+    private static JSONObject warmOffer(SecureCredentialPlugin.DeviceConfig device,
+                                        String session, String call, String sdp) throws Exception {
+        if (!SecureCredentialPlugin.isValidOpenAiSdp(sdp) || !isAudioOnlyWatchSdp(sdp))
+            throw new WristError("Invalid watch audio-only warm offer.");
+        JSONObject item = request(device, "/v1/sessions/" + SecureCredentialPlugin.encodePathComponent(session), "GET", null);
+        if (!available(item) || !session.equals(item.getString("sessionId")))
+            throw new WristError("This thread is unavailable for OpenAI voice.");
+        JSONObject payload = new JSONObject()
+            .put("sessionId", session)
+            .put("voiceCallId", call)
+            .put("sdp", sdp)
+            .put("dcid", 4)
+            .put("surface", "watch")
+            .put("audioOnly", true);
+        JSONObject answer;
+        try {
+            answer = request(device, CONNECTIONS, "POST", payload);
+        } catch (SecureCredentialPlugin.HttpStatusException status) {
+            if (status.code == 404 || status.code == 501)
+                throw new WristError("Instant Connect is unavailable on this server.");
+            throw status;
+        }
+        String remote = answer.getString("answerSdp");
+        if (!SecureCredentialPlugin.isValidOpenAiSdp(remote) || !isAudioOnlyWatchSdp(remote))
+            throw new WristError("Invalid warm voice service answer.");
+        JSONObject result = new JSONObject()
+            .put("sessionId", session)
+            .put("callId", call)
+            .put("sdp", remote);
+        if (answer.has("ticketId") && !answer.isNull("ticketId"))
+            result.put("ticketId", answer.getString("ticketId"));
+        if (answer.has("expiresAtMs") && !answer.isNull("expiresAtMs"))
+            result.put("expiresAtMs", answer.getLong("expiresAtMs"));
+        if (bytes(result).length > MAX_WEAR_BYTES)
+            throw new WristError("Warm voice service answer is too large.");
+        return result;
     }
 
     private static JSONObject offer(Context c, SecureCredentialPlugin.DeviceConfig device, String node,
