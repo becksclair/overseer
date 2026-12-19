@@ -1474,6 +1474,8 @@ function sameControl(
   const touched = new Set(plan?.touched.map((at) => spotOf(before.elements[at]!)));
   if (!touched.has(spotOf(target)) && face(found) !== face(target)) return;
   if (!found.state_flags.includes("enabled") || isConcealed(found)) return;
+  if (hasLinuxBoundsCapability(after.capabilities) && hasUnsafeLinuxState(found.state_flags))
+    return;
   if (found.text?.content_suppressed || found.text?.truncated || !hasVisibleBounds(found, after))
     return;
 

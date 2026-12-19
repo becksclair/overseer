@@ -161,13 +161,17 @@ function parsePolicyCsv(raw: string | undefined): string[] {
     .filter(Boolean);
 }
 
+const DENIED_DOMAIN_LABEL_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+
 function canonicalizeDeniedDomain(entry: string): string | undefined {
-  const trimmed = entry.trim().replace(/^\.+|\.+$/g, "");
-  if (!trimmed) return undefined;
+  const trimmed = entry.trim();
+  if (!trimmed || /[/?#@\\]/.test(trimmed)) return undefined;
+  const stripped = trimmed.replace(/^\.+|\.+$/g, "");
+  if (!stripped || stripped.includes("..")) return undefined;
   const candidate =
-    trimmed.includes(":") && !(trimmed.startsWith("[") && trimmed.endsWith("]"))
-      ? `[${trimmed}]`
-      : trimmed;
+    stripped.includes(":") && !(stripped.startsWith("[") && stripped.endsWith("]"))
+      ? `[${stripped}]`
+      : stripped;
   let parsed: URL;
   try {
     parsed = new URL(`http://${candidate}`);
@@ -185,7 +189,12 @@ function canonicalizeDeniedDomain(entry: string): string | undefined {
     return undefined;
   }
   const host = parsed.hostname.toLowerCase().replace(/\.+$/, "");
-  return host || undefined;
+  if (!host) return undefined;
+  if (host.startsWith("[") && host.endsWith("]")) return host;
+  if (host.length > 253) return undefined;
+  const labels = host.split(".");
+  if (labels.some((label) => !DENIED_DOMAIN_LABEL_PATTERN.test(label))) return undefined;
+  return host;
 }
 
 type DeniedDomainsPolicy =

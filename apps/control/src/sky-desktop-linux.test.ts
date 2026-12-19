@@ -1375,3 +1375,91 @@ test("skyDesktop runs step-by-step Linux press plans with desktop_logical bounds
     desktop.dispose();
   }
 });
+
+test("skyDesktop denies Linux plans targeting unsafe AT-SPI states or suppressed content", async () => {
+  service.health.capabilities = [
+    "appshot_capture.v1",
+    "linux.activate_window",
+    "linux.click",
+    "linux.effect.v1",
+    "linux.sequence.v1",
+  ];
+  service.elements = [
+    {
+      element_index: 0,
+      role: "push button",
+      name: "Offscreen",
+      state_flags: ["enabled", "showing", "offscreen"],
+      semantic_actions: ["activate"],
+      bounds: { x: 10, y: 10, width: 80, height: 30, space: "desktop_logical" },
+    },
+    {
+      element_index: 1,
+      role: "push button",
+      name: "Protected",
+      state_flags: ["enabled", "showing", "protected"],
+      semantic_actions: ["activate"],
+      bounds: { x: 100, y: 10, width: 80, height: 30, space: "desktop_logical" },
+    },
+    {
+      element_index: 2,
+      role: "push button",
+      name: "UnknownProtection",
+      state_flags: ["enabled", "showing", "protection_unknown"],
+      semantic_actions: ["activate"],
+      bounds: { x: 190, y: 10, width: 80, height: 30, space: "desktop_logical" },
+    },
+    {
+      element_index: 3,
+      role: "push button",
+      name: "Password",
+      state_flags: ["enabled", "showing", "password"],
+      semantic_actions: ["activate"],
+      bounds: { x: 280, y: 10, width: 80, height: 30, space: "desktop_logical" },
+    },
+    {
+      element_index: 4,
+      role: "push button",
+      name: "Suppressed",
+      state_flags: ["enabled", "showing"],
+      semantic_actions: ["activate"],
+      bounds: { x: 370, y: 10, width: 80, height: 30, space: "desktop_logical" },
+      text: { content_suppressed: true },
+    },
+    {
+      element_index: 5,
+      role: "push button",
+      name: "Safe",
+      state_flags: ["enabled", "showing"],
+      semantic_actions: ["activate"],
+      bounds: { x: 460, y: 10, width: 80, height: 30, space: "desktop_logical" },
+    },
+  ];
+
+  const desktop = skyDesktop(native);
+  try {
+    const call = { isCurrent: () => true };
+    const obs = await desktop.invoke("desktop_observe", { app: "Konsole" }, call);
+    expect(obs.kind).toBe("observation");
+    if (obs.kind !== "observation") return;
+    service.requests.length = 0;
+
+    for (const unsafeIdx of [0, 1, 2, 3, 4]) {
+      const denied = await desktop.invoke(
+        "desktop_press_plan",
+        {
+          observation: obs.observation.id,
+          steps: [
+            { element: unsafeIdx, expect: { title: "North" } },
+            { element: 5, expect: { title: "South" } },
+          ],
+        },
+        call,
+      );
+      expect(denied).toMatchObject({ kind: "refused", code: "PlanNotAllowed" });
+    }
+    expect(service.requests).toHaveLength(0);
+  } finally {
+    desktop.dispose();
+  }
+});

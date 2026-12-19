@@ -681,6 +681,14 @@ test.each([
     "https://docs.example.com/guide",
   ],
   ["dots-only denied domain fails closed", "...", "https://docs.example.com/guide"],
+  ["wildcard denied domain fails closed", "*.bank.example", "https://sub.bank.example/"],
+  ["empty DNS label fails closed", "bank..example", "https://docs.example.com/guide"],
+  ["punctuation in host fails closed", "bank.example!!", "https://docs.example.com/guide"],
+  ["trailing slash in denied domain fails closed", "bank.example/", "https://docs.example.com/"],
+  ["path in denied domain fails closed", "bank.example/path", "https://docs.example.com/"],
+  ["query in denied domain fails closed", "bank.example?", "https://docs.example.com/"],
+  ["fragment in denied domain fails closed", "bank.example#", "https://docs.example.com/"],
+  ["userinfo in denied domain fails closed", "user@bank.example", "https://docs.example.com/"],
 ] as const)(
   "linux observation canonicalizes denied domains and fails closed (%s)",
   async (_label, deniedDomains, browserUrl) => {
