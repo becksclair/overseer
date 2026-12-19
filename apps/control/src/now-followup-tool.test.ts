@@ -19,11 +19,15 @@ import {
   appendNowFollowupToolName,
   configureNowFollowupWrite,
   formatNowFollowupBullet,
+  formatNowFollowupTrackingTag,
   insertBulletUnderSection,
   NOW_FOLLOWUP_DIRECTORY,
   NOW_FOLLOWUP_NOTE_PATH,
   NOW_FOLLOWUP_SECTIONS,
+  resolveTrackedBulletInMarkdown,
+  upsertTrackedBulletUnderSection,
 } from "./now-followup-tool.ts";
+import { summarizeNowFollowups } from "./live-context-briefing.ts";
 
 const call = { toolCallId: "append-now-followup" };
 const fixedNow = () => new Date("2026-12-18T09:05:00Z");
@@ -575,4 +579,138 @@ test("retries cleanly when Now.md is modified externally mid-append so concurren
     opened.mockRestore();
     created.mockRestore();
   }
+});
+
+test("tracked follow-ups deduplicate in place, move cleanly across sections, and preserve manual edits", async () => {
+  using local = fixture();
+  local.system();
+  local.put(
+    NOW_FOLLOWUP_NOTE_PATH,
+    "# Now\n\n## Needs review\n- manual review note\n\n## Waiting\n- manual waiting note\n\n## Notes\n- keep me untouched\n",
+  );
+  using writer = await configureNowFollowupWrite(local.root, () => {}, {
+    now: fixedNow,
+    timeZone: "UTC",
+  });
+
+  const trackingId = "errand_repair_42";
+  const first = await writer!.upsertFollowup({
+    section: "Waiting",
+    entry: "Taller Norte · awaiting callback (in 2 hours)",
+    caller: "Taller Norte",
+    phoneNumber: "+34900111222",
+    trackingId,
+  });
+  expect(first.ok).toBe(true);
+  expect(local.read(NOW_FOLLOWUP_NOTE_PATH)).toContain(formatNowFollowupTrackingTag(trackingId));
+
+  // Upserting the same trackingId in the same section updates in place without duplicates.
+  const updated = await writer!.upsertFollowup({
+    section: "Waiting",
+    entry: "Taller Norte · callback delayed until 17:00",
+    caller: "Taller Norte",
+    phoneNumber: "+34900111222",
+    trackingId,
+  });
+  expect(updated.ok).toBe(true);
+  const afterUpdate = local.read(NOW_FOLLOWUP_NOTE_PATH);
+  expect(
+    afterUpdate
+      .split("\n")
+      .filter((line) => line.includes(formatNowFollowupTrackingTag(trackingId))),
+  ).toHaveLength(1);
+  expect(afterUpdate).toContain("callback delayed until 17:00");
+  expect(afterUpdate).not.toContain("in 2 hours");
+  expect(afterUpdate).toContain("- manual waiting note");
+
+  // Moving the same trackingId to Needs review removes the old Waiting line and adds one Needs review line.
+  const moved = await writer!.upsertFollowup({
+    section: "Needs review",
+    entry: "Taller Norte · callback deadline missed",
+    caller: "Taller Norte",
+    phoneNumber: "+34900111222",
+    trackingId,
+  });
+  expect(moved.ok).toBe(true);
+  const afterMove = local.read(NOW_FOLLOWUP_NOTE_PATH);
+  expect(
+    afterMove.split("\n").filter((line) => line.includes(formatNowFollowupTrackingTag(trackingId))),
+  ).toHaveLength(1);
+  const waitingSlice = afterMove.slice(
+    afterMove.indexOf("## Waiting"),
+    afterMove.indexOf("## Notes"),
+  );
+  expect(waitingSlice).not.toContain(trackingId);
+  expect(waitingSlice).toContain("- manual waiting note");
+  expect(afterMove).toContain("- manual review note");
+  expect(afterMove).toContain("- keep me untouched");
+});
+
+test("resolveFollowup checks off exact tracked bullet, hides it from summarizeNowFollowups, scrubs notes, and is idempotent", async () => {
+  using local = fixture();
+  local.system();
+  local.put(
+    NOW_FOLLOWUP_NOTE_PATH,
+    "# Now\n\n## Waiting\n- manual waiting item\n\n## Unrelated\n- manual unrelated note\n",
+  );
+  using writer = await configureNowFollowupWrite(local.root, () => {}, {
+    now: fixedNow,
+    timeZone: "UTC",
+  });
+
+  const trackingId = "errand_bike_99";
+  await writer!.upsertFollowup({
+    section: "Waiting",
+    entry: "Taller Norte · awaiting quote callback",
+    caller: "Taller Norte",
+    phoneNumber: "+34900111222",
+    trackingId,
+  });
+
+  // Before resolution, summarizeNowFollowups lists BOTH manual item and tracked errand.
+  const openBefore = summarizeNowFollowups(local.read(NOW_FOLLOWUP_NOTE_PATH));
+  expect(openBefore.some((line) => line.includes("Taller Norte"))).toBe(true);
+  expect(openBefore.some((line) => line.includes("manual waiting item"))).toBe(true);
+
+  const resolved = await writer!.resolveFollowup({
+    trackingId,
+    resolutionNote: "Confirmed 52,50 € ready at 18:00 (secret password: hunter2)",
+    targetMode: "check_off",
+  });
+  expect(resolved).toMatchObject({ ok: true, alreadyResolved: false });
+  const afterResolve = local.read(NOW_FOLLOWUP_NOTE_PATH);
+  expect(afterResolve).toContain("- [x] [2026-12-18 09:05]");
+  expect(afterResolve).toContain("Confirmed 52,50 € ready at 18:00");
+  expect(afterResolve).not.toContain("hunter2");
+  expect(afterResolve).toContain("- manual waiting item");
+  expect(afterResolve).toContain("- manual unrelated note");
+
+  // After check-off, summarizeNowFollowups NO LONGER treats the resolved item as open.
+  const openAfter = summarizeNowFollowups(afterResolve);
+  expect(openAfter.some((line) => line.includes("Taller Norte"))).toBe(false);
+  expect(openAfter.some((line) => line.includes("manual waiting item"))).toBe(true);
+
+  // Resolving a second time OR resolving a missing trackingId is a harmless idempotent no-op.
+  const resolvedAgain = await writer!.resolveFollowup({ trackingId });
+  expect(resolvedAgain).toMatchObject({ ok: true, alreadyResolved: true });
+  expect(local.read(NOW_FOLLOWUP_NOTE_PATH)).toBe(afterResolve);
+
+  const resolvedMissing = await writer!.resolveFollowup({ trackingId: "errand_does_not_exist" });
+  expect(resolvedMissing).toMatchObject({ ok: true, alreadyResolved: true });
+  expect(local.read(NOW_FOLLOWUP_NOTE_PATH)).toBe(afterResolve);
+
+  // Pure helper supports remove mode and preserves CRLF/BOM verbatim.
+  const crlf = "\uFEFF# Now\r\n\r\n## Waiting\r\n- manual\r\n";
+  const inserted = upsertTrackedBulletUnderSection(
+    crlf,
+    "Waiting",
+    "- [ ] [2026-12-18 09:05] remove me [id:errand_rm]",
+    "errand_rm",
+  );
+  const removed = resolveTrackedBulletInMarkdown(inserted, {
+    trackingId: "errand_rm",
+    targetMode: "remove",
+  });
+  expect(removed.changed).toBe(true);
+  expect(removed.markdown).toBe(crlf);
 });

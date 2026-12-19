@@ -1457,8 +1457,9 @@ describe("post-call wrap-up, Now.md follow-up, and Hindsight retention", () => {
     const memories: OwnerHindsightRetainInput[] = [];
     const events: EventEnvelope[] = [
       transcriptEvent("UserTurnFinal", "Hola, ¿quieren confirmar el pedido de siempre?"),
+      transcriptEvent("AssistantTurnFinal", "Sí, por favor, el pedido de siempre para Rebecca."),
       transcriptEvent(
-        "AssistantTurnFinal",
+        "UserTurnFinal",
         "Perfecto, todo listo. Confirmación: REF-4711. Listo en 20 minutos. Total 12,50 €.",
       ),
     ];
@@ -1670,7 +1671,7 @@ describe("post-call wrap-up, Now.md follow-up, and Hindsight retention", () => {
       phoneSessionId: "phone-confirmed",
       events: [
         transcriptEvent(
-          "AssistantTurnFinal",
+          "UserTurnFinal",
           `Confirmado. IBAN ${TEST_IBAN}. DNI ${TEST_DNI}. Card ${TEST_CARD}. password: hunter2. ${PASSPHRASE}.`,
         ),
       ],
@@ -1735,7 +1736,7 @@ describe("post-call wrap-up, Now.md follow-up, and Hindsight retention", () => {
       callDirection: "outbound",
     });
     const events = [
-      transcriptEvent("AssistantTurnFinal", "Confirmado, listo en 15 minutos. Total 9,50 €."),
+      transcriptEvent("UserTurnFinal", "Confirmado, listo en 15 minutos. Total 9,50 €."),
     ];
     const first = await orchestrator.handlePhoneCallEnded({
       phoneSessionId: "phone-once",
@@ -2678,7 +2679,7 @@ describe("Wave 4A security and correctness regressions", () => {
     fixture.runtime.recordVoiceTurn({
       voiceSessionId: "phone-end-tool",
       providerSessionId: session.providerSessionId,
-      role: "assistant",
+      role: "user",
       text: "Confirmado. Referencia: REF-7788. Listo en 10 minutos.",
       startMs: 1_000,
     });
@@ -3196,7 +3197,7 @@ describe("Wave 4A security and correctness regressions", () => {
       });
       return await orchestrator.handlePhoneCallEnded({
         phoneSessionId: `phone-${sessionId}`,
-        events: [transcriptEvent("AssistantTurnFinal", "Confirmado. Listo en 15 minutos.")],
+        events: [transcriptEvent("UserTurnFinal", "Confirmado. Listo en 15 minutos.")],
       });
     };
 
@@ -3292,12 +3293,14 @@ describe("Wave 4A security and correctness regressions", () => {
     // 3. No live owner socket left -> delivered false, persisted for offline originating session.
     liveSocket.close();
     let noLive: OwnerChatDeliveryResult | undefined;
+    let pollAttempt = 0;
     const deadline = Date.now() + 2_000;
     while (Date.now() < deadline) {
+      pollAttempt += 1;
       noLive = await fixture.runtime.deliverOwnerChatMessage({
         sessionId: "owner-origin-offline",
         text: "callback trigger message",
-        turnId: "owner-msg-offline",
+        turnId: `owner-msg-offline-${pollAttempt}`,
       });
       if (noLive.liveClients === 0) break;
       await Bun.sleep(5);
@@ -3308,6 +3311,22 @@ describe("Wave 4A security and correctness regressions", () => {
       liveClients: 0,
       sessionId: "owner-origin-offline",
     });
+
+    // Replaying the same turnId is idempotent and never appends a duplicate AssistantTurnFinal.
+    const replayTurnId = `owner-msg-offline-${pollAttempt}`;
+    const eventsBeforeReplay = fixture.ledger.replay("owner-origin-offline", 0).events.length;
+    const replayed = await fixture.runtime.deliverOwnerChatMessage({
+      sessionId: "owner-origin-offline",
+      text: "callback trigger message",
+      turnId: replayTurnId,
+    });
+    expect(replayed).toMatchObject({
+      delivered: false,
+      persisted: true,
+      liveClients: 0,
+      sessionId: "owner-origin-offline",
+    });
+    expect(fixture.ledger.replay("owner-origin-offline", 0).events.length).toBe(eventsBeforeReplay);
 
     // Channel 2 callback fires when deliverOwnerChat reports delivered: false.
     const control = new FakePhoneLineControl();

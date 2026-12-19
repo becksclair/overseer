@@ -2085,6 +2085,18 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             }),
           )
           .catch((error: unknown) => options.onError?.(error));
+      } else if (outboundErrands?.hasInboundCallbackSession(event.sessionId)) {
+        const meta = phoneCallMeta.get(event.sessionId);
+        const pendingTurns = phoneTurnQueues.get(event.sessionId);
+        void Promise.resolve(pendingTurns)
+          .catch(() => undefined)
+          .then(() =>
+            outboundErrands?.handleInboundCallEnded({
+              phoneSessionId: event.sessionId,
+              callerNumber: meta?.callerNumber,
+            }),
+          )
+          .catch((error: unknown) => options.onError?.(error));
       }
     }
     try {
@@ -2173,6 +2185,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     callerNumber?: string | null;
     callDirection?: PhoneCallDirection;
     outboundBrief?: string;
+    inboundCallbackHint?: string;
     phoneLineDeviceId?: string;
     allowOwnerEscalation?: boolean;
     personaIdOverride?: string;
@@ -2195,6 +2208,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       ...(meta?.callerNumber !== undefined ? { callerNumber: meta.callerNumber } : {}),
       ...(meta?.callDirection !== undefined ? { callDirection: meta.callDirection } : {}),
       ...(meta?.outboundBrief !== undefined ? { outboundBrief: meta.outboundBrief } : {}),
+      ...(meta?.inboundCallbackHint !== undefined
+        ? { inboundCallbackHint: meta.inboundCallbackHint }
+        : {}),
       ...(meta?.phoneLineDeviceId !== undefined
         ? { phoneLineDeviceId: meta.phoneLineDeviceId }
         : {}),
@@ -3399,7 +3415,16 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     }
     const endedPhoneErrandSession =
       !recovering && outboundErrands?.activeCallForSession(sessionId) ? sessionId : undefined;
-    const pendingTurns = endedPhoneErrandSession ? phoneTurnQueues.get(sessionId) : undefined;
+    const endedInboundCallbackSession =
+      !recovering &&
+      !endedPhoneErrandSession &&
+      outboundErrands?.hasInboundCallbackSession(sessionId)
+        ? { sessionId, callerNumber: phoneCallMeta.get(sessionId)?.callerNumber }
+        : undefined;
+    const pendingTurns =
+      endedPhoneErrandSession || endedInboundCallbackSession
+        ? phoneTurnQueues.get(sessionId)
+        : undefined;
     if (!recovering) {
       phoneCallSessions.delete(sessionId);
       (options.phoneLineControl ?? service?.phoneLineControl)?.unbindSessionDevice(sessionId);
@@ -3412,6 +3437,16 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           outboundErrands?.handlePhoneCallEnded({
             phoneSessionId: endedPhoneErrandSession,
             connected: true,
+          }),
+        )
+        .catch((error: unknown) => options.onError?.(error));
+    } else if (endedInboundCallbackSession) {
+      void Promise.resolve(pendingTurns)
+        .catch(() => undefined)
+        .then(() =>
+          outboundErrands?.handleInboundCallEnded({
+            phoneSessionId: endedInboundCallbackSession.sessionId,
+            callerNumber: endedInboundCallbackSession.callerNumber,
           }),
         )
         .catch((error: unknown) => options.onError?.(error));
@@ -5434,6 +5469,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           }
           return outboundErrands.handleOwnerEscalation(escalation);
         }),
+      phoneCallbackMatchTool: (sessionId, isCurrent) =>
+        outboundErrands?.bindPendingCallbackTool({ sessionId, isCurrent }),
       isPhoneCallSession: (sessionId) => isPhoneCallSessionId(sessionId),
       sessionTrustTier: (sessionId) => sessionTrustTier(sessionId),
       isPhoneCallActive: (sessionId) => {
@@ -6795,7 +6832,19 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                     skyphoneSkills = await loadSkyphoneSkills({
                       pluginRoots: options.skyphonePluginRoots,
                     });
-                    mergePhoneCallMeta(sessionId, { skyphoneSkills });
+                    const inboundCallbackMatch =
+                      (effectiveInitDirection ?? "inbound") === "inbound"
+                        ? outboundErrands?.matchInboundCallbackContext({
+                            callerNumber: callerNumber ?? existingMeta?.callerNumber,
+                            phoneSessionId: sessionId,
+                          })
+                        : undefined;
+                    mergePhoneCallMeta(sessionId, {
+                      skyphoneSkills,
+                      ...(inboundCallbackMatch
+                        ? { inboundCallbackHint: inboundCallbackMatch.promptHint }
+                        : {}),
+                    });
                   }
                 } else if (!hadActivePhoneConn) {
                   phoneCallSessions.delete(sessionId);
@@ -6986,6 +7035,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                       phoneLine: ledger.phoneLineSettings(),
                       callDirection: effectiveCallDirection,
                       outboundBrief: effectiveOutboundBrief,
+                      ...(currentPhoneMeta?.inboundCallbackHint
+                        ? { inboundCallbackHint: currentPhoneMeta.inboundCallbackHint }
+                        : {}),
                       skyphoneSkills,
                       allowOwnerEscalation: Boolean(
                         currentPhoneMeta?.allowOwnerEscalation !== undefined
@@ -7757,11 +7809,22 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   outboundErrands =
     options.outboundErrands ??
     new OutboundErrandOrchestrator({
+      store: ledger.phoneErrands,
       getPhoneLineSettings: () => ledger.phoneLineSettings(),
       phoneLineControl: options.phoneLineControl ?? service.phoneLineControl,
       researchSources: options.outboundResearchSources,
       deliverOwnerChat: (input) => service.deliverOwnerChatMessage(input),
       nowFollowup: () => options.nowFollowup?.(),
+      injectLiveCallContext: ({ phoneSessionId, brief, trust }) => {
+        const conn = openAiConnections.get(phoneSessionId);
+        if (conn?.state !== "ready") return;
+        options.openAiRealtime?.addBackground?.({
+          voiceSessionId: phoneSessionId,
+          providerSessionId: conn.providerSessionId,
+          brief,
+          trust,
+        });
+      },
       retainHindsight: options.hindsight?.retainLearnedFact
         ? async (input) => {
             if (
@@ -10423,6 +10486,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       const contextBlock = buildPhoneCallContextBlock({
         callDirection,
         outboundBrief: meta?.outboundBrief,
+        ...(meta?.inboundCallbackHint ? { inboundCallbackHint: meta.inboundCallbackHint } : {}),
         locale,
         allowOwnerEscalation,
       });
@@ -10475,6 +10539,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       const contextBlock = buildPhoneCallContextBlock({
         callDirection,
         outboundBrief: meta?.outboundBrief,
+        ...(meta?.inboundCallbackHint ? { inboundCallbackHint: meta.inboundCallbackHint } : {}),
         locale,
         allowOwnerEscalation,
       });
