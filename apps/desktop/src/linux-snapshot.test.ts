@@ -3216,6 +3216,249 @@ describe("Linux browser URL policy (linux.browser_url.v1 + linux.window_state.v1
     });
     expect(postDenied).toMatchObject({ status: "unavailable", reason: "denied_domain" });
   });
+
+  test("rejects malformed http/https hosts and empty/authority-less local/internal URLs fail-closed (S3)", () => {
+    const policy = parseLinuxDeniedDomains(["bank.example"]);
+    expect(policy.malformed).toBe(false);
+    for (const badUrl of [
+      "https://bank..example/",
+      "https://bank.example!foo/",
+      "https://foo!bar/",
+      "https://-bank.example/",
+      "chrome://",
+      "edge://",
+      "chrome:settings",
+      "edge:settings",
+      "about:",
+      "file://",
+      "file:relative/path",
+    ]) {
+      expect(evaluateLinuxBrowserUrl(badUrl, policy)).toEqual({ status: "unverified" });
+    }
+    expect(parseLinuxDeniedDomains(["..bank.example.."]).malformed).toBe(true);
+    expect(parseLinuxDeniedDomains(["bank%20.example"]).malformed).toBe(true);
+  });
+
+  test("region capture rejects newly-overlapping browser mid-capture even when post-capture URL is allowed (S1)", async () => {
+    const dir = await makeTempDir("overseer-region-new-browser-");
+    let listCalls = 0;
+    const browserOutside = linuxWindow({
+      window_id: "kwin:{new-browser}",
+      pid: 700,
+      app_id: "brave-browser.desktop",
+      wm_class: "Brave-browser",
+      title: "Docs",
+      bounds: { x: 1000, y: 1000, width: 400, height: 300 },
+      focused: false,
+    });
+    const browserInside = {
+      ...browserOutside,
+      bounds: { x: 50, y: 50, width: 400, height: 300 },
+    };
+    const stub = await startSkyCuaStub(dir, (request) => {
+      if (request.type === "health") {
+        return {
+          type: "health",
+          ok: true,
+          capabilities: [LINUX_WINDOW_STATE_CAPABILITY, LINUX_BROWSER_URL_CAPABILITY],
+        };
+      }
+      if (request.type === "list_windows") {
+        listCalls += 1;
+        return {
+          type: "list_windows",
+          windows: [listCalls === 1 ? browserOutside : browserInside],
+        };
+      }
+      if (request.type === "get_app_state_for_window") {
+        return {
+          type: "get_app_state_for_window",
+          snapshot: {
+            focused_app: {
+              pid: 700,
+              app_id: "brave-browser.desktop",
+              window_handle: browserOutside.window_id,
+              window_title: "Docs",
+            },
+            browser_url: "https://docs.example.com/",
+          },
+        };
+      }
+      return { type: "unexpected" };
+    });
+
+    const pngCopy = Buffer.from(TINY_PNG);
+    const fullDesktopPng = createTestPng(1920, 1080);
+    const result = await captureLinuxRegionSnapshot({
+      excludePid: 999,
+      rect: { x: 0, y: 0, width: 300, height: 300 },
+      allowMessaging: true,
+      policy: { deniedDomains: ["bank.example"] },
+      runtime: {
+        resolveSocket: () => stub.socketPath,
+        getDisplayLayout: async () => [
+          { bounds: { x: 0, y: 0, width: 1920, height: 1080 }, scaleFactor: 1 },
+        ],
+        execCommand: async (command, args) => {
+          if (command === "grim") throw Object.assign(new Error("missing"), { code: "ENOENT" });
+          const outPath = args[args.length - 1]!;
+          await writeFile(outPath, fullDesktopPng, { mode: 0o600 });
+          return { stdout: "", stderr: "" };
+        },
+        cropPng: async () => pngCopy,
+      },
+    });
+
+    expect(result).toMatchObject({
+      status: "unavailable",
+      reason: "origin_changed_during_capture",
+    });
+    expect(pngCopy.every((byte) => byte === 0)).toBe(true);
+  });
+
+  test("window capture fails closed and zeroes PNG if secondary browser marker drops mid-capture (S2)", async () => {
+    const dir = await makeTempDir("overseer-browser-marker-drop-");
+    const sockDir = path.join(dir, "sky-cua");
+    const appshotDir = path.join(sockDir, "appshots");
+    await mkdir(appshotDir, { recursive: true });
+    await chmod(dir, 0o700);
+    await chmod(sockDir, 0o700);
+    await chmod(appshotDir, 0o700);
+    const shotPath = path.join(appshotDir, "shot.png");
+    await writeFile(shotPath, TINY_PNG, { mode: 0o600 });
+    await chmod(shotPath, 0o600);
+    const sha = createHash("sha256").update(TINY_PNG).digest("hex");
+
+    let listCalls = 0;
+    const beforeWin = linuxWindow({
+      window_id: "kwin:{wrapper-browser}",
+      pid: 710,
+      app_id: "org.example.wrapper",
+      wm_class: "google-chrome",
+      title: "Docs",
+      focused: true,
+    });
+    const afterWin = {
+      ...beforeWin,
+      wm_class: "wrapper",
+    };
+    const stub = await startSkyCuaStub(sockDir, (request) => {
+      if (request.type === "health") {
+        return {
+          type: "health",
+          ok: true,
+          capabilities: [LINUX_WINDOW_STATE_CAPABILITY, LINUX_BROWSER_URL_CAPABILITY],
+        };
+      }
+      if (request.type === "list_windows") {
+        listCalls += 1;
+        return { type: "list_windows", windows: [listCalls === 1 ? beforeWin : afterWin] };
+      }
+      if (request.type === "get_app_state_for_window") {
+        return {
+          type: "get_app_state_for_window",
+          snapshot: {
+            focused_app: {
+              pid: 710,
+              app_id: "org.example.wrapper",
+              window_handle: beforeWin.window_id,
+              window_title: "Docs",
+            },
+            browser_url: "https://docs.example.com/",
+          },
+        };
+      }
+      if (request.type === "appshot_capture") {
+        return {
+          type: "appshot_capture",
+          result: {
+            request_id: request.request_id,
+            image: { path: shotPath, mime_type: "image/png", dimensions: { width: 1, height: 1 } },
+            application: {
+              pid: 710,
+              window_id: beforeWin.window_id,
+              app_id: "org.example.wrapper",
+            },
+            appshot: { image: { sha256: sha } },
+          },
+        };
+      }
+      return { type: "unexpected" };
+    });
+
+    const decodedPng = Buffer.from(TINY_PNG);
+    const result = await captureLinuxWindowSnapshot({
+      excludePid: 999,
+      allowMessaging: true,
+      policy: { deniedDomains: ["bank.example"] },
+      runtime: {
+        env: { XDG_RUNTIME_DIR: dir },
+        resolveSocket: () => stub.socketPath,
+        decodeToPng: async () => decodedPng,
+      },
+    });
+
+    expect(result).toMatchObject({ status: "unavailable", reason: "window_changed" });
+    expect(decodedPng.every((byte) => byte === 0)).toBe(true);
+  });
+
+  test("fails closed when health omits ok:true or focused_app.app_id is non-string (S4)", async () => {
+    const dir = await makeTempDir("overseer-s4-hardening-");
+    const win = linuxWindow({
+      window_id: "kwin:{s4-browser}",
+      pid: 720,
+      app_id: "brave-browser.desktop",
+      wm_class: "Brave-browser",
+      title: "Docs",
+      focused: true,
+    });
+    let healthOk: unknown = undefined;
+    let appIdValue: unknown = "brave-browser.desktop";
+    const stub = await startSkyCuaStub(dir, (request) => {
+      if (request.type === "health") {
+        return {
+          type: "health",
+          ...(healthOk !== undefined ? { ok: healthOk } : {}),
+          capabilities: [LINUX_WINDOW_STATE_CAPABILITY, LINUX_BROWSER_URL_CAPABILITY],
+        };
+      }
+      if (request.type === "list_windows") {
+        return { type: "list_windows", windows: [win] };
+      }
+      if (request.type === "get_app_state_for_window") {
+        return {
+          type: "get_app_state_for_window",
+          snapshot: {
+            focused_app: {
+              pid: 720,
+              app_id: appIdValue,
+              name: "Brave-browser",
+              window_handle: win.window_id,
+              window_title: "Docs",
+            },
+            browser_url: "https://docs.example.com/",
+          },
+        };
+      }
+      return { type: "unexpected" };
+    });
+
+    const missingOk = await listEligibleLinuxWindows({
+      excludePid: 999,
+      policy: { deniedDomains: ["bank.example"] },
+      runtime: { resolveSocket: () => stub.socketPath },
+    });
+    expect(missingOk).toEqual({ status: "ok", windows: [] });
+
+    healthOk = true;
+    appIdValue = 12345;
+    const nonStringAppId = await listEligibleLinuxWindows({
+      excludePid: 999,
+      policy: { deniedDomains: ["bank.example"] },
+      runtime: { resolveSocket: () => stub.socketPath },
+    });
+    expect(nonStringAppId).toEqual({ status: "ok", windows: [] });
+  });
 });
 
 describe("desktop-snapshot Linux dispatch", () => {

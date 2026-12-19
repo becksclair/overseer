@@ -853,13 +853,18 @@ export type LinuxBrowserUrlVerdict =
   | { status: "denied"; host: string }
   | { status: "unverified" };
 
-const CANONICAL_DNS_HOST_RE =
-  /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$/u;
+const CANONICAL_DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u;
+
+function isValidCanonicalDnsHost(host: string): boolean {
+  if (!host || host.length > 253) return false;
+  return host.split(".").every((label) => CANONICAL_DNS_LABEL_RE.test(label));
+}
 
 function canonicalizeDeniedDomain(entry: string): string | undefined {
-  if (/[\p{Cc}\s/?#@\\]/u.test(entry)) return undefined;
+  if (/[\p{Cc}\s/?#@\\%]/u.test(entry)) return undefined;
+  if (/^\.\.|\.\.$/u.test(entry)) return undefined;
   const stripped = entry.replace(/^\.+|\.+$/gu, "");
-  if (!stripped) return undefined;
+  if (!stripped || stripped.includes("..")) return undefined;
   let candidate: string;
   if (stripped.includes(":")) {
     if (stripped.startsWith("[") && stripped.endsWith("]")) {
@@ -894,7 +899,7 @@ function canonicalizeDeniedDomain(entry: string): string | undefined {
   const host = parsed.hostname.toLowerCase().replace(/\.+$/u, "");
   if (!host) return undefined;
   if (host.startsWith("[") && host.endsWith("]")) return host;
-  return CANONICAL_DNS_HOST_RE.test(host) ? host : undefined;
+  return isValidCanonicalDnsHost(host) ? host : undefined;
 }
 
 export function parseLinuxDeniedDomains(
@@ -939,6 +944,10 @@ export function evaluateLinuxBrowserUrl(
   if (parsed.protocol === "http:" || parsed.protocol === "https:") {
     const host = parsed.hostname.toLowerCase().replace(/\.+$/u, "");
     if (!host) return { status: "unverified" };
+    const isBracketedIpv6 = host.startsWith("[") && host.endsWith("]");
+    if (!isBracketedIpv6 && !isValidCanonicalDnsHost(host)) {
+      return { status: "unverified" };
+    }
     if (matchesCanonicalDeniedDomain(host, deniedPolicy.domains)) {
       return { status: "denied", host };
     }
@@ -946,8 +955,15 @@ export function evaluateLinuxBrowserUrl(
   }
 
   if (parsed.protocol === "file:") {
+    const lower = trimmed.toLowerCase();
+    if (!lower.startsWith("file://")) {
+      return { status: "unverified" };
+    }
     const fileHost = parsed.hostname.toLowerCase().replace(/\.+$/u, "");
     if (fileHost === "" || fileHost === "localhost") {
+      if (!lower.startsWith("file:///") && !/^file:\/\/localhost\//i.test(trimmed)) {
+        return { status: "unverified" };
+      }
       return { status: "allowed", originKey: "file://local" };
     }
     if (matchesCanonicalDeniedDomain(fileHost, deniedPolicy.domains)) {
@@ -956,15 +972,18 @@ export function evaluateLinuxBrowserUrl(
     return { status: "unverified" };
   }
 
-  if (
-    parsed.protocol === "about:" ||
-    parsed.protocol === "chrome:" ||
-    parsed.protocol === "edge:"
-  ) {
-    const suffix = parsed.hostname
-      ? `//${parsed.hostname.toLowerCase()}`
-      : parsed.pathname.toLowerCase();
-    return { status: "allowed", originKey: `${parsed.protocol}${suffix}` };
+  if (parsed.protocol === "about:") {
+    const page = parsed.pathname.toLowerCase();
+    if (!page) return { status: "unverified" };
+    return { status: "allowed", originKey: `about:${page}` };
+  }
+
+  if (parsed.protocol === "chrome:" || parsed.protocol === "edge:") {
+    const host = parsed.hostname.toLowerCase();
+    if (!trimmed.toLowerCase().startsWith(`${parsed.protocol}//`) || !host) {
+      return { status: "unverified" };
+    }
+    return { status: "allowed", originKey: `${parsed.protocol}//${host}` };
   }
 
   return { status: "unverified" };
@@ -991,11 +1010,7 @@ function createCapabilityProbe(
         );
         if (!response || typeof response !== "object") return new Set<string>();
         const record = response as { type?: unknown; ok?: unknown; capabilities?: unknown };
-        if (
-          record.type !== "health" ||
-          record.ok === false ||
-          !Array.isArray(record.capabilities)
-        ) {
+        if (record.type !== "health" || record.ok !== true || !Array.isArray(record.capabilities)) {
           return new Set<string>();
         }
         return new Set(record.capabilities.filter((cap): cap is string => typeof cap === "string"));
@@ -1037,6 +1052,7 @@ function focusedAppMatchesWindow(
   const hasAppId =
     focusedApp.app_id !== undefined && focusedApp.app_id !== null && focusedApp.app_id !== "";
   if (!hasAppId) return !options.requireAppId;
+  if (typeof focusedApp.app_id !== "string") return false;
 
   const resolvedAppId = resolveLinuxDesktopAppId(
     typeof focusedApp.app_id === "string" ? focusedApp.app_id : undefined,
@@ -1131,7 +1147,18 @@ async function verifyLinuxBrowserWindowPolicy(options: {
 }): Promise<
   { allowed: true; originKey: string } | { allowed: false; reason: string; message: string }
 > {
-  if (!options.deniedPolicy.active || !isLinuxBrowserWindow(options.win)) {
+  if (!options.deniedPolicy.active) {
+    return { allowed: true, originKey: "" };
+  }
+  if (!isLinuxBrowserWindow(options.win)) {
+    if (options.expectedOriginKey !== undefined) {
+      return {
+        allowed: false,
+        reason: "origin_changed_during_capture",
+        message:
+          "The active browser window identity changed during capture; discarded fail-closed.",
+      };
+    }
     return { allowed: true, originKey: "" };
   }
   if (options.deniedPolicy.malformed) {
@@ -1536,9 +1563,15 @@ export async function captureLinuxWindowSnapshot(options: {
           policy: basePolicy,
         })
       : undefined;
+    const sameCandidates =
+      after !== undefined &&
+      after.candidateBundleIds.length === target.candidateBundleIds.length &&
+      after.candidateBundleIds.every((id, idx) => id === target.candidateBundleIds[idx]);
     if (
       !after ||
       after.title !== target.title ||
+      !sameCandidates ||
+      isLinuxBrowserWindow(after) !== isLinuxBrowserWindow(target) ||
       (hasDeniedTitles && !after.title.trim()) ||
       !afterVerdict?.allowed
     ) {
@@ -1557,7 +1590,7 @@ export async function captureLinuxWindowSnapshot(options: {
         getCapabilities,
         runtime,
         timeoutMs: Math.min(timeoutMs, 3_000),
-        expectedOriginKey: preBrowserOriginKey,
+        expectedOriginKey: preBrowserOriginKey ?? "",
       });
       if (!postBrowserVerdict.allowed) {
         png.fill(0);
@@ -1652,6 +1685,9 @@ export async function captureLinuxRegionSnapshot(options: {
           "Region capture requires sky-cua to verify overlapping windows against privacy rules on Linux.",
       };
     }
+    if (phase === "pre") {
+      preBrowserOrigins.clear();
+    }
     for (const unverified of listed.unverifiedVisible) {
       if (!unverified.bounds || rectsOverlap(rect, unverified.bounds)) {
         return {
@@ -1689,7 +1725,7 @@ export async function captureLinuxRegionSnapshot(options: {
           runtime,
           timeoutMs: 3_000,
           expectedOriginKey:
-            phase === "post" ? preBrowserOrigins.get(win.nativeWindowId) : undefined,
+            phase === "post" ? (preBrowserOrigins.get(win.nativeWindowId) ?? "") : undefined,
         });
         if (!browserVerdict.allowed) return browserVerdict;
         if (phase === "pre") {
@@ -1733,6 +1769,9 @@ export async function captureLinuxRegionSnapshot(options: {
           "Interactive region capture requires sky-cua to verify visible windows against privacy rules on Linux.",
       };
     }
+    if (phase === "pre") {
+      preBrowserOrigins.clear();
+    }
     if (listed.unverifiedVisible.length > 0) {
       return {
         allowed: false as const,
@@ -1765,7 +1804,7 @@ export async function captureLinuxRegionSnapshot(options: {
           runtime,
           timeoutMs: 3_000,
           expectedOriginKey:
-            phase === "post" ? preBrowserOrigins.get(win.nativeWindowId) : undefined,
+            phase === "post" ? (preBrowserOrigins.get(win.nativeWindowId) ?? "") : undefined,
         });
         if (!browserVerdict.allowed) return browserVerdict;
         if (phase === "pre") {
@@ -2454,11 +2493,17 @@ export async function readLinuxSelectedText(
         policy: basePolicy,
       })
     : undefined;
+  const sameCandidates =
+    after !== undefined &&
+    after.candidateBundleIds.length === before.candidateBundleIds.length &&
+    after.candidateBundleIds.every((id, idx) => id === before.candidateBundleIds[idx]);
   if (
     !after ||
     after.pid !== before.pid ||
     after.nativeWindowId !== before.nativeWindowId ||
     after.bundleId !== before.bundleId ||
+    !sameCandidates ||
+    isLinuxBrowserWindow(after) !== isBrowser ||
     after.title !== before.title ||
     !afterVerdict?.allowed
   ) {
@@ -2476,7 +2521,7 @@ export async function readLinuxSelectedText(
       getCapabilities,
       runtime,
       timeoutMs: Math.min(timeoutMs, 2_000),
-      expectedOriginKey: preBrowserOriginKey,
+      expectedOriginKey: preBrowserOriginKey ?? "",
     });
     if (!postBrowserVerdict.allowed) {
       return {
