@@ -855,6 +855,7 @@ type CausalReply = {
 type OpenTurn = {
   /** Assistant overlap held until we know whether this caller turn requests private recall. */
   pendingOutput?: Record<string, any>[];
+  recallEligible?: boolean;
   reply?: CausalReply;
   text: string;
   startMs: number;
@@ -2198,11 +2199,8 @@ export class OpenAiLiveGateway {
             expiresAt: Date.now() + this.timing.swapParkTimeoutMs,
           };
         }
-        if (swapFrom.providerEnded || swapFrom.privateExit === "sealed") {
+        if (swapFrom.providerEnded || swapFrom.privateExit === "sealed" || swapFrom.pendingSwap)
           this.armPendingSwapTimer(swapFrom);
-        } else if (swapFrom.pendingSwap) {
-          this.armPendingSwapReconnect(swapFrom);
-        }
       }
     }
   }
@@ -2798,7 +2796,7 @@ export class OpenAiLiveGateway {
               this.calls.get(call.voiceSessionId) === call
             ) {
               if (this.isPendingSwapActive(call)) {
-                this.armPendingSwapReconnect(call);
+                this.armPendingSwapTimer(call);
               } else {
                 this.scheduleReconnect(call);
               }
@@ -2876,8 +2874,7 @@ export class OpenAiLiveGateway {
           }
           if (!call.closed && !call.providerEnded && this.calls.get(call.voiceSessionId) === call) {
             if (this.isPendingSwapActive(call)) {
-              // Defer sideband reconnect until the swap window expires; never abort/close a live peer.
-              this.armPendingSwapReconnect(call);
+              this.armPendingSwapTimer(call);
             } else {
               this.scheduleReconnect(call);
             }
@@ -3766,8 +3763,23 @@ export class OpenAiLiveGateway {
     }
     // The transcript may still be a prefix. Don't publish a backchannel or
     // diagnose its interrupted text until the caller's full request settles.
-    if (role === "assistant" && call.open.user && !call.analysis && call.exitSwapTakeaway) {
-      (call.open.user.pendingOutput ??= []).push(event);
+    if (role === "assistant" && call.open.user?.recallEligible && !call.analysis) {
+      const user = call.open.user;
+      if (!user.pendingOutput) {
+        if (call.open.assistant) {
+          // Keep the earlier response and its causal token together while its tail is held.
+          clearTimeout(call.open.assistant.timer);
+        } else {
+          this.diagnose(call, "turn.start", {
+            role,
+            startMs: Number(event.start_ms) || 0,
+            replyId: user.reply?.id,
+            provisional: true,
+          });
+        }
+        user.pendingOutput = [];
+      }
+      user.pendingOutput.push(event);
       return;
     }
     this.appendTranscript(call, role, event, speech);
@@ -3778,6 +3790,7 @@ export class OpenAiLiveGateway {
     role: "user" | "assistant",
     event: Record<string, any>,
     speech?: DesktopSpeech,
+    held?: OpenTurn,
   ) {
     let turn = call.open[role];
     call.ordinary?.hear(
@@ -3800,14 +3813,21 @@ export class OpenAiLiveGateway {
         turn.visualAnswer = call.expectVisualAssistantTurn;
         call.expectVisualAssistantTurn = undefined;
       }
-      if (role === "user") turn.answering = call.open.assistant;
+      if (role === "user") {
+        turn.answering = call.open.assistant;
+        if (!call.analysis && call.exitSwapTakeaway) turn.recallEligible = true;
+      }
       if (
         !call.analysis &&
         call.sessionChannel !== "phone_call" &&
         (this.observer || this.opts.onCausalTurn)
       ) {
         turn.reply =
-          role === "user" ? { id: ++nextCausalReplyId } : (call.open.user?.reply ?? call.reply);
+          role === "user"
+            ? { id: ++nextCausalReplyId }
+            : held
+              ? held.reply
+              : (call.open.user?.reply ?? call.reply);
       }
       if (call.analysis) turn.analysis = true;
       call.open[role] = turn;
@@ -3815,16 +3835,17 @@ export class OpenAiLiveGateway {
       const phoneLocked =
         call.sessionChannel === "phone_call" &&
         this.opts.isPhoneAuthLocked?.(call.voiceSessionId) === true;
-      this.diagnose(call, "turn.start", {
-        role,
-        startMs: turn.startMs,
-        ...(turn.reply && { replyId: turn.reply.id }),
-        ...(call.analysis && { analysis: true }),
-        ...(other &&
-          !other.analysis &&
-          !call.analysis &&
-          (phoneLocked ? { interruptsLength: other.text.length } : { interrupts: other.text })),
-      });
+      if (!held)
+        this.diagnose(call, "turn.start", {
+          role,
+          startMs: turn.startMs,
+          ...(turn.reply && { replyId: turn.reply.id }),
+          ...(call.analysis && { analysis: true }),
+          ...(other &&
+            !other.analysis &&
+            !call.analysis &&
+            (phoneLocked ? { interruptsLength: other.text.length } : { interrupts: other.text })),
+        });
     }
     if (call.analysis) turn.analysis = true;
     if (turn.reply && (event.interrupted || event.superseded || event.truncated))
@@ -3964,10 +3985,7 @@ export class OpenAiLiveGateway {
     const turn = call.open[role];
     if (!turn) return;
     const recall =
-      role === "user" &&
-      !call.analysis &&
-      call.exitSwapTakeaway &&
-      requestsAnalysisRecall(turn.text);
+      role === "user" && !call.analysis && turn.recallEligible && requestsAnalysisRecall(turn.text);
     // A backchannel or a native delegation does not end a still-open utterance.
     // Let speech_stopped rearm the quiet period if the prefix is still a match.
     if (route && recall && call.userSpeechStopped === false) {
@@ -3981,8 +3999,11 @@ export class OpenAiLiveGateway {
     const text = turn.text.trim();
     if (!text) return;
     if (recall) {
+      this.diagnose(call, "turn.discard", { replyId: turn.reply?.id });
+      if (turn.pendingOutput && call.open.assistant)
+        this.finishTurn(call, "assistant", "interrupted");
       call.ordinary?.discard();
-      if (!route || call.privateExit) return;
+      if (!route || call.privateExit || !call.exitSwapTakeaway) return;
       if (call.desktopSpeech) this.endDesktopSpeech(call, "cancel");
       for (const id of [turn.delegationId, ...(turn.folded ?? [])])
         if (id) this.tell(call, id, openAiPrompts(call.locale).folded, "conclude", true);
@@ -4217,7 +4238,8 @@ export class OpenAiLiveGateway {
         ...(isAnalysisTurn ? { analysis: true } : {}),
       });
     if (turn.pendingOutput && !isAnalysisTurn && !call.privateExit && !turn.analysisForgotten) {
-      for (const event of turn.pendingOutput) this.appendTranscript(call, "assistant", event);
+      for (const event of turn.pendingOutput)
+        this.appendTranscript(call, "assistant", event, undefined, turn);
       turn.pendingOutput = undefined;
     }
     if (call.ordinary && route) {
@@ -7248,7 +7270,6 @@ export class OpenAiLiveGateway {
       // Flush pre-Analysis open turns BEFORE entering Analysis Mode so a normal assistant reply
       // started prior to entry commits cleanly to dialogue and enters the pre-Analysis snapshot.
       if (!already) {
-        if (call.open.assistant) this.finishTurn(call, "assistant", "swapped");
         if (options.source === "ui" && call.open.user) {
           const openUser = call.open.user;
           const pendingIds = [openUser.delegationId, ...(openUser.folded ?? [])].filter(
@@ -7266,6 +7287,7 @@ export class OpenAiLiveGateway {
             this.tell(call, id, openAiPrompts(call.locale).folded, "conclude", true);
           }
         }
+        if (call.open.assistant) this.finishTurn(call, "assistant", "swapped");
       }
       this.clearOrphan(call, true);
       call.reply?.sink?.({ type: "status", status: "swapped" });
@@ -7324,8 +7346,7 @@ export class OpenAiLiveGateway {
           generation: swapGeneration!,
           expiresAt: Date.now() + this.timing.swapParkTimeoutMs,
         };
-        if (call.providerEnded || call.privateExit) this.armPendingSwapTimer(call);
-        else this.armPendingSwapReconnect(call);
+        this.armPendingSwapTimer(call);
       }
       if (shouldSwap && this.creatingSwaps.has(call.voiceSessionId)) {
         this.creating
@@ -8280,57 +8301,40 @@ export class OpenAiLiveGateway {
   private isPendingSwapActive(call: ActiveCall): boolean {
     if (this.creatingSwaps.has(call.voiceSessionId)) return true;
     if (!call.pendingSwap) return false;
-    if (Date.now() <= call.pendingSwap.expiresAt) return true;
+    if (Date.now() < call.pendingSwap.expiresAt) return true;
+    this.expirePendingSwap(call);
+    return false;
+  }
+
+  private expirePendingSwap(call: ActiveCall): void {
+    if (
+      call.closed ||
+      this.calls.get(call.voiceSessionId) !== call ||
+      this.creatingSwaps.has(call.voiceSessionId)
+    )
+      return;
     const expired = call.pendingSwap;
     call.pendingSwap = undefined;
     if (call.pendingSwapTimer) {
       clearTimeout(call.pendingSwapTimer);
       call.pendingSwapTimer = undefined;
     }
-    this.emitAnalysisSwapCancelled(call, expired, "timeout");
-    return false;
-  }
-
-  private armPendingSwapReconnect(call: ActiveCall): void {
-    // A disconnect cannot turn a retired, contaminated peer back into a working session.
-    if (call.privateExit === "sealed") return this.armPendingSwapTimer(call);
-    if (call.pendingSwapTimer) clearTimeout(call.pendingSwapTimer);
-    const remainingMs = Math.max(
-      10,
-      (call.pendingSwap?.expiresAt ?? Date.now() + this.timing.swapParkTimeoutMs) - Date.now(),
-    );
-    call.pendingSwapTimer = setTimeout(() => {
-      call.pendingSwapTimer = undefined;
-      if (
-        call.closed ||
-        call.providerEnded ||
-        this.calls.get(call.voiceSessionId) !== call ||
-        this.creatingSwaps.has(call.voiceSessionId)
-      )
-        return;
-      const expired = call.pendingSwap;
-      call.pendingSwap = undefined;
-      if (!call.connected) this.scheduleReconnect(call);
-      if (expired) this.emitAnalysisSwapCancelled(call, expired, "timeout");
-    }, remainingMs);
-    call.pendingSwapTimer.unref?.();
+    // A rollback would resume video metering on a peer we can never restore.
+    if (call.providerEnded || call.privateExit) {
+      this.closeCall(call.voiceSessionId);
+      return;
+    }
+    if (!call.connected) this.scheduleReconnect(call);
+    if (expired) this.emitAnalysisSwapCancelled(call, expired, "timeout");
   }
 
   private armPendingSwapTimer(call: ActiveCall): void {
     if (call.pendingSwapTimer) clearTimeout(call.pendingSwapTimer);
-    call.pendingSwapTimer = setTimeout(() => {
-      call.pendingSwapTimer = undefined;
-      if (
-        !call.closed &&
-        this.calls.get(call.voiceSessionId) === call &&
-        !this.creatingSwaps.has(call.voiceSessionId)
-      ) {
-        const expired = call.pendingSwap;
-        call.pendingSwap = undefined;
-        if (expired) this.emitAnalysisSwapCancelled(call, expired, "timeout");
-        this.closeCall(call.voiceSessionId);
-      }
-    }, this.timing.swapParkTimeoutMs);
+    // Parking an outgoing peer does not grant a second swap window.
+    const remainingMs = call.pendingSwap
+      ? Math.max(0, call.pendingSwap.expiresAt - Date.now())
+      : this.timing.swapParkTimeoutMs;
+    call.pendingSwapTimer = setTimeout(() => this.expirePendingSwap(call), remainingMs);
     call.pendingSwapTimer.unref?.();
   }
 

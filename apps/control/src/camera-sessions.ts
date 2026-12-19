@@ -1653,6 +1653,11 @@ export class CameraSessions {
    */
   pauseProviderLeg(sessionId: string): void {
     const ctx = this.#ensureContext(sessionId);
+    // A retired leg is not a restorable swap. Its watchdog must not resume it.
+    this.#clearSwapTimer(ctx);
+    ctx.swapInProgress = false;
+    ctx.pendingSwapGeneration = undefined;
+    ctx.preSwapSnapshot = undefined;
     const now = this.#now();
     const leg = this.#getActiveLeg(sessionId);
     if (leg) {

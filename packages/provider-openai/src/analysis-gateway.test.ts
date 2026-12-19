@@ -2286,6 +2286,10 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
   const ordinaryRequests = ["work", "cancel", "notes-en", "notes-es", "prefix", "pinned-prefix"];
   const providerTransitions = [
     "backchannel",
+    "backchannel-closed",
+    "backchannel-enter",
+    "overlap-tail",
+    "overlap-start",
     "enter",
     "interrupt",
     "silent",
@@ -2384,7 +2388,33 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
             expect(offers.join("")).not.toContain("private-source");
             return;
           }
-          if (action === "backchannel") {
+          if (action.startsWith("overlap-")) {
+            const output = (delta: string) =>
+              sockets
+                .at(-1)!
+                .emit({ type: "session.output_transcript.delta", delta, start_ms: 30, end_ms: 40 });
+            if (action === "overlap-tail") output("First");
+            sockets.at(-1)!.emit({ type: "session.input_audio.speech_started" });
+            say("What labeled finding did we keep");
+            output(" answer");
+            await Bun.sleep(32);
+            if (action === "overlap-start")
+              expect(diagnostics).toContainEqual(
+                expect.objectContaining({
+                  type: "turn.start",
+                  role: "assistant",
+                  provisional: true,
+                }),
+              );
+            say(" on the project board?");
+            sockets.at(-1)!.emit({ type: "session.input_audio.speech_stopped" });
+            await Bun.sleep(45);
+            expect(turns.filter((t) => t.role === "assistant").map((t) => t.text)).toEqual([
+              action === "overlap-tail" ? "First answer" : "answer",
+            ]);
+            return;
+          }
+          if (action.startsWith("backchannel")) {
             const socket = sockets.at(-1)!;
             socket.emit({ type: "session.input_audio.speech_started" });
             const request = "What labeled findings did we keep?";
@@ -2396,9 +2426,11 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
               end_ms: 25,
             });
             await Bun.sleep(35);
-            socket.emit({ type: "session.input_audio.speech_stopped" });
+            if (action === "backchannel-closed") socket.emit({ type: "session.closed" });
+            else if (action === "backchannel-enter") gateway.setAnalysisMode(sid, true);
+            else socket.emit({ type: "session.input_audio.speech_stopped" });
             await Bun.sleep(40);
-            expect(changes.at(-1)?.swapGeneration).toBe(3);
+            expect(changes.at(-1)?.swapGeneration).toBe(action === "backchannel-closed" ? 2 : 3);
             expect(
               JSON.stringify({ diagnostics, turns, recent: gateway.recentDialogue(sid, 12) }),
             ).not.toContain("labeled findings");
@@ -2556,7 +2588,6 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
     const create = (analysisSwap?: "enter" | "exit", swapGeneration?: number) =>
       gateway.createCall({
         voiceSessionId: sid,
-        // Request recording on the private enter/recall peers only.
         recordCalls: analysisSwap === "enter" || swapGeneration === 6,
         sdp: "v=0\r\n",
         supportsAnalysisSwap: true,

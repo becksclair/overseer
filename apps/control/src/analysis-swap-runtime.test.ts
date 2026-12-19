@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import type {
   OperatorAction,
   OperatorCatalog,
@@ -962,6 +962,8 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
     "closed",
     "recovery",
     "parked",
+    "lazy-park",
+    "sealed-timeout",
     "recorded",
     "discard",
     "discard-one",
@@ -978,6 +980,13 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
 
     const diagnostics: unknown[] = [];
     let failNext = false;
+    let videoClock = 1_000;
+    const camera = new CameraSessions({
+      note: () => false,
+      providerSessionId: (id) => runtimeRef?.activeOpenAiProviderSessionId(id),
+      now: () => videoClock,
+      analysisSwapTimeoutMs: 100,
+    });
     const gateway = new OpenAiLiveGateway({
       apiKey: "test-key",
       onFunctionCall: (call) => {
@@ -996,13 +1005,14 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
         assistantTurnGapMs: 15,
         callEndPlayoutBufferMs: 1,
         missedDelegationMs: 5,
-        swapParkTimeoutMs: mode === "parked" ? 45 : 15000,
+        swapParkTimeoutMs: mode === "parked" || mode === "sealed-timeout" ? 45 : 15000,
         reconnectMinMs: 10,
         reconnectMaxMs: 20,
       },
       onAnalysisModeChanged: (change) => runtimeRef?.recordVoiceAnalysisMode(change),
       onAnalysisQuestion: async (q) => await runtimeRef?.handleAnalysisQuestion(q),
       getAnalysisExitTakeaway: (sessionId) => runtimeRef?.getAnalysisExitTakeaway(sessionId),
+      onAnalysisSwapCancelled: (cancel) => runtimeRef?.handleAnalysisSwapCancelled(cancel),
       onAnalysisReadoutReady: (ready) => runtimeRef?.notifyAnalysisReadoutReady(ready),
       onTurn: (turn) => runtimeRef?.recordVoiceTurn(turn),
       fetch: async (_url, init) => {
@@ -1063,6 +1073,7 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
       openAiRealtime: gateway,
       authenticate: (request) =>
         request.headers.get("authorization") === "Bearer local-token" ? { kind: "admin" } : false,
+      camera: mode === "lazy-park" || mode === "sealed-timeout" ? camera : undefined,
       hindsight: {
         bind: () => ({
           tools: [],
@@ -1248,6 +1259,74 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
       expect(runtime.analysisScratchpad!.listPins(sessionId)).toEqual([]);
       expect(runtime.getAnalysisExitTakeaway(sessionId)).toBeUndefined();
       assertClean();
+      return;
+    }
+    if (mode === "lazy-park" || mode === "sealed-timeout") {
+      const provider = runtime.activeOpenAiProviderSessionId(sessionId)!;
+      const stats = async (swapGeneration: number, framesSent: number) => {
+        ws.send(
+          JSON.stringify({
+            type: "client.live_video.stats",
+            sessionId,
+            connectionEpoch,
+            swapGeneration,
+            activeSource: "screen",
+            stats: {
+              bytesSent: framesSent * 1000,
+              framesSent,
+              framesEncoded: framesSent,
+              fps: 10,
+              codec: "video/H264",
+              currentDirection: "sendonly",
+            },
+          }),
+        );
+        await Bun.sleep(15);
+      };
+      await stats(1, 10);
+      expect(camera.isVideoTransmitting(sessionId)).toBeTrue();
+      expect((await toggle(false, true)).ok).toBeTrue();
+      if (mode === "lazy-park") {
+        expect((await toggle(true)).ok).toBeTrue();
+        runtime.analysisScratchpad!.pin(sessionId, {
+          label: "parked",
+          summary: "private-query-41",
+        });
+        const now = Date.now();
+        const clock = spyOn(Date, "now").mockReturnValue(now + 7_500);
+        try {
+          analysisSocket.emit({ type: "session.closed" });
+          clock.mockReturnValue(now + 15_001);
+          ws.send(
+            JSON.stringify({
+              type: "client.analysis_swap.cancelled",
+              sessionId,
+              connectionEpoch,
+              swapGeneration: 3,
+            }),
+          );
+          await Bun.sleep(20);
+          expect(runtime.analysisCompanion.isActive(sessionId)).toBeFalse();
+          expect(runtime.analysisScratchpad!.listPins(sessionId)).toEqual([]);
+        } finally {
+          clock.mockRestore();
+        }
+      } else {
+        // Wait past both the gateway deadline and the camera rollback watchdog.
+        await Bun.sleep(130);
+      }
+      expect(camera.getVideoSenderState(sessionId)?.paused).toBeTrue();
+      const billed = camera.videoActiveSeconds(sessionId, provider);
+      await stats(1, 20);
+      videoClock += 2_000;
+      await stats(1, 30);
+      expect(camera.isVideoTransmitting(sessionId)).toBeFalse();
+      expect(camera.videoActiveSeconds(sessionId, provider)).toBe(billed);
+      expect(runtime.activeOpenAiProviderSessionId(sessionId)).toBeUndefined();
+      expect((await offer()).ok).toBeTrue();
+      await stats(0, 10);
+      expect(camera.isVideoTransmitting(sessionId)).toBeTrue();
+      expect(runtime.activeOpenAiProviderSessionId(sessionId)).not.toBe(provider);
       return;
     }
     if (mode === "closed" || mode === "parked") {

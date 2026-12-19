@@ -1628,7 +1628,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     toolContext?: OpenAiCallRequest["toolContext"];
     ownerEventId: string | null;
     owner: "desktop" | "android";
-    state: "ready" | "closed";
+    state: "ready" | "provider-ended" | "closed";
     startedAtIso?: string;
     briefedFingerprints?: Set<string>;
     ownerBriefingBlock?: string;
@@ -1662,8 +1662,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     void analysisCoordinator?.exit(sessionId).catch((error: unknown) => options.onError?.(error));
   };
   options.openAiRealtime?.setCallClosedObserver?.((sessionId, providerSessionId) => {
-    if (openAiConnections.get(sessionId)?.providerSessionId === providerSessionId)
-      clearAnalysis(sessionId);
+    const connection = openAiConnections.get(sessionId);
+    if (connection?.providerSessionId !== providerSessionId) return;
+    clearAnalysis(sessionId);
+    // Keep the logical owner for recovery or final hangup, not a live media leg.
+    if (connection.state === "ready" && connection.sessionChannel !== "phone_call") {
+      connection.state = "provider-ended";
+      options.camera?.pauseProviderLeg?.(sessionId);
+    }
   });
   const callConnectLatency = options.instantConnect?.latency ?? new CallConnectLatencyStore();
   type WarmTicketMetadata = {
@@ -3333,7 +3339,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     recovering: boolean,
     transcriptEpoch = connection.connectionEpoch,
   ) => {
-    // A replacement media provider does not inherit the ephemeral Analysis Brain.
     clearAnalysis(sessionId);
     // A call that is only replacing its media keeps its camera, but pauses video metering until
     // the replacement provider leg is ready so disconnected seconds are never billed to the old leg.
@@ -5552,6 +5557,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         options.onLiveVideoStats?.(report);
         if (!options.camera) return;
         const connection = openAiConnections.get(report.sessionId);
+        if (connection && connection.state !== "ready") return;
         const providerSessionId =
           connection?.state === "ready" ? connection.providerSessionId : undefined;
         if (
@@ -5601,7 +5607,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       onAnalysisSwapCancelled: ({ sessionId, swapGeneration }) => {
         const cancelledGateway =
           options.openAiRealtime?.cancelPendingAnalysisSwap?.(sessionId, swapGeneration) ?? false;
-        if (cancelledGateway || !options.openAiRealtime?.hasPendingAnalysisSwap?.(sessionId)) {
+        // A lazy expiry can synchronously retire the provider during the query.
+        if (
+          (cancelledGateway || !options.openAiRealtime?.hasPendingAnalysisSwap?.(sessionId)) &&
+          openAiConnections.get(sessionId)?.state === "ready"
+        ) {
           options.camera?.cancelAnalysisSwap?.(sessionId, swapGeneration);
         }
       },
@@ -7208,8 +7218,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 analysisSwap &&
                 existingConnection &&
                 openAiConnections.get(sessionId) === existingConnection &&
-                existingConnection.state === "ready" &&
-                !options.openAiRealtime?.hasPendingAnalysisSwap?.(sessionId)
+                !options.openAiRealtime?.hasPendingAnalysisSwap?.(sessionId) &&
+                existingConnection.state === "ready"
               ) {
                 options.camera?.cancelAnalysisSwap?.(sessionId);
               }
@@ -10054,7 +10064,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     /** Rolls back paused/swapping video state when a parked Analysis Mode swap expires or cancels. */
     handleAnalysisSwapCancelled(cancel: LiveAnalysisSwapCancelled) {
       const connection = openAiConnections.get(cancel.voiceSessionId);
-      if (connection && connection.providerSessionId !== cancel.providerSessionId) return;
+      if (
+        connection?.state !== "ready" ||
+        connection.providerSessionId !== cancel.providerSessionId
+      )
+        return;
       options.camera?.cancelAnalysisSwap?.(cancel.voiceSessionId, cancel.generation);
     },
     /** Lifecycle sync when Analysis Mode enters or exits via voice phrase or UI toggle. */

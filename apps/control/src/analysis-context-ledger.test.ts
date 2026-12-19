@@ -173,6 +173,26 @@ test("project only metadata, detach copies, scrub protected values retroactively
   }
 });
 
+test("held response context is sampled at onset and published only for a matching ordinary turn", () => {
+  let now = 100;
+  ledger = new AnalysisContextLedger(
+    () => live,
+    () => now,
+  );
+  start("user");
+  note("turn.start", { session: "s", role: "assistant", replyId: 11, provisional: true });
+  expect(ledger.inspect("s").available).toBeFalse();
+  note("turn.discard", { session: "s", replyId: 11 });
+  ledger.bindTurnId("s", 11, "turn:s:1");
+  expect(ledger.inspect("s").available).toBeFalse();
+  start("user");
+  now = 200;
+  note("turn.start", { session: "s", role: "assistant", replyId: 12, provisional: true });
+  now = 500;
+  ledger.bindTurnId("s", 12, "turn:s:2");
+  expect(ledger.inspect("s", { turnId: "turn:s:2" }).atTurn?.capturedAtMs).toBe(200);
+});
+
 test("bindTurnId aligns context captures to canonical AnalysisTurnLedger turnIds across fast replies, silent turns, and delegated readouts", () => {
   let now = 5_000;
   const turnLedger = new AnalysisTurnLedger({ now: () => now });
