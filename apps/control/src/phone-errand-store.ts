@@ -585,6 +585,23 @@ export type CreateDecisionCardInput = {
  * Phone Inbox summaries, and single-use owner decision cards.
  */
 export class PhoneErrandStore {
+  readonly #inboxListeners = new Set<() => void>();
+  #inboxDirty = false;
+
+  onInboxChange(listener: () => void) {
+    this.#inboxListeners.add(listener);
+    return () => this.#inboxListeners.delete(listener);
+  }
+
+  // Coalesce synchronous changes and read only after the outer SQLite transaction.
+  #inboxChanged() {
+    if (this.#inboxDirty || !this.#inboxListeners.size) return;
+    this.#inboxDirty = true;
+    queueMicrotask(() => {
+      this.#inboxDirty = false;
+      for (const listener of this.#inboxListeners) listener();
+    });
+  }
   readonly #database: Database;
 
   constructor(database: Database, options?: { ensureSchema?: boolean }) {
@@ -1375,6 +1392,7 @@ export class PhoneErrandStore {
           card.expiresAt,
         );
 
+      this.#inboxChanged();
       return card;
     });
   }
@@ -1558,6 +1576,7 @@ export class PhoneErrandStore {
           card.revision,
         );
 
+      this.#inboxChanged();
       const updated = this.getDecisionCard(card.cardId)!;
       return {
         ok: true,
@@ -1658,6 +1677,7 @@ export class PhoneErrandStore {
           );
       }
 
+      this.#inboxChanged();
       return effectiveItem;
     });
   }
@@ -1665,6 +1685,7 @@ export class PhoneErrandStore {
   /** Only remove the review copy, never cancel an errand or consume a pending decision. */
   removeInboxItem(itemId: string): void {
     this.#database.query("DELETE FROM phone_inbox_items WHERE item_id = ?").run(itemId);
+    this.#inboxChanged();
   }
 
   /** Marks an inbox item reviewed and tightens its expiry to the brief post-review purge window. */
@@ -1699,6 +1720,7 @@ export class PhoneErrandStore {
         `,
         )
         .run(nextState, canonicalNow, canonicalNow, nextExpiryIso, itemId);
+      this.#inboxChanged();
 
       const updated = this.#database
         .query<PhoneInboxItemRow, [string]>("SELECT * FROM phone_inbox_items WHERE item_id = ?")

@@ -3526,6 +3526,25 @@ describe("control service", () => {
         (await send("reply", { reply: { ...reply, singleUseNonce: card.singleUseNonce } })).result
           .status,
       ).toBe("accepted");
+      // External writers (e.g. throttle security alerts) notify an already-open
+      // owner chat even when the user hasn't requested another snapshot.
+      const createdAt = new Date().toISOString();
+      ledger.phoneErrands.upsertInboxItem({
+        itemId: "alert",
+        kind: "auth_alert",
+        priority: "high",
+        state: "unread",
+        title: "Private",
+        summary: "Warning",
+        lockScreenSummary: "Open Overseer",
+        actions: [],
+        deepLink: "overseer://phone-inbox/alert",
+        createdAt,
+        updatedAt: createdAt,
+        expiresAt: new Date(Date.now() + 60000).toISOString(),
+        dedupeKey: "test-alert",
+      });
+      expect(await inbox.next("phone_inbox.changed")).toEqual({ type: "phone_inbox.changed" });
       expect((await send("get")).snapshot.pendingDecisions).toHaveLength(0);
       expect(JSON.stringify(ledger.replay(sessionId, 0))).not.toContain(card.singleUseNonce);
       const changeRole = async (

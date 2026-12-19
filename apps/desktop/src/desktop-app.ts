@@ -3231,6 +3231,10 @@ function receiveReminderPause(message: ReminderPauseControlMessage) {
 window.overseer.control.onMessage((raw) => {
   try {
     const message = JSON.parse(raw) as Record<string, unknown>;
+    if (message.type === "phone_inbox.changed") {
+      void phoneInbox.refresh();
+      return;
+    }
     if (btwClient.handleMessage(message)) return;
     if (message.type === "session") {
       identity = owningClientSessionSchema.parse(message);

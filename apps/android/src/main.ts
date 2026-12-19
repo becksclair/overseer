@@ -600,7 +600,8 @@ async function consumePendingPhoneInboxAction(): Promise<void> {
   phoneInboxActionBusy = true;
   try {
     const { target } = await Native.consumePhoneInboxAction();
-    if (target) await phoneInboxHost.openNotificationTarget(target);
+    if (target && (await phoneInboxHost.openNotificationTarget(target)))
+      chatDrawerController.open();
   } catch {
     // Notification targets are best-effort and never surface private errors.
   } finally {
@@ -2178,6 +2179,10 @@ async function onControlMessage(raw: string) {
     return;
   }
   if (phoneCallLiveClient.handleMessage(message)) return;
+  if (message.type === "phone_inbox.changed") {
+    if (!suspended && phoneInboxHost?.isMounted()) void phoneInboxHost.sync();
+    return;
+  }
   if (phoneInboxClient.handleMessage(message)) return;
   if (btwClient.handleMessage(message)) return;
   if (message.type === "analysis-mode.select.result") {

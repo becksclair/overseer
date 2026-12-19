@@ -444,7 +444,12 @@ describe("Android private phone inbox wiring", () => {
       main.indexOf("let phoneInboxHost"),
       main.indexOf("function renderConnectionBadge"),
     );
-    expect(setup).not.toContain(".open(");
+    expect(
+      setup.slice(0, setup.indexOf("async function consumePendingPhoneInboxAction")),
+    ).not.toContain(".open(");
+    expect(setup).toMatch(
+      /if \(target && \(await phoneInboxHost\.openNotificationTarget\(target\)\)\)\s+chatDrawerController\.open\(\)/u,
+    );
   });
 
   it("keeps private inbox data out of logs and durable storage", () => {

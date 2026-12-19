@@ -5437,33 +5437,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               }
               return;
             }
-            const isCurrent = () => {
-              if (
-                closed ||
-                !clients.has(socket) ||
-                !data.sessionId ||
-                !data.epoch ||
-                data.principal.kind !== "device" ||
-                data.sessionChannel === "phone_call" ||
-                !isEligibleOwnerChatSession(data.sessionId)
-              )
-                return false;
-              const { deviceId } = data.principal;
-              if (
-                phoneLineControl.deviceRole(deviceId) !== "outbound_companion" ||
-                !ledger
-                  .androidDevices()
-                  .some((device) => device.deviceId === deviceId && device.status === "active")
-              )
-                return false;
-              try {
-                ledger.assertSessionAuthorized(data.sessionId, deviceId);
-              } catch {
-                return false;
-              }
-              const current = ledger.currentSessionConnection(data.sessionId);
-              return current?.connectionEpoch === data.epoch && current.owner === "android";
-            };
+            const isCurrent = () => clients.has(socket) && isPhoneInboxCompanion(data);
             try {
               if (!isCurrent() || data.principal.kind !== "device") return deny();
               const store = ledger.phoneErrands;
@@ -5946,6 +5920,51 @@ export function createControlService(options: ControlServiceOptions = {}) {
   const isEligibleOwnerChatSession = (sessionId: string): boolean =>
     options.isPhoneCallSession?.(sessionId) !== true &&
     options.sessionTrustTier?.(sessionId) !== "external_phone";
+
+  function isPhoneInboxCompanion(data: SocketData): boolean {
+    if (
+      closed ||
+      !data.sessionId ||
+      !data.epoch ||
+      data.principal.kind !== "device" ||
+      data.sessionChannel === "phone_call" ||
+      !isEligibleOwnerChatSession(data.sessionId)
+    )
+      return false;
+    const { deviceId } = data.principal;
+    if (
+      phoneLineControl.deviceRole(deviceId) !== "outbound_companion" ||
+      !ledger
+        .androidDevices()
+        .some((device) => device.deviceId === deviceId && device.status === "active")
+    )
+      return false;
+    try {
+      ledger.assertSessionAuthorized(data.sessionId, deviceId);
+    } catch {
+      return false;
+    }
+    const current = ledger.currentSessionConnection(data.sessionId);
+    return current?.connectionEpoch === data.epoch && current.owner === "android";
+  }
+
+  // Signal only; reauthorize each private read. Never replay an inbox event.
+  const stopInboxChanges = ledger.phoneErrands.onInboxChange(() => {
+    for (const [socket, data] of clients) {
+      try {
+        const desktop =
+          data.principal.kind === "admin" &&
+          data.owner === "desktop" &&
+          data.sessionId &&
+          isEligibleOwnerChatSession(data.sessionId) &&
+          ownsCompanion(data);
+        if (desktop || isPhoneInboxCompanion(data))
+          socket.send(JSON.stringify({ type: "phone_inbox.changed" }));
+      } catch {
+        /* The next connection reads the current snapshot. */
+      }
+    }
+  });
 
   const countLiveOwnerChatClients = (sessionId: string, connectionEpoch: number): number => {
     let count = 0;
@@ -7469,6 +7488,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       liveVideoTelemetry.clear();
       if (ownsPhoneLineControl) phoneLineControl.close();
       stopSessionPlanBroadcast();
+      stopInboxChanges();
       options.desktopAccess?.close();
       options.camera?.closeAll();
       codingApprovals.close();
