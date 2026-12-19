@@ -227,4 +227,91 @@ describe("createCameraIdentityRuntime", () => {
 
     runtime.stop();
   });
+
+  test("enforces minHintIntervalMs across alternating keys and prevents superseded runs from clobbering inFlight", async () => {
+    let clockMs = 1_000;
+    let faceCount = 2;
+    let blockSends = true;
+    const sent: Array<{ cameraId: string; hint: CameraIdentityHintPayload }> = [];
+    const deferredSends: Array<() => void> = [];
+
+    const runtime = createCameraIdentityRuntime({
+      loadModels: async () => ({ landmarkerBytes: new Uint8Array([1, 2, 3]) }),
+      loadOwnerProfile: async () => null,
+      sendIdentityHint: async (input) => {
+        sent.push(input);
+        if (blockSends) {
+          await new Promise<void>((resolve) => {
+            deferredSends.push(resolve);
+          });
+        }
+        return { accepted: true };
+      },
+      createDetector: async () =>
+        createFaceDetector({
+          backend: {
+            detectForVideo: () => ({
+              faceLandmarks: Array.from({ length: faceCount }, (_, i) =>
+                makeFaceLandmarks(0.2 + i * 0.25),
+              ),
+            }),
+          },
+          maxFaces: 4,
+        }),
+      captureFrame: () => ({
+        source: {},
+        width: 160,
+        height: 120,
+        readRgba: () => new Uint8ClampedArray(160 * 120 * 4),
+      }),
+      now: () => clockMs,
+      minHintIntervalMs: 2_000,
+      hintCooldownMs: 5_000,
+      setInterval: () => 1 as unknown as ReturnType<typeof setInterval>,
+      clearInterval: () => {},
+    });
+
+    // 1) Superseded run finishing after stop() + start() must NOT clear the new run's inFlight flag.
+    runtime.start({ cameraId: "cam-run-1", video: {} as HTMLVideoElement });
+    await flushMicrotasks();
+    const run1Step = runtime.step(100);
+    await flushMicrotasks();
+    expect(deferredSends).toHaveLength(1);
+
+    runtime.stop();
+    runtime.start({ cameraId: "cam-run-2", video: {} as HTMLVideoElement });
+    await flushMicrotasks();
+    const run2Step = runtime.step(200);
+    await flushMicrotasks();
+    expect(deferredSends).toHaveLength(2);
+
+    // Resolve superseded run 1 while run 2 is still in-flight!
+    deferredSends[0]!();
+    await run1Step;
+
+    // A concurrent step on run 2 must STILL be blocked by run 2's inFlight guard.
+    clockMs += 3_000;
+    faceCount = 3;
+    expect(await runtime.step(3_200)).toBeNull();
+    expect(sent).toHaveLength(2);
+
+    // Once run 2 finishes, a later step runs normally, and alternating keys inside 2 s are suppressed.
+    blockSends = false;
+    deferredSends[1]!();
+    await run2Step;
+
+    expect(await runtime.step(3_300)).toEqual({ faceCount: 3, atMs: 3_300 });
+    expect(sent).toHaveLength(3);
+
+    clockMs += 500;
+    faceCount = 2;
+    expect(await runtime.step(3_800)).toBeNull();
+    expect(sent).toHaveLength(3);
+
+    clockMs += 1_500;
+    expect(await runtime.step(5_300)).toEqual({ faceCount: 2, atMs: 5_300 });
+    expect(sent).toHaveLength(4);
+
+    runtime.stop();
+  });
 });

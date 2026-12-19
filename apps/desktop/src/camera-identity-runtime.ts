@@ -25,6 +25,7 @@ import {
 
 const DEFAULT_POLL_INTERVAL_MS = 500;
 const DEFAULT_HINT_COOLDOWN_MS = 5_000;
+const DEFAULT_MIN_HINT_INTERVAL_MS = 2_000;
 const RGBA_CAPTURE_WIDTH = 640;
 
 export interface IdentityModelAssets {
@@ -68,6 +69,7 @@ export interface CameraIdentityRuntimePorts {
   captureFrame?(video: HTMLVideoElement): IdentityFrameCapture | null;
   pollIntervalMs?: number;
   hintCooldownMs?: number;
+  minHintIntervalMs?: number;
   now?: () => number;
   setInterval?: (fn: () => void, ms: number) => ReturnType<typeof setInterval>;
   clearInterval?: (timer: ReturnType<typeof setInterval>) => void;
@@ -117,6 +119,7 @@ export function createCameraIdentityRuntime(
   const now = ports.now ?? (() => performance.now());
   const pollIntervalMs = Math.max(100, ports.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS);
   const hintCooldownMs = Math.max(0, ports.hintCooldownMs ?? DEFAULT_HINT_COOLDOWN_MS);
+  const minHintIntervalMs = Math.max(0, ports.minHintIntervalMs ?? DEFAULT_MIN_HINT_INTERVAL_MS);
   const scheduleInterval = ports.setInterval ?? ((fn, ms) => setInterval(fn, ms));
   const cancelInterval = ports.clearInterval ?? ((timer) => clearInterval(timer));
   const defaultReader = createVideoFrameReader();
@@ -229,6 +232,9 @@ export function createCameraIdentityRuntime(
       const label = ownerBox ? ownerFaceLabelFromBox(ownerBox) : undefined;
       const key = `${hint.faceCount}:${label ?? (ownerFaceIndex !== undefined ? "matched" : "unknown")}`;
       const currentNow = now();
+      if (currentNow - lastSentAtMs < minHintIntervalMs) {
+        return null;
+      }
       if (lastSentKey === key && currentNow - lastSentAtMs < hintCooldownMs) {
         return null;
       }
@@ -238,7 +244,7 @@ export function createCameraIdentityRuntime(
       await ports.sendIdentityHint({ cameraId, hint }).catch(() => ({ accepted: false }));
       return hint;
     } finally {
-      inFlight = false;
+      if (token === runToken) inFlight = false;
     }
   };
 

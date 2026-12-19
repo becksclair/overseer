@@ -2488,4 +2488,237 @@ describe("OpenAiLiveGateway with the camera on", () => {
     expect(turn?.computerUse).toBeUndefined();
     gateway.closeAll();
   });
+
+  test("silent visual delegation guard does not hijack spoken hangup, armed capture, or in-flight visual lookback while camera is on", async () => {
+    const silentCalls: string[] = [];
+    const { gateway, socket, visualQuestions } = await setupCall({
+      cameraOn: () => true,
+      classify: async () => "visual",
+      judgeBackground: async () => false,
+      onSilentVisualDelegation: async ({ delegationId }) => {
+        silentCalls.push(delegationId);
+        return "Unexpected silent visual prose.";
+      },
+      timing: {
+        userTurnGapMs: 25,
+        delegatedTurnGapMs: 20,
+        assistantTurnGapMs: 25,
+        missedDelegationMs: 60,
+        orphanDelegationMs: 40,
+      },
+    });
+
+    // 1) Spoken hangup while camera is on: late delegation concludes with endingCallNote.
+    const hangupSentBefore = socket.sent.length;
+    askAloud(socket, "Hang up.");
+    await Bun.sleep(45);
+    handOff(socket, "del_late_hangup");
+    await Bun.sleep(70);
+    expect(silentCalls).toEqual([]);
+    const hangupConcluded = socket.sent
+      .slice(hangupSentBefore)
+      .find(
+        (msg) =>
+          msg.type === "session.commentary.append" && msg.delegation_id === "del_late_hangup",
+      );
+    expect(hangupConcluded).toBeDefined();
+    expect(String(hangupConcluded?.content)).toContain("ending this call");
+
+    // 2) Armed screen capture while camera is on: late delegation attaches to visualTurns.
+    gateway.armVisualSnapshot({ voiceSessionId: "sess-vis", armedUntil: Date.now() + 10_000 });
+    askAloud(socket, "What is on my screen right now?");
+    await Bun.sleep(45);
+    expect(visualQuestions).toHaveLength(1);
+    handOff(socket, "del_late_armed");
+    await Bun.sleep(70);
+    expect(silentCalls).toEqual([]);
+    expect(
+      gateway.deliverVisualAnswer({
+        voiceSessionId: "sess-vis",
+        providerSessionId: "live_vis_1",
+        turnId: visualQuestions[0]!.turnId,
+        summary: "Your terminal is open.",
+      }),
+    ).toBe(true);
+    expect(
+      socket.sent.some(
+        (msg) =>
+          msg.type === "session.commentary.append" &&
+          msg.delegation_id === "del_late_armed" &&
+          String(msg.content).includes("Your terminal is open."),
+      ),
+    ).toBe(true);
+
+    // 3) In-flight camera visual lookback beyond recency window: late delegation still attaches.
+    askAloud(socket, "Can you read that tiny label from earlier?");
+    await Bun.sleep(130);
+    expect(visualQuestions).toHaveLength(2);
+    handOff(socket, "del_late_inflight_cam");
+    await Bun.sleep(70);
+    expect(silentCalls).toEqual([]);
+    expect(
+      gateway.deliverVisualAnswer({
+        voiceSessionId: "sess-vis",
+        providerSessionId: "live_vis_1",
+        turnId: visualQuestions[1]!.turnId,
+        summary: "It says Batch 42.",
+      }),
+    ).toBe(true);
+    expect(
+      socket.sent.some(
+        (msg) =>
+          msg.type === "session.commentary.append" &&
+          msg.delegation_id === "del_late_inflight_cam" &&
+          String(msg.content).includes("Batch 42"),
+      ),
+    ).toBe(true);
+    gateway.closeAll();
+  });
+
+  test("turning camera ON during orphan wait does not hijack a spoken delegation created while video was off", async () => {
+    let cameraActive = false;
+    let verdict: "none" | "delegate" = "none";
+    const silentCalls: string[] = [];
+    const { gateway, socket, functionCalls } = await setupCall({
+      cameraOn: () => cameraActive,
+      classify: async () => verdict,
+      judgeBackground: async () => false,
+      onSilentVisualDelegation: async ({ delegationId }) => {
+        silentCalls.push(delegationId);
+        return "Should not run.";
+      },
+      timing: {
+        userTurnGapMs: 25,
+        delegatedTurnGapMs: 20,
+        assistantTurnGapMs: 25,
+        missedDelegationMs: 30,
+        orphanDelegationMs: 60,
+      },
+    });
+
+    // Spoken turn finishes while camera is OFF, recovery runs with "none" so turn stays unclaimed.
+    askAloud(socket, "Check my reminders.");
+    await Bun.sleep(100);
+    expect(functionCalls).toHaveLength(0);
+
+    // Delegation arrives while camera is STILL OFF, then camera switches ON mid-orphan-wait.
+    verdict = "delegate";
+    handOff(socket, "del_mid_wait_cam_on");
+    await Bun.sleep(15);
+    cameraActive = true;
+    await Bun.sleep(90);
+
+    expect(silentCalls).toEqual([]);
+    expect(functionCalls.map((c) => c.providerCallId)).toContain("del_mid_wait_cam_on");
+    gateway.closeAll();
+  });
+
+  test("silent visual delegation logs with scene=true, tags assistant turn visual, and guards Analysis Mode and standby races", async () => {
+    const logged: Array<Record<string, unknown>> = [];
+    let pendingResolver: ((note: string | undefined) => void) | undefined;
+    const { gateway, socket, turns } = await setupCall({
+      cameraOn: () => true,
+      classify: async () => "none",
+      judgeBackground: async () => false,
+      onDiagnostic: (event) => logged.push(event),
+      onSilentVisualDelegation: () =>
+        new Promise<string | undefined>((resolve) => {
+          pendingResolver = resolve;
+        }),
+      timing: {
+        userTurnGapMs: 25,
+        delegatedTurnGapMs: 20,
+        assistantTurnGapMs: 25,
+        missedDelegationMs: 30,
+        orphanDelegationMs: 30,
+      },
+    });
+
+    // 1) Active call: visual prose logged with scene=true (redacted) and assistant turn tagged visual.
+    handOff(socket, "del_sv_active");
+    await Bun.sleep(55);
+    pendingResolver?.("Secret mug text 12345");
+    await Bun.sleep(20);
+    const toldActive = logged.find(
+      (event) => event.type === "told" && event.delegationId === "del_sv_active",
+    );
+    expect(toldActive).toMatchObject({ scene: true });
+    expect(JSON.stringify(toldActive)).not.toContain("Secret mug text 12345");
+    sheSays(socket, "Nice mug.");
+    await Bun.sleep(45);
+    expect(turns.at(-1)).toMatchObject({ role: "assistant", visual: true });
+
+    // 2) Enters standby while in-flight: ZERO commentary during standby, concludes folded on resume.
+    handOff(socket, "del_sv_standby");
+    await Bun.sleep(55);
+    socket.emit({ type: "session.paused", event_id: "ev-sv-pause" });
+    const sentDuringStandbyStart = socket.sent.length;
+    pendingResolver?.("Standby visual prose should never leak");
+    await Bun.sleep(25);
+    expect(
+      socket.sent
+        .slice(sentDuringStandbyStart)
+        .some((msg) => msg.type === "session.commentary.append"),
+    ).toBe(false);
+    expect(JSON.stringify(socket.sent.slice(sentDuringStandbyStart))).not.toContain(
+      "Standby visual prose should never leak",
+    );
+    socket.emit({ type: "session.resumed", event_id: "ev-sv-resume" });
+    const resumedConclude = socket.sent
+      .slice(sentDuringStandbyStart)
+      .find(
+        (msg) => msg.type === "session.commentary.append" && msg.delegation_id === "del_sv_standby",
+      );
+    expect(resumedConclude).toBeDefined();
+    expect(String(resumedConclude?.content)).not.toContain("Standby visual prose");
+
+    // 3) Enters Analysis Mode while in-flight: concludes folded with analysis=true, no visual prose leak.
+    handOff(socket, "del_sv_analysis");
+    await Bun.sleep(55);
+    gateway.setAnalysisMode("sess-vis", true);
+    const sentAfterAnalysis = socket.sent.length;
+    pendingResolver?.("Pre-analysis visual prose should never leak");
+    await Bun.sleep(25);
+    const analysisConclude = socket.sent
+      .slice(sentAfterAnalysis)
+      .find(
+        (msg) =>
+          msg.type === "session.commentary.append" && msg.delegation_id === "del_sv_analysis",
+      );
+    expect(analysisConclude).toBeDefined();
+    expect(String(analysisConclude?.content)).not.toContain("Pre-analysis visual prose");
+    const toldAnalysis = logged.find(
+      (event) => event.type === "told" && event.delegationId === "del_sv_analysis",
+    );
+    expect(toldAnalysis).toMatchObject({ analysis: true });
+    gateway.closeAll();
+  });
+
+  test("sideband reconnect during standby does not flush cameraOffNote until resume, and retries pending cameraOnNote when awake", async () => {
+    const { gateway, socket, sockets } = await setupCall();
+    // 1) Camera on, disconnect, camera off -> camera="ending", then enter standby before reconnect.
+    gateway.noteCamera("sess-vis", { kind: "on" });
+    socket.close();
+    expect(gateway.noteCamera("sess-vis", { kind: "off" })).toBe(false);
+    socket.emit({ type: "session.paused", event_id: "ev-reconn-pause" });
+    await Bun.sleep(80);
+    const reconnected = sockets.at(-1)!;
+    expect(silentNotes(reconnected).some((note) => note.includes("camera is now off"))).toBe(false);
+    reconnected.emit({ type: "session.resumed", event_id: "ev-reconn-resume" });
+    expect(silentNotes(reconnected).some((note) => note.includes("camera is now off"))).toBe(true);
+
+    // 2) While awake and disconnected, noteCamera("on") fails -> reconnect flushes cameraOnNote + capabilities with camera on.
+    reconnected.close();
+    expect(gateway.noteCamera("sess-vis", { kind: "on" })).toBe(false);
+    await Bun.sleep(80);
+    const reconnected2 = sockets.at(-1)!;
+    expect(
+      silentNotes(reconnected2).some((note) => note.includes("Don't announce this change")),
+    ).toBe(true);
+    const caps = reconnected2.sent
+      .filter((msg) => msg.type === "session.instructions.append")
+      .map((msg) => String(msg.content));
+    expect(caps.some((line) => line.includes("Camera is ON"))).toBe(true);
+    gateway.closeAll();
+  });
 });

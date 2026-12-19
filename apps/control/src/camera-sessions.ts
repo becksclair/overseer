@@ -46,6 +46,8 @@ const POSE_TRACE_EVERY_MS = 1_000;
 const DEFAULT_VIDEO_METER_FLUSH_MS = 10_000;
 /** Minimum interval before repeating an identical multi-face owner identity hint. */
 const IDENTITY_HINT_COOLDOWN_MS = 15_000;
+/** Minimum interval between any two delivered multi-face owner identity hints per session. */
+const IDENTITY_HINT_MIN_INTERVAL_MS = 2_000;
 /** Maximum frames sent on an on-demand lookback / fine-OCR query. */
 const MAX_EXAMINE_FRAMES = 8;
 
@@ -114,6 +116,8 @@ export interface CameraSessionsOptions {
   onVideoSeconds?: (update: CameraVideoUsageUpdate) => void;
   /** Flush cadence in ms while video is actively accruing (default 10 s). */
   videoMeterFlushMs?: number;
+  /** Inactivity timeout in ms before a silent/frozen camera closes (default 10 s). */
+  lostAfterMs?: number;
   /** Optional RAM ring buffer sizing (defaults to 10-minute keyframe ring, 96 MiB cap). */
   frameBufferOptions?: FrameBufferOptions;
   now?: () => number;
@@ -223,7 +227,10 @@ export async function lookTwice(
   }
 }
 
-/** Selects up to `maxFrames` frames across the RAM ring oldest-first, always including the latest. */
+/**
+ * Selects up to `maxFrames` frames uniformly by timestamp (`atMs`) across the RAM ring
+ * oldest-first, always including the latest frame so dense recent frames never starve lookback.
+ */
 function selectLookbackFrames(
   buffer: FrameBuffer,
   nowMs: number,
@@ -233,18 +240,28 @@ function selectLookbackFrames(
   if (all.length <= maxFrames) return all;
   if (maxFrames <= 1) return [all[all.length - 1]!];
 
-  const picked: CameraFrame[] = [];
   const lastIndex = all.length - 1;
-  const step = lastIndex / (maxFrames - 1);
-  let lastPickedIndex = -1;
-  for (let slot = 0; slot < maxFrames; slot += 1) {
-    const index = slot === maxFrames - 1 ? lastIndex : Math.round(slot * step);
-    if (index > lastPickedIndex) {
-      picked.push(all[index]!);
-      lastPickedIndex = index;
+  const firstMs = all[0]!.atMs;
+  const lastMs = all[lastIndex]!.atMs;
+  const spanMs = lastMs - firstMs;
+
+  const selected = new Set<number>([lastIndex]);
+  for (let slot = 0; slot < maxFrames - 1; slot += 1) {
+    const targetMs = spanMs > 0 ? firstMs + (spanMs * slot) / (maxFrames - 1) : firstMs;
+    let bestIndex = -1;
+    let bestDelta = Number.POSITIVE_INFINITY;
+    for (let i = 0; i < lastIndex; i += 1) {
+      if (selected.has(i)) continue;
+      const delta = Math.abs(all[i]!.atMs - targetMs);
+      if (delta < bestDelta) {
+        bestDelta = delta;
+        bestIndex = i;
+      }
     }
+    if (bestIndex >= 0) selected.add(bestIndex);
   }
-  return picked;
+
+  return [...selected].toSorted((a, b) => a - b).map((index) => all[index]!);
 }
 
 /**
@@ -259,11 +276,14 @@ export class CameraSessions {
   readonly #options: CameraSessionsOptions;
   readonly #now: () => number;
   readonly #flushMs: number;
+  readonly #lostAfterMs: number;
   readonly #cameras = new Map<string, Camera>();
   /** Cameras that were stopped. A frame still on its way must not switch one back on. */
   readonly #stopped = new Set<string>();
   /** Sessions currently in provider standby; active video seconds never accrue in standby. */
   readonly #standbySessions = new Set<string>();
+  /** Sessions currently paused during provider leg recovery; video seconds pause until re-bound. */
+  readonly #pausedProviderSessions = new Set<string>();
   /** Cumulative active video seconds per `(sessionId, providerSessionId)` for monotonic reporting. */
   readonly #videoTotals = new Map<string, Map<string, number>>();
   /** Unassigned active video seconds accrued before a providerSessionId became known. */
@@ -273,6 +293,7 @@ export class CameraSessions {
     this.#options = options;
     this.#now = options.now ?? (() => performance.now());
     this.#flushMs = Math.max(100, options.videoMeterFlushMs ?? DEFAULT_VIDEO_METER_FLUSH_MS);
+    this.#lostAfterMs = Math.max(10, options.lostAfterMs ?? LOST_AFTER_MS);
   }
 
   /** Takes a frame. False means this camera was stopped, so the sender must stop too. */
@@ -391,6 +412,16 @@ export class CameraSessions {
     return this.#cameras.has(sessionId);
   }
 
+  /** Whether `(cameraId, connectionEpoch)` matches the currently active camera for `sessionId`. */
+  isActiveCamera(sessionId: string, cameraId: string, connectionEpoch: number): boolean {
+    const camera = this.#cameras.get(sessionId);
+    return (
+      camera !== undefined &&
+      camera.cameraId === cameraId &&
+      camera.connectionEpoch === connectionEpoch
+    );
+  }
+
   /** Latest in-memory mobile pose for this session, if the active camera sends pose telemetry. */
   latestPose(sessionId: string): FramePose | undefined {
     return this.#cameras.get(sessionId)?.latestPose;
@@ -448,11 +479,22 @@ export class CameraSessions {
   /**
    * Minimal multi-face owner-identity hint delivery.
    * Strictly idle for 0 or 1 faces (`buildOwnerIdentityHint` returns null).
-   * Deduplicates identical hints within the cooldown window to avoid bloating live context.
+   * Enforces active-camera fencing when `fence` is supplied, a minimum inter-hint interval
+   * across alternating keys, and identical-key cooldown deduplication.
    */
-  noteIdentityHint(sessionId: string, input: Omit<OwnerIdentityInput, "locale">): boolean {
+  noteIdentityHint(
+    sessionId: string,
+    input: Omit<OwnerIdentityInput, "locale">,
+    fence?: { cameraId: string; connectionEpoch: number },
+  ): boolean {
     const camera = this.#cameras.get(sessionId);
     if (!camera) return false;
+    if (
+      fence &&
+      (camera.cameraId !== fence.cameraId || camera.connectionEpoch !== fence.connectionEpoch)
+    ) {
+      return false;
+    }
     const built = buildOwnerIdentityHint({
       ...input,
       locale: this.#options.personaLanguage?.(sessionId),
@@ -460,6 +502,9 @@ export class CameraSessions {
     if (!built) return false;
 
     const now = this.#now();
+    if (now - camera.lastIdentityHintAt < IDENTITY_HINT_MIN_INTERVAL_MS) {
+      return false;
+    }
     const key = `${built.faceCount}:${built.label ?? (built.ownerFaceIndex !== undefined ? "matched" : "unknown")}`;
     if (
       camera.lastIdentityHintKey === key &&
@@ -471,6 +516,43 @@ export class CameraSessions {
     camera.lastIdentityHintKey = key;
     camera.lastIdentityHintAt = now;
     return true;
+  }
+
+  /**
+   * Flushes active video metering for the outgoing provider leg and pauses accrual until
+   * `activateProviderLeg` commits a ready replacement leg (e.g., during media recovery).
+   */
+  pauseProviderLeg(sessionId: string): void {
+    this.#pausedProviderSessions.add(sessionId);
+    const camera = this.#cameras.get(sessionId);
+    if (!camera) return;
+    const now = this.#now();
+    this.#accrueAndFlushVideo(camera, now, true);
+    camera.videoActiveSinceMs = undefined;
+    camera.videoProviderSessionId = undefined;
+  }
+
+  /**
+   * Flushes any outgoing leg, clears stale standby/paused flags, and binds active video
+   * metering to a newly committed ready provider leg (initial connect, recovery, Analysis swap).
+   */
+  activateProviderLeg(sessionId: string, providerSessionId: string): void {
+    const normalized = providerSessionId.trim();
+    if (!normalized) return;
+    this.#standbySessions.delete(sessionId);
+    this.#pausedProviderSessions.delete(sessionId);
+    const camera = this.#cameras.get(sessionId);
+    if (!camera) return;
+    if (camera.videoProviderSessionId === normalized && camera.videoActiveSinceMs !== undefined) {
+      return;
+    }
+    const now = this.#now();
+    if (camera.videoActiveSinceMs !== undefined) {
+      this.#accrueAndFlushVideo(camera, now, true);
+    }
+    camera.videoProviderSessionId = normalized;
+    camera.videoActiveSinceMs = now;
+    camera.lastVideoFlushAt = now;
   }
 
   /**
@@ -489,7 +571,11 @@ export class CameraSessions {
       return;
     }
     this.#standbySessions.delete(sessionId);
-    if (camera && camera.videoActiveSinceMs === undefined) {
+    if (
+      camera &&
+      camera.videoActiveSinceMs === undefined &&
+      !this.#pausedProviderSessions.has(sessionId)
+    ) {
       camera.videoActiveSinceMs = now;
       camera.videoProviderSessionId = this.#resolveProviderSessionId(sessionId);
       camera.lastVideoFlushAt = now;
@@ -649,6 +735,7 @@ export class CameraSessions {
     const camera = this.#cameras.get(sessionId);
     if (camera) this.#end(camera);
     this.#standbySessions.delete(sessionId);
+    this.#pausedProviderSessions.delete(sessionId);
     this.#videoTotals.delete(sessionId);
     this.#pendingVideoSeconds.delete(sessionId);
   }
@@ -662,6 +749,7 @@ export class CameraSessions {
   closeAll(): void {
     for (const camera of this.#cameras.values()) this.#end(camera);
     this.#standbySessions.clear();
+    this.#pausedProviderSessions.clear();
     this.#videoTotals.clear();
     this.#pendingVideoSeconds.clear();
     this.#options.lookRayPlaces?.clearAll();
@@ -672,10 +760,12 @@ export class CameraSessions {
     const now = this.#now();
     const clock: SceneClock = { now: () => this.#now() - camera.startedAt };
     const lost = setTimeout(() => {
-      if (this.#cameras.get(upload.sessionId) === camera) this.#end(camera);
-    }, LOST_AFTER_MS);
+      if (this.#cameras.get(upload.sessionId) === camera) this.#end(camera, camera.lastArrivedAt);
+    }, this.#lostAfterMs);
     lost.unref?.();
-    const inStandby = this.#standbySessions.has(upload.sessionId);
+    const paused =
+      this.#standbySessions.has(upload.sessionId) ||
+      this.#pausedProviderSessions.has(upload.sessionId);
     const camera: Camera = {
       sessionId: upload.sessionId,
       connectionEpoch: upload.connectionEpoch,
@@ -693,10 +783,8 @@ export class CameraSessions {
       lookRayInFlight: false,
       lookRayAbort: new AbortController(),
       lost,
-      videoActiveSinceMs: inStandby ? undefined : now,
-      videoProviderSessionId: inStandby
-        ? undefined
-        : this.#resolveProviderSessionId(upload.sessionId),
+      videoActiveSinceMs: paused ? undefined : now,
+      videoProviderSessionId: paused ? undefined : this.#resolveProviderSessionId(upload.sessionId),
       lastVideoFlushAt: now,
       lastIdentityHintAt: Number.NEGATIVE_INFINITY,
     };
@@ -705,10 +793,10 @@ export class CameraSessions {
     return camera;
   }
 
-  #end(camera: Camera): void {
+  #end(camera: Camera, endAtMs = this.#now()): void {
     clearTimeout(camera.lost);
     camera.lookRayAbort.abort();
-    this.#accrueAndFlushVideo(camera, this.#now(), true);
+    this.#accrueAndFlushVideo(camera, endAtMs, true);
     this.#remember(camera.cameraId);
     this.#cameras.delete(camera.sessionId);
     camera.buffer.clear();

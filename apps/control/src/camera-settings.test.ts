@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { cameraSettingsSchema } from "@overseer/protocol";
 import { Ledger, SCHEMA_VERSION } from "./ledger.ts";
 import { createControlService } from "./service.ts";
 
@@ -32,6 +33,50 @@ describe("camera settings persistence and HTTP routes", () => {
     expect(upgraded.cameraSettings()).toEqual({
       revision: 1,
       cameraEnabled: true,
+    });
+  });
+
+  test("reads, initializes, and updates a legacy SQLite camera_settings table with affect_enabled NOT NULL", () => {
+    const dbPath = makeTempLedgerPath();
+    const first = new Ledger(dbPath);
+    first.database.exec(`
+      DROP TABLE camera_settings;
+      CREATE TABLE camera_settings (
+        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+        camera_enabled INTEGER NOT NULL CHECK (camera_enabled IN (0, 1)),
+        affect_enabled INTEGER NOT NULL CHECK (affect_enabled IN (0, 1)),
+        revision INTEGER NOT NULL CHECK (revision >= 1),
+        updated_at TEXT NOT NULL
+      ) STRICT;
+      PRAGMA user_version = 56;
+    `);
+    first.close();
+
+    // Empty legacy table with affect_enabled NOT NULL initializes cleanly during migration.
+    const emptyOpened = new Ledger(dbPath);
+    expect(emptyOpened.cameraSettings()).toEqual({
+      revision: 1,
+      cameraEnabled: true,
+    });
+    // Existing row with affect_enabled = 1 reads and updates without violating NOT NULL.
+    emptyOpened.database
+      .query("UPDATE camera_settings SET affect_enabled = 1, revision = 3 WHERE singleton = 1")
+      .run();
+    emptyOpened.close();
+
+    const reopened = new Ledger(dbPath);
+    closers.push(() => reopened.close());
+    expect(reopened.cameraSettings()).toEqual({
+      revision: 3,
+      cameraEnabled: true,
+    });
+    expect(reopened.setCameraSettings(3, { cameraEnabled: false })).toEqual({
+      revision: 4,
+      cameraEnabled: false,
+    });
+    expect(reopened.cameraSettings()).toEqual({
+      revision: 4,
+      cameraEnabled: false,
     });
   });
 
@@ -117,6 +162,42 @@ describe("camera settings persistence and HTTP routes", () => {
     expect(reenabled.status).toBe(200);
     expect(await (await fetch(`${base}/camera`, { headers: adminHeaders })).json()).toEqual({
       available: true,
+    });
+
+    // Mixed-version rollout safety: legacy `affect_enabled` on PUT is accepted and stripped; response stays clean.
+    const legacyPut = await fetch(`${base}/settings/camera`, {
+      method: "PUT",
+      headers: adminHeaders,
+      body: JSON.stringify({ expectedRevision: 3, camera_enabled: false, affect_enabled: true }),
+    });
+    expect(legacyPut.status).toBe(200);
+    expect(await legacyPut.json()).toEqual({
+      revision: 4,
+      camera_enabled: false,
+      camera_capable: true,
+    });
+
+    // Unknown fields still fail strictly with 400.
+    const unknownPut = await fetch(`${base}/settings/camera`, {
+      method: "PUT",
+      headers: adminHeaders,
+      body: JSON.stringify({ expectedRevision: 4, camera_enabled: true, unknown_flag: true }),
+    });
+    expect(unknownPut.status).toBe(400);
+
+    // Client schema strips legacy affect_* fields if an older daemon returns them.
+    expect(
+      cameraSettingsSchema.parse({
+        revision: 4,
+        camera_enabled: false,
+        camera_capable: true,
+        affect_enabled: true,
+        affect_capable: false,
+      }),
+    ).toEqual({
+      revision: 4,
+      camera_enabled: false,
+      camera_capable: true,
     });
   });
 });

@@ -457,8 +457,55 @@ describe("camera route", () => {
     expect(await hintResp.json()).toEqual({ delivered: true });
     expect(cameraNotes.some((entry) => entry.note.kind === "identity")).toBe(true);
 
-    // 0 or 1 faces and invalid payloads are rejected with 400.
-    const singleFaceHintResp = await fetch(
+    // 0 or 1 faces and invalid payloads (out-of-range/inverted ownerBox, box without index, extra fields, unbounded atMs) are rejected with 400.
+    const invalidPayloads: unknown[] = [
+      { faceCount: 1, atMs: 350 },
+      { faceCount: 2, ownerFaceIndex: 2, atMs: 350 },
+      {
+        faceCount: 2,
+        ownerBox: { xMin: 0.1, yMin: 0.2, xMax: 0.3, yMax: 0.6 },
+        atMs: 350,
+      },
+      {
+        faceCount: 2,
+        ownerFaceIndex: 0,
+        ownerBox: { xMin: -0.2, yMin: 0.2, xMax: 0.3, yMax: 0.6 },
+        atMs: 350,
+      },
+      {
+        faceCount: 2,
+        ownerFaceIndex: 0,
+        ownerBox: { xMin: 0.7, yMin: 0.2, xMax: 0.3, yMax: 0.6 },
+        atMs: 350,
+      },
+      {
+        faceCount: 2,
+        ownerFaceIndex: 0,
+        ownerBox: { xMin: 0.1, yMin: 0.2, xMax: 0.3, yMax: 0.6, extra: 1 },
+        atMs: 350,
+      },
+      { faceCount: 2, atMs: 1e20 },
+      { faceCount: 2, atMs: 350, unexpected: true },
+    ];
+    for (const body of invalidPayloads) {
+      const resp = await fetch(
+        `http://127.0.0.1:${runtime.port}/v1/sessions/ipad-sess-1/camera/identity-hint`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: "Bearer ipad",
+            "Content-Type": "application/json",
+            "x-connection-epoch": String(epoch),
+            "x-camera-id": "skadi-cam-01",
+          },
+          body: JSON.stringify(body),
+        },
+      );
+      expect(resp.status).toBe(400);
+    }
+
+    // Stale x-camera-id on an active session is rejected with 409 conflict.
+    const staleCameraHintResp = await fetch(
       `http://127.0.0.1:${runtime.port}/v1/sessions/ipad-sess-1/camera/identity-hint`,
       {
         method: "POST",
@@ -466,12 +513,17 @@ describe("camera route", () => {
           Authorization: "Bearer ipad",
           "Content-Type": "application/json",
           "x-connection-epoch": String(epoch),
-          "x-camera-id": "skadi-cam-01",
+          "x-camera-id": "skadi-cam-stale",
         },
-        body: JSON.stringify({ faceCount: 1, atMs: 350 }),
+        body: JSON.stringify({
+          faceCount: 2,
+          ownerFaceIndex: 0,
+          ownerBox: { xMin: 0.1, yMin: 0.2, xMax: 0.3, yMax: 0.6 },
+          atMs: 360,
+        }),
       },
     );
-    expect(singleFaceHintResp.status).toBe(400);
+    expect(staleCameraHintResp.status).toBe(409);
 
     // A desktop caller cannot hijack the mobile camera session.
     const desktopHijack = await uploadFrame(500, "Bearer admin", { "x-client-id": "desktop-1" });

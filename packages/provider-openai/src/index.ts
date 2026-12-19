@@ -654,6 +654,8 @@ type DialogueTurn = {
   assistantAsked?: string;
   startMs?: number;
   endMs?: number;
+  /** Wall-clock timestamp (`Date.now()`) when this turn finished. */
+  finishedAt?: number;
   screenConnectionEpoch?: number;
   androidScreen?: AndroidScreenOffer;
   /** Finished with the camera on, so a visual question in it is for the camera. */
@@ -842,17 +844,16 @@ type ActiveCall = {
   asked?: string;
   /** Finished user turns that no delegation has claimed yet, oldest first. `settle` ends their routing. */
   unclaimed?: Array<{ request: Request; timer: Timer; settle(): void; recover(): void }>;
-  /** Monotonic counter incremented on every fresh non-empty user speech transcript delta. */
-  lastUserSpeechSeq: number;
   /** A delegation whose words have not arrived yet. */
   orphan?: {
     delegationId: string;
     timer: Timer;
     analysis?: boolean;
     phoneLocked?: boolean;
-    speechSeqAtCreation: number;
     videoActive: boolean;
   };
+  /** Delegations deferred during standby so they conclude silently upon wake without standby commentary. */
+  pendingStandbyDelegations?: string[];
   /** Delegation ids the Live session issued; only these may be named in an append. */
   delegations: Map<string, "open" | "released">;
   /** User turns already acted on, so a late delegation does not act on them again. */
@@ -865,6 +866,7 @@ type ActiveCall = {
     note: string;
     kind: "conclude" | "commentary";
     analysis?: boolean;
+    scene?: boolean;
   }>;
   /** Capture-armed window for exclusive visual routing (Phase 1a). */
   visualArm?: VisualArm;
@@ -1592,7 +1594,6 @@ export class OpenAiLiveGateway {
         watchFacts: new Map(),
         watchPending: new Set(),
         lastTranscriptAt: Date.now(),
-        lastUserSpeechSeq: 0,
         idleNudges: swapFrom ? [...swapFrom.idleNudges] : [],
         analysisTriggerTrace: swapFrom ? [...swapFrom.analysisTriggerTrace] : [],
         muteController: new LiveServerMuteController({
@@ -1823,13 +1824,13 @@ export class OpenAiLiveGateway {
           );
           const notice = call.androidScreenNotice;
           if (notice?.pending) this.sendAndroidScreenNotice(call, notice.signal, notice.pending);
-          if (call.camera === "ending") this.endCamera(call);
+          if (!call.standby) this.flushPendingCameraSync(call);
           this.flushCapabilities(call);
           this.flushPendingInstructions(call);
           this.flushPendingAnalysisInstructions(call);
           this.flushPendingVisualAnswers(call);
-          for (const { delegationId, note, kind, analysis } of call.untold.splice(0))
-            this.tell(call, delegationId, note, kind, analysis);
+          for (const { delegationId, note, kind, analysis, scene } of call.untold.splice(0))
+            this.tell(call, delegationId, note, kind, analysis, scene);
         },
         message: (event, socket) => {
           // A detached socket cannot supply new desktop speech or settle an exchange.
@@ -2238,6 +2239,19 @@ export class OpenAiLiveGateway {
     if (call.capabilitiesTracked || this.isVideoActive(call)) this.syncCapabilities(call, true);
     if (call.desktopSpeech || call.desktopWork) this.noteDesktopActivity(call);
     this.flushPendingVisualAnswers(call);
+    if (call.pendingStandbyDelegations?.length) {
+      for (const id of call.pendingStandbyDelegations.splice(0)) {
+        if (call.delegations.get(id) === "open") {
+          this.tell(
+            call,
+            id,
+            openAiPrompts(call.locale).folded,
+            "conclude",
+            call.analysis === true,
+          );
+        }
+      }
+    }
   }
 
   /**
@@ -2661,7 +2675,6 @@ export class OpenAiLiveGateway {
       call.androidScreenOffer = undefined;
     }
     turn.text += event.delta;
-    if (role === "user" && event.delta.trim()) call.lastUserSpeechSeq += 1;
     turn.heardAt = Date.now();
     turn.endMs = Number(event.end_ms) || turn.endMs;
     if (role === "user" && call.userSpeechStopped) turn.speechStopped = true;
@@ -2922,6 +2935,7 @@ export class OpenAiLiveGateway {
       text: phoneLocked && role === "user" ? "[REDACTED_PASSPHRASE]" : text,
       startMs: turn.startMs,
       endMs: turn.endMs,
+      finishedAt: Date.now(),
       ...(armedCapture || isVisualAssistant || provisionalVisual ? { visual: true } : {}),
       ...(provisionalVisual ? { provisionalVisual: true } : {}),
       ...(isAnalysisTurn ? { analysis: true } : {}),
@@ -3231,7 +3245,6 @@ export class OpenAiLiveGateway {
       phoneLocked:
         call.sessionChannel === "phone_call" &&
         this.opts.isPhoneAuthLocked?.(call.voiceSessionId) === true,
-      speechSeqAtCreation: call.lastUserSpeechSeq,
       videoActive: this.isVideoActive(call),
       timer: setTimeout(() => {
         if (call.orphan !== orphan) return;
@@ -3252,13 +3265,54 @@ export class OpenAiLiveGateway {
         ) {
           return this.tell(call, delegationId, openAiPrompts(call.locale).notWork);
         }
-        // Silent visual delegation guard: when video is live and no fresh user speech arrived,
-        // never replay an older spoken turn from `call.dialogue`.
-        if (
-          (orphan.videoActive || this.isVideoActive(call)) &&
-          call.lastUserSpeechSeq === orphan.speechSeqAtCreation
-        ) {
+        const index = call.dialogue.findLastIndex((turn) => turn.role === "user");
+        const turn = call.dialogue[index];
+        const recencyWindowMs = this.timing.missedDelegationMs + this.timing.orphanDelegationMs;
+        const turnRecentlyFinished =
+          turn !== undefined &&
+          turn.finishedAt !== undefined &&
+          Date.now() - turn.finishedAt <= recencyWindowMs;
+        const activeVisual = turn ? call.visualTurns.get(turn) : undefined;
+        const ownedByInFlightVisual =
+          activeVisual !== undefined &&
+          !activeVisual.answered &&
+          !activeVisual.failed &&
+          !activeVisual.cleared;
+        const ownedByRecentTurn =
+          turnRecentlyFinished &&
+          turn !== undefined &&
+          (call.heldBack.has(turn) || call.claimed.has(turn));
+        // Silent visual delegation guard: when video was live at delegation creation and the
+        // latest user turn does not own this late/duplicate delegation, inspect the live view
+        // instead of replaying an older spoken turn from `call.dialogue`.
+        if (orphan.videoActive && !ownedByInFlightVisual && !ownedByRecentTurn) {
           this.diagnose(call, "delegation.silent_visual", { delegationId });
+          const finishSilentVisual = (note?: string) => {
+            if (call.closed) return;
+            if (call.analysis) {
+              this.tell(call, delegationId, openAiPrompts(call.locale).folded, "conclude", true);
+              return;
+            }
+            if (call.standby) {
+              (call.pendingStandbyDelegations ??= []).push(delegationId);
+              return;
+            }
+            const clean = trimmed(note);
+            if (clean) {
+              call.expectVisualAssistantTurn = "visual";
+              if (call.open.assistant) call.open.assistant.visualAnswer = "visual";
+              this.tell(call, delegationId, clean, "conclude", false, true);
+              return;
+            }
+            this.tell(
+              call,
+              delegationId,
+              openAiPrompts(call.locale).silentVisualDelegationNote,
+              "conclude",
+              false,
+              false,
+            );
+          };
           if (this.opts.onSilentVisualDelegation) {
             void Promise.resolve(
               this.opts.onSilentVisualDelegation({
@@ -3268,32 +3322,16 @@ export class OpenAiLiveGateway {
                 providerCallId: delegationId,
               }),
             )
-              .then((note) => {
-                if (call.closed) return;
-                const clean = trimmed(note);
-                this.tell(
-                  call,
-                  delegationId,
-                  clean || openAiPrompts(call.locale).silentVisualDelegationNote,
-                );
-              })
+              .then((note) => finishSilentVisual(typeof note === "string" ? note : undefined))
               .catch((error: unknown) => {
                 this.opts.onError?.(error);
-                if (!call.closed) {
-                  this.tell(
-                    call,
-                    delegationId,
-                    openAiPrompts(call.locale).silentVisualDelegationNote,
-                  );
-                }
+                finishSilentVisual(undefined);
               });
           } else {
-            this.tell(call, delegationId, openAiPrompts(call.locale).silentVisualDelegationNote);
+            finishSilentVisual(undefined);
           }
           return;
         }
-        const index = call.dialogue.findLastIndex((turn) => turn.role === "user");
-        const turn = call.dialogue[index];
         if (turn) {
           const held = call.heldBack.get(turn);
           if (held) return this.tell(call, delegationId, held);
@@ -5313,8 +5351,11 @@ export class OpenAiLiveGateway {
       if (
         !call.camera &&
         !this.append(call, "thinking", undefined, openAiPrompts(call.locale).cameraOnNote)
-      )
+      ) {
+        call.pendingCameraSync = "on";
+        call.pendingCapabilities = { force: true };
         return false;
+      }
       call.camera = "on";
       this.syncCapabilities(call);
       return true;
@@ -5337,9 +5378,7 @@ export class OpenAiLiveGateway {
   private capabilitiesNote(call: ActiveCall): string {
     const prompts = openAiPrompts(call.locale);
     const capabilityParts = prompts.capabilitiesParts;
-    const cameraOn = this.opts.cameraOn
-      ? this.opts.cameraOn(call.voiceSessionId)
-      : call.camera === "on";
+    const cameraOn = this.isVideoActive(call);
     const desktopMode = this.grantedMode(call);
     const parts = [cameraOn ? capabilityParts.cameraOn : capabilityParts.cameraOff];
     if (desktopMode === "on") {
@@ -5398,7 +5437,7 @@ export class OpenAiLiveGateway {
       }));
   }
 
-  /** Whether the active call is currently in standby (suppresses proactive camera affect cues). */
+  /** Whether the active call is currently in standby. */
   isCallInStandby(voiceSessionId: string): boolean {
     return this.calls.get(voiceSessionId)?.standby === true;
   }
@@ -6157,9 +6196,10 @@ export class OpenAiLiveGateway {
     note: string,
     kind: "conclude" | "commentary" = "conclude",
     analysis = call.analysis === true,
+    scene = false,
   ): void {
-    if (!this.append(call, kind, delegationId, note, false, analysis))
-      call.untold.push({ delegationId, note, kind, analysis });
+    if (!this.append(call, kind, delegationId, note, scene, analysis))
+      call.untold.push({ delegationId, note, kind, analysis, scene });
   }
 
   /** Report an operator outcome into the call. The name is the control runtime's contract. */

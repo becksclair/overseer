@@ -2883,13 +2883,16 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     recovering: boolean,
     transcriptEpoch = connection.connectionEpoch,
   ) => {
-    // A call that is only replacing its media keeps its camera.
+    // A call that is only replacing its media keeps its camera, but pauses video metering until
+    // the replacement provider leg is ready so disconnected seconds are never billed to the old leg.
     if (!recovering) {
       activePhoneCalls.delete(sessionId);
       options.camera?.closeSession(sessionId);
       options.analysisMode?.spatialTrace?.clearSession(sessionId);
       options.analysisMode?.flightRecorder?.clearSession(sessionId);
       void analysisCoordinator?.exit(sessionId).catch((error: unknown) => options.onError?.(error));
+    } else {
+      options.camera?.pauseProviderLeg(sessionId);
     }
     if (connection.state === "closed") {
       if (connection.pendingMediaReplacement && !recovering) {
@@ -5751,6 +5754,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   // Commit the swapped connection immediately so a superseding swap sees the live providerSessionId.
                   connection = nextConnection;
                   openAiConnections.set(sessionId, connection);
+                  options.camera?.activateProviderLeg(sessionId, connection.providerSessionId);
                   // Materialize any terminal delegation on the retired call that completed during
                   // standby or the pre-Enter-swap window so Exit swap drains it cleanly.
                   const eligible = ledger.eligibleDelegation(
@@ -5779,6 +5783,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               }
               if (intent && !analysisSwap) intent.recovering = false;
               openAiConnections.set(sessionId, connection);
+              options.camera?.activateProviderLeg(sessionId, connection.providerSessionId);
               if (!analysisSwap) {
                 if (resolvedSessionChannel === "phone_call") {
                   phoneCallSessions.add(sessionId);

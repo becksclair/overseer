@@ -58,6 +58,7 @@ import type {
 } from "@overseer/protocol";
 import type { ServerWebSocket } from "bun";
 import { SQLiteError } from "bun:sqlite";
+import { z } from "zod";
 import { PhoneActions, parseCallMotion } from "./phone-actions.ts";
 import { AndroidHandoffs, type HandoffPush, type PhoneLineWakePush } from "./android-handoffs.ts";
 import {
@@ -415,6 +416,7 @@ export type ControlServiceOptions = {
   desktopAccess?: DesktopAccess;
   /** Holds live camera frames in memory. Left out, the camera cannot be switched on. */
   camera?: Pick<CameraSessions, "frame" | "isOn" | "stop" | "closeConnection" | "closeAll"> & {
+    isActiveCamera?: CameraSessions["isActiveCamera"];
     noteIdentityHint?: CameraSessions["noteIdentityHint"];
   };
   /** Whether a voice call is up on this session for a camera owned by `owner` to join. */
@@ -730,6 +732,43 @@ function imageSize(value: string | null): { width: number; height: number } | un
   return size.width > 0 && size.height > 0 ? size : undefined;
 }
 
+const MAX_IDENTITY_HINT_AT_MS = 10_000_000_000_000;
+
+const ownerFaceBoxSchema = z
+  .strictObject({
+    xMin: z.number().finite().min(0).max(1),
+    yMin: z.number().finite().min(0).max(1),
+    xMax: z.number().finite().min(0).max(1),
+    yMax: z.number().finite().min(0).max(1),
+  })
+  .refine((box) => box.xMin <= box.xMax && box.yMin <= box.yMax, {
+    message: "ownerBox bounds must satisfy xMin <= xMax and yMin <= yMax",
+  });
+
+const cameraIdentityHintSchema = z
+  .strictObject({
+    faceCount: z.number().int().min(2).max(32),
+    ownerFaceIndex: z.number().int().min(0).optional(),
+    ownerBox: ownerFaceBoxSchema.optional(),
+    atMs: z.number().finite().min(0).max(MAX_IDENTITY_HINT_AT_MS),
+  })
+  .superRefine((hint, ctx) => {
+    if (hint.ownerFaceIndex !== undefined && hint.ownerFaceIndex >= hint.faceCount) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["ownerFaceIndex"],
+        message: "ownerFaceIndex must be a valid face index",
+      });
+    }
+    if (hint.ownerBox !== undefined && hint.ownerFaceIndex === undefined) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["ownerBox"],
+        message: "ownerBox requires ownerFaceIndex",
+      });
+    }
+  });
+
 function parseCameraIdentityHintPayload(payload: unknown):
   | {
       ok: true;
@@ -741,71 +780,20 @@ function parseCameraIdentityHintPayload(payload: unknown):
       };
     }
   | { ok: false; reason: string } {
-  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
-    return { ok: false, reason: "Identity hint payload must be a JSON object" };
+  const parsed = cameraIdentityHintSchema.safeParse(payload);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      reason: parsed.error.issues[0]?.message ?? "Invalid identity hint payload",
+    };
   }
-  const obj = payload as Record<string, unknown>;
-  const allowedKeys = new Set(["faceCount", "ownerFaceIndex", "ownerBox", "atMs"]);
-  for (const key of Object.keys(obj)) {
-    if (!allowedKeys.has(key)) {
-      return { ok: false, reason: `Unexpected identity hint field: ${key}` };
-    }
-  }
-  const { faceCount, ownerFaceIndex, ownerBox, atMs } = obj;
-  if (
-    typeof faceCount !== "number" ||
-    !Number.isInteger(faceCount) ||
-    faceCount < 2 ||
-    faceCount > 32
-  ) {
-    return { ok: false, reason: "faceCount must be an integer >= 2" };
-  }
-  if (typeof atMs !== "number" || !Number.isFinite(atMs) || atMs < 0) {
-    return { ok: false, reason: "atMs must be a non-negative finite number" };
-  }
-  let validIndex: number | undefined;
-  if (ownerFaceIndex !== undefined) {
-    if (
-      typeof ownerFaceIndex !== "number" ||
-      !Number.isInteger(ownerFaceIndex) ||
-      ownerFaceIndex < 0 ||
-      ownerFaceIndex >= faceCount
-    ) {
-      return { ok: false, reason: "ownerFaceIndex must be a valid face index" };
-    }
-    validIndex = ownerFaceIndex;
-  }
-  let validBox: OwnerFaceBox | undefined;
-  if (ownerBox !== undefined) {
-    if (!ownerBox || typeof ownerBox !== "object" || Array.isArray(ownerBox)) {
-      return { ok: false, reason: "ownerBox must be an object" };
-    }
-    const box = ownerBox as Record<string, unknown>;
-    const boxKeys = new Set(["xMin", "yMin", "xMax", "yMax"]);
-    for (const key of Object.keys(box)) {
-      if (!boxKeys.has(key)) return { ok: false, reason: `Unexpected ownerBox field: ${key}` };
-    }
-    const { xMin, yMin, xMax, yMax } = box;
-    if (
-      typeof xMin !== "number" ||
-      !Number.isFinite(xMin) ||
-      typeof yMin !== "number" ||
-      !Number.isFinite(yMin) ||
-      typeof xMax !== "number" ||
-      !Number.isFinite(xMax) ||
-      typeof yMax !== "number" ||
-      !Number.isFinite(yMax)
-    ) {
-      return { ok: false, reason: "ownerBox coordinates must be finite numbers" };
-    }
-    validBox = { xMin, yMin, xMax, yMax };
-  }
+  const { faceCount, ownerFaceIndex, ownerBox, atMs } = parsed.data;
   return {
     ok: true,
     hint: {
       faceCount,
-      ...(validIndex !== undefined ? { ownerFaceIndex: validIndex } : {}),
-      ...(validBox !== undefined ? { ownerBox: validBox } : {}),
+      ...(ownerFaceIndex !== undefined ? { ownerFaceIndex } : {}),
+      ...(ownerBox !== undefined ? { ownerBox } : {}),
       atMs,
     },
   };
@@ -2049,7 +2037,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
           return errorResponse("invalid_request", "x-camera-id is required", 400);
         if (!isActiveCameraConnection(sessionId, clientId, epoch, authenticated))
           return errorResponse("forbidden", "This is not an active camera connection", 403);
-        if (!camera.isOn(sessionId))
+        const matchesCameraFence = () =>
+          camera.isOn(sessionId) &&
+          (!camera.isActiveCamera || camera.isActiveCamera(sessionId, cameraId, epoch));
+        if (!matchesCameraFence())
           return errorResponse("conflict", "The camera is not active for this session", 409);
         let payload: unknown;
         try {
@@ -2068,9 +2059,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
           return errorResponse("unavailable", "The camera is not available", 404);
         if (!isActiveCameraConnection(sessionId, clientId, epoch, authenticated))
           return errorResponse("forbidden", "This is not an active camera connection", 403);
-        if (!camera.isOn(sessionId))
+        if (!matchesCameraFence())
           return errorResponse("conflict", "The camera is not active for this session", 409);
-        const delivered = camera.noteIdentityHint?.(sessionId, parsedHint.hint) ?? false;
+        const delivered =
+          camera.noteIdentityHint?.(sessionId, parsedHint.hint, {
+            cameraId,
+            connectionEpoch: epoch,
+          }) ?? false;
         return json({ delivered }, 200);
       }
       const cameraMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/camera$/);
