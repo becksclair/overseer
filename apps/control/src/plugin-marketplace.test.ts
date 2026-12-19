@@ -685,3 +685,159 @@ test("rejects GitHub path traversal, Tailscale/CGNAT/local URLs, and installs Gi
   });
   expect(installed.plugin).toBe("release-pack");
 });
+
+test("installs and upgrades Codex-compatible marketplace plugin preserving overseer.mcpAuth and updated skill", async () => {
+  using env = makeTempEnv();
+  const mpRoot = join(env.dir, "marketplace");
+  const pluginDir = join(mpRoot, "plugins/codex-compat-mcp");
+  mkdirSync(join(mpRoot, ".agents/plugins"), { recursive: true });
+  mkdirSync(join(pluginDir, "skills/triage"), { recursive: true });
+
+  const writeMarketplace = (version: string, skillBody: string) => {
+    writeFileSync(
+      join(mpRoot, ".agents/plugins/marketplace.json"),
+      JSON.stringify({
+        name: "Heliasar",
+        plugins: [
+          {
+            name: "codex-compat-mcp",
+            version,
+            description: "Codex + Overseer compatible plugin",
+            source: { source: "local", path: "./plugins/codex-compat-mcp" },
+            policy: { installation: "AVAILABLE", authentication: "ON_INSTALL" },
+            category: "Productivity",
+            provenance: {
+              contentDigest: `sha256:${"a".repeat(64)}`,
+              sourceRepo: "becksclair/codex-compat-mcp",
+              sourceCommit: "b".repeat(40),
+            },
+          },
+        ],
+      }),
+    );
+    writeFileSync(
+      join(pluginDir, "plugin.json"),
+      JSON.stringify({
+        $schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+        name: "codex-compat-mcp",
+        version,
+        description: "Codex + Overseer compatible plugin",
+        extensions: {
+          "com.openai": {
+            interface: {
+              displayName: "Codex Compat",
+              shortDescription: "Compat test",
+            },
+          },
+          overseer: {
+            mcpAuth: {
+              compat: {
+                type: "oauth",
+                client: { mode: "dcr" },
+                baseScopes: ["compat:read"],
+                defaultScopes: ["compat:read", "compat:write"],
+              },
+            },
+          },
+        },
+      }),
+    );
+    writeFileSync(
+      join(pluginDir, "mcp.json"),
+      JSON.stringify({
+        $schema: "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+        mcpServers: {
+          compat: {
+            type: "streamable-http",
+            url: "https://compat.example.test/mcp",
+          },
+        },
+      }),
+    );
+    writeFileSync(
+      join(pluginDir, "skills/triage/SKILL.md"),
+      `---\nname: triage\ndescription: Triage workflow.\n---\n${skillBody}\n`,
+    );
+  };
+
+  writeMarketplace("1.0.0", "Initial v1 instructions.");
+  const first = await installFromMarketplace("heliasar", mpRoot, "codex-compat-mcp", {
+    pluginsRoot: env.pluginsRoot,
+    stateDirectory: env.stateDirectory,
+    stateStore: env.ledger.plugins,
+    grants: env.grants,
+  });
+  expect(first.version).toBe("1.0.0");
+  expect(first.mcpServers).toEqual(["compat"]);
+
+  const { discoverPortablePluginPackages, readPortablePluginSkillContent } =
+    await import("./portable-plugins.ts");
+  const { getPortableMcpOAuthStatus, requestedScopesForAuth } =
+    await import("./portable-mcp-oauth.ts");
+  const { PluginManager } = await import("./plugin-manager.ts");
+  const { PortableMcpPool } = await import("./portable-mcp-pool.ts");
+
+  const pool = new PortableMcpPool({
+    grants: env.grants,
+    stateStore: env.ledger.plugins,
+    stateDirectory: env.stateDirectory,
+    roots: [env.pluginsRoot],
+  });
+  const manager = new PluginManager({
+    pluginsRoot: env.pluginsRoot,
+    discoveryRoots: [env.pluginsRoot],
+    stateDirectory: env.stateDirectory,
+    stateStore: env.ledger.plugins,
+    grants: env.grants,
+    pool,
+  });
+  try {
+    const firstSnap = await manager.snapshot();
+    const firstPlugin = firstSnap.plugins.find((p) => p.name === "codex-compat-mcp");
+    expect(firstPlugin?.version).toBe("1.0.0");
+    expect(firstPlugin?.mcpServers[0]?.oauthStatus).toBe("needs_auth");
+
+    const firstDiscovered = await discoverPortablePluginPackages([env.pluginsRoot]);
+    expect(firstDiscovered.diagnostics).toEqual([]);
+    const firstServer = firstDiscovered.plugins[0]?.components.mcpServers[0];
+    expect(firstServer?.declaration.type).toBe("streamable-http");
+    if (firstServer?.declaration.type === "streamable-http") {
+      expect(requestedScopesForAuth(firstServer.declaration.auth, true)).toBe("compat:read");
+      expect(requestedScopesForAuth(firstServer.declaration.auth, false)).toBe(
+        "compat:read compat:write",
+      );
+      expect(
+        await getPortableMcpOAuthStatus(
+          env.stateDirectory,
+          { plugin: "codex-compat-mcp", server: "compat" },
+          firstServer.declaration.url,
+          firstServer.declaration.auth?.type === "oauth",
+        ),
+      ).toBe("disconnected");
+    }
+
+    // Skill-only upgrade with patch bump must update installed skill content and retain OAuth auth.
+    writeMarketplace("1.0.1", "Updated v1.0.1 skill instructions.");
+    const upgraded = await installFromMarketplace("heliasar", mpRoot, "codex-compat-mcp", {
+      pluginsRoot: env.pluginsRoot,
+      stateDirectory: env.stateDirectory,
+      stateStore: env.ledger.plugins,
+      grants: env.grants,
+      replace: true,
+    });
+    expect(upgraded.version).toBe("1.0.1");
+    const upgradedSkill = await readPortablePluginSkillContent(
+      upgraded.destination,
+      "skills/triage/SKILL.md",
+    );
+    expect(upgradedSkill.body).toContain("Updated v1.0.1 skill instructions.");
+
+    const upgradedSnap = await manager.snapshot();
+    const upgradedPlugin = upgradedSnap.plugins.find((p) => p.name === "codex-compat-mcp");
+    expect(upgradedPlugin?.version).toBe("1.0.1");
+    expect(upgradedPlugin?.mcpServers[0]?.oauthStatus).toBe("needs_auth");
+  } finally {
+    await manager.close();
+    await pool.close();
+  }
+});

@@ -444,3 +444,168 @@ test("parses plugin skill execution overrides and reports warnings through diagn
   expect(content.executionOverride).toEqual({ model: "gpt-6.2-sol", effort: "xhigh" });
   expect(warnings).toEqual([]);
 });
+
+test("merges extensions.overseer.mcpAuth for Codex-compatible stripped mcp.json and validates malformed maps", async () => {
+  const { discoverPortablePluginPackages } = await import("./portable-plugins.ts");
+  using local = fixture();
+
+  local.put("packs/codex-compat/plugin.json", {
+    $schema: `${schema}plugin.schema.json`,
+    name: "fastmail-mcp",
+    version: "1.17.0",
+    description: "Fastmail connector",
+    extensions: {
+      "com.openai": {
+        interface: {
+          displayName: "Fastmail",
+          shortDescription: "Read, triage, draft mail",
+        },
+      },
+      overseer: {
+        mcpAuth: {
+          fastmail: {
+            type: "oauth",
+            client: { mode: "dcr" },
+            baseScopes: ["fastmail:read"],
+            defaultScopes: ["fastmail:read", "fastmail:write"],
+          },
+        },
+      },
+    },
+  });
+  local.put("packs/codex-compat/mcp.json", {
+    $schema: `${schema}mcp.schema.json`,
+    mcpServers: {
+      fastmail: {
+        type: "streamable-http",
+        url: "https://fastmail.heliasar.com/mcp",
+      },
+    },
+  });
+
+  local.put("packs/bad-auth/plugin.json", {
+    $schema: `${schema}plugin.schema.json`,
+    name: "bad-auth",
+    version: "0.1.0",
+    extensions: {
+      overseer: {
+        mcpAuth: {
+          broken: { type: "api-key" },
+        },
+      },
+    },
+  });
+  local.put("packs/bad-auth/mcp.json", {
+    $schema: `${schema}mcp.schema.json`,
+    mcpServers: {
+      broken: {
+        type: "streamable-http",
+        url: "https://example.com/mcp",
+      },
+    },
+  });
+
+  local.put("packs/whitespace-key/plugin.json", {
+    $schema: `${schema}plugin.schema.json`,
+    name: "whitespace-key",
+    version: "0.1.0",
+    extensions: {
+      overseer: {
+        mcpAuth: {
+          mail: { type: "oauth", baseScopes: ["mail:read"] },
+          "mail ": { type: "oauth", baseScopes: ["mail:write"] },
+        },
+      },
+    },
+  });
+  local.put("packs/whitespace-key/mcp.json", {
+    $schema: `${schema}mcp.schema.json`,
+    mcpServers: {
+      mail: {
+        type: "streamable-http",
+        url: "https://mail.example.test/mcp",
+      },
+    },
+  });
+
+  local.put("packs/precedence/plugin.json", {
+    $schema: `${schema}plugin.schema.json`,
+    name: "precedence",
+    version: "0.1.0",
+    extensions: {
+      overseer: {
+        mcpAuth: {
+          inline: { type: "oauth", baseScopes: ["fallback:read"] },
+          local: { type: "oauth", baseScopes: ["stdio:read"] },
+        },
+      },
+    },
+  });
+  local.put("packs/precedence/mcp.json", {
+    $schema: `${schema}mcp.schema.json`,
+    mcpServers: {
+      inline: {
+        type: "streamable-http",
+        url: "https://inline.example.test/mcp",
+        extensions: {
+          "com.openai": {
+            auth: { type: "oauth", baseScopes: ["inline:read"] },
+          },
+        },
+      },
+      local: {
+        type: "stdio",
+        command: "local-tool",
+      },
+    },
+  });
+
+  const rich = await discoverPortablePluginPackages([join(local.home, "packs")]);
+  const fastmail = rich.plugins.find((p) => p.name === "fastmail-mcp");
+  expect(fastmail?.components.mcpServers[0]?.declaration).toEqual({
+    type: "streamable-http",
+    url: "https://fastmail.heliasar.com/mcp",
+    auth: {
+      type: "oauth",
+      client: { mode: "dcr" },
+      baseScopes: ["fastmail:read"],
+      defaultScopes: ["fastmail:read", "fastmail:write"],
+    },
+  });
+
+  const badAuth = rich.plugins.find((p) => p.name === "bad-auth");
+  expect(badAuth?.components.mcpServers[0]?.declaration).toEqual({
+    type: "streamable-http",
+    url: "https://example.com/mcp",
+  });
+
+  const whitespaceKey = rich.plugins.find((p) => p.name === "whitespace-key");
+  expect(whitespaceKey?.components.mcpServers[0]?.declaration).toEqual({
+    type: "streamable-http",
+    url: "https://mail.example.test/mcp",
+  });
+
+  const precedence = rich.plugins.find((p) => p.name === "precedence");
+  expect(precedence?.components.mcpServers).toEqual([
+    {
+      name: "inline",
+      declaration: {
+        type: "streamable-http",
+        url: "https://inline.example.test/mcp",
+        auth: { type: "oauth", baseScopes: ["inline:read"] },
+      },
+    },
+    {
+      name: "local",
+      declaration: {
+        type: "stdio",
+        command: "local-tool",
+      },
+    },
+  ]);
+
+  expect(rich.diagnostics.map(({ message }) => message)).toEqual([
+    'Ignored invalid "overseer.mcpAuth" extension.',
+    'Ignored invalid "overseer.mcpAuth" extension.',
+  ]);
+});
