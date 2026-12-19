@@ -75,8 +75,9 @@ export function isDesktopRendererUrl(
 }
 
 /**
- * Microphone and camera access go to the desktop window's own page and nowhere else. A request
- * that says which devices it wants (`mediaTypes`) may ask only for audio and video.
+ * Microphone, camera, and view-only display capture access go to the desktop window's own page and
+ * nowhere else. A `media` request that lists `mediaTypes` may ask only for audio and video; a
+ * `display-capture` request may ask only for video (never display/system audio).
  */
 export function permitsDesktopMedia(
   windowWebContentsId: number,
@@ -85,10 +86,17 @@ export function permitsDesktopMedia(
   requestingUrl: string,
   mediaTypes?: readonly string[],
 ): boolean {
+  if (requesterWebContentsId !== windowWebContentsId || !isDesktopRendererUrl(requestingUrl)) {
+    return false;
+  }
+  if (permission === "display-capture") {
+    return (
+      mediaTypes === undefined ||
+      (mediaTypes.length > 0 && mediaTypes.every((mediaType) => mediaType === "video"))
+    );
+  }
   return (
-    requesterWebContentsId === windowWebContentsId &&
     permission === "media" &&
-    isDesktopRendererUrl(requestingUrl) &&
     (mediaTypes === undefined ||
       (mediaTypes.length > 0 &&
         mediaTypes.every((mediaType) => mediaType === "audio" || mediaType === "video")))

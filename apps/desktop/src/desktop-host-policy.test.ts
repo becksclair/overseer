@@ -98,12 +98,24 @@ describe("desktop host policy", () => {
     }
   });
 
-  test("refuses a media request for anything but audio and video", () => {
+  test("refuses a media request for anything but audio and video, and scopes display-capture to view-only desktop page", () => {
     const page = "file:///opt/overseer/renderer.html";
     expect(permitsDesktopMedia(7, 7, "media", page, [])).toBe(false);
     expect(permitsDesktopMedia(7, 7, "media", page, ["video", "screen"])).toBe(false);
     expect(permitsDesktopMedia(7, 7, "media", page, ["unknown"])).toBe(false);
-    expect(permitsDesktopMedia(7, 7, "display-capture", page, ["video"])).toBe(false);
+    expect(permitsDesktopMedia(7, 7, "notifications", page)).toBe(false);
+
+    // View-only display-capture is allowed strictly for the owning desktop renderer window.
+    expect(permitsDesktopMedia(7, 7, "display-capture", page)).toBe(true);
+    expect(permitsDesktopMedia(7, 7, "display-capture", page, ["video"])).toBe(true);
+    expect(permitsDesktopMedia(7, 7, "display-capture", page, [])).toBe(false);
+    expect(permitsDesktopMedia(7, 7, "display-capture", page, ["audio"])).toBe(false);
+    expect(permitsDesktopMedia(7, 7, "display-capture", page, ["audio", "video"])).toBe(false);
+    expect(permitsDesktopMedia(7, 8, "display-capture", page, ["video"])).toBe(false);
+    expect(permitsDesktopMedia(7, undefined, "display-capture", page, ["video"])).toBe(false);
+    expect(permitsDesktopMedia(7, 7, "display-capture", "https://example.test/", ["video"])).toBe(
+      false,
+    );
   });
 
   test("publishes a control close only for the current socket record", () => {
