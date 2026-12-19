@@ -310,6 +310,9 @@ describe("DesktopInstantConnectPrewarmer", () => {
     const fakeMic = { readyState: "live" } as MediaStreamTrack;
     const fallbackPromise = activateDesktopWarmPeer({
       warm: fallbackCase.warm,
+      recoverCall: async () => {
+        throw new Error("Rejected ticket must not trigger recovery");
+      },
       micTracks: [fakeMic],
       isStillActive: () => true,
       activateConnection: async () => ({
@@ -334,7 +337,7 @@ describe("DesktopInstantConnectPrewarmer", () => {
     const fallbackResult = await fallbackPromise;
     expect(fallbackResult).toEqual({ outcome: "fallback", fallbackReason: "config_mismatch" });
     expect(fallbackCase.isClosed()).toBe(true);
-    expect(fallbackCase.replacedTrack()).toBe(fakeMic);
+    expect(fallbackCase.replacedTrack()).toBeNull();
     expect(disconnectSideEffects).toBe(0);
     expect(endCallCount).toBe(0);
 
@@ -345,6 +348,9 @@ describe("DesktopInstantConnectPrewarmer", () => {
     const activateGate = Promise.withResolvers<void>();
     const cancelPromise = activateDesktopWarmPeer({
       warm: cancelCase.warm,
+      recoverCall: async () => {
+        throw new Error("Cancelled call must not recover");
+      },
       micTracks: [fakeMic],
       isStillActive: () => stillActive,
       activateConnection: async () => {
@@ -369,17 +375,22 @@ describe("DesktopInstantConnectPrewarmer", () => {
       }),
     );
     await Bun.sleep(5);
+    expect(cancelCase.replacedTrack()).toBeNull();
     stillActive = false;
     activateGate.resolve();
     const cancelResult = await cancelPromise;
     expect(cancelResult).toEqual({ outcome: "cancelled", endedRemoteCall: true });
     expect(cancelEndedRemote).toBe(1);
     expect(cancelCase.isClosed()).toBe(true);
+    expect(cancelCase.replacedTrack()).toBeNull();
 
     // 3. Successful activation returns buffered track + messages for post-activation commit.
     const okCase = makeInteractiveWarm();
     const okPromise = activateDesktopWarmPeer({
       warm: okCase.warm,
+      recoverCall: async () => {
+        throw new Error("Successful activation must not recover");
+      },
       micTracks: [fakeMic],
       isStillActive: () => true,
       activateConnection: async () => ({
@@ -412,7 +423,98 @@ describe("DesktopInstantConnectPrewarmer", () => {
       expect(okResult.sessionStartedAtMs).toBe(123);
     }
     expect(okCase.isClosed()).toBe(false);
+    expect(okCase.replacedTrack()).toBe(fakeMic);
   });
+
+  test("negotiates while permission is pending but never publishes during delayed authorization", async () => {
+    const fixture = makeInteractiveWarm();
+    const permission = Promise.withResolvers<MediaStreamTrack[]>();
+    const decision = Promise.withResolvers<void>();
+    const requested = Promise.withResolvers<void>();
+    let applied = false;
+    fixture.warm.peer.setRemoteDescription = async () => {
+      applied = true;
+    };
+    const result = activateDesktopWarmPeer({
+      warm: fixture.warm,
+      micTracks: permission.promise,
+      isStillActive: () => true,
+      activateConnection: async () => {
+        requested.resolve();
+        await decision.promise;
+        return {
+          available: true,
+          ok: false,
+          connectMode: "instant_connect_fallback",
+          fallbackReason: "binding_mismatch",
+        };
+      },
+      endCall: async () => {},
+      recoverCall: async () => {
+        throw new Error("no recovery on explicit rejection");
+      },
+    });
+    expect(applied).toBe(true);
+    fixture.channelTarget.dispatchEvent(
+      new MessageEvent("message", {
+        data: JSON.stringify({ type: "session.started", session: { id: "sess_delay" } }),
+      }),
+    );
+    permission.resolve([{ readyState: "live" } as MediaStreamTrack]);
+    await requested.promise;
+    fixture.peerTarget.dispatchEvent(new Event("track"));
+    expect(fixture.replacedTrack()).toBeNull();
+    decision.resolve();
+    expect(await result).toEqual({ outcome: "fallback", fallbackReason: "binding_mismatch" });
+    expect(fixture.replacedTrack()).toBeNull();
+  });
+
+  for (const scenario of [
+    "lost response",
+    "promotion failure",
+    "cleanup failure",
+    "cancel during recovery",
+  ]) {
+    test(`warm activation fences direct retry: ${scenario}`, async () => {
+      const fixture = makeInteractiveWarm();
+      let active = true;
+      let recovered = 0;
+      fixture.warm.audioTransceiver.sender.replaceTrack = async () => {
+        throw new Error("promotion failed");
+      };
+      const result = activateDesktopWarmPeer({
+        warm: fixture.warm,
+        micTracks: [{ readyState: "live" } as MediaStreamTrack],
+        isStillActive: () => active,
+        activateConnection: async () => {
+          if (scenario === "lost response") throw new Error("network error");
+          return {
+            available: true,
+            ok: true,
+            providerSessionId: "sess_bound",
+            connectMode: "instant_connect",
+            ticketAgeMs: 1,
+            refreshedCount: 0,
+          };
+        },
+        endCall: async () => {},
+        recoverCall: async () => {
+          expect(fixture.isClosed()).toBe(true);
+          recovered++;
+          if (scenario === "cleanup failure") throw new Error("unconfirmed");
+          if (scenario === "cancel during recovery") active = false;
+        },
+      });
+      fixture.channelTarget.dispatchEvent(
+        new MessageEvent("message", {
+          data: JSON.stringify({ type: "session.started", session: { id: "sess_bound" } }),
+        }),
+      );
+      if (scenario === "cleanup failure") await expect(result).rejects.toThrow("unconfirmed");
+      else expect((await result).outcome).toBe(active ? "fallback" : "cancelled");
+      expect(recovered).toBe(1);
+    });
+  }
 
   test("hasInboundAudioStarted requires real inbound audio RTP or audible playback (P1 #11)", async () => {
     const silentStats = new Map([

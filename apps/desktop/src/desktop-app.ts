@@ -2179,7 +2179,7 @@ type ActiveDesktopCallLatency = {
 };
 
 let activeCallLatency: ActiveDesktopCallLatency | undefined;
-let activatingWarmPeer: RTCPeerConnection | undefined;
+let callLifetime = new AbortController();
 
 function clearDesktopCallLatencyTimers(tracker: ActiveDesktopCallLatency | undefined) {
   if (!tracker) return;
@@ -2263,6 +2263,7 @@ function maybePrewarmSelectedSession() {
 }
 
 const stopLiveVideoForUnload = () => {
+  callLifetime.abort();
   desktopPrewarmer.invalidate();
   screenSharePicker.cancel();
   attachedCameraTrack = undefined;
@@ -3760,8 +3761,9 @@ function playGeminiAudio(mimeType: string, data: string) {
 let syntheticMicrophone: SyntheticMicrophone | undefined;
 
 /** Capture the microphone, asking the OS for access first where it gates it (macOS). */
-async function openMicrophone(): Promise<MediaStream> {
+async function openMicrophone(signal?: AbortSignal): Promise<MediaStream> {
   const access = await window.overseer.voice.microphoneAccess();
+  signal?.throwIfAborted();
   if (!access.granted) throw new Error(access.reason);
   if (access.synthetic) {
     // Scripted runs speak through this instead of a device (see scripts/voice-selftest.ts).
@@ -4225,9 +4227,79 @@ const analysisSwapQueue = createAnalysisModeSwapQueue({
   },
 });
 
+async function prepareOpenAiMicrophone(signal: AbortSignal) {
+  const context = new AudioContext();
+  audioContext = context;
+  const workletUrl =
+    location.protocol === "http:"
+      ? "/src/opening-audio-worklet.ts"
+      : "./dist/opening-audio-worklet.js";
+  const [stream] = await Promise.all([
+    openMicrophone(signal).then((mic) => {
+      const stop = () => mic.getTracks().forEach((track) => track.stop());
+      if (signal.aborted) stop();
+      else signal.addEventListener("abort", stop, { once: true });
+      return mic;
+    }),
+    context.resume(),
+    context.audioWorklet.addModule(workletUrl),
+  ]);
+  signal.throwIfAborted();
+  microphone = stream;
+  micAnalyser = context.createAnalyser();
+  micAnalyser.fftSize = 512;
+  const mutedMonitor = context.createGain();
+  mutedMonitor.gain.value = 0;
+  const microphoneSource = context.createMediaStreamSource(microphone);
+  microphoneSource.connect(micAnalyser);
+  micAnalyser.connect(mutedMonitor);
+  mutedMonitor.connect(context.destination);
+
+  const capture = new AudioWorkletNode(context, "overseer-opening-audio", {
+    outputChannelCount: [1],
+    channelCount: 1,
+    channelCountMode: "explicit",
+  });
+  const outgoing = context.createMediaStreamDestination();
+  const failed = () => {
+    if (signal.aborted) return;
+    showError(new Error("Voice capture failed before audio could be delivered"));
+    void queueSessionStop();
+  };
+  capture.addEventListener("processorerror", failed);
+  capture.port.addEventListener("message", failed);
+  capture.port.start();
+  const command = (message: "open" | "close") => {
+    // oxlint-disable-next-line unicorn/require-post-message-target-origin -- MessagePort
+    capture.port.postMessage(message);
+  };
+  microphoneSource.connect(capture);
+  capture.connect(outgoing);
+  signal.addEventListener(
+    "abort",
+    () => {
+      command("close");
+      capture.disconnect();
+      outgoing.stream.getTracks().forEach((track) => track.stop());
+    },
+    { once: true },
+  );
+  return {
+    stream: outgoing.stream,
+    open(sessionId: string) {
+      if (signal.aborted) return;
+      command("open");
+      // Only the owned daemon receives speech edges, and only after activation.
+      if (window.overseer.localCommands)
+        watchDesktopSpeech(microphoneSource, mutedMonitor, sessionId);
+    },
+  };
+}
+
 async function startMedia(
   dcid: OwningClientSession["openaiDataChannelId"],
-  tapAtMs: number = performance.now(),
+  capture: ReturnType<typeof prepareOpenAiMicrophone>,
+  tapAtMs: number,
 ) {
   if (!identity) throw new Error("Control session is not ready");
   const currentSessionId = identity.sessionId;
@@ -4235,22 +4307,8 @@ async function startMedia(
   activeSwapGeneration = 0;
   swappingOutgoingEvents = undefined;
   activeCallLatency = undefined;
-  microphone = await openMicrophone();
-  audioContext = new AudioContext();
-  await audioContext.resume();
-  micAnalyser = audioContext.createAnalyser();
-  micAnalyser.fftSize = 512;
-  const mutedMonitor = audioContext.createGain();
-  mutedMonitor.gain.value = 0;
-  const microphoneSource = audioContext.createMediaStreamSource(microphone);
-  microphoneSource.connect(micAnalyser);
-  micAnalyser.connect(mutedMonitor);
-  mutedMonitor.connect(audioContext.destination);
-  // Computer Use needs the app's own daemon, so no other daemon is sent speech edges.
-  if (window.overseer.localCommands)
-    watchDesktopSpeech(microphoneSource, mutedMonitor, currentSessionId);
-
-  const micTracks = microphone.getAudioTracks();
+  const signal = callLifetime.signal;
+  signal.throwIfAborted();
   const warmCheck = desktopPrewarmer.takeReady(currentSessionId, dcid);
   let fallbackReason: string | undefined = warmCheck.ready
     ? undefined
@@ -4264,19 +4322,33 @@ async function startMedia(
       sessionId: identity.sessionId,
       connectionEpoch: identity.connectionEpoch,
     };
-    activatingWarmPeer = warm.peer;
+    const cancelPeer = () => {
+      warm.events.channel.close();
+      warm.peer.close();
+    };
+    signal.addEventListener("abort", cancelPeer, { once: true });
     const activation = await activateDesktopWarmPeer({
       warm,
-      micTracks,
-      isStillActive: () => running && activatingWarmPeer === warm.peer,
+      micTracks: capture.then(({ stream }) => stream.getAudioTracks()),
+      isStillActive: () =>
+        running &&
+        !signal.aborted &&
+        identity?.sessionId === currentSessionId &&
+        identity.connectionEpoch === activationIdentity.connectionEpoch,
       activateConnection: (request) => window.overseer.activateConnection(request),
       endCall: () => window.overseer.endCall(activationIdentity),
-    });
-    if (activatingWarmPeer === warm.peer) activatingWarmPeer = undefined;
-    if (activation.outcome === "cancelled") {
-      return;
-    }
+      recoverCall: async () => {
+        const result = await window.overseer.endCall({
+          ...activationIdentity,
+          reason: "media-recovery",
+        });
+        if (!result.available) throw new Error(result.reason);
+      },
+    }).finally(() => signal.removeEventListener("abort", cancelPeer));
+    if (activation.outcome === "cancelled")
+      throw new Error("Voice session changed during activation");
     if (activation.outcome === "activated") {
+      (await capture).open(currentSessionId);
       const warmTracker: ActiveDesktopCallLatency = {
         voiceSessionId: currentSessionId,
         connectMode: "instant_connect",
@@ -4334,6 +4406,8 @@ async function startMedia(
     if (!running) return;
   }
 
+  const outgoing = await capture;
+  signal.throwIfAborted();
   const directTracker: ActiveDesktopCallLatency = {
     voiceSessionId: currentSessionId,
     connectMode: fallbackReason ? "instant_connect_fallback" : "direct",
@@ -4352,13 +4426,23 @@ async function startMedia(
   liveContext = new LiveContextMeter();
   installLiveSpeaking(currentEvents.channel);
   bindOpenAiPeerHandlers(currentPeer, currentEvents);
-  for (const track of micTracks) currentPeer.addTrack(track, microphone);
+  currentEvents.channel.addEventListener(
+    "open",
+    () => {
+      if (peer === currentPeer) outgoing.open(currentSessionId);
+    },
+    { once: true },
+  );
+  for (const track of outgoing.stream.getAudioTracks())
+    currentPeer.addTrack(track, outgoing.stream);
   const preparedVideo = liveVideo.preparePeer(currentPeer);
   await currentPeer.setLocalDescription(await currentPeer.createOffer());
+  signal.throwIfAborted();
   directTracker.marks.offerReadyAtMs = performance.now();
   const call = await window.overseer.createCall(currentPeer.localDescription?.sdp ?? "", dcid, {
     supportsAnalysisSwap: true,
   });
+  signal.throwIfAborted();
   if (!call.available) throw new Error(call.reason);
   await currentPeer.setRemoteDescription({
     type: "answer",
@@ -4374,7 +4458,7 @@ async function stopSession() {
   let bubbleExitError = bubbleRestoreFailure;
   bubbleRestoreFailure = undefined;
   running = false;
-  activatingWarmPeer = undefined;
+  callLifetime.abort();
   desktopPrewarmer.invalidate();
   clearDesktopCallLatencyTimers(activeCallLatency);
   activeCallLatency = undefined;
@@ -4525,6 +4609,9 @@ function queueSessionStop(
   completedFarewell?: SpokenFarewell,
   endedEvent?: Record<string, unknown>,
 ) {
+  // Interrupt capture now; serialized teardown can otherwise sit behind activation.
+  if (running && call === callGeneration && (!completedFarewell || completedFarewell === farewell))
+    callLifetime.abort();
   lifecycleTask = lifecycleTask
     .then(async () => {
       if (
@@ -4545,6 +4632,7 @@ async function startSession() {
   if (running) return;
   const tapAtMs = performance.now();
   running = true;
+  callLifetime = new AbortController();
   callGeneration += 1;
   renderUpdateButton();
   updateComposerAvailability();
@@ -4566,21 +4654,30 @@ async function startSession() {
       if (!provider.available) throw new Error(provider.reason);
       voiceProvider = provider.provider;
     }
+    callLifetime.signal.throwIfAborted();
+    // Local, tap-only capture can overlap history replay; nothing leaves the worklet yet.
+    const capture =
+      voiceProvider === "openai" ? prepareOpenAiMicrophone(callLifetime.signal) : undefined;
+    // Control may fail before startMedia consumes the microphone result.
+    void capture?.catch(() => {});
     syncCamera();
     const connected = identity?.sessionId === sessionSelection.sessionId ? identity : undefined;
     if (resumeExisting && !connected) clearTimeline("Replaying session history…");
     const currentIdentity = connected ?? (await startControl({ replayAll: resumeExisting }));
-    if (voiceProvider === "gemini") {
+    callLifetime.signal.throwIfAborted();
+    if (!capture) {
       interruptButton.disabled = false;
       await startGeminiMedia(currentIdentity);
     } else {
-      await startMedia(currentIdentity.openaiDataChannelId, tapAtMs);
+      await startMedia(currentIdentity.openaiDataChannelId, capture, tapAtMs);
+      callLifetime.signal.throwIfAborted();
       analysisMode.setCallRunning(true);
     }
     await refreshSessionCatalog();
+    callLifetime.signal.throwIfAborted();
     await enterVoiceBubble();
   } catch (error) {
-    showError(error);
+    if (!callLifetime.signal.aborted) showError(error);
     void camera.stop("call-failed");
     await stopSession();
   }

@@ -104,7 +104,11 @@ interface Window {
     reportCallLatency(
       sample: import("@overseer/protocol").CallConnectLatencySample,
     ): Promise<SettingsResponse>;
-    endCall(identity: { sessionId: string; connectionEpoch: number }): Promise<SettingsResponse>;
+    endCall(identity: {
+      sessionId: string;
+      connectionEpoch: number;
+      reason?: "media-recovery";
+    }): Promise<SettingsResponse>;
     setAnalysisMode(request: {
       sessionId: string;
       connectionEpoch: number;

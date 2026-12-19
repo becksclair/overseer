@@ -2578,6 +2578,7 @@ ipcMain.handle("openai-end-call", (_event, identity) => {
     body: JSON.stringify({
       sessionId: identity.sessionId,
       connectionEpoch: identity.connectionEpoch,
+      ...(identity.reason === "media-recovery" ? { reason: identity.reason } : {}),
     }),
   });
 });

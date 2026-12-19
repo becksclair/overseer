@@ -725,11 +725,13 @@ type CacheEntry<T> = { value: T; fetchedAt: number };
 async function raceWithTimeout<T>(
   promise: Promise<T>,
   timeoutMs: number,
+  deadline?: Promise<void>,
 ): Promise<{ done: true; value: T } | { done: false }> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
       promise.then((value) => ({ done: true as const, value })),
+      ...(deadline ? [deadline.then(() => ({ done: false as const }))] : []),
       new Promise<{ done: false }>((resolve) => {
         timer = setTimeout(() => resolve({ done: false }), timeoutMs);
         timer.unref?.();
@@ -749,8 +751,12 @@ function extractUntrustedObject(result: unknown): Record<string, unknown> | unde
 }
 
 export class LiveContextBriefingBuilder {
-  #personalRefCache?: CacheEntry<string[]>;
-  #nowMdCache?: CacheEntry<string[]>;
+  // One slot per local note. Never cache a rendered session, dialogue, tasks or persona.
+  #localNotes = new Map<
+    "reference" | "now",
+    CacheEntry<string[]> & { sessionId: string; revision: string }
+  >();
+  #invalidation = new AbortController();
   #hindsightCache?: CacheEntry<readonly HindsightBackgroundItem[]>;
   #calendarCache?: CacheEntry<readonly LiveContextCalendarEvent[]>;
   #t3Cache?: CacheEntry<readonly LiveContextT3Thread[]>;
@@ -758,11 +764,26 @@ export class LiveContextBriefingBuilder {
   constructor(private readonly sources: OwnerBriefingSources) {}
 
   invalidateCaches(): void {
-    this.#personalRefCache = undefined;
-    this.#nowMdCache = undefined;
+    this.#invalidation.abort();
+    this.#invalidation = new AbortController();
+    this.#localNotes.clear();
     this.#hindsightCache = undefined;
     this.#calendarCache = undefined;
     this.#t3Cache = undefined;
+  }
+
+  /** Warm only local, revision-checkable sources. No network reads or provider traffic. */
+  async prefetchLocalNotes(sessionId: string): Promise<void> {
+    if (this.sources.fixture) return;
+    const signal = AbortSignal.any([
+      this.#invalidation.signal,
+      AbortSignal.timeout(LATE_ENRICH_BUDGET_MS),
+    ]);
+    const nowMs = this.sources.now?.() ?? Date.now();
+    await Promise.all([
+      this.#localNote("reference", sessionId, nowMs, signal, true),
+      this.#localNote("now", sessionId, nowMs, signal, true),
+    ]);
   }
 
   async prepareOwnerBriefing(input: {
@@ -770,6 +791,8 @@ export class LiveContextBriefingBuilder {
     timeZone?: string;
     locale?: VoiceLocale;
     signal?: AbortSignal;
+    /** Stop waiting for enrichment when the authenticated sideband is ready. */
+    sidebandReady?: Promise<void>;
   }): Promise<OwnerStartupBriefing> {
     const fixture = this.sources.fixture;
     const nowMs = fixture?.nowIso
@@ -835,20 +858,24 @@ export class LiveContextBriefingBuilder {
       : (this.sources.listLearnedProcedures?.() ?? []);
 
     const lateSignal = AbortSignal.timeout(LATE_ENRICH_BUDGET_MS);
-    const fetchSignal = input.signal ? AbortSignal.any([input.signal, lateSignal]) : lateSignal;
+    const fetchSignal = AbortSignal.any([
+      this.#invalidation.signal,
+      lateSignal,
+      ...(input.signal ? [input.signal] : []),
+    ]);
 
-    const personalRefTask = this.#loadPersonalReference(nowMs, fetchSignal);
-    const nowMdTask = this.#loadNowMd(nowMs, fetchSignal);
+    const personalRefTask = this.#localNote("reference", input.sessionId, nowMs, fetchSignal);
+    const nowMdTask = this.#localNote("now", input.sessionId, nowMs, fetchSignal);
     const hindsightTask = this.#loadHindsightDossier(nowMs, fetchSignal);
     const calendarTask = this.#loadCalendar(nowMs, fetchSignal);
     const t3Task = this.#loadT3Threads(nowMs, fetchSignal);
 
     const [personalRefRace, nowMdRace, hindsightRace, calendarRace, t3Race] = await Promise.all([
-      raceWithTimeout(personalRefTask, budgetMs),
-      raceWithTimeout(nowMdTask, budgetMs),
-      raceWithTimeout(hindsightTask, budgetMs),
-      raceWithTimeout(calendarTask, budgetMs),
-      raceWithTimeout(t3Task, budgetMs),
+      raceWithTimeout(personalRefTask, budgetMs, input.sidebandReady),
+      raceWithTimeout(nowMdTask, budgetMs, input.sidebandReady),
+      raceWithTimeout(hindsightTask, budgetMs, input.sidebandReady),
+      raceWithTimeout(calendarTask, budgetMs, input.sidebandReady),
+      raceWithTimeout(t3Task, budgetMs, input.sidebandReady),
     ]);
 
     const personalRefLines = personalRefRace.done ? personalRefRace.value : [];
@@ -1172,57 +1199,47 @@ export class LiveContextBriefingBuilder {
     };
   }
 
-  async #loadPersonalReference(nowMs: number, signal: AbortSignal): Promise<string[]> {
+  async #localNote(
+    kind: "reference" | "now",
+    sessionId: string,
+    nowMs: number,
+    signal: AbortSignal,
+    idle = false,
+  ): Promise<string[]> {
+    const reference = kind === "reference";
+    const summarize = reference ? summarizePersonalReference : summarizeNowFollowups;
     const fixture = this.sources.fixture;
     if (fixture) {
-      return fixture.personalReferenceText !== undefined
-        ? summarizePersonalReference(fixture.personalReferenceText)
-        : [];
+      const text = reference ? fixture.personalReferenceText : fixture.nowMdText;
+      return text === undefined ? [] : summarize(text);
     }
-    if (this.#personalRefCache && nowMs - this.#personalRefCache.fetchedAt < DOSSIER_CACHE_TTL_MS) {
-      return this.#personalRefCache.value;
-    }
-    const binding = this.sources.personalReference?.()?.bind(() => !signal.aborted);
-    if (!binding) return [];
     try {
+      const source = reference ? this.sources.personalReference?.() : this.sources.obsidianRead?.();
+      if (!source || (idle && !source.briefingRevision)) return [];
+      const revision = await source.briefingRevision?.(NOW_FOLLOWUP_NOTE_PATH);
+      if (signal.aborted) return [];
+      const cached = this.#localNotes.get(kind);
+      const ttl = reference ? DOSSIER_CACHE_TTL_MS : FAST_CACHE_TTL_MS;
+      if (
+        revision &&
+        cached?.sessionId === sessionId &&
+        cached.revision === revision &&
+        nowMs - cached.fetchedAt < ttl
+      )
+        return cached.value;
+      if (idle && !revision) return [];
+      const binding = source.bind(() => !signal.aborted);
+      if (!binding) return [];
       const result = await binding.invoke(
-        readPersonalReferenceToolName,
-        {},
-        {
-          toolCallId: `briefing-personal-ref:${nowMs}`,
-          signal,
-        },
+        reference ? readPersonalReferenceToolName : obsidianReadNoteToolName,
+        reference ? {} : { path: NOW_FOLLOWUP_NOTE_PATH },
+        { toolCallId: `briefing-${reference ? "personal-ref" : "now-md"}:${nowMs}`, signal },
       );
       const data = extractUntrustedObject(result);
-      if (!data || typeof data.text !== "string") return [];
-      const lines = summarizePersonalReference(data.text);
-      this.#personalRefCache = { value: lines, fetchedAt: nowMs };
-      return lines;
-    } catch {
-      return [];
-    }
-  }
-
-  async #loadNowMd(nowMs: number, signal: AbortSignal): Promise<string[]> {
-    const fixture = this.sources.fixture;
-    if (fixture) {
-      return fixture.nowMdText !== undefined ? summarizeNowFollowups(fixture.nowMdText) : [];
-    }
-    if (this.#nowMdCache && nowMs - this.#nowMdCache.fetchedAt < FAST_CACHE_TTL_MS) {
-      return this.#nowMdCache.value;
-    }
-    const binding = this.sources.obsidianRead?.()?.bind(() => !signal.aborted);
-    if (!binding) return [];
-    try {
-      const result = await binding.invoke(
-        obsidianReadNoteToolName,
-        { path: NOW_FOLLOWUP_NOTE_PATH },
-        { toolCallId: `briefing-now-md:${nowMs}`, signal },
-      );
-      const data = extractUntrustedObject(result);
-      if (!data || typeof data.text !== "string") return [];
-      const lines = summarizeNowFollowups(data.text);
-      this.#nowMdCache = { value: lines, fetchedAt: nowMs };
+      if (signal.aborted || !data || typeof data.text !== "string") return [];
+      const lines = summarize(data.text);
+      if (revision)
+        this.#localNotes.set(kind, { sessionId, revision, value: lines, fetchedAt: nowMs });
       return lines;
     } catch {
       return [];
@@ -1246,6 +1263,7 @@ export class LiveContextBriefingBuilder {
         limit: 12,
         signal,
       });
+      if (signal.aborted) return [];
       if (items.length > 0) this.#hindsightCache = { value: items, fetchedAt: nowMs };
       return items;
     } catch {
@@ -1294,6 +1312,7 @@ export class LiveContextBriefingBuilder {
           ...(typeof e.status === "string" ? { status: e.status } : {}),
         });
       }
+      if (signal.aborted) return [];
       this.#calendarCache = { value: events, fetchedAt: nowMs };
       return events;
     } catch {
@@ -1330,6 +1349,7 @@ export class LiveContextBriefingBuilder {
         if (thread.updatedAt) item.updatedAt = thread.updatedAt;
         active.push(item);
       }
+      if (signal.aborted) return [];
       this.#t3Cache = { value: active, fetchedAt: nowMs };
       return active;
     } catch {
