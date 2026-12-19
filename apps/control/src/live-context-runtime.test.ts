@@ -958,3 +958,166 @@ describe("GPT-Live owner context integration", () => {
     }
   });
 });
+
+test("only finalized recorded owner calls fork, with a child pointer back to the same conversation", async () => {
+  const ledger = new Ledger(":memory:");
+  const offers: string[] = [];
+  const requests: Record<string, unknown>[] = [];
+  const sent: string[] = [];
+  const finalized = Promise.withResolvers<void>();
+  const gw = new OpenAiLiveGateway({
+    apiKey: "fixture",
+    recordCalls: true,
+    timing: { recordingPollMs: 1 },
+    onFunctionCall() {},
+    fetch: async (url, init) => {
+      const endpoint = String(url);
+      if (endpoint.endsWith("/content")) {
+        if (endpoint.includes("parent")) await finalized.promise;
+        return new Response(new Uint8Array([82, 73, 70, 70]), {
+          headers: { "content-type": "audio/wav" },
+        });
+      }
+      offers.push(endpoint);
+      requests.push(JSON.parse(String(init?.body)));
+      return Response.json(
+        {
+          session: { id: offers.length === 1 ? "parent" : "child_" + offers.length, store: true },
+          transport: { type: "webrtc", sdp: "v=0\r\nanswer" },
+        },
+        { status: 201 },
+      );
+    },
+    socketFactory: async () => ({
+      on(event, cb) {
+        if (event === "open") queueMicrotask(cb);
+      },
+      send(s) {
+        sent.push(s);
+      },
+      close() {},
+    }),
+  });
+  const reminders = [{ title: "PARENT_CITRUS", dueAt: "2026-12-19T17:00:00+01:00" }];
+  let owned = true;
+  const runtime = await createOperatorRuntime({
+    ledger,
+    port: 0,
+    openAiRealtime: gw,
+    liveForksEnabled: true,
+    operators: new IdleOperatorManager(),
+    authenticate: () => (owned ? { kind: "admin", ownedDesktop: true } : { kind: "admin" }),
+    liveContextFixture: {
+      nowIso: "2026-12-19T08:45:00.000Z",
+      timeZone: "Europe/Madrid",
+      learnedProcedures: [],
+      hindsightStartupMemories: [],
+      hindsightRecallEntries: [],
+      calendarEvents: [],
+      t3Threads: [],
+      reminders,
+      seededEpisodes: [],
+    },
+  });
+  const sessionId = "sess-fork-wire";
+  const socket = await openSocket(runtime.port!, {
+    type: "start",
+    sessionId,
+    provider: "openai",
+    owner: "desktop",
+  });
+  const call = async (method: string, extra: object = {}) => {
+    const res = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+      method,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        sessionId,
+        connectionEpoch: socket.epoch,
+        ...(method === "POST" ? { sdp: "v=0\r\n" } : {}),
+        ...extra,
+      }),
+    });
+    if (!res.ok) throw new Error(await res.text());
+  };
+  const say = (providerSessionId: string, text: string) => {
+    runtime.recordVoiceTurn({
+      voiceSessionId: sessionId,
+      providerSessionId,
+      role: "user",
+      text,
+      startMs: 100,
+    });
+    runtime.recordVoiceTurn({
+      voiceSessionId: sessionId,
+      providerSessionId,
+      role: "assistant",
+      text: "I have noted this release decision.",
+      startMs: 240,
+    });
+  };
+  try {
+    await call("POST");
+    say("parent", "Remember the violet prototype discussion for the next release.");
+    await call("DELETE");
+    expect(ledger.contextPointers.getByProviderSessionId("parent")?.forkable).toBe(false);
+    finalized.resolve();
+    for (
+      let i = 0;
+      i < 50 && !ledger.contextPointers.getByProviderSessionId("parent")?.forkable;
+      i++
+    )
+      await Bun.sleep(5);
+    const parent = ledger.contextPointers.getByProviderSessionId("parent")!;
+    expect(parent.forkable).toBe(true);
+    expect(JSON.stringify(requests[0])).toContain("PARENT_CITRUS");
+    reminders[0]!.title = "CHILD_TANGERINE";
+    sent.length = 0;
+    await call("POST");
+    const refresh = sent
+      .map((s) => JSON.parse(s))
+      .filter((s) => s.type === "session.thinking.append")
+      .map((s) => s.content)
+      .join("");
+    expect(refresh).toContain("CHILD_TANGERINE");
+    expect(refresh).not.toContain("PARENT_CITRUS");
+    expect(offers[1]).toEndWith("/parent/fork");
+    expect(requests[1]).toMatchObject({
+      session: { store: true, delegation: { type: "client" } },
+      transport: { type: "webrtc", sdp: "v=0\r\n" },
+    });
+    expect(JSON.stringify(requests[1])).not.toContain("violet");
+    say("child_2", "Our new decision is to ship the heliotrope edition on Tuesday.");
+    await call("DELETE");
+    const child = ledger.contextPointers.getByProviderSessionId("child_2");
+    expect(child).toMatchObject({
+      kind: "live_fork",
+      parentSessionId: sessionId,
+      parentPointerId: parent.pointerId,
+    });
+    expect(child?.summary).toContain("heliotrope");
+    await call("POST", { recordCalls: false });
+    expect(offers[2]).toEndWith("/sessions");
+    expect(
+      sent.some((s) => s.includes("heliotrope") && s.includes("session.thinking.append")),
+    ).toBe(true);
+    await call("DELETE");
+    const topic = { forkPointerId: parent.pointerId };
+    owned = false;
+    await expect(call("POST", topic)).rejects.toThrow();
+    owned = true;
+    await expect(call("POST", { ...topic, recordCalls: false })).rejects.toThrow();
+    expect(offers.length).toBe(3);
+    sent.length = 0;
+    reminders.length = 0;
+    await call("POST", topic);
+    expect(offers[3]).toEndWith("/parent/fork");
+    expect(sent.join("")).toContain("Current call snapshot");
+    expect(sent.join("")).not.toContain("CHILD_TANGERINE");
+  } finally {
+    finalized.resolve();
+    socket.close();
+    await runtime.close();
+    gw.closeAll();
+    ledger.close();
+  }
+});

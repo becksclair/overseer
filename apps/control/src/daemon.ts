@@ -968,6 +968,9 @@ async function startDaemon(
       >
     | undefined;
   const recordingsDirectory = process.env.OVERSEER_RECORD_CALLS_DIR;
+  const selftestForkFrom=process.env.OVERSEER_SELFTEST_FORK_FROM;
+  const zdr=process.env.OVERSEER_OPENAI_ZDR==="1";
+  if(selftestForkFrom!==undefined && (memoryProfile==="production" || !recordingsDirectory || zdr || !/^[A-Za-z0-9_-]{1,256}$/.test(selftestForkFrom) || phoneToolsFixture))throw new StartupError("A fork checkpoint requires an isolated recorded owner selftest.");
   const decisions = {
     apiKey: openAiApiKey,
     fetch: notedJudgeFetch(),
@@ -1191,7 +1194,7 @@ async function startDaemon(
     // Opt-in, for tests and demos: OpenAI stores a recorded call for 30 days.
     // Hard retention policy (#20): production `phone_call` sessions NEVER record audio; only
     // isolated voice-selftest evals opt in explicitly via OVERSEER_VOICE_SELFTEST_ALLOW_PHONE_RECORDING=1.
-    recordCalls: recordingsDirectory !== undefined,
+    recordCalls: Boolean(recordingsDirectory) && !zdr,
     allowPhoneCallRecording: process.env.OVERSEER_VOICE_SELFTEST_ALLOW_PHONE_RECORDING === "1",
     onRecording({ voiceSessionId, startedAt, wav }) {
       const path = join(recordingsDirectory!, `${voiceSessionId}-${startedAt}.wav`);
@@ -1349,6 +1352,8 @@ async function startDaemon(
     brainRule,
     listLearnedProcedures,
     liveContextEnabled: process.env.OVERSEER_LIVE_CONTEXT_BRIEFING !== "0",
+    liveForksEnabled: process.env.OVERSEER_LIVE_FORKS==="1" && Boolean(recordingsDirectory) && !zdr,
+    ...(selftestForkFrom && {selftestForkFrom}),
     ...(liveContextFixture ? { liveContextFixture } : {}),
     episodeRefiner: {
       brain: brain.manager,
