@@ -1,4 +1,5 @@
 import type { CausalSink, FunctionCall, VisualQuestion } from "@overseer/provider-openai";
+import { replaySettings } from "./analysis-replay.ts";
 import { addDiagnosticSink, type DiagnosticFields } from "./diagnostic-note.ts";
 import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
 import { withoutTypedText } from "./diagnostic-tools.ts";
@@ -424,6 +425,25 @@ export class AnalysisTurnLedger {
         withheldReason: typeof reason === "string" ? reason : "Desktop report gate withheld claim",
       }),
     });
+  }
+  /** Check the actual retained entry, not just IDs (sequences restart after clear). */
+  replaySource(sessionId: string, turnId: string, decisionId: string) {
+    const entry = this.#get(turnId);
+    if (!entry || entry.turn.sessionId !== sessionId) return;
+    const decision = entry.turn.decisions.find((item) => item.evidenceId === decisionId);
+    if (decision?.kind !== "intent" || decision.provenance !== "observed") return;
+    const { choice, confidence, outcome, threshold, configSnapshot } = decision;
+    return {
+      token: entry.token,
+      choice,
+      confidence,
+      outcome,
+      threshold,
+      settings: replaySettings.safeParse(configSnapshot).data,
+    };
+  }
+  acceptsReplayWording(text: string) {
+    return this.#safe({ text }).text === text;
   }
   listTurns(sessionId: string, limit = 3) {
     return (this.#ring(sessionId)?.entries ?? [])

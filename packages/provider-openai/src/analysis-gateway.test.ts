@@ -8,6 +8,28 @@ import {
   type OrdinaryDialogue,
 } from "./index.ts";
 
+test("Live Retry-After blocks even a fresh media offer before the cooldown ends", async () => {
+  let posts = 0;
+  const gateway = new OpenAiLiveGateway({
+    apiKey: "test-key",
+    onFunctionCall: () => {},
+    fetch: async () => {
+      posts++;
+      return new Response("private offer echo", { status: 429, headers: { "retry-after": "120" } });
+    },
+  });
+  const offer = () =>
+    gateway.createCall({
+      voiceSessionId: "cooldown",
+      sdp: "v=0\r\n",
+      persona: { effectiveLiveInstructions: "Be Kate.", voice: "marin" },
+    });
+  await expect(offer()).rejects.toMatchObject({ retryAfterSeconds: 120 });
+  await expect(offer()).rejects.toThrow("rate limited");
+  expect(posts).toBe(1);
+  gateway.closeAll();
+});
+
 class FakeSocket {
   readonly sent: Array<Record<string, unknown>> = [];
   onmessage: ((event: { data: string }) => void) | null = null;

@@ -58,6 +58,7 @@
  *   --no-record            do not record the call (by default OpenAI stores the call for 30
  *                          days and its audio is saved next to the report as recording.m4a)
  *   --speech-eagerness <v> GPT-Live reply pacing: low, medium, or high
+ *   --analysis-evidence    capture companion IDs, routes, counts and timing for scripted QA only
  *   --with-brain           load allowlisted Brain/Fireworks/OpenAI credentials from
  *                          ~/.overseer/daemon.env into the isolated selftest daemon (never DB,
  *                          Hindsight, public origin, or tokens) so Analysis Brain queries work
@@ -109,6 +110,7 @@ import {
   readPhoneToolsTelemetrySummary,
 } from "../apps/control/src/phone-selftest-fixture.ts";
 import { sessionChannelSchema, type SessionChannel } from "../apps/control/src/session-channel.ts";
+import { ANALYSIS_V2_SCENES } from "./analysis-v2-scenes.ts";
 
 const projectRoot = resolve(import.meta.dir, "..");
 
@@ -147,6 +149,7 @@ export function resolvePartnerVoice(voice: string | undefined, locale: VoiceLoca
 
 type TimelineEntry = { label: string; text: string; kind: string };
 type Snapshot = {
+  waitingForAnalysisPeer: boolean;
   lastResponseAt: number;
   farewellEnded: boolean;
   activity: string;
@@ -244,6 +247,7 @@ export type VoiceSelftestOptions = {
   forkFrom?: string;
   speechEagerness: OpenAiSpeechEagerness | undefined;
   withBrain: boolean;
+  analysisEvidence: boolean;
   sessionChannel: SessionChannel | undefined;
   callerNumber: string | undefined;
   callDirection: PhoneCallDirection | undefined;
@@ -288,6 +292,7 @@ export function parseVoiceSelftestOptions(argv: string[]): VoiceSelftestOptions 
       argument === "--no-record" ||
       argument === "--owner-bypass" ||
       argument === "--no-live-context" ||
+      argument === "--analysis-evidence" ||
       argument === "--with-brain" ||
       argument === "--dtmf-partner-bridge"
     )
@@ -477,6 +482,7 @@ export function parseVoiceSelftestOptions(argv: string[]): VoiceSelftestOptions 
     forkFrom,
     speechEagerness,
     withBrain: flags.has("--with-brain"),
+    analysisEvidence: flags.has("--analysis-evidence"),
     sessionChannel,
     callerNumber,
     callDirection,
@@ -1316,6 +1322,7 @@ export async function attach(debugPort: number) {
 
 const FAREWELL_ENDED = `!!window.overseerSyntheticMic?.trace.some(event => event.type === "overseer.farewell.ended" || event.type === "overseer.phone_call.ended" || event.type === "overseer.voice_call.ended")`;
 const SNAPSHOT = `({
+  waitingForAnalysisPeer: window.__waitingForAnalysisPeer?.() ?? false,
   lastResponseAt: window.overseerSyntheticMic?.trace.some(event => event.type === "overseer.analysis.audio_gate")
     ? window.overseerSyntheticMic.trace.findLast(event =>
         event.type === "session.output_transcript.delta" || event.type === "session.started")?.at ?? 0
@@ -2526,10 +2533,19 @@ export async function placeCall(
       return until("the conversation to settle", timeoutMs, async () => {
         const now = await snapshot();
         if (now.farewellEnded) return now;
+        if (
+          selected.analysisEvidence &&
+          (now.activity === "Voice disconnected" ||
+            now.entries.some(
+              (row) => row.kind === "error" && row.text.startsWith("Voice rate limit reached."),
+            ))
+        )
+          throw new Error("Analysis audition disconnected before the conversation settled");
         // Private analysis speech intentionally has no durable timeline rows. A provider
         // response or a silent swap is also evidence that the synthetic input was consumed.
         const idle =
           now.activity === "listening" &&
+          !now.waitingForAnalysisPeer &&
           !now.working &&
           (now.entries.length >= minimumEntries || now.lastResponseAt >= since);
         quietSince = idle ? (quietSince ?? Date.now()) : undefined;
@@ -2546,6 +2562,50 @@ export async function placeCall(
         ? true
         : undefined,
     );
+    if (selected.analysisEvidence) {
+      const expectedLabel = ANALYSIS_V2_SCENES.find((scene) =>
+        scene.steps.some(
+          (step) => step.kind === "analysis-pin" && selected.says.includes(step.say),
+        ),
+      )?.canary;
+      await page.evaluate(`(() => {
+        const expectedLabel = ${JSON.stringify(expectedLabel?.normalize("NFC").toLowerCase())};
+        window.__analysisEvidence = [];
+        let exits = 0;
+        let swapAt = 0;
+        window.__waitingForAnalysisPeer = () => exits === 2 || (swapAt > 0 &&
+          !window.overseerSyntheticMic?.trace.some(e => e.type === "session.started" && e.at >= swapAt));
+        window.overseer.control.onMessage(raw => {
+          const message = JSON.parse(raw);
+          if (message.type === "event" && !message.replay && message.event.type === "VoiceAnalysisModeChanged" && message.event.payload.swap) {
+            exits = message.event.payload.swap === "enter" ? 0 : exits + 1;
+            swapAt = Date.now();
+          }
+          if (message.type !== 'analysis-mode.companion') return;
+          window.__analysisEvidence.push({
+            active: message.active,
+            epoch: message.analysisEpoch,
+            revision: message.revision,
+            selectionSource: message.selectionSource,
+            selectedTurnId: message.selectedTurnId,
+            inspectedTurnId: message.inspectedTurn?.turnId,
+            contextTurnId: message.inspectedContext?.turnId,
+            timeline: message.timeline.map(({turnId,route}) => ({turnId,route})),
+            timing: message.live?.latestQueryTiming,
+            decisions: message.inspectedTurn?.decisions.map(
+              ({decisionId,kind,chosen,confidence,threshold,provenance}) =>
+                ({decisionId,kind,chosen,confidence,threshold,provenance})),
+            simulations: message.simulations?.map(
+              ({simId,kind,turnId,decisionId,originalChoice,simulatedChoice,threshold,
+                provenance,method,gatePassed,simulatedConfidence}) =>
+              ({simId,kind,turnId,decisionId,originalChoice,simulatedChoice,threshold,
+                provenance,method,gatePassed,simulatedConfidence})),
+            pins: message.pins?.length,
+            pinLabelMatches: expectedLabel && message.pins?.some(pin=>pin.label.trim().normalize("NFC").toLowerCase()===expectedLabel),
+          });
+        });
+      })()`);
+    }
     await page.evaluate(`(() => {
       window.__selftestErrors = [];
       window.addEventListener("error", (event) => window.__selftestErrors.push(String(event.error ?? event.message)));
@@ -2864,6 +2924,12 @@ export async function placeCall(
         said: said.join(" / "),
         tookMs: Date.now() - startedAt,
         heard: after.entries.slice(seen.length),
+        ...(selected.analysisEvidence && {
+          analysisEvidence: await page.evaluate(`window.__analysisEvidence.splice(0)`),
+          outputTranscript: await page.evaluate(`(window.overseerSyntheticMic?.trace ?? [])
+            .filter(event => event.at >= ${startedAt} && event.type === "session.output_transcript.delta")
+            .map(event => event.transcript ?? "").join("")`),
+        }),
       });
       said = [];
       seen = after.entries;

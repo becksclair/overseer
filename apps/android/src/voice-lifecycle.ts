@@ -39,6 +39,23 @@ export class AndroidVoiceLifecycle extends VoiceStartupFence {
     }
   }
 
+  async signalReplacement<T>(
+    generation: number,
+    post: () => Promise<T>,
+    stop: (reason: Error) => void,
+    isCurrent: () => boolean = () => this.isCurrent(generation),
+  ): Promise<T> {
+    if (!isCurrent()) throw new Error("Voice replacement was cancelled");
+    try {
+      return await post();
+    } catch (error) {
+      if ((error as { code?: unknown } | null)?.code !== "HTTP_429") throw error;
+      const reason = new Error("Voice rate limit reached. Try again later.");
+      if (isCurrent()) stop(reason);
+      throw reason;
+    }
+  }
+
   end(releaseMedia: () => Promise<void>): Promise<void> {
     if (this.ending) return this.ending;
     this.invalidate();

@@ -37,7 +37,7 @@ export const analysisDecisionAlternativeSchema = z.strictObject({
 export type AnalysisDecisionAlternative = z.infer<typeof analysisDecisionAlternativeSchema>;
 
 export const analysisDecisionRecordSchema = z.strictObject({
-  decisionId: z.string().min(1).max(128).optional(),
+  decisionId: z.string().min(1).max(576).optional(),
   kind: z.string().min(1).max(120),
   label: z.string().min(1).max(200).optional(),
   chosen: z.string().min(1).max(160),
@@ -62,7 +62,7 @@ export const analysisToolGateStatusSchema = z.enum([
 export type AnalysisToolGateStatus = z.infer<typeof analysisToolGateStatusSchema>;
 
 export const analysisToolExecutionRecordSchema = z.strictObject({
-  executionId: z.string().min(1).max(128).optional(),
+  executionId: z.string().min(1).max(576).optional(),
   toolName: z.string().min(1).max(160),
   gateStatus: analysisToolGateStatusSchema,
   durationMs: z.number().int().nonnegative().nullable().optional(),
@@ -87,7 +87,7 @@ export const analysisTurnStatusSchema = z.enum([
 export type AnalysisTurnStatus = z.infer<typeof analysisTurnStatusSchema>;
 
 export const analysisTurnSummarySchema = z.strictObject({
-  turnId: z.string().min(1).max(128),
+  turnId: z.string().min(1).max(576),
   turnSeq: z.number().int().positive(),
   localTime: z.string().min(1).max(64),
   timestampMs: z.number().int().nonnegative().optional(),
@@ -104,7 +104,7 @@ export const analysisTurnSummarySchema = z.strictObject({
 export type AnalysisTurnSummary = z.infer<typeof analysisTurnSummarySchema>;
 
 export const analysisTurnRecordSchema = z.strictObject({
-  turnId: z.string().min(1).max(128),
+  turnId: z.string().min(1).max(576),
   turnSeq: z.number().int().positive(),
   localTime: z.string().min(1).max(64),
   timestampMs: z.number().int().nonnegative().optional(),
@@ -170,7 +170,7 @@ export const analysisGroundingStateSchema = z.enum([
 export type AnalysisGroundingState = z.infer<typeof analysisGroundingStateSchema>;
 
 export const analysisContextAtTurnRecordSchema = z.strictObject({
-  turnId: z.string().min(1).max(128),
+  turnId: z.string().min(1).max(576),
   memory: analysisMemoryProvenanceSchema.nullable().optional(),
   visual: analysisVisualContextAtTurnSchema.nullable().optional(),
   instructionCategories: z.array(z.string().min(1).max(120)).max(32),
@@ -201,6 +201,10 @@ export type AnalysisSelfQueryTiming = z.infer<typeof analysisSelfQueryTimingSche
 /** Wave 2 Lane F hook for counterfactual replay/policy simulation results. */
 export const analysisSimulationViewSchema = z.strictObject({
   simId: z.string().min(1).max(128),
+  turnId: z.string().min(1).max(576),
+  decisionId: z.string().min(1).max(576),
+  method: z.enum(["recorded_score", "alternative_wording", "recorded_wording"]),
+  gatePassed: z.boolean().optional(),
   kind: z.enum(["replay_decision", "simulate_policy"]),
   label: z.string().min(1).max(200),
   originalChoice: z.string().min(1).max(160),
@@ -215,7 +219,7 @@ export type AnalysisSimulationView = z.infer<typeof analysisSimulationViewSchema
 /** Wave 2 Lane G hook for pinned diagnostic findings. */
 export const analysisPinViewSchema = z.strictObject({
   findingId: z.string().min(1).max(128),
-  turnId: z.string().min(1).max(128).optional(),
+  turnId: z.string().min(1).max(576).optional(),
   label: z.string().min(1).max(200),
   summary: z.string().min(1).max(600),
   certainty: z.enum(["confirmed", "uncertain"]),
@@ -247,7 +251,7 @@ export const analysisCompanionControlMessageSchema = z.strictObject({
   analysisEpoch: z.number().int().nonnegative(),
   revision: z.number().int().nonnegative(),
   active: z.boolean(),
-  selectedTurnId: z.string().min(1).max(128).nullable(),
+  selectedTurnId: z.string().min(1).max(576).nullable(),
   selectedView: analysisCompanionViewSchema.optional(),
   selectionSource: analysisSelectionSourceSchema.optional(),
   live: analysisCompanionLiveSnapshotSchema,
@@ -265,14 +269,49 @@ export const analysisSelectClientMessageSchema = z.strictObject({
   type: z.literal("analysis-mode.select"),
   requestId: z.string().trim().min(1).max(128),
   analysisEpoch: z.number().int().positive(),
-  turnId: z.string().min(1).max(128).nullable(),
+  turnId: z.string().min(1).max(576).nullable(),
   view: analysisCompanionViewSchema.optional(),
 });
 export type AnalysisSelectClientMessage = z.infer<typeof analysisSelectClientMessageSchema>;
 
-/** Server -> owning client reply acknowledging or rejecting an analysis-mode.select request. */
+/** Closed set of ephemeral operations. Never forward a tool name or arbitrary arguments. */
+const decisionId = z.string().min(1).max(576);
+export const analysisActionClientMessageSchema = z.strictObject({
+  type: z.literal("analysis-mode.action"),
+  requestId: analysisSelectClientMessageSchema.shape.requestId,
+  sessionId: analysisCompanionControlMessageSchema.shape.sessionId,
+  connectionEpoch: z.number().int().positive(),
+  analysisEpoch: analysisSelectClientMessageSchema.shape.analysisEpoch,
+  revision: z.number().int().positive(),
+  turnId: analysisSelectClientMessageSchema.shape.turnId,
+  action: z.discriminatedUnion("kind", [
+    z.strictObject({
+      kind: z.literal("pin"),
+      label: z.string().trim().min(1).max(80),
+      summary: z.string().trim().min(1).max(360),
+    }),
+    z.strictObject({ kind: z.literal("discard"), findingId: z.string().min(1).max(128) }),
+    z.strictObject({
+      kind: z.literal("simulate_policy"),
+      decisionId,
+      threshold: unitIntervalSchema,
+    }),
+    z.strictObject({
+      kind: z.literal("replay_decision"),
+      decisionId,
+      wording: z.string().trim().min(1).max(2000),
+    }),
+  ]),
+});
+export type AnalysisActionClientMessage = z.infer<typeof analysisActionClientMessageSchema>;
+export const analysisCompanionRequestSchema = z.discriminatedUnion("type", [
+  analysisSelectClientMessageSchema,
+  analysisActionClientMessageSchema,
+]);
+
+/** Companion command acknowledgement; actions never enter the durable command stream. */
 export const analysisSelectResultControlMessageSchema = z.strictObject({
-  type: z.literal("analysis-mode.select.result"),
+  type: z.enum(["analysis-mode.select.result", "analysis-mode.action.result"]),
   requestId: z.string().trim().min(1).max(128),
   ok: z.boolean(),
   revision: z.number().int().nonnegative().optional(),
