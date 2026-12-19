@@ -469,7 +469,7 @@ test("only an explicit fork sets the daemon checkpoint and disables instant conn
   });
 });
 
-test("checkpoint evidence uses call.forked for a child, never a fresh fallback or seeded episode", async () => {
+test("only finalized owner checkpoints survive mixed Analysis, failed and unfinished legs", async () => {
   const scratch = await mkdtemp(join(tmpdir(), "selftest-checkpoint-"));
   try {
     const dir = join(scratch, "diagnostics");
@@ -478,16 +478,25 @@ test("checkpoint evidence uses call.forked for a child, never a fresh fallback o
     await writeFile(
       log,
       [
-        JSON.stringify({ type: "call.ready", providerSessionId: "fresh", seq: 1 }),
-        JSON.stringify({ type: "call.forked", providerSessionId: "parent", seq: 2 }),
-        JSON.stringify({
-          type: "call.forked",
+        { type: "call.ready", providerSessionId: "fresh" },
+        { type: "call.checkpoint", callMode: "fresh", providerSessionId: "fresh" },
+        { type: "call.ready", providerSessionId: "warm", connectMode: "instant_connect" },
+        { type: "call.failed", connectMode: "instant_connect" },
+        { type: "call.forked", providerSessionId: "unfinished" },
+        { type: "call.ready", providerSessionId: "unfinished" },
+        { type: "call.ready", providerSessionId: "private", analysisSwap: "enter" },
+        { type: "call.ready", providerSessionId: "handoff", analysisSwap: "exit" },
+        { type: "call.checkpoint", callMode: "fork", providerSessionId: "parent" },
+        {
+          type: "call.checkpoint",
+          callMode: "fork",
           providerSessionId: "https://example.test?secret",
-          seq: 3,
-        }),
-        JSON.stringify({ type: "note", text: "call.forked", providerSessionId: "other", seq: 4 }),
-        '{"type":"call.forked"',
-      ].join("\n"),
+        },
+        { type: "note", text: "call.checkpoint", callMode: "fork", providerSessionId: "other" },
+      ]
+        .map((event, seq) => JSON.stringify({ ...event, seq }))
+        .concat(['{"type":"call.checkpoint"'])
+        .join("\n"),
     );
     expect(await readSelftestCheckpoint(scratch)).toEqual({
       callMode: "fresh",
@@ -496,8 +505,15 @@ test("checkpoint evidence uses call.forked for a child, never a fresh fallback o
     expect(await readSelftestCheckpoint(scratch, "parent")).toBeUndefined();
     await writeFile(
       join(dir, "diagnostics-2.jsonl"),
-      JSON.stringify({ type: "call.forked", providerSessionId: "child", seq: 5, token: "private" }),
+      JSON.stringify({
+        type: "call.checkpoint",
+        callMode: "fork",
+        providerSessionId: "child",
+        seq: 12,
+        token: "private",
+      }),
     );
+    expect((await readSelftestCheckpoint(scratch))?.providerSessionId).toBe("fresh");
     expect(await readSelftestCheckpoint(scratch, "parent")).toEqual({
       callMode: "fork",
       providerSessionId: "child",

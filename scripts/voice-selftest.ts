@@ -2134,13 +2134,13 @@ export function selftestCallEnv(selected: VoiceSelftestOptions, evidence: string
 
 /** Keep only the provider ID, not the scratch log's prompts, tool arguments or other diagnostics. */
 export async function readSelftestCheckpoint(scratch: string, forkFrom?: string) {
-  const expected = forkFrom ? "call.forked" : "call.ready";
+  const callMode = forkFrom ? "fork" : "fresh";
   let latest: { seq: number; providerSessionId: string } | undefined;
   const logs = new Bun.Glob("diagnostics/diagnostics-*.jsonl");
   for await (const path of logs.scan(scratch)) {
     const lines = (await readFile(join(scratch, path), "utf8")).split("\n");
     for (const line of lines) {
-      if (!line.includes(expected)) continue;
+      if (!line.includes("call.checkpoint")) continue;
       let event;
       try {
         event = JSON.parse(line);
@@ -2148,7 +2148,9 @@ export async function readSelftestCheckpoint(scratch: string, forkFrom?: string)
         continue; // A daemon killed during shutdown can leave a partial line.
       }
       if (
-        event?.type === expected &&
+        event?.type === "call.checkpoint" &&
+        event.callMode === callMode &&
+        Number.isSafeInteger(event.seq) &&
         typeof event.providerSessionId === "string" &&
         providerSessionIdPattern.test(event.providerSessionId) &&
         event.providerSessionId !== forkFrom &&
@@ -2158,7 +2160,7 @@ export async function readSelftestCheckpoint(scratch: string, forkFrom?: string)
     }
   }
   if (!latest) return undefined;
-  return { callMode: forkFrom ? "fork" : "fresh", providerSessionId: latest.providerSessionId };
+  return { callMode, providerSessionId: latest.providerSessionId };
 }
 
 /**
@@ -3062,14 +3064,13 @@ export async function placeCall(
       .catch(() => undefined);
     page?.close();
     await stopChildren();
-    if (selected.record && selected.sessionChannel !== "phone_call") {
+    if (!failure && selected.record && selected.sessionChannel !== "phone_call") {
       const checkpoint = await readSelftestCheckpoint(scratch, selected.forkFrom).catch(
         () => undefined,
       );
       if (checkpoint) Object.assign(report, checkpoint);
-      else if (!failure) {
-        const expected = selected.forkFrom ? "call.forked" : "call.ready";
-        const message = `No ${expected} diagnostic confirmed a new provider session ID`;
+      else {
+        const message = `No finalized ${selected.forkFrom ? "fork" : "fresh"} owner checkpoint confirmed`;
         if (selected.forkFrom) {
           failure = new Error(message);
           report.error = message;

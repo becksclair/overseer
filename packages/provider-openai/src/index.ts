@@ -2296,6 +2296,7 @@ export class OpenAiLiveGateway {
         call.ordinary?.privateContext();
         this.diagnose(call, "call.forked", { providerSessionId });
       }
+      if (!input.isMediaReconnect) this.armSelftestCheckpoint(call, forkedFrom ? "fork" : "fresh");
       this.diagnose(call, "call.ready", { providerSessionId });
       return { answerSdp, providerSessionId, ...(forkedFrom && { forkedFrom }) };
     } catch (error) {
@@ -2707,6 +2708,8 @@ export class OpenAiLiveGateway {
       else if (briefing?.coveredAreas) call.ownerBriefingCovers = briefing.coveredAreas;
       releaseBufferedMessages?.();
       ensureLive();
+      if (expectedBindingToken && !input.isMediaReconnect)
+        this.armSelftestCheckpoint(call, "fresh");
 
       return {
         providerSessionId,
@@ -8904,6 +8907,25 @@ export class OpenAiLiveGateway {
       }
     }
     if (call.recordCall) void this.fetchRecording(call);
+  }
+
+  /** Arm only after successful non-swap activation. Analysis and untrusted background
+   * delivery revoke onStored, even if the call leaves Analysis before hang-up. */
+  private armSelftestCheckpoint(call: ActiveCall, callMode: "fresh" | "fork"): void {
+    if (
+      !this.opts.allowAnalysisRecording ||
+      !call.recordCall ||
+      call.sessionChannel !== "standard" ||
+      call.analysis ||
+      call.privateExit ||
+      this.opts.isExternalPhoneSession?.(call.voiceSessionId) !== false
+    )
+      return;
+    const onStored = call.onStored;
+    call.onStored = (providerSessionId) => {
+      onStored?.(providerSessionId);
+      this.diagnose(call, "call.checkpoint", { providerSessionId, callMode });
+    };
   }
 
   /** The recording is ready a few seconds after the session closes. */
