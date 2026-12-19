@@ -278,6 +278,34 @@ describe("createMobileOwnerIdentityMatcher", () => {
     expect(sent).toEqual([{ cameraId: "cam-mobile-2", hint: { faceCount: 2, atMs: 800 } }]);
   });
 
+  for (const profileFreshnessMs of [0, 30_000]) {
+    test(`a regressing elapsed clock cannot reuse a grant (${profileFreshnessMs} ms freshness)`, async () => {
+      let now = 1_000;
+      let loads = 0;
+      const fake = makeFakeSfaceEmbedder({ 200: [1, 0, 0, 0] });
+      const matcher = createMobileOwnerIdentityMatcher({
+        profileFreshnessMs,
+        now: () => now,
+        loadOwnerProfile: () => (++loads === 1 ? makeOwnerEmbedding([1, 0, 0, 0]) : null),
+        createEmbedder: () => {
+          now = 0;
+          return fake.embedder;
+        },
+        sendIdentityHint: async () => ({ accepted: true }),
+      });
+      const hint = await matcher.handleEvent({
+        cameraId: "camera",
+        faceCount: 2,
+        atMs: 1,
+        cropsRgb112: [encodeSolidCrop112(200, 0, 0), encodeSolidCrop112(10, 0, 0)],
+      });
+      expect(loads).toBe(2);
+      expect(fake.embedCalls()).toBe(0);
+      expect(hint).toEqual({ faceCount: 2, atMs: 1 });
+      await matcher.dispose();
+    });
+  }
+
   test("unenrolled user never loads ONNX embedder and emits unidentified multi-face hint", async () => {
     let modelLoads = 0;
     const sent: Array<{ cameraId: string; hint: NativeIdentityHintPost }> = [];

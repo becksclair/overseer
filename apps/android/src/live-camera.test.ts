@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import {
   FACE_CROP_RGB_BYTES,
   OWNER_EMBEDDING_VERSION,
@@ -712,9 +712,16 @@ test("missed opt-out pushes cannot extend biometric consent across a timeout or 
 });
 
 for (const stage of ["model", "inference", "last-crop"]) {
-  for (const refresh of ["opt-out", "offline", "revision", "unchanged"]) {
-    test(`expired grant during ${stage} rechecks owner before use: ${refresh}`, async () => {
-      let now = 0;
+  for (const { refresh, scenario = "", elapsedMs = 31_000, wallMs = 31_000 } of [
+    { refresh: "opt-out" },
+    { refresh: "opt-out", scenario: " after clock rollback", wallMs: 31_000 - 3_600_000 },
+    { refresh: "opt-out", scenario: " after small clock correction", wallMs: 29_000 },
+    { refresh: "opt-out", scenario: " after sleep", elapsedMs: 0 },
+    { refresh: "offline" },
+    { refresh: "revision" },
+    { refresh: "unchanged" },
+  ]) {
+    test(`expired grant during ${stage} rechecks owner before use: ${refresh}${scenario}`, async () => {
       let requests = 0;
       let embeddings = 0;
       const blocked = Promise.withResolvers<void>();
@@ -725,7 +732,6 @@ for (const stage of ["model", "inference", "last-crop"]) {
       };
       const profile = makeOwnerProfile(0);
       const sync = createMobileOwnerIdentitySync({
-        now: () => now,
         native: {
           async getCameraOwnerProfile() {
             requests++;
@@ -744,7 +750,6 @@ for (const stage of ["model", "inference", "last-crop"]) {
       });
       const sent: unknown[] = [];
       const matcher = createMobileOwnerIdentityMatcher({
-        now: () => now,
         profileFreshnessMs: 0,
         loadOwnerProfile: sync.loadOwnerProfile,
         currentRevision: sync.currentRevision,
@@ -772,16 +777,25 @@ for (const stage of ["model", "inference", "last-crop"]) {
         },
       });
       const crop = Buffer.alloc(FACE_CROP_RGB_BYTES, 10).toString("base64");
-      const pending = matcher.handleEvent({
-        cameraId: "camera",
-        faceCount: 2,
-        atMs: 1,
-        cropsRgb112: [crop, crop],
-      });
-      await blocked.promise;
-      now += 30_001;
-      resume.resolve();
-      await pending;
+      const start = Date.now();
+      const wall = spyOn(Date, "now").mockReturnValue(start);
+      const elapsed = spyOn(performance, "now").mockReturnValue(0);
+      try {
+        const pending = matcher.handleEvent({
+          cameraId: "camera",
+          faceCount: 2,
+          atMs: 1,
+          cropsRgb112: [crop, crop],
+        });
+        await blocked.promise;
+        elapsed.mockReturnValue(elapsedMs);
+        wall.mockReturnValue(start + wallMs);
+        resume.resolve();
+        await pending;
+      } finally {
+        elapsed.mockRestore();
+        wall.mockRestore();
+      }
       expect(requests).toBe(2);
       if (refresh !== "unchanged")
         expect(embeddings).toBe(stage === "model" ? 0 : stage === "inference" ? 1 : 2);

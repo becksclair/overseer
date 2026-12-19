@@ -4,7 +4,10 @@ import {
   type OwnerEmbedding,
   type OwnerFaceBox,
 } from "@overseer/camera-vision";
-import type { MobileOwnerIdentityModelAssets } from "./owner-identity-matcher.ts";
+import {
+  createOwnerProfileFreshness,
+  type MobileOwnerIdentityModelAssets,
+} from "./owner-identity-matcher.ts";
 
 export type CameraFacing = "user" | "environment";
 export type LiveCameraAvailability = {
@@ -84,8 +87,6 @@ export type OwnerIdentityInvalidationReason =
   | "unauthorized"
   | "logout";
 
-const DEFAULT_OWNER_PROFILE_FRESHNESS_MS = 30_000;
-
 export interface MobileOwnerIdentitySyncNative {
   getCameraOwnerProfile?(): Promise<NativeCameraOwnerProfileResponse>;
   getCameraOwnerModel?(options?: { etag?: string }): Promise<NativeCameraOwnerModelResponse>;
@@ -163,17 +164,11 @@ export function createMobileOwnerIdentitySync(options: {
   profileFreshnessMs?: number;
   now?: () => number;
 }): MobileOwnerIdentitySync {
-  const now = options.now ?? (() => Date.now());
-  const profileFreshnessMs = Math.max(
-    0,
-    options.profileFreshnessMs ?? DEFAULT_OWNER_PROFILE_FRESHNESS_MS,
-  );
+  const freshness = createOwnerProfileFreshness(options.profileFreshnessMs, options.now);
   let profileUnsupported = false;
   let modelUnsupported = false;
   let cacheGeneration = 0;
   let profileGeneration = 0;
-  let profileFetched = false;
-  let profileFetchedAtMs = Number.NEGATIVE_INFINITY;
   let cachedProfile: OwnerEmbedding | null = null;
   let cachedRevision: string | null = null;
   let cachedModel:
@@ -187,8 +182,7 @@ export function createMobileOwnerIdentitySync(options: {
   let pendingModel: Promise<MobileOwnerIdentityModelAssets | null> | undefined;
 
   const clearCachedProfile = () => {
-    profileFetched = false;
-    profileFetchedAtMs = Number.NEGATIVE_INFINITY;
+    freshness.clear();
     cachedProfile = null;
     cachedRevision = null;
   };
@@ -230,8 +224,7 @@ export function createMobileOwnerIdentitySync(options: {
         if (response.enrolled !== true || response.profile === null) {
           const hadProfile = cachedProfile !== null || cachedRevision !== null;
           const hadModel = cachedModel !== undefined;
-          profileFetched = true;
-          profileFetchedAtMs = now();
+          freshness.markLoaded();
           cachedProfile = null;
           cachedRevision = null;
           clearCachedModel();
@@ -246,8 +239,7 @@ export function createMobileOwnerIdentitySync(options: {
             ? response.revision.trim()
             : null;
         if (!validated) {
-          profileFetched = true;
-          profileFetchedAtMs = now();
+          freshness.markLoaded();
           cachedProfile = null;
           cachedRevision = null;
           clearCachedModel();
@@ -255,9 +247,8 @@ export function createMobileOwnerIdentitySync(options: {
           return null;
         }
         const revisionChanged = cachedProfile !== null && cachedRevision !== nextRevision;
-        const profileBecameEnrolled = cachedProfile === null && profileFetched;
-        profileFetched = true;
-        profileFetchedAtMs = now();
+        const profileBecameEnrolled = cachedProfile === null && freshness.loaded;
+        freshness.markLoaded();
         cachedProfile = validated;
         cachedRevision = nextRevision;
         if (revisionChanged || profileBecameEnrolled) {
@@ -273,8 +264,7 @@ export function createMobileOwnerIdentitySync(options: {
         else {
           clearCachedProfile();
           // Cache only the anonymous outcome, not a stale grant, during an outage.
-          profileFetched = true;
-          profileFetchedAtMs = now();
+          freshness.markLoaded();
         }
         return null;
       } finally {
@@ -289,7 +279,7 @@ export function createMobileOwnerIdentitySync(options: {
 
   const loadOwnerProfile = async (): Promise<OwnerEmbedding | null> => {
     if (pendingProfile) return pendingProfile;
-    if (profileFetched && now() - profileFetchedAtMs < profileFreshnessMs) {
+    if (freshness.isFresh()) {
       return cachedProfile;
     }
     return refreshOwnerProfile();

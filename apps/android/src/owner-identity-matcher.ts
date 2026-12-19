@@ -39,6 +39,33 @@ const DEFAULT_MIN_HINT_INTERVAL_MS = 2_000;
 const DEFAULT_PROFILE_FRESHNESS_MS = 30_000;
 const MAX_WIRE_FACE_COUNT = 32;
 
+/** Shared by the native profile sync and the matcher's optional local cache. */
+export function createOwnerProfileFreshness(
+  freshnessMs = DEFAULT_PROFILE_FRESHNESS_MS,
+  now = () => performance.now(),
+) {
+  let loadedAt: { monotonic: number; wall: number } | undefined;
+  return {
+    get loaded() {
+      return loadedAt !== undefined;
+    },
+    markLoaded() {
+      loadedAt = { monotonic: now(), wall: Date.now() };
+    },
+    clear() {
+      loadedAt = undefined;
+    },
+    isFresh() {
+      if (!loadedAt || freshnessMs <= 0) return false;
+      // WebView's monotonic clock can pause in sleep. Wall time can expire a grant
+      // sooner, never extend it; a backwards jump on either clock forces a refresh.
+      const elapsed = now() - loadedAt.monotonic;
+      const wallElapsed = Date.now() - loadedAt.wall;
+      return elapsed >= 0 && elapsed < freshnessMs && wallElapsed >= 0 && wallElapsed < freshnessMs;
+    },
+  };
+}
+
 type ClosableFaceEmbedder = FaceEmbedder & { ready?(): Promise<void> };
 
 /**
@@ -177,7 +204,7 @@ const sameOwnerProfile = (a: OwnerEmbedding | null, b: OwnerEmbedding | null): b
 export function createMobileOwnerIdentityMatcher(
   ports: MobileOwnerIdentityMatcherPorts,
 ): MobileOwnerIdentityMatcher {
-  const now = ports.now ?? (() => Date.now());
+  const now = ports.now ?? (() => performance.now());
   const threshold = ports.threshold ?? DEFAULT_OWNER_MATCH_THRESHOLD;
   const margin = ports.margin ?? DEFAULT_OWNER_MATCH_MARGIN;
   const reverifyIntervalMs = Math.max(
@@ -187,7 +214,7 @@ export function createMobileOwnerIdentityMatcher(
   const trackingIouThreshold = ports.trackingIouThreshold ?? DEFAULT_OWNER_TRACKING_IOU_THRESHOLD;
   const hintCooldownMs = Math.max(0, ports.hintCooldownMs ?? DEFAULT_HINT_COOLDOWN_MS);
   const minHintIntervalMs = Math.max(0, ports.minHintIntervalMs ?? DEFAULT_MIN_HINT_INTERVAL_MS);
-  const profileFreshnessMs = Math.max(0, ports.profileFreshnessMs ?? DEFAULT_PROFILE_FRESHNESS_MS);
+  const freshness = createOwnerProfileFreshness(ports.profileFreshnessMs, now);
 
   let matchState = createAlignedOwnerMatchState();
   let generation = 0;
@@ -197,8 +224,6 @@ export function createMobileOwnerIdentityMatcher(
   let lastSentKey: string | undefined;
   let lastSentAtMs = Number.NEGATIVE_INFINITY;
 
-  let profileLoaded = false;
-  let lastProfileLoadedAtMs = Number.NEGATIVE_INFINITY;
   let sawIdleFaces = false;
   let cachedProfile: OwnerEmbedding | null = null;
   let embedder: ClosableFaceEmbedder | undefined;
@@ -230,18 +255,14 @@ export function createMobileOwnerIdentityMatcher(
 
   const ensureOwnerProfile = async (token: number): Promise<OwnerEmbedding | null> => {
     if (disposed || token !== generation) return null;
-    const currentNow = now();
-    const needsRefresh =
-      !profileLoaded || sawIdleFaces || currentNow - lastProfileLoadedAtMs >= profileFreshnessMs;
-    if (!needsRefresh) return cachedProfile;
+    if (!sawIdleFaces && freshness.isFresh()) return cachedProfile;
     try {
       const loaded = await ports.loadOwnerProfile();
       if (disposed || token !== generation) return null;
       const validated = validateOwnerEmbedding(loaded);
       const changed = !sameOwnerProfile(cachedProfile, validated);
       cachedProfile = validated;
-      profileLoaded = true;
-      lastProfileLoadedAtMs = now();
+      freshness.markLoaded();
       sawIdleFaces = false;
       if (changed) {
         resetAlignedOwnerMatchState(matchState);
@@ -349,7 +370,7 @@ export function createMobileOwnerIdentityMatcher(
     ): Promise<NativeIdentityHintPost | null> {
       // Strict 0–1 face idle invariant: zero profile load, zero ONNX init, zero decode, zero network.
       if (disposed || !Number.isFinite(event.faceCount) || event.faceCount < 2) {
-        if (profileLoaded) {
+        if (freshness.loaded) {
           sawIdleFaces = true;
         }
         if (matchState.matchedTrack || matchState.verification) {
@@ -512,8 +533,7 @@ export function createMobileOwnerIdentityMatcher(
       generation += 1;
       inFlight = false;
       activeCameraId = undefined;
-      profileLoaded = false;
-      lastProfileLoadedAtMs = Number.NEGATIVE_INFINITY;
+      freshness.clear();
       sawIdleFaces = false;
       cachedProfile = null;
       embedderInitFailed = false;
@@ -523,8 +543,7 @@ export function createMobileOwnerIdentityMatcher(
     async releaseEmbedder() {
       generation += 1;
       inFlight = false;
-      profileLoaded = false;
-      lastProfileLoadedAtMs = Number.NEGATIVE_INFINITY;
+      freshness.clear();
       sawIdleFaces = false;
       cachedProfile = null;
       resetTrackingAndCooldown();
@@ -536,8 +555,7 @@ export function createMobileOwnerIdentityMatcher(
       generation += 1;
       inFlight = false;
       activeCameraId = undefined;
-      profileLoaded = false;
-      lastProfileLoadedAtMs = Number.NEGATIVE_INFINITY;
+      freshness.clear();
       sawIdleFaces = false;
       cachedProfile = null;
       resetTrackingAndCooldown();
