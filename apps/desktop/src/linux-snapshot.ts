@@ -942,7 +942,7 @@ export function evaluateLinuxBrowserUrl(
   }
 
   if (parsed.protocol === "http:" || parsed.protocol === "https:") {
-    const host = parsed.hostname.toLowerCase().replace(/\.+$/u, "");
+    const host = parsed.hostname.toLowerCase().replace(/\.$/u, "");
     if (!host) return { status: "unverified" };
     const isBracketedIpv6 = host.startsWith("[") && host.endsWith("]");
     if (!isBracketedIpv6 && !isValidCanonicalDnsHost(host)) {
@@ -959,9 +959,15 @@ export function evaluateLinuxBrowserUrl(
     if (!lower.startsWith("file://")) {
       return { status: "unverified" };
     }
-    const fileHost = parsed.hostname.toLowerCase().replace(/\.+$/u, "");
+    const fileHost = parsed.hostname.toLowerCase().replace(/\.$/u, "");
     if (fileHost === "" || fileHost === "localhost") {
-      if (!lower.startsWith("file:///") && !/^file:\/\/localhost\//i.test(trimmed)) {
+      const isSafeLocalFile =
+        (lower.startsWith("file:///") || /^file:\/\/localhost\//i.test(trimmed)) &&
+        !trimmed.includes("\\") &&
+        !parsed.pathname.startsWith("//") &&
+        !/^file:\/\/\/\/+/i.test(trimmed) &&
+        !/^file:\/\/localhost\/\//i.test(trimmed);
+      if (!isSafeLocalFile) {
         return { status: "unverified" };
       }
       return { status: "allowed", originKey: "file://local" };
@@ -1049,10 +1055,11 @@ function focusedAppMatchesWindow(
       cleanText(focusedApp.window_title, 200) === win.title);
   if (!titleMatches) return false;
 
-  const hasAppId =
-    focusedApp.app_id !== undefined && focusedApp.app_id !== null && focusedApp.app_id !== "";
+  if (focusedApp.app_id !== undefined && focusedApp.app_id !== null) {
+    if (typeof focusedApp.app_id !== "string") return false;
+  }
+  const hasAppId = typeof focusedApp.app_id === "string" && focusedApp.app_id.trim() !== "";
   if (!hasAppId) return !options.requireAppId;
-  if (typeof focusedApp.app_id !== "string") return false;
 
   const resolvedAppId = resolveLinuxDesktopAppId(
     typeof focusedApp.app_id === "string" ? focusedApp.app_id : undefined,
@@ -1716,7 +1723,11 @@ export async function captureLinuxRegionSnapshot(options: {
         policy: basePolicy,
       });
       if (!verdict.allowed) return verdict;
-      if (deniedPolicy.active && isLinuxBrowserWindow(win)) {
+      if (
+        deniedPolicy.active &&
+        (isLinuxBrowserWindow(win) ||
+          (phase === "post" && preBrowserOrigins.has(win.nativeWindowId)))
+      ) {
         const browserVerdict = await verifyLinuxBrowserWindowPolicy({
           win,
           deniedPolicy,
@@ -1795,7 +1806,11 @@ export async function captureLinuxRegionSnapshot(options: {
         policy: basePolicy,
       });
       if (!verdict.allowed) return verdict;
-      if (deniedPolicy.active && isLinuxBrowserWindow(win)) {
+      if (
+        deniedPolicy.active &&
+        (isLinuxBrowserWindow(win) ||
+          (phase === "post" && preBrowserOrigins.has(win.nativeWindowId)))
+      ) {
         const browserVerdict = await verifyLinuxBrowserWindowPolicy({
           win,
           deniedPolicy,
