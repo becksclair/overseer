@@ -9,6 +9,7 @@ import type { LiveAnalysisVoiceTriggersSnapshot } from "@overseer/provider-opena
 import { describeComputerObservation, type OperatorToolBinding } from "@overseer/operator-contract";
 import { z } from "zod";
 import type { SpatialPoseSummary, SpatialTraceRing } from "./analysis-spatial-trace.ts";
+import type { AnalysisTurnLedger } from "./analysis-turn-ledger.ts";
 import { protectText } from "./diagnostic-note.ts";
 import { environmentSecrets, errorDetail, sanitize } from "./diagnostic-sanitize.ts";
 import { withoutTypedText } from "./diagnostic-tools.ts";
@@ -211,7 +212,9 @@ export type LiveVideoInspector = {
   ): LiveVideoInspectionSnapshot | undefined | Promise<LiveVideoInspectionSnapshot | undefined>;
 };
 
+export type TurnCausalInspector = Pick<AnalysisTurnLedger, "listTurns" | "inspectTurn">;
 export type AnalysisToolDeps = {
+  turnLedger?: TurnCausalInspector;
   sessionId: string;
   locale?: VoiceLocale;
   timeZone?: string;
@@ -310,6 +313,27 @@ const inspectWorkGraphTool = {
   inputSchema: workGraphArgs,
   validateRawArguments: true as const,
 };
+const turnArgs = z
+  .strictObject({
+    turnId: z.string().min(1).optional(),
+    turnSeq: z.number().int().positive().optional(),
+    offsetFromLatest: z.number().int().nonnegative().optional(),
+    includeList: z.boolean().optional(),
+    listLimit: z.number().int().positive().optional(),
+  })
+  .refine(
+    (input) =>
+      [input.turnId, input.turnSeq, input.offsetFromLatest].filter((value) => value !== undefined)
+        .length <= 1,
+    "Choose one turn selector.",
+  );
+const inspectTurnTool = {
+  name: "inspect_turn",
+  description:
+    "Why did I do or not do something? Inspect observed ordinary voice turn transcript, decisions, gates and delivery. Defaults to latest; select by turnId, turnSeq or offsetFromLatest (0 newest). includeList adds recent summaries.",
+  inputSchema: turnArgs,
+  validateRawArguments: true as const,
+};
 const inspectSessionStateTool = {
   name: "inspect_session_state",
   description:
@@ -333,6 +357,7 @@ const analysisToolNames = new Set([
   inspectUsageCostTool.name,
   inspectWorkGraphTool.name,
   inspectSessionStateTool.name,
+  inspectTurnTool.name,
   replayTool.name,
 ]);
 
@@ -1535,6 +1560,7 @@ export async function buildAnalysisTurnSnapshot(deps: AnalysisToolDeps): Promise
   const scrubbed = sanitize(
     {
       sessionState,
+      ...(deps.turnLedger && { recentTurns: deps.turnLedger.listTurns(deps.sessionId, 3) }),
       ...(recentFlightEvents !== undefined ? { recentFlightEvents } : {}),
       ...(recentSpatial !== undefined ? { recentSpatial } : {}),
     },
@@ -1659,9 +1685,46 @@ export function createAnalysisToolBinding(deps: AnalysisToolDeps): OperatorToolB
       inspectUsageCostTool,
       inspectWorkGraphTool,
       inspectSessionStateTool,
+      ...(deps.turnLedger ? [inspectTurnTool] : []),
       replayTool,
     ],
     async invoke(name, rawArgs, call) {
+      if (name === inspectTurnTool.name) {
+        const parsed = turnArgs.safeParse(rawArgs);
+        if (!parsed.success)
+          return denied("INVALID_ARGUMENTS", invalidArguments(name, parsed.error));
+        const { sessionId, turnLedger, locale } = deps;
+        const turn = turnLedger?.inspectTurn(sessionId, parsed.data);
+        const now = deps.now?.() ?? Date.now(),
+          tz = resolvedTimeZone(deps.timeZone);
+        const local = (ms: number) => formatAnalysisLocalTime(ms, now, tz, locale);
+        return sanitize(
+          {
+            sessionId,
+            available: !!turn,
+            provenance: turn ? "observed" : "unknown",
+            turn: turn
+              ? {
+                  ...turn,
+                  localTime: local(turn.startedAtMs),
+                  ...(turn.completedAtMs != null && {
+                    completedLocalTime: local(turn.completedAtMs),
+                  }),
+                  ...(turn.delivery?.deliveredAtMs != null && {
+                    delivery: { ...turn.delivery, localTime: local(turn.delivery.deliveredAtMs) },
+                  }),
+                  decisions: enrichRecordsWithLocalTime(turn.decisions, now, tz, locale).enriched,
+                  tools: enrichRecordsWithLocalTime(turn.tools, now, tz, locale).enriched,
+                }
+              : null,
+            unknowns: turn?.unknowns ?? ["Ordinary turn not recorded or no longer retained"],
+            ...(parsed.data.includeList && {
+              recentTurns: turnLedger?.listTurns(sessionId, parsed.data.listLimit) ?? [],
+            }),
+          },
+          secrets(),
+        );
+      }
       if (name === inspectFlightRecorderTool.name) {
         const parsed = flightRecorderArgs.safeParse(rawArgs);
         if (!parsed.success)

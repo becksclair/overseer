@@ -13,6 +13,7 @@ import {
   createAnalysisToolBinding,
   type AnalysisSessionStateSnapshot,
   type FlightRecorderReader,
+  type TurnCausalInspector,
   type LiveVideoInspector,
   type SubagentsInspector,
   type UsageCostInspector,
@@ -27,6 +28,7 @@ export type AnalysisModeTurnDeps = {
   locale?: VoiceLocale;
   timeZone?: string;
   flightRecorder?: FlightRecorderReader;
+  turnLedger?: TurnCausalInspector;
   spatialTrace?: Pick<SpatialTraceRing, "query">;
   liveVideoInspector?: LiveVideoInspector;
   subagents?: SubagentsInspector;
@@ -269,6 +271,7 @@ export class AnalysisModeCoordinator {
           locale: deps.locale,
           timeZone: deps.timeZone,
           flightRecorder: deps.flightRecorder,
+          turnLedger: deps.turnLedger,
           spatialTrace: deps.spatialTrace,
           liveVideoInspector: deps.liveVideoInspector,
           subagents: deps.subagents,

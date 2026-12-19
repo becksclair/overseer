@@ -92,6 +92,7 @@ export type TurnIntentRequest = {
   ownerBriefingCovers?: readonly OwnerBriefingArea[];
   /** Receives the judge's raw answer, for the host's local log only. */
   onAnswer?: (answer: TurnAnswer | undefined) => void;
+  onThreshold?: (label: string, value: number) => void;
 };
 
 /** What the judge chose, how sure it was, and how likely it found each other choice. */
@@ -311,6 +312,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
     assistantAsked,
     ownerBriefingCovers,
     onAnswer,
+    onThreshold,
   }) => {
     if (waitingTask?.state === "offered" && isOfferBackchannel(dialogue.at(-1)?.text ?? ""))
       return "unsure";
@@ -671,6 +673,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       // routes the words. It cannot grant access, unlock a held task by itself,
       // or bypass the caller and connection checks at dispatch.
       if (answer.choice === "hangup") {
+        onThreshold?.("HANGUP_MIN_CONFIDENCE", HANGUP_MIN_CONFIDENCE);
         return answer.confidence >= HANGUP_MIN_CONFIDENCE ? "hangup" : "unsure";
       }
       if (answer.choice === "ambient") return "desktop_comment";
@@ -679,13 +682,9 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         // `routeScreenIntent` intercepts `"unsure"` as a Mac desktop ambiguity.
         return activeTask ? "steer" : "delegate";
       }
-      if (
-        answer.choice === "delegate" &&
-        hasBriefedActionableOverview &&
-        !desktopMode &&
-        answer.confidence < BRIEFED_DELEGATE_MIN_CONFIDENCE
-      ) {
-        return "unsure";
+      if (answer.choice === "delegate" && hasBriefedActionableOverview && !desktopMode) {
+        onThreshold?.("BRIEFED_DELEGATE_MIN_CONFIDENCE", BRIEFED_DELEGATE_MIN_CONFIDENCE);
+        if (answer.confidence < BRIEFED_DELEGATE_MIN_CONFIDENCE) return "unsure";
       }
       if (desktopMode === "read" && !ordinaryContext && answer.choice === "unsure")
         return "desktop_unclear";
@@ -828,6 +827,7 @@ export type Register = "flirting" | "friendly" | "task" | "upset";
 /** Judges the register of a conversation from its last turns. */
 export type RegisterJudge = (
   dialogue: ReadonlyArray<{ role: "user" | "assistant"; text: string }>,
+  onAnswer?: (answer: TurnAnswer | undefined) => void,
 ) => Promise<{ register: Register; confidence: number } | undefined>;
 
 const REGISTER_CHOICES: ReadonlyArray<{ value: Register; description: string }> = [
@@ -856,7 +856,7 @@ const REGISTER_CHOICES: ReadonlyArray<{ value: Register; description: string }> 
  * light of the ones before it. Any failure resolves to undefined.
  */
 export function createRegisterJudge(options: DecisionsOptions): RegisterJudge {
-  return async (dialogue) => {
+  return async (dialogue, onAnswer) => {
     try {
       const [answer] = await decideWithConfidence(
         options,
@@ -876,6 +876,7 @@ export function createRegisterJudge(options: DecisionsOptions): RegisterJudge {
           },
         ],
       );
+      onAnswer?.(answer);
       return answer
         ? { register: answer.choice as Register, confidence: answer.confidence }
         : undefined;
@@ -934,6 +935,7 @@ export function createNarrationJudge(options: DecisionsOptions): NarrationJudge 
 /** Whether a background check on what she just said would help the conversation. */
 export type BackgroundJudge = (
   dialogue: ReadonlyArray<{ role: "user" | "assistant"; text: string }>,
+  onAnswer?: (answer: TurnAnswer | undefined, threshold: number) => void,
 ) => Promise<boolean>;
 
 const BACKGROUND_CHOICES = [
@@ -957,7 +959,7 @@ const BACKGROUND_THRESHOLD = 0.5;
  * likely to help as not (BACKGROUND_THRESHOLD). Any failure means no look-up.
  */
 export function createBackgroundJudge(options: DecisionsOptions): BackgroundJudge {
-  return async (dialogue) => {
+  return async (dialogue, onAnswer) => {
     try {
       const [verdict] = await decideWithConfidence(
         options,
@@ -977,6 +979,7 @@ export function createBackgroundJudge(options: DecisionsOptions): BackgroundJudg
           },
         ],
       );
+      onAnswer?.(verdict, BACKGROUND_THRESHOLD);
       return (verdict?.probabilities.look_up ?? 0) >= BACKGROUND_THRESHOLD;
     } catch (error) {
       options.onError?.(error);

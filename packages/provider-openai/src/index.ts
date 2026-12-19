@@ -12,6 +12,14 @@
  * Results go back as commentary, which the voice model speaks in its own words.
  */
 import {
+  alternatives,
+  intentSnapshot,
+  observeTurn,
+  type CausalObserver,
+  type CausalSink,
+} from "./analysis-causal.ts";
+export type { CausalObserver, CausalSink } from "./analysis-causal.ts";
+import {
   contextSnapshotSchema,
   formatOpenAiLiveVoice,
   isSpokenHangupRequest,
@@ -510,6 +518,7 @@ export const DEFAULT_TIMING = {
 export type LiveDiagnostic = { type: string; voiceSessionId: string } & Record<string, unknown>;
 
 export type LiveGatewayOptions = {
+  onCausalTurn?: CausalObserver;
   apiKey: string;
   baseUrl?: string;
   onFunctionCall: (call: FunctionCall) => void | Promise<void>;
@@ -787,7 +796,9 @@ type VisualArm = {
   snapshotId?: string;
   connectionEpoch?: number;
 };
+type CausalReply = { sink?: CausalSink; pending?: string; status?: "interrupted" | "superseded" };
 type OpenTurn = {
+  reply?: CausalReply;
   text: string;
   startMs: number;
   endMs: number;
@@ -833,6 +844,7 @@ type PreAnalysisSnapshot = {
 };
 
 type ActiveCall = {
+  reply?: CausalReply;
   voiceSessionId: string;
   providerSessionId: string;
   startedAt: number;
@@ -1410,6 +1422,14 @@ export function buildOpenAiLiveSessionConfig(
 }
 
 export class OpenAiLiveGateway {
+  private readonly causal = new WeakMap<
+    DialogueTurn,
+    { sink: CausalSink; attempt: number; routed: boolean }
+  >();
+  private observer?: CausalObserver;
+  setCausalObserver(observer?: CausalObserver) {
+    this.observer = observer;
+  }
   private readonly opts: LiveGatewayOptions;
   private readonly timing: typeof DEFAULT_TIMING;
   private readonly classify: TurnClassifier;
@@ -3552,6 +3572,13 @@ export class OpenAiLiveGateway {
         call.expectVisualAssistantTurn = undefined;
       }
       if (role === "user") turn.answering = call.open.assistant;
+      if (
+        !call.analysis &&
+        call.sessionChannel !== "phone_call" &&
+        (this.observer || this.opts.onCausalTurn)
+      ) {
+        turn.reply = role === "user" ? {} : (call.open.user?.reply ?? call.reply);
+      }
       if (call.analysis) turn.analysis = true;
       call.open[role] = turn;
       const other = call.open[role === "user" ? "assistant" : "user"];
@@ -3569,6 +3596,8 @@ export class OpenAiLiveGateway {
       });
     }
     if (call.analysis) turn.analysis = true;
+    if (turn.reply && (event.interrupted || event.superseded || event.truncated))
+      turn.reply.status = event.superseded ? "superseded" : "interrupted";
     if (speech) {
       turn.desktopSpeech = speech;
       if (speech.early) {
@@ -3695,7 +3724,12 @@ export class OpenAiLiveGateway {
     return Math.min(userTurnGapMs, Math.max(handoffSettleMs, quietAt - Date.now()));
   }
 
-  private finishTurn(call: ActiveCall, role: "user" | "assistant", route = true): void {
+  private finishTurn(
+    call: ActiveCall,
+    role: "user" | "assistant",
+    flush?: "interrupted" | "swapped",
+  ): void {
+    const route = flush === undefined;
     const turn = call.open[role];
     if (!turn) return;
     call.open[role] = undefined;
@@ -3867,6 +3901,47 @@ export class OpenAiLiveGateway {
       ...(turn.androidScreen ? { androidScreen: turn.androidScreen } : {}),
       ...(camera && !desktopSpeech ? { camera } : {}),
     };
+    // Bind at transcript onset, not timer expiry: either speaker's turn can settle first.
+    const observer = this.observer ?? this.opts.onCausalTurn;
+    const reply = turn.reply;
+    if (
+      observer &&
+      reply &&
+      !isAnalysisTurn &&
+      !turn.analysisForgotten &&
+      !phoneLocked &&
+      !analysisPhrase
+    ) {
+      if (role === "user") {
+        call.reply = reply;
+        const sink = observeTurn(observer, {
+          sessionId: call.voiceSessionId,
+          startedAtMs: turn.startedAt,
+          heardTranscript: text,
+        });
+        if (sink) {
+          reply.sink = sink;
+          this.causal.set(finished, { sink, attempt: 0, routed: false });
+          if (triggerEval && !triggerEval.matched)
+            sink({
+              type: "decision",
+              decision: {
+                kind: "voice_trigger",
+                choice: triggerEval.nearMiss ? triggerEval.reason : "no_match",
+                outcome: "ignored",
+              },
+            });
+          if (reply.pending) sink({ type: "delivery", spokenResponse: reply.pending });
+          if (reply.status) sink({ type: "status", status: reply.status });
+          if (flush) sink({ type: "status", status: flush });
+        }
+      } else if (!isVisualAssistant) {
+        if (reply.sink) {
+          reply.sink({ type: "delivery", spokenResponse: text });
+          if (reply.status) reply.sink({ type: "status", status: reply.status });
+        } else reply.pending = reply.pending ? `${reply.pending} ${text}` : text;
+      }
+    }
     if (turn.visualAnswer !== "desktop" && !isAnalysisTurn && !turn.analysisForgotten) {
       call.dialogue.push(finished);
       if (call.dialogue.length > MAX_DIALOGUE_TURNS) call.dialogue.shift();
@@ -3976,6 +4051,7 @@ export class OpenAiLiveGateway {
       if (!turn.visualCleared) call.visualArm = undefined;
       call.claimed.add(finished);
       if (!route) return;
+
       this.claimVisualTurn(
         call,
         finished,
@@ -3985,6 +4061,7 @@ export class OpenAiLiveGateway {
         armedCapture,
         turn.visualCleared,
       );
+      this.causal.get(finished)?.sink({ type: "status", status: "completed" });
       return;
     }
     if (role === "user" && route) {
@@ -4056,16 +4133,40 @@ export class OpenAiLiveGateway {
     const state = call.register;
     const started = Date.now();
     try {
-      const verdict = await judge(dialogue);
+      let answer: TurnAnswer | undefined;
+      const verdict = await judge(dialogue, (raw) => {
+        answer = raw;
+      });
       // A later turn's verdict already applied wins over this one.
       if (!verdict || call.closed || call.analysis || userTurn < state.applied) return;
       state.applied = userTurn;
       const sure = verdict.confidence >= REGISTER_AGREE_CONFIDENCE;
+      const previous = state.last;
       const agrees = sure && verdict.register === state.last;
       state.last = sure ? verdict.register : undefined;
       const switched =
         verdict.register !== state.current && (verdict.confidence >= REGISTER_CONFIDENCE || agrees);
       const latencyMs = Date.now() - started;
+      const repeated = verdict.register === previous && verdict.confidence < REGISTER_CONFIDENCE;
+      this.causal.get(dialogue.at(-1)!)?.sink({
+        type: "decision",
+        decision: {
+          kind: "register",
+          choice: verdict.register,
+          confidence: verdict.confidence,
+          alternatives: alternatives(answer),
+          durationMs: latencyMs,
+          threshold: repeated ? REGISTER_AGREE_CONFIDENCE : REGISTER_CONFIDENCE,
+          thresholdLabel: repeated ? "REGISTER_AGREE_CONFIDENCE" : "REGISTER_CONFIDENCE",
+          configSnapshot: {
+            current: state.current,
+            previous: previous ?? null,
+            REGISTER_AGREE_CONFIDENCE,
+            REGISTER_CONFIDENCE,
+          },
+          outcome: switched ? "switched" : "unchanged",
+        },
+      });
       this.diagnose(call, "register", {
         userTurn,
         register: verdict.register,
@@ -4418,7 +4519,10 @@ export class OpenAiLiveGateway {
 
   /** The classifier's verdict, with how sure it was kept for the host's log. */
   private async judge(call: ActiveCall, turn: DialogueTurn, input: TurnIntentRequest) {
-    if (!this.opts.onDiagnostic) return this.classify(input);
+    const sink = this.causal.get(turn)?.sink;
+    if (!this.opts.onDiagnostic && !sink) return this.classify(input);
+    let threshold: number | null = null;
+    let thresholdLabel: string | null = null;
     const started = performance.now();
     let answer: TurnAnswer | undefined;
     const report = (outcome: Record<string, unknown>) =>
@@ -4433,7 +4537,29 @@ export class OpenAiLiveGateway {
         input,
       });
     try {
-      const intent = await this.classify({ ...input, onAnswer: (given) => (answer = given) });
+      const intent = await this.classify({
+        ...input,
+        onAnswer: (given) => (answer = given),
+        onThreshold: (label, value) => {
+          thresholdLabel = label;
+          threshold = value;
+        },
+      });
+      if (answer)
+        sink?.({
+          type: "decision",
+          decision: {
+            kind: "intent",
+            choice: answer.choice,
+            confidence: answer.confidence,
+            alternatives: alternatives(answer),
+            threshold,
+            thresholdLabel,
+            durationMs: Math.round(performance.now() - started),
+            outcome: intent,
+            configSnapshot: intentSnapshot(input),
+          },
+        });
       report({ intent });
       return intent;
     } catch (error) {
@@ -4552,6 +4678,11 @@ export class OpenAiLiveGateway {
     folded: string[] = [],
     note?: string | DesktopStatus,
   ): true {
+    this.recordRoute(
+      turn,
+      reason,
+      reason === "conversation" || reason === "status" || reason === "stop" ? reason : "withheld",
+    );
     call.claimed.add(turn);
     call.heldBack.set(turn, openAiPrompts(call.locale).desktopRetired);
     const work = call.desktopWork;
@@ -4627,6 +4758,13 @@ export class OpenAiLiveGateway {
     return prompts.desktopStatus.standing(task, prior ? priorReceipt(prior, prompts) : undefined);
   }
 
+  private recordRoute(turn: DialogueTurn, choice: string, outcome: string) {
+    const trace = this.causal.get(turn);
+    if (!trace || trace.routed) return;
+    trace.routed = true;
+    trace.sink({ type: "decision", decision: { kind: "route", choice, outcome } });
+  }
+
   /** Decide what a finished user turn means for the operator, and act on it. */
   private async route(
     call: ActiveCall,
@@ -4634,6 +4772,9 @@ export class OpenAiLiveGateway {
     delegationId?: string,
     folded: string[] = [],
   ): Promise<void> {
+    // A late native handoff can re-enter route() before the original attempt settles.
+    const trace = this.causal.get(request.turn);
+    const attempt = trace && ++trace.attempt;
     try {
       if (delegationId !== undefined) call.claimed.add(request.turn);
       // Without a delegation of its own, stop if a late one acted on her words meanwhile.
@@ -4785,6 +4926,7 @@ export class OpenAiLiveGateway {
           if (this.routeScreenIntent(call, request.turn, intent, delegationId, folded)) return;
           // A native handoff alone must never turn conversation into a desktop steer.
           if (inspection.desktopMode && delegationId && intent === "none") {
+            this.recordRoute(request.turn, "NOT_WORK", "withheld");
             call.heldBack.set(request.turn, openAiPrompts(call.locale).notWork);
             for (const id of [delegationId, ...folded])
               this.tell(call, id, openAiPrompts(call.locale).notWork);
@@ -4793,22 +4935,30 @@ export class OpenAiLiveGateway {
           if (!running) {
             if (intent === "steer") {
               call.claimed.add(request.turn);
-              return await this.emit(call, "delegate_to_operator", delegationId, text, folded);
+              return await this.emit(
+                call,
+                request.turn,
+                "delegate_to_operator",
+                delegationId,
+                text,
+                folded,
+              );
             }
+            this.recordRoute(request.turn, "no_handoff", "conversation");
             return;
           }
           for (const id of folded) this.fold(call, id);
           if (intent === "cancel") {
             call.claimed.add(request.turn);
-            return await this.emit(call, "cancel_operator_task", delegationId);
+            return await this.emit(call, request.turn, "cancel_operator_task", delegationId);
           }
           if (intent === "steer" || delegationId !== undefined) {
             call.claimed.add(request.turn);
             // Work acts on these words, so they are part of the conversation, not screen Q&A.
             this.promoteNonVisualTurn(call, request.turn);
             if (delegationId !== undefined) call.work?.folded.push(delegationId);
-            await this.emit(call, "steer_operator", delegationId, text);
-          }
+            await this.emit(call, request.turn, "steer_operator", delegationId, text);
+          } else this.recordRoute(request.turn, "no_handoff", "conversation");
           return;
         }
       }
@@ -4854,9 +5004,11 @@ export class OpenAiLiveGateway {
             intent === "offer"
               ? openAiPrompts(call.locale).notAsked
               : openAiPrompts(call.locale).notWork;
+          this.recordRoute(request.turn, intent === "offer" ? "NOT_ASKED" : "NOT_WORK", "withheld");
           call.heldBack.set(request.turn, held);
           for (const id of [delegationId, ...folded]) this.tell(call, id, held);
-          if (!request.turn.backgroundChecked) void this.checkBackground(call, dialogue);
+          if (!request.turn.backgroundChecked)
+            void this.checkBackground(call, dialogue, { turn: request.turn });
           return;
         }
         // Work another turn started while this one was judged: wait until it is visible, with
@@ -4869,9 +5021,16 @@ export class OpenAiLiveGateway {
         if (this.opts.activeTask?.(call.voiceSessionId) !== undefined) {
           for (const id of folded) this.fold(call, id);
           call.work?.folded.push(delegationId);
-          return await this.emit(call, "steer_operator", delegationId, text);
+          return await this.emit(call, request.turn, "steer_operator", delegationId, text);
         }
-        return await this.emit(call, "delegate_to_operator", delegationId, text, folded);
+        return await this.emit(
+          call,
+          request.turn,
+          "delegate_to_operator",
+          delegationId,
+          text,
+          folded,
+        );
       }
       // The delegation may still be on its way. If none comes, check that the voice model did
       // not answer by itself something that needed the computer. Each turn waits on its own, so
@@ -4894,10 +5053,22 @@ export class OpenAiLiveGateway {
         unclaimed.push(waiting);
       });
     } catch (error) {
+      if (trace && trace.attempt === attempt) trace.sink({ type: "status", status: "failed" });
       this.diagnose(call, "turn.route_failed", { startMs: request.turn.startMs, error });
       this.opts.onError?.(error);
     } finally {
       const { turn } = request;
+      const ordinaryOnly = turn.desktopSpeech?.ordinaryOnly;
+      if (trace && trace.attempt === attempt)
+        trace.sink({
+          type: "status",
+          status:
+            ordinaryOnly === "superseded"
+              ? "superseded"
+              : call.closed || ordinaryOnly === "cutOff"
+                ? "interrupted"
+                : "completed",
+        });
       this.diagnose(call, "turn.routed", {
         startMs: turn.startMs,
         text: turn.text,
@@ -4953,6 +5124,9 @@ export class OpenAiLiveGateway {
     reasonOverride?: string,
   ): void {
     if (call.closed || call.sessionChannel === "phone_call") return;
+    this.recordRoute(turn, "end_voice_call", "hangup");
+    const trace = this.causal.get(turn);
+    if (trace?.attempt === 0) trace.sink({ type: "status", status: "completed" });
     call.claimed.add(turn);
     const providerCallId =
       delegationId ?? `overseer_hangup_${crypto.randomUUID().replaceAll("-", "")}`;
@@ -5024,6 +5198,9 @@ export class OpenAiLiveGateway {
         ordinary = true;
       if (intent !== "delegate") {
         if (delegationId)
+          this.recordRoute(request.turn, intent === "offer" ? "NOT_ASKED" : "NOT_WORK", "withheld");
+        else this.recordRoute(request.turn, "no_handoff", "conversation");
+        if (delegationId)
           for (const id of [delegationId, ...folded])
             this.tell(
               call,
@@ -5035,14 +5212,23 @@ export class OpenAiLiveGateway {
         return;
       }
       if (this.opts.activeTask?.(call.voiceSessionId) !== undefined) {
+        this.recordRoute(request.turn, "active_task", "withheld");
         if (delegationId) for (const id of [delegationId, ...folded]) this.fold(call, id);
         return;
       }
       call.claimed.add(request.turn);
-      await this.emit(call, "delegate_to_operator", delegationId, request.turn.text, folded);
+      await this.emit(
+        call,
+        request.turn,
+        "delegate_to_operator",
+        delegationId,
+        request.turn.text,
+        folded,
+      );
       if (delegationId) return;
       this.append(call, "thinking", undefined, openAiPrompts(call.locale).workStarted);
     } catch (error) {
+      this.causal.get(request.turn)?.sink({ type: "status", status: "failed" });
       this.opts.onError?.(error);
     } finally {
       if (request.turn.visual) call.ordinary?.privateContext();
@@ -5092,6 +5278,7 @@ export class OpenAiLiveGateway {
     // Held back even while the sideband is down: the hand-off would start the request she was
     // only asked about.
     if (intent === "unsure" && delegationId !== undefined && offerId !== undefined) {
+      this.recordRoute(turn, "OFFER_UNCLEAR", "withheld");
       call.heldBack.set(turn, openAiPrompts(call.locale).offerUnclear);
       for (const id of [delegationId, ...folded])
         this.tell(call, id, openAiPrompts(call.locale).offerUnclear);
@@ -5103,6 +5290,7 @@ export class OpenAiLiveGateway {
     for (const id of folded) this.fold(call, id);
     await this.emit(
       call,
+      turn,
       intent === "queue" ? "queue_operator_task" : "cancel_operator_task",
       delegationId,
       undefined,
@@ -5354,6 +5542,11 @@ export class OpenAiLiveGateway {
     const wasVisual = Boolean(turn.visual);
     turn.provisionalVisual = false;
     turn.visual = true;
+    this.recordRoute(
+      turn,
+      route === "voice" ? "screen" : route,
+      route === "desktop" ? "desktop" : "visual",
+    );
     call.claimed.add(turn);
     if (!wasVisual && turn.startMs !== undefined) {
       this.opts.onTurn?.({
@@ -5464,7 +5657,7 @@ export class OpenAiLiveGateway {
         if (desktopMode && (call.closed || call.desktopWork !== state)) return;
         if (desktopMode && (call.desktopSpeech || !this.currentDesktopOwner(call, state)))
           return this.invalidateVisualTurn(call, state);
-        const result = handler({
+        const question: VisualQuestion = {
           voiceSessionId: call.voiceSessionId,
           providerSessionId: call.providerSessionId,
           turnId,
@@ -5496,7 +5689,9 @@ export class OpenAiLiveGateway {
           ...(armedCapture?.snapshotId ? { snapshotId: armedCapture.snapshotId } : {}),
           ...(connectionEpoch !== undefined ? { connectionEpoch } : {}),
           ...(delegationId ? { delegationId } : {}),
-        });
+        };
+        this.causal.get(turn)?.sink({ type: "request", request: question });
+        const result = handler(question);
         // A handler can synchronously answer, revoke or replace the request.
         // Silent context neither consumes a native ID nor asks Live to speak.
         if (
@@ -5520,18 +5715,43 @@ export class OpenAiLiveGateway {
 
   /**
    * After a user turn (the last of `dialogue`), look into what she said in the background if
-   * that would help. With `after`, the turn is first routed: a turn that routing hands off,
+   * that would help. With a routing promise, wait for the result: a turn that hands off,
    * steers or cancels work with is covered by that work instead.
    */
   private async checkBackground(
     call: ActiveCall,
     dialogue: Dialogue,
-    after?: { turn: DialogueTurn; routed: Promise<void> },
+    after: { turn: DialogueTurn; routed?: Promise<void> },
   ): Promise<void> {
-    const judge = this.opts.judgeBackground;
-    if (!judge) return;
+    const classify = this.opts.judgeBackground;
+    if (!classify) return;
+    const sink = this.causal.get(after.turn)?.sink;
+    const judge = async (context: Dialogue) => {
+      const started = Date.now();
+      let raw: TurnAnswer | undefined;
+      let threshold: number | undefined;
+      const wanted = await classify(context, (answer, value) => {
+        raw = answer;
+        threshold = value;
+      });
+      sink?.({
+        type: "decision",
+        decision: {
+          kind: "background",
+          choice: raw?.choice ?? (wanted ? "look_up" : "unknown"),
+          confidence: raw?.confidence,
+          alternatives: alternatives(raw),
+          durationMs: Date.now() - started,
+          threshold: threshold ?? null,
+          thresholdLabel: threshold === undefined ? null : "BACKGROUND_THRESHOLD",
+          configSnapshot: { comparedProbability: "look_up" },
+          outcome: wanted ? "recommended" : "skipped",
+        },
+      });
+      return wanted;
+    };
     try {
-      if (after?.turn.provisionalVisual) {
+      if (after.routed && after.turn.provisionalVisual) {
         await after.routed;
         if (call.closed || call.claimed.has(after.turn) || after.turn.visual) return;
         const wanted = await judge(dialogue.filter((entry) => !entry.visual).slice(-6));
@@ -5541,8 +5761,8 @@ export class OpenAiLiveGateway {
         return;
       }
       const wantedPromise = judge(dialogue.filter((entry) => !entry.visual).slice(-6));
-      const [wanted] = await Promise.all([wantedPromise, after?.routed]);
-      if (!wanted || call.closed || (after && call.claimed.has(after.turn))) return;
+      const [wanted] = await Promise.all([wantedPromise, after.routed]);
+      if (!wanted || call.closed || (after.routed && call.claimed.has(after.turn))) return;
       this.prepare(call, dialogue);
     } catch (error) {
       this.opts.onError?.(error);
@@ -5576,7 +5796,7 @@ export class OpenAiLiveGateway {
       .map(({ role, text }) => `${role === "user" ? "Her" : "Assistant"}: ${text}`)
       .join("\n");
     if (!conversation) return;
-    void this.emit(call, "prepare_context", undefined, conversation);
+    void this.emit(call, undefined, "prepare_context", undefined, conversation);
   }
 
   /** Bind a voice-triggered visual turn to the capture generation once its snapshot upload arrives. */
@@ -6056,7 +6276,7 @@ export class OpenAiLiveGateway {
     }
     for (const id of folded) this.fold(call, id);
     const hangupReason = "Owner phone verification is permanently locked out.";
-    await this.emit(call, "end_phone_call", delegationId, hangupReason);
+    await this.emit(call, undefined, "end_phone_call", delegationId, hangupReason);
     if (!call.closed) {
       this.tell(call, delegationId, hangupReason, "conclude");
     }
@@ -6119,14 +6339,22 @@ export class OpenAiLiveGateway {
     if (this.opts.activeTask?.(call.voiceSessionId) !== undefined) {
       for (const id of folded) this.fold(call, id);
       call.work?.folded.push(delegationId);
-      await this.emit(call, "steer_operator", delegationId, phoneInstruction);
+      await this.emit(call, undefined, "steer_operator", delegationId, phoneInstruction);
       return;
     }
-    await this.emit(call, "delegate_to_operator", delegationId, phoneInstruction, folded);
+    await this.emit(
+      call,
+      undefined,
+      "delegate_to_operator",
+      delegationId,
+      phoneInstruction,
+      folded,
+    );
   }
 
   private async emit(
     call: ActiveCall,
+    source: DialogueTurn | undefined,
     name: FunctionCall["name"],
     delegationId: string | undefined,
     instruction?: string,
@@ -6144,19 +6372,34 @@ export class OpenAiLiveGateway {
       this.scheduleNudge(call, call.work);
     }
     this.diagnose(call, "request", { name, providerCallId, instruction, ...target });
-    const sent = (async () =>
-      this.opts.onFunctionCall({
-        voiceSessionId: call.voiceSessionId,
-        providerSessionId: call.providerSessionId,
-        providerCallId,
+    const request: FunctionCall = {
+      voiceSessionId: call.voiceSessionId,
+      providerSessionId: call.providerSessionId,
+      providerCallId,
+      name,
+      ...(instruction !== undefined ? { instruction } : {}),
+      ...target,
+    };
+    const sink = source && this.causal.get(source)?.sink;
+    sink?.({ type: "request", request });
+    if (source)
+      this.recordRoute(
+        source,
         name,
-        ...(instruction !== undefined ? { instruction } : {}),
-        ...target,
-      }))();
+        name === "delegate_to_operator"
+          ? "delegated"
+          : name === "steer_operator"
+            ? "steered"
+            : name === "cancel_operator_task"
+              ? "cancel_requested"
+              : "queue_requested",
+      );
+    const sent = (async () => this.opts.onFunctionCall(request))();
     if (name === "delegate_to_operator") call.starting = sent.then(noop, noop);
     try {
       await sent;
     } catch (error) {
+      sink?.({ type: "status", status: "failed" });
       this.diagnose(call, "request.failed", { name, providerCallId, error });
       this.opts.onError?.(error);
       // Retry the receipt only. Never dispatch the underlying work again.
@@ -6642,7 +6885,7 @@ export class OpenAiLiveGateway {
       // Flush pre-Analysis open turns BEFORE entering Analysis Mode so a normal assistant reply
       // started prior to entry commits cleanly to dialogue and enters the pre-Analysis snapshot.
       if (!already) {
-        if (call.open.assistant) this.finishTurn(call, "assistant", false);
+        if (call.open.assistant) this.finishTurn(call, "assistant", "swapped");
         if (options.source === "ui" && call.open.user) {
           const openUser = call.open.user;
           const pendingIds = [openUser.delegationId, ...(openUser.folded ?? [])].filter(
@@ -6651,7 +6894,7 @@ export class OpenAiLiveGateway {
           openUser.delegationId = undefined;
           openUser.folded = undefined;
           const lastBefore = call.dialogue.at(-1);
-          this.finishTurn(call, "user", false);
+          this.finishTurn(call, "user", "swapped");
           const flushed = call.dialogue.at(-1);
           if (flushed && flushed !== lastBefore && flushed.role === "user") {
             call.claimed.add(flushed);
@@ -6662,6 +6905,8 @@ export class OpenAiLiveGateway {
         }
       }
       this.clearOrphan(call, true);
+      call.reply?.sink?.({ type: "status", status: "swapped" });
+      call.reply = undefined;
       call.analysis = true;
       if (!already) {
         call.preAnalysisRegister = call.register.current;
@@ -7808,8 +8053,8 @@ export class OpenAiLiveGateway {
     call.ordinary = undefined;
     call.reflectedAudio.clear();
     // Keep what was said up to the hang-up, without acting on it.
-    this.finishTurn(call, "user", false);
-    this.finishTurn(call, "assistant", false);
+    this.finishTurn(call, "user", "interrupted");
+    this.finishTurn(call, "assistant", "interrupted");
     call.closed = true;
     call.pendingSwap = undefined;
     if (call.pendingSwapTimer) {
