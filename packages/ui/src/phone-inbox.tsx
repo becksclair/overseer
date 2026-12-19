@@ -1,4 +1,6 @@
 import type {
+  PhoneDecisionReplyRequest,
+  PhoneDecisionReplyResponse,
   PhoneInboxAction,
   PhoneInboxActionKind,
   PhoneInboxItem,
@@ -20,10 +22,19 @@ import {
   ListChecks,
   MessageSquare,
   Phone,
+  RefreshCw,
   Send,
   Trash2,
+  X,
 } from "lucide-react";
-import { useEffect, useId, useRef, useState } from "react";
+import {
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from "react";
+import { createRoot, type Root } from "react-dom/client";
 import { Button } from "./button.tsx";
 import { PhoneDecisionCard, type PhoneDecisionReplyHandler } from "./phone-decision-card.tsx";
 
@@ -292,6 +303,7 @@ export function PhoneInboxItemCard({
     <article
       className={`phone-inbox__item phone-inbox__item--${item.kind}${focused ? " phone-inbox__item--focused" : ""}`}
       aria-label={item.title}
+      tabIndex={-1}
       data-item-id={item.itemId}
       data-kind={item.kind}
       data-priority={item.priority}
@@ -613,4 +625,523 @@ export function PhoneInbox({
       </section>
     </section>
   );
+}
+
+export type PhoneInboxApi = {
+  getSnapshot(): Promise<PhoneInboxSnapshot>;
+  reply(request: PhoneDecisionReplyRequest): Promise<PhoneDecisionReplyResponse>;
+  review(itemId: string): Promise<void>;
+  remove(itemId: string): Promise<void>;
+};
+
+export type PhoneInboxTarget = {
+  itemId?: string;
+  cardId?: string;
+};
+
+export type PhoneInboxController = {
+  refresh(): Promise<void>;
+  open(target?: PhoneInboxTarget): void;
+  close(): void;
+  dispose(): void;
+};
+
+export type PhoneInboxDrawerProps = {
+  snapshot: PhoneInboxSnapshot | null;
+  open: boolean;
+  loading: boolean;
+  error: string | null;
+  focusedItemId: string | null;
+  focusedCardId: string | null;
+  historyOpen: boolean;
+  focusToken: number;
+  onToggle: () => void;
+  onRefresh: () => void;
+  onClose: () => void;
+  onToggleHistory: () => void;
+  onReply: PhoneDecisionReplyHandler;
+  onReview: PhoneInboxItemHandler;
+  onDelete: PhoneInboxItemHandler;
+  onOpenDecisionCard: PhoneInboxLinkHandler;
+};
+
+function describeDrawerFailure(failure: unknown, fallback: string): string {
+  return failure instanceof Error && failure.message.trim() ? failure.message : fallback;
+}
+
+export function PhoneInboxDrawer({
+  snapshot,
+  open,
+  loading,
+  error,
+  focusedItemId,
+  focusedCardId,
+  historyOpen,
+  focusToken,
+  onToggle,
+  onRefresh,
+  onClose,
+  onToggleHistory,
+  onReply,
+  onReview,
+  onDelete,
+  onOpenDecisionCard,
+}: PhoneInboxDrawerProps) {
+  const headingId = useId();
+  const panelId = useId();
+  const decisionsLabelId = useId();
+  const historyId = useId();
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const panelRef = useRef<HTMLElement>(null);
+  const previouslyOpenRef = useRef(false);
+  const focusedTokenRef = useRef(-1);
+
+  const unreadCount = snapshot?.unreadCount ?? 0;
+  const pendingCards = snapshot?.pendingDecisions.filter((card) => card.state === "pending") ?? [];
+  const pendingCount = pendingCards.length;
+  const historyCount = snapshot?.items.length ?? 0;
+  const stale = Boolean(error && snapshot);
+  const triggerLabel = snapshot
+    ? `Phone inbox, ${unreadCount} unread${
+        pendingCount > 0
+          ? `, ${pendingCount} pending ${pendingCount === 1 ? "decision" : "decisions"}`
+          : ""
+      }`
+    : "Phone inbox";
+
+  useEffect(() => {
+    const wasOpen = previouslyOpenRef.current;
+    previouslyOpenRef.current = open;
+    if (!open) {
+      focusedTokenRef.current = -1;
+      if (wasOpen && typeof document !== "undefined") {
+        const active = document.activeElement;
+        if (active instanceof HTMLElement && panelRef.current?.contains(active)) {
+          triggerRef.current?.focus();
+        }
+      }
+      return;
+    }
+    if (typeof document === "undefined") return;
+    const panel = panelRef.current;
+    if (!panel) return;
+    if (focusedTokenRef.current === focusToken) return;
+
+    let target: HTMLElement | null = null;
+    if (focusedCardId) {
+      target =
+        Array.from(panel.querySelectorAll<HTMLElement>("[data-card-id]")).find(
+          (element) => element.dataset.cardId === focusedCardId,
+        ) ?? null;
+    }
+    if (!target && focusedItemId) {
+      target =
+        Array.from(panel.querySelectorAll<HTMLElement>("[data-item-id]")).find(
+          (element) => element.dataset.itemId === focusedItemId,
+        ) ?? null;
+    }
+
+    const active = document.activeElement;
+    const userInteractedInsidePanel =
+      active instanceof Node && panel.contains(active) && active !== panel;
+    if (target) {
+      if (!userInteractedInsidePanel) {
+        target.focus({ preventScroll: true });
+        if (typeof target.scrollIntoView === "function") {
+          target.scrollIntoView({ block: "nearest" });
+        }
+      }
+      focusedTokenRef.current = focusToken;
+      return;
+    }
+
+    if (focusedCardId || focusedItemId) {
+      if (!userInteractedInsidePanel) {
+        panel.focus({ preventScroll: true });
+      }
+      return;
+    }
+
+    if (!userInteractedInsidePanel) {
+      panel.focus({ preventScroll: true });
+    }
+    focusedTokenRef.current = focusToken;
+  }, [open, focusToken, focusedCardId, focusedItemId, snapshot]);
+
+  const handleKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (!open || event.key !== "Escape" || event.defaultPrevented) return;
+    event.preventDefault();
+    event.stopPropagation();
+    onClose();
+    triggerRef.current?.focus();
+  };
+
+  const handleCloseClick = () => {
+    onClose();
+    triggerRef.current?.focus();
+  };
+
+  return (
+    <div className="phone-inbox-drawer-mount" data-open={String(open)} onKeyDown={handleKeyDown}>
+      <button
+        ref={triggerRef}
+        type="button"
+        className="phone-inbox-drawer__trigger"
+        aria-expanded={open}
+        aria-controls={panelId}
+        aria-label={triggerLabel}
+        data-open={String(open)}
+        data-unread-count={unreadCount}
+        data-pending-count={pendingCount}
+        onClick={onToggle}
+      >
+        <Phone size={15} aria-hidden="true" />
+        <span className="phone-inbox-drawer__trigger-label">Phone inbox</span>
+        {pendingCount > 0 && (
+          <span className="phone-inbox-drawer__pending-dot" aria-hidden="true" />
+        )}
+        {unreadCount > 0 && (
+          <span className="phone-inbox-drawer__badge" aria-hidden="true">
+            {unreadCount > 99 ? "99+" : unreadCount}
+          </span>
+        )}
+      </button>
+
+      {open && (
+        <section
+          ref={panelRef}
+          id={panelId}
+          className="phone-inbox-drawer"
+          role="region"
+          aria-labelledby={headingId}
+          tabIndex={-1}
+          data-loading={String(loading)}
+          data-stale={String(stale)}
+          data-unread-count={unreadCount}
+        >
+          <header className="phone-inbox-drawer__header">
+            <div className="phone-inbox-drawer__heading-group">
+              <h2 id={headingId} className="phone-inbox-drawer__heading">
+                Phone inbox
+              </h2>
+              <span className="phone-inbox__unread-count" data-empty={String(unreadCount === 0)}>
+                {unreadCount === 0 ? "No unread" : `${unreadCount} unread`}
+              </span>
+            </div>
+            <div className="phone-inbox-drawer__controls">
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                className="phone-inbox-drawer__icon-button"
+                aria-label={loading ? "Refreshing phone inbox" : "Refresh phone inbox"}
+                disabled={loading}
+                onClick={onRefresh}
+              >
+                <RefreshCw
+                  size={15}
+                  aria-hidden="true"
+                  className={loading ? "phone-inbox-drawer__spin" : undefined}
+                />
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                className="phone-inbox-drawer__icon-button"
+                aria-label="Close phone inbox"
+                onClick={handleCloseClick}
+              >
+                <X size={15} aria-hidden="true" />
+              </Button>
+            </div>
+          </header>
+
+          {error && (
+            <div className="phone-inbox-drawer__error" role="alert">
+              <p>{error}</p>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={loading}
+                onClick={onRefresh}
+              >
+                Retry
+              </Button>
+            </div>
+          )}
+
+          {stale && (
+            <p className="phone-inbox__notice" role="status">
+              Showing the last snapshot. Refresh to see the latest updates.
+            </p>
+          )}
+
+          {loading && (
+            <p className="phone-inbox-drawer__loading" role="status">
+              {snapshot ? "Refreshing…" : "Loading phone inbox…"}
+            </p>
+          )}
+
+          {snapshot && (
+            <>
+              {pendingCards.length > 0 && (
+                <section
+                  className="phone-inbox-drawer__decisions"
+                  aria-labelledby={decisionsLabelId}
+                >
+                  <p id={decisionsLabelId} className="phone-inbox__section-label">
+                    Pending decisions ({pendingCount})
+                  </p>
+                  <div className="phone-inbox-drawer__decision-list">
+                    {pendingCards.map((card) => (
+                      <PhoneDecisionCard
+                        key={`${card.cardId}:${card.revision}`}
+                        card={card}
+                        focused={focusedCardId === card.cardId}
+                        stale={stale}
+                        onReply={onReply}
+                      />
+                    ))}
+                  </div>
+                </section>
+              )}
+
+              <section className="phone-inbox-drawer__history-section" aria-label="Item history">
+                <button
+                  type="button"
+                  className="phone-inbox-drawer__history-toggle"
+                  aria-expanded={historyOpen}
+                  aria-controls={historyId}
+                  onClick={onToggleHistory}
+                >
+                  <ChevronDown size={15} aria-hidden="true" />
+                  <span>Item history ({historyCount})</span>
+                </button>
+                {historyOpen && (
+                  <div
+                    id={historyId}
+                    className="phone-inbox-drawer__history"
+                    role="region"
+                    aria-label="Phone inbox item history"
+                  >
+                    {snapshot.items.length === 0 ? (
+                      <p className="phone-inbox__empty" role="status">
+                        No updates yet.
+                      </p>
+                    ) : (
+                      snapshot.items.map((item) => (
+                        <PhoneInboxItemCard
+                          key={item.itemId}
+                          item={item}
+                          focused={focusedItemId === item.itemId}
+                          stale={stale}
+                          onReview={onReview}
+                          onDelete={onDelete}
+                          onOpenDecisionCard={onOpenDecisionCard}
+                        />
+                      ))
+                    )}
+                  </div>
+                )}
+              </section>
+            </>
+          )}
+        </section>
+      )}
+    </div>
+  );
+}
+
+type DrawerState = {
+  snapshot: PhoneInboxSnapshot | null;
+  loading: boolean;
+  error: string | null;
+  open: boolean;
+  focusedItemId: string | null;
+  focusedCardId: string | null;
+  historyOpen: boolean;
+  focusToken: number;
+};
+
+function reconcileDrawerFocus(
+  snapshot: PhoneInboxSnapshot,
+  focusedCardId: string | null,
+  focusedItemId: string | null,
+): { focusedCardId: string | null; focusedItemId: string | null } {
+  const pending = snapshot.pendingDecisions.filter((card) => card.state === "pending");
+  const nextCardId = pending.some((card) => card.cardId === focusedCardId)
+    ? focusedCardId
+    : (pending[0]?.cardId ?? null);
+  const nextItemId =
+    focusedItemId && snapshot.items.some((item) => item.itemId === focusedItemId)
+      ? focusedItemId
+      : null;
+  return { focusedCardId: nextCardId, focusedItemId: nextItemId };
+}
+
+export function mountPhoneInbox(root: HTMLElement, api: PhoneInboxApi): PhoneInboxController {
+  let disposed = false;
+  let rootInstance: Root | null = createRoot(root);
+  let requestSeq = 0;
+  let state: DrawerState = {
+    snapshot: null,
+    loading: false,
+    error: null,
+    open: false,
+    focusedItemId: null,
+    focusedCardId: null,
+    historyOpen: false,
+    focusToken: 0,
+  };
+
+  const render = () => {
+    if (disposed || !rootInstance) return;
+    rootInstance.render(
+      <PhoneInboxDrawer
+        snapshot={state.snapshot}
+        open={state.open}
+        loading={state.loading}
+        error={state.error}
+        focusedItemId={state.focusedItemId}
+        focusedCardId={state.focusedCardId}
+        historyOpen={state.historyOpen}
+        focusToken={state.focusToken}
+        onToggle={() => {
+          if (state.open) close();
+          else open();
+        }}
+        onRefresh={() => {
+          void refresh();
+        }}
+        onClose={() => close()}
+        onToggleHistory={() => {
+          if (disposed) return;
+          state = { ...state, historyOpen: !state.historyOpen };
+          render();
+        }}
+        onReply={handleReply}
+        onReview={handleReview}
+        onDelete={handleRemove}
+        onOpenDecisionCard={handleOpenDecisionCard}
+      />,
+    );
+  };
+
+  const refresh = async (): Promise<void> => {
+    if (disposed) return;
+    const seq = ++requestSeq;
+    state = { ...state, loading: true, error: null };
+    render();
+    try {
+      const next = await api.getSnapshot();
+      if (disposed || seq !== requestSeq) return;
+      const focus = reconcileDrawerFocus(next, state.focusedCardId, state.focusedItemId);
+      state = {
+        ...state,
+        snapshot: next,
+        loading: false,
+        error: null,
+        focusedCardId: focus.focusedCardId,
+        focusedItemId: focus.focusedItemId,
+      };
+      render();
+    } catch (failure) {
+      if (disposed || seq !== requestSeq) return;
+      state = {
+        ...state,
+        loading: false,
+        error: describeDrawerFailure(failure, "Could not load the phone inbox."),
+      };
+      render();
+    }
+  };
+
+  const open = (target?: PhoneInboxTarget): void => {
+    if (disposed) return;
+    let focusedCardId = state.focusedCardId;
+    let focusedItemId = state.focusedItemId;
+    const hasTarget =
+      target !== undefined && (target.cardId !== undefined || target.itemId !== undefined);
+    if (hasTarget) {
+      if (target.cardId !== undefined) {
+        focusedCardId = target.cardId;
+        focusedItemId = null;
+      }
+      if (target.itemId !== undefined) {
+        focusedItemId = target.itemId;
+        if (target.cardId === undefined) focusedCardId = null;
+      }
+    } else {
+      const pending =
+        state.snapshot?.pendingDecisions.filter((card) => card.state === "pending") ?? [];
+      if (!pending.some((card) => card.cardId === focusedCardId)) {
+        focusedCardId = pending[0]?.cardId ?? null;
+      }
+    }
+    state = {
+      ...state,
+      open: true,
+      focusedCardId,
+      focusedItemId,
+      historyOpen: target?.itemId !== undefined ? true : state.historyOpen,
+      focusToken: state.focusToken + 1,
+    };
+    render();
+    void refresh();
+  };
+
+  const close = (): void => {
+    if (disposed) return;
+    requestSeq += 1;
+    state = { ...state, open: false, loading: false };
+    render();
+  };
+
+  const dispose = (): void => {
+    if (disposed) return;
+    disposed = true;
+    requestSeq += 1;
+    rootInstance?.unmount();
+    rootInstance = null;
+  };
+
+  async function handleReply(
+    _card: Parameters<PhoneDecisionReplyHandler>[0],
+    request: PhoneDecisionReplyRequest,
+  ): Promise<PhoneDecisionReplyResponse> {
+    const response = await api.reply(request);
+    if (!disposed && response.status !== "invalid") {
+      await refresh();
+    }
+    return response;
+  }
+
+  async function handleReview(item: PhoneInboxItem): Promise<PhoneInboxOperationResult> {
+    if (disposed) return { ok: false, reason: "Phone inbox is closed." };
+    await api.review(item.itemId);
+    if (!disposed) await refresh();
+  }
+
+  async function handleRemove(item: PhoneInboxItem): Promise<PhoneInboxOperationResult> {
+    if (disposed) return { ok: false, reason: "Phone inbox is closed." };
+    await api.remove(item.itemId);
+    if (!disposed) await refresh();
+  }
+
+  function handleOpenDecisionCard(_item: PhoneInboxItem, cardId: string): void {
+    if (disposed) return;
+    open({ cardId });
+  }
+
+  render();
+  void refresh();
+
+  return {
+    refresh,
+    open,
+    close,
+    dispose,
+  };
 }

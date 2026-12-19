@@ -121,3 +121,21 @@ export {
   type PhoneCallPanelController,
   type PhoneCallPanelProps,
 } from "./phone-call-panel.tsx";
+export {
+  mountPhoneInbox,
+  PhoneInbox,
+  PhoneInboxDrawer,
+  PhoneInboxItemCard,
+  type PhoneInboxApi,
+  type PhoneInboxController,
+  type PhoneInboxDrawerProps,
+  type PhoneInboxProps,
+  type PhoneInboxTarget,
+} from "./phone-inbox.tsx";
+export {
+  describePhoneDecisionUrgency,
+  PhoneDecisionCard,
+  type PhoneDecisionCardProps,
+  type PhoneDecisionReplyHandler,
+  type PhoneDecisionUrgencyCopy,
+} from "./phone-decision-card.tsx";

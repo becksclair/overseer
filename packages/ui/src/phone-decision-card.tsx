@@ -189,7 +189,9 @@ export function PhoneDecisionCard({
   const urgent = describePhoneDecisionUrgency(card.urgency);
   const expiredNow = expired || card.state === "expired" || isPast(card.expiresAt);
   const trimmedFreeText = freeText.trim();
-  const hasReply = selectedOptionId !== "" || trimmedFreeText.length > 0;
+  const selectedOption = card.options.find((option) => option.id === selectedOptionId);
+  const otherNeedsFreeText = selectedOption?.kind === "other" && trimmedFreeText.length === 0;
+  const hasReply = (selectedOptionId !== "" || trimmedFreeText.length > 0) && !otherNeedsFreeText;
   const lockedByCard = card.state !== "pending";
   const controlsDisabled =
     busy || disabled || stale || expiredNow || lockedByCard || Boolean(lockedOutcome);
@@ -264,6 +266,7 @@ export function PhoneDecisionCard({
       role="group"
       aria-label={card.title}
       aria-live="polite"
+      tabIndex={-1}
       data-card-id={card.cardId}
       data-revision={card.revision}
       data-state={card.state}
@@ -387,9 +390,18 @@ export function PhoneDecisionCard({
                 dir="auto"
                 placeholder={busy ? "Sending reply…" : "Type a reply…"}
                 disabled={controlsDisabled}
+                aria-describedby={otherNeedsFreeText ? `${fieldId}-other-hint` : undefined}
                 onChange={(event) => handleFreeTextChange(event.target.value)}
               />
             </div>
+          )}
+
+          {otherNeedsFreeText && (
+            <p id={`${fieldId}-other-hint`} className="phone-decision-card__hint" role="status">
+              {card.allowFreeText
+                ? "Add a reply for the Other option to send."
+                : "The Other option requires free text, which this decision does not allow."}
+            </p>
           )}
 
           {lockedMessage && !lockedByCard && !lockedOutcome && (

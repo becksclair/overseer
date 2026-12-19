@@ -241,6 +241,13 @@
   color: var(--t3-foreground-secondary);
 }
 
+.phone-decision-card__hint {
+  margin: 0;
+  color: var(--t3-danger-foreground);
+  font-size: 0.78rem;
+  font-weight: 600;
+}
+
 .phone-decision-card__error {
   display: flex;
   align-items: center;

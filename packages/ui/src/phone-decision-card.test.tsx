@@ -359,6 +359,24 @@ describe("PhoneDecisionCard interactions", () => {
     expect(requests[1]!.clientRequestId).not.toBe(requests[0]!.clientRequestId);
   });
 
+  test("requires free text when the Other option is selected", async () => {
+    const onReply = mock(async () => ({ ok: true, status: "accepted" as const }));
+    const card = createCardHarness({ card: baseCard, onReply });
+    card.pressOption("opt-other");
+    expect(card.element("phone-decision-card__submit").props.disabled).toBe(true);
+    expect(card.markup()).toContain("Add a reply for the Other option to send.");
+    card.pressSubmit();
+    await card.settle();
+    expect(onReply).not.toHaveBeenCalled();
+
+    card.typeFreeText("Ask for Tuesday");
+    expect(card.element("phone-decision-card__submit").props.disabled).toBe(false);
+    expect(card.markup()).not.toContain("Add a reply for the Other option to send.");
+    card.pressSubmit();
+    await card.settle();
+    expect(onReply).toHaveBeenCalledTimes(1);
+  });
+
   test("keeps blank free text disabled and ignores empty submissions", async () => {
     const onReply = mock(async () => ({ ok: true, status: "accepted" as const }));
     const card = createCardHarness({ card: baseCard, onReply });
@@ -416,7 +434,7 @@ describe("PhoneDecisionCard interactions", () => {
       return { ok: true, status: "accepted" } satisfies PhoneDecisionReplyResponse;
     };
     const card = createCardHarness({ card: baseCard, onReply });
-    card.pressOption("opt-other");
+    card.pressOption("opt-yes");
     card.pressSubmit();
     await card.settle();
     card.render();
