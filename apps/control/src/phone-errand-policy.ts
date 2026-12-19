@@ -421,6 +421,26 @@ export function tryResolveEscalationByStandingPolicy(
         if (policy.maxBudgetEur === undefined) {
           return undefined;
         }
+        // A fee is additional unless the venue explicitly said the total includes
+        // it. The question may repeat the summary; count each charge once per quote.
+        const quoted = extractEurAmountMatches(escalation.summary);
+        const asked = extractEurAmountMatches(escalation.question);
+        const distinct = new Set(amounts);
+        if (distinct.size > 2 || quoted.length > 2 || asked.length > 2) return undefined;
+        const inclusive =
+          quoted.length === 2 &&
+          quoted[0]?.amount === maxAmount &&
+          /\btotal\b.*\b(?:including|includes|incluye|incluyendo|incluid[oa]s?)\b/iu.test(
+            escalation.summary,
+          ) &&
+          !/(?:\+|\b(?:plus|before|excluding|not|without|m[aá]s|sin|aparte|no)\b)/iu.test(combined);
+        const repeatedSingle = distinct.size === 1 && quoted.length === 1 && asked.length === 1;
+        const additional = inclusive || repeatedSingle ? 0 : Math.min(...amounts);
+        if (
+          Math.round(maxAmount * 100) + Math.round(additional * 100) >
+          Math.round(policy.maxBudgetEur * 100)
+        )
+          return undefined;
         const feeScoped = extractFeeScopedAmounts(combined, amountMatches);
         const maxFeeCandidate = feeScoped.length > 0 ? Math.max(...feeScoped) : maxAmount;
         if (maxFeeCandidate > policy.maxFeeEur) {
@@ -429,7 +449,7 @@ export function tryResolveEscalationByStandingPolicy(
         if (!isSubQuestion) {
           return {
             authorized: true,
-            reason: `Total ${maxAmount} € is within standing budget cap (${policy.maxBudgetEur} €) and fee ${maxFeeCandidate} € is within standing fee cap (${policy.maxFeeEur} €).`,
+            reason: `Total up to ${(maxAmount + additional).toFixed(2)} € is within standing budget cap (${policy.maxBudgetEur} €) and fee ${maxFeeCandidate} € is within standing fee cap (${policy.maxFeeEur} €).`,
           };
         }
       } else {

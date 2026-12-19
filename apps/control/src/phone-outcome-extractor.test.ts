@@ -313,6 +313,19 @@ describe("extractSpeakerAttributedOutcome", () => {
         },
       ),
     ).toBeUndefined();
+    for (const summary of [
+      "68 € plus a 5 € delivery fee.",
+      "68 € más un suplemento de 5 €.",
+      "68 € + 5 € delivery fee.",
+      "68 € before delivery. Fee is 5 €.",
+    ]) {
+      expect(
+        tryResolveEscalationByStandingPolicy(
+          { maxBudgetEur: 70, maxFeeEur: 10 },
+          { summary, question: "Approve?" },
+        ),
+      ).toBeUndefined();
+    }
     // Fee within maxFeeEur AND total within maxBudgetEur IS authorized!
     expect(
       tryResolveEscalationByStandingPolicy(
