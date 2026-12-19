@@ -464,4 +464,96 @@ describe("Analysis Mode plugin inventory benchmark & invalidation", () => {
       fixture.cleanup();
     }
   });
+
+  test("edit-during-discovery on cold SKILL.md or newly added package never publishes stale metadata", async () => {
+    const clockMs = 2_000_000;
+    let onNow: ((callIndex: number) => void) | undefined;
+    let nowCallCount = 0;
+    const fixture = createPluginFixture({
+      pluginCount: 1,
+      serversPerPlugin: 1,
+      pluginInventoryCacheTtlMs: 60_000,
+      now: () => {
+        nowCallCount += 1;
+        onNow?.(nowCallCount);
+        return clockMs;
+      },
+    });
+    try {
+      const skill1Path = join(fixture.pluginsRoot, "connector-01", "skills", "skill-1", "SKILL.md");
+      let editedCold = false;
+      nowCallCount = 0;
+      onNow = (callIndex) => {
+        // Call 1 is at cache check entry; call 2 runs immediately after discovery and before post-stamp.
+        if (callIndex === 2 && !editedCold) {
+          editedCold = true;
+          writeFileSync(
+            skill1Path,
+            "---\nname: skill-1\ndescription: Edited mid-cold-discovery!\n---\nUpdated body.\n",
+          );
+        }
+      };
+
+      // Cold load reads the pre-edit SKILL.md, then onNow mutates it before post-load stamping.
+      const firstCold = await fixture.coordinator.listPlugins(fixture.sessionId, undefined, {
+        includeDisabled: true,
+      });
+      expect(
+        firstCold.find((p) => p.name === "connector-01")?.skills.find((s) => s.name === "skill-1")
+          ?.description,
+      ).toBe("Skill 1 for connector-01.");
+      expect(editedCold).toBe(true);
+
+      // Because cold pre-stamping included SKILL.md, the stale read was NOT cached; next call
+      // at the exact same clockMs immediately sees the edited description.
+      onNow = undefined;
+      const afterCold = await fixture.coordinator.listPlugins(fixture.sessionId, undefined, {
+        includeDisabled: true,
+      });
+      expect(
+        afterCold.find((p) => p.name === "connector-01")?.skills.find((s) => s.name === "skill-1")
+          ?.description,
+      ).toBe("Edited mid-cold-discovery!");
+
+      // Now add a brand-new package while a prior cache entry exists, and edit its SKILL.md
+      // mid-discovery before post-load stamping.
+      writePortablePlugin(fixture.pluginsRoot, "connector-02", {
+        displayName: "Connector 2",
+        servers: [{ name: "srv-1", url: "https://connector-02.example.test/mcp" }],
+      });
+      const skill2Path = join(fixture.pluginsRoot, "connector-02", "skills", "skill-1", "SKILL.md");
+      let editedNewPkg = false;
+      nowCallCount = 0;
+      onNow = (callIndex) => {
+        if (callIndex === 2 && !editedNewPkg) {
+          editedNewPkg = true;
+          writeFileSync(
+            skill2Path,
+            "---\nname: skill-1\ndescription: Edited new-package mid-discovery!\n---\nUpdated body.\n",
+          );
+        }
+      };
+
+      const duringNewPkg = await fixture.coordinator.listPlugins(fixture.sessionId, undefined, {
+        includeDisabled: true,
+      });
+      expect(
+        duringNewPkg
+          .find((p) => p.name === "connector-02")
+          ?.skills.find((s) => s.name === "skill-1")?.description,
+      ).toBe("Skill 1 for connector-02.");
+      expect(editedNewPkg).toBe(true);
+
+      onNow = undefined;
+      const afterNewPkg = await fixture.coordinator.listPlugins(fixture.sessionId, undefined, {
+        includeDisabled: true,
+      });
+      expect(
+        afterNewPkg.find((p) => p.name === "connector-02")?.skills.find((s) => s.name === "skill-1")
+          ?.description,
+      ).toBe("Edited new-package mid-discovery!");
+    } finally {
+      fixture.cleanup();
+    }
+  });
 });

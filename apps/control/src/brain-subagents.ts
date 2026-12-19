@@ -6,7 +6,7 @@ import type {
   TrustTier,
 } from "@overseer/operator-contract";
 import { randomUUID } from "node:crypto";
-import { lstat, readdir } from "node:fs/promises";
+import { lstat, readdir, realpath } from "node:fs/promises";
 import { join, resolve as resolvePath } from "node:path";
 import { z } from "zod";
 import type {
@@ -231,19 +231,31 @@ async function collectInitialCandidatePaths(roots: readonly string[]): Promise<s
   const paths = new Set<string>();
   await Promise.all(
     roots.map(async (root) => {
-      const entries = await readdir(root, { withFileTypes: true }).catch(() => []);
-      for (const entry of entries) {
-        if (!entry.isDirectory()) continue;
-        const dir = join(root, entry.name);
-        paths.add(dir);
-        paths.add(join(dir, "plugin.json"));
-        paths.add(join(dir, ".claude-plugin", "plugin.json"));
-        paths.add(join(dir, ".codex-plugin", "plugin.json"));
-        paths.add(join(dir, ".cursor-plugin", "plugin.json"));
-        paths.add(join(dir, "mcp.json"));
-        paths.add(join(dir, ".mcp.json"));
-        paths.add(join(dir, "skills"));
-      }
+      const resolvedRoot = await realpath(root).catch(() => root);
+      const entries = await readdir(resolvedRoot, { withFileTypes: true }).catch(() => []);
+      await Promise.all(
+        entries.map(async (entry) => {
+          if (!entry.isDirectory()) return;
+          const dir = join(resolvedRoot, entry.name);
+          paths.add(dir);
+          paths.add(join(dir, "plugin.json"));
+          paths.add(join(dir, ".claude-plugin", "plugin.json"));
+          paths.add(join(dir, ".codex-plugin", "plugin.json"));
+          paths.add(join(dir, ".cursor-plugin", "plugin.json"));
+          paths.add(join(dir, "mcp.json"));
+          paths.add(join(dir, ".mcp.json"));
+          const skillsDir = join(dir, "skills");
+          paths.add(skillsDir);
+          const skillEntries = await readdir(skillsDir, { withFileTypes: true }).catch(() => []);
+          for (const skillEntry of skillEntries) {
+            const skillItem = join(skillsDir, skillEntry.name);
+            paths.add(skillItem);
+            if (skillEntry.isDirectory()) {
+              paths.add(join(skillItem, "SKILL.md"));
+            }
+          }
+        }),
+      );
     }),
   );
   return [...paths].toSorted();
@@ -513,83 +525,101 @@ export class BrainSubagentCoordinator {
     const loadPromise = (async (): Promise<CachedPluginInventory> => {
       // Capture pre-load fingerprint and input file stamps BEFORE scanning so concurrent edits
       // during discovery cannot publish a stale load under a newer stamp (TOCTOU guard).
-      const preEpoch = this.#pluginInventoryEpoch;
-      const preFingerprint = this.#options.stateStore.stateFingerprint();
-      const prePaths = cached?.trackedPaths ?? (await collectInitialCandidatePaths(roots));
-      const preStamp = await computePluginInventoryFsStamp(
-        roots,
-        this.#options.stateDirectory,
-        prePaths,
-      );
+      let prePaths = [
+        ...new Set([
+          ...(cached?.trackedPaths ?? []),
+          ...(await collectInitialCandidatePaths(roots)),
+        ]),
+      ].toSorted();
 
-      const discovered = await discoverPortablePluginPackages(this.#options.pluginsRoots, {
-        includePhoneCallOnly: true,
-      });
-      this.#rememberPhoneCallOnlyPlugins(discovered.plugins);
-      const loadedAtMs = this.#options.now?.() ?? Date.now();
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const preEpoch = this.#pluginInventoryEpoch;
+        const preFingerprint = this.#options.stateStore.stateFingerprint();
+        const prePathSet = new Set(prePaths);
+        const preStamp = await computePluginInventoryFsStamp(
+          roots,
+          this.#options.stateDirectory,
+          prePaths,
+        );
 
-      const entries = await Promise.all(
-        discovered.plugins.map(async (pkg): Promise<CachedPluginInventoryEntry> => {
-          const install = this.#options.stateStore.getInstallation(pkg.name);
-          const enabled = pluginEnabled(pkg, install);
-          const permissionTier = install?.permissionTier ?? "allow_low_risk";
+        const discovered = await discoverPortablePluginPackages(this.#options.pluginsRoots, {
+          includePhoneCallOnly: true,
+        });
+        this.#rememberPhoneCallOnlyPlugins(discovered.plugins);
+        const loadedAtMs = this.#options.now?.() ?? Date.now();
 
-          const servers = await Promise.all(
-            pkg.components.mcpServers.map(async (server) => {
-              let oauthStatus: PortableMcpOAuthStatus = "none";
-              if (server.declaration.type === "streamable-http") {
-                oauthStatus = await getPortableMcpOAuthStatus(
-                  this.#options.stateDirectory,
-                  { plugin: pkg.name, server: server.name },
-                  server.declaration.url,
-                  Boolean(server.declaration.auth),
-                  loadedAtMs,
-                );
-              }
-              return {
-                name: server.name,
-                transport: server.declaration.type,
-                oauthStatus,
-              };
-            }),
-          );
+        const entries = await Promise.all(
+          discovered.plugins.map(async (pkg): Promise<CachedPluginInventoryEntry> => {
+            const install = this.#options.stateStore.getInstallation(pkg.name);
+            const enabled = pluginEnabled(pkg, install);
+            const permissionTier = install?.permissionTier ?? "allow_low_risk";
 
-          return {
-            pkg,
-            enabled,
-            permissionTier,
-            oauthStatus: summarizeOAuthStatus(servers.map((s) => s.oauthStatus)),
-            skills: pkg.components.skills.map((s) =>
-              s.description ? { name: s.name, description: s.description } : { name: s.name },
-            ),
-            mcpServers: servers,
-          };
-        }),
-      );
+            const servers = await Promise.all(
+              pkg.components.mcpServers.map(async (server) => {
+                let oauthStatus: PortableMcpOAuthStatus = "none";
+                if (server.declaration.type === "streamable-http") {
+                  oauthStatus = await getPortableMcpOAuthStatus(
+                    this.#options.stateDirectory,
+                    { plugin: pkg.name, server: server.name },
+                    server.declaration.url,
+                    Boolean(server.declaration.auth),
+                    loadedAtMs,
+                  );
+                }
+                return {
+                  name: server.name,
+                  transport: server.declaration.type,
+                  oauthStatus,
+                };
+              }),
+            );
 
-      const trackedPaths = collectTrackedPackagePaths(discovered.plugins);
-      const [postPreStamp, postTrackedStamp] = await Promise.all([
-        computePluginInventoryFsStamp(roots, this.#options.stateDirectory, prePaths),
-        computePluginInventoryFsStamp(roots, this.#options.stateDirectory, trackedPaths),
-      ]);
-      const postFingerprint = this.#options.stateStore.stateFingerprint();
-      const stable =
-        this.#pluginInventoryEpoch === preEpoch &&
-        postFingerprint === preFingerprint &&
-        postPreStamp === preStamp;
+            return {
+              pkg,
+              enabled,
+              permissionTier,
+              oauthStatus: summarizeOAuthStatus(servers.map((s) => s.oauthStatus)),
+              skills: pkg.components.skills.map((s) =>
+                s.description ? { name: s.name, description: s.description } : { name: s.name },
+              ),
+              mcpServers: servers,
+            };
+          }),
+        );
 
-      const snapshot: CachedPluginInventory = {
-        stateFingerprint: preFingerprint,
-        fsStamp: postTrackedStamp,
-        trackedPaths,
-        cachedAtMs: loadedAtMs,
-        invalidationEpoch: preEpoch,
-        entries,
-      };
-      if (stable && ttlMs > 0) {
-        this.#pluginInventoryCache = snapshot;
+        const trackedPaths = collectTrackedPackagePaths(discovered.plugins);
+        const allTrackedPreStamped = trackedPaths.every((path) => prePathSet.has(path));
+        if (!allTrackedPreStamped && attempt === 0) {
+          prePaths = [...new Set([...prePaths, ...trackedPaths])].toSorted();
+          continue;
+        }
+
+        const [postPreStamp, postTrackedStamp] = await Promise.all([
+          computePluginInventoryFsStamp(roots, this.#options.stateDirectory, prePaths),
+          computePluginInventoryFsStamp(roots, this.#options.stateDirectory, trackedPaths),
+        ]);
+        const postFingerprint = this.#options.stateStore.stateFingerprint();
+        const stable =
+          allTrackedPreStamped &&
+          this.#pluginInventoryEpoch === preEpoch &&
+          postFingerprint === preFingerprint &&
+          postPreStamp === preStamp;
+
+        const snapshot: CachedPluginInventory = {
+          stateFingerprint: preFingerprint,
+          fsStamp: postTrackedStamp,
+          trackedPaths,
+          cachedAtMs: loadedAtMs,
+          invalidationEpoch: preEpoch,
+          entries,
+        };
+        if (stable && ttlMs > 0) {
+          this.#pluginInventoryCache = snapshot;
+        }
+        return snapshot;
       }
-      return snapshot;
+
+      throw new Error("Unreachable plugin inventory load state");
     })();
 
     const inflightEntry = { epoch, promise: loadPromise };
