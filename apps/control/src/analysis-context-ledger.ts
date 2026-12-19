@@ -101,7 +101,7 @@ type Retrieval = {
 type ContextSnapshot = Omit<AnalysisContextAtTurnRecord, "turnId" | "turnSeq">;
 type Session = {
   seq: number;
-  pendingQuestion: boolean;
+  pendingResponse: boolean;
   turns: { record: AnalysisContextAtTurnRecord; toolHash: string }[];
   retrievals: Retrieval[];
   results: Delivery[];
@@ -122,6 +122,24 @@ function timing({ taskId, status, at }: Delivery, start: number): AnalysisTaskRe
     arrivedBeforeSpeech: at <= start,
     deltaFromSpeechStartMs: at - start,
   };
+}
+
+function grounding({
+  memory,
+  visual,
+  taskResultsTiming,
+  unknowns,
+}: Pick<
+  ContextSnapshot,
+  "memory" | "visual" | "taskResultsTiming" | "unknowns"
+>): ContextSnapshot["evidenceGrounding"] {
+  if (
+    memory.injectedCount > 0 ||
+    visual.frameAvailableAtTurn ||
+    taskResultsTiming.some((r) => r.arrivedBeforeSpeech)
+  )
+    return unknowns.length ? "partial_evidence" : "observed_evidence";
+  return unknowns.length ? "unknown" : "no_supporting_evidence";
 }
 
 const retentionMs = 30 * 60_000;
@@ -180,7 +198,7 @@ export class AnalysisContextLedger {
     if (!session) {
       session = {
         seq: 0,
-        pendingQuestion: false,
+        pendingResponse: false,
         turns: [],
         retrievals: [],
         results: [],
@@ -222,10 +240,10 @@ export class AnalysisContextLedger {
         beforeRatio: ratio(fields.before),
         afterRatio: ratio(fields.after),
       };
-    } else if (type === "call.analysis") session.pendingQuestion = false;
-    else if (fields.role === "user") session.pendingQuestion = true;
-    else if (fields.role === "assistant" && session.pendingQuestion) {
-      session.pendingQuestion = false;
+    } else if (type === "call.analysis") session.pendingResponse = false;
+    else if (fields.role === "user") session.pendingResponse = true;
+    else if (fields.role === "assistant" && session.pendingResponse) {
+      session.pendingResponse = false;
       this.capture(id);
     }
   }
@@ -270,13 +288,15 @@ export class AnalysisContextLedger {
       status: identifier(status),
       at: this.clock(),
     });
+    // A spoken result can follow an acknowledgement without another user turn.
+    session.pendingResponse = true;
     session.results.push(delivery);
     for (const { record } of session.turns) {
       if (record.taskResultsTiming.length < maxItems)
         record.taskResultsTiming.push(timing(delivery, record.capturedAtMs));
       else if (!record.unknowns.includes("later_results_omitted")) {
         record.unknowns.push("later_results_omitted");
-        record.evidenceGrounding = "partial_evidence";
+        record.evidenceGrounding = grounding(record);
       }
     }
     if (session.results.length > maxItems) {
@@ -286,7 +306,7 @@ export class AnalysisContextLedger {
   }
 
   #memory(id: string, session: Session, live: LiveContext): AnalysisMemoryProvenance {
-    const startup = (live.analysis ? [] : (live.briefing ?? [])).map((area) => {
+    const startup = (live.briefing ?? []).map((area) => {
       const source = `owner_briefing:${area}`;
       return {
         refId: hash(`${this.#salt}:${id}:${source}`),
@@ -295,7 +315,7 @@ export class AnalysisContextLedger {
         reason: "injected",
       };
     });
-    const retrievals = live.analysis ? [] : session.retrievals;
+    const { retrievals } = session;
     // Bound item detail independently of totals. Preserve startup coverage and newest references.
     const entries = [...startup, ...retrievals.flatMap((r) => r.entries).slice(-maxItems)];
     let retrievedCount = startup.length;
@@ -307,13 +327,11 @@ export class AnalysisContextLedger {
       if (batch.sent) injectedCount += batch.selected;
     }
     let retrievalStatus: AnalysisMemoryProvenance["retrievalStatus"] = "skipped";
-    if (!live.analysis) {
-      if (startup.length) retrievalStatus = "hit";
-      else if (!live.recallAvailable) retrievalStatus = "unavailable";
-      else if (live.briefing) retrievalStatus = "empty";
-    }
+    if (startup.length) retrievalStatus = "hit";
+    else if (!live.recallAvailable) retrievalStatus = "unavailable";
+    else if (live.briefing) retrievalStatus = "empty";
     return {
-      retrievalAttempted: !!(retrievals.length || (!live.analysis && live.briefing)),
+      retrievalAttempted: !!(retrievals.length || live.briefing),
       retrievalStatus: retrievals.at(-1)?.status ?? retrievalStatus,
       sourcesQueried: [
         ...new Set([...startup.map((e) => e.source), ...retrievals.map((r) => r.source)]),
@@ -334,21 +352,27 @@ export class AnalysisContextLedger {
     const visual = visualAt(live.video, at);
     const unknowns: string[] = [];
     if (!live.tools) unknowns.push("tool_binding_unavailable");
-    if (!live.analysis && !live.register) unknowns.push("register_unobserved");
+    if (!live.register) unknowns.push("register_unobserved");
     if (live.usageRatio == null) unknowns.push("live_context_usage_unobserved");
-    if (!live.recallAvailable && !live.analysis) unknowns.push("hindsight_unavailable");
+    if (!live.recallAvailable) unknowns.push("hindsight_unavailable");
     if (memory.retrievalStatus === "failed") unknowns.push("retrieval_failed");
     if (memory.entries.length < memory.retrievedCount) unknowns.push("memory_references_omitted");
     if (memory.retrievedCount > memory.injectedCount + memory.filteredCount)
       unknowns.push("delivery_pending");
     if (visual.stale) unknowns.push("fresh_frame_unavailable");
     if (session.truncated) unknowns.push("history_incomplete");
+    const evidence = {
+      memory,
+      visual,
+      unknowns,
+      taskResultsTiming: session.results.map((result) => timing(result, at)),
+    };
     const snapshot: ContextSnapshot = {
       sessionId: identifier(id),
       capturedAt: new Date(at).toISOString(),
       capturedAtMs: at,
-      memory,
-      visual,
+      ...evidence,
+      evidenceGrounding: grounding(evidence),
       toolsAvailable: {
         boundCount: tools.length,
         boundTools: tools.slice(0, 40),
@@ -361,11 +385,11 @@ export class AnalysisContextLedger {
           : [
               `persona:${identifier(live.personaId)}`,
               `register:${identifier(live.register ?? "unknown")}`,
+              ...memory.sourcesQueried.filter((s) => s.startsWith("owner_briefing:")),
+              ...(session.retrievals.some((r) => r.sent && r.selected > 0)
+                ? ["background_brief"]
+                : []),
             ]),
-        ...memory.sourcesQueried.filter((s) => s.startsWith("owner_briefing:")),
-        ...(!live.analysis && session.retrievals.some((r) => r.sent && r.selected > 0)
-          ? ["background_brief"]
-          : []),
         ...(live.standby ? ["standby"] : []),
         ...(session.compaction ? ["compacted"] : []),
       ],
@@ -374,9 +398,6 @@ export class AnalysisContextLedger {
         ...session.compaction,
         liveContextUsageRatio: ratio(live.usageRatio),
       },
-      taskResultsTiming: session.results.map((result) => timing(result, at)),
-      evidenceGrounding: unknowns.length ? "partial_evidence" : "observed_evidence",
-      unknowns,
     };
     return { snapshot: this.#safe(snapshot), toolHash: hash(JSON.stringify(tools)) };
   }
@@ -447,7 +468,11 @@ export class AnalysisContextLedger {
         newTaskResultsArrived:
           atTurn.unknowns.includes("later_results_omitted") ||
           atTurn.taskResultsTiming.some((r) => !r.arrivedBeforeSpeech),
-        memoryStatusChanged: atTurn.memory.retrievalStatus !== now.memory.retrievalStatus,
+        memoryStatusChanged:
+          atTurn.memory.retrievalStatus !== now.memory.retrievalStatus ||
+          atTurn.memory.retrievedCount !== now.memory.retrievedCount ||
+          atTurn.memory.injectedCount !== now.memory.injectedCount ||
+          atTurn.memory.filteredCount !== now.memory.filteredCount,
         desktopAccessChanged:
           atTurn.toolsAvailable.desktopAccessMode !== now.toolsAvailable.desktopAccessMode,
       },

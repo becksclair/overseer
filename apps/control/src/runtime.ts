@@ -1798,10 +1798,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           tools: ctx ? inspectNormalSessionToolNames(sessionId, connection) : undefined,
           desktopAccessMode: (ctx && desktopAccess?.mode(ctx)) ?? "off",
           briefing: connection.ownerBriefingCovers,
-          recallAvailable: !!(
-            options.hindsight?.recallBackground ||
-            options.liveContextFixture?.hindsightRecallEntries?.length
-          ),
+          recallAvailable:
+            options.liveContextEnabled !== false &&
+            !!(
+              options.hindsight?.recallBackground ||
+              options.liveContextFixture?.hindsightRecallEntries?.length
+            ),
           video: service.inspectLiveVideo(sessionId),
         };
       })

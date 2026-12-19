@@ -62,6 +62,26 @@ test("startup coverage, retrieval miss, delivery vs filtering, failure and unava
   expect(ledger.inspect(id).now?.unknowns).toContain("retrieval_failed");
 });
 
+test("Analysis compares ordinary memory even when delivery changes only the injected count", () => {
+  const live = { ...base, briefing: ["calendar"] as const };
+  ledger = new AnalysisContextLedger(() => live);
+  const sent = ledger.retrieval(id, "hindsight", 1, 2);
+  ledger.capture(id);
+  live.analysis = true;
+  expect(ledger.inspect(id).diffFromNow?.memoryStatusChanged).toBeFalse();
+  sent?.();
+  const result = ledger.inspect(id);
+  expect(result.atTurn?.memory.injectedCount).toBe(1);
+  expect(result.now?.memory).toMatchObject({
+    retrievalStatus: "hit",
+    sourcesQueried: ["owner_briefing:calendar", "hindsight"],
+    retrievedCount: 4,
+    filteredCount: 2,
+    injectedCount: 2,
+  });
+  expect(result.diffFromNow?.memoryStatusChanged).toBeTrue();
+});
+
 test("freeze frame age and compaction ratios at speech; compare even tools outside the displayed list", () => {
   let now = 20_000;
   const tools = Array.from({ length: 42 }, (_, i) => `tool_${i}`);
@@ -190,7 +210,11 @@ for (const scenario of [
         memory: { injectedCount: 1 },
         toolsAvailable: { desktopAccessMode: "off" },
       },
-      now: { instructionCategories: ["analysis"] },
+      now: {
+        instructionCategories: ["analysis"],
+        memory: { retrievalStatus: "hit", injectedCount: 1 },
+      },
+      diffFromNow: { memoryStatusChanged: false },
     });
     for (const line of scenario.lines) expect(JSON.stringify(result)).not.toContain(line);
     expect(await invoke({ compareWithNow: false })).not.toHaveProperty("now");

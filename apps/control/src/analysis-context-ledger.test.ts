@@ -39,6 +39,79 @@ test("only ordinary responses advance the session sequence; accept canonical tur
   expect(ledger.inspect("s", { turnId: "turn:other:1" }).available).toBeFalse();
 });
 
+test("a delivered task arms one spoken readout without rewriting its acknowledgement", () => {
+  let now = 1000;
+  ledger = new AnalysisContextLedger(
+    () => live,
+    () => now,
+  );
+  start("user");
+  start("assistant");
+  now += 200;
+  ledger.delivered("s", "task", "TaskCompleted");
+  now += 50;
+  start("assistant");
+  start("assistant");
+  expect(ledger.inspect("s").atTurn).toMatchObject({
+    turnSeq: 2,
+    taskResultsTiming: [{ arrivedBeforeSpeech: true, deltaFromSpeechStartMs: -50 }],
+    evidenceGrounding: "observed_evidence",
+  });
+  expect(ledger.inspect("s", { turnSeq: 1 }).atTurn).toMatchObject({
+    taskResultsTiming: [{ arrivedBeforeSpeech: false, deltaFromSpeechStartMs: 200 }],
+    evidenceGrounding: "no_supporting_evidence",
+  });
+
+  ledger.delivered("s", "other", "TaskCompleted");
+  note("call.analysis", { session: "s" });
+  start("assistant");
+  expect(ledger.inspect("s").atTurn?.turnSeq).toBe(2);
+});
+
+test("grounding distinguishes missing evidence from incomplete observation at speech start", () => {
+  const state = { ...live };
+  let hasFrame = false;
+  ledger = new AnalysisContextLedger(() => ({
+    ...state,
+    video: hasFrame
+      ? {
+          activeSource: "camera",
+          cameraActive: true,
+          latestFrame: { timestampMs: Date.now() - 100, width: 640, height: 480 },
+        }
+      : state.video,
+  }));
+  ledger.capture("s");
+  expect(ledger.inspect("s").atTurn?.evidenceGrounding).toBe("no_supporting_evidence");
+  hasFrame = true;
+  ledger.capture("s");
+  expect(ledger.inspect("s").atTurn?.evidenceGrounding).toBe("observed_evidence");
+  hasFrame = false;
+  state.recallAvailable = false;
+  ledger.capture("s");
+  expect(ledger.inspect("s").atTurn?.evidenceGrounding).toBe("unknown");
+  ledger.retrieval("s", "background_lookup", 1)?.();
+  ledger.capture("s");
+  expect(ledger.inspect("s").atTurn?.evidenceGrounding).toBe("partial_evidence");
+  state.recallAvailable = true;
+  ledger.capture("s");
+  expect(ledger.inspect("s").atTurn?.evidenceGrounding).toBe("observed_evidence");
+});
+
+test("omitting late results never turns unsupported speech into supported speech", () => {
+  let now = 1000;
+  ledger = new AnalysisContextLedger(
+    () => live,
+    () => now,
+  );
+  ledger.capture("s");
+  now++;
+  for (let i = 0; i < 65; i++) ledger.delivered("s", String(i), "TaskCompleted");
+  const record = ledger.inspect("s").atTurn;
+  expect(record?.unknowns).toContain("later_results_omitted");
+  expect(record?.evidenceGrounding).toBe("unknown");
+});
+
 test("age, capacity, session isolation and teardown bound the in-memory history", () => {
   let now = 1;
   ledger = new AnalysisContextLedger(
