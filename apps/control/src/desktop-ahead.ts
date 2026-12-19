@@ -1,18 +1,24 @@
 import { aheadMs, type DesktopAhead } from "./desktop-access.ts";
-import { OVERSEER_APP, SECRET_APPS, type DesktopPreviewWindow } from "./desktop-preview.ts";
+import {
+  isOverseerApp,
+  isSecretApp,
+  isSystemChromeApp,
+  type DesktopPreviewWindow,
+} from "./desktop-preview.ts";
 import type { SkyDesktop, SkyDesktopResult } from "./sky-desktop.ts";
 
 type Read = { name: string; arguments: Record<string, unknown> };
 
-/** What nearly every Mac request looks up first. The front window is named, never looked up again,
- * so the window that was checked here is the only one that can be seen. */
+/** What nearly every desktop request looks up first. The front window is named, never looked up
+ * again, so the window that was checked here is the only one that can be seen. */
 export function openingReads(front: DesktopPreviewWindow | undefined, folder: boolean): Read[] {
-  // The whole display comes first: the Mac accepts input only for what was captured last.
+  // The whole display comes first: the service accepts input only for what was captured last.
   const reads: Read[] = [{ name: "desktop_look", arguments: {} }];
   const excluded =
     !front ||
-    front.appId === OVERSEER_APP ||
-    SECRET_APPS.has(front.appId) ||
+    isOverseerApp(front.appId) ||
+    isSecretApp(front.appId) ||
+    isSystemChromeApp(front.appId) ||
     // With Finder in front, the listing below usually says more than a picture of it.
     (folder && front.appId === "com.apple.finder");
   if (!excluded)

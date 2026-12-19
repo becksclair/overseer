@@ -57,8 +57,11 @@ test("Mac app startup tolerates an unusable legacy path, while standalone valida
   const blocked = join(home, "projects");
   try {
     await writeFile(blocked, "not a directory");
-    expect(await overseerLedgerPath({}, true, home)).toBe(
+    expect(await overseerLedgerPath({}, true, home, "darwin")).toBe(
       join(home, "Library", "Application Support", "Overseer", "overseer.sqlite"),
+    );
+    expect(await overseerLedgerPath({}, true, home, "linux")).toBe(
+      join(home, ".local", "share", "overseer", "overseer.sqlite"),
     );
     await expect(
       overseerLedgerPath(

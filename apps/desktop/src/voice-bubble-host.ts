@@ -97,12 +97,22 @@ function unavailable(reason: string) {
   return { available: false, reason };
 }
 
+export interface VoiceBubbleHostOptions {
+  /**
+   * Wayland compositors create `xdg_toplevel` only while a window is mapped and destroy it on hide,
+   * so region submission must defer while hidden and re-apply as soon as the bubble maps.
+   */
+  requiresMappedSurface?: boolean;
+}
+
 export function createVoiceBubbleHost(
   window: BubbleWindow,
   controller: InputRegionController,
   /** The camera is on and nothing could show it any more, so it has to go off. */
   onCameraUnseen: (reason: "user" | "indicator-lost") => void = () => {},
+  options: VoiceBubbleHostOptions = {},
 ): VoiceBubbleHost {
+  const requiresMappedSurface = Boolean(options.requiresMappedSurface);
   let bubbleActive = false;
   let explicitlyHidden = false;
   let mainWindowFocused = true;
@@ -114,6 +124,8 @@ export function createVoiceBubbleHost(
   let analysisVisible = false;
   let lastWorkArea: BubbleBounds | undefined;
   let appliedBounds: BubbleBounds | undefined;
+  let lastRectangles: InputRectangle[] | undefined;
+  let deferredGeneration = 0;
   let regionOperation: Promise<void> = Promise.resolve();
 
   const canShowCamera = () => bubbleActive && regionsReady && !window.isDestroyed();
@@ -142,6 +154,26 @@ export function createVoiceBubbleHost(
     window.setBounds(nextBounds);
   }
 
+  function scheduleMappedRegions() {
+    if (!requiresMappedSurface || !lastRectangles || lastRectangles.length === 0) return;
+    const rectangles = lastRectangles;
+    void enqueueRegionOperation(async () => {
+      if (!bubbleActive || !bubbleVisible || window.isDestroyed()) return;
+      const result = await controller.set(rectangles);
+      if (!bubbleActive || !bubbleVisible || window.isDestroyed()) return;
+      if (result.status === "superseded") return;
+      if (result.status === "submitted") {
+        regionsReady = true;
+        return;
+      }
+      regionsReady = false;
+      bubbleVisible = false;
+      window.setFocusable(false);
+      window.hide();
+      checkCamera();
+    });
+  }
+
   function syncVisibility() {
     if (
       window.isDestroyed() ||
@@ -157,9 +189,11 @@ export function createVoiceBubbleHost(
       bubbleVisible = false;
       return;
     }
+    const wasVisible = bubbleVisible;
     window.setFocusable(false);
     window.showInactive();
     bubbleVisible = true;
+    if (requiresMappedSurface && !wasVisible) scheduleMappedRegions();
   }
 
   async function enter(workArea: BubbleBounds, focused: boolean) {
@@ -170,6 +204,7 @@ export function createVoiceBubbleHost(
     mainWindowFocused = focused;
     explicitlyHidden = false;
     regionsReady = false;
+    lastRectangles = undefined;
     lastWorkArea = { ...workArea };
     appliedBounds = undefined;
     applyBounds(lastWorkArea);
@@ -179,17 +214,32 @@ export function createVoiceBubbleHost(
   }
 
   async function exit() {
+    const wasVisible = bubbleVisible;
     bubbleActive = false;
     regionsReady = false;
+    lastRectangles = undefined;
     checkCamera();
     if (window.isDestroyed()) return unavailable("voice bubble window is destroyed");
     explicitlyHidden = false;
     lastWorkArea = undefined;
     appliedBounds = undefined;
+    if (requiresMappedSurface && wasVisible) {
+      const restored = await enqueueRegionOperation(() => controller.restore());
+      if (!window.isDestroyed()) {
+        window.setFocusable(false);
+        window.hide();
+      }
+      bubbleVisible = false;
+      if (restored.status !== "restored" && restored.status !== "unavailable")
+        return unavailable(restored.reason ?? `input restore ${restored.status}`);
+      return { available: true };
+    }
     window.setFocusable(false);
     window.hide();
     bubbleVisible = false;
     const restored = await enqueueRegionOperation(() => controller.restore());
+    if (requiresMappedSurface && !wasVisible && restored.status === "unavailable")
+      return { available: true };
     if (restored.status !== "restored")
       return unavailable(restored.reason ?? `input restore ${restored.status}`);
     return { available: true };
@@ -209,10 +259,12 @@ export function createVoiceBubbleHost(
     if (!bubbleActive) return unavailable("voice bubble is not active");
     if (window.isDestroyed()) return unavailable("voice bubble window is destroyed");
     if (!regionsReady) return unavailable("voice bubble input regions are not ready");
+    const wasVisible = bubbleVisible;
     explicitlyHidden = false;
     window.setFocusable(true);
     window.show();
     bubbleVisible = true;
+    if (requiresMappedSurface && !wasVisible) scheduleMappedRegions();
     return { available: true };
   }
 
@@ -246,6 +298,44 @@ export function createVoiceBubbleHost(
           status: "invalid" as const,
           reason: "voice bubble is not active",
         };
+      if (requiresMappedSurface) {
+        if (rectangles.length === 0) {
+          lastRectangles = undefined;
+          regionsReady = false;
+          syncVisibility();
+          checkCamera();
+          return { status: "invalid" as const, reason: "at least one input rectangle is required" };
+        }
+        lastRectangles = rectangles.map(({ x, y, width, height }) => ({ x, y, width, height }));
+        if (explicitlyHidden || mainWindowFocused) {
+          // Surface is intentionally unmapped on Wayland; remember regions and apply on map.
+          regionsReady = true;
+          deferredGeneration += 1;
+          syncVisibility();
+          checkCamera();
+          return {
+            status: "submitted" as const,
+            backend: "wayland-proxy" as const,
+            generation: deferredGeneration,
+            rectCount: rectangles.length,
+          };
+        }
+        if (!bubbleVisible && !window.isDestroyed()) {
+          window.setFocusable(false);
+          window.showInactive();
+          bubbleVisible = true;
+        }
+        const result = await controller.set(rectangles);
+        if (result.status === "superseded") return result;
+        regionsReady = result.status === "submitted";
+        if (!regionsReady && !window.isDestroyed()) {
+          window.setFocusable(false);
+          window.hide();
+          bubbleVisible = false;
+        }
+        checkCamera();
+        return result;
+      }
       const result = await controller.set(rectangles);
       regionsReady = result.status === "submitted";
       syncVisibility();
@@ -257,6 +347,7 @@ export function createVoiceBubbleHost(
   function dispose() {
     bubbleActive = false;
     regionsReady = false;
+    lastRectangles = undefined;
     checkCamera();
     lastWorkArea = undefined;
     appliedBounds = undefined;

@@ -98,7 +98,7 @@ test("the owning Mac app protects the previous project ledger until an app ledge
     writeFileSync(previous, "");
     mkdirSync(dirname(host.executable), { recursive: true });
     writeFileSync(host.executable, "");
-    const selected = await overseerLedgerPath({}, true, home);
+    const selected = await overseerLedgerPath({}, true, home, "darwin");
     expect(selected).toBe(previous);
     expect(hindsightProfile(selected, "owned", host)).toBe("production");
     expect(() =>
@@ -110,7 +110,7 @@ test("the owning Mac app protects the previous project ledger until an app ledge
     expect(() => hindsightProfile(alias, undefined, host)).toThrow("owning desktop");
     mkdirSync(dirname(canonical), { recursive: true });
     writeFileSync(canonical, "");
-    expect(await overseerLedgerPath({}, true, home)).toBe(canonical);
+    expect(await overseerLedgerPath({}, true, home, "darwin")).toBe(canonical);
     expect(hindsightProfile(previous, undefined, host)).toBe("development");
     expect(hindsightProfile(canonical, "owned", host)).toBe("production");
   } finally {

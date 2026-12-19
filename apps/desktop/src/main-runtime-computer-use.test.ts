@@ -222,35 +222,37 @@ describe("main-runtime control bridge validation", () => {
       connectionEpoch: identity.connectionEpoch,
     };
 
-    test("enables compact bubble only for confirmed-on owned macOS desktop matching current identity", () => {
-      expect(
-        resolveBubbleCompactFromControlMessage(confirmedOn, {
-          platform: "darwin",
-          ownedDesktop: true,
-          identity,
-        }),
-      ).toBe(true);
+    test("enables compact bubble only for confirmed-on owned macOS/Linux desktop matching current identity", () => {
+      for (const platform of ["darwin", "linux"] as const) {
+        expect(
+          resolveBubbleCompactFromControlMessage(confirmedOn, {
+            platform,
+            ownedDesktop: true,
+            identity,
+          }),
+        ).toBe(true);
 
-      expect(
-        resolveBubbleCompactFromControlMessage(
-          { ...confirmedOn, enabled: false },
-          { platform: "darwin", ownedDesktop: true, identity },
-        ),
-      ).toBe(false);
+        expect(
+          resolveBubbleCompactFromControlMessage(
+            { ...confirmedOn, enabled: false },
+            { platform, ownedDesktop: true, identity },
+          ),
+        ).toBe(false);
 
-      expect(
-        resolveBubbleCompactFromControlMessage(
-          { ...confirmedOn, available: false, reason: "Unavailable" },
-          { platform: "darwin", ownedDesktop: true, identity },
-        ),
-      ).toBe(false);
+        expect(
+          resolveBubbleCompactFromControlMessage(
+            { ...confirmedOn, available: false, reason: "Unavailable" },
+            { platform, ownedDesktop: true, identity },
+          ),
+        ).toBe(false);
+      }
     });
 
-    test("ignores Linux, non-owned desktop, stale session/epoch, and malformed state frames", () => {
+    test("ignores unsupported platforms, non-owned desktop, stale session/epoch, and malformed state frames", () => {
       const ignored = [
         {
           message: confirmedOn,
-          context: { platform: "linux" as const, ownedDesktop: true, identity },
+          context: { platform: "win32" as const, ownedDesktop: true, identity },
         },
         {
           message: confirmedOn,

@@ -24,7 +24,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 const coordinate = new Intl.NumberFormat("en-US", { useGrouping: false, maximumFractionDigits: 7 });
 
 async function performAction(action: unknown, host: MacMapHost): Promise<MapResult> {
-  if (!isRecord(action)) return { status: "unavailable", message: "Invalid Mac action." };
+  if (!isRecord(action)) return { status: "unavailable", message: "Invalid desktop action." };
   if (action.kind === "location" || action.kind === "local_context")
     return host.getLocation(action.kind);
   if (action.kind === "open_link") {
@@ -96,7 +96,10 @@ export async function handleDesktopMapAction(
   try {
     result = await performAction(frame.action, host);
   } catch {
-    result = { status: "unavailable", message: "The Mac could not complete the requested action." };
+    result = {
+      status: "unavailable",
+      message: "The desktop could not complete the requested action.",
+    };
   }
   if (currentIdentity() === identity) {
     reply({

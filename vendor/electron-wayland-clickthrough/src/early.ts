@@ -11,7 +11,7 @@ const require = createRequire(
     "__electron_wayland_clickthrough_bootstrap.cjs",
   ),
 );
-const ELECTRON_VERSIONS = new Set(["42.3.0"]);
+const ELECTRON_VERSIONS = new Set(["45.4.1"]);
 const NATIVE_NAME = "electron-wayland-clickthrough.linux-x64-gnu.node";
 
 function unsupported(reason: string) {
@@ -23,6 +23,8 @@ function candidates(): string[] {
   if (process.env.EWC_NATIVE_PATH) paths.push(process.env.EWC_NATIVE_PATH);
   const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
   if (resourcesPath) paths.push(path.join(resourcesPath, NATIVE_NAME));
+  // In unpackaged dev/QA builds bundled to CJS, __dirname resolves at runtime to the bundle directory.
+  if (typeof __dirname === "string" && __dirname) paths.push(path.join(__dirname, NATIVE_NAME));
   return [...new Set(paths)];
 }
 

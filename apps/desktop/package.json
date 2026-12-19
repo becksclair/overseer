@@ -30,5 +30,6 @@
     "@types/qrcode": "1.5.6",
     "electron": "45.4.1",
     "vite": "8.3.8"
-  }
+  },
+  "desktopName": "com.heliasar.overseer"
 }

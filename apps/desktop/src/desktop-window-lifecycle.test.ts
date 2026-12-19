@@ -96,4 +96,29 @@ describe("desktop close-to-tray lifecycle", () => {
     showDesktopWindow(state.window);
     expect(state.calls).toEqual(["restore", "show", "focus"]);
   });
+
+  test("treats minimize and restore as blur and focus updates for the voice bubble", () => {
+    jest.useFakeTimers();
+    try {
+      let focused = true;
+      const desktop = Object.assign(new EventEmitter(), {
+        webContents: new EventEmitter(),
+        isFocused: () => focused,
+      });
+      const bubble = { webContents: new EventEmitter() };
+      const update = jest.fn();
+      installBubbleFocusSync(desktop, bubble, update);
+
+      focused = false;
+      desktop.emit("minimize");
+      jest.advanceTimersByTime(150);
+      expect(update).toHaveBeenLastCalledWith(false);
+
+      focused = true;
+      desktop.emit("restore");
+      expect(update).toHaveBeenLastCalledWith(true);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
 });

@@ -67,8 +67,10 @@ export async function proveAnalysisMode({ app, page, selectQaSession, useTheme }
   });
   assert.equal(await page.locator("#analysis-mode-banner").isVisible(), false);
 
-  // Enter Analysis Mode via keyboard shortcut (Cmd+Shift+A on macOS).
-  await page.keyboard.press("Meta+Shift+KeyA");
+  // Enter Analysis Mode via keyboard shortcut (Cmd+Shift+A on macOS, Ctrl+Shift+A on Linux).
+  await page.keyboard.press(
+    process.platform === "darwin" ? "Meta+Shift+KeyA" : "Control+Shift+KeyA",
+  );
   await page.locator("#analysis-mode-banner").waitFor({ state: "visible", timeout: 5_000 });
   assert.equal(await page.evaluate(() => document.documentElement.dataset.analysisMode), "true");
   assert.equal(await page.locator('.voice-orb[data-analysis-mode="true"]').count(), 1);

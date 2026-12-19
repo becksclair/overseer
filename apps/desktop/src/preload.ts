@@ -23,7 +23,8 @@ async function problemReportReply(
 }
 
 const localCommands = process.argv.includes("--overseer-local-commands");
-const localComputerUse = process.platform === "darwin" && localCommands;
+const localComputerUse =
+  (process.platform === "darwin" || process.platform === "linux") && localCommands;
 
 contextBridge.exposeInMainWorld("overseer", {
   updates: {

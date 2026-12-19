@@ -1,6 +1,6 @@
 import { lstat, stat, mkdir } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 
 const defaultProjectDirectory = (home: string) => join(home, "projects", "overseer");
 
@@ -44,18 +44,32 @@ export function macLedgerPaths(home: string) {
   };
 }
 
+export function linuxLedgerPaths(home: string, environment: NodeJS.ProcessEnv = process.env) {
+  const configured = environment.XDG_DATA_HOME;
+  const dataHome =
+    configured && isAbsolute(configured) ? configured : join(home, ".local", "share");
+  return {
+    installed: join(dataHome, "overseer", "overseer.sqlite"),
+    previous: cliLedgerPath({}, home),
+  };
+}
+
 export async function overseerLedgerPath(
   environment: NodeJS.ProcessEnv,
-  macAppOwned: boolean,
+  desktopOwned: boolean,
   homeDirectory = homedir(),
+  platform: NodeJS.Platform = process.platform,
 ): Promise<string> {
-  if (!macAppOwned || environment.OVERSEER_PROJECT_DIR) {
+  if (!desktopOwned || environment.OVERSEER_PROJECT_DIR) {
     await overseerProjectDirectory(environment, homeDirectory);
     return cliLedgerPath(environment, homeDirectory);
   }
   if (environment.OVERSEER_DATABASE !== undefined) return environment.OVERSEER_DATABASE;
 
-  const { installed, previous } = macLedgerPaths(homeDirectory);
+  const { installed, previous } =
+    platform === "linux"
+      ? linuxLedgerPaths(homeDirectory, environment)
+      : macLedgerPaths(homeDirectory);
   if (await pathExists(installed)) return installed;
   // An upgrade must keep serving the existing ledger until the operator migrates it.
   return (await pathExists(previous)) ? previous : installed;

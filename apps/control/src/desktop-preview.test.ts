@@ -2,7 +2,14 @@ import { afterEach, expect, jest, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createDesktopPreview } from "./desktop-preview.ts";
+import { stableDesktopWindowId } from "@overseer/protocol";
+import {
+  createDesktopPreview,
+  isOverseerApp,
+  isSecretApp,
+  isSystemChromeApp,
+  SECRET_APPS,
+} from "./desktop-preview.ts";
 
 const row = {
   backend: "macos-coregraphics",
@@ -199,4 +206,170 @@ test("rejects ambiguous focus, malformed identities and diagnostics without gues
     expect(preview.latest()).toBeUndefined();
   }
   expect(changed).not.toHaveBeenCalled();
+});
+
+const linuxRow = (overrides: Record<string, unknown> = {}) => ({
+  backend: "kwin",
+  pid: 70,
+  window_id: "kwin:123e4567-e89b-12d3-a456-426614174000",
+  focused: true,
+  hidden: false,
+  app_id: "org.kde.konsole.desktop",
+  wm_class: "Konsole",
+  title: "Terminal",
+  ...overrides,
+});
+
+test("maps Linux focused-window responses for each Wayland and X11 backend", async () => {
+  jest.useFakeTimers();
+  const cases = [
+    {
+      backend: "kwin",
+      windowId: "kwin:123e4567-e89b-12d3-a456-426614174000",
+      appId: "org.kde.konsole.desktop",
+      wmClass: "Konsole",
+      expectedAppId: "org.kde.konsole",
+      title: "Terminal",
+    },
+    {
+      backend: "gnome-shell",
+      windowId: "0x3a00007",
+      appId: "org.gnome.Terminal.desktop",
+      wmClass: "org.gnome.Terminal",
+      expectedAppId: "org.gnome.Terminal",
+      title: "Files",
+    },
+    {
+      backend: "hyprland",
+      windowId: "hyprland:window-7",
+      appId: undefined,
+      wmClass: "kitty",
+      expectedAppId: "kitty",
+      title: "Shell",
+    },
+    {
+      backend: "x11",
+      windowId: "0x2a00007",
+      appId: "brave-browser.desktop",
+      wmClass: "Brave-browser",
+      expectedAppId: "brave-browser",
+      title: "News",
+    },
+  ] as const;
+  for (const entry of cases) {
+    preview = createDesktopPreview({
+      query: async () =>
+        reply({
+          backend: entry.backend,
+          pid: 70,
+          window_id: entry.windowId,
+          focused: true,
+          hidden: false,
+          ...(entry.appId !== undefined && { app_id: entry.appId }),
+          wm_class: entry.wmClass,
+          title: entry.title,
+        }),
+    });
+    preview.start(current);
+    await advance(0);
+    expect(preview.latest()).toMatchObject({
+      pid: 70,
+      windowId: stableDesktopWindowId(entry.windowId)!,
+      appId: entry.expectedAppId,
+      ownerName: entry.wmClass,
+      title: entry.title,
+    });
+    preview.stop();
+  }
+});
+
+test("hashes an opaque kwin window id deterministically", async () => {
+  jest.useFakeTimers();
+  const nativeId = "kwin:123e4567-e89b-12d3-a456-426614174000";
+  preview = createDesktopPreview({ query: async () => reply(linuxRow({ window_id: nativeId })) });
+  preview.start(current);
+  await advance(0);
+  const first = preview.latest()!.windowId;
+  expect(first).toBe(stableDesktopWindowId(nativeId)!);
+  preview.stop();
+  preview.start(current);
+  await advance(0);
+  expect(preview.latest()!.windowId).toBe(first);
+});
+
+test("rejects unknown Linux backends and invalid window identities", async () => {
+  jest.useFakeTimers();
+  const changed = jest.fn();
+  let response: unknown;
+  preview = createDesktopPreview({ query: async () => response });
+  for (response of [
+    reply(linuxRow({ backend: "wayland" })),
+    reply(linuxRow({ window_id: "" })),
+    reply(linuxRow({ window_id: "   " })),
+    reply(linuxRow({ app_id: null, wm_class: null })),
+    reply(linuxRow({ app_id: "///", wm_class: null })),
+    reply(linuxRow({ pid: 0 })),
+  ]) {
+    preview.start(current, changed);
+    await advance(0);
+    expect(preview.latest()).toBeUndefined();
+  }
+  expect(changed).not.toHaveBeenCalled();
+});
+
+test("recognizes both Overseer app ids and Linux password managers", () => {
+  for (const app of ["com.heliasar.overseer", "overseer-desktop", "OVERSEER-DESKTOP", "overseer"]) {
+    expect(isOverseerApp(app)).toBe(true);
+  }
+  expect(isOverseerApp("org.kde.konsole")).toBe(false);
+  for (const app of [
+    "com.1password.1password",
+    "com.bitwarden",
+    "com.bitwarden.desktop",
+    "1password",
+    "bitwarden",
+    "org.keepassxc.keepassxc",
+    "keepassxc",
+    "org.kde.kwalletmanager",
+    "kwalletmanager",
+    "org.gnome.seahorse.application",
+    "seahorse",
+  ]) {
+    expect(SECRET_APPS.has(app)).toBe(true);
+  }
+});
+
+test("resolves Linux password manager wm_class even when app_id is generic electron or a wrapper", async () => {
+  jest.useFakeTimers();
+  for (const [appId, wmClass, expected] of [
+    ["electron", "Bitwarden", "Bitwarden"],
+    ["com.custom.wrapper", "1Password", "1Password"],
+    ["com.bitwarden.Bitwarden", "electron", "com.bitwarden.Bitwarden"],
+    ["com.onepassword.OnePassword", "com.onepassword.OnePassword", "com.onepassword.OnePassword"],
+    ["1password_1password", "1password_1password", "1password_1password"],
+    ["snap.1password.1password", "snap.1password.1password", "snap.1password.1password"],
+    ["snap.bitwarden.bitwarden", "snap.bitwarden.bitwarden", "snap.bitwarden.bitwarden"],
+    ["appimagekit_Bitwarden", "appimagekit_Bitwarden", "appimagekit_Bitwarden"],
+    ["org.kde.kwalletmanager5", "kwalletmanager5", "org.kde.kwalletmanager5"],
+    ["kwalletd5", "kwalletd5", "kwalletd5"],
+    [
+      "polkit-kde-authentication-agent-1",
+      "polkit-kde-authentication-agent-1",
+      "polkit-kde-authentication-agent-1",
+    ],
+    ["gcr-prompter", "gcr-prompter", "gcr-prompter"],
+    ["pinentry-qt5", "pinentry-qt5", "pinentry-qt5"],
+    ["org.gnupg.pinentry-qt", "org.gnupg.pinentry-qt", "org.gnupg.pinentry-qt"],
+    ["org.gnome.Shell", "org.gnome.Shell", "org.gnome.Shell"],
+  ] as const) {
+    preview = createDesktopPreview({
+      query: async () => reply(linuxRow({ app_id: appId, wm_class: wmClass, title: "Vault" })),
+    });
+    preview.start(current);
+    await advance(0);
+    expect(preview.latest()?.appId).toBe(expected);
+    expect(isSecretApp(preview.latest()!.appId)).toBe(true);
+    preview.stop();
+  }
+  expect(isSystemChromeApp("org.kde.plasmashell")).toBe(true);
 });

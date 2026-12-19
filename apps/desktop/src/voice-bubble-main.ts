@@ -64,8 +64,8 @@ export function installVoiceBubble(options: {
     focusable: false,
     // The panel can join other Spaces without turning Overseer into a Dock-less accessory app.
     type: process.platform === "darwin" ? "panel" : undefined,
-    // A transparent macOS window would otherwise draw a shadow around its invisible bounds.
-    hasShadow: process.platform !== "darwin",
+    // Transparent overlays should not draw compositor shadows around invisible bounds.
+    hasShadow: false,
     icon: path.join(bundleRoot, "app-icon.png"),
     webPreferences: {
       preload: path.join(bundleRoot, "bubble-preload.cjs"),
@@ -80,10 +80,13 @@ export function installVoiceBubble(options: {
       visibleOnFullScreen: true,
       skipTransformProcessType: true,
     });
+  } else if (process.platform === "linux") {
+    bubbleWindow.setVisibleOnAllWorkspaces(true);
   }
-  // On macOS the input-region controller owns mouse handling. Showing an already-visible window
-  // emits no "show" for it to re-apply on, so a show must not reset click-through behind its back.
-  const resetMouseOnShow = process.platform !== "darwin";
+  const isLinuxWayland = process.platform === "linux" && Boolean(process.env.WAYLAND_DISPLAY);
+  // On macOS the input-region controller owns mouse handling. On Linux Wayland, keep the window
+  // click-through on initial map until the Wayland proxy installs the exact multi-rect wl_region.
+  const resetMouseOnShow = process.platform !== "darwin" && !isLinuxWayland;
   const host = createVoiceBubbleHost(
     {
       hide: () => {
@@ -104,13 +107,21 @@ export function installVoiceBubble(options: {
       },
       setFocusable: (focusable) => bubbleWindow.setFocusable(focusable),
       show: () => {
-        if (resetMouseOnShow) bubbleWindow.setIgnoreMouseEvents(false);
+        if (isLinuxWayland) {
+          if (!bubbleWindow.isVisible()) bubbleWindow.setIgnoreMouseEvents(true);
+        } else if (resetMouseOnShow) {
+          bubbleWindow.setIgnoreMouseEvents(false);
+        }
         bubbleWindow.setOpacity(1);
         bubbleWindow.show();
         bubbleWindow.focus();
       },
       showInactive: () => {
-        if (resetMouseOnShow) bubbleWindow.setIgnoreMouseEvents(false);
+        if (isLinuxWayland) {
+          if (!bubbleWindow.isVisible()) bubbleWindow.setIgnoreMouseEvents(true);
+        } else if (resetMouseOnShow) {
+          bubbleWindow.setIgnoreMouseEvents(false);
+        }
         bubbleWindow.setOpacity(1);
         bubbleWindow.showInactive();
       },
@@ -121,6 +132,7 @@ export function installVoiceBubble(options: {
         })
       : createInputRegionController(bubbleWindow),
     (reason) => void options.onCameraStop?.(reason),
+    { requiresMappedSurface: isLinuxWayland },
   );
   let presentationEpoch = 0;
   let presentation: Omit<VoiceBubblePresentation, "epoch"> = {
@@ -261,12 +273,11 @@ export function installVoiceBubble(options: {
     if (!Array.isArray(rectangles))
       return { available: false, reason: "rectangles must be an array" };
     const submitted = await host.setRegions(rectangles);
+    const ok = submitted.status === "submitted" || submitted.status === "superseded";
     return {
-      available: submitted.status === "submitted",
+      available: ok,
       ...submitted,
-      reason:
-        submitted.reason ??
-        (submitted.status === "submitted" ? undefined : `input region ${submitted.status}`),
+      reason: submitted.reason ?? (ok ? undefined : `input region ${submitted.status}`),
     };
   });
   ipcMain.handle("voice-bubble-present", (event, input) => {
@@ -358,7 +369,7 @@ export function installVoiceBubble(options: {
     },
     canShowCamera: () => host.canShowCamera(),
     setCompact(compact: boolean) {
-      const next = process.platform === "darwin" && compact;
+      const next = (process.platform === "darwin" || process.platform === "linux") && compact;
       if (compactMode === next) return;
       compactMode = next;
       host.setLayout({ compact: compactMode }, currentWorkArea());

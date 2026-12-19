@@ -55,6 +55,30 @@ export function createVoiceBubbleClient(options: {
       active = true;
       await publish();
     },
+    async enterOrDegrade() {
+      try {
+        await this.enter();
+        return { entered: true as const };
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : "Voice bubble is unavailable";
+        let restoreError: Error | undefined;
+        if (active) {
+          try {
+            await this.exit();
+          } catch (cleanupError) {
+            restoreError =
+              cleanupError instanceof Error
+                ? cleanupError
+                : new Error("Voice bubble restore failed");
+          }
+        }
+        return {
+          entered: false as const,
+          reason,
+          ...(restoreError ? { restoreError } : {}),
+        };
+      }
+    },
     async exit() {
       if (!active) return;
       active = false;

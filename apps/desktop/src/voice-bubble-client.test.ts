@@ -33,4 +33,114 @@ describe("voice bubble renderer client", () => {
       ["present", { epoch: 3, text: "hidden" }],
     ]);
   });
+
+  test("enterOrDegrade returns entered true when enter and initial present succeed", async () => {
+    const calls: unknown[] = [];
+    const client = createVoiceBubbleClient({
+      api: {
+        enter: async (epoch) => (calls.push(["enter", epoch]), { available: true }),
+        exit: async () => (calls.push(["exit"]), { available: true }),
+        present: async (presentation) => (
+          calls.push(["present", presentation]),
+          { available: true }
+        ),
+      },
+      now: () => 100,
+      setTimer: () => 1,
+      clearTimer: () => undefined,
+      onError: (error) => {
+        throw error;
+      },
+    });
+
+    await expect(client.enterOrDegrade()).resolves.toEqual({ entered: true });
+    expect(client.active()).toBe(true);
+    expect(calls).toMatchObject([
+      ["enter", 1],
+      ["present", { epoch: 1, text: "Listening…" }],
+    ]);
+  });
+
+  test("enterOrDegrade degrades without throwing when enter is unavailable and suppresses present", async () => {
+    const presentCalls: unknown[] = [];
+    const exitCalls: unknown[] = [];
+    const client = createVoiceBubbleClient({
+      api: {
+        enter: async () => ({ available: false, reason: "no wayland surface" }),
+        exit: async () => (exitCalls.push("exit"), { available: true }),
+        present: async (presentation) => (presentCalls.push(presentation), { available: true }),
+      },
+      now: () => 100,
+      setTimer: () => 1,
+      clearTimer: () => undefined,
+      onError: (error) => {
+        throw error;
+      },
+    });
+
+    await expect(client.enterOrDegrade()).resolves.toEqual({
+      entered: false,
+      reason: "no wayland surface",
+    });
+    expect(client.active()).toBe(false);
+    await client.setText("should stay hidden");
+    expect(presentCalls).toEqual([]);
+    expect(exitCalls).toEqual([]);
+  });
+
+  test("enterOrDegrade exits when initial present fails", async () => {
+    const calls: unknown[] = [];
+    const client = createVoiceBubbleClient({
+      api: {
+        enter: async (epoch) => (calls.push(["enter", epoch]), { available: true }),
+        exit: async () => (calls.push(["exit"]), { available: true }),
+        present: async (presentation) => (
+          calls.push(["present", presentation]),
+          { available: false, reason: "present failed" }
+        ),
+      },
+      now: () => 100,
+      setTimer: () => 1,
+      clearTimer: () => undefined,
+      onError: (error) => {
+        throw error;
+      },
+    });
+
+    await expect(client.enterOrDegrade()).resolves.toEqual({
+      entered: false,
+      reason: "present failed",
+    });
+    expect(client.active()).toBe(false);
+    expect(calls).toMatchObject([["enter", 1], ["present", { epoch: 1 }], ["exit"]]);
+  });
+
+  test("enterOrDegrade captures restoreError when exit also fails", async () => {
+    const calls: unknown[] = [];
+    const client = createVoiceBubbleClient({
+      api: {
+        enter: async (epoch) => (calls.push(["enter", epoch]), { available: true }),
+        exit: async () => (calls.push(["exit"]), { available: false, reason: "restore failed" }),
+        present: async (presentation) => (
+          calls.push(["present", presentation]),
+          { available: false, reason: "present failed" }
+        ),
+      },
+      now: () => 100,
+      setTimer: () => 1,
+      clearTimer: () => undefined,
+      onError: (error) => {
+        throw error;
+      },
+    });
+
+    const result = await client.enterOrDegrade();
+    expect(result).toMatchObject({ entered: false, reason: "present failed" });
+    if (!result.entered) {
+      expect(result.restoreError).toBeInstanceOf(Error);
+      expect(result.restoreError?.message).toBe("restore failed");
+    }
+    expect(client.active()).toBe(false);
+    expect(calls).toMatchObject([["enter", 1], ["present", { epoch: 1 }], ["exit"]]);
+  });
 });

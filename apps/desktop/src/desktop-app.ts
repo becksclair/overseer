@@ -604,18 +604,14 @@ function reportBubblePresentationError(error: unknown) {
 }
 
 async function enterVoiceBubble(): Promise<void> {
-  try {
-    await bubbleClient.enter();
-    syncCamera();
-  } catch (error) {
-    try {
-      await exitVoiceBubble();
-    } catch (restoreError) {
-      bubbleRestoreFailure =
-        restoreError instanceof Error ? restoreError : new Error("Voice bubble restore failed");
-    }
-    throw error;
+  const outcome = await bubbleClient.enterOrDegrade();
+  if (!outcome.entered) {
+    if (outcome.restoreError) bubbleRestoreFailure = outcome.restoreError;
+    console.warn(
+      `Floating voice bubble unavailable; keeping call in main window: ${outcome.reason}`,
+    );
   }
+  syncCamera();
 }
 
 async function exitVoiceBubble(): Promise<void> {

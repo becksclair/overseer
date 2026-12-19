@@ -9,6 +9,7 @@ stage = [
   "scripts/desktop-qa/run.mjs",
   "scripts/desktop-qa/camera.mjs",
   "scripts/desktop-qa/analysis.mjs",
+  "scripts/desktop-qa/wayland-bubble.mjs",
 ]
 test = ["node", "scripts/desktop-qa/run.mjs"]
 launch = ["node", "scripts/desktop-qa/run.mjs", "--interactive"]

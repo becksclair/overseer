@@ -131,8 +131,16 @@ export async function portableMcpCommand(args: string[]) {
         console.error(
           `Open this URL to authorize "${plugin}/${server}":\n${session.authorizationUrl}`,
         );
-        if (!parsed.values["no-open"] && process.platform === "darwin") {
-          Bun.spawn(["open", session.authorizationUrl], { stdout: "ignore", stderr: "ignore" });
+        if (
+          !parsed.values["no-open"] &&
+          (process.platform === "darwin" || process.platform === "linux")
+        ) {
+          Bun.spawn(
+            process.platform === "darwin"
+              ? ["open", session.authorizationUrl]
+              : ["xdg-open", session.authorizationUrl],
+            { stdout: "ignore", stderr: "ignore" },
+          );
         }
         await session.waitForCompletion();
       }

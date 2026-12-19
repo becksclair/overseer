@@ -82,7 +82,8 @@ export function resolveBubbleCompactFromControlMessage(
     identity: MainControlIdentity | undefined;
   },
 ): boolean | undefined {
-  if (context.platform !== "darwin" || !context.ownedDesktop) return undefined;
+  if ((context.platform !== "darwin" && context.platform !== "linux") || !context.ownedDesktop)
+    return undefined;
   const parsed = computerUseStateSchema.safeParse(message);
   if (!parsed.success || !matchesIdentity(parsed.data, context.identity)) return undefined;
   return parsed.data.enabled && parsed.data.available;

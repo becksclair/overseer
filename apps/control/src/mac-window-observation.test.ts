@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { macWindowObservation } from "./mac-window-observation.ts";
+import { stableDesktopWindowId } from "@overseer/protocol";
+import { linuxWindowObservation, macWindowObservation } from "./mac-window-observation.ts";
 
 let home: string;
 let helper: string;
@@ -111,3 +112,278 @@ test.each([
   expect(calls).toBe(["changed", "closed", "cancelled"].includes(kind) ? 1 : 0);
   if (calls) expect([...png]).toEqual([0, 0, 0]);
 });
+
+const linuxNativeId = "kwin:6d4f0e1a-3b2c-4d5e-8f90-123456789abc";
+const linuxTarget = {
+  pid: 321,
+  windowId: stableDesktopWindowId(linuxNativeId)!,
+  bundleId: "org.example.Probe",
+};
+const baseLinuxRow = () => ({
+  window_id: linuxNativeId,
+  pid: linuxTarget.pid,
+  app_id: "org.example.Probe.desktop",
+  wm_class: "Probe",
+  title: "Private title",
+  hidden: false,
+});
+let linuxRuntime: string;
+let linuxSocket: string;
+let linuxRows: Record<string, unknown>[];
+
+function setupLinux(
+  options: {
+    env?: NodeJS.ProcessEnv;
+    rows?: Record<string, unknown>[];
+    health?: { ok: boolean; service_socket: string };
+  } = {},
+) {
+  linuxRuntime = join(home, "xdg-runtime");
+  mkdirSync(linuxRuntime, { mode: 0o700 });
+  chmodSync(linuxRuntime, 0o700);
+  linuxSocket = join(linuxRuntime, "sky-cua", "service.sock");
+  linuxRows = options.rows ?? [baseLinuxRow()];
+  const health = options.health ?? { ok: true, service_socket: linuxSocket };
+  writeFileSync(join(home, "health.json"), JSON.stringify(health));
+  const setDoctor = (canCapture: boolean) =>
+    writeFileSync(
+      join(home, "doctor.json"),
+      JSON.stringify({ readiness: { can_capture_screen: canCapture } }),
+    );
+  setDoctor(true);
+  executable(
+    client,
+    `[ "$#" = 1 ] || exit 1
+case "$1" in
+  health) cat "$HOME/health.json" ;;
+  doctor) cat "$HOME/doctor.json" ;;
+  *) exit 1 ;;
+esac`,
+  );
+  return {
+    env: { XDG_RUNTIME_DIR: linuxRuntime, ...options.env } as NodeJS.ProcessEnv,
+    socket: linuxSocket,
+    setDoctor,
+  };
+}
+
+test("linux observation passes the native window id to capture and rechecks title and grants", async () => {
+  const fixture = setupLinux();
+  let captureCalls = 0;
+  const png = new Uint8Array([4, 5, 6]);
+  const listWindows = async (socketPath: string, signal: AbortSignal, isCurrent: () => boolean) => {
+    expect(socketPath).toBe(fixture.socket);
+    expect(signal.aborted).toBe(false);
+    expect(isCurrent()).toBe(true);
+    return { type: "list_windows", windows: linuxRows };
+  };
+  const capture = linuxWindowObservation(
+    fixture.env,
+    home,
+    async (socketPath, selected, signal, isCurrent) => {
+      captureCalls++;
+      expect(socketPath).toBe(fixture.socket);
+      expect(selected).toEqual({ ...linuxTarget, nativeWindowId: linuxNativeId });
+      expect(signal.aborted).toBe(false);
+      expect(isCurrent?.()).toBe(true);
+      return png;
+    },
+    listWindows,
+  )!;
+  const result = await capture(linuxTarget, new AbortController().signal, () => true);
+  expect(result.png).toBe(png);
+  expect(captureCalls).toBe(1);
+  expect(await result.verify()).toBe(true);
+
+  linuxRows = [{ ...baseLinuxRow(), title: "Another title" }];
+  expect(await result.verify()).toBe(false);
+
+  linuxRows = [baseLinuxRow()];
+  fixture.setDoctor(false);
+  expect(await result.verify()).toBe(false);
+
+  fixture.setDoctor(true);
+  expect(await result.verify()).toBe(true);
+  expect(captureCalls).toBe(1);
+});
+
+test.each(["title", "permission"] as const)(
+  "linux observation zeroes the capture when post-capture verification fails (%s)",
+  async (kind) => {
+    const fixture = setupLinux();
+    const png = new Uint8Array([1, 2, 3]);
+    let calls = 0;
+    const capture = linuxWindowObservation(
+      fixture.env,
+      home,
+      async () => {
+        calls++;
+        if (kind === "title") linuxRows = [{ ...baseLinuxRow(), title: "Changed" }];
+        if (kind === "permission") fixture.setDoctor(false);
+        return png;
+      },
+      async () => ({ type: "list_windows", windows: linuxRows }),
+    )!;
+    const error = await capture(linuxTarget, new AbortController().signal, () => true).catch(
+      (reason: unknown) => reason,
+    );
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toBe("Window observation unavailable");
+    expect(calls).toBe(1);
+    expect([...png]).toEqual([0, 0, 0]);
+  },
+);
+
+const refusalCases: [string, { bundleId?: string; env?: NodeJS.ProcessEnv }][] = [
+  ["1Password", { bundleId: "com.1password.1password" }],
+  ["1Password Wayland", { bundleId: "com.onepassword.OnePassword" }],
+  ["1Password Snap", { bundleId: "1password_1password" }],
+  ["1Password GNOME Snap", { bundleId: "snap.1password.1password" }],
+  ["Bitwarden GNOME Snap", { bundleId: "snap.bitwarden.bitwarden" }],
+  ["Bitwarden AppImageLauncher", { bundleId: "appimagekit_Bitwarden" }],
+  ["Bitwarden (normalized)", { bundleId: "com.bitwarden" }],
+  ["Bitwarden", { bundleId: "com.bitwarden.desktop" }],
+  ["KeePassXC", { bundleId: "org.keepassxc.keepassxc" }],
+  ["KWallet", { bundleId: "org.kde.kwalletmanager" }],
+  ["KWallet 5", { bundleId: "org.kde.kwalletmanager5" }],
+  ["KWallet daemon", { bundleId: "kwalletd5" }],
+  ["Polkit KDE agent", { bundleId: "polkit-kde-authentication-agent-1" }],
+  ["GCR prompter", { bundleId: "gcr-prompter" }],
+  ["Pinentry", { bundleId: "pinentry-gnome3" }],
+  ["Pinentry Wayland Qt", { bundleId: "org.gnupg.pinentry-qt" }],
+  ["GNOME Shell", { bundleId: "org.gnome.Shell" }],
+  ["Seahorse", { bundleId: "org.gnome.seahorse.application" }],
+  ["Signal", { bundleId: "org.whispersystems.signal-desktop" }],
+  ["a denied title", { env: { OVERSEER_SNAPSHOT_DENIED_TITLES: "private" } }],
+  [
+    "a browser when domains are denied",
+    { bundleId: "brave-browser", env: { OVERSEER_SNAPSHOT_DENIED_DOMAINS: "example.test" } },
+  ],
+  [
+    "Ubuntu Snap Firefox when domains are denied",
+    { bundleId: "firefox_firefox", env: { OVERSEER_SNAPSHOT_DENIED_DOMAINS: "example.test" } },
+  ],
+  [
+    "Google Chrome Stable when domains are denied",
+    { bundleId: "google-chrome-stable", env: { OVERSEER_SNAPSHOT_DENIED_DOMAINS: "example.test" } },
+  ],
+  [
+    "Microsoft Edge Stable when domains are denied",
+    {
+      bundleId: "microsoft-edge-stable",
+      env: { OVERSEER_SNAPSHOT_DENIED_DOMAINS: "example.test" },
+    },
+  ],
+  [
+    "Chromium Flatpak when domains are denied",
+    {
+      bundleId: "org.chromium.chromium",
+      env: { OVERSEER_SNAPSHOT_DENIED_DOMAINS: "example.test" },
+    },
+  ],
+  [
+    "Firefox Developer Edition when domains are denied",
+    {
+      bundleId: "firefox-developer-edition",
+      env: { OVERSEER_SNAPSHOT_DENIED_DOMAINS: "example.test" },
+    },
+  ],
+  [
+    "Zen Browser when domains are denied",
+    { bundleId: "zen-browser", env: { OVERSEER_SNAPSHOT_DENIED_DOMAINS: "example.test" } },
+  ],
+];
+
+test.each(refusalCases)("linux observation refuses %s", async (_name, options) => {
+  const bundleId = options.bundleId ?? linuxTarget.bundleId;
+  const selected = { ...linuxTarget, bundleId };
+  const fixture = setupLinux({
+    env: options.env,
+    rows: [
+      {
+        ...baseLinuxRow(),
+        ...(options.bundleId && { app_id: `${options.bundleId}.desktop` }),
+      },
+    ],
+  });
+  let captures = 0;
+  let listings = 0;
+  const capture = linuxWindowObservation(
+    fixture.env,
+    home,
+    async () => {
+      captures++;
+      return new Uint8Array([9]);
+    },
+    async () => {
+      listings++;
+      return { type: "list_windows", windows: linuxRows };
+    },
+  )!;
+  const error = await capture(selected, new AbortController().signal, () => true).catch(
+    (reason: unknown) => reason,
+  );
+  expect(error).toBeInstanceOf(Error);
+  expect((error as Error).message).toBe("Window observation unavailable");
+  expect(captures).toBe(0);
+  expect(listings).toBe(1);
+});
+
+test("linux observation refuses a health answer for another socket", async () => {
+  const fixture = setupLinux();
+  executable(client, `echo '{"ok":true,"service_socket":"/elsewhere/sky-cua/service.sock"}'`);
+  let calls = 0;
+  const capture = linuxWindowObservation(
+    fixture.env,
+    home,
+    async () => {
+      calls++;
+      return new Uint8Array([1]);
+    },
+    async () => {
+      calls++;
+      return { type: "list_windows", windows: linuxRows };
+    },
+  )!;
+  const error = await capture(linuxTarget, new AbortController().signal, () => true).catch(
+    (reason: unknown) => reason,
+  );
+  expect(error).toBeInstanceOf(Error);
+  expect((error as Error).message).toBe("Window observation unavailable");
+  expect(calls).toBe(0);
+});
+
+test.each([
+  ["generic electron app_id with Bitwarden wm_class", "electron", "Bitwarden", "Bitwarden"],
+  [
+    "wrapper app_id with 1Password wm_class",
+    "com.custom.wrapper",
+    "1Password",
+    "com.custom.wrapper",
+  ],
+] as const)(
+  "linux observation refuses password manager disguised behind %s",
+  async (_label, appId, wmClass, targetBundleId) => {
+    const fixture = setupLinux({
+      rows: [{ ...baseLinuxRow(), app_id: appId, wm_class: wmClass }],
+    });
+    let captures = 0;
+    const capture = linuxWindowObservation(
+      fixture.env,
+      home,
+      async () => {
+        captures++;
+        return new Uint8Array([9]);
+      },
+      async () => ({ type: "list_windows", windows: linuxRows }),
+    )!;
+    const error = await capture(
+      { ...linuxTarget, bundleId: targetBundleId },
+      new AbortController().signal,
+      () => true,
+    ).catch((reason: unknown) => reason);
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toBe("Window observation unavailable");
+    expect(captures).toBe(0);
+  },
+);

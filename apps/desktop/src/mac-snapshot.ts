@@ -1,7 +1,15 @@
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import path from "node:path";
-import { windowLookupSchema } from "@overseer/protocol";
+import {
+  DEFAULT_BROWSER_DESKTOP_BUNDLES,
+  DEFAULT_DENIED_DESKTOP_BUNDLES,
+  DEFAULT_MESSAGING_DESKTOP_BUNDLES,
+  DEFAULT_SYSTEM_CHROME_DESKTOP_BUNDLES,
+  matchesDesktopBundle,
+  OVERSEER_DESKTOP_BUNDLES,
+  windowLookupSchema,
+} from "@overseer/protocol";
 
 export interface MacSnapshotWindow {
   id: number;
@@ -52,47 +60,15 @@ export interface MacSnapshotEligibilityInput {
   policy?: MacSnapshotPolicy;
 }
 
-export const DEFAULT_DENIED_BUNDLES = new Set([
-  "com.1password.1password",
-  "com.agilebits.onepassword7",
-  "com.agilebits.onepassword-osx",
-  "com.apple.keychainaccess",
-  "com.bitwarden.desktop",
-  "com.apple.securityagent",
-  "com.apple.usernotificationcenter",
-]);
+export const DEFAULT_DENIED_BUNDLES = DEFAULT_DENIED_DESKTOP_BUNDLES;
 
-export const MESSAGING_BUNDLES = new Set([
-  "com.apple.mobilesms",
-  "org.whispersystems.signal-desktop",
-]);
+export const MESSAGING_BUNDLES = DEFAULT_MESSAGING_DESKTOP_BUNDLES;
 
-export const BROWSER_BUNDLES = new Set([
-  "com.brave.browser",
-  "com.brave.browser.beta",
-  "com.brave.browser.nightly",
-  "com.google.chrome",
-  "com.google.chrome.canary",
-  "com.apple.safari",
-  "com.apple.safaritechnologypreview",
-  "company.thebrowser.browser",
-  "org.mozilla.firefox",
-  "com.microsoft.edgemac",
-  "com.vivaldi.vivaldi",
-]);
+export const BROWSER_BUNDLES = DEFAULT_BROWSER_DESKTOP_BUNDLES;
 
-export const OWN_APP_BUNDLES = new Set(["com.heliasar.overseer"]);
+export const OWN_APP_BUNDLES = OVERSEER_DESKTOP_BUNDLES;
 
-export const SYSTEM_CHROME_BUNDLES = new Set([
-  "com.apple.dock",
-  "com.apple.windowmanager",
-  "com.apple.systemuiserver",
-  "com.apple.controlcenter",
-  "com.apple.notificationcenterui",
-  "com.apple.loginwindow",
-  "com.apple.spotlight",
-  "com.apple.screencaptureui",
-]);
+export const SYSTEM_CHROME_BUNDLES = DEFAULT_SYSTEM_CHROME_DESKTOP_BUNDLES;
 
 export const SYSTEM_CHROME_OWNERS = new Set([
   "Dock",
@@ -100,6 +76,13 @@ export const SYSTEM_CHROME_OWNERS = new Set([
   "SystemUIServer",
   "Control Center",
   "Wallpaper",
+  "plasmashell",
+  "kwin_wayland",
+  "krunner",
+  "waybar",
+  "mako",
+  "xembedsniproxy",
+  "kaccess",
 ]);
 
 export const MAX_LISTED_WINDOWS = 64;
@@ -129,11 +112,11 @@ export interface MacWindowListEligibilityOptions {
   policy?: MacSnapshotPolicy;
 }
 
-function matchesBundleOrSubBundle(bundleLower: string, excluded: ReadonlySet<string>): boolean {
-  for (const prefix of excluded) {
-    if (bundleLower === prefix || bundleLower.startsWith(`${prefix}.`)) return true;
-  }
-  return false;
+export function matchesBundleOrSubBundle(
+  bundleLower: string,
+  excluded: ReadonlySet<string>,
+): boolean {
+  return matchesDesktopBundle(bundleLower, excluded);
 }
 
 function cleanMetadataText(raw: string, maxLength: number): string {
@@ -176,7 +159,10 @@ export function evaluateWindowListEligibility(
   if (matchesBundleOrSubBundle(bundleLower, OWN_APP_BUNDLES)) {
     return { allowed: false, reason: "own_app", message: "Overseer windows cannot be observed." };
   }
-  if (SYSTEM_CHROME_OWNERS.has(ownerName) || SYSTEM_CHROME_BUNDLES.has(bundleLower)) {
+  if (
+    SYSTEM_CHROME_OWNERS.has(ownerName) ||
+    matchesBundleOrSubBundle(bundleLower, SYSTEM_CHROME_BUNDLES)
+  ) {
     return {
       allowed: false,
       reason: "system_chrome",
@@ -320,14 +306,22 @@ export function evaluateSnapshotEligibility(
   const extraDenied = new Set(
     (input.policy?.deniedBundles ?? []).map((b) => b.trim().toLowerCase()).filter(Boolean),
   );
-  if (bundleLower && (DEFAULT_DENIED_BUNDLES.has(bundleLower) || extraDenied.has(bundleLower))) {
+  if (
+    bundleLower &&
+    (matchesBundleOrSubBundle(bundleLower, DEFAULT_DENIED_BUNDLES) ||
+      matchesBundleOrSubBundle(bundleLower, extraDenied))
+  ) {
     return {
       allowed: false,
       reason: "denied_app",
       message: `Capture is blocked for ${input.ownerName}.`,
     };
   }
-  if (!input.allowMessaging && bundleLower && MESSAGING_BUNDLES.has(bundleLower)) {
+  if (
+    !input.allowMessaging &&
+    bundleLower &&
+    matchesBundleOrSubBundle(bundleLower, MESSAGING_BUNDLES)
+  ) {
     return {
       allowed: false,
       reason: "denied_messaging",
@@ -348,7 +342,11 @@ export function evaluateSnapshotEligibility(
   const deniedDomains = (input.policy?.deniedDomains ?? [])
     .map((d) => d.trim().toLowerCase())
     .filter(Boolean);
-  if (bundleLower && BROWSER_BUNDLES.has(bundleLower) && deniedDomains.length > 0) {
+  if (
+    bundleLower &&
+    matchesBundleOrSubBundle(bundleLower, BROWSER_BUNDLES) &&
+    deniedDomains.length > 0
+  ) {
     const pre = input.preCaptureOriginHost?.trim().toLowerCase();
     if (!pre) {
       return {
