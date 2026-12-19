@@ -253,6 +253,11 @@ import {
   loadSkyphoneSkills,
   type LoadedSkyphoneSkill,
 } from "./phone-call-prompt.ts";
+import {
+  buildValidatedPhoneCallLessonsSection,
+  type PhoneCallLearningStore,
+} from "./phone-call-learning.ts";
+import { keypadDocRef, PhoneCallObservation } from "./phone-call-observation.ts";
 import { fitImage } from "./image-fit.ts";
 import type { WorkGraphForegroundTaskInput } from "./work-graph.ts";
 
@@ -526,6 +531,8 @@ export type OperatorRuntimeOptions = Omit<
   };
   ledger?: Ledger;
   nativeLearning?: { paths: NativeReviewPaths; signal: AbortSignal };
+  /** Borrowed, profile-local store. No approval authority is exposed to phone sessions. */
+  phoneCallLearning?: PhoneCallLearningStore;
   operators: OperatorManagerContract & {
     /** Multi-driver managers can check the generation's own backend before a queue claim. */
     probeGeneration?(voiceSessionId: string, threadGeneration: number): Promise<void>;
@@ -1557,6 +1564,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     sessionChannel?: SessionChannel;
     /** Direct live/bridge phone-call tool binding, shared with runtime.invokePhoneCallTool. */
     phoneCallTools?: OperatorToolBinding;
+    phoneObservation?: PhoneCallObservation;
     pendingMediaReplacement?: boolean;
     capture?: (eventIds: readonly string[]) => void;
     standby?: boolean;
@@ -1908,6 +1916,27 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       options.isPhoneCallSession?.(sessionId) === true
     );
   };
+  const phoneLessons = (direction: PhoneCallDirection) => {
+    try {
+      return options.phoneCallLearning?.listValidatedLessons({ direction }) ?? [];
+    } catch (error) {
+      options.onError?.(error);
+      return [];
+    }
+  };
+  const phoneOperatorLessons = (direction: PhoneCallDirection, locale: VoiceLocale) =>
+    buildValidatedPhoneCallLessonsSection(phoneLessons(direction), { direction, locale });
+  const finishPhoneObservation = (
+    connection: OpenAiConnection,
+    ending: "completed" | "transferred" | "disconnected",
+  ) => {
+    if (!connection.phoneObservation || !options.phoneCallLearning) return;
+    try {
+      connection.phoneObservation.finish(options.phoneCallLearning, ending);
+    } catch (error) {
+      options.onError?.(error);
+    }
+  };
   const emitPhoneCallToolEvent = (event: PhoneCallToolEvent) => {
     if (event.name === endPhoneCallToolName && event.outcome === "completed") {
       // Ending the phone call immediately retires phone-call mode for this session. The existing
@@ -1963,7 +1992,38 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           }) ??
             true),
         adapter: options.phoneCallControl,
-        onEvent: emitPhoneCallToolEvent,
+        onKeypadFailure() {
+          const observation = connection.phoneObservation;
+          if (
+            !observation ||
+            openAiConnections.get(sessionId) !== connection ||
+            connection.state !== "ready" ||
+            connection.sessionChannel !== "phone_call" ||
+            sessionAuthState(sessionId) !== "external_public"
+          )
+            return;
+          observation.keypadFailed = true;
+          try {
+            return options.phoneCallLearning?.approvedPlaybookStep(
+              keypadDocRef,
+              observation.direction,
+            );
+          } catch (error) {
+            options.onError?.(error);
+            return undefined;
+          }
+        },
+        onEvent(event) {
+          if (openAiConnections.get(sessionId) !== connection) return;
+          if (
+            event.name === endPhoneCallToolName &&
+            event.outcome === "completed" &&
+            connection.state === "ready" &&
+            sessionAuthState(sessionId) === "external_public"
+          )
+            finishPhoneObservation(connection, "completed");
+          emitPhoneCallToolEvent(event);
+        },
       });
     }
     return connection.phoneCallTools;
@@ -3188,6 +3248,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     // A call that is only replacing its media keeps its camera, but pauses video metering until
     // the replacement provider leg is ready so disconnected seconds are never billed to the old leg.
     if (!recovering) {
+      finishPhoneObservation(connection, "disconnected");
       activePhoneCalls.delete(sessionId);
       options.camera?.closeSession(sessionId);
       options.analysisMode?.spatialTrace?.clearSession(sessionId);
@@ -5570,7 +5631,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             return { ok: false, takenOver: false, reason: "No active phone call to take over." };
           }
           const bridge = options.phoneLineControl ?? service?.phoneLineControl;
+          const observation =
+            sessionAuthState(sessionId) === "external_public" ? conn.phoneObservation : undefined;
           if (!bridge) {
+            if (observation) observation.transferFailed = true;
             return {
               ok: false,
               takenOver: false,
@@ -5592,6 +5656,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               reason,
             });
           } catch (error) {
+            if (observation) observation.transferFailed = true;
             return {
               ok: false,
               takenOver: false,
@@ -5601,13 +5666,17 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   : "Could not send take over command to phone-line device.",
             };
           }
+          if (openAiConnections.get(sessionId) !== conn || conn.state !== "ready")
+            return { ok: false, takenOver: false, reason: "Phone call changed during takeover." };
           if (!ack.ok) {
+            if (observation) observation.transferFailed = true;
             return {
               ok: false,
               takenOver: false,
               reason: ack.error ?? "Phone-line take over command was rejected.",
             };
           }
+          finishPhoneObservation(conn, "transferred");
           // Drop Marta's Realtime session while keeping the cellular call alive on the phone.
           closeOpenAiConnection(sessionId, conn, false);
           activePhoneCalls.delete(sessionId);
@@ -6823,6 +6892,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                       persona: effectivePersona,
                       phoneLine: ledger.phoneLineSettings(),
                       callDirection: effectiveCallDirection,
+                      validatedLessons: phoneLessons(effectiveCallDirection),
                       outboundBrief: effectiveOutboundBrief,
                       skyphoneSkills,
                       allowOwnerEscalation: Boolean(
@@ -6989,11 +7059,24 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 if (resolvedSessionChannel === "phone_call") {
                   phoneCallSessions.add(sessionId);
                   const existingRecord = activePhoneCalls.get(sessionId);
+                  if (options.phoneCallLearning && currentAuthState === "external_public") {
+                    const priorObservation = recoveringMediaConnection?.phoneObservation;
+                    if (
+                      priorObservation &&
+                      priorObservation.direction !== effectiveCallDirection &&
+                      recoveringMediaConnection
+                    )
+                      finishPhoneObservation(recoveringMediaConnection, "disconnected");
+                    connection.phoneObservation =
+                      priorObservation?.direction === effectiveCallDirection
+                        ? priorObservation
+                        : new PhoneCallObservation(effectiveCallDirection);
+                  }
                   activePhoneCalls.set(sessionId, {
                     sessionId,
                     phase: "active",
                     callerNumber: callerNumber ?? existingRecord?.callerNumber ?? null,
-                    callDirection: callDirection ?? existingRecord?.callDirection ?? "inbound",
+                    callDirection: effectiveCallDirection,
                     startedAt: existingRecord?.startedAt ?? new Date().toISOString(),
                     whispers: existingRecord?.whispers ?? [],
                   });
@@ -9058,6 +9141,24 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           "reason" in result && typeof result.reason === "string"
             ? result.reason
             : "Phone-call control was denied.";
+        // Direct voice controls report only an error, unlike the operator tool result.
+        // Do not put the lesson in the exception or diagnostic logs.
+        if (
+          "recoveryProcedure" in result &&
+          typeof result.recoveryProcedure === "string" &&
+          openAiConnections.get(call.voiceSessionId) === connection &&
+          sessionAuthState(call.voiceSessionId) === "external_public"
+        ) {
+          const failure =
+            sessionLocale(call.voiceSessionId) === "es-ES"
+              ? "Ha fallado send_dtmf. Procedimiento aprobado:"
+              : "send_dtmf failed. Approved recovery procedure:";
+          options.openAiRealtime?.deliverPhoneWhisper?.({
+            voiceSessionId: call.voiceSessionId,
+            providerSessionId: call.providerSessionId,
+            instruction: `${failure} ${result.recoveryProcedure}`,
+          });
+        }
         throw new Error(deniedReason);
       }
       return;
@@ -9986,8 +10087,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       const effectiveOperator = [
         snapshot.effective.operator.replace(snapshot.raw.operator, resolved.operatorPrompt),
         contextBlock,
-        ...(skillsBlock ? [skillsBlock] : []),
-      ].join("\n\n");
+        skillsBlock,
+        phoneOperatorLessons(callDirection, locale),
+      ]
+        .filter(Boolean)
+        .join("\n\n");
       return {
         ...snapshot,
         displayName: resolved.displayName,
@@ -10037,7 +10141,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       const skillsBlock = formatSkyphoneSkillsPrompt(meta?.skyphoneSkills ?? []);
       return {
         operatorPromptOverride: resolved.operatorPrompt,
-        extraGuidance: [contextBlock, ...(skillsBlock ? [skillsBlock] : [])].join("\n\n"),
+        extraGuidance: [contextBlock, skillsBlock, phoneOperatorLessons(callDirection, locale)]
+          .filter(Boolean)
+          .join("\n\n"),
       };
     },
     /** Async phone-turn transcript recording that scrubs any passphrase material before persistence/publish. */

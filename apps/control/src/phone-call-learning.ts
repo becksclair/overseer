@@ -32,6 +32,7 @@ export const PHONE_CALL_EPISODE_OUTCOMES = [
   "transfer_failed",
   "tool_timeout",
   "abandoned",
+  "disconnected",
 ] as const;
 
 export const phoneCallEpisodeOutcomeKindSchema = z.enum(PHONE_CALL_EPISODE_OUTCOMES);
@@ -1784,6 +1785,7 @@ export class PhoneCallLearningStore {
     status?: PhoneCallImprovementStatus | readonly PhoneCallImprovementStatus[];
     category?: PhoneCallImprovementCategory;
     limit?: number;
+    offset?: number;
   }): PhoneCallImprovementCandidate[] {
     const clauses: string[] = [];
     const params: (string | number)[] = [];
@@ -1801,13 +1803,13 @@ export class PhoneCallLearningStore {
 
     const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
     const limit = Math.max(1, Math.min(options?.limit ?? 100, 500));
-    params.push(limit);
+    params.push(limit, Math.max(0, options?.offset ?? 0));
 
     const rows = this.db
       .query<CandidateRow, (string | number)[]>(
         `SELECT * FROM phone_call_improvement_candidates ${where}
          ORDER BY occurrence_count DESC, last_seen_at DESC, candidate_id ASC
-         LIMIT ?`,
+         LIMIT ? OFFSET ?`,
       )
       .all(...params);
     return rows.map(parseCandidateRow);
@@ -1995,6 +1997,21 @@ export class PhoneCallLearningStore {
 
       return this.getCandidate(existing.candidateId)!;
     })();
+  }
+
+  /** Re-read on failure so revocation applies even in a running call. Only the exact
+   * playbook entry may guide recovery, never another lesson or its supporting evidence. */
+  approvedPlaybookStep(docRef: string, direction: PhoneCallDirection): string | undefined {
+    const key = `doc_clarification::${normalizeKeySegment(docRef)}`;
+    const row = this.db
+      .query<ValidatedLessonRow, [string]>(
+        "SELECT * FROM phone_call_validated_lessons WHERE candidate_id = ? AND status = 'approved'",
+      )
+      .get(deterministicId("pcc", key));
+    if (!row) return undefined;
+    const lesson = parseValidatedLessonRow(row);
+    if (!buildValidatedPhoneCallLessonsSection([lesson], { direction })) return undefined;
+    return truncateText(normalizeWhitespace(lesson.lessonText), MAX_VALIDATED_LESSON_CHARS);
   }
 
   /** Lists ONLY `status === "approved"` owner-validated lessons, ranked by occurrence and recency. */
