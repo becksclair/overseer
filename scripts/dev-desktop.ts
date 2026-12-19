@@ -76,6 +76,7 @@ function startMainWatch(entry: string, output: string) {
     "--external=electron",
     // Dev builds never check for updates; see scripts/build-desktop.ts.
     '--define=OVERSEER_UPDATES_ORIGIN=""',
+    '--define=OVERSEER_LINUX_SIGNING_PUBLIC_KEY=""',
     `--outfile=${output}`,
   ]);
   void watcher.exited.then((exitCode) => {

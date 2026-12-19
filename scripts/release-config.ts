@@ -24,6 +24,10 @@ const OPTIONAL_RULES = {
   OVERSEER_LINUX_BUILD_REPO:
     /^(?:~\/[A-Za-z0-9_][A-Za-z0-9._-]*|\/[A-Za-z0-9_][A-Za-z0-9._-]*)(?:\/[A-Za-z0-9_][A-Za-z0-9._-]*)*$/,
   OVERSEER_LINUX_ARCH: /^(?:x64|arm64)$/,
+  OVERSEER_LINUX_SIGNING_KEY:
+    /^(?:~\/|\/)(?:\.(?!\.?(?:\/|$))[A-Za-z0-9._-]+|[A-Za-z0-9_][A-Za-z0-9._-]*)(?:\/(?:\.(?!\.?(?:\/|$))[A-Za-z0-9._-]+|[A-Za-z0-9_][A-Za-z0-9._-]*))*$/,
+  OVERSEER_LINUX_SIGNING_PUBLIC_KEY:
+    /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=|[A-Za-z0-9+/]{4})$/,
 } as const;
 
 export type ReleaseKey = keyof typeof RULES;

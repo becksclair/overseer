@@ -7,10 +7,16 @@ import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
 import type { App, BrowserWindow, IpcMain } from "electron";
+import {
+  fingerprintEd25519SpkiBase64,
+  formatLinuxReleaseSigningPayload,
+  verifyLinuxReleaseSignature,
+} from "./linux-release-signature.ts";
 import type { MacUpdateState } from "./mac-release-updater.ts";
 
-/** Set by scripts/build-desktop.ts. Only publishable builds carry an origin. */
+/** Set by scripts/build-desktop.ts. Only publishable builds carry an origin and pinned key. */
 declare const OVERSEER_UPDATES_ORIGIN: string;
+declare const OVERSEER_LINUX_SIGNING_PUBLIC_KEY: string;
 
 const execFileAsync = promisify(execFile);
 const SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
@@ -28,6 +34,8 @@ export type LinuxUpdateFeed = {
   url: string;
   sha256: string;
   size: number;
+  signature?: string;
+  signer?: string;
 };
 
 export function parseSemverTuple(raw: string): [number, number, number] | undefined {
@@ -51,6 +59,7 @@ export function parseLinuxUpdateFeed(
   raw: unknown,
   updatesOrigin: string,
   arch: string = process.arch,
+  pinnedPublicKey?: string,
 ): LinuxUpdateFeed {
   if (!raw || typeof raw !== "object") throw new Error("Invalid Linux update feed payload");
   const record = raw as Record<string, unknown>;
@@ -59,6 +68,34 @@ export function parseLinuxUpdateFeed(
   const url = typeof record.url === "string" ? record.url.trim() : "";
   const sha256 = typeof record.sha256 === "string" ? record.sha256.trim().toLowerCase() : "";
   const size = typeof record.size === "number" ? record.size : NaN;
+
+  let signature: string | undefined;
+  if (record.signature !== undefined) {
+    if (
+      typeof record.signature !== "string" ||
+      !record.signature ||
+      record.signature !== record.signature.trim()
+    ) {
+      throw new Error("Invalid Linux update signature");
+    }
+    signature = record.signature;
+  }
+
+  let signer: string | undefined;
+  if (record.signer !== undefined) {
+    if (typeof record.signer !== "string") {
+      throw new Error("Invalid Linux update signer");
+    }
+    const normalizedSigner = record.signer.trim().toLowerCase();
+    if (!SHA256_RE.test(normalizedSigner)) {
+      throw new Error("Invalid Linux update signer");
+    }
+    signer = normalizedSigner;
+  }
+
+  if ((signature !== undefined) !== (signer !== undefined)) {
+    throw new Error("Linux update feed must include both signature and signer");
+  }
 
   if (!parseSemverTuple(version)) throw new Error("Invalid Linux update version");
   if (!SHA256_RE.test(sha256)) throw new Error("Invalid Linux update sha256");
@@ -70,8 +107,9 @@ export function parseLinuxUpdateFeed(
   if (originUrl.protocol !== "https:" || originUrl.username || originUrl.password) {
     throw new Error("Updates origin must use HTTPS without credentials");
   }
+  const filename = `Overseer-${version}-linux-${arch}.tar.gz`;
   const artifactUrl = new URL(url);
-  const expectedPath = `${originUrl.pathname.replace(/\/+$/, "")}/releases/v${version}/Overseer-${version}-linux-${arch}.tar.gz`;
+  const expectedPath = `${originUrl.pathname.replace(/\/+$/, "")}/releases/v${version}/${filename}`;
   if (
     artifactUrl.protocol !== "https:" ||
     artifactUrl.origin !== originUrl.origin ||
@@ -83,7 +121,38 @@ export function parseLinuxUpdateFeed(
   ) {
     throw new Error("Linux update artifact URL is outside the configured release origin");
   }
-  return { version, name, url: artifactUrl.toString(), sha256, size };
+
+  if (pinnedPublicKey !== undefined && pinnedPublicKey.length > 0) {
+    fingerprintEd25519SpkiBase64(pinnedPublicKey);
+    if (!signature || !signer) {
+      throw new Error("Linux update feed is missing required signature or signer");
+    }
+    const payload = formatLinuxReleaseSigningPayload({
+      version,
+      arch,
+      filename,
+      size,
+      sha256,
+    });
+    const verified = verifyLinuxReleaseSignature({
+      payload,
+      signatureBase64: signature,
+      expectedPublicKeyBase64: pinnedPublicKey,
+      expectedSigner: signer,
+    });
+    if (!verified) {
+      throw new Error("Linux update feed signature verification failed");
+    }
+  }
+
+  return {
+    version,
+    name,
+    url: artifactUrl.toString(),
+    sha256,
+    size,
+    ...(signature && signer ? { signature, signer } : {}),
+  };
 }
 
 export async function resolveWritableLinuxInstallRoot(
@@ -229,7 +298,7 @@ async function downloadAndVerifyTarball(
   archivePath: string,
   fetchImpl: typeof fetch,
   timeouts: { stallMs?: number; maxDurationMs?: number } = {},
-): Promise<void> {
+): Promise<{ size: number; sha256: string }> {
   const stallMs = timeouts.stallMs ?? DOWNLOAD_STALL_TIMEOUT_MS;
   const maxDurationMs = timeouts.maxDurationMs ?? DOWNLOAD_MAX_DURATION_MS;
   const controller = new AbortController();
@@ -285,11 +354,14 @@ async function downloadAndVerifyTarball(
     await rm(archivePath, { force: true }).catch(() => undefined);
     throw new Error("Update archive failed size or SHA-256 verification");
   }
+  return { size: totalBytes, sha256: digest };
 }
 
 export async function stageLinuxUpdate(options: {
   feed: LinuxUpdateFeed;
   installRoot: string;
+  arch?: string;
+  pinnedPublicKey?: string;
   fetchImpl?: typeof fetch;
   downloadStallTimeoutMs?: number;
   downloadMaxDurationMs?: number;
@@ -300,10 +372,38 @@ export async function stageLinuxUpdate(options: {
   const extractDir = join(stageRoot, "extracted");
   const tarEnv = { ...process.env, LC_ALL: "C", TZ: "UTC" };
   try {
-    await downloadAndVerifyTarball(options.feed, archivePath, options.fetchImpl ?? fetch, {
-      stallMs: options.downloadStallTimeoutMs,
-      maxDurationMs: options.downloadMaxDurationMs,
-    });
+    const downloaded = await downloadAndVerifyTarball(
+      options.feed,
+      archivePath,
+      options.fetchImpl ?? fetch,
+      {
+        stallMs: options.downloadStallTimeoutMs,
+        maxDurationMs: options.downloadMaxDurationMs,
+      },
+    );
+    if (options.pinnedPublicKey !== undefined && options.pinnedPublicKey.length > 0) {
+      const targetArch = options.arch ?? process.arch;
+      if (!options.feed.signature || !options.feed.signer) {
+        throw new Error("Linux update is missing required signature or signer");
+      }
+      const payload = formatLinuxReleaseSigningPayload({
+        version: options.feed.version,
+        arch: targetArch,
+        filename: `Overseer-${options.feed.version}-linux-${targetArch}.tar.gz`,
+        size: downloaded.size,
+        sha256: downloaded.sha256,
+      });
+      if (
+        !verifyLinuxReleaseSignature({
+          payload,
+          signatureBase64: options.feed.signature,
+          expectedPublicKeyBase64: options.pinnedPublicKey,
+          expectedSigner: options.feed.signer,
+        })
+      ) {
+        throw new Error("Downloaded Linux update archive failed Ed25519 signature verification");
+      }
+    }
     const { stdout } = await execFileAsync("tar", ["-tvzf", archivePath, "--numeric-owner"], {
       env: tarEnv,
       maxBuffer: 16 * 1024 * 1024,
@@ -392,11 +492,37 @@ export function installLinuxReleaseUpdater(
     app: Pick<App, "isPackaged" | "getVersion" | "relaunch" | "quit" | "once">;
     ipcMain: Pick<IpcMain, "on">;
   },
+  overrides?: {
+    updatesOrigin?: string;
+    pinnedPublicKey?: string;
+    fetchImpl?: typeof fetch;
+  },
 ): void {
   const { app, ipcMain } = electron;
-  if (process.platform !== "linux" || !app.isPackaged || !OVERSEER_UPDATES_ORIGIN) return;
+  const rawOrigin =
+    overrides?.updatesOrigin ??
+    (typeof OVERSEER_UPDATES_ORIGIN === "string" ? OVERSEER_UPDATES_ORIGIN : "");
+  if (process.platform !== "linux" || !app.isPackaged || !rawOrigin) return;
 
-  const updatesOrigin = OVERSEER_UPDATES_ORIGIN.replace(/\/+$/, "");
+  const pinnedPublicKey = (
+    overrides?.pinnedPublicKey ??
+    (typeof OVERSEER_LINUX_SIGNING_PUBLIC_KEY === "string" ? OVERSEER_LINUX_SIGNING_PUBLIC_KEY : "")
+  ).trim();
+  try {
+    if (!pinnedPublicKey) {
+      throw new Error("Missing pinned OVERSEER_LINUX_SIGNING_PUBLIC_KEY");
+    }
+    fingerprintEd25519SpkiBase64(pinnedPublicKey);
+  } catch (error) {
+    console.warn(
+      "Overseer Linux updater disabled (fail closed):",
+      error instanceof Error ? error.message : String(error),
+    );
+    return;
+  }
+
+  const fetchImpl = overrides?.fetchImpl ?? fetch;
+  const updatesOrigin = rawOrigin.replace(/\/+$/, "");
   let state: MacUpdateState;
   let checkInFlight = false;
   let installing = false;
@@ -437,7 +563,7 @@ export function installLinuxReleaseUpdater(
       publish("checking");
       await sweepStaleLinuxUpdateStages(installRoot);
       const feedUrl = `${updatesOrigin}/stable/linux-${process.arch}.json`;
-      const response = await fetch(feedUrl, {
+      const response = await fetchImpl(feedUrl, {
         redirect: "error",
         cache: "no-store",
         signal: AbortSignal.timeout(15_000),
@@ -445,13 +571,24 @@ export function installLinuxReleaseUpdater(
       if (response.status !== 200) {
         throw new Error(`Linux update feed returned HTTP ${response.status}`);
       }
-      const feed = parseLinuxUpdateFeed(await response.json(), updatesOrigin, process.arch);
+      const feed = parseLinuxUpdateFeed(
+        await response.json(),
+        updatesOrigin,
+        process.arch,
+        pinnedPublicKey,
+      );
       if (!isNewerSemver(feed.version, app.getVersion())) {
         publish("current");
         return;
       }
       publish("downloading");
-      const staged = await stageLinuxUpdate({ feed, installRoot });
+      const staged = await stageLinuxUpdate({
+        feed,
+        installRoot,
+        arch: process.arch,
+        pinnedPublicKey,
+        fetchImpl,
+      });
       readyUpdate = { version: feed.version, installRoot, ...staged };
       publish("ready");
     } catch (error) {
