@@ -5515,6 +5515,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   },
           }
         : {}),
+      answerPhoneDecision: async (reply) => {
+        if (!outboundErrands) throw new Error("Phone decision coordinator is not initialized");
+        return outboundErrands.answerDecisionCard(reply);
+      },
       onOwnerEscalation:
         options.onOwnerEscalation ??
         (async (escalation) => {

@@ -1514,7 +1514,7 @@ export class PhoneErrandStore {
           note: `Unknown option "${request.selectedOptionId}".`,
         };
       }
-      if (!request.selectedOptionId && request.freeTextReply && !card.allowFreeText) {
+      if (request.freeTextReply && !card.allowFreeText) {
         return {
           ok: false,
           status: "invalid" as const,
@@ -1523,6 +1523,14 @@ export class PhoneErrandStore {
         };
       }
 
+      if (
+        !request.freeTextReply &&
+        card.options.some(
+          (option) => option.id === request.selectedOptionId && option.kind === "other",
+        )
+      ) {
+        return { ok: false, status: "invalid" as const, note: "Provide instructions for Other." };
+      }
       const answerPayload = {
         ...(request.selectedOptionId ? { selectedOptionId: request.selectedOptionId } : {}),
         ...(request.freeTextReply ? { freeTextReply: request.freeTextReply } : {}),
@@ -1645,6 +1653,11 @@ export class PhoneErrandStore {
 
       return effectiveItem;
     });
+  }
+
+  /** Only remove the review copy, never cancel an errand or consume a pending decision. */
+  removeInboxItem(itemId: string): void {
+    this.#database.query("DELETE FROM phone_inbox_items WHERE item_id = ?").run(itemId);
   }
 
   /** Marks an inbox item reviewed and tightens its expiry to the brief post-review purge window. */

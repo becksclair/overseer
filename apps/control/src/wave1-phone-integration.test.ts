@@ -1379,6 +1379,76 @@ describe("Wave 1 phone end-to-end integration", () => {
     }
   });
 
+  test("owner inbox binds decisions to their nonce and consumes one concurrent reply", async () => {
+    const fixture = await createWave1Fixture();
+    const base = `http://127.0.0.1:${fixture.runtime.port}/v1/phone-inbox`;
+    const post = (action: string, payload: unknown) =>
+      fetch(base + "/" + action, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+    try {
+      const store = fixture.ledger.phoneErrands;
+      const card = store.createDecisionCard({
+        sessionId: "private-chat",
+        title: "Delivery",
+        question: "Accept?",
+        lockScreenPrompt: "Decision needed",
+        urgency: "normal",
+        options: [{ id: "yes", label: "Yes", kind: "yes" }],
+        allowFreeText: false,
+      });
+      const reply = {
+        cardId: card.cardId,
+        revision: card.revision,
+        clientRequestId: "req-1",
+        selectedOptionId: "yes",
+      };
+      expect((await post("reply", reply)).status).toBe(400);
+      expect((await post("reply", { ...reply, singleUseNonce: "wrong" })).status).toBe(409);
+      const valid = { ...reply, singleUseNonce: card.singleUseNonce };
+      expect((await post("reply", { ...valid, freeTextReply: "change the order" })).status).toBe(
+        400,
+      );
+      const results = await Promise.all(
+        [1, 2].map(
+          async (n) =>
+            (await post("reply", { ...valid, clientRequestId: "req-" + n })).json() as Promise<{
+              status: string;
+            }>,
+        ),
+      );
+      expect(results.map((result) => result.status).toSorted()).toEqual([
+        "accepted",
+        "already_answered",
+      ]);
+      expect(store.getInboxSnapshot().pendingDecisions).toHaveLength(0);
+      const itemId = "item-1";
+      store.upsertInboxItem({
+        itemId,
+        kind: "call_summary",
+        priority: "normal",
+        state: "unread",
+        title: "Call",
+        summary: "Shop answered",
+        lockScreenSummary: "New item",
+        actions: [],
+        deepLink: "overseer://phone-inbox/item-1",
+        dedupeKey: itemId,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 72 * 3600000).toISOString(),
+      });
+      expect(await (await post("review", { itemId })).json()).toEqual({ ok: true });
+      expect(store.getInboxSnapshot().items[0]?.state).toBe("read");
+      expect(await (await post("remove", { itemId })).json()).toEqual({ ok: true });
+      expect(store.getInboxSnapshot().items).toHaveLength(0);
+    } finally {
+      await fixture.close();
+    }
+  });
+
   test("inbound couriers get a scoped delivery check, never mailbox access", async () => {
     const searches: unknown[] = [];
     const fixture = await createWave1Fixture({

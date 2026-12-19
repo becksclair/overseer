@@ -218,6 +218,10 @@ import {
   operatorModelChoiceSchema,
   cameraSettingsUpdateSchema,
   phoneLineSettingsSchema,
+  phoneDecisionReplyRequestSchema,
+  phoneDecisionReplyResponseSchema,
+  type PhoneDecisionReplyRequest,
+  type PhoneDecisionReplyResponse,
   phoneLineSettingsUpdateSchema,
   problemReportRequestSchema,
   MAX_ATTACHMENT_TOTAL_BYTES,
@@ -634,6 +638,7 @@ export type ControlServiceOptions = {
   personalLookup?: (sessionId: string) => PersonalLookupSubagentBinding | undefined;
   /** Outbound errand escalation handler for `escalate_to_owner` (Wave 2 evals & Wave 4). */
   onOwnerEscalation?: OwnerPhoneEscalationHandler;
+  answerPhoneDecision?: (reply: PhoneDecisionReplyRequest) => Promise<PhoneDecisionReplyResponse>;
   /** Safe inbound callback corroboration tool (`match_pending_callback`), bound only when open callbacks exist. */
   phoneCallbackMatchTool?: (
     sessionId: string,
@@ -799,6 +804,8 @@ export type ControlServiceOptions = {
 };
 
 const json = (value: unknown, status = 200) => Response.json(value, { status });
+const privateJson = (value: unknown) =>
+  Response.json(value, { headers: { "cache-control": "private, no-store" } });
 const GEMINI_DISABLED_MESSAGE = "Gemini voice is turned off on overseerd";
 const draftMessageToolName = "draft_message";
 const errorResponse = (code: string, message: string, status = 400) =>
@@ -3482,12 +3489,53 @@ export function createControlService(options: ControlServiceOptions = {}) {
           }
         }
       }
-      if (url.pathname === "/v1/phone-inbox" && request.method === "GET") {
+      if (url.pathname === "/v1/phone-inbox" || url.pathname.startsWith("/v1/phone-inbox/")) {
         if (authenticated.kind !== "admin")
           return errorResponse("forbidden", "Owner access required", 403);
-        return Response.json(ledger.phoneErrands.getInboxSnapshot(), {
-          headers: { "cache-control": "private, no-store" },
-        });
+        const store = ledger.phoneErrands;
+        if (url.pathname === "/v1/phone-inbox" && request.method === "GET") {
+          return privateJson(store.getInboxSnapshot());
+        }
+        if (request.method !== "POST")
+          return errorResponse("method_not_allowed", "Unexpected method", 405);
+        let body: unknown;
+        try {
+          body = JSON.parse(await readBoundedRequestBody(request, 8_192));
+        } catch (error) {
+          return errorResponse(
+            "invalid_request",
+            "Invalid inbox request",
+            error instanceof RequestBodyTooLarge ? 413 : 400,
+          );
+        }
+        if (url.pathname === "/v1/phone-inbox/reply") {
+          const parsed = phoneDecisionReplyRequestSchema.safeParse(body);
+          if (!parsed.success || !parsed.data.singleUseNonce)
+            return errorResponse("invalid_request", "A decision and nonce are required");
+          const card = store.getDecisionCard(parsed.data.cardId);
+          if (!card || card.singleUseNonce !== parsed.data.singleUseNonce)
+            return errorResponse("stale", "Refresh the inbox before replying", 409);
+          if (!options.answerPhoneDecision)
+            return errorResponse("unavailable", "Phone decisions unavailable", 503);
+          const result = await options.answerPhoneDecision(parsed.data);
+          if (result.status === "invalid")
+            return errorResponse("invalid_request", "Invalid decision");
+          return privateJson(phoneDecisionReplyResponseSchema.parse(result));
+        }
+        if (
+          url.pathname === "/v1/phone-inbox/review" ||
+          url.pathname === "/v1/phone-inbox/remove"
+        ) {
+          const parsed = z
+            .strictObject({ itemId: z.string().trim().min(1).max(128) })
+            .safeParse(body);
+          if (!parsed.success) return errorResponse("invalid_request", "Invalid inbox item");
+          if (url.pathname.endsWith("/remove")) store.removeInboxItem(parsed.data.itemId);
+          else if (!store.markInboxItemReviewed(parsed.data.itemId, "read"))
+            return errorResponse("not_found", "Inbox item is no longer available", 404);
+          return privateJson({ ok: true });
+        }
+        return errorResponse("not_found", "Unknown inbox action", 404);
       }
       if (url.pathname === "/v1/settings/phone-line") {
         const snapshot = async (record = ledger.phoneLineSettings()): Promise<PhoneLineSettings> =>
