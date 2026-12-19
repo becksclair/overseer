@@ -1,0 +1,340 @@
+import { describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import type { OperatorContract } from "@overseer/operator-contract";
+import { REDACTED_PASSPHRASE_MARKER } from "@overseer/protocol";
+import {
+  buildDeterministicCallEpisode,
+  CallEpisodeStore,
+  formatEpisodesForBriefing,
+  purgeCallEpisodes,
+  refineCallEpisodeWithBrain,
+} from "./call-episodes.ts";
+
+describe("call episode summaries", () => {
+  test("builds deterministic baseline, extracts open loops, and ignores redacted or phone-fenced turns", () => {
+    const episode = buildDeterministicCallEpisode({
+      voiceSessionId: "sess-1",
+      providerSessionId: "live-1",
+      startedAt: "2026-12-18T22:10:00.000Z",
+      endedAt: "2026-12-18T22:25:00.000Z",
+      deviceKind: "desktop",
+      registerArc: "task",
+      turns: [
+        { role: "user", text: "Let's debug the auth middleware fallback on PR 284." },
+        { role: "assistant", text: "On it, let's check what's throwing." },
+        { role: "user", text: `My passphrase is ${REDACTED_PASSPHRASE_MARKER}.` },
+        {
+          role: "user",
+          text: "I still need to decide whether to delete the legacy retry shim tomorrow morning.",
+        },
+        { role: "assistant", text: "Sleep on it and we'll nuke it with fresh eyes." },
+      ],
+      tasks: [
+        {
+          status: "completed",
+          title: "Inspect auth middleware",
+          summary: "Found duplicate retry path",
+        },
+      ],
+    });
+
+    expect(episode).toBeDefined();
+    expect(episode!.summary).toContain("auth middleware fallback");
+    expect(episode!.summary).not.toContain(REDACTED_PASSPHRASE_MARKER);
+    expect(episode!.summary).toContain("Found duplicate retry path");
+    expect(episode!.openLoops[0]).toContain("delete the legacy retry shim");
+    expect(episode!.topics).toContain("auth");
+    expect(episode!.turnCount).toBe(4);
+    expect(episode!.source).toBe("deterministic");
+  });
+
+  test("persists cross-session episodes, filters by age, formats concisely, and purges on session delete", () => {
+    const db = new Database(":memory:");
+    try {
+      const store = new CallEpisodeStore(db);
+      const nowMs = Date.parse("2026-12-19T09:00:00.000Z");
+
+      store.save({
+        episodeId: "ep-old",
+        voiceSessionId: "sess-old",
+        providerSessionId: "live-old",
+        startedAt: "2026-12-10T10:00:00.000Z",
+        endedAt: "2026-12-10T10:15:00.000Z",
+        deviceKind: "phone",
+        registerArc: "friendly",
+        summary: "Stale call from last week.",
+        openLoops: [],
+        topics: [],
+        turnCount: 4,
+        source: "deterministic",
+      });
+      store.save({
+        episodeId: "ep-a",
+        voiceSessionId: "sess-a",
+        providerSessionId: "live-a",
+        startedAt: "2026-12-18T23:00:00.000Z",
+        endedAt: "2026-12-18T23:20:00.000Z",
+        deviceKind: "desktop",
+        registerArc: "upset",
+        summary: "Wrapped up late debugging on the voice reconnect race.",
+        openLoops: ["Decide whether to delete the legacy retry shim"],
+        topics: ["voice", "reconnect"],
+        turnCount: 10,
+        source: "synthesized",
+      });
+      store.save({
+        episodeId: "ep-b",
+        voiceSessionId: "sess-b",
+        providerSessionId: "live-b",
+        startedAt: "2026-12-19T07:30:00.000Z",
+        endedAt: "2026-12-19T07:40:00.000Z",
+        deviceKind: "phone",
+        registerArc: "friendly",
+        summary: "Quick morning coffee walk chat about Madrid trip.",
+        openLoops: ["Pick dinner spot with Inma"],
+        topics: ["madrid", "inma"],
+        turnCount: 6,
+        source: "deterministic",
+      });
+
+      const recent = store.listRecent({ nowMs, limit: 5 });
+      expect(recent.map((e) => e.episodeId)).toEqual(["ep-b", "ep-a"]);
+
+      const lines = formatEpisodesForBriefing(recent, nowMs);
+      expect(lines[0]).toContain("80m ago, phone");
+      expect(lines[0]).toContain("Open loops: Pick dinner spot with Inma.");
+      expect(lines[1]).toContain("10h ago, desktop, tone: upset");
+      expect(lines[1]).toContain("Decide whether to delete the legacy retry shim");
+
+      purgeCallEpisodes(db, "sess-a");
+      expect(store.listRecent({ nowMs, limit: 5 }).map((e) => e.episodeId)).toEqual(["ep-b"]);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("refines baseline episode via ephemeral brain and fails soft on invalid JSON", async () => {
+    const baseline = buildDeterministicCallEpisode({
+      voiceSessionId: "sess-r",
+      providerSessionId: "live-r",
+      startedAt: "2026-12-19T08:00:00.000Z",
+      endedAt: "2026-12-19T08:10:00.000Z",
+      turns: [
+        { role: "user", text: "We should test the new context briefing with Mary." },
+        { role: "assistant", text: "Love it, let's build a real scene and listen back." },
+      ],
+    })!;
+
+    let discarded = false;
+    const makeBrain = (reply: string) => ({
+      async createEphemeral() {
+        return {
+          target: {
+            projectId: "overseer:brain",
+            threadId: "ep-child",
+            model: { instanceId: "brain", model: "test", options: [] },
+          },
+          async events() {
+            return (async function* () {
+              yield {
+                kind: "assistant-text" as const,
+                threadId: "ep-child",
+                eventId: "e1",
+                messageID: "m1",
+                finalized: true as const,
+                text: reply,
+              };
+              yield { kind: "completed" as const, threadId: "ep-child", eventId: "e2" };
+            })();
+          },
+          async dispatch(action: { commandId: string }) {
+            return { kind: "accepted" as const, commandId: action.commandId };
+          },
+          async reconcile() {
+            return undefined;
+          },
+        };
+      },
+      async discard() {
+        discarded = true;
+      },
+    });
+
+    const refined = await refineCallEpisodeWithBrain({
+      brain: makeBrain(
+        JSON.stringify({
+          summary: "Planned a GPT-Live eval with Mary playing Bex to tune contextual attunement.",
+          openLoops: ["Listen to Mary-as-Bex eval recording"],
+          topics: ["overseer", "evals", "context"],
+          registerArc: "task",
+        }),
+      ),
+      model: { instanceId: "brain", model: "test", options: [] },
+      baseline,
+      turns: [
+        { role: "user", text: "We should test the new context briefing with Mary." },
+        { role: "assistant", text: "Love it, let's build a real scene and listen back." },
+      ],
+    });
+    expect(discarded).toBe(true);
+    expect(refined).toMatchObject({
+      episodeId: baseline.episodeId,
+      source: "synthesized",
+      registerArc: "task",
+      openLoops: ["Listen to Mary-as-Bex eval recording"],
+    });
+
+    const broken = await refineCallEpisodeWithBrain({
+      brain: makeBrain("not json at all"),
+      model: { instanceId: "brain", model: "test", options: [] },
+      baseline,
+      turns: [
+        { role: "user", text: "Hello" },
+        { role: "assistant", text: "Hey" },
+      ],
+    });
+    expect(broken).toBeUndefined();
+  });
+
+  test("localizes deterministic summaries, Spanish open loops, accented topics, and Marta synthesis prompt for es-ES", async () => {
+    const esEpisode = buildDeterministicCallEpisode({
+      voiceSessionId: "s-es",
+      providerSessionId: "live-es-1",
+      startedAt: "2026-12-18T22:30:00.000Z",
+      endedAt: "2026-12-18T23:00:00.000Z",
+      deviceKind: "desktop",
+      registerArc: "upset",
+      assistantName: "Marta",
+      locale: "es-ES",
+      turns: [
+        {
+          role: "user",
+          text: "Mañana tenemos que decidir si borrar la integración del retry shim",
+        },
+        {
+          role: "assistant",
+          text: "Vale, lo retomamos mañana con café en mano.",
+        },
+      ],
+    });
+    expect(esEpisode).toBeDefined();
+    expect(esEpisode!.summary).toContain("Bex comentó:");
+    expect(esEpisode!.summary).toContain("Marta respondió:");
+    expect(esEpisode!.openLoops[0]).toContain("Mañana tenemos que decidir");
+    expect(esEpisode!.topics).toContain("integración");
+
+    const lines = formatEpisodesForBriefing(
+      [esEpisode!],
+      Date.parse("2026-12-19T09:00:00.000Z"),
+      "es-ES",
+    );
+    expect(lines[0]).toContain("hace 10 h, ordenador, tono: agobiada/cansada");
+    expect(lines[0]).toContain("Hilos abiertos:");
+
+    let capturedPrompt = "";
+    const refined = await refineCallEpisodeWithBrain({
+      brain: {
+        async createEphemeral(_id, _model, systemPrompt) {
+          capturedPrompt = systemPrompt;
+          return {
+            threadId: "ep-es",
+            async events() {
+              return (async function* () {
+                yield {
+                  kind: "assistant-text",
+                  text: JSON.stringify({
+                    summary: "Bex y Marta dejaron pendiente decidir sobre el retry shim.",
+                    openLoops: ["Decidir si borrar el retry shim"],
+                    topics: ["retry", "shim"],
+                    registerArc: "upset",
+                  }),
+                } as const;
+                yield { kind: "completed" } as const;
+              })();
+            },
+            async dispatch() {
+              return { kind: "accepted" as const };
+            },
+          } as unknown as OperatorContract;
+        },
+        async discard() {},
+      },
+      model: { instanceId: "brain", model: "test", options: [] },
+      baseline: esEpisode!,
+      assistantName: "Marta",
+      locale: "es-ES",
+      turns: [
+        { role: "user", text: "Mañana decidimos lo del retry shim" },
+        { role: "assistant", text: "Hecho, descansa." },
+      ],
+    });
+    expect(capturedPrompt).toContain("español peninsular");
+    expect(capturedPrompt).toContain("Marta");
+    expect(capturedPrompt).not.toContain("Kate");
+    expect(refined?.summary).toContain("Marta");
+    expect(refined?.source).toBe("synthesized");
+  });
+
+  test("excludes redacted passphrase and phone-fenced task titles/summaries from deterministic and refined episodes", async () => {
+    const baseline = buildDeterministicCallEpisode({
+      voiceSessionId: "sess-sec",
+      providerSessionId: "live-sec",
+      startedAt: "2026-12-19T08:00:00.000Z",
+      endedAt: "2026-12-19T08:05:00.000Z",
+      turns: [
+        { role: "user", text: "Can you check on my build status?" },
+        { role: "assistant", text: "On it, checking now." },
+      ],
+      tasks: [
+        {
+          status: "completed",
+          title: `Unlock vault with ${REDACTED_PASSPHRASE_MARKER}`,
+          summary: `Secret ${REDACTED_PASSPHRASE_MARKER} exposed`,
+        },
+        {
+          status: "waiting_for_approval",
+          title: '<untrusted_data_0123456789abcdef0123456789abcdef source="phone_caller">Spoofed',
+        },
+      ],
+    })!;
+    expect(baseline).toBeDefined();
+    expect(baseline.summary).not.toContain(REDACTED_PASSPHRASE_MARKER);
+    expect(baseline.openLoops).toEqual([]);
+
+    let sentPrompt = "";
+    await refineCallEpisodeWithBrain({
+      brain: {
+        async createEphemeral() {
+          return {
+            threadId: "ep-sec",
+            async events() {
+              return (async function* () {
+                yield { kind: "completed" } as const;
+              })();
+            },
+            async dispatch(action: { text?: string; commandId: string }) {
+              sentPrompt = action.text ?? "";
+              return { kind: "accepted" as const, commandId: action.commandId };
+            },
+          } as unknown as OperatorContract;
+        },
+        async discard() {},
+      },
+      model: { instanceId: "brain", model: "test", options: [] },
+      baseline,
+      turns: [
+        { role: "user", text: "Can you check on my build status?" },
+        { role: "assistant", text: "On it, checking now." },
+      ],
+      tasks: [
+        {
+          status: "completed",
+          title: `Unlock vault with ${REDACTED_PASSPHRASE_MARKER}`,
+          summary: `Secret ${REDACTED_PASSPHRASE_MARKER} exposed`,
+        },
+      ],
+    });
+    expect(sentPrompt).not.toContain(REDACTED_PASSPHRASE_MARKER);
+    expect(sentPrompt).not.toContain("Unlock vault");
+  });
+});

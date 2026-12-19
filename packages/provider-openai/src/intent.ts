@@ -50,6 +50,14 @@ export type WaitingTask =
   | { state: "offered"; instruction: string; offerId: string }
   | { state: "queued"; instruction: string; taskId: string };
 
+export type OwnerBriefingArea =
+  | "episodes"
+  | "calendar"
+  | "reminders"
+  | "now_md"
+  | "t3_threads"
+  | "memory";
+
 export type TurnIntentRequest = {
   /** Recent turns, oldest first, ending with the turn being judged. */
   dialogue: ReadonlyArray<{ role: "user" | "assistant"; text: string }>;
@@ -80,6 +88,8 @@ export type TurnIntentRequest = {
   recentDesktopAction?: string;
   /** What the assistant asked right before this turn, which a plain yes accepts. */
   assistantAsked?: string;
+  /** Which areas of the owner's startup briefing are already loaded in the voice session's instructions. */
+  ownerBriefingCovers?: readonly OwnerBriefingArea[];
   /** Receives the judge's raw answer, for the host's local log only. */
   onAnswer?: (answer: TurnAnswer | undefined) => void;
 };
@@ -145,6 +155,7 @@ const CAMERA_CHOICE = {
 };
 
 const HANGUP_MIN_CONFIDENCE = 0.7;
+const BRIEFED_DELEGATE_MIN_CONFIDENCE = 0.75;
 
 const HANGUP_CHOICE: Choice = {
   value: "hangup",
@@ -298,6 +309,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
     desktopAsked,
     recentDesktopAction,
     assistantAsked,
+    ownerBriefingCovers,
     onAnswer,
   }) => {
     if (waitingTask?.state === "offered" && isOfferBackchannel(dialogue.at(-1)?.text ?? ""))
@@ -308,11 +320,87 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         : ACTIVE_CHOICES.filter((choice) => choice.value !== "visual")),
       ...(allowHangup ? [ACTIVE_HANGUP_CHOICE] : []),
     ];
+    const briefedAreas =
+      !activeTask && !waitingTask && ownerBriefingCovers?.length
+        ? new Set(ownerBriefingCovers)
+        : undefined;
+    const hasBriefedCalendar = briefedAreas?.has("calendar") ?? false;
+    const hasBriefedActionableOverview =
+      briefedAreas !== undefined &&
+      (briefedAreas.has("episodes") ||
+        briefedAreas.has("calendar") ||
+        briefedAreas.has("reminders") ||
+        briefedAreas.has("now_md") ||
+        briefedAreas.has("t3_threads"));
+    const briefedParts: string[] = [];
+    const briefedExclusions: string[] = [];
+    const briefedExamples: string[] = [];
+    if (briefedAreas?.has("episodes")) {
+      briefedParts.push("recent calls and open loops/decisions from previous conversations");
+      briefedExclusions.push("recapping a recent call or open loop");
+      briefedExamples.push("'did we decide about that thing?'");
+    }
+    if (briefedAreas?.has("calendar")) {
+      briefedParts.push("today's upcoming calendar events");
+      briefedExclusions.push("today's meetings");
+      briefedExamples.push("'any meetings today?'");
+    }
+    if (briefedAreas?.has("reminders")) {
+      briefedParts.push("due and upcoming reminders");
+      briefedExclusions.push("upcoming reminders");
+    }
+    if (briefedAreas?.has("now_md")) {
+      briefedParts.push("open Now.md follow-up items");
+      briefedExclusions.push("open follow-ups waiting on her");
+      briefedExamples.push("'what's on my plate or waiting on me?'");
+    }
+    if (briefedAreas?.has("t3_threads")) {
+      briefedParts.push("an overview of active coding threads");
+      briefedExclusions.push("which coding threads are waiting on her");
+    }
+    if (briefedAreas?.has("memory")) {
+      briefedParts.push("personal background, preferences, and people she knows");
+      briefedExclusions.push("people or preferences already known");
+    }
+    const briefedSummary = briefedParts.length > 0 ? briefedParts.join("; ") : undefined;
+    const briefedExclusionClause =
+      briefedExclusions.length > 0 ? ` (such as ${briefedExclusions.join(", ")})` : "";
+    const briefedExampleClause =
+      briefedExamples.length > 0 ? ` — e.g. ${briefedExamples.join(", ")}` : "";
+    const effectiveNewWork = briefedSummary
+      ? (hasBriefedCalendar
+          ? NEW_WORK.replace(
+              "anything outside this conversation: her files, projects, repositories, builds, apps, mail, calendar,",
+              "live mutable state outside this conversation and the call-start briefing: her files, git repositories/branches, builds, PR diffs, apps, mail, calendar changes or dates beyond today,",
+            )
+          : NEW_WORK.replace(
+              "anything outside this conversation:",
+              "live mutable state outside this conversation and the call-start briefing:",
+            )) +
+        `. Excludes conversational questions already answered by the call-start briefing${briefedExclusionClause} unless she asks for live git/repo/branch/file/PR/code state, running a command, checking email/messages, verifying a live change, or taking an action`
+      : NEW_WORK;
     const idleChoices = [
       ...IDLE_CHOICES.flatMap((choice) => {
         if (choice.value === "visual" && !allowVisual) return [];
-        if (choice.value === "delegate" && waitingTask?.state === "offered")
-          return [{ value: "delegate", description: NEW_WORK }];
+        if (choice.value === "delegate") {
+          if (waitingTask?.state === "offered")
+            return [{ value: "delegate", description: effectiveNewWork }];
+          if (briefedSummary)
+            return [
+              {
+                value: "delegate",
+                description: `${effectiveNewWork}, or accepts the assistant's offer to do it`,
+              },
+            ];
+        }
+        if (choice.value === "none" && briefedSummary) {
+          return [
+            {
+              value: "none",
+              description: `${choice.description}, or a conversational question about items already briefed at call start (${briefedSummary}${briefedExampleClause})`,
+            },
+          ];
+        }
         return [choice];
       }),
       ...(allowHangup ? [HANGUP_CHOICE] : []),
@@ -378,7 +466,13 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         {
           value: "other_work",
           description:
-            "Requests other work such as mail (including moving messages), calendar, web research, news, weather, coding, repositories, builds or scripts in a project, answers a question about that work, accepts an offer to do it, or follows up on it. Excludes desktop actions, commands for a terminal window, local file management, drawing and screen inspection.",
+            (briefedSummary && hasBriefedCalendar
+              ? "Requests other live work such as mail (including moving messages), calendar changes or dates beyond today, web research, news, weather, coding, git repositories/branches, builds or scripts in a project, answers a question about that work, accepts an offer to do it, or follows up on it."
+              : "Requests other work such as mail (including moving messages), calendar, web research, news, weather, coding, repositories, builds or scripts in a project, answers a question about that work, accepts an offer to do it, or follows up on it.") +
+            " Excludes desktop actions, commands for a terminal window, local file management, drawing and screen inspection." +
+            (briefedSummary
+              ? ` Also excludes conversational questions already answered by the call-start briefing${briefedExclusionClause} unless she asks for live verification, repo/git/branch/file/PR/code state, email/messages, commands, or an action.`
+              : ""),
         },
       );
       if (canFollowUp)
@@ -416,7 +510,9 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       choices.push({
         value: "none",
         description:
-          "Conversation only, including how-to questions asking for instructions, reassurance, acknowledgement, a mention without asking, filler or an aside. Asking what we already know or remember from the conversation is conversation too. No instruction, correction, progress request or stop.",
+          "Conversation only, including how-to questions asking for instructions, reassurance, acknowledgement, a mention without asking, filler or an aside. Asking what we already know or remember from the conversation" +
+          (briefedSummary ? ` or from the call-start briefing (${briefedSummary})` : "") +
+          " is conversation too. No instruction, correction, progress request or stop.",
       });
       if (desktopReference && !desktopActive)
         choices.push({
@@ -468,6 +564,17 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
                 {
                   role: "developer" as const,
                   text: "Her camera is on, and the assistant can see what it shows and look back over the last several minutes. Anything she asks about the things, places, people or events around her is visual.",
+                },
+              ]
+            : []),
+          ...(briefedSummary
+            ? [
+                {
+                  role: "developer" as const,
+                  text:
+                    `At call start, the assistant was already briefed on: ${briefedSummary}. ` +
+                    `A conversational question asking about only those already-briefed items${briefedExclusionClause} should be classified as none (or offer if she mentions something new she might want help checking later, without asking). ` +
+                    "Still choose delegate whenever she asks for live git/repo/branch/file/PR/code state, running a command, checking or sending email/messages, looking up anything not in the briefed list above, verifying whether something changed, or taking an action.",
                 },
               ]
             : []),
@@ -557,7 +664,19 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         return answer.confidence >= HANGUP_MIN_CONFIDENCE ? "hangup" : "unsure";
       }
       if (answer.choice === "ambient") return "desktop_comment";
-      if (answer.choice === "other_work") return activeTask ? "steer" : "delegate";
+      if (answer.choice === "other_work") {
+        // Never downgrade `other_work` to `"unsure"` under `desktopMode`, because
+        // `routeScreenIntent` intercepts `"unsure"` as a Mac desktop ambiguity.
+        return activeTask ? "steer" : "delegate";
+      }
+      if (
+        answer.choice === "delegate" &&
+        hasBriefedActionableOverview &&
+        !desktopMode &&
+        answer.confidence < BRIEFED_DELEGATE_MIN_CONFIDENCE
+      ) {
+        return "unsure";
+      }
       if (desktopMode === "read" && !ordinaryContext && answer.choice === "unsure")
         return "desktop_unclear";
       return answer.choice as TurnIntent;
@@ -811,12 +930,12 @@ const BACKGROUND_CHOICES = [
   {
     value: "look_up",
     description:
-      "Her last turn itself refers to something of hers that her calendar, notes, mail or messages could know about: a named person, an appointment or upcoming event, a plan, a purchase, a gift, an order or delivery, or a thing she has to get or do",
+      "Her last turn itself refers to a concrete external item worth checking in her calendar, notes, mail, or messages: a specific appointment or trip, an email or message thread, a purchase, a gift, an order or delivery, or an errand/deadline not already summarized in the call",
   },
   {
     value: "no",
     description:
-      "Her last turn is small talk, a question about the assistant, a feeling, a joke, an opinion, or a general topic, even if something personal came up earlier",
+      "Her last turn is banter, feelings, opinions, a quick acknowledgement, a vague callback to an earlier conversation, a general question, or something already answered in this call",
   },
 ];
 
@@ -835,7 +954,7 @@ export function createBackgroundJudge(options: DecisionsOptions): BackgroundJudg
         [
           {
             role: "developer",
-            text: "A voice call between a user and her assistant, who can quietly look things up in her calendar, notes, mail and messages to be a better informed friend.",
+            text: "A voice call between a user and her assistant, who can quietly check her calendar, notes, mail, or messages for concrete logistics without interrupting the conversation.",
           },
           ...dialogue,
         ],

@@ -365,4 +365,65 @@ describe("createDecisionsClassifier hangup routing", () => {
     };
     expect(desktopBody.questions[0]!.choices.map((c) => c.value)).toContain("hangup");
   });
+
+  test("gates low-confidence delegate verdicts to unsure strictly for populated briefing areas and never hijacks desktopMode other_work", async () => {
+    const low = answering([{ choice: "delegate", confidence: 0.55 }]);
+    const classifyLow = createDecisionsClassifier({ apiKey: "dummy-key", fetch: low.fetcher });
+    expect(
+      await classifyLow({
+        dialogue: [{ role: "user", text: "What meetings do I have today?" }],
+        ownerBriefingCovers: ["calendar", "now_md"],
+      }),
+    ).toBe("unsure");
+
+    // Memory-only briefings must NOT suppress calendar/meeting delegations or add calendar exclusions.
+    const memoryOnly = answering([{ choice: "delegate", confidence: 0.55 }]);
+    expect(
+      await createDecisionsClassifier({ apiKey: "dummy-key", fetch: memoryOnly.fetcher })({
+        dialogue: [{ role: "user", text: "What meetings do I have today?" }],
+        ownerBriefingCovers: ["memory"],
+      }),
+    ).toBe("delegate");
+    const memBody = JSON.stringify(memoryOnly.bodies[0]);
+    expect(memBody).not.toContain("today's meetings");
+    expect(memBody).not.toContain("calendar changes or dates beyond today");
+
+    // Reminders-only briefings must NOT strip today's calendar from NEW_WORK.
+    const remindersOnly = answering([{ choice: "delegate", confidence: 0.92 }]);
+    expect(
+      await createDecisionsClassifier({ apiKey: "dummy-key", fetch: remindersOnly.fetcher })({
+        dialogue: [{ role: "user", text: "What meetings do I have today?" }],
+        ownerBriefingCovers: ["reminders"],
+      }),
+    ).toBe("delegate");
+    expect(JSON.stringify(remindersOnly.bodies[0])).not.toContain(
+      "calendar changes or dates beyond today",
+    );
+
+    // Without ownerBriefingCovers, the same low-confidence response still routes to delegate.
+    const noBrief = answering([{ choice: "delegate", confidence: 0.55 }]);
+    expect(
+      await createDecisionsClassifier({ apiKey: "dummy-key", fetch: noBrief.fetcher })({
+        dialogue: [{ role: "user", text: "What meetings do I have today?" }],
+      }),
+    ).toBe("delegate");
+
+    // Under desktopMode === "on", low-confidence other_work stays "delegate" instead of hijacking into desktopClarify ("unsure").
+    const desktopLow = answering([{ choice: "other_work", confidence: 0.55 }]);
+    expect(
+      await createDecisionsClassifier({ apiKey: "dummy-key", fetch: desktopLow.fetcher })({
+        dialogue: [{ role: "user", text: "Check my inbox for that receipt" }],
+        desktopMode: "on",
+        ownerBriefingCovers: ["calendar", "now_md", "t3_threads"],
+      }),
+    ).toBe("delegate");
+
+    const high = answering([{ choice: "delegate", confidence: 0.98 }]);
+    expect(
+      await createDecisionsClassifier({ apiKey: "dummy-key", fetch: high.fetcher })({
+        dialogue: [{ role: "user", text: "What git branch is overseer on?" }],
+        ownerBriefingCovers: ["calendar", "t3_threads"],
+      }),
+    ).toBe("delegate");
+  });
 });

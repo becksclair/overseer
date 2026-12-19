@@ -31,5 +31,15 @@ export async function desktopCallDevice(
       // Fall back to os.hostname() when systemd-hostnamed is absent or pretty hostname is unset.
     }
   }
-  return { kind: "desktop", name: name || undefined } as const;
+  let timeZone: string | undefined;
+  try {
+    timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || undefined;
+  } catch {
+    // Missing or unavailable host time zone must not prevent startup.
+  }
+  return {
+    kind: "desktop",
+    name: name || undefined,
+    ...(timeZone ? { timeZone } : {}),
+  } as const;
 }

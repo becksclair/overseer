@@ -46,6 +46,13 @@ type Binding = {
   ) => boolean;
 };
 type RetainResult = { kind: "retain"; documentId: string; status: RetainOutcome };
+export type HindsightBackgroundItem = {
+  text: string;
+  domain?: string;
+  sourceRole?: "user" | "assistant";
+  eventTime?: string;
+};
+
 export type HindsightToolResult =
   | { kind: "recall"; value: RecallPage }
   | RetainResult
@@ -284,6 +291,51 @@ export class HindsightIntegration {
       return replayed?.kind === "retain" ? replayed : undefined;
     }
     return this.retain(request, content, () => !this.#closing && this.captureEnabled);
+  }
+
+  /**
+   * Bounded read-only recall for Live startup dossiers and mid-call quiet lookups.
+   * Never mutates receipts, cursors, or capture state, and always fails soft to `[]`.
+   */
+  async recallBackground(
+    query: string,
+    options: { limit?: number; signal?: AbortSignal } = {},
+  ): Promise<readonly HindsightBackgroundItem[]> {
+    const trimmed = query.trim();
+    if (this.#closing || !trimmed || options.signal?.aborted) return [];
+    const limit = Math.max(1, Math.min(20, options.limit ?? 10));
+    try {
+      const reply = await this.memory.recall(
+        { query: trimmed.slice(0, 2_000) },
+        () => !this.#closing && !options.signal?.aborted,
+        options.signal,
+      );
+      if (this.#closing || options.signal?.aborted || !reply || !Array.isArray(reply.results))
+        return [];
+      const items: HindsightBackgroundItem[] = [];
+      for (const entry of reply.results) {
+        if (!entry || typeof entry.text !== "string") continue;
+        const text = entry.text.trim();
+        if (!text) continue;
+        items.push({
+          text,
+          ...("domain" in entry && typeof entry.domain === "string"
+            ? { domain: entry.domain }
+            : {}),
+          ...("sourceRole" in entry &&
+          (entry.sourceRole === "user" || entry.sourceRole === "assistant")
+            ? { sourceRole: entry.sourceRole }
+            : {}),
+          ...("eventTime" in entry && typeof entry.eventTime === "string"
+            ? { eventTime: entry.eventTime }
+            : {}),
+        });
+        if (items.length >= limit) break;
+      }
+      return items;
+    } catch {
+      return [];
+    }
   }
 
   close() {

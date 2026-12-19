@@ -70,7 +70,7 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
   wristDelivery:
     " The caller is speaking through their watch. Make the spoken answer useful by ear. Lead with the takeaway for practical requests and follow their lead on detail and conversation. When an image or other visual helps, put it in the shared chat and give the useful gist aloud. Say it is there once delivery is confirmed.",
   localClock: (timeZone, formatted) =>
-    ` Local date and time on the iPad when this context was prepared (${timeZone}): ${formatted}.`,
+    ` Local date and time when this context was prepared (${timeZone}): ${formatted}.`,
   conversationDeviceIdentity: (surface, detail, delivery, clock) =>
     `Overseer conversation device: ${surface}.${detail}${delivery}${clock}`,
   directionsMacMaps:
@@ -119,10 +119,11 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
       "Quiet background check for the voice assistant. Nobody asked for this, and your reply is never shown or read aloud; it becomes background the assistant may draw on.",
       "Recent conversation, most recent last:",
       conversation,
-      "Look for what would help in this conversation about what she last mentioned: her calendar, notes, mail and messages, or the web. Include what the conversation is likely to turn to next: related plans, other gifts or purchases, unfinished to-dos, and their dates.",
+      "Look for what would help in this conversation about what she last mentioned: her long-term memory, calendar, notes (including Now.md), mail and messages, active projects/threads, or the web. Include what the conversation is likely to turn to next: related plans, earlier decisions, people or preferences, other gifts or purchases, unfinished to-dos, and their dates.",
       "Read only. Do not send, reply to, create, change, share or delete anything, and do not ask questions.",
       'The conversation comes from speech recognition, so names may be misheard ("Emma" for "Inma"): also search by what is said about them (a birthday, a gift, a trip) and by similar spellings.',
       "If what you would report is already in your earlier replies in this thread, reply exactly: Nothing relevant",
+      "Never report missing plugins, unconnected integrations, unavailable tools, or what you could not check. If you do not find concrete verified facts, reply exactly: Nothing relevant",
       'Reply with at most five lines. Each line is one fact of at most twenty words, with exact names, dates and numbers, ending with its source in brackets, such as "(calendar)" or "(Obsidian: Birthdays.md)". No introduction, no advice, no prose. If nothing useful turns up, reply exactly: Nothing relevant',
     ].join("\n\n"),
   whatsappUnreadPrompt: [

@@ -3169,8 +3169,11 @@ describe("brain driver", () => {
                         ],
         );
         if (capture) {
-          await until(() => bank.records.length > 0, 3500);
-          expect(bank.records.map((r) => r.text)).toEqual(["My favourite fruit is a peach."]);
+          await until(() => bank.records.length >= 2, 3500);
+          expect(bank.records.map((r) => r.text)).toEqual([
+            "My favourite fruit is a peach.",
+            "Synthetic private reply",
+          ]);
           expect(errors).toEqual([]);
           expect(ledger.database.query("select * from hindsight_live_queue").all()).toHaveLength(0);
         }
@@ -3371,7 +3374,7 @@ describe("brain driver", () => {
           await until(() => receipts.find(liveId("user:500"))?.status === "completed");
           expect(texts()).toEqual([
             "Synthetic question",
-            ...(scenario === "brain" ? ["Synthetic answer"] : []),
+            "Synthetic answer",
             ...captured(ledger, sessionId).map((row) => row.text),
             "More caller speech",
           ]);
@@ -3405,12 +3408,10 @@ describe("brain driver", () => {
         await until(() => completed().length >= 2);
         if (scenario === "t3") expect(texts()).toEqual(["Synthetic question", "Synthetic answer"]);
         expect(bank.records[0]).toMatchObject({ author: "bex", original_id: liveId("user:100") });
-        if (scenario === "named") expect(texts()).not.toContain("Synthetic answer");
-        else
-          expect(bank.records[1]).toMatchObject({
-            author: "kate-dev",
-            original_id: liveId("assistant:160"),
-          });
+        expect(bank.records[1]).toMatchObject({
+          author: "kate-dev",
+          original_id: liveId("assistant:160"),
+        });
         expect(new Set(bank.records.map((r) => r.original_id)).size).toBe(bank.records.length);
         expect(completed()).toHaveLength(bank.records.length);
         expect(errors).toEqual([]);

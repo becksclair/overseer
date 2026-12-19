@@ -349,6 +349,8 @@ test("tool_search discovers deferred tools by natural language queries through B
     { query: "watch rule", expected: "list_watch_rules" },
     { query: "calendar", expected: "google_calendar_list_events" },
     { query: "coding", expected: "coding_start_job" },
+    { query: "git branch", expected: "coding_start_job" },
+    { query: "shell command", expected: "coding_start_job" },
     { query: "email draft", expected: "draft_message" },
     { query: "obsidian notes", expected: "obsidian_find_notes" },
     { query: "daemon health", expected: "daemon_health" },
