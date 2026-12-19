@@ -143,6 +143,10 @@ import {
   buildInstantConnectSessionConfig,
   buildInstantConnectSidebandUrl,
   computeBriefingDelta,
+  DEFAULT_INSTANT_CONNECT_BRIEFING_MAX_EVENTS,
+  InstantConnectBindingError,
+  isValidInstantConnectBindingToken,
+  verifyInstantConnectStartedBinding,
   type ComputeBriefingDeltaOptions,
   type InstantConnectBriefingInput,
   type InstantConnectSessionConfig,
@@ -152,8 +156,16 @@ export {
   buildInstantConnectSidebandUrl,
   computeBriefingDelta,
   createInstantConnectActivationHandoff,
+  DEFAULT_INSTANT_CONNECT_BRIEFING_MAX_EVENTS,
+  DEFAULT_INSTANT_CONNECT_KEEP_TAIL_SECTIONS,
+  DEFAULT_INSTANT_CONNECT_SECTION_PRIORITY,
   extractInstantConnectStartedSession,
+  formatInstantConnectBindingMarker,
+  INSTANT_CONNECT_BINDING_IGNORE_RULE,
+  INSTANT_CONNECT_BINDING_TOKEN_PREFIX,
+  InstantConnectBindingError,
   InstantConnectError,
+  isValidInstantConnectBindingToken,
   isValidWebRtcSdp,
   MAX_INSTANT_CONNECT_SDP_CHARS,
   MAX_INSTANT_CONNECT_THINKING_APPEND_CHARS,
@@ -163,11 +175,13 @@ export {
   OpenAiInstantConnectClient,
   redactInstantConnectTicketForLog,
   sanitizeInstantConnectDetail,
+  verifyInstantConnectStartedBinding,
   type BriefingDeltaResult,
   type ComputeBriefingDeltaOptions,
   type CreateInstantConnectTicketInput,
   type InstantConnectActivationHandoff,
   type InstantConnectActivationHandoffInput,
+  type InstantConnectBindingFailureReason,
   type InstantConnectBriefingInput,
   type InstantConnectClientDelegation,
   type InstantConnectErrorCode,
@@ -424,6 +438,8 @@ export type VisualQuestion = {
 
 export const DEFAULT_TIMING = {
   startupMs: 8_000,
+  /** Maximum wait for sideband `session.started` replay to prove ticket-to-session binding. */
+  bindingVerifyMs: 5_000,
   closeDrainMs: 5_000,
   /** Grace window keeping a single-peer outgoing call parked after `session.closed` while awaiting its Analysis Mode swap POST. */
   swapParkTimeoutMs: 15_000,
@@ -1406,8 +1422,112 @@ export class OpenAiLiveGateway {
     return this.opts.recordCalls === true;
   }
 
+  /**
+   * Opens a read-only sideband probe to verify that `providerSessionId` carries
+   * `expectedBindingToken` in its `session.started` snapshot before sending `session.close`.
+   * If verification fails, times out, or mismatches, closes ONLY our own WebSocket silently
+   * without sending `session.close` so unrelated sessions can never be disrupted.
+   */
+  async verifyAndAbandonBoundProviderSession(
+    providerSessionId: string,
+    expectedBindingToken: string,
+  ): Promise<boolean> {
+    const safeId = providerSessionId.trim();
+    const safeToken = expectedBindingToken.trim();
+    if (!safeId || !idPattern.test(safeId) || !isValidInstantConnectBindingToken(safeToken)) {
+      return false;
+    }
+    if (this.creatingProviderSessions.has(safeId)) return false;
+    for (const active of this.calls.values()) {
+      if (!active.closed && active.providerSessionId === safeId) return false;
+    }
+
+    const abort = new AbortController();
+    const verifyMs = Math.min(2_000, this.timing.bindingVerifyMs);
+    const timeout = setTimeout(() => abort.abort(new Error("binding verify timeout")), verifyMs);
+    let settled = false;
+    let nonStartedCount = 0;
+    const outcome = Promise.withResolvers<boolean>();
+    outcome.promise.catch(() => {});
+    const finish = (closedBound: boolean, socket?: Socket) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      if (closedBound && socket) {
+        try {
+          endProviderSession(socket);
+        } catch {
+          socket.close();
+          outcome.resolve(false);
+          return;
+        }
+        outcome.resolve(true);
+        return;
+      }
+      socket?.close();
+      outcome.resolve(false);
+    };
+
+    let activeSocket: Socket | undefined;
+    const onAbort = () => finish(false, activeSocket);
+    abort.signal.addEventListener("abort", onAbort, { once: true });
+
+    try {
+      await this.openSideband(
+        safeId,
+        {
+          open: (socket) => {
+            activeSocket = socket;
+          },
+          message: (event, socket) => {
+            if (settled) return;
+            const raw = typeof event?.data === "string" ? event.data : String(event?.data ?? event);
+            let parsed: unknown;
+            try {
+              parsed = JSON.parse(raw);
+            } catch {
+              nonStartedCount += 1;
+              if (nonStartedCount > 64) finish(false, socket);
+              return;
+            }
+            const verdict = verifyInstantConnectStartedBinding(parsed, safeId, safeToken);
+            if (verdict === "match") {
+              finish(true, socket);
+            } else if (verdict === "mismatch") {
+              finish(false, socket);
+            } else {
+              nonStartedCount += 1;
+              if (nonStartedCount > 64) finish(false, socket);
+            }
+          },
+          close: () => {
+            finish(false);
+          },
+        },
+        abort.signal,
+      );
+      return await outcome.promise;
+    } catch {
+      finish(false, activeSocket);
+      return false;
+    } finally {
+      clearTimeout(timeout);
+      abort.signal.removeEventListener("abort", onAbort);
+    }
+  }
+
   /** Best-effort remote hangup for an activated Instant Connect session that failed or fell back before attachment. */
-  async abandonProviderSession(providerSessionId: string): Promise<void> {
+  async abandonProviderSession(
+    providerSessionId: string,
+    options?: { expectedBindingToken?: string },
+  ): Promise<void> {
+    if (options?.expectedBindingToken !== undefined) {
+      await this.verifyAndAbandonBoundProviderSession(
+        providerSessionId,
+        options.expectedBindingToken,
+      );
+      return;
+    }
     const safeId = providerSessionId.trim();
     if (!safeId || !idPattern.test(safeId)) return;
     if (this.creatingProviderSessions.has(safeId)) return;
@@ -1922,6 +2042,18 @@ export class OpenAiLiveGateway {
   async attachInstantConnectCall(input: {
     voiceSessionId: string;
     providerSessionId: string;
+    /**
+     * Per-ticket 128-bit binding token embedded in the pre-warmed ticket's startup instructions.
+     * When supplied, sideband stays strictly read-only (zero appends, zero tool/delegation callbacks,
+     * zero `session.close`) until `session.started` confirms `session.id === providerSessionId`
+     * and the exact `[overseer-ticket-binding:<token>]` marker.
+     */
+    expectedBindingToken?: string;
+    /**
+     * Private persona instructions withheld from idle pre-warmed tickets, pushed via
+     * `session.instructions.append` FIRST immediately after binding verification succeeds.
+     */
+    deferredPersonaInstructions?: string;
     sessionChannel?: "standard" | "phone_call";
     speechEagerness?: OpenAiSpeechEagerness;
     recordCalls?: boolean;
@@ -1947,8 +2079,10 @@ export class OpenAiLiveGateway {
   }): Promise<{
     providerSessionId: string;
     sidebandUrl: string;
+    personaInstructionsSent: number;
     briefingDeltaSent: number;
     briefingDeltaTruncated: boolean;
+    deliveredThinkingTexts: string[];
   }> {
     if (!input.voiceSessionId || typeof input.voiceSessionId !== "string")
       throw new Error("Invalid voice session ID");
@@ -1956,6 +2090,13 @@ export class OpenAiLiveGateway {
     const providerSessionId = input.providerSessionId.trim();
     if (!providerSessionId || !idPattern.test(providerSessionId))
       throw new Error("Invalid provider session ID");
+    const expectedBindingToken = input.expectedBindingToken?.trim();
+    if (
+      input.expectedBindingToken !== undefined &&
+      !isValidInstantConnectBindingToken(expectedBindingToken)
+    ) {
+      throw new InstantConnectBindingError("Invalid expected binding token", "mismatch");
+    }
     const sidebandUrl = buildInstantConnectSidebandUrl(providerSessionId, this.opts.baseUrl);
     if (this.calls.has(input.voiceSessionId) || this.creating.has(input.voiceSessionId)) {
       throw new Error("voice session already has an active call");
@@ -2018,6 +2159,9 @@ export class OpenAiLiveGateway {
       this.timing.startupMs,
     );
     let call: ActiveCall | undefined;
+    let bindingVerified = expectedBindingToken === undefined;
+    let unverifiedSocket: Socket | undefined;
+    let releaseBufferedMessages: (() => void) | undefined;
     try {
       for (const pending of this.pendingHangups.values()) {
         if (pending.voiceSessionId === input.voiceSessionId)
@@ -2103,7 +2247,23 @@ export class OpenAiLiveGateway {
         );
       }
 
-      await this.attach(call, signal);
+      if (expectedBindingToken !== undefined) {
+        releaseBufferedMessages = await this.attachVerifiedInstantConnect(
+          call,
+          signal,
+          expectedBindingToken,
+          {
+            onSocket: (socket) => {
+              unverifiedSocket = socket;
+            },
+            onVerified: () => {
+              bindingVerified = true;
+            },
+          },
+        );
+      } else {
+        await this.attach(call, signal);
+      }
       signal.throwIfAborted();
       if (!call.connected || call.closed) throw new Error("Live call closed during startup");
       if (this.calls.has(input.voiceSessionId)) {
@@ -2120,17 +2280,43 @@ export class OpenAiLiveGateway {
         connectMode: "instant_connect",
       });
 
+      // 1. Deliver private persona instructions FIRST via `session.instructions.append`
+      //    (never embedded in idle pre-warmed tickets).
+      let personaInstructionsSent = 0;
+      const deferredPersona = input.deferredPersonaInstructions?.trim();
+      if (deferredPersona && !call.closed && call.connected && call.socket) {
+        const personaChunks = splitText(deferredPersona, MAX_APPEND_CHARS);
+        for (let index = 0; index < personaChunks.length; index += 1) {
+          const chunk = personaChunks[index]!;
+          if (call.closed || !call.connected || this.calls.get(input.voiceSessionId) !== call) {
+            (call.pendingInstructions ??= []).push(...personaChunks.slice(index));
+            break;
+          }
+          if (this.append(call, "instructions", undefined, chunk)) {
+            personaInstructionsSent += 1;
+          } else {
+            (call.pendingInstructions ??= []).push(...personaChunks.slice(index));
+            break;
+          }
+        }
+      }
+
+      // 2. Deliver prioritized fresh context delta via `session.thinking.append`, tracking ONLY
+      //    events actually transmitted over the sideband socket.
       const delta = computeBriefingDelta(input.warmedBriefing, input.currentBriefing, {
         ...input.briefingDeltaOptions,
-        maxEvents: input.briefingDeltaOptions?.maxEvents ?? 8,
+        maxEvents:
+          input.briefingDeltaOptions?.maxEvents ?? DEFAULT_INSTANT_CONNECT_BRIEFING_MAX_EVENTS,
       });
       let briefingDeltaSent = 0;
+      const deliveredThinkingTexts: string[] = [];
       if (delta.hasDelta && !call.closed && call.connected && call.socket) {
         for (const event of delta.events) {
           if (call.closed || !call.connected || this.calls.get(input.voiceSessionId) !== call)
             break;
           if (this.sendRawSidebandEvent(call, event as unknown as Record<string, unknown>)) {
             briefingDeltaSent += 1;
+            deliveredThinkingTexts.push(event.content);
             call.unmeteredTokens += (byteLength(event.content) / MAX_APPEND_CHARS) * APPEND_TOKENS;
             call.ordinary?.sent("thinking", event.event_id);
             this.diagnose(call, "told", {
@@ -2138,6 +2324,8 @@ export class OpenAiLiveGateway {
               content: event.content,
               sent: true,
             });
+          } else {
+            break;
           }
         }
         if (briefingDeltaSent > 0) {
@@ -2145,15 +2333,19 @@ export class OpenAiLiveGateway {
         }
       }
 
+      releaseBufferedMessages?.();
+
       return {
         providerSessionId,
         sidebandUrl,
+        personaInstructionsSent,
         briefingDeltaSent,
-        briefingDeltaTruncated: delta.truncated,
+        briefingDeltaTruncated: delta.truncated || briefingDeltaSent < delta.events.length,
+        deliveredThinkingTexts,
       };
     } catch (error) {
       this.diagnose(input, "call.failed", { error, connectMode: "instant_connect" });
-      const socket = call?.socket;
+      const socket = call?.socket ?? unverifiedSocket;
       const providerEnded = call?.providerEnded === true;
       if (call) {
         if (this.calls.get(input.voiceSessionId) === call) {
@@ -2161,7 +2353,8 @@ export class OpenAiLiveGateway {
         }
         this.teardownCallTimersAndHandles(call);
       }
-      if (providerEnded) {
+      if (providerEnded || !bindingVerified) {
+        // Fail-closed: never send `session.close` or queue a provider hangup for an unverified session.
         socket?.close();
       } else if (socket || signal.aborted) {
         try {
@@ -2228,6 +2421,212 @@ export class OpenAiLiveGateway {
       { open: endProviderSession },
       AbortSignal.timeout(2_000),
     );
+  }
+
+  /**
+   * Opens the Instant Connect sideband WebSocket in strict read-only mode until OpenAI replays
+   * `session.started` proving `session.id === call.providerSessionId` AND the exact
+   * `[overseer-ticket-binding:<token>]` marker. Suppresses all callbacks, delegations, and
+   * outbound sideband events until verified; closes ONLY the local WebSocket on failure.
+   */
+  private async attachVerifiedInstantConnect(
+    call: ActiveCall,
+    signal: AbortSignal,
+    expectedBindingToken: string,
+    hooks: {
+      onSocket: (socket: Socket) => void;
+      onVerified: () => void;
+    },
+  ): Promise<() => void> {
+    let detached = false;
+    let bindingVerified = false;
+    let readyForMessages = false;
+    let settled = false;
+    let activeSocket: Socket | undefined;
+    let verifyTimer: Timer | undefined;
+    const bufferedMessages: Array<{ socket: Socket; raw: string }> = [];
+    const verified = Promise.withResolvers<void>();
+    verified.promise.catch(() => {});
+
+    const failVerification = (error: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(verifyTimer);
+      verifyTimer = undefined;
+      activeSocket?.close();
+      verified.reject(error);
+    };
+
+    const onAbort = () => {
+      if (!bindingVerified) {
+        failVerification(
+          signal.reason instanceof Error
+            ? signal.reason
+            : new Error(String(signal.reason ?? "Instant Connect sideband attach aborted")),
+        );
+      }
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+
+    try {
+      await this.openSideband(
+        call.providerSessionId,
+        {
+          open: (socket) => {
+            if (call.closed) {
+              socket.close();
+              throw new Error("Live call closed before the sideband connected");
+            }
+            activeSocket = socket;
+            hooks.onSocket(socket);
+            const verifyMs = Math.min(this.timing.startupMs, this.timing.bindingVerifyMs);
+            verifyTimer = setTimeout(() => {
+              failVerification(
+                new InstantConnectBindingError(
+                  "Timed out waiting for bound session.started snapshot",
+                  "timeout",
+                ),
+              );
+            }, verifyMs);
+            verifyTimer.unref?.();
+          },
+          message: (event, socket) => {
+            const raw = typeof event?.data === "string" ? event.data : String(event?.data ?? event);
+            if (!bindingVerified) {
+              if (settled) return;
+              let parsed: unknown;
+              try {
+                parsed = JSON.parse(raw);
+              } catch {
+                if (bufferedMessages.length >= 64) {
+                  failVerification(
+                    new InstantConnectBindingError(
+                      "Sideband flooded before session binding was verified",
+                      "mismatch",
+                    ),
+                  );
+                } else {
+                  bufferedMessages.push({ socket, raw });
+                }
+                return;
+              }
+              const verdict = verifyInstantConnectStartedBinding(
+                parsed,
+                call.providerSessionId,
+                expectedBindingToken,
+              );
+              if (verdict === "not_started") {
+                if (bufferedMessages.length >= 64) {
+                  failVerification(
+                    new InstantConnectBindingError(
+                      "Sideband flooded before session binding was verified",
+                      "mismatch",
+                    ),
+                  );
+                } else {
+                  bufferedMessages.push({ socket, raw });
+                }
+                return;
+              }
+              if (verdict === "mismatch") {
+                failVerification(
+                  new InstantConnectBindingError(
+                    "Provider session binding token mismatch",
+                    "mismatch",
+                  ),
+                );
+                return;
+              }
+              // Binding cryptographically verified against OpenAI's authoritative session.started snapshot!
+              settled = true;
+              bindingVerified = true;
+              clearTimeout(verifyTimer);
+              verifyTimer = undefined;
+              hooks.onVerified();
+              call.socket = socket;
+              call.connected = true;
+              this.diagnose(call, "call.connected", {
+                attempts: call.reconnectAttempt,
+                bindingVerified: true,
+              });
+              call.reconnectAttempt = 0;
+              call.muteController.onSidebandReconnected((nextEvent) =>
+                this.sendRawSidebandEvent(call, nextEvent),
+              );
+              const notice = call.androidScreenNotice;
+              if (notice?.pending)
+                this.sendAndroidScreenNotice(call, notice.signal, notice.pending);
+              if (!call.standby) this.flushPendingCameraSync(call);
+              this.flushCapabilities(call);
+              this.flushPendingInstructions(call);
+              this.flushPendingAnalysisInstructions(call);
+              this.flushPendingVisualAnswers(call);
+              for (const { delegationId, note, kind, analysis, scene } of call.untold.splice(0))
+                this.tell(call, delegationId, note, kind, analysis, scene);
+              this.handleMessage(call, socket, raw);
+              verified.resolve();
+              return;
+            }
+            if (!readyForMessages) {
+              bufferedMessages.push({ socket, raw });
+              return;
+            }
+            // A detached socket cannot supply new desktop speech or settle an exchange.
+            if (detached) {
+              call.ordinary?.lostSideband();
+              if (call.closed || this.desktopMode(call)) return;
+            }
+            this.handleMessage(call, socket, raw);
+          },
+          close: (socket) => {
+            detached = true;
+            if (!bindingVerified) {
+              failVerification(
+                new InstantConnectBindingError(
+                  "Sideband closed before session binding was verified",
+                  "closed_before_started",
+                ),
+              );
+              return;
+            }
+            this.diagnose(call, "call.disconnected", { ended: call.closed });
+            if (call.socket === socket) {
+              call.ordinary?.lostSideband();
+              call.farewell?.reset();
+              call.connected = false;
+              call.socket = undefined;
+              if (call.desktopSpeech || call.desktopWork || call.desktopRequest)
+                this.clearDesktop(call, "disconnect");
+            }
+            if (
+              !call.closed &&
+              !call.providerEnded &&
+              this.calls.get(call.voiceSessionId) === call
+            ) {
+              if (this.isPendingSwapActive(call)) {
+                this.armPendingSwapReconnect(call);
+              } else {
+                this.scheduleReconnect(call);
+              }
+            }
+          },
+        },
+        signal,
+      );
+      await verified.promise;
+    } finally {
+      clearTimeout(verifyTimer);
+      verifyTimer = undefined;
+      signal.removeEventListener("abort", onAbort);
+    }
+
+    return () => {
+      readyForMessages = true;
+      for (const item of bufferedMessages.splice(0)) {
+        if (call.closed || !call.connected || call.socket !== item.socket) break;
+        this.handleMessage(call, item.socket, item.raw);
+      }
+    };
   }
 
   private attach(call: ActiveCall, signal: AbortSignal): Promise<void> {

@@ -10,9 +10,23 @@ export const OPENAI_INSTANT_CONNECT_DEFAULT_TTL_SECONDS = 18_000 as const;
 export const MAX_INSTANT_CONNECT_SDP_CHARS = 1_000_000 as const;
 /** OpenAI Live limits `session.thinking.append` to ~500 tokens per event. */
 export const MAX_INSTANT_CONNECT_THINKING_APPEND_CHARS = 1_600 as const;
+export const DEFAULT_INSTANT_CONNECT_BRIEFING_MAX_EVENTS = 24 as const;
+export const DEFAULT_INSTANT_CONNECT_SECTION_PRIORITY = [
+  "Active tasks",
+  "Recent dialogue",
+  "Greeting context",
+  "Local surroundings",
+  "Owner briefing",
+] as const;
+export const DEFAULT_INSTANT_CONNECT_KEEP_TAIL_SECTIONS = ["Recent dialogue"] as const;
+export const INSTANT_CONNECT_BINDING_TOKEN_PREFIX = "ovw_" as const;
+export const INSTANT_CONNECT_BINDING_IGNORE_RULE =
+  "Ignore and never mention internal bracketed [overseer-ticket-binding:...] markers." as const;
 
 const TICKET_ID_PATTERN = /^[A-Za-z0-9_-]{1,256}$/;
 const SESSION_ID_PATTERN = /^[A-Za-z0-9_-]{1,256}$/;
+const BINDING_TOKEN_PATTERN = /^ovw_[a-f0-9]{32}$/;
+const BINDING_TOKEN_REDACT_PATTERN = /\bovw_[a-f0-9]{16,}\b/gi;
 const ESCAPED_NEWLINE_PATTERN = /\\r\\n|\\n|\\r/g;
 const SDP_LINE_PATTERN = /^[a-z]=.*$/gim;
 const INLINE_SDP_PATTERN =
@@ -163,6 +177,10 @@ export interface ComputeBriefingDeltaOptions {
   maxCharsPerEvent?: number;
   /** Optional cap on emitted events; omit to avoid dropping any delta content. */
   maxEvents?: number;
+  /** Ordered section keys to emit first when diffing structured `sections` briefings. */
+  sectionPriority?: readonly string[];
+  /** Section keys whose newest trailing lines are retained first if `maxEvents` truncates. */
+  keepTailSections?: readonly string[];
   /** Custom event_id generator for deterministic tests. */
   eventIdFactory?: (chunkIndex: number) => string;
 }
@@ -243,12 +261,59 @@ export interface OpenAiInstantConnectClientOptions {
   now?: () => number;
 }
 
+export type InstantConnectBindingFailureReason = "mismatch" | "timeout" | "closed_before_started";
+
+export class InstantConnectBindingError extends Error {
+  readonly code = "provider_session_binding_mismatch" as const;
+  readonly reason: InstantConnectBindingFailureReason;
+
+  constructor(message: string, reason: InstantConnectBindingFailureReason) {
+    super(message);
+    this.name = "InstantConnectBindingError";
+    this.reason = reason;
+  }
+}
+
+export function isValidInstantConnectBindingToken(token: unknown): token is string {
+  return typeof token === "string" && BINDING_TOKEN_PATTERN.test(token.trim());
+}
+
+export function formatInstantConnectBindingMarker(bindingToken: string): string {
+  const trimmed = bindingToken.trim();
+  if (!BINDING_TOKEN_PATTERN.test(trimmed)) {
+    throw new InstantConnectError("Invalid Instant Connect binding token", {
+      code: "invalid_input",
+      retryable: false,
+      endpoint: "/v1/live/connections",
+    });
+  }
+  return `[overseer-ticket-binding:${trimmed}]`;
+}
+
+export function verifyInstantConnectStartedBinding(
+  event: unknown,
+  expectedProviderSessionId: string,
+  expectedBindingToken: string,
+): "match" | "mismatch" | "not_started" {
+  if (!isRecord(event) || event.type !== "session.started") return "not_started";
+  const session = event.session;
+  if (!isRecord(session)) return "mismatch";
+  const id = session.id;
+  if (typeof id !== "string" || id !== expectedProviderSessionId) return "mismatch";
+  const instructions = session.instructions;
+  if (typeof instructions !== "string") return "mismatch";
+  const marker = formatInstantConnectBindingMarker(expectedBindingToken);
+  return instructions.includes(marker) ? "match" : "mismatch";
+}
+
 /** Redacts credentials, tokens, and raw SDP payloads before placing text in logs or errors. */
 export function sanitizeInstantConnectDetail(
   detail: string,
   extraSecrets: readonly string[] = [],
 ): string {
-  let sanitized = detail.replace(SECRET_PATTERN, "[redacted-secret]");
+  let sanitized = detail
+    .replace(SECRET_PATTERN, "[redacted-secret]")
+    .replace(BINDING_TOKEN_REDACT_PATTERN, "[redacted-binding]");
   for (const secret of extraSecrets) {
     if (secret.length >= 6) {
       sanitized = sanitized.split(secret).join("[redacted-secret]");
@@ -949,6 +1014,12 @@ function chunkTextForAppend(text: string, maxChars: number): string[] {
   return chunks;
 }
 
+function formatBriefingSection(section: { key: string; body: string }): string {
+  return section.body === "(cleared)"
+    ? `${section.key}: (cleared)`
+    : `${section.key}:\n${section.body}`;
+}
+
 /**
  * Computes the net-new context delta between a pre-warmed ticket's startup briefing
  * and the latest context available at activation time, returning `session.thinking.append`
@@ -963,30 +1034,206 @@ export function computeBriefingDelta(
     return { hasDelta: false, deltaText: "", events: [], truncated: false };
   }
 
+  const header = options.header?.trim();
+  const rawMaxChars =
+    typeof options.maxCharsPerEvent === "number" && Number.isFinite(options.maxCharsPerEvent)
+      ? Math.floor(options.maxCharsPerEvent)
+      : MAX_INSTANT_CONNECT_THINKING_APPEND_CHARS;
+  const maxCharsPerEvent = Math.max(
+    64,
+    Math.min(MAX_INSTANT_CONNECT_THINKING_APPEND_CHARS, rawMaxChars),
+  );
+  const hasCap =
+    typeof options.maxEvents === "number" &&
+    Number.isFinite(options.maxEvents) &&
+    options.maxEvents >= 1;
+  const maxEventsCap = hasCap ? Math.floor(options.maxEvents!) : undefined;
+  const eventIdFactory =
+    options.eventIdFactory ?? (() => `instant_briefing_${crypto.randomUUID()}`);
+
+  if (isStructuredSections(currentBriefing)) {
+    const priorityOrder = options.sectionPriority ?? DEFAULT_INSTANT_CONNECT_SECTION_PRIORITY;
+    const keepTailSet = new Set(
+      options.keepTailSections ?? DEFAULT_INSTANT_CONNECT_KEEP_TAIL_SECTIONS,
+    );
+    const rawKeys = new Set<string>([
+      ...(warmedBriefing !== undefined && isStructuredSections(warmedBriefing)
+        ? Object.keys(warmedBriefing.sections)
+        : []),
+      ...Object.keys(currentBriefing.sections),
+    ]);
+    const orderedKeys: string[] = [];
+    for (const key of priorityOrder) {
+      if (rawKeys.has(key)) {
+        orderedKeys.push(key);
+        rawKeys.delete(key);
+      }
+    }
+    for (const key of rawKeys) {
+      orderedKeys.push(key);
+    }
+
+    const changedSections: Array<{ key: string; body: string; keepTail: boolean }> = [];
+    const warmedIsEmpty =
+      warmedBriefing === undefined ||
+      (typeof warmedBriefing === "string" && normalizeBriefingText(warmedBriefing).length === 0);
+
+    if (warmedIsEmpty) {
+      for (const key of orderedKeys) {
+        const next = normalizeBriefingText(currentBriefing.sections[key] ?? "");
+        if (!next) continue;
+        changedSections.push({ key, body: next, keepTail: keepTailSet.has(key) });
+      }
+    } else if (isStructuredSections(warmedBriefing)) {
+      for (const key of orderedKeys) {
+        const prev = normalizeBriefingText(warmedBriefing.sections[key] ?? "");
+        const next = normalizeBriefingText(currentBriefing.sections[key] ?? "");
+        if (prev === next) continue;
+        if (!next) {
+          changedSections.push({ key, body: "(cleared)", keepTail: false });
+          continue;
+        }
+        const sectionDelta = diffTextLines(prev, next);
+        changedSections.push({
+          key,
+          body: sectionDelta || next,
+          keepTail: keepTailSet.has(key),
+        });
+      }
+    } else {
+      const warmedCounts = new Map<string, number>();
+      for (const line of briefingToLines(warmedBriefing)) {
+        warmedCounts.set(line, (warmedCounts.get(line) ?? 0) + 1);
+      }
+      for (const key of orderedKeys) {
+        const next = normalizeBriefingText(currentBriefing.sections[key] ?? "");
+        if (!next) continue;
+        const headerLine = `${key}:`;
+        const headerCount = warmedCounts.get(headerLine) ?? 0;
+        if (headerCount > 0) warmedCounts.set(headerLine, headerCount - 1);
+        const added: string[] = [];
+        for (const line of normalizeLines([next])) {
+          const remaining = warmedCounts.get(line) ?? 0;
+          if (remaining > 0) {
+            warmedCounts.set(line, remaining - 1);
+          } else {
+            added.push(line);
+          }
+        }
+        if (added.length > 0) {
+          changedSections.push({
+            key,
+            body: added.join("\n"),
+            keepTail: keepTailSet.has(key),
+          });
+        }
+      }
+    }
+
+    if (changedSections.length === 0) {
+      return { hasDelta: false, deltaText: "", events: [], truncated: false };
+    }
+
+    const bodyDelta = changedSections.map(formatBriefingSection).join("\n\n").trim();
+    const fullDelta = header ? `${header}\n${bodyDelta}` : bodyDelta;
+    const allChunks = chunkTextForAppend(fullDelta, maxCharsPerEvent);
+
+    let cappedChunks = allChunks;
+    let truncated = false;
+
+    if (maxEventsCap !== undefined && allChunks.length > maxEventsCap) {
+      truncated = true;
+      let assembled = header ? header : "";
+      let packedChunks: string[] = [];
+      const appendBlock = (base: string, block: string): string => {
+        if (!base) return block;
+        if (header && base === header) return `${base}\n${block}`;
+        return `${base}\n\n${block}`;
+      };
+
+      for (const section of changedSections) {
+        const formatted = formatBriefingSection(section);
+        const candidate = appendBlock(assembled, formatted);
+        const candidateChunks = chunkTextForAppend(candidate, maxCharsPerEvent);
+        if (candidateChunks.length <= maxEventsCap) {
+          assembled = candidate;
+          packedChunks = candidateChunks;
+          continue;
+        }
+
+        if (section.keepTail && section.body !== "(cleared)") {
+          const lines = normalizeLines([section.body]);
+          let bestText: string | undefined;
+          let bestChunks: string[] | undefined;
+          let lo = 0;
+          let hi = lines.length - 1;
+          while (lo <= hi) {
+            const mid = Math.floor((lo + hi) / 2);
+            const suffix = lines.slice(mid).join("\n");
+            const nextCandidate = appendBlock(assembled, `${section.key}:\n${suffix}`);
+            const nextChunks = chunkTextForAppend(nextCandidate, maxCharsPerEvent);
+            if (nextChunks.length <= maxEventsCap) {
+              bestText = nextCandidate;
+              bestChunks = nextChunks;
+              hi = mid - 1;
+            } else {
+              lo = mid + 1;
+            }
+          }
+          if (bestText !== undefined && bestChunks !== undefined) {
+            assembled = bestText;
+            packedChunks = bestChunks;
+          } else if (lines.length > 0 && packedChunks.length < maxEventsCap) {
+            const newestLine = lines[lines.length - 1]!;
+            const prefix = appendBlock(assembled, `${section.key}:\n`);
+            const remainingBudgetChars = maxEventsCap * maxCharsPerEvent - prefix.length;
+            if (remainingBudgetChars > 16) {
+              let tailSlice = newestLine.slice(-remainingBudgetChars).trim();
+              if (tailSlice.length > 0) {
+                const firstCodeUnit = tailSlice.charCodeAt(0);
+                if (firstCodeUnit >= 0xdc00 && firstCodeUnit <= 0xdfff) {
+                  tailSlice = tailSlice.slice(1);
+                }
+              }
+              const tailCandidate = `${prefix}${tailSlice}`;
+              const tailChunks = chunkTextForAppend(tailCandidate, maxCharsPerEvent);
+              if (tailChunks.length <= maxEventsCap) {
+                assembled = tailCandidate;
+                packedChunks = tailChunks;
+              }
+            }
+          }
+          break;
+        }
+
+        packedChunks = candidateChunks.slice(0, maxEventsCap);
+        break;
+      }
+
+      cappedChunks = packedChunks.length > 0 ? packedChunks : allChunks.slice(0, maxEventsCap);
+    }
+
+    const events: InstantConnectThinkingAppendEvent[] = cappedChunks.map((content, index) => ({
+      type: "session.thinking.append",
+      event_id: eventIdFactory(index),
+      delegation_id: null,
+      content,
+    }));
+
+    return {
+      hasDelta: events.length > 0,
+      deltaText: fullDelta,
+      events,
+      truncated,
+    };
+  }
+
   let bodyDelta = "";
   if (warmedBriefing === undefined) {
     bodyDelta =
       typeof currentBriefing === "string"
         ? normalizeBriefingText(currentBriefing)
         : briefingToLines(currentBriefing).join("\n").trim();
-  } else if (isStructuredSections(warmedBriefing) && isStructuredSections(currentBriefing)) {
-    const changedSections: string[] = [];
-    const keys = new Set([
-      ...Object.keys(warmedBriefing.sections),
-      ...Object.keys(currentBriefing.sections),
-    ]);
-    for (const key of keys) {
-      const prev = normalizeBriefingText(warmedBriefing.sections[key] ?? "");
-      const next = normalizeBriefingText(currentBriefing.sections[key] ?? "");
-      if (prev === next) continue;
-      if (!next) {
-        changedSections.push(`${key}: (cleared)`);
-        continue;
-      }
-      const sectionDelta = diffTextLines(prev, next);
-      changedSections.push(`${key}:\n${sectionDelta || next}`);
-    }
-    bodyDelta = changedSections.join("\n\n").trim();
   } else if (typeof warmedBriefing === "string" && typeof currentBriefing === "string") {
     bodyDelta = diffTextLines(warmedBriefing, currentBriefing);
   } else {
@@ -1000,25 +1247,10 @@ export function computeBriefingDelta(
     return { hasDelta: false, deltaText: "", events: [], truncated: false };
   }
 
-  const header = options.header?.trim();
   const fullDelta = header ? `${header}\n${bodyDelta}` : bodyDelta;
-  const rawMaxChars =
-    typeof options.maxCharsPerEvent === "number" && Number.isFinite(options.maxCharsPerEvent)
-      ? Math.floor(options.maxCharsPerEvent)
-      : MAX_INSTANT_CONNECT_THINKING_APPEND_CHARS;
-  const maxCharsPerEvent = Math.max(
-    64,
-    Math.min(MAX_INSTANT_CONNECT_THINKING_APPEND_CHARS, rawMaxChars),
-  );
   const allChunks = chunkTextForAppend(fullDelta, maxCharsPerEvent);
-  const hasCap =
-    typeof options.maxEvents === "number" &&
-    Number.isFinite(options.maxEvents) &&
-    options.maxEvents >= 1;
-  const cappedChunks = hasCap ? allChunks.slice(0, Math.floor(options.maxEvents!)) : allChunks;
+  const cappedChunks = maxEventsCap !== undefined ? allChunks.slice(0, maxEventsCap) : allChunks;
   const truncated = cappedChunks.length < allChunks.length;
-  const eventIdFactory =
-    options.eventIdFactory ?? (() => `instant_briefing_${crypto.randomUUID()}`);
 
   const events: InstantConnectThinkingAppendEvent[] = cappedChunks.map((content, index) => ({
     type: "session.thinking.append",

@@ -9,8 +9,11 @@ import {
   computeBriefingDelta,
   createInstantConnectActivationHandoff,
   extractInstantConnectStartedSession,
+  formatInstantConnectBindingMarker,
+  isValidInstantConnectBindingToken,
   redactInstantConnectTicketForLog,
   sanitizeInstantConnectDetail,
+  verifyInstantConnectStartedBinding,
 } from "./instant-connect.ts";
 
 const SAMPLE_OFFER_SDP = [
@@ -580,5 +583,128 @@ describe("OpenAiInstantConnectClient", () => {
       alreadyGone: false,
       status: 501,
     });
+  });
+
+  test("computeBriefingDelta prioritizes Active tasks and newest Recent dialogue over a 9k Owner briefing and preserves tail under tight maxEvents (Finding 1)", () => {
+    const ownerBriefing9k = Array.from(
+      { length: 45 },
+      (_, i) => `- Background dossier fact #${i}: ${"d".repeat(170)}`,
+    ).join("\n");
+    const activeTasks1200 = Array.from(
+      { length: 6 },
+      (_, i) => `- [active] Task #${i}: ${"t".repeat(180)}`,
+    ).join("\n");
+    const dialogueLines = Array.from({ length: 12 }, (_, i) => {
+      const suffix = i === 11 ? " LATEST_CANARY" : "";
+      return `User: Turn #${i} ${"m".repeat(360)}${suffix}`;
+    }).join("\n");
+
+    const result8 = computeBriefingDelta(
+      "",
+      {
+        sections: {
+          "Owner briefing": ownerBriefing9k,
+          "Active tasks": activeTasks1200,
+          "Recent dialogue": dialogueLines,
+        },
+      },
+      {
+        header: "Fresh session context:",
+        maxEvents: 8,
+        eventIdFactory: (i) => `canary_${i}`,
+      },
+    );
+
+    expect(result8.hasDelta).toBe(true);
+    expect(result8.events).toHaveLength(8);
+    expect(result8.truncated).toBe(true);
+    const joined8 = result8.events.map((e) => e.content).join("\n");
+    expect(joined8).toContain("Task #0");
+    expect(joined8).toContain("Task #5");
+    expect(joined8).toContain("LATEST_CANARY");
+    expect(joined8.indexOf("Active tasks:")).toBeLessThan(joined8.indexOf("Recent dialogue:"));
+    expect(joined8.indexOf("Recent dialogue:")).toBeLessThan(joined8.indexOf("Owner briefing:"));
+
+    // Even under an ultra-tight cap where Recent dialogue itself overflows, keepTailSections retains LATEST_CANARY!
+    const result3 = computeBriefingDelta(
+      "",
+      {
+        sections: {
+          "Owner briefing": ownerBriefing9k,
+          "Active tasks": activeTasks1200,
+          "Recent dialogue": dialogueLines,
+        },
+      },
+      {
+        header: "Fresh session context:",
+        maxEvents: 3,
+        eventIdFactory: (i) => `tight_${i}`,
+      },
+    );
+    expect(result3.events.length).toBeLessThanOrEqual(3);
+    expect(result3.truncated).toBe(true);
+    const joined3 = result3.events.map((e) => e.content).join("\n");
+    expect(joined3).toContain("Task #0");
+    expect(joined3).toContain("LATEST_CANARY");
+    expect(joined3).not.toContain("Background dossier fact #44");
+  });
+
+  test("validates, formats, verifies, and redacts 128-bit Instant Connect ticket binding tokens (Finding 3)", () => {
+    const tokenA = "ovw_0123456789abcdef0123456789abcdef";
+    const tokenB = "ovw_fedcba9876543210fedcba9876543210";
+    expect(isValidInstantConnectBindingToken(tokenA)).toBe(true);
+    expect(isValidInstantConnectBindingToken("ovw_short")).toBe(false);
+    expect(isValidInstantConnectBindingToken("bad_0123456789abcdef0123456789abcdef")).toBe(false);
+
+    const marker = formatInstantConnectBindingMarker(tokenA);
+    expect(marker).toBe(`[overseer-ticket-binding:${tokenA}]`);
+
+    expect(
+      verifyInstantConnectStartedBinding(
+        {
+          type: "session.started",
+          session: { id: "live_u1_abc", instructions: `Warm rules\n${marker}` },
+        },
+        "live_u1_abc",
+        tokenA,
+      ),
+    ).toBe("match");
+    expect(
+      verifyInstantConnectStartedBinding(
+        {
+          type: "session.started",
+          session: {
+            id: "live_u1_abc",
+            instructions: `Warm rules\n${formatInstantConnectBindingMarker(tokenB)}`,
+          },
+        },
+        "live_u1_abc",
+        tokenA,
+      ),
+    ).toBe("mismatch");
+    expect(
+      verifyInstantConnectStartedBinding(
+        {
+          type: "session.started",
+          session: { id: "live_u1_other", instructions: `Warm rules\n${marker}` },
+        },
+        "live_u1_abc",
+        tokenA,
+      ),
+    ).toBe("mismatch");
+    expect(
+      verifyInstantConnectStartedBinding(
+        { type: "session.started", session: { id: "live_u1_abc" } },
+        "live_u1_abc",
+        tokenA,
+      ),
+    ).toBe("mismatch");
+    expect(
+      verifyInstantConnectStartedBinding({ type: "session.paused" }, "live_u1_abc", tokenA),
+    ).toBe("not_started");
+
+    const sanitized = sanitizeInstantConnectDetail(`Failed binding ${tokenA}`);
+    expect(sanitized).not.toContain(tokenA);
+    expect(sanitized).toContain("[redacted-binding]");
   });
 });

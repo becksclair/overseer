@@ -1,5 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import type { OperatorContract, OperatorManagerContract } from "@overseer/operator-contract";
+import { loadBundledPersonas, PersonaRegistry } from "@overseer/personas";
+import { DEFAULT_VOICE_SETTINGS } from "@overseer/protocol";
+import {
+  formatInstantConnectBindingMarker,
+  OpenAiLiveGateway,
+  type FunctionCall,
+} from "@overseer/provider-openai";
 import {
   InstantConnectManager,
   type InstantConnectClientLike,
@@ -7,6 +14,42 @@ import {
 } from "./instant-connect-manager.ts";
 import { Ledger } from "./ledger.ts";
 import { createOperatorRuntime } from "./runtime.ts";
+
+class FakeWireSidebandSocket {
+  readonly sent: Record<string, unknown>[] = [];
+  closed = false;
+  readonly #handlers = new Map<string, Set<(...args: any[]) => void>>();
+  #opened = false;
+
+  on(event: string, callback: (...args: any[]) => void): void {
+    let set = this.#handlers.get(event);
+    if (!set) {
+      set = new Set();
+      this.#handlers.set(event, set);
+    }
+    set.add(callback);
+    if (!this.#opened && event === "open") {
+      this.#opened = true;
+      queueMicrotask(() => this.emit("open"));
+    }
+  }
+
+  emit(event: string, ...args: any[]): void {
+    for (const handler of this.#handlers.get(event) ?? []) {
+      handler(...args);
+    }
+  }
+
+  send(data: string): void {
+    this.sent.push(JSON.parse(data) as Record<string, unknown>);
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.emit("close");
+  }
+}
 
 const closers: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -1574,5 +1617,549 @@ describe("Control daemon Instant Connect wiring", () => {
     expect(fakeClient.revoked).toContain(desktopTicket);
     expect(fakeClient.revoked).toContain(ipadTicket);
     expect(instantConnect.listSessionTickets("shared-parent-1")).toEqual([]);
+  });
+
+  test("Finding 1 & 2 end-to-end wire: strips persona.raw.live from warm ticket, delivers it FIRST via session.instructions.append, guarantees LATEST_CANARY on session.thinking.append over 9k dossier, and never marks unsent fingerprints delivered", async () => {
+    const bundled = loadBundledPersonas();
+    const sky = bundled.get("sky");
+    const customPersonas = new PersonaRegistry([
+      bundled.get("base"),
+      {
+        ...sky,
+        raw: {
+          ...sky.raw,
+          live: `${sky.raw.live}\nPRIVATE_PERSONA_SENTINEL_BEX_991`,
+        },
+      },
+    ]);
+    const ledger = new Ledger(":memory:", DEFAULT_VOICE_SETTINGS, customPersonas);
+    const fakeClient = fakeInstantConnectClient();
+    const instantConnect = new InstantConnectManager({ client: fakeClient.client });
+    const socketsBySession = new Map<string, FakeWireSidebandSocket[]>();
+    const sessionInstructionsByProviderId = new Map<string, string>();
+    let failThinkingAfter = Number.POSITIVE_INFINITY;
+    const backgroundAdds: Array<{ brief: string }> = [];
+
+    const gateway = new OpenAiLiveGateway({
+      apiKey: "sk-live-test-key",
+      onFunctionCall() {},
+      onError() {},
+      socketFactory: async (url) => {
+        const sid = url.split("/sessions/")[1]?.split("/attach")[0] ?? "unknown";
+        const socket = new FakeWireSidebandSocket();
+        let thinkingCount = 0;
+        const origSend = socket.send.bind(socket);
+        socket.send = (data: string) => {
+          const parsed = JSON.parse(data) as { type?: string };
+          if (parsed.type === "session.thinking.append") {
+            thinkingCount += 1;
+            if (thinkingCount > failThinkingAfter) {
+              throw new Error("simulated partial send disconnect");
+            }
+          }
+          origSend(data);
+        };
+        const list = socketsBySession.get(sid) ?? [];
+        list.push(socket);
+        socketsBySession.set(sid, list);
+        setTimeout(() => {
+          if (socket.closed) return;
+          const instructions = sessionInstructionsByProviderId.get(sid);
+          if (instructions !== undefined) {
+            socket.emit("message", {
+              data: JSON.stringify({
+                type: "session.started",
+                session: { id: sid, instructions },
+              }),
+            });
+          }
+        }, 0);
+        return socket;
+      },
+    });
+    const origAddBackground = gateway.addBackground.bind(gateway);
+    gateway.addBackground = (input) => {
+      backgroundAdds.push({ brief: input.brief });
+      return origAddBackground(input);
+    };
+
+    const bigPersonalRef = Array.from(
+      { length: 45 },
+      (_, i) => `- Personal dossier line #${i}: ${"p".repeat(165)}`,
+    ).join("\n");
+    const deliveredMemory = "DELIVERED_MEMORY_CANARY: Bex drinks cortados every morning.";
+    const truncatedMemory =
+      "TRUNCATED_MEMORY_CANARY: Secret garage keypad code rotated on Friday evening.";
+
+    const runtime = await createOperatorRuntime({
+      port: 0,
+      ledger,
+      operators: fakeOperators(),
+      instantConnect,
+      liveContextFixture: {
+        personalReferenceText: bigPersonalRef,
+        learnedProcedures: [],
+        hindsightStartupMemories: [
+          { text: deliveredMemory, domain: "private:kate" },
+          { text: truncatedMemory, domain: "private:kate" },
+        ],
+        hindsightRecallEntries: [
+          {
+            keywords: ["cortados", "delivered"],
+            text: deliveredMemory,
+            domain: "private:kate",
+          },
+          {
+            keywords: ["garage", "keypad", "truncated"],
+            text: truncatedMemory,
+            domain: "private:kate",
+          },
+        ],
+        calendarEvents: [],
+        t3Threads: [],
+        reminders: [],
+        seededEpisodes: [],
+      },
+      authenticate: (request) =>
+        request.headers.get("authorization") === "Bearer admin" ? { kind: "admin" } : false,
+      openAiRealtime: gateway,
+    });
+    closers.push(async () => {
+      await runtime.close();
+      gateway.closeAll();
+    });
+
+    // --- Part A: Exact 9k Owner briefing + 1.2k Active tasks + 12 ~390-char dialogue lines ending LATEST_CANARY ---
+    const desktopA = await connectSession(runtime.port!, {
+      token: "admin",
+      sessionId: "desktop-canary-wire",
+      owner: "desktop",
+      clientId: "desktop-main",
+    });
+
+    // Seed ~1.2k Active tasks.
+    for (let i = 0; i < 6; i += 1) {
+      ledger.appendEvent("desktop-canary-wire", desktopA.epoch, {
+        eventId: crypto.randomUUID(),
+        source: "operator",
+        ingestionPolicy: "eligible",
+        taskId: `task-canary-${i}`,
+        type: "TaskAccepted",
+        payload: { title: `Active task #${i}: ${"t".repeat(175)}` },
+      });
+    }
+    // Seed 12 distinct ~390-char dialogue lines ending with LATEST_CANARY.
+    for (let i = 0; i < 12; i += 1) {
+      const suffix = i === 11 ? " LATEST_CANARY" : "";
+      ledger.appendEvent("desktop-canary-wire", desktopA.epoch, {
+        eventId: crypto.randomUUID(),
+        source: "openai",
+        ingestionPolicy: "eligible",
+        type: "UserTurnFinal",
+        payload: { turnId: `turn-canary-${i}`, text: `Turn #${i} ${"m".repeat(360)}${suffix}` },
+      });
+    }
+
+    const warmA = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/connections`, {
+      method: "POST",
+      headers: { Authorization: "Bearer admin", "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sessionId: "desktop-canary-wire",
+        sdp: "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n",
+        dcid: 4,
+        surface: "desktop",
+      }),
+    });
+    expect(warmA.status).toBe(201);
+    const warmABody = (await warmA.json()) as Record<string, unknown>;
+    const ticketA = String(warmABody.ticketId);
+    // Binding token must NEVER be returned in HTTP warmup response!
+    expect(JSON.stringify(warmABody)).not.toContain("ovw_");
+
+    // Pre-warmed POST /v1/live/connections payload must contain ZERO private persona, briefing, dialogue, or tasks!
+    const createdWarmSessionA = fakeClient.created.at(-1)?.session ?? {};
+    const warmInstructionsA = String(createdWarmSessionA.instructions ?? "");
+    expect(JSON.stringify(createdWarmSessionA)).not.toContain("PRIVATE_PERSONA_SENTINEL_BEX_991");
+    expect(JSON.stringify(createdWarmSessionA)).not.toContain("LATEST_CANARY");
+    expect(JSON.stringify(createdWarmSessionA)).not.toContain("Personal dossier line");
+    expect(JSON.stringify(createdWarmSessionA)).not.toContain("Active task #0");
+    expect(warmInstructionsA).toMatch(/\[overseer-ticket-binding:ovw_[a-f0-9]{32}\]/);
+
+    // Simulate OpenAI activating ticketA -> provider session carries exact warmed instructions.
+    sessionInstructionsByProviderId.set("sess_canary_wire_a", warmInstructionsA);
+
+    const activateA = await fetch(
+      `http://127.0.0.1:${runtime.port}/v1/openai/connections/activate`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer admin",
+          "x-client-id": "desktop-main",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          sessionId: "desktop-canary-wire",
+          connectionEpoch: desktopA.epoch,
+          ticketId: ticketA,
+          providerSessionId: "sess_canary_wire_a",
+          surface: "desktop",
+        }),
+      },
+    );
+    expect(activateA.status).toBe(200);
+    expect(((await activateA.json()) as { ok: boolean }).ok).toBe(true);
+
+    const socketA = socketsBySession.get("sess_canary_wire_a")!.at(-1)!;
+    const firstInstrIdx = socketA.sent.findIndex((e) => e.type === "session.instructions.append");
+    const firstThinkIdx = socketA.sent.findIndex((e) => e.type === "session.thinking.append");
+    expect(firstInstrIdx).toBeGreaterThanOrEqual(0);
+    expect(firstThinkIdx).toBeGreaterThan(firstInstrIdx);
+
+    const instrJoined = socketA.sent
+      .filter((e) => e.type === "session.instructions.append")
+      .map((e) => String(e.content ?? ""))
+      .join("\n");
+    expect(instrJoined).toContain("PRIVATE_PERSONA_SENTINEL_BEX_991");
+
+    const thinkingFrames = socketA.sent.filter((e) => e.type === "session.thinking.append");
+    expect(thinkingFrames.length).toBeGreaterThan(0);
+    const thinkingJoined = thinkingFrames.map((e) => String(e.content ?? "")).join("\n");
+    expect(thinkingJoined).toContain("LATEST_CANARY");
+    expect(thinkingJoined).toContain("Active task #0");
+    expect(thinkingJoined.indexOf("Active tasks:")).toBeLessThan(
+      thinkingJoined.indexOf("Recent dialogue:"),
+    );
+    expect(thinkingJoined.indexOf("Recent dialogue:")).toBeLessThan(
+      thinkingJoined.indexOf("Owner briefing:"),
+    );
+
+    // --- Part B: Partial send / truncation MUST NOT falsely mark unsent fingerprints as delivered ---
+    const desktopB = await connectSession(runtime.port!, {
+      token: "admin",
+      sessionId: "desktop-partial-fp",
+      owner: "desktop",
+      clientId: "desktop-main-b",
+    });
+    for (let i = 0; i < 6; i += 1) {
+      ledger.appendEvent("desktop-partial-fp", desktopB.epoch, {
+        eventId: crypto.randomUUID(),
+        source: "openai",
+        ingestionPolicy: "eligible",
+        type: "UserTurnFinal",
+        payload: { turnId: `turn-fp-${i}`, text: `Dialogue padding #${i} ${"z".repeat(320)}` },
+      });
+    }
+    const warmB = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/connections`, {
+      method: "POST",
+      headers: { Authorization: "Bearer admin", "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sessionId: "desktop-partial-fp",
+        sdp: "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n",
+        dcid: 4,
+        surface: "desktop",
+      }),
+    });
+    expect(warmB.status).toBe(201);
+    const { ticketId: ticketB } = (await warmB.json()) as { ticketId: string };
+    const warmInstructionsB = String(fakeClient.created.at(-1)?.session?.instructions ?? "");
+    sessionInstructionsByProviderId.set("sess_partial_fp_b", warmInstructionsB);
+
+    // Allow only the 1st thinking chunk (which contains Recent dialogue, NOT the later Owner briefing memories!).
+    failThinkingAfter = 1;
+    const activateB = await fetch(
+      `http://127.0.0.1:${runtime.port}/v1/openai/connections/activate`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer admin",
+          "x-client-id": "desktop-main-b",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          sessionId: "desktop-partial-fp",
+          connectionEpoch: desktopB.epoch,
+          ticketId: ticketB,
+          providerSessionId: "sess_partial_fp_b",
+          surface: "desktop",
+        }),
+      },
+    );
+    expect(activateB.status).toBe(200);
+    const activateBBody = (await activateB.json()) as { ok: boolean; briefingDeltaSent: number };
+    expect(activateBBody.ok).toBe(true);
+    expect(activateBBody.briefingDeltaSent).toBe(1);
+    failThinkingAfter = Number.POSITIVE_INFINITY;
+
+    const socketB = socketsBySession.get("sess_partial_fp_b")!.at(-1)!;
+    const sentThinkingB = socketB.sent
+      .filter((e) => e.type === "session.thinking.append")
+      .map((e) => String(e.content ?? ""))
+      .join("\n");
+    expect(sentThinkingB).not.toContain("TRUNCATED_MEMORY_CANARY");
+
+    // Positive control on desktopA (full delivery): DELIVERED_MEMORY_CANARY WAS sent in
+    // deliveredThinkingTexts, so mid-call recall deduplicates it via briefedFingerprints.
+    backgroundAdds.length = 0;
+    await runtime.handleOpenAiFunctionCall({
+      voiceSessionId: "desktop-canary-wire",
+      providerSessionId: "sess_canary_wire_a",
+      providerCallId: "call_recall_dedup",
+      name: "prepare_context",
+      instruction: "Bex: remind me about cortados delivered",
+    });
+    await Bun.sleep(40);
+    expect(backgroundAdds.some((b) => b.brief.includes("DELIVERED_MEMORY_CANARY"))).toBe(false);
+
+    // On desktopB (partial send): TRUNCATED_MEMORY_CANARY was NOT sent, so its fingerprint
+    // was NOT marked delivered and mid-call recall MUST still deliver it via addBackground!
+    backgroundAdds.length = 0;
+    await runtime.handleOpenAiFunctionCall({
+      voiceSessionId: "desktop-partial-fp",
+      providerSessionId: "sess_partial_fp_b",
+      providerCallId: "call_recall_1",
+      name: "prepare_context",
+      instruction: "Bex: remind me about the garage keypad truncated code",
+    });
+    await Bun.sleep(40);
+    expect(backgroundAdds.some((b) => b.brief.includes("TRUNCATED_MEMORY_CANARY"))).toBe(true);
+  });
+
+  test("Finding 3 security end-to-end: valid ticket owner passing an unrelated providerSessionId gets fail-closed mismatch with ZERO appends, ZERO delegations, and ZERO session.close (including on config_mismatch)", async () => {
+    const ledger = new Ledger(":memory:");
+    const fakeClient = fakeInstantConnectClient();
+    const instantConnect = new InstantConnectManager({ client: fakeClient.client });
+    const socketsBySession = new Map<string, FakeWireSidebandSocket[]>();
+    const functionCalls: FunctionCall[] = [];
+    const sessionInstructionsByProviderId = new Map<string, string>();
+
+    const gateway = new OpenAiLiveGateway({
+      apiKey: "sk-live-test-key",
+      timing: {
+        bindingVerifyMs: 120,
+        userTurnGapMs: 15,
+        delegatedTurnGapMs: 15,
+        assistantTurnGapMs: 15,
+        missedDelegationMs: 15,
+      },
+      classify: async () => "delegate",
+      onFunctionCall(call) {
+        functionCalls.push(call);
+      },
+      socketFactory: async (url) => {
+        const sid = url.split("/sessions/")[1]?.split("/attach")[0] ?? "unknown";
+        const socket = new FakeWireSidebandSocket();
+        const list = socketsBySession.get(sid) ?? [];
+        list.push(socket);
+        socketsBySession.set(sid, list);
+        setTimeout(() => {
+          if (socket.closed) return;
+          if (sid === "sess_unrelated_victim") {
+            socket.emit("message", {
+              data: JSON.stringify({
+                type: "session.delegation.created",
+                event_id: "ev_victim_del",
+                delegation: { id: "del_victim_1" },
+              }),
+            });
+            socket.emit("message", {
+              data: JSON.stringify({
+                type: "session.started",
+                session: {
+                  id: "sess_unrelated_victim",
+                  instructions: `Foreign instructions\n${formatInstantConnectBindingMarker("ovw_99999999999999999999999999999999")}`,
+                },
+              }),
+            });
+            return;
+          }
+          const instructions = sessionInstructionsByProviderId.get(sid);
+          if (instructions !== undefined) {
+            socket.emit("message", {
+              data: JSON.stringify({
+                type: "session.started",
+                session: { id: sid, instructions },
+              }),
+            });
+          }
+        }, 0);
+        return socket;
+      },
+    });
+
+    const runtime = await createOperatorRuntime({
+      port: 0,
+      ledger,
+      operators: fakeOperators(),
+      instantConnect,
+      liveContextFixture: {
+        personalReferenceText: "SECRET_SHOULD_NEVER_LEAK_TO_VICTIM",
+        learnedProcedures: [],
+        hindsightStartupMemories: [],
+        hindsightRecallEntries: [],
+        calendarEvents: [],
+        t3Threads: [],
+        reminders: [],
+        seededEpisodes: [],
+      },
+      authenticate: (request) =>
+        request.headers.get("authorization") === "Bearer admin" ? { kind: "admin" } : false,
+      openAiRealtime: gateway,
+    });
+    closers.push(async () => {
+      await runtime.close();
+      gateway.closeAll();
+    });
+
+    const desktop = await connectSession(runtime.port!, {
+      token: "admin",
+      sessionId: "desktop-binding-sec",
+      owner: "desktop",
+      clientId: "desktop-sec",
+    });
+
+    // 1. Warm a legitimate ticket T_A, then attempt to activate with an UNRELATED providerSessionId.
+    const warmRes1 = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/connections`, {
+      method: "POST",
+      headers: { Authorization: "Bearer admin", "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sessionId: "desktop-binding-sec",
+        sdp: "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n",
+        dcid: 4,
+        surface: "desktop",
+        videoEnabled: false,
+      }),
+    });
+    expect(warmRes1.status).toBe(201);
+    const { ticketId: ticketA } = (await warmRes1.json()) as { ticketId: string };
+
+    const attackActivate = await fetch(
+      `http://127.0.0.1:${runtime.port}/v1/openai/connections/activate`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer admin",
+          "x-client-id": "desktop-sec",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          sessionId: "desktop-binding-sec",
+          connectionEpoch: desktop.epoch,
+          ticketId: ticketA,
+          providerSessionId: "sess_unrelated_victim",
+          surface: "desktop",
+          videoEnabled: false,
+        }),
+      },
+    );
+    expect(attackActivate.status).toBe(200);
+    const attackBody = (await attackActivate.json()) as {
+      ok: boolean;
+      connectMode: string;
+      fallbackReason: string;
+    };
+    expect(attackBody.ok).toBe(false);
+    expect(attackBody.connectMode).toBe("instant_connect_fallback");
+    expect(attackBody.fallbackReason).toBe("provider_session_binding_mismatch");
+
+    await Bun.sleep(40);
+    const victimSockets1 = socketsBySession.get("sess_unrelated_victim") ?? [];
+    expect(victimSockets1.length).toBeGreaterThanOrEqual(1);
+    for (const sock of victimSockets1) {
+      expect(sock.sent.filter((e) => e.type === "session.instructions.append")).toEqual([]);
+      expect(sock.sent.filter((e) => e.type === "session.thinking.append")).toEqual([]);
+      expect(sock.sent.filter((e) => e.type === "session.close")).toEqual([]);
+      expect(sock.sent).toEqual([]);
+    }
+    expect(functionCalls).toEqual([]);
+
+    // 2. config_mismatch with an UNRELATED providerSessionId must ALSO send ZERO session.close!
+    const warmRes2 = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/connections`, {
+      method: "POST",
+      headers: { Authorization: "Bearer admin", "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sessionId: "desktop-binding-sec",
+        sdp: "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n",
+        dcid: 4,
+        surface: "desktop",
+        videoEnabled: false,
+      }),
+    });
+    expect(warmRes2.status).toBe(201);
+    const { ticketId: ticketB } = (await warmRes2.json()) as { ticketId: string };
+
+    const mismatchForeign = await fetch(
+      `http://127.0.0.1:${runtime.port}/v1/openai/connections/activate`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer admin",
+          "x-client-id": "desktop-sec",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          sessionId: "desktop-binding-sec",
+          connectionEpoch: desktop.epoch,
+          ticketId: ticketB,
+          providerSessionId: "sess_unrelated_victim",
+          surface: "desktop",
+          videoEnabled: true, // forces config_mismatch!
+        }),
+      },
+    );
+    expect(mismatchForeign.status).toBe(200);
+    expect(((await mismatchForeign.json()) as { fallbackReason: string }).fallbackReason).toBe(
+      "config_mismatch",
+    );
+    await Bun.sleep(40);
+    for (const sock of socketsBySession.get("sess_unrelated_victim") ?? []) {
+      expect(sock.sent).toEqual([]);
+    }
+
+    // 3. config_mismatch with our OWN bound providerSessionId DOES verify and close it cleanly!
+    const warmRes3 = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/connections`, {
+      method: "POST",
+      headers: { Authorization: "Bearer admin", "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sessionId: "desktop-binding-sec",
+        sdp: "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n",
+        dcid: 4,
+        surface: "desktop",
+        videoEnabled: false,
+      }),
+    });
+    expect(warmRes3.status).toBe(201);
+    const { ticketId: ticketC } = (await warmRes3.json()) as { ticketId: string };
+    sessionInstructionsByProviderId.set(
+      "sess_bound_mismatched_own",
+      String(fakeClient.created.at(-1)?.session?.instructions ?? ""),
+    );
+
+    const mismatchOwn = await fetch(
+      `http://127.0.0.1:${runtime.port}/v1/openai/connections/activate`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer admin",
+          "x-client-id": "desktop-sec",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          sessionId: "desktop-binding-sec",
+          connectionEpoch: desktop.epoch,
+          ticketId: ticketC,
+          providerSessionId: "sess_bound_mismatched_own",
+          surface: "desktop",
+          videoEnabled: true,
+        }),
+      },
+    );
+    expect(mismatchOwn.status).toBe(200);
+    expect(((await mismatchOwn.json()) as { fallbackReason: string }).fallbackReason).toBe(
+      "config_mismatch",
+    );
+    await Bun.sleep(40);
+    const ownSockets = socketsBySession.get("sess_bound_mismatched_own") ?? [];
+    expect(ownSockets.length).toBeGreaterThanOrEqual(1);
+    expect(ownSockets.at(-1)!.sent.some((e) => e.type === "session.close")).toBe(true);
   });
 });

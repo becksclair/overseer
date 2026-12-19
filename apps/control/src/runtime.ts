@@ -1,5 +1,5 @@
 import { SQLiteError } from "bun:sqlite";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
   isPublicPersona,
   personaContracts,
@@ -65,7 +65,15 @@ import type { FinderScope } from "./finder-files.ts";
 import {
   AcknowledgementFailed,
   buildOpenAiLiveSessionConfig,
+  DEFAULT_INSTANT_CONNECT_BRIEFING_MAX_EVENTS,
+  DEFAULT_INSTANT_CONNECT_KEEP_TAIL_SECTIONS,
+  DEFAULT_INSTANT_CONNECT_SECTION_PRIORITY,
+  formatInstantConnectBindingMarker,
+  INSTANT_CONNECT_BINDING_IGNORE_RULE,
+  INSTANT_CONNECT_BINDING_TOKEN_PREFIX,
+  InstantConnectBindingError,
   isOfferBackchannel,
+  isValidInstantConnectBindingToken,
   OPENAI_LIVE_MODEL,
   type ComputeBriefingDeltaOptions,
   type InstantConnectBriefingInput,
@@ -569,7 +577,15 @@ export type OperatorRuntimeOptions = Omit<
     /** Whether gateway-level call audio recording (`store: true`) is enabled for standard calls. */
     recordCallsEnabled?: boolean;
     /** Best-effort remote hangup for an activated Instant Connect session that fell back before attach. */
-    abandonProviderSession?(providerSessionId: string): Promise<void>;
+    abandonProviderSession?(
+      providerSessionId: string,
+      options?: { expectedBindingToken?: string },
+    ): Promise<void>;
+    /** Verifies sideband binding token read-only before closing a bound Instant Connect session. */
+    verifyAndAbandonBoundProviderSession?(
+      providerSessionId: string,
+      expectedBindingToken: string,
+    ): Promise<boolean>;
     createCall(input: {
       voiceSessionId: string;
       isMediaReconnect?: boolean;
@@ -607,6 +623,8 @@ export type OperatorRuntimeOptions = Omit<
     attachInstantConnectCall?(input: {
       voiceSessionId: string;
       providerSessionId: string;
+      expectedBindingToken?: string;
+      deferredPersonaInstructions?: string;
       sessionChannel?: SessionChannel;
       speechEagerness?: OpenAiSpeechEagerness;
       recordCalls?: boolean;
@@ -632,8 +650,10 @@ export type OperatorRuntimeOptions = Omit<
     }): Promise<{
       providerSessionId: string;
       sidebandUrl: string;
+      personaInstructionsSent?: number;
       briefingDeltaSent: number;
       briefingDeltaTruncated: boolean;
+      deliveredThinkingTexts?: string[];
     }>;
     waitUntilConnected(
       input: { voiceSessionId: string; providerSessionId: string },
@@ -1553,6 +1573,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     videoEnabled: boolean;
     voiceCallId?: string;
     configFingerprint: string;
+    bindingToken: string;
     warmedBriefing: string;
     outputGainDb: number;
     speechEagerness?: OpenAiSpeechEagerness;
@@ -1690,8 +1711,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         .catch((error: unknown) => options.onError?.(error));
     }
   };
-  const abandonActivatedProviderSession = (providerSessionId: string) => {
-    if (!options.openAiRealtime?.abandonProviderSession) return;
+  const abandonActivatedProviderSession = (
+    providerSessionId: string,
+    expectedBindingToken: string | undefined,
+  ) => {
+    if (!expectedBindingToken || !isValidInstantConnectBindingToken(expectedBindingToken)) {
+      return;
+    }
     for (const active of openAiConnections.values()) {
       if (
         active.providerSessionId === providerSessionId ||
@@ -1700,9 +1726,17 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         return;
       }
     }
-    void options.openAiRealtime
-      .abandonProviderSession(providerSessionId)
-      .catch((error: unknown) => options.onError?.(error));
+    if (options.openAiRealtime?.verifyAndAbandonBoundProviderSession) {
+      void options.openAiRealtime
+        .verifyAndAbandonBoundProviderSession(providerSessionId, expectedBindingToken)
+        .catch((error: unknown) => options.onError?.(error));
+      return;
+    }
+    if (options.openAiRealtime?.abandonProviderSession) {
+      void options.openAiRealtime
+        .abandonProviderSession(providerSessionId, { expectedBindingToken })
+        .catch((error: unknown) => options.onError?.(error));
+    }
   };
   const callEpisodes = new CallEpisodeStore(ledger.database);
   const sharedSessionPlans = options.sessionPlans ?? new SessionPlanStore(ledger.database);
@@ -5628,9 +5662,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               }
               // Pre-warmed auto-start tickets cannot be revoked server-side on live gpt-live-1.2
               // (DELETE returns empty 404 while the ticket stays activatable for up to 5h).
-              // Never embed private owner briefings, dialogue history, tasks, or personal device
-              // details in POST /v1/live/connections; inject all private context fresh over the
-              // authenticated sideband only after activation ownership is verified.
+              // Never embed private persona prompts (`persona.raw.live`), owner briefings,
+              // dialogue history, tasks, or personal device details in POST /v1/live/connections;
+              // embed only generic locale-matched voice rules + a server-only 128-bit binding
+              // token, then push `persona.raw.live` and fresh private context over the sideband
+              // ONLY after ticket ownership and cryptographic session binding are verified.
               const warmCallDevice: CallDevice =
                 surface === "watch"
                   ? { kind: "watch" }
@@ -5659,13 +5695,25 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               });
               const effectiveVideoEnabled = mediaProfile === "video";
               const effectiveAudioOnly = !effectiveVideoEnabled;
-              const warmInstructions = `${persona.raw.live}\n\n${contracts.openAiLiveCallRules}${desktopRules ? `\n\n${contracts.openAiLiveDesktopRules}` : ""}\n\n${contracts.spokenFarewellRule}`;
+              const bindingToken = `${INSTANT_CONNECT_BINDING_TOKEN_PREFIX}${randomBytes(16).toString("hex")}`;
+              const warmStartupIntro =
+                locale === "es-ES"
+                  ? "Eres una asistente de voz cercana y útil en una llamada de voz en directo. Mantén el saludo inicial breve y natural mientras llegan la persona y el contexto de la sesión."
+                  : "You are a helpful, warm voice assistant on a live voice call. Keep your initial greeting brief and natural while session persona and context arrive.";
+              const warmInstructions = [
+                warmStartupIntro,
+                contracts.openAiLiveCallRules,
+                ...(desktopRules ? [contracts.openAiLiveDesktopRules] : []),
+                contracts.spokenFarewellRule,
+                INSTANT_CONNECT_BINDING_IGNORE_RULE,
+                formatInstantConnectBindingMarker(bindingToken),
+              ].join("\n\n");
               const speechEagerness = settings.desired.realtime.speech_eagerness;
               const sessionConfig = buildOpenAiLiveSessionConfig({
                 persona: {
                   effectiveLiveInstructions: warmInstructions,
                   voice,
-                  assistantName: persona.id === "base" ? "Overseer" : persona.displayName,
+                  assistantName: "Overseer",
                   language: locale,
                 },
                 ...(speechEagerness ? { speechEagerness } : {}),
@@ -5715,6 +5763,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 videoEnabled: effectiveVideoEnabled,
                 ...(voiceCallId ? { voiceCallId } : {}),
                 configFingerprint,
+                bindingToken,
                 warmedBriefing: "",
                 outputGainDb,
                 ...(speechEagerness ? { speechEagerness } : {}),
@@ -5956,7 +6005,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               });
               warmTicketsById.delete(ticketId);
               if (!consumed.ok) {
-                abandonActivatedProviderSession(providerSessionId);
+                abandonActivatedProviderSession(providerSessionId, warmMeta.bindingToken);
                 return {
                   ok: false,
                   connectMode: "instant_connect_fallback" as const,
@@ -5976,7 +6025,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               try {
                 initialContext = ledger.captureContextSnapshot(snapshotRequest).snapshot;
               } catch (error) {
-                abandonActivatedProviderSession(providerSessionId);
+                abandonActivatedProviderSession(providerSessionId, warmMeta.bindingToken);
                 throw error;
               }
               const newestTurn = initialContext.dialogue[0];
@@ -6040,8 +6089,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 let attached: {
                   providerSessionId: string;
                   sidebandUrl: string;
+                  personaInstructionsSent?: number;
                   briefingDeltaSent: number;
                   briefingDeltaTruncated: boolean;
+                  deliveredThinkingTexts?: string[];
                 };
                 try {
                   currentBriefing =
@@ -6063,13 +6114,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                     ? `${ownerInstructionsBase}\n\n${effectiveOwnerBriefingBlock}`
                     : ownerInstructionsBase;
 
+                  // Priority order: Active tasks and newest Recent dialogue MUST precede long
+                  // background Owner briefing so recent turns are never evicted by a large dossier.
                   const activationSections: Record<string, string | undefined> = {};
-                  if (currentBriefing?.instructionsBlock?.trim()) {
-                    activationSections["Owner briefing"] = currentBriefing.instructionsBlock;
-                  }
-                  if (currentBriefing?.greetingHint?.trim()) {
-                    activationSections["Greeting context"] = currentBriefing.greetingHint.trim();
-                  }
                   if (initialContext.tasks.length > 0) {
                     activationSections["Active tasks"] = initialContext.tasks
                       .map((task) => {
@@ -6087,12 +6134,18 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                       .map((turn) => `${turn.role === "user" ? "User" : "Assistant"}: ${turn.text}`)
                       .join("\n");
                   }
+                  if (currentBriefing?.greetingHint?.trim()) {
+                    activationSections["Greeting context"] = currentBriefing.greetingHint.trim();
+                  }
                   if (surroundings.location || surroundings.weather || surroundings.motion) {
                     activationSections["Local surroundings"] = localDeviceContext(
                       service.conversationDeviceContext(sessionId, undefined, callDevice),
                       surroundings,
                       locale,
                     );
+                  }
+                  if (currentBriefing?.instructionsBlock?.trim()) {
+                    activationSections["Owner briefing"] = currentBriefing.instructionsBlock;
                   }
                   const freshActivationBriefing: InstantConnectBriefingInput | undefined =
                     Object.keys(activationSections).length > 0
@@ -6128,6 +6181,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                     signal: creation.abort.signal,
                     voiceSessionId: sessionId,
                     providerSessionId,
+                    expectedBindingToken: warmMeta.bindingToken,
+                    deferredPersonaInstructions: persona.raw.live,
                     sessionChannel: "standard",
                     ...(settings.desired.realtime.speech_eagerness
                       ? { speechEagerness: settings.desired.realtime.speech_eagerness }
@@ -6159,11 +6214,27 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                       : {}),
                     briefingDeltaOptions: {
                       header: "Fresh session context:",
-                      maxEvents: 8,
+                      maxEvents: DEFAULT_INSTANT_CONNECT_BRIEFING_MAX_EVENTS,
+                      sectionPriority: DEFAULT_INSTANT_CONNECT_SECTION_PRIORITY,
+                      keepTailSections: DEFAULT_INSTANT_CONNECT_KEEP_TAIL_SECTIONS,
                     },
                   });
                 } catch (error) {
-                  abandonActivatedProviderSession(providerSessionId);
+                  const isBindingMismatch =
+                    error instanceof InstantConnectBindingError ||
+                    (typeof error === "object" &&
+                      error !== null &&
+                      (error as { code?: unknown }).code === "provider_session_binding_mismatch");
+                  if (isBindingMismatch) {
+                    // Fail-closed: never send session.close/abandon to an unverified session.
+                    return {
+                      ok: false,
+                      connectMode: "instant_connect_fallback" as const,
+                      fallbackReason: "provider_session_binding_mismatch",
+                      ticketId: consumed.ticket.id,
+                    };
+                  }
+                  abandonActivatedProviderSession(providerSessionId, warmMeta.bindingToken);
                   if (creation.abort.signal.aborted || creation.ended) {
                     throw error;
                   }
@@ -6175,9 +6246,28 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   };
                 }
 
-                const mergedBriefedFingerprints = new Set<string>(
-                  currentBriefing?.includedFingerprints ?? [],
-                );
+                // Never mark unsent/truncated owner briefing items as already delivered.
+                const mergedBriefedFingerprints = new Set<string>();
+                if (currentBriefing?.includedFingerprints.size) {
+                  if (Array.isArray(attached.deliveredThinkingTexts)) {
+                    const deliveredLineFingerprints = new Set<string>();
+                    for (const chunk of attached.deliveredThinkingTexts) {
+                      for (const line of chunk.split("\n")) {
+                        const fp = normalizeBriefFingerprint(line);
+                        if (fp) deliveredLineFingerprints.add(fp);
+                      }
+                    }
+                    for (const fp of currentBriefing.includedFingerprints) {
+                      if (deliveredLineFingerprints.has(fp)) {
+                        mergedBriefedFingerprints.add(fp);
+                      }
+                    }
+                  } else if (!attached.briefingDeltaTruncated && attached.briefingDeltaSent > 0) {
+                    for (const fp of currentBriefing.includedFingerprints) {
+                      mergedBriefedFingerprints.add(fp);
+                    }
+                  }
+                }
                 const nextConnection: OpenAiConnection = {
                   capture,
                   callDevice,

@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import {
   buildOpenAiLiveSessionConfig,
+  formatInstantConnectBindingMarker,
+  InstantConnectBindingError,
   OpenAiLiveGateway,
   type FunctionCall,
   type LiveStandbyChange,
@@ -526,7 +528,7 @@ describe("OpenAiLiveGateway.attachInstantConnectCall", () => {
     }
   });
 
-  test("applies default maxEvents cap of 8 for briefing delta and defaults phone_call speechEagerness to low", async () => {
+  test("applies default maxEvents cap of 24 for briefing delta and defaults phone_call speechEagerness to low", async () => {
     const sockets: FakeSidebandSocket[] = [];
     const gateway = new OpenAiLiveGateway({
       apiKey: "sk-live-test-key",
@@ -539,7 +541,7 @@ describe("OpenAiLiveGateway.attachInstantConnectCall", () => {
     });
     try {
       const largeLines = Array.from(
-        { length: 40 },
+        { length: 100 },
         (_, i) => `- Added event #${i}: ${"x".repeat(500)}`,
       ).join("\n");
       const result = await gateway.attachInstantConnectCall({
@@ -549,8 +551,9 @@ describe("OpenAiLiveGateway.attachInstantConnectCall", () => {
         warmedBriefing: "Base briefing",
         currentBriefing: `Base briefing\n${largeLines}`,
       });
-      expect(result.briefingDeltaSent).toBeLessThanOrEqual(8);
+      expect(result.briefingDeltaSent).toBeLessThanOrEqual(24);
       expect(result.briefingDeltaTruncated).toBe(true);
+      expect(result.deliveredThinkingTexts).toHaveLength(result.briefingDeltaSent);
     } finally {
       gateway.closeAll();
     }
@@ -617,6 +620,276 @@ describe("OpenAiLiveGateway.attachInstantConnectCall", () => {
           providerSessionId: "sess_fresh_live_1",
         }),
       ).toBe(true);
+    } finally {
+      gateway.closeAll();
+    }
+  });
+
+  test("delivers LATEST_CANARY on actual session.thinking.append frames and reports only sent chunks on partial socket failure (Finding 1)", async () => {
+    const sockets: FakeSidebandSocket[] = [];
+    const gateway = new OpenAiLiveGateway({
+      apiKey: "sk-live-test-key",
+      onFunctionCall() {},
+      socketFactory: async () => {
+        const socket = new FakeSidebandSocket("open");
+        sockets.push(socket);
+        return socket;
+      },
+    });
+    const ownerBriefing9k = Array.from(
+      { length: 45 },
+      (_, i) => `- Background dossier fact #${i}: ${"d".repeat(170)}`,
+    ).join("\n");
+    const activeTasks1200 = Array.from(
+      { length: 6 },
+      (_, i) => `- [active] Task #${i}: ${"t".repeat(180)}`,
+    ).join("\n");
+    const dialogueLines = Array.from({ length: 12 }, (_, i) => {
+      const suffix = i === 11 ? " LATEST_CANARY" : "";
+      return `User: Turn #${i} ${"m".repeat(360)}${suffix}`;
+    }).join("\n");
+
+    try {
+      const result = await gateway.attachInstantConnectCall({
+        voiceSessionId: "session-canary-wire",
+        providerSessionId: "sess_canary_wire_1",
+        persona: basePersona,
+        warmedBriefing: "",
+        currentBriefing: {
+          sections: {
+            "Owner briefing": ownerBriefing9k,
+            "Active tasks": activeTasks1200,
+            "Recent dialogue": dialogueLines,
+          },
+        },
+        briefingDeltaOptions: {
+          header: "Fresh session context:",
+          maxEvents: 8,
+        },
+      });
+      const thinkingFrames = sockets[0]!.sent.filter((e) => e.type === "session.thinking.append");
+      expect(thinkingFrames).toHaveLength(8);
+      expect(result.briefingDeltaSent).toBe(8);
+      expect(result.briefingDeltaTruncated).toBe(true);
+      expect(result.deliveredThinkingTexts).toHaveLength(8);
+      const wireJoined = thinkingFrames.map((e) => String(e.content ?? "")).join("\n");
+      expect(wireJoined).toContain("LATEST_CANARY");
+      expect(wireJoined).toContain("Task #0");
+      expect(wireJoined).toContain("Task #5");
+    } finally {
+      gateway.closeAll();
+    }
+
+    // Partial send: socket fails on 3rd send -> deliveredThinkingTexts has ONLY the 2 transmitted chunks.
+    let sendCalls = 0;
+    const partialGateway = new OpenAiLiveGateway({
+      apiKey: "sk-live-test-key",
+      onFunctionCall() {},
+      onError() {},
+      socketFactory: async () => {
+        const socket = new FakeSidebandSocket("open");
+        const origSend = socket.send.bind(socket);
+        socket.send = (data: string) => {
+          sendCalls += 1;
+          if (sendCalls > 2) {
+            throw new Error("socket closed mid-loop");
+          }
+          origSend(data);
+        };
+        return socket;
+      },
+    });
+    try {
+      const partial = await partialGateway.attachInstantConnectCall({
+        voiceSessionId: "session-partial-1",
+        providerSessionId: "sess_partial_1",
+        persona: basePersona,
+        warmedBriefing: "",
+        currentBriefing: {
+          sections: {
+            "Active tasks": activeTasks1200,
+            "Recent dialogue": dialogueLines,
+            "Owner briefing": ownerBriefing9k,
+          },
+        },
+        briefingDeltaOptions: { header: "Fresh session context:" },
+      });
+      expect(partial.briefingDeltaSent).toBe(2);
+      expect(partial.briefingDeltaTruncated).toBe(true);
+      expect(partial.deliveredThinkingTexts).toHaveLength(2);
+    } finally {
+      partialGateway.closeAll();
+    }
+  });
+
+  test("enforces fail-closed sideband binding verification, sends deferred persona instructions first, and never closes or injects into unrelated sessions (Findings 2 & 3)", async () => {
+    const tokenA = "ovw_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const tokenOther = "ovw_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const functionCalls: FunctionCall[] = [];
+    const socketsBySession = new Map<string, FakeSidebandSocket[]>();
+
+    const gateway = new OpenAiLiveGateway({
+      apiKey: "sk-live-test-key",
+      timing: {
+        bindingVerifyMs: 80,
+        userTurnGapMs: 15,
+        delegatedTurnGapMs: 15,
+        assistantTurnGapMs: 15,
+        missedDelegationMs: 15,
+      },
+      classify: async () => "delegate",
+      onFunctionCall(call) {
+        functionCalls.push(call);
+      },
+      socketFactory: async (url) => {
+        const sessionId = url.split("/sessions/")[1]?.split("/attach")[0] ?? "unknown";
+        const socket = new FakeSidebandSocket("open");
+        const list = socketsBySession.get(sessionId) ?? [];
+        list.push(socket);
+        socketsBySession.set(sessionId, list);
+
+        setTimeout(() => {
+          if (socket.closed) return;
+          if (sessionId === "sess_bound_valid") {
+            socket.emit("message", {
+              data: JSON.stringify({
+                type: "session.started",
+                session: {
+                  id: "sess_bound_valid",
+                  instructions: `Generic startup\n\n${formatInstantConnectBindingMarker(tokenA)}`,
+                },
+              }),
+            });
+          } else if (sessionId === "sess_unrelated_foreign") {
+            // Unrelated session emits an early delegation AND a mismatched session.started snapshot.
+            socket.emit("message", {
+              data: JSON.stringify({
+                type: "session.delegation.created",
+                event_id: "ev_foreign_del",
+                delegation: { id: "del_foreign_1" },
+              }),
+            });
+            socket.emit("message", {
+              data: JSON.stringify({
+                type: "session.started",
+                session: {
+                  id: "sess_unrelated_foreign",
+                  instructions: `Other session\n\n${formatInstantConnectBindingMarker(tokenOther)}`,
+                },
+              }),
+            });
+          }
+          // sess_silent_timeout intentionally never sends session.started.
+        }, 0);
+        return socket;
+      },
+    });
+
+    try {
+      // 1. Unrelated session with wrong binding token: fail-closed with ZERO sideband writes, ZERO delegations, ZERO session.close!
+      let mismatchErr: unknown;
+      try {
+        await gateway.attachInstantConnectCall({
+          voiceSessionId: "voice-attack-1",
+          providerSessionId: "sess_unrelated_foreign",
+          expectedBindingToken: tokenA,
+          deferredPersonaInstructions: "PRIVATE_PERSONA_SENTINEL_BEX_991",
+          persona: basePersona,
+          warmedBriefing: "",
+          currentBriefing: { sections: { "Owner briefing": "SECRET_DOSSIER" } },
+        });
+      } catch (err) {
+        mismatchErr = err;
+      }
+      expect(mismatchErr).toBeInstanceOf(InstantConnectBindingError);
+      expect((mismatchErr as InstantConnectBindingError).code).toBe(
+        "provider_session_binding_mismatch",
+      );
+      const foreignSockets = socketsBySession.get("sess_unrelated_foreign") ?? [];
+      expect(foreignSockets).toHaveLength(1);
+      expect(foreignSockets[0]!.sent).toEqual([]);
+      expect(foreignSockets[0]!.closed).toBe(true);
+      await Bun.sleep(40);
+      expect(functionCalls).toEqual([]);
+      expect(
+        gateway.isCallActive({
+          voiceSessionId: "voice-attack-1",
+          providerSessionId: "sess_unrelated_foreign",
+        }),
+      ).toBe(false);
+
+      // 2. Timeout waiting for session.started: fail-closed with ZERO session.close!
+      let timeoutErr: unknown;
+      try {
+        await gateway.attachInstantConnectCall({
+          voiceSessionId: "voice-timeout-1",
+          providerSessionId: "sess_silent_timeout",
+          expectedBindingToken: tokenA,
+          deferredPersonaInstructions: "PRIVATE_PERSONA_SENTINEL_BEX_991",
+          persona: basePersona,
+          warmedBriefing: "",
+          currentBriefing: { sections: { "Owner briefing": "SECRET_DOSSIER" } },
+        });
+      } catch (err) {
+        timeoutErr = err;
+      }
+      expect(timeoutErr).toBeInstanceOf(InstantConnectBindingError);
+      expect((timeoutErr as InstantConnectBindingError).reason).toBe("timeout");
+      const timeoutSockets = socketsBySession.get("sess_silent_timeout") ?? [];
+      expect(timeoutSockets).toHaveLength(1);
+      expect(timeoutSockets[0]!.sent).toEqual([]);
+      expect(timeoutSockets[0]!.closed).toBe(true);
+
+      // 3. verifyAndAbandonBoundProviderSession: refuses to close foreign session, closes bound session!
+      const closedForeign = await gateway.verifyAndAbandonBoundProviderSession(
+        "sess_unrelated_foreign",
+        tokenA,
+      );
+      expect(closedForeign).toBe(false);
+      expect(socketsBySession.get("sess_unrelated_foreign")!.at(-1)!.sent).toEqual([]);
+
+      const closedBound = await gateway.verifyAndAbandonBoundProviderSession(
+        "sess_bound_valid",
+        tokenA,
+      );
+      expect(closedBound).toBe(true);
+      expect(
+        socketsBySession
+          .get("sess_bound_valid")!
+          .at(-1)!
+          .sent.some((e) => e.type === "session.close"),
+      ).toBe(true);
+
+      // 4. Verified bound attach delivers deferredPersonaInstructions FIRST (session.instructions.append)
+      //    and fresh context SECOND (session.thinking.append)!
+      const validResult = await gateway.attachInstantConnectCall({
+        voiceSessionId: "voice-valid-1",
+        providerSessionId: "sess_bound_valid",
+        expectedBindingToken: tokenA,
+        deferredPersonaInstructions: "You are Kate. PRIVATE_PERSONA_SENTINEL_BEX_991.",
+        persona: basePersona,
+        warmedBriefing: "",
+        currentBriefing: {
+          sections: {
+            "Active tasks": "- [active] Finish PR 325",
+          },
+        },
+        briefingDeltaOptions: { header: "Fresh session context:" },
+      });
+      expect(validResult.personaInstructionsSent).toBe(1);
+      expect(validResult.briefingDeltaSent).toBe(1);
+      const validSocket = socketsBySession.get("sess_bound_valid")!.at(-1)!;
+      const firstInstrIdx = validSocket.sent.findIndex(
+        (e) => e.type === "session.instructions.append",
+      );
+      const firstThinkIdx = validSocket.sent.findIndex((e) => e.type === "session.thinking.append");
+      expect(firstInstrIdx).toBeGreaterThanOrEqual(0);
+      expect(firstThinkIdx).toBeGreaterThan(firstInstrIdx);
+      expect(validSocket.sent[firstInstrIdx]?.delegation_id).toBeNull();
+      expect(String(validSocket.sent[firstInstrIdx]?.content ?? "")).toContain(
+        "PRIVATE_PERSONA_SENTINEL_BEX_991",
+      );
+      expect(String(validSocket.sent[firstThinkIdx]?.content ?? "")).toContain("Finish PR 325");
     } finally {
       gateway.closeAll();
     }
