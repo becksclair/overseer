@@ -5,6 +5,11 @@ import {
   type PersonaSnapshot,
 } from "@overseer/personas";
 import { resolveVoiceLocale, type PhoneCallDirection, type VoiceLocale } from "@overseer/protocol";
+import {
+  buildValidatedPhoneCallLessonsSection,
+  type BuildValidatedPhoneCallLessonsOptions,
+  type ValidatedPhoneCallLesson,
+} from "./phone-call-learning.ts";
 import type { PhoneLineSettingsRecord } from "./phone-line-settings.ts";
 import {
   bundledPortablePluginRoots,
@@ -156,7 +161,8 @@ export function buildPhoneCallContextBlock(input: {
 
 /**
  * Builds the complete GPT-Live system instructions for an `external_public` phone call:
- * surname-adjusted public persona + Live call rules + bundled `skyphone` playbooks + call context.
+ * surname-adjusted public persona + Live call rules + bundled `skyphone` playbooks + call context
+ * + optional owner-validated phone-call lessons.
  */
 export function buildExternalPublicPhoneInstructions(input: {
   persona: PersonaSnapshot;
@@ -165,6 +171,8 @@ export function buildExternalPublicPhoneInstructions(input: {
   outboundBrief?: string;
   skyphoneSkills: readonly LoadedSkyphoneSkill[];
   allowOwnerEscalation: boolean;
+  validatedLessons?: readonly ValidatedPhoneCallLesson[];
+  validatedLessonsOptions?: BuildValidatedPhoneCallLessonsOptions;
 }): { instructions: string; assistantName: string; locale: VoiceLocale } {
   const locale = resolveVoiceLocale(input.persona.language);
   const contracts = personaContracts(locale);
@@ -182,6 +190,14 @@ export function buildExternalPublicPhoneInstructions(input: {
   ];
   const skillsBlock = formatSkyphoneSkillsPrompt(input.skyphoneSkills);
   if (skillsBlock) blocks.push(skillsBlock);
+  if (input.validatedLessons && input.validatedLessons.length > 0) {
+    const lessonsBlock = buildValidatedPhoneCallLessonsSection(input.validatedLessons, {
+      locale,
+      direction: input.callDirection,
+      ...input.validatedLessonsOptions,
+    });
+    if (lessonsBlock) blocks.push(lessonsBlock);
+  }
   return {
     instructions: blocks.join("\n\n"),
     assistantName: resolved.displayName,
