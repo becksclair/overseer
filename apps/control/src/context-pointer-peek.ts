@@ -41,6 +41,15 @@ export const DEFAULT_FAST_PEEK_FADED_EXACT_MIN_SCORE = 9;
 export const UNTRUSTED_POINTER_FENCE_RE =
   /^<<<untrusted_pointer_([0-9a-f]{32}) trust="(untrusted_external|fenced_phone_caller)" data_only="true">>>\n([\s\S]*)\n<<<end_untrusted_pointer_\1>>>$/;
 
+const BUILTIN_PHONE_CALL_ONLY_PLUGINS: ReadonlySet<string> = new Set(["skyphone"]);
+
+export type PeekSubagentMetadata = {
+  voiceSessionId: string;
+  agentType?: "plugin" | "general";
+  plugins?: readonly string[];
+  isPhoneCallOnly?: boolean;
+};
+
 export const peekContextArgsSchema = z.strictObject({
   pointerId: z.string().trim().min(1).max(128),
   focus: z.string().trim().min(1).max(240).optional(),
@@ -69,6 +78,12 @@ export type FastPeekInput = {
   salienceConfig?: PointerSalienceConfig;
   extraSecrets?: readonly string[];
   allowUntrusted?: boolean;
+  /** Optional subagent store so plugin subagents are forced to untrusted fencing and phone-only subagents stay excluded. */
+  subagents?: Pick<BrainSubagentStore, "get">;
+  /** Optional phone-call-only plugin names to exclude from owner fast peeks (always unioned with built-in phone-only plugins). */
+  phoneCallOnlyPlugins?: ReadonlySet<string> | readonly string[];
+  /** Optional synchronous subagent metadata resolver for fast peeks. */
+  inspectSubagent?: (pointer: ContextPointer) => PeekSubagentMetadata | undefined;
 };
 
 export type FastPeekHit = {
@@ -140,6 +155,9 @@ export type ContextPointerPeekResolvers = {
     pointer: ContextPointer,
     options: { focus?: string; maxChars: number },
   ) => Promise<PeekSubagentSlice | undefined> | PeekSubagentSlice | undefined;
+  inspectSubagent?: (
+    pointer: ContextPointer,
+  ) => Promise<PeekSubagentMetadata | undefined> | PeekSubagentMetadata | undefined;
   t3Inspector?: Pick<T3ReadOnlyInspector, "readThreadActivity"> &
     Partial<Pick<T3ReadOnlyInspector, "listPendingQuestions">>;
   readPhoneCall?: (
@@ -382,15 +400,51 @@ export function fastPeekPointers(input: FastPeekInput): FastPeekResult {
   }
 
   const candidates = input.store.listPointers(input.parentSessionId, { limit: 150 });
+  const phoneCallOnlySet = new Set(BUILTIN_PHONE_CALL_ONLY_PLUGINS);
+  if (input.phoneCallOnlyPlugins) {
+    for (const pluginName of input.phoneCallOnlyPlugins) {
+      phoneCallOnlySet.add(pluginName);
+    }
+  }
   const scored: Array<{
     pointer: ContextPointer;
+    trust: ContextPointerTrust;
     tier: PointerSalienceTier;
     score: number;
     matchedFields: string[];
   }> = [];
 
   for (const pointer of candidates) {
-    const trust = effectiveTrustOf(pointer);
+    let trust = effectiveTrustOf(pointer);
+    if (pointer.kind === "subagent") {
+      const meta: PeekSubagentMetadata | undefined =
+        input.inspectSubagent?.(pointer) ??
+        (() => {
+          const record = input.subagents?.get(pointer.refId);
+          if (!record) return undefined;
+          return {
+            voiceSessionId: record.voiceSessionId,
+            agentType: record.agentType,
+            plugins: record.plugins,
+          };
+        })();
+      if (meta) {
+        if (meta.voiceSessionId !== input.parentSessionId) continue;
+        const isPhoneOnly =
+          meta.isPhoneCallOnly === true ||
+          Boolean(meta.plugins?.some((pluginName) => phoneCallOnlySet.has(pluginName)));
+        if (isPhoneOnly) continue;
+        if (
+          ((meta.plugins && meta.plugins.length > 0) || meta.agentType === "plugin") &&
+          !isUntrustedPointerTrust(trust)
+        ) {
+          trust = "untrusted_external";
+        }
+      } else if (!isUntrustedPointerTrust(trust)) {
+        // Fail closed when subagent metadata is unavailable: force untrusted fencing & no capture.
+        trust = "untrusted_external";
+      }
+    }
     if (!allowUntrusted && isUntrustedPointerTrust(trust)) continue;
     const salience = computePointerSalience(pointer, nowMs, input.salienceConfig);
     const match = scoreUtteranceAgainstPointer(utterance, pointer, salience.tier);
@@ -406,6 +460,7 @@ export function fastPeekPointers(input: FastPeekInput): FastPeekResult {
     }
     scored.push({
       pointer,
+      trust,
       tier: salience.tier,
       score: match.score,
       matchedFields: match.matchedFields,
@@ -428,7 +483,7 @@ export function fastPeekPointers(input: FastPeekInput): FastPeekResult {
   }
 
   for (const item of selected) {
-    const trust = effectiveTrustOf(item.pointer);
+    const trust = item.trust;
     const untrusted = isUntrustedPointerTrust(trust);
     const pointer = item.pointer;
 
@@ -707,10 +762,17 @@ function extractTextFromPiPayload(
 
 async function resolvePluginNameSet(
   source: PhoneCallOnlyPluginsSource | undefined,
-): Promise<ReadonlySet<string>> {
-  if (!source) return new Set();
-  const resolved = typeof source === "function" ? await source() : source;
-  return resolved instanceof Set ? resolved : new Set(resolved);
+): Promise<{ ok: true; plugins: ReadonlySet<string> } | { ok: false }> {
+  if (!source) return { ok: true, plugins: new Set() };
+  try {
+    const resolved = typeof source === "function" ? await source() : source;
+    return {
+      ok: true,
+      plugins: resolved instanceof Set ? resolved : new Set(resolved),
+    };
+  } catch {
+    return { ok: false };
+  }
 }
 
 /**
@@ -730,26 +792,69 @@ export function createSqliteContextPointerResolvers(options: {
       "agentId" | "voiceSessionId" | "threadGeneration" | "plugins"
     >,
   ) => boolean | Promise<boolean>;
+  /** Authoritative predicate confirming that a separate sessionId is a phone-call session safe for `readPhoneCall`. */
+  isPhoneCallSession?: (sessionId: string) => boolean;
   pluginsRoots?: readonly string[];
+  discoverPlugins?: typeof discoverPortablePluginPackages;
 }): ContextPointerPeekResolvers {
-  let cachedDiscoveredPhoneCallOnlyPlugins: Promise<ReadonlySet<string>> | undefined;
+  let cachedDiscoveredPhoneCallOnlyPlugins:
+    | Promise<{ ok: true; plugins: ReadonlySet<string> } | { ok: false }>
+    | undefined;
+  const discover = options.discoverPlugins ?? discoverPortablePluginPackages;
 
-  const loadDiscoveredPhoneCallOnlyPlugins = (): Promise<ReadonlySet<string>> => {
+  const loadDiscoveredPhoneCallOnlyPlugins = (): Promise<
+    { ok: true; plugins: ReadonlySet<string> } | { ok: false }
+  > => {
     if (!cachedDiscoveredPhoneCallOnlyPlugins) {
-      cachedDiscoveredPhoneCallOnlyPlugins = discoverPortablePluginPackages(options.pluginsRoots, {
+      const pending = discover(options.pluginsRoots, {
         includePhoneCallOnly: true,
       })
-        .then(
-          (discovered) =>
-            new Set(
-              discovered.plugins
-                .filter((pkg) => pkg.sessionScope === "phone-call-only")
-                .map((pkg) => pkg.name),
-            ),
-        )
-        .catch(() => new Set<string>());
+        .then((discovered) => {
+          const set = new Set(BUILTIN_PHONE_CALL_ONLY_PLUGINS);
+          for (const pkg of discovered.plugins) {
+            if (pkg.sessionScope === "phone-call-only") set.add(pkg.name);
+          }
+          return { ok: true as const, plugins: set as ReadonlySet<string> };
+        })
+        .catch(() => {
+          // Do not poison the cache permanently on transient discovery errors; fail closed for this call.
+          if (cachedDiscoveredPhoneCallOnlyPlugins === pending) {
+            cachedDiscoveredPhoneCallOnlyPlugins = undefined;
+          }
+          return { ok: false as const };
+        });
+      cachedDiscoveredPhoneCallOnlyPlugins = pending;
     }
     return cachedDiscoveredPhoneCallOnlyPlugins;
+  };
+
+  const classifySubagentIsPhoneCallOnly = async (
+    record: Pick<
+      BrainSubagentRecord,
+      "agentId" | "voiceSessionId" | "threadGeneration" | "plugins"
+    >,
+  ): Promise<boolean> => {
+    if (options.isPhoneCallOnlySubagent) {
+      try {
+        if (await options.isPhoneCallOnlySubagent(record)) return true;
+      } catch {
+        // Fail closed if the isolation predicate throws.
+        return true;
+      }
+    }
+    if (record.plugins.length === 0) return false;
+    if (record.plugins.some((name) => BUILTIN_PHONE_CALL_ONLY_PLUGINS.has(name))) {
+      return true;
+    }
+    if (options.phoneCallOnlyPlugins !== undefined) {
+      const configured = await resolvePluginNameSet(options.phoneCallOnlyPlugins);
+      if (!configured.ok) return true;
+      return record.plugins.some((name) => configured.plugins.has(name));
+    }
+    const discovered = await loadDiscoveredPhoneCallOnlyPlugins();
+    // Fail closed if plugin discovery fails: cannot prove a plugin subagent is not phone-call-only.
+    if (!discovered.ok) return true;
+    return record.plugins.some((name) => discovered.plugins.has(name));
   };
 
   const tableExists = (tableName: string): boolean =>
@@ -921,32 +1026,28 @@ export function createSqliteContextPointerResolvers(options: {
 
   return {
     readEpisode: (pointer) => {
-      if (pointer.refId !== pointer.parentSessionId) {
-        const childSlice = readSessionTurnsAndTasks(pointer.refId);
-        if (childSlice.turns.length > 0 || childSlice.taskOutcomes.length > 0) {
-          return childSlice;
-        }
-      }
+      // Always stay strictly scoped to pointer.parentSessionId bounded by the episode/fork window
+      // (never read an arbitrary refId as an unscoped foreign session_id).
       const window = resolveEpisodeWindow(pointer);
       return readSessionTurnsAndTasks(pointer.parentSessionId, window);
+    },
+    inspectSubagent: async (pointer) => {
+      if (!options.subagents) return undefined;
+      const record = options.subagents.get(pointer.refId);
+      if (!record) return undefined;
+      const isPhoneCallOnly = await classifySubagentIsPhoneCallOnly(record);
+      return {
+        voiceSessionId: record.voiceSessionId,
+        agentType: record.agentType,
+        plugins: record.plugins,
+        isPhoneCallOnly,
+      };
     },
     readSubagent: async (pointer) => {
       if (!options.subagents) return undefined;
       const record = options.subagents.get(pointer.refId);
       if (!record) return undefined;
-      let isPhoneCallOnly = false;
-      if (options.isPhoneCallOnlySubagent) {
-        isPhoneCallOnly = Boolean(await options.isPhoneCallOnlySubagent(record));
-      }
-      if (!isPhoneCallOnly && record.plugins.length > 0) {
-        const configured = await resolvePluginNameSet(options.phoneCallOnlyPlugins);
-        if (record.plugins.some((name) => configured.has(name))) {
-          isPhoneCallOnly = true;
-        } else {
-          const discovered = await loadDiscoveredPhoneCallOnlyPlugins();
-          isPhoneCallOnly = record.plugins.some((name) => discovered.has(name));
-        }
-      }
+      const isPhoneCallOnly = await classifySubagentIsPhoneCallOnly(record);
       // Explicitly allow reading across threadGeneration boundaries, while still pinning voiceSessionId.
       return {
         agentId: record.agentId,
@@ -965,7 +1066,16 @@ export function createSqliteContextPointerResolvers(options: {
     },
     ...(options.t3Inspector ? { t3Inspector: options.t3Inspector } : {}),
     readPhoneCall: (pointer) => {
-      const { turns } = readSessionTurnsAndTasks(pointer.refId);
+      // Only read turns from an explicitly authorized phone-call session (or the parent session
+      // bounded to the pointer's window); never read an arbitrary foreign standard session_id.
+      const isOwnParent = pointer.refId === pointer.parentSessionId;
+      const isVerifiedPhoneSession =
+        !isOwnParent && options.isPhoneCallSession?.(pointer.refId) === true;
+      if (!isOwnParent && !isVerifiedPhoneSession) return undefined;
+      const window = isOwnParent
+        ? { startedAt: pointer.createdAt, endedAt: pointer.completedAt }
+        : undefined;
+      const { turns } = readSessionTurnsAndTasks(pointer.refId, window);
       if (turns.length === 0) return undefined;
       return {
         turns: turns.map((turn) => ({
@@ -1091,12 +1201,23 @@ export function createContextPointerToolBinding(
             if (slice) {
               let sliceIsPhoneCallOnly = slice.isPhoneCallOnly === true;
               if (!sliceIsPhoneCallOnly && slice.plugins && slice.plugins.length > 0) {
-                const phoneOnlyPlugins = await resolvePluginNameSet(options.phoneCallOnlyPlugins);
-                sliceIsPhoneCallOnly = slice.plugins.some((pluginName) =>
-                  phoneOnlyPlugins.has(pluginName),
-                );
+                if (
+                  slice.plugins.some((pluginName) =>
+                    BUILTIN_PHONE_CALL_ONLY_PLUGINS.has(pluginName),
+                  )
+                ) {
+                  sliceIsPhoneCallOnly = true;
+                } else {
+                  const phoneOnlyPlugins = await resolvePluginNameSet(options.phoneCallOnlyPlugins);
+                  sliceIsPhoneCallOnly =
+                    !phoneOnlyPlugins.ok ||
+                    slice.plugins.some((pluginName) => phoneOnlyPlugins.plugins.has(pluginName));
+                }
               }
-              if (!options.isPhoneCallSession && sliceIsPhoneCallOnly) {
+              // External phone-call sessions are already fenced above (their own phone-only
+              // subagents remain accessible via `read_agent`); owner sessions can never peek
+              // phone-call-only subagents.
+              if (sliceIsPhoneCallOnly) {
                 return {
                   kind: "denied",
                   reason: `Subagent "${slice.agentId}" is only available in phone-call sessions.`,
@@ -1108,6 +1229,9 @@ export function createContextPointerToolBinding(
               ) {
                 effectiveTrust = "untrusted_external";
               }
+            } else if (!isUntrustedPointerTrust(effectiveTrust)) {
+              // Fail closed when subagent metadata cannot be verified: fence summary & disable capture.
+              effectiveTrust = "untrusted_external";
             }
             formatted = formatSubagentExcerpt(pointer, slice, focus, maxChars);
             break;
@@ -1231,17 +1355,51 @@ export function createContextPointerToolBinding(
           } satisfies ContextPointerDeniedResult;
         }
 
+        const requestedLimit = parsed.data.limit ?? 8;
         const matches = options.store.searchPointers(options.currentSessionId, parsed.data.query, {
           kinds: parsed.data.kinds,
           includeFaded: parsed.data.includeFaded ?? true,
-          limit: parsed.data.limit ?? 8,
+          limit: Math.min(40, requestedLimit * 2 + 4),
           nowMs,
           salienceConfig: options.salienceConfig,
         });
 
         let hasUntrusted = false;
-        const formattedMatches = matches.map((match) => {
-          const trust = effectiveTrustOf(match.pointer);
+        const formattedMatches: Array<Record<string, unknown>> = [];
+        for (const match of matches) {
+          if (formattedMatches.length >= requestedLimit) break;
+          let trust = effectiveTrustOf(match.pointer);
+          if (match.pointer.kind === "subagent") {
+            const meta =
+              (await options.resolvers?.inspectSubagent?.(match.pointer)) ??
+              (await options.resolvers?.readSubagent?.(match.pointer, { maxChars: 0 }));
+            if (meta) {
+              if (meta.voiceSessionId !== options.currentSessionId) continue;
+              let metaIsPhoneCallOnly = meta.isPhoneCallOnly === true;
+              if (!metaIsPhoneCallOnly && meta.plugins && meta.plugins.length > 0) {
+                if (
+                  meta.plugins.some((pluginName) => BUILTIN_PHONE_CALL_ONLY_PLUGINS.has(pluginName))
+                ) {
+                  metaIsPhoneCallOnly = true;
+                } else {
+                  const phoneOnlyPlugins = await resolvePluginNameSet(options.phoneCallOnlyPlugins);
+                  metaIsPhoneCallOnly =
+                    !phoneOnlyPlugins.ok ||
+                    meta.plugins.some((pluginName) => phoneOnlyPlugins.plugins.has(pluginName));
+                }
+              }
+              if (metaIsPhoneCallOnly) continue;
+              if (
+                ((meta.plugins && meta.plugins.length > 0) || meta.agentType === "plugin") &&
+                !isUntrustedPointerTrust(trust)
+              ) {
+                trust = "untrusted_external";
+              }
+            } else if (!isUntrustedPointerTrust(trust)) {
+              // Fail closed when subagent metadata is unavailable: fence summary & disable capture.
+              trust = "untrusted_external";
+            }
+          }
           if (isUntrustedPointerTrust(trust)) {
             hasUntrusted = true;
             const fencedSummary = fenceUntrustedPointerExcerpt(match.pointer.summary, {
@@ -1249,7 +1407,7 @@ export function createContextPointerToolBinding(
               extraSecrets,
               maxChars: 320,
             });
-            return {
+            formattedMatches.push({
               pointerId: match.pointer.pointerId,
               kind: match.pointer.kind,
               refId: match.pointer.refId,
@@ -1268,9 +1426,10 @@ export function createContextPointerToolBinding(
                 .map((topic) => scrubPointerText(topic, { extraSecrets, maxChars: 48 }))
                 .filter(Boolean),
               lastTouchedAt: match.pointer.lastTouchedAt,
-            };
+            });
+            continue;
           }
-          return {
+          formattedMatches.push({
             pointerId: match.pointer.pointerId,
             kind: match.pointer.kind,
             refId: match.pointer.refId,
@@ -1284,8 +1443,8 @@ export function createContextPointerToolBinding(
             openLoops: match.pointer.openLoops,
             topics: match.pointer.topics,
             lastTouchedAt: match.pointer.lastTouchedAt,
-          };
-        });
+          });
+        }
 
         if (hasUntrusted) {
           return {

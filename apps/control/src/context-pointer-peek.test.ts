@@ -869,4 +869,294 @@ describe("Speed 2: createContextPointerToolBinding (peek_context & search_pointe
 
     db.close();
   });
+
+  test("fails closed on plugin discovery errors and fences/filters plugin & phone-only subagents across fastPeek, search, and missing-slice peek", async () => {
+    const ledger = new Ledger(":memory:");
+    try {
+      const sessionId = "voice-subagent-failclosed";
+      ledger.startSessionConnection(sessionId, "openai", "desktop");
+
+      ledger.subagents.create({
+        agentId: "agent-skyphone-fc",
+        voiceSessionId: sessionId,
+        threadGeneration: 1,
+        agentType: "plugin",
+        taskName: "Verify inbound caller",
+        plugins: ["skyphone"],
+        model: { instanceId: "openai-codex", model: "gpt-5.4", options: [] },
+        now: isoOffset(-2 * HOUR_MS),
+      });
+      ledger.subagents.create({
+        agentId: "agent-custom-plugin",
+        voiceSessionId: sessionId,
+        threadGeneration: 1,
+        agentType: "plugin",
+        taskName: "Check vendor portal",
+        plugins: ["custom-vendor"],
+        model: { instanceId: "openai-codex", model: "gpt-5.4", options: [] },
+        now: isoOffset(-2 * HOUR_MS),
+      });
+
+      const skyPtr = ledger.contextPointers.upsertPointer({
+        parentSessionId: sessionId,
+        kind: "subagent",
+        refId: "agent-skyphone-fc",
+        title: "SkyPhone caller verification",
+        summary: "Caller gave secret code 112233.",
+        topics: ["skyphone", "caller"],
+        state: "completed",
+        trust: "owner_memory",
+        now: isoOffset(-30 * 60_000),
+      });
+      const vendorPtr = ledger.contextPointers.upsertPointer({
+        parentSessionId: sessionId,
+        kind: "subagent",
+        refId: "agent-custom-plugin",
+        title: "Vendor portal check",
+        summary: "Vendor sent OTP is: 778899 on portal.",
+        topics: ["vendor", "portal"],
+        state: "completed",
+        trust: "owner_memory",
+        now: isoOffset(-30 * 60_000),
+      });
+      const deletedSubPtr = ledger.contextPointers.upsertPointer({
+        parentSessionId: sessionId,
+        kind: "subagent",
+        refId: "agent-deleted-unknown",
+        title: "Deleted subagent check",
+        summary: "Found PIN number is 5544 in deleted subagent.",
+        topics: ["deleted", "subagent"],
+        state: "completed",
+        trust: "owner_memory",
+        now: isoOffset(-30 * 60_000),
+      });
+
+      // 1. Plugin discovery failure fails closed (denies custom-vendor), then recovers once discovery succeeds.
+      let shouldFailDiscovery = true;
+      const flakyResolvers = createSqliteContextPointerResolvers({
+        database: ledger.database,
+        subagents: ledger.subagents,
+        discoverPlugins: async () => {
+          if (shouldFailDiscovery) {
+            throw new Error("simulated plugin disk read failure");
+          }
+          return { roots: [], plugins: [], diagnostics: [] };
+        },
+      });
+      const flakyBinding = createContextPointerToolBinding({
+        store: ledger.contextPointers,
+        currentSessionId: sessionId,
+        trustTier: "owner",
+        now: () => BASE_NOW_MS,
+        resolvers: flakyResolvers,
+      });
+
+      const deniedOnDiscoveryFailure = await flakyBinding.invoke(
+        PEEK_CONTEXT_TOOL_NAME,
+        { pointerId: vendorPtr.pointerId },
+        { toolCallId: "tc-fail-closed" },
+      );
+      expect(deniedOnDiscoveryFailure).toEqual({
+        kind: "denied",
+        reason: 'Subagent "agent-custom-plugin" is only available in phone-call sessions.',
+      });
+
+      shouldFailDiscovery = false;
+      const recoveredFenced = (await flakyBinding.invoke(
+        PEEK_CONTEXT_TOOL_NAME,
+        { pointerId: vendorPtr.pointerId },
+        { toolCallId: "tc-recovered" },
+      )) as PeekContextUntrustedResult;
+      expect(recoveredFenced.kind).toBe("untrusted");
+      expect(recoveredFenced.preserveCapture).toBe(false);
+      expect(recoveredFenced.privateContext).toBe(true);
+      expect(recoveredFenced.data.excerpt).toMatch(UNTRUSTED_POINTER_FENCE_RE);
+      expect(recoveredFenced.data.excerpt).not.toContain("778899");
+
+      // 2. Missing subagent slice still fails closed to untrusted_external fencing in peek_context.
+      const missingSliceRes = (await flakyBinding.invoke(
+        PEEK_CONTEXT_TOOL_NAME,
+        { pointerId: deletedSubPtr.pointerId },
+        { toolCallId: "tc-missing-slice" },
+      )) as PeekContextUntrustedResult;
+      expect(missingSliceRes.kind).toBe("untrusted");
+      expect(missingSliceRes.preserveCapture).toBe(false);
+      expect(missingSliceRes.privateContext).toBe(true);
+      expect(missingSliceRes.data.excerpt).toMatch(UNTRUSTED_POINTER_FENCE_RE);
+      expect(missingSliceRes.data.excerpt).not.toContain("5544");
+
+      // 3. search_pointers excludes phone-call-only subagents and fences plugin subagent summaries.
+      const skySearch = (await flakyBinding.invoke(
+        SEARCH_POINTERS_TOOL_NAME,
+        { query: "skyphone caller" },
+        { toolCallId: "tc-search-sky" },
+      )) as { kind: string; totalMatches: number };
+      expect(skySearch.kind).toBe("ok");
+      expect(skySearch.totalMatches).toBe(0);
+
+      const vendorSearch = (await flakyBinding.invoke(
+        SEARCH_POINTERS_TOOL_NAME,
+        { query: "vendor portal" },
+        { toolCallId: "tc-search-vendor" },
+      )) as {
+        kind: string;
+        preserveCapture: boolean;
+        privateContext: boolean;
+        data: { matches: Array<{ pointerId: string; trust: string; summary: string }> };
+      };
+      expect(vendorSearch.kind).toBe("untrusted");
+      expect(vendorSearch.preserveCapture).toBe(false);
+      expect(vendorSearch.privateContext).toBe(true);
+      expect(vendorSearch.data.matches).toHaveLength(1);
+      expect(vendorSearch.data.matches[0]!.pointerId).toBe(vendorPtr.pointerId);
+      expect(vendorSearch.data.matches[0]!.trust).toBe("untrusted_external");
+      expect(vendorSearch.data.matches[0]!.summary).toMatch(UNTRUSTED_POINTER_FENCE_RE);
+      expect(vendorSearch.data.matches[0]!.summary).not.toContain("778899");
+
+      // 4. fastPeekPointers excludes skyphone subagents and fences plugin/unverified subagents.
+      const fastSky = fastPeekPointers({
+        store: ledger.contextPointers,
+        parentSessionId: sessionId,
+        utterance: `Check ${skyPtr.pointerId} skyphone caller`,
+        nowMs: BASE_NOW_MS,
+        subagents: ledger.subagents,
+      });
+      expect(fastSky.hits).toHaveLength(0);
+
+      const fastVendor = fastPeekPointers({
+        store: ledger.contextPointers,
+        parentSessionId: sessionId,
+        utterance: "What did the vendor portal check find?",
+        nowMs: BASE_NOW_MS,
+        subagents: ledger.subagents,
+      });
+      expect(fastVendor.hits).toHaveLength(1);
+      expect(fastVendor.hits[0]!.fenced).toBe(true);
+      expect(fastVendor.hits[0]!.excerpt).toMatch(UNTRUSTED_POINTER_FENCE_RE);
+      expect(fastVendor.hits[0]!.excerpt).not.toContain("778899");
+      expect(fastVendor.preserveCapture).toBe(false);
+      expect(fastVendor.privateContext).toBe(true);
+
+      // Even without passing `subagents`, unverified subagent pointers fail closed to fenced/untrusted.
+      const fastUnverified = fastPeekPointers({
+        store: ledger.contextPointers,
+        parentSessionId: sessionId,
+        utterance: "What did the vendor portal check find?",
+        nowMs: BASE_NOW_MS,
+      });
+      expect(fastUnverified.hits).toHaveLength(1);
+      expect(fastUnverified.hits[0]!.fenced).toBe(true);
+      expect(fastUnverified.preserveCapture).toBe(false);
+      expect(fastUnverified.privateContext).toBe(true);
+    } finally {
+      ledger.close();
+    }
+  });
+
+  test("pointer resolvers never read unscoped foreign session IDs in readEpisode or readPhoneCall", async () => {
+    const ledger = new Ledger(":memory:");
+    try {
+      const ownerSession = "sess-owner-scoped";
+      const foreignSession = "sess-foreign-secret";
+      const verifiedPhoneSession = "sess-verified-phone";
+      const ownerEpoch = ledger.startSessionConnection(ownerSession, "openai", "desktop");
+      const foreignEpoch = ledger.startSessionConnection(foreignSession, "openai", "desktop");
+      const phoneEpoch = ledger.startSessionConnection(verifiedPhoneSession, "openai", "desktop");
+
+      ledger.appendEvent(ownerSession, ownerEpoch, {
+        eventId: "ev-owner-1",
+        source: "desktop",
+        ingestionPolicy: "eligible",
+        createdAt: isoOffset(-30 * 60_000),
+        type: "UserTurnFinal",
+        payload: { turnId: "t-owner-1", text: "Owner session turn only." },
+      });
+      ledger.appendEvent(foreignSession, foreignEpoch, {
+        eventId: "ev-foreign-1",
+        source: "desktop",
+        ingestionPolicy: "eligible",
+        createdAt: isoOffset(-30 * 60_000),
+        type: "UserTurnFinal",
+        payload: { turnId: "t-foreign-1", text: "FOREIGN-SECRET-TRANSCRIPT-DO-NOT-LEAK" },
+      });
+      ledger.appendEvent(verifiedPhoneSession, phoneEpoch, {
+        eventId: "ev-phone-1",
+        source: "openai",
+        ingestionPolicy: "eligible",
+        createdAt: isoOffset(-20 * 60_000),
+        type: "UserTurnFinal",
+        payload: { turnId: "t-phone-1", text: "Courier arriving at lobby in five minutes." },
+      });
+
+      // Forged/colliding episode pointer whose refId matches foreignSession.
+      const collidingEp = ledger.contextPointers.upsertPointer({
+        parentSessionId: ownerSession,
+        kind: "episode",
+        refId: foreignSession,
+        title: "Colliding episode ref",
+        summary: "Own episode summary.",
+        state: "completed",
+        now: isoOffset(-25 * 60_000),
+      });
+      // Forged/colliding phone_call pointer whose refId matches foreignSession.
+      const collidingPhone = ledger.contextPointers.upsertPointer({
+        parentSessionId: ownerSession,
+        kind: "phone_call",
+        refId: foreignSession,
+        title: "Colliding phone ref",
+        summary: "Phone call summary only.",
+        state: "completed",
+        trust: "fenced_phone_caller",
+        now: isoOffset(-25 * 60_000),
+      });
+      // Legitimate phone_call pointer whose refId is verified via isPhoneCallSession.
+      const verifiedPhone = ledger.contextPointers.upsertPointer({
+        parentSessionId: ownerSession,
+        kind: "phone_call",
+        refId: verifiedPhoneSession,
+        title: "Courier call",
+        summary: "Delivery arriving soon.",
+        state: "completed",
+        trust: "fenced_phone_caller",
+        now: isoOffset(-20 * 60_000),
+      });
+
+      const binding = createContextPointerToolBinding({
+        store: ledger.contextPointers,
+        currentSessionId: ownerSession,
+        trustTier: "owner",
+        now: () => BASE_NOW_MS,
+        resolvers: createSqliteContextPointerResolvers({
+          database: ledger.database,
+          isPhoneCallSession: (sid) => sid === verifiedPhoneSession,
+        }),
+      });
+
+      const epRes = (await binding.invoke(
+        PEEK_CONTEXT_TOOL_NAME,
+        { pointerId: collidingEp.pointerId },
+        { toolCallId: "tc-colliding-ep" },
+      )) as PeekContextOwnerResult;
+      expect(epRes.kind).toBe("ok");
+      expect(epRes.excerpt).not.toContain("FOREIGN-SECRET-TRANSCRIPT-DO-NOT-LEAK");
+
+      const collidingPhoneRes = (await binding.invoke(
+        PEEK_CONTEXT_TOOL_NAME,
+        { pointerId: collidingPhone.pointerId },
+        { toolCallId: "tc-colliding-phone" },
+      )) as PeekContextUntrustedResult;
+      expect(collidingPhoneRes.kind).toBe("untrusted");
+      expect(collidingPhoneRes.data.excerpt).not.toContain("FOREIGN-SECRET-TRANSCRIPT-DO-NOT-LEAK");
+
+      const verifiedPhoneRes = (await binding.invoke(
+        PEEK_CONTEXT_TOOL_NAME,
+        { pointerId: verifiedPhone.pointerId },
+        { toolCallId: "tc-verified-phone" },
+      )) as PeekContextUntrustedResult;
+      expect(verifiedPhoneRes.kind).toBe("untrusted");
+      expect(verifiedPhoneRes.data.excerpt).toContain("Courier arriving at lobby");
+    } finally {
+      ledger.close();
+    }
+  });
 });
