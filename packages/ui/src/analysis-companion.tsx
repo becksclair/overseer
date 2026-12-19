@@ -1033,13 +1033,8 @@ export function mountAnalysisCompanion(
   let expanded = false;
   let activeView: AnalysisCompanionView = "live";
   let lastNotifiedExpanded = false;
-  // Non-sensitive connection-scoped watermark; persists across Analysis Mode exit so delayed
-  // active frames from an exited epoch cannot repopulate or reopen the console (S4).
   let watermark: { analysisEpoch: number; revision: number } | null = null;
-  // Tracks last explicit assistant highlight so routine refreshes never re-open a hidden console (S8).
   let lastAssistantHighlightKey: string | null = null;
-  // Tracks in-flight user selection so mismatched inspector evidence is cleared until the matching
-  // request is confirmed (by revision or matching user selection) or rejected/rolled back (S7).
   let pendingSelection: {
     requestId: string;
     turnId: string | null;
@@ -1217,7 +1212,6 @@ export function mountAnalysisCompanion(
         }
       }
 
-      // Auto-expand ONLY on a new explicit assistant selection (not telemetry/timing refreshes).
       if (message.selectionSource === "assistant") {
         const highlightKey = `${message.analysisEpoch}:${message.selectedTurnId ?? ""}:${message.selectedView ?? ""}`;
         if (highlightKey !== lastAssistantHighlightKey || message.analysisEpoch !== prevEpoch) {

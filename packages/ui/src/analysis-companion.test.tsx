@@ -54,13 +54,11 @@ describe("AnalysisCompanion views", () => {
     expect(html).toContain("Voice synced");
     expect(html).toContain("Highlighted by voice");
 
-    // Timeline turns & badges
     expect(html).toContain("#4");
     expect(html).toContain("delegation");
     expect(html).toContain("Gate denied");
     expect(html).toContain("Interrupted");
 
-    // Decisions & threshold marker
     expect(html).toContain("Operator delegation gate");
     expect(html).toContain("delegate_operator");
     expect(html).toContain("88%");
@@ -68,26 +66,22 @@ describe("AnalysisCompanion views", () => {
     expect(html).toContain("ac-prob-threshold");
     expect(html).toContain("observed");
 
-    // Tool executions
     expect(html).toContain("desktop_observe");
     expect(html).toContain("desktop_click");
     expect(html).toContain("DESKTOP_READ_ONLY");
     expect(html).toContain("denied");
     expect(html).toContain("withheld");
 
-    // Context provenance
     expect(html).toContain("2/4 injected");
     expect(html).toContain("Vesper release dashboard");
     expect(html).toContain("Stale");
     expect(html).toContain("desktop_policy");
     expect(html).toContain("partial");
 
-    // Unknowns & omissions
     expect(html).toContain("Unknowns &amp; Omissions");
     expect(html).toContain("inspectedContext.memory.refs");
     expect(html).toContain("inspect_context_at_turn");
 
-    // Wave 2 slots
     expect(html).toContain('data-slot="simulations"');
     expect(html).toContain("If desktop access were &#x27;on&#x27;");
     expect(html).toContain("simulated");
@@ -159,16 +153,13 @@ describe("mountAnalysisCompanion bidirectional sync and teardown", () => {
       },
     });
 
-    // Initial mount stays hidden and renders null.
     expect(host.hidden).toBe(true);
     expect(rendered.at(-1)).toBeNull();
 
-    // Auto snapshot keeps console collapsed until user expands or assistant highlights.
     controller.applyMessage(fixture.get());
     expect(controller.isExpanded()).toBe(false);
     expect(host.hidden).toBe(true);
 
-    // Assistant highlight auto-expands and switches to inspector view.
     controller.applyMessage(fixture.select("turn-3", "inspector", "assistant"));
     expect(controller.isExpanded()).toBe(true);
     expect(host.hidden).toBe(false);
@@ -180,8 +171,6 @@ describe("mountAnalysisCompanion bidirectional sync and teardown", () => {
     expect(element.props.snapshot?.selectedTurnId).toBe("turn-3");
     expect(element.props.snapshot?.selectionSource).toBe("assistant");
 
-    // User tapping a turn invokes onSelect with requestId, analysisEpoch, turnId, and view,
-    // and enters pending state without rendering stale mismatched inspector evidence (S7).
     element.props.onSelectTurn("turn-1", "inspector");
     expect(selections).toHaveLength(1);
     expect(selections[0]).toMatchObject({
@@ -197,7 +186,6 @@ describe("mountAnalysisCompanion bidirectional sync and teardown", () => {
     expect(pendingHtml).not.toContain("User barge-in after 410ms");
     expect(pendingHtml).not.toContain("Camera frame freshness check");
 
-    // Stale revision for the same epoch is ignored.
     const beforeStaleRev = controller.getSnapshot()?.revision;
     controller.applyMessage({
       ...ANALYSIS_COMPANION_FIXTURE_DELEGATION_DENIED,
@@ -206,7 +194,6 @@ describe("mountAnalysisCompanion bidirectional sync and teardown", () => {
     });
     expect(controller.getSnapshot()?.revision).toBe(beforeStaleRev);
 
-    // Teardown message (active: false) immediately clears snapshot, collapses, hides host, and renders null.
     controller.applyMessage(fixture.teardown());
     expect(controller.isExpanded()).toBe(false);
     expect(controller.getSnapshot()).toBeNull();
@@ -214,7 +201,6 @@ describe("mountAnalysisCompanion bidirectional sync and teardown", () => {
     expect(rendered.at(-1)).toBeNull();
     expect(expandedEvents).toEqual([true, false]);
 
-    // Explicit clear() and dispose() clean up cleanly.
     controller.dispose();
     expect(unmounted).toBe(true);
   });
@@ -233,7 +219,6 @@ describe("mountAnalysisCompanion bidirectional sync and teardown", () => {
       onSelect() {},
     });
 
-    // Enter epoch 2, rev 3.
     const epoch2Rev3 = {
       ...ANALYSIS_COMPANION_FIXTURE_DELEGATION_DENIED,
       analysisEpoch: 2,
@@ -243,7 +228,6 @@ describe("mountAnalysisCompanion bidirectional sync and teardown", () => {
     controller.applyMessage(epoch2Rev3);
     expect(controller.isExpanded()).toBe(true);
 
-    // Delayed teardown from OLDER epoch 1 must NOT wipe active epoch 2.
     controller.applyMessage({
       ...epoch2Rev3,
       analysisEpoch: 1,
@@ -257,8 +241,6 @@ describe("mountAnalysisCompanion bidirectional sync and teardown", () => {
     expect(controller.getSnapshot()?.analysisEpoch).toBe(2);
     expect(controller.isExpanded()).toBe(true);
 
-    // Local clear() on Analysis Mode exit preserves watermark so delayed rev 2 or rev 3 active frame
-    // from the exited epoch cannot repopulate or reopen the console.
     controller.clear();
     expect(controller.getSnapshot()).toBeNull();
     expect(controller.isExpanded()).toBe(false);
@@ -269,7 +251,6 @@ describe("mountAnalysisCompanion bidirectional sync and teardown", () => {
     expect(controller.isExpanded()).toBe(false);
     expect(host.hidden).toBe(true);
 
-    // A genuinely newer epoch (epoch 3, rev 1) IS accepted.
     controller.applyMessage({
       ...epoch2Rev3,
       analysisEpoch: 3,
@@ -278,7 +259,6 @@ describe("mountAnalysisCompanion bidirectional sync and teardown", () => {
     });
     expect(controller.getSnapshot()?.analysisEpoch).toBe(3);
 
-    // resetConnection clears the watermark for a brand new call/connection.
     controller.clear({ resetConnection: true });
     controller.applyMessage({
       ...epoch2Rev3,
@@ -315,7 +295,6 @@ describe("mountAnalysisCompanion bidirectional sync and teardown", () => {
       selectionSource: "assistant",
     });
 
-    // Server rejects turn-1 selection via analysis-mode.select.result.
     const el1 = rendered.at(-1) as ReactElement<AnalysisCompanionProps>;
     el1.props.onSelectTurn("turn-1", "timeline");
     expect((rendered.at(-1) as ReactElement<AnalysisCompanionProps>).props.pendingTurnId).toBe(
@@ -335,7 +314,6 @@ describe("mountAnalysisCompanion bidirectional sync and teardown", () => {
     expect(rolledBack.props.snapshot?.selectedTurnId).toBe("turn-4");
     expect(rolledBack.props.selectionError).toBe("Turn is no longer available");
 
-    // Transport failure in onSelect also rolls back cleanly.
     shouldThrow = true;
     rolledBack.props.onSelectTurn("turn-2", "timeline");
     await Promise.resolve();
@@ -372,7 +350,6 @@ describe("mountAnalysisCompanion bidirectional sync and teardown", () => {
 
     controller.applyMessage(fixture.get());
 
-    // 1. User selects A (turn-1, req-1), then immediately selects B (turn-2, req-2) before A resolves.
     const el0 = rendered.at(-1) as ReactElement<AnalysisCompanionProps>;
     el0.props.onSelectTurn("turn-1", "inspector");
     const elAfterA = rendered.at(-1) as ReactElement<AnalysisCompanionProps>;
@@ -382,7 +359,6 @@ describe("mountAnalysisCompanion bidirectional sync and teardown", () => {
     const elAfterB = rendered.at(-1) as ReactElement<AnalysisCompanionProps>;
     expect(elAfterB.props.pendingTurnId).toBe("turn-2");
 
-    // 2. Earlier A result (req-1, rev 5) and A's companion snapshot (turn-1, rev 5) arrive while B is pending.
     controller.handleSelectResult({
       type: "analysis-mode.select.result",
       requestId: "req-1",
@@ -391,12 +367,10 @@ describe("mountAnalysisCompanion bidirectional sync and teardown", () => {
     });
     controller.applyMessage(fixture.select("turn-1", "inspector", "user"));
 
-    // Pending B MUST remain active (not cleared by A's snapshot!) and Inspector stays in pending state for turn-2.
     const afterASnapshot = rendered.at(-1) as ReactElement<AnalysisCompanionProps>;
     expect(afterASnapshot.props.pendingTurnId).toBe("turn-2");
     expect(renderToStaticMarkup(afterASnapshot)).toContain('data-pending="true"');
 
-    // 3. Routine telemetry refresh (rev 6, selectionSource: "auto") arrives while B is still pending.
     controller.applyMessage({
       ...fixture.get(),
       revision: 6,
@@ -414,7 +388,6 @@ describe("mountAnalysisCompanion bidirectional sync and teardown", () => {
     expect(afterTelemetry.props.pendingTurnId).toBe("turn-2");
     expect(afterTelemetry.props.snapshot?.live.latestQueryTiming?.totalMs).toBe(280);
 
-    // 4. Now B (req-2) is rejected by the server -> rejection handler STILL fires and rolls back cleanly!
     controller.handleSelectResult({
       type: "analysis-mode.select.result",
       requestId: "req-2",
@@ -426,7 +399,6 @@ describe("mountAnalysisCompanion bidirectional sync and teardown", () => {
     expect(afterBRejected.props.selectionError).toBe("Turn turn-2 was evicted");
     expect(afterBRejected.props.snapshot?.selectedTurnId).toBe("turn-1");
 
-    // 5. Next selection C (turn-3, req-3): server acks ok with rev 7, then rev 7 companion snapshot arrives -> clears cleanly!
     afterBRejected.props.onSelectTurn("turn-3", "inspector");
     expect((rendered.at(-1) as ReactElement<AnalysisCompanionProps>).props.pendingTurnId).toBe(
       "turn-3",
@@ -437,7 +409,6 @@ describe("mountAnalysisCompanion bidirectional sync and teardown", () => {
       ok: true,
       revision: 7,
     });
-    // Still pending until rev 7 snapshot arrives.
     expect((rendered.at(-1) as ReactElement<AnalysisCompanionProps>).props.pendingTurnId).toBe(
       "turn-3",
     );
@@ -476,12 +447,10 @@ describe("mountAnalysisCompanion bidirectional sync and teardown", () => {
     controller.applyMessage(base);
     expect(controller.isExpanded()).toBe(true);
 
-    // User collapses (hides) the console.
     const el = rendered.at(-1) as ReactElement<AnalysisCompanionProps>;
     el.props.onCollapse();
     expect(controller.isExpanded()).toBe(false);
 
-    // Routine telemetry refresh (same turn, even if sticky "assistant" OR reset to "auto") must NOT reopen.
     controller.applyMessage({
       ...base,
       revision: 3,
@@ -504,7 +473,6 @@ describe("mountAnalysisCompanion bidirectional sync and teardown", () => {
     });
     expect(controller.isExpanded()).toBe(false);
 
-    // A genuinely new explicit assistant highlight on another turn DOES auto-expand.
     controller.applyMessage({
       ...base,
       revision: 5,

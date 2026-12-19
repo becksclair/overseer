@@ -172,7 +172,6 @@ export class AnalysisCompanionStateManager {
   ): Promise<AnalysisCompanionControlMessage | null> {
     if (input.isOwner === false) return null;
 
-    // Reserve entry synchronously BEFORE any await so an immediate exit/disconnect invalidates it.
     const generation = ++this.#nextGeneration;
     const entry: ActiveCompanionEntry = {
       generation,
@@ -341,7 +340,6 @@ export class AnalysisCompanionStateManager {
     if (!entry.selectionExpired && entry.selectedTurnId === null && timeline.length > 0) {
       entry.selectedTurnId = timeline.at(-1)!.turnId;
     }
-    // Routine telemetry refreshes must not re-fire assistant auto-expand highlights.
     if (entry.selectionSource === "assistant") {
       entry.selectionSource = "auto";
     }

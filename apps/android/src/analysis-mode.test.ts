@@ -119,7 +119,6 @@ describe("Android / iPadOS Analysis Mode UI wiring and CSS invariants", () => {
     expect(html).toContain('id="analysis-mode-forget"');
     expect(html).toContain('id="analysis-mode-live"');
 
-    // Main wires VoiceAnalysisModeChanged, companion sync/teardown, orb analysisMode state, WS control, and UserTurnFinal guard
     expect(main).toContain('case "VoiceAnalysisModeChanged":');
     expect(main).toContain('if (message.type === "analysis-mode.companion")');
     expect(main).toContain("analysisCompanion.applyMessage(parsed)");

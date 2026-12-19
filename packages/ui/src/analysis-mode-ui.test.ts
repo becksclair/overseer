@@ -64,7 +64,6 @@ describe("createAnalysisModeController inspect toggle integration", () => {
     expect(inspectButton.disabled).toBe(true);
     expect(inspectButton.getAttribute("aria-expanded")).toBe("false");
 
-    // Click while inactive is ignored.
     inspectButton.dispatch("click");
     expect(inspectClicks).toBe(0);
 
@@ -80,13 +79,11 @@ describe("createAnalysisModeController inspect toggle integration", () => {
     expect(inspectButton.getAttribute("aria-expanded")).toBe("true");
     expect(inspectButton.dataset.expanded).toBe("true");
 
-    // Exiting Analysis Mode resets aria-expanded to false and disables inspectButton.
     controller.setActive(false);
     expect(inspectButton.disabled).toBe(true);
     expect(inspectButton.getAttribute("aria-expanded")).toBe("false");
     expect(inspectButton.dataset.expanded).toBe("false");
 
-    // Dispose detaches inspectButton listener.
     controller.setActive(true);
     controller.dispose();
     inspectButton.dispatch("click");

@@ -118,13 +118,11 @@ describe("AnalysisCompanionStateManager", () => {
       },
     });
 
-    // Non-owner cannot enter.
     expect(
       await manager.enter("sess-1", { connectionEpoch: 1, analysisEpoch: 1, isOwner: false }),
     ).toBeNull();
     expect(manager.isActive("sess-1")).toBe(false);
 
-    // Owner enters: auto-selects latest turn ("turn-2").
     const entered = await manager.enter("sess-1", {
       connectionEpoch: 2,
       analysisEpoch: 3,
@@ -137,7 +135,6 @@ describe("AnalysisCompanionStateManager", () => {
     expect(entered?.revision).toBe(1);
     expect(manager.getSelection("sess-1")?.selectedTurnId).toBe("turn-2");
 
-    // Non-owner selection is rejected.
     const nonOwner = await manager.selectFromClient("sess-1", {
       connectionEpoch: 2,
       analysisEpoch: 3,
@@ -147,7 +144,6 @@ describe("AnalysisCompanionStateManager", () => {
     });
     expect(nonOwner).toMatchObject({ ok: false, code: "NOT_OWNER" });
 
-    // Stale connection epoch is rejected.
     const staleConn = await manager.selectFromClient("sess-1", {
       connectionEpoch: 1,
       analysisEpoch: 3,
@@ -156,7 +152,6 @@ describe("AnalysisCompanionStateManager", () => {
     });
     expect(staleConn).toMatchObject({ ok: false, code: "STALE_CONNECTION_EPOCH" });
 
-    // Stale analysis epoch is rejected.
     const staleAnalysis = await manager.selectFromClient("sess-1", {
       connectionEpoch: 2,
       analysisEpoch: 2,
@@ -165,7 +160,6 @@ describe("AnalysisCompanionStateManager", () => {
     });
     expect(staleAnalysis).toMatchObject({ ok: false, code: "STALE_ANALYSIS_EPOCH" });
 
-    // Unknown turn ID is rejected.
     const missingTurn = await manager.selectFromClient("sess-1", {
       connectionEpoch: 2,
       analysisEpoch: 3,
@@ -174,7 +168,6 @@ describe("AnalysisCompanionStateManager", () => {
     });
     expect(missingTurn).toMatchObject({ ok: false, code: "TURN_NOT_FOUND" });
 
-    // Valid client selection updates state and increments revision.
     const userSelected = await manager.selectFromClient("sess-1", {
       connectionEpoch: 2,
       analysisEpoch: 3,
@@ -191,7 +184,6 @@ describe("AnalysisCompanionStateManager", () => {
       expect(userSelected.message.inspectedTurn?.turnId).toBe("turn-1");
     }
 
-    // Assistant selection sets selectionSource to "assistant" and defaults view to inspector.
     const assistantSelected = await manager.selectFromAssistant("sess-1", {
       turnId: "turn-2",
     });
@@ -223,13 +215,11 @@ describe("AnalysisCompanionStateManager", () => {
       },
     });
 
-    // Race 1: Immediate exit while enter() is awaiting listTurns.
     const pendingEnter = manager.enter("sess-race", {
       connectionEpoch: 1,
       analysisEpoch: 1,
       isOwner: true,
     });
-    // Entry was reserved synchronously so exit() can immediately tear it down and emit active=false.
     expect(manager.isActive("sess-race")).toBe(true);
     const teardown1 = manager.exit("sess-race");
     expect(teardown1?.active).toBe(false);
@@ -241,7 +231,6 @@ describe("AnalysisCompanionStateManager", () => {
     expect(manager.isActive("sess-race")).toBe(false);
     expect(manager.getSelection("sess-race")).toBeUndefined();
 
-    // Race 2: Exit while selectFromClient() is awaiting getLive inside #buildMessage.
     const manager2 = new AnalysisCompanionStateManager({
       providers: {
         listTurns: () => [sampleSummary],
@@ -286,11 +275,9 @@ describe("AnalysisCompanionStateManager", () => {
     await manager.enter("sess-teardown", { connectionEpoch: 5, analysisEpoch: 2 });
     expect(manager.isActive("sess-teardown")).toBe(true);
 
-    // Mismatched expectedConnectionEpoch must not tear down a newer connection.
     expect(manager.exit("sess-teardown", { expectedConnectionEpoch: 4 })).toBeNull();
     expect(manager.isActive("sess-teardown")).toBe(true);
 
-    // Matching teardown clears state and returns empty active=false message.
     const teardown = manager.exit("sess-teardown", { expectedConnectionEpoch: 5 });
     expect(teardown).not.toBeNull();
     expect(teardown?.active).toBe(false);
@@ -301,7 +288,6 @@ describe("AnalysisCompanionStateManager", () => {
     expect(manager.isActive("sess-teardown")).toBe(false);
     expect(manager.getSelection("sess-teardown")).toBeUndefined();
 
-    // Subsequent select requests fail as INACTIVE.
     const afterExit = await manager.selectFromClient("sess-teardown", {
       connectionEpoch: 5,
       analysisEpoch: 2,
@@ -486,7 +472,6 @@ describe("AnalysisCompanionStateManager", () => {
         timeZone: "UTC",
       });
 
-      // Live view gets current camera + frame age + bound tool count.
       const live = await providers.getLive("sess-real-fr");
       expect(live.register).toBe("focused");
       expect(live.boundToolCount).toBe(3);

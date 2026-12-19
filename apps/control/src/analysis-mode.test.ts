@@ -130,7 +130,6 @@ describe("AnalysisModeCoordinator", () => {
     expect(r2.ok).toBe(true);
     expect(replayed).toEqual([{ name: "probe_health", args: {} }]);
 
-    // Script a real tool round-trip through the ephemeral operator, not a fake takeaway.
     const askTool = async (name: string, args: unknown) => {
       const reply = await coordinator.ask(sessionId, `call:${name} ${JSON.stringify(args)}`, deps);
       if (!reply.ok) throw new Error(reply.reason);

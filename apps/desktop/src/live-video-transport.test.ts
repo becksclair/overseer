@@ -1465,7 +1465,6 @@ describe("swap error safety, async transceiver races, and stats publishing", () 
     expect(app).toContain("getPeerGeneration: () => liveVideo.getPeerGeneration()");
     expect(app).toContain("getSwapGeneration: () => activeSwapGeneration");
     expect(app).toContain("isSwapping: () => liveVideo.isSwapping()");
-    // An exhausted swap retires the old peer instead of claiming it was restored.
     expect(app).not.toContain('type: "client.analysis_swap.cancelled"');
   });
 

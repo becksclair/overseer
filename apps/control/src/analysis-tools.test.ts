@@ -1754,7 +1754,6 @@ test("select_analysis_turn syncs assistant highlight, blocks recursive replay, a
   });
   expect(calls).toEqual([{ turnId: "turn-42", view: "inspector" }]);
 
-  // Recursive replay of select_analysis_turn is denied.
   expect(
     await binding.invoke(
       "replay_tool",
@@ -1767,7 +1766,6 @@ test("select_analysis_turn syncs assistant highlight, blocks recursive replay, a
     code: "ANALYSIS_TOOL_BLOCKED",
   });
 
-  // Pre-hydrated snapshot carries UI-selected turnId into the next spoken Analysis Brain turn.
   const turnSnapshot = await buildAnalysisTurnSnapshot(
     depsWith({
       getSessionState: () => ({

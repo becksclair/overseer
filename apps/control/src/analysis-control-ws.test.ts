@@ -1153,7 +1153,6 @@ describe("Control WebSocket analysis-mode.select fencing and disconnect teardown
       };
     };
 
-    // Owner desktop connection enters Analysis Mode.
     const ownerConn = await openClient("desktop-owner", "desktop");
     const entered = await companion.enter("sess-comp-ws", {
       connectionEpoch: ownerConn.epoch,
@@ -1169,7 +1168,6 @@ describe("Control WebSocket analysis-mode.select fencing and disconnect teardown
       selectedTurnId: "turn-2",
     });
 
-    // Stale analysis epoch is rejected cleanly.
     const staleEpochRes = await ownerConn.sendSelect({
       type: "analysis-mode.select",
       requestId: "sel-stale",
@@ -1179,7 +1177,6 @@ describe("Control WebSocket analysis-mode.select fencing and disconnect teardown
     });
     expect(staleEpochRes).toMatchObject({ requestId: "sel-stale", ok: false });
 
-    // Valid owner selection succeeds and pushes refreshed companion snapshot.
     const okRes = await ownerConn.sendSelect({
       type: "analysis-mode.select",
       requestId: "sel-ok",
@@ -1197,7 +1194,6 @@ describe("Control WebSocket analysis-mode.select fencing and disconnect teardown
       revision: 2,
     });
 
-    // Non-owning principal mismatch (admin claiming owner: "android") is rejected.
     const mismatched = await openClient("admin-as-android", "android", "resume");
     service.broadcastAnalysisCompanion("sess-comp-ws", {
       ...entered!,
@@ -1216,7 +1212,6 @@ describe("Control WebSocket analysis-mode.select fencing and disconnect teardown
       reason: "Analysis companion selection is restricted to the owning principal",
     });
 
-    // Closing the active owner socket triggers disconnect teardown and clears RAM state.
     ownerConn.socket.close();
     await Bun.sleep(40);
     expect(disconnected.some((item) => item.sessionId === "sess-comp-ws")).toBe(true);
@@ -1389,7 +1384,6 @@ describe("Control WebSocket analysis-mode.select fencing and disconnect teardown
     });
     expect(callRes.status).toBe(200);
 
-    // Enter Analysis Mode -> companion pushes initial snapshot with real boundToolCount > 0 (S6).
     analysisActive = true;
     runtime.recordVoiceAnalysisMode({
       voiceSessionId: "sess-reconnect-s5",
@@ -1413,13 +1407,10 @@ describe("Control WebSocket analysis-mode.select fencing and disconnect teardown
     expect(firstFrame?.connectionEpoch).toBe(conn1.epoch);
     expect(firstFrame?.live.boundToolCount).toBeGreaterThan(0);
 
-    // Drop control socket (epoch 1) -> teardown clears RAM companion state.
     conn1.socket.close();
     await Bun.sleep(50);
     expect(runtime.analysisCompanion.isActive("sess-reconnect-s5")).toBe(false);
 
-    // Reconnect same call (epoch 2) while Analysis Mode is still active -> companion re-initializes
-    // for epoch 2, pushes fresh snapshot, and accepts analysis-mode.select on epoch 2 (S5).
     const conn2 = await connectControl("resume", "desktop-2");
     expect(conn2.epoch).toBeGreaterThan(conn1.epoch);
     await Bun.sleep(60);
