@@ -1,6 +1,7 @@
 import { Capacitor, registerPlugin, type PluginListenerHandle } from "@capacitor/core";
 import {
   actionApprovalControlMessageSchema,
+  analysisCompanionControlMessageSchema,
   analysisReadoutControlMessageSchema,
   callCostUpdatedControlMessageSchema,
   draftCardControlMessageSchema,
@@ -144,6 +145,7 @@ import {
   createBtwControlClient,
   isPointInsideOrb,
   mountActionApprovalCard,
+  mountAnalysisCompanion,
   mountBtwDrawer,
   mountDraftCard,
   mountPhoneCallPanel,
@@ -395,9 +397,11 @@ const conversation = $("#conversation");
 const connection = $("#connection");
 const analysisModeBanner = $("#analysis-mode-banner");
 const analysisModeToggle = $("#analysis-mode-toggle") as HTMLButtonElement;
+const analysisModeInspect = $("#analysis-mode-inspect") as HTMLButtonElement;
 const analysisModeExit = $("#analysis-mode-exit") as HTMLButtonElement;
 const analysisModeForget = $("#analysis-mode-forget") as HTMLButtonElement;
 const analysisModeLive = $("#analysis-mode-live");
+const analysisCompanionRoot = $("#analysis-companion-root");
 const activity = $("#activity");
 const workStatusLabel = $("#work-status");
 const voiceToggle = $("#voice-toggle") as HTMLButtonElement;
@@ -656,16 +660,35 @@ function syncVoiceOrb(analysisModeOverride?: boolean) {
   });
 }
 
+const analysisCompanion = mountAnalysisCompanion(analysisCompanionRoot, {
+  surface: "mobile",
+  onSelect: async ({ analysisEpoch, turnId, view }) => {
+    if (!thread.ready || !thread.identity) return;
+    await analysisModeControl.select({
+      analysisEpoch,
+      turnId,
+      ...(view !== undefined ? { view } : {}),
+    });
+  },
+  onExpandedChange: (expanded) => {
+    analysisMode.setCompanionExpanded(expanded);
+  },
+});
+
 const analysisMode = createAnalysisModeController(
   {
     root: document.documentElement,
     pill: analysisModeBanner,
     toggleButton: analysisModeToggle,
+    inspectButton: analysisModeInspect,
     exitButton: analysisModeExit,
     forgetButton: analysisModeForget,
     liveRegion: analysisModeLive,
   },
   {
+    onInspectToggle() {
+      analysisCompanion.toggleExpanded();
+    },
     async onEnter() {
       if (
         voiceCall.phase !== "active" ||
@@ -700,6 +723,7 @@ const analysisMode = createAnalysisModeController(
       }
     },
     async onExit({ forget }) {
+      analysisCompanion.clear();
       if (
         voiceCall.phase !== "active" ||
         activeProvider !== "openai" ||
@@ -742,6 +766,7 @@ function onVoicePhaseChanged() {
   const running = voiceCall.phase === "active" && activeProvider === "openai" && !mediaRecovery;
   analysisMode.setCallRunning(running);
   if (!running) {
+    analysisCompanion.clear();
     voiceCallMinEpoch = undefined;
     voiceCallMinSequence = 0;
     syncVoiceOrb(false);
@@ -1880,6 +1905,7 @@ function handleEvent(event: EventEnvelope, replay: boolean) {
         void openAiMedia?.setOutputEnabled(false).catch(() => undefined);
       }
       analysisMode.setActive(nextActive);
+      if (!nextActive) analysisCompanion.clear();
       syncVoiceOrb(nextActive);
       if (replay) {
         lastAnalysisToneActive = nextActive;
@@ -2122,6 +2148,20 @@ async function onControlMessage(raw: string) {
         querySeq: parsed.querySeq,
         ...(parsed.action !== undefined ? { action: parsed.action } : {}),
       });
+    }
+    return;
+  }
+  if (message.type === "analysis-mode.companion") {
+    const parsed = analysisCompanionControlMessageSchema.parse(message);
+    const activeSessionId = thread.identity?.sessionId ?? thread.target?.sessionId;
+    if (
+      activeSessionId &&
+      parsed.sessionId === activeSessionId &&
+      (parsed.connectionEpoch === undefined ||
+        !thread.identity ||
+        parsed.connectionEpoch === thread.identity.connectionEpoch)
+    ) {
+      analysisCompanion.applyMessage(parsed);
     }
     return;
   }
@@ -4533,6 +4573,7 @@ void Native.addListener("controlStatus", (event) => {
   phoneCallLiveClient.rejectPending("Control disconnected before phone-line request completed");
   phoneCallPanel.setSnapshot(null);
   btwDrawer.dismiss();
+  analysisCompanion.clear();
   thread.disconnect(message);
   if (event.terminal) {
     thread.forget();

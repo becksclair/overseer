@@ -32,9 +32,15 @@ import {
   type BtwContextSnapshot,
 } from "./btw-mode.ts";
 import {
+  AnalysisCompanionStateManager,
+  createFlightRecorderCompanionProviders,
+} from "./analysis-companion-state.ts";
+import {
   buildAnalysisLocalClock,
   formatAnalysisCost,
   formatAnalysisDuration,
+  registerAnalysisCompanionBridge,
+  unregisterAnalysisCompanionBridge,
   type AnalysisSessionStateSnapshot,
 } from "./analysis-tools.ts";
 import {
@@ -1559,6 +1565,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       }
     },
   );
+  let fallbackAnalysisEpoch = 0;
+  const analysisCompanion = new AnalysisCompanionStateManager();
   const btwConfig = options.btwMode;
   const btwCoordinator = btwConfig
     ? new BtwCoordinator(btwConfig.brain, {
@@ -3298,6 +3306,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       analysisSelfDiagnostics?.clearSession(sessionId);
       analysisEpochBySession.delete(sessionId);
       analysisFallbackQuerySeqBySession.delete(sessionId);
+      unregisterAnalysisCompanionBridge(sessionId);
+      const companionTeardown = analysisCompanion.exit(sessionId);
+      if (companionTeardown) service?.broadcastAnalysisCompanion(sessionId, companionTeardown);
       void analysisCoordinator?.exit(sessionId).catch((error: unknown) => options.onError?.(error));
     } else {
       options.camera?.pauseProviderLeg?.(sessionId);
@@ -7311,6 +7322,34 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             return { active: options.openAiRealtime!.isAnalysisMode?.(sessionId) ?? active };
           }
         : undefined,
+      selectAnalysisCompanion: async ({
+        sessionId,
+        connectionEpoch,
+        analysisEpoch,
+        turnId,
+        view,
+        isOwner,
+      }) => {
+        if (!isOwner || sessionTrustTier(sessionId) !== "owner") {
+          return {
+            ok: false as const,
+            reason: "Analysis companion selection is restricted to the owning session principal.",
+          };
+        }
+        return analysisCompanion.selectFromClient(sessionId, {
+          connectionEpoch,
+          analysisEpoch,
+          turnId,
+          ...(view !== undefined ? { view } : {}),
+          isOwner: true,
+        });
+      },
+      onAnalysisCompanionDisconnect: ({ sessionId, connectionEpoch }) => {
+        const teardown = analysisCompanion.exit(sessionId, {
+          expectedConnectionEpoch: connectionEpoch,
+        });
+        if (teardown) unregisterAnalysisCompanionBridge(sessionId);
+      },
       decide,
       onSession: (session) => {
         if (session.sessionChannel === "phone_call") {
@@ -7480,6 +7519,78 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     throw error;
   }
   t3Watcher?.start();
+  analysisCompanion.setProviders(
+    createFlightRecorderCompanionProviders({
+      getSessionState: async (sessionId): Promise<AnalysisSessionStateSnapshot> => {
+        const connection = openAiConnections.get(sessionId);
+        const live = options.openAiRealtime?.callStateSnapshot?.(sessionId);
+        const mode = connection?.toolContext
+          ? desktopAccess?.mode(connection.toolContext)
+          : undefined;
+        const activeTask = slot.task?.sessionId === sessionId ? slot.task : undefined;
+        const waiting =
+          connection?.state === "ready" && connection.offer
+            ? { state: "offered", instruction: connection.offer.instruction }
+            : (() => {
+                const held = queuedTask(sessionId);
+                return held ? { state: "queued", instruction: held.instruction } : null;
+              })();
+        const callRollup = ledger.usage.callRollup(sessionId);
+        const locale = sessionLocale(sessionId);
+        const selection = analysisCompanion.getSelection(sessionId);
+        return {
+          sessionId,
+          analysisMode: live?.analysisMode ?? analysisCoordinator?.isActive(sessionId) ?? false,
+          standby: live?.standby ?? connection?.standby === true,
+          register: live?.register ?? null,
+          liveContextUsageRatio: live?.liveContextUsageRatio ?? null,
+          clock: buildAnalysisLocalClock(Date.now(), undefined, locale),
+          desktopAccess: {
+            mode: mode ?? "off",
+            expired: false,
+            held:
+              spokenDesktop !== undefined &&
+              activeTask?.commandId === spokenDesktop.run.id &&
+              !spokenDesktop.run.dispatchable(),
+          },
+          camera: {
+            active: options.camera?.isOn?.(sessionId) ?? false,
+            spatial: summarizeFramePose(options.camera?.latestPose?.(sessionId)) ?? null,
+          },
+          tasks: {
+            active: activeTask
+              ? {
+                  taskId: activeTask.taskId,
+                  commandId: activeTask.commandId,
+                  instruction: activeTask.instruction,
+                  state: activeTask.state,
+                }
+              : null,
+            waiting,
+          },
+          callCost: {
+            totalCostUsd: callRollup.totalCostUsd,
+            voiceCostUsd: callRollup.voiceCostUsd,
+            llmCostUsd: callRollup.llmCostUsd,
+            voiceActiveSeconds: callRollup.voice.activeSeconds,
+            voicePausedSeconds: callRollup.voice.pausedSeconds,
+            totalTokens: callRollup.totalTokens,
+            cachedInputTokens: callRollup.cachedInputTokens,
+            subscriptionTokens: callRollup.subscriptionTokens,
+            callCostFormatted: formatAnalysisCost(callRollup.totalCostUsd, locale),
+            callDurationFormatted: formatAnalysisDuration(callRollup.voice.activeSeconds, locale),
+          },
+          availableReplayTools: [],
+          ...(selection
+            ? { selectedTurnId: selection.selectedTurnId, selectedView: selection.selectedView }
+            : {}),
+        };
+      },
+      inspectLiveVideo: (sessionId) => service.inspectLiveVideo(sessionId),
+      flightRecorder: options.analysisMode?.flightRecorder,
+      getLocale: (sessionId) => sessionLocale(sessionId),
+    }),
+  );
   outboundErrands =
     options.outboundErrands ??
     new OutboundErrandOrchestrator({
@@ -9821,6 +9932,38 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             });
           }
         }
+        const analysisEpoch =
+          analysisEpochBySession.get(change.voiceSessionId) ?? ++fallbackAnalysisEpoch;
+        registerAnalysisCompanionBridge(change.voiceSessionId, {
+          async selectTurn(input) {
+            const selected = await analysisCompanion.selectFromAssistant(
+              change.voiceSessionId,
+              input,
+            );
+            if (!selected.ok) {
+              return { ok: false, reason: selected.reason };
+            }
+            service.broadcastAnalysisCompanion(change.voiceSessionId, selected.message);
+            return {
+              ok: true,
+              selectedTurnId: selected.message.selectedTurnId,
+              selectedView: selected.message.selectedView,
+              revision: selected.message.revision,
+            };
+          },
+        });
+        void analysisCompanion
+          .enter(change.voiceSessionId, {
+            connectionEpoch: connection.connectionEpoch,
+            analysisEpoch,
+            isOwner: true,
+          })
+          .then((companionMsg) => {
+            if (companionMsg) {
+              service.broadcastAnalysisCompanion(change.voiceSessionId, companionMsg);
+            }
+          })
+          .catch((error: unknown) => options.onError?.(error));
       } else {
         if (change.forget) {
           analysisSelfDiagnostics?.clearSession(change.voiceSessionId);
@@ -9831,6 +9974,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           });
         }
         analysisEpochBySession.delete(change.voiceSessionId);
+        unregisterAnalysisCompanionBridge(change.voiceSessionId);
+        const companionTeardown = analysisCompanion.exit(change.voiceSessionId);
+        if (companionTeardown) {
+          service.broadcastAnalysisCompanion(change.voiceSessionId, companionTeardown);
+        }
         void analysisCoordinator
           ?.exit(change.voiceSessionId)
           .catch((error: unknown) => options.onError?.(error));
@@ -10044,8 +10192,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               !spokenDesktop.run.dispatchable(),
           },
           camera: {
-            active: options.camera?.isOn(sessionId) ?? false,
-            spatial: summarizeFramePose(options.camera?.latestPose(sessionId)) ?? null,
+            active: options.camera?.isOn?.(sessionId) ?? false,
+            spatial: summarizeFramePose(options.camera?.latestPose?.(sessionId)) ?? null,
           },
           tasks: {
             active: activeTask
@@ -10079,6 +10227,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           },
           availableReplayTools,
           boundSessionTools,
+          ...(analysisCompanion.getSelection(sessionId)
+            ? {
+                selectedTurnId: analysisCompanion.getSelection(sessionId)!.selectedTurnId,
+                selectedView: analysisCompanion.getSelection(sessionId)!.selectedView,
+              }
+            : {}),
           voiceCallControls,
           ...(live?.voiceTriggers ? { voiceTriggers: live.voiceTriggers } : {}),
         };
@@ -10164,6 +10318,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             analysisEpoch,
             note: "brain_failed",
           });
+        }
+        if (analysisEpochBySession.get(sessionId) === analysisEpoch) {
+          void analysisCompanion
+            .refresh(sessionId)
+            .then((refreshed) => {
+              if (refreshed) service.broadcastAnalysisCompanion(sessionId, refreshed);
+            })
+            .catch((error: unknown) => options.onError?.(error));
         }
         return answer.ok ? answer.text : answer.reason;
       } catch (error) {
@@ -10617,6 +10779,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     handleOpenAiSidebandReconnected,
     broadcastCallCostUpdated: service.broadcastCallCostUpdated,
     broadcastWorkGraphChanged: service.broadcastWorkGraphChanged,
+    analysisCompanion,
     pendingApprovalNodes: service.pendingApprovalNodes,
     outboundErrands: outboundErrands!,
     watchRules,
@@ -10638,6 +10801,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       analysisSelfDiagnostics?.close();
       analysisEpochBySession.clear();
       analysisFallbackQuerySeqBySession.clear();
+      for (const sessionId of openAiConnections.keys()) {
+        unregisterAnalysisCompanionBridge(sessionId);
+      }
+      analysisCompanion.clearAll();
       await btwCoordinator?.close().catch((error: unknown) => options.onError?.(error));
       await options.brainSubagents?.close().catch((error: unknown) => options.onError?.(error));
       contextLedger?.close();

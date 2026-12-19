@@ -43,6 +43,23 @@ describe("Android / iPadOS Analysis Mode control bridge", () => {
       }),
     ).toBe(true);
     expect(await forgetExit).toEqual({ active: false });
+
+    await control.select({ analysisEpoch: 3, turnId: "turn-4", view: "inspector" });
+    expect(sent[2]).toEqual({
+      type: "analysis-mode.select",
+      requestId: "req-3",
+      analysisEpoch: 3,
+      turnId: "turn-4",
+      view: "inspector",
+    });
+    expect(
+      control.handleResult({
+        type: "analysis-mode.select.result",
+        requestId: "req-3",
+        ok: true,
+        revision: 2,
+      }),
+    ).toBe(true);
   });
 
   test("rejects on server error, send failure, timeout, and disconnect cleanup", async () => {
@@ -96,12 +113,17 @@ describe("Android / iPadOS Analysis Mode UI wiring and CSS invariants", () => {
     // Markup matches shared @overseer/ui/analysis-mode-ui contract
     expect(html).toContain('id="analysis-mode-toggle"');
     expect(html).toContain('id="analysis-mode-banner"');
+    expect(html).toContain('id="analysis-mode-inspect"');
+    expect(html).toContain('id="analysis-companion-root"');
     expect(html).toContain('id="analysis-mode-exit"');
     expect(html).toContain('id="analysis-mode-forget"');
     expect(html).toContain('id="analysis-mode-live"');
 
-    // Main wires VoiceAnalysisModeChanged, orb analysisMode state, WS control, and UserTurnFinal guard
+    // Main wires VoiceAnalysisModeChanged, companion sync/teardown, orb analysisMode state, WS control, and UserTurnFinal guard
     expect(main).toContain('case "VoiceAnalysisModeChanged":');
+    expect(main).toContain('if (message.type === "analysis-mode.companion")');
+    expect(main).toContain("analysisCompanion.applyMessage(parsed)");
+    expect(main).toContain("analysisCompanion.clear()");
     expect(main).toContain("analysisModeControl.handleResult(message)");
     expect(main).toContain("analysisMode: analysisModeOverride ?? analysisMode.getState().active");
     expect(main).toContain("!analysisMode.getState().active");

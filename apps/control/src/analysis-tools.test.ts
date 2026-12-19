@@ -124,6 +124,7 @@ test("inspect tools return grounded JSON and reject extra or invalid arguments",
     "inspect_session_state",
     "inspect_analysis_performance",
     "replay_tool",
+    "select_analysis_turn",
   ]);
   for (const tool of binding.tools) expect(tool.validateRawArguments).toBe(true);
 
@@ -1620,4 +1621,76 @@ test("runtime wires service.inspectLiveVideo into analysisCoordinator.ask", asyn
   expect(runtimeSource).toContain(
     "liveVideoInspector: { inspect: (sid) => service.inspectLiveVideo(sid) }",
   );
+});
+
+test("select_analysis_turn syncs assistant highlight, blocks recursive replay, and exposes selectedTurnId in snapshot", async () => {
+  const calls: Array<{ turnId: string | null; view?: string }> = [];
+  const binding = createAnalysisToolBinding(
+    depsWith({
+      companion: {
+        selectTurn(input) {
+          calls.push(input);
+          return {
+            ok: true,
+            selectedTurnId: input.turnId,
+            selectedView: input.view ?? "inspector",
+            revision: 3,
+          };
+        },
+      },
+      getSessionState: () => ({
+        sessionId: "session-a",
+        analysisMode: true,
+        standby: false,
+        desktopAccess: { mode: "read", expired: false, held: false },
+        camera: { active: false },
+        tasks: {},
+        availableReplayTools: [],
+        selectedTurnId: "turn-42",
+        selectedView: "inspector",
+      }),
+    }),
+  );
+
+  expect(
+    await binding.invoke("select_analysis_turn", { turnId: "turn-42", view: "inspector" }, call),
+  ).toEqual({
+    ok: true,
+    selectedTurnId: "turn-42",
+    selectedView: "inspector",
+    revision: 3,
+  });
+  expect(calls).toEqual([{ turnId: "turn-42", view: "inspector" }]);
+
+  // Recursive replay of select_analysis_turn is denied.
+  expect(
+    await binding.invoke(
+      "replay_tool",
+      { toolName: "select_analysis_turn", reason: "recursive test" },
+      call,
+    ),
+  ).toMatchObject({
+    ok: false,
+    outcome: "denied",
+    code: "ANALYSIS_TOOL_BLOCKED",
+  });
+
+  // Pre-hydrated snapshot carries UI-selected turnId into the next spoken Analysis Brain turn.
+  const turnSnapshot = await buildAnalysisTurnSnapshot(
+    depsWith({
+      getSessionState: () => ({
+        sessionId: "session-a",
+        analysisMode: true,
+        standby: false,
+        desktopAccess: { mode: "read", expired: false, held: false },
+        camera: { active: false },
+        tasks: {},
+        availableReplayTools: [],
+        selectedTurnId: "turn-42",
+        selectedView: "inspector",
+      }),
+    }),
+  );
+  expect(turnSnapshot).toContain('"selectedTurnId":"turn-42"');
+  expect(turnSnapshot).toContain('"selectedView":"inspector"');
 });

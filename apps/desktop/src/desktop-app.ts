@@ -16,7 +16,9 @@ import type {
 } from "@overseer/protocol";
 import {
   actionApprovalControlMessageSchema,
+  analysisCompanionControlMessageSchema,
   analysisReadoutControlMessageSchema,
+  analysisSelectResultControlMessageSchema,
   callCostUpdatedControlMessageSchema,
   computeCallConnectLatencyDeltas,
   draftCardControlMessageSchema,
@@ -75,6 +77,7 @@ import {
   X,
   createBtwControlClient,
   mountActionApprovalCard,
+  mountAnalysisCompanion,
   mountBtwDrawer,
   mountDraftCard,
   mountReminderPauseCard,
@@ -218,9 +221,11 @@ const cancelButton = element<HTMLButtonElement>("#cancel-task");
 const statusLabel = element<HTMLElement>("#connection-status");
 const analysisModeBanner = element<HTMLElement>("#analysis-mode-banner");
 const analysisModeToggle = element<HTMLButtonElement>("#analysis-mode-toggle");
+const analysisModeInspect = element<HTMLButtonElement>("#analysis-mode-inspect");
 const analysisModeExit = element<HTMLButtonElement>("#analysis-mode-exit");
 const analysisModeForget = element<HTMLButtonElement>("#analysis-mode-forget");
 const analysisModeLive = element<HTMLElement>("#analysis-mode-live");
+const analysisCompanionRoot = element<HTMLElement>("#analysis-companion-root");
 const activityLabel = element<HTMLElement>("#activity-label");
 const workStatusLabel = element<HTMLElement>("#work-status");
 const timeline = element<HTMLElement>("#timeline");
@@ -328,16 +333,36 @@ const draftCard = mountDraftCard(draftCardRoot, {
   },
 });
 const orb = new VoiceOrb({ size: 248, label: "Overseer voice activity" }).mount(orbHost);
+const analysisCompanion = mountAnalysisCompanion(analysisCompanionRoot, {
+  surface: "desktop",
+  onSelect: async ({ analysisEpoch, turnId, view }) => {
+    if (!identity) return;
+    await window.overseer.control.send({
+      type: "analysis-mode.select",
+      requestId: crypto.randomUUID(),
+      analysisEpoch,
+      turnId,
+      ...(view !== undefined ? { view } : {}),
+    });
+  },
+  onExpandedChange: (expanded) => {
+    analysisMode.setCompanionExpanded(expanded);
+  },
+});
 const analysisMode = createAnalysisModeController(
   {
     root: document.documentElement,
     pill: analysisModeBanner,
     toggleButton: analysisModeToggle,
+    inspectButton: analysisModeInspect,
     exitButton: analysisModeExit,
     forgetButton: analysisModeForget,
     liveRegion: analysisModeLive,
   },
   {
+    onInspectToggle() {
+      analysisCompanion.toggleExpanded();
+    },
     async onEnter() {
       if (!identity) throw new Error("No active voice session.");
       const { sessionId, connectionEpoch } = identity;
@@ -361,6 +386,7 @@ const analysisMode = createAnalysisModeController(
       void bubbleClient.setAnalysisMode(true).catch(reportBubblePresentationError);
     },
     async onExit({ forget }) {
+      analysisCompanion.clear();
       if (!identity) throw new Error("No active voice session.");
       const result = await window.overseer.setAnalysisMode({
         sessionId: identity.sessionId,
@@ -3051,6 +3077,7 @@ function handleControlEvent(event: EventEnvelope, replay = false) {
         remoteAudio.muted = true;
       }
       analysisMode.setActive(nextActive);
+      if (!nextActive) analysisCompanion.clear();
       analysisAudioGate.setActive(nextActive);
       syncDesktopOrb(nextActive);
       void bubbleClient.setAnalysisMode(nextActive).catch(reportBubblePresentationError);
@@ -3281,6 +3308,18 @@ window.overseer.control.onMessage((raw) => {
           ...(parsed.action !== undefined ? { action: parsed.action } : {}),
         });
       }
+    } else if (message.type === "analysis-mode.companion") {
+      const parsed = analysisCompanionControlMessageSchema.parse(message);
+      if (
+        identity &&
+        parsed.sessionId === identity.sessionId &&
+        (parsed.connectionEpoch === undefined ||
+          parsed.connectionEpoch === identity.connectionEpoch)
+      ) {
+        analysisCompanion.applyMessage(parsed);
+      }
+    } else if (message.type === "analysis-mode.select.result") {
+      analysisSelectResultControlMessageSchema.safeParse(message);
     } else if (message.type === "voice_call_ended") {
       const parsed = voiceCallEndedControlMessageSchema.parse(message);
       if (
@@ -3340,6 +3379,7 @@ window.overseer.control.onStatus(() => {
   );
   btwClient.rejectPending("Control disconnected before side question answered");
   btwDrawer.dismiss();
+  analysisCompanion.clear();
   void refreshServiceStatus();
   controlLost = true;
   if (!running) {
@@ -4387,6 +4427,7 @@ async function stopSession() {
   swappingOutgoingEvents = undefined;
   pendingDesktopOutcomeCommentary.length = 0;
   analysisMode.setCallRunning(false);
+  analysisCompanion.clear();
   syncDesktopOrb(false);
   void bubbleClient.setAnalysisMode(false).catch(() => {});
   // First, so the camera and live screen share are released before anything else is torn down.

@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { CameraSessions, type CameraVideoUsageUpdate } from "./camera-sessions.ts";
 import { createControlService, type LiveVideoStatsReport } from "./service.ts";
+import { emptyAnalysisCompanionLiveSnapshot } from "@overseer/protocol";
+import { AnalysisCompanionStateManager } from "./analysis-companion-state.ts";
 
 const closers: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -1024,5 +1026,183 @@ describe("Control WebSocket client.live_video.stats fencing, schema, and lifecyc
       videoTransmitting: true,
       estimatedVideoActiveSeconds: 5,
     });
+  });
+});
+
+describe("Control WebSocket analysis-mode.select fencing and disconnect teardown", () => {
+  test("accepts owning client selection, pushes refreshed companion snapshot, rejects non-owners/stale epochs, and clears on disconnect", async () => {
+    const companion = new AnalysisCompanionStateManager({
+      providers: {
+        getLive: () => ({ ...emptyAnalysisCompanionLiveSnapshot(), register: "focused" }),
+        listTurns: () => [
+          {
+            turnId: "turn-1",
+            turnSeq: 1,
+            localTime: "7:10 PM",
+            heardExcerpt: "Why did click fail?",
+            status: "completed",
+          },
+          {
+            turnId: "turn-2",
+            turnSeq: 2,
+            localTime: "7:11 PM",
+            heardExcerpt: "Check desktop mode",
+            status: "completed",
+          },
+        ],
+        getTurn: (_sid, turnId) => ({
+          turnId,
+          turnSeq: turnId === "turn-1" ? 1 : 2,
+          localTime: "7:10 PM",
+          heardTranscript: turnId === "turn-1" ? "Why did click fail?" : "Check desktop mode",
+          status: "completed",
+          decisions: [],
+          toolExecutions: [],
+        }),
+        getContextAtTurn: (_sid, turnId) => ({
+          turnId,
+          instructionCategories: [],
+          taskTimings: [],
+          grounding: "grounded",
+          provenance: "observed",
+        }),
+      },
+    });
+    const disconnected: Array<{ sessionId: string; connectionEpoch: number }> = [];
+
+    const service = createControlService({
+      port: 0,
+      authenticate: (request) =>
+        request.headers.get("authorization") === "Bearer admin-token" ? { kind: "admin" } : false,
+      selectAnalysisCompanion: (request) =>
+        companion.selectFromClient(request.sessionId, {
+          connectionEpoch: request.connectionEpoch,
+          analysisEpoch: request.analysisEpoch,
+          turnId: request.turnId,
+          ...(request.view !== undefined ? { view: request.view } : {}),
+          isOwner: request.isOwner,
+        }),
+      onAnalysisCompanionDisconnect: (info) => {
+        disconnected.push(info);
+        companion.exit(info.sessionId, { expectedConnectionEpoch: info.connectionEpoch });
+      },
+    });
+    closers.push(() => service.close());
+
+    const openClient = async (
+      clientId: string,
+      owner: "desktop" | "android",
+      mode: "start" | "resume" = "start",
+    ) => {
+      const socket = new WebSocket(`ws://127.0.0.1:${service.port}/v1/control`, {
+        headers: { Authorization: "Bearer admin-token", "x-client-id": clientId },
+      } as never);
+      closers.push(async () => {
+        socket.close();
+      });
+      const ready = Promise.withResolvers<number>();
+      const selectWaiters = new Map<
+        string,
+        ReturnType<typeof Promise.withResolvers<Record<string, unknown>>>
+      >();
+      const companionMessages: Array<Record<string, unknown>> = [];
+      socket.addEventListener("message", ({ data }) => {
+        const msg = JSON.parse(String(data)) as Record<string, unknown>;
+        if (msg.type === "session") ready.resolve(Number(msg.connectionEpoch));
+        else if (msg.type === "analysis-mode.companion") companionMessages.push(msg);
+        else if (msg.type === "analysis-mode.select.result") {
+          const waiter = selectWaiters.get(String(msg.requestId ?? ""));
+          if (waiter) {
+            selectWaiters.delete(String(msg.requestId ?? ""));
+            waiter.resolve(msg);
+          }
+        }
+      });
+      await new Promise((resolve) => socket.addEventListener("open", resolve, { once: true }));
+      socket.send(
+        JSON.stringify({
+          type: mode,
+          sessionId: "sess-comp-ws",
+          provider: "openai",
+          owner,
+        }),
+      );
+      const epoch = await ready.promise;
+      return {
+        socket,
+        epoch,
+        companionMessages,
+        sendSelect(payload: Record<string, unknown>) {
+          const deferred = Promise.withResolvers<Record<string, unknown>>();
+          selectWaiters.set(String(payload.requestId ?? ""), deferred);
+          socket.send(JSON.stringify(payload));
+          return deferred.promise;
+        },
+      };
+    };
+
+    // Owner desktop connection enters Analysis Mode.
+    const ownerConn = await openClient("desktop-owner", "desktop");
+    const entered = await companion.enter("sess-comp-ws", {
+      connectionEpoch: ownerConn.epoch,
+      analysisEpoch: 2,
+      isOwner: true,
+    });
+    expect(entered?.active).toBe(true);
+    service.broadcastAnalysisCompanion("sess-comp-ws", entered!);
+    await Bun.sleep(30);
+    expect(ownerConn.companionMessages.at(-1)).toMatchObject({
+      type: "analysis-mode.companion",
+      active: true,
+      selectedTurnId: "turn-2",
+    });
+
+    // Stale analysis epoch is rejected cleanly.
+    const staleEpochRes = await ownerConn.sendSelect({
+      type: "analysis-mode.select",
+      requestId: "sel-stale",
+      analysisEpoch: 1,
+      turnId: "turn-1",
+      view: "inspector",
+    });
+    expect(staleEpochRes).toMatchObject({ requestId: "sel-stale", ok: false });
+
+    // Valid owner selection succeeds and pushes refreshed companion snapshot.
+    const okRes = await ownerConn.sendSelect({
+      type: "analysis-mode.select",
+      requestId: "sel-ok",
+      analysisEpoch: 2,
+      turnId: "turn-1",
+      view: "inspector",
+    });
+    expect(okRes).toMatchObject({ requestId: "sel-ok", ok: true, revision: 2 });
+    await Bun.sleep(30);
+    expect(ownerConn.companionMessages.at(-1)).toMatchObject({
+      type: "analysis-mode.companion",
+      selectedTurnId: "turn-1",
+      selectedView: "inspector",
+      selectionSource: "user",
+      revision: 2,
+    });
+
+    // Non-owning principal mismatch (admin claiming owner: "android") is rejected.
+    const mismatched = await openClient("admin-as-android", "android", "resume");
+    const mismatchRes = await mismatched.sendSelect({
+      type: "analysis-mode.select",
+      requestId: "sel-mismatch",
+      analysisEpoch: 2,
+      turnId: "turn-2",
+    });
+    expect(mismatchRes).toMatchObject({
+      requestId: "sel-mismatch",
+      ok: false,
+      reason: "Analysis companion selection is restricted to the owning principal",
+    });
+
+    // Closing the active owner socket triggers disconnect teardown and clears RAM state.
+    ownerConn.socket.close();
+    await Bun.sleep(40);
+    expect(disconnected.some((item) => item.sessionId === "sess-comp-ws")).toBe(true);
+    expect(companion.isActive("sess-comp-ws")).toBe(false);
   });
 });

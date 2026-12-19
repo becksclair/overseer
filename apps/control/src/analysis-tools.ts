@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type {
+  AnalysisCompanionView,
   CallUsageRollup,
   MonthlyUsageRollup,
   VoiceLocale,
@@ -81,6 +82,8 @@ export type AnalysisSessionStateSnapshot = {
   };
   availableReplayTools: string[];
   boundSessionTools?: string[];
+  selectedTurnId?: string | null;
+  selectedView?: AnalysisCompanionView;
   voiceCallControls?: {
     endVoiceCallBoundOnOperator: boolean;
     gatewayHangupRoutingEnabled: boolean;
@@ -226,6 +229,41 @@ export type AnalysisPerformanceInspector = {
     options?: { limit?: number; analysisEpoch?: number },
   ): AnalysisSelfDiagnosticsQueryResult;
 };
+export type AnalysisCompanionToolBridge = {
+  selectTurn(input: { turnId: string | null; view?: AnalysisCompanionView }):
+    | Promise<{
+        ok: boolean;
+        selectedTurnId?: string | null;
+        selectedView?: AnalysisCompanionView;
+        revision?: number;
+        reason?: string;
+      }>
+    | {
+        ok: boolean;
+        selectedTurnId?: string | null;
+        selectedView?: AnalysisCompanionView;
+        revision?: number;
+        reason?: string;
+      };
+};
+
+const sessionCompanionBridges = new Map<string, AnalysisCompanionToolBridge>();
+
+export function registerAnalysisCompanionBridge(
+  sessionId: string,
+  bridge: AnalysisCompanionToolBridge,
+): void {
+  sessionCompanionBridges.set(sessionId, bridge);
+}
+
+export function unregisterAnalysisCompanionBridge(
+  sessionId: string,
+  bridge?: AnalysisCompanionToolBridge,
+): void {
+  if (!bridge || sessionCompanionBridges.get(sessionId) === bridge) {
+    sessionCompanionBridges.delete(sessionId);
+  }
+}
 export type AnalysisToolDeps = {
   turnLedger?: TurnCausalInspector;
   sessionId: string;
@@ -240,6 +278,7 @@ export type AnalysisToolDeps = {
   workGraph?: WorkGraphInspector;
   selfDiagnostics?: AnalysisPerformanceInspector;
   onToolTiming?: (timing: AnalysisSelfToolCallTiming) => void;
+  companion?: AnalysisCompanionToolBridge;
   getSessionState: () => AnalysisSessionStateSnapshot | Promise<AnalysisSessionStateSnapshot>;
   /** Returns the active session's real bound toolset (which enforces desktop-access, daemon-tool-policy, approvals, ownership). */
   getSessionToolBinding?: () =>
@@ -302,6 +341,10 @@ const replayArgs = z.strictObject({
   toolName: z.string().min(1).max(128),
   arguments: z.record(z.string(), z.unknown()).optional(),
   reason: z.string().min(1).max(500),
+});
+const selectAnalysisTurnArgs = z.strictObject({
+  turnId: z.string().min(1).max(128).nullable(),
+  view: z.enum(["live", "timeline", "inspector"]).optional(),
 });
 
 const inspectFlightRecorderTool = {
@@ -388,6 +431,13 @@ const replayTool = {
   inputSchema: replayArgs,
   validateRawArguments: true as const,
 };
+const selectAnalysisTurnTool = {
+  name: "select_analysis_turn",
+  description:
+    "Highlight a specific turn or view in the user's visual Analysis Mode companion panel (Desktop, Android, or iPad) so both voice and screen inspect the exact same turn.",
+  inputSchema: selectAnalysisTurnArgs,
+  validateRawArguments: true as const,
+};
 
 const analysisToolNames = new Set([
   inspectFlightRecorderTool.name,
@@ -401,6 +451,7 @@ const analysisToolNames = new Set([
   inspectTurnTool.name,
   inspectAnalysisPerformanceTool.name,
   replayTool.name,
+  selectAnalysisTurnTool.name,
 ]);
 
 const denied = (code: string, reason: string) => ({
@@ -1731,6 +1782,7 @@ export function createAnalysisToolBinding(deps: AnalysisToolDeps): OperatorToolB
       ...(deps.turnLedger ? [inspectTurnTool] : []),
       inspectAnalysisPerformanceTool,
       replayTool,
+      selectAnalysisTurnTool,
     ],
     async invoke(name, rawArgs, call) {
       if (name === inspectTurnTool.name) {
@@ -2124,6 +2176,24 @@ export function createAnalysisToolBinding(deps: AnalysisToolDeps): OperatorToolB
         if (!parsed.success)
           return denied("INVALID_ARGUMENTS", invalidArguments(name, parsed.error));
         return replay(parsed.data, call);
+      }
+
+      if (name === selectAnalysisTurnTool.name) {
+        const parsed = selectAnalysisTurnArgs.safeParse(rawArgs);
+        if (!parsed.success)
+          return denied("INVALID_ARGUMENTS", invalidArguments(name, parsed.error));
+        const bridge = deps.companion ?? sessionCompanionBridges.get(deps.sessionId);
+        if (!bridge) {
+          return {
+            ok: false,
+            available: false,
+            reason: "Analysis visual companion is not active for this session.",
+          };
+        }
+        return bridge.selectTurn({
+          turnId: parsed.data.turnId,
+          ...(parsed.data.view !== undefined ? { view: parsed.data.view } : {}),
+        });
       }
 
       return denied("TOOL_NOT_BOUND", `Tool "${name}" is not bound to this analysis session.`);
