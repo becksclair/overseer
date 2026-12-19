@@ -134,6 +134,27 @@ test("a rejected fork cannot close its parent or another active session", async 
   }
 });
 
+for (const required of [true, false]) {
+  test("fork Retry-After blocks both fork and fresh offers, required=" + required, async () => {
+    const f = fixture(
+      () => new Response("private fork echo", { status: 429, headers: { "Retry-After": "120" } }),
+    );
+    try {
+      const input = { ...f.input, forkFrom: { ...f.input.forkFrom, required } };
+      await expect(f.gateway.createCall(input)).rejects.toMatchObject({ retryAfterSeconds: 120 });
+      await expect(f.gateway.createCall(input)).rejects.toThrow("rate limited");
+      await expect(
+        f.gateway.createCall({ ...input, voiceSessionId: "fresh", forkFrom: undefined }),
+      ).rejects.toThrow("rate limited");
+      expect(f.offers).toHaveLength(1);
+      expect(f.offers[0]).toEndWith("/parent/fork");
+      expect(JSON.stringify(f.diagnostics)).not.toContain("private fork echo");
+    } finally {
+      f.gateway.closeAll();
+    }
+  });
+}
+
 for (const status of [404, 410, 502, 200]) {
   test("automatic fork retries only definitive refusal: " + status, async () => {
     const f = fixture(() => new Response("{}", { status }));

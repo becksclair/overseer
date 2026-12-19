@@ -83,6 +83,8 @@ export {
 } from "./analysis-phrases.ts";
 export type { DesktopPhrase } from "./desktop-phrases.ts";
 import { OpenAiLiveForkClient, LiveForkError } from "./live-fork.ts";
+import { LiveSessionRateLimit } from "./live-session-rate-limit.ts";
+export { LiveSessionRateLimit };
 export {
   evaluateForkEligibility,
   DEFAULT_DROP_RECOVERY_MAX_AGE_MS,
@@ -1185,20 +1187,6 @@ function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
   });
 }
 
-export class LiveSessionRateLimit extends Error {
-  readonly retryAfterSeconds?: number;
-  constructor(retryAfter: string | null) {
-    super("OpenAI Live session creation rate limited");
-    if (!retryAfter) return;
-    const seconds = /^\d+$/u.test(retryAfter)
-      ? Number(retryAfter)
-      : retryAfter.endsWith(" GMT")
-        ? Math.max(0, Math.ceil((Date.parse(retryAfter) - Date.now()) / 1000))
-        : NaN;
-    if (Number.isSafeInteger(seconds * 1000)) this.retryAfterSeconds = seconds;
-  }
-}
-
 async function postLiveOffer(
   fetcher: Fetcher,
   apiKey: string,
@@ -2022,6 +2010,8 @@ export class OpenAiLiveGateway {
             fork.store === false || (fork.model !== undefined && fork.model !== OPENAI_LIVE_MODEL),
         };
       } catch (error) {
+        if (error instanceof LiveForkError && error.cause instanceof LiveSessionRateLimit)
+          throw error.cause;
         signal.throwIfAborted();
         // Only a definitive provider refusal permits a second offer. A lost response
         // or malformed success might already have created a child.
