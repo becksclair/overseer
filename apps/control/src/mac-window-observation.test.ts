@@ -440,13 +440,22 @@ const browserRow = (overrides: Record<string, unknown> = {}) => ({
   ...overrides,
 });
 
+const browserFocusedApp = (overrides: Record<string, unknown> = {}) => ({
+  app_id: "brave-browser",
+  name: "Brave",
+  window_handle: linuxNativeId,
+  pid: browserTarget.pid,
+  ...overrides,
+});
+
 const browserCapabilities = ["appshot_capture.v1", "linux.window_state.v1", "linux.browser_url.v1"];
 
 test("linux observation verifies non-denied browser URLs and local schemes over Unix socket", async () => {
   for (const allowedUrl of [
     "https://docs.example.com/guide",
     "http://notbank.example/page",
-    "file:///home/bex/notes.html",
+    "file:///tmp/notes.html",
+    "file://localhost/tmp/notes.html",
     "about:blank",
     "chrome://settings",
     "edge://settings",
@@ -465,7 +474,7 @@ test("linux observation verifies non-denied browser URLs and local schemes over 
       rows: () => linuxRows,
       windowState: () => ({
         type: "get_app_state_for_window",
-        snapshot: { browser_url: currentUrl },
+        snapshot: { focused_app: browserFocusedApp(), browser_url: currentUrl },
       }),
     });
     try {
@@ -514,6 +523,7 @@ test.each([
   ["data scheme", "data:text/html,secret"],
   ["view-source scheme", "view-source:https://docs.example.com"],
   ["ftp scheme", "ftp://docs.example.com/file"],
+  ["remote UNC file URL", "file://bank.example/share/doc.pdf"],
 ] as const)(
   "linux observation rejects browser window with %s fail-closed",
   async (_label, browserUrl) => {
@@ -530,7 +540,10 @@ test.each([
       rows: () => linuxRows,
       windowState: () => ({
         type: "get_app_state_for_window",
-        snapshot: browserUrl === undefined ? {} : { browser_url: browserUrl },
+        snapshot:
+          browserUrl === undefined
+            ? { focused_app: browserFocusedApp() }
+            : { focused_app: browserFocusedApp(), browser_url: browserUrl },
       }),
     });
     try {
@@ -575,7 +588,10 @@ test.each([
       rows: () => linuxRows,
       windowState: () => ({
         type: "get_app_state_for_window",
-        snapshot: currentUrl === undefined ? {} : { browser_url: currentUrl },
+        snapshot:
+          currentUrl === undefined
+            ? { focused_app: browserFocusedApp() }
+            : { focused_app: browserFocusedApp(), browser_url: currentUrl },
       }),
     });
     try {
@@ -619,7 +635,7 @@ test.each([
       rows: () => linuxRows,
       windowState: () => ({
         type: "get_app_state_for_window",
-        snapshot: { browser_url: "https://docs.example.com" },
+        snapshot: { focused_app: browserFocusedApp(), browser_url: "https://docs.example.com" },
       }),
     });
     try {
@@ -636,6 +652,114 @@ test.each([
       expect(captures).toBe(0);
       expect(fake.requests.filter((req) => req.type === "get_app_state_for_window")).toHaveLength(
         0,
+      );
+    } finally {
+      fake.stop();
+    }
+  },
+);
+
+test.each([
+  ["unicode IDN entry blocking unicode URL", "bücher.example", "https://bücher.example/login"],
+  [
+    "unicode IDN entry blocking punycode URL",
+    "bücher.example",
+    "https://xn--bcher-kva.example/login",
+  ],
+  ["unicode IDN entry blocking subdomain", "bücher.example", "https://sub.bücher.example/"],
+  ["punycode entry blocking unicode URL", "xn--bcher-kva.example", "https://bücher.example/login"],
+  ["unbracketed IPv6 blocking bracketed URL", "::1", "http://[::1]/secret"],
+  ["unbracketed IPv6 blocking expanded URL", "::1", "http://[0:0:0:0:0:0:0:1]/secret"],
+  ["bracketed IPv6 blocking bracketed URL", "[::1]", "http://[::1]/secret"],
+  ["bracketed IPv6 blocking expanded URL", "[::1]", "http://[0:0:0:0:0:0:0:1]/secret"],
+  ["expanded IPv6 blocking compressed URL", "0:0:0:0:0:0:0:1", "http://[::1]/secret"],
+  ["expanded IPv6 blocking expanded URL", "0:0:0:0:0:0:0:1", "http://[0:0:0:0:0:0:0:1]/secret"],
+  ["malformed denied domain fails closed", "not a host!!", "https://docs.example.com/guide"],
+  [
+    "malformed entry mixed with valid domain fails closed",
+    "bank.example, not a host!!",
+    "https://docs.example.com/guide",
+  ],
+  ["dots-only denied domain fails closed", "...", "https://docs.example.com/guide"],
+] as const)(
+  "linux observation canonicalizes denied domains and fails closed (%s)",
+  async (_label, deniedDomains, browserUrl) => {
+    const fixture = setupLinux({
+      env: { OVERSEER_SNAPSHOT_DENIED_DOMAINS: deniedDomains },
+      rows: [browserRow()],
+      health: {
+        ok: true,
+        service_socket: join(home, "xdg-runtime", "sky-cua", "service.sock"),
+        capabilities: browserCapabilities,
+      },
+    });
+    const fake = await startLinuxObservationSocket(fixture.socket, {
+      rows: () => linuxRows,
+      windowState: () => ({
+        type: "get_app_state_for_window",
+        snapshot: { focused_app: browserFocusedApp(), browser_url: browserUrl },
+      }),
+    });
+    try {
+      let captures = 0;
+      const capture = linuxWindowObservation(fixture.env, home, async () => {
+        captures++;
+        return new Uint8Array([1, 2, 3]);
+      })!;
+      const error = await capture(browserTarget, new AbortController().signal, () => true).catch(
+        (reason: unknown) => reason,
+      );
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).message).toBe("Window observation unavailable");
+      expect(captures).toBe(0);
+    } finally {
+      fake.stop();
+    }
+  },
+);
+
+test.each([
+  ["missing focused_app", undefined],
+  ["mismatched window_handle", browserFocusedApp({ window_handle: "kwin:other-window" })],
+  ["missing window_handle", { app_id: "brave-browser", name: "Brave", pid: browserTarget.pid }],
+  ["mismatched pid", browserFocusedApp({ pid: browserTarget.pid + 1 })],
+  ["missing pid", { app_id: "brave-browser", name: "Brave", window_handle: linuxNativeId }],
+] as const)(
+  "linux observation fails closed when get_app_state_for_window has %s",
+  async (_label, focusedApp) => {
+    const fixture = setupLinux({
+      env: { OVERSEER_SNAPSHOT_DENIED_DOMAINS: "bank.example" },
+      rows: [browserRow()],
+      health: {
+        ok: true,
+        service_socket: join(home, "xdg-runtime", "sky-cua", "service.sock"),
+        capabilities: browserCapabilities,
+      },
+    });
+    const fake = await startLinuxObservationSocket(fixture.socket, {
+      rows: () => linuxRows,
+      windowState: () => ({
+        type: "get_app_state_for_window",
+        snapshot:
+          focusedApp === undefined
+            ? { browser_url: "https://docs.example.com/guide" }
+            : { focused_app: focusedApp, browser_url: "https://docs.example.com/guide" },
+      }),
+    });
+    try {
+      let captures = 0;
+      const capture = linuxWindowObservation(fixture.env, home, async () => {
+        captures++;
+        return new Uint8Array([1, 2, 3]);
+      })!;
+      const error = await capture(browserTarget, new AbortController().signal, () => true).catch(
+        (reason: unknown) => reason,
+      );
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).message).toBe("Window observation unavailable");
+      expect(captures).toBe(0);
+      expect(fake.requests.filter((req) => req.type === "get_app_state_for_window")).toHaveLength(
+        1,
       );
     } finally {
       fake.stop();

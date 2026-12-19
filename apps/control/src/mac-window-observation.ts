@@ -124,7 +124,7 @@ const LINUX_SYSTEM_CHROME_OWNERS = new Set([
 ]);
 
 const MAX_WINDOW_STATE_BYTES = 16 * 1024 * 1024;
-const ALLOWED_LOCAL_BROWSER_SCHEMES = new Set(["file:", "about:", "chrome:", "edge:"]);
+const ALLOWED_INTERNAL_BROWSER_SCHEMES = new Set(["about:", "chrome:", "edge:"]);
 
 const linuxWindowsSchema = z.object({
   type: z.literal("list_windows"),
@@ -140,12 +140,18 @@ const linuxWindowsSchema = z.object({
   ),
 });
 
-const linuxWindowStateSchema = z.object({
-  type: z.literal("get_app_state_for_window"),
-  snapshot: z.object({
-    browser_url: z.string().nullish(),
-  }),
-});
+function linuxWindowStateSchema(expectedWindowId: string, expectedPid?: number) {
+  return z.object({
+    type: z.literal("get_app_state_for_window"),
+    snapshot: z.object({
+      focused_app: z.object({
+        window_handle: z.literal(expectedWindowId),
+        ...(expectedPid !== undefined ? { pid: z.literal(expectedPid) } : {}),
+      }),
+      browser_url: z.string().nullish(),
+    }),
+  });
+}
 
 function parsePolicyCsv(raw: string | undefined): string[] {
   if (!raw) return [];
@@ -155,6 +161,50 @@ function parsePolicyCsv(raw: string | undefined): string[] {
     .filter(Boolean);
 }
 
+function canonicalizeDeniedDomain(entry: string): string | undefined {
+  const trimmed = entry.trim().replace(/^\.+|\.+$/g, "");
+  if (!trimmed) return undefined;
+  const candidate =
+    trimmed.includes(":") && !(trimmed.startsWith("[") && trimmed.endsWith("]"))
+      ? `[${trimmed}]`
+      : trimmed;
+  let parsed: URL;
+  try {
+    parsed = new URL(`http://${candidate}`);
+  } catch {
+    return undefined;
+  }
+  if (
+    parsed.username ||
+    parsed.password ||
+    parsed.port ||
+    parsed.pathname !== "/" ||
+    parsed.search ||
+    parsed.hash
+  ) {
+    return undefined;
+  }
+  const host = parsed.hostname.toLowerCase().replace(/\.+$/, "");
+  return host || undefined;
+}
+
+type DeniedDomainsPolicy =
+  | { active: false }
+  | { active: true; invalid: true }
+  | { active: true; invalid: false; domains: string[] };
+
+function parseDeniedDomainsPolicy(raw: string | undefined): DeniedDomainsPolicy {
+  const entries = parsePolicyCsv(raw);
+  if (entries.length === 0) return { active: false };
+  const domains: string[] = [];
+  for (const entry of entries) {
+    const canonical = canonicalizeDeniedDomain(entry);
+    if (!canonical) return { active: true, invalid: true };
+    domains.push(canonical);
+  }
+  return { active: true, invalid: false, domains };
+}
+
 function matchesBundle(bundleLower: string, set: ReadonlySet<string>): boolean {
   return matchesDesktopBundle(bundleLower, set);
 }
@@ -162,19 +212,16 @@ function matchesBundle(bundleLower: string, set: ReadonlySet<string>): boolean {
 function matchesDeniedDomain(host: string, deniedDomains: readonly string[]): boolean {
   const lower = host.trim().toLowerCase().replace(/\.+$/, "");
   if (!lower) return false;
-  return deniedDomains.some((entry) => {
-    const domain = entry
-      .trim()
-      .toLowerCase()
-      .replace(/^\.+|\.+$/g, "");
-    return Boolean(domain) && (lower === domain || lower.endsWith(`.${domain}`));
-  });
+  return deniedDomains.some((domain) => lower === domain || lower.endsWith(`.${domain}`));
 }
 
 function verifyLinuxBrowserUrl(
   rawUrl: string | null | undefined,
-  deniedDomains: readonly string[],
+  deniedDomainsPolicy: DeniedDomainsPolicy,
 ): string {
+  if (deniedDomainsPolicy.active && deniedDomainsPolicy.invalid) {
+    throw new Error("Selected window unavailable");
+  }
   const trimmed = rawUrl?.trim();
   if (!trimmed) throw new Error("Selected window unavailable");
   let parsed: URL;
@@ -185,12 +232,20 @@ function verifyLinuxBrowserUrl(
   }
   if (parsed.protocol === "http:" || parsed.protocol === "https:") {
     const host = parsed.hostname.trim().toLowerCase().replace(/\.+$/, "");
+    const deniedDomains = deniedDomainsPolicy.active ? deniedDomainsPolicy.domains : [];
     if (!host || matchesDeniedDomain(host, deniedDomains)) {
       throw new Error("Selected window unavailable");
     }
     return parsed.href;
   }
-  if (ALLOWED_LOCAL_BROWSER_SCHEMES.has(parsed.protocol)) {
+  if (parsed.protocol === "file:") {
+    const host = parsed.hostname.toLowerCase();
+    if (host === "" || host === "localhost") {
+      return parsed.href;
+    }
+    throw new Error("Selected window unavailable");
+  }
+  if (ALLOWED_INTERNAL_BROWSER_SCHEMES.has(parsed.protocol)) {
     return parsed.href;
   }
   throw new Error("Selected window unavailable");
@@ -218,7 +273,7 @@ export function linuxWindowObservation(
   const environment = skyCuaClientEnv(home, env, "linux");
   const extraDeniedBundles = new Set(parsePolicyCsv(env.OVERSEER_SNAPSHOT_DENIED_BUNDLES));
   const deniedTitles = parsePolicyCsv(env.OVERSEER_SNAPSHOT_DENIED_TITLES);
-  const deniedDomains = parsePolicyCsv(env.OVERSEER_SNAPSHOT_DENIED_DOMAINS);
+  const deniedDomainsPolicy = parseDeniedDomainsPolicy(env.OVERSEER_SNAPSHOT_DENIED_DOMAINS);
 
   async function query(argv: string[], signal: AbortSignal, timeout = 5000) {
     const { stdout } = await run(client, argv, {
@@ -293,10 +348,10 @@ export function linuxWindowObservation(
         rawAppId && normalizeDesktopAppId(rawAppId) !== bundleId ? rawAppId : undefined;
       let browserUrl: string | undefined;
       if (
-        deniedDomains.length > 0 &&
+        deniedDomainsPolicy.active &&
         candidateLowers.some((candidate) => matchesBundle(candidate, LINUX_BROWSER_BUNDLES))
       ) {
-        if (!canVerifyBrowserUrl) {
+        if (deniedDomainsPolicy.invalid || !canVerifyBrowserUrl) {
           throw new Error("Selected window unavailable");
         }
         const rawState = await exchange(
@@ -314,8 +369,8 @@ export function linuxWindowObservation(
           () => !signal.aborted && isCurrent(),
           MAX_WINDOW_STATE_BYTES,
         );
-        const state = linuxWindowStateSchema.parse(rawState);
-        browserUrl = verifyLinuxBrowserUrl(state.snapshot.browser_url, deniedDomains);
+        const state = linuxWindowStateSchema(entry.window_id, target.pid).parse(rawState);
+        browserUrl = verifyLinuxBrowserUrl(state.snapshot.browser_url, deniedDomainsPolicy);
       }
       return { nativeWindowId: entry.window_id, nativeAppId, title, browserUrl };
     }

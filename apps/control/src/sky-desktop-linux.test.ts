@@ -905,6 +905,36 @@ test("linux verified input fails closed on unverified or malformed receipts", as
       }),
     ],
     [
+      "fallback_reads exceeding reads",
+      (req) => ({
+        type: "linux_action",
+        snapshot_id: req.snapshot_id,
+        effect: {
+          outcome: "verified",
+          possible_write: true,
+          revision: 1,
+          reads: 1,
+          fallback_reads: 2,
+        },
+        outcome: { success: true, code: "Completed", diagnostics: [] },
+      }),
+    ],
+    [
+      "possible_write true with pre-input failure code",
+      (req) => ({
+        type: "linux_action",
+        snapshot_id: req.snapshot_id,
+        effect: {
+          outcome: "unknown",
+          possible_write: true,
+          revision: 1,
+          reads: 1,
+          fallback_reads: 0,
+        },
+        outcome: { success: false, code: "InvalidRequest", diagnostics: [] },
+      }),
+    ],
+    [
       "mismatched snapshot_id",
       () => ({
         type: "linux_action",
@@ -927,6 +957,23 @@ test("linux verified input fails closed on unverified or malformed receipts", as
       await native.input(window!, shot, { kind: "press", element_index: 0 }, live, effect),
     ).toEqual({ kind: "unknown", code: "InvalidAnswer" });
   }
+
+  // possible_write: true with an unknown failure code preserves the unknown code instead of refusing.
+  service.onLinuxAction = (req) => ({
+    type: "linux_action",
+    snapshot_id: req.snapshot_id,
+    effect: {
+      outcome: "unknown",
+      possible_write: true,
+      revision: 1,
+      reads: 1,
+      fallback_reads: 0,
+    },
+    outcome: { success: false, code: "SKY_CUA_ACTION_OUTCOME_UNKNOWN", diagnostics: [] },
+  });
+  expect(
+    await native.input(window!, shot, { kind: "press", element_index: 0 }, live, effect),
+  ).toEqual({ kind: "unknown", code: "SKY_CUA_ACTION_OUTCOME_UNKNOWN" });
 });
 
 test("linux verified input refuses without downgrading when linux.effect.v1 is absent or action is unindexed", async () => {
@@ -1085,26 +1132,54 @@ test("linux sequence sends linux_sequence, validates complete/partial/refused re
     uncertain: [0, 1, 2],
     code: "InvalidAnswer",
   });
+
+  // Verified sequence step with fallback_reads > reads fails closed leaving all steps uncertain.
+  service.onLinuxSequence = (req) => ({
+    type: "linux_sequence",
+    snapshot_id: req.plan.snapshot_id,
+    receipt: {
+      stop: "complete",
+      verified: req.plan.steps.map((step: Json, index: number) => ({
+        id: step.id,
+        elapsed_us: 10_000,
+        effect: {
+          outcome: "verified",
+          possible_write: true,
+          revision: index + 1,
+          reads: 1,
+          fallback_reads: index === 0 ? 2 : 0,
+        },
+      })),
+      last_possible_write: req.plan.steps.length,
+      skipped: [],
+      revision: req.plan.steps.length,
+    },
+  });
+  expect(await native.sequence(window!, seqShot, steps, live)).toEqual({
+    verified: 0,
+    uncertain: [0, 1, 2],
+    code: "InvalidAnswer",
+  });
 });
 
-test("skyDesktop negotiates linux.effect.v1 and linux.sequence.v1 end-to-end", async () => {
+test("skyDesktop negotiates linux.effect.v1 and linux.sequence.v1 end-to-end with real Linux AT-SPI shapes", async () => {
   service.health.capabilities = [...linuxCapabilities, "linux.effect.v1", "linux.sequence.v1"];
   service.elements = [
     {
       element_index: 0,
-      role: "button",
+      role: "push button",
       name: "North",
-      state_flags: ["enabled"],
-      semantic_actions: ["click"],
-      bounds: { x: 0, y: 0, width: 2, height: 2, space: "stream_pixels" },
+      state_flags: ["enabled", "showing"],
+      semantic_actions: ["activate"],
+      bounds: { x: 100, y: 80, width: 90, height: 32, space: "desktop_logical" },
     },
     {
       element_index: 1,
-      role: "button",
+      role: "push button",
       name: "South",
-      state_flags: ["enabled"],
-      semantic_actions: ["click"],
-      bounds: { x: 0, y: 0, width: 2, height: 2, space: "stream_pixels" },
+      state_flags: ["enabled", "showing"],
+      semantic_actions: ["Press"],
+      bounds: { x: 200, y: 80, width: 90, height: 32, space: "desktop_logical" },
     },
   ];
   service.onLinuxAction = (req) => {
@@ -1203,6 +1278,99 @@ test("skyDesktop negotiates linux.effect.v1 and linux.sequence.v1 end-to-end", a
     });
     expect(service.requests.filter((req) => req.type === "linux_sequence")).toHaveLength(1);
     expect(service.requests.filter((req) => req.type === "linux_action")).toHaveLength(0);
+  } finally {
+    desktop.dispose();
+  }
+});
+
+test("skyDesktop runs step-by-step Linux press plans with desktop_logical bounds and rejects zero-sized bounds", async () => {
+  service.health.capabilities = [...linuxCapabilities, "linux.effect.v1"];
+  service.elements = [
+    {
+      element_index: 0,
+      role: "push button",
+      name: "North",
+      state_flags: ["enabled", "showing"],
+      semantic_actions: ["activate"],
+      bounds: { x: 100, y: 80, width: 90, height: 32, space: "desktop_logical" },
+    },
+    {
+      element_index: 1,
+      role: "push button",
+      name: "South",
+      state_flags: ["enabled", "showing"],
+      semantic_actions: ["activate"],
+      bounds: { x: 200, y: 80, width: 90, height: 32, space: "desktop_logical" },
+    },
+    {
+      element_index: 2,
+      role: "push button",
+      name: "Collapsed",
+      state_flags: ["enabled", "showing"],
+      semantic_actions: ["activate"],
+      bounds: { x: 300, y: 80, width: 0, height: 32, space: "desktop_logical" },
+    },
+  ];
+  service.onLinuxAction = (req) => {
+    service.windows[0]!.title = req.effect.expected;
+    return {
+      type: "linux_action",
+      snapshot_id: req.snapshot_id,
+      effect: {
+        outcome: "verified",
+        possible_write: true,
+        revision: 1,
+        reads: 1,
+        fallback_reads: 0,
+      },
+      outcome: { success: true, code: "Completed", diagnostics: [] },
+    };
+  };
+
+  const desktop = skyDesktop(native);
+  try {
+    const call = { isCurrent: () => true };
+    const obs = await desktop.invoke("desktop_observe", { app: "Konsole" }, call);
+    expect(obs.kind).toBe("observation");
+    if (obs.kind !== "observation") return;
+
+    // Zero-sized desktop_logical bounds are denied before sending anything.
+    service.requests.length = 0;
+    const denied = await desktop.invoke(
+      "desktop_press_plan",
+      {
+        observation: obs.observation.id,
+        steps: [
+          { element: 2, expect: { title: "Collapsed" } },
+          { element: 0, expect: { title: "North" } },
+        ],
+      },
+      call,
+    );
+    expect(denied).toMatchObject({ kind: "refused", code: "PlanNotAllowed" });
+    expect(service.requests).toHaveLength(0);
+
+    // Without linux.sequence.v1, multi-step plan runs step-by-step via linux_action + sameControl.
+    const planned = await desktop.invoke(
+      "desktop_press_plan",
+      {
+        observation: obs.observation.id,
+        steps: [
+          { element: 0, expect: { title: "North" } },
+          { element: 1, expect: { title: "South" } },
+        ],
+      },
+      call,
+    );
+    expect(planned).toMatchObject({
+      kind: "action",
+      completed: true,
+      effect: "verified",
+      plan: { verified: [1, 2] },
+      observation: { window: { title: "South" } },
+    });
+    expect(service.requests.filter((req) => req.type === "linux_action")).toHaveLength(2);
+    expect(service.requests.filter((req) => req.type === "linux_sequence")).toHaveLength(0);
   } finally {
     desktop.dispose();
   }

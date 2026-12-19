@@ -226,12 +226,14 @@ const effectReceiptSchema = z.object({
   fallback_reads: z.int().min(0).optional(),
 });
 /** Evidence of one checked press. It never holds what was read. */
-const verifiedReceipt = effectReceiptSchema.extend({
-  outcome: z.literal("verified"),
-  possible_write: z.literal(true),
-  revision: z.int().positive(),
-  reads: z.int().positive(),
-});
+const verifiedReceipt = effectReceiptSchema
+  .extend({
+    outcome: z.literal("verified"),
+    possible_write: z.literal(true),
+    revision: z.int().positive(),
+    reads: z.int().positive(),
+  })
+  .refine((receipt) => (receipt.fallback_reads ?? 0) <= receipt.reads);
 const sequenceReceiptSchema = z.object({
   stop: z.enum(["complete", "refused", "cancelled", "deadline", "unknown"]),
   verified: z.array(
@@ -868,7 +870,15 @@ export function skyNative(socketPath: string, wake: (signal: AbortSignal) => Pro
     ).safeParse(response).data;
     if (!answer) return { kind: "unknown", code: "InvalidAnswer" };
     const outcome = settled(answer.outcome);
-    if (outcome.kind !== "confirmed") return outcome;
+    if (outcome.kind !== "confirmed") {
+      if (answer.effect?.possible_write === true) {
+        return {
+          kind: "unknown",
+          code: outcome.kind === "unknown" ? outcome.code : "InvalidAnswer",
+        };
+      }
+      return outcome;
+    }
     const proven =
       answer.outcome.code === "Completed" && verifiedReceipt.safeParse(answer.effect).success;
     return proven ? { ...outcome, verified: true } : { kind: "unknown", code: "InvalidAnswer" };

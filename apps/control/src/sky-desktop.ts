@@ -1326,6 +1326,11 @@ function controlOperation(
 ): MacOperation | undefined {
   if (!state_flags.includes("enabled") || state_flags.includes("offscreen")) return;
   const offers = (name: string) => semantic_actions.includes(name);
+  const offersLinuxPress = () =>
+    semantic_actions.some((candidate) => {
+      const normalized = candidate.trim().toLowerCase();
+      return normalized === "click" || normalized === "press" || normalized === "activate";
+    });
   const named = operation === "perform" ? action.toLowerCase().replace(/^ax/, "") : operation;
   switch (named) {
     case "toggle":
@@ -1334,13 +1339,12 @@ function controlOperation(
     // falls through
     case "press":
     case "click":
-    case "activate":
-      if (
-        (!capabilities.has("mac.press") && !capabilities.has("linux.effect.v1")) ||
-        !offers("click")
-      )
-        return;
+    case "activate": {
+      const canMacPress = capabilities.has("mac.press") && offers("click");
+      const canLinuxPress = capabilities.has("linux.effect.v1") && offersLinuxPress();
+      if (!canMacPress && !canLinuxPress) return;
       return { kind: "press", element_index: element };
+    }
     case "show_menu":
     case "showmenu":
       if (!capabilities.has("mac.perform_action") || !offers("showmenu")) return;
@@ -1385,6 +1389,33 @@ function visibleCenter({ bounds, state_flags }: SkyElement, { width, height }: I
   const right = Math.min(width, bounds.x + bounds.width);
   const bottom = Math.min(height, bounds.y + bounds.height);
   if (right > left && bottom > top) return { x: (left + right) / 2, y: (top + bottom) / 2 };
+}
+
+function hasLinuxBoundsCapability(capabilities: ReadonlySet<string>) {
+  return capabilities.has("linux.effect.v1") || capabilities.has("linux.sequence.v1");
+}
+
+function hasValidLinuxBounds({ bounds, state_flags }: SkyElement) {
+  return (
+    !!bounds &&
+    bounds.space === "desktop_logical" &&
+    !state_flags.includes("offscreen") &&
+    Number.isFinite(bounds.x) &&
+    Number.isFinite(bounds.y) &&
+    Number.isFinite(bounds.width) &&
+    Number.isFinite(bounds.height) &&
+    bounds.width > 0 &&
+    bounds.height > 0
+  );
+}
+
+/** Whether the element has visible, valid bounds in this snapshot's coordinate space. */
+function hasVisibleBounds(
+  element: SkyElement,
+  shot: Pick<Observed["shot"], "width" | "height" | "capabilities">,
+) {
+  if (visibleCenter(element, shot) !== undefined) return true;
+  return hasLinuxBoundsCapability(shot.capabilities) && hasValidLinuxBounds(element);
 }
 
 /** Pixels, labels and window all match, so the model's choice still names the same thing. */
@@ -1443,7 +1474,7 @@ function sameControl(
   const touched = new Set(plan?.touched.map((at) => spotOf(before.elements[at]!)));
   if (!touched.has(spotOf(target)) && face(found) !== face(target)) return;
   if (!found.state_flags.includes("enabled") || isConcealed(found)) return;
-  if (found.text?.content_suppressed || found.text?.truncated || !visibleCenter(found, after))
+  if (found.text?.content_suppressed || found.text?.truncated || !hasVisibleBounds(found, after))
     return;
 
   // Its place alone does not tell it from another one like it, so nothing else may have changed.
@@ -1554,6 +1585,24 @@ function receiptProof(effect: SkyEffect): SkyDesktopProof {
 }
 
 const plannable = new Set(["button", "checkbox", "radio_button", "tab"]);
+function isLinuxButtonRole(role: string) {
+  const normalized = role.trim().toLowerCase();
+  return normalized === "button" || normalized === "push button";
+}
+function isPlannableRole(role: string, capabilities: ReadonlySet<string>) {
+  return plannable.has(role) || (hasLinuxBoundsCapability(capabilities) && isLinuxButtonRole(role));
+}
+function hasUnsafeLinuxState(stateFlags: readonly string[]) {
+  return stateFlags.some((flag) => {
+    const normalized = flag.trim().toLowerCase();
+    return (
+      normalized === "offscreen" ||
+      normalized === "password" ||
+      normalized === "protection_unknown" ||
+      normalized === "protected"
+    );
+  });
+}
 /**
  * Words on controls that can commit, destroy or spend something. A plan has no look in between, so
  * it leaves them to single steps. The operator is told the same, for labels in other languages.
@@ -1583,10 +1632,14 @@ function planDenied(steps: PlannedPress[], observed: Observed) {
     if (expect.selected !== undefined && isToggle(shot.elements[expect.element!]!))
       return `${step} expects a checkbox, radio button or switch to change, which a plan cannot check. Press it by itself.`;
     const press = { observation: "", element, operation: "activate" as const, expect };
+    const unsafeLinux =
+      hasLinuxBoundsCapability(shot.capabilities) &&
+      (control.text?.content_suppressed || hasUnsafeLinuxState(control.state_flags));
     if (
-      !plannable.has(control.role) ||
+      !isPlannableRole(control.role, shot.capabilities) ||
       !isNamed(control) ||
-      !visibleCenter(control, shot) ||
+      !hasVisibleBounds(control, shot) ||
+      unsafeLinux ||
       controlOperation(press, control, shot.capabilities)?.kind !== "press"
     )
       return `${step} is not a labelled, enabled and visible button, checkbox, radio button or tab.`;
@@ -1604,8 +1657,9 @@ function planDenied(steps: PlannedPress[], observed: Observed) {
 /** The plan as one service request: ordinary buttons that each change the title, and no editor. */
 function sequenceOf(steps: PlannedPress[], { shot }: Observed) {
   const { elements } = shot;
+  const linuxSequence = shot.capabilities.has("linux.sequence.v1");
   if (
-    (!shot.capabilities.has("mac.sequence.v1") && !shot.capabilities.has("linux.sequence.v1")) ||
+    (!shot.capabilities.has("mac.sequence.v1") && !linuxSequence) ||
     shot.accessibility !== "complete" ||
     elements.length > MAX_SEQUENCE_ELEMENTS ||
     elements.some(
@@ -1619,10 +1673,28 @@ function sequenceOf(steps: PlannedPress[], { shot }: Observed) {
   const sequence: { element: number; name: string; title: string }[] = [];
   let previous: string | undefined = shot.title;
   for (const { element, expect } of steps) {
-    const { role, name, bounds } = elements[element]!;
+    const target = elements[element]!;
+    const { role, name, bounds } = target;
     const { title } = expect;
-    const twins = elements.filter((item) => item.role === role && item.name === name);
-    if (role !== "button" || !bounds || !fitsEffect(name) || !name.trim() || twins.length > 1)
+    const twins = elements.filter(
+      (item) =>
+        (linuxSequence
+          ? item.role.trim().toLowerCase() === role.trim().toLowerCase()
+          : item.role === role) && item.name === name,
+    );
+    const validRole = linuxSequence ? isLinuxButtonRole(role) : role === "button";
+    const validBounds = linuxSequence ? hasVisibleBounds(target, shot) : !!bounds;
+    const safeLinux =
+      !linuxSequence ||
+      (!target.text?.content_suppressed && !hasUnsafeLinuxState(target.state_flags));
+    if (
+      !validRole ||
+      !validBounds ||
+      !safeLinux ||
+      !fitsEffect(name) ||
+      !name.trim() ||
+      twins.length > 1
+    )
       return;
     if (!fitsEffect(title) || title === previous) return;
     sequence.push({ element, name, title });
@@ -1677,7 +1749,11 @@ function givesMeaning(item: SkyElement, target: SkyElement, shot: Observed["shot
 }
 
 /** Whether it covers the target, or is on its line or in its group. */
-function isBeside(item: SkyElement, target: SkyElement, { elements }: Observed["shot"]) {
+function isBeside(
+  item: SkyElement,
+  target: SkyElement,
+  { elements, capabilities }: Observed["shot"],
+) {
   const above = (parent: SkyElement, child: SkyElement) => {
     let node = child;
     // The snapshot is in tree order, so this ends even with a bad link.
@@ -1689,7 +1765,7 @@ function isBeside(item: SkyElement, target: SkyElement, { elements }: Observed["
   };
   // What it is in was already compared by name.
   if (above(item, target)) return false;
-  if (onOneLine(item, target)) return true;
+  if (onOneLine(item, target, capabilities)) return true;
   const group = target.parent_index == null ? undefined : elements[target.parent_index]!;
   return !!group && group.role !== "window" && group.role !== "document" && above(group, item);
 }
@@ -1707,8 +1783,17 @@ function labelIn(element: SkyElement, shot: Observed["shot"]) {
   return JSON.stringify([role, name, description, bounds, fixed ? valueOf(element) : undefined]);
 }
 
-function onOneLine({ bounds: a }: SkyElement, { bounds: b }: SkyElement) {
-  if (a?.space !== "stream_pixels" || b?.space !== "stream_pixels") return false;
+function onOneLine(
+  { bounds: a }: SkyElement,
+  { bounds: b }: SkyElement,
+  capabilities?: ReadonlySet<string>,
+) {
+  if (!a || !b || a.space !== b.space) return false;
+  if (
+    a.space !== "stream_pixels" &&
+    !(capabilities && hasLinuxBoundsCapability(capabilities) && a.space === "desktop_logical")
+  )
+    return false;
   return a.y < b.y + b.height && b.y < a.y + a.height;
 }
 
@@ -2183,10 +2268,10 @@ function buttonAim(call: SkyDesktopCall, shot: Observed["shot"]) {
 function buttonAt(aim: Aim, shot: Observed["shot"]) {
   const buttons = shot.elements.filter(
     (item) =>
-      /^(?:AX)?(?:push_?)?button$/iu.test(item.role) &&
+      /^(?:AX)?(?:push[ _]?)?button$/iu.test(item.role) &&
       !!(item.name || item.description) &&
       !item.state_flags.some((flag) => flag === "hidden" || flag === "invisible") &&
-      visibleCenter(item, shot) &&
+      hasVisibleBounds(item, shot) &&
       ("point" in aim ? covers(item, aim.point) : identity(item) === identity(aim.named)),
   );
   return buttons.length === 1 ? identity(buttons[0]!) : undefined;
@@ -2213,7 +2298,7 @@ function buttonKey(call: ObservedAction, { window, shot }: Observed) {
     if (
       flags.some((flag) => flag === "hidden" || flag === "invisible" || flag === "password") ||
       item.text?.content_suppressed ||
-      !visibleCenter(item, shot)
+      !hasVisibleBounds(item, shot)
     )
       continue;
     const settings = flags.filter((flag) => flag === "selected" || flag.startsWith("toggle_"));
@@ -2566,7 +2651,7 @@ function isHidden({ state_flags }: SkyElement) {
 }
 
 function isVisible(element: SkyElement, shot: Observed["shot"]) {
-  return !isHidden(element) && visibleCenter(element, shot) !== undefined;
+  return !isHidden(element) && hasVisibleBounds(element, shot);
 }
 
 /**
@@ -2606,7 +2691,7 @@ function overlayLayout(shot: Observed["shot"]) {
       (menuBar ||
         blocked ||
         state_flags.some((flag) => closedFlags.has(flag)) ||
-        (bounds != null && visibleCenter(element, shot) === undefined));
+        (bounds != null && !hasVisibleBounds(element, shot)));
     closedContainer.push(closed);
     candidateKind.push(isPopup && !closed ? role : undefined);
   }
@@ -2638,7 +2723,7 @@ function overlayLayout(shot: Observed["shot"]) {
     return (
       dialog !== undefined &&
       element.state_flags.includes("focused") &&
-      visibleCenter(element, shot) !== undefined
+      hasVisibleBounds(element, shot)
     );
   });
 
