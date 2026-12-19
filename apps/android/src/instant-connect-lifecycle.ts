@@ -57,6 +57,7 @@ export interface MobileWarmAdoptOptions {
     candidate: AndroidOpenAiMedia,
     signalingIdentity: { sessionId: string; connectionEpoch: number },
   ) => void;
+  onRecoveryClaim: (identity: { sessionId: string; connectionEpoch: number }) => void;
   onRollbackCommitFailure: (candidate: AndroidOpenAiMedia) => void;
   endRemoteCall: (options: {
     sessionId: string;
@@ -212,7 +213,7 @@ export function createMobilePrewarmController(options: MobilePrewarmControllerOp
         adopt.assertCurrent();
         const signalingIdentity = candidate.signalingIdentity;
 
-        // Bind live call ownership (openAiCallSignaled, openAiMedia) and rebind live callbacks
+        // Bind live call ownership and rebind live callbacks
         // BEFORE promoting native audio and replaying buffered events (including session.started).
         commitBound = true;
         adopt.onBeforeCommit(candidate, signalingIdentity);
@@ -249,6 +250,8 @@ export function createMobilePrewarmController(options: MobilePrewarmControllerOp
           adopt.assertCurrent();
           await end(true);
           adopt.assertCurrent();
+          // Transfer the retained native claim before yielding to direct offer creation.
+          adopt.onRecoveryClaim(candidate.signalingIdentity);
         } catch (failure) {
           await end(false);
           throw failure;

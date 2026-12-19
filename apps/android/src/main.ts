@@ -586,7 +586,6 @@ function activeAndroidOutputGain(session?: OwningClientSession): number {
 }
 let activeOpenAiGeneration = 0;
 let activeOpenAiCallId: string | undefined;
-let openAiCallSignaled = false;
 let openAiSignalingIdentity: { sessionId: string; connectionEpoch: number } | undefined;
 let pendingReplayAnalysisSwap: { mode: "enter" | "exit"; generation: number } | undefined;
 type MediaRecovery = {
@@ -2566,7 +2565,6 @@ async function startOpenAiMedia(
       clearPendingCleanup: (cleanup) => pendingMedia.clear(cleanup),
       endRemoteCall: (options) => Native.endOpenAiCall(options),
       onBeforeCommit: (candidate, identity) => {
-        openAiCallSignaled = true;
         openAiSignalingIdentity = identity;
         openAiPeerGeneration += 1;
         openAiMedia = warmRef.media = candidate;
@@ -2576,8 +2574,10 @@ async function startOpenAiMedia(
       onRollbackCommitFailure: (candidate) => {
         if (openAiMedia !== candidate) return;
         openAiMedia = undefined;
-        openAiCallSignaled = false;
         openAiSignalingIdentity = undefined;
+      },
+      onRecoveryClaim: (identity) => {
+        openAiSignalingIdentity = identity;
       },
     });
     voiceCall.assertCurrent(generation);
@@ -2611,7 +2611,6 @@ async function startOpenAiMedia(
         ? { reportLatency: nativeInstantConnectHooks.reportLatency }
         : {}),
       signal: (options) => {
-        openAiCallSignaled = true;
         openAiSignalingIdentity = {
           sessionId: options.sessionId,
           connectionEpoch: options.connectionEpoch,
@@ -3364,7 +3363,6 @@ async function releaseVoice(
   nativeBackgroundFence: boolean,
   playAfterCall = false,
 ) {
-  const hadSignaledCall = openAiCallSignaled;
   const fallbackSignalingIdentity = openAiSignalingIdentity;
   const fallbackCallId = activeOpenAiCallId;
   const statsEndingIdentity =
@@ -3378,7 +3376,6 @@ async function releaseVoice(
   voiceCallMinSequence = 0;
   activeOpenAiGeneration = 0;
   activeOpenAiCallId = undefined;
-  openAiCallSignaled = false;
   openAiSignalingIdentity = undefined;
   pendingReplayAnalysisSwap = undefined;
   analysisSwapQueue.reset();
@@ -3484,7 +3481,7 @@ async function releaseVoice(
           ? endingIdentity
           : fallbackSignalingIdentity
         : (endingIdentity ?? fallbackSignalingIdentity ?? endingMedia?.signalingIdentity);
-  if (signal && hangup && (repair || hadSignaledCall || endingMedia?.signalingStarted))
+  if (signal && hangup && (repair || fallbackSignalingIdentity || endingMedia?.signalingStarted))
     await Native.endOpenAiCall({
       sessionId: hangup.sessionId,
       connectionEpoch: hangup.connectionEpoch,

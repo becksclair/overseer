@@ -637,6 +637,7 @@ for (const outcome of [
     const authorized = Promise.withResolvers<void>();
     let current = true;
     let eligible = false;
+    const retained = mock((_identity: { sessionId: string; connectionEpoch: number }) => {});
     let bound: AndroidOpenAiMedia | undefined;
     let pending = true;
     let cleanup: (() => Promise<void>) | undefined;
@@ -726,6 +727,7 @@ for (const outcome of [
             },
           });
         },
+        onRecoveryClaim: retained,
         onRollbackCommitFailure: () => {
           bound = undefined;
         },
@@ -774,6 +776,8 @@ for (const outcome of [
         if (result.status === "fallback") expect(result.fallbackReason).toMatch(/^.{1,128}$/);
       }
       if (outcome === "promotion" || outcome === "exception") {
+        // No direct signal yet: cancellation or a failed offer must still have a hangup fence.
+        expect(retained).toHaveBeenCalledWith({ sessionId: "thread", connectionEpoch: 5 });
         expect(endRemoteCall.mock.calls).toEqual([
           [
             {
@@ -785,7 +789,7 @@ for (const outcome of [
           ],
         ]);
         expect(bound).toBeUndefined();
-      }
+      } else expect(retained).not.toHaveBeenCalled();
       if (outcome === "rejected") expect(endRemoteCall).not.toHaveBeenCalled();
       expect(promote).toHaveBeenCalledTimes(outcome === "promotion" ? 1 : 0);
       expect(native.setAudio).not.toHaveBeenCalled();

@@ -33,6 +33,17 @@ public class NativeCallbackStateTest {
     }
 
     @Test
+    public void finalHangupBeforeReplacementPostFreesRecoveredClaim() {
+        NativeCallbackState<String> state = new NativeCallbackState<>();
+        NativeCallbackState.Owner owner = state.claimActiveCall("thread", 5, "voice0");
+        state.authorizeReplacement(owner);
+        assertNull(state.claimActiveCall("thread", 5, "voice1"));
+        state.releaseActiveCall(state.ownedCall("thread", 5, "voice0"));
+        assertNotNull(state.claimActiveCall("thread", 5, "voice1"));
+        assertNull(state.claimReplacement("thread", 5, "voice0"));
+    }
+
+    @Test
     public void postingCallCanReleaseItsOwnRebasedClaim() {
         NativeCallbackState<String> state = new NativeCallbackState<>();
         NativeCallbackState.Owner posting = state.claimActiveCall("thread", 7, "service");
