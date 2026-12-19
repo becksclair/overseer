@@ -102,10 +102,6 @@ const LOCALE_COPY: Readonly<
   },
 };
 
-/**
- * The exact Analysis Mode triggers are real gateway phrases, not paraphrases: the whole utterance
- * must be the assistant's name followed by one of the matcher's enter/exit phrases.
- */
 function buildScene(input: {
   locale: AnalysisV2Locale;
   variant: AnalysisV2Variant;
@@ -161,10 +157,6 @@ export function sceneById(id: string): AnalysisV2Scene {
   return scene;
 }
 
-/**
- * The `voice:selftest` arguments for a scene. Caller voice, persona voice, settle window and turn
- * timeout are pinned so two runs differ only in what the models say.
- */
 export function selftestArgs(scene: AnalysisV2Scene): string[] {
   return [
     "--with-brain",
@@ -204,12 +196,10 @@ export type AnalysisV2Check = {
 };
 
 export type AnalysisV2AudioObservation = {
-  /** Spoken assistant turns that carried text. */
   spokenTurns: number;
   /** Of those, how many were found in `voiceEvents` output transcripts. */
   observedInTranscript: number;
   unmatchedSteps: string[];
-  /** Recording segments measured for her side, when the recording arrived. */
   recordingSegments: number | null;
   responseDelaysMs: number[];
   note: string;
@@ -292,7 +282,6 @@ function foldWords(text: string): string[] {
   );
 }
 
-/** Case-, accent- and punctuation-insensitive whole-phrase match over word tokens. */
 export function containsPhrase(text: string, phrase: string): boolean {
   const haystack = foldWords(text);
   const needle = foldWords(phrase);
@@ -309,7 +298,6 @@ const unit = (score: unknown): score is number =>
 const kindIsAnalysis = (kind: AnalysisV2StepKind) =>
   kind === "analysis-query" || kind === "analysis-pin";
 
-/** Her displayed speech for one scripted turn: the assistant's rows, never the caller's or operator's. */
 function assistantText(turn: ReportTurn | undefined, displayName: string): string {
   if (!turn) return "";
   const name = displayName.trim().toLowerCase();

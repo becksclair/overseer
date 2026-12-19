@@ -1230,7 +1230,6 @@ describe("Control WebSocket analysis-mode.select fencing and disconnect teardown
     });
     expect(actions).toEqual(["simulate_policy"]);
 
-    // Non-owning principal mismatch (admin claiming owner: "android") is rejected.
     const mismatched = await openClient("admin-as-android", "android", "resume");
     service.broadcastAnalysisCompanion("sess-comp-ws", {
       ...entered!,

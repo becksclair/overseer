@@ -51,7 +51,6 @@ type SyntheticReportOptions = {
   episodes?: unknown;
 };
 
-/** A `report.json` shaped like `voice:selftest` writes: turns, ledger events, trace and recording. */
 function syntheticReport(
   scene: AnalysisV2Scene,
   options: SyntheticReportOptions = {},
